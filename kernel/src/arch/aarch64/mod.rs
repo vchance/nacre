@@ -2,6 +2,7 @@
 
 mod exception;
 mod fdt;
+mod gic;
 pub mod paging;
 mod smp;
 mod timer;

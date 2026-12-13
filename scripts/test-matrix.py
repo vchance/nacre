@@ -106,7 +106,7 @@ def arm(name, cores, smp=None, gic=2, cpu="cortex-a76", accel=None, machine="vir
         supported=True, note=""):
     if machine == "virt":
         machine = f"virt,gic-version={gic}"
-    # QEMU's virt machine allows at most 8 cores with GICv2.
+    # QEMU's virt machine allows at most 8 cores with GICv2, 123 with GICv3.
     command = [
         "qemu-system-aarch64", "-machine", machine, "-cpu", cpu, "-smp", smp or str(cores),
         "-m", memory, "-nographic", "-no-reboot", "-kernel", ARM_KERNEL,
@@ -131,10 +131,11 @@ def machines():
         arm("arm-virt-4-a53", 4, cpu="cortex-a53", note="oldest ARMv8.0 core"),
         arm("arm-virt-4-cpumax", 4, cpu="max", note="every CPU feature QEMU has"),
         arm("arm-virt-4-2G", 4, memory="2G", note="more RAM"),
+        arm("arm-virt-4-gicv3", 4, gic=3, note="newer interrupt controller"),
+        arm("arm-virt-12-gicv3", 12, gic=3, note="more cores than the kernel supports"),
         # Apple's hypervisor only offers GICv3.
-        arm("arm-hvf-4", 4, gic=3, cpu="host", accel="hvf", supported=False,
-            note="real Apple cores, real memory ordering"),
-        arm("arm-virt-4-gicv3", 4, gic=3, supported=False, note="newer interrupt controller"),
+        arm("arm-hvf-4", 4, gic=3, cpu="host", accel="hvf", note="real Apple cores, real memory ordering"),
+        arm("arm-hvf-8", 8, gic=3, cpu="host", accel="hvf", note="real Apple cores, real memory ordering"),
         arm("arm-raspi4b", 4, machine="raspi4b", cpu="cortex-a72", memory="2G", supported=False,
             note="closest QEMU has to a Pi 5"),
     ]

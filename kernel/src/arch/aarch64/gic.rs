@@ -1,0 +1,219 @@
+//! The interrupt controller: GICv2 through memory-mapped registers, or GICv3
+//! through system registers and a redistributor per core. Which one, and
+//! where, comes from the device tree.
+
+use core::arch::asm;
+use core::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+
+use super::fdt::Gic;
+use super::smp::MAX_CORES;
+
+const SPURIOUS: u32 = 1020;
+
+/// 0 until `init`; then 2 or 3.
+static VERSION: AtomicUsize = AtomicUsize::new(0);
+static DISTRIBUTOR: AtomicUsize = AtomicUsize::new(0);
+/// GICv2: the CPU interface. GICv3: the redistributor region.
+static SECOND: AtomicUsize = AtomicUsize::new(0);
+static SECOND_SIZE: AtomicUsize = AtomicUsize::new(0);
+/// GICv3: each core's redistributor and affinity, by core number.
+static REDISTRIBUTOR: [AtomicUsize; MAX_CORES] = [const { AtomicUsize::new(0) }; MAX_CORES];
+static AFFINITY: [AtomicUsize; MAX_CORES] = [const { AtomicUsize::new(0) }; MAX_CORES];
+
+fn write(address: usize, value: u32) {
+    // SAFETY: GIC registers, mapped as device memory.
+    unsafe { (address as *mut u32).write_volatile(value) };
+}
+
+fn read(address: usize) -> u32 {
+    // SAFETY: as for `write`.
+    unsafe { (address as *const u32).read_volatile() }
+}
+
+fn read64(address: usize) -> u64 {
+    // SAFETY: as for `write`.
+    unsafe { (address as *const u64).read_volatile() }
+}
+
+fn v3() -> bool {
+    VERSION.load(Relaxed) == 3
+}
+
+/// Records where the controller is. Core 0, before the kernel's tables exist.
+pub fn detect(gic: Gic) {
+    match gic {
+        Gic::V2 {
+            distributor,
+            cpu_interface,
+        } => {
+            DISTRIBUTOR.store(distributor, Relaxed);
+            SECOND.store(cpu_interface, Relaxed);
+            SECOND_SIZE.store(0x2000, Relaxed);
+            VERSION.store(2, Relaxed);
+        }
+        Gic::V3 {
+            distributor,
+            redistributors: (start, size),
+        } => {
+            DISTRIBUTOR.store(distributor, Relaxed);
+            SECOND.store(start, Relaxed);
+            SECOND_SIZE.store(size, Relaxed);
+            VERSION.store(3, Relaxed);
+        }
+    }
+}
+
+/// The ranges the kernel must map as device memory.
+pub fn regions() -> [(usize, usize); 2] {
+    let page = |a: usize| a & !0xfff;
+    let distributor = DISTRIBUTOR.load(Relaxed);
+    let second = SECOND.load(Relaxed);
+    [
+        (
+            page(distributor),
+            (distributor + 0x1_0000).next_multiple_of(0x1000),
+        ),
+        (
+            page(second),
+            (second + SECOND_SIZE.load(Relaxed)).next_multiple_of(0x1000),
+        ),
+    ]
+}
+
+/// Core 0, once, with interrupts masked: the shared distributor.
+pub fn init() {
+    let distributor = DISTRIBUTOR.load(Relaxed);
+    if v3() {
+        // Affinity routing, and group 1 interrupts on. The same bits work with
+        // one security state or two.
+        write(distributor, 1 << 4 | 1 << 1 | 1);
+        while read(distributor) & 1 << 31 != 0 {
+            core::hint::spin_loop();
+        }
+    } else {
+        write(distributor, 1);
+    }
+}
+
+fn mpidr() -> u64 {
+    let value: u64;
+    // SAFETY: reading a register.
+    unsafe { asm!("mrs {}, mpidr_el1", out(reg) value, options(nomem, nostack)) };
+    value
+}
+
+/// Affinity levels 3 to 0, packed as GICR_TYPER reports them.
+fn affinity(mpidr: u64) -> u64 {
+    (mpidr >> 32 & 0xff) << 24 | (mpidr & 0xff_ffff)
+}
+
+/// Every core: its banked share of the controller, with `ids` enabled at a
+/// middle priority, then its CPU interface.
+pub fn start_core(core: usize, ids: &[u32]) {
+    if v3() {
+        let me = affinity(mpidr());
+        let (start, size) = (SECOND.load(Relaxed), SECOND_SIZE.load(Relaxed));
+        // Each redistributor is two 64 KiB frames, or four with virtual LPIs.
+        let mut frame = start;
+        let redistributor = loop {
+            assert!(frame < start + size, "no redistributor for this core");
+            let typer = read64(frame + 0x8);
+            if typer >> 32 == me {
+                break frame;
+            }
+            assert!(typer & 1 << 4 == 0, "no redistributor for this core");
+            frame += if typer & 1 << 1 != 0 {
+                0x4_0000
+            } else {
+                0x2_0000
+            };
+        };
+        REDISTRIBUTOR[core].store(redistributor, Relaxed);
+        AFFINITY[core].store(mpidr() as usize, Relaxed);
+        // Wake it.
+        write(redistributor + 0x14, read(redistributor + 0x14) & !(1 << 1));
+        while read(redistributor + 0x14) & 1 << 2 != 0 {
+            core::hint::spin_loop();
+        }
+        let sgi = redistributor + 0x1_0000;
+        let mask = ids.iter().fold(0, |m, id| m | 1 << id);
+        write(sgi + 0x80, read(sgi + 0x80) | mask);
+        for &id in ids {
+            // SAFETY: the priority registers are byte accessible.
+            unsafe { ((sgi + 0x400 + id as usize) as *mut u8).write_volatile(0x80) };
+        }
+        write(sgi + 0x100, mask);
+        // SAFETY: this core's CPU interface registers only.
+        unsafe {
+            asm!(
+                "mrs {tmp}, S3_0_C12_C12_5",
+                "orr {tmp}, {tmp}, 1",
+                "msr S3_0_C12_C12_5, {tmp}",
+                "isb",
+                "msr S3_0_C4_C6_0, {pmr}",
+                "msr S3_0_C12_C12_7, {one}",
+                "isb",
+                tmp = out(reg) _,
+                pmr = in(reg) 0xffu64,
+                one = in(reg) 1u64,
+                options(nostack),
+            );
+        }
+    } else {
+        let distributor = DISTRIBUTOR.load(Relaxed);
+        let cpu = SECOND.load(Relaxed);
+        write(distributor + 0x100, ids.iter().fold(0, |m, id| m | 1 << id));
+        for &id in ids {
+            // SAFETY: the priority registers are byte accessible.
+            unsafe { ((distributor + 0x400 + id as usize) as *mut u8).write_volatile(0x80) };
+        }
+        // Accept every priority, then turn the CPU interface on.
+        write(cpu + 0x004, 0xff);
+        write(cpu, 1);
+    }
+}
+
+/// Acknowledges the pending interrupt: its number, and the value to pass to
+/// `end`. `None` if it was spurious.
+pub fn acknowledge() -> Option<(u32, u64)> {
+    let value = if v3() {
+        let value: u64;
+        // SAFETY: reading the acknowledge register.
+        unsafe { asm!("mrs {}, S3_0_C12_C12_0", out(reg) value, options(nostack)) };
+        value
+    } else {
+        u64::from(read(SECOND.load(Relaxed) + 0x00c))
+    };
+    let id = (value & 0xff_ffff) as u32 & if v3() { 0xff_ffff } else { 0x3ff };
+    (id < SPURIOUS).then_some((id, value))
+}
+
+/// Ends an interrupt `acknowledge` returned. For a software interrupt on
+/// GICv2 the value also names the sender: it is written back whole.
+pub fn end(value: u64) {
+    if v3() {
+        // SAFETY: writing the end-of-interrupt register.
+        unsafe { asm!("msr S3_0_C12_C12_1, {}", in(reg) value, options(nostack)) };
+    } else {
+        write(SECOND.load(Relaxed) + 0x010, value as u32);
+    }
+}
+
+/// Sends software interrupt `id` to `core`.
+pub fn send(core: usize, id: u32) {
+    // SAFETY: a barrier only, so earlier writes come before the interrupt.
+    unsafe { asm!("dsb ish", options(nostack)) };
+    if v3() {
+        let target = AFFINITY[core].load(Relaxed) as u64;
+        let value = (target >> 32 & 0xff) << 48
+            | (target >> 16 & 0xff) << 32
+            | (target >> 8 & 0xff) << 16
+            | u64::from(id) << 24
+            | 1 << (target & 0xf);
+        // SAFETY: writing the software interrupt register.
+        unsafe { asm!("msr S3_0_C12_C11_5, {}", "isb", in(reg) value, options(nostack)) };
+    } else {
+        // On GICv2 a core's CPU interface number is its core number on `virt`.
+        write(DISTRIBUTOR.load(Relaxed) + 0xf00, 1 << (16 + core) | id);
+    }
+}

@@ -6,7 +6,7 @@ use core::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use crate::frames;
 use crate::mm::{Kind, Mapper, PAGE, Region, Table};
 
-use super::{fdt, timer};
+use super::{fdt, gic};
 
 const VALID: u64 = 1;
 /// Set for a table or a page, clear for a block.
@@ -110,11 +110,14 @@ unsafe extern "C" {
     static __stack_top: u8;
 }
 
+fn device_tree() -> &'static [u8] {
+    // SAFETY: the machine has far more than 2 MiB at `RAM_START`, all of it
+    // below the kernel image, and nothing writes there.
+    unsafe { core::slice::from_raw_parts(RAM_START as *const u8, 0x20_0000) }
+}
+
 fn ram_end() -> usize {
-    // SAFETY: the run script gives the machine far more than 2 MiB at
-    // `RAM_START`, all of it below the kernel image, and nothing writes there.
-    let tree = unsafe { core::slice::from_raw_parts(RAM_START as *const u8, 0x20_0000) };
-    let (start, size) = fdt::memory(tree).expect("no memory size in the device tree");
+    let (start, size) = fdt::memory(device_tree()).expect("no memory size in the device tree");
     assert_eq!(start, RAM_START);
     (start + size).min(frames::LIMIT)
 }
@@ -136,9 +139,12 @@ pub fn init() {
 
     // SAFETY: called once on one core, so this is the only reference.
     let mut mapper = Mapper::new(unsafe { &mut *(&raw mut TABLES) });
+    gic::detect(fdt::gic(device_tree()).expect("no interrupt controller in the device tree"));
+    let [distributor, second] = gic::regions();
     for (start, end, kind) in [
         (UART, UART + PAGE, Kind::Device),
-        (timer::GIC.0, timer::GIC.1, Kind::Device),
+        (distributor.0, distributor.1, Kind::Device),
+        (second.0, second.1, Kind::Device),
         (RAM_START, text, Kind::Data),
         (text, rodata, Kind::Code),
         (rodata, data, Kind::ReadOnly),

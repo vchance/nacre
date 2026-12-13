@@ -122,6 +122,6 @@ pub fn start_cores() -> usize {
 extern "C" fn secondary_start(core: u64, root: u64) -> ! {
     exception::init();
     paging::enable(root as usize);
-    timer::start_core();
+    timer::start_core(core as usize);
     crate::kmain::secondary(core as usize)
 }
