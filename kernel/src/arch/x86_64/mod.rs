@@ -46,7 +46,7 @@ pub fn test_faults() {
 
 pub use efi::free_memory;
 pub use smp::{MAX_CORES, start_cores};
-pub use timer::{interrupt_core, start as start_timer};
+pub use timer::{arm_slice, disarm_slice, idle, interrupt_core, start as start_timer, ticks};
 pub use user::{Context, run, sync_code};
 
 fn core_id() -> usize {

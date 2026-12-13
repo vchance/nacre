@@ -33,7 +33,7 @@ The x86-64 build leaves the firmware's boot services and draws its own text. Hol
       mm.rs                page table building
       space.rs             a program's address space
       elf.rs               loads the programs
-      queue.rs             per-core run queues with stealing
+      queue.rs             per-core run queues with stealing, and the idle mask
       shootdown.rs         the protocol that makes unmapped pages unreachable
       sync.rs              the spin lock (and loom's atomics under `--cfg loom`)
       fake.rs              a simulated machine for tests
@@ -47,6 +47,18 @@ The x86-64 build leaves the firmware's boot services and draws its own text. Hol
                            shared-memory channels, heap), built for both
                            targets; `fuzzer` attacks the system calls
     kernel/src/arch/       everything CPU- or boot-specific
+
+## Timing and idle
+
+Nothing ticks on a clock. Before a program runs, its core arms a one-shot 10 ms
+slice (the generic timer's virtual counter on Arm; on x86-64 the APIC timer in
+TSC-deadline mode, or one-shot if the CPU lacks it, both calibrated against the
+legacy PIT at boot). The slice is not restarted by system calls, and is
+cancelled when the core goes idle. A core with nothing to run announces itself
+in an idle mask, looks once more, then sleeps (`wfi`, or `sti; hlt`). Work
+pushed onto a queue, and the last busy core finishing, kick a sleeping core
+with the same IPI the TLB shootdown uses. The final report lists each core's
+wake-ups and timer ticks.
 
 ## Memory layout
 

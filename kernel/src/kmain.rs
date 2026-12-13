@@ -59,6 +59,7 @@ pub fn kmain() -> ! {
         core::hint::spin_loop();
     }
     SCHEDULER.lock().clear();
+    process::report_idle(&mut arch::Console);
     assert_eq!(frames::free_count(), before, "a program's memory leaked");
     let _ = writeln!(
         arch::Console,
