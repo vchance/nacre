@@ -4,13 +4,20 @@
 
 // drop_to_el1: if running at EL2, continues at `\resume` at EL1 with the MMU
 // and caches off, every register but x9 as it was. Uses x9. At EL1, falls
-// through.
+// through. At EL2 on a CPU with the GIC system registers, EL1 is let use them.
 .macro drop_to_el1 resume
     mrs     x9, CurrentEL
     cmp     x9, #8
     b.ne    99f
     mov     x9, #(1 << 31)               // EL1 is AArch64
     msr     hcr_el2, x9
+    mrs     x9, id_aa64pfr0_el1          // a GIC system register interface?
+    ubfx    x9, x9, #24, #4
+    cbz     x9, 98f
+    mov     x9, #9                       // ICC_SRE_EL2: SRE and Enable, so EL1 can use
+    msr     S3_4_C12_C9_5, x9            // the GICv3 system registers (GICv2: harmless)
+    isb
+98:
     mov     w9, #0x0800                  // SCTLR_EL1's reserved bits, MMU off
     movk    w9, #0x30d0, lsl #16
     msr     sctlr_el1, x9

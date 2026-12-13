@@ -20,6 +20,8 @@ static SECOND_SIZE: AtomicUsize = AtomicUsize::new(0);
 /// GICv3: each core's redistributor and affinity, by core number.
 static REDISTRIBUTOR: [AtomicUsize; MAX_CORES] = [const { AtomicUsize::new(0) }; MAX_CORES];
 static AFFINITY: [AtomicUsize; MAX_CORES] = [const { AtomicUsize::new(0) }; MAX_CORES];
+/// GICv2: each core's CPU interface, as a bit in the target lists.
+static INTERFACE: [AtomicUsize; MAX_CORES] = [const { AtomicUsize::new(0) }; MAX_CORES];
 
 fn write(address: usize, value: u32) {
     // SAFETY: GIC registers, mapped as device memory.
@@ -179,6 +181,10 @@ pub fn start_core(core: usize, ids: &[u32]) {
     } else {
         let distributor = DISTRIBUTOR.load(Relaxed);
         let cpu = SECOND.load(Relaxed);
+        // The target register of the first 32 interrupts reads as this core's
+        // own interface, whatever number the hardware gave it.
+        let mine = read(distributor + 0x800) & 0xff;
+        INTERFACE[core].store(if mine != 0 { mine } else { 1 << core } as usize, Relaxed);
         write(distributor + 0x100, ids.iter().fold(0, |m, id| m | 1 << id));
         for &id in ids {
             // SAFETY: the priority registers are byte accessible.
@@ -230,7 +236,8 @@ pub fn send(core: usize, id: u32) {
         // SAFETY: writing the software interrupt register.
         unsafe { asm!("msr S3_0_C12_C11_5, {}", "isb", in(reg) value, options(nostack)) };
     } else {
-        // On GICv2 a core's CPU interface number is its core number on `virt`.
-        write(DISTRIBUTOR.load(Relaxed) + 0xf00, 1 << (16 + core) | id);
+        // GICv2 names the target by CPU interface, which need not be the core number.
+        let targets = INTERFACE[core].load(Relaxed) as u32;
+        write(DISTRIBUTOR.load(Relaxed) + 0xf00, targets << 16 | id);
     }
 }

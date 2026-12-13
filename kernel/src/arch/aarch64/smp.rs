@@ -4,13 +4,16 @@
 
 use core::arch::{asm, global_asm};
 use core::mem::offset_of;
-use core::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 
 use super::fdt::Start;
 use super::{DIRECT, exception, fdt, paging, timer};
 use crate::mm::PAGE;
 
-global_asm!(concat!(include_str!("macros.s"), include_str!("smp.s")));
+global_asm!(
+    concat!(include_str!("macros.s"), include_str!("smp.s")),
+    max = const MAX_CORES,
+);
 
 pub const MAX_CORES: usize = 8;
 
@@ -74,6 +77,58 @@ static mut SECONDARY_BOOT: [Boot; MAX_CORES] = [const {
         core: 0,
     }
 }; MAX_CORES];
+
+/// The MPIDR bits that identify a core: affinity levels 3 to 0.
+const AFFINITY_MASK: u64 = 0xff_00ff_ffff;
+const NO_CORE: u64 = u64::MAX;
+
+/// Each core's MPIDR affinity, by core number, as `build_core_table` made it
+/// from the device tree: the boot core is core 0 and the rest follow in tree
+/// order. Written once by core 0 before any other core starts; read without a
+/// lock, by `core_id` and by `secondary_spin_entry`.
+#[unsafe(no_mangle)]
+static CORE_MPIDR: [AtomicU64; MAX_CORES] = [const { AtomicU64::new(NO_CORE) }; MAX_CORES];
+
+fn mpidr() -> u64 {
+    let value: u64;
+    // SAFETY: reading a register.
+    unsafe { asm!("mrs {}, mpidr_el1", out(reg) value, options(nomem, nostack)) };
+    value & AFFINITY_MASK
+}
+
+/// This core's number: its place in `CORE_MPIDR`. 0 for a core not in it,
+/// which is only ever the boot core before the table exists.
+pub fn core_id() -> usize {
+    let me = mpidr();
+    CORE_MPIDR
+        .iter()
+        .position(|entry| entry.load(Relaxed) == me)
+        .unwrap_or(0)
+}
+
+/// The core number of the core with this affinity, if it has one.
+fn core_of(affinity: u64) -> Option<usize> {
+    let affinity = affinity & AFFINITY_MASK;
+    CORE_MPIDR
+        .iter()
+        .position(|entry| entry.load(Relaxed) == affinity)
+}
+
+/// Core 0, once, first thing: numbers the cores. Core 0 is the one running
+/// this; the others, up to `MAX_CORES`, follow in the order the tree lists
+/// them, whatever their affinity (on a Raspberry Pi 5 it is level 1 that
+/// differs, not level 0).
+pub fn build_core_table() {
+    CORE_MPIDR[0].store(mpidr(), Relaxed);
+    let mut next = 1;
+    fdt::cpus(paging::device_tree(), |affinity, _| {
+        let affinity = affinity & AFFINITY_MASK;
+        if next < MAX_CORES && core_of(affinity).is_none() {
+            CORE_MPIDR[next].store(affinity, Relaxed);
+            next += 1;
+        }
+    });
+}
 
 unsafe extern "C" {
     static __exception_stack_top: u8;
@@ -150,15 +205,18 @@ pub fn spin_tables(mut visit: impl FnMut(usize)) {
 pub fn start_cores() -> usize {
     let tree = paging::device_tree();
     SMC.store(fdt::psci_smc(tree) == Some(true), Relaxed);
+    // Cores that start with their caches off read the table from memory.
+    clean(
+        (&raw const CORE_MPIDR) as usize,
+        size_of::<[AtomicU64; MAX_CORES]>(),
+    );
     let mut cores = 1;
     let mut started = [false; MAX_CORES];
     fdt::cpus(tree, |affinity, start| {
-        // A core's number is affinity level 0 of its MPIDR, which is how
-        // `core_id` finds it. Core 0 is the one running this.
-        let core = (affinity & 0xff) as usize;
-        if core == 0 || core >= MAX_CORES || affinity > 0xff || started[core] {
+        // Core 0 is the one running this, and was numbered first.
+        let Some(core) = core_of(affinity).filter(|&c| c != 0 && !started[c]) else {
             return;
-        }
+        };
         // SAFETY: only core 0 runs here, and core `core` has not started.
         let boot = unsafe {
             let boot = &raw mut SECONDARY_BOOT[core];
