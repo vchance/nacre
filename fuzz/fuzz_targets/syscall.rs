@@ -1,0 +1,294 @@
+//! Drives the system-call interface of the scheduler on the simulated machine.
+//!
+//! The input is a sequence of operations: which of a few fake processes calls,
+//! which system call (valid numbers and invalid ones), and eight argument
+//! words, many of them chosen to be valid slots or awkward values. The
+//! processes start out holding a budget, an endpoint, a notification, a reply
+//! object and a memory object, so calls get past the first checks. A process
+//! that blocks is skipped until a call by another wakes it, or the clock
+//! passes its deadline; the run just goes on with the others.
+//!
+//! After every operation the scheduler's own wait check runs, and the
+//! charges and frame accounting that the unit tests' `Rig::check` makes. Every
+//! answer must carry one of the abi's statuses.
+//!
+//! Run with `cargo +nightly fuzz run syscall` from the repository root.
+#![no_main]
+
+use libfuzzer_sys::arbitrary::Unstructured;
+use libfuzzer_sys::fuzz_target;
+use nacre_core::cap::{ObjectId, Rights, rights};
+use nacre_core::fake::{Fake, FakeContext, World};
+use nacre_core::object::Object;
+use nacre_core::scheduler::{
+    After, Event, MAX_PROCESSES, Run, Scheduler, State, WORDS, call, status,
+};
+use nacre_core::space::{USER_BASE, USER_END};
+
+const PROCESSES: usize = 3;
+const FRAMES: usize = 2048;
+const BUDGET: usize = 200;
+const AWKWARD: [u64; 20] = [
+    0,
+    1,
+    30,
+    31,
+    32,
+    33,
+    255,
+    256,
+    511,
+    512,
+    513,
+    4095,
+    4096,
+    1 << 32,
+    1 << 63,
+    u64::MAX,
+    u64::MAX - 4095,
+    (USER_END - 4096) as u64,
+    USER_END as u64,
+    (USER_BASE - 4096) as u64,
+];
+
+/// A little ELF image with one executable page at `USER_BASE`.
+fn program() -> Vec<u8> {
+    let mut image = vec![0u8; 64 + 56];
+    image[..7].copy_from_slice(b"\x7fELF\x02\x01\x01");
+    image[16..18].copy_from_slice(&2u16.to_le_bytes());
+    image[18..20].copy_from_slice(&183u16.to_le_bytes());
+    image[24..32].copy_from_slice(&(USER_BASE as u64).to_le_bytes());
+    image[32..40].copy_from_slice(&64u64.to_le_bytes());
+    image[54..56].copy_from_slice(&56u16.to_le_bytes());
+    image[56..58].copy_from_slice(&1u16.to_le_bytes());
+    let h = 64;
+    image[h..h + 4].copy_from_slice(&1u32.to_le_bytes());
+    image[h + 4..h + 8].copy_from_slice(&1u32.to_le_bytes());
+    image[h + 8..h + 16].copy_from_slice(&120u64.to_le_bytes());
+    image[h + 16..h + 24].copy_from_slice(&(USER_BASE as u64).to_le_bytes());
+    image[h + 32..h + 40].copy_from_slice(&8u64.to_le_bytes());
+    image[h + 40..h + 48].copy_from_slice(&8u64.to_le_bytes());
+    image.extend_from_slice(b"nacre!!!");
+    image
+}
+
+struct Driver {
+    /// First, so it is dropped before the machine it frees its frames to.
+    scheduler: Box<Scheduler<Fake>>,
+    world: World,
+    before: usize,
+    budgets: Vec<ObjectId>,
+    kernel_frames: usize,
+    processes: Vec<usize>,
+}
+
+impl Driver {
+    fn new() -> Driver {
+        let world = World::new(FRAMES);
+        let before = world.free_count();
+        let mut d = Driver {
+            scheduler: Box::new(Scheduler::new()),
+            world,
+            before,
+            budgets: Vec::new(),
+            kernel_frames: 0,
+            processes: Vec::new(),
+        };
+        let endpoint = d.kept(Object::endpoint());
+        let notification = d.kept(Object::notification());
+        d.kernel_frames += Object::<Fake>::memory_cost(2);
+        let memory = d.kept(Object::memory(2, None).expect("memory"));
+        let all = rights::ALL;
+        let ends = [
+            all,
+            rights::SEND | rights::RECEIVE,
+            rights::SEND | rights::GRANT,
+        ];
+        for ends in ends {
+            let budget = d.kept(Object::budget(BUDGET));
+            d.budgets.push(budget);
+            let reply = d.kept(Object::reply());
+            let caps: [(ObjectId, Rights); 4] = [
+                (endpoint, ends),
+                (reply, 0),
+                (notification, all),
+                (memory, all),
+            ];
+            let started = d.world.started().len();
+            d.scheduler
+                .spawn("fuzz", &program(), 7, &caps, budget)
+                .expect("spawn");
+            let index = d.world.started()[started];
+            let runs = d.world.take_runs();
+            assert_eq!(runs.len(), 1);
+            d.processes.push(index);
+        }
+        d
+    }
+
+    fn kept(&mut self, object: Object<Fake>) -> ObjectId {
+        let id = self.scheduler.create(object);
+        self.scheduler.global().objects.acquire(id);
+        id
+    }
+
+    /// Process `p` takes the event; returns its answer if it got one at once.
+    fn event(&mut self, p: usize, event: Event<&'static str>) -> Option<[u64; WORDS]> {
+        let is_split = matches!(
+            event,
+            Event::Syscall {
+                number: call::SPLIT,
+                ..
+            }
+        );
+        let mut answer = None;
+        match self
+            .scheduler
+            .finish(p, FakeContext::default(), event, 0)
+        {
+            After::Continue(context) => answer = Some(context.result.expect("answered")),
+            After::Switch(run) => {
+                assert!(self.scheduler.park(p).is_none());
+                self.woken(run);
+            }
+            After::Stop if self.scheduler.alive(p) => {
+                assert!(self.scheduler.park(p).is_none());
+            }
+            After::Stop => {}
+        }
+        if let (true, Some(result)) = (is_split, answer) {
+            if result[0] == status::OK {
+                let capability = self.scheduler.capability_of(p, result[1]).expect("budget");
+                self.budgets.push(capability.object);
+            }
+        }
+        self.collect();
+        answer
+    }
+
+    fn woken(&mut self, run: Run<FakeContext>) {
+        assert_eq!(self.scheduler.state(run.index), State::Ready);
+        let result = run.context.result.expect("woken with a result");
+        assert!(result[0] <= status::REFUSED, "woken with status {}", result[0]);
+    }
+
+    fn collect(&mut self) {
+        for run in self.world.take_runs() {
+            self.woken(run);
+        }
+    }
+
+    fn advance(&mut self, nanoseconds: u64) {
+        self.world.advance(nanoseconds);
+        for (thread, epoch) in self.world.take_due() {
+            self.scheduler.timeout(thread, epoch);
+        }
+        self.collect();
+    }
+
+    /// What `Rig::check` of the unit tests checks.
+    fn check(&self) {
+        self.scheduler.check_waits();
+        let global = self.scheduler.global();
+        for process in global.processes.iter().flatten() {
+            assert_eq!(process.charged, process.space.frame_count());
+        }
+        let mut paid = 0isize;
+        let mut chunks = 0usize;
+        let mut budgets: Vec<_> = self.budgets.iter().map(|id| id.0).collect();
+        budgets.sort_unstable();
+        budgets.dedup();
+        for id in budgets.into_iter().map(ObjectId) {
+            if let Some(Object::Budget {
+                left,
+                total,
+                parent,
+            }) = global.objects.get(id)
+            {
+                assert!(left <= total, "a budget holds more than it was given");
+                paid += (total - left) as isize;
+                if parent.is_some() {
+                    paid -= *total as isize;
+                }
+                chunks += global.objects.chunks_paid_by(id);
+            }
+        }
+        let kernel = global.objects.frames_used() - chunks;
+        assert_eq!(
+            self.before - self.world.free_count(),
+            paid as usize + kernel + self.kernel_frames,
+            "frames in use differ from what budgets paid for"
+        );
+    }
+}
+
+fn argument(u: &mut Unstructured) -> u64 {
+    match u.arbitrary::<u8>().unwrap_or(0) % 5 {
+        0 => AWKWARD[u.arbitrary::<u8>().unwrap_or(0) as usize % AWKWARD.len()],
+        // A slot, or a small count.
+        1 | 2 => u.arbitrary::<u8>().unwrap_or(0) as u64 % 40,
+        // Somewhere in program memory, page aligned.
+        3 => USER_BASE as u64 + ((u.arbitrary::<u32>().unwrap_or(0) as u64) << 12 & ((1 << 39) - 1)),
+        _ => u.arbitrary::<u64>().unwrap_or(0),
+    }
+}
+
+fuzz_target!(|data: &[u8]| {
+    let mut u = Unstructured::new(data);
+    let mut d = Driver::new();
+    assert!(PROCESSES <= MAX_PROCESSES);
+    d.check();
+    while !u.is_empty() {
+        let who = u.arbitrary::<u8>().unwrap_or(0) as usize % PROCESSES;
+        let p = d.processes[who];
+        let number = u.arbitrary::<u8>().unwrap_or(0);
+        let mode = u.arbitrary::<u8>().unwrap_or(0);
+        let mut args = [0u64; WORDS];
+        for arg in args.iter_mut() {
+            *arg = argument(&mut u);
+        }
+        // Most calls start with a slot: name one the process holds, often.
+        match mode & 3 {
+            0 => {}
+            1 => args[0] = 31,
+            _ => args[0] = (mode >> 2) as u64 % 4,
+        }
+        if mode & 0x20 != 0 {
+            // Small counts get further than huge ones.
+            args[1] = args[1] % 600;
+        }
+        if mode & 0x40 != 0 {
+            // Time passes, and deadlines fall due.
+            d.advance(args[7] % 200_000);
+            d.check();
+        }
+        if !d.scheduler.alive(p) || d.scheduler.state(p) != State::Ready {
+            continue;
+        }
+        // Mostly the real numbers (and a few past the end).
+        let number = match number {
+            0..=200 => number as u64 % 22,
+            201..=250 => 1000 + number as u64,
+            _ => u64::MAX,
+        };
+        // Keep the process's budget and its exit rare, so runs go on.
+        if (number == call::EXIT || (number == call::DELETE && args[0] == 31)) && mode & 0x80 == 0
+        {
+            continue;
+        }
+        let event = if number == 1000 + 250 {
+            Event::Fault("fuzz")
+        } else {
+            Event::Syscall { number, args }
+        };
+        if let Some(result) = d.event(p, event) {
+            assert!(
+                result[0] <= status::REFUSED,
+                "call {number} gave status {}",
+                result[0]
+            );
+        }
+        d.check();
+    }
+    d.check();
+});
