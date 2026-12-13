@@ -11,11 +11,14 @@ const USER_ENTRY: usize = 128;
 pub const USER_BASE: usize = USER_ENTRY << 39;
 pub const USER_END: usize = USER_BASE + (1 << 39);
 
-const MAX_FRAMES: usize = 64;
+const MAX_FRAMES: usize = 128;
 
 pub struct AddressSpace {
     root: usize,
     frames: [Option<Frame>; MAX_FRAMES],
+    /// How many frames it may hold; the owner raises it to what its budget
+    /// allows before any change that may need more.
+    limit: usize,
 }
 
 /// # Safety
@@ -32,6 +35,7 @@ impl AddressSpace {
         let mut space = AddressSpace {
             root: 0,
             frames: [const { None }; MAX_FRAMES],
+            limit: MAX_FRAMES,
         };
         space.root = space.allocate()?;
         // SAFETY: `root` is our new frame, and the kernel's root is only read.
@@ -41,7 +45,20 @@ impl AddressSpace {
         Some(space)
     }
 
+    /// How many frames it holds: its tables and its own pages.
+    pub fn frame_count(&self) -> usize {
+        self.frames.iter().flatten().count()
+    }
+
+    /// Lets it hold at most `limit` frames from now on.
+    pub fn set_limit(&mut self, limit: usize) {
+        self.limit = limit;
+    }
+
     fn allocate(&mut self) -> Option<usize> {
+        if self.frame_count() >= self.limit {
+            return None;
+        }
         let slot = self.frames.iter_mut().find(|f| f.is_none())?;
         let frame = frames::allocate()?;
         let address = frame.address();
@@ -98,9 +115,8 @@ impl AddressSpace {
         Some(())
     }
 
-    /// Removes a page put there by `map_shared`. The change is seen once this
-    /// space is next switched to, which flushes the TLB; that is enough on one
-    /// core.
+    /// Removes a page put there by `map_shared`. A core switching to this
+    /// space flushes its TLB; a core running it must be interrupted first.
     pub fn unmap(&mut self, address: usize) {
         let mut current = self.root;
         for depth in 0..3 {

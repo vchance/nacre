@@ -31,11 +31,20 @@ The x86-64 build leaves the firmware's boot services and draws its own text. Hol
     kernel/src/space.rs    a program's address space
     kernel/src/process.rs  processes, scheduler, system calls and messages
     kernel/src/cap.rs      capability tables and rights
-    kernel/src/object.rs   endpoints, notifications, shared memory
+    kernel/src/object.rs   endpoints, notifications, memory, budgets
     kernel/src/elf.rs      loads the programs
+    kernel/src/sync.rs     the spin lock around the scheduler
     user/                  the programs and their library (system calls,
-                           shared-memory channels), built for both targets
+                           shared-memory channels, heap), built for both
+                           targets; `fuzzer` attacks the system calls
     kernel/src/arch/       everything CPU- or boot-specific
+
+## Budgets
+
+Every program gets a budget of 1024 pages in capability slot 31. Its page
+tables, code, stack and every memory object it allocates are charged to it and
+refunded when freed; `split` carves out a smaller budget to hand on. Running
+out returns an error.
 
 ## Test matrix
 

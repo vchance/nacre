@@ -2,7 +2,9 @@ use std::env;
 use std::path::PathBuf;
 use std::process::Command;
 
-const PROGRAMS: [&str; 5] = ["producer", "consumer", "spinner", "intruder", "heap"];
+const PROGRAMS: [&str; 6] = [
+    "producer", "consumer", "spinner", "intruder", "heap", "fuzzer",
+];
 
 fn main() {
     let arch = env::var("CARGO_CFG_TARGET_ARCH").unwrap();

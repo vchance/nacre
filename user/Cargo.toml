@@ -32,3 +32,8 @@ bench = false
 name = "heap"
 test = false
 bench = false
+
+[[bin]]
+name = "fuzzer"
+test = false
+bench = false

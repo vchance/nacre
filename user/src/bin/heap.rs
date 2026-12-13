@@ -11,7 +11,7 @@ use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 
-use user::{heap, println};
+use user::{BUDGET, Error, allocate_from, heap, println, split};
 
 user::program!(main);
 
@@ -52,11 +52,17 @@ fn main(_: usize) {
     assert_eq!(heap::mapped(), before);
     drop((again, small));
 
+    // A budget of 100 pages split from ours: a 50-page object costs 51.
+    let child = split(BUDGET, 100).expect("split");
+    allocate_from(child, 50).expect("allocate from the split budget");
+    assert_eq!(allocate_from(child, 60), Err(Error::OutOfMemory));
+    allocate_from(child, 48).expect("allocate the rest");
+
     let mut huge: Vec<u8> = Vec::new();
     let refused = huge.try_reserve_exact(8 << 20).is_err();
     println!(
         "heap: vectors, strings, a map and a 512 KiB block all fine; {} KiB mapped, \
-         reused after freeing; 8 MiB over the limit {}",
+         reused after freeing; split budget enforced; 8 MiB over the limit {}",
         before / 1024,
         if refused { "refused" } else { "GRANTED" },
     );

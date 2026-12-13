@@ -26,9 +26,9 @@ use crate::sync::SpinLock;
 
 const MAX_PROCESSES: usize = 8;
 const MAX_MAPPINGS: usize = 16;
-/// Pages of memory objects a process may have created and not yet freed.
-/// Stands in for the budgets of ARCHITECTURE.md section 6.
-const MEMORY_LIMIT: usize = 1024;
+/// Where every process finds a capability to its own budget, which pays for
+/// its address space and anything it allocates.
+pub const BUDGET_SLOT: usize = cap::SLOTS - 1;
 const STACK_PAGES: usize = 4;
 const STACK_TOP: usize = USER_BASE + (1 << 30);
 const MAX_WRITE: usize = 256;
@@ -51,8 +51,11 @@ mod call {
     pub const MAP: u64 = 6;
     /// (slot) -> how many capabilities were deleted
     pub const REVOKE: u64 = 7;
-    /// (pages) -> slot: a new memory object, readable and writable.
+    /// (budget, pages) -> slot: a new memory object, readable and writable,
+    /// paid for by the budget.
     pub const ALLOCATE: u64 = 8;
+    /// (budget, pages) -> slot: a new budget holding pages taken from this one.
+    pub const SPLIT: u64 = 9;
 }
 
 mod status {
@@ -125,8 +128,10 @@ struct Mapping {
 
 struct Process {
     name: &'static str,
-    /// Never reused, unlike its index.
-    serial: u64,
+    /// Pays for its address space; holds a reference.
+    budget: ObjectId,
+    /// How much of the budget its address space uses.
+    charged: usize,
     space: AddressSpace,
     /// Taken out while the process runs on a core.
     context: Option<Context>,
@@ -142,6 +147,10 @@ struct Process {
 
 fn is_endpoint(object: &Object) -> bool {
     matches!(object, Object::Endpoint)
+}
+
+fn is_budget(object: &Object) -> bool {
+    matches!(object, Object::Budget { .. })
 }
 
 fn is_notification(object: &Object) -> bool {
@@ -263,42 +272,54 @@ impl Scheduler {
         }
     }
 
-    /// Loads `image`, gives it `capabilities` in its first slots, and makes it
-    /// ready to start with `argument` in its first argument register.
+    /// Loads `image`, gives it `capabilities` in its first slots and `budget`
+    /// in `BUDGET_SLOT`, and makes it ready to start with `argument` in its
+    /// first argument register. The budget pays for its address space.
     pub fn spawn(
         &mut self,
         name: &'static str,
         image: &[u8],
         argument: usize,
         capabilities: &[(ObjectId, Rights)],
+        budget: ObjectId,
     ) -> Result<(), &'static str> {
         let index = self
             .processes
             .iter()
             .position(Option::is_none)
             .ok_or("too many processes")?;
+        if capabilities.len() >= BUDGET_SLOT {
+            return Err("too many capabilities");
+        }
+        if !matches!(self.objects.get(budget), Some(Object::Budget { .. })) {
+            return Err("not a budget");
+        }
         let mut space = AddressSpace::new().ok_or("out of memory")?;
+        space.set_limit(self.objects.left(budget));
         let entry = elf::load(image, &mut space)?;
         for i in 1..=STACK_PAGES {
             space
                 .map(STACK_TOP - i * PAGE, Kind::Data, |_| {})
-                .ok_or("out of memory")?;
+                .ok_or("out of memory or over its budget")?;
         }
-        if capabilities.len() > cap::SLOTS {
-            return Err("too many capabilities");
+        let charged = space.frame_count();
+        if !self.objects.charge(budget, charged) {
+            return Err("over its budget");
         }
         let mut table = cap::Table::new();
         for &(object, rights) in capabilities {
             let capability = self.new_capability(object, rights, None);
-            table
-                .insert(capability)
-                .map_err(|_| "too many capabilities")?;
+            table.insert(capability).expect("checked above");
         }
-        self.last_id += 1;
-        let serial = self.last_id;
+        let capability = self.new_capability(budget, rights::SPEND, None);
+        table
+            .insert_at(BUDGET_SLOT, capability)
+            .expect("checked above");
+        self.objects.acquire(budget);
         self.processes[index] = Some(Process {
             name,
-            serial,
+            budget,
+            charged,
             space,
             context: Some(Context::new(entry, STACK_TOP, argument)),
             core: None,
@@ -400,6 +421,11 @@ impl Scheduler {
         if let Some(process) = self.processes[i].take() {
             // A failed console write has nowhere to be reported.
             let _ = writeln!(arch::Console, "[kernel] {} {why}", process.name);
+            let (budget, charged) = (process.budget, process.charged);
+            // Frees its address space.
+            drop(process);
+            self.objects.refund(budget, charged);
+            self.objects.release(budget);
         }
     }
 
@@ -420,7 +446,8 @@ impl Scheduler {
             call::WAIT => self.wait(i, a),
             call::MAP => self.map(i, a, b),
             call::REVOKE => self.revoke(i, a),
-            call::ALLOCATE => self.allocate(i, a),
+            call::ALLOCATE => self.allocate(i, a, b),
+            call::SPLIT => self.split(i, a, b),
             _ => return self.end(i, format_args!("killed: no system call {number}")),
         };
         match reply {
@@ -614,12 +641,18 @@ impl Scheduler {
             Kind::ReadOnly
         };
 
+        let budget = self.processes[i].as_ref().expect("no such process").budget;
+        let left = self.objects.left(budget);
         let process = self.processes[i].as_mut().expect("no such process");
         let free = process
             .mappings
             .iter()
             .position(Option::is_none)
             .ok_or(status::FULL)?;
+        // New page tables come out of its budget.
+        let before = process.space.frame_count();
+        process.space.set_limit(before + left);
+        let mut failed = None;
         for k in 0..pages {
             let frame = object.page_address(k);
             if process
@@ -630,9 +663,22 @@ impl Scheduler {
                 for done in 0..k {
                     process.space.unmap(address + done * PAGE);
                 }
-                return Err(status::BAD_ADDRESS);
+                let full = process.space.frame_count() == before + left;
+                failed = Some(if full {
+                    status::NO_MEMORY
+                } else {
+                    status::BAD_ADDRESS
+                });
+                break;
             }
         }
+        let used = process.space.frame_count() - before;
+        process.charged += used;
+        assert!(self.objects.charge(budget, used), "budget overdrawn");
+        if let Some(status) = failed {
+            return Err(status);
+        }
+        let process = self.processes[i].as_mut().expect("no such process");
         process.mappings[free] = Some(Mapping {
             address,
             pages,
@@ -643,28 +689,18 @@ impl Scheduler {
         DONE
     }
 
-    /// Creates a memory object of `pages` pages, charged to process `i`, and
-    /// gives it a capability with the read and write rights.
-    fn allocate(&mut self, i: usize, pages: u64) -> Reply {
+    /// Creates a memory object of `pages` pages, paid for by the budget in
+    /// `slot`, and gives it a capability with the read and write rights.
+    fn allocate(&mut self, i: usize, slot: u64, pages: u64) -> Reply {
+        let budget = self.capability(i, slot, rights::SPEND, is_budget)?.object;
         let pages = usize::try_from(pages)
             .ok()
             .filter(|p| (1..=PageList::MAX).contains(p))
             .ok_or(status::INVALID)?;
-        let serial = self.process(i).serial;
-        let held: usize = self
-            .objects
-            .iter()
-            .filter(|o| matches!(o, Object::Memory { owner, .. } if *owner == serial))
-            .map(Object::page_count)
-            .sum();
-        if held + pages > MEMORY_LIMIT {
-            return Err(status::NO_MEMORY);
-        }
-        if self.process(i).capabilities.is_full() {
-            return Err(status::FULL);
-        }
-        let object = Object::memory(pages, serial).ok_or(status::NO_MEMORY)?;
-        let object = self.objects.create(object).ok_or(status::FULL)?;
+        let cost = Object::memory_cost(pages);
+        let object = self.create_charged(i, budget, cost, |budget| {
+            Object::memory(pages, Some(budget))
+        })?;
         let capability = self.new_capability(object, rights::READ | rights::WRITE, None);
         let slot = self
             .process(i)
@@ -672,6 +708,54 @@ impl Scheduler {
             .insert(capability)
             .map_err(status_of)?;
         Ok(Some([status::OK, slot as u64, 0]))
+    }
+
+    /// Moves `pages` from the budget in `slot` to a new budget, given back
+    /// when the new one is destroyed.
+    fn split(&mut self, i: usize, slot: u64, pages: u64) -> Reply {
+        let capability = self.capability(i, slot, rights::SPEND, is_budget)?;
+        let pages = usize::try_from(pages).map_err(|_| status::INVALID)?;
+        let object = self.create_charged(i, capability.object, pages, |parent| {
+            Some(Object::Budget {
+                left: pages,
+                total: pages,
+                parent: Some(parent),
+            })
+        })?;
+        let capability = self.new_capability(object, capability.rights, None);
+        let slot = self
+            .process(i)
+            .capabilities
+            .insert(capability)
+            .map_err(status_of)?;
+        Ok(Some([status::OK, slot as u64, 0]))
+    }
+
+    /// Charges `budget` for `cost`, then creates the object `make` returns,
+    /// which keeps a reference to the budget. Everything is undone on failure.
+    fn create_charged(
+        &mut self,
+        i: usize,
+        budget: ObjectId,
+        cost: usize,
+        make: impl FnOnce(ObjectId) -> Option<Object>,
+    ) -> Result<ObjectId, u64> {
+        if self.process(i).capabilities.is_full() {
+            return Err(status::FULL);
+        }
+        if !self.objects.charge(budget, cost) {
+            return Err(status::NO_MEMORY);
+        }
+        let Some(object) = make(budget) else {
+            self.objects.refund(budget, cost);
+            return Err(status::NO_MEMORY);
+        };
+        let Some(id) = self.objects.create(object) else {
+            self.objects.refund(budget, cost);
+            return Err(status::FULL);
+        };
+        self.objects.acquire(budget);
+        Ok(id)
     }
 
     /// Deletes every capability derived, directly or not, from the one in

@@ -20,7 +20,11 @@ mod programs {
     pub const SPINNER: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/spinner"));
     pub const INTRUDER: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/intruder"));
     pub const HEAP: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/heap"));
+    pub const FUZZER: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/fuzzer"));
 }
+
+/// Pages each program may have the kernel use for it: 4 MiB.
+const BUDGET: usize = 1024;
 
 static SCHEDULER: SpinLock<Scheduler> = SpinLock::new(Scheduler::new());
 /// Set once the scheduler holds the programs, so the other cores may start.
@@ -77,12 +81,12 @@ pub fn secondary(core: usize) -> ! {
 
 fn load_programs(scheduler: &mut Scheduler) {
     let channel = scheduler.create(Object::Endpoint);
-    let ring = scheduler.create(Object::memory(1, 0).expect("out of memory"));
+    let ring = scheduler.create(Object::memory(1, None).expect("out of memory"));
     let ready = scheduler.create(Object::notification());
     let space = scheduler.create(Object::notification());
     // Slot order must match the constants in the programs. The consumer gets
     // only a way to receive; the producer hands it the rest.
-    let programs: [(&'static str, &[u8], usize, &[(ObjectId, Rights)]); 5] = [
+    let programs: [(&'static str, &[u8], usize, &[(ObjectId, Rights)]); 7] = [
         ("spinner", programs::SPINNER, 0, &[]),
         (
             "producer",
@@ -109,9 +113,13 @@ fn load_programs(scheduler: &mut Scheduler) {
             &[],
         ),
         ("heap", programs::HEAP, 0, &[]),
+        // Its argument seeds its random numbers.
+        ("fuzzer", programs::FUZZER, 0x5eed, &[]),
+        ("fuzzer", programs::FUZZER, 0xc0ffee, &[]),
     ];
     for (name, image, argument, capabilities) in programs {
-        if let Err(error) = scheduler.spawn(name, image, argument, capabilities) {
+        let budget = scheduler.create(Object::budget(BUDGET));
+        if let Err(error) = scheduler.spawn(name, image, argument, capabilities, budget) {
             let _ = writeln!(arch::Console, "[kernel] could not start {name}: {error}");
         }
     }

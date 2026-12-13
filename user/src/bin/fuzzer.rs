@@ -1,0 +1,138 @@
+//! A hostile program: makes thousands of system calls with random and
+//! awkward arguments. The kernel must answer each with a status, never crash,
+//! and still work afterwards. Last, it makes a system call that does not
+//! exist, for which the kernel ends it.
+//!
+//! It holds no endpoint or notification, so no call can block; it gains memory
+//! objects and budgets as it goes.
+#![no_std]
+#![no_main]
+
+use user::{BUDGET, Error, allocate, println, syscall};
+
+const CALLS: u32 = 50_000;
+/// The system calls it tries: everything but exit.
+const NUMBERS: [u64; 9] = [0, 2, 3, 4, 5, 6, 7, 8, 9];
+const USER_BASE: u64 = 0x4000_0000_0000;
+const USER_END: u64 = USER_BASE + (1 << 39);
+/// Values that tend to break arithmetic and bounds checks.
+const AWKWARD: [u64; 18] = [
+    0,
+    1,
+    30,
+    31,
+    32,
+    33,
+    511,
+    512,
+    513,
+    4095,
+    4096,
+    1 << 32,
+    1 << 63,
+    u64::MAX,
+    u64::MAX - 4095,
+    USER_END - 4096,
+    USER_END,
+    USER_BASE - 4096,
+];
+/// Addresses it cannot read, for the write call: any it could read would
+/// just print its own memory.
+const UNREADABLE: [u64; 7] = [
+    0,
+    1,
+    0x4020_0000,
+    USER_BASE - 1,
+    USER_END - 1,
+    u64::MAX,
+    1 << 63,
+];
+
+struct Random(u64);
+
+impl Random {
+    fn next(&mut self) -> u64 {
+        // xorshift64*
+        self.0 ^= self.0 >> 12;
+        self.0 ^= self.0 << 25;
+        self.0 ^= self.0 >> 27;
+        self.0.wrapping_mul(0x2545_f491_4f6c_dd1d)
+    }
+
+    fn pick<T: Copy>(&mut self, from: &[T]) -> T {
+        from[(self.next() % from.len() as u64) as usize]
+    }
+
+    fn argument(&mut self) -> u64 {
+        match self.next() % 4 {
+            0 => self.pick(&AWKWARD),
+            // A slot, or a small count.
+            1 => self.next() % 40,
+            // Somewhere in program memory, page aligned.
+            2 => USER_BASE + (self.next() % (1 << 39) & !0xfff),
+            _ => self.next(),
+        }
+    }
+}
+
+user::program!(main);
+
+fn main(seed: usize) {
+    println!("fuzzer: making {CALLS} system calls with random arguments");
+    let mut random = Random(seed as u64 | 1);
+    let mut answered = [0u32; 8];
+    for _ in 0..CALLS {
+        let number = random.pick(&NUMBERS);
+        let mut args = [
+            random.argument(),
+            random.argument(),
+            random.argument(),
+            random.argument(),
+        ];
+        // Most calls start with a slot: name one it may hold, most of the time.
+        match random.next() % 4 {
+            0 => {}
+            // Its budget, so memory and budget calls get past the first check.
+            1 => args[0] = BUDGET,
+            _ => args[0] = random.next() % 32,
+        }
+        // Small counts get further than huge ones.
+        if random.next() % 2 == 0 {
+            args[1] = random.next() % 600;
+        }
+        if number == 0 {
+            args[0] = random.pick(&UNREADABLE);
+        }
+        let status = match syscall(number, args) {
+            Ok(_) => 0,
+            Err(Error::NoCapability) => 1,
+            Err(Error::NotPermitted) => 2,
+            Err(Error::BadAddress) => 3,
+            Err(Error::Gone) => 4,
+            Err(Error::Full) => 5,
+            Err(Error::OutOfMemory) => 6,
+            Err(_) => 7,
+        };
+        answered[status] += 1;
+    }
+    // The kernel must still work for it: its budget pays for one more page.
+    let after = allocate(1);
+    println!(
+        "fuzzer: survived; ok {}, no capability {}, not permitted {}, bad address {}, \
+         full {}, out of memory {}, other {}; allocating after: {}",
+        answered[0],
+        answered[1],
+        answered[2],
+        answered[3],
+        answered[5],
+        answered[6],
+        answered[4] + answered[7],
+        if after.is_ok() || after == Err(Error::OutOfMemory) || after == Err(Error::Full) {
+            "answered"
+        } else {
+            "WRONG"
+        },
+    );
+    let _ = syscall(1000, [0; 4]);
+    println!("fuzzer: still running after a call that does not exist");
+}

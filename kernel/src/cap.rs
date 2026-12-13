@@ -19,7 +19,9 @@ pub mod rights {
     pub const WAIT: Rights = 8;
     pub const READ: Rights = 16;
     pub const WRITE: Rights = 32;
-    pub const ALL: Rights = 63;
+    /// Draw on a budget.
+    pub const SPEND: Rights = 64;
+    pub const ALL: Rights = 127;
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -61,6 +63,16 @@ impl Table {
         let slot = self.0.iter().position(Option::is_none).ok_or(Error::Full)?;
         self.0[slot] = Some(capability);
         Ok(slot)
+    }
+
+    /// Puts `capability` in `slot`, which must be empty.
+    pub fn insert_at(&mut self, slot: usize, capability: Capability) -> Result<(), Error> {
+        let entry = self.0.get_mut(slot).ok_or(Error::NoCapability)?;
+        if entry.is_some() {
+            return Err(Error::Full);
+        }
+        *entry = Some(capability);
+        Ok(())
     }
 
     pub fn remove(&mut self, slot: usize) -> Option<Capability> {

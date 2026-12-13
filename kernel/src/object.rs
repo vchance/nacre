@@ -13,9 +13,21 @@ pub enum Object {
     /// Bits that holders with the signal right set and a holder with the wait
     /// right collects.
     Notification { bits: u64 },
-    /// Pages that holders with the read right can map. `owner` is the serial
-    /// number of the process charged for them; 0 for the kernel.
-    Memory { pages: PageList, owner: u64 },
+    /// Pages that holders with the read right can map, and the budget they
+    /// were charged to, if any.
+    Memory {
+        pages: PageList,
+        budget: Option<ObjectId>,
+    },
+    /// Pages of memory that holders with the spend right may have the kernel
+    /// use for them: `left` of `total`. A budget split from a `parent` gives
+    /// its total back to it when destroyed, by which time everything charged
+    /// to it has been freed.
+    Budget {
+        left: usize,
+        total: usize,
+        parent: Option<ObjectId>,
+    },
 }
 
 impl Object {
@@ -24,11 +36,25 @@ impl Object {
     }
 
     /// `count` zeroed pages, at most `PageList::MAX`; `None` if memory runs out.
-    pub fn memory(count: usize, owner: u64) -> Option<Self> {
+    /// The caller charges `budget` for `memory_cost(count)` and acquires it.
+    pub fn memory(count: usize, budget: Option<ObjectId>) -> Option<Self> {
         Some(Object::Memory {
             pages: PageList::allocate(count)?,
-            owner,
+            budget,
         })
+    }
+
+    /// What a memory object of `count` pages costs: the pages and their list.
+    pub fn memory_cost(count: usize) -> usize {
+        count + 1
+    }
+
+    pub fn budget(pages: usize) -> Self {
+        Object::Budget {
+            left: pages,
+            total: pages,
+            parent: None,
+        }
     }
 
     /// How many pages a memory object has; 0 for anything else.
@@ -85,23 +111,67 @@ impl Objects {
         }
     }
 
-    pub fn iter(&self) -> impl Iterator<Item = &Object> {
-        self.0.iter().flatten().map(|entry| &entry.object)
-    }
-
     pub fn acquire(&mut self, id: ObjectId) {
         self.0[id.0].as_mut().expect("no such object").references += 1;
     }
 
     /// Returns true if that was the last reference and the object is gone.
+    /// Destroying an object gives what it was charged back to its budget, and
+    /// drops the budget's reference, which may destroy that in turn.
     pub fn release(&mut self, id: ObjectId) -> bool {
-        let entry = self.0[id.0].as_mut().expect("no such object");
-        entry.references -= 1;
-        if entry.references > 0 {
-            return false;
+        let mut next = Some(id);
+        let (mut gone, mut first) = (false, true);
+        while let Some(id) = next.take() {
+            let entry = self.0[id.0].as_mut().expect("no such object");
+            entry.references -= 1;
+            if entry.references > 0 {
+                break;
+            }
+            gone |= first;
+            first = false;
+            let object = self.0[id.0].take().expect("no such object").object;
+            let (budget, amount) = match &object {
+                Object::Memory { pages, budget } => (*budget, Object::memory_cost(pages.len())),
+                Object::Budget { left, total, parent } => {
+                    // Everything charged to it holds a reference, so has been
+                    // freed and refunded by now.
+                    assert_eq!(left, total, "budget destroyed with pages still charged");
+                    (*parent, *total)
+                }
+                _ => (None, 0),
+            };
+            // Dropping it frees its pages.
+            drop(object);
+            if let Some(budget) = budget {
+                self.refund(budget, amount);
+                next = Some(budget);
+            }
         }
-        // Dropping it frees its pages.
-        self.0[id.0] = None;
-        true
+        gone
+    }
+
+    /// Takes `pages` from a budget. False, taking nothing, if it lacks them.
+    pub fn charge(&mut self, budget: ObjectId, pages: usize) -> bool {
+        match self.get_mut(budget) {
+            Some(Object::Budget { left, .. }) if *left >= pages => {
+                *left -= pages;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    pub fn refund(&mut self, budget: ObjectId, pages: usize) {
+        if let Some(Object::Budget { left, .. }) = self.get_mut(budget) {
+            *left += pages;
+        }
+    }
+
+    /// What is left in a budget; 0 for anything else.
+    pub fn left(&self, budget: ObjectId) -> usize {
+        match self.get(budget) {
+            Some(Object::Budget { left, .. }) => *left,
+            _ => 0,
+        }
     }
 }

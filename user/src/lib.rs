@@ -41,6 +41,7 @@ pub mod rights {
     pub const WAIT: u64 = 8;
     pub const READ: u64 = 16;
     pub const WRITE: u64 = 32;
+    pub const SPEND: u64 = 64;
 }
 
 /// System call numbers; they must match the kernel's `process.rs`.
@@ -54,12 +55,15 @@ mod call {
     pub const MAP: u64 = 6;
     pub const REVOKE: u64 = 7;
     pub const ALLOCATE: u64 = 8;
+    pub const SPLIT: u64 = 9;
 }
 
 /// No capability.
 const NONE: u64 = u64::MAX;
 
-fn syscall(number: u64, args: [u64; 4]) -> Result<[u64; 2], Error> {
+/// Makes system call `number`. Programs use the wrappers below; this is for
+/// tests that need arguments no wrapper would pass.
+pub fn syscall(number: u64, args: [u64; 4]) -> Result<[u64; 2], Error> {
     let (status, first, second);
     // SAFETY: the kernel changes only the three result registers.
     #[cfg(target_arch = "aarch64")]
@@ -151,10 +155,24 @@ pub fn revoke(slot: u64) -> Result<u64, Error> {
     syscall(call::REVOKE, [slot, 0, 0, 0]).map(|[count, _]| count)
 }
 
-/// A new memory object of `pages` pages, readable and writable: returns its
-/// slot. Programs normally use the heap instead.
+/// The slot of the program's own budget, which pays for its memory.
+pub const BUDGET: u64 = 31;
+
+/// A new memory object of `pages` pages, readable and writable, paid for by the
+/// program's budget: returns its slot. Programs normally use the heap instead.
 pub fn allocate(pages: usize) -> Result<u64, Error> {
-    syscall(call::ALLOCATE, [pages as u64, 0, 0, 0]).map(|[slot, _]| slot)
+    allocate_from(BUDGET, pages)
+}
+
+/// As `allocate`, paid for by the budget in `budget`.
+pub fn allocate_from(budget: u64, pages: usize) -> Result<u64, Error> {
+    syscall(call::ALLOCATE, [budget, pages as u64, 0, 0]).map(|[slot, _]| slot)
+}
+
+/// Moves `pages` from the budget in `budget` to a new one, for example to hand
+/// to another program: returns its slot. They go back when it is destroyed.
+pub fn split(budget: u64, pages: usize) -> Result<u64, Error> {
+    syscall(call::SPLIT, [budget, pages as u64, 0, 0]).map(|[slot, _]| slot)
 }
 
 /// One line of output, sent in a single system call so lines from different

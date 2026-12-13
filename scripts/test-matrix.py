@@ -157,8 +157,11 @@ def check(text, cores):
         "[kernel] consumer killed: Memory { address: 400010000000",
         "[kernel] intruder killed",
         "[kernel] spinner exited",
-        "reused after freeing; 8 MiB over the limit refused",
+        "split budget enforced; 8 MiB over the limit refused",
         "[kernel] heap exited",
+        "fuzzer: survived",
+        "allocating after: answered",
+        "[kernel] fuzzer killed: no system call 1000",
         "all programs done, kernel still running",
     ]
     for line in expected:
