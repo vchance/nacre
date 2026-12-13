@@ -3,10 +3,13 @@
 //! differs.
 #![no_std]
 
+extern crate alloc;
+
 use core::arch::asm;
 use core::fmt;
 
 pub mod channel;
+pub mod heap;
 
 /// Where the producer and consumer map their shared ring.
 pub const RING: usize = 0x4000_1000_0000;
@@ -23,6 +26,10 @@ pub enum Error {
     Gone,
     /// A table is full.
     Full,
+    /// Out of memory, or over this program's limit.
+    OutOfMemory,
+    /// An argument the kernel does not accept.
+    Invalid,
     Unknown(u64),
 }
 
@@ -46,6 +53,7 @@ mod call {
     pub const WAIT: u64 = 5;
     pub const MAP: u64 = 6;
     pub const REVOKE: u64 = 7;
+    pub const ALLOCATE: u64 = 8;
 }
 
 /// No capability.
@@ -86,6 +94,8 @@ fn syscall(number: u64, args: [u64; 4]) -> Result<[u64; 2], Error> {
         3 => Err(Error::BadAddress),
         4 => Err(Error::Gone),
         5 => Err(Error::Full),
+        6 => Err(Error::OutOfMemory),
+        7 => Err(Error::Invalid),
         other => Err(Error::Unknown(other)),
     }
 }
@@ -139,6 +149,12 @@ pub fn map(memory: u64, address: usize) -> Result<(), Error> {
 /// many there were.
 pub fn revoke(slot: u64) -> Result<u64, Error> {
     syscall(call::REVOKE, [slot, 0, 0, 0]).map(|[count, _]| count)
+}
+
+/// A new memory object of `pages` pages, readable and writable: returns its
+/// slot. Programs normally use the heap instead.
+pub fn allocate(pages: usize) -> Result<u64, Error> {
+    syscall(call::ALLOCATE, [pages as u64, 0, 0, 0]).map(|[slot, _]| slot)
 }
 
 /// One line of output, sent in a single system call so lines from different

@@ -71,3 +71,50 @@ pub fn allocate() -> Option<Frame> {
 pub fn free(frame: Frame) {
     mark_free(frame.0);
 }
+
+/// Up to `PageList::MAX` frames, whose addresses are listed in one more frame.
+/// Owns them all, and frees them when dropped.
+pub struct PageList {
+    list: Frame,
+    count: usize,
+}
+
+impl PageList {
+    pub const MAX: usize = PAGE / 8;
+
+    /// `count` zeroed frames, or `None`, with nothing kept, if memory runs out.
+    pub fn allocate(count: usize) -> Option<Self> {
+        assert!(count <= Self::MAX);
+        let mut pages = PageList {
+            list: allocate()?,
+            count: 0,
+        };
+        while pages.count < count {
+            let frame = allocate()?;
+            // SAFETY: the list frame is the kernel's own, identity mapped, and
+            // `count` stays within it.
+            unsafe { (pages.list.0 as *mut usize).add(pages.count).write(frame.0) };
+            pages.count += 1;
+        }
+        Some(pages)
+    }
+
+    pub fn len(&self) -> usize {
+        self.count
+    }
+
+    pub fn address(&self, index: usize) -> usize {
+        assert!(index < self.count);
+        // SAFETY: as in `allocate`; entries below `count` are written.
+        unsafe { (self.list.0 as *const usize).add(index).read() }
+    }
+}
+
+impl Drop for PageList {
+    fn drop(&mut self) {
+        for index in 0..self.count {
+            free(Frame(self.address(index)));
+        }
+        free(Frame(self.list.0));
+    }
+}

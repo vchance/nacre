@@ -157,6 +157,8 @@ def check(text, cores):
         "[kernel] consumer killed: Memory { address: 400010000000",
         "[kernel] intruder killed",
         "[kernel] spinner exited",
+        "reused after freeing; 8 MiB over the limit refused",
+        "[kernel] heap exited",
         "all programs done, kernel still running",
     ]
     for line in expected:

@@ -6,7 +6,7 @@
 //! which is what revocation follows.
 #![forbid(unsafe_code)]
 
-pub const SLOTS: usize = 8;
+pub const SLOTS: usize = 32;
 
 pub type Rights = u64;
 
@@ -43,7 +43,7 @@ pub enum Error {
 pub struct Table([Option<Capability>; SLOTS]);
 
 impl Table {
-    pub fn new() -> Self {
+    pub const fn new() -> Self {
         Table([None; SLOTS])
     }
 

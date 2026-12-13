@@ -3,10 +3,9 @@
 #![forbid(unsafe_code)]
 
 use crate::cap::ObjectId;
-use crate::frames::{self, Frame};
+use crate::frames::PageList;
 
-pub const MAX_OBJECTS: usize = 16;
-pub const MAX_PAGES: usize = 4;
+pub const MAX_OBJECTS: usize = 64;
 
 pub enum Object {
     /// A meeting point: a sender waits for a receiver, or the other way round.
@@ -14,8 +13,9 @@ pub enum Object {
     /// Bits that holders with the signal right set and a holder with the wait
     /// right collects.
     Notification { bits: u64 },
-    /// Pages that holders with the read right can map.
-    Memory { pages: [Option<Frame>; MAX_PAGES] },
+    /// Pages that holders with the read right can map. `owner` is the serial
+    /// number of the process charged for them; 0 for the kernel.
+    Memory { pages: PageList, owner: u64 },
 }
 
 impl Object {
@@ -23,35 +23,28 @@ impl Object {
         Object::Notification { bits: 0 }
     }
 
-    /// `count` zeroed pages; `None` if memory runs out.
-    pub fn memory(count: usize) -> Option<Self> {
-        assert!(count <= MAX_PAGES);
-        let mut pages = [const { None }; MAX_PAGES];
-        for page in pages.iter_mut().take(count) {
-            match frames::allocate() {
-                Some(frame) => *page = Some(frame),
-                None => {
-                    free(Object::Memory { pages });
-                    return None;
-                }
-            }
+    /// `count` zeroed pages, at most `PageList::MAX`; `None` if memory runs out.
+    pub fn memory(count: usize, owner: u64) -> Option<Self> {
+        Some(Object::Memory {
+            pages: PageList::allocate(count)?,
+            owner,
+        })
+    }
+
+    /// How many pages a memory object has; 0 for anything else.
+    pub fn page_count(&self) -> usize {
+        match self {
+            Object::Memory { pages, .. } => pages.len(),
+            _ => 0,
         }
-        Some(Object::Memory { pages })
     }
 
-    /// The physical address of each page, for a memory object.
-    pub fn page_addresses(&self) -> impl Iterator<Item = usize> + '_ {
-        let pages = match self {
-            Object::Memory { pages } => &pages[..],
-            _ => &[],
-        };
-        pages.iter().flatten().map(Frame::address)
-    }
-}
-
-fn free(object: Object) {
-    if let Object::Memory { pages } = object {
-        pages.into_iter().flatten().for_each(frames::free);
+    /// The physical address of page `index` of a memory object.
+    pub fn page_address(&self, index: usize) -> usize {
+        match self {
+            Object::Memory { pages, .. } => pages.address(index),
+            _ => panic!("not a memory object"),
+        }
     }
 }
 
@@ -63,16 +56,13 @@ struct Entry {
 pub struct Objects([Option<Entry>; MAX_OBJECTS]);
 
 impl Objects {
-    pub fn new() -> Self {
+    pub const fn new() -> Self {
         Objects([const { None }; MAX_OBJECTS])
     }
 
-    /// Starts with no references. `None`, with `object` destroyed, if full.
+    /// Starts with no references. `None`, with `object` dropped, if full.
     pub fn create(&mut self, object: Object) -> Option<ObjectId> {
-        let Some(slot) = self.0.iter().position(Option::is_none) else {
-            free(object);
-            return None;
-        };
+        let slot = self.0.iter().position(Option::is_none)?;
         self.0[slot] = Some(Entry {
             object,
             references: 0,
@@ -88,6 +78,17 @@ impl Objects {
         Some(&mut self.0.get_mut(id.0)?.as_mut()?.object)
     }
 
+    /// Destroys every object, references or not.
+    pub fn clear(&mut self) {
+        for entry in &mut self.0 {
+            *entry = None;
+        }
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = &Object> {
+        self.0.iter().flatten().map(|entry| &entry.object)
+    }
+
     pub fn acquire(&mut self, id: ObjectId) {
         self.0[id.0].as_mut().expect("no such object").references += 1;
     }
@@ -99,15 +100,8 @@ impl Objects {
         if entry.references > 0 {
             return false;
         }
-        free(self.0[id.0].take().expect("no such object").object);
+        // Dropping it frees its pages.
+        self.0[id.0] = None;
         true
-    }
-}
-
-impl Drop for Objects {
-    fn drop(&mut self) {
-        for entry in self.0.iter_mut().filter_map(Option::take) {
-            free(entry.object);
-        }
     }
 }

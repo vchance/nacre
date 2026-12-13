@@ -27,3 +27,8 @@ bench = false
 name = "intruder"
 test = false
 bench = false
+
+[[bin]]
+name = "heap"
+test = false
+bench = false

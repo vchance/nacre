@@ -19,9 +19,10 @@ mod programs {
     pub const CONSUMER: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/consumer"));
     pub const SPINNER: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/spinner"));
     pub const INTRUDER: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/intruder"));
+    pub const HEAP: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/heap"));
 }
 
-static SCHEDULER: SpinLock<Option<Scheduler>> = SpinLock::new(None);
+static SCHEDULER: SpinLock<Scheduler> = SpinLock::new(Scheduler::new());
 /// Set once the scheduler holds the programs, so the other cores may start.
 static STARTED: AtomicBool = AtomicBool::new(false);
 /// Cores other than core 0 that have run out of work.
@@ -42,14 +43,13 @@ pub fn kmain() -> ! {
     let _ = writeln!(arch::Console, "{cores} cores running");
 
     let before = frames::free_count();
-    // Built in place: the scheduler is large, and copies of it would fill the stack.
-    load_programs(SCHEDULER.lock().insert(Scheduler::new()));
+    load_programs(&mut SCHEDULER.lock());
     STARTED.store(true, Release);
     process::run_core(&SCHEDULER, 0);
     while FINISHED.load(Acquire) < cores - 1 {
         core::hint::spin_loop();
     }
-    drop(SCHEDULER.lock().take());
+    SCHEDULER.lock().clear();
     assert_eq!(frames::free_count(), before, "a program's memory leaked");
     let _ = writeln!(
         arch::Console,
@@ -77,12 +77,12 @@ pub fn secondary(core: usize) -> ! {
 
 fn load_programs(scheduler: &mut Scheduler) {
     let channel = scheduler.create(Object::Endpoint);
-    let ring = scheduler.create(Object::memory(1).expect("out of memory"));
+    let ring = scheduler.create(Object::memory(1, 0).expect("out of memory"));
     let ready = scheduler.create(Object::notification());
     let space = scheduler.create(Object::notification());
     // Slot order must match the constants in the programs. The consumer gets
     // only a way to receive; the producer hands it the rest.
-    let programs: [(&'static str, &[u8], usize, &[(ObjectId, Rights)]); 4] = [
+    let programs: [(&'static str, &[u8], usize, &[(ObjectId, Rights)]); 5] = [
         ("spinner", programs::SPINNER, 0, &[]),
         (
             "producer",
@@ -108,6 +108,7 @@ fn load_programs(scheduler: &mut Scheduler) {
             kmain as *const () as usize,
             &[],
         ),
+        ("heap", programs::HEAP, 0, &[]),
     ];
     for (name, image, argument, capabilities) in programs {
         if let Err(error) = scheduler.spawn(name, image, argument, capabilities) {

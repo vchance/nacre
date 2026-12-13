@@ -18,13 +18,17 @@ use core::sync::atomic::Ordering::{Acquire, Relaxed, Release};
 use crate::arch::{self, Context, Trap};
 use crate::cap::{self, Capability, ObjectId, Rights, rights};
 use crate::elf;
+use crate::frames::PageList;
 use crate::mm::{Kind, PAGE};
 use crate::object::{Object, Objects};
 use crate::space::{AddressSpace, USER_BASE, USER_END};
 use crate::sync::SpinLock;
 
 const MAX_PROCESSES: usize = 8;
-const MAX_MAPPINGS: usize = 4;
+const MAX_MAPPINGS: usize = 16;
+/// Pages of memory objects a process may have created and not yet freed.
+/// Stands in for the budgets of ARCHITECTURE.md section 6.
+const MEMORY_LIMIT: usize = 1024;
 const STACK_PAGES: usize = 4;
 const STACK_TOP: usize = USER_BASE + (1 << 30);
 const MAX_WRITE: usize = 256;
@@ -47,6 +51,8 @@ mod call {
     pub const MAP: u64 = 6;
     /// (slot) -> how many capabilities were deleted
     pub const REVOKE: u64 = 7;
+    /// (pages) -> slot: a new memory object, readable and writable.
+    pub const ALLOCATE: u64 = 8;
 }
 
 mod status {
@@ -57,6 +63,8 @@ mod status {
     /// The object or capability went away.
     pub const GONE: u64 = 4;
     pub const FULL: u64 = 5;
+    pub const NO_MEMORY: u64 = 6;
+    pub const INVALID: u64 = 7;
 }
 
 /// No capability, in SEND's and RECEIVE's slot fields.
@@ -117,6 +125,8 @@ struct Mapping {
 
 struct Process {
     name: &'static str,
+    /// Never reused, unlike its index.
+    serial: u64,
     space: AddressSpace,
     /// Taken out while the process runs on a core.
     context: Option<Context>,
@@ -183,14 +193,10 @@ impl fmt::Display for Cores {
 }
 
 /// Each core runs this until no process is left.
-pub fn run_core(scheduler: &SpinLock<Option<Scheduler>>, core: usize) {
+pub fn run_core(scheduler: &SpinLock<Scheduler>, core: usize) {
     let kernel = arch::paging::active_root();
     loop {
-        let next = scheduler
-            .lock()
-            .as_mut()
-            .expect("no scheduler")
-            .take_next(core);
+        let next = scheduler.lock().take_next(core);
         let Run {
             index,
             root,
@@ -209,16 +215,14 @@ pub fn run_core(scheduler: &SpinLock<Option<Scheduler>>, core: usize) {
         let trap = arch::run(&mut context);
         arch::paging::switch(kernel);
         IN_USER[core].store(false, Release);
-        scheduler
-            .lock()
-            .as_mut()
-            .expect("no scheduler")
-            .finish(index, context, trap);
+        scheduler.lock().finish(index, context, trap);
     }
 }
 
 impl Scheduler {
-    pub fn new() -> Self {
+    /// Constant, so the scheduler, which is large, can be a static: built on
+    /// the stack, it would overflow it.
+    pub const fn new() -> Self {
         Scheduler {
             processes: [const { None }; MAX_PROCESSES],
             objects: Objects::new(),
@@ -226,6 +230,14 @@ impl Scheduler {
             clock: 0,
             next: 0,
         }
+    }
+
+    /// Ends every process and destroys every object, in place.
+    pub fn clear(&mut self) {
+        for process in &mut self.processes {
+            *process = None;
+        }
+        self.objects.clear();
     }
 
     /// Only boot code creates objects for now, so a full table is a bug.
@@ -282,8 +294,11 @@ impl Scheduler {
                 .insert(capability)
                 .map_err(|_| "too many capabilities")?;
         }
+        self.last_id += 1;
+        let serial = self.last_id;
         self.processes[index] = Some(Process {
             name,
+            serial,
             space,
             context: Some(Context::new(entry, STACK_TOP, argument)),
             core: None,
@@ -405,6 +420,7 @@ impl Scheduler {
             call::WAIT => self.wait(i, a),
             call::MAP => self.map(i, a, b),
             call::REVOKE => self.revoke(i, a),
+            call::ALLOCATE => self.allocate(i, a),
             _ => return self.end(i, format_args!("killed: no system call {number}")),
         };
         match reply {
@@ -584,12 +600,7 @@ impl Scheduler {
             .objects
             .get(capability.object)
             .ok_or(status::NO_CAPABILITY)?;
-        let mut frames = [0; crate::object::MAX_PAGES];
-        let mut pages = 0;
-        for (frame, address) in frames.iter_mut().zip(object.page_addresses()) {
-            *frame = address;
-            pages += 1;
-        }
+        let pages = object.page_count();
         let address = usize::try_from(address).map_err(|_| status::BAD_ADDRESS)?;
         let end = address
             .checked_add(pages * PAGE)
@@ -603,13 +614,14 @@ impl Scheduler {
             Kind::ReadOnly
         };
 
-        let process = self.process(i);
+        let process = self.processes[i].as_mut().expect("no such process");
         let free = process
             .mappings
             .iter()
             .position(Option::is_none)
             .ok_or(status::FULL)?;
-        for (k, &frame) in frames[..pages].iter().enumerate() {
+        for k in 0..pages {
+            let frame = object.page_address(k);
             if process
                 .space
                 .map_shared(address + k * PAGE, frame, kind)
@@ -629,6 +641,37 @@ impl Scheduler {
         });
         self.objects.acquire(capability.object);
         DONE
+    }
+
+    /// Creates a memory object of `pages` pages, charged to process `i`, and
+    /// gives it a capability with the read and write rights.
+    fn allocate(&mut self, i: usize, pages: u64) -> Reply {
+        let pages = usize::try_from(pages)
+            .ok()
+            .filter(|p| (1..=PageList::MAX).contains(p))
+            .ok_or(status::INVALID)?;
+        let serial = self.process(i).serial;
+        let held: usize = self
+            .objects
+            .iter()
+            .filter(|o| matches!(o, Object::Memory { owner, .. } if *owner == serial))
+            .map(Object::page_count)
+            .sum();
+        if held + pages > MEMORY_LIMIT {
+            return Err(status::NO_MEMORY);
+        }
+        if self.process(i).capabilities.is_full() {
+            return Err(status::FULL);
+        }
+        let object = Object::memory(pages, serial).ok_or(status::NO_MEMORY)?;
+        let object = self.objects.create(object).ok_or(status::FULL)?;
+        let capability = self.new_capability(object, rights::READ | rights::WRITE, None);
+        let slot = self
+            .process(i)
+            .capabilities
+            .insert(capability)
+            .map_err(status_of)?;
+        Ok(Some([status::OK, slot as u64, 0]))
     }
 
     /// Deletes every capability derived, directly or not, from the one in

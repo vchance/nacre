@@ -1,0 +1,199 @@
+//! The program's heap, so `Box`, `Vec`, `String` and the rest of `alloc` work.
+//!
+//! Memory comes from the kernel in memory objects, mapped one after another
+//! from `BASE` up, each twice the size of the last (up to 2 MiB). Small blocks,
+//! up to 2 KiB, come in power-of-two size classes with a free list each.
+//! Larger ones are whole pages, reused first fit. Free blocks are not merged.
+
+use core::alloc::{GlobalAlloc, Layout};
+use core::ptr::null_mut;
+use core::sync::atomic::{AtomicBool, Ordering::Acquire, Ordering::Release};
+
+use crate::{allocate, map};
+
+/// Where the heap starts, and how far it may grow.
+pub const BASE: usize = 0x4000_2000_0000;
+const LIMIT: usize = BASE + (1 << 30);
+const PAGE: usize = 4096;
+/// The largest small block; larger ones are whole pages.
+const SMALL: usize = 2048;
+/// 16, 32, ... 2048 bytes.
+const CLASSES: usize = 8;
+const FIRST_GROWTH: usize = 16;
+/// The kernel's limit on one memory object.
+const MAX_GROWTH: usize = 512;
+
+struct Large {
+    next: *mut Large,
+    pages: usize,
+}
+
+struct State {
+    /// Everything below is handed out or in a free list.
+    next: usize,
+    /// Everything below is mapped.
+    end: usize,
+    growth: usize,
+    small: [*mut usize; CLASSES],
+    large: *mut Large,
+}
+
+pub struct Heap {
+    locked: AtomicBool,
+    state: core::cell::UnsafeCell<State>,
+}
+
+// SAFETY: `locked` gives one caller at a time the state.
+unsafe impl Sync for Heap {}
+
+#[global_allocator]
+static HEAP: Heap = Heap {
+    locked: AtomicBool::new(false),
+    state: core::cell::UnsafeCell::new(State {
+        next: BASE,
+        end: BASE,
+        growth: FIRST_GROWTH,
+        small: [null_mut(); CLASSES],
+        large: null_mut(),
+    }),
+};
+
+/// How many bytes of heap are mapped.
+pub fn mapped() -> usize {
+    HEAP.with(|state| state.end - BASE)
+}
+
+impl Heap {
+    fn with<T>(&self, f: impl FnOnce(&mut State) -> T) -> T {
+        while self
+            .locked
+            .compare_exchange_weak(false, true, Acquire, Acquire)
+            .is_err()
+        {
+            core::hint::spin_loop();
+        }
+        // SAFETY: the lock is held.
+        let result = f(unsafe { &mut *self.state.get() });
+        self.locked.store(false, Release);
+        result
+    }
+}
+
+/// The size class for a small block, or `None` for a large one.
+fn class(layout: Layout) -> Option<usize> {
+    let size = layout.size().max(layout.align()).max(16);
+    (size <= SMALL).then(|| size.next_power_of_two().trailing_zeros() as usize - 4)
+}
+
+fn pages(layout: Layout) -> usize {
+    layout.size().max(1).div_ceil(PAGE)
+}
+
+impl State {
+    /// Maps at least `bytes` more, in as few memory objects as it can.
+    fn grow(&mut self, bytes: usize) -> bool {
+        let mut needed = bytes.div_ceil(PAGE);
+        while needed > 0 {
+            let mut pages = self.growth.max(needed).min(MAX_GROWTH);
+            if self.end + pages * PAGE > LIMIT {
+                return false;
+            }
+            let slot = match allocate(pages) {
+                Ok(slot) => slot,
+                // Near the limit, ask for only what is needed.
+                Err(_) if pages > needed.min(MAX_GROWTH) => {
+                    pages = needed.min(MAX_GROWTH);
+                    match allocate(pages) {
+                        Ok(slot) => slot,
+                        Err(_) => return false,
+                    }
+                }
+                Err(_) => return false,
+            };
+            if map(slot, self.end).is_err() {
+                return false;
+            }
+            self.end += pages * PAGE;
+            self.growth = (self.growth * 2).min(MAX_GROWTH);
+            needed = needed.saturating_sub(pages);
+        }
+        true
+    }
+
+    /// Takes `bytes` at `align` from the unused end of the heap.
+    fn carve(&mut self, bytes: usize, align: usize) -> *mut u8 {
+        let start = self.next.next_multiple_of(align);
+        let end = start + bytes;
+        if end > self.end && !self.grow(end - self.end) {
+            return null_mut();
+        }
+        self.next = end;
+        start as *mut u8
+    }
+
+    fn allocate(&mut self, layout: Layout) -> *mut u8 {
+        if let Some(class) = class(layout) {
+            let head = self.small[class];
+            if head.is_null() {
+                let size = 16 << class;
+                return self.carve(size, size);
+            }
+            // SAFETY: free small blocks hold the next one's address.
+            self.small[class] = unsafe { *head } as *mut usize;
+            return head as *mut u8;
+        }
+        let pages = pages(layout);
+        let mut link: *mut *mut Large = &mut self.large;
+        // SAFETY: free large blocks hold a `Large`, linked from `self.large`.
+        unsafe {
+            while !(*link).is_null() {
+                let block = *link;
+                if (*block).pages >= pages && (block as usize) % layout.align() == 0 {
+                    *link = (*block).next;
+                    let rest = (*block).pages - pages;
+                    if rest > 0 {
+                        let tail = (block as usize + pages * PAGE) as *mut Large;
+                        tail.write(Large {
+                            next: self.large,
+                            pages: rest,
+                        });
+                        self.large = tail;
+                    }
+                    return block as *mut u8;
+                }
+                link = &raw mut (*block).next;
+            }
+        }
+        self.carve(pages * PAGE, layout.align().max(PAGE))
+    }
+
+    fn free(&mut self, block: *mut u8, layout: Layout) {
+        if let Some(class) = class(layout) {
+            // SAFETY: the block is at least 16 bytes and ours again.
+            unsafe { (block as *mut usize).write(self.small[class] as usize) };
+            self.small[class] = block as *mut usize;
+        } else {
+            let block = block as *mut Large;
+            // SAFETY: the block is whole pages and ours again.
+            unsafe {
+                block.write(Large {
+                    next: self.large,
+                    pages: pages(layout),
+                })
+            };
+            self.large = block;
+        }
+    }
+}
+
+// SAFETY: blocks are mapped, aligned as asked, at least as large as asked, and
+// handed out once until freed.
+unsafe impl GlobalAlloc for Heap {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        self.with(|state| state.allocate(layout))
+    }
+
+    unsafe fn dealloc(&self, block: *mut u8, layout: Layout) {
+        self.with(|state| state.free(block, layout));
+    }
+}
