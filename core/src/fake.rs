@@ -36,6 +36,8 @@ thread_local! {
     static SYNCED: RefCell<Vec<(usize, usize)>> = const { RefCell::new(Vec::new()) };
     /// What the scheduler asked the host to do, for tests to look at.
     static HOST: RefCell<HostLog> = const { RefCell::new(HostLog::new()) };
+    /// The monotonic clock, in nanoseconds; it moves only when a test says.
+    static CLOCK: Cell<u64> = const { Cell::new(1_000) };
 }
 
 /// What `Fake`, as a scheduler host, was asked for.
@@ -46,6 +48,8 @@ struct HostLog {
     unmapped: Vec<(usize, Option<usize>)>,
     started: Vec<usize>,
     deactivations: usize,
+    /// What the scheduler asked to be woken for: (core, thread, epoch, time).
+    deadlines: Vec<(usize, usize, u64, u64)>,
 }
 
 impl HostLog {
@@ -57,6 +61,7 @@ impl HostLog {
             unmapped: Vec::new(),
             started: Vec::new(),
             deactivations: 0,
+            deadlines: Vec::new(),
         }
     }
 }
@@ -108,6 +113,7 @@ impl World {
         MACHINE.set(Some((base, allocator)));
         SYNCED.with(|synced| synced.borrow_mut().clear());
         HOST.with(|host| *host.borrow_mut() = HostLog::new());
+        CLOCK.set(1_000);
         World {
             memory,
             frames: allocator,
@@ -159,6 +165,35 @@ impl World {
     /// How often the scheduler stopped using a process's page tables.
     pub fn deactivations(&self) -> usize {
         HOST.with(|host| host.borrow().deactivations)
+    }
+
+    /// The time on the machine's clock, in nanoseconds.
+    pub fn now(&self) -> u64 {
+        CLOCK.get()
+    }
+
+    /// Moves the clock on by `nanoseconds`.
+    pub fn advance(&self, nanoseconds: u64) {
+        CLOCK.set(CLOCK.get() + nanoseconds);
+    }
+
+    /// The deadlines the scheduler asked to be woken at and nobody has taken
+    /// yet, as (core, thread, epoch, time), in the order asked.
+    pub fn deadlines(&self) -> Vec<(usize, usize, u64, u64)> {
+        HOST.with(|host| host.borrow().deadlines.clone())
+    }
+
+    /// Takes the deadlines that have come, earliest first, as (thread, epoch).
+    pub fn take_due(&self) -> Vec<(usize, u64)> {
+        let now = CLOCK.get();
+        HOST.with(|host| {
+            let mut host = host.borrow_mut();
+            let (mut due, later): (Vec<_>, Vec<_>) =
+                host.deadlines.drain(..).partition(|d| d.3 <= now);
+            host.deadlines = later;
+            due.sort_by_key(|d| d.3);
+            due.into_iter().map(|d| (d.1, d.2)).collect()
+        })
     }
 
     /// The ranges passed to `sync_code` so far, as (address, length).
@@ -287,5 +322,17 @@ impl Host for Fake {
 
     fn exit_detail(_index: usize, out: &mut dyn fmt::Write) -> fmt::Result {
         out.write_str("on the fake machine")
+    }
+
+    fn now() -> u64 {
+        CLOCK.get()
+    }
+
+    fn deadline(core: usize, thread: usize, epoch: u64, deadline: u64) {
+        HOST.with(|host| {
+            host.borrow_mut()
+                .deadlines
+                .push((core, thread, epoch, deadline));
+        });
     }
 }

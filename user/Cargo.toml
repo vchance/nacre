@@ -37,3 +37,8 @@ bench = false
 name = "fuzzer"
 test = false
 bench = false
+
+[[bin]]
+name = "clock"
+test = false
+bench = false

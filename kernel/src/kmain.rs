@@ -22,6 +22,7 @@ mod programs {
     pub const INTRUDER: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/intruder"));
     pub const HEAP: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/heap"));
     pub const FUZZER: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/fuzzer"));
+    pub const CLOCK: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/clock"));
 }
 
 /// Pages each program may have the kernel use for it: 4 MiB.
@@ -94,7 +95,7 @@ fn load_programs(scheduler: &mut Scheduler) {
     let space = scheduler.create(Object::notification());
     // Slot order must match the constants in the programs. The consumer gets
     // only a way to receive; the producer hands it the rest.
-    let programs: [(&'static str, &[u8], usize, &[(ObjectId, Rights)]); 7] = [
+    let programs: [(&'static str, &[u8], usize, &[(ObjectId, Rights)]); 8] = [
         ("spinner", programs::SPINNER, 0, &[]),
         (
             "producer",
@@ -124,6 +125,7 @@ fn load_programs(scheduler: &mut Scheduler) {
         // Its argument seeds its random numbers.
         ("fuzzer", programs::FUZZER, 0x5eed, &[]),
         ("fuzzer", programs::FUZZER, 0xc0ffee, &[]),
+        ("clock", programs::CLOCK, 0, &[]),
     ];
     for (name, image, argument, capabilities) in programs {
         let budget = scheduler.create(Object::budget(BUDGET));

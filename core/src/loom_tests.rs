@@ -7,9 +7,11 @@ use loom::sync::atomic::AtomicUsize;
 use loom::sync::atomic::Ordering::{Acquire, Relaxed, Release, SeqCst};
 use loom::thread;
 
+use crate::ipc::{Notification, Threads};
 use crate::queue::RunQueues;
 use crate::shootdown::{NOWHERE, Shootdown};
 use crate::sync::{SpinLock, spin_hint};
+use crate::timer::{Entry, Timers};
 
 /// Runs `body` under every interleaving with at most two forced preemptions,
 /// which is where nearly all concurrency bugs are, and room for the lock's spin.
@@ -210,5 +212,139 @@ fn loom_a_sleeper_is_woken_at_the_end() {
             ended || KICKED.load(std::sync::atomic::Ordering::SeqCst) & 2 != 0,
             "it would sleep with nothing left to wake it"
         );
+    });
+}
+
+/// What the scheduler's lock guards in the model of a deadline: one thread,
+/// one notification, and how the thread was woken.
+struct Waiting {
+    threads: Threads<1>,
+    notification: Notification,
+    /// Wake-ups that reached the thread: by signal, by deadline.
+    signalled: usize,
+    timed_out: usize,
+}
+
+impl Waiting {
+    /// What a signal does: sets the bit, and wakes the waiter if there is one.
+    fn signal(&mut self) -> bool {
+        self.notification.signal(1);
+        let woken = self.notification.next_waiter(&mut self.threads).is_some();
+        self.signalled += usize::from(woken);
+        woken
+    }
+
+    /// What the scheduler does when an entry comes due.
+    fn timeout(&mut self, thread: usize, epoch: u64) {
+        if self.threads.is_waiting(thread, epoch) {
+            self.notification.remove(&mut self.threads, thread);
+            self.timed_out += 1;
+        }
+    }
+}
+
+/// A thread waits with a deadline on core 0. Core 1 signals the notification
+/// while core 0's timer fires: whichever way they interleave, the thread is
+/// woken once, by one of them, and the bit is collected if the signal did it
+/// and left pending if the deadline did.
+#[test]
+fn loom_a_signal_racing_a_deadline_wakes_once() {
+    check(|| {
+        let mut waiting = Waiting {
+            threads: Threads::new(),
+            notification: Notification::new(),
+            signalled: 0,
+            timed_out: 0,
+        };
+        let epoch = waiting
+            .notification
+            .queue_waiter(&mut waiting.threads, 0, 0);
+        let timers = Arc::new(Timers::<1, 1>::new());
+        timers.insert(
+            0,
+            Entry {
+                deadline: 100,
+                thread: 0,
+                epoch,
+            },
+        );
+        let machine = Arc::new(SpinLock::new(waiting));
+        let signaller = {
+            let machine = machine.clone();
+            thread::spawn(move || {
+                machine.lock().signal();
+            })
+        };
+        // Core 0's timer interrupt: takes the entry, lets go of the timer
+        // queue, then wakes under the scheduler's lock.
+        if let Some(entry) = timers.pop_due(0, 100) {
+            machine.lock().timeout(entry.thread, entry.epoch);
+        }
+        signaller.join().unwrap();
+        let waiting = machine.lock();
+        assert_eq!(waiting.signalled + waiting.timed_out, 1, "woken once");
+        assert!(!waiting.threads.is_queued(0));
+        assert_eq!(
+            waiting.notification.pending(),
+            waiting.timed_out as u64,
+            "the bit is taken exactly when the signal woke it"
+        );
+        assert_eq!(timers.earliest(0), None);
+    });
+}
+
+/// The deadline of a wait that a signal ended, coming after the thread has
+/// waited again, does not touch the new wait.
+#[test]
+fn loom_a_late_deadline_does_not_wake_the_next_wait() {
+    check(|| {
+        let mut waiting = Waiting {
+            threads: Threads::new(),
+            notification: Notification::new(),
+            signalled: 0,
+            timed_out: 0,
+        };
+        let first = waiting
+            .notification
+            .queue_waiter(&mut waiting.threads, 0, 0);
+        let timers = Arc::new(Timers::<1, 1>::new());
+        timers.insert(
+            0,
+            Entry {
+                deadline: 100,
+                thread: 0,
+                epoch: first,
+            },
+        );
+        let machine = Arc::new(SpinLock::new(waiting));
+        let signaller = {
+            let machine = machine.clone();
+            thread::spawn(move || {
+                let mut waiting = machine.lock();
+                if waiting.signal() {
+                    // Woken, it runs, and waits again with no deadline.
+                    let Waiting {
+                        threads,
+                        notification,
+                        ..
+                    } = &mut *waiting;
+                    notification.queue_waiter(threads, 0, 0);
+                }
+            })
+        };
+        if let Some(entry) = timers.pop_due(0, 100) {
+            machine.lock().timeout(entry.thread, entry.epoch);
+        }
+        signaller.join().unwrap();
+        let waiting = machine.lock();
+        if waiting.signalled == 1 {
+            // The signal won; the old deadline must have left it waiting.
+            assert_eq!(waiting.timed_out, 0);
+            assert!(waiting.threads.is_queued(0));
+        } else {
+            // The deadline won and the bit stays.
+            assert_eq!(waiting.timed_out, 1);
+            assert_eq!(waiting.notification.pending(), 1);
+        }
     });
 }

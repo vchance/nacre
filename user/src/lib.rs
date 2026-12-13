@@ -32,6 +32,8 @@ pub enum Error {
     OutOfMemory,
     /// An argument the kernel does not accept.
     Invalid,
+    /// The deadline came before what the call waited for.
+    TimedOut,
     Unknown(u64),
 }
 
@@ -61,6 +63,7 @@ mod call {
     pub const CREATE: u64 = 10;
     pub const DELETE: u64 = 11;
     pub const DERIVE: u64 = 12;
+    pub const CLOCK: u64 = 13;
 }
 
 /// No capability.
@@ -134,6 +137,7 @@ pub fn check(status: u64) -> Result<(), Error> {
         5 => Err(Error::Full),
         6 => Err(Error::OutOfMemory),
         7 => Err(Error::Invalid),
+        8 => Err(Error::TimedOut),
         other => Err(Error::Unknown(other)),
     }
 }
@@ -173,9 +177,26 @@ pub fn signal(notification: u64) -> Result<(), Error> {
     syscall(call::SIGNAL, [notification, 0, 0, 0]).map(drop)
 }
 
+/// The deadline that never comes.
+pub const NEVER: u64 = u64::MAX;
+
 /// Waits until the notification has been signalled, and clears it.
 pub fn wait(notification: u64) -> Result<u64, Error> {
-    syscall(call::WAIT, [notification, 0, 0, 0]).map(|[bits, _]| bits)
+    wait_until(notification, 0, NEVER)
+}
+
+/// Waits until a bit in `mask` (any bit, if it is zero) of the notification
+/// is set, and clears and returns the bits of the mask that were. Gives up
+/// with `TimedOut` at `deadline`, a time on the clock `clock` reads: with a
+/// deadline that has passed, as 0 has, it does not wait, but still takes bits
+/// that are there.
+pub fn wait_until(notification: u64, mask: u64, deadline: u64) -> Result<u64, Error> {
+    syscall(call::WAIT, [notification, mask, 0, deadline]).map(|[bits, _]| bits)
+}
+
+/// The kernel's monotonic clock, in nanoseconds.
+pub fn clock() -> u64 {
+    syscall(call::CLOCK, [0; 4]).map_or(0, |[now, _]| now)
 }
 
 /// Maps a memory object at `address`, writable if the capability allows it.

@@ -1,19 +1,20 @@
 //! The local APIC: its timer, interrupts between cores, and waking cores. The
 //! legacy interrupt controller is masked.
 //!
-//! The timer is a one-shot, armed for a program's slice and off otherwise.
-//! With the TSC-deadline mode it compares the time stamp counter with a
-//! deadline; without, it counts the APIC timer's own clock down. Neither
-//! frequency is known, so core 0 measures both against the legacy interval
-//! timer, whose 1.19 MHz clock every PC has had since the first, over a
-//! centisecond at start-up. Values that cannot be measured fall back to
-//! guesses that make slices longer or shorter, never wrong.
+//! The timer is a one-shot, armed for a time and off otherwise. With the
+//! TSC-deadline mode it compares the time stamp counter with a deadline;
+//! without, it counts the APIC timer's own clock down. The kernel's clock is
+//! the time stamp counter, in nanoseconds. Neither frequency is known, so core
+//! 0 measures both against the legacy interval timer, whose 1.19 MHz clock
+//! every PC has had since the first, over a centisecond at start-up. Values
+//! that cannot be measured fall back to guesses that make slices and deadlines
+//! longer or shorter, never wrong, though the clock then runs fast or slow.
 
 use core::arch::asm;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering::Relaxed};
 
 use super::smp::MAX_CORES;
-use crate::arch::TIME_SLICE_US;
+use nacre_core::timer::scale;
 
 pub const VECTOR: u64 = 0x20;
 /// Sent by one core to make another leave the program it runs.
@@ -30,9 +31,12 @@ static X2APIC: AtomicBool = AtomicBool::new(false);
 static IDS: [AtomicU32; MAX_CORES] = [const { AtomicU32::new(u32::MAX) }; MAX_CORES];
 /// Whether the timer uses the TSC-deadline mode.
 static DEADLINE_MODE: AtomicBool = AtomicBool::new(false);
-/// Time stamp counter ticks, or APIC timer counts, in one slice.
-static SLICE: AtomicU64 = AtomicU64::new(0);
-/// Per core: how many slices ended.
+const NANOSECONDS: u64 = 1_000_000_000;
+/// Time stamp counter ticks in a second, and APIC timer counts in a second.
+/// Until measured, the guesses `calibrate` falls back to.
+static TSC_HZ: AtomicU64 = AtomicU64::new(2_000_000_000);
+static APIC_HZ: AtomicU64 = AtomicU64::new(62_500_000);
+/// Per core: how many times the timer interrupted.
 static TICKS: [AtomicU64; MAX_CORES] = [const { AtomicU64::new(0) }; MAX_CORES];
 
 fn read_msr(msr: u32) -> u64 {
@@ -140,7 +144,7 @@ fn pit_window() -> bool {
     false
 }
 
-/// Core 0, once: chooses the timer's mode and measures a slice in its units.
+/// Core 0, once: chooses the timer's mode and measures the clocks' frequencies.
 fn calibrate() {
     // CPUID.1:ECX bit 24: the TSC-deadline mode.
     let ecx: u32;
@@ -170,16 +174,11 @@ fn calibrate() {
         )
     } else {
         // 2 GHz, and 62.5 MHz, which is 1 GHz at divide 16: wrong by a small
-        // factor on most machines, which only changes the slice's length.
+        // factor on most machines, which only changes how long slices and deadlines are.
         (2_000_000_000, 62_500_000)
     };
-    let per_second = if DEADLINE_MODE.load(Relaxed) {
-        per_second_tsc
-    } else {
-        per_second_apic
-    };
-    let slice = (per_second * TIME_SLICE_US / 1_000_000).clamp(1, u32::MAX.into());
-    SLICE.store(slice, Relaxed);
+    TSC_HZ.store(per_second_tsc.clamp(1, u32::MAX.into()), Relaxed);
+    APIC_HZ.store(per_second_apic.clamp(1, u32::MAX.into()), Relaxed);
 }
 
 /// Every core: its timer, off, and its entry in the table of cores.
@@ -203,25 +202,34 @@ pub fn start_core(core: usize) {
     // The LVT write must be visible before the deadline MSR is written.
     // SAFETY: a barrier only.
     unsafe { asm!("mfence", options(nostack)) };
-    disarm_slice();
+    disarm_timer();
 }
 
-/// Starts a slice unless one is running, or has run out and not yet been taken
-/// as an interrupt. Not restarted at each system call, so a program that makes
-/// them cannot keep the CPU by it.
-pub fn arm_slice() {
-    let slice = SLICE.load(Relaxed);
+/// The time stamp counter, in nanoseconds since it started.
+pub fn now_ns() -> u64 {
+    scale(timestamp(), NANOSECONDS, TSC_HZ.load(Relaxed))
+}
+
+/// Sets the timer to interrupt at `at`, a time on the clock `now_ns` reads; a
+/// time that has passed interrupts at once. Replaces whatever it was set for.
+pub fn arm_timer(at: u64) {
+    let tsc_hz = TSC_HZ.load(Relaxed);
     if DEADLINE_MODE.load(Relaxed) {
-        if read_msr(TSC_DEADLINE) == 0 {
-            write_msr(TSC_DEADLINE, timestamp() + slice);
-        }
-    } else if read(0x390) == 0 {
-        write(0x380, slice as u32);
+        // Zero would disarm it, and that time is long past.
+        write_msr(TSC_DEADLINE, scale(at, tsc_hz, NANOSECONDS).max(1));
+    } else {
+        // The APIC counts a duration, down from what it is given, which is at
+        // most what a register holds: later than that is a spurious interrupt
+        // at the most, which the scheduler arms again.
+        let left = at.saturating_sub(now_ns());
+        let count = scale(left, APIC_HZ.load(Relaxed), NANOSECONDS);
+        write(0x380, count.clamp(1, u32::MAX.into()) as u32);
     }
 }
 
-/// Cancels the slice; a core that sleeps must not wake for it.
-pub fn disarm_slice() {
+/// Cancels the timer; a core that sleeps must not wake for it, unless it set
+/// it for something.
+pub fn disarm_timer() {
     if DEADLINE_MODE.load(Relaxed) {
         write_msr(TSC_DEADLINE, 0);
     } else {
@@ -247,7 +255,7 @@ pub fn idle() {
     unsafe { asm!("sti", "hlt", "cli", options(nomem, nostack)) };
 }
 
-/// How many slices ended on `core`.
+/// How many times the timer interrupted `core`.
 pub fn ticks(core: usize) -> u64 {
     TICKS[core].load(Relaxed)
 }

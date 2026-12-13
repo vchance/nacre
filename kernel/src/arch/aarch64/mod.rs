@@ -112,7 +112,9 @@ pub fn meltdown() -> &'static str {
 
 pub use paging::free_memory;
 pub use smp::{MAX_CORES, start_cores};
-pub use timer::{arm_slice, disarm_slice, idle, interrupt_core, start as start_timer, ticks};
+pub use timer::{
+    arm_timer, disarm_timer, idle, interrupt_core, now_ns, start as start_timer, ticks,
+};
 pub use user::{Context, run, sync_code};
 
 fn core_id() -> usize {

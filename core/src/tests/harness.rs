@@ -212,6 +212,15 @@ impl Rig {
         }
     }
 
+    /// Lets `nanoseconds` pass, and wakes whoever's deadline has come.
+    pub fn advance(&mut self, nanoseconds: u64) {
+        self.world.advance(nanoseconds);
+        for (thread, epoch) in self.world.take_due() {
+            self.scheduler.timeout(thread, epoch);
+        }
+        self.collect();
+    }
+
     /// The results process `p` was woken with, if it was; it then runs again.
     pub fn woken(&mut self, p: usize) -> Option<[u64; 3]> {
         self.woken[p].take()
@@ -228,6 +237,11 @@ impl Rig {
             Outcome::Reply(values) if values[0] == status::OK => values,
             other => panic!("call {number} {args:?} gave {other:?}"),
         }
+    }
+
+    /// Whether some process waits with a deadline.
+    pub fn has_deadlines(&self) -> bool {
+        self.scheduler.has_deadlines()
     }
 
     pub fn alive(&self, p: usize) -> bool {

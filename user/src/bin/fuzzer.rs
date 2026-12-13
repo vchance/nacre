@@ -4,15 +4,17 @@
 //! exist, for which the kernel ends it.
 //!
 //! It holds no endpoint or notification, so no call can block; it gains memory
-//! objects and budgets as it goes.
+//! objects and budgets as it goes, and endpoints and notifications that only it
+//! can reach. Sending and receiving on those would wait for ever, so it does
+//! not; waiting is safe, since it gives every wait a deadline.
 #![no_std]
 #![no_main]
 
-use user::{BUDGET, Error, allocate, check, println, syscall, syscall8};
+use user::{BUDGET, Error, allocate, check, clock, println, syscall, syscall8};
 
 const CALLS: u32 = 50_000;
 /// The system calls it tries: everything but exit.
-const NUMBERS: [u64; 12] = [0, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12];
+const NUMBERS: [u64; 13] = [0, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13];
 const USER_BASE: u64 = 0x4000_0000_0000;
 const USER_END: u64 = USER_BASE + (1 << 39);
 /// Values that tend to break arithmetic and bounds checks.
@@ -124,8 +126,17 @@ fn main(seed: usize) {
             .checked_shl(args[0] as u32)
             .filter(|_| args[0] < 32)
             .unwrap_or(0);
-        if matches!(number, 2 | 3 | 5) && own & slot != 0 {
+        if matches!(number, 2 | 3) && own & slot != 0 {
             continue;
+        }
+        // A wait gets a deadline, never one that would wait for ever: none at
+        // all, one that has passed, or one a little way off.
+        if number == 5 {
+            args[3] = match random.next() % 3 {
+                0 => 0,
+                1 => clock().saturating_sub(1),
+                _ => clock() + 50_000,
+            };
         }
         let results = syscall8(number, args);
         let result = check(results[0]);

@@ -29,6 +29,7 @@ use crate::ipc::{Endpoint, Notification, Parcel, Threads};
 use crate::mm::{Kind, PAGE};
 use crate::object::{ChargeError, Object, Objects};
 use crate::space::{AddressSpace, MapError, USER_BASE, USER_END};
+use crate::timer::NEVER;
 
 pub const MAX_PROCESSES: usize = 8;
 /// How many words a system call takes and returns: every call has room for
@@ -76,6 +77,14 @@ pub trait Host: Arch {
     fn started(index: usize);
     /// Says how process `index` ran, for the line logged when it exits.
     fn exit_detail(index: usize, out: &mut dyn fmt::Write) -> fmt::Result;
+    /// The monotonic clock, in nanoseconds. It never goes back, and every core
+    /// sees the same one.
+    fn now() -> u64;
+    /// Process `thread`, which blocked on `core` in the wait numbered `epoch`,
+    /// is to be woken at `deadline` if nothing has by then: the host calls
+    /// `Scheduler::timeout` with the same `thread` and `epoch` once the time
+    /// has come, on any core, and need not take the entry back.
+    fn deadline(core: usize, thread: usize, epoch: u64, deadline: u64);
 }
 
 /// What brought a process back to the kernel, apart from the timer, which is
@@ -123,7 +132,9 @@ pub mod call {
     pub const RECEIVE: u64 = 3;
     /// (notification)
     pub const SIGNAL: u64 = 4;
-    /// (notification) -> bits
+    /// (notification, mask: 0 for every bit, -, deadline: the time to give up,
+    /// in nanoseconds on the clock; 0 does not wait, `NEVER` waits for ever)
+    /// -> bits
     pub const WAIT: u64 = 5;
     /// (memory, address)
     pub const MAP: u64 = 6;
@@ -142,6 +153,8 @@ pub mod call {
     /// capability for the same object, with fewer rights, and a badge if the
     /// source has none.
     pub const DERIVE: u64 = 12;
+    /// () -> nanoseconds on the monotonic clock
+    pub const CLOCK: u64 = 13;
 }
 
 pub mod status {
@@ -154,6 +167,8 @@ pub mod status {
     pub const FULL: u64 = 5;
     pub const NO_MEMORY: u64 = 6;
     pub const INVALID: u64 = 7;
+    /// The deadline came before what the call waited for.
+    pub const TIMED_OUT: u64 = 8;
 }
 
 /// No capability, in SEND's and RECEIVE's slot fields.
@@ -222,6 +237,8 @@ pub struct Process<H: Host> {
     pub capabilities: cap::Table,
     pub mappings: [Option<Mapping>; MAX_MAPPINGS],
     pub state: State,
+    /// Whether it waits with a deadline, which will wake it.
+    timed: bool,
 }
 
 fn is_endpoint<H: Host>(object: &Object<H>) -> bool {
@@ -381,6 +398,7 @@ impl<H: Host> Scheduler<H> {
             capabilities: table,
             mappings: [None; MAX_MAPPINGS],
             state: State::Ready,
+            timed: false,
         });
         // Cores may still cache translations of the last process with its tag.
         H::started(index);
@@ -443,7 +461,9 @@ impl<H: Host> Scheduler<H> {
     /// Makes blocked process `i` runnable, with `values` as its system call's
     /// result, on the queue of the core it last ran on.
     fn wake(&mut self, i: usize, values: Results) {
-        self.process(i).state = State::Ready;
+        let process = self.process(i);
+        process.state = State::Ready;
+        process.timed = false;
         self.reply(i, values);
         if self.current == Some(i) || self.ending_all {
             // Its own core runs on with it, or it is about to be ended.
@@ -494,7 +514,7 @@ impl<H: Host> Scheduler<H> {
             call::SEND => self.send(i, a, b, c, d),
             call::RECEIVE => self.receive(i, a),
             call::SIGNAL => self.signal(i, a),
-            call::WAIT => self.wait(i, a),
+            call::WAIT => self.wait(i, a, b, d),
             call::MAP => self.map(i, a, b),
             call::REVOKE => self.revoke(i, a),
             call::ALLOCATE => self.allocate(i, a, b),
@@ -502,6 +522,7 @@ impl<H: Host> Scheduler<H> {
             call::CREATE => self.create_object(i, a, b),
             call::DELETE => self.delete(i, a),
             call::DERIVE => self.derive_capability(i, a, b, c),
+            call::CLOCK => Ok(Some([status::OK, H::now(), 0, 0])),
             _ => return self.end(i, format_args!("killed: no system call {number}")),
         };
         match reply {
@@ -673,18 +694,46 @@ impl<H: Host> Scheduler<H> {
         DONE
     }
 
-    fn wait(&mut self, i: usize, slot: u64) -> Reply {
+    /// Collects the bits of `mask` (all, if it is zero) that are set, or
+    /// waits for one until `deadline`.
+    fn wait(&mut self, i: usize, slot: u64, mask: u64, deadline: u64) -> Reply {
         let object = self
             .capability(i, slot, rights::WAIT, is_notification::<H>)?
             .object;
         let (notification, threads) = self.notification(object);
-        let bits = notification.take(0);
+        let bits = notification.take(mask);
         if bits != 0 {
             return Ok(Some([status::OK, bits, 0, 0]));
         }
-        notification.queue_waiter(threads, i, 0);
-        self.process(i).state = State::Waiting(object);
+        // A deadline already past means not to wait.
+        if deadline != NEVER && deadline <= H::now() {
+            return Err(status::TIMED_OUT);
+        }
+        let epoch = notification.queue_waiter(threads, i, mask);
+        let process = self.process(i);
+        process.state = State::Waiting(object);
+        if deadline != NEVER {
+            process.timed = true;
+            H::deadline(process.last_core, i, epoch, deadline);
+        }
         Ok(None)
+    }
+
+    /// The deadline of the wait numbered `epoch` of process `i` has come:
+    /// wakes it with `TIMED_OUT`, unless it has been woken since, or is
+    /// waiting again, or is another process, which the epoch says.
+    pub fn timeout(&mut self, i: usize, epoch: u64) {
+        if self.processes[i].is_none() || !self.threads.is_waiting(i, epoch) {
+            return;
+        }
+        self.stop_waiting(i);
+        self.wake(i, [status::TIMED_OUT, 0, 0, 0]);
+    }
+
+    /// Whether some process waits for a deadline, so that it will be woken
+    /// though nothing is running and nothing is runnable.
+    pub fn has_deadlines(&self) -> bool {
+        self.processes.iter().flatten().any(|p| p.timed)
     }
 
     /// Maps every page of a memory object, writable only with the write right.

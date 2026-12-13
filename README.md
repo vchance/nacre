@@ -67,6 +67,9 @@ numbers cores by affinity level 0), and it starts cores with PSCI through
       arch.rs              the trait that is the boundary with a machine
       cap.rs               capability tables and rights
       object.rs            endpoints, notifications, memory, budgets
+      ipc.rs               who waits on which endpoint or notification, in what
+                           order, and which wake-ups are still wanted
+      timer.rs             the per-core deadline queues
       frames.rs            free memory allocator, page lists
       mm.rs                page table building
       space.rs             a program's address space
@@ -93,15 +96,19 @@ numbers cores by affinity level 0), and it starts cores with PSCI through
 
 ## Timing and idle
 
-Nothing ticks on a clock. Before a program runs, its core arms a one-shot 10 ms
-slice (the generic timer's virtual counter on Arm; on x86-64 the APIC timer in
-TSC-deadline mode, or one-shot if the CPU lacks it, both calibrated against the
-legacy PIT at boot). The slice is not restarted by system calls, and is
-cancelled when the core goes idle. A core with nothing to run announces itself
-in an idle mask, looks once more, then sleeps (`wfi`, or `sti; hlt`). Work
-pushed onto a queue, and the last busy core finishing, kick a sleeping core
-with the same IPI the TLB shootdown uses. The final report lists each core's
-wake-ups and timer ticks.
+Nothing ticks on a clock. The kernel's clock, `CLOCK` for programs, is the
+generic timer's virtual counter on Arm and the time stamp counter on x86-64, in
+nanoseconds. Before a program runs, its core arms a one-shot timer (the
+generic timer on Arm; on x86-64 the APIC timer in TSC-deadline mode, or
+one-shot if the CPU lacks it, both calibrated against the legacy PIT at boot)
+for the end of a 10 ms slice, or for the first deadline of a process that
+blocked on that core, if that is sooner. The slice is not restarted by system
+calls, and is dropped when the core goes idle. A core with nothing to run
+announces itself in an idle mask, looks once more, then sleeps (`wfi`, or
+`sti; hlt`), with its timer set for its first deadline, if it has one, so that
+a deadline wakes it. Work pushed onto a queue, and the last busy core
+finishing, kick a sleeping core with the same IPI the TLB shootdown uses. The
+final report lists each core's wake-ups and timer interrupts.
 
 ## Memory layout
 
@@ -121,6 +128,12 @@ AArch64 programs are built for the hard-float target. x86-64 programs are still
 built soft-float and use SIMD only through inline assembly such as
 `user::simd`. On x86-64 programs call the kernel with SYSCALL, returning by
 SYSRET where the return address allows and IRET otherwise.
+
+A system call takes eight argument words and returns eight, the status first
+(`docs/ipc.md` section 4.3). On AArch64 the number is in x8 and the words go in
+and out in x0 to x7. On x86-64 the number is in rax, the arguments in rdi, rsi,
+rdx, r10, r8, r9, r12 and r13, and the results in rax, rdi, rsi, rdx, r10, r8,
+r9 and r12; SYSCALL takes rcx and r11 for the return address and flags.
 
 The boot line `meltdown:` says whether the CPU declares itself immune to
 Meltdown (CSV3 on Arm, or a core Arm lists as unaffected; RDCL_NO or an AMD

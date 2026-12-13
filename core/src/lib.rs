@@ -17,6 +17,7 @@ pub mod scheduler;
 pub mod shootdown;
 pub mod space;
 pub mod sync;
+pub mod timer;
 
 #[cfg(all(any(test, feature = "fake"), not(loom)))]
 pub mod fake;

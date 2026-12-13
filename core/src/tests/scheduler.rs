@@ -8,6 +8,7 @@ use crate::cap::{ObjectId, Rights, rights};
 use crate::object::Object;
 use crate::scheduler::{BUDGET_SLOT, MAX_PROCESSES, NONE, State, call, status};
 use crate::space::{USER_BASE, USER_END};
+use crate::timer::NEVER;
 
 const BUDGET: usize = 300;
 const BIG: usize = 4096;
@@ -32,6 +33,11 @@ fn pair() -> (Rig, usize, usize, ObjectId) {
 
 fn args(a: u64, b: u64) -> [u64; 4] {
     [a, b, 0, 0]
+}
+
+/// The arguments of a `WAIT` for every bit, with no deadline.
+fn wait(slot: u64) -> [u64; 4] {
+    [slot, 0, 0, NEVER]
 }
 
 #[test]
@@ -362,13 +368,13 @@ fn a_capability_travels_with_fewer_rights_and_is_the_senders_to_revoke() {
     // The giver keeps its own, and b cannot wait with what it was given.
     assert_eq!(rig.rights_in(a, 1), Some(rights::ALL));
     assert_eq!(
-        rig.call(b, call::WAIT, args(1, 0)),
+        rig.call(b, call::WAIT, wait(1)),
         failed(status::NOT_PERMITTED)
     );
     assert_eq!(rig.call(b, call::SIGNAL, args(1, 0)), Outcome::Reply(OK));
     // a can wait and gets the bit.
     assert_eq!(
-        rig.call(a, call::WAIT, args(1, 0)),
+        rig.call(a, call::WAIT, wait(1)),
         Outcome::Reply([status::OK, 1, 0])
     );
     // Revoking takes it back from b; a counts one.
@@ -506,7 +512,7 @@ fn revoking_what_a_blocked_process_waits_on_wakes_it_with_gone() {
         let outcome = match waiting {
             "receive" => rig.call(user, call::RECEIVE, args(1, 0)),
             "send" => rig.call(user, call::SEND, [1, 9, NONE, 0]),
-            _ => rig.call(user, call::WAIT, args(1, 0)),
+            _ => rig.call(user, call::WAIT, wait(1)),
         };
         assert_eq!(outcome, Outcome::Blocked, "{waiting}");
         assert_eq!(
@@ -537,7 +543,7 @@ fn deleting_the_capability_a_process_waits_on_from_another_wakes_it_only_if_it_h
         );
         rig.woken(b).unwrap();
     }
-    assert_eq!(rig.call(b, call::WAIT, args(1, 0)), Outcome::Blocked);
+    assert_eq!(rig.call(b, call::WAIT, wait(1)), Outcome::Blocked);
     // Revoking a's capability takes both, so b is told.
     assert_eq!(
         rig.call(a, call::REVOKE, args(slot, 0)),
@@ -557,14 +563,14 @@ fn signals_collect_while_nobody_waits_and_wake_a_waiter() {
     assert_eq!(rig.call(p, call::SIGNAL, args(0, 0)), Outcome::Reply(OK));
     // Collected, once; then it is empty and the caller waits.
     assert_eq!(
-        rig.call(q, call::WAIT, args(0, 0)),
+        rig.call(q, call::WAIT, wait(0)),
         Outcome::Reply([status::OK, 1, 0])
     );
-    assert_eq!(rig.call(q, call::WAIT, args(0, 0)), Outcome::Blocked);
+    assert_eq!(rig.call(q, call::WAIT, wait(0)), Outcome::Blocked);
     assert_eq!(rig.call(p, call::SIGNAL, args(0, 0)), Outcome::Reply(OK));
     assert_eq!(rig.woken(q), Some([status::OK, 1, 0]));
     // The bit went to the waiter, not to the notification.
-    assert_eq!(rig.call(p, call::WAIT, args(0, 0)), Outcome::Blocked);
+    assert_eq!(rig.call(p, call::WAIT, wait(0)), Outcome::Blocked);
 }
 
 /// `a` holds an endpoint and a notification with every right, and `b` can
@@ -712,17 +718,231 @@ fn signal_sets_the_badge_and_wakes_a_waiter_with_it() {
     rig.ok(a, call::SIGNAL, args(3, 0));
     rig.ok(a, call::SIGNAL, args(2, 0));
     assert_eq!(
-        rig.call(b, call::WAIT, args(1, 0)),
+        rig.call(b, call::WAIT, wait(1)),
         Outcome::Reply([status::OK, 1 << 4 | 0b11, 0])
     );
     // Delivered to a waiter, which gets exactly what was signalled.
-    assert_eq!(rig.call(b, call::WAIT, args(1, 0)), Outcome::Blocked);
+    assert_eq!(rig.call(b, call::WAIT, wait(1)), Outcome::Blocked);
     rig.ok(a, call::SIGNAL, args(3, 0));
     assert_eq!(rig.woken(b), Some([status::OK, 0b11, 0]));
     // An unbadged capability sets bit 0.
-    assert_eq!(rig.call(b, call::WAIT, args(1, 0)), Outcome::Blocked);
+    assert_eq!(rig.call(b, call::WAIT, wait(1)), Outcome::Blocked);
     rig.ok(a, call::SIGNAL, args(1, 0));
     assert_eq!(rig.woken(b), Some([status::OK, 1, 0]));
+}
+
+/// One notification, which `p` can wait on and `q` can signal, and the two
+/// processes.
+fn timed() -> (Rig, usize, usize) {
+    let mut rig = Rig::new(BIG);
+    let notification = rig.notification();
+    let budget = rig.budget(BUDGET * 2);
+    let p = rig.spawn(&[(notification, rights::WAIT)], budget);
+    let q = rig.spawn(&[(notification, rights::SIGNAL)], budget);
+    (rig, p, q)
+}
+
+#[test]
+fn clock_tells_the_time_and_it_only_moves_when_it_does() {
+    let (mut rig, p, _) = timed();
+    let first = rig.ok(p, call::CLOCK, [0; 4])[1];
+    assert_eq!(first, rig.world.now());
+    assert_eq!(rig.ok(p, call::CLOCK, [0; 4])[1], first);
+    rig.world.advance(1234);
+    assert_eq!(rig.ok(p, call::CLOCK, [0; 4])[1], first + 1234);
+    // It takes no arguments and gives one word.
+    rig.call8(p, call::CLOCK, [u64::MAX; 8]);
+    assert_eq!(rig.answer(p), [status::OK, first + 1234, 0, 0, 0, 0, 0, 0]);
+}
+
+#[test]
+fn a_wait_with_a_deadline_that_has_come_does_not_block_but_still_collects() {
+    let (mut rig, p, q) = timed();
+    let now = rig.world.now();
+    for deadline in [0, 1, now - 1, now] {
+        assert_eq!(
+            rig.call(p, call::WAIT, [0, 0, 0, deadline]),
+            failed(status::TIMED_OUT),
+            "deadline {deadline}"
+        );
+        assert_eq!(rig.state(p), State::Ready);
+    }
+    assert!(rig.world.deadlines().is_empty());
+    // What is there is taken, whatever the deadline.
+    rig.ok(q, call::SIGNAL, args(0, 0));
+    assert_eq!(
+        rig.call(p, call::WAIT, [0, 0, 0, 0]),
+        Outcome::Reply([status::OK, 1, 0])
+    );
+    rig.check();
+}
+
+#[test]
+fn a_wait_ends_at_its_deadline_and_leaves_the_bits_alone() {
+    let (mut rig, p, q) = timed();
+    let deadline = rig.world.now() + 10_000;
+    assert_eq!(
+        rig.call(p, call::WAIT, [0, 0, 0, deadline]),
+        Outcome::Blocked
+    );
+    assert!(rig.has_deadlines());
+    // Asked of the host once, with the epoch of the wait, for the core it ran on.
+    let asked = rig.world.deadlines();
+    assert_eq!(asked.len(), 1);
+    assert_eq!((asked[0].0, asked[0].1, asked[0].3), (0, p, deadline));
+    rig.advance(9_999);
+    assert!(!rig.is_woken(p));
+    assert_eq!(rig.state(p), State::Waiting(rig.object_in(p, 0).unwrap()));
+    rig.advance(1);
+    assert_eq!(rig.woken(p), Some([status::TIMED_OUT, 0, 0]));
+    assert_eq!(rig.state(p), State::Ready);
+    assert!(!rig.has_deadlines());
+    // It left the queue: a signal now collects, and wakes nobody.
+    rig.ok(q, call::SIGNAL, args(0, 0));
+    assert!(!rig.is_woken(p));
+    assert_eq!(
+        rig.call(p, call::WAIT, wait(0)),
+        Outcome::Reply([status::OK, 1, 0])
+    );
+    rig.check();
+}
+
+#[test]
+fn a_signal_before_the_deadline_wins_and_the_deadline_then_does_nothing() {
+    let (mut rig, p, q) = timed();
+    let deadline = rig.world.now() + 100;
+    assert_eq!(
+        rig.call(p, call::WAIT, [0, 0, 0, deadline]),
+        Outcome::Blocked
+    );
+    rig.ok(q, call::SIGNAL, args(0, 0));
+    assert_eq!(rig.woken(p), Some([status::OK, 1, 0]));
+    assert!(!rig.has_deadlines());
+    // The entry is still there. It must not wake what comes after: p waits
+    // again, with no deadline, and the old one passes.
+    assert_eq!(rig.call(p, call::WAIT, wait(0)), Outcome::Blocked);
+    rig.advance(1_000);
+    assert!(!rig.is_woken(p));
+    assert!(matches!(rig.state(p), State::Waiting(_)));
+    // Nor one that waits with a later deadline.
+    rig.ok(q, call::SIGNAL, args(0, 0));
+    rig.woken(p).unwrap();
+    let later = rig.world.now() + 5_000;
+    assert_eq!(rig.call(p, call::WAIT, [0, 0, 0, later]), Outcome::Blocked);
+    rig.world.advance(4_000);
+    // The first wait's entry, long past, is taken now: no effect.
+    rig.advance(0);
+    assert!(!rig.is_woken(p));
+    rig.advance(1_000);
+    assert_eq!(rig.woken(p), Some([status::TIMED_OUT, 0, 0]));
+}
+
+#[test]
+fn a_deadline_does_not_reach_a_process_that_took_the_index_of_an_ended_one() {
+    let (mut rig, p, _) = timed();
+    let deadline = rig.world.now() + 100;
+    assert_eq!(
+        rig.call(p, call::WAIT, [0, 0, 0, deadline]),
+        Outcome::Blocked
+    );
+    rig.scheduler.end_all(format_args!("ended"));
+    rig.world.take_runs();
+    let notification = rig.notification();
+    let budget = rig.budget(BUDGET);
+    let again = rig.spawn(&[(notification, rights::WAIT)], budget);
+    assert_eq!(again, p, "the index is reused");
+    assert_eq!(rig.call(again, call::WAIT, wait(0)), Outcome::Blocked);
+    rig.advance(1_000);
+    assert!(!rig.is_woken(again));
+    rig.check();
+}
+
+#[test]
+fn losing_the_notification_wakes_a_timed_wait_with_gone_and_the_deadline_is_moot() {
+    let mut rig = Rig::new(BIG);
+    let (endpoint, notification) = (rig.endpoint(), rig.notification());
+    let budget = rig.budget(BUDGET * 2);
+    let q = rig.spawn(
+        &[(endpoint, rights::SEND), (notification, rights::ALL)],
+        budget,
+    );
+    let p = rig.spawn(&[(endpoint, rights::RECEIVE)], budget);
+    // `p` is given a capability derived from `q`'s, which `q` can revoke.
+    assert_eq!(rig.call(p, call::RECEIVE, args(0, 0)), Outcome::Blocked);
+    rig.ok(q, call::SEND, [0, 0, 1, rights::WAIT]);
+    rig.woken(p).unwrap();
+    let deadline = rig.world.now() + 100;
+    assert_eq!(
+        rig.call(p, call::WAIT, [1, 0, 0, deadline]),
+        Outcome::Blocked
+    );
+    assert!(rig.has_deadlines());
+    rig.ok(q, call::REVOKE, args(1, 0));
+    assert_eq!(rig.woken(p), Some([status::GONE, 0, 0]));
+    assert!(!rig.has_deadlines());
+    // Its deadline comes, and finds nothing waiting.
+    rig.advance(1_000);
+    assert!(!rig.is_woken(p));
+    rig.check();
+}
+
+#[test]
+fn a_mask_chooses_the_bits_a_wait_wants() {
+    let mut rig = Rig::new(BIG);
+    let notification = rig.notification();
+    let budget = rig.budget(BUDGET * 2);
+    let p = rig.spawn(&[(notification, rights::ALL)], budget);
+    let q = rig.spawn(&[(notification, rights::ALL)], budget);
+    // Slots 1 and 2 of q set bit 0 and bit 3.
+    rig.ok(q, call::DERIVE, [0, rights::SIGNAL, 1, 0]);
+    rig.ok(q, call::DERIVE, [0, rights::SIGNAL, 8, 0]);
+    let wait_for = |mask| [0, mask, 0, NEVER];
+    assert_eq!(rig.call(p, call::WAIT, wait_for(8)), Outcome::Blocked);
+    // A bit outside the mask does not wake it, and stays.
+    rig.ok(q, call::SIGNAL, args(1, 0));
+    assert!(!rig.is_woken(p));
+    rig.ok(q, call::SIGNAL, args(2, 0));
+    assert_eq!(rig.woken(p), Some([status::OK, 8, 0]));
+    // Bit 0 was left pending; a wait for it, or for all, takes it.
+    assert_eq!(
+        rig.call(p, call::WAIT, wait_for(1 | 16)),
+        Outcome::Reply([status::OK, 1, 0])
+    );
+    // A masked wait that times out leaves what is outside its mask.
+    rig.ok(q, call::SIGNAL, args(1, 0));
+    let deadline = rig.world.now() + 10;
+    assert_eq!(
+        rig.call(p, call::WAIT, [0, 8, 0, deadline]),
+        Outcome::Blocked
+    );
+    rig.advance(10);
+    assert_eq!(rig.woken(p), Some([status::TIMED_OUT, 0, 0]));
+    assert_eq!(
+        rig.call(p, call::WAIT, wait_for(0)),
+        Outcome::Reply([status::OK, 1, 0])
+    );
+    rig.check();
+}
+
+#[test]
+fn deadlines_come_in_order_and_each_wakes_only_its_own() {
+    let mut rig = Rig::new(BIG);
+    let notification = rig.notification();
+    let budget = rig.budget(BUDGET * 3);
+    let waiters: Vec<usize> = (0..3)
+        .map(|_| rig.spawn(&[(notification, rights::WAIT)], budget))
+        .collect();
+    let start = rig.world.now();
+    for (w, after) in waiters.iter().zip([300, 100, 200]) {
+        let call = rig.call(*w, call::WAIT, [0, 0, 0, start + after]);
+        assert_eq!(call, Outcome::Blocked);
+    }
+    rig.advance(150);
+    assert_eq!(rig.woken(waiters[1]), Some([status::TIMED_OUT, 0, 0]));
+    assert!(!rig.is_woken(waiters[0]) && !rig.is_woken(waiters[2]));
+    rig.advance(1_000);
+    assert!(rig.woken(waiters[0]).is_some() && rig.woken(waiters[2]).is_some());
+    rig.check();
 }
 
 /// A rig for the memory tests: `a` holds a memory object of two pages and an
@@ -1032,7 +1252,7 @@ fn create_makes_endpoints_and_notifications_at_the_price_of_a_chunk() {
     // They work, with no one else.
     assert_eq!(rig.call(p, call::SIGNAL, args(n[1], 0)), Outcome::Reply(OK));
     assert_eq!(
-        rig.call(p, call::WAIT, args(n[1], 0)),
+        rig.call(p, call::WAIT, wait(n[1])),
         Outcome::Reply([status::OK, 1, 0])
     );
     assert_eq!(rig.call(p, call::DELETE, args(e[1], 0)), Outcome::Reply(OK));
@@ -1221,7 +1441,7 @@ fn fuzz(steps: &[(u8, u8, u8, u8, u8)]) {
         let p = ready[who as usize % ready.len()];
         // Mostly real calls; sometimes one that does not exist.
         let number = match number % 16 {
-            n @ 0..=12 => n as u64,
+            n @ 0..=13 => n as u64,
             n => n as u64 + 100,
         };
         let slot = |x: u8| match x % 12 {
@@ -1254,6 +1474,16 @@ fn fuzz(steps: &[(u8, u8, u8, u8, u8)]) {
             call::ALLOCATE | call::SPLIT => [slot(a), u64::from(b % 40), 0, 0],
             call::CREATE => [slot(a), u64::from(b % 3), 0, 0],
             call::DERIVE => [slot(a), u64::from(b), u64::from(c % 4) << (b % 64), 0],
+            call::WAIT => {
+                let now = rig.world.now();
+                let deadline = match c % 4 {
+                    0 => 0,
+                    1 => now + 5_000,
+                    2 => NEVER,
+                    _ => now + 10,
+                };
+                [slot(a), u64::from(b % 8), 0, deadline]
+            }
             _ => [slot(a), 0, 0, 0],
         };
         // A process that exits early would end the test sooner, not worse.
@@ -1266,6 +1496,11 @@ fn fuzz(steps: &[(u8, u8, u8, u8, u8)]) {
         let extra = u64::from(c) << 56 | u64::from(a);
         rig.call8(p, number, [w0, w1, w2, w3, extra, !extra, extra << 8, 7]);
         rig.check();
+        // Time passes now and then, and a deadline may come.
+        if c % 5 == 0 {
+            rig.advance(u64::from(b) * 50);
+            rig.check();
+        }
         // Whoever was woken may call again; the rig keeps no more of it.
         for &q in &processes {
             rig.woken(q);

@@ -1,6 +1,7 @@
 # IPC redesign
 
-Status: proposal (review item #4). Nothing here is built. It replaces the
+Status: proposal (review item #4). Steps 1 to 4 of section 5 are built; the
+rest is not, and section 5 lists what changed while building them. It replaces the
 message part of ARCHITECTURE.md section 9 and refines sections 6, 8, 10 and 11
 where they touch communication. Statements about other systems and performance
 figures from memory are marked **(unverified)**.
@@ -642,6 +643,70 @@ passing, and changes the matrix's expected lines only where stated.
     there is replaced.
 
 Unchanged throughout: `spinner`, `heap`, `intruder`.
+
+### Decisions made while implementing (steps 1 to 4)
+
+Where this document was silent or ambiguous, the code chose as follows.
+
+1. **Call numbers.** The document gives none. After `DELETE` = 11: `DERIVE` =
+   12, `CLOCK` = 13. Status codes: `TIMED_OUT` = 8; `CANCELLED` and `REFUSED`
+   are not added until a call returns them (step 5).
+2. **Wait queues (step 1).** Endpoint and notification objects hold the two
+   ends of intrusive lists (two 16-bit thread numbers per list) through one
+   `Link` per thread in `ipc::Threads`; an object is still one slot in a chunk.
+   The thread handle is the process index, as the document says for the
+   prototype. Order is simply arrival order, so the `since` counter went away.
+   A waiter always holds a capability, so an object never goes while someone
+   waits on it; a process that loses its last capability to what it waits on
+   leaves the queue first and is woken with `GONE`, as before.
+3. **Epochs.** One counter per thread, never reset when a process takes the
+   index of one that ended, so a deadline of the old process cannot reach the
+   new. `is_waiting(thread, epoch)` is the check every wake-up that cannot be
+   taken back makes.
+4. **Result words.** A call returns up to four words in the scheduler (status
+   plus three) and zero in the rest; widening it is step 5's work. `RECEIVE`
+   returns the badge in the fourth word (r3), after the message and the slot.
+5. **x86-64 registers.** As the table in section 4.3 says. In the kernel's
+   frame the arguments and results are indexed in `user.rs`, and `r13` is read
+   but not written. `rcx` and `r11` are untouched by the kernel except as
+   `SYSRET` uses them. Unused results are zero, not the arguments' leftovers.
+6. **Badges.** Zero means "none", so a `DERIVE` badge of zero keeps the source's
+   badge and a badge cannot be set to zero. Setting a badge on a capability
+   that has one is `NOT_PERMITTED`. `DERIVE` works on every kind of object, and
+   a table that is full is `FULL`. `DERIVE` is a child of its source for
+   `REVOKE`. A capability given by `SEND` keeps the badge it has. A message
+   carries the badge of the sender's endpoint capability, read when the send
+   begins, so deleting that capability while the sender waits does not change
+   it.
+7. **`SIGNAL` and masks.** `SIGNAL` sets bits first and then serves waiters in
+   arrival order: each takes the pending bits in its mask and leaves; one
+   signal may thus wake several waiters with different masks. Waiters whose
+   mask has nothing pending do not move.
+8. **`WAIT` deadlines.** Bits that are already pending are taken whatever the
+   deadline. Otherwise a deadline not after `CLOCK` (0 included) returns
+   `TIMED_OUT` without waiting, and `u64::MAX` waits for ever. The old
+   `user::wait` passes `u64::MAX`; a raw `WAIT` with zero in word 3 no longer
+   blocks.
+9. **Timer queues.** One sorted array per core with one entry per thread: a
+   thread that blocks again on a core that still holds its old entry replaces
+   it, so `MAX_PROCESSES` entries per core can never overflow. Entries are never
+   taken back when a wait ends early (lazy cancellation); the stale one fires,
+   fails the epoch check and does nothing, and costs at most one timer
+   interrupt. An entry is inserted on the core the call ran on, under the
+   scheduler's lock; a core reads when it is next due without a lock.
+10. **Timer arming.** The arch layer offers `now_ns`, `arm_timer(at)` and
+    `disarm_timer`; the slice is the run loop's own state (`slice_end`), not the
+    hardware's. Before each run the one-shot is set for the earlier of the
+    slice end and the first deadline; before an idle sleep, for the first
+    deadline or off. A deadline that interrupts a running program takes the
+    same path as any interrupt (the program is requeued), after which the core
+    wakes the timed-out process before choosing what to run.
+11. **The end of the run.** A core that finds nothing to run and nothing queued
+    does not declare the work finished while a process waits with a deadline;
+    that wake-up is still coming.
+12. **x86-64 clock.** The time stamp counter, scaled by the frequency measured
+    against the PIT at boot (clamped below 2^32 Hz). If the PIT is absent the
+    clock runs at an assumed 2 GHz and deadlines are only as accurate as that.
 
 ## 6. Open questions
 

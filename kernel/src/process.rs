@@ -9,6 +9,13 @@
 //! core's queue. System calls still share one lock, since capabilities and
 //! objects are shared; after a call that does not block, the core goes back
 //! into the same process without queueing it.
+//!
+//! Each core also has a queue of deadlines, for the processes that blocked on
+//! it with one. Its timer is set before every run to the earlier of the end of
+//! the slice and the first deadline, and before every sleep to the first
+//! deadline, so that an idle core wakes for a deadline though nothing else
+//! would wake it. When one has come, the core takes its entries off its queue
+//! and, under the scheduler's lock, wakes whoever still waits for them.
 #![forbid(unsafe_code)]
 
 use core::fmt::{self, Write};
@@ -19,6 +26,7 @@ use nacre_core::queue::RunQueues;
 use nacre_core::scheduler::{After, Event, Host, MAX_PROCESSES, Run, WORDS};
 use nacre_core::shootdown::Shootdown;
 use nacre_core::sync::SpinLock;
+use nacre_core::timer::{Entry, Timers};
 
 use crate::arch::{self, Context, Trap};
 use crate::machine::Hw;
@@ -32,6 +40,11 @@ pub type Scheduler = Generic<Hw>;
 /// Idle cores sleep, and are woken by the queues' kick.
 static QUEUES: RunQueues<Run<Context>, { arch::MAX_CORES }, MAX_PROCESSES> =
     RunQueues::new(arch::interrupt_core);
+/// Per core: the deadlines of the processes that blocked on it.
+static TIMERS: Timers<{ arch::MAX_CORES }, MAX_PROCESSES> = Timers::new();
+/// How long a process runs before the timer takes the CPU from it, if any
+/// other process could use it, in nanoseconds.
+const SLICE: u64 = arch::TIME_SLICE_US * 1_000;
 /// Per core: how often it woke from sleeping with nothing to do or something.
 static WAKEUPS: [AtomicU64; arch::MAX_CORES] = [const { AtomicU64::new(0) }; arch::MAX_CORES];
 /// Which core runs each process, and who must flush: see `Shootdown`.
@@ -66,7 +79,17 @@ impl fmt::Display for Cores {
 pub fn run_core(scheduler: &SpinLock<Scheduler>, core: usize) {
     let mut loaded: Option<usize> = None;
     let mut current: Option<Run<Context>> = None;
+    // When the slice now running ends, on the clock. A slice starts when a
+    // core with nothing to run is given something, and is not restarted at
+    // each system call, so a process that makes them cannot keep the CPU by it.
+    let mut slice_end: Option<u64> = None;
+    // The time the core's timer is set for, if it is known.
+    let mut armed: Option<u64> = None;
     loop {
+        if expire(scheduler, core) {
+            // Something woke: it may run before what is running continues.
+            current = current.take().and_then(|run| QUEUES.requeue(core, run));
+        }
         let run = match current.take().or_else(|| QUEUES.next(core)) {
             Some(run) => run,
             None => {
@@ -84,7 +107,13 @@ pub fn run_core(scheduler: &SpinLock<Scheduler>, core: usize) {
                     QUEUES.wake_all();
                     return;
                 } else {
-                    arch::disarm_slice();
+                    // Nothing runs, so no slice; but wake for a deadline.
+                    slice_end = None;
+                    match TIMERS.earliest(core) {
+                        Some(due) => arch::arm_timer(due),
+                        None => arch::disarm_timer(),
+                    }
+                    armed = None;
                     arch::idle();
                     WAKEUPS[core].fetch_add(1, Relaxed);
                     QUEUES.idle_leave(core);
@@ -103,7 +132,14 @@ pub fn run_core(scheduler: &SpinLock<Scheduler>, core: usize) {
             arch::paging::activate(root, tag(index), stale);
             loaded = Some(index);
         }
-        arch::arm_slice();
+        // Interrupt at the end of the slice, or at the first deadline if it
+        // comes sooner.
+        let end = *slice_end.get_or_insert_with(|| arch::now_ns() + SLICE);
+        let target = TIMERS.earliest(core).map_or(end, |due| due.min(end));
+        if armed != Some(target) {
+            arch::arm_timer(target);
+            armed = Some(target);
+        }
         let trap = arch::run(&mut context);
         SHOOTDOWN.leave(core);
         if let Trap::Interrupt = trap {
@@ -111,6 +147,11 @@ pub fn run_core(scheduler: &SpinLock<Scheduler>, core: usize) {
             SHOOTDOWN.stopped(index);
             arch::paging::deactivate();
             loaded = None;
+            // The timer is spent if it was what interrupted: set it again.
+            armed = None;
+            if slice_end.is_some_and(|end| arch::now_ns() >= end) {
+                slice_end = None;
+            }
             // Back of its own queue, and the next piece of work, usually this
             // process again.
             current = QUEUES.requeue(
@@ -150,6 +191,29 @@ pub fn run_core(scheduler: &SpinLock<Scheduler>, core: usize) {
     }
 }
 
+/// Wakes the processes whose deadlines on `core` have come, if any; true if it
+/// did. Entries are not taken back when a process is woken some other way, so
+/// the scheduler decides whether each still means anything.
+fn expire(scheduler: &SpinLock<Scheduler>, core: usize) -> bool {
+    let now = arch::now_ns();
+    // Taken off the queue first, and its lock let go: it is below the
+    // scheduler's in the order of locks.
+    let mut due = [None; MAX_PROCESSES];
+    let mut count = 0;
+    while let Some(entry) = TIMERS.pop_due(core, now) {
+        due[count] = Some(entry);
+        count += 1;
+    }
+    if count == 0 {
+        return false;
+    }
+    let mut locked = scheduler.lock();
+    for Entry { thread, epoch, .. } in due.into_iter().flatten() {
+        locked.timeout(thread, epoch);
+    }
+    true
+}
+
 /// Says how often each core woke and was interrupted by its timer, so a run
 /// shows that idle cores sleep: they wake for work, not on a clock.
 pub fn report_idle(console: &mut impl fmt::Write) {
@@ -179,6 +243,10 @@ fn finished(scheduler: &SpinLock<Scheduler>) -> bool {
     // Every queue locked, after the scheduler, as everywhere: nothing can be
     // queued or taken meanwhile.
     if !QUEUES.quiescent() {
+        return false;
+    }
+    // A process waiting for a deadline will be woken by it, on some core.
+    if locked.has_deadlines() {
         return false;
     }
     locked.end_all(format_args!(
@@ -227,6 +295,21 @@ impl Host for Hw {
         SHOOTDOWN.reset(index);
         CORES[index].store(0, Relaxed);
         PREEMPTIONS[index].store(0, Relaxed);
+    }
+
+    fn now() -> u64 {
+        arch::now_ns()
+    }
+
+    fn deadline(core: usize, thread: usize, epoch: u64, deadline: u64) {
+        TIMERS.insert(
+            core,
+            Entry {
+                deadline,
+                thread,
+                epoch,
+            },
+        );
     }
 
     fn exit_detail(index: usize, out: &mut dyn fmt::Write) -> fmt::Result {

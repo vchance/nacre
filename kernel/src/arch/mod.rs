@@ -8,9 +8,13 @@
 //! * `Context` and `run(context)`: a program's registers, and running it until
 //!   it traps. `sync_code` makes freshly written instructions runnable.
 //! * `start_timer()`: set up the clock and the interrupt controller; nothing ticks.
-//! * `arm_slice()`: unless a slice is already running on this core, start one of
-//!   `TIME_SLICE_US`, at the end of which the program is interrupted, so none can
-//!   keep the CPU. `disarm_slice()` cancels it. Both with interrupts masked.
+//! * `now_ns()`: the monotonic clock, in nanoseconds; the same on every core.
+//! * `arm_timer(at)`: this core's one-shot timer interrupts at the time `at` on
+//!   that clock, or at once if it has passed, replacing what it was set for.
+//!   `disarm_timer()` cancels it. Both with interrupts masked. The scheduler
+//!   sets it for the end of a program's time slice, or for the first deadline of
+//!   a waiting program if that is sooner, so no program keeps the CPU and no
+//!   deadline is missed.
 //! * `idle()`: sleep until an interrupt, with interrupts masked on entry and on
 //!   return. An interrupt sent before it is called still ends it at once.
 //! * `ticks(core)`: how many slices ended on that core, for the idle report.

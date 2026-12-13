@@ -2,8 +2,8 @@ use std::env;
 use std::path::PathBuf;
 use std::process::Command;
 
-const PROGRAMS: [&str; 6] = [
-    "producer", "consumer", "spinner", "intruder", "heap", "fuzzer",
+const PROGRAMS: [&str; 7] = [
+    "producer", "consumer", "spinner", "intruder", "heap", "fuzzer", "clock",
 ];
 
 fn main() {

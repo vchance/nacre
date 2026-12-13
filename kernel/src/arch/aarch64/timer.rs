@@ -1,29 +1,41 @@
 //! The generic timer's virtual timer, and interrupts between cores.
 //!
 //! Time is the virtual counter, `CNTVCT`, which runs at `CNTFRQ` and does not
-//! stop. The timer compares it with a deadline, so it is a one-shot: it
-//! interrupts once, when a program's slice has run out, and is off otherwise.
+//! stop; the kernel's clock is that in nanoseconds. The timer compares the
+//! counter with a deadline, so it is a one-shot: it interrupts once, at the time
+//! it was armed for, and is off otherwise.
 
 use core::arch::asm;
 use core::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 use super::gic;
 use super::smp::MAX_CORES;
-use crate::arch::TIME_SLICE_US;
+use nacre_core::timer::scale;
 
 /// The EL1 virtual timer's private interrupt.
 const TIMER_INTERRUPT: u32 = 27;
 /// The software interrupt one core sends another.
 const KICK: u32 = 0;
-/// Per core: how many slices ended.
+/// Per core: how many times the timer interrupted.
 static TICKS: [AtomicU64; MAX_CORES] = [const { AtomicU64::new(0) }; MAX_CORES];
 
-/// Counter ticks in one slice.
-fn slice() -> u64 {
+const NANOSECONDS: u64 = 1_000_000_000;
+
+/// Counter ticks in a second.
+fn frequency() -> u64 {
     let frequency: u64;
     // SAFETY: reading a register.
     unsafe { asm!("mrs {}, cntfrq_el0", out(reg) frequency, options(nomem, nostack)) };
-    frequency * TIME_SLICE_US / 1_000_000
+    frequency
+}
+
+/// The counter, in nanoseconds since it started.
+pub fn now_ns() -> u64 {
+    let ticks: u64;
+    // SAFETY: reading a register. Not ordered against earlier instructions,
+    // which is as precise as a clock read needs to be.
+    unsafe { asm!("mrs {}, cntvct_el0", out(reg) ticks, options(nomem, nostack)) };
+    scale(ticks, NANOSECONDS, frequency())
 }
 
 /// Core 0, once, with interrupts masked; they arrive only while a program runs.
@@ -35,35 +47,28 @@ pub fn start() {
 /// Every core: its share of the interrupt controller. The timer stays off.
 pub fn start_core(core: usize) {
     gic::start_core(core, &[TIMER_INTERRUPT, KICK]);
-    disarm_slice();
+    disarm_timer();
 }
 
-/// Starts a slice unless one is running, or has run out and not yet been taken
-/// as an interrupt. Not restarted at each system call, so a program that makes
-/// them cannot keep the CPU by it.
-pub fn arm_slice() {
+/// Sets the timer to interrupt at `at`, a time on the clock `now_ns` reads; a
+/// time that has passed interrupts at once. Replaces whatever it was set for.
+pub fn arm_timer(at: u64) {
     // SAFETY: timer registers only.
     unsafe {
-        let control: u64;
-        asm!("mrs {}, cntv_ctl_el0", out(reg) control, options(nomem, nostack));
-        if control & 1 != 0 {
-            return;
-        }
-        let now: u64;
-        asm!("mrs {}, cntvct_el0", out(reg) now, options(nomem, nostack));
         asm!(
             "msr cntv_cval_el0, {deadline}",
             "msr cntv_ctl_el0, {enable}",
             "isb",
-            deadline = in(reg) now + slice(),
+            deadline = in(reg) scale(at, frequency(), NANOSECONDS),
             enable = in(reg) 1u64,
             options(nostack),
         );
     }
 }
 
-/// Cancels the slice; a core that sleeps must not wake for it.
-pub fn disarm_slice() {
+/// Cancels the timer; a core that sleeps must not wake for it, unless it set
+/// it for something.
+pub fn disarm_timer() {
     // SAFETY: timer registers only.
     unsafe { asm!("msr cntv_ctl_el0, xzr", "isb", options(nostack)) };
 }
@@ -75,7 +80,7 @@ fn acknowledge() -> bool {
     };
     if id == TIMER_INTERRUPT {
         // Off, which also drops the level the timer holds the interrupt at.
-        disarm_slice();
+        disarm_timer();
         TICKS[super::core_id()].fetch_add(1, Relaxed);
     }
     gic::end(value);
@@ -97,7 +102,7 @@ pub fn idle() {
     while acknowledge() {}
 }
 
-/// How many slices ended on `core`.
+/// How many times the timer interrupted `core`.
 pub fn ticks(core: usize) -> u64 {
     TICKS[core].load(Relaxed)
 }
