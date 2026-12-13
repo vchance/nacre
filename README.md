@@ -24,16 +24,25 @@ The x86-64 build leaves the firmware's boot services and draws its own text. Hol
 
 ## Layout
 
-    kernel/src/kmain.rs    portable code (no `unsafe`, no assembly)
-    kernel/src/fault.rs    portable fault handling
-    kernel/src/mm.rs       portable page table building
-    kernel/src/frames.rs   portable free memory allocator
-    kernel/src/space.rs    a program's address space
+    core/src/              `nacre-core`: the portable logic, which builds for the
+                           host too (see Host tests)
+      arch.rs              the trait that is the boundary with a machine
+      cap.rs               capability tables and rights
+      object.rs            endpoints, notifications, memory, budgets
+      frames.rs            free memory allocator, page lists
+      mm.rs                page table building
+      space.rs             a program's address space
+      elf.rs               loads the programs
+      queue.rs             per-core run queues with stealing
+      shootdown.rs         the protocol that makes unmapped pages unreachable
+      sync.rs              the spin lock (and loom's atomics under `--cfg loom`)
+      fake.rs              a simulated machine for tests
+    kernel/src/kmain.rs    boot and the test programs
+    kernel/src/fault.rs    fault handling
     kernel/src/process.rs  processes, scheduler, system calls and messages
-    kernel/src/cap.rs      capability tables and rights
-    kernel/src/object.rs   endpoints, notifications, memory, budgets
-    kernel/src/elf.rs      loads the programs
-    kernel/src/sync.rs     the spin lock around the scheduler
+    kernel/src/machine.rs  the real machine, as `nacre-core` sees it
+    kernel/src/{mm,frames,space}.rs  `nacre-core`'s types fixed to this machine
+    fuzz/                  cargo-fuzz targets (the ELF loader)
     user/                  the programs and their library (system calls,
                            shared-memory channels, heap), built for both
                            targets; `fuzzer` attacks the system calls
@@ -60,6 +69,22 @@ Every program gets a budget of 1024 pages in capability slot 31. Its page
 tables, code, stack and every memory object it allocates are charged to it and
 refunded when freed; `split` carves out a smaller budget to hand on. Running
 out returns an error.
+
+## Host tests
+
+The portable logic lives in `core/` (`nacre-core`) and runs on the host, with
+no QEMU. What differs between machines is the `Arch` trait (page table entry
+bits, the direct map, the frame allocator, instruction cache sync); the kernel
+implements it in `kernel/src/machine.rs`, and the tests with `fake.rs`, whose
+physical memory is a heap buffer.
+
+    cargo host-test                                  # unit and property tests
+    PROPTEST_CASES=5000 cargo host-test              # more random cases
+    RUSTFLAGS="--cfg loom" cargo test -p nacre-core --release --target-dir target/loom loom
+                                                     # model-check the lock, queues, shootdown
+    cargo +nightly fuzz run elf                      # needs cargo-fuzz and nightly
+
+The kernel itself still only runs under QEMU (`cargo arm`, `cargo x86`).
 
 ## Test matrix
 
