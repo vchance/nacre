@@ -1,24 +1,39 @@
 //! The local APIC: its timer, interrupts between cores, and waking cores. The
 //! legacy interrupt controller is masked.
 //!
-//! The APIC timer's frequency is not measured: on QEMU a tick is about 16 ms,
-//! on real hardware it may be several times longer.
+//! The timer is a one-shot, armed for a program's slice and off otherwise.
+//! With the TSC-deadline mode it compares the time stamp counter with a
+//! deadline; without, it counts the APIC timer's own clock down. Neither
+//! frequency is known, so core 0 measures both against the legacy interval
+//! timer, whose 1.19 MHz clock every PC has had since the first, over a
+//! centisecond at start-up. Values that cannot be measured fall back to
+//! guesses that make slices longer or shorter, never wrong.
 
 use core::arch::asm;
-use core::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering::Relaxed};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering::Relaxed};
 
 use super::smp::MAX_CORES;
+use crate::arch::TIME_SLICE_US;
 
 pub const VECTOR: u64 = 0x20;
 /// Sent by one core to make another leave the program it runs.
 pub const KICK: u64 = 0xf0;
 pub const SPURIOUS: u64 = 0xff;
-const INITIAL_COUNT: u32 = 1_000_000;
+const TSC_DEADLINE: u32 = 0x6e0;
+/// Calibration window: 1/100 s of the interval timer's clock.
+const PIT_WINDOW: u16 = 11_932;
+const WINDOWS_PER_SECOND: u64 = 100;
 
 static BASE: AtomicUsize = AtomicUsize::new(0);
 static X2APIC: AtomicBool = AtomicBool::new(false);
 /// Each core's APIC ID, by core number.
 static IDS: [AtomicU32; MAX_CORES] = [const { AtomicU32::new(u32::MAX) }; MAX_CORES];
+/// Whether the timer uses the TSC-deadline mode.
+static DEADLINE_MODE: AtomicBool = AtomicBool::new(false);
+/// Time stamp counter ticks, or APIC timer counts, in one slice.
+static SLICE: AtomicU64 = AtomicU64::new(0);
+/// Per core: how many slices ended.
+static TICKS: [AtomicU64; MAX_CORES] = [const { AtomicU64::new(0) }; MAX_CORES];
 
 fn read_msr(msr: u32) -> u64 {
     let (low, high): (u32, u32);
@@ -83,10 +98,91 @@ pub fn start() {
     let base = (apic & 0x000f_ffff_ffff_f000) as usize;
     assert!(X2APIC.load(Relaxed) || base < 1 << 32, "APIC above 4 GiB");
     BASE.store(super::DIRECT + base, Relaxed);
+    write(0x0f0, 0x100 | SPURIOUS as u32);
+    calibrate();
     start_core(0);
 }
 
-/// Every core: its timer, and its entry in the table of cores.
+fn timestamp() -> u64 {
+    let (low, high): (u32, u32);
+    // SAFETY: reads the time stamp counter.
+    unsafe { asm!("rdtsc", out("eax") low, out("edx") high, options(nomem, nostack)) };
+    u64::from(high) << 32 | u64::from(low)
+}
+
+fn outb(port: u16, value: u8) {
+    // SAFETY: only the interval timer's and its gate's ports are written.
+    unsafe { asm!("out dx, al", in("dx") port, in("al") value, options(nomem, nostack)) };
+}
+
+fn inb(port: u16) -> u8 {
+    let value: u8;
+    // SAFETY: only the gate's port is read.
+    unsafe { asm!("in al, dx", in("dx") port, out("al") value, options(nomem, nostack)) };
+    value
+}
+
+/// Waits `PIT_WINDOW` ticks of the interval timer's channel 2, gated by port
+/// 0x61 so it needs no interrupt. False if it never finishes: no such timer.
+fn pit_window() -> bool {
+    // Gate off and speaker off, program channel 2 for one count, gate on.
+    outb(0x61, inb(0x61) & !0b11);
+    outb(0x43, 0b1011_0000);
+    outb(0x42, PIT_WINDOW as u8);
+    outb(0x42, (PIT_WINDOW >> 8) as u8);
+    outb(0x61, (inb(0x61) & !0b10) | 1);
+    for _ in 0..50_000_000 {
+        if inb(0x61) & 1 << 5 != 0 {
+            return true;
+        }
+        core::hint::spin_loop();
+    }
+    false
+}
+
+/// Core 0, once: chooses the timer's mode and measures a slice in its units.
+fn calibrate() {
+    // CPUID.1:ECX bit 24: the TSC-deadline mode.
+    let ecx: u32;
+    // SAFETY: cpuid; rbx is reserved by the compiler, so it is saved around it.
+    unsafe {
+        asm!(
+            "mov {saved:r}, rbx", "cpuid", "mov rbx, {saved:r}",
+            saved = out(reg) _, inout("eax") 1 => _, out("ecx") ecx, out("edx") _,
+            options(nomem, nostack),
+        )
+    };
+    DEADLINE_MODE.store(ecx & 1 << 24 != 0, Relaxed);
+    // The APIC counts down from the top at its divider of 16, in one-shot
+    // mode, masked, while the window passes.
+    write(0x3e0, 0x3);
+    write(0x320, 1 << 16 | VECTOR as u32);
+    write(0x380, u32::MAX);
+    let start = timestamp();
+    let measured = pit_window();
+    let tsc = timestamp() - start;
+    let apic = u32::MAX - read(0x390);
+    write(0x380, 0);
+    let (per_second_tsc, per_second_apic) = if measured && tsc > 0 && apic > 0 {
+        (
+            tsc * WINDOWS_PER_SECOND,
+            u64::from(apic) * WINDOWS_PER_SECOND,
+        )
+    } else {
+        // 2 GHz, and 62.5 MHz, which is 1 GHz at divide 16: wrong by a small
+        // factor on most machines, which only changes the slice's length.
+        (2_000_000_000, 62_500_000)
+    };
+    let per_second = if DEADLINE_MODE.load(Relaxed) {
+        per_second_tsc
+    } else {
+        per_second_apic
+    };
+    let slice = (per_second * TIME_SLICE_US / 1_000_000).clamp(1, u32::MAX.into());
+    SLICE.store(slice, Relaxed);
+}
+
+/// Every core: its timer, off, and its entry in the table of cores.
 pub fn start_core(core: usize) {
     if X2APIC.load(Relaxed) {
         let apic = read_msr(0x1b);
@@ -96,15 +192,64 @@ pub fn start_core(core: usize) {
     }
     IDS[core].store(apic_id(), Relaxed);
     write(0x0f0, 0x100 | SPURIOUS as u32);
-    // Divide by 16, periodic.
+    // Divide by 16; TSC-deadline or one-shot, and off until armed.
     write(0x3e0, 0x3);
-    write(0x320, VECTOR as u32 | 1 << 17);
-    write(0x380, INITIAL_COUNT);
+    let mode = if DEADLINE_MODE.load(Relaxed) {
+        2 << 17
+    } else {
+        0
+    };
+    write(0x320, VECTOR as u32 | mode);
+    // The LVT write must be visible before the deadline MSR is written.
+    // SAFETY: a barrier only.
+    unsafe { asm!("mfence", options(nostack)) };
+    disarm_slice();
+}
+
+/// Starts a slice unless one is running, or has run out and not yet been taken
+/// as an interrupt. Not restarted at each system call, so a program that makes
+/// them cannot keep the CPU by it.
+pub fn arm_slice() {
+    let slice = SLICE.load(Relaxed);
+    if DEADLINE_MODE.load(Relaxed) {
+        if read_msr(TSC_DEADLINE) == 0 {
+            write_msr(TSC_DEADLINE, timestamp() + slice);
+        }
+    } else if read(0x390) == 0 {
+        write(0x380, slice as u32);
+    }
+}
+
+/// Cancels the slice; a core that sleeps must not wake for it.
+pub fn disarm_slice() {
+    if DEADLINE_MODE.load(Relaxed) {
+        write_msr(TSC_DEADLINE, 0);
+    } else {
+        write(0x380, 0);
+    }
 }
 
 /// Acknowledges the timer interrupt or a kick.
-pub fn interrupt() {
+pub fn interrupt(tick: bool) {
+    if tick {
+        TICKS[core_id()].fetch_add(1, Relaxed);
+    }
     write(0x0b0, 0);
+}
+
+/// Sleeps until an interrupt. `sti` takes effect after the next instruction,
+/// so an interrupt cannot come between it and `hlt`, and one that came before
+/// is taken at once and ends the sleep: a kick sent after the caller's last
+/// look for work is not missed. The handler returns here, in the kernel.
+pub fn idle() {
+    // SAFETY: the handlers for every vector that can arrive are installed and
+    // do not touch kernel state; interrupts are masked again on return.
+    unsafe { asm!("sti", "hlt", "cli", options(nomem, nostack)) };
+}
+
+/// How many slices ended on `core`.
+pub fn ticks(core: usize) -> u64 {
+    TICKS[core].load(Relaxed)
 }
 
 fn send(destination: u32, command: u32) {

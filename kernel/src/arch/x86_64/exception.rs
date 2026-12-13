@@ -358,7 +358,7 @@ pub fn decode(frame: &Frame) -> Fault {
 extern "sysv64" fn arch_exception(frame: &mut Frame) {
     let timer = matches!(frame.vector, timer::VECTOR | timer::KICK);
     if timer {
-        timer::interrupt();
+        timer::interrupt(frame.vector == timer::VECTOR);
     }
     if frame.cs & 3 == 3 {
         user::trapped(frame);

@@ -190,7 +190,11 @@ struct Run {
 }
 
 /// Per core queues of runnable processes, and how many cores hold one.
-static QUEUES: RunQueues<Run, { arch::MAX_CORES }, MAX_PROCESSES> = RunQueues::new();
+/// Idle cores sleep, and are woken by the queues' kick.
+static QUEUES: RunQueues<Run, { arch::MAX_CORES }, MAX_PROCESSES> =
+    RunQueues::new(arch::interrupt_core);
+/// Per core: how often it woke from sleeping with nothing to do or something.
+static WAKEUPS: [AtomicU64; arch::MAX_CORES] = [const { AtomicU64::new(0) }; arch::MAX_CORES];
 /// Which core runs each process, and who must flush: see `Shootdown`.
 static SHOOTDOWN: Shootdown<{ arch::MAX_CORES }, MAX_PROCESSES> = Shootdown::new();
 /// Per process: every core it has run on, one bit each, and how often the
@@ -235,13 +239,26 @@ pub fn run_core(scheduler: &SpinLock<Scheduler>, core: usize) {
         let run = match current.take().or_else(|| QUEUES.next(core)) {
             Some(run) => run,
             None => {
-                if finished(scheduler) {
+                // Announce, then look once more, so that whatever is queued
+                // or ends after the announcement wakes this core: see
+                // `RunQueues`. Interrupts are masked, so a wake-up that comes
+                // before the sleep begins is still pending when it does.
+                QUEUES.idle_enter(core);
+                if let Some(run) = QUEUES.next(core) {
+                    QUEUES.idle_leave(core);
+                    run
+                } else if finished(scheduler) {
+                    QUEUES.idle_leave(core);
+                    // The others sleep, and must see it too.
+                    QUEUES.wake_all();
                     return;
+                } else {
+                    arch::disarm_slice();
+                    arch::idle();
+                    WAKEUPS[core].fetch_add(1, Relaxed);
+                    QUEUES.idle_leave(core);
+                    continue;
                 }
-                for _ in 0..256 {
-                    core::hint::spin_loop();
-                }
-                continue;
             }
         };
         let Run {
@@ -255,6 +272,7 @@ pub fn run_core(scheduler: &SpinLock<Scheduler>, core: usize) {
             arch::paging::activate(root, tag(index), stale);
             loaded = Some(index);
         }
+        arch::arm_slice();
         let trap = arch::run(&mut context);
         SHOOTDOWN.leave(core);
         if let Trap::Interrupt = trap {
@@ -262,7 +280,9 @@ pub fn run_core(scheduler: &SpinLock<Scheduler>, core: usize) {
             SHOOTDOWN.stopped(index);
             arch::paging::deactivate();
             loaded = None;
-            QUEUES.push(
+            // Back of its own queue, and the next piece of work, usually this
+            // process again.
+            current = QUEUES.requeue(
                 core,
                 Run {
                     index,
@@ -270,7 +290,6 @@ pub fn run_core(scheduler: &SpinLock<Scheduler>, core: usize) {
                     context,
                 },
             );
-            QUEUES.done();
             continue;
         }
         let mut locked = scheduler.lock();
@@ -291,6 +310,20 @@ pub fn run_core(scheduler: &SpinLock<Scheduler>, core: usize) {
                 drop(locked);
                 QUEUES.done();
             }
+        }
+    }
+}
+
+/// Says how often each core woke and was interrupted by its timer, so a run
+/// shows that idle cores sleep: they wake for work, not on a clock.
+pub fn report_idle(console: &mut impl fmt::Write) {
+    for core in 0..arch::MAX_CORES {
+        let (wakeups, ticks) = (WAKEUPS[core].load(Relaxed), arch::ticks(core));
+        if wakeups + ticks != 0 {
+            let _ = writeln!(
+                console,
+                "core {core}: {wakeups} wake-ups from idle, {ticks} timer ticks"
+            );
         }
     }
 }

@@ -46,7 +46,7 @@ fn loom_the_lock_excludes() {
 #[test]
 fn loom_stealing_takes_each_item_once() {
     check(|| {
-        let queues = Arc::new(RunQueues::<usize, 2, 2>::new());
+        let queues = Arc::new(RunQueues::<usize, 2, 2>::new(|_| {}));
         let taken = Arc::new([AtomicUsize::new(0), AtomicUsize::new(0)]);
         queues.push(0, 0);
         queues.push(0, 1);
@@ -78,7 +78,7 @@ fn loom_stealing_takes_each_item_once() {
 #[test]
 fn loom_work_is_never_in_neither_place() {
     check(|| {
-        let queues = Arc::new(RunQueues::<u8, 2, 1>::new());
+        let queues = Arc::new(RunQueues::<u8, 2, 1>::new(|_| {}));
         queues.push(0, 7);
         let worker = {
             let queues = queues.clone();
@@ -160,4 +160,55 @@ fn loom_a_shootdown_leaves_no_stale_translation() {
 #[test]
 fn loom_a_core_that_comes_back_flushes() {
     check(|| shootdown_model(true));
+}
+
+static KICKED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// A core that announces it will sleep and then finds no work is woken by the
+/// push that made the work: whichever way the two interleave, either the
+/// sleeper sees the work or the pusher sees the sleeper.
+#[test]
+fn loom_a_sleeper_is_never_left_beside_work() {
+    check(|| {
+        KICKED.store(0, std::sync::atomic::Ordering::SeqCst);
+        let queues = Arc::new(RunQueues::<u8, 2, 1>::new(|core| {
+            KICKED.fetch_or(1 << core, std::sync::atomic::Ordering::SeqCst);
+        }));
+        let pusher = {
+            let queues = queues.clone();
+            thread::spawn(move || queues.push(0, 5))
+        };
+        queues.idle_enter(1);
+        let found = queues.next(1).is_some();
+        pusher.join().unwrap();
+        assert!(
+            found || KICKED.load(std::sync::atomic::Ordering::SeqCst) & 2 != 0,
+            "it would sleep with work queued and nobody to wake it"
+        );
+    });
+}
+
+/// The same for the end: the core that drops the busy count to zero wakes the
+/// sleeper unless the sleeper saw the count already zero.
+#[test]
+fn loom_a_sleeper_is_woken_at_the_end() {
+    check(|| {
+        KICKED.store(0, std::sync::atomic::Ordering::SeqCst);
+        let queues = Arc::new(RunQueues::<u8, 2, 1>::new(|core| {
+            KICKED.fetch_or(1 << core, std::sync::atomic::Ordering::SeqCst);
+        }));
+        queues.push(0, 5);
+        queues.next(0).unwrap();
+        let worker = {
+            let queues = queues.clone();
+            thread::spawn(move || queues.done())
+        };
+        queues.idle_enter(1);
+        let ended = queues.busy() == 0;
+        worker.join().unwrap();
+        assert!(
+            ended || KICKED.load(std::sync::atomic::Ordering::SeqCst) & 2 != 0,
+            "it would sleep with nothing left to wake it"
+        );
+    });
 }
