@@ -36,3 +36,13 @@ The x86-64 build leaves the firmware's boot services and draws its own text. Hol
     user/                  the programs and their library (system calls,
                            shared-memory channels), built for both targets
     kernel/src/arch/       everything CPU- or boot-specific
+
+## Test matrix
+
+`scripts/test-matrix.py` boots the kernel on a range of simulated machines and
+checks the output: x86 from a GPT USB stick image through UEFI (1 to 12 cores,
+two sockets, the older `pc` chipset, `-cpu max`, 6 GiB RAM), and Arm `virt`
+(1 to 8 cores, Cortex-A53, `-cpu max`, 2 GiB). `--repeat N` boots each N times.
+GICv3, Apple's hypervisor (`hvf`, GICv3 only) and the Raspberry Pi 4B are run
+but marked not yet supported. Logs go to `target/matrix/`. Needs macOS
+(`hdiutil` builds the stick image).

@@ -131,28 +131,39 @@ pub fn init() {
     // SAFETY: called once on one core, so this is the only reference.
     let mut mapper = Mapper::new(unsafe { &mut *(&raw mut TABLES) });
     let (image_start, image_end) = map_image(&mut mapper);
-    assert!(image_end <= FOUR_GIB, "image loaded above 4 GiB");
 
     // The rest of the first 4 GiB holds RAM and devices; the firmware's memory
-    // type registers keep the devices uncached. Page 0 stays unmapped.
+    // type registers keep the devices uncached. Page 0 stays unmapped. The
+    // image may lie anywhere, above 4 GiB too on machines with much RAM.
     let low = efi::reserve_low_page();
-    let regions = match low {
-        // The start-up routine for other cores runs from this page.
-        Some(page) => [
-            (PAGE, page, Kind::Data),
-            (page, page + PAGE, Kind::Code),
-            (page + PAGE, image_start, Kind::Data),
-            (image_end, FOUR_GIB, Kind::Data),
-        ],
-        None => [
-            (PAGE, image_start, Kind::Data),
-            (0, 0, Kind::Data),
-            (0, 0, Kind::Data),
-            (image_end, FOUR_GIB, Kind::Data),
-        ],
-    };
-    for (start, end, kind) in regions {
-        mapper.map(Region { start, end, kind });
+    let mut holes = [(image_start, image_end), (0, 0)];
+    if let Some(page) = low {
+        // The start-up routine for other cores runs from the first page; the
+        // second holds a copy of the root table, which must be below 4 GiB.
+        mapper.map(Region {
+            start: page,
+            end: page + PAGE,
+            kind: Kind::Code,
+        });
+        mapper.map(Region {
+            start: page + PAGE,
+            end: page + 2 * PAGE,
+            kind: Kind::Data,
+        });
+        holes[1] = (page, page + 2 * PAGE);
+    }
+    holes.sort_unstable();
+    let mut start = PAGE;
+    for (hole_start, hole_end) in holes.into_iter().chain([(FOUR_GIB, FOUR_GIB)]) {
+        let end = hole_start.min(FOUR_GIB);
+        if start < end {
+            mapper.map(Region {
+                start,
+                end,
+                kind: Kind::Data,
+            });
+        }
+        start = start.max(hole_end);
     }
     if let Some((start, size)) = screen::extent() {
         if start >= FOUR_GIB {
@@ -166,9 +177,8 @@ pub fn init() {
     }
 
     if let Some(page) = low {
-        assert!(page + PAGE <= image_start);
-        // SAFETY: the page is reserved, below 1 MiB, mapped as code in the new
-        // tables, and still writable through the firmware's.
+        // SAFETY: the pages are reserved, below 1 MiB, mapped in the new tables
+        // as described above, and still writable through the firmware's.
         unsafe { smp::prepare(page, mapper.root()) };
     }
 

@@ -108,8 +108,8 @@ static ENTRY_SIZE: AtomicUsize = AtomicUsize::new(0);
 
 /// Passes each range of unused RAM below 4 GiB to `add`, from the final memory
 /// map: conventional memory and what boot services no longer need.
-/// A free page below 1 MiB, for starting the other cores; `free_memory` leaves
-/// it out. 0 if there is none.
+/// Two free pages below 1 MiB, for starting the other cores; `free_memory`
+/// leaves them out. 0 if there are none.
 static LOW_PAGE: AtomicUsize = AtomicUsize::new(0);
 
 const CONVENTIONAL: u32 = 7;
@@ -122,7 +122,7 @@ fn map_entries() -> impl Iterator<Item = &'static [u64]> {
     map[..words].chunks_exact(entry_words)
 }
 
-/// Picks and reserves the low page, from memory nothing else uses.
+/// Picks and reserves the two low pages, from memory nothing else uses.
 pub fn reserve_low_page() -> Option<usize> {
     for entry in map_entries() {
         // Type, physical start, virtual start, page count, attributes.
@@ -131,7 +131,7 @@ pub fn reserve_low_page() -> Option<usize> {
             entry[1] as usize + entry[3] as usize * 4096,
         );
         let page = start.max(4096);
-        if entry[0] as u32 == CONVENTIONAL && page + 4096 <= end.min(1 << 20) {
+        if entry[0] as u32 == CONVENTIONAL && page + 2 * 4096 <= end.min(1 << 20) {
             LOW_PAGE.store(page, Relaxed);
             return Some(page);
         }
@@ -151,7 +151,7 @@ pub fn free_memory(add: fn(usize, usize)) {
             let end = (start + entry[3] as usize * 4096).min(1 << 32);
             if low != 0 && (start..end).contains(&low) {
                 add(start, low);
-                add(low + 4096, end);
+                add(low + 2 * 4096, end);
             } else {
                 add(start, end);
             }

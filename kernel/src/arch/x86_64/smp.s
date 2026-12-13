@@ -1,8 +1,10 @@
 // ap_long_mode: where the start-up routine lands, in 64-bit mode on the
-// kernel's tables. Takes a core number and its stack, then calls ap_entry.
+// copy of the kernel's root table; switches to the real one first. Takes a core number and its stack, then calls ap_entry.
 .section .text
 .global ap_long_mode
 ap_long_mode:
+    mov rax, [rip + {root}]
+    mov cr3, rax
     mov ax, 0x10
     mov ds, ax
     mov es, ax

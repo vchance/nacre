@@ -5,7 +5,7 @@
 //! Only core 0's stack has a guard page; the others do not yet.
 
 use core::arch::{asm, global_asm};
-use core::sync::atomic::{AtomicU32, AtomicUsize, Ordering::Acquire, Ordering::Relaxed};
+use core::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering::Acquire, Ordering::Relaxed};
 
 use super::{exception, timer};
 
@@ -19,6 +19,8 @@ struct Stack([u8; 1 << STACK_SHIFT]);
 static mut STACKS: [Stack; MAX_CORES - 1] = [const { Stack([0; 1 << STACK_SHIFT]) }; MAX_CORES - 1];
 /// Cores that reached 64-bit mode, counting any beyond `MAX_CORES`.
 static COUNT: AtomicU32 = AtomicU32::new(0);
+/// The kernel's root table, for new cores.
+static ROOT: AtomicU64 = AtomicU64::new(0);
 /// The low page holding the start-up routine, or 0 if there is none.
 static PAGE: AtomicUsize = AtomicUsize::new(0);
 
@@ -26,6 +28,7 @@ global_asm!(include_str!("trampoline.s"));
 global_asm!(
     include_str!("smp.s"),
     count = sym COUNT,
+    root = sym ROOT,
     stacks = sym STACKS,
     entry = sym ap_entry,
     max = const MAX_CORES,
@@ -36,6 +39,8 @@ unsafe extern "C" {
     static trampoline_start: u8;
     static trampoline_end: u8;
     static trampoline_target: u8;
+    static trampoline_long: u8;
+    static trampoline_entry: u8;
     fn ap_long_mode();
 }
 
@@ -51,18 +56,21 @@ fn read_cr(number: u8) -> u64 {
     value
 }
 
-/// Copies the start-up routine to `page` with what new cores need to reach the
-/// kernel's tables at `root`.
+/// Copies the start-up routine to `page`, and the root table at `root` to the
+/// page after it, with what new cores need to reach the kernel's tables.
 ///
 /// # Safety
-/// `page` must be below 1 MiB, unused, kept out of the allocator, writable
-/// through the active tables, and mapped as code in the tables at `root`.
+/// Both pages must be below 1 MiB, unused, kept out of the allocator, and
+/// writable through the active tables; the tables at `root` must map the
+/// first as code and the second as data, and be complete.
 pub unsafe fn prepare(page: usize, root: usize) {
     let start = (&raw const trampoline_start) as usize;
     let length = (&raw const trampoline_end) as usize - start;
     let target = (&raw const trampoline_target) as usize - start;
-    let entry = ap_long_mode as *const () as usize;
-    assert!(page < 1 << 20 && root < 1 << 32 && entry < 1 << 32);
+    let long = (&raw const trampoline_long) as usize - start;
+    let entry = (&raw const trampoline_entry) as usize - start;
+    let copy = page + 4096;
+    assert!(copy + 4096 <= 1 << 20 && length <= 4096);
 
     let (low, high): (u32, u32);
     // SAFETY: reading EFER.
@@ -81,12 +89,15 @@ pub unsafe fn prepare(page: usize, root: usize) {
         core::ptr::copy_nonoverlapping(start as *const u8, base, length);
         let put = |offset: usize, value: u32| (base.add(offset) as *mut u32).write_unaligned(value);
         put(34, page as u32 + 8);
-        put(40, root as u32);
+        core::ptr::copy_nonoverlapping(root as *const u8, copy as *mut u8, 4096);
+        put(40, copy as u32);
         put(44, cr4 as u32);
         put(48, cr0 as u32);
         put(52, efer as u32);
-        put(target, entry as u32);
+        put(target, (page + long) as u32);
+        (base.add(entry) as *mut u64).write_unaligned(ap_long_mode as *const () as u64);
     }
+    ROOT.store(root as u64, Relaxed);
     PAGE.store(page, Relaxed);
 }
 

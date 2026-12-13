@@ -1,0 +1,233 @@
+#!/usr/bin/env python3
+"""Boots the kernel in a matrix of simulated machines and checks what it prints.
+
+Usage: scripts/test-matrix.py [--repeat N] [--jobs N] [--only SUBSTRING] [--no-build]
+
+x86 boots the way a PC boots a USB stick: UEFI firmware, a USB controller, and
+a GPT disk image whose EFI system partition holds EFI/BOOT/BOOTX64.EFI. Logs go
+to target/matrix/<name>.log. Machines marked "not yet supported" are run to see
+how they fail; their failure does not fail the matrix.
+
+macOS only for now: the stick image is made with hdiutil.
+"""
+
+import argparse
+import binascii
+import concurrent.futures
+import os
+import re
+import shutil
+import struct
+import subprocess
+import sys
+import tempfile
+import time
+import uuid
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+OUT = os.path.join(ROOT, "target", "matrix")
+ARM_TARGET = "aarch64-unknown-none-softfloat"
+X86_TARGET = "x86_64-unknown-uefi"
+ARM_KERNEL = os.path.join(ROOT, "target", ARM_TARGET, "debug", "kernel")
+X86_KERNEL = os.path.join(ROOT, "target", X86_TARGET, "debug", "kernel.efi")
+STICK = os.path.join(OUT, "stick.img")
+MAX_CORES = 8
+
+ESP_TYPE = uuid.UUID("c12a7328-f81f-11d2-ba4b-00a0c93ec93b")
+
+
+def qemu_share():
+    share = os.environ.get("QEMU_SHARE")
+    if share:
+        return share
+    prefix = subprocess.run(["brew", "--prefix", "qemu"], capture_output=True, text=True, check=True)
+    return os.path.join(prefix.stdout.strip(), "share", "qemu")
+
+
+def build():
+    for target in (ARM_TARGET, X86_TARGET):
+        subprocess.run(["cargo", "build", "-q", "-p", "kernel", "--target", target], cwd=ROOT, check=True)
+
+
+def make_stick():
+    """A 64 MiB GPT disk with one FAT32 EFI system partition holding the kernel."""
+    with tempfile.TemporaryDirectory() as staging, tempfile.TemporaryDirectory() as scratch:
+        boot = os.path.join(staging, "EFI", "BOOT")
+        os.makedirs(boot)
+        shutil.copy(X86_KERNEL, os.path.join(boot, "BOOTX64.EFI"))
+        base = os.path.join(scratch, "stick")
+        subprocess.run(
+            ["hdiutil", "create", "-quiet", "-size", "64m", "-fs", "MS-DOS FAT32", "-volname", "NEWOS",
+             "-layout", "GPTSPUD", "-srcfolder", staging, "-format", "UDTO", base],
+            check=True,
+        )
+        os.makedirs(OUT, exist_ok=True)
+        shutil.move(base + ".cdr", STICK)
+    mark_efi_system_partition(STICK)
+
+
+def mark_efi_system_partition(path, sector=512):
+    """hdiutil makes a basic data partition; real sticks use the EFI system type."""
+    with open(path, "r+b") as disk:
+        size = os.fstat(disk.fileno()).st_size
+        for header_lba in (1, size // sector - 1):
+            disk.seek(header_lba * sector)
+            header = bytearray(disk.read(92))
+            assert header[:8] == b"EFI PART", "not a GPT disk"
+            entries_lba, count, entry_size = struct.unpack_from("<QII", header, 72)
+            disk.seek(entries_lba * sector)
+            entries = bytearray(disk.read(count * entry_size))
+            entries[0:16] = ESP_TYPE.bytes_le
+            disk.seek(entries_lba * sector)
+            disk.write(entries)
+            struct.pack_into("<I", header, 88, binascii.crc32(entries))
+            struct.pack_into("<I", header, 16, 0)
+            struct.pack_into("<I", header, 16, binascii.crc32(header[:92]))
+            disk.seek(header_lba * sector)
+            disk.write(header)
+
+
+def x86(name, cores, smp=None, machine="q35", memory="256M", cpu=None, note=""):
+    share = qemu_share()
+    command = [
+        "qemu-system-x86_64", "-machine", machine, "-smp", smp or str(cores), "-m", memory,
+        "-nographic", "-net", "none", "-no-reboot",
+        "-drive", f"if=pflash,format=raw,readonly=on,file={share}/edk2-x86_64-code.fd",
+        "-device", "qemu-xhci",
+        "-drive", f"if=none,id=stick,format=raw,snapshot=on,file={STICK}",
+        "-device", "usb-storage,drive=stick,removable=on",
+    ]
+    if cpu:
+        command += ["-cpu", cpu]
+    return dict(name=name, command=command, cores=min(cores, MAX_CORES), supported=True, note=note)
+
+
+def arm(name, cores, smp=None, gic=2, cpu="cortex-a76", accel=None, machine="virt", memory="128M",
+        supported=True, note=""):
+    if machine == "virt":
+        machine = f"virt,gic-version={gic}"
+    # QEMU's virt machine allows at most 8 cores with GICv2.
+    command = [
+        "qemu-system-aarch64", "-machine", machine, "-cpu", cpu, "-smp", smp or str(cores),
+        "-m", memory, "-nographic", "-no-reboot", "-kernel", ARM_KERNEL,
+    ]
+    if accel:
+        command += ["-accel", accel]
+    return dict(name=name, command=command, cores=min(cores, MAX_CORES), supported=supported, note=note)
+
+
+def machines():
+    return [
+        x86("x86-usb-q35-1", 1, note="USB stick, one core"),
+        x86("x86-usb-q35-4", 4, note="USB stick, four cores"),
+        x86("x86-usb-q35-8-2sockets", 8, smp="8,sockets=2,cores=4", note="two sockets"),
+        x86("x86-usb-q35-12", 12, note="more cores than the kernel supports"),
+        x86("x86-usb-pc-4", 4, machine="pc", note="older i440FX chipset"),
+        x86("x86-usb-q35-4-cpumax", 4, cpu="max", note="every CPU feature QEMU has"),
+        x86("x86-usb-q35-4-6G", 4, memory="6G", note="RAM above 4 GiB"),
+        arm("arm-virt-1", 1),
+        arm("arm-virt-4", 4),
+        arm("arm-virt-8", 8),
+        arm("arm-virt-4-a53", 4, cpu="cortex-a53", note="oldest ARMv8.0 core"),
+        arm("arm-virt-4-cpumax", 4, cpu="max", note="every CPU feature QEMU has"),
+        arm("arm-virt-4-2G", 4, memory="2G", note="more RAM"),
+        # Apple's hypervisor only offers GICv3.
+        arm("arm-hvf-4", 4, gic=3, cpu="host", accel="hvf", supported=False,
+            note="real Apple cores, real memory ordering"),
+        arm("arm-virt-4-gicv3", 4, gic=3, supported=False, note="newer interrupt controller"),
+        arm("arm-raspi4b", 4, machine="raspi4b", cpu="cortex-a72", memory="2G", supported=False,
+            note="closest QEMU has to a Pi 5"),
+    ]
+
+
+PANIC = re.compile(r"kernel panic|unrecoverable fault|could not start|stopped: waiting")
+
+
+def check(text, cores):
+    """Returns a list of problems; empty means it passed."""
+    problems = []
+    if PANIC.search(text):
+        line = PANIC.search(text).group(0)
+        problems.append(f"saw '{line}'")
+    expected = [
+        f"{cores} cores running",
+        "consumer: received 12 messages through the ring",
+        "producer: all 12 delivered",
+        "[kernel] consumer killed: Memory { address: 400010000000",
+        "[kernel] intruder killed",
+        "[kernel] spinner exited",
+        "all programs done, kernel still running",
+    ]
+    for line in expected:
+        if line not in text:
+            problems.append(f"missing '{line}'")
+    # The spinner never gives up the CPU: only the timer can take it away.
+    spinner = re.search(r"spinner exited, preempted (\d+) times", text)
+    if spinner and int(spinner.group(1)) == 0:
+        problems.append("the timer never preempted the spinner")
+    return problems
+
+
+def run(machine, attempt, timeout):
+    name = machine["name"] + (f"-{attempt}" if attempt else "")
+    log = os.path.join(OUT, name + ".log")
+    start = time.monotonic()
+    with open(log, "wb") as out:
+        process = subprocess.Popen(machine["command"], stdin=subprocess.DEVNULL, stdout=out,
+                                   stderr=subprocess.STDOUT)
+        while time.monotonic() - start < timeout:
+            time.sleep(0.25)
+            with open(log, "rb") as f:
+                text = f.read().decode("utf-8", "replace")
+            if "all programs done" in text or PANIC.search(text) or process.poll() is not None:
+                time.sleep(0.5)
+                break
+        process.kill()
+        process.wait()
+    seconds = time.monotonic() - start
+    with open(log, "rb") as f:
+        text = f.read().decode("utf-8", "replace").replace("\r", "")
+    problems = check(text, machine["cores"])
+    if seconds >= timeout:
+        problems.insert(0, f"timed out after {timeout} s")
+    return dict(name=name, machine=machine, problems=problems, seconds=seconds, log=log)
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--repeat", type=int, default=1)
+    parser.add_argument("--jobs", type=int, default=4)
+    parser.add_argument("--timeout", type=int, default=150)
+    parser.add_argument("--only")
+    parser.add_argument("--no-build", action="store_true")
+    args = parser.parse_args()
+
+    if not args.no_build:
+        build()
+    make_stick()
+    chosen = [m for m in machines() if not args.only or args.only in m["name"]]
+    work = [(m, a if args.repeat > 1 else 0) for m in chosen for a in range(1, args.repeat + 1)]
+    with concurrent.futures.ThreadPoolExecutor(args.jobs) as pool:
+        # A machine expected to fail is not worth waiting long for.
+        results = list(pool.map(
+            lambda w: run(w[0], w[1], args.timeout if w[0]["supported"] else 20), work))
+
+    regressions = 0
+    for r in results:
+        supported = r["machine"]["supported"]
+        if not r["problems"]:
+            verdict = "pass" if supported else "PASS (unexpected: marked not yet supported)"
+        elif supported:
+            verdict = "FAIL"
+            regressions += 1
+        else:
+            verdict = "fails, not yet supported"
+        print(f"{r['name']:<30} {verdict:<26} {r['seconds']:5.1f} s  {r['machine']['note']}")
+        for problem in r["problems"][:3]:
+            print(f"    {problem}")
+    print(f"\n{len(results) - regressions} of {len(results)} as expected; logs in {OUT}")
+    return 1 if regressions else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
