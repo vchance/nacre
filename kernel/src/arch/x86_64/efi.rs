@@ -5,6 +5,8 @@ use core::arch::asm;
 use core::ffi::c_void;
 use core::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
+use crate::raw_cell::RawCell;
+
 use super::{exception, paging, screen, serial};
 
 type Status = usize;
@@ -150,11 +152,11 @@ struct Stack {
     memory: [u8; STACK_SIZE],
 }
 
-static mut STACK: Stack = Stack {
+static STACK: RawCell<Stack> = RawCell::new(Stack {
     guard: [0; 4096],
     memory: [0; STACK_SIZE],
-};
-static mut MEMORY_MAP: [u64; 4096] = [0; 4096];
+});
+static MEMORY_MAP: RawCell<[u64; 4096]> = RawCell::new([0; 4096]);
 /// Bytes used in `MEMORY_MAP`, and bytes per entry.
 static MAP_SIZE: AtomicUsize = AtomicUsize::new(0);
 static ENTRY_SIZE: AtomicUsize = AtomicUsize::new(0);
@@ -171,7 +173,7 @@ fn map_entries() -> impl Iterator<Item = &'static [u64]> {
     let entry_words = ENTRY_SIZE.load(Relaxed) / 8;
     let words = MAP_SIZE.load(Relaxed) / 8;
     // SAFETY: written only before boot services were left.
-    let map = unsafe { &*(&raw const MEMORY_MAP) };
+    let map = unsafe { &*MEMORY_MAP.get() };
     map[..words].chunks_exact(entry_words)
 }
 
@@ -227,7 +229,7 @@ pub fn free_memory(add: fn(usize, usize)) {
 
 pub fn guard_page() -> usize {
     // SAFETY: only the address is taken.
-    unsafe { (&raw const STACK.guard) as usize }
+    unsafe { (&raw const (*STACK.get()).guard) as usize }
 }
 
 /// # Safety
@@ -265,7 +267,7 @@ unsafe fn exit_boot_services(image: *mut c_void, services: *mut BootServices) {
         unsafe {
             let status = ((*services).get_memory_map)(
                 &mut size,
-                (&raw mut MEMORY_MAP).cast(),
+                MEMORY_MAP.get().cast(),
                 &mut key,
                 &mut entry_size,
                 &mut version,
@@ -298,7 +300,7 @@ extern "efiapi" fn efi_main(image: *mut c_void, table: *mut SystemTable) -> Stat
             "cli",
             "mov rsp, {top}",
             "call {start}",
-            top = in(reg) (&raw mut STACK).add(1),
+            top = in(reg) STACK.get().add(1),
             start = sym start,
             options(noreturn),
         );

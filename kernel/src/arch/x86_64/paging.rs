@@ -4,6 +4,7 @@ use core::arch::asm;
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
 
 use crate::mm::{Kind, Mapper, PAGE, Region, Table};
+use crate::raw_cell::RawCell;
 
 use super::{DIRECT, efi, exception, screen, smp};
 
@@ -54,7 +55,7 @@ pub fn user_frame(entry: u64) -> Option<usize> {
     (entry & (PRESENT | USER) == PRESENT | USER).then(|| table_address(entry))
 }
 
-static mut TABLES: [Table; 32] = [Table::EMPTY; 32];
+static TABLES: RawCell<[Table; 32]> = RawCell::new([Table::EMPTY; 32]);
 
 unsafe extern "C" {
     /// Provided by the linker: the start of the loaded PE image.
@@ -239,10 +240,10 @@ unsafe fn relocate(delta: usize) {
 /// its own permissions. The image is also mapped where it is, until `then`
 /// drops the lower half with `finish_move`.
 pub fn init(then: extern "sysv64" fn() -> !) -> ! {
-    let pool = (&raw mut TABLES) as usize;
+    let pool = TABLES.get() as usize;
     // SAFETY: called once on one core, so this is the only reference; the
     // firmware identity maps memory, so the pool is at its own address.
-    let mut mapper = Mapper::new(unsafe { &mut *(&raw mut TABLES) }, pool);
+    let mut mapper = Mapper::new(unsafe { &mut *TABLES.get() }, pool);
     let (image_start, image_end) = map_image(&mut mapper, DIRECT);
     map_image(&mut mapper, 0);
 

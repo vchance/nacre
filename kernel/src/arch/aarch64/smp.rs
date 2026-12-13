@@ -9,6 +9,7 @@ use core::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use super::fdt::Start;
 use super::{DIRECT, exception, fdt, paging, timer};
 use crate::mm::PAGE;
+use crate::raw_cell::RawCell;
 
 global_asm!(
     // With LTO the two blocks that include the macros become one module, so
@@ -35,21 +36,23 @@ struct CoreStacks {
 }
 
 /// Core 0 uses the stacks from the linker script instead of entry 0.
-static mut CORE_STACKS: [CoreStacks; MAX_CORES] = [const {
-    CoreStacks {
-        exception_guard: [0; PAGE],
-        exception: [0; EXCEPTION_STACK],
-        stack_guard: [0; PAGE],
-        stack: [0; STACK],
-    }
-}; MAX_CORES];
+static CORE_STACKS: RawCell<[CoreStacks; MAX_CORES]> = RawCell::new(
+    [const {
+        CoreStacks {
+            exception_guard: [0; PAGE],
+            exception: [0; EXCEPTION_STACK],
+            stack_guard: [0; PAGE],
+            stack: [0; STACK],
+        }
+    }; MAX_CORES],
+);
 
 /// The address of the pages that stay unmapped below the other cores' stacks,
 /// lowest first.
 pub fn guard_pages() -> impl Iterator<Item = usize> {
     (1..MAX_CORES).flat_map(|core| {
         // SAFETY: only the address is taken.
-        let base = unsafe { &raw const CORE_STACKS[core] } as usize;
+        let base = unsafe { &raw const (*CORE_STACKS.get())[core] } as usize;
         [
             base + offset_of!(CoreStacks, exception_guard),
             base + offset_of!(CoreStacks, stack_guard),
@@ -59,7 +62,7 @@ pub fn guard_pages() -> impl Iterator<Item = usize> {
 
 fn stack_top(core: usize) -> u64 {
     // SAFETY: only the address is taken.
-    unsafe { (&raw const CORE_STACKS[core]).add(1) as u64 }
+    unsafe { (&raw const (*CORE_STACKS.get())[core]).add(1) as u64 }
 }
 
 /// What a new core reads, in the layout `smp.s` expects.
@@ -72,13 +75,15 @@ struct Boot {
 
 /// Where `smp.s` finds a core's `Boot` when it is not told: by core number.
 #[unsafe(no_mangle)]
-static mut SECONDARY_BOOT: [Boot; MAX_CORES] = [const {
-    Boot {
-        stack: 0,
-        exception_stack: 0,
-        core: 0,
-    }
-}; MAX_CORES];
+static SECONDARY_BOOT: RawCell<[Boot; MAX_CORES]> = RawCell::new(
+    [const {
+        Boot {
+            stack: 0,
+            exception_stack: 0,
+            core: 0,
+        }
+    }; MAX_CORES],
+);
 
 /// The MPIDR bits that identify a core: affinity levels 3 to 0.
 const AFFINITY_MASK: u64 = 0xff_00ff_ffff;
@@ -143,7 +148,7 @@ pub fn exception_stack_top(core: usize) -> u64 {
         (&raw const __exception_stack_top) as u64
     } else {
         // SAFETY: only the address is taken.
-        unsafe { &raw const CORE_STACKS[core].stack_guard as u64 }
+        unsafe { &raw const (*CORE_STACKS.get())[core].stack_guard as u64 }
     }
 }
 
@@ -221,7 +226,7 @@ pub fn start_cores() -> usize {
         };
         // SAFETY: only core 0 runs here, and core `core` has not started.
         let boot = unsafe {
-            let boot = &raw mut SECONDARY_BOOT[core];
+            let boot = &raw mut (*SECONDARY_BOOT.get())[core];
             *boot = Boot {
                 stack: stack_top(core),
                 exception_stack: exception_stack_top(core),

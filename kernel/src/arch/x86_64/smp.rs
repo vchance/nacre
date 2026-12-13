@@ -9,6 +9,7 @@ use core::arch::{asm, global_asm};
 use core::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering::Acquire, Ordering::Relaxed};
 
 use super::{exception, timer};
+use crate::raw_cell::RawCell;
 
 pub const MAX_CORES: usize = 8;
 const STACK_SIZE: usize = 64 * 1024;
@@ -21,17 +22,19 @@ struct Stack {
 }
 
 /// Core k uses entry k - 1.
-static mut STACKS: [Stack; MAX_CORES - 1] = [const {
-    Stack {
-        guard: [0; 4096],
-        memory: [0; STACK_SIZE],
-    }
-}; MAX_CORES - 1];
+static STACKS: RawCell<[Stack; MAX_CORES - 1]> = RawCell::new(
+    [const {
+        Stack {
+            guard: [0; 4096],
+            memory: [0; STACK_SIZE],
+        }
+    }; MAX_CORES - 1],
+);
 
 /// The guard page of each other core's stack.
 pub fn guard_pages() -> impl Iterator<Item = usize> {
     // SAFETY: only addresses are taken.
-    (0..MAX_CORES - 1).map(|i| unsafe { (&raw const STACKS[i].guard) as usize })
+    (0..MAX_CORES - 1).map(|i| unsafe { (&raw const (*STACKS.get())[i].guard) as usize })
 }
 /// Cores that reached 64-bit mode, counting any beyond `MAX_CORES`.
 static COUNT: AtomicU32 = AtomicU32::new(0);
@@ -141,8 +144,7 @@ pub fn start_cores() -> usize {
             // Exactly these cores are coming; give each a second, as in an
             // emulator on a busy host a started core can wait long for a thread.
             for _ in 0..wanted * 1000 {
-                if COUNT.load(Acquire) as usize >= wanted
-                    && timer::tsc_checked() as usize >= wanted
+                if COUNT.load(Acquire) as usize >= wanted && timer::tsc_checked() as usize >= wanted
                 {
                     break;
                 }
