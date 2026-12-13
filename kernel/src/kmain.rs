@@ -35,7 +35,7 @@ static FINISHED: AtomicUsize = AtomicUsize::new(0);
 /// Entered once, on core 0, after the architecture code has set up a stack.
 pub fn kmain() -> ! {
     // A failed console write has nowhere to be reported.
-    let _ = writeln!(arch::Console, "hello from newos ({})", arch::NAME);
+    let _ = writeln!(arch::Console, "hello from nacre ({})", arch::NAME);
     arch::protect_memory();
     let _ = writeln!(arch::Console, "page tables on");
     // Once only, and only after our own page tables are in use.

@@ -1,6 +1,6 @@
-# newos: architecture and design goals
+# Nacre: architecture and design goals
 
-Status: exploratory draft, one author, no code yet. "newos" is a working name.
+Status: exploratory draft. A prototype kernel in this repository covers M0, M1 and much of M2. "Nacre" is a working name.
 
 How to read this document:
 

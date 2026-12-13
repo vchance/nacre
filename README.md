@@ -1,4 +1,4 @@
-# newos
+# Nacre
 
 An experimental operating system in Rust. See `ARCHITECTURE.md` for the design.
 

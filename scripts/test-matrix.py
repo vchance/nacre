@@ -57,7 +57,7 @@ def make_stick():
         shutil.copy(X86_KERNEL, os.path.join(boot, "BOOTX64.EFI"))
         base = os.path.join(scratch, "stick")
         subprocess.run(
-            ["hdiutil", "create", "-quiet", "-size", "64m", "-fs", "MS-DOS FAT32", "-volname", "NEWOS",
+            ["hdiutil", "create", "-quiet", "-size", "64m", "-fs", "MS-DOS FAT32", "-volname", "NACRE",
              "-layout", "GPTSPUD", "-srcfolder", staging, "-format", "UDTO", base],
             check=True,
         )

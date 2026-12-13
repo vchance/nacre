@@ -1,4 +1,4 @@
-//! What a program needs to run on newos: its entry point, system calls and
+//! What a program needs to run on Nacre: its entry point, system calls and
 //! printing. The same source builds for every architecture; only `syscall`
 //! differs.
 #![no_std]
