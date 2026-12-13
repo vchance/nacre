@@ -76,7 +76,7 @@ Not promised:
 - Arm server cores such as Neoverse N1, V1 and V2 have no simultaneous multithreading, which removes the whole class of sibling-thread side channels.
 - Arm servers are widely available in public clouds for later testing under KVM.
 
-The cost: most cloud capacity is still x86-64. An x86-64 port is the second target, and the architecture-specific code is kept in one crate to make that port bounded. RISC-V was rejected as the first target because fast hardware is scarce, so performance claims would rest on emulation.
+The cost: most cloud capacity is still x86-64. An x86-64 port is the second target, and the architecture-specific code is kept in one module (`kernel/src/arch`) to make that port bounded. RISC-V was rejected as the first target because fast hardware is scarce, so performance claims would rest on emulation.
 
 Baseline: Armv8.2-A with a 4 KiB translation granule. Features used:
 
@@ -154,7 +154,7 @@ Open point: whether the full derivation tree is worth its complexity, or whether
 - Memory objects are capabilities, backed by 4 KiB frames or 2 MiB blocks. Mapping is eager.
 - No overcommit, no swap. A page fault in a sandbox is an error reported to its supervisor, not a request to the kernel.
 - No `fork`, so no copy-on-write in the general case. One exception is planned: copy-on-write cloning of a prepared sandbox image, to start warm sandboxes quickly.
-- **The kernel does not map sandbox memory.** There is no direct map of all physical memory. Data moves through rings that the two endpoints share, so the kernel has no reason to read payloads. Frames are zeroed through a per-core temporary mapping. This limits what a speculative gadget in the kernel can reach. It is a proposal with real cost in page-table code, and may be relaxed if it proves too slow.
+- **The kernel does not map sandbox memory.** There is no direct map of all physical memory. Data moves through rings that the two endpoints share, so the kernel has no reason to read payloads. Frames are zeroed through a per-core temporary mapping. This limits what a speculative gadget in the kernel can reach. It is a proposal with real cost in page-table code, and may be relaxed if it proves too slow. **Not yet built:** the prototype maps all RAM into the kernel, and the frame allocator, page tables and `WRITE` rely on that map (open question 3).
 - Kernel memory comes only from budgets, so a sandbox cannot exhaust it.
 
 ## 8. Scheduling
@@ -174,8 +174,10 @@ The floated idea was "shared-memory rings as the basic interface". I keep rings 
 
 So there are two layers:
 
-1. **System calls: about 25, synchronous, all short.** Create and destroy objects, map memory, derive and revoke capabilities, send and receive capabilities over a channel, signal a notification, and one blocking call: wait on a set of notifications with a deadline.
-2. **Channels.** A channel is a pair of single-producer, single-consumer rings in shared memory, plus two notifications, plus a small kernel queue for capability transfer. Messages name transferred capabilities by sequence number. When both sides are busy, no system calls occur.
+1. **System calls: synchronous and short.** Create and destroy objects, map memory, derive and revoke capabilities, signal and wait on notifications with a deadline, and call/reply IPC over endpoints with reply objects and badges, which is also how capabilities travel.
+2. **Rings.** Bulk data goes through single-producer, single-consumer rings in shared memory, with notification doorbells that are suppressed while both sides are busy, so no system calls occur then.
+
+The message layer is specified in [docs/ipc.md](docs/ipc.md), which replaces the earlier channel design (a pair of rings plus a kernel queue for capability transfer). Where this section and that document disagree, the document wins.
 
 **Typed messages.** Messages are fixed-layout Rust structs, validated on receipt with no parsing step. Interfaces carry a version hash checked at connection time. WASI interfaces, defined in WIT, are mapped onto these at the runtime boundary. I would not design a new schema language until two real services exist.
 
@@ -240,7 +242,7 @@ The honest consequence: agents today mostly drive Linux tools: Python with nativ
 
 `unsafe` is allowed only in:
 
-1. The architecture crate: boot, exception vectors, context switch, system registers, page-table writes.
+1. The architecture module (`kernel/src/arch`): boot, exception vectors, context switch, system registers, page-table writes.
 2. The frame allocator and the temporary-mapping code.
 3. The capability table internals, if measurement shows safe code is too slow.
 4. The shared-memory access primitives in the ring library.

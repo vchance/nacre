@@ -1,7 +1,8 @@
 # IPC redesign
 
-Status: proposal (review item #4). Steps 1 to 4 of section 5 are built; the
-rest is not, and section 5 lists what changed while building them. It replaces the
+Status: proposal (review item #4), partly built. Of section 5, steps 1 to 5,
+7 and 8 are built, step 6 in part (decisions 29 to 37); steps 9 to 11 are not.
+Section 5 lists what changed while building them. It replaces the
 message part of ARCHITECTURE.md section 9 and refines sections 6, 8, 10 and 11
 where they touch communication. Statements about other systems and performance
 figures from memory are marked **(unverified)**.
@@ -691,7 +692,7 @@ passing, and changes the matrix's expected lines only where stated.
    fast path and the matrix checks they did (the kernel counts each program's
    direct switches in its exit line); timing is read from HVF runs, not from
    TCG, in the matrix's `arm-hvf-1` entry as well as the multi-core ones.
-8. **Ring library v2 and doorbell suppression.** A new `no_std` crate
+8. **Ring library v2 and doorbell suppression.** *(Done.)* A new `no_std` crate
    (`ring/`) that builds on the host, with loom models of the suppression
    protocol and a cargo-fuzz target playing a hostile peer. `producer` and
    `consumer` move to it; their matrix lines stay. The consumer prints how many

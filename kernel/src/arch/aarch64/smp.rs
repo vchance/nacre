@@ -11,7 +11,9 @@ use super::{DIRECT, exception, fdt, paging, timer};
 use crate::mm::PAGE;
 
 global_asm!(
-    concat!(include_str!("macros.s"), include_str!("smp.s")),
+    // With LTO the two blocks that include the macros become one module, so
+    // each forgets them after use.
+    concat!(include_str!("macros.s"), include_str!("smp.s"), ".purgem drop_to_el1\n"),
     max = const MAX_CORES,
 );
 

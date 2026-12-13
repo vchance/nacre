@@ -36,8 +36,9 @@ pub enum Action {
     Resume,
 }
 
-/// `registers` is only for printing. There are no processes yet, so every fault
-/// is the kernel's own and all but a breakpoint are fatal.
+/// `registers` is only for printing. Only the kernel's own faults come here (a
+/// program's are returned from the arch layer's `run` as `Trap::Fault`), so all
+/// but a breakpoint are fatal.
 pub fn handle(fault: Fault, registers: &dyn fmt::Display) -> Action {
     // A failed console write has nowhere to be reported.
     let _ = writeln!(arch::Console, "fault: {fault:x?}");

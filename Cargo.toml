@@ -9,3 +9,6 @@ panic = "abort"
 [profile.release]
 panic = "abort"
 lto = true
+# ARCHITECTURE.md section 2, conflict rule 3: overflow checks stay on in
+# kernel release builds.
+overflow-checks = true
