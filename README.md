@@ -10,7 +10,7 @@ An experimental operating system in Rust. See `ARCHITECTURE.md` for the design.
 Quit QEMU with Ctrl-A then X.
 
 To see the fault handler work, add `--features fault-test` to either command.
-`--features stack-test` overflows the stack into its guard page; on x86-64 `--features ap-stack-test` does the same on core 1, whose stack and the exception stacks have guard pages too.
+`--features stack-test` overflows the stack into its guard page; every core's kernel and exception stacks have one, and `--features ap-stack-test` overflows core 1's.
 `--features memory-test` allocates all free memory; `--features pan-test` has the kernel read program memory directly, which must fault where the CPU has PAN (Arm) or SMAP (x86-64). `MEM=1G` changes the RAM; `CORES=1` changes the core count (default 4, at most 8).
 
 ## Boot a PC from USB
@@ -51,14 +51,17 @@ them), so switching programs does not flush them. PAN (Arm) and SMEP and SMAP
 (x86-64) stop the kernel from running or touching program memory directly,
 where the CPU has them; the boot line `page tables on:` says which are on.
 
-On x86-64 programs call the kernel with SYSCALL (returning by SYSRET where the
-return address allows, IRET otherwise) and may use x87, SSE and AVX: the kernel
-is soft-float and saves a program's registers with XSAVE (or FXSAVE) whenever
-it stops running, so the programs' own code, also built soft-float, uses SIMD
-only through inline assembly such as `user::simd`.
+Programs may use floating point and SIMD; the kernel, itself built soft-float,
+saves their registers whenever they stop running (XSAVE, or FXSAVE, on x86-64).
+AArch64 programs are built for the hard-float target. x86-64 programs are still
+built soft-float and use SIMD only through inline assembly such as
+`user::simd`. On x86-64 programs call the kernel with SYSCALL, returning by
+SYSRET where the return address allows and IRET otherwise.
+
 The boot line `meltdown:` says whether the CPU declares itself immune to
-Meltdown (CSV3 on Arm, RDCL_NO or an AMD CPU on x86-64). Where it does not,
-programs share the kernel's tables and page-table isolation is still to do.
+Meltdown (CSV3 on Arm, or a core Arm lists as unaffected; RDCL_NO or an AMD
+CPU on x86-64). Where it does not, programs share the kernel's tables and
+page-table isolation is still to do.
 
 ## Budgets
 

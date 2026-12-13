@@ -43,8 +43,18 @@ impl fmt::Display for Frame {
 }
 
 pub fn init() {
-    // SAFETY: `vector_table` is a complete, 2 KiB aligned vector table.
+    // SAFETY: `vector_table` is a complete, 2 KiB aligned vector table. Turning
+    // on FP and SIMD (CPACR_EL1.FPEN) is for programs, whose registers
+    // `user.s` saves; the kernel is built soft float.
     unsafe {
+        asm!(
+            "mrs {t}, cpacr_el1",
+            "orr {t}, {t}, #(3 << 20)",
+            "msr cpacr_el1, {t}",
+            "isb",
+            t = out(reg) _,
+            options(nostack),
+        );
         asm!(
             "adrp {t}, vector_table",
             "add {t}, {t}, :lo12:vector_table",

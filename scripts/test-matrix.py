@@ -144,7 +144,7 @@ def machines():
 PANIC = re.compile(r"kernel panic|unrecoverable fault|could not start|stopped: waiting")
 
 
-def check(text, cores):
+def check(text, cores, arm=False):
     """Returns a list of problems; empty means it passed."""
     problems = []
     if PANIC.search(text):
@@ -179,6 +179,11 @@ def check(text, cores):
     spinner = re.search(r"spinner exited, preempted (\d+) times", text)
     if spinner and int(spinner.group(1)) == 0:
         problems.append("the timer never preempted the spinner")
+    # Only the Arm spinner does floating-point work across preemption.
+    if "floating point across preemption: CORRUPTED" in text:
+        problems.append("floating-point registers were corrupted across preemption")
+    if arm and "floating point across preemption: intact" not in text:
+        problems.append("missing 'floating point across preemption: intact'")
     return problems
 
 
@@ -201,7 +206,7 @@ def run(machine, attempt, timeout):
     seconds = time.monotonic() - start
     with open(log, "rb") as f:
         text = f.read().decode("utf-8", "replace").replace("\r", "")
-    problems = check(text, machine["cores"])
+    problems = check(text, machine["cores"], "qemu-system-aarch64" in machine["command"])
     if seconds >= timeout:
         problems.insert(0, f"timed out after {timeout} s")
     return dict(name=name, machine=machine, problems=problems, seconds=seconds, log=log)

@@ -26,10 +26,9 @@ fn build_programs(arch: &str, dir: &std::path::Path) {
     // Programs live above 2 GiB, beyond x86's default absolute addressing, so
     // x86 uses position-independent code, linked at a fixed address.
     let (target, flags) = match arch {
-        "aarch64" => (
-            "aarch64-unknown-none-softfloat",
-            "-Crelocation-model=static",
-        ),
+        // Hard float: programs may use FP and SIMD; the kernel saves their
+        // registers when it switches programs, and never uses them itself.
+        "aarch64" => ("aarch64-unknown-none", "-Crelocation-model=static"),
         "x86_64" => (
             "x86_64-unknown-none",
             "-Crelocation-model=pic\x1f-Clink-arg=--no-pie",

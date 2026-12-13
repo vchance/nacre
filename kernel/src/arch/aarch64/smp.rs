@@ -1,10 +1,10 @@
 //! Starting the other cores through PSCI, which QEMU `virt` provides at `hvc`.
-//!
-//! Only core 0's stack has a guard page; the others do not yet.
 
 use core::arch::{asm, global_asm};
+use core::mem::offset_of;
 
 use super::{DIRECT, exception, paging, timer};
+use crate::mm::PAGE;
 
 global_asm!(include_str!("smp.s"));
 
@@ -14,16 +14,44 @@ const STACK: usize = 64 * 1024;
 const EXCEPTION_STACK: usize = 16 * 1024;
 const CPU_ON: u64 = 0xc400_0003;
 
-#[repr(C, align(16))]
-struct Stack([u8; STACK]);
-
-#[repr(C, align(16))]
-struct ExceptionStack([u8; EXCEPTION_STACK]);
+/// One core's stacks, each with an unmapped page below it: an overflow of
+/// either runs into the guard instead of into the next core's memory, and
+/// faults. `paging::init` leaves the guards unmapped.
+#[repr(C, align(4096))]
+struct CoreStacks {
+    exception_guard: [u8; PAGE],
+    exception: [u8; EXCEPTION_STACK],
+    stack_guard: [u8; PAGE],
+    stack: [u8; STACK],
+}
 
 /// Core 0 uses the stacks from the linker script instead of entry 0.
-static mut STACKS: [Stack; MAX_CORES] = [const { Stack([0; STACK]) }; MAX_CORES];
-static mut EXCEPTION_STACKS: [ExceptionStack; MAX_CORES] =
-    [const { ExceptionStack([0; EXCEPTION_STACK]) }; MAX_CORES];
+static mut CORE_STACKS: [CoreStacks; MAX_CORES] = [const {
+    CoreStacks {
+        exception_guard: [0; PAGE],
+        exception: [0; EXCEPTION_STACK],
+        stack_guard: [0; PAGE],
+        stack: [0; STACK],
+    }
+}; MAX_CORES];
+
+/// The address of the pages that stay unmapped below the other cores' stacks,
+/// lowest first.
+pub fn guard_pages() -> impl Iterator<Item = usize> {
+    (1..MAX_CORES).flat_map(|core| {
+        // SAFETY: only the address is taken.
+        let base = unsafe { &raw const CORE_STACKS[core] } as usize;
+        [
+            base + offset_of!(CoreStacks, exception_guard),
+            base + offset_of!(CoreStacks, stack_guard),
+        ]
+    })
+}
+
+fn stack_top(core: usize) -> u64 {
+    // SAFETY: only the address is taken.
+    unsafe { (&raw const CORE_STACKS[core]).add(1) as u64 }
+}
 
 /// What a new core reads, in the layout `smp.s` expects.
 #[repr(C)]
@@ -51,7 +79,7 @@ pub fn exception_stack_top(core: usize) -> u64 {
         (&raw const __exception_stack_top) as u64
     } else {
         // SAFETY: only the address is taken.
-        unsafe { (&raw mut EXCEPTION_STACKS[core]).add(1) as u64 }
+        unsafe { &raw const CORE_STACKS[core].stack_guard as u64 }
     }
 }
 
@@ -93,7 +121,7 @@ pub fn start_cores() -> usize {
         let boot = unsafe {
             let boot = &raw mut BOOT[core];
             *boot = Boot {
-                stack: (&raw mut STACKS[core]).add(1) as u64,
+                stack: stack_top(core),
                 exception_stack: exception_stack_top(core),
                 core: core as u64,
             };
@@ -120,5 +148,17 @@ extern "C" fn secondary_start(core: u64) -> ! {
     let _ = paging::install();
     exception::init();
     timer::start_core(core as usize);
+    #[cfg(feature = "ap-stack-test")]
+    if core == 1 {
+        overflow(0);
+    }
     crate::kmain::secondary(core as usize)
+}
+
+/// Recurses until core 1's stack runs into its guard page.
+#[cfg(feature = "ap-stack-test")]
+#[allow(unconditional_recursion)]
+fn overflow(depth: u64) -> u64 {
+    let frame = core::hint::black_box([depth; 64]);
+    overflow(depth + 1) + frame[0]
 }
