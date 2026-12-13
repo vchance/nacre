@@ -46,6 +46,9 @@ pub struct Rig {
     /// Per process: all eight results of the last answer it was given.
     answers: [[u64; WORDS]; MAX_PROCESSES],
     pub core: usize,
+    /// The processes the scheduler handed to the core directly, in order,
+    /// instead of queueing them (`After::Switch`).
+    pub switches: Vec<usize>,
 }
 
 /// The text each program holds at `USER_BASE`.
@@ -79,6 +82,7 @@ impl Rig {
             woken: [None; MAX_PROCESSES],
             answers: [[0; WORDS]; MAX_PROCESSES],
             core: 0,
+            switches: Vec::new(),
         }
     }
 
@@ -190,6 +194,14 @@ impl Rig {
                 self.answers[p] = result;
                 Outcome::Reply(first_three(result))
             }
+            After::Switch(run) => {
+                // The caller waits, and its core runs the partner at once:
+                // after its tables are left, which activating the partner's
+                // does, the caller is parked, and was not woken meanwhile.
+                assert!(self.scheduler.park(p).is_none());
+                self.switched(run);
+                Outcome::Blocked
+            }
             After::Stop if self.scheduler.alive(p) => {
                 // Its core has switched away from its tables. Nothing else
                 // runs meanwhile in a test, so nobody woke it before.
@@ -209,12 +221,23 @@ impl Rig {
     /// Notes who the scheduler made runnable, and with what.
     fn collect(&mut self) {
         for run in self.world.take_runs() {
-            assert!(self.woken[run.index].is_none(), "woken twice");
-            assert_eq!(self.scheduler.state(run.index), State::Ready);
-            let result = run.context.result.expect("woken with a result");
-            self.answers[run.index] = result;
-            self.woken[run.index] = Some(first_three(result));
+            self.note_run(run);
         }
+    }
+
+    fn note_run(&mut self, run: crate::scheduler::Run<FakeContext>) {
+        assert!(self.woken[run.index].is_none(), "woken twice");
+        assert_eq!(self.scheduler.state(run.index), State::Ready);
+        let result = run.context.result.expect("woken with a result");
+        self.answers[run.index] = result;
+        self.woken[run.index] = Some(first_three(result));
+    }
+
+    /// The scheduler handed this partner to the core directly. It counts as
+    /// woken, and was never on a queue.
+    fn switched(&mut self, run: crate::scheduler::Run<FakeContext>) {
+        self.switches.push(run.index);
+        self.note_run(run);
     }
 
     /// Lets `nanoseconds` pass, and wakes whoever's deadline has come.

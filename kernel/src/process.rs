@@ -93,8 +93,13 @@ pub fn run_core(scheduler: &Scheduler, core: usize) {
     let mut slice_end: Option<u64> = None;
     // The time the core's timer is set for, if it is known.
     let mut armed: Option<u64> = None;
+    // A process that blocked and handed the CPU straight to its partner, and
+    // is not parked yet: that waits until the partner's tables are active.
+    let mut switched_from: Option<usize> = None;
     loop {
-        if expire(scheduler, core) {
+        // After a direct switch nothing else is looked at: the next process
+        // is the partner, the queues are as they were, and no timer changed.
+        if switched_from.is_none() && expire(scheduler, core) {
             // Something woke: it may run before what is running continues.
             current = current.take().and_then(|run| QUEUES.requeue(core, run));
         }
@@ -140,13 +145,23 @@ pub fn run_core(scheduler: &Scheduler, core: usize) {
             arch::paging::activate(root, tag(index), stale);
             loaded = Some(index);
         }
-        // Interrupt at the end of the slice, or at the first deadline if it
-        // comes sooner.
-        let end = *slice_end.get_or_insert_with(|| arch::now_ns() + SLICE);
-        let target = TIMERS.earliest(core).map_or(end, |due| due.min(end));
-        if armed != Some(target) {
-            arch::arm_timer(target);
-            armed = Some(target);
+        // The caller of a direct switch has now been left: its tables are no
+        // longer active, so it may be run elsewhere once parked. If it was
+        // woken meanwhile, this core still holds it: queue it here.
+        if let Some(from) = switched_from.take() {
+            if let Some(run) = scheduler.park(from) {
+                QUEUES.push(core, run);
+            }
+        } else {
+            // Interrupt at the end of the slice, or at the first deadline if
+            // it comes sooner. A direct switch changes neither, and keeps the
+            // timer as it is.
+            let end = *slice_end.get_or_insert_with(|| arch::now_ns() + SLICE);
+            let target = TIMERS.earliest(core).map_or(end, |due| due.min(end));
+            if armed != Some(target) {
+                arch::arm_timer(target);
+                armed = Some(target);
+            }
         }
         let trap = arch::run(&mut context);
         SHOOTDOWN.leave(core);
@@ -184,6 +199,15 @@ pub fn run_core(scheduler: &Scheduler, core: usize) {
                     root,
                     context,
                 })
+            }
+            After::Switch(next) => {
+                // The partner runs next, on this CPU, with no queue or timer
+                // work in between. The caller is parked once the partner's
+                // tables have replaced its own; `loaded` forces that.
+                SHOOTDOWN.stopped(index);
+                loaded = None;
+                switched_from = Some(index);
+                current = Some(next);
             }
             After::Stop => {
                 // Before it is parked, which is when another core may start to

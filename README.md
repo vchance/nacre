@@ -164,6 +164,16 @@ it with the object it waits on, so its core first switches away from the
 process's page tables and then `park`s it: a wake-up that came meanwhile is
 handed back to that core.
 
+When a `CALL` finds its server waiting on the same core, or a `REPLY_RECEIVE`
+finds its caller waiting on the same core, and the message carries no
+capabilities and the call has no deadline, the core hands the CPU straight to
+the partner (`docs/ipc.md` section 4.11): no run queue, timer queue or global
+lock is touched, and the partner's page tables replace the caller's before the
+caller is parked. Anything else takes the general path, with the same result.
+The log line a program leaves at exit says how many of its calls were handed
+over (`client exited, ..., 1001 direct switches`), and `arm-hvf-1` and the other
+single-core matrix entries check that most were.
+
 The boot line `meltdown:` says whether the CPU declares itself immune to
 Meltdown (CSV3 on Arm, or a core Arm lists as unaffected; RDCL_NO or an AMD
 CPU on x86-64). Where it does not, programs share the kernel's tables and

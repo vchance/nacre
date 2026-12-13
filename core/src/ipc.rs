@@ -485,6 +485,11 @@ impl Endpoint {
         true
     }
 
+    /// Whether some sender or caller waits here for a receiver.
+    pub fn has_senders(&self) -> bool {
+        !self.senders.is_empty()
+    }
+
     /// Whether anyone waits here.
     pub fn is_idle(&self) -> bool {
         self.senders.is_empty() && self.receivers.is_empty()

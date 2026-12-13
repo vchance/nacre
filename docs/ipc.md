@@ -438,6 +438,17 @@ more.
 The fast path is written in safe Rust over the same `nacre-core` state machine
 as the slow path, so both are tested by the same model.
 
+*Built in step 7 (decisions 38 to 45):* the fast path needs no machine code of
+its own. It is `Scheduler::handoff`, which does the call under the locks the
+general path would take, minus the run queue and timer queue, and tells the
+core which process to run next (`After::Switch`); the kernel's run loop then
+activates that process's tables, which also leaves the caller's, and parks the
+caller. Items 2 to 4 above hold as written, with item 4 read as "the partner
+last ran on this core and is parked"; item 3 is not a try-lock (the object's lock
+is taken as on the general path; there is no contention case to avoid, since
+it is not held across anything), item 1's masking is done by the capability
+table, and item 5 does not arise yet (no trust groups).
+
 ### 4.12 Blocking, waking, idle and timers
 
 - **Blocked threads are on no run queue.** They hang off the object they
@@ -503,8 +514,8 @@ shared lock; the capability keeps the object, and so the slot, alive, and the
 table lock is held until the object's is, so a deletion cannot take either
 from under the call.
 
-The fast path takes only an endpoint or reply lock and, for a wake, its own
-core's run-queue lock. Capability transfer and revocation stay on the slow
+The fast path takes only the caller's table, an endpoint lock and a reply lock
+(and the partner's thread lock to hand it over); it takes no run-queue lock. Capability transfer and revocation stay on the slow
 path, under the global lock and the tables. A `SIGNAL` with no waiter is not yet
 one atomic OR without a lock (section 5, step 6).
 
@@ -675,10 +686,11 @@ passing, and changes the matrix's expected lines only where stated.
      so it cannot interleave with a plain `REPLY` finer than whole calls; the
      reply racing its *deadline* is modelled), and the three-core `SIGNAL`s
      and `WAIT` (two cores: `loom_a_signal_racing_a_wait_on_two_cores`).
-7. **Fast path.** Same-core `CALL` and `REPLY_RECEIVE` as in section 4.11.
-   `client` runs with `CORES=1` in one matrix entry so the fast path is taken;
-   the matrix checks correctness only. Timing is read from HVF runs, not from
-   TCG.
+7. **Fast path.** *(Done; see decisions 38 to 45.)* Same-core `CALL` and
+   `REPLY_RECEIVE` as in section 4.11. The single-core matrix entries take the
+   fast path and the matrix checks they did (the kernel counts each program's
+   direct switches in its exit line); timing is read from HVF runs, not from
+   TCG, in the matrix's `arm-hvf-1` entry as well as the multi-core ones.
 8. **Ring library v2 and doorbell suppression.** A new `no_std` crate
    (`ring/`) that builds on the host, with loom models of the suppression
    protocol and a cargo-fuzz target playing a hostile peer. `producer` and
@@ -934,6 +946,78 @@ Where this document was silent or ambiguous, the code chose as follows.
     the code (a lost early wake-up, a deadline entry that leaves the sender
     queue before it joins the reply) makes the models fail. They share
     statics and hold `SERIAL`.
+38. **Where the fast path lives.** `Scheduler::handoff`, called first by
+    `ipc` for `CALL` and `REPLY_RECEIVE`. It checks everything it needs before
+    it changes anything, and returns `None` if any check fails, whereupon the
+    unchanged general path makes the call; so a fallback has the effect it
+    always had. It holds the caller's table, then the endpoint, then the reply
+    object, then (one at a time) thread locks: the order of section 4.13, and
+    checked by the host build as every other path is. It never takes the global
+    lock (`slow_calls` does not move), a run-queue lock or the timer queue.
+39. **What qualifies.** A `CALL` with no capabilities in its slots (so the
+    capability checks and `parcel` that the general path does are all there is),
+    no deadline (`NEVER`), a `SEND` capability, `accept` in range, a receiver
+    waiting on the endpoint, which is alive, `parked` and whose `last_core` is
+    the caller's. A `REPLY_RECEIVE` with no capabilities and no deadline, whose
+    reply object is bound to a caller that is `parked` and last ran on this
+    core, and whose endpoint has no sender waiting (else the general path takes
+    that message at once instead of waiting). Not qualifying: a capability in
+    the message, a deadline on the call, no receiver, a receiver or caller on
+    another core or not yet parked, a reply object with no caller (the caller's
+    deadline passed: the answer is lost and `REPLY_LOST` is set), a queued
+    sender, any error (which the general path reports). `CALL`'s deadline is
+    left to the general path rather than put on the timer queue, so the fast
+    path never touches that; a client that wants one pays for the queue. The
+    server's own `RECEIVE` deadline and a bound caller's deadline need no work:
+    their entries stay on the timer queue and their epochs make them no-ops, as
+    they do after any other wake-up.
+40. **The hand-over.** `wake_directly` does what `wake` does to the partner (state,
+    results in its saved context, `timed` cleared) but leaves it with its
+    context and `parked` cleared instead of queueing it; `finish` then returns
+    `After::Switch(Run)`, the partner. The caller's thread is as after any blocking call
+    (`Calling`, or `Receiving` with its reply object armed) and it is not
+    parked yet. A new `Flow::Handoff(partner)` carries the choice out of `ipc`.
+41. **The core's side.** `run_core` on `After::Switch`: marks the caller not
+    running (`Shootdown::stopped`), makes the partner `current`, and remembers
+    the caller. The next trip round the loop skips the timer expiry and
+    re-arming (a handoff adds no deadline and consumes none, and the slice
+    does not restart), enters the partner as usual (`Shootdown::enter`, tag,
+    stale flush) and activates its tables, and only then `park`s the caller; if
+    the caller was woken meanwhile (the endpoint deleted from another core) it
+    is queued on this core. The run's one unit of "busy" passes from caller
+    to partner, so `quiescent` cannot see a gap. Writing the partner's page
+    table root replaces the caller's, which is the "switch away from the page
+    tables" decision 32 needs; no `deactivate` is done in between. Nothing in
+    `arch/` changed: the fast path is entirely in the portable run loop and
+    `core`, so AArch64 and x86-64 are symmetric by construction. FP and SIMD
+    state is saved and restored by `arch::run` as before (eager, section 4.11).
+42. **Preemption and fairness.** The slice is not restarted by a handoff, so a
+    pair that ping-pongs is preempted when the slice ends like any program, and
+    what else is runnable then gets the core. A handoff does skip the queue,
+    so work waiting behind the pair waits until then: the cost the doc already
+    accepts for `CALL`/`REPLY` (section 4.12).
+43. **Observing it.** `Scheduler::fast_calls()` and `fast_replies()` count hits;
+    `set_fast_path(false)` turns it off, for tests that compare the two paths.
+    Each process counts its own hits, and `ExitDetail` appends `, N direct
+    switches` to its exit line (only if N is not 0), because a program cannot see
+    which path its call took and no new system call was wanted. The matrix reads
+    `client exited` and `echo exited` lines: on single-core machines at least 2700 of
+    3003 client calls and 3003 server replies must have been handed over; on
+    others it only reports.
+44. **Tests.** `core/src/tests/fast.rs`: what takes the path and what falls
+    through, each also run with the path off and compared (`same_both_ways`),
+    and a property test running random calls by three processes on two cores
+    with and without it and requiring the same transcript. The test rig counts
+    `After::Switch`es. Loom: a same-core call racing a call from another core;
+    a same-core `REPLY_RECEIVE` racing a call from another core; each racing the
+    deadline of the partner (the timer is on the partner's core in the kernel,
+    so on the same core it cannot overlap the call; the model lets it, which
+    covers more); and a `REPLY_RECEIVE` racing the deletion of its endpoint.
+    The existing deletion and deadline models run the fast path wherever their
+    processes share a core.
+45. **Not done.** No lazy FP switching, no predictor flush, no donation (item 4's
+    "passive" receiver); a call with a deadline or capabilities takes the general
+    path, which is the only one that sets a timer or takes a global lock.
 
 ## 6. Open questions
 

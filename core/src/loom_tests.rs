@@ -681,6 +681,18 @@ fn syscall(s: &Sched, p: usize, core: usize, number: u64, args: [u64; WORDS]) ->
             Some(run) => Done::WokenFirst(run.context.result.expect("woken with a result")),
             None => Done::Blocked,
         },
+        // The core runs the partner next, in place of the process, and parks
+        // the process once the partner's tables have replaced its own. Noted
+        // as queued, as a wake-up on the general path would have, so the
+        // models can count wake-ups either way.
+        After::Switch(run) => {
+            let result = run.context.result.expect("handed over with a result");
+            RUNS.lock().unwrap().push((core, run.index, result));
+            match s.park(p) {
+                Some(run) => Done::WokenFirst(run.context.result.expect("woken with a result")),
+                None => Done::Blocked,
+            }
+        }
     }
 }
 
@@ -1024,5 +1036,279 @@ fn loom_a_deadline_racing_the_receive_that_takes_the_call() {
             crate::ipc::ReplyState::Idle
         };
         assert_eq!(s.reply_state(reply), Some(expected));
+    });
+}
+
+/// A client `c1` on the server's core and a client `c2` on another both call a
+/// server that waits, parked, on core 1. `c1`'s call may be handed straight
+/// over; `c2`'s cannot, being on another core. Exactly one finds the receiver
+/// and the other waits as a sender, whichever is first; the server is woken
+/// once, with the call of the one that won, and answering takes the other.
+#[test]
+fn loom_a_same_core_call_racing_a_call_from_another_core() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    check_big(|| {
+        let (s, budget, endpoint) = world();
+        let reply = s.create(Object::reply());
+        let (c1, c2, srv) = (0, 1, 2);
+        s.spawn_bare("c1", &[(endpoint, rights::SEND)], budget).unwrap();
+        s.spawn_bare("c2", &[(endpoint, rights::SEND)], budget).unwrap();
+        s.spawn_bare("s", &[(endpoint, rights::RECEIVE), (reply, 0)], budget)
+            .unwrap();
+        RUNS.lock().unwrap().clear();
+        assert_eq!(
+            syscall(&s, srv, 1, call::RECEIVE, receive(0, 1, NEVER)),
+            Done::Blocked
+        );
+
+        let other = {
+            let s = s.clone();
+            spawn_big(move || syscall(&s, c2, 0, call::CALL, message(2, NEVER)))
+        };
+        let first = syscall(&s, c1, 1, call::CALL, message(1, NEVER));
+        let second = other.join().unwrap();
+        s.check_waits();
+        assert_eq!((first, second), (Done::Blocked, Done::Blocked));
+
+        let got = queued(srv);
+        assert_eq!(got.len(), 1, "the server is woken once: {got:?}");
+        let (winner, loser) = if got[0][1] & 0xffff == 1 { (c1, c2) } else { (c2, c1) };
+        assert_eq!(s.state(winner), State::Calling(reply));
+        assert_eq!(s.state(loser), State::Sending(endpoint));
+        // Only the call on the server's core can have been handed over.
+        assert_eq!(s.fast_calls(), u64::from(winner == c1));
+
+        // The server answers the winner and takes the loser's call.
+        let next = syscall(&s, srv, 1, call::REPLY_RECEIVE, args([1 << 16, 9, NONE, NEVER]));
+        assert!(
+            matches!(next, Done::Ran([status::OK, l, ..]) if l & 0xffff == if winner == c1 { 2 } else { 1 }),
+            "{next:?}"
+        );
+        assert_eq!(queued(winner).len(), 1);
+        assert_eq!(s.state(winner), State::Ready);
+        assert_eq!(s.state(loser), State::Calling(reply));
+        s.check_waits();
+    });
+}
+
+/// A server answers the caller it was handed, on the caller's core, and goes
+/// back to waiting; a second client on another core calls meanwhile. Either
+/// the call came first and waits as a sender, and the server's call takes it
+/// instead of waiting; or the server waits first and the call finds it. The
+/// first caller is answered once, and the second call is delivered once.
+#[test]
+fn loom_a_same_core_reply_receive_racing_a_call_from_another_core() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    check_big(|| {
+        let (s, budget, endpoint) = world();
+        let reply = s.create(Object::reply());
+        let (c1, c2, srv) = (0, 1, 2);
+        s.spawn_bare("c1", &[(endpoint, rights::SEND)], budget).unwrap();
+        s.spawn_bare("c2", &[(endpoint, rights::SEND)], budget).unwrap();
+        s.spawn_bare("s", &[(endpoint, rights::RECEIVE), (reply, 0)], budget)
+            .unwrap();
+        RUNS.lock().unwrap().clear();
+        assert_eq!(
+            syscall(&s, srv, 1, call::RECEIVE, receive(0, 1, NEVER)),
+            Done::Blocked
+        );
+        assert_eq!(syscall(&s, c1, 1, call::CALL, message(1, NEVER)), Done::Blocked);
+        assert_eq!(s.fast_calls(), 1);
+        RUNS.lock().unwrap().clear();
+
+        let other = {
+            let s = s.clone();
+            spawn_big(move || syscall(&s, c2, 0, call::CALL, message(2, NEVER)))
+        };
+        let answered = syscall(&s, srv, 1, call::REPLY_RECEIVE, args([1 << 16, 9, NONE, NEVER]));
+        assert_eq!(other.join().unwrap(), Done::Blocked);
+        s.check_waits();
+
+        // The first caller was answered, once, with the answer.
+        let woken = queued(c1);
+        assert_eq!(woken.len(), 1, "{woken:?}");
+        assert_eq!((woken[0][0], woken[0][1]), (status::OK, 9));
+        assert_eq!(s.state(c1), State::Ready);
+        // The second caller's message reached the server once, whichever way.
+        assert_eq!(s.state(c2), State::Calling(reply));
+        let delivered = match answered {
+            Done::Ran([status::OK, label, ..]) => {
+                assert_eq!(s.fast_replies(), 0, "it took what was queued");
+                label
+            }
+            Done::WokenFirst([status::OK, label, ..]) => label,
+            Done::Blocked => {
+                let got = queued(srv);
+                assert_eq!(got.len(), 1, "{got:?}");
+                got[0][1]
+            }
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(delivered & 0xffff, 2);
+        assert_eq!(s.state(srv), State::Ready);
+        // The reply object is bound to the second caller, and only it.
+        assert_eq!(s.reply_state(reply), Some(crate::ipc::ReplyState::Bound(c2)));
+    });
+}
+
+/// The server's deadline to receive comes, as a call on its own core finds it:
+/// whichever is first, it is woken once. If the deadline is, the call waits as
+/// a sender and is not delivered; if the call, the deadline finds nothing.
+#[test]
+fn loom_a_same_core_call_racing_the_receivers_deadline() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    check_big(|| {
+        let (s, budget, endpoint) = world();
+        let reply = s.create(Object::reply());
+        let (c, srv) = (0, 1);
+        s.spawn_bare("c", &[(endpoint, rights::SEND)], budget).unwrap();
+        s.spawn_bare("s", &[(endpoint, rights::RECEIVE), (reply, 0)], budget)
+            .unwrap();
+        RUNS.lock().unwrap().clear();
+        assert_eq!(
+            syscall(&s, srv, 1, call::RECEIVE, receive(0, 1, machine::now() + 100)),
+            Done::Blocked
+        );
+        let (_, thread_id, epoch, _) = DEADLINES.lock().unwrap()[0];
+        assert_eq!(thread_id, srv);
+        machine::advance(1_000);
+
+        let timer = {
+            let s = s.clone();
+            spawn_big(move || s.timeout(srv, epoch))
+        };
+        let called = syscall(&s, c, 1, call::CALL, message(1, NEVER));
+        timer.join().unwrap();
+        s.check_waits();
+
+        assert_eq!(called, Done::Blocked);
+        let woken = queued(srv);
+        assert_eq!(woken.len(), 1, "woken once: {woken:?}");
+        assert_eq!(s.state(srv), State::Ready);
+        match woken[0][0] {
+            status::OK => {
+                assert_eq!(s.fast_calls(), 1);
+                assert_eq!(s.state(c), State::Calling(reply));
+            }
+            status::TIMED_OUT => {
+                assert_eq!(s.fast_calls(), 0);
+                assert_eq!(s.state(c), State::Sending(endpoint));
+            }
+            other => panic!("woken with {other}"),
+        }
+    });
+}
+
+/// The caller's deadline comes as the server, on its core, answers it and
+/// goes back to waiting. Whichever is first, the caller is woken once, and the
+/// server waits to receive with its reply object armed.
+#[test]
+fn loom_a_same_core_reply_receive_racing_the_callers_deadline() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    check_big(|| {
+        let (s, budget, endpoint) = world();
+        let reply = s.create(Object::reply());
+        let (c, srv) = (0, 1);
+        s.spawn_bare("c", &[(endpoint, rights::SEND)], budget).unwrap();
+        s.spawn_bare("s", &[(endpoint, rights::RECEIVE), (reply, 0)], budget)
+            .unwrap();
+        RUNS.lock().unwrap().clear();
+        assert_eq!(
+            syscall(&s, srv, 1, call::RECEIVE, receive(0, 1, NEVER)),
+            Done::Blocked
+        );
+        assert_eq!(
+            syscall(&s, c, 1, call::CALL, message(1, machine::now() + 100)),
+            Done::Blocked
+        );
+        let (_, thread_id, epoch, _) = DEADLINES.lock().unwrap()[0];
+        assert_eq!(thread_id, c);
+        RUNS.lock().unwrap().clear();
+        machine::advance(1_000);
+
+        let timer = {
+            let s = s.clone();
+            spawn_big(move || s.timeout(c, epoch))
+        };
+        let answered = syscall(&s, srv, 1, call::REPLY_RECEIVE, args([1 << 16, 9, NONE, NEVER]));
+        timer.join().unwrap();
+        s.check_waits();
+
+        assert_eq!(answered, Done::Blocked);
+        let woken = queued(c);
+        assert_eq!(woken.len(), 1, "woken once: {woken:?}");
+        assert_eq!(s.state(c), State::Ready);
+        match woken[0][0] {
+            status::OK => assert_eq!(s.fast_replies(), 1),
+            status::TIMED_OUT => assert_eq!(s.fast_replies(), 0),
+            other => panic!("woken with {other}"),
+        }
+        assert_eq!(s.state(srv), State::Receiving(endpoint));
+        assert_eq!(s.reply_state(reply), Some(crate::ipc::ReplyState::Armed(srv)));
+    });
+}
+
+/// The server answers the caller it was handed and goes back to waiting on its
+/// core, while another core revokes and deletes the endpoint. Either the
+/// server's call comes first, and then waits and is woken, once, by the
+/// deletion; or the deletion does, and the call finds no endpoint, and
+/// answers nobody. The caller is answered or still waits, never woken twice.
+#[test]
+fn loom_a_same_core_reply_receive_racing_the_deletion_of_its_endpoint() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    check_big(|| {
+        let (s, budget, endpoint) = world();
+        let reply = s.create(Object::reply());
+        let (m, c, srv) = (0, 1, 2);
+        s.spawn_bare("m", &[(endpoint, rights::ALL)], budget).unwrap();
+        s.spawn_bare("c", &[], budget).unwrap();
+        s.spawn_bare("s", &[(reply, 0)], budget).unwrap();
+        assert_eq!(s.give(m, 0, c, rights::SEND | rights::GRANT), 0);
+        assert_eq!(s.give(m, 0, srv, rights::RECEIVE), 1);
+        RUNS.lock().unwrap().clear();
+        // Slot 0 of the server is the reply object, slot 1 the endpoint.
+        assert_eq!(
+            syscall(&s, srv, 1, call::RECEIVE, receive(1, 0, NEVER)),
+            Done::Blocked
+        );
+        assert_eq!(syscall(&s, c, 1, call::CALL, message(1, NEVER)), Done::Blocked);
+        assert_eq!(s.fast_calls(), 1);
+        RUNS.lock().unwrap().clear();
+
+        let manager = {
+            let s = s.clone();
+            spawn_big(move || {
+                let revoked = syscall(&s, m, 0, call::REVOKE, args([0, 0, 0, 0]));
+                assert!(matches!(revoked, Done::Ran([status::OK, ..])), "{revoked:?}");
+                syscall(&s, m, 0, call::DELETE, args([0, 0, 0, 0]))
+            })
+        };
+        let answered = syscall(&s, srv, 1, call::REPLY_RECEIVE, args([1 | 0 << 16, 9, NONE, NEVER]));
+        manager.join().unwrap();
+        s.check_waits();
+
+        assert!(s.global().objects.get(endpoint).is_none());
+        let woken_c = queued(c);
+        let woken_s = queued(srv);
+        match answered {
+            // The endpoint was gone: nothing was answered.
+            Done::Ran([status::NO_CAPABILITY, ..]) => {
+                assert!(woken_c.is_empty() && woken_s.is_empty());
+                assert_eq!(s.state(c), State::Calling(reply));
+            }
+            // It answered, waited, and was woken by the deletion, once.
+            Done::Blocked => {
+                assert_eq!(woken_c.len(), 1, "{woken_c:?}");
+                assert_eq!(woken_c[0][0], status::OK);
+                assert_eq!(woken_s.len(), 1, "{woken_s:?}");
+                assert_eq!(woken_s[0][0], status::GONE);
+            }
+            Done::WokenFirst([status::GONE, ..]) => {
+                assert_eq!(woken_c.len(), 1, "{woken_c:?}");
+                assert!(woken_s.is_empty());
+            }
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(s.reply_state(reply).map(|r| matches!(r, crate::ipc::ReplyState::Armed(_))), Some(false));
     });
 }
