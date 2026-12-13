@@ -4,15 +4,17 @@
 //! exist, for which the kernel ends it.
 //!
 //! It holds no endpoint or notification, so no call can block; it gains memory
-//! objects and budgets as it goes.
+//! objects and budgets as it goes, and endpoints and notifications that only it
+//! can reach. Sending and receiving on those would wait for ever, so it does
+//! not; waiting is safe, since it gives every wait a deadline.
 #![no_std]
 #![no_main]
 
-use user::{BUDGET, Error, allocate, println, syscall};
+use user::{BUDGET, Error, allocate, check, clock, println, syscall, syscall8};
 
 const CALLS: u32 = 50_000;
 /// The system calls it tries: everything but exit.
-const NUMBERS: [u64; 11] = [0, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11];
+const NUMBERS: [u64; 13] = [0, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13];
 const USER_BASE: u64 = 0x4000_0000_0000;
 const USER_END: u64 = USER_BASE + (1 << 39);
 /// Values that tend to break arithmetic and bounds checks.
@@ -90,6 +92,8 @@ fn main(seed: usize) {
     // there would wait for ever: its own mistake, which the kernel reports,
     // but not a test.
     let mut own = 0u32;
+    // Calls that returned something in a result word no call gives.
+    let mut stray = 0u32;
     // SAFETY: x86-64 has SSE2.
     #[cfg(target_arch = "x86_64")]
     unsafe {
@@ -97,12 +101,8 @@ fn main(seed: usize) {
     };
     for _ in 0..CALLS {
         let number = random.pick(&NUMBERS);
-        let mut args = [
-            random.argument(),
-            random.argument(),
-            random.argument(),
-            random.argument(),
-        ];
+        // All eight words: calls must ignore the ones they do not take.
+        let mut args: [u64; 8] = core::array::from_fn(|_| random.argument());
         // Most calls start with a slot: name one it may hold, most of the time.
         match random.next() % 4 {
             0 => {}
@@ -126,13 +126,30 @@ fn main(seed: usize) {
             .checked_shl(args[0] as u32)
             .filter(|_| args[0] < 32)
             .unwrap_or(0);
-        if matches!(number, 2 | 3 | 5) && own & slot != 0 {
+        if matches!(number, 2 | 3) && own & slot != 0 {
             continue;
         }
-        let result = syscall(number, args);
+        // A wait gets a deadline, never one that would wait for ever: none at
+        // all, one that has passed, or one a little way off.
+        if number == 5 {
+            args[3] = match random.next() % 3 {
+                0 => 0,
+                1 => clock().saturating_sub(1),
+                _ => clock() + 50_000,
+            };
+        }
+        let results = syscall8(number, args);
+        let result = check(results[0]);
+        // No call gives more than two words besides its status yet; the rest
+        // must come back zero, not as the random words that went in.
+        if results[3..].iter().any(|&word| word != 0) {
+            stray += 1;
+        }
         match (number, result) {
-            (10, Ok([made, _])) => own |= 1 << made,
+            (10, Ok(())) => own |= 1 << results[1],
             (11, Ok(_)) => own &= !slot,
+            // Whatever is derived from an object of its own is as unreachable.
+            (12, Ok(())) if own & slot != 0 => own |= 1 << results[1],
             _ => {}
         }
         let status = match result {
@@ -165,6 +182,9 @@ fn main(seed: usize) {
             "WRONG"
         },
     );
+    if stray != 0 {
+        println!("fuzzer: result words WRONG in {stray} calls");
+    }
     // SAFETY: as above.
     #[cfg(target_arch = "x86_64")]
     if unsafe { user::simd::intact(SEED) } {

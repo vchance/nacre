@@ -32,6 +32,8 @@ pub enum Error {
     OutOfMemory,
     /// An argument the kernel does not accept.
     Invalid,
+    /// The deadline came before what the call waited for.
+    TimedOut,
     Unknown(u64),
 }
 
@@ -60,24 +62,34 @@ mod call {
     pub const SPLIT: u64 = 9;
     pub const CREATE: u64 = 10;
     pub const DELETE: u64 = 11;
+    pub const DERIVE: u64 = 12;
+    pub const CLOCK: u64 = 13;
 }
 
 /// No capability.
 const NONE: u64 = u64::MAX;
 
-/// Makes system call `number`. Programs use the wrappers below; this is for
-/// tests that need arguments no wrapper would pass.
-pub fn syscall(number: u64, args: [u64; 4]) -> Result<[u64; 2], Error> {
-    let (status, first, second);
-    // SAFETY: the kernel changes only the three result registers.
+/// Makes system call `number` with eight argument words, and returns the eight
+/// result words, the status first. Registers: on AArch64 the words go in and
+/// come out in x0 to x7 and the number is in x8. On x86-64 the arguments are
+/// in rdi, rsi, rdx, r10, r8, r9, r12 and r13, the number in rax, and the
+/// results in rax, rdi, rsi, rdx, r10, r8, r9 and r12. A call ignores the
+/// words it does not take and returns zero in the results it does not give.
+pub fn syscall8(number: u64, args: [u64; 8]) -> [u64; 8] {
+    let mut results = [0u64; 8];
+    // SAFETY: the kernel changes only the eight result registers.
     #[cfg(target_arch = "aarch64")]
     unsafe {
         asm!(
             "svc #0",
-            inlateout("x0") args[0] => status,
-            inlateout("x1") args[1] => first,
-            inlateout("x2") args[2] => second,
-            in("x3") args[3],
+            inlateout("x0") args[0] => results[0],
+            inlateout("x1") args[1] => results[1],
+            inlateout("x2") args[2] => results[2],
+            inlateout("x3") args[3] => results[3],
+            inlateout("x4") args[4] => results[4],
+            inlateout("x5") args[5] => results[5],
+            inlateout("x6") args[6] => results[6],
+            inlateout("x7") args[7] => results[7],
             in("x8") number,
             options(nostack),
         );
@@ -87,19 +99,37 @@ pub fn syscall(number: u64, args: [u64; 4]) -> Result<[u64; 2], Error> {
     unsafe {
         asm!(
             "syscall",
-            inlateout("rax") number => status,
-            in("rdi") args[0],
-            inlateout("rsi") args[1] => second,
-            inlateout("rdx") args[2] => first,
-            in("r10") args[3],
+            inlateout("rax") number => results[0],
+            inlateout("rdi") args[0] => results[1],
+            inlateout("rsi") args[1] => results[2],
+            inlateout("rdx") args[2] => results[3],
+            inlateout("r10") args[3] => results[4],
+            inlateout("r8") args[4] => results[5],
+            inlateout("r9") args[5] => results[6],
+            inlateout("r12") args[6] => results[7],
+            in("r13") args[7],
             // SYSCALL leaves the return address and flags here.
             out("rcx") _,
             out("r11") _,
             options(nostack),
         );
     }
+    results
+}
+
+/// Makes system call `number` with the first four argument words, and returns
+/// the first two results beyond the status. Programs use the wrappers below;
+/// this is for tests that need arguments no wrapper would pass.
+pub fn syscall(number: u64, args: [u64; 4]) -> Result<[u64; 2], Error> {
+    let [a, b, c, d] = args;
+    let [status, first, second, ..] = syscall8(number, [a, b, c, d, 0, 0, 0, 0]);
+    check(status).map(|()| [first, second])
+}
+
+/// Turns a status word into a result.
+pub fn check(status: u64) -> Result<(), Error> {
     match status {
-        0 => Ok([first, second]),
+        0 => Ok(()),
         1 => Err(Error::NoCapability),
         2 => Err(Error::NotPermitted),
         3 => Err(Error::BadAddress),
@@ -107,6 +137,7 @@ pub fn syscall(number: u64, args: [u64; 4]) -> Result<[u64; 2], Error> {
         5 => Err(Error::Full),
         6 => Err(Error::OutOfMemory),
         7 => Err(Error::Invalid),
+        8 => Err(Error::TimedOut),
         other => Err(Error::Unknown(other)),
     }
 }
@@ -146,9 +177,26 @@ pub fn signal(notification: u64) -> Result<(), Error> {
     syscall(call::SIGNAL, [notification, 0, 0, 0]).map(drop)
 }
 
+/// The deadline that never comes.
+pub const NEVER: u64 = u64::MAX;
+
 /// Waits until the notification has been signalled, and clears it.
 pub fn wait(notification: u64) -> Result<u64, Error> {
-    syscall(call::WAIT, [notification, 0, 0, 0]).map(|[bits, _]| bits)
+    wait_until(notification, 0, NEVER)
+}
+
+/// Waits until a bit in `mask` (any bit, if it is zero) of the notification
+/// is set, and clears and returns the bits of the mask that were. Gives up
+/// with `TimedOut` at `deadline`, a time on the clock `clock` reads: with a
+/// deadline that has passed, as 0 has, it does not wait, but still takes bits
+/// that are there.
+pub fn wait_until(notification: u64, mask: u64, deadline: u64) -> Result<u64, Error> {
+    syscall(call::WAIT, [notification, mask, 0, deadline]).map(|[bits, _]| bits)
+}
+
+/// The kernel's monotonic clock, in nanoseconds.
+pub fn clock() -> u64 {
+    syscall(call::CLOCK, [0; 4]).map_or(0, |[now, _]| now)
 }
 
 /// Maps a memory object at `address`, writable if the capability allows it.
@@ -187,6 +235,15 @@ pub fn split(budget: u64, pages: usize) -> Result<u64, Error> {
 /// refers to it.
 pub fn delete(slot: u64) -> Result<(), Error> {
     syscall(call::DELETE, [slot, 0, 0, 0]).map(|_| ())
+}
+
+/// A new capability for the object of the one in `slot`, with only the rights
+/// in `keep` that it has: returns its slot. A `badge` that is not zero is set
+/// on it, if the source has none; a receiver then sees it with every message
+/// sent through the new capability, and a signal through it sets the badge's
+/// bits in the notification. Revoking the source revokes the new one.
+pub fn derive(slot: u64, keep: u64, badge: u64) -> Result<u64, Error> {
+    syscall(call::DERIVE, [slot, keep, badge, 0]).map(|[slot, _]| slot)
 }
 
 /// A new endpoint, which the program can send and receive on, paid for by the

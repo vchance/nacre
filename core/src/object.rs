@@ -16,6 +16,7 @@
 use crate::arch::Arch;
 use crate::cap::ObjectId;
 use crate::frames::{FrameBox, PageList};
+use crate::ipc::{Endpoint, Notification};
 use crate::mm::PAGE;
 
 /// Objects in one chunk.
@@ -27,10 +28,10 @@ const DIRECTORIES: usize = 4096;
 
 pub enum Object<A: Arch> {
     /// A meeting point: a sender waits for a receiver, or the other way round.
-    Endpoint,
+    Endpoint(Endpoint),
     /// Bits that holders with the signal right set and a holder with the wait
-    /// right collects.
-    Notification { bits: u64 },
+    /// right collects, and the threads waiting for them.
+    Notification(Notification),
     /// Pages that holders with the read right can map, and the budget they
     /// were charged to, if any.
     Memory {
@@ -49,8 +50,12 @@ pub enum Object<A: Arch> {
 }
 
 impl<A: Arch> Object<A> {
+    pub fn endpoint() -> Self {
+        Object::Endpoint(Endpoint::new())
+    }
+
     pub fn notification() -> Self {
-        Object::Notification { bits: 0 }
+        Object::Notification(Notification::new())
     }
 
     /// `count` zeroed pages, at most `PageList::<A>::MAX`; `None` if memory runs out.
@@ -141,8 +146,8 @@ impl<A: Arch> Objects<A> {
                 object,
                 Object::Memory { budget: None, .. }
                     | Object::Budget { parent: None, .. }
-                    | Object::Endpoint
-                    | Object::Notification { .. }
+                    | Object::Endpoint(_)
+                    | Object::Notification(_)
             ),
             "charged objects are made with create_charged"
         );

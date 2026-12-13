@@ -180,6 +180,8 @@ def check(text, cores, arm=False):
         "fuzzer: survived",
         "allocating after: answered",
         "[kernel] fuzzer killed: no system call 1000",
+        "clock: timed out after",
+        "clock: a deadline that has passed times out",
         "all programs done, kernel still running",
     ]
     if "(x86_64)" in text:
@@ -187,6 +189,8 @@ def check(text, cores, arm=False):
             "spinner: SIMD registers intact across preemption",
             "fuzzer: SIMD registers intact across system calls",
         ]
+    if "fuzzer: result words WRONG" in text:
+        problems.append("a system call returned a word it does not give")
     if "SIMD registers CORRUPTED" in text:
         problems.append("a program's SIMD registers changed")
     for line in expected:
@@ -198,6 +202,14 @@ def check(text, cores, arm=False):
         problems.append("missing 'consumer: 12 messages, N doorbells'")
     elif int(doorbells.group(1)) >= 12:
         problems.append(f"{doorbells.group(1)} doorbells for 12 messages: suppression does nothing")
+    # The clock program waits 10 ms for a signal that never comes. Its wait
+    # cannot end sooner than that; a long overrun means the deadline was not
+    # what woke the core (or the host was slow, which 500 ms allows for).
+    waited = re.search(r"clock: timed out after (\d+) ms", text)
+    if waited and not 10 <= int(waited.group(1)) <= 500:
+        problems.append(f"clock waited {waited.group(1)} ms for a 10 ms deadline")
+    if "clock: WRONG" in text:
+        problems.append("the clock program saw a wrong answer")
     # The spinner never gives up the CPU: only the timer can take it away.
     spinner = re.search(r"spinner exited, preempted (\d+) times", text)
     if spinner and int(spinner.group(1)) == 0:

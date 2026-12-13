@@ -6,7 +6,7 @@ use crate::cap::{ObjectId, Rights};
 use crate::fake::{Fake, FakeContext, World};
 use crate::mm::PAGE;
 use crate::object::Object;
-use crate::scheduler::{After, Event, MAX_PROCESSES, Scheduler, State, call, status};
+use crate::scheduler::{After, Event, MAX_PROCESSES, Scheduler, State, WORDS, call, status};
 use crate::space::USER_BASE;
 use crate::tests::elf::{EXECUTE, image, load_segment};
 
@@ -22,6 +22,10 @@ pub enum Outcome {
 }
 
 pub const OK: [u64; 3] = [status::OK, 0, 0];
+
+fn first_three([a, b, c, ..]: [u64; WORDS]) -> [u64; 3] {
+    [a, b, c]
+}
 
 pub fn failed(status: u64) -> Outcome {
     Outcome::Reply([status, 0, 0])
@@ -39,6 +43,8 @@ pub struct Rig {
     pub kernel_frames: usize,
     /// Per process: the results it was woken with, until it calls again.
     woken: [Option<[u64; 3]>; MAX_PROCESSES],
+    /// Per process: all eight results of the last answer it was given.
+    answers: [[u64; WORDS]; MAX_PROCESSES],
     pub core: usize,
 }
 
@@ -71,6 +77,7 @@ impl Rig {
             budgets: Vec::new(),
             kernel_frames: 0,
             woken: [None; MAX_PROCESSES],
+            answers: [[0; WORDS]; MAX_PROCESSES],
             core: 0,
         }
     }
@@ -91,7 +98,7 @@ impl Rig {
     }
 
     pub fn endpoint(&mut self) -> ObjectId {
-        self.kept(Object::Endpoint)
+        self.kept(Object::endpoint())
     }
 
     pub fn notification(&mut self) -> ObjectId {
@@ -133,9 +140,21 @@ impl Rig {
         self.try_spawn(capabilities, budget).expect("spawn")
     }
 
-    /// Process `p` makes system call `number`.
+    /// Process `p` makes system call `number`, with the other four words zero.
     pub fn call(&mut self, p: usize, number: u64, args: [u64; 4]) -> Outcome {
+        let [a, b, c, d] = args;
+        self.call8(p, number, [a, b, c, d, 0, 0, 0, 0])
+    }
+
+    /// Process `p` makes system call `number` with all eight words.
+    pub fn call8(&mut self, p: usize, number: u64, args: [u64; WORDS]) -> Outcome {
         self.event(p, Event::Syscall { number, args })
+    }
+
+    /// All eight results of the last answer `p` was given, by a call that
+    /// returned at once or by a wake-up.
+    pub fn answer(&self, p: usize) -> [u64; WORDS] {
+        self.answers[p]
     }
 
     /// Process `p` faults.
@@ -161,7 +180,11 @@ impl Rig {
             .scheduler
             .finish(p, FakeContext::default(), event, self.core)
         {
-            After::Continue(context) => Outcome::Reply(context.result.expect("answered")),
+            After::Continue(context) => {
+                let result = context.result.expect("answered");
+                self.answers[p] = result;
+                Outcome::Reply(first_three(result))
+            }
             After::Stop if self.scheduler.processes[p].is_some() => Outcome::Blocked,
             After::Stop => Outcome::Ended,
         };
@@ -183,8 +206,19 @@ impl Rig {
                     .map(|p| p.state),
                 Some(State::Ready)
             );
-            self.woken[run.index] = Some(run.context.result.expect("woken with a result"));
+            let result = run.context.result.expect("woken with a result");
+            self.answers[run.index] = result;
+            self.woken[run.index] = Some(first_three(result));
         }
+    }
+
+    /// Lets `nanoseconds` pass, and wakes whoever's deadline has come.
+    pub fn advance(&mut self, nanoseconds: u64) {
+        self.world.advance(nanoseconds);
+        for (thread, epoch) in self.world.take_due() {
+            self.scheduler.timeout(thread, epoch);
+        }
+        self.collect();
     }
 
     /// The results process `p` was woken with, if it was; it then runs again.
@@ -203,6 +237,11 @@ impl Rig {
             Outcome::Reply(values) if values[0] == status::OK => values,
             other => panic!("call {number} {args:?} gave {other:?}"),
         }
+    }
+
+    /// Whether some process waits with a deadline.
+    pub fn has_deadlines(&self) -> bool {
+        self.scheduler.has_deadlines()
     }
 
     pub fn alive(&self, p: usize) -> bool {
@@ -227,6 +266,12 @@ impl Rig {
     pub fn rights_in(&self, p: usize, slot: u64) -> Option<Rights> {
         let process = self.scheduler.processes[p].as_ref()?;
         process.capabilities.get(slot).ok().map(|c| c.rights)
+    }
+
+    /// The badge of the capability in `p`'s slot.
+    pub fn badge_in(&self, p: usize, slot: u64) -> Option<u64> {
+        let process = self.scheduler.processes[p].as_ref()?;
+        process.capabilities.get(slot).ok().map(|c| c.badge)
     }
 
     /// Whether `p` can read memory at `address`.

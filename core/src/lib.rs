@@ -9,6 +9,7 @@ pub mod arch;
 pub mod cap;
 pub mod elf;
 pub mod frames;
+pub mod ipc;
 pub mod mm;
 pub mod object;
 pub mod queue;
@@ -16,6 +17,7 @@ pub mod scheduler;
 pub mod shootdown;
 pub mod space;
 pub mod sync;
+pub mod timer;
 
 #[cfg(all(any(test, feature = "fake"), not(loom)))]
 pub mod fake;

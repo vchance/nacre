@@ -34,6 +34,12 @@ pub struct Capability {
     pub id: u64,
     /// The capability this one was derived from, if it still exists.
     pub parent: Option<u64>,
+    /// Who this capability says its holder is: zero, or the word that the
+    /// derivation which set it chose, and which no later one can change. A
+    /// receiver sees the badge of the endpoint capability a message came
+    /// through, and a signal sets the badge's bits (bit 0, if there is none).
+    /// Everything derived from a badged capability has its badge.
+    pub badge: u64,
 }
 
 impl Capability {
@@ -45,7 +51,22 @@ impl Capability {
             rights: self.rights & keep,
             id,
             parent: Some(self.id),
+            badge: self.badge,
         }
+    }
+
+    /// As `derive`, and with `badge` if it is not zero. A badge is set once:
+    /// from a capability that already has one, only zero, which keeps it, is
+    /// allowed, and the answer is `None` for anything else.
+    pub fn derive_badged(&self, id: u64, keep: Rights, badge: u64) -> Option<Capability> {
+        if badge != 0 && self.badge != 0 {
+            return None;
+        }
+        let mut child = self.derive(id, keep);
+        if badge != 0 {
+            child.badge = badge;
+        }
+        Some(child)
     }
 }
 

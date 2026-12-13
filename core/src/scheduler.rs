@@ -25,11 +25,16 @@ use crate::arch::Arch;
 use crate::cap::{self, Capability, ObjectId, Rights, rights};
 use crate::elf;
 use crate::frames::PageList;
+use crate::ipc::{Endpoint, Notification, Parcel, Threads};
 use crate::mm::{Kind, PAGE};
 use crate::object::{ChargeError, Object, Objects};
 use crate::space::{AddressSpace, MapError, USER_BASE, USER_END};
+use crate::timer::NEVER;
 
 pub const MAX_PROCESSES: usize = 8;
+/// How many words a system call takes and returns: every call has room for
+/// eight of each, and takes the ones it needs.
+pub const WORDS: usize = 8;
 const MAX_MAPPINGS: usize = 16;
 /// Where every process finds a capability to its own budget, which pays for
 /// its address space and anything it allocates.
@@ -52,8 +57,9 @@ pub trait Host: Arch {
     /// The registers of a program about to start at `entry`, with `stack` as
     /// its stack pointer and `argument` in its first argument register.
     fn new_context(entry: usize, stack: usize, argument: usize) -> Self::Context;
-    /// Sets the three values the program's system call returns.
-    fn set_result(context: &mut Self::Context, values: [u64; 3]);
+    /// Sets the eight values the program's system call returns, the status
+    /// first.
+    fn set_result(context: &mut Self::Context, values: [u64; WORDS]);
     /// Puts a runnable process on `core`'s queue.
     fn enqueue(core: usize, run: Run<Self::Context>);
     /// Prints what a program asked to have written.
@@ -71,13 +77,21 @@ pub trait Host: Arch {
     fn started(index: usize);
     /// Says how process `index` ran, for the line logged when it exits.
     fn exit_detail(index: usize, out: &mut dyn fmt::Write) -> fmt::Result;
+    /// The monotonic clock, in nanoseconds. It never goes back, and every core
+    /// sees the same one.
+    fn now() -> u64;
+    /// Process `thread`, which blocked on `core` in the wait numbered `epoch`,
+    /// is to be woken at `deadline` if nothing has by then: the host calls
+    /// `Scheduler::timeout` with the same `thread` and `epoch` once the time
+    /// has come, on any core, and need not take the entry back.
+    fn deadline(core: usize, thread: usize, epoch: u64, deadline: u64);
 }
 
 /// What brought a process back to the kernel, apart from the timer, which is
 /// handled without the scheduler's lock.
 pub enum Event<F> {
     Fault(F),
-    Syscall { number: u64, args: [u64; 4] },
+    Syscall { number: u64, args: [u64; WORDS] },
 }
 
 /// A runnable process.
@@ -104,19 +118,23 @@ impl<H: Host> fmt::Display for ExitDetail<H> {
     }
 }
 
-/// System calls: a number, up to four arguments, and three results, the first
-/// of which is a status. They must match the `user` crate.
+/// System calls: a number, up to eight arguments, and up to eight results, the
+/// first of which is a status. A call ignores the arguments it does not take,
+/// and the results it does not give are zero. They must match the `user`
+/// crate.
 pub mod call {
     /// (address, length)
     pub const WRITE: u64 = 0;
     pub const EXIT: u64 = 1;
     /// (endpoint, message, capability slot or NONE, rights to keep)
     pub const SEND: u64 = 2;
-    /// (endpoint) -> (message, received slot or NONE)
+    /// (endpoint) -> (message, received slot or NONE, the sender's badge)
     pub const RECEIVE: u64 = 3;
     /// (notification)
     pub const SIGNAL: u64 = 4;
-    /// (notification) -> bits
+    /// (notification, mask: 0 for every bit, -, deadline: the time to give up,
+    /// in nanoseconds on the clock; 0 does not wait, `NEVER` waits for ever)
+    /// -> bits
     pub const WAIT: u64 = 5;
     /// (memory, address)
     pub const MAP: u64 = 6;
@@ -131,6 +149,12 @@ pub mod call {
     pub const CREATE: u64 = 10;
     /// (slot): drops that capability, and what was mapped through it.
     pub const DELETE: u64 = 11;
+    /// (slot, rights to keep, badge: 0 keeps the source's) -> slot: a new
+    /// capability for the same object, with fewer rights, and a badge if the
+    /// source has none.
+    pub const DERIVE: u64 = 12;
+    /// () -> nanoseconds on the monotonic clock
+    pub const CLOCK: u64 = 13;
 }
 
 pub mod status {
@@ -143,6 +167,8 @@ pub mod status {
     pub const FULL: u64 = 5;
     pub const NO_MEMORY: u64 = 6;
     pub const INVALID: u64 = 7;
+    /// The deadline came before what the call waited for.
+    pub const TIMED_OUT: u64 = 8;
 }
 
 /// No capability, in SEND's and RECEIVE's slot fields.
@@ -155,30 +181,24 @@ fn status_of(error: cap::Error) -> u64 {
     }
 }
 
+/// The results a call gives: the status, then up to three words. The others of
+/// the eight a program receives are zero.
+type Results = [u64; 4];
+
 /// Results now, or `None` if the caller now waits and is answered later.
-type Reply = Result<Option<[u64; 3]>, u64>;
+type Reply = Result<Option<Results>, u64>;
 
-const DONE: Reply = Ok(Some([status::OK, 0, 0]));
+const DONE: Reply = Ok(Some([status::OK, 0, 0, 0]));
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Transfer {
-    pub slot: u64,
-    /// The capability that was in `slot` when the send began.
-    pub id: u64,
-    pub rights: Rights,
-}
+pub use crate::ipc::Transfer;
 
+/// What a process is doing, as far as who can wake it goes. Whoever it waits
+/// for is queued on the object, in `Scheduler::threads`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum State {
     Ready,
     Receiving(ObjectId),
-    /// `since` orders waiting senders, so the longest waiting goes first.
-    Sending {
-        endpoint: ObjectId,
-        message: u64,
-        transfer: Option<Transfer>,
-        since: u64,
-    },
+    Sending(ObjectId),
     Waiting(ObjectId),
 }
 
@@ -186,8 +206,9 @@ impl State {
     fn object(self) -> Option<ObjectId> {
         match self {
             State::Ready => None,
-            State::Receiving(object) | State::Waiting(object) => Some(object),
-            State::Sending { endpoint, .. } => Some(endpoint),
+            State::Receiving(object) | State::Waiting(object) | State::Sending(object) => {
+                Some(object)
+            }
         }
     }
 }
@@ -216,10 +237,12 @@ pub struct Process<H: Host> {
     pub capabilities: cap::Table,
     pub mappings: [Option<Mapping>; MAX_MAPPINGS],
     pub state: State,
+    /// Whether it waits with a deadline, which will wake it.
+    timed: bool,
 }
 
 fn is_endpoint<H: Host>(object: &Object<H>) -> bool {
-    matches!(object, Object::Endpoint)
+    matches!(object, Object::Endpoint(_))
 }
 
 fn is_budget<H: Host>(object: &Object<H>) -> bool {
@@ -227,7 +250,7 @@ fn is_budget<H: Host>(object: &Object<H>) -> bool {
 }
 
 fn is_notification<H: Host>(object: &Object<H>) -> bool {
-    matches!(object, Object::Notification { .. })
+    matches!(object, Object::Notification(_))
 }
 
 fn is_memory<H: Host>(object: &Object<H>) -> bool {
@@ -237,8 +260,9 @@ fn is_memory<H: Host>(object: &Object<H>) -> bool {
 pub struct Scheduler<H: Host> {
     pub processes: [Option<Process<H>>; MAX_PROCESSES],
     pub objects: Objects<H>,
+    /// Who waits on which endpoint or notification; see `ipc`.
+    threads: Threads<MAX_PROCESSES>,
     last_id: u64,
-    clock: u64,
     /// How many cores take work, for spreading new processes.
     cores: usize,
     /// The process whose system call is being handled.
@@ -261,8 +285,8 @@ impl<H: Host> Scheduler<H> {
         Scheduler {
             processes: [const { None }; MAX_PROCESSES],
             objects: Objects::new(),
+            threads: Threads::new(),
             last_id: 0,
-            clock: 0,
             cores: 1,
             current: None,
             ending_all: false,
@@ -314,6 +338,7 @@ impl<H: Host> Scheduler<H> {
             rights,
             id: self.last_id,
             parent,
+            badge: 0,
         }
     }
 
@@ -373,6 +398,7 @@ impl<H: Host> Scheduler<H> {
             capabilities: table,
             mappings: [None; MAX_MAPPINGS],
             state: State::Ready,
+            timed: false,
         });
         // Cores may still cache translations of the last process with its tag.
         H::started(index);
@@ -423,23 +449,21 @@ impl<H: Host> Scheduler<H> {
         self.processes[i].as_mut().expect("no such process")
     }
 
-    fn state(&self, i: usize) -> Option<State> {
-        self.processes[i].as_ref().map(|p| p.state)
-    }
-
-    fn reply(&mut self, i: usize, values: [u64; 3]) {
+    fn reply(&mut self, i: usize, [status, first, second, third]: Results) {
         let context = self
             .process(i)
             .context
             .as_mut()
             .expect("process is running");
-        H::set_result(context, values);
+        H::set_result(context, [status, first, second, third, 0, 0, 0, 0]);
     }
 
     /// Makes blocked process `i` runnable, with `values` as its system call's
     /// result, on the queue of the core it last ran on.
-    fn wake(&mut self, i: usize, values: [u64; 3]) {
-        self.process(i).state = State::Ready;
+    fn wake(&mut self, i: usize, values: Results) {
+        let process = self.process(i);
+        process.state = State::Ready;
+        process.timed = false;
         self.reply(i, values);
         if self.current == Some(i) || self.ending_all {
             // Its own core runs on with it, or it is about to be ended.
@@ -478,7 +502,7 @@ impl<H: Host> Scheduler<H> {
         }
     }
 
-    pub fn syscall(&mut self, i: usize, number: u64, [a, b, c, d]: [u64; 4]) {
+    pub fn syscall(&mut self, i: usize, number: u64, [a, b, c, d, ..]: [u64; WORDS]) {
         let reply = match number {
             call::WRITE => self.write(i, a, b),
             call::EXIT => {
@@ -490,19 +514,21 @@ impl<H: Host> Scheduler<H> {
             call::SEND => self.send(i, a, b, c, d),
             call::RECEIVE => self.receive(i, a),
             call::SIGNAL => self.signal(i, a),
-            call::WAIT => self.wait(i, a),
+            call::WAIT => self.wait(i, a, b, d),
             call::MAP => self.map(i, a, b),
             call::REVOKE => self.revoke(i, a),
             call::ALLOCATE => self.allocate(i, a, b),
             call::SPLIT => self.split(i, a, b),
             call::CREATE => self.create_object(i, a, b),
             call::DELETE => self.delete(i, a),
+            call::DERIVE => self.derive_capability(i, a, b, c),
+            call::CLOCK => Ok(Some([status::OK, H::now(), 0, 0])),
             _ => return self.end(i, format_args!("killed: no system call {number}")),
         };
         match reply {
             Ok(Some(values)) => self.reply(i, values),
             Ok(None) => {}
-            Err(status) => self.reply(i, [status, 0, 0]),
+            Err(status) => self.reply(i, [status, 0, 0, 0]),
         }
     }
 
@@ -541,9 +567,8 @@ impl<H: Host> Scheduler<H> {
     }
 
     fn send(&mut self, i: usize, slot: u64, message: u64, give: u64, keep: Rights) -> Reply {
-        let endpoint = self
-            .capability(i, slot, rights::SEND, is_endpoint::<H>)?
-            .object;
+        let sending = self.capability(i, slot, rights::SEND, is_endpoint::<H>)?;
+        let (endpoint, badge) = (sending.object, sending.badge);
         let transfer = if give == NONE {
             None
         } else {
@@ -554,18 +579,22 @@ impl<H: Host> Scheduler<H> {
                 rights: given.rights & keep,
             })
         };
-        let receiver = (0..MAX_PROCESSES)
-            .find(|&j| matches!(self.state(j), Some(State::Receiving(e)) if e == endpoint));
-        if let Some(j) = receiver {
-            return self.deliver(i, j, message, transfer).map(Some);
+        let (queue, threads) = self.endpoint(endpoint);
+        if let Some(receiver) = queue.receiver(threads) {
+            // If it cannot take the capability it keeps waiting.
+            let received = self.give(i, receiver, transfer)?;
+            let (queue, threads) = self.endpoint(endpoint);
+            queue.take_receiver(threads);
+            self.wake(receiver, [status::OK, message, received, badge]);
+            return DONE;
         }
-        self.clock += 1;
-        self.process(i).state = State::Sending {
-            endpoint,
+        let parcel = Parcel {
             message,
             transfer,
-            since: self.clock,
+            badge,
         };
+        queue.queue_sender(threads, i, parcel);
+        self.process(i).state = State::Sending(endpoint);
         Ok(None)
     }
 
@@ -573,50 +602,60 @@ impl<H: Host> Scheduler<H> {
         let endpoint = self
             .capability(i, slot, rights::RECEIVE, is_endpoint::<H>)?
             .object;
+        // Longest waiting first; one whose capability cannot be taken is told
+        // so, and the next is tried.
         loop {
-            let sender = (0..MAX_PROCESSES)
-                .filter_map(|j| match self.state(j)? {
-                    State::Sending {
-                        endpoint: e,
-                        message,
-                        transfer,
-                        since,
-                    } if e == endpoint => Some((since, j, message, transfer)),
-                    _ => None,
-                })
-                .min_by_key(|waiting| waiting.0);
-            let Some((_, j, message, transfer)) = sender else {
+            let (queue, threads) = self.endpoint(endpoint);
+            let Some((sender, parcel)) = queue.take_sender(threads) else {
                 break;
             };
-            let result = self
-                .deliver(j, i, message, transfer)
-                .unwrap_or_else(|s| [s, 0, 0]);
-            self.wake(j, result);
-            if result[0] == status::OK {
-                // `deliver` has already answered this process.
-                return Ok(None);
+            match self.give(sender, i, parcel.transfer) {
+                Ok(received) => {
+                    self.wake(sender, [status::OK, 0, 0, 0]);
+                    self.wake(i, [status::OK, parcel.message, received, parcel.badge]);
+                    // Answered already.
+                    return Ok(None);
+                }
+                Err(status) => self.wake(sender, [status, 0, 0, 0]),
             }
         }
+        let (queue, threads) = self.endpoint(endpoint);
+        queue.queue_receiver(threads, i);
         self.process(i).state = State::Receiving(endpoint);
         Ok(None)
     }
 
-    /// Gives `receiver`, which is waiting, `message` and a capability derived
-    /// from the one in `transfer`, and wakes it. Returns the sender's results.
-    /// On failure the receiver keeps waiting.
-    fn deliver(
+    /// The queues of the endpoint `id`, which the caller has checked is one,
+    /// with the links of the threads in them.
+    fn endpoint(&mut self, id: ObjectId) -> (&mut Endpoint, &mut Threads<MAX_PROCESSES>) {
+        match self.objects.get_mut(id) {
+            Some(Object::Endpoint(endpoint)) => (endpoint, &mut self.threads),
+            _ => unreachable!("checked to be an endpoint"),
+        }
+    }
+
+    /// The bits and waiters of the notification `id`, which the caller has
+    /// checked is one, with the links of the threads in them.
+    fn notification(&mut self, id: ObjectId) -> (&mut Notification, &mut Threads<MAX_PROCESSES>) {
+        match self.objects.get_mut(id) {
+            Some(Object::Notification(notification)) => (notification, &mut self.threads),
+            _ => unreachable!("checked to be a notification"),
+        }
+    }
+
+    /// Gives process `receiver`, which waits, a capability derived from the
+    /// one in `transfer`, if there is one, and returns the slot it lands in,
+    /// or `NONE`. On failure `receiver` is not touched.
+    fn give(
         &mut self,
         sender: usize,
         receiver: usize,
-        message: u64,
         transfer: Option<Transfer>,
-    ) -> Result<[u64; 3], u64> {
-        let received = match transfer {
-            None => NONE,
-            Some(transfer) => self.derive(sender, transfer, receiver)? as u64,
-        };
-        self.wake(receiver, [status::OK, message, received]);
-        Ok([status::OK, 0, 0])
+    ) -> Result<u64, u64> {
+        match transfer {
+            None => Ok(NONE),
+            Some(transfer) => Ok(self.derive(sender, transfer, receiver)? as u64),
+        }
     }
 
     fn derive(&mut self, from: usize, transfer: Transfer, to: usize) -> Result<usize, u64> {
@@ -641,30 +680,60 @@ impl<H: Host> Scheduler<H> {
     }
 
     fn signal(&mut self, i: usize, slot: u64) -> Reply {
-        let object = self
-            .capability(i, slot, rights::SIGNAL, is_notification::<H>)?
-            .object;
-        let waiter = (0..MAX_PROCESSES)
-            .find(|&j| matches!(self.state(j), Some(State::Waiting(o)) if o == object));
-        if let Some(j) = waiter {
-            self.wake(j, [status::OK, 1, 0]);
-        } else if let Some(Object::Notification { bits }) = self.objects.get_mut(object) {
-            *bits |= 1;
+        let signalling = self.capability(i, slot, rights::SIGNAL, is_notification::<H>)?;
+        let object = signalling.object;
+        let (notification, _) = self.notification(object);
+        // Without a badge, bit 0.
+        notification.signal(signalling.badge.max(1));
+        while let Some((waiter, bits)) = {
+            let (notification, threads) = self.notification(object);
+            notification.next_waiter(threads)
+        } {
+            self.wake(waiter, [status::OK, bits, 0, 0]);
         }
         DONE
     }
 
-    fn wait(&mut self, i: usize, slot: u64) -> Reply {
+    /// Collects the bits of `mask` (all, if it is zero) that are set, or
+    /// waits for one until `deadline`.
+    fn wait(&mut self, i: usize, slot: u64, mask: u64, deadline: u64) -> Reply {
         let object = self
             .capability(i, slot, rights::WAIT, is_notification::<H>)?
             .object;
-        if let Some(Object::Notification { bits }) = self.objects.get_mut(object) {
-            if *bits != 0 {
-                return Ok(Some([status::OK, core::mem::take(bits), 0]));
-            }
+        let (notification, threads) = self.notification(object);
+        let bits = notification.take(mask);
+        if bits != 0 {
+            return Ok(Some([status::OK, bits, 0, 0]));
         }
-        self.process(i).state = State::Waiting(object);
+        // A deadline already past means not to wait.
+        if deadline != NEVER && deadline <= H::now() {
+            return Err(status::TIMED_OUT);
+        }
+        let epoch = notification.queue_waiter(threads, i, mask);
+        let process = self.process(i);
+        process.state = State::Waiting(object);
+        if deadline != NEVER {
+            process.timed = true;
+            H::deadline(process.last_core, i, epoch, deadline);
+        }
         Ok(None)
+    }
+
+    /// The deadline of the wait numbered `epoch` of process `i` has come:
+    /// wakes it with `TIMED_OUT`, unless it has been woken since, or is
+    /// waiting again, or is another process, which the epoch says.
+    pub fn timeout(&mut self, i: usize, epoch: u64) {
+        if self.processes[i].is_none() || !self.threads.is_waiting(i, epoch) {
+            return;
+        }
+        self.stop_waiting(i);
+        self.wake(i, [status::TIMED_OUT, 0, 0, 0]);
+    }
+
+    /// Whether some process waits for a deadline, so that it will be woken
+    /// though nothing is running and nothing is runnable.
+    pub fn has_deadlines(&self) -> bool {
+        self.processes.iter().flatten().any(|p| p.timed)
     }
 
     /// Maps every page of a memory object, writable only with the write right.
@@ -750,7 +819,7 @@ impl<H: Host> Scheduler<H> {
             .capabilities
             .insert(capability)
             .map_err(status_of)?;
-        Ok(Some([status::OK, slot as u64, 0]))
+        Ok(Some([status::OK, slot as u64, 0, 0]))
     }
 
     /// A new endpoint or notification, paid for by the budget in `slot`: it
@@ -760,7 +829,7 @@ impl<H: Host> Scheduler<H> {
             .capability(i, slot, rights::SPEND, is_budget::<H>)?
             .object;
         let (object, rights) = match kind {
-            0 => (Object::Endpoint, rights::SEND | rights::RECEIVE),
+            0 => (Object::endpoint(), rights::SEND | rights::RECEIVE),
             1 => (Object::notification(), rights::SIGNAL | rights::WAIT),
             _ => return Err(status::INVALID),
         };
@@ -771,7 +840,31 @@ impl<H: Host> Scheduler<H> {
             .capabilities
             .insert(capability)
             .map_err(status_of)?;
-        Ok(Some([status::OK, slot as u64, 0]))
+        Ok(Some([status::OK, slot as u64, 0, 0]))
+    }
+
+    /// A new capability for the object of the one in `slot`, with the rights
+    /// it has and are in `keep`, and `badge` if that is not zero; zero keeps
+    /// the badge it has. It is the source's child, so revoking the source
+    /// revokes it. A badge is set once: giving one to a capability that has
+    /// one is not permitted.
+    fn derive_capability(&mut self, i: usize, slot: u64, keep: Rights, badge: u64) -> Reply {
+        let source = self.process(i).capabilities.get(slot).map_err(status_of)?;
+        if self.process(i).capabilities.is_full() {
+            return Err(status::FULL);
+        }
+        let id = self.last_id + 1;
+        let capability = source
+            .derive_badged(id, keep, badge)
+            .ok_or(status::NOT_PERMITTED)?;
+        self.last_id = id;
+        self.objects.acquire(source.object);
+        let slot = self
+            .process(i)
+            .capabilities
+            .insert(capability)
+            .map_err(status_of)?;
+        Ok(Some([status::OK, slot as u64, 0, 0]))
     }
 
     /// Drops the capability in `slot`. What was derived from it stays, as if
@@ -780,7 +873,7 @@ impl<H: Host> Scheduler<H> {
     fn delete(&mut self, i: usize, slot: u64) -> Reply {
         self.process(i).capabilities.get(slot).map_err(status_of)?;
         self.delete_capability(i, slot as usize);
-        Ok(Some([status::OK, 0, 0]))
+        Ok(Some([status::OK, 0, 0, 0]))
     }
 
     /// Moves `pages` from the budget in `slot` to a new budget, given back
@@ -801,7 +894,7 @@ impl<H: Host> Scheduler<H> {
             .capabilities
             .insert(capability)
             .map_err(status_of)?;
-        Ok(Some([status::OK, slot as u64, 0]))
+        Ok(Some([status::OK, slot as u64, 0, 0]))
     }
 
     /// Charges `budget` for `cost`, then creates the object `make` returns, in
@@ -835,7 +928,7 @@ impl<H: Host> Scheduler<H> {
             self.delete_capability(p, s);
             deleted += 1;
         }
-        Ok(Some([status::OK, deleted, 0]))
+        Ok(Some([status::OK, deleted, 0, 0]))
     }
 
     fn capabilities(&self) -> impl Iterator<Item = (usize, usize, Capability)> + '_ {
@@ -882,24 +975,33 @@ impl<H: Host> Scheduler<H> {
                 .capabilities
                 .reparent(capability.id, capability.parent);
         }
-        self.release(capability.object);
 
         // A process waiting on an object it no longer holds would wait forever.
+        // It leaves the queue before the object can go: a waiter holds a
+        // capability, so the object outlives it until here.
         let process = self.process(p);
         if process.state.object() == Some(capability.object)
             && !process.capabilities.holds(capability.object)
         {
-            self.wake(p, [status::GONE, 0, 0]);
+            self.stop_waiting(p);
+            self.wake(p, [status::GONE, 0, 0, 0]);
         }
+        self.release(capability.object);
+    }
+
+    /// Takes process `p`, which waits, out of the queue it waits in.
+    fn stop_waiting(&mut self, p: usize) {
+        let object = self.process(p).state.object().expect("it waits");
+        match self.objects.get_mut(object) {
+            Some(Object::Endpoint(endpoint)) => endpoint.remove(&mut self.threads, p),
+            Some(Object::Notification(notification)) => notification.remove(&mut self.threads, p),
+            _ => unreachable!("a process waits on an endpoint or a notification"),
+        };
     }
 
     fn release(&mut self, object: ObjectId) {
-        if self.objects.release(object) {
-            for j in 0..MAX_PROCESSES {
-                if self.state(j).and_then(State::object) == Some(object) {
-                    self.wake(j, [status::GONE, 0, 0]);
-                }
-            }
-        }
+        // Nobody waits on an object that goes: a waiter holds a capability to
+        // it, so the last one is deleted only after the waiter has left.
+        self.objects.release(object);
     }
 }
