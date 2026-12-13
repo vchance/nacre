@@ -197,6 +197,7 @@ def check(text, cores, arm=False):
         "fuzzer: survived",
         "allocating after: answered",
         "fuzzer: a call that does not exist is invalid",
+        "version: 1.0 features 0x0",
         "clock: timed out after",
         "clock: a deadline that has passed times out",
         "consumer: was handed capabilities in slots",

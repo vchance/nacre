@@ -65,6 +65,25 @@ pub mod call {
     pub const REPLY: u64 = 17;
     /// `REPLY` then `RECEIVE`, with the arguments of both, in one call.
     pub const REPLY_RECEIVE: u64 = 18;
+    /// () -> (major, minor, features), as the words after the status: the
+    /// ABI version of the kernel and a bitmap of `super::feature`. The major
+    /// version changes only when the meaning of a call changes; call numbers
+    /// are never reused. The minor version grows when calls are added. Programs
+    /// check it once, at start.
+    pub const VERSION: u64 = 19;
+}
+
+/// The ABI version this interface describes. The kernel reports it with
+/// `call::VERSION`.
+pub const VERSION_MAJOR: u64 = 1;
+pub const VERSION_MINOR: u64 = 0;
+
+/// Bits of the feature bitmap `call::VERSION` returns, for parts of the
+/// interface a kernel may or may not have. A bit is never reused. None is
+/// optional yet.
+pub mod feature {
+    /// No optional feature.
+    pub const NONE: u64 = 0;
 }
 
 /// What `CREATE` makes.

@@ -182,6 +182,11 @@ fn short([status, first, second, third]: [u64; 4]) -> Results {
     [status, first, second, third, 0, 0, 0, 0]
 }
 
+/// The results of `call::VERSION`: the status, major, minor and features.
+fn version() -> Results {
+    short([status::OK, abi::VERSION_MAJOR, abi::VERSION_MINOR, abi::feature::NONE])
+}
+
 /// Results now, or `None` if the caller now waits and is answered later.
 type Reply = Result<Option<Results>, u64>;
 
@@ -942,6 +947,10 @@ impl<H: Host> Scheduler<H> {
             | call::SIGNAL | call::WAIT => self.ipc(i, number, args),
             call::CLOCK => {
                 self.answer(i, short([status::OK, H::now(), 0, 0]));
+                Flow::Ran
+            }
+            call::VERSION => {
+                self.answer(i, version());
                 Flow::Ran
             }
             _ => {

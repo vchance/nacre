@@ -5,13 +5,15 @@
 #![no_std]
 #![no_main]
 
-use user::{BUDGET, Error, clock, create_notification, println, wait_until};
+use user::{BUDGET, Error, clock, create_notification, println, version, wait_until};
 
 const WAIT_NS: u64 = 10_000_000;
 
 user::program!(main);
 
 fn main(_: usize) {
+    let v = version();
+    println!("version: {}.{} features {:#x}", v.major, v.minor, v.features);
     let Ok(never) = create_notification(BUDGET) else {
         println!("clock: could not make a notification");
         return;
