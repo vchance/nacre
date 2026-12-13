@@ -192,6 +192,12 @@ def check(text, cores, arm=False):
     for line in expected:
         if line not in text:
             problems.append(f"missing '{line}'")
+    # Doorbell suppression: 12 messages must cost fewer than 12 wake-ups.
+    doorbells = re.search(r"consumer: 12 messages, (\d+) doorbells", text)
+    if not doorbells:
+        problems.append("missing 'consumer: 12 messages, N doorbells'")
+    elif int(doorbells.group(1)) >= 12:
+        problems.append(f"{doorbells.group(1)} doorbells for 12 messages: suppression does nothing")
     # The spinner never gives up the CPU: only the timer can take it away.
     spinner = re.search(r"spinner exited, preempted (\d+) times", text)
     if spinner and int(spinner.group(1)) == 0:

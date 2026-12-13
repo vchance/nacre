@@ -1,0 +1,80 @@
+//! The ring between the producer and the consumer, on the `ring` crate: one
+//! shared page holding the header, the two rings and the buffer pool, and the
+//! two notifications as its doorbells.
+//!
+//! The kernel gives the two programs one page today, so the pool is carved out
+//! of its end. The library takes the pool as a region of its own, so a later
+//! step can pass a separate memory object without changing the programs.
+
+use ring::{Pool, Region};
+
+use crate::{Error, RING, signal, wait};
+
+/// Descriptors the producer can have submitted but the consumer not yet taken.
+pub const SUBMIT: u32 = 4;
+/// At least the number of buffers, so the consumer never waits to post.
+pub const COMPLETE: u32 = 8;
+/// Buffers in the pool, each `BUFFER` bytes; a descriptor's tag is its number.
+pub const BUFFERS: u32 = 8;
+pub const BUFFER: usize = 64;
+/// Largest message, in bytes.
+pub const MESSAGE: usize = BUFFER;
+
+/// Opcodes of the descriptors the two programs exchange.
+pub const OP_MESSAGE: u32 = 1;
+/// No more messages follow.
+pub const OP_END: u32 = 2;
+
+/// How many times to look before sleeping: long enough to catch a peer that is
+/// about to publish, short enough to cost little when it is not.
+const POLL: u32 = 2000;
+
+const PAGE: usize = 4096;
+/// Where the pool starts: after the header and the two rings, which take
+/// 7 + 4 + 8 lines of 64 bytes.
+const POOL_AT: usize = (7 + SUBMIT as usize + COMPLETE as usize) * 64;
+
+/// One side's doorbells.
+pub struct Doorbell {
+    /// What the peer signals when it has something for us.
+    pub wait: u64,
+    /// What we signal when we have something for the peer.
+    pub signal: u64,
+}
+
+impl ring::Bell for Doorbell {
+    type Error = Error;
+
+    fn wait(&mut self) -> Result<(), Error> {
+        wait(self.wait).map(drop)
+    }
+
+    fn signal(&mut self) -> Result<(), Error> {
+        signal(self.signal)
+    }
+}
+
+/// Polls before sleeping.
+pub const fn poll() -> u32 {
+    POLL
+}
+
+/// The whole page: header, rings and pool.
+///
+/// # Safety
+/// `RING` must be a mapped, writable page shared only with the peer, and stay
+/// mapped for as long as the region or anything made from it is used.
+pub unsafe fn page() -> Region {
+    // SAFETY: promised by the caller.
+    unsafe { Region::new(RING as *mut u8, PAGE).expect("ring page") }
+}
+
+/// The end of the page, past the rings, as the buffer pool.
+///
+/// # Safety
+/// As `page`.
+pub unsafe fn pool() -> Pool {
+    // SAFETY: promised by the caller.
+    let region = unsafe { Region::new((RING + POOL_AT) as *mut u8, PAGE - POOL_AT).expect("pool") };
+    Pool::new(region)
+}

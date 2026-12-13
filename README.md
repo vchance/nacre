@@ -80,10 +80,12 @@ numbers cores by affinity level 0), and it starts cores with PSCI through
     kernel/src/process.rs  processes, scheduler, system calls and messages
     kernel/src/machine.rs  the real machine, as `nacre-core` sees it
     kernel/src/{mm,frames,space}.rs  `nacre-core`'s types fixed to this machine
-    fuzz/                  cargo-fuzz targets (the ELF loader)
-    user/                  the programs and their library (system calls,
-                           shared-memory channels, heap), built for both
-                           targets; `fuzzer` attacks the system calls
+    ring/                  the shared-memory ring protocol (descriptors, buffer
+                           pools, doorbell suppression); builds on the host
+    fuzz/                  cargo-fuzz targets (the ELF loader, a hostile ring peer)
+    user/                  the programs and their library (system calls, the
+                           ring link, heap), built for both targets; `fuzzer`
+                           attacks the system calls
     kernel/src/arch/       everything CPU- or boot-specific
     scripts/               run scripts, the test matrix, make-image.py (ELF to
                            Arm64 Image), raspi4b.dts (device tree for QEMU's Pi)
@@ -144,6 +146,10 @@ physical memory is a heap buffer.
     RUSTFLAGS="--cfg loom" cargo test -p nacre-core --release --target-dir target/loom loom
                                                      # model-check the lock, queues, shootdown
     cargo +nightly fuzz run elf                      # needs cargo-fuzz and nightly
+    cargo ring-test                                  # the ring library: unit, property tests
+    RUSTFLAGS="--cfg loom" cargo test -p ring --release --target-dir target/loom loom
+                                                     # model-check doorbell suppression
+    cargo +nightly fuzz run ring                     # a hostile ring peer
 
 The kernel itself still only runs under QEMU (`cargo arm`, `cargo x86`).
 

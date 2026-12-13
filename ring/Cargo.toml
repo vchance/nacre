@@ -1,0 +1,14 @@
+[package]
+name = "ring"
+version = "0.1.0"
+edition = "2024"
+description = "The shared-memory ring protocol of docs/ipc.md section 4.8, which builds for the host so cargo test can run it."
+
+[dev-dependencies]
+proptest = "1"
+
+[target.'cfg(loom)'.dependencies]
+loom = "0.7"
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(loom)"] }
