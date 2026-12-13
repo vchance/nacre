@@ -131,8 +131,8 @@ fn map_image(mapper: &mut Mapper, offset: usize) -> (usize, usize) {
     const WRITE: u32 = 0x8000_0000;
 
     let base = (&raw const __ImageBase) as usize;
-    // Every stack's guard page, in address order; the image has some 24.
-    let mut guards = [0usize; 32];
+    // Every stack's guard page, in address order; the image has some 40.
+    let mut guards = [0usize; 48];
     let mut count = 0;
     for page in core::iter::once(efi::guard_page())
         .chain(smp::guard_pages())

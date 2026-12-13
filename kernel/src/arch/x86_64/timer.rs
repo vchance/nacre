@@ -11,7 +11,11 @@
 //! longer or shorter, never wrong, though the clock then runs fast or slow.
 
 use core::arch::asm;
-use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering::Relaxed};
+use core::fmt::Write;
+use core::sync::atomic::{
+    AtomicBool, AtomicU32, AtomicU64, AtomicUsize,
+    Ordering::{Acquire, Relaxed, Release},
+};
 
 use super::smp::MAX_CORES;
 use nacre_core::timer::scale;
@@ -157,6 +161,14 @@ fn calibrate() {
         )
     };
     DEADLINE_MODE.store(ecx & 1 << 24 != 0, Relaxed);
+    if !invariant_tsc() {
+        // A failed console write has nowhere to be reported.
+        let _ = writeln!(
+            super::Console,
+            "warning: CPU does not report an invariant TSC; the clock may drift, \
+             and cores' counters may disagree"
+        );
+    }
     // The APIC counts down from the top at its divider of 16, in one-shot
     // mode, masked, while the window passes.
     write(0x3e0, 0x3);
@@ -312,10 +324,120 @@ pub fn wake(ids: &[u32], page: usize) {
     }
 }
 
-/// Roughly `us` microseconds: a write to port 0x80 takes about one.
+/// Roughly `us` microseconds: a write to port 0x80 takes about one. Core 0 waits
+/// here for the others to start, so it answers their clock checks meanwhile.
 pub fn delay_us(us: u32) {
     for _ in 0..us {
+        answer_tsc_request();
         // SAFETY: port 0x80 is the POST code port, there only to be written.
         unsafe { asm!("out 0x80, al", in("al") 0u8, options(nomem, nostack)) };
+    }
+}
+
+/// CPUID.80000007H:EDX bit 8: the time stamp counter runs at one rate whatever
+/// the core's power state, and the CPU keeps the cores' counters together.
+fn invariant_tsc() -> bool {
+    use core::arch::x86_64::__cpuid;
+    // The leaf is read only if the CPU lists it.
+    __cpuid(0x8000_0000).eax >= 0x8000_0007 && __cpuid(0x8000_0007).edx & 1 << 8 != 0
+}
+
+/// How far a core's counter may be from core 0's, beyond what the measurement
+/// itself cannot resolve, before the clock is called skewed: a few microseconds
+/// at most, far less than a time slice.
+const TSC_SKEW_LIMIT: u64 = 2_000;
+const TSC_ROUNDS: usize = 16;
+
+/// The round an application core is asking core 0 about, and the last round
+/// core 0 answered with its own counter in `BOOT_TSC`.
+static TSC_REQUEST: AtomicU64 = AtomicU64::new(0);
+static TSC_ANSWER: AtomicU64 = AtomicU64::new(0);
+static BOOT_TSC: AtomicU64 = AtomicU64::new(0);
+/// Held by the one application core measuring at a time.
+static TSC_BUSY: AtomicBool = AtomicBool::new(false);
+/// Cores finished measuring, the largest unexplained difference seen in
+/// counter ticks, and how many could not be measured.
+static TSC_DONE: AtomicU32 = AtomicU32::new(0);
+static TSC_WORST: AtomicU64 = AtomicU64::new(0);
+static TSC_UNMEASURED: AtomicU32 = AtomicU32::new(0);
+
+/// Core 0, in its waits: replies to a core asking for its counter.
+fn answer_tsc_request() {
+    let round = TSC_REQUEST.load(Acquire);
+    if round != TSC_ANSWER.load(Relaxed) {
+        BOOT_TSC.store(timestamp(), Relaxed);
+        TSC_ANSWER.store(round, Release);
+    }
+}
+
+/// How many cores have finished `check_tsc`, measured or not.
+pub fn tsc_checked() -> u32 {
+    TSC_DONE.load(Acquire)
+}
+
+/// Each core but 0, once started, with core 0 in its waits for cores: compares
+/// this core's counter with core 0's. It asks, reads its own counter before
+/// and after core 0 answers with its own, and so knows that core 0's reading
+/// lies between the two; the shortest of several rounds pins down the
+/// difference best. No answer in time, such as when core 0 has stopped
+/// waiting, leaves the core unmeasured.
+pub fn check_tsc() {
+    while TSC_BUSY.swap(true, Acquire) {
+        core::hint::spin_loop();
+    }
+    let patience = TSC_HZ.load(Relaxed) / 20;
+    // The reading pair (before, after) that was quickest, and core 0's between.
+    let mut best: Option<(u64, u64, u64)> = None;
+    for _ in 0..TSC_ROUNDS {
+        let round = TSC_REQUEST.load(Relaxed) + 1;
+        let before = timestamp();
+        TSC_REQUEST.store(round, Release);
+        while TSC_ANSWER.load(Acquire) != round {
+            if timestamp() - before > patience {
+                break;
+            }
+            core::hint::spin_loop();
+        }
+        if TSC_ANSWER.load(Acquire) != round {
+            break;
+        }
+        let after = timestamp();
+        let boot = BOOT_TSC.load(Relaxed);
+        if best.is_none_or(|(b, a, _)| after - before < a - b) {
+            best = Some((before, after, boot));
+        }
+    }
+    match best {
+        Some((before, after, boot)) => {
+            let middle = before + (after - before) / 2;
+            let uncertainty = (after - before) / 2;
+            let excess = boot.abs_diff(middle).saturating_sub(uncertainty);
+            TSC_WORST.fetch_max(excess, Relaxed);
+        }
+        None => {
+            TSC_UNMEASURED.fetch_add(1, Relaxed);
+        }
+    }
+    TSC_BUSY.store(false, Release);
+    TSC_DONE.fetch_add(1, Release);
+}
+
+/// Core 0, after the others started: says so if any core's counter differs.
+pub fn report_tsc() {
+    let worst = TSC_WORST.load(Relaxed);
+    let unmeasured = TSC_UNMEASURED.load(Relaxed);
+    // A failed console write has nowhere to be reported.
+    if worst > TSC_SKEW_LIMIT {
+        let _ = writeln!(
+            super::Console,
+            "warning: a core's time stamp counter differs from core 0's by at least {worst} \
+             ticks; the clock is not the same on every core"
+        );
+    }
+    if unmeasured != 0 {
+        let _ = writeln!(
+            super::Console,
+            "warning: could not compare the time stamp counters of {unmeasured} core(s) with core 0's"
+        );
     }
 }

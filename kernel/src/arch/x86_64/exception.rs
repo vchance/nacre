@@ -143,6 +143,13 @@ static mut FAULT_STACKS: [FaultStack<{ 16 * 1024 }>; MAX_CORES] = [FaultStack::N
 static mut DOUBLE_FAULT_STACKS: [FaultStack<{ 8 * 1024 }>; MAX_CORES] =
     [FaultStack::NEW; MAX_CORES];
 
+/// For non-maskable interrupts, which can arrive at any instruction, including
+/// the few after SYSCALL where RSP is still the program's.
+static mut NMI_STACKS: [FaultStack<{ 8 * 1024 }>; MAX_CORES] = [FaultStack::NEW; MAX_CORES];
+/// For machine checks, which are as unpredictable.
+static mut MACHINE_CHECK_STACKS: [FaultStack<{ 8 * 1024 }>; MAX_CORES] =
+    [FaultStack::NEW; MAX_CORES];
+
 /// The guard page of every exception stack.
 pub fn guard_pages() -> impl Iterator<Item = usize> {
     // SAFETY: only addresses are taken.
@@ -150,6 +157,8 @@ pub fn guard_pages() -> impl Iterator<Item = usize> {
         [
             (&raw const FAULT_STACKS[i].guard) as usize,
             (&raw const DOUBLE_FAULT_STACKS[i].guard) as usize,
+            (&raw const NMI_STACKS[i].guard) as usize,
+            (&raw const MACHINE_CHECK_STACKS[i].guard) as usize,
         ]
     })
 }
@@ -258,6 +267,8 @@ pub fn init(core: usize) {
     unsafe {
         TASKS[core].interrupt_stacks[0] = (&raw mut FAULT_STACKS[core]).add(1) as u64;
         TASKS[core].interrupt_stacks[1] = (&raw mut DOUBLE_FAULT_STACKS[core]).add(1) as u64;
+        TASKS[core].interrupt_stacks[2] = (&raw mut NMI_STACKS[core]).add(1) as u64;
+        TASKS[core].interrupt_stacks[3] = (&raw mut MACHINE_CHECK_STACKS[core]).add(1) as u64;
         TASKS[core].privilege_stacks[0] = (&raw mut FAULT_STACKS[core]).add(1) as u64;
         let base = (&raw const TASKS[core]) as u64;
         // Present, available 64-bit task state segment.
@@ -298,11 +309,14 @@ pub fn init(core: usize) {
                 *gate = Gate {
                     offset_low: handler as u16,
                     selector: CODE_SELECTOR,
-                    // Page faults run on a separate stack, double faults on
-                    // another.
+                    // Page faults run on a separate stack, and double faults,
+                    // NMIs and machine checks each on another, so that none
+                    // depends on the stack it interrupted.
                     stack_table: match vector {
                         14 => 1,
                         8 => 2,
+                        2 => 3,
+                        18 => 4,
                         _ => 0,
                     },
                     // Present, ring 0, interrupt gate.
@@ -360,6 +374,23 @@ pub fn decode(frame: &Frame) -> Fault {
 
 #[unsafe(no_mangle)]
 extern "sysv64" fn arch_exception(frame: &mut Frame) {
+    // Double faults, NMIs and machine checks are fatal, and they arrive on
+    // their own stacks at any instruction, from the kernel or a program. They
+    // must not reach `user::trapped`, which would take one that hit a program
+    // as that program's trap and leave this stack for good, with NMIs still
+    // blocked. Nothing on this path trusts the interrupted RSP or GS base: an
+    // NMI right after SYSCALL finds RSP still the program's, and between the
+    // two SWAPGS of `syscall_entry` finds GS swapped. The stubs do not use
+    // SWAPGS (the CPU does not tell them which state they interrupted, and an
+    // NMI between a SWAPGS and the next instruction would make a guess from
+    // CS wrong), `core_id` reads the APIC, and the handler only prints and
+    // panics.
+    if matches!(frame.vector, 2 | 8 | 18) {
+        match fault::handle(decode(frame), frame) {
+            Action::Resume => {}
+        }
+        return;
+    }
     let timer = matches!(frame.vector, timer::VECTOR | timer::KICK);
     if timer {
         timer::interrupt(frame.vector == timer::VECTOR);
