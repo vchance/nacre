@@ -43,7 +43,9 @@ pub fn seq_cst_fence() {
 /// of one class that are held together, its index, which must rise. Host
 /// builds (tests, the fake machine, loom) check every acquisition against the
 /// locks the thread already holds and panic on a violation, so a test that
-/// runs a path checks its order; the kernel's build does not check.
+/// runs a path checks its order. The kernel's debug builds check too, once the
+/// kernel has told `set_core_id` how to find the current core; its release
+/// builds do not check.
 ///
 /// The classes, as `docs/ipc.md` section 4.13 gives them:
 ///
@@ -108,7 +110,78 @@ mod held {
     }
 }
 
-#[cfg(not(any(test, feature = "fake")))]
+/// Kernel debug builds check ranks too, with a stack of held ranks per core
+/// in a fixed array. A core holds locks only with interrupts masked, so only
+/// it touches its own stack. The core's number comes from a function the
+/// kernel registers with `set_core_id`; until it has, nothing is checked.
+#[cfg(all(not(any(test, feature = "fake")), debug_assertions))]
+mod held {
+    use core::sync::atomic::AtomicU32;
+    use core::sync::atomic::AtomicUsize;
+    use core::sync::atomic::Ordering::Relaxed;
+
+    /// As many cores as the idle mask has bits for.
+    const CORES: usize = 64;
+    /// The most locks one core holds at once; the ranks allow far fewer.
+    const DEPTH: usize = 16;
+
+    /// The registered function, as an address; 0 if there is none.
+    static CORE_ID: AtomicUsize = AtomicUsize::new(0);
+    static HELD: [[AtomicU32; DEPTH]; CORES] =
+        [const { [const { AtomicU32::new(0) }; DEPTH] }; CORES];
+    static COUNT: [AtomicUsize; CORES] = [const { AtomicUsize::new(0) }; CORES];
+
+    pub fn set_core_id(core_id: fn() -> usize) {
+        CORE_ID.store(core_id as usize, Relaxed);
+    }
+
+    fn core() -> Option<usize> {
+        match CORE_ID.load(Relaxed) {
+            0 => None,
+            address => {
+                // SAFETY: the address was stored by `set_core_id` from a
+                // `fn() -> usize`, and nothing else is ever stored.
+                let core_id = unsafe { core::mem::transmute::<usize, fn() -> usize>(address) };
+                Some(core_id())
+            }
+        }
+    }
+
+    pub fn acquire(rank: u32) {
+        let Some(core) = core() else { return };
+        let count = COUNT[core].load(Relaxed);
+        let held = &HELD[core];
+        let highest = held[..count].iter().map(|r| r.load(Relaxed)).max();
+        if let Some(last) = highest {
+            assert!(
+                rank > last,
+                "lock order violated: taking rank {rank:#x} while holding {last:#x}"
+            );
+        }
+        assert!(count < DEPTH, "too many ranked locks held at once");
+        held[count].store(rank, Relaxed);
+        COUNT[core].store(count + 1, Relaxed);
+    }
+
+    pub fn release(rank: u32) {
+        let Some(core) = core() else { return };
+        let count = COUNT[core].load(Relaxed);
+        let held = &HELD[core];
+        // A lock taken before the function was registered is not in the stack.
+        let Some(at) = (0..count).rev().find(|&i| held[i].load(Relaxed) == rank) else {
+            return;
+        };
+        for i in at..count - 1 {
+            held[i].store(held[i + 1].load(Relaxed), Relaxed);
+        }
+        COUNT[core].store(count - 1, Relaxed);
+    }
+}
+
+#[cfg(all(not(any(test, feature = "fake")), debug_assertions))]
+pub use held::set_core_id;
+
+#[cfg(not(any(test, feature = "fake", debug_assertions)))]
 mod held {
     #[inline(always)]
     pub fn acquire(_rank: u32) {}
