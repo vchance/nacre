@@ -3,14 +3,16 @@
 .section .text
 .global ap_long_mode
 ap_long_mode:
-    mov rax, [rip + {root}]
-    mov cr3, rax
+    // Segments first: their descriptors are in the start-up page, which the
+    // kernel's own tables leave unmapped.
     mov ax, 0x10
     mov ds, ax
     mov es, ax
     mov ss, ax
     mov fs, ax
     mov gs, ax
+    mov rax, [rip + {root}]
+    mov cr3, rax
     mov eax, 1
     lock xadd dword ptr [rip + {count}], eax
     inc eax

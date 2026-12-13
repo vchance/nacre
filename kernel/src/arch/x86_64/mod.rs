@@ -52,25 +52,33 @@ fn core_id() -> usize {
     timer::core_id()
 }
 
-/// Where the kernel sees physical memory. For now the kernel is identity
-/// mapped on x86-64.
-pub const DIRECT: usize = 0;
+/// Where the kernel sees physical memory: the start of the upper half. The
+/// kernel moves itself there at boot (`paging::init`), so its image is at
+/// DIRECT plus where the firmware loaded it.
+pub const DIRECT: usize = 0xffff_8000_0000_0000;
 
-/// Turns on the kernel's page tables; says what protects the kernel.
-/// SMAP, the x86-64 counterpart of PAN, is not on yet.
+/// Says what protects the kernel; its tables were set up at boot, before
+/// `kmain`.
+/// Maps a program page, makes its tables active, and reads it from the
+/// kernel. With SMAP on, the read faults and never completes.
 #[cfg(feature = "pan-test")]
 pub fn test_pan() {
+    use crate::mm::Kind;
+    use crate::space::{AddressSpace, USER_BASE};
     use fmt::Write;
-    let _ = writeln!(Console, "no SMAP yet: nothing to test");
+    let mut space = AddressSpace::new().expect("out of memory");
+    space
+        .map(USER_BASE, Kind::Data, |bytes| bytes[0] = 42)
+        .expect("out of memory");
+    paging::activate(space.root(), 1, true);
+    let _ = writeln!(Console, "kernel reading program memory directly");
+    // SAFETY: none if SMAP works; the read is the test.
+    let value = unsafe { (USER_BASE as *const u8).read_volatile() };
+    let _ = writeln!(Console, "read {value}: SMAP did not stop the kernel");
 }
 
 pub fn protect_memory() -> &'static str {
-    paging::init();
-    if paging::tagged() {
-        "kernel identity mapped in every address space, as before; PCIDs"
-    } else {
-        "kernel identity mapped in every address space, as before; no PCIDs on this CPU"
-    }
+    paging::summary()
 }
 
 pub fn halt() -> ! {

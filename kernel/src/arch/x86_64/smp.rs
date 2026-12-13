@@ -61,9 +61,10 @@ fn read_cr(number: u8) -> u64 {
 ///
 /// # Safety
 /// Both pages must be below 1 MiB, unused, kept out of the allocator, and
-/// writable through the active tables; the tables at `root` must map the
-/// first as code and the second as data, and be complete.
-pub unsafe fn prepare(page: usize, root: usize) {
+/// writable at their own addresses through the active tables; the tables at
+/// `root` must be complete, map the first page as code at its own address, and
+/// map the kernel's code so that `entry` is `ap_long_mode`.
+pub unsafe fn prepare(page: usize, root: usize, entry_at: usize) {
     let start = (&raw const trampoline_start) as usize;
     let length = (&raw const trampoline_end) as usize - start;
     let target = (&raw const trampoline_target) as usize - start;
@@ -95,10 +96,15 @@ pub unsafe fn prepare(page: usize, root: usize) {
         put(48, cr0 as u32);
         put(52, efer as u32);
         put(target, (page + long) as u32);
-        (base.add(entry) as *mut u64).write_unaligned(ap_long_mode as *const () as u64);
+        (base.add(entry) as *mut u64).write_unaligned(entry_at as u64);
     }
     ROOT.store(root as u64, Relaxed);
     PAGE.store(page, Relaxed);
+}
+
+/// Where `ap_long_mode` is now, before the kernel moves.
+pub fn entry_address() -> usize {
+    ap_long_mode as *const () as usize
 }
 
 /// Core 0, once: starts the other cores, up to `MAX_CORES`, and returns how
@@ -120,7 +126,7 @@ pub fn start_cores() -> usize {
 
 extern "sysv64" fn ap_entry(core: u32) -> ! {
     exception::init(core as usize);
-    super::paging::enable_tags();
+    super::paging::enable_core_protections();
     timer::start_core(core as usize);
     crate::kmain::secondary(core as usize)
 }

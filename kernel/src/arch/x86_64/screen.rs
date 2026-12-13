@@ -26,7 +26,16 @@ pub unsafe fn init(base: *mut u32, width: usize, height: usize, stride: usize) {
     BASE.store(base, Relaxed);
 }
 
-/// The framebuffer's address and size in bytes, if there is one.
+/// The kernel has moved up by `offset`: so has its view of the framebuffer.
+pub fn move_up(offset: usize) {
+    let base = BASE.load(Relaxed);
+    if !base.is_null() {
+        BASE.store(base.wrapping_byte_add(offset), Relaxed);
+    }
+}
+
+/// The framebuffer's physical address and size in bytes, if there is one.
+/// Only before `move_up`.
 pub fn extent() -> Option<(usize, usize)> {
     let base = BASE.load(Relaxed) as usize;
     let size = STRIDE.load(Relaxed) * HEIGHT.load(Relaxed) * 4;

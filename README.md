@@ -11,7 +11,7 @@ Quit QEMU with Ctrl-A then X.
 
 To see the fault handler work, add `--features fault-test` to either command.
 `--features stack-test` overflows the stack into its guard page.
-`--features memory-test` allocates all free memory; `--features pan-test` has the kernel read program memory directly, which must fault where the CPU has PAN. `MEM=1G` changes the RAM; `CORES=1` changes the core count (default 4, at most 8).
+`--features memory-test` allocates all free memory; `--features pan-test` has the kernel read program memory directly, which must fault where the CPU has PAN (Arm) or SMAP (x86-64). `MEM=1G` changes the RAM; `CORES=1` changes the core count (default 4, at most 8).
 
 ## Boot a PC from USB
 
@@ -38,6 +38,18 @@ The x86-64 build leaves the firmware's boot services and draws its own text. Hol
                            shared-memory channels, heap), built for both
                            targets; `fuzzer` attacks the system calls
     kernel/src/arch/       everything CPU- or boot-specific
+
+## Memory layout
+
+On both architectures the kernel runs in the upper half, at `DIRECT`
+(0xffff_8000_0000_0000) plus each physical address: its own image, and all RAM
+and devices it uses. A program's tables hold only its own memory in the lower
+half; on x86-64 they also share the kernel's upper-half entries. The kernel
+keeps a program's tables active while it handles that program's system calls.
+Cached translations are tagged per program (ASIDs; PCIDs where the CPU has
+them), so switching programs does not flush them. PAN (Arm) and SMEP and SMAP
+(x86-64) stop the kernel from running or touching program memory directly,
+where the CPU has them; the boot line `page tables on:` says which are on.
 
 ## Budgets
 

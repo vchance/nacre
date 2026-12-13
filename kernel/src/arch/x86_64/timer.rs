@@ -82,7 +82,7 @@ pub fn start() {
     X2APIC.store(apic & 1 << 10 != 0, Relaxed);
     let base = (apic & 0x000f_ffff_ffff_f000) as usize;
     assert!(X2APIC.load(Relaxed) || base < 1 << 32, "APIC above 4 GiB");
-    BASE.store(base, Relaxed);
+    BASE.store(super::DIRECT + base, Relaxed);
     start_core(0);
 }
 

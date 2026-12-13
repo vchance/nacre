@@ -5,7 +5,7 @@ use core::arch::asm;
 use core::ffi::c_void;
 use core::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
-use super::{exception, screen, serial};
+use super::{exception, paging, screen, serial};
 
 type Status = usize;
 
@@ -139,24 +139,37 @@ pub fn reserve_low_page() -> Option<usize> {
     None
 }
 
-pub fn free_memory(add: fn(usize, usize)) {
-    const BOOT_SERVICES_CODE: u32 = 3;
-    const BOOT_SERVICES_DATA: u32 = 4;
+const BOOT_SERVICES_CODE: u32 = 3;
+const BOOT_SERVICES_DATA: u32 = 4;
 
-    let low = LOW_PAGE.load(Relaxed);
+/// Passes each range of RAM the kernel may use, by physical address, to `f`.
+pub fn free_ram(mut f: impl FnMut(usize, usize)) {
     for entry in map_entries() {
-        let kind = entry[0] as u32;
-        if matches!(kind, BOOT_SERVICES_CODE | BOOT_SERVICES_DATA | CONVENTIONAL) {
-            let start = entry[1] as usize;
-            let end = (start + entry[3] as usize * 4096).min(1 << 32);
-            if low != 0 && (start..end).contains(&low) {
-                add(start, low);
-                add(low + 2 * 4096, end);
-            } else {
-                add(start, end);
-            }
+        if matches!(
+            entry[0] as u32,
+            BOOT_SERVICES_CODE | BOOT_SERVICES_DATA | CONVENTIONAL
+        ) {
+            f(
+                entry[1] as usize,
+                entry[1] as usize + entry[3] as usize * 4096,
+            );
         }
     }
+}
+
+/// Passes free RAM, up to the frame allocator's limit, to `add`, leaving out
+/// the low pages kept for starting other cores. The kernel maps all of it.
+pub fn free_memory(add: fn(usize, usize)) {
+    let low = LOW_PAGE.load(Relaxed);
+    free_ram(|start, end| {
+        let end = end.min(crate::frames::LIMIT);
+        if low != 0 && (start..end).contains(&low) {
+            add(start, low);
+            add(low + 2 * 4096, end);
+        } else if start < end {
+            add(start, end);
+        }
+    });
 }
 
 pub fn guard_page() -> usize {
@@ -241,5 +254,13 @@ extern "efiapi" fn efi_main(image: *mut c_void, table: *mut SystemTable) -> Stat
 extern "sysv64" fn start() -> ! {
     exception::init(0);
     screen::clear();
+    paging::init(moved)
+}
+
+/// Where `start` goes on once the kernel has moved up.
+extern "sysv64" fn moved() -> ! {
+    exception::init(0);
+    screen::move_up(super::DIRECT);
+    paging::finish_move();
     crate::kmain::kmain()
 }

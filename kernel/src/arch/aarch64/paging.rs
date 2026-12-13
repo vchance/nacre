@@ -165,7 +165,10 @@ pub fn init() -> &'static str {
     assert_eq!(stack - guard, PAGE);
 
     // SAFETY: called once on one core, so this is the only reference.
-    let mut mapper = Mapper::new(unsafe { &mut *(&raw mut TABLES) });
+    let mut mapper = Mapper::new(
+        unsafe { &mut *(&raw mut TABLES) },
+        physical(&raw const TABLES as usize),
+    );
     gic::detect(fdt::gic(device_tree()).expect("no interrupt controller in the device tree"));
     let [distributor, second] = gic::regions();
     for (start, end, kind) in [

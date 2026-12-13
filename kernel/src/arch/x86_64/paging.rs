@@ -5,7 +5,7 @@ use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
 
 use crate::mm::{Kind, Mapper, PAGE, Region, Table};
 
-use super::{efi, screen, smp};
+use super::{DIRECT, efi, screen, smp};
 
 const PRESENT: u64 = 1;
 const WRITABLE: u64 = 1 << 1;
@@ -77,10 +77,6 @@ pub fn prepare_user_root(root: &mut [u64; 512]) {
 static TAGGED: AtomicBool = AtomicBool::new(false);
 const NO_FLUSH: usize = 1 << 63;
 
-pub fn tagged() -> bool {
-    TAGGED.load(Relaxed)
-}
-
 /// Turns on PCIDs on this core, if the CPU has them. Call with tag 0 loaded.
 pub fn enable_tags() {
     // SAFETY: CPUID, then CR4.PCIDE, allowed while CR3's tag is 0.
@@ -127,9 +123,10 @@ unsafe fn read<T: Copy>(address: usize) -> T {
     unsafe { (address as *const T).read_unaligned() }
 }
 
-/// Maps each section of our own image with the permissions its header asks for,
-/// leaving the stack's guard page out. Returns the image's extent.
-fn map_image(mapper: &mut Mapper) -> (usize, usize) {
+/// Maps each section of our own image, at `offset` plus where it lies, with the
+/// permissions its header asks for, leaving the stack's guard page out.
+/// Returns the image's physical extent.
+fn map_image(mapper: &mut Mapper, offset: usize) -> (usize, usize) {
     const EXECUTE: u32 = 0x2000_0000;
     const WRITE: u32 = 0x8000_0000;
 
@@ -155,53 +152,97 @@ fn map_image(mapper: &mut Mapper) -> (usize, usize) {
                 Kind::ReadOnly
             };
             if (start..end).contains(&guard) {
-                mapper.map(Region {
-                    start,
-                    end: guard,
-                    kind,
-                });
-                mapper.map(Region {
+                mapper.map_at(
+                    Region {
+                        start,
+                        end: guard,
+                        kind,
+                    },
+                    offset + start,
+                );
+                let rest = Region {
                     start: guard + PAGE,
                     end,
                     kind,
-                });
+                };
+                mapper.map_at(rest, offset + guard + PAGE);
             } else {
-                mapper.map(Region { start, end, kind });
+                mapper.map_at(Region { start, end, kind }, offset + start);
             }
         }
         (base, (base + image_size).next_multiple_of(PAGE))
     }
 }
 
-/// Call once, on one core, with interrupts off.
-pub fn init() {
-    // SAFETY: called once on one core, so this is the only reference.
-    let mut mapper = Mapper::new(unsafe { &mut *(&raw mut TABLES) });
-    let (image_start, image_end) = map_image(&mut mapper);
-
-    // The rest of the first 4 GiB holds RAM and devices; the firmware's memory
-    // type registers keep the devices uncached. Page 0 stays unmapped. The
-    // image may lie anywhere, above 4 GiB too on machines with much RAM.
-    let low = efi::reserve_low_page();
-    let mut holes = [(image_start, image_end), (0, 0)];
-    if let Some(page) = low {
-        // The start-up routine for other cores runs from the first page; the
-        // second holds a copy of the root table, which must be below 4 GiB.
-        mapper.map(Region {
-            start: page,
-            end: page + PAGE,
-            kind: Kind::Code,
-        });
-        mapper.map(Region {
-            start: page + PAGE,
-            end: page + 2 * PAGE,
-            kind: Kind::Data,
-        });
-        holes[1] = (page, page + 2 * PAGE);
+/// Adds `delta` to every absolute address in our own image, as its base
+/// relocation table lists them: the firmware loaded it with code and data at
+/// the addresses it chose, and the kernel moves up by `delta`.
+///
+/// # Safety
+/// Only before anything uses the image's pointers at their new values, with
+/// write protection off.
+unsafe fn relocate(delta: usize) {
+    const DIR64: u16 = 10;
+    let base = (&raw const __ImageBase) as usize;
+    // SAFETY: the firmware loaded the whole image at `base`, headers and
+    // relocation table included; the caller's promise covers the writes.
+    unsafe {
+        let pe = base + read::<u32>(base + 0x3c) as usize;
+        // PE32+ optional header, data directory 5: base relocations.
+        let directory = pe + 24 + 112 + 5 * 8;
+        let (start, size) = (
+            read::<u32>(directory) as usize,
+            read::<u32>(directory + 4) as usize,
+        );
+        let mut block = base + start;
+        while block < base + start + size {
+            let page = base + read::<u32>(block) as usize;
+            let length = read::<u32>(block + 4) as usize;
+            for k in (8..length).step_by(2) {
+                let entry = read::<u16>(block + k);
+                if entry >> 12 == DIR64 {
+                    let at = (page + usize::from(entry & 0xfff)) as *mut usize;
+                    at.write_unaligned(at.read_unaligned() + delta);
+                }
+            }
+            block += length.max(8);
+        }
     }
-    holes.sort_unstable();
+}
+
+/// Builds the kernel's tables, moves the kernel to `DIRECT` plus where the
+/// firmware loaded it, and goes on at `then`, at its new address, on the same
+/// stack at its new address. Call once, on core 0, with interrupts off, on the
+/// firmware's tables, and before anything stores a pointer into the image.
+///
+/// The kernel sees physical memory at `DIRECT` plus its address: the first
+/// 4 GiB (RAM and devices: the firmware's memory type registers keep devices
+/// uncached), free RAM above, the screen, and its own image, each section with
+/// its own permissions. The image is also mapped where it is, until `then`
+/// drops the lower half with `finish_move`.
+pub fn init(then: extern "sysv64" fn() -> !) -> ! {
+    let pool = (&raw mut TABLES) as usize;
+    // SAFETY: called once on one core, so this is the only reference; the
+    // firmware identity maps memory, so the pool is at its own address.
+    let mut mapper = Mapper::new(unsafe { &mut *(&raw mut TABLES) }, pool);
+    let (image_start, image_end) = map_image(&mut mapper, DIRECT);
+    map_image(&mut mapper, 0);
+
+    let low = efi::reserve_low_page();
+    if let Some(page) = low {
+        // The start-up routine for other cores runs from the first page, at
+        // its own address; the second holds a copy of the root table.
+        mapper.map_at(
+            Region {
+                start: page,
+                end: page + PAGE,
+                kind: Kind::Code,
+            },
+            page,
+        );
+    }
     let mut start = PAGE;
-    for (hole_start, hole_end) in holes.into_iter().chain([(FOUR_GIB, FOUR_GIB)]) {
+    for (hole_start, hole_end) in [(image_start, image_end), (FOUR_GIB, FOUR_GIB)] {
         let end = hole_start.min(FOUR_GIB);
         if start < end {
             mapper.map(Region {
@@ -212,6 +253,17 @@ pub fn init() {
         }
         start = start.max(hole_end);
     }
+    efi::free_ram(|start, end| {
+        let start = start.max(FOUR_GIB);
+        let end = end.min(crate::frames::LIMIT);
+        if start < end {
+            mapper.map(Region {
+                start,
+                end,
+                kind: Kind::Data,
+            });
+        }
+    });
     if let Some((start, size)) = screen::extent() {
         if start >= FOUR_GIB {
             let end = (start + size).next_multiple_of(PAGE);
@@ -223,16 +275,18 @@ pub fn init() {
         }
     }
 
+    let root = mapper.root();
     if let Some(page) = low {
+        let entry = smp::entry_address() + DIRECT;
         // SAFETY: the pages are reserved, below 1 MiB, mapped in the new tables
         // as described above, and still writable through the firmware's.
-        unsafe { smp::prepare(page, mapper.root()) };
+        unsafe { smp::prepare(page, root, entry) };
     }
-    KERNEL_ROOT.store(mapper.root(), Relaxed);
-    enable_tags();
-    {}
+    KERNEL_ROOT.store(root, Relaxed);
 
-    // SAFETY: the new tables identity map the code, stack, tables and screen.
+    // SAFETY: the new tables map the code and stack both where they are and at
+    // DIRECT plus that, and the kernel continues up there before using any
+    // pointer the relocation changed.
     unsafe {
         let cr4: u64;
         asm!("mov {}, cr4", out(reg) cr4, options(nomem, nostack));
@@ -247,23 +301,73 @@ pub fn init() {
             out("edx") _,
             options(nostack),
         );
-        // Make the kernel obey read-only pages too (CR0.WP).
-        asm!(
-            "mov {tmp}, cr0",
-            "or {tmp}, 1 << 16",
-            "mov cr0, {tmp}",
-            tmp = out(reg) _,
-            options(nostack),
-        );
+        // The firmware may have made code read-only: relocate with write
+        // protection off, then have the kernel obey read-only pages (CR0.WP).
+        asm!("mov {tmp}, cr0", "and {tmp}, {clear}", "mov cr0, {tmp}", tmp = out(reg) _, clear = in(reg) !(1u64 << 16), options(nostack));
+        relocate(DIRECT);
+        asm!("mov {tmp}, cr0", "or {tmp}, 1 << 16", "mov cr0, {tmp}", tmp = out(reg) _, options(nostack));
         // Clearing CR4.PGE also flushes the firmware's global TLB entries.
         asm!(
             "mov cr4, {without_global}",
             "mov cr3, {root}",
             "mov cr4, {cr4}",
+            "add rsp, {direct}",
+            "add {then}, {direct}",
+            "jmp {then}",
             without_global = in(reg) cr4 & !(1 << 7),
-            root = in(reg) mapper.root(),
+            root = in(reg) root,
             cr4 = in(reg) cr4,
-            options(nostack),
+            direct = in(reg) DIRECT,
+            then = in(reg) then,
+            options(noreturn),
         );
+    }
+}
+
+/// After `init`, at the kernel's new address: drops the lower half of the
+/// kernel's tables, which still maps the image where the firmware put it, and
+/// turns on what protects the kernel from programs.
+pub fn finish_move() {
+    let root = KERNEL_ROOT.load(Relaxed);
+    // SAFETY: the kernel's root, seen at DIRECT; the lower half is no longer
+    // used, and this core alone runs.
+    unsafe {
+        let table = &mut *(crate::mm::virt(root) as *mut [u64; 512]);
+        table[..256].fill(0);
+        asm!("mov cr3, {}", in(reg) root, options(nostack));
+    }
+    enable_core_protections();
+}
+
+/// Per core: PCIDs, and SMEP and SMAP where the CPU has them, so the kernel can
+/// neither run nor touch program memory. Call with tag 0 loaded.
+pub fn enable_core_protections() {
+    enable_tags();
+    // SAFETY: CPUID, then CR4 bits the CPU reports.
+    unsafe {
+        let ebx = core::arch::x86_64::__cpuid_count(7, 0).ebx;
+        let mut bits = 0u64;
+        if ebx & 1 << 7 != 0 {
+            bits |= 1 << 20;
+            SMEP.store(true, Relaxed);
+        }
+        if ebx & 1 << 20 != 0 {
+            bits |= 1 << 21;
+            SMAP.store(true, Relaxed);
+        }
+        asm!("mov {t}, cr4", "or {t}, {bits}", "mov cr4, {t}", t = out(reg) _, bits = in(reg) bits, options(nostack));
+    }
+}
+
+static SMEP: AtomicBool = AtomicBool::new(false);
+static SMAP: AtomicBool = AtomicBool::new(false);
+
+/// What protects the kernel, for the boot message.
+pub fn summary() -> &'static str {
+    match (TAGGED.load(Relaxed), SMEP.load(Relaxed), SMAP.load(Relaxed)) {
+        (true, true, true) => "kernel in the upper half, PCIDs, SMEP and SMAP on",
+        (false, true, true) => "kernel in the upper half, SMEP and SMAP on, no PCIDs on this CPU",
+        (true, _, _) => "kernel in the upper half, PCIDs, no SMEP or SMAP on this CPU",
+        (false, _, _) => "kernel in the upper half, no PCIDs, SMEP or SMAP on this CPU",
     }
 }
