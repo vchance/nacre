@@ -156,3 +156,104 @@ proptest! {
         prop_assert_eq!(world.free_count(), world.total());
     }
 }
+
+/// A machine whose memory is one leaked buffer and whose frames can be used
+/// from any thread, unlike `Fake`'s, which belong to one.
+mod shared {
+    use std::sync::OnceLock;
+    use std::sync::atomic::AtomicU64;
+
+    use crate::arch::Arch;
+    use crate::frames::FrameAllocator;
+    use crate::mm::{Kind, PAGE};
+
+    pub const FRAMES: usize = 256;
+    static MACHINE: OnceLock<(usize, &'static FrameAllocator)> = OnceLock::new();
+
+    pub fn machine() -> &'static FrameAllocator {
+        MACHINE
+            .get_or_init(|| {
+                let memory =
+                    std::boxed::Box::leak(vec![0u8; (FRAMES + 1) * PAGE].into_boxed_slice());
+                let base = (memory.as_mut_ptr() as usize).next_multiple_of(PAGE);
+                let words: &'static [AtomicU64] =
+                    std::boxed::Box::leak((0..FRAMES / 64).map(|_| AtomicU64::new(0)).collect());
+                let allocator =
+                    std::boxed::Box::leak(std::boxed::Box::new(FrameAllocator::new(words)));
+                (base, &*allocator)
+            })
+            .1
+    }
+
+    pub struct Flat;
+
+    impl Arch for Flat {
+        const ELF_MACHINE: u16 = 0;
+        fn virt(physical: usize) -> usize {
+            machine();
+            MACHINE.get().unwrap().0 + physical
+        }
+        fn frames() -> &'static FrameAllocator {
+            machine()
+        }
+        fn sync_code(_: usize, _: usize) {}
+        fn table_entry(_: usize) -> u64 {
+            0
+        }
+        fn table_address(_: u64) -> usize {
+            0
+        }
+        fn is_block(_: u64) -> bool {
+            false
+        }
+        fn leaf_entry(_: usize, _: Kind, _: bool) -> u64 {
+            0
+        }
+        fn user_table_entry(_: usize) -> u64 {
+            0
+        }
+        fn user_leaf_entry(_: usize, _: Kind) -> u64 {
+            0
+        }
+        fn user_frame(_: u64) -> Option<usize> {
+            None
+        }
+        fn prepare_user_root(_: &mut [u64; 512]) {}
+    }
+}
+
+#[test]
+fn concurrent_allocation_and_freeing_never_hides_a_free_frame() {
+    use shared::{FRAMES, Flat, machine};
+    let allocator = machine();
+    allocator.add(PAGE, FRAMES * PAGE);
+    let total = allocator.free_count();
+    std::thread::scope(|scope| {
+        for _ in 0..4 {
+            scope.spawn(|| {
+                let mut held = Vec::new();
+                for round in 0..2000 {
+                    if let Some(frame) = allocator.allocate::<Flat>() {
+                        held.push(frame);
+                    }
+                    // Free in an order that puts frames back into low words
+                    // while others are searching past them.
+                    if round % 3 == 0 && !held.is_empty() {
+                        allocator.free(held.remove(0));
+                    }
+                }
+                for frame in held {
+                    allocator.free(frame);
+                }
+            });
+        }
+    });
+    assert_eq!(allocator.free_count(), total);
+    let mut drained = 0;
+    let mut frames = Vec::new();
+    while let Some(frame) = allocator.allocate::<Flat>() {
+        drained += 1;
+        frames.push(frame);
+    }
+    assert_eq!(drained, total, "a free frame was hidden by the search hint");
+}

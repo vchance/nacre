@@ -315,6 +315,13 @@ fn is_memory<H: Host>(object: &Object<H>) -> bool {
 /// How many endpoints, notifications and reply objects can exist at once; a
 /// slot of each kind has a lock of its own. Small under loom, whose models
 /// build one scheduler per interleaving.
+///
+/// These pools are static and shared by every budget, and their slots cost no
+/// pages: a budget pays only for its share of an object chunk. A program with
+/// enough budget can therefore take every slot, after which `create_object`
+/// answers `NO_MEMORY` to everyone. Making that bound per budget needs each
+/// budget to count its slots, and the slots to be given back when it is torn
+/// down; that waits for budget teardown.
 const ENDPOINTS: usize = if cfg!(loom) { 4 } else { 1024 };
 const NOTIFICATIONS: usize = if cfg!(loom) { 4 } else { 1024 };
 const REPLIES: usize = if cfg!(loom) { 4 } else { 1024 };
@@ -2049,6 +2056,14 @@ impl<H: Host> Locked<'_, '_, H> {
 
     /// Creates a memory object of `pages` pages, paid for by the budget in
     /// `slot`, and gives it a capability with the read and write rights.
+    ///
+    /// This runs under the global lock, and the frame allocator zeroes every
+    /// frame it hands out, so a call for the most pages (`PageList::MAX`, 512)
+    /// holds the lock for 2 MiB of zeroing. Lowering that means taking the
+    /// frames before the lock, which this call path does not allow, because
+    /// the lock is taken before any call is dispatched; or lowering the most
+    /// pages one call may ask for, which is a change to the system call
+    /// interface. Neither is done here; the owner should decide.
     fn allocate(&mut self, i: usize, slot: u64, pages: u64) -> Reply {
         let budget = self
             .capability(i, slot, rights::SPEND, is_budget::<H>)?

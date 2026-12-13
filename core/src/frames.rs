@@ -18,15 +18,21 @@ impl Frame {
     }
 }
 
+/// The `first` hint's word when nothing has been freed yet.
+const NO_WORD: u64 = u32::MAX as u64;
+
 /// The bitmap and the counts. The bitmap is the caller's, so the kernel can put
 /// one sized for the largest memory it supports in a static, and a test can
 /// make a small one.
 pub struct FrameAllocator {
     free: &'static [AtomicU64],
     count: AtomicUsize,
-    /// No word of `free` below this one has a bit set, so searches start here.
-    /// Exact on one core only; revisit before starting a second.
-    first: AtomicUsize,
+    /// A lower bound on the first word of `free` with a bit set, so searches
+    /// start there, packed with a version. The low 32 bits are the word, the
+    /// high 32 the version, which every `free` advances. `allocate` raises the
+    /// bound only if the version is still the one it read before searching,
+    /// so a frame freed meanwhile in a word it skipped is never lost.
+    first: AtomicU64,
 }
 
 impl FrameAllocator {
@@ -41,7 +47,7 @@ impl FrameAllocator {
         FrameAllocator {
             free,
             count: AtomicUsize::new(0),
-            first: AtomicUsize::new(usize::MAX),
+            first: AtomicU64::new(NO_WORD),
         }
     }
 
@@ -50,7 +56,7 @@ impl FrameAllocator {
         FrameAllocator {
             free,
             count: AtomicUsize::new(0),
-            first: AtomicUsize::new(usize::MAX),
+            first: AtomicU64::new(NO_WORD),
         }
     }
 
@@ -65,7 +71,13 @@ impl FrameAllocator {
         let old = self.free[index / 64].fetch_or(bit, Relaxed);
         assert!(old & bit == 0, "frame freed twice: {address:#x}");
         self.count.fetch_add(1, Relaxed);
-        self.first.fetch_min(index / 64, Relaxed);
+        let word = (index / 64) as u64;
+        self.first
+            .fetch_update(Relaxed, Relaxed, |hint| {
+                let version = (hint >> 32).wrapping_add(1) & u32::MAX as u64;
+                Some(version << 32 | word.min(hint & u32::MAX as u64))
+            })
+            .expect("the update always succeeds");
     }
 
     /// Adds the whole frames inside `start..end`. Only for memory that is mapped as
@@ -84,14 +96,20 @@ impl FrameAllocator {
 
     /// A zeroed frame, seen by the kernel through `A::virt`.
     pub fn allocate<A: Arch>(&self) -> Option<Frame> {
-        for (word, bits) in self.free.iter().enumerate().skip(self.first.load(Relaxed)) {
+        let hint = self.first.load(Relaxed);
+        let start = (hint & u32::MAX as u64) as usize;
+        for (word, bits) in self.free.iter().enumerate().skip(start) {
             let mut value = bits.load(Relaxed);
             while value != 0 {
                 let bit = value.trailing_zeros() as usize;
                 let old = bits.fetch_and(!(1 << bit), Relaxed);
                 if old & (1 << bit) != 0 {
                     self.count.fetch_sub(1, Relaxed);
-                    self.first.store(word, Relaxed);
+                    // Every word below this one was empty when we passed it.
+                    // Raise the bound only if nothing was freed since `hint`
+                    // was read; otherwise leave it, which is merely slower.
+                    let raised = (hint & !(u32::MAX as u64)) | word as u64;
+                    let _ = self.first.compare_exchange(hint, raised, Relaxed, Relaxed);
                     let address = (word * 64 + bit) * PAGE;
                     // So that nothing leaks from one owner to the next.
                     // SAFETY: the frame was free, so nothing refers to it, and

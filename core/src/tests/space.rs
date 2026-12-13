@@ -248,3 +248,43 @@ proptest! {
         prop_assert_eq!(world.free_count(), world.total());
     }
 }
+
+#[test]
+fn reading_a_frame_another_core_is_writing_copies_without_a_reference() {
+    let world = World::new(32);
+    let shared = Fake::frames().allocate::<Fake>().unwrap();
+    let address = Fake::virt(shared.address());
+    let mut space = Space::new().unwrap();
+    space
+        .map_shared(USER_BASE, shared.address(), Kind::Data)
+        .unwrap();
+    let stop = std::sync::atomic::AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        let writer = scope.spawn(|| {
+            let mut value = 0u8;
+            while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                value = value.wrapping_add(1);
+                for k in 0..64 {
+                    // SAFETY: inside the shared frame, which outlives the scope;
+                    // a raw volatile write, as a program on another core would do.
+                    unsafe { core::ptr::write_volatile((address + k) as *mut u8, value) };
+                }
+            }
+        });
+        let mut out = [0u8; 64];
+        for _ in 0..2000 {
+            assert!(space.read(USER_BASE, &mut out));
+        }
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        writer.join().unwrap();
+    });
+    // Once the writer is done, what is read is what is there.
+    // SAFETY: the writer has stopped; the frame is ours.
+    unsafe { core::ptr::write_volatile((address + 5) as *mut u8, 0x42) };
+    let mut out = [0u8; 8];
+    assert!(space.read(USER_BASE + 2, &mut out));
+    assert_eq!(out[3], 0x42);
+    drop(space);
+    Fake::frames().free(shared);
+    assert_eq!(world.free_count(), world.total());
+}

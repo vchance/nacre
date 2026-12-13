@@ -1,5 +1,6 @@
 use proptest::prelude::*;
 
+use crate::arch::Arch;
 use crate::cap::ObjectId;
 use crate::fake::{Fake, World};
 use crate::object::{ChargeError, Object, Objects, PER_CHUNK};
@@ -140,7 +141,16 @@ fn a_deep_chain_of_budgets_is_destroyed_without_recursion() {
         assert!(!objects.release(id));
     }
     assert!(objects.release(*chain.last().unwrap()));
-    assert_eq!(objects.left(root), 2 * depth + 10);
+    // Every chunk lived in a budget somewhere down the chain, so directory
+    // frames were paid for by it, and the root's total shrank to match.
+    let Some(Object::Budget { left, total, .. }) = objects.get(root) else {
+        panic!("not a budget");
+    };
+    assert_eq!(left, total, "the root's accounts balance");
+    assert!(
+        *total < 2 * depth + 10,
+        "some directory frames were paid for"
+    );
     assert_eq!(objects.chunks_paid_by(root), 0);
     objects.release(root);
     // Directory frames stay, for the next chunks.
@@ -317,5 +327,50 @@ proptest! {
         prop_assert!(made.iter().all(|m| objects.get(m.id).is_none()), "every object is gone");
         prop_assert_eq!(objects.chunk_count(), 0);
         prop_assert_eq!(world.free_count() + objects.frames_used(), world.total());
+    }
+}
+
+#[test]
+fn a_directory_frame_is_charged_to_the_budget_whose_chunk_needs_it() {
+    let _world = World::new(2048);
+    let mut objects = Objects::<Fake>::new();
+    // The kernel's own chunk made the first directory, at no one's expense.
+    // Every budget's first object takes a chunk of its own, so after enough of
+    // them one needs a second directory.
+    let mut paid = Vec::new();
+    for _ in 0..600 {
+        let budget = objects.create(Obj::budget(10)).unwrap();
+        objects
+            .create_charged(budget, 0, |_| Some(Obj::endpoint()))
+            .unwrap();
+        paid.push(10 - objects.left(budget));
+    }
+    assert_eq!(
+        paid.iter().filter(|&&p| p == 2).count(),
+        1,
+        "one paid for a directory"
+    );
+    assert_eq!(paid.iter().filter(|&&p| p == 1).count(), paid.len() - 1);
+}
+
+#[test]
+fn a_chunk_that_cannot_get_its_directory_charges_nothing() {
+    let _world = World::new(8);
+    let mut objects = Objects::<Fake>::new();
+    let budget = objects.create(Obj::budget(1000)).unwrap();
+    let left = objects.left(budget);
+    // Take every frame, so neither a directory nor a chunk can be made.
+    let mut held = Vec::new();
+    while let Some(frame) = Fake::frames().allocate::<Fake>() {
+        held.push(frame);
+    }
+    assert!(
+        objects
+            .create_charged(budget, 0, |_| Some(Obj::endpoint()))
+            .is_err()
+    );
+    assert_eq!(objects.left(budget), left, "a failure charges nothing");
+    for frame in held {
+        Fake::frames().free(frame);
     }
 }

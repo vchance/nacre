@@ -177,12 +177,20 @@ impl<A: Arch> AddressSpace<A> {
             };
             let offset = at % PAGE;
             let length = (PAGE - offset).min(out.len() - done);
-            // SAFETY: `frame` is one of this space's frames, identity mapped, and
-            // `offset + length` stays inside it.
-            let source = unsafe {
-                core::slice::from_raw_parts(A::virt(frame + offset) as *const u8, length)
-            };
-            out[done..done + length].copy_from_slice(source);
+            let source = A::virt(frame + offset) as *const u8;
+            // The frame may be a shared memory object that a program on another
+            // core writes while we read, so no reference to it may exist: a
+            // `&[u8]` over memory that changes underneath is undefined
+            // behaviour. Read it through a raw pointer, one volatile byte at a
+            // time, so the compiler can neither assume the bytes are stable nor
+            // fuse or repeat the reads. We may see a mix of old and new bytes,
+            // which is the program's own doing; nothing here relies on them.
+            for (k, byte) in out[done..done + length].iter_mut().enumerate() {
+                // SAFETY: `frame` is one of this space's frames, identity mapped,
+                // and `offset + k` is below `offset + length`, which stays inside
+                // it. `source` is derived from a raw address, never a reference.
+                *byte = unsafe { core::ptr::read_volatile(source.add(k)) };
+            }
             done += length;
         }
         true
