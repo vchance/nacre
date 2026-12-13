@@ -88,7 +88,11 @@ pub fn test_pan() {
 /// shared tables (Meltdown). The CPU says it cannot with CSV3; older Arm cores
 /// predate that field, so cores Arm's published list of speculative processor
 /// vulnerabilities gives as not affected by variant 3 are also accepted. Arm's
-/// Cortex-A75 is affected, so it is not here.
+/// Cortex-A75 is affected, and has no CSV3, so the kernel refuses to boot on it
+/// rather than carry a second page-table scheme (ARCHITECTURE.md, section 4).
+/// Other cores boot with the answer as information. Qualcomm's Falkor is
+/// believed affected too but is not listed here: not confirmed against Arm's
+/// or Linux's lists.
 pub fn meltdown() -> &'static str {
     let pfr0: u64;
     // SAFETY: reading an ID register.
@@ -106,6 +110,8 @@ pub fn meltdown() -> &'static str {
         "not affected (CSV3)"
     } else if implementer == 0x41 && UNAFFECTED.contains(&part) {
         "not affected (known core)"
+    } else if implementer == 0x41 && part == 0xd0a {
+        panic!("meltdown: Cortex-A75 is affected and has no CSV3; no page-table isolation");
     } else {
         "CPU does not say it is immune; no page-table isolation yet"
     }

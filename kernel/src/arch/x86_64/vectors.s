@@ -24,7 +24,9 @@ exception_\n:
 // SYSCALL: no stack switch, no frame; rcx holds the return address and r11
 // the flags. SWAPGS brings in the per-core data (kernel stack pointer, and a
 // scratch slot for the program's), and goes back before anything else runs, so
-// interrupts and exceptions always see the program's GS. Builds the frame an
+// interrupts and exceptions always see the program's GS. An NMI or machine
+// check between these instructions finds RSP and GS in between states, so they
+// run on their own IST stacks and never use GS or the interrupted RSP. Builds the frame an
 // interrupt from ring 3 would have pushed, so everything after is shared.
 .global syscall_entry
 syscall_entry:

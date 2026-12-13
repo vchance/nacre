@@ -141,11 +141,14 @@ pub fn start_cores() -> usize {
             // Exactly these cores are coming; give each a second, as in an
             // emulator on a busy host a started core can wait long for a thread.
             for _ in 0..wanted * 1000 {
-                if COUNT.load(Acquire) as usize >= wanted {
+                if COUNT.load(Acquire) as usize >= wanted
+                    && timer::tsc_checked() as usize >= wanted
+                {
                     break;
                 }
                 timer::delay_us(1_000);
             }
+            timer::report_tsc();
             1 + (COUNT.load(Acquire) as usize).min(wanted)
         }
         None => start_unlisted(page),
@@ -168,6 +171,7 @@ fn start_unlisted(page: usize) -> usize {
         seen = COUNT.load(Acquire);
         timer::delay_us(50_000);
     }
+    timer::report_tsc();
     1 + (seen as usize).min(MAX_CORES - 1)
 }
 
@@ -180,6 +184,7 @@ extern "sysv64" fn ap_entry(core: u32) -> ! {
     super::paging::enable_core_protections();
     super::fpu::enable();
     timer::start_core(core as usize);
+    timer::check_tsc();
     crate::kmain::secondary(core as usize)
 }
 
