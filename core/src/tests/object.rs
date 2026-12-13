@@ -24,7 +24,7 @@ fn charging_takes_pages_and_refusing_takes_none() {
     objects.refund(budget, 4);
     assert_eq!(objects.left(budget), 10);
     // Only budgets have anything left.
-    let endpoint = objects.create(Obj::Endpoint).unwrap();
+    let endpoint = objects.create(Obj::endpoint()).unwrap();
     assert_eq!(objects.left(endpoint), 0);
     assert!(!objects.charge(endpoint, 0));
 }
@@ -54,7 +54,7 @@ fn objects_are_not_limited_by_a_table_but_paid_for_in_chunks() {
     let ids: Vec<_> = (0..count)
         .map(|_| {
             let id = objects
-                .create_charged(budget, 0, |_| Some(Obj::Endpoint))
+                .create_charged(budget, 0, |_| Some(Obj::endpoint()))
                 .unwrap();
             objects.acquire(id);
             id
@@ -81,7 +81,7 @@ fn one_budget_making_objects_cannot_stop_another() {
     objects.acquire(other);
     let mut made = 0;
     while objects
-        .create_charged(greedy, 0, |_| Some(Obj::Endpoint))
+        .create_charged(greedy, 0, |_| Some(Obj::endpoint()))
         .is_ok()
     {
         made += 1;
@@ -91,7 +91,7 @@ fn one_budget_making_objects_cannot_stop_another() {
     assert_eq!(objects.left(greedy), 0);
     assert!(
         objects
-            .create_charged(other, 0, |_| Some(Obj::Endpoint))
+            .create_charged(other, 0, |_| Some(Obj::endpoint()))
             .is_ok()
     );
 }
@@ -100,12 +100,12 @@ fn one_budget_making_objects_cannot_stop_another() {
 fn chunks_and_their_ids_are_reused() {
     let world = World::new(64);
     let mut objects = Objects::<Fake>::new();
-    let first = objects.create(Obj::Endpoint).unwrap();
+    let first = objects.create(Obj::endpoint()).unwrap();
     objects.acquire(first);
     let used = world.free_count();
     assert!(objects.release(first));
     assert_eq!(objects.chunk_count(), 0);
-    let again = objects.create(Obj::Endpoint).unwrap();
+    let again = objects.create(Obj::endpoint()).unwrap();
     assert_eq!(again, first);
     assert_eq!(world.free_count(), used);
 }
@@ -196,7 +196,7 @@ fn no_memory_for_a_chunk_refunds_the_charge() {
     while world.free_count() > 0 {
         hog.push(objects.create(Obj::memory(0, None).unwrap()).unwrap());
     }
-    let result = objects.create_charged(budget, 3, |_| Some(Obj::Endpoint));
+    let result = objects.create_charged(budget, 3, |_| Some(Obj::endpoint()));
     assert_eq!(result, Err(ChargeError::NoMemory));
     assert_eq!(objects.left(budget), 10);
 }

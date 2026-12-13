@@ -88,7 +88,7 @@ pub fn secondary(core: usize) -> ! {
 }
 
 fn load_programs(scheduler: &mut Scheduler) {
-    let channel = scheduler.create(Object::Endpoint);
+    let channel = scheduler.create(Object::endpoint());
     let ring = scheduler.create(Object::memory(1, None).expect("out of memory"));
     let ready = scheduler.create(Object::notification());
     let space = scheduler.create(Object::notification());

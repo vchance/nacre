@@ -91,7 +91,7 @@ impl Rig {
     }
 
     pub fn endpoint(&mut self) -> ObjectId {
-        self.kept(Object::Endpoint)
+        self.kept(Object::endpoint())
     }
 
     pub fn notification(&mut self) -> ObjectId {

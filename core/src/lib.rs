@@ -9,6 +9,7 @@ pub mod arch;
 pub mod cap;
 pub mod elf;
 pub mod frames;
+pub mod ipc;
 pub mod mm;
 pub mod object;
 pub mod queue;
