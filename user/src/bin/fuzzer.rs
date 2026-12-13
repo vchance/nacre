@@ -16,8 +16,9 @@ use user::{BUDGET, Error, allocate, check, clock, println, syscall, syscall8};
 const CALLS: u32 = 50_000;
 /// The system calls it tries: everything but exit, and the two retired
 /// numbers (2 and 3), which would end it.
-// 2 and 3 are retired and 19 is past the end: they must return `INVALID`.
-const NUMBERS: [u64; 19] = [0, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19];
+// 2 and 3 are retired and 20 is past the end: they must return `INVALID`.
+const NUMBERS: [u64; 20] =
+    [0, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20];
 const USER_BASE: u64 = 0x4000_0000_0000;
 const USER_END: u64 = USER_BASE + (1 << 39);
 /// Values that tend to break arithmetic and bounds checks.

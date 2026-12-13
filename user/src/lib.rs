@@ -329,6 +329,42 @@ pub fn clock() -> u64 {
     syscall(call::CLOCK, [0; 4]).map_or(0, |[now, _]| now)
 }
 
+/// The kernel's ABI version and optional features.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Version {
+    pub major: u64,
+    pub minor: u64,
+    /// Bits of `abi::feature`.
+    pub features: u64,
+}
+
+/// The kernel's ABI version. A kernel that does not have the call is older
+/// than any this library works with, and reads as version 0.0.
+pub fn version() -> Version {
+    let [status, major, minor, features, ..] = syscall8(call::VERSION, [0; 8]);
+    match check(status) {
+        Ok(()) => Version { major, minor, features },
+        Err(_) => Version { major: 0, minor: 0, features: 0 },
+    }
+}
+
+/// Exits with a message unless the kernel's ABI is one this library speaks:
+/// the same major version, and a minor at least the one it was built for.
+/// `program!` calls this once, at start.
+pub fn check_version() {
+    let kernel = version();
+    if kernel.major != abi::VERSION_MAJOR || kernel.minor < abi::VERSION_MINOR {
+        println!(
+            "abi mismatch: kernel {}.{}, program needs {}.{}+",
+            kernel.major,
+            kernel.minor,
+            abi::VERSION_MAJOR,
+            abi::VERSION_MINOR
+        );
+        exit()
+    }
+}
+
 /// Maps a memory object at `address`, writable if the capability allows it.
 pub fn map(memory: u64, address: usize) -> Result<(), Error> {
     syscall(call::MAP, [memory, address as u64, 0, 0]).map(drop)
@@ -454,6 +490,7 @@ macro_rules! program {
     ($main:path) => {
         #[unsafe(no_mangle)]
         extern "C" fn _start(argument: usize) -> ! {
+            $crate::check_version();
             $main(argument);
             $crate::exit()
         }

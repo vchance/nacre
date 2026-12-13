@@ -904,6 +904,24 @@ fn clock_tells_the_time_and_it_only_moves_when_it_does() {
 }
 
 #[test]
+fn version_tells_the_abi_version_and_features() {
+    let (mut rig, p, _) = one(&[]);
+    assert_eq!(
+        rig.call(p, call::VERSION, [u64::MAX; 4]),
+        Outcome::Reply([status::OK, abi::VERSION_MAJOR, abi::VERSION_MINOR])
+    );
+    assert_eq!(
+        rig.answer(p),
+        [status::OK, 1, 0, abi::feature::NONE, 0, 0, 0, 0]
+    );
+    // The next number after it does not exist.
+    assert_eq!(
+        rig.call(p, call::VERSION + 1, [0; 4]),
+        Outcome::Reply([status::INVALID, 0, 0])
+    );
+}
+
+#[test]
 fn a_wait_with_a_deadline_that_has_come_does_not_block_but_still_collects() {
     let (mut rig, p, q) = timed();
     let now = rig.world.now();
@@ -1655,7 +1673,7 @@ fn fuzz(steps: &[(u8, u8, u8, u8, u8)]) {
         let number = match number % 24 {
             // The retired one-word SEND and RECEIVE.
             2 | 3 => call::SIGNAL,
-            n @ 0..=18 => n as u64,
+            n @ 0..=19 => n as u64,
             n => n as u64 + 100,
         };
         let slot = |x: u8| match x % 12 {
