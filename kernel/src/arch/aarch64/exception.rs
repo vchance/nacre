@@ -5,16 +5,23 @@ use core::fmt;
 
 use crate::fault::{self, Access, Action, Fault};
 
+use super::user;
+
 global_asm!(include_str!("vectors.s"));
 
 /// Saved state, in the layout `vectors.s` writes.
 #[repr(C)]
-struct Frame {
-    x: [u64; 31],
-    elr: u64,
-    spsr: u64,
-    esr: u64,
-    far: u64,
+#[derive(Clone, Copy)]
+pub struct Frame {
+    pub x: [u64; 31],
+    pub elr: u64,
+    pub spsr: u64,
+    pub esr: u64,
+    pub far: u64,
+}
+
+impl Frame {
+    pub const ZERO: Frame = Frame { x: [0; 31], elr: 0, spsr: 0, esr: 0, far: 0 };
 }
 
 impl fmt::Display for Frame {
@@ -43,7 +50,7 @@ pub fn init() {
     }
 }
 
-fn decode(frame: &Frame) -> Fault {
+pub fn decode(frame: &Frame) -> Fault {
     let class = (frame.esr >> 26) & 0x3f;
     let address = frame.far as usize;
     match class {
@@ -61,6 +68,10 @@ fn decode(frame: &Frame) -> Fault {
 
 #[unsafe(no_mangle)]
 extern "C" fn arch_exception(frame: &mut Frame, vector: u64) {
+    // A synchronous exception from a 64-bit program.
+    if vector == 8 {
+        user::trapped(frame);
+    }
     // Only synchronous exceptions (every fourth entry) have a meaningful ESR.
     let fault = if vector % 4 == 0 {
         decode(frame)

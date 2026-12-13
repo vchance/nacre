@@ -4,8 +4,12 @@
 
 mod arch;
 mod fault;
+mod frames;
 mod kmain;
 mod mm;
+mod process;
+mod space;
+mod trap;
 
 #[panic_handler]
 fn panic(info: &core::panic::PanicInfo) -> ! {

@@ -21,6 +21,12 @@ exception_\n:
     .set i, i + 1
 .endr
 
+.global system_call_stub
+system_call_stub:
+    push 0
+    push 128
+    jmp save_and_handle
+
 save_and_handle:
     push rax
     push rbx

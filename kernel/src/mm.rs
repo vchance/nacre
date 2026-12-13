@@ -98,6 +98,6 @@ impl<'a> Mapper<'a> {
     }
 }
 
-fn index(address: usize, depth: usize) -> usize {
+pub fn index(address: usize, depth: usize) -> usize {
     (address >> (39 - 9 * depth)) % ENTRIES
 }

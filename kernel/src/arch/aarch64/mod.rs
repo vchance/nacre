@@ -1,7 +1,9 @@
 //! AArch64 on the QEMU `virt` machine.
 
 mod exception;
+mod fdt;
 pub mod paging;
+mod user;
 
 use core::arch::{asm, global_asm};
 use core::fmt;
@@ -38,10 +40,13 @@ pub fn test_faults() {
     // SAFETY: the handler resumes after `brk`.
     unsafe { asm!("brk #0") };
     let _ = writeln!(Console, "resumed after breakpoint");
-    // SAFETY: nothing is at this address on a 128 MiB `virt` machine, so the
-    // load faults and never completes.
-    unsafe { asm!("ldr {v}, [{a}]", v = out(reg) _, a = in(reg) 0x5000_0000_u64) };
+    // SAFETY: this address is past the RAM of any machine the run script
+    // starts, so the load faults and never completes.
+    unsafe { asm!("ldr {v}, [{a}]", v = out(reg) _, a = in(reg) 0x4_0000_0000_u64) };
 }
+
+pub use paging::free_memory;
+pub use user::{Context, hello_program, intruder_program, run, sync_code};
 
 pub fn protect_memory() {
     paging::init();

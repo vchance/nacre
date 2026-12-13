@@ -3,6 +3,7 @@
 
 use core::arch::asm;
 use core::ffi::c_void;
+use core::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
 use super::{exception, screen, serial};
 
@@ -98,6 +99,31 @@ struct Stack {
 
 static mut STACK: Stack = Stack { guard: [0; 4096], memory: [0; STACK_SIZE] };
 static mut MEMORY_MAP: [u64; 4096] = [0; 4096];
+/// Bytes used in `MEMORY_MAP`, and bytes per entry.
+static MAP_SIZE: AtomicUsize = AtomicUsize::new(0);
+static ENTRY_SIZE: AtomicUsize = AtomicUsize::new(0);
+
+/// Passes each range of unused RAM below 4 GiB to `add`, from the final memory
+/// map: conventional memory and what boot services no longer need.
+pub fn free_memory(add: fn(usize, usize)) {
+    const BOOT_SERVICES_CODE: u32 = 3;
+    const BOOT_SERVICES_DATA: u32 = 4;
+    const CONVENTIONAL: u32 = 7;
+
+    let entry_words = ENTRY_SIZE.load(Relaxed) / 8;
+    let words = MAP_SIZE.load(Relaxed) / 8;
+    // SAFETY: written only before boot services were left.
+    let map = unsafe { &*(&raw const MEMORY_MAP) };
+    for entry in map[..words].chunks_exact(entry_words) {
+        // Type, physical start, virtual start, page count, attributes.
+        let kind = entry[0] as u32;
+        if matches!(kind, BOOT_SERVICES_CODE | BOOT_SERVICES_DATA | CONVENTIONAL) {
+            let start = entry[1] as usize;
+            let end = start + entry[3] as usize * 4096;
+            add(start, end.min(1 << 32));
+        }
+    }
+}
 
 pub fn guard_page() -> usize {
     // SAFETY: only the address is taken.
@@ -145,6 +171,8 @@ unsafe fn exit_boot_services(image: *mut c_void, services: *mut BootServices) {
                 &mut version,
             );
             if status == 0 && ((*services).exit_boot_services)(image, key) == 0 {
+                MAP_SIZE.store(size, Relaxed);
+                ENTRY_SIZE.store(entry_size, Relaxed);
                 return;
             }
         }

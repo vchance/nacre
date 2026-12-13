@@ -5,17 +5,34 @@ use core::fmt;
 
 use crate::fault::{self, Access, Action, Fault};
 
+use super::user;
+
 global_asm!(include_str!("vectors.s"));
 
 const CODE_SELECTOR: u16 = 0x08;
+// The low two bits are the ring they are used from.
+pub const USER_CODE_SELECTOR: u16 = 0x18 | 3;
+pub const USER_DATA_SELECTOR: u16 = 0x20 | 3;
 
-/// Null, 64-bit code, data, and two slots for the task state segment.
-static mut GDT: [u64; 5] = [0, 0x00af_9a00_0000_ffff, 0x00cf_9200_0000_ffff, 0, 0];
+/// The interrupt a program raises to call the kernel.
+pub const SYSTEM_CALL: u64 = 0x80;
 
-const TASK_SELECTOR: u16 = 0x18;
+/// Null, kernel code and data, user code and data, and two slots for the task
+/// state segment.
+static mut GDT: [u64; 7] = [
+    0,
+    0x00af_9a00_0000_ffff,
+    0x00cf_9200_0000_ffff,
+    0x00af_fa00_0000_ffff,
+    0x00cf_f200_0000_ffff,
+    0,
+    0,
+];
 
-/// Only used to name a separate stack, so that a stack overflow can still be
-/// reported.
+const TASK_SELECTOR: u16 = 0x28;
+
+/// Names the stack for traps from programs, and a separate one so that a kernel
+/// stack overflow can still be reported.
 #[repr(C, packed)]
 struct TaskState {
     reserved0: u32,
@@ -62,8 +79,8 @@ const EMPTY: Gate = Gate {
     reserved: 0,
 };
 
-/// Only the CPU exceptions; interrupts are never enabled.
-static mut IDT: [Gate; 32] = [EMPTY; 32];
+/// The CPU exceptions and the system call; interrupts are never enabled.
+static mut IDT: [Gate; 129] = [EMPTY; 129];
 
 #[repr(C, packed)]
 struct TablePointer {
@@ -73,20 +90,37 @@ struct TablePointer {
 
 unsafe extern "C" {
     static exception_stubs: [u64; 32];
+    fn system_call_stub();
 }
 
 /// Saved state, in the layout `vectors.s` and the CPU push it.
 #[repr(C)]
-struct Frame {
+#[derive(Clone, Copy)]
+pub struct Frame {
     /// r15 up to rax.
-    registers: [u64; 15],
-    vector: u64,
-    error: u64,
-    rip: u64,
-    cs: u64,
-    rflags: u64,
-    rsp: u64,
-    ss: u64,
+    pub registers: [u64; 15],
+    pub vector: u64,
+    pub error: u64,
+    pub rip: u64,
+    pub cs: u64,
+    pub rflags: u64,
+    pub rsp: u64,
+    pub ss: u64,
+}
+
+impl Frame {
+    pub const RDI: usize = 9;
+    pub const RAX: usize = 14;
+    pub const ZERO: Frame = Frame {
+        registers: [0; 15],
+        vector: 0,
+        error: 0,
+        rip: 0,
+        cs: 0,
+        rflags: 0,
+        rsp: 0,
+        ss: 0,
+    };
 }
 
 impl fmt::Display for Frame {
@@ -111,16 +145,17 @@ pub fn init() {
     // selectors describe the same flat memory the firmware used.
     unsafe {
         TASK.interrupt_stacks[0] = (&raw mut FAULT_STACK).add(1) as u64;
+        TASK.privilege_stacks[0] = (&raw mut FAULT_STACK).add(1) as u64;
         let base = (&raw const TASK) as u64;
         // Present, available 64-bit task state segment.
-        GDT[3] = (size_of::<TaskState>() as u64 - 1)
+        GDT[5] = (size_of::<TaskState>() as u64 - 1)
             | ((base & 0x00ff_ffff) << 16)
             | (0x89 << 40)
             | ((base & 0xff00_0000) << 32);
-        GDT[4] = base >> 32;
+        GDT[6] = base >> 32;
 
         let gdt = TablePointer {
-            limit: size_of::<[u64; 5]>() as u16 - 1,
+            limit: size_of::<[u64; 7]>() as u16 - 1,
             base: (&raw const GDT) as u64,
         };
         asm!(
@@ -157,15 +192,26 @@ pub fn init() {
                 reserved: 0,
             };
         }
+        // As the others, but a program is allowed to raise it (ring 3).
+        let handler = system_call_stub as *const () as u64;
+        idt[SYSTEM_CALL as usize] = Gate {
+            offset_low: handler as u16,
+            selector: CODE_SELECTOR,
+            stack_table: 0,
+            kind: 0xee,
+            offset_middle: (handler >> 16) as u16,
+            offset_high: (handler >> 32) as u32,
+            reserved: 0,
+        };
         let pointer = TablePointer {
-            limit: size_of::<[Gate; 32]>() as u16 - 1,
+            limit: size_of::<[Gate; 129]>() as u16 - 1,
             base: (&raw const IDT) as u64,
         };
         asm!("lidt [{}]", in(reg) &pointer, options(readonly, nostack));
     }
 }
 
-fn decode(frame: &Frame) -> Fault {
+pub fn decode(frame: &Frame) -> Fault {
     match frame.vector {
         3 => Fault::Breakpoint,
         6 => Fault::IllegalInstruction,
@@ -188,6 +234,9 @@ fn decode(frame: &Frame) -> Fault {
 
 #[unsafe(no_mangle)]
 extern "sysv64" fn arch_exception(frame: &mut Frame) {
+    if frame.cs & 3 == 3 {
+        user::trapped(frame);
+    }
     match fault::handle(decode(frame), frame) {
         // `int3` already leaves RIP on the next instruction.
         Action::Resume => {}

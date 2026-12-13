@@ -7,6 +7,7 @@ mod font;
 pub mod paging;
 mod screen;
 mod serial;
+mod user;
 
 use core::arch::asm;
 use core::fmt;
@@ -38,6 +39,9 @@ pub fn test_faults() {
     // never completes.
     unsafe { asm!("mov {v}, [{a}]", v = out(reg) _, a = in(reg) 0x7000_0000_0000_u64) };
 }
+
+pub use efi::free_memory;
+pub use user::{Context, hello_program, intruder_program, run, sync_code};
 
 pub fn protect_memory() {
     paging::init();

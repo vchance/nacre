@@ -8,6 +8,7 @@ use super::{efi, screen};
 
 const PRESENT: u64 = 1;
 const WRITABLE: u64 = 1 << 1;
+const USER: u64 = 1 << 2;
 const WRITE_THROUGH: u64 = 1 << 3;
 const CACHE_DISABLE: u64 = 1 << 4;
 const HUGE: u64 = 1 << 7;
@@ -36,6 +37,28 @@ pub fn leaf_entry(address: usize, kind: Kind, block: bool) -> u64 {
         Kind::Device => WRITABLE | NO_EXECUTE | WRITE_THROUGH | CACHE_DISABLE,
     };
     address as u64 | PRESENT | form | permissions
+}
+
+pub fn user_table_entry(address: usize) -> u64 {
+    table_entry(address) | USER
+}
+
+pub fn user_leaf_entry(address: usize, kind: Kind) -> u64 {
+    assert!(!matches!(kind, Kind::Device), "programs get no devices");
+    leaf_entry(address, kind, false) | USER
+}
+
+pub fn active_root() -> usize {
+    let root: u64;
+    // SAFETY: reading a register.
+    unsafe { asm!("mov {}, cr3", out(reg) root, options(nomem, nostack)) };
+    table_address(root)
+}
+
+/// `root` must map the kernel as the kernel's own tables do.
+pub fn switch(root: usize) {
+    // SAFETY: the kernel's mappings are the same in every address space.
+    unsafe { asm!("mov cr3, {}", in(reg) root, options(nostack)) };
 }
 
 static mut TABLES: [Table; 32] = [Table::EMPTY; 32];

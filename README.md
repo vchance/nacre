@@ -11,6 +11,7 @@ Quit QEMU with Ctrl-A then X.
 
 To see the fault handler work, add `--features fault-test` to either command.
 `--features stack-test` overflows the stack into its guard page.
+`--features memory-test` allocates all free memory. `MEM=1G` changes the RAM.
 
 ## Boot a PC from USB
 
@@ -26,4 +27,7 @@ The x86-64 build leaves the firmware's boot services and draws its own text. Hol
     kernel/src/kmain.rs    portable code (no `unsafe`, no assembly)
     kernel/src/fault.rs    portable fault handling
     kernel/src/mm.rs       portable page table building
+    kernel/src/frames.rs   portable free memory allocator
+    kernel/src/space.rs    a program's address space
+    kernel/src/process.rs  runs a program and serves its system calls
     kernel/src/arch/       everything CPU- or boot-specific

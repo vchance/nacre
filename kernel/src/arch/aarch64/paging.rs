@@ -2,7 +2,10 @@
 
 use core::arch::asm;
 
+use crate::frames;
 use crate::mm::{Kind, Mapper, PAGE, Region, Table};
+
+use super::fdt;
 
 const VALID: u64 = 1;
 /// Set for a table or a page, clear for a block.
@@ -11,6 +14,7 @@ const TABLE_OR_PAGE: u64 = 1 << 1;
 const ATTR_DEVICE: u64 = 1 << 2;
 const READ_ONLY: u64 = 1 << 7;
 const INNER_SHAREABLE: u64 = 0b11 << 8;
+const USER: u64 = 1 << 6;
 const ACCESSED: u64 = 1 << 10;
 const PRIVILEGED_NO_EXECUTE: u64 = 1 << 53;
 const USER_NO_EXECUTE: u64 = 1 << 54;
@@ -39,8 +43,53 @@ pub fn leaf_entry(address: usize, kind: Kind, block: bool) -> u64 {
     address as u64 | VALID | form | ACCESSED | INNER_SHAREABLE | permissions
 }
 
-/// RAM of the 128 MiB `virt` machine the run script starts.
-const RAM: core::ops::Range<usize> = 0x4000_0000..0x4800_0000;
+pub fn user_table_entry(address: usize) -> u64 {
+    table_entry(address)
+}
+
+/// A page the program can reach and the kernel can never execute.
+pub fn user_leaf_entry(address: usize, kind: Kind) -> u64 {
+    let permissions = match kind {
+        Kind::Code => USER | READ_ONLY,
+        Kind::ReadOnly => USER | READ_ONLY | USER_NO_EXECUTE,
+        Kind::Data => USER | USER_NO_EXECUTE,
+        Kind::Device => panic!("programs get no devices"),
+    };
+    address as u64
+        | VALID
+        | TABLE_OR_PAGE
+        | ACCESSED
+        | INNER_SHAREABLE
+        | PRIVILEGED_NO_EXECUTE
+        | permissions
+}
+
+pub fn active_root() -> usize {
+    let root: u64;
+    // SAFETY: reading a register.
+    unsafe { asm!("mrs {}, ttbr0_el1", out(reg) root, options(nomem, nostack)) };
+    table_address(root)
+}
+
+/// `root` must map the kernel as the kernel's own tables do.
+pub fn switch(root: usize) {
+    // SAFETY: the kernel's mappings are the same in every address space.
+    unsafe {
+        asm!(
+            "dsb ish",
+            "msr ttbr0_el1, {}",
+            "isb",
+            "tlbi vmalle1",
+            "dsb nsh",
+            "isb",
+            in(reg) root,
+            options(nostack),
+        );
+    }
+}
+
+/// Where `virt` puts RAM, and, for an ELF kernel, its device tree.
+const RAM_START: usize = 0x4000_0000;
 const UART: usize = 0x0900_0000;
 
 static mut TABLES: [Table; 16] = [Table::EMPTY; 16];
@@ -51,6 +100,22 @@ unsafe extern "C" {
     static __data_start: u8;
     static __stack_guard: u8;
     static __stack_bottom: u8;
+    static __stack_top: u8;
+}
+
+fn ram_end() -> usize {
+    // SAFETY: the run script gives the machine far more than 2 MiB at
+    // `RAM_START`, all of it below the kernel image, and nothing writes there.
+    let tree = unsafe { core::slice::from_raw_parts(RAM_START as *const u8, 0x20_0000) };
+    let (start, size) = fdt::memory(tree).expect("no memory size in the device tree");
+    assert_eq!(start, RAM_START);
+    (start + size).min(frames::LIMIT)
+}
+
+/// Passes each range of unused RAM to `add`. Everything below the top of the
+/// kernel's stack holds the device tree or the kernel itself.
+pub fn free_memory(add: fn(usize, usize)) {
+    add((&raw const __stack_top) as usize, ram_end());
 }
 
 /// Call once, on one core, with the MMU off.
@@ -66,12 +131,12 @@ pub fn init() {
     let mut mapper = Mapper::new(unsafe { &mut *(&raw mut TABLES) });
     for (start, end, kind) in [
         (UART, UART + PAGE, Kind::Device),
-        (RAM.start, text, Kind::Data),
+        (RAM_START, text, Kind::Data),
         (text, rodata, Kind::Code),
         (rodata, data, Kind::ReadOnly),
         (data, guard, Kind::Data),
         // The guard page between them stays unmapped.
-        (stack, RAM.end, Kind::Data),
+        (stack, ram_end(), Kind::Data),
     ] {
         mapper.map(Region { start, end, kind });
     }

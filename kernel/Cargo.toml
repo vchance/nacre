@@ -8,6 +8,8 @@ edition = "2024"
 fault-test = []
 # Overflow the stack at boot to exercise the guard page.
 stack-test = []
+# Allocate all free memory at boot.
+memory-test = []
 
 [[bin]]
 name = "kernel"
