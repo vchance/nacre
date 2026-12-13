@@ -1,0 +1,26 @@
+//! The kernel's portable logic: capabilities, objects, frames, page tables,
+//! address spaces, the ELF loader, and the data structures the scheduler is
+//! built on. It has no hardware in it, so it builds for the host and its tests
+//! run there. What differs between machines comes in through the `Arch` trait.
+#![cfg_attr(not(any(test, feature = "fake")), no_std)]
+#![deny(unsafe_op_in_unsafe_fn)]
+
+pub mod arch;
+pub mod cap;
+pub mod elf;
+pub mod frames;
+pub mod mm;
+pub mod object;
+pub mod queue;
+pub mod shootdown;
+pub mod space;
+pub mod sync;
+
+#[cfg(all(any(test, feature = "fake"), not(loom)))]
+pub mod fake;
+
+#[cfg(all(test, not(loom)))]
+mod tests;
+
+#[cfg(all(test, loom))]
+mod loom_tests;

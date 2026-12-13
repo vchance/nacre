@@ -18,17 +18,20 @@
 #![forbid(unsafe_code)]
 
 use core::fmt::{self, Write};
-use core::sync::atomic::Ordering::{Acquire, Relaxed, Release, SeqCst};
-use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize};
+use core::sync::atomic::AtomicU64;
+use core::sync::atomic::Ordering::Relaxed;
+
+use nacre_core::cap::{self, Capability, ObjectId, Rights, rights};
+use nacre_core::elf;
+use nacre_core::object::ChargeError;
+use nacre_core::queue::RunQueues;
+use nacre_core::shootdown::Shootdown;
+use nacre_core::sync::SpinLock;
 
 use crate::arch::{self, Context, Trap};
-use crate::cap::{self, Capability, ObjectId, Rights, rights};
-use crate::elf;
-use crate::frames::PageList;
+use crate::machine::{Object, Objects, PageList};
 use crate::mm::{Kind, PAGE};
-use crate::object::{Object, Objects};
 use crate::space::{AddressSpace, USER_BASE, USER_END};
-use crate::sync::SpinLock;
 
 const MAX_PROCESSES: usize = 8;
 const MAX_MAPPINGS: usize = 16;
@@ -186,62 +189,14 @@ struct Run {
     context: Context,
 }
 
-struct Queue {
-    entries: [Option<Run>; MAX_PROCESSES],
-    head: usize,
-    length: usize,
-}
-
-impl Queue {
-    const fn new() -> Self {
-        Queue {
-            entries: [const { None }; MAX_PROCESSES],
-            head: 0,
-            length: 0,
-        }
-    }
-
-    fn push(&mut self, run: Run) {
-        // Each process is in at most one queue, so there is always room.
-        assert!(self.length < MAX_PROCESSES, "queue full");
-        self.entries[(self.head + self.length) % MAX_PROCESSES] = Some(run);
-        self.length += 1;
-    }
-
-    fn pop(&mut self) -> Option<Run> {
-        if self.length == 0 {
-            return None;
-        }
-        let run = self.entries[self.head].take();
-        self.head = (self.head + 1) % MAX_PROCESSES;
-        self.length -= 1;
-        run
-    }
-}
-
-static QUEUES: [SpinLock<Queue>; arch::MAX_CORES] =
-    [const { SpinLock::new(Queue::new()) }; arch::MAX_CORES];
-/// Cores holding a process taken from a queue: running it, or handling its
-/// system call. Only they can make others runnable.
-static BUSY: AtomicUsize = AtomicUsize::new(0);
-/// Per core: how many times it has left a program, counted once it has
-/// switched back to the kernel's tables.
-static EXITS: [AtomicU64; arch::MAX_CORES] = [const { AtomicU64::new(0) }; arch::MAX_CORES];
-/// Cores in a program right now. Cleared only after the core has switched back
-/// to the kernel's tables, so it then holds no stale entries for that program.
-static IN_USER: [AtomicBool; arch::MAX_CORES] = [const { AtomicBool::new(false) }; arch::MAX_CORES];
-const NOWHERE: usize = usize::MAX;
-/// Per process: the core running it, or `NOWHERE`; set before it runs, so a
-/// core unmapping its pages knows whom to interrupt.
-static RUNNING_ON: [AtomicUsize; MAX_PROCESSES] =
-    [const { AtomicUsize::new(NOWHERE) }; MAX_PROCESSES];
+/// Per core queues of runnable processes, and how many cores hold one.
+static QUEUES: RunQueues<Run, { arch::MAX_CORES }, MAX_PROCESSES> = RunQueues::new();
+/// Which core runs each process, and who must flush: see `Shootdown`.
+static SHOOTDOWN: Shootdown<{ arch::MAX_CORES }, MAX_PROCESSES> = Shootdown::new();
 /// Per process: every core it has run on, one bit each, and how often the
 /// timer took the CPU from it.
 static CORES: [AtomicU64; MAX_PROCESSES] = [const { AtomicU64::new(0) }; MAX_PROCESSES];
 static PREEMPTIONS: [AtomicU64; MAX_PROCESSES] = [const { AtomicU64::new(0) }; MAX_PROCESSES];
-/// Per process: cores that must forget their cached translations for it
-/// before running it again, because pages were unmapped from it.
-static FLUSH: [AtomicU64; MAX_PROCESSES] = [const { AtomicU64::new(0) }; MAX_PROCESSES];
 
 /// Prints a set of cores as "0, 2".
 struct Cores(u64);
@@ -255,19 +210,6 @@ impl fmt::Display for Cores {
         }
         Ok(())
     }
-}
-
-/// A process from this core's queue, or else one stolen from another's.
-/// Counts the core as busy before the queue lock is let go.
-fn next_run(core: usize) -> Option<Run> {
-    (0..arch::MAX_CORES)
-        .map(|k| (core + k) % arch::MAX_CORES)
-        .find_map(|q| {
-            let mut queue = QUEUES[q].lock();
-            let run = queue.pop()?;
-            BUSY.fetch_add(1, SeqCst);
-            Some(run)
-        })
 }
 
 /// What a core does after handling a process's system call or fault.
@@ -290,7 +232,7 @@ pub fn run_core(scheduler: &SpinLock<Scheduler>, core: usize) {
     let mut loaded: Option<usize> = None;
     let mut current: Option<Run> = None;
     loop {
-        let run = match current.take().or_else(|| next_run(core)) {
+        let run = match current.take().or_else(|| QUEUES.next(core)) {
             Some(run) => run,
             None => {
                 if finished(scheduler) {
@@ -307,29 +249,28 @@ pub fn run_core(scheduler: &SpinLock<Scheduler>, core: usize) {
             root,
             mut context,
         } = run;
-        // In this order, with `shootdown`: see there.
-        IN_USER[core].store(true, SeqCst);
-        RUNNING_ON[index].store(core, SeqCst);
+        let stale = SHOOTDOWN.enter(core, index);
         CORES[index].fetch_or(1 << core, Relaxed);
-        let stale = FLUSH[index].fetch_and(!(1 << core), SeqCst) & (1 << core) != 0;
         if loaded != Some(index) || stale {
             arch::paging::activate(root, tag(index), stale);
             loaded = Some(index);
         }
         let trap = arch::run(&mut context);
-        EXITS[core].fetch_add(1, Release);
-        IN_USER[core].store(false, Release);
+        SHOOTDOWN.leave(core);
         if let Trap::Interrupt = trap {
             PREEMPTIONS[index].fetch_add(1, Relaxed);
-            RUNNING_ON[index].store(NOWHERE, SeqCst);
+            SHOOTDOWN.stopped(index);
             arch::paging::deactivate();
             loaded = None;
-            QUEUES[core].lock().push(Run {
-                index,
-                root,
-                context,
-            });
-            BUSY.fetch_sub(1, SeqCst);
+            QUEUES.push(
+                core,
+                Run {
+                    index,
+                    root,
+                    context,
+                },
+            );
+            QUEUES.done();
             continue;
         }
         let mut locked = scheduler.lock();
@@ -344,11 +285,11 @@ pub fn run_core(scheduler: &SpinLock<Scheduler>, core: usize) {
             After::Stop => {
                 // Under the lock: once it is let go, another core may run it,
                 // or end it and free its tables.
-                RUNNING_ON[index].store(NOWHERE, SeqCst);
+                SHOOTDOWN.stopped(index);
                 arch::paging::deactivate();
                 loaded = None;
                 drop(locked);
-                BUSY.fetch_sub(1, SeqCst);
+                QUEUES.done();
             }
         }
     }
@@ -362,17 +303,15 @@ fn tag(index: usize) -> usize {
 /// True once no process is left. If none can run, none runs and none is
 /// queued, whatever still waits never continues, and is ended.
 fn finished(scheduler: &SpinLock<Scheduler>) -> bool {
-    if BUSY.load(SeqCst) != 0 {
+    if QUEUES.busy() != 0 {
         return false;
     }
     let mut locked = scheduler.lock();
     // Every queue locked, after the scheduler, as everywhere: nothing can be
     // queued or taken meanwhile.
-    let queues: [_; arch::MAX_CORES] = core::array::from_fn(|q| QUEUES[q].lock());
-    if BUSY.load(SeqCst) != 0 || queues.iter().any(|q| q.length > 0) {
+    if !QUEUES.quiescent() {
         return false;
     }
-    drop(queues);
     // Ending one may wake another; it must not be queued, as it is ended next.
     locked.ending_all = true;
     for i in 0..MAX_PROCESSES {
@@ -495,17 +434,19 @@ impl Scheduler {
             mappings: [None; MAX_MAPPINGS],
             state: State::Ready,
         });
-        RUNNING_ON[index].store(NOWHERE, SeqCst);
+        // Cores may still cache translations of the last process with its tag.
+        SHOOTDOWN.reset(index);
         CORES[index].store(0, Relaxed);
         PREEMPTIONS[index].store(0, Relaxed);
-        // Cores may still cache translations of the last process with its tag.
-        FLUSH[index].store(u64::MAX, Relaxed);
         let context = Context::new(entry, STACK_TOP, argument);
-        QUEUES[core].lock().push(Run {
-            index,
-            root,
-            context,
-        });
+        QUEUES.push(
+            core,
+            Run {
+                index,
+                root,
+                context,
+            },
+        );
         Ok(())
     }
 
@@ -529,35 +470,10 @@ impl Scheduler {
         }
     }
 
-    /// Makes sure no core can still reach pages just unmapped from process `p`.
-    /// Its core leaves the program at once and holds no stale entries after.
-    ///
-    /// A core about to run `p` marks itself in a program, records where `p`
-    /// runs, then reads and clears its bit in `FLUSH[p]`, all sequentially
-    /// consistent, as this sets `FLUSH[p]` and then reads where `p` runs. So
-    /// either this sees that core, and waits until it has left the program
-    /// (it flushes before entering again), or that core sees the bit and
-    /// flushes before entering. Cores not running `p` have its tables
-    /// inactive, and flush when they next run it.
+    /// Makes sure no core can still reach pages just unmapped from process
+    /// `p`; see `Shootdown`.
     fn shootdown(&self, p: usize) {
-        // Wherever it runs next, it forgets the old translations first.
-        FLUSH[p].store(u64::MAX, SeqCst);
-        let core = RUNNING_ON[p].load(SeqCst);
-        if core == NOWHERE
-            || self
-                .current
-                .is_some_and(|i| RUNNING_ON[i].load(SeqCst) == core)
-        {
-            // Not running, or it is this core, which is in the kernel.
-            return;
-        }
-        // It may leave and enter a program again before this looks, so wait
-        // for either it being out or it having left once since.
-        let exits = EXITS[core].load(Acquire);
-        arch::interrupt_core(core);
-        while IN_USER[core].load(Acquire) && EXITS[core].load(Acquire) == exits {
-            core::hint::spin_loop();
-        }
+        SHOOTDOWN.shootdown(p, self.current, arch::interrupt_core);
     }
 
     fn process(&mut self, i: usize) -> &mut Process {
@@ -595,7 +511,7 @@ impl Scheduler {
             root: process.space.root(),
             context,
         };
-        QUEUES[process.last_core].lock().push(run);
+        QUEUES.push(process.last_core, run);
     }
 
     fn end(&mut self, i: usize, why: fmt::Arguments) {
@@ -770,11 +686,9 @@ impl Scheduler {
         if self.process(to).capabilities.is_full() {
             return Err(status::FULL);
         }
-        let capability = self.new_capability(
-            source.object,
-            source.rights & transfer.rights,
-            Some(source.id),
-        );
+        self.objects.acquire(source.object);
+        self.last_id += 1;
+        let capability = source.derive(self.last_id, transfer.rights);
         self.process(to)
             .capabilities
             .insert(capability)
@@ -931,19 +845,12 @@ impl Scheduler {
         if self.process(i).capabilities.is_full() {
             return Err(status::FULL);
         }
-        if !self.objects.charge(budget, cost) {
-            return Err(status::NO_MEMORY);
-        }
-        let Some(object) = make(budget) else {
-            self.objects.refund(budget, cost);
-            return Err(status::NO_MEMORY);
-        };
-        let Some(id) = self.objects.create(object) else {
-            self.objects.refund(budget, cost);
-            return Err(status::FULL);
-        };
-        self.objects.acquire(budget);
-        Ok(id)
+        self.objects
+            .create_charged(budget, cost, make)
+            .map_err(|error| match error {
+                ChargeError::NoMemory => status::NO_MEMORY,
+                ChargeError::Full => status::FULL,
+            })
     }
 
     /// Deletes every capability derived, directly or not, from the one in
@@ -971,21 +878,16 @@ impl Scheduler {
         })
     }
 
-    /// Deleting a capability moves its children to its parent, so every parent
-    /// still exists and ancestry is a walk upwards.
+    /// The first capability, in any process, that descends from the one with id
+    /// `root`.
     fn find_descendant(&self, root: u64) -> Option<(usize, usize)> {
         self.capabilities().find_map(|(p, s, capability)| {
-            let mut parent = capability.parent;
-            while let Some(id) = parent {
-                if id == root {
-                    return Some((p, s));
-                }
-                parent = self
-                    .capabilities()
-                    .find(|(_, _, c)| c.id == id)
-                    .and_then(|(_, _, c)| c.parent);
-            }
-            None
+            cap::descends_from(
+                || self.capabilities().map(|(_, _, c)| c),
+                capability.parent,
+                root,
+            )
+            .then_some((p, s))
         })
     }
 

@@ -27,13 +27,45 @@ pub mod rights {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ObjectId(pub usize);
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Capability {
     pub object: ObjectId,
     pub rights: Rights,
     pub id: u64,
     /// The capability this one was derived from, if it still exists.
     pub parent: Option<u64>,
+}
+
+impl Capability {
+    /// A capability for the same object, with only those of its rights that are
+    /// in `keep`, and with this one as its parent: revoking this revokes it.
+    pub fn derive(&self, id: u64, keep: Rights) -> Capability {
+        Capability {
+            object: self.object,
+            rights: self.rights & keep,
+            id,
+            parent: Some(self.id),
+        }
+    }
+}
+
+/// Whether a capability whose parent is `parent` descends, directly or not,
+/// from the one with id `root`. `all` lists every capability there is.
+///
+/// Deleting a capability moves its children to its parent, so every parent
+/// still exists and ancestry is a walk upwards.
+pub fn descends_from<I: Iterator<Item = Capability>>(
+    all: impl Fn() -> I,
+    mut parent: Option<u64>,
+    root: u64,
+) -> bool {
+    while let Some(id) = parent {
+        if id == root {
+            return true;
+        }
+        parent = all().find(|c| c.id == id).and_then(|c| c.parent);
+    }
+    false
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

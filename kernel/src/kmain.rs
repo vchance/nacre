@@ -6,12 +6,13 @@ use core::sync::atomic::Ordering::{Acquire, Release};
 use core::sync::atomic::{AtomicBool, AtomicUsize};
 
 use crate::arch;
-use crate::cap::{ObjectId, Rights, rights};
+use nacre_core::cap::{ObjectId, Rights, rights};
+use nacre_core::sync::SpinLock;
+
 use crate::frames;
+use crate::machine::Object;
 use crate::mm::PAGE;
-use crate::object::Object;
 use crate::process::{self, Scheduler};
-use crate::sync::SpinLock;
 
 /// Programs from the `user` crate, built by `build.rs` for this architecture.
 mod programs {

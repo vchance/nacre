@@ -1,0 +1,256 @@
+use std::collections::BTreeMap;
+
+use proptest::prelude::*;
+
+use crate::arch::Arch;
+use crate::fake::{Fake, World};
+use crate::frames::Frame;
+use crate::mm::{Kind, PAGE};
+use crate::space::{AddressSpace, USER_BASE, USER_END};
+
+type Space = AddressSpace<Fake>;
+
+#[test]
+fn a_new_space_holds_only_its_root() {
+    let world = World::new(32);
+    let space = Space::new().unwrap();
+    assert_eq!(space.frame_count(), 1);
+    assert_eq!(world.free_count(), world.total() - 1);
+    drop(space);
+    assert_eq!(world.free_count(), world.total());
+}
+
+#[test]
+fn a_mapped_page_is_filled_and_readable() {
+    let world = World::new(32);
+    let mut space = Space::new().unwrap();
+    let at = USER_BASE + 5 * PAGE;
+    let seen = space
+        .map(at, Kind::Data, |bytes| {
+            bytes[..4].copy_from_slice(b"nacre"[..4].as_ref())
+        })
+        .unwrap();
+    // Root, three tables, and the page.
+    assert_eq!(space.frame_count(), 5);
+    // SAFETY: the page is in the world's memory.
+    assert_eq!(
+        unsafe { std::slice::from_raw_parts(seen as *const u8, 4) },
+        b"nacr"
+    );
+    let mut out = [0u8; 6];
+    assert!(space.read(at, &mut out));
+    assert_eq!(&out, b"nacr\0\0");
+    drop(space);
+    assert_eq!(world.free_count(), world.total());
+}
+
+#[test]
+fn mapping_twice_is_refused_without_a_leak_of_ownership() {
+    let world = World::new(32);
+    let mut space = Space::new().unwrap();
+    let at = USER_BASE;
+    space.map(at, Kind::Data, |_| {}).unwrap();
+    let count = space.frame_count();
+    assert!(space.map(at, Kind::Data, |_| {}).is_none());
+    assert_eq!(space.frame_count(), count);
+    drop(space);
+    assert_eq!(world.free_count(), world.total());
+}
+
+#[test]
+fn reads_cross_pages_and_stop_at_what_is_not_mapped() {
+    let _world = World::new(32);
+    let mut space = Space::new().unwrap();
+    for page in 0..2 {
+        space
+            .map(USER_BASE + page * PAGE, Kind::Data, |b| {
+                b.fill(page as u8 + 1)
+            })
+            .unwrap();
+    }
+    let mut out = [0u8; 8];
+    assert!(space.read(USER_BASE + PAGE - 4, &mut out));
+    assert_eq!(out, [1, 1, 1, 1, 2, 2, 2, 2]);
+    assert!(
+        !space.read(USER_BASE + 2 * PAGE - 4, &mut out),
+        "runs off the end"
+    );
+    assert!(!space.read(USER_BASE - 1, &mut out), "below program memory");
+    assert!(!space.read(USER_END - 4, &mut out), "above it");
+    assert!(!space.read(usize::MAX - 3, &mut out), "wraps");
+    assert!(
+        space.read(USER_BASE, &mut []),
+        "nothing to read always works"
+    );
+}
+
+#[test]
+fn the_limit_caps_frames_and_a_failure_keeps_the_count_in_bounds() {
+    let world = World::new(32);
+    let mut space = Space::new().unwrap();
+    // The root, the three tables, and one page: the fifth frame is the limit.
+    space.set_limit(5);
+    space.map(USER_BASE, Kind::Data, |_| {}).unwrap();
+    assert_eq!(space.frame_count(), 5);
+    assert!(space.map(USER_BASE + PAGE, Kind::Data, |_| {}).is_none());
+    assert!(space.frame_count() <= 5);
+    space.set_limit(6);
+    space.map(USER_BASE + PAGE, Kind::Data, |_| {}).unwrap();
+    // Lowering the limit below what it holds only stops it growing.
+    space.set_limit(1);
+    assert!(
+        space
+            .map(USER_BASE + 2 * PAGE, Kind::Data, |_| {})
+            .is_none()
+    );
+    drop(space);
+    assert_eq!(world.free_count(), world.total());
+}
+
+#[test]
+fn running_out_of_memory_is_reported_not_fatal() {
+    // Four frames: the root, then three tables and a page are one too many.
+    let world = World::new(5);
+    let mut space = Space::new().unwrap();
+    assert!(space.map(USER_BASE, Kind::Data, |_| {}).is_none());
+    assert_eq!(world.free_count(), 0);
+    drop(space);
+    assert_eq!(world.free_count(), world.total());
+}
+
+#[test]
+fn a_shared_frame_is_read_but_never_owned_or_freed() {
+    let world = World::new(32);
+    let shared = Fake::frames().allocate::<Fake>().unwrap();
+    // SAFETY: the frame is ours.
+    unsafe { (Fake::virt(shared.address()) as *mut u8).write(7) };
+    let mut space = Space::new().unwrap();
+    space
+        .map_shared(USER_BASE, shared.address(), Kind::ReadOnly)
+        .unwrap();
+    let mut out = [0u8; 1];
+    assert!(space.read(USER_BASE, &mut out));
+    assert_eq!(out, [7]);
+    assert!(
+        space
+            .map_shared(USER_BASE, shared.address(), Kind::ReadOnly)
+            .is_none()
+    );
+    space.unmap(USER_BASE);
+    assert!(!space.read(USER_BASE, &mut out));
+    // Unmapping what is not mapped is harmless, however far off.
+    space.unmap(USER_BASE + (1 << 30));
+    space.unmap(USER_BASE + 7 * PAGE);
+    drop(space);
+    assert_eq!(
+        world.free_count(),
+        world.total() - 1,
+        "the shared frame is still ours"
+    );
+    Fake::frames().free(shared);
+    assert_eq!(world.free_count(), world.total());
+}
+
+#[test]
+#[should_panic]
+fn mapping_outside_program_memory_is_a_bug() {
+    let _world = World::new(8);
+    let _ = Space::new().unwrap().map(USER_END, Kind::Data, |_| {});
+}
+
+#[derive(Debug, Clone)]
+enum Op {
+    Map(usize, u8),
+    Share(usize),
+    Unmap(usize),
+    Read(usize, usize),
+    Limit(usize),
+}
+
+/// Few enough pages that they share tables, and some far apart that do not.
+fn page() -> impl Strategy<Value = usize> {
+    prop_oneof![
+        0..8usize,
+        (0..4usize).prop_map(|n| n << 18),
+        (0..4usize).prop_map(|n| n << 9)
+    ]
+}
+
+fn op() -> impl Strategy<Value = Op> {
+    prop_oneof![
+        4 => (page(), 1..255u8).prop_map(|(p, v)| Op::Map(p, v)),
+        2 => page().prop_map(Op::Share),
+        2 => page().prop_map(Op::Unmap),
+        4 => (page(), 0..2 * PAGE).prop_map(|(p, n)| Op::Read(p, n)),
+        1 => (1..40usize).prop_map(Op::Limit),
+    ]
+}
+
+proptest! {
+    /// Against a model of what is mapped and what it holds: reads agree, the
+    /// frame count never passes the limit, frames are conserved, and dropping
+    /// the space gives every one back.
+    #[test]
+    fn a_space_matches_a_model(ops in prop::collection::vec(op(), 0..120), frames in 8..80usize) {
+        let world = World::new(frames);
+        let mut space = Space::new().unwrap();
+        let mut limit = usize::MAX;
+        // Page number to its first byte; shared pages hold 0xee. The rest is 0.
+        let mut model: BTreeMap<usize, u8> = BTreeMap::new();
+        let shared: Frame = match Fake::frames().allocate::<Fake>() {
+            Some(f) => f,
+            None => return Ok(()),
+        };
+        // SAFETY: the frame is ours.
+        unsafe { (Fake::virt(shared.address()) as *mut u8).write(0xee) };
+        for op in ops {
+            match op {
+                Op::Map(p, v) => {
+                    let at = USER_BASE + p * PAGE;
+                    let r = space.map(at, Kind::Data, |b| b[0] = v);
+                    if r.is_some() {
+                        prop_assert!(!model.contains_key(&p));
+                        prop_assert!(space.frame_count() <= limit);
+                        model.insert(p, v);
+                    } else if !model.contains_key(&p) {
+                        // Refused only for lack of room.
+                        prop_assert!(space.frame_count() >= limit || world.free_count() == 0);
+                    }
+                }
+                Op::Share(p) => {
+                    if space.map_shared(USER_BASE + p * PAGE, shared.address(), Kind::ReadOnly).is_some() {
+                        prop_assert!(!model.contains_key(&p));
+                        model.insert(p, 0xee);
+                    }
+                }
+                Op::Unmap(p) => {
+                    // Only shared pages are unmapped; an owned one stays.
+                    if model.get(&p) == Some(&0xee) {
+                        space.unmap(USER_BASE + p * PAGE);
+                        model.remove(&p);
+                    }
+                }
+                Op::Read(p, n) => {
+                    let mut out = [0u8; 1];
+                    let at = USER_BASE + p * PAGE + n;
+                    let expect = model.get(&(at / PAGE - USER_BASE / PAGE)).copied();
+                    let got = space.read(at, &mut out);
+                    prop_assert_eq!(got, expect.is_some());
+                    if let Some(v) = expect {
+                        // Only the first byte of a page is written.
+                        prop_assert_eq!(out[0], if n % PAGE == 0 { v } else { 0 });
+                    }
+                }
+                Op::Limit(n) => { space.set_limit(n); limit = n; }
+            }
+            // The root and its tables are in the count; the limit only stops
+            // growth, so it can be passed by lowering it.
+            prop_assert!(space.frame_count() >= 1);
+            prop_assert_eq!(world.free_count() + space.frame_count() + 1, world.total());
+        }
+        drop(space);
+        prop_assert_eq!(world.free_count() + 1, world.total());
+        Fake::frames().free(shared);
+        prop_assert_eq!(world.free_count(), world.total());
+    }
+}
