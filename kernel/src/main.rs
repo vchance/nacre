@@ -9,6 +9,7 @@ mod kmain;
 mod machine;
 mod mm;
 mod process;
+mod raw_cell;
 #[cfg(feature = "pan-test")]
 mod space;
 mod trap;

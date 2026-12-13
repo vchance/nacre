@@ -81,6 +81,14 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Install clippy
         run: rustup component add clippy
+      - name: No static mut in the kernel
+        run: |
+          if grep -rn --include='*.rs' 'static mut' kernel/src core/src | grep -v '^core/src/tests/'; then
+            echo "static mut is not allowed: use atomics, a lock, or RawCell" >&2
+            exit 1
+          fi
+      - name: Unsafe lines under 10% of kernel lines
+        run: python3 scripts/unsafe-lines.py --max 10.0
       - name: Host crates
         run: cargo clippy -p nacre-core -p ring -p abi --all-targets -- -A clippy::all -D clippy::undocumented_unsafe_blocks
       - name: Kernel, both targets

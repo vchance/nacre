@@ -4,6 +4,7 @@ use core::arch::{asm, global_asm};
 use core::fmt;
 
 use crate::fault::{self, Access, Action, Fault};
+use crate::raw_cell::RawCell;
 
 use super::smp::MAX_CORES;
 use super::{timer, user};
@@ -37,7 +38,7 @@ const GDT: [u64; 7] = [
 ];
 
 /// Each core has its own, for its own task state segment.
-static mut GDTS: [[u64; 7]; MAX_CORES] = [GDT; MAX_CORES];
+static GDTS: RawCell<[[u64; 7]; MAX_CORES]> = RawCell::new([GDT; MAX_CORES]);
 
 const TASK_SELECTOR: u16 = 0x28;
 
@@ -61,12 +62,14 @@ struct SyscallData {
     user_rsp: u64,
 }
 
-static mut SYSCALL_DATA: [SyscallData; MAX_CORES] = [const {
-    SyscallData {
-        kernel_rsp: 0,
-        user_rsp: 0,
-    }
-}; MAX_CORES];
+static SYSCALL_DATA: RawCell<[SyscallData; MAX_CORES]> = RawCell::new(
+    [const {
+        SyscallData {
+            kernel_rsp: 0,
+            user_rsp: 0,
+        }
+    }; MAX_CORES],
+);
 
 const EFER: u32 = 0xc000_0080;
 const STAR: u32 = 0xc000_0081;
@@ -97,7 +100,7 @@ unsafe fn wrmsr(msr: u32, value: u64) {
 unsafe fn enable_system_calls(core: usize) {
     // SAFETY: the MSRs are the architectural ones; the selectors match the GDT.
     unsafe {
-        SYSCALL_DATA[core].kernel_rsp = TASKS[core].privilege_stacks[0];
+        (*SYSCALL_DATA.get())[core].kernel_rsp = (*TASKS.get())[core].privilege_stacks[0];
         let (low, high): (u32, u32);
         asm!("rdmsr", in("ecx") EFER, out("eax") low, out("edx") high, options(nomem, nostack));
         wrmsr(EFER, u64::from(high) << 32 | u64::from(low) | 1);
@@ -106,20 +109,25 @@ unsafe fn enable_system_calls(core: usize) {
         wrmsr(STAR, 0x10 << 48 | u64::from(CODE_SELECTOR) << 32);
         wrmsr(LSTAR, syscall_entry as *const () as u64);
         wrmsr(FMASK, SYSCALL_MASK);
-        wrmsr(KERNEL_GS_BASE, (&raw const SYSCALL_DATA[core]) as u64);
+        wrmsr(
+            KERNEL_GS_BASE,
+            (&raw const (*SYSCALL_DATA.get())[core]) as u64,
+        );
     }
 }
 
-static mut TASKS: [TaskState; MAX_CORES] = [const {
-    TaskState {
-        reserved0: 0,
-        privilege_stacks: [0; 3],
-        reserved1: 0,
-        interrupt_stacks: [0; 7],
-        reserved2: [0; 5],
-        io_map: size_of::<TaskState>() as u16,
-    }
-}; MAX_CORES];
+static TASKS: RawCell<[TaskState; MAX_CORES]> = RawCell::new(
+    [const {
+        TaskState {
+            reserved0: 0,
+            privilege_stacks: [0; 3],
+            reserved1: 0,
+            interrupt_stacks: [0; 7],
+            reserved2: [0; 5],
+            io_map: size_of::<TaskState>() as u16,
+        }
+    }; MAX_CORES],
+);
 
 /// An exception stack with an unmapped guard page below it, so that running
 /// off its end faults rather than corrupting the stack before it.
@@ -137,28 +145,30 @@ impl<const SIZE: usize> FaultStack<SIZE> {
 }
 
 /// For page faults and traps from programs.
-static mut FAULT_STACKS: [FaultStack<{ 16 * 1024 }>; MAX_CORES] = [FaultStack::NEW; MAX_CORES];
+static FAULT_STACKS: RawCell<[FaultStack<{ 16 * 1024 }>; MAX_CORES]> =
+    RawCell::new([FaultStack::NEW; MAX_CORES]);
 /// For double faults alone, so that overflowing the stack above, which
 /// faults, can still be reported rather than triple-faulting.
-static mut DOUBLE_FAULT_STACKS: [FaultStack<{ 8 * 1024 }>; MAX_CORES] =
-    [FaultStack::NEW; MAX_CORES];
+static DOUBLE_FAULT_STACKS: RawCell<[FaultStack<{ 8 * 1024 }>; MAX_CORES]> =
+    RawCell::new([FaultStack::NEW; MAX_CORES]);
 
 /// For non-maskable interrupts, which can arrive at any instruction, including
 /// the few after SYSCALL where RSP is still the program's.
-static mut NMI_STACKS: [FaultStack<{ 8 * 1024 }>; MAX_CORES] = [FaultStack::NEW; MAX_CORES];
+static NMI_STACKS: RawCell<[FaultStack<{ 8 * 1024 }>; MAX_CORES]> =
+    RawCell::new([FaultStack::NEW; MAX_CORES]);
 /// For machine checks, which are as unpredictable.
-static mut MACHINE_CHECK_STACKS: [FaultStack<{ 8 * 1024 }>; MAX_CORES] =
-    [FaultStack::NEW; MAX_CORES];
+static MACHINE_CHECK_STACKS: RawCell<[FaultStack<{ 8 * 1024 }>; MAX_CORES]> =
+    RawCell::new([FaultStack::NEW; MAX_CORES]);
 
 /// The guard page of every exception stack.
 pub fn guard_pages() -> impl Iterator<Item = usize> {
     // SAFETY: only addresses are taken.
     (0..MAX_CORES).flat_map(|i| unsafe {
         [
-            (&raw const FAULT_STACKS[i].guard) as usize,
-            (&raw const DOUBLE_FAULT_STACKS[i].guard) as usize,
-            (&raw const NMI_STACKS[i].guard) as usize,
-            (&raw const MACHINE_CHECK_STACKS[i].guard) as usize,
+            (&raw const (*FAULT_STACKS.get())[i].guard) as usize,
+            (&raw const (*DOUBLE_FAULT_STACKS.get())[i].guard) as usize,
+            (&raw const (*NMI_STACKS.get())[i].guard) as usize,
+            (&raw const (*MACHINE_CHECK_STACKS.get())[i].guard) as usize,
         ]
     })
 }
@@ -186,7 +196,7 @@ const EMPTY: Gate = Gate {
 };
 
 /// The CPU exceptions and the timer.
-static mut IDT: [Gate; 256] = [EMPTY; 256];
+static IDT: RawCell<[Gate; 256]> = RawCell::new([EMPTY; 256]);
 
 #[repr(C, packed)]
 struct TablePointer {
@@ -265,22 +275,27 @@ pub fn init(core: usize) {
     // SAFETY: nothing else touches the tables, which live for ever. The new
     // selectors describe the same flat memory the firmware used.
     unsafe {
-        TASKS[core].interrupt_stacks[0] = (&raw mut FAULT_STACKS[core]).add(1) as u64;
-        TASKS[core].interrupt_stacks[1] = (&raw mut DOUBLE_FAULT_STACKS[core]).add(1) as u64;
-        TASKS[core].interrupt_stacks[2] = (&raw mut NMI_STACKS[core]).add(1) as u64;
-        TASKS[core].interrupt_stacks[3] = (&raw mut MACHINE_CHECK_STACKS[core]).add(1) as u64;
-        TASKS[core].privilege_stacks[0] = (&raw mut FAULT_STACKS[core]).add(1) as u64;
-        let base = (&raw const TASKS[core]) as u64;
+        (*TASKS.get())[core].interrupt_stacks[0] =
+            (&raw mut (*FAULT_STACKS.get())[core]).add(1) as u64;
+        (*TASKS.get())[core].interrupt_stacks[1] =
+            (&raw mut (*DOUBLE_FAULT_STACKS.get())[core]).add(1) as u64;
+        (*TASKS.get())[core].interrupt_stacks[2] =
+            (&raw mut (*NMI_STACKS.get())[core]).add(1) as u64;
+        (*TASKS.get())[core].interrupt_stacks[3] =
+            (&raw mut (*MACHINE_CHECK_STACKS.get())[core]).add(1) as u64;
+        (*TASKS.get())[core].privilege_stacks[0] =
+            (&raw mut (*FAULT_STACKS.get())[core]).add(1) as u64;
+        let base = (&raw const (*TASKS.get())[core]) as u64;
         // Present, available 64-bit task state segment.
-        GDTS[core][5] = (size_of::<TaskState>() as u64 - 1)
+        (*GDTS.get())[core][5] = (size_of::<TaskState>() as u64 - 1)
             | ((base & 0x00ff_ffff) << 16)
             | (0x89 << 40)
             | ((base & 0xff00_0000) << 32);
-        GDTS[core][6] = base >> 32;
+        (*GDTS.get())[core][6] = base >> 32;
 
         let gdt = TablePointer {
             limit: size_of::<[u64; 7]>() as u16 - 1,
-            base: (&raw const GDTS[core]) as u64,
+            base: (&raw const (*GDTS.get())[core]) as u64,
         };
         asm!(
             "lgdt [{gdt}]",
@@ -303,7 +318,7 @@ pub fn init(core: usize) {
         enable_system_calls(core);
 
         if core == 0 {
-            let idt = &mut *(&raw mut IDT);
+            let idt = &mut *IDT.get();
             let stubs = &*(&raw const exception_stubs);
             for (vector, (gate, &handler)) in idt.iter_mut().zip(stubs).enumerate() {
                 *gate = Gate {
@@ -345,7 +360,7 @@ pub fn init(core: usize) {
         }
         let pointer = TablePointer {
             limit: size_of::<[Gate; 256]>() as u16 - 1,
-            base: (&raw const IDT) as u64,
+            base: IDT.get() as u64,
         };
         asm!("lidt [{}]", in(reg) &pointer, options(readonly, nostack));
     }

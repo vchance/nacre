@@ -5,6 +5,7 @@ use core::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
 use crate::frames;
 use crate::mm::{Kind, Mapper, PAGE, Region, Table};
+use crate::raw_cell::RawCell;
 
 use super::{fdt, gic, smp};
 
@@ -122,7 +123,7 @@ fn physical(virt: usize) -> usize {
 static DEVICE_TREE: AtomicUsize = AtomicUsize::new(0);
 
 const TABLE_COUNT: usize = 24;
-static mut TABLES: [Table; TABLE_COUNT] = [Table::EMPTY; TABLE_COUNT];
+static TABLES: RawCell<[Table; TABLE_COUNT]> = RawCell::new([Table::EMPTY; TABLE_COUNT]);
 
 unsafe extern "C" {
     static __image_start: u8;
@@ -263,8 +264,8 @@ pub fn init() -> &'static str {
 
     // SAFETY: called once on one core, so this is the only reference.
     let mut mapper = Mapper::new(
-        unsafe { &mut *(&raw mut TABLES) },
-        physical(&raw const TABLES as usize),
+        unsafe { &mut *TABLES.get() },
+        physical(TABLES.get() as usize),
     );
     gic::detect(fdt::gic(device_tree()).expect("no interrupt controller in the device tree"));
     let uart = fdt::uart(device_tree());
