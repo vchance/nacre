@@ -72,13 +72,27 @@ pub fn test_pan() {
 }
 
 /// Whether speculation could let a program read kernel memory through the
-/// shared tables (Meltdown). The CPU says it cannot with CSV3.
+/// shared tables (Meltdown). The CPU says it cannot with CSV3; older Arm cores
+/// predate that field, so cores Arm's published list of speculative processor
+/// vulnerabilities gives as not affected by variant 3 are also accepted. Arm's
+/// Cortex-A75 is affected, so it is not here.
 pub fn meltdown() -> &'static str {
     let pfr0: u64;
     // SAFETY: reading an ID register.
     unsafe { asm!("mrs {}, id_aa64pfr0_el1", out(reg) pfr0, options(nomem, nostack)) };
+    let midr: u64;
+    // SAFETY: reading an ID register.
+    unsafe { asm!("mrs {}, midr_el1", out(reg) midr, options(nomem, nostack)) };
+    let implementer = midr >> 24 & 0xff;
+    let part = midr >> 4 & 0xfff;
+    // Cortex-A35, A53, A55, A57, A72, A73, A76, N1, A77.
+    const UNAFFECTED: [u64; 9] = [
+        0xd04, 0xd03, 0xd05, 0xd07, 0xd08, 0xd09, 0xd0b, 0xd0c, 0xd0d,
+    ];
     if pfr0 >> 60 != 0 {
         "not affected (CSV3)"
+    } else if implementer == 0x41 && UNAFFECTED.contains(&part) {
+        "not affected (known core)"
     } else {
         "CPU does not say it is immune; no page-table isolation yet"
     }

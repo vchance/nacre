@@ -51,8 +51,10 @@ them), so switching programs does not flush them. PAN (Arm) and SMEP and SMAP
 (x86-64) stop the kernel from running or touching program memory directly,
 where the CPU has them; the boot line `page tables on:` says which are on.
 The boot line `meltdown:` says whether the CPU declares itself immune to
-Meltdown (CSV3 on Arm, RDCL_NO or an AMD CPU on x86-64). Where it does not,
+Meltdown (CSV3 on Arm, or a core Arm lists as unaffected; RDCL_NO or an AMD CPU on x86-64). Where it does not,
 programs share the kernel's tables and page-table isolation is still to do.
+
+On AArch64 programs may use floating point and SIMD (they are built for the hard-float target); the kernel saves their registers with each program's context and is itself built soft float.
 
 ## Budgets
 
