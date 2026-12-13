@@ -1,7 +1,7 @@
 //! x86-64 page table bits, and switching to our own tables.
 
 use core::arch::asm;
-use core::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
 
 use crate::mm::{Kind, Mapper, PAGE, Region, Table};
 
@@ -72,23 +72,47 @@ pub fn prepare_user_root(root: &mut [u64; 512]) {
     root.copy_from_slice(kernel);
 }
 
-/// Makes `root`, a program's tables, this core's, forgetting cached
-/// translations.
-pub fn activate(root: usize) {
-    load(root);
+/// Whether translations are cached per address space (PCID), so a switch
+/// need not flush them.
+static TAGGED: AtomicBool = AtomicBool::new(false);
+const NO_FLUSH: usize = 1 << 63;
+
+pub fn tagged() -> bool {
+    TAGGED.load(Relaxed)
 }
 
-/// Leaves this core on the kernel's own tables, so a program's may be freed.
+/// Turns on PCIDs on this core, if the CPU has them. Call with tag 0 loaded.
+pub fn enable_tags() {
+    // SAFETY: CPUID, then CR4.PCIDE, allowed while CR3's tag is 0.
+    unsafe {
+        let ecx = core::arch::x86_64::__cpuid(1).ecx;
+        if ecx & 1 << 17 != 0 {
+            asm!("mov {t}, cr4", "or {t}, {pcide}", "mov cr4, {t}", t = out(reg) _, pcide = in(reg) 1u64 << 17, options(nostack));
+            TAGGED.store(true, Relaxed);
+        }
+    }
+}
+
+/// Makes `root`, a program's tables, this core's. Its translations are cached
+/// under `tag` (1 to 4095, the PCID), so switching costs no flush; `flush`
+/// first forgets those cached under `tag`. Without PCIDs every switch flushes.
+pub fn activate(root: usize, tag: usize, flush: bool) {
+    if TAGGED.load(Relaxed) {
+        load(root | tag | if flush { 0 } else { NO_FLUSH });
+    } else {
+        load(root);
+    }
+}
+
+/// Leaves this core on the kernel's own tables, tag 0, so a program's may be
+/// freed.
 pub fn deactivate() {
-    load(KERNEL_ROOT.load(Relaxed));
-}
-
-/// Forgets this core's cached translations of program memory.
-pub fn flush_local() {
-    let root: usize;
-    // SAFETY: reading CR3.
-    unsafe { asm!("mov {}, cr3", out(reg) root, options(nomem, nostack)) };
-    load(root);
+    let root = KERNEL_ROOT.load(Relaxed);
+    load(if TAGGED.load(Relaxed) {
+        root | NO_FLUSH
+    } else {
+        root
+    });
 }
 
 fn load(root: usize) {
@@ -205,6 +229,7 @@ pub fn init() {
         unsafe { smp::prepare(page, mapper.root()) };
     }
     KERNEL_ROOT.store(mapper.root(), Relaxed);
+    enable_tags();
     {}
 
     // SAFETY: the new tables identity map the code, stack, tables and screen.

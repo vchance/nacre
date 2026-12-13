@@ -66,7 +66,11 @@ pub fn test_pan() {
 
 pub fn protect_memory() -> &'static str {
     paging::init();
-    "kernel identity mapped in every address space, as before"
+    if paging::tagged() {
+        "kernel identity mapped in every address space, as before; PCIDs"
+    } else {
+        "kernel identity mapped in every address space, as before; no PCIDs on this CPU"
+    }
 }
 
 pub fn halt() -> ! {

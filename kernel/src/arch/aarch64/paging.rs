@@ -17,6 +17,8 @@ const READ_ONLY: u64 = 1 << 7;
 const INNER_SHAREABLE: u64 = 0b11 << 8;
 const USER: u64 = 1 << 6;
 const ACCESSED: u64 = 1 << 10;
+/// Cached under the address space's tag (ASID), not for every one.
+const NOT_GLOBAL: u64 = 1 << 11;
 const PRIVILEGED_NO_EXECUTE: u64 = 1 << 53;
 const USER_NO_EXECUTE: u64 = 1 << 54;
 const ADDRESS: u64 = 0x0000_ffff_ffff_f000;
@@ -61,6 +63,7 @@ pub fn user_leaf_entry(address: usize, kind: Kind) -> u64 {
         | TABLE_OR_PAGE
         | ACCESSED
         | INNER_SHAREABLE
+        | NOT_GLOBAL
         | PRIVILEGED_NO_EXECUTE
         | permissions
 }
@@ -75,45 +78,33 @@ pub fn user_frame(entry: u64) -> Option<usize> {
 static EMPTY: Table = Table::EMPTY;
 
 /// Makes `root`, a program's tables, the lower half of this core's address
-/// space, and forgets every cached translation.
-pub fn activate(root: usize) {
-    load_user_root(root);
+/// space. Its translations are cached under `tag` (1 to 255, the ASID), so
+/// switching costs no flush; `flush` first forgets those cached under `tag`.
+pub fn activate(root: usize, tag: usize, flush: bool) {
+    debug_assert!((1..256).contains(&tag));
+    let asid = (tag as u64) << 48;
+    // SAFETY: the lower half holds program memory only; the kernel lives in
+    // the upper half, through TTBR1, which this does not touch.
+    unsafe {
+        asm!("dsb ish", "msr ttbr0_el1, {}", "isb", in(reg) root as u64 | asid, options(nostack));
+        if flush {
+            asm!("tlbi aside1, {}", "dsb nsh", "isb", in(reg) asid, options(nostack));
+        }
+    }
 }
 
 /// Leaves this core with no program tables, so a program's may be freed.
 pub fn deactivate() {
-    load_user_root(physical(&raw const EMPTY as usize));
-}
-
-fn load_user_root(root: usize) {
-    // SAFETY: the lower half holds program memory only; the kernel lives in
-    // the upper half, through TTBR1, which this does not touch.
+    // SAFETY: as for `activate`; tag 0 caches nothing, as the table is empty.
     unsafe {
         asm!(
             "dsb ish",
             "msr ttbr0_el1, {}",
             "isb",
-            "tlbi vmalle1",
-            "dsb nsh",
-            "isb",
-            in(reg) root,
+            in(reg) physical(&raw const EMPTY as usize),
             options(nostack),
         );
     }
-}
-
-/// Forgets this core's cached translations.
-pub fn flush_local() {
-    // SAFETY: TLB maintenance only.
-    unsafe {
-        asm!(
-            "dsb ish",
-            "tlbi vmalle1",
-            "dsb nsh",
-            "isb",
-            options(nostack)
-        )
-    };
 }
 
 /// A program's new root table: on AArch64 it maps nothing of the kernel, which
@@ -235,9 +226,9 @@ pub fn install() -> &'static str {
         if (features >> 20) & 0xf != 0 {
             // PSTATE.PAN, written by its encoding: assemblers want +pan.
             asm!(".inst 0xd500419f", options(nomem, nostack));
-            "kernel in the upper half, programs' tables hold only program memory, PAN on"
+            "kernel in the upper half, programs' tables hold only program memory, ASIDs, PAN on"
         } else {
-            "kernel in the upper half, programs' tables hold only program memory, no PAN on this CPU"
+            "kernel in the upper half, programs' tables hold only program memory, ASIDs, no PAN on this CPU"
         }
     }
 }

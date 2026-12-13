@@ -312,11 +312,9 @@ pub fn run_core(scheduler: &SpinLock<Scheduler>, core: usize) {
         RUNNING_ON[index].store(core, SeqCst);
         CORES[index].fetch_or(1 << core, Relaxed);
         let stale = FLUSH[index].fetch_and(!(1 << core), SeqCst) & (1 << core) != 0;
-        if loaded != Some(index) {
-            arch::paging::activate(root);
+        if loaded != Some(index) || stale {
+            arch::paging::activate(root, tag(index), stale);
             loaded = Some(index);
-        } else if stale {
-            arch::paging::flush_local();
         }
         let trap = arch::run(&mut context);
         EXITS[core].fetch_add(1, Release);
@@ -354,6 +352,11 @@ pub fn run_core(scheduler: &SpinLock<Scheduler>, core: usize) {
             }
         }
     }
+}
+
+/// The tag a process's translations are cached under: never 0, the kernel's.
+fn tag(index: usize) -> usize {
+    index + 1
 }
 
 /// True once no process is left. If none can run, none runs and none is
@@ -495,7 +498,8 @@ impl Scheduler {
         RUNNING_ON[index].store(NOWHERE, SeqCst);
         CORES[index].store(0, Relaxed);
         PREEMPTIONS[index].store(0, Relaxed);
-        FLUSH[index].store(0, Relaxed);
+        // Cores may still cache translations of the last process with its tag.
+        FLUSH[index].store(u64::MAX, Relaxed);
         let context = Context::new(entry, STACK_TOP, argument);
         QUEUES[core].lock().push(Run {
             index,

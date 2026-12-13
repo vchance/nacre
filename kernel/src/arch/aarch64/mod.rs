@@ -61,8 +61,10 @@ pub fn test_pan() {
     use crate::space::{AddressSpace, USER_BASE};
     use fmt::Write;
     let mut space = AddressSpace::new().expect("out of memory");
-    space.map(USER_BASE, Kind::Data, |bytes| bytes[0] = 42).expect("out of memory");
-    paging::activate(space.root());
+    space
+        .map(USER_BASE, Kind::Data, |bytes| bytes[0] = 42)
+        .expect("out of memory");
+    paging::activate(space.root(), 1, true);
     let _ = writeln!(Console, "kernel reading program memory directly");
     // SAFETY: none if PAN works; the read is the test.
     let value = unsafe { (USER_BASE as *const u8).read_volatile() };

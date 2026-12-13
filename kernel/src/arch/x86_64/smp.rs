@@ -120,6 +120,7 @@ pub fn start_cores() -> usize {
 
 extern "sysv64" fn ap_entry(core: u32) -> ! {
     exception::init(core as usize);
+    super::paging::enable_tags();
     timer::start_core(core as usize);
     crate::kmain::secondary(core as usize)
 }
