@@ -1099,7 +1099,7 @@ impl<H: Host> Scheduler<H> {
                 &table,
                 sending.rights & rights::GRANT != 0,
                 [info, slots, w0, w1, w2, w3],
-                sending.badge,
+                Some(&sending),
                 Some(accept as u8),
             )
             .ok()?;
@@ -1151,7 +1151,7 @@ impl<H: Host> Scheduler<H> {
             if queue.has_senders() || !self.stopped_on(caller, core) {
                 return None;
             }
-            let answer = parcel(&table, true, [info, slots, w0, w1, w2, w3], 0, None).ok()?;
+            let answer = parcel(&table, true, [info, slots, w0, w1, w2, w3], None, None).ok()?;
             self.threads.release_hold(caller);
             state.clear();
             let [w0, w1, w2, w3] = answer.words;
@@ -1211,7 +1211,7 @@ impl<H: Host> Scheduler<H> {
             held.table(i),
             sending.rights & rights::GRANT != 0,
             [info, slots, w0, w1, w2, w3],
-            sending.badge,
+            Some(&sending),
             call.then_some(accept as u8),
         )?;
         let expired = deadline != NEVER && deadline <= H::now();
@@ -1407,7 +1407,7 @@ impl<H: Host> Scheduler<H> {
     fn reply(&self, held: &mut Held<'_, H>, i: usize, args: [u64; WORDS]) -> Reply {
         let [slot, info, slots, _, w0, w1, w2, w3] = args;
         let reply = ipc_capability(held.table(i), slot, 0, Kind::Reply)?;
-        let answer = parcel(held.table(i), true, [info, slots, w0, w1, w2, w3], 0, None)?;
+        let answer = parcel(held.table(i), true, [info, slots, w0, w1, w2, w3], None, None)?;
         let mut state = self.reply_object(reply.slot);
         if self.answer_caller(held, i, &mut state, &answer)? {
             DONE
@@ -1427,7 +1427,7 @@ impl<H: Host> Scheduler<H> {
         if matches!(state.state(), ReplyState::Armed(_)) {
             return Err(status::INVALID);
         }
-        let answer = parcel(held.table(i), true, [info, slots, w0, w1, w2, w3], 0, None)?;
+        let answer = parcel(held.table(i), true, [info, slots, w0, w1, w2, w3], None, None)?;
         // Not once the answer is given: see `receive_on`.
         if !held.is_slow() && queue.senders_carry(&self.threads) {
             return Err(RETRY);
@@ -1622,7 +1622,7 @@ fn parcel(
     table: &cap::Table,
     grant: bool,
     [info, slots, w0, w1, w2, w3]: [u64; 6],
-    badge: u64,
+    through: Option<&Capability>,
     call: Option<u8>,
 ) -> Result<Parcel, u64> {
     let moving = info & info::MOVE != 0;
@@ -1656,7 +1656,8 @@ fn parcel(
         info: info & (info::LABEL | info::MOVE),
         words: [w0, w1, w2, w3],
         transfers,
-        badge,
+        badge: through.map_or(0, |c| c.badge),
+        via: through.map_or(0, |c| c.id),
         call: call.is_some(),
         accept: call.unwrap_or(0),
     })
@@ -2293,22 +2294,29 @@ impl<H: Host> Locked<'_, '_, H> {
         // It leaves the queue before the object can go: a waiter holds a
         // capability, so the object outlives it until here. What it waits for
         // is read from where it waits, which says the same as its state does
-        // and cannot change under this.
-        if !self.tables[p].holds(capability.object) {
-            if let Some(wait) = self.s.threads.wait(p) {
-                let waits_here = match (wait.on, capability.kind) {
-                    (Queued::Senders | Queued::Receivers, Kind::Endpoint)
-                    | (Queued::Waiters, Kind::Notification) => wait.slot == capability.slot,
-                    _ => false,
-                };
-                if waits_here {
-                    self.s.cancel(
-                        p,
-                        Some(wait.epoch),
-                        Filter::Any,
-                        &How::Wake(short([status::GONE, 0, 0, 0])),
-                    );
+        // and cannot change under this. A sender also leaves when the
+        // capability it sends through goes, even if it holds another to the
+        // same endpoint: its message carries this one's badge, which must not
+        // be delivered once the capability is revoked.
+        if let Some(wait) = self.s.threads.wait(p) {
+            let holds = self.tables[p].holds(capability.object);
+            let waits_here = match (wait.on, capability.kind) {
+                (Queued::Senders, Kind::Endpoint) => {
+                    wait.slot == capability.slot
+                        && (!holds || self.s.threads.parcel(p).via == capability.id)
                 }
+                (Queued::Receivers, Kind::Endpoint) | (Queued::Waiters, Kind::Notification) => {
+                    !holds && wait.slot == capability.slot
+                }
+                _ => false,
+            };
+            if waits_here {
+                self.s.cancel(
+                    p,
+                    Some(wait.epoch),
+                    Filter::Any,
+                    &How::Wake(short([status::GONE, 0, 0, 0])),
+                );
             }
         }
         // The last capability to a reply object: whoever waits on it, to be

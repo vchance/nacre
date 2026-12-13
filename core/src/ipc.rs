@@ -57,6 +57,11 @@ pub struct Parcel {
     pub transfers: [Option<Transfer>; CAPS],
     /// The badge of the capability it sends through.
     pub badge: u64,
+    /// The id of the capability it sends through, so that deleting that
+    /// capability ends a send still queued, even when the sender holds
+    /// another one to the same endpoint. Zero for a reply, which goes through
+    /// none.
+    pub via: u64,
     /// Whether the sender is a caller, and so waits for the reply.
     pub call: bool,
     /// For a caller: how many capabilities its reply may carry.
@@ -74,6 +79,7 @@ impl Parcel {
         words: [0; WORDS],
         transfers: [None; CAPS],
         badge: 0,
+        via: 0,
         call: false,
         accept: 0,
     };

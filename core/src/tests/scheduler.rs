@@ -622,6 +622,43 @@ fn revoking_what_a_blocked_process_waits_on_wakes_it_with_gone() {
 }
 #[test]
 
+fn revoking_the_capability_a_queued_send_went_through_cancels_it_even_if_another_is_held() {
+    let mut rig = Rig::new(BIG);
+    let boot = rig.endpoint();
+    let budget = rig.budget(BUDGET * 2);
+    let owner = rig.spawn(&[(boot, rights::SEND | rights::GRANT)], budget);
+    let reply = rig.reply();
+    let user = rig.spawn(&[(boot, rights::RECEIVE), (reply, 0)], budget);
+    let plain = rig.ok(owner, call::CREATE, args(BUDGET_SLOT as u64, 0))[1];
+    let badged = rig.ok(owner, call::DERIVE, [plain, rights::ALL, 7, 0])[1];
+    // The user gets both: plain in slot 2, badged in slot 3.
+    for given in [plain, badged] {
+        assert_eq!(rig.call(user, call::RECEIVE, take(1)), Outcome::Blocked);
+        assert_eq!(
+            rig.call(owner, call::SEND, send_caps(0, 0, &[given])),
+            Outcome::Reply(OK)
+        );
+        rig.woken(user).unwrap();
+    }
+    assert_eq!(rig.badge_in(user, 2), Some(0));
+    assert_eq!(rig.badge_in(user, 3), Some(7));
+    // No receiver: the send through the badged capability queues.
+    assert_eq!(
+        rig.call(user, call::SEND, [3, 9, NONE, NEVER]),
+        Outcome::Blocked
+    );
+    assert_eq!(
+        rig.call(owner, call::REVOKE, args(badged, 0)),
+        Outcome::Reply([status::OK, 1, 0])
+    );
+    // The user still holds the plain one, but the message would carry the
+    // revoked badge: it is cancelled.
+    assert_eq!(rig.woken(user), Some([status::GONE, 0, 0]));
+    assert_eq!(rig.state(user), State::Ready);
+    rig.check();
+}
+#[test]
+
 fn deleting_the_capability_a_process_waits_on_from_another_wakes_it_only_if_it_holds_no_other() {
     let mut rig = Rig::new(BIG);
     let budget = rig.budget(BUDGET * 2);

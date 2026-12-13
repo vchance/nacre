@@ -1,0 +1,62 @@
+name: CI
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+# The toolchain and targets come from rust-toolchain.toml, which rustup reads
+# on the first cargo call. The QEMU matrix (scripts/test-matrix.py) is not run
+# here: it is macOS-only for now (hdiutil).
+jobs:
+  host-tests:
+    name: Host tests (core, ring)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: Swatinem/rust-cache@v2
+      - name: nacre-core unit and property tests
+        run: cargo host-test
+      - name: ring unit and property tests
+        run: cargo ring-test
+
+  loom:
+    name: Loom models
+    runs-on: ubuntu-latest
+    env:
+      RUSTFLAGS: --cfg loom
+    steps:
+      - uses: actions/checkout@v4
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: ". -> target/loom"
+      - name: nacre-core
+        run: cargo test -p nacre-core --release --target-dir target/loom loom
+      - name: ring
+        run: cargo test -p ring --release --target-dir target/loom loom
+
+  kernel:
+    name: Kernel ${{ matrix.target }} ${{ matrix.profile }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [aarch64-unknown-none-softfloat, x86_64-unknown-uefi]
+        profile: [debug, release]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}-${{ matrix.profile }}
+      - name: Build
+        run: cargo build -p kernel --target ${{ matrix.target }} ${{ matrix.profile == 'release' && '--release' || '' }}

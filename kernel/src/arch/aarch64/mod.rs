@@ -13,7 +13,8 @@ use core::arch::{asm, global_asm};
 use core::fmt;
 use core::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
-global_asm!(concat!(include_str!("macros.s"), include_str!("boot.s")));
+// `.purgem`: see smp.rs.
+global_asm!(concat!(include_str!("macros.s"), include_str!("boot.s"), ".purgem drop_to_el1\n"));
 
 pub const NAME: &str = "aarch64";
 pub const ELF_MACHINE: u16 = 183;
