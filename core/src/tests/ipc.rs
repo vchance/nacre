@@ -11,6 +11,7 @@ fn parcel(message: u64) -> Parcel {
     Parcel {
         message,
         transfer: None,
+        badge: message ^ 0xb,
     }
 }
 
@@ -56,11 +57,13 @@ fn a_sender_carries_what_it_was_sending() {
         Parcel {
             message: 77,
             transfer,
+            badge: 6,
         },
     );
     assert_eq!(threads.parcel(1).message, 77);
     let (_, taken) = endpoint.take_sender(&mut threads).unwrap();
     assert_eq!(taken.transfer, transfer);
+    assert_eq!(taken.badge, 6);
 }
 
 #[test]

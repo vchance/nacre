@@ -12,7 +12,7 @@ use user::{BUDGET, Error, allocate, check, println, syscall, syscall8};
 
 const CALLS: u32 = 50_000;
 /// The system calls it tries: everything but exit.
-const NUMBERS: [u64; 11] = [0, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11];
+const NUMBERS: [u64; 12] = [0, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12];
 const USER_BASE: u64 = 0x4000_0000_0000;
 const USER_END: u64 = USER_BASE + (1 << 39);
 /// Values that tend to break arithmetic and bounds checks.
@@ -137,6 +137,8 @@ fn main(seed: usize) {
         match (number, result) {
             (10, Ok(())) => own |= 1 << results[1],
             (11, Ok(_)) => own &= !slot,
+            // Whatever is derived from an object of its own is as unreachable.
+            (12, Ok(())) if own & slot != 0 => own |= 1 << results[1],
             _ => {}
         }
         let status = match result {

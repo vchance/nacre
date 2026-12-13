@@ -119,7 +119,7 @@ pub mod call {
     pub const EXIT: u64 = 1;
     /// (endpoint, message, capability slot or NONE, rights to keep)
     pub const SEND: u64 = 2;
-    /// (endpoint) -> (message, received slot or NONE)
+    /// (endpoint) -> (message, received slot or NONE, the sender's badge)
     pub const RECEIVE: u64 = 3;
     /// (notification)
     pub const SIGNAL: u64 = 4;
@@ -138,6 +138,10 @@ pub mod call {
     pub const CREATE: u64 = 10;
     /// (slot): drops that capability, and what was mapped through it.
     pub const DELETE: u64 = 11;
+    /// (slot, rights to keep, badge: 0 keeps the source's) -> slot: a new
+    /// capability for the same object, with fewer rights, and a badge if the
+    /// source has none.
+    pub const DERIVE: u64 = 12;
 }
 
 pub mod status {
@@ -162,10 +166,14 @@ fn status_of(error: cap::Error) -> u64 {
     }
 }
 
-/// Results now, or `None` if the caller now waits and is answered later.
-type Reply = Result<Option<[u64; 3]>, u64>;
+/// The results a call gives: the status, then up to three words. The others of
+/// the eight a program receives are zero.
+type Results = [u64; 4];
 
-const DONE: Reply = Ok(Some([status::OK, 0, 0]));
+/// Results now, or `None` if the caller now waits and is answered later.
+type Reply = Result<Option<Results>, u64>;
+
+const DONE: Reply = Ok(Some([status::OK, 0, 0, 0]));
 
 pub use crate::ipc::Transfer;
 
@@ -313,6 +321,7 @@ impl<H: Host> Scheduler<H> {
             rights,
             id: self.last_id,
             parent,
+            badge: 0,
         }
     }
 
@@ -422,18 +431,18 @@ impl<H: Host> Scheduler<H> {
         self.processes[i].as_mut().expect("no such process")
     }
 
-    fn reply(&mut self, i: usize, [status, first, second]: [u64; 3]) {
+    fn reply(&mut self, i: usize, [status, first, second, third]: Results) {
         let context = self
             .process(i)
             .context
             .as_mut()
             .expect("process is running");
-        H::set_result(context, [status, first, second, 0, 0, 0, 0, 0]);
+        H::set_result(context, [status, first, second, third, 0, 0, 0, 0]);
     }
 
     /// Makes blocked process `i` runnable, with `values` as its system call's
     /// result, on the queue of the core it last ran on.
-    fn wake(&mut self, i: usize, values: [u64; 3]) {
+    fn wake(&mut self, i: usize, values: Results) {
         self.process(i).state = State::Ready;
         self.reply(i, values);
         if self.current == Some(i) || self.ending_all {
@@ -492,12 +501,13 @@ impl<H: Host> Scheduler<H> {
             call::SPLIT => self.split(i, a, b),
             call::CREATE => self.create_object(i, a, b),
             call::DELETE => self.delete(i, a),
+            call::DERIVE => self.derive_capability(i, a, b, c),
             _ => return self.end(i, format_args!("killed: no system call {number}")),
         };
         match reply {
             Ok(Some(values)) => self.reply(i, values),
             Ok(None) => {}
-            Err(status) => self.reply(i, [status, 0, 0]),
+            Err(status) => self.reply(i, [status, 0, 0, 0]),
         }
     }
 
@@ -536,9 +546,8 @@ impl<H: Host> Scheduler<H> {
     }
 
     fn send(&mut self, i: usize, slot: u64, message: u64, give: u64, keep: Rights) -> Reply {
-        let endpoint = self
-            .capability(i, slot, rights::SEND, is_endpoint::<H>)?
-            .object;
+        let sending = self.capability(i, slot, rights::SEND, is_endpoint::<H>)?;
+        let (endpoint, badge) = (sending.object, sending.badge);
         let transfer = if give == NONE {
             None
         } else {
@@ -555,10 +564,15 @@ impl<H: Host> Scheduler<H> {
             let received = self.give(i, receiver, transfer)?;
             let (queue, threads) = self.endpoint(endpoint);
             queue.take_receiver(threads);
-            self.wake(receiver, [status::OK, message, received]);
+            self.wake(receiver, [status::OK, message, received, badge]);
             return DONE;
         }
-        queue.queue_sender(threads, i, Parcel { message, transfer });
+        let parcel = Parcel {
+            message,
+            transfer,
+            badge,
+        };
+        queue.queue_sender(threads, i, parcel);
         self.process(i).state = State::Sending(endpoint);
         Ok(None)
     }
@@ -576,12 +590,12 @@ impl<H: Host> Scheduler<H> {
             };
             match self.give(sender, i, parcel.transfer) {
                 Ok(received) => {
-                    self.wake(sender, [status::OK, 0, 0]);
-                    self.wake(i, [status::OK, parcel.message, received]);
+                    self.wake(sender, [status::OK, 0, 0, 0]);
+                    self.wake(i, [status::OK, parcel.message, received, parcel.badge]);
                     // Answered already.
                     return Ok(None);
                 }
-                Err(status) => self.wake(sender, [status, 0, 0]),
+                Err(status) => self.wake(sender, [status, 0, 0, 0]),
             }
         }
         let (queue, threads) = self.endpoint(endpoint);
@@ -645,16 +659,16 @@ impl<H: Host> Scheduler<H> {
     }
 
     fn signal(&mut self, i: usize, slot: u64) -> Reply {
-        let object = self
-            .capability(i, slot, rights::SIGNAL, is_notification::<H>)?
-            .object;
+        let signalling = self.capability(i, slot, rights::SIGNAL, is_notification::<H>)?;
+        let object = signalling.object;
         let (notification, _) = self.notification(object);
-        notification.signal(1);
+        // Without a badge, bit 0.
+        notification.signal(signalling.badge.max(1));
         while let Some((waiter, bits)) = {
             let (notification, threads) = self.notification(object);
             notification.next_waiter(threads)
         } {
-            self.wake(waiter, [status::OK, bits, 0]);
+            self.wake(waiter, [status::OK, bits, 0, 0]);
         }
         DONE
     }
@@ -666,7 +680,7 @@ impl<H: Host> Scheduler<H> {
         let (notification, threads) = self.notification(object);
         let bits = notification.take(0);
         if bits != 0 {
-            return Ok(Some([status::OK, bits, 0]));
+            return Ok(Some([status::OK, bits, 0, 0]));
         }
         notification.queue_waiter(threads, i, 0);
         self.process(i).state = State::Waiting(object);
@@ -756,7 +770,7 @@ impl<H: Host> Scheduler<H> {
             .capabilities
             .insert(capability)
             .map_err(status_of)?;
-        Ok(Some([status::OK, slot as u64, 0]))
+        Ok(Some([status::OK, slot as u64, 0, 0]))
     }
 
     /// A new endpoint or notification, paid for by the budget in `slot`: it
@@ -777,7 +791,31 @@ impl<H: Host> Scheduler<H> {
             .capabilities
             .insert(capability)
             .map_err(status_of)?;
-        Ok(Some([status::OK, slot as u64, 0]))
+        Ok(Some([status::OK, slot as u64, 0, 0]))
+    }
+
+    /// A new capability for the object of the one in `slot`, with the rights
+    /// it has and are in `keep`, and `badge` if that is not zero; zero keeps
+    /// the badge it has. It is the source's child, so revoking the source
+    /// revokes it. A badge is set once: giving one to a capability that has
+    /// one is not permitted.
+    fn derive_capability(&mut self, i: usize, slot: u64, keep: Rights, badge: u64) -> Reply {
+        let source = self.process(i).capabilities.get(slot).map_err(status_of)?;
+        if self.process(i).capabilities.is_full() {
+            return Err(status::FULL);
+        }
+        let id = self.last_id + 1;
+        let capability = source
+            .derive_badged(id, keep, badge)
+            .ok_or(status::NOT_PERMITTED)?;
+        self.last_id = id;
+        self.objects.acquire(source.object);
+        let slot = self
+            .process(i)
+            .capabilities
+            .insert(capability)
+            .map_err(status_of)?;
+        Ok(Some([status::OK, slot as u64, 0, 0]))
     }
 
     /// Drops the capability in `slot`. What was derived from it stays, as if
@@ -786,7 +824,7 @@ impl<H: Host> Scheduler<H> {
     fn delete(&mut self, i: usize, slot: u64) -> Reply {
         self.process(i).capabilities.get(slot).map_err(status_of)?;
         self.delete_capability(i, slot as usize);
-        Ok(Some([status::OK, 0, 0]))
+        Ok(Some([status::OK, 0, 0, 0]))
     }
 
     /// Moves `pages` from the budget in `slot` to a new budget, given back
@@ -807,7 +845,7 @@ impl<H: Host> Scheduler<H> {
             .capabilities
             .insert(capability)
             .map_err(status_of)?;
-        Ok(Some([status::OK, slot as u64, 0]))
+        Ok(Some([status::OK, slot as u64, 0, 0]))
     }
 
     /// Charges `budget` for `cost`, then creates the object `make` returns, in
@@ -841,7 +879,7 @@ impl<H: Host> Scheduler<H> {
             self.delete_capability(p, s);
             deleted += 1;
         }
-        Ok(Some([status::OK, deleted, 0]))
+        Ok(Some([status::OK, deleted, 0, 0]))
     }
 
     fn capabilities(&self) -> impl Iterator<Item = (usize, usize, Capability)> + '_ {
@@ -897,7 +935,7 @@ impl<H: Host> Scheduler<H> {
             && !process.capabilities.holds(capability.object)
         {
             self.stop_waiting(p);
-            self.wake(p, [status::GONE, 0, 0]);
+            self.wake(p, [status::GONE, 0, 0, 0]);
         }
         self.release(capability.object);
     }

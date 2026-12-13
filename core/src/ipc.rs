@@ -39,12 +39,15 @@ pub struct Transfer {
 pub struct Parcel {
     pub message: u64,
     pub transfer: Option<Transfer>,
+    /// The badge of the capability it sends through.
+    pub badge: u64,
 }
 
 impl Parcel {
     const EMPTY: Parcel = Parcel {
         message: 0,
         transfer: None,
+        badge: 0,
     };
 }
 

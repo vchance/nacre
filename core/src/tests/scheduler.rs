@@ -567,6 +567,164 @@ fn signals_collect_while_nobody_waits_and_wake_a_waiter() {
     assert_eq!(rig.call(p, call::WAIT, args(0, 0)), Outcome::Blocked);
 }
 
+/// `a` holds an endpoint and a notification with every right, and `b` can
+/// receive and wait; for the badge tests.
+fn badged() -> (Rig, usize, usize, ObjectId, ObjectId) {
+    let mut rig = Rig::new(BIG);
+    let (endpoint, notification) = (rig.endpoint(), rig.notification());
+    let budget = rig.budget(BUDGET * 2);
+    let a = rig.spawn(
+        &[(endpoint, rights::ALL), (notification, rights::ALL)],
+        budget,
+    );
+    let b = rig.spawn(
+        &[
+            (endpoint, rights::RECEIVE),
+            (notification, rights::SIGNAL | rights::WAIT),
+        ],
+        budget,
+    );
+    (rig, a, b, endpoint, notification)
+}
+
+#[test]
+fn derive_makes_a_child_with_fewer_rights() {
+    let (mut rig, a, _, endpoint, _) = badged();
+    // Rights it does not have are not given; those it keeps are the overlap.
+    let reply = rig.call(a, call::DERIVE, [0, rights::SEND | 1 << 20, 0, 0]);
+    assert_eq!(reply, Outcome::Reply([status::OK, 2, 0]));
+    assert_eq!(rig.object_in(a, 2), Some(endpoint));
+    assert_eq!(rig.rights_in(a, 2), Some(rights::SEND));
+    assert_eq!(rig.badge_in(a, 2), Some(0));
+    // A child of a child has no more.
+    let reply = rig.call(a, call::DERIVE, [2, rights::ALL, 0, 0]);
+    assert_eq!(reply, Outcome::Reply([status::OK, 3, 0]));
+    assert_eq!(rig.rights_in(a, 3), Some(rights::SEND));
+    // The parent revokes them both.
+    assert_eq!(
+        rig.call(a, call::REVOKE, args(0, 0)),
+        Outcome::Reply([status::OK, 2, 0])
+    );
+    assert_eq!(rig.object_in(a, 2), None);
+    rig.check();
+}
+
+#[test]
+fn derive_checks_its_slot_and_a_full_table_and_costs_no_budget() {
+    let (mut rig, a, _, _, _) = badged();
+    for slot in [5, 30, 32, u64::MAX] {
+        let reply = rig.call(a, call::DERIVE, [slot, rights::ALL, 0, 0]);
+        assert_eq!(reply, failed(status::NO_CAPABILITY));
+    }
+    // Fill the table, then one more.
+    while rig.call(a, call::DERIVE, [0, rights::ALL, 0, 0]) != failed(status::FULL) {}
+    assert!(rig.alive(a));
+    rig.check();
+}
+
+#[test]
+fn a_badge_is_set_once() {
+    let (mut rig, a, _, endpoint, _) = badged();
+    let reply = rig.call(a, call::DERIVE, [0, rights::SEND, 0b110, 0]);
+    assert_eq!(reply, Outcome::Reply([status::OK, 2, 0]));
+    assert_eq!(rig.badge_in(a, 2), Some(0b110));
+    // The source has none, and still has none.
+    assert_eq!(rig.badge_in(a, 0), Some(0));
+    // Another badge, or the same, on a badged capability is refused.
+    for badge in [0b110, 1, u64::MAX] {
+        let reply = rig.call(a, call::DERIVE, [2, rights::SEND, badge, 0]);
+        assert_eq!(reply, failed(status::NOT_PERMITTED));
+    }
+    // Badge zero keeps it, and so do the descendants.
+    let reply = rig.call(a, call::DERIVE, [2, rights::SEND, 0, 0]);
+    assert_eq!(reply, Outcome::Reply([status::OK, 3, 0]));
+    assert_eq!(rig.badge_in(a, 3), Some(0b110));
+    assert_eq!(rig.object_in(a, 3), Some(endpoint));
+    // The unbadged original can still be given a different badge.
+    let reply = rig.call(a, call::DERIVE, [0, rights::SEND, 9, 0]);
+    assert_eq!(reply, Outcome::Reply([status::OK, 4, 0]));
+    assert_eq!(rig.badge_in(a, 4), Some(9));
+}
+
+#[test]
+fn receive_returns_the_badge_of_the_capability_the_sender_used() {
+    let (mut rig, a, b, _, _) = badged();
+    // Slots 2 and 3: badged, and unbadged.
+    rig.ok(a, call::DERIVE, [0, rights::SEND, 5, 0]);
+    rig.ok(a, call::DERIVE, [0, rights::SEND, 0, 0]);
+
+    // The receiver waits first.
+    assert_eq!(rig.call(b, call::RECEIVE, args(0, 0)), Outcome::Blocked);
+    rig.ok(a, call::SEND, [2, 10, NONE, 0]);
+    assert_eq!(rig.woken(b), Some([status::OK, 10, NONE]));
+    assert_eq!(rig.answer(b)[3], 5);
+
+    // The sender waits first, and the badge waits with it.
+    assert_eq!(rig.call(a, call::SEND, [2, 11, NONE, 0]), Outcome::Blocked);
+    rig.call(b, call::RECEIVE, args(0, 0));
+    assert_eq!(rig.answer(b), [status::OK, 11, NONE, 5, 0, 0, 0, 0]);
+    rig.woken(a);
+
+    // Unbadged is zero.
+    assert_eq!(rig.call(b, call::RECEIVE, args(0, 0)), Outcome::Blocked);
+    rig.ok(a, call::SEND, [3, 12, NONE, 0]);
+    assert_eq!(rig.woken(b), Some([status::OK, 12, NONE]));
+    assert_eq!(rig.answer(b)[3], 0);
+}
+
+#[test]
+fn badges_of_senders_waiting_together_each_arrive_with_their_own_message() {
+    let (mut rig, a, b, endpoint, _) = badged();
+    let budget = rig.budget(BUDGET);
+    let c = rig.spawn(&[(endpoint, rights::SEND)], budget);
+    rig.ok(a, call::DERIVE, [0, rights::SEND, 7, 0]);
+    assert_eq!(rig.call(a, call::SEND, [2, 1, NONE, 0]), Outcome::Blocked);
+    assert_eq!(rig.call(c, call::SEND, [0, 2, NONE, 0]), Outcome::Blocked);
+    for (message, badge) in [(1, 7), (2, 0)] {
+        rig.call(b, call::RECEIVE, args(0, 0));
+        assert_eq!(rig.answer(b)[1..4], [message, NONE, badge]);
+    }
+}
+
+#[test]
+fn a_capability_that_travels_keeps_its_badge() {
+    let (mut rig, a, b, _, _) = badged();
+    // Slot 2: a badged signal capability, which `a` sends to `b`.
+    rig.ok(a, call::DERIVE, [1, rights::SIGNAL, 0b100, 0]);
+    assert_eq!(rig.call(b, call::RECEIVE, args(0, 0)), Outcome::Blocked);
+    rig.ok(a, call::SEND, [0, 1, 2, rights::ALL]);
+    assert_eq!(rig.woken(b), Some([status::OK, 1, 2]));
+    assert_eq!(rig.badge_in(b, 2), Some(0b100));
+    assert_eq!(rig.rights_in(b, 2), Some(rights::SIGNAL));
+    // `b` cannot add to it.
+    let reply = rig.call(b, call::DERIVE, [2, rights::SIGNAL, 1, 0]);
+    assert_eq!(reply, failed(status::NOT_PERMITTED));
+}
+
+#[test]
+fn signal_sets_the_badge_and_wakes_a_waiter_with_it() {
+    let (mut rig, a, b, _, _) = badged();
+    // Slot 2 sets bit 4, slot 3 bits 0 and 1.
+    rig.ok(a, call::DERIVE, [1, rights::SIGNAL, 1 << 4, 0]);
+    rig.ok(a, call::DERIVE, [1, rights::SIGNAL, 0b11, 0]);
+    // Collected while nobody waits: the bits add up.
+    rig.ok(a, call::SIGNAL, args(2, 0));
+    rig.ok(a, call::SIGNAL, args(3, 0));
+    rig.ok(a, call::SIGNAL, args(2, 0));
+    assert_eq!(
+        rig.call(b, call::WAIT, args(1, 0)),
+        Outcome::Reply([status::OK, 1 << 4 | 0b11, 0])
+    );
+    // Delivered to a waiter, which gets exactly what was signalled.
+    assert_eq!(rig.call(b, call::WAIT, args(1, 0)), Outcome::Blocked);
+    rig.ok(a, call::SIGNAL, args(3, 0));
+    assert_eq!(rig.woken(b), Some([status::OK, 0b11, 0]));
+    // An unbadged capability sets bit 0.
+    assert_eq!(rig.call(b, call::WAIT, args(1, 0)), Outcome::Blocked);
+    rig.ok(a, call::SIGNAL, args(1, 0));
+    assert_eq!(rig.woken(b), Some([status::OK, 1, 0]));
+}
+
 /// A rig for the memory tests: `a` holds a memory object of two pages and an
 /// endpoint to give it to `b`.
 fn sharing() -> (Rig, usize, usize, ObjectId) {
@@ -1063,7 +1221,7 @@ fn fuzz(steps: &[(u8, u8, u8, u8, u8)]) {
         let p = ready[who as usize % ready.len()];
         // Mostly real calls; sometimes one that does not exist.
         let number = match number % 16 {
-            n @ 0..=11 => n as u64,
+            n @ 0..=12 => n as u64,
             n => n as u64 + 100,
         };
         let slot = |x: u8| match x % 12 {
@@ -1095,6 +1253,7 @@ fn fuzz(steps: &[(u8, u8, u8, u8, u8)]) {
             call::MAP => [slot(a), address, 0, 0],
             call::ALLOCATE | call::SPLIT => [slot(a), u64::from(b % 40), 0, 0],
             call::CREATE => [slot(a), u64::from(b % 3), 0, 0],
+            call::DERIVE => [slot(a), u64::from(b), u64::from(c % 4) << (b % 64), 0],
             _ => [slot(a), 0, 0, 0],
         };
         // A process that exits early would end the test sooner, not worse.

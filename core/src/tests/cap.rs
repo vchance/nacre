@@ -8,6 +8,7 @@ fn capability(id: u64, rights: Rights, parent: Option<u64>) -> Capability {
         rights,
         id,
         parent,
+        badge: 0,
     }
 }
 
@@ -59,6 +60,28 @@ fn derive_keeps_only_rights_that_were_held() {
     assert_eq!(child.rights, rights::SEND);
     assert_eq!(child.parent, Some(1));
     assert_eq!(child.object, parent.object);
+}
+
+#[test]
+fn a_badge_is_set_once_and_inherited() {
+    let plain = capability(1, rights::ALL, None);
+    // Zero keeps whatever there is.
+    assert_eq!(plain.derive_badged(2, rights::ALL, 0).unwrap().badge, 0);
+    let badged = plain.derive_badged(2, rights::SEND, 0b101).unwrap();
+    assert_eq!(
+        (badged.badge, badged.rights, badged.parent),
+        (0b101, rights::SEND, Some(1))
+    );
+    // A badged capability cannot be given another, or the same again.
+    assert_eq!(badged.derive_badged(3, rights::ALL, 0b101), None);
+    assert_eq!(badged.derive_badged(3, rights::ALL, 7), None);
+    // It can be derived from with no badge, which keeps its own, whatever the
+    // rights, and so can what is derived from that.
+    let child = badged.derive_badged(3, rights::ALL, 0).unwrap();
+    assert_eq!(child.badge, 0b101);
+    assert_eq!(child.derive(4, 0).badge, 0b101);
+    // The source is not changed.
+    assert_eq!(plain.badge, 0);
 }
 
 #[test]

@@ -254,6 +254,12 @@ impl Rig {
         process.capabilities.get(slot).ok().map(|c| c.rights)
     }
 
+    /// The badge of the capability in `p`'s slot.
+    pub fn badge_in(&self, p: usize, slot: u64) -> Option<u64> {
+        let process = self.scheduler.processes[p].as_ref()?;
+        process.capabilities.get(slot).ok().map(|c| c.badge)
+    }
+
     /// Whether `p` can read memory at `address`.
     pub fn can_read(&self, p: usize, address: usize) -> bool {
         let process = self.scheduler.processes[p].as_ref().expect("alive");

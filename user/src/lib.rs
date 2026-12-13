@@ -60,6 +60,7 @@ mod call {
     pub const SPLIT: u64 = 9;
     pub const CREATE: u64 = 10;
     pub const DELETE: u64 = 11;
+    pub const DERIVE: u64 = 12;
 }
 
 /// No capability.
@@ -213,6 +214,15 @@ pub fn split(budget: u64, pages: usize) -> Result<u64, Error> {
 /// refers to it.
 pub fn delete(slot: u64) -> Result<(), Error> {
     syscall(call::DELETE, [slot, 0, 0, 0]).map(|_| ())
+}
+
+/// A new capability for the object of the one in `slot`, with only the rights
+/// in `keep` that it has: returns its slot. A `badge` that is not zero is set
+/// on it, if the source has none; a receiver then sees it with every message
+/// sent through the new capability, and a signal through it sets the badge's
+/// bits in the notification. Revoking the source revokes the new one.
+pub fn derive(slot: u64, keep: u64, badge: u64) -> Result<u64, Error> {
+    syscall(call::DERIVE, [slot, keep, badge, 0]).map(|[slot, _]| slot)
 }
 
 /// A new endpoint, which the program can send and receive on, paid for by the
