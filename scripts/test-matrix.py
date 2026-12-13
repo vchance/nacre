@@ -180,7 +180,7 @@ def check(text, cores, arm=False):
         "[kernel] heap exited",
         "fuzzer: survived",
         "allocating after: answered",
-        "[kernel] fuzzer killed: no system call 1000",
+        "fuzzer: a call that does not exist is invalid",
         "clock: timed out after",
         "clock: a deadline that has passed times out",
         "consumer: was handed capabilities in slots",

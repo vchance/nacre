@@ -635,6 +635,13 @@ memory is confined except for timing.
 Each step keeps `cargo host-test`, the loom tests and `scripts/test-matrix.py`
 passing, and changes the matrix's expected lines only where stated.
 
+Reordered (owner, 2026-12-13, after the design review): before steps 9 and
+10 come thread, domain and address-space objects with generation-checked
+handles and spawning from user space; then budget teardown that reclaims
+(ARCHITECTURE.md section 6); then the linked derivation tree with preemptible
+revocation. Step 10 follows the scheduling model of ARCHITECTURE.md section 8
+(seL4 MCS-style contexts, no automatic stealing).
+
 1. **Move the IPC state machine into `nacre-core`.** New `core/src/ipc.rs`,
    generic over thread handles: endpoint and notification wait queues as
    intrusive lists, the wait epoch, `SEND`/`RECEIVE`/`SIGNAL`/`WAIT` with

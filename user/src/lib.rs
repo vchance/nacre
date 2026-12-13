@@ -39,39 +39,10 @@ pub enum Error {
     Unknown(u64),
 }
 
-/// Rights, for `send_capability`; they must match the kernel's `cap.rs`.
-pub mod rights {
-    pub const SEND: u64 = 1;
-    pub const RECEIVE: u64 = 2;
-    pub const SIGNAL: u64 = 4;
-    pub const WAIT: u64 = 8;
-    pub const READ: u64 = 16;
-    pub const WRITE: u64 = 32;
-    pub const SPEND: u64 = 64;
-    /// Messages sent through the capability may carry capabilities.
-    pub const GRANT: u64 = 128;
-}
-
-/// System call numbers; they must match the kernel's `process.rs`.
-mod call {
-    pub const WRITE: u64 = 0;
-    pub const EXIT: u64 = 1;
-    pub const SIGNAL: u64 = 4;
-    pub const WAIT: u64 = 5;
-    pub const MAP: u64 = 6;
-    pub const REVOKE: u64 = 7;
-    pub const ALLOCATE: u64 = 8;
-    pub const SPLIT: u64 = 9;
-    pub const CREATE: u64 = 10;
-    pub const DELETE: u64 = 11;
-    pub const DERIVE: u64 = 12;
-    pub const CLOCK: u64 = 13;
-    pub const CALL: u64 = 14;
-    pub const SEND: u64 = 15;
-    pub const RECEIVE: u64 = 16;
-    pub const REPLY: u64 = 17;
-    pub const REPLY_RECEIVE: u64 = 18;
-}
+/// Rights, call numbers and status codes come from the `abi` crate, which the
+/// kernel shares.
+pub use abi::rights;
+use abi::{call, kind, status};
 
 /// Makes system call `number` with eight argument words, and returns the eight
 /// result words, the status first. Registers: on AArch64 the words go in and
@@ -133,16 +104,16 @@ pub fn syscall(number: u64, args: [u64; 4]) -> Result<[u64; 2], Error> {
 /// Turns a status word into a result.
 pub fn check(status: u64) -> Result<(), Error> {
     match status {
-        0 => Ok(()),
-        1 => Err(Error::NoCapability),
-        2 => Err(Error::NotPermitted),
-        3 => Err(Error::BadAddress),
-        4 => Err(Error::Gone),
-        5 => Err(Error::Full),
-        6 => Err(Error::OutOfMemory),
-        7 => Err(Error::Invalid),
-        8 => Err(Error::TimedOut),
-        9 => Err(Error::Refused),
+        status::OK => Ok(()),
+        status::NO_CAPABILITY => Err(Error::NoCapability),
+        status::NOT_PERMITTED => Err(Error::NotPermitted),
+        status::BAD_ADDRESS => Err(Error::BadAddress),
+        status::GONE => Err(Error::Gone),
+        status::FULL => Err(Error::Full),
+        status::NO_MEMORY => Err(Error::OutOfMemory),
+        status::INVALID => Err(Error::Invalid),
+        status::TIMED_OUT => Err(Error::TimedOut),
+        status::REFUSED => Err(Error::Refused),
         other => Err(Error::Unknown(other)),
     }
 }
@@ -161,17 +132,18 @@ pub fn exit() -> ! {
 }
 
 /// No capability, in a message's slots.
-pub const NO_SLOT: u16 = 0xffff;
+pub const NO_SLOT: u16 = abi::NO_SLOT as u16;
 
 /// Flags of a message, above its label.
 pub mod flags {
     /// Sent: the capabilities leave the sender instead of being copied.
-    pub const MOVE: u32 = 1;
+    use abi::info;
+    pub const MOVE: u32 = (info::MOVE >> info::FLAGS_SHIFT) as u32;
     /// Received: the sender called, and waits for a reply through the reply
     /// object the message was received with.
-    pub const CALLED: u32 = 2;
+    pub const CALLED: u32 = (info::CALLED >> info::FLAGS_SHIFT) as u32;
     /// Received after a reply: the reply found no caller.
-    pub const REPLY_LOST: u32 = 4;
+    pub const REPLY_LOST: u32 = (info::REPLY_LOST >> info::FLAGS_SHIFT) as u32;
 }
 
 /// A message: a label, up to four capabilities by slot, and four words.
@@ -218,7 +190,7 @@ impl Message {
     }
 
     fn info(&self) -> u64 {
-        u64::from(self.label) | u64::from(self.flags) << 32
+        u64::from(self.label) | u64::from(self.flags) << abi::info::FLAGS_SHIFT
     }
 
     fn slots_word(&self) -> u64 {
@@ -232,7 +204,7 @@ impl Message {
         let [_, info, slots, _, w0, w1, w2, w3] = results;
         Message {
             label: info as u32,
-            flags: (info >> 32) as u32,
+            flags: (info >> abi::info::FLAGS_SHIFT) as u32,
             slots: core::array::from_fn(|k| (slots >> (16 * k)) as u16),
             words: [w0, w1, w2, w3],
         }
@@ -336,7 +308,7 @@ pub fn signal(notification: u64) -> Result<(), Error> {
 }
 
 /// The deadline that never comes.
-pub const NEVER: u64 = u64::MAX;
+pub const NEVER: u64 = abi::NEVER;
 
 /// Waits until the notification has been signalled, and clears it.
 pub fn wait(notification: u64) -> Result<u64, Error> {
@@ -369,7 +341,7 @@ pub fn revoke(slot: u64) -> Result<u64, Error> {
 }
 
 /// The slot of the program's own budget, which pays for its memory.
-pub const BUDGET: u64 = 31;
+pub const BUDGET: u64 = abi::BUDGET_SLOT as u64;
 
 /// A new memory object of `pages` pages, readable and writable, paid for by the
 /// program's budget: returns its slot. Programs normally use the heap instead.
@@ -407,20 +379,20 @@ pub fn derive(slot: u64, keep: u64, badge: u64) -> Result<u64, Error> {
 /// A new endpoint, which the program can send and receive on, paid for by the
 /// budget in `budget`: returns its slot.
 pub fn create_endpoint(budget: u64) -> Result<u64, Error> {
-    syscall(call::CREATE, [budget, 0, 0, 0]).map(|[slot, _]| slot)
+    syscall(call::CREATE, [budget, kind::ENDPOINT, 0, 0]).map(|[slot, _]| slot)
 }
 
 /// A new notification, which the program can signal and wait on, paid for by
 /// the budget in `budget`: returns its slot.
 pub fn create_notification(budget: u64) -> Result<u64, Error> {
-    syscall(call::CREATE, [budget, 1, 0, 0]).map(|[slot, _]| slot)
+    syscall(call::CREATE, [budget, kind::NOTIFICATION, 0, 0]).map(|[slot, _]| slot)
 }
 
 /// A new reply object, which a server receives with and answers through, paid
 /// for by the budget in `budget`: returns its slot. A server that handles
 /// `n` calls at once needs `n`.
 pub fn create_reply(budget: u64) -> Result<u64, Error> {
-    syscall(call::CREATE, [budget, 2, 0, 0]).map(|[slot, _]| slot)
+    syscall(call::CREATE, [budget, kind::REPLY, 0, 0]).map(|[slot, _]| slot)
 }
 
 /// One line of output, sent in a single system call so lines from different

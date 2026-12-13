@@ -6,25 +6,12 @@
 //! which is what revocation follows.
 #![forbid(unsafe_code)]
 
-pub const SLOTS: usize = 32;
+pub const SLOTS: usize = abi::SLOTS;
 
 pub type Rights = u64;
 
-/// Rights bits; they must match the `user` crate.
-pub mod rights {
-    use super::Rights;
-    pub const SEND: Rights = 1;
-    pub const RECEIVE: Rights = 2;
-    pub const SIGNAL: Rights = 4;
-    pub const WAIT: Rights = 8;
-    pub const READ: Rights = 16;
-    pub const WRITE: Rights = 32;
-    /// Draw on a budget.
-    pub const SPEND: Rights = 64;
-    /// Messages sent through an endpoint capability may carry capabilities.
-    pub const GRANT: Rights = 128;
-    pub const ALL: Rights = 255;
-}
+/// Rights bits, from the `abi` crate that the `user` library shares.
+pub use abi::rights;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ObjectId(pub usize);
