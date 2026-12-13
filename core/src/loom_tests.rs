@@ -7,7 +7,7 @@ use loom::sync::atomic::AtomicUsize;
 use loom::sync::atomic::Ordering::{Acquire, Relaxed, Release, SeqCst};
 use loom::thread;
 
-use crate::ipc::{Notification, Threads};
+use crate::ipc::{Notification, Reply, ReplyState, Threads};
 use crate::queue::RunQueues;
 use crate::shootdown::{NOWHERE, Shootdown};
 use crate::sync::{SpinLock, spin_hint};
@@ -345,6 +345,147 @@ fn loom_a_late_deadline_does_not_wake_the_next_wait() {
             // The deadline won and the bit stays.
             assert_eq!(waiting.timed_out, 1);
             assert_eq!(waiting.notification.pending(), 1);
+        }
+    });
+}
+
+/// What the scheduler's lock guards in the model of a call: one caller, which
+/// waits for the answer through a reply object, and what became of it.
+struct Calling {
+    threads: Threads<1>,
+    reply: Reply,
+    answered: usize,
+    timed_out: usize,
+    /// Answers that found no caller.
+    lost: usize,
+}
+
+impl Calling {
+    /// The caller has been taken by a server, and waits for the answer: the
+    /// reply is bound to it. Returns the wait's epoch.
+    fn new() -> (Self, u64) {
+        let mut calling = Calling {
+            threads: Threads::new(),
+            reply: Reply::new(),
+            answered: 0,
+            timed_out: 0,
+            lost: 0,
+        };
+        calling.reply.arm(1, 0);
+        let epoch = calling.threads.begin_hold(0);
+        calling.reply.bind(0, 0);
+        (calling, epoch)
+    }
+
+    /// What `REPLY` does: answers the bound caller, if there is one.
+    fn answer(&mut self) -> bool {
+        match self.reply.state() {
+            ReplyState::Bound(caller) => {
+                self.threads.release_hold(caller);
+                self.reply.clear();
+                self.answered += 1;
+                true
+            }
+            _ => {
+                self.lost += 1;
+                false
+            }
+        }
+    }
+
+    /// What the scheduler does when an entry comes due.
+    fn timeout(&mut self, thread: usize, epoch: u64) {
+        if self.threads.is_waiting(thread, epoch) {
+            self.threads.release_hold(thread);
+            if self.reply.state() == ReplyState::Bound(thread) {
+                self.reply.clear();
+            }
+            self.timed_out += 1;
+        }
+    }
+}
+
+/// A caller waits for its answer with a deadline on core 0. Core 1's server
+/// answers while core 0's timer fires: whichever way they interleave, the
+/// caller is woken once, by one of them; the answer finds no caller exactly
+/// when the deadline won; and the reply object is free in the end.
+#[test]
+fn loom_a_reply_racing_a_deadline_wakes_once() {
+    check(|| {
+        let (calling, epoch) = Calling::new();
+        let timers = Arc::new(Timers::<1, 1>::new());
+        timers.insert(
+            0,
+            Entry {
+                deadline: 100,
+                thread: 0,
+                epoch,
+            },
+        );
+        let machine = Arc::new(SpinLock::new(calling));
+        let server = {
+            let machine = machine.clone();
+            thread::spawn(move || {
+                machine.lock().answer();
+            })
+        };
+        if let Some(entry) = timers.pop_due(0, 100) {
+            machine.lock().timeout(entry.thread, entry.epoch);
+        }
+        server.join().unwrap();
+        let calling = machine.lock();
+        assert_eq!(calling.answered + calling.timed_out, 1, "woken once");
+        assert_eq!(
+            calling.lost, calling.timed_out,
+            "lost exactly when it timed out"
+        );
+        assert!(!calling.threads.is_queued(0));
+        assert_eq!(calling.reply.state(), ReplyState::Idle);
+        assert_eq!(timers.earliest(0), None);
+    });
+}
+
+/// The deadline of a call that was answered, coming after the caller has
+/// called again, does not touch the new call, and the new call stays bound.
+#[test]
+fn loom_a_late_deadline_does_not_time_out_the_next_call() {
+    check(|| {
+        let (calling, first) = Calling::new();
+        let timers = Arc::new(Timers::<1, 1>::new());
+        timers.insert(
+            0,
+            Entry {
+                deadline: 100,
+                thread: 0,
+                epoch: first,
+            },
+        );
+        let machine = Arc::new(SpinLock::new(calling));
+        let server = {
+            let machine = machine.clone();
+            thread::spawn(move || {
+                let mut calling = machine.lock();
+                if calling.answer() {
+                    // Woken, it runs, and calls again with no deadline.
+                    calling.threads.begin_hold(0);
+                    calling.reply.arm(1, 0);
+                    calling.reply.bind(0, 0);
+                }
+            })
+        };
+        if let Some(entry) = timers.pop_due(0, 100) {
+            machine.lock().timeout(entry.thread, entry.epoch);
+        }
+        server.join().unwrap();
+        let calling = machine.lock();
+        if calling.answered == 1 {
+            assert_eq!(calling.timed_out, 0);
+            assert!(calling.threads.is_queued(0));
+            assert_eq!(calling.reply.state(), ReplyState::Bound(0));
+        } else {
+            assert_eq!(calling.timed_out, 1);
+            assert_eq!(calling.reply.state(), ReplyState::Idle);
+            assert_eq!(calling.lost, 1);
         }
     });
 }

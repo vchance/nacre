@@ -1,6 +1,6 @@
-//! The state machine behind `SEND`, `RECEIVE`, `SIGNAL` and `WAIT`: who waits
-//! on which endpoint or notification, in what order they are served, and which
-//! wake-ups are still wanted. It knows nothing of capabilities, address spaces
+//! The state machine behind `SEND`, `CALL`, `RECEIVE`, `SIGNAL` and `WAIT`: who
+//! waits on which endpoint, notification or reply object, in what order they
+//! are served, and which wake-ups are still wanted. It knows nothing of capabilities, address spaces
 //! or registers; the scheduler asks it questions and does what the answers
 //! imply. Portable, and generic over what a thread is: a thread is a number
 //! below `N`.
@@ -34,21 +34,43 @@ pub struct Transfer {
     pub rights: Rights,
 }
 
-/// What a blocked sender is sending.
+/// How many capabilities and data words a message carries.
+pub const CAPS: usize = 4;
+pub const WORDS: usize = 4;
+
+/// What a blocked sender or caller is sending.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Parcel {
-    pub message: u64,
-    pub transfer: Option<Transfer>,
+    /// The label and the flags the sender may set (`MOVE`).
+    pub info: u64,
+    pub words: [u64; WORDS],
+    /// Per position of the message's slots: the capability to give, if any.
+    pub transfers: [Option<Transfer>; CAPS],
     /// The badge of the capability it sends through.
     pub badge: u64,
+    /// Whether the sender is a caller, and so waits for the reply.
+    pub call: bool,
+    /// For a caller: how many capabilities its reply may carry.
+    pub accept: u8,
 }
 
 impl Parcel {
-    const EMPTY: Parcel = Parcel {
-        message: 0,
-        transfer: None,
+    pub const EMPTY: Parcel = Parcel {
+        info: 0,
+        words: [0; WORDS],
+        transfers: [None; CAPS],
         badge: 0,
+        call: false,
+        accept: 0,
     };
+
+    /// A message of one word and nothing else; for tests.
+    pub const fn word(message: u64) -> Parcel {
+        Parcel {
+            words: [message, 0, 0, 0],
+            ..Parcel::EMPTY
+        }
+    }
 }
 
 /// Which list a waiting thread is on.
@@ -58,6 +80,9 @@ enum Queued {
     Senders,
     Receivers,
     Waiters,
+    /// A caller whose message was taken: it waits for its reply, which is
+    /// bound to it in the reply object, not in a list.
+    Reply,
 }
 
 /// A thread's place in the list it waits in, and what it waits with.
@@ -201,6 +226,44 @@ impl<const N: usize> Threads<N> {
         }
     }
 
+    /// `thread`, which has just been taken out of a sender queue, as a caller
+    /// whose message was taken, waits on in the same wait: the epoch, and so
+    /// any deadline that was set for it, stays.
+    pub fn hold(&mut self, thread: usize) {
+        let link = &mut self.links[thread];
+        assert!(
+            !link.waiting && link.on == Queued::No,
+            "a thread waits once"
+        );
+        link.waiting = true;
+        link.on = Queued::Reply;
+    }
+
+    /// `thread` begins a wait for a reply now, as a caller whose message went
+    /// straight to a receiver. Returns the wait's epoch.
+    pub fn begin_hold(&mut self, thread: usize) -> u64 {
+        let link = &mut self.links[thread];
+        assert!(
+            !link.waiting && link.on == Queued::No,
+            "a thread waits once"
+        );
+        link.epoch += 1;
+        link.waiting = true;
+        link.on = Queued::Reply;
+        link.epoch
+    }
+
+    /// Ends the wait for a reply of `thread`; false if it was not in one.
+    pub fn release_hold(&mut self, thread: usize) -> bool {
+        let link = &mut self.links[thread];
+        if link.on != Queued::Reply {
+            return false;
+        }
+        link.on = Queued::No;
+        link.waiting = false;
+        true
+    }
+
     /// What `thread` is sending, if it waits as a sender.
     pub fn parcel(&self, thread: usize) -> Parcel {
         self.links[thread].parcel
@@ -310,6 +373,75 @@ impl Endpoint {
     /// Whether anyone waits here.
     pub fn is_idle(&self) -> bool {
         self.senders.is_empty() && self.receivers.is_empty()
+    }
+}
+
+/// Where a reply object stands.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReplyState {
+    /// Nobody waits to receive with it and no caller is bound to it.
+    Idle,
+    /// The thread waits to receive with it.
+    Armed(usize),
+    /// The thread called, and waits for the answer to be given through it.
+    Bound(usize),
+}
+
+/// What a server holds so that one caller at a time can be answered: it is
+/// armed when the server waits to receive with it, bound to the caller whose
+/// call it then takes, and idle again once the answer is given, the caller
+/// stops waiting for any reason, or the message was only sent.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Reply {
+    state: ReplyState,
+    /// How many capabilities the thread it is armed or bound for will take.
+    accept: u8,
+}
+
+impl Reply {
+    pub const fn new() -> Self {
+        Reply {
+            state: ReplyState::Idle,
+            accept: 0,
+        }
+    }
+
+    pub fn state(&self) -> ReplyState {
+        self.state
+    }
+
+    /// How many capabilities the armed receiver, or the bound caller, takes.
+    pub fn accept(&self) -> u8 {
+        self.accept
+    }
+
+    /// `receiver` waits to receive with it.
+    pub fn arm(&mut self, receiver: usize, accept: u8) {
+        assert_eq!(self.state, ReplyState::Idle, "only an idle reply is armed");
+        self.state = ReplyState::Armed(receiver);
+        self.accept = accept;
+    }
+
+    /// The call of `caller` was taken by the thread armed with it.
+    pub fn bind(&mut self, caller: usize, accept: u8) {
+        assert!(
+            !matches!(self.state, ReplyState::Bound(_)),
+            "a reply answers one caller"
+        );
+        self.state = ReplyState::Bound(caller);
+        self.accept = accept;
+    }
+
+    /// Nobody is armed or bound any longer.
+    pub fn clear(&mut self) {
+        self.state = ReplyState::Idle;
+        self.accept = 0;
+    }
+}
+
+impl Default for Reply {
+    fn default() -> Self {
+        Self::new()
     }
 }
 

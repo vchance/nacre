@@ -23,7 +23,12 @@ mod programs {
     pub const HEAP: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/heap"));
     pub const FUZZER: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/fuzzer"));
     pub const CLOCK: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/clock"));
+    pub const ECHO: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/echo"));
+    pub const CLIENT: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/client"));
 }
+
+/// How many `client` programs are started, which `echo` waits for.
+const CLIENTS: usize = 3;
 
 /// Pages each program may have the kernel use for it: 4 MiB.
 const BUDGET: usize = 1024;
@@ -93,16 +98,17 @@ fn load_programs(scheduler: &mut Scheduler) {
     let ring = scheduler.create(Object::memory(1, None).expect("out of memory"));
     let ready = scheduler.create(Object::notification());
     let space = scheduler.create(Object::notification());
+    let service = scheduler.create(Object::endpoint());
     // Slot order must match the constants in the programs. The consumer gets
     // only a way to receive; the producer hands it the rest.
-    let programs: [(&'static str, &[u8], usize, &[(ObjectId, Rights)]); 8] = [
+    let programs: [(&'static str, &[u8], usize, &[(ObjectId, Rights)]); 12] = [
         ("spinner", programs::SPINNER, 0, &[]),
         (
             "producer",
             programs::PRODUCER,
             0,
             &[
-                (channel, rights::SEND),
+                (channel, rights::SEND | rights::GRANT),
                 (ring, rights::ALL),
                 (ready, rights::ALL),
                 (space, rights::ALL),
@@ -126,6 +132,17 @@ fn load_programs(scheduler: &mut Scheduler) {
         ("fuzzer", programs::FUZZER, 0x5eed, &[]),
         ("fuzzer", programs::FUZZER, 0xc0ffee, &[]),
         ("clock", programs::CLOCK, 0, &[]),
+        // The server's argument is how many clients there are; each client's
+        // is its number.
+        (
+            "echo",
+            programs::ECHO,
+            CLIENTS,
+            &[(service, rights::RECEIVE)],
+        ),
+        ("client", programs::CLIENT, 1, &[(service, rights::SEND)]),
+        ("client", programs::CLIENT, 2, &[(service, rights::SEND)]),
+        ("client", programs::CLIENT, 3, &[(service, rights::SEND)]),
     ];
     for (name, image, argument, capabilities) in programs {
         let budget = scheduler.create(Object::budget(BUDGET));

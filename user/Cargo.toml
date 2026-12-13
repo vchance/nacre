@@ -45,3 +45,13 @@ bench = false
 name = "clock"
 test = false
 bench = false
+
+[[bin]]
+name = "echo"
+test = false
+bench = false
+
+[[bin]]
+name = "client"
+test = false
+bench = false

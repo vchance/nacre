@@ -66,9 +66,10 @@ numbers cores by affinity level 0), and it starts cores with PSCI through
                            host too (see Host tests)
       arch.rs              the trait that is the boundary with a machine
       cap.rs               capability tables and rights
-      object.rs            endpoints, notifications, memory, budgets
-      ipc.rs               who waits on which endpoint or notification, in what
-                           order, and which wake-ups are still wanted
+      object.rs            endpoints, notifications, reply objects, memory, budgets
+      ipc.rs               who waits on which endpoint, notification or reply
+                           object, in what order, and which wake-ups are still
+                           wanted
       timer.rs             the per-core deadline queues
       frames.rs            free memory allocator, page lists
       mm.rs                page table building
@@ -136,6 +137,19 @@ A system call takes eight argument words and returns eight, the status first
 and out in x0 to x7. On x86-64 the number is in rax, the arguments in rdi, rsi,
 rdx, r10, r8, r9, r12 and r13, and the results in rax, rdi, rsi, rdx, r10, r8,
 r9 and r12; SYSCALL takes rcx and r11 for the return address and flags.
+
+Programs talk through endpoints (`docs/ipc.md` sections 4.3 to 4.5). A message
+is a label, up to four capabilities and four data words. `CALL` (14) sends and
+waits for the answer; `SEND` (15) waits only for a server to take it;
+`RECEIVE` (16) takes a message with a reply object of the server's own;
+`REPLY` (17) answers the caller bound to a reply object; `REPLY_RECEIVE` (18)
+answers and receives again in one call. Reply objects are made with `CREATE`
+(kind 2), paid for like any object, and can only be moved. Every blocking call
+takes a deadline: absolute nanoseconds on `CLOCK`, 0 for "do not wait",
+`u64::MAX` for none. The old one-word `SEND` and `RECEIVE` (2 and 3) are
+retired. The `echo` and `client` programs are the example: three clients call
+the server a thousand times each, on several cores, and check every answer and
+the badge the server saw.
 
 The boot line `meltdown:` says whether the CPU declares itself immune to
 Meltdown (CSV3 on Arm, or a core Arm lists as unaffected; RDCL_NO or an AMD

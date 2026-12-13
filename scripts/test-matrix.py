@@ -182,6 +182,8 @@ def check(text, cores, arm=False):
         "[kernel] fuzzer killed: no system call 1000",
         "clock: timed out after",
         "clock: a deadline that has passed times out",
+        "consumer: was handed capabilities in slots",
+        "echo: answered 3000 calls from 3 clients",
         "all programs done, kernel still running",
     ]
     if "(x86_64)" in text:
@@ -210,6 +212,13 @@ def check(text, cores, arm=False):
         problems.append(f"clock waited {waited.group(1)} ms for a 10 ms deadline")
     if "clock: WRONG" in text:
         problems.append("the clock program saw a wrong answer")
+    # Three clients call the echo server 1000 times each, on whatever cores
+    # there are, and every answer, and the badge the server saw, is checked.
+    answered = len(re.findall(r"client: 1000 calls answered, badge 0xc11e000[123]", text))
+    if answered != 3:
+        problems.append(f"{answered} of 3 clients had all 1000 calls answered")
+    if "client: WRONG" in text or "echo: WRONG" in text:
+        problems.append("the echo server or a client saw a wrong answer")
     # The spinner never gives up the CPU: only the timer can take it away.
     spinner = re.search(r"spinner exited, preempted (\d+) times", text)
     if spinner and int(spinner.group(1)) == 0:

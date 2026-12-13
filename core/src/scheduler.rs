@@ -11,8 +11,9 @@
 //! A runnable process's saved registers travel with it in a queue; a blocked
 //! one's stay in its `Process`.
 //!
-//! Capabilities name three kinds of object (see `object.rs`). Endpoints carry a
-//! word and, optionally, a capability. Bulk data goes through rings in shared
+//! Capabilities name four kinds of object (see `object.rs`). Endpoints carry
+//! messages of four words and up to four capabilities, a call waits for its
+//! answer through a reply object. Bulk data goes through rings in shared
 //! memory with a notification for each direction (`user::channel`), as
 //! ARCHITECTURE.md section 9 describes. A capability given away is derived from
 //! the giver's, so the giver can revoke it, and every mapping made through it.
@@ -25,13 +26,13 @@ use crate::arch::Arch;
 use crate::cap::{self, Capability, ObjectId, Rights, rights};
 use crate::elf;
 use crate::frames::PageList;
-use crate::ipc::{Endpoint, Notification, Parcel, Threads};
+use crate::ipc::{CAPS, Endpoint, Notification, Parcel, Reply as ReplyObject, ReplyState, Threads};
 use crate::mm::{Kind, PAGE};
 use crate::object::{ChargeError, Object, Objects};
 use crate::space::{AddressSpace, MapError, USER_BASE, USER_END};
 use crate::timer::NEVER;
 
-pub const MAX_PROCESSES: usize = 8;
+pub const MAX_PROCESSES: usize = 16;
 /// How many words a system call takes and returns: every call has room for
 /// eight of each, and takes the ones it needs.
 pub const WORDS: usize = 8;
@@ -126,10 +127,8 @@ pub mod call {
     /// (address, length)
     pub const WRITE: u64 = 0;
     pub const EXIT: u64 = 1;
-    /// (endpoint, message, capability slot or NONE, rights to keep)
-    pub const SEND: u64 = 2;
-    /// (endpoint) -> (message, received slot or NONE, the sender's badge)
-    pub const RECEIVE: u64 = 3;
+    /// Retired: the numbers 2 and 3 were the one-word `SEND` and `RECEIVE`.
+    pub const RETIRED: [u64; 2] = [2, 3];
     /// (notification)
     pub const SIGNAL: u64 = 4;
     /// (notification, mask: 0 for every bit, -, deadline: the time to give up,
@@ -155,6 +154,30 @@ pub mod call {
     pub const DERIVE: u64 = 12;
     /// () -> nanoseconds on the monotonic clock
     pub const CLOCK: u64 = 13;
+    /// (endpoint | accept << 32, info, slots, deadline, m0..m3) -> (info,
+    /// slots, -, -, m0..m3) of the reply. Sends, then waits for the answer,
+    /// both until the deadline.
+    pub const CALL: u64 = 14;
+    /// As `CALL`, and returns only a status: waits only for a receiver.
+    pub const SEND: u64 = 15;
+    /// (endpoint | reply << 16 | accept << 32, -, -, deadline) -> (info,
+    /// slots, badge, m0..m3 at r4..r7)
+    pub const RECEIVE: u64 = 16;
+    /// (reply, info, slots, -, m0..m3): answers the caller bound to the reply.
+    pub const REPLY: u64 = 17;
+    /// `REPLY` then `RECEIVE`, with the arguments of both, in one call.
+    pub const REPLY_RECEIVE: u64 = 18;
+}
+
+/// The bits of a message's info word: the label below, flags above.
+pub mod info {
+    pub const LABEL: u64 = 0xffff_ffff;
+    /// Sent: the capabilities leave the sender's table instead of being derived.
+    pub const MOVE: u64 = 1 << 32;
+    /// Received: a reply is expected, through the reply object.
+    pub const CALLED: u64 = 1 << 33;
+    /// Received by `REPLY_RECEIVE`: the reply found no caller.
+    pub const REPLY_LOST: u64 = 1 << 34;
 }
 
 pub mod status {
@@ -169,10 +192,31 @@ pub mod status {
     pub const INVALID: u64 = 7;
     /// The deadline came before what the call waited for.
     pub const TIMED_OUT: u64 = 8;
+    /// The receiver of a message cannot take its capabilities: too many for
+    /// its `accept`, or no room in its table. The receiver is unaffected.
+    pub const REFUSED: u64 = 9;
 }
 
-/// No capability, in SEND's and RECEIVE's slot fields.
+/// No capability, in the slot field of a call that takes one slot.
 pub const NONE: u64 = u64::MAX;
+/// No capability, in one of the four 16-bit fields of a message's slots word.
+pub const NO_SLOT: u64 = 0xffff;
+/// The slots word of a message with no capabilities.
+pub const NO_SLOTS: u64 = u64::MAX;
+/// The most capabilities a receiver may say it takes.
+pub const MAX_ACCEPT: u64 = CAPS as u64;
+
+/// The four slots of a message's slots word.
+fn slot_fields(word: u64) -> [u64; CAPS] {
+    core::array::from_fn(|k| (word >> (16 * k)) & 0xffff)
+}
+
+/// The slots word that holds `slots`, each at its place.
+fn pack_slots(slots: [Option<u64>; CAPS]) -> u64 {
+    slots.iter().enumerate().fold(0, |word, (k, slot)| {
+        word | slot.unwrap_or(NO_SLOT) << (16 * k)
+    })
+}
 
 fn status_of(error: cap::Error) -> u64 {
     match error {
@@ -181,14 +225,18 @@ fn status_of(error: cap::Error) -> u64 {
     }
 }
 
-/// The results a call gives: the status, then up to three words. The others of
-/// the eight a program receives are zero.
-type Results = [u64; 4];
+/// The results a call gives: the status, then seven words.
+type Results = [u64; WORDS];
+
+/// The status and up to three more results, the others zero.
+fn short([status, first, second, third]: [u64; 4]) -> Results {
+    [status, first, second, third, 0, 0, 0, 0]
+}
 
 /// Results now, or `None` if the caller now waits and is answered later.
 type Reply = Result<Option<Results>, u64>;
 
-const DONE: Reply = Ok(Some([status::OK, 0, 0, 0]));
+const DONE: Reply = Ok(Some([status::OK, 0, 0, 0, 0, 0, 0, 0]));
 
 pub use crate::ipc::Transfer;
 
@@ -198,14 +246,19 @@ pub use crate::ipc::Transfer;
 pub enum State {
     Ready,
     Receiving(ObjectId),
+    /// In an endpoint's queue of senders, a caller among them.
     Sending(ObjectId),
     Waiting(ObjectId),
+    /// A caller whose message was taken, waiting for the reply object to be
+    /// used to answer it. It holds no capability to the reply object.
+    Calling(ObjectId),
 }
 
 impl State {
+    /// The object whose loss, with the last capability to it, ends the wait.
     fn object(self) -> Option<ObjectId> {
         match self {
-            State::Ready => None,
+            State::Ready | State::Calling(_) => None,
             State::Receiving(object) | State::Waiting(object) | State::Sending(object) => {
                 Some(object)
             }
@@ -239,6 +292,11 @@ pub struct Process<H: Host> {
     pub state: State,
     /// Whether it waits with a deadline, which will wake it.
     timed: bool,
+    /// While it waits to receive: the reply object it is armed with.
+    armed: Option<ObjectId>,
+    /// While it waits to receive: flags for what it will receive, as when
+    /// the reply that came with the call found no caller.
+    flags: u64,
 }
 
 fn is_endpoint<H: Host>(object: &Object<H>) -> bool {
@@ -251,6 +309,10 @@ fn is_budget<H: Host>(object: &Object<H>) -> bool {
 
 fn is_notification<H: Host>(object: &Object<H>) -> bool {
     matches!(object, Object::Notification(_))
+}
+
+fn is_reply<H: Host>(object: &Object<H>) -> bool {
+    matches!(object, Object::Reply(_))
 }
 
 fn is_memory<H: Host>(object: &Object<H>) -> bool {
@@ -399,6 +461,8 @@ impl<H: Host> Scheduler<H> {
             mappings: [None; MAX_MAPPINGS],
             state: State::Ready,
             timed: false,
+            armed: None,
+            flags: 0,
         });
         // Cores may still cache translations of the last process with its tag.
         H::started(index);
@@ -449,13 +513,14 @@ impl<H: Host> Scheduler<H> {
         self.processes[i].as_mut().expect("no such process")
     }
 
-    fn reply(&mut self, i: usize, [status, first, second, third]: Results) {
+    /// Sets the results of process `i`'s system call.
+    fn answer(&mut self, i: usize, values: Results) {
         let context = self
             .process(i)
             .context
             .as_mut()
             .expect("process is running");
-        H::set_result(context, [status, first, second, third, 0, 0, 0, 0]);
+        H::set_result(context, values);
     }
 
     /// Makes blocked process `i` runnable, with `values` as its system call's
@@ -464,7 +529,7 @@ impl<H: Host> Scheduler<H> {
         let process = self.process(i);
         process.state = State::Ready;
         process.timed = false;
-        self.reply(i, values);
+        self.answer(i, values);
         if self.current == Some(i) || self.ending_all {
             // Its own core runs on with it, or it is about to be ended.
             return;
@@ -485,6 +550,18 @@ impl<H: Host> Scheduler<H> {
     /// Ends process `i`: deletes its capabilities, frees its address space and
     /// gives its budget back what it used.
     pub fn end(&mut self, i: usize, why: fmt::Arguments) {
+        // A process that waits leaves what it waits in, and lets go of the
+        // reply object it is armed or bound with, so that a server can use
+        // that again. Nobody wakes it: it is ending.
+        if self.processes[i]
+            .as_ref()
+            .is_some_and(|p| p.state != State::Ready)
+        {
+            self.stop_waiting(i);
+            let process = self.process(i);
+            process.state = State::Ready;
+            process.timed = false;
+        }
         for slot in 0..cap::SLOTS {
             self.delete_capability(i, slot);
         }
@@ -502,7 +579,8 @@ impl<H: Host> Scheduler<H> {
         }
     }
 
-    pub fn syscall(&mut self, i: usize, number: u64, [a, b, c, d, ..]: [u64; WORDS]) {
+    pub fn syscall(&mut self, i: usize, number: u64, args: [u64; WORDS]) {
+        let [a, b, c, d, ..] = args;
         let reply = match number {
             call::WRITE => self.write(i, a, b),
             call::EXIT => {
@@ -511,8 +589,11 @@ impl<H: Host> Scheduler<H> {
                     format_args!("exited, {}", ExitDetail::<H>(i, PhantomData)),
                 );
             }
-            call::SEND => self.send(i, a, b, c, d),
-            call::RECEIVE => self.receive(i, a),
+            call::CALL => self.send(i, args, true),
+            call::SEND => self.send(i, args, false),
+            call::RECEIVE => self.receive(i, a, d),
+            call::REPLY => self.reply(i, args),
+            call::REPLY_RECEIVE => self.reply_receive(i, args),
             call::SIGNAL => self.signal(i, a),
             call::WAIT => self.wait(i, a, b, d),
             call::MAP => self.map(i, a, b),
@@ -522,13 +603,13 @@ impl<H: Host> Scheduler<H> {
             call::CREATE => self.create_object(i, a, b),
             call::DELETE => self.delete(i, a),
             call::DERIVE => self.derive_capability(i, a, b, c),
-            call::CLOCK => Ok(Some([status::OK, H::now(), 0, 0])),
+            call::CLOCK => Ok(Some(short([status::OK, H::now(), 0, 0]))),
             _ => return self.end(i, format_args!("killed: no system call {number}")),
         };
         match reply {
-            Ok(Some(values)) => self.reply(i, values),
+            Ok(Some(values)) => self.answer(i, values),
             Ok(None) => {}
-            Err(status) => self.reply(i, [status, 0, 0, 0]),
+            Err(status) => self.answer(i, short([status, 0, 0, 0])),
         }
     }
 
@@ -566,63 +647,292 @@ impl<H: Host> Scheduler<H> {
         DONE
     }
 
-    fn send(&mut self, i: usize, slot: u64, message: u64, give: u64, keep: Rights) -> Reply {
-        let sending = self.capability(i, slot, rights::SEND, is_endpoint::<H>)?;
-        let (endpoint, badge) = (sending.object, sending.badge);
-        let transfer = if give == NONE {
-            None
-        } else {
-            let given = self.process(i).capabilities.get(give).map_err(status_of)?;
-            Some(Transfer {
-                slot: give,
-                id: given.id,
-                rights: given.rights & keep,
-            })
-        };
+    /// `CALL` and `SEND`: `args` are the endpoint (low 16 bits; a call also
+    /// takes how many capabilities it will accept in the reply, from bit 32),
+    /// info, slots, deadline and four words.
+    fn send(&mut self, i: usize, args: [u64; WORDS], call: bool) -> Reply {
+        let [target, info, slots, deadline, w0, w1, w2, w3] = args;
+        let sending = self.capability(i, target & 0xffff, rights::SEND, is_endpoint::<H>)?;
+        let accept = (target >> 32) & 0xffff;
+        if call && accept > MAX_ACCEPT {
+            return Err(status::INVALID);
+        }
+        let parcel = self.parcel(
+            i,
+            sending.rights & rights::GRANT != 0,
+            [info, slots, w0, w1, w2, w3],
+            sending.badge,
+            call.then_some(accept as u8),
+        )?;
+        let endpoint = sending.object;
+        let expired = deadline != NEVER && deadline <= H::now();
+        // A call that is already late is not made: no answer could come in time.
+        if call && expired {
+            return Err(status::TIMED_OUT);
+        }
         let (queue, threads) = self.endpoint(endpoint);
         if let Some(receiver) = queue.receiver(threads) {
-            // If it cannot take the capability it keeps waiting.
-            let received = self.give(i, receiver, transfer)?;
+            let reply = self
+                .process(receiver)
+                .armed
+                .expect("a waiting receiver is armed");
+            // If it cannot take the capabilities it keeps waiting.
+            let taking = self.reply_object(reply).accept();
+            self.can_take(i, receiver, taking, &parcel.transfers)?;
             let (queue, threads) = self.endpoint(endpoint);
             queue.take_receiver(threads);
-            self.wake(receiver, [status::OK, message, received, badge]);
-            return DONE;
+            let landed = self.transfer(i, receiver, &parcel);
+            self.process(receiver).armed = None;
+            let mut flags = core::mem::take(&mut self.process(receiver).flags);
+            if call {
+                flags |= info::CALLED;
+                self.reply_object(reply).bind(i, parcel.accept);
+            } else {
+                self.reply_object(reply).clear();
+            }
+            self.wake(
+                receiver,
+                [
+                    status::OK,
+                    parcel.info & info::LABEL | flags,
+                    landed,
+                    parcel.badge,
+                    w0,
+                    w1,
+                    w2,
+                    w3,
+                ],
+            );
+            if !call {
+                return DONE;
+            }
+            // Its deadline now runs for the answer.
+            let epoch = self.threads.begin_hold(i);
+            self.process(i).state = State::Calling(reply);
+            self.set_deadline(i, epoch, deadline);
+            return Ok(None);
         }
-        let parcel = Parcel {
-            message,
-            transfer,
-            badge,
-        };
-        queue.queue_sender(threads, i, parcel);
+        // `deadline` 0 delivers only to a receiver that already waits.
+        if expired {
+            return Err(status::TIMED_OUT);
+        }
+        let (queue, threads) = self.endpoint(endpoint);
+        let epoch = queue.queue_sender(threads, i, parcel);
         self.process(i).state = State::Sending(endpoint);
+        self.set_deadline(i, epoch, deadline);
         Ok(None)
     }
 
-    fn receive(&mut self, i: usize, slot: u64) -> Reply {
-        let endpoint = self
-            .capability(i, slot, rights::RECEIVE, is_endpoint::<H>)?
-            .object;
-        // Longest waiting first; one whose capability cannot be taken is told
-        // so, and the next is tried.
+    /// Wakes `i` at `deadline`, if it is one: `epoch` is the wait it ends.
+    fn set_deadline(&mut self, i: usize, epoch: u64, deadline: u64) {
+        if deadline != NEVER {
+            let process = self.process(i);
+            process.timed = true;
+            H::deadline(process.last_core, i, epoch, deadline);
+        }
+    }
+
+    /// The message a call sends, checked: `words` are info, slots and the four
+    /// data words. `call` is the number of capabilities the reply may carry,
+    /// for a call.
+    fn parcel(
+        &mut self,
+        i: usize,
+        grant: bool,
+        [info, slots, w0, w1, w2, w3]: [u64; 6],
+        badge: u64,
+        call: Option<u8>,
+    ) -> Result<Parcel, u64> {
+        let moving = info & info::MOVE != 0;
+        let mut transfers = [None; CAPS];
+        for (k, slot) in slot_fields(slots).into_iter().enumerate() {
+            if slot == NO_SLOT {
+                continue;
+            }
+            if transfers
+                .iter()
+                .flatten()
+                .any(|t: &Transfer| t.slot == slot)
+            {
+                return Err(status::INVALID);
+            }
+            let capability = self.process(i).capabilities.get(slot).map_err(status_of)?;
+            // A reply goes where it is sent, and leaves where it was.
+            let is_reply = self
+                .objects
+                .get(capability.object)
+                .is_some_and(is_reply::<H>);
+            if is_reply && !moving {
+                return Err(status::NOT_PERMITTED);
+            }
+            transfers[k] = Some(Transfer {
+                slot,
+                id: capability.id,
+                rights: capability.rights,
+            });
+        }
+        if !grant && transfers.iter().any(Option::is_some) {
+            return Err(status::NOT_PERMITTED);
+        }
+        Ok(Parcel {
+            info: info & (info::LABEL | info::MOVE),
+            words: [w0, w1, w2, w3],
+            transfers,
+            badge,
+            call: call.is_some(),
+            accept: call.unwrap_or(0),
+        })
+    }
+
+    /// The reply object `id`, which the caller has checked is one.
+    fn reply_object(&mut self, id: ObjectId) -> &mut ReplyObject {
+        match self.objects.get_mut(id) {
+            Some(Object::Reply(reply)) => reply,
+            _ => unreachable!("checked to be a reply"),
+        }
+    }
+
+    /// The endpoint, reply object and number of capabilities a receiving call
+    /// names in its first word.
+    fn receiving(&self, i: usize, target: u64) -> Result<(ObjectId, u64, ObjectId, u8), u64> {
+        let endpoint = self.capability(i, target & 0xffff, rights::RECEIVE, is_endpoint::<H>)?;
+        let slot = (target >> 16) & 0xffff;
+        let reply = self.capability(i, slot, 0, is_reply::<H>)?;
+        let accept = (target >> 32) & 0xffff;
+        if accept > MAX_ACCEPT {
+            return Err(status::INVALID);
+        }
+        Ok((endpoint.object, slot, reply.object, accept as u8))
+    }
+
+    fn receive(&mut self, i: usize, target: u64, deadline: u64) -> Reply {
+        let (endpoint, _, reply, accept) = self.receiving(i, target)?;
+        if self.reply_object(reply).state() != ReplyState::Idle {
+            return Err(status::INVALID);
+        }
+        self.receive_on(i, endpoint, reply, accept, deadline, 0)
+    }
+
+    /// Takes the sender or caller that has waited longest, or waits for one
+    /// until `deadline`, armed with `reply`. `lost` is a flag to set in what
+    /// it receives.
+    fn receive_on(
+        &mut self,
+        i: usize,
+        endpoint: ObjectId,
+        reply: ObjectId,
+        accept: u8,
+        deadline: u64,
+        lost: u64,
+    ) -> Reply {
+        // Longest waiting first; one whose capabilities cannot be taken is
+        // told so, and the next is tried.
         loop {
             let (queue, threads) = self.endpoint(endpoint);
             let Some((sender, parcel)) = queue.take_sender(threads) else {
                 break;
             };
-            match self.give(sender, i, parcel.transfer) {
-                Ok(received) => {
-                    self.wake(sender, [status::OK, 0, 0, 0]);
-                    self.wake(i, [status::OK, parcel.message, received, parcel.badge]);
-                    // Answered already.
-                    return Ok(None);
+            match self.can_take(sender, i, accept, &parcel.transfers) {
+                Ok(()) => {
+                    let landed = self.transfer(sender, i, &parcel);
+                    let mut flags = lost;
+                    if parcel.call {
+                        // It waits on, for the answer, in the same wait.
+                        self.threads.hold(sender);
+                        self.process(sender).state = State::Calling(reply);
+                        self.reply_object(reply).bind(sender, parcel.accept);
+                        flags |= info::CALLED;
+                    } else {
+                        self.wake(sender, short([status::OK, 0, 0, 0]));
+                    }
+                    let [w0, w1, w2, w3] = parcel.words;
+                    return Ok(Some([
+                        status::OK,
+                        parcel.info & info::LABEL | flags,
+                        landed,
+                        parcel.badge,
+                        w0,
+                        w1,
+                        w2,
+                        w3,
+                    ]));
                 }
-                Err(status) => self.wake(sender, [status, 0, 0, 0]),
+                Err(status) => self.wake(sender, short([status, 0, 0, 0])),
             }
         }
+        // `deadline` 0 takes only what is there.
+        if deadline != NEVER && deadline <= H::now() {
+            return Err(status::TIMED_OUT);
+        }
         let (queue, threads) = self.endpoint(endpoint);
-        queue.queue_receiver(threads, i);
-        self.process(i).state = State::Receiving(endpoint);
+        let epoch = queue.queue_receiver(threads, i);
+        self.reply_object(reply).arm(i, accept);
+        let process = self.process(i);
+        process.state = State::Receiving(endpoint);
+        process.armed = Some(reply);
+        process.flags = lost;
+        self.set_deadline(i, epoch, deadline);
         Ok(None)
+    }
+
+    /// `REPLY`: answers the caller bound to the reply object in `w0`.
+    fn reply(&mut self, i: usize, args: [u64; WORDS]) -> Reply {
+        let [slot, info, slots, _, w0, w1, w2, w3] = args;
+        let reply = self.capability(i, slot, 0, is_reply::<H>)?.object;
+        let answer = self.parcel(i, true, [info, slots, w0, w1, w2, w3], 0, None)?;
+        if self.answer_caller(i, reply, &answer)? {
+            DONE
+        } else {
+            Err(status::GONE)
+        }
+    }
+
+    /// `REPLY_RECEIVE`: answers the caller bound to the reply object, if
+    /// there is one, and receives with it. Everything it checks is checked
+    /// before it does either.
+    fn reply_receive(&mut self, i: usize, args: [u64; WORDS]) -> Reply {
+        let [target, info, slots, deadline, w0, w1, w2, w3] = args;
+        let (endpoint, _, reply, accept) = self.receiving(i, target)?;
+        if matches!(self.reply_object(reply).state(), ReplyState::Armed(_)) {
+            return Err(status::INVALID);
+        }
+        let answer = self.parcel(i, true, [info, slots, w0, w1, w2, w3], 0, None)?;
+        let lost = if self.answer_caller(i, reply, &answer)? {
+            0
+        } else {
+            info::REPLY_LOST
+        };
+        self.receive_on(i, endpoint, reply, accept, deadline, lost)
+    }
+
+    /// Gives the caller bound to `reply` the answer `answer`, from `i`, and
+    /// wakes it. False if there is none, as when its deadline passed. A caller
+    /// that cannot take what the answer carries keeps waiting, and the
+    /// answerer is told `REFUSED`.
+    fn answer_caller(&mut self, i: usize, reply: ObjectId, answer: &Parcel) -> Result<bool, u64> {
+        let ReplyState::Bound(caller) = self.reply_object(reply).state() else {
+            return Ok(false);
+        };
+        let taking = self.reply_object(reply).accept();
+        self.can_take(i, caller, taking, &answer.transfers)?;
+        let landed = self.transfer(i, caller, answer);
+        self.threads.release_hold(caller);
+        self.reply_object(reply).clear();
+        let [w0, w1, w2, w3] = answer.words;
+        self.wake(
+            caller,
+            [
+                status::OK,
+                answer.info & info::LABEL,
+                landed,
+                0,
+                w0,
+                w1,
+                w2,
+                w3,
+            ],
+        );
+        Ok(true)
     }
 
     /// The queues of the endpoint `id`, which the caller has checked is one,
@@ -643,40 +953,68 @@ impl<H: Host> Scheduler<H> {
         }
     }
 
-    /// Gives process `receiver`, which waits, a capability derived from the
-    /// one in `transfer`, if there is one, and returns the slot it lands in,
-    /// or `NONE`. On failure `receiver` is not touched.
-    fn give(
+    /// Whether process `to`, which will take `accept` capabilities, can be
+    /// given the ones in `transfers` from process `from`: `REFUSED` if not,
+    /// and `GONE` or `NO_CAPABILITY` if one is not what it was when the send
+    /// began. Nothing is changed.
+    fn can_take(
         &mut self,
-        sender: usize,
-        receiver: usize,
-        transfer: Option<Transfer>,
-    ) -> Result<u64, u64> {
-        match transfer {
-            None => Ok(NONE),
-            Some(transfer) => Ok(self.derive(sender, transfer, receiver)? as u64),
+        from: usize,
+        to: usize,
+        accept: u8,
+        transfers: &[Option<Transfer>; CAPS],
+    ) -> Result<(), u64> {
+        for transfer in transfers.iter().flatten() {
+            let source = self
+                .process(from)
+                .capabilities
+                .get(transfer.slot)
+                .map_err(status_of)?;
+            if source.id != transfer.id {
+                return Err(status::GONE);
+            }
         }
+        let count = transfers.iter().flatten().count();
+        if count > usize::from(accept) || self.process(to).capabilities.free_slots() < count {
+            return Err(status::REFUSED);
+        }
+        Ok(())
     }
 
-    fn derive(&mut self, from: usize, transfer: Transfer, to: usize) -> Result<usize, u64> {
-        let source = self
-            .process(from)
-            .capabilities
-            .get(transfer.slot)
-            .map_err(status_of)?;
-        if source.id != transfer.id {
-            return Err(status::GONE);
+    /// Gives process `to` the capabilities of `parcel`, which `can_take` has
+    /// agreed to, and returns the slots word they land in: the position of
+    /// each is the one it had in the message. With `MOVE` the capability
+    /// itself changes hands, keeping its place in the tree, and mappings made
+    /// through it are removed; otherwise a child of it is made.
+    fn transfer(&mut self, from: usize, to: usize, parcel: &Parcel) -> u64 {
+        let moving = parcel.info & info::MOVE != 0;
+        let mut landed = [None; CAPS];
+        for (k, transfer) in parcel.transfers.iter().enumerate() {
+            let Some(transfer) = transfer else { continue };
+            let source = self
+                .process(from)
+                .capabilities
+                .get(transfer.slot)
+                .expect("checked by can_take");
+            let capability = if moving {
+                self.unmap_through(from, source.id);
+                self.process(from)
+                    .capabilities
+                    .remove(transfer.slot as usize);
+                source
+            } else {
+                self.objects.acquire(source.object);
+                self.last_id += 1;
+                source.derive(self.last_id, transfer.rights)
+            };
+            let slot = self
+                .process(to)
+                .capabilities
+                .insert(capability)
+                .expect("checked by can_take");
+            landed[k] = Some(slot as u64);
         }
-        if self.process(to).capabilities.is_full() {
-            return Err(status::FULL);
-        }
-        self.objects.acquire(source.object);
-        self.last_id += 1;
-        let capability = source.derive(self.last_id, transfer.rights);
-        self.process(to)
-            .capabilities
-            .insert(capability)
-            .map_err(status_of)
+        pack_slots(landed)
     }
 
     fn signal(&mut self, i: usize, slot: u64) -> Reply {
@@ -689,7 +1027,7 @@ impl<H: Host> Scheduler<H> {
             let (notification, threads) = self.notification(object);
             notification.next_waiter(threads)
         } {
-            self.wake(waiter, [status::OK, bits, 0, 0]);
+            self.wake(waiter, short([status::OK, bits, 0, 0]));
         }
         DONE
     }
@@ -703,7 +1041,7 @@ impl<H: Host> Scheduler<H> {
         let (notification, threads) = self.notification(object);
         let bits = notification.take(mask);
         if bits != 0 {
-            return Ok(Some([status::OK, bits, 0, 0]));
+            return Ok(Some(short([status::OK, bits, 0, 0])));
         }
         // A deadline already past means not to wait.
         if deadline != NEVER && deadline <= H::now() {
@@ -712,10 +1050,7 @@ impl<H: Host> Scheduler<H> {
         let epoch = notification.queue_waiter(threads, i, mask);
         let process = self.process(i);
         process.state = State::Waiting(object);
-        if deadline != NEVER {
-            process.timed = true;
-            H::deadline(process.last_core, i, epoch, deadline);
-        }
+        self.set_deadline(i, epoch, deadline);
         Ok(None)
     }
 
@@ -727,7 +1062,58 @@ impl<H: Host> Scheduler<H> {
             return;
         }
         self.stop_waiting(i);
-        self.wake(i, [status::TIMED_OUT, 0, 0, 0]);
+        self.wake(i, short([status::TIMED_OUT, 0, 0, 0]));
+    }
+
+    /// Checks that what processes wait in and what reply objects say agree:
+    /// a process that receives is the one its reply object is armed with, a
+    /// caller that waits is the one it is bound to, and the reverse. Panics
+    /// if not. For tests.
+    pub fn check_waits(&self) {
+        for (i, process) in self.processes.iter().enumerate() {
+            let Some(process) = process else { continue };
+            let state = |reply: ObjectId| match self.objects.get(reply) {
+                Some(Object::Reply(reply)) => reply.state(),
+                _ => panic!("a wait names an object that is not a reply"),
+            };
+            match process.state {
+                State::Receiving(_) => {
+                    let reply = process.armed.expect("a receiver is armed");
+                    assert_eq!(state(reply), ReplyState::Armed(i));
+                    assert!(self.threads.is_queued(i));
+                }
+                State::Calling(reply) => {
+                    assert_eq!(state(reply), ReplyState::Bound(i));
+                    assert!(self.threads.is_queued(i));
+                    assert!(process.armed.is_none());
+                }
+                State::Ready => {
+                    assert!(process.armed.is_none(), "a running process is not armed");
+                    assert_eq!(process.flags, 0);
+                    assert!(!self.threads.is_queued(i));
+                }
+                State::Sending(_) | State::Waiting(_) => {
+                    assert!(process.armed.is_none());
+                    assert!(self.threads.is_queued(i));
+                }
+            }
+        }
+        for (p, _, capability) in self.capabilities() {
+            let Some(Object::Reply(reply)) = self.objects.get(capability.object) else {
+                continue;
+            };
+            match reply.state() {
+                ReplyState::Idle => {}
+                ReplyState::Armed(t) => {
+                    let process = self.processes[t].as_ref().expect("an armed receiver");
+                    assert_eq!(process.armed, Some(capability.object), "held by {p}");
+                }
+                ReplyState::Bound(t) => {
+                    let process = self.processes[t].as_ref().expect("a bound caller");
+                    assert_eq!(process.state, State::Calling(capability.object));
+                }
+            }
+        }
     }
 
     /// Whether some process waits for a deadline, so that it will be woken
@@ -819,18 +1205,23 @@ impl<H: Host> Scheduler<H> {
             .capabilities
             .insert(capability)
             .map_err(status_of)?;
-        Ok(Some([status::OK, slot as u64, 0, 0]))
+        Ok(Some(short([status::OK, slot as u64, 0, 0])))
     }
 
-    /// A new endpoint or notification, paid for by the budget in `slot`: it
-    /// costs no pages of its own, only its share of a chunk.
+    /// A new endpoint, notification or reply object, paid for by the budget in
+    /// `slot`: it costs no pages of its own, only its share of a chunk. A
+    /// reply object's capability has no rights: it is held, not derived.
     fn create_object(&mut self, i: usize, slot: u64, kind: u64) -> Reply {
         let budget = self
             .capability(i, slot, rights::SPEND, is_budget::<H>)?
             .object;
         let (object, rights) = match kind {
-            0 => (Object::endpoint(), rights::SEND | rights::RECEIVE),
+            0 => (
+                Object::endpoint(),
+                rights::SEND | rights::RECEIVE | rights::GRANT,
+            ),
             1 => (Object::notification(), rights::SIGNAL | rights::WAIT),
+            2 => (Object::reply(), 0),
             _ => return Err(status::INVALID),
         };
         let object = self.create_charged(i, budget, 0, |_| Some(object))?;
@@ -840,7 +1231,7 @@ impl<H: Host> Scheduler<H> {
             .capabilities
             .insert(capability)
             .map_err(status_of)?;
-        Ok(Some([status::OK, slot as u64, 0, 0]))
+        Ok(Some(short([status::OK, slot as u64, 0, 0])))
     }
 
     /// A new capability for the object of the one in `slot`, with the rights
@@ -850,6 +1241,10 @@ impl<H: Host> Scheduler<H> {
     /// one is not permitted.
     fn derive_capability(&mut self, i: usize, slot: u64, keep: Rights, badge: u64) -> Reply {
         let source = self.process(i).capabilities.get(slot).map_err(status_of)?;
+        // A reply cannot be derived, so cannot be revoked apart from its object.
+        if self.objects.get(source.object).is_some_and(is_reply::<H>) {
+            return Err(status::NOT_PERMITTED);
+        }
         if self.process(i).capabilities.is_full() {
             return Err(status::FULL);
         }
@@ -864,7 +1259,7 @@ impl<H: Host> Scheduler<H> {
             .capabilities
             .insert(capability)
             .map_err(status_of)?;
-        Ok(Some([status::OK, slot as u64, 0, 0]))
+        Ok(Some(short([status::OK, slot as u64, 0, 0])))
     }
 
     /// Drops the capability in `slot`. What was derived from it stays, as if
@@ -873,7 +1268,7 @@ impl<H: Host> Scheduler<H> {
     fn delete(&mut self, i: usize, slot: u64) -> Reply {
         self.process(i).capabilities.get(slot).map_err(status_of)?;
         self.delete_capability(i, slot as usize);
-        Ok(Some([status::OK, 0, 0, 0]))
+        Ok(Some(short([status::OK, 0, 0, 0])))
     }
 
     /// Moves `pages` from the budget in `slot` to a new budget, given back
@@ -894,7 +1289,7 @@ impl<H: Host> Scheduler<H> {
             .capabilities
             .insert(capability)
             .map_err(status_of)?;
-        Ok(Some([status::OK, slot as u64, 0, 0]))
+        Ok(Some(short([status::OK, slot as u64, 0, 0])))
     }
 
     /// Charges `budget` for `cost`, then creates the object `make` returns, in
@@ -928,7 +1323,7 @@ impl<H: Host> Scheduler<H> {
             self.delete_capability(p, s);
             deleted += 1;
         }
-        Ok(Some([status::OK, deleted, 0, 0]))
+        Ok(Some(short([status::OK, deleted, 0, 0])))
     }
 
     fn capabilities(&self) -> impl Iterator<Item = (usize, usize, Capability)> + '_ {
@@ -956,20 +1351,7 @@ impl<H: Host> Scheduler<H> {
         let Some(capability) = self.process(p).capabilities.remove(slot) else {
             return;
         };
-        for k in 0..MAX_MAPPINGS {
-            let process = self.process(p);
-            let Some(mapping) = process.mappings[k].filter(|m| m.capability == capability.id)
-            else {
-                continue;
-            };
-            for page in 0..mapping.pages {
-                process.space.unmap(mapping.address + page * PAGE);
-            }
-            process.mappings[k] = None;
-            // Before the pages can be freed, no core may still reach them.
-            self.shootdown(p);
-            self.release(mapping.object);
-        }
+        self.unmap_through(p, capability.id);
         for process in self.processes.iter_mut().flatten() {
             process
                 .capabilities
@@ -984,19 +1366,82 @@ impl<H: Host> Scheduler<H> {
             && !process.capabilities.holds(capability.object)
         {
             self.stop_waiting(p);
-            self.wake(p, [status::GONE, 0, 0, 0]);
+            self.wake(p, short([status::GONE, 0, 0, 0]));
+        }
+        // The last capability to a reply object: whoever waits on it, to be
+        // armed or answered, will wait for ever.
+        if self.objects.references(capability.object) == 1
+            && self
+                .objects
+                .get(capability.object)
+                .is_some_and(is_reply::<H>)
+        {
+            self.drop_reply(capability.object);
         }
         self.release(capability.object);
     }
 
-    /// Takes process `p`, which waits, out of the queue it waits in.
-    fn stop_waiting(&mut self, p: usize) {
-        let object = self.process(p).state.object().expect("it waits");
-        match self.objects.get_mut(object) {
-            Some(Object::Endpoint(endpoint)) => endpoint.remove(&mut self.threads, p),
-            Some(Object::Notification(notification)) => notification.remove(&mut self.threads, p),
-            _ => unreachable!("a process waits on an endpoint or a notification"),
+    /// Removes every mapping process `p` made through the capability `id`.
+    fn unmap_through(&mut self, p: usize, id: u64) {
+        for k in 0..MAX_MAPPINGS {
+            let process = self.process(p);
+            let Some(mapping) = process.mappings[k].filter(|m| m.capability == id) else {
+                continue;
+            };
+            for page in 0..mapping.pages {
+                process.space.unmap(mapping.address + page * PAGE);
+            }
+            process.mappings[k] = None;
+            // Before the pages can be freed, no core may still reach them.
+            self.shootdown(p);
+            self.release(mapping.object);
+        }
+    }
+
+    /// The reply object goes: a server that waits to receive with it is told,
+    /// as is a caller waiting for it to answer.
+    fn drop_reply(&mut self, reply: ObjectId) {
+        let waiter = match self.reply_object(reply).state() {
+            ReplyState::Idle => return,
+            ReplyState::Armed(thread) | ReplyState::Bound(thread) => thread,
         };
+        self.stop_waiting(waiter);
+        self.wake(waiter, short([status::GONE, 0, 0, 0]));
+    }
+
+    /// Takes process `p`, which waits, out of what it waits in: the queue of
+    /// an endpoint or notification, or its place at a reply object, which
+    /// then answers no one.
+    fn stop_waiting(&mut self, p: usize) {
+        match self.process(p).state {
+            State::Ready => {}
+            State::Sending(object) | State::Receiving(object) => {
+                match self.objects.get_mut(object) {
+                    Some(Object::Endpoint(endpoint)) => endpoint.remove(&mut self.threads, p),
+                    _ => unreachable!("a process sends or receives on an endpoint"),
+                };
+                self.process(p).flags = 0;
+                if let Some(reply) = self.process(p).armed.take() {
+                    self.reply_object(reply).clear();
+                }
+            }
+            State::Waiting(object) => {
+                match self.objects.get_mut(object) {
+                    Some(Object::Notification(notification)) => {
+                        notification.remove(&mut self.threads, p)
+                    }
+                    _ => unreachable!("a process waits on a notification"),
+                };
+            }
+            State::Calling(reply) => {
+                self.threads.release_hold(p);
+                if let Some(Object::Reply(object)) = self.objects.get_mut(reply) {
+                    if object.state() == ReplyState::Bound(p) {
+                        object.clear();
+                    }
+                }
+            }
+        }
     }
 
     fn release(&mut self, object: ObjectId) {

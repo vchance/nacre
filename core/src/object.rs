@@ -16,7 +16,7 @@
 use crate::arch::Arch;
 use crate::cap::ObjectId;
 use crate::frames::{FrameBox, PageList};
-use crate::ipc::{Endpoint, Notification};
+use crate::ipc::{Endpoint, Notification, Reply};
 use crate::mm::PAGE;
 
 /// Objects in one chunk.
@@ -32,6 +32,8 @@ pub enum Object<A: Arch> {
     /// Bits that holders with the signal right set and a holder with the wait
     /// right collects, and the threads waiting for them.
     Notification(Notification),
+    /// What a server answers one caller through: see `ipc::Reply`.
+    Reply(Reply),
     /// Pages that holders with the read right can map, and the budget they
     /// were charged to, if any.
     Memory {
@@ -56,6 +58,10 @@ impl<A: Arch> Object<A> {
 
     pub fn notification() -> Self {
         Object::Notification(Notification::new())
+    }
+
+    pub fn reply() -> Self {
+        Object::Reply(Reply::new())
     }
 
     /// `count` zeroed pages, at most `PageList::<A>::MAX`; `None` if memory runs out.
@@ -148,6 +154,7 @@ impl<A: Arch> Objects<A> {
                     | Object::Budget { parent: None, .. }
                     | Object::Endpoint(_)
                     | Object::Notification(_)
+                    | Object::Reply(_)
             ),
             "charged objects are made with create_charged"
         );
@@ -193,6 +200,11 @@ impl<A: Arch> Objects<A> {
         }
         self.lowest_free = 0;
         self.kernel_room = None;
+    }
+
+    /// How many capabilities and mappings refer to the object; 0 if it is gone.
+    pub fn references(&self, id: ObjectId) -> usize {
+        self.entry(id).map_or(0, |entry| entry.references)
     }
 
     pub fn acquire(&mut self, id: ObjectId) {
