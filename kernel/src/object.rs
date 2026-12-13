@@ -132,7 +132,11 @@ impl Objects {
             let object = self.0[id.0].take().expect("no such object").object;
             let (budget, amount) = match &object {
                 Object::Memory { pages, budget } => (*budget, Object::memory_cost(pages.len())),
-                Object::Budget { left, total, parent } => {
+                Object::Budget {
+                    left,
+                    total,
+                    parent,
+                } => {
                     // Everything charged to it holds a reference, so has been
                     // freed and refunded by now.
                     assert_eq!(left, total, "budget destroyed with pages still charged");

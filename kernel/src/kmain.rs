@@ -47,7 +47,10 @@ pub fn kmain() -> ! {
     let _ = writeln!(arch::Console, "{cores} cores running");
 
     let before = frames::free_count();
-    load_programs(&mut SCHEDULER.lock());
+    let mut scheduler = SCHEDULER.lock();
+    scheduler.set_cores(cores);
+    load_programs(&mut scheduler);
+    drop(scheduler);
     STARTED.store(true, Release);
     process::run_core(&SCHEDULER, 0);
     while FINISHED.load(Acquire) < cores - 1 {

@@ -1,8 +1,14 @@
 //! Processes, their system calls, and a round-robin scheduler shared by every
 //! core. Portable.
 //!
-//! One lock covers all kernel work; programs themselves run on all cores at
-//! once. The design's per-core run queues (ARCHITECTURE.md section 8) come later.
+//! Each core has its own queue of runnable processes and its own lock, and an
+//! idle core steals from the others. Preempting a process touches only its
+//! core's queue. System calls still share one lock, since capabilities and
+//! objects are shared; after a call that does not block, the core goes back
+//! into the same process without queueing it.
+//!
+//! A runnable process's saved registers travel with it in a queue; a blocked
+//! one's stay in its `Process`.
 //!
 //! Capabilities name three kinds of object (see `object.rs`). Endpoints carry a
 //! word and, optionally, a capability. Bulk data goes through rings in shared
@@ -12,8 +18,8 @@
 #![forbid(unsafe_code)]
 
 use core::fmt::{self, Write};
-use core::sync::atomic::AtomicBool;
-use core::sync::atomic::Ordering::{Acquire, Relaxed, Release};
+use core::sync::atomic::Ordering::{Acquire, Relaxed, Release, SeqCst};
+use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize};
 
 use crate::arch::{self, Context, Trap};
 use crate::cap::{self, Capability, ObjectId, Rights, rights};
@@ -133,16 +139,14 @@ struct Process {
     /// How much of the budget its address space uses.
     charged: usize,
     space: AddressSpace,
-    /// Taken out while the process runs on a core.
+    /// Here while it is blocked, or while the kernel handles its system call;
+    /// in a queue or on a core while it is runnable.
     context: Option<Context>,
-    /// The core running it, if any.
-    core: Option<usize>,
-    /// Every core it has run on, one bit each.
-    cores: u64,
+    /// The core it last ran on, whose queue it goes back to when woken.
+    last_core: usize,
     capabilities: cap::Table,
     mappings: [Option<Mapping>; MAX_MAPPINGS],
     state: State,
-    preemptions: u64,
 }
 
 fn is_endpoint(object: &Object) -> bool {
@@ -166,26 +170,75 @@ pub struct Scheduler {
     objects: Objects,
     last_id: u64,
     clock: u64,
-    /// Where the round-robin search starts.
-    next: usize,
+    /// How many cores take work, for spreading new processes.
+    cores: usize,
+    /// The process whose system call is being handled.
+    current: Option<usize>,
+    /// Set while every process is being ended: none is queued again, since
+    /// its address space is about to be freed.
+    ending_all: bool,
 }
 
-/// Cores in a program right now. Cleared only after the core has switched back
-/// to the kernel's tables, so it then holds no stale entries for that program.
-static IN_USER: [AtomicBool; arch::MAX_CORES] = [const { AtomicBool::new(false) }; arch::MAX_CORES];
-
+/// A runnable process.
 struct Run {
     index: usize,
     root: usize,
     context: Context,
 }
 
-enum Next {
-    Run(Run),
-    /// Nothing is ready, but programs run elsewhere and may wake others.
-    Idle,
-    Done,
+struct Queue {
+    entries: [Option<Run>; MAX_PROCESSES],
+    head: usize,
+    length: usize,
 }
+
+impl Queue {
+    const fn new() -> Self {
+        Queue {
+            entries: [const { None }; MAX_PROCESSES],
+            head: 0,
+            length: 0,
+        }
+    }
+
+    fn push(&mut self, run: Run) {
+        // Each process is in at most one queue, so there is always room.
+        assert!(self.length < MAX_PROCESSES, "queue full");
+        self.entries[(self.head + self.length) % MAX_PROCESSES] = Some(run);
+        self.length += 1;
+    }
+
+    fn pop(&mut self) -> Option<Run> {
+        if self.length == 0 {
+            return None;
+        }
+        let run = self.entries[self.head].take();
+        self.head = (self.head + 1) % MAX_PROCESSES;
+        self.length -= 1;
+        run
+    }
+}
+
+static QUEUES: [SpinLock<Queue>; arch::MAX_CORES] =
+    [const { SpinLock::new(Queue::new()) }; arch::MAX_CORES];
+/// Cores holding a process taken from a queue: running it, or handling its
+/// system call. Only they can make others runnable.
+static BUSY: AtomicUsize = AtomicUsize::new(0);
+/// Per core: how many times it has left a program, counted once it has
+/// switched back to the kernel's tables.
+static EXITS: [AtomicU64; arch::MAX_CORES] = [const { AtomicU64::new(0) }; arch::MAX_CORES];
+/// Cores in a program right now. Cleared only after the core has switched back
+/// to the kernel's tables, so it then holds no stale entries for that program.
+static IN_USER: [AtomicBool; arch::MAX_CORES] = [const { AtomicBool::new(false) }; arch::MAX_CORES];
+const NOWHERE: usize = usize::MAX;
+/// Per process: the core running it, or `NOWHERE`; set before it runs, so a
+/// core unmapping its pages knows whom to interrupt.
+static RUNNING_ON: [AtomicUsize; MAX_PROCESSES] =
+    [const { AtomicUsize::new(NOWHERE) }; MAX_PROCESSES];
+/// Per process: every core it has run on, one bit each, and how often the
+/// timer took the CPU from it.
+static CORES: [AtomicU64; MAX_PROCESSES] = [const { AtomicU64::new(0) }; MAX_PROCESSES];
+static PREEMPTIONS: [AtomicU64; MAX_PROCESSES] = [const { AtomicU64::new(0) }; MAX_PROCESSES];
 
 /// Prints a set of cores as "0, 2".
 struct Cores(u64);
@@ -201,31 +254,114 @@ impl fmt::Display for Cores {
     }
 }
 
+/// A process from this core's queue, or else one stolen from another's.
+/// Counts the core as busy before the queue lock is let go.
+fn next_run(core: usize) -> Option<Run> {
+    (0..arch::MAX_CORES)
+        .map(|k| (core + k) % arch::MAX_CORES)
+        .find_map(|q| {
+            let mut queue = QUEUES[q].lock();
+            let run = queue.pop()?;
+            BUSY.fetch_add(1, SeqCst);
+            Some(run)
+        })
+}
+
+/// What a core does after handling a process's system call or fault.
+enum After {
+    /// It may run on.
+    Continue(Context),
+    /// It waits, or it is gone.
+    Stop,
+}
+
 /// Each core runs this until no process is left.
 pub fn run_core(scheduler: &SpinLock<Scheduler>, core: usize) {
     let kernel = arch::paging::active_root();
+    let mut current: Option<Run> = None;
     loop {
-        let next = scheduler.lock().take_next(core);
-        let Run {
-            index,
-            root,
-            mut context,
-        } = match next {
-            Next::Run(run) => run,
-            Next::Idle => {
+        let run = match current.take().or_else(|| next_run(core)) {
+            Some(run) => run,
+            None => {
+                if finished(scheduler) {
+                    return;
+                }
                 for _ in 0..256 {
                     core::hint::spin_loop();
                 }
                 continue;
             }
-            Next::Done => return,
         };
+        let Run {
+            index,
+            root,
+            mut context,
+        } = run;
+        // In this order, with `shootdown`: see there.
+        IN_USER[core].store(true, SeqCst);
+        RUNNING_ON[index].store(core, SeqCst);
+        CORES[index].fetch_or(1 << core, Relaxed);
         arch::paging::switch(root);
         let trap = arch::run(&mut context);
         arch::paging::switch(kernel);
+        EXITS[core].fetch_add(1, Release);
         IN_USER[core].store(false, Release);
-        scheduler.lock().finish(index, context, trap);
+        if let Trap::Interrupt = trap {
+            PREEMPTIONS[index].fetch_add(1, Relaxed);
+            RUNNING_ON[index].store(NOWHERE, SeqCst);
+            QUEUES[core].lock().push(Run {
+                index,
+                root,
+                context,
+            });
+            BUSY.fetch_sub(1, SeqCst);
+            continue;
+        }
+        let mut locked = scheduler.lock();
+        match locked.finish(index, context, trap, core) {
+            After::Continue(context) => {
+                current = Some(Run {
+                    index,
+                    root,
+                    context,
+                })
+            }
+            After::Stop => {
+                // Under the lock: once it is let go, another core may run it.
+                RUNNING_ON[index].store(NOWHERE, SeqCst);
+                drop(locked);
+                BUSY.fetch_sub(1, SeqCst);
+            }
+        }
     }
+}
+
+/// True once no process is left. If none can run, none runs and none is
+/// queued, whatever still waits never continues, and is ended.
+fn finished(scheduler: &SpinLock<Scheduler>) -> bool {
+    if BUSY.load(SeqCst) != 0 {
+        return false;
+    }
+    let mut locked = scheduler.lock();
+    // Every queue locked, after the scheduler, as everywhere: nothing can be
+    // queued or taken meanwhile.
+    let queues: [_; arch::MAX_CORES] = core::array::from_fn(|q| QUEUES[q].lock());
+    if BUSY.load(SeqCst) != 0 || queues.iter().any(|q| q.length > 0) {
+        return false;
+    }
+    drop(queues);
+    // Ending one may wake another; it must not be queued, as it is ended next.
+    locked.ending_all = true;
+    for i in 0..MAX_PROCESSES {
+        if locked.processes[i].is_some() {
+            locked.end(
+                i,
+                format_args!("stopped: waiting for something that cannot come"),
+            );
+        }
+    }
+    locked.ending_all = false;
+    true
 }
 
 impl Scheduler {
@@ -237,8 +373,15 @@ impl Scheduler {
             objects: Objects::new(),
             last_id: 0,
             clock: 0,
-            next: 0,
+            cores: 1,
+            current: None,
+            ending_all: false,
         }
+    }
+
+    /// Spreads new processes over the first `cores` cores' queues.
+    pub fn set_cores(&mut self, cores: usize) {
+        self.cores = cores.clamp(1, arch::MAX_CORES);
     }
 
     /// Ends every process and destroys every object, in place.
@@ -316,81 +459,76 @@ impl Scheduler {
             .insert_at(BUDGET_SLOT, capability)
             .expect("checked above");
         self.objects.acquire(budget);
+        let root = space.root();
+        let core = index % self.cores;
         self.processes[index] = Some(Process {
             name,
             budget,
             charged,
             space,
-            context: Some(Context::new(entry, STACK_TOP, argument)),
-            core: None,
-            cores: 0,
+            context: None,
+            last_core: core,
             capabilities: table,
             mappings: [None; MAX_MAPPINGS],
             state: State::Ready,
-            preemptions: 0,
+        });
+        RUNNING_ON[index].store(NOWHERE, SeqCst);
+        CORES[index].store(0, Relaxed);
+        PREEMPTIONS[index].store(0, Relaxed);
+        let context = Context::new(entry, STACK_TOP, argument);
+        QUEUES[core].lock().push(Run {
+            index,
+            root,
+            context,
         });
         Ok(())
     }
 
-    fn take_next(&mut self, core: usize) -> Next {
-        if let Some(i) = self.next_ready(self.next) {
-            self.next = i + 1;
-            let process = self.process(i);
-            process.core = Some(core);
-            process.cores |= 1 << core;
-            let context = process
-                .context
-                .take()
-                .expect("a ready process has its context");
-            let root = process.space.root();
-            IN_USER[core].store(true, Relaxed);
-            return Next::Run(Run {
-                index: i,
-                root,
-                context,
-            });
-        }
-        if self.processes.iter().flatten().any(|p| p.core.is_some()) {
-            return Next::Idle;
-        }
-        // Nothing runs and nothing is ready: whatever still waits never continues.
-        for i in 0..MAX_PROCESSES {
-            if self.processes[i].is_some() {
-                self.end(
-                    i,
-                    format_args!("stopped: waiting for something that cannot come"),
-                );
-            }
-        }
-        Next::Done
-    }
-
-    fn finish(&mut self, i: usize, context: Context, trap: Trap) {
+    /// Handles what brought process `i` back to the kernel on `core`.
+    fn finish(&mut self, i: usize, context: Context, trap: Trap, core: usize) -> After {
         let process = self.process(i);
         process.context = Some(context);
-        process.core = None;
+        process.last_core = core;
+        self.current = Some(i);
         match trap {
-            Trap::Interrupt => process.preemptions += 1,
+            Trap::Interrupt => unreachable!("preemption is handled without the lock"),
             Trap::Fault(fault) => self.end(i, format_args!("killed: {fault:x?}")),
             Trap::Syscall { number, args } => self.syscall(i, number, args),
+        }
+        self.current = None;
+        match &mut self.processes[i] {
+            Some(process) if matches!(process.state, State::Ready) => {
+                After::Continue(process.context.take().expect("its context is here"))
+            }
+            _ => After::Stop,
         }
     }
 
     /// Makes sure no core can still reach pages just unmapped from process `p`.
     /// Its core leaves the program at once and holds no stale entries after.
+    ///
+    /// A core about to run `p` marks itself in a program, then records where
+    /// `p` runs, then switches tables, all sequentially consistent. So either
+    /// this sees that core, and waits until it has left the program, or that
+    /// core's switch comes after the unmapping, and it walks the new tables.
     fn shootdown(&self, p: usize) {
-        if let Some(core) = self.processes[p].as_ref().and_then(|p| p.core) {
-            arch::interrupt_core(core);
-            while IN_USER[core].load(Acquire) {
-                core::hint::spin_loop();
-            }
+        core::sync::atomic::fence(SeqCst);
+        let core = RUNNING_ON[p].load(SeqCst);
+        if core == NOWHERE
+            || self
+                .current
+                .is_some_and(|i| RUNNING_ON[i].load(SeqCst) == core)
+        {
+            // Not running, or it is this core, which is in the kernel.
+            return;
         }
-    }
-
-    fn next_ready(&self, from: usize) -> Option<usize> {
-        (0..MAX_PROCESSES)
-            .map(|k| (from + k) % MAX_PROCESSES)
-            .find(|&i| matches!(&self.processes[i], Some(p) if matches!(p.state, State::Ready) && p.context.is_some()))
+        // It may leave and enter a program again before this looks, so wait
+        // for either it being out or it having left once since.
+        let exits = EXITS[core].load(Acquire);
+        arch::interrupt_core(core);
+        while IN_USER[core].load(Acquire) && EXITS[core].load(Acquire) == exits {
+            core::hint::spin_loop();
+        }
     }
 
     fn process(&mut self, i: usize) -> &mut Process {
@@ -409,9 +547,26 @@ impl Scheduler {
             .set_result(values);
     }
 
+    /// Makes blocked process `i` runnable, with `values` as its system call's
+    /// result, on the queue of the core it last ran on.
     fn wake(&mut self, i: usize, values: [u64; 3]) {
         self.process(i).state = State::Ready;
         self.reply(i, values);
+        if self.current == Some(i) || self.ending_all {
+            // Its own core runs on with it, or it is about to be ended.
+            return;
+        }
+        let process = self.process(i);
+        let context = process
+            .context
+            .take()
+            .expect("a blocked process has its context");
+        let run = Run {
+            index: i,
+            root: process.space.root(),
+            context,
+        };
+        QUEUES[process.last_core].lock().push(run);
     }
 
     fn end(&mut self, i: usize, why: fmt::Arguments) {
@@ -433,8 +588,8 @@ impl Scheduler {
         let reply = match number {
             call::WRITE => self.write(i, a, b),
             call::EXIT => {
-                let process = self.process(i);
-                let (preemptions, cores) = (process.preemptions, Cores(process.cores));
+                let preemptions = PREEMPTIONS[i].load(Relaxed);
+                let cores = Cores(CORES[i].load(Relaxed));
                 return self.end(
                     i,
                     format_args!("exited, preempted {preemptions} times, ran on cores {cores}"),
