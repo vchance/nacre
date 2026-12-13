@@ -130,11 +130,33 @@ pub fn start_cores() -> usize {
     if page == 0 {
         return 1;
     }
+    let mut ids = [0u32; MAX_CORES - 1];
+    match super::acpi::other_processors(timer::boot_apic_id(), &mut ids) {
+        Some(total) => {
+            let wanted = total.min(MAX_CORES - 1);
+            if wanted == 0 {
+                return 1;
+            }
+            timer::wake(&ids[..wanted], page);
+            // Exactly these cores are coming; give each a second, as in an
+            // emulator on a busy host a started core can wait long for a thread.
+            for _ in 0..wanted * 1000 {
+                if COUNT.load(Acquire) as usize >= wanted {
+                    break;
+                }
+                timer::delay_us(1_000);
+            }
+            1 + (COUNT.load(Acquire) as usize).min(wanted)
+        }
+        None => start_unlisted(page),
+    }
+}
+
+/// Without ACPI nothing says how many cores there are, so start all and wait
+/// for them to stop arriving. The first may take a while; a machine with one
+/// core pays the full second once, at boot.
+fn start_unlisted(page: usize) -> usize {
     timer::wake_others(page);
-    // Nothing says how many cores there are without parsing ACPI, so wait for
-    // them to stop arriving. The first may take a while: in an emulator on a
-    // busy host, a started core can wait long for a host thread. A machine
-    // with one core pays the full second once, at boot.
     for _ in 0..100 {
         if COUNT.load(Acquire) != 0 {
             break;

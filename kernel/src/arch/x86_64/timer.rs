@@ -282,6 +282,28 @@ pub fn wake_others(page: usize) {
     }
 }
 
+/// The APIC ID of the core this runs on.
+pub fn boot_apic_id() -> u32 {
+    apic_id()
+}
+
+/// INIT, then two start-up interrupts pointing at `page`, to each of the cores
+/// with these APIC IDs. Ones the mode cannot address are skipped.
+pub fn wake(ids: &[u32], page: usize) {
+    let x2 = X2APIC.load(Relaxed);
+    let ok = |id: &u32| x2 || *id < 0xff;
+    for id in ids.iter().filter(|i| ok(i)) {
+        send(*id, 0x4500);
+    }
+    delay_us(10_000);
+    for _ in 0..2 {
+        for id in ids.iter().filter(|i| ok(i)) {
+            send(*id, 0x4600 | (page >> 12) as u32);
+        }
+        delay_us(200);
+    }
+}
+
 /// Roughly `us` microseconds: a write to port 0x80 takes about one.
 pub fn delay_us(us: u32) {
     for _ in 0..us {
