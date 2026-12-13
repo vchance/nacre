@@ -2,6 +2,7 @@
 //! tests, which run many random cases and shrink a failure to a small one.
 
 mod cap;
+mod closed;
 mod elf;
 mod fast;
 mod frames;

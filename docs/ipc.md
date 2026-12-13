@@ -569,7 +569,7 @@ another still has its page tables active.
 
 | Event | Caller sees | Server sees |
 |---|---|---|
-| Server dies before receiving | `GONE`. Decided (owner, 2026-12-13): an endpoint knows whether any capability with `RECEIVE` rights to it remains; when the last goes (the server died or dropped it), every queued caller wakes with `GONE`, and later calls return `GONE` at once. Not yet built: today callers wait for ever, or until their deadline | — |
+| Server dies before receiving | `GONE`. Decided (owner, 2026-12-13): an endpoint knows whether any capability with `RECEIVE` rights to it remains; when the last goes (the server died, dropped it, or it was revoked), every queued caller and sender wakes with `GONE`, and later `CALL` and `SEND` return `GONE` at once, whatever their deadline. The count is kept under the global lock where capabilities are made and deleted; the closed flag is in the endpoint, under its lock. A closed endpoint never reopens, since no capability can gain `RECEIVE`. An endpoint that never had a receiver is not closed | — |
 | Server dies while handling | `GONE`; donated context returned | — |
 | Caller dies while queued | — | Nothing; it is removed from the queue |
 | Caller dies while being served | — | Donated context gone, server continues on its home context; `REPLY` returns `GONE` (or `REPLY_LOST` on `REPLY_RECEIVE`) |
