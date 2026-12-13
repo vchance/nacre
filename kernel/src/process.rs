@@ -166,7 +166,13 @@ pub fn run_core(scheduler: &Scheduler, core: usize) {
         let trap = arch::run(&mut context);
         SHOOTDOWN.leave(core);
         if let Trap::Interrupt = trap {
-            PREEMPTIONS[index].fetch_add(1, Relaxed);
+            // Whether the timer was what interrupted, judged by the time it
+            // was set for, which is forgotten below. If that is not known,
+            // assume it was.
+            let timer_fired = armed.is_none_or(|time| arch::now_ns() >= time);
+            if timer_fired {
+                PREEMPTIONS[index].fetch_add(1, Relaxed);
+            }
             SHOOTDOWN.stopped(index);
             arch::paging::deactivate();
             loaded = None;
@@ -175,16 +181,25 @@ pub fn run_core(scheduler: &Scheduler, core: usize) {
             if slice_end.is_some_and(|end| arch::now_ns() >= end) {
                 slice_end = None;
             }
-            // Back of its own queue, and the next piece of work, usually this
-            // process again.
-            current = QUEUES.requeue(
-                core,
-                Run {
-                    index,
-                    root,
-                    context,
-                },
-            );
+            let run = Run {
+                index,
+                root,
+                context,
+            };
+            // Only the timer takes the CPU. A kick, or a shootdown, that came
+            // first just makes the core look at its queue: the program goes to
+            // the back of it only if something is waiting there, and otherwise
+            // keeps its place and the rest of its slice. When the owner's
+            // scheduling-context model (ARCHITECTURE.md section 8) is built,
+            // this becomes a comparison of the priorities and budgets of the
+            // woken thread and the running one, not of queue lengths.
+            current = if timer_fired || QUEUES.queued(core) > 0 {
+                // Back of its own queue, and the next piece of work, usually
+                // this process again.
+                QUEUES.requeue(core, run)
+            } else {
+                Some(run)
+            };
             continue;
         }
         let event = match trap {

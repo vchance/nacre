@@ -29,12 +29,16 @@ OUT = os.path.join(ROOT, "target", "matrix")
 ARM_TARGET = "aarch64-unknown-none-softfloat"
 X86_TARGET = "x86_64-unknown-uefi"
 ARM_KERNEL = os.path.join(ROOT, "target", ARM_TARGET, "debug", "kernel")
+ARM_KERNEL_RELEASE = os.path.join(ROOT, "target", ARM_TARGET, "release", "kernel")
 # The flat Arm64 Image made from it, which is what the Arm machines load.
 ARM_IMAGE = os.path.join(OUT, "kernel.img")
+ARM_IMAGE_RELEASE = os.path.join(OUT, "kernel-release.img")
 # QEMU's raspi4b passes only legacy ATAGS, so it is given a device tree.
 RASPI_DTB = os.path.join(OUT, "raspi4b.dtb")
 X86_KERNEL = os.path.join(ROOT, "target", X86_TARGET, "debug", "kernel.efi")
+X86_KERNEL_RELEASE = os.path.join(ROOT, "target", X86_TARGET, "release", "kernel.efi")
 STICK = os.path.join(OUT, "stick.img")
+STICK_RELEASE = os.path.join(OUT, "stick-release.img")
 MAX_CORES = 8
 
 ESP_TYPE = uuid.UUID("c12a7328-f81f-11d2-ba4b-00a0c93ec93b")
@@ -49,25 +53,32 @@ def qemu_share():
 
 
 def build():
-    for target in (ARM_TARGET, X86_TARGET):
-        subprocess.run(["cargo", "build", "-q", "-p", "kernel", "--target", target], cwd=ROOT, check=True)
+    # Release kernels differ in LTO, inlining and overflow checks, so a few
+    # machines boot them too.
+    for flags in ([], ["--release"]):
+        for target in (ARM_TARGET, X86_TARGET):
+            subprocess.run(["cargo", "build", "-q", "-p", "kernel", "--target", target, *flags],
+                           cwd=ROOT, check=True)
 
 
 def make_arm_files():
     """The Arm kernel as an Image, and the device tree for raspi4b."""
     os.makedirs(OUT, exist_ok=True)
-    subprocess.run([sys.executable, os.path.join(ROOT, "scripts", "make-image.py"), ARM_KERNEL, ARM_IMAGE],
-                   check=True)
+    for kernel, image in ((ARM_KERNEL, ARM_IMAGE), (ARM_KERNEL_RELEASE, ARM_IMAGE_RELEASE)):
+        subprocess.run([sys.executable, os.path.join(ROOT, "scripts", "make-image.py"), kernel, image],
+                       check=True)
     subprocess.run(["dtc", "-q", "-I", "dts", "-O", "dtb", "-o", RASPI_DTB,
                     os.path.join(ROOT, "scripts", "raspi4b.dts")], check=True)
 
 
-def make_stick():
+def make_stick(kernel=None, stick=None):
     """A 64 MiB GPT disk with one FAT32 EFI system partition holding the kernel."""
+    kernel = kernel or X86_KERNEL
+    stick = stick or STICK
     with tempfile.TemporaryDirectory() as staging, tempfile.TemporaryDirectory() as scratch:
         boot = os.path.join(staging, "EFI", "BOOT")
         os.makedirs(boot)
-        shutil.copy(X86_KERNEL, os.path.join(boot, "BOOTX64.EFI"))
+        shutil.copy(kernel, os.path.join(boot, "BOOTX64.EFI"))
         base = os.path.join(scratch, "stick")
         subprocess.run(
             ["hdiutil", "create", "-quiet", "-size", "64m", "-fs", "MS-DOS FAT32", "-volname", "NACRE",
@@ -75,8 +86,8 @@ def make_stick():
             check=True,
         )
         os.makedirs(OUT, exist_ok=True)
-        shutil.move(base + ".cdr", STICK)
-    mark_efi_system_partition(STICK)
+        shutil.move(base + ".cdr", stick)
+    mark_efi_system_partition(stick)
 
 
 def mark_efi_system_partition(path, sector=512):
@@ -100,14 +111,14 @@ def mark_efi_system_partition(path, sector=512):
             disk.write(header)
 
 
-def x86(name, cores, smp=None, machine="q35", memory="256M", cpu=None, note=""):
+def x86(name, cores, smp=None, machine="q35", memory="256M", cpu=None, note="", release=False):
     share = qemu_share()
     command = [
         "qemu-system-x86_64", "-machine", machine, "-smp", smp or str(cores), "-m", memory,
         "-nographic", "-net", "none", "-no-reboot",
         "-drive", f"if=pflash,format=raw,readonly=on,file={share}/edk2-x86_64-code.fd",
         "-device", "qemu-xhci",
-        "-drive", f"if=none,id=stick,format=raw,snapshot=on,file={STICK}",
+        "-drive", f"if=none,id=stick,format=raw,snapshot=on,file={STICK_RELEASE if release else STICK}",
         "-device", "usb-storage,drive=stick,removable=on",
     ]
     if cpu:
@@ -116,13 +127,13 @@ def x86(name, cores, smp=None, machine="q35", memory="256M", cpu=None, note=""):
 
 
 def arm(name, cores, smp=None, gic=2, cpu="cortex-a76", accel=None, machine="virt", memory="128M",
-        supported=True, note="", el2=False):
+        supported=True, note="", el2=False, release=False):
     if machine == "virt":
         machine = f"virt,gic-version={gic}" + (",virtualization=on" if el2 else "")
     # QEMU's virt machine allows at most 8 cores with GICv2, 123 with GICv3.
     command = [
         "qemu-system-aarch64", "-machine", machine, "-cpu", cpu, "-smp", smp or str(cores),
-        "-m", memory, "-nographic", "-no-reboot", "-kernel", ARM_IMAGE,
+        "-m", memory, "-nographic", "-no-reboot", "-kernel", ARM_IMAGE_RELEASE if release else ARM_IMAGE,
     ]
     if machine == "raspi4b":
         command += ["-dtb", RASPI_DTB]
@@ -154,6 +165,11 @@ def machines():
         arm("arm-hvf-1", 1, gic=3, cpu="host", accel="hvf", note="real Apple core, one core: calls take the fast path"),
         arm("arm-hvf-4", 4, gic=3, cpu="host", accel="hvf", note="real Apple cores, real memory ordering"),
         arm("arm-hvf-8", 8, gic=3, cpu="host", accel="hvf", note="real Apple cores, real memory ordering"),
+        # The release kernel, built with LTO and without debug assertions.
+        x86("x86-usb-q35-4-release", 4, release=True, note="release kernel"),
+        arm("arm-virt-4-release", 4, release=True, note="release kernel"),
+        arm("arm-hvf-4-release", 4, gic=3, cpu="host", accel="hvf", release=True,
+            note="release kernel on real Apple cores"),
         arm("arm-raspi4b", 4, machine="raspi4b", cpu="cortex-a72", memory="2G",
             note="Raspberry Pi 4: starts at EL2, spin-table cores, device tree from x0"),
     ]
@@ -283,6 +299,7 @@ def main():
     if not args.no_build:
         build()
     make_stick()
+    make_stick(X86_KERNEL_RELEASE, STICK_RELEASE)
     make_arm_files()
     chosen = [m for m in machines() if not args.only or args.only in m["name"]]
     work = [(m, a if args.repeat > 1 else 0) for m in chosen for a in range(1, args.repeat + 1)]
