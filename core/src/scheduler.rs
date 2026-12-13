@@ -582,19 +582,23 @@ impl<H: Host> Scheduler<H> {
     /// Loads `image`, gives it `capabilities` in its first slots and `budget`
     /// in `BUDGET_SLOT`, and makes it ready to start with `argument` in its
     /// first argument register. The budget pays for its address space.
+    ///
+    /// Each capability is (object, rights, badge); a badge of zero is none.
+    /// Badges given here are the boot code's to choose, and, being set, cannot
+    /// be changed by the program (`DERIVE` sets a badge only once).
     pub fn spawn(
         &self,
         name: &'static str,
         image: &[u8],
         argument: usize,
-        capabilities: &[(ObjectId, Rights)],
+        capabilities: &[(ObjectId, Rights, u64)],
         budget: ObjectId,
     ) -> Result<(), &'static str> {
         let mut slow = self.lock_slow(None);
         slow.view().spawn(
             name,
             argument,
-            capabilities,
+            capabilities.iter().copied(),
             budget,
             |space| {
                 let entry = elf::load(image, space)?;
@@ -619,7 +623,13 @@ impl<H: Host> Scheduler<H> {
     ) -> Result<(), &'static str> {
         let mut slow = self.lock_slow(None);
         slow.view()
-            .spawn(name, 0, capabilities, budget, |_| Ok(0))
+            .spawn(
+                name,
+                0,
+                capabilities.iter().map(|&(object, rights)| (object, rights, 0)),
+                budget,
+                |_| Ok(0),
+            )
     }
 
     /// Gives process `to` a capability derived from the one in slot `slot` of
@@ -1795,7 +1805,7 @@ impl<H: Host> Locked<'_, '_, H> {
         &mut self,
         name: &'static str,
         argument: usize,
-        capabilities: &[(ObjectId, Rights)],
+        capabilities: impl ExactSizeIterator<Item = (ObjectId, Rights, u64)>,
         budget: ObjectId,
         load: impl FnOnce(&mut AddressSpace<H>) -> Result<usize, &'static str>,
     ) -> Result<(), &'static str> {
@@ -1819,8 +1829,11 @@ impl<H: Host> Locked<'_, '_, H> {
             return Err("over its budget");
         }
         let mut table = cap::Table::new();
-        for &(object, rights) in capabilities {
-            let capability = self.new_capability(object, rights, None);
+        for (object, rights, badge) in capabilities {
+            let capability = Capability {
+                badge,
+                ..self.new_capability(object, rights, None)
+            };
             table.insert(capability).expect("checked above");
         }
         let capability = self.new_capability(budget, rights::SPEND, None);

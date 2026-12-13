@@ -98,24 +98,26 @@ fn load_programs(scheduler: &Scheduler) {
     let service = scheduler.create(Object::endpoint());
     // Slot order must match the constants in the programs. The consumer gets
     // only a way to receive; the producer hands it the rest.
-    let programs: [(&'static str, &[u8], usize, &[(ObjectId, Rights)]); 12] = [
+    /// Client n's badge is this plus n; `client` checks the server saw it.
+    const CLIENT_BADGE: u64 = 0xc11e_0000;
+    let programs: [(&'static str, &[u8], usize, &[(ObjectId, Rights, u64)]); 12] = [
         ("spinner", programs::SPINNER, 0, &[]),
         (
             "producer",
             programs::PRODUCER,
             0,
             &[
-                (channel, rights::SEND | rights::GRANT),
-                (ring, rights::ALL),
-                (ready, rights::ALL),
-                (space, rights::ALL),
+                (channel, rights::SEND | rights::GRANT, 0),
+                (ring, rights::ALL, 0),
+                (ready, rights::ALL, 0),
+                (space, rights::ALL, 0),
             ],
         ),
         (
             "consumer",
             programs::CONSUMER,
             0,
-            &[(channel, rights::RECEIVE)],
+            &[(channel, rights::RECEIVE, 0)],
         ),
         // Hand it the address of kernel code to try to read.
         (
@@ -130,16 +132,17 @@ fn load_programs(scheduler: &Scheduler) {
         ("fuzzer", programs::FUZZER, 0xc0ffee, &[]),
         ("clock", programs::CLOCK, 0, &[]),
         // The server's argument is how many clients there are; each client's
-        // is its number.
+        // is its number. Each client's capability carries a badge the kernel
+        // chose, which the server sees and the client cannot change.
         (
             "echo",
             programs::ECHO,
             CLIENTS,
-            &[(service, rights::RECEIVE)],
+            &[(service, rights::RECEIVE, 0)],
         ),
-        ("client", programs::CLIENT, 1, &[(service, rights::SEND)]),
-        ("client", programs::CLIENT, 2, &[(service, rights::SEND)]),
-        ("client", programs::CLIENT, 3, &[(service, rights::SEND)]),
+        ("client", programs::CLIENT, 1, &[(service, rights::SEND, CLIENT_BADGE + 1)]),
+        ("client", programs::CLIENT, 2, &[(service, rights::SEND, CLIENT_BADGE + 2)]),
+        ("client", programs::CLIENT, 3, &[(service, rights::SEND, CLIENT_BADGE + 3)]),
     ];
     for (name, image, argument, capabilities) in programs {
         let budget = scheduler.create(Object::budget(BUDGET));

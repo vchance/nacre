@@ -133,8 +133,12 @@ impl Rig {
         budget: ObjectId,
     ) -> Result<usize, &'static str> {
         let started = self.world.started().len();
+        let unbadged: std::vec::Vec<_> = capabilities
+            .iter()
+            .map(|&(object, rights)| (object, rights, 0))
+            .collect();
         self.scheduler
-            .spawn("fake", bytes, 7, capabilities, budget)?;
+            .spawn("fake", bytes, 7, &unbadged, budget)?;
         let index = self.world.started()[started];
         // Its first run, which the tests do not model.
         let runs = self.world.take_runs();

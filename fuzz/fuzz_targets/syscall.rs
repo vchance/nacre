@@ -108,11 +108,11 @@ impl Driver {
             let budget = d.kept(Object::budget(BUDGET));
             d.budgets.push(budget);
             let reply = d.kept(Object::reply());
-            let caps: [(ObjectId, Rights); 4] = [
-                (endpoint, ends),
-                (reply, 0),
-                (notification, all),
-                (memory, all),
+            let caps: [(ObjectId, Rights, u64); 4] = [
+                (endpoint, ends, 0),
+                (reply, 0, 0),
+                (notification, all, 0),
+                (memory, all, 0),
             ];
             let started = d.world.started().len();
             d.scheduler

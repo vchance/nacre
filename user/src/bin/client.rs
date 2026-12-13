@@ -1,6 +1,6 @@
 //! Calls the echo server many times, checks every answer and that the server
-//! saw the badge this client gave itself, and prints how long a round trip
-//! took on average. Several run at once, on several cores.
+//! saw the badge the kernel gave this client, checks that the client cannot
+//! give itself another, and prints how long a round trip took on average. Several run at once, on several cores.
 #![no_std]
 #![no_main]
 
@@ -11,7 +11,8 @@ use user::{Message, NEVER, call, clock, derive, println};
 /// The capability slot the kernel fills in; it must match `kmain.rs`.
 const SERVICE: u64 = 0;
 const CALLS: u64 = 1000;
-/// What identifies a client to the server; the argument is added to it.
+/// What identifies a client to the server; the argument is added to it. The
+/// kernel sets it on the capability (`kmain.rs`); this is only to check it.
 const BADGE: u64 = 0xc11e_0000;
 
 user::program!(main);
@@ -19,8 +20,13 @@ user::program!(main);
 /// The argument numbers the client, from 1.
 fn main(number: usize) {
     let badge = BADGE + number as u64;
-    // A capability that says who is calling, whatever the client sends.
-    let service = derive(SERVICE, SEND, badge).expect("derive");
+    let service = SERVICE;
+    // The badge is set, so a capability claiming to be another client cannot
+    // be made from it.
+    if derive(SERVICE, SEND, BADGE + 9).is_ok() {
+        println!("client: WRONG, could set another badge");
+        return;
+    }
     let mut wrong = 0u64;
     let mut elapsed = 0u64;
     for n in 0..CALLS {
