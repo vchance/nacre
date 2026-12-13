@@ -71,6 +71,19 @@ pub fn test_pan() {
     let _ = writeln!(Console, "read {value}: PAN did not stop the kernel");
 }
 
+/// Whether speculation could let a program read kernel memory through the
+/// shared tables (Meltdown). The CPU says it cannot with CSV3.
+pub fn meltdown() -> &'static str {
+    let pfr0: u64;
+    // SAFETY: reading an ID register.
+    unsafe { asm!("mrs {}, id_aa64pfr0_el1", out(reg) pfr0, options(nomem, nostack)) };
+    if pfr0 >> 60 != 0 {
+        "not affected (CSV3)"
+    } else {
+        "CPU does not say it is immune; no page-table isolation yet"
+    }
+}
+
 pub use paging::free_memory;
 pub use smp::{MAX_CORES, start_cores};
 pub use timer::{interrupt_core, start as start_timer};

@@ -38,6 +38,7 @@ pub fn kmain() -> ! {
     let _ = writeln!(arch::Console, "hello from nacre ({})", arch::NAME);
     let protections = arch::protect_memory();
     let _ = writeln!(arch::Console, "page tables on: {protections}");
+    let _ = writeln!(arch::Console, "meltdown: {}", arch::meltdown());
     // Once only, and only after our own page tables are in use.
     arch::free_memory(frames::add);
     let free = frames::free_count() * PAGE >> 20;

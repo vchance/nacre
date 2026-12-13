@@ -77,6 +77,28 @@ pub fn test_pan() {
     let _ = writeln!(Console, "read {value}: SMAP did not stop the kernel");
 }
 
+/// Whether speculation could let a program read kernel memory through the
+/// shared tables (Meltdown). AMD's CPUs are not affected; Intel's say they
+/// are not with RDCL_NO in IA32_ARCH_CAPABILITIES.
+pub fn meltdown() -> &'static str {
+    use core::arch::x86_64::__cpuid_count;
+    // SAFETY: CPUID, then the MSR only if CPUID lists it.
+    unsafe {
+        let vendor = __cpuid_count(0, 0);
+        if (vendor.ebx, vendor.edx, vendor.ecx) == (0x6874_7541, 0x6974_6e65, 0x444d_4163) {
+            return "not affected (AMD)";
+        }
+        if __cpuid_count(7, 0).edx & 1 << 29 != 0 {
+            let (low, _high): (u32, u32);
+            asm!("rdmsr", in("ecx") 0x10a_u32, out("eax") low, out("edx") _high, options(nomem, nostack));
+            if low & 1 != 0 {
+                return "not affected (RDCL_NO)";
+            }
+        }
+    }
+    "CPU does not say it is immune; no page-table isolation yet"
+}
+
 pub fn protect_memory() -> &'static str {
     paging::summary()
 }
