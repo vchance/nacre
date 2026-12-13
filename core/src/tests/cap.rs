@@ -1,6 +1,6 @@
 use proptest::prelude::*;
 
-use crate::cap::{Capability, Error, ObjectId, Rights, SLOTS, Table, descends_from, rights};
+use crate::cap::{Capability, Error, Kind, ObjectId, Rights, SLOTS, Table, descends_from, rights};
 
 fn capability(id: u64, rights: Rights, parent: Option<u64>) -> Capability {
     Capability {
@@ -9,6 +9,8 @@ fn capability(id: u64, rights: Rights, parent: Option<u64>) -> Capability {
         id,
         parent,
         badge: 0,
+        kind: Kind::Other,
+        slot: 0,
     }
 }
 

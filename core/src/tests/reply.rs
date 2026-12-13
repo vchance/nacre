@@ -5,7 +5,6 @@
 use super::harness::{OK, Outcome, PAGE_SIZE, Rig, failed};
 use crate::cap::{ObjectId, rights};
 use crate::ipc::ReplyState;
-use crate::object::Object;
 use crate::scheduler::{BUDGET_SLOT, NO_SLOT, NONE, State, call, info, status};
 use crate::space::USER_BASE;
 use crate::timer::NEVER;
@@ -75,10 +74,7 @@ fn with_deadline(mut args: [u64; 8], deadline: u64) -> [u64; 8] {
 
 fn reply_state(rig: &Rig, p: usize, slot: u64) -> ReplyState {
     let id = rig.object_in(p, slot).expect("a reply object");
-    match rig.scheduler.objects.get(id) {
-        Some(Object::Reply(reply)) => reply.state(),
-        _ => panic!("not a reply object"),
-    }
+    rig.scheduler.reply_state(id).expect("a reply object")
 }
 
 /// `REPLY` with a label and four words.
@@ -893,7 +889,7 @@ fn a_reply_object_is_paid_for_by_its_creators_budget_and_given_back() {
     let made = rig.ok(p, call::CREATE, [slot, 2, 0, 0]);
     // A chunk of its own, a page; nothing more for the object.
     assert_eq!(start - rig.left(budget), 1);
-    assert_eq!(rig.scheduler.objects.chunks_paid_by(budget), 1);
+    assert_eq!(rig.scheduler.global().objects.chunks_paid_by(budget), 1);
     let object = rig.object_in(p, made[1]).unwrap();
     rig.ok(p, call::CREATE, [slot, 2, 0, 0]);
     assert_eq!(start - rig.left(budget), 1);

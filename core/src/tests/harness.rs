@@ -86,7 +86,7 @@ impl Rig {
     /// processes that hold it.
     fn kept(&mut self, object: Object<Fake>) -> ObjectId {
         let id = self.scheduler.create(object);
-        self.scheduler.objects.acquire(id);
+        self.scheduler.global().objects.acquire(id);
         id
     }
 
@@ -167,8 +167,9 @@ impl Rig {
     }
 
     fn event(&mut self, p: usize, event: Event<&'static str>) -> Outcome {
+        assert!(self.scheduler.alive(p));
         assert_eq!(
-            self.scheduler.processes[p].as_ref().expect("alive").state,
+            self.scheduler.state(p),
             State::Ready,
             "a blocked process makes no call"
         );
@@ -189,7 +190,12 @@ impl Rig {
                 self.answers[p] = result;
                 Outcome::Reply(first_three(result))
             }
-            After::Stop if self.scheduler.processes[p].is_some() => Outcome::Blocked,
+            After::Stop if self.scheduler.alive(p) => {
+                // Its core has switched away from its tables. Nothing else
+                // runs meanwhile in a test, so nobody woke it before.
+                assert!(self.scheduler.park(p).is_none());
+                Outcome::Blocked
+            }
             After::Stop => Outcome::Ended,
         };
         if let (true, Outcome::Reply([status::OK, slot, _])) = (is_split, outcome) {
@@ -204,12 +210,7 @@ impl Rig {
     fn collect(&mut self) {
         for run in self.world.take_runs() {
             assert!(self.woken[run.index].is_none(), "woken twice");
-            assert_eq!(
-                self.scheduler.processes[run.index]
-                    .as_ref()
-                    .map(|p| p.state),
-                Some(State::Ready)
-            );
+            assert_eq!(self.scheduler.state(run.index), State::Ready);
             let result = run.context.result.expect("woken with a result");
             self.answers[run.index] = result;
             self.woken[run.index] = Some(first_three(result));
@@ -249,38 +250,37 @@ impl Rig {
     }
 
     pub fn alive(&self, p: usize) -> bool {
-        self.scheduler.processes[p].is_some()
+        self.scheduler.alive(p)
     }
 
     pub fn state(&self, p: usize) -> State {
-        self.scheduler.processes[p].as_ref().expect("alive").state
+        assert!(self.scheduler.alive(p));
+        self.scheduler.state(p)
     }
 
     pub fn left(&self, budget: ObjectId) -> usize {
-        self.scheduler.objects.left(budget)
+        self.scheduler.global().objects.left(budget)
     }
 
     /// The object in `p`'s slot.
     pub fn object_in(&self, p: usize, slot: u64) -> Option<ObjectId> {
-        let process = self.scheduler.processes[p].as_ref()?;
-        process.capabilities.get(slot).ok().map(|c| c.object)
+        self.scheduler.capability_of(p, slot).map(|c| c.object)
     }
 
     /// The rights of the capability in `p`'s slot.
     pub fn rights_in(&self, p: usize, slot: u64) -> Option<Rights> {
-        let process = self.scheduler.processes[p].as_ref()?;
-        process.capabilities.get(slot).ok().map(|c| c.rights)
+        self.scheduler.capability_of(p, slot).map(|c| c.rights)
     }
 
     /// The badge of the capability in `p`'s slot.
     pub fn badge_in(&self, p: usize, slot: u64) -> Option<u64> {
-        let process = self.scheduler.processes[p].as_ref()?;
-        process.capabilities.get(slot).ok().map(|c| c.badge)
+        self.scheduler.capability_of(p, slot).map(|c| c.badge)
     }
 
     /// Whether `p` can read memory at `address`.
     pub fn can_read(&self, p: usize, address: usize) -> bool {
-        let process = self.scheduler.processes[p].as_ref().expect("alive");
+        let global = self.scheduler.global();
+        let process = global.processes[p].as_ref().expect("alive");
         process.space.read(address, &mut [0u8; 1])
     }
 
@@ -290,7 +290,7 @@ impl Rig {
     }
 
     pub fn exists(&self, object: ObjectId) -> bool {
-        self.scheduler.objects.get(object).is_some()
+        self.scheduler.global().objects.get(object).is_some()
     }
 
     /// Checks what must hold between system calls, whatever they were:
@@ -299,7 +299,8 @@ impl Rig {
     /// plus the kernel's own chunks and directories.
     pub fn check(&self) {
         self.scheduler.check_waits();
-        for process in self.scheduler.processes.iter().flatten() {
+        let global = self.scheduler.global();
+        for process in global.processes.iter().flatten() {
             assert_eq!(process.charged, process.space.frame_count());
         }
         let mut paid = 0isize;
@@ -314,7 +315,7 @@ impl Rig {
                 left,
                 total,
                 parent,
-            }) = self.scheduler.objects.get(id)
+            }) = global.objects.get(id)
             {
                 assert!(left <= total, "a budget holds more than it was given");
                 paid += (total - left) as isize;
@@ -322,12 +323,12 @@ impl Rig {
                     // Its total is not frames, but pages its parent gave away.
                     paid -= *total as isize;
                 }
-                chunks += self.scheduler.objects.chunks_paid_by(id);
+                chunks += global.objects.chunks_paid_by(id);
             }
         }
         // Every process's address space and every object is paid for; what
         // is not paid for is the kernel's own chunks and the directories.
-        let kernel = self.scheduler.objects.frames_used() - chunks;
+        let kernel = global.objects.frames_used() - chunks;
         assert_eq!(
             self.frames_used(),
             paid as usize + kernel + self.kernel_frames,

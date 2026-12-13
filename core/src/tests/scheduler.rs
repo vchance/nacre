@@ -83,7 +83,7 @@ fn a_spawned_process_has_its_capabilities_and_a_budget() {
     assert_eq!(rig.rights_in(p, BUDGET_SLOT as u64), Some(rights::SPEND));
     assert_eq!(rig.object_in(p, 1), None);
     // Its address space is paid for.
-    let charged = rig.scheduler.processes[p].as_ref().unwrap().charged;
+    let charged = rig.scheduler.global().processes[p].as_ref().unwrap().charged;
     assert_eq!(rig.left(budget), BUDGET - charged);
     assert!(charged > STACK_AND_CODE);
     rig.check();
@@ -1131,7 +1131,8 @@ fn a_mapping_is_read_only_without_the_write_right() {
     let slot = give(&mut rig, a, b, rights::READ);
     assert_eq!(rig.call(b, call::MAP, args(slot, AT)), Outcome::Reply(OK));
     let entry = {
-        let process = rig.scheduler.processes[b].as_ref().unwrap();
+        let global = rig.scheduler.global();
+        let process = global.processes[b].as_ref().unwrap();
         process.space.read(AT as usize, &mut [0u8; 1])
     };
     assert!(entry);
@@ -1191,12 +1192,12 @@ fn only_so_many_mappings_and_a_failed_map_leaves_nothing() {
             "{k}"
         );
     }
-    let before = rig.scheduler.processes[p].as_ref().unwrap().charged;
+    let before = rig.scheduler.global().processes[p].as_ref().unwrap().charged;
     assert_eq!(
         rig.call(p, call::MAP, args(16, AT + 16 * PAGE_SIZE as u64)),
         failed(status::FULL)
     );
-    assert_eq!(rig.scheduler.processes[p].as_ref().unwrap().charged, before);
+    assert_eq!(rig.scheduler.global().processes[p].as_ref().unwrap().charged, before);
     // Deleting one frees the place.
     assert_eq!(rig.call(p, call::DELETE, args(3, 0)), Outcome::Reply(OK));
     assert_eq!(
@@ -1212,7 +1213,7 @@ fn poor(extra: usize) -> (Rig, usize, ObjectId) {
     let big = rig.budget(BUDGET);
     let needed = {
         let p = rig.spawn(&[], big);
-        let charged = rig.scheduler.processes[p].as_ref().unwrap().charged;
+        let charged = rig.scheduler.global().processes[p].as_ref().unwrap().charged;
         rig.call(p, call::EXIT, [0; 4]);
         charged
     };
@@ -1274,7 +1275,7 @@ fn allocate_pays_for_the_object_and_delete_pays_it_back() {
     assert_eq!(rig.call(p, call::DELETE, args(0, 0)), Outcome::Reply(OK));
     assert!(!rig.exists(object));
     assert!(!rig.can_read(p, AT as usize));
-    let tables = rig.scheduler.processes[p].as_ref().unwrap().charged;
+    let tables = rig.scheduler.global().processes[p].as_ref().unwrap().charged;
     assert_eq!(rig.left(budget), BUDGET - tables);
     rig.check();
 }
@@ -1705,9 +1706,9 @@ fn fuzz(steps: &[(u8, u8, u8, u8, u8)]) {
     rig.check();
     // Everything the processes made is gone; what is left is the kernel's.
     assert_eq!(rig.left(root), BUDGET * 4);
-    assert_eq!(rig.scheduler.objects.chunks_paid_by(root), 0);
+    assert_eq!(rig.scheduler.global().objects.chunks_paid_by(root), 0);
     for &b in &rig.budgets {
-        assert_eq!(rig.scheduler.objects.chunks_paid_by(b), 0);
+        assert_eq!(rig.scheduler.global().objects.chunks_paid_by(b), 0);
     }
     rig.scheduler.clear();
     assert_eq!(rig.world.free_count(), rig.before);

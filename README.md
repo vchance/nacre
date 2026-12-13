@@ -76,10 +76,13 @@ numbers cores by affinity level 0), and it starts cores with PSCI through
       space.rs             a program's address space
       elf.rs               loads the programs
       scheduler.rs         processes, system calls, wake-ups, budget charging,
-                           behind the `Host` trait
+                           behind the `Host` trait; the IPC calls take the
+                           locks of the objects they name, not a global one
       queue.rs             per-core run queues with stealing, and the idle mask
       shootdown.rs         the protocol that makes unmapped pages unreachable
-      sync.rs              the spin lock (and loom's atomics under `--cfg loom`)
+      sync.rs              the spin lock, the order its ranked locks are taken in
+                           (checked on the host), and loom's atomics under
+                           `--cfg loom`
       fake.rs              a simulated machine for tests
     kernel/src/kmain.rs    boot and the test programs
     kernel/src/fault.rs    fault handling
@@ -151,6 +154,16 @@ retired. The `echo` and `client` programs are the example: three clients call
 the server a thousand times each, on several cores, and check every answer and
 the badge the server saw.
 
+There is no one lock on the IPC path. `SEND`, `CALL`, `RECEIVE`, `REPLY`,
+`REPLY_RECEIVE`, `SIGNAL` and `WAIT` take the caller's capability table and the
+lock of each endpoint, reply object or notification they name, so calls on
+different objects from different cores do not wait for each other. Anything that
+moves capabilities, and every other system call, takes the global lock and
+every table (`docs/ipc.md` section 4.13). A call that blocks its process leaves
+it with the object it waits on, so its core first switches away from the
+process's page tables and then `park`s it: a wake-up that came meanwhile is
+handed back to that core.
+
 The boot line `meltdown:` says whether the CPU declares itself immune to
 Meltdown (CSV3 on Arm, or a core Arm lists as unaffected; RDCL_NO or an AMD
 CPU on x86-64). Where it does not, programs share the kernel's tables and
@@ -178,7 +191,8 @@ too and records what it was asked, so the system-call tests drive a
     cargo host-test                                  # unit and property tests
     PROPTEST_CASES=5000 cargo host-test              # more random cases
     RUSTFLAGS="--cfg loom" cargo test -p nacre-core --release --target-dir target/loom loom
-                                                     # model-check the lock, queues, shootdown
+                                                     # model-check the lock, queues, shootdown,
+                                                     # and the scheduler's IPC calls on two cores
     cargo +nightly fuzz run elf                      # needs cargo-fuzz and nightly
     cargo ring-test                                  # the ring library: unit, property tests
     RUSTFLAGS="--cfg loom" cargo test -p ring --release --target-dir target/loom loom

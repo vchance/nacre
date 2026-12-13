@@ -38,6 +38,100 @@ pub fn seq_cst_fence() {
     atomic::fence(atomic::Ordering::SeqCst);
 }
 
+/// Lock ranks: the one order in which locks may be held together, outermost
+/// first. A lock is taken with `lock_rank`, passing its class and, among locks
+/// of one class that are held together, its index, which must rise. Host
+/// builds (tests, the fake machine, loom) check every acquisition against the
+/// locks the thread already holds and panic on a violation, so a test that
+/// runs a path checks its order; the kernel's build does not check.
+///
+/// The classes, as `docs/ipc.md` section 4.13 gives them:
+///
+/// 1. `GLOBAL`: the scheduler's remaining global lock, taken by everything
+///    that is not a plain IPC call.
+/// 2. `TABLE`: a domain's capability table, by domain number.
+/// 3. `OBJECT`: one IPC object (endpoint or notification), then
+///    4. `REPLY`: a reply object, the only nesting of two.
+/// 5. `LINK`: a thread's wait links; never two at once.
+/// 6. `THREAD`: a thread's saved state and wake-up flags.
+/// 7. `TIMER`: a core's deadline queue.
+/// 8. `RUNQUEUE`: a core's run queue, by core.
+pub mod rank {
+    pub const GLOBAL: u32 = 1 << 16;
+    pub const TABLE: u32 = 2 << 16;
+    pub const OBJECT: u32 = 3 << 16;
+    /// Notifications' index is offset by this, so that an endpoint and a
+    /// notification are never mistaken for each other.
+    pub const NOTIFICATION: u32 = 0x8000;
+    pub const REPLY: u32 = 4 << 16;
+    pub const LINK: u32 = 5 << 16;
+    pub const THREAD: u32 = 6 << 16;
+    pub const TIMER: u32 = 7 << 16;
+    pub const RUNQUEUE: u32 = 8 << 16;
+}
+
+#[cfg(any(test, feature = "fake"))]
+mod held {
+    use std::cell::RefCell;
+    use std::vec::Vec;
+
+    // Under loom, every thread of a model runs on one operating system thread,
+    // so what each holds is kept by loom's own notion of a thread.
+    #[cfg(not(loom))]
+    thread_local! {
+        static HELD: RefCell<Vec<u32>> = const { RefCell::new(Vec::new()) };
+    }
+    #[cfg(loom)]
+    loom::thread_local! {
+        static HELD: RefCell<Vec<u32>> = RefCell::new(Vec::new());
+    }
+
+    pub fn acquire(rank: u32) {
+        HELD.with(|held| {
+            let mut held = held.borrow_mut();
+            if let Some(&last) = held.iter().max() {
+                assert!(
+                    rank > last,
+                    "lock order violated: taking rank {rank:#x} while holding {last:#x}"
+                );
+            }
+            held.push(rank);
+        });
+    }
+
+    pub fn release(rank: u32) {
+        HELD.with(|held| {
+            let mut held = held.borrow_mut();
+            let at = held.iter().rposition(|&r| r == rank).expect("held");
+            held.remove(at);
+        });
+    }
+}
+
+#[cfg(not(any(test, feature = "fake")))]
+mod held {
+    #[inline(always)]
+    pub fn acquire(_rank: u32) {}
+    #[inline(always)]
+    pub fn release(_rank: u32) {}
+}
+
+/// Builds an array of `$n` locks (or anything else that is constant without
+/// loom and built at run time with it) from `$e`.
+#[cfg(not(loom))]
+macro_rules! array_of {
+    ($n:expr, $e:expr) => {
+        [const { $e }; $n]
+    };
+}
+#[cfg(loom)]
+macro_rules! array_of {
+    ($n:expr, $e:expr) => {
+        core::array::from_fn::<_, { $n }, _>(|_| $e)
+    };
+}
+pub(crate) use array_of;
+
 pub struct SpinLock<T> {
     locked: AtomicBool,
     value: UnsafeCell<T>,
@@ -65,6 +159,15 @@ impl<T> SpinLock<T> {
     }
 
     pub fn lock(&self) -> Guard<'_, T> {
+        self.lock_rank(0)
+    }
+
+    /// Takes the lock as one of the ranked kind: see `rank`. A rank of 0 is
+    /// not checked.
+    pub fn lock_rank(&self, rank: u32) -> Guard<'_, T> {
+        if rank != 0 {
+            held::acquire(rank);
+        }
         // Loom would explore every spurious failure of the weak form, forever.
         #[cfg(loom)]
         let exchange = || self.locked.compare_exchange(false, true, Acquire, Relaxed);
@@ -78,7 +181,7 @@ impl<T> SpinLock<T> {
                 spin_hint();
             }
         }
-        Guard { lock: self }
+        Guard { lock: self, rank }
     }
 
     /// Where the value is. Under loom the access is recorded, so that a missing
@@ -93,6 +196,7 @@ impl<T> SpinLock<T> {
 
 pub struct Guard<'a, T> {
     lock: &'a SpinLock<T>,
+    rank: u32,
 }
 
 impl<T> Deref for Guard<'_, T> {
@@ -114,5 +218,8 @@ impl<T> DerefMut for Guard<'_, T> {
 impl<T> Drop for Guard<'_, T> {
     fn drop(&mut self) {
         self.lock.locked.store(false, Release);
+        if self.rank != 0 {
+            held::release(self.rank);
+        }
     }
 }

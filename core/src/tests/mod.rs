@@ -6,6 +6,7 @@ mod elf;
 mod frames;
 mod harness;
 mod ipc;
+mod locks;
 mod mm;
 mod object;
 mod queue;

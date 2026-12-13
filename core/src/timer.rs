@@ -15,7 +15,7 @@
 //! for `N` threads.
 #![forbid(unsafe_code)]
 
-use crate::sync::SpinLock;
+use crate::sync::{SpinLock, rank};
 use crate::sync::atomic::AtomicU64;
 use crate::sync::atomic::Ordering::{Acquire, Release};
 
@@ -136,17 +136,17 @@ impl<const CORES: usize, const N: usize> Timers<CORES, N> {
         }
     }
 
-    /// Adds a deadline to `core`'s queue. The caller is that core, or holds
-    /// the scheduler's lock, the one place threads block.
+    /// Adds a deadline to `core`'s queue. The caller is that core, which is
+    /// where the thread blocks.
     pub fn insert(&self, core: usize, entry: Entry) {
-        let mut queue = self.queues[core].lock();
+        let mut queue = self.queues[core].lock_rank(rank::TIMER | core as u32);
         queue.insert(entry);
         self.earliest[core].store(queue.earliest().unwrap_or(NEVER), Release);
     }
 
     /// When `core` is next due, as of some moment just now: a deadline
     /// inserted by another core meanwhile may be missed, which is why only the
-    /// core itself, with the scheduler's lock held, inserts.
+    /// core itself inserts, before it goes back to a program or sleeps.
     pub fn earliest(&self, core: usize) -> Option<u64> {
         match self.earliest[core].load(Acquire) {
             NEVER => None,
@@ -160,7 +160,7 @@ impl<const CORES: usize, const N: usize> Timers<CORES, N> {
         if self.earliest(core).is_none_or(|due| due > now) {
             return None;
         }
-        let mut queue = self.queues[core].lock();
+        let mut queue = self.queues[core].lock_rank(rank::TIMER | core as u32);
         let entry = queue.pop_due(now);
         self.earliest[core].store(queue.earliest().unwrap_or(NEVER), Release);
         entry
