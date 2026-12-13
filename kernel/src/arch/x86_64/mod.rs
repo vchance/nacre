@@ -1,0 +1,47 @@
+//! x86-64, loaded by UEFI firmware. The kernel leaves the firmware's boot
+//! services early and owns the CPU's tables from then on. It still runs on the
+//! firmware's page tables.
+
+mod efi;
+mod exception;
+mod font;
+mod screen;
+mod serial;
+
+use core::arch::asm;
+use core::fmt;
+
+pub const NAME: &str = "x86_64";
+
+/// Writes to both the first serial port and the screen: QEMU shows the former,
+/// a PC without a serial port shows the latter.
+pub struct Console;
+
+impl fmt::Write for Console {
+    fn write_str(&mut self, s: &str) -> fmt::Result {
+        for byte in s.bytes() {
+            serial::put(byte);
+            screen::put(byte);
+        }
+        Ok(())
+    }
+}
+
+/// Faults on purpose: one breakpoint that returns, then a fatal bad read.
+#[cfg(feature = "fault-test")]
+pub fn test_faults() {
+    use fmt::Write;
+    // SAFETY: the handler resumes after `int3`.
+    unsafe { asm!("int3") };
+    let _ = writeln!(Console, "resumed after breakpoint");
+    // SAFETY: the address is canonical but not mapped, so the load faults and
+    // never completes.
+    unsafe { asm!("mov {v}, [{a}]", v = out(reg) _, a = in(reg) 0x7000_0000_0000_u64) };
+}
+
+pub fn halt() -> ! {
+    loop {
+        // SAFETY: stops the core with interrupts off.
+        unsafe { asm!("cli", "hlt", options(nomem, nostack)) };
+    }
+}

@@ -1,0 +1,174 @@
+//! The UEFI entry point: find the screen, leave boot services, switch to our
+//! own stack and tables, then enter the portable kernel.
+
+use core::arch::asm;
+use core::ffi::c_void;
+
+use super::{exception, screen, serial};
+
+type Status = usize;
+
+#[repr(C)]
+struct TableHeader {
+    signature: u64,
+    revision: u32,
+    header_size: u32,
+    crc32: u32,
+    reserved: u32,
+}
+
+#[repr(C)]
+struct SystemTable {
+    header: TableHeader,
+    firmware_vendor: *const u16,
+    firmware_revision: u32,
+    console_in_handle: *mut c_void,
+    con_in: *mut c_void,
+    console_out_handle: *mut c_void,
+    con_out: *mut c_void,
+    standard_error_handle: *mut c_void,
+    std_err: *mut c_void,
+    runtime_services: *mut c_void,
+    boot_services: *mut BootServices,
+}
+
+/// The services used here, with the unused ones between them as padding.
+#[repr(C)]
+struct BootServices {
+    header: TableHeader,
+    unused0: [usize; 4],
+    get_memory_map:
+        unsafe extern "efiapi" fn(*mut usize, *mut u64, *mut usize, *mut usize, *mut u32) -> Status,
+    unused1: [usize; 21],
+    exit_boot_services: unsafe extern "efiapi" fn(*mut c_void, usize) -> Status,
+    unused2: [usize; 2],
+    set_watchdog_timer: unsafe extern "efiapi" fn(usize, u64, usize, *const u16) -> Status,
+    unused3: [usize; 7],
+    locate_protocol:
+        unsafe extern "efiapi" fn(*const Guid, *mut c_void, *mut *mut c_void) -> Status,
+}
+
+#[repr(C)]
+struct Guid(u32, u16, u16, [u8; 8]);
+
+const GRAPHICS_OUTPUT: Guid = Guid(
+    0x9042_a9de,
+    0x23dc,
+    0x4a38,
+    [0x96, 0xfb, 0x7a, 0xde, 0xd0, 0x80, 0x51, 0x6a],
+);
+
+#[repr(C)]
+struct GraphicsOutput {
+    unused: [usize; 3],
+    mode: *const GraphicsMode,
+}
+
+#[repr(C)]
+struct GraphicsMode {
+    max_mode: u32,
+    mode: u32,
+    info: *const ModeInfo,
+    info_size: usize,
+    framebuffer: u64,
+    framebuffer_size: usize,
+}
+
+#[repr(C)]
+struct ModeInfo {
+    version: u32,
+    width: u32,
+    height: u32,
+    pixel_format: u32,
+    pixel_masks: [u32; 4],
+    pixels_per_line: u32,
+}
+
+/// Formats 0 to 2 are 32 bits per pixel in a linear framebuffer.
+const PIXEL_BLT_ONLY: u32 = 3;
+
+const STACK_SIZE: usize = 64 * 1024;
+
+#[repr(C, align(16))]
+struct Stack([u8; STACK_SIZE]);
+
+static mut STACK: Stack = Stack([0; STACK_SIZE]);
+static mut MEMORY_MAP: [u64; 4096] = [0; 4096];
+
+/// # Safety
+/// `services` must be the firmware's live boot services table.
+unsafe fn find_screen(services: *mut BootServices) {
+    let mut protocol: *mut c_void = core::ptr::null_mut();
+    // SAFETY: the caller's table is valid and the arguments match the service.
+    unsafe {
+        let status =
+            ((*services).locate_protocol)(&GRAPHICS_OUTPUT, core::ptr::null_mut(), &mut protocol);
+        if status != 0 || protocol.is_null() {
+            return;
+        }
+        let mode = &*(*protocol.cast::<GraphicsOutput>()).mode;
+        let info = &*mode.info;
+        if info.pixel_format < PIXEL_BLT_ONLY {
+            screen::init(
+                mode.framebuffer as *mut u32,
+                info.width as usize,
+                info.height as usize,
+                info.pixels_per_line as usize,
+            );
+        }
+    }
+}
+
+/// # Safety
+/// `image` and `services` must be the ones the firmware passed in.
+unsafe fn exit_boot_services(image: *mut c_void, services: *mut BootServices) {
+    // The map can change between reading it and exiting, so try more than once.
+    for _ in 0..4 {
+        let mut size = size_of::<[u64; 4096]>();
+        let (mut key, mut entry_size, mut version) = (0, 0, 0);
+        // SAFETY: the buffer is ours, `size` bytes long, and only one core runs.
+        unsafe {
+            let status = ((*services).get_memory_map)(
+                &mut size,
+                (&raw mut MEMORY_MAP).cast(),
+                &mut key,
+                &mut entry_size,
+                &mut version,
+            );
+            if status == 0 && ((*services).exit_boot_services)(image, key) == 0 {
+                return;
+            }
+        }
+    }
+    panic!("could not leave UEFI boot services");
+}
+
+#[unsafe(no_mangle)]
+extern "efiapi" fn efi_main(image: *mut c_void, table: *mut SystemTable) -> Status {
+    serial::init();
+    // SAFETY: the firmware passes a valid image handle and system table.
+    unsafe {
+        let services = (*table).boot_services;
+        ((*services).set_watchdog_timer)(0, 0, 0, core::ptr::null());
+        find_screen(services);
+        exit_boot_services(image, services);
+    }
+    // SAFETY: the firmware no longer runs the machine. Interrupts stay off, and
+    // the new stack is unused and 16-byte aligned before the call.
+    unsafe {
+        asm!(
+            "cli",
+            "mov rsp, {top}",
+            "call {start}",
+            top = in(reg) (&raw mut STACK).cast::<u8>().add(STACK_SIZE),
+            start = sym start,
+            options(noreturn),
+        );
+    }
+}
+
+extern "sysv64" fn start() -> ! {
+    exception::init();
+    screen::clear();
+    crate::kmain::kmain()
+}

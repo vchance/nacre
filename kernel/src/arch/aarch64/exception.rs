@@ -1,0 +1,74 @@
+//! Decodes AArch64 exceptions into the portable `Fault`.
+
+use core::arch::{asm, global_asm};
+use core::fmt;
+
+use crate::fault::{self, Access, Action, Fault};
+
+global_asm!(include_str!("vectors.s"));
+
+/// Saved state, in the layout `vectors.s` writes.
+#[repr(C)]
+struct Frame {
+    x: [u64; 31],
+    elr: u64,
+    spsr: u64,
+    esr: u64,
+    far: u64,
+}
+
+impl fmt::Display for Frame {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        writeln!(f, "pc   {:016x}  spsr {:016x}", self.elr, self.spsr)?;
+        writeln!(f, "esr  {:016x}  far  {:016x}", self.esr, self.far)?;
+        for (i, value) in self.x.iter().enumerate() {
+            let end = if i % 3 == 2 { "\n" } else { "  " };
+            write!(f, "x{i:<3} {value:016x}{end}")?;
+        }
+        Ok(())
+    }
+}
+
+pub fn init() {
+    // SAFETY: `vector_table` is a complete, 2 KiB aligned vector table.
+    unsafe {
+        asm!(
+            "adrp {t}, vector_table",
+            "add {t}, {t}, :lo12:vector_table",
+            "msr vbar_el1, {t}",
+            "isb",
+            t = out(reg) _,
+            options(nostack),
+        );
+    }
+}
+
+fn decode(frame: &Frame) -> Fault {
+    let class = (frame.esr >> 26) & 0x3f;
+    let address = frame.far as usize;
+    match class {
+        0x00 => Fault::IllegalInstruction,
+        0x20 | 0x21 => Fault::Memory { address, access: Access::Execute },
+        0x24 | 0x25 => {
+            let write = frame.esr & (1 << 6) != 0;
+            let access = if write { Access::Write } else { Access::Read };
+            Fault::Memory { address, access }
+        }
+        0x3c => Fault::Breakpoint,
+        _ => Fault::Unknown { code: frame.esr },
+    }
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn arch_exception(frame: &mut Frame, vector: u64) {
+    // Only synchronous exceptions (every fourth entry) have a meaningful ESR.
+    let fault = if vector % 4 == 0 {
+        decode(frame)
+    } else {
+        Fault::Unknown { code: vector }
+    };
+    match fault::handle(fault, frame) {
+        // `brk` leaves ELR on itself; instructions are 4 bytes.
+        Action::Resume => frame.elr += 4,
+    }
+}

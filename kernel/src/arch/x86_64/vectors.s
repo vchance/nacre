@@ -1,0 +1,71 @@
+// One stub per CPU exception. Vectors 8, 10-14, 17, 21, 29 and 30 get an error
+// code from the CPU; the others push a zero so every frame looks the same.
+.altmacro
+.macro stub n
+exception_\n:
+    .if !((\n == 8) || ((\n >= 10) && (\n <= 14)) || (\n == 17) || (\n == 21) || (\n == 29) || (\n == 30))
+    push 0
+    .endif
+    push \n
+    jmp save_and_handle
+.endm
+
+.macro address n
+    .quad exception_\n
+.endm
+
+.section .text
+.set i, 0
+.rept 32
+    stub %i
+    .set i, i + 1
+.endr
+
+save_and_handle:
+    push rax
+    push rbx
+    push rcx
+    push rdx
+    push rsi
+    push rdi
+    push rbp
+    push r8
+    push r9
+    push r10
+    push r11
+    push r12
+    push r13
+    push r14
+    push r15
+    cld
+    mov rdi, rsp
+    call arch_exception
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop r11
+    pop r10
+    pop r9
+    pop r8
+    pop rbp
+    pop rdi
+    pop rsi
+    pop rdx
+    pop rcx
+    pop rbx
+    pop rax
+    add rsp, 16
+    iretq
+
+.section .rdata, "dr"
+.balign 8
+.global exception_stubs
+exception_stubs:
+.set i, 0
+.rept 32
+    address %i
+    .set i, i + 1
+.endr
+.section .text
+.noaltmacro

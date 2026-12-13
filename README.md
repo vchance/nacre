@@ -1,0 +1,28 @@
+# newos
+
+An experimental operating system in Rust. See `ARCHITECTURE.md` for the design.
+
+## Run in QEMU
+
+    cargo arm    # AArch64, QEMU virt
+    cargo x86    # x86-64, UEFI
+
+Quit QEMU with Ctrl-A then X.
+
+To see the fault handler work, add `--features fault-test` to either command.
+
+## Boot a PC from USB
+
+1. `cargo x86` (builds and fills `target/usb/`).
+2. Copy the `EFI` folder from `target/usb/` to the top of a FAT32 USB stick.
+3. Save your BitLocker recovery key, turn Secure Boot off, and pick the stick
+   from the boot menu.
+
+The x86-64 build leaves the firmware's boot services and draws its own text. It
+still uses the firmware's page tables. Hold the power button to shut down.
+
+## Layout
+
+    kernel/src/kmain.rs    portable code (no `unsafe`, no assembly)
+    kernel/src/fault.rs    portable fault handling
+    kernel/src/arch/       everything CPU- or boot-specific

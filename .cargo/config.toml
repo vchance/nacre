@@ -1,0 +1,9 @@
+[alias]
+arm = "run -p kernel --target aarch64-unknown-none-softfloat"
+x86 = "run -p kernel --target x86_64-unknown-uefi"
+
+[target.aarch64-unknown-none-softfloat]
+runner = "scripts/run-aarch64.sh"
+
+[target.x86_64-unknown-uefi]
+runner = "scripts/run-x86_64.sh"

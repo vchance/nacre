@@ -1,0 +1,14 @@
+[package]
+name = "kernel"
+version = "0.1.0"
+edition = "2024"
+
+[features]
+# Trigger faults at boot to exercise the handler.
+fault-test = []
+
+[[bin]]
+name = "kernel"
+path = "src/main.rs"
+test = false
+bench = false

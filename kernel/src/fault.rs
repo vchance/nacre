@@ -1,0 +1,43 @@
+//! What to do about a CPU fault. Portable: the architecture code decodes the
+//! hardware's report into `Fault` and keeps the registers to itself.
+#![forbid(unsafe_code)]
+
+use core::fmt::{self, Write};
+
+use crate::arch;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Access {
+    Read,
+    Write,
+    Execute,
+}
+
+#[derive(Clone, Copy, Debug)]
+// The fields are only printed (via `Debug`) until processes can receive faults.
+#[allow(dead_code)]
+pub enum Fault {
+    /// A memory access the hardware refused: unmapped, forbidden, misaligned
+    /// or not backed by anything.
+    Memory { address: usize, access: Access },
+    IllegalInstruction,
+    Breakpoint,
+    Unknown { code: u64 },
+}
+
+/// What the architecture code should do next.
+pub enum Action {
+    /// Continue after the faulting instruction.
+    Resume,
+}
+
+/// `registers` is only for printing. There are no processes yet, so every fault
+/// is the kernel's own and all but a breakpoint are fatal.
+pub fn handle(fault: Fault, registers: &dyn fmt::Display) -> Action {
+    // A failed console write has nowhere to be reported.
+    let _ = writeln!(arch::Console, "fault: {fault:x?}");
+    match fault {
+        Fault::Breakpoint => Action::Resume,
+        _ => panic!("unrecoverable fault\n{registers}"),
+    }
+}
