@@ -29,6 +29,18 @@ pub mod rights {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ObjectId(pub usize);
 
+/// What a capability names, as far as the IPC path needs to know without
+/// looking the object up: the one lock that protects an IPC object is found
+/// from the capability alone.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind {
+    Endpoint,
+    Notification,
+    Reply,
+    /// Memory or a budget: nothing the IPC path locks.
+    Other,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Capability {
     pub object: ObjectId,
@@ -42,6 +54,11 @@ pub struct Capability {
     /// through, and a signal sets the badge's bits (bit 0, if there is none).
     /// Everything derived from a badged capability has its badge.
     pub badge: u64,
+    /// The kind of the object, and for an IPC object the number of its slot
+    /// in the kernel's table of them. Fixed for the life of the object, which
+    /// the capability keeps alive.
+    pub kind: Kind,
+    pub slot: u16,
 }
 
 impl Capability {
@@ -54,6 +71,8 @@ impl Capability {
             id,
             parent: Some(self.id),
             badge: self.badge,
+            kind: self.kind,
+            slot: self.slot,
         }
     }
 

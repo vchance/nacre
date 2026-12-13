@@ -19,7 +19,7 @@ pub mod space;
 pub mod sync;
 pub mod timer;
 
-#[cfg(all(any(test, feature = "fake"), not(loom)))]
+#[cfg(any(test, feature = "fake"))]
 pub mod fake;
 
 #[cfg(all(test, not(loom)))]

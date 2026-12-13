@@ -467,18 +467,56 @@ as the slow path, so both are tested by the same model.
 
 ### 4.13 Locks and multicore safety
 
-The global scheduler lock goes for IPC. Order, outermost first:
+The global scheduler lock is gone from the IPC path. Locks, in the one order
+they may be held together, outermost first; `core/src/sync.rs` names the ranks,
+and host builds (tests, the fake machine, loom) check every acquisition against
+the locks the thread already holds and panic on a violation:
 
-1. A domain's capability table lock (two tables, for transfer: lower domain id
-   first).
-2. One IPC object lock: endpoint, reply or notification. The only nesting is
-   endpoint then reply, during `CALL` and `RECEIVE`.
-3. The per-core timer queue lock (never held while taking anything above).
-4. Run-queue locks, in core order, as now.
+1. **The global lock**: processes' address spaces, mappings, the object table
+   and what objects cost, which IPC slots are taken. Taken by everything that
+   is not a plain IPC call, and by an IPC call that carries capabilities.
+2. **A domain's capability table**, by domain number. A plain IPC call holds
+   only its caller's. A call that holds the global lock holds every table,
+   taken in ascending order (the doc's "two tables, lower first", made
+   simpler: see decision 31).
+3. **One IPC object lock**: an endpoint or a notification. Then
+4. **a reply object's lock**: the only nesting is endpoint then reply, during
+   `CALL`, `RECEIVE` and `REPLY_RECEIVE`.
+5. **A thread's link** (where it waits, its place in a list): never two at
+   once, and never contended, since the object's lock already keeps others
+   from it; it exists so a deadline or a deletion can read where a thread
+   waits without the object's lock (decision 33).
+6. **A thread's record**: its saved registers and wake-up flags. A wake-up is
+   made, and the thread queued, with the lock of the object it waited on held.
+7. **The per-core timer queue lock** (never held while taking anything above).
+8. **Run-queue locks**, in core order, as now.
+
+No lock is held across a context switch, or while a program runs: a core leaves
+the kernel with none. A plain call (`SEND`, `CALL`, `RECEIVE`, `REPLY`,
+`REPLY_RECEIVE`, `SIGNAL`, `WAIT` with no capabilities in the message) takes
+its caller's table, then the endpoint or notification it names, then the reply
+object, then the wake-up locks; it never takes the global lock. A call finds
+the capability it names in its own table, where each capability says what kind
+of object it names and which slot of the kernel's table of endpoints,
+notifications or reply objects holds it, so no object is looked up under any
+shared lock; the capability keeps the object, and so the slot, alive, and the
+table lock is held until the object's is, so a deletion cannot take either
+from under the call.
 
 The fast path takes only an endpoint or reply lock and, for a wake, its own
 core's run-queue lock. Capability transfer and revocation stay on the slow
-path under the table locks. `SIGNAL` with no waiter is one atomic OR, no lock.
+path, under the global lock and the tables. A `SIGNAL` with no waiter is not yet
+one atomic OR without a lock (section 5, step 6).
+
+Waking across cores (section 4.12): every wake-up is made under the lock of the
+object the thread waits on, by whoever finds the wait still current. The thread
+itself leaves the kernel in two steps: the system call that blocks it returns,
+and the core switches away from the thread's page tables, and only then does it
+`park` it. A wake-up before that sets the thread's results and notes it was
+woken; the core's `park` finds the note and runs the thread again at once. A
+wake-up after it queues the thread on its home core, which kicks it if idle.
+Either way each wait ends once, and a thread is never run by a core while
+another still has its page tables active.
 
 ### 4.14 Memory accounting
 
@@ -616,11 +654,27 @@ passing, and changes the matrix's expected lines only where stated.
    - `fuzzer`: new call numbers; keeps away from its own reply object as it
      does from its budget.
    - `kmain.rs`: wiring for the new programs.
-6. **Per-object locks.** Endpoint, reply and notification locks; capability
+6. **Per-object locks.** *(Done, in part; see decisions 29 to 37.)* Endpoint, reply
+   and notification locks; capability
    table lock per domain; the global lock remains for everything else for now.
    Loom models: `CALL` racing endpoint destruction; `REPLY` racing caller
    death; two `SIGNAL`s and a `WAIT` on three cores. Matrix unchanged; run it
    with `--repeat 20` on 4 and 12 cores.
+   - Done: the three kinds of object each have a lock, one per slot of a table
+     in the scheduler; every domain has a table lock and a thread record; the
+     IPC calls take no global lock unless they carry capabilities; the loom
+     models run the real scheduler (decisions 29 to 37).
+   - Left for later: a call that carries capabilities, a `REVOKE`, a `DELETE`,
+     `MAP`, `CREATE` and the rest still take the global lock and every table,
+     so a plain call waits while one runs. Taking only the tables such a call
+     touches needs the derivation tree (the `parent` links `REVOKE` and
+     `DELETE` rewrite) to be found without visiting every table; and the
+     lock-free `SIGNAL` with no waiter of section 4.13. The loom models of the
+     step's list that are not in `core/src/loom_tests.rs`: `REPLY` racing the
+     caller's *death* (the caller ends under the global lock and every table,
+     so it cannot interleave with a plain `REPLY` finer than whole calls; the
+     reply racing its *deadline* is modelled), and the three-core `SIGNAL`s
+     and `WAIT` (two cores: `loom_a_signal_racing_a_wait_on_two_cores`).
 7. **Fast path.** Same-core `CALL` and `REPLY_RECEIVE` as in section 4.11.
    `client` runs with `CORES=1` in one matrix entry so the fast path is taken;
    the matrix checks correctness only. Timing is read from HVF runs, not from
@@ -644,7 +698,7 @@ passing, and changes the matrix's expected lines only where stated.
 
 Unchanged throughout: `spinner`, `heap`, `intruder`.
 
-### Decisions made while implementing (steps 1 to 5)
+### Decisions made while implementing (steps 1 to 6)
 
 Where this document was silent or ambiguous, the code chose as follows.
 
@@ -808,6 +862,78 @@ Where this document was silent or ambiguous, the code chose as follows.
     skips `CALL`, `SEND`, `RECEIVE` and `REPLY_RECEIVE` on endpoints it made
     (taking the endpoint from the low 16 bits of the first word), and gives them
     finite deadlines as a second guard. It no longer uses 2 and 3.
+
+29. **Lock order (step 6).** Global lock, tables (ascending), endpoint or
+    notification, reply object, thread link, thread record, timer queue, run
+    queue: section 4.13. It is written into the code as ranks
+    (`sync::rank`), and `SpinLock::lock_rank` checks each acquisition against
+    what the thread holds in every host build, so every host test and loom model
+    checks the order of the paths it runs. The doc's order is extended at both
+    ends (the global lock, which the doc kept for "everything else", is
+    outermost; link and thread locks sit between the objects' and the timer's).
+30. **Object slots.** An endpoint, notification or reply object is counted and
+    charged as before, in a chunk; its state (queues, bits, who is armed) is in
+    a slot of one of three tables in the scheduler, each entry under its own
+    lock. `Object::Endpoint(slot)` and its kin say which. A capability carries
+    the kind and slot of its object, set when it is made and copied by every
+    derivation and transfer, so the IPC path never reads the object table. Each
+    table has 1024 slots (4 under loom): more than the 16 tables of 32
+    capabilities can name, plus the kernel's own. A slot is taken when the
+    object is made (`NO_MEMORY` if none) and freed, checked idle, when the
+    last reference goes.
+31. **Two paths.** A call runs `Fast`, holding only its caller's table, or
+    `Slow`, holding the global lock and every table. A call is `Slow` from the
+    start if it names capabilities to send. A `RECEIVE` or `REPLY_RECEIVE`
+    that finds a queued sender carrying capabilities, which it cannot know
+    before it holds the endpoint's lock, answers `RETRY` before it has changed
+    anything and is made again `Slow`; it does so when *any* queued sender
+    carries some, not only the first, so that it never has to retry after
+    waking a refused one. Everything else (`CREATE`, `MAP`, `DELETE`,
+    `REVOKE`, ...) is `Slow`. All tables rather than the two a transfer needs,
+    because `DELETE` and `REVOKE` rewrite and search the derivation tree
+    across every table: this is the part left for later.
+32. **Parking.** `finish` may return `After::Stop` for a process that blocked
+    in the same call, and from that moment another core can wake it. The core
+    must switch away from the process's page tables and then call
+    `Scheduler::park`, which returns the process if it was woken meanwhile (the
+    waker having left its results in the saved context and not queued it) and
+    otherwise marks it parked so the waker queues it. A process that ended
+    returns nothing. The kernel's run loop does this where it used to
+    drop the global lock; the test rig calls it at once.
+33. **Waits are read twice.** A deadline, a deletion or the end of a process
+    must find the lock of the object a thread waits on without holding any: it
+    reads the thread's link (epoch, which list, which slot), takes that lock,
+    reads the link again and, if it changed, as a caller does when a server
+    takes its call (queue, then reply object, in the same wait), takes the
+    lock the new link names. The change from a sender queue to a reply object
+    is one step in the link, so there is no instant in which the thread waits
+    for nothing and a deadline could pass it by. The same read, under the lock,
+    is what makes every wake-up of a wait the only one.
+34. **Deadlines** are entered on the core's timer queue, under the object lock,
+    by the core that blocks the thread, so the entry is there before anyone can
+    wake the thread, and a core reading its own `earliest` never misses its own.
+    The end of the run (`end_if_stuck`) asks twice whether a process waits for a
+    deadline, before and after asking whether the queues are empty, because a
+    deadline wake-up needs no core to be busy.
+35. **`Scheduler` is `&self`.** The kernel's static is the scheduler, not a lock
+    around it. `Scheduler::global()` gives tests the global state (the
+    processes' address spaces, the object table). `Scheduler::slow_calls`
+    counts takings of the global lock, which the tests use to show a plain
+    call never takes it.
+36. **Run queues and timers.** Unchanged in design: each core's lock, ranked
+    last and in core order (`quiescent` takes all).
+37. **Model checks.** The loom models in `core/src/loom_tests.rs` build the real
+    `Scheduler` on a machine of statics (`LoomHost`), spawn processes without
+    programs (`spawn_bare`) and make system calls on loom threads standing for
+    cores, stopping and parking each blocked process as the kernel does:
+    `CALL` racing the revocation and deletion of its endpoint (the server
+    waiting, or not); `REPLY` racing the caller's deadline; `SIGNAL` racing
+    `WAIT`; two senders on one endpoint; a deadline racing the `RECEIVE` that
+    takes the call. Each asserts that every wait ended exactly once, the object
+    is gone with nobody waiting on it, and `check_waits` agrees. Mutating
+    the code (a lost early wake-up, a deadline entry that leaves the sender
+    queue before it joins the reply) makes the models fail. They share
+    statics and hold `SERIAL`.
 
 ## 6. Open questions
 

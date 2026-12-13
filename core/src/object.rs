@@ -14,9 +14,8 @@
 #![forbid(unsafe_code)]
 
 use crate::arch::Arch;
-use crate::cap::ObjectId;
+use crate::cap::{Kind, ObjectId};
 use crate::frames::{FrameBox, PageList};
-use crate::ipc::{Endpoint, Notification, Reply};
 use crate::mm::PAGE;
 
 /// Objects in one chunk.
@@ -26,14 +25,23 @@ const PER_DIRECTORY: usize = PAGE / 8;
 /// Directory frames; with `PER_DIRECTORY`, a chunk for every frame of 8 GiB.
 const DIRECTORIES: usize = 4096;
 
+/// Where an IPC object's state lives: its number in the kernel's table of
+/// endpoints, notifications or reply objects, whose entries each have a lock
+/// of their own. The object here is what is counted and paid for; the slot is
+/// what the IPC path locks, found from a capability without looking here.
+pub type Slot = u16;
+
+/// The slot of an object not yet given one.
+pub const UNASSIGNED: Slot = Slot::MAX;
+
 pub enum Object<A: Arch> {
     /// A meeting point: a sender waits for a receiver, or the other way round.
-    Endpoint(Endpoint),
+    Endpoint(Slot),
     /// Bits that holders with the signal right set and a holder with the wait
     /// right collects, and the threads waiting for them.
-    Notification(Notification),
+    Notification(Slot),
     /// What a server answers one caller through: see `ipc::Reply`.
-    Reply(Reply),
+    Reply(Slot),
     /// Pages that holders with the read right can map, and the budget they
     /// were charged to, if any.
     Memory {
@@ -52,16 +60,27 @@ pub enum Object<A: Arch> {
 }
 
 impl<A: Arch> Object<A> {
+    /// An endpoint, whose slot the scheduler assigns when it takes it.
     pub fn endpoint() -> Self {
-        Object::Endpoint(Endpoint::new())
+        Object::Endpoint(UNASSIGNED)
     }
 
     pub fn notification() -> Self {
-        Object::Notification(Notification::new())
+        Object::Notification(UNASSIGNED)
     }
 
     pub fn reply() -> Self {
-        Object::Reply(Reply::new())
+        Object::Reply(UNASSIGNED)
+    }
+
+    /// What kind of object this is to the IPC path, and its slot.
+    pub fn ipc(&self) -> (Kind, Slot) {
+        match self {
+            Object::Endpoint(slot) => (Kind::Endpoint, *slot),
+            Object::Notification(slot) => (Kind::Notification, *slot),
+            Object::Reply(slot) => (Kind::Reply, *slot),
+            _ => (Kind::Other, 0),
+        }
     }
 
     /// `count` zeroed pages, at most `PageList::<A>::MAX`; `None` if memory runs out.

@@ -7,7 +7,6 @@ use core::sync::atomic::{AtomicBool, AtomicUsize};
 
 use crate::arch;
 use nacre_core::cap::{ObjectId, Rights, rights};
-use nacre_core::sync::SpinLock;
 
 use crate::frames;
 use crate::machine::Object;
@@ -33,7 +32,7 @@ const CLIENTS: usize = 3;
 /// Pages each program may have the kernel use for it: 4 MiB.
 const BUDGET: usize = 1024;
 
-static SCHEDULER: SpinLock<Scheduler> = SpinLock::new(Scheduler::new());
+static SCHEDULER: Scheduler = Scheduler::new();
 /// Set once the scheduler holds the programs, so the other cores may start.
 static STARTED: AtomicBool = AtomicBool::new(false);
 /// Cores other than core 0 that have run out of work.
@@ -55,16 +54,14 @@ pub fn kmain() -> ! {
     let _ = writeln!(arch::Console, "{cores} cores running");
 
     let before = frames::free_count();
-    let mut scheduler = SCHEDULER.lock();
-    scheduler.set_cores(cores);
-    load_programs(&mut scheduler);
-    drop(scheduler);
+    SCHEDULER.set_cores(cores);
+    load_programs(&SCHEDULER);
     STARTED.store(true, Release);
     process::run_core(&SCHEDULER, 0);
     while FINISHED.load(Acquire) < cores - 1 {
         core::hint::spin_loop();
     }
-    SCHEDULER.lock().clear();
+    SCHEDULER.clear();
     process::report_idle(&mut arch::Console);
     assert_eq!(frames::free_count(), before, "a program's memory leaked");
     let _ = writeln!(
@@ -93,7 +90,7 @@ pub fn secondary(core: usize) -> ! {
     arch::halt()
 }
 
-fn load_programs(scheduler: &mut Scheduler) {
+fn load_programs(scheduler: &Scheduler) {
     let channel = scheduler.create(Object::endpoint());
     let ring = scheduler.create(Object::memory(1, None).expect("out of memory"));
     let ready = scheduler.create(Object::notification());

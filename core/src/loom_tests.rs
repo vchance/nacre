@@ -22,6 +22,24 @@ fn check(body: impl Fn() + Send + Sync + 'static) {
     model.check(body);
 }
 
+/// A loom thread has a small stack, too small for a whole scheduler: threads
+/// that make system calls get one of their own.
+fn spawn_big<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> thread::JoinHandle<T> {
+    thread::Builder::new()
+        .stack_size(1 << 22)
+        .spawn(f)
+        .expect("a thread")
+}
+
+/// As `check`, with the body run on a big stack.
+fn check_big(body: impl Fn() + Send + Sync + 'static) {
+    let body = std::sync::Arc::new(body);
+    check(move || {
+        let body = body.clone();
+        spawn_big(move || body()).join().unwrap();
+    });
+}
+
 #[test]
 fn loom_the_lock_excludes() {
     check(|| {
@@ -263,7 +281,7 @@ fn loom_a_signal_racing_a_deadline_wakes_once() {
         };
         let epoch = waiting
             .notification
-            .queue_waiter(&mut waiting.threads, 0, 0);
+            .queue_waiter(&waiting.threads, 0, 0);
         let timers = Arc::new(Timers::<1, 1>::new());
         timers.insert(
             0,
@@ -311,7 +329,7 @@ fn loom_a_late_deadline_does_not_wake_the_next_wait() {
         };
         let first = waiting
             .notification
-            .queue_waiter(&mut waiting.threads, 0, 0);
+            .queue_waiter(&waiting.threads, 0, 0);
         let timers = Arc::new(Timers::<1, 1>::new());
         timers.insert(
             0,
@@ -377,7 +395,7 @@ impl Calling {
             lost: 0,
         };
         calling.reply.arm(1, 0);
-        let epoch = calling.threads.begin_hold(0);
+        let epoch = calling.threads.begin_hold(0, 0);
         calling.reply.bind(0, 0);
         (calling, epoch)
     }
@@ -472,7 +490,7 @@ fn loom_a_late_deadline_does_not_time_out_the_next_call() {
                 let mut calling = machine.lock();
                 if calling.answer() {
                     // Woken, it runs, and calls again with no deadline.
-                    calling.threads.begin_hold(0);
+                    calling.threads.begin_hold(0, 0);
                     calling.reply.arm(1, 0);
                     calling.reply.bind(0, 0);
                 }
@@ -492,5 +510,519 @@ fn loom_a_late_deadline_does_not_time_out_the_next_call() {
             assert_eq!(calling.reply.state(), ReplyState::Idle);
             assert_eq!(calling.lost, 1);
         }
+    });
+}
+
+// ---------------------------------------------------------------------------
+// The scheduler itself, on a machine of statics: each model builds the real
+// `Scheduler`, with real capability tables and objects, and runs system calls
+// on loom threads standing for cores. What they check is what the locks must
+// give: whichever way the calls interleave, a wait ends exactly once, no
+// wake-up is lost, the order of locks holds (the lock ranks are checked in
+// every acquisition here as in the host tests), and what is left agrees
+// (`check_waits`).
+
+mod machine {
+    //! The machine the scheduler models run on. The statics are shared by the
+    //! tests, which hold `SERIAL` for their duration.
+
+    use std::sync::atomic::{AtomicU64 as StdAtomicU64, Ordering::SeqCst};
+    use std::sync::{Mutex, OnceLock};
+    use std::vec::Vec;
+
+    use crate::arch::Arch;
+    use crate::fake::{Fake, FakeContext};
+    use crate::frames::FrameAllocator;
+    use crate::mm::{Kind, PAGE};
+    use crate::scheduler::{Host, Run, WORDS};
+    use crate::sync::atomic::AtomicU64;
+
+    pub static SERIAL: Mutex<()> = Mutex::new(());
+
+    #[repr(C, align(4096))]
+    struct Page([u8; PAGE]);
+
+    const FRAMES: usize = 48;
+    static MEMORY: OnceLock<usize> = OnceLock::new();
+    static ALLOCATOR: Mutex<Option<&'static FrameAllocator>> = Mutex::new(None);
+    /// Processes made runnable: (core, process, the results they run with).
+    pub static RUNS: Mutex<Vec<(usize, usize, [u64; WORDS])>> = Mutex::new(Vec::new());
+    /// Deadlines asked for: (core, process, epoch, time).
+    pub static DEADLINES: Mutex<Vec<(usize, usize, u64, u64)>> = Mutex::new(Vec::new());
+    static NOW: StdAtomicU64 = StdAtomicU64::new(1_000);
+
+    pub fn advance(ns: u64) {
+        NOW.fetch_add(ns, SeqCst);
+    }
+
+    pub fn now() -> u64 {
+        NOW.load(SeqCst)
+    }
+
+    /// A fresh machine: all its memory free, nothing queued or asked for.
+    pub fn reset() {
+        let base = *MEMORY.get_or_init(|| {
+            let pages: Vec<Page> = (0..FRAMES).map(|_| Page([0; PAGE])).collect();
+            let base = pages.as_ptr() as usize;
+            std::mem::forget(pages);
+            base
+        });
+        let _ = base;
+        let words: &'static [AtomicU64] = Box::leak(Box::new([AtomicU64::new(0)]));
+        let allocator = Box::leak(Box::new(FrameAllocator::new(words)));
+        allocator.add(0, FRAMES * PAGE);
+        *ALLOCATOR.lock().unwrap() = Some(allocator);
+        RUNS.lock().unwrap().clear();
+        DEADLINES.lock().unwrap().clear();
+        NOW.store(1_000, SeqCst);
+    }
+
+    pub struct LoomHost;
+
+    impl Arch for LoomHost {
+        const ELF_MACHINE: u16 = 183;
+
+        fn virt(physical: usize) -> usize {
+            MEMORY.get().expect("no machine") + physical
+        }
+        fn frames() -> &'static FrameAllocator {
+            ALLOCATOR.lock().unwrap().expect("no machine")
+        }
+        fn sync_code(_: usize, _: usize) {}
+        fn table_entry(address: usize) -> u64 {
+            Fake::table_entry(address)
+        }
+        fn table_address(entry: u64) -> usize {
+            Fake::table_address(entry)
+        }
+        fn is_block(entry: u64) -> bool {
+            Fake::is_block(entry)
+        }
+        fn leaf_entry(address: usize, kind: Kind, block: bool) -> u64 {
+            Fake::leaf_entry(address, kind, block)
+        }
+        fn user_table_entry(address: usize) -> u64 {
+            Fake::user_table_entry(address)
+        }
+        fn user_leaf_entry(address: usize, kind: Kind) -> u64 {
+            Fake::user_leaf_entry(address, kind)
+        }
+        fn user_frame(entry: u64) -> Option<usize> {
+            Fake::user_frame(entry)
+        }
+        fn prepare_user_root(root: &mut [u64; 512]) {
+            Fake::prepare_user_root(root)
+        }
+    }
+
+    impl Host for LoomHost {
+        type Context = FakeContext;
+        type Fault = &'static str;
+        const MAX_CORES: usize = 4;
+
+        fn new_context(entry: usize, stack: usize, argument: usize) -> FakeContext {
+            Fake::new_context(entry, stack, argument)
+        }
+        fn set_result(context: &mut FakeContext, values: [u64; WORDS]) {
+            context.result = Some(values);
+        }
+        fn enqueue(core: usize, run: Run<FakeContext>) {
+            let result = run.context.result.unwrap_or([u64::MAX; WORDS]);
+            RUNS.lock().unwrap().push((core, run.index, result));
+        }
+        fn output(_: &[u8]) {}
+        fn log(_: core::fmt::Arguments) {}
+        fn deactivate_paging() {}
+        fn unmapped(_: usize, _: Option<usize>) {}
+        fn started(_: usize) {}
+        fn exit_detail(_: usize, _: &mut dyn core::fmt::Write) -> core::fmt::Result {
+            Ok(())
+        }
+        fn now() -> u64 {
+            now()
+        }
+        fn deadline(core: usize, thread: usize, epoch: u64, deadline: u64) {
+            DEADLINES.lock().unwrap().push((core, thread, epoch, deadline));
+        }
+    }
+}
+
+use machine::{DEADLINES, LoomHost, RUNS, SERIAL};
+
+use crate::cap::{ObjectId, rights};
+use crate::fake::FakeContext;
+use crate::object::Object;
+use crate::scheduler::{After, Event, NONE, Scheduler, State, WORDS, call, status};
+use crate::timer::NEVER;
+
+type Sched = Scheduler<LoomHost>;
+
+/// What a system call did, as the core that made it learns.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Done {
+    /// Answered at once.
+    Ran([u64; WORDS]),
+    /// Blocked, parked, and so woken later by whoever wakes it.
+    Blocked,
+    /// Blocked, and woken before its core had parked it: handed back, to run
+    /// again, with these results.
+    WokenFirst([u64; WORDS]),
+    Ended,
+}
+
+/// Makes system call `number` for process `p` on `core`, and stops it as the
+/// kernel's run loop does if it blocked.
+fn syscall(s: &Sched, p: usize, core: usize, number: u64, args: [u64; WORDS]) -> Done {
+    let event = Event::Syscall { number, args };
+    match s.finish(p, FakeContext::default(), event, core) {
+        After::Continue(context) => Done::Ran(context.result.expect("answered")),
+        After::Stop if !s.alive(p) => Done::Ended,
+        After::Stop => match s.park(p) {
+            Some(run) => Done::WokenFirst(run.context.result.expect("woken with a result")),
+            None => Done::Blocked,
+        },
+    }
+}
+
+fn args(a: [u64; 4]) -> [u64; WORDS] {
+    [a[0], a[1], a[2], a[3], 0, 0, 0, 0]
+}
+
+/// A process's `CALL` or `SEND` on its slot 0 with one data word, no capabilities.
+fn message(label: u64, deadline: u64) -> [u64; WORDS] {
+    [0, label, NONE, deadline, 11, 22, 33, 44]
+}
+
+/// A `RECEIVE` on endpoint slot `e` with the reply object in `r`.
+fn receive(e: u64, r: u64, deadline: u64) -> [u64; WORDS] {
+    args([e | r << 16, 0, NONE, deadline])
+}
+
+/// How often process `p` was queued to run, by the wake-ups seen so far.
+fn queued(p: usize) -> Vec<[u64; WORDS]> {
+    RUNS.lock()
+        .unwrap()
+        .iter()
+        .filter(|run| run.1 == p)
+        .map(|run| run.2)
+        .collect()
+}
+
+/// A scheduler on the machine, with a budget and an endpoint made by the kernel.
+fn world() -> (Arc<Sched>, ObjectId, ObjectId) {
+    machine::reset();
+    let s = Arc::new(Sched::new());
+    let budget = s.create(Object::budget(1_000));
+    let endpoint = s.create(Object::endpoint());
+    (s, budget, endpoint)
+}
+
+/// A call racing the deletion of the endpoint it calls. A manager `m` made the
+/// endpoint and gave the client `c` the right to send on it and the server `s`
+/// the right to receive; `m` revokes everything it gave and deletes its own,
+/// so the endpoint goes, while `c` calls. The server may be waiting to receive,
+/// or not. Either the call comes first, and is delivered or waits, and the
+/// revocation then finds what became of it; or the revocation does, and the call
+/// finds no capability. Whichever: nothing waits on an endpoint that is gone,
+/// every wait ends once, and the books agree.
+fn call_against_deletion(server_waits: bool) {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    check_big(move || {
+        let (s, budget, endpoint) = world();
+        let reply = s.create(Object::reply());
+        let (m, c, srv) = (0, 1, 2);
+        s.spawn_bare("m", &[(endpoint, rights::ALL)], budget).unwrap();
+        s.spawn_bare("c", &[], budget).unwrap();
+        s.spawn_bare("s", &[(reply, 0)], budget).unwrap();
+        assert_eq!(s.give(m, 0, c, rights::SEND | rights::GRANT), 0);
+        assert_eq!(s.give(m, 0, srv, rights::RECEIVE), 1);
+        RUNS.lock().unwrap().clear();
+        if server_waits {
+            assert_eq!(
+                syscall(&s, srv, 1, call::RECEIVE, receive(1, 0, NEVER)),
+                Done::Blocked
+            );
+        }
+        let caller = {
+            let s = s.clone();
+            spawn_big(move || syscall(&s, c, 1, call::CALL, message(7, NEVER)))
+        };
+        let revoked = syscall(&s, m, 0, call::REVOKE, args([0, 0, 0, 0]));
+        assert!(matches!(revoked, Done::Ran([status::OK, ..])), "{revoked:?}");
+        let deleted = syscall(&s, m, 0, call::DELETE, args([0, 0, 0, 0]));
+        assert_eq!(deleted, Done::Ran([status::OK, 0, 0, 0, 0, 0, 0, 0]));
+        let called = caller.join().unwrap();
+
+        // The endpoint is gone, with its slot, and nobody is left waiting on it.
+        assert!(s.global().objects.get(endpoint).is_none());
+        s.check_waits();
+        let woken_c = queued(c);
+        let woken_s = queued(srv);
+        match called {
+            // The revocation came first.
+            Done::Ran([status::NO_CAPABILITY, ..]) => assert!(woken_c.is_empty()),
+            // It was delivered, and waits for an answer nobody gives; or it
+            // waited as a sender, and the revocation woke it.
+            Done::Blocked => match woken_c.as_slice() {
+                [] => assert_eq!(s.state(c), State::Calling(reply)),
+                [one] => {
+                    assert_eq!(one[0], status::GONE);
+                    assert_eq!(s.state(c), State::Ready);
+                }
+                _ => panic!("woken twice: {woken_c:?}"),
+            },
+            Done::WokenFirst([status::GONE, ..]) => assert!(woken_c.is_empty()),
+            other => panic!("the call ended as {other:?}"),
+        }
+        if server_waits {
+            // The server is told exactly once, of the message or of the loss.
+            assert_eq!(woken_s.len(), 1, "{woken_s:?}");
+            assert!(
+                [status::OK, status::GONE].contains(&woken_s[0][0]),
+                "{woken_s:?}"
+            );
+            // It got the message only if the call was delivered.
+            assert_eq!(
+                woken_s[0][0] == status::OK,
+                matches!(called, Done::Blocked) && woken_c.is_empty(),
+                "{called:?} {woken_s:?} {woken_c:?}"
+            );
+        } else {
+            assert!(woken_s.is_empty());
+        }
+    });
+}
+
+#[test]
+fn loom_a_call_racing_the_deletion_of_the_servers_endpoint() {
+    call_against_deletion(true);
+}
+
+#[test]
+fn loom_a_call_racing_the_deletion_of_an_endpoint_nobody_receives_from() {
+    call_against_deletion(false);
+}
+
+/// A server answers a call on one core while the caller's deadline comes on
+/// another: whichever, the caller is woken once, the answer finds a caller
+/// exactly when the deadline did not win, and the reply object is free.
+#[test]
+fn loom_a_reply_racing_the_callers_deadline_on_another_core() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    check_big(|| {
+        let (s, budget, endpoint) = world();
+        let reply = s.create(Object::reply());
+        let (c, srv) = (0, 1);
+        s.spawn_bare("c", &[(endpoint, rights::SEND)], budget).unwrap();
+        s.spawn_bare("s", &[(endpoint, rights::RECEIVE), (reply, 0)], budget)
+            .unwrap();
+        RUNS.lock().unwrap().clear();
+        assert_eq!(
+            syscall(&s, srv, 1, call::RECEIVE, receive(0, 1, NEVER)),
+            Done::Blocked
+        );
+        // The call is delivered at once; the server runs on with its message.
+        assert_eq!(
+            syscall(&s, c, 0, call::CALL, message(1, machine::now() + 100)),
+            Done::Blocked
+        );
+        assert_eq!(queued(srv).len(), 1);
+        let (core, thread, epoch, due) = DEADLINES.lock().unwrap()[0];
+        assert_eq!((core, thread, due), (0, c, machine::now() + 100));
+        machine::advance(1_000);
+
+        let server = {
+            let s = s.clone();
+            spawn_big(move || {
+                syscall(&s, srv, 1, call::REPLY, args([1, 5, NONE, 0]))
+            })
+        };
+        // Core 0's timer interrupt.
+        s.timeout(c, epoch);
+        let answered = server.join().unwrap();
+
+        s.check_waits();
+        let woken = queued(c);
+        assert_eq!(woken.len(), 1, "woken once: {woken:?}");
+        assert_eq!(s.state(c), State::Ready);
+        match woken[0][0] {
+            status::OK => assert_eq!(answered, Done::Ran([status::OK, 0, 0, 0, 0, 0, 0, 0])),
+            status::TIMED_OUT => assert_eq!(answered, Done::Ran([status::GONE, 0, 0, 0, 0, 0, 0, 0])),
+            other => panic!("woken with {other}"),
+        }
+        assert_eq!(
+            s.reply_state(reply),
+            Some(crate::ipc::ReplyState::Idle),
+            "the reply is free"
+        );
+    });
+}
+
+/// A signal on one core and a wait on another: the waiter gets the bit once,
+/// whether the wait came first and was woken, which may be before its own core
+/// has finished stopping it, or the signal did and the wait finds it.
+#[test]
+fn loom_a_signal_racing_a_wait_on_two_cores() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    check_big(|| {
+        machine::reset();
+        let s = Arc::new(Sched::new());
+        let budget = s.create(Object::budget(1_000));
+        let notification = s.create(Object::notification());
+        let (a, b) = (0, 1);
+        s.spawn_bare("a", &[(notification, rights::SIGNAL)], budget).unwrap();
+        s.spawn_bare("b", &[(notification, rights::WAIT)], budget).unwrap();
+        RUNS.lock().unwrap().clear();
+
+        let signaller = {
+            let s = s.clone();
+            spawn_big(move || syscall(&s, a, 0, call::SIGNAL, args([0, 0, 0, 0])))
+        };
+        let waited = syscall(&s, b, 1, call::WAIT, args([0, 0, 0, NEVER]));
+        assert_eq!(
+            signaller.join().unwrap(),
+            Done::Ran([status::OK, 0, 0, 0, 0, 0, 0, 0])
+        );
+        s.check_waits();
+        let bits = [status::OK, 1, 0, 0, 0, 0, 0, 0];
+        match waited {
+            // The signal came first.
+            Done::Ran(results) => {
+                assert_eq!(results, bits);
+                assert!(queued(b).is_empty());
+            }
+            // The wait came first, and the signal woke it after it was parked.
+            Done::Blocked => assert_eq!(queued(b), [bits]),
+            // And before: handed back, not queued.
+            Done::WokenFirst(results) => {
+                assert_eq!(results, bits);
+                assert!(queued(b).is_empty());
+            }
+            Done::Ended => panic!("ended"),
+        }
+        assert_eq!(s.state(b), State::Ready);
+        // The bit was collected, once.
+        let after = syscall(&s, b, 1, call::WAIT, args([0, 0, 0, 1]));
+        assert_eq!(after, Done::Ran([status::TIMED_OUT, 0, 0, 0, 0, 0, 0, 0]));
+    });
+}
+
+/// Two senders on one endpoint, from two cores, with a receiver waiting: one
+/// message is delivered and the other waits; neither is lost, and the receiver
+/// is woken once and then gets the second.
+#[test]
+fn loom_two_senders_on_one_endpoint() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    check_big(|| {
+        let (s, budget, endpoint) = world();
+        let reply = s.create(Object::reply());
+        let (c1, c2, srv) = (0, 1, 2);
+        s.spawn_bare("c1", &[(endpoint, rights::SEND)], budget).unwrap();
+        s.spawn_bare("c2", &[(endpoint, rights::SEND)], budget).unwrap();
+        s.spawn_bare("s", &[(endpoint, rights::RECEIVE), (reply, 0)], budget)
+            .unwrap();
+        RUNS.lock().unwrap().clear();
+        assert_eq!(
+            syscall(&s, srv, 2, call::RECEIVE, receive(0, 1, NEVER)),
+            Done::Blocked
+        );
+
+        let other = {
+            let s = s.clone();
+            spawn_big(move || syscall(&s, c2, 1, call::SEND, message(2, NEVER)))
+        };
+        let first = syscall(&s, c1, 0, call::SEND, message(1, NEVER));
+        let second = other.join().unwrap();
+        s.check_waits();
+
+        // Exactly one of them found the receiver.
+        let delivered = [first, second]
+            .iter()
+            .filter(|d| matches!(d, Done::Ran([status::OK, ..])))
+            .count();
+        assert_eq!(delivered, 1, "{first:?} {second:?}");
+        let queued_one = [first, second]
+            .iter()
+            .filter(|d| matches!(d, Done::Blocked))
+            .count();
+        assert_eq!(queued_one, 1, "{first:?} {second:?}");
+        let got = queued(srv);
+        assert_eq!(got.len(), 1, "the receiver is woken once: {got:?}");
+        let label = got[0][1];
+        assert!(label == 1 || label == 2);
+        // The sender whose message was delivered is the one that ran on.
+        let (winner, loser) = if label == 1 { (first, second) } else { (second, first) };
+        assert!(matches!(winner, Done::Ran(_)), "{winner:?}");
+        assert_eq!(loser, Done::Blocked);
+        // The receiver takes the other message now, and wakes its sender.
+        let next = syscall(&s, srv, 2, call::RECEIVE, receive(0, 1, NEVER));
+        let other_label = 3 - label;
+        assert!(
+            matches!(next, Done::Ran([status::OK, l, ..]) if l == other_label),
+            "{next:?}"
+        );
+        let loser_process = if label == 1 { c2 } else { c1 };
+        assert_eq!(queued(loser_process).len(), 1);
+        s.check_waits();
+    });
+}
+
+/// A caller waits as a sender with a deadline; a server takes its call, which
+/// moves it from the endpoint's queue to waiting for the answer, in the same
+/// wait; and its deadline comes on another core. Whichever comes first, the
+/// deadline is never lost: the caller is woken once, with `TIMED_OUT`, since
+/// nobody answers.
+#[test]
+fn loom_a_deadline_racing_the_receive_that_takes_the_call() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    check_big(|| {
+        let (s, budget, endpoint) = world();
+        let reply = s.create(Object::reply());
+        let (c, srv) = (0, 1);
+        s.spawn_bare("c", &[(endpoint, rights::SEND)], budget).unwrap();
+        s.spawn_bare("s", &[(endpoint, rights::RECEIVE), (reply, 0)], budget)
+            .unwrap();
+        RUNS.lock().unwrap().clear();
+        assert_eq!(
+            syscall(&s, c, 0, call::CALL, message(1, machine::now() + 100)),
+            Done::Blocked
+        );
+        let (_, thread_id, epoch, _) = DEADLINES.lock().unwrap()[0];
+        assert_eq!(thread_id, c);
+        machine::advance(1_000);
+
+        let timer = {
+            let s = s.clone();
+            spawn_big(move || s.timeout(c, epoch))
+        };
+        let received = syscall(&s, srv, 1, call::RECEIVE, receive(0, 1, NEVER));
+        timer.join().unwrap();
+
+        s.check_waits();
+        let woken = queued(c);
+        assert_eq!(woken.len(), 1, "woken once: {woken:?}");
+        assert_eq!(woken[0][0], status::TIMED_OUT);
+        assert_eq!(s.state(c), State::Ready);
+        // The server got the call, or found it gone and waits for the next.
+        match received {
+            Done::Ran([status::OK, ..]) => {
+                // It has a call to answer that nobody waits for any more.
+                assert_eq!(
+                    syscall(&s, srv, 1, call::REPLY, args([1, 0, NONE, 0])),
+                    Done::Ran([status::GONE, 0, 0, 0, 0, 0, 0, 0])
+                );
+            }
+            Done::Blocked => {
+                assert_eq!(s.state(srv), State::Receiving(endpoint));
+            }
+            other => panic!("{other:?}"),
+        }
+        // Nobody is armed or bound any more, unless the server waits with it.
+        let expected = if matches!(received, Done::Blocked) {
+            crate::ipc::ReplyState::Armed(srv)
+        } else {
+            crate::ipc::ReplyState::Idle
+        };
+        assert_eq!(s.reply_state(reply), Some(expected));
     });
 }

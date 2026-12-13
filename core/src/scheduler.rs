@@ -9,7 +9,14 @@
 //! stand in for all of it.
 //!
 //! A runnable process's saved registers travel with it in a queue; a blocked
-//! one's stay in its `Process`.
+//! one's stay in its thread record.
+//!
+//! Locks: the IPC calls (`SEND`, `CALL`, `RECEIVE`, `REPLY`, `REPLY_RECEIVE`,
+//! `SIGNAL`, `WAIT`) take their caller's capability table and the locks of the
+//! endpoint, notification and reply objects they name, and nothing global; every
+//! other call, and an IPC call that moves capabilities, takes the global lock and
+//! every table. The order, outermost first, is in `sync::rank` and
+//! `docs/ipc.md` section 4.13, and is checked in every host build.
 //!
 //! Capabilities name four kinds of object (see `object.rs`). Endpoints carry
 //! messages of four words and up to four capabilities, a call waits for its
@@ -23,16 +30,22 @@ use core::fmt;
 use core::marker::PhantomData;
 
 use crate::arch::Arch;
-use crate::cap::{self, Capability, ObjectId, Rights, rights};
+use crate::cap::{self, Capability, Kind, ObjectId, Rights, rights};
 use crate::elf;
 use crate::frames::PageList;
-use crate::ipc::{CAPS, Endpoint, Notification, Parcel, Reply as ReplyObject, ReplyState, Threads};
-use crate::mm::{Kind, PAGE};
-use crate::object::{ChargeError, Object, Objects};
+use crate::ipc::{
+    CAPS, Endpoint, Notification, Parcel, Queued, Reply as ReplyObject, ReplyState, Threads,
+};
+use crate::mm::{Kind as Access, PAGE};
+use crate::object::{ChargeError, Object, Objects, Slot};
 use crate::space::{AddressSpace, MapError, USER_BASE, USER_END};
+use crate::sync::atomic::Ordering::{Acquire, Relaxed, Release};
+use crate::sync::atomic::{AtomicBool, AtomicU64};
+use crate::sync::{Guard, SpinLock, array_of, rank};
 use crate::timer::NEVER;
 
-pub const MAX_PROCESSES: usize = 16;
+/// Small under loom, whose models take every lock of every domain.
+pub const MAX_PROCESSES: usize = if cfg!(loom) { 4 } else { 16 };
 /// How many words a system call takes and returns: every call has room for
 /// eight of each, and takes the ones it needs.
 pub const WORDS: usize = 8;
@@ -254,18 +267,6 @@ pub enum State {
     Calling(ObjectId),
 }
 
-impl State {
-    /// The object whose loss, with the last capability to it, ends the wait.
-    fn object(self) -> Option<ObjectId> {
-        match self {
-            State::Ready | State::Calling(_) => None,
-            State::Receiving(object) | State::Waiting(object) | State::Sending(object) => {
-                Some(object)
-            }
-        }
-    }
-}
-
 /// Shared memory mapped through a capability, removed when it is deleted.
 #[derive(Clone, Copy)]
 pub struct Mapping {
@@ -275,6 +276,8 @@ pub struct Mapping {
     pub capability: u64,
 }
 
+/// What belongs to a process apart from its capabilities and its thread:
+/// its address space and what pays for it. Under the global lock.
 pub struct Process<H: Host> {
     pub name: &'static str,
     /// Pays for its address space; holds a reference.
@@ -282,56 +285,153 @@ pub struct Process<H: Host> {
     /// How much of the budget its address space uses.
     pub charged: usize,
     pub space: AddressSpace<H>,
-    /// Here while it is blocked, or while the kernel handles its system call;
-    /// in a queue or on a core while it is runnable.
-    context: Option<H::Context>,
-    /// The core it last ran on, whose queue it goes back to when woken.
-    last_core: usize,
-    pub capabilities: cap::Table,
     pub mappings: [Option<Mapping>; MAX_MAPPINGS],
-    pub state: State,
+}
+
+/// The reply object a thread waits to receive with.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Armed {
+    object: ObjectId,
+    slot: Slot,
+}
+
+/// A process's thread: what a waker needs to make it run again. Its own lock,
+/// below every object's, so that a wake-up can be made while holding the lock
+/// of the object the thread waited on.
+struct Thread<C> {
+    state: State,
     /// Whether it waits with a deadline, which will wake it.
     timed: bool,
     /// While it waits to receive: the reply object it is armed with.
-    armed: Option<ObjectId>,
+    armed: Option<Armed>,
     /// While it waits to receive: flags for what it will receive, as when
     /// the reply that came with the call found no caller.
     flags: u64,
+    /// Here while it is blocked, or while the kernel handles its system call;
+    /// in a queue or on a core while it is runnable.
+    context: Option<C>,
+    /// The core it last ran on, whose queue it goes back to when woken.
+    last_core: usize,
+    /// Its address space's root, for the `Run` it is queued as.
+    root: usize,
+    /// There is a process.
+    alive: bool,
+    /// Its core has finished stopping it (see `Scheduler::park`): the waker
+    /// that finds it set puts it on a queue.
+    parked: bool,
+    /// It was woken before its core had parked it.
+    woken: bool,
 }
 
-fn is_endpoint<H: Host>(object: &Object<H>) -> bool {
-    matches!(object, Object::Endpoint(_))
+impl<C> Thread<C> {
+    const fn new() -> Self {
+        Thread {
+            state: State::Ready,
+            timed: false,
+            armed: None,
+            flags: 0,
+            context: None,
+            last_core: 0,
+            root: 0,
+            alive: false,
+            parked: false,
+            woken: false,
+        }
+    }
+}
+
+/// What belongs to one process's domain and is locked apart from the rest:
+/// its capability table, and its thread.
+struct Domain<C> {
+    caps: SpinLock<cap::Table>,
+    thread: SpinLock<Thread<C>>,
+}
+
+impl<C> Domain<C> {
+    #[cfg(not(loom))]
+    const fn new() -> Self {
+        Domain {
+            caps: SpinLock::new(cap::Table::new()),
+            thread: SpinLock::new(Thread::new()),
+        }
+    }
+
+    #[cfg(loom)]
+    fn new() -> Self {
+        Domain {
+            caps: SpinLock::new(cap::Table::new()),
+            thread: SpinLock::new(Thread::new()),
+        }
+    }
 }
 
 fn is_budget<H: Host>(object: &Object<H>) -> bool {
     matches!(object, Object::Budget { .. })
 }
 
-fn is_notification<H: Host>(object: &Object<H>) -> bool {
-    matches!(object, Object::Notification(_))
-}
-
-fn is_reply<H: Host>(object: &Object<H>) -> bool {
-    matches!(object, Object::Reply(_))
-}
-
 fn is_memory<H: Host>(object: &Object<H>) -> bool {
     matches!(object, Object::Memory { .. })
 }
 
-pub struct Scheduler<H: Host> {
+/// How many endpoints, notifications and reply objects can exist at once; a
+/// slot of each kind has a lock of its own. Small under loom, whose models
+/// build one scheduler per interleaving.
+const ENDPOINTS: usize = if cfg!(loom) { 4 } else { 1024 };
+const NOTIFICATIONS: usize = if cfg!(loom) { 4 } else { 1024 };
+const REPLIES: usize = if cfg!(loom) { 4 } else { 1024 };
+
+/// Which of `N` slots are taken.
+struct Slots<const N: usize>([bool; N]);
+
+impl<const N: usize> Slots<N> {
+    const fn new() -> Self {
+        Slots([false; N])
+    }
+
+    fn take(&mut self) -> Option<Slot> {
+        let slot = self.0.iter().position(|taken| !taken)?;
+        self.0[slot] = true;
+        Some(slot as Slot)
+    }
+
+    fn give_back(&mut self, slot: Slot) {
+        assert!(self.0[usize::from(slot)], "slot freed twice");
+        self.0[usize::from(slot)] = false;
+    }
+}
+
+/// Everything that is not a plain IPC call needs this lock, and what it
+/// guards: the processes' address spaces, the objects and what they cost,
+/// and which IPC slots are in use. It is the outermost lock.
+pub struct Global<H: Host> {
     pub processes: [Option<Process<H>>; MAX_PROCESSES],
     pub objects: Objects<H>,
-    /// Who waits on which endpoint or notification; see `ipc`.
-    threads: Threads<MAX_PROCESSES>,
     last_id: u64,
     /// How many cores take work, for spreading new processes.
     cores: usize,
-    /// The process whose system call is being handled.
+    /// The process whose system call is being handled, by the core that
+    /// holds the lock.
     current: Option<usize>,
+    endpoint_slots: Slots<ENDPOINTS>,
+    notification_slots: Slots<NOTIFICATIONS>,
+    reply_slots: Slots<REPLIES>,
+}
+
+pub struct Scheduler<H: Host> {
+    global: SpinLock<Global<H>>,
+    domains: [Domain<H::Context>; MAX_PROCESSES],
+    /// The state of every endpoint, notification and reply object, each under
+    /// its own lock; the objects in `Global` say which slot is whose.
+    endpoints: [SpinLock<Endpoint>; ENDPOINTS],
+    notifications: [SpinLock<Notification>; NOTIFICATIONS],
+    replies: [SpinLock<ReplyObject>; REPLIES],
+    /// Who waits where, each thread's link under a lock of its own; see `ipc`.
+    threads: Threads<MAX_PROCESSES>,
     /// Set while every process is being ended: none is queued again, since
     /// its address space is about to be freed.
-    ending_all: bool,
+    ending_all: AtomicBool,
+    /// How many times a call took the global lock, for tests and reports.
+    slow_calls: AtomicU64,
 }
 
 impl<H: Host> Default for Scheduler<H> {
@@ -340,355 +440,609 @@ impl<H: Host> Default for Scheduler<H> {
     }
 }
 
+macro_rules! scheduler_body {
+    () => {
+        Scheduler {
+            global: SpinLock::new(Global {
+                processes: [const { None }; MAX_PROCESSES],
+                objects: Objects::new(),
+                last_id: 0,
+                cores: 1,
+                current: None,
+                endpoint_slots: Slots::new(),
+                notification_slots: Slots::new(),
+                reply_slots: Slots::new(),
+            }),
+            domains: array_of!(MAX_PROCESSES, Domain::new()),
+            endpoints: array_of!(ENDPOINTS, SpinLock::new(Endpoint::new())),
+            notifications: array_of!(NOTIFICATIONS, SpinLock::new(Notification::new())),
+            replies: array_of!(REPLIES, SpinLock::new(ReplyObject::new())),
+            threads: Threads::new(),
+            ending_all: AtomicBool::new(false),
+            slow_calls: AtomicU64::new(0),
+        }
+    };
+}
+
+/// What a system call did to its caller.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Flow {
+    /// It was answered, and runs on.
+    Ran,
+    /// It waits, and whoever wakes it answers it.
+    Blocked,
+    /// It is gone.
+    Ended,
+}
+
+/// Why waiting ends, and with what.
+enum How {
+    /// The thread runs again, with these results.
+    Wake(Results),
+    /// The thread is leaving: it is ending.
+    Quiet,
+}
+
+/// Which waits a cancellation applies to, beyond the epoch.
+#[derive(Clone, Copy)]
+enum Filter {
+    Any,
+    /// Only a wait that has to do with the reply object in this slot.
+    Reply(Slot),
+}
+
+/// A call that finds out, before it has changed anything, that it needs the
+/// global lock after all, answers with this, and is made again with it held.
+const RETRY: u64 = u64::MAX;
+
 impl<H: Host> Scheduler<H> {
     /// Constant, so the scheduler, which is large, can be a static: built on
     /// the stack, it would overflow it.
+    #[cfg(not(loom))]
     pub const fn new() -> Self {
-        Scheduler {
-            processes: [const { None }; MAX_PROCESSES],
-            objects: Objects::new(),
-            threads: Threads::new(),
-            last_id: 0,
-            cores: 1,
-            current: None,
-            ending_all: false,
+        scheduler_body!()
+    }
+
+    #[cfg(loom)]
+    pub fn new() -> Self {
+        scheduler_body!()
+    }
+
+    fn lock_global(&self) -> Guard<'_, Global<H>> {
+        self.global.lock_rank(rank::GLOBAL)
+    }
+
+    /// The global lock, for what a test or the kernel's boot code needs to
+    /// look at or do while nothing else is running.
+    pub fn global(&self) -> Guard<'_, Global<H>> {
+        self.lock_global()
+    }
+
+    fn table(&self, p: usize) -> Guard<'_, cap::Table> {
+        self.domains[p].caps.lock_rank(rank::TABLE | p as u32)
+    }
+
+    fn thread(&self, i: usize) -> Guard<'_, Thread<H::Context>> {
+        self.domains[i].thread.lock_rank(rank::THREAD | i as u32)
+    }
+
+    fn endpoint(&self, slot: Slot) -> Guard<'_, Endpoint> {
+        self.endpoints[usize::from(slot)].lock_rank(rank::OBJECT | u32::from(slot))
+    }
+
+    fn notification(&self, slot: Slot) -> Guard<'_, Notification> {
+        self.notifications[usize::from(slot)]
+            .lock_rank(rank::OBJECT | rank::NOTIFICATION | u32::from(slot))
+    }
+
+    fn reply_object(&self, slot: Slot) -> Guard<'_, ReplyObject> {
+        self.replies[usize::from(slot)].lock_rank(rank::REPLY | u32::from(slot))
+    }
+
+    /// The global lock and every capability table, in the order of the lock
+    /// ranks: what everything that is not a plain IPC call runs under.
+    fn lock_slow(&self, current: Option<usize>) -> SlowLock<'_, H> {
+        self.slow_calls.fetch_add(1, Relaxed);
+        let mut guard = self.lock_global();
+        guard.current = current;
+        let tables = core::array::from_fn(|p| self.table(p));
+        SlowLock {
+            scheduler: self,
+            tables,
+            guard,
         }
     }
 
     /// Spreads new processes over the first `cores` cores' queues.
-    pub fn set_cores(&mut self, cores: usize) {
-        self.cores = cores.clamp(1, H::MAX_CORES);
+    pub fn set_cores(&self, cores: usize) {
+        self.lock_global().cores = cores.clamp(1, H::MAX_CORES);
+    }
+
+    /// Ends process `i`: deletes its capabilities, frees its address space and
+    /// gives its budget back what it used.
+    pub fn end(&self, i: usize, why: fmt::Arguments) {
+        let mut slow = self.lock_slow(None);
+        slow.view().end(i, why);
     }
 
     /// Ends every process, for a reason. One ended may wake another, which
     /// must not be queued, as it is ended next.
-    pub fn end_all(&mut self, why: fmt::Arguments) {
-        self.ending_all = true;
-        for i in 0..MAX_PROCESSES {
-            if self.processes[i].is_some() {
-                self.end(i, format_args!("{why}"));
-            }
+    pub fn end_all(&self, why: fmt::Arguments) {
+        let mut slow = self.lock_slow(None);
+        slow.view().end_all(why);
+    }
+
+    /// For the kernel's end of the run: if no process can ever run again,
+    /// ends them all and says so. `quiescent` says whether no core holds work
+    /// and none is queued; it is asked with the global lock held, and so with
+    /// no call that blocks anyone in progress. A process that waits with a
+    /// deadline will be woken by it, so nothing is stuck while one does; it is
+    /// looked for before and after, so that a deadline that set in or went
+    /// off while the queues were looked at is not missed.
+    pub fn end_if_stuck(&self, quiescent: impl FnOnce() -> bool, why: fmt::Arguments) -> bool {
+        let mut slow = self.lock_slow(None);
+        if self.has_deadlines() || !quiescent() || self.has_deadlines() {
+            return false;
         }
-        self.ending_all = false;
+        slow.view().end_all(why);
+        true
     }
 
     /// Ends every process and destroys every object, in place.
-    pub fn clear(&mut self) {
-        for process in &mut self.processes {
+    pub fn clear(&self) {
+        let mut slow = self.lock_slow(None);
+        let locked = slow.view();
+        for process in &mut locked.g.processes {
             *process = None;
         }
-        self.objects.clear();
+        locked.g.objects.clear();
+        locked.g.endpoint_slots = Slots::new();
+        locked.g.notification_slots = Slots::new();
+        locked.g.reply_slots = Slots::new();
+        for p in 0..MAX_PROCESSES {
+            *locked.tables[p] = cap::Table::new();
+            *self.thread(p) = Thread::new();
+        }
+        for slot in &self.endpoints {
+            *slot.lock() = Endpoint::new();
+        }
+        for slot in &self.notifications {
+            *slot.lock() = Notification::new();
+        }
+        for slot in &self.replies {
+            *slot.lock() = ReplyObject::new();
+        }
     }
 
     /// The kernel's own object, made at boot; running out of memory then is fatal.
-    pub fn create(&mut self, object: Object<H>) -> ObjectId {
-        self.objects
-            .create(object)
-            .expect("too many kernel objects")
-    }
-
-    fn new_capability(
-        &mut self,
-        object: ObjectId,
-        rights: Rights,
-        parent: Option<u64>,
-    ) -> Capability {
-        self.objects.acquire(object);
-        self.last_id += 1;
-        Capability {
-            object,
-            rights,
-            id: self.last_id,
-            parent,
-            badge: 0,
-        }
+    pub fn create(&self, object: Object<H>) -> ObjectId {
+        let mut slow = self.lock_slow(None);
+        slow.view().create(object)
     }
 
     /// Loads `image`, gives it `capabilities` in its first slots and `budget`
     /// in `BUDGET_SLOT`, and makes it ready to start with `argument` in its
     /// first argument register. The budget pays for its address space.
     pub fn spawn(
-        &mut self,
+        &self,
         name: &'static str,
         image: &[u8],
         argument: usize,
         capabilities: &[(ObjectId, Rights)],
         budget: ObjectId,
     ) -> Result<(), &'static str> {
-        let index = self
-            .processes
-            .iter()
-            .position(Option::is_none)
-            .ok_or("too many processes")?;
-        if capabilities.len() >= BUDGET_SLOT {
-            return Err("too many capabilities");
-        }
-        if !matches!(self.objects.get(budget), Some(Object::Budget { .. })) {
-            return Err("not a budget");
-        }
-        let mut space = AddressSpace::new().ok_or("out of memory")?;
-        space.set_limit(self.objects.left(budget));
-        let entry = elf::load(image, &mut space)?;
-        for i in 1..=STACK_PAGES {
-            space
-                .map(STACK_TOP - i * PAGE, Kind::Data, |_| {})
-                .ok_or("out of memory or over its budget")?;
-        }
-        let charged = space.frame_count();
-        if !self.objects.charge(budget, charged) {
-            return Err("over its budget");
-        }
-        let mut table = cap::Table::new();
-        for &(object, rights) in capabilities {
-            let capability = self.new_capability(object, rights, None);
-            table.insert(capability).expect("checked above");
-        }
-        let capability = self.new_capability(budget, rights::SPEND, None);
-        table
-            .insert_at(BUDGET_SLOT, capability)
-            .expect("checked above");
-        self.objects.acquire(budget);
-        let root = space.root();
-        let core = index % self.cores;
-        self.processes[index] = Some(Process {
+        let mut slow = self.lock_slow(None);
+        slow.view().spawn(
             name,
+            argument,
+            capabilities,
             budget,
-            charged,
-            space,
-            context: None,
-            last_core: core,
-            capabilities: table,
-            mappings: [None; MAX_MAPPINGS],
-            state: State::Ready,
-            timed: false,
-            armed: None,
-            flags: 0,
-        });
-        // Cores may still cache translations of the last process with its tag.
-        H::started(index);
-        let context = H::new_context(entry, STACK_TOP, argument);
-        H::enqueue(
-            core,
-            Run {
-                index,
-                root,
-                context,
+            |space| {
+                let entry = elf::load(image, space)?;
+                for i in 1..=STACK_PAGES {
+                    space
+                        .map(STACK_TOP - i * PAGE, Access::Data, |_| {})
+                        .ok_or("out of memory or over its budget")?;
+                }
+                Ok(entry)
             },
-        );
-        Ok(())
+        )
+    }
+
+    /// As `spawn`, for the model checks: a process whose address space holds
+    /// nothing, which starts at 0.
+    #[cfg(test)]
+    pub fn spawn_bare(
+        &self,
+        name: &'static str,
+        capabilities: &[(ObjectId, Rights)],
+        budget: ObjectId,
+    ) -> Result<(), &'static str> {
+        let mut slow = self.lock_slow(None);
+        slow.view()
+            .spawn(name, 0, capabilities, budget, |_| Ok(0))
+    }
+
+    /// Gives process `to` a capability derived from the one in slot `slot` of
+    /// process `from`, with the rights in `keep`, as `DERIVE` and a `SEND` would;
+    /// returns its slot. For the model checks.
+    #[cfg(test)]
+    pub fn give(&self, from: usize, slot: u64, to: usize, keep: Rights) -> u64 {
+        let mut slow = self.lock_slow(None);
+        let locked = slow.view();
+        let source = locked.tables[from].get(slot).expect("a capability to give");
+        locked.g.last_id += 1;
+        let capability = source.derive(locked.g.last_id, keep);
+        locked.g.objects.acquire(source.object);
+        locked.tables[to].insert(capability).expect("room") as u64
     }
 
     /// Handles what brought process `i` back to the kernel on `core`.
+    ///
+    /// After `After::Stop` the core must switch away from the process's page
+    /// tables and then call `park`; until it has, a waker only notes that the
+    /// process was woken.
     pub fn finish(
-        &mut self,
+        &self,
         i: usize,
         context: H::Context,
         event: Event<H::Fault>,
         core: usize,
     ) -> After<H::Context> {
-        let process = self.process(i);
-        process.context = Some(context);
-        process.last_core = core;
-        self.current = Some(i);
-        match event {
-            Event::Fault(fault) => self.end(i, format_args!("killed: {fault:x?}")),
-            Event::Syscall { number, args } => self.syscall(i, number, args),
+        {
+            let mut thread = self.thread(i);
+            thread.context = Some(context);
+            thread.last_core = core;
         }
-        self.current = None;
-        match &mut self.processes[i] {
-            Some(process) if matches!(process.state, State::Ready) => {
-                After::Continue(process.context.take().expect("its context is here"))
+        let flow = match event {
+            Event::Fault(fault) => {
+                let mut slow = self.lock_slow(Some(i));
+                slow.view().end(i, format_args!("killed: {fault:x?}"));
+                Flow::Ended
             }
-            _ => After::Stop,
+            Event::Syscall { number, args } => self.syscall(i, number, args),
+        };
+        match flow {
+            Flow::Ran => After::Continue(
+                self.thread(i)
+                    .context
+                    .take()
+                    .expect("its context is here"),
+            ),
+            Flow::Blocked | Flow::Ended => After::Stop,
         }
     }
 
-    /// Makes sure no core can still reach pages just unmapped from process
-    /// `p`; see `Shootdown`.
-    fn shootdown(&self, p: usize) {
-        H::unmapped(p, self.current);
-    }
-
-    fn process(&mut self, i: usize) -> &mut Process<H> {
-        self.processes[i].as_mut().expect("no such process")
+    /// The core that handled a call that blocked process `i` has stopped
+    /// using its page tables, and the process may now be run elsewhere. If it
+    /// was woken meanwhile it is returned, for this core to run; otherwise
+    /// whoever wakes it queues it.
+    pub fn park(&self, i: usize) -> Option<Run<H::Context>> {
+        let mut thread = self.thread(i);
+        if !thread.alive {
+            return None;
+        }
+        if thread.woken {
+            thread.woken = false;
+            let context = thread.context.take().expect("a woken process has its context");
+            return Some(Run {
+                index: i,
+                root: thread.root,
+                context,
+            });
+        }
+        thread.parked = true;
+        None
     }
 
     /// Sets the results of process `i`'s system call.
-    fn answer(&mut self, i: usize, values: Results) {
-        let context = self
-            .process(i)
-            .context
-            .as_mut()
-            .expect("process is running");
-        H::set_result(context, values);
+    fn answer(&self, i: usize, values: Results) {
+        let mut thread = self.thread(i);
+        H::set_result(
+            thread.context.as_mut().expect("process is running"),
+            values,
+        );
     }
 
     /// Makes blocked process `i` runnable, with `values` as its system call's
-    /// result, on the queue of the core it last ran on.
-    fn wake(&mut self, i: usize, values: Results) {
-        let process = self.process(i);
-        process.state = State::Ready;
-        process.timed = false;
-        self.answer(i, values);
-        if self.current == Some(i) || self.ending_all {
-            // Its own core runs on with it, or it is about to be ended.
+    /// result, on the queue of the core it last ran on, once its own core has
+    /// stopped it. Called with the lock of the object it waited on held; the
+    /// object's lock is what makes this the only wake-up of this wait.
+    fn wake(&self, i: usize, values: Results) {
+        let mut thread = self.thread(i);
+        thread.state = State::Ready;
+        thread.timed = false;
+        H::set_result(
+            thread.context.as_mut().expect("a blocked process has its context"),
+            values,
+        );
+        if self.ending_all.load(Acquire) {
+            // About to be ended.
             return;
         }
-        let process = self.process(i);
-        let context = process
-            .context
-            .take()
-            .expect("a blocked process has its context");
-        let run = Run {
-            index: i,
-            root: process.space.root(),
-            context,
-        };
-        H::enqueue(process.last_core, run);
-    }
-
-    /// Ends process `i`: deletes its capabilities, frees its address space and
-    /// gives its budget back what it used.
-    pub fn end(&mut self, i: usize, why: fmt::Arguments) {
-        // A process that waits leaves what it waits in, and lets go of the
-        // reply object it is armed or bound with, so that a server can use
-        // that again. Nobody wakes it: it is ending.
-        if self.processes[i]
-            .as_ref()
-            .is_some_and(|p| p.state != State::Ready)
-        {
-            self.stop_waiting(i);
-            let process = self.process(i);
-            process.state = State::Ready;
-            process.timed = false;
-        }
-        for slot in 0..cap::SLOTS {
-            self.delete_capability(i, slot);
-        }
-        if self.current == Some(i) {
-            // Its tables are active here, and are about to be freed.
-            H::deactivate_paging();
-        }
-        if let Some(process) = self.processes[i].take() {
-            H::log(format_args!("{} {why}", process.name));
-            let (budget, charged) = (process.budget, process.charged);
-            // Frees its address space.
-            drop(process);
-            self.objects.refund(budget, charged);
-            self.objects.release(budget);
+        if thread.parked {
+            thread.parked = false;
+            let context = thread.context.take().expect("its context is here");
+            H::enqueue(
+                thread.last_core,
+                Run {
+                    index: i,
+                    root: thread.root,
+                    context,
+                },
+            );
+        } else {
+            thread.woken = true;
         }
     }
 
-    pub fn syscall(&mut self, i: usize, number: u64, args: [u64; WORDS]) {
-        let [a, b, c, d, ..] = args;
-        let reply = match number {
-            call::WRITE => self.write(i, a, b),
-            call::EXIT => {
-                return self.end(
-                    i,
-                    format_args!("exited, {}", ExitDetail::<H>(i, PhantomData)),
-                );
+    /// Wakes `i` at `deadline`, if it is one: `epoch` is the wait it ends. On
+    /// the core that is handling the call, which is where the thread blocked.
+    fn set_deadline(&self, i: usize, epoch: u64, deadline: u64) {
+        if deadline != NEVER {
+            let core = {
+                let mut thread = self.thread(i);
+                thread.timed = true;
+                thread.last_core
+            };
+            H::deadline(core, i, epoch, deadline);
+        }
+    }
+
+    /// Ends the wait of thread `t`, if it is still in the one that began at
+    /// `epoch` (any, if none is given) and, with a `filter`, is about that
+    /// reply object: takes it out of whatever it waits in, and wakes it as
+    /// `how` says. True if it did.
+    ///
+    /// The wait is read without any lock, which only says which lock to take;
+    /// under that lock it is read again, and if it moved on meanwhile, as a
+    /// caller whose message was taken does, the new lock is taken instead. A
+    /// wait that has ended, however it ended, finds nothing to do.
+    fn cancel(&self, t: usize, epoch: Option<u64>, filter: Filter, how: &How) -> bool {
+        loop {
+            let Some(wait) = self.threads.wait(t) else {
+                return false;
+            };
+            if epoch.is_some_and(|epoch| epoch != wait.epoch) {
+                return false;
             }
-            call::CALL => self.send(i, args, true),
-            call::SEND => self.send(i, args, false),
-            call::RECEIVE => self.receive(i, a, d),
-            call::REPLY => self.reply(i, args),
-            call::REPLY_RECEIVE => self.reply_receive(i, args),
-            call::SIGNAL => self.signal(i, a),
-            call::WAIT => self.wait(i, a, b, d),
-            call::MAP => self.map(i, a, b),
-            call::REVOKE => self.revoke(i, a),
-            call::ALLOCATE => self.allocate(i, a, b),
-            call::SPLIT => self.split(i, a, b),
-            call::CREATE => self.create_object(i, a, b),
-            call::DELETE => self.delete(i, a),
-            call::DERIVE => self.derive_capability(i, a, b, c),
-            call::CLOCK => Ok(Some(short([status::OK, H::now(), 0, 0]))),
-            _ => return self.end(i, format_args!("killed: no system call {number}")),
+            match wait.on {
+                Queued::Senders | Queued::Receivers => {
+                    let mut endpoint = self.endpoint(wait.slot);
+                    if self.threads.wait(t) != Some(wait) {
+                        continue;
+                    }
+                    let armed = {
+                        let thread = self.thread(t);
+                        thread.armed
+                    };
+                    if let Filter::Reply(slot) = filter {
+                        if wait.on != Queued::Receivers || armed.map(|a| a.slot) != Some(slot) {
+                            return false;
+                        }
+                    }
+                    endpoint.remove(&self.threads, t);
+                    let armed = {
+                        let mut thread = self.thread(t);
+                        thread.flags = 0;
+                        thread.armed.take()
+                    };
+                    if let Some(armed) = armed {
+                        let mut reply = self.reply_object(armed.slot);
+                        if reply.state() == ReplyState::Armed(t) {
+                            reply.clear();
+                        }
+                    }
+                    return self.ended(t, how);
+                }
+                Queued::Waiters => {
+                    let mut notification = self.notification(wait.slot);
+                    if self.threads.wait(t) != Some(wait) {
+                        continue;
+                    }
+                    if matches!(filter, Filter::Reply(_)) {
+                        return false;
+                    }
+                    notification.remove(&self.threads, t);
+                    return self.ended(t, how);
+                }
+                Queued::Reply => {
+                    let mut reply = self.reply_object(wait.slot);
+                    if self.threads.wait(t) != Some(wait) {
+                        continue;
+                    }
+                    if matches!(filter, Filter::Reply(slot) if slot != wait.slot) {
+                        return false;
+                    }
+                    self.threads.release_hold(t);
+                    if reply.state() == ReplyState::Bound(t) {
+                        reply.clear();
+                    }
+                    return self.ended(t, how);
+                }
+                Queued::No => return false,
+            }
+        }
+    }
+
+    fn ended(&self, t: usize, how: &How) -> bool {
+        match how {
+            How::Wake(values) => self.wake(t, *values),
+            How::Quiet => {
+                let mut thread = self.thread(t);
+                thread.state = State::Ready;
+                thread.timed = false;
+            }
+        }
+        true
+    }
+
+    /// The deadline of the wait numbered `epoch` of process `i` has come:
+    /// wakes it with `TIMED_OUT`, unless it has been woken since, or is
+    /// waiting again, or is another process, which the epoch says.
+    pub fn timeout(&self, i: usize, epoch: u64) {
+        self.cancel(
+            i,
+            Some(epoch),
+            Filter::Any,
+            &How::Wake(short([status::TIMED_OUT, 0, 0, 0])),
+        );
+    }
+
+    /// How many times the global lock has been taken, with every table, by a
+    /// call or by the kernel: the calls that stay off it do not count.
+    pub fn slow_calls(&self) -> u64 {
+        self.slow_calls.load(Relaxed)
+    }
+
+    /// Process `i`'s state: what it waits for, if it does.
+    pub fn state(&self, i: usize) -> State {
+        self.thread(i).state
+    }
+
+    /// Whether there is a process `i`.
+    pub fn alive(&self, i: usize) -> bool {
+        self.thread(i).alive
+    }
+
+    /// The capability in slot `slot` of process `p`, if there is one.
+    pub fn capability_of(&self, p: usize, slot: u64) -> Option<Capability> {
+        self.table(p).get(slot).ok()
+    }
+
+    /// Whether some process waits for a deadline, so that it will be woken
+    /// though nothing is running and nothing is runnable.
+    pub fn has_deadlines(&self) -> bool {
+        (0..MAX_PROCESSES).any(|i| self.thread(i).timed)
+    }
+
+    /// The state of the reply object `id`.
+    pub fn reply_state(&self, id: ObjectId) -> Option<ReplyState> {
+        let slot = match self.lock_global().objects.get(id)? {
+            Object::Reply(slot) => *slot,
+            _ => return None,
         };
+        Some(self.reply_object(slot).state())
+    }
+
+    /// Dispatches system call `number` of process `i`.
+    pub fn syscall(&self, i: usize, number: u64, args: [u64; WORDS]) -> Flow {
+        match number {
+            call::CALL | call::SEND | call::RECEIVE | call::REPLY | call::REPLY_RECEIVE
+            | call::SIGNAL | call::WAIT => self.ipc(i, number, args),
+            call::CLOCK => {
+                self.answer(i, short([status::OK, H::now(), 0, 0]));
+                Flow::Ran
+            }
+            _ => {
+                let mut slow = self.lock_slow(Some(i));
+                slow.view().syscall(i, number, args)
+            }
+        }
+    }
+
+    /// Gives process `i` the results of a call that has them, or notes that it
+    /// now waits.
+    fn complete(&self, i: usize, reply: Reply) -> Flow {
         match reply {
             Ok(Some(values)) => self.answer(i, values),
-            Ok(None) => {}
+            Ok(None) => return Flow::Blocked,
             Err(status) => self.answer(i, short([status, 0, 0, 0])),
         }
+        Flow::Ran
     }
 
-    /// The capability in `slot`, if it names the right kind of object and has
-    /// every right in `needed`.
-    fn capability(
-        &self,
-        i: usize,
-        slot: u64,
-        needed: Rights,
-        kind: fn(&Object<H>) -> bool,
-    ) -> Result<Capability, u64> {
-        let process = self.processes[i].as_ref().expect("no such process");
-        let capability = process.capabilities.get(slot).map_err(status_of)?;
-        if !self.objects.get(capability.object).is_some_and(kind) {
-            return Err(status::NO_CAPABILITY);
+    /// The calls on the IPC path. Each takes only the caller's capability
+    /// table and the locks of the objects it names, unless it carries
+    /// capabilities, or finds that it must take some, which need the global
+    /// lock: then it is made again with that lock held, before it has
+    /// changed anything.
+    fn ipc(&self, i: usize, number: u64, args: [u64; WORDS]) -> Flow {
+        let carries = matches!(number, call::CALL | call::SEND | call::REPLY | call::REPLY_RECEIVE)
+            && slot_fields(args[2]).iter().any(|&slot| slot != NO_SLOT);
+        let mut slow = carries;
+        loop {
+            let mut held = if slow {
+                Held::Slow(self.lock_slow(Some(i)))
+            } else {
+                Held::Fast {
+                    caller: i,
+                    table: self.table(i),
+                }
+            };
+            let reply = match number {
+                call::CALL => self.send(&mut held, i, args, true),
+                call::SEND => self.send(&mut held, i, args, false),
+                call::RECEIVE => self.receive(&mut held, i, args[0], args[3]),
+                call::REPLY => self.reply(&mut held, i, args),
+                call::REPLY_RECEIVE => self.reply_receive(&mut held, i, args),
+                call::SIGNAL => self.signal(&mut held, i, args[0]),
+                call::WAIT => self.wait(&mut held, i, args[0], args[1], args[3]),
+                _ => unreachable!("not an IPC call"),
+            };
+            drop(held);
+            if reply == Err(RETRY) {
+                slow = true;
+                continue;
+            }
+            return self.complete(i, reply);
         }
-        if capability.rights & needed != needed {
-            return Err(status::NOT_PERMITTED);
-        }
-        Ok(capability)
-    }
-
-    fn write(&mut self, i: usize, address: u64, length: u64) -> Reply {
-        let mut buffer = [0; MAX_WRITE];
-        let text = usize::try_from(length)
-            .ok()
-            .and_then(|n| buffer.get_mut(..n));
-        let text = text.ok_or(status::BAD_ADDRESS)?;
-        let address = usize::try_from(address).map_err(|_| status::BAD_ADDRESS)?;
-        if !self.process(i).space.read(address, text) {
-            return Err(status::BAD_ADDRESS);
-        }
-        H::output(text);
-        DONE
     }
 
     /// `CALL` and `SEND`: `args` are the endpoint (low 16 bits; a call also
     /// takes how many capabilities it will accept in the reply, from bit 32),
     /// info, slots, deadline and four words.
-    fn send(&mut self, i: usize, args: [u64; WORDS], call: bool) -> Reply {
+    ///
+    /// Locks, in order: the caller's table; the endpoint; the reply object of
+    /// a receiver that waits.
+    fn send(&self, held: &mut Held<'_, H>, i: usize, args: [u64; WORDS], call: bool) -> Reply {
         let [target, info, slots, deadline, w0, w1, w2, w3] = args;
-        let sending = self.capability(i, target & 0xffff, rights::SEND, is_endpoint::<H>)?;
+        let sending = ipc_capability(held.table(i), target & 0xffff, rights::SEND, Kind::Endpoint)?;
         let accept = (target >> 32) & 0xffff;
         if call && accept > MAX_ACCEPT {
             return Err(status::INVALID);
         }
-        let parcel = self.parcel(
-            i,
+        let parcel = parcel(
+            held.table(i),
             sending.rights & rights::GRANT != 0,
             [info, slots, w0, w1, w2, w3],
             sending.badge,
             call.then_some(accept as u8),
         )?;
-        let endpoint = sending.object;
         let expired = deadline != NEVER && deadline <= H::now();
         // A call that is already late is not made: no answer could come in time.
         if call && expired {
             return Err(status::TIMED_OUT);
         }
-        let (queue, threads) = self.endpoint(endpoint);
-        if let Some(receiver) = queue.receiver(threads) {
-            let reply = self
-                .process(receiver)
+        let mut endpoint = self.endpoint(sending.slot);
+        if let Some(receiver) = endpoint.receiver(&self.threads) {
+            let armed = self
+                .thread(receiver)
                 .armed
                 .expect("a waiting receiver is armed");
+            let mut reply = self.reply_object(armed.slot);
+            let carries = parcel.has_transfers();
             // If it cannot take the capabilities it keeps waiting.
-            let taking = self.reply_object(reply).accept();
-            self.can_take(i, receiver, taking, &parcel.transfers)?;
-            let (queue, threads) = self.endpoint(endpoint);
-            queue.take_receiver(threads);
-            let landed = self.transfer(i, receiver, &parcel);
-            self.process(receiver).armed = None;
-            let mut flags = core::mem::take(&mut self.process(receiver).flags);
+            if carries {
+                held.slow()?
+                    .can_take(i, receiver, reply.accept(), &parcel.transfers)?;
+            }
+            endpoint.take_receiver(&self.threads);
+            let landed = if carries {
+                held.slow()?.transfer(i, receiver, &parcel)
+            } else {
+                NO_SLOTS
+            };
+            let mut flags = {
+                let mut thread = self.thread(receiver);
+                thread.armed = None;
+                core::mem::take(&mut thread.flags)
+            };
             if call {
                 flags |= info::CALLED;
-                self.reply_object(reply).bind(i, parcel.accept);
+                reply.bind(i, parcel.accept);
             } else {
-                self.reply_object(reply).clear();
+                reply.clear();
             }
             self.wake(
                 receiver,
@@ -707,8 +1061,8 @@ impl<H: Host> Scheduler<H> {
                 return DONE;
             }
             // Its deadline now runs for the answer.
-            let epoch = self.threads.begin_hold(i);
-            self.process(i).state = State::Calling(reply);
+            let epoch = self.threads.begin_hold(i, armed.slot);
+            self.thread(i).state = State::Calling(armed.object);
             self.set_deadline(i, epoch, deadline);
             return Ok(None);
         }
@@ -716,131 +1070,91 @@ impl<H: Host> Scheduler<H> {
         if expired {
             return Err(status::TIMED_OUT);
         }
-        let (queue, threads) = self.endpoint(endpoint);
-        let epoch = queue.queue_sender(threads, i, parcel);
-        self.process(i).state = State::Sending(endpoint);
+        let epoch = endpoint.queue_sender(&self.threads, i, parcel);
+        self.thread(i).state = State::Sending(sending.object);
         self.set_deadline(i, epoch, deadline);
         Ok(None)
     }
 
-    /// Wakes `i` at `deadline`, if it is one: `epoch` is the wait it ends.
-    fn set_deadline(&mut self, i: usize, epoch: u64, deadline: u64) {
-        if deadline != NEVER {
-            let process = self.process(i);
-            process.timed = true;
-            H::deadline(process.last_core, i, epoch, deadline);
-        }
-    }
-
-    /// The message a call sends, checked: `words` are info, slots and the four
-    /// data words. `call` is the number of capabilities the reply may carry,
-    /// for a call.
-    fn parcel(
-        &mut self,
-        i: usize,
-        grant: bool,
-        [info, slots, w0, w1, w2, w3]: [u64; 6],
-        badge: u64,
-        call: Option<u8>,
-    ) -> Result<Parcel, u64> {
-        let moving = info & info::MOVE != 0;
-        let mut transfers = [None; CAPS];
-        for (k, slot) in slot_fields(slots).into_iter().enumerate() {
-            if slot == NO_SLOT {
-                continue;
-            }
-            if transfers
-                .iter()
-                .flatten()
-                .any(|t: &Transfer| t.slot == slot)
-            {
-                return Err(status::INVALID);
-            }
-            let capability = self.process(i).capabilities.get(slot).map_err(status_of)?;
-            // A reply goes where it is sent, and leaves where it was.
-            let is_reply = self
-                .objects
-                .get(capability.object)
-                .is_some_and(is_reply::<H>);
-            if is_reply && !moving {
-                return Err(status::NOT_PERMITTED);
-            }
-            transfers[k] = Some(Transfer {
-                slot,
-                id: capability.id,
-                rights: capability.rights,
-            });
-        }
-        if !grant && transfers.iter().any(Option::is_some) {
-            return Err(status::NOT_PERMITTED);
-        }
-        Ok(Parcel {
-            info: info & (info::LABEL | info::MOVE),
-            words: [w0, w1, w2, w3],
-            transfers,
-            badge,
-            call: call.is_some(),
-            accept: call.unwrap_or(0),
-        })
-    }
-
-    /// The reply object `id`, which the caller has checked is one.
-    fn reply_object(&mut self, id: ObjectId) -> &mut ReplyObject {
-        match self.objects.get_mut(id) {
-            Some(Object::Reply(reply)) => reply,
-            _ => unreachable!("checked to be a reply"),
-        }
-    }
-
     /// The endpoint, reply object and number of capabilities a receiving call
     /// names in its first word.
-    fn receiving(&self, i: usize, target: u64) -> Result<(ObjectId, u64, ObjectId, u8), u64> {
-        let endpoint = self.capability(i, target & 0xffff, rights::RECEIVE, is_endpoint::<H>)?;
-        let slot = (target >> 16) & 0xffff;
-        let reply = self.capability(i, slot, 0, is_reply::<H>)?;
+    fn receiving(
+        &self,
+        table: &cap::Table,
+        target: u64,
+    ) -> Result<(Capability, Capability, u8), u64> {
+        let endpoint = ipc_capability(table, target & 0xffff, rights::RECEIVE, Kind::Endpoint)?;
+        let reply = ipc_capability(table, (target >> 16) & 0xffff, 0, Kind::Reply)?;
         let accept = (target >> 32) & 0xffff;
         if accept > MAX_ACCEPT {
             return Err(status::INVALID);
         }
-        Ok((endpoint.object, slot, reply.object, accept as u8))
+        Ok((endpoint, reply, accept as u8))
     }
 
-    fn receive(&mut self, i: usize, target: u64, deadline: u64) -> Reply {
-        let (endpoint, _, reply, accept) = self.receiving(i, target)?;
-        if self.reply_object(reply).state() != ReplyState::Idle {
+    fn receive(&self, held: &mut Held<'_, H>, i: usize, target: u64, deadline: u64) -> Reply {
+        let (endpoint, reply, accept) = self.receiving(held.table(i), target)?;
+        let mut queue = self.endpoint(endpoint.slot);
+        let mut state = self.reply_object(reply.slot);
+        if state.state() != ReplyState::Idle {
             return Err(status::INVALID);
         }
-        self.receive_on(i, endpoint, reply, accept, deadline, 0)
+        self.receive_on(
+            held,
+            i,
+            (&mut queue, endpoint.object),
+            (&mut state, reply),
+            accept,
+            deadline,
+            0,
+        )
     }
 
     /// Takes the sender or caller that has waited longest, or waits for one
     /// until `deadline`, armed with `reply`. `lost` is a flag to set in what
-    /// it receives.
+    /// it receives. Holds the endpoint and the reply object.
+    #[allow(clippy::too_many_arguments)]
     fn receive_on(
-        &mut self,
+        &self,
+        held: &mut Held<'_, H>,
         i: usize,
-        endpoint: ObjectId,
-        reply: ObjectId,
+        (endpoint, endpoint_object): (&mut Endpoint, ObjectId),
+        (reply, reply_capability): (&mut ReplyObject, Capability),
         accept: u8,
         deadline: u64,
         lost: u64,
     ) -> Reply {
+        // A sender's capabilities are taken under the global lock.
+        if !held.is_slow() && endpoint.senders_carry(&self.threads) {
+            return Err(RETRY);
+        }
         // Longest waiting first; one whose capabilities cannot be taken is
         // told so, and the next is tried.
-        loop {
-            let (queue, threads) = self.endpoint(endpoint);
-            let Some((sender, parcel)) = queue.take_sender(threads) else {
-                break;
+        while let Some((sender, parcel)) =
+            endpoint.take_sender_holding(&self.threads, Some(reply_capability.slot))
+        {
+            let carries = parcel.has_transfers();
+            let taken = if carries {
+                held.slow()
+                    .expect("a sender's capabilities were checked for")
+                    .can_take(sender, i, accept, &parcel.transfers)
+            } else {
+                Ok(())
             };
-            match self.can_take(sender, i, accept, &parcel.transfers) {
+            match taken {
                 Ok(()) => {
-                    let landed = self.transfer(sender, i, &parcel);
+                    let landed = if carries {
+                        held.slow()
+                            .expect("a sender's capabilities were checked for")
+                            .transfer(sender, i, &parcel)
+                    } else {
+                        NO_SLOTS
+                    };
                     let mut flags = lost;
                     if parcel.call {
                         // It waits on, for the answer, in the same wait.
-                        self.threads.hold(sender);
-                        self.process(sender).state = State::Calling(reply);
-                        self.reply_object(reply).bind(sender, parcel.accept);
+                        self.thread(sender).state = State::Calling(reply_capability.object);
+                        reply.bind(sender, parcel.accept);
                         flags |= info::CALLED;
                     } else {
                         self.wake(sender, short([status::OK, 0, 0, 0]));
@@ -857,30 +1171,40 @@ impl<H: Host> Scheduler<H> {
                         w3,
                     ]));
                 }
-                Err(status) => self.wake(sender, short([status, 0, 0, 0])),
+                Err(status) => {
+                    if parcel.call {
+                        self.threads.release_hold(sender);
+                    }
+                    self.wake(sender, short([status, 0, 0, 0]));
+                }
             }
         }
         // `deadline` 0 takes only what is there.
         if deadline != NEVER && deadline <= H::now() {
             return Err(status::TIMED_OUT);
         }
-        let (queue, threads) = self.endpoint(endpoint);
-        let epoch = queue.queue_receiver(threads, i);
-        self.reply_object(reply).arm(i, accept);
-        let process = self.process(i);
-        process.state = State::Receiving(endpoint);
-        process.armed = Some(reply);
-        process.flags = lost;
+        let epoch = endpoint.queue_receiver(&self.threads, i);
+        reply.arm(i, accept);
+        {
+            let mut thread = self.thread(i);
+            thread.state = State::Receiving(endpoint_object);
+            thread.armed = Some(Armed {
+                object: reply_capability.object,
+                slot: reply_capability.slot,
+            });
+            thread.flags = lost;
+        }
         self.set_deadline(i, epoch, deadline);
         Ok(None)
     }
 
     /// `REPLY`: answers the caller bound to the reply object in `w0`.
-    fn reply(&mut self, i: usize, args: [u64; WORDS]) -> Reply {
+    fn reply(&self, held: &mut Held<'_, H>, i: usize, args: [u64; WORDS]) -> Reply {
         let [slot, info, slots, _, w0, w1, w2, w3] = args;
-        let reply = self.capability(i, slot, 0, is_reply::<H>)?.object;
-        let answer = self.parcel(i, true, [info, slots, w0, w1, w2, w3], 0, None)?;
-        if self.answer_caller(i, reply, &answer)? {
+        let reply = ipc_capability(held.table(i), slot, 0, Kind::Reply)?;
+        let answer = parcel(held.table(i), true, [info, slots, w0, w1, w2, w3], 0, None)?;
+        let mut state = self.reply_object(reply.slot);
+        if self.answer_caller(held, i, &mut state, &answer)? {
             DONE
         } else {
             Err(status::GONE)
@@ -890,34 +1214,61 @@ impl<H: Host> Scheduler<H> {
     /// `REPLY_RECEIVE`: answers the caller bound to the reply object, if
     /// there is one, and receives with it. Everything it checks is checked
     /// before it does either.
-    fn reply_receive(&mut self, i: usize, args: [u64; WORDS]) -> Reply {
+    fn reply_receive(&self, held: &mut Held<'_, H>, i: usize, args: [u64; WORDS]) -> Reply {
         let [target, info, slots, deadline, w0, w1, w2, w3] = args;
-        let (endpoint, _, reply, accept) = self.receiving(i, target)?;
-        if matches!(self.reply_object(reply).state(), ReplyState::Armed(_)) {
+        let (endpoint, reply, accept) = self.receiving(held.table(i), target)?;
+        let mut queue = self.endpoint(endpoint.slot);
+        let mut state = self.reply_object(reply.slot);
+        if matches!(state.state(), ReplyState::Armed(_)) {
             return Err(status::INVALID);
         }
-        let answer = self.parcel(i, true, [info, slots, w0, w1, w2, w3], 0, None)?;
-        let lost = if self.answer_caller(i, reply, &answer)? {
+        let answer = parcel(held.table(i), true, [info, slots, w0, w1, w2, w3], 0, None)?;
+        // Not once the answer is given: see `receive_on`.
+        if !held.is_slow() && queue.senders_carry(&self.threads) {
+            return Err(RETRY);
+        }
+        let lost = if self.answer_caller(held, i, &mut state, &answer)? {
             0
         } else {
             info::REPLY_LOST
         };
-        self.receive_on(i, endpoint, reply, accept, deadline, lost)
+        self.receive_on(
+            held,
+            i,
+            (&mut queue, endpoint.object),
+            (&mut state, reply),
+            accept,
+            deadline,
+            lost,
+        )
     }
 
     /// Gives the caller bound to `reply` the answer `answer`, from `i`, and
     /// wakes it. False if there is none, as when its deadline passed. A caller
     /// that cannot take what the answer carries keeps waiting, and the
     /// answerer is told `REFUSED`.
-    fn answer_caller(&mut self, i: usize, reply: ObjectId, answer: &Parcel) -> Result<bool, u64> {
-        let ReplyState::Bound(caller) = self.reply_object(reply).state() else {
+    fn answer_caller(
+        &self,
+        held: &mut Held<'_, H>,
+        i: usize,
+        reply: &mut ReplyObject,
+        answer: &Parcel,
+    ) -> Result<bool, u64> {
+        let ReplyState::Bound(caller) = reply.state() else {
             return Ok(false);
         };
-        let taking = self.reply_object(reply).accept();
-        self.can_take(i, caller, taking, &answer.transfers)?;
-        let landed = self.transfer(i, caller, answer);
+        let carries = answer.has_transfers();
+        if carries {
+            held.slow()?
+                .can_take(i, caller, reply.accept(), &answer.transfers)?;
+        }
+        let landed = if carries {
+            held.slow()?.transfer(i, caller, answer)
+        } else {
+            NO_SLOTS
+        };
         self.threads.release_hold(caller);
-        self.reply_object(reply).clear();
+        reply.clear();
         let [w0, w1, w2, w3] = answer.words;
         self.wake(
             caller,
@@ -935,28 +1286,521 @@ impl<H: Host> Scheduler<H> {
         Ok(true)
     }
 
-    /// The queues of the endpoint `id`, which the caller has checked is one,
-    /// with the links of the threads in them.
-    fn endpoint(&mut self, id: ObjectId) -> (&mut Endpoint, &mut Threads<MAX_PROCESSES>) {
-        match self.objects.get_mut(id) {
-            Some(Object::Endpoint(endpoint)) => (endpoint, &mut self.threads),
-            _ => unreachable!("checked to be an endpoint"),
+    /// `SIGNAL`: sets the bits, then serves the waiters. Locks the
+    /// notification alone.
+    fn signal(&self, held: &mut Held<'_, H>, i: usize, slot: u64) -> Reply {
+        let signalling = ipc_capability(
+            held.table(i),
+            slot,
+            rights::SIGNAL,
+            Kind::Notification,
+        )?;
+        let mut notification = self.notification(signalling.slot);
+        // Without a badge, bit 0.
+        notification.signal(signalling.badge.max(1));
+        while let Some((waiter, bits)) = notification.next_waiter(&self.threads) {
+            self.wake(waiter, short([status::OK, bits, 0, 0]));
+        }
+        DONE
+    }
+
+    /// Collects the bits of `mask` (all, if it is zero) that are set, or
+    /// waits for one until `deadline`.
+    fn wait(&self, held: &mut Held<'_, H>, i: usize, slot: u64, mask: u64, deadline: u64) -> Reply {
+        let waiting = ipc_capability(held.table(i), slot, rights::WAIT, Kind::Notification)?;
+        let mut notification = self.notification(waiting.slot);
+        let bits = notification.take(mask);
+        if bits != 0 {
+            return Ok(Some(short([status::OK, bits, 0, 0])));
+        }
+        // A deadline already past means not to wait.
+        if deadline != NEVER && deadline <= H::now() {
+            return Err(status::TIMED_OUT);
+        }
+        let epoch = notification.queue_waiter(&self.threads, i, mask);
+        self.thread(i).state = State::Waiting(waiting.object);
+        self.set_deadline(i, epoch, deadline);
+        Ok(None)
+    }
+
+    /// Checks that what processes wait in and what reply objects say agree:
+    /// a process that receives is the one its reply object is armed with, a
+    /// caller that waits is the one it is bound to, and the reverse. Panics
+    /// if not. For tests, between calls.
+    pub fn check_waits(&self) {
+        let mut slow = self.lock_slow(None);
+        let locked = slow.view();
+        let state = |reply: Slot| self.reply_object(reply).state();
+        let slot_of = |reply: ObjectId| match locked.g.objects.get(reply) {
+            Some(Object::Reply(slot)) => *slot,
+            _ => panic!("a wait names an object that is not a reply"),
+        };
+        for i in 0..MAX_PROCESSES {
+            let (alive, thread_state, armed, flags) = {
+                let thread = self.thread(i);
+                (thread.alive, thread.state, thread.armed, thread.flags)
+            };
+            if !alive {
+                continue;
+            }
+            match thread_state {
+                State::Receiving(_) => {
+                    let armed = armed.expect("a receiver is armed");
+                    assert_eq!(state(armed.slot), ReplyState::Armed(i));
+                    assert_eq!(slot_of(armed.object), armed.slot);
+                    assert!(self.threads.is_queued(i));
+                }
+                State::Calling(reply) => {
+                    assert_eq!(state(slot_of(reply)), ReplyState::Bound(i));
+                    assert!(self.threads.is_queued(i));
+                    assert!(armed.is_none());
+                }
+                State::Ready => {
+                    assert!(armed.is_none(), "a running process is not armed");
+                    assert_eq!(flags, 0);
+                    assert!(!self.threads.is_queued(i));
+                }
+                State::Sending(_) | State::Waiting(_) => {
+                    assert!(armed.is_none());
+                    assert!(self.threads.is_queued(i));
+                }
+            }
+        }
+        for (p, _, capability) in locked.capabilities() {
+            if capability.kind != Kind::Reply {
+                continue;
+            }
+            match state(capability.slot) {
+                ReplyState::Idle => {}
+                ReplyState::Armed(t) => {
+                    let thread = self.thread(t);
+                    assert!(thread.alive, "an armed receiver");
+                    assert_eq!(
+                        thread.armed.map(|a| a.object),
+                        Some(capability.object),
+                        "held by {p}"
+                    );
+                }
+                ReplyState::Bound(t) => {
+                    let thread = self.thread(t);
+                    assert!(thread.alive, "a bound caller");
+                    assert_eq!(thread.state, State::Calling(capability.object));
+                }
+            }
+        }
+    }
+}
+
+/// The capability in `slot` of `table`, if it names the right kind of IPC
+/// object and has every right in `needed`. No object is looked up: the
+/// capability itself says.
+fn ipc_capability(
+    table: &cap::Table,
+    slot: u64,
+    needed: Rights,
+    kind: Kind,
+) -> Result<Capability, u64> {
+    let capability = table.get(slot).map_err(status_of)?;
+    if capability.kind != kind {
+        return Err(status::NO_CAPABILITY);
+    }
+    if capability.rights & needed != needed {
+        return Err(status::NOT_PERMITTED);
+    }
+    Ok(capability)
+}
+
+/// The message a call sends, checked: `words` are info, slots and the four
+/// data words. `call` is the number of capabilities the reply may carry, for
+/// a call.
+fn parcel(
+    table: &cap::Table,
+    grant: bool,
+    [info, slots, w0, w1, w2, w3]: [u64; 6],
+    badge: u64,
+    call: Option<u8>,
+) -> Result<Parcel, u64> {
+    let moving = info & info::MOVE != 0;
+    let mut transfers = [None; CAPS];
+    for (k, slot) in slot_fields(slots).into_iter().enumerate() {
+        if slot == NO_SLOT {
+            continue;
+        }
+        if transfers
+            .iter()
+            .flatten()
+            .any(|t: &Transfer| t.slot == slot)
+        {
+            return Err(status::INVALID);
+        }
+        let capability = table.get(slot).map_err(status_of)?;
+        // A reply goes where it is sent, and leaves where it was.
+        if capability.kind == Kind::Reply && !moving {
+            return Err(status::NOT_PERMITTED);
+        }
+        transfers[k] = Some(Transfer {
+            slot,
+            id: capability.id,
+            rights: capability.rights,
+        });
+    }
+    if !grant && transfers.iter().any(Option::is_some) {
+        return Err(status::NOT_PERMITTED);
+    }
+    Ok(Parcel {
+        info: info & (info::LABEL | info::MOVE),
+        words: [w0, w1, w2, w3],
+        transfers,
+        badge,
+        call: call.is_some(),
+        accept: call.unwrap_or(0),
+    })
+}
+
+/// What a call on the IPC path holds: just the caller's table, or the global
+/// lock with every table.
+enum Held<'a, H: Host> {
+    Fast {
+        caller: usize,
+        table: Guard<'a, cap::Table>,
+    },
+    Slow(SlowLock<'a, H>),
+}
+
+impl<'a, H: Host> Held<'a, H> {
+    fn is_slow(&self) -> bool {
+        matches!(self, Held::Slow(_))
+    }
+
+    fn table(&self, p: usize) -> &cap::Table {
+        match self {
+            Held::Fast { caller, table } => {
+                assert_eq!(*caller, p, "a fast call reads only its caller's table");
+                table
+            }
+            Held::Slow(lock) => &lock.tables[p],
         }
     }
 
-    /// The bits and waiters of the notification `id`, which the caller has
-    /// checked is one, with the links of the threads in them.
-    fn notification(&mut self, id: ObjectId) -> (&mut Notification, &mut Threads<MAX_PROCESSES>) {
-        match self.objects.get_mut(id) {
-            Some(Object::Notification(notification)) => (notification, &mut self.threads),
-            _ => unreachable!("checked to be a notification"),
+    /// The global state, if the call holds it; else the call is to be made
+    /// again with it, and must not have changed anything.
+    fn slow(&mut self) -> Result<Locked<'_, 'a, H>, u64> {
+        match self {
+            Held::Fast { .. } => Err(RETRY),
+            Held::Slow(lock) => Ok(lock.view()),
+        }
+    }
+}
+
+/// The global lock and every capability table, held.
+struct SlowLock<'a, H: Host> {
+    scheduler: &'a Scheduler<H>,
+    /// First, so the tables go before the global lock does.
+    tables: [Guard<'a, cap::Table>; MAX_PROCESSES],
+    guard: Guard<'a, Global<H>>,
+}
+
+impl<'a, H: Host> SlowLock<'a, H> {
+    fn view(&mut self) -> Locked<'_, 'a, H> {
+        Locked {
+            s: self.scheduler,
+            g: &mut self.guard,
+            tables: &mut self.tables,
+        }
+    }
+}
+
+/// What a system call that is not a plain IPC call works on: everything that
+/// is under the global lock, and every capability table.
+struct Locked<'l, 't, H: Host> {
+    s: &'l Scheduler<H>,
+    g: &'l mut Global<H>,
+    tables: &'l mut [Guard<'t, cap::Table>; MAX_PROCESSES],
+}
+
+impl<H: Host> Locked<'_, '_, H> {
+    fn process(&mut self, i: usize) -> &mut Process<H> {
+        self.g.processes[i].as_mut().expect("no such process")
+    }
+
+    /// Makes sure no core can still reach pages just unmapped from process
+    /// `p`; see `Shootdown`.
+    fn shootdown(&self, p: usize) {
+        H::unmapped(p, self.g.current);
+    }
+
+    /// The capability in `slot`, if it names the right kind of object and has
+    /// every right in `needed`.
+    fn capability(
+        &self,
+        i: usize,
+        slot: u64,
+        needed: Rights,
+        kind: fn(&Object<H>) -> bool,
+    ) -> Result<Capability, u64> {
+        let capability = self.tables[i].get(slot).map_err(status_of)?;
+        if !self.g.objects.get(capability.object).is_some_and(kind) {
+            return Err(status::NO_CAPABILITY);
+        }
+        if capability.rights & needed != needed {
+            return Err(status::NOT_PERMITTED);
+        }
+        Ok(capability)
+    }
+
+    fn new_capability(
+        &mut self,
+        object: ObjectId,
+        rights: Rights,
+        parent: Option<u64>,
+    ) -> Capability {
+        let (kind, slot) = self
+            .g
+            .objects
+            .get(object)
+            .map_or((Kind::Other, 0), Object::ipc);
+        self.g.objects.acquire(object);
+        self.g.last_id += 1;
+        Capability {
+            object,
+            rights,
+            id: self.g.last_id,
+            parent,
+            badge: 0,
+            kind,
+            slot,
         }
     }
 
-    /// Whether process `to`, which will take `accept` capabilities, can be
-    /// given the ones in `transfers` from process `from`: `REFUSED` if not,
-    /// and `GONE` or `NO_CAPABILITY` if one is not what it was when the send
-    /// began. Nothing is changed.
+    /// Gives an IPC object the slot of its own, which it will be found by.
+    /// False if there are no more.
+    fn assign_slot(&mut self, object: &mut Object<H>) -> bool {
+        match object {
+            Object::Endpoint(slot) => {
+                let Some(taken) = self.g.endpoint_slots.take() else {
+                    return false;
+                };
+                *slot = taken;
+                *self.s.endpoints[usize::from(taken)].lock() = {
+                    let mut endpoint = Endpoint::new();
+                    endpoint.set_slot(taken);
+                    endpoint
+                };
+            }
+            Object::Notification(slot) => {
+                let Some(taken) = self.g.notification_slots.take() else {
+                    return false;
+                };
+                *slot = taken;
+                *self.s.notifications[usize::from(taken)].lock() = {
+                    let mut notification = Notification::new();
+                    notification.set_slot(taken);
+                    notification
+                };
+            }
+            Object::Reply(slot) => {
+                let Some(taken) = self.g.reply_slots.take() else {
+                    return false;
+                };
+                *slot = taken;
+                *self.s.replies[usize::from(taken)].lock() = {
+                    let mut reply = ReplyObject::new();
+                    reply.set_slot(taken);
+                    reply
+                };
+            }
+            _ => {}
+        }
+        true
+    }
+
+    /// Takes the slot of an IPC object that is gone, or never was, back.
+    fn free_slot(&mut self, (kind, slot): (Kind, Slot)) {
+        match kind {
+            Kind::Endpoint => {
+                let mut endpoint = self.s.endpoints[usize::from(slot)].lock();
+                assert!(endpoint.is_idle(), "an endpoint goes with someone waiting");
+                *endpoint = Endpoint::new();
+                self.g.endpoint_slots.give_back(slot);
+            }
+            Kind::Notification => {
+                let mut notification = self.s.notifications[usize::from(slot)].lock();
+                assert!(notification.is_idle(), "a notification goes with someone waiting");
+                *notification = Notification::new();
+                self.g.notification_slots.give_back(slot);
+            }
+            Kind::Reply => {
+                let mut reply = self.s.replies[usize::from(slot)].lock();
+                assert_eq!(reply.state(), ReplyState::Idle, "a reply goes in use");
+                *reply = ReplyObject::new();
+                self.g.reply_slots.give_back(slot);
+            }
+            Kind::Other => {}
+        }
+    }
+
+    /// The kernel's own object, made at boot; running out of memory then is fatal.
+    fn create(&mut self, mut object: Object<H>) -> ObjectId {
+        assert!(self.assign_slot(&mut object), "too many kernel objects");
+        let ipc = object.ipc();
+        match self.g.objects.create(object) {
+            Some(id) => id,
+            None => {
+                self.free_slot(ipc);
+                panic!("too many kernel objects");
+            }
+        }
+    }
+
+    fn spawn(
+        &mut self,
+        name: &'static str,
+        argument: usize,
+        capabilities: &[(ObjectId, Rights)],
+        budget: ObjectId,
+        load: impl FnOnce(&mut AddressSpace<H>) -> Result<usize, &'static str>,
+    ) -> Result<(), &'static str> {
+        let index = self
+            .g
+            .processes
+            .iter()
+            .position(Option::is_none)
+            .ok_or("too many processes")?;
+        if capabilities.len() >= BUDGET_SLOT {
+            return Err("too many capabilities");
+        }
+        if !matches!(self.g.objects.get(budget), Some(Object::Budget { .. })) {
+            return Err("not a budget");
+        }
+        let mut space = AddressSpace::new().ok_or("out of memory")?;
+        space.set_limit(self.g.objects.left(budget));
+        let entry = load(&mut space)?;
+        let charged = space.frame_count();
+        if !self.g.objects.charge(budget, charged) {
+            return Err("over its budget");
+        }
+        let mut table = cap::Table::new();
+        for &(object, rights) in capabilities {
+            let capability = self.new_capability(object, rights, None);
+            table.insert(capability).expect("checked above");
+        }
+        let capability = self.new_capability(budget, rights::SPEND, None);
+        table
+            .insert_at(BUDGET_SLOT, capability)
+            .expect("checked above");
+        self.g.objects.acquire(budget);
+        let root = space.root();
+        let core = index % self.g.cores;
+        self.g.processes[index] = Some(Process {
+            name,
+            budget,
+            charged,
+            space,
+            mappings: [None; MAX_MAPPINGS],
+        });
+        *self.tables[index] = table;
+        *self.s.thread(index) = Thread {
+            alive: true,
+            last_core: core,
+            root,
+            ..Thread::new()
+        };
+        // Cores may still cache translations of the last process with its tag.
+        H::started(index);
+        let context = H::new_context(entry, STACK_TOP, argument);
+        H::enqueue(
+            core,
+            Run {
+                index,
+                root,
+                context,
+            },
+        );
+        Ok(())
+    }
+
+    /// Ends every process, for a reason. One ended may wake another, which
+    /// must not be queued, as it is ended next.
+    fn end_all(&mut self, why: fmt::Arguments) {
+        self.s.ending_all.store(true, Release);
+        for i in 0..MAX_PROCESSES {
+            if self.g.processes[i].is_some() {
+                self.end(i, format_args!("{why}"));
+            }
+        }
+        self.s.ending_all.store(false, Release);
+    }
+
+    /// Ends process `i`: deletes its capabilities, frees its address space and
+    /// gives its budget back what it used.
+    fn end(&mut self, i: usize, why: fmt::Arguments) {
+        // A process that waits leaves what it waits in, and lets go of the
+        // reply object it is armed or bound with, so that a server can use
+        // that again. Nobody wakes it: it is ending.
+        self.s.cancel(i, None, Filter::Any, &How::Quiet);
+        for slot in 0..cap::SLOTS {
+            self.delete_capability(i, slot);
+        }
+        if self.g.current == Some(i) {
+            // Its tables are active here, and are about to be freed.
+            H::deactivate_paging();
+        }
+        if let Some(process) = self.g.processes[i].take() {
+            H::log(format_args!("{} {why}", process.name));
+            let (budget, charged) = (process.budget, process.charged);
+            // Frees its address space.
+            drop(process);
+            self.g.objects.refund(budget, charged);
+            self.release(budget);
+        }
+        *self.s.thread(i) = Thread::new();
+    }
+
+    /// The system calls that are not on the IPC path.
+    fn syscall(&mut self, i: usize, number: u64, args: [u64; WORDS]) -> Flow {
+        let [a, b, c, ..] = args;
+        let reply = match number {
+            call::WRITE => self.write(i, a, b),
+            call::EXIT => {
+                self.end(
+                    i,
+                    format_args!("exited, {}", ExitDetail::<H>(i, PhantomData)),
+                );
+                return Flow::Ended;
+            }
+            call::MAP => self.map(i, a, b),
+            call::REVOKE => self.revoke(i, a),
+            call::ALLOCATE => self.allocate(i, a, b),
+            call::SPLIT => self.split(i, a, b),
+            call::CREATE => self.create_object(i, a, b),
+            call::DELETE => self.delete(i, a),
+            call::DERIVE => self.derive_capability(i, a, b, c),
+            _ => {
+                self.end(i, format_args!("killed: no system call {number}"));
+                return Flow::Ended;
+            }
+        };
+        self.s.complete(i, reply)
+    }
+
+    fn write(&mut self, i: usize, address: u64, length: u64) -> Reply {
+        let mut buffer = [0; MAX_WRITE];
+        let text = usize::try_from(length)
+            .ok()
+            .and_then(|n| buffer.get_mut(..n));
+        let text = text.ok_or(status::BAD_ADDRESS)?;
+        let address = usize::try_from(address).map_err(|_| status::BAD_ADDRESS)?;
+        if !self.process(i).space.read(address, text) {
+            return Err(status::BAD_ADDRESS);
+        }
+        H::output(text);
+        DONE
+    }
+
+    /// Whether `i`, which will take `accept` capabilities, can be given the
+    /// ones in `transfers` from process `from`: `REFUSED` if not, and `GONE`
+    /// or `NO_CAPABILITY` if one is not what it was when the send began.
+    /// Nothing is changed.
     fn can_take(
         &mut self,
         from: usize,
@@ -965,17 +1809,13 @@ impl<H: Host> Scheduler<H> {
         transfers: &[Option<Transfer>; CAPS],
     ) -> Result<(), u64> {
         for transfer in transfers.iter().flatten() {
-            let source = self
-                .process(from)
-                .capabilities
-                .get(transfer.slot)
-                .map_err(status_of)?;
+            let source = self.tables[from].get(transfer.slot).map_err(status_of)?;
             if source.id != transfer.id {
                 return Err(status::GONE);
             }
         }
         let count = transfers.iter().flatten().count();
-        if count > usize::from(accept) || self.process(to).capabilities.free_slots() < count {
+        if count > usize::from(accept) || self.tables[to].free_slots() < count {
             return Err(status::REFUSED);
         }
         Ok(())
@@ -991,25 +1831,19 @@ impl<H: Host> Scheduler<H> {
         let mut landed = [None; CAPS];
         for (k, transfer) in parcel.transfers.iter().enumerate() {
             let Some(transfer) = transfer else { continue };
-            let source = self
-                .process(from)
-                .capabilities
+            let source = self.tables[from]
                 .get(transfer.slot)
                 .expect("checked by can_take");
             let capability = if moving {
                 self.unmap_through(from, source.id);
-                self.process(from)
-                    .capabilities
-                    .remove(transfer.slot as usize);
+                self.tables[from].remove(transfer.slot as usize);
                 source
             } else {
-                self.objects.acquire(source.object);
-                self.last_id += 1;
-                source.derive(self.last_id, transfer.rights)
+                self.g.objects.acquire(source.object);
+                self.g.last_id += 1;
+                source.derive(self.g.last_id, transfer.rights)
             };
-            let slot = self
-                .process(to)
-                .capabilities
+            let slot = self.tables[to]
                 .insert(capability)
                 .expect("checked by can_take");
             landed[k] = Some(slot as u64);
@@ -1017,116 +1851,11 @@ impl<H: Host> Scheduler<H> {
         pack_slots(landed)
     }
 
-    fn signal(&mut self, i: usize, slot: u64) -> Reply {
-        let signalling = self.capability(i, slot, rights::SIGNAL, is_notification::<H>)?;
-        let object = signalling.object;
-        let (notification, _) = self.notification(object);
-        // Without a badge, bit 0.
-        notification.signal(signalling.badge.max(1));
-        while let Some((waiter, bits)) = {
-            let (notification, threads) = self.notification(object);
-            notification.next_waiter(threads)
-        } {
-            self.wake(waiter, short([status::OK, bits, 0, 0]));
-        }
-        DONE
-    }
-
-    /// Collects the bits of `mask` (all, if it is zero) that are set, or
-    /// waits for one until `deadline`.
-    fn wait(&mut self, i: usize, slot: u64, mask: u64, deadline: u64) -> Reply {
-        let object = self
-            .capability(i, slot, rights::WAIT, is_notification::<H>)?
-            .object;
-        let (notification, threads) = self.notification(object);
-        let bits = notification.take(mask);
-        if bits != 0 {
-            return Ok(Some(short([status::OK, bits, 0, 0])));
-        }
-        // A deadline already past means not to wait.
-        if deadline != NEVER && deadline <= H::now() {
-            return Err(status::TIMED_OUT);
-        }
-        let epoch = notification.queue_waiter(threads, i, mask);
-        let process = self.process(i);
-        process.state = State::Waiting(object);
-        self.set_deadline(i, epoch, deadline);
-        Ok(None)
-    }
-
-    /// The deadline of the wait numbered `epoch` of process `i` has come:
-    /// wakes it with `TIMED_OUT`, unless it has been woken since, or is
-    /// waiting again, or is another process, which the epoch says.
-    pub fn timeout(&mut self, i: usize, epoch: u64) {
-        if self.processes[i].is_none() || !self.threads.is_waiting(i, epoch) {
-            return;
-        }
-        self.stop_waiting(i);
-        self.wake(i, short([status::TIMED_OUT, 0, 0, 0]));
-    }
-
-    /// Checks that what processes wait in and what reply objects say agree:
-    /// a process that receives is the one its reply object is armed with, a
-    /// caller that waits is the one it is bound to, and the reverse. Panics
-    /// if not. For tests.
-    pub fn check_waits(&self) {
-        for (i, process) in self.processes.iter().enumerate() {
-            let Some(process) = process else { continue };
-            let state = |reply: ObjectId| match self.objects.get(reply) {
-                Some(Object::Reply(reply)) => reply.state(),
-                _ => panic!("a wait names an object that is not a reply"),
-            };
-            match process.state {
-                State::Receiving(_) => {
-                    let reply = process.armed.expect("a receiver is armed");
-                    assert_eq!(state(reply), ReplyState::Armed(i));
-                    assert!(self.threads.is_queued(i));
-                }
-                State::Calling(reply) => {
-                    assert_eq!(state(reply), ReplyState::Bound(i));
-                    assert!(self.threads.is_queued(i));
-                    assert!(process.armed.is_none());
-                }
-                State::Ready => {
-                    assert!(process.armed.is_none(), "a running process is not armed");
-                    assert_eq!(process.flags, 0);
-                    assert!(!self.threads.is_queued(i));
-                }
-                State::Sending(_) | State::Waiting(_) => {
-                    assert!(process.armed.is_none());
-                    assert!(self.threads.is_queued(i));
-                }
-            }
-        }
-        for (p, _, capability) in self.capabilities() {
-            let Some(Object::Reply(reply)) = self.objects.get(capability.object) else {
-                continue;
-            };
-            match reply.state() {
-                ReplyState::Idle => {}
-                ReplyState::Armed(t) => {
-                    let process = self.processes[t].as_ref().expect("an armed receiver");
-                    assert_eq!(process.armed, Some(capability.object), "held by {p}");
-                }
-                ReplyState::Bound(t) => {
-                    let process = self.processes[t].as_ref().expect("a bound caller");
-                    assert_eq!(process.state, State::Calling(capability.object));
-                }
-            }
-        }
-    }
-
-    /// Whether some process waits for a deadline, so that it will be woken
-    /// though nothing is running and nothing is runnable.
-    pub fn has_deadlines(&self) -> bool {
-        self.processes.iter().flatten().any(|p| p.timed)
-    }
-
     /// Maps every page of a memory object, writable only with the write right.
     fn map(&mut self, i: usize, slot: u64, address: u64) -> Reply {
         let capability = self.capability(i, slot, rights::READ, is_memory::<H>)?;
         let object = self
-            .objects
+            .g.objects
             .get(capability.object)
             .ok_or(status::NO_CAPABILITY)?;
         let pages = object.page_count();
@@ -1138,14 +1867,14 @@ impl<H: Host> Scheduler<H> {
             return Err(status::BAD_ADDRESS);
         }
         let kind = if capability.rights & rights::WRITE != 0 {
-            Kind::Data
+            Access::Data
         } else {
-            Kind::ReadOnly
+            Access::ReadOnly
         };
 
-        let budget = self.processes[i].as_ref().expect("no such process").budget;
-        let left = self.objects.left(budget);
-        let process = self.processes[i].as_mut().expect("no such process");
+        let budget = self.g.processes[i].as_ref().expect("no such process").budget;
+        let left = self.g.objects.left(budget);
+        let process = self.g.processes[i].as_mut().expect("no such process");
         let free = process
             .mappings
             .iter()
@@ -1170,18 +1899,18 @@ impl<H: Host> Scheduler<H> {
         }
         let used = process.space.frame_count() - before;
         process.charged += used;
-        assert!(self.objects.charge(budget, used), "budget overdrawn");
+        assert!(self.g.objects.charge(budget, used), "budget overdrawn");
         if let Some(status) = failed {
             return Err(status);
         }
-        let process = self.processes[i].as_mut().expect("no such process");
+        let process = self.g.processes[i].as_mut().expect("no such process");
         process.mappings[free] = Some(Mapping {
             address,
             pages,
             object: capability.object,
             capability: capability.id,
         });
-        self.objects.acquire(capability.object);
+        self.g.objects.acquire(capability.object);
         DONE
     }
 
@@ -1200,9 +1929,7 @@ impl<H: Host> Scheduler<H> {
             Object::memory(pages, Some(budget))
         })?;
         let capability = self.new_capability(object, rights::READ | rights::WRITE, None);
-        let slot = self
-            .process(i)
-            .capabilities
+        let slot = self.tables[i]
             .insert(capability)
             .map_err(status_of)?;
         Ok(Some(short([status::OK, slot as u64, 0, 0])))
@@ -1215,7 +1942,7 @@ impl<H: Host> Scheduler<H> {
         let budget = self
             .capability(i, slot, rights::SPEND, is_budget::<H>)?
             .object;
-        let (object, rights) = match kind {
+        let (mut object, rights) = match kind {
             0 => (
                 Object::endpoint(),
                 rights::SEND | rights::RECEIVE | rights::GRANT,
@@ -1224,13 +1951,22 @@ impl<H: Host> Scheduler<H> {
             2 => (Object::reply(), 0),
             _ => return Err(status::INVALID),
         };
-        let object = self.create_charged(i, budget, 0, |_| Some(object))?;
+        if self.tables[i].is_full() {
+            return Err(status::FULL);
+        }
+        if !self.assign_slot(&mut object) {
+            return Err(status::NO_MEMORY);
+        }
+        let ipc = object.ipc();
+        let object = match self.create_charged(i, budget, 0, |_| Some(object)) {
+            Ok(object) => object,
+            Err(status) => {
+                self.free_slot(ipc);
+                return Err(status);
+            }
+        };
         let capability = self.new_capability(object, rights, None);
-        let slot = self
-            .process(i)
-            .capabilities
-            .insert(capability)
-            .map_err(status_of)?;
+        let slot = self.tables[i].insert(capability).map_err(status_of)?;
         Ok(Some(short([status::OK, slot as u64, 0, 0])))
     }
 
@@ -1240,23 +1976,21 @@ impl<H: Host> Scheduler<H> {
     /// revokes it. A badge is set once: giving one to a capability that has
     /// one is not permitted.
     fn derive_capability(&mut self, i: usize, slot: u64, keep: Rights, badge: u64) -> Reply {
-        let source = self.process(i).capabilities.get(slot).map_err(status_of)?;
+        let source = self.tables[i].get(slot).map_err(status_of)?;
         // A reply cannot be derived, so cannot be revoked apart from its object.
-        if self.objects.get(source.object).is_some_and(is_reply::<H>) {
+        if source.kind == Kind::Reply {
             return Err(status::NOT_PERMITTED);
         }
-        if self.process(i).capabilities.is_full() {
+        if self.tables[i].is_full() {
             return Err(status::FULL);
         }
-        let id = self.last_id + 1;
+        let id = self.g.last_id + 1;
         let capability = source
             .derive_badged(id, keep, badge)
             .ok_or(status::NOT_PERMITTED)?;
-        self.last_id = id;
-        self.objects.acquire(source.object);
-        let slot = self
-            .process(i)
-            .capabilities
+        self.g.last_id = id;
+        self.g.objects.acquire(source.object);
+        let slot = self.tables[i]
             .insert(capability)
             .map_err(status_of)?;
         Ok(Some(short([status::OK, slot as u64, 0, 0])))
@@ -1266,7 +2000,7 @@ impl<H: Host> Scheduler<H> {
     /// derived from its parent; the object goes if nothing else refers to it,
     /// and what it was charged goes back to its budget.
     fn delete(&mut self, i: usize, slot: u64) -> Reply {
-        self.process(i).capabilities.get(slot).map_err(status_of)?;
+        self.tables[i].get(slot).map_err(status_of)?;
         self.delete_capability(i, slot as usize);
         Ok(Some(short([status::OK, 0, 0, 0])))
     }
@@ -1284,9 +2018,7 @@ impl<H: Host> Scheduler<H> {
             })
         })?;
         let capability = self.new_capability(object, capability.rights, None);
-        let slot = self
-            .process(i)
-            .capabilities
+        let slot = self.tables[i]
             .insert(capability)
             .map_err(status_of)?;
         Ok(Some(short([status::OK, slot as u64, 0, 0])))
@@ -1301,23 +2033,19 @@ impl<H: Host> Scheduler<H> {
         cost: usize,
         make: impl FnOnce(ObjectId) -> Option<Object<H>>,
     ) -> Result<ObjectId, u64> {
-        if self.process(i).capabilities.is_full() {
+        if self.tables[i].is_full() {
             return Err(status::FULL);
         }
-        self.objects
+        self.g.objects
             .create_charged(budget, cost, make)
             .map_err(|ChargeError::NoMemory| status::NO_MEMORY)
     }
 
+
     /// Deletes every capability derived, directly or not, from the one in
     /// `slot`, wherever it is, and every mapping made through them.
     fn revoke(&mut self, i: usize, slot: u64) -> Reply {
-        let root = self
-            .process(i)
-            .capabilities
-            .get(slot)
-            .map_err(status_of)?
-            .id;
+        let root = self.tables[i].get(slot).map_err(status_of)?.id;
         let mut deleted = 0;
         while let Some((p, s)) = self.find_descendant(root) {
             self.delete_capability(p, s);
@@ -1327,11 +2055,10 @@ impl<H: Host> Scheduler<H> {
     }
 
     fn capabilities(&self) -> impl Iterator<Item = (usize, usize, Capability)> + '_ {
-        self.processes.iter().enumerate().flat_map(|(p, process)| {
-            process
-                .iter()
-                .flat_map(move |process| process.capabilities.iter().map(move |(s, c)| (p, s, c)))
-        })
+        self.tables
+            .iter()
+            .enumerate()
+            .flat_map(|(p, table)| table.iter().map(move |(s, c)| (p, s, c)))
     }
 
     /// The first capability, in any process, that descends from the one with id
@@ -1348,35 +2075,40 @@ impl<H: Host> Scheduler<H> {
     }
 
     fn delete_capability(&mut self, p: usize, slot: usize) {
-        let Some(capability) = self.process(p).capabilities.remove(slot) else {
+        let Some(capability) = self.tables[p].remove(slot) else {
             return;
         };
         self.unmap_through(p, capability.id);
-        for process in self.processes.iter_mut().flatten() {
-            process
-                .capabilities
-                .reparent(capability.id, capability.parent);
+        for table in self.tables.iter_mut() {
+            table.reparent(capability.id, capability.parent);
         }
 
         // A process waiting on an object it no longer holds would wait forever.
         // It leaves the queue before the object can go: a waiter holds a
-        // capability, so the object outlives it until here.
-        let process = self.process(p);
-        if process.state.object() == Some(capability.object)
-            && !process.capabilities.holds(capability.object)
-        {
-            self.stop_waiting(p);
-            self.wake(p, short([status::GONE, 0, 0, 0]));
+        // capability, so the object outlives it until here. What it waits for
+        // is read from where it waits, which says the same as its state does
+        // and cannot change under this.
+        if !self.tables[p].holds(capability.object) {
+            if let Some(wait) = self.s.threads.wait(p) {
+                let waits_here = match (wait.on, capability.kind) {
+                    (Queued::Senders | Queued::Receivers, Kind::Endpoint)
+                    | (Queued::Waiters, Kind::Notification) => wait.slot == capability.slot,
+                    _ => false,
+                };
+                if waits_here {
+                    self.s.cancel(
+                        p,
+                        Some(wait.epoch),
+                        Filter::Any,
+                        &How::Wake(short([status::GONE, 0, 0, 0])),
+                    );
+                }
+            }
         }
         // The last capability to a reply object: whoever waits on it, to be
         // armed or answered, will wait for ever.
-        if self.objects.references(capability.object) == 1
-            && self
-                .objects
-                .get(capability.object)
-                .is_some_and(is_reply::<H>)
-        {
-            self.drop_reply(capability.object);
+        if capability.kind == Kind::Reply && self.g.objects.references(capability.object) == 1 {
+            self.drop_reply(capability.slot);
         }
         self.release(capability.object);
     }
@@ -1384,7 +2116,9 @@ impl<H: Host> Scheduler<H> {
     /// Removes every mapping process `p` made through the capability `id`.
     fn unmap_through(&mut self, p: usize, id: u64) {
         for k in 0..MAX_MAPPINGS {
-            let process = self.process(p);
+            let Some(process) = self.g.processes[p].as_mut() else {
+                return;
+            };
             let Some(mapping) = process.mappings[k].filter(|m| m.capability == id) else {
                 continue;
             };
@@ -1400,53 +2134,28 @@ impl<H: Host> Scheduler<H> {
 
     /// The reply object goes: a server that waits to receive with it is told,
     /// as is a caller waiting for it to answer.
-    fn drop_reply(&mut self, reply: ObjectId) {
-        let waiter = match self.reply_object(reply).state() {
+    fn drop_reply(&mut self, slot: Slot) {
+        let waiter = match self.s.reply_object(slot).state() {
             ReplyState::Idle => return,
             ReplyState::Armed(thread) | ReplyState::Bound(thread) => thread,
         };
-        self.stop_waiting(waiter);
-        self.wake(waiter, short([status::GONE, 0, 0, 0]));
+        self.s.cancel(
+            waiter,
+            None,
+            Filter::Reply(slot),
+            &How::Wake(short([status::GONE, 0, 0, 0])),
+        );
     }
 
-    /// Takes process `p`, which waits, out of what it waits in: the queue of
-    /// an endpoint or notification, or its place at a reply object, which
-    /// then answers no one.
-    fn stop_waiting(&mut self, p: usize) {
-        match self.process(p).state {
-            State::Ready => {}
-            State::Sending(object) | State::Receiving(object) => {
-                match self.objects.get_mut(object) {
-                    Some(Object::Endpoint(endpoint)) => endpoint.remove(&mut self.threads, p),
-                    _ => unreachable!("a process sends or receives on an endpoint"),
-                };
-                self.process(p).flags = 0;
-                if let Some(reply) = self.process(p).armed.take() {
-                    self.reply_object(reply).clear();
-                }
-            }
-            State::Waiting(object) => {
-                match self.objects.get_mut(object) {
-                    Some(Object::Notification(notification)) => {
-                        notification.remove(&mut self.threads, p)
-                    }
-                    _ => unreachable!("a process waits on a notification"),
-                };
-            }
-            State::Calling(reply) => {
-                self.threads.release_hold(p);
-                if let Some(Object::Reply(object)) = self.objects.get_mut(reply) {
-                    if object.state() == ReplyState::Bound(p) {
-                        object.clear();
-                    }
-                }
+    /// Drops one reference to an object. Nobody waits on an object that goes:
+    /// a waiter holds a capability to it, so the last one is deleted only
+    /// after the waiter has left. Its slot, if it has one, is free again.
+    fn release(&mut self, object: ObjectId) {
+        let ipc = self.g.objects.get(object).map(Object::ipc);
+        if self.g.objects.release(object) {
+            if let Some(ipc) = ipc {
+                self.free_slot(ipc);
             }
         }
-    }
-
-    fn release(&mut self, object: ObjectId) {
-        // Nobody waits on an object that goes: a waiter holds a capability to
-        // it, so the last one is deleted only after the waiter has left.
-        self.objects.release(object);
     }
 }

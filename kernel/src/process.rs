@@ -6,16 +6,25 @@
 //!
 //! Each core has its own queue of runnable processes and its own lock, and an
 //! idle core steals from the others. Preempting a process touches only its
-//! core's queue. System calls still share one lock, since capabilities and
-//! objects are shared; after a call that does not block, the core goes back
-//! into the same process without queueing it.
+//! core's queue. The scheduler has no one lock for the system calls on the IPC
+//! path: each takes the locks of the objects it names (see `docs/ipc.md`
+//! section 4.13), so calls on different endpoints and notifications do not wait
+//! for each other, and what is not on that path takes the scheduler's global
+//! lock. After a call that does not block, the core goes back into the same
+//! process without queueing it.
+//!
+//! A call that blocks its process leaves it with the object it waits on. Whoever
+//! wakes it may be another core, at once; so the core that blocked it first
+//! switches away from its page tables, and only then `park`s it, which hands it
+//! back if it was woken meanwhile and otherwise lets the waker queue it.
 //!
 //! Each core also has a queue of deadlines, for the processes that blocked on
 //! it with one. Its timer is set before every run to the earlier of the end of
 //! the slice and the first deadline, and before every sleep to the first
 //! deadline, so that an idle core wakes for a deadline though nothing else
 //! would wake it. When one has come, the core takes its entries off its queue
-//! and, under the scheduler's lock, wakes whoever still waits for them.
+//! and, under the lock of the object each waits on, wakes whoever still waits
+//! for them.
 #![forbid(unsafe_code)]
 
 use core::fmt::{self, Write};
@@ -25,7 +34,6 @@ use core::sync::atomic::Ordering::Relaxed;
 use nacre_core::queue::RunQueues;
 use nacre_core::scheduler::{After, Event, Host, MAX_PROCESSES, Run, WORDS};
 use nacre_core::shootdown::Shootdown;
-use nacre_core::sync::SpinLock;
 use nacre_core::timer::{Entry, Timers};
 
 use crate::arch::{self, Context, Trap};
@@ -76,7 +84,7 @@ impl fmt::Display for Cores {
 /// a process go, to a queue or to wait, it drops the tables, so only the core
 /// running a process can have its tables active, and a process's tables can be
 /// freed once it is ended on its own core.
-pub fn run_core(scheduler: &SpinLock<Scheduler>, core: usize) {
+pub fn run_core(scheduler: &Scheduler, core: usize) {
     let mut loaded: Option<usize> = None;
     let mut current: Option<Run<Context>> = None;
     // When the slice now running ends, on the clock. A slice starts when a
@@ -164,13 +172,12 @@ pub fn run_core(scheduler: &SpinLock<Scheduler>, core: usize) {
             );
             continue;
         }
-        let mut locked = scheduler.lock();
         let event = match trap {
             Trap::Interrupt => unreachable!("preemption is handled without the lock"),
             Trap::Fault(fault) => Event::Fault(fault),
             Trap::Syscall { number, args } => Event::Syscall { number, args },
         };
-        match locked.finish(index, context, event, core) {
+        match scheduler.finish(index, context, event, core) {
             After::Continue(context) => {
                 current = Some(Run {
                     index,
@@ -179,13 +186,16 @@ pub fn run_core(scheduler: &SpinLock<Scheduler>, core: usize) {
                 })
             }
             After::Stop => {
-                // Under the lock: once it is let go, another core may run it,
-                // or end it and free its tables.
+                // Before it is parked, which is when another core may start to
+                // run it, or end it and free its tables.
                 SHOOTDOWN.stopped(index);
                 arch::paging::deactivate();
                 loaded = None;
-                drop(locked);
-                QUEUES.done();
+                match scheduler.park(index) {
+                    // Woken meanwhile: this core still holds it.
+                    Some(run) => current = Some(run),
+                    None => QUEUES.done(),
+                }
             }
         }
     }
@@ -194,10 +204,10 @@ pub fn run_core(scheduler: &SpinLock<Scheduler>, core: usize) {
 /// Wakes the processes whose deadlines on `core` have come, if any; true if it
 /// did. Entries are not taken back when a process is woken some other way, so
 /// the scheduler decides whether each still means anything.
-fn expire(scheduler: &SpinLock<Scheduler>, core: usize) -> bool {
+fn expire(scheduler: &Scheduler, core: usize) -> bool {
     let now = arch::now_ns();
     // Taken off the queue first, and its lock let go: it is below the
-    // scheduler's in the order of locks.
+    // objects' in the order of locks.
     let mut due = [None; MAX_PROCESSES];
     let mut count = 0;
     while let Some(entry) = TIMERS.pop_due(core, now) {
@@ -207,9 +217,8 @@ fn expire(scheduler: &SpinLock<Scheduler>, core: usize) -> bool {
     if count == 0 {
         return false;
     }
-    let mut locked = scheduler.lock();
     for Entry { thread, epoch, .. } in due.into_iter().flatten() {
-        locked.timeout(thread, epoch);
+        scheduler.timeout(thread, epoch);
     }
     true
 }
@@ -235,24 +244,17 @@ fn tag(index: usize) -> usize {
 
 /// True once no process is left. If none can run, none runs and none is
 /// queued, whatever still waits never continues, and is ended.
-fn finished(scheduler: &SpinLock<Scheduler>) -> bool {
+fn finished(scheduler: &Scheduler) -> bool {
     if QUEUES.busy() != 0 {
         return false;
     }
-    let mut locked = scheduler.lock();
-    // Every queue locked, after the scheduler, as everywhere: nothing can be
-    // queued or taken meanwhile.
-    if !QUEUES.quiescent() {
-        return false;
-    }
-    // A process waiting for a deadline will be woken by it, on some core.
-    if locked.has_deadlines() {
-        return false;
-    }
-    locked.end_all(format_args!(
-        "stopped: waiting for something that cannot come"
-    ));
-    true
+    // With the global lock held, and every queue locked after it, as
+    // everywhere: nothing can be queued or taken meanwhile. A process waiting
+    // for a deadline will be woken by it, on some core, so is not stuck.
+    scheduler.end_if_stuck(
+        || QUEUES.quiescent(),
+        format_args!("stopped: waiting for something that cannot come"),
+    )
 }
 
 impl Host for Hw {

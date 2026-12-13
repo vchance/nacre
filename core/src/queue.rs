@@ -3,11 +3,11 @@
 //! an idle core takes work from the others.
 //!
 //! Generic over what is queued, so the scheduler's choices can be tested without
-//! a machine. Lock order, which the scheduler relies on: its own lock, then
-//! queue locks in core order. Nothing here holds two queue locks except
+//! a machine. Lock order, which the scheduler relies on: every other lock (see
+//! `sync::rank`), then queue locks in core order. Nothing here holds two queue locks except
 //! `quiescent`, which takes all of them in that order.
 
-use crate::sync::SpinLock;
+use crate::sync::{SpinLock, rank};
 use crate::sync::atomic::Ordering::SeqCst;
 use crate::sync::atomic::{self, AtomicU64, AtomicUsize};
 
@@ -103,7 +103,7 @@ impl<T, const CORES: usize, const N: usize> RunQueues<T, CORES, N> {
     /// Queues work on `core`, and wakes an idle core to take it, `core` itself
     /// if it sleeps, as it has the work's cache.
     pub fn push(&self, core: usize, run: T) {
-        self.queues[core].lock().push(run);
+        self.queues[core].lock_rank(rank::RUNQUEUE | core as u32).push(run);
         atomic::fence(SeqCst);
         self.wake_one(core);
     }
@@ -114,7 +114,7 @@ impl<T, const CORES: usize, const N: usize> RunQueues<T, CORES, N> {
     /// program thus stays on its core instead of being stolen by a core the
     /// push woke, and `done` does not mistake the moment for the end.
     pub fn requeue(&self, core: usize, run: T) -> Option<T> {
-        self.queues[core].lock().push(run);
+        self.queues[core].lock_rank(rank::RUNQUEUE | core as u32).push(run);
         let next = self.next(core);
         self.done();
         if self.queued(core) > 0 {
@@ -174,7 +174,7 @@ impl<T, const CORES: usize, const N: usize> RunQueues<T, CORES, N> {
     /// sees the work in neither place.
     pub fn next(&self, core: usize) -> Option<T> {
         (0..CORES).map(|k| (core + k) % CORES).find_map(|q| {
-            let mut queue = self.queues[q].lock();
+            let mut queue = self.queues[q].lock_rank(rank::RUNQUEUE | q as u32);
             let run = queue.pop()?;
             self.busy.fetch_add(1, SeqCst);
             Some(run)
@@ -200,7 +200,7 @@ impl<T, const CORES: usize, const N: usize> RunQueues<T, CORES, N> {
 
     /// How much work is queued, in one queue.
     pub fn queued(&self, core: usize) -> usize {
-        self.queues[core].lock().len()
+        self.queues[core].lock_rank(rank::RUNQUEUE | core as u32).len()
     }
 
     /// True if no core holds work and none is queued. Locks every queue, so
@@ -210,7 +210,7 @@ impl<T, const CORES: usize, const N: usize> RunQueues<T, CORES, N> {
         if self.busy() != 0 {
             return false;
         }
-        let queues: [_; CORES] = core::array::from_fn(|q| self.queues[q].lock());
+        let queues: [_; CORES] = core::array::from_fn(|q| self.queues[q].lock_rank(rank::RUNQUEUE | q as u32));
         self.busy() == 0 && queues.iter().all(|queue| queue.is_empty())
     }
 }

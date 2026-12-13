@@ -175,7 +175,7 @@ fn a_caller_whose_message_is_taken_waits_on_in_the_same_wait() {
     let (caller, _) = endpoint.take_sender(&mut threads).unwrap();
     assert!(!threads.is_queued(caller));
     // It waits on for the answer: the epoch, which a deadline names, is the same.
-    threads.hold(caller);
+    threads.hold(caller, 0);
     assert!(threads.is_waiting(2, epoch));
     assert!(threads.is_queued(2));
     assert!(endpoint.is_idle());
@@ -183,7 +183,7 @@ fn a_caller_whose_message_is_taken_waits_on_in_the_same_wait() {
     assert!(!threads.is_waiting(2, epoch));
     assert!(!threads.release_hold(2));
     // A call that finds its server waiting begins a wait of its own.
-    let second = threads.begin_hold(2);
+    let second = threads.begin_hold(2, 0);
     assert!(second > epoch);
     assert!(threads.is_waiting(2, second));
     assert!(!threads.is_waiting(2, epoch));
@@ -342,7 +342,7 @@ fn real(
             match queue.take_sender(threads) {
                 Some((sender, parcel)) if parcel.call => {
                     let epoch = threads.epoch(sender);
-                    threads.hold(sender);
+                    threads.hold(sender, 0);
                     Did::TookCall {
                         caller: sender,
                         message: parcel.words[0],
@@ -363,7 +363,7 @@ fn real(
                 Did::MetCall {
                     receiver,
                     message,
-                    epoch: threads.begin_hold(t),
+                    epoch: threads.begin_hold(t, 0),
                 }
             } else {
                 let call = Parcel {
