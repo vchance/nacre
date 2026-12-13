@@ -147,6 +147,7 @@ extern "sysv64" fn ap_entry(core: u32) -> ! {
         overflow(0);
     }
     super::paging::enable_core_protections();
+    super::fpu::enable();
     timer::start_core(core as usize);
     crate::kmain::secondary(core as usize)
 }

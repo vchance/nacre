@@ -165,6 +165,13 @@ def check(text, cores):
         "[kernel] fuzzer killed: no system call 1000",
         "all programs done, kernel still running",
     ]
+    if "(x86_64)" in text:
+        expected += [
+            "spinner: SIMD registers intact across preemption",
+            "fuzzer: SIMD registers intact across system calls",
+        ]
+    if "SIMD registers CORRUPTED" in text:
+        problems.append("a program's SIMD registers changed")
     for line in expected:
         if line not in text:
             problems.append(f"missing '{line}'")

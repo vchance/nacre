@@ -10,6 +10,8 @@ use core::fmt;
 
 pub mod channel;
 pub mod heap;
+#[cfg(target_arch = "x86_64")]
+pub mod simd;
 
 /// Where the producer and consumer map their shared ring.
 pub const RING: usize = 0x4000_1000_0000;

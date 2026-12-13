@@ -4,6 +4,7 @@
 mod efi;
 mod exception;
 mod font;
+mod fpu;
 pub mod paging;
 mod screen;
 mod serial;

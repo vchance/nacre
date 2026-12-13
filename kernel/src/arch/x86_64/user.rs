@@ -11,13 +11,14 @@ use crate::trap::Trap;
 
 use super::exception::{Frame, SYSTEM_CALL, USER_CODE_SELECTOR, USER_DATA_SELECTOR, decode};
 use super::smp::MAX_CORES;
-use super::timer;
+use super::{fpu, timer};
 
 global_asm!(include_str!("user.s"));
 
 /// A program's saved registers.
 pub struct Context {
     frame: Frame,
+    fpu: fpu::State,
 }
 
 impl Context {
@@ -32,7 +33,10 @@ impl Context {
         // be 8 bytes off 16-byte alignment on entry.
         frame.rsp = stack as u64 - 8;
         frame.ss = u64::from(USER_DATA_SELECTOR);
-        Context { frame }
+        Context {
+            frame,
+            fpu: fpu::State::new(),
+        }
     }
 
     pub fn set_result(&mut self, values: [u64; 3]) {
@@ -54,12 +58,14 @@ unsafe extern "sysv64" {
 
 /// Runs the program until it traps.
 pub fn run(context: &mut Context) -> Trap {
+    context.fpu.restore();
     let pointer: *mut Context = context;
     let core = super::core_id();
     CURRENT[core].store(pointer, Relaxed);
     // SAFETY: the frame returns to ring 3, where the active tables decide what
     // it can reach. `trapped` brings us back here.
     unsafe { enter_user(&raw const (*pointer).frame, KERNEL_RSP[core].as_ptr()) };
+    context.fpu.save();
 
     let frame = &context.frame;
     let registers = &frame.registers;

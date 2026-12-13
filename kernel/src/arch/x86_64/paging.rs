@@ -355,6 +355,7 @@ pub fn finish_move() {
         asm!("mov cr3, {}", in(reg) root, options(nostack));
     }
     enable_core_protections();
+    super::fpu::enable();
 }
 
 /// Per core: PCIDs, and SMEP and SMAP where the CPU has them, so the kernel can

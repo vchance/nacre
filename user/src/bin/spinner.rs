@@ -7,13 +7,29 @@ use user::println;
 
 const ITERATIONS: u64 = 300_000_000;
 
+/// What the spinner's SSE registers hold, on x86-64.
+#[cfg(target_arch = "x86_64")]
+const SEED: u64 = 0x5eed_0001;
+
 user::program!(main);
 
 fn main(_: usize) {
     println!("spinner: started, never gives up the CPU");
+    // SAFETY: x86-64 has SSE2.
+    #[cfg(target_arch = "x86_64")]
+    unsafe {
+        user::simd::load(SEED)
+    };
     let mut total = 0u64;
     for i in 0..ITERATIONS {
         total = core::hint::black_box(total.wrapping_add(i));
     }
     println!("spinner: finished");
+    // SAFETY: as above.
+    #[cfg(target_arch = "x86_64")]
+    if unsafe { user::simd::intact(SEED) } {
+        println!("spinner: SIMD registers intact across preemption");
+    } else {
+        println!("spinner: SIMD registers CORRUPTED");
+    }
 }

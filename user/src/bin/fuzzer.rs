@@ -75,12 +75,21 @@ impl Random {
     }
 }
 
+/// What the fuzzer's SSE registers hold, on x86-64.
+#[cfg(target_arch = "x86_64")]
+const SEED: u64 = 0xf022_0002;
+
 user::program!(main);
 
 fn main(seed: usize) {
     println!("fuzzer: making {CALLS} system calls with random arguments");
     let mut random = Random(seed as u64 | 1);
     let mut answered = [0u32; 8];
+    // SAFETY: x86-64 has SSE2.
+    #[cfg(target_arch = "x86_64")]
+    unsafe {
+        user::simd::load(SEED)
+    };
     for _ in 0..CALLS {
         let number = random.pick(&NUMBERS);
         let mut args = [
@@ -133,6 +142,13 @@ fn main(seed: usize) {
             "WRONG"
         },
     );
+    // SAFETY: as above.
+    #[cfg(target_arch = "x86_64")]
+    if unsafe { user::simd::intact(SEED) } {
+        println!("fuzzer: SIMD registers intact across system calls");
+    } else {
+        println!("fuzzer: SIMD registers CORRUPTED");
+    }
     let _ = syscall(1000, [0; 4]);
     println!("fuzzer: still running after a call that does not exist");
 }
