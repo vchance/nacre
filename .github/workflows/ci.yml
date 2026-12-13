@@ -103,8 +103,9 @@ jobs:
           done
 
   # Miri checks the host crates' unsafe code for undefined behaviour. Isolation
-  # is off so that proptest can read its regression files; few cases, since
-  # Miri is about a hundred times slower than a normal run.
+  # is off so that proptest can read its regression files; leaks are ignored
+  # because the fake machine leaks its memory and allocator on purpose; few
+  # cases, since Miri is about a hundred times slower than a normal run.
   miri:
     name: Miri (core, ring)
     # About half an hour: nacre-core's 197 tests are slow under Miri.
@@ -112,7 +113,7 @@ jobs:
     if: ${{ vars[format('RUNS_ON_SMALL__{0}', github.triggering_actor)] != '' }}
     runs-on: ${{ fromJSON(vars[format('RUNS_ON_SMALL__{0}', github.triggering_actor)] || '["unplaced"]') }}
     env:
-      MIRIFLAGS: -Zmiri-disable-isolation
+      MIRIFLAGS: -Zmiri-disable-isolation -Zmiri-ignore-leaks
       PROPTEST_CASES: "2"
     steps:
       - uses: actions/checkout@v4

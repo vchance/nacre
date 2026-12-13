@@ -212,7 +212,7 @@ too and records what it was asked, so the system-call tests drive a
                                                      # model-check doorbell suppression
     cargo +nightly fuzz run ring                     # a hostile ring peer
     cargo +nightly fuzz run syscall                  # random system calls from fake processes
-    MIRIFLAGS=-Zmiri-disable-isolation PROPTEST_CASES=2 \
+    MIRIFLAGS='-Zmiri-disable-isolation -Zmiri-ignore-leaks' PROPTEST_CASES=2 \
       cargo +nightly miri test -p ring --target-dir target/miri  # also -p nacre-core
 
 The kernel itself still only runs under QEMU (`cargo arm`, `cargo x86`).

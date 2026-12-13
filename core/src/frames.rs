@@ -5,7 +5,7 @@ use core::marker::PhantomData;
 
 use crate::arch::Arch;
 use crate::mm::PAGE;
-use crate::sync::atomic::Ordering::Relaxed;
+use crate::sync::atomic::Ordering::{Acquire, Relaxed, Release};
 use crate::sync::atomic::{AtomicU64, AtomicUsize};
 
 /// Sole ownership of one frame. Not `Copy`, so it can only be freed once.
@@ -68,7 +68,9 @@ impl FrameAllocator {
     fn mark_free(&self, address: usize) {
         let index = address / PAGE;
         let bit = 1 << (index % 64);
-        let old = self.free[index / 64].fetch_or(bit, Relaxed);
+        // Release: the last owner's writes to the frame happen before whoever
+        // claims it next (with Acquire, in `allocate`) zeroes and uses it.
+        let old = self.free[index / 64].fetch_or(bit, Release);
         assert!(old & bit == 0, "frame freed twice: {address:#x}");
         self.count.fetch_add(1, Relaxed);
         let word = (index / 64) as u64;
@@ -102,7 +104,9 @@ impl FrameAllocator {
             let mut value = bits.load(Relaxed);
             while value != 0 {
                 let bit = value.trailing_zeros() as usize;
-                let old = bits.fetch_and(!(1 << bit), Relaxed);
+                // Acquire: pairs with the Release in `mark_free`, so the previous
+                // owner's writes are done before this one zeroes the frame.
+                let old = bits.fetch_and(!(1 << bit), Acquire);
                 if old & (1 << bit) != 0 {
                     self.count.fetch_sub(1, Relaxed);
                     // Every word below this one was empty when we passed it.
