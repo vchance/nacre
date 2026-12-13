@@ -4,8 +4,10 @@
 mod cap;
 mod elf;
 mod frames;
+mod harness;
 mod mm;
 mod object;
 mod queue;
+mod scheduler;
 mod space;
 mod sync;

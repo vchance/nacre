@@ -71,15 +71,18 @@ numbers cores by affinity level 0), and it starts cores with PSCI through
       mm.rs                page table building
       space.rs             a program's address space
       elf.rs               loads the programs
+      scheduler.rs         processes, system calls, wake-ups, budget charging,
+                           behind the `Host` trait
       queue.rs             per-core run queues with stealing, and the idle mask
       shootdown.rs         the protocol that makes unmapped pages unreachable
       sync.rs              the spin lock (and loom's atomics under `--cfg loom`)
       fake.rs              a simulated machine for tests
     kernel/src/kmain.rs    boot and the test programs
     kernel/src/fault.rs    fault handling
-    kernel/src/process.rs  processes, scheduler, system calls and messages
+    kernel/src/process.rs  the per-core run loop and the scheduler's `Host`
+                           (queues, timer slice, idle sleep, console)
     kernel/src/machine.rs  the real machine, as `nacre-core` sees it
-    kernel/src/{mm,frames,space}.rs  `nacre-core`'s types fixed to this machine
+    kernel/src/{mm,frames}.rs  `nacre-core`'s types fixed to this machine
     fuzz/                  cargo-fuzz targets (the ELF loader)
     user/                  the programs and their library (system calls,
                            shared-memory channels, heap), built for both
@@ -137,7 +140,11 @@ The portable logic lives in `core/` (`nacre-core`) and runs on the host, with
 no QEMU. What differs between machines is the `Arch` trait (page table entry
 bits, the direct map, the frame allocator, instruction cache sync); the kernel
 implements it in `kernel/src/machine.rs`, and the tests with `fake.rs`, whose
-physical memory is a heap buffer.
+physical memory is a heap buffer. The scheduler asks the kernel for what it
+cannot do itself (queueing a runnable process, console output, shootdowns, a
+program's saved registers) through `scheduler::Host`; `Fake` implements that
+too and records what it was asked, so the system-call tests drive a
+`Scheduler` directly with fake processes.
 
     cargo host-test                                  # unit and property tests
     PROPTEST_CASES=5000 cargo host-test              # more random cases

@@ -12,6 +12,7 @@ pub mod frames;
 pub mod mm;
 pub mod object;
 pub mod queue;
+pub mod scheduler;
 pub mod shootdown;
 pub mod space;
 pub mod sync;

@@ -1,0 +1,905 @@
+//! Processes, their system calls, and the state machine that wakes them:
+//! everything the scheduler decides, apart from what needs the hardware.
+//! Portable, so it builds for the host and its tests drive it with fake
+//! processes.
+//!
+//! The kernel keeps what only a machine can do: running a program, its page
+//! tables, the timer, sleeping cores, the console. It reaches them through
+//! `Host`, which says what this code needs and nothing more, so that a test can
+//! stand in for all of it.
+//!
+//! A runnable process's saved registers travel with it in a queue; a blocked
+//! one's stay in its `Process`.
+//!
+//! Capabilities name three kinds of object (see `object.rs`). Endpoints carry a
+//! word and, optionally, a capability. Bulk data goes through rings in shared
+//! memory with a notification for each direction (`user::channel`), as
+//! ARCHITECTURE.md section 9 describes. A capability given away is derived from
+//! the giver's, so the giver can revoke it, and every mapping made through it.
+#![forbid(unsafe_code)]
+
+use core::fmt;
+use core::marker::PhantomData;
+
+use crate::arch::Arch;
+use crate::cap::{self, Capability, ObjectId, Rights, rights};
+use crate::elf;
+use crate::frames::PageList;
+use crate::mm::{Kind, PAGE};
+use crate::object::{ChargeError, Object, Objects};
+use crate::space::{AddressSpace, MapError, USER_BASE, USER_END};
+
+pub const MAX_PROCESSES: usize = 8;
+const MAX_MAPPINGS: usize = 16;
+/// Where every process finds a capability to its own budget, which pays for
+/// its address space and anything it allocates.
+pub const BUDGET_SLOT: usize = cap::SLOTS - 1;
+const STACK_PAGES: usize = 4;
+const STACK_TOP: usize = USER_BASE + (1 << 30);
+const MAX_WRITE: usize = 256;
+
+/// What the scheduler needs from the kernel it runs in. Everything is an
+/// associated function, as in `Arch`: there is one kernel, and the scheduler
+/// is generic over it rather than holding it.
+pub trait Host: Arch {
+    /// A program's saved registers.
+    type Context;
+    /// What a program did wrong, as the hardware reported it, for the log.
+    type Fault: fmt::Debug;
+    /// How many cores the machine can have.
+    const MAX_CORES: usize;
+
+    /// The registers of a program about to start at `entry`, with `stack` as
+    /// its stack pointer and `argument` in its first argument register.
+    fn new_context(entry: usize, stack: usize, argument: usize) -> Self::Context;
+    /// Sets the three values the program's system call returns.
+    fn set_result(context: &mut Self::Context, values: [u64; 3]);
+    /// Puts a runnable process on `core`'s queue.
+    fn enqueue(core: usize, run: Run<Self::Context>);
+    /// Prints what a program asked to have written.
+    fn output(text: &[u8]);
+    /// Logs a line about the kernel's doing.
+    fn log(message: fmt::Arguments);
+    /// Stops using the tables of the process whose system call is being
+    /// handled, which are about to be freed.
+    fn deactivate_paging();
+    /// Pages were just unmapped from `process`: makes sure no core can still
+    /// reach them. `current` is the process whose system call is being
+    /// handled, on this core. See `Shootdown`.
+    fn unmapped(process: usize, current: Option<usize>);
+    /// A new process starts at `index`: forgets what the last one there left.
+    fn started(index: usize);
+    /// Says how process `index` ran, for the line logged when it exits.
+    fn exit_detail(index: usize, out: &mut dyn fmt::Write) -> fmt::Result;
+}
+
+/// What brought a process back to the kernel, apart from the timer, which is
+/// handled without the scheduler's lock.
+pub enum Event<F> {
+    Fault(F),
+    Syscall { number: u64, args: [u64; 4] },
+}
+
+/// A runnable process.
+pub struct Run<C> {
+    pub index: usize,
+    pub root: usize,
+    pub context: C,
+}
+
+/// What a core does after handling a process's system call or fault.
+pub enum After<C> {
+    /// It may run on.
+    Continue(C),
+    /// It waits, or it is gone.
+    Stop,
+}
+
+/// Prints `Host::exit_detail`, so it can sit in a log line.
+struct ExitDetail<H>(usize, PhantomData<H>);
+
+impl<H: Host> fmt::Display for ExitDetail<H> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        H::exit_detail(self.0, f)
+    }
+}
+
+/// System calls: a number, up to four arguments, and three results, the first
+/// of which is a status. They must match the `user` crate.
+pub mod call {
+    /// (address, length)
+    pub const WRITE: u64 = 0;
+    pub const EXIT: u64 = 1;
+    /// (endpoint, message, capability slot or NONE, rights to keep)
+    pub const SEND: u64 = 2;
+    /// (endpoint) -> (message, received slot or NONE)
+    pub const RECEIVE: u64 = 3;
+    /// (notification)
+    pub const SIGNAL: u64 = 4;
+    /// (notification) -> bits
+    pub const WAIT: u64 = 5;
+    /// (memory, address)
+    pub const MAP: u64 = 6;
+    /// (slot) -> how many capabilities were deleted
+    pub const REVOKE: u64 = 7;
+    /// (budget, pages) -> slot: a new memory object, readable and writable,
+    /// paid for by the budget.
+    pub const ALLOCATE: u64 = 8;
+    /// (budget, pages) -> slot: a new budget holding pages taken from this one.
+    pub const SPLIT: u64 = 9;
+    /// (budget, kind: 0 endpoint, 1 notification) -> slot
+    pub const CREATE: u64 = 10;
+    /// (slot): drops that capability, and what was mapped through it.
+    pub const DELETE: u64 = 11;
+}
+
+pub mod status {
+    pub const OK: u64 = 0;
+    pub const NO_CAPABILITY: u64 = 1;
+    pub const NOT_PERMITTED: u64 = 2;
+    pub const BAD_ADDRESS: u64 = 3;
+    /// The object or capability went away.
+    pub const GONE: u64 = 4;
+    pub const FULL: u64 = 5;
+    pub const NO_MEMORY: u64 = 6;
+    pub const INVALID: u64 = 7;
+}
+
+/// No capability, in SEND's and RECEIVE's slot fields.
+pub const NONE: u64 = u64::MAX;
+
+fn status_of(error: cap::Error) -> u64 {
+    match error {
+        cap::Error::NoCapability => status::NO_CAPABILITY,
+        cap::Error::Full => status::FULL,
+    }
+}
+
+/// Results now, or `None` if the caller now waits and is answered later.
+type Reply = Result<Option<[u64; 3]>, u64>;
+
+const DONE: Reply = Ok(Some([status::OK, 0, 0]));
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Transfer {
+    pub slot: u64,
+    /// The capability that was in `slot` when the send began.
+    pub id: u64,
+    pub rights: Rights,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum State {
+    Ready,
+    Receiving(ObjectId),
+    /// `since` orders waiting senders, so the longest waiting goes first.
+    Sending {
+        endpoint: ObjectId,
+        message: u64,
+        transfer: Option<Transfer>,
+        since: u64,
+    },
+    Waiting(ObjectId),
+}
+
+impl State {
+    fn object(self) -> Option<ObjectId> {
+        match self {
+            State::Ready => None,
+            State::Receiving(object) | State::Waiting(object) => Some(object),
+            State::Sending { endpoint, .. } => Some(endpoint),
+        }
+    }
+}
+
+/// Shared memory mapped through a capability, removed when it is deleted.
+#[derive(Clone, Copy)]
+pub struct Mapping {
+    pub address: usize,
+    pub pages: usize,
+    pub object: ObjectId,
+    pub capability: u64,
+}
+
+pub struct Process<H: Host> {
+    pub name: &'static str,
+    /// Pays for its address space; holds a reference.
+    pub budget: ObjectId,
+    /// How much of the budget its address space uses.
+    pub charged: usize,
+    pub space: AddressSpace<H>,
+    /// Here while it is blocked, or while the kernel handles its system call;
+    /// in a queue or on a core while it is runnable.
+    context: Option<H::Context>,
+    /// The core it last ran on, whose queue it goes back to when woken.
+    last_core: usize,
+    pub capabilities: cap::Table,
+    pub mappings: [Option<Mapping>; MAX_MAPPINGS],
+    pub state: State,
+}
+
+fn is_endpoint<H: Host>(object: &Object<H>) -> bool {
+    matches!(object, Object::Endpoint)
+}
+
+fn is_budget<H: Host>(object: &Object<H>) -> bool {
+    matches!(object, Object::Budget { .. })
+}
+
+fn is_notification<H: Host>(object: &Object<H>) -> bool {
+    matches!(object, Object::Notification { .. })
+}
+
+fn is_memory<H: Host>(object: &Object<H>) -> bool {
+    matches!(object, Object::Memory { .. })
+}
+
+pub struct Scheduler<H: Host> {
+    pub processes: [Option<Process<H>>; MAX_PROCESSES],
+    pub objects: Objects<H>,
+    last_id: u64,
+    clock: u64,
+    /// How many cores take work, for spreading new processes.
+    cores: usize,
+    /// The process whose system call is being handled.
+    current: Option<usize>,
+    /// Set while every process is being ended: none is queued again, since
+    /// its address space is about to be freed.
+    ending_all: bool,
+}
+
+impl<H: Host> Default for Scheduler<H> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<H: Host> Scheduler<H> {
+    /// Constant, so the scheduler, which is large, can be a static: built on
+    /// the stack, it would overflow it.
+    pub const fn new() -> Self {
+        Scheduler {
+            processes: [const { None }; MAX_PROCESSES],
+            objects: Objects::new(),
+            last_id: 0,
+            clock: 0,
+            cores: 1,
+            current: None,
+            ending_all: false,
+        }
+    }
+
+    /// Spreads new processes over the first `cores` cores' queues.
+    pub fn set_cores(&mut self, cores: usize) {
+        self.cores = cores.clamp(1, H::MAX_CORES);
+    }
+
+    /// Ends every process, for a reason. One ended may wake another, which
+    /// must not be queued, as it is ended next.
+    pub fn end_all(&mut self, why: fmt::Arguments) {
+        self.ending_all = true;
+        for i in 0..MAX_PROCESSES {
+            if self.processes[i].is_some() {
+                self.end(i, format_args!("{why}"));
+            }
+        }
+        self.ending_all = false;
+    }
+
+    /// Ends every process and destroys every object, in place.
+    pub fn clear(&mut self) {
+        for process in &mut self.processes {
+            *process = None;
+        }
+        self.objects.clear();
+    }
+
+    /// The kernel's own object, made at boot; running out of memory then is fatal.
+    pub fn create(&mut self, object: Object<H>) -> ObjectId {
+        self.objects
+            .create(object)
+            .expect("too many kernel objects")
+    }
+
+    fn new_capability(
+        &mut self,
+        object: ObjectId,
+        rights: Rights,
+        parent: Option<u64>,
+    ) -> Capability {
+        self.objects.acquire(object);
+        self.last_id += 1;
+        Capability {
+            object,
+            rights,
+            id: self.last_id,
+            parent,
+        }
+    }
+
+    /// Loads `image`, gives it `capabilities` in its first slots and `budget`
+    /// in `BUDGET_SLOT`, and makes it ready to start with `argument` in its
+    /// first argument register. The budget pays for its address space.
+    pub fn spawn(
+        &mut self,
+        name: &'static str,
+        image: &[u8],
+        argument: usize,
+        capabilities: &[(ObjectId, Rights)],
+        budget: ObjectId,
+    ) -> Result<(), &'static str> {
+        let index = self
+            .processes
+            .iter()
+            .position(Option::is_none)
+            .ok_or("too many processes")?;
+        if capabilities.len() >= BUDGET_SLOT {
+            return Err("too many capabilities");
+        }
+        if !matches!(self.objects.get(budget), Some(Object::Budget { .. })) {
+            return Err("not a budget");
+        }
+        let mut space = AddressSpace::new().ok_or("out of memory")?;
+        space.set_limit(self.objects.left(budget));
+        let entry = elf::load(image, &mut space)?;
+        for i in 1..=STACK_PAGES {
+            space
+                .map(STACK_TOP - i * PAGE, Kind::Data, |_| {})
+                .ok_or("out of memory or over its budget")?;
+        }
+        let charged = space.frame_count();
+        if !self.objects.charge(budget, charged) {
+            return Err("over its budget");
+        }
+        let mut table = cap::Table::new();
+        for &(object, rights) in capabilities {
+            let capability = self.new_capability(object, rights, None);
+            table.insert(capability).expect("checked above");
+        }
+        let capability = self.new_capability(budget, rights::SPEND, None);
+        table
+            .insert_at(BUDGET_SLOT, capability)
+            .expect("checked above");
+        self.objects.acquire(budget);
+        let root = space.root();
+        let core = index % self.cores;
+        self.processes[index] = Some(Process {
+            name,
+            budget,
+            charged,
+            space,
+            context: None,
+            last_core: core,
+            capabilities: table,
+            mappings: [None; MAX_MAPPINGS],
+            state: State::Ready,
+        });
+        // Cores may still cache translations of the last process with its tag.
+        H::started(index);
+        let context = H::new_context(entry, STACK_TOP, argument);
+        H::enqueue(
+            core,
+            Run {
+                index,
+                root,
+                context,
+            },
+        );
+        Ok(())
+    }
+
+    /// Handles what brought process `i` back to the kernel on `core`.
+    pub fn finish(
+        &mut self,
+        i: usize,
+        context: H::Context,
+        event: Event<H::Fault>,
+        core: usize,
+    ) -> After<H::Context> {
+        let process = self.process(i);
+        process.context = Some(context);
+        process.last_core = core;
+        self.current = Some(i);
+        match event {
+            Event::Fault(fault) => self.end(i, format_args!("killed: {fault:x?}")),
+            Event::Syscall { number, args } => self.syscall(i, number, args),
+        }
+        self.current = None;
+        match &mut self.processes[i] {
+            Some(process) if matches!(process.state, State::Ready) => {
+                After::Continue(process.context.take().expect("its context is here"))
+            }
+            _ => After::Stop,
+        }
+    }
+
+    /// Makes sure no core can still reach pages just unmapped from process
+    /// `p`; see `Shootdown`.
+    fn shootdown(&self, p: usize) {
+        H::unmapped(p, self.current);
+    }
+
+    fn process(&mut self, i: usize) -> &mut Process<H> {
+        self.processes[i].as_mut().expect("no such process")
+    }
+
+    fn state(&self, i: usize) -> Option<State> {
+        self.processes[i].as_ref().map(|p| p.state)
+    }
+
+    fn reply(&mut self, i: usize, values: [u64; 3]) {
+        let context = self
+            .process(i)
+            .context
+            .as_mut()
+            .expect("process is running");
+        H::set_result(context, values);
+    }
+
+    /// Makes blocked process `i` runnable, with `values` as its system call's
+    /// result, on the queue of the core it last ran on.
+    fn wake(&mut self, i: usize, values: [u64; 3]) {
+        self.process(i).state = State::Ready;
+        self.reply(i, values);
+        if self.current == Some(i) || self.ending_all {
+            // Its own core runs on with it, or it is about to be ended.
+            return;
+        }
+        let process = self.process(i);
+        let context = process
+            .context
+            .take()
+            .expect("a blocked process has its context");
+        let run = Run {
+            index: i,
+            root: process.space.root(),
+            context,
+        };
+        H::enqueue(process.last_core, run);
+    }
+
+    /// Ends process `i`: deletes its capabilities, frees its address space and
+    /// gives its budget back what it used.
+    pub fn end(&mut self, i: usize, why: fmt::Arguments) {
+        for slot in 0..cap::SLOTS {
+            self.delete_capability(i, slot);
+        }
+        if self.current == Some(i) {
+            // Its tables are active here, and are about to be freed.
+            H::deactivate_paging();
+        }
+        if let Some(process) = self.processes[i].take() {
+            H::log(format_args!("{} {why}", process.name));
+            let (budget, charged) = (process.budget, process.charged);
+            // Frees its address space.
+            drop(process);
+            self.objects.refund(budget, charged);
+            self.objects.release(budget);
+        }
+    }
+
+    pub fn syscall(&mut self, i: usize, number: u64, [a, b, c, d]: [u64; 4]) {
+        let reply = match number {
+            call::WRITE => self.write(i, a, b),
+            call::EXIT => {
+                return self.end(
+                    i,
+                    format_args!("exited, {}", ExitDetail::<H>(i, PhantomData)),
+                );
+            }
+            call::SEND => self.send(i, a, b, c, d),
+            call::RECEIVE => self.receive(i, a),
+            call::SIGNAL => self.signal(i, a),
+            call::WAIT => self.wait(i, a),
+            call::MAP => self.map(i, a, b),
+            call::REVOKE => self.revoke(i, a),
+            call::ALLOCATE => self.allocate(i, a, b),
+            call::SPLIT => self.split(i, a, b),
+            call::CREATE => self.create_object(i, a, b),
+            call::DELETE => self.delete(i, a),
+            _ => return self.end(i, format_args!("killed: no system call {number}")),
+        };
+        match reply {
+            Ok(Some(values)) => self.reply(i, values),
+            Ok(None) => {}
+            Err(status) => self.reply(i, [status, 0, 0]),
+        }
+    }
+
+    /// The capability in `slot`, if it names the right kind of object and has
+    /// every right in `needed`.
+    fn capability(
+        &self,
+        i: usize,
+        slot: u64,
+        needed: Rights,
+        kind: fn(&Object<H>) -> bool,
+    ) -> Result<Capability, u64> {
+        let process = self.processes[i].as_ref().expect("no such process");
+        let capability = process.capabilities.get(slot).map_err(status_of)?;
+        if !self.objects.get(capability.object).is_some_and(kind) {
+            return Err(status::NO_CAPABILITY);
+        }
+        if capability.rights & needed != needed {
+            return Err(status::NOT_PERMITTED);
+        }
+        Ok(capability)
+    }
+
+    fn write(&mut self, i: usize, address: u64, length: u64) -> Reply {
+        let mut buffer = [0; MAX_WRITE];
+        let text = usize::try_from(length)
+            .ok()
+            .and_then(|n| buffer.get_mut(..n));
+        let text = text.ok_or(status::BAD_ADDRESS)?;
+        let address = usize::try_from(address).map_err(|_| status::BAD_ADDRESS)?;
+        if !self.process(i).space.read(address, text) {
+            return Err(status::BAD_ADDRESS);
+        }
+        H::output(text);
+        DONE
+    }
+
+    fn send(&mut self, i: usize, slot: u64, message: u64, give: u64, keep: Rights) -> Reply {
+        let endpoint = self
+            .capability(i, slot, rights::SEND, is_endpoint::<H>)?
+            .object;
+        let transfer = if give == NONE {
+            None
+        } else {
+            let given = self.process(i).capabilities.get(give).map_err(status_of)?;
+            Some(Transfer {
+                slot: give,
+                id: given.id,
+                rights: given.rights & keep,
+            })
+        };
+        let receiver = (0..MAX_PROCESSES)
+            .find(|&j| matches!(self.state(j), Some(State::Receiving(e)) if e == endpoint));
+        if let Some(j) = receiver {
+            return self.deliver(i, j, message, transfer).map(Some);
+        }
+        self.clock += 1;
+        self.process(i).state = State::Sending {
+            endpoint,
+            message,
+            transfer,
+            since: self.clock,
+        };
+        Ok(None)
+    }
+
+    fn receive(&mut self, i: usize, slot: u64) -> Reply {
+        let endpoint = self
+            .capability(i, slot, rights::RECEIVE, is_endpoint::<H>)?
+            .object;
+        loop {
+            let sender = (0..MAX_PROCESSES)
+                .filter_map(|j| match self.state(j)? {
+                    State::Sending {
+                        endpoint: e,
+                        message,
+                        transfer,
+                        since,
+                    } if e == endpoint => Some((since, j, message, transfer)),
+                    _ => None,
+                })
+                .min_by_key(|waiting| waiting.0);
+            let Some((_, j, message, transfer)) = sender else {
+                break;
+            };
+            let result = self
+                .deliver(j, i, message, transfer)
+                .unwrap_or_else(|s| [s, 0, 0]);
+            self.wake(j, result);
+            if result[0] == status::OK {
+                // `deliver` has already answered this process.
+                return Ok(None);
+            }
+        }
+        self.process(i).state = State::Receiving(endpoint);
+        Ok(None)
+    }
+
+    /// Gives `receiver`, which is waiting, `message` and a capability derived
+    /// from the one in `transfer`, and wakes it. Returns the sender's results.
+    /// On failure the receiver keeps waiting.
+    fn deliver(
+        &mut self,
+        sender: usize,
+        receiver: usize,
+        message: u64,
+        transfer: Option<Transfer>,
+    ) -> Result<[u64; 3], u64> {
+        let received = match transfer {
+            None => NONE,
+            Some(transfer) => self.derive(sender, transfer, receiver)? as u64,
+        };
+        self.wake(receiver, [status::OK, message, received]);
+        Ok([status::OK, 0, 0])
+    }
+
+    fn derive(&mut self, from: usize, transfer: Transfer, to: usize) -> Result<usize, u64> {
+        let source = self
+            .process(from)
+            .capabilities
+            .get(transfer.slot)
+            .map_err(status_of)?;
+        if source.id != transfer.id {
+            return Err(status::GONE);
+        }
+        if self.process(to).capabilities.is_full() {
+            return Err(status::FULL);
+        }
+        self.objects.acquire(source.object);
+        self.last_id += 1;
+        let capability = source.derive(self.last_id, transfer.rights);
+        self.process(to)
+            .capabilities
+            .insert(capability)
+            .map_err(status_of)
+    }
+
+    fn signal(&mut self, i: usize, slot: u64) -> Reply {
+        let object = self
+            .capability(i, slot, rights::SIGNAL, is_notification::<H>)?
+            .object;
+        let waiter = (0..MAX_PROCESSES)
+            .find(|&j| matches!(self.state(j), Some(State::Waiting(o)) if o == object));
+        if let Some(j) = waiter {
+            self.wake(j, [status::OK, 1, 0]);
+        } else if let Some(Object::Notification { bits }) = self.objects.get_mut(object) {
+            *bits |= 1;
+        }
+        DONE
+    }
+
+    fn wait(&mut self, i: usize, slot: u64) -> Reply {
+        let object = self
+            .capability(i, slot, rights::WAIT, is_notification::<H>)?
+            .object;
+        if let Some(Object::Notification { bits }) = self.objects.get_mut(object) {
+            if *bits != 0 {
+                return Ok(Some([status::OK, core::mem::take(bits), 0]));
+            }
+        }
+        self.process(i).state = State::Waiting(object);
+        Ok(None)
+    }
+
+    /// Maps every page of a memory object, writable only with the write right.
+    fn map(&mut self, i: usize, slot: u64, address: u64) -> Reply {
+        let capability = self.capability(i, slot, rights::READ, is_memory::<H>)?;
+        let object = self
+            .objects
+            .get(capability.object)
+            .ok_or(status::NO_CAPABILITY)?;
+        let pages = object.page_count();
+        let address = usize::try_from(address).map_err(|_| status::BAD_ADDRESS)?;
+        let end = address
+            .checked_add(pages * PAGE)
+            .ok_or(status::BAD_ADDRESS)?;
+        if address % PAGE != 0 || address < USER_BASE || end > USER_END {
+            return Err(status::BAD_ADDRESS);
+        }
+        let kind = if capability.rights & rights::WRITE != 0 {
+            Kind::Data
+        } else {
+            Kind::ReadOnly
+        };
+
+        let budget = self.processes[i].as_ref().expect("no such process").budget;
+        let left = self.objects.left(budget);
+        let process = self.processes[i].as_mut().expect("no such process");
+        let free = process
+            .mappings
+            .iter()
+            .position(Option::is_none)
+            .ok_or(status::FULL)?;
+        // New page tables come out of its budget.
+        let before = process.space.frame_count();
+        process.space.set_limit(before + left);
+        let mut failed = None;
+        for k in 0..pages {
+            let frame = object.page_address(k);
+            if let Err(error) = process.space.map_shared(address + k * PAGE, frame, kind) {
+                for done in 0..k {
+                    process.space.unmap(address + done * PAGE);
+                }
+                failed = Some(match error {
+                    MapError::NoMemory => status::NO_MEMORY,
+                    MapError::Taken => status::BAD_ADDRESS,
+                });
+                break;
+            }
+        }
+        let used = process.space.frame_count() - before;
+        process.charged += used;
+        assert!(self.objects.charge(budget, used), "budget overdrawn");
+        if let Some(status) = failed {
+            return Err(status);
+        }
+        let process = self.processes[i].as_mut().expect("no such process");
+        process.mappings[free] = Some(Mapping {
+            address,
+            pages,
+            object: capability.object,
+            capability: capability.id,
+        });
+        self.objects.acquire(capability.object);
+        DONE
+    }
+
+    /// Creates a memory object of `pages` pages, paid for by the budget in
+    /// `slot`, and gives it a capability with the read and write rights.
+    fn allocate(&mut self, i: usize, slot: u64, pages: u64) -> Reply {
+        let budget = self
+            .capability(i, slot, rights::SPEND, is_budget::<H>)?
+            .object;
+        let pages = usize::try_from(pages)
+            .ok()
+            .filter(|p| (1..=PageList::<H>::MAX).contains(p))
+            .ok_or(status::INVALID)?;
+        let cost = Object::<H>::memory_cost(pages);
+        let object = self.create_charged(i, budget, cost, |budget| {
+            Object::memory(pages, Some(budget))
+        })?;
+        let capability = self.new_capability(object, rights::READ | rights::WRITE, None);
+        let slot = self
+            .process(i)
+            .capabilities
+            .insert(capability)
+            .map_err(status_of)?;
+        Ok(Some([status::OK, slot as u64, 0]))
+    }
+
+    /// A new endpoint or notification, paid for by the budget in `slot`: it
+    /// costs no pages of its own, only its share of a chunk.
+    fn create_object(&mut self, i: usize, slot: u64, kind: u64) -> Reply {
+        let budget = self
+            .capability(i, slot, rights::SPEND, is_budget::<H>)?
+            .object;
+        let (object, rights) = match kind {
+            0 => (Object::Endpoint, rights::SEND | rights::RECEIVE),
+            1 => (Object::notification(), rights::SIGNAL | rights::WAIT),
+            _ => return Err(status::INVALID),
+        };
+        let object = self.create_charged(i, budget, 0, |_| Some(object))?;
+        let capability = self.new_capability(object, rights, None);
+        let slot = self
+            .process(i)
+            .capabilities
+            .insert(capability)
+            .map_err(status_of)?;
+        Ok(Some([status::OK, slot as u64, 0]))
+    }
+
+    /// Drops the capability in `slot`. What was derived from it stays, as if
+    /// derived from its parent; the object goes if nothing else refers to it,
+    /// and what it was charged goes back to its budget.
+    fn delete(&mut self, i: usize, slot: u64) -> Reply {
+        self.process(i).capabilities.get(slot).map_err(status_of)?;
+        self.delete_capability(i, slot as usize);
+        Ok(Some([status::OK, 0, 0]))
+    }
+
+    /// Moves `pages` from the budget in `slot` to a new budget, given back
+    /// when the new one is destroyed.
+    fn split(&mut self, i: usize, slot: u64, pages: u64) -> Reply {
+        let capability = self.capability(i, slot, rights::SPEND, is_budget::<H>)?;
+        let pages = usize::try_from(pages).map_err(|_| status::INVALID)?;
+        let object = self.create_charged(i, capability.object, pages, |parent| {
+            Some(Object::Budget {
+                left: pages,
+                total: pages,
+                parent: Some(parent),
+            })
+        })?;
+        let capability = self.new_capability(object, capability.rights, None);
+        let slot = self
+            .process(i)
+            .capabilities
+            .insert(capability)
+            .map_err(status_of)?;
+        Ok(Some([status::OK, slot as u64, 0]))
+    }
+
+    /// Charges `budget` for `cost`, then creates the object `make` returns, in
+    /// a chunk the budget paid for. Everything is undone on failure.
+    fn create_charged(
+        &mut self,
+        i: usize,
+        budget: ObjectId,
+        cost: usize,
+        make: impl FnOnce(ObjectId) -> Option<Object<H>>,
+    ) -> Result<ObjectId, u64> {
+        if self.process(i).capabilities.is_full() {
+            return Err(status::FULL);
+        }
+        self.objects
+            .create_charged(budget, cost, make)
+            .map_err(|ChargeError::NoMemory| status::NO_MEMORY)
+    }
+
+    /// Deletes every capability derived, directly or not, from the one in
+    /// `slot`, wherever it is, and every mapping made through them.
+    fn revoke(&mut self, i: usize, slot: u64) -> Reply {
+        let root = self
+            .process(i)
+            .capabilities
+            .get(slot)
+            .map_err(status_of)?
+            .id;
+        let mut deleted = 0;
+        while let Some((p, s)) = self.find_descendant(root) {
+            self.delete_capability(p, s);
+            deleted += 1;
+        }
+        Ok(Some([status::OK, deleted, 0]))
+    }
+
+    fn capabilities(&self) -> impl Iterator<Item = (usize, usize, Capability)> + '_ {
+        self.processes.iter().enumerate().flat_map(|(p, process)| {
+            process
+                .iter()
+                .flat_map(move |process| process.capabilities.iter().map(move |(s, c)| (p, s, c)))
+        })
+    }
+
+    /// The first capability, in any process, that descends from the one with id
+    /// `root`.
+    fn find_descendant(&self, root: u64) -> Option<(usize, usize)> {
+        self.capabilities().find_map(|(p, s, capability)| {
+            cap::descends_from(
+                || self.capabilities().map(|(_, _, c)| c),
+                capability.parent,
+                root,
+            )
+            .then_some((p, s))
+        })
+    }
+
+    fn delete_capability(&mut self, p: usize, slot: usize) {
+        let Some(capability) = self.process(p).capabilities.remove(slot) else {
+            return;
+        };
+        for k in 0..MAX_MAPPINGS {
+            let process = self.process(p);
+            let Some(mapping) = process.mappings[k].filter(|m| m.capability == capability.id)
+            else {
+                continue;
+            };
+            for page in 0..mapping.pages {
+                process.space.unmap(mapping.address + page * PAGE);
+            }
+            process.mappings[k] = None;
+            // Before the pages can be freed, no core may still reach them.
+            self.shootdown(p);
+            self.release(mapping.object);
+        }
+        for process in self.processes.iter_mut().flatten() {
+            process
+                .capabilities
+                .reparent(capability.id, capability.parent);
+        }
+        self.release(capability.object);
+
+        // A process waiting on an object it no longer holds would wait forever.
+        let process = self.process(p);
+        if process.state.object() == Some(capability.object)
+            && !process.capabilities.holds(capability.object)
+        {
+            self.wake(p, [status::GONE, 0, 0]);
+        }
+    }
+
+    fn release(&mut self, object: ObjectId) {
+        if self.objects.release(object) {
+            for j in 0..MAX_PROCESSES {
+                if self.state(j).and_then(State::object) == Some(object) {
+                    self.wake(j, [status::GONE, 0, 0]);
+                }
+            }
+        }
+    }
+}

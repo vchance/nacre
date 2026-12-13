@@ -9,7 +9,6 @@ mod kmain;
 mod machine;
 mod mm;
 mod process;
-mod space;
 mod trap;
 
 #[panic_handler]

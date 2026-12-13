@@ -1,0 +1,1095 @@
+//! The system-call layer, driven directly: each call from a fake process,
+//! with the status it must give, and what it did to the others.
+
+use proptest::prelude::*;
+
+use super::harness::{OK, Outcome, PAGE_SIZE, Rig, failed};
+use crate::cap::{ObjectId, Rights, rights};
+use crate::object::Object;
+use crate::scheduler::{BUDGET_SLOT, MAX_PROCESSES, NONE, State, call, status};
+use crate::space::{USER_BASE, USER_END};
+
+const BUDGET: usize = 300;
+const BIG: usize = 4096;
+
+/// A rig with one process holding `capabilities`, and its budget.
+fn one(capabilities: &[(ObjectId, Rights)]) -> (Rig, usize, ObjectId) {
+    let mut rig = Rig::new(BIG);
+    let budget = rig.budget(BUDGET);
+    let p = rig.spawn(capabilities, budget);
+    (rig, p, budget)
+}
+
+/// Two processes: `a` can send on and `b` receive from the same endpoint.
+fn pair() -> (Rig, usize, usize, ObjectId) {
+    let mut rig = Rig::new(BIG);
+    let endpoint = rig.endpoint();
+    let (budget_a, budget_b) = (rig.budget(BUDGET), rig.budget(BUDGET));
+    let a = rig.spawn(&[(endpoint, rights::SEND)], budget_a);
+    let b = rig.spawn(&[(endpoint, rights::RECEIVE)], budget_b);
+    (rig, a, b, endpoint)
+}
+
+fn args(a: u64, b: u64) -> [u64; 4] {
+    [a, b, 0, 0]
+}
+
+#[test]
+fn a_spawned_process_has_its_capabilities_and_a_budget() {
+    let mut rig = Rig::new(BIG);
+    let (endpoint, budget) = (rig.endpoint(), rig.budget(BUDGET));
+    let p = rig.spawn(&[(endpoint, rights::SEND)], budget);
+    assert_eq!(rig.object_in(p, 0), Some(endpoint));
+    assert_eq!(rig.rights_in(p, 0), Some(rights::SEND));
+    assert_eq!(rig.object_in(p, BUDGET_SLOT as u64), Some(budget));
+    assert_eq!(rig.rights_in(p, BUDGET_SLOT as u64), Some(rights::SPEND));
+    assert_eq!(rig.object_in(p, 1), None);
+    // Its address space is paid for.
+    let charged = rig.scheduler.processes[p].as_ref().unwrap().charged;
+    assert_eq!(rig.left(budget), BUDGET - charged);
+    assert!(charged > STACK_AND_CODE);
+    rig.check();
+}
+
+/// The least a program's address space costs: four stack pages and a code page.
+const STACK_AND_CODE: usize = 5;
+
+#[test]
+fn spawn_refuses_what_it_cannot_start() {
+    let mut rig = Rig::new(BIG);
+    let (endpoint, budget) = (rig.endpoint(), rig.budget(BUDGET));
+    // A budget is needed, and not any other object.
+    assert_eq!(rig.try_spawn(&[], endpoint), Err("not a budget"));
+    // The last slot is the budget's.
+    let many = vec![(endpoint, rights::SEND); BUDGET_SLOT];
+    assert_eq!(rig.try_spawn(&many, budget), Err("too many capabilities"));
+    // A bad image costs nothing.
+    let used = rig.frames_used();
+    assert!(rig.try_spawn_image(b"not an elf", &[], budget).is_err());
+    assert_eq!(rig.frames_used(), used);
+    // Too small a budget.
+    let poor = rig.budget(3);
+    assert_eq!(
+        rig.try_spawn(&[], poor),
+        Err("out of memory, or segments share a page")
+    );
+    assert_eq!(rig.frames_used(), used);
+    assert_eq!(rig.left(poor), 3);
+    // Only so many processes.
+    for _ in 0..MAX_PROCESSES {
+        rig.spawn(&[], budget);
+    }
+    assert_eq!(rig.try_spawn(&[], budget), Err("too many processes"));
+    rig.check();
+}
+
+#[test]
+fn an_unknown_system_call_kills_the_caller() {
+    let (mut rig, p, budget) = one(&[]);
+    let used = rig.left(budget);
+    assert_eq!(rig.call(p, 99, [0; 4]), Outcome::Ended);
+    assert!(!rig.alive(p));
+    assert_eq!(rig.world.log(), ["fake killed: no system call 99"]);
+    assert!(rig.left(budget) > used);
+    // Its own tables were the ones in use.
+    assert_eq!(rig.world.deactivations(), 1);
+}
+
+#[test]
+fn a_fault_kills_the_caller_and_says_why() {
+    let (mut rig, p, budget) = one(&[]);
+    assert_eq!(rig.fault(p), Outcome::Ended);
+    assert_eq!(rig.world.log(), ["fake killed: \"boom\""]);
+    assert_eq!(rig.left(budget), BUDGET);
+}
+
+#[test]
+fn exit_ends_the_process_and_gives_back_all_it_used() {
+    let (mut rig, p, budget) = one(&[]);
+    let used = rig.frames_used();
+    assert!(used > 0);
+    assert_eq!(rig.call(p, call::EXIT, [0; 4]), Outcome::Ended);
+    assert_eq!(rig.left(budget), BUDGET);
+    assert_eq!(rig.world.log(), ["fake exited, on the fake machine"]);
+    // Only the budget's own chunk remains.
+    assert!(rig.frames_used() <= 2);
+    assert!(rig.world.free_count() < rig.before);
+    rig.check();
+    // The slot can be used again, and the shootdown state starts afresh.
+    let q = rig.spawn(&[], budget);
+    assert_eq!(q, p);
+    assert_eq!(rig.world.started(), [p, p]);
+}
+
+#[test]
+fn write_prints_what_the_program_holds() {
+    let (mut rig, p, _) = one(&[]);
+    let at = USER_BASE as u64;
+    assert_eq!(rig.call(p, call::WRITE, args(at, 5)), Outcome::Reply(OK));
+    assert_eq!(rig.world.output(), b"nacre");
+    // Nothing at all is fine too.
+    assert_eq!(rig.call(p, call::WRITE, args(at, 0)), Outcome::Reply(OK));
+    assert_eq!(rig.world.output(), b"nacre");
+    rig.check();
+}
+
+#[test]
+fn write_checks_its_arguments() {
+    let (mut rig, p, _) = one(&[]);
+    let at = USER_BASE as u64;
+    let bad = failed(status::BAD_ADDRESS);
+    // Not mapped, in the kernel's half, past the end of the address space.
+    assert_eq!(
+        rig.call(p, call::WRITE, args(at + 64 * PAGE_SIZE as u64, 1)),
+        bad
+    );
+    assert_eq!(rig.call(p, call::WRITE, args(0, 1)), bad);
+    assert_eq!(rig.call(p, call::WRITE, args(u64::MAX, 1)), bad);
+    assert_eq!(rig.call(p, call::WRITE, args(u64::MAX - 3, 8)), bad);
+    // Too long, or only partly mapped.
+    assert_eq!(rig.call(p, call::WRITE, args(at, 257)), bad);
+    assert_eq!(rig.call(p, call::WRITE, args(at, u64::MAX)), bad);
+    assert_eq!(
+        rig.call(p, call::WRITE, args(at + PAGE_SIZE as u64 - 4, 8)),
+        bad
+    );
+    assert_eq!(rig.world.output(), b"");
+    assert!(rig.alive(p));
+}
+
+#[test]
+fn the_longest_write_is_256_bytes() {
+    let mut rig = Rig::new(BIG);
+    let budget = rig.budget(BUDGET);
+    let bytes = vec![b'x'; 300];
+    let image = crate::tests::elf::image(
+        USER_BASE as u64,
+        183,
+        &[crate::tests::elf::load_segment(
+            crate::tests::elf::EXECUTE,
+            USER_BASE,
+            300,
+            300,
+        )],
+        &bytes,
+    );
+    let p = rig.try_spawn_image(&image, &[], budget).unwrap();
+    assert_eq!(
+        rig.call(p, call::WRITE, args(USER_BASE as u64, 256)),
+        Outcome::Reply(OK)
+    );
+    assert_eq!(rig.world.output().len(), 256);
+}
+
+/// Every call that takes a capability fails the same way for these.
+#[test]
+fn calls_with_a_bad_slot_or_wrong_kind_or_missing_right_say_which() {
+    let mut rig = Rig::new(BIG);
+    let budget = rig.budget(BUDGET);
+    let endpoint = rig.endpoint();
+    let notification = rig.notification();
+    let memory = rig.memory(1);
+    // Slot 0: an endpoint that can only send; 1: only receive; 2: a
+    // notification that can only signal; 3: only wait; 4: memory that can only
+    // be written; 5: a budget that cannot be spent.
+    let p = rig.spawn(
+        &[
+            (endpoint, rights::SEND),
+            (endpoint, rights::RECEIVE),
+            (notification, rights::SIGNAL),
+            (notification, rights::WAIT),
+            (memory, rights::WRITE),
+            (budget, rights::READ),
+        ],
+        budget,
+    );
+    let none = failed(status::NO_CAPABILITY);
+    let denied = failed(status::NOT_PERMITTED);
+    let at = USER_BASE as u64 + 64 * PAGE_SIZE as u64;
+    // (call, argument 0) -> status
+    let cases: &[(u64, u64, u64, u64)] = &[
+        // Nothing in the slot, out of range, or the budget's own slot.
+        (call::SEND, 20, 0, 0),
+        (call::RECEIVE, 20, 0, 0),
+        (call::SIGNAL, 20, 0, 0),
+        (call::WAIT, 20, 0, 0),
+        (call::MAP, 20, at, 0),
+        (call::ALLOCATE, 20, 1, 0),
+        (call::SPLIT, 20, 1, 0),
+        (call::CREATE, 20, 0, 0),
+        (call::SEND, 32, 0, 0),
+        (call::RECEIVE, u64::MAX, 0, 0),
+        (call::SIGNAL, 1 << 40, 0, 0),
+        (call::SEND, BUDGET_SLOT as u64, 0, 0),
+        (call::SIGNAL, BUDGET_SLOT as u64, 0, 0),
+        // The wrong kind of object.
+        (call::SEND, 2, 0, 0),
+        (call::RECEIVE, 4, 0, 0),
+        (call::SIGNAL, 0, 0, 0),
+        (call::WAIT, 1, 0, 0),
+        (call::MAP, 0, at, 0),
+        (call::ALLOCATE, 0, 1, 0),
+        (call::SPLIT, 4, 1, 0),
+        (call::CREATE, 2, 0, 0),
+    ];
+    for &(number, a, b, c) in cases {
+        assert_eq!(
+            rig.call(p, number, [a, b, c, 0]),
+            none,
+            "call {number} slot {a}"
+        );
+    }
+    let refused: &[(u64, u64, u64)] = &[
+        (call::SEND, 1, 0),
+        (call::RECEIVE, 0, 0),
+        (call::SIGNAL, 3, 0),
+        (call::WAIT, 2, 0),
+        (call::MAP, 4, at),
+        (call::ALLOCATE, 5, 1),
+        (call::SPLIT, 5, 1),
+        (call::CREATE, 5, 0),
+    ];
+    for &(number, a, b) in refused {
+        assert_eq!(
+            rig.call(p, number, args(a, b)),
+            denied,
+            "call {number} slot {a}"
+        );
+    }
+    // Deleting and revoking an empty slot.
+    assert_eq!(rig.call(p, call::DELETE, args(20, 0)), none);
+    assert_eq!(rig.call(p, call::REVOKE, args(20, 0)), none);
+    assert_eq!(rig.call(p, call::DELETE, args(u64::MAX, 0)), none);
+    assert_eq!(rig.call(p, call::REVOKE, args(32, 0)), none);
+    assert!(rig.alive(p));
+    assert_eq!(rig.state(p), State::Ready);
+    rig.check();
+}
+
+#[test]
+fn send_and_receive_meet_in_either_order() {
+    // The receiver waits first.
+    let (mut rig, a, b, _) = pair();
+    assert_eq!(rig.call(b, call::RECEIVE, args(0, 0)), Outcome::Blocked);
+    assert_eq!(
+        rig.call(a, call::SEND, [0, 42, NONE, 0]),
+        Outcome::Reply(OK)
+    );
+    assert_eq!(rig.woken(b), Some([status::OK, 42, NONE]));
+    assert_eq!(rig.state(b), State::Ready);
+
+    // The sender waits first.
+    assert_eq!(rig.call(a, call::SEND, [0, 43, NONE, 0]), Outcome::Blocked);
+    assert!(!rig.is_woken(a));
+    assert_eq!(
+        rig.call(b, call::RECEIVE, args(0, 0)),
+        Outcome::Reply([status::OK, 43, NONE])
+    );
+    assert_eq!(rig.woken(a), Some(OK));
+    rig.check();
+}
+
+#[test]
+fn senders_are_served_longest_waiting_first() {
+    let mut rig = Rig::new(BIG);
+    let endpoint = rig.endpoint();
+    let budget = rig.budget(BUDGET * 2);
+    let senders: Vec<usize> = (0..3)
+        .map(|_| rig.spawn(&[(endpoint, rights::SEND)], budget))
+        .collect();
+    let receiver = rig.spawn(&[(endpoint, rights::RECEIVE)], budget);
+    // They wait in the order 2, 0, 1.
+    for (&s, message) in [2, 0, 1].iter().map(|&i| (&senders[i], 10 + i as u64)) {
+        assert_eq!(
+            rig.call(s, call::SEND, [0, message, NONE, 0]),
+            Outcome::Blocked
+        );
+    }
+    for expected in [12, 10, 11] {
+        let got = rig.call(receiver, call::RECEIVE, args(0, 0));
+        assert_eq!(got, Outcome::Reply([status::OK, expected, NONE]));
+    }
+}
+
+#[test]
+fn a_capability_travels_with_fewer_rights_and_is_the_senders_to_revoke() {
+    let mut rig = Rig::new(BIG);
+    let channel = rig.endpoint();
+    let notification = rig.notification();
+    let budget = rig.budget(BUDGET * 2);
+    let a = rig.spawn(
+        &[(channel, rights::SEND), (notification, rights::ALL)],
+        budget,
+    );
+    let b = rig.spawn(&[(channel, rights::RECEIVE)], budget);
+    // Keeps only signal, and a right it never had.
+    let keep = rights::SIGNAL | 128;
+    assert_eq!(rig.call(b, call::RECEIVE, args(0, 0)), Outcome::Blocked);
+    assert_eq!(rig.call(a, call::SEND, [0, 5, 1, keep]), Outcome::Reply(OK));
+    assert_eq!(rig.woken(b), Some([status::OK, 5, 1]));
+    assert_eq!(rig.object_in(b, 1), Some(notification));
+    assert_eq!(rig.rights_in(b, 1), Some(rights::SIGNAL));
+    // The giver keeps its own, and b cannot wait with what it was given.
+    assert_eq!(rig.rights_in(a, 1), Some(rights::ALL));
+    assert_eq!(
+        rig.call(b, call::WAIT, args(1, 0)),
+        failed(status::NOT_PERMITTED)
+    );
+    assert_eq!(rig.call(b, call::SIGNAL, args(1, 0)), Outcome::Reply(OK));
+    // a can wait and gets the bit.
+    assert_eq!(
+        rig.call(a, call::WAIT, args(1, 0)),
+        Outcome::Reply([status::OK, 1, 0])
+    );
+    // Revoking takes it back from b; a counts one.
+    assert_eq!(
+        rig.call(a, call::REVOKE, args(1, 0)),
+        Outcome::Reply([status::OK, 1, 0])
+    );
+    assert_eq!(rig.object_in(b, 1), None);
+    assert_eq!(
+        rig.call(b, call::SIGNAL, args(1, 0)),
+        failed(status::NO_CAPABILITY)
+    );
+    assert!(rig.exists(notification));
+    rig.check();
+}
+
+#[test]
+fn sending_a_capability_that_is_not_there_fails_and_does_not_wait() {
+    let (mut rig, a, b, _) = pair();
+    assert_eq!(rig.call(b, call::RECEIVE, args(0, 0)), Outcome::Blocked);
+    let bad = failed(status::NO_CAPABILITY);
+    assert_eq!(rig.call(a, call::SEND, [0, 1, 9, 0]), bad);
+    assert_eq!(rig.call(a, call::SEND, [0, 1, 32, 0]), bad);
+    assert_eq!(rig.state(a), State::Ready);
+    // The receiver is still waiting for a real one.
+    assert_eq!(rig.state(b), State::Receiving(rig.object_in(b, 0).unwrap()));
+    assert!(!rig.is_woken(b));
+}
+
+#[test]
+fn a_full_table_refuses_a_capability_and_leaves_the_receiver_waiting() {
+    let mut rig = Rig::new(BIG);
+    let channel = rig.endpoint();
+    let notification = rig.notification();
+    let budget = rig.budget(BUDGET * 2);
+    let a = rig.spawn(
+        &[(channel, rights::SEND), (notification, rights::ALL)],
+        budget,
+    );
+    // Slots 0 to 29 are full, the program fills 30, and 31 has the budget.
+    let mut held = vec![(channel, rights::RECEIVE)];
+    held.resize(BUDGET_SLOT - 1, (notification, rights::ALL));
+    let b = rig.spawn(&held, budget);
+    rig.ok(b, call::CREATE, args(BUDGET_SLOT as u64, 0));
+    assert_eq!(rig.call(b, call::RECEIVE, args(0, 0)), Outcome::Blocked);
+    // Sending with a capability fails for the sender, and b still waits.
+    assert_eq!(
+        rig.call(a, call::SEND, [0, 1, 1, rights::ALL]),
+        failed(status::FULL)
+    );
+    assert!(!rig.is_woken(b));
+    assert!(matches!(rig.state(b), State::Receiving(_)));
+    // Without one it goes through.
+    assert_eq!(rig.call(a, call::SEND, [0, 1, NONE, 0]), Outcome::Reply(OK));
+    assert_eq!(rig.woken(b), Some([status::OK, 1, NONE]));
+}
+
+#[test]
+fn a_blocked_sender_whose_capability_cannot_be_taken_is_told_and_the_next_is_served() {
+    let mut rig = Rig::new(BIG);
+    let channel = rig.endpoint();
+    let notification = rig.notification();
+    let budget = rig.budget(BUDGET * 2);
+    let caps = [(channel, rights::SEND), (notification, rights::ALL)];
+    let (a, c) = (rig.spawn(&caps, budget), rig.spawn(&caps, budget));
+    let mut held = vec![(channel, rights::RECEIVE)];
+    held.resize(BUDGET_SLOT - 1, (notification, rights::ALL));
+    let b = rig.spawn(&held, budget);
+    rig.ok(b, call::CREATE, args(BUDGET_SLOT as u64, 0));
+    assert_eq!(
+        rig.call(a, call::SEND, [0, 1, 1, rights::ALL]),
+        Outcome::Blocked
+    );
+    assert_eq!(rig.call(c, call::SEND, [0, 2, NONE, 0]), Outcome::Blocked);
+    // b's table is full, so a's message cannot be taken, and c's is.
+    let got = rig.call(b, call::RECEIVE, args(0, 0));
+    assert_eq!(got, Outcome::Reply([status::OK, 2, NONE]));
+    assert_eq!(rig.woken(a), Some([status::FULL, 0, 0]));
+    assert_eq!(rig.woken(c), Some(OK));
+    rig.check();
+}
+
+#[test]
+fn a_blocked_sender_whose_slot_was_revoked_gets_no_capability() {
+    let mut rig = Rig::new(BIG);
+    let channel = rig.endpoint();
+    let boot = rig.endpoint();
+    let notification = rig.notification();
+    let budget = rig.budget(BUDGET * 2);
+    // b hands a a derived capability, then takes it back while a waits to send it.
+    let b = rig.spawn(&[(boot, rights::SEND), (notification, rights::ALL)], budget);
+    let a = rig.spawn(&[(boot, rights::RECEIVE), (channel, rights::SEND)], budget);
+    let c = rig.spawn(&[(channel, rights::RECEIVE)], budget);
+    assert_eq!(rig.call(a, call::RECEIVE, args(0, 0)), Outcome::Blocked);
+    assert_eq!(
+        rig.call(b, call::SEND, [0, 0, 1, rights::ALL]),
+        Outcome::Reply(OK)
+    );
+    assert_eq!(rig.woken(a), Some([status::OK, 0, 2]));
+    assert_eq!(
+        rig.call(a, call::SEND, [1, 0, 2, rights::ALL]),
+        Outcome::Blocked
+    );
+    assert_eq!(
+        rig.call(b, call::REVOKE, args(1, 0)),
+        Outcome::Reply([status::OK, 1, 0])
+    );
+    assert_eq!(rig.call(c, call::RECEIVE, args(0, 0)), Outcome::Blocked);
+    // a was waiting to send what is gone: it is told, and c keeps waiting.
+    assert_eq!(rig.woken(a), Some([status::NO_CAPABILITY, 0, 0]));
+    assert!(matches!(rig.state(c), State::Receiving(_)));
+    rig.check();
+}
+
+/// A process blocked on an object it holds only through a capability that is
+/// then revoked is told the object is gone, whatever it waits for.
+#[test]
+fn revoking_what_a_blocked_process_waits_on_wakes_it_with_gone() {
+    for waiting in ["receive", "send", "wait"] {
+        let mut rig = Rig::new(BIG);
+        let boot = rig.endpoint();
+        let budget = rig.budget(BUDGET * 2);
+        let owner = rig.spawn(&[(boot, rights::SEND)], budget);
+        let user = rig.spawn(&[(boot, rights::RECEIVE)], budget);
+        let kind = u64::from(waiting == "wait");
+        // owner makes the object and hands the user a derived capability.
+        let made = rig.ok(owner, call::CREATE, args(BUDGET_SLOT as u64, kind));
+        let slot = made[1];
+        assert_eq!(rig.call(user, call::RECEIVE, args(0, 0)), Outcome::Blocked);
+        assert_eq!(
+            rig.call(owner, call::SEND, [0, 0, slot, rights::ALL]),
+            Outcome::Reply(OK)
+        );
+        assert_eq!(rig.woken(user), Some([status::OK, 0, 1]));
+        let outcome = match waiting {
+            "receive" => rig.call(user, call::RECEIVE, args(1, 0)),
+            "send" => rig.call(user, call::SEND, [1, 9, NONE, 0]),
+            _ => rig.call(user, call::WAIT, args(1, 0)),
+        };
+        assert_eq!(outcome, Outcome::Blocked, "{waiting}");
+        assert_eq!(
+            rig.call(owner, call::REVOKE, args(slot, 0)),
+            Outcome::Reply([status::OK, 1, 0])
+        );
+        assert_eq!(rig.woken(user), Some([status::GONE, 0, 0]), "{waiting}");
+        assert_eq!(rig.state(user), State::Ready);
+        rig.check();
+    }
+}
+
+#[test]
+fn deleting_the_capability_a_process_waits_on_from_another_wakes_it_only_if_it_holds_no_other() {
+    let mut rig = Rig::new(BIG);
+    let budget = rig.budget(BUDGET * 2);
+    let boot = rig.endpoint();
+    let a = rig.spawn(&[(boot, rights::SEND)], budget);
+    let b = rig.spawn(&[(boot, rights::RECEIVE)], budget);
+    let made = rig.ok(a, call::CREATE, args(BUDGET_SLOT as u64, 1));
+    let slot = made[1];
+    // b gets two capabilities for the notification, one derived from the other.
+    for _ in 0..2 {
+        assert_eq!(rig.call(b, call::RECEIVE, args(0, 0)), Outcome::Blocked);
+        assert_eq!(
+            rig.call(a, call::SEND, [0, 0, slot, rights::ALL]),
+            Outcome::Reply(OK)
+        );
+        rig.woken(b).unwrap();
+    }
+    assert_eq!(rig.call(b, call::WAIT, args(1, 0)), Outcome::Blocked);
+    // Revoking a's capability takes both, so b is told.
+    assert_eq!(
+        rig.call(a, call::REVOKE, args(slot, 0)),
+        Outcome::Reply([status::OK, 2, 0])
+    );
+    assert_eq!(rig.woken(b), Some([status::GONE, 0, 0]));
+}
+
+#[test]
+fn signals_collect_while_nobody_waits_and_wake_a_waiter() {
+    let mut rig = Rig::new(BIG);
+    let budget = rig.budget(BUDGET);
+    let n = rig.notification();
+    let p = rig.spawn(&[(n, rights::ALL)], budget);
+    let q = rig.spawn(&[(n, rights::SIGNAL | rights::WAIT)], budget);
+    assert_eq!(rig.call(p, call::SIGNAL, args(0, 0)), Outcome::Reply(OK));
+    assert_eq!(rig.call(p, call::SIGNAL, args(0, 0)), Outcome::Reply(OK));
+    // Collected, once; then it is empty and the caller waits.
+    assert_eq!(
+        rig.call(q, call::WAIT, args(0, 0)),
+        Outcome::Reply([status::OK, 1, 0])
+    );
+    assert_eq!(rig.call(q, call::WAIT, args(0, 0)), Outcome::Blocked);
+    assert_eq!(rig.call(p, call::SIGNAL, args(0, 0)), Outcome::Reply(OK));
+    assert_eq!(rig.woken(q), Some([status::OK, 1, 0]));
+    // The bit went to the waiter, not to the notification.
+    assert_eq!(rig.call(p, call::WAIT, args(0, 0)), Outcome::Blocked);
+}
+
+/// A rig for the memory tests: `a` holds a memory object of two pages and an
+/// endpoint to give it to `b`.
+fn sharing() -> (Rig, usize, usize, ObjectId) {
+    let mut rig = Rig::new(BIG);
+    let (channel, memory) = (rig.endpoint(), rig.memory(2));
+    let (budget_a, budget_b) = (rig.budget(BUDGET), rig.budget(BUDGET));
+    let a = rig.spawn(&[(channel, rights::SEND), (memory, rights::ALL)], budget_a);
+    let b = rig.spawn(&[(channel, rights::RECEIVE)], budget_b);
+    (rig, a, b, memory)
+}
+
+/// Gives `b` a capability to a's slot 1, keeping `keep`; returns b's slot.
+fn give(rig: &mut Rig, a: usize, b: usize, keep: Rights) -> u64 {
+    assert_eq!(rig.call(b, call::RECEIVE, args(0, 0)), Outcome::Blocked);
+    assert_eq!(rig.call(a, call::SEND, [0, 0, 1, keep]), Outcome::Reply(OK));
+    rig.woken(b).expect("received")[2]
+}
+
+const AT: u64 = USER_BASE as u64 + 64 * PAGE_SIZE as u64;
+
+#[test]
+fn mapping_shares_memory_and_revoking_unmaps_it_from_the_other_process() {
+    let (mut rig, a, b, memory) = sharing();
+    let slot = give(&mut rig, a, b, rights::READ | rights::WRITE);
+    assert_eq!(rig.call(a, call::MAP, args(1, AT)), Outcome::Reply(OK));
+    assert_eq!(rig.call(b, call::MAP, args(slot, AT)), Outcome::Reply(OK));
+    for p in [a, b] {
+        assert!(rig.can_read(p, AT as usize));
+        assert!(rig.can_read(p, AT as usize + 2 * PAGE_SIZE - 1));
+        assert!(!rig.can_read(p, AT as usize + 2 * PAGE_SIZE));
+    }
+    rig.check();
+
+    assert!(rig.world.unmapped().is_empty());
+    assert_eq!(
+        rig.call(a, call::REVOKE, args(1, 0)),
+        Outcome::Reply([status::OK, 1, 0])
+    );
+    // Gone from b, and b's cores were asked to stop reaching it, from a's.
+    assert!(!rig.can_read(b, AT as usize));
+    assert!(rig.can_read(a, AT as usize));
+    assert_eq!(rig.world.unmapped(), [(b, Some(a))]);
+    assert_eq!(
+        rig.call(b, call::MAP, args(slot, AT)),
+        failed(status::NO_CAPABILITY)
+    );
+    rig.check();
+
+    // Deleting a's own capability unmaps its pages, and the object goes.
+    assert_eq!(rig.call(a, call::DELETE, args(1, 0)), Outcome::Reply(OK));
+    assert!(!rig.can_read(a, AT as usize));
+    assert_eq!(rig.world.unmapped(), [(b, Some(a)), (a, Some(a))]);
+    // The kernel still holds the object.
+    assert!(rig.exists(memory));
+    rig.check();
+}
+
+#[test]
+fn a_mapping_is_read_only_without_the_write_right() {
+    let (mut rig, a, b, _) = sharing();
+    let slot = give(&mut rig, a, b, rights::READ);
+    assert_eq!(rig.call(b, call::MAP, args(slot, AT)), Outcome::Reply(OK));
+    let entry = {
+        let process = rig.scheduler.processes[b].as_ref().unwrap();
+        process.space.read(AT as usize, &mut [0u8; 1])
+    };
+    assert!(entry);
+    // Without read there is nothing to map.
+    let none = give(&mut rig, a, b, rights::WRITE);
+    assert_eq!(
+        rig.call(b, call::MAP, args(none, AT + 8 * PAGE_SIZE as u64)),
+        failed(status::NOT_PERMITTED)
+    );
+}
+
+#[test]
+fn map_checks_the_address() {
+    let (mut rig, a, _, _) = sharing();
+    let bad = failed(status::BAD_ADDRESS);
+    let (base, end) = (USER_BASE as u64, USER_END as u64);
+    let page = PAGE_SIZE as u64;
+    for address in [
+        AT + 1,
+        AT + page - 1,
+        0,
+        base - page,
+        end,
+        end - page,
+        u64::MAX,
+        u64::MAX - page + 1,
+    ] {
+        assert_eq!(
+            rig.call(a, call::MAP, args(1, address)),
+            bad,
+            "{address:#x}"
+        );
+    }
+    // The last two pages fit.
+    assert_eq!(
+        rig.call(a, call::MAP, args(1, end - 2 * page)),
+        Outcome::Reply(OK)
+    );
+    // Over what is there already: the program's code, or its other mapping.
+    assert_eq!(rig.call(a, call::MAP, args(1, base)), bad);
+    assert_eq!(rig.call(a, call::MAP, args(1, end - 3 * page)), bad);
+    rig.check();
+}
+
+#[test]
+fn only_so_many_mappings_and_a_failed_map_leaves_nothing() {
+    let mut rig = Rig::new(BIG);
+    let budget = rig.budget(BUDGET * 4);
+    let memory: Vec<_> = (0..17).map(|_| rig.memory(1)).collect();
+    let caps: Vec<_> = memory.iter().take(17).map(|&m| (m, rights::READ)).collect();
+    let p = rig.spawn(&caps, budget);
+    for k in 0..16 {
+        let address = AT + k * PAGE_SIZE as u64;
+        assert_eq!(
+            rig.call(p, call::MAP, args(k, address)),
+            Outcome::Reply(OK),
+            "{k}"
+        );
+    }
+    let before = rig.scheduler.processes[p].as_ref().unwrap().charged;
+    assert_eq!(
+        rig.call(p, call::MAP, args(16, AT + 16 * PAGE_SIZE as u64)),
+        failed(status::FULL)
+    );
+    assert_eq!(rig.scheduler.processes[p].as_ref().unwrap().charged, before);
+    // Deleting one frees the place.
+    assert_eq!(rig.call(p, call::DELETE, args(3, 0)), Outcome::Reply(OK));
+    assert_eq!(
+        rig.call(p, call::MAP, args(16, AT + 16 * PAGE_SIZE as u64)),
+        Outcome::Reply(OK)
+    );
+    rig.check();
+}
+
+/// A process whose budget has nothing left over.
+fn poor(extra: usize) -> (Rig, usize, ObjectId) {
+    let mut rig = Rig::new(BIG);
+    let big = rig.budget(BUDGET);
+    let needed = {
+        let p = rig.spawn(&[], big);
+        let charged = rig.scheduler.processes[p].as_ref().unwrap().charged;
+        rig.call(p, call::EXIT, [0; 4]);
+        charged
+    };
+    let memory = rig.memory(2);
+    let budget = rig.budget(needed + extra);
+    let p = rig.spawn(&[(memory, rights::READ)], budget);
+    assert_eq!(rig.left(budget), extra);
+    (rig, p, budget)
+}
+
+#[test]
+fn mapping_page_tables_are_paid_for_from_the_budget() {
+    // Far from anything mapped, so tables are needed: out of memory.
+    let (mut rig, p, budget) = poor(0);
+    let far = USER_BASE as u64 + (300 << 21);
+    assert_eq!(
+        rig.call(p, call::MAP, args(0, far)),
+        failed(status::NO_MEMORY)
+    );
+    assert_eq!(rig.left(budget), 0);
+    rig.check();
+    // With room for the tables, it works, and costs what they did.
+    drop(rig);
+    let (mut rig, p, budget) = poor(10);
+    assert_eq!(rig.call(p, call::MAP, args(0, far)), Outcome::Reply(OK));
+    assert!(rig.left(budget) < 10);
+    rig.check();
+}
+
+#[test]
+fn a_map_that_overlaps_is_a_bad_address_even_with_no_budget_left() {
+    let (mut rig, p, _) = poor(0);
+    assert_eq!(
+        rig.call(p, call::MAP, args(0, USER_BASE as u64)),
+        failed(status::BAD_ADDRESS)
+    );
+    rig.check();
+}
+
+#[test]
+fn allocate_pays_for_the_object_and_delete_pays_it_back() {
+    let (mut rig, p, budget) = one(&[]);
+    let slot = BUDGET_SLOT as u64;
+    let start = rig.left(budget);
+    let made = rig.ok(p, call::ALLOCATE, args(slot, 3));
+    let object = rig.object_in(p, made[1]).unwrap();
+    assert_eq!(made[1], 0);
+    assert_eq!(rig.rights_in(p, 0), Some(rights::READ | rights::WRITE));
+    // Its pages and their list, and a chunk to hold it.
+    assert_eq!(
+        start - rig.left(budget),
+        Object::<crate::fake::Fake>::memory_cost(3) + 1
+    );
+    rig.check();
+    // It can be mapped, and written through.
+    assert_eq!(rig.call(p, call::MAP, args(0, AT)), Outcome::Reply(OK));
+    assert!(rig.can_read(p, AT as usize));
+    // Deleting the capability unmaps it, and the object goes with it.
+    assert_eq!(rig.call(p, call::DELETE, args(0, 0)), Outcome::Reply(OK));
+    assert!(!rig.exists(object));
+    assert!(!rig.can_read(p, AT as usize));
+    let tables = rig.scheduler.processes[p].as_ref().unwrap().charged;
+    assert_eq!(rig.left(budget), BUDGET - tables);
+    rig.check();
+}
+
+#[test]
+fn allocate_checks_its_arguments_and_the_budget() {
+    let (mut rig, p, budget) = one(&[]);
+    let slot = BUDGET_SLOT as u64;
+    let invalid = failed(status::INVALID);
+    assert_eq!(rig.call(p, call::ALLOCATE, args(slot, 0)), invalid);
+    assert_eq!(rig.call(p, call::ALLOCATE, args(slot, 513)), invalid);
+    assert_eq!(rig.call(p, call::ALLOCATE, args(slot, u64::MAX)), invalid);
+    let before = rig.left(budget);
+    let frames = rig.frames_used();
+    // Within the limit of one object but more than the budget has.
+    assert_eq!(
+        rig.call(p, call::ALLOCATE, args(slot, 512)),
+        failed(status::NO_MEMORY)
+    );
+    assert_eq!(rig.left(budget), before);
+    assert_eq!(rig.frames_used(), frames);
+    // The table fills up.
+    for _ in 0..BUDGET_SLOT {
+        rig.ok(p, call::ALLOCATE, args(slot, 1));
+    }
+    assert_eq!(
+        rig.call(p, call::ALLOCATE, args(slot, 1)),
+        failed(status::FULL)
+    );
+    rig.check();
+}
+
+#[test]
+fn split_moves_pages_to_a_new_budget_and_deleting_it_returns_them() {
+    let (mut rig, p, budget) = one(&[]);
+    let slot = BUDGET_SLOT as u64;
+    let start = rig.left(budget);
+    let made = rig.ok(p, call::SPLIT, args(slot, 50));
+    let child = rig.object_in(p, made[1]).unwrap();
+    assert_eq!(rig.left(child), 50);
+    assert!(start - rig.left(budget) >= 50);
+    assert_eq!(rig.rights_in(p, made[1]), Some(rights::SPEND));
+    rig.check();
+    // Spend from the child: the parent is not touched.
+    let parent_left = rig.left(budget);
+    let mem = rig.ok(p, call::ALLOCATE, args(made[1], 4));
+    assert_eq!(rig.left(budget), parent_left);
+    assert!(rig.left(child) < 50);
+    rig.check();
+    // Too much for the child, and more than the parent has.
+    assert_eq!(
+        rig.call(p, call::ALLOCATE, args(made[1], 100)),
+        failed(status::NO_MEMORY)
+    );
+    assert_eq!(
+        rig.call(p, call::SPLIT, args(slot, u64::MAX)),
+        failed(status::NO_MEMORY)
+    );
+    assert_eq!(
+        rig.call(p, call::SPLIT, args(slot, BUDGET as u64 + 1)),
+        failed(status::NO_MEMORY)
+    );
+    // Deleting the child's capability leaves it while its object is charged.
+    assert_eq!(
+        rig.call(p, call::DELETE, args(made[1], 0)),
+        Outcome::Reply(OK)
+    );
+    assert!(rig.exists(child));
+    assert_eq!(
+        rig.call(p, call::DELETE, args(mem[1], 0)),
+        Outcome::Reply(OK)
+    );
+    assert!(!rig.exists(child));
+    assert_eq!(rig.left(budget), start);
+    rig.check();
+}
+
+#[test]
+fn create_makes_endpoints_and_notifications_at_the_price_of_a_chunk() {
+    let (mut rig, p, budget) = one(&[]);
+    let slot = BUDGET_SLOT as u64;
+    let start = rig.left(budget);
+    let e = rig.ok(p, call::CREATE, args(slot, 0));
+    assert_eq!(rig.rights_in(p, e[1]), Some(rights::SEND | rights::RECEIVE));
+    assert_eq!(start - rig.left(budget), 1);
+    let n = rig.ok(p, call::CREATE, args(slot, 1));
+    assert_eq!(rig.rights_in(p, n[1]), Some(rights::SIGNAL | rights::WAIT));
+    // Same chunk, no more cost.
+    assert_eq!(start - rig.left(budget), 1);
+    assert_eq!(
+        rig.call(p, call::CREATE, args(slot, 2)),
+        failed(status::INVALID)
+    );
+    assert_eq!(
+        rig.call(p, call::CREATE, args(slot, u64::MAX)),
+        failed(status::INVALID)
+    );
+    // They work, with no one else.
+    assert_eq!(rig.call(p, call::SIGNAL, args(n[1], 0)), Outcome::Reply(OK));
+    assert_eq!(
+        rig.call(p, call::WAIT, args(n[1], 0)),
+        Outcome::Reply([status::OK, 1, 0])
+    );
+    assert_eq!(rig.call(p, call::DELETE, args(e[1], 0)), Outcome::Reply(OK));
+    assert_eq!(rig.call(p, call::DELETE, args(n[1], 0)), Outcome::Reply(OK));
+    assert_eq!(rig.left(budget), start);
+    rig.check();
+}
+
+#[test]
+fn create_with_a_full_table_or_an_empty_budget_fails_cleanly() {
+    let (mut rig, p, budget) = one(&[]);
+    let slot = BUDGET_SLOT as u64;
+    for _ in 0..BUDGET_SLOT {
+        rig.ok(p, call::CREATE, args(slot, 0));
+    }
+    let left = rig.left(budget);
+    assert_eq!(
+        rig.call(p, call::CREATE, args(slot, 0)),
+        failed(status::FULL)
+    );
+    assert_eq!(rig.left(budget), left);
+    // Nothing left to pay a chunk with.
+    drop(rig);
+    let (mut rig, p, _) = poor(0);
+    assert_eq!(
+        rig.call(p, call::CREATE, args(slot, 0)),
+        failed(status::NO_MEMORY)
+    );
+    rig.check();
+}
+
+#[test]
+fn delete_drops_a_capability_and_its_children_stay() {
+    let (mut rig, a, b, _) = pair();
+    // b gets a derived capability to the endpoint, and a deletes its own.
+    assert_eq!(rig.call(b, call::RECEIVE, args(0, 0)), Outcome::Blocked);
+    assert_eq!(
+        rig.call(a, call::SEND, [0, 0, 0, rights::SEND]),
+        Outcome::Reply(OK)
+    );
+    assert_eq!(rig.woken(b), Some([status::OK, 0, 1]));
+    assert_eq!(rig.call(a, call::DELETE, args(0, 0)), Outcome::Reply(OK));
+    assert_eq!(rig.object_in(a, 0), None);
+    assert!(rig.object_in(b, 1).is_some());
+    // Deleting twice is an error.
+    assert_eq!(
+        rig.call(a, call::DELETE, args(0, 0)),
+        failed(status::NO_CAPABILITY)
+    );
+    // The child lives on as a root: it cannot be revoked by anyone.
+    assert_eq!(rig.call(b, call::SEND, [1, 1, NONE, 0]), Outcome::Blocked);
+}
+
+#[test]
+fn ending_a_process_wakes_those_waiting_on_what_only_it_could_give() {
+    let mut rig = Rig::new(BIG);
+    let boot = rig.endpoint();
+    let budget = rig.budget(BUDGET * 2);
+    let owner = rig.spawn(&[(boot, rights::SEND)], budget);
+    let user = rig.spawn(&[(boot, rights::RECEIVE)], budget);
+    let made = rig.ok(owner, call::CREATE, args(BUDGET_SLOT as u64, 0));
+    assert_eq!(rig.call(user, call::RECEIVE, args(0, 0)), Outcome::Blocked);
+    assert_eq!(
+        rig.call(owner, call::SEND, [0, 0, made[1], rights::RECEIVE]),
+        Outcome::Reply(OK)
+    );
+    rig.woken(user).unwrap();
+    assert_eq!(rig.call(user, call::RECEIVE, args(1, 0)), Outcome::Blocked);
+    // The owner exits: its capability goes, and the user's with it? No: the
+    // user's was derived from it and is reparented, so it stays and waits.
+    assert_eq!(rig.call(owner, call::EXIT, [0; 4]), Outcome::Ended);
+    assert!(!rig.is_woken(user));
+    assert!(matches!(rig.state(user), State::Receiving(_)));
+}
+
+#[test]
+fn ending_every_process_wakes_nobody_and_returns_every_frame() {
+    let mut rig = Rig::new(BIG);
+    let budget = rig.budget(BUDGET * 3);
+    let channel = rig.endpoint();
+    let memory = rig.memory(2);
+    let a = rig.spawn(&[(channel, rights::SEND), (memory, rights::ALL)], budget);
+    let b = rig.spawn(&[(channel, rights::RECEIVE)], budget);
+    let c = rig.spawn(&[(channel, rights::RECEIVE)], budget);
+    let slot = give(&mut rig, a, b, rights::READ);
+    rig.ok(b, call::MAP, args(slot, AT));
+    rig.ok(a, call::MAP, args(1, AT));
+    rig.ok(a, call::ALLOCATE, args(BUDGET_SLOT as u64, 7));
+    assert_eq!(rig.call(c, call::RECEIVE, args(0, 0)), Outcome::Blocked);
+    assert_eq!(rig.call(b, call::RECEIVE, args(0, 0)), Outcome::Blocked);
+    rig.scheduler.end_all(format_args!(
+        "stopped: waiting for something that cannot come"
+    ));
+    assert!(rig.world.take_runs().is_empty());
+    assert!((0..MAX_PROCESSES).all(|p| !rig.alive(p)));
+    assert_eq!(rig.left(budget), BUDGET * 3);
+    rig.check();
+    rig.scheduler.clear();
+    assert_eq!(rig.world.free_count(), rig.before);
+}
+
+#[test]
+fn a_process_that_ends_gives_back_what_it_made_and_frees_the_objects() {
+    let (mut rig, p, budget) = one(&[]);
+    let slot = BUDGET_SLOT as u64;
+    let baseline = rig.frames_used();
+    let made = [
+        rig.ok(p, call::ALLOCATE, args(slot, 4)),
+        rig.ok(p, call::CREATE, args(slot, 0)),
+        rig.ok(p, call::CREATE, args(slot, 1)),
+        rig.ok(p, call::SPLIT, args(slot, 40)),
+    ];
+    let objects: Vec<_> = made
+        .iter()
+        .map(|m| rig.object_in(p, m[1]).unwrap())
+        .collect();
+    rig.ok(p, call::MAP, args(made[0][1], AT));
+    rig.ok(p, call::ALLOCATE, args(made[3][1], 3));
+    rig.check();
+    assert_eq!(rig.call(p, call::EXIT, [0; 4]), Outcome::Ended);
+    for object in objects {
+        assert!(!rig.exists(object));
+    }
+    assert_eq!(rig.left(budget), BUDGET);
+    assert!(rig.frames_used() <= baseline);
+    rig.check();
+    rig.scheduler.clear();
+    assert_eq!(rig.world.free_count(), rig.before);
+}
+
+#[test]
+fn spawn_and_end_leave_no_frames_behind() {
+    let mut rig = Rig::new(BIG);
+    let budget = rig.budget(BUDGET);
+    let base = rig.frames_used();
+    for _ in 0..3 {
+        let p = rig.spawn(&[], budget);
+        rig.ok(p, call::ALLOCATE, args(BUDGET_SLOT as u64, 5));
+        assert_eq!(rig.call(p, call::EXIT, [0; 4]), Outcome::Ended);
+        // Only the chunk the budget's own object lives in.
+        assert_eq!(rig.frames_used(), base);
+        assert_eq!(rig.left(budget), BUDGET);
+    }
+}
+
+proptest! {
+
+    /// Whatever the processes ask, in whatever order: nothing panics, the
+    /// books balance after every call, and once they have all ended every
+    /// frame is back and every budget is whole.
+    #[test]
+    fn random_calls_keep_the_books_and_leak_nothing(
+        seed in any::<u64>(),
+        steps in proptest::collection::vec(any::<(u8, u8, u8, u8, u8)>(), 1..300),
+    ) {
+        let _ = seed;
+        fuzz(&steps);
+    }
+}
+
+fn fuzz(steps: &[(u8, u8, u8, u8, u8)]) {
+    let mut rig = Rig::new(BIG);
+    let root = rig.budget(BUDGET * 4);
+    let channel = rig.endpoint();
+    let other = rig.endpoint();
+    let signals = rig.notification();
+    let memory = rig.memory(3);
+    let caps = [
+        (channel, rights::SEND | rights::RECEIVE),
+        (other, rights::ALL),
+        (signals, rights::ALL),
+        (memory, rights::READ | rights::WRITE),
+        (memory, rights::READ),
+        (channel, rights::SEND),
+    ];
+    let processes: Vec<usize> = (0..4).map(|_| rig.spawn(&caps, root)).collect();
+    for &(who, number, a, b, c) in steps {
+        let ready: Vec<usize> = processes
+            .iter()
+            .copied()
+            .filter(|&p| rig.alive(p) && rig.state(p) == State::Ready)
+            .collect();
+        if ready.is_empty() {
+            break;
+        }
+        let p = ready[who as usize % ready.len()];
+        // Mostly real calls; sometimes one that does not exist.
+        let number = match number % 16 {
+            n @ 0..=11 => n as u64,
+            n => n as u64 + 100,
+        };
+        let slot = |x: u8| match x % 12 {
+            n @ 0..=9 => n as u64,
+            10 => BUDGET_SLOT as u64,
+            _ => u64::MAX,
+        };
+        let address = match b % 6 {
+            0 => USER_BASE as u64,
+            1 => AT,
+            2 => AT + PAGE_SIZE as u64,
+            3 => AT + 1,
+            4 => u64::from(b) * PAGE_SIZE as u64 + USER_BASE as u64,
+            _ => u64::MAX,
+        };
+        let arguments = match number {
+            call::WRITE => [
+                USER_BASE as u64 + u64::from(a % 12),
+                u64::from(b % 12),
+                0,
+                0,
+            ],
+            call::SEND => [
+                slot(a),
+                u64::from(b),
+                if c % 3 == 0 { NONE } else { slot(c) },
+                u64::from(c),
+            ],
+            call::MAP => [slot(a), address, 0, 0],
+            call::ALLOCATE | call::SPLIT => [slot(a), u64::from(b % 40), 0, 0],
+            call::CREATE => [slot(a), u64::from(b % 3), 0, 0],
+            _ => [slot(a), 0, 0, 0],
+        };
+        // A process that exits early would end the test sooner, not worse.
+        if number == call::EXIT && c % 4 != 0 {
+            continue;
+        }
+        rig.call(p, number, arguments);
+        rig.check();
+        // Whoever was woken may call again; the rig keeps no more of it.
+        for &q in &processes {
+            rig.woken(q);
+        }
+    }
+    rig.scheduler.end_all(format_args!(
+        "stopped: waiting for something that cannot come"
+    ));
+    rig.world.take_runs();
+    assert!((0..MAX_PROCESSES).all(|p| !rig.alive(p)));
+    rig.check();
+    // Everything the processes made is gone; what is left is the kernel's.
+    assert_eq!(rig.left(root), BUDGET * 4);
+    assert_eq!(rig.scheduler.objects.chunks_paid_by(root), 0);
+    for &b in &rig.budgets {
+        assert_eq!(rig.scheduler.objects.chunks_paid_by(b), 0);
+    }
+    rig.scheduler.clear();
+    assert_eq!(rig.world.free_count(), rig.before);
+}
