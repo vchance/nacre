@@ -13,9 +13,21 @@ use super::smp::{self, MAX_CORES};
 
 global_asm!(include_str!("user.s"));
 
+/// A program's floating-point and SIMD registers. The kernel is built soft
+/// float and never touches them, so they hold the program's values from the
+/// moment it traps until `save_fp` stores them, and a core's next program
+/// loads its own with `load_fp`.
+#[repr(C, align(16))]
+struct FpState {
+    v: [u128; 32],
+    fpcr: u64,
+    fpsr: u64,
+}
+
 /// A program's saved registers.
 pub struct Context {
     frame: Frame,
+    fp: FpState,
     stack: u64,
     interrupted: bool,
 }
@@ -29,6 +41,11 @@ impl Context {
         frame.spsr = 0x340;
         Context {
             frame,
+            fp: FpState {
+                v: [0; 32],
+                fpcr: 0,
+                fpsr: 0,
+            },
             stack: stack as u64,
             interrupted: false,
         }
@@ -47,6 +64,8 @@ static KERNEL_SP: [AtomicU64; MAX_CORES] = [const { AtomicU64::new(0) }; MAX_COR
 unsafe extern "C" {
     fn enter_user(frame: *const Frame, stack: u64, save_sp: *mut u64, exception_stack: u64);
     fn leave_user(kernel_sp: u64) -> !;
+    fn save_fp(state: *mut FpState);
+    fn load_fp(state: *const FpState);
 }
 
 /// Runs the program until it traps.
@@ -57,6 +76,7 @@ pub fn run(context: &mut Context) -> Trap {
     // SAFETY: the frame returns to EL0, where the active tables decide what it
     // can reach. `trapped` brings us back here.
     unsafe {
+        load_fp(&raw const (*pointer).fp);
         enter_user(
             &raw const (*pointer).frame,
             (*pointer).stack,
@@ -85,6 +105,7 @@ pub fn trapped(frame: &Frame, interrupted: bool) -> ! {
     let context = CURRENT[core].load(Relaxed);
     // SAFETY: only `run` enters EL0, and it set `CURRENT` to its live context.
     unsafe {
+        save_fp(&raw mut (*context).fp);
         (*context).frame = *frame;
         (*context).interrupted = interrupted;
         asm!(
