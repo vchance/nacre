@@ -20,3 +20,6 @@ name = "kernel"
 path = "src/main.rs"
 test = false
 bench = false
+
+[dependencies]
+nacre-core = { path = "../core" }

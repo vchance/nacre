@@ -1,0 +1,63 @@
+//! The real machine, as the portable code in `nacre-core` sees it: each of its
+//! needs answered by the architecture the kernel is built for.
+
+use nacre_core::arch::Arch;
+use nacre_core::frames::FrameAllocator;
+use nacre_core::mm::Kind;
+
+use crate::arch::{self, paging};
+
+pub struct Hw;
+
+/// The portable types, fixed to the machine they run on.
+pub type Object = nacre_core::object::Object<Hw>;
+pub type Objects = nacre_core::object::Objects<Hw>;
+pub type PageList = nacre_core::frames::PageList<Hw>;
+
+impl Arch for Hw {
+    const ELF_MACHINE: u16 = arch::ELF_MACHINE;
+
+    fn virt(physical: usize) -> usize {
+        physical + arch::DIRECT
+    }
+
+    fn frames() -> &'static FrameAllocator {
+        &crate::frames::ALLOCATOR
+    }
+
+    fn sync_code(address: usize, length: usize) {
+        arch::sync_code(address, length)
+    }
+
+    fn table_entry(address: usize) -> u64 {
+        paging::table_entry(address)
+    }
+
+    fn table_address(entry: u64) -> usize {
+        paging::table_address(entry)
+    }
+
+    fn is_block(entry: u64) -> bool {
+        paging::is_block(entry)
+    }
+
+    fn leaf_entry(address: usize, kind: Kind, block: bool) -> u64 {
+        paging::leaf_entry(address, kind, block)
+    }
+
+    fn user_table_entry(address: usize) -> u64 {
+        paging::user_table_entry(address)
+    }
+
+    fn user_leaf_entry(address: usize, kind: Kind) -> u64 {
+        paging::user_leaf_entry(address, kind)
+    }
+
+    fn user_frame(entry: u64) -> Option<usize> {
+        paging::user_frame(entry)
+    }
+
+    fn prepare_user_root(root: &mut [u64; 512]) {
+        paging::prepare_user_root(root)
+    }
+}

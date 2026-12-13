@@ -4,7 +4,7 @@
 //! (ARCHITECTURE.md section 9) moves loading out to a parent program later.
 #![forbid(unsafe_code)]
 
-use crate::arch;
+use crate::arch::Arch;
 use crate::mm::{Kind, PAGE};
 use crate::space::{AddressSpace, USER_BASE, USER_END};
 
@@ -35,11 +35,11 @@ fn usize_at(image: &[u8], offset: usize) -> Result<usize, &'static str> {
 }
 
 /// Maps every loadable segment and returns the entry point.
-pub fn load(image: &[u8], space: &mut AddressSpace) -> Result<usize, &'static str> {
+pub fn load<A: Arch>(image: &[u8], space: &mut AddressSpace<A>) -> Result<usize, &'static str> {
     if image.get(..6) != Some(b"\x7fELF\x02\x01") || u16_at(image, 16)? != 2 {
         return Err("not a 64-bit little-endian executable");
     }
-    if u16_at(image, 18)? != arch::ELF_MACHINE {
+    if u16_at(image, 18)? != A::ELF_MACHINE {
         return Err("built for another architecture");
     }
     let entry = usize_at(image, 24)?;
@@ -83,7 +83,7 @@ pub fn load(image: &[u8], space: &mut AddressSpace) -> Result<usize, &'static st
                 })
                 .ok_or("out of memory, or segments share a page")?;
             if matches!(kind, Kind::Code) {
-                arch::sync_code(address, PAGE);
+                A::sync_code(address, PAGE);
             }
             page += PAGE;
         }

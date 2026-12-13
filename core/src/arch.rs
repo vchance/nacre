@@ -1,0 +1,39 @@
+//! What the portable code needs from a machine. The kernel implements it once
+//! per architecture; tests implement it with a simulated machine (`fake`).
+//!
+//! Everything is an associated function, not a method, because there is one
+//! machine and the portable types are generic over it rather than holding it.
+
+use crate::frames::FrameAllocator;
+use crate::mm::Kind;
+
+pub trait Arch: 'static {
+    /// The machine's number in an ELF header.
+    const ELF_MACHINE: u16;
+
+    /// Where the kernel sees the physical address `physical`.
+    fn virt(physical: usize) -> usize;
+
+    /// The allocator over this machine's free memory.
+    fn frames() -> &'static FrameAllocator;
+
+    /// Makes instructions just written at `address` runnable.
+    fn sync_code(address: usize, length: usize);
+
+    /// An entry pointing at the table at physical `address`.
+    fn table_entry(address: usize) -> u64;
+    /// The physical address a table entry points at.
+    fn table_address(entry: u64) -> usize;
+    /// Whether an entry maps a block of memory rather than pointing at a table.
+    fn is_block(entry: u64) -> bool;
+    /// A kernel entry mapping physical `address`; a 2 MiB block if `block`.
+    fn leaf_entry(address: usize, kind: Kind, block: bool) -> u64;
+    /// Like `table_entry`, for a program's tables.
+    fn user_table_entry(address: usize) -> u64;
+    /// An entry for a page a program can reach and the kernel cannot execute.
+    fn user_leaf_entry(address: usize, kind: Kind) -> u64;
+    /// The frame behind a page a program can read, if `entry` maps one.
+    fn user_frame(entry: u64) -> Option<usize>;
+    /// Prepares the root table of a new program's address space.
+    fn prepare_user_root(root: &mut [u64; 512]);
+}

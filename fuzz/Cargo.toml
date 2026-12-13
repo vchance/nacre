@@ -1,0 +1,22 @@
+[package]
+name = "nacre-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+nacre-core = { path = "../core", features = ["fake"] }
+
+[[bin]]
+name = "elf"
+path = "fuzz_targets/elf.rs"
+test = false
+doc = false
+bench = false
+
+# Not part of the kernel's workspace: it needs nightly and its own settings.
+[workspace]
