@@ -15,6 +15,16 @@ pub const USER_END: usize = USER_BASE + (1 << 39);
 
 const MAX_FRAMES: usize = 128;
 
+/// Why a page could not be mapped.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MapError {
+    /// Something is mapped there already.
+    Taken,
+    /// A table was needed and the space may hold no more frames, or memory
+    /// ran out.
+    NoMemory,
+}
+
 pub struct AddressSpace<A: Arch> {
     root: usize,
     frames: [Option<Frame>; MAX_FRAMES],
@@ -71,15 +81,15 @@ impl<A: Arch> AddressSpace<A> {
     }
 
     /// The page table and index of the entry for `address`, creating tables
-    /// on the way. `None` if out of memory or if `address` is already mapped.
-    fn leaf(&mut self, address: usize) -> Option<(usize, usize)> {
+    /// on the way. Fails if out of memory or if `address` is already mapped.
+    fn leaf(&mut self, address: usize) -> Result<(usize, usize), MapError> {
         assert!((USER_BASE..USER_END).contains(&address) && address % PAGE == 0);
         let mut current = self.root;
         for depth in 0..3 {
             // SAFETY: a table belonging to this space, borrowed only here.
             let entry = unsafe { table::<A>(current)[index(address, depth)] };
             current = if entry == 0 {
-                let next = self.allocate()?;
+                let next = self.allocate().ok_or(MapError::NoMemory)?;
                 // SAFETY: as above.
                 unsafe { table::<A>(current)[index(address, depth)] = A::user_table_entry(next) };
                 next
@@ -89,7 +99,8 @@ impl<A: Arch> AddressSpace<A> {
         }
         let slot = index(address, 3);
         // SAFETY: as above.
-        (unsafe { table::<A>(current)[slot] } == 0).then_some((current, slot))
+        let free = unsafe { table::<A>(current)[slot] } == 0;
+        free.then_some((current, slot)).ok_or(MapError::Taken)
     }
 
     /// Maps a new zeroed page at `address`, lets `fill` write its first
@@ -101,7 +112,7 @@ impl<A: Arch> AddressSpace<A> {
         kind: Kind,
         fill: impl FnOnce(&mut [u8]),
     ) -> Option<usize> {
-        let (leaf, slot) = self.leaf(address)?;
+        let (leaf, slot) = self.leaf(address).ok()?;
         let page = self.allocate()?;
         // SAFETY: `page` is a fresh, zeroed frame that only this space owns.
         fill(unsafe { core::slice::from_raw_parts_mut(A::virt(page) as *mut u8, PAGE) });
@@ -110,13 +121,13 @@ impl<A: Arch> AddressSpace<A> {
         Some(A::virt(page))
     }
 
-    /// Maps `frame`, which this space does not own, at `address`. `None` if out
-    /// of memory or if `address` is already mapped.
-    pub fn map_shared(&mut self, address: usize, frame: usize, kind: Kind) -> Option<()> {
+    /// Maps `frame`, which this space does not own, at `address`. Fails if out
+    /// of memory or if `address` is already mapped, and says which.
+    pub fn map_shared(&mut self, address: usize, frame: usize, kind: Kind) -> Result<(), MapError> {
         let (leaf, slot) = self.leaf(address)?;
         // SAFETY: a table of this space.
         unsafe { table::<A>(leaf)[slot] = A::user_leaf_entry(frame, kind) };
-        Some(())
+        Ok(())
     }
 
     /// Removes a page put there by `map_shared`. A core switching to this

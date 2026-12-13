@@ -5,12 +5,12 @@ use crate::fake::{Fake, World};
 use crate::mm::PAGE;
 use crate::space::{AddressSpace, USER_BASE, USER_END};
 
-const EXECUTE: u32 = 1;
+pub(super) const EXECUTE: u32 = 1;
 const WRITE: u32 = 2;
 
 /// One program header's worth.
 #[derive(Clone, Copy)]
-struct Segment {
+pub(super) struct Segment {
     kind: u32,
     flags: u32,
     offset: u64,
@@ -28,7 +28,7 @@ fn put(image: &mut Vec<u8>, at: usize, bytes: &[u8]) {
 
 /// An ELF image: the header, `segments` as program headers, then `payload`,
 /// which each segment's `offset` counts from.
-fn image(entry: u64, machine: u16, segments: &[Segment], payload: &[u8]) -> Vec<u8> {
+pub(super) fn image(entry: u64, machine: u16, segments: &[Segment], payload: &[u8]) -> Vec<u8> {
     let table_end = (64 + 56 * segments.len()) as u64;
     let mut image = vec![0u8; table_end as usize];
     put(&mut image, 0, b"\x7fELF\x02\x01\x01");
@@ -55,7 +55,12 @@ fn image(entry: u64, machine: u16, segments: &[Segment], payload: &[u8]) -> Vec<
     image
 }
 
-fn load_segment(flags: u32, address: usize, file_size: u64, memory_size: u64) -> Segment {
+pub(super) fn load_segment(
+    flags: u32,
+    address: usize,
+    file_size: u64,
+    memory_size: u64,
+) -> Segment {
     Segment {
         kind: 1,
         flags,

@@ -6,12 +6,15 @@
 //! One machine per thread, installed by `World::new` and removed when it is
 //! dropped, so tests run in parallel without sharing memory.
 
+use core::fmt;
 use std::cell::{Cell, RefCell};
+use std::string::String;
 use std::vec::Vec;
 
 use crate::arch::Arch;
 use crate::frames::FrameAllocator;
 use crate::mm::{Kind, PAGE};
+use crate::scheduler::{Host, Run};
 use crate::sync::atomic::AtomicU64;
 
 const VALID: u64 = 1;
@@ -31,6 +34,41 @@ thread_local! {
     static MACHINE: Cell<Option<(usize, &'static FrameAllocator)>> = const { Cell::new(None) };
     /// The ranges `sync_code` was called for.
     static SYNCED: RefCell<Vec<(usize, usize)>> = const { RefCell::new(Vec::new()) };
+    /// What the scheduler asked the host to do, for tests to look at.
+    static HOST: RefCell<HostLog> = const { RefCell::new(HostLog::new()) };
+}
+
+/// What `Fake`, as a scheduler host, was asked for.
+struct HostLog {
+    runs: Vec<Run<FakeContext>>,
+    output: Vec<u8>,
+    log: Vec<String>,
+    unmapped: Vec<(usize, Option<usize>)>,
+    started: Vec<usize>,
+    deactivations: usize,
+}
+
+impl HostLog {
+    const fn new() -> Self {
+        HostLog {
+            runs: Vec::new(),
+            output: Vec::new(),
+            log: Vec::new(),
+            unmapped: Vec::new(),
+            started: Vec::new(),
+            deactivations: 0,
+        }
+    }
+}
+
+/// A program's registers, as far as the scheduler cares: where it starts, and
+/// what its last system call returned.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FakeContext {
+    pub entry: usize,
+    pub stack: usize,
+    pub argument: usize,
+    pub result: Option<[u64; 3]>,
 }
 
 /// The simulated machine, as a type for the portable code to be generic over.
@@ -69,6 +107,7 @@ impl World {
         let base = memory.as_ptr() as usize;
         MACHINE.set(Some((base, allocator)));
         SYNCED.with(|synced| synced.borrow_mut().clear());
+        HOST.with(|host| *host.borrow_mut() = HostLog::new());
         World {
             memory,
             frames: allocator,
@@ -88,6 +127,38 @@ impl World {
     /// Physical addresses the machine has.
     pub fn size(&self) -> usize {
         self.memory.len() * PAGE
+    }
+
+    /// The processes made runnable since the last call, in order, each with
+    /// the context it will resume with.
+    pub fn take_runs(&self) -> Vec<Run<FakeContext>> {
+        HOST.with(|host| core::mem::take(&mut host.borrow_mut().runs))
+    }
+
+    /// What programs asked to have written so far.
+    pub fn output(&self) -> Vec<u8> {
+        HOST.with(|host| host.borrow().output.clone())
+    }
+
+    /// The lines the scheduler logged so far, without the `[kernel]` prefix.
+    pub fn log(&self) -> Vec<String> {
+        HOST.with(|host| host.borrow().log.clone())
+    }
+
+    /// Every request to make sure no core reaches pages just unmapped, as
+    /// (process, process whose system call was being handled).
+    pub fn unmapped(&self) -> Vec<(usize, Option<usize>)> {
+        HOST.with(|host| host.borrow().unmapped.clone())
+    }
+
+    /// The indexes new processes started at.
+    pub fn started(&self) -> Vec<usize> {
+        HOST.with(|host| host.borrow().started.clone())
+    }
+
+    /// How often the scheduler stopped using a process's page tables.
+    pub fn deactivations(&self) -> usize {
+        HOST.with(|host| host.borrow().deactivations)
     }
 
     /// The ranges passed to `sync_code` so far, as (address, length).
@@ -170,4 +241,51 @@ impl Arch for Fake {
     }
 
     fn prepare_user_root(_root: &mut [u64; 512]) {}
+}
+
+impl Host for Fake {
+    type Context = FakeContext;
+    type Fault = &'static str;
+    const MAX_CORES: usize = 4;
+
+    fn new_context(entry: usize, stack: usize, argument: usize) -> FakeContext {
+        FakeContext {
+            entry,
+            stack,
+            argument,
+            result: None,
+        }
+    }
+
+    fn set_result(context: &mut FakeContext, values: [u64; 3]) {
+        context.result = Some(values);
+    }
+
+    fn enqueue(_core: usize, run: Run<FakeContext>) {
+        HOST.with(|host| host.borrow_mut().runs.push(run));
+    }
+
+    fn output(text: &[u8]) {
+        HOST.with(|host| host.borrow_mut().output.extend_from_slice(text));
+    }
+
+    fn log(message: fmt::Arguments) {
+        HOST.with(|host| host.borrow_mut().log.push(std::format!("{message}")));
+    }
+
+    fn deactivate_paging() {
+        HOST.with(|host| host.borrow_mut().deactivations += 1);
+    }
+
+    fn unmapped(process: usize, current: Option<usize>) {
+        HOST.with(|host| host.borrow_mut().unmapped.push((process, current)));
+    }
+
+    fn started(index: usize) {
+        HOST.with(|host| host.borrow_mut().started.push(index));
+    }
+
+    fn exit_detail(_index: usize, out: &mut dyn fmt::Write) -> fmt::Result {
+        out.write_str("on the fake machine")
+    }
 }

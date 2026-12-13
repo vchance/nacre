@@ -1,0 +1,288 @@
+//! A scheduler on the simulated machine, driven one system call at a time, so
+//! tests can say which process calls what and look at the answer, at who was
+//! woken, and at what the kernel did meanwhile.
+
+use crate::cap::{ObjectId, Rights};
+use crate::fake::{Fake, FakeContext, World};
+use crate::mm::PAGE;
+use crate::object::Object;
+use crate::scheduler::{After, Event, MAX_PROCESSES, Scheduler, State, call, status};
+use crate::space::USER_BASE;
+use crate::tests::elf::{EXECUTE, image, load_segment};
+
+/// What a system call did to its caller.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Outcome {
+    /// It was answered at once with these results, and runs on.
+    Reply([u64; 3]),
+    /// It waits to be answered by someone else's call.
+    Blocked,
+    /// It is gone: it exited or was killed.
+    Ended,
+}
+
+pub const OK: [u64; 3] = [status::OK, 0, 0];
+
+pub fn failed(status: u64) -> Outcome {
+    Outcome::Reply([status, 0, 0])
+}
+
+pub struct Rig {
+    /// First, so it is dropped before the machine it frees its frames to.
+    pub scheduler: Box<Scheduler<Fake>>,
+    pub world: World,
+    /// Frames free before the first object was made.
+    pub before: usize,
+    /// Every budget made, whether or not it still exists.
+    pub budgets: Vec<ObjectId>,
+    /// Frames held by memory the kernel made, which no budget paid for.
+    pub kernel_frames: usize,
+    /// Per process: the results it was woken with, until it calls again.
+    woken: [Option<[u64; 3]>; MAX_PROCESSES],
+    pub core: usize,
+}
+
+/// The text each program holds at `USER_BASE`.
+pub const TEXT: &[u8] = b"nacre!!!";
+
+/// A program with `TEXT` at the start of its one page.
+pub fn program() -> Vec<u8> {
+    image(
+        USER_BASE as u64,
+        183,
+        &[load_segment(
+            EXECUTE,
+            USER_BASE,
+            TEXT.len() as u64,
+            TEXT.len() as u64,
+        )],
+        TEXT,
+    )
+}
+
+impl Rig {
+    pub fn new(frames: usize) -> Rig {
+        let world = World::new(frames);
+        let before = world.free_count();
+        Rig {
+            world,
+            scheduler: Box::new(Scheduler::new()),
+            before,
+            budgets: Vec::new(),
+            kernel_frames: 0,
+            woken: [None; MAX_PROCESSES],
+            core: 0,
+        }
+    }
+
+    /// An object the kernel made and keeps a reference to, so it outlives the
+    /// processes that hold it.
+    fn kept(&mut self, object: Object<Fake>) -> ObjectId {
+        let id = self.scheduler.create(object);
+        self.scheduler.objects.acquire(id);
+        id
+    }
+
+    /// A budget of `pages`, the kernel's.
+    pub fn budget(&mut self, pages: usize) -> ObjectId {
+        let id = self.kept(Object::budget(pages));
+        self.budgets.push(id);
+        id
+    }
+
+    pub fn endpoint(&mut self) -> ObjectId {
+        self.kept(Object::Endpoint)
+    }
+
+    pub fn notification(&mut self) -> ObjectId {
+        self.kept(Object::notification())
+    }
+
+    pub fn memory(&mut self, pages: usize) -> ObjectId {
+        self.kernel_frames += Object::<Fake>::memory_cost(pages);
+        self.kept(Object::memory(pages, None).expect("memory"))
+    }
+
+    pub fn try_spawn(
+        &mut self,
+        capabilities: &[(ObjectId, Rights)],
+        budget: ObjectId,
+    ) -> Result<usize, &'static str> {
+        self.try_spawn_image(&program(), capabilities, budget)
+    }
+
+    pub fn try_spawn_image(
+        &mut self,
+        bytes: &[u8],
+        capabilities: &[(ObjectId, Rights)],
+        budget: ObjectId,
+    ) -> Result<usize, &'static str> {
+        let started = self.world.started().len();
+        self.scheduler
+            .spawn("fake", bytes, 7, capabilities, budget)?;
+        let index = self.world.started()[started];
+        // Its first run, which the tests do not model.
+        let runs = self.world.take_runs();
+        assert_eq!(runs.len(), 1);
+        assert_eq!(runs[0].index, index);
+        assert_eq!(runs[0].context.argument, 7);
+        Ok(index)
+    }
+
+    pub fn spawn(&mut self, capabilities: &[(ObjectId, Rights)], budget: ObjectId) -> usize {
+        self.try_spawn(capabilities, budget).expect("spawn")
+    }
+
+    /// Process `p` makes system call `number`.
+    pub fn call(&mut self, p: usize, number: u64, args: [u64; 4]) -> Outcome {
+        self.event(p, Event::Syscall { number, args })
+    }
+
+    /// Process `p` faults.
+    pub fn fault(&mut self, p: usize) -> Outcome {
+        self.event(p, Event::Fault("boom"))
+    }
+
+    fn event(&mut self, p: usize, event: Event<&'static str>) -> Outcome {
+        assert_eq!(
+            self.scheduler.processes[p].as_ref().expect("alive").state,
+            State::Ready,
+            "a blocked process makes no call"
+        );
+        self.woken[p] = None;
+        let is_split = matches!(
+            event,
+            Event::Syscall {
+                number: call::SPLIT,
+                ..
+            }
+        );
+        let outcome = match self
+            .scheduler
+            .finish(p, FakeContext::default(), event, self.core)
+        {
+            After::Continue(context) => Outcome::Reply(context.result.expect("answered")),
+            After::Stop if self.scheduler.processes[p].is_some() => Outcome::Blocked,
+            After::Stop => Outcome::Ended,
+        };
+        if let (true, Outcome::Reply([status::OK, slot, _])) = (is_split, outcome) {
+            let object = self.object_in(p, slot).expect("a new budget");
+            self.budgets.push(object);
+        }
+        self.collect();
+        outcome
+    }
+
+    /// Notes who the scheduler made runnable, and with what.
+    fn collect(&mut self) {
+        for run in self.world.take_runs() {
+            assert!(self.woken[run.index].is_none(), "woken twice");
+            assert_eq!(
+                self.scheduler.processes[run.index]
+                    .as_ref()
+                    .map(|p| p.state),
+                Some(State::Ready)
+            );
+            self.woken[run.index] = Some(run.context.result.expect("woken with a result"));
+        }
+    }
+
+    /// The results process `p` was woken with, if it was; it then runs again.
+    pub fn woken(&mut self, p: usize) -> Option<[u64; 3]> {
+        self.woken[p].take()
+    }
+
+    /// Whether `p` was woken and has not called since.
+    pub fn is_woken(&self, p: usize) -> bool {
+        self.woken[p].is_some()
+    }
+
+    /// Calls that must be answered at once with success; returns the results.
+    pub fn ok(&mut self, p: usize, number: u64, args: [u64; 4]) -> [u64; 3] {
+        match self.call(p, number, args) {
+            Outcome::Reply(values) if values[0] == status::OK => values,
+            other => panic!("call {number} {args:?} gave {other:?}"),
+        }
+    }
+
+    pub fn alive(&self, p: usize) -> bool {
+        self.scheduler.processes[p].is_some()
+    }
+
+    pub fn state(&self, p: usize) -> State {
+        self.scheduler.processes[p].as_ref().expect("alive").state
+    }
+
+    pub fn left(&self, budget: ObjectId) -> usize {
+        self.scheduler.objects.left(budget)
+    }
+
+    /// The object in `p`'s slot.
+    pub fn object_in(&self, p: usize, slot: u64) -> Option<ObjectId> {
+        let process = self.scheduler.processes[p].as_ref()?;
+        process.capabilities.get(slot).ok().map(|c| c.object)
+    }
+
+    /// The rights of the capability in `p`'s slot.
+    pub fn rights_in(&self, p: usize, slot: u64) -> Option<Rights> {
+        let process = self.scheduler.processes[p].as_ref()?;
+        process.capabilities.get(slot).ok().map(|c| c.rights)
+    }
+
+    /// Whether `p` can read memory at `address`.
+    pub fn can_read(&self, p: usize, address: usize) -> bool {
+        let process = self.scheduler.processes[p].as_ref().expect("alive");
+        process.space.read(address, &mut [0u8; 1])
+    }
+
+    /// Frames in use: taken from the machine since the rig was made.
+    pub fn frames_used(&self) -> usize {
+        self.before - self.world.free_count()
+    }
+
+    pub fn exists(&self, object: ObjectId) -> bool {
+        self.scheduler.objects.get(object).is_some()
+    }
+
+    /// Checks what must hold between system calls, whatever they were:
+    /// every process's charge matches its address space; and the machine's
+    /// frames in use are exactly what the live budgets say they paid for,
+    /// plus the kernel's own chunks and directories.
+    pub fn check(&self) {
+        for process in self.scheduler.processes.iter().flatten() {
+            assert_eq!(process.charged, process.space.frame_count());
+        }
+        let mut paid = 0isize;
+        let mut chunks = 0usize;
+        // An object's number may be reused once it is gone, so a budget may
+        // be listed twice.
+        let mut budgets: Vec<_> = self.budgets.iter().map(|id| id.0).collect();
+        budgets.sort_unstable();
+        budgets.dedup();
+        for id in budgets.into_iter().map(ObjectId) {
+            if let Some(Object::Budget {
+                left,
+                total,
+                parent,
+            }) = self.scheduler.objects.get(id)
+            {
+                assert!(left <= total, "a budget holds more than it was given");
+                paid += (total - left) as isize;
+                if parent.is_some() {
+                    // Its total is not frames, but pages its parent gave away.
+                    paid -= *total as isize;
+                }
+                chunks += self.scheduler.objects.chunks_paid_by(id);
+            }
+        }
+        // Every process's address space and every object is paid for; what
+        // is not paid for is the kernel's own chunks and the directories.
+        let kernel = self.scheduler.objects.frames_used() - chunks;
+        assert_eq!(
+            self.frames_used(),
+            paid as usize + kernel + self.kernel_frames,
+            "frames in use differ from what budgets paid for"
+        );
+    }
+}
+pub const PAGE_SIZE: usize = PAGE;

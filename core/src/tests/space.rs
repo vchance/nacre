@@ -6,7 +6,7 @@ use crate::arch::Arch;
 use crate::fake::{Fake, World};
 use crate::frames::Frame;
 use crate::mm::{Kind, PAGE};
-use crate::space::{AddressSpace, USER_BASE, USER_END};
+use crate::space::{AddressSpace, MapError, USER_BASE, USER_END};
 
 type Space = AddressSpace<Fake>;
 
@@ -131,11 +131,7 @@ fn a_shared_frame_is_read_but_never_owned_or_freed() {
     let mut out = [0u8; 1];
     assert!(space.read(USER_BASE, &mut out));
     assert_eq!(out, [7]);
-    assert!(
-        space
-            .map_shared(USER_BASE, shared.address(), Kind::ReadOnly)
-            .is_none()
-    );
+    assert!(space.map_shared(USER_BASE, shared.address(), Kind::ReadOnly) == Err(MapError::Taken));
     space.unmap(USER_BASE);
     assert!(!space.read(USER_BASE, &mut out));
     // Unmapping what is not mapped is harmless, however far off.
@@ -218,7 +214,7 @@ proptest! {
                     }
                 }
                 Op::Share(p) => {
-                    if space.map_shared(USER_BASE + p * PAGE, shared.address(), Kind::ReadOnly).is_some() {
+                    if space.map_shared(USER_BASE + p * PAGE, shared.address(), Kind::ReadOnly).is_ok() {
                         prop_assert!(!model.contains_key(&p));
                         model.insert(p, 0xee);
                     }

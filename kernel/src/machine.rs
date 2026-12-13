@@ -11,8 +11,6 @@ pub struct Hw;
 
 /// The portable types, fixed to the machine they run on.
 pub type Object = nacre_core::object::Object<Hw>;
-pub type Objects = nacre_core::object::Objects<Hw>;
-pub type PageList = nacre_core::frames::PageList<Hw>;
 
 impl Arch for Hw {
     const ELF_MACHINE: u16 = arch::ELF_MACHINE;
