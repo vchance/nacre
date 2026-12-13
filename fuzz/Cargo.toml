@@ -26,5 +26,12 @@ test = false
 doc = false
 bench = false
 
+[[bin]]
+name = "syscall"
+path = "fuzz_targets/syscall.rs"
+test = false
+doc = false
+bench = false
+
 # Not part of the kernel's workspace: it needs nightly and its own settings.
 [workspace]
