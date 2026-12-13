@@ -18,10 +18,17 @@ env:
 # The toolchain and targets come from rust-toolchain.toml, which rustup reads
 # on the first cargo call. The QEMU matrix (scripts/test-matrix.py) is not run
 # here: it is macOS-only for now (hdiutil).
+#
+# Placement, as in a sister repository: `runs-on` reads the repository
+# variable RUNS_ON_SMALL__<login of the person who triggered the run>, a JSON
+# list of runner labels (vchance: ["ubicloud-standard-4"], Ubicloud's managed
+# runners). With it unset every job is skipped: there is no GitHub-hosted
+# fallback, since GitHub-hosted minutes are out of budget.
 jobs:
   host-tests:
     name: Host tests (core, ring)
-    runs-on: ubuntu-latest
+    if: ${{ vars[format('RUNS_ON_SMALL__{0}', github.triggering_actor)] != '' }}
+    runs-on: ${{ fromJSON(vars[format('RUNS_ON_SMALL__{0}', github.triggering_actor)] || '["unplaced"]') }}
     steps:
       - uses: actions/checkout@v4
       - uses: Swatinem/rust-cache@v2
@@ -32,7 +39,8 @@ jobs:
 
   loom:
     name: Loom models
-    runs-on: ubuntu-latest
+    if: ${{ vars[format('RUNS_ON_SMALL__{0}', github.triggering_actor)] != '' }}
+    runs-on: ${{ fromJSON(vars[format('RUNS_ON_SMALL__{0}', github.triggering_actor)] || '["unplaced"]') }}
     env:
       RUSTFLAGS: --cfg loom
     steps:
@@ -47,7 +55,8 @@ jobs:
 
   kernel:
     name: Kernel ${{ matrix.target }} ${{ matrix.profile }}
-    runs-on: ubuntu-latest
+    if: ${{ vars[format('RUNS_ON_SMALL__{0}', github.triggering_actor)] != '' }}
+    runs-on: ${{ fromJSON(vars[format('RUNS_ON_SMALL__{0}', github.triggering_actor)] || '["unplaced"]') }}
     strategy:
       fail-fast: false
       matrix:
