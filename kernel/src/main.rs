@@ -9,6 +9,8 @@ mod kmain;
 mod machine;
 mod mm;
 mod process;
+#[cfg(feature = "pan-test")]
+mod space;
 mod trap;
 
 #[panic_handler]
