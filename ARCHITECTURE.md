@@ -6,7 +6,7 @@ How to read this document:
 
 - The design sections are **proposals**. Nothing here has been built or measured.
 - Statements about other systems and about hardware are what I believe to be established. Where I have not verified one, it is marked **(unverified)**.
-- Every number in section 14 is a **target**, not a result.
+- Every number in section 15 is a **target**, not a result.
 
 ## 1. What this is
 
@@ -39,7 +39,7 @@ When goals conflict:
 1. Isolation between sandboxes is never traded for speed. There is no "trusted fast path" flag.
 2. Side-channel mitigations are on between sandboxes by default. The creator of a group of sandboxes may declare them one trust group, and mitigations are skipped inside the group. That is the creator's authority to give away, and nobody else's.
 3. Bounds checks and integer-overflow checks stay on in kernel release builds.
-4. `unsafe` for speed is allowed only inside the modules listed in section 13, and only with a benchmark showing the gain.
+4. `unsafe` for speed is allowed only inside the modules listed in section 14, and only with a benchmark showing the gain.
 5. When two designs are within about 10% on the target benchmarks, the one with less privileged code wins.
 
 ## 3. Threat model
@@ -147,7 +147,7 @@ Kernel rules:
 1. *Derivation tree.* Deriving a weaker capability records a child node. Revoking a node invalidates its whole subtree, including memory mappings made from it (with TLB shootdown). The cost is proportional to the subtree and is charged to the revoker. This is seL4's approach, simplified.
 2. *Budget teardown.* Every kernel object is paid for by exactly one budget. Destroying a budget destroys everything it paid for. This is how a sandbox is killed, and it is the common case.
 
-Open point: whether the full derivation tree is worth its complexity, or whether budget teardown plus revocable proxy objects is enough (section 16).
+Open point: whether the full derivation tree is worth its complexity, or whether budget teardown plus revocable proxy objects is enough (section 17).
 
 ## 7. Memory
 
@@ -202,13 +202,31 @@ Proposal: **the virtio queue transport lives in the kernel** (descriptor handlin
 - Each sandbox gets a scratch volume that dies with it. A WASI directory is a capability to a subtree, which matches WASI's own pre-opened directory model.
 - A persistent, crash-safe object store is deferred. It is a large project of its own.
 
-## 11. Boot and updates
+## 11. Processors and accelerators
+
+**CPUs.** Every core is treated as identical. Each has its own run queue, a program's address translations are tagged (ASID, PCID) so switching costs no flush, and its floating-point and SIMD registers are saved whenever it stops running. The prototype lets idle cores steal work from busy ones; section 8 proposes moving threads only on request, and which is right is open. Not handled:
+
+- **Mixed core types.** Recent Intel CPUs mix performance and efficiency cores, as do most Arm phones and laptops; the Pi 5 does not (four Cortex-A76). The kernel would read each core's type at boot (CPUID leaf 0x1A on x86-64; MIDR and the device tree's `capacity-dmips-mhz` on Arm) and give the scheduler a capacity per core, so that busy programs prefer fast cores and stealing does not pull them onto slow ones. A scheduling budget (section 8) would be stated against a reference core.
+- **NUMA.** None of the target machines has more than one memory node. If one does, frames, run queues and budgets would gain a node, and stealing would prefer the same node.
+- **Frequency and deep idle states.** Idle cores sleep (`wfi`, `hlt`) and take no timer interrupts, but the kernel sets no frequencies and uses no deeper idle states (PSCI CPU_SUSPEND, ACPI C-states). On a laptop or a Pi that costs power, not correctness.
+- **Core count.** Capped by a constant (8), with bitmasks of 64 bits; past 64 cores those become arrays.
+
+**GPUs and other accelerators.** None are supported. On x86-64 the kernel draws text into the framebuffer the firmware leaves behind; on Arm it has only a serial port. A GPU fits the driver model of section 10 with nothing new in the kernel:
+
+- The driver is an ordinary program. It holds capabilities for the device's registers (a memory object of device memory), its interrupt (a notification) and the memory the device may read and write.
+- That last capability is only safe behind an IOMMU (VT-d or AMD-Vi on PCs, the SMMU on Arm), which confines the device's DMA to memory objects the driver holds. Without one the device can write anywhere, and its driver must be trusted like the kernel; that is the situation for virtio devices in a VM (section 10) and for many boards.
+- GPU memory, and the system memory a GPU maps, is charged to budgets like any other memory, so one program cannot exhaust it. GPU time would be a budget too, enforced by the driver, since the kernel cannot preempt work running on the GPU.
+- Programs submit work through shared rings and notifications, as the prototype's producer and consumer already do.
+
+Order of work, cheapest first: virtio-gpu under QEMU, which is small, documented and testable in the matrix; then the Pi 5's VideoCore VII, whose 3D engine has an open Linux and Mesa driver to learn from. Drivers for NVIDIA, AMD and Apple GPUs are each larger than everything else here together; on PCs the firmware framebuffer stays the display. Other accelerators (NPUs, crypto engines) follow the same pattern and wait for a workload that needs them.
+
+## 12. Boot and updates
 
 - Boot directly as a kernel image with a device tree, using the Linux arm64 image header so that QEMU and, I believe, Firecracker and Cloud Hypervisor can load it **(unverified)**. No UEFI at first.
 - The image contains the kernel, the first domain and a signed manifest of services and their capabilities.
 - Updates replace the whole image. In a VM, updating means starting a new VM. There is no package manager and no in-place patching.
 
-## 12. Software and compatibility
+## 13. Software and compatibility
 
 - **WASI components** are the main way to run existing code. WASI 0.2 and the component model are released; the state of 0.3 (native async) should be checked before committing **(unverified)**.
 - The runtime is Wasmtime, which has a `no_std` embedding mode for custom platforms. Modules are compiled ahead of time on the build host, so no JIT runs in the guest and sandboxes never need writable-executable memory.
@@ -216,9 +234,9 @@ Proposal: **the virtio queue transport lives in the kernel** (descriptor handlin
 - **Native Rust** programs link a system crate and get the same interfaces.
 - There is no Linux compatibility layer, and none is planned.
 
-The honest consequence: agents today mostly drive Linux tools: Python with native extensions, Node, git, shells, compilers. Much of that does not run on WASI. This system fits code-execution and tool sandboxes built for Wasm, not general "give the agent a Linux box" use. See section 17.
+The honest consequence: agents today mostly drive Linux tools: Python with native extensions, Node, git, shells, compilers. Much of that does not run on WASI. This system fits code-execution and tool sandboxes built for Wasm, not general "give the agent a Linux box" use. See section 18.
 
-## 13. Unsafe Rust
+## 14. Unsafe Rust
 
 `unsafe` is allowed only in:
 
@@ -242,7 +260,7 @@ What Rust does not give: freedom from logic errors in capability checks, deadloc
 
 Dependencies are few, vendored and audited. No dependency in the kernel may contain `unsafe` outside the list above without review.
 
-## 14. Performance targets
+## 15. Performance targets
 
 All are **targets**, to be measured on an AArch64 guest under KVM on a Neoverse V1-class host, against a tuned Linux guest on the same host where a comparison is named.
 
@@ -263,7 +281,7 @@ All are **targets**, to be measured on an AArch64 guest under KVM on a Neoverse 
 
 For reference, Firecracker's published figures are under 125 ms to start a Linux microVM and under 5 MiB of overhead per VM. Those are the numbers a sandbox-per-VM design has to be compared with.
 
-## 15. Roadmap for one person
+## 16. Roadmap for one person
 
 Durations are full-time months. Part-time, multiply by three or four.
 
@@ -281,7 +299,7 @@ M0 to M5 is 14 to 17 months full-time, and the result is a demonstration, not a 
 
 **Decision gate after M3.** If TCP echo is not within twice Linux's cost per request, and there is no measured advantage in sandbox density or start time, stop or reclassify the project as a learning exercise.
 
-## 16. Open questions
+## 17. Open questions
 
 1. **Workload.** Is the target Wasm-shaped tool sandboxes, or general agent environments that need Linux tools? The second requires a Linux ABI layer and changes nearly everything.
 2. **Revocation.** Full derivation tree, or budget teardown plus proxies?
@@ -291,7 +309,7 @@ M0 to M5 is 14 to 17 months full-time, and the result is a demonstration, not a 
 6. **Baseline CPU.** Armv8.2 for reach, or a newer baseline that makes pointer authentication and BTI mandatory?
 7. **Time available.** Full-time or part-time decides whether M4 is one year away or four.
 
-## 17. Risks, and reasons this may not be worth building
+## 18. Risks, and reasons this may not be worth building
 
 Biggest risks:
 
