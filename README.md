@@ -10,7 +10,7 @@ An experimental operating system in Rust. See `ARCHITECTURE.md` for the design.
 Quit QEMU with Ctrl-A then X.
 
 To see the fault handler work, add `--features fault-test` to either command.
-`--features stack-test` overflows the stack into its guard page.
+`--features stack-test` overflows the stack into its guard page; on AArch64 every core's kernel and exception stacks have one, and `--features stack-test-secondary` overflows core 1's.
 `--features memory-test` allocates all free memory; `--features pan-test` has the kernel read program memory directly, which must fault where the CPU has PAN (Arm) or SMAP (x86-64). `MEM=1G` changes the RAM; `CORES=1` changes the core count (default 4, at most 8).
 
 ## Boot a PC from USB

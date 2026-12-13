@@ -6,7 +6,7 @@ use core::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use crate::frames;
 use crate::mm::{Kind, Mapper, PAGE, Region, Table};
 
-use super::{fdt, gic};
+use super::{fdt, gic, smp};
 
 const VALID: u64 = 1;
 /// Set for a table or a page, clear for a block.
@@ -178,11 +178,26 @@ pub fn init() -> &'static str {
         (RAM_START, text, Kind::Data),
         (text, rodata, Kind::Code),
         (rodata, data, Kind::ReadOnly),
-        (data, guard, Kind::Data),
-        // The guard page between them stays unmapped.
-        (stack, ram_end(), Kind::Data),
     ] {
         mapper.map(Region { start, end, kind });
+    }
+    // The kernel's data, minus the guard pages below the other cores' stacks,
+    // which stay unmapped (as does the one below core 0's stack, further on).
+    let mut start = data;
+    for hole in smp::guard_pages().map(physical) {
+        mapper.map(Region {
+            start,
+            end: hole,
+            kind: Kind::Data,
+        });
+        start = hole + PAGE;
+    }
+    for (start, end) in [(start, guard), (stack, ram_end())] {
+        mapper.map(Region {
+            start,
+            end,
+            kind: Kind::Data,
+        });
     }
 
     ROOT.store(mapper.root(), Relaxed);

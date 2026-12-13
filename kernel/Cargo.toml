@@ -8,6 +8,8 @@ edition = "2024"
 fault-test = []
 # Overflow the stack at boot to exercise the guard page.
 stack-test = []
+# Overflow core 1's stack (AArch64 only), to exercise a secondary core's guard page.
+stack-test-secondary = []
 # Allocate all free memory at boot.
 memory-test = []
 # Has the kernel read program memory directly, which must fault (PAN, SMAP).
