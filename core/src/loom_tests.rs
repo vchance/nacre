@@ -165,12 +165,16 @@ fn loom_a_core_that_comes_back_flushes() {
 }
 
 static KICKED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+/// The tests that use `KICKED` hold this, so the test harness's threads never
+/// run two of them at once and clear each other's record.
+static KICKED_USERS: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 /// A core that announces it will sleep and then finds no work is woken by the
 /// push that made the work: whichever way the two interleave, either the
 /// sleeper sees the work or the pusher sees the sleeper.
 #[test]
 fn loom_a_sleeper_is_never_left_beside_work() {
+    let _serial = KICKED_USERS.lock().unwrap_or_else(|e| e.into_inner());
     check(|| {
         KICKED.store(0, std::sync::atomic::Ordering::SeqCst);
         let queues = Arc::new(RunQueues::<u8, 2, 1>::new(|core| {
@@ -194,6 +198,7 @@ fn loom_a_sleeper_is_never_left_beside_work() {
 /// sleeper unless the sleeper saw the count already zero.
 #[test]
 fn loom_a_sleeper_is_woken_at_the_end() {
+    let _serial = KICKED_USERS.lock().unwrap_or_else(|e| e.into_inner());
     check(|| {
         KICKED.store(0, std::sync::atomic::Ordering::SeqCst);
         let queues = Arc::new(RunQueues::<u8, 2, 1>::new(|core| {
