@@ -58,11 +58,38 @@ static mut TASKS: [TaskState; MAX_CORES] = [const {
     }
 }; MAX_CORES];
 
-#[repr(C, align(16))]
-struct FaultStack([u8; 16 * 1024]);
+/// An exception stack with an unmapped guard page below it, so that running
+/// off its end faults rather than corrupting the stack before it.
+#[repr(C, align(4096))]
+struct FaultStack<const SIZE: usize> {
+    guard: [u8; 4096],
+    memory: [u8; SIZE],
+}
 
-static mut FAULT_STACKS: [FaultStack; MAX_CORES] =
-    [const { FaultStack([0; 16 * 1024]) }; MAX_CORES];
+impl<const SIZE: usize> FaultStack<SIZE> {
+    const NEW: Self = FaultStack {
+        guard: [0; 4096],
+        memory: [0; SIZE],
+    };
+}
+
+/// For page faults and traps from programs.
+static mut FAULT_STACKS: [FaultStack<{ 16 * 1024 }>; MAX_CORES] = [FaultStack::NEW; MAX_CORES];
+/// For double faults alone, so that overflowing the stack above, which
+/// faults, can still be reported rather than triple-faulting.
+static mut DOUBLE_FAULT_STACKS: [FaultStack<{ 8 * 1024 }>; MAX_CORES] =
+    [FaultStack::NEW; MAX_CORES];
+
+/// The guard page of every exception stack.
+pub fn guard_pages() -> impl Iterator<Item = usize> {
+    // SAFETY: only addresses are taken.
+    (0..MAX_CORES).flat_map(|i| unsafe {
+        [
+            (&raw const FAULT_STACKS[i].guard) as usize,
+            (&raw const DOUBLE_FAULT_STACKS[i].guard) as usize,
+        ]
+    })
+}
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -163,6 +190,7 @@ pub fn init(core: usize) {
     // selectors describe the same flat memory the firmware used.
     unsafe {
         TASKS[core].interrupt_stacks[0] = (&raw mut FAULT_STACKS[core]).add(1) as u64;
+        TASKS[core].interrupt_stacks[1] = (&raw mut DOUBLE_FAULT_STACKS[core]).add(1) as u64;
         TASKS[core].privilege_stacks[0] = (&raw mut FAULT_STACKS[core]).add(1) as u64;
         let base = (&raw const TASKS[core]) as u64;
         // Present, available 64-bit task state segment.
@@ -202,8 +230,13 @@ pub fn init(core: usize) {
                 *gate = Gate {
                     offset_low: handler as u16,
                     selector: CODE_SELECTOR,
-                    // Double and page faults run on the separate stack.
-                    stack_table: u8::from(vector == 8 || vector == 14),
+                    // Page faults run on a separate stack, double faults on
+                    // another.
+                    stack_table: match vector {
+                        14 => 1,
+                        8 => 2,
+                        _ => 0,
+                    },
                     // Present, ring 0, interrupt gate.
                     kind: 0x8e,
                     offset_middle: (handler >> 16) as u16,

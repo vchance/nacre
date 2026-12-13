@@ -5,7 +5,7 @@ use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
 
 use crate::mm::{Kind, Mapper, PAGE, Region, Table};
 
-use super::{DIRECT, efi, screen, smp};
+use super::{DIRECT, efi, exception, screen, smp};
 
 const PRESENT: u64 = 1;
 const WRITABLE: u64 = 1 << 1;
@@ -131,7 +131,18 @@ fn map_image(mapper: &mut Mapper, offset: usize) -> (usize, usize) {
     const WRITE: u32 = 0x8000_0000;
 
     let base = (&raw const __ImageBase) as usize;
-    let guard = efi::guard_page();
+    // Every stack's guard page, in address order; the image has some 24.
+    let mut guards = [0usize; 32];
+    let mut count = 0;
+    for page in core::iter::once(efi::guard_page())
+        .chain(smp::guard_pages())
+        .chain(exception::guard_pages())
+    {
+        guards[count] = page;
+        count += 1;
+    }
+    let guards = &mut guards[..count];
+    guards.sort_unstable();
     // SAFETY: the firmware loaded the whole image, headers included, at `base`.
     unsafe {
         let pe = base + read::<u32>(base + 0x3c) as usize;
@@ -151,23 +162,30 @@ fn map_image(mapper: &mut Mapper, offset: usize) -> (usize, usize) {
             } else {
                 Kind::ReadOnly
             };
-            if (start..end).contains(&guard) {
+            // Map the section around any guard pages in it.
+            let mut from = start;
+            for &guard in guards.iter().filter(|g| (start..end).contains(g)) {
+                if from < guard {
+                    mapper.map_at(
+                        Region {
+                            start: from,
+                            end: guard,
+                            kind,
+                        },
+                        offset + from,
+                    );
+                }
+                from = guard + PAGE;
+            }
+            if from < end {
                 mapper.map_at(
                     Region {
-                        start,
-                        end: guard,
+                        start: from,
+                        end,
                         kind,
                     },
-                    offset + start,
+                    offset + from,
                 );
-                let rest = Region {
-                    start: guard + PAGE,
-                    end,
-                    kind,
-                };
-                mapper.map_at(rest, offset + guard + PAGE);
-            } else {
-                mapper.map_at(Region { start, end, kind }, offset + start);
             }
         }
         (base, (base + image_size).next_multiple_of(PAGE))

@@ -2,7 +2,8 @@
 //! 16-bit routine in low memory (`trampoline.s`), which switches it straight to
 //! 64-bit mode on the kernel's tables and calls `ap_entry`.
 //!
-//! Only core 0's stack has a guard page; the others do not yet.
+//! Each stack has an unmapped guard page below it (`guard_pages`), so an
+//! overflow faults instead of running into the next stack.
 
 use core::arch::{asm, global_asm};
 use core::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering::Acquire, Ordering::Relaxed};
@@ -10,13 +11,28 @@ use core::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering::Acquire, O
 use super::{exception, timer};
 
 pub const MAX_CORES: usize = 8;
-const STACK_SHIFT: usize = 16;
+const STACK_SIZE: usize = 64 * 1024;
 
-#[repr(C, align(16))]
-struct Stack([u8; 1 << STACK_SHIFT]);
+/// A stack and, below it, a page `paging::init` leaves unmapped.
+#[repr(C, align(4096))]
+struct Stack {
+    guard: [u8; 4096],
+    memory: [u8; STACK_SIZE],
+}
 
 /// Core k uses entry k - 1.
-static mut STACKS: [Stack; MAX_CORES - 1] = [const { Stack([0; 1 << STACK_SHIFT]) }; MAX_CORES - 1];
+static mut STACKS: [Stack; MAX_CORES - 1] = [const {
+    Stack {
+        guard: [0; 4096],
+        memory: [0; STACK_SIZE],
+    }
+}; MAX_CORES - 1];
+
+/// The guard page of each other core's stack.
+pub fn guard_pages() -> impl Iterator<Item = usize> {
+    // SAFETY: only addresses are taken.
+    (0..MAX_CORES - 1).map(|i| unsafe { (&raw const STACKS[i].guard) as usize })
+}
 /// Cores that reached 64-bit mode, counting any beyond `MAX_CORES`.
 static COUNT: AtomicU32 = AtomicU32::new(0);
 /// The kernel's root table, for new cores.
@@ -32,7 +48,7 @@ global_asm!(
     stacks = sym STACKS,
     entry = sym ap_entry,
     max = const MAX_CORES,
-    stack_shift = const STACK_SHIFT,
+    stride = const size_of::<Stack>(),
 );
 
 unsafe extern "C" {
@@ -126,7 +142,20 @@ pub fn start_cores() -> usize {
 
 extern "sysv64" fn ap_entry(core: u32) -> ! {
     exception::init(core as usize);
+    #[cfg(feature = "ap-stack-test")]
+    if core == 1 {
+        overflow(0);
+    }
     super::paging::enable_core_protections();
     timer::start_core(core as usize);
     crate::kmain::secondary(core as usize)
+}
+
+/// With `ap-stack-test`, core 1 recurses until its stack runs into its guard page,
+/// to show that the other cores' stacks are guarded too.
+#[cfg(feature = "ap-stack-test")]
+#[allow(unconditional_recursion)]
+fn overflow(depth: u64) -> u64 {
+    let frame = core::hint::black_box([depth; 64]);
+    overflow(depth + 1) + frame[0]
 }

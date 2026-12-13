@@ -21,7 +21,7 @@ ap_long_mode:
     mov edi, eax
     lea rsp, [rip + {stacks}]
     mov ecx, eax
-    shl rcx, {stack_shift}
+    imul rcx, rcx, {stride}
     add rsp, rcx
     call {entry}
 2:  cli
