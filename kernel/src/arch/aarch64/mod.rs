@@ -115,12 +115,8 @@ pub use smp::{MAX_CORES, start_cores};
 pub use timer::{arm_slice, disarm_slice, idle, interrupt_core, start as start_timer, ticks};
 pub use user::{Context, run, sync_code};
 
-/// This core's number: affinity level 0 of its MPIDR, as on `virt`.
 fn core_id() -> usize {
-    let mpidr: u64;
-    // SAFETY: reading a register.
-    unsafe { asm!("mrs {}, mpidr_el1", out(reg) mpidr, options(nomem, nostack)) };
-    (mpidr & 0xff) as usize
+    smp::core_id()
 }
 
 /// Turns on the kernel's page tables; says what protects the kernel.
@@ -138,6 +134,7 @@ pub fn halt() -> ! {
 #[unsafe(no_mangle)]
 extern "C" fn arch_start(device_tree: usize) -> ! {
     paging::set_device_tree(device_tree);
+    smp::build_core_table();
     // The boot tables map the first 4 GiB, which holds the console on `virt`
     // and the Raspberry Pi 4; without one, output is dropped.
     if let Some(uart) = fdt::uart(paging::device_tree()).filter(|&uart| uart < 4 << 30) {

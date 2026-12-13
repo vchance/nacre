@@ -116,9 +116,9 @@ def x86(name, cores, smp=None, machine="q35", memory="256M", cpu=None, note=""):
 
 
 def arm(name, cores, smp=None, gic=2, cpu="cortex-a76", accel=None, machine="virt", memory="128M",
-        supported=True, note=""):
+        supported=True, note="", el2=False):
     if machine == "virt":
-        machine = f"virt,gic-version={gic}"
+        machine = f"virt,gic-version={gic}" + (",virtualization=on" if el2 else "")
     # QEMU's virt machine allows at most 8 cores with GICv2, 123 with GICv3.
     command = [
         "qemu-system-aarch64", "-machine", machine, "-cpu", cpu, "-smp", smp or str(cores),
@@ -147,6 +147,8 @@ def machines():
         arm("arm-virt-4-cpumax", 4, cpu="max", note="every CPU feature QEMU has"),
         arm("arm-virt-4-2G", 4, memory="2G", note="more RAM"),
         arm("arm-virt-4-gicv3", 4, gic=3, note="newer interrupt controller"),
+        arm("arm-virt-4-gicv3-el2", 4, gic=3, el2=True, note="starts at EL2 on GICv3: EL1 needs ICC_SRE_EL2"),
+        arm("arm-virt-8-gicv3-2sockets", 8, gic=3, smp="8,sockets=2,cores=4", note="cores numbered across affinity levels"),
         arm("arm-virt-12-gicv3", 12, gic=3, note="more cores than the kernel supports"),
         # Apple's hypervisor only offers GICv3.
         arm("arm-hvf-4", 4, gic=3, cpu="host", accel="hvf", note="real Apple cores, real memory ordering"),

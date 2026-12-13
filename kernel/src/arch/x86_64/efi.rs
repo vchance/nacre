@@ -31,6 +31,58 @@ struct SystemTable {
     std_err: *mut c_void,
     runtime_services: *mut c_void,
     boot_services: *mut BootServices,
+    table_count: usize,
+    tables: *const ConfigurationTable,
+}
+
+#[repr(C)]
+struct ConfigurationTable {
+    guid: Guid,
+    table: usize,
+}
+
+const ACPI_2: Guid = Guid(
+    0x8868_e871,
+    0xe4f1,
+    0x11d3,
+    [0xbc, 0x22, 0x00, 0x80, 0xc7, 0x3c, 0x81, 0x88],
+);
+const ACPI_1: Guid = Guid(
+    0xeb9d_2d30,
+    0x2d88,
+    0x11d3,
+    [0x9a, 0x16, 0x00, 0x90, 0x27, 0x3f, 0xc1, 0x4f],
+);
+
+/// The ACPI root pointer from the firmware's configuration tables, or 0.
+static RSDP: AtomicUsize = AtomicUsize::new(0);
+
+pub fn rsdp() -> usize {
+    RSDP.load(Relaxed)
+}
+
+/// # Safety
+/// `table` must be the firmware's system table, before boot services end.
+unsafe fn find_rsdp(table: *const SystemTable) {
+    // SAFETY: the firmware's array of `table_count` entries.
+    unsafe {
+        let (count, tables) = ((*table).table_count, (*table).tables);
+        if tables.is_null() || count > 4096 {
+            return;
+        }
+        let mut found = 0;
+        for i in 0..count {
+            let entry = &*tables.add(i);
+            if entry.guid == ACPI_2 {
+                found = entry.table;
+                break;
+            }
+            if entry.guid == ACPI_1 && found == 0 {
+                found = entry.table;
+            }
+        }
+        RSDP.store(found, Relaxed);
+    }
 }
 
 /// The services used here, with the unused ones between them as padding.
@@ -50,6 +102,7 @@ struct BootServices {
 }
 
 #[repr(C)]
+#[derive(PartialEq)]
 struct Guid(u32, u16, u16, [u8; 8]);
 
 const GRAPHICS_OUTPUT: Guid = Guid(
@@ -234,6 +287,7 @@ extern "efiapi" fn efi_main(image: *mut c_void, table: *mut SystemTable) -> Stat
     unsafe {
         let services = (*table).boot_services;
         ((*services).set_watchdog_timer)(0, 0, 0, core::ptr::null());
+        find_rsdp(table);
         find_screen(services);
         exit_boot_services(image, services);
     }

@@ -30,11 +30,25 @@ secondary_el1:
 .global secondary_spin_entry
 secondary_spin_entry:
     mrs     x0, mpidr_el1
-    and     x0, x0, #0xff
+    mov     x3, #0xffffff                // affinity levels 3 to 0
+    movk    x3, #0xff, lsl #32
+    and     x0, x0, x3
+    adrp    x4, CORE_MPIDR
+    add     x4, x4, :lo12:CORE_MPIDR
+    mov     x5, #0
+3:  cmp     x5, #{max}
+    b.hs    4f                           // not in the table: park
+    ldr     x6, [x4, x5, lsl #3]
+    add     x5, x5, #1
+    cmp     x6, x0
+    b.ne    3b
+    sub     x0, x5, #1
     mov     x1, #24                      // size_of Boot
     adrp    x2, SECONDARY_BOOT
     add     x2, x2, :lo12:SECONDARY_BOOT
     madd    x0, x0, x1, x2
     b       secondary_entry
+4:  wfe
+    b       4b
 
 .ltorg

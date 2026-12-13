@@ -1,6 +1,7 @@
 //! x86-64, loaded by UEFI firmware. The kernel leaves the firmware's boot
 //! services early and owns the CPU's tables and page tables from then on.
 
+mod acpi;
 mod efi;
 mod exception;
 mod font;

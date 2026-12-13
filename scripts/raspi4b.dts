@@ -24,9 +24,20 @@
 		stdout-path = "serial0:115200n8";
 	};
 
+	/*
+	 * QEMU rewrites the first memory node to end where the GPU's memory
+	 * starts, 0x3c000000, however much RAM there is (it has 2 GiB), and drops
+	 * other nodes named "memory". The kernel goes by device_type, so a node
+	 * of another name carries the rest, as a real Pi 4's tree does.
+	 */
 	memory@0 {
 		device_type = "memory";
-		reg = <0x0 0x0 0x80000000>;
+		reg = <0x0 0x0 0x3c000000>;
+	};
+
+	ram@40000000 {
+		device_type = "memory";
+		reg = <0x0 0x40000000 0x40000000>;
 	};
 
 	/* The firmware's boot stub holds the other cores in a spin table at 0xd8. */
