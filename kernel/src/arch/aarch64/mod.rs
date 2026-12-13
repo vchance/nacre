@@ -3,6 +3,7 @@
 mod exception;
 mod fdt;
 pub mod paging;
+mod smp;
 mod timer;
 mod user;
 
@@ -48,8 +49,17 @@ pub fn test_faults() {
 }
 
 pub use paging::free_memory;
-pub use timer::start as start_timer;
+pub use smp::{MAX_CORES, start_cores};
+pub use timer::{interrupt_core, start as start_timer};
 pub use user::{Context, run, sync_code};
+
+/// This core's number: affinity level 0 of its MPIDR, as on `virt`.
+fn core_id() -> usize {
+    let mpidr: u64;
+    // SAFETY: reading a register.
+    unsafe { asm!("mrs {}, mpidr_el1", out(reg) mpidr, options(nomem, nostack)) };
+    (mpidr & 0xff) as usize
+}
 
 pub fn protect_memory() {
     paging::init();

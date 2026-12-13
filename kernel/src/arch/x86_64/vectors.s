@@ -33,6 +33,12 @@ timer_stub:
     push 0x20
     jmp save_and_handle
 
+.global kick_stub
+kick_stub:
+    push 0
+    push 0xf0
+    jmp save_and_handle
+
 // Needs no acknowledgement.
 .global spurious_stub
 spurious_stub:

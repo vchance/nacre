@@ -4,11 +4,12 @@
 //! and r10, and results in rax, rdx and rsi.
 
 use core::arch::global_asm;
-use core::sync::atomic::{AtomicPtr, Ordering::Relaxed};
+use core::sync::atomic::{AtomicPtr, AtomicU64, Ordering::Relaxed};
 
 use crate::trap::Trap;
 
 use super::exception::{Frame, SYSTEM_CALL, USER_CODE_SELECTOR, USER_DATA_SELECTOR, decode};
+use super::smp::MAX_CORES;
 use super::timer;
 
 global_asm!(include_str!("user.s"));
@@ -40,20 +41,24 @@ impl Context {
     }
 }
 
-static CURRENT: AtomicPtr<Context> = AtomicPtr::new(core::ptr::null_mut());
+/// Per core: the program running there, and the kernel stack to return to.
+static CURRENT: [AtomicPtr<Context>; MAX_CORES] =
+    [const { AtomicPtr::new(core::ptr::null_mut()) }; MAX_CORES];
+static KERNEL_RSP: [AtomicU64; MAX_CORES] = [const { AtomicU64::new(0) }; MAX_CORES];
 
 unsafe extern "sysv64" {
-    fn enter_user(frame: *const Frame);
-    fn leave_user() -> !;
+    fn enter_user(frame: *const Frame, save_rsp: *mut u64);
+    fn leave_user(kernel_rsp: u64) -> !;
 }
 
 /// Runs the program until it traps.
 pub fn run(context: &mut Context) -> Trap {
     let pointer: *mut Context = context;
-    CURRENT.store(pointer, Relaxed);
+    let core = super::core_id();
+    CURRENT[core].store(pointer, Relaxed);
     // SAFETY: the frame returns to ring 3, where the active tables decide what
     // it can reach. `trapped` brings us back here.
-    unsafe { enter_user(&raw const (*pointer).frame) };
+    unsafe { enter_user(&raw const (*pointer).frame, KERNEL_RSP[core].as_ptr()) };
 
     let frame = &context.frame;
     let registers = &frame.registers;
@@ -67,7 +72,7 @@ pub fn run(context: &mut Context) -> Trap {
                 registers[Frame::R10],
             ],
         },
-        timer::VECTOR => Trap::Timer,
+        timer::VECTOR | timer::KICK => Trap::Interrupt,
         _ => Trap::Fault(decode(frame)),
     }
 }
@@ -77,8 +82,9 @@ pub fn run(context: &mut Context) -> Trap {
 pub fn trapped(frame: &Frame) -> ! {
     // SAFETY: only `run` enters ring 3, and it set `CURRENT` to its live context.
     unsafe {
-        (*CURRENT.load(Relaxed)).frame = *frame;
-        leave_user()
+        let core = super::core_id();
+        (*CURRENT[core].load(Relaxed)).frame = *frame;
+        leave_user(KERNEL_RSP[core].load(Relaxed))
     }
 }
 

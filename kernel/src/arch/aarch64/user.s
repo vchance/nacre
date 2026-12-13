@@ -1,7 +1,8 @@
 .section .text
 
-// enter_user(frame, stack): keeps the kernel's callee-saved registers and stack
-// pointer, then returns into the program. Comes back through leave_user.
+// enter_user(frame, stack, save_sp, exception_stack): saves the kernel's
+// callee-saved registers, stores its stack pointer at save_sp, then returns
+// into the program. Comes back through leave_user.
 .global enter_user
 enter_user:
     stp     x29, x30, [sp, #-96]!
@@ -10,15 +11,12 @@ enter_user:
     stp     x23, x24, [sp, #48]
     stp     x25, x26, [sp, #64]
     stp     x27, x28, [sp, #80]
-    adrp    x9, kernel_sp
     mov     x10, sp
-    str     x10, [x9, :lo12:kernel_sp]
+    str     x10, [x2]
 
     // The program uses SP_EL0; its exceptions start on an empty exception stack.
     msr     spsel, #1
-    adrp    x9, __exception_stack_top
-    add     x9, x9, :lo12:__exception_stack_top
-    mov     sp, x9
+    mov     sp, x3
     msr     sp_el0, x1
     ldp     x9, x10, [x0, #248]
     msr     elr_el1, x9
@@ -41,12 +39,11 @@ enter_user:
     ldp     x0, x1, [x0]
     eret
 
+// leave_user(kernel_sp): back onto the kernel stack, returning from enter_user.
 .global leave_user
 leave_user:
     msr     spsel, #0
-    adrp    x9, kernel_sp
-    ldr     x10, [x9, :lo12:kernel_sp]
-    mov     sp, x10
+    mov     sp, x0
     ldp     x19, x20, [sp, #16]
     ldp     x21, x22, [sp, #32]
     ldp     x23, x24, [sp, #48]
@@ -54,8 +51,3 @@ leave_user:
     ldp     x27, x28, [sp, #80]
     ldp     x29, x30, [sp], #96
     ret
-
-.section .bss
-.balign 8
-kernel_sp:
-    .quad 0

@@ -1,5 +1,5 @@
-//! The generic timer's virtual timer, delivered through a GICv2, as on QEMU
-//! `virt` with `gic-version=2`.
+//! The generic timer's virtual timer, and interrupts between cores, through a
+//! GICv2 as on QEMU `virt` with `gic-version=2`.
 
 use core::arch::asm;
 
@@ -10,6 +10,8 @@ pub const GIC: (usize, usize) = (DISTRIBUTOR, CPU_INTERFACE + 0x1_0000);
 
 /// The EL1 virtual timer's private interrupt.
 const TIMER_INTERRUPT: u32 = 27;
+/// The software interrupt one core sends another.
+const KICK: u32 = 0;
 const SPURIOUS: u32 = 1023;
 const TICKS_PER_SECOND: u64 = 100;
 
@@ -39,12 +41,21 @@ fn rearm() {
     }
 }
 
-/// Call once, with interrupts masked; they arrive only while a program runs.
+/// Core 0, once, with interrupts masked: the shared distributor, then this
+/// core's part. Interrupts arrive only while a program runs.
 pub fn start() {
     write(DISTRIBUTOR, 1);
-    write(DISTRIBUTOR + 0x100, 1 << TIMER_INTERRUPT);
-    // SAFETY: the priority registers are byte accessible.
-    unsafe { ((DISTRIBUTOR + 0x400 + TIMER_INTERRUPT as usize) as *mut u8).write_volatile(0x80) };
+    start_core();
+}
+
+/// Every core: its timer, and its banked share of the distributor and CPU
+/// interface.
+pub fn start_core() {
+    write(DISTRIBUTOR + 0x100, 1 << TIMER_INTERRUPT | 1 << KICK);
+    for id in [TIMER_INTERRUPT, KICK] {
+        // SAFETY: the priority registers are byte accessible.
+        unsafe { ((DISTRIBUTOR + 0x400 + id as usize) as *mut u8).write_volatile(0x80) };
+    }
     // Accept every priority, then turn the CPU interface on.
     write(CPU_INTERFACE + 0x004, 0xff);
     write(CPU_INTERFACE, 1);
@@ -53,12 +64,22 @@ pub fn start() {
 
 /// Acknowledges the pending interrupt.
 pub fn interrupt() {
-    let id = read(CPU_INTERFACE + 0x00c) & 0x3ff;
+    let acknowledged = read(CPU_INTERFACE + 0x00c);
+    let id = acknowledged & 0x3ff;
     if id == SPURIOUS {
         return;
     }
     if id == TIMER_INTERRUPT {
         rearm();
     }
-    write(CPU_INTERFACE + 0x010, id);
+    // For a software interrupt the value also names the sender: write it whole.
+    write(CPU_INTERFACE + 0x010, acknowledged);
+}
+
+/// Interrupts `core`, which takes it as soon as it runs a program.
+pub fn interrupt_core(core: usize) {
+    // SAFETY: a barrier only, so page table writes come before the interrupt.
+    unsafe { asm!("dsb ish", options(nostack)) };
+    // On `virt`, a core's CPU interface number is its core number.
+    write(DISTRIBUTOR + 0xf00, 1 << (16 + core) | KICK);
 }

@@ -1,7 +1,8 @@
 .section .text
 
-// enter_user(frame): keeps the kernel's callee-saved registers and stack
-// pointer, then returns into the program. Comes back through leave_user.
+// enter_user(frame, save_rsp): saves the kernel's callee-saved registers,
+// stores its stack pointer at save_rsp, then returns into the program. Comes
+// back through leave_user.
 .global enter_user
 enter_user:
     push rbp
@@ -10,7 +11,7 @@ enter_user:
     push r13
     push r14
     push r15
-    mov [rip + kernel_rsp], rsp
+    mov [rsi], rsp
     push qword ptr [rdi + 168]
     push qword ptr [rdi + 160]
     push qword ptr [rdi + 152]
@@ -33,9 +34,10 @@ enter_user:
     mov rdi, [rdi + 72]
     iretq
 
+// leave_user(kernel_rsp): back onto the kernel stack, returning from enter_user.
 .global leave_user
 leave_user:
-    mov rsp, [rip + kernel_rsp]
+    mov rsp, rdi
     pop r15
     pop r14
     pop r13
@@ -44,8 +46,4 @@ leave_user:
     pop rbp
     ret
 
-.section .data
-.balign 8
-kernel_rsp:
-    .quad 0
 .section .text

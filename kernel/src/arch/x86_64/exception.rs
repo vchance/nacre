@@ -5,6 +5,7 @@ use core::fmt;
 
 use crate::fault::{self, Access, Action, Fault};
 
+use super::smp::MAX_CORES;
 use super::{timer, user};
 
 global_asm!(include_str!("vectors.s"));
@@ -19,7 +20,7 @@ pub const SYSTEM_CALL: u64 = 0x80;
 
 /// Null, kernel code and data, user code and data, and two slots for the task
 /// state segment.
-static mut GDT: [u64; 7] = [
+const GDT: [u64; 7] = [
     0,
     0x00af_9a00_0000_ffff,
     0x00cf_9200_0000_ffff,
@@ -28,6 +29,9 @@ static mut GDT: [u64; 7] = [
     0,
     0,
 ];
+
+/// Each core has its own, for its own task state segment.
+static mut GDTS: [[u64; 7]; MAX_CORES] = [GDT; MAX_CORES];
 
 const TASK_SELECTOR: u16 = 0x28;
 
@@ -43,19 +47,22 @@ struct TaskState {
     io_map: u16,
 }
 
-static mut TASK: TaskState = TaskState {
-    reserved0: 0,
-    privilege_stacks: [0; 3],
-    reserved1: 0,
-    interrupt_stacks: [0; 7],
-    reserved2: [0; 5],
-    io_map: size_of::<TaskState>() as u16,
-};
+static mut TASKS: [TaskState; MAX_CORES] = [const {
+    TaskState {
+        reserved0: 0,
+        privilege_stacks: [0; 3],
+        reserved1: 0,
+        interrupt_stacks: [0; 7],
+        reserved2: [0; 5],
+        io_map: size_of::<TaskState>() as u16,
+    }
+}; MAX_CORES];
 
 #[repr(C, align(16))]
 struct FaultStack([u8; 16 * 1024]);
 
-static mut FAULT_STACK: FaultStack = FaultStack([0; 16 * 1024]);
+static mut FAULT_STACKS: [FaultStack; MAX_CORES] =
+    [const { FaultStack([0; 16 * 1024]) }; MAX_CORES];
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -93,6 +100,7 @@ unsafe extern "C" {
     fn system_call_stub();
     fn timer_stub();
     fn spurious_stub();
+    fn kick_stub();
 }
 
 /// Saved state, in the layout `vectors.s` and the CPU push it.
@@ -148,24 +156,25 @@ impl fmt::Display for Frame {
     }
 }
 
-/// Call once, on one core, with interrupts off.
-pub fn init() {
+/// Call once on each core, with interrupts off; core 0 first, which also
+/// builds the shared interrupt table.
+pub fn init(core: usize) {
     // SAFETY: nothing else touches the tables, which live for ever. The new
     // selectors describe the same flat memory the firmware used.
     unsafe {
-        TASK.interrupt_stacks[0] = (&raw mut FAULT_STACK).add(1) as u64;
-        TASK.privilege_stacks[0] = (&raw mut FAULT_STACK).add(1) as u64;
-        let base = (&raw const TASK) as u64;
+        TASKS[core].interrupt_stacks[0] = (&raw mut FAULT_STACKS[core]).add(1) as u64;
+        TASKS[core].privilege_stacks[0] = (&raw mut FAULT_STACKS[core]).add(1) as u64;
+        let base = (&raw const TASKS[core]) as u64;
         // Present, available 64-bit task state segment.
-        GDT[5] = (size_of::<TaskState>() as u64 - 1)
+        GDTS[core][5] = (size_of::<TaskState>() as u64 - 1)
             | ((base & 0x00ff_ffff) << 16)
             | (0x89 << 40)
             | ((base & 0xff00_0000) << 32);
-        GDT[6] = base >> 32;
+        GDTS[core][6] = base >> 32;
 
         let gdt = TablePointer {
             limit: size_of::<[u64; 7]>() as u16 - 1,
-            base: (&raw const GDT) as u64,
+            base: (&raw const GDTS[core]) as u64,
         };
         asm!(
             "lgdt [{gdt}]",
@@ -186,46 +195,49 @@ pub fn init() {
         );
         asm!("ltr {0:x}", in(reg) TASK_SELECTOR, options(nostack));
 
-        let idt = &mut *(&raw mut IDT);
-        let stubs = &*(&raw const exception_stubs);
-        for (vector, (gate, &handler)) in idt.iter_mut().zip(stubs).enumerate() {
-            *gate = Gate {
-                offset_low: handler as u16,
-                selector: CODE_SELECTOR,
-                // Double and page faults run on the separate stack.
-                stack_table: u8::from(vector == 8 || vector == 14),
-                // Present, ring 0, interrupt gate.
-                kind: 0x8e,
-                offset_middle: (handler >> 16) as u16,
-                offset_high: (handler >> 32) as u32,
-                reserved: 0,
-            };
-        }
-        // As the others, but a program is allowed to raise it (ring 3).
-        let handler = system_call_stub as *const () as u64;
-        idt[SYSTEM_CALL as usize] = Gate {
-            offset_low: handler as u16,
-            selector: CODE_SELECTOR,
-            stack_table: 0,
-            kind: 0xee,
-            offset_middle: (handler >> 16) as u16,
-            offset_high: (handler >> 32) as u32,
-            reserved: 0,
-        };
-        for (vector, stub) in [
-            (timer::VECTOR, timer_stub as *const ()),
-            (timer::SPURIOUS, spurious_stub as *const ()),
-        ] {
-            let handler = stub as u64;
-            idt[vector as usize] = Gate {
+        if core == 0 {
+            let idt = &mut *(&raw mut IDT);
+            let stubs = &*(&raw const exception_stubs);
+            for (vector, (gate, &handler)) in idt.iter_mut().zip(stubs).enumerate() {
+                *gate = Gate {
+                    offset_low: handler as u16,
+                    selector: CODE_SELECTOR,
+                    // Double and page faults run on the separate stack.
+                    stack_table: u8::from(vector == 8 || vector == 14),
+                    // Present, ring 0, interrupt gate.
+                    kind: 0x8e,
+                    offset_middle: (handler >> 16) as u16,
+                    offset_high: (handler >> 32) as u32,
+                    reserved: 0,
+                };
+            }
+            // As the others, but a program is allowed to raise it (ring 3).
+            let handler = system_call_stub as *const () as u64;
+            idt[SYSTEM_CALL as usize] = Gate {
                 offset_low: handler as u16,
                 selector: CODE_SELECTOR,
                 stack_table: 0,
-                kind: 0x8e,
+                kind: 0xee,
                 offset_middle: (handler >> 16) as u16,
                 offset_high: (handler >> 32) as u32,
                 reserved: 0,
             };
+            for (vector, stub) in [
+                (timer::VECTOR, timer_stub as *const ()),
+                (timer::SPURIOUS, spurious_stub as *const ()),
+                (timer::KICK, kick_stub as *const ()),
+            ] {
+                let handler = stub as u64;
+                idt[vector as usize] = Gate {
+                    offset_low: handler as u16,
+                    selector: CODE_SELECTOR,
+                    stack_table: 0,
+                    kind: 0x8e,
+                    offset_middle: (handler >> 16) as u16,
+                    offset_high: (handler >> 32) as u32,
+                    reserved: 0,
+                };
+            }
         }
         let pointer = TablePointer {
             limit: size_of::<[Gate; 256]>() as u16 - 1,
@@ -258,7 +270,7 @@ pub fn decode(frame: &Frame) -> Fault {
 
 #[unsafe(no_mangle)]
 extern "sysv64" fn arch_exception(frame: &mut Frame) {
-    let timer = frame.vector == timer::VECTOR;
+    let timer = matches!(frame.vector, timer::VECTOR | timer::KICK);
     if timer {
         timer::interrupt();
     }

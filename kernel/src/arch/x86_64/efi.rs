@@ -108,22 +108,53 @@ static ENTRY_SIZE: AtomicUsize = AtomicUsize::new(0);
 
 /// Passes each range of unused RAM below 4 GiB to `add`, from the final memory
 /// map: conventional memory and what boot services no longer need.
-pub fn free_memory(add: fn(usize, usize)) {
-    const BOOT_SERVICES_CODE: u32 = 3;
-    const BOOT_SERVICES_DATA: u32 = 4;
-    const CONVENTIONAL: u32 = 7;
+/// A free page below 1 MiB, for starting the other cores; `free_memory` leaves
+/// it out. 0 if there is none.
+static LOW_PAGE: AtomicUsize = AtomicUsize::new(0);
 
+const CONVENTIONAL: u32 = 7;
+
+fn map_entries() -> impl Iterator<Item = &'static [u64]> {
     let entry_words = ENTRY_SIZE.load(Relaxed) / 8;
     let words = MAP_SIZE.load(Relaxed) / 8;
     // SAFETY: written only before boot services were left.
     let map = unsafe { &*(&raw const MEMORY_MAP) };
-    for entry in map[..words].chunks_exact(entry_words) {
+    map[..words].chunks_exact(entry_words)
+}
+
+/// Picks and reserves the low page, from memory nothing else uses.
+pub fn reserve_low_page() -> Option<usize> {
+    for entry in map_entries() {
         // Type, physical start, virtual start, page count, attributes.
+        let (start, end) = (
+            entry[1] as usize,
+            entry[1] as usize + entry[3] as usize * 4096,
+        );
+        let page = start.max(4096);
+        if entry[0] as u32 == CONVENTIONAL && page + 4096 <= end.min(1 << 20) {
+            LOW_PAGE.store(page, Relaxed);
+            return Some(page);
+        }
+    }
+    None
+}
+
+pub fn free_memory(add: fn(usize, usize)) {
+    const BOOT_SERVICES_CODE: u32 = 3;
+    const BOOT_SERVICES_DATA: u32 = 4;
+
+    let low = LOW_PAGE.load(Relaxed);
+    for entry in map_entries() {
         let kind = entry[0] as u32;
         if matches!(kind, BOOT_SERVICES_CODE | BOOT_SERVICES_DATA | CONVENTIONAL) {
             let start = entry[1] as usize;
-            let end = start + entry[3] as usize * 4096;
-            add(start, end.min(1 << 32));
+            let end = (start + entry[3] as usize * 4096).min(1 << 32);
+            if low != 0 && (start..end).contains(&low) {
+                add(start, low);
+                add(low + 4096, end);
+            } else {
+                add(start, end);
+            }
         }
     }
 }
@@ -208,7 +239,7 @@ extern "efiapi" fn efi_main(image: *mut c_void, table: *mut SystemTable) -> Stat
 }
 
 extern "sysv64" fn start() -> ! {
-    exception::init();
+    exception::init(0);
     screen::clear();
     crate::kmain::kmain()
 }

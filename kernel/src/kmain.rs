@@ -2,13 +2,16 @@
 #![forbid(unsafe_code)]
 
 use core::fmt::Write;
+use core::sync::atomic::Ordering::{Acquire, Release};
+use core::sync::atomic::{AtomicBool, AtomicUsize};
 
 use crate::arch;
 use crate::cap::{ObjectId, Rights, rights};
 use crate::frames;
 use crate::mm::PAGE;
 use crate::object::Object;
-use crate::process::Scheduler;
+use crate::process::{self, Scheduler};
+use crate::sync::SpinLock;
 
 /// Programs from the `user` crate, built by `build.rs` for this architecture.
 mod programs {
@@ -18,7 +21,13 @@ mod programs {
     pub const INTRUDER: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/intruder"));
 }
 
-/// Entered once, on one core, after the architecture code has set up a stack.
+static SCHEDULER: SpinLock<Option<Scheduler>> = SpinLock::new(None);
+/// Set once the scheduler holds the programs, so the other cores may start.
+static STARTED: AtomicBool = AtomicBool::new(false);
+/// Cores other than core 0 that have run out of work.
+static FINISHED: AtomicUsize = AtomicUsize::new(0);
+
+/// Entered once, on core 0, after the architecture code has set up a stack.
 pub fn kmain() -> ! {
     // A failed console write has nowhere to be reported.
     let _ = writeln!(arch::Console, "hello from newos ({})", arch::NAME);
@@ -28,9 +37,19 @@ pub fn kmain() -> ! {
     arch::free_memory(frames::add);
     let free = frames::free_count() * PAGE >> 20;
     let _ = writeln!(arch::Console, "{free} MiB free");
+    arch::start_timer();
+    let cores = arch::start_cores();
+    let _ = writeln!(arch::Console, "{cores} cores running");
 
     let before = frames::free_count();
-    run_programs();
+    // Built in place: the scheduler is large, and copies of it would fill the stack.
+    load_programs(SCHEDULER.lock().insert(Scheduler::new()));
+    STARTED.store(true, Release);
+    process::run_core(&SCHEDULER, 0);
+    while FINISHED.load(Acquire) < cores - 1 {
+        core::hint::spin_loop();
+    }
+    drop(SCHEDULER.lock().take());
     assert_eq!(frames::free_count(), before, "a program's memory leaked");
     let _ = writeln!(
         arch::Console,
@@ -46,8 +65,17 @@ pub fn kmain() -> ! {
     arch::halt()
 }
 
-fn run_programs() {
-    let mut scheduler = Scheduler::new();
+/// Entered by every other core once the architecture code has set it up.
+pub fn secondary(core: usize) -> ! {
+    while !STARTED.load(Acquire) {
+        core::hint::spin_loop();
+    }
+    process::run_core(&SCHEDULER, core);
+    FINISHED.fetch_add(1, Release);
+    arch::halt()
+}
+
+fn load_programs(scheduler: &mut Scheduler) {
     let channel = scheduler.create(Object::Endpoint);
     let ring = scheduler.create(Object::memory(1).expect("out of memory"));
     let ready = scheduler.create(Object::notification());
@@ -86,8 +114,6 @@ fn run_programs() {
             let _ = writeln!(arch::Console, "[kernel] could not start {name}: {error}");
         }
     }
-    arch::start_timer();
-    scheduler.run();
 }
 
 /// Takes every frame, which writes to all free memory, then gives one back and

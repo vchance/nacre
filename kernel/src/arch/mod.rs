@@ -8,6 +8,9 @@
 //! * `Context` and `run(context)`: a program's registers, and running it until
 //!   it traps. `sync_code` makes freshly written instructions runnable.
 //! * `start_timer()`: interrupt programs regularly, so none can keep the CPU.
+//! * `MAX_CORES`, `start_cores()`: start the other cores, each of which calls
+//!   `kmain::secondary`; returns how many cores run.
+//! * `interrupt_core(core)`: make that core leave the program it runs.
 //! * `halt()`: stop this core for good.
 //! * `test_faults()` (with the `fault-test` feature): fault on purpose.
 //! * a boot entry point, and fault decoding that calls `fault::handle`.

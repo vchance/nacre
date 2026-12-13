@@ -12,6 +12,7 @@ mod mm;
 mod object;
 mod process;
 mod space;
+mod sync;
 mod trap;
 
 #[panic_handler]

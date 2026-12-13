@@ -1,0 +1,114 @@
+//! Starting the other cores. INIT and start-up interrupts send each to a small
+//! 16-bit routine in low memory (`trampoline.s`), which switches it straight to
+//! 64-bit mode on the kernel's tables and calls `ap_entry`.
+//!
+//! Only core 0's stack has a guard page; the others do not yet.
+
+use core::arch::{asm, global_asm};
+use core::sync::atomic::{AtomicU32, AtomicUsize, Ordering::Acquire, Ordering::Relaxed};
+
+use super::{exception, timer};
+
+pub const MAX_CORES: usize = 8;
+const STACK_SHIFT: usize = 16;
+
+#[repr(C, align(16))]
+struct Stack([u8; 1 << STACK_SHIFT]);
+
+/// Core k uses entry k - 1.
+static mut STACKS: [Stack; MAX_CORES - 1] = [const { Stack([0; 1 << STACK_SHIFT]) }; MAX_CORES - 1];
+/// Cores that reached 64-bit mode, counting any beyond `MAX_CORES`.
+static COUNT: AtomicU32 = AtomicU32::new(0);
+/// The low page holding the start-up routine, or 0 if there is none.
+static PAGE: AtomicUsize = AtomicUsize::new(0);
+
+global_asm!(include_str!("trampoline.s"));
+global_asm!(
+    include_str!("smp.s"),
+    count = sym COUNT,
+    stacks = sym STACKS,
+    entry = sym ap_entry,
+    max = const MAX_CORES,
+    stack_shift = const STACK_SHIFT,
+);
+
+unsafe extern "C" {
+    static trampoline_start: u8;
+    static trampoline_end: u8;
+    static trampoline_target: u8;
+    fn ap_long_mode();
+}
+
+fn read_cr(number: u8) -> u64 {
+    let value: u64;
+    // SAFETY: reading control registers.
+    unsafe {
+        match number {
+            0 => asm!("mov {}, cr0", out(reg) value, options(nomem, nostack)),
+            _ => asm!("mov {}, cr4", out(reg) value, options(nomem, nostack)),
+        }
+    }
+    value
+}
+
+/// Copies the start-up routine to `page` with what new cores need to reach the
+/// kernel's tables at `root`.
+///
+/// # Safety
+/// `page` must be below 1 MiB, unused, kept out of the allocator, writable
+/// through the active tables, and mapped as code in the tables at `root`.
+pub unsafe fn prepare(page: usize, root: usize) {
+    let start = (&raw const trampoline_start) as usize;
+    let length = (&raw const trampoline_end) as usize - start;
+    let target = (&raw const trampoline_target) as usize - start;
+    let entry = ap_long_mode as *const () as usize;
+    assert!(page < 1 << 20 && root < 1 << 32 && entry < 1 << 32);
+
+    let (low, high): (u32, u32);
+    // SAFETY: reading EFER.
+    unsafe {
+        asm!("rdmsr", in("ecx") 0xc000_0080u32, out("eax") low, out("edx") high, options(nomem, nostack))
+    };
+    let efer = u64::from(high) << 32 | u64::from(low);
+    // No PCID; write-protect and no-execute on, as `paging::init` sets them.
+    let cr4 = read_cr(4) & !(1 << 17);
+    let cr0 = read_cr(0) | 1 << 16;
+    let efer = (efer | 1 << 11) & !(1 << 10);
+
+    // SAFETY: the caller's promise; every write stays inside the page.
+    unsafe {
+        let base = page as *mut u8;
+        core::ptr::copy_nonoverlapping(start as *const u8, base, length);
+        let put = |offset: usize, value: u32| (base.add(offset) as *mut u32).write_unaligned(value);
+        put(34, page as u32 + 8);
+        put(40, root as u32);
+        put(44, cr4 as u32);
+        put(48, cr0 as u32);
+        put(52, efer as u32);
+        put(target, entry as u32);
+    }
+    PAGE.store(page, Relaxed);
+}
+
+/// Core 0, once: starts the other cores, up to `MAX_CORES`, and returns how
+/// many cores run in all.
+pub fn start_cores() -> usize {
+    let page = PAGE.load(Relaxed);
+    if page == 0 {
+        return 1;
+    }
+    timer::wake_others(page);
+    // Wait until no more cores arrive.
+    let mut seen = u32::MAX;
+    while COUNT.load(Acquire) != seen {
+        seen = COUNT.load(Acquire);
+        timer::delay_us(50_000);
+    }
+    1 + (seen as usize).min(MAX_CORES - 1)
+}
+
+extern "sysv64" fn ap_entry(core: u32) -> ! {
+    exception::init(core as usize);
+    timer::start_core(core as usize);
+    crate::kmain::secondary(core as usize)
+}

@@ -1,5 +1,8 @@
-//! Processes, their system calls, and a round-robin scheduler, on one core.
-//! Portable.
+//! Processes, their system calls, and a round-robin scheduler shared by every
+//! core. Portable.
+//!
+//! One lock covers all kernel work; programs themselves run on all cores at
+//! once. The design's per-core run queues (ARCHITECTURE.md section 8) come later.
 //!
 //! Capabilities name three kinds of object (see `object.rs`). Endpoints carry a
 //! word and, optionally, a capability. Bulk data goes through rings in shared
@@ -9,6 +12,8 @@
 #![forbid(unsafe_code)]
 
 use core::fmt::{self, Write};
+use core::sync::atomic::AtomicBool;
+use core::sync::atomic::Ordering::{Acquire, Relaxed, Release};
 
 use crate::arch::{self, Context, Trap};
 use crate::cap::{self, Capability, ObjectId, Rights, rights};
@@ -16,6 +21,7 @@ use crate::elf;
 use crate::mm::{Kind, PAGE};
 use crate::object::{Object, Objects};
 use crate::space::{AddressSpace, USER_BASE, USER_END};
+use crate::sync::SpinLock;
 
 const MAX_PROCESSES: usize = 8;
 const MAX_MAPPINGS: usize = 4;
@@ -112,7 +118,12 @@ struct Mapping {
 struct Process {
     name: &'static str,
     space: AddressSpace,
-    context: Context,
+    /// Taken out while the process runs on a core.
+    context: Option<Context>,
+    /// The core running it, if any.
+    core: Option<usize>,
+    /// Every core it has run on, one bit each.
+    cores: u64,
     capabilities: cap::Table,
     mappings: [Option<Mapping>; MAX_MAPPINGS],
     state: State,
@@ -136,6 +147,74 @@ pub struct Scheduler {
     objects: Objects,
     last_id: u64,
     clock: u64,
+    /// Where the round-robin search starts.
+    next: usize,
+}
+
+/// Cores in a program right now. Cleared only after the core has switched back
+/// to the kernel's tables, so it then holds no stale entries for that program.
+static IN_USER: [AtomicBool; arch::MAX_CORES] = [const { AtomicBool::new(false) }; arch::MAX_CORES];
+
+struct Run {
+    index: usize,
+    root: usize,
+    context: Context,
+}
+
+enum Next {
+    Run(Run),
+    /// Nothing is ready, but programs run elsewhere and may wake others.
+    Idle,
+    Done,
+}
+
+/// Prints a set of cores as "0, 2".
+struct Cores(u64);
+
+impl fmt::Display for Cores {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut first = true;
+        for core in (0..64).filter(|core| self.0 & (1 << core) != 0) {
+            write!(f, "{}{core}", if first { "" } else { ", " })?;
+            first = false;
+        }
+        Ok(())
+    }
+}
+
+/// Each core runs this until no process is left.
+pub fn run_core(scheduler: &SpinLock<Option<Scheduler>>, core: usize) {
+    let kernel = arch::paging::active_root();
+    loop {
+        let next = scheduler
+            .lock()
+            .as_mut()
+            .expect("no scheduler")
+            .take_next(core);
+        let Run {
+            index,
+            root,
+            mut context,
+        } = match next {
+            Next::Run(run) => run,
+            Next::Idle => {
+                for _ in 0..256 {
+                    core::hint::spin_loop();
+                }
+                continue;
+            }
+            Next::Done => return,
+        };
+        arch::paging::switch(root);
+        let trap = arch::run(&mut context);
+        arch::paging::switch(kernel);
+        IN_USER[core].store(false, Release);
+        scheduler
+            .lock()
+            .as_mut()
+            .expect("no scheduler")
+            .finish(index, context, trap);
+    }
 }
 
 impl Scheduler {
@@ -145,6 +224,7 @@ impl Scheduler {
             objects: Objects::new(),
             last_id: 0,
             clock: 0,
+            next: 0,
         }
     }
 
@@ -205,7 +285,9 @@ impl Scheduler {
         self.processes[index] = Some(Process {
             name,
             space,
-            context: Context::new(entry, STACK_TOP, argument),
+            context: Some(Context::new(entry, STACK_TOP, argument)),
+            core: None,
+            cores: 0,
             capabilities: table,
             mappings: [None; MAX_MAPPINGS],
             state: State::Ready,
@@ -214,23 +296,28 @@ impl Scheduler {
         Ok(())
     }
 
-    /// Runs until no process is ready. Processes still waiting then can never
-    /// continue, and are stopped.
-    pub fn run(&mut self) {
-        let kernel = arch::paging::active_root();
-        let mut next = 0;
-        while let Some(i) = self.next_ready(next) {
-            next = i + 1;
+    fn take_next(&mut self, core: usize) -> Next {
+        if let Some(i) = self.next_ready(self.next) {
+            self.next = i + 1;
             let process = self.process(i);
-            arch::paging::switch(process.space.root());
-            let trap = arch::run(&mut process.context);
-            arch::paging::switch(kernel);
-            match trap {
-                Trap::Timer => self.process(i).preemptions += 1,
-                Trap::Fault(fault) => self.end(i, format_args!("killed: {fault:x?}")),
-                Trap::Syscall { number, args } => self.syscall(i, number, args),
-            }
+            process.core = Some(core);
+            process.cores |= 1 << core;
+            let context = process
+                .context
+                .take()
+                .expect("a ready process has its context");
+            let root = process.space.root();
+            IN_USER[core].store(true, Relaxed);
+            return Next::Run(Run {
+                index: i,
+                root,
+                context,
+            });
         }
+        if self.processes.iter().flatten().any(|p| p.core.is_some()) {
+            return Next::Idle;
+        }
+        // Nothing runs and nothing is ready: whatever still waits never continues.
         for i in 0..MAX_PROCESSES {
             if self.processes[i].is_some() {
                 self.end(
@@ -239,12 +326,35 @@ impl Scheduler {
                 );
             }
         }
+        Next::Done
+    }
+
+    fn finish(&mut self, i: usize, context: Context, trap: Trap) {
+        let process = self.process(i);
+        process.context = Some(context);
+        process.core = None;
+        match trap {
+            Trap::Interrupt => process.preemptions += 1,
+            Trap::Fault(fault) => self.end(i, format_args!("killed: {fault:x?}")),
+            Trap::Syscall { number, args } => self.syscall(i, number, args),
+        }
+    }
+
+    /// Makes sure no core can still reach pages just unmapped from process `p`.
+    /// Its core leaves the program at once and holds no stale entries after.
+    fn shootdown(&self, p: usize) {
+        if let Some(core) = self.processes[p].as_ref().and_then(|p| p.core) {
+            arch::interrupt_core(core);
+            while IN_USER[core].load(Acquire) {
+                core::hint::spin_loop();
+            }
+        }
     }
 
     fn next_ready(&self, from: usize) -> Option<usize> {
         (0..MAX_PROCESSES)
             .map(|k| (from + k) % MAX_PROCESSES)
-            .find(|&i| matches!(self.state(i), Some(State::Ready)))
+            .find(|&i| matches!(&self.processes[i], Some(p) if matches!(p.state, State::Ready) && p.context.is_some()))
     }
 
     fn process(&mut self, i: usize) -> &mut Process {
@@ -256,7 +366,11 @@ impl Scheduler {
     }
 
     fn reply(&mut self, i: usize, values: [u64; 3]) {
-        self.process(i).context.set_result(values);
+        self.process(i)
+            .context
+            .as_mut()
+            .expect("process is running")
+            .set_result(values);
     }
 
     fn wake(&mut self, i: usize, values: [u64; 3]) {
@@ -278,8 +392,12 @@ impl Scheduler {
         let reply = match number {
             call::WRITE => self.write(i, a, b),
             call::EXIT => {
-                let preemptions = self.process(i).preemptions;
-                return self.end(i, format_args!("exited, preempted {preemptions} times"));
+                let process = self.process(i);
+                let (preemptions, cores) = (process.preemptions, Cores(process.cores));
+                return self.end(
+                    i,
+                    format_args!("exited, preempted {preemptions} times, ran on cores {cores}"),
+                );
             }
             call::SEND => self.send(i, a, b, c, d),
             call::RECEIVE => self.receive(i, a),
@@ -562,13 +680,17 @@ impl Scheduler {
         };
         for k in 0..MAX_MAPPINGS {
             let process = self.process(p);
-            if let Some(mapping) = process.mappings[k].filter(|m| m.capability == capability.id) {
-                for page in 0..mapping.pages {
-                    process.space.unmap(mapping.address + page * PAGE);
-                }
-                process.mappings[k] = None;
-                self.release(mapping.object);
+            let Some(mapping) = process.mappings[k].filter(|m| m.capability == capability.id)
+            else {
+                continue;
+            };
+            for page in 0..mapping.pages {
+                process.space.unmap(mapping.address + page * PAGE);
             }
+            process.mappings[k] = None;
+            // Before the pages can be freed, no core may still reach them.
+            self.shootdown(p);
+            self.release(mapping.object);
         }
         for process in self.processes.iter_mut().flatten() {
             process

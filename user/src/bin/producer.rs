@@ -7,7 +7,7 @@ use core::fmt::Write;
 
 use user::channel::Producer;
 use user::rights::{READ, SIGNAL, WAIT, WRITE};
-use user::{Line, RING, map, println, revoke, send, send_capability};
+use user::{Line, RING, map, println, revoke, send_capability};
 
 // Capability slots the kernel fills in; they must match `kmain.rs`.
 const CHANNEL: u64 = 0;
@@ -42,5 +42,4 @@ fn main(_: usize) {
 
     let revoked = revoke(MEMORY).expect("revoke");
     println!("producer: all {MESSAGES} delivered; revoked {revoked} capability to the shared page");
-    send(CHANNEL, 1).expect("send");
 }

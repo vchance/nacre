@@ -1,6 +1,7 @@
 //! AArch64 page table bits, and turning the MMU on.
 
 use core::arch::asm;
+use core::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
 use crate::frames;
 use crate::mm::{Kind, Mapper, PAGE, Region, Table};
@@ -148,11 +149,24 @@ pub fn init() {
         mapper.map(Region { start, end, kind });
     }
 
+    ROOT.store(mapper.root(), Relaxed);
+    enable(mapper.root());
+}
+
+static ROOT: AtomicUsize = AtomicUsize::new(0);
+
+/// The kernel's tables, once `init` has built them.
+pub fn kernel_root() -> usize {
+    ROOT.load(Relaxed)
+}
+
+/// Turns this core's MMU on with the kernel's tables at `root`.
+pub fn enable(root: usize) {
     // Normal write-back memory at index 0, device (nGnRnE) at index 1.
     let mair: u64 = 0x00ff;
     // 48-bit addresses through TTBR0 only, 4 KiB pages, cacheable table walks.
     let tcr: u64 = 16 | (1 << 8) | (1 << 10) | (0b11 << 12) | (1 << 23);
-    // SAFETY: the tables identity map the code, stack and devices in use.
+    // SAFETY: the tables identity map the code, stacks and devices in use.
     unsafe {
         let features: u64;
         asm!("mrs {}, id_aa64mmfr0_el1", out(reg) features, options(nomem, nostack));
@@ -172,7 +186,7 @@ pub fn init() {
             "isb",
             mair = in(reg) mair,
             tcr = in(reg) tcr | (physical_size << 32),
-            root = in(reg) mapper.root(),
+            root = in(reg) root,
             // MMU, data and instruction caches, and write-implies-no-execute.
             set = in(reg) (1u64 << 0) | (1 << 2) | (1 << 12) | (1 << 19),
             tmp = out(reg) _,

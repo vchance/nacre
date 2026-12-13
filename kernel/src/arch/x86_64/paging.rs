@@ -4,7 +4,7 @@ use core::arch::asm;
 
 use crate::mm::{Kind, Mapper, PAGE, Region, Table};
 
-use super::{efi, screen};
+use super::{efi, screen, smp};
 
 const PRESENT: u64 = 1;
 const WRITABLE: u64 = 1 << 1;
@@ -135,12 +135,24 @@ pub fn init() {
 
     // The rest of the first 4 GiB holds RAM and devices; the firmware's memory
     // type registers keep the devices uncached. Page 0 stays unmapped.
-    for (start, end) in [(PAGE, image_start), (image_end, FOUR_GIB)] {
-        mapper.map(Region {
-            start,
-            end,
-            kind: Kind::Data,
-        });
+    let low = efi::reserve_low_page();
+    let regions = match low {
+        // The start-up routine for other cores runs from this page.
+        Some(page) => [
+            (PAGE, page, Kind::Data),
+            (page, page + PAGE, Kind::Code),
+            (page + PAGE, image_start, Kind::Data),
+            (image_end, FOUR_GIB, Kind::Data),
+        ],
+        None => [
+            (PAGE, image_start, Kind::Data),
+            (0, 0, Kind::Data),
+            (0, 0, Kind::Data),
+            (image_end, FOUR_GIB, Kind::Data),
+        ],
+    };
+    for (start, end, kind) in regions {
+        mapper.map(Region { start, end, kind });
     }
     if let Some((start, size)) = screen::extent() {
         if start >= FOUR_GIB {
@@ -151,6 +163,13 @@ pub fn init() {
                 kind: Kind::Device,
             });
         }
+    }
+
+    if let Some(page) = low {
+        assert!(page + PAGE <= image_start);
+        // SAFETY: the page is reserved, below 1 MiB, mapped as code in the new
+        // tables, and still writable through the firmware's.
+        unsafe { smp::prepare(page, mapper.root()) };
     }
 
     // SAFETY: the new tables identity map the code, stack, tables and screen.

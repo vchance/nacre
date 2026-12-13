@@ -47,9 +47,11 @@ fn main(_: usize) {
     let last = core::str::from_utf8(&last[..last_length]).unwrap_or("?");
     println!("consumer: received {count} messages through the ring, the last \"{last}\"");
 
-    receive(CHANNEL).expect("receive");
-    println!("consumer: reading the shared page again");
-    // SAFETY: none once access is revoked; that is the point.
-    let value = unsafe { (RING as *const u32).read_volatile() };
-    println!("consumer: read {value}, so revocation failed");
+    // Keep reading in a loop, possibly on another core while the producer
+    // revokes access: the kernel has to stop this core too.
+    println!("consumer: polling the shared page until access is revoked");
+    loop {
+        // SAFETY: none once access is revoked; that is the point.
+        unsafe { (RING as *const u32).read_volatile() };
+    }
 }

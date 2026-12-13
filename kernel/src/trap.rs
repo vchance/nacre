@@ -9,7 +9,7 @@ pub enum Trap {
         number: u64,
         args: [u64; 4],
     },
-    /// The timer interrupted it.
-    Timer,
+    /// An interrupt: the timer, or another core.
+    Interrupt,
     Fault(Fault),
 }

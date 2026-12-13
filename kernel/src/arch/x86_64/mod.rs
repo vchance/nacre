@@ -7,6 +7,7 @@ mod font;
 pub mod paging;
 mod screen;
 mod serial;
+mod smp;
 mod timer;
 mod user;
 
@@ -43,8 +44,13 @@ pub fn test_faults() {
 }
 
 pub use efi::free_memory;
-pub use timer::start as start_timer;
+pub use smp::{MAX_CORES, start_cores};
+pub use timer::{interrupt_core, start as start_timer};
 pub use user::{Context, run, sync_code};
+
+fn core_id() -> usize {
+    timer::core_id()
+}
 
 pub fn protect_memory() {
     paging::init();
