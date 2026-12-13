@@ -602,7 +602,7 @@ passing, and changes the matrix's expected lines only where stated.
    deadline, lazy cancellation. Loom model: `SIGNAL` racing a deadline on
    another core. New program `clock` waits 10 ms on a notification nobody
    signals; matrix line `clock: timed out after`.
-5. **Reply objects, `CALL`, `REPLY`, `REPLY_RECEIVE`, new `SEND`/`RECEIVE`.**
+5. **Reply objects, `CALL`, `REPLY`, `REPLY_RECEIVE`, new `SEND`/`RECEIVE`.** *(Done; see decisions 13 to 28.)*
    Up to four capabilities per message, `MOVE`, `GRANT`, `accept`.
    Old `SEND`/`RECEIVE` numbers retired in the same step.
    - `producer`: its three `send_capability` calls become one `SEND` with three
@@ -644,7 +644,7 @@ passing, and changes the matrix's expected lines only where stated.
 
 Unchanged throughout: `spinner`, `heap`, `intruder`.
 
-### Decisions made while implementing (steps 1 to 4)
+### Decisions made while implementing (steps 1 to 5)
 
 Where this document was silent or ambiguous, the code chose as follows.
 
@@ -707,6 +707,107 @@ Where this document was silent or ambiguous, the code chose as follows.
 12. **x86-64 clock.** The time stamp counter, scaled by the frequency measured
     against the PIT at boot (clamped below 2^32 Hz). If the PIT is absent the
     clock runs at an assumed 2 GHz and deadlines are only as accurate as that.
+
+13. **Call numbers (step 5).** `CALL` = 14, `SEND` = 15, `RECEIVE` = 16, `REPLY` =
+    17, `REPLY_RECEIVE` = 18. The retired one-word calls kept no behaviour:
+    numbers 2 and 3 are now "no such call" and end the caller. `CANCELLED` is
+    still not a status (nothing returns it before `CANCEL`); `REFUSED` = 9.
+14. **Packed first word.** `RECEIVE` and `REPLY_RECEIVE` take endpoint slot in
+    bits 0 to 15, reply slot in bits 16 to 31, `accept` in bits 32 to 47. `CALL`
+    takes the endpoint in bits 0 to 15 and, from bit 32, how many capabilities
+    its reply may carry: the document gives a caller no `accept`, but a reply
+    with capabilities needs one for the same reason a message does. It is 0 if
+    unset, so a reply carrying a capability is `REFUSED` to the server, and the
+    caller waits on. `accept` above 4 is `INVALID`. `REPLY`'s first word is the
+    reply slot alone. Result words are as in the table: `RECEIVE` returns info,
+    slots, badge in r1 to r3 and the words in r4 to r7; `CALL` returns info,
+    slots, 0 and the words.
+15. **Info and slots.** Only the label (bits 0 to 31) and `MOVE` (bit 32) are
+    taken from a sender; the kernel sets `CALLED` (bit 33) and `REPLY_LOST`
+    (bit 34) on receipt and clears everything else. The four slots keep their
+    positions: a capability sent in field 2 lands in field 2 of the received
+    slots word, and an empty field stays `0xFFFF`. The same slot twice in one
+    message is `INVALID`; an empty or wrong-kind slot is `NO_CAPABILITY`; slots
+    without `GRANT` on the endpoint capability are `NOT_PERMITTED` (replies
+    carry capabilities without `GRANT`, which belongs to endpoint capabilities).
+16. **Rights.** `GRANT` is rights bit 128, so `ALL` is 255. A capability made by
+    `CREATE` for an endpoint has `SEND | RECEIVE | GRANT`. A reply object's
+    capability has no rights at all; the checks are "is a reply object" and "the
+    holder". The kernel-spawned capabilities in `kmain.rs` give the producer
+    `SEND | GRANT`.
+17. **No rights argument to give.** The old `SEND`'s "rights to keep" is gone, as
+    the document says: a capability travels with the rights it has, and a
+    sender that wants to give fewer `DERIVE`s first. The producer does that and
+    sends the three derived capabilities with `MOVE` in one `SEND`.
+18. **Delivery is all or nothing.** Before anything moves, the receiver's
+    `accept`, its free slots, and every capability (still there, with the id it
+    had when the send began) are checked; only then are they given. `REFUSED`
+    (too many, or table too full) goes to the sender, a blocked one is woken
+    with it and the next is tried, and the receiver is unaffected. A capability
+    that was revoked or deleted while its sender waited is `NO_CAPABILITY`, or
+    `GONE` if the slot now holds another, as before.
+19. **`MOVE`.** The capability itself changes hands: same id, same place in the
+    derivation tree, so its parent can still revoke it. The mappings the sender
+    made through it are removed first, with the usual shootdown, so a moved
+    memory capability cannot leave a mapping the new holder's revocation would
+    miss. A reply object may only be moved: sending it without `MOVE`, or
+    `DERIVE`, is `NOT_PERMITTED`.
+20. **One deadline per call.** `CALL`'s deadline covers waiting for a server and
+    then for the answer: the caller keeps the wait, and so its epoch and its
+    timer entry, when a receiver takes it from the queue, so no second timer is
+    needed and a stale one still does nothing. A `CALL` whose deadline has
+    already passed (0 included) returns `TIMED_OUT` without sending, even to a
+    waiting server, since no answer could come in time. `SEND` and `RECEIVE`
+    with such a deadline do what they can without waiting: `SEND` delivers to a
+    receiver that is already waiting, `RECEIVE` takes a sender that is already
+    queued, and otherwise `TIMED_OUT`.
+21. **Reply object states.** `Idle`, `Armed(thread)`, `Bound(thread)` as in
+    section 4.2, plus the `accept` of the armed receiver or bound caller. A
+    receive needs an `Idle` reply (`INVALID` otherwise; `REPLY_RECEIVE` also
+    accepts a `Bound` one, which it answers first). A `SEND` delivered to a
+    waiting receiver leaves its reply `Idle`, not armed: nobody waits with it
+    any more. A receive that gives up (deadline, loss of its endpoint) or
+    whose process ends disarms it.
+22. **`REPLY` to nobody.** A reply object that is not bound to a caller (the
+    caller's deadline came, the caller ended, or it was never bound) makes
+    `REPLY` return `GONE` and `REPLY_RECEIVE` set `REPLY_LOST` on what it
+    receives next, including when that comes only after it waited. A reply object
+    carries no generation: a worker holding a stale reply could answer the
+    next caller the server binds to it. A server that moves its reply to a
+    worker must not receive with it again until the worker has answered.
+23. **Death.** A reply object's last capability going (deleted, or its holder
+    ending) wakes whoever waits on it with `GONE`: a bound caller, or a server
+    that is armed with it. A caller that ends while waiting for an answer
+    releases the reply, which is then `Idle`; a caller ended while queued
+    leaves the endpoint's queue. A process that ends while blocked first leaves
+    whatever it waits in, so its index can be reused. Only `end_all` ends a
+    blocked process in the kernel today; the tests end blocked processes
+    directly.
+24. **Objects and cost.** A reply object is `Object::Reply`, made by `CREATE`
+    kind 2 with the creator's budget paying its share of a chunk, like an
+    endpoint. Kernel-made ones (the test rig) hold a reference that keeps them
+    alive after their holders go; then the wake-up on loss does not happen.
+25. **Process table.** `MAX_PROCESSES` is 16 (it was 8): the boot set is now 12
+    programs. Everything sized from it follows.
+26. **Boot wiring.** `echo` is given the number of clients as its argument and
+    the receive side of one endpoint; each of three `client`s gets the send
+    side and its number, and derives its own badge from it (the kernel does not
+    yet hand out badged capabilities at spawn). `echo` ends when each client
+    has sent `DONE`, so the end of the run needs no "waiting for something that
+    cannot come". The round trip is printed in nanoseconds of `CLOCK`, not
+    counter ticks, and on the test machines includes being preempted by the
+    other programs.
+27. **Model and tests.** The wait-queue property test's reference model gained
+    calls, held callers and answers. `Scheduler::check_waits`, used by the test
+    rig after every call, checks that each receiving or calling process and
+    each reply object agree about each other. The random-call test drives all
+    five new calls, with two reply objects shared by its processes. Loom models:
+    a reply racing the caller's deadline on two cores, and a late deadline not
+    touching the caller's next call.
+28. **Fuzzer.** It calls 14 to 18 with deadlines and its own-object rule: it
+    skips `CALL`, `SEND`, `RECEIVE` and `REPLY_RECEIVE` on endpoints it made
+    (taking the endpoint from the low 16 bits of the first word), and gives them
+    finite deadlines as a second guard. It no longer uses 2 and 3.
 
 ## 6. Open questions
 

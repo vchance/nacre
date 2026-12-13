@@ -9,6 +9,7 @@ mod ipc;
 mod mm;
 mod object;
 mod queue;
+mod reply;
 mod scheduler;
 mod space;
 mod sync;

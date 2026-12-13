@@ -5,23 +5,24 @@
 
 use ring::{Descriptor, Server};
 use user::link::{self, Doorbell, MESSAGE, OP_END, OP_MESSAGE};
-use user::{RING, map, println, receive, signal};
+use user::{BUDGET, NEVER, RING, create_reply, map, println, receive, signal};
 
 // The one capability slot the kernel fills in; it must match `kmain.rs`.
 const CHANNEL: u64 = 0;
 
 user::program!(main);
 
-fn take_capability() -> u64 {
-    let (_, slot) = receive(CHANNEL).expect("receive");
-    slot.expect("no capability came with the message")
-}
-
 fn main(_: usize) {
     println!("consumer: started");
-    let memory = take_capability();
-    let ready = take_capability();
-    let space = take_capability();
+    // A reply object is what a receive needs; this program is never called,
+    // but it takes the three capabilities the producer sends in one message.
+    let reply = create_reply(BUDGET).expect("create a reply object");
+    let got = receive(CHANNEL, reply, 3, NEVER).expect("receive");
+    let [memory, ready, space] = [0, 1, 2].map(|k| {
+        let slot = got.message.slots[k];
+        assert!(slot != user::NO_SLOT, "a capability is missing");
+        u64::from(slot)
+    });
     println!("consumer: was handed capabilities in slots {memory}, {ready} and {space}");
     // `ready` came with the wait right only, so this must be refused.
     println!(

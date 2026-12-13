@@ -34,6 +34,8 @@ pub enum Error {
     Invalid,
     /// The deadline came before what the call waited for.
     TimedOut,
+    /// The receiver of a message cannot take the capabilities it carries.
+    Refused,
     Unknown(u64),
 }
 
@@ -46,14 +48,14 @@ pub mod rights {
     pub const READ: u64 = 16;
     pub const WRITE: u64 = 32;
     pub const SPEND: u64 = 64;
+    /// Messages sent through the capability may carry capabilities.
+    pub const GRANT: u64 = 128;
 }
 
 /// System call numbers; they must match the kernel's `process.rs`.
 mod call {
     pub const WRITE: u64 = 0;
     pub const EXIT: u64 = 1;
-    pub const SEND: u64 = 2;
-    pub const RECEIVE: u64 = 3;
     pub const SIGNAL: u64 = 4;
     pub const WAIT: u64 = 5;
     pub const MAP: u64 = 6;
@@ -64,10 +66,12 @@ mod call {
     pub const DELETE: u64 = 11;
     pub const DERIVE: u64 = 12;
     pub const CLOCK: u64 = 13;
+    pub const CALL: u64 = 14;
+    pub const SEND: u64 = 15;
+    pub const RECEIVE: u64 = 16;
+    pub const REPLY: u64 = 17;
+    pub const REPLY_RECEIVE: u64 = 18;
 }
-
-/// No capability.
-const NONE: u64 = u64::MAX;
 
 /// Makes system call `number` with eight argument words, and returns the eight
 /// result words, the status first. Registers: on AArch64 the words go in and
@@ -138,6 +142,7 @@ pub fn check(status: u64) -> Result<(), Error> {
         6 => Err(Error::OutOfMemory),
         7 => Err(Error::Invalid),
         8 => Err(Error::TimedOut),
+        9 => Err(Error::Refused),
         other => Err(Error::Unknown(other)),
     }
 }
@@ -155,22 +160,175 @@ pub fn exit() -> ! {
     unreachable!("the kernel does not return from exit")
 }
 
-/// Waits until a receiver takes `message`.
-pub fn send(endpoint: u64, message: u64) -> Result<(), Error> {
-    syscall(call::SEND, [endpoint, message, NONE, 0]).map(drop)
+/// No capability, in a message's slots.
+pub const NO_SLOT: u16 = 0xffff;
+
+/// Flags of a message, above its label.
+pub mod flags {
+    /// Sent: the capabilities leave the sender instead of being copied.
+    pub const MOVE: u32 = 1;
+    /// Received: the sender called, and waits for a reply through the reply
+    /// object the message was received with.
+    pub const CALLED: u32 = 2;
+    /// Received after a reply: the reply found no caller.
+    pub const REPLY_LOST: u32 = 4;
 }
 
-/// As `send`, and the receiver also gets a capability derived from the one in
-/// `slot`, with only the `rights` listed. The sender can revoke it later.
-pub fn send_capability(endpoint: u64, message: u64, slot: u64, rights: u64) -> Result<(), Error> {
-    syscall(call::SEND, [endpoint, message, slot, rights]).map(drop)
+/// A message: a label, up to four capabilities by slot, and four words.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Message {
+    pub label: u32,
+    /// `flags`: `MOVE` when sending, `CALLED` and `REPLY_LOST` on receipt.
+    pub flags: u32,
+    /// Slots of the capabilities to give, `NO_SLOT` for none; on receipt, the
+    /// slots they landed in, each at the position it was sent in.
+    pub slots: [u16; 4],
+    pub words: [u64; 4],
 }
 
-/// Waits for a message. Also returns the slot of a capability that came with
-/// it, if one did.
-pub fn receive(endpoint: u64) -> Result<(u64, Option<u64>), Error> {
-    let [message, slot] = syscall(call::RECEIVE, [endpoint, 0, 0, 0])?;
-    Ok((message, (slot != NONE).then_some(slot)))
+impl Message {
+    /// A message of `label` with `words` and no capabilities.
+    pub const fn new(label: u32, words: [u64; 4]) -> Self {
+        Message {
+            label,
+            flags: 0,
+            slots: [NO_SLOT; 4],
+            words,
+        }
+    }
+
+    /// This message carrying the capabilities in `slots`, copied, or moved if
+    /// `moving`. At most four.
+    pub fn with_capabilities(mut self, slots: &[u16], moving: bool) -> Self {
+        for (to, from) in self.slots.iter_mut().zip(slots) {
+            *to = *from;
+        }
+        if moving {
+            self.flags |= flags::MOVE;
+        }
+        self
+    }
+
+    pub fn called(&self) -> bool {
+        self.flags & flags::CALLED != 0
+    }
+
+    pub fn reply_lost(&self) -> bool {
+        self.flags & flags::REPLY_LOST != 0
+    }
+
+    fn info(&self) -> u64 {
+        u64::from(self.label) | u64::from(self.flags) << 32
+    }
+
+    fn slots_word(&self) -> u64 {
+        self.slots
+            .iter()
+            .enumerate()
+            .fold(0, |word, (k, &slot)| word | u64::from(slot) << (16 * k))
+    }
+
+    fn from_results(results: [u64; 8]) -> Self {
+        let [_, info, slots, _, w0, w1, w2, w3] = results;
+        Message {
+            label: info as u32,
+            flags: (info >> 32) as u32,
+            slots: core::array::from_fn(|k| (slots >> (16 * k)) as u16),
+            words: [w0, w1, w2, w3],
+        }
+    }
+}
+
+/// A message received, and the badge of the capability it was sent through.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Received {
+    pub message: Message,
+    /// Zero if that capability has none.
+    pub badge: u64,
+}
+
+/// The four arguments every sending call has after the endpoint: info, slots,
+/// deadline, and the words.
+fn sending(target: u64, message: &Message, deadline: u64) -> [u64; 8] {
+    let [m0, m1, m2, m3] = message.words;
+    [
+        target,
+        message.info(),
+        message.slots_word(),
+        deadline,
+        m0,
+        m1,
+        m2,
+        m3,
+    ]
+}
+
+/// What a receiving call names: the endpoint, the reply object, and how many
+/// capabilities (at most four) it will take.
+fn receiving(endpoint: u64, reply: u64, accept: u64) -> u64 {
+    endpoint | reply << 16 | accept << 32
+}
+
+fn received(results: [u64; 8]) -> Result<Received, Error> {
+    check(results[0])?;
+    Ok(Received {
+        message: Message::from_results(results),
+        badge: results[3],
+    })
+}
+
+/// Sends `message` and waits for the answer, giving up at `deadline`, which
+/// covers waiting for a server and waiting for it to answer. The answer may
+/// carry up to `accept` capabilities. A deadline that has passed fails
+/// without sending.
+pub fn call(
+    endpoint: u64,
+    message: &Message,
+    accept: u64,
+    deadline: u64,
+) -> Result<Message, Error> {
+    let results = syscall8(
+        call::CALL,
+        sending(endpoint | accept << 32, message, deadline),
+    );
+    check(results[0])?;
+    Ok(Message::from_results(results))
+}
+
+/// Sends `message` and waits until a server takes it, or `deadline`: with a
+/// deadline that has passed, as 0 has, only if one already waits.
+pub fn send(endpoint: u64, message: &Message, deadline: u64) -> Result<(), Error> {
+    check(syscall8(call::SEND, sending(endpoint, message, deadline))[0])
+}
+
+/// Waits for a message on `endpoint`, with the reply object in `reply`, which
+/// it may be answered through, and up to `accept` capabilities, until
+/// `deadline`.
+pub fn receive(endpoint: u64, reply: u64, accept: u64, deadline: u64) -> Result<Received, Error> {
+    let mut args = [0; 8];
+    args[0] = receiving(endpoint, reply, accept);
+    args[3] = deadline;
+    received(syscall8(call::RECEIVE, args))
+}
+
+/// Answers the caller bound to the reply object in `reply`: `Gone` if there
+/// is none, as when its deadline passed, and `Refused` if the caller does not
+/// take what the answer carries, in which case it waits on.
+pub fn reply(reply: u64, message: &Message) -> Result<(), Error> {
+    check(syscall8(call::REPLY, sending(reply, message, 0))[0])
+}
+
+/// `reply`, then `receive` with the same reply object, in one call. If the
+/// answer found no caller the message received has `reply_lost`.
+pub fn reply_receive(
+    endpoint: u64,
+    reply: u64,
+    answer: &Message,
+    accept: u64,
+    deadline: u64,
+) -> Result<Received, Error> {
+    let args = sending(receiving(endpoint, reply, accept), answer, deadline);
+    received(syscall8(call::REPLY_RECEIVE, args))
 }
 
 pub fn signal(notification: u64) -> Result<(), Error> {
@@ -256,6 +414,13 @@ pub fn create_endpoint(budget: u64) -> Result<u64, Error> {
 /// the budget in `budget`: returns its slot.
 pub fn create_notification(budget: u64) -> Result<u64, Error> {
     syscall(call::CREATE, [budget, 1, 0, 0]).map(|[slot, _]| slot)
+}
+
+/// A new reply object, which a server receives with and answers through, paid
+/// for by the budget in `budget`: returns its slot. A server that handles
+/// `n` calls at once needs `n`.
+pub fn create_reply(budget: u64) -> Result<u64, Error> {
+    syscall(call::CREATE, [budget, 2, 0, 0]).map(|[slot, _]| slot)
 }
 
 /// One line of output, sent in a single system call so lines from different

@@ -4,17 +4,19 @@
 //! exist, for which the kernel ends it.
 //!
 //! It holds no endpoint or notification, so no call can block; it gains memory
-//! objects and budgets as it goes, and endpoints and notifications that only it
-//! can reach. Sending and receiving on those would wait for ever, so it does
-//! not; waiting is safe, since it gives every wait a deadline.
+//! objects, budgets and reply objects as it goes, and endpoints and
+//! notifications that only it can reach. Calling, sending and receiving on
+//! those would wait for ever, so it does not; waiting is safe, since it gives
+//! every wait a deadline.
 #![no_std]
 #![no_main]
 
 use user::{BUDGET, Error, allocate, check, clock, println, syscall, syscall8};
 
 const CALLS: u32 = 50_000;
-/// The system calls it tries: everything but exit.
-const NUMBERS: [u64; 13] = [0, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13];
+/// The system calls it tries: everything but exit, and the two retired
+/// numbers (2 and 3), which would end it.
+const NUMBERS: [u64; 16] = [0, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18];
 const USER_BASE: u64 = 0x4000_0000_0000;
 const USER_END: u64 = USER_BASE + (1 << 39);
 /// Values that tend to break arithmetic and bounds checks.
@@ -126,12 +128,18 @@ fn main(seed: usize) {
             .checked_shl(args[0] as u32)
             .filter(|_| args[0] < 32)
             .unwrap_or(0);
-        if matches!(number, 2 | 3) && own & slot != 0 {
+        // These calls name their endpoint in the low 16 bits of the first word,
+        // with more after it, which the fuzzer leaves random.
+        let endpoint = 1u32
+            .checked_shl(args[0] as u32 & 0xffff)
+            .filter(|_| args[0] & 0xffff < 32)
+            .unwrap_or(0);
+        if matches!(number, 14 | 15 | 16 | 18) && own & endpoint != 0 {
             continue;
         }
-        // A wait gets a deadline, never one that would wait for ever: none at
-        // all, one that has passed, or one a little way off.
-        if number == 5 {
+        // A call that can wait gets a deadline, never one that would wait for
+        // ever: none at all, one that has passed, or one a little way off.
+        if matches!(number, 5 | 14 | 15 | 16 | 18) {
             args[3] = match random.next() % 3 {
                 0 => 0,
                 1 => clock().saturating_sub(1),
@@ -140,9 +148,12 @@ fn main(seed: usize) {
         }
         let results = syscall8(number, args);
         let result = check(results[0]);
-        // No call gives more than two words besides its status yet; the rest
-        // must come back zero, not as the random words that went in.
-        if results[3..].iter().any(|&word| word != 0) {
+        // No call that fails gives more than its status, and none that
+        // succeeds gives more than two words besides it, except the ones that
+        // receive a message, which cannot succeed here: the rest must come back
+        // zero, not as the random words that went in.
+        let receives = matches!(number, 14 | 16 | 18);
+        if !receives && results[3..].iter().any(|&word| word != 0) {
             stray += 1;
         }
         match (number, result) {

@@ -105,6 +105,10 @@ impl Rig {
         self.kept(Object::notification())
     }
 
+    pub fn reply(&mut self) -> ObjectId {
+        self.kept(Object::reply())
+    }
+
     pub fn memory(&mut self, pages: usize) -> ObjectId {
         self.kernel_frames += Object::<Fake>::memory_cost(pages);
         self.kept(Object::memory(pages, None).expect("memory"))
@@ -294,6 +298,7 @@ impl Rig {
     /// frames in use are exactly what the live budgets say they paid for,
     /// plus the kernel's own chunks and directories.
     pub fn check(&self) {
+        self.scheduler.check_waits();
         for process in self.scheduler.processes.iter().flatten() {
             assert_eq!(process.charged, process.space.frame_count());
         }

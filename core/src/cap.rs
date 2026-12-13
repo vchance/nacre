@@ -21,7 +21,9 @@ pub mod rights {
     pub const WRITE: Rights = 32;
     /// Draw on a budget.
     pub const SPEND: Rights = 64;
-    pub const ALL: Rights = 127;
+    /// Messages sent through an endpoint capability may carry capabilities.
+    pub const GRANT: Rights = 128;
+    pub const ALL: Rights = 255;
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -134,6 +136,11 @@ impl Table {
 
     pub fn is_full(&self) -> bool {
         self.0.iter().all(Option::is_some)
+    }
+
+    /// How many capabilities can still be inserted.
+    pub fn free_slots(&self) -> usize {
+        self.0.iter().filter(|c| c.is_none()).count()
     }
 
     pub fn holds(&self, object: ObjectId) -> bool {

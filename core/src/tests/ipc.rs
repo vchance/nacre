@@ -9,9 +9,8 @@ const N: usize = 6;
 
 fn parcel(message: u64) -> Parcel {
     Parcel {
-        message,
-        transfer: None,
         badge: message ^ 0xb,
+        ..Parcel::word(message)
     }
 }
 
@@ -27,7 +26,7 @@ fn senders_and_receivers_are_served_in_the_order_they_came() {
     assert!(!endpoint.is_idle());
     for expected in [(2, 20), (0, 0), (4, 40)] {
         let (t, taken) = endpoint.take_sender(&mut threads).unwrap();
-        assert_eq!((t, taken.message), expected);
+        assert_eq!((t, taken.words[0]), expected);
     }
     assert_eq!(endpoint.take_sender(&mut threads), None);
     for t in [5, 1, 3] {
@@ -55,15 +54,19 @@ fn a_sender_carries_what_it_was_sending() {
         &mut threads,
         1,
         Parcel {
-            message: 77,
-            transfer,
+            transfers: [None, transfer, None, None],
             badge: 6,
+            call: true,
+            accept: 2,
+            ..Parcel::word(77)
         },
     );
-    assert_eq!(threads.parcel(1).message, 77);
+    assert_eq!(threads.parcel(1).words[0], 77);
     let (_, taken) = endpoint.take_sender(&mut threads).unwrap();
-    assert_eq!(taken.transfer, transfer);
+    assert_eq!(taken.transfers[1], transfer);
     assert_eq!(taken.badge, 6);
+    assert!(taken.call);
+    assert_eq!(taken.accept, 2);
 }
 
 #[test]
@@ -161,6 +164,45 @@ fn a_wake_up_with_an_old_epoch_finds_the_thread_gone_from_that_wait() {
 }
 
 #[test]
+fn a_caller_whose_message_is_taken_waits_on_in_the_same_wait() {
+    let mut threads = Threads::<N>::new();
+    let mut endpoint = Endpoint::new();
+    let call = Parcel {
+        call: true,
+        ..Parcel::word(5)
+    };
+    let epoch = endpoint.queue_sender(&mut threads, 2, call);
+    let (caller, _) = endpoint.take_sender(&mut threads).unwrap();
+    assert!(!threads.is_queued(caller));
+    // It waits on for the answer: the epoch, which a deadline names, is the same.
+    threads.hold(caller);
+    assert!(threads.is_waiting(2, epoch));
+    assert!(threads.is_queued(2));
+    assert!(endpoint.is_idle());
+    assert!(threads.release_hold(2));
+    assert!(!threads.is_waiting(2, epoch));
+    assert!(!threads.release_hold(2));
+    // A call that finds its server waiting begins a wait of its own.
+    let second = threads.begin_hold(2);
+    assert!(second > epoch);
+    assert!(threads.is_waiting(2, second));
+    assert!(!threads.is_waiting(2, epoch));
+}
+
+#[test]
+fn a_reply_is_armed_bound_and_cleared() {
+    use crate::ipc::{Reply, ReplyState};
+    let mut reply = Reply::new();
+    assert_eq!(reply.state(), ReplyState::Idle);
+    reply.arm(3, 2);
+    assert_eq!((reply.state(), reply.accept()), (ReplyState::Armed(3), 2));
+    reply.bind(1, 4);
+    assert_eq!((reply.state(), reply.accept()), (ReplyState::Bound(1), 4));
+    reply.clear();
+    assert_eq!((reply.state(), reply.accept()), (ReplyState::Idle, 0));
+}
+
+#[test]
 #[should_panic(expected = "a thread waits once")]
 fn a_thread_cannot_wait_twice() {
     let mut threads = Threads::<N>::new();
@@ -183,6 +225,11 @@ enum Op {
     Receive {
         endpoint: usize,
     },
+    /// A send whose sender then waits for its answer.
+    Call {
+        endpoint: usize,
+        message: u64,
+    },
     Signal {
         notification: usize,
         bits: u64,
@@ -201,6 +248,8 @@ enum Waits {
     Sending(usize, u64),
     Receiving(usize),
     Waiting(usize, u64),
+    /// A caller whose message was taken, waiting for the answer.
+    Holding,
 }
 
 /// The same machine as plain vectors scanned from the front.
@@ -211,6 +260,8 @@ struct Model {
     order: Vec<usize>,
     bits: [u64; 2],
     epochs: [u64; N],
+    /// Whether the thread's latest send was a call.
+    calls: [bool; N],
 }
 
 impl Model {
@@ -247,6 +298,18 @@ enum Did {
         sender: usize,
         message: u64,
     },
+    /// A call was taken: the caller waits on, in the same wait.
+    TookCall {
+        caller: usize,
+        message: u64,
+        epoch: u64,
+    },
+    /// A call met a waiting receiver, which was woken, and the caller waits.
+    MetCall {
+        receiver: usize,
+        message: u64,
+        epoch: u64,
+    },
     Collected(u64),
     WokeAll(Vec<(usize, u64)>),
     Lost(bool),
@@ -277,11 +340,37 @@ fn real(
         Op::Receive { endpoint } => {
             let queue = &mut endpoints[endpoint];
             match queue.take_sender(threads) {
+                Some((sender, parcel)) if parcel.call => {
+                    let epoch = threads.epoch(sender);
+                    threads.hold(sender);
+                    Did::TookCall {
+                        caller: sender,
+                        message: parcel.words[0],
+                        epoch,
+                    }
+                }
                 Some((sender, parcel)) => Did::WokePair {
                     sender,
-                    message: parcel.message,
+                    message: parcel.words[0],
                 },
                 None => Did::Queued(queue.queue_receiver(threads, t)),
+            }
+        }
+        Op::Call { endpoint, message } => {
+            let queue = &mut endpoints[endpoint];
+            if let Some(receiver) = queue.receiver(threads) {
+                queue.take_receiver(threads);
+                Did::MetCall {
+                    receiver,
+                    message,
+                    epoch: threads.begin_hold(t),
+                }
+            } else {
+                let call = Parcel {
+                    call: true,
+                    ..parcel(message)
+                };
+                Did::Queued(queue.queue_sender(threads, t, call))
             }
         }
         Op::Signal { notification, bits } => {
@@ -305,6 +394,7 @@ fn real(
             let removed = match waiting {
                 Some(Waits::Sending(e, _) | Waits::Receiving(e)) => endpoints[e].remove(threads, t),
                 Some(Waits::Waiting(n, _)) => notifications[n].remove(threads, t),
+                Some(Waits::Holding) => threads.release_hold(t),
                 None => false,
             };
             Did::Lost(removed)
@@ -320,18 +410,44 @@ fn model(m: &mut Model, t: usize, op: Op) -> Did {
                 m.leave(receiver);
                 Did::Woke(receiver, message)
             } else {
+                m.calls[t] = false;
                 Did::Queued(m.join(t, Waits::Sending(endpoint, message)))
             }
         }
         Op::SendRefused { .. } => Did::Nothing,
+        Op::Call { endpoint, message } => {
+            let receivers = m.queue(|w| w == Waits::Receiving(endpoint));
+            m.calls[t] = true;
+            if let Some(&receiver) = receivers.first() {
+                m.leave(receiver);
+                let epoch = m.join(t, Waits::Holding);
+                Did::MetCall {
+                    receiver,
+                    message,
+                    epoch,
+                }
+            } else {
+                Did::Queued(m.join(t, Waits::Sending(endpoint, message)))
+            }
+        }
         Op::Receive { endpoint } => {
             let senders = m.queue(|w| matches!(w, Waits::Sending(e, _) if e == endpoint));
             if let Some(&sender) = senders.first() {
-                let Some((Waits::Sending(_, message), _)) = m.waits[sender] else {
+                let Some((Waits::Sending(_, message), epoch)) = m.waits[sender] else {
                     unreachable!()
                 };
                 m.leave(sender);
-                Did::WokePair { sender, message }
+                if m.calls[sender] {
+                    // It stays in the same wait, now for the answer.
+                    m.waits[sender] = Some((Waits::Holding, epoch));
+                    Did::TookCall {
+                        caller: sender,
+                        message,
+                        epoch,
+                    }
+                } else {
+                    Did::WokePair { sender, message }
+                }
             } else {
                 Did::Queued(m.join(t, Waits::Receiving(endpoint)))
             }
@@ -378,7 +494,11 @@ fn op_from((kind, object, value): (u8, u8, u64)) -> Op {
     let object = usize::from(object % 2);
     // Few distinct bits, so signals and masks often meet.
     let bits = value & 0b1111;
-    match kind % 8 {
+    match kind % 10 {
+        8 => Op::Call {
+            endpoint: object,
+            message: value,
+        },
         0 | 1 => Op::Send {
             endpoint: object,
             message: value,
@@ -442,7 +562,13 @@ proptest! {
             }
             let idle = endpoints.iter().all(Endpoint::is_idle)
                 && notifications.iter().all(Notification::is_idle);
-            prop_assert_eq!(idle, m.waits.iter().all(Option::is_none));
+            // Callers that wait for an answer are in no list.
+            prop_assert_eq!(
+                idle,
+                m.waits
+                    .iter()
+                    .all(|w| matches!(w, None | Some((Waits::Holding, _))))
+            );
             for (n, notification) in notifications.iter().enumerate() {
                 prop_assert_eq!(notification.pending(), m.bits[n]);
             }

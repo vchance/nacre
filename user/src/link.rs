@@ -78,3 +78,17 @@ pub unsafe fn pool() -> Pool {
     let region = unsafe { Region::new((RING + POOL_AT) as *mut u8, PAGE - POOL_AT).expect("pool") };
     Pool::new(region)
 }
+
+/// What `echo` and `client` say to each other.
+pub mod echo {
+    /// A request, with four words; answered with `ECHO_REPLY`.
+    pub const ECHO: u32 = 1;
+    pub const ECHO_REPLY: u32 = 2;
+    /// A client has finished.
+    pub const DONE: u32 = 3;
+    pub const DONE_REPLY: u32 = 4;
+    /// The answer to a label nobody sends.
+    pub const BAD: u32 = 5;
+    /// What the second word of a request is xored with in the answer.
+    pub const MAGIC: u64 = 0x5555_aaaa_5555_aaaa;
+}

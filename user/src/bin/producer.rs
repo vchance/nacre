@@ -8,7 +8,7 @@ use core::fmt::Write;
 use ring::{Client, Descriptor, Pool};
 use user::link::{BUFFER, BUFFERS, COMPLETE, Doorbell, OP_END, OP_MESSAGE, SUBMIT};
 use user::rights::{READ, SIGNAL, WAIT, WRITE};
-use user::{Line, RING, link, map, println, revoke, send_capability};
+use user::{Line, Message, NEVER, RING, derive, link, map, println, revoke};
 
 // Capability slots the kernel fills in; they must match `kmain.rs`.
 const CHANNEL: u64 = 0;
@@ -66,10 +66,15 @@ fn main(_: usize) {
     // The header has to be there before the consumer can look at it.
     ring::init(page, SUBMIT, COMPLETE).expect("init");
     // The consumer gets only the rights listed: it can wait on `ready` but not
-    // signal it, and signal `space` but not wait on it.
-    send_capability(CHANNEL, 0, MEMORY, READ | WRITE).expect("send");
-    send_capability(CHANNEL, 0, READY, WAIT).expect("send");
-    send_capability(CHANNEL, 0, SPACE, SIGNAL).expect("send");
+    // signal it, and signal `space` but not wait on it. All three go in one
+    // message, moved: they are children of what the producer keeps, so
+    // revoking the producer's capabilities still takes them back.
+    let memory = derive(MEMORY, READ | WRITE, 0).expect("derive");
+    let ready = derive(READY, WAIT, 0).expect("derive");
+    let space = derive(SPACE, SIGNAL, 0).expect("derive");
+    let handover = Message::new(0, [0; 4])
+        .with_capabilities(&[memory as u16, ready as u16, space as u16], true);
+    user::send(CHANNEL, &handover, NEVER).expect("send");
 
     let bell = Doorbell {
         wait: SPACE,

@@ -6,7 +6,7 @@ use proptest::prelude::*;
 use super::harness::{OK, Outcome, PAGE_SIZE, Rig, failed};
 use crate::cap::{ObjectId, Rights, rights};
 use crate::object::Object;
-use crate::scheduler::{BUDGET_SLOT, MAX_PROCESSES, NONE, State, call, status};
+use crate::scheduler::{BUDGET_SLOT, MAX_PROCESSES, NO_SLOT, NONE, State, call, info, status};
 use crate::space::{USER_BASE, USER_END};
 use crate::timer::NEVER;
 
@@ -26,9 +26,41 @@ fn pair() -> (Rig, usize, usize, ObjectId) {
     let mut rig = Rig::new(BIG);
     let endpoint = rig.endpoint();
     let (budget_a, budget_b) = (rig.budget(BUDGET), rig.budget(BUDGET));
-    let a = rig.spawn(&[(endpoint, rights::SEND)], budget_a);
-    let b = rig.spawn(&[(endpoint, rights::RECEIVE)], budget_b);
+    let a = rig.spawn(&[(endpoint, rights::SEND | rights::GRANT)], budget_a);
+    let reply = rig.reply();
+    let b = rig.spawn(&[(endpoint, rights::RECEIVE), (reply, 0)], budget_b);
     (rig, a, b, endpoint)
+}
+
+/// The slot of the reply object of every receiver in these tests.
+const REPLY: u64 = 1;
+
+/// The arguments of a `RECEIVE` on endpoint slot 0 with the reply object in
+/// `REPLY`, taking `accept` capabilities, with no deadline.
+fn take(accept: u64) -> [u64; 4] {
+    take_at(0, REPLY, accept)
+}
+
+fn take_at(endpoint: u64, reply: u64, accept: u64) -> [u64; 4] {
+    [endpoint | reply << 16 | accept << 32, 0, 0, NEVER]
+}
+
+/// The slots word of a message that carries the capabilities in `slots`.
+fn slots(slots: &[u64]) -> u64 {
+    (0..4).fold(0, |word, k| {
+        word | slots.get(k).copied().unwrap_or(NO_SLOT) << (16 * k)
+    })
+}
+
+/// The slot that the `k`th capability of a received slots word landed in.
+fn landed(word: u64, k: usize) -> u64 {
+    word >> (16 * k) & 0xffff
+}
+
+/// The arguments of a `SEND` or `CALL` on `endpoint` of `label` and the
+/// capabilities in `given`, with no deadline.
+fn send_caps(endpoint: u64, label: u64, given: &[u64]) -> [u64; 4] {
+    [endpoint, label, slots(given), NEVER]
 }
 
 fn args(a: u64, b: u64) -> [u64; 4] {
@@ -276,11 +308,15 @@ fn calls_with_a_bad_slot_or_wrong_kind_or_missing_right_say_which() {
 fn a_call_ignores_the_words_it_does_not_take_and_returns_zero_in_the_others() {
     let (mut rig, a, b, _) = pair();
     let noise = [0xdead_beef, u64::MAX, 1 << 63, 12345];
+    // A receive takes no words beyond its deadline: the rest are ignored.
+    let [target, _, _, deadline] = take(0);
     assert_eq!(
         rig.call8(
             b,
             call::RECEIVE,
-            [0, 0, 0, 0, noise[0], noise[1], noise[2], noise[3]]
+            [
+                target, noise[0], noise[1], deadline, noise[0], noise[1], noise[2], noise[3]
+            ]
         ),
         Outcome::Blocked
     );
@@ -292,13 +328,33 @@ fn a_call_ignores_the_words_it_does_not_take_and_returns_zero_in_the_others() {
         ),
         Outcome::Reply(OK)
     );
-    // Both were answered with the same words as if the others were zero, and
-    // the results nobody gives are zero, not left over from the arguments.
+    // The sender is answered with the status alone, and the receiver with the
+    // message, whose four words are the last four words sent.
     assert_eq!(rig.answer(a), [status::OK, 0, 0, 0, 0, 0, 0, 0]);
-    assert_eq!(rig.answer(b), [status::OK, 42, NONE, 0, 0, 0, 0, 0]);
-    // The same on a failure.
+    assert_eq!(
+        rig.answer(b),
+        [
+            status::OK,
+            42,
+            NONE,
+            0,
+            noise[3],
+            noise[2],
+            noise[1],
+            noise[0]
+        ]
+    );
+    // The same on a failure: the results nobody gives are zero, not left over
+    // from the arguments.
     let failure = rig.call8(a, call::SEND, [9, 1, NONE, 0, 1, 2, 3, 4]);
     assert_eq!(failure, failed(status::NO_CAPABILITY));
+    assert_eq!(rig.answer(a), [status::NO_CAPABILITY, 0, 0, 0, 0, 0, 0, 0]);
+    let signal = rig.call8(
+        a,
+        call::SIGNAL,
+        [9, noise[0], noise[1], noise[2], 5, 6, 7, 8],
+    );
+    assert_eq!(signal, failed(status::NO_CAPABILITY));
     assert_eq!(rig.answer(a), [status::NO_CAPABILITY, 0, 0, 0, 0, 0, 0, 0]);
 }
 
@@ -306,19 +362,22 @@ fn a_call_ignores_the_words_it_does_not_take_and_returns_zero_in_the_others() {
 fn send_and_receive_meet_in_either_order() {
     // The receiver waits first.
     let (mut rig, a, b, _) = pair();
-    assert_eq!(rig.call(b, call::RECEIVE, args(0, 0)), Outcome::Blocked);
+    assert_eq!(rig.call(b, call::RECEIVE, take(0)), Outcome::Blocked);
     assert_eq!(
-        rig.call(a, call::SEND, [0, 42, NONE, 0]),
+        rig.call(a, call::SEND, [0, 42, NONE, NEVER]),
         Outcome::Reply(OK)
     );
     assert_eq!(rig.woken(b), Some([status::OK, 42, NONE]));
     assert_eq!(rig.state(b), State::Ready);
 
     // The sender waits first.
-    assert_eq!(rig.call(a, call::SEND, [0, 43, NONE, 0]), Outcome::Blocked);
+    assert_eq!(
+        rig.call(a, call::SEND, [0, 43, NONE, NEVER]),
+        Outcome::Blocked
+    );
     assert!(!rig.is_woken(a));
     assert_eq!(
-        rig.call(b, call::RECEIVE, args(0, 0)),
+        rig.call(b, call::RECEIVE, take(0)),
         Outcome::Reply([status::OK, 43, NONE])
     );
     assert_eq!(rig.woken(a), Some(OK));
@@ -333,16 +392,17 @@ fn senders_are_served_longest_waiting_first() {
     let senders: Vec<usize> = (0..3)
         .map(|_| rig.spawn(&[(endpoint, rights::SEND)], budget))
         .collect();
-    let receiver = rig.spawn(&[(endpoint, rights::RECEIVE)], budget);
+    let reply = rig.reply();
+    let receiver = rig.spawn(&[(endpoint, rights::RECEIVE), (reply, 0)], budget);
     // They wait in the order 2, 0, 1.
     for (&s, message) in [2, 0, 1].iter().map(|&i| (&senders[i], 10 + i as u64)) {
         assert_eq!(
-            rig.call(s, call::SEND, [0, message, NONE, 0]),
+            rig.call(s, call::SEND, [0, message, NONE, NEVER]),
             Outcome::Blocked
         );
     }
     for expected in [12, 10, 11] {
-        let got = rig.call(receiver, call::RECEIVE, args(0, 0));
+        let got = rig.call(receiver, call::RECEIVE, take(0));
         assert_eq!(got, Outcome::Reply([status::OK, expected, NONE]));
     }
 }
@@ -354,37 +414,46 @@ fn a_capability_travels_with_fewer_rights_and_is_the_senders_to_revoke() {
     let notification = rig.notification();
     let budget = rig.budget(BUDGET * 2);
     let a = rig.spawn(
-        &[(channel, rights::SEND), (notification, rights::ALL)],
+        &[
+            (channel, rights::SEND | rights::GRANT),
+            (notification, rights::ALL),
+        ],
         budget,
     );
-    let b = rig.spawn(&[(channel, rights::RECEIVE)], budget);
-    // Keeps only signal, and a right it never had.
-    let keep = rights::SIGNAL | 128;
-    assert_eq!(rig.call(b, call::RECEIVE, args(0, 0)), Outcome::Blocked);
-    assert_eq!(rig.call(a, call::SEND, [0, 5, 1, keep]), Outcome::Reply(OK));
-    assert_eq!(rig.woken(b), Some([status::OK, 5, 1]));
-    assert_eq!(rig.object_in(b, 1), Some(notification));
-    assert_eq!(rig.rights_in(b, 1), Some(rights::SIGNAL));
+    let reply = rig.reply();
+    let b = rig.spawn(&[(channel, rights::RECEIVE), (reply, 0)], budget);
+    // To give fewer rights, derive first; a right it never had is not given.
+    let derived = rig.ok(a, call::DERIVE, [1, rights::SIGNAL | 1 << 20, 0, 0])[1];
+    assert_eq!(rig.rights_in(a, derived), Some(rights::SIGNAL));
+    assert_eq!(rig.call(b, call::RECEIVE, take(1)), Outcome::Blocked);
+    assert_eq!(
+        rig.call(a, call::SEND, send_caps(0, 5, &[derived])),
+        Outcome::Reply(OK)
+    );
+    assert_eq!(rig.woken(b), Some([status::OK, 5, slots(&[2])]));
+    assert_eq!(rig.object_in(b, 2), Some(notification));
+    assert_eq!(rig.rights_in(b, 2), Some(rights::SIGNAL));
     // The giver keeps its own, and b cannot wait with what it was given.
     assert_eq!(rig.rights_in(a, 1), Some(rights::ALL));
+    assert_eq!(rig.rights_in(a, derived), Some(rights::SIGNAL));
     assert_eq!(
-        rig.call(b, call::WAIT, wait(1)),
+        rig.call(b, call::WAIT, wait(2)),
         failed(status::NOT_PERMITTED)
     );
-    assert_eq!(rig.call(b, call::SIGNAL, args(1, 0)), Outcome::Reply(OK));
+    assert_eq!(rig.call(b, call::SIGNAL, args(2, 0)), Outcome::Reply(OK));
     // a can wait and gets the bit.
     assert_eq!(
         rig.call(a, call::WAIT, wait(1)),
         Outcome::Reply([status::OK, 1, 0])
     );
-    // Revoking takes it back from b; a counts one.
+    // Revoking what it sent takes it back from b; a counts one.
     assert_eq!(
-        rig.call(a, call::REVOKE, args(1, 0)),
+        rig.call(a, call::REVOKE, args(derived, 0)),
         Outcome::Reply([status::OK, 1, 0])
     );
-    assert_eq!(rig.object_in(b, 1), None);
+    assert_eq!(rig.object_in(b, 2), None);
     assert_eq!(
-        rig.call(b, call::SIGNAL, args(1, 0)),
+        rig.call(b, call::SIGNAL, args(2, 0)),
         failed(status::NO_CAPABILITY)
     );
     assert!(rig.exists(notification));
@@ -394,7 +463,7 @@ fn a_capability_travels_with_fewer_rights_and_is_the_senders_to_revoke() {
 #[test]
 fn sending_a_capability_that_is_not_there_fails_and_does_not_wait() {
     let (mut rig, a, b, _) = pair();
-    assert_eq!(rig.call(b, call::RECEIVE, args(0, 0)), Outcome::Blocked);
+    assert_eq!(rig.call(b, call::RECEIVE, take(0)), Outcome::Blocked);
     let bad = failed(status::NO_CAPABILITY);
     assert_eq!(rig.call(a, call::SEND, [0, 1, 9, 0]), bad);
     assert_eq!(rig.call(a, call::SEND, [0, 1, 32, 0]), bad);
@@ -411,24 +480,31 @@ fn a_full_table_refuses_a_capability_and_leaves_the_receiver_waiting() {
     let notification = rig.notification();
     let budget = rig.budget(BUDGET * 2);
     let a = rig.spawn(
-        &[(channel, rights::SEND), (notification, rights::ALL)],
+        &[
+            (channel, rights::SEND | rights::GRANT),
+            (notification, rights::ALL),
+        ],
         budget,
     );
     // Slots 0 to 29 are full, the program fills 30, and 31 has the budget.
-    let mut held = vec![(channel, rights::RECEIVE)];
+    let reply = rig.reply();
+    let mut held = vec![(channel, rights::RECEIVE), (reply, 0)];
     held.resize(BUDGET_SLOT - 1, (notification, rights::ALL));
     let b = rig.spawn(&held, budget);
     rig.ok(b, call::CREATE, args(BUDGET_SLOT as u64, 0));
-    assert_eq!(rig.call(b, call::RECEIVE, args(0, 0)), Outcome::Blocked);
-    // Sending with a capability fails for the sender, and b still waits.
+    assert_eq!(rig.call(b, call::RECEIVE, take(1)), Outcome::Blocked);
+    // Sending with a capability is refused to the sender, and b still waits.
     assert_eq!(
-        rig.call(a, call::SEND, [0, 1, 1, rights::ALL]),
-        failed(status::FULL)
+        rig.call(a, call::SEND, send_caps(0, 1, &[1])),
+        failed(status::REFUSED)
     );
     assert!(!rig.is_woken(b));
     assert!(matches!(rig.state(b), State::Receiving(_)));
     // Without one it goes through.
-    assert_eq!(rig.call(a, call::SEND, [0, 1, NONE, 0]), Outcome::Reply(OK));
+    assert_eq!(
+        rig.call(a, call::SEND, [0, 1, NONE, NEVER]),
+        Outcome::Reply(OK)
+    );
     assert_eq!(rig.woken(b), Some([status::OK, 1, NONE]));
 }
 
@@ -438,21 +514,28 @@ fn a_blocked_sender_whose_capability_cannot_be_taken_is_told_and_the_next_is_ser
     let channel = rig.endpoint();
     let notification = rig.notification();
     let budget = rig.budget(BUDGET * 2);
-    let caps = [(channel, rights::SEND), (notification, rights::ALL)];
+    let caps = [
+        (channel, rights::SEND | rights::GRANT),
+        (notification, rights::ALL),
+    ];
     let (a, c) = (rig.spawn(&caps, budget), rig.spawn(&caps, budget));
-    let mut held = vec![(channel, rights::RECEIVE)];
+    let reply = rig.reply();
+    let mut held = vec![(channel, rights::RECEIVE), (reply, 0)];
     held.resize(BUDGET_SLOT - 1, (notification, rights::ALL));
     let b = rig.spawn(&held, budget);
     rig.ok(b, call::CREATE, args(BUDGET_SLOT as u64, 0));
     assert_eq!(
-        rig.call(a, call::SEND, [0, 1, 1, rights::ALL]),
+        rig.call(a, call::SEND, send_caps(0, 1, &[1])),
         Outcome::Blocked
     );
-    assert_eq!(rig.call(c, call::SEND, [0, 2, NONE, 0]), Outcome::Blocked);
+    assert_eq!(
+        rig.call(c, call::SEND, [0, 2, NONE, NEVER]),
+        Outcome::Blocked
+    );
     // b's table is full, so a's message cannot be taken, and c's is.
-    let got = rig.call(b, call::RECEIVE, args(0, 0));
+    let got = rig.call(b, call::RECEIVE, take(1));
     assert_eq!(got, Outcome::Reply([status::OK, 2, NONE]));
-    assert_eq!(rig.woken(a), Some([status::FULL, 0, 0]));
+    assert_eq!(rig.woken(a), Some([status::REFUSED, 0, 0]));
     assert_eq!(rig.woken(c), Some(OK));
     rig.check();
 }
@@ -465,54 +548,67 @@ fn a_blocked_sender_whose_slot_was_revoked_gets_no_capability() {
     let notification = rig.notification();
     let budget = rig.budget(BUDGET * 2);
     // b hands a a derived capability, then takes it back while a waits to send it.
-    let b = rig.spawn(&[(boot, rights::SEND), (notification, rights::ALL)], budget);
-    let a = rig.spawn(&[(boot, rights::RECEIVE), (channel, rights::SEND)], budget);
-    let c = rig.spawn(&[(channel, rights::RECEIVE)], budget);
-    assert_eq!(rig.call(a, call::RECEIVE, args(0, 0)), Outcome::Blocked);
+    let b = rig.spawn(
+        &[
+            (boot, rights::SEND | rights::GRANT),
+            (notification, rights::ALL),
+        ],
+        budget,
+    );
+    let (reply_a, reply_c) = (rig.reply(), rig.reply());
+    let a = rig.spawn(
+        &[
+            (boot, rights::RECEIVE),
+            (reply_a, 0),
+            (channel, rights::SEND | rights::GRANT),
+        ],
+        budget,
+    );
+    let c = rig.spawn(&[(channel, rights::RECEIVE), (reply_c, 0)], budget);
+    assert_eq!(rig.call(a, call::RECEIVE, take(1)), Outcome::Blocked);
     assert_eq!(
-        rig.call(b, call::SEND, [0, 0, 1, rights::ALL]),
+        rig.call(b, call::SEND, send_caps(0, 0, &[1])),
         Outcome::Reply(OK)
     );
-    assert_eq!(rig.woken(a), Some([status::OK, 0, 2]));
+    assert_eq!(rig.woken(a), Some([status::OK, 0, slots(&[3])]));
     assert_eq!(
-        rig.call(a, call::SEND, [1, 0, 2, rights::ALL]),
+        rig.call(a, call::SEND, send_caps(2, 0, &[3])),
         Outcome::Blocked
     );
     assert_eq!(
         rig.call(b, call::REVOKE, args(1, 0)),
         Outcome::Reply([status::OK, 1, 0])
     );
-    assert_eq!(rig.call(c, call::RECEIVE, args(0, 0)), Outcome::Blocked);
+    assert_eq!(rig.call(c, call::RECEIVE, take(1)), Outcome::Blocked);
     // a was waiting to send what is gone: it is told, and c keeps waiting.
     assert_eq!(rig.woken(a), Some([status::NO_CAPABILITY, 0, 0]));
     assert!(matches!(rig.state(c), State::Receiving(_)));
     rig.check();
 }
-
-/// A process blocked on an object it holds only through a capability that is
-/// then revoked is told the object is gone, whatever it waits for.
 #[test]
+
 fn revoking_what_a_blocked_process_waits_on_wakes_it_with_gone() {
     for waiting in ["receive", "send", "wait"] {
         let mut rig = Rig::new(BIG);
         let boot = rig.endpoint();
         let budget = rig.budget(BUDGET * 2);
-        let owner = rig.spawn(&[(boot, rights::SEND)], budget);
-        let user = rig.spawn(&[(boot, rights::RECEIVE)], budget);
+        let owner = rig.spawn(&[(boot, rights::SEND | rights::GRANT)], budget);
+        let reply = rig.reply();
+        let user = rig.spawn(&[(boot, rights::RECEIVE), (reply, 0)], budget);
         let kind = u64::from(waiting == "wait");
         // owner makes the object and hands the user a derived capability.
         let made = rig.ok(owner, call::CREATE, args(BUDGET_SLOT as u64, kind));
         let slot = made[1];
-        assert_eq!(rig.call(user, call::RECEIVE, args(0, 0)), Outcome::Blocked);
+        assert_eq!(rig.call(user, call::RECEIVE, take(1)), Outcome::Blocked);
         assert_eq!(
-            rig.call(owner, call::SEND, [0, 0, slot, rights::ALL]),
+            rig.call(owner, call::SEND, send_caps(0, 0, &[slot])),
             Outcome::Reply(OK)
         );
-        assert_eq!(rig.woken(user), Some([status::OK, 0, 1]));
+        assert_eq!(rig.woken(user), Some([status::OK, 0, slots(&[2])]));
         let outcome = match waiting {
-            "receive" => rig.call(user, call::RECEIVE, args(1, 0)),
-            "send" => rig.call(user, call::SEND, [1, 9, NONE, 0]),
-            _ => rig.call(user, call::WAIT, wait(1)),
+            "receive" => rig.call(user, call::RECEIVE, take_at(2, REPLY, 0)),
+            "send" => rig.call(user, call::SEND, [2, 9, NONE, NEVER]),
+            _ => rig.call(user, call::WAIT, wait(2)),
         };
         assert_eq!(outcome, Outcome::Blocked, "{waiting}");
         assert_eq!(
@@ -524,26 +620,27 @@ fn revoking_what_a_blocked_process_waits_on_wakes_it_with_gone() {
         rig.check();
     }
 }
-
 #[test]
+
 fn deleting_the_capability_a_process_waits_on_from_another_wakes_it_only_if_it_holds_no_other() {
     let mut rig = Rig::new(BIG);
     let budget = rig.budget(BUDGET * 2);
     let boot = rig.endpoint();
-    let a = rig.spawn(&[(boot, rights::SEND)], budget);
-    let b = rig.spawn(&[(boot, rights::RECEIVE)], budget);
+    let a = rig.spawn(&[(boot, rights::SEND | rights::GRANT)], budget);
+    let reply = rig.reply();
+    let b = rig.spawn(&[(boot, rights::RECEIVE), (reply, 0)], budget);
     let made = rig.ok(a, call::CREATE, args(BUDGET_SLOT as u64, 1));
     let slot = made[1];
-    // b gets two capabilities for the notification, one derived from the other.
+    // b gets two capabilities for the notification, both derived from a's.
     for _ in 0..2 {
-        assert_eq!(rig.call(b, call::RECEIVE, args(0, 0)), Outcome::Blocked);
+        assert_eq!(rig.call(b, call::RECEIVE, take(1)), Outcome::Blocked);
         assert_eq!(
-            rig.call(a, call::SEND, [0, 0, slot, rights::ALL]),
+            rig.call(a, call::SEND, send_caps(0, 0, &[slot])),
             Outcome::Reply(OK)
         );
         rig.woken(b).unwrap();
     }
-    assert_eq!(rig.call(b, call::WAIT, wait(1)), Outcome::Blocked);
+    assert_eq!(rig.call(b, call::WAIT, wait(2)), Outcome::Blocked);
     // Revoking a's capability takes both, so b is told.
     assert_eq!(
         rig.call(a, call::REVOKE, args(slot, 0)),
@@ -583,9 +680,11 @@ fn badged() -> (Rig, usize, usize, ObjectId, ObjectId) {
         &[(endpoint, rights::ALL), (notification, rights::ALL)],
         budget,
     );
+    let reply = rig.reply();
     let b = rig.spawn(
         &[
             (endpoint, rights::RECEIVE),
+            (reply, 0),
             (notification, rights::SIGNAL | rights::WAIT),
         ],
         budget,
@@ -660,50 +759,59 @@ fn receive_returns_the_badge_of_the_capability_the_sender_used() {
     rig.ok(a, call::DERIVE, [0, rights::SEND, 0, 0]);
 
     // The receiver waits first.
-    assert_eq!(rig.call(b, call::RECEIVE, args(0, 0)), Outcome::Blocked);
-    rig.ok(a, call::SEND, [2, 10, NONE, 0]);
+    assert_eq!(rig.call(b, call::RECEIVE, take(0)), Outcome::Blocked);
+    rig.ok(a, call::SEND, [2, 10, NONE, NEVER]);
     assert_eq!(rig.woken(b), Some([status::OK, 10, NONE]));
     assert_eq!(rig.answer(b)[3], 5);
 
     // The sender waits first, and the badge waits with it.
-    assert_eq!(rig.call(a, call::SEND, [2, 11, NONE, 0]), Outcome::Blocked);
-    rig.call(b, call::RECEIVE, args(0, 0));
+    assert_eq!(
+        rig.call(a, call::SEND, [2, 11, NONE, NEVER]),
+        Outcome::Blocked
+    );
+    rig.call(b, call::RECEIVE, take(0));
     assert_eq!(rig.answer(b), [status::OK, 11, NONE, 5, 0, 0, 0, 0]);
     rig.woken(a);
 
     // Unbadged is zero.
-    assert_eq!(rig.call(b, call::RECEIVE, args(0, 0)), Outcome::Blocked);
-    rig.ok(a, call::SEND, [3, 12, NONE, 0]);
+    assert_eq!(rig.call(b, call::RECEIVE, take(0)), Outcome::Blocked);
+    rig.ok(a, call::SEND, [3, 12, NONE, NEVER]);
     assert_eq!(rig.woken(b), Some([status::OK, 12, NONE]));
     assert_eq!(rig.answer(b)[3], 0);
 }
-
 #[test]
+
 fn badges_of_senders_waiting_together_each_arrive_with_their_own_message() {
     let (mut rig, a, b, endpoint, _) = badged();
     let budget = rig.budget(BUDGET);
     let c = rig.spawn(&[(endpoint, rights::SEND)], budget);
     rig.ok(a, call::DERIVE, [0, rights::SEND, 7, 0]);
-    assert_eq!(rig.call(a, call::SEND, [2, 1, NONE, 0]), Outcome::Blocked);
-    assert_eq!(rig.call(c, call::SEND, [0, 2, NONE, 0]), Outcome::Blocked);
+    assert_eq!(
+        rig.call(a, call::SEND, [2, 1, NONE, NEVER]),
+        Outcome::Blocked
+    );
+    assert_eq!(
+        rig.call(c, call::SEND, [0, 2, NONE, NEVER]),
+        Outcome::Blocked
+    );
     for (message, badge) in [(1, 7), (2, 0)] {
-        rig.call(b, call::RECEIVE, args(0, 0));
+        rig.call(b, call::RECEIVE, take(0));
         assert_eq!(rig.answer(b)[1..4], [message, NONE, badge]);
     }
 }
-
 #[test]
+
 fn a_capability_that_travels_keeps_its_badge() {
     let (mut rig, a, b, _, _) = badged();
     // Slot 2: a badged signal capability, which `a` sends to `b`.
     rig.ok(a, call::DERIVE, [1, rights::SIGNAL, 0b100, 0]);
-    assert_eq!(rig.call(b, call::RECEIVE, args(0, 0)), Outcome::Blocked);
-    rig.ok(a, call::SEND, [0, 1, 2, rights::ALL]);
-    assert_eq!(rig.woken(b), Some([status::OK, 1, 2]));
-    assert_eq!(rig.badge_in(b, 2), Some(0b100));
-    assert_eq!(rig.rights_in(b, 2), Some(rights::SIGNAL));
+    assert_eq!(rig.call(b, call::RECEIVE, take(1)), Outcome::Blocked);
+    rig.ok(a, call::SEND, send_caps(0, 1, &[2]));
+    assert_eq!(rig.woken(b), Some([status::OK, 1, slots(&[3])]));
+    assert_eq!(rig.badge_in(b, 3), Some(0b100));
+    assert_eq!(rig.rights_in(b, 3), Some(rights::SIGNAL));
     // `b` cannot add to it.
-    let reply = rig.call(b, call::DERIVE, [2, rights::SIGNAL, 1, 0]);
+    let reply = rig.call(b, call::DERIVE, [3, rights::SIGNAL, 1, 0]);
     assert_eq!(reply, failed(status::NOT_PERMITTED));
 }
 
@@ -718,15 +826,15 @@ fn signal_sets_the_badge_and_wakes_a_waiter_with_it() {
     rig.ok(a, call::SIGNAL, args(3, 0));
     rig.ok(a, call::SIGNAL, args(2, 0));
     assert_eq!(
-        rig.call(b, call::WAIT, wait(1)),
+        rig.call(b, call::WAIT, wait(2)),
         Outcome::Reply([status::OK, 1 << 4 | 0b11, 0])
     );
     // Delivered to a waiter, which gets exactly what was signalled.
-    assert_eq!(rig.call(b, call::WAIT, wait(1)), Outcome::Blocked);
+    assert_eq!(rig.call(b, call::WAIT, wait(2)), Outcome::Blocked);
     rig.ok(a, call::SIGNAL, args(3, 0));
     assert_eq!(rig.woken(b), Some([status::OK, 0b11, 0]));
     // An unbadged capability sets bit 0.
-    assert_eq!(rig.call(b, call::WAIT, wait(1)), Outcome::Blocked);
+    assert_eq!(rig.call(b, call::WAIT, wait(2)), Outcome::Blocked);
     rig.ok(a, call::SIGNAL, args(1, 0));
     assert_eq!(rig.woken(b), Some([status::OK, 1, 0]));
 }
@@ -863,21 +971,26 @@ fn losing_the_notification_wakes_a_timed_wait_with_gone_and_the_deadline_is_moot
     let (endpoint, notification) = (rig.endpoint(), rig.notification());
     let budget = rig.budget(BUDGET * 2);
     let q = rig.spawn(
-        &[(endpoint, rights::SEND), (notification, rights::ALL)],
+        &[
+            (endpoint, rights::SEND | rights::GRANT),
+            (notification, rights::ALL),
+        ],
         budget,
     );
-    let p = rig.spawn(&[(endpoint, rights::RECEIVE)], budget);
+    let reply = rig.reply();
+    let p = rig.spawn(&[(endpoint, rights::RECEIVE), (reply, 0)], budget);
     // `p` is given a capability derived from `q`'s, which `q` can revoke.
-    assert_eq!(rig.call(p, call::RECEIVE, args(0, 0)), Outcome::Blocked);
-    rig.ok(q, call::SEND, [0, 0, 1, rights::WAIT]);
+    assert_eq!(rig.call(p, call::RECEIVE, take(1)), Outcome::Blocked);
+    let waiter = rig.ok(q, call::DERIVE, [1, rights::WAIT, 0, 0])[1];
+    rig.ok(q, call::SEND, send_caps(0, 0, &[waiter]));
     rig.woken(p).unwrap();
     let deadline = rig.world.now() + 100;
     assert_eq!(
-        rig.call(p, call::WAIT, [1, 0, 0, deadline]),
+        rig.call(p, call::WAIT, [2, 0, 0, deadline]),
         Outcome::Blocked
     );
     assert!(rig.has_deadlines());
-    rig.ok(q, call::REVOKE, args(1, 0));
+    rig.ok(q, call::REVOKE, args(waiter, 0));
     assert_eq!(rig.woken(p), Some([status::GONE, 0, 0]));
     assert!(!rig.has_deadlines());
     // Its deadline comes, and finds nothing waiting.
@@ -951,16 +1064,26 @@ fn sharing() -> (Rig, usize, usize, ObjectId) {
     let mut rig = Rig::new(BIG);
     let (channel, memory) = (rig.endpoint(), rig.memory(2));
     let (budget_a, budget_b) = (rig.budget(BUDGET), rig.budget(BUDGET));
-    let a = rig.spawn(&[(channel, rights::SEND), (memory, rights::ALL)], budget_a);
-    let b = rig.spawn(&[(channel, rights::RECEIVE)], budget_b);
+    let a = rig.spawn(
+        &[
+            (channel, rights::SEND | rights::GRANT),
+            (memory, rights::ALL),
+        ],
+        budget_a,
+    );
+    let reply = rig.reply();
+    let b = rig.spawn(&[(channel, rights::RECEIVE), (reply, 0)], budget_b);
     (rig, a, b, memory)
 }
 
 /// Gives `b` a capability to a's slot 1, keeping `keep`; returns b's slot.
 fn give(rig: &mut Rig, a: usize, b: usize, keep: Rights) -> u64 {
-    assert_eq!(rig.call(b, call::RECEIVE, args(0, 0)), Outcome::Blocked);
-    assert_eq!(rig.call(a, call::SEND, [0, 0, 1, keep]), Outcome::Reply(OK));
-    rig.woken(b).expect("received")[2]
+    assert_eq!(rig.call(b, call::RECEIVE, take(1)), Outcome::Blocked);
+    // Derived with the rights to keep, and moved: b holds that very capability.
+    let derived = rig.ok(a, call::DERIVE, [1, keep, 0, 0])[1];
+    let message = [0, info::MOVE, slots(&[derived]), NEVER];
+    assert_eq!(rig.call(a, call::SEND, message), Outcome::Reply(OK));
+    landed(rig.woken(b).expect("received")[2], 0)
 }
 
 const AT: u64 = USER_BASE as u64 + 64 * PAGE_SIZE as u64;
@@ -1235,14 +1358,21 @@ fn create_makes_endpoints_and_notifications_at_the_price_of_a_chunk() {
     let slot = BUDGET_SLOT as u64;
     let start = rig.left(budget);
     let e = rig.ok(p, call::CREATE, args(slot, 0));
-    assert_eq!(rig.rights_in(p, e[1]), Some(rights::SEND | rights::RECEIVE));
+    assert_eq!(
+        rig.rights_in(p, e[1]),
+        Some(rights::SEND | rights::RECEIVE | rights::GRANT)
+    );
     assert_eq!(start - rig.left(budget), 1);
     let n = rig.ok(p, call::CREATE, args(slot, 1));
     assert_eq!(rig.rights_in(p, n[1]), Some(rights::SIGNAL | rights::WAIT));
     // Same chunk, no more cost.
     assert_eq!(start - rig.left(budget), 1);
+    // A reply object has no rights of its own, and costs no more.
+    let r = rig.ok(p, call::CREATE, args(slot, 2));
+    assert_eq!(rig.rights_in(p, r[1]), Some(0));
+    assert_eq!(start - rig.left(budget), 1);
     assert_eq!(
-        rig.call(p, call::CREATE, args(slot, 2)),
+        rig.call(p, call::CREATE, args(slot, 3)),
         failed(status::INVALID)
     );
     assert_eq!(
@@ -1257,6 +1387,7 @@ fn create_makes_endpoints_and_notifications_at_the_price_of_a_chunk() {
     );
     assert_eq!(rig.call(p, call::DELETE, args(e[1], 0)), Outcome::Reply(OK));
     assert_eq!(rig.call(p, call::DELETE, args(n[1], 0)), Outcome::Reply(OK));
+    assert_eq!(rig.call(p, call::DELETE, args(r[1], 0)), Outcome::Reply(OK));
     assert_eq!(rig.left(budget), start);
     rig.check();
 }
@@ -1283,44 +1414,51 @@ fn create_with_a_full_table_or_an_empty_budget_fails_cleanly() {
     );
     rig.check();
 }
-
 #[test]
+
 fn delete_drops_a_capability_and_its_children_stay() {
     let (mut rig, a, b, _) = pair();
     // b gets a derived capability to the endpoint, and a deletes its own.
-    assert_eq!(rig.call(b, call::RECEIVE, args(0, 0)), Outcome::Blocked);
+    assert_eq!(rig.call(b, call::RECEIVE, take(1)), Outcome::Blocked);
     assert_eq!(
-        rig.call(a, call::SEND, [0, 0, 0, rights::SEND]),
+        rig.call(a, call::SEND, send_caps(0, 0, &[0])),
         Outcome::Reply(OK)
     );
-    assert_eq!(rig.woken(b), Some([status::OK, 0, 1]));
+    assert_eq!(rig.woken(b), Some([status::OK, 0, slots(&[2])]));
     assert_eq!(rig.call(a, call::DELETE, args(0, 0)), Outcome::Reply(OK));
     assert_eq!(rig.object_in(a, 0), None);
-    assert!(rig.object_in(b, 1).is_some());
+    assert!(rig.object_in(b, 2).is_some());
     // Deleting twice is an error.
     assert_eq!(
         rig.call(a, call::DELETE, args(0, 0)),
         failed(status::NO_CAPABILITY)
     );
     // The child lives on as a root: it cannot be revoked by anyone.
-    assert_eq!(rig.call(b, call::SEND, [1, 1, NONE, 0]), Outcome::Blocked);
+    assert_eq!(
+        rig.call(b, call::SEND, [2, 1, NONE, NEVER]),
+        Outcome::Blocked
+    );
 }
-
 #[test]
+
 fn ending_a_process_wakes_those_waiting_on_what_only_it_could_give() {
     let mut rig = Rig::new(BIG);
     let boot = rig.endpoint();
     let budget = rig.budget(BUDGET * 2);
-    let owner = rig.spawn(&[(boot, rights::SEND)], budget);
-    let user = rig.spawn(&[(boot, rights::RECEIVE)], budget);
+    let owner = rig.spawn(&[(boot, rights::SEND | rights::GRANT)], budget);
+    let reply = rig.reply();
+    let user = rig.spawn(&[(boot, rights::RECEIVE), (reply, 0)], budget);
     let made = rig.ok(owner, call::CREATE, args(BUDGET_SLOT as u64, 0));
-    assert_eq!(rig.call(user, call::RECEIVE, args(0, 0)), Outcome::Blocked);
+    assert_eq!(rig.call(user, call::RECEIVE, take(1)), Outcome::Blocked);
     assert_eq!(
-        rig.call(owner, call::SEND, [0, 0, made[1], rights::RECEIVE]),
+        rig.call(owner, call::SEND, send_caps(0, 0, &[made[1]])),
         Outcome::Reply(OK)
     );
     rig.woken(user).unwrap();
-    assert_eq!(rig.call(user, call::RECEIVE, args(1, 0)), Outcome::Blocked);
+    assert_eq!(
+        rig.call(user, call::RECEIVE, take_at(2, REPLY, 0)),
+        Outcome::Blocked
+    );
     // The owner exits: its capability goes, and the user's with it? No: the
     // user's was derived from it and is reparented, so it stays and waits.
     assert_eq!(rig.call(owner, call::EXIT, [0; 4]), Outcome::Ended);
@@ -1334,15 +1472,22 @@ fn ending_every_process_wakes_nobody_and_returns_every_frame() {
     let budget = rig.budget(BUDGET * 3);
     let channel = rig.endpoint();
     let memory = rig.memory(2);
-    let a = rig.spawn(&[(channel, rights::SEND), (memory, rights::ALL)], budget);
-    let b = rig.spawn(&[(channel, rights::RECEIVE)], budget);
-    let c = rig.spawn(&[(channel, rights::RECEIVE)], budget);
+    let a = rig.spawn(
+        &[
+            (channel, rights::SEND | rights::GRANT),
+            (memory, rights::ALL),
+        ],
+        budget,
+    );
+    let (reply_b, reply_c) = (rig.reply(), rig.reply());
+    let b = rig.spawn(&[(channel, rights::RECEIVE), (reply_b, 0)], budget);
+    let c = rig.spawn(&[(channel, rights::RECEIVE), (reply_c, 0)], budget);
     let slot = give(&mut rig, a, b, rights::READ);
     rig.ok(b, call::MAP, args(slot, AT));
     rig.ok(a, call::MAP, args(1, AT));
     rig.ok(a, call::ALLOCATE, args(BUDGET_SLOT as u64, 7));
-    assert_eq!(rig.call(c, call::RECEIVE, args(0, 0)), Outcome::Blocked);
-    assert_eq!(rig.call(b, call::RECEIVE, args(0, 0)), Outcome::Blocked);
+    assert_eq!(rig.call(c, call::RECEIVE, take(0)), Outcome::Blocked);
+    assert_eq!(rig.call(b, call::RECEIVE, take(0)), Outcome::Blocked);
     rig.scheduler.end_all(format_args!(
         "stopped: waiting for something that cannot come"
     ));
@@ -1413,6 +1558,29 @@ proptest! {
     }
 }
 
+/// A deadline: none, one that has come, or soon.
+fn deadline(rig: &Rig, x: u8) -> u64 {
+    let now = rig.world.now();
+    match x % 4 {
+        0 => 0,
+        1 => now + 5_000,
+        2 => NEVER,
+        _ => now + 10,
+    }
+}
+
+/// A slots word, with up to four slots, none, or garbage.
+fn slots_word(x: u8, y: u8) -> u64 {
+    let slot = |n: u8| u64::from(n % 12);
+    match x % 5 {
+        0 => NONE,
+        1 => slot(y) | 0xffff << 16 | 0xffff << 32 | 0xffff << 48,
+        2 => slot(y) | slot(y / 12) << 16 | 0xffff << 32 | 0xffff << 48,
+        3 => slot(y) | slot(y.wrapping_add(x)) << 16 | slot(x) << 32 | slot(y / 3) << 48,
+        _ => u64::from(x) << 40 | u64::from(y),
+    }
+}
+
 fn fuzz(steps: &[(u8, u8, u8, u8, u8)]) {
     let mut rig = Rig::new(BIG);
     let root = rig.budget(BUDGET * 4);
@@ -1420,13 +1588,16 @@ fn fuzz(steps: &[(u8, u8, u8, u8, u8)]) {
     let other = rig.endpoint();
     let signals = rig.notification();
     let memory = rig.memory(3);
+    let (reply_a, reply_b) = (rig.reply(), rig.reply());
     let caps = [
-        (channel, rights::SEND | rights::RECEIVE),
+        (channel, rights::SEND | rights::RECEIVE | rights::GRANT),
         (other, rights::ALL),
         (signals, rights::ALL),
         (memory, rights::READ | rights::WRITE),
         (memory, rights::READ),
         (channel, rights::SEND),
+        (reply_a, 0),
+        (reply_b, 0),
     ];
     let processes: Vec<usize> = (0..4).map(|_| rig.spawn(&caps, root)).collect();
     for &(who, number, a, b, c) in steps {
@@ -1440,8 +1611,10 @@ fn fuzz(steps: &[(u8, u8, u8, u8, u8)]) {
         }
         let p = ready[who as usize % ready.len()];
         // Mostly real calls; sometimes one that does not exist.
-        let number = match number % 16 {
-            n @ 0..=13 => n as u64,
+        let number = match number % 24 {
+            // The retired one-word SEND and RECEIVE.
+            2 | 3 => call::SIGNAL,
+            n @ 0..=18 => n as u64,
             n => n as u64 + 100,
         };
         let slot = |x: u8| match x % 12 {
@@ -1464,15 +1637,33 @@ fn fuzz(steps: &[(u8, u8, u8, u8, u8)]) {
                 0,
                 0,
             ],
-            call::SEND => [
+            call::CALL | call::SEND => [
+                slot(a) & 0xffff | u64::from(c % 6) << 32,
+                u64::from(b) | u64::from(c & 1) << 32,
+                slots_word(a, c),
+                deadline(&rig, b),
+            ],
+            call::RECEIVE => [
+                slot(a) & 0xffff | (slot(c) & 0xffff) << 16 | u64::from(b % 6) << 32,
+                0,
+                0,
+                deadline(&rig, c),
+            ],
+            call::REPLY => [
                 slot(a),
+                u64::from(b) | u64::from(c & 1) << 32,
+                slots_word(b, c),
+                0,
+            ],
+            call::REPLY_RECEIVE => [
+                slot(a) & 0xffff | (slot(c) & 0xffff) << 16 | u64::from(b % 6) << 32,
                 u64::from(b),
-                if c % 3 == 0 { NONE } else { slot(c) },
-                u64::from(c),
+                slots_word(a, c),
+                deadline(&rig, c),
             ],
             call::MAP => [slot(a), address, 0, 0],
             call::ALLOCATE | call::SPLIT => [slot(a), u64::from(b % 40), 0, 0],
-            call::CREATE => [slot(a), u64::from(b % 3), 0, 0],
+            call::CREATE => [slot(a), u64::from(b % 4), 0, 0],
             call::DERIVE => [slot(a), u64::from(b), u64::from(c % 4) << (b % 64), 0],
             call::WAIT => {
                 let now = rig.world.now();
