@@ -95,7 +95,7 @@ numbers cores by affinity level 0), and it starts cores with PSCI through
                            the programs
     ring/                  the shared-memory ring protocol (descriptors, buffer
                            pools, doorbell suppression); builds on the host
-    fuzz/                  cargo-fuzz targets (the ELF loader, a hostile ring peer)
+    fuzz/                  cargo-fuzz targets (ELF loader, hostile ring peer, system calls)
     user/                  the programs and their library (system calls, the
                            ring link, heap), built for both targets; `fuzzer`
                            attacks the system calls
@@ -211,6 +211,7 @@ too and records what it was asked, so the system-call tests drive a
     RUSTFLAGS="--cfg loom" cargo test -p ring --release --target-dir target/loom loom
                                                      # model-check doorbell suppression
     cargo +nightly fuzz run ring                     # a hostile ring peer
+    cargo +nightly fuzz run syscall                  # random system calls from fake processes
     MIRIFLAGS=-Zmiri-disable-isolation PROPTEST_CASES=2 \
       cargo +nightly miri test -p ring --target-dir target/miri  # also -p nacre-core
 
