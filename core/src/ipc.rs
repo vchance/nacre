@@ -383,6 +383,10 @@ pub struct Endpoint {
     /// This endpoint's slot in the kernel's table of them, which the links of
     /// the threads in its lists name.
     slot: u16,
+    /// No capability with `RECEIVE` to it is left, and none can appear. Read
+    /// and set under the endpoint's lock, so a send either finds it set or
+    /// has queued before the close, which wakes it. Never cleared.
+    closed: bool,
 }
 
 impl Endpoint {
@@ -391,7 +395,22 @@ impl Endpoint {
             senders: List::new(),
             receivers: List::new(),
             slot: 0,
+            closed: false,
         }
+    }
+
+    pub fn is_closed(&self) -> bool {
+        self.closed
+    }
+
+    /// Marks the endpoint closed. The caller then takes the senders out.
+    pub fn close(&mut self) {
+        self.closed = true;
+    }
+
+    /// Whether no receiver waits here.
+    pub fn receivers_idle(&self) -> bool {
+        self.receivers.is_empty()
     }
 
     pub fn set_slot(&mut self, slot: u16) {

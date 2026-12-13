@@ -356,6 +356,36 @@ fn a_server_that_ends_after_a_handoff_leaves_nobody_waiting() {
 }
 
 #[test]
+fn a_call_to_an_endpoint_whose_server_has_gone_fails_the_same_way_with_the_fast_path() {
+    let counts = same_both_ways(|rig, c, s| {
+        // A server waits, then goes: the endpoint is closed, not merely idle.
+        assert_eq!(rig.call8(s, call::RECEIVE, receive(NEVER)), Outcome::Blocked);
+        rig.scheduler.end(s, format_args!("killed"));
+        rig.world.take_runs();
+        let mut log = Vec::new();
+        for args in [message(1, NEVER), message(2, 0)] {
+            let outcome = rig.call8(c, call::CALL, args);
+            log.push(std::format!("{outcome:?}"));
+        }
+        let outcome = rig.call8(c, call::SEND, message(3, 0));
+        log.push(std::format!("{outcome:?}"));
+        log
+    });
+    // Nothing was handed over: the call was refused before any fast path.
+    assert_eq!(counts, (0, 0));
+}
+
+#[test]
+fn a_server_that_goes_with_a_caller_queued_wakes_it_the_same_way_with_the_fast_path() {
+    let counts = same_both_ways(|rig, c, s| {
+        assert_eq!(rig.call8(c, call::CALL, message(1, NEVER)), Outcome::Blocked);
+        assert_eq!(rig.call(s, call::EXIT, [0; 4]), Outcome::Ended);
+        vec![std::format!("{:?} {:?}", rig.woken(c), rig.state(c))]
+    });
+    assert_eq!(counts, (0, 0));
+}
+
+#[test]
 fn the_fast_path_can_be_turned_off() {
     let (mut rig, c, s, _) = service();
     rig.scheduler.set_fast_path(false);
@@ -397,7 +427,7 @@ fn transcript(ops: &[(u8, u8, u8)], fast: bool) -> (Vec<String>, u64) {
         } else {
             let label = u64::from(op);
             let soon = now + 25;
-            let (number, args): (u64, [u64; WORDS]) = match op % 9 {
+            let (number, args): (u64, [u64; WORDS]) = match op % 11 {
                 0 => (call::CALL, [0, label, NONE, NEVER, 1, 2, 3, 4]),
                 1 => (call::CALL, [0, label, NONE, soon, 1, 2, 3, 4]),
                 2 => (call::SEND, [0, label, NONE, NEVER, 1, 2, 3, 4]),
@@ -406,7 +436,11 @@ fn transcript(ops: &[(u8, u8, u8)], fast: bool) -> (Vec<String>, u64) {
                 5 => (call::REPLY, [1 << 16 | 1, label, NONE, 0, 5, 6, 7, 8]),
                 6 => (call::REPLY_RECEIVE, [1 << 16, label, NONE, NEVER, 5, 6, 7, 8]),
                 7 => (call::REPLY_RECEIVE, [1 << 16, label, NONE, soon, 5, 6, 7, 8]),
-                _ => (call::SEND, [0, label, NONE, 0, 1, 2, 3, 4]),
+                8 => (call::SEND, [0, label, NONE, 0, 1, 2, 3, 4]),
+                // Dropping the capability to receive: with the last, the
+                // endpoint closes and what waits for it wakes `GONE`.
+                9 => (call::DELETE, [0, 0, 0, 0, 0, 0, 0, 0]),
+                _ => (call::SEND, [0, label, NONE, NEVER, 1, 2, 3, 4]),
             };
             // `REPLY` names the reply object in its first word.
             let args = if number == call::REPLY {

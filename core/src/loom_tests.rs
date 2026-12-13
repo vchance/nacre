@@ -771,8 +771,8 @@ fn call_against_deletion(server_waits: bool) {
         let woken_c = queued(c);
         let woken_s = queued(srv);
         match called {
-            // The revocation came first.
-            Done::Ran([status::NO_CAPABILITY, ..]) => assert!(woken_c.is_empty()),
+            // The revocation came first, or the endpoint was closed by it.
+            Done::Ran([status::NO_CAPABILITY | status::GONE, ..]) => assert!(woken_c.is_empty()),
             // It was delivered, and waits for an answer nobody gives; or it
             // waited as a sender, and the revocation woke it.
             Done::Blocked => match woken_c.as_slice() {
@@ -813,6 +813,99 @@ fn loom_a_call_racing_the_deletion_of_the_servers_endpoint() {
 #[test]
 fn loom_a_call_racing_the_deletion_of_an_endpoint_nobody_receives_from() {
     call_against_deletion(false);
+}
+
+/// A client calls on one core while the server, which holds the only capability
+/// to receive, ends on another. Whichever comes first, the client is told
+/// `GONE` exactly once: at once if the endpoint was closed, by the close if it
+/// had queued, and by the death of the reply object if the server had taken
+/// the call. It is never left waiting, and later calls fail at once.
+fn call_against_server_end(server_waits: bool) {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    check_big(move || {
+        let (s, budget, endpoint) = world();
+        let reply = s.create(Object::reply());
+        let (c, srv) = (0, 1);
+        s.spawn_bare("c", &[(endpoint, rights::SEND)], budget).unwrap();
+        s.spawn_bare("s", &[(endpoint, rights::RECEIVE), (reply, 0)], budget)
+            .unwrap();
+        RUNS.lock().unwrap().clear();
+        if server_waits {
+            assert_eq!(
+                syscall(&s, srv, 1, call::RECEIVE, receive(0, 1, NEVER)),
+                Done::Blocked
+            );
+            RUNS.lock().unwrap().clear();
+        }
+        let caller = {
+            let s = s.clone();
+            spawn_big(move || syscall(&s, c, 0, call::CALL, message(7, NEVER)))
+        };
+        s.end(srv, format_args!("killed"));
+        let called = caller.join().unwrap();
+        s.check_waits();
+        let woken = queued(c);
+        match called {
+            Done::Ran([status::GONE, ..]) | Done::WokenFirst([status::GONE, ..]) => {
+                assert!(woken.is_empty(), "{woken:?}")
+            }
+            Done::Blocked => {
+                assert_eq!(woken.len(), 1, "told once: {woken:?}");
+                assert_eq!(woken[0][0], status::GONE);
+            }
+            other => panic!("the call ended as {other:?}"),
+        }
+        assert_eq!(s.state(c), State::Ready);
+        assert_eq!(
+            syscall(&s, c, 0, call::SEND, message(8, NEVER)),
+            Done::Ran([status::GONE, 0, 0, 0, 0, 0, 0, 0])
+        );
+    });
+}
+
+#[test]
+fn loom_a_call_racing_the_end_of_a_server_that_waits() {
+    call_against_server_end(true);
+}
+
+#[test]
+fn loom_a_call_racing_the_end_of_a_server_that_does_not() {
+    call_against_server_end(false);
+}
+
+/// A caller queued with a deadline, whose deadline comes on one core while
+/// the server ends on another: it is woken once, by whichever got there
+/// first, and the other finds nothing.
+#[test]
+fn loom_a_deadline_racing_the_close_of_the_endpoint() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    check_big(|| {
+        let (s, budget, endpoint) = world();
+        let reply = s.create(Object::reply());
+        let (c, srv) = (0, 1);
+        s.spawn_bare("c", &[(endpoint, rights::SEND)], budget).unwrap();
+        s.spawn_bare("s", &[(endpoint, rights::RECEIVE), (reply, 0)], budget)
+            .unwrap();
+        RUNS.lock().unwrap().clear();
+        assert_eq!(
+            syscall(&s, c, 0, call::CALL, message(1, machine::now() + 100)),
+            Done::Blocked
+        );
+        let (_, thread_id, epoch, _) = DEADLINES.lock().unwrap()[0];
+        assert_eq!(thread_id, c);
+        machine::advance(1_000);
+        let timer = {
+            let s = s.clone();
+            spawn_big(move || s.timeout(c, epoch))
+        };
+        s.end(srv, format_args!("killed"));
+        timer.join().unwrap();
+        s.check_waits();
+        let woken = queued(c);
+        assert_eq!(woken.len(), 1, "woken once: {woken:?}");
+        assert!([status::TIMED_OUT, status::GONE].contains(&woken[0][0]));
+        assert_eq!(s.state(c), State::Ready);
+    });
 }
 
 /// A server answers a call on one core while the caller's deadline comes on

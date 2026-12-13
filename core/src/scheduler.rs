@@ -366,6 +366,17 @@ pub struct Global<H: Host> {
     endpoint_slots: Slots<ENDPOINTS>,
     notification_slots: Slots<NOTIFICATIONS>,
     reply_slots: Slots<REPLIES>,
+    /// For each endpoint slot: how many capabilities, in any table, name it
+    /// with the `RECEIVE` right. Kept exactly: every place a capability is put
+    /// in a table (`note_received`) and every deletion (`delete_capability`)
+    /// updates it, and all of them run under this lock, so it needs no other.
+    /// The IPC path, which never takes this lock, does not read it: when it
+    /// falls to zero, the endpoint is closed (`Endpoint::close`) under the
+    /// endpoint's own lock, and `CALL` and `SEND` read that flag there.
+    receivers: [u32; ENDPOINTS],
+    /// Which endpoints have been closed (their count fell from some to none).
+    /// A closed endpoint never opens again: see `note_received`.
+    closed: [bool; ENDPOINTS],
 }
 
 pub struct Scheduler<H: Host> {
@@ -410,6 +421,8 @@ macro_rules! scheduler_body {
                 endpoint_slots: Slots::new(),
                 notification_slots: Slots::new(),
                 reply_slots: Slots::new(),
+                receivers: [0; ENDPOINTS],
+                closed: [false; ENDPOINTS],
             }),
             domains: array_of!(MAX_PROCESSES, Domain::new()),
             endpoints: array_of!(ENDPOINTS, SpinLock::new(Endpoint::new())),
@@ -563,6 +576,8 @@ impl<H: Host> Scheduler<H> {
         locked.g.endpoint_slots = Slots::new();
         locked.g.notification_slots = Slots::new();
         locked.g.reply_slots = Slots::new();
+        locked.g.receivers = [0; ENDPOINTS];
+        locked.g.closed = [false; ENDPOINTS];
         for p in 0..MAX_PROCESSES {
             *locked.tables[p] = cap::Table::new();
             *self.thread(p) = Thread::new();
@@ -643,11 +658,12 @@ impl<H: Host> Scheduler<H> {
     #[cfg(test)]
     pub fn give(&self, from: usize, slot: u64, to: usize, keep: Rights) -> u64 {
         let mut slow = self.lock_slow(None);
-        let locked = slow.view();
+        let mut locked = slow.view();
         let source = locked.tables[from].get(slot).expect("a capability to give");
         locked.g.last_id += 1;
         let capability = source.derive(locked.g.last_id, keep);
         locked.g.objects.acquire(source.object);
+        locked.note_received(&capability);
         locked.tables[to].insert(capability).expect("room") as u64
     }
 
@@ -1057,6 +1073,11 @@ impl<H: Host> Scheduler<H> {
                 accept: accept as u8,
             };
             let mut endpoint = self.endpoint(sending.slot);
+            // A closed endpoint has no receiver, so this would fall back; it
+            // is said anyway, for the general path to answer `GONE`.
+            if endpoint.is_closed() {
+                return None;
+            }
             let receiver = endpoint.receiver(&self.threads)?;
             let armed = self.thread(receiver).armed?;
             if !self.stopped_on(receiver, core) {
@@ -1167,11 +1188,18 @@ impl<H: Host> Scheduler<H> {
             call.then_some(accept as u8),
         )?;
         let expired = deadline != NEVER && deadline <= H::now();
+        let mut endpoint = self.endpoint(sending.slot);
+        // No capability to receive is left: nobody will ever answer. Whatever
+        // its deadline, the message fails at once with `GONE`, which is
+        // checked before the deadline so that the answer does not depend on
+        // the time, and nothing of it is kept.
+        if endpoint.is_closed() {
+            return Err(status::GONE);
+        }
         // A call that is already late is not made: no answer could come in time.
         if call && expired {
             return Err(status::TIMED_OUT);
         }
-        let mut endpoint = self.endpoint(sending.slot);
         if let Some(receiver) = endpoint.receiver(&self.threads) {
             let armed = self
                 .thread(receiver)
@@ -1739,6 +1767,8 @@ impl<H: Host> Locked<'_, '_, H> {
                     return false;
                 };
                 *slot = taken;
+                self.g.receivers[usize::from(taken)] = 0;
+                self.g.closed[usize::from(taken)] = false;
                 *self.s.endpoints[usize::from(taken)].lock() = {
                     let mut endpoint = Endpoint::new();
                     endpoint.set_slot(taken);
@@ -1843,6 +1873,7 @@ impl<H: Host> Locked<'_, '_, H> {
                 badge,
                 ..self.new_capability(object, rights, None)
             };
+            self.note_received(&capability);
             table.insert(capability).expect("checked above");
         }
         let capability = self.new_capability(budget, rights::SPEND, None);
@@ -1998,12 +2029,16 @@ impl<H: Host> Locked<'_, '_, H> {
                 .expect("checked by can_take");
             let capability = if moving {
                 self.unmap_through(from, source.id);
+                // Moved, not made or deleted: a `RECEIVE` capability stays
+                // counted, and the endpoint never sees a moment with none.
                 self.tables[from].remove(transfer.slot as usize);
                 source
             } else {
                 self.g.objects.acquire(source.object);
                 self.g.last_id += 1;
-                source.derive(self.g.last_id, transfer.rights)
+                let derived = source.derive(self.g.last_id, transfer.rights);
+                self.note_received(&derived);
+                derived
             };
             let slot = self.tables[to]
                 .insert(capability)
@@ -2136,6 +2171,9 @@ impl<H: Host> Locked<'_, '_, H> {
             }
         };
         let capability = self.new_capability(object, rights, None);
+        // The table is not full (checked above), so the insertion cannot fail
+        // after the count is raised.
+        self.note_received(&capability);
         let slot = self.tables[i].insert(capability).map_err(status_of)?;
         Ok(Some(short([status::OK, slot as u64, 0, 0])))
     }
@@ -2160,6 +2198,8 @@ impl<H: Host> Locked<'_, '_, H> {
             .ok_or(status::NOT_PERMITTED)?;
         self.g.last_id = id;
         self.g.objects.acquire(source.object);
+        // The table is not full (checked above): the insertion cannot fail.
+        self.note_received(&capability);
         let slot = self.tables[i]
             .insert(capability)
             .map_err(status_of)?;
@@ -2244,6 +2284,59 @@ impl<H: Host> Locked<'_, '_, H> {
         })
     }
 
+    /// Counts `capability`, about to be put in a table, if it lets its holder
+    /// receive from an endpoint.
+    ///
+    /// An endpoint that is closed has no capability with `RECEIVE`, and
+    /// cannot get one: the only ways to make a capability are `CREATE` (a new
+    /// object, never closed), `DERIVE` and transfer (a child has at most its
+    /// parent's rights, and every ancestor of a capability with `RECEIVE` has
+    /// it too, so some capability with it must exist), and boot code, which
+    /// names objects it has just made. The assertion states this.
+    fn note_received(&mut self, capability: &Capability) {
+        if capability.kind != Kind::Endpoint || capability.rights & rights::RECEIVE == 0 {
+            return;
+        }
+        let slot = usize::from(capability.slot);
+        assert!(!self.g.closed[slot], "an endpoint without receivers cannot open again");
+        self.g.receivers[slot] += 1;
+    }
+
+    /// `capability`, just taken out of a table, was counted by `note_received`
+    /// if it had `RECEIVE`; if it was the last, the endpoint is closed.
+    ///
+    /// Why a plain flag in the endpoint is enough: the count changes only here
+    /// and in `note_received`, under the global lock, and so does closing.
+    /// `CALL` and `SEND` read the flag under the endpoint's lock, and find the
+    /// queue of senders under it too: a sender that queued before the close
+    /// is woken by it, and one that comes after sees the flag; none can queue
+    /// behind the close.
+    fn note_unreceived(&mut self, capability: &Capability) {
+        if capability.kind != Kind::Endpoint || capability.rights & rights::RECEIVE == 0 {
+            return;
+        }
+        let slot = usize::from(capability.slot);
+        self.g.receivers[slot] = self.g.receivers[slot]
+            .checked_sub(1)
+            .expect("a capability with RECEIVE was counted");
+        if self.g.receivers[slot] > 0 {
+            return;
+        }
+        self.g.closed[slot] = true;
+        let mut endpoint = self.s.endpoint(capability.slot);
+        assert!(
+            endpoint.receivers_idle(),
+            "a receiver waits at an endpoint that nobody can receive from"
+        );
+        endpoint.close();
+        // Whoever waits for a receiver wakes at once; a wake-up for an older
+        // wait cannot reach them, as they are taken from the queue their wait
+        // (and its epoch) is in, under the endpoint's lock, as `cancel` does.
+        while let Some((sender, _)) = endpoint.take_sender(&self.s.threads) {
+            self.s.ended(sender, &How::Wake(short([status::GONE, 0, 0, 0])));
+        }
+    }
+
     fn delete_capability(&mut self, p: usize, slot: usize) {
         let Some(capability) = self.tables[p].remove(slot) else {
             return;
@@ -2268,9 +2361,15 @@ impl<H: Host> Locked<'_, '_, H> {
                     wait.slot == capability.slot
                         && (!holds || self.s.threads.parcel(p).via == capability.id)
                 }
-                (Queued::Receivers, Kind::Endpoint) | (Queued::Waiters, Kind::Notification) => {
-                    !holds && wait.slot == capability.slot
+                // A receiver needs a capability that lets it receive, not just
+                // one to the same endpoint: it must not outlive the last.
+                (Queued::Receivers, Kind::Endpoint) => {
+                    wait.slot == capability.slot
+                        && !self.tables[p]
+                            .iter()
+                            .any(|(_, c)| c.object == capability.object && c.rights & rights::RECEIVE != 0)
                 }
+                (Queued::Waiters, Kind::Notification) => !holds && wait.slot == capability.slot,
                 _ => false,
             };
             if waits_here {
@@ -2282,6 +2381,9 @@ impl<H: Host> Locked<'_, '_, H> {
                 );
             }
         }
+        // The last capability to receive from an endpoint closes it, waking
+        // every sender and caller still queued.
+        self.note_unreceived(&capability);
         // The last capability to a reply object: whoever waits on it, to be
         // armed or answered, will wait for ever.
         if capability.kind == Kind::Reply && self.g.objects.references(capability.object) == 1 {

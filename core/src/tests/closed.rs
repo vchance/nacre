@@ -1,0 +1,205 @@
+//! An endpoint closes when the last capability with `RECEIVE` to it goes
+//! (`docs/ipc.md` section 4.16): whoever waits for a receiver wakes with
+//! `GONE`, and later sends fail at once.
+
+use super::harness::{Outcome, Rig, failed};
+use crate::cap::{ObjectId, rights};
+use crate::scheduler::{BUDGET_SLOT, NO_SLOT, NONE, call, info, status};
+use crate::timer::NEVER;
+
+const BUDGET: usize = 300;
+const BIG: usize = 4096;
+const GONE: [u64; 3] = [status::GONE, 0, 0];
+
+fn slots(slots: &[u64]) -> u64 {
+    (0..4).fold(0, |word, k| {
+        word | slots.get(k).copied().unwrap_or(NO_SLOT) << (16 * k)
+    })
+}
+
+/// A new process with `capabilities`, and a reply object in the slot after them.
+fn process(rig: &mut Rig, capabilities: &[(ObjectId, u64)]) -> usize {
+    let budget = rig.budget(BUDGET);
+    let p = rig.spawn(capabilities, budget);
+    let made = rig.ok(p, call::CREATE, [BUDGET_SLOT as u64, 2, 0, 0]);
+    assert_eq!(made[1], capabilities.len() as u64);
+    p
+}
+
+fn call_on(rig: &mut Rig, p: usize, number: u64, deadline: u64) -> Outcome {
+    rig.call(p, number, [0, 7, NONE, deadline])
+}
+
+/// Asserts that every new `CALL` and `SEND` by `p` answers `GONE` at once.
+fn refused(rig: &mut Rig, p: usize) {
+    for deadline in [NEVER, 0, u64::MAX - 1] {
+        assert_eq!(call_on(rig, p, call::CALL, deadline), failed(status::GONE));
+        assert_eq!(call_on(rig, p, call::SEND, deadline), failed(status::GONE));
+    }
+    rig.check();
+}
+
+/// Two clients wait, one in a `CALL`, one in a `SEND`, for the server `s`.
+fn queue(rig: &mut Rig, endpoint: ObjectId) -> (usize, usize) {
+    let a = process(rig, &[(endpoint, rights::SEND)]);
+    let b = process(rig, &[(endpoint, rights::SEND)]);
+    assert_eq!(call_on(rig, a, call::CALL, NEVER), Outcome::Blocked);
+    assert_eq!(call_on(rig, b, call::SEND, NEVER), Outcome::Blocked);
+    (a, b)
+}
+
+#[test]
+fn a_server_that_ends_wakes_everyone_queued_and_later_calls_fail_at_once() {
+    let mut rig = Rig::new(BIG);
+    let endpoint = rig.endpoint();
+    let s = process(&mut rig, &[(endpoint, rights::RECEIVE)]);
+    let (a, b) = queue(&mut rig, endpoint);
+    assert_eq!(rig.call(s, call::EXIT, [0; 4]), Outcome::Ended);
+    assert_eq!(rig.woken(a), Some(GONE));
+    assert_eq!(rig.woken(b), Some(GONE));
+    refused(&mut rig, a);
+    refused(&mut rig, b);
+    // A client with a deadline that comes later finds nothing left of it.
+    let c = process(&mut rig, &[(endpoint, rights::SEND)]);
+    assert_eq!(call_on(&mut rig, c, call::CALL, 1 << 40), failed(status::GONE));
+    assert!(!rig.has_deadlines());
+}
+
+#[test]
+fn an_old_deadline_cannot_reach_a_wait_after_the_wake_up() {
+    let mut rig = Rig::new(BIG);
+    let endpoint = rig.endpoint();
+    let s = process(&mut rig, &[(endpoint, rights::RECEIVE)]);
+    let a = process(&mut rig, &[(endpoint, rights::SEND)]);
+    let soon = rig.world.now() + 50;
+    assert_eq!(call_on(&mut rig, a, call::CALL, soon), Outcome::Blocked);
+    assert_eq!(rig.call(s, call::EXIT, [0; 4]), Outcome::Ended);
+    assert_eq!(rig.woken(a), Some(GONE));
+    // It waits again, elsewhere, past the old deadline.
+    let notification = rig.notification();
+    let t = process(&mut rig, &[(notification, rights::WAIT)]);
+    assert_eq!(rig.call(t, call::WAIT, [0, !0, 0, NEVER]), Outcome::Blocked);
+    rig.advance(100);
+    assert_eq!(rig.woken(t), None);
+    rig.check();
+}
+
+#[test]
+fn dropping_the_capability_to_receive_closes_the_endpoint_while_the_server_lives() {
+    let mut rig = Rig::new(BIG);
+    let endpoint = rig.endpoint();
+    let s = process(&mut rig, &[(endpoint, rights::RECEIVE)]);
+    let (a, b) = queue(&mut rig, endpoint);
+    assert_eq!(rig.call(s, call::DELETE, [0, 0, 0, 0]), Outcome::Reply([status::OK, 0, 0]));
+    assert!(rig.alive(s));
+    assert_eq!(rig.woken(a), Some(GONE));
+    assert_eq!(rig.woken(b), Some(GONE));
+    refused(&mut rig, a);
+}
+
+#[test]
+fn revoking_the_servers_capability_closes_the_endpoint_when_the_last_goes() {
+    let mut rig = Rig::new(BIG);
+    let endpoint = rig.endpoint();
+    // `o` made the endpoint and holds the root; the server holds a child.
+    let o = process(&mut rig, &[(endpoint, rights::ALL)]);
+    let s = process(&mut rig, &[]);
+    let given = rig.scheduler.give(o, 0, s, rights::RECEIVE);
+    assert_eq!(given, 1, "after its reply object");
+    let (a, b) = queue(&mut rig, endpoint);
+    // The server's is revoked; `o` still can receive, so the endpoint stays.
+    assert_eq!(rig.call(o, call::REVOKE, [0, 0, 0, 0]), Outcome::Reply([status::OK, 1, 0]));
+    assert!(rig.alive(s));
+    assert_eq!(rig.woken(a), None);
+    assert_eq!(rig.woken(b), None);
+    // Then the root goes.
+    assert_eq!(rig.call(o, call::DELETE, [0, 0, 0, 0]), Outcome::Reply([status::OK, 0, 0]));
+    assert_eq!(rig.woken(a), Some(GONE));
+    assert_eq!(rig.woken(b), Some(GONE));
+    refused(&mut rig, a);
+}
+
+#[test]
+fn a_second_receiver_keeps_the_endpoint_open_until_both_go() {
+    let mut rig = Rig::new(BIG);
+    let endpoint = rig.endpoint();
+    let s1 = process(&mut rig, &[(endpoint, rights::RECEIVE)]);
+    let s2 = process(&mut rig, &[(endpoint, rights::RECEIVE | rights::SEND)]);
+    let (a, b) = queue(&mut rig, endpoint);
+    assert_eq!(rig.call(s1, call::EXIT, [0; 4]), Outcome::Ended);
+    assert_eq!(rig.woken(a), None);
+    assert_eq!(rig.woken(b), None);
+    // Still open: a new sender queues too, and the second server gets the first.
+    let c = process(&mut rig, &[(endpoint, rights::SEND)]);
+    assert_eq!(call_on(&mut rig, c, call::SEND, NEVER), Outcome::Blocked);
+    assert_eq!(rig.call(s2, call::RECEIVE, [1 << 16, 0, 0, NEVER]), Outcome::Reply([status::OK, 7 | info::CALLED, NONE]));
+    // The second server, holding a send capability too, goes as well.
+    assert_eq!(rig.call(s2, call::EXIT, [0; 4]), Outcome::Ended);
+    assert_eq!(rig.woken(b), Some(GONE));
+    assert_eq!(rig.woken(c), Some(GONE));
+    // `a` was delivered to s2, a call bound to its reply object, which went too.
+    assert_eq!(rig.woken(a), Some(GONE));
+    refused(&mut rig, c);
+}
+
+#[test]
+fn a_capability_to_receive_sent_in_a_message_keeps_the_endpoint_open() {
+    for moving in [false, true] {
+        let mut rig = Rig::new(BIG);
+        let (target, channel) = (rig.endpoint(), rig.endpoint());
+        let a = process(&mut rig, &[(target, rights::ALL), (channel, rights::SEND | rights::GRANT)]);
+        let b = process(&mut rig, &[(channel, rights::RECEIVE)]);
+        let client = process(&mut rig, &[(target, rights::SEND)]);
+        assert_eq!(call_on(&mut rig, client, call::CALL, NEVER), Outcome::Blocked);
+        // b receives (with room for one capability) the right to receive.
+        assert_eq!(rig.call(b, call::RECEIVE, [1 << 32 | 1 << 16, 0, 0, NEVER]), Outcome::Blocked);
+        let derived = rig.ok(a, call::DERIVE, [0, rights::RECEIVE, 0, 0])[1];
+        let flags = if moving { info::MOVE } else { 0 };
+        let sent = [1, flags, slots(&[derived]), NEVER];
+        assert_eq!(rig.call(a, call::SEND, sent), Outcome::Reply([status::OK, 0, 0]));
+        assert!(rig.woken(b).is_some());
+        // The sender goes, and the endpoint is open still, held by `b`.
+        assert_eq!(rig.call(a, call::EXIT, [0; 4]), Outcome::Ended);
+        assert_eq!(rig.woken(client), None);
+        assert_eq!(rig.call(b, call::EXIT, [0; 4]), Outcome::Ended);
+        assert_eq!(rig.woken(client), Some(GONE));
+        rig.check();
+    }
+}
+
+#[test]
+fn a_server_that_ends_with_a_call_delivered_still_wakes_the_caller() {
+    let mut rig = Rig::new(BIG);
+    let endpoint = rig.endpoint();
+    let s = process(&mut rig, &[(endpoint, rights::RECEIVE)]);
+    let c = process(&mut rig, &[(endpoint, rights::SEND)]);
+    // The server waits with its reply object (slot 1), and a call is delivered.
+    assert_eq!(rig.call(s, call::RECEIVE, [1 << 16, 0, 0, NEVER]), Outcome::Blocked);
+    assert_eq!(call_on(&mut rig, c, call::CALL, NEVER), Outcome::Blocked);
+    assert!(rig.woken(s).is_some());
+    assert_eq!(rig.call(s, call::EXIT, [0; 4]), Outcome::Ended);
+    assert_eq!(rig.woken(c), Some(GONE));
+    refused(&mut rig, c);
+}
+
+#[test]
+fn a_receiver_waiting_with_only_a_send_capability_left_is_woken() {
+    let mut rig = Rig::new(BIG);
+    let endpoint = rig.endpoint();
+    let o = process(&mut rig, &[(endpoint, rights::ALL)]);
+    let receiving = rig.ok(o, call::DERIVE, [0, rights::RECEIVE, 0, 0])[1];
+    let s = process(&mut rig, &[]);
+    let (to_receive, to_send) = (
+        rig.scheduler.give(o, receiving, s, rights::RECEIVE),
+        rig.scheduler.give(o, 0, s, rights::SEND),
+    );
+    assert_eq!((to_receive, to_send), (1, 2));
+    assert_eq!(rig.call(s, call::RECEIVE, [to_receive, 0, 0, NEVER]), Outcome::Blocked);
+    // Its capability to receive is revoked, though one to send to the same
+    // endpoint stays: it must not wait for ever. `o` can still receive, so the
+    // endpoint is open.
+    assert_eq!(rig.call(o, call::REVOKE, [receiving, 0, 0, 0]), Outcome::Reply([status::OK, 1, 0]));
+    assert_eq!(rig.woken(s), Some(GONE));
+    assert_eq!(rig.call(s, call::SEND, [to_send, 1, NONE, 0]), failed(status::TIMED_OUT));
+    rig.check();
+}

@@ -453,10 +453,10 @@ fn a_server_that_dies_while_handling_a_call_wakes_the_caller_with_gone() {
     rig.woken(s).unwrap();
     assert_eq!(rig.call(s, call::EXIT, [0; 4]), Outcome::Ended);
     assert_eq!(rig.woken(c), Some([status::GONE, 0, 0]));
-    // It can call again: the endpoint is still there, and queues it.
+    // It calls again: the endpoint has no server left, so it fails at once.
     assert_eq!(
         rig.call8(c, call::CALL, message(2, [0; 4])),
-        Outcome::Blocked
+        Outcome::Reply([status::GONE, 0, 0])
     );
     rig.check();
     drop(rig);
@@ -471,17 +471,18 @@ fn a_server_that_dies_while_handling_a_call_wakes_the_caller_with_gone() {
 }
 
 #[test]
-fn a_server_that_dies_waiting_is_removed_and_the_caller_queues() {
+fn a_server_that_dies_waiting_is_removed_and_the_caller_is_refused() {
     let (mut rig, c, s, _) = service();
     rig.call8(s, call::RECEIVE, receive(0, NEVER));
     rig.scheduler.end(s, format_args!("killed"));
     rig.world.take_runs();
-    // No receiver is left in the queue for the call to meet.
+    // No receiver is left in the queue for the call to meet, and no capability
+    // to receive: the endpoint is closed.
     assert_eq!(
         rig.call8(c, call::CALL, message(1, [0; 4])),
-        Outcome::Blocked
+        Outcome::Reply([status::GONE, 0, 0])
     );
-    assert!(matches!(rig.state(c), State::Sending(_)));
+    assert_eq!(rig.state(c), State::Ready);
     rig.check();
 }
 
