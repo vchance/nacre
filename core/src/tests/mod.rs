@@ -3,6 +3,7 @@
 
 mod cap;
 mod elf;
+mod fast;
 mod frames;
 mod harness;
 mod ipc;

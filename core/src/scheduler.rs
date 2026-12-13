@@ -119,16 +119,28 @@ pub struct Run<C> {
 pub enum After<C> {
     /// It may run on.
     Continue(C),
+    /// It waits, and the core is to run this partner, which the call made
+    /// runnable, in its place and on the spot: the same-core fast path. As
+    /// after `Stop`, the core must switch away from the caller's page tables
+    /// (switching to the partner's does) and only then `park` the caller; the
+    /// partner is not on any queue, and the core still holds the work it had.
+    Switch(Run<C>),
     /// It waits, or it is gone.
     Stop,
 }
 
-/// Prints `Host::exit_detail`, so it can sit in a log line.
-struct ExitDetail<H>(usize, PhantomData<H>);
+/// Prints `Host::exit_detail`, and how many times the process's calls were
+/// handed straight to their partner (see `Scheduler::handoff`), so it can sit
+/// in a log line.
+struct ExitDetail<H>(usize, u64, PhantomData<H>);
 
 impl<H: Host> fmt::Display for ExitDetail<H> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        H::exit_detail(self.0, f)
+        H::exit_detail(self.0, f)?;
+        if self.1 != 0 {
+            write!(f, ", {} direct switches", self.1)?;
+        }
+        Ok(())
     }
 }
 
@@ -321,6 +333,8 @@ struct Thread<C> {
     parked: bool,
     /// It was woken before its core had parked it.
     woken: bool,
+    /// How many of its calls were handed straight to their partner.
+    direct: u64,
 }
 
 impl<C> Thread<C> {
@@ -336,6 +350,7 @@ impl<C> Thread<C> {
             alive: false,
             parked: false,
             woken: false,
+            direct: 0,
         }
     }
 }
@@ -432,6 +447,13 @@ pub struct Scheduler<H: Host> {
     ending_all: AtomicBool,
     /// How many times a call took the global lock, for tests and reports.
     slow_calls: AtomicU64,
+    /// How many `CALL`s and `REPLY_RECEIVE`s were handed straight to a
+    /// partner on the same core (section 4.11), for tests and reports.
+    fast_calls: AtomicU64,
+    fast_replies: AtomicU64,
+    /// Whether the same-core fast path is used at all: tests turn it off to
+    /// compare it with the general path.
+    fast_enabled: AtomicBool,
 }
 
 impl<H: Host> Default for Scheduler<H> {
@@ -460,6 +482,9 @@ macro_rules! scheduler_body {
             threads: Threads::new(),
             ending_all: AtomicBool::new(false),
             slow_calls: AtomicU64::new(0),
+            fast_calls: AtomicU64::new(0),
+            fast_replies: AtomicU64::new(0),
+            fast_enabled: AtomicBool::new(true),
         }
     };
 }
@@ -471,6 +496,9 @@ pub enum Flow {
     Ran,
     /// It waits, and whoever wakes it answers it.
     Blocked,
+    /// It waits as `Blocked`, and the call made this process runnable, on this
+    /// core, to be run next without being queued: see `Scheduler::handoff`.
+    Handoff(usize),
     /// It is gone.
     Ended,
 }
@@ -710,6 +738,14 @@ impl<H: Host> Scheduler<H> {
                     .expect("its context is here"),
             ),
             Flow::Blocked | Flow::Ended => After::Stop,
+            Flow::Handoff(next) => {
+                let mut thread = self.thread(next);
+                After::Switch(Run {
+                    index: next,
+                    root: thread.root,
+                    context: thread.context.take().expect("its context is here"),
+                })
+            }
         }
     }
 
@@ -733,6 +769,23 @@ impl<H: Host> Scheduler<H> {
         }
         thread.parked = true;
         None
+    }
+
+    /// The partner of a call that took the fast path is handed to the core
+    /// directly: wakes parked process `i` with `values` as `wake` does, but
+    /// leaves it, and its context, to `finish` to return as `After::Switch`
+    /// instead of putting it on a run queue. Called with the object's lock
+    /// held, and only for a process that is `parked` and last ran on this core.
+    fn wake_directly(&self, i: usize, values: Results) {
+        let mut thread = self.thread(i);
+        assert!(thread.parked, "only a stopped process is handed over");
+        thread.state = State::Ready;
+        thread.timed = false;
+        thread.parked = false;
+        H::set_result(
+            thread.context.as_mut().expect("a blocked process has its context"),
+            values,
+        );
     }
 
     /// Sets the results of process `i`'s system call.
@@ -889,6 +942,22 @@ impl<H: Host> Scheduler<H> {
         );
     }
 
+    /// How many `CALL`s were handed straight to a receiver on the same core.
+    pub fn fast_calls(&self) -> u64 {
+        self.fast_calls.load(Relaxed)
+    }
+
+    /// How many `REPLY_RECEIVE`s were handed straight to the caller they
+    /// answered, on the same core.
+    pub fn fast_replies(&self) -> u64 {
+        self.fast_replies.load(Relaxed)
+    }
+
+    /// Turns the same-core fast path on or off. On by default.
+    pub fn set_fast_path(&self, enabled: bool) {
+        self.fast_enabled.store(enabled, Relaxed);
+    }
+
     /// How many times the global lock has been taken, with every table, by a
     /// call or by the kernel: the calls that stay off it do not count.
     pub fn slow_calls(&self) -> u64 {
@@ -958,6 +1027,11 @@ impl<H: Host> Scheduler<H> {
     /// lock: then it is made again with that lock held, before it has
     /// changed anything.
     fn ipc(&self, i: usize, number: u64, args: [u64; WORDS]) -> Flow {
+        if matches!(number, call::CALL | call::REPLY_RECEIVE) {
+            if let Some(next) = self.handoff(i, number, args) {
+                return Flow::Handoff(next);
+            }
+        }
         let carries = matches!(number, call::CALL | call::SEND | call::REPLY | call::REPLY_RECEIVE)
             && slot_fields(args[2]).iter().any(|&slot| slot != NO_SLOT);
         let mut slow = carries;
@@ -987,6 +1061,137 @@ impl<H: Host> Scheduler<H> {
             }
             return self.complete(i, reply);
         }
+    }
+
+    /// The same-core fast path of `CALL` and `REPLY_RECEIVE` (section 4.11):
+    /// if the partner is stopped on this core and nothing needs more than
+    /// the caller's table and the two objects, does the call and returns the
+    /// partner for the core to run next, in place of the caller, which waits
+    /// (a `CALL`) or goes on to wait to receive (a `REPLY_RECEIVE`). Otherwise
+    /// it has changed nothing and returns `None`, and the general path makes
+    /// the call, which gives the same result: the fast path does what that
+    /// would, with the same locks in the same order, but for the global lock,
+    /// the run queues and the timer queue, which it never takes.
+    ///
+    /// It applies when the message carries no capabilities, the call has no
+    /// deadline, and the partner is `parked` (its core has finished stopping
+    /// it) and last ran on the caller's core, so nothing is left to hand over
+    /// to another core. A deadline the partner or a bound caller has is left
+    /// as it is, for its epoch to make a no-op, as on the general path.
+    fn handoff(&self, i: usize, number: u64, args: [u64; WORDS]) -> Option<usize> {
+        if !self.fast_enabled.load(Relaxed) || self.ending_all.load(Acquire) {
+            return None;
+        }
+        let [target, info, slots, deadline, w0, w1, w2, w3] = args;
+        if deadline != NEVER || slot_fields(slots).iter().any(|&slot| slot != NO_SLOT) {
+            return None;
+        }
+        // The table first: its lock ranks below the thread's.
+        let table = self.table(i);
+        let core = self.thread(i).last_core;
+        if number == call::CALL {
+            let sending = ipc_capability(&table, target & 0xffff, rights::SEND, Kind::Endpoint).ok()?;
+            let accept = (target >> 32) & 0xffff;
+            if accept > MAX_ACCEPT {
+                return None;
+            }
+            let parcel = parcel(
+                &table,
+                sending.rights & rights::GRANT != 0,
+                [info, slots, w0, w1, w2, w3],
+                sending.badge,
+                Some(accept as u8),
+            )
+            .ok()?;
+            let mut endpoint = self.endpoint(sending.slot);
+            let receiver = endpoint.receiver(&self.threads)?;
+            let armed = self.thread(receiver).armed?;
+            if !self.stopped_on(receiver, core) {
+                return None;
+            }
+            let mut reply = self.reply_object(armed.slot);
+            endpoint.take_receiver(&self.threads);
+            let flags = {
+                let mut thread = self.thread(receiver);
+                thread.armed = None;
+                core::mem::take(&mut thread.flags)
+            };
+            reply.bind(i, parcel.accept);
+            let [w0, w1, w2, w3] = parcel.words;
+            self.wake_directly(
+                receiver,
+                [
+                    status::OK,
+                    parcel.info & info::LABEL | flags | info::CALLED,
+                    NO_SLOTS,
+                    parcel.badge,
+                    w0,
+                    w1,
+                    w2,
+                    w3,
+                ],
+            );
+            // No deadline: the wait for the answer has none.
+            self.threads.begin_hold(i, armed.slot);
+            {
+                let mut thread = self.thread(i);
+                thread.state = State::Calling(armed.object);
+                thread.direct += 1;
+            }
+            self.fast_calls.fetch_add(1, Relaxed);
+            Some(receiver)
+        } else {
+            let (endpoint, reply, accept) = self.receiving(&table, target).ok()?;
+            let mut queue = self.endpoint(endpoint.slot);
+            let mut state = self.reply_object(reply.slot);
+            // A caller to answer, and nobody to receive from: then it waits.
+            let ReplyState::Bound(caller) = state.state() else {
+                return None;
+            };
+            if queue.has_senders() || !self.stopped_on(caller, core) {
+                return None;
+            }
+            let answer = parcel(&table, true, [info, slots, w0, w1, w2, w3], 0, None).ok()?;
+            self.threads.release_hold(caller);
+            state.clear();
+            let [w0, w1, w2, w3] = answer.words;
+            self.wake_directly(
+                caller,
+                [
+                    status::OK,
+                    answer.info & info::LABEL,
+                    NO_SLOTS,
+                    0,
+                    w0,
+                    w1,
+                    w2,
+                    w3,
+                ],
+            );
+            // The receive that follows finds nothing, and waits, with no deadline.
+            queue.queue_receiver(&self.threads, i);
+            state.arm(i, accept);
+            {
+                let mut thread = self.thread(i);
+                thread.state = State::Receiving(endpoint.object);
+                thread.armed = Some(Armed {
+                    object: reply.object,
+                    slot: reply.slot,
+                });
+                thread.flags = 0;
+                thread.direct += 1;
+            }
+            self.fast_replies.fetch_add(1, Relaxed);
+            Some(caller)
+        }
+    }
+
+    /// Whether process `p` is alive, stopped by the core it last ran on and
+    /// parked, and that core is `core`: it is then not running anywhere, has
+    /// its context here, and is not about to be handed to another core.
+    fn stopped_on(&self, p: usize, core: usize) -> bool {
+        let thread = self.thread(p);
+        thread.alive && thread.parked && thread.last_core == core && thread.context.is_some()
     }
 
     /// `CALL` and `SEND`: `args` are the endpoint (low 16 bits; a call also
@@ -1762,9 +1967,10 @@ impl<H: Host> Locked<'_, '_, H> {
         let reply = match number {
             call::WRITE => self.write(i, a, b),
             call::EXIT => {
+                let direct = self.s.thread(i).direct;
                 self.end(
                     i,
-                    format_args!("exited, {}", ExitDetail::<H>(i, PhantomData)),
+                    format_args!("exited, {}", ExitDetail::<H>(i, direct, PhantomData)),
                 );
                 return Flow::Ended;
             }

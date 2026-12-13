@@ -151,6 +151,7 @@ def machines():
         arm("arm-virt-8-gicv3-2sockets", 8, gic=3, smp="8,sockets=2,cores=4", note="cores numbered across affinity levels"),
         arm("arm-virt-12-gicv3", 12, gic=3, note="more cores than the kernel supports"),
         # Apple's hypervisor only offers GICv3.
+        arm("arm-hvf-1", 1, gic=3, cpu="host", accel="hvf", note="real Apple core, one core: calls take the fast path"),
         arm("arm-hvf-4", 4, gic=3, cpu="host", accel="hvf", note="real Apple cores, real memory ordering"),
         arm("arm-hvf-8", 8, gic=3, cpu="host", accel="hvf", note="real Apple cores, real memory ordering"),
         arm("arm-raspi4b", 4, machine="raspi4b", cpu="cortex-a72", memory="2G",
@@ -219,6 +220,20 @@ def check(text, cores, arm=False):
         problems.append(f"{answered} of 3 clients had all 1000 calls answered")
     if "client: WRONG" in text or "echo: WRONG" in text:
         problems.append("the echo server or a client saw a wrong answer")
+    # With one core every client and the server share it, so a call finds the
+    # server waiting, and a reply the caller, nearly every time: the kernel
+    # says how many of each program's calls it handed straight to the partner.
+    # Other machines may or may not, as the processes land on other cores.
+    if cores == 1:
+        clients = sum(int(n) for n in re.findall(r"\[kernel\] client exited, .*?, (\d+) direct switches", text))
+        server = re.search(r"\[kernel\] echo exited, .*?, (\d+) direct switches", text)
+        server = int(server.group(1)) if server else 0
+        # 3003 calls and as many replies; preemption by the other programs
+        # costs a few, and the end of the run some.
+        if clients < 2700:
+            problems.append(f"only {clients} of 3003 client calls took the same-core fast path")
+        if server < 2700:
+            problems.append(f"only {server} of 3003 server replies took the same-core fast path")
     # The spinner never gives up the CPU: only the timer can take it away.
     spinner = re.search(r"spinner exited, preempted (\d+) times", text)
     if spinner and int(spinner.group(1)) == 0:
