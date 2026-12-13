@@ -15,6 +15,16 @@ fn main() {
             "cargo:rustc-link-arg=-T{}/src/arch/aarch64/linker.ld",
             dir.display()
         );
+        // The kernel relocates itself at boot (see boot.s), so it can run
+        // wherever it is loaded.
+        for arg in [
+            "-pie",
+            "--no-dynamic-linker",
+            "-znotext",
+            "--no-apply-dynamic-relocs",
+        ] {
+            println!("cargo:rustc-link-arg={arg}");
+        }
     }
     println!("cargo:rerun-if-changed=src/arch/aarch64/linker.ld");
     build_programs(&arch, &dir);

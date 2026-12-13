@@ -9,6 +9,8 @@ An experimental operating system in Rust. See `ARCHITECTURE.md` for the design.
 
 Quit QEMU with Ctrl-A then X.
 
+    MACHINE=raspi4b cargo arm    # AArch64, QEMU's Raspberry Pi 4B
+
 To see the fault handler work, add `--features fault-test` to either command.
 `--features stack-test` overflows the stack into its guard page; every core's kernel and exception stacks have one, and `--features ap-stack-test` overflows core 1's.
 `--features memory-test` allocates all free memory; `--features pan-test` has the kernel read program memory directly, which must fault where the CPU has PAN (Arm) or SMAP (x86-64). `MEM=1G` changes the RAM; `CORES=1` changes the core count (default 4, at most 8).
@@ -21,6 +23,42 @@ To see the fault handler work, add `--features fault-test` to either command.
    from the boot menu.
 
 The x86-64 build leaves the firmware's boot services and draws its own text. Hold the power button to shut down.
+
+## Raspberry Pi
+
+The AArch64 kernel is a position-independent Arm64 Linux Image: it starts with
+the Image header, relocates itself to wherever the loader put it, and takes
+everything else from the device tree in x0 (Linux's arm64 boot protocol). That
+is how `cargo arm` runs it on both machines; `scripts/make-image.py` flattens
+the ELF into `target/.../kernel.img`.
+
+QEMU's `raspi4b` gives a kernel only legacy ATAGS, so `MACHINE=raspi4b` builds
+a device tree from `scripts/raspi4b.dts` (needs `dtc`; Homebrew has it) and
+passes it with `-dtb`. The machine has 2 GiB, starts the kernel at EL2, parks
+cores 1 to 3 in a spin table and has a GIC-400, a PL011 at 0xfe201000 and the
+generic timer. The kernel finds all of that in the tree: RAM from `/memory`
+(any number of ranges, less what the tree and the kernel reserve), the console
+from `/chosen/stdout-path` (an alias or a path, through `/soc`'s `ranges`), the
+GIC from its `compatible` and `reg`, and how to start each core from its
+`enable-method` (`psci` with `hvc` or `smc`, or `spin-table` with its
+`cpu-release-addr`). A core that starts at EL2 drops to EL1.
+
+On a real Raspberry Pi 4 the pieces are the same, but this is not tested there:
+copy `kernel.img` to the SD card's boot partition as `kernel8.img` (or name it
+with `kernel=`), with `arm_64bit=1` in `config.txt`. The firmware loads it at
+0x80000 and passes its own device tree. What is likely still missing: the
+firmware's device tree may name the mini UART (`uart1`, 16550-like) as
+`serial0` unless `enable_uart` and the `miniuart-bt` or `disable-bt` overlay
+make the PL011 the console, and only the PL011 is driven; the timer frequency
+comes from `cntfrq_el0`, which the firmware's stub must have set.
+
+A Raspberry Pi 5 differs in ways that are not done: the BCM2712 has a GIC-400
+at different addresses (found from the tree, so that part should follow), the
+only UART on the 40-pin header is on the RP1 south bridge behind PCIe, which
+needs the PCIe controller set up first (the boot console only reaches the
+first 4 GiB), cores are numbered by affinity level 1 rather than 0 (the kernel
+numbers cores by affinity level 0), and it starts cores with PSCI through
+`smc`, which the kernel handles.
 
 ## Layout
 
@@ -47,6 +85,8 @@ The x86-64 build leaves the firmware's boot services and draws its own text. Hol
                            shared-memory channels, heap), built for both
                            targets; `fuzzer` attacks the system calls
     kernel/src/arch/       everything CPU- or boot-specific
+    scripts/               run scripts, the test matrix, make-image.py (ELF to
+                           Arm64 Image), raspi4b.dts (device tree for QEMU's Pi)
 
 ## Timing and idle
 
@@ -114,5 +154,5 @@ checks the output: x86 from a GPT USB stick image through UEFI (1 to 12 cores,
 two sockets, the older `pc` chipset, `-cpu max`, 6 GiB RAM), and Arm `virt`
 (1 to 12 cores, GICv2 and GICv3, Cortex-A53, `-cpu max`, 2 GiB, and on the
 Mac's own cores through Apple's hypervisor). `--repeat N` boots each N times.
-The Raspberry Pi 4B is run but marked not yet supported. Logs go to `target/matrix/`. Needs macOS
+The Raspberry Pi 4B (QEMU `raspi4b`, from a device tree in `scripts/`) is run too. Logs go to `target/matrix/`. Needs macOS
 (`hdiutil` builds the stick image).

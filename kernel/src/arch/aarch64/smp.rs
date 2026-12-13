@@ -1,12 +1,16 @@
-//! Starting the other cores through PSCI, which QEMU `virt` provides at `hvc`.
+//! Starting the other cores, the way the device tree says: through PSCI, which
+//! QEMU `virt` provides at `hvc`, or through a spin table, where a core waits
+//! for an address to be written, as on a Raspberry Pi 4.
 
 use core::arch::{asm, global_asm};
 use core::mem::offset_of;
+use core::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
-use super::{DIRECT, exception, paging, timer};
+use super::fdt::Start;
+use super::{DIRECT, exception, fdt, paging, timer};
 use crate::mm::PAGE;
 
-global_asm!(include_str!("smp.s"));
+global_asm!(concat!(include_str!("macros.s"), include_str!("smp.s")));
 
 pub const MAX_CORES: usize = 8;
 
@@ -61,7 +65,9 @@ struct Boot {
     core: u64,
 }
 
-static mut BOOT: [Boot; MAX_CORES] = [const {
+/// Where `smp.s` finds a core's `Boot` when it is not told: by core number.
+#[unsafe(no_mangle)]
+static mut SECONDARY_BOOT: [Boot; MAX_CORES] = [const {
     Boot {
         stack: 0,
         exception_stack: 0,
@@ -72,6 +78,7 @@ static mut BOOT: [Boot; MAX_CORES] = [const {
 unsafe extern "C" {
     static __exception_stack_top: u8;
     fn secondary_entry();
+    fn secondary_spin_entry();
 }
 
 pub fn exception_stack_top(core: usize) -> u64 {
@@ -95,31 +102,66 @@ fn clean(address: usize, length: usize) {
     }
 }
 
+/// Whether PSCI calls go to firmware at EL3 with `smc`, not to a hypervisor
+/// with `hvc`.
+static SMC: AtomicBool = AtomicBool::new(false);
+
 fn psci(function: u64, a: u64, b: u64, c: u64) -> i64 {
     let result: u64;
     // SAFETY: a firmware call that only starts a core.
     unsafe {
-        asm!(
-            "hvc #0",
-            inlateout("x0") function => result,
-            inlateout("x1") a => _,
-            inlateout("x2") b => _,
-            inlateout("x3") c => _,
-            clobber_abi("C"),
-            options(nostack),
-        );
+        if SMC.load(Relaxed) {
+            asm!(
+                "smc #0",
+                inlateout("x0") function => result,
+                inlateout("x1") a => _,
+                inlateout("x2") b => _,
+                inlateout("x3") c => _,
+                clobber_abi("C"),
+                options(nostack),
+            );
+        } else {
+            asm!(
+                "hvc #0",
+                inlateout("x0") function => result,
+                inlateout("x1") a => _,
+                inlateout("x2") b => _,
+                inlateout("x3") c => _,
+                clobber_abi("C"),
+                options(nostack),
+            );
+        }
     }
     result as i64
+}
+
+/// Calls `visit` with the address where each core that waits in a spin table
+/// is told to start, which the kernel must not use as memory.
+pub fn spin_tables(mut visit: impl FnMut(usize)) {
+    fdt::cpus(paging::device_tree(), |_, start| {
+        if let Start::SpinTable(release) = start {
+            visit(release);
+        }
+    });
 }
 
 /// Core 0, once: starts every other core the machine has, up to `MAX_CORES`,
 /// and returns how many cores run in all.
 pub fn start_cores() -> usize {
+    let tree = paging::device_tree();
+    SMC.store(fdt::psci_smc(tree) == Some(true), Relaxed);
     let mut cores = 1;
-    for core in 1..MAX_CORES {
+    let mut started = [false; MAX_CORES];
+    fdt::cpus(tree, |affinity, start| {
+        // A core's number is affinity level 0 of its MPIDR, which is how
+        // `core_id` finds it. Core 0 is the one running this.
+        let core = (affinity & 0xff) as usize;
+        if core == 0 || core >= MAX_CORES || affinity > 0xff || started[core] {
+            return;
+        }
         // SAFETY: only core 0 runs here, and core `core` has not started.
         let boot = unsafe {
-            let boot = &raw mut BOOT[core];
+            let boot = &raw mut SECONDARY_BOOT[core];
             *boot = Boot {
                 stack: stack_top(core),
                 exception_stack: exception_stack_top(core),
@@ -128,18 +170,31 @@ pub fn start_cores() -> usize {
             boot
         };
         clean(boot as usize, size_of::<Boot>());
-        // On `virt`, affinity level 0 of a core's MPIDR is its core number.
-        if psci(
-            CPU_ON,
-            core as u64,
-            (secondary_entry as *const () as usize - DIRECT) as u64,
-            (boot as usize - DIRECT) as u64,
-        ) != 0
-        {
-            break;
+        let ok = match start {
+            Start::Psci => {
+                psci(
+                    CPU_ON,
+                    affinity,
+                    (secondary_entry as *const () as usize - DIRECT) as u64,
+                    (boot as usize - DIRECT) as u64,
+                ) == 0
+            }
+            Start::SpinTable(release) => {
+                let entry = (secondary_spin_entry as *const () as usize - DIRECT) as u64;
+                // SAFETY: the release address is in RAM, which is mapped, and
+                // the core waiting there reads it with its caches off.
+                unsafe { ((DIRECT + release) as *mut u64).write_volatile(entry) };
+                clean(DIRECT + release, 8);
+                // SAFETY: wakes the cores waiting for an event.
+                unsafe { asm!("sev", options(nomem, nostack)) };
+                true
+            }
+        };
+        if ok {
+            started[core] = true;
+            cores += 1;
         }
-        cores += 1;
-    }
+    });
     cores
 }
 

@@ -1,0 +1,95 @@
+/*
+ * The device tree for QEMU's raspi4b machine, which gives a kernel only legacy
+ * ATAGS. A real Raspberry Pi 4 has its firmware pass the board's own tree, laid
+ * out like this one: the peripherals sit behind /soc, which moves them from
+ * the bus addresses 0x7e000000 and 0x40000000 to 0xfe000000 and 0xff800000.
+ * QEMU fills in /memory and /chosen's bootargs itself.
+ *
+ * Build with: dtc -I dts -O dtb -o raspi4b.dtb scripts/raspi4b.dts
+ */
+/dts-v1/;
+
+/ {
+	compatible = "raspberrypi,4-model-b", "brcm,bcm2711";
+	model = "QEMU raspi4b";
+	#address-cells = <2>;
+	#size-cells = <1>;
+	interrupt-parent = <&gic>;
+
+	aliases {
+		serial0 = "/soc/serial@7e201000";
+	};
+
+	chosen {
+		stdout-path = "serial0:115200n8";
+	};
+
+	memory@0 {
+		device_type = "memory";
+		reg = <0x0 0x0 0x80000000>;
+	};
+
+	/* The firmware's boot stub holds the other cores in a spin table at 0xd8. */
+	cpus {
+		#address-cells = <1>;
+		#size-cells = <0>;
+
+		cpu@0 {
+			device_type = "cpu";
+			compatible = "arm,cortex-a72";
+			reg = <0>;
+			enable-method = "spin-table";
+			cpu-release-addr = <0x0 0xd8>;
+		};
+		cpu@1 {
+			device_type = "cpu";
+			compatible = "arm,cortex-a72";
+			reg = <1>;
+			enable-method = "spin-table";
+			cpu-release-addr = <0x0 0xe0>;
+		};
+		cpu@2 {
+			device_type = "cpu";
+			compatible = "arm,cortex-a72";
+			reg = <2>;
+			enable-method = "spin-table";
+			cpu-release-addr = <0x0 0xe8>;
+		};
+		cpu@3 {
+			device_type = "cpu";
+			compatible = "arm,cortex-a72";
+			reg = <3>;
+			enable-method = "spin-table";
+			cpu-release-addr = <0x0 0xf0>;
+		};
+	};
+
+	timer {
+		compatible = "arm,armv8-timer";
+		interrupts = <1 13 0xf08>, <1 14 0xf08>, <1 11 0xf08>, <1 10 0xf08>;
+	};
+
+	soc {
+		compatible = "simple-bus";
+		#address-cells = <1>;
+		#size-cells = <1>;
+		ranges = <0x7e000000 0x0 0xfe000000 0x01800000>,
+			 <0x7c000000 0x0 0xfc000000 0x02000000>,
+			 <0x40000000 0x0 0xff800000 0x00800000>;
+
+		serial@7e201000 {
+			compatible = "arm,pl011", "arm,primecell";
+			reg = <0x7e201000 0x200>;
+		};
+
+		gic: interrupt-controller@40041000 {
+			compatible = "arm,gic-400";
+			interrupt-controller;
+			#interrupt-cells = <3>;
+			reg = <0x40041000 0x1000>,
+			      <0x40042000 0x2000>,
+			      <0x40044000 0x2000>,
+			      <0x40046000 0x2000>;
+		};
+	};
+};

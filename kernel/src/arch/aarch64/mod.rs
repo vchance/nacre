@@ -1,4 +1,5 @@
-//! AArch64 on the QEMU `virt` machine.
+//! AArch64, on QEMU `virt` and on Raspberry Pi hardware: what differs between
+//! them comes from the device tree the boot loader passes.
 
 mod exception;
 mod fdt;
@@ -10,8 +11,9 @@ mod user;
 
 use core::arch::{asm, global_asm};
 use core::fmt;
+use core::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
-global_asm!(include_str!("boot.s"));
+global_asm!(concat!(include_str!("macros.s"), include_str!("boot.s")));
 
 pub const NAME: &str = "aarch64";
 pub const ELF_MACHINE: u16 = 183;
@@ -20,25 +22,35 @@ pub const ELF_MACHINE: u16 = 183;
 /// TTBR1 maps. The kernel image is linked here plus its load address.
 pub const DIRECT: usize = 0xffff_8000_0000_0000;
 
-/// PL011 UART data and flag registers on QEMU `virt`.
-const UART_DR: *mut u32 = (DIRECT + paging::UART) as *mut u32;
-const UART_FR: *const u32 = (DIRECT + paging::UART + 0x18) as *const u32;
+/// Where the console's PL011 is, as the kernel sees it: 0 until the device
+/// tree has been read, when output is dropped.
+static UART: AtomicUsize = AtomicUsize::new(0);
+const UART_FR: usize = 0x18;
 const UART_FR_TXFF: u32 = 1 << 5;
 
 pub struct Console;
 
 impl fmt::Write for Console {
     fn write_str(&mut self, s: &str) -> fmt::Result {
+        let uart = UART.load(Relaxed);
+        if uart == 0 {
+            return Ok(());
+        }
         for byte in s.bytes() {
-            // SAFETY: fixed device registers on `virt`. The MMU is either off or maps
-            // this page to itself as device memory.
+            // SAFETY: the device tree says a PL011 is here, and the MMU maps
+            // its page as device memory, in the boot tables or the kernel's.
             unsafe {
-                while UART_FR.read_volatile() & UART_FR_TXFF != 0 {}
-                UART_DR.write_volatile(u32::from(byte));
+                while ((uart + UART_FR) as *const u32).read_volatile() & UART_FR_TXFF != 0 {}
+                (uart as *mut u32).write_volatile(u32::from(byte));
             }
         }
         Ok(())
     }
+}
+
+/// Starts using the PL011 at physical address `uart`, which must be mapped.
+fn set_console(uart: usize) {
+    UART.store(DIRECT + uart, Relaxed);
 }
 
 /// Faults on purpose: one breakpoint that returns, then a fatal bad read.
@@ -124,7 +136,13 @@ pub fn halt() -> ! {
 }
 
 #[unsafe(no_mangle)]
-extern "C" fn arch_start() -> ! {
+extern "C" fn arch_start(device_tree: usize) -> ! {
+    paging::set_device_tree(device_tree);
+    // The boot tables map the first 4 GiB, which holds the console on `virt`
+    // and the Raspberry Pi 4; without one, output is dropped.
+    if let Some(uart) = fdt::uart(paging::device_tree()).filter(|&uart| uart < 4 << 30) {
+        set_console(uart);
+    }
     exception::init();
     crate::kmain::kmain()
 }
