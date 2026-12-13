@@ -1,7 +1,8 @@
 //! Running a program in ring 3.
 //!
-//! System calls: `int 0x80` with the number in rax, arguments in rdi, rsi, rdx
-//! and r10, and results in rax, rdx and rsi.
+//! System calls: SYSCALL with the number in rax, arguments in rdi, rsi, rdx
+//! and r10, and results in rax, rdx and rsi. SYSCALL itself overwrites rcx and
+//! r11, which the program must not expect to keep.
 
 use core::arch::global_asm;
 use core::sync::atomic::{AtomicPtr, AtomicU64, Ordering::Relaxed};

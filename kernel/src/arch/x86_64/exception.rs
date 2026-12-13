@@ -8,24 +8,30 @@ use crate::fault::{self, Access, Action, Fault};
 use super::smp::MAX_CORES;
 use super::{timer, user};
 
-global_asm!(include_str!("vectors.s"));
+global_asm!(
+    include_str!("vectors.s"),
+    user_code = const USER_CODE_SELECTOR,
+    user_data = const USER_DATA_SELECTOR,
+);
 
 const CODE_SELECTOR: u16 = 0x08;
-// The low two bits are the ring they are used from.
-pub const USER_CODE_SELECTOR: u16 = 0x18 | 3;
-pub const USER_DATA_SELECTOR: u16 = 0x20 | 3;
+// The low two bits are the ring they are used from. SYSRET fixes the order:
+// user data, then user code, 8 bytes apart after the kernel's pair.
+pub const USER_DATA_SELECTOR: u16 = 0x18 | 3;
+pub const USER_CODE_SELECTOR: u16 = 0x20 | 3;
 
-/// The interrupt a program raises to call the kernel.
+/// The vector `Frame` records for a trap taken by SYSCALL, which has no real
+/// vector: it is the one `int 0x80` used.
 pub const SYSTEM_CALL: u64 = 0x80;
 
-/// Null, kernel code and data, user code and data, and two slots for the task
+/// Null, kernel code and data, user data and code, and two slots for the task
 /// state segment.
 const GDT: [u64; 7] = [
     0,
     0x00af_9a00_0000_ffff,
     0x00cf_9200_0000_ffff,
-    0x00af_fa00_0000_ffff,
     0x00cf_f200_0000_ffff,
+    0x00af_fa00_0000_ffff,
     0,
     0,
 ];
@@ -45,6 +51,63 @@ struct TaskState {
     interrupt_stacks: [u64; 7],
     reserved2: [u16; 5],
     io_map: u16,
+}
+
+/// What `syscall_entry` finds through GS: the kernel stack to switch to, and a
+/// place to park the program's stack pointer while it does.
+#[repr(C, align(64))]
+struct SyscallData {
+    kernel_rsp: u64,
+    user_rsp: u64,
+}
+
+static mut SYSCALL_DATA: [SyscallData; MAX_CORES] = [const {
+    SyscallData {
+        kernel_rsp: 0,
+        user_rsp: 0,
+    }
+}; MAX_CORES];
+
+const EFER: u32 = 0xc000_0080;
+const STAR: u32 = 0xc000_0081;
+const LSTAR: u32 = 0xc000_0082;
+const FMASK: u32 = 0xc000_0084;
+const KERNEL_GS_BASE: u32 = 0xc000_0102;
+
+/// Flags SYSCALL clears on entry: interrupts (the stub has no safe stack
+/// until it switches), and a program's direction, single-step, nested-task,
+/// resume and alignment-check (SMAP override) flags.
+const SYSCALL_MASK: u64 = 0x0200 | 0x0400 | 0x0100 | 0x4000 | 0x1_0000 | 0x4_0000;
+
+/// # Safety
+/// Writing an MSR must be valid for `msr`.
+unsafe fn wrmsr(msr: u32, value: u64) {
+    // SAFETY: the caller's promise.
+    unsafe {
+        asm!("wrmsr", in("ecx") msr, in("eax") value as u32, in("edx") (value >> 32) as u32, options(nomem, nostack))
+    };
+}
+
+/// Turns on SYSCALL for this core: `syscall_entry` takes the calls, on the
+/// same stack as traps from programs. KERNEL_GS_BASE points at where the entry
+/// finds it, swapped in with SWAPGS for the few instructions that need it.
+///
+/// # Safety
+/// Once per core, after its task state is set up, with interrupts off.
+unsafe fn enable_system_calls(core: usize) {
+    // SAFETY: the MSRs are the architectural ones; the selectors match the GDT.
+    unsafe {
+        SYSCALL_DATA[core].kernel_rsp = TASKS[core].privilege_stacks[0];
+        let (low, high): (u32, u32);
+        asm!("rdmsr", in("ecx") EFER, out("eax") low, out("edx") high, options(nomem, nostack));
+        wrmsr(EFER, u64::from(high) << 32 | u64::from(low) | 1);
+        // SYSCALL loads CS from bits 32-47 (SS is the next slot); SYSRET
+        // loads SS from bits 48-63 plus 8 and CS plus 16.
+        wrmsr(STAR, 0x10 << 48 | u64::from(CODE_SELECTOR) << 32);
+        wrmsr(LSTAR, syscall_entry as *const () as u64);
+        wrmsr(FMASK, SYSCALL_MASK);
+        wrmsr(KERNEL_GS_BASE, (&raw const SYSCALL_DATA[core]) as u64);
+    }
 }
 
 static mut TASKS: [TaskState; MAX_CORES] = [const {
@@ -113,7 +176,7 @@ const EMPTY: Gate = Gate {
     reserved: 0,
 };
 
-/// The CPU exceptions, the system call and the timer.
+/// The CPU exceptions and the timer.
 static mut IDT: [Gate; 256] = [EMPTY; 256];
 
 #[repr(C, packed)]
@@ -124,7 +187,7 @@ struct TablePointer {
 
 unsafe extern "C" {
     static exception_stubs: [u64; 32];
-    fn system_call_stub();
+    fn syscall_entry();
     fn timer_stub();
     fn spurious_stub();
     fn kick_stub();
@@ -222,6 +285,7 @@ pub fn init(core: usize) {
             tmp = out(reg) _,
         );
         asm!("ltr {0:x}", in(reg) TASK_SELECTOR, options(nostack));
+        enable_system_calls(core);
 
         if core == 0 {
             let idt = &mut *(&raw mut IDT);
@@ -244,17 +308,6 @@ pub fn init(core: usize) {
                     reserved: 0,
                 };
             }
-            // As the others, but a program is allowed to raise it (ring 3).
-            let handler = system_call_stub as *const () as u64;
-            idt[SYSTEM_CALL as usize] = Gate {
-                offset_low: handler as u16,
-                selector: CODE_SELECTOR,
-                stack_table: 0,
-                kind: 0xee,
-                offset_middle: (handler >> 16) as u16,
-                offset_high: (handler >> 32) as u32,
-                reserved: 0,
-            };
             for (vector, stub) in [
                 (timer::VECTOR, timer_stub as *const ()),
                 (timer::SPURIOUS, spurious_stub as *const ()),

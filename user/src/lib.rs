@@ -82,12 +82,15 @@ pub fn syscall(number: u64, args: [u64; 4]) -> Result<[u64; 2], Error> {
     #[cfg(target_arch = "x86_64")]
     unsafe {
         asm!(
-            "int 0x80",
+            "syscall",
             inlateout("rax") number => status,
             in("rdi") args[0],
             inlateout("rsi") args[1] => second,
             inlateout("rdx") args[2] => first,
             in("r10") args[3],
+            // SYSCALL leaves the return address and flags here.
+            out("rcx") _,
+            out("r11") _,
             options(nostack),
         );
     }

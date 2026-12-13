@@ -21,8 +21,22 @@ exception_\n:
     .set i, i + 1
 .endr
 
-.global system_call_stub
-system_call_stub:
+// SYSCALL: no stack switch, no frame; rcx holds the return address and r11
+// the flags. SWAPGS brings in the per-core data (kernel stack pointer, and a
+// scratch slot for the program's), and goes back before anything else runs, so
+// interrupts and exceptions always see the program's GS. Builds the frame an
+// interrupt from ring 3 would have pushed, so everything after is shared.
+.global syscall_entry
+syscall_entry:
+    swapgs
+    mov gs:[8], rsp
+    mov rsp, gs:[0]
+    push {user_data}
+    push qword ptr gs:[8]
+    push r11
+    push {user_code}
+    push rcx
+    swapgs
     push 0
     push 128
     jmp save_and_handle
