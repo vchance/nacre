@@ -1,95 +1,181 @@
-//! Just enough of the flattened device tree format to find the RAM and the
-//! interrupt controller. Assumes two address and two size cells, as QEMU
-//! `virt` uses, and ignores address translation by parent buses.
+//! Just enough of the flattened device tree format to find what the kernel
+//! needs: RAM, what to keep out of it, the console, the interrupt controller
+//! and how to start the other cores. It follows `#address-cells`,
+//! `#size-cells` and `ranges`, so a device's address is the CPU's view of it
+//! whether the tree is QEMU's or a Raspberry Pi's, whose devices sit behind a
+//! bus that moves them.
 
 const MAGIC: u32 = 0xd00d_feed;
 const BEGIN_NODE: u32 = 1;
 const END_NODE: u32 = 2;
 const PROPERTY: u32 = 3;
 const NOP: u32 = 4;
+/// How deep the tree may nest. Real trees are under eight.
+const DEPTH: usize = 12;
 
 fn word(data: &[u8], offset: usize) -> u32 {
-    u32::from_be_bytes([
-        data[offset],
-        data[offset + 1],
-        data[offset + 2],
-        data[offset + 3],
-    ])
+    data.get(offset..offset + 4)
+        .map_or(0, |w| u32::from_be_bytes([w[0], w[1], w[2], w[3]]))
+}
+
+/// `count` consecutive big-endian words from `offset`, as one number.
+fn cells(data: &[u8], offset: usize, count: usize) -> u64 {
+    (0..count.min(2)).fold(0, |n, i| n << 32 | u64::from(word(data, offset + 4 * i)))
+}
+
+/// A string property's value, without its terminator.
+fn text(value: &[u8]) -> &[u8] {
+    &value[..value.iter().position(|&b| b == 0).unwrap_or(value.len())]
 }
 
 fn string(data: &[u8], offset: usize) -> &[u8] {
-    let rest = &data[offset..];
-    &rest[..rest.iter().position(|&b| b == 0).unwrap_or(rest.len())]
+    text(data.get(offset..).unwrap_or(&[]))
 }
 
-#[derive(Clone, Copy, Default)]
+/// The properties of one node that the kernel reads.
+#[derive(Clone, Copy)]
 struct Node<'a> {
-    depth: usize,
     name: &'a [u8],
     compatible: &'a [u8],
+    device_type: &'a [u8],
     reg: &'a [u8],
+    /// `None` if the node has no `ranges`; empty if it maps addresses to
+    /// themselves.
+    ranges: Option<&'a [u8]>,
+    enable_method: &'a [u8],
+    release: &'a [u8],
+    method: &'a [u8],
+    /// The property the search asked for by name.
+    keyed: &'a [u8],
+    /// For this node's children.
+    address_cells: usize,
+    size_cells: usize,
+}
+
+impl Default for Node<'_> {
+    fn default() -> Self {
+        Node {
+            name: &[],
+            compatible: &[],
+            device_type: &[],
+            reg: &[],
+            ranges: None,
+            enable_method: &[],
+            release: &[],
+            method: &[],
+            keyed: &[],
+            // The defaults the specification gives.
+            address_cells: 2,
+            size_cells: 1,
+        }
+    }
 }
 
 impl Node<'_> {
-    /// The `index`th (address, size) pair of `reg`.
-    fn range(&self, index: usize) -> Option<(usize, usize)> {
-        let at = index * 16;
-        if self.reg.len() < at + 16 {
-            return None;
-        }
-        let pair =
-            |at| (u64::from(word(self.reg, at)) << 32 | u64::from(word(self.reg, at + 4))) as usize;
-        Some((pair(at), pair(at + 8)))
-    }
-
     fn is_compatible(&self, with: &[u8]) -> bool {
         self.compatible.split(|&b| b == 0).any(|c| c == with)
     }
 }
 
-/// Calls `visit` with each node once its properties are read, until it
-/// returns `Some`. `None` if `data` is not a device tree or nothing matched.
-fn find<'a, T>(data: &'a [u8], mut visit: impl FnMut(&Node<'a>) -> Option<T>) -> Option<T> {
+/// The `index`th (address, size) pair of `reg` in a node whose parent uses
+/// these cell counts.
+fn pair(reg: &[u8], index: usize, address: usize, size: usize) -> Option<(u64, u64)> {
+    let stride = 4 * (address + size);
+    let at = index * stride;
+    (stride > 0 && reg.len() >= at + stride)
+        .then(|| (cells(reg, at, address), cells(reg, at + 4 * address, size)))
+}
+
+/// The `index`th range of the node last in `path`, as the CPU addresses it:
+/// each enclosing bus's `ranges` moves it towards the root.
+fn mmio(path: &[Node], index: usize) -> Option<(usize, usize)> {
+    let (node, parents) = path.split_last()?;
+    let parent = parents.last()?;
+    let (mut address, size) = pair(node.reg, index, parent.address_cells, parent.size_cells)?;
+    for level in (1..parents.len()).rev() {
+        let bus = &parents[level];
+        let above = &parents[level - 1];
+        let Some(ranges) = bus.ranges.filter(|r| !r.is_empty()) else {
+            continue;
+        };
+        let (child, outer, length) = (bus.address_cells, above.address_cells, bus.size_cells);
+        let stride = 4 * (child + outer + length);
+        let moved = (0..ranges.len() / stride).find_map(|i| {
+            let at = i * stride;
+            let start = cells(ranges, at, child);
+            let span = cells(ranges, at + 4 * (child + outer), length);
+            (start <= address && address - start < span)
+                .then(|| cells(ranges, at + 4 * child, outer) + address - start)
+        });
+        address = moved?;
+    }
+    Some((address as usize, size as usize))
+}
+
+/// Calls `visit` with each node, as the path of nodes from the root, once its
+/// properties are read, until it returns `Some`. `key` names one more
+/// property to read into `keyed`. `None` if `data` is not a device tree or
+/// nothing matched.
+fn find<'a, T>(
+    data: &'a [u8],
+    key: &[u8],
+    mut visit: impl FnMut(&[Node<'a>]) -> Option<T>,
+) -> Option<T> {
     if data.len() < 40 || word(data, 0) != MAGIC {
         return None;
     }
     let mut offset = word(data, 8) as usize;
     let strings = word(data, 12) as usize;
+    let mut path = [Node::default(); DEPTH];
     let mut depth = 0;
-    // The node whose properties are being read; they come before its children.
-    let mut current: Option<Node<'a>> = None;
+    // Whether the innermost node has not been visited: its properties come
+    // before its children, so it is visited at the first child or the end.
+    let mut pending = false;
     while offset + 4 <= data.len() {
         let token = word(data, offset);
         offset += 4;
-        if matches!(token, BEGIN_NODE | END_NODE) {
-            if let Some(node) = current.take() {
-                if let Some(found) = visit(&node) {
-                    return Some(found);
-                }
+        if matches!(token, BEGIN_NODE | END_NODE) && pending {
+            pending = false;
+            if let Some(found) = visit(&path[..depth]) {
+                return Some(found);
             }
         }
         match token {
             BEGIN_NODE => {
                 let name = string(data, offset);
-                depth += 1;
-                current = Some(Node {
-                    depth,
+                if depth == DEPTH {
+                    return None;
+                }
+                path[depth] = Node {
                     name,
                     ..Node::default()
-                });
+                };
+                depth += 1;
+                pending = true;
                 offset = (offset + name.len() + 1).next_multiple_of(4);
             }
-            END_NODE => depth -= 1,
+            END_NODE => depth = depth.checked_sub(1)?,
             PROPERTY => {
                 let length = word(data, offset) as usize;
                 let name = string(data, strings + word(data, offset + 4) as usize);
                 offset += 8;
                 let value = data.get(offset..offset + length)?;
-                if let Some(node) = current.as_mut() {
+                if pending {
+                    let node = &mut path[depth - 1];
                     match name {
                         b"compatible" => node.compatible = value,
+                        b"device_type" => node.device_type = text(value),
                         b"reg" => node.reg = value,
+                        b"ranges" => node.ranges = Some(value),
+                        b"enable-method" => node.enable_method = text(value),
+                        b"cpu-release-addr" => node.release = value,
+                        b"method" => node.method = text(value),
+                        b"#address-cells" => node.address_cells = word(value, 0) as usize,
+                        b"#size-cells" => node.size_cells = word(value, 0) as usize,
                         _ => {}
+                    }
+                    if name == key {
+                        node.keyed = value;
                     }
                 }
                 offset = (offset + length).next_multiple_of(4);
@@ -101,13 +187,106 @@ fn find<'a, T>(data: &'a [u8], mut visit: impl FnMut(&Node<'a>) -> Option<T>) ->
     None
 }
 
-/// The first range of the root's `memory` node.
-pub fn memory(data: &[u8]) -> Option<(usize, usize)> {
-    find(data, |node| {
-        (node.depth == 2 && node.name.starts_with(b"memory@"))
-            .then(|| node.range(0))
-            .flatten()
-    })
+/// Whether `path` names the last of `nodes`, as `/soc/serial@7e201000` does.
+fn is_at(nodes: &[Node], path: &[u8]) -> bool {
+    let mut wanted = path.split(|&b| b == b'/').filter(|part| !part.is_empty());
+    for node in nodes.iter().skip(1) {
+        if wanted.next() != Some(node.name) {
+            return false;
+        }
+    }
+    wanted.next().is_none()
+}
+
+/// The size of the device tree at `address`, if there is one.
+///
+/// # Safety
+/// `address` must be mapped for the length of whatever tree is there.
+pub unsafe fn size(address: *const u8) -> Option<usize> {
+    // SAFETY: the caller maps at least the header.
+    let header = unsafe { core::slice::from_raw_parts(address, 8) };
+    (word(header, 0) == MAGIC).then(|| word(header, 4) as usize)
+}
+
+/// Calls `add` with the start and size of each range of RAM.
+pub fn memory(data: &[u8], mut add: impl FnMut(usize, usize)) {
+    find(data, b"", |path| {
+        if let [root, node] = path
+            && node.device_type == b"memory"
+        {
+            let mut index = 0;
+            while let Some((start, size)) =
+                pair(node.reg, index, root.address_cells, root.size_cells)
+            {
+                add(start as usize, size as usize);
+                index += 1;
+            }
+        }
+        None::<()>
+    });
+}
+
+/// Calls `add` with the start and size of each range the tree asks to keep
+/// out of use: its reservation list, and the children of `/reserved-memory`.
+pub fn reserved(data: &[u8], mut add: impl FnMut(usize, usize)) {
+    if word(data, 0) != MAGIC {
+        return;
+    }
+    let mut at = word(data, 16) as usize;
+    while at + 16 <= data.len() {
+        let (start, size) = (cells(data, at, 2), cells(data, at + 8, 2));
+        if size == 0 {
+            break;
+        }
+        add(start as usize, size as usize);
+        at += 16;
+    }
+    find(data, b"", |path| {
+        if let [_, region, node] = path
+            && region.name == b"reserved-memory"
+        {
+            let mut index = 0;
+            while let Some((start, size)) =
+                pair(node.reg, index, region.address_cells, region.size_cells)
+            {
+                add(start as usize, size as usize);
+                index += 1;
+            }
+        }
+        None::<()>
+    });
+}
+
+/// The PL011 the tree names as the console, by `/chosen/stdout-path`, which
+/// may be a path or an alias; failing that, the first PL011 there is.
+pub fn uart(data: &[u8]) -> Option<usize> {
+    let pl011 = |path: &[Node]| {
+        let node = path.last()?;
+        node.is_compatible(b"arm,pl011").then(|| mmio(path, 0))?
+    };
+    let stdout = find(data, b"stdout-path", |path| {
+        let node = path.last()?;
+        (path.len() == 2 && node.name == b"chosen" && !node.keyed.is_empty())
+            .then(|| text(node.keyed))
+    });
+    let named = stdout.and_then(|stdout| {
+        let name = stdout.split(|&b| b == b':').next()?;
+        let path = if name.first() == Some(&b'/') {
+            name
+        } else {
+            find(data, name, |path| {
+                let node = path.last()?;
+                (path.len() == 2 && node.name == b"aliases" && !node.keyed.is_empty())
+                    .then(|| text(node.keyed))
+            })?
+        };
+        find(data, b"", |nodes| {
+            is_at(nodes, path).then(|| pl011(nodes)).flatten()
+        })
+    });
+    named
+        .or_else(|| find(data, b"", pl011))
+        .map(|(address, _)| address)
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -125,11 +304,12 @@ pub enum Gic {
 }
 
 pub fn gic(data: &[u8]) -> Option<Gic> {
-    find(data, |node| {
+    find(data, b"", |path| {
+        let node = path.last()?;
         if node.is_compatible(b"arm,gic-v3") {
             Some(Gic::V3 {
-                distributor: node.range(0)?.0,
-                redistributors: node.range(1)?,
+                distributor: mmio(path, 0)?.0,
+                redistributors: mmio(path, 1)?,
             })
         } else if [
             &b"arm,cortex-a15-gic"[..],
@@ -140,11 +320,47 @@ pub fn gic(data: &[u8]) -> Option<Gic> {
         .any(|c| node.is_compatible(c))
         {
             Some(Gic::V2 {
-                distributor: node.range(0)?.0,
-                cpu_interface: node.range(1)?.0,
+                distributor: mmio(path, 0)?.0,
+                cpu_interface: mmio(path, 1)?.0,
             })
         } else {
             None
         }
+    })
+}
+
+/// How a core is started.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Start {
+    /// Firmware call `CPU_ON`.
+    Psci,
+    /// Write the entry address where the core waits, and send an event.
+    SpinTable(usize),
+}
+
+/// Calls `add` with each core's affinity (its `reg`) and how to start it.
+pub fn cpus(data: &[u8], mut add: impl FnMut(u64, Start)) {
+    find(data, b"", |path| {
+        if let [_, cpus, node] = path
+            && cpus.name == b"cpus"
+            && node.device_type == b"cpu"
+        {
+            let affinity = cells(node.reg, 0, cpus.address_cells);
+            let start = if node.enable_method == b"spin-table" {
+                Start::SpinTable(cells(node.release, 0, node.release.len() / 4) as usize)
+            } else {
+                Start::Psci
+            };
+            add(affinity, start);
+        }
+        None::<()>
+    });
+}
+
+/// Whether PSCI calls use `smc` rather than `hvc`, if the tree has PSCI.
+pub fn psci_smc(data: &[u8]) -> Option<bool> {
+    find(data, b"", |path| {
+        let node = path.last()?;
+        (path.len() == 2 && node.name == b"psci").then_some(node.method == b"smc")
     })
 }

@@ -5,6 +5,8 @@ host-test = "test -p nacre-core"
 
 [target.aarch64-unknown-none-softfloat]
 runner = "scripts/run-aarch64.sh"
+# The kernel is position independent, so it can load wherever the machine puts it.
+rustflags = ["-Crelocation-model=pie"]
 
 [target.x86_64-unknown-uefi]
 runner = "scripts/run-x86_64.sh"

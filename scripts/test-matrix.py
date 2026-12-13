@@ -29,6 +29,10 @@ OUT = os.path.join(ROOT, "target", "matrix")
 ARM_TARGET = "aarch64-unknown-none-softfloat"
 X86_TARGET = "x86_64-unknown-uefi"
 ARM_KERNEL = os.path.join(ROOT, "target", ARM_TARGET, "debug", "kernel")
+# The flat Arm64 Image made from it, which is what the Arm machines load.
+ARM_IMAGE = os.path.join(OUT, "kernel.img")
+# QEMU's raspi4b passes only legacy ATAGS, so it is given a device tree.
+RASPI_DTB = os.path.join(OUT, "raspi4b.dtb")
 X86_KERNEL = os.path.join(ROOT, "target", X86_TARGET, "debug", "kernel.efi")
 STICK = os.path.join(OUT, "stick.img")
 MAX_CORES = 8
@@ -47,6 +51,15 @@ def qemu_share():
 def build():
     for target in (ARM_TARGET, X86_TARGET):
         subprocess.run(["cargo", "build", "-q", "-p", "kernel", "--target", target], cwd=ROOT, check=True)
+
+
+def make_arm_files():
+    """The Arm kernel as an Image, and the device tree for raspi4b."""
+    os.makedirs(OUT, exist_ok=True)
+    subprocess.run([sys.executable, os.path.join(ROOT, "scripts", "make-image.py"), ARM_KERNEL, ARM_IMAGE],
+                   check=True)
+    subprocess.run(["dtc", "-q", "-I", "dts", "-O", "dtb", "-o", RASPI_DTB,
+                    os.path.join(ROOT, "scripts", "raspi4b.dts")], check=True)
 
 
 def make_stick():
@@ -109,8 +122,10 @@ def arm(name, cores, smp=None, gic=2, cpu="cortex-a76", accel=None, machine="vir
     # QEMU's virt machine allows at most 8 cores with GICv2, 123 with GICv3.
     command = [
         "qemu-system-aarch64", "-machine", machine, "-cpu", cpu, "-smp", smp or str(cores),
-        "-m", memory, "-nographic", "-no-reboot", "-kernel", ARM_KERNEL,
+        "-m", memory, "-nographic", "-no-reboot", "-kernel", ARM_IMAGE,
     ]
+    if machine == "raspi4b":
+        command += ["-dtb", RASPI_DTB]
     if accel:
         command += ["-accel", accel]
     return dict(name=name, command=command, cores=min(cores, MAX_CORES), supported=supported, note=note)
@@ -136,8 +151,8 @@ def machines():
         # Apple's hypervisor only offers GICv3.
         arm("arm-hvf-4", 4, gic=3, cpu="host", accel="hvf", note="real Apple cores, real memory ordering"),
         arm("arm-hvf-8", 8, gic=3, cpu="host", accel="hvf", note="real Apple cores, real memory ordering"),
-        arm("arm-raspi4b", 4, machine="raspi4b", cpu="cortex-a72", memory="2G", supported=False,
-            note="closest QEMU has to a Pi 5"),
+        arm("arm-raspi4b", 4, machine="raspi4b", cpu="cortex-a72", memory="2G",
+            note="Raspberry Pi 4: starts at EL2, spin-table cores, device tree from x0"),
     ]
 
 
@@ -224,6 +239,7 @@ def main():
     if not args.no_build:
         build()
     make_stick()
+    make_arm_files()
     chosen = [m for m in machines() if not args.only or args.only in m["name"]]
     work = [(m, a if args.repeat > 1 else 0) for m in chosen for a in range(1, args.repeat + 1)]
     with concurrent.futures.ThreadPoolExecutor(args.jobs) as pool:

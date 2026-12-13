@@ -88,7 +88,7 @@ pub fn regions() -> [(usize, usize); 2] {
     [
         (
             page(distributor),
-            (distributor - DIRECT + 0x1_0000).next_multiple_of(0x1000),
+            (distributor - DIRECT + if v3() { 0x1_0000 } else { 0x1000 }).next_multiple_of(0x1000),
         ),
         (
             page(second),

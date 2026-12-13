@@ -117,37 +117,133 @@ fn physical(virt: usize) -> usize {
     virt - OFFSET
 }
 
-/// Where `virt` puts RAM, and, for an ELF kernel, its device tree.
-const RAM_START: usize = 0x4000_0000;
-pub const UART: usize = 0x0900_0000;
+/// The device tree the boot loader passed in x0, by physical address; 0 if it
+/// passed none.
+static DEVICE_TREE: AtomicUsize = AtomicUsize::new(0);
 
-static mut TABLES: [Table; 16] = [Table::EMPTY; 16];
+const TABLE_COUNT: usize = 24;
+static mut TABLES: [Table; TABLE_COUNT] = [Table::EMPTY; TABLE_COUNT];
 
 unsafe extern "C" {
+    static __image_start: u8;
     static __text_start: u8;
     static __rodata_start: u8;
     static __data_start: u8;
     static __stack_guard: u8;
     static __stack_bottom: u8;
-    static __stack_top: u8;
+    static __image_end: u8;
 }
 
-fn device_tree() -> &'static [u8] {
-    // SAFETY: the machine has far more than 2 MiB at `RAM_START`, all of it
-    // below the kernel image, and nothing writes there.
-    unsafe { core::slice::from_raw_parts((OFFSET + RAM_START) as *const u8, 0x20_0000) }
+/// Records where the device tree is. The boot tables map it, so it can be
+/// read at once, and the kernel's tables map it, as it is in RAM.
+pub fn set_device_tree(address: usize) {
+    DEVICE_TREE.store(address, Relaxed);
 }
 
-fn ram_end() -> usize {
-    let (start, size) = fdt::memory(device_tree()).expect("no memory size in the device tree");
-    assert_eq!(start, RAM_START);
-    (start + size).min(frames::LIMIT)
+/// The device tree, or nothing if the boot loader passed none or a bad one.
+pub fn device_tree() -> &'static [u8] {
+    let address = DEVICE_TREE.load(Relaxed);
+    if address == 0 {
+        return &[];
+    }
+    // SAFETY: the boot tables and then the kernel's map the RAM the loader
+    // put the tree in, and nothing writes there.
+    unsafe {
+        match fdt::size((OFFSET + address) as *const u8) {
+            Some(size) => core::slice::from_raw_parts((OFFSET + address) as *const u8, size),
+            None => &[],
+        }
+    }
 }
 
-/// Passes each range of unused RAM, by physical address, to `add`. Everything
-/// below the top of the kernel's stack holds the device tree or the kernel.
+/// The ranges of the kernel's own image, by physical address: everything from
+/// its start to the top of its stack.
+fn image() -> (usize, usize) {
+    (
+        physical((&raw const __image_start) as usize),
+        physical((&raw const __image_end) as usize),
+    )
+}
+
+/// A set of ranges of physical memory, so memory can be taken away from them.
+struct Ranges {
+    list: [(usize, usize); 32],
+    len: usize,
+}
+
+impl Ranges {
+    fn new() -> Self {
+        Ranges {
+            list: [(0, 0); 32],
+            len: 0,
+        }
+    }
+
+    /// Adds `start..end`, rounded inwards to whole pages.
+    fn add(&mut self, start: usize, end: usize) {
+        let (start, end) = (start.next_multiple_of(PAGE), end & !(PAGE - 1));
+        if start < end && self.len < self.list.len() {
+            self.list[self.len] = (start, end);
+            self.len += 1;
+        }
+    }
+
+    /// Takes `start..end`, rounded outwards to whole pages, out of every range.
+    fn remove(&mut self, start: usize, end: usize) {
+        let (start, end) = (start & !(PAGE - 1), end.next_multiple_of(PAGE));
+        for i in 0..self.len {
+            let (from, to) = self.list[i];
+            if end <= from || to <= start {
+                continue;
+            }
+            if start > from && end < to {
+                // The hole splits it in two.
+                self.list[i] = (from, start);
+                let rest = (end, to);
+                if self.len < self.list.len() {
+                    self.list[self.len] = rest;
+                    self.len += 1;
+                }
+            } else if start > from {
+                self.list[i] = (from, start);
+            } else if end < to {
+                self.list[i] = (end, to);
+            } else {
+                self.list[i] = (0, 0);
+            }
+        }
+    }
+
+    fn iter(&self) -> impl Iterator<Item = (usize, usize)> + '_ {
+        self.list[..self.len].iter().copied().filter(|r| r.0 < r.1)
+    }
+}
+
+/// The RAM the device tree lists, as far as the frame allocator reaches.
+fn ram() -> Ranges {
+    let mut ranges = Ranges::new();
+    fdt::memory(device_tree(), |start, size| {
+        ranges.add(start, (start + size).min(frames::LIMIT));
+    });
+    assert!(ranges.len > 0, "no memory in the device tree");
+    ranges
+}
+
+/// Passes each range of unused RAM, by physical address, to `add`: RAM less
+/// the kernel, the device tree, whatever the tree reserves, and the pages the
+/// other cores wait in.
 pub fn free_memory(add: fn(usize, usize)) {
-    add(physical((&raw const __stack_top) as usize), ram_end());
+    let mut ranges = ram();
+    let (start, end) = image();
+    ranges.remove(start, end);
+    let tree = device_tree();
+    let address = DEVICE_TREE.load(Relaxed);
+    ranges.remove(address, address + tree.len());
+    fdt::reserved(tree, |start, size| ranges.remove(start, start + size));
+    smp::spin_tables(|release| ranges.remove(release, release + 8));
+    for (start, end) in ranges.iter() {
+        add(start, end);
+    }
 }
 
 /// Builds the kernel's tables and installs them. Call once, on core 0, with
@@ -158,6 +254,7 @@ pub fn free_memory(add: fn(usize, usize)) {
 /// lower half, which belongs to programs.
 pub fn init() -> &'static str {
     let text = physical((&raw const __text_start) as usize);
+    let image_end = image().1;
     let rodata = physical((&raw const __rodata_start) as usize);
     let data = physical((&raw const __data_start) as usize);
     let guard = physical((&raw const __stack_guard) as usize);
@@ -170,16 +267,36 @@ pub fn init() -> &'static str {
         physical(&raw const TABLES as usize),
     );
     gic::detect(fdt::gic(device_tree()).expect("no interrupt controller in the device tree"));
+    let uart = fdt::uart(device_tree());
+    // Everything in RAM but the kernel image, which is mapped section by
+    // section below.
+    let mut memory = ram();
+    memory.remove(text, image_end);
+    for (start, end) in memory.iter() {
+        mapper.map(Region {
+            start,
+            end,
+            kind: Kind::Data,
+        });
+    }
     let [distributor, second] = gic::regions();
     for (start, end, kind) in [
-        (UART, UART + PAGE, Kind::Device),
         (distributor.0, distributor.1, Kind::Device),
         (second.0, second.1, Kind::Device),
-        (RAM_START, text, Kind::Data),
         (text, rodata, Kind::Code),
         (rodata, data, Kind::ReadOnly),
     ] {
         mapper.map(Region { start, end, kind });
+    }
+    // The console, which may be above the 4 GiB the boot tables map.
+    if let Some(uart) = uart {
+        let page = uart & !(PAGE - 1);
+        mapper.map(Region {
+            start: page,
+            end: page + PAGE,
+            kind: Kind::Device,
+        });
+        super::set_console(uart);
     }
     // The kernel's data, minus the guard pages below the other cores' stacks,
     // which stay unmapped (as does the one below core 0's stack, further on).
@@ -192,7 +309,7 @@ pub fn init() -> &'static str {
         });
         start = hole + PAGE;
     }
-    for (start, end) in [(start, guard), (stack, ram_end())] {
+    for (start, end) in [(start, guard), (stack, image_end)] {
         mapper.map(Region {
             start,
             end,
