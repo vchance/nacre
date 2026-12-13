@@ -152,9 +152,9 @@ Decided (owner, 2026-12-13): both stay. Budget teardown is the rule for reclaimi
 ## 7. Memory
 
 - Memory objects are capabilities, backed by 4 KiB frames or 2 MiB blocks. Mapping is eager.
-- No overcommit, no swap. A page fault in a sandbox is an error reported to its supervisor, not a request to the kernel.
+- No overcommit, no swap. A page fault in a sandbox is an error reported to its supervisor, not a request to the kernel. Decided (owner, 2026-12-13): faults are delivered through a per-thread fault endpoint, set by whoever created the thread, as in seL4. The thread stops and the kernel sends the fault (kind, address, instruction pointer) to that endpoint; the supervisor may resume it, change it or destroy it. A thread with no fault endpoint is killed, as every faulting program is today.
 - No `fork`, so no copy-on-write in the general case. One exception is planned: copy-on-write cloning of a prepared sandbox image, to start warm sandboxes quickly.
-- **The kernel does not map sandbox memory.** There is no direct map of all physical memory. Data moves through rings that the two endpoints share, so the kernel has no reason to read payloads. Frames are zeroed through a per-core temporary mapping. This limits what a speculative gadget in the kernel can reach. It is a proposal with real cost in page-table code, and may be relaxed if it proves too slow. **Not yet built:** the prototype maps all RAM into the kernel, and the frame allocator, page tables and `WRITE` rely on that map (open question 3).
+- **The kernel does not map sandbox memory.** There is no direct map of all physical memory. Data moves through rings that the two endpoints share, so the kernel has no reason to read payloads. Frames are zeroed through a per-core temporary mapping. This limits what a speculative gadget in the kernel can reach. It is a proposal with real cost in page-table code, and may be relaxed if it proves too slow. **Decided (owner, 2026-12-13): a hard rule, and the full mapping is removed now**, before more code depends on it: the prototype still maps all RAM into the kernel, and the frame allocator, page tables and `WRITE` rely on that map, so those move to per-core temporary mappings. (`WRITE` already copies through raw pointers rather than references, which it needs either way.)
 - Kernel memory comes only from budgets, so a sandbox cannot exhaust it.
 
 ## 8. Scheduling
@@ -179,6 +179,8 @@ So there are two layers:
 2. **Rings.** Bulk data goes through single-producer, single-consumer rings in shared memory, with notification doorbells that are suppressed while both sides are busy, so no system calls occur then.
 
 The message layer is specified in [docs/ipc.md](docs/ipc.md), which replaces the earlier channel design (a pair of rings plus a kernel queue for capability transfer). Where this section and that document disagree, the document wins.
+
+**Versioning.** Decided (owner, 2026-12-13): a `VERSION` system call returns a major and minor ABI version and a bitmap of optional features. The major version changes only when a call's meaning changes, and call numbers are never reused (as with the retired 2 and 3); the minor version grows when calls are added. Programs check once at start. Unknown calls return `INVALID`. The interface is defined once, in the `abi` crate, for the kernel and programs alike.
 
 **Typed messages.** Messages are fixed-layout Rust structs, validated on receipt with no parsing step. Interfaces carry a version hash checked at connection time. WASI interfaces, defined in WIT, are mapped onto these at the runtime boundary. I would not design a new schema language until two real services exist.
 
@@ -247,9 +249,10 @@ The honest consequence: agents today mostly drive Linux tools: Python with nativ
 2. The frame allocator and the temporary-mapping code.
 3. The capability table internals, if measurement shows safe code is too slow.
 4. The shared-memory access primitives in the ring library.
-5. MMIO access for the virtio transport.
+5. The lock primitives (`core/src/sync.rs`). Added 2026-12-13.
+6. MMIO access for the virtio transport.
 
-Every other crate carries `#![forbid(unsafe_code)]`. Target: under 10% of kernel lines sit in modules that permit `unsafe`.
+Every other crate carries `#![forbid(unsafe_code)]`. Target: under 10% of kernel lines sit inside `unsafe` blocks and `unsafe fn` bodies (decided 2026-12-13: counted per line of unsafe code, not per file that permits it, with a CI check that fails above 10%). No `static mut`: shared state is atomics or locks. Every `unsafe` block states its safety argument, which CI enforces with clippy's `undocumented_unsafe_blocks`.
 
 Verification, cheapest first:
 
@@ -306,7 +309,7 @@ M0 to M5 is 14 to 17 months full-time, and the result is a demonstration, not a 
 
 1. **Workload.** Is the target Wasm-shaped tool sandboxes, or general agent environments that need Linux tools? The second requires a Linux ABI layer and changes nearly everything.
 2. **Revocation.** *Decided 2026-12-13:* both: budget teardown for reclaiming, and a linked derivation tree for revoking single grants (section 6).
-3. **No kernel direct map.** Keep it as a hard rule, or make it a later hardening step?
+3. **No kernel direct map.** *Decided 2026-12-13:* a hard rule, removed now (section 7).
 4. **Virtio transport in the kernel** versus requiring a virtual IOMMU and keeping the kernel free of device code.
 5. **Message schema.** Rust structs now and WIT at the edge, or WIT everywhere from the start?
 6. **Baseline CPU.** Armv8.2 for reach, or a newer baseline that makes pointer authentication and BTI mandatory?

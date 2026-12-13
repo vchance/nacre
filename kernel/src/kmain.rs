@@ -52,6 +52,9 @@ pub fn kmain() -> ! {
     arch::start_timer();
     let cores = arch::start_cores();
     let _ = writeln!(arch::Console, "{cores} cores running");
+    // Debug builds now check the lock order on every core (`sync.rs`). Every
+    // core knows its number from here, and none holds a ranked lock yet.
+    nacre_core::sync::set_core_id(arch::core_id);
 
     let before = frames::free_count();
     SCHEDULER.set_cores(cores);

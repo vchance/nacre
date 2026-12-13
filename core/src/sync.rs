@@ -122,8 +122,11 @@ mod held {
 
     /// As many cores as the idle mask has bits for.
     const CORES: usize = 64;
-    /// The most locks one core holds at once; the ranks allow far fewer.
-    const DEPTH: usize = 16;
+    /// The most locks one core holds at once. The slow path holds the global
+    /// lock and every process's table (`MAX_PROCESSES`, 16), and may then take
+    /// an object, a reply object, a link, a thread, a timer queue and a run
+    /// queue: 23 in all.
+    const DEPTH: usize = 32;
 
     /// The registered function, as an address; 0 if there is none.
     static CORE_ID: AtomicUsize = AtomicUsize::new(0);
@@ -178,11 +181,13 @@ mod held {
     }
 }
 
-#[cfg(all(not(any(test, feature = "fake")), debug_assertions))]
+#[cfg(not(any(test, feature = "fake")))]
 pub use held::set_core_id;
 
 #[cfg(not(any(test, feature = "fake", debug_assertions)))]
 mod held {
+    /// Release builds do not check, so there is nothing to register.
+    pub fn set_core_id(_core_id: fn() -> usize) {}
     #[inline(always)]
     pub fn acquire(_rank: u32) {}
     #[inline(always)]

@@ -52,7 +52,8 @@ pub use timer::{
 };
 pub use user::{Context, run, sync_code};
 
-fn core_id() -> usize {
+/// The number of the core this runs on, from 0. Only after `start_cores`.
+pub fn core_id() -> usize {
     timer::core_id()
 }
 
