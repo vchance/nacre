@@ -144,92 +144,16 @@ impl<H: Host> fmt::Display for ExitDetail<H> {
     }
 }
 
-/// System calls: a number, up to eight arguments, and up to eight results, the
-/// first of which is a status. A call ignores the arguments it does not take,
-/// and the results it does not give are zero. They must match the `user`
-/// crate.
-pub mod call {
-    /// (address, length)
-    pub const WRITE: u64 = 0;
-    pub const EXIT: u64 = 1;
-    /// Retired: the numbers 2 and 3 were the one-word `SEND` and `RECEIVE`.
-    pub const RETIRED: [u64; 2] = [2, 3];
-    /// (notification)
-    pub const SIGNAL: u64 = 4;
-    /// (notification, mask: 0 for every bit, -, deadline: the time to give up,
-    /// in nanoseconds on the clock; 0 does not wait, `NEVER` waits for ever)
-    /// -> bits
-    pub const WAIT: u64 = 5;
-    /// (memory, address)
-    pub const MAP: u64 = 6;
-    /// (slot) -> how many capabilities were deleted
-    pub const REVOKE: u64 = 7;
-    /// (budget, pages) -> slot: a new memory object, readable and writable,
-    /// paid for by the budget.
-    pub const ALLOCATE: u64 = 8;
-    /// (budget, pages) -> slot: a new budget holding pages taken from this one.
-    pub const SPLIT: u64 = 9;
-    /// (budget, kind: 0 endpoint, 1 notification) -> slot
-    pub const CREATE: u64 = 10;
-    /// (slot): drops that capability, and what was mapped through it.
-    pub const DELETE: u64 = 11;
-    /// (slot, rights to keep, badge: 0 keeps the source's) -> slot: a new
-    /// capability for the same object, with fewer rights, and a badge if the
-    /// source has none.
-    pub const DERIVE: u64 = 12;
-    /// () -> nanoseconds on the monotonic clock
-    pub const CLOCK: u64 = 13;
-    /// (endpoint | accept << 32, info, slots, deadline, m0..m3) -> (info,
-    /// slots, -, -, m0..m3) of the reply. Sends, then waits for the answer,
-    /// both until the deadline.
-    pub const CALL: u64 = 14;
-    /// As `CALL`, and returns only a status: waits only for a receiver.
-    pub const SEND: u64 = 15;
-    /// (endpoint | reply << 16 | accept << 32, -, -, deadline) -> (info,
-    /// slots, badge, m0..m3 at r4..r7)
-    pub const RECEIVE: u64 = 16;
-    /// (reply, info, slots, -, m0..m3): answers the caller bound to the reply.
-    pub const REPLY: u64 = 17;
-    /// `REPLY` then `RECEIVE`, with the arguments of both, in one call.
-    pub const REPLY_RECEIVE: u64 = 18;
-}
-
-/// The bits of a message's info word: the label below, flags above.
-pub mod info {
-    pub const LABEL: u64 = 0xffff_ffff;
-    /// Sent: the capabilities leave the sender's table instead of being derived.
-    pub const MOVE: u64 = 1 << 32;
-    /// Received: a reply is expected, through the reply object.
-    pub const CALLED: u64 = 1 << 33;
-    /// Received by `REPLY_RECEIVE`: the reply found no caller.
-    pub const REPLY_LOST: u64 = 1 << 34;
-}
-
-pub mod status {
-    pub const OK: u64 = 0;
-    pub const NO_CAPABILITY: u64 = 1;
-    pub const NOT_PERMITTED: u64 = 2;
-    pub const BAD_ADDRESS: u64 = 3;
-    /// The object or capability went away.
-    pub const GONE: u64 = 4;
-    pub const FULL: u64 = 5;
-    pub const NO_MEMORY: u64 = 6;
-    pub const INVALID: u64 = 7;
-    /// The deadline came before what the call waited for.
-    pub const TIMED_OUT: u64 = 8;
-    /// The receiver of a message cannot take its capabilities: too many for
-    /// its `accept`, or no room in its table. The receiver is unaffected.
-    pub const REFUSED: u64 = 9;
-}
-
-/// No capability, in the slot field of a call that takes one slot.
-pub const NONE: u64 = u64::MAX;
-/// No capability, in one of the four 16-bit fields of a message's slots word.
-pub const NO_SLOT: u64 = 0xffff;
-/// The slots word of a message with no capabilities.
-pub const NO_SLOTS: u64 = u64::MAX;
-/// The most capabilities a receiver may say it takes.
-pub const MAX_ACCEPT: u64 = CAPS as u64;
+// The system-call interface: numbers, status codes and message encoding,
+// shared with the `user` library through the `abi` crate.
+pub use abi::{MAX_ACCEPT, NO_SLOT, NO_SLOTS, NONE, call, info, kind, status};
+const _: () = {
+    assert!(WORDS == abi::ARGS);
+    assert!(CAPS == abi::CAPS);
+    assert!(crate::ipc::WORDS == abi::MESSAGE_WORDS);
+    assert!(BUDGET_SLOT == abi::BUDGET_SLOT);
+    assert!(crate::timer::NEVER == abi::NEVER);
+};
 
 /// The four slots of a message's slots word.
 fn slot_fields(word: u64) -> [u64; CAPS] {
@@ -1095,14 +1019,17 @@ impl<H: Host> Scheduler<H> {
             if accept > MAX_ACCEPT {
                 return None;
             }
-            let parcel = parcel(
-                &table,
-                sending.rights & rights::GRANT != 0,
-                [info, slots, w0, w1, w2, w3],
-                Some(&sending),
-                Some(accept as u8),
-            )
-            .ok()?;
+            // No capabilities (checked above), so none of `parcel`'s checks
+            // can fail: the message is built directly, as `parcel` would.
+            let parcel = Parcel {
+                info: info & (info::LABEL | info::MOVE),
+                words: [w0, w1, w2, w3],
+                transfers: [None; CAPS],
+                badge: sending.badge,
+                via: sending.id,
+                call: true,
+                accept: accept as u8,
+            };
             let mut endpoint = self.endpoint(sending.slot);
             let receiver = endpoint.receiver(&self.threads)?;
             let armed = self.thread(receiver).armed?;
@@ -1151,15 +1078,14 @@ impl<H: Host> Scheduler<H> {
             if queue.has_senders() || !self.stopped_on(caller, core) {
                 return None;
             }
-            let answer = parcel(&table, true, [info, slots, w0, w1, w2, w3], None, None).ok()?;
+            // No capabilities (checked above): only the label and words go.
             self.threads.release_hold(caller);
             state.clear();
-            let [w0, w1, w2, w3] = answer.words;
             self.wake_directly(
                 caller,
                 [
                     status::OK,
-                    answer.info & info::LABEL,
+                    info & info::LABEL,
                     NO_SLOTS,
                     0,
                     w0,
@@ -1982,10 +1908,10 @@ impl<H: Host> Locked<'_, '_, H> {
             call::CREATE => self.create_object(i, a, b),
             call::DELETE => self.delete(i, a),
             call::DERIVE => self.derive_capability(i, a, b, c),
-            _ => {
-                self.end(i, format_args!("killed: no system call {number}"));
-                return Flow::Ended;
-            }
+            // A call that does not exist, or no longer does, is an error the
+            // caller can handle, not a fault: a program built for a newer
+            // kernel can find out what this one offers.
+            _ => Err(status::INVALID),
         };
         self.s.complete(i, reply)
     }
@@ -2145,17 +2071,17 @@ impl<H: Host> Locked<'_, '_, H> {
     /// A new endpoint, notification or reply object, paid for by the budget in
     /// `slot`: it costs no pages of its own, only its share of a chunk. A
     /// reply object's capability has no rights: it is held, not derived.
-    fn create_object(&mut self, i: usize, slot: u64, kind: u64) -> Reply {
+    fn create_object(&mut self, i: usize, slot: u64, made: u64) -> Reply {
         let budget = self
             .capability(i, slot, rights::SPEND, is_budget::<H>)?
             .object;
-        let (mut object, rights) = match kind {
-            0 => (
+        let (mut object, rights) = match made {
+            kind::ENDPOINT => (
                 Object::endpoint(),
                 rights::SEND | rights::RECEIVE | rights::GRANT,
             ),
-            1 => (Object::notification(), rights::SIGNAL | rights::WAIT),
-            2 => (Object::reply(), 0),
+            kind::NOTIFICATION => (Object::notification(), rights::SIGNAL | rights::WAIT),
+            kind::REPLY => (Object::reply(), 0),
             _ => return Err(status::INVALID),
         };
         if self.tables[i].is_full() {

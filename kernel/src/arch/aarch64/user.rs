@@ -30,6 +30,8 @@ struct FpState {
 pub struct Context {
     frame: Frame,
     fp: FpState,
+    /// See `LOADED`.
+    fp_token: u64,
     stack: u64,
     interrupted: bool,
 }
@@ -48,6 +50,7 @@ impl Context {
                 fpcr: 0,
                 fpsr: 0,
             },
+            fp_token: 0,
             stack: stack as u64,
             interrupted: false,
         }
@@ -63,6 +66,15 @@ static CURRENT: [AtomicPtr<Context>; MAX_CORES] =
     [const { AtomicPtr::new(core::ptr::null_mut()) }; MAX_CORES];
 static KERNEL_SP: [AtomicU64; MAX_CORES] = [const { AtomicU64::new(0) }; MAX_CORES];
 
+/// Which program's floating-point state each core's registers hold: the token
+/// of the last load there. A load takes a fresh token from `NEXT` and gives it
+/// to the program's context too, so the two match only if nothing else was
+/// loaded on that core since, and the kernel, which never touches these
+/// registers, has left them exactly as the program did. A new context's token
+/// is 0, which no core holds, so its first run always loads.
+static LOADED: [AtomicU64; MAX_CORES] = [const { AtomicU64::new(u64::MAX) }; MAX_CORES];
+static NEXT: AtomicU64 = AtomicU64::new(1);
+
 unsafe extern "C" {
     fn enter_user(frame: *const Frame, stack: u64, save_sp: *mut u64, exception_stack: u64);
     fn leave_user(kernel_sp: u64) -> !;
@@ -72,13 +84,22 @@ unsafe extern "C" {
 
 /// Runs the program until it traps.
 pub fn run(context: &mut Context) -> Trap {
-    let pointer: *mut Context = context;
     let core = super::core_id();
+    // `trapped` saves the registers every time, since the program may run
+    // next on another core; loading them is needed only if another program's
+    // were loaded here since.
+    if LOADED[core].load(Relaxed) != context.fp_token {
+        // SAFETY: `fp` is a whole, aligned `FpState`.
+        unsafe { load_fp(&raw const context.fp) };
+        let token = NEXT.fetch_add(1, Relaxed);
+        context.fp_token = token;
+        LOADED[core].store(token, Relaxed);
+    }
+    let pointer: *mut Context = context;
     CURRENT[core].store(pointer, Relaxed);
     // SAFETY: the frame returns to EL0, where the active tables decide what it
     // can reach. `trapped` brings us back here.
     unsafe {
-        load_fp(&raw const (*pointer).fp);
         enter_user(
             &raw const (*pointer).frame,
             (*pointer).stack,

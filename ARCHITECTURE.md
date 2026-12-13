@@ -147,7 +147,7 @@ Kernel rules:
 1. *Derivation tree.* Deriving a weaker capability records a child node. Revoking a node invalidates its whole subtree, including memory mappings made from it (with TLB shootdown). The cost is proportional to the subtree and is charged to the revoker. This is seL4's approach, simplified.
 2. *Budget teardown.* Every kernel object is paid for by exactly one budget. Destroying a budget destroys everything it paid for. This is how a sandbox is killed, and it is the common case.
 
-Open point: whether the full derivation tree is worth its complexity, or whether budget teardown plus revocable proxy objects is enough (section 17).
+Decided (owner, 2026-12-13): both stay. Budget teardown is the rule for reclaiming: destroying a budget destroys everything it paid for, in resumable steps with TLB shootdown, and remaining capabilities to those objects return `GONE`; killing a domain means destroying its budget, which only the budget's holder may do. The derivation tree stays for revoking one grant without killing anyone (sessions, docs/ipc.md section 4.15), stored as a linked tree (parent, first child, next sibling) so revocation costs the size of the subtree, charged to the revoker and preemptible. The prototype does neither yet: lifetime is reference counting and `REVOKE` rescans every table.
 
 ## 7. Memory
 
@@ -161,6 +161,7 @@ Open point: whether the full derivation tree is worth its complexity, or whether
 
 - One run queue per core. No global lock and no automatic work stealing; threads move between cores only on request.
 - CPU time is a capability: a scheduling budget of the form "X microseconds every Y", as in seL4's mixed-criticality extensions. A sandbox cannot run without one.
+- Decided (owner, 2026-12-13): this is the model, seL4 MCS-style, including donation of the caller's scheduling context on `CALL`, and no automatic stealing. The prototype does not follow it yet: slices belong to cores, idle cores steal, and a woken thread goes to the back of its queue.
 - Tickless. A core with one runnable thread takes no timer interrupts until its budget expires.
 - A thread waiting on rings may poll for a bounded time before sleeping. The bound is part of its budget.
 
@@ -304,7 +305,7 @@ M0 to M5 is 14 to 17 months full-time, and the result is a demonstration, not a 
 ## 17. Open questions
 
 1. **Workload.** Is the target Wasm-shaped tool sandboxes, or general agent environments that need Linux tools? The second requires a Linux ABI layer and changes nearly everything.
-2. **Revocation.** Full derivation tree, or budget teardown plus proxies?
+2. **Revocation.** *Decided 2026-12-13:* both: budget teardown for reclaiming, and a linked derivation tree for revoking single grants (section 6).
 3. **No kernel direct map.** Keep it as a hard rule, or make it a later hardening step?
 4. **Virtio transport in the kernel** versus requiring a virtual IOMMU and keeping the kernel free of device code.
 5. **Message schema.** Rust structs now and WIT at the edge, or WIT everywhere from the start?

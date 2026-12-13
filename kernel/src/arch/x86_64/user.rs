@@ -51,6 +51,8 @@ const RESULTS: [usize; WORDS] = [
 pub struct Context {
     frame: Frame,
     fpu: fpu::State,
+    /// See `LOADED`.
+    fpu_token: u64,
 }
 
 impl Context {
@@ -68,6 +70,7 @@ impl Context {
         Context {
             frame,
             fpu: fpu::State::new(),
+            fpu_token: 0,
         }
     }
 
@@ -83,6 +86,15 @@ static CURRENT: [AtomicPtr<Context>; MAX_CORES] =
     [const { AtomicPtr::new(core::ptr::null_mut()) }; MAX_CORES];
 static KERNEL_RSP: [AtomicU64; MAX_CORES] = [const { AtomicU64::new(0) }; MAX_CORES];
 
+/// Which program's floating-point state each core's registers hold: the token
+/// of the last load there. A load takes a fresh token from `NEXT` and gives it
+/// to the program's context too, so the two match only if nothing else was
+/// loaded on that core since, and the kernel, which never touches these
+/// registers, has left them exactly as the program did. A new context's token
+/// is 0, which no core holds, so its first run always loads.
+static LOADED: [AtomicU64; MAX_CORES] = [const { AtomicU64::new(u64::MAX) }; MAX_CORES];
+static NEXT: AtomicU64 = AtomicU64::new(1);
+
 unsafe extern "sysv64" {
     fn enter_user(frame: *const Frame, save_rsp: *mut u64);
     fn leave_user(kernel_rsp: u64) -> !;
@@ -90,9 +102,17 @@ unsafe extern "sysv64" {
 
 /// Runs the program until it traps.
 pub fn run(context: &mut Context) -> Trap {
-    context.fpu.restore();
-    let pointer: *mut Context = context;
     let core = super::core_id();
+    // `save` below runs every time, since the program may run next on another
+    // core; restoring is needed only if another program's state was loaded
+    // here since.
+    if LOADED[core].load(Relaxed) != context.fpu_token {
+        context.fpu.restore();
+        let token = NEXT.fetch_add(1, Relaxed);
+        context.fpu_token = token;
+        LOADED[core].store(token, Relaxed);
+    }
+    let pointer: *mut Context = context;
     CURRENT[core].store(pointer, Relaxed);
     // SAFETY: the frame returns to ring 3, where the active tables decide what
     // it can reach. `trapped` brings us back here.

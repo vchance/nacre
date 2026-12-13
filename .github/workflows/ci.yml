@@ -69,3 +69,51 @@ jobs:
           key: ${{ matrix.target }}-${{ matrix.profile }}
       - name: Build
         run: cargo build -p kernel --target ${{ matrix.target }} ${{ matrix.profile == 'release' && '--release' || '' }}
+
+  # ARCHITECTURE.md section 14: every unsafe block states its safety argument.
+  # Only that lint is enforced; clippy's style lints are not.
+  safety-comments:
+    name: Safety comments on unsafe blocks
+    if: ${{ vars[format('RUNS_ON_SMALL__{0}', github.triggering_actor)] != '' }}
+    runs-on: ${{ fromJSON(vars[format('RUNS_ON_SMALL__{0}', github.triggering_actor)] || '["unplaced"]') }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: Swatinem/rust-cache@v2
+      - name: Install clippy
+        run: rustup component add clippy
+      - name: Host crates
+        run: cargo clippy -p nacre-core -p ring -p abi --all-targets -- -A clippy::all -D clippy::undocumented_unsafe_blocks
+      - name: Kernel, both targets
+        run: |
+          for target in aarch64-unknown-none-softfloat x86_64-unknown-uefi; do
+            cargo clippy -p kernel --target "$target" -- -A clippy::all -D clippy::undocumented_unsafe_blocks
+          done
+      - name: Programs, both targets
+        run: |
+          for target in aarch64-unknown-none x86_64-unknown-none; do
+            cargo clippy -p user --bins --target "$target" -- -A clippy::all -D clippy::undocumented_unsafe_blocks
+          done
+
+  # Miri checks the host crates' unsafe code for undefined behaviour. Isolation
+  # is off so that proptest can read its regression files; few cases, since
+  # Miri is about a hundred times slower than a normal run.
+  miri:
+    name: Miri (core, ring)
+    # About half an hour: nacre-core's 197 tests are slow under Miri.
+    timeout-minutes: 60
+    if: ${{ vars[format('RUNS_ON_SMALL__{0}', github.triggering_actor)] != '' }}
+    runs-on: ${{ fromJSON(vars[format('RUNS_ON_SMALL__{0}', github.triggering_actor)] || '["unplaced"]') }}
+    env:
+      MIRIFLAGS: -Zmiri-disable-isolation
+      PROPTEST_CASES: "2"
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install nightly with Miri
+        run: rustup toolchain install nightly --profile minimal --component miri,rust-src
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: ". -> target/miri"
+      - name: ring
+        run: cargo +nightly miri test -p ring --target-dir target/miri
+      - name: nacre-core
+        run: cargo +nightly miri test -p nacre-core --target-dir target/miri

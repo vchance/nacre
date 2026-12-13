@@ -33,9 +33,12 @@ impl Memory {
     }
 
     fn region(&mut self) -> Region {
+        // The pointer comes from the whole buffer, not from one line, so that
+        // it may reach every line the region covers (Miri checks this).
+        let base = self.lines.as_mut_ptr().wrapping_add(GUARD).cast::<u8>();
         // SAFETY: the buffer outlives the region in every test, and nothing
         // else touches it except through the region.
-        unsafe { Region::new(self.lines[GUARD].0.as_mut_ptr(), self.len).unwrap() }
+        unsafe { Region::new(base, self.len).unwrap() }
     }
 
     fn canaries_intact(&self) -> bool {

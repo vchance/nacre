@@ -90,6 +90,9 @@ numbers cores by affinity level 0), and it starts cores with PSCI through
                            (queues, timer slice, idle sleep, console)
     kernel/src/machine.rs  the real machine, as `nacre-core` sees it
     kernel/src/{mm,frames,space}.rs  `nacre-core`'s types fixed to this machine
+    abi/                   the system-call interface (numbers, status codes,
+                           rights, message encoding), shared by the kernel and
+                           the programs
     ring/                  the shared-memory ring protocol (descriptors, buffer
                            pools, doorbell suppression); builds on the host
     fuzz/                  cargo-fuzz targets (the ELF loader, a hostile ring peer)
@@ -208,6 +211,8 @@ too and records what it was asked, so the system-call tests drive a
     RUSTFLAGS="--cfg loom" cargo test -p ring --release --target-dir target/loom loom
                                                      # model-check doorbell suppression
     cargo +nightly fuzz run ring                     # a hostile ring peer
+    MIRIFLAGS=-Zmiri-disable-isolation PROPTEST_CASES=2 \
+      cargo +nightly miri test -p ring --target-dir target/miri  # also -p nacre-core
 
 The kernel itself still only runs under QEMU (`cargo arm`, `cargo x86`).
 

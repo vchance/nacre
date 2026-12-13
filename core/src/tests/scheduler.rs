@@ -122,15 +122,18 @@ fn spawn_refuses_what_it_cannot_start() {
 }
 
 #[test]
-fn an_unknown_system_call_kills_the_caller() {
-    let (mut rig, p, budget) = one(&[]);
-    let used = rig.left(budget);
-    assert_eq!(rig.call(p, 99, [0; 4]), Outcome::Ended);
-    assert!(!rig.alive(p));
-    assert_eq!(rig.world.log(), ["fake killed: no system call 99"]);
-    assert!(rig.left(budget) > used);
-    // Its own tables were the ones in use.
-    assert_eq!(rig.world.deactivations(), 1);
+fn an_unknown_or_retired_system_call_returns_invalid() {
+    let (mut rig, p, _) = one(&[]);
+    for number in [99, call::RETIRED[0], call::RETIRED[1], u64::MAX] {
+        assert_eq!(
+            rig.call(p, number, [0; 4]),
+            Outcome::Reply([status::INVALID, 0, 0]),
+            "{number}"
+        );
+    }
+    assert!(rig.alive(p));
+    assert!(rig.world.log().is_empty());
+    rig.check();
 }
 
 #[test]

@@ -32,11 +32,9 @@ fn a_mapped_page_is_filled_and_readable() {
         .unwrap();
     // Root, three tables, and the page.
     assert_eq!(space.frame_count(), 5);
-    // SAFETY: the page is in the world's memory.
-    assert_eq!(
-        unsafe { std::slice::from_raw_parts(seen as *const u8, 4) },
-        b"nacr"
-    );
+    // SAFETY: the page is in the world's memory, which outlives this read.
+    let first = unsafe { std::slice::from_raw_parts(seen as *const u8, 4) };
+    assert_eq!(first, b"nacr");
     let mut out = [0u8; 6];
     assert!(space.read(at, &mut out));
     assert_eq!(&out, b"nacr\0\0");
