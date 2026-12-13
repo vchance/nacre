@@ -8,7 +8,7 @@
 #![no_std]
 #![no_main]
 
-use user::{BUDGET, Error, allocate, println, syscall};
+use user::{BUDGET, Error, allocate, check, println, syscall, syscall8};
 
 const CALLS: u32 = 50_000;
 /// The system calls it tries: everything but exit.
@@ -90,6 +90,8 @@ fn main(seed: usize) {
     // there would wait for ever: its own mistake, which the kernel reports,
     // but not a test.
     let mut own = 0u32;
+    // Calls that returned something in a result word no call gives.
+    let mut stray = 0u32;
     // SAFETY: x86-64 has SSE2.
     #[cfg(target_arch = "x86_64")]
     unsafe {
@@ -97,12 +99,8 @@ fn main(seed: usize) {
     };
     for _ in 0..CALLS {
         let number = random.pick(&NUMBERS);
-        let mut args = [
-            random.argument(),
-            random.argument(),
-            random.argument(),
-            random.argument(),
-        ];
+        // All eight words: calls must ignore the ones they do not take.
+        let mut args: [u64; 8] = core::array::from_fn(|_| random.argument());
         // Most calls start with a slot: name one it may hold, most of the time.
         match random.next() % 4 {
             0 => {}
@@ -129,9 +127,15 @@ fn main(seed: usize) {
         if matches!(number, 2 | 3 | 5) && own & slot != 0 {
             continue;
         }
-        let result = syscall(number, args);
+        let results = syscall8(number, args);
+        let result = check(results[0]);
+        // No call gives more than two words besides its status yet; the rest
+        // must come back zero, not as the random words that went in.
+        if results[3..].iter().any(|&word| word != 0) {
+            stray += 1;
+        }
         match (number, result) {
-            (10, Ok([made, _])) => own |= 1 << made,
+            (10, Ok(())) => own |= 1 << results[1],
             (11, Ok(_)) => own &= !slot,
             _ => {}
         }
@@ -165,6 +169,9 @@ fn main(seed: usize) {
             "WRONG"
         },
     );
+    if stray != 0 {
+        println!("fuzzer: result words WRONG in {stray} calls");
+    }
     // SAFETY: as above.
     #[cfg(target_arch = "x86_64")]
     if unsafe { user::simd::intact(SEED) } {

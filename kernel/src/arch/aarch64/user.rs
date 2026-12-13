@@ -1,10 +1,12 @@
 //! Running a program at EL0.
 //!
-//! System calls: `svc #0` with the number in x8, arguments in x0 to x3, and
-//! results in x0 to x2.
+//! System calls: `svc #0` with the number in x8, eight arguments in x0 to x7,
+//! and eight results, the status first, in x0 to x7.
 
 use core::arch::{asm, global_asm};
 use core::sync::atomic::{AtomicPtr, AtomicU64, Ordering::Relaxed};
+
+use nacre_core::scheduler::WORDS;
 
 use crate::trap::Trap;
 
@@ -51,8 +53,8 @@ impl Context {
         }
     }
 
-    pub fn set_result(&mut self, values: [u64; 3]) {
-        self.frame.x[..3].copy_from_slice(&values);
+    pub fn set_result(&mut self, values: [u64; WORDS]) {
+        self.frame.x[..WORDS].copy_from_slice(&values);
     }
 }
 
@@ -91,7 +93,7 @@ pub fn run(context: &mut Context) -> Trap {
     } else if (frame.esr >> 26) & 0x3f == 0x15 {
         Trap::Syscall {
             number: frame.x[8],
-            args: [frame.x[0], frame.x[1], frame.x[2], frame.x[3]],
+            args: core::array::from_fn(|i| frame.x[i]),
         }
     } else {
         Trap::Fault(decode(frame))

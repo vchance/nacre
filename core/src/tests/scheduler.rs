@@ -267,6 +267,36 @@ fn calls_with_a_bad_slot_or_wrong_kind_or_missing_right_say_which() {
 }
 
 #[test]
+fn a_call_ignores_the_words_it_does_not_take_and_returns_zero_in_the_others() {
+    let (mut rig, a, b, _) = pair();
+    let noise = [0xdead_beef, u64::MAX, 1 << 63, 12345];
+    assert_eq!(
+        rig.call8(
+            b,
+            call::RECEIVE,
+            [0, 0, 0, 0, noise[0], noise[1], noise[2], noise[3]]
+        ),
+        Outcome::Blocked
+    );
+    assert_eq!(
+        rig.call8(
+            a,
+            call::SEND,
+            [0, 42, NONE, 0, noise[3], noise[2], noise[1], noise[0]]
+        ),
+        Outcome::Reply(OK)
+    );
+    // Both were answered with the same words as if the others were zero, and
+    // the results nobody gives are zero, not left over from the arguments.
+    assert_eq!(rig.answer(a), [status::OK, 0, 0, 0, 0, 0, 0, 0]);
+    assert_eq!(rig.answer(b), [status::OK, 42, NONE, 0, 0, 0, 0, 0]);
+    // The same on a failure.
+    let failure = rig.call8(a, call::SEND, [9, 1, NONE, 0, 1, 2, 3, 4]);
+    assert_eq!(failure, failed(status::NO_CAPABILITY));
+    assert_eq!(rig.answer(a), [status::NO_CAPABILITY, 0, 0, 0, 0, 0, 0, 0]);
+}
+
+#[test]
 fn send_and_receive_meet_in_either_order() {
     // The receiver waits first.
     let (mut rig, a, b, _) = pair();
@@ -1071,7 +1101,11 @@ fn fuzz(steps: &[(u8, u8, u8, u8, u8)]) {
         if number == call::EXIT && c % 4 != 0 {
             continue;
         }
-        rig.call(p, number, arguments);
+        // Words beyond the fourth are not taken by any call yet; whatever they
+        // hold must change nothing.
+        let [w0, w1, w2, w3] = arguments;
+        let extra = u64::from(c) << 56 | u64::from(a);
+        rig.call8(p, number, [w0, w1, w2, w3, extra, !extra, extra << 8, 7]);
         rig.check();
         // Whoever was woken may call again; the rig keeps no more of it.
         for &q in &processes {

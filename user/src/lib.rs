@@ -65,19 +65,27 @@ mod call {
 /// No capability.
 const NONE: u64 = u64::MAX;
 
-/// Makes system call `number`. Programs use the wrappers below; this is for
-/// tests that need arguments no wrapper would pass.
-pub fn syscall(number: u64, args: [u64; 4]) -> Result<[u64; 2], Error> {
-    let (status, first, second);
-    // SAFETY: the kernel changes only the three result registers.
+/// Makes system call `number` with eight argument words, and returns the eight
+/// result words, the status first. Registers: on AArch64 the words go in and
+/// come out in x0 to x7 and the number is in x8. On x86-64 the arguments are
+/// in rdi, rsi, rdx, r10, r8, r9, r12 and r13, the number in rax, and the
+/// results in rax, rdi, rsi, rdx, r10, r8, r9 and r12. A call ignores the
+/// words it does not take and returns zero in the results it does not give.
+pub fn syscall8(number: u64, args: [u64; 8]) -> [u64; 8] {
+    let mut results = [0u64; 8];
+    // SAFETY: the kernel changes only the eight result registers.
     #[cfg(target_arch = "aarch64")]
     unsafe {
         asm!(
             "svc #0",
-            inlateout("x0") args[0] => status,
-            inlateout("x1") args[1] => first,
-            inlateout("x2") args[2] => second,
-            in("x3") args[3],
+            inlateout("x0") args[0] => results[0],
+            inlateout("x1") args[1] => results[1],
+            inlateout("x2") args[2] => results[2],
+            inlateout("x3") args[3] => results[3],
+            inlateout("x4") args[4] => results[4],
+            inlateout("x5") args[5] => results[5],
+            inlateout("x6") args[6] => results[6],
+            inlateout("x7") args[7] => results[7],
             in("x8") number,
             options(nostack),
         );
@@ -87,19 +95,37 @@ pub fn syscall(number: u64, args: [u64; 4]) -> Result<[u64; 2], Error> {
     unsafe {
         asm!(
             "syscall",
-            inlateout("rax") number => status,
-            in("rdi") args[0],
-            inlateout("rsi") args[1] => second,
-            inlateout("rdx") args[2] => first,
-            in("r10") args[3],
+            inlateout("rax") number => results[0],
+            inlateout("rdi") args[0] => results[1],
+            inlateout("rsi") args[1] => results[2],
+            inlateout("rdx") args[2] => results[3],
+            inlateout("r10") args[3] => results[4],
+            inlateout("r8") args[4] => results[5],
+            inlateout("r9") args[5] => results[6],
+            inlateout("r12") args[6] => results[7],
+            in("r13") args[7],
             // SYSCALL leaves the return address and flags here.
             out("rcx") _,
             out("r11") _,
             options(nostack),
         );
     }
+    results
+}
+
+/// Makes system call `number` with the first four argument words, and returns
+/// the first two results beyond the status. Programs use the wrappers below;
+/// this is for tests that need arguments no wrapper would pass.
+pub fn syscall(number: u64, args: [u64; 4]) -> Result<[u64; 2], Error> {
+    let [a, b, c, d] = args;
+    let [status, first, second, ..] = syscall8(number, [a, b, c, d, 0, 0, 0, 0]);
+    check(status).map(|()| [first, second])
+}
+
+/// Turns a status word into a result.
+pub fn check(status: u64) -> Result<(), Error> {
     match status {
-        0 => Ok([first, second]),
+        0 => Ok(()),
         1 => Err(Error::NoCapability),
         2 => Err(Error::NotPermitted),
         3 => Err(Error::BadAddress),

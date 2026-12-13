@@ -187,6 +187,8 @@ def check(text, cores, arm=False):
             "spinner: SIMD registers intact across preemption",
             "fuzzer: SIMD registers intact across system calls",
         ]
+    if "fuzzer: result words WRONG" in text:
+        problems.append("a system call returned a word it does not give")
     if "SIMD registers CORRUPTED" in text:
         problems.append("a program's SIMD registers changed")
     for line in expected:

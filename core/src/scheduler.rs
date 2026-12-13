@@ -31,6 +31,9 @@ use crate::object::{ChargeError, Object, Objects};
 use crate::space::{AddressSpace, MapError, USER_BASE, USER_END};
 
 pub const MAX_PROCESSES: usize = 8;
+/// How many words a system call takes and returns: every call has room for
+/// eight of each, and takes the ones it needs.
+pub const WORDS: usize = 8;
 const MAX_MAPPINGS: usize = 16;
 /// Where every process finds a capability to its own budget, which pays for
 /// its address space and anything it allocates.
@@ -53,8 +56,9 @@ pub trait Host: Arch {
     /// The registers of a program about to start at `entry`, with `stack` as
     /// its stack pointer and `argument` in its first argument register.
     fn new_context(entry: usize, stack: usize, argument: usize) -> Self::Context;
-    /// Sets the three values the program's system call returns.
-    fn set_result(context: &mut Self::Context, values: [u64; 3]);
+    /// Sets the eight values the program's system call returns, the status
+    /// first.
+    fn set_result(context: &mut Self::Context, values: [u64; WORDS]);
     /// Puts a runnable process on `core`'s queue.
     fn enqueue(core: usize, run: Run<Self::Context>);
     /// Prints what a program asked to have written.
@@ -78,7 +82,7 @@ pub trait Host: Arch {
 /// handled without the scheduler's lock.
 pub enum Event<F> {
     Fault(F),
-    Syscall { number: u64, args: [u64; 4] },
+    Syscall { number: u64, args: [u64; WORDS] },
 }
 
 /// A runnable process.
@@ -105,8 +109,10 @@ impl<H: Host> fmt::Display for ExitDetail<H> {
     }
 }
 
-/// System calls: a number, up to four arguments, and three results, the first
-/// of which is a status. They must match the `user` crate.
+/// System calls: a number, up to eight arguments, and up to eight results, the
+/// first of which is a status. A call ignores the arguments it does not take,
+/// and the results it does not give are zero. They must match the `user`
+/// crate.
 pub mod call {
     /// (address, length)
     pub const WRITE: u64 = 0;
@@ -416,13 +422,13 @@ impl<H: Host> Scheduler<H> {
         self.processes[i].as_mut().expect("no such process")
     }
 
-    fn reply(&mut self, i: usize, values: [u64; 3]) {
+    fn reply(&mut self, i: usize, [status, first, second]: [u64; 3]) {
         let context = self
             .process(i)
             .context
             .as_mut()
             .expect("process is running");
-        H::set_result(context, values);
+        H::set_result(context, [status, first, second, 0, 0, 0, 0, 0]);
     }
 
     /// Makes blocked process `i` runnable, with `values` as its system call's
@@ -467,7 +473,7 @@ impl<H: Host> Scheduler<H> {
         }
     }
 
-    pub fn syscall(&mut self, i: usize, number: u64, [a, b, c, d]: [u64; 4]) {
+    pub fn syscall(&mut self, i: usize, number: u64, [a, b, c, d, ..]: [u64; WORDS]) {
         let reply = match number {
             call::WRITE => self.write(i, a, b),
             call::EXIT => {

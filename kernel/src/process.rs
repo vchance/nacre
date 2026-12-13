@@ -16,7 +16,7 @@ use core::sync::atomic::AtomicU64;
 use core::sync::atomic::Ordering::Relaxed;
 
 use nacre_core::queue::RunQueues;
-use nacre_core::scheduler::{After, Event, Host, MAX_PROCESSES, Run};
+use nacre_core::scheduler::{After, Event, Host, MAX_PROCESSES, Run, WORDS};
 use nacre_core::shootdown::Shootdown;
 use nacre_core::sync::SpinLock;
 
@@ -196,7 +196,7 @@ impl Host for Hw {
         Context::new(entry, stack, argument)
     }
 
-    fn set_result(context: &mut Context, values: [u64; 3]) {
+    fn set_result(context: &mut Context, values: [u64; WORDS]) {
         context.set_result(values);
     }
 

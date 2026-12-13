@@ -1,11 +1,17 @@
 //! Running a program in ring 3.
 //!
-//! System calls: SYSCALL with the number in rax, arguments in rdi, rsi, rdx
-//! and r10, and results in rax, rdx and rsi. SYSCALL itself overwrites rcx and
-//! r11, which the program must not expect to keep.
+//! System calls: SYSCALL with the number in rax, eight arguments in rdi, rsi,
+//! rdx, r10, r8, r9, r12 and r13, and eight results, the status first, in rax,
+//! rdi, rsi, rdx, r10, r8, r9 and r12. These are the registers of the System V
+//! call convention, then two that it keeps for the caller, since SYSCALL itself
+//! overwrites rcx and r11 (with the return address and the flags), which the
+//! program must not expect to keep. r13 is not written. Every other register
+//! comes back as it went.
 
 use core::arch::global_asm;
 use core::sync::atomic::{AtomicPtr, AtomicU64, Ordering::Relaxed};
+
+use nacre_core::scheduler::WORDS;
 
 use crate::trap::Trap;
 
@@ -14,6 +20,32 @@ use super::smp::MAX_CORES;
 use super::{fpu, timer};
 
 global_asm!(include_str!("user.s"));
+
+/// Where a system call's arguments are, as indexes into a frame's registers.
+const ARGUMENTS: [usize; WORDS] = [
+    Frame::RDI,
+    Frame::RSI,
+    Frame::RDX,
+    Frame::R10,
+    Frame::R8,
+    Frame::R9,
+    Frame::R12,
+    Frame::R13,
+];
+
+/// Where its results go: the status, then the same registers as the arguments
+/// but for the last, so that the status can use rax, the register that holds
+/// the call's number.
+const RESULTS: [usize; WORDS] = [
+    Frame::RAX,
+    Frame::RDI,
+    Frame::RSI,
+    Frame::RDX,
+    Frame::R10,
+    Frame::R8,
+    Frame::R9,
+    Frame::R12,
+];
 
 /// A program's saved registers.
 pub struct Context {
@@ -39,10 +71,10 @@ impl Context {
         }
     }
 
-    pub fn set_result(&mut self, values: [u64; 3]) {
-        self.frame.registers[Frame::RAX] = values[0];
-        self.frame.registers[Frame::RDX] = values[1];
-        self.frame.registers[Frame::RSI] = values[2];
+    pub fn set_result(&mut self, values: [u64; WORDS]) {
+        for (register, value) in RESULTS.into_iter().zip(values) {
+            self.frame.registers[register] = value;
+        }
     }
 }
 
@@ -72,12 +104,7 @@ pub fn run(context: &mut Context) -> Trap {
     match frame.vector {
         SYSTEM_CALL => Trap::Syscall {
             number: registers[Frame::RAX],
-            args: [
-                registers[Frame::RDI],
-                registers[Frame::RSI],
-                registers[Frame::RDX],
-                registers[Frame::R10],
-            ],
+            args: ARGUMENTS.map(|register| registers[register]),
         },
         timer::VECTOR | timer::KICK => Trap::Interrupt,
         _ => Trap::Fault(decode(frame)),

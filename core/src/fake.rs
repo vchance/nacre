@@ -14,7 +14,7 @@ use std::vec::Vec;
 use crate::arch::Arch;
 use crate::frames::FrameAllocator;
 use crate::mm::{Kind, PAGE};
-use crate::scheduler::{Host, Run};
+use crate::scheduler::{Host, Run, WORDS};
 use crate::sync::atomic::AtomicU64;
 
 const VALID: u64 = 1;
@@ -68,7 +68,7 @@ pub struct FakeContext {
     pub entry: usize,
     pub stack: usize,
     pub argument: usize,
-    pub result: Option<[u64; 3]>,
+    pub result: Option<[u64; WORDS]>,
 }
 
 /// The simulated machine, as a type for the portable code to be generic over.
@@ -257,7 +257,7 @@ impl Host for Fake {
         }
     }
 
-    fn set_result(context: &mut FakeContext, values: [u64; 3]) {
+    fn set_result(context: &mut FakeContext, values: [u64; WORDS]) {
         context.result = Some(values);
     }
 
