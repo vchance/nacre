@@ -1,0 +1,678 @@
+# IPC redesign
+
+Status: proposal (review item #4). Nothing here is built. It replaces the
+message part of ARCHITECTURE.md section 9 and refines sections 6, 8, 10 and 11
+where they touch communication. Statements about other systems and performance
+figures from memory are marked **(unverified)**.
+
+In this document "thread" means a schedulable context with its own registers.
+The prototype has one thread per process, so until thread objects exist a
+thread is a process.
+
+## 1. What exists today
+
+`kernel/src/process.rs` offers four communication calls:
+
+| Call | Behaviour |
+|---|---|
+| `SEND(endpoint, word, slot, keep)` | Blocks until a receiver arrives; delivers one word and optionally one capability, derived from the sender's with rights `keep`, so the sender can revoke it. |
+| `RECEIVE(endpoint)` | Blocks until a sender arrives; gets the word and the new slot. |
+| `SIGNAL(notification)` | Wakes one waiter with bit 1, or ORs 1 into the pending bits. |
+| `WAIT(notification)` | Takes all pending bits, or blocks. |
+
+Bulk data uses `user::channel`: one shared page, an 8-slot ring of 60-byte
+messages, and two notifications (`ready`, `space`). The producer signals after
+every message and the consumer after every slot it frees.
+
+Problems this design fixes:
+
+1. **No request/reply.** A client that wants an answer needs two endpoints and
+   two blocking calls, and the server has no safe way to answer only the caller.
+2. **No identity.** A server cannot tell callers apart; every holder of an
+   endpoint looks the same (no badges).
+3. **One word per message.** Anything larger needs shared memory, even a
+   three-word request.
+4. **O(processes) matching.** `send`, `receive`, `signal` scan every process
+   under one global scheduler lock. That lock serialises all system calls on all
+   cores.
+5. **No deadlines, no cancellation.** A thread blocked on a dead or hostile peer
+   waits forever unless the object is destroyed.
+6. **A doorbell per message.** The ring signals on every message whether or not
+   the peer sleeps, so the system-call rate equals the message rate.
+7. **No account of CPU spent on behalf of others.** A server's time is its own,
+   so one client can consume a shared service's CPU for everyone.
+8. **Revocation kills.** A peer whose shared memory is revoked faults and is
+   killed. That is right for the test, wrong for a server whose client died.
+
+## 2. Requirements
+
+### 2.1 Performance
+
+Measured on the section 15 reference host (AArch64 guest under KVM,
+Neoverse V1 class), with HVF on Apple silicon as the development proxy.
+
+| Measure | Target | Source |
+|---|---|---|
+| Null system call round trip | ≤ 150 ns | Section 15 |
+| Same-core `CALL` + `REPLY_RECEIVE` round trip, 4 words, no capabilities | ≤ 500 ns | Section 15 |
+| Same-core one-way fast path (`CALL` to a waiting receiver) | ≤ 250 ns | Half of the above |
+| Cross-core ring, 64-byte messages, both sides polling | ≥ 10 million per second per core pair | Section 15 |
+| Cross-core ring, receiver asleep: doorbell to first instruction of the receiver | ≤ 5 µs under KVM | New; bounded by IPI cost, roughly 2–5 µs in a VM without posted interrupts **(unverified)** |
+| Doorbells per message at saturation | → 0 (one per batch at most) | New |
+| Bulk transfer, 64 KiB buffers through a ring | Zero copies between the two peers; at most one copy where the receiver needs the bytes not to change | New |
+| Kernel memory allocated per message | 0 bytes | New, hard rule |
+
+The cross-core polling target implies 100 ns per message, which is about one
+cache-line transfer between cores **(unverified: 50–100 ns on current server
+parts)**. It is only reachable with batching: several messages per index
+update, indices and descriptors on separate cache lines.
+
+Cross-core synchronous calls are not a performance target. They pay two
+inter-processor interrupts when the peer sleeps. Cross-core traffic goes
+through rings.
+
+### 2.2 Function
+
+1. **Synchronous RPC**, same core and cross-core, carrying a few words and a
+   few capabilities, with a reply that only the caller can receive.
+2. **Asynchronous streams and bulk data** in shared memory, with zero copies
+   for payloads.
+3. **Capability transfer**, by derivation (revocable by the giver) or by move.
+4. **Revocation of a channel** by either the side that created it or the
+   authority above both, with the other side told and not killed.
+5. **Back-pressure** on every path: a fast producer is slowed, never allowed
+   to grow anything in the kernel.
+6. **Deadlines** on every blocking call; **cancellation** of a blocked call.
+7. **Multiplexing**: one blocking point for many sources (calls, doorbells,
+   interrupts, timeouts).
+
+### 2.3 Constraints
+
+1. **Budgets pay for everything.** No kernel memory that a budget did not pay
+   for; no allocation in any IPC operation.
+2. **Per-core scheduling, tickless timer.** Blocking and waking use the
+   per-core run queues and idle mask in `core/src/queue.rs`; no global run
+   queue, no periodic tick, threads move between cores only on request.
+3. **Multicore-safe without a global lock** on the IPC path.
+4. **The kernel does not read payloads.** Messages beyond the registers live in
+   memory the peers share; the kernel never parses or copies them (section 7).
+5. **Testable on the host.** The IPC state machine lives in `nacre-core`,
+   generic over threads and objects, with unit tests, property tests against a
+   sequential model, and loom models of every race.
+6. **Architecture-neutral.** The same calls and layouts on AArch64, x86-64 and
+   later RISC-V; only the register mapping differs.
+7. **Fits drivers and accelerators.** Interrupts, device completions and GPU
+   fences arrive as notification bits; device buffers are memory objects;
+   descriptor rings follow the same ownership rules as peer rings.
+
+## 3. Survey
+
+| System | What it does | Take | Leave |
+|---|---|---|---|
+| **seL4** | Synchronous IPC with message registers; `Call` and `ReplyRecv` so a server answers and waits in one trap; a fastpath of a few hundred cycles one way **(unverified)**; notifications as badged bit words; MCS scheduling contexts lent to the server through a call and returned on reply, with explicit reply objects. | Call/ReplyRecv, the fastpath conditions, badges, reply objects, bound notifications, scheduling-context donation. | Long messages copied through an IPC buffer by the kernel, and timeout-fault handlers (replaced by a fallback scheduling context, section 4.6). |
+| **Zircon** | Channels are kernel queues of byte messages plus handles; ports collect signals from many objects; VMOs are shareable memory; `PEER_CLOSED` reports the other end's death. | Observable peer death, handles moved rather than copied for one-shot objects, VMO-style memory objects (already present). | Kernel-buffered messages: kernel memory per message, two copies, and queue limits that are policy in the kernel. Ports' packet allocation. |
+| **Barrelfish URPC** | Cross-core channels of cache-line-sized messages in shared memory, polled, with a sequence or valid word per line; the kernel is not involved while both sides run. | Cache-line messages, poll then sleep, kernel only for wake-ups. | The multikernel's replicated state. |
+| **io_uring** | A submission ring and a completion ring in shared memory; batching; user tags; registered buffers; an explicit cancel operation; optional kernel polling thread. | SQ/CQ split, tags, batching, registered buffer pools, cancel as a message. | The kernel as the ring's consumer (the kernel parsing hostile memory) and kernel polling threads. |
+| **virtio virtqueues** | Descriptor rings with "event index" suppression: each side says when it next wants an interrupt. | Doorbell suppression, buffer ownership passing with the descriptor. | Device-specific layout as the general format. |
+| **Mach** | Ports with kernel-queued, kernel-copied, typed messages; out-of-line memory by copy-on-write; port-right lookups on every send. Slow because the path was long and general, touched much memory, and parsed messages; Liedtke measured roughly 100 µs against 5 µs for L3 on the same 486 **(unverified)**. | The lesson: the IPC path must be short, untyped and allocation-free. | Everything else. |
+| **L4 family** (L3, L4, Fiasco, Pistachio, NOVA, OKL4) | Short register messages, direct switch from sender to receiver without the scheduler, minimal path; memory granted and mapped through IPC (flexpages); early versions named threads globally. | Register messages, direct switch, keeping blocked threads off run queues. | Memory mapping through IPC (recursive address spaces are hard to account and revoke) and global thread ids (ambient authority; later L4s moved to capabilities). |
+| **QNX Neutrino** | `MsgSend`/`MsgReceive`/`MsgReply` with kernel copying of multi-part messages and priority inheritance from client to server. | The client's priority (here: its time) follows its request. | Kernel copying of payloads. |
+| **Redox schemes** | Resources named by URL scheme, served by user-space daemons; file-like calls are packetised and passed to the daemon by the kernel. | Nothing for the kernel; file-like protocols are fine as a library over rings. | The global namespace (ambient authority), kernel packet copying, POSIX shape. |
+
+## 4. Design
+
+### 4.1 Overview
+
+Two mechanisms, chosen by the shape of the traffic:
+
+1. **Synchronous RPC through endpoints.** Short requests that need an answer:
+   open a session, hand over capabilities, control operations. A call carries
+   a label, four words and up to four capabilities in registers. The kernel
+   switches straight from caller to server on the same core. Through a
+   *donating* endpoint, the caller's CPU time goes with the request.
+2. **Asynchronous rings in shared memory with notification doorbells.**
+   Streams and bulk data: network frames, block requests, GPU command buffers,
+   log lines. The kernel is involved only to wake a sleeping peer, and the peer
+   says when it needs waking.
+
+Rings are set up, and capabilities exchanged, through RPC. Data never goes
+through the kernel.
+
+Rejected as the main mechanism: kernel-buffered asynchronous channels (Zircon,
+Mach). They need kernel memory per message, copy twice, and put queue policy
+in the kernel; rings in budgeted memory do the same job with none of that.
+
+### 4.2 Kernel objects
+
+| Object | State | Size, paid by |
+|---|---|---|
+| **Endpoint** | Spin lock; FIFO of blocked senders and callers; FIFO of blocked receivers; flag `donating`. Queues are intrusive lists through thread objects. | One object slot in a chunk (`object.rs`), creator's budget. |
+| **Reply** | Spin lock; state `Idle`, `Armed(receiver)` or `Bound(caller)`; the donated scheduling context, if any. | One object slot, creator's budget (the server). |
+| **Notification** | Pending bits (atomic 64-bit word); FIFO of waiters; for a bound notification, the thread it is bound to. | One object slot, creator's budget. |
+| **Memory** | As today. A mapping record gains an optional unmap notice (notification, badge). | As today; the mapping record is charged to the mapper. |
+| **Thread** (future) | Saved registers, IPC state, wait epoch, timer entry, home core, home and current scheduling context, bound notification. | The domain's budget. Everything a blocked thread needs is inside it. |
+| **Scheduling context** (future, section 8) | Budget, period, remaining, core. | The domain's budget. |
+| **Interrupt** | Bound notification and badge; masked or not. | Kernel-owned; handed out at boot. |
+
+Capabilities gain a **badge**: a 64-bit word fixed when a capability is first
+derived with one, and never changed after.
+
+- On an endpoint capability, the badge is delivered to the receiver with every
+  message sent through it. It is how a server tells clients apart.
+- On a notification capability, `SIGNAL` ORs the badge into the pending bits;
+  an unbadged capability ORs bit 0, as today. A badge is how a waiter tells
+  sources apart.
+
+Rights, extending `core/src/cap.rs`:
+
+| Object | Rights |
+|---|---|
+| Endpoint | `SEND` (send and call), `RECEIVE`, `GRANT` (messages sent through this capability may carry capabilities) |
+| Reply | Implicit; only `REPLY`, `REPLY_RECEIVE` and `MOVE` apply. Replies cannot be derived, so cannot be revoked separately from the object. |
+| Notification | `SIGNAL`, `WAIT` |
+| Memory | `READ`, `WRITE` |
+| Budget | `SPEND` |
+
+`GRANT` is the confinement control: a sandbox given an endpoint without `GRANT`
+cannot pass capabilities out through it, whatever it writes in the words.
+
+### 4.3 Messages and the register ABI
+
+A system call takes eight argument words and returns eight result words, the
+first of which is the status. The number goes in its own register, as today.
+
+| Word | AArch64 | x86-64 | RISC-V (later) |
+|---|---|---|---|
+| number | x8 | rax | a7 |
+| w0 … w7 in | x0 … x7 | rdi, rsi, rdx, r10, r8, r9, r12, r13 | a0 … a6, t0 |
+| status, r1 … r7 out | x0 … x7 | rax, rdi, rsi, rdx, r10, r8, r9, r12 | a0 … a7 |
+
+On x86-64, `rcx` and `r11` stay clobbered by `SYSCALL`. The kernel saves every
+register on entry already, so using `r12` and `r13` costs nothing extra.
+
+A **message** is:
+
+- `info`: bits 0–31 label (meaning chosen by the protocol), bits 32–47 flags.
+  Flags: `MOVE` (move the listed capabilities instead of deriving them);
+  on receipt, `CALLED` (a reply is expected) and `REPLY_LOST` (the previous
+  reply in a `REPLY_RECEIVE` found no caller).
+- `slots`: four 16-bit capability slots, `0xFFFF` for none. On send, the
+  capabilities to give; on receipt, the slots they landed in.
+- `m0 … m3`: four data words, 32 bytes.
+
+Longer messages do not exist. A protocol that needs more puts it in a page the
+two sides share (each session has one, section 4.9) and sends offsets. The
+kernel never copies payloads from memory.
+
+Rejected: seL4's IPC buffer of up to about 120 words copied by the kernel
+**(unverified size)**. It makes the kernel touch user memory on the IPC path,
+against section 7, to save a copy that a shared page saves anyway.
+
+**Deadlines** are absolute times in nanoseconds on the kernel's monotonic
+clock. `0` means "do not block", `u64::MAX` means "no deadline". Absolute
+rather than relative so a retry loop does not stretch its total wait.
+
+### 4.4 System calls
+
+New and changed calls. Unchanged: `WRITE`, `EXIT`, `REVOKE`, `ALLOCATE`,
+`SPLIT`, `DELETE`. Status codes gain `TIMED_OUT`, `CANCELLED` and `REFUSED`.
+
+| Call | Arguments | Results | Rights | Blocks |
+|---|---|---|---|---|
+| `CALL` | w0 endpoint, w1 info, w2 slots, w3 deadline, w4–w7 m0–m3 | status, info (reply's label), slots received, –, m0–m3 | `SEND`; `GRANT` if slots given | Until replied, deadline, cancel or peer death |
+| `SEND` | as `CALL` | status | `SEND`; `GRANT` if slots given | Until received or deadline; deadline 0 delivers only to a waiting receiver |
+| `RECEIVE` | w0 endpoint \| reply ≪ 16 \| accept ≪ 32, w3 deadline | status, info, slots received, badge, m0–m3 | `RECEIVE` | Until a message, deadline, cancel or a bound notification |
+| `REPLY` | w0 reply, w1 info, w2 slots, w4–w7 m0–m3 | status (`GONE` if the caller went) | holding the reply | No |
+| `REPLY_RECEIVE` | w0 endpoint \| reply ≪ 16 \| accept ≪ 32, w1 info, w2 slots, w3 deadline, w4–w7 m0–m3 | as `RECEIVE`; `REPLY_LOST` flag if the reply found no caller | `RECEIVE` | As `RECEIVE` |
+| `SIGNAL` | w0 notification | status | `SIGNAL` | No |
+| `WAIT` | w0 notification, w1 mask (0: all), w3 deadline | status, bits taken | `WAIT` | Until a bit in mask, deadline or cancel |
+| `BIND` | w0 notification or `NONE` | status | `WAIT` | No. Binds it to the calling thread: a blocked `RECEIVE` also returns when it is signalled, with status `OK` and flag `NOTIFIED` and the bits in m0. |
+| `DERIVE` | w0 slot, w1 rights to keep, w2 badge (0: keep the source's) | status, new slot | any; setting a badge needs an unbadged source | No |
+| `CREATE` | w0 budget, w1 kind (0 endpoint, 1 notification, 2 reply), w2 flags (`DONATING` for endpoints) | status, slot | `SPEND` | No |
+| `MAP` | w0 memory, w1 address, w2 notification or `NONE`, w3 badge | status | `READ`; `WRITE` for a writable mapping; `SIGNAL` on the notification | No. If the mapping is later removed by anything but the mapper's own `DELETE`, the kernel signals the badge on the notification. |
+| `RECOVER` | w0 start, w1 end, w2 resume address | status | none (own domain) | No. A fault at a PC in [start, end) on a shared mapping resumes at `resume` with the fault address in w0 instead of killing the thread. One range per domain. |
+| `CLOCK` | | status, nanoseconds now | none | No. A read-only time page can replace it later. |
+| `CANCEL` (with thread objects) | w0 thread | status | thread capability | No. Its blocked call returns `CANCELLED`. |
+
+`accept` (0–4) is how many capabilities the receiver will take. A message
+carrying more is refused at the sender with `REFUSED`, and the receiver keeps
+waiting. A receiver therefore never has its capability table filled by a
+client. A full table is also `REFUSED` at the sender.
+
+A capability given without `MOVE` is derived from the sender's, with the same
+rights and badge, as a child in the derivation tree: the sender can revoke it.
+To give fewer rights, the sender `DERIVE`s first. With `MOVE`, the sender's
+capability leaves its table, keeping its place in the tree. Replies can only
+be moved.
+
+`RECEIVE` always takes a reply object. A server that serves `n` calls at once
+creates `n` reply objects; that is its concurrency limit and its cost. When
+the message came from `SEND`, the reply stays armed and the `CALLED` flag is
+clear.
+
+### 4.5 Call, reply and reply objects
+
+1. The server creates a reply object and calls `RECEIVE(endpoint, reply)`.
+   The reply becomes `Armed(server thread)` and the thread joins the
+   endpoint's receiver queue.
+2. A client calls `CALL(endpoint, …)`. The kernel takes the first receiver,
+   writes the message, badge and received slots into its saved registers,
+   binds the reply to the caller (`Bound(caller)`), and blocks the caller on
+   the reply. If there is no receiver, the caller joins the sender queue with
+   its message held in its own saved registers: no kernel memory.
+3. The server answers with `REPLY_RECEIVE(endpoint, reply, …)`. The kernel
+   delivers the answer to the bound caller, wakes it, re-arms the reply, and
+   the server waits again, all in one trap.
+
+Only the holder of the reply can answer, and it can answer only the one
+caller bound to it. The reply can be moved to another thread or domain, for
+example a front-end server passing the request to a worker; the answer then
+comes from the worker, still to the right caller.
+
+### 4.6 Scheduling-context donation
+
+This depends on scheduling contexts (section 8), which are not built. The
+semantics are fixed here so the endpoint design does not change later.
+
+- An endpoint created `DONATING` lends the caller's scheduling context to the
+  receiving thread for the duration of the call. The server's work is charged
+  to the client's CPU budget, so one client cannot exhaust a shared service's
+  time for everyone, and the server runs at the client's rate, not its own.
+- A thread receiving on a donating endpoint is **passive** while idle: it
+  consumes nothing. It must still have a small **home** scheduling context,
+  used only when a donated one is withdrawn (below). `RECEIVE` on a donating
+  endpoint by a thread with no home context fails with `INVALID`.
+- Nested calls pass the context on; each reply on the way back returns it one
+  step. Replies form the chain, as in seL4 MCS.
+- **Scheduling contexts belong to cores.** A passive thread that receives a
+  donated context runs on that context's core, so the server thread moves to
+  the caller's core. That is the server's request, made by choosing a donating
+  endpoint, and is consistent with section 8. A service that wants to scale
+  across cores keeps a pool of passive threads on one endpoint.
+- **Withdrawal.** If the caller's deadline passes, the caller is cancelled, or
+  the caller's budget is destroyed while the server holds its context, the
+  kernel takes the context back (or it ceases to exist), unbinds the reply,
+  and moves the server thread to its home context. The server finishes or
+  abandons the request on its own time; its `REPLY` returns `GONE`.
+  Rejected: seL4's timeout-fault handler. It needs a fault endpoint, a
+  handler, and a protocol to resume or reset the server; the home context does
+  the same job with one rule.
+- When the donated context's budget runs out mid-call, the server is simply
+  descheduled until the context is replenished, as the client would have been.
+  The client paid for slowness it caused.
+
+Non-donating endpoints keep today's model: the server runs on its own time.
+They are for services that serve only trusted callers, or that do their own
+fair queueing.
+
+### 4.7 Notifications, doorbells and multiplexing
+
+- `SIGNAL` atomically ORs the capability's badge into the pending word. If a
+  thread waits and a bit in its mask is now pending, the kernel takes the
+  masked bits for it and wakes it. The signaller keeps running: there is no
+  handoff, since doorbells are asynchronous.
+- `WAIT` takes the pending bits in its mask, or blocks. Bits outside the mask
+  stay pending and do not wake it, so a server can stop listening to a noisy
+  source without losing its bit.
+- A notification multiplexes up to 64 sources. That is the "wait on a set" of
+  section 9: one notification, many badged signal capabilities. More sources
+  than 64 share bits and the waiter checks their rings.
+- `BIND` lets a server block in one place for both calls and doorbells.
+- Interrupts signal a bound notification with a badge; the driver acknowledges
+  through the interrupt capability. Device completions (virtio used rings) and
+  GPU fences arrive the same way.
+
+### 4.8 Rings
+
+Rings are a library protocol on memory objects and notifications, not a kernel
+object. The layout is fixed and versioned so that services written separately
+interoperate:
+
+- **Header page.** Producer index, consumer index and each side's wake flag,
+  each on its own 64-byte line. A version and the ring sizes, written once by
+  the creator and validated by the other side.
+- **Submission ring and completion ring**, each a power-of-two array of
+  64-byte descriptors: opcode, flags, 64-bit tag (user's, echoed in the
+  completion), buffer reference (pool, offset, length), four inline words. A
+  request is one descriptor; small payloads go inline.
+- **Buffer pools.** Separate memory objects both sides map. Descriptors name
+  (pool, offset, length), checked against the pool's size after copying the
+  descriptor out. Ownership of a buffer passes with its descriptor and returns
+  with its completion, as in virtio.
+
+**Doorbell suppression** (virtio event index, simplified):
+
+1. A consumer that finds the ring empty polls for a bounded time (section 8:
+   the bound is part of its budget), then sets its wake flag, issues a full
+   barrier, checks the producer index again, and only then calls `WAIT`.
+2. A producer publishes its index with release order, issues a full barrier,
+   and calls `SIGNAL` only if the consumer's wake flag is set, clearing it.
+
+Under load both sides stay awake and no system calls happen. The protocol is
+a store-then-load on each side, so it needs the full barrier; it is the first
+loom model for the ring library.
+
+**Back-pressure** is the ring's size. A producer with a full ring sets its
+own wake flag on the completion side and waits for space, by the same
+protocol in the other direction. Servers bound work per client by the ring
+size they agree to at connection time.
+
+**Hostile memory** (section 9): descriptors are copied out with volatile
+reads, then validated. Payload buffers are not copied by default: a consumer
+that only forwards bytes (the network multiplexer) or that treats them as
+opaque (a block service writing them to disk) reads them once. A consumer
+that parses and then acts on the parse must copy first. The library offers
+both, and the copy-free path is marked as such in its API.
+
+Not in the first version: making a buffer immutable by unmapping it from the
+producer while the consumer reads it. A TLB shootdown per buffer costs more
+than copying anything below tens of kilobytes **(unverified threshold)**.
+
+### 4.9 Sessions: how two domains connect
+
+A service publishes a donating or plain endpoint. A client's session:
+
+1. The client `CALL`s the service's endpoint (badged per client by whoever
+   gave the client the endpoint) with an "open" label. With it, it moves a
+   budget split from its own (`SPLIT`), sized for the session.
+2. The service allocates the session's memory (header, rings, pool, a page
+   for long RPC arguments) **from that budget**, maps it with an unmap notice
+   (its own notification, the session's badge), derives the client a
+   capability to it, and creates or reuses a doorbell bit. It replies with the
+   memory capability and a signal capability for its doorbell, badged for the
+   session; the client gives its own doorbell signal capability in the same
+   exchange.
+3. From then on, data moves through the rings; RPC is for control.
+
+So **the client pays** for the session: memory and the service's page tables
+for it. The service's own budget only bounds how many sessions it keeps.
+
+### 4.10 Capability transfer
+
+Capabilities move only through `CALL`, `SEND`, `REPLY` and `REPLY_RECEIVE`,
+up to four per message. They do not move through rings: shared memory cannot
+carry authority. A ring protocol that occasionally needs to send a capability
+(a server returning a file to a client) does it with a call on the session's
+endpoint, and refers to it from ring descriptors by the slot it landed in.
+
+Rejected: a kernel queue of capabilities per channel referenced by sequence
+number from ring messages (ARCHITECTURE.md section 9's sketch). It is kernel
+memory per in-flight capability, needs a size limit that is policy, and must
+be kept consistent with the ring's order; calls are rare enough that this is
+not worth it.
+
+### 4.11 The per-core fast path
+
+`CALL` takes the fast path when all of these hold, and otherwise the general
+path, which gives the same result:
+
+1. w0 names an endpoint with `SEND` (index masked against the table size
+   before the load, for Spectre v1).
+2. No capabilities given, no deadline (`u64::MAX`).
+3. The endpoint's lock is free (try-lock; contention goes to the slow path).
+4. A receiver waits whose thread is on this core, or is passive and the
+   endpoint donates.
+5. No trust-group boundary that requires a predictor flush (section 4), or the
+   flush is folded into the switch.
+
+It then: dequeues the receiver; binds the reply; writes badge, info and
+m0–m3 into the receiver's saved registers; for a donating endpoint moves the
+scheduling context (the armed timer stays as it is, since the context is the
+same); marks the caller blocked on the reply; switches the address space (ASID
+or PCID tagged, no flush); and returns to user mode in the receiver. No run
+queue is touched and no timer is reprogrammed.
+
+`REPLY_RECEIVE` is the mirror: the bound caller blocked on this core, no
+capabilities, no other receiver work; deliver, re-arm, queue the server as a
+receiver, switch to the caller.
+
+FP and SIMD state: the prototype saves it whenever a thread stops running.
+On the fast path that is the largest cost after the switch itself. The first
+version keeps eager save and restore (lazy switching has leaked across trust
+boundaries through speculation on some x86 parts **(unverified for Arm)**),
+skipping the save when the hardware reports the state unmodified (x86
+`XSAVEOPT`) or the thread is marked as not using FP. Measure before doing
+more.
+
+The fast path is written in safe Rust over the same `nacre-core` state machine
+as the slow path, so both are tested by the same model.
+
+### 4.12 Blocking, waking, idle and timers
+
+- **Blocked threads are on no run queue.** They hang off the object they
+  wait on (endpoint, reply, notification). Every blocked thread carries a
+  **wait epoch**, incremented on each block. Every way of waking it (message,
+  reply, signal, timeout, cancel, object death) does so under the lock of the
+  object it waits on, checking the epoch; the loser of a race sees the thread
+  already woken and does nothing.
+- **Same-core wake from a call or reply** switches directly (handoff).
+- **Other wakes** push the thread onto its home core's queue. If that core is
+  idle, the existing kick in `RunQueues` wakes it. If it is busy, the woken
+  thread goes to the front of the queue and the core gets a reschedule
+  interrupt, so a woken peer does not wait out a 10 ms slice. With scheduling
+  contexts, this preemption is bounded by the woken thread's own budget; until
+  they exist, the risk is a ping-ponging pair taking more than its share of a
+  core.
+- **Deadlines.** Each core keeps a timer queue ordered by deadline, threaded
+  through the thread objects (one entry each, so no allocation). Before running
+  anything the core arms its one-shot timer for the earlier of the slice end
+  and the first deadline; an idle core with no deadline sleeps with no timer,
+  as now. A deadline set on one core and woken on another is cancelled lazily:
+  the entry stays until it fires or is reached, and the epoch check makes it a
+  no-op. The timer interrupt pops expired entries under the timer-queue lock,
+  releases it, then wakes each thread under its object's lock.
+- **Polling** before sleeping (section 8) is in user space, in the ring
+  library. The kernel has no spin-wait call.
+
+### 4.13 Locks and multicore safety
+
+The global scheduler lock goes for IPC. Order, outermost first:
+
+1. A domain's capability table lock (two tables, for transfer: lower domain id
+   first).
+2. One IPC object lock: endpoint, reply or notification. The only nesting is
+   endpoint then reply, during `CALL` and `RECEIVE`.
+3. The per-core timer queue lock (never held while taking anything above).
+4. Run-queue locks, in core order, as now.
+
+The fast path takes only an endpoint or reply lock and, for a wake, its own
+core's run-queue lock. Capability transfer and revocation stay on the slow
+path under the table locks. `SIGNAL` with no waiter is one atomic OR, no lock.
+
+### 4.14 Memory accounting
+
+| What | Paid by |
+|---|---|
+| Endpoint, notification | Creator |
+| Reply object | The server that creates it; its number bounds the server's concurrency |
+| A blocked thread's message, queue link, timer entry | Nothing extra: inside the thread object, paid by the thread's domain |
+| Capabilities received | The receiver's table; a full table refuses, never grows |
+| Session memory and the service's page tables for it | The client, through the budget moved at open |
+| Mapping records and unmap notices | The mapper |
+| Per message | Nothing, by rule |
+
+### 4.15 Revocation
+
+- **Endpoint access.** Revoking a client's endpoint capability (`REVOKE` on
+  the parent) deletes it. A thread of the client blocked in `CALL` on it
+  before delivery wakes with `GONE`; a call already delivered completes
+  normally, since the reply is bound to the thread, not the capability.
+- **Session.** The library closes a session by revoking the three capabilities
+  derived for the client (memory, doorbell signal, and any per-client
+  endpoint). Each revocation is bounded and charged to the revoker. Revoking
+  the memory removes the client's mappings with a TLB shootdown, exactly as
+  the producer and consumer test does today.
+- **The client revoking the service.** The client cannot revoke what it moved
+  (the session budget). It can only destroy its own budget, which is how it
+  dies.
+- **Destroying a budget** destroys everything it paid for, including session
+  memory the service maps. The kernel unmaps it from the service and signals
+  the service's unmap notice. A service thread that touches the memory before
+  it sees the notice faults inside its `RECOVER` range and gets an error, not
+  death. That is why ring library copies go through a small set of guarded
+  copy routines.
+  Rejected: keeping the frames alive until the service unmaps them, charged to
+  the service. It lets a dying client move cost onto the service.
+
+### 4.16 Failure semantics
+
+| Event | Caller sees | Server sees |
+|---|---|---|
+| Server dies before receiving | `CALL` returns `GONE` when the endpoint is destroyed (if the server paid for it) or after its deadline | — |
+| Server dies while handling | `GONE`; donated context returned | — |
+| Caller dies while queued | — | Nothing; it is removed from the queue |
+| Caller dies while being served | — | Donated context gone, server continues on its home context; `REPLY` returns `GONE` (or `REPLY_LOST` on `REPLY_RECEIVE`) |
+| Caller's deadline passes while served | `TIMED_OUT`; context returned | As above |
+| Caller cancelled | `CANCELLED`; context returned | As above |
+| Ring peer dies | — | Unmap notice bit; guarded copies fail; doorbell signal capability `GONE` |
+| Receiver's table full, or `accept` too small, or no `GRANT` | `REFUSED`, receiver unaffected | — |
+
+### 4.17 Drivers and accelerators
+
+- **Virtio in the kernel (section 10).** The kernel transport holds a reference
+  to every memory object with a buffer on a device queue, as a mapping does, so
+  revocation never frees a frame the device may still write. The object dies
+  when the device returns the descriptor. Completions signal the driver's
+  notification.
+- **User-space drivers behind an IOMMU (bare metal).** A device's DMA mappings
+  are mapping records like a process's, charged to the budget of whoever asked
+  for the buffer, with unmap only after the IOTLB invalidation completes. The
+  driver serves clients through sessions and rings exactly like any service.
+- **GPUs (section 11).** A client context is a session: command buffers in the
+  session's pool, submissions on its submission ring, fences as completions
+  plus a notification bit. GPU time is a budget the driver enforces; memory the
+  GPU maps is charged to the client's session budget.
+
+### 4.18 Security analysis
+
+**Confused deputy.**
+
+- A server identifies a client only by the badge, which the client cannot
+  choose or change. It never acts on a slot number or address from a message
+  as if it named the server's own resources.
+- Capabilities in a request are derived from the client's, with the client's
+  rights. A server acting on one acts with the client's authority.
+- Buffer references are (pool, offset, length) relative to the session's own
+  pool and bounds-checked after copying, so a client cannot point a service at
+  another client's memory or the service's own.
+- A reply can answer only the caller bound to it.
+
+**Denial of service.**
+
+| Attack | Defence |
+|---|---|
+| Server never replies | Caller's deadline; calls flow towards more trusted services only. A trusted service never `CALL`s an untrusted client; it uses rings, notifications and `SEND` with deadline 0. |
+| Client floods a shared service with calls | Donating endpoints charge the service's time to the client. FIFO order per endpoint; a service needing strict per-client fairness gives each client its own endpoint, which the client pays for. |
+| Client fills the server's capability table | `accept`; refused at the sender |
+| Client exhausts kernel memory | No per-message memory; every object paid by a budget; session memory paid by the client |
+| Client signals a doorbell in a loop | Costs the client a system call per signal and the service at most one wake-up per signal, an amplification of perhaps 10 times **(unverified)**. The service masks the badge's bit in `WAIT` and checks that ring on its own schedule. |
+| Client corrupts ring indices | The library treats out-of-range indices as `Corrupt` and closes the session |
+| Client dies mid-call | Section 4.16; the server continues on its home context |
+| Client time-outs in a loop to make the server do cleanup on its own time | Bounded by the server's home context; the server can close a session that does this |
+
+**Covert channels accepted.** Between two domains that can already
+communicate, nothing is lost. Between domains that should not communicate but
+share a service, these remain: the service's response time and queue length
+(visible as latency), shared caches and predictors on the same core outside
+trust-group flushes, timing of cross-core cache traffic (section 3 does not
+promise this), the order of FIFO service, and budget exhaustion of a shared
+parent. A domain with no `SEND` capability to any endpoint and no shared
+memory is confined except for timing.
+
+## 5. Migration plan
+
+Each step keeps `cargo host-test`, the loom tests and `scripts/test-matrix.py`
+passing, and changes the matrix's expected lines only where stated.
+
+1. **Move the IPC state machine into `nacre-core`.** New `core/src/ipc.rs`,
+   generic over thread handles: endpoint and notification wait queues as
+   intrusive lists, the wait epoch, `SEND`/`RECEIVE`/`SIGNAL`/`WAIT` with
+   today's semantics. `process.rs` calls it instead of scanning processes.
+   Host tests: unit tests, and a property test comparing random operation
+   sequences against a sequential reference model. No user program changes.
+2. **Eight-word system-call ABI.** `arch` saves and returns w0–w7;
+   `user::syscall` gains an eight-word form; existing calls keep their numbers
+   and ignore the extra words. Matrix unchanged; the fuzzer passes random
+   values in all eight.
+3. **Badges and `DERIVE`.** `Capability` gains `badge`; `SIGNAL` ORs it;
+   `RECEIVE` returns it. Host tests for "badge set once". The fuzzer learns
+   `DERIVE`. Programs unchanged.
+4. **Deadlines and `CLOCK`.** Per-core timer queue, `WAIT` with mask and
+   deadline, lazy cancellation. Loom model: `SIGNAL` racing a deadline on
+   another core. New program `clock` waits 10 ms on a notification nobody
+   signals; matrix line `clock: timed out after`.
+5. **Reply objects, `CALL`, `REPLY`, `REPLY_RECEIVE`, new `SEND`/`RECEIVE`.**
+   Up to four capabilities per message, `MOVE`, `GRANT`, `accept`.
+   Old `SEND`/`RECEIVE` numbers retired in the same step.
+   - `producer`: its three `send_capability` calls become one `SEND` with three
+     slots.
+   - `consumer`: creates a reply object from its budget, takes all three in one
+     `RECEIVE` with `accept` 3; matrix line unchanged ("was handed
+     capabilities in slots …").
+   - New `echo` (server) and `client` programs: 1000 calls, checked answers,
+     the average round trip printed in counter ticks. Matrix line
+     `client: 1000 calls answered`.
+   - `fuzzer`: new call numbers; keeps away from its own reply object as it
+     does from its budget.
+   - `kmain.rs`: wiring for the new programs.
+6. **Per-object locks.** Endpoint, reply and notification locks; capability
+   table lock per domain; the global lock remains for everything else for now.
+   Loom models: `CALL` racing endpoint destruction; `REPLY` racing caller
+   death; two `SIGNAL`s and a `WAIT` on three cores. Matrix unchanged; run it
+   with `--repeat 20` on 4 and 12 cores.
+7. **Fast path.** Same-core `CALL` and `REPLY_RECEIVE` as in section 4.11.
+   `client` runs with `CORES=1` in one matrix entry so the fast path is taken;
+   the matrix checks correctness only. Timing is read from HVF runs, not from
+   TCG.
+8. **Ring library v2 and doorbell suppression.** A new `no_std` crate
+   (`ring/`) that builds on the host, with loom models of the suppression
+   protocol and a cargo-fuzz target playing a hostile peer. `producer` and
+   `consumer` move to it; their matrix lines stay. The consumer prints how many
+   doorbells it took for 12 messages, which must be below 12.
+9. **Unmap notices and `RECOVER`.** `MAP` gains the notice; the ring library's
+   copies go through guarded routines. The consumer, after revocation, first
+   sees a guarded-copy error and its notice bit (new matrix line
+   `consumer: access revoked, told`), then does one raw read and is killed as
+   now (existing line kept), so both properties stay tested.
+10. **Threads, scheduling contexts, then donation.** Section 8's work; then
+    `DONATING` endpoints, passive threads, home contexts, withdrawal, and
+    `CANCEL`. `echo` becomes passive; the matrix checks that a client's
+    context, not the server's, was charged.
+11. **Documents.** ARCHITECTURE.md section 9 points here; the channel sketch
+    there is replaced.
+
+Unchanged throughout: `spinner`, `heap`, `intruder`.
+
+## 6. Open questions
+
+1. **How many data words in registers?** Recommended: four, plus label and
+   slots. Measure label usage in the first real services (block, network
+   control); move to six on AArch64 only if more than a fifth of calls need a
+   shared page for arguments.
+2. **Donation on by default for shared services?** Recommended: yes for every
+   service that untrusted sandboxes call; plain endpoints only between trusted
+   domains. Without donation, the first DoS against a shared service is free.
+3. **Cross-core synchronous calls: move the server or wake it at home?**
+   Recommended: a passive server on a donating endpoint runs on the caller's
+   core; an active server wakes on its home core. Never steal blocked IPC
+   partners. Revisit if the network multiplexer shows cache misses from
+   migration.
+4. **Recoverable faults (`RECOVER`) or keeping dead peers' frames alive?**
+   Recommended: `RECOVER`. It is about fifty lines of kernel, keeps "the client
+   pays" true, and matches how kernels already copy from user memory.
+5. **Should notifications allow several waiters?** Recommended: yes, FIFO, all
+   masked bits to the first waiter; the fast path assumes one.
+6. **Full derivation tree or revocable proxies (section 17, item 2)?**
+   Recommended: keep the tree. Session revocation is three bounded revokes in
+   the library; add a session object only if measurement shows revocation
+   cost matters.
+7. **FP and SIMD on the fast path.** Recommended: eager, with hardware
+   "unmodified" tracking where it exists; measure before trying lazy schemes.
+8. **Hardware user interrupts** (x86 user IPIs on recent Intel server parts
+   **(unverified availability under KVM)**, RISC-V AIA extensions) for
+   cross-core doorbells without the kernel. Recommended: not now; revisit on
+   bare metal once ring doorbell latency is measured.
+9. **Time page instead of `CLOCK`.** Recommended: `CLOCK` first; a read-only
+   kernel page with the counter scale once a profile shows `CLOCK` matters.
+10. **Typed messages.** Recommended: labels plus fixed Rust structs in the
+    shared page, per section 9; no schema language until two services exist.
