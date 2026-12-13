@@ -1,7 +1,7 @@
 //! Running a program at EL0.
 //!
-//! System calls: `svc #0` with the number in x8, arguments in x0 to x2, and
-//! results in x0 and x1.
+//! System calls: `svc #0` with the number in x8, arguments in x0 to x3, and
+//! results in x0 to x2.
 
 use core::arch::{asm, global_asm};
 use core::sync::atomic::{AtomicPtr, Ordering::Relaxed};
@@ -33,9 +33,8 @@ impl Context {
         }
     }
 
-    pub fn set_result(&mut self, values: [u64; 2]) {
-        self.frame.x[0] = values[0];
-        self.frame.x[1] = values[1];
+    pub fn set_result(&mut self, values: [u64; 3]) {
+        self.frame.x[..3].copy_from_slice(&values);
     }
 }
 
@@ -60,7 +59,7 @@ pub fn run(context: &mut Context) -> Trap {
     } else if (frame.esr >> 26) & 0x3f == 0x15 {
         Trap::Syscall {
             number: frame.x[8],
-            args: [frame.x[0], frame.x[1], frame.x[2]],
+            args: [frame.x[0], frame.x[1], frame.x[2], frame.x[3]],
         }
     } else {
         Trap::Fault(decode(frame))

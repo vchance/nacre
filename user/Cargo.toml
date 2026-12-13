@@ -9,12 +9,12 @@ test = false
 bench = false
 
 [[bin]]
-name = "ping"
+name = "producer"
 test = false
 bench = false
 
 [[bin]]
-name = "pong"
+name = "consumer"
 test = false
 bench = false
 

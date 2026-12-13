@@ -6,15 +6,34 @@
 use core::arch::asm;
 use core::fmt;
 
+pub mod channel;
+
+/// Where the producer and consumer map their shared ring.
+pub const RING: usize = 0x4000_1000_0000;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {
     /// The slot holds no capability of the right kind.
     NoCapability,
     /// The capability lacks the right for this operation.
     NotPermitted,
-    /// A buffer is not readable program memory.
+    /// An address or buffer the kernel cannot use.
     BadAddress,
+    /// The object or capability went away, for example by revocation.
+    Gone,
+    /// A table is full.
+    Full,
     Unknown(u64),
+}
+
+/// Rights, for `send_capability`; they must match the kernel's `cap.rs`.
+pub mod rights {
+    pub const SEND: u64 = 1;
+    pub const RECEIVE: u64 = 2;
+    pub const SIGNAL: u64 = 4;
+    pub const WAIT: u64 = 8;
+    pub const READ: u64 = 16;
+    pub const WRITE: u64 = 32;
 }
 
 /// System call numbers; they must match the kernel's `process.rs`.
@@ -23,18 +42,26 @@ mod call {
     pub const EXIT: u64 = 1;
     pub const SEND: u64 = 2;
     pub const RECEIVE: u64 = 3;
+    pub const SIGNAL: u64 = 4;
+    pub const WAIT: u64 = 5;
+    pub const MAP: u64 = 6;
+    pub const REVOKE: u64 = 7;
 }
 
-fn syscall(number: u64, args: [u64; 3]) -> (u64, u64) {
-    let (status, value);
-    // SAFETY: the kernel changes only the two result registers.
+/// No capability.
+const NONE: u64 = u64::MAX;
+
+fn syscall(number: u64, args: [u64; 4]) -> Result<[u64; 2], Error> {
+    let (status, first, second);
+    // SAFETY: the kernel changes only the three result registers.
     #[cfg(target_arch = "aarch64")]
     unsafe {
         asm!(
             "svc #0",
             inlateout("x0") args[0] => status,
-            inlateout("x1") args[1] => value,
-            in("x2") args[2],
+            inlateout("x1") args[1] => first,
+            inlateout("x2") args[2] => second,
+            in("x3") args[3],
             in("x8") number,
             options(nostack),
         );
@@ -46,44 +73,72 @@ fn syscall(number: u64, args: [u64; 3]) -> (u64, u64) {
             "int 0x80",
             inlateout("rax") number => status,
             in("rdi") args[0],
-            in("rsi") args[1],
-            inlateout("rdx") args[2] => value,
+            inlateout("rsi") args[1] => second,
+            inlateout("rdx") args[2] => first,
+            in("r10") args[3],
             options(nostack),
         );
     }
-    (status, value)
-}
-
-fn result(status: u64, value: u64) -> Result<u64, Error> {
     match status {
-        0 => Ok(value),
+        0 => Ok([first, second]),
         1 => Err(Error::NoCapability),
         2 => Err(Error::NotPermitted),
         3 => Err(Error::BadAddress),
+        4 => Err(Error::Gone),
+        5 => Err(Error::Full),
         other => Err(Error::Unknown(other)),
     }
 }
 
 pub fn write(bytes: &[u8]) -> Result<(), Error> {
-    let (status, value) = syscall(call::WRITE, [bytes.as_ptr() as u64, bytes.len() as u64, 0]);
-    result(status, value).map(drop)
+    syscall(
+        call::WRITE,
+        [bytes.as_ptr() as u64, bytes.len() as u64, 0, 0],
+    )
+    .map(drop)
 }
 
 pub fn exit() -> ! {
-    syscall(call::EXIT, [0; 3]);
+    let _ = syscall(call::EXIT, [0; 4]);
     unreachable!("the kernel does not return from exit")
 }
 
 /// Waits until a receiver takes `message`.
-pub fn send(slot: u64, message: u64) -> Result<(), Error> {
-    let (status, value) = syscall(call::SEND, [slot, message, 0]);
-    result(status, value).map(drop)
+pub fn send(endpoint: u64, message: u64) -> Result<(), Error> {
+    syscall(call::SEND, [endpoint, message, NONE, 0]).map(drop)
 }
 
-/// Waits until a sender offers a message.
-pub fn receive(slot: u64) -> Result<u64, Error> {
-    let (status, value) = syscall(call::RECEIVE, [slot, 0, 0]);
-    result(status, value)
+/// As `send`, and the receiver also gets a capability derived from the one in
+/// `slot`, with only the `rights` listed. The sender can revoke it later.
+pub fn send_capability(endpoint: u64, message: u64, slot: u64, rights: u64) -> Result<(), Error> {
+    syscall(call::SEND, [endpoint, message, slot, rights]).map(drop)
+}
+
+/// Waits for a message. Also returns the slot of a capability that came with
+/// it, if one did.
+pub fn receive(endpoint: u64) -> Result<(u64, Option<u64>), Error> {
+    let [message, slot] = syscall(call::RECEIVE, [endpoint, 0, 0, 0])?;
+    Ok((message, (slot != NONE).then_some(slot)))
+}
+
+pub fn signal(notification: u64) -> Result<(), Error> {
+    syscall(call::SIGNAL, [notification, 0, 0, 0]).map(drop)
+}
+
+/// Waits until the notification has been signalled, and clears it.
+pub fn wait(notification: u64) -> Result<u64, Error> {
+    syscall(call::WAIT, [notification, 0, 0, 0]).map(|[bits, _]| bits)
+}
+
+/// Maps a memory object at `address`, writable if the capability allows it.
+pub fn map(memory: u64, address: usize) -> Result<(), Error> {
+    syscall(call::MAP, [memory, address as u64, 0, 0]).map(drop)
+}
+
+/// Deletes every capability derived from the one in `slot`, and returns how
+/// many there were.
+pub fn revoke(slot: u64) -> Result<u64, Error> {
+    syscall(call::REVOKE, [slot, 0, 0, 0]).map(|[count, _]| count)
 }
 
 /// One line of output, sent in a single system call so lines from different
@@ -99,6 +154,10 @@ impl Line {
             buffer: [0; 256],
             length: 0,
         }
+    }
+
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.buffer[..self.length]
     }
 
     pub fn flush(&mut self) {

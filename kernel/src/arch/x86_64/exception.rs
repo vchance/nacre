@@ -111,6 +111,7 @@ pub struct Frame {
 }
 
 impl Frame {
+    pub const R10: usize = 5;
     pub const RDI: usize = 9;
     pub const RSI: usize = 10;
     pub const RDX: usize = 11;

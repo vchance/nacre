@@ -2,7 +2,7 @@ use std::env;
 use std::path::PathBuf;
 use std::process::Command;
 
-const PROGRAMS: [&str; 4] = ["ping", "pong", "spinner", "intruder"];
+const PROGRAMS: [&str; 4] = ["producer", "consumer", "spinner", "intruder"];
 
 fn main() {
     let arch = env::var("CARGO_CFG_TARGET_ARCH").unwrap();
@@ -24,8 +24,14 @@ fn build_programs(arch: &str, dir: &std::path::Path) {
     // Programs live above 2 GiB, beyond x86's default absolute addressing, so
     // x86 uses position-independent code, linked at a fixed address.
     let (target, flags) = match arch {
-        "aarch64" => ("aarch64-unknown-none-softfloat", "-Crelocation-model=static"),
-        "x86_64" => ("x86_64-unknown-none", "-Crelocation-model=pic\x1f-Clink-arg=--no-pie"),
+        "aarch64" => (
+            "aarch64-unknown-none-softfloat",
+            "-Crelocation-model=static",
+        ),
+        "x86_64" => (
+            "x86_64-unknown-none",
+            "-Crelocation-model=pic\x1f-Clink-arg=--no-pie",
+        ),
         other => panic!("no program target for {other}"),
     };
     let out = PathBuf::from(env::var("OUT_DIR").unwrap());

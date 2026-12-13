@@ -1,83 +1,93 @@
 //! Capabilities: a program's only way to name a kernel object. A program refers
 //! to one by its slot number; the table itself lives in the kernel, so a program
 //! cannot forge an entry or name an object it was not given. Portable.
+//!
+//! Every capability has a unique id and remembers the one it was derived from,
+//! which is what revocation follows.
 #![forbid(unsafe_code)]
 
 pub const SLOTS: usize = 8;
 
+pub type Rights = u64;
+
+/// Rights bits; they must match the `user` crate.
+pub mod rights {
+    use super::Rights;
+    pub const SEND: Rights = 1;
+    pub const RECEIVE: Rights = 2;
+    pub const SIGNAL: Rights = 4;
+    pub const WAIT: Rights = 8;
+    pub const READ: Rights = 16;
+    pub const WRITE: Rights = 32;
+    pub const ALL: Rights = 63;
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct EndpointId(pub usize);
+pub struct ObjectId(pub usize);
 
 #[derive(Clone, Copy)]
-pub enum Right {
-    Send,
-    Receive,
-}
-
-#[derive(Clone, Copy)]
-pub enum Capability {
-    Empty,
-    Endpoint {
-        endpoint: EndpointId,
-        send: bool,
-        receive: bool,
-    },
-}
-
-impl Capability {
-    pub fn send(endpoint: EndpointId) -> Self {
-        Capability::Endpoint {
-            endpoint,
-            send: true,
-            receive: false,
-        }
-    }
-
-    pub fn receive(endpoint: EndpointId) -> Self {
-        Capability::Endpoint {
-            endpoint,
-            send: false,
-            receive: true,
-        }
-    }
+pub struct Capability {
+    pub object: ObjectId,
+    pub rights: Rights,
+    pub id: u64,
+    /// The capability this one was derived from, if it still exists.
+    pub parent: Option<u64>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {
     NoCapability,
-    NotPermitted,
+    Full,
 }
 
-pub struct Table([Capability; SLOTS]);
+pub struct Table([Option<Capability>; SLOTS]);
 
 impl Table {
-    /// Fills the first slots from `initial`; panics if it does not fit.
-    pub fn new(initial: &[Capability]) -> Self {
-        let mut slots = [Capability::Empty; SLOTS];
-        slots[..initial.len()].copy_from_slice(initial);
-        Table(slots)
+    pub fn new() -> Self {
+        Table([None; SLOTS])
     }
 
-    /// The endpoint in `slot`, if the capability there allows `right`.
-    pub fn endpoint(&self, slot: u64, right: Right) -> Result<EndpointId, Error> {
+    pub fn get(&self, slot: u64) -> Result<Capability, Error> {
         let slot = usize::try_from(slot).map_err(|_| Error::NoCapability)?;
-        match self.0.get(slot) {
-            Some(&Capability::Endpoint {
-                endpoint,
-                send,
-                receive,
-            }) => {
-                let allowed = match right {
-                    Right::Send => send,
-                    Right::Receive => receive,
-                };
-                if allowed {
-                    Ok(endpoint)
-                } else {
-                    Err(Error::NotPermitted)
-                }
+        self.0
+            .get(slot)
+            .copied()
+            .flatten()
+            .ok_or(Error::NoCapability)
+    }
+
+    /// Puts `capability` in the lowest free slot and returns that slot.
+    pub fn insert(&mut self, capability: Capability) -> Result<usize, Error> {
+        let slot = self.0.iter().position(Option::is_none).ok_or(Error::Full)?;
+        self.0[slot] = Some(capability);
+        Ok(slot)
+    }
+
+    pub fn remove(&mut self, slot: usize) -> Option<Capability> {
+        self.0.get_mut(slot)?.take()
+    }
+
+    pub fn is_full(&self) -> bool {
+        self.0.iter().all(Option::is_some)
+    }
+
+    pub fn holds(&self, object: ObjectId) -> bool {
+        self.iter().any(|(_, c)| c.object == object)
+    }
+
+    /// Children of `from` become children of `to`.
+    pub fn reparent(&mut self, from: u64, to: Option<u64>) {
+        for capability in self.0.iter_mut().flatten() {
+            if capability.parent == Some(from) {
+                capability.parent = to;
             }
-            _ => Err(Error::NoCapability),
         }
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = (usize, Capability)> + '_ {
+        self.0
+            .iter()
+            .enumerate()
+            .filter_map(|(slot, c)| Some((slot, (*c)?)))
     }
 }

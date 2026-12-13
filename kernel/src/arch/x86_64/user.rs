@@ -1,7 +1,7 @@
 //! Running a program in ring 3.
 //!
-//! System calls: `int 0x80` with the number in rax, arguments in rdi, rsi and
-//! rdx, and results in rax and rdx.
+//! System calls: `int 0x80` with the number in rax, arguments in rdi, rsi, rdx
+//! and r10, and results in rax, rdx and rsi.
 
 use core::arch::global_asm;
 use core::sync::atomic::{AtomicPtr, Ordering::Relaxed};
@@ -33,9 +33,10 @@ impl Context {
         Context { frame }
     }
 
-    pub fn set_result(&mut self, values: [u64; 2]) {
+    pub fn set_result(&mut self, values: [u64; 3]) {
         self.frame.registers[Frame::RAX] = values[0];
         self.frame.registers[Frame::RDX] = values[1];
+        self.frame.registers[Frame::RSI] = values[2];
     }
 }
 
@@ -63,6 +64,7 @@ pub fn run(context: &mut Context) -> Trap {
                 registers[Frame::RDI],
                 registers[Frame::RSI],
                 registers[Frame::RDX],
+                registers[Frame::R10],
             ],
         },
         timer::VECTOR => Trap::Timer,

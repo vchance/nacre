@@ -9,6 +9,7 @@ mod fault;
 mod frames;
 mod kmain;
 mod mm;
+mod object;
 mod process;
 mod space;
 mod trap;

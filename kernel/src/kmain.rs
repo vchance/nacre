@@ -4,15 +4,16 @@
 use core::fmt::Write;
 
 use crate::arch;
-use crate::cap::Capability;
+use crate::cap::{ObjectId, Rights, rights};
 use crate::frames;
 use crate::mm::PAGE;
+use crate::object::Object;
 use crate::process::Scheduler;
 
 /// Programs from the `user` crate, built by `build.rs` for this architecture.
 mod programs {
-    pub const PING: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/ping"));
-    pub const PONG: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/pong"));
+    pub const PRODUCER: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/producer"));
+    pub const CONSUMER: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/consumer"));
     pub const SPINNER: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/spinner"));
     pub const INTRUDER: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/intruder"));
 }
@@ -47,22 +48,30 @@ pub fn kmain() -> ! {
 
 fn run_programs() {
     let mut scheduler = Scheduler::new();
-    let requests = scheduler.endpoint();
-    let replies = scheduler.endpoint();
-    // Slot order must match the constants in the programs.
-    let programs: [(&'static str, &[u8], usize, &[Capability]); 4] = [
+    let channel = scheduler.create(Object::Endpoint);
+    let ring = scheduler.create(Object::memory(1).expect("out of memory"));
+    let ready = scheduler.create(Object::notification());
+    let space = scheduler.create(Object::notification());
+    // Slot order must match the constants in the programs. The consumer gets
+    // only a way to receive; the producer hands it the rest.
+    let programs: [(&'static str, &[u8], usize, &[(ObjectId, Rights)]); 4] = [
         ("spinner", programs::SPINNER, 0, &[]),
         (
-            "ping",
-            programs::PING,
+            "producer",
+            programs::PRODUCER,
             0,
-            &[Capability::send(requests), Capability::receive(replies)],
+            &[
+                (channel, rights::SEND),
+                (ring, rights::ALL),
+                (ready, rights::ALL),
+                (space, rights::ALL),
+            ],
         ),
         (
-            "pong",
-            programs::PONG,
+            "consumer",
+            programs::CONSUMER,
             0,
-            &[Capability::receive(requests), Capability::send(replies)],
+            &[(channel, rights::RECEIVE)],
         ),
         // Hand it the address of kernel code to try to read.
         (

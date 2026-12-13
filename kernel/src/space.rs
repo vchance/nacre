@@ -49,17 +49,10 @@ impl AddressSpace {
         Some(address)
     }
 
-    /// Maps a new zeroed page at `address`, lets `fill` write its first
-    /// contents, and returns where the kernel sees it. `None` if out of memory
-    /// or if `address` is already mapped.
-    pub fn map(
-        &mut self,
-        address: usize,
-        kind: Kind,
-        fill: impl FnOnce(&mut [u8]),
-    ) -> Option<usize> {
+    /// The page table and index of the entry for `address`, creating tables
+    /// on the way. `None` if out of memory or if `address` is already mapped.
+    fn leaf(&mut self, address: usize) -> Option<(usize, usize)> {
         assert!((USER_BASE..USER_END).contains(&address) && address % PAGE == 0);
-
         let mut current = self.root;
         for depth in 0..3 {
             // SAFETY: a table belonging to this space, borrowed only here.
@@ -73,17 +66,53 @@ impl AddressSpace {
                 paging::table_address(entry)
             };
         }
-        // SAFETY: as for the tables above.
-        if unsafe { table(current)[index(address, 3)] } != 0 {
-            return None;
-        }
+        let slot = index(address, 3);
+        // SAFETY: as above.
+        (unsafe { table(current)[slot] } == 0).then_some((current, slot))
+    }
 
+    /// Maps a new zeroed page at `address`, lets `fill` write its first
+    /// contents, and returns where the kernel sees it. `None` if out of memory
+    /// or if `address` is already mapped.
+    pub fn map(
+        &mut self,
+        address: usize,
+        kind: Kind,
+        fill: impl FnOnce(&mut [u8]),
+    ) -> Option<usize> {
+        let (leaf, slot) = self.leaf(address)?;
         let page = self.allocate()?;
         // SAFETY: `page` is a fresh, zeroed frame that only this space owns.
         fill(unsafe { core::slice::from_raw_parts_mut(page as *mut u8, PAGE) });
-        // SAFETY: as for the tables above.
-        unsafe { table(current)[index(address, 3)] = paging::user_leaf_entry(page, kind) };
+        // SAFETY: a table of this space.
+        unsafe { table(leaf)[slot] = paging::user_leaf_entry(page, kind) };
         Some(page)
+    }
+
+    /// Maps `frame`, which this space does not own, at `address`. `None` if out
+    /// of memory or if `address` is already mapped.
+    pub fn map_shared(&mut self, address: usize, frame: usize, kind: Kind) -> Option<()> {
+        let (leaf, slot) = self.leaf(address)?;
+        // SAFETY: a table of this space.
+        unsafe { table(leaf)[slot] = paging::user_leaf_entry(frame, kind) };
+        Some(())
+    }
+
+    /// Removes a page put there by `map_shared`. The change is seen once this
+    /// space is next switched to, which flushes the TLB; that is enough on one
+    /// core.
+    pub fn unmap(&mut self, address: usize) {
+        let mut current = self.root;
+        for depth in 0..3 {
+            // SAFETY: a table of this space.
+            let entry = unsafe { table(current)[index(address, depth)] };
+            if entry == 0 {
+                return;
+            }
+            current = paging::table_address(entry);
+        }
+        // SAFETY: as above.
+        unsafe { table(current)[index(address, 3)] = 0 };
     }
 
     /// The frame behind the program page at `address`, if the program can read it.
