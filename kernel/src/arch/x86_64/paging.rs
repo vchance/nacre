@@ -48,6 +48,11 @@ pub fn user_leaf_entry(address: usize, kind: Kind) -> u64 {
     leaf_entry(address, kind, false) | USER
 }
 
+/// The frame behind a page a program can read, if `entry` maps one.
+pub fn user_frame(entry: u64) -> Option<usize> {
+    (entry & (PRESENT | USER) == PRESENT | USER).then(|| table_address(entry))
+}
+
 pub fn active_root() -> usize {
     let root: u64;
     // SAFETY: reading a register.
@@ -103,8 +108,16 @@ fn map_image(mapper: &mut Mapper) -> (usize, usize) {
                 Kind::ReadOnly
             };
             if (start..end).contains(&guard) {
-                mapper.map(Region { start, end: guard, kind });
-                mapper.map(Region { start: guard + PAGE, end, kind });
+                mapper.map(Region {
+                    start,
+                    end: guard,
+                    kind,
+                });
+                mapper.map(Region {
+                    start: guard + PAGE,
+                    end,
+                    kind,
+                });
             } else {
                 mapper.map(Region { start, end, kind });
             }
@@ -123,12 +136,20 @@ pub fn init() {
     // The rest of the first 4 GiB holds RAM and devices; the firmware's memory
     // type registers keep the devices uncached. Page 0 stays unmapped.
     for (start, end) in [(PAGE, image_start), (image_end, FOUR_GIB)] {
-        mapper.map(Region { start, end, kind: Kind::Data });
+        mapper.map(Region {
+            start,
+            end,
+            kind: Kind::Data,
+        });
     }
     if let Some((start, size)) = screen::extent() {
         if start >= FOUR_GIB {
             let end = (start + size).next_multiple_of(PAGE);
-            mapper.map(Region { start, end, kind: Kind::Device });
+            mapper.map(Region {
+                start,
+                end,
+                kind: Kind::Device,
+            });
         }
     }
 

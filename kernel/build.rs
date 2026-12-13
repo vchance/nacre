@@ -1,9 +1,58 @@
+use std::env;
+use std::path::PathBuf;
+use std::process::Command;
+
+const PROGRAMS: [&str; 4] = ["ping", "pong", "spinner", "intruder"];
+
 fn main() {
-    let arch = std::env::var("CARGO_CFG_TARGET_ARCH").unwrap();
-    let os = std::env::var("CARGO_CFG_TARGET_OS").unwrap();
+    let arch = env::var("CARGO_CFG_TARGET_ARCH").unwrap();
+    let os = env::var("CARGO_CFG_TARGET_OS").unwrap();
+    let dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());
     if arch == "aarch64" && os == "none" {
-        let dir = std::env::var("CARGO_MANIFEST_DIR").unwrap();
-        println!("cargo:rustc-link-arg=-T{dir}/src/arch/aarch64/linker.ld");
+        println!(
+            "cargo:rustc-link-arg=-T{}/src/arch/aarch64/linker.ld",
+            dir.display()
+        );
     }
     println!("cargo:rerun-if-changed=src/arch/aarch64/linker.ld");
+    build_programs(&arch, &dir);
+}
+
+/// Builds the `user` crate for the kernel's architecture, as static executables
+/// that `kmain.rs` embeds.
+fn build_programs(arch: &str, dir: &std::path::Path) {
+    // Programs live above 2 GiB, beyond x86's default absolute addressing, so
+    // x86 uses position-independent code, linked at a fixed address.
+    let (target, flags) = match arch {
+        "aarch64" => ("aarch64-unknown-none-softfloat", "-Crelocation-model=static"),
+        "x86_64" => ("x86_64-unknown-none", "-Crelocation-model=pic\x1f-Clink-arg=--no-pie"),
+        other => panic!("no program target for {other}"),
+    };
+    let out = PathBuf::from(env::var("OUT_DIR").unwrap());
+    let target_dir = out.join("user");
+    let root = dir.parent().unwrap();
+    // A separate target directory, so the outer build's lock is not needed.
+    let status = Command::new(env::var("CARGO").unwrap())
+        .current_dir(root)
+        .args([
+            "build",
+            "--release",
+            "--package",
+            "user",
+            "--target",
+            target,
+            "--target-dir",
+        ])
+        .arg(&target_dir)
+        .env_remove("RUSTFLAGS")
+        .env_remove("CARGO_TARGET_DIR")
+        .env("CARGO_ENCODED_RUSTFLAGS", flags)
+        .status()
+        .expect("could not run cargo");
+    assert!(status.success(), "building the user programs failed");
+    for name in PROGRAMS {
+        let built = target_dir.join(target).join("release").join(name);
+        std::fs::copy(&built, out.join(name)).expect("missing user program");
+    }
+    println!("cargo:rerun-if-changed={}", root.join("user").display());
 }

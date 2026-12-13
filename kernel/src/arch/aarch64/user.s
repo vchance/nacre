@@ -59,30 +59,3 @@ leave_user:
 .balign 8
 kernel_sp:
     .quad 0
-
-// The test programs. Position independent: they are copied elsewhere to run.
-// System calls take the number in x0 and the argument in x1.
-.section .rodata
-.balign 4
-.global hello_start
-hello_start:
-    adr     x19, 3f
-1:  ldrb    w1, [x19], #1
-    cbz     w1, 2f
-    mov     x0, #0
-    svc     #0
-    b       1b
-2:  mov     x0, #1
-    svc     #0
-3:  .asciz  "hello from user mode\n"
-.global hello_end
-hello_end:
-
-.balign 4
-.global intruder_start
-intruder_start:
-    ldr     x1, [x0]
-    mov     x0, #1
-    svc     #0
-.global intruder_end
-intruder_end:

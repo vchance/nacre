@@ -7,12 +7,14 @@ mod font;
 pub mod paging;
 mod screen;
 mod serial;
+mod timer;
 mod user;
 
 use core::arch::asm;
 use core::fmt;
 
 pub const NAME: &str = "x86_64";
+pub const ELF_MACHINE: u16 = 62;
 
 /// Writes to both the first serial port and the screen: QEMU shows the former,
 /// a PC without a serial port shows the latter.
@@ -41,7 +43,8 @@ pub fn test_faults() {
 }
 
 pub use efi::free_memory;
-pub use user::{Context, hello_program, intruder_program, run, sync_code};
+pub use timer::start as start_timer;
+pub use user::{Context, run, sync_code};
 
 pub fn protect_memory() {
     paging::init();

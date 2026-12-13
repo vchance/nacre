@@ -97,7 +97,10 @@ struct Stack {
     memory: [u8; STACK_SIZE],
 }
 
-static mut STACK: Stack = Stack { guard: [0; 4096], memory: [0; STACK_SIZE] };
+static mut STACK: Stack = Stack {
+    guard: [0; 4096],
+    memory: [0; STACK_SIZE],
+};
 static mut MEMORY_MAP: [u64; 4096] = [0; 4096];
 /// Bytes used in `MEMORY_MAP`, and bytes per entry.
 static MAP_SIZE: AtomicUsize = AtomicUsize::new(0);

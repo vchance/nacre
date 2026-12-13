@@ -27,6 +27,17 @@ system_call_stub:
     push 128
     jmp save_and_handle
 
+.global timer_stub
+timer_stub:
+    push 0
+    push 0x20
+    jmp save_and_handle
+
+// Needs no acknowledgement.
+.global spurious_stub
+spurious_stub:
+    iretq
+
 save_and_handle:
     push rax
     push rbx

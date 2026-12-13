@@ -5,7 +5,7 @@ use core::fmt;
 
 use crate::fault::{self, Access, Action, Fault};
 
-use super::user;
+use super::{timer, user};
 
 global_asm!(include_str!("vectors.s"));
 
@@ -79,8 +79,8 @@ const EMPTY: Gate = Gate {
     reserved: 0,
 };
 
-/// The CPU exceptions and the system call; interrupts are never enabled.
-static mut IDT: [Gate; 129] = [EMPTY; 129];
+/// The CPU exceptions, the system call and the timer.
+static mut IDT: [Gate; 256] = [EMPTY; 256];
 
 #[repr(C, packed)]
 struct TablePointer {
@@ -91,6 +91,8 @@ struct TablePointer {
 unsafe extern "C" {
     static exception_stubs: [u64; 32];
     fn system_call_stub();
+    fn timer_stub();
+    fn spurious_stub();
 }
 
 /// Saved state, in the layout `vectors.s` and the CPU push it.
@@ -110,6 +112,8 @@ pub struct Frame {
 
 impl Frame {
     pub const RDI: usize = 9;
+    pub const RSI: usize = 10;
+    pub const RDX: usize = 11;
     pub const RAX: usize = 14;
     pub const ZERO: Frame = Frame {
         registers: [0; 15],
@@ -130,7 +134,11 @@ impl fmt::Display for Frame {
             "rcx", "rbx", "rax",
         ];
         writeln!(f, "rip {:016x}  rsp {:016x}", self.rip, self.rsp)?;
-        writeln!(f, "vector {}  error {:x}  rflags {:x}", self.vector, self.error, self.rflags)?;
+        writeln!(
+            f,
+            "vector {}  error {:x}  rflags {:x}",
+            self.vector, self.error, self.rflags
+        )?;
         for (i, (name, value)) in NAMES.iter().zip(&self.registers).enumerate() {
             let end = if i % 3 == 2 { "\n" } else { "  " };
             write!(f, "{name:<3} {value:016x}{end}")?;
@@ -203,8 +211,23 @@ pub fn init() {
             offset_high: (handler >> 32) as u32,
             reserved: 0,
         };
+        for (vector, stub) in [
+            (timer::VECTOR, timer_stub as *const ()),
+            (timer::SPURIOUS, spurious_stub as *const ()),
+        ] {
+            let handler = stub as u64;
+            idt[vector as usize] = Gate {
+                offset_low: handler as u16,
+                selector: CODE_SELECTOR,
+                stack_table: 0,
+                kind: 0x8e,
+                offset_middle: (handler >> 16) as u16,
+                offset_high: (handler >> 32) as u32,
+                reserved: 0,
+            };
+        }
         let pointer = TablePointer {
-            limit: size_of::<[Gate; 129]>() as u16 - 1,
+            limit: size_of::<[Gate; 256]>() as u16 - 1,
             base: (&raw const IDT) as u64,
         };
         asm!("lidt [{}]", in(reg) &pointer, options(readonly, nostack));
@@ -234,8 +257,15 @@ pub fn decode(frame: &Frame) -> Fault {
 
 #[unsafe(no_mangle)]
 extern "sysv64" fn arch_exception(frame: &mut Frame) {
+    let timer = frame.vector == timer::VECTOR;
+    if timer {
+        timer::interrupt();
+    }
     if frame.cs & 3 == 3 {
         user::trapped(frame);
+    }
+    if timer {
+        return;
     }
     match fault::handle(decode(frame), frame) {
         // `int3` already leaves RIP on the next instruction.

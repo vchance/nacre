@@ -1,5 +1,6 @@
 [workspace]
-members = ["kernel"]
+members = ["kernel", "user"]
+default-members = ["kernel"]
 resolver = "3"
 
 [profile.dev]

@@ -19,10 +19,15 @@ pub enum Access {
 pub enum Fault {
     /// A memory access the hardware refused: unmapped, forbidden, misaligned
     /// or not backed by anything.
-    Memory { address: usize, access: Access },
+    Memory {
+        address: usize,
+        access: Access,
+    },
     IllegalInstruction,
     Breakpoint,
-    Unknown { code: u64 },
+    Unknown {
+        code: u64,
+    },
 }
 
 /// What the architecture code should do next.

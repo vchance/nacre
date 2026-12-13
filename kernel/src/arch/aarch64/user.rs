@@ -1,4 +1,7 @@
-//! Running code at EL0, and the test programs.
+//! Running a program at EL0.
+//!
+//! System calls: `svc #0` with the number in x8, arguments in x0 to x2, and
+//! results in x0 and x1.
 
 use core::arch::{asm, global_asm};
 use core::sync::atomic::{AtomicPtr, Ordering::Relaxed};
@@ -13,6 +16,7 @@ global_asm!(include_str!("user.s"));
 pub struct Context {
     frame: Frame,
     stack: u64,
+    interrupted: bool,
 }
 
 impl Context {
@@ -20,9 +24,18 @@ impl Context {
         let mut frame = Frame::ZERO;
         frame.x[0] = argument as u64;
         frame.elr = entry as u64;
-        // EL0, with every interrupt masked: nothing handles them yet.
-        frame.spsr = 0x3c0;
-        Context { frame, stack: stack as u64 }
+        // EL0 with IRQs unmasked, so the timer can interrupt it.
+        frame.spsr = 0x340;
+        Context {
+            frame,
+            stack: stack as u64,
+            interrupted: false,
+        }
+    }
+
+    pub fn set_result(&mut self, values: [u64; 2]) {
+        self.frame.x[0] = values[0];
+        self.frame.x[1] = values[1];
     }
 }
 
@@ -42,21 +55,31 @@ pub fn run(context: &mut Context) -> Trap {
     unsafe { enter_user(&raw const (*pointer).frame, (*pointer).stack) };
 
     let frame = &context.frame;
-    if (frame.esr >> 26) & 0x3f == 0x15 {
-        Trap::Syscall { number: frame.x[0], argument: frame.x[1] }
+    if context.interrupted {
+        Trap::Timer
+    } else if (frame.esr >> 26) & 0x3f == 0x15 {
+        Trap::Syscall {
+            number: frame.x[8],
+            args: [frame.x[0], frame.x[1], frame.x[2]],
+        }
     } else {
         Trap::Fault(decode(frame))
     }
 }
 
-/// Called for a synchronous exception from EL0: saves the program's state and
-/// returns from `run`.
-pub fn trapped(frame: &Frame) -> ! {
+/// Called for an exception from EL0: saves the program's state and returns
+/// from `run`.
+pub fn trapped(frame: &Frame, interrupted: bool) -> ! {
     let context = CURRENT.load(Relaxed);
     // SAFETY: only `run` enters EL0, and it set `CURRENT` to its live context.
     unsafe {
         (*context).frame = *frame;
-        asm!("mrs {}, sp_el0", out(reg) (*context).stack, options(nomem, nostack));
+        (*context).interrupted = interrupted;
+        asm!(
+            "mrs {}, sp_el0",
+            out(reg)(*context).stack,
+            options(nomem, nostack)
+        );
         leave_user()
     }
 }
@@ -70,30 +93,4 @@ pub fn sync_code(address: usize, length: usize) {
         }
         asm!("dsb ish", "ic iallu", "dsb ish", "isb", options(nostack));
     }
-}
-
-unsafe extern "C" {
-    static hello_start: u8;
-    static hello_end: u8;
-    static intruder_start: u8;
-    static intruder_end: u8;
-}
-
-/// # Safety
-/// `start..end` must be one object in the kernel image.
-unsafe fn bytes(start: *const u8, end: *const u8) -> &'static [u8] {
-    // SAFETY: the caller's promise.
-    unsafe { core::slice::from_raw_parts(start, end as usize - start as usize) }
-}
-
-/// Prints a greeting, then exits.
-pub fn hello_program() -> &'static [u8] {
-    // SAFETY: labels around one program in `user.s`.
-    unsafe { bytes(&raw const hello_start, &raw const hello_end) }
-}
-
-/// Reads the address it is given, which should get it killed.
-pub fn intruder_program() -> &'static [u8] {
-    // SAFETY: as above.
-    unsafe { bytes(&raw const intruder_start, &raw const intruder_end) }
 }

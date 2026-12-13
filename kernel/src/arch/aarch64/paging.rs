@@ -5,7 +5,7 @@ use core::arch::asm;
 use crate::frames;
 use crate::mm::{Kind, Mapper, PAGE, Region, Table};
 
-use super::fdt;
+use super::{fdt, timer};
 
 const VALID: u64 = 1;
 /// Set for a table or a page, clear for a block.
@@ -62,6 +62,12 @@ pub fn user_leaf_entry(address: usize, kind: Kind) -> u64 {
         | INNER_SHAREABLE
         | PRIVILEGED_NO_EXECUTE
         | permissions
+}
+
+/// The frame behind a page a program can read, if `entry` maps one.
+pub fn user_frame(entry: u64) -> Option<usize> {
+    let wanted = VALID | TABLE_OR_PAGE | USER;
+    (entry & wanted == wanted).then(|| table_address(entry))
 }
 
 pub fn active_root() -> usize {
@@ -131,6 +137,7 @@ pub fn init() {
     let mut mapper = Mapper::new(unsafe { &mut *(&raw mut TABLES) });
     for (start, end, kind) in [
         (UART, UART + PAGE, Kind::Device),
+        (timer::GIC.0, timer::GIC.1, Kind::Device),
         (RAM_START, text, Kind::Data),
         (text, rodata, Kind::Code),
         (rodata, data, Kind::ReadOnly),

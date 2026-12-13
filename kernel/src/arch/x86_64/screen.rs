@@ -41,7 +41,10 @@ fn fill(x: usize, y: usize, width: usize, height: usize, colour: u32) {
     for line in y..(y + height).min(HEIGHT.load(Relaxed)) {
         for column in x..(x + width).min(WIDTH.load(Relaxed)) {
             // SAFETY: both coordinates are inside the framebuffer given to `init`.
-            unsafe { base.add(line * STRIDE.load(Relaxed) + column).write_volatile(colour) };
+            unsafe {
+                base.add(line * STRIDE.load(Relaxed) + column)
+                    .write_volatile(colour)
+            };
         }
     }
 }

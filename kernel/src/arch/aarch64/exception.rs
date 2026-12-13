@@ -5,7 +5,7 @@ use core::fmt;
 
 use crate::fault::{self, Access, Action, Fault};
 
-use super::user;
+use super::{timer, user};
 
 global_asm!(include_str!("vectors.s"));
 
@@ -21,7 +21,13 @@ pub struct Frame {
 }
 
 impl Frame {
-    pub const ZERO: Frame = Frame { x: [0; 31], elr: 0, spsr: 0, esr: 0, far: 0 };
+    pub const ZERO: Frame = Frame {
+        x: [0; 31],
+        elr: 0,
+        spsr: 0,
+        esr: 0,
+        far: 0,
+    };
 }
 
 impl fmt::Display for Frame {
@@ -55,7 +61,10 @@ pub fn decode(frame: &Frame) -> Fault {
     let address = frame.far as usize;
     match class {
         0x00 => Fault::IllegalInstruction,
-        0x20 | 0x21 => Fault::Memory { address, access: Access::Execute },
+        0x20 | 0x21 => Fault::Memory {
+            address,
+            access: Access::Execute,
+        },
         0x24 | 0x25 => {
             let write = frame.esr & (1 << 6) != 0;
             let access = if write { Access::Write } else { Access::Read };
@@ -68,9 +77,14 @@ pub fn decode(frame: &Frame) -> Fault {
 
 #[unsafe(no_mangle)]
 extern "C" fn arch_exception(frame: &mut Frame, vector: u64) {
-    // A synchronous exception from a 64-bit program.
-    if vector == 8 {
-        user::trapped(frame);
+    // From a 64-bit program: a synchronous exception, or an IRQ.
+    match vector {
+        8 => user::trapped(frame, false),
+        9 => {
+            timer::interrupt();
+            user::trapped(frame, true)
+        }
+        _ => {}
     }
     // Only synchronous exceptions (every fourth entry) have a meaningful ESR.
     let fault = if vector % 4 == 0 {

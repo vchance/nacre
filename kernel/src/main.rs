@@ -3,6 +3,8 @@
 #![deny(unsafe_op_in_unsafe_fn)]
 
 mod arch;
+mod cap;
+mod elf;
 mod fault;
 mod frames;
 mod kmain;

@@ -7,7 +7,12 @@ const PROPERTY: u32 = 3;
 const NOP: u32 = 4;
 
 fn word(data: &[u8], offset: usize) -> u32 {
-    u32::from_be_bytes([data[offset], data[offset + 1], data[offset + 2], data[offset + 3]])
+    u32::from_be_bytes([
+        data[offset],
+        data[offset + 1],
+        data[offset + 2],
+        data[offset + 3],
+    ])
 }
 
 fn string(data: &[u8], offset: usize) -> &[u8] {

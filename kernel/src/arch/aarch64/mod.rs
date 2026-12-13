@@ -3,6 +3,7 @@
 mod exception;
 mod fdt;
 pub mod paging;
+mod timer;
 mod user;
 
 use core::arch::{asm, global_asm};
@@ -11,6 +12,7 @@ use core::fmt;
 global_asm!(include_str!("boot.s"));
 
 pub const NAME: &str = "aarch64";
+pub const ELF_MACHINE: u16 = 183;
 
 /// PL011 UART data and flag registers on QEMU `virt`.
 const UART_DR: *mut u32 = 0x0900_0000 as *mut u32;
@@ -46,7 +48,8 @@ pub fn test_faults() {
 }
 
 pub use paging::free_memory;
-pub use user::{Context, hello_program, intruder_program, run, sync_code};
+pub use timer::start as start_timer;
+pub use user::{Context, run, sync_code};
 
 pub fn protect_memory() {
     paging::init();

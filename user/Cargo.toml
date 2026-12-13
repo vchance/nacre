@@ -1,0 +1,29 @@
+[package]
+name = "user"
+version = "0.1.0"
+edition = "2024"
+
+[lib]
+path = "src/lib.rs"
+test = false
+bench = false
+
+[[bin]]
+name = "ping"
+test = false
+bench = false
+
+[[bin]]
+name = "pong"
+test = false
+bench = false
+
+[[bin]]
+name = "spinner"
+test = false
+bench = false
+
+[[bin]]
+name = "intruder"
+test = false
+bench = false

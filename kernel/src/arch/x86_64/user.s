@@ -48,31 +48,4 @@ leave_user:
 .balign 8
 kernel_rsp:
     .quad 0
-
-// The test programs. Position independent: they are copied elsewhere to run.
-// System calls take the number in rax and the argument in rdi.
-.section .rdata, "dr"
-.global hello_start
-hello_start:
-    lea rsi, [rip + 3f]
-1:  movzx edi, byte ptr [rsi]
-    test edi, edi
-    jz 2f
-    inc rsi
-    xor eax, eax
-    int 0x80
-    jmp 1b
-2:  mov eax, 1
-    int 0x80
-3:  .asciz "hello from user mode\n"
-.global hello_end
-hello_end:
-
-.global intruder_start
-intruder_start:
-    mov rax, [rdi]
-    mov eax, 1
-    int 0x80
-.global intruder_end
-intruder_end:
 .section .text

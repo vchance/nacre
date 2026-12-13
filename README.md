@@ -29,5 +29,8 @@ The x86-64 build leaves the firmware's boot services and draws its own text. Hol
     kernel/src/mm.rs       portable page table building
     kernel/src/frames.rs   portable free memory allocator
     kernel/src/space.rs    a program's address space
-    kernel/src/process.rs  runs a program and serves its system calls
+    kernel/src/process.rs  processes, scheduler, system calls and messages
+    kernel/src/cap.rs      capability tables
+    kernel/src/elf.rs      loads the programs
+    user/                  the programs, in Rust, built for both targets
     kernel/src/arch/       everything CPU- or boot-specific

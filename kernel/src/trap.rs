@@ -4,6 +4,12 @@
 use crate::fault::Fault;
 
 pub enum Trap {
-    Syscall { number: u64, argument: u64 },
+    /// `number` and up to three arguments, from the program's registers.
+    Syscall {
+        number: u64,
+        args: [u64; 3],
+    },
+    /// The timer interrupted it.
+    Timer,
     Fault(Fault),
 }
