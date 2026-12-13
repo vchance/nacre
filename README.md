@@ -10,6 +10,7 @@ An experimental operating system in Rust. See `ARCHITECTURE.md` for the design.
 Quit QEMU with Ctrl-A then X.
 
 To see the fault handler work, add `--features fault-test` to either command.
+`--features stack-test` overflows the stack into its guard page.
 
 ## Boot a PC from USB
 
@@ -18,11 +19,11 @@ To see the fault handler work, add `--features fault-test` to either command.
 3. Save your BitLocker recovery key, turn Secure Boot off, and pick the stick
    from the boot menu.
 
-The x86-64 build leaves the firmware's boot services and draws its own text. It
-still uses the firmware's page tables. Hold the power button to shut down.
+The x86-64 build leaves the firmware's boot services and draws its own text. Hold the power button to shut down.
 
 ## Layout
 
     kernel/src/kmain.rs    portable code (no `unsafe`, no assembly)
     kernel/src/fault.rs    portable fault handling
+    kernel/src/mm.rs       portable page table building
     kernel/src/arch/       everything CPU- or boot-specific

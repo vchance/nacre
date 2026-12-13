@@ -89,11 +89,20 @@ const PIXEL_BLT_ONLY: u32 = 3;
 
 const STACK_SIZE: usize = 64 * 1024;
 
-#[repr(C, align(16))]
-struct Stack([u8; STACK_SIZE]);
+/// The guard page is left unmapped, so overflowing the stack faults.
+#[repr(C, align(4096))]
+struct Stack {
+    guard: [u8; 4096],
+    memory: [u8; STACK_SIZE],
+}
 
-static mut STACK: Stack = Stack([0; STACK_SIZE]);
+static mut STACK: Stack = Stack { guard: [0; 4096], memory: [0; STACK_SIZE] };
 static mut MEMORY_MAP: [u64; 4096] = [0; 4096];
+
+pub fn guard_page() -> usize {
+    // SAFETY: only the address is taken.
+    unsafe { (&raw const STACK.guard) as usize }
+}
 
 /// # Safety
 /// `services` must be the firmware's live boot services table.
@@ -160,7 +169,7 @@ extern "efiapi" fn efi_main(image: *mut c_void, table: *mut SystemTable) -> Stat
             "cli",
             "mov rsp, {top}",
             "call {start}",
-            top = in(reg) (&raw mut STACK).cast::<u8>().add(STACK_SIZE),
+            top = in(reg) (&raw mut STACK).add(1),
             start = sym start,
             options(noreturn),
         );

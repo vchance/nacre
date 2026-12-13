@@ -6,6 +6,8 @@ edition = "2024"
 [features]
 # Trigger faults at boot to exercise the handler.
 fault-test = []
+# Overflow the stack at boot to exercise the guard page.
+stack-test = []
 
 [[bin]]
 name = "kernel"

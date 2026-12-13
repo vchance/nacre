@@ -26,6 +26,13 @@ pub unsafe fn init(base: *mut u32, width: usize, height: usize, stride: usize) {
     BASE.store(base, Relaxed);
 }
 
+/// The framebuffer's address and size in bytes, if there is one.
+pub fn extent() -> Option<(usize, usize)> {
+    let base = BASE.load(Relaxed) as usize;
+    let size = STRIDE.load(Relaxed) * HEIGHT.load(Relaxed) * 4;
+    (base != 0).then_some((base, size))
+}
+
 fn fill(x: usize, y: usize, width: usize, height: usize, colour: u32) {
     let base = BASE.load(Relaxed);
     if base.is_null() {

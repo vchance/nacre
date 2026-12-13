@@ -6,6 +6,12 @@ _start:
     and     x0, x0, #0xff
     cbnz    x0, 2f
 
+    // Exceptions use SP_EL1; everything else runs on SP_EL0.
+    msr     spsel, #1
+    adrp    x0, __exception_stack_top
+    add     x0, x0, :lo12:__exception_stack_top
+    mov     sp, x0
+    msr     spsel, #0
     adrp    x0, __stack_top
     add     x0, x0, :lo12:__stack_top
     mov     sp, x0

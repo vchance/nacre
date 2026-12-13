@@ -9,8 +9,36 @@ global_asm!(include_str!("vectors.s"));
 
 const CODE_SELECTOR: u16 = 0x08;
 
-/// Null, 64-bit code, data.
-static mut GDT: [u64; 3] = [0, 0x00af_9a00_0000_ffff, 0x00cf_9200_0000_ffff];
+/// Null, 64-bit code, data, and two slots for the task state segment.
+static mut GDT: [u64; 5] = [0, 0x00af_9a00_0000_ffff, 0x00cf_9200_0000_ffff, 0, 0];
+
+const TASK_SELECTOR: u16 = 0x18;
+
+/// Only used to name a separate stack, so that a stack overflow can still be
+/// reported.
+#[repr(C, packed)]
+struct TaskState {
+    reserved0: u32,
+    privilege_stacks: [u64; 3],
+    reserved1: u64,
+    interrupt_stacks: [u64; 7],
+    reserved2: [u16; 5],
+    io_map: u16,
+}
+
+static mut TASK: TaskState = TaskState {
+    reserved0: 0,
+    privilege_stacks: [0; 3],
+    reserved1: 0,
+    interrupt_stacks: [0; 7],
+    reserved2: [0; 5],
+    io_map: size_of::<TaskState>() as u16,
+};
+
+#[repr(C, align(16))]
+struct FaultStack([u8; 16 * 1024]);
+
+static mut FAULT_STACK: FaultStack = FaultStack([0; 16 * 1024]);
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -82,8 +110,17 @@ pub fn init() {
     // SAFETY: nothing else touches the tables, which live for ever. The new
     // selectors describe the same flat memory the firmware used.
     unsafe {
+        TASK.interrupt_stacks[0] = (&raw mut FAULT_STACK).add(1) as u64;
+        let base = (&raw const TASK) as u64;
+        // Present, available 64-bit task state segment.
+        GDT[3] = (size_of::<TaskState>() as u64 - 1)
+            | ((base & 0x00ff_ffff) << 16)
+            | (0x89 << 40)
+            | ((base & 0xff00_0000) << 32);
+        GDT[4] = base >> 32;
+
         let gdt = TablePointer {
-            limit: size_of::<[u64; 3]>() as u16 - 1,
+            limit: size_of::<[u64; 5]>() as u16 - 1,
             base: (&raw const GDT) as u64,
         };
         asm!(
@@ -103,13 +140,16 @@ pub fn init() {
             data = in(reg) 0x10_u16,
             tmp = out(reg) _,
         );
+        asm!("ltr {0:x}", in(reg) TASK_SELECTOR, options(nostack));
 
         let idt = &mut *(&raw mut IDT);
-        for (gate, &handler) in idt.iter_mut().zip(&*(&raw const exception_stubs)) {
+        let stubs = &*(&raw const exception_stubs);
+        for (vector, (gate, &handler)) in idt.iter_mut().zip(stubs).enumerate() {
             *gate = Gate {
                 offset_low: handler as u16,
                 selector: CODE_SELECTOR,
-                stack_table: 0,
+                // Double and page faults run on the separate stack.
+                stack_table: u8::from(vector == 8 || vector == 14),
                 // Present, ring 0, interrupt gate.
                 kind: 0x8e,
                 offset_middle: (handler >> 16) as u16,

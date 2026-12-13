@@ -5,6 +5,7 @@
 mod arch;
 mod fault;
 mod kmain;
+mod mm;
 
 #[panic_handler]
 fn panic(info: &core::panic::PanicInfo) -> ! {

@@ -1,6 +1,7 @@
 //! AArch64 on the QEMU `virt` machine.
 
 mod exception;
+pub mod paging;
 
 use core::arch::{asm, global_asm};
 use core::fmt;
@@ -19,8 +20,8 @@ pub struct Console;
 impl fmt::Write for Console {
     fn write_str(&mut self, s: &str) -> fmt::Result {
         for byte in s.bytes() {
-            // SAFETY: fixed device registers on `virt`; the MMU is off, so these
-            // are physical addresses accessed as device memory.
+            // SAFETY: fixed device registers on `virt`. The MMU is either off or maps
+            // this page to itself as device memory.
             unsafe {
                 while UART_FR.read_volatile() & UART_FR_TXFF != 0 {}
                 UART_DR.write_volatile(u32::from(byte));
@@ -40,6 +41,10 @@ pub fn test_faults() {
     // SAFETY: nothing is at this address on a 128 MiB `virt` machine, so the
     // load faults and never completes.
     unsafe { asm!("ldr {v}, [{a}]", v = out(reg) _, a = in(reg) 0x5000_0000_u64) };
+}
+
+pub fn protect_memory() {
+    paging::init();
 }
 
 pub fn halt() -> ! {

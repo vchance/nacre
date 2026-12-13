@@ -1,10 +1,10 @@
 //! x86-64, loaded by UEFI firmware. The kernel leaves the firmware's boot
-//! services early and owns the CPU's tables from then on. It still runs on the
-//! firmware's page tables.
+//! services early and owns the CPU's tables and page tables from then on.
 
 mod efi;
 mod exception;
 mod font;
+pub mod paging;
 mod screen;
 mod serial;
 
@@ -37,6 +37,10 @@ pub fn test_faults() {
     // SAFETY: the address is canonical but not mapped, so the load faults and
     // never completes.
     unsafe { asm!("mov {v}, [{a}]", v = out(reg) _, a = in(reg) 0x7000_0000_0000_u64) };
+}
+
+pub fn protect_memory() {
+    paging::init();
 }
 
 pub fn halt() -> ! {

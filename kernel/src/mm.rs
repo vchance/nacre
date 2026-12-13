@@ -1,0 +1,103 @@
+//! Page tables. Portable: AArch64 and x86-64 both use four levels of 512
+//! entries over 4 KiB pages, so only the bits in an entry differ, and those come
+//! from `arch::paging`.
+//!
+//! The kernel is identity mapped: every address maps to itself.
+#![forbid(unsafe_code)]
+
+use crate::arch::paging;
+
+pub const PAGE: usize = 4096;
+const BLOCK: usize = 512 * PAGE;
+const ENTRIES: usize = 512;
+
+/// What memory is for, which decides its permissions. Nothing is both writable
+/// and executable.
+#[derive(Clone, Copy)]
+pub enum Kind {
+    Code,
+    ReadOnly,
+    Data,
+    /// Device registers: writable, uncached.
+    Device,
+}
+
+/// `start..end`, both page aligned.
+#[derive(Clone, Copy)]
+pub struct Region {
+    pub start: usize,
+    pub end: usize,
+    pub kind: Kind,
+}
+
+#[repr(C, align(4096))]
+pub struct Table([u64; ENTRIES]);
+
+impl Table {
+    pub const EMPTY: Table = Table([0; ENTRIES]);
+}
+
+/// Builds one set of tables in `pool`. The first table is the root.
+pub struct Mapper<'a> {
+    pool: &'a mut [Table],
+    used: usize,
+}
+
+impl<'a> Mapper<'a> {
+    /// `pool` must itself be identity mapped, and zeroed.
+    pub fn new(pool: &'a mut [Table]) -> Self {
+        Mapper { pool, used: 1 }
+    }
+
+    pub fn root(&self) -> usize {
+        self.pool.as_ptr() as usize
+    }
+
+    /// Panics if regions overlap or the pool runs out: both are kernel bugs.
+    pub fn map(&mut self, region: Region) {
+        let Region { start, end, kind } = region;
+        assert!(start % PAGE == 0 && end % PAGE == 0, "unaligned region");
+        let mut address = start;
+        while address < end {
+            // Use a 2 MiB block where one fits, to save tables.
+            let block = address % BLOCK == 0 && end - address >= BLOCK;
+            address += if block && self.set(address, 2, kind) {
+                BLOCK
+            } else {
+                assert!(self.set(address, 3, kind), "overlapping regions");
+                PAGE
+            };
+        }
+    }
+
+    /// Writes the entry for `address` at `level` (0 is the root). Returns false
+    /// if something is already mapped there.
+    fn set(&mut self, address: usize, level: usize, kind: Kind) -> bool {
+        let mut table = 0;
+        for depth in 0..level {
+            let index = index(address, depth);
+            let entry = self.pool[table].0[index];
+            table = if entry == 0 {
+                let next = self.used;
+                assert!(next < self.pool.len(), "out of page tables");
+                self.used += 1;
+                let physical = (&raw const self.pool[next]) as usize;
+                self.pool[table].0[index] = paging::table_entry(physical);
+                next
+            } else {
+                assert!(!paging::is_block(entry), "overlapping regions");
+                (paging::table_address(entry) - self.root()) / size_of::<Table>()
+            };
+        }
+        let slot = &mut self.pool[table].0[index(address, level)];
+        if *slot != 0 {
+            return false;
+        }
+        *slot = paging::leaf_entry(address, kind, level == 2);
+        true
+    }
+}
+
+fn index(address: usize, depth: usize) -> usize {
+    (address >> (39 - 9 * depth)) % ENTRIES
+}
