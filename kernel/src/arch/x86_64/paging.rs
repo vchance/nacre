@@ -1,6 +1,7 @@
 //! x86-64 page table bits, and switching to our own tables.
 
 use core::arch::asm;
+use core::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
 use crate::mm::{Kind, Mapper, PAGE, Region, Table};
 
@@ -53,24 +54,46 @@ pub fn user_frame(entry: u64) -> Option<usize> {
     (entry & (PRESENT | USER) == PRESENT | USER).then(|| table_address(entry))
 }
 
-pub fn active_root() -> usize {
-    let root: u64;
-    // SAFETY: reading a register.
-    unsafe { asm!("mov {}, cr3", out(reg) root, options(nomem, nostack)) };
-    table_address(root)
-}
-
-/// `root` must map the kernel as the kernel's own tables do.
-pub fn switch(root: usize) {
-    // SAFETY: the kernel's mappings are the same in every address space.
-    unsafe { asm!("mov cr3, {}", in(reg) root, options(nostack)) };
-}
-
 static mut TABLES: [Table; 32] = [Table::EMPTY; 32];
 
 unsafe extern "C" {
     /// Provided by the linker: the start of the loaded PE image.
     static __ImageBase: u8;
+}
+
+/// The kernel's root table, which also serves while a core runs no program.
+static KERNEL_ROOT: AtomicUsize = AtomicUsize::new(0);
+
+/// A program's new root table gets the kernel's entries: on x86-64 one root
+/// covers both, and the kernel's pages are not user accessible.
+pub fn prepare_user_root(root: &mut [u64; 512]) {
+    // SAFETY: the kernel's root is complete and only read.
+    let kernel = unsafe { &*(crate::mm::virt(KERNEL_ROOT.load(Relaxed)) as *const [u64; 512]) };
+    root.copy_from_slice(kernel);
+}
+
+/// Makes `root`, a program's tables, this core's, forgetting cached
+/// translations.
+pub fn activate(root: usize) {
+    load(root);
+}
+
+/// Leaves this core on the kernel's own tables, so a program's may be freed.
+pub fn deactivate() {
+    load(KERNEL_ROOT.load(Relaxed));
+}
+
+/// Forgets this core's cached translations of program memory.
+pub fn flush_local() {
+    let root: usize;
+    // SAFETY: reading CR3.
+    unsafe { asm!("mov {}, cr3", out(reg) root, options(nomem, nostack)) };
+    load(root);
+}
+
+fn load(root: usize) {
+    // SAFETY: every root maps the kernel as the kernel's own does.
+    unsafe { asm!("mov cr3, {}", in(reg) root, options(nostack)) };
 }
 
 /// # Safety
@@ -181,6 +204,8 @@ pub fn init() {
         // as described above, and still writable through the firmware's.
         unsafe { smp::prepare(page, mapper.root()) };
     }
+    KERNEL_ROOT.store(mapper.root(), Relaxed);
+    {}
 
     // SAFETY: the new tables identity map the code, stack, tables and screen.
     unsafe {

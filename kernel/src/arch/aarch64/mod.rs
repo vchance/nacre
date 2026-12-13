@@ -16,9 +16,13 @@ global_asm!(include_str!("boot.s"));
 pub const NAME: &str = "aarch64";
 pub const ELF_MACHINE: u16 = 183;
 
+/// Where the kernel sees physical memory: the start of the upper half, which
+/// TTBR1 maps. The kernel image is linked here plus its load address.
+pub const DIRECT: usize = 0xffff_8000_0000_0000;
+
 /// PL011 UART data and flag registers on QEMU `virt`.
-const UART_DR: *mut u32 = 0x0900_0000 as *mut u32;
-const UART_FR: *const u32 = 0x0900_0018 as *const u32;
+const UART_DR: *mut u32 = (DIRECT + paging::UART) as *mut u32;
+const UART_FR: *const u32 = (DIRECT + paging::UART + 0x18) as *const u32;
 const UART_FR_TXFF: u32 = 1 << 5;
 
 pub struct Console;
@@ -49,6 +53,22 @@ pub fn test_faults() {
     unsafe { asm!("ldr {v}, [{a}]", v = out(reg) _, a = in(reg) 0x4_0000_0000_u64) };
 }
 
+/// Maps a program page, makes its tables active, and reads it from the
+/// kernel. With PAN on, the read faults and never completes.
+#[cfg(feature = "pan-test")]
+pub fn test_pan() {
+    use crate::mm::Kind;
+    use crate::space::{AddressSpace, USER_BASE};
+    use fmt::Write;
+    let mut space = AddressSpace::new().expect("out of memory");
+    space.map(USER_BASE, Kind::Data, |bytes| bytes[0] = 42).expect("out of memory");
+    paging::activate(space.root());
+    let _ = writeln!(Console, "kernel reading program memory directly");
+    // SAFETY: none if PAN works; the read is the test.
+    let value = unsafe { (USER_BASE as *const u8).read_volatile() };
+    let _ = writeln!(Console, "read {value}: PAN did not stop the kernel");
+}
+
 pub use paging::free_memory;
 pub use smp::{MAX_CORES, start_cores};
 pub use timer::{interrupt_core, start as start_timer};
@@ -62,8 +82,9 @@ fn core_id() -> usize {
     (mpidr & 0xff) as usize
 }
 
-pub fn protect_memory() {
-    paging::init();
+/// Turns on the kernel's page tables; says what protects the kernel.
+pub fn protect_memory() -> &'static str {
+    paging::init()
 }
 
 pub fn halt() -> ! {

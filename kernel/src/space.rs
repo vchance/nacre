@@ -3,7 +3,7 @@
 
 use crate::arch::paging;
 use crate::frames::{self, Frame};
-use crate::mm::{Kind, PAGE, index};
+use crate::mm::{Kind, PAGE, index, virt};
 
 /// Root entry for program memory. The kernel maps nothing there.
 const USER_ENTRY: usize = 128;
@@ -22,11 +22,11 @@ pub struct AddressSpace {
 }
 
 /// # Safety
-/// `address` must be a frame used as a page table, with no other live mutable
-/// reference to it.
+/// `address` must be the physical address of a frame used as a page table,
+/// with no other live mutable reference to it.
 unsafe fn table<'a>(address: usize) -> &'a mut [u64; 512] {
-    // SAFETY: the caller's promise; frames are identity mapped and page aligned.
-    unsafe { &mut *(address as *mut [u64; 512]) }
+    // SAFETY: the caller's promise; the kernel sees every frame, page aligned.
+    unsafe { &mut *(virt(address) as *mut [u64; 512]) }
 }
 
 impl AddressSpace {
@@ -38,10 +38,10 @@ impl AddressSpace {
             limit: MAX_FRAMES,
         };
         space.root = space.allocate()?;
-        // SAFETY: `root` is our new frame, and the kernel's root is only read.
-        let (root, kernel) = unsafe { (table(space.root), table(paging::active_root())) };
-        assert!(kernel[USER_ENTRY] == 0);
-        root.copy_from_slice(kernel);
+        // SAFETY: `root` is our new frame.
+        let root = unsafe { table(space.root) };
+        paging::prepare_user_root(root);
+        assert!(root[USER_ENTRY] == 0);
         Some(space)
     }
 
@@ -100,10 +100,10 @@ impl AddressSpace {
         let (leaf, slot) = self.leaf(address)?;
         let page = self.allocate()?;
         // SAFETY: `page` is a fresh, zeroed frame that only this space owns.
-        fill(unsafe { core::slice::from_raw_parts_mut(page as *mut u8, PAGE) });
+        fill(unsafe { core::slice::from_raw_parts_mut(virt(page) as *mut u8, PAGE) });
         // SAFETY: a table of this space.
         unsafe { table(leaf)[slot] = paging::user_leaf_entry(page, kind) };
-        Some(page)
+        Some(virt(page))
     }
 
     /// Maps `frame`, which this space does not own, at `address`. `None` if out
@@ -165,7 +165,7 @@ impl AddressSpace {
             // SAFETY: `frame` is one of this space's frames, identity mapped, and
             // `offset + length` stays inside it.
             let source =
-                unsafe { core::slice::from_raw_parts((frame + offset) as *const u8, length) };
+                unsafe { core::slice::from_raw_parts(virt(frame + offset) as *const u8, length) };
             out[done..done + length].copy_from_slice(source);
             done += length;
         }

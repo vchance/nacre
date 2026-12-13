@@ -11,7 +11,7 @@ Quit QEMU with Ctrl-A then X.
 
 To see the fault handler work, add `--features fault-test` to either command.
 `--features stack-test` overflows the stack into its guard page.
-`--features memory-test` allocates all free memory. `MEM=1G` changes the RAM; `CORES=1` changes the core count (default 4, at most 8).
+`--features memory-test` allocates all free memory; `--features pan-test` has the kernel read program memory directly, which must fault where the CPU has PAN. `MEM=1G` changes the RAM; `CORES=1` changes the core count (default 4, at most 8).
 
 ## Boot a PC from USB
 

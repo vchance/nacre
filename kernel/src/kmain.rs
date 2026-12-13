@@ -36,8 +36,8 @@ static FINISHED: AtomicUsize = AtomicUsize::new(0);
 pub fn kmain() -> ! {
     // A failed console write has nowhere to be reported.
     let _ = writeln!(arch::Console, "hello from nacre ({})", arch::NAME);
-    arch::protect_memory();
-    let _ = writeln!(arch::Console, "page tables on");
+    let protections = arch::protect_memory();
+    let _ = writeln!(arch::Console, "page tables on: {protections}");
     // Once only, and only after our own page tables are in use.
     arch::free_memory(frames::add);
     let free = frames::free_count() * PAGE >> 20;
@@ -67,6 +67,8 @@ pub fn kmain() -> ! {
     test_memory();
     #[cfg(feature = "stack-test")]
     overflow(0);
+    #[cfg(feature = "pan-test")]
+    arch::test_pan();
     #[cfg(feature = "fault-test")]
     arch::test_faults();
     arch::halt()

@@ -2,12 +2,25 @@
 //! entries over 4 KiB pages, so only the bits in an entry differ, and those come
 //! from `arch::paging`.
 //!
-//! The kernel is identity mapped: every address maps to itself.
+//! The kernel sees physical memory at `arch::DIRECT` plus its address; `virt`
+//! and `physical` convert. Page table entries and frames hold physical
+//! addresses.
 #![forbid(unsafe_code)]
 
-use crate::arch::paging;
+use crate::arch::{self, paging};
 
 pub const PAGE: usize = 4096;
+
+/// Where the kernel sees the physical address `physical`.
+pub fn virt(physical: usize) -> usize {
+    physical + arch::DIRECT
+}
+
+/// The physical address of kernel address `virt`, which must be in the
+/// kernel's view of physical memory.
+pub fn physical(virt: usize) -> usize {
+    virt - arch::DIRECT
+}
 const BLOCK: usize = 512 * PAGE;
 const ENTRIES: usize = 512;
 
@@ -44,13 +57,15 @@ pub struct Mapper<'a> {
 }
 
 impl<'a> Mapper<'a> {
-    /// `pool` must itself be identity mapped, and zeroed.
+    /// `pool` must be zeroed and in the kernel's view of physical memory.
+    /// Regions are given by physical address and mapped at `virt` of it.
     pub fn new(pool: &'a mut [Table]) -> Self {
         Mapper { pool, used: 1 }
     }
 
+    /// The root table's physical address.
     pub fn root(&self) -> usize {
-        self.pool.as_ptr() as usize
+        physical(self.pool.as_ptr() as usize)
     }
 
     /// Panics if regions overlap or the pool runs out: both are kernel bugs.
@@ -74,22 +89,23 @@ impl<'a> Mapper<'a> {
     /// if something is already mapped there.
     fn set(&mut self, address: usize, level: usize, kind: Kind) -> bool {
         let mut table = 0;
+        let at = virt(address);
         for depth in 0..level {
-            let index = index(address, depth);
+            let index = index(at, depth);
             let entry = self.pool[table].0[index];
             table = if entry == 0 {
                 let next = self.used;
                 assert!(next < self.pool.len(), "out of page tables");
                 self.used += 1;
-                let physical = (&raw const self.pool[next]) as usize;
-                self.pool[table].0[index] = paging::table_entry(physical);
+                let next_table = physical((&raw const self.pool[next]) as usize);
+                self.pool[table].0[index] = paging::table_entry(next_table);
                 next
             } else {
                 assert!(!paging::is_block(entry), "overlapping regions");
                 (paging::table_address(entry) - self.root()) / size_of::<Table>()
             };
         }
-        let slot = &mut self.pool[table].0[index(address, level)];
+        let slot = &mut self.pool[table].0[index(at, level)];
         if *slot != 0 {
             return false;
         }

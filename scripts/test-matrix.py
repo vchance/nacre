@@ -151,6 +151,7 @@ def check(text, cores):
         line = PANIC.search(text).group(0)
         problems.append(f"saw '{line}'")
     expected = [
+        "page tables on: kernel",
         f"{cores} cores running",
         "consumer: received 12 messages through the ring",
         "producer: all 12 delivered",

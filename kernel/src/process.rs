@@ -239,6 +239,9 @@ static RUNNING_ON: [AtomicUsize; MAX_PROCESSES] =
 /// timer took the CPU from it.
 static CORES: [AtomicU64; MAX_PROCESSES] = [const { AtomicU64::new(0) }; MAX_PROCESSES];
 static PREEMPTIONS: [AtomicU64; MAX_PROCESSES] = [const { AtomicU64::new(0) }; MAX_PROCESSES];
+/// Per process: cores that must forget their cached translations for it
+/// before running it again, because pages were unmapped from it.
+static FLUSH: [AtomicU64; MAX_PROCESSES] = [const { AtomicU64::new(0) }; MAX_PROCESSES];
 
 /// Prints a set of cores as "0, 2".
 struct Cores(u64);
@@ -276,8 +279,15 @@ enum After {
 }
 
 /// Each core runs this until no process is left.
+///
+/// A core keeps a process's tables active while it runs the process and while
+/// the kernel handles its system calls; there is no switch on entering the
+/// kernel, which lives in the other half of the address space. Before it lets
+/// a process go, to a queue or to wait, it drops the tables, so only the core
+/// running a process can have its tables active, and a process's tables can be
+/// freed once it is ended on its own core.
 pub fn run_core(scheduler: &SpinLock<Scheduler>, core: usize) {
-    let kernel = arch::paging::active_root();
+    let mut loaded: Option<usize> = None;
     let mut current: Option<Run> = None;
     loop {
         let run = match current.take().or_else(|| next_run(core)) {
@@ -301,14 +311,21 @@ pub fn run_core(scheduler: &SpinLock<Scheduler>, core: usize) {
         IN_USER[core].store(true, SeqCst);
         RUNNING_ON[index].store(core, SeqCst);
         CORES[index].fetch_or(1 << core, Relaxed);
-        arch::paging::switch(root);
+        let stale = FLUSH[index].fetch_and(!(1 << core), SeqCst) & (1 << core) != 0;
+        if loaded != Some(index) {
+            arch::paging::activate(root);
+            loaded = Some(index);
+        } else if stale {
+            arch::paging::flush_local();
+        }
         let trap = arch::run(&mut context);
-        arch::paging::switch(kernel);
         EXITS[core].fetch_add(1, Release);
         IN_USER[core].store(false, Release);
         if let Trap::Interrupt = trap {
             PREEMPTIONS[index].fetch_add(1, Relaxed);
             RUNNING_ON[index].store(NOWHERE, SeqCst);
+            arch::paging::deactivate();
+            loaded = None;
             QUEUES[core].lock().push(Run {
                 index,
                 root,
@@ -327,8 +344,11 @@ pub fn run_core(scheduler: &SpinLock<Scheduler>, core: usize) {
                 })
             }
             After::Stop => {
-                // Under the lock: once it is let go, another core may run it.
+                // Under the lock: once it is let go, another core may run it,
+                // or end it and free its tables.
                 RUNNING_ON[index].store(NOWHERE, SeqCst);
+                arch::paging::deactivate();
+                loaded = None;
                 drop(locked);
                 BUSY.fetch_sub(1, SeqCst);
             }
@@ -475,6 +495,7 @@ impl Scheduler {
         RUNNING_ON[index].store(NOWHERE, SeqCst);
         CORES[index].store(0, Relaxed);
         PREEMPTIONS[index].store(0, Relaxed);
+        FLUSH[index].store(0, Relaxed);
         let context = Context::new(entry, STACK_TOP, argument);
         QUEUES[core].lock().push(Run {
             index,
@@ -507,12 +528,16 @@ impl Scheduler {
     /// Makes sure no core can still reach pages just unmapped from process `p`.
     /// Its core leaves the program at once and holds no stale entries after.
     ///
-    /// A core about to run `p` marks itself in a program, then records where
-    /// `p` runs, then switches tables, all sequentially consistent. So either
-    /// this sees that core, and waits until it has left the program, or that
-    /// core's switch comes after the unmapping, and it walks the new tables.
+    /// A core about to run `p` marks itself in a program, records where `p`
+    /// runs, then reads and clears its bit in `FLUSH[p]`, all sequentially
+    /// consistent, as this sets `FLUSH[p]` and then reads where `p` runs. So
+    /// either this sees that core, and waits until it has left the program
+    /// (it flushes before entering again), or that core sees the bit and
+    /// flushes before entering. Cores not running `p` have its tables
+    /// inactive, and flush when they next run it.
     fn shootdown(&self, p: usize) {
-        core::sync::atomic::fence(SeqCst);
+        // Wherever it runs next, it forgets the old translations first.
+        FLUSH[p].store(u64::MAX, SeqCst);
         let core = RUNNING_ON[p].load(SeqCst);
         if core == NOWHERE
             || self
@@ -572,6 +597,10 @@ impl Scheduler {
     fn end(&mut self, i: usize, why: fmt::Arguments) {
         for slot in 0..cap::SLOTS {
             self.delete_capability(i, slot);
+        }
+        if self.current == Some(i) {
+            // Its tables are active here, and are about to be freed.
+            arch::paging::deactivate();
         }
         if let Some(process) = self.processes[i].take() {
             // A failed console write has nowhere to be reported.

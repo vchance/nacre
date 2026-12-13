@@ -5,6 +5,7 @@
 use core::arch::asm;
 use core::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
+use super::DIRECT;
 use super::fdt::Gic;
 use super::smp::MAX_CORES;
 
@@ -41,6 +42,22 @@ fn v3() -> bool {
 
 /// Records where the controller is. Core 0, before the kernel's tables exist.
 pub fn detect(gic: Gic) {
+    let gic = match gic {
+        Gic::V2 {
+            distributor,
+            cpu_interface,
+        } => Gic::V2 {
+            distributor: DIRECT + distributor,
+            cpu_interface: DIRECT + cpu_interface,
+        },
+        Gic::V3 {
+            distributor,
+            redistributors: (start, size),
+        } => Gic::V3 {
+            distributor: DIRECT + distributor,
+            redistributors: (DIRECT + start, size),
+        },
+    };
     match gic {
         Gic::V2 {
             distributor,
@@ -63,19 +80,19 @@ pub fn detect(gic: Gic) {
     }
 }
 
-/// The ranges the kernel must map as device memory.
+/// The ranges the kernel must map as device memory, by physical address.
 pub fn regions() -> [(usize, usize); 2] {
-    let page = |a: usize| a & !0xfff;
+    let page = |a: usize| (a - DIRECT) & !0xfff;
     let distributor = DISTRIBUTOR.load(Relaxed);
     let second = SECOND.load(Relaxed);
     [
         (
             page(distributor),
-            (distributor + 0x1_0000).next_multiple_of(0x1000),
+            (distributor - DIRECT + 0x1_0000).next_multiple_of(0x1000),
         ),
         (
             page(second),
-            (second + SECOND_SIZE.load(Relaxed)).next_multiple_of(0x1000),
+            (second - DIRECT + SECOND_SIZE.load(Relaxed)).next_multiple_of(0x1000),
         ),
     ]
 }

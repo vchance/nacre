@@ -71,16 +71,23 @@ pub fn user_frame(entry: u64) -> Option<usize> {
     (entry & wanted == wanted).then(|| table_address(entry))
 }
 
-pub fn active_root() -> usize {
-    let root: u64;
-    // SAFETY: reading a register.
-    unsafe { asm!("mrs {}, ttbr0_el1", out(reg) root, options(nomem, nostack)) };
-    table_address(root)
+/// A root table with nothing in it, for TTBR0 while a core runs no program.
+static EMPTY: Table = Table::EMPTY;
+
+/// Makes `root`, a program's tables, the lower half of this core's address
+/// space, and forgets every cached translation.
+pub fn activate(root: usize) {
+    load_user_root(root);
 }
 
-/// `root` must map the kernel as the kernel's own tables do.
-pub fn switch(root: usize) {
-    // SAFETY: the kernel's mappings are the same in every address space.
+/// Leaves this core with no program tables, so a program's may be freed.
+pub fn deactivate() {
+    load_user_root(physical(&raw const EMPTY as usize));
+}
+
+fn load_user_root(root: usize) {
+    // SAFETY: the lower half holds program memory only; the kernel lives in
+    // the upper half, through TTBR1, which this does not touch.
     unsafe {
         asm!(
             "dsb ish",
@@ -95,9 +102,33 @@ pub fn switch(root: usize) {
     }
 }
 
+/// Forgets this core's cached translations.
+pub fn flush_local() {
+    // SAFETY: TLB maintenance only.
+    unsafe {
+        asm!(
+            "dsb ish",
+            "tlbi vmalle1",
+            "dsb nsh",
+            "isb",
+            options(nostack)
+        )
+    };
+}
+
+/// A program's new root table: on AArch64 it maps nothing of the kernel, which
+/// is reached through TTBR1.
+pub fn prepare_user_root(_root: &mut [u64; 512]) {}
+
+const OFFSET: usize = super::DIRECT;
+
+fn physical(virt: usize) -> usize {
+    virt - OFFSET
+}
+
 /// Where `virt` puts RAM, and, for an ELF kernel, its device tree.
 const RAM_START: usize = 0x4000_0000;
-const UART: usize = 0x0900_0000;
+pub const UART: usize = 0x0900_0000;
 
 static mut TABLES: [Table; 16] = [Table::EMPTY; 16];
 
@@ -113,7 +144,7 @@ unsafe extern "C" {
 fn device_tree() -> &'static [u8] {
     // SAFETY: the machine has far more than 2 MiB at `RAM_START`, all of it
     // below the kernel image, and nothing writes there.
-    unsafe { core::slice::from_raw_parts(RAM_START as *const u8, 0x20_0000) }
+    unsafe { core::slice::from_raw_parts((OFFSET + RAM_START) as *const u8, 0x20_0000) }
 }
 
 fn ram_end() -> usize {
@@ -122,19 +153,24 @@ fn ram_end() -> usize {
     (start + size).min(frames::LIMIT)
 }
 
-/// Passes each range of unused RAM to `add`. Everything below the top of the
-/// kernel's stack holds the device tree or the kernel itself.
+/// Passes each range of unused RAM, by physical address, to `add`. Everything
+/// below the top of the kernel's stack holds the device tree or the kernel.
 pub fn free_memory(add: fn(usize, usize)) {
-    add((&raw const __stack_top) as usize, ram_end());
+    add(physical((&raw const __stack_top) as usize), ram_end());
 }
 
-/// Call once, on one core, with the MMU off.
-pub fn init() {
-    let text = (&raw const __text_start) as usize;
-    let rodata = (&raw const __rodata_start) as usize;
-    let data = (&raw const __data_start) as usize;
-    let guard = (&raw const __stack_guard) as usize;
-    let stack = (&raw const __stack_bottom) as usize;
+/// Builds the kernel's tables and installs them. Call once, on core 0, with
+/// the boot tables from `boot.s` in use.
+///
+/// The kernel sees physical memory at `DIRECT` plus its address: RAM, its own
+/// image (linked there) and the devices it uses. Nothing is mapped in the
+/// lower half, which belongs to programs.
+pub fn init() -> &'static str {
+    let text = physical((&raw const __text_start) as usize);
+    let rodata = physical((&raw const __rodata_start) as usize);
+    let data = physical((&raw const __data_start) as usize);
+    let guard = physical((&raw const __stack_guard) as usize);
+    let stack = physical((&raw const __stack_bottom) as usize);
     assert_eq!(stack - guard, PAGE);
 
     // SAFETY: called once on one core, so this is the only reference.
@@ -156,47 +192,52 @@ pub fn init() {
     }
 
     ROOT.store(mapper.root(), Relaxed);
-    enable(mapper.root());
+    install()
 }
 
 static ROOT: AtomicUsize = AtomicUsize::new(0);
 
-/// The kernel's tables, once `init` has built them.
-pub fn kernel_root() -> usize {
-    ROOT.load(Relaxed)
-}
-
-/// Turns this core's MMU on with the kernel's tables at `root`.
-pub fn enable(root: usize) {
-    // Normal write-back memory at index 0, device (nGnRnE) at index 1.
-    let mair: u64 = 0x00ff;
-    // 48-bit addresses through TTBR0 only, 4 KiB pages, cacheable table walks.
-    let tcr: u64 = 16 | (1 << 8) | (1 << 10) | (0b11 << 12) | (1 << 23);
-    // SAFETY: the tables identity map the code, stacks and devices in use.
+/// Replaces this core's boot tables with the kernel's, leaves the lower half
+/// empty, and turns on the protections the boot tables could not have:
+/// write-implies-no-execute, and, where the CPU has it, privileged access never
+/// (PAN), which stops the kernel touching program memory by mistake.
+pub fn install() -> &'static str {
+    let root = ROOT.load(Relaxed);
+    // SAFETY: the kernel's tables map everything the kernel uses at the
+    // addresses it is linked and running at.
     unsafe {
-        let features: u64;
-        asm!("mrs {}, id_aa64mmfr0_el1", out(reg) features, options(nomem, nostack));
-        let physical_size = (features & 0xf).min(5);
         asm!(
-            "msr mair_el1, {mair}",
-            "msr tcr_el1, {tcr}",
-            "msr ttbr0_el1, {root}",
-            "dsb sy",
+            "msr ttbr1_el1, {root}",
+            "msr ttbr0_el1, {empty}",
             "isb",
             "tlbi vmalle1",
             "dsb nsh",
             "isb",
             "mrs {tmp}, sctlr_el1",
-            "orr {tmp}, {tmp}, {set}",
+            // Write-implies-no-execute; SPAN clear, so PAN is set on every
+            // exception into the kernel.
+            "orr {tmp}, {tmp}, {wxn}",
+            "bic {tmp}, {tmp}, {span}",
             "msr sctlr_el1, {tmp}",
             "isb",
-            mair = in(reg) mair,
-            tcr = in(reg) tcr | (physical_size << 32),
+            "tlbi vmalle1",
+            "dsb nsh",
+            "isb",
             root = in(reg) root,
-            // MMU, data and instruction caches, and write-implies-no-execute.
-            set = in(reg) (1u64 << 0) | (1 << 2) | (1 << 12) | (1 << 19),
+            empty = in(reg) physical(&raw const EMPTY as usize),
+            wxn = in(reg) 1u64 << 19,
+            span = in(reg) 1u64 << 23,
             tmp = out(reg) _,
             options(nostack),
         );
+        let features: u64;
+        asm!("mrs {}, id_aa64mmfr1_el1", out(reg) features, options(nomem, nostack));
+        if (features >> 20) & 0xf != 0 {
+            // PSTATE.PAN, written by its encoding: assemblers want +pan.
+            asm!(".inst 0xd500419f", options(nomem, nostack));
+            "kernel in the upper half, programs' tables hold only program memory, PAN on"
+        } else {
+            "kernel in the upper half, programs' tables hold only program memory, no PAN on this CPU"
+        }
     }
 }

@@ -10,6 +10,8 @@ fault-test = []
 stack-test = []
 # Allocate all free memory at boot.
 memory-test = []
+# Has the kernel read program memory directly, which must fault (PAN, SMAP).
+pan-test = []
 
 [[bin]]
 name = "kernel"

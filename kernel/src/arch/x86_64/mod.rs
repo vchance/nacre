@@ -52,8 +52,21 @@ fn core_id() -> usize {
     timer::core_id()
 }
 
-pub fn protect_memory() {
+/// Where the kernel sees physical memory. For now the kernel is identity
+/// mapped on x86-64.
+pub const DIRECT: usize = 0;
+
+/// Turns on the kernel's page tables; says what protects the kernel.
+/// SMAP, the x86-64 counterpart of PAN, is not on yet.
+#[cfg(feature = "pan-test")]
+pub fn test_pan() {
+    use fmt::Write;
+    let _ = writeln!(Console, "no SMAP yet: nothing to test");
+}
+
+pub fn protect_memory() -> &'static str {
     paging::init();
+    "kernel identity mapped in every address space, as before"
 }
 
 pub fn halt() -> ! {

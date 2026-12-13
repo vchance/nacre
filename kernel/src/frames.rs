@@ -59,7 +59,7 @@ pub fn allocate() -> Option<Frame> {
                 // So that nothing leaks from one owner to the next.
                 // SAFETY: the frame was free, so nothing refers to it, and
                 // `add` only accepts identity mapped, writable memory.
-                unsafe { core::ptr::write_bytes(address as *mut u8, 0, PAGE) };
+                unsafe { core::ptr::write_bytes(crate::mm::virt(address) as *mut u8, 0, PAGE) };
                 return Some(Frame(address));
             }
             value = old;
@@ -93,7 +93,11 @@ impl PageList {
             let frame = allocate()?;
             // SAFETY: the list frame is the kernel's own, identity mapped, and
             // `count` stays within it.
-            unsafe { (pages.list.0 as *mut usize).add(pages.count).write(frame.0) };
+            unsafe {
+                (crate::mm::virt(pages.list.0) as *mut usize)
+                    .add(pages.count)
+                    .write(frame.0)
+            };
             pages.count += 1;
         }
         Some(pages)
@@ -106,7 +110,11 @@ impl PageList {
     pub fn address(&self, index: usize) -> usize {
         assert!(index < self.count);
         // SAFETY: as in `allocate`; entries below `count` are written.
-        unsafe { (self.list.0 as *const usize).add(index).read() }
+        unsafe {
+            (crate::mm::virt(self.list.0) as *const usize)
+                .add(index)
+                .read()
+        }
     }
 }
 

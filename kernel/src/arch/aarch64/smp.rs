@@ -4,7 +4,7 @@
 
 use core::arch::{asm, global_asm};
 
-use super::{exception, paging, timer};
+use super::{DIRECT, exception, paging, timer};
 
 global_asm!(include_str!("smp.s"));
 
@@ -25,13 +25,12 @@ static mut STACKS: [Stack; MAX_CORES] = [const { Stack([0; STACK]) }; MAX_CORES]
 static mut EXCEPTION_STACKS: [ExceptionStack; MAX_CORES] =
     [const { ExceptionStack([0; EXCEPTION_STACK]) }; MAX_CORES];
 
-/// What a new core reads before its MMU is on, in the layout `smp.s` expects.
+/// What a new core reads, in the layout `smp.s` expects.
 #[repr(C)]
 struct Boot {
     stack: u64,
     exception_stack: u64,
     core: u64,
-    root: u64,
 }
 
 static mut BOOT: [Boot; MAX_CORES] = [const {
@@ -39,7 +38,6 @@ static mut BOOT: [Boot; MAX_CORES] = [const {
         stack: 0,
         exception_stack: 0,
         core: 0,
-        root: 0,
     }
 }; MAX_CORES];
 
@@ -98,7 +96,6 @@ pub fn start_cores() -> usize {
                 stack: (&raw mut STACKS[core]).add(1) as u64,
                 exception_stack: exception_stack_top(core),
                 core: core as u64,
-                root: paging::kernel_root() as u64,
             };
             boot
         };
@@ -107,8 +104,8 @@ pub fn start_cores() -> usize {
         if psci(
             CPU_ON,
             core as u64,
-            secondary_entry as *const () as usize as u64,
-            boot as u64,
+            (secondary_entry as *const () as usize - DIRECT) as u64,
+            (boot as usize - DIRECT) as u64,
         ) != 0
         {
             break;
@@ -119,9 +116,9 @@ pub fn start_cores() -> usize {
 }
 
 #[unsafe(no_mangle)]
-extern "C" fn secondary_start(core: u64, root: u64) -> ! {
+extern "C" fn secondary_start(core: u64) -> ! {
+    let _ = paging::install();
     exception::init();
-    paging::enable(root as usize);
     timer::start_core(core as usize);
     crate::kmain::secondary(core as usize)
 }
