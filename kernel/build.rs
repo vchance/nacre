@@ -72,4 +72,6 @@ fn build_programs(arch: &str, dir: &std::path::Path) {
         std::fs::copy(&built, out.join(name)).expect("missing user program");
     }
     println!("cargo:rerun-if-changed={}", root.join("user").display());
+    // The programs use the ring library too.
+    println!("cargo:rerun-if-changed={}", root.join("ring").display());
 }

@@ -8,12 +8,12 @@ extern crate alloc;
 use core::arch::asm;
 use core::fmt;
 
-pub mod channel;
 pub mod heap;
+pub mod link;
 #[cfg(target_arch = "x86_64")]
 pub mod simd;
 
-/// Where the producer and consumer map their shared ring.
+/// Where the producer and consumer map their shared page of ring and buffers.
 pub const RING: usize = 0x4000_1000_0000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
