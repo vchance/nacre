@@ -12,7 +12,7 @@ use user::{BUDGET, Error, allocate, println, syscall};
 
 const CALLS: u32 = 50_000;
 /// The system calls it tries: everything but exit.
-const NUMBERS: [u64; 9] = [0, 2, 3, 4, 5, 6, 7, 8, 9];
+const NUMBERS: [u64; 11] = [0, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11];
 const USER_BASE: u64 = 0x4000_0000_0000;
 const USER_END: u64 = USER_BASE + (1 << 39);
 /// Values that tend to break arithmetic and bounds checks.
@@ -85,6 +85,11 @@ fn main(seed: usize) {
     println!("fuzzer: making {CALLS} system calls with random arguments");
     let mut random = Random(seed as u64 | 1);
     let mut answered = [0u32; 8];
+    // Slots holding endpoints and notifications it made itself. Nobody else
+    // can send, receive or signal on them, so sending, receiving or waiting
+    // there would wait for ever: its own mistake, which the kernel reports,
+    // but not a test.
+    let mut own = 0u32;
     // SAFETY: x86-64 has SSE2.
     #[cfg(target_arch = "x86_64")]
     unsafe {
@@ -105,6 +110,11 @@ fn main(seed: usize) {
             1 => args[0] = BUDGET,
             _ => args[0] = random.next() % 32,
         }
+        // Keep its budget, which the check at the end needs; deleting anything
+        // else, and revoking, is fair game.
+        if number == 11 && args[0] == BUDGET {
+            continue;
+        }
         // Small counts get further than huge ones.
         if random.next() % 2 == 0 {
             args[1] = random.next() % 600;
@@ -112,7 +122,20 @@ fn main(seed: usize) {
         if number == 0 {
             args[0] = random.pick(&UNREADABLE);
         }
-        let status = match syscall(number, args) {
+        let slot = 1u32
+            .checked_shl(args[0] as u32)
+            .filter(|_| args[0] < 32)
+            .unwrap_or(0);
+        if matches!(number, 2 | 3 | 5) && own & slot != 0 {
+            continue;
+        }
+        let result = syscall(number, args);
+        match (number, result) {
+            (10, Ok([made, _])) => own |= 1 << made,
+            (11, Ok(_)) => own &= !slot,
+            _ => {}
+        }
+        let status = match result {
             Ok(_) => 0,
             Err(Error::NoCapability) => 1,
             Err(Error::NotPermitted) => 2,

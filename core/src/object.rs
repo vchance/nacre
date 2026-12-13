@@ -1,12 +1,29 @@
 //! Kernel objects, counted by the capabilities and mappings that refer to
 //! them. An object is destroyed when the last one goes. Portable.
+//!
+//! There is no fixed table of objects for programs to fill. Objects live in
+//! chunks, frames of `PER_CHUNK` entries, and every chunk is paid for by one
+//! budget, a page from it, or by the kernel: an object a program has made sits
+//! in a chunk its own budget paid for, so making many objects uses up that
+//! budget and nothing anyone else depends on. A chunk is freed, and its page
+//! refunded, when its last object goes.
+//!
+//! Chunks are found by number through a two-level directory with room for a
+//! chunk per frame the frame allocator can hand out, so memory runs out before
+//! the directory does. An object's id is its chunk number and its place there.
 #![forbid(unsafe_code)]
 
 use crate::arch::Arch;
 use crate::cap::ObjectId;
-use crate::frames::PageList;
+use crate::frames::{FrameBox, PageList};
+use crate::mm::PAGE;
 
-pub const MAX_OBJECTS: usize = 64;
+/// Objects in one chunk.
+pub const PER_CHUNK: usize = 48;
+/// Chunks one directory frame lists.
+const PER_DIRECTORY: usize = PAGE / 8;
+/// Directory frames; with `PER_DIRECTORY`, a chunk for every frame of 8 GiB.
+const DIRECTORIES: usize = 4096;
 
 pub enum Object<A: Arch> {
     /// A meeting point: a sender waits for a receiver, or the other way round.
@@ -78,68 +95,121 @@ impl<A: Arch> Object<A> {
 struct Entry<A: Arch> {
     object: Object<A>,
     references: usize,
+    /// For a budget: a chunk it paid for that may have room.
+    room: Option<usize>,
 }
 
-pub struct Objects<A: Arch>([Option<Entry<A>>; MAX_OBJECTS]);
+struct Chunk<A: Arch> {
+    /// The budget that paid for it; `None` for the kernel's own.
+    owner: Option<ObjectId>,
+    used: usize,
+    entries: [Option<Entry<A>>; PER_CHUNK],
+}
+
+type Directory<A> = [Option<FrameBox<A, Chunk<A>>>; PER_DIRECTORY];
+
+pub struct Objects<A: Arch> {
+    directories: [Option<FrameBox<A, Directory<A>>>; DIRECTORIES],
+    /// No chunk number below this one is free.
+    lowest_free: usize,
+    /// A kernel chunk that may have room.
+    kernel_room: Option<usize>,
+}
 
 /// Why an object could not be created and paid for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ChargeError {
-    /// The budget lacks the pages, or the object could not get its own.
+    /// The budget lacks the pages, or memory ran out.
     NoMemory,
-    /// There are too many objects.
-    Full,
 }
 
 impl<A: Arch> Objects<A> {
     pub const fn new() -> Self {
-        Objects([const { None }; MAX_OBJECTS])
-    }
-
-    /// Starts with no references. `None`, with `object` dropped, if full.
-    pub fn create(&mut self, object: Object<A>) -> Option<ObjectId> {
-        let slot = self.0.iter().position(Option::is_none)?;
-        self.0[slot] = Some(Entry {
-            object,
-            references: 0,
-        });
-        Some(ObjectId(slot))
-    }
-
-    pub fn get(&self, id: ObjectId) -> Option<&Object<A>> {
-        Some(&self.0.get(id.0)?.as_ref()?.object)
-    }
-
-    pub fn get_mut(&mut self, id: ObjectId) -> Option<&mut Object<A>> {
-        Some(&mut self.0.get_mut(id.0)?.as_mut()?.object)
-    }
-
-    /// Destroys every object, references or not.
-    pub fn clear(&mut self) {
-        for entry in &mut self.0 {
-            *entry = None;
+        Objects {
+            directories: [const { None }; DIRECTORIES],
+            lowest_free: 0,
+            kernel_room: None,
         }
     }
 
+    /// The kernel's own object, paid for by nobody; it must not be charged to
+    /// a budget. Starts with no references. `None`, with `object` dropped, if
+    /// memory runs out.
+    pub fn create(&mut self, object: Object<A>) -> Option<ObjectId> {
+        debug_assert!(
+            matches!(
+                object,
+                Object::Memory { budget: None, .. }
+                    | Object::Budget { parent: None, .. }
+                    | Object::Endpoint
+                    | Object::Notification { .. }
+            ),
+            "charged objects are made with create_charged"
+        );
+        self.place(None, object)
+    }
+
+    pub fn get(&self, id: ObjectId) -> Option<&Object<A>> {
+        Some(&self.entry(id)?.object)
+    }
+
+    pub fn get_mut(&mut self, id: ObjectId) -> Option<&mut Object<A>> {
+        Some(&mut self.entry_mut(id)?.object)
+    }
+
+    /// How many chunks there are; for tests and reports.
+    pub fn chunk_count(&self) -> usize {
+        self.directories
+            .iter()
+            .flatten()
+            .map(|directory| directory.iter().flatten().count())
+            .sum()
+    }
+
+    /// Frames holding chunks and directories; for tests and reports.
+    pub fn frames_used(&self) -> usize {
+        self.chunk_count() + self.directories.iter().flatten().count()
+    }
+
+    /// Chunks `budget` has paid for: a page each.
+    pub fn chunks_paid_by(&self, budget: ObjectId) -> usize {
+        self.directories
+            .iter()
+            .flatten()
+            .flat_map(|directory| directory.iter().flatten())
+            .filter(|chunk| chunk.owner == Some(budget))
+            .count()
+    }
+
+    /// Destroys every object, references or not, and frees every chunk.
+    pub fn clear(&mut self) {
+        for directory in &mut self.directories {
+            *directory = None;
+        }
+        self.lowest_free = 0;
+        self.kernel_room = None;
+    }
+
     pub fn acquire(&mut self, id: ObjectId) {
-        self.0[id.0].as_mut().expect("no such object").references += 1;
+        self.entry_mut(id).expect("no such object").references += 1;
     }
 
     /// Returns true if that was the last reference and the object is gone.
-    /// Destroying an object gives what it was charged back to its budget, and
-    /// drops the budget's reference, which may destroy that in turn.
+    /// Destroying an object gives what it was charged back to its budget; if
+    /// that empties its chunk, the chunk goes too, its page is refunded, and
+    /// its reference to the budget is dropped, which may destroy that in turn.
     pub fn release(&mut self, id: ObjectId) -> bool {
         let mut next = Some(id);
         let (mut gone, mut first) = (false, true);
         while let Some(id) = next.take() {
-            let entry = self.0[id.0].as_mut().expect("no such object");
+            let entry = self.entry_mut(id).expect("no such object");
             entry.references -= 1;
             if entry.references > 0 {
                 break;
             }
             gone |= first;
             first = false;
-            let object = self.0[id.0].take().expect("no such object").object;
+            let (object, emptied) = self.remove(id);
             let (budget, amount) = match &object {
                 Object::Memory { pages, budget } => {
                     (*budget, Object::<A>::memory_cost(pages.len()))
@@ -149,8 +219,8 @@ impl<A: Arch> Objects<A> {
                     total,
                     parent,
                 } => {
-                    // Everything charged to it holds a reference, so has been
-                    // freed and refunded by now.
+                    // Everything charged to it holds a reference, directly or
+                    // through its chunk, so has been freed and refunded by now.
                     assert_eq!(left, total, "budget destroyed with pages still charged");
                     (*parent, *total)
                 }
@@ -160,14 +230,18 @@ impl<A: Arch> Objects<A> {
             drop(object);
             if let Some(budget) = budget {
                 self.refund(budget, amount);
-                next = Some(budget);
+            }
+            if let Some(owner) = emptied {
+                self.refund(owner, 1);
+                next = Some(owner);
             }
         }
         gone
     }
 
-    /// Charges `budget` for `cost`, then creates the object `make` returns,
-    /// which keeps a reference to the budget. Everything is undone on failure.
+    /// Charges `budget` for `cost`, then creates the object `make` returns, in
+    /// a chunk `budget` paid for, which keeps a reference to it. A new chunk
+    /// costs `budget` a page more. Everything is undone on failure.
     pub fn create_charged(
         &mut self,
         budget: ObjectId,
@@ -177,16 +251,11 @@ impl<A: Arch> Objects<A> {
         if !self.charge(budget, cost) {
             return Err(ChargeError::NoMemory);
         }
-        let Some(object) = make(budget) else {
+        let placed = make(budget).and_then(|object| self.place(Some(budget), object));
+        placed.ok_or_else(|| {
             self.refund(budget, cost);
-            return Err(ChargeError::NoMemory);
-        };
-        let Some(id) = self.create(object) else {
-            self.refund(budget, cost);
-            return Err(ChargeError::Full);
-        };
-        self.acquire(budget);
-        Ok(id)
+            ChargeError::NoMemory
+        })
     }
 
     /// Takes `pages` from a budget. False, taking nothing, if it lacks them.
@@ -212,5 +281,120 @@ impl<A: Arch> Objects<A> {
             Some(Object::Budget { left, .. }) => *left,
             _ => 0,
         }
+    }
+
+    fn chunk(&self, number: usize) -> Option<&Chunk<A>> {
+        let directory = self.directories.get(number / PER_DIRECTORY)?.as_ref()?;
+        directory[number % PER_DIRECTORY].as_deref()
+    }
+
+    fn chunk_mut(&mut self, number: usize) -> Option<&mut Chunk<A>> {
+        let directory = self.directories.get_mut(number / PER_DIRECTORY)?.as_mut()?;
+        directory[number % PER_DIRECTORY].as_deref_mut()
+    }
+
+    fn entry(&self, id: ObjectId) -> Option<&Entry<A>> {
+        self.chunk(id.0 / PER_CHUNK)?.entries[id.0 % PER_CHUNK].as_ref()
+    }
+
+    fn entry_mut(&mut self, id: ObjectId) -> Option<&mut Entry<A>> {
+        self.chunk_mut(id.0 / PER_CHUNK)?.entries[id.0 % PER_CHUNK].as_mut()
+    }
+
+    fn room(&mut self, owner: Option<ObjectId>) -> &mut Option<usize> {
+        match owner {
+            None => &mut self.kernel_room,
+            Some(budget) => &mut self.entry_mut(budget).expect("no such budget").room,
+        }
+    }
+
+    /// Puts `object` in a chunk `owner` paid for, making one if none has room.
+    /// `None`, with `object` dropped, if that fails.
+    fn place(&mut self, owner: Option<ObjectId>, object: Object<A>) -> Option<ObjectId> {
+        let hint = *self.room(owner);
+        let number = match hint.filter(|&n| {
+            self.chunk(n)
+                .is_some_and(|c| c.owner == owner && c.used < PER_CHUNK)
+        }) {
+            Some(number) => number,
+            None => {
+                let number = self.new_chunk(owner)?;
+                *self.room(owner) = Some(number);
+                number
+            }
+        };
+        let chunk = self.chunk_mut(number).expect("chunk just found");
+        let slot = chunk.entries.iter().position(Option::is_none)?;
+        chunk.entries[slot] = Some(Entry {
+            object,
+            references: 0,
+            room: None,
+        });
+        chunk.used += 1;
+        Some(ObjectId(number * PER_CHUNK + slot))
+    }
+
+    /// A new, empty chunk, paid for by `owner`, which it keeps a reference to.
+    fn new_chunk(&mut self, owner: Option<ObjectId>) -> Option<usize> {
+        let number = (self.lowest_free..DIRECTORIES * PER_DIRECTORY).find(|&n| {
+            self.directories[n / PER_DIRECTORY]
+                .as_ref()
+                .is_none_or(|d| d[n % PER_DIRECTORY].is_none())
+        })?;
+        let directory = &mut self.directories[number / PER_DIRECTORY];
+        if directory.is_none() {
+            *directory = Some(FrameBox::new([const { None }; PER_DIRECTORY])?);
+        }
+        if let Some(budget) = owner {
+            if !self.charge(budget, 1) {
+                return None;
+            }
+        }
+        let chunk = FrameBox::new(Chunk {
+            owner,
+            used: 0,
+            entries: [const { None }; PER_CHUNK],
+        });
+        let Some(chunk) = chunk else {
+            if let Some(budget) = owner {
+                self.refund(budget, 1);
+            }
+            return None;
+        };
+        let directory = self.directories[number / PER_DIRECTORY]
+            .as_mut()
+            .expect("made above");
+        directory[number % PER_DIRECTORY] = Some(chunk);
+        self.lowest_free = number + 1;
+        if let Some(budget) = owner {
+            self.acquire(budget);
+        }
+        Some(number)
+    }
+
+    /// Takes the object out of its chunk. If that empties the chunk, frees it
+    /// and returns the budget that paid for it, which the caller refunds and
+    /// releases.
+    fn remove(&mut self, id: ObjectId) -> (Object<A>, Option<ObjectId>) {
+        let number = id.0 / PER_CHUNK;
+        let chunk = self.chunk_mut(number).expect("no such object");
+        let entry = chunk.entries[id.0 % PER_CHUNK]
+            .take()
+            .expect("no such object");
+        chunk.used -= 1;
+        let owner = chunk.owner;
+        if chunk.used > 0 {
+            *self.room(owner) = Some(number);
+            return (entry.object, None);
+        }
+        let directory = self.directories[number / PER_DIRECTORY]
+            .as_mut()
+            .expect("chunk found above");
+        directory[number % PER_DIRECTORY] = None;
+        self.lowest_free = self.lowest_free.min(number);
+        if *self.room(owner) == Some(number) {
+            *self.room(owner) = None;
+        }
+        (entry.object, owner)
     }
 }

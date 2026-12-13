@@ -158,7 +158,7 @@ def check(text, cores, arm=False):
         "[kernel] consumer killed: Memory { address: 400010000000",
         "[kernel] intruder killed",
         "[kernel] spinner exited",
-        "split budget enforced; 8 MiB over the limit refused",
+        "split budget enforced; objects paid for and given back; 8 MiB over the limit refused",
         "[kernel] heap exited",
         "fuzzer: survived",
         "allocating after: answered",

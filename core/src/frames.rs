@@ -166,3 +166,65 @@ impl<A: Arch> Drop for PageList<A> {
         A::frames().free(Frame(self.list.0));
     }
 }
+
+/// A value kept in a frame of its own, like a `Box` whose memory is a frame.
+/// Dropping it drops the value and frees the frame.
+pub struct FrameBox<A: Arch, T> {
+    at: core::ptr::NonNull<T>,
+    machine: PhantomData<A>,
+}
+
+impl<A: Arch, T> FrameBox<A, T> {
+    /// `None`, with `value` dropped, if memory runs out.
+    pub fn new(value: T) -> Option<Self> {
+        const {
+            assert!(
+                size_of::<T>() <= PAGE && align_of::<T>() <= PAGE,
+                "does not fit a frame"
+            );
+        }
+        let frame = A::frames().allocate::<A>()?;
+        let at = A::virt(frame.0) as *mut T;
+        // SAFETY: the frame is ours alone, mapped at `at`, and large and
+        // aligned enough for a `T`, as checked above.
+        unsafe { at.write(value) };
+        Some(FrameBox {
+            at: core::ptr::NonNull::new(at).expect("frames are never at address 0"),
+            machine: PhantomData,
+        })
+    }
+
+    fn physical(&self) -> usize {
+        self.at.as_ptr() as usize - A::virt(0)
+    }
+}
+
+impl<A: Arch, T> core::ops::Deref for FrameBox<A, T> {
+    type Target = T;
+
+    fn deref(&self) -> &T {
+        // SAFETY: written in `new`, and only reached through this box.
+        unsafe { self.at.as_ref() }
+    }
+}
+
+impl<A: Arch, T> core::ops::DerefMut for FrameBox<A, T> {
+    fn deref_mut(&mut self) -> &mut T {
+        // SAFETY: as for `deref`, and `&mut self` makes it exclusive.
+        unsafe { self.at.as_mut() }
+    }
+}
+
+impl<A: Arch, T> Drop for FrameBox<A, T> {
+    fn drop(&mut self) {
+        // SAFETY: the value is valid, and is not used again.
+        unsafe { core::ptr::drop_in_place(self.at.as_ptr()) };
+        A::frames().free(Frame(self.physical()));
+    }
+}
+
+// SAFETY: a `FrameBox` owns its value as a `Box` does, so it may move between
+// cores, or be shared, exactly when the value may.
+unsafe impl<A: Arch, T: Send> Send for FrameBox<A, T> {}
+// SAFETY: as above.
+unsafe impl<A: Arch, T: Sync> Sync for FrameBox<A, T> {}

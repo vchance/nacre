@@ -131,7 +131,16 @@ pub fn start_cores() -> usize {
         return 1;
     }
     timer::wake_others(page);
-    // Wait until no more cores arrive.
+    // Nothing says how many cores there are without parsing ACPI, so wait for
+    // them to stop arriving. The first may take a while: in an emulator on a
+    // busy host, a started core can wait long for a host thread. A machine
+    // with one core pays the full second once, at boot.
+    for _ in 0..100 {
+        if COUNT.load(Acquire) != 0 {
+            break;
+        }
+        timer::delay_us(10_000);
+    }
     let mut seen = u32::MAX;
     while COUNT.load(Acquire) != seen {
         seen = COUNT.load(Acquire);

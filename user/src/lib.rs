@@ -58,6 +58,8 @@ mod call {
     pub const REVOKE: u64 = 7;
     pub const ALLOCATE: u64 = 8;
     pub const SPLIT: u64 = 9;
+    pub const CREATE: u64 = 10;
+    pub const DELETE: u64 = 11;
 }
 
 /// No capability.
@@ -178,6 +180,25 @@ pub fn allocate_from(budget: u64, pages: usize) -> Result<u64, Error> {
 /// to another program: returns its slot. They go back when it is destroyed.
 pub fn split(budget: u64, pages: usize) -> Result<u64, Error> {
     syscall(call::SPLIT, [budget, pages as u64, 0, 0]).map(|[slot, _]| slot)
+}
+
+/// Drops the capability in `slot`, and unmaps what was mapped through it.
+/// The object goes, and its pages go back to its budget, once nothing else
+/// refers to it.
+pub fn delete(slot: u64) -> Result<(), Error> {
+    syscall(call::DELETE, [slot, 0, 0, 0]).map(|_| ())
+}
+
+/// A new endpoint, which the program can send and receive on, paid for by the
+/// budget in `budget`: returns its slot.
+pub fn create_endpoint(budget: u64) -> Result<u64, Error> {
+    syscall(call::CREATE, [budget, 0, 0, 0]).map(|[slot, _]| slot)
+}
+
+/// A new notification, which the program can signal and wait on, paid for by
+/// the budget in `budget`: returns its slot.
+pub fn create_notification(budget: u64) -> Result<u64, Error> {
+    syscall(call::CREATE, [budget, 1, 0, 0]).map(|[slot, _]| slot)
 }
 
 /// One line of output, sent in a single system call so lines from different

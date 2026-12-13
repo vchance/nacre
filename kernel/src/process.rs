@@ -65,6 +65,10 @@ mod call {
     pub const ALLOCATE: u64 = 8;
     /// (budget, pages) -> slot: a new budget holding pages taken from this one.
     pub const SPLIT: u64 = 9;
+    /// (budget, kind: 0 endpoint, 1 notification) -> slot
+    pub const CREATE: u64 = 10;
+    /// (slot): drops that capability, and what was mapped through it.
+    pub const DELETE: u64 = 11;
 }
 
 mod status {
@@ -354,7 +358,7 @@ impl Scheduler {
         self.objects.clear();
     }
 
-    /// Only boot code creates objects for now, so a full table is a bug.
+    /// The kernel's own object, made at boot; running out of memory then is fatal.
     pub fn create(&mut self, object: Object) -> ObjectId {
         self.objects
             .create(object)
@@ -552,6 +556,8 @@ impl Scheduler {
             call::REVOKE => self.revoke(i, a),
             call::ALLOCATE => self.allocate(i, a, b),
             call::SPLIT => self.split(i, a, b),
+            call::CREATE => self.create_object(i, a, b),
+            call::DELETE => self.delete(i, a),
             _ => return self.end(i, format_args!("killed: no system call {number}")),
         };
         match reply {
@@ -812,6 +818,34 @@ impl Scheduler {
         Ok(Some([status::OK, slot as u64, 0]))
     }
 
+    /// A new endpoint or notification, paid for by the budget in `slot`: it
+    /// costs no pages of its own, only its share of a chunk.
+    fn create_object(&mut self, i: usize, slot: u64, kind: u64) -> Reply {
+        let budget = self.capability(i, slot, rights::SPEND, is_budget)?.object;
+        let (object, rights) = match kind {
+            0 => (Object::Endpoint, rights::SEND | rights::RECEIVE),
+            1 => (Object::notification(), rights::SIGNAL | rights::WAIT),
+            _ => return Err(status::INVALID),
+        };
+        let object = self.create_charged(i, budget, 0, |_| Some(object))?;
+        let capability = self.new_capability(object, rights, None);
+        let slot = self
+            .process(i)
+            .capabilities
+            .insert(capability)
+            .map_err(status_of)?;
+        Ok(Some([status::OK, slot as u64, 0]))
+    }
+
+    /// Drops the capability in `slot`. What was derived from it stays, as if
+    /// derived from its parent; the object goes if nothing else refers to it,
+    /// and what it was charged goes back to its budget.
+    fn delete(&mut self, i: usize, slot: u64) -> Reply {
+        self.process(i).capabilities.get(slot).map_err(status_of)?;
+        self.delete_capability(i, slot as usize);
+        Ok(Some([status::OK, 0, 0]))
+    }
+
     /// Moves `pages` from the budget in `slot` to a new budget, given back
     /// when the new one is destroyed.
     fn split(&mut self, i: usize, slot: u64, pages: u64) -> Reply {
@@ -833,8 +867,8 @@ impl Scheduler {
         Ok(Some([status::OK, slot as u64, 0]))
     }
 
-    /// Charges `budget` for `cost`, then creates the object `make` returns,
-    /// which keeps a reference to the budget. Everything is undone on failure.
+    /// Charges `budget` for `cost`, then creates the object `make` returns, in
+    /// a chunk the budget paid for. Everything is undone on failure.
     fn create_charged(
         &mut self,
         i: usize,
@@ -847,10 +881,7 @@ impl Scheduler {
         }
         self.objects
             .create_charged(budget, cost, make)
-            .map_err(|error| match error {
-                ChargeError::NoMemory => status::NO_MEMORY,
-                ChargeError::Full => status::FULL,
-            })
+            .map_err(|ChargeError::NoMemory| status::NO_MEMORY)
     }
 
     /// Deletes every capability derived, directly or not, from the one in
