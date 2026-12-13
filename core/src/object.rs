@@ -370,6 +370,16 @@ impl<A: Arch> Objects<A> {
         Some(ObjectId(number * PER_CHUNK + slot))
     }
 
+    /// Takes one page, already charged to `budget`, off the total of it and of
+    /// every budget above it, since none of them will ever have it back.
+    fn spend_for_good(&mut self, budget: Option<ObjectId>) {
+        let mut next = budget;
+        while let Some(Object::Budget { total, parent, .. }) = next.and_then(|b| self.get_mut(b)) {
+            *total -= 1;
+            next = *parent;
+        }
+    }
+
     /// A new, empty chunk, paid for by `owner`, which it keeps a reference to.
     fn new_chunk(&mut self, owner: Option<ObjectId>) -> Option<usize> {
         let number = (self.lowest_free..DIRECTORIES * PER_DIRECTORY).find(|&n| {
@@ -377,14 +387,29 @@ impl<A: Arch> Objects<A> {
                 .as_ref()
                 .is_none_or(|d| d[n % PER_DIRECTORY].is_none())
         })?;
-        let directory = &mut self.directories[number / PER_DIRECTORY];
-        if directory.is_none() {
-            *directory = Some(FrameBox::new([const { None }; PER_DIRECTORY])?);
-        }
+        // A directory frame is kernel memory too, so the budget whose chunk
+        // needs a new one pays for it, along with the chunk's own page. A
+        // directory is never freed, so that page is spent for good: it comes
+        // off the totals of the budget and of those above it as well as what is
+        // left, which keeps their accounts balanced when they are destroyed. Budget teardown,
+        // when it exists, is where directory frames can be freed and refunded.
+        let needs_directory = self.directories[number / PER_DIRECTORY].is_none();
+        let cost = 1 + usize::from(needs_directory);
         if let Some(budget) = owner {
-            if !self.charge(budget, 1) {
+            if !self.charge(budget, cost) {
                 return None;
             }
+        }
+        if needs_directory {
+            let directory = FrameBox::new([const { None }; PER_DIRECTORY]);
+            let Some(directory) = directory else {
+                if let Some(budget) = owner {
+                    self.refund(budget, cost);
+                }
+                return None;
+            };
+            self.directories[number / PER_DIRECTORY] = Some(directory);
+            self.spend_for_good(owner);
         }
         let chunk = FrameBox::new(Chunk {
             owner,
@@ -392,6 +417,7 @@ impl<A: Arch> Objects<A> {
             entries: [const { None }; PER_CHUNK],
         });
         let Some(chunk) = chunk else {
+            // The directory, if one was just made, stays and stays paid for.
             if let Some(budget) = owner {
                 self.refund(budget, 1);
             }
