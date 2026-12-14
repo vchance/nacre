@@ -89,20 +89,33 @@ pub fn test_pan() {
 }
 
 /// Whether speculation could let a program read kernel memory through the
-/// shared tables (Meltdown). AMD's CPUs are not affected; Intel's say they
-/// are not with RDCL_NO in IA32_ARCH_CAPABILITIES. An Intel CPU that does not
-/// say so, and is not one of the older designs Linux lists as unaffected, is
-/// affected, and the kernel refuses to boot on it rather than carry a second
-/// page-table scheme (ARCHITECTURE.md, section 4). Anything else boots, with
-/// the answer as information.
+/// shared tables (Meltdown). AMD's and Hygon's CPUs are not affected; others
+/// say so with RDCL_NO in IA32_ARCH_CAPABILITIES. Of the CPUs that do not say,
+/// only the old Intel designs that do not speculate at all are accepted. The
+/// kernel refuses to boot on the rest rather than carry a second page-table
+/// scheme (ARCHITECTURE.md, section 4).
+///
+/// This follows Linux's `cpu_vuln_whitelist` and `cpu_set_bug_bits` in
+/// arch/x86/kernel/cpu/common.c, with the model numbers of
+/// arch/x86/include/asm/intel-family.h (torvalds/linux master at 0c2bc7e77f8a,
+/// read 2026-12-14). There only AMD and Hygon are marked NO_MELTDOWN, and
+/// Bonnell and Saltwell NO_SPECULATION. Silvermont, Airmont, Goldmont,
+/// Goldmont Plus and Xeon Phi are not marked, so Linux isolates them unless
+/// they report RDCL_NO; whether each is in fact vulnerable was not confirmed
+/// from Intel.
 pub fn meltdown() -> &'static str {
     use core::arch::x86_64::__cpuid_count;
     // SAFETY: CPUID, then the MSR only if CPUID lists it.
     unsafe {
         let vendor = __cpuid_count(0, 0);
         let id = (vendor.ebx, vendor.edx, vendor.ecx);
+        // "AuthenticAMD".
         if id == (0x6874_7541, 0x6974_6e65, 0x444d_4163) {
             return "not affected (AMD)";
+        }
+        // "HygonGenuine".
+        if id == (0x6f67_7948, 0x6e65_476e, 0x656e_6975) {
+            return "not affected (Hygon)";
         }
         if vendor.eax >= 7 && __cpuid_count(7, 0).edx & 1 << 29 != 0 {
             let (low, _high): (u32, u32);
@@ -111,35 +124,30 @@ pub fn meltdown() -> &'static str {
                 return "not affected (RDCL_NO)";
             }
         }
-        // "GenuineIntel".
-        if id == (0x756e_6547, 0x4965_6e69, 0x6c65_746e) {
-            let eax = __cpuid_count(1, 0).eax;
-            let family = eax >> 8 & 0xf;
-            let model = (eax >> 16 & 0xf) << 4 | eax >> 4 & 0xf;
-            // Families other than 6 are the Pentium and earlier and the
-            // Pentium 4, which do not speculate across privilege checks that
-            // way. In family 6, the in-order Atoms (Bonnell, Saltwell), the
-            // Silvermont and Airmont Atoms, Goldmont and Goldmont Plus, and
-            // Xeon Phi are on Linux's list of CPUs without Meltdown. A model
-            // number missing from here makes the kernel refuse, never boot
-            // wrongly.
-            const UNAFFECTED: [u32; 15] = [
-                0x1c, 0x26, 0x27, 0x35, 0x36, 0x37, 0x4a, 0x4d, 0x5a, 0x5d, 0x57, 0x85, 0x5c,
-                0x5f, 0x7a,
-            ];
-            if family != 6 {
-                return "not affected (CPU predates speculation across privilege checks)";
-            }
-            if UNAFFECTED.contains(&model) {
-                return "not affected (known core)";
-            }
-            panic!(
-                "meltdown: this Intel CPU (family {family}, model {model:#x}) does not report \
-                 RDCL_NO, so it is affected, and the kernel has no page-table isolation"
-            );
+        let eax = __cpuid_count(1, 0).eax;
+        let mut family = eax >> 8 & 0xf;
+        let mut model = eax >> 4 & 0xf;
+        if family == 6 || family == 0xf {
+            model |= (eax >> 16 & 0xf) << 4;
         }
+        if family == 0xf {
+            family += eax >> 20 & 0xff;
+        }
+        // "GenuineIntel": the 486 and Pentium families, and the in-order Atoms
+        // (Bonnell 0x1c, 0x26; Saltwell 0x27, 0x35, 0x36). Not the Pentium 4
+        // (family 15), which Linux counts as affected.
+        const IN_ORDER_ATOMS: [u32; 5] = [0x1c, 0x26, 0x27, 0x35, 0x36];
+        if id == (0x756e_6547, 0x4965_6e69, 0x6c65_746e)
+            && (family < 6 || family == 6 && IN_ORDER_ATOMS.contains(&model))
+        {
+            return "not affected (does not speculate)";
+        }
+        panic!(
+            "meltdown: this CPU (family {family}, model {model:#x}) is not AMD's or Hygon's and \
+             does not report RDCL_NO, so it may be affected, and the kernel has no \
+             page-table isolation"
+        );
     }
-    "CPU does not say it is immune; no page-table isolation yet"
 }
 
 pub fn protect_memory() -> &'static str {

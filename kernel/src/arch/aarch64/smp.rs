@@ -297,6 +297,9 @@ extern "C" fn secondary_start(core: u64) -> ! {
     let _ = paging::install();
     exception::init();
     timer::start_core(core as usize);
+    // Each core's own registers: big and little cores differ, and the boot
+    // core is not necessarily the vulnerable one.
+    super::meltdown();
     #[cfg(feature = "ap-stack-test")]
     if core == 1 {
         overflow(0);

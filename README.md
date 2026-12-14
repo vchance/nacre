@@ -226,10 +226,12 @@ The log line a program leaves at exit says how many of its calls were handed
 over (`client exited, ..., 1001 direct switches`), and `arm-hvf-1` and the other
 single-core matrix entries check that most were.
 
-The boot line `meltdown:` says whether the CPU declares itself immune to
-Meltdown (CSV3 on Arm, or a core Arm lists as unaffected; RDCL_NO or an AMD
-CPU on x86-64). Where it does not, programs share the kernel's tables and
-page-table isolation is still to do.
+The boot line `meltdown:` says why the CPU is taken to be unaffected by
+Meltdown (CSV3, or a core on Linux's safe list, on Arm; AMD, Hygon, RDCL_NO
+or a design that does not speculate on x86-64). Programs share the kernel's
+tables and there is no page-table isolation, so on any other CPU the kernel
+panics at boot. The lists and their sources are with `meltdown()` in
+`kernel/src/arch`.
 
 ## Budgets
 
