@@ -135,7 +135,7 @@ pub fn exit() -> ! {
 /// `budget`: returns the slot of the capability that names it. It does not run
 /// until `thread_start`.
 pub fn thread_create(budget: u64) -> Result<u64, Error> {
-    syscall(call::THREAD_CREATE, [budget, 0, 0, 0]).map(|[slot, _]| slot)
+    syscall(call::THREAD_CREATE, [budget, abi::NO_SLOT, 0, 0]).map(|[slot, _]| slot)
 }
 
 /// Starts the stopped thread `thread` names at `entry`, which gets `argument`,
