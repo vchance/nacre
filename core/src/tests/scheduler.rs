@@ -1615,6 +1615,7 @@ proptest! {
     /// books balance after every call, and once they have all ended every
     /// frame is back and every budget is whole.
     #[test]
+    #[cfg_attr(miri, ignore = "too slow under Miri; runs natively")]
     fn random_calls_keep_the_books_and_leak_nothing(
         seed in any::<u64>(),
         steps in proptest::collection::vec(any::<(u8, u8, u8, u8, u8)>(), 1..if cfg!(miri) { 40 } else { 300 }),

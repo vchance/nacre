@@ -112,6 +112,7 @@ fn chunks_and_their_ids_are_reused() {
 }
 
 #[test]
+#[cfg_attr(miri, ignore = "too slow under Miri; runs natively")]
 fn a_deep_chain_of_budgets_is_destroyed_without_recursion() {
     let world = World::with_pool(8, if cfg!(miri) { 600 } else { 4096 });
     let mut objects = Objects::<Fake>::new();
@@ -260,6 +261,7 @@ proptest! {
     /// total, and when every capability is gone so is every object, every page
     /// is back, and the roots are whole.
     #[test]
+    #[cfg_attr(miri, ignore = "too slow under Miri; runs natively")]
     fn budgets_balance(ops in prop::collection::vec(op(), 0..if cfg!(miri) { 40 } else { 150 })) {
         let world = World::with_pool(200, 200);
         let mut objects = Objects::<Fake>::new();
@@ -339,6 +341,7 @@ proptest! {
 }
 
 #[test]
+#[cfg_attr(miri, ignore = "too slow under Miri; runs natively")]
 fn a_directory_frame_is_charged_to_the_budget_whose_chunk_needs_it() {
     let _world = World::with_pool(8, 2048);
     let mut objects = Objects::<Fake>::new();
