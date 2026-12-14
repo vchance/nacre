@@ -175,7 +175,7 @@ impl World {
         let t = self.thread_of(cap);
         let id = self.rig.scheduler.id(t);
         let run = self.rig.world.take_run(id).expect("queued by the start");
-        assert!(self.rig.scheduler.admit(&run, core));
+        assert!(self.rig.scheduler.admit(run.id(), core).is_some());
         (cap, t)
     }
 
@@ -207,7 +207,7 @@ impl World {
             for t in 0..MAX_THREADS {
                 if t != self.p && self.rig.alive(t) {
                     let id = self.rig.scheduler.id(t);
-                    self.rig.scheduler.interrupted(id, false);
+                    self.rig.scheduler.interrupted(id);
                 }
             }
             let outcome = self.rig.step(self.p);
@@ -485,7 +485,7 @@ fn a_thread_it_pays_for_in_a_domain_that_stays_is_stopped() {
     let mut w = world();
     let (child, _, stays) = w.child(B, 0);
     let (thread, t) = w.thread(w.sub, child, 0);
-    w.rig.scheduler.interrupted(w.rig.scheduler.id(t), false);
+    w.rig.scheduler.interrupted(w.rig.scheduler.id(t));
     let d = w.domain_of(child);
     w.destroy();
     assert!(!w.rig.alive(t));
@@ -655,7 +655,7 @@ fn any_holder_carries_on_where_another_stopped() {
     let t = w.thread_of(cap);
     let id = w.rig.scheduler.id(t);
     let run = w.rig.world.take_run(id).expect("queued");
-    assert!(w.rig.scheduler.admit(&run, 1));
+    assert!(w.rig.scheduler.admit(run.id(), 1).is_some());
     w.rig.paused = true;
     w.rig.core = 1;
     assert_eq!(
@@ -669,7 +669,7 @@ fn any_holder_carries_on_where_another_stopped() {
         w.rig.call(p, call::THREAD_STOP, [cap, 0, 0, 0]),
         Outcome::Blocked
     );
-    w.rig.scheduler.interrupted(id, false);
+    w.rig.scheduler.interrupted(id);
     w.rig.collect();
     assert_eq!(w.rig.woken(p), Some(OK));
     w.gone(call::ALLOCATE, [sub, 1, 0, 0]);
@@ -739,7 +739,7 @@ fn destroying_the_budget_that_pays_for_the_caller_ends_it_and_finishes() {
         let mut outcome = Outcome::Blocked;
         for _ in 0..100 {
             if thread_dies || domain_dies {
-                w.rig.scheduler.interrupted(w.rig.scheduler.id(beside), false);
+                w.rig.scheduler.interrupted(w.rig.scheduler.id(beside));
             }
             outcome = w.rig.step(t);
             if outcome != Outcome::Blocked {
@@ -914,7 +914,7 @@ proptest! {
                     let t = w.thread_of(slot);
                     let id = w.rig.scheduler.id(t);
                     let run = w.rig.world.take_run(id).expect("queued");
-                    prop_assert!(w.rig.scheduler.admit(&run, a % 2));
+                    prop_assert!(w.rig.scheduler.admit(run.id(), a % 2).is_some());
                 }
                 _ => {}
             }

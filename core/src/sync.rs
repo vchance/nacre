@@ -238,6 +238,33 @@ macro_rules! array_of {
 }
 pub(crate) use array_of;
 
+/// Under loom, locks made while `blocking_locks` holds are loom's own blocking
+/// mutex instead of the ticket lock, for the models that check what is done
+/// under the locks, not the lock.
+///
+/// A ticket lock makes its waiters spin, and every turn of every spin is a
+/// point loom interleaves, though it changes nothing; a scheduler model takes
+/// dozens of locks. A mutex blocks its waiter instead. It excludes, releases
+/// and acquires as the ticket lock does (taking a ticket is relaxed and orders
+/// nothing), and lets waiters in in any order, the order asked in among them,
+/// so a model sees no fewer behaviours of the code under the lock. That the
+/// ticket lock itself excludes, orders its writes and is fair is for the
+/// `loom_the_lock_*` models, and the queue models, which keep it.
+#[cfg(all(loom, test))]
+pub(crate) fn blocking_locks<R>(build: impl FnOnce() -> R) -> R {
+    BLOCKING.set(true);
+    let built = build();
+    BLOCKING.set(false);
+    built
+}
+
+// Loom's threads all run on the operating system thread of their model, so
+// this reaches every lock the model makes and no other test's.
+#[cfg(all(loom, test))]
+std::thread_local! {
+    static BLOCKING: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
+}
+
 pub struct SpinLock<T> {
     /// The next ticket to hand out.
     next: AtomicU32,
@@ -245,6 +272,9 @@ pub struct SpinLock<T> {
     /// Both wrap, which is harmless: at most one ticket per core is out.
     serving: AtomicU32,
     value: UnsafeCell<T>,
+    /// Stands in for the ticket lock, if made by `blocking_locks`.
+    #[cfg(all(loom, test))]
+    blocking: Option<loom::sync::Mutex<()>>,
 }
 
 // SAFETY: the lock gives one core at a time access to the value.
@@ -267,6 +297,8 @@ impl<T> SpinLock<T> {
             next: AtomicU32::new(0),
             serving: AtomicU32::new(0),
             value: UnsafeCell::new(value),
+            #[cfg(test)]
+            blocking: BLOCKING.get().then(|| loom::sync::Mutex::new(())),
         }
     }
 
@@ -279,6 +311,15 @@ impl<T> SpinLock<T> {
     pub fn lock_rank(&self, rank: u32) -> Guard<'_, T> {
         if rank != 0 {
             held::acquire(rank);
+        }
+        #[cfg(all(loom, test))]
+        if let Some(mutex) = &self.blocking {
+            return Guard {
+                lock: self,
+                ticket: 0,
+                rank,
+                blocked: Some(mutex.lock().expect("not poisoned")),
+            };
         }
         let ticket = self.join();
         self.enter(ticket, rank)
@@ -303,6 +344,8 @@ impl<T> SpinLock<T> {
             lock: self,
             ticket,
             rank,
+            #[cfg(all(loom, test))]
+            blocked: None,
         }
     }
 
@@ -320,6 +363,9 @@ pub struct Guard<'a, T> {
     lock: &'a SpinLock<T>,
     ticket: u32,
     rank: u32,
+    /// The stand-in's guard, which lets go when dropped.
+    #[cfg(all(loom, test))]
+    blocked: Option<loom::sync::MutexGuard<'a, ()>>,
 }
 
 #[cfg(all(loom, test))]
@@ -348,10 +394,16 @@ impl<T> DerefMut for Guard<'_, T> {
 
 impl<T> Drop for Guard<'_, T> {
     fn drop(&mut self) {
+        #[cfg(all(loom, test))]
+        let ticketed = self.blocked.is_none();
+        #[cfg(not(all(loom, test)))]
+        let ticketed = true;
         // Only the holder writes `serving`, so no read-modify-write is needed.
-        self.lock
-            .serving
-            .store(self.ticket.wrapping_add(1), Release);
+        if ticketed {
+            self.lock
+                .serving
+                .store(self.ticket.wrapping_add(1), Release);
+        }
         if self.rank != 0 {
             held::release(self.rank);
         }

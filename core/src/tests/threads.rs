@@ -54,7 +54,7 @@ fn run_on(rig: &mut Rig, p: usize, core: usize) -> (u64, usize) {
     rig.ok(p, call::THREAD_START, [slot, ENTRY, STACK, 99]);
     let id = rig.scheduler.id(t);
     let run = rig.world.take_run(id).expect("queued by the start");
-    assert!(rig.scheduler.admit(&run, core));
+    assert!(rig.scheduler.admit(run.id(), core).is_some());
     (slot, t)
 }
 
@@ -87,7 +87,7 @@ fn a_thread_is_made_stopped_started_once_and_ends_by_its_own_call() {
         (run.domain, run.context.entry, run.context.stack, run.context.argument),
         (d, ENTRY as usize, STACK as usize, 99)
     );
-    assert!(rig.scheduler.admit(&run, 1));
+    assert!(rig.scheduler.admit(run.id(), 1).is_some());
     assert_eq!(rig.state(t), State::Ready);
     // Twice is invalid, whether or not it has run.
     assert_eq!(rig.call(p, call::THREAD_START, [cap, ENTRY, STACK, 1]), failed(status::INVALID));
@@ -279,11 +279,11 @@ fn a_core_that_took_a_thread_just_before_it_was_stopped_finds_it_gone() {
     // thread yet.
     let run = rig.world.take_run(rig.scheduler.id(t)).unwrap();
     assert_eq!(rig.call(p, call::THREAD_STOP, [cap, 0, 0, 0]), Outcome::Reply(OK));
-    assert!(!rig.scheduler.admit(&run, 1), "it must not run: it ended");
+    assert!(rig.scheduler.admit(run.id(), 1).is_none(), "it must not run: it ended");
     // Not even once its slot holds another thread.
     let (_, again) = create(&mut rig, p);
     assert_eq!(again, t);
-    assert!(!rig.scheduler.admit(&run, 1));
+    assert!(rig.scheduler.admit(run.id(), 1).is_none());
     rig.check();
 }
 
@@ -314,7 +314,7 @@ fn a_thread_kicked_while_in_user_mode_is_ended_by_the_interrupt() {
     assert_eq!(rig.call(p, call::THREAD_STOP, [cap, 0, 0, 0]), Outcome::Blocked);
     // The interrupt arrives: the core, in the kernel's tables, says so.
     let id = rig.scheduler.id(t);
-    assert!(!rig.scheduler.interrupted(id, false));
+    assert!(!rig.scheduler.interrupted(id));
     assert!(!rig.alive(t));
     rig.collect();
     assert_eq!(rig.woken(p), Some(OK));
@@ -402,7 +402,7 @@ fn exit_ends_every_thread_and_frees_the_space_when_the_last_core_lets_go() {
     assert!(rig.scheduler.global().domains[d].is_some(), "a thread still runs in it");
     // The last does.
     let id = rig.scheduler.id(also);
-    assert!(!rig.scheduler.interrupted(id, false));
+    assert!(!rig.scheduler.interrupted(id));
     assert!(!rig.alive(also));
     assert!(rig.scheduler.global().domains[d].is_none());
     assert!(rig.left(budget) == BUDGET, "everything charged to the domain was given back");

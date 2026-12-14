@@ -55,7 +55,7 @@ SECTIONS {
     __stack_guard = .;
     . += 4K;
     __stack_bottom = .;
-    . += 128K;
+    . += 64K;
     __stack_top = .;
     __image_end = .;
 

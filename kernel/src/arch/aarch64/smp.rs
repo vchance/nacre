@@ -21,7 +21,11 @@ global_asm!(
 
 pub const MAX_CORES: usize = 8;
 
-const STACK: usize = 128 * 1024;
+/// Each core's kernel stack, core 0's too (`linker.ld`). Measured by painting
+/// the stacks and running the test matrix: at most 26 KiB deep in a debug
+/// build and 18 KiB in a release one (36 and 21 KiB on x86-64, the larger,
+/// for which this size is chosen as well).
+const STACK: usize = 64 * 1024;
 const EXCEPTION_STACK: usize = 16 * 1024;
 const CPU_ON: u64 = 0xc400_0003;
 

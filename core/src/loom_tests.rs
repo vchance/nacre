@@ -10,14 +10,14 @@ use loom::thread;
 use crate::ipc::{Notification, Reply, ReplyState, Threads};
 use crate::queue::RunQueues;
 use crate::shootdown::Shootdown;
-use crate::sync::{SpinLock, spin_hint};
+use crate::sync::{SpinLock, blocking_locks, spin_hint};
 use crate::timer::{Entry, Timers};
 
-/// Runs `body` under every interleaving with at most two forced preemptions,
+/// Runs `body` under every interleaving with at most three forced preemptions,
 /// which is where nearly all concurrency bugs are, and room for the lock's spin.
 fn check(body: impl Fn() + Send + Sync + 'static) {
     let mut model = loom::model::Builder::new();
-    model.preemption_bound = Some(2);
+    model.preemption_bound = Some(3);
     model.max_branches = 100_000;
     model.check(body);
 }
@@ -767,7 +767,7 @@ mod machine {
         fn set_result(context: &mut FakeContext, values: [u64; WORDS]) {
             context.result = Some(values);
         }
-        fn enqueue(core: usize, run: Run<FakeContext>) {
+        fn enqueue(core: usize, run: Run<&FakeContext>) {
             let result = run.context.result.unwrap_or([u64::MAX; WORDS]);
             RUNS.lock().unwrap().push((core, run.thread, result));
         }
@@ -783,10 +783,8 @@ mod machine {
             DEADLINES.lock().unwrap().push((core, thread.slot, epoch, deadline));
         }
         fn kick(_: usize) {}
-        fn dequeue(_: ThreadId) -> Option<Run<FakeContext>> {
-            // The models keep a note of what was queued, not the entries.
-            None
-        }
+        // The models keep a note of what was queued, not the entries.
+        fn dequeue(_: ThreadId) {}
         fn device_memory_allowed(_: usize, _: usize) -> bool {
             false
         }
@@ -904,7 +902,9 @@ fn queued(p: usize) -> Vec<[u64; WORDS]> {
 /// A scheduler on the machine, with a budget and an endpoint made by the kernel.
 fn world() -> (Arc<Sched>, ObjectId, ObjectId) {
     machine::reset();
-    let s = Arc::new(Sched::new());
+    // These models check what the kernel does under its locks, not the lock:
+    // see `blocking_locks`.
+    let s = blocking_locks(|| Arc::new(Sched::new()));
     let budget = s.create(Object::budget(1_000));
     let endpoint = s.create(Object::endpoint());
     (s, budget, endpoint)
@@ -1148,7 +1148,7 @@ fn loom_a_signal_racing_a_wait_on_two_cores() {
     let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     check_big(|| {
         machine::reset();
-        let s = Arc::new(Sched::new());
+        let s = blocking_locks(|| Arc::new(Sched::new()));
         let budget = s.create(Object::budget(1_000));
         let notification = s.create(Object::notification());
         let a = s.spawn_bare("a", &[(notification, rights::SIGNAL)], budget).unwrap();
@@ -1593,14 +1593,7 @@ fn two_threads(s: &Arc<Sched>, budget: ObjectId, notification: ObjectId) -> (usi
     let started = syscall(s, m, 0, call::THREAD_START, args([cap, base + 0x40, base + 0x1000, 0]));
     assert_eq!(started, Done::Ran([status::OK, 0, 0, 0, 0, 0, 0, 0]));
     let t = RUNS.lock().unwrap().pop().expect("queued by the start").1;
-    let run = crate::scheduler::Run {
-        thread: t,
-        generation: s.id(t).generation,
-        domain: s.domain_of(t),
-        root: 0,
-        context: FakeContext::default(),
-    };
-    assert!(s.admit(&run, 1));
+    assert!(s.admit(s.id(t), 1).is_some());
     (m, t, cap)
 }
 
@@ -1671,7 +1664,7 @@ fn loom_the_end_of_a_domain_racing_a_thread_that_finishes_on_another_core() {
                     assert!(s.global().domains[d].is_some(), "freed under a running thread");
                     // The core is interrupted: it ends the thread if it is
                     // marked, and goes on if it is not.
-                    s.interrupted(s.id(t), false);
+                    s.interrupted(s.id(t));
                 }
                 done
             })
@@ -1685,7 +1678,7 @@ fn loom_the_end_of_a_domain_racing_a_thread_that_finishes_on_another_core() {
         other.join().unwrap();
         // The kick reaches its core if the thread was not ended by then.
         if s.alive(t) {
-            assert!(!s.interrupted(s.id(t), false));
+            assert!(!s.interrupted(s.id(t)));
         }
         s.check_waits();
         assert!(!s.alive(t) && !s.alive(m));
@@ -2001,14 +1994,7 @@ fn handled(s: &Arc<Sched>, budget: ObjectId, endpoint: ObjectId, reply: ObjectId
     let start = [thread, base + 0x40, base + 0x1000, 0];
     assert!(matches!(syscall(s, m, 0, call::THREAD_START, args(start)), Done::Ran([status::OK, ..])));
     let t = RUNS.lock().unwrap().pop().expect("queued by the start").1;
-    let run = crate::scheduler::Run {
-        thread: t,
-        generation: s.id(t).generation,
-        domain: s.domain_of(t),
-        root: 0,
-        context: FakeContext::default(),
-    };
-    assert!(s.admit(&run, 1));
+    assert!(s.admit(s.id(t), 1).is_some());
     let set = [child, 0, 0, 0];
     assert!(matches!(syscall(s, m, 0, call::FAULT_HANDLER, args(set)), Done::Ran([status::OK, ..])));
     let deleted = syscall(s, m, 0, call::DELETE, args([0, 0, 0, 0]));
@@ -2054,7 +2040,7 @@ fn answer_against_domain_end(label: u32) {
         );
         // A core that took the resumed thread's entry is interrupted.
         if s.alive(t) {
-            assert!(!s.interrupted(s.id(t), false));
+            assert!(!s.interrupted(s.id(t)));
         }
         assert!(!s.alive(t));
         assert!(queued(t).len() <= 1);
@@ -2094,7 +2080,7 @@ fn delivery_against_closure(server_waits: bool) {
         s.end(srv, format_args!("killed"));
         faulting.join().unwrap();
         if s.alive(t) {
-            assert!(!s.interrupted(s.id(t), false));
+            assert!(!s.interrupted(s.id(t)));
         }
         assert!(!s.alive(t), "left waiting for a handler that is gone");
         assert!(queued(t).is_empty(), "it was run: {:?}", queued(t));

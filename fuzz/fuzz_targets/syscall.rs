@@ -193,7 +193,7 @@ impl Driver {
             if !self.processes.contains(&run.thread) {
                 self.processes.push(run.thread);
             }
-            assert!(self.scheduler.admit(&run, 1));
+            assert!(self.scheduler.admit(run.id(), 1).is_some());
             return;
         };
         assert!(result[0] <= status::REFUSED, "woken with status {}", result[0]);
@@ -422,7 +422,7 @@ fuzz_target!(|data: &[u8]| {
             if mode & 1 == 0 {
                 for &t in &d.processes {
                     if t != p {
-                        d.scheduler.interrupted(d.scheduler.id(t), false);
+                        d.scheduler.interrupted(d.scheduler.id(t));
                     }
                 }
                 d.collect();

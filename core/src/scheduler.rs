@@ -105,7 +105,7 @@ pub trait Host: Arch {
     /// first.
     fn set_result(context: &mut Self::Context, values: [u64; WORDS]);
     /// Puts a runnable thread on `core`'s queue.
-    fn enqueue(core: usize, run: Run<Self::Context>);
+    fn enqueue(core: usize, run: Run<&Self::Context>);
     /// Prints what a program asked to have written.
     fn output(text: &[u8]);
     /// Logs a line about the kernel's doing.
@@ -143,7 +143,7 @@ pub trait Host: Arch {
     /// and gives it back. It need not find it: a core that took the entry out
     /// a moment before has it in hand, and `Scheduler::admit` tells that core
     /// the thread is gone. It may be called with locks held.
-    fn dequeue(thread: ThreadId) -> Option<Run<Self::Context>>;
+    fn dequeue(thread: ThreadId);
 
     // What devices need of the machine (`docs/devices.md`). All may be called
     // with locks held.
@@ -191,7 +191,7 @@ pub struct ThreadId {
     pub generation: u64,
 }
 
-/// A runnable thread: `thread` and `generation` are what the scheduler knows
+/// A runnable thread as the core that runs it holds it: `thread` and `generation` are what the scheduler knows
 /// it by (see `ThreadId`), and `domain` is what the core needs to run it (its
 /// TLB tag and shootdown record) and `root` its address space's page-table
 /// root.
@@ -394,8 +394,9 @@ struct Thread<C> {
     /// While it waits to receive: flags for what it will receive, as when
     /// the reply that came with the call found no caller.
     flags: u64,
-    /// Here while it is blocked, or while the kernel handles its system call;
-    /// in a queue or on a core while it is runnable.
+    /// Here while it is blocked, queued to run, or while the kernel handles
+    /// its system call; with the core that runs it otherwise. Only a core that
+    /// takes it, under this record's lock, has it (`admit`, `park`, `finish`).
     context: Option<C>,
     /// The core it last ran on, whose queue it goes back to when woken.
     last_core: usize,
@@ -448,6 +449,10 @@ struct Thread<C> {
 const _: () = assert!(MAX_THREADS <= 64, "`awaited_by` has a bit per thread");
 
 impl<C> Thread<C> {
+    /// `new` as a constant, which is copied into place: a record is large, and
+    /// a debug build would otherwise build it on the stack first.
+    const EMPTY: Self = Self::new();
+
     const fn new() -> Self {
         Thread {
             state: State::Ready,
@@ -481,10 +486,9 @@ impl<C> Thread<C> {
 
     /// Empties the slot, for its thread has ended. The generation stays.
     fn reset(&mut self) {
-        *self = Thread {
-            generation: self.generation,
-            ..Thread::new()
-        };
+        let generation = self.generation;
+        *self = Self::EMPTY;
+        self.generation = generation;
     }
 }
 
@@ -852,22 +856,24 @@ impl<H: Host> Scheduler<H> {
     pub fn clear(&self) {
         let mut slow = self.lock_slow(None);
         let locked = slow.view();
+        // Each in place: a whole array of these, built first, is kilobytes of
+        // stack.
         for domain in &mut locked.g.domains {
             *domain = None;
         }
         locked.g.objects.clear();
-        locked.g.endpoint_slots = Slots::new();
-        locked.g.notification_slots = Slots::new();
-        locked.g.reply_slots = Slots::new();
-        locked.g.receivers = [0; ENDPOINTS];
-        locked.g.closed = [false; ENDPOINTS];
-        locked.g.devices = [None; DEVICE_SLOTS];
-        locked.g.device_objects = [None; DEVICE_SLOTS];
+        locked.g.endpoint_slots.0.fill(false);
+        locked.g.notification_slots.0.fill(false);
+        locked.g.reply_slots.0.fill(false);
+        locked.g.receivers.fill(0);
+        locked.g.closed.fill(false);
+        locked.g.devices.fill(None);
+        locked.g.device_objects.fill(None);
         self.working.store(0, Relaxed);
-        locked.g.port_masks = [0; MAX_DOMAINS];
+        locked.g.port_masks.fill(0);
         locked.g.handled = 0;
         locked.g.faulted = 0;
-        locked.g.pending = [None; MAX_THREADS];
+        locked.g.pending.fill(None);
         for (number, line) in self.line_numbers.iter().zip(&self.lines) {
             number.store(NO_LINE, Release);
             let mut line = line.lock();
@@ -877,7 +883,7 @@ impl<H: Host> Scheduler<H> {
             *line = Line::new();
         }
         for d in 0..MAX_DOMAINS {
-            *locked.tables[d] = cap::Table::new();
+            *locked.tables[d] = const { cap::Table::new() };
         }
         for t in 0..MAX_THREADS {
             self.thread(t).reset();
@@ -1018,6 +1024,9 @@ impl<H: Host> Scheduler<H> {
             }
             thread.context = Some(context);
         }
+        // What comes of the call is a function of its own, so that the frame
+        // live under the call holds little: a debug build gives every `After`
+        // of every arm a place of its own.
         let flow = match event {
             Event::Fault(fault) => {
                 self.metrics.fault(core, id, domain);
@@ -1029,6 +1038,12 @@ impl<H: Host> Scheduler<H> {
             }
             Event::Work => self.work(i),
         };
+        self.after(id, flow)
+    }
+
+    /// What the core of thread `id` does after `finish` handled its event.
+    fn after(&self, id: ThreadId, flow: Flow) -> After<H::Context> {
+        let i = id.slot;
         match flow {
             Flow::Ran => {
                 let mut thread = self.thread(i);
@@ -1067,44 +1082,76 @@ impl<H: Host> Scheduler<H> {
         }
     }
 
-    /// A core took `run` from a run queue and is about to run it: true if it
-    /// may, and the thread is then held by that core (`running`); false if
-    /// the thread ended while it was queued (it was stopped, or its domain
-    /// ended, and the entry could not be taken back, or was taken just now),
-    /// and the core drops the entry. A core must not use `run.root` before
-    /// this says yes: the page tables it names may be freed with the domain.
+    /// A core took the entry of thread `id` from a run queue: if it may run,
+    /// gives the core its context and marks it held (`running`); `None` if the
+    /// thread ended while it was queued (it was stopped, or its domain ended,
+    /// and the entry could not be taken back, or was taken just now), and the
+    /// core drops the entry. A core learns `root` only from this: the page
+    /// tables of a thread that has ended may be freed with its domain.
+    ///
+    /// Why no context is run or overwritten while a core still uses it: there
+    /// is one, a value that is in the thread's record or with the core that
+    /// runs it, never both. A queue holds only the thread's name. It leaves
+    /// the record here (or in `park`, or for a direct switch), under the
+    /// thread's lock, to one core, which gives it back (`let_go`, `finish`)
+    /// only after `arch::run` has returned, and only then can the thread be
+    /// queued or woken for another core to take it.
     ///
     /// The thread's lock covers the test and the marking, and `end` and
     /// `THREAD_STOP` mark a thread dying and look at `running` under that
     /// lock too, so either this core sees the mark and refuses, or whoever
     /// marks sees the thread held, and waits for this core to stop it.
-    pub fn admit(&self, run: &Run<H::Context>, core: usize) -> bool {
-        let mut thread = self.thread(run.thread);
-        if !thread.is(run.id()) || thread.dying {
-            return false;
+    pub fn admit(&self, id: ThreadId, core: usize) -> Option<Run<H::Context>> {
+        let mut thread = self.thread(id.slot);
+        if !thread.is(id) || thread.dying {
+            return None;
         }
         thread.running = true;
         if thread.last_core != core {
-            self.metrics.migrated(core, run.id());
+            self.metrics.migrated(core, id);
         }
         thread.last_core = core;
-        true
+        Some(Run {
+            thread: id.slot,
+            generation: id.generation,
+            domain: thread.domain,
+            root: thread.root,
+            context: thread.context.take().expect("a queued thread has its context"),
+        })
     }
 
     /// A core that held thread `id` was interrupted (by its timer, or kicked)
-    /// and has switched to the kernel's tables. False if the thread is ending:
-    /// it has been ended here and the core drops it. If `queue`, the core is
-    /// about to put it on a queue, and it no longer counts as running.
-    pub fn interrupted(&self, id: ThreadId, queue: bool) -> bool {
+    /// and has switched to the kernel's tables, and goes on holding it. False
+    /// if the thread is ending: it has been ended here and the core drops it.
+    pub fn interrupted(&self, id: ThreadId) -> bool {
+        {
+            let thread = self.thread(id.slot);
+            if !thread.is(id) {
+                return false;
+            }
+            if !thread.dying {
+                return true;
+            }
+        }
+        self.retire(id.slot);
+        false
+    }
+
+    /// As `interrupted`, but the core gives the thread up to put it on a
+    /// queue: `run`'s context goes back to the thread's record, and it no
+    /// longer counts as running. True if the core is to queue it; false if it
+    /// is ending, and is ended. The core must have left the thread's page
+    /// tables.
+    pub fn let_go(&self, run: Run<H::Context>) -> bool {
+        let id = run.id();
         {
             let mut thread = self.thread(id.slot);
             if !thread.is(id) {
                 return false;
             }
             if !thread.dying {
-                if queue {
-                    thread.running = false;
-                }
+                thread.context = Some(run.context);
+                thread.running = false;
                 return true;
             }
         }
@@ -1208,7 +1255,6 @@ impl<H: Host> Scheduler<H> {
         }
         if thread.parked {
             thread.parked = false;
-            let context = thread.context.take().expect("its context is here");
             H::enqueue(
                 thread.last_core,
                 Run {
@@ -1216,7 +1262,7 @@ impl<H: Host> Scheduler<H> {
                     generation: thread.generation,
                     domain: thread.domain,
                     root: thread.root,
-                    context,
+                    context: thread.context.as_ref().expect("its context is here"),
                 },
             );
         } else {
@@ -2454,39 +2500,32 @@ impl<H: Host> Locked<'_, '_, H> {
         if !self.g.objects.charge(budget, charged) {
             return Err("over its budget");
         }
-        let mut table = cap::Table::new();
+        // Straight into the slot's table, which is empty: nothing below fails.
         for (object, rights, badge) in capabilities {
             let capability = Capability {
                 badge,
                 ..self.new_capability(object, rights, None)
             };
             self.note_received(&capability);
-            table.insert(capability).expect("checked above");
+            self.tables[domain].insert(capability).expect("checked above");
         }
         let capability = self.new_capability(budget, rights::SPEND, None);
-        table
+        self.tables[domain]
             .insert_at(BUDGET_SLOT, capability)
             .expect("checked above");
         let root = space.root();
         let core = domain % self.g.cores;
         self.install_domain(domain, Name::new(name), budget, space, charged, None);
-        *self.tables[domain] = table;
         self.note_ports(domain, Kind::Ports);
         // A new use of the slot: stale references to its last thread (a
         // `park` or a deadline that was still on its way) stop matching.
-        let generation = self.s.thread(thread).generation + 1;
-        *self.s.thread(thread) = Thread {
-            alive: true,
-            generation,
-            last_core: core,
-            domain,
-            root,
-            budget: Some(budget),
-            ..Thread::new()
-        };
+        let generation = self.new_thread(thread, domain, root, core, budget);
         self.g.objects.acquire(budget);
         self.s.metrics.thread_started(thread, generation);
-        let context = H::new_context(entry, STACK_TOP, argument);
+        let mut record = self.s.thread(thread);
+        let context = record
+            .context
+            .insert(H::new_context(entry, STACK_TOP, argument));
         H::enqueue(
             core,
             Run {
@@ -2498,6 +2537,20 @@ impl<H: Host> Locked<'_, '_, H> {
             },
         );
         Ok(thread)
+    }
+
+    /// Makes the empty slot `t` a new thread of domain `d`, paid for by
+    /// `budget`, and returns its generation.
+    fn new_thread(&mut self, t: usize, d: usize, root: usize, core: usize, budget: ObjectId) -> u64 {
+        let mut record = self.s.thread(t);
+        record.reset();
+        record.generation += 1;
+        record.alive = true;
+        record.last_core = core;
+        record.domain = d;
+        record.root = root;
+        record.budget = Some(budget);
+        record.generation
     }
 
     fn free_domain_slot(&self) -> Option<usize> {
@@ -2576,7 +2629,7 @@ impl<H: Host> Locked<'_, '_, H> {
     ///    (`cancel`), its queued entry is taken back, if a core has not got
     ///    it already (`admit` refuses it), and its slot is emptied.
     /// 3. A thread a core holds stays, marked, and its core is kicked. That
-    ///    core ends it (`park`, `interrupted`, or at once if the call that ran
+    ///    core ends it (`park`, `let_go`, `interrupted`, or at once if the call that ran
     ///    was this one) only after it has switched to the kernel's tables, so
     ///    it is out of the domain's address space by then. Ending the last
     ///    thread of an ending domain frees the space, under this same lock.
@@ -2671,10 +2724,13 @@ impl<H: Host> Locked<'_, '_, H> {
         // away: gone with it, and out of every core's reach before the memory
         // can be freed.
         self.unmap_where(d, |_| true);
-        if let Some(domain) = self.g.domains[d].take() {
-            let (budget, charged, object) = (domain.budget, domain.charged, domain.object);
-            // Frees its address space.
-            drop(domain);
+        let going = self.g.domains[d]
+            .as_ref()
+            .map(|domain| (domain.budget, domain.charged, domain.object));
+        if let Some((budget, charged, object)) = going {
+            // Frees its address space, where it is: moved out first, it would
+            // be a few kilobytes of stack.
+            self.g.domains[d] = None;
             self.g.objects.refund(budget, charged);
             if let Some(object) = object {
                 self.release(object);
@@ -2692,7 +2748,7 @@ impl<H: Host> Locked<'_, '_, H> {
         let s = self.s;
         s.cancel(t, None, Filter::Any, &How::Quiet);
         let id = s.id(t);
-        drop(H::dequeue(id));
+        H::dequeue(id);
         let (waiters, handler, paid, work) = {
             let mut thread = s.thread(t);
             let waiters = thread.awaited_by;
@@ -2977,16 +3033,8 @@ impl<H: Host> Locked<'_, '_, H> {
         let cap_slot = self.tables[d].insert(capability).map_err(status_of)?;
         let root = self.domain(e).space.root();
         let core = s.thread(thread).last_core;
-        *s.thread(thread) = Thread {
-            alive: true,
-            generation,
-            state: State::Stopped,
-            domain: e,
-            root,
-            last_core: core,
-            budget: Some(budget),
-            ..Thread::new()
-        };
+        self.new_thread(thread, e, root, core, budget);
+        s.thread(thread).state = State::Stopped;
         self.g.objects.acquire(budget);
         s.metrics.thread_started(thread, generation);
         Ok(Some(short([status::OK, cap_slot as u64, 0, 0])))
@@ -3043,16 +3091,20 @@ impl<H: Host> Locked<'_, '_, H> {
         {
             return Err(status::INVALID);
         }
-        let context = H::new_context(entry as usize, stack as usize, argument as usize);
         thread.state = State::Ready;
         thread.last_core = core;
+        let (domain, root) = (thread.domain, thread.root);
+        let context =
+            thread
+                .context
+                .insert(H::new_context(entry as usize, stack as usize, argument as usize));
         H::enqueue(
             core,
             Run {
                 thread: id.slot,
                 generation: id.generation,
-                domain: thread.domain,
-                root: thread.root,
+                domain,
+                root,
                 context,
             },
         );
