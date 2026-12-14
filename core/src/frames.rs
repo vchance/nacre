@@ -8,13 +8,38 @@ use crate::mm::PAGE;
 use crate::sync::atomic::Ordering::{Acquire, Relaxed, Release};
 use crate::sync::atomic::{AtomicU64, AtomicUsize};
 
+/// What a frame holds, which decides where it comes from and who may touch it.
+/// A frame keeps its class for as long as it exists, and goes back to the pool
+/// it came from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Class {
+    /// The kernel's own data: page tables, kernel objects. Drawn from the
+    /// fixed kernel pool, which the kernel keeps mapped.
+    Kernel,
+    /// What programs use: pages they map, shared memory. The kernel does not
+    /// map these; it reaches one only through a core's window.
+    Sandbox,
+}
+
 /// Sole ownership of one frame. Not `Copy`, so it can only be freed once.
 #[derive(Debug)]
-pub struct Frame(usize);
+pub struct Frame(usize, Class);
 
 impl Frame {
     pub fn address(&self) -> usize {
         self.0
+    }
+
+    pub fn class(&self) -> Class {
+        self.1
+    }
+}
+
+/// Gives `frame` back to the allocator it came from.
+pub fn release<A: Arch>(frame: Frame) {
+    match frame.class() {
+        Class::Kernel => A::kernel_frames().free(frame),
+        Class::Sandbox => A::frames().free(frame),
     }
 }
 
@@ -26,6 +51,14 @@ const NO_WORD: u64 = u32::MAX as u64;
 /// make a small one.
 pub struct FrameAllocator {
     free: &'static [AtomicU64],
+    class: Class,
+    /// The physical address of the first frame the bitmap covers; set once,
+    /// before anything is added.
+    base: AtomicUsize,
+    /// The end of the highest range added.
+    top: AtomicUsize,
+    /// The fewest free frames there have been since the last `reset_low_water`.
+    lowest: AtomicUsize,
     count: AtomicUsize,
     /// A lower bound on the first word of `free` with a bit set, so searches
     /// start there, packed with a version. The low 32 bits are the word, the
@@ -43,35 +76,62 @@ impl FrameAllocator {
 
     /// Everything starts out as not free. `free` must be all zero.
     #[cfg(not(loom))]
-    pub const fn new(free: &'static [AtomicU64]) -> Self {
+    pub const fn new(free: &'static [AtomicU64], class: Class) -> Self {
         FrameAllocator {
             free,
+            class,
+            base: AtomicUsize::new(0),
+            top: AtomicUsize::new(0),
+            lowest: AtomicUsize::new(usize::MAX),
             count: AtomicUsize::new(0),
             first: AtomicU64::new(NO_WORD),
         }
     }
 
     #[cfg(loom)]
-    pub fn new(free: &'static [AtomicU64]) -> Self {
+    pub fn new(free: &'static [AtomicU64], class: Class) -> Self {
         FrameAllocator {
             free,
+            class,
+            base: AtomicUsize::new(0),
+            top: AtomicUsize::new(0),
+            lowest: AtomicUsize::new(usize::MAX),
             count: AtomicUsize::new(0),
             first: AtomicU64::new(NO_WORD),
         }
     }
 
+    /// Makes the bitmap cover memory from `base`, which is page aligned,
+    /// instead of from 0. Only before anything is added.
+    pub fn set_base(&self, base: usize) {
+        assert!(base % PAGE == 0 && self.top.load(Relaxed) == 0, "base set late");
+        self.base.store(base, Relaxed);
+    }
+
     /// Memory at or above this address is not used.
     pub fn limit(&self) -> usize {
-        self.free.len() * 64 * PAGE
+        self.base.load(Relaxed) + self.free.len() * 64 * PAGE
+    }
+
+    /// What the frames it hands out hold.
+    pub fn class(&self) -> Class {
+        self.class
+    }
+
+    /// Whether `address` is in memory this allocator was given: at or above
+    /// its base and below the end of the highest range added.
+    pub fn contains(&self, address: usize) -> bool {
+        (self.base.load(Relaxed)..self.top.load(Relaxed)).contains(&address)
     }
 
     fn mark_free(&self, address: usize) {
-        let index = address / PAGE;
+        let index = (address - self.base.load(Relaxed)) / PAGE;
         let bit = 1 << (index % 64);
         // Release: the last owner's writes to the frame happen before whoever
         // claims it next (with Acquire, in `allocate`) zeroes and uses it.
         let old = self.free[index / 64].fetch_or(bit, Release);
         assert!(old & bit == 0, "frame freed twice: {address:#x}");
+        self.top.fetch_max(address + PAGE, Relaxed);
         self.count.fetch_add(1, Relaxed);
         let word = (index / 64) as u64;
         self.first
@@ -85,7 +145,10 @@ impl FrameAllocator {
     /// Adds the whole frames inside `start..end`. Only for memory that is mapped as
     /// writable data and that nothing else uses; page 0 is skipped.
     pub fn add(&self, start: usize, end: usize) {
-        let mut address = start.max(PAGE).next_multiple_of(PAGE);
+        let mut address = start
+            .max(self.base.load(Relaxed))
+            .max(PAGE)
+            .next_multiple_of(PAGE);
         while address + PAGE <= end.min(self.limit()) {
             self.mark_free(address);
             address += PAGE;
@@ -94,6 +157,13 @@ impl FrameAllocator {
 
     pub fn free_count(&self) -> usize {
         self.count.load(Relaxed)
+    }
+
+    /// The fewest frames that have been free at once since the memory was
+    /// added, or `usize::MAX` if none has been taken: how close it came to
+    /// running out.
+    pub fn low_water(&self) -> usize {
+        self.lowest.load(Relaxed)
     }
 
     /// A zeroed frame, seen by the kernel through `A::virt`.
@@ -108,18 +178,20 @@ impl FrameAllocator {
                 // owner's writes are done before this one zeroes the frame.
                 let old = bits.fetch_and(!(1 << bit), Acquire);
                 if old & (1 << bit) != 0 {
-                    self.count.fetch_sub(1, Relaxed);
+                    // May wrap if a free is between its bit and its count; harmless.
+                    let left = self.count.fetch_sub(1, Relaxed).wrapping_sub(1);
+                    self.lowest.fetch_min(left, Relaxed);
                     // Every word below this one was empty when we passed it.
                     // Raise the bound only if nothing was freed since `hint`
                     // was read; otherwise leave it, which is merely slower.
                     let raised = (hint & !(u32::MAX as u64)) | word as u64;
                     let _ = self.first.compare_exchange(hint, raised, Relaxed, Relaxed);
-                    let address = (word * 64 + bit) * PAGE;
+                    let address = self.base.load(Relaxed) + (word * 64 + bit) * PAGE;
                     // So that nothing leaks from one owner to the next.
                     // SAFETY: the frame was free, so nothing refers to it, and
                     // `add` only accepts identity mapped, writable memory.
                     unsafe { core::ptr::write_bytes(A::virt(address) as *mut u8, 0, PAGE) };
-                    return Some(Frame(address));
+                    return Some(Frame(address, self.class));
                 }
                 value = old;
             }
@@ -128,12 +200,13 @@ impl FrameAllocator {
     }
 
     pub fn free(&self, frame: Frame) {
+        assert!(frame.1 == self.class, "frame freed to the wrong allocator");
         self.mark_free(frame.0);
     }
 }
 
-/// Up to `PageList::MAX` frames, whose addresses are listed in one more frame.
-/// Owns them all, and frees them when dropped.
+/// Up to `PageList::MAX` sandbox frames, whose addresses are listed in one more
+/// frame, a kernel one. Owns them all, and frees them when dropped.
 pub struct PageList<A: Arch> {
     list: Frame,
     count: usize,
@@ -143,11 +216,11 @@ pub struct PageList<A: Arch> {
 impl<A: Arch> PageList<A> {
     pub const MAX: usize = PAGE / 8;
 
-    /// `count` zeroed frames, or `None`, with nothing kept, if memory runs out.
+    /// `count` zeroed sandbox frames, or `None`, with nothing kept, if memory runs out.
     pub fn allocate(count: usize) -> Option<Self> {
         assert!(count <= Self::MAX);
         let mut pages = PageList {
-            list: A::frames().allocate::<A>()?,
+            list: A::kernel_frames().allocate::<A>()?,
             count: 0,
             machine: PhantomData,
         };
@@ -183,9 +256,9 @@ impl<A: Arch> PageList<A> {
 impl<A: Arch> Drop for PageList<A> {
     fn drop(&mut self) {
         for index in 0..self.count {
-            A::frames().free(Frame(self.address(index)));
+            A::frames().free(Frame(self.address(index), Class::Sandbox));
         }
-        A::frames().free(Frame(self.list.0));
+        A::kernel_frames().free(Frame(self.list.0, Class::Kernel));
     }
 }
 
@@ -205,7 +278,7 @@ impl<A: Arch, T> FrameBox<A, T> {
                 "does not fit a frame"
             );
         }
-        let frame = A::frames().allocate::<A>()?;
+        let frame = A::kernel_frames().allocate::<A>()?;
         let at = A::virt(frame.0) as *mut T;
         // SAFETY: the frame is ours alone, mapped at `at`, and large and
         // aligned enough for a `T`, as checked above.
@@ -241,7 +314,7 @@ impl<A: Arch, T> Drop for FrameBox<A, T> {
     fn drop(&mut self) {
         // SAFETY: the value is valid, and is not used again.
         unsafe { core::ptr::drop_in_place(self.at.as_ptr()) };
-        A::frames().free(Frame(self.physical()));
+        A::kernel_frames().free(Frame(self.physical(), Class::Kernel));
     }
 }
 

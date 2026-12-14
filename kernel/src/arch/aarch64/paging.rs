@@ -230,10 +230,9 @@ fn ram() -> Ranges {
     ranges
 }
 
-/// Passes each range of unused RAM, by physical address, to `add`: RAM less
-/// the kernel, the device tree, whatever the tree reserves, and the pages the
-/// other cores wait in.
-pub fn free_memory(add: fn(usize, usize)) {
+/// The RAM nobody uses yet: RAM less the kernel, the device tree, whatever
+/// the tree reserves, and the pages the other cores wait in.
+fn unused() -> Ranges {
     let mut ranges = ram();
     let (start, end) = image();
     ranges.remove(start, end);
@@ -242,8 +241,14 @@ pub fn free_memory(add: fn(usize, usize)) {
     ranges.remove(address, address + tree.len());
     fdt::reserved(tree, |start, size| ranges.remove(start, start + size));
     smp::spin_tables(|release| ranges.remove(release, release + 8));
-    for (start, end) in ranges.iter() {
-        add(start, end);
+    ranges
+}
+
+/// Passes each range of unused RAM, by physical address, to `add`, less the
+/// kernel pool, which `init` chose.
+pub fn free_memory(add: fn(usize, usize)) {
+    for (start, end) in unused().iter() {
+        frames::without_pool(start, end, add);
     }
 }
 
@@ -317,6 +322,12 @@ pub fn init() -> &'static str {
             kind: Kind::Data,
         });
     }
+
+    let mut chooser = frames::PoolChooser::new();
+    for (start, end) in unused().iter() {
+        chooser.see(start, end);
+    }
+    frames::set_pool(chooser.choose());
 
     ROOT.store(mapper.root(), Relaxed);
     install()

@@ -23,6 +23,10 @@ impl Arch for Hw {
         &crate::frames::ALLOCATOR
     }
 
+    fn kernel_frames() -> &'static FrameAllocator {
+        &crate::frames::KERNEL
+    }
+
     fn sync_code(address: usize, length: usize) {
         arch::sync_code(address, length)
     }

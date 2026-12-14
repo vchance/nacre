@@ -14,8 +14,10 @@ pub trait Arch: 'static {
     /// Where the kernel sees the physical address `physical`.
     fn virt(physical: usize) -> usize;
 
-    /// The allocator over this machine's free memory.
+    /// The allocator over this machine's sandbox memory: pages programs use.
     fn frames() -> &'static FrameAllocator;
+    /// The allocator over the kernel pool: page tables, kernel objects.
+    fn kernel_frames() -> &'static FrameAllocator;
 
     /// Makes instructions just written at `address` runnable.
     fn sync_code(address: usize, length: usize);

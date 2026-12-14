@@ -221,10 +221,10 @@ pub fn free_memory(add: fn(usize, usize)) {
     free_ram(|start, end| {
         let end = end.min(crate::frames::LIMIT);
         if low != 0 && (start..end).contains(&low) {
-            add(start, low);
-            add(low + 2 * 4096, end);
+            crate::frames::without_pool(start, low, add);
+            crate::frames::without_pool(low + 2 * 4096, end, add);
         } else if start < end {
-            add(start, end);
+            crate::frames::without_pool(start, end, add);
         }
     });
 }

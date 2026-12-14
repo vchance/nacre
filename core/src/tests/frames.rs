@@ -67,19 +67,22 @@ fn a_page_list_gives_back_everything_when_dropped() {
     let world = World::new(32);
     let list = PageList::<Fake>::allocate(10).unwrap();
     assert_eq!(list.len(), 10);
-    assert_eq!(world.free_count(), world.total() - 11);
+    assert_eq!(world.free_count(), world.total() - 10, "pages are sandbox frames");
+    assert_eq!(world.kernel_free_count(), world.kernel_total() - 1, "the list is a kernel one");
     let addresses: BTreeSet<_> = (0..list.len()).map(|i| list.address(i)).collect();
     assert_eq!(addresses.len(), 10);
     drop(list);
     assert_eq!(world.free_count(), world.total());
+    assert_eq!(world.kernel_free_count(), world.kernel_total());
 }
 
 #[test]
 fn a_page_list_that_runs_out_of_memory_keeps_nothing() {
     let world = World::new(8);
-    assert!(PageList::<Fake>::allocate(7).is_none());
+    assert!(PageList::<Fake>::allocate(8).is_none());
     assert_eq!(world.free_count(), world.total());
-    assert!(PageList::<Fake>::allocate(6).is_some());
+    assert_eq!(world.kernel_free_count(), world.kernel_total());
+    assert!(PageList::<Fake>::allocate(7).is_some());
 }
 
 #[test]
@@ -111,10 +114,10 @@ proptest! {
     /// everything comes back in the end.
     #[test]
     fn the_allocator_never_double_allocates(frames in 2..150usize, ops in prop::collection::vec(op(), 0..300)) {
-        let world = World::new(frames);
+        let world = World::with_pool(frames, 400);
         let mut held: Vec<Frame> = Vec::new();
         let mut lists: Vec<PageList<Fake>> = Vec::new();
-        let in_lists = |lists: &[PageList<Fake>]| lists.iter().map(|l| l.len() + 1).sum::<usize>();
+        let in_lists = |lists: &[PageList<Fake>]| lists.iter().map(|l| l.len()).sum::<usize>();
         for op in ops {
             match op {
                 Op::Allocate => {
@@ -131,9 +134,9 @@ proptest! {
                 Op::List(n) => {
                     let free = world.free_count();
                     match PageList::<Fake>::allocate(n) {
-                        Some(l) => { prop_assert!(free >= n + 1); lists.push(l); }
+                        Some(l) => { prop_assert!(free >= n); lists.push(l); }
                         None => {
-                            prop_assert!(free < n + 1);
+                            prop_assert!(free < n);
                             prop_assert_eq!(world.free_count(), free, "a failure keeps nothing");
                         }
                     }
@@ -148,8 +151,9 @@ proptest! {
             let distinct: BTreeSet<_> = owned.iter().copied().collect();
             prop_assert_eq!(distinct.len(), owned.len(), "no frame is owned twice");
             prop_assert!(owned.iter().all(|&a| a >= PAGE && a < world.size() && a % PAGE == 0));
-            prop_assert_eq!(world.free_count() + owned.len() + lists.len(), world.total());
+            prop_assert_eq!(world.free_count() + owned.len(), world.total());
             prop_assert_eq!(in_lists(&lists) + held.len() + world.free_count(), world.total());
+            prop_assert_eq!(world.kernel_free_count() + lists.len(), world.kernel_total());
         }
         drop(lists);
         for f in held { Fake::frames().free(f); }
@@ -178,8 +182,10 @@ mod shared {
                 let base = (memory.as_mut_ptr() as usize).next_multiple_of(PAGE);
                 let words: &'static [AtomicU64] =
                     std::boxed::Box::leak((0..FRAMES / 64).map(|_| AtomicU64::new(0)).collect());
-                let allocator =
-                    std::boxed::Box::leak(std::boxed::Box::new(FrameAllocator::new(words)));
+                let allocator = std::boxed::Box::leak(std::boxed::Box::new(FrameAllocator::new(
+                    words,
+                    crate::frames::Class::Sandbox,
+                )));
                 (base, &*allocator)
             })
             .1
@@ -194,6 +200,9 @@ mod shared {
             MACHINE.get().unwrap().0 + physical
         }
         fn frames() -> &'static FrameAllocator {
+            machine()
+        }
+        fn kernel_frames() -> &'static FrameAllocator {
             machine()
         }
         fn sync_code(_: usize, _: usize) {}

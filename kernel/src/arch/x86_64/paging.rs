@@ -260,6 +260,10 @@ pub fn init(then: extern "sysv64" fn() -> !) -> ! {
             page,
         );
     }
+    let mut chooser = crate::frames::PoolChooser::new();
+    efi::free_ram(|start, end| chooser.see(start, end));
+    crate::frames::set_pool(chooser.choose());
+
     let mut start = PAGE;
     for (hole_start, hole_end) in [(image_start, image_end), (FOUR_GIB, FOUR_GIB)] {
         let end = hole_start.min(FOUR_GIB);

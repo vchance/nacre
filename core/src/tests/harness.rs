@@ -41,6 +41,8 @@ pub struct Rig {
     pub budgets: Vec<ObjectId>,
     /// Frames held by memory the kernel made, which no budget paid for.
     pub kernel_frames: usize,
+    /// Frames the kernel pool had free when the rig was made.
+    pub kernel_before: usize,
     /// Per thread: the results it was woken with, until it calls again.
     woken: [Option<[u64; 3]>; MAX_THREADS],
     /// Per thread: all eight results of the last answer it was given.
@@ -71,10 +73,12 @@ pub fn program() -> Vec<u8> {
 
 impl Rig {
     pub fn new(frames: usize) -> Rig {
-        let world = World::new(frames);
+        let world = World::with_pool(frames, frames);
         let before = world.free_count();
+        let kernel_before = world.kernel_free_count();
         Rig {
             world,
+            kernel_before,
             scheduler: Box::new(Scheduler::new()),
             before,
             budgets: Vec::new(),
@@ -329,7 +333,8 @@ impl Rig {
 
     /// Frames in use: taken from the machine since the rig was made.
     pub fn frames_used(&self) -> usize {
-        self.before - self.world.free_count()
+        self.before - self.world.free_count() + self.kernel_before
+            - self.world.kernel_free_count()
     }
 
     pub fn exists(&self, object: ObjectId) -> bool {

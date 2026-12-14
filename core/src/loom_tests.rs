@@ -598,7 +598,7 @@ mod machine {
 
     use crate::arch::Arch;
     use crate::fake::{Fake, FakeContext};
-    use crate::frames::FrameAllocator;
+    use crate::frames::{Class, FrameAllocator};
     use crate::mm::{Kind, PAGE};
     use crate::scheduler::{Host, Run, ThreadId, WORDS};
     use crate::sync::atomic::AtomicU64;
@@ -611,6 +611,9 @@ mod machine {
     const FRAMES: usize = 48;
     static MEMORY: OnceLock<usize> = OnceLock::new();
     static ALLOCATOR: Mutex<Option<&'static FrameAllocator>> = Mutex::new(None);
+    static KERNEL: Mutex<Option<&'static FrameAllocator>> = Mutex::new(None);
+    /// Frames in the kernel pool, after the sandbox ones.
+    const POOL: usize = 128;
     /// Processes made runnable: (core, process, the results they run with).
     pub static RUNS: Mutex<Vec<(usize, usize, [u64; WORDS])>> = Mutex::new(Vec::new());
     /// Deadlines asked for: (core, process, epoch, time).
@@ -628,16 +631,22 @@ mod machine {
     /// A fresh machine: all its memory free, nothing queued or asked for.
     pub fn reset() {
         let base = *MEMORY.get_or_init(|| {
-            let pages: Vec<Page> = (0..FRAMES).map(|_| Page([0; PAGE])).collect();
+            let pages: Vec<Page> = (0..FRAMES + POOL).map(|_| Page([0; PAGE])).collect();
             let base = pages.as_ptr() as usize;
             std::mem::forget(pages);
             base
         });
         let _ = base;
         let words: &'static [AtomicU64] = Box::leak(Box::new([AtomicU64::new(0)]));
-        let allocator = Box::leak(Box::new(FrameAllocator::new(words)));
+        let allocator = Box::leak(Box::new(FrameAllocator::new(words, Class::Sandbox)));
         allocator.add(0, FRAMES * PAGE);
         *ALLOCATOR.lock().unwrap() = Some(allocator);
+        let kernel_words: &'static [AtomicU64] =
+            Box::leak(Box::new([AtomicU64::new(0), AtomicU64::new(0)]));
+        let kernel = Box::leak(Box::new(FrameAllocator::new(kernel_words, Class::Kernel)));
+        kernel.set_base(FRAMES * PAGE);
+        kernel.add(FRAMES * PAGE, (FRAMES + POOL) * PAGE);
+        *KERNEL.lock().unwrap() = Some(kernel);
         RUNS.lock().unwrap().clear();
         DEADLINES.lock().unwrap().clear();
         NOW.store(1_000, SeqCst);
@@ -653,6 +662,9 @@ mod machine {
         }
         fn frames() -> &'static FrameAllocator {
             ALLOCATOR.lock().unwrap().expect("no machine")
+        }
+        fn kernel_frames() -> &'static FrameAllocator {
+            KERNEL.lock().unwrap().expect("no machine")
         }
         fn sync_code(_: usize, _: usize) {}
         fn table_entry(address: usize) -> u64 {

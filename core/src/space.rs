@@ -4,7 +4,7 @@
 use core::marker::PhantomData;
 
 use crate::arch::Arch;
-use crate::frames::Frame;
+use crate::frames::{Frame, FrameAllocator, release};
 use crate::mm::{Kind, PAGE, index};
 
 /// Root entry for program memory. The kernel maps nothing there.
@@ -51,7 +51,7 @@ impl<A: Arch> AddressSpace<A> {
             limit: MAX_FRAMES,
             machine: PhantomData,
         };
-        space.root = space.allocate()?;
+        space.root = space.allocate_table()?;
         // SAFETY: `root` is our new frame.
         let root = unsafe { table::<A>(space.root) };
         A::prepare_user_root(root);
@@ -69,12 +69,22 @@ impl<A: Arch> AddressSpace<A> {
         self.limit = limit;
     }
 
-    fn allocate(&mut self) -> Option<usize> {
+    /// A page table frame, from the kernel pool.
+    fn allocate_table(&mut self) -> Option<usize> {
+        self.allocate(A::kernel_frames())
+    }
+
+    /// A frame for a program's page, from sandbox memory.
+    fn allocate_page(&mut self) -> Option<usize> {
+        self.allocate(A::frames())
+    }
+
+    fn allocate(&mut self, from: &FrameAllocator) -> Option<usize> {
         if self.frame_count() >= self.limit {
             return None;
         }
         let slot = self.frames.iter_mut().find(|f| f.is_none())?;
-        let frame = A::frames().allocate::<A>()?;
+        let frame = from.allocate::<A>()?;
         let address = frame.address();
         *slot = Some(frame);
         Some(address)
@@ -89,7 +99,7 @@ impl<A: Arch> AddressSpace<A> {
             // SAFETY: a table belonging to this space, borrowed only here.
             let entry = unsafe { table::<A>(current)[index(address, depth)] };
             current = if entry == 0 {
-                let next = self.allocate().ok_or(MapError::NoMemory)?;
+                let next = self.allocate_table().ok_or(MapError::NoMemory)?;
                 // SAFETY: as above.
                 unsafe { table::<A>(current)[index(address, depth)] = A::user_table_entry(next) };
                 next
@@ -113,7 +123,7 @@ impl<A: Arch> AddressSpace<A> {
         fill: impl FnOnce(&mut [u8]),
     ) -> Option<usize> {
         let (leaf, slot) = self.leaf(address).ok()?;
-        let page = self.allocate()?;
+        let page = self.allocate_page()?;
         // SAFETY: `page` is a fresh, zeroed frame that only this space owns.
         fill(unsafe { core::slice::from_raw_parts_mut(A::virt(page) as *mut u8, PAGE) });
         // SAFETY: a table of this space.
@@ -205,7 +215,7 @@ impl<A: Arch> AddressSpace<A> {
 impl<A: Arch> Drop for AddressSpace<A> {
     fn drop(&mut self) {
         for frame in self.frames.iter_mut().filter_map(Option::take) {
-            A::frames().free(frame);
+            release::<A>(frame);
         }
     }
 }

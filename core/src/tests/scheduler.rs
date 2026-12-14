@@ -154,7 +154,7 @@ fn exit_ends_the_process_and_gives_back_all_it_used() {
     assert_eq!(rig.world.log(), ["fake exited, on the fake machine"]);
     // Only the budget's own chunk remains.
     assert!(rig.frames_used() <= 2);
-    assert!(rig.world.free_count() < rig.before);
+    assert!(rig.world.kernel_free_count() < rig.kernel_before);
     rig.check();
     // The slot can be used again, and the shootdown state starts afresh.
     let q = rig.spawn(&[], budget);

@@ -12,7 +12,7 @@ use std::string::String;
 use std::vec::Vec;
 
 use crate::arch::Arch;
-use crate::frames::FrameAllocator;
+use crate::frames::{Class, FrameAllocator};
 use crate::mm::{Kind, PAGE};
 use crate::scheduler::{Host, Run, ThreadId, WORDS};
 use crate::sync::atomic::AtomicU64;
@@ -30,8 +30,8 @@ const ADDRESS: u64 = 0x0000_ffff_ffff_f000;
 struct Page([u8; PAGE]);
 
 thread_local! {
-    /// Where physical address 0 is, and the allocator.
-    static MACHINE: Cell<Option<(usize, &'static FrameAllocator)>> = const { Cell::new(None) };
+    /// Where physical address 0 is, the sandbox allocator and the kernel pool's.
+    static MACHINE: Cell<Option<(usize, &'static FrameAllocator, &'static FrameAllocator)>> = const { Cell::new(None) };
     /// The ranges `sync_code` was called for.
     static SYNCED: RefCell<Vec<(usize, usize)>> = const { RefCell::new(Vec::new()) };
     /// What the scheduler asked the host to do, for tests to look at.
@@ -97,31 +97,63 @@ pub struct Decoded {
 pub struct World {
     memory: Vec<Page>,
     frames: &'static FrameAllocator,
+    kernel: &'static FrameAllocator,
     total: usize,
+    kernel_total: usize,
+    /// Sandbox frames: physical addresses below this.
+    sandbox_size: usize,
+}
+
+/// Frames in the kernel pool of a world made by `World::new`.
+pub const DEFAULT_POOL: usize = 64;
+
+fn allocator(base: usize, frames: usize, class: Class) -> &'static FrameAllocator {
+    let words: &'static [AtomicU64] = std::boxed::Box::leak(
+        (0..frames.div_ceil(64).max(1))
+            .map(|_| AtomicU64::new(0))
+            .collect(),
+    );
+    let allocator = std::boxed::Box::leak(std::boxed::Box::new(FrameAllocator::new(words, class)));
+    allocator.set_base(base);
+    allocator.add(base, base + frames * PAGE);
+    allocator
 }
 
 impl World {
-    /// `frames` frames of memory, all of them free except frame 0.
+    /// `frames` frames of sandbox memory, all of them free except frame 0,
+    /// and a kernel pool of `DEFAULT_POOL` frames after them.
     pub fn new(frames: usize) -> World {
+        World::with_pool(frames, DEFAULT_POOL)
+    }
+
+    /// As `new`, with `pool` frames of kernel pool.
+    pub fn with_pool(frames: usize, pool: usize) -> World {
         assert!(MACHINE.get().is_none(), "one machine per thread");
-        let memory: Vec<Page> = (0..frames).map(|_| Page([0xa5; PAGE])).collect();
-        let words: &'static [AtomicU64] = std::boxed::Box::leak(
-            (0..frames.div_ceil(64).max(1))
-                .map(|_| AtomicU64::new(0))
-                .collect(),
-        );
-        let allocator = std::boxed::Box::leak(std::boxed::Box::new(FrameAllocator::new(words)));
-        allocator.add(0, frames * PAGE);
+        let memory: Vec<Page> = (0..frames + pool).map(|_| Page([0xa5; PAGE])).collect();
+        let sandbox = allocator(0, frames, Class::Sandbox);
+        let kernel = allocator(frames * PAGE, pool, Class::Kernel);
         let base = memory.as_ptr() as usize;
-        MACHINE.set(Some((base, allocator)));
+        MACHINE.set(Some((base, sandbox, kernel)));
         SYNCED.with(|synced| synced.borrow_mut().clear());
         HOST.with(|host| *host.borrow_mut() = HostLog::new());
         CLOCK.set(1_000);
         World {
             memory,
-            frames: allocator,
-            total: allocator.free_count(),
+            frames: sandbox,
+            kernel,
+            total: sandbox.free_count(),
+            kernel_total: kernel.free_count(),
+            sandbox_size: frames * PAGE,
         }
+    }
+
+    /// How many frames the kernel pool was given.
+    pub fn kernel_total(&self) -> usize {
+        self.kernel_total
+    }
+
+    pub fn kernel_free_count(&self) -> usize {
+        self.kernel.free_count()
     }
 
     /// How many frames the allocator was given.
@@ -135,7 +167,7 @@ impl World {
 
     /// Physical addresses the machine has.
     pub fn size(&self) -> usize {
-        self.memory.len() * PAGE
+        self.sandbox_size
     }
 
     /// The threads made runnable since the last call, in order, each with
@@ -271,6 +303,10 @@ impl Arch for Fake {
 
     fn frames() -> &'static FrameAllocator {
         MACHINE.get().expect("no machine on this thread").1
+    }
+
+    fn kernel_frames() -> &'static FrameAllocator {
+        MACHINE.get().expect("no machine on this thread").2
     }
 
     fn sync_code(address: usize, length: usize) {

@@ -49,7 +49,7 @@ fn objects_are_not_limited_by_a_table_but_paid_for_in_chunks() {
     let mut objects = Objects::<Fake>::new();
     let budget = objects.create(Obj::budget(10)).unwrap();
     objects.acquire(budget);
-    let base = world.free_count();
+    let base = world.kernel_free_count();
     // Far more than the old fixed table held; each chunk costs a page.
     let count = 3 * PER_CHUNK + 1;
     let ids: Vec<_> = (0..count)
@@ -63,13 +63,13 @@ fn objects_are_not_limited_by_a_table_but_paid_for_in_chunks() {
         .collect();
     assert_eq!(objects.chunks_paid_by(budget), 4);
     assert_eq!(objects.left(budget), 6);
-    assert_eq!(world.free_count(), base - 4);
+    assert_eq!(world.kernel_free_count(), base - 4);
     for id in ids {
         assert!(objects.release(id));
     }
     assert_eq!(objects.chunks_paid_by(budget), 0);
     assert_eq!(objects.left(budget), 10);
-    assert_eq!(world.free_count(), base);
+    assert_eq!(world.kernel_free_count(), base);
 }
 
 #[test]
@@ -103,17 +103,17 @@ fn chunks_and_their_ids_are_reused() {
     let mut objects = Objects::<Fake>::new();
     let first = objects.create(Obj::endpoint()).unwrap();
     objects.acquire(first);
-    let used = world.free_count();
+    let used = world.kernel_free_count();
     assert!(objects.release(first));
     assert_eq!(objects.chunk_count(), 0);
     let again = objects.create(Obj::endpoint()).unwrap();
     assert_eq!(again, first);
-    assert_eq!(world.free_count(), used);
+    assert_eq!(world.kernel_free_count(), used);
 }
 
 #[test]
 fn a_deep_chain_of_budgets_is_destroyed_without_recursion() {
-    let world = World::new(4096);
+    let world = World::with_pool(8, 4096);
     let mut objects = Objects::<Fake>::new();
     let depth = 2000;
     let root = objects.create(Obj::budget(2 * depth + 10)).unwrap();
@@ -155,13 +155,13 @@ fn a_deep_chain_of_budgets_is_destroyed_without_recursion() {
     objects.release(root);
     // Directory frames stay, for the next chunks.
     assert_eq!(objects.chunk_count(), 0);
-    assert_eq!(world.free_count() + objects.frames_used(), world.total());
+    assert_eq!(world.kernel_free_count() + objects.frames_used(), world.kernel_total());
 }
 
 #[test]
 fn memory_charged_to_a_budget_is_refunded_when_it_goes() {
     let world = World::new(64);
-    let base = world.free_count();
+    let base = world.kernel_free_count();
     let mut objects = Objects::<Fake>::new();
     let budget = objects.create(Obj::budget(20)).unwrap();
     objects.acquire(budget);
@@ -176,7 +176,8 @@ fn memory_charged_to_a_budget_is_refunded_when_it_goes() {
     assert_eq!(objects.left(budget), 20);
     assert_eq!(objects.chunks_paid_by(budget), 0);
     // Only the kernel's chunk, for the budget, and its directory remain.
-    assert_eq!(world.free_count(), base - objects.frames_used());
+    assert_eq!(world.kernel_free_count(), base - objects.frames_used());
+    assert_eq!(world.free_count(), world.total(), "every page is back");
 }
 
 #[test]
@@ -185,7 +186,7 @@ fn creating_over_budget_or_out_of_memory_changes_nothing() {
     let mut objects = Objects::<Fake>::new();
     let budget = objects.create(Obj::budget(100)).unwrap();
     objects.acquire(budget);
-    let base = world.free_count();
+    let base = (world.free_count(), world.kernel_free_count());
     // Over the budget.
     let over = objects.create_charged(budget, 101, |_| unreachable!());
     assert_eq!(over, Err(ChargeError::NoMemory));
@@ -193,7 +194,7 @@ fn creating_over_budget_or_out_of_memory_changes_nothing() {
     let big = objects.create_charged(budget, 50, |b| Obj::memory(50, Some(b)));
     assert_eq!(big, Err(ChargeError::NoMemory));
     assert_eq!(objects.left(budget), 100);
-    assert_eq!(world.free_count(), base);
+    assert_eq!((world.free_count(), world.kernel_free_count()), base);
 }
 
 #[test]
@@ -203,7 +204,7 @@ fn no_memory_for_a_chunk_refunds_the_charge() {
     let budget = objects.create(Obj::budget(10)).unwrap();
     objects.acquire(budget);
     let mut hog = Vec::new();
-    while world.free_count() > 0 {
+    while world.kernel_free_count() > 0 {
         hog.push(objects.create(Obj::memory(0, None).unwrap()).unwrap());
     }
     let result = objects.create_charged(budget, 3, |_| Some(Obj::endpoint()));
@@ -257,7 +258,7 @@ proptest! {
     /// is back, and the roots are whole.
     #[test]
     fn budgets_balance(ops in prop::collection::vec(op(), 0..150)) {
-        let world = World::new(200);
+        let world = World::with_pool(200, 200);
         let mut objects = Objects::<Fake>::new();
         let mut made: Vec<Made> = Vec::new();
         for op in ops {
@@ -312,7 +313,10 @@ proptest! {
                     pages_held += m.cost;
                 }
             }
-            prop_assert_eq!(world.free_count() + pages_held + objects.frames_used(), world.total());
+            prop_assert_eq!(
+                world.free_count() + world.kernel_free_count() + pages_held + objects.frames_used(),
+                world.total() + world.kernel_total()
+            );
         }
         // Everything still held is a root or has a holder; check the roots are
         // whole, then let every capability go.
@@ -326,13 +330,14 @@ proptest! {
         }
         prop_assert!(made.iter().all(|m| objects.get(m.id).is_none()), "every object is gone");
         prop_assert_eq!(objects.chunk_count(), 0);
-        prop_assert_eq!(world.free_count() + objects.frames_used(), world.total());
+        prop_assert_eq!(world.free_count(), world.total());
+        prop_assert_eq!(world.kernel_free_count() + objects.frames_used(), world.kernel_total());
     }
 }
 
 #[test]
 fn a_directory_frame_is_charged_to_the_budget_whose_chunk_needs_it() {
-    let _world = World::new(2048);
+    let _world = World::with_pool(8, 2048);
     let mut objects = Objects::<Fake>::new();
     // The kernel's own chunk made the first directory, at no one's expense.
     // Every budget's first object takes a chunk of its own, so after enough of
@@ -359,9 +364,9 @@ fn a_chunk_that_cannot_get_its_directory_charges_nothing() {
     let mut objects = Objects::<Fake>::new();
     let budget = objects.create(Obj::budget(1000)).unwrap();
     let left = objects.left(budget);
-    // Take every frame, so neither a directory nor a chunk can be made.
+    // Take every kernel frame, so neither a directory nor a chunk can be made.
     let mut held = Vec::new();
-    while let Some(frame) = Fake::frames().allocate::<Fake>() {
+    while let Some(frame) = Fake::kernel_frames().allocate::<Fake>() {
         held.push(frame);
     }
     assert!(
@@ -371,6 +376,6 @@ fn a_chunk_that_cannot_get_its_directory_charges_nothing() {
     );
     assert_eq!(objects.left(budget), left, "a failure charges nothing");
     for frame in held {
-        Fake::frames().free(frame);
+        Fake::kernel_frames().free(frame);
     }
 }
