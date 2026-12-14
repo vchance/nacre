@@ -83,7 +83,7 @@ impl Sup {
             .world
             .take_run(self.rig.scheduler.id(t))
             .expect("queued by the start");
-        assert!(self.rig.scheduler.admit(&run, 0));
+        assert!(self.rig.scheduler.admit(run.id(), 0).is_some());
         Thread { t, cap }
     }
 
@@ -136,7 +136,7 @@ impl Sup {
         let id = self.rig.scheduler.id(t);
         let run = self.rig.world.take_run(id)?;
         assert!(run.context.result.is_none(), "its registers are its own");
-        assert!(self.rig.scheduler.admit(&run, 0));
+        assert!(self.rig.scheduler.admit(run.id(), 0).is_some());
         Some(run.context.entry as u64)
     }
 
@@ -144,7 +144,7 @@ impl Sup {
     fn interrupt_all(&mut self) {
         for t in 0..crate::scheduler::MAX_THREADS {
             if t != self.s && self.rig.alive(t) {
-                self.rig.scheduler.interrupted(self.rig.scheduler.id(t), false);
+                self.rig.scheduler.interrupted(self.rig.scheduler.id(t));
             }
         }
     }
@@ -279,7 +279,7 @@ fn end_thread_leaves_the_rest_and_end_domain_does_not() {
     s.answer(END_DOMAIN, 0);
     s.ended_by_fault(child);
     // The other thread was held by a core, which ends it at its next entry.
-    assert!(!s.rig.alive(b.t) || !s.rig.scheduler.interrupted(s.rig.scheduler.id(b.t), false));
+    assert!(!s.rig.alive(b.t) || !s.rig.scheduler.interrupted(s.rig.scheduler.id(b.t)));
 }
 
 #[test]
@@ -486,7 +486,7 @@ fn a_domain_default_handles_every_thread_without_its_own() {
         })
         .unwrap();
     let run = s.rig.world.take_run(s.rig.scheduler.id(c)).unwrap();
-    s.rig.scheduler.admit(&run, 0);
+    s.rig.scheduler.admit(run.id(), 0);
     for (t, badge) in [(a.t, 4), (b.t, 5), (c, 4)] {
         assert_eq!(s.write_fault(t, 0x10), Outcome::Blocked);
         s.receive();
@@ -532,7 +532,7 @@ fn a_faulted_thread_is_ended_like_any_other() {
                 assert_eq!(s.rig.call(b.t, call::EXIT, [0; 4]), Outcome::Ended);
             } else {
                 s.rig.ok(s.s, call::DOMAIN_END, [child, 0, 0, 0]);
-                s.rig.scheduler.interrupted(s.rig.scheduler.id(b.t), false);
+                s.rig.scheduler.interrupted(s.rig.scheduler.id(b.t));
             }
             assert!(!s.rig.alive(a.t) && !s.rig.alive(b.t));
             if delivered {
@@ -677,7 +677,7 @@ fn what_fault_handler_refuses() {
     let weak = s.rig.ok(s.s, call::DERIVE, [child, rights::READ, 0, 0])[1];
     assert_eq!(s.handle(weak, EP, 0), failed(status::NOT_PERMITTED));
     s.rig.ok(s.s, call::DOMAIN_END, [child, 0, 0, 0]);
-    s.rig.scheduler.interrupted(s.rig.scheduler.id(a.t), false);
+    s.rig.scheduler.interrupted(s.rig.scheduler.id(a.t));
     assert_eq!(s.handle(child, EP, 0), failed(status::GONE));
     assert_eq!(s.handle(a.cap, EP, 0), failed(status::GONE));
     let _ = (s.budget, s.endpoint);
@@ -695,7 +695,7 @@ fn a_handler_is_not_in_the_programs_table_and_is_let_go_with_it() {
         assert!(s.rig.scheduler.capability_of(s.rig.domain(a.t), slot).is_none());
     }
     s.rig.ok(s.s, call::DOMAIN_END, [child, 0, 0, 0]);
-    s.rig.scheduler.interrupted(s.rig.scheduler.id(a.t), false);
+    s.rig.scheduler.interrupted(s.rig.scheduler.id(a.t));
     assert_eq!(s.rig.scheduler.global().objects.references(s.endpoint), before);
     s.rig.check();
 }

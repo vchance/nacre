@@ -105,7 +105,7 @@ pub trait Host: Arch {
     /// first.
     fn set_result(context: &mut Self::Context, values: [u64; WORDS]);
     /// Puts a runnable thread on `core`'s queue.
-    fn enqueue(core: usize, run: Run<Self::Context>);
+    fn enqueue(core: usize, run: Run<&Self::Context>);
     /// Prints what a program asked to have written.
     fn output(text: &[u8]);
     /// Logs a line about the kernel's doing.
@@ -143,7 +143,7 @@ pub trait Host: Arch {
     /// and gives it back. It need not find it: a core that took the entry out
     /// a moment before has it in hand, and `Scheduler::admit` tells that core
     /// the thread is gone. It may be called with locks held.
-    fn dequeue(thread: ThreadId) -> Option<Run<Self::Context>>;
+    fn dequeue(thread: ThreadId);
 
     // What devices need of the machine (`docs/devices.md`). All may be called
     // with locks held.
@@ -191,7 +191,7 @@ pub struct ThreadId {
     pub generation: u64,
 }
 
-/// A runnable thread: `thread` and `generation` are what the scheduler knows
+/// A runnable thread as the core that runs it holds it: `thread` and `generation` are what the scheduler knows
 /// it by (see `ThreadId`), and `domain` is what the core needs to run it (its
 /// TLB tag and shootdown record) and `root` its address space's page-table
 /// root.
@@ -394,8 +394,9 @@ struct Thread<C> {
     /// While it waits to receive: flags for what it will receive, as when
     /// the reply that came with the call found no caller.
     flags: u64,
-    /// Here while it is blocked, or while the kernel handles its system call;
-    /// in a queue or on a core while it is runnable.
+    /// Here while it is blocked, queued to run, or while the kernel handles
+    /// its system call; with the core that runs it otherwise. Only a core that
+    /// takes it, under this record's lock, has it (`admit`, `park`, `finish`).
     context: Option<C>,
     /// The core it last ran on, whose queue it goes back to when woken.
     last_core: usize,
@@ -1067,44 +1068,76 @@ impl<H: Host> Scheduler<H> {
         }
     }
 
-    /// A core took `run` from a run queue and is about to run it: true if it
-    /// may, and the thread is then held by that core (`running`); false if
-    /// the thread ended while it was queued (it was stopped, or its domain
-    /// ended, and the entry could not be taken back, or was taken just now),
-    /// and the core drops the entry. A core must not use `run.root` before
-    /// this says yes: the page tables it names may be freed with the domain.
+    /// A core took the entry of thread `id` from a run queue: if it may run,
+    /// gives the core its context and marks it held (`running`); `None` if the
+    /// thread ended while it was queued (it was stopped, or its domain ended,
+    /// and the entry could not be taken back, or was taken just now), and the
+    /// core drops the entry. A core learns `root` only from this: the page
+    /// tables of a thread that has ended may be freed with its domain.
+    ///
+    /// Why no context is run or overwritten while a core still uses it: there
+    /// is one, a value that is in the thread's record or with the core that
+    /// runs it, never both. A queue holds only the thread's name. It leaves
+    /// the record here (or in `park`, or for a direct switch), under the
+    /// thread's lock, to one core, which gives it back (`let_go`, `finish`)
+    /// only after `arch::run` has returned, and only then can the thread be
+    /// queued or woken for another core to take it.
     ///
     /// The thread's lock covers the test and the marking, and `end` and
     /// `THREAD_STOP` mark a thread dying and look at `running` under that
     /// lock too, so either this core sees the mark and refuses, or whoever
     /// marks sees the thread held, and waits for this core to stop it.
-    pub fn admit(&self, run: &Run<H::Context>, core: usize) -> bool {
-        let mut thread = self.thread(run.thread);
-        if !thread.is(run.id()) || thread.dying {
-            return false;
+    pub fn admit(&self, id: ThreadId, core: usize) -> Option<Run<H::Context>> {
+        let mut thread = self.thread(id.slot);
+        if !thread.is(id) || thread.dying {
+            return None;
         }
         thread.running = true;
         if thread.last_core != core {
-            self.metrics.migrated(core, run.id());
+            self.metrics.migrated(core, id);
         }
         thread.last_core = core;
-        true
+        Some(Run {
+            thread: id.slot,
+            generation: id.generation,
+            domain: thread.domain,
+            root: thread.root,
+            context: thread.context.take().expect("a queued thread has its context"),
+        })
     }
 
     /// A core that held thread `id` was interrupted (by its timer, or kicked)
-    /// and has switched to the kernel's tables. False if the thread is ending:
-    /// it has been ended here and the core drops it. If `queue`, the core is
-    /// about to put it on a queue, and it no longer counts as running.
-    pub fn interrupted(&self, id: ThreadId, queue: bool) -> bool {
+    /// and has switched to the kernel's tables, and goes on holding it. False
+    /// if the thread is ending: it has been ended here and the core drops it.
+    pub fn interrupted(&self, id: ThreadId) -> bool {
+        {
+            let thread = self.thread(id.slot);
+            if !thread.is(id) {
+                return false;
+            }
+            if !thread.dying {
+                return true;
+            }
+        }
+        self.retire(id.slot);
+        false
+    }
+
+    /// As `interrupted`, but the core gives the thread up to put it on a
+    /// queue: `run`'s context goes back to the thread's record, and it no
+    /// longer counts as running. True if the core is to queue it; false if it
+    /// is ending, and is ended. The core must have left the thread's page
+    /// tables.
+    pub fn let_go(&self, run: Run<H::Context>) -> bool {
+        let id = run.id();
         {
             let mut thread = self.thread(id.slot);
             if !thread.is(id) {
                 return false;
             }
             if !thread.dying {
-                if queue {
-                    thread.running = false;
-                }
+                thread.context = Some(run.context);
+                thread.running = false;
                 return true;
             }
         }
@@ -1208,7 +1241,6 @@ impl<H: Host> Scheduler<H> {
         }
         if thread.parked {
             thread.parked = false;
-            let context = thread.context.take().expect("its context is here");
             H::enqueue(
                 thread.last_core,
                 Run {
@@ -1216,7 +1248,7 @@ impl<H: Host> Scheduler<H> {
                     generation: thread.generation,
                     domain: thread.domain,
                     root: thread.root,
-                    context,
+                    context: thread.context.as_ref().expect("its context is here"),
                 },
             );
         } else {
@@ -2486,7 +2518,10 @@ impl<H: Host> Locked<'_, '_, H> {
         };
         self.g.objects.acquire(budget);
         self.s.metrics.thread_started(thread, generation);
-        let context = H::new_context(entry, STACK_TOP, argument);
+        let mut record = self.s.thread(thread);
+        let context = record
+            .context
+            .insert(H::new_context(entry, STACK_TOP, argument));
         H::enqueue(
             core,
             Run {
@@ -2692,7 +2727,7 @@ impl<H: Host> Locked<'_, '_, H> {
         let s = self.s;
         s.cancel(t, None, Filter::Any, &How::Quiet);
         let id = s.id(t);
-        drop(H::dequeue(id));
+        H::dequeue(id);
         let (waiters, handler, paid, work) = {
             let mut thread = s.thread(t);
             let waiters = thread.awaited_by;
@@ -3043,16 +3078,20 @@ impl<H: Host> Locked<'_, '_, H> {
         {
             return Err(status::INVALID);
         }
-        let context = H::new_context(entry as usize, stack as usize, argument as usize);
         thread.state = State::Ready;
         thread.last_core = core;
+        let (domain, root) = (thread.domain, thread.root);
+        let context =
+            thread
+                .context
+                .insert(H::new_context(entry as usize, stack as usize, argument as usize));
         H::enqueue(
             core,
             Run {
                 thread: id.slot,
                 generation: id.generation,
-                domain: thread.domain,
-                root: thread.root,
+                domain,
+                root,
                 context,
             },
         );

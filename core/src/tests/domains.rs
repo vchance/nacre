@@ -101,7 +101,7 @@ impl Parent {
             .expect("queued by the start");
         assert_eq!(run.domain, self.domain(child));
         assert_eq!(run.context.argument, 5);
-        assert!(self.rig.scheduler.admit(&run, core));
+        assert!(self.rig.scheduler.admit(run.id(), core).is_some());
         (t, cap)
     }
 
@@ -575,7 +575,7 @@ fn ending_a_running_child_waits_for_its_core_and_refuses_changes_meanwhile() {
         assert_eq!(t.rig.call(p, number, args), failed(expected), "{number}");
     }
     // Its core takes the kick.
-    assert!(!t.rig.scheduler.interrupted(t.rig.scheduler.id(c), false));
+    assert!(!t.rig.scheduler.interrupted(t.rig.scheduler.id(c)));
     assert!(!t.rig.alive(c));
     assert!(t.rig.scheduler.global().domains[e].is_none());
     assert_eq!(t.info(child), (domain::state::ENDED, 0, domain::how::ENDED));
@@ -682,7 +682,7 @@ fn ending_your_own_domain_through_a_capability_is_exit() {
     assert!(!t.rig.alive(c));
     assert_eq!(t.rig.world.take_kicks(), [2]);
     assert_eq!(t.info(child), (domain::state::ENDING, 1, domain::how::EXIT));
-    assert!(!t.rig.scheduler.interrupted(t.rig.scheduler.id(other), false));
+    assert!(!t.rig.scheduler.interrupted(t.rig.scheduler.id(other)));
     assert!(t.rig.scheduler.global().domains[e].is_none());
     assert_eq!(t.info(child), (domain::state::ENDED, 0, domain::how::EXIT));
     assert_eq!(t.rig.call(p, call::DOMAIN_END, [child, 0, 0, 0]), failed(status::GONE));

@@ -68,6 +68,15 @@ pub fn host(physical: usize) -> usize {
     MACHINE.get().expect("no machine on this thread").0 + physical
 }
 
+/// Takes thread `thread`'s entry off the fake run queue, if it is there.
+fn take_entry(thread: ThreadId) -> Option<Run<FakeContext>> {
+    HOST.with(|host| {
+        let mut host = host.borrow_mut();
+        let at = host.runs.iter().position(|run| run.id() == thread)?;
+        Some(host.runs.remove(at))
+    })
+}
+
 /// What `Fake`, as a scheduler host, was asked for.
 struct HostLog {
     runs: Vec<Run<FakeContext>>,
@@ -243,7 +252,7 @@ impl World {
 
     /// A core takes thread `thread`'s entry off its queue, if it is there.
     pub fn take_run(&self, thread: ThreadId) -> Option<Run<FakeContext>> {
-        <Fake as Host>::dequeue(thread)
+        take_entry(thread)
     }
 
     /// What programs asked to have written so far.
@@ -487,7 +496,15 @@ impl Host for Fake {
         context.result = Some(values);
     }
 
-    fn enqueue(_core: usize, run: Run<FakeContext>) {
+    fn enqueue(_core: usize, run: Run<&FakeContext>) {
+        // A copy of what the thread will resume with, for tests to look at.
+        let run = Run {
+            thread: run.thread,
+            generation: run.generation,
+            domain: run.domain,
+            root: run.root,
+            context: run.context.clone(),
+        };
         HOST.with(|host| host.borrow_mut().runs.push(run));
     }
 
@@ -527,12 +544,8 @@ impl Host for Fake {
         HOST.with(|host| host.borrow_mut().kicks.push(core));
     }
 
-    fn dequeue(thread: ThreadId) -> Option<Run<FakeContext>> {
-        HOST.with(|host| {
-            let mut host = host.borrow_mut();
-            let at = host.runs.iter().position(|run| run.id() == thread)?;
-            Some(host.runs.remove(at))
-        })
+    fn dequeue(thread: ThreadId) {
+        take_entry(thread);
     }
 
     fn device_memory_allowed(base: usize, bytes: usize) -> bool {

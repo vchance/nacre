@@ -157,7 +157,7 @@ the last *started* thread ends (`THREAD_EXIT`), as nothing could start the
 rest. `THREAD_STOP` of it frees the slot at once.
 
 **Two flags on a thread's record**, both under its lock: `running` (a core
-holds it, from `admit` or the start of `finish` to the `park` or `interrupted`
+holds it, from `admit` or the start of `finish` to the `park` or `let_go`
 that lets it go) and `dying` (marked to end, never un-marked). Whoever marks a
 thread reads `running` in the same step, so it is told whether a core holds it.
 
@@ -167,10 +167,17 @@ thread reads `running` in the same step, so it is told whether a core holds it.
   earlier use of the slot), its slot is emptied and the generation stays.
 - A thread a core holds is marked and its core kicked (`Host::kick`). The core
   ends it at its next entry: `finish` does not make the call of a thread that is
-  marked; `park` and `interrupted`, which a core calls only after it has left
-  the thread's page tables, end it. Run queues are sized for a thread each
+  marked; `park`, `let_go` and `interrupted`, which a core calls only after it
+  has left the thread's page tables, end it. Run queues are sized for a thread each
   and one entry more per core, since an entry of a thread that ended while a
   core was about to queue it is left, and refused at `admit`.
+
+**A run queue holds names, not registers.** An entry is a `ThreadId`. The
+thread's context is one value, in its record or with the core that runs it:
+`admit` moves it to the core under the record's lock, and `let_go` or `finish`
+give it back only after the core has left the program. So no core can run or
+overwrite a context another still uses, and the queues cost a few bytes an
+entry.
 
 **`THREAD_STOP`** takes the global lock as every such call does. For a thread a
 core holds, the caller blocks (`State::Stopping`) and is woken, with success,

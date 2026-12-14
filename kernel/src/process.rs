@@ -48,14 +48,17 @@ pub use nacre_core::scheduler::Scheduler as Generic;
 /// The scheduler, fixed to this machine.
 pub type Scheduler = Generic<Hw>;
 
-/// Per core queues of runnable threads, and how many cores hold one.
+/// Per core queues of runnable threads, and how many cores hold one. An entry
+/// is only a thread's name; its registers stay in its record in the scheduler
+/// until the core that takes the entry is given them (`Scheduler::admit`, which
+/// says why no context is then run or overwritten while another core uses it).
 /// Idle cores sleep, and are woken by the queues' kick.
 ///
 /// A queue has room for a thread each, and for one more entry per core: a
 /// thread that ends while a core is about to queue it leaves that entry, which
 /// the scheduler's `admit` refuses when it is taken, and a core has at most one
 /// thread in that moment.
-static QUEUES: RunQueues<Run<Context>, { arch::MAX_CORES }, { MAX_THREADS + arch::MAX_CORES }> =
+static QUEUES: RunQueues<ThreadId, { arch::MAX_CORES }, { MAX_THREADS + arch::MAX_CORES }> =
     RunQueues::new(kick_core);
 /// Per core: the deadlines of the threads that blocked on it.
 static TIMERS: Timers<{ arch::MAX_CORES }, MAX_THREADS> = Timers::new();
@@ -81,26 +84,24 @@ fn kick_core(core: usize) {
 /// The next thread to run from the queues, or none: an entry of a thread that
 /// ended while it was queued is dropped (`Scheduler::admit`).
 fn take(scheduler: &Scheduler, core: usize) -> Option<Run<Context>> {
-    while let Some(run) = QUEUES.next(core) {
-        if scheduler.admit(&run, core) {
+    while let Some(id) = QUEUES.next(core) {
+        if let Some(run) = scheduler.admit(id, core) {
             return Some(run);
         }
-        drop(run);
         QUEUES.done();
     }
     None
 }
 
-/// Puts `run`, which this core held and has told the scheduler it lets go of
-/// (`Scheduler::interrupted`), on the back of its queue, and takes the next
-/// piece of work: usually the same thread again.
-fn requeue(scheduler: &Scheduler, core: usize, run: Run<Context>) -> Option<Run<Context>> {
-    let mut next = QUEUES.requeue(core, run);
-    while let Some(run) = next {
-        if scheduler.admit(&run, core) {
+/// Puts thread `id`, which this core held and has given back to the scheduler
+/// (`Scheduler::let_go`), on the back of its queue, and takes the next piece
+/// of work: usually the same thread again.
+fn requeue(scheduler: &Scheduler, core: usize, id: ThreadId) -> Option<Run<Context>> {
+    let mut next = QUEUES.requeue(core, id);
+    while let Some(id) = next {
+        if let Some(run) = scheduler.admit(id, core) {
             return Some(run);
         }
-        drop(run);
         QUEUES.done();
         next = QUEUES.next(core);
     }
@@ -159,8 +160,9 @@ pub fn run_core(scheduler: &Scheduler, core: usize) {
                     SHOOTDOWN.stopped(core, run.domain);
                     arch::paging::deactivate();
                 }
-                current = if scheduler.interrupted(run.id(), true) {
-                    requeue(scheduler, core, run)
+                let id = run.id();
+                current = if scheduler.let_go(run) {
+                    requeue(scheduler, core, id)
                 } else {
                     // It was ending, and is ended.
                     QUEUES.done();
@@ -233,8 +235,9 @@ pub fn run_core(scheduler: &Scheduler, core: usize) {
         // woken meanwhile, this core still holds it: queue it here.
         if let Some(from) = switched_from.take() {
             if let Some(run) = scheduler.park(from) {
-                if scheduler.interrupted(run.id(), true) {
-                    QUEUES.push(core, run);
+                let id = run.id();
+                if scheduler.let_go(run) {
+                    QUEUES.push(core, id);
                 }
             }
         } else {
@@ -300,19 +303,22 @@ pub fn run_core(scheduler: &Scheduler, core: usize) {
             // this becomes a comparison of the priorities and budgets of the
             // woken thread and the running one, not of queue lengths.
             let queue = timer_fired || QUEUES.queued(core) > 0;
-            current = if !scheduler.interrupted(run.id(), queue) {
+            // Given up to the back of its own queue, and the next piece of
+            // work taken, usually this thread again; or kept.
+            let held = if queue {
+                scheduler.let_go(run).then(|| {
+                    since = None;
+                    requeue(scheduler, core, id)
+                })
+            } else {
+                scheduler.interrupted(id).then_some(Some(run))
+            };
+            current = held.unwrap_or_else(|| {
                 // A kick that was for it: it is ending, and has been ended.
                 since = None;
                 QUEUES.done();
                 None
-            } else if queue {
-                // Back of its own queue, and the next piece of work, usually
-                // this thread again.
-                since = None;
-                requeue(scheduler, core, run)
-            } else {
-                Some(run)
-            };
+            });
             continue;
         }
         let event = match trap {
@@ -347,8 +353,8 @@ pub fn run_core(scheduler: &Scheduler, core: usize) {
                     SHOOTDOWN.stopped(core, domain);
                     arch::paging::deactivate();
                     loaded = None;
-                    current = if scheduler.interrupted(id, true) {
-                        requeue(scheduler, core, run)
+                    current = if scheduler.let_go(run) {
+                        requeue(scheduler, core, id)
                     } else {
                         QUEUES.done();
                         None
@@ -496,8 +502,8 @@ impl Host for Hw {
         context.set_instruction_pointer(address as u64);
     }
 
-    fn enqueue(core: usize, run: Run<Context>) {
-        QUEUES.push(core, run);
+    fn enqueue(core: usize, run: Run<&Context>) {
+        QUEUES.push(core, run.id());
     }
 
     fn output(text: &[u8]) {
@@ -538,8 +544,8 @@ impl Host for Hw {
         }
     }
 
-    fn dequeue(thread: ThreadId) -> Option<Run<Context>> {
-        QUEUES.remove_where(|run| run.id() == thread)
+    fn dequeue(thread: ThreadId) {
+        QUEUES.remove_where(|&queued| queued == thread);
     }
 
     fn device_memory_allowed(base: usize, bytes: usize) -> bool {
