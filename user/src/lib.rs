@@ -540,3 +540,34 @@ fn panic(info: &core::panic::PanicInfo) -> ! {
     println!("panic: {}", info.message());
     exit()
 }
+
+/// The registers of a device: `pages` pages at physical `base`, asked for with
+/// the device control in `control`: returns the slot of the capability, which
+/// `map` maps uncached.
+pub fn device_memory(control: u64, base: usize, pages: usize) -> Result<u64, Error> {
+    syscall(call::DEVICE_MEMORY, [control, base as u64, pages as u64, 0]).map(|[slot, _]| slot)
+}
+
+/// Interrupt line `line`, masked until it is bound: returns its slot.
+pub fn interrupt_create(control: u64, line: u64) -> Result<u64, Error> {
+    syscall(call::INTERRUPT_CREATE, [control, line, 0, 0]).map(|[slot, _]| slot)
+}
+
+/// The `count` I/O ports from `first` (x86-64): returns the slot of the
+/// capability, which lets this program use them as long as it holds it.
+pub fn ports_create(control: u64, first: u16, count: u16) -> Result<u64, Error> {
+    let args = [control, u64::from(first), u64::from(count), 0];
+    syscall(call::PORTS_CREATE, args).map(|[slot, _]| slot)
+}
+
+/// The interrupt signals `notification` with `bits` from now on, and is
+/// unmasked.
+pub fn interrupt_bind(interrupt: u64, notification: u64, bits: u64) -> Result<(), Error> {
+    syscall(call::INTERRUPT_BIND, [interrupt, notification, bits, 0]).map(drop)
+}
+
+/// The device has been dealt with: unmasks the line. Look at the device once
+/// more afterwards.
+pub fn interrupt_ack(interrupt: u64) -> Result<(), Error> {
+    syscall(call::INTERRUPT_ACK, [interrupt, 0, 0, 0]).map(drop)
+}

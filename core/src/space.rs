@@ -183,6 +183,24 @@ impl<A: Arch> AddressSpace<A> {
         A::user_frame(unsafe { table::<A>(current)[index(address, 3)] })
     }
 
+    /// The entry mapping the program page at `address`, if there is one: for
+    /// tests to see how it was mapped.
+    #[cfg(any(test, feature = "fake"))]
+    pub fn entry(&self, address: usize) -> Option<u64> {
+        let mut current = self.root;
+        for depth in 0..3 {
+            // SAFETY: tables of this space, read only.
+            let entry = unsafe { table::<A>(current)[index(address, depth)] };
+            if entry == 0 {
+                return None;
+            }
+            current = A::table_address(entry);
+        }
+        // SAFETY: as above.
+        let entry = unsafe { table::<A>(current)[index(address, 3)] };
+        (entry != 0).then_some(entry)
+    }
+
     /// Copies program memory at `address` into `out`. False, with `out` partly
     /// written, if any of it is not readable by the program.
     pub fn read(&self, address: usize, out: &mut [u8]) -> bool {

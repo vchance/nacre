@@ -58,6 +58,11 @@ test = false
 bench = false
 
 [[bin]]
+name = "serial"
+test = false
+bench = false
+
+[[bin]]
 name = "threads"
 test = false
 bench = false

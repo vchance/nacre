@@ -154,12 +154,51 @@ pub mod call {
     /// started and not yet ended. It answers for as long as the capability
     /// exists, after the domain has ended and its slot has been used again.
     pub const DOMAIN_INFO: u64 = 28;
+    /// (device control, physical base, pages) -> slot: the device registers
+    /// there, as an object `MAP` and `MAP_INTO` map uncached and never
+    /// executable, with the read and write rights. The control capability
+    /// needs `rights::CONTROL`, as for the other two calls that make device
+    /// objects. The kernel hands out only devices it knows cannot write
+    /// memory (`docs/devices.md`): `NOT_PERMITTED` for anything else, RAM and
+    /// the kernel's own devices among them; `INVALID` for a base that is not
+    /// page aligned or a size of no pages or more than
+    /// `super::device::MAX_PAGES`; `FULL` if part of the range is held
+    /// already, or the caller's table is full; `NO_MEMORY` if the kernel has
+    /// no free device slot.
+    pub const DEVICE_MEMORY: u64 = 29;
+    /// (device control, line) -> slot: the interrupt line, with
+    /// `rights::CONTROL`, masked until it is bound. A line is a GIC interrupt
+    /// number on AArch64 and a global system interrupt on x86-64.
+    /// `NOT_PERMITTED` for a line that is the kernel's, not there, or not of a
+    /// device the kernel hands out; `FULL` if it is held already, or the
+    /// table is full.
+    pub const INTERRUPT_CREATE: u64 = 30;
+    /// (device control, first port, count) -> slot: I/O ports, x86-64 only,
+    /// with the read and write rights, both of which the capability needs for
+    /// its holder's domain to reach the ports. `INVALID` on a machine without
+    /// port I/O, for no ports or past port 65535; `NOT_PERMITTED` and `FULL`
+    /// as for `DEVICE_MEMORY`.
+    pub const PORTS_CREATE: u64 = 31;
+    /// (interrupt, notification, bits): the interrupt signals the
+    /// notification with `bits`, is routed to the core this call is made on,
+    /// and is unmasked. Replaces an earlier binding. The interrupt capability
+    /// needs `rights::CONTROL`, the notification `rights::SIGNAL`. `INVALID`
+    /// for no bits; `NOT_PERMITTED` for bits outside the badge of a badged
+    /// notification capability. The binding ends, and the line is masked,
+    /// when the interrupt capability used here is deleted or revoked (moved,
+    /// it keeps the binding).
+    pub const INTERRUPT_BIND: u64 = 32;
+    /// (interrupt): unmasks a bound line that fired. Needs `rights::CONTROL`.
+    /// `INVALID` if it is not bound. After this call the driver looks at its
+    /// device once more: an edge that came while the line was masked may not
+    /// be seen again.
+    pub const INTERRUPT_ACK: u64 = 33;
 }
 
 /// The ABI version this interface describes. The kernel reports it with
 /// `call::VERSION`.
 pub const VERSION_MAJOR: u64 = 1;
-pub const VERSION_MINOR: u64 = 2;
+pub const VERSION_MINOR: u64 = 3;
 
 /// Bits of the feature bitmap `call::VERSION` returns, for parts of the
 /// interface a kernel may or may not have. A bit is never reused.
@@ -173,8 +212,10 @@ pub mod feature {
     /// `DOMAIN_END`, `DOMAIN_INFO`, the domain argument of `THREAD_CREATE` and
     /// `rights::EXECUTE`.
     pub const DOMAINS: u64 = 2;
+    /// Device memory, interrupts and I/O ports: calls 29 to 33.
+    pub const DEVICES: u64 = 4;
     /// Every feature this kernel has.
-    pub const ALL: u64 = THREADS | DOMAINS;
+    pub const ALL: u64 = THREADS | DOMAINS | DEVICES;
 }
 
 /// What `CREATE` makes. Threads and domains are not here: they are made by
@@ -186,6 +227,12 @@ pub mod kind {
     pub const ENDPOINT: u64 = 0;
     pub const NOTIFICATION: u64 = 1;
     pub const REPLY: u64 = 2;
+}
+
+/// Limits of the device calls.
+pub mod device {
+    /// The most pages one `DEVICE_MEMORY` object covers: 16 MiB.
+    pub const MAX_PAGES: u64 = 4096;
 }
 
 /// The three ways `MAP_INTO` can map: its `rights` argument is one of these.

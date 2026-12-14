@@ -57,6 +57,20 @@ pub enum Object<A: Arch> {
         generation: u64,
         how: u64,
     },
+    /// The authority to ask for devices: one, made at boot.
+    DeviceControl,
+    /// The registers of a device: `pages` pages at physical `base`, which are
+    /// not RAM, so are never zeroed, charged or freed. `slot` is the claim
+    /// that keeps anyone else from asking for them.
+    DeviceMemory {
+        base: usize,
+        pages: usize,
+        slot: Slot,
+    },
+    /// An interrupt line; `slot` is where the scheduler keeps its state.
+    Interrupt { line: u32, slot: Slot },
+    /// `count` I/O ports from `first`.
+    Ports { first: u16, count: u16, slot: Slot },
     /// Pages that holders with the read right can map, and the budget they
     /// were charged to, if any.
     Memory {
@@ -110,6 +124,9 @@ impl<A: Arch> Object<A> {
             Object::Reply(slot) => (Kind::Reply, *slot),
             Object::Thread { slot, .. } => (Kind::Thread, *slot as Slot),
             Object::Domain { slot, .. } => (Kind::Domain, *slot as Slot),
+            Object::DeviceMemory { slot, .. } => (Kind::DeviceMemory, *slot),
+            Object::Interrupt { slot, .. } => (Kind::Interrupt, *slot),
+            Object::Ports { slot, .. } => (Kind::Ports, *slot),
             _ => (Kind::Other, 0),
         }
     }
@@ -140,6 +157,7 @@ impl<A: Arch> Object<A> {
     pub fn page_count(&self) -> usize {
         match self {
             Object::Memory { pages, .. } => pages.len(),
+            Object::DeviceMemory { pages, .. } => *pages,
             _ => 0,
         }
     }
@@ -148,6 +166,10 @@ impl<A: Arch> Object<A> {
     pub fn page_address(&self, index: usize) -> usize {
         match self {
             Object::Memory { pages, .. } => pages.address(index),
+            Object::DeviceMemory { base, pages, .. } => {
+                assert!(index < *pages, "past the end of device memory");
+                base + index * PAGE
+            }
             _ => panic!("not a memory object"),
         }
     }
@@ -205,6 +227,10 @@ impl<A: Arch> Objects<A> {
                     | Object::Endpoint(_)
                     | Object::Notification(_)
                     | Object::Reply(_)
+                    | Object::DeviceControl
+                    | Object::DeviceMemory { .. }
+                    | Object::Interrupt { .. }
+                    | Object::Ports { .. }
             ),
             "charged objects are made with create_charged"
         );

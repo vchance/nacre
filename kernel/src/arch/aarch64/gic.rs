@@ -106,11 +106,74 @@ pub fn init() {
         // Affinity routing, and group 1 interrupts on. The same bits work with
         // one security state or two.
         write(distributor, 1 << 4 | 1 << 1 | 1);
-        while read(distributor) & 1 << 31 != 0 {
-            core::hint::spin_loop();
-        }
+        wait_for_writes();
     } else {
         write(distributor, 1);
+    }
+    // Every shared interrupt off, at the priority the kernel's own have, until
+    // a program binds it; on GICv3 in group 1, which the cores enable.
+    for first in (32..lines()).step_by(32) {
+        let word = (first / 32) as usize * 4;
+        write(distributor + 0x180 + word, u32::MAX);
+        if v3() {
+            write(distributor + 0x080 + word, u32::MAX);
+        }
+    }
+    for id in 32..lines() {
+        // SAFETY: the priority registers are byte accessible.
+        unsafe { ((distributor + 0x400 + id as usize) as *mut u8).write_volatile(0x80) };
+    }
+    if v3() {
+        wait_for_writes();
+    }
+}
+
+/// How many interrupt numbers the distributor has.
+pub fn lines() -> u32 {
+    let typer = read(DISTRIBUTOR.load(Relaxed) + 4);
+    (32 * ((typer & 0x1f) + 1)).min(SPURIOUS)
+}
+
+/// GICv3: waits until the distributor has taken in what was written to it.
+fn wait_for_writes() {
+    while read(DISTRIBUTOR.load(Relaxed)) & 1 << 31 != 0 {
+        core::hint::spin_loop();
+    }
+}
+
+/// Stops shared interrupt `id`. The set-enable and clear-enable registers
+/// change only the bits written, so cores need no lock between them.
+pub fn mask(id: u32) {
+    write(
+        DISTRIBUTOR.load(Relaxed) + 0x180 + (id / 32) as usize * 4,
+        1 << (id % 32),
+    );
+    if v3() {
+        wait_for_writes();
+    }
+}
+
+/// Lets shared interrupt `id` reach the core it is routed to.
+pub fn unmask(id: u32) {
+    write(
+        DISTRIBUTOR.load(Relaxed) + 0x100 + (id / 32) as usize * 4,
+        1 << (id % 32),
+    );
+}
+
+/// Sends shared interrupt `id` to `core`.
+pub fn route(id: u32, core: usize) {
+    let distributor = DISTRIBUTOR.load(Relaxed);
+    if v3() {
+        let affinity = AFFINITY[core].load(Relaxed) as u64 & 0xff_00ff_ffff;
+        // SAFETY: the routing register of a shared interrupt, 8-byte aligned.
+        unsafe {
+            ((distributor + 0x6000 + 8 * id as usize) as *mut u64).write_volatile(affinity);
+        }
+    } else {
+        let target = INTERFACE[core].load(Relaxed) as u8;
+        // SAFETY: the target registers are byte accessible.
+        unsafe { ((distributor + 0x800 + id as usize) as *mut u8).write_volatile(target) };
     }
 }
 

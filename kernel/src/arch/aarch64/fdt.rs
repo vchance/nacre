@@ -45,6 +45,7 @@ struct Node<'a> {
     enable_method: &'a [u8],
     release: &'a [u8],
     method: &'a [u8],
+    interrupts: &'a [u8],
     /// The property the search asked for by name.
     keyed: &'a [u8],
     /// For this node's children.
@@ -63,6 +64,7 @@ impl Default for Node<'_> {
             enable_method: &[],
             release: &[],
             method: &[],
+            interrupts: &[],
             keyed: &[],
             // The defaults the specification gives.
             address_cells: 2,
@@ -170,6 +172,7 @@ fn find<'a, T>(
                         b"enable-method" => node.enable_method = text(value),
                         b"cpu-release-addr" => node.release = value,
                         b"method" => node.method = text(value),
+                        b"interrupts" => node.interrupts = value,
                         b"#address-cells" => node.address_cells = word(value, 0) as usize,
                         b"#size-cells" => node.size_cells = word(value, 0) as usize,
                         _ => {}
@@ -287,6 +290,21 @@ pub fn uart(data: &[u8]) -> Option<usize> {
     named
         .or_else(|| find(data, b"", pl011))
         .map(|(address, _)| address)
+}
+
+/// Calls `visit` with the address and size of the first register range of
+/// each device compatible with one of `compatible`, and its `interrupts`
+/// property.
+pub fn devices(data: &[u8], compatible: &[&[u8]], mut visit: impl FnMut(usize, usize, &[u8])) {
+    find(data, b"", |path| {
+        let node = path.last()?;
+        if compatible.iter().any(|c| node.is_compatible(c))
+            && let Some((start, size)) = mmio(path, 0)
+        {
+            visit(start, size, node.interrupts);
+        }
+        None::<()>
+    });
 }
 
 #[derive(Clone, Copy, Debug)]

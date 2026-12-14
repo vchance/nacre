@@ -87,10 +87,10 @@ moved onto it. No pages, capability, `METRICS_MAP`, histograms or events yet.
 field of `Scheduler`, so each test scheduler counts alone; `CoreMetrics` (idle
 time, interrupts, kicks, shootdowns) is a static in `kernel/src/process.rs`.
 
-**Layout, version 1 (`LAYOUT_VERSION`).** Plain `#[repr(C)]`, every slot
+**Layout, version 3 (`LAYOUT_VERSION`).** Plain `#[repr(C)]`, every slot
 aligned to 64 bytes, sizes checked at compile time. Per thread slot: a
-generation word, then one `ThreadSlot` (320 bytes: epoch, `cpu_ns`, `runs`,
-`ipc_sent`, `ipc_received`, `faults`, `preemptions`, `migrations`, then 32
+generation word, then one `ThreadSlot` (384 bytes: epoch, `cpu_ns`, `runs`,
+`ipc_sent`, `ipc_received`, `faults`, `preemptions`, `migrations`, then 40
 system-call buckets) for each of 8 cores (`CORES`). Per domain slot: a
 generation, then one 64-byte `DomainSlot` per core (epoch, `cpu_ns`, `runs`,
 `syscalls`, `ipc_sent`, `ipc_received`, `faults`, `preemptions`). Kernel:

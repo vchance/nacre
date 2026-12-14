@@ -82,6 +82,11 @@ fn acknowledge() -> bool {
         // Off, which also drops the level the timer holds the interrupt at.
         disarm_timer();
         TICKS[super::core_id()].fetch_add(1, Relaxed);
+    } else if id >= 32 {
+        // A device's: masked until its driver says it has dealt with it, so
+        // it cannot interrupt again and again; delivered by the run loop.
+        gic::mask(id);
+        crate::irq::fired(super::core_id(), id);
     }
     gic::end(value);
     true

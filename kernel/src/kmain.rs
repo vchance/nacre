@@ -25,6 +25,7 @@ mod programs {
     pub const ECHO: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/echo"));
     pub const CLIENT: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/client"));
     pub const THREADS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/threads"));
+    pub const SERIAL: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/serial"));
 }
 
 /// How many clients of `echo` are started, which `echo` waits for: three
@@ -117,11 +118,14 @@ fn load_programs(scheduler: &Scheduler) {
     let ready = scheduler.create(Object::notification());
     let space = scheduler.create(Object::notification());
     let service = scheduler.create(Object::endpoint());
+    // The authority to ask for devices (docs/devices.md): one, held for now by
+    // the serial test program; the root task will hold it.
+    let devices = scheduler.create(Object::DeviceControl);
     // Slot order must match the constants in the programs. The consumer gets
     // only a way to receive; the producer hands it the rest.
     /// Client n's badge is this plus n; `client` checks the server saw it.
     const CLIENT_BADGE: u64 = 0xc11e_0000;
-    let programs: [(&'static str, &[u8], usize, &[(ObjectId, Rights, u64)]); 13] = [
+    let programs: [(&'static str, &[u8], usize, &[(ObjectId, Rights, u64)]); 14] = [
         ("spinner", programs::SPINNER, 0, &[]),
         (
             "producer",
@@ -167,6 +171,8 @@ fn load_programs(scheduler: &Scheduler) {
         // Several threads of one domain, all calling the server through the
         // one capability, which is badged as client 4.
         ("threads", programs::THREADS, 0, &[(service, rights::SEND, CLIENT_BADGE + 4)]),
+        // Its argument says where the first serial port is.
+        ("serial", programs::SERIAL, arch::test_serial(), &[(devices, rights::CONTROL, 0)]),
     ];
     for (name, image, argument, capabilities) in programs {
         let budget = scheduler.create(Object::budget(BUDGET));

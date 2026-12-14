@@ -25,6 +25,8 @@ pub enum Kind {
     Data,
     /// Device registers: writable, uncached.
     Device,
+    /// Device registers a program may only read.
+    DeviceReadOnly,
 }
 
 /// `start..end`, both page aligned.

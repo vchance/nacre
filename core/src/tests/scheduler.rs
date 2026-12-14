@@ -914,11 +914,11 @@ fn version_tells_the_abi_version_and_features() {
     );
     assert_eq!(
         rig.answer(p),
-        [status::OK, 1, 2, abi::feature::ALL, 0, 0, 0, 0]
+        [status::OK, 1, 3, abi::feature::ALL, 0, 0, 0, 0]
     );
     // The next number after it does not exist.
     assert_eq!(
-        rig.call(p, call::DOMAIN_INFO + 1, [0; 4]),
+        rig.call(p, call::INTERRUPT_ACK + 1, [0; 4]),
         Outcome::Reply([status::INVALID, 0, 0])
     );
 }

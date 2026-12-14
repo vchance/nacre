@@ -1,6 +1,7 @@
 //! AArch64, on QEMU `virt` and on Raspberry Pi hardware: what differs between
 //! them comes from the device tree the boot loader passes.
 
+mod devices;
 mod exception;
 mod fdt;
 mod gic;
@@ -117,6 +118,10 @@ pub fn meltdown() -> &'static str {
     }
 }
 
+pub use devices::{
+    clear_ports, device_memory_allowed, has_ports, interrupt_allowed, load_ports, mask_line,
+    ports_allowed, route_line, set_ports, test_serial, unmask_line,
+};
 pub use paging::free_memory;
 pub use smp::{MAX_CORES, start_cores};
 pub use timer::{

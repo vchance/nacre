@@ -30,6 +30,12 @@ pub enum Kind {
     /// A domain: its slot, which the scheduler compares with the generation
     /// the object remembers.
     Domain,
+    /// Device registers: its slot is the kernel's claim on the range.
+    DeviceMemory,
+    /// An interrupt line: its slot is the line's lock and state.
+    Interrupt,
+    /// A range of I/O ports: its slot is the claim on the range.
+    Ports,
     /// Memory or a budget: nothing the IPC path locks.
     Other,
 }
