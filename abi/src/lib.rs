@@ -36,7 +36,12 @@ pub mod call {
     /// (memory, address): `MAP_INTO` of the caller's own domain, writable if
     /// the capability has `rights::WRITE` and never executable.
     pub const MAP: u64 = 6;
-    /// (slot) -> how many capabilities were deleted
+    /// (slot) -> how many capabilities were deleted. Deletes everything
+    /// derived from the one in `slot`, and the mappings and fault handlers that
+    /// came from it, a few at a time: the caller can be preempted, and each
+    /// capability works until the walk reaches it. `GONE` if the capability
+    /// stops being in `slot` before the walk is done (another thread deleted or
+    /// moved it, or another revocation reached it): the walk stops there.
     pub const REVOKE: u64 = 7;
     /// (budget, pages) -> slot: a new memory object, paid for by the budget,
     /// with the read, write and execute rights (no mapping has both of the

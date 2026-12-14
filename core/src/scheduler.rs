@@ -47,6 +47,9 @@ use devices::{Claim, DEVICE_SLOTS, Line, NO_LINE};
 mod teardown;
 use teardown::Work;
 
+mod revoke;
+use revoke::Revocation;
+
 use crate::arch::Arch;
 use crate::cap::{self, Capability, Kind, ObjectId, Rights, rights};
 use crate::elf;
@@ -63,6 +66,7 @@ use crate::sync::atomic::Ordering::{Acquire, Relaxed, Release};
 use crate::sync::atomic::{AtomicBool, AtomicU32, AtomicU64};
 use crate::sync::{Guard, SpinLock, array_of, rank};
 use crate::timer::NEVER;
+use crate::tree::Tree;
 
 /// How many domains there can be: capability tables, address spaces, TLB tags.
 /// Small under loom, whose models take every lock of every domain.
@@ -177,7 +181,7 @@ pub trait Host: Arch {
 pub enum Event<F> {
     Fault(F),
     Syscall { number: u64, args: [u64; WORDS] },
-    /// The next step of the `DESTROY` it is doing (`Scheduler::is_working`).
+    /// The next step of the `DESTROY` or `REVOKE` it is doing (`Scheduler::is_working`).
     Work,
 }
 
@@ -223,7 +227,7 @@ pub enum After<C> {
     /// (switching to the partner's does) and only then `park` the caller; the
     /// partner is not on any queue, and the core still holds the work it had.
     Switch(Run<C>),
-    /// It is in a `DESTROY` and has a step left: the core takes its interrupts,
+    /// It is in a `DESTROY` or a `REVOKE` and has a step left: the core takes its interrupts,
     /// may preempt it as it would a program, and calls `finish` with
     /// `Event::Work` to go on, and not run its program. The flag says that the
     /// step found a thread still to stop on another core, so the core had
@@ -382,6 +386,24 @@ struct Armed {
     slot: Slot,
 }
 
+/// The places a capability can be, each a node of the derivation tree when
+/// there is one: every table's every slot, then each domain's default fault
+/// handler, then each thread's own.
+const TABLE_PLACES: usize = MAX_DOMAINS * cap::SLOTS;
+pub const PLACES: usize = TABLE_PLACES + MAX_DOMAINS + MAX_THREADS;
+
+fn slot_place(d: usize, slot: usize) -> usize {
+    d * cap::SLOTS + slot
+}
+
+fn domain_handler_place(d: usize) -> usize {
+    TABLE_PLACES + d
+}
+
+fn thread_handler_place(t: usize) -> usize {
+    TABLE_PLACES + MAX_DOMAINS + t
+}
+
 /// A thread: what a waker needs to make it run again. Its own lock, below every
 /// object's, so that a wake-up can be made while holding the lock of the object
 /// the thread waited on.
@@ -442,7 +464,7 @@ struct Thread<C> {
     fault: Option<FaultReport>,
     /// The budget that paid for it, which it holds a reference to.
     budget: Option<ObjectId>,
-    /// The `DESTROY` it is in the middle of.
+    /// The `DESTROY` or `REVOKE` it is in the middle of.
     work: Option<Work>,
 }
 
@@ -571,6 +593,9 @@ pub struct Global<H: Host> {
     pub domains: [Option<DomainState<H>>; MAX_DOMAINS],
     pub objects: Objects<H>,
     last_id: u64,
+    /// What every capability, in a table or held by the kernel, was derived
+    /// from. It has a node exactly where there is a capability.
+    tree: Tree<PLACES>,
     /// Per domain slot: how many domains have used it, counting the one there.
     /// A domain capability names the slot and this number.
     domain_generation: [u64; MAX_DOMAINS],
@@ -634,7 +659,7 @@ pub struct Scheduler<H: Host> {
     /// Set while every domain is being ended: no thread is queued again, since
     /// its address space is about to be freed.
     ending_all: AtomicBool,
-    /// The threads, by slot, in the middle of a `DESTROY`, a bit each. Written
+    /// The threads, by slot, in the middle of a `DESTROY` or `REVOKE`, a bit each. Written
     /// under the global lock; a core reads its own thread's bit.
     working: AtomicU64,
     /// What is counted about threads, domains and calls: see `metrics`. The
@@ -661,6 +686,7 @@ macro_rules! scheduler_body {
                 domains: [const { None }; MAX_DOMAINS],
                 objects: Objects::new(),
                 last_id: 0,
+                tree: Tree::new(),
                 domain_generation: [0; MAX_DOMAINS],
                 cores: 1,
                 current: None,
@@ -703,7 +729,7 @@ pub enum Flow {
     /// It waits as `Blocked`, and the call made this thread runnable, on this
     /// core, to be run next without being queued: see `Scheduler::handoff`.
     Handoff(usize),
-    /// It has a step of a `DESTROY` left; see `After::Work`.
+    /// It has a step of a `DESTROY` or a `REVOKE` left; see `After::Work`.
     Working(bool),
     /// It is gone.
     Ended,
@@ -874,6 +900,7 @@ impl<H: Host> Scheduler<H> {
         locked.g.handled = 0;
         locked.g.faulted = 0;
         locked.g.pending.fill(None);
+        locked.g.tree.clear();
         for (number, line) in self.line_numbers.iter().zip(&self.lines) {
             number.store(NO_LINE, Release);
             let mut line = line.lock();
@@ -971,7 +998,8 @@ impl<H: Host> Scheduler<H> {
         let capability = source.derive(locked.g.last_id, keep);
         locked.g.objects.acquire(source.object);
         locked.note_received(&capability);
-        let slot = locked.tables[to].insert(capability).expect("room");
+        let parent = slot_place(from, slot as usize);
+        let slot = locked.install(to, capability, Some(parent)).expect("room");
         locked.note_ports(to, capability.kind);
         slot as u64
     }
@@ -1458,6 +1486,21 @@ impl<H: Host> Scheduler<H> {
 
     /// Whether some thread waits for a deadline, so that it will be woken
     /// though nothing is running and nothing is runnable.
+    /// Every capability there is, in a table or held by the kernel: where it
+    /// is (`PLACES`), its id and the id of the one it was derived from. For
+    /// tests.
+    #[cfg(any(test, feature = "fake"))]
+    pub fn derivations(&self) -> Vec<(usize, u64, Option<u64>)> {
+        let mut slow = self.lock_slow(None);
+        let locked = slow.view();
+        (0..PLACES)
+            .filter_map(|place| {
+                let id = locked.capability_at(place)?.id;
+                Some((place, id, locked.parent_id(place)))
+            })
+            .collect()
+    }
+
     pub fn has_deadlines(&self) -> bool {
         (0..MAX_THREADS).any(|t| self.thread(t).timed)
     }
@@ -2076,6 +2119,7 @@ impl<H: Host> Scheduler<H> {
     pub fn check_waits(&self) {
         let mut slow = self.lock_slow(None);
         let locked = slow.view();
+        locked.check_tree();
         let state = |reply: Slot| self.reply_object(reply).state();
         let slot_of = |reply: ObjectId| match locked.g.objects.get(reply) {
             Some(Object::Reply(slot)) => *slot,
@@ -2137,7 +2181,9 @@ impl<H: Host> Scheduler<H> {
                 }
             }
         }
-        for (d, _, capability) in locked.capabilities() {
+        let held = locked.tables.iter().enumerate();
+        let held = held.flat_map(|(d, table)| table.iter().map(move |(_, c)| (d, c)));
+        for (d, capability) in held {
             if capability.kind != Kind::Reply {
                 continue;
             }
@@ -2325,6 +2371,28 @@ struct Locked<'l, 't, H: Host> {
 }
 
 impl<H: Host> Locked<'_, '_, H> {
+    /// Panics unless the tree's links agree, it has a node exactly where there
+    /// is a capability, and every capability names what its parent names (or
+    /// both are dead) with no right the parent lacks. For tests.
+    fn check_tree(&self) {
+        self.g.tree.check();
+        for place in 0..PLACES {
+            let capability = self.capability_at(place);
+            let node = self.g.tree.node(place);
+            assert_eq!(capability.is_some(), node.is_some(), "place {place}");
+            let (Some(child), Some(node)) = (capability, node) else {
+                continue;
+            };
+            let Some(parent) = self.g.tree.parent(node) else {
+                continue;
+            };
+            let parent = self.g.tree.at(parent).and_then(|at| self.capability_at(at));
+            let parent = parent.expect("a parent is somewhere");
+            assert_eq!(child.object, parent.object, "place {place}");
+            assert_eq!(child.rights & !parent.rights, 0, "place {place}");
+        }
+    }
+
     fn domain(&mut self, d: usize) -> &mut DomainState<H> {
         self.g.domains[d].as_mut().expect("no such domain")
     }
@@ -2361,12 +2429,52 @@ impl<H: Host> Locked<'_, '_, H> {
         Ok(capability)
     }
 
-    fn new_capability(
+    /// Puts `capability` in the lowest free slot of domain `d`'s table, linked
+    /// as a child of the one at `parent`, if it has one.
+    fn install(
         &mut self,
-        object: ObjectId,
-        rights: Rights,
-        parent: Option<u64>,
-    ) -> Capability {
+        d: usize,
+        capability: Capability,
+        parent: Option<usize>,
+    ) -> Result<usize, u64> {
+        let slot = self.tables[d].insert(capability).map_err(status_of)?;
+        self.g.tree.insert(slot_place(d, slot), parent);
+        Ok(slot)
+    }
+
+    /// As `install`, in `slot`.
+    fn install_at(
+        &mut self,
+        d: usize,
+        slot: usize,
+        capability: Capability,
+        parent: Option<usize>,
+    ) -> Result<(), u64> {
+        self.tables[d].insert_at(slot, capability).map_err(status_of)?;
+        self.g.tree.insert(slot_place(d, slot), parent);
+        Ok(())
+    }
+
+    /// The capability that is at `place`, if there is one.
+    fn capability_at(&self, place: usize) -> Option<Capability> {
+        if place < TABLE_PLACES {
+            self.tables[place / cap::SLOTS]
+                .get((place % cap::SLOTS) as u64)
+                .ok()
+        } else if place < TABLE_PLACES + MAX_DOMAINS {
+            self.g.domains[place - TABLE_PLACES].as_ref()?.handler
+        } else {
+            self.s.thread(place - TABLE_PLACES - MAX_DOMAINS).handler
+        }
+    }
+
+    /// The id of the capability the one at `place` was derived from.
+    fn parent_id(&self, place: usize) -> Option<u64> {
+        let parent = self.g.tree.parent(self.g.tree.node(place)?)?;
+        Some(self.capability_at(self.g.tree.at(parent)?)?.id)
+    }
+
+    fn new_capability(&mut self, object: ObjectId, rights: Rights) -> Capability {
         let (kind, slot) = self
             .g
             .objects
@@ -2378,7 +2486,6 @@ impl<H: Host> Locked<'_, '_, H> {
             object,
             rights,
             id: self.g.last_id,
-            parent,
             badge: 0,
             kind,
             slot,
@@ -2504,14 +2611,13 @@ impl<H: Host> Locked<'_, '_, H> {
         for (object, rights, badge) in capabilities {
             let capability = Capability {
                 badge,
-                ..self.new_capability(object, rights, None)
+                ..self.new_capability(object, rights)
             };
             self.note_received(&capability);
-            self.tables[domain].insert(capability).expect("checked above");
+            self.install(domain, capability, None).expect("checked above");
         }
-        let capability = self.new_capability(budget, rights::SPEND, None);
-        self.tables[domain]
-            .insert_at(BUDGET_SLOT, capability)
+        let capability = self.new_capability(budget, rights::SPEND);
+        self.install_at(domain, BUDGET_SLOT, capability, None)
             .expect("checked above");
         let root = space.root();
         let core = domain % self.g.cores;
@@ -2689,7 +2795,7 @@ impl<H: Host> Locked<'_, '_, H> {
         // Its default fault handler goes with it; its threads' own go as
         // each ends.
         if let Some(handler) = self.g.domains[d].as_mut().and_then(|d| d.handler.take()) {
-            self.drop_handler(handler);
+            self.drop_handler(domain_handler_place(d), handler);
         }
         for slot in 0..cap::SLOTS {
             self.delete_capability(d, slot);
@@ -2762,8 +2868,9 @@ impl<H: Host> Locked<'_, '_, H> {
         self.g.faulted &= !(1 << t);
         self.g.pending[t] = None;
         if let Some(handler) = handler {
-            self.drop_handler(handler);
+            self.drop_handler(thread_handler_place(t), handler);
         }
+        // A `REVOKE` stops where it is: nothing is left to do or to hold.
         if let Some(Work::Destroy(budget)) = work {
             self.release(budget);
         }
@@ -2835,7 +2942,10 @@ impl<H: Host> Locked<'_, '_, H> {
             call::PORTS_CREATE => self.ports_create(d, a, b, c),
             call::INTERRUPT_BIND => self.interrupt_bind(t, d, a, b, c),
             call::MAP => self.map(d, a, b),
-            call::REVOKE => self.revoke(d, a),
+            call::REVOKE => match self.revoke(t, d, a) {
+                Ok(reply) => reply,
+                Err(flow) => break 'call Err(flow),
+            },
             call::ALLOCATE => self.allocate(d, a, b),
             call::SPLIT => self.split(d, a, b),
             call::CREATE => self.create_object(d, a, b),
@@ -2949,9 +3059,9 @@ impl<H: Host> Locked<'_, '_, H> {
             }
         };
         self.install_domain(e, name, budget, space, charged, Some(object));
-        let capability = self.new_capability(object, rights::CONTROL | rights::READ, None);
+        let capability = self.new_capability(object, rights::CONTROL | rights::READ);
         // The table is not full (checked above), so this cannot fail.
-        let cap_slot = self.tables[d].insert(capability).map_err(status_of)?;
+        let cap_slot = self.install(d, capability, None)?;
         Ok(Some(short([status::OK, cap_slot as u64, 0, 0])))
     }
 
@@ -2971,9 +3081,9 @@ impl<H: Host> Locked<'_, '_, H> {
         let capability = self.derived(d, here, keep, badge)?;
         self.g.objects.acquire(capability.object);
         self.note_received(&capability);
-        self.tables[e]
-            .insert_at(there, capability)
-            .map_err(status_of)?;
+        // `derived` found `here` in the table.
+        let parent = slot_place(d, here as usize);
+        self.install_at(e, there, capability, Some(parent))?;
         self.note_ports(e, capability.kind);
         self.s.metrics.given(e);
         DONE
@@ -3028,9 +3138,9 @@ impl<H: Host> Locked<'_, '_, H> {
         let object = self.create_charged(d, budget, 0, |_| {
             Some(Object::thread(thread, generation))
         })?;
-        let capability = self.new_capability(object, rights::CONTROL, None);
+        let capability = self.new_capability(object, rights::CONTROL);
         // The table is not full (`create_charged` checked), so this cannot fail.
-        let cap_slot = self.tables[d].insert(capability).map_err(status_of)?;
+        let cap_slot = self.install(d, capability, None)?;
         let root = self.domain(e).space.root();
         let core = s.thread(thread).last_core;
         self.new_thread(thread, e, root, core, budget);
@@ -3215,6 +3325,7 @@ impl<H: Host> Locked<'_, '_, H> {
             let source = self.tables[from]
                 .get(transfer.slot)
                 .expect("checked by can_take");
+            let here = slot_place(from, transfer.slot as usize);
             let capability = if moving {
                 self.unmap_through(from, source.id);
                 // Moved, not made or deleted: a `RECEIVE` capability stays
@@ -3235,6 +3346,11 @@ impl<H: Host> Locked<'_, '_, H> {
             let slot = self.tables[to]
                 .insert(capability)
                 .expect("checked by can_take");
+            if moving {
+                self.g.tree.relocate(here, slot_place(to, slot));
+            } else {
+                self.g.tree.insert(slot_place(to, slot), Some(here));
+            }
             self.note_ports(to, capability.kind);
             landed[k] = Some(slot as u64);
         }
@@ -3387,10 +3503,8 @@ impl<H: Host> Locked<'_, '_, H> {
             Object::memory(pages, Some(budget))
         })?;
         let all = rights::READ | rights::WRITE | rights::EXECUTE;
-        let capability = self.new_capability(object, all, None);
-        let slot = self.tables[d]
-            .insert(capability)
-            .map_err(status_of)?;
+        let capability = self.new_capability(object, all);
+        let slot = self.install(d, capability, None)?;
         Ok(Some(short([status::OK, slot as u64, 0, 0])))
     }
 
@@ -3424,11 +3538,11 @@ impl<H: Host> Locked<'_, '_, H> {
                 return Err(status);
             }
         };
-        let capability = self.new_capability(object, rights, None);
+        let capability = self.new_capability(object, rights);
         // The table is not full (checked above), so the insertion cannot fail
         // after the count is raised.
         self.note_received(&capability);
-        let slot = self.tables[d].insert(capability).map_err(status_of)?;
+        let slot = self.install(d, capability, None)?;
         Ok(Some(short([status::OK, slot as u64, 0, 0])))
     }
 
@@ -3446,9 +3560,8 @@ impl<H: Host> Locked<'_, '_, H> {
         self.g.objects.acquire(capability.object);
         // The table is not full (checked above): the insertion cannot fail.
         self.note_received(&capability);
-        let slot = self.tables[d]
-            .insert(capability)
-            .map_err(status_of)?;
+        let parent = slot_place(d, slot as usize);
+        let slot = self.install(d, capability, Some(parent))?;
         self.note_ports(d, capability.kind);
         Ok(Some(short([status::OK, slot as u64, 0, 0])))
     }
@@ -3504,10 +3617,8 @@ impl<H: Host> Locked<'_, '_, H> {
             })
         })?;
         let rights = capability.rights | rights::DESTROY;
-        let capability = self.new_capability(object, rights, None);
-        let slot = self.tables[d]
-            .insert(capability)
-            .map_err(status_of)?;
+        let capability = self.new_capability(object, rights);
+        let slot = self.install(d, capability, None)?;
         Ok(Some(short([status::OK, slot as u64, 0, 0])))
     }
 
@@ -3528,45 +3639,6 @@ impl<H: Host> Locked<'_, '_, H> {
             .map_err(|ChargeError::NoMemory| status::NO_MEMORY)
     }
 
-
-    /// Deletes every capability derived, directly or not, from the one in
-    /// `slot`, wherever it is, and every mapping made through them.
-    fn revoke(&mut self, d: usize, slot: u64) -> Reply {
-        let root = self.tables[d].get(slot).map_err(status_of)?.id;
-        let mut deleted = 0;
-        while let Some((d, s)) = self.find_descendant(root) {
-            self.delete_capability(d, s);
-            deleted += 1;
-        }
-        // What `MAP_INTO` derived from it in other domains: with the
-        // capabilities between gone, each is now its direct child.
-        for d in 0..MAX_DOMAINS {
-            self.unmap_where(d, |m| m.tie == Tie::Derived(Some(root)));
-        }
-        // And the fault handlers derived from it, likewise.
-        self.drop_handlers_of(root);
-        Ok(Some(short([status::OK, deleted, 0, 0])))
-    }
-
-    fn capabilities(&self) -> impl Iterator<Item = (usize, usize, Capability)> + '_ {
-        self.tables
-            .iter()
-            .enumerate()
-            .flat_map(|(d, table)| table.iter().map(move |(s, c)| (d, s, c)))
-    }
-
-    /// The first capability, in any domain, that descends from the one with id
-    /// `root`.
-    fn find_descendant(&self, root: u64) -> Option<(usize, usize)> {
-        self.capabilities().find_map(|(d, s, capability)| {
-            cap::descends_from(
-                || self.capabilities().map(|(_, _, c)| c),
-                capability.parent,
-                root,
-            )
-            .then_some((d, s))
-        })
-    }
 
     /// Counts `capability`, about to be put in a table, if it lets its holder
     /// receive from an endpoint.
@@ -3627,10 +3699,16 @@ impl<H: Host> Locked<'_, '_, H> {
         }
     }
 
+    /// Removes the capability in `slot` of domain `d`, if any. What was derived
+    /// from it becomes its parent's, so this takes time in the number of its
+    /// children, and otherwise in the fixed tables.
     fn delete_capability(&mut self, d: usize, slot: usize) {
+        let place = slot_place(d, slot);
+        let parent = self.parent_id(place);
         let Some(capability) = self.tables[d].remove(slot) else {
             return;
         };
+        self.g.tree.remove(place);
         self.unmap_through(d, capability.id);
         match capability.kind {
             Kind::Interrupt => self.unbind_through(capability.slot, capability.id),
@@ -3646,17 +3724,13 @@ impl<H: Host> Locked<'_, '_, H> {
             }
             _ => {}
         }
-        for table in self.tables.iter_mut() {
-            table.reparent(capability.id, capability.parent);
-        }
         for domain in self.g.domains.iter_mut().flatten() {
             for mapping in domain.mappings.iter_mut().flatten() {
                 if mapping.tie == Tie::Derived(Some(capability.id)) {
-                    mapping.tie = Tie::Derived(capability.parent);
+                    mapping.tie = Tie::Derived(parent);
                 }
             }
         }
-        self.reparent_handlers(capability.id, capability.parent);
 
         // A thread waiting on an object its domain no longer holds would wait
         // forever. It leaves the queue before the object can go: a waiter's

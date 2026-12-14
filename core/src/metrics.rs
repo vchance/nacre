@@ -253,6 +253,12 @@ pub struct KernelCounters {
     pub teardown_steps: AtomicU64,
     /// Objects `DESTROY` destroyed, by `Reclaimed`.
     pub reclaimed: [AtomicU64; RECLAIMED],
+    /// `REVOKE` calls that named a capability, the table capabilities they
+    /// deleted, and how often one left the lock with work still to do. Written
+    /// only with the global lock held.
+    pub revocations: AtomicU64,
+    pub capabilities_revoked: AtomicU64,
+    pub revocation_preemptions: AtomicU64,
     _pad: [u64; 1],
     pub cores: [KernelSlot; CORES],
 }
@@ -555,6 +561,9 @@ impl Metrics {
                     budgets_destroyed: AtomicU64::new(0),
                     teardown_steps: AtomicU64::new(0),
                     reclaimed: array_of!(RECLAIMED, AtomicU64::new(0)),
+                    revocations: AtomicU64::new(0),
+                    capabilities_revoked: AtomicU64::new(0),
+                    revocation_preemptions: AtomicU64::new(0),
                     _pad: [0; 1],
                     cores: array_of!(CORES, KernelSlot::new()),
                 },
@@ -610,6 +619,19 @@ impl Metrics {
 
     pub fn object_reclaimed(&self, kind: Reclaimed) {
         add(&self.kernel.reclaimed[kind as usize], 1);
+    }
+
+    /// A `REVOKE` began; the global lock is held, as for the next two.
+    pub fn revocation(&self) {
+        add(&self.kernel.revocations, 1);
+    }
+
+    pub fn capability_revoked(&self) {
+        add(&self.kernel.capabilities_revoked, 1);
+    }
+
+    pub fn revocation_preempted(&self) {
+        add(&self.kernel.revocation_preemptions, 1);
     }
 
     pub fn mapped_into(&self, domain: usize) {
@@ -878,6 +900,21 @@ impl Metrics {
     /// Objects of `kind` that teardown destroyed.
     pub fn reclaimed(&self, kind: Reclaimed) -> u64 {
         get(&self.kernel.reclaimed[kind as usize])
+    }
+
+    /// `REVOKE` calls that named a capability.
+    pub fn revocations(&self) -> u64 {
+        get(&self.kernel.revocations)
+    }
+
+    /// Table capabilities that `REVOKE` deleted.
+    pub fn capabilities_revoked(&self) -> u64 {
+        get(&self.kernel.capabilities_revoked)
+    }
+
+    /// Times a `REVOKE` left the lock with work still to do.
+    pub fn revocation_preemptions(&self) -> u64 {
+        get(&self.kernel.revocation_preemptions)
     }
 
     pub fn slow_calls(&self) -> u64 {

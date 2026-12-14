@@ -696,8 +696,9 @@ revocation. Step 10 follows the scheduling model of ARCHITECTURE.md section 8
    - Left for later: a call that carries capabilities, a `REVOKE`, a `DELETE`,
      `MAP`, `CREATE` and the rest still take the global lock and every table,
      so a plain call waits while one runs. Taking only the tables such a call
-     touches needs the derivation tree (the `parent` links `REVOKE` and
-     `DELETE` rewrite) to be found without visiting every table; and the
+     touches needs a lock order for the derivation tree's links, which cross
+     tables (docs/revocation.md: the tree is linked, but still changed only
+     with every table held); and the
      lock-free `SIGNAL` with no waiter of section 4.13. The loom models of the
      step's list that are not in `core/src/loom_tests.rs`: `REPLY` racing the
      caller's *death* (the caller ends under the global lock and every table,
@@ -920,8 +921,8 @@ Where this document was silent or ambiguous, the code chose as follows.
     carries some, not only the first, so that it never has to retry after
     waking a refused one. Everything else (`CREATE`, `MAP`, `DELETE`,
     `REVOKE`, ...) is `Slow`. All tables rather than the two a transfer needs,
-    because `DELETE` and `REVOKE` rewrite and search the derivation tree
-    across every table: this is the part left for later.
+    because the derivation tree's links, which `DELETE` and `REVOKE` change,
+    cross tables (docs/revocation.md): this is the part left for later.
 32. **Parking.** `finish` may return `After::Stop` for a process that blocked
     in the same call, and from that moment another core can wake it. The core
     must switch away from the process's page tables and then call

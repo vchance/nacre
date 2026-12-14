@@ -157,4 +157,5 @@ yet.
 - A step's cost is bounded by the fixed tables, but no time bound is measured.
 - Unmap notices and guarded copy routines (decision 4) are not built: a server
   touching memory that teardown removed faults.
-- `REVOKE` and `DELETE` are unchanged: nothing else takes objects away.
+- `REVOKE` and `DELETE` take no objects away but by their last reference
+  (`REVOKE` is now preemptible, docs/revocation.md).

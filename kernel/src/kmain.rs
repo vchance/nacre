@@ -106,6 +106,15 @@ pub fn kmain() -> ! {
             metrics.teardown_steps()
         );
     }
+    if metrics.revocations() != 0 {
+        let _ = writeln!(
+            arch::Console,
+            "revocation: {} calls, {} capabilities deleted, {} times preempted",
+            metrics.revocations(),
+            metrics.capabilities_revoked(),
+            metrics.revocation_preemptions()
+        );
+    }
     SCHEDULER.clear();
     process::report_idle(&mut arch::Console);
     assert_eq!(frames::free_count(), before, "a program's memory leaked");
