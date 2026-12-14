@@ -4,7 +4,7 @@ use proptest::prelude::*;
 
 use crate::arch::Arch;
 use crate::fake::{Fake, World};
-use crate::frames::{Frame, PageList};
+use crate::frames::{Class, Frame, PageList};
 use crate::mm::PAGE;
 
 #[test]
@@ -271,4 +271,103 @@ fn concurrent_allocation_and_freeing_never_hides_a_free_frame() {
         frames.push(frame);
     }
     assert_eq!(drained, total, "a free frame was hidden by the search hint");
+}
+
+#[test]
+fn a_frame_keeps_the_class_of_the_allocator_it_came_from() {
+    let world = World::new(8);
+    let sandbox = Fake::frames().allocate::<Fake>().unwrap();
+    let kernel = Fake::kernel_frames().allocate::<Fake>().unwrap();
+    assert_eq!(sandbox.class(), Class::Sandbox);
+    assert_eq!(kernel.class(), Class::Kernel);
+    assert!(sandbox.address() < world.size(), "sandbox frames come first");
+    assert!(kernel.address() >= world.size(), "the pool is its own range");
+    crate::frames::release::<Fake>(sandbox);
+    crate::frames::release::<Fake>(kernel);
+    assert_eq!(world.free_count(), world.total());
+    assert_eq!(world.kernel_free_count(), world.kernel_total());
+}
+
+#[test]
+#[should_panic(expected = "wrong allocator")]
+fn a_frame_freed_to_the_other_allocator_panics() {
+    let _world = World::new(8);
+    let kernel = Fake::kernel_frames().allocate::<Fake>().unwrap();
+    Fake::frames().free(kernel);
+}
+
+#[test]
+fn zeroing_a_sandbox_frame_uses_the_window_and_a_kernel_frame_does_not() {
+    let world = World::new(8);
+    let kernel = Fake::kernel_frames().allocate::<Fake>().unwrap();
+    assert_eq!(world.window_maps(), 0);
+    let sandbox = Fake::frames().allocate::<Fake>().unwrap();
+    assert_eq!(world.window_maps(), 1);
+    // Both are zero, as the machine's memory started out as 0xa5.
+    for frame in [&kernel, &sandbox] {
+        // SAFETY: frames of the world, which we own.
+        let bytes = unsafe {
+            std::slice::from_raw_parts(crate::fake::host(frame.address()) as *const u8, PAGE)
+        };
+        assert!(bytes.iter().all(|&b| b == 0));
+    }
+}
+
+#[test]
+fn the_low_water_mark_tracks_the_fewest_free() {
+    let world = World::new(8);
+    let allocator = Fake::kernel_frames();
+    assert_eq!(allocator.low_water(), usize::MAX);
+    let a = allocator.allocate::<Fake>().unwrap();
+    let b = allocator.allocate::<Fake>().unwrap();
+    assert_eq!(allocator.low_water(), world.kernel_total() - 2);
+    allocator.free(a);
+    allocator.free(b);
+    assert_eq!(allocator.low_water(), world.kernel_total() - 2, "it stays");
+}
+
+#[test]
+#[should_panic(expected = "not in the kernel pool")]
+fn the_kernel_cannot_reach_a_sandbox_frame_except_through_the_window() {
+    let _world = World::new(8);
+    let sandbox = Fake::frames().allocate::<Fake>().unwrap();
+    let _ = Fake::kernel_virt(sandbox.address());
+}
+
+#[test]
+#[should_panic(expected = "sandbox frames")]
+fn the_window_refuses_a_kernel_frame() {
+    let _world = World::new(8);
+    let kernel = Fake::kernel_frames().allocate::<Fake>().unwrap();
+    Fake::with_window(0, kernel.address(), |_| ());
+}
+
+#[test]
+#[should_panic(expected = "used twice")]
+fn a_window_slot_cannot_be_used_twice_at_once() {
+    let _world = World::new(8);
+    let a = Fake::frames().allocate::<Fake>().unwrap();
+    let b = Fake::frames().allocate::<Fake>().unwrap();
+    Fake::with_window(0, a.address(), |_| Fake::with_window(0, b.address(), |_| ()));
+}
+
+#[test]
+fn two_slots_hold_two_frames_at_once_and_a_slot_is_free_again_after() {
+    let world = World::new(8);
+    let a = Fake::frames().allocate::<Fake>().unwrap();
+    let b = Fake::frames().allocate::<Fake>().unwrap();
+    let before = world.window_maps();
+    Fake::with_window(0, a.address(), |_| Fake::with_window(1, b.address(), |_| ()));
+    Fake::with_window(0, b.address(), |_| ());
+    assert_eq!(world.window_maps() - before, 3);
+}
+
+#[test]
+fn the_pool_allocator_covers_its_own_range_only() {
+    let world = World::new(8);
+    let pool = Fake::kernel_frames();
+    assert!(pool.contains(world.size()));
+    assert!(!pool.contains(PAGE));
+    assert!(!pool.contains(world.size() + (world.kernel_total() + 1) * PAGE));
+    assert_eq!(pool.base(), world.size());
 }

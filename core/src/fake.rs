@@ -1,6 +1,9 @@
 //! A simulated machine, so the portable code runs on the host. Physical memory
-//! is a heap buffer, aligned to pages, and the kernel sees physical address `p`
-//! at the buffer's address plus `p`. Page table entries use a simple format of
+//! is a heap buffer, aligned to pages: the sandbox frames first, then the kernel
+//! pool. The machine models what the kernel can reach: `kernel_virt` accepts
+//! only kernel pool frames, and a sandbox frame is reachable only inside
+//! `with_window`, one frame per slot at a time, so a test fails if portable code
+//! touches a sandbox frame any other way. (`host` is the tests' own way in.) Page table entries use a simple format of
 //! their own, which `decode` reads back.
 //!
 //! One machine per thread, installed by `World::new` and removed when it is
@@ -111,7 +114,8 @@ pub struct Decoded {
 
 /// A machine's memory. Dropping it removes the machine.
 pub struct World {
-    memory: Vec<Page>,
+    /// Owns the machine's memory, which the allocators and `host` point into.
+    _memory: Vec<Page>,
     frames: &'static FrameAllocator,
     kernel: &'static FrameAllocator,
     total: usize,
@@ -155,7 +159,7 @@ impl World {
         CLOCK.set(1_000);
         WINDOW.with(|w| *w.borrow_mut() = WindowLog { in_use: [false; 2], maps: 0 });
         World {
-            memory,
+            _memory: memory,
             frames: sandbox,
             kernel,
             total: sandbox.free_count(),
