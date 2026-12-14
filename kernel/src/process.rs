@@ -124,131 +124,206 @@ fn requeue(scheduler: &Scheduler, core: usize, id: ThreadId) -> Option<Run<Conte
 /// lets a thread go, to a queue or to wait, it drops the tables, so only the
 /// core running a domain can have its tables active, and a domain's tables can
 /// be freed once it is ended on its own core.
+///
+/// Each part of a turn of the loop is a function of its own, and the thread's
+/// registers stay where they are in `Cpu::current` where they can: they are
+/// large, and a debug build gives every copy, in every branch, a place of its
+/// own in the frame.
 pub fn run_core(scheduler: &Scheduler, core: usize) {
-    // The domain whose tables are active.
-    let mut loaded: Option<usize> = None;
-    let mut current: Option<Run<Context>> = None;
-    // When the slice now running ends, on the clock. A slice starts when a
-    // core with nothing to run is given something, and is not restarted at
-    // each system call, so a thread that makes them cannot keep the CPU by it.
-    let mut slice_end: Option<u64> = None;
-    // The time the core's timer is set for, if it is known.
-    let mut armed: Option<u64> = None;
-    // A thread that blocked and handed the CPU straight to its partner, and
-    // is not parked yet: that waits until the partner's tables are active.
-    let mut switched_from: Option<ThreadId> = None;
-    // Up to when the thread this core holds has been charged CPU time.
-    let mut since: Option<u64> = None;
-    let metrics = scheduler.metrics();
+    let mut cpu = Cpu {
+        core,
+        loaded: None,
+        current: None,
+        slice_end: None,
+        armed: None,
+        switched_from: None,
+        since: None,
+    };
     loop {
         // After a direct switch nothing else is looked at: the next thread
         // is the partner, the queues are as they were, and no timer changed.
-        if switched_from.is_none() {
+        if cpu.switched_from.is_none() {
             // A device interrupt taken while this core slept.
             deliver(scheduler, core);
-        }
-        if switched_from.is_none() && expire(scheduler, core) {
-            // Something woke: it may run before what is running continues.
-            if let Some(run) = current.take() {
-                // It is let go, and taken up again if nothing else runs.
-                if let Some(from) = since.take() {
-                    let now = arch::now_ns();
-                    metrics.cpu(core, run.id(), run.domain, now.saturating_sub(from));
-                }
-                // It may be run elsewhere once queued, so its tables go first.
-                if loaded.take().is_some() {
-                    SHOOTDOWN.stopped(core, run.domain);
-                    arch::paging::deactivate();
-                }
-                let id = run.id();
-                current = if scheduler.let_go(run) {
-                    requeue(scheduler, core, id)
-                } else {
-                    // It was ending, and is ended.
-                    QUEUES.done();
-                    None
-                };
+            if expire(scheduler, core) {
+                // Something woke: it may run before what is running continues.
+                cpu.yield_to_woken(scheduler);
             }
         }
-        let run = match current.take().or_else(|| take(scheduler, core)) {
-            Some(run) => run,
-            None => {
-                // Announce, then look once more, so that whatever is queued
-                // or ends after the announcement wakes this core: see
-                // `RunQueues`. Interrupts are masked, so a wake-up that comes
-                // before the sleep begins is still pending when it does.
-                QUEUES.idle_enter(core);
-                if let Some(run) = take(scheduler, core) {
-                    QUEUES.idle_leave(core);
-                    run
-                } else if finished(scheduler) {
-                    QUEUES.idle_leave(core);
-                    // The others sleep, and must see it too.
-                    QUEUES.wake_all();
-                    return;
-                } else {
-                    // Nothing runs, so no slice; but wake for a deadline.
-                    slice_end = None;
-                    match TIMERS.earliest(core) {
-                        Some(due) => arch::arm_timer(due),
-                        None => arch::disarm_timer(),
-                    }
-                    armed = None;
-                    let from = arch::now_ns();
-                    arch::idle();
-                    CORE_METRICS.idle(core, arch::now_ns().saturating_sub(from));
-                    WAKEUPS[core].fetch_add(1, Relaxed);
-                    QUEUES.idle_leave(core);
-                    continue;
-                }
+        if cpu.current.is_none() {
+            cpu.current = take(scheduler, core);
+        }
+        if cpu.current.is_none() {
+            match cpu.idle(scheduler) {
+                Idle::Found => {}
+                Idle::Slept => continue,
+                Idle::Finished => return,
             }
+        }
+        match cpu.run(scheduler) {
+            Some(Trap::Interrupt) => cpu.interrupted(scheduler),
+            trap => {
+                let handled = cpu.call_scheduler(scheduler, trap);
+                cpu.handle(scheduler, handled);
+            }
+        }
+    }
+}
+
+/// What a core's loop carries from one turn to the next.
+struct Cpu {
+    core: usize,
+    /// The domain whose tables are active.
+    loaded: Option<usize>,
+    /// The thread this core holds.
+    current: Option<Run<Context>>,
+    /// When the slice now running ends, on the clock. A slice starts when a
+    /// core with nothing to run is given something, and is not restarted at
+    /// each system call, so a thread that makes them cannot keep the CPU by it.
+    slice_end: Option<u64>,
+    /// The time the core's timer is set for, if it is known.
+    armed: Option<u64>,
+    /// A thread that blocked and handed the CPU straight to its partner, and
+    /// is not parked yet: that waits until the partner's tables are active.
+    switched_from: Option<ThreadId>,
+    /// Up to when the thread this core holds has been charged CPU time.
+    since: Option<u64>,
+}
+
+/// A thread's event, handled: who it was and what the scheduler answered.
+struct Handled {
+    id: ThreadId,
+    domain: usize,
+    root: usize,
+    after: After<Context>,
+}
+
+/// How looking for work, and sleeping if there is none, ended.
+enum Idle {
+    /// `Cpu::current` holds a thread.
+    Found,
+    /// The core slept, and looks again.
+    Slept,
+    /// No thread is left.
+    Finished,
+}
+
+impl Cpu {
+    /// Charges `run` up to now, and no longer counts it as held for time.
+    fn charge(&mut self, scheduler: &Scheduler, id: ThreadId, domain: usize) {
+        if let Some(from) = self.since.take() {
+            let spent = arch::now_ns().saturating_sub(from);
+            scheduler.metrics().cpu(self.core, id, domain, spent);
+        }
+    }
+
+    /// Leaves `domain`'s page tables, before its thread is let go.
+    fn leave(&mut self, domain: usize) {
+        SHOOTDOWN.stopped(self.core, domain);
+        arch::paging::deactivate();
+        self.loaded = None;
+    }
+
+    /// Gives up the thread held, to the back of this core's queue, and takes
+    /// the next piece of work: usually the same thread again. If it is ending,
+    /// it has been ended and is dropped. The caller has charged it and left
+    /// its page tables.
+    fn requeue(&mut self, scheduler: &Scheduler) {
+        let run = self.current.take().expect("a thread held");
+        let id = run.id();
+        self.current = if scheduler.let_go(run) {
+            requeue(scheduler, self.core, id)
+        } else {
+            QUEUES.done();
+            None
         };
-        let Run {
-            thread,
-            generation,
-            domain,
-            root,
-            mut context,
-        } = run;
-        let id = ThreadId {
-            slot: thread,
-            generation,
+    }
+
+    /// The thread held, if any, goes to the back of the queue.
+    fn yield_to_woken(&mut self, scheduler: &Scheduler) {
+        let Some((id, domain)) = self.current.as_ref().map(|run| (run.id(), run.domain)) else {
+            return;
         };
+        // It is let go, and taken up again if nothing else runs.
+        self.charge(scheduler, id, domain);
+        // It may be run elsewhere once queued, so its tables go first.
+        if self.loaded.is_some() {
+            self.leave(domain);
+        }
+        self.requeue(scheduler);
+    }
+
+    /// Nothing to run: looks once more, and sleeps.
+    fn idle(&mut self, scheduler: &Scheduler) -> Idle {
+        let core = self.core;
+        // Announce, then look once more, so that whatever is queued or ends
+        // after the announcement wakes this core: see `RunQueues`. Interrupts
+        // are masked, so a wake-up that comes before the sleep begins is still
+        // pending when it does.
+        QUEUES.idle_enter(core);
+        self.current = take(scheduler, core);
+        if self.current.is_some() {
+            QUEUES.idle_leave(core);
+            Idle::Found
+        } else if finished(scheduler) {
+            QUEUES.idle_leave(core);
+            // The others sleep, and must see it too.
+            QUEUES.wake_all();
+            Idle::Finished
+        } else {
+            // Nothing runs, so no slice; but wake for a deadline.
+            self.slice_end = None;
+            match TIMERS.earliest(core) {
+                Some(due) => arch::arm_timer(due),
+                None => arch::disarm_timer(),
+            }
+            self.armed = None;
+            let from = arch::now_ns();
+            arch::idle();
+            CORE_METRICS.idle(core, arch::now_ns().saturating_sub(from));
+            WAKEUPS[core].fetch_add(1, Relaxed);
+            QUEUES.idle_leave(core);
+            Idle::Slept
+        }
+    }
+
+    /// Runs the thread held until it traps, or, in the middle of a `DESTROY`,
+    /// looks at the interrupts. Charges it up to the trap.
+    fn run(&mut self, scheduler: &Scheduler) -> Option<Trap> {
+        let core = self.core;
+        let metrics = scheduler.metrics();
+        let run = self.current.as_ref().expect("a thread to run");
+        let (id, domain, root) = (run.id(), run.domain, run.root);
         let stale = SHOOTDOWN.enter(core, domain);
         if stale {
             CORE_METRICS.shootdown_received(core);
         }
         // A thread taken up (a direct switch counted its partner already).
-        if since.is_none() {
+        if self.since.is_none() {
             metrics.ran(core, id, domain);
-            since = Some(arch::now_ns());
+            self.since = Some(arch::now_ns());
         }
-        if loaded != Some(domain) || stale {
+        if self.loaded != Some(domain) || stale {
             arch::paging::activate(root, tag(domain), stale);
             // The I/O ports it may use, which a revocation changes as it does
             // the mappings, and interrupts this core the same way.
             arch::load_ports(core, domain);
-            loaded = Some(domain);
+            self.loaded = Some(domain);
         }
         // The caller of a direct switch has now been left: its tables are no
         // longer active, so it may be run elsewhere once parked. If it was
         // woken meanwhile, this core still holds it: queue it here.
-        if let Some(from) = switched_from.take() {
-            if let Some(run) = scheduler.park(from) {
-                let id = run.id();
-                if scheduler.let_go(run) {
-                    QUEUES.push(core, id);
-                }
-            }
+        if let Some(from) = self.switched_from.take() {
+            park_switched(scheduler, core, from);
         } else {
             // Interrupt at the end of the slice, or at the first deadline if
             // it comes sooner. A direct switch changes neither, and keeps the
             // timer as it is.
-            let end = *slice_end.get_or_insert_with(|| arch::now_ns() + SLICE);
+            let end = *self.slice_end.get_or_insert_with(|| arch::now_ns() + SLICE);
             let target = TIMERS.earliest(core).map_or(end, |due| due.min(end));
-            if armed != Some(target) {
+            if self.armed != Some(target) {
                 arch::arm_timer(target);
-                armed = Some(target);
+                self.armed = Some(target);
             }
         }
         // A thread in the middle of a `DESTROY` has no program to run: it
@@ -256,111 +331,119 @@ pub fn run_core(scheduler: &Scheduler, core: usize) {
         // in the kernel, unless the timer is due.
         let trap = if scheduler.is_working(id) {
             arch::poll_interrupts();
-            armed
+            self.armed
                 .is_some_and(|time| arch::now_ns() >= time)
                 .then_some(Trap::Interrupt)
         } else {
-            Some(arch::run(&mut context))
+            let run = self.current.as_mut().expect("a thread to run");
+            Some(arch::run(&mut run.context))
         };
         SHOOTDOWN.leave(core);
         // Charged up to the trap, whichever it is.
         let trapped = arch::now_ns();
-        if let Some(from) = since.replace(trapped) {
+        if let Some(from) = self.since.replace(trapped) {
             metrics.cpu(core, id, domain, trapped.saturating_sub(from));
         }
-        if let Some(Trap::Interrupt) = trap {
-            CORE_METRICS.interrupt(core);
-            // Whether the timer was what interrupted, judged by the time it
-            // was set for, which is forgotten below. If that is not known,
-            // assume it was.
-            let timer_fired = armed.is_none_or(|time| arch::now_ns() >= time);
-            if timer_fired {
-                metrics.preempted(core, id, domain);
-            }
-            SHOOTDOWN.stopped(core, domain);
-            arch::paging::deactivate();
-            loaded = None;
-            // The timer is spent if it was what interrupted: set it again.
-            armed = None;
-            if slice_end.is_some_and(|end| arch::now_ns() >= end) {
-                slice_end = None;
-            }
-            let run = Run {
-                thread,
-                generation,
-                domain,
-                root,
-                context,
-            };
-            // Whoever a device interrupt wakes is queued before the queue is
-            // looked at.
-            deliver(scheduler, core);
-            // Only the timer takes the CPU. A kick, or a shootdown, that came
-            // first just makes the core look at its queue: the program goes to
-            // the back of it only if something is waiting there, and otherwise
-            // keeps its place and the rest of its slice. When the owner's
-            // scheduling-context model (ARCHITECTURE.md section 8) is built,
-            // this becomes a comparison of the priorities and budgets of the
-            // woken thread and the running one, not of queue lengths.
-            let queue = timer_fired || QUEUES.queued(core) > 0;
-            // Given up to the back of its own queue, and the next piece of
-            // work taken, usually this thread again; or kept.
-            let held = if queue {
-                scheduler.let_go(run).then(|| {
-                    since = None;
-                    requeue(scheduler, core, id)
-                })
-            } else {
-                scheduler.interrupted(id).then_some(Some(run))
-            };
-            current = held.unwrap_or_else(|| {
-                // A kick that was for it: it is ending, and has been ended.
-                since = None;
-                QUEUES.done();
-                None
-            });
-            continue;
+        trap
+    }
+
+    /// The thread held was interrupted.
+    fn interrupted(&mut self, scheduler: &Scheduler) {
+        let core = self.core;
+        let run = self.current.as_ref().expect("a thread held");
+        let (id, domain) = (run.id(), run.domain);
+        CORE_METRICS.interrupt(core);
+        // Whether the timer was what interrupted, judged by the time it was
+        // set for, which is forgotten below. If that is not known, assume it
+        // was.
+        let timer_fired = self.armed.is_none_or(|time| arch::now_ns() >= time);
+        if timer_fired {
+            scheduler.metrics().preempted(core, id, domain);
         }
+        self.leave(domain);
+        // The timer is spent if it was what interrupted: set it again.
+        self.armed = None;
+        if self.slice_end.is_some_and(|end| arch::now_ns() >= end) {
+            self.slice_end = None;
+        }
+        // Whoever a device interrupt wakes is queued before the queue is
+        // looked at.
+        deliver(scheduler, core);
+        // Only the timer takes the CPU. A kick, or a shootdown, that came
+        // first just makes the core look at its queue: the program goes to
+        // the back of it only if something is waiting there, and otherwise
+        // keeps its place and the rest of its slice. When the owner's
+        // scheduling-context model (ARCHITECTURE.md section 8) is built,
+        // this becomes a comparison of the priorities and budgets of the
+        // woken thread and the running one, not of queue lengths.
+        if timer_fired || QUEUES.queued(core) > 0 {
+            // Back of its own queue, and the next piece of work, usually this
+            // thread again.
+            self.since = None;
+            self.requeue(scheduler);
+        } else if !scheduler.interrupted(id) {
+            // A kick that was for it: it is ending, and has been ended.
+            self.current = None;
+            self.since = None;
+            QUEUES.done();
+        }
+    }
+
+    /// Hands the scheduler the registers of the thread held, and what brought
+    /// it to the kernel: a system call, a fault, or (no trap) a step of a
+    /// `DESTROY` to take. A function of its own so that little is on the stack
+    /// under the call, which is where the kernel goes deepest.
+    fn call_scheduler(&mut self, scheduler: &Scheduler, trap: Option<Trap>) -> Handled {
+        let Run {
+            thread,
+            generation,
+            domain,
+            root,
+            context,
+        } = self.current.take().expect("a thread held");
+        let id = ThreadId {
+            slot: thread,
+            generation,
+        };
         let event = match trap {
             Some(Trap::Interrupt) => unreachable!("preemption is handled without the lock"),
             Some(Trap::Fault(fault)) => Event::Fault(fault),
             Some(Trap::Syscall { number, args }) => Event::Syscall { number, args },
             None => Event::Work,
         };
-        match scheduler.finish(id, context, event, core) {
-            After::Continue(context) => {
-                current = Some(Run {
-                    thread,
-                    generation,
-                    domain,
-                    root,
-                    context,
-                })
-            }
+        Handled {
+            id,
+            domain,
+            root,
+            after: scheduler.finish(id, context, event, self.core),
+        }
+    }
+
+    /// Does what the scheduler answered to `call_scheduler`.
+    fn handle(&mut self, scheduler: &Scheduler, handled: Handled) {
+        let core = self.core;
+        let Handled {
+            id,
+            domain,
+            root,
+            after,
+        } = handled;
+        let held = |context| Run {
+            thread: id.slot,
+            generation: id.generation,
+            domain,
+            root,
+            context,
+        };
+        match after {
+            After::Continue(context) => self.current = Some(held(context)),
             After::Work(context, waiting) => {
-                let run = Run {
-                    thread,
-                    generation,
-                    domain,
-                    root,
-                    context,
-                };
+                self.current = Some(held(context));
                 // If what it waits for is elsewhere, others here go first.
                 if waiting && QUEUES.queued(core) > 0 {
-                    if let Some(from) = since.take() {
-                        metrics.cpu(core, id, domain, arch::now_ns().saturating_sub(from));
-                    }
-                    SHOOTDOWN.stopped(core, domain);
-                    arch::paging::deactivate();
-                    loaded = None;
-                    current = if scheduler.let_go(run) {
-                        requeue(scheduler, core, id)
-                    } else {
-                        QUEUES.done();
-                        None
-                    };
-                } else {
-                    current = Some(run);
+                    self.charge(scheduler, id, domain);
+                    self.leave(domain);
+                    self.requeue(scheduler);
                 }
             }
             After::Switch(next) => {
@@ -368,31 +451,39 @@ pub fn run_core(scheduler: &Scheduler, core: usize) {
                 // work in between. The caller is parked once the partner's
                 // tables have replaced its own; `loaded` forces that. The
                 // caller is charged up to now, and the partner starts here.
+                let metrics = scheduler.metrics();
                 let now = arch::now_ns();
-                if let Some(from) = since.replace(now) {
+                if let Some(from) = self.since.replace(now) {
                     metrics.cpu(core, id, domain, now.saturating_sub(from));
                 }
                 metrics.ran(core, next.id(), next.domain);
                 SHOOTDOWN.stopped(core, domain);
-                loaded = None;
-                switched_from = Some(id);
-                current = Some(next);
+                self.loaded = None;
+                self.switched_from = Some(id);
+                self.current = Some(next);
             }
             After::Stop => {
                 // Before it is parked, which is when another core may start to
                 // run it, or end it and free its tables.
-                if let Some(from) = since.take() {
-                    metrics.cpu(core, id, domain, arch::now_ns().saturating_sub(from));
-                }
-                SHOOTDOWN.stopped(core, domain);
-                arch::paging::deactivate();
-                loaded = None;
-                match scheduler.park(id) {
-                    // Woken meanwhile: this core still holds it.
-                    Some(run) => current = Some(run),
-                    None => QUEUES.done(),
+                self.charge(scheduler, id, domain);
+                self.leave(domain);
+                // Woken meanwhile: this core still holds it.
+                self.current = scheduler.park(id);
+                if self.current.is_none() {
+                    QUEUES.done();
                 }
             }
+        }
+    }
+}
+
+/// Parks the caller of a direct switch; if it was woken meanwhile, this core
+/// still holds it, and queues it here.
+fn park_switched(scheduler: &Scheduler, core: usize, from: ThreadId) {
+    if let Some(run) = scheduler.park(from) {
+        let id = run.id();
+        if scheduler.let_go(run) {
+            QUEUES.push(core, id);
         }
     }
 }
@@ -409,21 +500,15 @@ fn deliver(scheduler: &Scheduler, core: usize) {
 /// the scheduler decides whether each still means anything.
 fn expire(scheduler: &Scheduler, core: usize) -> bool {
     let now = arch::now_ns();
-    // Taken off the queue first, and its lock let go: it is below the
-    // objects' in the order of locks.
-    let mut due = [None; MAX_THREADS];
-    let mut count = 0;
+    // One at a time: the queue's lock, which is below the objects' in the
+    // order of locks, is let go by the time `timeout` takes theirs. Nothing
+    // adds to this queue meanwhile, as only this core does.
+    let mut any = false;
     while let Some(entry) = TIMERS.pop_due(core, now) {
-        due[count] = Some(entry);
-        count += 1;
-    }
-    if count == 0 {
-        return false;
-    }
-    for entry in due.into_iter().flatten() {
         scheduler.timeout(entry.id(), entry.epoch);
+        any = true;
     }
-    true
+    any
 }
 
 /// Says how often each core woke and was interrupted by its timer, so a run

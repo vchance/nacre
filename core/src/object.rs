@@ -15,7 +15,7 @@
 
 use crate::arch::Arch;
 use crate::cap::{Kind, ObjectId};
-use crate::frames::{FrameBox, PageList};
+use crate::frames::{Blank, FrameBox, PageList};
 use crate::mm::PAGE;
 
 /// Objects in one chunk.
@@ -221,6 +221,16 @@ struct Chunk<A: Arch> {
     next: u32,
     previous: u32,
     entries: [Option<Entry<A>>; PER_CHUNK],
+}
+
+impl<A: Arch> Blank for Chunk<A> {
+    const BLANK: Self = Chunk {
+        owner: None,
+        used: 0,
+        next: NO_CHUNK,
+        previous: NO_CHUNK,
+        entries: [const { None }; PER_CHUNK],
+    };
 }
 
 type Directory<A> = [Option<FrameBox<A, Chunk<A>>>; PER_DIRECTORY];
@@ -563,7 +573,7 @@ impl<A: Arch> Objects<A> {
             }
         }
         if needs_directory {
-            let directory = FrameBox::new([const { None }; PER_DIRECTORY]);
+            let directory = FrameBox::blank();
             let Some(directory) = directory else {
                 if let Some(budget) = owner {
                     self.refund(budget, cost);
@@ -573,20 +583,14 @@ impl<A: Arch> Objects<A> {
             self.directories[number / PER_DIRECTORY] = Some(directory);
             self.spend_for_good(owner);
         }
-        let chunk = FrameBox::new(Chunk {
-            owner,
-            used: 0,
-            next: NO_CHUNK,
-            previous: NO_CHUNK,
-            entries: [const { None }; PER_CHUNK],
-        });
-        let Some(chunk) = chunk else {
+        let Some(mut chunk) = FrameBox::<A, Chunk<A>>::blank() else {
             // The directory, if one was just made, stays and stays paid for.
             if let Some(budget) = owner {
                 self.refund(budget, 1);
             }
             return None;
         };
+        chunk.owner = owner;
         let directory = self.directories[number / PER_DIRECTORY]
             .as_mut()
             .expect("made above");

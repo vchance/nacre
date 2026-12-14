@@ -449,6 +449,10 @@ struct Thread<C> {
 const _: () = assert!(MAX_THREADS <= 64, "`awaited_by` has a bit per thread");
 
 impl<C> Thread<C> {
+    /// `new` as a constant, which is copied into place: a record is large, and
+    /// a debug build would otherwise build it on the stack first.
+    const EMPTY: Self = Self::new();
+
     const fn new() -> Self {
         Thread {
             state: State::Ready,
@@ -482,10 +486,9 @@ impl<C> Thread<C> {
 
     /// Empties the slot, for its thread has ended. The generation stays.
     fn reset(&mut self) {
-        *self = Thread {
-            generation: self.generation,
-            ..Thread::new()
-        };
+        let generation = self.generation;
+        *self = Self::EMPTY;
+        self.generation = generation;
     }
 }
 
@@ -853,22 +856,24 @@ impl<H: Host> Scheduler<H> {
     pub fn clear(&self) {
         let mut slow = self.lock_slow(None);
         let locked = slow.view();
+        // Each in place: a whole array of these, built first, is kilobytes of
+        // stack.
         for domain in &mut locked.g.domains {
             *domain = None;
         }
         locked.g.objects.clear();
-        locked.g.endpoint_slots = Slots::new();
-        locked.g.notification_slots = Slots::new();
-        locked.g.reply_slots = Slots::new();
-        locked.g.receivers = [0; ENDPOINTS];
-        locked.g.closed = [false; ENDPOINTS];
-        locked.g.devices = [None; DEVICE_SLOTS];
-        locked.g.device_objects = [None; DEVICE_SLOTS];
+        locked.g.endpoint_slots.0.fill(false);
+        locked.g.notification_slots.0.fill(false);
+        locked.g.reply_slots.0.fill(false);
+        locked.g.receivers.fill(0);
+        locked.g.closed.fill(false);
+        locked.g.devices.fill(None);
+        locked.g.device_objects.fill(None);
         self.working.store(0, Relaxed);
-        locked.g.port_masks = [0; MAX_DOMAINS];
+        locked.g.port_masks.fill(0);
         locked.g.handled = 0;
         locked.g.faulted = 0;
-        locked.g.pending = [None; MAX_THREADS];
+        locked.g.pending.fill(None);
         for (number, line) in self.line_numbers.iter().zip(&self.lines) {
             number.store(NO_LINE, Release);
             let mut line = line.lock();
@@ -878,7 +883,7 @@ impl<H: Host> Scheduler<H> {
             *line = Line::new();
         }
         for d in 0..MAX_DOMAINS {
-            *locked.tables[d] = cap::Table::new();
+            *locked.tables[d] = const { cap::Table::new() };
         }
         for t in 0..MAX_THREADS {
             self.thread(t).reset();
@@ -1019,6 +1024,9 @@ impl<H: Host> Scheduler<H> {
             }
             thread.context = Some(context);
         }
+        // What comes of the call is a function of its own, so that the frame
+        // live under the call holds little: a debug build gives every `After`
+        // of every arm a place of its own.
         let flow = match event {
             Event::Fault(fault) => {
                 self.metrics.fault(core, id, domain);
@@ -1030,6 +1038,12 @@ impl<H: Host> Scheduler<H> {
             }
             Event::Work => self.work(i),
         };
+        self.after(id, flow)
+    }
+
+    /// What the core of thread `id` does after `finish` handled its event.
+    fn after(&self, id: ThreadId, flow: Flow) -> After<H::Context> {
+        let i = id.slot;
         match flow {
             Flow::Ran => {
                 let mut thread = self.thread(i);
@@ -2486,36 +2500,26 @@ impl<H: Host> Locked<'_, '_, H> {
         if !self.g.objects.charge(budget, charged) {
             return Err("over its budget");
         }
-        let mut table = cap::Table::new();
+        // Straight into the slot's table, which is empty: nothing below fails.
         for (object, rights, badge) in capabilities {
             let capability = Capability {
                 badge,
                 ..self.new_capability(object, rights, None)
             };
             self.note_received(&capability);
-            table.insert(capability).expect("checked above");
+            self.tables[domain].insert(capability).expect("checked above");
         }
         let capability = self.new_capability(budget, rights::SPEND, None);
-        table
+        self.tables[domain]
             .insert_at(BUDGET_SLOT, capability)
             .expect("checked above");
         let root = space.root();
         let core = domain % self.g.cores;
         self.install_domain(domain, Name::new(name), budget, space, charged, None);
-        *self.tables[domain] = table;
         self.note_ports(domain, Kind::Ports);
         // A new use of the slot: stale references to its last thread (a
         // `park` or a deadline that was still on its way) stop matching.
-        let generation = self.s.thread(thread).generation + 1;
-        *self.s.thread(thread) = Thread {
-            alive: true,
-            generation,
-            last_core: core,
-            domain,
-            root,
-            budget: Some(budget),
-            ..Thread::new()
-        };
+        let generation = self.new_thread(thread, domain, root, core, budget);
         self.g.objects.acquire(budget);
         self.s.metrics.thread_started(thread, generation);
         let mut record = self.s.thread(thread);
@@ -2533,6 +2537,20 @@ impl<H: Host> Locked<'_, '_, H> {
             },
         );
         Ok(thread)
+    }
+
+    /// Makes the empty slot `t` a new thread of domain `d`, paid for by
+    /// `budget`, and returns its generation.
+    fn new_thread(&mut self, t: usize, d: usize, root: usize, core: usize, budget: ObjectId) -> u64 {
+        let mut record = self.s.thread(t);
+        record.reset();
+        record.generation += 1;
+        record.alive = true;
+        record.last_core = core;
+        record.domain = d;
+        record.root = root;
+        record.budget = Some(budget);
+        record.generation
     }
 
     fn free_domain_slot(&self) -> Option<usize> {
@@ -2706,10 +2724,13 @@ impl<H: Host> Locked<'_, '_, H> {
         // away: gone with it, and out of every core's reach before the memory
         // can be freed.
         self.unmap_where(d, |_| true);
-        if let Some(domain) = self.g.domains[d].take() {
-            let (budget, charged, object) = (domain.budget, domain.charged, domain.object);
-            // Frees its address space.
-            drop(domain);
+        let going = self.g.domains[d]
+            .as_ref()
+            .map(|domain| (domain.budget, domain.charged, domain.object));
+        if let Some((budget, charged, object)) = going {
+            // Frees its address space, where it is: moved out first, it would
+            // be a few kilobytes of stack.
+            self.g.domains[d] = None;
             self.g.objects.refund(budget, charged);
             if let Some(object) = object {
                 self.release(object);
@@ -3012,16 +3033,8 @@ impl<H: Host> Locked<'_, '_, H> {
         let cap_slot = self.tables[d].insert(capability).map_err(status_of)?;
         let root = self.domain(e).space.root();
         let core = s.thread(thread).last_core;
-        *s.thread(thread) = Thread {
-            alive: true,
-            generation,
-            state: State::Stopped,
-            domain: e,
-            root,
-            last_core: core,
-            budget: Some(budget),
-            ..Thread::new()
-        };
+        self.new_thread(thread, e, root, core, budget);
+        s.thread(thread).state = State::Stopped;
         self.g.objects.acquire(budget);
         s.metrics.thread_started(thread, generation);
         Ok(Some(short([status::OK, cap_slot as u64, 0, 0])))

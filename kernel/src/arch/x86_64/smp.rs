@@ -15,8 +15,8 @@ use super::{exception, timer};
 use crate::raw_cell::RawCell;
 
 pub const MAX_CORES: usize = 8;
-/// As the first core's: a debug build's frames are large.
-const STACK_SIZE: usize = 128 * 1024;
+/// As the first core's (`efi.rs`, which says why this size).
+const STACK_SIZE: usize = 64 * 1024;
 
 /// A stack and, below it, a page `paging::init` leaves unmapped.
 #[repr(C, align(4096))]

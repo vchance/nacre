@@ -2,6 +2,8 @@
 //! set while it is free; everything starts out as not free.
 
 use core::marker::PhantomData;
+use core::mem::MaybeUninit;
+use core::num::NonZeroUsize;
 
 use crate::arch::Arch;
 use crate::mm::PAGE;
@@ -22,16 +24,32 @@ pub enum Class {
 }
 
 /// Sole ownership of one frame. Not `Copy`, so it can only be freed once.
+///
+/// One word, the class in the bits of the address that are always zero, and
+/// never zero itself: an address space holds an array of these by value, and is
+/// built on the stack.
 #[derive(Debug)]
-pub struct Frame(usize, Class);
+pub struct Frame(NonZeroUsize);
 
 impl Frame {
+    fn new(address: usize, class: Class) -> Self {
+        debug_assert!(address % PAGE == 0, "a frame is page aligned");
+        let tag = match class {
+            Class::Kernel => 1,
+            Class::Sandbox => 2,
+        };
+        Frame(NonZeroUsize::new(address | tag).expect("the tag is not zero"))
+    }
+
     pub fn address(&self) -> usize {
-        self.0
+        self.0.get() & !(PAGE - 1)
     }
 
     pub fn class(&self) -> Class {
-        self.1
+        match self.0.get() & (PAGE - 1) {
+            1 => Class::Kernel,
+            _ => Class::Sandbox,
+        }
     }
 }
 
@@ -205,7 +223,7 @@ impl FrameAllocator {
                             core::ptr::write_bytes(page, 0, PAGE)
                         }),
                     }
-                    return Some(Frame(address, self.class));
+                    return Some(Frame::new(address, self.class));
                 }
                 value = old;
             }
@@ -214,8 +232,8 @@ impl FrameAllocator {
     }
 
     pub fn free(&self, frame: Frame) {
-        assert!(frame.1 == self.class, "frame freed to the wrong allocator");
-        self.mark_free(frame.0);
+        assert!(frame.class() == self.class, "frame freed to the wrong allocator");
+        self.mark_free(frame.address());
     }
 }
 
@@ -243,9 +261,9 @@ impl<A: Arch> PageList<A> {
             // SAFETY: the list frame is the kernel's own, identity mapped, and
             // `count` stays within it.
             unsafe {
-                (A::kernel_virt(pages.list.0) as *mut usize)
+                (A::kernel_virt(pages.list.address()) as *mut usize)
                     .add(pages.count)
-                    .write(frame.0)
+                    .write(frame.address())
             };
             pages.count += 1;
         }
@@ -276,17 +294,28 @@ impl<A: Arch> PageList<A> {
     pub fn address(&self, index: usize) -> usize {
         assert!(index < self.count);
         // SAFETY: as in `allocate`; entries below `count` are written.
-        unsafe { (A::kernel_virt(self.list.0) as *const usize).add(index).read() }
+        unsafe { (A::kernel_virt(self.list.address()) as *const usize).add(index).read() }
     }
 }
 
 impl<A: Arch> Drop for PageList<A> {
     fn drop(&mut self) {
         for index in 0..self.count {
-            A::frames().free(Frame(self.address(index), Class::Sandbox));
+            A::frames().free(Frame::new(self.address(index), Class::Sandbox));
         }
-        A::kernel_frames().free(Frame(self.list.0, Class::Kernel));
+        A::kernel_frames().free(Frame::new(self.list.address(), Class::Kernel));
     }
+}
+
+/// A value's empty state, as a constant: what `FrameBox::blank` copies into a
+/// frame without building it on the stack, where a frame's worth of value
+/// would take most of a kernel stack.
+pub trait Blank {
+    const BLANK: Self;
+}
+
+impl<T, const N: usize> Blank for [Option<T>; N] {
+    const BLANK: Self = [const { None }; N];
 }
 
 /// A value kept in a frame of its own, like a `Box` whose memory is a frame.
@@ -299,6 +328,36 @@ pub struct FrameBox<A: Arch, T> {
 impl<A: Arch, T> FrameBox<A, T> {
     /// `None`, with `value` dropped, if memory runs out.
     pub fn new(value: T) -> Option<Self> {
+        let at = Self::frame()?;
+        // SAFETY: the frame is ours alone, mapped at `at`, and large and
+        // aligned enough for a `T`, as `frame` checks.
+        unsafe { at.write(value) };
+        Some(Self::of(at))
+    }
+
+    /// As `new(T::BLANK)`, copied straight from the constant.
+    pub fn blank() -> Option<Self>
+    where
+        T: Blank,
+    {
+        let at = Self::frame()?;
+        // SAFETY: as in `new`. Assigning a `MaybeUninit` drops nothing that
+        // was in the frame.
+        unsafe {
+            *at.cast::<MaybeUninit<T>>() = const { MaybeUninit::new(T::BLANK) };
+        }
+        Some(Self::of(at))
+    }
+
+    fn of(at: *mut T) -> Self {
+        FrameBox {
+            at: core::ptr::NonNull::new(at).expect("frames are never at address 0"),
+            machine: PhantomData,
+        }
+    }
+
+    /// A kernel frame for a `T`, at its address.
+    fn frame() -> Option<*mut T> {
         const {
             assert!(
                 size_of::<T>() <= PAGE && align_of::<T>() <= PAGE,
@@ -306,14 +365,7 @@ impl<A: Arch, T> FrameBox<A, T> {
             );
         }
         let frame = A::kernel_frames().allocate::<A>()?;
-        let at = A::kernel_virt(frame.0) as *mut T;
-        // SAFETY: the frame is ours alone, mapped at `at`, and large and
-        // aligned enough for a `T`, as checked above.
-        unsafe { at.write(value) };
-        Some(FrameBox {
-            at: core::ptr::NonNull::new(at).expect("frames are never at address 0"),
-            machine: PhantomData,
-        })
+        Some(A::kernel_virt(frame.address()) as *mut T)
     }
 
     fn physical(&self) -> usize {
@@ -344,7 +396,7 @@ impl<A: Arch, T> Drop for FrameBox<A, T> {
     fn drop(&mut self) {
         // SAFETY: the value is valid, and is not used again.
         unsafe { core::ptr::drop_in_place(self.at.as_ptr()) };
-        A::kernel_frames().free(Frame(self.physical(), Class::Kernel));
+        A::kernel_frames().free(Frame::new(self.physical(), Class::Kernel));
     }
 }
 
