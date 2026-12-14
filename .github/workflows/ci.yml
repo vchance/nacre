@@ -129,23 +129,5 @@ jobs:
             cargo clippy -p user --bins --target "$target" -- -A clippy::all -D clippy::undocumented_unsafe_blocks
           done
 
-  # Miri checks the ring library's unsafe code for undefined behaviour on
-  # every push (about three minutes). nacre-core under Miri takes over an
-  # hour, so it runs nightly instead: see miri.yml.
-  miri:
-    name: Miri (ring)
-    if: ${{ vars[format('RUNS_ON_SMALL__{0}', github.triggering_actor)] != '' }}
-    runs-on: ${{ fromJSON(vars[format('RUNS_ON_SMALL__{0}', github.triggering_actor)] || '["unplaced"]') }}
-    timeout-minutes: 20
-    env:
-      MIRIFLAGS: -Zmiri-disable-isolation -Zmiri-ignore-leaks
-      PROPTEST_CASES: "2"
-    steps:
-      - uses: actions/checkout@v4
-      - name: Install nightly with Miri
-        run: rustup toolchain install nightly --profile minimal --component miri,rust-src
-      - uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: ". -> target/miri"
-      - name: ring
-        run: cargo +nightly miri test -p ring --target-dir target/miri
+  # Miri does not run on these runners (owner, 2026-12-14). It is run by hand on
+  # the gmktec build box: scripts/miri.sh.
