@@ -1,11 +1,62 @@
 use std::collections::BTreeSet;
+use std::sync::atomic::AtomicU64;
 
 use proptest::prelude::*;
 
 use crate::arch::Arch;
 use crate::fake::{Fake, World};
-use crate::frames::{Class, Frame, PageList};
-use crate::mm::PAGE;
+use crate::frames::{Class, Extents, Frame, FrameAllocator, PageList, Planner, Reservation};
+use crate::mm::{Kind, PAGE};
+
+/// Leaked storage for an allocator of `extents`, each word `value`.
+fn storage(extents: &Extents, value: u64) -> &'static [AtomicU64] {
+    std::boxed::Box::leak((0..extents.words()).map(|_| AtomicU64::new(value)).collect())
+}
+
+/// A machine for allocators over addresses nothing backs: zeroing does nothing.
+struct NoMemory;
+
+impl Arch for NoMemory {
+    const ELF_MACHINE: u16 = 0;
+    fn linear(physical: usize) -> usize {
+        physical
+    }
+    fn kernel_virt(physical: usize) -> usize {
+        physical
+    }
+    fn with_window<R>(_: usize, _: usize, f: impl FnOnce(*mut u8) -> R) -> R {
+        f(vec![0u8; PAGE].as_mut_ptr())
+    }
+    fn frames() -> &'static FrameAllocator {
+        unreachable!()
+    }
+    fn kernel_frames() -> &'static FrameAllocator {
+        unreachable!()
+    }
+    fn sync_code(_: usize, _: usize) {}
+    fn table_entry(_: usize) -> u64 {
+        0
+    }
+    fn table_address(_: u64) -> usize {
+        0
+    }
+    fn is_block(_: u64) -> bool {
+        false
+    }
+    fn leaf_entry(_: usize, _: Kind, _: bool) -> u64 {
+        0
+    }
+    fn user_table_entry(_: usize) -> u64 {
+        0
+    }
+    fn user_leaf_entry(_: usize, _: Kind) -> u64 {
+        0
+    }
+    fn user_frame(_: u64) -> Option<usize> {
+        None
+    }
+    fn prepare_user_root(_: &mut [u64; 512]) {}
+}
 
 #[test]
 fn frames_come_out_zeroed_and_page_zero_is_never_used() {
@@ -47,13 +98,12 @@ fn adding_a_frame_already_free_panics() {
 }
 
 #[test]
-fn add_ignores_partial_frames_and_what_is_past_the_limit() {
+fn add_ignores_partial_frames_and_what_the_bitmap_does_not_cover() {
     let world = World::new(4);
     let before = world.free_count();
     // Everything in 0..4 pages is already there; this only checks the bounds
     // are clamped, not extended.
     let allocator = Fake::frames();
-    assert_eq!(allocator.limit(), 64 * PAGE);
     while allocator.allocate::<Fake>().is_some() {}
     allocator.add(PAGE + 1, 3 * PAGE);
     assert_eq!(world.free_count(), 1, "only the whole frame inside counts");
@@ -165,10 +215,9 @@ proptest! {
 /// from any thread, unlike `Fake`'s, which belong to one.
 mod shared {
     use std::sync::OnceLock;
-    use std::sync::atomic::AtomicU64;
 
     use crate::arch::Arch;
-    use crate::frames::FrameAllocator;
+    use crate::frames::{Extents, FrameAllocator};
     use crate::mm::{Kind, PAGE};
 
     pub const FRAMES: usize = 256;
@@ -180,12 +229,13 @@ mod shared {
                 let memory =
                     std::boxed::Box::leak(vec![0u8; (FRAMES + 1) * PAGE].into_boxed_slice());
                 let base = (memory.as_mut_ptr() as usize).next_multiple_of(PAGE);
-                let words: &'static [AtomicU64] =
-                    std::boxed::Box::leak((0..FRAMES / 64).map(|_| AtomicU64::new(0)).collect());
+                let mut extents = Extents::new();
+                extents.add(PAGE, FRAMES * PAGE);
+                let words = super::storage(&extents, 0);
                 let allocator = std::boxed::Box::leak(std::boxed::Box::new(FrameAllocator::new(
-                    words,
                     crate::frames::Class::Sandbox,
                 )));
+                allocator.install(&extents, words);
                 (base, &*allocator)
             })
             .1
@@ -370,4 +420,256 @@ fn the_pool_allocator_covers_its_own_range_only() {
     assert!(!pool.contains(PAGE));
     assert!(!pool.contains(world.size() + (world.kernel_total() + 1) * PAGE));
     assert_eq!(pool.base(), world.size());
+}
+
+/// An allocator of `ranges`, all free, with its bitmap leaked.
+fn over(ranges: &[(usize, usize)]) -> (&'static FrameAllocator, Extents) {
+    let mut extents = Extents::new();
+    for &(start, end) in ranges {
+        extents.add(start, end);
+    }
+    let words = storage(&extents, u64::MAX);
+    let allocator = std::boxed::Box::leak(std::boxed::Box::new(FrameAllocator::new(Class::Sandbox)));
+    allocator.install(&extents, words);
+    assert_eq!(allocator.free_count(), 0);
+    for &(start, end) in ranges {
+        allocator.add(start, end);
+    }
+    (allocator, extents)
+}
+
+/// Takes every frame; `World` supplies the window to zero them through, which
+/// these addresses are far outside of, so this goes through the bitmap only.
+fn drain(allocator: &FrameAllocator) -> Vec<Frame> {
+    std::iter::from_fn(|| allocator.allocate::<NoMemory>()).collect()
+}
+
+const GIB: usize = 1 << 30;
+const TIB: usize = 1 << 40;
+
+#[test]
+fn a_hole_of_terabytes_costs_no_bitmap() {
+    let ranges = [(PAGE, 640 * 1024), (TIB, TIB + 8 * PAGE), (100 * TIB, 100 * TIB + 70 * PAGE)];
+    let (allocator, extents) = over(&ranges);
+    assert_eq!(extents.ranges().len(), 3);
+    assert_eq!(extents.frames(), 159 + 8 + 70);
+    assert!(extents.words() <= 5);
+    assert_eq!(allocator.free_count(), extents.frames());
+    let top = allocator.allocate_highest::<NoMemory>().unwrap();
+    assert_eq!(top.address(), 100 * TIB + 69 * PAGE);
+    allocator.free(top);
+    let held = drain(allocator);
+    let addresses: Vec<_> = held.iter().map(Frame::address).collect();
+    assert!(addresses.is_sorted(), "lowest first");
+    assert_eq!(addresses.len(), extents.frames());
+    for &(start, end) in &ranges {
+        assert!(addresses.contains(&start) && addresses.contains(&(end - PAGE)));
+    }
+    for frame in held {
+        allocator.free(frame);
+    }
+    assert_eq!(allocator.free_count(), extents.frames());
+}
+
+#[test]
+fn a_map_with_more_ranges_than_extents_loses_no_memory() {
+    // 200 pieces of 3 frames, 1 GiB apart but for a few closer ones.
+    let ranges: Vec<_> = (0..200)
+        .map(|i| {
+            let at = 4 * GIB + i * GIB - if i % 7 == 0 { GIB / 2 } else { 0 };
+            (at, at + 3 * PAGE)
+        })
+        .collect();
+    let mut extents = Extents::new();
+    for &(start, end) in ranges.iter().rev() {
+        extents.add(start, end);
+    }
+    assert_eq!(extents.ranges().len(), crate::frames::MAX_EXTENTS);
+    for &(start, end) in &ranges {
+        let inside = |&(from, to): &(usize, usize)| from * PAGE <= start && end <= to * PAGE;
+        assert!(extents.ranges().iter().any(inside));
+    }
+    let (allocator, _) = over(&ranges[..40]);
+    assert_eq!(allocator.free_count(), 120, "only what was added is free");
+    assert_eq!(drain(allocator).len(), 120);
+}
+
+#[test]
+fn every_level_of_the_summaries_finds_the_last_frame() {
+    // 2^24 + 3 frames: the bitmap and three levels of counts, the last entries
+    // of each part full.
+    let frames = (1 << 24) + 3;
+    let (allocator, _) = over(&[(PAGE, (frames + 1) * PAGE)]);
+    let count = allocator.free_count();
+    assert_eq!(count, frames);
+    let first = allocator.allocate::<NoMemory>().unwrap();
+    let last = allocator.allocate_highest::<NoMemory>().unwrap();
+    assert_eq!((first.address(), last.address()), (PAGE, frames * PAGE));
+    allocator.free(last);
+    allocator.free(first);
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn the_search_does_not_grow_with_an_empty_bitmap() {
+    // 64 GiB with only the top frame free: found at once, however often.
+    let end = 64 * GIB;
+    let mut extents = Extents::new();
+    extents.add(PAGE, end);
+    let words = storage(&extents, 0);
+    let allocator = FrameAllocator::new(Class::Sandbox);
+    allocator.install(&extents, words);
+    allocator.add(end - PAGE, end);
+    for _ in 0..100_000 {
+        let frame = allocator.allocate::<NoMemory>().unwrap();
+        assert_eq!(frame.address(), end - PAGE);
+        allocator.free(frame);
+    }
+}
+
+proptest! {
+    #[test]
+    fn the_bitmap_agrees_with_a_set(
+        pieces in prop::collection::vec((0usize..40, 1usize..5000), 1..6),
+        steps in prop::collection::vec((0u8..3, any::<usize>()), 1..300),
+    ) {
+        let ranges: Vec<_> = pieces
+            .iter()
+            .enumerate()
+            .map(|(i, &(skip, frames))| {
+                // Every other piece is close enough to the one before to be joined.
+                let at = (i / 2 + 1) * GIB + (i % 2) * 6000 * PAGE + skip * PAGE;
+                (at, at + frames * PAGE)
+            })
+            .collect();
+        let (allocator, _) = over(&ranges);
+        let mut free: BTreeSet<usize> = ranges
+            .iter()
+            .flat_map(|&(start, end)| (start..end).step_by(PAGE))
+            .collect();
+        let mut held = Vec::new();
+        for (what, n) in steps {
+            match what {
+                0 => {
+                    let frame = allocator.allocate::<NoMemory>();
+                    prop_assert_eq!(frame.as_ref().map(Frame::address), free.pop_first());
+                    held.extend(frame);
+                }
+                1 => {
+                    let frame = allocator.allocate_highest::<NoMemory>();
+                    prop_assert_eq!(frame.as_ref().map(Frame::address), free.pop_last());
+                    held.extend(frame);
+                }
+                _ if !held.is_empty() => {
+                    let frame: Frame = held.swap_remove(n % held.len());
+                    free.insert(frame.address());
+                    allocator.free(frame);
+                }
+                _ => {}
+            }
+            prop_assert_eq!(allocator.free_count(), free.len());
+        }
+    }
+}
+
+/// The plan for unused RAM `ranges`, on a kernel that maps below `mappable`.
+fn plan(ranges: &[(usize, usize)], mappable: usize) -> Reservation {
+    let mut planner = Planner::new();
+    for &(start, end) in ranges {
+        planner.see(start, end, mappable);
+    }
+    planner.choose()
+}
+
+const MIB: usize = 1 << 20;
+const LINEAR: usize = 255 << 39;
+
+#[test]
+fn a_laptop_of_32_gib_has_a_256_mib_pool_and_1_mib_of_bitmaps() {
+    let ranges = [(PAGE, 0xa0000), (MIB, 2 * GIB), (4 * GIB, 34 * GIB)];
+    let r = plan(&ranges, LINEAR);
+    assert_eq!((r.pool_start, r.pool_end), (4 * GIB, 4 * GIB + 256 * MIB));
+    let bitmaps = r.end - r.pool_end;
+    assert!((MIB..MIB + 64 * 1024).contains(&bitmaps), "{bitmaps}");
+    let mut left = Vec::new();
+    r.without(4 * GIB, 34 * GIB, |s, e| left.push((s, e)));
+    assert_eq!(left, [(r.end, 34 * GIB)]);
+}
+
+#[test]
+fn a_small_machine_keeps_most_of_its_memory() {
+    let r = plan(&[(MIB, 128 * MIB)], LINEAR);
+    assert_eq!((r.pool_start, r.pool_end), (2 * MIB, 10 * MIB));
+    assert_eq!(r.end - r.pool_end, 2 * PAGE);
+}
+
+#[test]
+fn the_pool_grows_with_a_large_machine_and_stays_where_it_can_be_mapped() {
+    let ranges = [(2 * MIB, 8 * GIB), (TIB, 2 * TIB), (200 * TIB, 201 * TIB)];
+    let r = plan(&ranges, LINEAR);
+    // The largest range below what can be mapped, though one above is as large.
+    assert_eq!(r.pool_start, TIB);
+    assert_eq!(r.pool_end - r.pool_start, ((2 * TIB + 8 * GIB - 2 * MIB) / 128) & !(2 * MIB - 1));
+    assert!(r.end < 2 * TIB);
+}
+
+#[test]
+fn a_pool_that_shares_its_range_with_the_bitmaps_shrinks_to_fit() {
+    // 2 TiB of RAM in small pieces, but for one of 40 MiB that can be mapped.
+    let mut ranges: Vec<_> = (0..2000).map(|i| (TIB + i * GIB, TIB + i * GIB + GIB - PAGE)).collect();
+    ranges.push((2 * MIB, 42 * MIB));
+    let mut planner = Planner::new();
+    for &(start, end) in &ranges {
+        planner.see(start, end, 512 * GIB);
+    }
+    // The bitmaps of 2 TiB are some 64 MiB: nowhere to put them.
+    assert!(std::panic::catch_unwind(|| planner.choose()).is_err());
+    let mut planner = Planner::new();
+    planner.see(2 * MIB, 130 * MIB, 512 * GIB);
+    for &(start, end) in &ranges[..2000] {
+        planner.see(start, end, 512 * GIB);
+    }
+    let r = planner.choose();
+    assert!(r.pool_start == 2 * MIB && r.end <= 130 * MIB && r.pool_end > r.pool_start);
+}
+
+#[test]
+fn cores_churning_across_many_counts_are_never_refused_a_free_frame() {
+    // Three counts' worth of frames, of which the threads hold at most half,
+    // so an allocation that answers `None` has hidden a free one.
+    const FRAMES: usize = 3 * 4096;
+    let (allocator, _) = over(&[(PAGE, (FRAMES + 1) * PAGE)]);
+    // Leave a frame here and there: the searches cross many words and counts.
+    let mut held = drain(allocator);
+    let mut i = 0;
+    let parked: Vec<_> = held.extract_if(.., |_| {
+        i += 1;
+        i % 97 != 0
+    }).collect();
+    for frame in held {
+        allocator.free(frame);
+    }
+    let free = allocator.free_count();
+    let each = free / 8;
+    std::thread::scope(|scope| {
+        for thread in 0..4 {
+            scope.spawn(move || {
+                let mut mine = Vec::new();
+                for round in 0..if cfg!(miri) { 50 } else { 20_000 } {
+                    if mine.len() < each && (round / 7 + thread) % 3 != 0 {
+                        mine.push(allocator.allocate::<NoMemory>().expect("a free frame was hidden"));
+                    } else if !mine.is_empty() {
+                        allocator.free(mine.swap_remove(round % mine.len()));
+                    }
+                }
+                for frame in mine {
+                    allocator.free(frame);
+                }
+            });
+        }
+    });
+    assert_eq!(allocator.free_count(), free);
+    let addresses: BTreeSet<_> = drain(allocator).iter().map(Frame::address).collect();
+    assert_eq!(addresses.len(), free, "a frame was handed out twice or lost");
+    drop(parked);
 }

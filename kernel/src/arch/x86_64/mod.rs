@@ -67,7 +67,7 @@ pub use devices::{
     clear_ports, device_memory_allowed, device_memory_given, has_ports, interrupt_allowed,
     load_ports, mask_line, ports_allowed, route_line, set_ports, unmask_line,
 };
-pub use efi::free_memory;
+pub use efi::{free_memory, free_ram};
 pub use smp::{MAX_CORES, start_cores};
 pub use timer::{
     arm_timer, disarm_timer, idle, interrupt_core, now_ns, poll_interrupts,
@@ -84,6 +84,9 @@ pub fn core_id() -> usize {
 /// kernel moves itself there at boot (`paging::init`), so its image is at
 /// DIRECT plus where the firmware loaded it.
 pub const DIRECT: usize = 0xffff_8000_0000_0000;
+
+/// A page table entry names physical addresses of at most 52 bits.
+pub const PHYSICAL_LIMIT: usize = 1 << 52;
 
 /// Says what protects the kernel; its tables were set up at boot, before
 /// `kmain`.

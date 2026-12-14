@@ -717,7 +717,7 @@ mod machine {
 
     use crate::arch::Arch;
     use crate::fake::{Fake, FakeContext};
-    use crate::frames::{Class, FrameAllocator};
+    use crate::frames::{Class, Extents, FrameAllocator};
     use crate::mm::{Kind, PAGE};
     use crate::scheduler::{FaultReport, Host, Run, ThreadId, WORDS};
     use crate::sync::atomic::AtomicU64;
@@ -749,6 +749,18 @@ mod machine {
         NOW.load(SeqCst)
     }
 
+    /// An allocator of `frames` frames from frame `first`, all free.
+    fn allocator(class: Class, first: usize, frames: usize) -> &'static FrameAllocator {
+        let mut extents = Extents::new();
+        extents.add(first * PAGE, (first + frames) * PAGE);
+        let words: &'static [AtomicU64] =
+            Box::leak((0..extents.words()).map(|_| AtomicU64::new(0)).collect());
+        let allocator = Box::leak(Box::new(FrameAllocator::new(class)));
+        allocator.install(&extents, words);
+        allocator.add(first * PAGE, (first + frames) * PAGE);
+        allocator
+    }
+
     /// A fresh machine: all its memory free, nothing queued or asked for.
     pub fn reset() {
         let base = *MEMORY.get_or_init(|| {
@@ -758,16 +770,8 @@ mod machine {
             base
         });
         let _ = base;
-        let words: &'static [AtomicU64] = Box::leak(Box::new([AtomicU64::new(0)]));
-        let allocator = Box::leak(Box::new(FrameAllocator::new(words, Class::Sandbox)));
-        allocator.add(0, FRAMES * PAGE);
-        *ALLOCATOR.lock().unwrap() = Some(allocator);
-        let kernel_words: &'static [AtomicU64] =
-            Box::leak(Box::new([AtomicU64::new(0), AtomicU64::new(0)]));
-        let kernel = Box::leak(Box::new(FrameAllocator::new(kernel_words, Class::Kernel)));
-        kernel.set_base(FRAMES * PAGE);
-        kernel.add(FRAMES * PAGE, (FRAMES + POOL) * PAGE);
-        *KERNEL.lock().unwrap() = Some(kernel);
+        *ALLOCATOR.lock().unwrap() = Some(allocator(Class::Sandbox, 0, FRAMES));
+        *KERNEL.lock().unwrap() = Some(allocator(Class::Kernel, FRAMES, POOL));
         RUNS.lock().unwrap().clear();
         DEADLINES.lock().unwrap().clear();
         NOW.store(1_000, SeqCst);
@@ -2402,4 +2406,123 @@ fn loom_the_end_of_a_domain_racing_its_allocation() {
         // went with the domain.
         assert_eq!(s.global().objects.left(object), 40, "{allocated:?}");
     });
+}
+
+// The frame allocator. Under loom a count covers two words (`FAN`), so frames
+// `group` apart are under different counts, and five words make three levels.
+// Nothing backs these addresses: frames are claimed, not zeroed.
+mod frames {
+    use loom::sync::Arc;
+
+    use crate::frames::{Class, Extents, FAN, FrameAllocator};
+    use crate::mm::PAGE;
+    use crate::sync::atomic::AtomicU64;
+
+    /// Frames under one count of the first level.
+    const GROUP: usize = 64 * FAN;
+
+    /// An allocator over frames 1 and up, of which only `free` are free.
+    fn with_free(free: &[usize]) -> Arc<FrameAllocator> {
+        let mut extents = Extents::new();
+        extents.add(PAGE, (2 * GROUP + 65) * PAGE);
+        let words: &'static [AtomicU64] =
+            Box::leak((0..extents.words()).map(|_| AtomicU64::new(0)).collect());
+        let allocator = Arc::new(FrameAllocator::new(Class::Sandbox));
+        allocator.install(&extents, words);
+        for &frame in free {
+            allocator.add(address(frame), address(frame + 1));
+        }
+        allocator
+    }
+
+    /// The address of frame `index` of the bitmap.
+    fn address(index: usize) -> usize {
+        (index + 1) * PAGE
+    }
+
+    /// Everything still free, lowest first.
+    fn drain(allocator: &FrameAllocator) -> std::vec::Vec<usize> {
+        let count = allocator.free_count();
+        let all: std::vec::Vec<_> = std::iter::from_fn(|| allocator.claim(false)).collect();
+        assert_eq!(all.len(), count);
+        all
+    }
+
+    fn model(f: impl Fn() + Send + Sync + 'static) {
+        let mut builder = loom::model::Builder::new();
+        builder.preemption_bound = Some(3);
+        builder.check(f);
+    }
+
+    #[test]
+    fn loom_frames_two_allocations_get_two_frames_and_a_third_none() {
+        model(|| {
+            let allocator = with_free(&[0, GROUP]);
+            let other = allocator.clone();
+            let thread = loom::thread::spawn(move || other.claim(false));
+            let mine = allocator.claim(false).expect("two frames, two takers");
+            let theirs = thread.join().unwrap().expect("two frames, two takers");
+            assert_ne!(mine, theirs);
+            assert_eq!(allocator.claim(false), None);
+        });
+    }
+
+    /// The last free frame of a count is taken while another of the same word
+    /// comes back: neither is lost.
+    #[test]
+    fn loom_frames_freeing_into_the_word_whose_last_frame_is_taken_loses_neither() {
+        model(|| {
+            let allocator = with_free(&[0, 1]);
+            assert_eq!(allocator.claim(false), Some(address(0)));
+            let other = allocator.clone();
+            let thread = loom::thread::spawn(move || other.give_back(address(0)));
+            let mine = allocator.claim(false).expect("one was free throughout");
+            thread.join().unwrap();
+            let rest = if mine == address(0) { 1 } else { 0 };
+            assert_eq!(drain(&allocator), [address(rest)]);
+        });
+    }
+
+    /// A taker reads the levels while frames move behind it: it has one,
+    /// though not one it could have found in a single pass.
+    #[test]
+    fn loom_frames_a_reservation_finds_its_frame_while_others_move() {
+        model(|| {
+            let allocator = with_free(&[GROUP]);
+            let other = allocator.clone();
+            let thread = loom::thread::spawn(move || {
+                // Puts one behind the other taker, and takes one, perhaps the
+                // one it was making for.
+                other.give_back(address(0));
+                let theirs = other.claim(true).expect("two free, two takers");
+                theirs
+            });
+            let mine = allocator.claim(false).expect("one was free throughout");
+            let theirs = thread.join().unwrap();
+            assert_ne!(mine, theirs);
+            assert_eq!(allocator.free_count(), 0);
+            assert_eq!(allocator.claim(false), None);
+        });
+    }
+
+    /// A frame whose `free` has returned is never reported as out of memory.
+    #[test]
+    fn loom_frames_a_completed_free_can_be_allocated() {
+        model(|| {
+            let allocator = with_free(&[0]);
+            let other = allocator.clone();
+            let thread = loom::thread::spawn(move || {
+                let got = other.claim(false);
+                if let Some(address) = got {
+                    other.give_back(address);
+                }
+            });
+            allocator.give_back(address(2 * GROUP));
+            // One of the two is free, or both.
+            let mine = allocator.claim(false).expect("a free frame was hidden");
+            thread.join().unwrap();
+            allocator.give_back(mine);
+            assert_eq!(drain(&allocator), [address(0), address(2 * GROUP)]);
+        });
+    }
 }

@@ -24,8 +24,9 @@ use crate::mm::PAGE;
 /// a copy between two.
 pub const SLOTS: usize = 2;
 
-/// Where core 0's slot 0 is: the root entry after the one for `DIRECT`.
-pub const BASE: usize = arch::DIRECT + (1 << 39);
+/// Where core 0's slot 0 is: the last root entry, so that the linear layout
+/// below it can reach all the physical memory the kernel maps (`frames`).
+pub const BASE: usize = arch::DIRECT + (255 << 39);
 
 /// The window's page table: one level-1 table, 2 MiB of addresses.
 #[repr(C, align(4096))]
@@ -55,4 +56,21 @@ pub fn with<R>(slot: usize, physical: usize, f: impl FnOnce(*mut u8) -> R) -> R 
     paging::window_flush(at);
     paging::restore_interrupts(saved);
     result
+}
+
+/// Writes a mark to the sandbox frame `physical` through this core's window and
+/// reads it back: that memory is there, for the boot check.
+pub fn probe(physical: usize) -> bool {
+    const MARK: u64 = 0x6e61_6372_655f_7261;
+    with(0, physical, |page| {
+        let word = page.cast::<u64>();
+        // SAFETY: the window maps the whole frame at `page`, writable, and the
+        // caller owns it.
+        unsafe {
+            word.write_volatile(MARK ^ physical as u64);
+            let read = word.read_volatile();
+            word.write_volatile(0);
+            read == MARK ^ physical as u64
+        }
+    })
 }

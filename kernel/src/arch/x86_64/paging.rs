@@ -295,7 +295,7 @@ unsafe fn relocate(delta: usize) {
 ///
 /// The kernel's linear layout puts physical memory at `DIRECT` plus its address,
 /// and maps only: its own image, each section with its own permissions; the
-/// kernel pool; whatever below 4 GiB is not free RAM (devices, ACPI tables);
+/// kernel pool and the allocators' bitmaps; whatever below 4 GiB is not free RAM (devices, ACPI tables);
 /// the screen; and the window's table. The image is also mapped where it is, until `then`
 /// drops the lower half with `finish_move`.
 pub fn init(then: extern "sysv64" fn() -> !) -> ! {
@@ -324,9 +324,7 @@ pub fn init(then: extern "sysv64" fn() -> !) -> ! {
         crate::window::BASE,
         (&raw const crate::window::TABLE) as usize,
     );
-    let mut chooser = crate::frames::PoolChooser::new();
-    efi::free_ram(|start, end| chooser.see(start, end));
-    crate::frames::set_pool(chooser.choose());
+    let reserved = crate::frames::reserve(|see| efi::free_ram(see));
 
     // Below 4 GiB: everything but free RAM and our image, which is mapped
     // above. That leaves the devices, ACPI tables and the other memory the
@@ -362,11 +360,11 @@ pub fn init(then: extern "sysv64" fn() -> !) -> ! {
         }
         start = start.max(hole_end);
     }
-    // The kernel pool: the only RAM the kernel maps.
-    let (pool_start, pool_end) = crate::frames::pool();
+    // The kernel pool and the allocators' bitmaps: the only free RAM the
+    // kernel maps.
     mapper.map(Region {
-        start: pool_start,
-        end: pool_end,
+        start: reserved.pool_start,
+        end: reserved.end,
         kind: Kind::Data,
     });
     if let Some((start, size)) = screen::extent() {

@@ -49,6 +49,14 @@ Admission is only sound if the kernel's own delays are bounded:
    the matrix.
 4. A tickless timer, programmed for the next budget or period event.
 
+The frame allocator takes no lock (2026-12-14, `core/src/frames.rs`). One pass
+of a search reads at most 64 words at each of its levels, 160 for 32 GiB and
+512 for any size of memory. It is lock-free rather than wait-free: a pass is
+repeated only when other cores' allocations and frees moved frames under it, so
+a core's worst case under that contention is not bounded. Admission analysis
+(stage 3) has to allow for it, or allocation has to stay out of the paths it
+guarantees.
+
 ## Decisions on the details (owner, 2026-12-14)
 
 1. **256 priority levels**, with the best-effort band below all of them.

@@ -23,6 +23,11 @@ pub const ELF_MACHINE: u16 = 183;
 /// TTBR1 maps. The kernel image is linked here plus its load address.
 pub const DIRECT: usize = 0xffff_8000_0000_0000;
 
+/// With 4 KiB pages and four levels, a page table entry names physical
+/// addresses of at most 48 bits (`boot.s` sets `TCR_EL1.IPS` to what the CPU
+/// has, up to that).
+pub const PHYSICAL_LIMIT: usize = 1 << 48;
+
 /// Where the console's PL011 is, as the kernel sees it: 0 until the device
 /// tree has been read, when output is dropped.
 static UART: AtomicUsize = AtomicUsize::new(0);
@@ -154,7 +159,7 @@ pub use devices::{
     clear_ports, device_memory_allowed, device_memory_given, has_ports, interrupt_allowed,
     load_ports, mask_line, ports_allowed, route_line, set_ports, unmask_line,
 };
-pub use paging::free_memory;
+pub use paging::{free_memory, free_ram};
 pub use smp::{MAX_CORES, start_cores};
 pub use timer::{
     arm_timer, disarm_timer, idle, interrupt_core, now_ns, poll_interrupts,

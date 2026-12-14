@@ -149,7 +149,32 @@ def x86(name, cores, smp=None, machine="q35", memory="256M", cpu=None, note="", 
     ]
     if cpu:
         command += ["-cpu", cpu]
-    return dict(name=name, command=command, cores=min(cores, MAX_CORES), supported=True, note=note)
+    return dict(name=name, command=command, cores=min(cores, MAX_CORES), ram=mib(memory),
+                supported=True, note=note)
+
+
+def mib(memory):
+    """QEMU's `-m` argument, "128M" or "16G", in MiB."""
+    return int(memory[:-1]) * {"M": 1, "G": 1024}[memory[-1]]
+
+
+def check_memory(text, ram):
+    """All of the machine's `ram` MiB is used, up to the top: what the kernel
+    says is free is the RAM less the firmware, the kernel and its pool, and the
+    highest frame it can allocate, which it writes, is at the end of RAM."""
+    free = re.search(r"^(\d+) MiB free", text, re.MULTILINE)
+    # The pool is a sixteenth up to 256 MiB; the rest is the kernel, its
+    # bitmaps and what the firmware keeps.
+    least = ram - min(ram // 16, 256) - max(ram // 50, 80)
+    problems = []
+    if not free or int(free.group(1)) < least:
+        problems.append(f"less than {least} of {ram} MiB free")
+    top = re.search(r"highest sandbox frame (0x[0-9a-f]+) written and read back", text)
+    # RAM never starts above 4 GiB here, so it reaches at least its size, but
+    # for what the firmware keeps at the top.
+    if not top or (int(top.group(1), 16) >> 20) + 64 < ram:
+        problems.append(f"the top of the {ram} MiB of RAM was not used")
+    return problems
 
 
 def arm(name, cores, smp=None, gic=2, cpu="cortex-a76", accel=None, machine="virt", memory="128M",
@@ -165,7 +190,8 @@ def arm(name, cores, smp=None, gic=2, cpu="cortex-a76", accel=None, machine="vir
         command += ["-dtb", RASPI_DTB]
     if accel:
         command += ["-accel", accel]
-    return dict(name=name, command=command, cores=min(cores, MAX_CORES), supported=supported, note=note)
+    return dict(name=name, command=command, cores=min(cores, MAX_CORES), ram=mib(memory),
+                supported=supported, note=note)
 
 
 def machines():
@@ -177,12 +203,15 @@ def machines():
         x86("x86-usb-pc-4", 4, machine="pc", note="older i440FX chipset"),
         x86("x86-usb-q35-4-cpumax", 4, cpu="max", note="every CPU feature QEMU has"),
         x86("x86-usb-q35-4-6G", 4, memory="6G", note="RAM above 4 GiB"),
+        x86("x86-usb-q35-4-128M", 4, memory="128M", note="little RAM"),
+        x86("x86-usb-q35-4-16G", 4, memory="16G", note="RAM to 18 GiB: more than the old 8 GiB limit"),
         arm("arm-virt-1", 1),
         arm("arm-virt-4", 4),
         arm("arm-virt-8", 8),
         arm("arm-virt-4-a53", 4, cpu="cortex-a53", note="oldest ARMv8.0 core"),
         arm("arm-virt-4-cpumax", 4, cpu="max", note="every CPU feature QEMU has"),
         arm("arm-virt-4-2G", 4, memory="2G", note="more RAM"),
+        arm("arm-virt-4-16G", 4, memory="16G", note="RAM to 17 GiB: more than the old 8 GiB limit"),
         arm("arm-virt-4-gicv3", 4, gic=3, note="newer interrupt controller"),
         arm("arm-virt-4-gicv3-el2", 4, gic=3, el2=True, note="starts at EL2 on GICv3: EL1 needs ICC_SRE_EL2"),
         arm("arm-virt-8-gicv3-2sockets", 8, gic=3, smp="8,sockets=2,cores=4", note="cores numbered across affinity levels"),
@@ -713,6 +742,8 @@ def run(machine, attempt, timeout):
         problems = check_shell(text, problem)
     else:
         problems = check(text, machine["cores"], "qemu-system-aarch64" in machine["command"])
+    if not (driven and not machine["serial"]) and machine["supported"]:
+        problems += check_memory(text, machine["ram"])
     if seconds >= timeout:
         problems.insert(0, f"timed out after {timeout} s")
     return dict(name=name, machine=machine, problems=problems, seconds=seconds, log=log)

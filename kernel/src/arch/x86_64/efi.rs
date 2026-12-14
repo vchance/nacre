@@ -165,8 +165,6 @@ static MEMORY_MAP: RawCell<[u64; 8192]> = RawCell::new([0; 8192]);
 static MAP_SIZE: AtomicUsize = AtomicUsize::new(0);
 static ENTRY_SIZE: AtomicUsize = AtomicUsize::new(0);
 
-/// Passes each range of unused RAM below 4 GiB to `add`, from the final memory
-/// map: conventional memory and what boot services no longer need.
 /// Two free pages below 1 MiB, for starting the other cores; `free_memory`
 /// leaves them out. 0 if there are none.
 static LOW_PAGE: AtomicUsize = AtomicUsize::new(0);
@@ -216,17 +214,17 @@ pub fn free_ram(mut f: impl FnMut(usize, usize)) {
     }
 }
 
-/// Passes free RAM, up to the frame allocator's limit, to `add`, leaving out
-/// the low pages kept for starting other cores. The kernel maps all of it.
+/// Passes free RAM to `add`, leaving out the kernel pool and bitmaps and the
+/// low pages kept for starting other cores.
 pub fn free_memory(add: fn(usize, usize)) {
     let low = LOW_PAGE.load(Relaxed);
+    let taken = crate::frames::reservation();
     free_ram(|start, end| {
-        let end = end.min(crate::frames::LIMIT);
         if low != 0 && (start..end).contains(&low) {
-            crate::frames::without_pool(start, low, add);
-            crate::frames::without_pool(low + 2 * 4096, end, add);
+            taken.without(start, low, add);
+            taken.without(low + 2 * 4096, end, add);
         } else if start < end {
-            crate::frames::without_pool(start, end, add);
+            taken.without(start, end, add);
         }
     });
 }

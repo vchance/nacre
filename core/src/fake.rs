@@ -16,7 +16,7 @@ use std::string::String;
 use std::vec::Vec;
 
 use crate::arch::Arch;
-use crate::frames::{Class, FrameAllocator};
+use crate::frames::{Class, Extents, FrameAllocator};
 use crate::mm::{Kind, PAGE};
 use crate::scheduler::{FaultReport, Host, Run, ThreadId, WORDS};
 use crate::sync::atomic::AtomicU64;
@@ -162,13 +162,12 @@ pub struct World {
 pub const DEFAULT_POOL: usize = 64;
 
 fn allocator(base: usize, frames: usize, class: Class) -> &'static FrameAllocator {
-    let words: &'static [AtomicU64] = std::boxed::Box::leak(
-        (0..frames.div_ceil(64).max(1))
-            .map(|_| AtomicU64::new(0))
-            .collect(),
-    );
-    let allocator = std::boxed::Box::leak(std::boxed::Box::new(FrameAllocator::new(words, class)));
-    allocator.set_base(base);
+    let mut extents = Extents::new();
+    extents.add(base, base + frames * PAGE);
+    let words: &'static [AtomicU64] =
+        std::boxed::Box::leak((0..extents.words()).map(|_| AtomicU64::new(0)).collect());
+    let allocator = std::boxed::Box::leak(std::boxed::Box::new(FrameAllocator::new(class)));
+    allocator.install(&extents, words);
     allocator.add(base, base + frames * PAGE);
     allocator
 }

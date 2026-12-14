@@ -1,119 +1,96 @@
 //! The machine's memory, from `nacre-core`, in two allocators. Sandbox memory
-//! (what programs use) is one bit per frame, up to `LIMIT`. The kernel pool
-//! (page tables, kernel objects) is a fixed range of RAM reserved at boot,
-//! which the kernel keeps mapped; `docs/no-direct-map.md`.
+//! (what programs use) is every other frame of RAM. The kernel pool (page
+//! tables, kernel objects) is a range of RAM reserved at boot, which the
+//! kernel keeps mapped; `docs/no-direct-map.md`. The bitmaps of both lie in
+//! RAM after the pool, sized at boot for the machine's memory, so nothing
+//! here has a fixed limit on it: what RAM can be used is what page table
+//! entries can name (`arch::PHYSICAL_LIMIT`), and the pool and bitmaps must
+//! lie where the kernel can map them (`MAPPABLE`).
 
+use core::sync::atomic::AtomicBool;
+use core::sync::atomic::AtomicU64;
+use core::sync::atomic::AtomicUsize;
 use core::sync::atomic::Ordering::Relaxed;
-use core::sync::atomic::{AtomicU64, AtomicUsize};
 
-use nacre_core::frames::{Class, FrameAllocator};
-use nacre_core::mm::{BLOCK, PAGE};
+use nacre_core::arch::Arch;
+use nacre_core::frames::{Class, Extents, FrameAllocator, Planner, Reservation};
 
-#[cfg(feature = "memory-test")]
+use crate::arch;
 use crate::machine::Hw;
 
 #[cfg(feature = "memory-test")]
 pub use nacre_core::frames::Frame;
 
-/// Memory at or above this address is not used.
-pub const LIMIT: usize = 8 << 30;
+pub static ALLOCATOR: FrameAllocator = FrameAllocator::new(Class::Sandbox);
+pub static KERNEL: FrameAllocator = FrameAllocator::new(Class::Kernel);
 
-static FREE: [AtomicU64; LIMIT / PAGE / 64] = [const { AtomicU64::new(0) }; LIMIT / PAGE / 64];
-pub static ALLOCATOR: FrameAllocator = FrameAllocator::new(&FREE, Class::Sandbox);
-
-/// The most the kernel pool may be: 256 MiB.
-pub const POOL_MAX: usize = 256 << 20;
-/// The least it may be: 4 MiB, unless the machine has less than 8 MiB free, and
-/// then half of that.
-pub const POOL_MIN: usize = 4 << 20;
-
-static POOL_FREE: [AtomicU64; POOL_MAX / PAGE / 64] =
-    [const { AtomicU64::new(0) }; POOL_MAX / PAGE / 64];
-pub static KERNEL: FrameAllocator = FrameAllocator::new(&POOL_FREE, Class::Kernel);
+/// The kernel's linear layout reaches physical addresses below this: from
+/// `DIRECT` to the window, which takes the last 512 GiB of the address space.
+pub const MAPPABLE: usize = crate::window::BASE - arch::DIRECT;
 
 static POOL_START: AtomicUsize = AtomicUsize::new(0);
 static POOL_END: AtomicUsize = AtomicUsize::new(0);
+static BITMAPS_END: AtomicUsize = AtomicUsize::new(0);
 
-/// Picks where the kernel pool goes, from the ranges of RAM nobody uses: a
-/// sixteenth of them (the page tables of all the RAM take a 512th, and the
-/// kernel's objects are charged to budgets), between `POOL_MIN` and
-/// `POOL_MAX`, taken from the start of the largest range, aligned to 2 MiB so
-/// it is mapped in blocks.
-pub struct PoolChooser {
-    total: usize,
-    best: (usize, usize),
+/// Chooses where the kernel pool and the bitmaps go, from the ranges of RAM
+/// nobody uses, which `unused` passes to what it is given, and records it.
+/// Before `init`, and before the tables that map them are built.
+pub fn reserve(unused: impl FnOnce(&mut dyn FnMut(usize, usize))) -> Reservation {
+    let mut planner = Planner::new();
+    unused(&mut |start, end| planner.see(start, end.min(arch::PHYSICAL_LIMIT), MAPPABLE));
+    let reservation = planner.choose();
+    POOL_START.store(reservation.pool_start, Relaxed);
+    POOL_END.store(reservation.pool_end, Relaxed);
+    BITMAPS_END.store(reservation.end, Relaxed);
+    reservation
 }
 
-impl PoolChooser {
-    pub const fn new() -> Self {
-        PoolChooser {
-            total: 0,
-            best: (0, 0),
-        }
-    }
-
-    /// One range of unused RAM, up to `LIMIT`.
-    pub fn see(&mut self, start: usize, end: usize) {
-        let end = end.min(LIMIT);
-        if start >= end {
-            return;
-        }
-        self.total += end - start;
-        let (from, to) = (start.next_multiple_of(BLOCK), end & !(BLOCK - 1));
-        if from < to && to - from > self.best.1 - self.best.0 {
-            self.best = (from, to);
-        }
-    }
-
-    /// The pool: `start..end`, physical. Panics if no range can hold one.
-    pub fn choose(self) -> (usize, usize) {
-        let want = (self.total / 16)
-            .next_multiple_of(BLOCK)
-            .clamp(POOL_MIN, POOL_MAX)
-            .min((self.total / 2) & !(BLOCK - 1))
-            .max(BLOCK);
-        let (from, to) = self.best;
-        assert!(to > from, "no 2 MiB of free memory for the kernel pool");
-        (from, to.min(from + want))
+/// What `reserve` chose; all zeroes before it.
+pub fn reservation() -> Reservation {
+    Reservation {
+        pool_start: POOL_START.load(Relaxed),
+        pool_end: POOL_END.load(Relaxed),
+        end: BITMAPS_END.load(Relaxed),
     }
 }
 
-/// Records the pool, which `add_pool` will hand to the allocator.
-pub fn set_pool((start, end): (usize, usize)) {
-    POOL_START.store(start, Relaxed);
-    POOL_END.store(end, Relaxed);
-}
-
-/// The kernel pool, `start..end` by physical address; empty before `set_pool`.
+/// The kernel pool, `start..end` by physical address; empty before `reserve`.
 pub fn pool() -> (usize, usize) {
-    (POOL_START.load(Relaxed), POOL_END.load(Relaxed))
+    let reservation = reservation();
+    (reservation.pool_start, reservation.pool_end)
 }
 
-/// Gives the allocator the pool, once.
-pub fn add_pool() {
-    let (start, end) = pool();
-    KERNEL.set_base(start);
-    KERNEL.add(start, end);
+/// Gives both allocators their bitmaps and the free memory, once, with the
+/// kernel's own tables in use.
+pub fn init() {
+    static DONE: AtomicBool = AtomicBool::new(false);
+    assert!(!DONE.swap(true, Relaxed), "the allocators were set up twice");
+    let reservation = reservation();
+    let mut ram = Extents::new();
+    arch::free_ram(|start, end| ram.add(start, end.min(arch::PHYSICAL_LIMIT)));
+    let mut pool = Extents::new();
+    pool.add(reservation.pool_start, reservation.pool_end);
+    let words = ram.words() + pool.words();
+    assert!(
+        reservation.pool_end + words * 8 <= reservation.end,
+        "the bitmaps do not fit what was reserved for them"
+    );
+    // SAFETY: `reserve` took `pool_end..end` from RAM nobody uses, and the
+    // kernel's tables map it writable there; neither allocator is given it, and
+    // this runs once, so the slice is the only way to it. It is page aligned,
+    // and any bits are a valid `AtomicU64`.
+    let storage: &'static [AtomicU64] = unsafe {
+        core::slice::from_raw_parts(Hw::linear(reservation.pool_end) as *const AtomicU64, words)
+    };
+    let (ram_words, pool_words) = storage.split_at(ram.words());
+    ALLOCATOR.install(&ram, ram_words);
+    KERNEL.install(&pool, pool_words);
+    KERNEL.add(reservation.pool_start, reservation.pool_end);
+    arch::free_memory(add);
 }
 
-/// Takes the pool out of `start..end`, the unused RAM, and passes what is
-/// left, in up to two pieces, to `add`.
-pub fn without_pool(start: usize, end: usize, mut add: impl FnMut(usize, usize)) {
-    let (pool_start, pool_end) = pool();
-    if end <= pool_start || pool_end <= start {
-        add(start, end);
-        return;
-    }
-    if start < pool_start {
-        add(start, pool_start);
-    }
-    if pool_end < end {
-        add(pool_end, end);
-    }
-}
-
-pub fn add(start: usize, end: usize) {
-    ALLOCATOR.add(start, end);
+fn add(start: usize, end: usize) {
+    ALLOCATOR.add(start, end.min(arch::PHYSICAL_LIMIT));
 }
 
 pub fn free_count() -> usize {

@@ -151,7 +151,8 @@ final report lists each core's wake-ups and timer interrupts.
 
 On both architectures the kernel runs in the upper half, at `DIRECT`
 (0xffff_8000_0000_0000) plus each physical address: its own image, the kernel
-pool (a sixteenth of RAM, 4 to 256 MiB, for page tables and kernel objects), and
+pool (a sixteenth of RAM, 4 to 256 MiB, or a 128th of it beyond 32 GiB, for page
+tables and kernel objects), the frame allocator's bitmaps, and
 the devices it uses. It maps no other RAM: a program's pages are reached one at
 a time through a per-core window (`docs/no-direct-map.md`). A program's tables hold only its own memory in the lower
 half; on x86-64 they also share the kernel's upper-half entries. The kernel
@@ -160,6 +161,14 @@ Cached translations are tagged per program (ASIDs; PCIDs where the CPU has
 them), so switching programs does not flush them. PAN (Arm) and SMEP and SMAP
 (x86-64) stop the kernel from running or touching program memory directly,
 where the CPU has them; the boot line `page tables on:` says which are on.
+
+All of the machine's RAM is used, as the UEFI memory map (x86-64) or the device
+tree (AArch64) lists it. The allocator's bitmap is taken from RAM at boot, a bit
+a frame (1 MiB for 32 GiB), over up to 32 ranges, so holes in the address space
+cost nothing. No lock guards it; levels of free-frame counts above it keep the
+search for a frame short whatever the size. The only limit on RAM is what a page table entry can name (48 bits on
+AArch64, 52 on x86-64), and the kernel pool and bitmaps must lie below 127.5 TiB,
+where the kernel can map them.
 
 Programs may use floating point and SIMD; the kernel, itself built soft-float,
 saves their registers whenever they stop running (XSAVE, or FXSAVE, on x86-64).
@@ -306,8 +315,9 @@ The kernel itself still only runs under QEMU (`cargo arm`, `cargo x86`).
 
 `scripts/test-matrix.py` boots the kernel on a range of simulated machines and
 checks the output: x86 from a GPT USB stick image through UEFI (1 to 12 cores,
-two sockets, the older `pc` chipset, `-cpu max`, 6 GiB RAM), and Arm `virt`
-(1 to 12 cores, GICv2 and GICv3, Cortex-A53, `-cpu max`, 2 GiB, and on the
+two sockets, the older `pc` chipset, `-cpu max`, 128 MiB, 6 GiB and 16 GiB of
+RAM), and Arm `virt`
+(1 to 12 cores, GICv2 and GICv3, Cortex-A53, `-cpu max`, 2 and 16 GiB, and on the
 Mac's own cores through Apple's hypervisor). `--repeat N` boots each N times.
 The Raspberry Pi 4B (QEMU `raspi4b`, from a device tree in `scripts/`) is run too. Logs go to `target/matrix/`. Needs macOS
 (`hdiutil` builds the stick image).

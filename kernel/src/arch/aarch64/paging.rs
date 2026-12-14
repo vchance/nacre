@@ -176,7 +176,7 @@ fn physical(virt: usize) -> usize {
 /// passed none.
 static DEVICE_TREE: AtomicUsize = AtomicUsize::new(0);
 
-const TABLE_COUNT: usize = 24;
+const TABLE_COUNT: usize = 32;
 static TABLES: RawCell<[Table; TABLE_COUNT]> = RawCell::new([Table::EMPTY; TABLE_COUNT]);
 
 unsafe extern "C" {
@@ -222,16 +222,22 @@ fn image() -> (usize, usize) {
     )
 }
 
+/// The most ranges `Ranges` holds: far more than any tree lists, however many
+/// holes its reservations cut.
+const MAX_RANGES: usize = 128;
+
 /// A set of ranges of physical memory, so memory can be taken away from them.
+/// One too many is a panic, never a range quietly dropped: what `unused` loses
+/// here, `init` would map.
 struct Ranges {
-    list: [(usize, usize); 32],
+    list: [(usize, usize); MAX_RANGES],
     len: usize,
 }
 
 impl Ranges {
     fn new() -> Self {
         Ranges {
-            list: [(0, 0); 32],
+            list: [(0, 0); MAX_RANGES],
             len: 0,
         }
     }
@@ -239,10 +245,15 @@ impl Ranges {
     /// Adds `start..end`, rounded inwards to whole pages.
     fn add(&mut self, start: usize, end: usize) {
         let (start, end) = (start.next_multiple_of(PAGE), end & !(PAGE - 1));
-        if start < end && self.len < self.list.len() {
-            self.list[self.len] = (start, end);
-            self.len += 1;
+        if start < end {
+            self.push((start, end));
         }
+    }
+
+    fn push(&mut self, range: (usize, usize)) {
+        assert!(self.len < MAX_RANGES, "too many ranges of memory");
+        self.list[self.len] = range;
+        self.len += 1;
     }
 
     /// Takes `start..end`, rounded outwards to whole pages, out of every range.
@@ -256,11 +267,7 @@ impl Ranges {
             if start > from && end < to {
                 // The hole splits it in two.
                 self.list[i] = (from, start);
-                let rest = (end, to);
-                if self.len < self.list.len() {
-                    self.list[self.len] = rest;
-                    self.len += 1;
-                }
+                self.push((end, to));
             } else if start > from {
                 self.list[i] = (from, start);
             } else if end < to {
@@ -276,11 +283,12 @@ impl Ranges {
     }
 }
 
-/// The RAM the device tree lists, as far as the frame allocator reaches.
+/// The RAM the device tree lists, as far as page tables reach.
 fn ram() -> Ranges {
     let mut ranges = Ranges::new();
     fdt::memory(device_tree(), |start, size| {
-        ranges.add(start, (start + size).min(frames::LIMIT));
+        let end = start.saturating_add(size);
+        ranges.add(start, end.min(super::PHYSICAL_LIMIT));
     });
     assert!(ranges.len > 0, "no memory in the device tree");
     ranges
@@ -300,19 +308,26 @@ fn unused() -> Ranges {
     ranges
 }
 
-/// Passes each range of unused RAM, by physical address, to `add`, less the
-/// kernel pool, which `init` chose.
-pub fn free_memory(add: fn(usize, usize)) {
+/// Passes each range of unused RAM, by physical address, to `f`.
+pub fn free_ram(mut f: impl FnMut(usize, usize)) {
     for (start, end) in unused().iter() {
-        frames::without_pool(start, end, add);
+        f(start, end);
     }
+}
+
+/// Passes each range of unused RAM, by physical address, to `add`, less the
+/// kernel pool and the allocators' bitmaps, which `init` chose.
+pub fn free_memory(add: fn(usize, usize)) {
+    let taken = frames::reservation();
+    free_ram(|start, end| taken.without(start, end, add));
 }
 
 /// Builds the kernel's tables and installs them. Call once, on core 0, with
 /// the boot tables from `boot.s` in use.
 ///
 /// The kernel's linear layout puts physical memory at `DIRECT` plus its
-/// address, and maps only its own image (linked there), the kernel pool, the RAM
+/// address, and maps only its own image (linked there), the kernel pool, the
+/// allocators' bitmaps, the RAM
 /// the device tree reserves or holds, the devices it uses, and the window's
 /// table. Nothing is mapped in the lower half, which belongs to programs.
 pub fn init() -> &'static str {
@@ -331,24 +346,24 @@ pub fn init() -> &'static str {
     );
     gic::detect(fdt::gic(device_tree()).expect("no interrupt controller in the device tree"));
     let uart = fdt::uart(device_tree());
-    // The kernel pool, from the RAM nobody uses.
+    // The kernel pool and the allocators' bitmaps, from the RAM nobody uses.
     let unused = unused();
-    let mut chooser = frames::PoolChooser::new();
-    for (start, end) in unused.iter() {
-        chooser.see(start, end);
-    }
-    let pool = chooser.choose();
-    frames::set_pool(pool);
+    let reserved = frames::reserve(|see| {
+        for (start, end) in unused.iter() {
+            see(start, end);
+        }
+    });
     // The RAM the kernel itself uses, but for its image, which is mapped
     // section by section below: the device tree, what the tree reserves, the
     // spin tables. Every other frame of RAM is the allocator's, and unmapped,
-    // but for the kernel pool.
+    // but for the kernel pool and the bitmaps.
     let mut memory = ram();
     memory.remove(text, image_end);
     for (start, end) in unused.iter() {
         memory.remove(start, end);
     }
-    for (start, end) in memory.iter().chain([pool]) {
+    let kernels = (reserved.pool_start, reserved.end);
+    for (start, end) in memory.iter().chain([kernels]) {
         mapper.map(Region {
             start,
             end,

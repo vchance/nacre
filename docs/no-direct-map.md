@@ -97,8 +97,9 @@ needed no change. Kernel: page tables, `FrameBox` (object chunks, directories),
 the list frame of a memory object. Sandbox: pages a program maps, the pages of
 memory objects. The allocator also keeps a low-water mark of free frames.
 
-**Pool size.** `PoolChooser` takes a sixteenth of the unused RAM, rounded up to
-2 MiB, at least 4 MiB and at most 256 MiB (the bitmap is 8 KiB), from the start
+**Pool size.** `Planner` takes a sixteenth of the unused RAM, rounded up to
+2 MiB, at least 4 MiB and at most 256 MiB, or a 128th of the RAM if that is more
+(past 32 GiB, since page tables and page lists grow with memory), from the start
 of the largest 2 MiB-aligned free range, so it is mapped in blocks. Page tables
 need a 512th of what they map and objects are charged to budgets, so a sixteenth
 is generous; measured peak in the matrix: 144 of 2048 frames (128 MiB Arm,
@@ -108,13 +109,32 @@ objects, page tables and memory objects fail with the usual `NO_MEMORY` while
 sandbox frames remain (tested both ways). The boot line says how big it is and
 where.
 
+**The bitmaps** (added 2026-12-14). There is no fixed limit on RAM. Both
+allocators' bitmaps follow the pool, in the same reservation, sized at boot: a
+bit a frame of RAM (1 MiB for 32 GiB), over up to 32 extents so that holes in
+the physical address space cost nothing (more ranges than that, or ones closer
+than 64 MiB, are joined). No lock guards it. Above the bitmap are levels of
+counts, each of the free frames under 64 entries of the level below, up to one
+total. `free` sets a bit and then raises the counts bottom up; `allocate` takes
+one off the total, which reserves a frame, then moves the reservation down level
+by level to a bit. A count never promises more than is under it, so no frame is
+handed out twice or lost and there is no false "out of memory". One pass reads
+at most 64 entries a level, whatever the size of memory (160 words for 32 GiB,
+512 at the very most), and is repeated only if other cores moved what was under
+it meanwhile: lock-free, not wait-free. The kernel
+maps the pool and bitmaps and nothing else of free RAM; a frame of RAM above
+what it can map is still a sandbox frame, reached through the window. The limit
+on RAM is what a page table entry names (48 bits on AArch64, 52 on x86-64); the
+pool and bitmaps must lie below 127.5 TiB, where the linear layout ends.
+
 **`kernel_virt`.** `Arch::kernel_virt(physical)` replaces `virt` for kernel
 frames; in the kernel and the fake machine it panics (debug assertion in the
 kernel) for a frame outside the pool. `Arch::linear` is the unchecked address
 the layout would give, used only to build tables (`Mapper::map`).
 
 **The window** (`kernel/src/window.rs`, `Arch::with_window`). One page table,
-shared by every address space, at root entry 257 (`DIRECT + 512 GiB`), linked
+shared by every address space, at root entry 511, the last (`DIRECT + 255 *
+512 GiB`; it was 257 until the kernel used all of RAM), linked
 into the kernel's tables by `Mapper::link`. Core `c`, slot `s` is page
 `c * 2 + s`; two slots per core. `with_window(slot, frame, f)` masks interrupts,
 writes the entry, runs `f` on the page, clears the entry, invalidates that page
@@ -138,10 +158,10 @@ Zeroing a sandbox frame, `map`'s fill (and `sync_code` of code pages, now done
 inside `AddressSpace::map`) and `AddressSpace::read` (`WRITE`) go through slot 0,
 a page at a time. `AddressSpace::map` returns `Option<()>`, no pointer.
 
-**What boot maps.** Arm: the kernel image section by section, the kernel pool,
+**What boot maps.** Arm: the kernel image section by section, the kernel pool and bitmaps,
 the RAM the device tree holds or reserves and the spin-table pages (all of RAM
 that is not unused), the interrupt controller and console, the window's table.
-x86-64: the image (also identity mapped until the move), the kernel pool,
+x86-64: the image (also identity mapped until the move), the kernel pool and bitmaps,
 everything below 4 GiB that is not free RAM (devices, ACPI and other firmware
 memory), the screen, the window's table. The 256 page tables of x86's boot pool
 replace 32 because the free-RAM holes split the 4 GiB map. The assembly boot

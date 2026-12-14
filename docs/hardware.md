@@ -98,8 +98,10 @@ does not work.
 controller and its interrupt, timer calibration on machines that switch off the
 old interval timer, and the screen's speed.
 
-**Known limits there.** Eight cores are used; more stay off. RAM above 8 GiB is
-not used. ACPI tables above 4 GiB are not read, and then the shell does not
+**Known limits there.** Eight cores are used; more stay off. All the RAM is used:
+the frame allocator's bitmap is sized at boot for what the memory map lists
+(about 1 MiB for 32 GiB, after a 256 MiB kernel pool). That has been tried with
+32 GiB under QEMU, not on a laptop. ACPI tables above 4 GiB are not read, and then the shell does not
 start: there is no interrupt controller to route a device's line with.
 No battery, fan, lid or power-button handling: it runs as the firmware left it,
 so watch heat and charge. The screen is only the mode the firmware set.

@@ -8,9 +8,11 @@
 //! budget and nothing anyone else depends on. A chunk is freed, and its page
 //! refunded, when its last object goes.
 //!
-//! Chunks are found by number through a two-level directory with room for a
-//! chunk per frame the frame allocator can hand out, so memory runs out before
-//! the directory does. An object's id is its chunk number and its place there.
+//! Chunks are found by number through a two-level directory with room for two
+//! million, a chunk per frame of 8 GiB. A chunk is a frame of the kernel pool,
+//! which is that large only on a machine of 1 TiB, so up to there the pool
+//! runs out before the directory does; past it, creating fails with
+//! `NO_MEMORY`. An object's id is its chunk number and its place there.
 #![forbid(unsafe_code)]
 
 use crate::arch::Arch;
@@ -23,7 +25,7 @@ use crate::scheduler::ThreadId;
 pub const PER_CHUNK: usize = 48;
 /// Chunks one directory frame lists.
 const PER_DIRECTORY: usize = PAGE / 8;
-/// Directory frames; with `PER_DIRECTORY`, a chunk for every frame of 8 GiB.
+/// Directory frames; with `PER_DIRECTORY`, 2^21 chunks.
 const DIRECTORIES: usize = if cfg!(miri) { 16 } else { 4096 };
 
 /// Where an IPC object's state lives: its number in the kernel's table of

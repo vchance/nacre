@@ -70,8 +70,7 @@ pub fn kmain() -> ! {
     let _ = writeln!(arch::Console, "page tables on: {protections}");
     let _ = writeln!(arch::Console, "meltdown: {}", arch::meltdown());
     // Once only, and only after our own page tables are in use.
-    frames::add_pool();
-    arch::free_memory(frames::add);
+    frames::init();
     let free = frames::free_count() * PAGE >> 20;
     let _ = writeln!(arch::Console, "{free} MiB free");
     arch::start_timer();
@@ -249,6 +248,19 @@ fn direct_map_check() {
     );
     frames::ALLOCATOR.free(sandbox);
     frames::KERNEL.free(kernel);
+    // The other end of memory, wherever that is, can be used too.
+    let top = frames::ALLOCATOR.allocate_highest::<crate::machine::Hw>();
+    let top = top.expect("no sandbox memory");
+    assert!(
+        crate::window::probe(top.address()),
+        "the highest frame does not hold what is written to it"
+    );
+    let _ = writeln!(
+        arch::Console,
+        "highest sandbox frame {:#x} written and read back",
+        top.address()
+    );
+    frames::ALLOCATOR.free(top);
 }
 
 /// Takes every frame, which writes to all free memory, then gives one back and
