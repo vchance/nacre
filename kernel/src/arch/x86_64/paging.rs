@@ -63,6 +63,10 @@ pub fn window_entry(physical: usize) -> u64 {
     leaf_entry(physical, Kind::Data, false) | GLOBAL
 }
 
+/// After writing page-table entries of a program's space: nothing, as x86-64
+/// walkers see writes in the order they were made.
+pub fn publish_tables() {}
+
 /// After writing a window entry: nothing, as a core's walks see its own writes.
 pub fn window_published() {}
 

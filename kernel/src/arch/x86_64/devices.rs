@@ -40,12 +40,6 @@ pub fn interrupt_allowed(line: u32) -> bool {
     ioapic::exists(line) && IRQS.iter().any(|&irq| ioapic::isa_line(irq) == line)
 }
 
-/// COM1's interrupt line, for the serial test program.
-pub fn test_serial() -> usize {
-    let line = ioapic::isa_line(IRQS[0]);
-    if ioapic::exists(line) { line as usize } else { 0 }
-}
-
 pub fn has_ports() -> bool {
     true
 }

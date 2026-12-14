@@ -49,7 +49,7 @@ pub fn test_faults() {
 
 pub use devices::{
     clear_ports, device_memory_allowed, has_ports, interrupt_allowed, load_ports, mask_line,
-    ports_allowed, route_line, set_ports, test_serial, unmask_line,
+    ports_allowed, route_line, set_ports, unmask_line,
 };
 pub use efi::free_memory;
 pub use smp::{MAX_CORES, start_cores};

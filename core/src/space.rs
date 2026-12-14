@@ -102,6 +102,8 @@ impl<A: Arch> AddressSpace<A> {
             let entry = unsafe { table::<A>(current)[index(address, depth)] };
             current = if entry == 0 {
                 let next = self.allocate_table().ok_or(MapError::NoMemory)?;
+                // A walker that finds the link must find the table zeroed.
+                A::publish_tables();
                 // SAFETY: as above.
                 unsafe { table::<A>(current)[index(address, depth)] = A::user_table_entry(next) };
                 next
@@ -137,6 +139,7 @@ impl<A: Arch> AddressSpace<A> {
         });
         // SAFETY: a table of this space.
         unsafe { table::<A>(leaf)[slot] = A::user_leaf_entry(page, kind) };
+        A::publish_tables();
         Some(())
     }
 
@@ -146,6 +149,7 @@ impl<A: Arch> AddressSpace<A> {
         let (leaf, slot) = self.leaf(address)?;
         // SAFETY: a table of this space.
         unsafe { table::<A>(leaf)[slot] = A::user_leaf_entry(frame, kind) };
+        A::publish_tables();
         Ok(())
     }
 
@@ -163,6 +167,8 @@ impl<A: Arch> AddressSpace<A> {
         }
         // SAFETY: as above.
         unsafe { table::<A>(current)[index(address, 3)] = 0 };
+        // Before any core is told to forget the translation.
+        A::publish_tables();
     }
 
     /// The frame behind the program page at `address`, if the program can read it.

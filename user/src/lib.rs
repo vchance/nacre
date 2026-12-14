@@ -10,6 +10,7 @@ use core::fmt;
 
 pub mod heap;
 pub mod link;
+pub mod spawn;
 #[cfg(target_arch = "x86_64")]
 pub mod simd;
 
@@ -167,6 +168,67 @@ pub fn thread_exit() -> ! {
 /// has ended already.
 pub fn thread_stop(thread: u64) -> Result<(), Error> {
     syscall(call::THREAD_STOP, [thread, 0, 0, 0]).map(drop)
+}
+
+/// A new, empty domain named `name` in the kernel's log, paid for by the
+/// budget in `budget`: returns the slot of the capability to it.
+pub fn domain_create(budget: u64, name: &str) -> Result<u64, Error> {
+    let [low, high] = abi::pack_name(name);
+    syscall(call::DOMAIN_CREATE, [budget, low, high, 0]).map(|[slot, _]| slot)
+}
+
+/// Derives the capability in `here` into slot `there` of `domain`'s table, with
+/// the rights of it that are in `keep`, and `badge` if that is not zero.
+pub fn domain_give(
+    domain: u64,
+    here: u64,
+    there: u64,
+    keep: u64,
+    badge: u64,
+) -> Result<(), Error> {
+    check(syscall8(call::DOMAIN_GIVE, [domain, here, there, keep, badge, 0, 0, 0])[0])
+}
+
+/// Maps the memory in slot `memory` into `domain` at `address`, as `access`
+/// (one of `abi::access`) says.
+pub fn map_into(domain: u64, memory: u64, address: u64, access: u64) -> Result<(), Error> {
+    syscall(call::MAP_INTO, [domain, memory, address, access]).map(drop)
+}
+
+/// Ends the domain `domain` names, as `exit` by one of its threads would.
+pub fn domain_end(domain: u64) -> Result<(), Error> {
+    syscall(call::DOMAIN_END, [domain, 0, 0, 0]).map(drop)
+}
+
+/// What `domain_info` says: `abi::domain::state` and `how`, and the threads
+/// started and not yet ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DomainInfo {
+    pub state: u64,
+    pub threads: u64,
+    pub how: u64,
+}
+
+pub fn domain_info(domain: u64) -> Result<DomainInfo, Error> {
+    let [status, state, threads, how, ..] =
+        syscall8(call::DOMAIN_INFO, [domain, 0, 0, 0, 0, 0, 0, 0]);
+    check(status).map(|()| DomainInfo {
+        state,
+        threads,
+        how,
+    })
+}
+
+/// A new, stopped thread of `domain`, paid for by the budget in `budget`, as
+/// `thread_create` makes one of this program's.
+pub fn thread_create_in(budget: u64, domain: u64) -> Result<u64, Error> {
+    syscall(call::THREAD_CREATE, [budget, domain, 0, 0]).map(|[slot, _]| slot)
+}
+
+/// `THREAD_START` of a thread in any domain: `entry` and `stack` are addresses
+/// of that domain's memory.
+pub fn thread_start_at(thread: u64, entry: u64, stack: u64, argument: u64) -> Result<(), Error> {
+    syscall(call::THREAD_START, [thread, entry, stack, argument]).map(drop)
 }
 
 /// No capability, in a message's slots.

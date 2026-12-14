@@ -1,11 +1,12 @@
 //! Takes the first serial port as a driver would (`docs/devices.md`): asks for
 //! its registers (AArch64) or I/O ports (x86-64) and its interrupt with the
-//! device control in slot 0, and lets the port's transmit interrupt, which
+//! device control in slot 0 (lent by root), and lets the port's transmit interrupt, which
 //! needs nothing from outside the machine, wake it twice. Then gives the port
 //! up and touches it once more, which must end this program.
 //!
-//! The argument says where the port is: on AArch64 the page of its registers
-//! with the interrupt line in the low bits, on x86-64 the line.
+//! Where the port is, root does not say yet (it has no device tree or ACPI
+//! tables to read): this program tries the places it has on the machines the
+//! tests use.
 //!
 //! The kernel prints to the same port, which is allowed: this program only
 //! adds a NUL byte, to have something transmitted, and interrupt enables.
@@ -41,11 +42,23 @@ mod port {
         unsafe { ((AT + register) as *mut u32).write_volatile(value) };
     }
 
-    pub fn take(control: u64, argument: usize) -> Result<(u64, u64), Error> {
-        let memory = super::device_memory(control, argument & !0xfff, 1)?;
-        map(memory, AT)?;
-        write(IMSC, 0);
-        Ok((memory, (argument & 0xfff) as u64))
+    /// The first PL011 and its interrupt: on QEMU `virt`, and on a
+    /// Raspberry Pi 4, where the first of those addresses is RAM.
+    const PORTS: [(usize, u64); 2] = [(0x0900_0000, 33), (0xfe20_1000, 153)];
+
+    pub fn take(control: u64) -> Result<(u64, u64), Error> {
+        let mut refused = Error::Invalid;
+        for (base, line) in PORTS {
+            match super::device_memory(control, base, 1) {
+                Ok(memory) => {
+                    map(memory, AT)?;
+                    write(IMSC, 0);
+                    return Ok((memory, line));
+                }
+                Err(error) => refused = error,
+            }
+        }
+        Err(refused)
     }
 
     /// Ports are x86's alone.
@@ -103,13 +116,14 @@ mod port {
         value
     }
 
-    pub fn take(control: u64, argument: usize) -> Result<(u64, u64), Error> {
+    pub fn take(control: u64) -> Result<(u64, u64), Error> {
         let ports = super::ports_create(control, BASE, 8)?;
         write(INTERRUPT_ENABLE, 0);
         // Data terminal ready, request to send, and OUT2, which a PC wires
         // to let the port's interrupt out.
         write(MODEM_CONTROL, 0x0b);
-        Ok((ports, argument as u64))
+        // COM1's ISA interrupt request, which no machine here moves.
+        Ok((ports, 4))
     }
 
     /// The interrupt controller's ports are the kernel's.
@@ -141,17 +155,13 @@ mod port {
 
 user::program!(main);
 
-fn main(argument: usize) {
-    if argument == 0 {
-        println!("serial: no serial port to take");
-        return;
-    }
-    if let Err(error) = run(argument) {
+fn main(_: usize) {
+    if let Err(error) = run() {
         println!("serial: WRONG, {error:?}");
     }
 }
 
-fn run(argument: usize) -> Result<(), Error> {
+fn run() -> Result<(), Error> {
     // What the kernel keeps to itself.
     let refused = port::REFUSED_MEMORY
         .iter()
@@ -161,7 +171,7 @@ fn run(argument: usize) -> Result<(), Error> {
     if !refused {
         println!("serial: WRONG, something of the kernel's was not refused");
     }
-    let (device, line) = port::take(CONTROL, argument)?;
+    let (device, line) = port::take(CONTROL)?;
     let interrupt = interrupt_create(CONTROL, line)?;
     if interrupt_create(CONTROL, line) != Err(Error::Full) {
         println!("serial: WRONG, the line was given twice");

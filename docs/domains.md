@@ -3,11 +3,11 @@
 Status: accepted by the owner, 2026-12-13. Implements the rest of the owner's decision 2
 (ARCHITECTURE.md section 6): thread, domain and address-space objects with
 generation-checked handles, and user-space spawn, before IPC steps 9 and 10.
-Threads are built (docs/threads.md). Steps 1 and 2 of section 8 are built (as
-built, section 9), and the fuzzing and loom work of step 5. Budget teardown, fault endpoints and the
+Threads are built (docs/threads.md). All the steps of section 8 are built (as
+built, sections 9 and 10). Budget teardown, fault endpoints and the
 linked derivation tree come after this and build on it.
 
-## 1. Today
+## 1. Before this (2026-12-13)
 
 - Only the kernel makes domains: `kmain` spawns nine embedded programs at boot
   with `Scheduler::spawn(name, image, argument, capabilities, budget)`, which
@@ -100,9 +100,9 @@ counts per domain; root-task spawn time.
 1. Done. Domain and address-space objects; boot spawns through them,
    unchanged in behaviour.
 2. Done. The calls in section 3; the host tests.
-3. User-space spawn in the `user` library; a matrix program that spawns a
+3. Done. User-space spawn in the `user` library; a matrix program that spawns a
    child, talks to it and ends it.
-4. Boot through a root task.
+4. Done. Boot through a root task.
 5. Done. Fuzzers learn the new calls; loom for ending a domain racing
    `MAP_INTO` and `THREAD_START` into it.
 
@@ -125,7 +125,8 @@ system calls; `cargo test -p loader`) is the loading half of section 4:
   release; give the capabilities; create and start the thread. On failure it
   releases what it allocated and abandons the child (`DOMAIN_END`).
 
-The `user` library's `spawn` (step 3) implements `Builder`. It has to:
+The `user` library's `spawn` (`user/src/spawn.rs`) implements `Builder`. It
+has to:
 
 - remove its own temporary mapping after copying. With no unmap call, that is
   `DERIVE`, `MAP` through the derived capability, copy, `DELETE` it;
@@ -199,3 +200,77 @@ The exact arguments, results and statuses of each call are documented in
 - **A domain with no threads** ends only by `DOMAIN_END` or with the run.
   Deleting the last capability to it does not end it, so its slot stays taken
   until budget teardown is built.
+
+## 10. As built: user-space spawn and the root task (steps 3 and 4)
+
+### `spawn`
+
+`user::spawn::spawn(program, budget)` takes the program's name, image,
+argument and capabilities (as `Give`s: a slot of the caller's, a slot of the
+child's, rights and badge) and a budget slot, and returns the slots of the
+domain and thread capabilities. The caller may delete both: the program runs
+on. A child that is to allocate is given a budget like any other capability,
+at `abi::BUDGET_SLOT`.
+
+- The budget argument pays for the domain, its page tables, its memory objects
+  and its thread. Images are not shared: every child gets a copy of its own.
+- The stack is four pages ending 1 GiB into program memory, as the kernel's.
+- A memory object is filled through a window at `0x4000_7000_0000` (above the
+  heap), mapped through a derived capability which is then deleted. So two
+  threads of one program must not spawn at once.
+- A failure ends the child and releases what was made; the error says which
+  step failed.
+
+### Names
+
+`DOMAIN_CREATE`'s second and third arguments, ignored until now, are the
+domain's name in the kernel's log lines: up to 16 bytes of letters, digits,
+`_` and `-` (`abi::pack_name`). Anything else, zeroes included, is `child`, so
+the ABI version is unchanged: an older program passes nothing that changes its
+behaviour beyond that name. The name is no authority.
+
+### Root task
+
+The kernel starts one program, `root` (`user/src/bin/root.rs`), with
+`Scheduler::spawn` and the kernel's ELF loader. The contract is `abi::boot`:
+
+| Slot | Holds | Rights |
+|---|---|---|
+| 0 | a memory object of one page: the boot information | `READ` |
+| 1 | the device control (`docs/devices.md`) | `CONTROL` |
+| 2 to n + 1 | one memory object per embedded image | `READ` |
+| 31 | a budget of all the memory free when it was made | `SPEND` |
+
+The information is little-endian words: `MAGIC`; the address of a kernel
+function, for the intruder test; the number of images; then for each, its name
+(two words), its length in bytes and its slot. At most 16 images, each at most
+512 pages (2 MiB). Root has no console capability: `WRITE` needs none.
+Endpoints, notifications, reply objects and memory it makes from its budget.
+
+Root maps the information and the images, then:
+
+1. spawns `lodger`, lends it an endpoint (`DOMAIN_GIVE` of a derived
+   capability), answers one call through it, takes it back with `REVOKE`, hears
+   through a second endpoint that the lodger can no longer use it, and ends it
+   with `DOMAIN_END`. This runs first, while domain slots are certainly free;
+2. runs `serial`, the serial test driver, to its end, lending it the device
+   control (`docs/devices.md`): it is gone before the others start, so it takes
+   no domain slot from them;
+3. makes the objects, and starts the other 13 programs with the slots, rights
+   and badges `kmain` gave them, a budget of 1024 pages split from its own
+   for each;
+4. prints how many it started and how long that took, and exits, which drops
+   its capabilities. The programs keep theirs, and the images are freed.
+
+A program that cannot be started is reported (`root: could not start NAME:
+why`), which fails the matrix, and the others are still started. If the kernel
+cannot start root it says so and the run ends with nothing to do.
+
+With root, 14 domains run at boot, and each of the two fuzzers has at most one
+child: 16, the most there are. `MAX_DOMAINS` is not raised.
+
+Differences in behaviour from the old boot: programs start one after another
+while earlier ones run, not all at once; their memory is charged as memory
+objects (a page more each, and the domain's object), out of the same 1024
+pages; and the objects that wire them are charged to root's budget, not made
+by the kernel for nothing.

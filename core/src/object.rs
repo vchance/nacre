@@ -140,6 +140,22 @@ impl<A: Arch> Object<A> {
         })
     }
 
+    /// A memory object of the kernel's own, charged to nobody, holding
+    /// `bytes` and zeroes after them; `None` if memory runs out or `bytes` need
+    /// more than `PageList::<A>::MAX` pages or are empty.
+    pub fn memory_holding(bytes: &[u8]) -> Option<Self> {
+        let count = bytes.len().div_ceil(crate::mm::PAGE);
+        if !(1..=PageList::<A>::MAX).contains(&count) {
+            return None;
+        }
+        let mut pages = PageList::<A>::allocate(count)?;
+        pages.fill(bytes);
+        Some(Object::Memory {
+            pages,
+            budget: None,
+        })
+    }
+
     /// What a memory object of `count` pages costs: the pages and their list.
     pub fn memory_cost(count: usize) -> usize {
         count + 1

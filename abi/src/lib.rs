@@ -105,8 +105,12 @@ pub mod call {
     /// `GONE` if the thread has ended already; `INVALID` if it is in another
     /// domain. A thread that stops itself does what `THREAD_EXIT` does.
     pub const THREAD_STOP: u64 = 23;
-    /// (budget) -> slot: a new domain with an empty capability table, an empty
-    /// address space and no threads. The capability in `slot` names it and has
+    /// (budget, name0, name1) -> slot: a new domain with an empty capability
+    /// table, an empty address space and no threads. The two words are its name
+    /// in the kernel's log lines, as `super::pack_name` packs it: up to
+    /// `super::NAME_BYTES` of `a-z A-Z 0-9 _ -`, then zeroes. Anything else,
+    /// both words zero included, names it `child`. The name is no authority and
+    /// need not be unique. The capability in `slot` names it and has
     /// `rights::CONTROL` and `rights::READ`. The budget (which needs
     /// `rights::SPEND`) pays for the domain's page tables, for as long as the
     /// domain lasts, and for its object; it is not put in the new table: give
@@ -332,3 +336,44 @@ pub const NO_SLOTS: u64 = u64::MAX;
 pub const MAX_ACCEPT: u64 = CAPS as u64;
 /// A deadline that never comes.
 pub const NEVER: u64 = u64::MAX;
+
+/// The bytes of a domain's name (`call::DOMAIN_CREATE`).
+pub const NAME_BYTES: usize = 16;
+
+/// A name as two words, little-endian and padded with zeroes; what does not
+/// fit is cut off.
+pub fn pack_name(name: &str) -> [u64; 2] {
+    let mut bytes = [0; NAME_BYTES];
+    let length = name.len().min(NAME_BYTES);
+    bytes[..length].copy_from_slice(&name.as_bytes()[..length]);
+    let (low, high) = bytes.split_at(8);
+    [low, high].map(|half| u64::from_le_bytes(half.try_into().expect("8 bytes")))
+}
+
+/// What the kernel tells the root task, the one program it starts
+/// (docs/domains.md, "Root task"). Not a system call: a contract between the
+/// kernel image and the programs embedded in it.
+///
+/// The root task's capability table holds a memory object in slot `INFO_SLOT`
+/// with the boot information, then one memory object per embedded program,
+/// each with `rights::READ` only, and in `BUDGET_SLOT` a budget of the memory
+/// that was free when it was made. The information is one page of
+/// little-endian words: `MAGIC`, the address of a kernel function (which the
+/// intruder test tries to read), the number of images `n`, then `n` entries of
+/// `ENTRY_WORDS` words: the name (two words, `pack_name`), the image's length
+/// in bytes, and its slot.
+pub mod boot {
+    pub const MAGIC: u64 = 0x4e61_6372_6542_6f6f;
+    pub const INFO_SLOT: usize = 0;
+    /// The slot of the device control (`CONTROL` right), the one authority to
+    /// ask for device memory, interrupts and ports (`docs/devices.md`).
+    pub const CONTROL_SLOT: usize = 1;
+    /// The images' capabilities are in the slots from this one up, as the
+    /// information says.
+    pub const IMAGE_SLOTS: usize = 2;
+    pub const HEADER_WORDS: usize = 3;
+    pub const ENTRY_WORDS: usize = 4;
+    /// The most images: one capability each, leaving room in the root task's
+    /// table for what it makes.
+    pub const MAX_IMAGES: usize = 16;
+}

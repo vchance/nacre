@@ -1,6 +1,7 @@
 # Device and interrupt capabilities
 
-Status: accepted by the owner, 2026-12-14. Not built. Needed by every user-space driver:
+Status: accepted by the owner, 2026-12-14. Steps 1 to 3 built ("As built",
+section 8), and the serial driver of step 4 only as a test program. Needed by every user-space driver:
 serial (docs/terminal.md), `virtio`, network, disk, screen and keyboard.
 
 ## 1. Principle
@@ -93,3 +94,99 @@ Per program: device mappings held.
 4. Root task hands out devices; serial driver in the matrix.
 
 An interrupt that no program has bound stays masked.
+
+## 8. As built (ABI 1.3, `feature::DEVICES`)
+
+**Authority.** One kernel object, the device control, made at boot and given to
+the root task in slot `abi::boot::CONTROL_SLOT` (1; the images moved to slots 2
+upwards) with the `CONTROL` right. Every request for a device needs it.
+
+| call | arguments | result |
+|---|---|---|
+| 29 `DEVICE_MEMORY` | control, physical base, pages | capability (`READ`, `WRITE`) |
+| 30 `INTERRUPT_CREATE` | control, line | capability (`CONTROL`) |
+| 31 `PORTS_CREATE` | control, first port, count | capability (`READ`, `WRITE`) |
+| 32 `INTERRUPT_BIND` | interrupt, notification, bits | |
+| 33 `INTERRUPT_ACK` | interrupt | |
+
+Refusals: not the device control, `NO_CAPABILITY`; without its right, or a
+device the machine does not give out, `NOT_PERMITTED`; bad arguments, or ports
+where there are none, `INVALID`; a claim overlapping one still held, `FULL`;
+all 32 device objects in use, `NO_MEMORY`.
+
+**What is given out.** An allowlist, because of section 5:
+
+- AArch64: the registers and shared interrupts of device-tree nodes compatible
+  with `arm,pl011`, `arm,pl031` or `arm,pl061`. No ports.
+- x86-64: the ports of COM1 to COM4, and the lines of ISA interrupts 4 and 3 as
+  the MADT routes them. No device memory: the HPET can write memory through
+  message interrupts, the framebuffer is the kernel's, and no other device is
+  known to the kernel.
+
+A driver for anything else needs its device added to the list
+(`kernel/src/arch/*/devices.rs`).
+
+**Capabilities.** A mapping of device memory is uncached (`Device-nGnRnE`;
+`PCD | PWT`), never executable, not zeroed and not charged; `WRITE` will not
+read through one. Deleting the last capability to the memory unmaps it
+everywhere, `MAP_INTO` mappings included. A program may use ports while its
+table holds a capability to them with both rights. A binding belongs to the
+interrupt capability it was made through: it moves with it, and deleting or
+revoking that capability masks the line. The binding holds a reference to the
+notification.
+
+**Delivery.** The handler only masks the line, acknowledges the controller and
+notes the line in a bitmap of its core; the run loop delivers it holding no
+lock. A driver must look at its device again after `INTERRUPT_ACK`: an I/O APIC
+does not remember an edge that arrived while the line was masked. A program
+waiting on a notification is not "stuck" while a bound line is unmasked.
+
+**Locks and why signalling cannot deadlock.** A line's lock has rank
+`INTERRUPT`, above every capability table and below every object. Delivery
+takes line, notification, thread, run queue, each above the one before. The
+kernel runs with interrupts masked and takes them only in a program or asleep,
+and the handler itself takes no ranked lock (x86's I/O APIC register lock is a
+leaf, held only with interrupts masked), so an interrupt never waits for a lock
+its own core holds. A delivery and a revocation on two cores are ordered by the
+line's lock: either the signal happens first, or the delivery finds no binding.
+Model-checked with loom, as is `INTERRUPT_ACK` against `REVOKE`.
+
+**Routing.**
+
+| machine | controller | line numbers | sent to |
+|---|---|---|---|
+| QEMU `virt`, GICv2 (also HVF and raspi4b) | GIC distributor | interrupt ID, 32 up | binder's core, `GICD_ITARGETSR` |
+| QEMU `virt`, GICv3 | GIC distributor | interrupt ID, 32 up | binder's core, `GICD_IROUTER` |
+| x86-64 (q35, pc) | I/O APIC, vector 0x30 + line | global system interrupt | binder's APIC ID; core 0 if it is 255 or more |
+
+**Ports** are the I/O permission bitmap in each core's TSS. A change records the
+domain's ranges and does a shootdown of the domain, so it returns only when no
+core can use what was taken away.
+
+**The serial port (owner).** The kernel and the serial driver share its output
+(docs/terminal.md). The driver owns input and the port's interrupts, and also
+writes; the kernel keeps printing its messages and `WRITE` there, and
+interleaving is accepted. So COM1 and the console's PL011 may be given out,
+permanently. After boot the kernel only polls the transmit side (PL011: reads
+`FR`, writes `DR`; 16550: reads the line status, writes the holding register)
+and changes no setting or interrupt enable. A driver that left a 16550 with
+`DLAB` set would divert the kernel's bytes; it is trusted not to.
+
+**Test.** `user/src/bin/serial.rs`, which root runs to its end before the other
+programs (so `MAX_DOMAINS` is unchanged), lending it the device control: it is
+refused what is the kernel's, takes the port, is woken twice by the transmit
+interrupt, gives the port up and is ended for touching it. It finds the port by
+trying the addresses of the test machines.
+
+**Not built.** The kernel does not yet give the root task the device tree or
+ACPI tables (section 4): left for the integration with the console. Of section
+6, only the count per line (logged when an interrupt object is freed); no
+latency histogram or mapping count. Message-signalled and shared lines, and the
+trusted-DMA option, as sections 3 and 5 say.
+
+**Found while building.** The x86 kernel looked for the ACPI root pointer under
+two mistyped UEFI GUIDs, so it never had ACPI tables and started cores by
+broadcast; both are corrected, and the I/O APIC and the cores now come from the
+MADT. The GIC driver's register accesses are in assembly: a release build could
+compile them to forms a hypervisor cannot emulate. `scripts/raspi4b.dts` lacked
+the PL011's interrupt.

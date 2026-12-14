@@ -22,9 +22,9 @@ use user::{
     println, signal, syscall, thread_exit, thread_start, thread_stop, wait, wait_until,
 };
 
-/// The capability slot the kernel fills in; it must match `kmain.rs`.
+/// The capability slot the root task fills in; it must match `root.rs`.
 const SERVICE: u64 = 0;
-/// What the server must see: the kernel's badge for this program.
+/// What the server must see: the root task's badge for this program.
 const BADGE: u64 = 0xc11e_0004;
 /// Threads that call the server.
 const THREADS: usize = 4;

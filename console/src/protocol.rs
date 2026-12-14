@@ -1,0 +1,482 @@
+//! The console protocol (docs/terminal.md section 3) as IPC messages.
+//!
+//! A message is the label in the info word, four data words and capabilities.
+//! The label is `PROTOCOL << 16 | error << 8 | operation`. A request has error
+//! 0; a reply has bit 7 of the operation set and, in the error byte, 0 or an
+//! [`Error`].
+//!
+//! | operation | request words | caps | reply words |
+//! |---|---|---|---|
+//! | 1 write | length, 24 bytes | 0 | bytes taken |
+//! | 2 read | most bytes wanted (1..=24) | 0 | length \| flags << 32, 24 bytes |
+//! | 3 mode | [`Mode`] bits | 0 | the mode before |
+//! | 4 size | | 0 | rows, columns |
+//! | 5 watch | interrupt bits, size bits | 0 or 1 | |
+//! | 6 reset | | 0 | |
+//!
+//! Bytes are packed little-endian into words 1 to 3. Encoding is canonical:
+//! every word, byte and bit not used is zero, and decoding refuses a message
+//! where one is not.
+
+use abi::{MESSAGE_WORDS, info};
+
+/// The top half of every label: "CO".
+pub const PROTOCOL: u64 = 0x434f;
+/// The most bytes one write or read carries.
+pub const DATA: usize = (MESSAGE_WORDS - 1) * 8;
+/// Set in the operation byte of a reply.
+const REPLY: u64 = 0x80;
+/// Read reply flags, in the top half of word 0.
+const END: u64 = 1;
+const INTERRUPTED: u64 = 2;
+
+/// A message as it is sent or received.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Message {
+    /// The info word. Decoding looks only at its label: the flags are the
+    /// kernel's.
+    pub info: u64,
+    pub words: [u64; MESSAGE_WORDS],
+    /// How many capabilities it carries.
+    pub caps: u8,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Op {
+    Write = 1,
+    Read = 2,
+    Mode = 3,
+    Size = 4,
+    Watch = 5,
+    Reset = 6,
+}
+
+impl Op {
+    pub(crate) fn from_byte(byte: u64) -> Option<Op> {
+        [
+            Op::Write,
+            Op::Read,
+            Op::Mode,
+            Op::Size,
+            Op::Watch,
+            Op::Reset,
+        ]
+        .into_iter()
+        .find(|&op| op as u64 == byte)
+    }
+}
+
+/// Why a request failed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Error {
+    /// The console could not decode the request.
+    Malformed = 1,
+    /// Another read is already waiting on this console.
+    Busy = 2,
+    /// The console was reset while the request waited.
+    Cancelled = 3,
+}
+
+/// Why a message is not one of this protocol's.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DecodeError {
+    /// Another protocol's label.
+    Protocol,
+    /// No such operation.
+    Operation,
+    /// The wrong number of capabilities.
+    Capabilities,
+    /// A value out of range, or an unused word, byte or bit not zero.
+    Value,
+}
+
+/// Up to [`DATA`] bytes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Chunk {
+    len: u8,
+    /// Zero past `len`.
+    bytes: [u8; DATA],
+}
+
+impl Chunk {
+    /// The first [`DATA`] bytes of `from`, or all of it if it is shorter.
+    pub fn take(from: &[u8]) -> Chunk {
+        let len = from.len().min(DATA);
+        let mut bytes = [0; DATA];
+        bytes[..len].copy_from_slice(&from[..len]);
+        Chunk {
+            len: len as u8,
+            bytes,
+        }
+    }
+
+    /// Appends a byte; false if the chunk is full.
+    pub fn push(&mut self, byte: u8) -> bool {
+        let Some(slot) = self.bytes.get_mut(usize::from(self.len)) else {
+            return false;
+        };
+        *slot = byte;
+        self.len += 1;
+        true
+    }
+
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.bytes[..usize::from(self.len)]
+    }
+
+    pub fn len(&self) -> usize {
+        usize::from(self.len)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    fn encode(&self, words: &mut [u64; MESSAGE_WORDS]) {
+        for (word, bytes) in words[1..].iter_mut().zip(self.bytes.chunks_exact(8)) {
+            let mut le = [0; 8];
+            le.copy_from_slice(bytes);
+            *word = u64::from_le_bytes(le);
+        }
+    }
+
+    fn decode(len: u64, words: &[u64; MESSAGE_WORDS]) -> Result<Chunk, DecodeError> {
+        if len > DATA as u64 {
+            return Err(DecodeError::Value);
+        }
+        let mut bytes = [0; DATA];
+        for (word, bytes) in words[1..].iter().zip(bytes.chunks_exact_mut(8)) {
+            bytes.copy_from_slice(&word.to_le_bytes());
+        }
+        if bytes[len as usize..].iter().any(|&b| b != 0) {
+            return Err(DecodeError::Value);
+        }
+        Ok(Chunk {
+            len: len as u8,
+            bytes,
+        })
+    }
+}
+
+/// How input is handled. The default, and what a reset returns to, is line
+/// mode with echo.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Mode {
+    /// Bytes as they arrive, instead of edited lines. Also stops the console
+    /// turning a written `\n` into `\r\n`.
+    pub raw: bool,
+    pub echo: bool,
+}
+
+impl Default for Mode {
+    fn default() -> Self {
+        Mode {
+            raw: false,
+            echo: true,
+        }
+    }
+}
+
+impl Mode {
+    pub const RAW: Mode = Mode {
+        raw: true,
+        echo: false,
+    };
+
+    fn bits(self) -> u64 {
+        u64::from(self.raw) | u64::from(self.echo) << 1
+    }
+
+    fn from_bits(bits: u64) -> Result<Mode, DecodeError> {
+        if bits > 3 {
+            return Err(DecodeError::Value);
+        }
+        Ok(Mode {
+            raw: bits & 1 != 0,
+            echo: bits & 2 != 0,
+        })
+    }
+}
+
+/// Rows and columns; 0 means unknown.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Size {
+    pub rows: u16,
+    pub columns: u16,
+}
+
+/// What a client asks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Request {
+    /// Output bytes. The reply says how many were taken.
+    Write(Chunk),
+    /// Wait for input, taking at most `max` bytes (1 to [`DATA`]; values
+    /// outside are brought inside when encoded).
+    Read {
+        max: u8,
+    },
+    Mode(Mode),
+    Size,
+    /// Register the notification whose capability the message carries, to be
+    /// signalled with `interrupt` when the interrupt key is pressed and with
+    /// `size` when the size changes. 0 asks for neither signal. With both 0
+    /// the message carries no capability and the registration is dropped.
+    Watch {
+        interrupt: u64,
+        size: u64,
+    },
+    /// Return every setting to its default: sent by a lender once it has
+    /// revoked what it lent.
+    Reset,
+}
+
+/// What the console answers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Reply {
+    /// Fewer than asked means the output buffer is full: send the rest again.
+    Written(u8),
+    /// In line mode `data` is a line ending in `\n`, or part of one. `end`
+    /// is the user's end of input, `interrupted` the interrupt key; with
+    /// either, `data` is empty.
+    Input {
+        data: Chunk,
+        end: bool,
+        interrupted: bool,
+    },
+    /// The mode there was before.
+    Mode(Mode),
+    Size(Size),
+    Watching,
+    Reset,
+    /// `op` is `None` if the request's operation was not known.
+    Failed {
+        op: Option<Op>,
+        error: Error,
+    },
+}
+
+fn label(op: u64, error: u64) -> u64 {
+    PROTOCOL << 16 | error << 8 | op
+}
+
+/// The operation and error bytes of a label of this protocol.
+fn split_label(message: &Message) -> Result<(u64, u64), DecodeError> {
+    let label = message.info & info::LABEL;
+    if label >> 16 != PROTOCOL {
+        return Err(DecodeError::Protocol);
+    }
+    Ok((label & 0xff, label >> 8 & 0xff))
+}
+
+fn zero(words: &[u64]) -> Result<(), DecodeError> {
+    if words.iter().all(|&w| w == 0) {
+        Ok(())
+    } else {
+        Err(DecodeError::Value)
+    }
+}
+
+impl Request {
+    pub fn op(&self) -> Op {
+        match self {
+            Request::Write(_) => Op::Write,
+            Request::Read { .. } => Op::Read,
+            Request::Mode(_) => Op::Mode,
+            Request::Size => Op::Size,
+            Request::Watch { .. } => Op::Watch,
+            Request::Reset => Op::Reset,
+        }
+    }
+
+    /// The client's side. A [`Request::Watch`] with a signal to deliver has
+    /// `caps` 1: the caller puts the notification's slot in the slots word.
+    pub fn encode(&self) -> Message {
+        let mut words = [0; MESSAGE_WORDS];
+        let mut caps = 0;
+        match *self {
+            Request::Write(data) => {
+                words[0] = data.len() as u64;
+                data.encode(&mut words);
+            }
+            Request::Read { max } => words[0] = u64::from(max).clamp(1, DATA as u64),
+            Request::Mode(mode) => words[0] = mode.bits(),
+            Request::Watch { interrupt, size } => {
+                words[0] = interrupt;
+                words[1] = size;
+                caps = u8::from(interrupt | size != 0);
+            }
+            Request::Size | Request::Reset => {}
+        }
+        Message {
+            info: label(self.op() as u64, 0),
+            words,
+            caps,
+        }
+    }
+
+    /// The server's side.
+    pub fn decode(message: &Message) -> Result<Request, DecodeError> {
+        let (op, error) = split_label(message)?;
+        let op = Op::from_byte(op).ok_or(DecodeError::Operation)?;
+        if error != 0 {
+            return Err(DecodeError::Value);
+        }
+        let w = &message.words;
+        let caps = u8::from(op == Op::Watch && w[0] | w[1] != 0);
+        if message.caps != caps {
+            return Err(DecodeError::Capabilities);
+        }
+        Ok(match op {
+            Op::Write => Request::Write(Chunk::decode(w[0], w)?),
+            Op::Read => {
+                zero(&w[1..])?;
+                if !(1..=DATA as u64).contains(&w[0]) {
+                    return Err(DecodeError::Value);
+                }
+                Request::Read { max: w[0] as u8 }
+            }
+            Op::Mode => {
+                zero(&w[1..])?;
+                Request::Mode(Mode::from_bits(w[0])?)
+            }
+            Op::Size => {
+                zero(w)?;
+                Request::Size
+            }
+            Op::Watch => {
+                zero(&w[2..])?;
+                Request::Watch {
+                    interrupt: w[0],
+                    size: w[1],
+                }
+            }
+            Op::Reset => {
+                zero(w)?;
+                Request::Reset
+            }
+        })
+    }
+}
+
+impl Reply {
+    /// The server's side.
+    pub fn encode(&self) -> Message {
+        let mut words = [0; MESSAGE_WORDS];
+        let mut error = 0;
+        let op = match *self {
+            Reply::Written(n) => {
+                words[0] = u64::from(n).min(DATA as u64);
+                Some(Op::Write)
+            }
+            Reply::Input {
+                data,
+                end,
+                interrupted,
+            } => {
+                let mut flags = 0;
+                if end {
+                    flags |= END;
+                }
+                if interrupted {
+                    flags |= INTERRUPTED;
+                }
+                words[0] = data.len() as u64 | flags << 32;
+                data.encode(&mut words);
+                Some(Op::Read)
+            }
+            Reply::Mode(mode) => {
+                words[0] = mode.bits();
+                Some(Op::Mode)
+            }
+            Reply::Size(size) => {
+                words[0] = u64::from(size.rows);
+                words[1] = u64::from(size.columns);
+                Some(Op::Size)
+            }
+            Reply::Watching => Some(Op::Watch),
+            Reply::Reset => Some(Op::Reset),
+            Reply::Failed { op, error: e } => {
+                error = e as u64;
+                op
+            }
+        };
+        Message {
+            info: label(REPLY | op.map_or(0, |op| op as u64), error),
+            words,
+            caps: 0,
+        }
+    }
+
+    /// The client's side.
+    pub fn decode(message: &Message) -> Result<Reply, DecodeError> {
+        let (op, error) = split_label(message)?;
+        if op & REPLY == 0 {
+            return Err(DecodeError::Operation);
+        }
+        if message.caps != 0 {
+            return Err(DecodeError::Capabilities);
+        }
+        let op = match op & !REPLY {
+            0 => None,
+            byte => Some(Op::from_byte(byte).ok_or(DecodeError::Operation)?),
+        };
+        let w = &message.words;
+        if error != 0 {
+            let error = [Error::Malformed, Error::Busy, Error::Cancelled]
+                .into_iter()
+                .find(|&e| e as u64 == error)
+                .ok_or(DecodeError::Value)?;
+            zero(w)?;
+            return Ok(Reply::Failed { op, error });
+        }
+        Ok(match op.ok_or(DecodeError::Operation)? {
+            Op::Write => {
+                zero(&w[1..])?;
+                if w[0] > DATA as u64 {
+                    return Err(DecodeError::Value);
+                }
+                Reply::Written(w[0] as u8)
+            }
+            Op::Read => {
+                let data = Chunk::decode(w[0] & 0xffff_ffff, w)?;
+                let flags = w[0] >> 32;
+                if flags > INTERRUPTED || flags != 0 && !data.is_empty() {
+                    return Err(DecodeError::Value);
+                }
+                Reply::Input {
+                    data,
+                    end: flags == END,
+                    interrupted: flags == INTERRUPTED,
+                }
+            }
+            Op::Mode => {
+                zero(&w[1..])?;
+                Reply::Mode(Mode::from_bits(w[0])?)
+            }
+            Op::Size => {
+                zero(&w[2..])?;
+                let small = |v| u16::try_from(v).map_err(|_| DecodeError::Value);
+                Reply::Size(Size {
+                    rows: small(w[0])?,
+                    columns: small(w[1])?,
+                })
+            }
+            Op::Watch => {
+                zero(w)?;
+                Reply::Watching
+            }
+            Op::Reset => {
+                zero(w)?;
+                Reply::Reset
+            }
+        })
+    }
+}
+
+/// The writes that carry all of `bytes`, for a client to send in turn. It
+/// sends again whatever a [`Reply::Written`] did not take.
+pub fn writes(bytes: &[u8]) -> impl Iterator<Item = Request> + '_ {
+    bytes
+        .chunks(DATA)
+        .map(|chunk| Request::Write(Chunk::take(chunk)))
+}

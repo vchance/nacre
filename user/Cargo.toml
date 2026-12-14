@@ -5,10 +5,21 @@ edition = "2024"
 
 [dependencies]
 abi = { path = "../abi" }
+loader = { path = "../loader" }
 ring = { path = "../ring" }
 
 [lib]
 path = "src/lib.rs"
+test = false
+bench = false
+
+[[bin]]
+name = "root"
+test = false
+bench = false
+
+[[bin]]
+name = "lodger"
 test = false
 bench = false
 

@@ -490,7 +490,8 @@ the locks the thread already holds and panic on a violation:
 2. **A domain's capability table**, by domain number. A plain IPC call holds
    only its caller's. A call that holds the global lock holds every table,
    taken in ascending order (the doc's "two tables, lower first", made
-   simpler: see decision 31).
+   simpler: see decision 31). Then an **interrupt line's lock**, one at a
+   time (`docs/devices.md` section 8).
 3. **One IPC object lock**: an endpoint or a notification. Then
 4. **a reply object's lock**: the only nesting is endpoint then reply, during
    `CALL`, `RECEIVE` and `REPLY_RECEIVE`.

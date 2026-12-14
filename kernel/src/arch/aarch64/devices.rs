@@ -43,26 +43,6 @@ pub fn interrupt_allowed(line: u32) -> bool {
     allowed && line < gic::lines()
 }
 
-/// The console's PL011 and its interrupt, for the serial test program: the
-/// page of its registers, with the interrupt number in the low bits. 0 if the
-/// tree does not say both.
-pub fn test_serial() -> usize {
-    let tree = paging::device_tree();
-    let Some(uart) = fdt::uart(tree) else {
-        return 0;
-    };
-    let mut line = 0;
-    fdt::devices(tree, &NO_DMA, |start, _, interrupts| {
-        if start == uart && line == 0 {
-            line = shared_interrupts(interrupts).next().unwrap_or(0) as usize;
-        }
-    });
-    if line == 0 || line >= PAGE {
-        return 0;
-    }
-    (uart & !(PAGE - 1)) | line
-}
-
 pub fn has_ports() -> bool {
     false
 }

@@ -14,26 +14,30 @@ use crate::mm::PAGE;
 use crate::process::{self, Scheduler};
 
 /// Programs from the `user` crate, built by `build.rs` for this architecture.
+/// The kernel starts only `ROOT`, which gets the others as memory objects, by
+/// name, and starts them.
 mod programs {
-    pub const PRODUCER: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/producer"));
-    pub const CONSUMER: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/consumer"));
-    pub const SPINNER: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/spinner"));
-    pub const INTRUDER: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/intruder"));
-    pub const HEAP: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/heap"));
-    pub const FUZZER: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/fuzzer"));
-    pub const CLOCK: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/clock"));
-    pub const ECHO: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/echo"));
-    pub const CLIENT: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/client"));
-    pub const THREADS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/threads"));
-    pub const SERIAL: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/serial"));
+    macro_rules! program {
+        ($name:literal) => {
+            &*include_bytes!(concat!(env!("OUT_DIR"), "/", $name))
+        };
+    }
+    pub const ROOT: &[u8] = program!("root");
+    pub const IMAGES: [(&str, &[u8]); 12] = [
+        ("producer", program!("producer")),
+        ("consumer", program!("consumer")),
+        ("spinner", program!("spinner")),
+        ("intruder", program!("intruder")),
+        ("heap", program!("heap")),
+        ("fuzzer", program!("fuzzer")),
+        ("clock", program!("clock")),
+        ("echo", program!("echo")),
+        ("client", program!("client")),
+        ("threads", program!("threads")),
+        ("lodger", program!("lodger")),
+        ("serial", program!("serial")),
+    ];
 }
-
-/// How many clients of `echo` are started, which `echo` waits for: three
-/// `client`s and the `threads` program, whose threads all call it.
-const CLIENTS: usize = 4;
-
-/// Pages each program may have the kernel use for it: 4 MiB.
-const BUDGET: usize = 1024;
 
 static SCHEDULER: Scheduler = Scheduler::new();
 /// Set once the scheduler holds the programs, so the other cores may start.
@@ -65,7 +69,7 @@ pub fn kmain() -> ! {
     let before = frames::free_count();
     let kernel_before = frames::KERNEL.free_count();
     SCHEDULER.set_cores(cores);
-    load_programs(&SCHEDULER);
+    start_root(&SCHEDULER);
     STARTED.store(true, Release);
     process::run_core(&SCHEDULER, 0);
     while FINISHED.load(Acquire) < cores - 1 {
@@ -112,73 +116,53 @@ pub fn secondary(core: usize) -> ! {
     arch::halt()
 }
 
-fn load_programs(scheduler: &Scheduler) {
-    let channel = scheduler.create(Object::endpoint());
-    let ring = scheduler.create(Object::memory(1, None).expect("out of memory"));
-    let ready = scheduler.create(Object::notification());
-    let space = scheduler.create(Object::notification());
-    let service = scheduler.create(Object::endpoint());
-    // The authority to ask for devices (docs/devices.md): one, held for now by
-    // the serial test program; the root task will hold it.
-    let devices = scheduler.create(Object::DeviceControl);
-    // Slot order must match the constants in the programs. The consumer gets
-    // only a way to receive; the producer hands it the rest.
-    /// Client n's badge is this plus n; `client` checks the server saw it.
-    const CLIENT_BADGE: u64 = 0xc11e_0000;
-    let programs: [(&'static str, &[u8], usize, &[(ObjectId, Rights, u64)]); 14] = [
-        ("spinner", programs::SPINNER, 0, &[]),
-        (
-            "producer",
-            programs::PRODUCER,
-            0,
-            &[
-                (channel, rights::SEND | rights::GRANT, 0),
-                (ring, rights::ALL, 0),
-                (ready, rights::ALL, 0),
-                (space, rights::ALL, 0),
-            ],
-        ),
-        (
-            "consumer",
-            programs::CONSUMER,
-            0,
-            &[(channel, rights::RECEIVE, 0)],
-        ),
-        // Hand it the address of kernel code to try to read.
-        (
-            "intruder",
-            programs::INTRUDER,
-            kmain as *const () as usize,
-            &[],
-        ),
-        ("heap", programs::HEAP, 0, &[]),
-        // Its argument seeds its random numbers.
-        ("fuzzer", programs::FUZZER, 0x5eed, &[]),
-        ("fuzzer", programs::FUZZER, 0xc0ffee, &[]),
-        ("clock", programs::CLOCK, 0, &[]),
-        // The server's argument is how many clients there are; each client's
-        // is its number. Each client's capability carries a badge the kernel
-        // chose, which the server sees and the client cannot change.
-        (
-            "echo",
-            programs::ECHO,
-            CLIENTS,
-            &[(service, rights::RECEIVE, 0)],
-        ),
-        ("client", programs::CLIENT, 1, &[(service, rights::SEND, CLIENT_BADGE + 1)]),
-        ("client", programs::CLIENT, 2, &[(service, rights::SEND, CLIENT_BADGE + 2)]),
-        ("client", programs::CLIENT, 3, &[(service, rights::SEND, CLIENT_BADGE + 3)]),
-        // Several threads of one domain, all calling the server through the
-        // one capability, which is badged as client 4.
-        ("threads", programs::THREADS, 0, &[(service, rights::SEND, CLIENT_BADGE + 4)]),
-        // Its argument says where the first serial port is.
-        ("serial", programs::SERIAL, arch::test_serial(), &[(devices, rights::CONTROL, 0)]),
-    ];
-    for (name, image, argument, capabilities) in programs {
-        let budget = scheduler.create(Object::budget(BUDGET));
-        if let Err(error) = scheduler.spawn(name, image, argument, capabilities, budget) {
-            let _ = writeln!(arch::Console, "[kernel] could not start {name}: {error}");
-        }
+/// Starts the root task, the only program the kernel starts
+/// (docs/domains.md, "Root task"): it holds the boot information, every
+/// embedded image as a read-only memory object, the device control
+/// (docs/devices.md), and a budget of all the memory that is free.
+fn start_root(scheduler: &Scheduler) {
+    use abi::boot::{
+        CONTROL_SLOT, ENTRY_WORDS, HEADER_WORDS, IMAGE_SLOTS, INFO_SLOT, MAGIC, MAX_IMAGES,
+    };
+    const COUNT: usize = programs::IMAGES.len();
+    const _: () = assert!(COUNT <= MAX_IMAGES);
+    const _: () = assert!(INFO_SLOT == 0 && CONTROL_SLOT == 1 && IMAGE_SLOTS == 2);
+
+    let mut info = [0u64; HEADER_WORDS + COUNT * ENTRY_WORDS];
+    info[..HEADER_WORDS].copy_from_slice(&[MAGIC, kmain as *const () as u64, COUNT as u64]);
+    // The information is in slot 0, the device control in slot 1, and the
+    // images it lists in the slots from 2 upwards.
+    for (i, (name, image)) in programs::IMAGES.iter().enumerate() {
+        let [low, high] = abi::pack_name(name);
+        let entry = HEADER_WORDS + i * ENTRY_WORDS;
+        info[entry..entry + ENTRY_WORDS].copy_from_slice(&[
+            low,
+            high,
+            image.len() as u64,
+            (IMAGE_SLOTS + i) as u64,
+        ]);
+    }
+    let mut bytes = [0; (HEADER_WORDS + COUNT * ENTRY_WORDS) * 8];
+    for (to, word) in bytes.chunks_exact_mut(8).zip(info) {
+        to.copy_from_slice(&word.to_le_bytes());
+    }
+    let capabilities: [(ObjectId, Rights, u64); COUNT + IMAGE_SLOTS] =
+        core::array::from_fn(|slot| {
+            if slot == CONTROL_SLOT {
+                // The authority to ask for devices: there is one.
+                return (scheduler.create(Object::DeviceControl), rights::CONTROL, 0);
+            }
+            let bytes: &[u8] = match slot {
+                INFO_SLOT => &bytes,
+                _ => programs::IMAGES[slot - IMAGE_SLOTS].1,
+            };
+            let object =
+                Object::memory_holding(bytes).expect("out of memory for the boot images");
+            (scheduler.create(object), rights::READ, 0)
+        });
+    let budget = scheduler.create(Object::budget(frames::free_count()));
+    if let Err(error) = scheduler.spawn("root", programs::ROOT, 0, &capabilities, budget) {
+        let _ = writeln!(arch::Console, "[kernel] could not start root: {error}");
     }
 }
 

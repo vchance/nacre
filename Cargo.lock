@@ -100,6 +100,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "console"
+version = "0.1.0"
+dependencies = [
+ "abi",
+ "proptest",
+]
+
+[[package]]
 name = "core_detect"
 version = "1.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -186,6 +194,7 @@ dependencies = [
 name = "kernel"
 version = "0.1.0"
 dependencies = [
+ "abi",
  "nacre-core",
 ]
 
@@ -612,6 +621,7 @@ name = "user"
 version = "0.1.0"
 dependencies = [
  "abi",
+ "loader",
  "ring",
 ]
 

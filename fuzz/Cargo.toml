@@ -13,6 +13,14 @@ nacre-core = { path = "../core", features = ["fake"] }
 abi = { path = "../abi" }
 ring = { path = "../ring" }
 loader = { path = "../loader" }
+console = { path = "../console" }
+
+[[bin]]
+name = "console"
+path = "fuzz_targets/console.rs"
+test = false
+doc = false
+bench = false
 
 [[bin]]
 name = "elf"

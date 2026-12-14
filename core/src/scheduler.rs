@@ -49,6 +49,7 @@ use crate::ipc::{
 };
 use crate::metrics::{self, Cores, Metrics, Millis};
 use crate::mm::{Kind as Access, PAGE};
+use crate::name::Name;
 use crate::object::{ChargeError, Object, Objects, Slot};
 use crate::space::{AddressSpace, MapError, USER_BASE, USER_END};
 use crate::sync::atomic::Ordering::{Acquire, Relaxed, Release};
@@ -329,7 +330,7 @@ pub struct Mapping {
 /// What belongs to a domain apart from its capabilities and its threads:
 /// its address space and what pays for it. Under the global lock.
 pub struct DomainState<H: Host> {
-    pub name: &'static str,
+    pub name: Name,
     /// Pays for its address space; holds a reference.
     pub budget: ObjectId,
     /// How much of the budget its address space uses.
@@ -2322,7 +2323,7 @@ impl<H: Host> Locked<'_, '_, H> {
             .expect("checked above");
         let root = space.root();
         let core = domain % self.g.cores;
-        self.install_domain(domain, name, budget, space, charged, None);
+        self.install_domain(domain, Name::new(name), budget, space, charged, None);
         *self.tables[domain] = table;
         self.note_ports(domain, Kind::Ports);
         // A new use of the slot: stale references to its last thread (a
@@ -2363,7 +2364,7 @@ impl<H: Host> Locked<'_, '_, H> {
     fn install_domain(
         &mut self,
         d: usize,
-        name: &'static str,
+        name: Name,
         budget: ObjectId,
         space: AddressSpace<H>,
         charged: usize,
@@ -2575,7 +2576,7 @@ impl<H: Host> Locked<'_, '_, H> {
             call::WRITE => self.write(d, a, b),
             call::EXIT => return self.exit(t, d, domain::how::EXIT),
             call::THREAD_CREATE => self.thread_create(d, a, b),
-            call::DOMAIN_CREATE => self.domain_create(d, a),
+            call::DOMAIN_CREATE => self.domain_create(d, a, Name::from_words([b, c])),
             call::DOMAIN_GIVE => self.domain_give(d, args),
             call::MAP_INTO => self.map_into(d, a, b, c, args[3]),
             call::DOMAIN_END => match self.domain_running(d, a, rights::CONTROL) {
@@ -2670,7 +2671,7 @@ impl<H: Host> Locked<'_, '_, H> {
 
     /// `DOMAIN_CREATE`: a new, empty domain paid for by the budget in `slot`,
     /// and a capability to it.
-    fn domain_create(&mut self, d: usize, slot: u64) -> Reply {
+    fn domain_create(&mut self, d: usize, slot: u64, name: Name) -> Reply {
         let budget = self
             .capability(d, slot, rights::SPEND, is_budget::<H>)?
             .object;
@@ -2693,7 +2694,7 @@ impl<H: Host> Locked<'_, '_, H> {
                 return Err(status);
             }
         };
-        self.install_domain(e, "child", budget, space, charged, Some(object));
+        self.install_domain(e, name, budget, space, charged, Some(object));
         let capability = self.new_capability(object, rights::CONTROL | rights::READ, None);
         // The table is not full (checked above), so this cannot fail.
         let cap_slot = self.tables[d].insert(capability).map_err(status_of)?;

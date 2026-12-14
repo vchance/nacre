@@ -2,9 +2,9 @@ use std::env;
 use std::path::PathBuf;
 use std::process::Command;
 
-const PROGRAMS: [&str; 11] = [
-    "producer", "consumer", "spinner", "intruder", "heap", "fuzzer", "clock", "echo", "client",
-    "threads", "serial",
+const PROGRAMS: [&str; 13] = [
+    "root", "lodger", "producer", "consumer", "spinner", "intruder", "heap", "fuzzer", "clock",
+    "echo", "client", "threads", "serial",
 ];
 
 fn main() {
@@ -73,6 +73,8 @@ fn build_programs(arch: &str, dir: &std::path::Path) {
         std::fs::copy(&built, out.join(name)).expect("missing user program");
     }
     println!("cargo:rerun-if-changed={}", root.join("user").display());
-    // The programs use the ring library too.
-    println!("cargo:rerun-if-changed={}", root.join("ring").display());
+    // The programs use these libraries too.
+    for library in ["abi", "loader", "ring"] {
+        println!("cargo:rerun-if-changed={}", root.join(library).display());
+    }
 }

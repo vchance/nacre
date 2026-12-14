@@ -24,13 +24,34 @@ static AFFINITY: [AtomicUsize; MAX_CORES] = [const { AtomicUsize::new(0) }; MAX_
 static INTERFACE: [AtomicUsize; MAX_CORES] = [const { AtomicUsize::new(0) }; MAX_CORES];
 
 fn write(address: usize, value: u32) {
+    // In assembly, so that a loop of these cannot become stores that also move
+    // their address on: a hypervisor cannot emulate such a store to a device.
     // SAFETY: GIC registers, mapped as device memory.
-    unsafe { (address as *mut u32).write_volatile(value) };
+    unsafe {
+        core::arch::asm!("str {v:w}, [{a}]", a = in(reg) address, v = in(reg) value,
+            options(nostack, preserves_flags));
+    }
 }
 
-fn read(address: usize) -> u32 {
+/// A byte of the registers that can be written a byte at a time, in assembly
+/// as `write` is.
+fn write_byte(address: usize, value: u8) {
     // SAFETY: as for `write`.
-    unsafe { (address as *const u32).read_volatile() }
+    unsafe {
+        core::arch::asm!("strb {v:w}, [{a}]", a = in(reg) address, v = in(reg) u32::from(value),
+            options(nostack, preserves_flags));
+    }
+}
+
+/// In assembly for the same reason as `write`.
+fn read(address: usize) -> u32 {
+    let value: u32;
+    // SAFETY: as for `write`.
+    unsafe {
+        core::arch::asm!("ldr {v:w}, [{a}]", a = in(reg) address, v = out(reg) value,
+            options(nostack, preserves_flags));
+    }
+    value
 }
 
 fn read64(address: usize) -> u64 {
@@ -120,8 +141,7 @@ pub fn init() {
         }
     }
     for id in 32..lines() {
-        // SAFETY: the priority registers are byte accessible.
-        unsafe { ((distributor + 0x400 + id as usize) as *mut u8).write_volatile(0x80) };
+        write_byte(distributor + 0x400 + id as usize, 0x80);
     }
     if v3() {
         wait_for_writes();
@@ -172,8 +192,7 @@ pub fn route(id: u32, core: usize) {
         }
     } else {
         let target = INTERFACE[core].load(Relaxed) as u8;
-        // SAFETY: the target registers are byte accessible.
-        unsafe { ((distributor + 0x800 + id as usize) as *mut u8).write_volatile(target) };
+        write_byte(distributor + 0x800 + id as usize, target);
     }
 }
 
@@ -221,8 +240,7 @@ pub fn start_core(core: usize, ids: &[u32]) {
         let mask = ids.iter().fold(0, |m, id| m | 1 << id);
         write(sgi + 0x80, read(sgi + 0x80) | mask);
         for &id in ids {
-            // SAFETY: the priority registers are byte accessible.
-            unsafe { ((sgi + 0x400 + id as usize) as *mut u8).write_volatile(0x80) };
+            write_byte(sgi + 0x400 + id as usize, 0x80);
         }
         write(sgi + 0x100, mask);
         // SAFETY: this core's CPU interface registers only.
@@ -250,8 +268,7 @@ pub fn start_core(core: usize, ids: &[u32]) {
         INTERFACE[core].store(if mine != 0 { mine } else { 1 << core } as usize, Relaxed);
         write(distributor + 0x100, ids.iter().fold(0, |m, id| m | 1 << id));
         for &id in ids {
-            // SAFETY: the priority registers are byte accessible.
-            unsafe { ((distributor + 0x400 + id as usize) as *mut u8).write_volatile(0x80) };
+            write_byte(distributor + 0x400 + id as usize, 0x80);
         }
         // Accept every priority, then turn the CPU interface on.
         write(cpu + 0x004, 0xff);
