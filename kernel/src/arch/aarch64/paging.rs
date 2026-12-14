@@ -81,6 +81,13 @@ pub fn window_entry(physical: usize) -> u64 {
     leaf_entry(physical, Kind::Data, false)
 }
 
+/// After writing page-table entries of a program's space: every core's table
+/// walks see them, in order with what follows.
+pub fn publish_tables() {
+    // SAFETY: a barrier only.
+    unsafe { asm!("dsb ishst", options(nostack)) };
+}
+
 /// After writing a window entry: the table walk of this core sees it.
 pub fn window_published() {
     // SAFETY: barriers only.

@@ -34,6 +34,13 @@ pub trait Arch: 'static {
     /// The allocator over the kernel pool: page tables, kernel objects.
     fn kernel_frames() -> &'static FrameAllocator;
 
+    /// Orders the page-table writes made so far before anything after it, as
+    /// the table walkers of every core see them. Needed after adding or
+    /// clearing an entry, and before linking a freshly zeroed table. A
+    /// processor whose walkers see writes in order (x86-64) needs nothing, and
+    /// neither do the host fakes, which have no walkers.
+    fn publish_tables() {}
+
     /// Makes instructions just written at `address` runnable.
     fn sync_code(address: usize, length: usize);
 

@@ -39,6 +39,10 @@ impl Arch for Hw {
         &crate::frames::KERNEL
     }
 
+    fn publish_tables() {
+        paging::publish_tables()
+    }
+
     fn sync_code(address: usize, length: usize) {
         arch::sync_code(address, length)
     }
