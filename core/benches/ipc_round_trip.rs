@@ -69,7 +69,7 @@ fn finish(
 fn main() {
     let world = World::new(2048);
     let scheduler = Box::new(Scheduler::<Fake>::new());
-    let mut keep = |object| {
+    let keep = |object| {
         let id = scheduler.create(object);
         scheduler.global().objects.acquire(id);
         id
@@ -96,7 +96,7 @@ fn main() {
 
     let message = [0, 1, NONE, NEVER, 1, 2, 3, 4];
     let answer = [REPLY << 16, 2, NONE, NEVER, 5, 6, 7, 8];
-    let mut round = |count: u64| {
+    let round = |count: u64| {
         for _ in 0..count {
             // The client calls and the server is handed the CPU, then the server
             // answers and waits again, and the client is handed it back.
