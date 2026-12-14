@@ -660,6 +660,10 @@ mod machine {
         fn virt(physical: usize) -> usize {
             MEMORY.get().expect("no machine") + physical
         }
+        fn kernel_virt(physical: usize) -> usize {
+            assert!(Self::kernel_frames().contains(physical), "not in the kernel pool");
+            Self::virt(physical)
+        }
         fn frames() -> &'static FrameAllocator {
             ALLOCATOR.lock().unwrap().expect("no machine")
         }

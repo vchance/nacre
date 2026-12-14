@@ -11,8 +11,13 @@ pub trait Arch: 'static {
     /// The machine's number in an ELF header.
     const ELF_MACHINE: u16;
 
-    /// Where the kernel sees the physical address `physical`.
+    /// Where the kernel sees the physical address `physical`, for any frame.
+    /// Goes away once the kernel stops mapping all of RAM.
     fn virt(physical: usize) -> usize;
+
+    /// Where the kernel sees `physical`, a frame of the kernel pool, which it
+    /// keeps mapped. Debug builds refuse any other frame.
+    fn kernel_virt(physical: usize) -> usize;
 
     /// The allocator over this machine's sandbox memory: pages programs use.
     fn frames() -> &'static FrameAllocator;

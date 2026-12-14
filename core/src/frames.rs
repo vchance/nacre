@@ -108,6 +108,11 @@ impl FrameAllocator {
         self.base.store(base, Relaxed);
     }
 
+    /// The physical address of the first frame it covers.
+    pub fn base(&self) -> usize {
+        self.base.load(Relaxed)
+    }
+
     /// Memory at or above this address is not used.
     pub fn limit(&self) -> usize {
         self.base.load(Relaxed) + self.free.len() * 64 * PAGE
@@ -166,7 +171,7 @@ impl FrameAllocator {
         self.lowest.load(Relaxed)
     }
 
-    /// A zeroed frame, seen by the kernel through `A::virt`.
+    /// A zeroed frame.
     pub fn allocate<A: Arch>(&self) -> Option<Frame> {
         let hint = self.first.load(Relaxed);
         let start = (hint & u32::MAX as u64) as usize;
@@ -229,7 +234,7 @@ impl<A: Arch> PageList<A> {
             // SAFETY: the list frame is the kernel's own, identity mapped, and
             // `count` stays within it.
             unsafe {
-                (A::virt(pages.list.0) as *mut usize)
+                (A::kernel_virt(pages.list.0) as *mut usize)
                     .add(pages.count)
                     .write(frame.0)
             };
@@ -249,7 +254,7 @@ impl<A: Arch> PageList<A> {
     pub fn address(&self, index: usize) -> usize {
         assert!(index < self.count);
         // SAFETY: as in `allocate`; entries below `count` are written.
-        unsafe { (A::virt(self.list.0) as *const usize).add(index).read() }
+        unsafe { (A::kernel_virt(self.list.0) as *const usize).add(index).read() }
     }
 }
 
@@ -279,7 +284,7 @@ impl<A: Arch, T> FrameBox<A, T> {
             );
         }
         let frame = A::kernel_frames().allocate::<A>()?;
-        let at = A::virt(frame.0) as *mut T;
+        let at = A::kernel_virt(frame.0) as *mut T;
         // SAFETY: the frame is ours alone, mapped at `at`, and large and
         // aligned enough for a `T`, as checked above.
         unsafe { at.write(value) };
@@ -290,7 +295,10 @@ impl<A: Arch, T> FrameBox<A, T> {
     }
 
     fn physical(&self) -> usize {
-        self.at.as_ptr() as usize - A::virt(0)
+        // The pool is mapped linearly, so the offset from its first frame is
+        // the same in both.
+        let base = A::kernel_frames().base();
+        base + (self.at.as_ptr() as usize - A::kernel_virt(base))
     }
 }
 

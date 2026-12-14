@@ -36,10 +36,10 @@ pub struct AddressSpace<A: Arch> {
 
 /// # Safety
 /// `address` must be the physical address of a frame used as a page table,
-/// with no other live mutable reference to it.
+/// from the kernel pool, with no other live mutable reference to it.
 unsafe fn table<'a, A: Arch>(address: usize) -> &'a mut [u64; 512] {
-    // SAFETY: the caller's promise; the kernel sees every frame, page aligned.
-    unsafe { &mut *(A::virt(address) as *mut [u64; 512]) }
+    // SAFETY: the caller's promise; the kernel pool is mapped, page aligned.
+    unsafe { &mut *(A::kernel_virt(address) as *mut [u64; 512]) }
 }
 
 impl<A: Arch> AddressSpace<A> {

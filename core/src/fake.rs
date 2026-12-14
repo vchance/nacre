@@ -301,6 +301,15 @@ impl Arch for Fake {
         MACHINE.get().expect("no machine on this thread").0 + physical
     }
 
+    fn kernel_virt(physical: usize) -> usize {
+        let (base, _, kernel) = MACHINE.get().expect("no machine on this thread");
+        assert!(
+            kernel.contains(physical),
+            "kernel touched frame {physical:#x}, which is not in the kernel pool"
+        );
+        base + physical
+    }
+
     fn frames() -> &'static FrameAllocator {
         MACHINE.get().expect("no machine on this thread").1
     }

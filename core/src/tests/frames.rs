@@ -199,6 +199,9 @@ mod shared {
             machine();
             MACHINE.get().unwrap().0 + physical
         }
+        fn kernel_virt(physical: usize) -> usize {
+            Self::virt(physical)
+        }
         fn frames() -> &'static FrameAllocator {
             machine()
         }

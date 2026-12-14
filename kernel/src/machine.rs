@@ -19,6 +19,14 @@ impl Arch for Hw {
         physical + arch::DIRECT
     }
 
+    fn kernel_virt(physical: usize) -> usize {
+        debug_assert!(
+            crate::frames::KERNEL.contains(physical),
+            "kernel_virt of a frame outside the kernel pool: {physical:#x}"
+        );
+        physical + arch::DIRECT
+    }
+
     fn frames() -> &'static FrameAllocator {
         &crate::frames::ALLOCATOR
     }
