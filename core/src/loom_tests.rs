@@ -713,9 +713,6 @@ mod machine {
         fn deactivate_paging() {}
         fn unmapped(_: usize, _: Option<usize>) {}
         fn started(_: usize) {}
-        fn exit_detail(_: usize, _: &mut dyn core::fmt::Write) -> core::fmt::Result {
-            Ok(())
-        }
         fn now() -> u64 {
             now()
         }
@@ -1599,5 +1596,79 @@ fn loom_the_end_of_a_domain_racing_a_thread_that_finishes_on_another_core() {
         s.check_waits();
         assert!(!s.alive(t) && !s.alive(m));
         assert!(s.global().domains[d].is_none(), "freed with its last thread");
+    });
+}
+
+/// As `check_big`, with one forced preemption: a counter slot is dozens of
+/// words, each a point loom must interleave, so the models of the counters keep
+/// to what one preemption can show (a reader cut in the middle of a writer, or
+/// a writer in the middle of a reset).
+fn check_big_shallow(body: impl Fn() + Send + Sync + 'static) {
+    let body = std::sync::Arc::new(body);
+    let mut model = loom::model::Builder::new();
+    model.preemption_bound = Some(1);
+    model.max_branches = 100_000;
+    model.check(move || {
+        let body = body.clone();
+        spawn_big(move || body()).join().unwrap();
+    });
+}
+
+/// Counters (`metrics`): each core is the only writer of its own slots, and a
+/// reader that sums them sees a value that never goes down and never exceeds
+/// what was written.
+#[test]
+fn a_reader_summing_one_writer_per_core_sees_a_value_that_only_grows() {
+    use crate::metrics::Metrics;
+    use crate::scheduler::ThreadId;
+    check_big_shallow(|| {
+        let metrics = Arc::new(Metrics::new());
+        let id = ThreadId { slot: 1, generation: 1 };
+        metrics.thread_started(1, 1);
+        let writers: Vec<_> = (0..2)
+            .map(|core| {
+                let metrics = metrics.clone();
+                spawn_big(move || {
+                    metrics.cpu(core, id, 0, 10);
+                    metrics.cpu(core, id, 0, 10);
+                })
+            })
+            .collect();
+        let first = metrics.thread_cpu_ns(1);
+        let second = metrics.thread_cpu_ns(1);
+        assert!(first <= second, "the sum went down");
+        assert!(second <= 40);
+        assert_eq!(first % 10, 0, "a slot was read half written");
+        for writer in writers {
+            writer.join().unwrap();
+        }
+        assert_eq!(metrics.thread_cpu_ns(1), 40);
+    });
+}
+
+/// A slot reused while a reader sums: the reader sees the old thread's whole
+/// count, none of it, or the new thread's, never a mixture.
+#[test]
+fn a_reader_never_sees_a_mixture_of_two_threads_in_a_reused_slot() {
+    use crate::metrics::Metrics;
+    use crate::scheduler::ThreadId;
+    check_big_shallow(|| {
+        let metrics = Arc::new(Metrics::new());
+        let old = ThreadId { slot: 1, generation: 1 };
+        let new = ThreadId { slot: 1, generation: 2 };
+        metrics.thread_started(1, 1);
+        metrics.cpu(0, old, 0, 7);
+        metrics.cpu(0, old, 0, 7);
+        let writer = {
+            let metrics = metrics.clone();
+            spawn_big(move || {
+                metrics.thread_started(1, 2);
+                metrics.cpu(0, new, 0, 100);
+            })
+        };
+        let seen = metrics.thread_cpu_ns(1);
+        assert!([0, 14, 100].contains(&seen), "saw {seen}");
+        writer.join().unwrap();
+        assert_eq!(metrics.thread_cpu_ns(1), 100);
     });
 }

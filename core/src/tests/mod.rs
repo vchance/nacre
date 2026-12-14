@@ -9,6 +9,7 @@ mod frames;
 mod harness;
 mod ipc;
 mod locks;
+mod metrics;
 mod mm;
 mod object;
 mod queue;

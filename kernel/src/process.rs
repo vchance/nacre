@@ -31,6 +31,7 @@ use core::fmt::{self, Write};
 use core::sync::atomic::AtomicU64;
 use core::sync::atomic::Ordering::Relaxed;
 
+use nacre_core::metrics::CoreMetrics;
 use nacre_core::queue::RunQueues;
 use nacre_core::scheduler::{After, Event, Host, MAX_DOMAINS, MAX_THREADS, Run, ThreadId, WORDS};
 use nacre_core::shootdown::Shootdown;
@@ -52,7 +53,7 @@ pub type Scheduler = Generic<Hw>;
 /// the scheduler's `admit` refuses when it is taken, and a core has at most one
 /// thread in that moment.
 static QUEUES: RunQueues<Run<Context>, { arch::MAX_CORES }, { MAX_THREADS + arch::MAX_CORES }> =
-    RunQueues::new(arch::interrupt_core);
+    RunQueues::new(kick_core);
 /// Per core: the deadlines of the threads that blocked on it.
 static TIMERS: Timers<{ arch::MAX_CORES }, MAX_THREADS> = Timers::new();
 /// How long a thread runs before the timer takes the CPU from it, if any
@@ -62,23 +63,16 @@ const SLICE: u64 = arch::TIME_SLICE_US * 1_000;
 static WAKEUPS: [AtomicU64; arch::MAX_CORES] = [const { AtomicU64::new(0) }; arch::MAX_CORES];
 /// Which cores run each domain, and who must flush: see `Shootdown`.
 static SHOOTDOWN: Shootdown<{ arch::MAX_CORES }, MAX_DOMAINS> = Shootdown::new();
-/// Per domain: every core it has run on, one bit each, and how often the
-/// timer took the CPU from it.
-static CORES: [AtomicU64; MAX_DOMAINS] = [const { AtomicU64::new(0) }; MAX_DOMAINS];
-static PREEMPTIONS: [AtomicU64; MAX_DOMAINS] = [const { AtomicU64::new(0) }; MAX_DOMAINS];
+/// What each core counts about itself: time idle, interrupts, kicks and
+/// shootdowns. What is counted about threads and domains, and the CPU time
+/// charged to them, is in the scheduler (`Scheduler::metrics`).
+static CORE_METRICS: CoreMetrics = CoreMetrics::new();
 
-/// Prints a set of cores as "0, 2".
-struct Cores(u64);
-
-impl fmt::Display for Cores {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let mut first = true;
-        for core in (0..64).filter(|core| self.0 & (1 << core) != 0) {
-            write!(f, "{}{core}", if first { "" } else { ", " })?;
-            first = false;
-        }
-        Ok(())
-    }
+/// Interrupts `core`, so that it looks at its queue, and counts it as a kick
+/// by the core that does it.
+fn kick_core(core: usize) {
+    CORE_METRICS.kick(arch::core_id());
+    arch::interrupt_core(core);
 }
 
 /// The next thread to run from the queues, or none: an entry of a thread that
@@ -112,6 +106,14 @@ fn requeue(scheduler: &Scheduler, core: usize, run: Run<Context>) -> Option<Run<
 
 /// Each core runs this until no thread is left.
 ///
+/// CPU time is exact, not sampled: `since` is the moment up to which the thread
+/// the core holds has been charged. It is set when the core takes a thread up,
+/// moved on to the time of every trap (so the time a call takes in the kernel
+/// is charged to the thread that made it, at the next trap or when it is
+/// let go), and cleared when the core lets the thread go. The clock is
+/// `arch::now_ns`, the one deadlines use (the cycle counter, scaled), read once
+/// per trap and once more if the thread is let go after a call.
+///
 /// A core keeps a domain's tables active while it runs one of its threads and
 /// while the kernel handles their system calls; there is no switch on entering
 /// the kernel, which lives in the other half of the address space. Before it
@@ -131,12 +133,20 @@ pub fn run_core(scheduler: &Scheduler, core: usize) {
     // A thread that blocked and handed the CPU straight to its partner, and
     // is not parked yet: that waits until the partner's tables are active.
     let mut switched_from: Option<ThreadId> = None;
+    // Up to when the thread this core holds has been charged CPU time.
+    let mut since: Option<u64> = None;
+    let metrics = scheduler.metrics();
     loop {
         // After a direct switch nothing else is looked at: the next thread
         // is the partner, the queues are as they were, and no timer changed.
         if switched_from.is_none() && expire(scheduler, core) {
             // Something woke: it may run before what is running continues.
             if let Some(run) = current.take() {
+                // It is let go, and taken up again if nothing else runs.
+                if let Some(from) = since.take() {
+                    let now = arch::now_ns();
+                    metrics.cpu(core, run.id(), run.domain, now.saturating_sub(from));
+                }
                 // It may be run elsewhere once queued, so its tables go first.
                 if loaded.take().is_some() {
                     SHOOTDOWN.stopped(core, run.domain);
@@ -175,7 +185,9 @@ pub fn run_core(scheduler: &Scheduler, core: usize) {
                         None => arch::disarm_timer(),
                     }
                     armed = None;
+                    let from = arch::now_ns();
                     arch::idle();
+                    CORE_METRICS.idle(core, arch::now_ns().saturating_sub(from));
                     WAKEUPS[core].fetch_add(1, Relaxed);
                     QUEUES.idle_leave(core);
                     continue;
@@ -189,8 +201,19 @@ pub fn run_core(scheduler: &Scheduler, core: usize) {
             root,
             mut context,
         } = run;
+        let id = ThreadId {
+            slot: thread,
+            generation,
+        };
         let stale = SHOOTDOWN.enter(core, domain);
-        CORES[domain].fetch_or(1 << core, Relaxed);
+        if stale {
+            CORE_METRICS.shootdown_received(core);
+        }
+        // A thread taken up (a direct switch counted its partner already).
+        if since.is_none() {
+            metrics.ran(core, id, domain);
+            since = Some(arch::now_ns());
+        }
         if loaded != Some(domain) || stale {
             arch::paging::activate(root, tag(domain), stale);
             loaded = Some(domain);
@@ -217,13 +240,19 @@ pub fn run_core(scheduler: &Scheduler, core: usize) {
         }
         let trap = arch::run(&mut context);
         SHOOTDOWN.leave(core);
+        // Charged up to the trap, whichever it is.
+        let trapped = arch::now_ns();
+        if let Some(from) = since.replace(trapped) {
+            metrics.cpu(core, id, domain, trapped.saturating_sub(from));
+        }
         if let Trap::Interrupt = trap {
+            CORE_METRICS.interrupt(core);
             // Whether the timer was what interrupted, judged by the time it
             // was set for, which is forgotten below. If that is not known,
             // assume it was.
             let timer_fired = armed.is_none_or(|time| arch::now_ns() >= time);
             if timer_fired {
-                PREEMPTIONS[domain].fetch_add(1, Relaxed);
+                metrics.preempted(core, id, domain);
             }
             SHOOTDOWN.stopped(core, domain);
             arch::paging::deactivate();
@@ -250,11 +279,13 @@ pub fn run_core(scheduler: &Scheduler, core: usize) {
             let queue = timer_fired || QUEUES.queued(core) > 0;
             current = if !scheduler.interrupted(run.id(), queue) {
                 // A kick that was for it: it is ending, and has been ended.
+                since = None;
                 QUEUES.done();
                 None
             } else if queue {
                 // Back of its own queue, and the next piece of work, usually
                 // this thread again.
+                since = None;
                 requeue(scheduler, core, run)
             } else {
                 Some(run)
@@ -265,10 +296,6 @@ pub fn run_core(scheduler: &Scheduler, core: usize) {
             Trap::Interrupt => unreachable!("preemption is handled without the lock"),
             Trap::Fault(fault) => Event::Fault(fault),
             Trap::Syscall { number, args } => Event::Syscall { number, args },
-        };
-        let id = ThreadId {
-            slot: thread,
-            generation,
         };
         match scheduler.finish(id, context, event, core) {
             After::Continue(context) => {
@@ -283,7 +310,13 @@ pub fn run_core(scheduler: &Scheduler, core: usize) {
             After::Switch(next) => {
                 // The partner runs next, on this CPU, with no queue or timer
                 // work in between. The caller is parked once the partner's
-                // tables have replaced its own; `loaded` forces that.
+                // tables have replaced its own; `loaded` forces that. The
+                // caller is charged up to now, and the partner starts here.
+                let now = arch::now_ns();
+                if let Some(from) = since.replace(now) {
+                    metrics.cpu(core, id, domain, now.saturating_sub(from));
+                }
+                metrics.ran(core, next.id(), next.domain);
                 SHOOTDOWN.stopped(core, domain);
                 loaded = None;
                 switched_from = Some(id);
@@ -292,6 +325,9 @@ pub fn run_core(scheduler: &Scheduler, core: usize) {
             After::Stop => {
                 // Before it is parked, which is when another core may start to
                 // run it, or end it and free its tables.
+                if let Some(from) = since.take() {
+                    metrics.cpu(core, id, domain, arch::now_ns().saturating_sub(from));
+                }
                 SHOOTDOWN.stopped(core, domain);
                 arch::paging::deactivate();
                 loaded = None;
@@ -394,13 +430,13 @@ impl Host for Hw {
     }
 
     fn unmapped(domain: usize, _current: Option<usize>) {
-        SHOOTDOWN.shootdown(domain, arch::core_id(), arch::interrupt_core);
+        let core = arch::core_id();
+        CORE_METRICS.shootdown_sent(core);
+        SHOOTDOWN.shootdown(domain, core, kick_core);
     }
 
     fn started(domain: usize) {
         SHOOTDOWN.reset(domain);
-        CORES[domain].store(0, Relaxed);
-        PREEMPTIONS[domain].store(0, Relaxed);
     }
 
     fn now() -> u64 {
@@ -411,7 +447,7 @@ impl Host for Hw {
         // This core is in the kernel, and sees what it marked at its next
         // entry; it is not running the thread.
         if core != arch::core_id() {
-            arch::interrupt_core(core);
+            kick_core(core);
         }
     }
 
@@ -429,11 +465,5 @@ impl Host for Hw {
                 epoch,
             },
         );
-    }
-
-    fn exit_detail(domain: usize, out: &mut dyn fmt::Write) -> fmt::Result {
-        let preemptions = PREEMPTIONS[domain].load(Relaxed);
-        let cores = Cores(CORES[domain].load(Relaxed));
-        write!(out, "preempted {preemptions} times, ran on cores {cores}")
     }
 }

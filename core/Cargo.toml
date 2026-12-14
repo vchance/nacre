@@ -10,6 +10,14 @@ abi = { path = "../abi" }
 [features]
 # A simulated machine (`fake`), for tests and fuzzing from other crates.
 fake = []
+# Compiles the counters' increments out (`metrics`), for the benchmark that
+# measures what they cost. Never set in the kernel.
+no-metrics = []
+
+[[bench]]
+name = "ipc_round_trip"
+harness = false
+required-features = ["fake"]
 
 [dev-dependencies]
 proptest = "1"
