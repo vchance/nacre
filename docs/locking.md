@@ -1,6 +1,6 @@
 # Fine-grained locking
 
-Status: proposed, 2026-12-14. Design only; nothing here is built. Implements the
+Status: accepted 2026-12-14 (section 16). Design only; nothing here is built. Implements the
 owner's decision to scale the kernel's lock use, with memory allocation first.
 Numbers marked *estimate* are derived, not measured. Claims about other systems
 are cited in section 12; what could not be checked is marked **(unverified)**.
@@ -522,14 +522,14 @@ stage whose "after" numbers say the next is not worth it.
 
 | Stage | What | Calls that leave the exclusive mode |
 |---|---|---|
-| 0 | Lock metrics, the `scale` program, the "before" numbers. The core cap raised to 64, which the masks already allow, so there is something to measure on. | none |
+| 0 | Lock metrics, the `scale` program, the "before" numbers. No core limit: per-core blocks and core sets sized at boot (section 9). | none |
 | 1 | Zeroing outside the lock: an `ALLOCATE` step lets go of the global lock, claims and zeroes, takes it again to record. The lock-free bitmap with summaries, per-core cursors and batch claims (with the parallel branch). | none; `ALLOCATE` holds the lock for microseconds less a chunk |
 | 2 | The world lock, every non-IPC call exclusive. Per-core capability ids and "current" call; atomic slot pools. | none: same behaviour, new mechanism |
 | 3 | Budget locks, atomic reference counts, object ids from frame numbers. | `ALLOCATE`, `CREATE`, `SPLIT` |
 | 4 | Domain locks; one shootdown a hold. | `MAP`, `WRITE`'s copy, `DOMAIN_INFO`, `CONTEXT_SET`, `CONTEXT_BIND`, `DOMAIN_CEILING`, `THREAD_CREATE`, `THREAD_START`, `THREAD_STOP` |
 | 5 | Holders locks, object roots, mappings as nodes, condemned capabilities. | `DERIVE`, `DELETE`, `MAP_INTO`, `DOMAIN_GIVE`, `FAULT_HANDLER`, IPC with capabilities, `REVOKE` |
 | 6 | Teardown, domain end and fault delivery as shared steps. | `DESTROY`, `EXIT`, `DOMAIN_END`, `THREAD_EXIT`, `DOMAIN_CREATE`, faults |
-| 7 | Per-core blocks and core sets sized at boot: no core limit. | none |
+| 7 | (moved to stage 0) | |
 
 Stage 1 alone removes the largest single hold on the allocation path, and is a
 small change. Stages 3 and 4 give the owner's option. Stages 5 and 6 are the
@@ -574,48 +574,19 @@ listed in the order taken; "then" means nested.
 - Growing the fixed tables (16 domains, 32 slots, 64 threads). Section 5 notes
   the one place this design depends on them.
 
-## 16. Questions for the owner
+## 16. Decisions (owner, 2026-12-14)
 
-1. **How far to go.**
-   (a) Stage 1 only: zeroing out of the lock, one lock otherwise, as seL4 does.
-   (b) Through stage 4: budgets, address spaces and tables split; revocation
-   and teardown exclusive. This is the option you were told about.
-   (c) Through stage 6: revocation and teardown under per-object locks; the
-   exclusive mode only for boot, devices and the stuck-fault search.
-   *Recommended: (c) as the plan, decided stage by stage on the numbers.*
-   Teardown is how every sandbox ends, so under (b) it becomes the one lock
-   again.
+These settle the questions of this note and override the text above where they
+differ.
 
-2. **Per-core page caches.**
-   (a) None: per-core cursors and batch claims on the lock-free bitmap.
-   (b) Per-core lists of free frames, as Linux has.
-   (c) (a) now, and a small per-core stash for the kernel pool only if stage 1's
-   numbers show single-frame allocation contending.
-   *Recommended: (c).* The bitmap has no lock for a cache to avoid, and caches
-   strand memory and blur the free count.
-
-3. **Dead capabilities after teardown.** With the tree kept per object, a dead
-   capability has no tree.
-   (a) Accept: `REVOKE` of a dead capability does nothing more; holders of dead
-   copies delete their own.
-   (b) Keep today's behaviour with one "graveyard" lock for dead capabilities'
-   links.
-   *Recommended: (a).* A dead capability already gives no access; (b) brings
-   back a lock every sandbox's end would touch.
-
-4. **The core limit.**
-   (a) 64 at stage 0 (the masks allow it), sized at boot at stage 7.
-   (b) Sized at boot at once, before any locking work.
-   (c) A larger constant (256) and no stage 7.
-   *Recommended: (a).* It gives cores to measure on at once and leaves the
-   larger change until the locks can use them.
-
-5. **Where to measure past the host's cores.** HVF on the development machine
-   stops at its core count and is noisy.
-   (a) A rented Arm server with KVM (16 to 64 cores) for the stage 0 run and
-   after each stage.
-   (b) The development machine only, up to its cores, and trust the trend.
-   (c) (b) now, (a) once before stage 5.
-   *Recommended: (c).* Stages 1 to 4 should show on 8 cores; the case for
-   stages 5 and 6 is a many-core one and should be seen there before they are
-   built.
+1. **The whole plan, stage by stage**, revocation and teardown included; each
+   stage is decided on its measurements.
+2. **Per-core page caches only if measured**: start with per-core cursors and
+   batch claims.
+3. **`REVOKE` of a dead capability no longer removes dead copies** in other
+   programs; holders delete their own.
+4. **No core limit at once**, not 64 first: per-core blocks and core sets are
+   sized at boot in stage 0 (the work of stage 7). ARM beyond 8 cores still
+   needs a GICv3 driver.
+5. **Measure on the development machine now**, and on a rented many-core Arm
+   server once before stage 5.
