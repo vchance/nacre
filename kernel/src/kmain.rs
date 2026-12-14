@@ -23,6 +23,8 @@ mod programs {
         };
     }
     pub const ROOT: &[u8] = program!("root");
+    /// The tests' programs.
+    #[cfg(not(feature = "shell"))]
     pub const IMAGES: [(&str, &[u8]); 12] = [
         ("producer", program!("producer")),
         ("consumer", program!("consumer")),
@@ -36,6 +38,18 @@ mod programs {
         ("threads", program!("threads")),
         ("lodger", program!("lodger")),
         ("serial", program!("serial")),
+    ];
+    /// The console, the shell and what it can run (docs/terminal.md). The
+    /// root task starts the shell when there is one.
+    #[cfg(feature = "shell")]
+    pub const IMAGES: [(&str, &[u8]); 7] = [
+        ("console", program!("console")),
+        ("shell", program!("shell")),
+        ("demo", program!("demo")),
+        ("hog", program!("hog")),
+        ("clock", program!("clock")),
+        ("heap", program!("heap")),
+        ("spinner", program!("spinner")),
     ];
 }
 
@@ -124,15 +138,31 @@ fn start_root(scheduler: &Scheduler) {
     use abi::boot::{
         CONTROL_SLOT, ENTRY_WORDS, HEADER_WORDS, IMAGE_SLOTS, INFO_SLOT, MAGIC, MAX_IMAGES,
     };
+    // With the shell, the root task also gets the device tree, if the machine
+    // has one, as if it were an image: it finds the serial port in it.
+    #[cfg(feature = "shell")]
+    const COUNT: usize = programs::IMAGES.len() + 1;
+    #[cfg(not(feature = "shell"))]
     const COUNT: usize = programs::IMAGES.len();
+    #[cfg(feature = "shell")]
+    let images = {
+        let tree = arch::device_tree();
+        let mut images: [(&str, &[u8]); COUNT] = [("devicetree", tree); COUNT];
+        images[..COUNT - 1].copy_from_slice(&programs::IMAGES);
+        images
+    };
+    #[cfg(not(feature = "shell"))]
+    let images = programs::IMAGES;
+    // A machine without a tree has one entry fewer.
+    let count = images.iter().filter(|(_, image)| !image.is_empty()).count();
     const _: () = assert!(COUNT <= MAX_IMAGES);
     const _: () = assert!(INFO_SLOT == 0 && CONTROL_SLOT == 1 && IMAGE_SLOTS == 2);
 
     let mut info = [0u64; HEADER_WORDS + COUNT * ENTRY_WORDS];
-    info[..HEADER_WORDS].copy_from_slice(&[MAGIC, kmain as *const () as u64, COUNT as u64]);
+    info[..HEADER_WORDS].copy_from_slice(&[MAGIC, kmain as *const () as u64, count as u64]);
     // The information is in slot 0, the device control in slot 1, and the
     // images it lists in the slots from 2 upwards.
-    for (i, (name, image)) in programs::IMAGES.iter().enumerate() {
+    for (i, (name, image)) in images.iter().take(count).enumerate() {
         let [low, high] = abi::pack_name(name);
         let entry = HEADER_WORDS + i * ENTRY_WORDS;
         info[entry..entry + ENTRY_WORDS].copy_from_slice(&[
@@ -154,7 +184,9 @@ fn start_root(scheduler: &Scheduler) {
             }
             let bytes: &[u8] = match slot {
                 INFO_SLOT => &bytes,
-                _ => programs::IMAGES[slot - IMAGE_SLOTS].1,
+                // An entry with nothing in it is not listed; its slot holds
+                // a page of zeroes, so that there is no hole.
+                _ => Some(images[slot - IMAGE_SLOTS].1).filter(|b| !b.is_empty()).unwrap_or(&[0]),
             };
             let object =
                 Object::memory_holding(bytes).expect("out of memory for the boot images");

@@ -8,6 +8,9 @@ a GPT disk image whose EFI system partition holds EFI/BOOT/BOOTX64.EFI. Logs go
 to target/matrix/<name>.log. Machines marked "not yet supported" are run to see
 how they fail; their failure does not fail the matrix.
 
+Each machine is also booted with the kernel built with the shell, and typed at
+through its serial port (`SCRIPT`).
+
 macOS only for now: the stick image is made with hdiutil.
 """
 
@@ -39,6 +42,15 @@ X86_KERNEL = os.path.join(ROOT, "target", X86_TARGET, "debug", "kernel.efi")
 X86_KERNEL_RELEASE = os.path.join(ROOT, "target", X86_TARGET, "release", "kernel.efi")
 STICK = os.path.join(OUT, "stick.img")
 STICK_RELEASE = os.path.join(OUT, "stick-release.img")
+# The kernels built with the shell, in a target directory of their own, and
+# what is made from them.
+SHELL_TARGET = os.path.join(ROOT, "target", "shell")
+
+
+def shell_file(path):
+    """The file a machine boots, as made for the kernel with the shell."""
+    name, extension = os.path.splitext(os.path.basename(path))
+    return os.path.join(OUT, f"{name}-shell{extension}")
 MAX_CORES = 8
 
 ESP_TYPE = uuid.UUID("c12a7328-f81f-11d2-ba4b-00a0c93ec93b")
@@ -57,8 +69,14 @@ def build():
     # machines boot them too.
     for flags in ([], ["--release"]):
         for target in (ARM_TARGET, X86_TARGET):
-            subprocess.run(["cargo", "build", "-q", "-p", "kernel", "--target", target, *flags],
+            build_one = ["cargo", "build", "-q", "-p", "kernel", "--target", target, *flags]
+            subprocess.run(build_one, cwd=ROOT, check=True)
+            subprocess.run([*build_one, "--features", "shell", "--target-dir", SHELL_TARGET],
                            cwd=ROOT, check=True)
+
+
+def in_shell_target(kernel):
+    return os.path.join(SHELL_TARGET, os.path.relpath(kernel, os.path.join(ROOT, "target")))
 
 
 def make_arm_files():
@@ -67,6 +85,9 @@ def make_arm_files():
     for kernel, image in ((ARM_KERNEL, ARM_IMAGE), (ARM_KERNEL_RELEASE, ARM_IMAGE_RELEASE)):
         subprocess.run([sys.executable, os.path.join(ROOT, "scripts", "make-image.py"), kernel, image],
                        check=True)
+    for kernel, image in ((ARM_KERNEL, ARM_IMAGE), (ARM_KERNEL_RELEASE, ARM_IMAGE_RELEASE)):
+        subprocess.run([sys.executable, os.path.join(ROOT, "scripts", "make-image.py"),
+                        in_shell_target(kernel), shell_file(image)], check=True)
     subprocess.run(["dtc", "-q", "-I", "dts", "-O", "dtb", "-o", RASPI_DTB,
                     os.path.join(ROOT, "scripts", "raspi4b.dts")], check=True)
 
@@ -173,6 +194,111 @@ def machines():
         arm("arm-raspi4b", 4, machine="raspi4b", cpu="cortex-a72", memory="2G",
             note="Raspberry Pi 4: starts at EL2, spin-table cores, device tree from x0"),
     ]
+
+
+def shell_machine(machine):
+    """The same machine booting the kernel with the shell."""
+    command = machine["command"]
+    for path in (ARM_IMAGE, ARM_IMAGE_RELEASE, STICK, STICK_RELEASE):
+        command = [a.replace(path, shell_file(path)) for a in command]
+    return dict(machine, name=machine["name"] + "-shell", command=command, shell=True,
+                note="types at the shell")
+
+
+# What is typed into the serial port, each after what it waits for has been
+# printed since the last thing typed. `cargo arm-shell` shows the same by hand.
+SCRIPT = [
+    (["nacre shell; type help", "> "], "help\r"),
+    (["run <name>  start a program", "stats       counters", "> "], "list\r"),
+    (["programs:", "  demo", "  hog", "running:", "> "], "run demo\r"),
+    (["started 1", "demo: type a line: "], "hello there\r"),
+    (["demo: you typed: hello there", "> "], "run hog\r"),
+    (["hog: I will not let go"], "\x03"),
+    (["console taken back: 2 is still running", "> "], "list\r"),
+    (["  2 hog", "> "], "end 2\r"),
+    (["ended 2", "> "], "run spinner\r"),
+    # The spinner may be done before the key; either way the prompt comes back.
+    (["started 3", "> "], "run clock\r"),
+    (["clock: timed out after", "> "], "frobnicate\r"),
+    (["unknown command; try help", "> "], "abandoned\x03"),
+    (["> "], "run demo\r"),
+    (["demo: type a line: "], "\x03"),
+    (["console taken back: 5 has ended", "> "], "stats\r"),
+    (["programs: 5 started, 5 ended, 0 refused", "console take-backs on interrupt: ",
+      "resets", "> "], "run hog\r"),
+]
+# Programs that stay use up the shell's budget: seven fit, the eighth is
+# refused, and the shell carries on.
+for number in range(6, 13):
+    SCRIPT += [
+        (["hog: I will not let go"], "\x03"),
+        ([f"console taken back: {number} is still running", "> "], "run hog\r"),
+    ]
+SCRIPT += [(["no room to start it", "> "], None)]
+
+
+def find(text, want, start=0):
+    """Where `want` ends in `text` from `start`, or -1.
+
+    The kernel writes to the serial port the console driver writes to
+    (docs/terminal.md), so on several cores either's line can have the other's
+    bytes in the middle of it. A long enough string is therefore also found
+    with up to 160 other characters inside it.
+    """
+    at = text.find(want, start)
+    if at >= 0:
+        return at + len(want)
+    if len(want) < 12:
+        return -1
+    first = text.find(want[0], start)
+    while first >= 0:
+        end = first + 1
+        for character in want[1:]:
+            end = text.find(character, end, first + len(want) + 160) + 1
+            if end == 0:
+                break
+        else:
+            return end
+        first = text.find(want[0], first + 1)
+    return -1
+
+
+def type_script(process, log, timeout):
+    """Carries out SCRIPT; returns the problem, or None."""
+    start = time.monotonic()
+    seen = 0
+    for expected, typed in SCRIPT:
+        for want in expected:
+            while True:
+                with open(log, "rb") as f:
+                    text = f.read().decode("utf-8", "replace").replace("\r", "").replace("\0", "")
+                end = find(text, want, seen)
+                if end >= 0:
+                    seen = end
+                    break
+                if PANIC.search(text):
+                    return f"saw '{PANIC.search(text).group(0)}'"
+                if process.poll() is not None or time.monotonic() - start > timeout:
+                    return f"no '{want}' after typing"
+                time.sleep(0.05)
+        if typed is not None:
+            process.stdin.write(typed.encode())
+            process.stdin.flush()
+    return None
+
+
+def check_shell(text, problem):
+    problems = [problem] if problem else []
+    if PANIC.search(text):
+        problems.append(f"saw '{PANIC.search(text).group(0)}'")
+    for wrong in ("WRONG", "[kernel] console killed", "[kernel] shell killed"):
+        if wrong in text:
+            problems.append(f"saw '{wrong}'")
+    for line in ("hog: the console was taken back", "[kernel] root exited",
+                 "[kernel] demo exited", "[kernel] hog ended by another"):
+        if find(text, line) < 0:
+            problems.append(f"missing '{line}'")
+    return problems
 
 
 # `could not start` is the kernel's (for the root task) or root's (for a program).
@@ -302,10 +428,15 @@ def run(machine, attempt, timeout):
     name = machine["name"] + (f"-{attempt}" if attempt else "")
     log = os.path.join(OUT, name + ".log")
     start = time.monotonic()
+    shell = machine.get("shell", False)
+    problem = None
     with open(log, "wb") as out:
-        process = subprocess.Popen(machine["command"], stdin=subprocess.DEVNULL, stdout=out,
+        stdin = subprocess.PIPE if shell else subprocess.DEVNULL
+        process = subprocess.Popen(machine["command"], stdin=stdin, stdout=out,
                                    stderr=subprocess.STDOUT)
-        while time.monotonic() - start < timeout:
+        if shell:
+            problem = type_script(process, log, timeout)
+        while not shell and time.monotonic() - start < timeout:
             time.sleep(0.25)
             with open(log, "rb") as f:
                 text = f.read().decode("utf-8", "replace")
@@ -317,7 +448,10 @@ def run(machine, attempt, timeout):
     seconds = time.monotonic() - start
     with open(log, "rb") as f:
         text = f.read().decode("utf-8", "replace").replace("\r", "").replace("\0", "")
-    problems = check(text, machine["cores"], "qemu-system-aarch64" in machine["command"])
+    if shell:
+        problems = check_shell(text, problem)
+    else:
+        problems = check(text, machine["cores"], "qemu-system-aarch64" in machine["command"])
     if seconds >= timeout:
         problems.insert(0, f"timed out after {timeout} s")
     return dict(name=name, machine=machine, problems=problems, seconds=seconds, log=log)
@@ -336,8 +470,12 @@ def main():
         build()
     make_stick()
     make_stick(X86_KERNEL_RELEASE, STICK_RELEASE)
+    for kernel, stick in ((X86_KERNEL, STICK), (X86_KERNEL_RELEASE, STICK_RELEASE)):
+        make_stick(in_shell_target(kernel), shell_file(stick))
     make_arm_files()
-    chosen = [m for m in machines() if not args.only or args.only in m["name"]]
+    everything = machines()
+    everything += [shell_machine(m) for m in everything if m["supported"]]
+    chosen = [m for m in everything if not args.only or args.only in m["name"]]
     work = [(m, a if args.repeat > 1 else 0) for m in chosen for a in range(1, args.repeat + 1)]
     with concurrent.futures.ThreadPoolExecutor(args.jobs) as pool:
         # A machine expected to fail is not worth waiting long for.

@@ -4,6 +4,9 @@ version = "0.1.0"
 edition = "2024"
 
 [features]
+# Start the interactive shell on the serial port instead of the test programs
+# (docs/terminal.md): `cargo arm-shell` or `cargo x86-shell`.
+shell = []
 # Trigger faults at boot to exercise the handler.
 fault-test = []
 # Overflow the stack at boot to exercise the guard page.
@@ -24,3 +27,4 @@ bench = false
 [dependencies]
 abi = { path = "../abi" }
 nacre-core = { path = "../core" }
+fdt = { path = "../fdt" }

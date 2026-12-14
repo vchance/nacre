@@ -1,0 +1,75 @@
+//! The boot information the kernel gives the root task (`abi::boot`), which the
+//! root task passes on to the shell: the images, mapped, by name.
+
+use abi::boot::{ENTRY_WORDS, HEADER_WORDS, INFO_SLOT, MAGIC, MAX_IMAGES};
+
+use crate::{Error, map};
+
+/// Where the boot information is mapped, and then the images, each in a region
+/// of its own of the largest size a memory object has.
+const INFO: usize = 0x4000_9000_0000;
+const IMAGES: usize = INFO + REGION;
+const REGION: usize = 512 * 4096;
+
+/// What the kernel handed over.
+pub struct Boot {
+    /// The address of kernel code, for the intruder to try to read.
+    pub kernel: u64,
+    images: [(&'static [u8], &'static [u8], u64); MAX_IMAGES],
+    count: usize,
+}
+
+impl Boot {
+    /// Maps the information in slot `INFO_SLOT` and the images it lists, which
+    /// are in the slots it says. Once only.
+    pub fn read() -> Result<Boot, Error> {
+        map(INFO_SLOT as u64, INFO)?;
+        // SAFETY: the page was just mapped read-only, and nothing writes it
+        // while this program holds it.
+        let info = unsafe { core::slice::from_raw_parts(INFO as *const u64, 4096 / 8) };
+        if info[0] != MAGIC || info[2] > MAX_IMAGES as u64 {
+            return Err(Error::Invalid);
+        }
+        let mut boot = Boot {
+            kernel: info[1],
+            images: [(&[], &[], 0); MAX_IMAGES],
+            count: info[2] as usize,
+        };
+        for i in 0..boot.count {
+            let entry = HEADER_WORDS + i * ENTRY_WORDS;
+            let (length, slot) = (info[entry + 2] as usize, info[entry + 3]);
+            if length > REGION {
+                return Err(Error::Invalid);
+            }
+            let at = IMAGES + i * REGION;
+            map(slot, at)?;
+            // SAFETY: the two name words are part of the page above, which
+            // stays mapped.
+            let name = unsafe {
+                core::slice::from_raw_parts((INFO + entry * 8) as *const u8, abi::NAME_BYTES)
+            };
+            let name = name.split(|&b| b == 0).next().unwrap_or(&[]);
+            // SAFETY: the image was just mapped read-only for at least
+            // `length` bytes, and nothing writes it.
+            let image = unsafe { core::slice::from_raw_parts(at as *const u8, length) };
+            boot.images[i] = (name, image, slot);
+        }
+        Ok(boot)
+    }
+
+    /// The image of the program `name`; empty, which no loader accepts, if the
+    /// kernel has none by that name.
+    pub fn image(&self, name: &str) -> &'static [u8] {
+        self.images[..self.count]
+            .iter()
+            .find(|(n, ..)| *n == name.as_bytes())
+            .map_or(&[], |&(_, image, _)| image)
+    }
+
+    /// The name and slot of each image, in the order listed.
+    pub fn entries(&self) -> impl Iterator<Item = (&'static str, u64)> + '_ {
+        self.images[..self.count]
+            .iter()
+            .map(|&(name, _, slot)| (core::str::from_utf8(name).unwrap_or("?"), slot))
+    }
+}

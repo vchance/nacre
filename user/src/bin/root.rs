@@ -6,20 +6,20 @@
 #![no_std]
 #![no_main]
 
-use abi::boot::{CONTROL_SLOT, ENTRY_WORDS, HEADER_WORDS, INFO_SLOT, MAGIC, MAX_IMAGES};
+use abi::boot::{CONTROL_SLOT, INFO_SLOT};
+use user::boot::Boot;
+#[cfg(target_arch = "aarch64")]
+use user::device_memory;
 use user::link::lodger::{HELLO, LOAN, REPORT, TAKEN};
-use user::rights::{ALL, CONTROL, GRANT, RECEIVE, SEND, SPEND};
+#[cfg(target_arch = "x86_64")]
+use user::ports_create;
+use user::rights::{ALL, CONTROL, GRANT, READ, RECEIVE, SEND, SPEND};
 use user::spawn::{Give, Program, spawn};
 use user::{
     BUDGET, Error, Message, allocate, clock, create_endpoint, create_notification, create_reply,
-    delete, derive, domain_end, domain_info, map, println, receive, reply, revoke, split,
+    delete, derive, domain_end, domain_info, interrupt_create, println, receive, reply, revoke,
+    split,
 };
-
-/// Where the boot information is mapped, and then the images, each in a region
-/// of its own of the largest size a memory object has.
-const INFO: usize = 0x4000_9000_0000;
-const IMAGES: usize = INFO + REGION;
-const REGION: usize = 512 * 4096;
 
 /// Pages each program may have the kernel use for it: 4 MiB.
 const PAGES: usize = 1024;
@@ -35,61 +35,6 @@ const CLIENTS: u64 = 4;
 const CLIENT_BADGE: u64 = 0xc11e_0000;
 
 user::program!(main);
-
-/// What the kernel handed over.
-struct Boot {
-    /// The address of kernel code, for the intruder to try to read.
-    kernel: u64,
-    images: [(&'static [u8], &'static [u8]); MAX_IMAGES],
-    count: usize,
-}
-
-impl Boot {
-    /// Maps the information and the images it lists.
-    fn read() -> Result<Boot, Error> {
-        map(INFO_SLOT as u64, INFO)?;
-        // SAFETY: the page was just mapped read-only, and nothing writes it
-        // while this program holds it.
-        let info = unsafe { core::slice::from_raw_parts(INFO as *const u64, 4096 / 8) };
-        if info[0] != MAGIC || info[2] > MAX_IMAGES as u64 {
-            return Err(Error::Invalid);
-        }
-        let mut boot = Boot {
-            kernel: info[1],
-            images: [(&[], &[]); MAX_IMAGES],
-            count: info[2] as usize,
-        };
-        for i in 0..boot.count {
-            let entry = HEADER_WORDS + i * ENTRY_WORDS;
-            let (length, slot) = (info[entry + 2] as usize, info[entry + 3]);
-            if length > REGION {
-                return Err(Error::Invalid);
-            }
-            let at = IMAGES + i * REGION;
-            map(slot, at)?;
-            // SAFETY: the two name words are part of the page above, which
-            // stays mapped.
-            let name = unsafe {
-                core::slice::from_raw_parts((INFO + entry * 8) as *const u8, abi::NAME_BYTES)
-            };
-            let name = name.split(|&b| b == 0).next().unwrap_or(&[]);
-            // SAFETY: the image was just mapped read-only for at least
-            // `length` bytes, and nothing writes it.
-            let image = unsafe { core::slice::from_raw_parts(at as *const u8, length) };
-            boot.images[i] = (name, image);
-        }
-        Ok(boot)
-    }
-
-    /// The image of the program `name`; empty, which no loader accepts, if the
-    /// kernel has none by that name.
-    fn image(&self, name: &str) -> &'static [u8] {
-        self.images[..self.count]
-            .iter()
-            .find(|(n, _)| *n == name.as_bytes())
-            .map_or(&[], |&(_, image)| image)
-    }
-}
 
 const fn give(from: u64, to: u64, rights: u64, badge: u64) -> Give {
     Give {
@@ -117,7 +62,7 @@ fn start(
             return None;
         }
     };
-    let mut gives = [give(budget, abi::BUDGET_SLOT as u64, SPEND, 0); 8];
+    let mut gives = [give(budget, abi::BUDGET_SLOT as u64, SPEND, 0); abi::SLOTS];
     gives[..capabilities.len()].copy_from_slice(capabilities);
     let program = Program {
         name,
@@ -212,6 +157,57 @@ fn serial(boot: &Boot) -> Result<(), &'static str> {
     delete(child).map_err(|_| "could not delete")
 }
 
+/// Pages of the console and of the shell, which pays for what it runs.
+const CONSOLE_PAGES: usize = 256;
+const SHELL_PAGES: usize = 4096;
+
+/// The serial port: its registers or ports, its interrupt line and the
+/// argument the console gets, the first port (0 for registers).
+#[cfg(target_arch = "aarch64")]
+fn serial_port(boot: &Boot) -> Result<(u64, u64, u64), &'static str> {
+    // The console's UART, as the device tree names it.
+    let tree = boot.image("devicetree");
+    let (base, line) = fdt::console_uart(tree).ok_or("no serial port in the device tree")?;
+    let memory = device_memory(CONTROL_SLOT as u64, base, 1).map_err(|_| "no registers")?;
+    let interrupt =
+        interrupt_create(CONTROL_SLOT as u64, u64::from(line)).map_err(|_| "no interrupt")?;
+    Ok((memory, interrupt, 0))
+}
+
+#[cfg(target_arch = "x86_64")]
+fn serial_port(_: &Boot) -> Result<(u64, u64, u64), &'static str> {
+    // COM1 and its ISA interrupt, which are fixed on a PC: no ACPI tables are
+    // read (docs/devices.md).
+    const PORT: u16 = 0x3f8;
+    const LINE: u64 = 4;
+    let ports = ports_create(CONTROL_SLOT as u64, PORT, 8).map_err(|_| "no ports")?;
+    let interrupt = interrupt_create(CONTROL_SLOT as u64, LINE).map_err(|_| "no interrupt")?;
+    Ok((ports, interrupt, u64::from(PORT)))
+}
+
+/// Starts the console and the shell (docs/terminal.md). The shell gets the
+/// images, in the slots the boot information names, and the console.
+fn interactive(boot: &Boot) -> Result<(), &'static str> {
+    let (device, interrupt, argument) = serial_port(boot)?;
+    let service = create_endpoint(BUDGET).map_err(|_| "no endpoint")?;
+    let capabilities = [
+        give(device, user::link::console::DEVICE, ALL, 0),
+        give(interrupt, user::link::console::INTERRUPT, CONTROL, 0),
+        give(service, user::link::console::SERVICE, RECEIVE, 0),
+    ];
+    start(boot, "console", argument, &capabilities, CONSOLE_PAGES).ok_or("no console")?;
+    // The information, the console and the images.
+    let mut capabilities = [give(INFO_SLOT as u64, INFO_SLOT as u64, READ, 0); abi::SLOTS - 1];
+    capabilities[1] = give(service, user::link::shell::CONSOLE, SEND | GRANT, 0);
+    let mut count = 2;
+    for (_, slot) in boot.entries() {
+        capabilities[count] = give(slot, slot, READ, 0);
+        count += 1;
+    }
+    start(boot, "shell", 0, &capabilities[..count], SHELL_PAGES).ok_or("no shell")?;
+    Ok(())
+}
+
 /// What the programs are wired with: the slots of this program's objects.
 struct Wires {
     channel: u64,
@@ -239,6 +235,13 @@ fn main(_: usize) {
             return;
         }
     };
+    // A kernel built with the shell has a shell image and none of the tests'.
+    if !boot.image("shell").is_empty() {
+        if let Err(what) = interactive(&boot) {
+            println!("root: could not start the shell: {what}");
+        }
+        return;
+    }
     // Before anything else runs, so that a domain slot is certainly free.
     match lodger(&boot) {
         Ok(()) => println!("root: lodger was lent an endpoint, had it revoked and was ended"),

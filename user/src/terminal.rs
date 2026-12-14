@@ -1,0 +1,135 @@
+//! The console protocol (docs/terminal.md) over this program's system calls:
+//! the conversion of messages both sides need, and the client.
+
+use console::protocol::{self, Reply, Request, writes};
+
+use crate::{Error, Message, NEVER, NO_SLOT, call};
+
+/// The badge of the capability a parent lends: what it is derived with. The
+/// console takes a `Watch` through a capability with no badge as the lender's
+/// own, which the interrupt key always signals (docs/terminal.md).
+pub const LENT: u64 = 1;
+/// The lender's request for the console's counters, outside the protocol: the
+/// answer has the same label and the words bytes in, bytes out, input dropped
+/// and resets.
+pub const STATS: u32 = 1;
+
+/// A protocol message as a message to send, carrying the capability in `cap`.
+pub fn to_message(m: &protocol::Message, cap: Option<u64>) -> Message {
+    let message = Message::new(m.info as u32, m.words);
+    match cap {
+        Some(slot) if m.caps == 1 => message.with_capabilities(&[slot as u16], false),
+        _ => message,
+    }
+}
+
+/// A message received, as the protocol sees it, and the slot of the capability
+/// that came with it.
+pub fn from_message(m: &Message) -> (protocol::Message, Option<u64>) {
+    let cap = (m.slots[0] != NO_SLOT).then_some(u64::from(m.slots[0]));
+    let message = protocol::Message {
+        info: u64::from(m.label),
+        words: m.words,
+        caps: u8::from(cap.is_some()),
+    };
+    (message, cap)
+}
+
+/// What a read gave.
+#[derive(Clone, Copy, Debug)]
+pub enum Input {
+    /// A line ending in `\n`, or part of one.
+    Data(protocol::Chunk),
+    /// The user's end of input.
+    End,
+    /// The interrupt key.
+    Interrupted,
+}
+
+/// A console held by capability.
+#[derive(Clone, Copy)]
+pub struct Client {
+    pub endpoint: u64,
+}
+
+/// Why a console call failed: the call itself, as when the console was taken
+/// back, or the console refused it.
+#[derive(Clone, Copy, Debug)]
+pub enum Failed {
+    Call(Error),
+    Refused(protocol::Error),
+    Garbled,
+}
+
+impl Client {
+    fn ask(&self, request: Request, cap: Option<u64>) -> Result<Reply, Failed> {
+        let message = to_message(&request.encode(), cap);
+        let answer = call(self.endpoint, &message, 0, NEVER).map_err(Failed::Call)?;
+        match Reply::decode(&from_message(&answer).0) {
+            Ok(Reply::Failed { error, .. }) => Err(Failed::Refused(error)),
+            Ok(reply) => Ok(reply),
+            Err(_) => Err(Failed::Garbled),
+        }
+    }
+
+    pub fn write(&self, bytes: &[u8]) -> Result<(), Failed> {
+        for request in writes(bytes) {
+            let Request::Write(chunk) = request else {
+                continue;
+            };
+            let mut rest = chunk.as_bytes();
+            while !rest.is_empty() {
+                match self.ask(Request::Write(protocol::Chunk::take(rest)), None)? {
+                    // Fewer than asked: the console's buffer is full.
+                    Reply::Written(n) => rest = &rest[usize::from(n).min(rest.len())..],
+                    _ => return Err(Failed::Garbled),
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub fn read(&self) -> Result<Input, Failed> {
+        let max = protocol::DATA as u8;
+        match self.ask(Request::Read { max }, None)? {
+            Reply::Input {
+                interrupted: true, ..
+            } => Ok(Input::Interrupted),
+            Reply::Input { end: true, .. } => Ok(Input::End),
+            Reply::Input { data, .. } => Ok(Input::Data(data)),
+            _ => Err(Failed::Garbled),
+        }
+    }
+
+    /// Registers the notification in `notification` for the interrupt key,
+    /// with `bits`.
+    pub fn watch(&self, notification: u64, bits: u64) -> Result<(), Failed> {
+        let request = Request::Watch {
+            interrupt: bits,
+            size: 0,
+        };
+        self.ask(request, Some(notification)).map(drop)
+    }
+
+    pub fn reset(&self) -> Result<(), Failed> {
+        self.ask(Request::Reset, None).map(drop)
+    }
+
+    /// Bytes in, bytes out, input dropped and resets; for the lender.
+    pub fn stats(&self) -> Result<[u64; 4], Failed> {
+        let answer =
+            call(self.endpoint, &Message::new(STATS, [0; 4]), 0, NEVER).map_err(Failed::Call)?;
+        if answer.label == STATS {
+            Ok(answer.words)
+        } else {
+            Err(Failed::Garbled)
+        }
+    }
+}
+
+/// Formatted output to the console; text that cannot be written is lost.
+impl core::fmt::Write for Client {
+    fn write_str(&mut self, s: &str) -> core::fmt::Result {
+        self.write(s.as_bytes()).map_err(|_| core::fmt::Error)
+    }
+}
