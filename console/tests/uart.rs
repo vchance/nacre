@@ -235,3 +235,27 @@ fn pl011_interrupts() {
     assert_eq!(uart.interrupt(), Some(Cause::Receive));
     assert_eq!(uart.interrupt(), Some(Cause::Receive));
 }
+
+#[test]
+fn an_absent_16550_reads_all_ones_and_is_not_there() {
+    struct Nothing;
+    impl Registers for Nothing {
+        fn read(&mut self, _: usize) -> u32 {
+            0xff
+        }
+        fn write(&mut self, _: usize, _: u32) {}
+    }
+    struct Scratch(u32);
+    impl Registers for Scratch {
+        fn read(&mut self, register: usize) -> u32 {
+            if register == 7 { self.0 } else { 0x60 }
+        }
+        fn write(&mut self, register: usize, value: u32) {
+            if register == 7 {
+                self.0 = value;
+            }
+        }
+    }
+    assert!(!Ns16550::new(Nothing).present());
+    assert!(Ns16550::new(Scratch(0)).present());
+}

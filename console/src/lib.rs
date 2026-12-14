@@ -5,6 +5,8 @@
 //! - [`LineDiscipline`]: line and raw input, echo and editing.
 //! - [`Console`]: the server's state for one console, built on the two.
 //! - [`uart`]: 16550 and PL011 drivers over a register-access trait.
+//! - [`keyboard`]: the PS/2 keyboard: scan codes to bytes, and the i8042.
+//! - [`terminal`]: a text terminal for the screen.
 //! - [`shell`]: a command parser and the shell's built-ins over a
 //!   [`shell::System`].
 //!
@@ -13,11 +15,13 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
+pub mod keyboard;
 mod line;
 pub mod protocol;
 mod ring;
 mod server;
 pub mod shell;
+pub mod terminal;
 pub mod uart;
 
 pub use line::{LINE, LineDiscipline, LineEvent, QUEUE, Read};

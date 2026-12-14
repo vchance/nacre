@@ -13,6 +13,7 @@ const LCR: usize = 3;
 const MCR: usize = 4;
 const LSR: usize = 5;
 const MSR: usize = 6;
+const SCRATCH: usize = 7;
 
 const LCR_8N1: u32 = 0x03;
 const LCR_DLAB: u32 = 0x80;
@@ -58,6 +59,16 @@ impl<R: Registers> Ns16550<R> {
 
     pub fn registers(&mut self) -> &mut R {
         &mut self.registers
+    }
+
+    /// Whether there is a UART at all: the ports of an absent one read all
+    /// ones, which would look like a byte always waiting.
+    pub fn present(&mut self) -> bool {
+        self.registers.read(LSR) & 0xff != 0xff
+            && [0x5a, 0xa5].into_iter().all(|value| {
+                self.registers.write(SCRATCH, value);
+                self.registers.read(SCRATCH) & 0xff == value
+            })
     }
 
     fn status(&mut self) -> u32 {
