@@ -53,10 +53,23 @@ without one its driver could reach all of memory. Serial ports do not do DMA.
 architectures (SMMU on AArch64, VT-d or AMD-Vi on x86), which needs its own
 design note. This includes `virtio-console`.
 
-The root task finds the devices, so the kernel cannot take its word for which
-do DMA. How it enforces the rule (for example, by refusing bus-master enable
-and `virtio` ranges without an IOMMU domain) is for the IOMMU note; until
-then the only devices handed out are ones the kernel knows cannot do DMA.
+### Trusted DMA (owner, 2026-12-14)
+
+The one exception, for machines the kernel cannot protect with an IOMMU,
+such as the Raspberry Pi 4:
+
+- **A boot option, off by default.** It names the devices that may be handed
+  out; nothing running can turn it on or add to the list.
+- A driver given such a device **can reach all of memory** and is part of the
+  trusted base. Its capability is marked so.
+- **Reported:** the kernel prints it at boot, and `VERSION` or domain
+  inspection can show that isolation is weakened.
+- Where the kernel drives an IOMMU, the option is ignored and the device is
+  confined by it.
+
+Without the option the rule above holds. The root task finds the devices, so
+the kernel cannot take its word for which do DMA: it hands out only devices it
+knows cannot, and those the boot option names.
 
 ## x86 I/O ports
 
@@ -78,4 +91,4 @@ Per program: device mappings held.
 3. I/O ports.
 4. Root task hands out devices; serial driver in the matrix.
 
-The kernel must also accept interrupts it did not set up only by masking them.
+An interrupt that no program has bound stays masked.
