@@ -55,8 +55,9 @@ design note. This includes `virtio-console`.
 
 ### Trusted DMA (owner, 2026-12-14)
 
-The one exception, for machines the kernel cannot protect with an IOMMU,
-such as the Raspberry Pi 4:
+The one exception, only for hardware that has no IOMMU, such as the
+Raspberry Pi 4. A machine that has one the kernel cannot drive yet does not
+qualify: its DMA devices wait for IOMMU support.
 
 - **A boot option, off by default.** It names the devices that may be handed
   out; nothing running can turn it on or add to the list.
@@ -64,8 +65,8 @@ such as the Raspberry Pi 4:
   trusted base. Its capability is marked so.
 - **Reported:** the kernel prints it at boot, and `VERSION` or domain
   inspection can show that isolation is weakened.
-- Where the kernel drives an IOMMU, the option is ignored and the device is
-  confined by it.
+- Where the hardware has an IOMMU, the kernel refuses the option. The device
+  waits until the kernel drives the IOMMU, and is then confined by it.
 
 Without the option the rule above holds. The root task finds the devices, so
 the kernel cannot take its word for which do DMA: it hands out only devices it

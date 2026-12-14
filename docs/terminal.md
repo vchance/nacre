@@ -74,5 +74,6 @@ Per interrupt capability: interrupts delivered.
 1. Root task (docs/domains.md), which holds the device capabilities.
 2. Device register, I/O port and interrupt capabilities.
 3. Serial driver with the console protocol, then a shell.
-4. After IOMMU support, or with the trusted-DMA boot option (docs/devices.md):
+4. After IOMMU support (or, on hardware with no IOMMU, the trusted-DMA boot
+   option, docs/devices.md):
    `virtio-console`, then network. Screen and keyboard when USB is built.
