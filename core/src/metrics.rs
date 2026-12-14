@@ -21,9 +21,10 @@
 //! that sees the slots at slightly different moments gets a value that was true
 //! at some moment between its first and its last load.
 //!
-//! The one counter that has no core is `slow_calls`, which is added to while
-//! the global lock is held: the lock makes the writer one at a time, and a
-//! cache line it bounces anyway.
+//! The counters that have no core are `slow_calls` and those of domains as
+//! objects (domains made and ended, and what was mapped into and given to each),
+//! which are added to while the global lock is held: the lock makes the writer
+//! one at a time, and the calls they count bounce its cache line anyway.
 //!
 //! # A slot is reused
 //!
@@ -78,29 +79,32 @@ use crate::sync::atomic::Ordering::{Acquire, Relaxed, Release};
 use crate::sync::atomic::{AtomicU64, fence};
 
 /// The version of the layout of the structures below.
-pub const LAYOUT_VERSION: u32 = 1;
+pub const LAYOUT_VERSION: u32 = 2;
 
 /// How many cores have counters. A machine with more cores than this cannot
 /// run the kernel (`Scheduler::new` checks).
 pub const CORES: usize = if cfg!(loom) { 4 } else { 8 };
 
 /// How many system call numbers have a counter: the numbers below this have
-/// one each (the last used is `abi::call::THREAD_STOP`, 23, and the rest are
+/// one each (the last used is `abi::call::DOMAIN_INFO`, 28, and the rest are
 /// room for more), and any other number is counted in `UNKNOWN_CALL`. Adding
 /// a call above the last bucket means raising this and `LAYOUT_VERSION`.
 pub const CALLS: usize = 32;
 /// The bucket of a number that is not a system call.
 pub const UNKNOWN_CALL: usize = CALLS - 1;
-const _: () = assert!((abi::call::THREAD_STOP as usize) < UNKNOWN_CALL);
+const _: () = assert!((abi::call::DOMAIN_INFO as usize) < UNKNOWN_CALL);
 
 /// The bucket system call `number` is counted in.
 pub fn bucket(number: u64) -> usize {
-    if number <= abi::call::THREAD_STOP {
+    if number <= abi::call::DOMAIN_INFO {
         number as usize
     } else {
         UNKNOWN_CALL
     }
 }
+
+/// The ways a domain ends that are counted: `abi::domain::how` less `NONE`.
+pub const REASONS: usize = abi::domain::how::LAST_THREAD as usize;
 
 /// The epoch of a slot that is being cleared for a newer generation, which no
 /// reader trusts.
@@ -191,7 +195,12 @@ pub struct ThreadCounters {
 pub struct DomainCounters {
     /// Counts up each time a domain starts in the slot.
     pub generation: AtomicU64,
-    _pad: [u64; 7],
+    /// `MAP_INTO`s that mapped into this domain. Written only with the global
+    /// lock held, as `given` is.
+    pub mapped_into: AtomicU64,
+    /// Capabilities `DOMAIN_GIVE` put in its table.
+    pub given: AtomicU64,
+    _pad: [u64; 5],
     pub cores: [DomainSlot; CORES],
 }
 
@@ -210,7 +219,12 @@ pub struct KernelSlot {
 pub struct KernelCounters {
     /// How many calls took the global lock. Written only with it held.
     pub slow_calls: AtomicU64,
-    _pad: [u64; 7],
+    /// Domains made, at boot or by `DOMAIN_CREATE`. Written only with the
+    /// global lock held, as `domains_ended` is.
+    pub domains_created: AtomicU64,
+    /// Domains ended, by how (`abi::domain::how`, from `EXIT` on).
+    pub domains_ended: [AtomicU64; REASONS],
+    _pad: [u64; 2],
     pub cores: [KernelSlot; CORES],
 }
 
@@ -495,13 +509,17 @@ impl Metrics {
                     MAX_DOMAINS,
                     DomainCounters {
                         generation: AtomicU64::new(0),
-                        _pad: [0; 7],
+                        mapped_into: AtomicU64::new(0),
+                        given: AtomicU64::new(0),
+                        _pad: [0; 5],
                         cores: array_of!(CORES, DomainSlot::new()),
                     }
                 ),
                 kernel: KernelCounters {
                     slow_calls: AtomicU64::new(0),
-                    _pad: [0; 7],
+                    domains_created: AtomicU64::new(0),
+                    domains_ended: array_of!(REASONS, AtomicU64::new(0)),
+                    _pad: [0; 2],
                     cores: array_of!(CORES, KernelSlot::new()),
                 },
             }
@@ -520,8 +538,48 @@ impl Metrics {
     /// A new domain has taken domain slot `domain`: its counts start at zero.
     /// Called with the global lock held.
     pub fn domain_started(&self, domain: usize) {
-        let generation = &self.domains[domain].generation;
-        generation.store(get(generation) + 1, Release);
+        let counters = &self.domains[domain];
+        counters.mapped_into.store(0, Relaxed);
+        counters.given.store(0, Relaxed);
+        counters
+            .generation
+            .store(get(&counters.generation) + 1, Release);
+        add(&self.kernel.domains_created, 1);
+    }
+
+    /// A domain ended as `how` (`abi::domain::how`) says. Called with the
+    /// global lock held.
+    pub fn domain_ended(&self, how: u64) {
+        add(&self.kernel.domains_ended[how as usize - 1], 1);
+    }
+
+    /// A `MAP_INTO` mapped into domain slot `domain`. Called with the global
+    /// lock held.
+    pub fn mapped_into(&self, domain: usize) {
+        add(&self.domains[domain].mapped_into, 1);
+    }
+
+    /// A `DOMAIN_GIVE` gave domain slot `domain` a capability. Called with the
+    /// global lock held.
+    pub fn given(&self, domain: usize) {
+        add(&self.domains[domain].given, 1);
+    }
+
+    /// Domains made since boot.
+    pub fn domains_created(&self) -> u64 {
+        get(&self.kernel.domains_created)
+    }
+
+    /// Domains ended as `how` (`abi::domain::how`, not `NONE`).
+    pub fn domains_ended(&self, how: u64) -> u64 {
+        get(&self.kernel.domains_ended[how as usize - 1])
+    }
+
+    /// (`MAP_INTO`s into, capabilities given to) the domain in slot `domain`
+    /// now.
+    pub fn domain_setup(&self, domain: usize) -> (u64, u64) {
+        let counters = &self.domains[domain];
+        (get(&counters.mapped_into), get(&counters.given))
     }
 
     fn thread_slot(&self, core: usize, thread: ThreadId) -> Option<&ThreadSlot> {

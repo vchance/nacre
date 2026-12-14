@@ -33,12 +33,14 @@ pub mod call {
     /// in nanoseconds on the clock; 0 does not wait, `NEVER` waits for ever)
     /// -> bits
     pub const WAIT: u64 = 5;
-    /// (memory, address)
+    /// (memory, address): `MAP_INTO` of the caller's own domain, writable if
+    /// the capability has `rights::WRITE` and never executable.
     pub const MAP: u64 = 6;
     /// (slot) -> how many capabilities were deleted
     pub const REVOKE: u64 = 7;
-    /// (budget, pages) -> slot: a new memory object, readable and writable,
-    /// paid for by the budget.
+    /// (budget, pages) -> slot: a new memory object, paid for by the budget,
+    /// with the read, write and execute rights (no mapping has both of the
+    /// last two).
     pub const ALLOCATE: u64 = 8;
     /// (budget, pages) -> slot: a new budget holding pages taken from this one.
     pub const SPLIT: u64 = 9;
@@ -71,19 +73,26 @@ pub mod call {
     /// are never reused. The minor version grows when calls are added. Programs
     /// check it once, at start.
     pub const VERSION: u64 = 19;
-    /// (budget) -> slot: a new thread of the caller's domain, stopped: it has
-    /// no registers yet and never runs until `THREAD_START`. The capability
-    /// in `slot` names it and has `rights::CONTROL`. The thread's object is
-    /// paid for by the budget (its share of an object chunk, as an
-    /// endpoint's is). `NO_MEMORY` if the budget cannot pay or the kernel has
-    /// no free thread slot.
+    /// (budget, domain) -> slot: a new thread of the domain the capability in
+    /// `domain` names (`NO_SLOT`: the caller's own), stopped: it has no
+    /// registers yet and never runs until `THREAD_START`. The capability in
+    /// `slot` names it and has `rights::CONTROL`. The thread's object is paid
+    /// for by the budget (its share of an object chunk, as an endpoint's is).
+    /// A domain capability needs `rights::CONTROL` (`NO_CAPABILITY` if the
+    /// slot holds none, `NOT_PERMITTED` without the right, `GONE` if the domain
+    /// is ending or has ended). `NO_MEMORY` if the budget cannot pay or the
+    /// kernel has no free thread slot; `FULL` if the caller's table is full.
+    /// The second argument is new in version 1.2: a program must pass `NO_SLOT`
+    /// for its own domain, not zero.
     pub const THREAD_CREATE: u64 = 20;
     /// (thread, entry, stack, argument): starts a stopped thread at `entry`,
     /// with `stack` as its stack pointer and `argument` in its first argument
     /// register, on the core that handles this call. Needs `rights::CONTROL`.
-    /// `INVALID` if the thread is not stopped (started already), is not in the
-    /// caller's domain, or if `entry` or `stack` is not an address of a
-    /// program; `GONE` if the thread has ended.
+    /// The thread may be of any domain: the thread capability is the
+    /// authority. `INVALID` if the thread is not stopped (started already), or
+    /// if `entry` or `stack` is not an address of a program (in the thread's
+    /// domain); `GONE` if the thread has ended, as every thread of a domain
+    /// that is ending has.
     pub const THREAD_START: u64 = 21;
     /// (): ends the calling thread. It does not return. If it was the last
     /// thread of its domain that has been started, the domain ends as by
@@ -96,12 +105,61 @@ pub mod call {
     /// `GONE` if the thread has ended already; `INVALID` if it is in another
     /// domain. A thread that stops itself does what `THREAD_EXIT` does.
     pub const THREAD_STOP: u64 = 23;
+    /// (budget) -> slot: a new domain with an empty capability table, an empty
+    /// address space and no threads. The capability in `slot` names it and has
+    /// `rights::CONTROL` and `rights::READ`. The budget (which needs
+    /// `rights::SPEND`) pays for the domain's page tables, for as long as the
+    /// domain lasts, and for its object; it is not put in the new table: give
+    /// the domain a budget with `DOMAIN_GIVE` if it is to allocate.
+    /// `NO_MEMORY` if the budget cannot pay, memory has run out or the kernel
+    /// has no free domain slot; `FULL` if the caller's table is full.
+    pub const DOMAIN_CREATE: u64 = 24;
+    /// (domain, slot here, slot there, rights, badge): puts in slot `there` of
+    /// the domain's table a capability derived from the one in slot `here` of
+    /// the caller's, with those of its rights that are in `rights`, and
+    /// `badge` as `DERIVE` sets one. It is the source's child, so `REVOKE` of
+    /// the source takes it back. Needs `rights::CONTROL` on the domain
+    /// capability. `NO_CAPABILITY` if `domain` is not a domain capability or
+    /// slot `here` is empty; `NOT_PERMITTED` without the right, for a reply
+    /// object (which cannot be derived) or for a second badge; `INVALID` if
+    /// `there` is not a slot; `FULL` if it is taken; `GONE` if the domain is
+    /// ending or has ended.
+    pub const DOMAIN_GIVE: u64 = 25;
+    /// (domain, memory, address, rights): maps the memory object in slot
+    /// `memory` of the caller's table into the domain's address space, as
+    /// `rights` says: `rights::READ`, alone or with one of `rights::WRITE` and
+    /// `rights::EXECUTE`. The domain capability needs `rights::CONTROL`; the
+    /// memory capability needs `rights::READ` and every right asked for. The
+    /// domain's budget pays for page tables. A mapping in the caller's own
+    /// domain goes with the capability, as `MAP`'s does. One in another domain
+    /// is derived from the capability: deleting the capability leaves it,
+    /// `REVOKE` of the capability removes it, and it goes with the domain.
+    /// `INVALID` for rights without `READ`, with both `WRITE` and `EXECUTE`,
+    /// or with any other bit; `NOT_PERMITTED` for more than the capability
+    /// has; `BAD_ADDRESS` if the address is not page aligned, not program
+    /// memory or already mapped; `FULL` if the domain has its most mappings;
+    /// `NO_MEMORY` if its budget cannot pay; `GONE` if it is ending or has
+    /// ended. Executable pages are synchronised with the instruction cache
+    /// when mapped, so write them before.
+    pub const MAP_INTO: u64 = 26;
+    /// (domain): ends the domain, as `EXIT` by one of its threads would: its
+    /// capabilities go at once, its threads are ended, and its address space
+    /// goes when the last of them has stopped running. Needs
+    /// `rights::CONTROL`. Ending the caller's own domain is `EXIT`, and does
+    /// not return. Otherwise it returns at once, and `DOMAIN_INFO` says when
+    /// the domain has gone. `GONE` if it is ending or has ended.
+    pub const DOMAIN_END: u64 = 27;
+    /// (domain) -> (state: `super::domain::state`, threads, how:
+    /// `super::domain::how`): needs `rights::READ`. `threads` counts those
+    /// started and not yet ended. It answers for as long as the capability
+    /// exists, after the domain has ended and its slot has been used again.
+    pub const DOMAIN_INFO: u64 = 28;
 }
 
 /// The ABI version this interface describes. The kernel reports it with
 /// `call::VERSION`.
 pub const VERSION_MAJOR: u64 = 1;
-pub const VERSION_MINOR: u64 = 1;
+pub const VERSION_MINOR: u64 = 2;
 
 /// Bits of the feature bitmap `call::VERSION` returns, for parts of the
 /// interface a kernel may or may not have. A bit is never reused.
@@ -111,8 +169,12 @@ pub mod feature {
     /// Several threads in a domain: `THREAD_CREATE`, `THREAD_START`,
     /// `THREAD_EXIT` and `THREAD_STOP`, and `rights::CONTROL`.
     pub const THREADS: u64 = 1;
+    /// Domain objects: `DOMAIN_CREATE`, `DOMAIN_GIVE`, `MAP_INTO`,
+    /// `DOMAIN_END`, `DOMAIN_INFO`, the domain argument of `THREAD_CREATE` and
+    /// `rights::EXECUTE`.
+    pub const DOMAINS: u64 = 2;
     /// Every feature this kernel has.
-    pub const ALL: u64 = THREADS;
+    pub const ALL: u64 = THREADS | DOMAINS;
 }
 
 /// What `CREATE` makes. Threads are not here: a thread is made by
@@ -124,6 +186,40 @@ pub mod kind {
     pub const ENDPOINT: u64 = 0;
     pub const NOTIFICATION: u64 = 1;
     pub const REPLY: u64 = 2;
+}
+
+/// The three ways `MAP_INTO` can map: its `rights` argument is one of these.
+/// Each needs the capability to have those rights.
+pub mod access {
+    use super::rights::{EXECUTE, READ, WRITE};
+    pub const READ_ONLY: u64 = READ;
+    pub const READ_WRITE: u64 = READ | WRITE;
+    pub const READ_EXECUTE: u64 = READ | EXECUTE;
+}
+
+/// What `DOMAIN_INFO` says.
+pub mod domain {
+    pub mod state {
+        /// It exists: threads of it may run, or it has none yet.
+        pub const RUNNING: u64 = 0;
+        /// It has been ended, and a thread of it still runs on some core.
+        pub const ENDING: u64 = 1;
+        /// Nothing of it is left.
+        pub const ENDED: u64 = 2;
+    }
+
+    /// How it ended; `NONE` while it is running.
+    pub mod how {
+        pub const NONE: u64 = 0;
+        /// A thread of it called `EXIT` (or `DOMAIN_END` on itself).
+        pub const EXIT: u64 = 1;
+        /// A thread of it faulted.
+        pub const FAULT: u64 = 2;
+        /// Another domain ended it with `DOMAIN_END`, or the kernel did.
+        pub const ENDED: u64 = 3;
+        /// Its last started thread ended itself.
+        pub const LAST_THREAD: u64 = 4;
+    }
 }
 
 /// The bits of a message's info word: the label below, flags above.
@@ -170,10 +266,13 @@ pub mod rights {
     pub const SPEND: u64 = 64;
     /// Messages sent through an endpoint capability may carry capabilities.
     pub const GRANT: u64 = 128;
-    /// Start and stop a thread: the right a thread capability has, and the
-    /// only one that means anything on it.
+    /// Change what the capability names: start and stop a thread; map into a
+    /// domain, give it capabilities, make threads in it and end it. On a
+    /// domain capability `READ` lets its holder inspect it.
     pub const CONTROL: u64 = 256;
-    pub const ALL: u64 = 511;
+    /// Map memory executable (`MAP_INTO`).
+    pub const EXECUTE: u64 = 512;
+    pub const ALL: u64 = 1023;
 }
 
 /// No capability, in the slot field of a call that takes one slot.

@@ -27,6 +27,9 @@ pub enum Kind {
     /// A thread: its slot is the number of its record, which the scheduler
     /// compares with the generation the object remembers.
     Thread,
+    /// A domain: its slot, which the scheduler compares with the generation
+    /// the object remembers.
+    Domain,
     /// Memory or a budget: nothing the IPC path locks.
     Other,
 }
