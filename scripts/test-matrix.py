@@ -261,6 +261,15 @@ def check(text, cores, arm=False):
     spinner = re.search(r"spinner exited, preempted (\d+) times", text)
     if spinner and int(spinner.group(1)) == 0:
         problems.append("the timer never preempted the spinner")
+    # CPU time is exact (docs/metrics.md): every exit line says it, and the
+    # spinner, which never gives up the CPU, used a good part of a slice at
+    # least.
+    exits = re.findall(r"\[kernel\] \w+ exited, preempted \d+ times, (.*?), ran on cores", text)
+    if not exits or any(not re.fullmatch(r"used \d+\.\d{3} ms CPU", e) for e in exits):
+        problems.append("an exit line does not say its CPU time")
+    cpu = re.search(r"spinner exited, preempted \d+ times, used (\d+)\.(\d{3}) ms CPU", text)
+    if cpu and int(cpu.group(1)) == 0 and int(cpu.group(2)) == 0:
+        problems.append("the spinner used no CPU time")
     # Only the Arm spinner does floating-point work across preemption.
     if "floating point across preemption: CORRUPTED" in text:
         problems.append("floating-point registers were corrupted across preemption")

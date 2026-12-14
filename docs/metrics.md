@@ -1,6 +1,6 @@
 # Metrics
 
-Status: decided by the owner, 2026-12-13. Not built. Metrics are part of the
+Status: decided by the owner, 2026-12-13. Step 1 built (section 6); the rest not. Metrics are part of the
 kernel's design, not an add-on: every kernel object and every core keeps
 them from the start, and each new feature names the metrics it adds.
 
@@ -77,3 +77,80 @@ counts and the exit summary) move into this scheme.
 
 Each design note from now on has a "Metrics" section naming what the
 feature adds.
+
+## 6. As built (step 1)
+
+The counter layer, exact per-thread CPU time, and the old ad-hoc counters
+moved onto it. No pages, capability, `METRICS_MAP`, histograms or events yet.
+
+**Where.** `core/src/metrics.rs`. `Metrics` (threads, domains, calls) is a
+field of `Scheduler`, so each test scheduler counts alone; `CoreMetrics` (idle
+time, interrupts, kicks, shootdowns) is a static in `kernel/src/process.rs`.
+
+**Layout, version 1 (`LAYOUT_VERSION`).** Plain `#[repr(C)]`, every slot
+aligned to 64 bytes, sizes checked at compile time. Per thread slot: a
+generation word, then one `ThreadSlot` (320 bytes: epoch, `cpu_ns`, `runs`,
+`ipc_sent`, `ipc_received`, `faults`, `preemptions`, `migrations`, then 32
+system-call buckets) for each of 8 cores (`CORES`). Per domain slot: a
+generation, then one 64-byte `DomainSlot` per core (epoch, `cpu_ns`, `runs`,
+`syscalls`, `ipc_sent`, `ipc_received`, `faults`, `preemptions`). Kernel:
+`slow_calls`, then a 64-byte slot per core (`fast_calls`, `fast_replies`).
+Core: a 64-byte `CoreSlot` per core (`idle_ns`, `interrupts`, `kicks`,
+`shootdowns_sent`, `shootdowns_received`). Fixed tables, indexed by thread
+slot, domain slot and core; about 170 KiB with 64 threads. Not charged to any
+budget (budget charging comes with the metrics pages and budgets as
+capabilities) and not mapped anywhere.
+
+**Writing.** One writer per slot: a relaxed load and store, not `fetch_add`.
+A core's slots are written only by that core, in the kernel with interrupts
+masked, so nothing can come between the load and the store; a read-modify-write
+would only add a locked instruction. `slow_calls` has no core and is written
+with the global lock held. The `no-metrics` feature compiles every increment
+out; it exists only for the benchmark.
+
+**Reuse of a thread or domain slot.** Each per-core slot has an `epoch`, the
+generation it counts for. The first write for a newer generation by that core
+clears its own slot and sets the epoch; a reader sums only slots whose epoch is
+the generation `thread_started` / `domain_started` published, and reads the
+epoch before and after the values (a slot being cleared is marked and skipped).
+So nobody writes another core's slot, and a new thread starts at zero at once.
+Races, all at a slot's reuse: a late charge for the old thread is dropped; a
+reader racing the reuse may see the old thread's total or zero, never a
+mixture (loom model), and a sum may go down once, at the reuse.
+
+**What is counted, and how.** CPU time: the run loop reads `arch::now_ns` (the
+clock deadlines use) once per trap, charging the time since the last trap or
+since the thread was taken up, and once more when a call lets the thread go;
+time a call takes in the kernel is charged to the caller. `now_ns` is the
+cycle counter (`cntvct_el0`, the TSC) scaled to nanoseconds, so there is one
+clock for deadlines, budgets and counters and no conversion later; the scaling
+costs a multiply and a shift. Idle time is the time in `arch::idle`. System
+calls by number in `finish` (numbers above `THREAD_STOP` share the last
+bucket); IPC sent is `CALL`, `SEND`, `REPLY` and `REPLY_RECEIVE`, received is
+`RECEIVE` and `REPLY_RECEIVE`, counted when made, whether or not they
+succeeded. A migration is a thread taken up (`admit`, `finish`) on a core
+other than the one it last ran on; a thread's first run on a core other than
+the one it was placed on counts. `runs` counts the times a core takes a thread
+up; a domain's "ran on cores" is the cores with `runs` nonzero. Kicks are
+counted by the sender. `shootdowns_received` counts a flush ordered by the
+shootdown state, which includes the first run of a new domain.
+
+The old counters moved: `PREEMPTIONS`, `CORES`, the scheduler's `slow_calls`,
+`fast_calls` and `fast_replies` (their accessors stay) and the exit line,
+which no longer comes from `Host::exit_detail` (removed). The exit line is
+now `preempted N times, used X.XXX ms CPU, ran on cores 0, 2, M direct
+switches`; `scripts/test-matrix.py` checks the CPU field.
+
+**Overhead.** `core/benches/ipc_round_trip.rs` (the same-core fast path, two
+calls and two switches per round trip, on the fake machine) with and without
+the counters, driven by `scripts/bench-metrics.py`: about 206 ns against 204 ns,
++0.5% to +1.3% over three repeats of 15 interleaved runs. The CI job is report
+only: the repeats' medians differ by up to 0.5 points, not well under 2%. The
+benchmark does not include the kernel's clock reads, which are in the run
+loop, not the scheduler.
+
+**Not built, as the note must say.** Thread budget overruns (needs scheduling
+contexts); domain memory mapped, frames held and objects by kind (they go up
+and down, better read from the domain's accounting under the global lock than
+counted per core); run-queue length (sampled); global-lock hold time and waits;
+budget counters; every histogram and event; budget charging of the tables.

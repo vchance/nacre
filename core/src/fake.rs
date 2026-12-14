@@ -353,10 +353,6 @@ impl Host for Fake {
         HOST.with(|host| host.borrow_mut().started.push(domain));
     }
 
-    fn exit_detail(_domain: usize, out: &mut dyn fmt::Write) -> fmt::Result {
-        out.write_str("on the fake machine")
-    }
-
     fn now() -> u64 {
         CLOCK.get()
     }

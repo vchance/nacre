@@ -36,7 +36,6 @@
 #![forbid(unsafe_code)]
 
 use core::fmt;
-use core::marker::PhantomData;
 
 use crate::arch::Arch;
 use crate::cap::{self, Capability, Kind, ObjectId, Rights, rights};
@@ -45,11 +44,12 @@ use crate::frames::PageList;
 use crate::ipc::{
     CAPS, Endpoint, Notification, Parcel, Queued, Reply as ReplyObject, ReplyState, Threads,
 };
+use crate::metrics::{self, Cores, Metrics, Millis};
 use crate::mm::{Kind as Access, PAGE};
 use crate::object::{ChargeError, Object, Objects, Slot};
 use crate::space::{AddressSpace, MapError, USER_BASE, USER_END};
 use crate::sync::atomic::Ordering::{Acquire, Relaxed, Release};
-use crate::sync::atomic::{AtomicBool, AtomicU64};
+use crate::sync::atomic::AtomicBool;
 use crate::sync::{Guard, SpinLock, array_of, rank};
 use crate::timer::NEVER;
 
@@ -102,8 +102,6 @@ pub trait Host: Arch {
     fn unmapped(domain: usize, current: Option<usize>);
     /// A new domain starts at `domain`: forgets what the last one there left.
     fn started(domain: usize);
-    /// Says how domain `domain` ran, for the line logged when it exits.
-    fn exit_detail(domain: usize, out: &mut dyn fmt::Write) -> fmt::Result;
     /// The monotonic clock, in nanoseconds. It never goes back, and every core
     /// sees the same one.
     fn now() -> u64;
@@ -184,16 +182,24 @@ pub enum After<C> {
     Stop,
 }
 
-/// Prints `Host::exit_detail` of a domain, and how many times its thread's
-/// calls were handed straight to their partner (see `Scheduler::handoff`), so
-/// it can sit in a log line.
-struct ExitDetail<H>(usize, u64, PhantomData<H>);
+/// Says how a domain ran, from its counters (`metrics`): how often the timer
+/// preempted it, how much CPU its threads used, which cores they ran on, and
+/// how many times its thread's calls were handed straight to their partner (see
+/// `Scheduler::handoff`), so it can sit in a log line.
+struct ExitDetail<'a>(&'a Metrics, usize, u64);
 
-impl<H: Host> fmt::Display for ExitDetail<H> {
+impl fmt::Display for ExitDetail<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        H::exit_detail(self.0, f)?;
-        if self.1 != 0 {
-            write!(f, ", {} direct switches", self.1)?;
+        let totals = self.0.domain(self.1);
+        write!(
+            f,
+            "preempted {} times, used {} CPU, ran on cores {}",
+            totals.preemptions,
+            Millis(totals.cpu_ns),
+            Cores(self.0.domain_cores(self.1)),
+        )?;
+        if self.2 != 0 {
+            write!(f, ", {} direct switches", self.2)?;
         }
         Ok(())
     }
@@ -508,12 +514,11 @@ pub struct Scheduler<H: Host> {
     /// Set while every domain is being ended: no thread is queued again, since
     /// its address space is about to be freed.
     ending_all: AtomicBool,
-    /// How many times a call took the global lock, for tests and reports.
-    slow_calls: AtomicU64,
-    /// How many `CALL`s and `REPLY_RECEIVE`s were handed straight to a
-    /// partner on the same core (section 4.11), for tests and reports.
-    fast_calls: AtomicU64,
-    fast_replies: AtomicU64,
+    /// What is counted about threads, domains and calls: see `metrics`. The
+    /// calls that took the global lock, and the `CALL`s and `REPLY_RECEIVE`s
+    /// handed straight to a partner on the same core (section 4.11), are
+    /// counted there.
+    metrics: Metrics,
     /// Whether the same-core fast path is used at all: tests turn it off to
     /// compare it with the general path.
     fast_enabled: AtomicBool,
@@ -526,7 +531,8 @@ impl<H: Host> Default for Scheduler<H> {
 }
 
 macro_rules! scheduler_body {
-    () => {
+    () => {{
+        const { assert!(H::MAX_CORES <= metrics::CORES, "the counters have a slot for each core") };
         Scheduler {
             global: SpinLock::new(Global {
                 domains: [const { None }; MAX_DOMAINS],
@@ -548,12 +554,10 @@ macro_rules! scheduler_body {
             replies: array_of!(REPLIES, SpinLock::new(ReplyObject::new())),
             threads: Threads::new(),
             ending_all: AtomicBool::new(false),
-            slow_calls: AtomicU64::new(0),
-            fast_calls: AtomicU64::new(0),
-            fast_replies: AtomicU64::new(0),
+            metrics: Metrics::new(),
             fast_enabled: AtomicBool::new(true),
         }
-    };
+    }};
 }
 
 /// What a system call did to its caller.
@@ -654,11 +658,12 @@ impl<H: Host> Scheduler<H> {
     /// ranks: what everything that is not a plain IPC call runs under.
     /// `current` is the thread whose call this is, if any.
     fn lock_slow(&self, current: Option<usize>) -> SlowLock<'_, H> {
-        self.slow_calls.fetch_add(1, Relaxed);
         // Before the global lock: a thread's lock ranks below it.
         let thread = current;
         let current = current.map(|t| self.domain_of(t));
         let mut guard = self.lock_global();
+        // Counted with the lock held, which is what makes one writer at a time.
+        self.metrics.slow_call();
         guard.current = current;
         guard.current_thread = thread;
         let tables = core::array::from_fn(|d| self.table(d));
@@ -839,6 +844,7 @@ impl<H: Host> Scheduler<H> {
         core: usize,
     ) -> After<H::Context> {
         let i = id.slot;
+        let domain;
         {
             let mut thread = self.thread(i);
             if !thread.is(id) {
@@ -846,7 +852,11 @@ impl<H: Host> Scheduler<H> {
             }
             // This core holds it, whichever way it came to.
             thread.running = true;
+            if thread.last_core != core {
+                self.metrics.migrated(core, id);
+            }
             thread.last_core = core;
+            domain = thread.domain;
             if thread.dying {
                 // Stopped while it ran: it does not make its call. Its core
                 // parks it next, which ends it.
@@ -856,12 +866,16 @@ impl<H: Host> Scheduler<H> {
         }
         let flow = match event {
             Event::Fault(fault) => {
+                self.metrics.fault(core, id, domain);
                 let d = self.domain_of(i);
                 let mut slow = self.lock_slow(Some(i));
                 slow.view().end(d, format_args!("killed: {fault:x?}"));
                 Flow::Ended
             }
-            Event::Syscall { number, args } => self.syscall(i, number, args),
+            Event::Syscall { number, args } => {
+                self.metrics.syscall(core, id, domain, number);
+                self.syscall(i, number, args)
+            }
         };
         match flow {
             Flow::Ran => {
@@ -911,6 +925,9 @@ impl<H: Host> Scheduler<H> {
             return false;
         }
         thread.running = true;
+        if thread.last_core != core {
+            self.metrics.migrated(core, run.id());
+        }
         thread.last_core = core;
         true
     }
@@ -1189,13 +1206,13 @@ impl<H: Host> Scheduler<H> {
 
     /// How many `CALL`s were handed straight to a receiver on the same core.
     pub fn fast_calls(&self) -> u64 {
-        self.fast_calls.load(Relaxed)
+        self.metrics.fast_calls()
     }
 
     /// How many `REPLY_RECEIVE`s were handed straight to the caller they
     /// answered, on the same core.
     pub fn fast_replies(&self) -> u64 {
-        self.fast_replies.load(Relaxed)
+        self.metrics.fast_replies()
     }
 
     /// Turns the same-core fast path on or off. On by default.
@@ -1206,7 +1223,12 @@ impl<H: Host> Scheduler<H> {
     /// How many times the global lock has been taken, with every table, by a
     /// call or by the kernel: the calls that stay off it do not count.
     pub fn slow_calls(&self) -> u64 {
-        self.slow_calls.load(Relaxed)
+        self.metrics.slow_calls()
+    }
+
+    /// The counters of threads, domains and calls.
+    pub fn metrics(&self) -> &Metrics {
+        &self.metrics
     }
 
     /// Thread `t`'s state: what it waits for, if it does.
@@ -1396,7 +1418,7 @@ impl<H: Host> Scheduler<H> {
                 thread.state = State::Calling(armed.object);
                 thread.direct += 1;
             }
-            self.fast_calls.fetch_add(1, Relaxed);
+            self.metrics.fast_call(core);
             Some(receiver)
         } else {
             let (endpoint, reply, accept) = self.receiving(&table, target).ok()?;
@@ -1438,7 +1460,7 @@ impl<H: Host> Scheduler<H> {
                 thread.flags = 0;
                 thread.direct += 1;
             }
-            self.fast_replies.fetch_add(1, Relaxed);
+            self.metrics.fast_reply(core);
             Some(caller)
         }
     }
@@ -2242,6 +2264,8 @@ impl<H: Host> Locked<'_, '_, H> {
             root,
             ..Thread::new()
         };
+        self.s.metrics.thread_started(thread, generation);
+        self.s.metrics.domain_started(domain);
         // Cores may still cache translations of the last domain with its tag.
         H::started(domain);
         let context = H::new_context(entry, STACK_TOP, argument);
@@ -2432,7 +2456,7 @@ impl<H: Host> Locked<'_, '_, H> {
                 let direct = self.s.thread(t).direct;
                 self.end(
                     d,
-                    format_args!("exited, {}", ExitDetail::<H>(d, direct, PhantomData)),
+                    format_args!("exited, {}", ExitDetail(&self.s.metrics, d, direct)),
                 );
                 return Flow::Ended;
             }
@@ -2497,6 +2521,7 @@ impl<H: Host> Locked<'_, '_, H> {
             last_core: core,
             ..Thread::new()
         };
+        s.metrics.thread_started(thread, generation);
         Ok(Some(short([status::OK, cap_slot as u64, 0, 0])))
     }
 
@@ -2569,7 +2594,7 @@ impl<H: Host> Locked<'_, '_, H> {
             let direct = s.thread(t).direct;
             self.end(
                 d,
-                format_args!("exited, {}", ExitDetail::<H>(d, direct, PhantomData)),
+                format_args!("exited, {}", ExitDetail(&self.s.metrics, d, direct)),
             );
         }
         Flow::Ended
