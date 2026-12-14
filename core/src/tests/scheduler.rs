@@ -151,7 +151,7 @@ fn exit_ends_the_process_and_gives_back_all_it_used() {
     assert!(used > 0);
     assert_eq!(rig.call(p, call::EXIT, [0; 4]), Outcome::Ended);
     assert_eq!(rig.left(budget), BUDGET);
-    assert_eq!(rig.world.log(), ["fake exited, on the fake machine"]);
+    assert_eq!(rig.world.log(), ["fake exited, preempted 0 times, used 0.000 ms CPU, ran on cores none"]);
     // Only the budget's own chunk remains.
     assert!(rig.frames_used() <= 2);
     assert!(rig.world.free_count() < rig.before);

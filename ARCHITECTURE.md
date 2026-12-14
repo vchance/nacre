@@ -1,6 +1,6 @@
 # Nacre: architecture and design goals
 
-Status: exploratory draft. A prototype kernel in this repository covers M0, M1 and much of M2. "Nacre" is a working name.
+Status: exploratory draft. A prototype kernel in this repository covers M0, M1 and much of M2, with threads and the counter layer with exact per-thread CPU time (docs/metrics.md step 1). "Nacre" is a working name.
 
 How to read this document:
 
