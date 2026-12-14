@@ -1,0 +1,25 @@
+//! The user-space console of docs/terminal.md: everything a serial console
+//! server and a shell need apart from the system calls.
+//!
+//! - [`protocol`]: the console protocol as IPC message words, both sides.
+//! - [`LineDiscipline`]: line and raw input, echo and editing.
+//! - [`Console`]: the server's state for one console, built on the two.
+//! - [`uart`]: 16550 and PL011 drivers over a register-access trait.
+//! - [`shell`]: a command parser and the shell's built-ins over a
+//!   [`shell::System`].
+//!
+//! No heap, no `unsafe`, no system calls. Messages and typed input are
+//! untrusted: nothing here panics on any of them.
+#![no_std]
+#![forbid(unsafe_code)]
+
+mod line;
+pub mod protocol;
+mod ring;
+mod server;
+pub mod shell;
+pub mod uart;
+
+pub use line::{LINE, LineDiscipline, LineEvent, QUEUE, Read};
+pub use ring::Ring;
+pub use server::{Console, Counters, Handled, Signal, Typed};
