@@ -710,6 +710,11 @@ mod machine {
         fn deadline(core: usize, thread: ThreadId, epoch: u64, deadline: u64) {
             DEADLINES.lock().unwrap().push((core, thread.slot, epoch, deadline));
         }
+        fn kick(_: usize) {}
+        fn dequeue(_: ThreadId) -> Option<Run<FakeContext>> {
+            // The models keep a note of what was queued, not the entries.
+            None
+        }
     }
 }
 
@@ -743,10 +748,17 @@ fn syscall(s: &Sched, p: usize, core: usize, number: u64, args: [u64; WORDS]) ->
     match s.finish(s.id(p), FakeContext::default(), event, core) {
         After::Continue(context) => Done::Ran(context.result.expect("answered")),
         After::Stop if !s.alive(p) => Done::Ended,
-        After::Stop => match s.park(s.id(p)) {
-            Some(run) => Done::WokenFirst(run.context.result.expect("woken with a result")),
-            None => Done::Blocked,
-        },
+        After::Stop => {
+            // A thread that was stopped while it ran is ended by the `park`.
+            let parked = s.park(s.id(p));
+            if !s.alive(p) {
+                return Done::Ended;
+            }
+            match parked {
+                Some(run) => Done::WokenFirst(run.context.result.expect("woken with a result")),
+                None => Done::Blocked,
+            }
+        }
         // The core runs the partner next, in place of the process, and parks
         // the process once the partner's tables have replaced its own. Noted
         // as queued, as a wake-up on the general path would have, so the
@@ -1457,5 +1469,123 @@ fn loom_a_same_core_reply_receive_racing_the_deletion_of_its_endpoint() {
             other => panic!("{other:?}"),
         }
         assert_eq!(s.reply_state(reply).map(|r| matches!(r, crate::ipc::ReplyState::Armed(_))), Some(false));
+    });
+}
+
+/// A domain `m` with a second thread, `t`, started and held by core 1 as a
+/// core would hold it after taking it from its queue. `m` holds a notification
+/// in slot 0 and a capability to `t` in the slot returned. Thread slots are
+/// taken from the top, so the main thread is 3 and `t` is 2.
+fn two_threads(s: &Arc<Sched>, budget: ObjectId, notification: ObjectId) -> (usize, usize, u64) {
+    let m = s
+        .spawn_bare("m", &[(notification, rights::ALL)], budget)
+        .unwrap();
+    RUNS.lock().unwrap().clear();
+    let Done::Ran([status::OK, cap, ..]) =
+        syscall(s, m, 0, call::THREAD_CREATE, args([crate::scheduler::BUDGET_SLOT as u64, 0, 0, 0]))
+    else {
+        panic!("no thread");
+    };
+    let base = crate::space::USER_BASE as u64;
+    let started = syscall(s, m, 0, call::THREAD_START, args([cap, base + 0x40, base + 0x1000, 0]));
+    assert_eq!(started, Done::Ran([status::OK, 0, 0, 0, 0, 0, 0, 0]));
+    let t = RUNS.lock().unwrap().pop().expect("queued by the start").1;
+    let run = crate::scheduler::Run {
+        thread: t,
+        generation: s.id(t).generation,
+        domain: s.domain_of(t),
+        root: 0,
+        context: FakeContext::default(),
+    };
+    assert!(s.admit(&run, 1));
+    (m, t, cap)
+}
+
+/// A thread of a domain is stopped by another while it makes its own call on
+/// another core, a call that blocks it. Whichever comes first: the stop finds
+/// the thread held and waits for its core, or finds it parked and ends it; the
+/// thread's core finds the mark, or its call is already in a wait that the stop
+/// takes it out of. The stopper is woken exactly once if it waited, the
+/// thread ends exactly once, and nothing is left in a queue.
+#[test]
+fn loom_a_stop_racing_the_targets_own_call_on_another_core() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    check_big(|| {
+        let (s, budget, _) = world();
+        let notification = s.create(Object::notification());
+        let (m, t, cap) = two_threads(&s, budget, notification);
+        let target = {
+            let s = s.clone();
+            spawn_big(move || syscall(&s, t, 1, call::WAIT, args([0, 0, 0, NEVER])))
+        };
+        let stopped = syscall(&s, m, 0, call::THREAD_STOP, args([cap, 0, 0, 0]));
+        let waited = target.join().unwrap();
+        s.check_waits();
+        assert!(!s.alive(t), "stopped: {stopped:?}, its call: {waited:?}");
+        assert!(s.alive(m));
+        assert!(matches!(waited, Done::Ended | Done::Blocked | Done::WokenFirst(_)));
+        let woken = queued(m);
+        match stopped {
+            Done::Ran([status::OK, ..]) => assert!(woken.is_empty(), "{woken:?}"),
+            Done::Blocked => {
+                assert_eq!(woken.len(), 1, "woken once: {woken:?}");
+                assert_eq!(woken[0][0], status::OK);
+            }
+            Done::WokenFirst([status::OK, ..]) => assert!(woken.is_empty(), "{woken:?}"),
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(s.state(m), State::Ready);
+        // Nobody is left in the notification: the signal is kept.
+        assert_eq!(
+            syscall(&s, m, 0, call::SIGNAL, args([0, 0, 0, 0])),
+            Done::Ran([status::OK, 0, 0, 0, 0, 0, 0, 0])
+        );
+        assert!(queued(t).is_empty(), "the stopped thread was woken: {:?}", queued(t));
+        s.check_waits();
+    });
+}
+
+/// A domain ends (`EXIT` on one core) while its other thread, held by another
+/// core, makes a call. The domain's address space must exist for as long as
+/// that thread is held: it is freed only by the thread's own core stopping it,
+/// or by the exit if the thread had stopped already. Afterwards both threads
+/// and the domain are gone.
+#[test]
+fn loom_the_end_of_a_domain_racing_a_thread_that_finishes_on_another_core() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    check_big(|| {
+        let (s, budget, _) = world();
+        let notification = s.create(Object::notification());
+        let (m, t, _) = two_threads(&s, budget, notification);
+        let d = s.domain_of(m);
+        let other = {
+            let s = s.clone();
+            spawn_big(move || {
+                let done = syscall(&s, t, 1, call::WAIT, args([0, 0, 0, NEVER]));
+                // Its core has not let go yet if the call let it run on: the
+                // space is there, ending or not.
+                if let Done::Ran(_) = done {
+                    assert!(s.global().domains[d].is_some(), "freed under a running thread");
+                    // The core is interrupted: it ends the thread if it is
+                    // marked, and goes on if it is not.
+                    s.interrupted(s.id(t), false);
+                }
+                done
+            })
+        };
+        let exited = syscall(&s, m, 0, call::EXIT, args([0; 4]));
+        assert_eq!(exited, Done::Ended);
+        // Freed only once the other thread is out of it.
+        if s.global().domains[d].is_none() {
+            assert!(!s.alive(t), "freed while its thread was held");
+        }
+        other.join().unwrap();
+        // The kick reaches its core if the thread was not ended by then.
+        if s.alive(t) {
+            assert!(!s.interrupted(s.id(t), false));
+        }
+        s.check_waits();
+        assert!(!s.alive(t) && !s.alive(m));
+        assert!(s.global().domains[d].is_none(), "freed with its last thread");
     });
 }
