@@ -319,10 +319,6 @@ fn permissions(kind: Kind) -> u64 {
 impl Arch for Fake {
     const ELF_MACHINE: u16 = 183;
 
-    fn virt(physical: usize) -> usize {
-        MACHINE.get().expect("no machine on this thread").0 + physical
-    }
-
     fn with_window<R>(slot: usize, physical: usize, f: impl FnOnce(*mut u8) -> R) -> R {
         let (base, _, kernel) = MACHINE.get().expect("no machine on this thread");
         assert!(slot < 2, "no such window slot");
@@ -348,6 +344,10 @@ impl Arch for Fake {
             "kernel touched frame {physical:#x}, which is not in the kernel pool"
         );
         base + physical
+    }
+
+    fn linear(physical: usize) -> usize {
+        MACHINE.get().expect("no machine on this thread").0 + physical
     }
 
     fn frames() -> &'static FrameAllocator {

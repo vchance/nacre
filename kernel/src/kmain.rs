@@ -55,11 +55,14 @@ pub fn kmain() -> ! {
     arch::start_timer();
     let cores = arch::start_cores();
     let _ = writeln!(arch::Console, "{cores} cores running");
+    // The window needs this core's number, so no sooner.
+    direct_map_check();
     // Debug builds now check the lock order on every core (`sync.rs`). Every
     // core knows its number from here, and none holds a ranked lock yet.
     nacre_core::sync::set_core_id(arch::core_id);
 
     let before = frames::free_count();
+    let kernel_before = frames::KERNEL.free_count();
     SCHEDULER.set_cores(cores);
     load_programs(&SCHEDULER);
     STARTED.store(true, Release);
@@ -70,6 +73,18 @@ pub fn kmain() -> ! {
     SCHEDULER.clear();
     process::report_idle(&mut arch::Console);
     assert_eq!(frames::free_count(), before, "a program's memory leaked");
+    assert_eq!(
+        frames::KERNEL.free_count(),
+        kernel_before,
+        "the kernel pool leaked"
+    );
+    let (pool_start, pool_end) = frames::pool();
+    let _ = writeln!(
+        arch::Console,
+        "kernel pool: at most {} of {} frames in use",
+        (pool_end - pool_start) / PAGE - frames::KERNEL.low_water().min(kernel_before),
+        (pool_end - pool_start) / PAGE
+    );
     let _ = writeln!(
         arch::Console,
         "all programs done, kernel still running, {free} MiB free"
@@ -159,6 +174,29 @@ fn load_programs(scheduler: &Scheduler) {
             let _ = writeln!(arch::Console, "[kernel] could not start {name}: {error}");
         }
     }
+}
+
+/// The kernel's half maps no sandbox memory (`docs/no-direct-map.md`): a frame
+/// from the sandbox allocator has no mapping at its linear address, a kernel
+/// pool frame has, and a window slot is empty while nobody uses it.
+fn direct_map_check() {
+    use nacre_core::arch::Arch;
+    let sandbox = frames::ALLOCATOR.allocate::<crate::machine::Hw>();
+    let sandbox = sandbox.expect("no sandbox memory");
+    let kernel = frames::KERNEL.allocate::<crate::machine::Hw>();
+    let kernel = kernel.expect("no kernel pool");
+    let mapped = |physical| arch::paging::kernel_entry(crate::machine::Hw::linear(physical));
+    assert!(mapped(sandbox.address()).is_none(), "the kernel maps a sandbox frame");
+    assert!(mapped(kernel.address()).is_some(), "the kernel pool is not mapped");
+    let (start, end) = frames::pool();
+    let _ = writeln!(
+        arch::Console,
+        "no direct map: sandbox frame {:#x} unmapped in the kernel half; kernel pool {} MiB at {start:#x}",
+        sandbox.address(),
+        (end - start) >> 20,
+    );
+    frames::ALLOCATOR.free(sandbox);
+    frames::KERNEL.free(kernel);
 }
 
 /// Takes every frame, which writes to all free memory, then gives one back and

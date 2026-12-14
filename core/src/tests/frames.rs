@@ -195,15 +195,15 @@ mod shared {
 
     impl Arch for Flat {
         const ELF_MACHINE: u16 = 0;
-        fn virt(physical: usize) -> usize {
+        fn linear(physical: usize) -> usize {
             machine();
             MACHINE.get().unwrap().0 + physical
         }
         fn kernel_virt(physical: usize) -> usize {
-            Self::virt(physical)
+            Self::linear(physical)
         }
         fn with_window<R>(_: usize, physical: usize, f: impl FnOnce(*mut u8) -> R) -> R {
-            f(Self::virt(physical) as *mut u8)
+            f(Self::linear(physical) as *mut u8)
         }
         fn frames() -> &'static FrameAllocator {
             machine()

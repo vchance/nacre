@@ -87,7 +87,15 @@ pub fn restore_interrupts(saved: usize) {
     }
 }
 
-static TABLES: RawCell<[Table; 32]> = RawCell::new([Table::EMPTY; 32]);
+/// The entry the kernel's tables hold for the address `at`, if it is mapped:
+/// for the boot self-test. Only after `init`, which was the last to write them.
+pub fn kernel_entry(at: usize) -> Option<u64> {
+    // SAFETY: the tables are complete and nothing writes them now.
+    let tables = unsafe { &*TABLES.get() };
+    nacre_core::mm::lookup::<crate::machine::Hw>(tables, TABLES.get() as usize - DIRECT, at)
+}
+
+static TABLES: RawCell<[Table; 128]> = RawCell::new([Table::EMPTY; 128]);
 
 unsafe extern "C" {
     /// Provided by the linker: the start of the loaded PE image.
@@ -100,8 +108,9 @@ static KERNEL_ROOT: AtomicUsize = AtomicUsize::new(0);
 /// A program's new root table gets the kernel's entries: on x86-64 one root
 /// covers both, and the kernel's pages are not user accessible.
 pub fn prepare_user_root(root: &mut [u64; 512]) {
-    // SAFETY: the kernel's root is complete and only read.
-    let kernel = unsafe { &*(crate::mm::virt(KERNEL_ROOT.load(Relaxed)) as *const [u64; 512]) };
+    // SAFETY: the kernel's root, the first table of `TABLES` in our image, is
+    // complete and only read.
+    let kernel = unsafe { &*TABLES.get().cast::<[u64; 512]>() };
     root.copy_from_slice(kernel);
 }
 
@@ -266,10 +275,10 @@ unsafe fn relocate(delta: usize) {
 /// stack at its new address. Call once, on core 0, with interrupts off, on the
 /// firmware's tables, and before anything stores a pointer into the image.
 ///
-/// The kernel sees physical memory at `DIRECT` plus its address: the first
-/// 4 GiB (RAM and devices: the firmware's memory type registers keep devices
-/// uncached), free RAM above, the screen, and its own image, each section with
-/// its own permissions. The image is also mapped where it is, until `then`
+/// The kernel's linear layout puts physical memory at `DIRECT` plus its address,
+/// and maps only: its own image, each section with its own permissions; the
+/// kernel pool; whatever below 4 GiB is not free RAM (devices, ACPI tables);
+/// the screen; and the window's table. The image is also mapped where it is, until `then`
 /// drops the lower half with `finish_move`.
 pub fn init(then: extern "sysv64" fn() -> !) -> ! {
     let pool = TABLES.get() as usize;
@@ -301,28 +310,41 @@ pub fn init(then: extern "sysv64" fn() -> !) -> ! {
     efi::free_ram(|start, end| chooser.see(start, end));
     crate::frames::set_pool(chooser.choose());
 
-    let mut start = PAGE;
-    for (hole_start, hole_end) in [(image_start, image_end), (FOUR_GIB, FOUR_GIB)] {
-        let end = hole_start.min(FOUR_GIB);
+    // Below 4 GiB: everything but free RAM and our image, which is mapped
+    // above. That leaves the devices, ACPI tables and the other memory the
+    // firmware owns; the firmware's memory type registers keep devices
+    // uncached. Free RAM is the allocator's: kernel pool or sandbox.
+    let mut holes = [(0usize, 0usize); 256];
+    let mut count = 0;
+    holes[0] = (image_start, image_end);
+    count += 1;
+    efi::free_ram(|start, end| {
+        let (start, end) = (start.max(PAGE), end.min(FOUR_GIB));
         if start < end {
+            assert!(count < holes.len(), "too many memory map entries");
+            holes[count] = (start, end);
+            count += 1;
+        }
+    });
+    let holes = &mut holes[..count];
+    holes.sort_unstable();
+    let mut start = PAGE;
+    for &(hole_start, hole_end) in holes.iter().chain(&[(FOUR_GIB, FOUR_GIB)]) {
+        if start < hole_start {
             mapper.map(Region {
                 start,
-                end,
+                end: hole_start,
                 kind: Kind::Data,
             });
         }
         start = start.max(hole_end);
     }
-    efi::free_ram(|start, end| {
-        let start = start.max(FOUR_GIB);
-        let end = end.min(crate::frames::LIMIT);
-        if start < end {
-            mapper.map(Region {
-                start,
-                end,
-                kind: Kind::Data,
-            });
-        }
+    // The kernel pool: the only RAM the kernel maps.
+    let (pool_start, pool_end) = crate::frames::pool();
+    mapper.map(Region {
+        start: pool_start,
+        end: pool_end,
+        kind: Kind::Data,
     });
     if let Some((start, size)) = screen::extent() {
         if start >= FOUR_GIB {
@@ -389,10 +411,10 @@ pub fn init(then: extern "sysv64" fn() -> !) -> ! {
 /// turns on what protects the kernel from programs.
 pub fn finish_move() {
     let root = KERNEL_ROOT.load(Relaxed);
-    // SAFETY: the kernel's root, seen at DIRECT; the lower half is no longer
-    // used, and this core alone runs.
+    // SAFETY: the kernel's root, the first table of `TABLES` in our image; the
+    // lower half is no longer used, and this core alone runs.
     unsafe {
-        let table = &mut *(crate::mm::virt(root) as *mut [u64; 512]);
+        let table = &mut *TABLES.get().cast::<[u64; 512]>();
         table[..256].fill(0);
         asm!("mov cr3, {}", in(reg) root, options(nostack));
     }

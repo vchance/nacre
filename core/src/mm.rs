@@ -2,8 +2,8 @@
 //! entries over 4 KiB pages, so only the bits in an entry differ, and those come
 //! from `Arch`.
 //!
-//! The kernel sees physical memory at an offset from its address, which
-//! `Arch::virt` applies. Page table entries and frames hold physical addresses.
+//! The kernel's linear layout puts physical memory at an offset from its
+//! address, which `Arch::linear` applies, though it maps only some of it. Page table entries and frames hold physical addresses.
 #![forbid(unsafe_code)]
 
 use core::marker::PhantomData;
@@ -72,9 +72,9 @@ impl<'a, A: Arch> Mapper<'a, A> {
         self.pool_physical
     }
 
-    /// Maps a region, given by physical address, at `virt` of it.
+    /// Maps a region, given by physical address, where the linear layout puts it.
     pub fn map(&mut self, region: Region) {
-        self.map_at(region, A::virt(region.start));
+        self.map_at(region, A::linear(region.start));
     }
 
     /// Maps a region, given by physical address, at `at`. Panics if regions
@@ -128,18 +128,7 @@ impl<'a, A: Arch> Mapper<'a, A> {
     /// The entry that maps `at`: a page's, or a 2 MiB block's. `None` if
     /// nothing is mapped there.
     pub fn lookup(&self, at: usize) -> Option<u64> {
-        let mut table = 0;
-        for depth in 0..4 {
-            let entry = self.pool[table].0[index(at, depth)];
-            if entry == 0 {
-                return None;
-            }
-            if depth == 3 || A::is_block(entry) {
-                return Some(entry);
-            }
-            table = (A::table_address(entry) - self.pool_physical) / size_of::<Table>();
-        }
-        None
+        lookup::<A>(self.pool, self.pool_physical, at)
     }
 
     /// Writes the entry mapping physical `address` at `at`, at `level` (0 is
@@ -173,4 +162,24 @@ impl<'a, A: Arch> Mapper<'a, A> {
 
 pub fn index(address: usize, depth: usize) -> usize {
     (address >> (39 - 9 * depth)) % ENTRIES
+}
+
+/// The entry that maps `at` in the tables built in `pool`, which is at
+/// `pool_physical` in physical memory, from the root, its first table: a page's,
+/// or a 2 MiB block's. `None` if nothing is mapped there.
+pub fn lookup<A: Arch>(pool: &[Table], pool_physical: usize, at: usize) -> Option<u64> {
+    let mut table = 0;
+    for depth in 0..4 {
+        let entry = pool[table].0[index(at, depth)];
+        if entry == 0 {
+            return None;
+        }
+        if depth == 3 || A::is_block(entry) {
+            return Some(entry);
+        }
+        // A table outside the pool (the window's) is not walked.
+        table = A::table_address(entry).checked_sub(pool_physical)? / size_of::<Table>();
+        pool.get(table)?;
+    }
+    None
 }

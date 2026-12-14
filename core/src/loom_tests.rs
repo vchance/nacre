@@ -657,15 +657,15 @@ mod machine {
     impl Arch for LoomHost {
         const ELF_MACHINE: u16 = 183;
 
-        fn virt(physical: usize) -> usize {
+        fn linear(physical: usize) -> usize {
             MEMORY.get().expect("no machine") + physical
         }
         fn with_window<R>(_: usize, physical: usize, f: impl FnOnce(*mut u8) -> R) -> R {
-            f(Self::virt(physical) as *mut u8)
+            f(Self::linear(physical) as *mut u8)
         }
         fn kernel_virt(physical: usize) -> usize {
             assert!(Self::kernel_frames().contains(physical), "not in the kernel pool");
-            Self::virt(physical)
+            Self::linear(physical)
         }
         fn frames() -> &'static FrameAllocator {
             ALLOCATOR.lock().unwrap().expect("no machine")

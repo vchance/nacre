@@ -109,6 +109,14 @@ pub fn restore_interrupts(saved: usize) {
     unsafe { asm!("msr daif, {}", in(reg) saved as u64, options(nomem, nostack)) };
 }
 
+/// The entry the kernel's tables hold for the address `at`, if it is mapped:
+/// for the boot self-test. Only after `init`, which was the last to write them.
+pub fn kernel_entry(at: usize) -> Option<u64> {
+    // SAFETY: the tables are complete and nothing writes them now.
+    let tables = unsafe { &*TABLES.get() };
+    nacre_core::mm::lookup::<crate::machine::Hw>(tables, physical(TABLES.get() as usize), at)
+}
+
 /// A root table with nothing in it, for TTBR0 while a core runs no program.
 static EMPTY: Table = Table::EMPTY;
 
@@ -289,9 +297,10 @@ pub fn free_memory(add: fn(usize, usize)) {
 /// Builds the kernel's tables and installs them. Call once, on core 0, with
 /// the boot tables from `boot.s` in use.
 ///
-/// The kernel sees physical memory at `DIRECT` plus its address: RAM, its own
-/// image (linked there) and the devices it uses. Nothing is mapped in the
-/// lower half, which belongs to programs.
+/// The kernel's linear layout puts physical memory at `DIRECT` plus its
+/// address, and maps only its own image (linked there), the kernel pool, the RAM
+/// the device tree reserves or holds, the devices it uses, and the window's
+/// table. Nothing is mapped in the lower half, which belongs to programs.
 pub fn init() -> &'static str {
     let text = physical((&raw const __text_start) as usize);
     let image_end = image().1;
@@ -308,11 +317,24 @@ pub fn init() -> &'static str {
     );
     gic::detect(fdt::gic(device_tree()).expect("no interrupt controller in the device tree"));
     let uart = fdt::uart(device_tree());
-    // Everything in RAM but the kernel image, which is mapped section by
-    // section below.
+    // The kernel pool, from the RAM nobody uses.
+    let unused = unused();
+    let mut chooser = frames::PoolChooser::new();
+    for (start, end) in unused.iter() {
+        chooser.see(start, end);
+    }
+    let pool = chooser.choose();
+    frames::set_pool(pool);
+    // The RAM the kernel itself uses, but for its image, which is mapped
+    // section by section below: the device tree, what the tree reserves, the
+    // spin tables. Every other frame of RAM is the allocator's, and unmapped,
+    // but for the kernel pool.
     let mut memory = ram();
     memory.remove(text, image_end);
-    for (start, end) in memory.iter() {
+    for (start, end) in unused.iter() {
+        memory.remove(start, end);
+    }
+    for (start, end) in memory.iter().chain([pool]) {
         mapper.map(Region {
             start,
             end,
@@ -361,12 +383,6 @@ pub fn init() -> &'static str {
         crate::window::BASE,
         physical(&raw const crate::window::TABLE as usize),
     );
-
-    let mut chooser = frames::PoolChooser::new();
-    for (start, end) in unused().iter() {
-        chooser.see(start, end);
-    }
-    frames::set_pool(chooser.choose());
 
     ROOT.store(mapper.root(), Relaxed);
     install()

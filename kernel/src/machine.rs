@@ -15,7 +15,7 @@ pub type Object = nacre_core::object::Object<Hw>;
 impl Arch for Hw {
     const ELF_MACHINE: u16 = arch::ELF_MACHINE;
 
-    fn virt(physical: usize) -> usize {
+    fn linear(physical: usize) -> usize {
         physical + arch::DIRECT
     }
 

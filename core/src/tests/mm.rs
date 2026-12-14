@@ -67,7 +67,7 @@ fn map_uses_the_direct_offset() {
     let mut tables = pool(8);
     let mut mapper = Mapper::<Fake>::new(&mut tables, POOL);
     mapper.map(region(PAGE, 1, Kind::ReadOnly));
-    let at = <Fake as crate::arch::Arch>::virt(PAGE);
+    let at = <Fake as crate::arch::Arch>::linear(PAGE);
     assert_eq!(decode(mapper.lookup(at).unwrap()).address, PAGE);
     drop(world);
 }
