@@ -262,8 +262,11 @@ fn an_object_slot_is_free_again_when_its_object_goes_and_is_found_clean() {
 
 /// The scene of the generation tests: thread `old` has been stopped by its
 /// core, which has yet to `park` it, waiting on a notification; its domain is
-/// ended, as if by another core; and a new domain's thread, `new`, takes the
-/// same slot. Returns the rig, the client `c`, the old thread's id, and the
+/// ended, as if by another core, which leaves the thread to its own core to
+/// end; that core parks it, which ends it; and a new domain's thread, `new`,
+/// takes the same slot. What the tests then send to the slot are what was
+/// still on its way for `old`: a second `park`, a deadline, a `finish`.
+/// Returns the rig, the client `c`, the old thread's id, and the
 /// new thread's slot, which is the old one's.
 fn reused_slot() -> (Rig, usize, crate::scheduler::ThreadId, usize) {
     let (mut rig, c, s, _) = service();
@@ -274,6 +277,8 @@ fn reused_slot() -> (Rig, usize, crate::scheduler::ThreadId, usize) {
         After::Stop
     ));
     rig.scheduler.end(s, format_args!("ended by the test"));
+    assert!(rig.alive(s), "its core holds it: it is ended when that core parks it");
+    assert!(rig.scheduler.park(old).is_none());
     assert!(!rig.alive(s));
     let budget = rig.budget(BUDGET);
     let new = rig.spawn(&[(notification, rights::SIGNAL | rights::WAIT)], budget);

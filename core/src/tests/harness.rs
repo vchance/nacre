@@ -144,13 +144,14 @@ impl Rig {
             .spawn("fake", bytes, 7, &unbadged, budget)?;
         let domain = self.world.started()[started];
         // Its first run, which the tests do not model.
-        let runs = self.world.take_runs();
-        assert_eq!(runs.len(), 1);
-        assert_eq!(runs[0].thread, thread);
-        assert_eq!(runs[0].domain, domain);
+        let run = self
+            .world
+            .take_run(self.scheduler.id(thread))
+            .expect("its first run is queued");
+        assert_eq!(run.domain, domain);
         assert_eq!(self.scheduler.domain_of(thread), domain);
         assert_ne!(thread, domain, "thread and domain slots are kept apart");
-        assert_eq!(runs[0].context.argument, 7);
+        assert_eq!(run.context.argument, 7);
         Ok(thread)
     }
 
@@ -217,13 +218,17 @@ impl Rig {
                 self.switched(run);
                 Outcome::Blocked
             }
-            After::Stop if self.scheduler.alive(p) => {
+            After::Stop => {
                 // Its core has switched away from its tables. Nothing else
-                // runs meanwhile in a test, so nobody woke it before.
+                // runs meanwhile in a test, so nobody woke it before. A thread
+                // that ended is ended by this (or was, by the call).
                 assert!(self.scheduler.park(self.scheduler.id(p)).is_none());
-                Outcome::Blocked
+                if self.scheduler.alive(p) {
+                    Outcome::Blocked
+                } else {
+                    Outcome::Ended
+                }
             }
-            After::Stop => Outcome::Ended,
         };
         if let (true, Outcome::Reply([status::OK, slot, _])) = (is_split, outcome) {
             let object = self.object_in(p, slot).expect("a new budget");
@@ -234,8 +239,8 @@ impl Rig {
     }
 
     /// Notes who the scheduler made runnable, and with what.
-    fn collect(&mut self) {
-        for run in self.world.take_runs() {
+    pub fn collect(&mut self) {
+        for run in self.world.take_woken_runs() {
             self.note_run(run);
         }
     }
