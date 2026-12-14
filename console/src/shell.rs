@@ -15,6 +15,8 @@ list        the programs, and those running
 run <name>  start a program
 end <n>     end a running program
 stats       counters
+Ctrl-C      to the running program
+Ctrl-]      take the terminal back
 ";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

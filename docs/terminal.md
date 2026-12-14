@@ -112,8 +112,7 @@ Errors: 1 malformed, 2 another read is waiting, 3 cancelled by a reset.
   character, Ctrl-U the line; Ctrl-C discards the line and interrupts; Ctrl-D
   ends the input, or ends a line without `\n`. Escape sequences are ignored.
   Output `\n` becomes `\r\n`.
-- Raw mode passes every byte, Ctrl-C among them: there is no interrupt. Open
-  for the owner, since a program in raw mode then cannot be interrupted.
+- Raw mode passes every byte, Ctrl-C among them: there is no interrupt.
 - A line is at most 256 bytes and unread input 1024. What does not fit is
   dropped and counted.
 - The interrupt ends a waiting read (flag 2); with none waiting it signals the
@@ -141,22 +140,22 @@ console and the shell do not end.
   settings stay the kernel's and the firmware's.
 - **`shell`** runs a program with the console lent to it as the foreground: it
   derives a capability (badge 1) from its own, gives that to the child, and
-  waits for the child to end or for the interrupt key, looking every 20 ms
+  waits for the child to end or for the attention key, looking every 20 ms
   since there is no wait for both. Then `REVOKE`, `Reset`, `Watch` again. A
   program still running after the key stays, without a console, until `end`.
-- **`demo`** reads a line and echoes it; **`hog`** ignores the interrupt key
+- **`demo`** reads a line and echoes it; **`hog`** ignores Ctrl-C
   and keeps reading, to show that it loses the console all the same.
 
-**The lender's watch.** Section 3 sends the interrupt to whoever is reading, so
-a program that always reads would hear every Ctrl-C and its lender none. The
-server therefore keeps the watch of a holder whose capability has no badge (the
-lender: what the shell was started with) apart from the console's one watch,
-signals it for every Ctrl-C byte typed, raw mode included, and keeps it across
-a `Reset`. A lent capability is badged, which its holder cannot remove, so it
-can neither register that watch nor replace it. One level of lending has this:
-a program that lends on what it was lent gets no such watch of its own.
-**For the owner:** this takes Ctrl-C from a raw-mode program that wants it as
-input.
+**The attention key (owner, 2026-12-14).** Ctrl-C belongs to programs: it
+interrupts the reader or signals the console's watch, and in raw mode it is an
+ordinary byte. Taking the terminal back has its own key, **Ctrl-]**. The
+server consumes it, so no program reads it, and signals only the watch of the
+holder whose capability has no badge (the lender: what the shell was started
+with), which it keeps apart from the console's one watch and across a `Reset`.
+A lent capability is badged, which its holder cannot remove, so it can neither
+register that watch nor replace it. One level of lending has this: a program
+that lends on what it was lent gets no such watch of its own. A program that
+neither reads nor watches is not ended by Ctrl-C.
 
 **Counters.** `stats` shows the shell's counts (programs started, ended and
 refused, take-backs) and, by a request outside the protocol that only the

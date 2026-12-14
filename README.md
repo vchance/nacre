@@ -20,8 +20,9 @@ the console and the shell instead of the test programs (`docs/terminal.md`):
     cargo x86-shell    # x86-64
 
 At the `> ` prompt: `help`, `list`, `run demo` (reads a line and echoes it),
-`run hog` (will not give the terminal back: press Ctrl-C), `end <n>`, `stats`.
-Ctrl-C takes the terminal back from whatever is running. Quit QEMU with Ctrl-A
+`run hog` (ignores Ctrl-C and will not give the terminal back), `end <n>`,
+`stats`. Ctrl-C goes to the running program; Ctrl-] takes the terminal back
+from it, whatever it does. Quit QEMU with Ctrl-A
 then X.
 
 To see the fault handler work, add `--features fault-test` to either command.

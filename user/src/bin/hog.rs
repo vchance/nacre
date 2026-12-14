@@ -1,5 +1,5 @@
-//! A program that will not give its console back: it ignores the interrupt
-//! key, goes on reading and asks to be told of the key itself. Its lender takes
+//! A program that will not give its console back: it ignores Ctrl-C, goes on
+//! reading and asks to be told of keys itself. Its lender takes
 //! the console back with `REVOKE` all the same (docs/terminal.md section 2),
 //! which this reports to the kernel's log before it waits to be ended.
 #![no_std]

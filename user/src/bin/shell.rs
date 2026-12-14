@@ -1,6 +1,6 @@
 //! The shell (docs/terminal.md): built-ins over the embedded programs. What it
 //! runs is lent the console and has the terminal until it ends or the
-//! interrupt key is pressed; then the shell takes it back with `REVOKE`, which
+//! attention key, Ctrl-], is pressed; then the shell takes it back with `REVOKE`, which
 //! needs nothing from the program.
 #![no_std]
 #![no_main]
@@ -23,7 +23,7 @@ const PAGES: usize = 512;
 /// The most programs running at once.
 const RUNNING: usize = 8;
 /// How often the shell looks whether its foreground program has ended: there
-/// is no way to wait for that and for the interrupt key at once.
+/// is no way to wait for that and for the attention key at once.
 const LOOK_NS: u64 = 20_000_000;
 /// How long after a take-back the shell waits to say whether the program ended.
 const SETTLE_NS: u64 = 100_000_000;
@@ -41,7 +41,7 @@ struct Job {
 struct Jobs {
     console: Client,
     boot: Boot,
-    /// Signalled by the console when the interrupt key is pressed.
+    /// Signalled by the console when the attention key is pressed.
     interrupt: u64,
     jobs: [Option<Job>; RUNNING],
     /// The last number given.
@@ -210,7 +210,7 @@ impl System for Jobs {
         Ok(())
     }
 
-    /// Waits for program `number` to end, or for the interrupt key, and takes
+    /// Waits for program `number` to end, or for the attention key, and takes
     /// the console back.
     fn foreground(&mut self, number: u32) -> fmt::Result {
         let Some(job) = self.find(number) else {
@@ -232,7 +232,7 @@ impl System for Jobs {
         self.take_back();
         if interrupted {
             self.taken_back += 1;
-            // Most programs end at the key: give this one a moment to.
+            // It may be about to end: give it a moment to.
             let until = clock() + SETTLE_NS;
             while !ended(job.domain) && clock() < until {
                 let _ = wait_until(self.interrupt, 0, clock() + LOOK_NS);
@@ -270,7 +270,7 @@ impl System for Jobs {
             self,
             "programs: {started} started, {ended} ended, {failed} refused"
         )?;
-        writeln!(self, "console take-backs on interrupt: {taken_back}")?;
+        writeln!(self, "console take-backs: {taken_back}")?;
         match self.console.stats() {
             Ok([bytes_in, bytes_out, dropped, resets]) => {
                 writeln!(self, "console: {bytes_in} bytes in, {bytes_out} out")?;

@@ -213,7 +213,9 @@ SCRIPT = [
     (["programs:", "  demo", "  hog", "running:", "> "], "run demo\r"),
     (["started 1", "demo: type a line: "], "hello there\r"),
     (["demo: you typed: hello there", "> "], "run hog\r"),
+    # Ctrl-C is the program's, which ignores it; Ctrl-] takes the terminal.
     (["hog: I will not let go"], "\x03"),
+    (["^C"], "\x1d"),
     (["console taken back: 2 is still running", "> "], "list\r"),
     (["  2 hog", "> "], "end 2\r"),
     (["ended 2", "> "], "run spinner\r"),
@@ -223,15 +225,15 @@ SCRIPT = [
     (["unknown command; try help", "> "], "abandoned\x03"),
     (["> "], "run demo\r"),
     (["demo: type a line: "], "\x03"),
-    (["console taken back: 5 has ended", "> "], "stats\r"),
-    (["programs: 5 started, 5 ended, 0 refused", "console take-backs on interrupt: ",
+    (["demo: interrupted", "> "], "stats\r"),
+    (["programs: 5 started, 5 ended, 0 refused", "console take-backs: ",
       "resets", "> "], "run hog\r"),
 ]
 # Programs that stay use up the shell's budget: seven fit, the eighth is
 # refused, and the shell carries on.
 for number in range(6, 13):
     SCRIPT += [
-        (["hog: I will not let go"], "\x03"),
+        (["hog: I will not let go"], "\x1d"),
         ([f"console taken back: {number} is still running", "> "], "run hog\r"),
     ]
 SCRIPT += [(["no room to start it", "> "], None)]

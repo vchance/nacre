@@ -22,8 +22,9 @@ use user::{
     thread_start, wait,
 };
 
-/// The interrupt key.
-const CTRL_C: u8 = 0x03;
+/// Ctrl-], the key that asks for the terminal back. It reaches the lender only,
+/// never a program's input, so that Ctrl-C can be the programs' own.
+const ATTENTION: u8 = 0x1d;
 /// Output not yet in the port.
 const OUTPUT: usize = 4096;
 /// The interrupt thread's stack.
@@ -114,7 +115,7 @@ struct State {
     output: Ring<u8, OUTPUT>,
     /// The reply object of the read that waits.
     waiting: Option<u64>,
-    /// The lender's notification and the bits the interrupt key sets in it.
+    /// The lender's notification and the bits the attention key sets in it.
     owner: Option<(u64, u64)>,
 }
 
@@ -158,17 +159,18 @@ impl State {
     }
 
     fn typed(&mut self, byte: u8) {
+        // Heard by the lender whoever is reading and in any mode, so that a
+        // program it lent to cannot keep the terminal.
+        if byte == ATTENTION {
+            if let Some((to, bits)) = self.owner {
+                notify(to, bits);
+            }
+            return;
+        }
         let output = &mut self.output;
         let typed = self.console.typed(byte, &mut |b| output.push_all(b));
         self.answer(typed.reader);
         if let Some(Signal { to, bits }) = typed.signal {
-            notify(to, bits);
-        }
-        // The lender hears of the key whoever is reading, and in any mode, so
-        // that a program it lent to cannot keep the terminal.
-        if byte == CTRL_C
-            && let Some((to, bits)) = self.owner
-        {
             notify(to, bits);
         }
     }
