@@ -7,6 +7,7 @@ mod closed;
 mod domains;
 mod elf;
 mod fast;
+mod faults;
 mod frames;
 mod harness;
 mod ipc;

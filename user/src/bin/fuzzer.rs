@@ -24,12 +24,14 @@ const CALLS: u32 = 50_000;
 /// The system calls it tries: everything but `EXIT` and `THREAD_EXIT`, which
 /// would end it (or, with no other thread, the program), and the two retired
 /// numbers (2 and 3), which it does try.
-// 2 and 3 are retired and 34 is past the end: they must return `INVALID`.
+// 2 and 3 are retired and 35 is past the end: they must return `INVALID`.
+// 34 sets fault handlers: on its children, whose threads then wait for an
+// answer it does not give, until it ends them.
 // 29 to 33 are the calls on devices: it has no device control and so no
 // interrupt either, and each must be refused.
-const NUMBERS: [u64; 33] = [
+const NUMBERS: [u64; 34] = [
     0, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 23, 24, 25, 26,
-    27, 28, 29, 30, 31, 32, 33, 34,
+    27, 28, 29, 30, 31, 32, 33, 34, 35,
 ];
 const DOMAIN_CREATE: u64 = abi::call::DOMAIN_CREATE;
 const DOMAIN_GIVE: u64 = abi::call::DOMAIN_GIVE;
@@ -133,6 +135,15 @@ fn aim(random: &mut Random, number: u64, kid: Option<u64>, args: &mut [u64; 8]) 
     // Its own threads are made with `NO_SLOT`; one in four is made elsewhere.
     if number == THREAD_CREATE && random.next() % 4 != 0 {
         args[1] = abi::NO_SLOT;
+    }
+    if number == abi::call::FAULT_HANDLER
+        && let Some(kid) = kid
+        && random.next() % 4 != 0
+    {
+        args[0] = kid;
+        let endpoint = random.next() % 32;
+        args[1] = random.pick(&[endpoint, abi::NO_SLOT]);
+        args[2] = random.next() % 3;
     }
     if !(DOMAIN_CREATE..=DOMAIN_INFO).contains(&number) && number != THREAD_CREATE {
         return;

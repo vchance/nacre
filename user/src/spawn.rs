@@ -55,15 +55,17 @@ pub struct Program<'a> {
 /// memory, its stack and its thread. Returns the slots of the capabilities to
 /// the domain and the thread, which the caller may delete: the program runs on.
 pub fn spawn(program: &Program<'_>, budget: u64) -> Result<Spawned<u64, u64>, Failure> {
-    spawn_then(program, budget, &mut || {})
+    spawn_then(program, budget, &mut |_| {})
 }
 
 /// `spawn`, calling `ready` when all is made and the program is about to
-/// start: what the parent writes there comes before anything the child does.
+/// start, with the slot of the capability to its domain: what the parent does
+/// there, such as writing a line or setting a fault handler, comes before
+/// anything the child does.
 pub fn spawn_then(
     program: &Program<'_>,
     budget: u64,
-    ready: &mut dyn FnMut(),
+    ready: &mut dyn FnMut(u64),
 ) -> Result<Spawned<u64, u64>, Failure> {
     let image = parse(program.image, MACHINE, &Limits::NACRE).map_err(Failure::Image)?;
     let stack = Stack::at_default(&Limits::NACRE, STACK_PAGES);
@@ -76,6 +78,7 @@ pub fn spawn_then(
     let mut spawner = Spawner {
         name: program.name,
         ready,
+        child: 0,
     };
     execute(&mut spawner, &plan, &request).map_err(Failure::Call)
 }
@@ -83,7 +86,8 @@ pub fn spawn_then(
 /// `loader::Builder` with the system calls. Capabilities are named by slot.
 struct Spawner<'a> {
     name: &'a str,
-    ready: &'a mut dyn FnMut(),
+    ready: &'a mut dyn FnMut(u64),
+    child: u64,
 }
 
 impl Builder for Spawner<'_> {
@@ -93,7 +97,8 @@ impl Builder for Spawner<'_> {
     type Thread = u64;
 
     fn domain_create(&mut self, budget: u64) -> Result<u64, Error> {
-        domain_create(budget, self.name)
+        self.child = domain_create(budget, self.name)?;
+        Ok(self.child)
     }
 
     fn allocate(&mut self, budget: u64, pages: u64) -> Result<u64, Error> {
@@ -166,7 +171,7 @@ impl Builder for Spawner<'_> {
         stack: u64,
         argument: u64,
     ) -> Result<(), Error> {
-        (self.ready)();
+        (self.ready)(self.child);
         thread_start_at(thread, entry, stack, argument)
     }
 

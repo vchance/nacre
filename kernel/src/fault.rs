@@ -14,7 +14,7 @@ pub enum Access {
 }
 
 #[derive(Clone, Copy, Debug)]
-// The fields are only printed (via `Debug`) until processes can receive faults.
+// `code` is only printed (via `Debug`): a fault handler is told the kind.
 #[allow(dead_code)]
 pub enum Fault {
     /// A memory access the hardware refused: unmapped, forbidden, misaligned

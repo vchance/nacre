@@ -59,6 +59,19 @@ impl Context {
     pub fn set_result(&mut self, values: [u64; WORDS]) {
         self.frame.x[..WORDS].copy_from_slice(&values);
     }
+
+    pub fn instruction_pointer(&self) -> u64 {
+        self.frame.elr
+    }
+
+    pub fn stack_pointer(&self) -> u64 {
+        self.stack
+    }
+
+    /// Where the program goes on when it next runs.
+    pub fn set_instruction_pointer(&mut self, address: u64) {
+        self.frame.elr = address;
+    }
 }
 
 /// Per core: the program running there, and the kernel stack to return to.

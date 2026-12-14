@@ -18,7 +18,7 @@ use std::vec::Vec;
 use crate::arch::Arch;
 use crate::frames::{Class, FrameAllocator};
 use crate::mm::{Kind, PAGE};
-use crate::scheduler::{Host, Run, ThreadId, WORDS};
+use crate::scheduler::{FaultReport, Host, Run, ThreadId, WORDS};
 use crate::sync::atomic::AtomicU64;
 
 const VALID: u64 = 1;
@@ -448,6 +448,31 @@ impl Host for Fake {
     type Context = FakeContext;
     type Fault = &'static str;
     const MAX_CORES: usize = 4;
+
+    fn report_fault(fault: &&'static str, context: &FakeContext) -> FaultReport {
+        use abi::fault::{access, kind};
+        // The instruction pointer and stack pointer are the context's `entry`
+        // and `stack`; the address of a memory fault is its argument.
+        let (kind, access, address) = match *fault {
+            "illegal" => (kind::ILLEGAL_INSTRUCTION, access::NONE, 0),
+            "breakpoint" => (kind::BREAKPOINT, access::NONE, 0),
+            "other" => (kind::OTHER, access::NONE, 0),
+            "read" => (kind::MEMORY, access::READ, context.argument),
+            "execute" => (kind::MEMORY, access::EXECUTE, context.argument),
+            _ => (kind::MEMORY, access::WRITE, context.argument),
+        };
+        FaultReport {
+            kind,
+            address: address as u64,
+            ip: context.entry as u64,
+            access,
+            sp: context.stack as u64,
+        }
+    }
+
+    fn resume_at(context: &mut FakeContext, address: usize) {
+        context.entry = address;
+    }
 
     fn new_context(entry: usize, stack: usize, argument: usize) -> FakeContext {
         FakeContext {

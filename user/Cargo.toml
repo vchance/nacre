@@ -99,3 +99,13 @@ bench = false
 name = "hog"
 test = false
 bench = false
+
+[[bin]]
+name = "crash"
+test = false
+bench = false
+
+[[bin]]
+name = "lazy"
+test = false
+bench = false

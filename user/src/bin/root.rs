@@ -10,15 +10,16 @@ use abi::boot::{CONTROL_SLOT, INFO_SLOT};
 use user::boot::Boot;
 #[cfg(target_arch = "aarch64")]
 use user::device_memory;
+use user::link::lazy::{NOWHERE, PAGE_AT};
 use user::link::lodger::{HELLO, LOAN, REPORT, TAKEN};
 #[cfg(target_arch = "x86_64")]
 use user::ports_create;
 use user::rights::{ALL, CONTROL, GRANT, READ, RECEIVE, SEND, SPEND};
-use user::spawn::{Give, Program, spawn};
+use user::spawn::{Give, Program, spawn_then};
 use user::{
-    BUDGET, Error, Message, allocate, clock, create_endpoint, create_notification, create_reply,
-    delete, derive, domain_end, domain_info, interrupt_create, println, receive, reply, revoke,
-    split,
+    BUDGET, Error, Fault, Message, allocate, clock, create_endpoint, create_notification,
+    create_reply, delete, derive, domain_end, domain_info, end_faulted_program, fault_handler,
+    interrupt_create, map_into, println, receive, reply, resume, revoke, split,
 };
 
 /// Pages each program may have the kernel use for it: 4 MiB.
@@ -55,6 +56,18 @@ fn start(
     capabilities: &[Give],
     pages: usize,
 ) -> Option<u64> {
+    start_then(boot, name, argument, capabilities, pages, &mut |_| {})
+}
+
+/// `start`, calling `ready` with the child before it runs.
+fn start_then(
+    boot: &Boot,
+    name: &str,
+    argument: u64,
+    capabilities: &[Give],
+    pages: usize,
+    ready: &mut dyn FnMut(u64),
+) -> Option<u64> {
     let budget = match split(BUDGET, pages) {
         Ok(slot) => slot,
         Err(error) => {
@@ -70,7 +83,7 @@ fn start(
         argument,
         capabilities: &gives[..capabilities.len() + 1],
     };
-    let started = spawn(&program, budget);
+    let started = spawn_then(&program, budget, ready);
     // The child has its own capability to the budget, if it started.
     let _ = delete(budget);
     match started {
@@ -155,6 +168,50 @@ fn serial(boot: &Boot) -> Result<(), &'static str> {
         }
     }
     delete(child).map_err(|_| "could not delete")
+}
+
+/// Starts `lazy` with a fault handler and answers its two faults: the first
+/// by mapping the page it wrote to and resuming it, the second by ending it
+/// (docs/faults.md). Alone, as the checks above are.
+fn lazy(boot: &Boot) -> Result<(), &'static str> {
+    const WHO: u64 = 0x1a2;
+    let faults = create_endpoint(BUDGET).map_err(|_| "no endpoint")?;
+    let answer = create_reply(BUDGET).map_err(|_| "no reply object")?;
+    let mut handled = Ok(());
+    let child = start_then(boot, "lazy", 0, &[], LODGER_PAGES, &mut |child| {
+        handled = fault_handler(child, faults, WHO);
+    })
+    .ok_or("no lazy")?;
+    handled.map_err(|_| "could not set the fault handler")?;
+    let next = || {
+        let got = receive(faults, answer, 0, clock() + PATIENCE).map_err(|_| "no fault")?;
+        let fault = Fault::of(&got.message).ok_or("not a fault message")?;
+        let ours = got.badge == WHO
+            && fault.kind == abi::fault::kind::MEMORY
+            && fault.access == abi::fault::access::WRITE;
+        if ours { Ok(fault) } else { Err("not the fault expected") }
+    };
+    if next()?.address != PAGE_AT as u64 {
+        return Err("the first fault was elsewhere");
+    }
+    let memory = allocate(1).map_err(|_| "no memory")?;
+    map_into(child, memory, PAGE_AT as u64, abi::access::READ_WRITE)
+        .map_err(|_| "could not map the page")?;
+    reply(answer, &resume(0)).map_err(|_| "could not resume it")?;
+    println!("root: lazy: mapped the page it wrote to and resumed it");
+    if next()?.address != NOWHERE as u64 {
+        return Err("the second fault was elsewhere");
+    }
+    reply(answer, &end_faulted_program()).map_err(|_| "could not end it")?;
+    let info = domain_info(child).map_err(|_| "no information")?;
+    if info.how != abi::domain::how::FAULT {
+        return Err("lazy was not ended for its fault");
+    }
+    println!("root: lazy: ended it at its second fault");
+    for slot in [child, memory, faults, answer] {
+        delete(slot).map_err(|_| "could not delete")?;
+    }
+    Ok(())
 }
 
 /// Pages of the console and of the shell, which pays for what it runs.
@@ -248,6 +305,9 @@ fn main(_: usize) {
         Err(what) => println!("root: WRONG, {what}"),
     }
     if let Err(what) = serial(&boot) {
+        println!("root: WRONG, {what}");
+    }
+    if let Err(what) = lazy(&boot) {
         println!("root: WRONG, {what}");
     }
     let w = match wires() {

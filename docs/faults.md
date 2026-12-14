@@ -80,3 +80,72 @@ revoke; loom for a handler answering while the domain ends; the fuzzers learn
 the call; a matrix program that handles its child's fault by mapping the page
 and resuming, and another that ends the child. The shell reports a crashed
 program.
+
+## 8. As built (ABI 1.4)
+
+`feature::FAULTS` (8). Code: `core/src/scheduler/faults.rs`; the message, the
+answers and the call are written down in `abi/src/lib.rs` (`fault`,
+`info::FAULT`, `call::FAULT_HANDLER`).
+
+**The call.** `FAULT_HANDLER(target, endpoint, badge)`, call 34. `target` is a
+thread or domain capability with `CONTROL`; `endpoint` an endpoint capability
+with `SEND`, or `NO_SLOT` to remove what was set. The kernel keeps a capability
+derived from the one given, in the thread's or domain's record and in no table.
+It is a child of the one given, so `REVOKE` of that one or of an ancestor
+removes it; deleting the one given leaves it.
+
+**The message.** Info is `info::FAULT | info::CALLED` with label 0. Only the
+kernel sets `FAULT`: `CALL`, `SEND`, `REPLY` and `REPLY_RECEIVE` answer
+`INVALID` to it. Words: kind (0 memory, 1 illegal instruction, 2 breakpoint,
+3 other); address (memory faults, else 0); instruction pointer; stack
+pointer's page with the access (1 read, 2 write, 3 execute, 0 none) in its low
+12 bits. On AArch64 a `brk` leaves the instruction pointer on the
+instruction, so resuming there faults again; on x86-64 it is after the `int3`.
+
+**The answer** is the reply's label: 1 resume (word 0 zero, or an address in
+program memory to go to), 2 end the thread, 3 end the domain. Capabilities, a
+nonzero unnamed word, another label or an address outside program memory make
+it badly formed, which ends the domain. A resumed thread's registers are those
+it faulted with. Ending the last started thread ends the domain, with
+`how::FAULT`; an ended domain's `how` is `FAULT` in every case here.
+
+**Losing the handler.** A thread's own handler is tried first, then its
+domain's; a lost one (endpoint closed, capability revoked, removed or
+replaced) counts as not there. This applies when the fault is raised and while
+it is queued: a queued fault is delivered again, to what is there now, and ends
+the domain if that is nothing. Once received, the fault is bound to the reply
+object, and only that object's death (which ends the thread) affects it.
+
+**Chains end.** A fault can be queued only if a thread could still receive it:
+a domain holding `RECEIVE` on the endpoint has a thread that is not itself
+waiting for a handler, or one whose own fault can still be answered, or no
+thread yet. Otherwise the endpoint counts as no handler, so a program that is
+its own handler with no other thread, or a ring of faulted handlers, is ended
+rather than left waiting. This is found by looking through the capability
+tables, when a fault is raised and after anything that takes away a thread or a
+capability. It does not see a handler that is alive but never receives: that
+thread stays stopped until ended.
+
+**A faulted thread** waits as a caller does, in the endpoint's queue or bound
+to a reply object, without a deadline and on no run queue. `THREAD_STOP`,
+`EXIT` and `DOMAIN_END` end it like any waiting thread.
+
+**Locks.** The fault path, and a call that answers a fault, hold the global
+lock and every table, then take endpoint, reply object, link and thread in the
+ranks of `docs/ipc.md` section 4.13. An answer to a fault never takes the
+same-core fast path. Ending a thread or domain takes other objects' locks, so
+what an answer or a lost object asks for is noted and done once those are let
+go, before the global lock is.
+
+**The shell** is the default handler of every program it runs: a second thread
+receives their faults, prints `shell: <n> <name> crashed: ...` and ends the
+program. `run crash` shows it. `root` runs `lazy`, maps the page its first
+write misses and resumes it, and ends it at its second fault.
+
+**Metrics.** Per domain: faults delivered, resumed, ended (by an answer or a
+deleted reply object) and unhandled (the domain ended for want of a handler);
+`LAYOUT_VERSION` 4. A fault delivered again is not counted as delivered twice.
+The time-to-answer histogram is not built: there are no histograms yet
+(`docs/metrics.md` section 6).
+
+**Not built.** Reading or writing registers beyond the instruction pointer.

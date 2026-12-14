@@ -79,24 +79,24 @@ use crate::sync::atomic::Ordering::{Acquire, Relaxed, Release};
 use crate::sync::atomic::{AtomicU64, fence};
 
 /// The version of the layout of the structures below.
-pub const LAYOUT_VERSION: u32 = 3;
+pub const LAYOUT_VERSION: u32 = 4;
 
 /// How many cores have counters. A machine with more cores than this cannot
 /// run the kernel (`Scheduler::new` checks).
 pub const CORES: usize = if cfg!(loom) { 4 } else { 8 };
 
 /// How many system call numbers have a counter: the numbers below this have
-/// one each (the last used is `abi::call::INTERRUPT_ACK`, 33, and the rest are
+/// one each (the last used is `abi::call::FAULT_HANDLER`, 34, and the rest are
 /// room for more), and any other number is counted in `UNKNOWN_CALL`. Adding
 /// a call above the last bucket means raising this and `LAYOUT_VERSION`.
 pub const CALLS: usize = 40;
 /// The bucket of a number that is not a system call.
 pub const UNKNOWN_CALL: usize = CALLS - 1;
-const _: () = assert!((abi::call::INTERRUPT_ACK as usize) < UNKNOWN_CALL);
+const _: () = assert!((abi::call::FAULT_HANDLER as usize) < UNKNOWN_CALL);
 
 /// The bucket system call `number` is counted in.
 pub fn bucket(number: u64) -> usize {
-    if number <= abi::call::INTERRUPT_ACK {
+    if number <= abi::call::FAULT_HANDLER {
         number as usize
     } else {
         UNKNOWN_CALL
@@ -200,7 +200,15 @@ pub struct DomainCounters {
     pub mapped_into: AtomicU64,
     /// Capabilities `DOMAIN_GIVE` put in its table.
     pub given: AtomicU64,
-    _pad: [u64; 5],
+    /// Faults of its threads that reached a handler, faults answered by
+    /// resuming, faults answered by ending (the thread or the domain, a badly
+    /// formed answer or a deleted reply object included), and faults that
+    /// ended the domain for want of a handler. Written as `mapped_into` is.
+    pub faults_delivered: AtomicU64,
+    pub faults_resumed: AtomicU64,
+    pub faults_ended: AtomicU64,
+    pub faults_unhandled: AtomicU64,
+    _pad: [u64; 1],
     pub cores: [DomainSlot; CORES],
 }
 
@@ -511,7 +519,11 @@ impl Metrics {
                         generation: AtomicU64::new(0),
                         mapped_into: AtomicU64::new(0),
                         given: AtomicU64::new(0),
-                        _pad: [0; 5],
+                        faults_delivered: AtomicU64::new(0),
+                        faults_resumed: AtomicU64::new(0),
+                        faults_ended: AtomicU64::new(0),
+                        faults_unhandled: AtomicU64::new(0),
+                        _pad: [0; 1],
                         cores: array_of!(CORES, DomainSlot::new()),
                     }
                 ),
@@ -541,6 +553,14 @@ impl Metrics {
         let counters = &self.domains[domain];
         counters.mapped_into.store(0, Relaxed);
         counters.given.store(0, Relaxed);
+        for word in [
+            &counters.faults_delivered,
+            &counters.faults_resumed,
+            &counters.faults_ended,
+            &counters.faults_unhandled,
+        ] {
+            word.store(0, Relaxed);
+        }
         counters
             .generation
             .store(get(&counters.generation) + 1, Release);
@@ -563,6 +583,37 @@ impl Metrics {
     /// global lock held.
     pub fn given(&self, domain: usize) {
         add(&self.domains[domain].given, 1);
+    }
+
+    /// A fault of a thread of domain slot `domain` reached a handler, was
+    /// answered by resuming or by ending, or had none. All are called with the
+    /// global lock held.
+    pub fn fault_delivered(&self, domain: usize) {
+        add(&self.domains[domain].faults_delivered, 1);
+    }
+
+    pub fn fault_resumed(&self, domain: usize) {
+        add(&self.domains[domain].faults_resumed, 1);
+    }
+
+    pub fn fault_ended(&self, domain: usize) {
+        add(&self.domains[domain].faults_ended, 1);
+    }
+
+    pub fn fault_unhandled(&self, domain: usize) {
+        add(&self.domains[domain].faults_unhandled, 1);
+    }
+
+    /// (delivered, resumed, ended, unhandled) for the domain in slot `domain`
+    /// now.
+    pub fn domain_faults(&self, domain: usize) -> [u64; 4] {
+        let counters = &self.domains[domain];
+        [
+            get(&counters.faults_delivered),
+            get(&counters.faults_resumed),
+            get(&counters.faults_ended),
+            get(&counters.faults_unhandled),
+        ]
     }
 
     /// Domains made since boot.

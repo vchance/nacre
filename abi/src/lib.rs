@@ -197,12 +197,26 @@ pub mod call {
     /// device once more: an edge that came while the line was masked may not
     /// be seen again.
     pub const INTERRUPT_ACK: u64 = 33;
+    /// (target, endpoint, badge): where the faults of a thread, or of every
+    /// thread of a domain that has none of its own, go. `target` is a slot
+    /// holding a thread capability or a domain capability with
+    /// `rights::CONTROL`; `endpoint` a slot holding an endpoint capability
+    /// with `rights::SEND`, or `NO_SLOT` to remove what was set. `badge` is
+    /// set on what the kernel keeps, as `DERIVE` sets one (zero keeps the
+    /// capability's own). The kernel keeps a capability derived from the one
+    /// given, for the thread or domain and not in any table: `REVOKE` of the
+    /// one given, or of an ancestor, removes it, and if the endpoint closes it
+    /// counts as none. `NO_CAPABILITY` if either slot holds nothing of the
+    /// right kind; `NOT_PERMITTED` without the right, or for a second badge;
+    /// `GONE` if the thread or domain is ending or has ended. See
+    /// `super::fault` for the message and the answer.
+    pub const FAULT_HANDLER: u64 = 34;
 }
 
 /// The ABI version this interface describes. The kernel reports it with
 /// `call::VERSION`.
 pub const VERSION_MAJOR: u64 = 1;
-pub const VERSION_MINOR: u64 = 3;
+pub const VERSION_MINOR: u64 = 4;
 
 /// Bits of the feature bitmap `call::VERSION` returns, for parts of the
 /// interface a kernel may or may not have. A bit is never reused.
@@ -218,8 +232,11 @@ pub mod feature {
     pub const DOMAINS: u64 = 2;
     /// Device memory, interrupts and I/O ports: calls 29 to 33.
     pub const DEVICES: u64 = 4;
+    /// Fault handlers: `FAULT_HANDLER` (call 34), fault messages
+    /// (`super::info::FAULT`) and their answers (`super::fault`).
+    pub const FAULTS: u64 = 8;
     /// Every feature this kernel has.
-    pub const ALL: u64 = THREADS | DOMAINS | DEVICES;
+    pub const ALL: u64 = THREADS | DOMAINS | DEVICES | FAULTS;
 }
 
 /// What `CREATE` makes. Threads and domains are not here: they are made by
@@ -284,6 +301,62 @@ pub mod info {
     pub const CALLED: u64 = 1 << 33;
     /// Received by `REPLY_RECEIVE`: the reply found no caller.
     pub const REPLY_LOST: u64 = 1 << 34;
+    /// Received: the message is a fault, made by the kernel (`super::fault`).
+    /// Only the kernel can set it: `CALL`, `SEND`, `REPLY` and
+    /// `REPLY_RECEIVE` answer `status::INVALID` to a message that has it.
+    pub const FAULT: u64 = 1 << 35;
+}
+
+/// Fault messages (`docs/faults.md`). A thread that faults and has a handler
+/// stops; the handler's `RECEIVE` gives a message whose info is `info::FAULT |
+/// info::CALLED` (label zero), with the badge of the handler capability, and
+/// four words:
+///
+/// | word | contents |
+/// |---|---|
+/// | 0 | `kind` |
+/// | 1 | the address, for a memory fault; else 0 |
+/// | 2 | the instruction pointer |
+/// | 3 | the page of the stack pointer, with `access` in its low bits |
+///
+/// The reply object is bound to the thread as to a caller, and `REPLY` (or
+/// `REPLY_RECEIVE`) answers it: the label is one of `reply`, the message
+/// carries no capabilities and every word not named is zero. Anything else is
+/// a badly formed answer, which ends the faulted thread's domain. If the reply
+/// object is deleted unanswered, the thread ends.
+pub mod fault {
+    pub mod kind {
+        /// A memory access the hardware refused.
+        pub const MEMORY: u64 = 0;
+        pub const ILLEGAL_INSTRUCTION: u64 = 1;
+        /// `brk` on AArch64, where the instruction pointer is on it; `int3` on
+        /// x86-64, where it is after it.
+        pub const BREAKPOINT: u64 = 2;
+        pub const OTHER: u64 = 3;
+    }
+
+    /// What a memory fault was doing.
+    pub mod access {
+        /// Not a memory fault.
+        pub const NONE: u64 = 0;
+        pub const READ: u64 = 1;
+        pub const WRITE: u64 = 2;
+        pub const EXECUTE: u64 = 3;
+        /// The bits of word 3 that hold it.
+        pub const MASK: u64 = 0xfff;
+    }
+
+    /// The label of an answer.
+    pub mod reply {
+        /// Runs the thread again: word 0 is zero for where it faulted, or an
+        /// address of program memory to go to.
+        pub const RESUME: u32 = 1;
+        /// Ends the thread. If it was its domain's last started one, the
+        /// domain ends.
+        pub const END_THREAD: u32 = 2;
+        /// Ends its domain.
+        pub const END_DOMAIN: u32 = 3;
+    }
 }
 
 /// The first result word of every call.

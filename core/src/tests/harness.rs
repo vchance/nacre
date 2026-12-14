@@ -195,7 +195,22 @@ impl Rig {
         self.event(p, Event::Fault("boom"))
     }
 
+    /// Process `p` takes the fault `what` (see `Fake::report_fault`) with the
+    /// registers `context`.
+    pub fn fault_as(&mut self, p: usize, what: &'static str, context: FakeContext) -> Outcome {
+        self.event_with(p, Event::Fault(what), context)
+    }
+
     fn event(&mut self, p: usize, event: Event<&'static str>) -> Outcome {
+        self.event_with(p, event, FakeContext::default())
+    }
+
+    fn event_with(
+        &mut self,
+        p: usize,
+        event: Event<&'static str>,
+        context: FakeContext,
+    ) -> Outcome {
         assert!(self.scheduler.alive(p));
         assert_eq!(
             self.scheduler.state(p),
@@ -212,7 +227,7 @@ impl Rig {
         );
         let outcome = match self
             .scheduler
-            .finish(self.scheduler.id(p), FakeContext::default(), event, self.core)
+            .finish(self.scheduler.id(p), context, event, self.core)
         {
             After::Continue(context) => {
                 let result = context.result.expect("answered");

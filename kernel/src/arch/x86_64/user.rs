@@ -79,6 +79,21 @@ impl Context {
             self.frame.registers[register] = value;
         }
     }
+
+    pub fn instruction_pointer(&self) -> u64 {
+        self.frame.rip
+    }
+
+    pub fn stack_pointer(&self) -> u64 {
+        self.frame.rsp
+    }
+
+    /// Where the program goes on when it next runs. The core refuses a
+    /// non-canonical address only as it leaves the kernel, so the caller must
+    /// give a program's address.
+    pub fn set_instruction_pointer(&mut self, address: u64) {
+        self.frame.rip = address;
+    }
 }
 
 /// Per core: the program running there, and the kernel stack to return to.
