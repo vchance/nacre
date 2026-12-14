@@ -20,7 +20,7 @@ global_asm!(
 
 pub const MAX_CORES: usize = 8;
 
-const STACK: usize = 64 * 1024;
+const STACK: usize = 128 * 1024;
 const EXCEPTION_STACK: usize = 16 * 1024;
 const CPU_ON: u64 = 0xc400_0003;
 

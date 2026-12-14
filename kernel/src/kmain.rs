@@ -25,7 +25,7 @@ mod programs {
     pub const ROOT: &[u8] = program!("root");
     /// The tests' programs.
     #[cfg(not(feature = "shell"))]
-    pub const IMAGES: [(&str, &[u8]); 13] = [
+    pub const IMAGES: [(&str, &[u8]); 14] = [
         ("producer", program!("producer")),
         ("consumer", program!("consumer")),
         ("spinner", program!("spinner")),
@@ -39,6 +39,7 @@ mod programs {
         ("lodger", program!("lodger")),
         ("serial", program!("serial")),
         ("lazy", program!("lazy")),
+        ("stubborn", program!("stubborn")),
     ];
     /// The console, the shell and what it can run (docs/terminal.md). The
     /// root task starts the shell when there is one.
@@ -90,6 +91,20 @@ pub fn kmain() -> ! {
     process::run_core(&SCHEDULER, 0);
     while FINISHED.load(Acquire) < cores - 1 {
         core::hint::spin_loop();
+    }
+    let metrics = SCHEDULER.metrics();
+    if metrics.budgets_destroyed() != 0 {
+        use nacre_core::metrics::Reclaimed::*;
+        let objects: u64 = [Domain, Thread, Endpoint, Notification, Reply, Memory, Device]
+            .iter()
+            .map(|&kind| metrics.reclaimed(kind))
+            .sum();
+        let _ = writeln!(
+            arch::Console,
+            "teardown: {} budgets and {objects} objects destroyed in {} steps",
+            metrics.budgets_destroyed(),
+            metrics.teardown_steps()
+        );
     }
     SCHEDULER.clear();
     process::report_idle(&mut arch::Console);

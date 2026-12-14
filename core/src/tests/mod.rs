@@ -20,5 +20,6 @@ mod reply;
 mod scheduler;
 mod space;
 mod sync;
+mod teardown;
 mod threads;
 mod timer;

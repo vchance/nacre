@@ -44,6 +44,9 @@ use faults::Pending;
 mod devices;
 use devices::{Claim, DEVICE_SLOTS, Line, NO_LINE};
 
+mod teardown;
+use teardown::Work;
+
 use crate::arch::Arch;
 use crate::cap::{self, Capability, Kind, ObjectId, Rights, rights};
 use crate::elf;
@@ -57,7 +60,7 @@ use crate::name::Name;
 use crate::object::{ChargeError, Object, Objects, Slot};
 use crate::space::{AddressSpace, MapError, USER_BASE, USER_END};
 use crate::sync::atomic::Ordering::{Acquire, Relaxed, Release};
-use crate::sync::atomic::{AtomicBool, AtomicU32};
+use crate::sync::atomic::{AtomicBool, AtomicU32, AtomicU64};
 use crate::sync::{Guard, SpinLock, array_of, rank};
 use crate::timer::NEVER;
 
@@ -174,6 +177,8 @@ pub trait Host: Arch {
 pub enum Event<F> {
     Fault(F),
     Syscall { number: u64, args: [u64; WORDS] },
+    /// The next step of the `DESTROY` it is doing (`Scheduler::is_working`).
+    Work,
 }
 
 /// A thread, named across time: its slot, and which use of that slot it is.
@@ -218,6 +223,12 @@ pub enum After<C> {
     /// (switching to the partner's does) and only then `park` the caller; the
     /// partner is not on any queue, and the core still holds the work it had.
     Switch(Run<C>),
+    /// It is in a `DESTROY` and has a step left: the core takes its interrupts,
+    /// may preempt it as it would a program, and calls `finish` with
+    /// `Event::Work` to go on, and not run its program. The flag says that the
+    /// step found a thread still to stop on another core, so the core had
+    /// better let others run first.
+    Work(C, bool),
     /// It waits, or it is gone.
     Stop,
 }
@@ -428,6 +439,10 @@ struct Thread<C> {
     /// if the handler says so. Its wait is as a caller's (in an endpoint's
     /// queue of senders, or bound to a reply object).
     fault: Option<FaultReport>,
+    /// The budget that paid for it, which it holds a reference to.
+    budget: Option<ObjectId>,
+    /// The `DESTROY` it is in the middle of.
+    work: Option<Work>,
 }
 
 const _: () = assert!(MAX_THREADS <= 64, "`awaited_by` has a bit per thread");
@@ -453,6 +468,8 @@ impl<C> Thread<C> {
             awaited_by: 0,
             handler: None,
             fault: None,
+            budget: None,
+            work: None,
         }
     }
 
@@ -577,6 +594,9 @@ pub struct Global<H: Host> {
     /// What each device slot's object has to itself, so nothing else can be
     /// given the same.
     devices: [Option<Claim>; DEVICE_SLOTS],
+    /// Per device slot: the object in it, and the budget of the domain that
+    /// made it, which it holds a reference to.
+    device_objects: [Option<(ObjectId, ObjectId)>; DEVICE_SLOTS],
     /// Per domain: the device slots whose ports it can reach, a bit each.
     port_masks: [u64; MAX_DOMAINS],
     /// The threads that have a fault handler of their own, a bit each.
@@ -610,6 +630,9 @@ pub struct Scheduler<H: Host> {
     /// Set while every domain is being ended: no thread is queued again, since
     /// its address space is about to be freed.
     ending_all: AtomicBool,
+    /// The threads, by slot, in the middle of a `DESTROY`, a bit each. Written
+    /// under the global lock; a core reads its own thread's bit.
+    working: AtomicU64,
     /// What is counted about threads, domains and calls: see `metrics`. The
     /// calls that took the global lock, and the `CALL`s and `REPLY_RECEIVE`s
     /// handed straight to a partner on the same core (section 4.11), are
@@ -644,6 +667,7 @@ macro_rules! scheduler_body {
                 receivers: [0; ENDPOINTS],
                 closed: [false; ENDPOINTS],
                 devices: [None; DEVICE_SLOTS],
+                device_objects: [None; DEVICE_SLOTS],
                 port_masks: [0; MAX_DOMAINS],
                 handled: 0,
                 faulted: 0,
@@ -658,6 +682,7 @@ macro_rules! scheduler_body {
             line_numbers: array_of!(DEVICE_SLOTS, AtomicU32::new(NO_LINE)),
             threads: Threads::new(),
             ending_all: AtomicBool::new(false),
+            working: AtomicU64::new(0),
             metrics: Metrics::new(),
             fast_enabled: AtomicBool::new(true),
         }
@@ -674,6 +699,8 @@ pub enum Flow {
     /// It waits as `Blocked`, and the call made this thread runnable, on this
     /// core, to be run next without being queued: see `Scheduler::handoff`.
     Handoff(usize),
+    /// It has a step of a `DESTROY` left; see `After::Work`.
+    Working(bool),
     /// It is gone.
     Ended,
 }
@@ -835,6 +862,8 @@ impl<H: Host> Scheduler<H> {
         locked.g.receivers = [0; ENDPOINTS];
         locked.g.closed = [false; ENDPOINTS];
         locked.g.devices = [None; DEVICE_SLOTS];
+        locked.g.device_objects = [None; DEVICE_SLOTS];
+        self.working.store(0, Relaxed);
         locked.g.port_masks = [0; MAX_DOMAINS];
         locked.g.handled = 0;
         locked.g.faulted = 0;
@@ -998,6 +1027,7 @@ impl<H: Host> Scheduler<H> {
                 self.metrics.syscall(core, id, domain, number);
                 self.syscall(i, number, args)
             }
+            Event::Work => self.work(i),
         };
         match flow {
             Flow::Ran => {
@@ -1009,6 +1039,13 @@ impl<H: Host> Scheduler<H> {
                 After::Continue(thread.context.take().expect("its context is here"))
             }
             Flow::Blocked | Flow::Ended => After::Stop,
+            Flow::Working(waiting) => {
+                let mut thread = self.thread(i);
+                if !thread.is(id) || thread.dying {
+                    return After::Stop;
+                }
+                After::Work(thread.context.take().expect("its context is here"), waiting)
+            }
             Flow::Handoff(next) => {
                 let mut thread = self.thread(next);
                 // The partner was taken off its wait by the call, with the
@@ -2089,6 +2126,9 @@ fn ipc_capability(
     kind: Kind,
 ) -> Result<Capability, u64> {
     let capability = table.get(slot).map_err(status_of)?;
+    if capability.kind == Kind::Dead {
+        return Err(status::GONE);
+    }
     if capability.kind != kind {
         return Err(status::NO_CAPABILITY);
     }
@@ -2259,11 +2299,18 @@ impl<H: Host> Locked<'_, '_, H> {
         kind: fn(&Object<H>) -> bool,
     ) -> Result<Capability, u64> {
         let capability = self.tables[d].get(slot).map_err(status_of)?;
+        if capability.kind == Kind::Dead {
+            return Err(status::GONE);
+        }
         if !self.g.objects.get(capability.object).is_some_and(kind) {
             return Err(status::NO_CAPABILITY);
         }
         if capability.rights & needed != needed {
             return Err(status::NOT_PERMITTED);
+        }
+        // Nothing more can be paid for by a budget that is being destroyed.
+        if needed & rights::SPEND != 0 && self.g.objects.doomed(capability.object) {
+            return Err(status::GONE);
         }
         Ok(capability)
     }
@@ -2361,7 +2408,7 @@ impl<H: Host> Locked<'_, '_, H> {
             // A thread's record and a domain's state are the scheduler's, not
             // pools the object took a slot of: they keep their slots until the
             // thread or domain ends.
-            Kind::Thread | Kind::Domain | Kind::Other => {}
+            Kind::Thread | Kind::Domain | Kind::Other | Kind::Dead => {}
         }
     }
 
@@ -2434,8 +2481,10 @@ impl<H: Host> Locked<'_, '_, H> {
             last_core: core,
             domain,
             root,
+            budget: Some(budget),
             ..Thread::new()
         };
+        self.g.objects.acquire(budget);
         self.s.metrics.thread_started(thread, generation);
         let context = H::new_context(entry, STACK_TOP, argument);
         H::enqueue(
@@ -2644,18 +2693,26 @@ impl<H: Host> Locked<'_, '_, H> {
         s.cancel(t, None, Filter::Any, &How::Quiet);
         let id = s.id(t);
         drop(H::dequeue(id));
-        let (waiters, handler) = {
+        let (waiters, handler, paid, work) = {
             let mut thread = s.thread(t);
             let waiters = thread.awaited_by;
             let handler = thread.handler.take();
+            let (paid, work) = (thread.budget, thread.work);
             thread.reset();
-            (waiters, handler)
+            (waiters, handler, paid, work)
         };
+        s.working.fetch_and(!(1 << t), Relaxed);
         self.g.handled &= !(1 << t);
         self.g.faulted &= !(1 << t);
         self.g.pending[t] = None;
         if let Some(handler) = handler {
             self.drop_handler(handler);
+        }
+        if let Some(Work::Destroy(budget)) = work {
+            self.release(budget);
+        }
+        if let Some(paid) = paid {
+            self.release(paid);
         }
         for w in bits(waiters) {
             s.wake_stopper(w, id);
@@ -2732,6 +2789,10 @@ impl<H: Host> Locked<'_, '_, H> {
             // caller can handle, not a fault: a program built for a newer
             // kernel can find out what this one offers.
             call::FAULT_HANDLER => self.fault_handler(d, a, b, c),
+            call::DESTROY => match self.destroy(t, d, a) {
+                Ok(flow) => break 'call Err(flow),
+                Err(status) => Err(status),
+            },
             _ => Err(status::INVALID),
             })
         };
@@ -2778,6 +2839,14 @@ impl<H: Host> Locked<'_, '_, H> {
         self.g.domains[e]
             .as_ref()
             .filter(|_| self.g.domain_generation[e] == generation)
+    }
+
+    /// `GONE` if domain `e`'s budget is being destroyed: nothing is added to it.
+    fn refuse_dying(&self, e: usize) -> Result<(), u64> {
+        match self.g.domains[e].as_ref() {
+            Some(domain) if self.g.objects.doomed(domain.budget) => Err(status::GONE),
+            _ => Ok(()),
+        }
     }
 
     /// The slot of the domain the capability in `slot` of domain `d` names, if
@@ -2835,6 +2904,7 @@ impl<H: Host> Locked<'_, '_, H> {
     fn domain_give(&mut self, d: usize, args: [u64; WORDS]) -> Reply {
         let [target, here, there, keep, badge, ..] = args;
         let e = self.domain_running(d, target, rights::CONTROL)?;
+        self.refuse_dying(e)?;
         let there = usize::try_from(there)
             .ok()
             .filter(|&slot| slot < cap::SLOTS)
@@ -2889,6 +2959,7 @@ impl<H: Host> Locked<'_, '_, H> {
         } else {
             self.domain_running(d, target, rights::CONTROL)?
         };
+        self.refuse_dying(e)?;
         let s = self.s;
         // The global lock covers which slots are free: a slot is taken here,
         // by `spawn` and by `retire_thread`, and by nothing else. Taken from
@@ -2913,8 +2984,10 @@ impl<H: Host> Locked<'_, '_, H> {
             domain: e,
             root,
             last_core: core,
+            budget: Some(budget),
             ..Thread::new()
         };
+        self.g.objects.acquire(budget);
         s.metrics.thread_started(thread, generation);
         Ok(Some(short([status::OK, cap_slot as u64, 0, 0])))
     }
@@ -2943,6 +3016,17 @@ impl<H: Host> Locked<'_, '_, H> {
     ) -> Reply {
         let id = self.thread_named(d, slot)?;
         let s = self.s;
+        let (paid, home) = {
+            let thread = s.thread(id.slot);
+            if !thread.is(id) {
+                return Err(status::GONE);
+            }
+            (thread.budget, thread.domain)
+        };
+        if paid.is_some_and(|paid| self.g.objects.doomed(paid)) {
+            return Err(status::GONE);
+        }
+        self.refuse_dying(home)?;
         let core = s.thread(t).last_core;
         let mut thread = s.thread(id.slot);
         if !thread.is(id) {
@@ -3087,7 +3171,10 @@ impl<H: Host> Locked<'_, '_, H> {
                 self.note_ports(from, source.kind);
                 source
             } else {
-                self.g.objects.acquire(source.object);
+                // A dead one arrives dead: there is nothing to hold.
+                if source.kind != Kind::Dead {
+                    self.g.objects.acquire(source.object);
+                }
                 self.g.last_id += 1;
                 let derived = source.derive(self.g.last_id, transfer.rights);
                 self.note_received(&derived);
@@ -3143,6 +3230,11 @@ impl<H: Host> Locked<'_, '_, H> {
             .g.objects
             .get(capability.object)
             .ok_or(status::NO_CAPABILITY)?;
+        let paid = self.g.objects.owner(capability.object);
+        if paid.is_some_and(|paid| self.g.objects.doomed(paid)) {
+            return Err(status::GONE);
+        }
+        self.refuse_dying(e)?;
         let pages = object.page_count();
         let address = usize::try_from(address).map_err(|_| status::BAD_ADDRESS)?;
         let end = address
@@ -3314,6 +3406,9 @@ impl<H: Host> Locked<'_, '_, H> {
     /// and `DOMAIN_GIVE` put in a table. It is not yet counted anywhere.
     fn derived(&mut self, d: usize, slot: u64, keep: Rights, badge: u64) -> Result<Capability, u64> {
         let source = self.tables[d].get(slot).map_err(status_of)?;
+        if source.kind == Kind::Dead {
+            return Err(status::GONE);
+        }
         // A reply cannot be derived, so cannot be revoked apart from its object.
         if source.kind == Kind::Reply {
             return Err(status::NOT_PERMITTED);
@@ -3340,14 +3435,24 @@ impl<H: Host> Locked<'_, '_, H> {
     fn split(&mut self, d: usize, slot: u64, pages: u64) -> Reply {
         let capability = self.capability(d, slot, rights::SPEND, is_budget::<H>)?;
         let pages = usize::try_from(pages).map_err(|_| status::INVALID)?;
+        let depth = match self.g.objects.get(capability.object) {
+            Some(&Object::Budget { depth, .. }) => depth,
+            _ => return Err(status::NO_CAPABILITY),
+        };
+        if u64::from(depth) >= abi::budget::MAX_DEPTH {
+            return Err(status::FULL);
+        }
         let object = self.create_charged(d, capability.object, pages, |parent| {
             Some(Object::Budget {
                 left: pages,
                 total: pages,
                 parent: Some(parent),
+                depth: depth + 1,
+                dying: false,
             })
         })?;
-        let capability = self.new_capability(object, capability.rights, None);
+        let rights = capability.rights | rights::DESTROY;
+        let capability = self.new_capability(object, rights, None);
         let slot = self.tables[d]
             .insert(capability)
             .map_err(status_of)?;
@@ -3553,7 +3658,10 @@ impl<H: Host> Locked<'_, '_, H> {
         if capability.kind == Kind::Reply && self.g.objects.references(capability.object) == 1 {
             self.drop_reply(capability.slot);
         }
-        self.release(capability.object);
+        // A dead capability holds nothing.
+        if capability.kind != Kind::Dead {
+            self.release(capability.object);
+        }
     }
 
     /// Removes every mapping domain `d` made through the capability `id`.
@@ -3564,20 +3672,25 @@ impl<H: Host> Locked<'_, '_, H> {
     /// Removes every mapping of domain `d` that `gone` picks.
     fn unmap_where(&mut self, d: usize, gone: impl Fn(&Mapping) -> bool) {
         for k in 0..MAX_MAPPINGS {
-            let Some(domain) = self.g.domains[d].as_mut() else {
+            let Some(domain) = self.g.domains[d].as_ref() else {
                 return;
             };
-            let Some(mapping) = domain.mappings[k].filter(|m| gone(m)) else {
-                continue;
-            };
-            for page in 0..mapping.pages {
-                domain.space.unmap(mapping.address + page * PAGE);
+            if domain.mappings[k].is_some_and(|m| gone(&m)) {
+                self.unmap_mapping(d, k);
             }
-            domain.mappings[k] = None;
-            // Before the pages can be freed, no core may still reach them.
-            self.shootdown(d);
-            self.release(mapping.object);
         }
+    }
+
+    /// Removes mapping `k` of domain `d`, which it has.
+    fn unmap_mapping(&mut self, d: usize, k: usize) {
+        let domain = self.domain(d);
+        let mapping = domain.mappings[k].take().expect("a mapping");
+        for page in 0..mapping.pages {
+            domain.space.unmap(mapping.address + page * PAGE);
+        }
+        // Before the pages can be freed, no core may still reach them.
+        self.shootdown(d);
+        self.release(mapping.object);
     }
 
     /// The reply object goes: a server that waits to receive with it is told,

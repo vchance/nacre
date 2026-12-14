@@ -16,7 +16,7 @@ use user::spawn::{Failure, Give, Program, spawn_then};
 use user::terminal::{Client, Input, LENT};
 use user::{
     BUDGET, Error, Fault, NEVER, allocate, clock, create_endpoint, create_notification,
-    create_reply, delete, derive, domain_end, domain_info, end_faulted_program, fault_handler, map,
+    create_reply, delete, derive, destroy, domain_info, end_faulted_program, fault_handler, map,
     println, receive, reply, revoke, split, thread_create, thread_start, wait_until,
 };
 
@@ -103,6 +103,8 @@ fn hear_crashes(boot: &Boot) -> Result<u64, Error> {
     let thread = thread_create(BUDGET)?;
     let packed = (faults | answer << 16) as usize;
     thread_start(thread, crashes, STACK + STACK_PAGES * 4096, packed)?;
+    // It runs on; a slot is worth more than naming it.
+    delete(thread)?;
     Ok(faults)
 }
 
@@ -114,6 +116,9 @@ struct Job {
     number: u32,
     name: &'static str,
     domain: u64,
+    /// The program's budget, which pays for it and all it makes: destroying
+    /// it ends the program and takes everything back.
+    budget: u64,
 }
 
 struct Jobs {
@@ -140,18 +145,36 @@ impl Write for Jobs {
     }
 }
 
+/// Whether the program in `domain` has ended: its domain has, or has been
+/// destroyed with its budget.
 fn ended(domain: u64) -> bool {
-    domain_info(domain).is_ok_and(|i| i.state == abi::domain::state::ENDED)
+    match domain_info(domain) {
+        Ok(info) => info.state == abi::domain::state::ENDED,
+        Err(error) => error == Error::Gone,
+    }
+}
+
+/// Destroys what is left of a program's budget, and forgets both capabilities.
+fn reclaim(job: Job) -> Result<(), Error> {
+    // `end` has destroyed it already.
+    match destroy(job.budget) {
+        Ok(()) | Err(Error::Gone) => {}
+        Err(error) => return Err(error),
+    }
+    delete(job.budget)?;
+    delete(job.domain)
 }
 
 impl Jobs {
     /// Forgets the programs that have ended.
     fn reap(&mut self) {
         for slot in &mut self.jobs {
-            if let Some(job) = slot
+            if let Some(job) = *slot
                 && ended(job.domain)
             {
-                let _ = delete(job.domain);
+                if let Err(error) = reclaim(job) {
+                    println!("shell: WRONG, could not reclaim {}: {error:?}", job.name);
+                }
                 *slot = None;
                 self.ended += 1;
             }
@@ -180,7 +203,8 @@ impl Jobs {
         }
     }
 
-    fn start(&mut self, name: &str) -> Result<u64, RunError> {
+    /// Starts `name`: returns the capabilities to its domain and its budget.
+    fn start(&mut self, name: &str) -> Result<(u64, u64), RunError> {
         let image = self.boot.image(name);
         let index = self.boot.entries().position(|(n, _)| n == name).unwrap_or(0);
         let lent = derive(CONSOLE, SEND | GRANT, LENT).map_err(|_| RunError::Failed)?;
@@ -221,15 +245,16 @@ impl Jobs {
             }
             let _ = writeln!(console, "started {number}");
         });
-        // The child has its own capability to the budget, if it started.
-        let _ = delete(budget);
         match started {
             Ok(spawned) => {
                 let _ = delete(spawned.thread);
                 self.lent = Some(lent);
-                Ok(spawned.child)
+                Ok((spawned.child, budget))
             }
             Err(failure) => {
+                // Whatever was made of it goes too.
+                let _ = destroy(budget);
+                let _ = delete(budget);
                 let _ = revoke(lent);
                 let _ = delete(lent);
                 match failure {
@@ -279,13 +304,14 @@ impl System for Jobs {
             self.failed += 1;
             return Err(RunError::NoRoom);
         };
-        let domain = self.start(name).inspect_err(|_| self.failed += 1)?;
+        let (domain, budget) = self.start(name).inspect_err(|_| self.failed += 1)?;
         self.number += 1;
         self.started += 1;
         self.jobs[free] = Some(Job {
             number: self.number,
             name,
             domain,
+            budget,
         });
         Ok(self.number)
     }
@@ -336,13 +362,8 @@ impl System for Jobs {
     fn end(&mut self, number: u32) -> Result<(), EndError> {
         self.reap();
         let job = self.find(number).ok_or(EndError::NoSuchProgram)?;
-        match domain_end(job.domain) {
-            Ok(()) | Err(Error::Gone) => {}
-            Err(_) => return Err(EndError::Failed),
-        }
-        // Until it has gone, or `list` would still show it.
-        let until = clock() + SETTLE_NS * 10;
-        while !ended(job.domain) && clock() < until {}
+        // It ends, however it would not, and everything it took comes back.
+        destroy(job.budget).map_err(|_| EndError::Failed)?;
         self.reap();
         Ok(())
     }

@@ -319,6 +319,14 @@ pub fn idle() {
     unsafe { asm!("sti", "hlt", "cli", options(nomem, nostack)) };
 }
 
+/// Takes the interrupts pending now, without sleeping: for work that runs in
+/// the kernel, which a program's running would otherwise let in. An interrupt
+/// is taken after the instruction that follows `sti`.
+pub fn poll_interrupts() {
+    // SAFETY: as for `idle`.
+    unsafe { asm!("sti", "nop", "cli", options(nomem, nostack)) };
+}
+
 /// How many times the timer interrupted `core`.
 pub fn ticks(core: usize) -> u64 {
     TICKS[core].load(Relaxed)

@@ -83,3 +83,78 @@ asserted in the kernel.
 1. Fault endpoints (their own design note).
 2. The `DESTROY` right, dying budgets and dead capabilities.
 3. Teardown of each object kind, then the shell's `end` using it.
+
+## 9. As built (ABI 1.5)
+
+`DESTROY` is call 35: `(budget)`, needing the `DESTROY` right (1024). The
+feature bit is `TEARDOWN` (16). `SPLIT` gives the new capability the source's
+rights and `DESTROY`; a child is usually given `SPEND` alone. `GONE` for a
+budget already destroyed, `NOT_PERMITTED` for the root budget (any budget
+split from none). The code is `core/src/scheduler/teardown.rs`.
+
+### Capabilities to destroyed objects
+
+Before an object is destroyed, every capability to it in every table is
+rewritten in place to a dead one (`cap::Kind::Dead`, object `cap::DEAD`,
+which is no object), keeping its place in the derivation tree. Mappings,
+bindings, fault handlers and waits that named the object are removed, and the
+kernel asserts that the object went with the last reference. So nothing that
+remains refers to its number, which may be used again at once: a stale
+capability cannot name the newcomer, because it names nothing. There are no
+generation counts and nothing to compare. A dead capability answers `GONE` to
+every call but `DELETE` and `REVOKE`; sent in a message, or queued in one, it
+arrives dead. The price is a sweep of at most 16 tables of 32 slots for each
+object destroyed.
+
+### Dying budgets
+
+The budget named is marked dying; those below it are dying by descent (budgets
+are at most 16 deep, `abi::budget::MAX_DEPTH`, and `SPLIT` answers `FULL`
+past that). Nothing is charged to a dying budget, and nothing is added to what
+it pays for: making objects, `SPLIT`, `ALLOCATE`, mapping its memory or into
+its domains, giving capabilities to its domains, making and starting its
+threads, and setting fault handlers on them answer `GONE`. Looking
+(`DOMAIN_INFO`), `DOMAIN_END`, `THREAD_STOP` and `DELETE` still work.
+
+### Who pays for what
+
+A thread is paid for by the budget given to `THREAD_CREATE` (a spawned
+program's first, by the program's budget). A device object, which sits in the
+kernel's own chunks, goes with the budget of the domain that made it.
+
+### Steps
+
+The calling thread does the work without returning to its program. Each step
+runs under the global lock with every table, and does one of: end one domain
+(at most 64 threads, 32 capabilities, 16 mappings of at most 512 pages each,
+or 16 384 of device memory, as `DOMAIN_END`); stop one thread; destroy one
+device; remove one mapping; or destroy one object (a sweep of 512 slots, at
+most 64 wake-ups, at most 512 frames). Finding the object descends at most 16
+budgets. No cursor is kept: a step looks at what is left, so a `DESTROY` of
+the same budget, by anyone with the right, carries on from where one stopped,
+and two may work at once; all are answered when the budget goes.
+
+Between steps `finish` answers `After::Work`: the core takes its pending
+interrupts, preempts the thread if its timer is due, and calls `finish` with
+`Event::Work`. The system call is not run again from the program; the thread
+stays in the kernel with its registers saved. A step that only finds a thread
+still running on another core says so, and the core runs others first. While
+it waits, the caller polls: it does not block.
+
+A caller paid for by the budget, or in a domain that is, does everything that
+it can do without first, then finishes what is left in one go, without
+preemption: its own domain or thread and the budgets above it, at most about
+17 objects and one domain end.
+
+### Metrics
+
+Budgets destroyed, objects reclaimed by kind, and steps. The time from
+`DESTROY` to the last page is not measured: the metrics have no histograms
+yet.
+
+### Limits
+
+- A step's cost is bounded by the fixed tables, but no time bound is measured.
+- Unmap notices and guarded copy routines (decision 4) are not built: a server
+  touching memory that teardown removed faults.
+- `REVOKE` and `DELETE` are unchanged: nothing else takes objects away.

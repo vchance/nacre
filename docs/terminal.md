@@ -162,9 +162,11 @@ neither reads nor watches is not ended by Ctrl-C.
 refused, take-backs) and, by a request outside the protocol that only the
 lender may make, the console's (bytes in and out, input dropped, resets).
 
-**Room.** Each program gets 512 pages split from the shell's 4096, and they
-come back when it has ended and the shell has forgotten it: 3000 runs one after
-another worked. Seven programs can run at once; the next `run` says `no room to
+**Room.** Each program gets 512 pages split from the shell's 4096. `end` destroys
+that budget (`docs/teardown.md`), so a program that will not exit is gone and
+every page it took is back; a program that ends by itself has its budget
+destroyed when the shell notices. Before teardown, 3000
+runs one after another worked. Seven programs can run at once; the next `run` says `no room to
 start it`.
 
 **Seen in use.** The kernel's messages and programs' `println` go to the same

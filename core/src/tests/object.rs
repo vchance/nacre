@@ -129,6 +129,8 @@ fn a_deep_chain_of_budgets_is_destroyed_without_recursion() {
                     left: pages,
                     total: pages,
                     parent: Some(p),
+                    depth: 1,
+                    dying: false,
                 })
             })
             .unwrap();
@@ -276,7 +278,7 @@ proptest! {
                     let cost = if split { pages } else { Obj::memory_cost(pages) };
                     let left = objects.left(from);
                     let result = objects.create_charged(from, cost, |parent| if split {
-                        Some(Object::Budget { left: pages, total: pages, parent: Some(parent) })
+                        Some(Object::Budget { left: pages, total: pages, parent: Some(parent), depth: 1, dying: false })
                     } else {
                         Obj::memory(pages, Some(parent))
                     });

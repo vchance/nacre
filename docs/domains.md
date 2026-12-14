@@ -47,7 +47,7 @@ domain slot, `NO_SLOT` for the caller's own.
 | `MAP_INTO` | domain, memory, address, rights | maps a memory object into the domain's space (as `MAP`, but into another space); `rights` may drop write or execute |
 | `THREAD_CREATE` | budget, domain | (extended) a stopped thread in `domain` instead of the caller's; needs `CONTROL` |
 | `THREAD_START` | thread, entry, stack, argument | (unchanged) works for a thread of any domain the caller controls |
-| `DOMAIN_END` | domain | ends it as `EXIT` would (interim, until budget teardown makes destroying the budget the way to end it) |
+| `DOMAIN_END` | domain | ends it as `EXIT` would; what its budget paid for stays until destroyed (`docs/teardown.md`) |
 | `DOMAIN_INFO` | domain | its state: running, ending, ended; its thread count; how it ended |
 
 `EXIT`, `MAP` and the rest are unchanged; `MAP` is `MAP_INTO` of the caller's
@@ -87,8 +87,8 @@ endpoints, which kmain does today (decision 3).
    the root task spawns and wires the test programs. The matrix output stays
    the same.
 4. **`DOMAIN_END` now, as an interim.** A holder of a domain capability with
-   `CONTROL` can end it, as `EXIT` would. When budget teardown is built, it
-   becomes destroying the budget the domain was made from, or is retired.
+   `CONTROL` can end it, as `EXIT` would. Budget teardown is built
+   since (ABI 1.5, `docs/teardown.md`), and `DOMAIN_END` stays beside it.
 
 ## 7. Metrics
 
@@ -199,7 +199,8 @@ The exact arguments, results and statuses of each call are documented in
   is a domain slot from 1.2: a program must pass `NO_SLOT` for its own.
 - **A domain with no threads** ends only by `DOMAIN_END` or with the run.
   Deleting the last capability to it does not end it, so its slot stays taken
-  until budget teardown is built.
+  until its budget is
+  destroyed (`docs/teardown.md`).
 
 ## 10. As built: user-space spawn and the root task (steps 3 and 4)
 

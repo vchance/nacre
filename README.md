@@ -20,7 +20,8 @@ the console and the shell instead of the test programs (`docs/terminal.md`):
     cargo x86-shell    # x86-64
 
 At the `> ` prompt: `help`, `list`, `run demo` (reads a line and echoes it),
-`run hog` (ignores Ctrl-C and will not give the terminal back), `end <n>`,
+`run hog` (ignores Ctrl-C and will not give the terminal back), `end <n>`
+(destroys its budget, and every page comes back),
 `run crash` (faults, which the shell reports), `stats`. Ctrl-C goes to the running program; Ctrl-] takes the terminal back
 from it, whatever it does. Quit QEMU with Ctrl-A
 then X.
@@ -95,6 +96,7 @@ numbers cores by affinity level 0), and it starts cores with PSCI through
                            behind the `Host` trait; the IPC calls take the
                            locks of the objects they name, not a global one
       scheduler/faults.rs  fault handlers (docs/faults.md)
+      scheduler/teardown.rs  budget teardown (docs/teardown.md)
       queue.rs             per-core run queues with stealing, and the idle mask
       shootdown.rs         the protocol that makes unmapped pages unreachable
       sync.rs              the spin lock, the order its ranked locks are taken in
@@ -200,8 +202,8 @@ makes an empty one, paid from a budget; `DOMAIN_GIVE` (25) derives a capability
 into its table; `MAP_INTO` (26) maps memory into its space, read-only,
 read-write or read-execute; `THREAD_CREATE` takes it as its second argument
 (`NO_SLOT` for the caller's own); `DOMAIN_END` (27) ends it; and `DOMAIN_INFO`
-(28) says whether it runs and how it ended. `VERSION` reports 1.4 and the
-`THREADS`, `DOMAINS`, `DEVICES` and `FAULTS` feature bits.
+(28) says whether it runs and how it ended. `VERSION` reports 1.5 and the
+`THREADS`, `DOMAINS`, `DEVICES`, `FAULTS` and `TEARDOWN` feature bits.
 
 A program's maker may take its faults (`docs/faults.md`). `FAULT_HANDLER` (34)
 names an endpoint for a thread or for every thread of a domain; a thread that
@@ -250,6 +252,13 @@ slot 31 (the root task's holds all free memory). Its page
 tables, code, stack and every memory object it allocates are charged to it and
 refunded when freed; `split` carves out a smaller budget to hand on. Running
 out returns an error.
+
+`DESTROY` (35, `docs/teardown.md`) destroys a budget, the budgets split from
+it and everything they paid for: domains, threads, objects, memory wherever it
+is mapped, and devices. Capabilities to what went answer `GONE`. It needs the
+`DESTROY` right, which the one who split the budget has and a child given only
+`SPEND` does not. The shell's `end` uses it, and `root` shows it on
+`stubborn`, a child that will not exit.
 
 ## Host tests
 

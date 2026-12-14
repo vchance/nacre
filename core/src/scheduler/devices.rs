@@ -206,12 +206,19 @@ impl<H: Host> Locked<'_, '_, H> {
             .iter()
             .position(Option::is_none)
             .ok_or(status::NO_MEMORY)?;
+        // It goes with the budget of the domain that makes it (`DESTROY`).
+        let owner = self.domain(d).budget;
+        if self.g.objects.doomed(owner) {
+            return Err(status::GONE);
+        }
         let object = self
             .g
             .objects
             .create(make(slot as Slot))
             .ok_or(status::NO_MEMORY)?;
         self.g.devices[slot] = Some(claim);
+        self.g.objects.acquire(owner);
+        self.g.device_objects[slot] = Some((object, owner));
         if let Claim::Line(line) = claim {
             *self.s.line(slot) = Line {
                 number: line,
@@ -370,6 +377,9 @@ impl<H: Host> Locked<'_, '_, H> {
             *state = Line::new();
         }
         assert!(self.g.devices[slot].take().is_some(), "device slot freed twice");
+        if let Some((_, owner)) = self.g.device_objects[slot].take() {
+            self.release(owner);
+        }
     }
 
     /// Domain `d`'s table gained or lost a capability of `kind`: if it is a

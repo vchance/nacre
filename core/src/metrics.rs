@@ -79,24 +79,24 @@ use crate::sync::atomic::Ordering::{Acquire, Relaxed, Release};
 use crate::sync::atomic::{AtomicU64, fence};
 
 /// The version of the layout of the structures below.
-pub const LAYOUT_VERSION: u32 = 4;
+pub const LAYOUT_VERSION: u32 = 5;
 
 /// How many cores have counters. A machine with more cores than this cannot
 /// run the kernel (`Scheduler::new` checks).
 pub const CORES: usize = if cfg!(loom) { 4 } else { 8 };
 
 /// How many system call numbers have a counter: the numbers below this have
-/// one each (the last used is `abi::call::FAULT_HANDLER`, 34, and the rest are
+/// one each (the last used is `abi::call::DESTROY`, 35, and the rest are
 /// room for more), and any other number is counted in `UNKNOWN_CALL`. Adding
 /// a call above the last bucket means raising this and `LAYOUT_VERSION`.
 pub const CALLS: usize = 40;
 /// The bucket of a number that is not a system call.
 pub const UNKNOWN_CALL: usize = CALLS - 1;
-const _: () = assert!((abi::call::FAULT_HANDLER as usize) < UNKNOWN_CALL);
+const _: () = assert!((abi::call::DESTROY as usize) < UNKNOWN_CALL);
 
 /// The bucket system call `number` is counted in.
 pub fn bucket(number: u64) -> usize {
-    if number <= abi::call::FAULT_HANDLER {
+    if number <= abi::call::DESTROY {
         number as usize
     } else {
         UNKNOWN_CALL
@@ -105,6 +105,21 @@ pub fn bucket(number: u64) -> usize {
 
 /// The ways a domain ends that are counted: `abi::domain::how` less `NONE`.
 pub const REASONS: usize = abi::domain::how::LAST_THREAD as usize;
+
+/// The kinds of object teardown counts, apart from budgets.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Reclaimed {
+    Domain,
+    Thread,
+    Endpoint,
+    Notification,
+    Reply,
+    Memory,
+    Device,
+}
+
+/// How many `Reclaimed` there are.
+pub const RECLAIMED: usize = 7;
 
 /// The epoch of a slot that is being cleared for a newer generation, which no
 /// reader trusts.
@@ -232,7 +247,13 @@ pub struct KernelCounters {
     pub domains_created: AtomicU64,
     /// Domains ended, by how (`abi::domain::how`, from `EXIT` on).
     pub domains_ended: [AtomicU64; REASONS],
-    _pad: [u64; 2],
+    /// Budgets destroyed by `DESTROY`, and the steps it took (`teardown`).
+    /// Written only with the global lock held, as the objects reclaimed are.
+    pub budgets_destroyed: AtomicU64,
+    pub teardown_steps: AtomicU64,
+    /// Objects `DESTROY` destroyed, by `Reclaimed`.
+    pub reclaimed: [AtomicU64; RECLAIMED],
+    _pad: [u64; 1],
     pub cores: [KernelSlot; CORES],
 }
 
@@ -531,7 +552,10 @@ impl Metrics {
                     slow_calls: AtomicU64::new(0),
                     domains_created: AtomicU64::new(0),
                     domains_ended: array_of!(REASONS, AtomicU64::new(0)),
-                    _pad: [0; 2],
+                    budgets_destroyed: AtomicU64::new(0),
+                    teardown_steps: AtomicU64::new(0),
+                    reclaimed: array_of!(RECLAIMED, AtomicU64::new(0)),
+                    _pad: [0; 1],
                     cores: array_of!(CORES, KernelSlot::new()),
                 },
             }
@@ -575,6 +599,19 @@ impl Metrics {
 
     /// A `MAP_INTO` mapped into domain slot `domain`. Called with the global
     /// lock held.
+    /// A budget was destroyed; the global lock is held, as for the next two.
+    pub fn budget_destroyed(&self) {
+        add(&self.kernel.budgets_destroyed, 1);
+    }
+
+    pub fn teardown_step(&self) {
+        add(&self.kernel.teardown_steps, 1);
+    }
+
+    pub fn object_reclaimed(&self, kind: Reclaimed) {
+        add(&self.kernel.reclaimed[kind as usize], 1);
+    }
+
     pub fn mapped_into(&self, domain: usize) {
         add(&self.domains[domain].mapped_into, 1);
     }
@@ -828,6 +865,21 @@ impl Metrics {
     }
 
     /// Calls that took the global lock.
+    /// Budgets destroyed by `DESTROY`.
+    pub fn budgets_destroyed(&self) -> u64 {
+        get(&self.kernel.budgets_destroyed)
+    }
+
+    /// Steps teardown has taken, over every `DESTROY`.
+    pub fn teardown_steps(&self) -> u64 {
+        get(&self.kernel.teardown_steps)
+    }
+
+    /// Objects of `kind` that teardown destroyed.
+    pub fn reclaimed(&self, kind: Reclaimed) -> u64 {
+        get(&self.kernel.reclaimed[kind as usize])
+    }
+
     pub fn slow_calls(&self) -> u64 {
         get(&self.kernel.slow_calls)
     }

@@ -43,6 +43,8 @@ pub mod call {
     /// last two).
     pub const ALLOCATE: u64 = 8;
     /// (budget, pages) -> slot: a new budget holding pages taken from this one.
+    /// The new capability has the source's rights and `rights::DESTROY`: the one
+    /// who splits a budget off may destroy it. `FULL` past `budget::MAX_DEPTH`.
     pub const SPLIT: u64 = 9;
     /// (budget, kind: one of `super::kind`) -> slot
     pub const CREATE: u64 = 10;
@@ -211,12 +213,30 @@ pub mod call {
     /// `GONE` if the thread or domain is ending or has ended. See
     /// `super::fault` for the message and the answer.
     pub const FAULT_HANDLER: u64 = 34;
+    /// (budget): destroys the budget in the slot and every budget split from
+    /// it, and everything they paid for (`docs/teardown.md`): their domains are
+    /// ended, their threads stopped, their endpoints, notifications, reply
+    /// objects, memory and devices destroyed, and the pages go back to the
+    /// budget this one was split from. Capabilities to what was destroyed stay
+    /// in their slots and answer `GONE`; `DELETE` frees the slot. Needs
+    /// `rights::DESTROY`. `NOT_PERMITTED` without it, and for a budget that was
+    /// not split from another (the root budget); `GONE` if it is destroyed
+    /// already. From the start nothing more can be charged to it or to a budget
+    /// split from it, and calls that would add to it answer `GONE`.
+    ///
+    /// The caller does the work, in steps it can be preempted between, and the
+    /// call returns when it is all done. If the caller ends half way, the
+    /// budget stays dying, and calling `DESTROY` on it again (by any holder of
+    /// the right) finishes. If the budget pays for the caller's domain or
+    /// thread, the call does not return: the caller ends with it, after the rest
+    /// is gone.
+    pub const DESTROY: u64 = 35;
 }
 
 /// The ABI version this interface describes. The kernel reports it with
 /// `call::VERSION`.
 pub const VERSION_MAJOR: u64 = 1;
-pub const VERSION_MINOR: u64 = 4;
+pub const VERSION_MINOR: u64 = 5;
 
 /// Bits of the feature bitmap `call::VERSION` returns, for parts of the
 /// interface a kernel may or may not have. A bit is never reused.
@@ -235,8 +255,11 @@ pub mod feature {
     /// Fault handlers: `FAULT_HANDLER` (call 34), fault messages
     /// (`super::info::FAULT`) and their answers (`super::fault`).
     pub const FAULTS: u64 = 8;
+    /// Budget teardown: `DESTROY` (call 35), `rights::DESTROY`, and capabilities
+    /// to destroyed objects answering `GONE`.
+    pub const TEARDOWN: u64 = 16;
     /// Every feature this kernel has.
-    pub const ALL: u64 = THREADS | DOMAINS | DEVICES | FAULTS;
+    pub const ALL: u64 = THREADS | DOMAINS | DEVICES | FAULTS | TEARDOWN;
 }
 
 /// What `CREATE` makes. Threads and domains are not here: they are made by
@@ -248,6 +271,14 @@ pub mod kind {
     pub const ENDPOINT: u64 = 0;
     pub const NOTIFICATION: u64 = 1;
     pub const REPLY: u64 = 2;
+}
+
+/// Limits of budgets.
+pub mod budget {
+    /// How many times a budget can be split off a split: `SPLIT` of a budget
+    /// this far from the one the kernel made answers `status::FULL`. It bounds
+    /// the work of finding whether a budget is being destroyed.
+    pub const MAX_DEPTH: u64 = 16;
 }
 
 /// Limits of the device calls.
@@ -397,7 +428,11 @@ pub mod rights {
     pub const CONTROL: u64 = 256;
     /// Map memory executable (`MAP_INTO`).
     pub const EXECUTE: u64 = 512;
-    pub const ALL: u64 = 1023;
+    /// Destroy a budget and everything it paid for (`call::DESTROY`). `SPLIT`
+    /// gives it to the capability for the new budget, along with the source's
+    /// rights; deriving a capability without it, as for a child, leaves it out.
+    pub const DESTROY: u64 = 1024;
+    pub const ALL: u64 = 2047;
 }
 
 /// No capability, in the slot field of a call that takes one slot.

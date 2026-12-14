@@ -558,6 +558,15 @@ pub fn split(budget: u64, pages: usize) -> Result<u64, Error> {
     syscall(call::SPLIT, [budget, pages as u64, 0, 0]).map(|[slot, _]| slot)
 }
 
+/// Destroys the budget in `budget` and everything it paid for, and every
+/// budget split from it (docs/teardown.md): needs `rights::DESTROY`, which the
+/// one who split it has. Capabilities to what went answer `Error::Gone` until
+/// deleted. Returns when all is done; does not return if the budget pays for
+/// the calling thread or its domain.
+pub fn destroy(budget: u64) -> Result<(), Error> {
+    syscall(call::DESTROY, [budget, 0, 0, 0]).map(|_| ())
+}
+
 /// Drops the capability in `slot`, and unmaps what was mapped through it.
 /// The object goes, and its pages go back to its budget, once nothing else
 /// refers to it.

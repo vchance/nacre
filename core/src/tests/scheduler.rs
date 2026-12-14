@@ -914,11 +914,11 @@ fn version_tells_the_abi_version_and_features() {
     );
     assert_eq!(
         rig.answer(p),
-        [status::OK, 1, 4, abi::feature::ALL, 0, 0, 0, 0]
+        [status::OK, 1, 5, abi::feature::ALL, 0, 0, 0, 0]
     );
     // The next number after it does not exist.
     assert_eq!(
-        rig.call(p, call::FAULT_HANDLER + 1, [0; 4]),
+        rig.call(p, call::DESTROY + 1, [0; 4]),
         Outcome::Reply([status::INVALID, 0, 0])
     );
 }
@@ -1379,7 +1379,10 @@ fn split_moves_pages_to_a_new_budget_and_deleting_it_returns_them() {
     let child = rig.object_in(p, made[1]).unwrap();
     assert_eq!(rig.left(child), 50);
     assert!(start - rig.left(budget) >= 50);
-    assert_eq!(rig.rights_in(p, made[1]), Some(rights::SPEND));
+    assert_eq!(
+        rig.rights_in(p, made[1]),
+        Some(rights::SPEND | rights::DESTROY)
+    );
     rig.check();
     // Spend from the child: the parent is not touched.
     let parent_left = rig.left(budget);

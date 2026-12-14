@@ -248,14 +248,24 @@ pub fn run_core(scheduler: &Scheduler, core: usize) {
                 armed = Some(target);
             }
         }
-        let trap = arch::run(&mut context);
+        // A thread in the middle of a `DESTROY` has no program to run: it
+        // takes what interrupts are pending, as its program would, and goes on
+        // in the kernel, unless the timer is due.
+        let trap = if scheduler.is_working(id) {
+            arch::poll_interrupts();
+            armed
+                .is_some_and(|time| arch::now_ns() >= time)
+                .then_some(Trap::Interrupt)
+        } else {
+            Some(arch::run(&mut context))
+        };
         SHOOTDOWN.leave(core);
         // Charged up to the trap, whichever it is.
         let trapped = arch::now_ns();
         if let Some(from) = since.replace(trapped) {
             metrics.cpu(core, id, domain, trapped.saturating_sub(from));
         }
-        if let Trap::Interrupt = trap {
+        if let Some(Trap::Interrupt) = trap {
             CORE_METRICS.interrupt(core);
             // Whether the timer was what interrupted, judged by the time it
             // was set for, which is forgotten below. If that is not known,
@@ -306,9 +316,10 @@ pub fn run_core(scheduler: &Scheduler, core: usize) {
             continue;
         }
         let event = match trap {
-            Trap::Interrupt => unreachable!("preemption is handled without the lock"),
-            Trap::Fault(fault) => Event::Fault(fault),
-            Trap::Syscall { number, args } => Event::Syscall { number, args },
+            Some(Trap::Interrupt) => unreachable!("preemption is handled without the lock"),
+            Some(Trap::Fault(fault)) => Event::Fault(fault),
+            Some(Trap::Syscall { number, args }) => Event::Syscall { number, args },
+            None => Event::Work,
         };
         match scheduler.finish(id, context, event, core) {
             After::Continue(context) => {
@@ -319,6 +330,32 @@ pub fn run_core(scheduler: &Scheduler, core: usize) {
                     root,
                     context,
                 })
+            }
+            After::Work(context, waiting) => {
+                let run = Run {
+                    thread,
+                    generation,
+                    domain,
+                    root,
+                    context,
+                };
+                // If what it waits for is elsewhere, others here go first.
+                if waiting && QUEUES.queued(core) > 0 {
+                    if let Some(from) = since.take() {
+                        metrics.cpu(core, id, domain, arch::now_ns().saturating_sub(from));
+                    }
+                    SHOOTDOWN.stopped(core, domain);
+                    arch::paging::deactivate();
+                    loaded = None;
+                    current = if scheduler.interrupted(id, true) {
+                        requeue(scheduler, core, run)
+                    } else {
+                        QUEUES.done();
+                        None
+                    };
+                } else {
+                    current = Some(run);
+                }
             }
             After::Switch(next) => {
                 // The partner runs next, on this CPU, with no queue or timer

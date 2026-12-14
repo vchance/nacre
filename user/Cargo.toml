@@ -107,6 +107,11 @@ test = false
 bench = false
 
 [[bin]]
+name = "stubborn"
+test = false
+bench = false
+
+[[bin]]
 name = "lazy"
 test = false
 bench = false

@@ -107,6 +107,12 @@ pub fn idle() {
     while acknowledge() {}
 }
 
+/// Takes the interrupts pending now, without sleeping: for work that runs in
+/// the kernel, which a program's running would otherwise let in.
+pub fn poll_interrupts() {
+    while acknowledge() {}
+}
+
 /// How many times the timer interrupted `core`.
 pub fn ticks(core: usize) -> u64 {
     TICKS[core].load(Relaxed)

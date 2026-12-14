@@ -793,6 +793,17 @@ fn syscall(s: &Sched, p: usize, core: usize, number: u64, args: [u64; WORDS]) ->
     let event = Event::Syscall { number, args };
     match s.finish(s.id(p), FakeContext::default(), event, core) {
         After::Continue(context) => Done::Ran(context.result.expect("answered")),
+        // The steps of a `DESTROY`, one after another, as its core takes them.
+        After::Work(context, _) => {
+            let mut context = context;
+            loop {
+                match s.finish(s.id(p), context, Event::Work, core) {
+                    After::Continue(context) => break Done::Ran(context.result.expect("answered")),
+                    After::Work(next, _) => context = next,
+                    _ => panic!("a DESTROY that did not come back"),
+                }
+            }
+        }
         After::Stop if !s.alive(p) => Done::Ended,
         After::Stop => {
             // A thread that was stopped while it ran is ended by the `park`.
@@ -1696,6 +1707,77 @@ fn loom_the_end_of_a_domain_racing_a_map_into_it() {
 #[test]
 fn loom_the_end_of_a_domain_racing_a_thread_start_into_it() {
     end_against(|_, _, thread| {
+        let base = crate::space::USER_BASE as u64;
+        (call::THREAD_START, [thread, base + 0x40, base + 0x1000, 0])
+    });
+}
+
+/// `DESTROY` of a budget on one core racing a call on another by a thread the
+/// budget does not pay for: the call comes wholly first, and what it did is
+/// undone, or finds what it names gone. Either way nothing the budget paid for
+/// is left, and nothing waits on it. `into` is the racing call, made from the
+/// capabilities to an endpoint, a memory object and a stopped thread of a
+/// child domain, all paid for by the budget.
+fn destroy_against(into: fn(u64, u64, u64) -> (u64, [u64; 4])) {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    check_big_shallow(move || {
+        let (s, budget, _) = world();
+        let notification = s.create(Object::notification());
+        let (m, t, _) = two_threads(&s, budget, notification);
+        let b = crate::scheduler::BUDGET_SLOT as u64;
+        let sub = made(&s, m, call::SPLIT, [b, 40, 0, 0]);
+        let endpoint = made(&s, m, call::CREATE, [sub, abi::kind::ENDPOINT, 0, 0]);
+        let memory = made(&s, m, call::ALLOCATE, [sub, 1, 0, 0]);
+        let child = made(&s, m, call::DOMAIN_CREATE, [sub, 0, 0, 0]);
+        let thread = made(&s, m, call::THREAD_CREATE, [sub, child, 0, 0]);
+        let d = s.domain_of(m);
+        let object = s.capability_of(d, sub).expect("the budget").object;
+        let (number, a) = into(endpoint, memory, thread);
+        let other = {
+            let s = s.clone();
+            spawn_big(move || syscall(&s, t, 1, number, args(a)))
+        };
+        let destroyed = syscall(&s, m, 0, call::DESTROY, args([sub, 0, 0, 0]));
+        assert_eq!(destroyed, Done::Ran([status::OK, 0, 0, 0, 0, 0, 0, 0]));
+        let done = other.join().unwrap();
+        match done {
+            Done::Ran([status::OK | status::GONE, ..]) => {}
+            Done::WokenFirst([status::GONE, ..]) => {}
+            Done::Blocked => {
+                let woken = queued(t);
+                assert_eq!(woken.len(), 1, "woken once: {woken:?}");
+                assert_eq!(woken[0][0], status::GONE);
+            }
+            other => panic!("{other:?}"),
+        }
+        s.check_waits();
+        assert!(s.global().objects.get(object).is_none());
+        assert_eq!(s.global().domains.iter().flatten().count(), 1);
+        assert_eq!((0..crate::scheduler::MAX_THREADS).filter(|&i| s.alive(i)).count(), 2);
+        assert!(
+            s.global().domains[d]
+                .as_ref()
+                .is_some_and(|domain| domain.mappings.iter().all(Option::is_none))
+        );
+    });
+}
+
+#[test]
+fn loom_destroy_racing_a_call() {
+    destroy_against(|endpoint, _, _| (call::SEND, [endpoint, 1, NONE, NEVER]));
+}
+
+#[test]
+fn loom_destroy_racing_a_map() {
+    destroy_against(|_, memory, _| {
+        let address = crate::space::USER_BASE as u64 + 0x10_0000;
+        (call::MAP, [memory, address, 0, 0])
+    });
+}
+
+#[test]
+fn loom_destroy_racing_a_thread_start() {
+    destroy_against(|_, _, thread| {
         let base = crate::space::USER_BASE as u64;
         (call::THREAD_START, [thread, base + 0x40, base + 0x1000, 0])
     });
