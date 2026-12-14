@@ -139,6 +139,7 @@ pub fn secondary(core: usize) -> ! {
 fn start_root(scheduler: &Scheduler) {
     use abi::boot::{
         CONTROL_SLOT, ENTRY_WORDS, HEADER_WORDS, IMAGE_SLOTS, INFO_SLOT, MAGIC, MAX_IMAGES,
+        SCREEN_WORD,
     };
     // With the shell, the root task also gets the device tree, if the machine
     // has one, as if it were an image: it finds the serial port in it.
@@ -161,7 +162,10 @@ fn start_root(scheduler: &Scheduler) {
     const _: () = assert!(INFO_SLOT == 0 && CONTROL_SLOT == 1 && IMAGE_SLOTS == 2);
 
     let mut info = [0u64; HEADER_WORDS + COUNT * ENTRY_WORDS];
-    info[..HEADER_WORDS].copy_from_slice(&[MAGIC, kmain as *const () as u64, count as u64]);
+    info[..SCREEN_WORD].copy_from_slice(&[MAGIC, kmain as *const () as u64, count as u64]);
+    if let Some(screen) = arch::screen_for_programs() {
+        info[SCREEN_WORD..HEADER_WORDS].copy_from_slice(&screen);
+    }
     // The information is in slot 0, the device control in slot 1, and the
     // images it lists in the slots from 2 upwards.
     for (i, (name, image)) in images.iter().take(count).enumerate() {

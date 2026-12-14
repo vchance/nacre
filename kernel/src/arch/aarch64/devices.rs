@@ -15,6 +15,8 @@ const NO_DMA: [&[u8]; 3] = [b"arm,pl011", b"arm,pl031", b"arm,pl061"];
 
 /// Whether `base..base + bytes` lies in the pages of one listed device's
 /// registers.
+pub fn device_memory_given(_base: usize, _bytes: usize) {}
+
 pub fn device_memory_allowed(base: usize, bytes: usize) -> bool {
     let mut allowed = false;
     fdt::devices(paging::device_tree(), &NO_DMA, |start, size, _| {

@@ -6,9 +6,11 @@ serial line shows.
 
 ## What you need
 
-Typing needs a **real serial port**. There is no USB or PS/2 keyboard driver.
+An **x86-64 UEFI PC or laptop** can be used with its own screen and built-in
+keyboard, if that keyboard is a PS/2 one (most laptops'). There is no USB
+keyboard driver. A Raspberry Pi needs a serial cable.
 
-## Raspberry Pi 4 (the better choice)
+## Raspberry Pi 4
 
 You need a Pi 4B, an SD card, a power supply and a **3.3 V** USB-to-serial
 cable (not 5 V, not RS-232).
@@ -47,13 +49,25 @@ cable (not 5 V, not RS-232).
 boots Raspberry Pi OS with the added lines removed. A firmware message but
 nothing from Nacre is worth reporting as it is.
 
-## x86-64 PC
+## x86-64 laptop or PC
 
-The PC needs UEFI and, to type, a **built-in COM1 serial port** (I/O address
-0x3f8), with a null-modem cable to the Mac's serial adapter. A USB serial
-adapter in the PC will not work. Without a serial port you see the kernel's
-boot messages on screen but **no shell prompt**: the console writes to the
-serial port only.
+No serial port is needed: the shell is on the screen, typed at with the built-in
+keyboard.
+
+**Check first, in Windows:**
+
+1. Device Manager, Keyboards: there should be a **Standard PS/2 Keyboard**. If
+   there are only "HID Keyboard Device" entries, the built-in keyboard is on USB
+   or I2C and Nacre cannot use it (an external USB keyboard will not work
+   either).
+2. The processor. Intel CPUs that are open to Meltdown and do not say otherwise
+   (much of 8th generation and older) are refused at boot with `meltdown: this
+   Intel CPU ... is affected`. AMD and newer Intel are fine.
+3. **Save the BitLocker recovery key** (Settings, or
+   account.microsoft.com/devices/recoverykey) if the disk is encrypted: changing
+   Secure Boot can make Windows ask for it.
+
+**Then:**
 
 1. Build:
 
@@ -61,10 +75,34 @@ serial port only.
 
 2. On a FAT32 USB stick, copy `target/x86_64-unknown-uefi/release/kernel.efi`
    to `EFI/BOOT/BOOTX64.EFI`.
-3. Save the BitLocker recovery key if the PC uses it, turn Secure Boot off,
-   and pick the stick from the boot menu.
-4. Open the serial line at 115200 as above. Hold the power button to shut
-   down.
+3. In the firmware setup turn **Secure Boot off** (the kernel is not signed).
+4. Pick the stick from the boot menu. Nacre writes nothing to any disk.
+5. White text on black appears, then `nacre shell; type help` and a `>` prompt.
+   The five lines under the grey rule are the kernel's. Type `help`, `run demo`.
+   Ctrl-] takes the screen and keyboard back from a program.
+6. Hold the power button to shut down. Turn Secure Boot back on afterwards.
+
+A built-in COM1 port with a null-modem cable, where a PC has one, gives the same
+console on a serial line as well (115200 baud). A USB serial adapter in the PC
+does not work.
+
+**If it goes wrong:**
+
+- Nothing at all after picking the stick: Secure Boot is probably still on.
+- A panic or `fault:` report fills the screen: photograph it.
+- The boot messages stay and there is no prompt: photograph the last lines.
+- A prompt but no typing: the line above the rule may say `console: no
+  keyboard`; report what it says, and what Device Manager shows.
+
+**Never tried on a real laptop, so likely places to fail:** the keyboard
+controller and its interrupt, timer calibration on machines that switch off the
+old interval timer, and the screen's speed.
+
+**Known limits there.** Eight cores are used; more stay off. RAM above 8 GiB is
+not used. ACPI tables above 4 GiB are not read, and then the shell does not
+start: there is no interrupt controller to route a device's line with.
+No battery, fan, lid or power-button handling: it runs as the firmware left it,
+so watch heat and charge. The screen is only the mode the firmware set.
 
 ## What to report
 

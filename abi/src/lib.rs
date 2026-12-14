@@ -252,8 +252,9 @@ pub mod kind {
 
 /// Limits of the device calls.
 pub mod device {
-    /// The most pages one `DEVICE_MEMORY` object covers: 16 MiB.
-    pub const MAX_PAGES: u64 = 4096;
+    /// The most pages one `DEVICE_MEMORY` object covers: 64 MiB, which holds
+    /// a framebuffer of 5120 by 2880 pixels.
+    pub const MAX_PAGES: u64 = 16384;
 }
 
 /// The three ways `MAP_INTO` can map: its `rights` argument is one of these.
@@ -444,7 +445,13 @@ pub mod boot {
     /// The images' capabilities are in the slots from this one up, as the
     /// information says.
     pub const IMAGE_SLOTS: usize = 2;
-    pub const HEADER_WORDS: usize = 3;
+    /// The header: the magic number, the address of kernel code, how many
+    /// images, then the screen a console program may be given: its physical
+    /// address, width, height and pixels per line, all 0 if there is none
+    /// (`docs/terminal.md`). The height is only the part the console owns.
+    pub const HEADER_WORDS: usize = 7;
+    /// Where the screen's four words start in the header.
+    pub const SCREEN_WORD: usize = 3;
     pub const ENTRY_WORDS: usize = 4;
     /// The most images: one capability each, leaving room in the root task's
     /// table for what it makes.

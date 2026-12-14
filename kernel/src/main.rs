@@ -19,6 +19,7 @@ mod window;
 #[panic_handler]
 fn panic(info: &core::panic::PanicInfo) -> ! {
     use core::fmt::Write;
+    arch::crash();
     let _ = writeln!(arch::Console, "kernel panic: {info}");
     arch::halt()
 }

@@ -2,8 +2,10 @@
 //! the property tests and the fuzz target.
 
 use abi::info;
+use console::keyboard::{Controller, Keyboard, read, set_up};
 use console::protocol::{DATA, Message, PROTOCOL, Reply, Request, Size};
 use console::shell::{Shell, System};
+use console::terminal::Terminal;
 use console::{Console, LineDiscipline, QUEUE, Read, Ring};
 
 /// A system that accepts everything and keeps nothing.
@@ -164,4 +166,79 @@ pub fn session(script: &[u8]) {
         assert!(reads <= QUEUE);
     }
     assert!(!alone.has_input());
+}
+
+/// Whatever the keyboard and controller say, decoding goes on, gives bytes a
+/// terminal could send, and setting up ends.
+pub fn keyboard(script: &[u8]) {
+    let mut keyboard = Keyboard::new();
+    for &code in script {
+        let keys = keyboard.code(code);
+        assert!(keys.as_bytes().len() <= 4);
+        assert!(keys.as_bytes().iter().all(u8::is_ascii));
+        // A release stands for nothing.
+        if code & 0x80 != 0 {
+            assert!(keys.as_bytes().is_empty());
+        }
+    }
+    let mut controller = Scripted {
+        bytes: script,
+        at: 0,
+    };
+    let _ = set_up(&mut controller);
+    let _ = read(&mut controller);
+}
+
+/// A controller that answers with whatever the script says, round and round.
+struct Scripted<'a> {
+    bytes: &'a [u8],
+    at: usize,
+}
+
+impl Scripted<'_> {
+    fn next(&mut self) -> u8 {
+        self.at += 1;
+        self.bytes
+            .get(self.at % self.bytes.len().max(1))
+            .copied()
+            .unwrap_or(0xff)
+    }
+}
+
+impl Controller for Scripted<'_> {
+    fn status(&mut self) -> u8 {
+        self.next()
+    }
+    fn data(&mut self) -> u8 {
+        self.next()
+    }
+    fn command(&mut self, _: u8) {}
+    fn write_data(&mut self, _: u8) {}
+}
+
+/// A terminal takes any output: the cursor stays on it, and a flush draws each
+/// changed cell once.
+pub fn terminal(script: &[u8]) {
+    let Some((&shape, output)) = script.split_first() else {
+        return;
+    };
+    let mut terminal = Terminal::<256>::new();
+    terminal.resize(usize::from(shape % 32), usize::from(shape / 8));
+    let (columns, rows) = terminal.size();
+    assert!(columns * rows <= 256);
+    for chunk in output.chunks(17) {
+        for &byte in chunk {
+            terminal.feed(byte);
+        }
+        let (column, row) = terminal.cursor();
+        assert!(rows == 0 || (column < columns && row < rows));
+        let mut drawn = 0;
+        terminal.flush(&mut |column, row, byte, _| {
+            assert!(column < columns && row < rows);
+            assert!((b' '..=b'~').contains(&byte));
+            drawn += 1;
+        });
+        assert!(drawn <= columns * rows);
+        terminal.flush(&mut |_, _, _, _| panic!("nothing changed"));
+    }
 }

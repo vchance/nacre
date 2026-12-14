@@ -1,7 +1,7 @@
 //! The boot information the kernel gives the root task (`abi::boot`), which the
 //! root task passes on to the shell: the images, mapped, by name.
 
-use abi::boot::{ENTRY_WORDS, HEADER_WORDS, INFO_SLOT, MAGIC, MAX_IMAGES};
+use abi::boot::{ENTRY_WORDS, HEADER_WORDS, INFO_SLOT, MAGIC, MAX_IMAGES, SCREEN_WORD};
 
 use crate::{Error, map};
 
@@ -11,10 +11,28 @@ const INFO: usize = 0x4000_9000_0000;
 const IMAGES: usize = INFO + REGION;
 const REGION: usize = 512 * 4096;
 
+/// The part of the screen a console program may be given: the physical
+/// address of its memory, its size in pixels, and pixels per line.
+#[derive(Clone, Copy)]
+pub struct Screen {
+    pub base: usize,
+    pub width: usize,
+    pub height: usize,
+    pub stride: usize,
+}
+
+impl Screen {
+    /// The pages of its memory.
+    pub fn pages(&self) -> usize {
+        (self.height * self.stride * 4).div_ceil(4096)
+    }
+}
+
 /// What the kernel handed over.
 pub struct Boot {
     /// The address of kernel code, for the intruder to try to read.
     pub kernel: u64,
+    pub screen: Option<Screen>,
     images: [(&'static [u8], &'static [u8], u64); MAX_IMAGES],
     count: usize,
 }
@@ -32,6 +50,12 @@ impl Boot {
         }
         let mut boot = Boot {
             kernel: info[1],
+            screen: (info[SCREEN_WORD] != 0).then(|| Screen {
+                base: info[SCREEN_WORD] as usize,
+                width: info[SCREEN_WORD + 1] as usize,
+                height: info[SCREEN_WORD + 2] as usize,
+                stride: info[SCREEN_WORD + 3] as usize,
+            }),
             images: [(&[], &[], 0); MAX_IMAGES],
             count: info[2] as usize,
         };

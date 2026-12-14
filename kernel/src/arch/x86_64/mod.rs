@@ -5,7 +5,6 @@ mod acpi;
 mod devices;
 mod efi;
 mod exception;
-mod font;
 mod fpu;
 mod ioapic;
 pub mod paging;
@@ -17,9 +16,26 @@ mod user;
 
 use core::arch::asm;
 use core::fmt;
+use core::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
 pub const NAME: &str = "x86_64";
 pub const ELF_MACHINE: u16 = 62;
+
+/// The screen a console program may be given (`abi::boot`), if there is one.
+pub fn screen_for_programs() -> Option<[u64; 4]> {
+    screen::console_region().map(|(info, _)| info)
+}
+
+/// The kernel is about to report that it cannot go on: the other cores stop,
+/// so that nothing draws over the report, and the screen is the kernel's.
+/// Only the first core to get here does this.
+pub fn crash() {
+    static CRASHED: AtomicBool = AtomicBool::new(false);
+    if !CRASHED.swap(true, Relaxed) {
+        timer::stop_others();
+        screen::take_back();
+    }
+}
 
 /// Writes to both the first serial port and the screen: QEMU shows the former,
 /// a PC without a serial port shows the latter.
@@ -48,8 +64,8 @@ pub fn test_faults() {
 }
 
 pub use devices::{
-    clear_ports, device_memory_allowed, has_ports, interrupt_allowed, load_ports, mask_line,
-    ports_allowed, route_line, set_ports, unmask_line,
+    clear_ports, device_memory_allowed, device_memory_given, has_ports, interrupt_allowed,
+    load_ports, mask_line, ports_allowed, route_line, set_ports, unmask_line,
 };
 pub use efi::free_memory;
 pub use smp::{MAX_CORES, start_cores};

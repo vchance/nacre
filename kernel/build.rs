@@ -74,7 +74,7 @@ fn build_programs(arch: &str, dir: &std::path::Path) {
     }
     println!("cargo:rerun-if-changed={}", root.join("user").display());
     // The programs use these libraries too.
-    for library in ["abi", "console", "fdt", "loader", "ring"] {
+    for library in ["abi", "console", "fdt", "font", "loader", "ring"] {
         println!("cargo:rerun-if-changed={}", root.join(library).display());
     }
 }

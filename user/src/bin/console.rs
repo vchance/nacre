@@ -1,18 +1,24 @@
-//! The serial driver and console server (docs/terminal.md), one program of two
-//! threads. The first serves the console protocol to whoever calls; the second
-//! waits for the port's interrupt. The kernel has no way to wait for both in
-//! one thread, so the two share the console behind a lock.
+//! The console server (docs/terminal.md) and the drivers of what carries it:
+//! the serial port and, on a PC, the screen and the PS/2 keyboard. It is one
+//! console: what either input gives goes in, and output goes to both.
 //!
-//! The kernel prints to the same port by polling its transmit side. This
-//! program changes no line setting: only interrupt enables (and, on a PC, the
-//! modem control line that lets the port's interrupt out).
+//! One program of two threads. The first serves the console protocol to
+//! whoever calls; the second waits for the devices' interrupts. The kernel has
+//! no way to wait for both in one thread, so the two share the console behind a
+//! lock.
+//!
+//! The kernel prints to the same serial port by polling its transmit side.
+//! This program changes no line setting: only interrupt enables (and, on a PC,
+//! the modem control line that lets the port's interrupt out). The kernel keeps
+//! the bottom of the screen; this program has the rest, which it never reads.
 #![no_std]
 #![no_main]
 
 use console::protocol::{Message as Protocol, Reply, Request, Size};
+use console::terminal::Terminal;
 use console::uart::{Cause, Uart};
 use console::{Console, Handled, Ring, Signal};
-use user::link::console::{DEVICE, INTERRUPT, SERVICE};
+use user::link::console::{Argument, DEVICE, INTERRUPT, KEYBOARD_INTERRUPT, SCREEN, SERVICE};
 use user::rights::SIGNAL;
 use user::sync::Mutex;
 use user::terminal::{STATS, from_message, to_message};
@@ -30,6 +36,12 @@ const OUTPUT: usize = 4096;
 /// The interrupt thread's stack.
 const STACK: usize = 0x4000_2100_0000;
 const STACK_PAGES: usize = 4;
+/// The screen's cells: more than any screen up to 5120 by 2880 pixels has at
+/// the size the font is drawn there.
+const CELLS: usize = 32 * 1024;
+/// The bits the two interrupts set in the notification.
+const SERIAL_FIRED: u64 = 1;
+const KEYBOARD_FIRED: u64 = 2;
 /// Causes handled for one interrupt before the line is looked at anyway, so a
 /// stuck device cannot hold the lock for ever.
 const CAUSES: usize = 64;
@@ -58,9 +70,9 @@ mod port {
     pub type Port = Pl011<Mmio>;
 
     /// Maps the registers. The kernel's settings and the firmware's stay.
-    pub fn open(device: u64, _first: usize) -> Result<Port, Error> {
+    pub fn open(device: u64, _first: u16) -> Result<Option<Port>, Error> {
         map(device, AT)?;
-        Ok(Pl011::new(Mmio))
+        Ok(Some(Pl011::new(Mmio)))
     }
 }
 
@@ -98,19 +110,162 @@ mod port {
 
     /// The line settings are the kernel's and stay: `init` is not called, so
     /// the driver writes a byte only after it has seen the transmitter empty,
-    /// as the kernel does.
-    pub fn open(_device: u64, first: usize) -> Result<Port, Error> {
-        let mut registers = Ports(first as u16);
+    /// as the kernel does. `None` if the PC has no port there.
+    pub fn open(_device: u64, first: u16) -> Result<Option<Port>, Error> {
+        let mut port = Ns16550::new(Ports(first));
+        if !port.present() {
+            return Ok(None);
+        }
         // Data terminal ready, request to send, and OUT2, which a PC wires to
         // let the port's interrupt out.
-        registers.write(4, 0x0b);
-        Ok(Ns16550::new(registers))
+        port.registers().write(4, 0x0b);
+        Ok(Some(port))
     }
+}
+
+/// The PS/2 keyboard: a PC's i8042 controller, whose ports the program holds.
+#[cfg(target_arch = "x86_64")]
+mod keyboard {
+    use core::arch::asm;
+
+    use console::keyboard::{Absent, Controller, Keyboard, read, set_up};
+
+    struct I8042;
+
+    fn inb(port: u16) -> u8 {
+        let value: u8;
+        // SAFETY: a port this program holds; no memory is touched.
+        unsafe { asm!("in al, dx", in("dx") port, out("al") value, options(nomem, nostack)) };
+        value
+    }
+
+    fn outb(port: u16, value: u8) {
+        // SAFETY: as for `inb`.
+        unsafe { asm!("out dx, al", in("dx") port, in("al") value, options(nomem, nostack)) };
+    }
+
+    impl Controller for I8042 {
+        fn status(&mut self) -> u8 {
+            inb(0x64)
+        }
+        fn data(&mut self) -> u8 {
+            inb(0x60)
+        }
+        fn command(&mut self, command: u8) {
+            outb(0x64, command);
+        }
+        fn write_data(&mut self, byte: u8) {
+            outb(0x60, byte);
+        }
+    }
+
+    pub struct Ps2(Keyboard);
+
+    impl Ps2 {
+        pub fn open() -> Result<Ps2, Absent> {
+            set_up(&mut I8042)?;
+            Ok(Ps2(Keyboard::new()))
+        }
+
+        /// Gives `each` the bytes of what has been pressed, a bounded number
+        /// of codes at a time.
+        pub fn drain(&mut self, each: &mut dyn FnMut(u8)) {
+            for _ in 0..64 {
+                let Some(code) = read(&mut I8042) else { break };
+                self.0.code(code).as_bytes().iter().for_each(|&b| each(b));
+            }
+        }
+    }
+}
+
+/// No PC keyboard here.
+#[cfg(target_arch = "aarch64")]
+mod keyboard {
+    #[derive(Debug)]
+    pub struct Absent;
+
+    pub struct Ps2;
+
+    impl Ps2 {
+        pub fn open() -> Result<Ps2, Absent> {
+            Err(Absent)
+        }
+        pub fn drain(&mut self, _: &mut dyn FnMut(u8)) {}
+    }
+}
+
+/// The console's part of the screen, mapped write-combining and only written.
+struct Screen {
+    stride: usize,
+    scale: usize,
+}
+
+const FRAMEBUFFER: usize = 0x4000_3000_0000;
+
+impl Screen {
+    /// Maps and blanks it, and says how many columns and lines it holds.
+    fn open(to: Argument) -> Result<(Screen, usize, usize), Error> {
+        map(SCREEN, FRAMEBUFFER)?;
+        let screen = Screen {
+            stride: to.stride,
+            // As the kernel's strip below.
+            scale: font::scale(to.width),
+        };
+        for y in 0..to.height {
+            for x in 0..to.width {
+                screen.pixel(x, y, 0);
+            }
+        }
+        let columns = to.width / (font::WIDTH * screen.scale);
+        let rows = to.height / (font::HEIGHT * screen.scale);
+        Ok((screen, columns, rows))
+    }
+
+    fn pixel(&self, x: usize, y: usize, colour: u32) {
+        // SAFETY: callers keep `x` under the width, which is at most the
+        // stride, and `y` under the height, all of which is mapped.
+        unsafe { ((FRAMEBUFFER + (y * self.stride + x) * 4) as *mut u32).write_volatile(colour) };
+    }
+
+    /// Draws the cell at `column`, `row`, inverted under the cursor.
+    fn draw(&self, column: usize, row: usize, byte: u8, cursor: bool) {
+        let scale = self.scale;
+        let (left, top) = (column * font::WIDTH * scale, row * font::HEIGHT * scale);
+        for y in 0..font::HEIGHT * scale {
+            let dots = font::row(byte, y / scale);
+            for x in 0..font::WIDTH * scale {
+                let lit = (dots & (1 << (x / scale)) != 0) != cursor;
+                self.pixel(left + x, top + y, if lit { 0x00ff_ffff } else { 0 });
+            }
+        }
+    }
+}
+
+/// The screen's text. Only reached with `STATE` held, so its own lock is never
+/// waited for.
+static TERMINAL: Mutex<Terminal<CELLS>> = Mutex::new(Terminal::new());
+
+/// Puts output where it goes: all of it or none.
+fn put(
+    output: &mut Ring<u8, OUTPUT>,
+    serial: bool,
+    terminal: &mut Terminal<CELLS>,
+    bytes: &[u8],
+) -> bool {
+    if serial && !output.push_all(bytes) {
+        return false;
+    }
+    bytes.iter().for_each(|&b| terminal.feed(b));
+    true
 }
 
 /// What the two threads share.
 struct State {
-    uart: port::Port,
+    /// The notification of the locks.
+    lock: u64,
+    uart: Option<port::Port>,
+    screen: Option<Screen>,
+    keyboard: Option<keyboard::Ps2>,
     console: Console<u64>,
     output: Ring<u8, OUTPUT>,
     /// The reply object of the read that waits.
@@ -137,16 +292,24 @@ fn notify(to: u64, bits: u64) {
 }
 
 impl State {
-    /// Moves output into the port while it takes it, and asks for an interrupt
-    /// if some is left.
+    /// Draws what has changed on the screen, and moves output into the port
+    /// while it takes it, asking for an interrupt if some is left.
     fn flush(&mut self) {
+        if let Some(screen) = &self.screen {
+            TERMINAL.with(self.lock, |t| {
+                t.flush(&mut |column, row, byte, cursor| screen.draw(column, row, byte, cursor));
+            });
+        }
+        let Some(uart) = &mut self.uart else {
+            return;
+        };
         while let Some(byte) = self.output.peek() {
-            if !self.uart.send(byte) {
+            if !uart.send(byte) {
                 break;
             }
             self.output.pop();
         }
-        self.uart.enable_interrupts(true, !self.output.is_empty());
+        uart.enable_interrupts(true, !self.output.is_empty());
     }
 
     fn answer(&mut self, reader: Option<Reply>) {
@@ -167,31 +330,38 @@ impl State {
             }
             return;
         }
-        let output = &mut self.output;
-        let typed = self.console.typed(byte, &mut |b| output.push_all(b));
+        let (output, serial) = (&mut self.output, self.uart.is_some());
+        let console = &mut self.console;
+        let typed = TERMINAL.with(self.lock, |t| {
+            console.typed(byte, &mut |b| put(output, serial, t, b))
+        });
         self.answer(typed.reader);
         if let Some(Signal { to, bits }) = typed.signal {
             notify(to, bits);
         }
     }
 
-    /// Everything the port has to say.
+    /// Everything the devices have to say.
     fn service(&mut self) {
         for _ in 0..CAUSES {
-            match self.uart.interrupt() {
+            match self.uart.as_mut().and_then(Uart::interrupt) {
                 None => break,
                 Some(Cause::Receive) => self.drain(),
                 Some(_) => {}
             }
         }
         self.drain();
+        if let Some(mut keyboard) = self.keyboard.take() {
+            keyboard.drain(&mut |byte| self.typed(byte));
+            self.keyboard = Some(keyboard);
+        }
         self.flush();
     }
 
     fn drain(&mut self) {
         // No more than a FIFO's worth many times over.
         for _ in 0..CAUSES * 4 {
-            let Some(byte) = self.uart.receive() else {
+            let Some(byte) = self.uart.as_mut().and_then(Uart::receive) else {
                 break;
             };
             self.typed(byte);
@@ -222,14 +392,15 @@ impl State {
     }
 
     fn protocol(&mut self, message: &Protocol, cap: Option<u64>, from: u64) -> bool {
-        let output = &mut self.output;
+        let (output, serial) = (&mut self.output, self.uart.is_some());
+        let console = &mut self.console;
         let Handled {
             reply: now,
             reader,
             release,
-        } = self
-            .console
-            .handle(message, cap, &mut |b| output.push_all(b));
+        } = TERMINAL.with(self.lock, |t| {
+            console.handle(message, cap, &mut |b| put(output, serial, t, b))
+        });
         // The read that was waiting before this message.
         self.answer(reader);
         let waits = now.is_none();
@@ -247,17 +418,28 @@ impl State {
     }
 }
 
-/// Waits for the port's interrupt.
+/// Waits for the devices' interrupts.
 extern "C" fn interrupts(packed: usize) -> ! {
-    // The interrupt's notification and the lock's.
+    // The interrupts' notification and the lock's.
     let (fired, lock) = ((packed & 0xffff) as u64, (packed >> 16) as u64);
     loop {
         if wait(fired).is_err() {
             break;
         }
-        STATE.with(lock, |s| s.as_mut().map(State::service));
-        let _ = interrupt_ack(INTERRUPT);
-        // An edge that came while the line was masked is not seen again.
+        let present = STATE.with(lock, |s| {
+            s.as_mut().map(|s| {
+                s.service();
+                (s.uart.is_some(), s.keyboard.is_some())
+            })
+        });
+        let (serial, keyboard) = present.unwrap_or_default();
+        if serial {
+            let _ = interrupt_ack(INTERRUPT);
+        }
+        if keyboard {
+            let _ = interrupt_ack(KEYBOARD_INTERRUPT);
+        }
+        // An edge that came while a line was masked is not seen again.
         STATE.with(lock, |s| s.as_mut().map(State::service));
     }
     println!("console: WRONG, the interrupt thread stopped");
@@ -270,35 +452,73 @@ struct Setup {
     replies: [u64; 2],
 }
 
-fn setup(first: usize) -> Result<Setup, Error> {
-    let uart = port::open(DEVICE, first)?;
+fn setup(to: Argument) -> Result<Setup, Error> {
+    let uart = port::open(DEVICE, to.port)?;
+    if uart.is_none() {
+        println!("console: no serial port");
+    }
+    let mut size = Size::default();
+    let mut screen = None;
     let lock = create_notification(BUDGET)?;
+    if to.width != 0 {
+        match Screen::open(to) {
+            Ok((opened, columns, rows)) => {
+                TERMINAL.with(lock, |t| {
+                    t.resize(columns, rows);
+                    let (columns, rows) = t.size();
+                    size = Size {
+                        rows: rows as u16,
+                        columns: columns as u16,
+                    };
+                });
+                screen = Some(opened);
+            }
+            Err(error) => println!("console: no screen: {error:?}"),
+        }
+    }
+    let keyboard = if to.keyboard {
+        keyboard::Ps2::open()
+            .inspect_err(|error| println!("console: no keyboard: {error:?}"))
+            .ok()
+    } else {
+        None
+    };
     let fired = create_notification(BUDGET)?;
     let replies = [create_reply(BUDGET)?, create_reply(BUDGET)?];
+    let (serial, typing) = (uart.is_some(), keyboard.is_some());
     STATE.with(lock, |s| {
         *s = Some(State {
+            lock,
             uart,
-            console: Console::new(Size::default()),
+            screen,
+            keyboard,
+            console: Console::new(size),
             output: Ring::new_with(0),
             waiting: None,
             owner: None,
         });
     });
-    interrupt_bind(INTERRUPT, fired, 1)?;
+    if serial {
+        interrupt_bind(INTERRUPT, fired, SERIAL_FIRED)?;
+    }
+    if typing {
+        interrupt_bind(KEYBOARD_INTERRUPT, fired, KEYBOARD_FIRED)?;
+    }
     let stack = allocate(STACK_PAGES)?;
     map(stack, STACK)?;
     let thread = thread_create(BUDGET)?;
     let packed = (fired | lock << 16) as usize;
     thread_start(thread, interrupts, STACK + STACK_PAGES * 4096, packed)?;
-    // What was typed before now raises no edge: look once.
+    // What was typed before now raises no edge: look once. This also draws the
+    // cursor.
     signal(fired)?;
     Ok(Setup { lock, replies })
 }
 
 user::program!(main);
 
-fn main(first: usize) {
-    let Setup { lock, replies } = match setup(first) {
+fn main(argument: usize) {
+    let Setup { lock, replies } = match setup(Argument::unpack(argument)) {
         Ok(setup) => setup,
         Err(error) => {
             println!("console: WRONG, could not start: {error:?}");

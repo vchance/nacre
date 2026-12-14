@@ -132,7 +132,8 @@ fn inb(port: u16) -> u8 {
 }
 
 /// Waits `PIT_WINDOW` ticks of the interval timer's channel 2, gated by port
-/// 0x61 so it needs no interrupt. False if it never finishes: no such timer.
+/// 0x61 so it needs no interrupt. False if it never finishes: no such timer,
+/// as on machines that gate its clock.
 fn pit_window() -> bool {
     // Gate off and speaker off, program channel 2 for one count, gate on.
     outb(0x61, inb(0x61) & !0b11);
@@ -140,13 +141,38 @@ fn pit_window() -> bool {
     outb(0x42, PIT_WINDOW as u8);
     outb(0x42, (PIT_WINDOW >> 8) as u8);
     outb(0x61, (inb(0x61) & !0b10) | 1);
-    for _ in 0..50_000_000 {
+    // A twentieth of a second at 10 GHz, five window lengths at least.
+    let start = timestamp();
+    while timestamp() - start < 500_000_000 {
         if inb(0x61) & 1 << 5 != 0 {
             return true;
         }
         core::hint::spin_loop();
     }
     false
+}
+
+/// What the CPU says of its clocks: the time stamp counter's frequency, and the
+/// crystal's, which the APIC timer counts where it is given. 0 is unknown.
+fn cpuid_clocks() -> (u64, u64) {
+    use core::arch::x86_64::{__cpuid, __cpuid_count};
+    let leaves = __cpuid(0).eax;
+    if leaves >= 0x15 {
+        let ratio = __cpuid_count(0x15, 0);
+        if ratio.eax != 0 && ratio.ebx != 0 && ratio.ecx != 0 {
+            let crystal = u64::from(ratio.ecx);
+            return (
+                crystal * u64::from(ratio.ebx) / u64::from(ratio.eax),
+                crystal,
+            );
+        }
+    }
+    let base_mhz = if leaves >= 0x16 {
+        __cpuid_count(0x16, 0).eax & 0xffff
+    } else {
+        0
+    };
+    (u64::from(base_mhz) * 1_000_000, 0)
 }
 
 /// Core 0, once: chooses the timer's mode and measures the clocks' frequencies.
@@ -176,20 +202,33 @@ fn calibrate() {
     write(0x320, 1 << 16 | VECTOR as u32);
     write(0x380, u32::MAX);
     let start = timestamp();
-    let measured = pit_window();
+    let finished = pit_window();
     let tsc = timestamp() - start;
     let apic = u32::MAX - read(0x390);
-    write(0x380, 0);
-    let (per_second_tsc, per_second_apic) = if measured && tsc > 0 && apic > 0 {
-        (
-            tsc * WINDOWS_PER_SECOND,
-            u64::from(apic) * WINDOWS_PER_SECOND,
-        )
+    let per_second = tsc.saturating_mul(WINDOWS_PER_SECOND);
+    // A port that answers all ones "finishes" at once: no clock is that slow.
+    let (per_second_tsc, per_second_apic) = if finished && per_second > 100_000_000 && apic > 0 {
+        (per_second, u64::from(apic) * WINDOWS_PER_SECOND)
     } else {
-        // 2 GHz, and 62.5 MHz, which is 1 GHz at divide 16: wrong by a small
-        // factor on most machines, which only changes how long slices and deadlines are.
-        (2_000_000_000, 62_500_000)
+        // What the CPU says, else 2 GHz and 62.5 MHz, which is 1 GHz at divide
+        // 16: wrong by a small factor on most machines, which only changes how
+        // long slices and deadlines are.
+        let (tsc_hz, crystal_hz) = cpuid_clocks();
+        let tsc_hz = if tsc_hz != 0 { tsc_hz } else { 2_000_000_000 };
+        let apic_hz = if crystal_hz != 0 {
+            crystal_hz / 16
+        } else {
+            // Count the APIC timer against the counter instead.
+            write(0x380, u32::MAX);
+            let start = timestamp();
+            while timestamp() - start < tsc_hz / WINDOWS_PER_SECOND {
+                core::hint::spin_loop();
+            }
+            u64::from(u32::MAX - read(0x390)) * WINDOWS_PER_SECOND
+        };
+        (tsc_hz, apic_hz)
     };
+    write(0x380, 0);
     TSC_HZ.store(per_second_tsc.clamp(1, u32::MAX.into()), Relaxed);
     APIC_HZ.store(per_second_apic.clamp(1, u32::MAX.into()), Relaxed);
 }
@@ -212,6 +251,9 @@ pub fn start_core(core: usize) {
         0
     };
     write(0x320, VECTOR as u32 | mode);
+    // LINT0, where the legacy controller's line comes in: masked, so that not
+    // even its spurious interrupt arrives, on a vector the kernel has not set.
+    write(0x350, 1 << 16);
     // The LVT write must be visible before the deadline MSR is written.
     // SAFETY: a barrier only.
     unsafe { asm!("mfence", options(nostack)) };
@@ -299,6 +341,14 @@ pub fn interrupt_core(core: usize) {
     // SAFETY: a barrier only, so page table writes come before the interrupt.
     unsafe { asm!("mfence", options(nostack)) };
     send(IDS[core].load(Relaxed), KICK as u32);
+}
+
+/// INIT to every other core, which stops it where it is. For a crash.
+pub fn stop_others() {
+    // Before `start` there is no APIC to send with, and no other core.
+    if X2APIC.load(Relaxed) || BASE.load(Relaxed) != 0 {
+        send(0, 0b11 << 18 | 0x4500);
+    }
 }
 
 /// INIT, then two start-up interrupts pointing at `page`, to every other core.

@@ -509,6 +509,10 @@ impl Host for Hw {
         arch::device_memory_allowed(base, bytes)
     }
 
+    fn device_memory_given(base: usize, bytes: usize) {
+        arch::device_memory_given(base, bytes);
+    }
+
     fn interrupt_allowed(line: u32) -> bool {
         arch::interrupt_allowed(line)
     }

@@ -29,7 +29,7 @@ To see the fault handler work, add `--features fault-test` to either command.
 `--features stack-test` overflows the stack into its guard page; every core's kernel and exception stacks have one, and `--features ap-stack-test` overflows core 1's.
 `--features memory-test` allocates all free memory; `--features pan-test` has the kernel read program memory directly, which must fault where the CPU has PAN (Arm) or SMAP (x86-64). `MEM=1G` changes the RAM; `CORES=1` changes the core count (default 4, at most 8).
 
-For step-by-step instructions, with the serial cable, see docs/hardware.md.
+For step-by-step instructions (a PC needs no serial port), see docs/hardware.md.
 
 ## Boot a PC from USB
 
@@ -292,3 +292,5 @@ The Raspberry Pi 4B (QEMU `raspi4b`, from a device tree in `scripts/`) is run to
 Each machine is booted a second time with the kernel built with the shell, and
 typed at through its serial port: `help`, `run demo`, Ctrl-C against a program
 that keeps the console, `end`, `stats`, and running until there is no room.
+Some x86 machines are typed at through QEMU's PS/2 keyboard, one of them with no
+serial port, whose screen is read back.

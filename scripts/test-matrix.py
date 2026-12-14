@@ -11,6 +11,10 @@ how they fail; their failure does not fail the matrix.
 Each machine is also booted with the kernel built with the shell, and typed at
 through its serial port (`SCRIPT`).
 
+Some PCs are typed at through QEMU's PS/2 keyboard instead (the monitor's
+`sendkey`), and one of them has no serial port: its screen is read back from a
+`screendump` with the kernel's own font.
+
 macOS only for now: the stick image is made with hdiutil.
 """
 
@@ -20,6 +24,7 @@ import concurrent.futures
 import os
 import re
 import shutil
+import socket
 import struct
 import subprocess
 import sys
@@ -241,6 +246,172 @@ for number in range(7, 14):
 SCRIPT += [(["no room to start it", "> "], None)]
 
 
+KEYS = {" ": "spc", "\r": "ret", "\x03": "ctrl-c", "\x1d": "ctrl-bracket_right",
+        "\x08": "backspace", "-": "minus", "_": "shift-minus"}
+
+
+def key_of(character):
+    """The name the QEMU monitor gives the keys that type `character`."""
+    if character in KEYS:
+        return KEYS[character]
+    if character.isupper():
+        return "shift-" + character.lower()
+    return character
+
+
+class Monitor:
+    """QEMU's monitor on a socket: keys, and pictures of the screen."""
+
+    def __init__(self, path, process):
+        self.path = path
+        self.socket = socket.socket(socket.AF_UNIX)
+        for _ in range(200):
+            try:
+                self.socket.connect(path)
+                break
+            except OSError:
+                if process.poll() is not None:
+                    raise
+                time.sleep(0.05)
+        self.socket.settimeout(10)
+        self.answer()
+
+    def answer(self):
+        text = b""
+        while not text.endswith(b"(qemu) "):
+            got = self.socket.recv(4096)
+            if not got:
+                break
+            text += got
+
+    def command(self, line):
+        self.socket.sendall(line.encode() + b"\n")
+        self.answer()
+
+    def type(self, text):
+        for character in text:
+            self.key(key_of(character))
+
+    def key(self, name):
+        self.command(f"sendkey {name} 10")
+        # Released before the next goes down, and no more than the keyboard's
+        # small buffer waiting on a slow machine.
+        time.sleep(0.04)
+
+    def screen(self):
+        """The console's lines and the kernel's, as text."""
+        dump = self.path + ".ppm"
+        self.command(f"screendump {dump}")
+        with open(dump, "rb") as f:
+            picture = f.read()
+        os.remove(dump)
+        return read_screen(picture)
+
+
+def load_font():
+    """The kernel's glyphs, as cells of 6 by 9 dots, to their characters."""
+    with open(os.path.join(ROOT, "font", "src", "lib.rs")) as f:
+        table = f.read().split("pub const FONT", 1)[1].split("\n];", 1)[0]
+    glyphs = {}
+    for number, row in enumerate(re.findall(r"\[(0x.*?)\], //", table)):
+        columns = [int(c, 16) for c in row.split(",")]
+        cell = tuple(sum(1 << x for x, bits in enumerate(columns) if y < 8 and bits >> y & 1)
+                     for y in range(9))
+        glyphs.setdefault(cell, chr(32 + number))
+    return glyphs
+
+
+def read_screen(picture):
+    """(console, kernel strip) of a PPM picture (docs/terminal.md): the text of
+    each, read with the font. A cell with the cursor on it is inverted."""
+    header = re.match(rb"P6\s+(\d+)\s+(\d+)\s+255\s", picture)
+    width, height = int(header.group(1)), int(header.group(2))
+    pixels = picture[header.end():]
+    glyphs = load_font()
+    scale = min(max(width // 640, 2), 4)
+    cell_width, cell_height = 6 * scale, 9 * scale
+    strip = 4 + 5 * cell_height
+
+    def line(top):
+        text = ""
+        for column in range(width // cell_width):
+            cell = []
+            for y in range(9):
+                at = ((top + y * scale + scale // 2) * width + column * cell_width + scale // 2) * 3
+                cell.append(sum(1 << x for x in range(6) if pixels[at + x * scale * 3] > 127))
+            inverted = tuple(dots ^ 0x3f for dots in cell)
+            text += glyphs.get(tuple(cell)) or glyphs.get(inverted) or "?"
+        return text.rstrip()
+
+    console = [line(row * cell_height) for row in range((height - strip) // cell_height)]
+    kernel = [line(height - strip + 4 + row * cell_height) for row in range(5)]
+    return "\n".join(console).rstrip(), "\n".join(kernel).rstrip()
+
+
+# Typed at a PC with no serial port, each with what the screen then shows.
+SCREEN_SCRIPT = [
+    (None, ["nacre shell; type help\n>"]),
+    ("help\r", ["stats       counters"]),
+    # Backspace, on the screen too.
+    ("lisx\x08t\r", ["> list\nprograms:"]),
+    ("run demo\r", ["started 1\ndemo: type a line:"]),
+    ("Hello There\r", ["demo: you typed: Hello There"]),
+    ("run demo\r", ["started 2\ndemo: type a line:"]),
+    (["caps_lock"], []),
+    ("ab-1", []),
+    (["caps_lock"], []),
+    ("c\r", ["demo: you typed: AB-1c"]),
+    ("run hog\r", ["hog: I will not let go"]),
+    ("\x03", ["^C"]),
+    ("\x1d", ["console taken back: 3 is still running"]),
+    ("end 3\r", ["ended 3"]),
+    # Enough to scroll, several times over.
+    ("help\r", []),
+    ("help\r", []),
+    ("help\r", []),
+    ("help\r", []),
+    ("help\r", []),
+    ("run demo\r", ["demo: type a line:"]),
+    ("scrolled\r", ["demo: you typed: scrolled\n"]),
+]
+
+
+def screen_script(monitor, process, log, timeout):
+    """Carries out SCREEN_SCRIPT and writes the screens to the log; returns the
+    problem, or None."""
+    start = time.monotonic()
+    for typed, expected in SCREEN_SCRIPT:
+        if isinstance(typed, str):
+            monitor.type(typed)
+        for name in typed if isinstance(typed, list) else []:
+            monitor.key(name)
+        while True:
+            console, kernel = monitor.screen()
+            with open(log, "a") as f:
+                f.write(f"--- after {typed!r}\n{console}\n--- kernel\n{kernel}\n")
+            if all(want in console + "\n" for want in expected):
+                break
+            if process.poll() is not None or time.monotonic() - start > timeout:
+                return f"no '{expected}' on the screen after {typed!r}"
+            time.sleep(0.2)
+        if typed is None and "console: no serial port" not in kernel:
+            return "the console did not say there is no serial port"
+    # The kernel's lines stay in its strip, and the console's above it. The
+    # shell's prompt follows the program's end by a moment.
+    for _ in range(50):
+        console, kernel = monitor.screen()
+        if "[kernel] demo exited" in kernel and console.endswith("\n>"):
+            break
+        time.sleep(0.2)
+    else:
+        return "no prompt below the text, or the kernel's strip lacks the last program ending"
+    if "nacre shell" in console:
+        return "the screen did not scroll"
+    if "[kernel]" in console:
+        return "the kernel wrote on the console's part of the screen"
+    return None
+
+
 def find(text, want, start=0):
     """Where `want` ends in `text` from `start`, or -1.
 
@@ -267,8 +438,9 @@ def find(text, want, start=0):
     return -1
 
 
-def type_script(process, log, timeout):
-    """Carries out SCRIPT; returns the problem, or None."""
+def type_script(process, log, timeout, type_text=None):
+    """Carries out SCRIPT, typing with `type_text` or at the serial port;
+    returns the problem, or None."""
     start = time.monotonic()
     seen = 0
     for expected, typed in SCRIPT:
@@ -285,7 +457,9 @@ def type_script(process, log, timeout):
                 if process.poll() is not None or time.monotonic() - start > timeout:
                     return f"no '{want}' after typing"
                 time.sleep(0.05)
-        if typed is not None:
+        if typed is not None and type_text:
+            type_text(typed)
+        elif typed is not None:
             process.stdin.write(typed.encode())
             process.stdin.flush()
     return None
@@ -304,6 +478,32 @@ def check_shell(text, problem):
         if find(text, line) < 0:
             problems.append(f"missing '{line}'")
     return problems
+
+
+def keyboard_machine(machine, name, serial, note):
+    """A PC with the shell, driven through its monitor. With `serial`, typed at
+    through the PS/2 keyboard and read from the serial port."""
+    command = [a for a in machine["command"] if a != "-nographic"]
+    command += ["-display", "none", "-serial", "stdio" if serial else "none"]
+    return dict(machine, name=name, command=command, shell=True, note=note,
+                monitor=True, serial=serial)
+
+
+def keyboard_machines(shells):
+    """From the shell machines of the four-core q35 PC, debug and release."""
+    named = {m["name"]: m for m in shells}
+    debug, release = named["x86-usb-q35-4-shell"], named["x86-usb-q35-4-release-shell"]
+    # Typed at through the serial port, as the others are.
+    without = dict(debug, name="x86-usb-q35-4-noi8042-shell", note="no keyboard controller",
+                   command=["q35,i8042=off" if a == "q35" else a for a in debug["command"]])
+    return [
+        keyboard_machine(debug, "x86-usb-q35-4-keyboard-shell", True, "types on the PS/2 keyboard"),
+        keyboard_machine(debug, "x86-usb-q35-4-screen-shell", False,
+                         "no serial port: keyboard and screen"),
+        keyboard_machine(release, "x86-usb-q35-4-screen-release-shell", False,
+                         "no serial port, release kernel"),
+        without,
+    ]
 
 
 # `could not start` is the kernel's (for the root task) or root's (for a program).
@@ -440,11 +640,28 @@ def run(machine, attempt, timeout):
     start = time.monotonic()
     shell = machine.get("shell", False)
     problem = None
-    with open(log, "wb") as out:
-        stdin = subprocess.PIPE if shell else subprocess.DEVNULL
-        process = subprocess.Popen(machine["command"], stdin=stdin, stdout=out,
+    driven = machine.get("monitor", False)
+    with open(log, "wb") as out, tempfile.TemporaryDirectory() as sockets:
+        stdin = subprocess.PIPE if shell and not driven else subprocess.DEVNULL
+        command = machine["command"]
+        if driven:
+            path = os.path.join(sockets, "monitor")
+            command = command + ["-monitor", f"unix:{path},server=on,wait=off"]
+        process = subprocess.Popen(command, stdin=stdin, stdout=out,
                                    stderr=subprocess.STDOUT)
-        if shell:
+        if driven:
+            try:
+                monitor = Monitor(path, process)
+                if machine["serial"]:
+                    problem = type_script(process, log, timeout, monitor.type)
+                    console, _ = monitor.screen()
+                    if not problem and not console.endswith("no room to start it\n>"):
+                        problem = "the screen does not end as the serial port does"
+                else:
+                    problem = screen_script(monitor, process, log, timeout)
+            except OSError as error:
+                problem = f"the monitor failed: {error}"
+        elif shell:
             problem = type_script(process, log, timeout)
         while not shell and time.monotonic() - start < timeout:
             time.sleep(0.25)
@@ -458,7 +675,11 @@ def run(machine, attempt, timeout):
     seconds = time.monotonic() - start
     with open(log, "rb") as f:
         text = f.read().decode("utf-8", "replace").replace("\r", "").replace("\0", "")
-    if shell:
+    if driven and not machine["serial"]:
+        problems = [problem] if problem else []
+        if PANIC.search(text):
+            problems.append(f"saw '{PANIC.search(text).group(0)}'")
+    elif shell:
         problems = check_shell(text, problem)
     else:
         problems = check(text, machine["cores"], "qemu-system-aarch64" in machine["command"])
@@ -484,7 +705,8 @@ def main():
         make_stick(in_shell_target(kernel), shell_file(stick))
     make_arm_files()
     everything = machines()
-    everything += [shell_machine(m) for m in everything if m["supported"]]
+    shells = [shell_machine(m) for m in everything if m["supported"]]
+    everything += shells + keyboard_machines(shells)
     chosen = [m for m in everything if not args.only or args.only in m["name"]]
     work = [(m, a if args.repeat > 1 else 0) for m in chosen for a in range(1, args.repeat + 1)]
     with concurrent.futures.ThreadPoolExecutor(args.jobs) as pool:

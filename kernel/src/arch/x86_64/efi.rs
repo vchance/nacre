@@ -158,7 +158,7 @@ static STACK: RawCell<Stack> = RawCell::new(Stack {
     guard: [0; 4096],
     memory: [0; STACK_SIZE],
 });
-static MEMORY_MAP: RawCell<[u64; 4096]> = RawCell::new([0; 4096]);
+static MEMORY_MAP: RawCell<[u64; 8192]> = RawCell::new([0; 8192]);
 /// Bytes used in `MEMORY_MAP`, and bytes per entry.
 static MAP_SIZE: AtomicUsize = AtomicUsize::new(0);
 static ENTRY_SIZE: AtomicUsize = AtomicUsize::new(0);
@@ -263,7 +263,7 @@ unsafe fn find_screen(services: *mut BootServices) {
 unsafe fn exit_boot_services(image: *mut c_void, services: *mut BootServices) {
     // The map can change between reading it and exiting, so try more than once.
     for _ in 0..4 {
-        let mut size = size_of::<[u64; 4096]>();
+        let mut size = size_of::<[u64; 8192]>();
         let (mut key, mut entry_size, mut version) = (0, 0, 0);
         // SAFETY: the buffer is ours, `size` bytes long, and only one core runs.
         unsafe {
