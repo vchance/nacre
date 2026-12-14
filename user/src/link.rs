@@ -92,3 +92,15 @@ pub mod echo {
     /// What the second word of a request is xored with in the answer.
     pub const MAGIC: u64 = 0x5555_aaaa_5555_aaaa;
 }
+
+/// What `root` and `lodger` share.
+pub mod lodger {
+    /// The slots of the lodger's table: the endpoint it is lent, and the one
+    /// it keeps.
+    pub const LOAN: u64 = 0;
+    pub const REPORT: u64 = 1;
+    /// A call through the lent endpoint, answered with the same label.
+    pub const HELLO: u32 = 1;
+    /// Through the kept one: the lent one is gone.
+    pub const TAKEN: u32 = 2;
+}

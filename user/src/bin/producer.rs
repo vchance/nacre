@@ -10,7 +10,7 @@ use user::link::{BUFFER, BUFFERS, COMPLETE, Doorbell, OP_END, OP_MESSAGE, SUBMIT
 use user::rights::{READ, SIGNAL, WAIT, WRITE};
 use user::{Line, Message, NEVER, RING, derive, link, map, println, revoke};
 
-// Capability slots the kernel fills in; they must match `kmain.rs`.
+// Capability slots the root task fills in; they must match `root.rs`.
 const CHANNEL: u64 = 0;
 const MEMORY: u64 = 1;
 const READY: u64 = 2;

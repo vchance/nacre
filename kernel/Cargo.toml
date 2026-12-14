@@ -22,4 +22,5 @@ test = false
 bench = false
 
 [dependencies]
+abi = { path = "../abi" }
 nacre-core = { path = "../core" }

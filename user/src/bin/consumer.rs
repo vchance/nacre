@@ -7,7 +7,7 @@ use ring::{Descriptor, Server};
 use user::link::{self, Doorbell, MESSAGE, OP_END, OP_MESSAGE};
 use user::{BUDGET, NEVER, RING, create_reply, map, println, receive, signal};
 
-// The one capability slot the kernel fills in; it must match `kmain.rs`.
+// The one capability slot the root task fills in; it must match `root.rs`.
 const CHANNEL: u64 = 0;
 
 user::program!(main);

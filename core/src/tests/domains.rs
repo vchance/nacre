@@ -703,3 +703,24 @@ fn domains_are_a_feature_of_the_abi() {
         [24, 25, 26, 27, 28]
     );
 }
+
+#[test]
+fn a_domain_takes_the_name_it_is_given_if_it_is_plain() {
+    let long = abi::pack_name("a_name-of-16byte");
+    for (words, expected) in [
+        (abi::pack_name("lodger"), "lodger"),
+        (long, "a_name-of-16byte"),
+        // Nothing, a space, bytes past the end, and words that are no text.
+        ([0, 0], "child"),
+        (abi::pack_name("echo exited"), "child"),
+        (abi::pack_name("a\0b"), "child"),
+        ([u64::MAX, 7], "child"),
+    ] {
+        let mut t = parent();
+        let p = t.p;
+        let child = t.rig.ok(p, call::DOMAIN_CREATE, [B, words[0], words[1], 0])[1];
+        t.rig.ok(p, call::DOMAIN_END, [child, 0, 0, 0]);
+        let line = format!("{expected} ended by another");
+        assert!(t.rig.world.log().iter().any(|l| *l == line), "{words:x?}");
+    }
+}

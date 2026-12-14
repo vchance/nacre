@@ -12,6 +12,7 @@ pub mod frames;
 pub mod ipc;
 pub mod metrics;
 pub mod mm;
+pub mod name;
 pub mod object;
 pub mod queue;
 pub mod scheduler;

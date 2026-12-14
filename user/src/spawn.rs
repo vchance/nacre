@@ -1,0 +1,167 @@
+//! Starting a program in a new domain (docs/domains.md section 4): the `loader`
+//! crate parses the image and says what to do, and `Spawner` does it with
+//! system calls.
+
+use loader::{
+    Access, Builder, ElfError, Limits, Plan, PlanError, SpawnError, SpawnRequest, Spawned, Stack,
+    execute, parse,
+};
+
+pub use loader::{Give, Stage};
+
+use crate::{
+    Error, allocate_from, delete, derive, domain_create, domain_end, domain_give, map, map_into,
+    rights, thread_create_in, thread_start_at,
+};
+
+/// Where a memory object is mapped while the parent fills it, and no longer:
+/// room for one of 512 pages. Above the heap. Two threads of a program must not
+/// spawn at once: the second would find the address taken.
+const WINDOW: usize = 0x4000_7000_0000;
+
+/// The pages of a child's first stack, as the kernel gives the root task.
+const STACK_PAGES: u64 = 4;
+
+#[cfg(target_arch = "aarch64")]
+const MACHINE: u16 = loader::machine::AARCH64;
+#[cfg(target_arch = "x86_64")]
+const MACHINE: u16 = loader::machine::X86_64;
+
+/// Why a program could not be started. The child, if one was made, has been
+/// ended and everything allocated for it released.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Failure {
+    Image(ElfError),
+    Plan(PlanError),
+    /// A system call failed, at this stage.
+    Call(SpawnError<Error>),
+}
+
+/// A program to start.
+#[derive(Clone, Copy, Debug)]
+pub struct Program<'a> {
+    /// The domain's name in the kernel's log.
+    pub name: &'a str,
+    /// Its ELF image.
+    pub image: &'a [u8],
+    /// What it gets in its first argument register.
+    pub argument: u64,
+    /// What goes in its table. Its budget, if it is to have one, is one of
+    /// these, at `abi::BUDGET_SLOT`.
+    pub capabilities: &'a [Give],
+}
+
+/// Starts `program`, paid for by the budget in `budget`: the domain, its
+/// memory, its stack and its thread. Returns the slots of the capabilities to
+/// the domain and the thread, which the caller may delete: the program runs on.
+pub fn spawn(program: &Program<'_>, budget: u64) -> Result<Spawned<u64, u64>, Failure> {
+    let image = parse(program.image, MACHINE, &Limits::NACRE).map_err(Failure::Image)?;
+    let stack = Stack::at_default(&Limits::NACRE, STACK_PAGES);
+    let plan = Plan::new(&image, stack, &Limits::NACRE).map_err(Failure::Plan)?;
+    let request = SpawnRequest {
+        budget,
+        capabilities: program.capabilities,
+        argument: program.argument,
+    };
+    let mut spawner = Spawner {
+        name: program.name,
+    };
+    execute(&mut spawner, &plan, &request).map_err(Failure::Call)
+}
+
+/// `loader::Builder` with the system calls. Capabilities are named by slot.
+struct Spawner<'a> {
+    name: &'a str,
+}
+
+impl Builder for Spawner<'_> {
+    type Error = Error;
+    type Memory = u64;
+    type Child = u64;
+    type Thread = u64;
+
+    fn domain_create(&mut self, budget: u64) -> Result<u64, Error> {
+        domain_create(budget, self.name)
+    }
+
+    fn allocate(&mut self, budget: u64, pages: u64) -> Result<u64, Error> {
+        allocate_from(budget, pages as usize)
+    }
+
+    fn copy(&mut self, memory: u64, offset: u64, bytes: &[u8]) -> Result<(), Error> {
+        // Mapped through a capability of its own, which is then deleted: that
+        // removes the mapping, and there is no other way to.
+        let through = derive(memory, rights::READ | rights::WRITE, 0)?;
+        let mapped = map(through, WINDOW);
+        if mapped.is_ok() {
+            // SAFETY: the object was just mapped writable at `WINDOW`, where
+            // nothing else of this program's is, and the plan keeps `offset`
+            // and `bytes` inside it; `bytes` is memory of ours mapped
+            // elsewhere. The child does not run yet, so nothing else touches
+            // the object.
+            unsafe {
+                core::ptr::copy_nonoverlapping(
+                    bytes.as_ptr(),
+                    (WINDOW + offset as usize) as *mut u8,
+                    bytes.len(),
+                );
+            }
+        }
+        let removed = delete(through);
+        mapped.and(removed)
+    }
+
+    fn map_into(
+        &mut self,
+        child: u64,
+        memory: u64,
+        address: u64,
+        access: Access,
+    ) -> Result<(), Error> {
+        let access = match access {
+            Access::ReadOnly => abi::access::READ_ONLY,
+            Access::ReadWrite => abi::access::READ_WRITE,
+            Access::ReadExecute => abi::access::READ_EXECUTE,
+        };
+        map_into(child, memory, address, access)
+    }
+
+    fn release(&mut self, memory: u64) -> Result<(), Error> {
+        // The child's mapping is derived from this capability and holds the
+        // memory, so it stays.
+        delete(memory)
+    }
+
+    fn give(
+        &mut self,
+        child: u64,
+        slot_here: u64,
+        slot_there: u64,
+        rights: u64,
+        badge: u64,
+    ) -> Result<(), Error> {
+        domain_give(child, slot_here, slot_there, rights, badge)
+    }
+
+    fn thread_create(&mut self, budget: u64, child: u64) -> Result<u64, Error> {
+        thread_create_in(budget, child)
+    }
+
+    fn thread_start(
+        &mut self,
+        thread: u64,
+        entry: u64,
+        stack: u64,
+        argument: u64,
+    ) -> Result<(), Error> {
+        thread_start_at(thread, entry, stack, argument)
+    }
+
+    fn abandon(&mut self, child: u64, thread: Option<u64>) {
+        let _ = domain_end(child);
+        if let Some(thread) = thread {
+            let _ = delete(thread);
+        }
+        let _ = delete(child);
+    }
+}

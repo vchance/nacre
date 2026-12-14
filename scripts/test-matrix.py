@@ -175,6 +175,7 @@ def machines():
     ]
 
 
+# `could not start` is the kernel's (for the root task) or root's (for a program).
 PANIC = re.compile(r"kernel panic|unrecoverable fault|could not start|stopped: waiting")
 
 
@@ -209,6 +210,13 @@ def check(text, cores, arm=False):
         "threads: stopped a spinning thread; it stayed stopped, and its capability is gone",
         "threads: exiting with a thread still running",
         "[kernel] threads exited",
+        # A program spawned by another: lent an endpoint, which is taken back
+        # with REVOKE, then ended with DOMAIN_END.
+        "lodger: the endpoint was taken back",
+        "[kernel] lodger ended by another",
+        "root: lodger was lent an endpoint, had it revoked and was ended",
+        "root: started 13 of 13 programs",
+        "[kernel] root exited",
         "all programs done, kernel still running",
     ]
     if "(x86_64)" in text:
@@ -244,6 +252,8 @@ def check(text, cores, arm=False):
         problems.append(f"{answered} of 3 clients had all 1000 calls answered")
     if "client: WRONG" in text or "echo: WRONG" in text:
         problems.append("the echo server or a client saw a wrong answer")
+    if "root: WRONG" in text or "lodger: WRONG" in text:
+        problems.append("root's check of a child it spawned saw something wrong")
     if "threads: WRONG" in text:
         problems.append("the threads program saw something wrong")
     # With one core every client and the server share it, so a call finds the
