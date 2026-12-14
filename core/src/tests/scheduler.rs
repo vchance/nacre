@@ -914,11 +914,11 @@ fn version_tells_the_abi_version_and_features() {
     );
     assert_eq!(
         rig.answer(p),
-        [status::OK, 1, 5, abi::feature::ALL, 0, 0, 0, 0]
+        [status::OK, 1, 6, abi::feature::ALL, 0, 0, 0, 0]
     );
     // The next number after it does not exist.
     assert_eq!(
-        rig.call(p, call::DESTROY + 1, [0; 4]),
+        rig.call(p, call::DOMAIN_CEILING + 1, [0; 4]),
         Outcome::Reply([status::INVALID, 0, 0])
     );
 }
@@ -1438,7 +1438,7 @@ fn create_makes_endpoints_and_notifications_at_the_price_of_a_chunk() {
     assert_eq!(rig.rights_in(p, r[1]), Some(0));
     assert_eq!(start - rig.left(budget), 1);
     assert_eq!(
-        rig.call(p, call::CREATE, args(slot, 3)),
+        rig.call(p, call::CREATE, args(slot, 4)),
         failed(status::INVALID)
     );
     assert_eq!(

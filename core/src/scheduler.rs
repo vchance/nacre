@@ -50,6 +50,9 @@ use teardown::Work;
 mod revoke;
 use revoke::Revocation;
 
+mod priority;
+pub use priority::Placement;
+
 use crate::arch::Arch;
 use crate::cap::{self, Capability, Kind, ObjectId, Rights, rights};
 use crate::elf;
@@ -62,7 +65,7 @@ use crate::mm::{Kind as Access, PAGE};
 use crate::name::Name;
 use crate::object::{ChargeError, Object, Objects, Slot};
 use crate::space::{AddressSpace, MapError, USER_BASE, USER_END};
-use crate::sync::atomic::Ordering::{Acquire, Relaxed, Release};
+use crate::sync::atomic::Ordering::{AcqRel, Acquire, Relaxed, Release};
 use crate::sync::atomic::{AtomicBool, AtomicU32, AtomicU64};
 use crate::sync::{Guard, SpinLock, array_of, rank};
 use crate::timer::NEVER;
@@ -108,8 +111,14 @@ pub trait Host: Arch {
     /// Sets the eight values the program's system call returns, the status
     /// first.
     fn set_result(context: &mut Self::Context, values: [u64; WORDS]);
-    /// Puts a runnable thread on `core`'s queue.
-    fn enqueue(core: usize, run: Run<&Self::Context>);
+    /// Puts a runnable thread on `core`'s queue, at `priority` (0 is
+    /// best-effort). One with a priority is only that core's to run, and
+    /// preempts what is lower there.
+    fn enqueue(core: usize, priority: u16, run: Run<&Self::Context>);
+    /// Interrupts `core`, the caller's own included, to look again at what it
+    /// runs: the priority or core of that thread changed. It may be called
+    /// with locks held.
+    fn reschedule(core: usize);
     /// Prints what a program asked to have written.
     fn output(text: &[u8]);
     /// Logs a line about the kernel's doing.
@@ -143,11 +152,11 @@ pub trait Host: Arch {
     /// way a thread running on another core is made to end (see
     /// `Scheduler::interrupted`). It may be called with locks held.
     fn kick(core: usize);
-    /// Takes thread `thread`'s entry out of the run queues, if it is in one,
-    /// and gives it back. It need not find it: a core that took the entry out
+    /// Takes thread `thread`'s entry out of the run queues, if it is in one;
+    /// true if it did. It need not find it: a core that took the entry out
     /// a moment before has it in hand, and `Scheduler::admit` tells that core
     /// the thread is gone. It may be called with locks held.
-    fn dequeue(thread: ThreadId);
+    fn dequeue(thread: ThreadId) -> bool;
 
     // What devices need of the machine (`docs/devices.md`). All may be called
     // with locks held.
@@ -377,6 +386,8 @@ pub struct DomainState<H: Host> {
     /// table, which holds a reference to the endpoint. Derived from the one
     /// given to `FAULT_HANDLER`, so revoking that removes it.
     pub handler: Option<Capability>,
+    /// The highest priority its threads may have (`DOMAIN_CEILING`).
+    pub ceiling: u16,
 }
 
 /// The reply object a thread waits to receive with.
@@ -466,6 +477,8 @@ struct Thread<C> {
     budget: Option<ObjectId>,
     /// The `DESTROY` or `REVOKE` it is in the middle of.
     work: Option<Work>,
+    /// The scheduling context bound to it (`Object::Context`); no reference.
+    sched: Option<ObjectId>,
 }
 
 const _: () = assert!(MAX_THREADS <= 64, "`awaited_by` has a bit per thread");
@@ -497,6 +510,7 @@ impl<C> Thread<C> {
             fault: None,
             budget: None,
             work: None,
+            sched: None,
         }
     }
 
@@ -656,6 +670,9 @@ pub struct Scheduler<H: Host> {
     line_numbers: [AtomicU32; DEVICE_SLOTS],
     /// Who waits where, each thread's link under a lock of its own; see `ipc`.
     threads: Threads<MAX_THREADS>,
+    /// Per thread: its priority and core, packed (`Placement`), for a core to
+    /// read without a lock. Written under the global lock.
+    placements: [AtomicU32; MAX_THREADS],
     /// Set while every domain is being ended: no thread is queued again, since
     /// its address space is about to be freed.
     ending_all: AtomicBool,
@@ -711,6 +728,7 @@ macro_rules! scheduler_body {
             lines: array_of!(DEVICE_SLOTS, SpinLock::new(Line::new())),
             line_numbers: array_of!(DEVICE_SLOTS, AtomicU32::new(NO_LINE)),
             threads: Threads::new(),
+            placements: array_of!(MAX_THREADS, AtomicU32::new(0)),
             ending_all: AtomicBool::new(false),
             working: AtomicU64::new(0),
             metrics: Metrics::new(),
@@ -1283,16 +1301,7 @@ impl<H: Host> Scheduler<H> {
         }
         if thread.parked {
             thread.parked = false;
-            H::enqueue(
-                thread.last_core,
-                Run {
-                    thread: i,
-                    generation: thread.generation,
-                    domain: thread.domain,
-                    root: thread.root,
-                    context: thread.context.as_ref().expect("its context is here"),
-                },
-            );
+            self.enqueue(i, thread);
         } else {
             thread.woken = true;
         }
@@ -1755,6 +1764,7 @@ impl<H: Host> Scheduler<H> {
             && thread.parked
             && thread.last_core == core
             && thread.context.is_some()
+            && self.placement(t).core.is_none_or(|home| home == core)
     }
 
     /// `CALL` and `SEND`: `args` are the endpoint (low 16 bits; a call also
@@ -2622,6 +2632,8 @@ impl<H: Host> Locked<'_, '_, H> {
         let root = space.root();
         let core = domain % self.g.cores;
         self.install_domain(domain, Name::new(name), budget, space, charged, None);
+        // A program the kernel starts may be given any priority.
+        self.domain(domain).ceiling = abi::sched::LEVELS as u16;
         self.note_ports(domain, Kind::Ports);
         // A new use of the slot: stale references to its last thread (a
         // `park` or a deadline that was still on its way) stop matching.
@@ -2629,19 +2641,8 @@ impl<H: Host> Locked<'_, '_, H> {
         self.g.objects.acquire(budget);
         self.s.metrics.thread_started(thread, generation);
         let mut record = self.s.thread(thread);
-        let context = record
-            .context
-            .insert(H::new_context(entry, STACK_TOP, argument));
-        H::enqueue(
-            core,
-            Run {
-                thread,
-                generation,
-                domain,
-                root,
-                context,
-            },
-        );
+        record.context = Some(H::new_context(entry, STACK_TOP, argument));
+        self.s.enqueue(thread, &record);
         Ok(thread)
     }
 
@@ -2691,6 +2692,7 @@ impl<H: Host> Locked<'_, '_, H> {
             ending: false,
             object,
             handler: None,
+            ceiling: 0,
         });
         self.s.metrics.domain_started(d);
         // Cores may still cache translations of the last domain with its tag.
@@ -2855,6 +2857,7 @@ impl<H: Host> Locked<'_, '_, H> {
         s.cancel(t, None, Filter::Any, &How::Quiet);
         let id = s.id(t);
         H::dequeue(id);
+        self.forget_context(t);
         let (waiters, handler, paid, work) = {
             let mut thread = s.thread(t);
             let waiters = thread.awaited_by;
@@ -2949,6 +2952,9 @@ impl<H: Host> Locked<'_, '_, H> {
             call::ALLOCATE => self.allocate(d, a, b),
             call::SPLIT => self.split(d, a, b),
             call::CREATE => self.create_object(d, a, b),
+            call::CONTEXT_SET => self.context_set(t, d, a, b, c),
+            call::CONTEXT_BIND => self.context_bind(d, a, b),
+            call::DOMAIN_CEILING => self.domain_ceiling(d, a, b),
             call::DELETE => self.delete(d, a),
             call::DERIVE => self.derive_capability(d, a, b, c),
             // A call that does not exist, or no longer does, is an error the
@@ -3203,21 +3209,8 @@ impl<H: Host> Locked<'_, '_, H> {
         }
         thread.state = State::Ready;
         thread.last_core = core;
-        let (domain, root) = (thread.domain, thread.root);
-        let context =
-            thread
-                .context
-                .insert(H::new_context(entry as usize, stack as usize, argument as usize));
-        H::enqueue(
-            core,
-            Run {
-                thread: id.slot,
-                generation: id.generation,
-                domain,
-                root,
-                context,
-            },
-        );
+        thread.context = Some(H::new_context(entry as usize, stack as usize, argument as usize));
+        s.enqueue(id.slot, &thread);
         DONE
     }
 
@@ -3522,6 +3515,7 @@ impl<H: Host> Locked<'_, '_, H> {
             ),
             kind::NOTIFICATION => (Object::notification(), rights::SIGNAL | rights::WAIT),
             kind::REPLY => (Object::reply(), 0),
+            kind::CONTEXT => (Object::context(), rights::CONTROL),
             _ => return Err(status::INVALID),
         };
         if self.tables[d].is_full() {
@@ -3846,7 +3840,15 @@ impl<H: Host> Locked<'_, '_, H> {
     /// after the waiter has left. Its slot, if it has one, is free again.
     fn release(&mut self, object: ObjectId) {
         let ipc = self.g.objects.get(object).map(Object::ipc);
+        let bound = match self.g.objects.get(object) {
+            Some(&Object::Context { thread, .. }) => thread,
+            _ => None,
+        };
         if self.g.objects.release(object) {
+            // Its last capability is gone: its thread is best-effort again.
+            if let Some(thread) = bound {
+                self.unbind(thread, object);
+            }
             if let Some(ipc) = ipc {
                 self.free_slot(ipc);
             }

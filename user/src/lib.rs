@@ -11,6 +11,7 @@ use core::fmt;
 pub mod boot;
 pub mod heap;
 pub mod link;
+pub mod priority;
 pub mod spawn;
 pub mod sync;
 pub mod terminal;
@@ -581,6 +582,28 @@ pub fn delete(slot: u64) -> Result<(), Error> {
 /// bits in the notification. Revoking the source revokes the new one.
 pub fn derive(slot: u64, keep: u64, badge: u64) -> Result<u64, Error> {
     syscall(call::DERIVE, [slot, keep, badge, 0]).map(|[slot, _]| slot)
+}
+
+/// A new scheduling context (`docs/realtime.md`), not set and not bound,
+/// paid for by the budget in `budget`: returns its slot.
+pub fn create_context(budget: u64) -> Result<u64, Error> {
+    syscall(call::CREATE, [budget, kind::CONTEXT, 0, 0]).map(|[slot, _]| slot)
+}
+
+/// Sets the context's priority (higher runs first, 1 to `abi::sched::LEVELS`)
+/// and core (`abi::NONE`: this one). `Invalid` for a core there is not.
+pub fn context_set(context: u64, priority: u64, core: u64) -> Result<(), Error> {
+    syscall(call::CONTEXT_SET, [context, priority, core, 0]).map(drop)
+}
+
+/// Binds the context to the thread (`abi::NONE`: unbinds it).
+pub fn context_bind(context: u64, thread: u64) -> Result<(), Error> {
+    syscall(call::CONTEXT_BIND, [context, thread, 0, 0]).map(drop)
+}
+
+/// The highest priority the threads of the domain `domain` names may have.
+pub fn domain_ceiling(domain: u64, priority: u64) -> Result<(), Error> {
+    syscall(call::DOMAIN_CEILING, [domain, priority, 0, 0]).map(drop)
 }
 
 /// A new endpoint, which the program can send and receive on, paid for by the

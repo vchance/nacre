@@ -535,7 +535,7 @@ def check(text, cores, arm=False):
         "fuzzer: survived",
         "allocating after: answered",
         "fuzzer: a call that does not exist is invalid",
-        "version: 1.5 features 0x1f",
+        "version: 1.6 features 0x3f",
         # A fault handler maps the missing page and resumes, then ends it.
         "root: lazy: mapped the page it wrote to and resumed it",
         "lazy: the page is here, and holds 42",
@@ -564,6 +564,9 @@ def check(text, cores, arm=False):
         # REVOKE of more copies than one hold of the lock deletes, preempted.
         "root: revoked 20 copies of a capability",
         "root: started 13 of 13 programs",
+        # Fixed priorities (docs/realtime.md): a higher thread runs the moment
+        # it is woken, ahead of a lower one and of busy best-effort ones.
+        "priority: the higher thread ran at every one of 50 signals, before the lower one went on",
         "[kernel] root exited",
         "all programs done, kernel still running",
     ]
@@ -606,6 +609,13 @@ def check(text, cores, arm=False):
         problems.append("the echo server or a client saw a wrong answer")
     if "root: WRONG" in text or "lodger: WRONG" in text:
         problems.append("root's check of a child it spawned saw something wrong")
+    if "priority: WRONG" in text:
+        problems.append("the priority program saw something wrong")
+    # Across cores it is the interrupt that makes it prompt: without it most
+    # wake-ups would wait out the lower thread's 10 ms slice.
+    prompt = re.search(r"priority: (\d+) of 20 wake-ups ran within 2 ms", text)
+    if not prompt or int(prompt.group(1)) < 8:
+        problems.append("a higher thread woken from another core was slow to run")
     if "threads: WRONG" in text:
         problems.append("the threads program saw something wrong")
     if "serial: WRONG" in text:

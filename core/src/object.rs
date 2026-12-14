@@ -17,6 +17,7 @@ use crate::arch::Arch;
 use crate::cap::{Kind, ObjectId};
 use crate::frames::{Blank, FrameBox, PageList};
 use crate::mm::PAGE;
+use crate::scheduler::ThreadId;
 
 /// Objects in one chunk.
 pub const PER_CHUNK: usize = 48;
@@ -56,6 +57,15 @@ pub enum Object<A: Arch> {
         slot: usize,
         generation: u64,
         how: u64,
+    },
+    /// A scheduling context (`docs/realtime.md`): the priority (0 until set)
+    /// and core a thread bound to it runs with, and that thread. The thread
+    /// holds no reference: the context goes with its last capability, and the
+    /// scheduler unbinds it then.
+    Context {
+        priority: u16,
+        core: u8,
+        thread: Option<ThreadId>,
     },
     /// The authority to ask for devices: one, made at boot.
     DeviceControl,
@@ -111,6 +121,15 @@ impl<A: Arch> Object<A> {
     /// The thread in record `slot`, which is the `generation`-th to use it.
     pub fn thread(slot: usize, generation: u64) -> Self {
         Object::Thread { slot, generation }
+    }
+
+    /// A scheduling context, not set and not bound.
+    pub fn context() -> Self {
+        Object::Context {
+            priority: 0,
+            core: 0,
+            thread: None,
+        }
     }
 
     /// The domain in slot `slot`, which is the `generation`-th to use it.

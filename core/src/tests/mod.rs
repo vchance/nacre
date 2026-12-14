@@ -15,6 +15,7 @@ mod locks;
 mod metrics;
 mod mm;
 mod object;
+mod priority;
 mod queue;
 mod reply;
 mod revoke;

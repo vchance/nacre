@@ -264,6 +264,29 @@ impl Driver {
                 args[3] = access[(seed >> 16) as usize % access.len()];
             }
             call::DOMAIN_END | call::DOMAIN_INFO => args[0] = child.unwrap_or(args[0]),
+            // A context it made, if it did, and sensible values.
+            call::CREATE if seed & 1 == 0 => {
+                args[0] = BUDGET_SLOT;
+                args[1] = abi::kind::CONTEXT;
+            }
+            call::CONTEXT_SET => {
+                args[0] = self.held(p, Kind::Other, seed >> 8).unwrap_or(args[0]);
+                args[1] %= abi::sched::LEVELS + 2;
+                args[2] = [0, abi::NONE, args[2]][seed as usize % 3];
+            }
+            call::CONTEXT_BIND => {
+                args[0] = self.held(p, Kind::Other, seed >> 8).unwrap_or(args[0]);
+                let thread = self.held(p, Kind::Thread, seed >> 16);
+                args[1] = if seed & 3 == 0 {
+                    abi::NONE
+                } else {
+                    thread.unwrap_or(args[1])
+                };
+            }
+            call::DOMAIN_CEILING => {
+                args[0] = child.unwrap_or(args[0]);
+                args[1] %= abi::sched::LEVELS + 2;
+            }
             call::THREAD_CREATE => {
                 args[0] = BUDGET_SLOT;
                 args[1] = match child {
@@ -435,7 +458,7 @@ fuzz_target!(|data: &[u8]| {
         }
         // Mostly the real numbers (and a few past the end).
         let number = match number {
-            0..=200 => number as u64 % 36,
+            0..=200 => number as u64 % 39,
             201..=249 => 1000 + number as u64,
             _ => u64::MAX,
         };

@@ -7,6 +7,8 @@
 //! exits with it still running: the program, and with it that thread, must be
 //! ended, and its memory freed only once the thread has stopped.
 //!
+//! In between it runs the test of priorities (`user::priority`).
+//!
 //! It does not use the heap, whose lock a thread preempted inside would keep
 //! the others waiting for.
 #![no_std]
@@ -159,6 +161,8 @@ fn main(_: usize) {
     if finished.map(|m| m.label) != Ok(DONE_REPLY) {
         println!("threads: WRONG, the server did not answer the end");
     }
+
+    user::priority::run();
 
     let Ok(never) = create_notification(BUDGET) else {
         println!("threads: WRONG, could not make a notification");
