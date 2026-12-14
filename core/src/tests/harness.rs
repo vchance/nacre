@@ -202,7 +202,7 @@ impl Rig {
         );
         let outcome = match self
             .scheduler
-            .finish(p, FakeContext::default(), event, self.core)
+            .finish(self.scheduler.id(p), FakeContext::default(), event, self.core)
         {
             After::Continue(context) => {
                 let result = context.result.expect("answered");
@@ -213,14 +213,14 @@ impl Rig {
                 // The caller waits, and its core runs the partner at once:
                 // after its tables are left, which activating the partner's
                 // does, the caller is parked, and was not woken meanwhile.
-                assert!(self.scheduler.park(p).is_none());
+                assert!(self.scheduler.park(self.scheduler.id(p)).is_none());
                 self.switched(run);
                 Outcome::Blocked
             }
             After::Stop if self.scheduler.alive(p) => {
                 // Its core has switched away from its tables. Nothing else
                 // runs meanwhile in a test, so nobody woke it before.
-                assert!(self.scheduler.park(p).is_none());
+                assert!(self.scheduler.park(self.scheduler.id(p)).is_none());
                 Outcome::Blocked
             }
             After::Stop => Outcome::Ended,

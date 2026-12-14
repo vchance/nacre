@@ -288,6 +288,7 @@ fn loom_a_signal_racing_a_deadline_wakes_once() {
             Entry {
                 deadline: 100,
                 thread: 0,
+                generation: 0,
                 epoch,
             },
         );
@@ -336,6 +337,7 @@ fn loom_a_late_deadline_does_not_wake_the_next_wait() {
             Entry {
                 deadline: 100,
                 thread: 0,
+                generation: 0,
                 epoch: first,
             },
         );
@@ -442,6 +444,7 @@ fn loom_a_reply_racing_a_deadline_wakes_once() {
             Entry {
                 deadline: 100,
                 thread: 0,
+                generation: 0,
                 epoch,
             },
         );
@@ -480,6 +483,7 @@ fn loom_a_late_deadline_does_not_time_out_the_next_call() {
             Entry {
                 deadline: 100,
                 thread: 0,
+                generation: 0,
                 epoch: first,
             },
         );
@@ -534,7 +538,7 @@ mod machine {
     use crate::fake::{Fake, FakeContext};
     use crate::frames::FrameAllocator;
     use crate::mm::{Kind, PAGE};
-    use crate::scheduler::{Host, Run, WORDS};
+    use crate::scheduler::{Host, Run, ThreadId, WORDS};
     use crate::sync::atomic::AtomicU64;
 
     pub static SERIAL: Mutex<()> = Mutex::new(());
@@ -641,8 +645,8 @@ mod machine {
         fn now() -> u64 {
             now()
         }
-        fn deadline(core: usize, thread: usize, epoch: u64, deadline: u64) {
-            DEADLINES.lock().unwrap().push((core, thread, epoch, deadline));
+        fn deadline(core: usize, thread: ThreadId, epoch: u64, deadline: u64) {
+            DEADLINES.lock().unwrap().push((core, thread.slot, epoch, deadline));
         }
     }
 }
@@ -674,10 +678,10 @@ enum Done {
 /// kernel's run loop does if it blocked.
 fn syscall(s: &Sched, p: usize, core: usize, number: u64, args: [u64; WORDS]) -> Done {
     let event = Event::Syscall { number, args };
-    match s.finish(p, FakeContext::default(), event, core) {
+    match s.finish(s.id(p), FakeContext::default(), event, core) {
         After::Continue(context) => Done::Ran(context.result.expect("answered")),
         After::Stop if !s.alive(p) => Done::Ended,
-        After::Stop => match s.park(p) {
+        After::Stop => match s.park(s.id(p)) {
             Some(run) => Done::WokenFirst(run.context.result.expect("woken with a result")),
             None => Done::Blocked,
         },
@@ -688,7 +692,7 @@ fn syscall(s: &Sched, p: usize, core: usize, number: u64, args: [u64; WORDS]) ->
         After::Switch(run) => {
             let result = run.context.result.expect("handed over with a result");
             RUNS.lock().unwrap().push((core, run.thread, result));
-            match s.park(p) {
+            match s.park(s.id(p)) {
                 Some(run) => Done::WokenFirst(run.context.result.expect("woken with a result")),
                 None => Done::Blocked,
             }
@@ -893,7 +897,7 @@ fn loom_a_deadline_racing_the_close_of_the_endpoint() {
         machine::advance(1_000);
         let timer = {
             let s = s.clone();
-            spawn_big(move || s.timeout(c, epoch))
+            spawn_big(move || s.timeout(s.id(c), epoch))
         };
         s.end(srv, format_args!("killed"));
         timer.join().unwrap();
@@ -939,7 +943,7 @@ fn loom_a_reply_racing_the_callers_deadline_on_another_core() {
             })
         };
         // Core 0's timer interrupt.
-        s.timeout(c, epoch);
+        s.timeout(s.id(c), epoch);
         let answered = server.join().unwrap();
 
         s.check_waits();
@@ -1091,7 +1095,7 @@ fn loom_a_deadline_racing_the_receive_that_takes_the_call() {
 
         let timer = {
             let s = s.clone();
-            spawn_big(move || s.timeout(c, epoch))
+            spawn_big(move || s.timeout(s.id(c), epoch))
         };
         let received = syscall(&s, srv, 1, call::RECEIVE, receive(0, 1, NEVER));
         timer.join().unwrap();
@@ -1258,7 +1262,7 @@ fn loom_a_same_core_call_racing_the_receivers_deadline() {
 
         let timer = {
             let s = s.clone();
-            spawn_big(move || s.timeout(srv, epoch))
+            spawn_big(move || s.timeout(s.id(srv), epoch))
         };
         let called = syscall(&s, c, 1, call::CALL, message(1, NEVER));
         timer.join().unwrap();
@@ -1310,7 +1314,7 @@ fn loom_a_same_core_reply_receive_racing_the_callers_deadline() {
 
         let timer = {
             let s = s.clone();
-            spawn_big(move || s.timeout(c, epoch))
+            spawn_big(move || s.timeout(s.id(c), epoch))
         };
         let answered = syscall(&s, srv, 1, call::REPLY_RECEIVE, args([1 << 16, 9, NONE, NEVER]));
         timer.join().unwrap();

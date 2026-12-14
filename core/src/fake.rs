@@ -14,7 +14,7 @@ use std::vec::Vec;
 use crate::arch::Arch;
 use crate::frames::FrameAllocator;
 use crate::mm::{Kind, PAGE};
-use crate::scheduler::{Host, Run, WORDS};
+use crate::scheduler::{Host, Run, ThreadId, WORDS};
 use crate::sync::atomic::AtomicU64;
 
 const VALID: u64 = 1;
@@ -49,7 +49,7 @@ struct HostLog {
     started: Vec<usize>,
     deactivations: usize,
     /// What the scheduler asked to be woken for: (core, thread, epoch, time).
-    deadlines: Vec<(usize, usize, u64, u64)>,
+    deadlines: Vec<(usize, ThreadId, u64, u64)>,
 }
 
 impl HostLog {
@@ -179,12 +179,12 @@ impl World {
 
     /// The deadlines the scheduler asked to be woken at and nobody has taken
     /// yet, as (core, thread, epoch, time), in the order asked.
-    pub fn deadlines(&self) -> Vec<(usize, usize, u64, u64)> {
+    pub fn deadlines(&self) -> Vec<(usize, ThreadId, u64, u64)> {
         HOST.with(|host| host.borrow().deadlines.clone())
     }
 
     /// Takes the deadlines that have come, earliest first, as (thread, epoch).
-    pub fn take_due(&self) -> Vec<(usize, u64)> {
+    pub fn take_due(&self) -> Vec<(ThreadId, u64)> {
         let now = CLOCK.get();
         HOST.with(|host| {
             let mut host = host.borrow_mut();
@@ -328,7 +328,7 @@ impl Host for Fake {
         CLOCK.get()
     }
 
-    fn deadline(core: usize, thread: usize, epoch: u64, deadline: u64) {
+    fn deadline(core: usize, thread: ThreadId, epoch: u64, deadline: u64) {
         HOST.with(|host| {
             host.borrow_mut()
                 .deadlines

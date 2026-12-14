@@ -32,7 +32,7 @@ use core::sync::atomic::AtomicU64;
 use core::sync::atomic::Ordering::Relaxed;
 
 use nacre_core::queue::RunQueues;
-use nacre_core::scheduler::{After, Event, Host, MAX_DOMAINS, MAX_THREADS, Run, WORDS};
+use nacre_core::scheduler::{After, Event, Host, MAX_DOMAINS, MAX_THREADS, Run, ThreadId, WORDS};
 use nacre_core::shootdown::Shootdown;
 use nacre_core::timer::{Entry, Timers};
 
@@ -96,7 +96,7 @@ pub fn run_core(scheduler: &Scheduler, core: usize) {
     let mut armed: Option<u64> = None;
     // A thread that blocked and handed the CPU straight to its partner, and
     // is not parked yet: that waits until the partner's tables are active.
-    let mut switched_from: Option<usize> = None;
+    let mut switched_from: Option<ThreadId> = None;
     loop {
         // After a direct switch nothing else is looked at: the next thread
         // is the partner, the queues are as they were, and no timer changed.
@@ -137,6 +137,7 @@ pub fn run_core(scheduler: &Scheduler, core: usize) {
         };
         let Run {
             thread,
+            generation,
             domain,
             root,
             mut context,
@@ -185,6 +186,7 @@ pub fn run_core(scheduler: &Scheduler, core: usize) {
             }
             let run = Run {
                 thread,
+                generation,
                 domain,
                 root,
                 context,
@@ -210,10 +212,15 @@ pub fn run_core(scheduler: &Scheduler, core: usize) {
             Trap::Fault(fault) => Event::Fault(fault),
             Trap::Syscall { number, args } => Event::Syscall { number, args },
         };
-        match scheduler.finish(thread, context, event, core) {
+        let id = ThreadId {
+            slot: thread,
+            generation,
+        };
+        match scheduler.finish(id, context, event, core) {
             After::Continue(context) => {
                 current = Some(Run {
                     thread,
+                    generation,
                     domain,
                     root,
                     context,
@@ -225,7 +232,7 @@ pub fn run_core(scheduler: &Scheduler, core: usize) {
                 // tables have replaced its own; `loaded` forces that.
                 SHOOTDOWN.stopped(domain);
                 loaded = None;
-                switched_from = Some(thread);
+                switched_from = Some(id);
                 current = Some(next);
             }
             After::Stop => {
@@ -234,7 +241,7 @@ pub fn run_core(scheduler: &Scheduler, core: usize) {
                 SHOOTDOWN.stopped(domain);
                 arch::paging::deactivate();
                 loaded = None;
-                match scheduler.park(thread) {
+                match scheduler.park(id) {
                     // Woken meanwhile: this core still holds it.
                     Some(run) => current = Some(run),
                     None => QUEUES.done(),
@@ -260,8 +267,8 @@ fn expire(scheduler: &Scheduler, core: usize) -> bool {
     if count == 0 {
         return false;
     }
-    for Entry { thread, epoch, .. } in due.into_iter().flatten() {
-        scheduler.timeout(thread, epoch);
+    for entry in due.into_iter().flatten() {
+        scheduler.timeout(entry.id(), entry.epoch);
     }
     true
 }
@@ -346,12 +353,13 @@ impl Host for Hw {
         arch::now_ns()
     }
 
-    fn deadline(core: usize, thread: usize, epoch: u64, deadline: u64) {
+    fn deadline(core: usize, thread: ThreadId, epoch: u64, deadline: u64) {
         TIMERS.insert(
             core,
             Entry {
                 deadline,
-                thread,
+                thread: thread.slot,
+                generation: thread.generation,
                 epoch,
             },
         );

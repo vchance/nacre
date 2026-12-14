@@ -8,6 +8,7 @@ fn entry(deadline: u64, thread: usize, epoch: u64) -> Entry {
     Entry {
         deadline,
         thread,
+        generation: 0,
         epoch,
     }
 }

@@ -9,12 +9,21 @@
 //! coordination beyond the scheduler's own, and costs at worst a timer
 //! interrupt that finds nothing to do.
 //!
+//! An entry names its thread by slot, epoch and generation. The epoch is what
+//! decides: epochs are never reset when a slot is reused, so an entry of an
+//! earlier thread never matches a wait of a later one. The generation is
+//! carried as well so that the entry stands on its own, and `timeout` need
+//! not rely on that. An entry of a thread that has ended may sit in a queue
+//! until it comes due; a new thread in its slot replaces it, being one entry
+//! per slot.
+//!
 //! Nothing here allocates. A queue holds at most one entry per thread: a thread
 //! that blocks again on a core which still holds an entry of its earlier wait
 //! replaces it, since that wait is over. So a queue of `N` entries suffices
 //! for `N` threads.
 #![forbid(unsafe_code)]
 
+use crate::scheduler::ThreadId;
 use crate::sync::{SpinLock, rank};
 use crate::sync::atomic::AtomicU64;
 use crate::sync::atomic::Ordering::{Acquire, Release};
@@ -38,8 +47,20 @@ pub struct Entry {
     /// When, in nanoseconds on the monotonic clock.
     pub deadline: u64,
     pub thread: usize,
+    /// Which use of the thread's slot it is (see `ThreadId`).
+    pub generation: u64,
     /// The epoch of the wait, which says which one this is.
     pub epoch: u64,
+}
+
+impl Entry {
+    /// The thread the entry is for, as `Scheduler::timeout` takes it.
+    pub fn id(&self) -> ThreadId {
+        ThreadId {
+            slot: self.thread,
+            generation: self.generation,
+        }
+    }
 }
 
 /// One core's entries, earliest first; entries with equal deadlines in the

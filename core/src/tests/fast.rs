@@ -62,7 +62,7 @@ fn answered(label: u64, reply_lost: bool) -> [u64; 8] {
 /// A call that is only made, not stopped or parked by its core.
 fn call_only(rig: &mut Rig, p: usize, number: u64, args: [u64; 8]) -> After<FakeContext> {
     rig.scheduler
-        .finish(p, FakeContext::default(), Event::Syscall { number, args }, rig.core)
+        .finish(rig.scheduler.id(p), FakeContext::default(), Event::Syscall { number, args }, rig.core)
 }
 
 #[test]
@@ -209,7 +209,7 @@ fn a_server_its_core_has_not_parked_yet_is_woken_the_usual_way() {
     assert_eq!(rig.scheduler.fast_calls(), 0);
     assert!(rig.switches.is_empty());
     // Its core hands it the process, with the message, when it has parked it.
-    let run = rig.scheduler.park(s).expect("woken before it was parked");
+    let run = rig.scheduler.park(rig.scheduler.id(s)).expect("woken before it was parked");
     assert_eq!(run.context.result, Some(called(7)));
     rig.check();
 }
