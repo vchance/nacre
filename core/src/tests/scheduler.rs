@@ -957,7 +957,7 @@ fn a_wait_ends_at_its_deadline_and_leaves_the_bits_alone() {
     // Asked of the host once, with the epoch of the wait, for the core it ran on.
     let asked = rig.world.deadlines();
     assert_eq!(asked.len(), 1);
-    assert_eq!((asked[0].0, asked[0].1, asked[0].3), (0, p, deadline));
+    assert_eq!((asked[0].0, asked[0].1.slot, asked[0].3), (0, p, deadline));
     rig.advance(9_999);
     assert!(!rig.is_woken(p));
     assert_eq!(rig.state(p), State::Waiting(rig.object_in(p, 0).unwrap()));

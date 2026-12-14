@@ -145,15 +145,15 @@ impl Driver {
         let mut answer = None;
         match self
             .scheduler
-            .finish(p, FakeContext::default(), event, 0)
+            .finish(self.scheduler.id(p), FakeContext::default(), event, 0)
         {
             After::Continue(context) => answer = Some(context.result.expect("answered")),
             After::Switch(run) => {
-                assert!(self.scheduler.park(p).is_none());
+                assert!(self.scheduler.park(self.scheduler.id(p)).is_none());
                 self.woken(run);
             }
             After::Stop if self.scheduler.alive(p) => {
-                assert!(self.scheduler.park(p).is_none());
+                assert!(self.scheduler.park(self.scheduler.id(p)).is_none());
             }
             After::Stop => {}
         }

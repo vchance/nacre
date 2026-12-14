@@ -111,7 +111,14 @@ pub trait Host: Arch {
     /// is to be woken at `deadline` if nothing has by then: the host calls
     /// `Scheduler::timeout` with the same `thread` and `epoch` once the time
     /// has come, on any core, and need not take the entry back.
-    fn deadline(core: usize, thread: usize, epoch: u64, deadline: u64);
+    ///
+    /// The entry carries the thread's generation as well as its epoch. The
+    /// epoch alone already makes a stale entry harmless, since epochs are never
+    /// reset when a slot is reused: no wait of a later thread in the slot has
+    /// the number of an earlier one. The generation says the same thing a
+    /// second way, so that the entry names the thread it was made for and
+    /// `timeout` does not rely on that property of epochs.
+    fn deadline(core: usize, thread: ThreadId, epoch: u64, deadline: u64);
 }
 
 /// What brought a thread back to the kernel, apart from the timer, which is
@@ -121,14 +128,36 @@ pub enum Event<F> {
     Syscall { number: u64, args: [u64; WORDS] },
 }
 
-/// A runnable thread: `thread` is what the scheduler knows it by, and `domain`
-/// is what the core needs to run it (its TLB tag and shootdown record) and
-/// `root` its address space's page-table root.
+/// A thread, named across time: its slot, and which use of that slot it is.
+/// A slot is reused after its thread ends, and each reuse counts up the
+/// generation, so a `ThreadId` kept past the end of its thread no longer
+/// matches the slot's occupant: what is done with it does nothing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct ThreadId {
+    pub slot: usize,
+    pub generation: u64,
+}
+
+/// A runnable thread: `thread` and `generation` are what the scheduler knows
+/// it by (see `ThreadId`), and `domain` is what the core needs to run it (its
+/// TLB tag and shootdown record) and `root` its address space's page-table
+/// root.
 pub struct Run<C> {
     pub thread: usize,
+    pub generation: u64,
     pub domain: usize,
     pub root: usize,
     pub context: C,
+}
+
+impl<C> Run<C> {
+    /// The thread this runs, to hand back to `Scheduler::finish` and `park`.
+    pub fn id(&self) -> ThreadId {
+        ThreadId {
+            slot: self.thread,
+            generation: self.generation,
+        }
+    }
 }
 
 /// What a core does after handling a thread's system call or fault.
@@ -276,6 +305,10 @@ struct Thread<C> {
     root: usize,
     /// There is a thread.
     alive: bool,
+    /// How many threads have taken this slot, counting the current one. It
+    /// survives the thread's end (see `reset`) and is counted up when a new
+    /// thread takes the slot, so a `ThreadId` of an earlier one never matches.
+    generation: u64,
     /// Its core has finished stopping it (see `Scheduler::park`): the waker
     /// that finds it set puts it on a queue.
     parked: bool,
@@ -297,10 +330,25 @@ impl<C> Thread<C> {
             domain: 0,
             root: 0,
             alive: false,
+            generation: 0,
             parked: false,
             woken: false,
             direct: 0,
         }
+    }
+
+    /// Whether this is the thread `id` names: there is one, and it is the
+    /// same use of the slot.
+    fn is(&self, id: ThreadId) -> bool {
+        self.alive && self.generation == id.generation
+    }
+
+    /// Empties the slot, for its thread has ended. The generation stays.
+    fn reset(&mut self) {
+        *self = Thread {
+            generation: self.generation,
+            ..Thread::new()
+        };
     }
 }
 
@@ -624,7 +672,7 @@ impl<H: Host> Scheduler<H> {
             *locked.tables[d] = cap::Table::new();
         }
         for t in 0..MAX_THREADS {
-            *self.thread(t) = Thread::new();
+            self.thread(t).reset();
         }
         for slot in &self.endpoints {
             *slot.lock() = Endpoint::new();
@@ -712,20 +760,39 @@ impl<H: Host> Scheduler<H> {
         locked.tables[to].insert(capability).expect("room") as u64
     }
 
-    /// Handles what brought thread `i` back to the kernel on `core`.
+    /// The current `ThreadId` of the thread in slot `t`. For the test rigs,
+    /// which know a thread by its slot; a core names the thread it runs by the
+    /// id in its `Run`, which is what keeps it exact.
+    pub fn id(&self, t: usize) -> ThreadId {
+        ThreadId {
+            slot: t,
+            generation: self.thread(t).generation,
+        }
+    }
+
+    /// Handles what brought thread `id` back to the kernel on `core`.
     ///
     /// After `After::Stop` the core must switch away from the thread's page
     /// tables and then call `park`; until it has, a waker only notes that the
     /// thread was woken.
+    ///
+    /// If `id` is not the thread in its slot any more (it ended, and the slot
+    /// may have been reused), nothing is done, the context is dropped, and the
+    /// answer is `After::Stop`: the core then calls `park`, which does nothing
+    /// either.
     pub fn finish(
         &self,
-        i: usize,
+        id: ThreadId,
         context: H::Context,
         event: Event<H::Fault>,
         core: usize,
     ) -> After<H::Context> {
+        let i = id.slot;
         {
             let mut thread = self.thread(i);
+            if !thread.is(id) {
+                return After::Stop;
+            }
             thread.context = Some(context);
             thread.last_core = core;
         }
@@ -750,6 +817,7 @@ impl<H: Host> Scheduler<H> {
                 let mut thread = self.thread(next);
                 After::Switch(Run {
                     thread: next,
+                    generation: thread.generation,
                     domain: thread.domain,
                     root: thread.root,
                     context: thread.context.take().expect("its context is here"),
@@ -758,13 +826,20 @@ impl<H: Host> Scheduler<H> {
         }
     }
 
-    /// The core that handled a call that blocked thread `i` has stopped
+    /// The core that handled a call that blocked thread `id` has stopped
     /// using its page tables, and the thread may now be run elsewhere. If it
     /// was woken meanwhile it is returned, for this core to run; otherwise
     /// whoever wakes it queues it.
-    pub fn park(&self, i: usize) -> Option<Run<H::Context>> {
+    ///
+    /// If `id` is not the thread in its slot any more, nothing is done and
+    /// the answer is `None`. This is the case the generation is for: the
+    /// thread ended between the stop and this call, and its slot may now hold
+    /// a new thread, which this must not mark as parked, for the fast path
+    /// would then hand its core to a thread that is running elsewhere.
+    pub fn park(&self, id: ThreadId) -> Option<Run<H::Context>> {
+        let i = id.slot;
         let mut thread = self.thread(i);
-        if !thread.alive {
+        if !thread.is(id) {
             return None;
         }
         if thread.woken {
@@ -772,6 +847,7 @@ impl<H: Host> Scheduler<H> {
             let context = thread.context.take().expect("a woken thread has its context");
             return Some(Run {
                 thread: i,
+                generation: thread.generation,
                 domain: thread.domain,
                 root: thread.root,
                 context,
@@ -830,6 +906,7 @@ impl<H: Host> Scheduler<H> {
                 thread.last_core,
                 Run {
                     thread: i,
+                    generation: thread.generation,
                     domain: thread.domain,
                     root: thread.root,
                     context,
@@ -844,12 +921,20 @@ impl<H: Host> Scheduler<H> {
     /// the core that is handling the call, which is where the thread blocked.
     fn set_deadline(&self, i: usize, epoch: u64, deadline: u64) {
         if deadline != NEVER {
-            let core = {
+            let (core, generation) = {
                 let mut thread = self.thread(i);
                 thread.timed = true;
-                thread.last_core
+                (thread.last_core, thread.generation)
             };
-            H::deadline(core, i, epoch, deadline);
+            H::deadline(
+                core,
+                ThreadId {
+                    slot: i,
+                    generation,
+                },
+                epoch,
+                deadline,
+            );
         }
     }
 
@@ -943,11 +1028,15 @@ impl<H: Host> Scheduler<H> {
 
     /// The deadline of the wait numbered `epoch` of thread `t` has come:
     /// wakes it with `TIMED_OUT`, unless it has been woken since, or is
-    /// waiting again, or is another thread in the same slot, which the epoch
-    /// says.
-    pub fn timeout(&self, t: usize, epoch: u64) {
+    /// waiting again, which the epoch says, or is not the thread `t` names,
+    /// which the generation says (and, as epochs are never reset, the epoch
+    /// would too).
+    pub fn timeout(&self, t: ThreadId, epoch: u64) {
+        if !self.thread(t.slot).is(t) {
+            return;
+        }
         self.cancel(
-            t,
+            t.slot,
             Some(epoch),
             Filter::Any,
             &How::Wake(short([status::TIMED_OUT, 0, 0, 0])),
@@ -1213,6 +1302,14 @@ impl<H: Host> Scheduler<H> {
     /// Whether thread `t` is alive, stopped by the core it last ran on and
     /// parked, and that core is `core`: it is then not running anywhere, has
     /// its context here, and is not about to be handed to another core.
+    ///
+    /// `t` comes from a link under the lock of the object the call is on (the
+    /// queue of receivers, or the reply object's caller), which `end` clears
+    /// under the same lock before it frees the slot, so it names the thread
+    /// that waited there and no generation is needed to find it. What the
+    /// generation does protect is `parked`: only a `park` carrying the
+    /// slot's current generation sets it, so a late `park` of an earlier
+    /// thread cannot make a new, running one look stopped.
     fn stopped_on(&self, t: usize, core: usize) -> bool {
         let thread = self.thread(t);
         thread.alive && thread.parked && thread.last_core == core && thread.context.is_some()
@@ -1969,8 +2066,12 @@ impl<H: Host> Locked<'_, '_, H> {
             mappings: [None; MAX_MAPPINGS],
         });
         *self.tables[domain] = table;
+        // A new use of the slot: stale references to its last thread (a
+        // `park` or a deadline that was still on its way) stop matching.
+        let generation = self.s.thread(thread).generation + 1;
         *self.s.thread(thread) = Thread {
             alive: true,
+            generation,
             last_core: core,
             domain,
             root,
@@ -1983,6 +2084,7 @@ impl<H: Host> Locked<'_, '_, H> {
             core,
             Run {
                 thread,
+                generation,
                 domain,
                 root,
                 context,
@@ -2031,7 +2133,7 @@ impl<H: Host> Locked<'_, '_, H> {
         for t in 0..MAX_THREADS {
             let mut thread = self.s.thread(t);
             if thread.alive && thread.domain == d {
-                *thread = Thread::new();
+                thread.reset();
             }
         }
     }

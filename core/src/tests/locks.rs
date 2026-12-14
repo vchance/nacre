@@ -179,7 +179,7 @@ fn a_receive_with_a_queued_call_that_carries_nothing_stays_off_the_lock_even_aft
 /// process, which is the kernel's to do next.
 fn call_only(rig: &mut Rig, p: usize, number: u64, args: [u64; 8]) -> After<FakeContext> {
     rig.scheduler
-        .finish(p, FakeContext::default(), Event::Syscall { number, args }, 0)
+        .finish(rig.scheduler.id(p), FakeContext::default(), Event::Syscall { number, args }, 0)
 }
 
 #[test]
@@ -197,7 +197,7 @@ fn a_wake_up_before_the_core_has_parked_the_process_is_handed_back_to_it() {
     // Nothing was queued: the process's own core is still on its way out.
     assert!(rig.world.take_runs().is_empty());
     // When it has, it is handed the process, with its results, to run on.
-    let run = rig.scheduler.park(s).expect("woken before it was parked");
+    let run = rig.scheduler.park(rig.scheduler.id(s)).expect("woken before it was parked");
     assert_eq!(run.thread, s);
     assert_eq!(run.domain, rig.domain(s));
     assert_eq!(run.context.result.unwrap()[..3], [status::OK, 7, NONE]);
@@ -214,7 +214,7 @@ fn a_process_parked_before_the_wake_up_is_queued_by_it() {
         call_only(&mut rig, s, call::RECEIVE, receive()),
         After::Stop
     ));
-    assert!(rig.scheduler.park(s).is_none());
+    assert!(rig.scheduler.park(rig.scheduler.id(s)).is_none());
     assert!(rig.world.take_runs().is_empty());
     assert_eq!(rig.call8(c, call::SEND, message(7)), Outcome::Reply(OK));
     assert_eq!(rig.woken(s), Some([status::OK, 7, NONE]));
@@ -235,7 +235,7 @@ fn a_deadline_that_comes_before_the_core_has_parked_the_process_is_handed_back_t
     for (thread, epoch) in rig.world.take_due() {
         rig.scheduler.timeout(thread, epoch);
     }
-    let run = rig.scheduler.park(s).expect("timed out before it was parked");
+    let run = rig.scheduler.park(rig.scheduler.id(s)).expect("timed out before it was parked");
     assert_eq!(run.context.result.unwrap()[0], status::TIMED_OUT);
     assert!(!rig.has_deadlines());
     rig.check();
@@ -259,3 +259,96 @@ fn an_object_slot_is_free_again_when_its_object_goes_and_is_found_clean() {
     rig.check();
 }
 
+
+/// The scene of the generation tests: thread `old` has been stopped by its
+/// core, which has yet to `park` it, waiting on a notification; its domain is
+/// ended, as if by another core; and a new domain's thread, `new`, takes the
+/// same slot. Returns the rig, the client `c`, the old thread's id, and the
+/// new thread's slot, which is the old one's.
+fn reused_slot() -> (Rig, usize, crate::scheduler::ThreadId, usize) {
+    let (mut rig, c, s, _) = service();
+    let notification = rig.object_in(s, 1).unwrap();
+    let old = rig.scheduler.id(s);
+    assert!(matches!(
+        call_only(&mut rig, s, call::WAIT, [1, 0, 0, NEVER, 0, 0, 0, 0]),
+        After::Stop
+    ));
+    rig.scheduler.end(s, format_args!("ended by the test"));
+    assert!(!rig.alive(s));
+    let budget = rig.budget(BUDGET);
+    let new = rig.spawn(&[(notification, rights::SIGNAL | rights::WAIT)], budget);
+    assert_eq!(new, s, "the new thread takes the slot the old one left");
+    assert_eq!(rig.scheduler.id(new).slot, old.slot);
+    assert_eq!(rig.scheduler.id(new).generation, old.generation + 1);
+    (rig, c, old, new)
+}
+
+#[test]
+fn a_late_park_of_an_ended_thread_does_not_mark_the_new_thread_in_its_slot_parked() {
+    let (mut rig, c, old, new) = reused_slot();
+    // The new thread blocks, and its own core has yet to park it.
+    assert!(matches!(
+        call_only(&mut rig, new, call::WAIT, [0, 0, 0, NEVER, 0, 0, 0, 0]),
+        After::Stop
+    ));
+    // The old thread's core parks it, late: nothing happens.
+    assert!(rig.scheduler.park(old).is_none());
+    // Had that marked the new thread parked, this wake-up would queue it
+    // while its core still holds it, and the fast path would hand off to it.
+    assert_eq!(rig.call(c, call::SIGNAL, [1, 0, 0, 0]), Outcome::Reply(OK));
+    assert!(rig.world.take_runs().is_empty(), "queued while its core held it");
+    let run = rig
+        .scheduler
+        .park(rig.scheduler.id(new))
+        .expect("woken before it was parked");
+    assert_eq!(run.id(), rig.scheduler.id(new));
+    assert_eq!(run.context.result.unwrap()[0], status::OK);
+    rig.check();
+}
+
+#[test]
+fn a_late_finish_of_an_ended_thread_does_nothing_to_the_new_thread_in_its_slot() {
+    let (mut rig, c, old, new) = reused_slot();
+    // The old thread's core hands back what brought it into the kernel: a
+    // call that would block the thread that now has the slot.
+    let event = Event::Syscall {
+        number: call::WAIT,
+        args: [1, 0, 0, NEVER, 0, 0, 0, 0],
+    };
+    assert!(matches!(
+        rig.scheduler.finish(old, FakeContext::default(), event, 0),
+        After::Stop
+    ));
+    assert_eq!(rig.state(new), State::Ready);
+    assert!(rig.world.take_runs().is_empty());
+    assert!(rig.scheduler.park(old).is_none());
+    // The new thread is as it was: it blocks and is woken as usual.
+    assert_eq!(rig.call(new, call::WAIT, [0, 0, 0, NEVER]), Outcome::Blocked);
+    assert_eq!(rig.call(c, call::SIGNAL, [1, 0, 0, 0]), Outcome::Reply(OK));
+    assert_eq!(rig.woken(new), Some([status::OK, 1, 0]));
+    rig.check();
+}
+
+#[test]
+fn a_late_deadline_of_an_ended_thread_does_not_wake_the_new_thread_in_its_slot() {
+    let (mut rig, _, old, new) = reused_slot();
+    // The new thread waits with a deadline. Its wait has an epoch of its own
+    // (epochs are never reset), but the stale entry is given that epoch too,
+    // so that only the generation can tell them apart.
+    let deadline = rig.world.now() + 100;
+    assert_eq!(
+        rig.call(new, call::WAIT, [0, 0, 0, deadline]),
+        Outcome::Blocked
+    );
+    let asked = rig.world.deadlines();
+    assert_eq!(asked.len(), 1);
+    let (_, id, epoch, _) = asked[0];
+    assert_eq!(id, rig.scheduler.id(new));
+    rig.scheduler.timeout(old, epoch);
+    assert_eq!(rig.state(new), State::Waiting(rig.object_in(new, 0).unwrap()));
+    assert!(rig.world.take_runs().is_empty());
+    // The real one still works, once the time has come.
+    rig.advance(1_000);
+    assert_eq!(rig.woken(new), Some([status::TIMED_OUT, 0, 0]));
+    rig.check();
+}

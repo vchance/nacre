@@ -46,14 +46,35 @@ All four are new call numbers (20 to 23); `VERSION` goes to 1.1, and a
 
 ### Generations
 
-A thread slot is reused after its thread ends. Every thread object records
-`(slot, generation)`; the slot's generation counts its uses. Every operation
-through a thread capability, and every wake-up, compares generations, so a
-capability or a stale wake-up for an old thread can never reach the new one
-in the same slot: it sees `GONE`. This replaces the "process index plus
-epoch" identity the review (C2) found unsafe once slots are reused at run
-time: `park`, `stopped` and the fast path's "stopped on this core" check
-compare the generation too.
+A thread slot is reused after its thread ends. Every thread record keeps the
+slot's generation, which counts its uses: a new thread taking the slot counts
+it up, and the end of a thread leaves it alone. A `ThreadId` is `(slot,
+generation)`. This replaces the "process index plus epoch" identity the
+review (C2) found unsafe once slots are reused at run time.
+
+What carries the full id, and compares it:
+
+- `Run` (`Run::id`), and so `Scheduler::finish` and `park`, which a core calls
+  after a stop for the exact thread that ran. A stale `finish` does nothing
+  and answers `Stop` (the core then parks, which does nothing either); a
+  stale `park` answers `None`. This is the C2 case: a late `park` must not
+  mark a new, running thread as parked.
+- `Host::deadline`, the timer entries and `Scheduler::timeout`. The epoch
+  already protects a wait, since epochs are never reset across reuse, so the
+  generation here is a second, independent check: the entry names the thread
+  it was made for and `timeout` does not rely on that property of epochs.
+- Thread capabilities (step 4) compare the generation of the object's record
+  with the slot's.
+
+What does not: wake-ups and the fast path's partner lookups (`wake`,
+`wake_directly`, `stopped_on`) name a thread through a link (a queue of
+waiters, a reply object's caller) read under the lock of the object the call
+is on, and `end` removes a thread from every such link under the same lock
+before it frees the slot, so a link never names a thread that has ended. They
+stamp the generation they find on the `Run` they make. The fast path is
+protected through `parked`, which only a `park` carrying the slot's current
+generation sets. (An earlier draft of this note had these compare the
+generation too; there is nothing to compare it with, as a link holds a slot.)
 
 ## 3. Domains
 
@@ -104,8 +125,8 @@ handle it.
 1. Split the index: `Thread` gains `domain`; tables, spaces and TLB tags are
    indexed by domain, waits, timers and queues by thread. One thread per
    domain, no behaviour change; every test and the matrix pass unchanged.
-2. Generations on thread slots, checked by `park`, wake-ups and the fast
-   path.
+2. Generations on thread slots, checked by `finish`, `park` and `timeout`
+   (done).
 3. `Shootdown` with a core mask per domain; loom models for two threads.
 4. Thread objects and the four calls; dying threads and cross-core stop;
    domain end when its last thread ends.
