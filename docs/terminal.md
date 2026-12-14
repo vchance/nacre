@@ -37,6 +37,13 @@ cannot keep a terminal. For this to hold:
 The same rule applies down a chain: a shell takes back what it lent, and
 whoever started the shell takes back the whole console from it.
 
+## The serial port (owner, 2026-12-14)
+
+The serial driver and the kernel share it. The driver owns input and the
+port's interrupts and writes output; the kernel keeps printing its own
+messages and programs' `WRITE` to the same port, so they can appear in the
+middle of a terminal line.
+
 ## 3. Protocol
 
 | Operation | Does |
