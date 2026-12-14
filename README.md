@@ -11,6 +11,19 @@ Quit QEMU with Ctrl-A then X.
 
     MACHINE=raspi4b cargo arm    # AArch64, QEMU's Raspberry Pi 4B
 
+## The shell
+
+To type at the running system, start a kernel built with the shell, which runs
+the console and the shell instead of the test programs (`docs/terminal.md`):
+
+    cargo arm-shell    # AArch64 (also MACHINE=raspi4b cargo arm-shell)
+    cargo x86-shell    # x86-64
+
+At the `> ` prompt: `help`, `list`, `run demo` (reads a line and echoes it),
+`run hog` (will not give the terminal back: press Ctrl-C), `end <n>`, `stats`.
+Ctrl-C takes the terminal back from whatever is running. Quit QEMU with Ctrl-A
+then X.
+
 To see the fault handler work, add `--features fault-test` to either command.
 `--features stack-test` overflows the stack into its guard page; every core's kernel and exception stacks have one, and `--features ap-stack-test` overflows core 1's.
 `--features memory-test` allocates all free memory; `--features pan-test` has the kernel read program memory directly, which must fault where the CPU has PAN (Arm) or SMAP (x86-64). `MEM=1G` changes the RAM; `CORES=1` changes the core count (default 4, at most 8).
@@ -95,6 +108,10 @@ numbers cores by affinity level 0), and it starts cores with PSCI through
                            the programs
     ring/                  the shared-memory ring protocol (descriptors, buffer
                            pools, doorbell suppression); builds on the host
+    console/               the console protocol, line discipline, UART drivers
+                           and the shell's core; builds on the host
+    fdt/                   the device tree parser the kernel and the root task
+                           share
     loader/                the user-space program loader (docs/domains.md):
                            parses an image, plans the child, performs the plan
     fuzz/                  cargo-fuzz targets (both ELF loaders, hostile ring
@@ -258,3 +275,7 @@ two sockets, the older `pc` chipset, `-cpu max`, 6 GiB RAM), and Arm `virt`
 Mac's own cores through Apple's hypervisor). `--repeat N` boots each N times.
 The Raspberry Pi 4B (QEMU `raspi4b`, from a device tree in `scripts/`) is run too. Logs go to `target/matrix/`. Needs macOS
 (`hdiutil` builds the stick image).
+
+Each machine is booted a second time with the kernel built with the shell, and
+typed at through its serial port: `help`, `run demo`, Ctrl-C against a program
+that keeps the console, `end`, `stats`, and running until there is no room.

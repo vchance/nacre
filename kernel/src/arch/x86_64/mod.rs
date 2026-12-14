@@ -146,6 +146,13 @@ pub fn protect_memory() -> &'static str {
     paging::summary()
 }
 
+/// There is none: x86-64 machines describe themselves with ACPI tables, which
+/// the root task is not given (docs/devices.md).
+#[cfg(feature = "shell")]
+pub fn device_tree() -> &'static [u8] {
+    &[]
+}
+
 pub fn halt() -> ! {
     loop {
         // SAFETY: stops the core with interrupts off.

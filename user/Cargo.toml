@@ -5,6 +5,8 @@ edition = "2024"
 
 [dependencies]
 abi = { path = "../abi" }
+console = { path = "../console" }
+fdt = { path = "../fdt" }
 loader = { path = "../loader" }
 ring = { path = "../ring" }
 
@@ -75,5 +77,25 @@ bench = false
 
 [[bin]]
 name = "threads"
+test = false
+bench = false
+
+[[bin]]
+name = "console"
+test = false
+bench = false
+
+[[bin]]
+name = "shell"
+test = false
+bench = false
+
+[[bin]]
+name = "demo"
+test = false
+bench = false
+
+[[bin]]
+name = "hog"
 test = false
 bench = false

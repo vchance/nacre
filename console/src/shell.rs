@@ -121,6 +121,17 @@ pub trait System: Write {
     fn running(&mut self, each: &mut dyn FnMut(u32, &str));
     /// Starts a program and returns its number.
     fn run(&mut self, name: &str) -> Result<u32, RunError>;
+    /// Reports the start of program `number`, after `run`. A system whose
+    /// programs may write as soon as they run reports it itself, before they
+    /// do, and does nothing here.
+    fn announce(&mut self, number: u32) -> core::fmt::Result {
+        writeln!(self, "started {number}")
+    }
+    /// Called once the start of program `number` has been reported: a system
+    /// that lends it the terminal waits here until it has it back.
+    fn foreground(&mut self, _number: u32) -> core::fmt::Result {
+        Ok(())
+    }
     fn end(&mut self, number: u32) -> Result<(), EndError>;
     /// Prints the counters.
     fn stats(&mut self) -> core::fmt::Result;
@@ -140,7 +151,10 @@ pub fn execute(
         Ok(Command::Help) => system.write_str(HELP),
         Ok(Command::List) => list(system),
         Ok(Command::Run(name)) => match system.run(name) {
-            Ok(number) => writeln!(system, "started {number}"),
+            Ok(number) => {
+                system.announce(number)?;
+                system.foreground(number)
+            }
             Err(RunError::NoSuchProgram) => writeln!(system, "no such program"),
             Err(RunError::NoRoom) => writeln!(system, "no room to start it"),
             Err(RunError::Failed) => writeln!(system, "could not start it"),

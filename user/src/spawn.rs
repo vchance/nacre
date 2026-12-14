@@ -55,6 +55,16 @@ pub struct Program<'a> {
 /// memory, its stack and its thread. Returns the slots of the capabilities to
 /// the domain and the thread, which the caller may delete: the program runs on.
 pub fn spawn(program: &Program<'_>, budget: u64) -> Result<Spawned<u64, u64>, Failure> {
+    spawn_then(program, budget, &mut || {})
+}
+
+/// `spawn`, calling `ready` when all is made and the program is about to
+/// start: what the parent writes there comes before anything the child does.
+pub fn spawn_then(
+    program: &Program<'_>,
+    budget: u64,
+    ready: &mut dyn FnMut(),
+) -> Result<Spawned<u64, u64>, Failure> {
     let image = parse(program.image, MACHINE, &Limits::NACRE).map_err(Failure::Image)?;
     let stack = Stack::at_default(&Limits::NACRE, STACK_PAGES);
     let plan = Plan::new(&image, stack, &Limits::NACRE).map_err(Failure::Plan)?;
@@ -65,6 +75,7 @@ pub fn spawn(program: &Program<'_>, budget: u64) -> Result<Spawned<u64, u64>, Fa
     };
     let mut spawner = Spawner {
         name: program.name,
+        ready,
     };
     execute(&mut spawner, &plan, &request).map_err(Failure::Call)
 }
@@ -72,6 +83,7 @@ pub fn spawn(program: &Program<'_>, budget: u64) -> Result<Spawned<u64, u64>, Fa
 /// `loader::Builder` with the system calls. Capabilities are named by slot.
 struct Spawner<'a> {
     name: &'a str,
+    ready: &'a mut dyn FnMut(),
 }
 
 impl Builder for Spawner<'_> {
@@ -154,6 +166,7 @@ impl Builder for Spawner<'_> {
         stack: u64,
         argument: u64,
     ) -> Result<(), Error> {
+        (self.ready)();
         thread_start_at(thread, entry, stack, argument)
     }
 

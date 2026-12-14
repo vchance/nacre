@@ -247,7 +247,9 @@ function, for the intruder test; the number of images; then for each, its name
 512 pages (2 MiB). Root has no console capability: `WRITE` needs none.
 Endpoints, notifications, reply objects and memory it makes from its budget.
 
-Root maps the information and the images, then:
+In a kernel built with the shell (`docs/terminal.md`) the images are others,
+with the device tree among them on AArch64, and root only starts the console
+and the shell. Otherwise root maps the information and the images, then:
 
 1. spawns `lodger`, lends it an endpoint (`DOMAIN_GIVE` of a derived
    capability), answers one call through it, takes it back with `REVOKE`, hears

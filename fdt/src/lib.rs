@@ -1,9 +1,11 @@
 //! Just enough of the flattened device tree format to find what the kernel
-//! needs: RAM, what to keep out of it, the console, the interrupt controller
+//! and the root task need: RAM, what to keep out of it, the console, the interrupt controller
 //! and how to start the other cores. It follows `#address-cells`,
 //! `#size-cells` and `ranges`, so a device's address is the CPU's view of it
 //! whether the tree is QEMU's or a Raspberry Pi's, whose devices sit behind a
 //! bus that moves them.
+#![no_std]
+#![forbid(unsafe_code)]
 
 const MAGIC: u32 = 0xd00d_feed;
 const BEGIN_NODE: u32 = 1;
@@ -161,7 +163,7 @@ fn find<'a, T>(
                 let length = word(data, offset) as usize;
                 let name = string(data, strings + word(data, offset + 4) as usize);
                 offset += 8;
-                let value = data.get(offset..offset + length)?;
+                let value = data.get(offset..offset.checked_add(length)?)?;
                 if pending {
                     let node = &mut path[depth - 1];
                     match name {
@@ -201,14 +203,36 @@ fn is_at(nodes: &[Node], path: &[u8]) -> bool {
     wanted.next().is_none()
 }
 
-/// The size of the device tree at `address`, if there is one.
-///
-/// # Safety
-/// `address` must be mapped for the length of whatever tree is there.
-pub unsafe fn size(address: *const u8) -> Option<usize> {
-    // SAFETY: the caller maps at least the header.
-    let header = unsafe { core::slice::from_raw_parts(address, 8) };
-    (word(header, 0) == MAGIC).then(|| word(header, 4) as usize)
+/// How much of a tree `size` needs to see.
+pub const HEADER: usize = 8;
+
+/// The size of the device tree that starts with `header`, if it is one.
+pub fn size(header: &[u8]) -> Option<usize> {
+    (header.len() >= HEADER && word(header, 0) == MAGIC).then(|| word(header, 4) as usize)
+}
+
+/// The console's PL011 as `uart` finds it, and its interrupt: the GIC number
+/// of the first shared interrupt it names. What a serial driver needs.
+pub fn console_uart(data: &[u8]) -> Option<(usize, u32)> {
+    let base = uart(data)?;
+    let mut line = None;
+    devices(data, &[b"arm,pl011"], |start, _, interrupts| {
+        if start == base && line.is_none() {
+            line = shared_interrupts(interrupts).next();
+        }
+    });
+    Some((base, line?))
+}
+
+/// The GIC interrupt numbers of an `interrupts` property of three cells each:
+/// type, number, flags. Only shared interrupts (type 0): the others belong to
+/// one core.
+pub fn shared_interrupts(interrupts: &[u8]) -> impl Iterator<Item = u32> + '_ {
+    interrupts.chunks_exact(12).filter_map(|cells| {
+        let kind = u32::from_be_bytes([cells[0], cells[1], cells[2], cells[3]]);
+        let number = u32::from_be_bytes([cells[4], cells[5], cells[6], cells[7]]);
+        (kind == 0).then_some(number.checked_add(32)?)
+    })
 }
 
 /// Calls `add` with the start and size of each range of RAM.

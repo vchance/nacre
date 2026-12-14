@@ -178,8 +178,14 @@ refused what is the kernel's, takes the port, is woken twice by the transmit
 interrupt, gives the port up and is ended for touching it. It finds the port by
 trying the addresses of the test machines.
 
-**Not built.** The kernel does not yet give the root task the device tree or
-ACPI tables (section 4): left for the integration with the console. Of section
+**Discovery.** A kernel built with the shell gives the root task the device
+tree as one more read-only image, `devicetree`; the root task finds the
+console's PL011 and its interrupt in it with the `fdt` crate, which the kernel
+uses too. On x86-64 the root task gets no ACPI tables: it asks for COM1's ports
+and line 4, fixed on a PC (the static tables do not describe serial ports). The
+test driver `serial`, in the default kernel, still tries known addresses.
+
+**Not built.** ACPI tables for the root task (section 4). Of section
 6, only the count per line (logged when an interrupt object is freed); no
 latency histogram or mapping count. Message-signalled and shared lines, and the
 trusted-DMA option, as sections 3 and 5 say.

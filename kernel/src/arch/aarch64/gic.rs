@@ -6,7 +6,7 @@ use core::arch::asm;
 use core::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
 use super::DIRECT;
-use super::fdt::Gic;
+use fdt::Gic;
 use super::smp::MAX_CORES;
 
 const SPURIOUS: u32 = 1020;

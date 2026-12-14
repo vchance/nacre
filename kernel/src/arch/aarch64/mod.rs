@@ -3,7 +3,6 @@
 
 mod devices;
 mod exception;
-mod fdt;
 mod gic;
 pub mod paging;
 mod smp;
@@ -137,6 +136,12 @@ pub fn core_id() -> usize {
 /// Turns on the kernel's page tables; says what protects the kernel.
 pub fn protect_memory() -> &'static str {
     paging::init()
+}
+
+/// The device tree, for the root task to find devices in.
+#[cfg(feature = "shell")]
+pub fn device_tree() -> &'static [u8] {
+    paging::device_tree()
 }
 
 pub fn halt() -> ! {

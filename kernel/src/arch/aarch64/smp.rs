@@ -6,10 +6,10 @@ use core::arch::{asm, global_asm};
 use core::mem::offset_of;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 
-use super::fdt::Start;
-use super::{DIRECT, exception, fdt, paging, timer};
+use super::{DIRECT, exception, paging, timer};
 use crate::mm::PAGE;
 use crate::raw_cell::RawCell;
+use fdt::Start;
 
 global_asm!(
     // With LTO the two blocks that include the macros become one module, so

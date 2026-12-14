@@ -104,3 +104,20 @@ pub mod lodger {
     /// Through the kept one: the lent one is gone.
     pub const TAKEN: u32 = 2;
 }
+
+/// The slots of the console server's table, as `root` fills it: the serial
+/// port's registers or ports, its interrupt and the endpoint clients call.
+pub mod console {
+    pub const DEVICE: u64 = 0;
+    pub const INTERRUPT: u64 = 1;
+    pub const SERVICE: u64 = 2;
+}
+
+/// The shell's and what it runs.
+pub mod shell {
+    /// The shell's console, where `root` puts it: slot 1, the boot
+    /// information being in slot 0 and the images from slot 2.
+    pub const CONSOLE: u64 = 1;
+    /// Where a program the shell runs finds the console it was lent.
+    pub const LENT_CONSOLE: u64 = 0;
+}

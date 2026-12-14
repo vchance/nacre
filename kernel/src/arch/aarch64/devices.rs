@@ -4,7 +4,7 @@
 //! the timer, and every device not on the list, virtio's among them. There are
 //! no I/O ports.
 
-use super::{fdt, gic, paging, smp};
+use super::{gic, paging, smp};
 use crate::mm::PAGE;
 
 /// Devices that have no way to write memory by themselves. A PL011 can raise
@@ -24,21 +24,10 @@ pub fn device_memory_allowed(base: usize, bytes: usize) -> bool {
     allowed
 }
 
-/// The GIC interrupt numbers of a listed device's `interrupts` property, three
-/// cells each: type, number, flags. Only shared interrupts (type 0): the
-/// others belong to one core, and are the kernel's.
-fn shared_interrupts(interrupts: &[u8]) -> impl Iterator<Item = u32> + '_ {
-    interrupts.chunks_exact(12).filter_map(|cells| {
-        let kind = u32::from_be_bytes([cells[0], cells[1], cells[2], cells[3]]);
-        let number = u32::from_be_bytes([cells[4], cells[5], cells[6], cells[7]]);
-        (kind == 0).then_some(number.checked_add(32)?)
-    })
-}
-
 pub fn interrupt_allowed(line: u32) -> bool {
     let mut allowed = false;
     fdt::devices(paging::device_tree(), &NO_DMA, |_, _, interrupts| {
-        allowed |= shared_interrupts(interrupts).any(|l| l == line);
+        allowed |= fdt::shared_interrupts(interrupts).any(|l| l == line);
     });
     allowed && line < gic::lines()
 }

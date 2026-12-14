@@ -7,7 +7,7 @@ use crate::frames;
 use crate::mm::{Kind, Mapper, PAGE, Region, Table};
 use crate::raw_cell::RawCell;
 
-use super::{fdt, gic, smp};
+use super::{gic, smp};
 
 const VALID: u64 = 1;
 /// Set for a table or a page, clear for a block.
@@ -204,8 +204,10 @@ pub fn device_tree() -> &'static [u8] {
     // SAFETY: the boot tables and then the kernel's map the RAM the loader
     // put the tree in, and nothing writes there.
     unsafe {
-        match fdt::size((OFFSET + address) as *const u8) {
-            Some(size) => core::slice::from_raw_parts((OFFSET + address) as *const u8, size),
+        let start = (OFFSET + address) as *const u8;
+        // Only the header until it says there is a tree and how long.
+        match fdt::size(core::slice::from_raw_parts(start, fdt::HEADER)) {
+            Some(size) => core::slice::from_raw_parts(start, size),
             None => &[],
         }
     }

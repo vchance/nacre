@@ -8,9 +8,12 @@ extern crate alloc;
 use core::arch::asm;
 use core::fmt;
 
+pub mod boot;
 pub mod heap;
 pub mod link;
 pub mod spawn;
+pub mod sync;
+pub mod terminal;
 #[cfg(target_arch = "x86_64")]
 pub mod simd;
 
