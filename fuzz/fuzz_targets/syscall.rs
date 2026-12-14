@@ -152,10 +152,11 @@ impl Driver {
                 assert!(self.scheduler.park(self.scheduler.id(p)).is_none());
                 self.woken(run);
             }
-            After::Stop if self.scheduler.alive(p) => {
+            After::Stop => {
+                // A thread that ended, or was stopped while it ran, is ended by
+                // the park its core makes after it has left the tables.
                 assert!(self.scheduler.park(self.scheduler.id(p)).is_none());
             }
-            After::Stop => {}
         }
         if let (true, Some(result)) = (is_split, answer) {
             if result[0] == status::OK {
@@ -169,7 +170,14 @@ impl Driver {
 
     fn woken(&mut self, run: Run<FakeContext>) {
         assert_eq!(self.scheduler.state(run.thread), State::Ready);
-        let result = run.context.result.expect("woken with a result");
+        let Some(result) = run.context.result else {
+            // A thread just started: it is one more to make calls, on core 1.
+            if !self.processes.contains(&run.thread) {
+                self.processes.push(run.thread);
+            }
+            assert!(self.scheduler.admit(&run, 1));
+            return;
+        };
         assert!(result[0] <= status::REFUSED, "woken with status {}", result[0]);
     }
 
@@ -240,7 +248,7 @@ fuzz_target!(|data: &[u8]| {
     assert!(PROCESSES <= MAX_DOMAINS);
     d.check();
     while !u.is_empty() {
-        let who = u.arbitrary::<u8>().unwrap_or(0) as usize % PROCESSES;
+        let who = u.arbitrary::<u8>().unwrap_or(0) as usize % d.processes.len();
         let p = d.processes[who];
         let number = u.arbitrary::<u8>().unwrap_or(0);
         let mode = u.arbitrary::<u8>().unwrap_or(0);
@@ -268,18 +276,23 @@ fuzz_target!(|data: &[u8]| {
         }
         // Mostly the real numbers (and a few past the end).
         let number = match number {
-            0..=200 => number as u64 % 22,
+            0..=200 => number as u64 % 24,
             201..=250 => 1000 + number as u64,
             _ => u64::MAX,
         };
         // Keep the process's budget and its exit rare, so runs go on.
-        if (number == call::EXIT || (number == call::DELETE && args[0] == 31)) && mode & 0x80 == 0
-        {
+        let ends = number == call::EXIT || number == call::THREAD_EXIT;
+        if (ends || (number == call::DELETE && args[0] == 31)) && mode & 0x80 == 0 {
             continue;
         }
         let event = if number == 1000 + 250 {
             Event::Fault("fuzz")
         } else {
+            // A start, as the kernel makes it safe, names an address in program memory.
+            if number == call::THREAD_START && mode & 0x10 != 0 {
+                args[1] = USER_BASE as u64 + 0x40;
+                args[2] = USER_BASE as u64 + 0x1000;
+            }
             Event::Syscall { number, args }
         };
         if let Some(result) = d.event(p, event) {
