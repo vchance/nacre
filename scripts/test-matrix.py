@@ -201,7 +201,9 @@ def check(text, cores, arm=False):
         "fuzzer: survived",
         "allocating after: answered",
         "fuzzer: a call that does not exist is invalid",
-        "version: 1.2 features 0x3",
+        "version: 1.3 features 0x7",
+        "serial: woken by the transmit interrupt twice",
+        "[kernel] serial killed",
         "clock: timed out after",
         "clock: a deadline that has passed times out",
         "consumer: was handed capabilities in slots",
@@ -256,6 +258,11 @@ def check(text, cores, arm=False):
         problems.append("root's check of a child it spawned saw something wrong")
     if "threads: WRONG" in text:
         problems.append("the threads program saw something wrong")
+    if "serial: WRONG" in text:
+        problems.append("the serial program saw something wrong")
+    fired = re.search(r"\[kernel\] interrupt \d+: fired (\d+) times", text)
+    if not fired or int(fired.group(1)) < 2:
+        problems.append("the kernel did not count two serial interrupts")
     # With one core every client and the server share it, so a call finds the
     # server waiting, and a reply the caller, nearly every time: the kernel
     # says how many of each program's calls it handed straight to the partner.
@@ -309,7 +316,7 @@ def run(machine, attempt, timeout):
         process.wait()
     seconds = time.monotonic() - start
     with open(log, "rb") as f:
-        text = f.read().decode("utf-8", "replace").replace("\r", "")
+        text = f.read().decode("utf-8", "replace").replace("\r", "").replace("\0", "")
     problems = check(text, machine["cores"], "qemu-system-aarch64" in machine["command"])
     if seconds >= timeout:
         problems.insert(0, f"timed out after {timeout} s")

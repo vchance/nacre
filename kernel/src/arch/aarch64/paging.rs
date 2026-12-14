@@ -43,6 +43,9 @@ pub fn leaf_entry(address: usize, kind: Kind, block: bool) -> u64 {
         Kind::ReadOnly => READ_ONLY | USER_NO_EXECUTE | PRIVILEGED_NO_EXECUTE,
         Kind::Data => USER_NO_EXECUTE | PRIVILEGED_NO_EXECUTE,
         Kind::Device => ATTR_DEVICE | USER_NO_EXECUTE | PRIVILEGED_NO_EXECUTE,
+        Kind::DeviceReadOnly => {
+            ATTR_DEVICE | READ_ONLY | USER_NO_EXECUTE | PRIVILEGED_NO_EXECUTE
+        }
     };
     address as u64 | VALID | form | ACCESSED | INNER_SHAREABLE | permissions
 }
@@ -57,7 +60,8 @@ pub fn user_leaf_entry(address: usize, kind: Kind) -> u64 {
         Kind::Code => USER | READ_ONLY,
         Kind::ReadOnly => USER | READ_ONLY | USER_NO_EXECUTE,
         Kind::Data => USER | USER_NO_EXECUTE,
-        Kind::Device => panic!("programs get no devices"),
+        Kind::Device => ATTR_DEVICE | USER | USER_NO_EXECUTE,
+        Kind::DeviceReadOnly => ATTR_DEVICE | USER | READ_ONLY | USER_NO_EXECUTE,
     };
     address as u64
         | VALID
@@ -72,7 +76,8 @@ pub fn user_leaf_entry(address: usize, kind: Kind) -> u64 {
 /// The frame behind a page a program can read, if `entry` maps one.
 pub fn user_frame(entry: u64) -> Option<usize> {
     let wanted = VALID | TABLE_OR_PAGE | USER;
-    (entry & wanted == wanted).then(|| table_address(entry))
+    // Not device registers, which the kernel must not read for a program.
+    (entry & wanted == wanted && entry & ATTR_DEVICE == 0).then(|| table_address(entry))
 }
 
 /// The entry for a window page: kernel data, global, so one local invalidation

@@ -108,6 +108,7 @@ pub fn start() {
     BASE.store(super::DIRECT + base, Relaxed);
     write(0x0f0, 0x100 | SPURIOUS as u32);
     calibrate();
+    super::ioapic::init();
     start_core(0);
 }
 
@@ -254,7 +255,16 @@ pub fn interrupt(tick: bool) {
     if tick {
         TICKS[core_id()].fetch_add(1, Relaxed);
     }
+    end_of_interrupt();
+}
+
+pub fn end_of_interrupt() {
     write(0x0b0, 0);
+}
+
+/// Core `core`'s APIC ID.
+pub fn apic_id_of(core: usize) -> u32 {
+    IDS[core].load(Relaxed)
 }
 
 /// Sleeps until an interrupt. `sti` takes effect after the next instruction,

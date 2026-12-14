@@ -5,6 +5,7 @@
 mod arch;
 mod fault;
 mod frames;
+mod irq;
 mod kmain;
 mod machine;
 mod mm;

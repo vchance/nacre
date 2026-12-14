@@ -52,6 +52,9 @@ pub fn seq_cst_fence() {
 /// 1. `GLOBAL`: the scheduler's remaining global lock, taken by everything
 ///    that is not a plain IPC call.
 /// 2. `TABLE`: a domain's capability table, by domain number.
+/// - `INTERRUPT`: one interrupt line, by its slot, below the tables and above
+///   the objects: taken alone by a delivery and by `INTERRUPT_ACK` (under a
+///   table), and before the notification it signals.
 /// 3. `OBJECT`: one IPC object (endpoint or notification), then
 ///    4. `REPLY`: a reply object, the only nesting of two.
 /// 5. `LINK`: a thread's wait links; never two at once.
@@ -61,6 +64,8 @@ pub fn seq_cst_fence() {
 pub mod rank {
     pub const GLOBAL: u32 = 1 << 16;
     pub const TABLE: u32 = 2 << 16;
+    /// Above every table's index.
+    pub const INTERRUPT: u32 = TABLE | 0x8000;
     pub const OBJECT: u32 = 3 << 16;
     /// Notifications' index is offset by this, so that an endpoint and a
     /// notification are never mistaken for each other.

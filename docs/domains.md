@@ -237,7 +237,8 @@ The kernel starts one program, `root` (`user/src/bin/root.rs`), with
 | Slot | Holds | Rights |
 |---|---|---|
 | 0 | a memory object of one page: the boot information | `READ` |
-| 1 to n | one memory object per embedded image | `READ` |
+| 1 | the device control (`docs/devices.md`) | `CONTROL` |
+| 2 to n + 1 | one memory object per embedded image | `READ` |
 | 31 | a budget of all the memory free when it was made | `SPEND` |
 
 The information is little-endian words: `MAGIC`; the address of a kernel
@@ -252,10 +253,13 @@ Root maps the information and the images, then:
    capability), answers one call through it, takes it back with `REVOKE`, hears
    through a second endpoint that the lodger can no longer use it, and ends it
    with `DOMAIN_END`. This runs first, while domain slots are certainly free;
-2. makes the objects, and starts the other 13 programs with the slots, rights
+2. runs `serial`, the serial test driver, to its end, lending it the device
+   control (`docs/devices.md`): it is gone before the others start, so it takes
+   no domain slot from them;
+3. makes the objects, and starts the other 13 programs with the slots, rights
    and badges `kmain` gave them, a budget of 1024 pages split from its own
    for each;
-3. prints how many it started and how long that took, and exits, which drops
+4. prints how many it started and how long that took, and exits, which drops
    its capabilities. The programs keep theirs, and the images are freed.
 
 A program that cannot be started is reported (`root: could not start NAME:

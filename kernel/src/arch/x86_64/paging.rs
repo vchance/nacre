@@ -38,6 +38,7 @@ pub fn leaf_entry(address: usize, kind: Kind, block: bool) -> u64 {
         Kind::ReadOnly => NO_EXECUTE,
         Kind::Data => WRITABLE | NO_EXECUTE,
         Kind::Device => WRITABLE | NO_EXECUTE | WRITE_THROUGH | CACHE_DISABLE,
+        Kind::DeviceReadOnly => NO_EXECUTE | WRITE_THROUGH | CACHE_DISABLE,
     };
     address as u64 | PRESENT | form | permissions
 }
@@ -47,13 +48,13 @@ pub fn user_table_entry(address: usize) -> u64 {
 }
 
 pub fn user_leaf_entry(address: usize, kind: Kind) -> u64 {
-    assert!(!matches!(kind, Kind::Device), "programs get no devices");
     leaf_entry(address, kind, false) | USER
 }
 
 /// The frame behind a page a program can read, if `entry` maps one.
 pub fn user_frame(entry: u64) -> Option<usize> {
-    (entry & (PRESENT | USER) == PRESENT | USER).then(|| table_address(entry))
+    // Not device registers, which the kernel must not read for a program.
+    (entry & (PRESENT | USER | CACHE_DISABLE) == PRESENT | USER).then(|| table_address(entry))
 }
 
 /// The entry for a window page: kernel data, and global, so `invlpg` forgets it

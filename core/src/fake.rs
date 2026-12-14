@@ -11,6 +11,7 @@
 
 use core::fmt;
 use std::cell::{Cell, RefCell};
+use std::collections::{BTreeMap, BTreeSet};
 use std::string::String;
 use std::vec::Vec;
 
@@ -27,6 +28,14 @@ const USER: u64 = 1 << 2;
 const WRITABLE: u64 = 1 << 3;
 const EXECUTABLE: u64 = 1 << 4;
 const DEVICE: u64 = 1 << 5;
+
+/// The simulated machine's devices a program may be given: registers at
+/// `DEVICE_BASE`, far above its memory, for `DEVICE_PAGES` pages; interrupt
+/// lines `LINES`; and the ports of two serial ports.
+pub const DEVICE_BASE: usize = 0x1_0000_0000;
+pub const DEVICE_PAGES: usize = 16;
+pub const LINES: core::ops::Range<u32> = 32..64;
+pub const COM_PORTS: [(u16, u16); 2] = [(0x3f8, 8), (0x2f8, 8)];
 const ADDRESS: u64 = 0x0000_ffff_ffff_f000;
 
 #[repr(C, align(4096))]
@@ -71,6 +80,12 @@ struct HostLog {
     deadlines: Vec<(usize, ThreadId, u64, u64)>,
     /// The cores the scheduler kicked, in order.
     kicks: Vec<usize>,
+    /// The interrupt controller: lines not masked, and where each is routed.
+    unmasked: BTreeSet<u32>,
+    routes: BTreeMap<u32, usize>,
+    /// Every change to a domain's ports: the domain and its ranges after it.
+    ports: Vec<(usize, Vec<(u16, u16)>)>,
+    no_ports: bool,
 }
 
 impl HostLog {
@@ -84,6 +99,10 @@ impl HostLog {
             deactivations: 0,
             deadlines: Vec::new(),
             kicks: Vec::new(),
+            unmasked: BTreeSet::new(),
+            routes: BTreeMap::new(),
+            ports: Vec::new(),
+            no_ports: false,
         }
     }
 }
@@ -287,6 +306,30 @@ impl World {
         HOST.with(|host| core::mem::take(&mut host.borrow_mut().kicks))
     }
 
+    /// Whether `line` may interrupt.
+    pub fn unmasked(&self, line: u32) -> bool {
+        HOST.with(|host| host.borrow().unmasked.contains(&line))
+    }
+
+    /// The core `line` is routed to, if it was ever routed.
+    pub fn route(&self, line: u32) -> Option<usize> {
+        HOST.with(|host| host.borrow().routes.get(&line).copied())
+    }
+
+    /// The ports domain `domain` can reach now.
+    pub fn ports(&self, domain: usize) -> Vec<(u16, u16)> {
+        HOST.with(|host| {
+            let host = host.borrow();
+            let last = host.ports.iter().rev().find(|(d, _)| *d == domain);
+            last.map(|(_, ranges)| ranges.clone()).unwrap_or_default()
+        })
+    }
+
+    /// From now on the machine has no I/O ports, as AArch64 has none.
+    pub fn without_ports(&self) {
+        HOST.with(|host| host.borrow_mut().no_ports = true);
+    }
+
     /// The ranges passed to `sync_code` so far, as (address, length).
     pub fn synced(&self) -> Vec<(usize, usize)> {
         SYNCED.with(|synced| synced.borrow().clone())
@@ -317,6 +360,7 @@ fn permissions(kind: Kind) -> u64 {
         Kind::ReadOnly => 0,
         Kind::Data => WRITABLE,
         Kind::Device => WRITABLE | DEVICE,
+        Kind::DeviceReadOnly => DEVICE,
     }
 }
 
@@ -388,13 +432,13 @@ impl Arch for Fake {
     }
 
     fn user_leaf_entry(address: usize, kind: Kind) -> u64 {
-        assert!(!matches!(kind, Kind::Device), "programs get no devices");
         address as u64 | VALID | TABLE_OR_PAGE | USER | permissions(kind)
     }
 
     fn user_frame(entry: u64) -> Option<usize> {
         let wanted = VALID | TABLE_OR_PAGE | USER;
-        (entry & wanted == wanted).then(|| Self::table_address(entry))
+        // Not device registers, which the kernel must not read for a program.
+        (entry & wanted == wanted && entry & DEVICE == 0).then(|| Self::table_address(entry))
     }
 
     fn prepare_user_root(_root: &mut [u64; 512]) {}
@@ -464,5 +508,40 @@ impl Host for Fake {
             let at = host.runs.iter().position(|run| run.id() == thread)?;
             Some(host.runs.remove(at))
         })
+    }
+
+    fn device_memory_allowed(base: usize, bytes: usize) -> bool {
+        base >= DEVICE_BASE && base + bytes <= DEVICE_BASE + DEVICE_PAGES * PAGE
+    }
+
+    fn interrupt_allowed(line: u32) -> bool {
+        LINES.contains(&line)
+    }
+
+    fn has_ports() -> bool {
+        HOST.with(|host| !host.borrow().no_ports)
+    }
+
+    fn ports_allowed(first: u16, count: u16) -> bool {
+        let end = u32::from(first) + u32::from(count);
+        COM_PORTS
+            .iter()
+            .any(|&(at, n)| first >= at && end <= u32::from(at) + u32::from(n))
+    }
+
+    fn mask_line(line: u32) {
+        HOST.with(|host| host.borrow_mut().unmasked.remove(&line));
+    }
+
+    fn unmask_line(line: u32) {
+        HOST.with(|host| host.borrow_mut().unmasked.insert(line));
+    }
+
+    fn route_line(line: u32, core: usize) {
+        HOST.with(|host| host.borrow_mut().routes.insert(line, core));
+    }
+
+    fn set_ports(domain: usize, ranges: &[(u16, u16)]) {
+        HOST.with(|host| host.borrow_mut().ports.push((domain, ranges.to_vec())));
     }
 }

@@ -592,7 +592,7 @@ mod machine {
     //! The machine the scheduler models run on. The statics are shared by the
     //! tests, which hold `SERIAL` for their duration.
 
-    use std::sync::atomic::{AtomicU64 as StdAtomicU64, Ordering::SeqCst};
+    use std::sync::atomic::{AtomicBool as StdAtomicBool, AtomicU64 as StdAtomicU64, Ordering::SeqCst};
     use std::sync::{Mutex, OnceLock};
     use std::vec::Vec;
 
@@ -619,6 +619,8 @@ mod machine {
     /// Deadlines asked for: (core, process, epoch, time).
     pub static DEADLINES: Mutex<Vec<(usize, usize, u64, u64)>> = Mutex::new(Vec::new());
     static NOW: StdAtomicU64 = StdAtomicU64::new(1_000);
+    /// The models' interrupt controller: its one line, unmasked or not.
+    pub static UNMASKED: StdAtomicBool = StdAtomicBool::new(false);
 
     pub fn advance(ns: u64) {
         NOW.fetch_add(ns, SeqCst);
@@ -650,6 +652,7 @@ mod machine {
         RUNS.lock().unwrap().clear();
         DEADLINES.lock().unwrap().clear();
         NOW.store(1_000, SeqCst);
+        UNMASKED.store(false, SeqCst);
     }
 
     pub struct LoomHost;
@@ -731,10 +734,30 @@ mod machine {
             // The models keep a note of what was queued, not the entries.
             None
         }
+        fn device_memory_allowed(_: usize, _: usize) -> bool {
+            false
+        }
+        fn interrupt_allowed(line: u32) -> bool {
+            line < 64
+        }
+        fn has_ports() -> bool {
+            false
+        }
+        fn ports_allowed(_: u16, _: u16) -> bool {
+            false
+        }
+        fn mask_line(_: u32) {
+            UNMASKED.store(false, SeqCst);
+        }
+        fn unmask_line(_: u32) {
+            UNMASKED.store(true, SeqCst);
+        }
+        fn route_line(_: u32, _: usize) {}
+        fn set_ports(_: usize, _: &[(u16, u16)]) {}
     }
 }
 
-use machine::{DEADLINES, LoomHost, RUNS, SERIAL};
+use machine::{DEADLINES, LoomHost, RUNS, SERIAL, UNMASKED};
 
 use crate::cap::{ObjectId, rights};
 use crate::fake::FakeContext;
@@ -1742,5 +1765,88 @@ fn a_reader_never_sees_a_mixture_of_two_threads_in_a_reused_slot() {
         assert!([0, 14, 100].contains(&seen), "saw {seen}");
         writer.join().unwrap();
         assert_eq!(metrics.thread_cpu_ns(1), 100);
+    });
+}
+
+// ---------------------------------------------------------------------------
+// Interrupts (`docs/devices.md`): a line firing while its binding goes away.
+
+const LINE: u64 = 33;
+
+/// A manager `m` with the device control, which makes an interrupt and lends
+/// it to a driver `d`, which binds it to its notification.
+fn bound_line() -> (Arc<Sched>, usize, usize) {
+    let (s, budget, _) = world();
+    let control = s.create(Object::DeviceControl);
+    let notification = s.create(Object::notification());
+    let m = s.spawn_bare("m", &[(control, rights::CONTROL)], budget).unwrap();
+    let d = s
+        .spawn_bare("d", &[(notification, rights::SIGNAL | rights::WAIT)], budget)
+        .unwrap();
+    assert!(matches!(
+        syscall(&s, m, 0, call::INTERRUPT_CREATE, args([0, LINE, 0, 0])),
+        Done::Ran([status::OK, 1, ..])
+    ));
+    assert_eq!(s.give(s.domain_of(m), 1, s.domain_of(d), rights::CONTROL), 1);
+    assert!(matches!(
+        syscall(&s, d, 1, call::INTERRUPT_BIND, args([1, 0, 1, 0])),
+        Done::Ran([status::OK, ..])
+    ));
+    assert!(UNMASKED.load(SeqCst));
+    RUNS.lock().unwrap().clear();
+    (s, m, d)
+}
+
+/// The driver waits; the line fires on one core while the manager revokes the
+/// loan on another. The driver is woken at most once, with the bits, and the
+/// line is masked in the end either way.
+#[test]
+fn loom_an_interrupt_racing_the_revocation_of_its_capability() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    check_big(|| {
+        let (s, m, d) = bound_line();
+        assert_eq!(
+            syscall(&s, d, 1, call::WAIT, args([0, 0, 0, NEVER])),
+            Done::Blocked
+        );
+        let fire = {
+            let s = s.clone();
+            spawn_big(move || s.interrupt(LINE as u32))
+        };
+        let revoked = syscall(&s, m, 0, call::REVOKE, args([1, 0, 0, 0]));
+        assert!(matches!(revoked, Done::Ran([status::OK, ..])), "{revoked:?}");
+        fire.join().unwrap();
+        assert!(!UNMASKED.load(SeqCst), "the line stays masked");
+        s.check_waits();
+        match queued(d).as_slice() {
+            [] => assert!(matches!(s.state(d), State::Waiting(_))),
+            [one] => assert_eq!((one[0], one[1]), (status::OK, 1)),
+            more => panic!("woken twice: {more:?}"),
+        }
+    });
+}
+
+/// The line has fired and the driver acknowledges it while the manager
+/// revokes the loan: whichever comes first, the line ends masked.
+#[test]
+fn loom_an_ack_racing_the_revocation_of_the_interrupt() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    check_big(|| {
+        let (s, m, d) = bound_line();
+        s.interrupt(LINE as u32);
+        assert!(!UNMASKED.load(SeqCst));
+        let ack = {
+            let s = s.clone();
+            spawn_big(move || syscall(&s, d, 1, call::INTERRUPT_ACK, args([1, 0, 0, 0])))
+        };
+        let revoked = syscall(&s, m, 0, call::REVOKE, args([1, 0, 0, 0]));
+        assert!(matches!(revoked, Done::Ran([status::OK, ..])), "{revoked:?}");
+        let acked = ack.join().unwrap();
+        assert!(
+            matches!(acked, Done::Ran([status::OK | status::NO_CAPABILITY, ..])),
+            "{acked:?}"
+        );
+        assert!(!UNMASKED.load(SeqCst), "the line stays masked");
+        s.check_waits();
     });
 }

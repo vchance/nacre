@@ -97,8 +97,23 @@ save_and_handle:
     add rsp, 16
     iretq
 
+// One stub per device interrupt vector, 0x30 to 0xef.
+.section .text
+.set i, 48
+.rept 192
+    stub %i
+    .set i, i + 1
+.endr
+
 .section .rdata, "dr"
 .balign 8
+.global device_stubs
+device_stubs:
+.set i, 48
+.rept 192
+    address %i
+    .set i, i + 1
+.endr
 .global exception_stubs
 exception_stubs:
 .set i, 0

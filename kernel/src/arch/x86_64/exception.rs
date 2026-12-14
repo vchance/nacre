@@ -7,7 +7,7 @@ use crate::fault::{self, Access, Action, Fault};
 use crate::raw_cell::RawCell;
 
 use super::smp::MAX_CORES;
-use super::{timer, user};
+use super::{ioapic, timer, user};
 
 global_asm!(
     include_str!("vectors.s"),
@@ -52,7 +52,12 @@ struct TaskState {
     interrupt_stacks: [u64; 7],
     reserved2: [u16; 5],
     io_map: u16,
+    /// The I/O permission bitmap: a bit per port, set to deny, and the byte of
+    /// ones the CPU wants after it. See `ports`.
+    ports: [u8; PORT_BITMAP],
 }
+
+const PORT_BITMAP: usize = (1 << 16) / 8 + 1;
 
 /// What `syscall_entry` finds through GS: the kernel stack to switch to, and a
 /// place to park the program's stack pointer while it does.
@@ -124,10 +129,30 @@ static TASKS: RawCell<[TaskState; MAX_CORES]> = RawCell::new(
             reserved1: 0,
             interrupt_stacks: [0; 7],
             reserved2: [0; 5],
-            io_map: size_of::<TaskState>() as u16,
+            io_map: core::mem::offset_of!(TaskState, ports) as u16,
+            ports: [0xff; PORT_BITMAP],
         }
     }; MAX_CORES],
 );
+
+/// Lets programs on `core`, which this runs on, use the `count` ports from
+/// `first`, or stops them.
+pub fn permit_ports(core: usize, first: u16, count: u16, allow: bool) {
+    let first = usize::from(first);
+    for port in first..(first + usize::from(count)).min(1 << 16) {
+        // SAFETY: a byte of this core's own bitmap, which only this core
+        // writes, in the kernel; the CPU reads it at each port instruction.
+        unsafe {
+            let byte = (&raw mut (*TASKS.get())[core].ports).cast::<u8>().add(port / 8);
+            let bit = 1 << (port % 8);
+            byte.write(if allow {
+                byte.read() & !bit
+            } else {
+                byte.read() | bit
+            });
+        }
+    }
+}
 
 /// An exception stack with an unmapped guard page below it, so that running
 /// off its end faults rather than corrupting the stack before it.
@@ -206,6 +231,7 @@ struct TablePointer {
 
 unsafe extern "C" {
     static exception_stubs: [u64; 32];
+    static device_stubs: [u64; ioapic::LINES];
     fn syscall_entry();
     fn timer_stub();
     fn spurious_stub();
@@ -357,6 +383,18 @@ pub fn init(core: usize) {
                     reserved: 0,
                 };
             }
+            let devices = &*(&raw const device_stubs);
+            for (line, &handler) in devices.iter().enumerate() {
+                idt[ioapic::VECTOR as usize + line] = Gate {
+                    offset_low: handler as u16,
+                    selector: CODE_SELECTOR,
+                    stack_table: 0,
+                    kind: 0x8e,
+                    offset_middle: (handler >> 16) as u16,
+                    offset_high: (handler >> 32) as u32,
+                    reserved: 0,
+                };
+            }
         }
         let pointer = TablePointer {
             limit: size_of::<[Gate; 256]>() as u16 - 1,
@@ -406,6 +444,10 @@ extern "sysv64" fn arch_exception(frame: &mut Frame) {
         }
         return;
     }
+    let device = ioapic::line_of(frame.vector);
+    if let Some(line) = device {
+        ioapic::interrupt(line);
+    }
     let timer = matches!(frame.vector, timer::VECTOR | timer::KICK);
     if timer {
         timer::interrupt(frame.vector == timer::VECTOR);
@@ -413,7 +455,7 @@ extern "sysv64" fn arch_exception(frame: &mut Frame) {
     if frame.cs & 3 == 3 {
         user::trapped(frame);
     }
-    if timer {
+    if timer || device.is_some() {
         return;
     }
     match fault::handle(decode(frame), frame) {

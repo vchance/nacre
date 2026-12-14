@@ -38,6 +38,7 @@ use nacre_core::shootdown::Shootdown;
 use nacre_core::timer::{Entry, Timers};
 
 use crate::arch::{self, Context, Trap};
+use crate::irq;
 use crate::machine::Hw;
 
 pub use nacre_core::scheduler::Scheduler as Generic;
@@ -139,6 +140,10 @@ pub fn run_core(scheduler: &Scheduler, core: usize) {
     loop {
         // After a direct switch nothing else is looked at: the next thread
         // is the partner, the queues are as they were, and no timer changed.
+        if switched_from.is_none() {
+            // A device interrupt taken while this core slept.
+            deliver(scheduler, core);
+        }
         if switched_from.is_none() && expire(scheduler, core) {
             // Something woke: it may run before what is running continues.
             if let Some(run) = current.take() {
@@ -216,6 +221,9 @@ pub fn run_core(scheduler: &Scheduler, core: usize) {
         }
         if loaded != Some(domain) || stale {
             arch::paging::activate(root, tag(domain), stale);
+            // The I/O ports it may use, which a revocation changes as it does
+            // the mappings, and interrupts this core the same way.
+            arch::load_ports(core, domain);
             loaded = Some(domain);
         }
         // The caller of a direct switch has now been left: its tables are no
@@ -269,6 +277,9 @@ pub fn run_core(scheduler: &Scheduler, core: usize) {
                 root,
                 context,
             };
+            // Whoever a device interrupt wakes is queued before the queue is
+            // looked at.
+            deliver(scheduler, core);
             // Only the timer takes the CPU. A kick, or a shootdown, that came
             // first just makes the core look at its queue: the program goes to
             // the back of it only if something is waiting there, and otherwise
@@ -338,6 +349,13 @@ pub fn run_core(scheduler: &Scheduler, core: usize) {
                 }
             }
         }
+    }
+}
+
+/// Delivers the device interrupts this core has taken. Holds nothing.
+fn deliver(scheduler: &Scheduler, core: usize) {
+    while let Some(line) = irq::take(core) {
+        scheduler.interrupt(line);
     }
 }
 
@@ -436,6 +454,7 @@ impl Host for Hw {
     }
 
     fn started(domain: usize) {
+        arch::clear_ports(domain);
         SHOOTDOWN.reset(domain);
     }
 
@@ -453,6 +472,43 @@ impl Host for Hw {
 
     fn dequeue(thread: ThreadId) -> Option<Run<Context>> {
         QUEUES.remove_where(|run| run.id() == thread)
+    }
+
+    fn device_memory_allowed(base: usize, bytes: usize) -> bool {
+        arch::device_memory_allowed(base, bytes)
+    }
+
+    fn interrupt_allowed(line: u32) -> bool {
+        arch::interrupt_allowed(line)
+    }
+
+    fn has_ports() -> bool {
+        arch::has_ports()
+    }
+
+    fn ports_allowed(first: u16, count: u16) -> bool {
+        arch::ports_allowed(first, count)
+    }
+
+    fn mask_line(line: u32) {
+        arch::mask_line(line);
+    }
+
+    fn unmask_line(line: u32) {
+        arch::unmask_line(line);
+    }
+
+    fn route_line(line: u32, core: usize) {
+        arch::route_line(line, core);
+    }
+
+    fn set_ports(domain: usize, ranges: &[(u16, u16)]) {
+        arch::set_ports(domain, ranges);
+        // As for pages: every core running the domain leaves it, and loads its
+        // ports again before it goes back (it sees the flush this asks for).
+        let core = arch::core_id();
+        CORE_METRICS.shootdown_sent(core);
+        SHOOTDOWN.shootdown(domain, core, kick_core);
     }
 
     fn deadline(core: usize, thread: ThreadId, epoch: u64, deadline: u64) {

@@ -91,6 +91,8 @@
 		serial@7e201000 {
 			compatible = "arm,pl011", "arm,primecell";
 			reg = <0x7e201000 0x200>;
+			/* GIC_SPI 121, interrupt 153. */
+			interrupts = <0 121 4>;
 		};
 
 		gic: interrupt-controller@40041000 {

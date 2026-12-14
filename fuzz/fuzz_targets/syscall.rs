@@ -4,7 +4,8 @@
 //! which system call (valid numbers and invalid ones), and eight argument
 //! words, many of them chosen to be valid slots or awkward values. The
 //! processes start out holding a budget, an endpoint, a notification, a reply
-//! object and a memory object, so calls get past the first checks. A process
+//! object, a memory object and the device control, so calls get past the first
+//! checks; device interrupts arrive between calls. A process
 //! that blocks is skipped until a call by another wakes it, or the clock
 //! passes its deadline; the run just goes on with the others.
 //!
@@ -18,7 +19,7 @@
 use libfuzzer_sys::arbitrary::Unstructured;
 use libfuzzer_sys::fuzz_target;
 use nacre_core::cap::{Kind, ObjectId, Rights, SLOTS, rights};
-use nacre_core::fake::{Fake, FakeContext, World};
+use nacre_core::fake::{COM_PORTS, DEVICE_BASE, DEVICE_PAGES, Fake, FakeContext, LINES, World};
 use nacre_core::object::Object;
 use nacre_core::scheduler::{
     After, Event, MAX_DOMAINS, Run, Scheduler, State, WORDS, call, status,
@@ -29,6 +30,7 @@ const PROCESSES: usize = 3;
 const FRAMES: usize = 2048;
 const BUDGET: usize = 200;
 const BUDGET_SLOT: u64 = abi::BUDGET_SLOT as u64;
+const CONTROL: u64 = 4;
 const AWKWARD: [u64; 20] = [
     0,
     1,
@@ -101,6 +103,7 @@ impl Driver {
         let notification = d.kept(Object::notification());
         d.kernel_frames += Object::<Fake>::memory_cost(2);
         let memory = d.kept(Object::memory(2, None).expect("memory"));
+        let control = d.kept(Object::DeviceControl);
         let all = rights::ALL;
         let ends = [
             all,
@@ -111,11 +114,12 @@ impl Driver {
             let budget = d.kept(Object::budget(BUDGET));
             d.budgets.push(budget);
             let reply = d.kept(Object::reply());
-            let caps: [(ObjectId, Rights, u64); 4] = [
+            let caps: [(ObjectId, Rights, u64); 5] = [
                 (endpoint, ends, 0),
                 (reply, 0, 0),
                 (notification, all, 0),
                 (memory, all, 0),
+                (control, rights::CONTROL, 0),
             ];
             let thread = d
                 .scheduler
@@ -189,6 +193,12 @@ impl Driver {
         }
     }
 
+    /// A device interrupts, whether or not its line is unmasked.
+    fn interrupt(&mut self, line: u32) {
+        self.scheduler.interrupt(line);
+        self.collect();
+    }
+
     fn advance(&mut self, nanoseconds: u64) {
         self.world.advance(nanoseconds);
         for (thread, epoch) in self.world.take_due() {
@@ -248,6 +258,35 @@ impl Driver {
                 };
             }
             call::THREAD_START => args[0] = self.held(p, Kind::Thread, seed).unwrap_or(args[0]),
+            // The device control is in slot 4; a few devices, so that claims
+            // collide.
+            call::DEVICE_MEMORY => {
+                args[0] = CONTROL;
+                args[1] = DEVICE_BASE as u64 + (seed % (DEVICE_PAGES as u64 + 1)) * 4096;
+                args[2] = 1 + (seed >> 8) % 3;
+            }
+            call::INTERRUPT_CREATE => {
+                args[0] = CONTROL;
+                args[1] = u64::from(LINES.start) + seed % 4;
+            }
+            call::PORTS_CREATE => {
+                args[0] = CONTROL;
+                let (first, count) = COM_PORTS[seed as usize % COM_PORTS.len()];
+                args[1] = u64::from(first) + (seed >> 8) % 3;
+                args[2] = (seed >> 16) % u64::from(count);
+            }
+            call::INTERRUPT_BIND => {
+                args[0] = self.held(p, Kind::Interrupt, seed).unwrap_or(args[0]);
+                args[1] = 2;
+                args[2] %= 4;
+            }
+            call::INTERRUPT_ACK => {
+                args[0] = self.held(p, Kind::Interrupt, seed).unwrap_or(args[0]);
+            }
+            call::MAP if seed & 1 == 0 => {
+                args[0] = self.held(p, Kind::DeviceMemory, seed >> 8).unwrap_or(args[0]);
+                args[1] = USER_BASE as u64 + (args[1] % 64) * 4096;
+            }
             _ => {}
         }
     }
@@ -317,7 +356,7 @@ fuzz_target!(|data: &[u8]| {
         match mode & 3 {
             0 => {}
             1 => args[0] = 31,
-            _ => args[0] = (mode >> 2) as u64 % 4,
+            _ => args[0] = (mode >> 2) as u64 % 5,
         }
         if mode & 0x20 != 0 {
             // Small counts get further than huge ones.
@@ -328,13 +367,18 @@ fuzz_target!(|data: &[u8]| {
             d.advance(args[7] % 200_000);
             d.check();
         }
+        if number >= 250 {
+            d.interrupt(LINES.start + (args[6] % 4) as u32);
+            d.check();
+            continue;
+        }
         if !d.scheduler.alive(p) || d.scheduler.state(p) != State::Ready {
             continue;
         }
         // Mostly the real numbers (and a few past the end).
         let number = match number {
-            0..=200 => number as u64 % 29,
-            201..=250 => 1000 + number as u64,
+            0..=200 => number as u64 % 34,
+            201..=249 => 1000 + number as u64,
             _ => u64::MAX,
         };
         // The calls on domains get nowhere with random slots: often name a
@@ -347,7 +391,7 @@ fuzz_target!(|data: &[u8]| {
         if (ends || (number == call::DELETE && args[0] == 31)) && mode & 0x80 == 0 {
             continue;
         }
-        let event = if number == 1000 + 250 {
+        let event = if number == 1000 + 249 {
             Event::Fault("fuzz")
         } else {
             // A start, as the kernel makes it safe, names an address in program memory.

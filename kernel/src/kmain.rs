@@ -23,7 +23,7 @@ mod programs {
         };
     }
     pub const ROOT: &[u8] = program!("root");
-    pub const IMAGES: [(&str, &[u8]); 11] = [
+    pub const IMAGES: [(&str, &[u8]); 12] = [
         ("producer", program!("producer")),
         ("consumer", program!("consumer")),
         ("spinner", program!("spinner")),
@@ -35,6 +35,7 @@ mod programs {
         ("client", program!("client")),
         ("threads", program!("threads")),
         ("lodger", program!("lodger")),
+        ("serial", program!("serial")),
     ];
 }
 
@@ -117,16 +118,20 @@ pub fn secondary(core: usize) -> ! {
 
 /// Starts the root task, the only program the kernel starts
 /// (docs/domains.md, "Root task"): it holds the boot information, every
-/// embedded image as a read-only memory object, and a budget of all the memory
-/// that is free.
+/// embedded image as a read-only memory object, the device control
+/// (docs/devices.md), and a budget of all the memory that is free.
 fn start_root(scheduler: &Scheduler) {
-    use abi::boot::{ENTRY_WORDS, HEADER_WORDS, INFO_SLOT, MAGIC, MAX_IMAGES};
+    use abi::boot::{
+        CONTROL_SLOT, ENTRY_WORDS, HEADER_WORDS, IMAGE_SLOTS, INFO_SLOT, MAGIC, MAX_IMAGES,
+    };
     const COUNT: usize = programs::IMAGES.len();
-    const _: () = assert!(COUNT <= MAX_IMAGES && INFO_SLOT == 0);
+    const _: () = assert!(COUNT <= MAX_IMAGES);
+    const _: () = assert!(INFO_SLOT == 0 && CONTROL_SLOT == 1 && IMAGE_SLOTS == 2);
 
     let mut info = [0u64; HEADER_WORDS + COUNT * ENTRY_WORDS];
     info[..HEADER_WORDS].copy_from_slice(&[MAGIC, kmain as *const () as u64, COUNT as u64]);
-    // The information is in slot 0, and the images it lists in slots 1 upwards.
+    // The information is in slot 0, the device control in slot 1, and the
+    // images it lists in the slots from 2 upwards.
     for (i, (name, image)) in programs::IMAGES.iter().enumerate() {
         let [low, high] = abi::pack_name(name);
         let entry = HEADER_WORDS + i * ENTRY_WORDS;
@@ -134,21 +139,27 @@ fn start_root(scheduler: &Scheduler) {
             low,
             high,
             image.len() as u64,
-            i as u64 + 1,
+            (IMAGE_SLOTS + i) as u64,
         ]);
     }
     let mut bytes = [0; (HEADER_WORDS + COUNT * ENTRY_WORDS) * 8];
     for (to, word) in bytes.chunks_exact_mut(8).zip(info) {
         to.copy_from_slice(&word.to_le_bytes());
     }
-    let capabilities: [(ObjectId, Rights, u64); COUNT + 1] = core::array::from_fn(|slot| {
-        let bytes: &[u8] = match slot {
-            INFO_SLOT => &bytes,
-            _ => programs::IMAGES[slot - 1].1,
-        };
-        let object = Object::memory_holding(bytes).expect("out of memory for the boot images");
-        (scheduler.create(object), rights::READ, 0)
-    });
+    let capabilities: [(ObjectId, Rights, u64); COUNT + IMAGE_SLOTS] =
+        core::array::from_fn(|slot| {
+            if slot == CONTROL_SLOT {
+                // The authority to ask for devices: there is one.
+                return (scheduler.create(Object::DeviceControl), rights::CONTROL, 0);
+            }
+            let bytes: &[u8] = match slot {
+                INFO_SLOT => &bytes,
+                _ => programs::IMAGES[slot - IMAGE_SLOTS].1,
+            };
+            let object =
+                Object::memory_holding(bytes).expect("out of memory for the boot images");
+            (scheduler.create(object), rights::READ, 0)
+        });
     let budget = scheduler.create(Object::budget(frames::free_count()));
     if let Err(error) = scheduler.spawn("root", programs::ROOT, 0, &capabilities, budget) {
         let _ = writeln!(arch::Console, "[kernel] could not start root: {error}");

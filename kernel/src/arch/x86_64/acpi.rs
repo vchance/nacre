@@ -91,6 +91,56 @@ fn find_madt(rsdp: usize) -> Option<usize> {
     None
 }
 
+/// An I/O APIC, as the MADT lists it.
+#[derive(Clone, Copy)]
+pub struct IoApic {
+    pub address: usize,
+    /// The global system interrupt of its first pin.
+    pub base: u32,
+}
+
+/// A MADT entry that says an ISA interrupt request arrives as another global
+/// system interrupt, or with another polarity or trigger.
+#[derive(Clone, Copy)]
+pub struct Override {
+    pub irq: u8,
+    pub line: u32,
+    pub flags: u16,
+}
+
+/// Calls `apic` with each I/O APIC the MADT lists, and `source` with each
+/// interrupt source override.
+pub fn interrupt_controllers(mut apic: impl FnMut(IoApic), mut source: impl FnMut(Override)) {
+    let _ = (|| -> Option<()> {
+        let madt = find_madt(efi::rsdp())?;
+        let length = table_length(madt, Some(b"APIC"))?;
+        let mut offset = 44;
+        while offset + 2 <= length {
+            let [kind, size] = bytes::<2>(madt + offset)?;
+            let size = size as usize;
+            if size < 2 || offset + size > length {
+                break;
+            }
+            match kind {
+                // I/O APIC: ID, reserved, address, interrupt base.
+                1 if size >= 12 => apic(IoApic {
+                    address: u32_at(madt + offset + 4)? as usize,
+                    base: u32_at(madt + offset + 8)?,
+                }),
+                // Override: bus, source, global interrupt, flags.
+                2 if size >= 10 => source(Override {
+                    irq: bytes::<1>(madt + offset + 3)?[0],
+                    line: u32_at(madt + offset + 4)?,
+                    flags: u16::from_le_bytes(bytes::<2>(madt + offset + 8)?),
+                }),
+                _ => {}
+            }
+            offset += size;
+        }
+        Some(())
+    })();
+}
+
 /// The APIC IDs of the enabled processors other than `boot`, at most
 /// `ids.len()` of them, and how many there are (counting any beyond that).
 /// `None` if the firmware gives no usable table.

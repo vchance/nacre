@@ -24,13 +24,34 @@ static AFFINITY: [AtomicUsize; MAX_CORES] = [const { AtomicUsize::new(0) }; MAX_
 static INTERFACE: [AtomicUsize; MAX_CORES] = [const { AtomicUsize::new(0) }; MAX_CORES];
 
 fn write(address: usize, value: u32) {
+    // In assembly, so that a loop of these cannot become stores that also move
+    // their address on: a hypervisor cannot emulate such a store to a device.
     // SAFETY: GIC registers, mapped as device memory.
-    unsafe { (address as *mut u32).write_volatile(value) };
+    unsafe {
+        core::arch::asm!("str {v:w}, [{a}]", a = in(reg) address, v = in(reg) value,
+            options(nostack, preserves_flags));
+    }
 }
 
-fn read(address: usize) -> u32 {
+/// A byte of the registers that can be written a byte at a time, in assembly
+/// as `write` is.
+fn write_byte(address: usize, value: u8) {
     // SAFETY: as for `write`.
-    unsafe { (address as *const u32).read_volatile() }
+    unsafe {
+        core::arch::asm!("strb {v:w}, [{a}]", a = in(reg) address, v = in(reg) u32::from(value),
+            options(nostack, preserves_flags));
+    }
+}
+
+/// In assembly for the same reason as `write`.
+fn read(address: usize) -> u32 {
+    let value: u32;
+    // SAFETY: as for `write`.
+    unsafe {
+        core::arch::asm!("ldr {v:w}, [{a}]", a = in(reg) address, v = out(reg) value,
+            options(nostack, preserves_flags));
+    }
+    value
 }
 
 fn read64(address: usize) -> u64 {
@@ -106,11 +127,72 @@ pub fn init() {
         // Affinity routing, and group 1 interrupts on. The same bits work with
         // one security state or two.
         write(distributor, 1 << 4 | 1 << 1 | 1);
-        while read(distributor) & 1 << 31 != 0 {
-            core::hint::spin_loop();
-        }
+        wait_for_writes();
     } else {
         write(distributor, 1);
+    }
+    // Every shared interrupt off, at the priority the kernel's own have, until
+    // a program binds it; on GICv3 in group 1, which the cores enable.
+    for first in (32..lines()).step_by(32) {
+        let word = (first / 32) as usize * 4;
+        write(distributor + 0x180 + word, u32::MAX);
+        if v3() {
+            write(distributor + 0x080 + word, u32::MAX);
+        }
+    }
+    for id in 32..lines() {
+        write_byte(distributor + 0x400 + id as usize, 0x80);
+    }
+    if v3() {
+        wait_for_writes();
+    }
+}
+
+/// How many interrupt numbers the distributor has.
+pub fn lines() -> u32 {
+    let typer = read(DISTRIBUTOR.load(Relaxed) + 4);
+    (32 * ((typer & 0x1f) + 1)).min(SPURIOUS)
+}
+
+/// GICv3: waits until the distributor has taken in what was written to it.
+fn wait_for_writes() {
+    while read(DISTRIBUTOR.load(Relaxed)) & 1 << 31 != 0 {
+        core::hint::spin_loop();
+    }
+}
+
+/// Stops shared interrupt `id`. The set-enable and clear-enable registers
+/// change only the bits written, so cores need no lock between them.
+pub fn mask(id: u32) {
+    write(
+        DISTRIBUTOR.load(Relaxed) + 0x180 + (id / 32) as usize * 4,
+        1 << (id % 32),
+    );
+    if v3() {
+        wait_for_writes();
+    }
+}
+
+/// Lets shared interrupt `id` reach the core it is routed to.
+pub fn unmask(id: u32) {
+    write(
+        DISTRIBUTOR.load(Relaxed) + 0x100 + (id / 32) as usize * 4,
+        1 << (id % 32),
+    );
+}
+
+/// Sends shared interrupt `id` to `core`.
+pub fn route(id: u32, core: usize) {
+    let distributor = DISTRIBUTOR.load(Relaxed);
+    if v3() {
+        let affinity = AFFINITY[core].load(Relaxed) as u64 & 0xff_00ff_ffff;
+        // SAFETY: the routing register of a shared interrupt, 8-byte aligned.
+        unsafe {
+            ((distributor + 0x6000 + 8 * id as usize) as *mut u64).write_volatile(affinity);
+        }
+    } else {
+        let target = INTERFACE[core].load(Relaxed) as u8;
+        write_byte(distributor + 0x800 + id as usize, target);
     }
 }
 
@@ -158,8 +240,7 @@ pub fn start_core(core: usize, ids: &[u32]) {
         let mask = ids.iter().fold(0, |m, id| m | 1 << id);
         write(sgi + 0x80, read(sgi + 0x80) | mask);
         for &id in ids {
-            // SAFETY: the priority registers are byte accessible.
-            unsafe { ((sgi + 0x400 + id as usize) as *mut u8).write_volatile(0x80) };
+            write_byte(sgi + 0x400 + id as usize, 0x80);
         }
         write(sgi + 0x100, mask);
         // SAFETY: this core's CPU interface registers only.
@@ -187,8 +268,7 @@ pub fn start_core(core: usize, ids: &[u32]) {
         INTERFACE[core].store(if mine != 0 { mine } else { 1 << core } as usize, Relaxed);
         write(distributor + 0x100, ids.iter().fold(0, |m, id| m | 1 << id));
         for &id in ids {
-            // SAFETY: the priority registers are byte accessible.
-            unsafe { ((distributor + 0x400 + id as usize) as *mut u8).write_volatile(0x80) };
+            write_byte(distributor + 0x400 + id as usize, 0x80);
         }
         // Accept every priority, then turn the CPU interface on.
         write(cpu + 0x004, 0xff);

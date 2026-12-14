@@ -79,24 +79,24 @@ use crate::sync::atomic::Ordering::{Acquire, Relaxed, Release};
 use crate::sync::atomic::{AtomicU64, fence};
 
 /// The version of the layout of the structures below.
-pub const LAYOUT_VERSION: u32 = 2;
+pub const LAYOUT_VERSION: u32 = 3;
 
 /// How many cores have counters. A machine with more cores than this cannot
 /// run the kernel (`Scheduler::new` checks).
 pub const CORES: usize = if cfg!(loom) { 4 } else { 8 };
 
 /// How many system call numbers have a counter: the numbers below this have
-/// one each (the last used is `abi::call::DOMAIN_INFO`, 28, and the rest are
+/// one each (the last used is `abi::call::INTERRUPT_ACK`, 33, and the rest are
 /// room for more), and any other number is counted in `UNKNOWN_CALL`. Adding
 /// a call above the last bucket means raising this and `LAYOUT_VERSION`.
-pub const CALLS: usize = 32;
+pub const CALLS: usize = 40;
 /// The bucket of a number that is not a system call.
 pub const UNKNOWN_CALL: usize = CALLS - 1;
-const _: () = assert!((abi::call::DOMAIN_INFO as usize) < UNKNOWN_CALL);
+const _: () = assert!((abi::call::INTERRUPT_ACK as usize) < UNKNOWN_CALL);
 
 /// The bucket system call `number` is counted in.
 pub fn bucket(number: u64) -> usize {
-    if number <= abi::call::DOMAIN_INFO {
+    if number <= abi::call::INTERRUPT_ACK {
         number as usize
     } else {
         UNKNOWN_CALL
@@ -138,7 +138,7 @@ fn get(word: &AtomicU64) -> u64 {
 }
 
 /// What a core has counted for one thread, in the layout a reader sees. One
-/// per thread per core, and 5 cache lines long.
+/// per thread per core, and 6 cache lines long.
 #[repr(C, align(64))]
 pub struct ThreadSlot {
     /// The generation of the thread these counts are of.
@@ -249,11 +249,11 @@ pub struct CoreSlot {
 #[cfg(not(loom))]
 const _: () = {
     // The layout a reader relies on, version 1.
-    assert!(core::mem::size_of::<ThreadSlot>() == 320);
+    assert!(core::mem::size_of::<ThreadSlot>() == 384);
     assert!(core::mem::size_of::<DomainSlot>() == 64);
     assert!(core::mem::size_of::<KernelSlot>() == 64);
     assert!(core::mem::size_of::<CoreSlot>() == 64);
-    assert!(core::mem::size_of::<ThreadCounters>() == 64 + CORES * 320);
+    assert!(core::mem::size_of::<ThreadCounters>() == 64 + CORES * 384);
     assert!(core::mem::size_of::<DomainCounters>() == 64 + CORES * 64);
     assert!(core::mem::align_of::<ThreadSlot>() == 64);
     assert!(core::mem::offset_of!(ThreadSlot, syscalls) == 64);

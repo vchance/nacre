@@ -1,13 +1,14 @@
 //! The root task: the one program the kernel starts (docs/domains.md, "Root
-//! task"). It holds the embedded images and a budget of all free memory, first
-//! checks that it can lend a child an endpoint, take it back and end it, then
-//! starts every other program and wires them together, and exits.
+//! task"). It holds the embedded images, the device control and a budget of all
+//! free memory. It first checks that it can lend a child an endpoint, take it
+//! back and end it, then runs the serial test driver to its end, then starts
+//! every other program and wires them together, and exits.
 #![no_std]
 #![no_main]
 
-use abi::boot::{ENTRY_WORDS, HEADER_WORDS, INFO_SLOT, MAGIC, MAX_IMAGES};
+use abi::boot::{CONTROL_SLOT, ENTRY_WORDS, HEADER_WORDS, INFO_SLOT, MAGIC, MAX_IMAGES};
 use user::link::lodger::{HELLO, LOAN, REPORT, TAKEN};
-use user::rights::{ALL, GRANT, RECEIVE, SEND, SPEND};
+use user::rights::{ALL, CONTROL, GRANT, RECEIVE, SEND, SPEND};
 use user::spawn::{Give, Program, spawn};
 use user::{
     BUDGET, Error, Message, allocate, clock, create_endpoint, create_notification, create_reply,
@@ -187,6 +188,30 @@ fn lodger(boot: &Boot) -> Result<(), &'static str> {
     Ok(())
 }
 
+/// Runs the serial test driver, which is lent the device control, to its end:
+/// it takes the serial port, is woken by its interrupts and is ended by the
+/// kernel for touching the port after giving it up (docs/devices.md). Before
+/// the other programs, so that it needs no domain slot of its own among them.
+fn serial(boot: &Boot) -> Result<(), &'static str> {
+    let control = [give(CONTROL_SLOT as u64, 0, CONTROL, 0)];
+    let child = start(boot, "serial", 0, &control, PAGES).ok_or("no serial driver")?;
+    let give_up = clock() + PATIENCE;
+    loop {
+        let info = domain_info(child).map_err(|_| "no information")?;
+        if info.state == abi::domain::state::ENDED {
+            if info.how != abi::domain::how::FAULT {
+                return Err("the serial driver was not ended for touching its port");
+            }
+            break;
+        }
+        if clock() > give_up {
+            let _ = domain_end(child);
+            return Err("the serial driver did not end");
+        }
+    }
+    delete(child).map_err(|_| "could not delete")
+}
+
 /// What the programs are wired with: the slots of this program's objects.
 struct Wires {
     channel: u64,
@@ -218,6 +243,9 @@ fn main(_: usize) {
     match lodger(&boot) {
         Ok(()) => println!("root: lodger was lent an endpoint, had it revoked and was ended"),
         Err(what) => println!("root: WRONG, {what}"),
+    }
+    if let Err(what) = serial(&boot) {
+        println!("root: WRONG, {what}");
     }
     let w = match wires() {
         Ok(wires) => wires,

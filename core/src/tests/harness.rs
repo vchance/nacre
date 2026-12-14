@@ -105,6 +105,11 @@ impl Rig {
         id
     }
 
+    /// The device control.
+    pub fn control(&mut self) -> ObjectId {
+        self.kept(Object::DeviceControl)
+    }
+
     pub fn endpoint(&mut self) -> ObjectId {
         self.kept(Object::endpoint())
     }

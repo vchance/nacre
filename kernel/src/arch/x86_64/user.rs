@@ -17,7 +17,7 @@ use crate::trap::Trap;
 
 use super::exception::{Frame, SYSTEM_CALL, USER_CODE_SELECTOR, USER_DATA_SELECTOR, decode};
 use super::smp::MAX_CORES;
-use super::{fpu, timer};
+use super::{fpu, ioapic, timer};
 
 global_asm!(include_str!("user.s"));
 
@@ -127,6 +127,7 @@ pub fn run(context: &mut Context) -> Trap {
             args: ARGUMENTS.map(|register| registers[register]),
         },
         timer::VECTOR | timer::KICK => Trap::Interrupt,
+        vector if ioapic::line_of(vector).is_some() => Trap::Interrupt,
         _ => Trap::Fault(decode(frame)),
     }
 }

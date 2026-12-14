@@ -37,6 +37,9 @@
 
 use core::fmt;
 
+mod devices;
+use devices::{Claim, DEVICE_SLOTS, Line, NO_LINE};
+
 use crate::arch::Arch;
 use crate::cap::{self, Capability, Kind, ObjectId, Rights, rights};
 use crate::elf;
@@ -50,7 +53,7 @@ use crate::name::Name;
 use crate::object::{ChargeError, Object, Objects, Slot};
 use crate::space::{AddressSpace, MapError, USER_BASE, USER_END};
 use crate::sync::atomic::Ordering::{Acquire, Relaxed, Release};
-use crate::sync::atomic::AtomicBool;
+use crate::sync::atomic::{AtomicBool, AtomicU32};
 use crate::sync::{Guard, SpinLock, array_of, rank};
 use crate::timer::NEVER;
 
@@ -128,6 +131,29 @@ pub trait Host: Arch {
     /// a moment before has it in hand, and `Scheduler::admit` tells that core
     /// the thread is gone. It may be called with locks held.
     fn dequeue(thread: ThreadId) -> Option<Run<Self::Context>>;
+
+    // What devices need of the machine (`docs/devices.md`). All may be called
+    // with locks held.
+
+    /// Whether a program may be given the `bytes` of physical memory at
+    /// `base`: only registers of devices the machine knows cannot write
+    /// memory, and none the kernel drives.
+    fn device_memory_allowed(base: usize, bytes: usize) -> bool;
+    /// Whether a program may be given interrupt line `line`.
+    fn interrupt_allowed(line: u32) -> bool;
+    /// Whether the machine has I/O ports.
+    fn has_ports() -> bool;
+    /// Whether a program may be given the `count` ports from `first`.
+    fn ports_allowed(first: u16, count: u16) -> bool;
+    /// Stops `line` from interrupting.
+    fn mask_line(line: u32);
+    /// Lets `line` interrupt, on the core it is routed to.
+    fn unmask_line(line: u32);
+    /// Sends `line`'s interrupts to `core`.
+    fn route_line(line: u32, core: usize);
+    /// Domain `domain` can reach the ports in `ranges`, as (first, count), and
+    /// no others. Returns only when no core can reach any other port for it.
+    fn set_ports(domain: usize, ranges: &[(u16, u16)]);
 }
 
 /// What brought a thread back to the kernel, apart from the timer, which is
@@ -444,7 +470,7 @@ fn is_budget<H: Host>(object: &Object<H>) -> bool {
 }
 
 fn is_memory<H: Host>(object: &Object<H>) -> bool {
-    matches!(object, Object::Memory { .. })
+    matches!(object, Object::Memory { .. } | Object::DeviceMemory { .. })
 }
 
 fn is_thread<H: Host>(object: &Object<H>) -> bool {
@@ -520,6 +546,11 @@ pub struct Global<H: Host> {
     /// Which endpoints have been closed (their count fell from some to none).
     /// A closed endpoint never opens again: see `note_received`.
     closed: [bool; ENDPOINTS],
+    /// What each device slot's object has to itself, so nothing else can be
+    /// given the same.
+    devices: [Option<Claim>; DEVICE_SLOTS],
+    /// Per domain: the device slots whose ports it can reach, a bit each.
+    port_masks: [u64; MAX_DOMAINS],
 }
 
 pub struct Scheduler<H: Host> {
@@ -533,6 +564,11 @@ pub struct Scheduler<H: Host> {
     endpoints: [SpinLock<Endpoint>; ENDPOINTS],
     notifications: [SpinLock<Notification>; NOTIFICATIONS],
     replies: [SpinLock<ReplyObject>; REPLIES],
+    /// Each device slot's interrupt line, if it is one, under its own lock.
+    lines: [SpinLock<Line>; DEVICE_SLOTS],
+    /// The line in each slot, so that delivery finds it without the global
+    /// lock.
+    line_numbers: [AtomicU32; DEVICE_SLOTS],
     /// Who waits where, each thread's link under a lock of its own; see `ipc`.
     threads: Threads<MAX_THREADS>,
     /// Set while every domain is being ended: no thread is queued again, since
@@ -571,12 +607,16 @@ macro_rules! scheduler_body {
                 reply_slots: Slots::new(),
                 receivers: [0; ENDPOINTS],
                 closed: [false; ENDPOINTS],
+                devices: [None; DEVICE_SLOTS],
+                port_masks: [0; MAX_DOMAINS],
             }),
             domains: array_of!(MAX_DOMAINS, Domain::new()),
             records: array_of!(MAX_THREADS, SpinLock::new(Thread::new())),
             endpoints: array_of!(ENDPOINTS, SpinLock::new(Endpoint::new())),
             notifications: array_of!(NOTIFICATIONS, SpinLock::new(Notification::new())),
             replies: array_of!(REPLIES, SpinLock::new(ReplyObject::new())),
+            lines: array_of!(DEVICE_SLOTS, SpinLock::new(Line::new())),
+            line_numbers: array_of!(DEVICE_SLOTS, AtomicU32::new(NO_LINE)),
             threads: Threads::new(),
             ending_all: AtomicBool::new(false),
             metrics: Metrics::new(),
@@ -729,7 +769,11 @@ impl<H: Host> Scheduler<H> {
     /// off while the queues were looked at is not missed.
     pub fn end_if_stuck(&self, quiescent: impl FnOnce() -> bool, why: fmt::Arguments) -> bool {
         let mut slow = self.lock_slow(None);
-        if self.has_deadlines() || !quiescent() || self.has_deadlines() {
+        if self.has_armed_interrupts()
+            || self.has_deadlines()
+            || !quiescent()
+            || self.has_deadlines()
+        {
             return false;
         }
         slow.view().end_all(why);
@@ -749,6 +793,16 @@ impl<H: Host> Scheduler<H> {
         locked.g.reply_slots = Slots::new();
         locked.g.receivers = [0; ENDPOINTS];
         locked.g.closed = [false; ENDPOINTS];
+        locked.g.devices = [None; DEVICE_SLOTS];
+        locked.g.port_masks = [0; MAX_DOMAINS];
+        for (number, line) in self.line_numbers.iter().zip(&self.lines) {
+            number.store(NO_LINE, Release);
+            let mut line = line.lock();
+            if line.number != NO_LINE {
+                H::mask_line(line.number);
+            }
+            *line = Line::new();
+        }
         for d in 0..MAX_DOMAINS {
             *locked.tables[d] = cap::Table::new();
         }
@@ -838,7 +892,9 @@ impl<H: Host> Scheduler<H> {
         let capability = source.derive(locked.g.last_id, keep);
         locked.g.objects.acquire(source.object);
         locked.note_received(&capability);
-        locked.tables[to].insert(capability).expect("room") as u64
+        let slot = locked.tables[to].insert(capability).expect("room");
+        locked.note_ports(to, capability.kind);
+        slot as u64
     }
 
     /// The current `ThreadId` of the thread in slot `t`. For the test rigs,
@@ -1300,6 +1356,7 @@ impl<H: Host> Scheduler<H> {
                 self.answer(i, version());
                 Flow::Ran
             }
+            call::INTERRUPT_ACK => self.interrupt_ack(i, args[0]),
             _ => {
                 let mut slow = self.lock_slow(Some(i));
                 slow.view().syscall(i, number, args)
@@ -2201,6 +2258,7 @@ impl<H: Host> Locked<'_, '_, H> {
                 *reply = ReplyObject::new();
                 self.g.reply_slots.give_back(slot);
             }
+            Kind::DeviceMemory | Kind::Interrupt | Kind::Ports => self.free_device(kind, slot),
             // A thread's record and a domain's state are the scheduler's, not
             // pools the object took a slot of: they keep their slots until the
             // thread or domain ends.
@@ -2267,6 +2325,7 @@ impl<H: Host> Locked<'_, '_, H> {
         let core = domain % self.g.cores;
         self.install_domain(domain, Name::new(name), budget, space, charged, None);
         *self.tables[domain] = table;
+        self.note_ports(domain, Kind::Ports);
         // A new use of the slot: stale references to its last thread (a
         // `park` or a deadline that was still on its way) stop matching.
         let generation = self.s.thread(thread).generation + 1;
@@ -2540,6 +2599,10 @@ impl<H: Host> Locked<'_, '_, H> {
                 Ok(id) => self.thread_stop(t, d, id),
                 Err(status) => Err(status),
             },
+            call::DEVICE_MEMORY => self.device_memory(d, a, b, c),
+            call::INTERRUPT_CREATE => self.interrupt_create(d, a, b),
+            call::PORTS_CREATE => self.ports_create(d, a, b, c),
+            call::INTERRUPT_BIND => self.interrupt_bind(t, d, a, b, c),
             call::MAP => self.map(d, a, b),
             call::REVOKE => self.revoke(d, a),
             call::ALLOCATE => self.allocate(d, a, b),
@@ -2656,6 +2719,7 @@ impl<H: Host> Locked<'_, '_, H> {
         self.tables[e]
             .insert_at(there, capability)
             .map_err(status_of)?;
+        self.note_ports(e, capability.kind);
         self.s.metrics.given(e);
         DONE
     }
@@ -2891,6 +2955,7 @@ impl<H: Host> Locked<'_, '_, H> {
                 // Moved, not made or deleted: a `RECEIVE` capability stays
                 // counted, and the endpoint never sees a moment with none.
                 self.tables[from].remove(transfer.slot as usize);
+                self.note_ports(from, source.kind);
                 source
             } else {
                 self.g.objects.acquire(source.object);
@@ -2902,6 +2967,7 @@ impl<H: Host> Locked<'_, '_, H> {
             let slot = self.tables[to]
                 .insert(capability)
                 .expect("checked by can_take");
+            self.note_ports(to, capability.kind);
             landed[k] = Some(slot as u64);
         }
         pack_slots(landed)
@@ -2956,7 +3022,15 @@ impl<H: Host> Locked<'_, '_, H> {
         if address % PAGE != 0 || address < USER_BASE || end > USER_END {
             return Err(status::BAD_ADDRESS);
         }
-        let kind = if asked & rights::WRITE != 0 {
+        // Device registers are mapped uncached, and are never executable: the
+        // capability has no execute right to ask for.
+        let kind = if matches!(object, Object::DeviceMemory { .. }) {
+            if asked & rights::WRITE != 0 {
+                Access::Device
+            } else {
+                Access::DeviceReadOnly
+            }
+        } else if asked & rights::WRITE != 0 {
             Access::Data
         } else if asked & rights::EXECUTE != 0 {
             Access::Code
@@ -3102,6 +3176,7 @@ impl<H: Host> Locked<'_, '_, H> {
         let slot = self.tables[d]
             .insert(capability)
             .map_err(status_of)?;
+        self.note_ports(d, capability.kind);
         Ok(Some(short([status::OK, slot as u64, 0, 0])))
     }
 
@@ -3180,7 +3255,7 @@ impl<H: Host> Locked<'_, '_, H> {
         // What `MAP_INTO` derived from it in other domains: with the
         // capabilities between gone, each is now its direct child.
         for d in 0..MAX_DOMAINS {
-            self.unmap_where(d, |tie| tie == Tie::Derived(Some(root)));
+            self.unmap_where(d, |m| m.tie == Tie::Derived(Some(root)));
         }
         Ok(Some(short([status::OK, deleted, 0, 0])))
     }
@@ -3263,6 +3338,20 @@ impl<H: Host> Locked<'_, '_, H> {
             return;
         };
         self.unmap_through(d, capability.id);
+        match capability.kind {
+            Kind::Interrupt => self.unbind_through(capability.slot, capability.id),
+            Kind::Ports => self.note_ports(d, capability.kind),
+            // The last capability to device memory takes every mapping of it
+            // with it, `MAP_INTO`'s in other domains among them.
+            Kind::DeviceMemory => {
+                if !self.tables.iter().any(|t| t.holds(capability.object)) {
+                    for e in 0..MAX_DOMAINS {
+                        self.unmap_where(e, |m| m.object == capability.object);
+                    }
+                }
+            }
+            _ => {}
+        }
         for table in self.tables.iter_mut() {
             table.reparent(capability.id, capability.parent);
         }
@@ -3326,16 +3415,16 @@ impl<H: Host> Locked<'_, '_, H> {
 
     /// Removes every mapping domain `d` made through the capability `id`.
     fn unmap_through(&mut self, d: usize, id: u64) {
-        self.unmap_where(d, |tie| tie == Tie::Capability(id));
+        self.unmap_where(d, |m| m.tie == Tie::Capability(id));
     }
 
-    /// Removes every mapping of domain `d` whose tie `gone` picks.
-    fn unmap_where(&mut self, d: usize, gone: impl Fn(Tie) -> bool) {
+    /// Removes every mapping of domain `d` that `gone` picks.
+    fn unmap_where(&mut self, d: usize, gone: impl Fn(&Mapping) -> bool) {
         for k in 0..MAX_MAPPINGS {
             let Some(domain) = self.g.domains[d].as_mut() else {
                 return;
             };
-            let Some(mapping) = domain.mappings[k].filter(|m| gone(m.tie)) else {
+            let Some(mapping) = domain.mappings[k].filter(|m| gone(m)) else {
                 continue;
             };
             for page in 0..mapping.pages {
