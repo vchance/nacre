@@ -1,0 +1,167 @@
+//! What must hold whatever a console is sent and whatever is typed. Shared by
+//! the property tests and the fuzz target.
+
+use abi::info;
+use console::protocol::{DATA, Message, PROTOCOL, Reply, Request, Size};
+use console::shell::{Shell, System};
+use console::{Console, LineDiscipline, QUEUE, Read, Ring};
+
+/// A system that accepts everything and keeps nothing.
+pub struct Quiet;
+
+impl core::fmt::Write for Quiet {
+    fn write_str(&mut self, _: &str) -> core::fmt::Result {
+        Ok(())
+    }
+}
+
+impl System for Quiet {
+    fn program(&self, index: usize) -> Option<&str> {
+        ["a", "a-name-longer-than-the-shell-keeps-éééééé"]
+            .get(index)
+            .copied()
+    }
+    fn running(&mut self, each: &mut dyn FnMut(u32, &str)) {
+        for n in 0..40 {
+            each(n, "éééééééééééééééééééé");
+        }
+    }
+    fn run(&mut self, _: &str) -> Result<u32, console::shell::RunError> {
+        Ok(1)
+    }
+    fn end(&mut self, _: u32) -> Result<(), console::shell::EndError> {
+        Ok(())
+    }
+    fn stats(&mut self) -> core::fmt::Result {
+        Ok(())
+    }
+}
+
+/// Decoding takes any message; what it accepts has exactly one encoding.
+pub fn decoding(message: &Message) {
+    let label_only = Message {
+        info: message.info & info::LABEL,
+        ..*message
+    };
+    if let Ok(request) = Request::decode(message) {
+        assert_eq!(request.encode(), label_only);
+    }
+    if let Ok(reply) = Reply::decode(message) {
+        assert_eq!(reply.encode(), label_only);
+    }
+}
+
+fn check_reply(reply: Option<Reply>) {
+    if let Some(reply) = reply {
+        assert_eq!(Reply::decode(&reply.encode()), Ok(reply));
+    }
+}
+
+/// A message made of fuzz bytes, most of them close to a valid one.
+pub fn message(bytes: &[u8]) -> Message {
+    let mut b = [0u8; 40];
+    let n = bytes.len().min(40);
+    b[..n].copy_from_slice(&bytes[..n]);
+    let word = |i: usize| u64::from_le_bytes(b[8 * i..8 * i + 8].try_into().unwrap());
+    let mut message = Message {
+        info: word(4),
+        words: [word(0), word(1), word(2), word(3)],
+        caps: b[39] >> 6,
+    };
+    // The low bits of the last byte of the label word choose how much of the
+    // label and of word 0 to make sensible.
+    if b[38] & 1 != 0 {
+        message.info = PROTOCOL << 16 | (message.info & 0x87) | (message.info & 0x300);
+    }
+    if b[38] & 2 != 0 {
+        message.words[0] %= DATA as u64 + 2;
+        message.caps &= 1;
+    }
+    message
+}
+
+/// Runs a console from a script of messages, typed bytes and drains.
+pub fn session(script: &[u8]) {
+    let mut console: Console<u8> = Console::new(Size {
+        rows: 24,
+        columns: 80,
+    });
+    let mut tx: Ring<u8, 64> = Ring::new_with(0);
+    let mut shell = Shell::new();
+    let mut alone = LineDiscipline::new();
+    let mut waiting = false;
+    let mut rest = script;
+    while let Some((&action, after)) = rest.split_first() {
+        rest = after;
+        match action % 8 {
+            0 => {
+                let take = rest.len().min(40);
+                let m = message(&rest[..take]);
+                rest = &rest[take..];
+                decoding(&m);
+                let cap = (m.caps == 1).then_some(action);
+                let handled = console.handle(&m, cap, &mut |b| tx.push_all(b));
+                check_reply(handled.reply);
+                check_reply(handled.reader);
+                let was = waiting;
+                if handled.reader.is_some() {
+                    assert!(was);
+                    waiting = false;
+                }
+                if handled.reply.is_none() {
+                    assert!(!waiting);
+                    waiting = true;
+                }
+            }
+            1 => while tx.pop().is_some() {},
+            2 => {
+                let size = Size {
+                    rows: u16::from(action),
+                    columns: 80,
+                };
+                console.resized(size);
+            }
+            3 => {
+                if let Some(Read::Data(data)) = alone.read(usize::from(action >> 3)) {
+                    assert!(!data.is_empty() && data.len() <= DATA);
+                    shell.input(data.as_bytes(), &mut Quiet).unwrap();
+                }
+            }
+            _ => {
+                let byte = match action % 8 {
+                    4 => b'\n',
+                    _ => rest.first().copied().unwrap_or(action),
+                };
+                rest = rest.get(1..).unwrap_or(&[]);
+                let typed = console.typed(byte, &mut |b| tx.push_all(b));
+                check_reply(typed.reader);
+                if typed.reader.is_some() {
+                    assert!(waiting);
+                    waiting = false;
+                }
+                let mut echoed = 0;
+                alone.input(byte, &mut |b| {
+                    echoed += b.len();
+                    action & 0x80 == 0
+                });
+                // Kill line erases the most: three bytes a character.
+                assert!(echoed <= 3 * console::LINE);
+                assert!(alone.editing().len() <= console::LINE);
+                if action & 0x40 != 0 {
+                    let mut mode = alone.mode();
+                    mode.raw = !mode.raw;
+                    alone.set_mode(mode);
+                }
+            }
+        }
+        assert_eq!(console.is_reading(), waiting);
+        assert!(tx.len() <= 64);
+    }
+    // Everything queued comes out, and no more than the queue holds.
+    let mut reads = 0;
+    while alone.read(DATA).is_some() {
+        reads += 1;
+        assert!(reads <= QUEUE);
+    }
+    assert!(!alone.has_input());
+}

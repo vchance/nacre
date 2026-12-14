@@ -84,3 +84,42 @@ Per interrupt capability: interrupts delivered.
 4. After IOMMU support (or, on hardware with no IOMMU, the trusted-DMA boot
    option, docs/devices.md):
    `virtio-console`, then network. Screen and keyboard when USB is built.
+
+## As built
+
+The `console` crate (no heap, no `unsafe`, no system calls, host-tested) holds
+the protocol, the line discipline, one console's server state, 16550 and PL011
+drivers over a register-access trait, and the shell core. No program uses it
+yet.
+
+**Messages.** The label is `0x434f << 16 | error << 8 | operation`; a reply
+sets bit 7 of the operation. Unused words, bytes and bits are zero, and a
+message where one is not is refused.
+
+| operation | request | reply |
+|---|---|---|
+| 1 write | length, up to 24 bytes | bytes taken |
+| 2 read | most bytes wanted, 1..=24 | length \| flags << 32 (1 end of input, 2 interrupted), bytes |
+| 3 mode | bit 0 raw, bit 1 echo | the mode before |
+| 4 size | | rows, columns |
+| 5 watch | interrupt bits, size bits; the notification's capability unless both are 0 | |
+| 6 reset | | |
+
+Errors: 1 malformed, 2 another read is waiting, 3 cancelled by a reset.
+
+**Choices made here.**
+
+- Line mode: `\r`, `\n` and `\r\n` end a line; Backspace and Delete erase a
+  character, Ctrl-U the line; Ctrl-C discards the line and interrupts; Ctrl-D
+  ends the input, or ends a line without `\n`. Escape sequences are ignored.
+  Output `\n` becomes `\r\n`.
+- Raw mode passes every byte, Ctrl-C among them: there is no interrupt. Open
+  for the owner, since a program in raw mode then cannot be interrupted.
+- A line is at most 256 bytes and unread input 1024. What does not fit is
+  dropped and counted.
+- The interrupt ends a waiting read (flag 2); with none waiting it signals the
+  last watch registered. After taking a console back, a parent registers
+  its watch again.
+- Reset may be sent by any holder: it only restores defaults. It drops the
+  watch and cancels a waiting read, and keeps unread input.
+- Short data only: the bulk rings of section 3 are not built.

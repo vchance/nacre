@@ -1,0 +1,11 @@
+[package]
+name = "console"
+version = "0.1.0"
+edition = "2024"
+description = "The console protocol, line discipline, UART drivers and shell core (docs/terminal.md)."
+
+[dependencies]
+abi = { path = "../abi" }
+
+[dev-dependencies]
+proptest = "1"
