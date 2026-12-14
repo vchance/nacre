@@ -3,6 +3,7 @@
 //! for an address to be written, as on a Raspberry Pi 4.
 
 use core::arch::{asm, global_asm};
+use core::fmt::Write as _;
 use core::mem::offset_of;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 
@@ -91,8 +92,9 @@ const NO_CORE: u64 = u64::MAX;
 
 /// Each core's MPIDR affinity, by core number, as `build_core_table` made it
 /// from the device tree: the boot core is core 0 and the rest follow in tree
-/// order. Written once by core 0 before any other core starts; read without a
-/// lock, by `core_id` and by `secondary_spin_entry`.
+/// order. Written only by core 0: by `build_core_table`, and by `drop_core`
+/// for a core that would not start, which moves entries of cores not started
+/// yet only. Read without a lock, by `core_id` and by `secondary_spin_entry`.
 #[unsafe(no_mangle)]
 static CORE_MPIDR: [AtomicU64; MAX_CORES] = [const { AtomicU64::new(NO_CORE) }; MAX_CORES];
 
@@ -135,6 +137,28 @@ pub fn build_core_table() {
             next += 1;
         }
     });
+}
+
+/// Takes core `core`, which would not start, out of the table, so that the
+/// numbers of the cores that run have no gap: the kernel counts them and uses
+/// 0..count. Only the entries after it move, and none of those cores has been
+/// started, so no core's number changes under it.
+fn drop_core(core: usize) {
+    for i in core..MAX_CORES {
+        let next = CORE_MPIDR
+            .get(i + 1)
+            .map_or(NO_CORE, |entry| entry.load(Relaxed));
+        CORE_MPIDR[i].store(next, Relaxed);
+    }
+    clean_core_table();
+}
+
+/// Writes the table out to memory, for cores that start with their caches off.
+fn clean_core_table() {
+    clean(
+        (&raw const CORE_MPIDR) as usize,
+        size_of::<[AtomicU64; MAX_CORES]>(),
+    );
 }
 
 unsafe extern "C" {
@@ -208,15 +232,14 @@ pub fn spin_tables(mut visit: impl FnMut(usize)) {
 }
 
 /// Core 0, once: starts every other core the machine has, up to `MAX_CORES`,
-/// and returns how many cores run in all.
+/// and returns how many cores run in all. Their numbers are 0 to that, less
+/// one: a core the firmware refuses to start gives its number to the next.
+/// A core released from a spin table cannot report failure.
 pub fn start_cores() -> usize {
     let tree = paging::device_tree();
     SMC.store(fdt::psci_smc(tree) == Some(true), Relaxed);
     // Cores that start with their caches off read the table from memory.
-    clean(
-        (&raw const CORE_MPIDR) as usize,
-        size_of::<[AtomicU64; MAX_CORES]>(),
-    );
+    clean_core_table();
     let mut cores = 1;
     let mut started = [false; MAX_CORES];
     fdt::cpus(tree, |affinity, start| {
@@ -258,6 +281,12 @@ pub fn start_cores() -> usize {
         if ok {
             started[core] = true;
             cores += 1;
+        } else {
+            let _ = writeln!(
+                super::Console,
+                "core with affinity {affinity:#x} did not start"
+            );
+            drop_core(core);
         }
     });
     cores
