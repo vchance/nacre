@@ -85,14 +85,25 @@ pub fn test_pan() {
 }
 
 /// Whether speculation could let a program read kernel memory through the
-/// shared tables (Meltdown). The CPU says it cannot with CSV3; older Arm cores
-/// predate that field, so cores Arm's published list of speculative processor
-/// vulnerabilities gives as not affected by variant 3 are also accepted. Arm's
-/// Cortex-A75 is affected, and has no CSV3, so the kernel refuses to boot on it
-/// rather than carry a second page-table scheme (ARCHITECTURE.md, section 4).
-/// Other cores boot with the answer as information. Qualcomm's Falkor is
-/// believed affected too but is not listed here: not confirmed against Arm's
-/// or Linux's lists.
+/// shared tables (Meltdown, "variant 3"). A core is accepted if it says it
+/// cannot with CSV3 (ID_AA64PFR0_EL1 bits 63:60), or it is on a list of cores
+/// that predate that field and are known unaffected. Anything else is refused:
+/// the kernel has no page-table isolation (ARCHITECTURE.md, section 4), and
+/// Linux, which has it, turns it on for every such core. Called on every core.
+///
+/// The list is Linux's `kpti_safe_list` in `unmap_kernel_at_el0`,
+/// arch/arm64/kernel/cpufeature.c, with the part numbers of
+/// arch/arm64/include/asm/cputype.h (torvalds/linux master at 0c2bc7e77f8a,
+/// read 2026-12-14), plus Cortex-A76, Neoverse N1 and Cortex-A77, which
+/// speed47/spectre-meltdown-checker gives as unaffected from Arm's advisory and
+/// which report CSV3 anyway. Arm's own page was not readable when this was
+/// checked.
+///
+/// So refused, among others: Cortex-A75 (affected by Arm's account); Qualcomm
+/// Kryo 3XX Gold (0x51/0x802) and Falkor (0x51/0xc00), which Linux does not
+/// list; no vendor statement about Falkor was found. Falkor v1 (0x51/0x800)
+/// has the part number Linux lists as Kryo 2XX Gold, and is accepted as Linux
+/// accepts it.
 pub fn meltdown() -> &'static str {
     let pfr0: u64;
     // SAFETY: reading an ID register.
@@ -102,18 +113,40 @@ pub fn meltdown() -> &'static str {
     unsafe { asm!("mrs {}, midr_el1", out(reg) midr, options(nomem, nostack)) };
     let implementer = midr >> 24 & 0xff;
     let part = midr >> 4 & 0xfff;
-    // Cortex-A35, A53, A55, A57, A72, A73, A76, N1, A77.
-    const UNAFFECTED: [u64; 9] = [
-        0xd04, 0xd03, 0xd05, 0xd07, 0xd08, 0xd09, 0xd0b, 0xd0c, 0xd0d,
+    // By implementer (MIDR bits 31:24) and part number (bits 15:4).
+    const UNAFFECTED: [(u64, u64); 18] = [
+        // Arm: A35, A53, A55, A57, A72, A73, A76, N1, A77.
+        (0x41, 0xd04),
+        (0x41, 0xd03),
+        (0x41, 0xd05),
+        (0x41, 0xd07),
+        (0x41, 0xd08),
+        (0x41, 0xd09),
+        (0x41, 0xd0b),
+        (0x41, 0xd0c),
+        (0x41, 0xd0d),
+        // Broadcom: Brahma B53, Vulcan. Cavium: ThunderX2.
+        (0x42, 0x100),
+        (0x42, 0x516),
+        (0x43, 0x0af),
+        // HiSilicon TSV110. NVIDIA Carmel.
+        (0x48, 0xd01),
+        (0x4e, 0x004),
+        // Qualcomm: Kryo 2XX Gold and Silver, 3XX Silver, 4XX Silver.
+        (0x51, 0x800),
+        (0x51, 0x801),
+        (0x51, 0x803),
+        (0x51, 0x805),
     ];
     if pfr0 >> 60 != 0 {
         "not affected (CSV3)"
-    } else if implementer == 0x41 && UNAFFECTED.contains(&part) {
+    } else if UNAFFECTED.contains(&(implementer, part)) {
         "not affected (known core)"
-    } else if implementer == 0x41 && part == 0xd0a {
-        panic!("meltdown: Cortex-A75 is affected and has no CSV3; no page-table isolation");
     } else {
-        "CPU does not say it is immune; no page-table isolation yet"
+        panic!(
+            "meltdown: this core (implementer {implementer:#x}, part {part:#x}) has no CSV3 and \
+             is not known unaffected; the kernel has no page-table isolation"
+        );
     }
 }
 
