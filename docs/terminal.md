@@ -1,6 +1,7 @@
 # Consoles and terminal access
 
-Status: agreed with the owner, 2026-12-14. Steps 1 to 3 of section 6 built.
+Status: agreed with the owner, 2026-12-14. Steps 1 to 3 of section 6 built,
+and a screen and PS/2 keyboard on x86-64 ("As built").
 
 ## 1. Model
 
@@ -170,5 +171,53 @@ start it`.
 port from other cores, so they can appear in the middle of the shell's line, as
 agreed.
 
-**Not built.** Bulk rings, the size change (a serial port has no size; `size`
-answers 0 by 0), more than one console.
+**Not built.** Bulk rings, the size change, more than one console. `size`
+answers the screen's size, or 0 by 0 where there is only a serial port.
+
+### Screen and keyboard (x86-64, owner, 2026-12-14)
+
+For a PC with no serial port. The `console` program drives the screen and the
+built-in PS/2 keyboard as well as COM1.
+
+**One console, two transports.** This differs from section 1, which gives each
+console exactly one transport and allows several consoles. There is one console
+here: what is typed on either the keyboard or the serial line goes into the same
+line discipline, and output goes to both. So two people at once would mix their
+input, and the attention key works from either. Separate consoles remain the
+design; this is the simple form until there is a reason for two.
+
+**The screen is split.** The kernel keeps a strip of five lines at the bottom,
+under a grey rule, for its messages and programs' `WRITE` (`println`), which
+scrolls; the console program has the rest. Until the console is given the
+screen, the kernel has all of it, as before; the handover is the moment the
+device capability is made, and the strip then starts with the last lines
+written. Earlier boot messages are gone once the console clears its part (the
+serial port keeps them). A kernel panic or fatal fault stops the other cores
+and takes the whole screen.
+
+**The capability.** The kernel reports in the boot information the address of
+the console's part, its width and height in pixels and the pixels per line. The
+root task asks for exactly those pages; the allowlist gives nothing else. The
+strip begins on a later page, so it cannot be mapped with them. The mapping is
+write-combining and the program never reads it: it keeps the text as a grid of
+cells and draws only the cells that changed. If the kernel cannot use the screen
+that way (no 32-bit framebuffer, an address not on a page boundary, too small)
+there is only the serial port.
+
+**The terminal** (`console::terminal`, host-tested): ASCII; wrap, scroll,
+backspace (also back over a wrap), tab, and `ESC [` cursor moves, position and
+erase. The cursor is an inverted cell. The font is the `font` crate, which the
+kernel uses too: 6 by 9 dots, drawn 2 to 4 times as large by the screen's
+width.
+
+**The keyboard** (`console::keyboard`, host-tested and fuzzed): the i8042 at
+ports 0x60 and 0x64 and IRQ 1. The program turns on translation to scan code
+set 1 and the keyboard's interrupt and leaves the mouse port off. US layout,
+Shift, Caps Lock (no lamp), Ctrl with letters and `[ \ ] ^ _`, so Ctrl-C and
+Ctrl-] work; arrows send the usual escape sequences, which line mode ignores.
+Alt and the function keys do nothing. A missing controller, or one that does not
+answer, is reported and waited for no longer than a bounded number of reads. A
+keyboard plugged in later is not looked for.
+
+**No serial port.** A PC without COM1 reads all ones there. The kernel and the
+driver each find that out with the scratch register and leave the port alone.

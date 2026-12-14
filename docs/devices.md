@@ -118,16 +118,21 @@ all 32 device objects in use, `NO_MEMORY`.
 
 - AArch64: the registers and shared interrupts of device-tree nodes compatible
   with `arm,pl011`, `arm,pl031` or `arm,pl061`. No ports.
-- x86-64: the ports of COM1 to COM4, and the lines of ISA interrupts 4 and 3 as
-  the MADT routes them. No device memory: the HPET can write memory through
-  message interrupts, the framebuffer is the kernel's, and no other device is
-  known to the kernel.
+- x86-64: the ports of COM1 to COM4, the two ports of the i8042 keyboard
+  controller (0x60, 0x64), and the lines of ISA interrupts 4, 3 and 1 as the
+  MADT routes them. As device memory only the console's part of the screen,
+  whole (docs/terminal.md): a framebuffer cannot write memory, and the kernel's
+  strip is on later pages. The HPET can write memory through message
+  interrupts, and no other device is known to the kernel.
+  The i8042's command port can also reset the machine, so its holder is trusted
+  not to; it cannot reach memory.
 
 A driver for anything else needs its device added to the list
 (`kernel/src/arch/*/devices.rs`).
 
 **Capabilities.** A mapping of device memory is uncached (`Device-nGnRnE`;
-`PCD | PWT`), never executable, not zeroed and not charged; `WRITE` will not
+`PCD | PWT`; the screen on x86 is write-combining, through PAT entry 1), one
+object holds up to 64 MiB,, never executable, not zeroed and not charged; `WRITE` will not
 read through one. Deleting the last capability to the memory unmaps it
 everywhere, `MAP_INTO` mappings included. A program may use ports while its
 table holds a capability to them with both rights. A binding belongs to the
@@ -177,6 +182,10 @@ programs (so `MAX_DOMAINS` is unchanged), lending it the device control: it is
 refused what is the kernel's, takes the port, is woken twice by the transmit
 interrupt, gives the port up and is ended for touching it. It finds the port by
 trying the addresses of the test machines.
+
+**The screen (2026-12-14).** The root task learns its address and size from the
+boot information. Making the capability is the handover: the kernel is told
+(`Host::device_memory_given`) and keeps to its strip.
 
 **Discovery.** A kernel built with the shell gives the root task the device
 tree as one more read-only image, `devicetree`; the root task finds the

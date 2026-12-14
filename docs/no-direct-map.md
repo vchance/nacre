@@ -143,7 +143,7 @@ the RAM the device tree holds or reserves and the spin-table pages (all of RAM
 that is not unused), the interrupt controller and console, the window's table.
 x86-64: the image (also identity mapped until the move), the kernel pool,
 everything below 4 GiB that is not free RAM (devices, ACPI and other firmware
-memory), the screen, the window's table. The 128 page tables of x86's boot pool
+memory), the screen, the window's table. The 256 page tables of x86's boot pool
 replace 32 because the free-RAM holes split the 4 GiB map. The assembly boot
 tables on Arm (1 GiB blocks of the first 4 GiB) still exist, as before, only
 until `install` replaces them on each core; the firmware's tables likewise on
