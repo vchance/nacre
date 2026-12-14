@@ -12,7 +12,7 @@ use crate::cap::{ObjectId, rights};
 use crate::fake::FakeContext;
 use crate::object::Object;
 use crate::scheduler::{
-    After, BUDGET_SLOT, Event, MAX_THREADS, NONE, State, ThreadId, call, status,
+    After, BUDGET_SLOT, Event, MAX_THREADS, NO_SLOT, NONE, State, ThreadId, call, status,
 };
 use crate::space::{USER_BASE, USER_END};
 use crate::timer::NEVER;
@@ -43,7 +43,7 @@ fn named(rig: &Rig, p: usize, slot: u64) -> ThreadId {
 
 /// `p` makes a thread: its capability's slot, and the thread's slot.
 fn create(rig: &mut Rig, p: usize) -> (u64, usize) {
-    let slot = rig.ok(p, call::THREAD_CREATE, [B, 0, 0, 0])[1];
+    let slot = rig.ok(p, call::THREAD_CREATE, [B, NO_SLOT, 0, 0])[1];
     (slot, named(rig, p, slot).slot)
 }
 
@@ -143,14 +143,16 @@ fn what_start_refuses() {
 }
 
 #[test]
-fn a_thread_capability_in_another_domain_starts_nothing() {
+fn a_thread_capability_is_the_authority_to_start_it_but_not_to_stop_it_from_outside() {
     let (mut rig, p, _) = one();
     let notification = rig.notification();
     let budget = rig.budget(BUDGET);
     let q = rig.spawn(&[(notification, rights::ALL)], budget);
     let (cap, _) = create(&mut rig, p);
     let given = rig.scheduler.give(rig.domain(p), cap, rig.domain(q), rights::CONTROL);
-    assert_eq!(rig.call(q, call::THREAD_START, [given, ENTRY, STACK, 0]), failed(status::INVALID));
+    // Starting it starts it in its own domain, not the caller's.
+    rig.ok(q, call::THREAD_START, [given, ENTRY, STACK, 0]);
+    assert_eq!(rig.world.queued().len(), 1);
     assert_eq!(rig.call(q, call::THREAD_STOP, [given, 0, 0, 0]), failed(status::INVALID));
     assert!(rig.alive(q) && rig.alive(p));
     rig.check();
@@ -489,7 +491,7 @@ fn thread_slots_are_a_fixed_table_and_ending_the_domain_frees_them() {
     let d = rig.domain(p);
     let mut made = 0;
     loop {
-        let result = rig.call(p, call::THREAD_CREATE, [B, 0, 0, 0]);
+        let result = rig.call(p, call::THREAD_CREATE, [B, NO_SLOT, 0, 0]);
         match result {
             Outcome::Reply([status::OK, slot, _]) => {
                 made += 1;

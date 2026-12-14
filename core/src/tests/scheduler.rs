@@ -914,11 +914,11 @@ fn version_tells_the_abi_version_and_features() {
     );
     assert_eq!(
         rig.answer(p),
-        [status::OK, 1, 1, abi::feature::ALL, 0, 0, 0, 0]
+        [status::OK, 1, 2, abi::feature::ALL, 0, 0, 0, 0]
     );
     // The next number after it does not exist.
     assert_eq!(
-        rig.call(p, call::THREAD_STOP + 1, [0; 4]),
+        rig.call(p, call::DOMAIN_INFO + 1, [0; 4]),
         Outcome::Reply([status::INVALID, 0, 0])
     );
 }
@@ -1322,7 +1322,8 @@ fn allocate_pays_for_the_object_and_delete_pays_it_back() {
     let made = rig.ok(p, call::ALLOCATE, args(slot, 3));
     let object = rig.object_in(p, made[1]).unwrap();
     assert_eq!(made[1], 0);
-    assert_eq!(rig.rights_in(p, 0), Some(rights::READ | rights::WRITE));
+    let all = rights::READ | rights::WRITE | rights::EXECUTE;
+    assert_eq!(rig.rights_in(p, 0), Some(all));
     // Its pages and their list, and a chunk to hold it.
     assert_eq!(
         start - rig.left(budget),

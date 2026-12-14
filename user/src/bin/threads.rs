@@ -94,7 +94,7 @@ fn pause(never: u64, nanoseconds: u64) {
 /// `NO_SLOT` as its domain.
 fn thread_create(budget: u64) -> Result<u64, Error> {
     let own = abi::NO_SLOT;
-    syscall(call::THREAD_CREATE, [budget, own, 0, 0]).map(|[slot, _]| slot)
+    syscall(abi::call::THREAD_CREATE, [budget, own, 0, 0]).map(|[slot, _]| slot)
 }
 
 /// Starts a thread at `entry` with stack number `n` and argument `n`.
