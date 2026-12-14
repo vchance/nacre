@@ -6,7 +6,10 @@
 //! overflow faults instead of running into the next stack.
 
 use core::arch::{asm, global_asm};
-use core::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering::Acquire, Ordering::Relaxed};
+use core::sync::atomic::{
+    AtomicU32, AtomicU64, AtomicUsize, Ordering::Acquire, Ordering::Relaxed,
+    Ordering::Release,
+};
 
 use super::{exception, timer};
 use crate::raw_cell::RawCell;
@@ -39,6 +42,10 @@ pub fn guard_pages() -> impl Iterator<Item = usize> {
 }
 /// Cores that reached 64-bit mode, counting any beyond `MAX_CORES`.
 static COUNT: AtomicU32 = AtomicU32::new(0);
+/// How many cores the kernel counted and will run, core 0 included; 0 until
+/// `start_cores` has decided. A core that arrives after that is not among
+/// them and must not run programs: it has a number of this or more.
+static ADMITTED: AtomicUsize = AtomicUsize::new(0);
 /// The kernel's root table, for new cores.
 static ROOT: AtomicU64 = AtomicU64::new(0);
 /// The low page holding the start-up routine, or 0 if there is none.
@@ -130,6 +137,12 @@ pub fn entry_address() -> usize {
 /// Core 0, once: starts the other cores, up to `MAX_CORES`, and returns how
 /// many cores run in all.
 pub fn start_cores() -> usize {
+    let cores = count_cores();
+    ADMITTED.store(cores, Release);
+    cores
+}
+
+fn count_cores() -> usize {
     let page = PAGE.load(Relaxed);
     if page == 0 {
         return 1;
@@ -188,6 +201,17 @@ extern "sysv64" fn ap_entry(core: u32) -> ! {
     super::fpu::enable();
     timer::start_core(core as usize);
     timer::check_tsc();
+    // Numbers are given in order of arrival, so a core that came after the
+    // wait gave up has a number past those counted: it stays parked.
+    let admitted = loop {
+        match ADMITTED.load(Acquire) {
+            0 => core::hint::spin_loop(),
+            n => break n,
+        }
+    };
+    if core as usize >= admitted {
+        super::halt();
+    }
     crate::kmain::secondary(core as usize)
 }
 
