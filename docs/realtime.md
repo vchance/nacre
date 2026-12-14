@@ -48,6 +48,17 @@ Admission is only sound if the kernel's own delays are bounded:
    the matrix.
 4. A tickless timer, programmed for the next budget or period event.
 
+## Decisions on the details (owner, 2026-12-14)
+
+1. **256 priority levels**, with the best-effort band below all of them.
+2. **A thread that uses up its budget waits for its next period.** A
+   supervisor may ask for a notification of the overrun.
+3. **5% of each core is reserved** from real-time threads: admission grants at
+   most 95%, so best-effort programs, the shell among them, still run. The
+   share is a boot setting.
+4. **Admission is by response-time analysis**, per core, over at most the 64
+   threads the kernel has, whenever a scheduling context is made or changed.
+
 ## 4. Order
 
 Thread support (docs/threads.md) first, then scheduling contexts with
