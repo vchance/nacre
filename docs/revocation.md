@@ -65,3 +65,112 @@ Revocations, nodes deleted per revocation (histogram), preemptions.
 A property test comparing the linked tree with today's search over random
 derive, move, delete and revoke; loom for revoke against transfer and use; the
 fuzzers as now.
+
+## 8. As built
+
+The tree is `core/src/tree.rs`, the walk `core/src/scheduler/revoke.rs`. `REVOKE`
+is call 7 as before. It has one new answer, `GONE` (below); the ABI version is
+unchanged.
+
+### Where this differs from the design above
+
+- **Links name nodes, not slots.** There is a fixed pool of nodes, one for each
+  place a capability can be (16 tables of 32 slots, 16 domain fault handlers, 64
+  thread fault handlers: 592), and each node records where its capability is.
+  With links that named slots, moving a capability would have to rewrite the
+  parent link of each of its children. Now a move repoints one node: constant
+  time.
+- **A queued message holds no parent link.** It never did: it holds the sender's
+  slot and the id of the capability that was in it, and the sender keeps the
+  capability, which is a node in the tree like any other. The derived one is made,
+  and linked, when the message is received. Ids are never reused, so when the
+  slot has been emptied, or filled with something else, the ids differ and the
+  sender is told `GONE` or `NO_CAPABILITY`. A queued send through a revoked
+  endpoint capability, and a queued fault through a removed handler, are found
+  by the same id (`Parcel::via`).
+- A capability no longer records its parent's id; the tree does.
+
+### What changes the tree
+
+Deriving (`DERIVE`, `DOMAIN_GIVE`, a copy in a message, `FAULT_HANDLER`) links a
+first child. Every other new capability is a node without a parent. `MOVE`
+relocates the node. Deleting, by `DELETE`, the walk, a domain's end or a
+handler's removal, gives the children to the parent; a node without a parent has
+no siblings, so its children become such nodes. Teardown's dead capabilities
+keep their node. All of it happens under the global lock with every table, as
+before; the IPC path does not look at the tree.
+
+A mapping made by `MAP_INTO` is not a node. It keeps its parent's id, which a
+deletion rewrites by looking at the 256 mappings, as before.
+
+### The walk
+
+`REVOKE` goes down first children to a capability with none, takes what that one
+has mapped and what was mapped from it (one mapping an action), deletes it, and
+goes on from its parent, until the revoked capability has no children; then it
+removes what `MAP_INTO` derived from that one. So a mapping goes when the walk
+reaches the capability it came from, and a fault handler likewise, where before
+all of the handlers went at the end.
+
+One hold of the lock does at most 16 actions (1 under loom); a mapping of more
+than 512 pages (device memory) ends it. Then the thread is left as in a
+`DESTROY` (`After::Work`): its core takes its interrupts and preempts it if its
+time is up, and other cores may take the lock. The only state kept is the
+thread's: the slot, the capability's id, where the walk was, and the count.
+
+### `GONE`
+
+The walk goes on only while the slot it was given still holds the same
+capability. If another thread of the domain deletes or moves it, or another
+revocation reaches it, the call answers `GONE` and stops: what was derived from a
+deleted capability now belongs to its parent, and is no longer this holder's to
+take. A revocation by an ancestor's holder removes all below before the
+capability itself, so `GONE` then means only that the work was done by another.
+
+### Cost of each step
+
+| Step | Bounded by |
+|---|---|
+| Finding a leaf | 592 links at worst; over a walk, about one a capability |
+| Deleting it | no children; 256 mappings, 64 threads and their wake-ups, at most one endpoint closed (64 queued), one object released (512 frames, if the last reference) |
+| Removing a mapping | 256 entries to find it; 512 pages and one shootdown (16 384 pages for device memory, which ends the hold) |
+| `DELETE` | the above, and one link for each child (at most 591) |
+| A domain's end | 32 deletions, each with its children |
+
+A hold is at most 16 of the middle two rows, so at worst 16 shootdowns and
+8 192 pages (16 384 more if the last is device memory). No time bound is
+measured.
+
+A holder of a descendant may go on deriving, or mapping, while the walk runs, on
+other cores, and it works until reached. The lock is taken in turn, so each other
+core gets about one call in while a hold waits, fewer than the 16 actions of one,
+and the walk gains on them. That is an argument, not a proof.
+
+### Metrics
+
+`revocations` (calls that named a capability), `capabilities_revoked` (table
+capabilities the walk deleted) and `revocation_preemptions` (holds that left work
+to do). The histogram of section 6 is not built: the metrics have none. The
+kernel prints the three at its end.
+
+### Tests
+
+`core/src/tests/tree.rs` (the tree against a search for parents),
+`core/src/tests/revoke.rs` (random derive, move, copy, delete, give, handler,
+teardown and revoke calls, with a revocation's steps among them, against the same
+search, the tree's links checked after each; and the cases above), four loom
+models (copy, move, use and teardown against a revocation), and `root` in the
+test matrix, which revokes 20 copies of a notification. `check_waits`, which the
+tests and the system-call fuzzer run after every call, checks the tree.
+
+### Measured
+
+Static memory, AArch64 release: `SCHEDULER` 476 096 bytes before, 475 840 after
+(the nodes and each thread's place in a walk cost slightly less than the parent
+id each capability no longer holds). The IPC
+round trip (`core/benches/ipc_round_trip.rs`, the old and new binaries run turn
+about, 20 times each, on a loaded machine): 390.1 ns and 390.4 ns.
+
+### Not done
+
+Revocation still takes every table (section 4).

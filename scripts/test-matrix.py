@@ -561,6 +561,8 @@ def check(text, cores, arm=False):
         "[kernel] stubborn destroyed with its budget",
         "root: destroyed a child that would not exit; its 256 pages came back",
         "teardown: ",
+        # REVOKE of more copies than one hold of the lock deletes, preempted.
+        "root: revoked 20 copies of a capability",
         "root: started 13 of 13 programs",
         "[kernel] root exited",
         "all programs done, kernel still running",
@@ -574,6 +576,10 @@ def check(text, cores, arm=False):
         problems.append("a system call returned a word it does not give")
     if "SIMD registers CORRUPTED" in text:
         problems.append("a program's SIMD registers changed")
+    # The fuzzer's own revocations vary; `root`'s is longer than one hold of
+    # the lock, so at least one was preempted.
+    if not re.search(r"revocation: \d+ calls, \d+ capabilities deleted, [1-9]\d* times preempted", text):
+        problems.append("no revocation was preempted")
     for line in expected:
         if line not in text:
             problems.append(f"missing '{line}'")

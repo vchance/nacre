@@ -227,9 +227,9 @@ impl<H: Host> Locked<'_, '_, H> {
             self.s.line_numbers[slot].store(line, Release);
             H::mask_line(line);
         }
-        let capability = self.new_capability(object, rights, None);
+        let capability = self.new_capability(object, rights);
         // The table is not full (checked above), so this cannot fail.
-        let cap_slot = self.tables[d].insert(capability).map_err(status_of)?;
+        let cap_slot = self.install(d, capability, None)?;
         self.note_ports(d, capability.kind);
         Ok(Some(short([status::OK, cap_slot as u64, 0, 0])))
     }

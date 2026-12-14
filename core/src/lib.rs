@@ -20,6 +20,7 @@ pub mod shootdown;
 pub mod space;
 pub mod sync;
 pub mod timer;
+pub mod tree;
 
 #[cfg(any(test, feature = "fake"))]
 pub mod fake;

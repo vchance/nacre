@@ -14,8 +14,9 @@
 //! # What a step costs
 //!
 //! Fixed by the kernel's tables, whatever the budget paid for: ending a domain is
-//! at most `MAX_THREADS` threads, `cap::SLOTS` capabilities and `MAX_MAPPINGS`
-//! mappings; a mapping is at most `PageList::MAX` pages (16 384 for device
+//! at most `MAX_THREADS` threads, `cap::SLOTS` capabilities (each deletion
+//! hands its children in the derivation tree to its parent, at most `PLACES` of
+//! them) and `MAX_MAPPINGS` mappings; a mapping is at most `PageList::MAX` pages (16 384 for device
 //! memory); destroying an object looks at every table's every slot, every
 //! thread and every mapping, and frees at most `PageList::MAX` pages. Finding
 //! the next object follows budgets down at most `abi::budget::MAX_DEPTH` levels,
@@ -49,6 +50,8 @@ use crate::metrics::Reclaimed;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Work {
     Destroy(ObjectId),
+    /// A `REVOKE`, which holds nothing (`revoke`).
+    Revoke(Revocation),
     /// The budget is gone: the call is to be answered.
     Done,
 }
@@ -67,13 +70,13 @@ enum Step {
 }
 
 impl<H: Host> Scheduler<H> {
-    /// Whether thread `id` is in the middle of a `DESTROY`, so that its core
+    /// Whether thread `id` is in the middle of a `DESTROY` or `REVOKE`, so that its core
     /// calls `finish` with `Event::Work` rather than running its program.
     pub fn is_working(&self, id: ThreadId) -> bool {
         self.working.load(Relaxed) & (1 << id.slot) != 0
     }
 
-    /// Takes one step of thread `t`'s `DESTROY`.
+    /// Takes one step of thread `t`'s `DESTROY` or `REVOKE`.
     pub(super) fn work(&self, t: usize) -> Flow {
         let id = self.id(t);
         let mut slow = self.lock_slow(Some(t));
@@ -122,6 +125,7 @@ impl<H: Host> Locked<'_, '_, H> {
         let work = s.thread(t).work;
         let root = match work {
             Some(Work::Destroy(root)) => root,
+            Some(Work::Revoke(revocation)) => return self.continue_revoke(t, revocation),
             _ => return self.answered(t),
         };
         s.metrics.teardown_step();
@@ -156,7 +160,7 @@ impl<H: Host> Locked<'_, '_, H> {
         }
     }
 
-    fn clear_work(&mut self, t: usize) {
+    pub(super) fn clear_work(&mut self, t: usize) {
         let work = self.s.thread(t).work.take();
         self.s.working.fetch_and(!(1 << t), Relaxed);
         if let Some(Work::Destroy(budget)) = work {
@@ -453,14 +457,14 @@ impl<H: Host> Locked<'_, '_, H> {
                 .as_mut()
                 .and_then(|domain| domain.handler.take_if(|h| h.object == id));
             if let Some(handler) = handler {
-                self.drop_handler(handler);
+                self.drop_handler(domain_handler_place(d), handler);
             }
         }
         for t in bits(self.g.handled) {
             let handler = s.thread(t).handler.take_if(|h| h.object == id);
             if let Some(handler) = handler {
                 self.g.handled &= !(1 << t);
-                self.drop_handler(handler);
+                self.drop_handler(thread_handler_place(t), handler);
             }
         }
     }

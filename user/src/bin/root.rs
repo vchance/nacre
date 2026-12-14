@@ -19,9 +19,9 @@ use user::rights::{ALL, CONTROL, GRANT, READ, RECEIVE, SEND, SPEND};
 use user::spawn::{Give, Program, spawn_then};
 use user::{
     BUDGET, Error, Fault, Message, allocate, clock, create_endpoint, create_notification,
-    create_reply, delete, derive, destroy, domain_end, domain_info, end_faulted_program,
+    create_reply, delete, derive, destroy, domain_create, domain_end, domain_give, domain_info, end_faulted_program,
     fault_handler,
-    interrupt_create, map_into, println, receive, reply, resume, revoke, split,
+    interrupt_create, map_into, println, receive, reply, resume, revoke, signal, split,
 };
 
 /// Pages each program may have the kernel use for it: 4 MiB.
@@ -143,6 +143,28 @@ fn lodger(boot: &Boot) -> Result<(), &'static str> {
         return Err("the lodger did not end as ended by another");
     }
     for slot in [child, lent, loan, report, answer] {
+        delete(slot).map_err(|_| "could not delete")?;
+    }
+    Ok(())
+}
+
+/// Puts more copies of a notification in an empty domain's table than one hold
+/// of the kernel's lock deletes, and takes them all back with `REVOKE`
+/// (docs/revocation.md): the walk is preempted and still gets them all.
+fn many_copies() -> Result<(), &'static str> {
+    const COPIES: u64 = 20;
+    let notification = create_notification(BUDGET).map_err(|_| "no notification")?;
+    let budget = split(BUDGET, 16).map_err(|_| "no budget")?;
+    let child = domain_create(budget, "copies").map_err(|_| "no domain")?;
+    for there in 0..COPIES {
+        domain_give(child, notification, there, ALL, 0).map_err(|_| "no copy")?;
+    }
+    if revoke(notification) != Ok(COPIES) {
+        return Err("the revoke did not take every copy");
+    }
+    signal(notification).map_err(|_| "the revoked capability went too")?;
+    destroy(budget).map_err(|_| "could not destroy the domain's budget")?;
+    for slot in [child, budget, notification] {
         delete(slot).map_err(|_| "could not delete")?;
     }
     Ok(())
@@ -423,6 +445,10 @@ fn main(_: usize) {
     }
     if let Err(what) = stubborn(&boot) {
         println!("root: WRONG, {what}");
+    }
+    match many_copies() {
+        Ok(()) => println!("root: revoked 20 copies of a capability"),
+        Err(what) => println!("root: WRONG, {what}"),
     }
     if let Err(what) = serial(&boot) {
         println!("root: WRONG, {what}");

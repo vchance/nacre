@@ -2098,3 +2098,133 @@ fn loom_the_closing_of_a_handler_endpoint_racing_a_delivery_to_a_receiver() {
 fn loom_the_closing_of_a_handler_endpoint_racing_a_fault_that_queues() {
     delivery_against_closure(false);
 }
+
+/// Whether anything is derived from the capability with id `root`.
+fn anything_below(s: &Sched, root: u64) -> bool {
+    s.derivations().iter().any(|&(_, _, parent)| parent == Some(root))
+}
+
+/// The id of the capability in `slot` of thread `p`'s domain.
+fn id_of(s: &Sched, p: usize, slot: u64) -> Option<u64> {
+    s.capability_of(s.domain_of(p), slot).map(|c| c.id)
+}
+
+/// `REVOKE` of the manager's notification capability, one action a hold of the
+/// lock, racing a sender that hands a capability below it to a third program,
+/// copied or moved. Whichever way they interleave, once the revocation has
+/// returned nothing derived from the manager's capability is anywhere.
+fn revocation_against_transfer(moving: bool) {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    check_big(move || {
+        let (s, budget, endpoint) = world();
+        let notification = s.create(Object::notification());
+        let reply = s.create(Object::reply());
+        let m = s.spawn_bare("m", &[(notification, rights::ALL)], budget).unwrap();
+        let from = s.spawn_bare("x", &[(endpoint, rights::SEND | rights::GRANT)], budget).unwrap();
+        let to = s
+            .spawn_bare("y", &[(endpoint, rights::RECEIVE), (reply, 0)], budget)
+            .unwrap();
+        let lent = s.give(s.domain_of(m), 0, s.domain_of(from), rights::ALL);
+        let root = id_of(&s, m, 0).unwrap();
+        assert_eq!(
+            syscall(&s, to, 1, call::RECEIVE, args([1 << 16 | 1 << 32, 0, NONE, NEVER])),
+            Done::Blocked
+        );
+        let sender = {
+            let s = s.clone();
+            let flag = if moving { abi::info::MOVE } else { 0 };
+            let message = [0, flag, lent | !0xffff, NEVER, 0, 0, 0, 0];
+            spawn_big(move || syscall(&s, from, 1, call::SEND, message))
+        };
+        let revoked = syscall(&s, m, 0, call::REVOKE, args([0; 4]));
+        assert!(matches!(revoked, Done::Ran([status::OK, ..])), "{revoked:?}");
+        let sent = sender.join().unwrap();
+        assert!(
+            matches!(sent, Done::Ran([status::OK | status::NO_CAPABILITY | status::GONE, ..])),
+            "{sent:?}"
+        );
+        assert!(!anything_below(&s, root), "{:?}", s.derivations());
+        assert_eq!(id_of(&s, m, 0), Some(root));
+        s.check_waits();
+    });
+}
+
+#[test]
+fn loom_a_revocation_racing_a_copy_of_what_it_revokes() {
+    revocation_against_transfer(false);
+}
+
+#[test]
+fn loom_a_revocation_racing_a_move_of_what_it_revokes() {
+    revocation_against_transfer(true);
+}
+
+/// `REVOKE` racing a holder that uses what it was lent and derives more from
+/// it. The capability works until the walk reaches it and never after, and
+/// what the holder derived meanwhile goes too.
+#[test]
+fn loom_a_revocation_racing_the_use_of_what_it_revokes() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    check_big(|| {
+        let (s, budget, _) = world();
+        let notification = s.create(Object::notification());
+        let m = s.spawn_bare("m", &[(notification, rights::ALL)], budget).unwrap();
+        let x = s.spawn_bare("x", &[], budget).unwrap();
+        let lent = s.give(s.domain_of(m), 0, s.domain_of(x), rights::ALL);
+        let root = id_of(&s, m, 0).unwrap();
+        let holder = {
+            let s = s.clone();
+            spawn_big(move || {
+                let used = syscall(&s, x, 1, call::SIGNAL, args([lent, 0, 0, 0]));
+                let derived = syscall(&s, x, 1, call::DERIVE, args([lent, rights::ALL, 0, 0]));
+                let again = syscall(&s, x, 1, call::SIGNAL, args([lent, 0, 0, 0]));
+                (used, derived, again)
+            })
+        };
+        let revoked = syscall(&s, m, 0, call::REVOKE, args([0; 4]));
+        let (used, derived, again) = holder.join().unwrap();
+        let worked = |done: &Done| match done {
+            Done::Ran([status::OK, ..]) => true,
+            Done::Ran([status::NO_CAPABILITY, ..]) => false,
+            other => panic!("{other:?}"),
+        };
+        // Once gone it stays gone.
+        assert!(worked(&used) || !worked(&derived));
+        assert!(worked(&derived) || !worked(&again));
+        let deleted = if worked(&derived) { 2 } else { 1 };
+        assert_eq!(revoked, Done::Ran([status::OK, deleted, 0, 0, 0, 0, 0, 0]));
+        assert!(!anything_below(&s, root));
+        s.check_waits();
+    });
+}
+
+/// `REVOKE` racing the teardown of a budget whose domain holds some of what is
+/// revoked: each takes capabilities out of the tree, between the other's steps.
+#[test]
+fn loom_a_revocation_racing_the_teardown_of_a_holders_budget() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    check_big(|| {
+        let (s, budget, _) = world();
+        let notification = s.create(Object::notification());
+        let m = s.spawn_bare("m", &[(notification, rights::ALL)], budget).unwrap();
+        let other = s.spawn_bare("o", &[], budget).unwrap();
+        let slot = made(&s, other, call::SPLIT, [abi::BUDGET_SLOT as u64, 100, 0, 0]);
+        let sub = s.capability_of(s.domain_of(other), slot).unwrap().object;
+        let holder = s.spawn_bare("h", &[], sub).unwrap();
+        // Above and below what the holder has.
+        let held = s.give(s.domain_of(m), 0, s.domain_of(holder), rights::ALL);
+        s.give(s.domain_of(holder), held, s.domain_of(other), rights::ALL);
+        let root = id_of(&s, m, 0).unwrap();
+        let destroyer = {
+            let s = s.clone();
+            spawn_big(move || syscall(&s, other, 1, call::DESTROY, args([slot, 0, 0, 0])))
+        };
+        let revoked = syscall(&s, m, 0, call::REVOKE, args([0; 4]));
+        assert!(matches!(revoked, Done::Ran([status::OK, ..])), "{revoked:?}");
+        let destroyed = destroyer.join().unwrap();
+        assert!(matches!(destroyed, Done::Ran([status::OK, ..])), "{destroyed:?}");
+        assert!(s.global().objects.get(sub).is_none());
+        assert!(!anything_below(&s, root));
+        s.check_waits();
+    });
+}

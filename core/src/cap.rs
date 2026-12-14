@@ -2,8 +2,8 @@
 //! to one by its slot number; the table itself lives in the kernel, so a program
 //! cannot forge an entry or name an object it was not given. Portable.
 //!
-//! Every capability has a unique id and remembers the one it was derived from,
-//! which is what revocation follows.
+//! Every capability has a unique id. What it was derived from, which is what
+//! revocation follows, is kept in the derivation tree (`tree`), not here.
 #![forbid(unsafe_code)]
 
 pub const SLOTS: usize = abi::SLOTS;
@@ -54,8 +54,6 @@ pub struct Capability {
     pub object: ObjectId,
     pub rights: Rights,
     pub id: u64,
-    /// The capability this one was derived from, if it still exists.
-    pub parent: Option<u64>,
     /// Who this capability says its holder is: zero, or the word that the
     /// derivation which set it chose, and which no later one can change. A
     /// receiver sees the badge of the endpoint capability a message came
@@ -71,13 +69,13 @@ pub struct Capability {
 
 impl Capability {
     /// A capability for the same object, with only those of its rights that are
-    /// in `keep`, and with this one as its parent: revoking this revokes it.
+    /// in `keep`. Whoever puts it in a table links it into the derivation tree
+    /// as this one's child, so that revoking this revokes it.
     pub fn derive(&self, id: u64, keep: Rights) -> Capability {
         Capability {
             object: self.object,
             rights: self.rights & keep,
             id,
-            parent: Some(self.id),
             badge: self.badge,
             kind: self.kind,
             slot: self.slot,
@@ -97,25 +95,6 @@ impl Capability {
         }
         Some(child)
     }
-}
-
-/// Whether a capability whose parent is `parent` descends, directly or not,
-/// from the one with id `root`. `all` lists every capability there is.
-///
-/// Deleting a capability moves its children to its parent, so every parent
-/// still exists and ancestry is a walk upwards.
-pub fn descends_from<I: Iterator<Item = Capability>>(
-    all: impl Fn() -> I,
-    mut parent: Option<u64>,
-    root: u64,
-) -> bool {
-    while let Some(id) = parent {
-        if id == root {
-            return true;
-        }
-        parent = all().find(|c| c.id == id).and_then(|c| c.parent);
-    }
-    false
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -172,15 +151,6 @@ impl Table {
 
     pub fn holds(&self, object: ObjectId) -> bool {
         self.iter().any(|(_, c)| c.object == object)
-    }
-
-    /// Children of `from` become children of `to`.
-    pub fn reparent(&mut self, from: u64, to: Option<u64>) {
-        for capability in self.0.iter_mut().flatten() {
-            if capability.parent == Some(from) {
-                capability.parent = to;
-            }
-        }
     }
 
     pub fn iter(&self) -> impl Iterator<Item = (usize, Capability)> + '_ {

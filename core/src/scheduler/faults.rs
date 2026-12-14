@@ -431,16 +431,25 @@ impl<H: Host> Locked<'_, '_, H> {
             }
             None => core::mem::replace(&mut self.domain(domain).handler, new),
         };
+        let place = match thread {
+            Some(t) => thread_handler_place(t),
+            None => domain_handler_place(domain),
+        };
         if let Some(old) = old {
-            self.drop_handler(old);
+            self.drop_handler(place, old);
+        }
+        if new.is_some() {
+            // `derived` found `endpoint` in the table.
+            self.g.tree.insert(place, Some(slot_place(d, endpoint as usize)));
         }
         DONE
     }
 
     /// Lets go of a handler capability that was taken out of its thread or
-    /// domain: a fault queued through it is delivered again.
-    pub(super) fn drop_handler(&mut self, handler: Capability) {
+    /// domain, at `place`: a fault queued through it is delivered again.
+    pub(super) fn drop_handler(&mut self, place: usize, handler: Capability) {
         let s = self.s;
+        self.g.tree.remove(place);
         for t in bits(self.g.faulted) {
             let queued = s
                 .threads
@@ -452,45 +461,5 @@ impl<H: Host> Locked<'_, '_, H> {
             }
         }
         self.release(handler.object);
-    }
-
-    /// The handler capabilities derived from the one with id `from` become
-    /// children of `to`, as capabilities in a table do when their parent is
-    /// deleted.
-    pub(super) fn reparent_handlers(&mut self, from: u64, to: Option<u64>) {
-        let s = self.s;
-        for domain in self.g.domains.iter_mut().flatten() {
-            if let Some(handler) = domain.handler.as_mut().filter(|h| h.parent == Some(from)) {
-                handler.parent = to;
-            }
-        }
-        for t in bits(self.g.handled) {
-            let mut thread = s.thread(t);
-            if let Some(handler) = thread.handler.as_mut().filter(|h| h.parent == Some(from)) {
-                handler.parent = to;
-            }
-        }
-    }
-
-    /// Removes the handlers that are children of the capability `root`, which
-    /// is being revoked.
-    pub(super) fn drop_handlers_of(&mut self, root: u64) {
-        let s = self.s;
-        let of_root = |h: &mut Capability| h.parent == Some(root);
-        for d in 0..MAX_DOMAINS {
-            let handler = self.g.domains[d]
-                .as_mut()
-                .and_then(|domain| domain.handler.take_if(of_root));
-            if let Some(handler) = handler {
-                self.drop_handler(handler);
-            }
-        }
-        for t in bits(self.g.handled) {
-            let handler = s.thread(t).handler.take_if(of_root);
-            if let Some(handler) = handler {
-                self.g.handled &= !(1 << t);
-                self.drop_handler(handler);
-            }
-        }
     }
 }

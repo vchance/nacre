@@ -97,6 +97,8 @@ numbers cores by affinity level 0), and it starts cores with PSCI through
                            locks of the objects they name, not a global one
       scheduler/faults.rs  fault handlers (docs/faults.md)
       scheduler/teardown.rs  budget teardown (docs/teardown.md)
+      scheduler/revoke.rs  `REVOKE`, a leaf at a time (docs/revocation.md)
+      tree.rs              the derivation tree, linked
       queue.rs             per-core run queues with stealing, and the idle mask
       shootdown.rs         the protocol that makes unmapped pages unreachable
       sync.rs              the spin lock, the order its ranked locks are taken in
@@ -218,7 +220,9 @@ other programs' images as read-only memory objects and a budget of all free
 memory. It starts them with `user::spawn::spawn`, which parses the image (the
 `loader` crate) and builds the child with the calls above, and wires their
 endpoints (docs/domains.md section 10). Before that it lends a child, `lodger`,
-an endpoint, takes it back with `REVOKE` and ends it.
+an endpoint, takes it back with `REVOKE` and ends it. `REVOKE`
+(`docs/revocation.md`) takes back everything derived from a capability, in steps
+the caller can be preempted between.
 
 There is no one lock on the IPC path. `SEND`, `CALL`, `RECEIVE`, `REPLY`,
 `REPLY_RECEIVE`, `SIGNAL` and `WAIT` take the caller's capability table and the
