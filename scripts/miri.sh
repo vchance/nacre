@@ -19,11 +19,15 @@ ssh -o BatchMode=yes -o ServerAliveInterval=60 "$host" "
   # Miri runs on one thread, so only a process per test uses the other cores.
   core='cargo +nightly miri nextest run -p nacre-core -j 8 --no-fail-fast'
   # Under Stacked Borrows every reference to the scheduler costs time for each
-  # lock in it, which is hours over its tests. All of them run under Tree
-  # Borrows; the modules that drive the unsafe code in frames.rs directly run
-  # under both.
-  MIRIFLAGS=\"\$MIRIFLAGS -Zmiri-tree-borrows -Zmiri-tree-borrows-no-precise-interior-mut\" \$core
-  \$core -E 'test(/^tests::(elf|frames|mm|object|queue|space|sync|tree)::/)'
+  # lock in it, which is hours over its tests. They run under Tree Borrows, and
+  # with no data race detector: each is one thread. The modules that drive the
+  # unsafe code in frames.rs directly, and have the tests with threads, run
+  # under Stacked Borrows with everything on.
+  modules='test(/^tests::(elf|frames|mm|object|queue|space|sync|tree)::/)'
+  \$core -E \"\$modules\"
+  MIRIFLAGS=\"\$MIRIFLAGS -Zmiri-tree-borrows -Zmiri-tree-borrows-no-precise-interior-mut\
+    -Zmiri-disable-data-race-detector -Zmiri-disable-weak-memory-emulation\" \
+    \$core -E \"not \$modules\"
 " || status=$?
 ssh -o BatchMode=yes "$host" "rm -rf $dir"
 exit $status

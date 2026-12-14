@@ -113,7 +113,7 @@ proptest! {
     /// No frame is handed out twice, the count always matches what is held, and
     /// everything comes back in the end.
     #[test]
-    fn the_allocator_never_double_allocates(frames in 2..150usize, ops in prop::collection::vec(op(), 0..300)) {
+    fn the_allocator_never_double_allocates(frames in 2..150usize, ops in prop::collection::vec(op(), 0..if cfg!(miri) { 60 } else { 300 })) {
         let world = World::with_pool(frames, 400);
         let mut held: Vec<Frame> = Vec::new();
         let mut lists: Vec<PageList<Fake>> = Vec::new();

@@ -1617,7 +1617,7 @@ proptest! {
     #[test]
     fn random_calls_keep_the_books_and_leak_nothing(
         seed in any::<u64>(),
-        steps in proptest::collection::vec(any::<(u8, u8, u8, u8, u8)>(), 1..300),
+        steps in proptest::collection::vec(any::<(u8, u8, u8, u8, u8)>(), 1..if cfg!(miri) { 40 } else { 300 }),
     ) {
         let _ = seed;
         fuzz(&steps);

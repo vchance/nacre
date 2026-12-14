@@ -346,7 +346,7 @@ proptest! {
     /// revoke at random, with a revocation's steps among the other calls: after
     /// each, the tree is what the search for ancestors says it should be.
     #[test]
-    fn revocation_matches_the_search_it_replaced(ops in prop::collection::vec(op(), 0..300)) {
+    fn revocation_matches_the_search_it_replaced(ops in prop::collection::vec(op(), 0..if cfg!(miri) { 40 } else { 300 })) {
         run(ops);
     }
 }
