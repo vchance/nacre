@@ -11,14 +11,28 @@
 #![no_std]
 #![no_main]
 
-use user::{BUDGET, Error, allocate, check, clock, println, syscall, syscall8};
+use user::{
+    BUDGET, Error, allocate, check, clock, map, println, syscall, syscall8, thread_exit,
+};
 
 const CALLS: u32 = 50_000;
-/// The system calls it tries: everything but exit, and the two retired
-/// numbers (2 and 3), which would end it.
-// 2 and 3 are retired and 20 is past the end: they must return `INVALID`.
-const NUMBERS: [u64; 20] =
-    [0, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20];
+/// The system calls it tries: everything but `EXIT` and `THREAD_EXIT`, which
+/// would end it (or, with no other thread, the program), and the two retired
+/// numbers (2 and 3), which it does try.
+// 2 and 3 are retired and 24 is past the end: they must return `INVALID`.
+const NUMBERS: [u64; 23] = [
+    0, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 23, 24,
+];
+/// `THREAD_CREATE` and `THREAD_START`.
+const THREAD_CREATE: u64 = 20;
+const THREAD_START: u64 = 21;
+/// Threads it may make: thread slots are shared by every program, and stopped
+/// ones are not given back until the program ends.
+const MAX_THREADS: u32 = 4;
+/// Where a page for its threads' stacks is mapped, and how much of it each
+/// thread may use.
+const STACKS: usize = 0x4000_8000_0000;
+const STACK_EACH: usize = 512;
 const USER_BASE: u64 = 0x4000_0000_0000;
 const USER_END: u64 = USER_BASE + (1 << 39);
 /// Values that tend to break arithmetic and bounds checks.
@@ -87,6 +101,11 @@ const SEED: u64 = 0xf022_0002;
 
 user::program!(main);
 
+/// What a thread it starts runs: it ends at once. It needs only a little stack.
+extern "C" fn child(_: usize) -> ! {
+    thread_exit()
+}
+
 fn main(seed: usize) {
     println!("fuzzer: making {CALLS} system calls with random arguments");
     let mut random = Random(seed as u64 | 1);
@@ -98,6 +117,11 @@ fn main(seed: usize) {
     let mut own = 0u32;
     // Calls that returned something in a result word no call gives.
     let mut stray = 0u32;
+    // Threads made, and started. A thread it starts must run something that
+    // is safe, or the fault would end the program: a mapped stack of its own
+    // and `child`. Without the page, none is started.
+    let (mut made, mut started) = (0u32, 0usize);
+    let stacks = allocate(1).ok().filter(|&memory| map(memory, STACKS).is_ok());
     // SAFETY: x86-64 has SSE2.
     #[cfg(target_arch = "x86_64")]
     unsafe {
@@ -117,6 +141,10 @@ fn main(seed: usize) {
         // Keep its budget, which the check at the end needs; deleting anything
         // else, and revoking, is fair game.
         if number == 11 && args[0] == BUDGET {
+            continue;
+        }
+        // Nor the stack page of its threads, which would fault them.
+        if number == 11 && Some(args[0]) == stacks {
             continue;
         }
         // Small counts get further than huge ones.
@@ -139,6 +167,21 @@ fn main(seed: usize) {
         if matches!(number, 14 | 15 | 16 | 18) && own & endpoint != 0 {
             continue;
         }
+        if number == THREAD_CREATE && made >= MAX_THREADS {
+            continue;
+        }
+        if number == THREAD_START {
+            // Half the starts name an address that is not a stack, which must
+            // be refused; the others are safe ones, which start the thread.
+            let top = STACKS + STACK_EACH * (started + 1);
+            match stacks {
+                Some(_) if random.next() % 2 == 0 && started < 7 => {
+                    args[1] = child as *const () as usize as u64;
+                    args[2] = top as u64;
+                }
+                _ => args[2] = random.pick(&[0, 1, USER_BASE, u64::MAX]),
+            }
+        }
         // A call that can wait gets a deadline, never one that would wait for
         // ever: none at all, one that has passed, or one a little way off.
         if matches!(number, 5 | 14 | 15 | 16 | 18) {
@@ -154,11 +197,14 @@ fn main(seed: usize) {
         // succeeds gives more than two words besides it, except the ones that
         // receive a message, which cannot succeed here: the rest must come back
         // zero, not as the random words that went in.
-        let receives = matches!(number, 14 | 16 | 18);
+        // `VERSION` gives three: the version and the features.
+        let receives = matches!(number, 14 | 16 | 18 | 19);
         if !receives && results[3..].iter().any(|&word| word != 0) {
             stray += 1;
         }
         match (number, result) {
+            (THREAD_CREATE, Ok(())) => made += 1,
+            (THREAD_START, Ok(())) => started += 1,
             (10, Ok(())) => own |= 1 << results[1],
             (11, Ok(_)) => own &= !slot,
             // Whatever is derived from an object of its own is as unreachable.

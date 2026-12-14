@@ -56,3 +56,8 @@ bench = false
 name = "client"
 test = false
 bench = false
+
+[[bin]]
+name = "threads"
+test = false
+bench = false

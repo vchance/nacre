@@ -129,9 +129,80 @@ handle it.
    (done).
 3. `Shootdown` with a core mask per domain; loom models for two threads.
 4. Thread objects and the four calls; dying threads and cross-core stop;
-   domain end when its last thread ends.
-5. Tests: host tests for every call and race the design names; loom for
+   domain end when its last thread ends (done).
+5. Tests (done): host tests for every call and race the design names; loom for
    stop-while-running and two threads of one domain on two cores; a `threads`
    program in the matrix (several threads of one domain calling the echo
    server and incrementing a shared counter), and the fuzzers learning the
    new calls.
+
+## 9. As built (steps 4 and 5)
+
+Where the build differs from, or settles, what sections 2 and 3 say.
+
+**Calls.** `THREAD_CREATE (budget) -> slot` (20), `THREAD_START (thread, entry,
+stack, argument)` (21), `THREAD_EXIT ()` (22), `THREAD_STOP (thread)` (23);
+`rights::CONTROL` (a new right, 256, which is all a thread capability has and
+needs); `feature::THREADS`; `VERSION` 1.1. There is no `kind::THREAD`: a
+thread is not made by `CREATE`, since it needs a free slot of the fixed table
+of threads and belongs to the caller's domain. `THREAD_START` also refuses (as
+`INVALID`) an `entry` or a `stack` that is not an address of program memory
+(`stack` may be the end of the space, being a top). `GONE` says the thread
+ended; `INVALID` says it is not stopped, or is another domain's.
+
+**A thread that was made and not started** is in the state `Stopped`: its slot
+is taken (`alive`), its generation is counted, it has no context and is on no
+queue. It is a thread of its domain but not a live one: the domain ends when
+the last *started* thread ends (`THREAD_EXIT`), as nothing could start the
+rest. `THREAD_STOP` of it frees the slot at once.
+
+**Two flags on a thread's record**, both under its lock: `running` (a core
+holds it, from `admit` or the start of `finish` to the `park` or `interrupted`
+that lets it go) and `dying` (marked to end, never un-marked). Whoever marks a
+thread reads `running` in the same step, so it is told whether a core holds it.
+
+- A thread no core holds is ended on the spot (`retire_thread`): it leaves its
+  wait, its queued entry is taken back (`Host::dequeue`; a core that took it a
+  moment before is refused by `admit`, which also refuses a thread of an
+  earlier use of the slot), its slot is emptied and the generation stays.
+- A thread a core holds is marked and its core kicked (`Host::kick`). The core
+  ends it at its next entry: `finish` does not make the call of a thread that is
+  marked; `park` and `interrupted`, which a core calls only after it has left
+  the thread's page tables, end it. Run queues are sized for a thread each
+  and one entry more per core, since an entry of a thread that ended while a
+  core was about to queue it is left, and refused at `admit`.
+
+**`THREAD_STOP`** takes the global lock as every such call does. For a thread a
+core holds, the caller blocks (`State::Stopping`) and is woken, with success,
+by `retire_thread` when the target's core has ended it; several stoppers of one
+target are kept as a mask. It does not spin: the target's core needs the global
+lock, which the caller holds, to end the thread, and a blocked caller costs
+its core nothing. Two threads that stop each other cannot wait for ever: each
+that is marked is ended by its own core without making its call, and
+a stopper that is itself ended is skipped when its target stops. A thread that
+stops itself does what `THREAD_EXIT` does.
+
+**Domain end** (`Locked::end_domain`). Every thread is marked; those no core
+holds are ended; capabilities are deleted; the other threads' cores are kicked.
+If a core other than the caller's holds a thread, the domain stays in its
+`ending` state, with its address space, until the last of those threads has been
+ended by its core (`retire`), which frees it. The argument is in the comment on
+`end_domain`: a thread is ended only after its core has switched to the kernel's
+tables, and the space is freed only when no thread is left, so no core can be
+in it. The caller's own thread, if it is the only one held, is ended at once and
+the tables it has active are dropped first, as before. `end_all`, for when
+nothing can run, frees every domain at once.
+
+The capabilities of a dying domain go at the start, so a call another thread
+had begun finds an empty table, and one it makes later is never made.
+
+**Not done.** Per-budget limits on thread slots. A thread that runs on and
+on in a domain that has ended is ended only when its core next enters the
+kernel (the kick, or its timer): a core is not preempted in the kernel.
+
+**Tests.** `core/src/tests/threads.rs` (every call, stop of a blocked, queued
+and running thread, `EXIT` with threads on several "cores", the last
+`THREAD_EXIT`, faults, shared capabilities, IPC by two threads, mutual stop,
+the slot table), two loom models (a stop racing the target's own call; a domain
+end racing a thread finishing on another core), the two fuzzers, and the
+`threads` program in the matrix.

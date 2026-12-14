@@ -24,10 +24,12 @@ mod programs {
     pub const CLOCK: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/clock"));
     pub const ECHO: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/echo"));
     pub const CLIENT: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/client"));
+    pub const THREADS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/threads"));
 }
 
-/// How many `client` programs are started, which `echo` waits for.
-const CLIENTS: usize = 3;
+/// How many clients of `echo` are started, which `echo` waits for: three
+/// `client`s and the `threads` program, whose threads all call it.
+const CLIENTS: usize = 4;
 
 /// Pages each program may have the kernel use for it: 4 MiB.
 const BUDGET: usize = 1024;
@@ -103,7 +105,7 @@ fn load_programs(scheduler: &Scheduler) {
     // only a way to receive; the producer hands it the rest.
     /// Client n's badge is this plus n; `client` checks the server saw it.
     const CLIENT_BADGE: u64 = 0xc11e_0000;
-    let programs: [(&'static str, &[u8], usize, &[(ObjectId, Rights, u64)]); 12] = [
+    let programs: [(&'static str, &[u8], usize, &[(ObjectId, Rights, u64)]); 13] = [
         ("spinner", programs::SPINNER, 0, &[]),
         (
             "producer",
@@ -146,6 +148,9 @@ fn load_programs(scheduler: &Scheduler) {
         ("client", programs::CLIENT, 1, &[(service, rights::SEND, CLIENT_BADGE + 1)]),
         ("client", programs::CLIENT, 2, &[(service, rights::SEND, CLIENT_BADGE + 2)]),
         ("client", programs::CLIENT, 3, &[(service, rights::SEND, CLIENT_BADGE + 3)]),
+        // Several threads of one domain, all calling the server through the
+        // one capability, which is badged as client 4.
+        ("threads", programs::THREADS, 0, &[(service, rights::SEND, CLIENT_BADGE + 4)]),
     ];
     for (name, image, argument, capabilities) in programs {
         let budget = scheduler.create(Object::budget(BUDGET));

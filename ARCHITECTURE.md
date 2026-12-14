@@ -180,7 +180,7 @@ So there are two layers:
 
 The message layer is specified in [docs/ipc.md](docs/ipc.md), which replaces the earlier channel design (a pair of rings plus a kernel queue for capability transfer). Where this section and that document disagree, the document wins.
 
-**Versioning.** Decided (owner, 2026-12-13): a `VERSION` system call returns a major and minor ABI version and a bitmap of optional features. The major version changes only when a call's meaning changes, and call numbers are never reused (as with the retired 2 and 3); the minor version grows when calls are added. Programs check once at start. Unknown calls return `INVALID`. The interface is defined once, in the `abi` crate, for the kernel and programs alike.
+**Versioning.** Decided (owner, 2026-12-13): a `VERSION` system call returns a major and minor ABI version and a bitmap of optional features. The major version changes only when a call's meaning changes, and call numbers are never reused (as with the retired 2 and 3); the minor version grows when calls are added. Programs check once at start. Unknown calls return `INVALID`. The interface is defined once, in the `abi` crate, for the kernel and programs alike. Version 1.1 added the four thread calls (`THREAD_CREATE`, `THREAD_START`, `THREAD_EXIT`, `THREAD_STOP`, numbers 20 to 23), the `CONTROL` right and the `THREADS` feature bit (`docs/threads.md`).
 
 **Typed messages.** Messages are fixed-layout Rust structs, validated on receipt with no parsing step. Interfaces carry a version hash checked at connection time. WASI interfaces, defined in WIT, are mapped onto these at the runtime boundary. I would not design a new schema language until two real services exist.
 

@@ -197,11 +197,15 @@ def check(text, cores, arm=False):
         "fuzzer: survived",
         "allocating after: answered",
         "fuzzer: a call that does not exist is invalid",
-        "version: 1.0 features 0x0",
+        "version: 1.1 features 0x1",
         "clock: timed out after",
         "clock: a deadline that has passed times out",
         "consumer: was handed capabilities in slots",
-        "echo: answered 3000 calls from 3 clients",
+        "echo: answered 4000 calls from 4 clients",
+        "threads: 4 threads, counter 4000, all answered",
+        "threads: stopped a spinning thread; it stayed stopped, and its capability is gone",
+        "threads: exiting with a thread still running",
+        "[kernel] threads exited",
         "all programs done, kernel still running",
     ]
     if "(x86_64)" in text:
@@ -237,6 +241,8 @@ def check(text, cores, arm=False):
         problems.append(f"{answered} of 3 clients had all 1000 calls answered")
     if "client: WRONG" in text or "echo: WRONG" in text:
         problems.append("the echo server or a client saw a wrong answer")
+    if "threads: WRONG" in text:
+        problems.append("the threads program saw something wrong")
     # With one core every client and the server share it, so a call finds the
     # server waiting, and a reply the caller, nearly every time: the kernel
     # says how many of each program's calls it handed straight to the partner.

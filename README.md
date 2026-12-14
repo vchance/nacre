@@ -157,6 +157,18 @@ retired. The `echo` and `client` programs are the example: three clients call
 the server a thousand times each, on several cores, and check every answer and
 the badge the server saw.
 
+A domain may have several threads (`docs/threads.md`). `THREAD_CREATE` (20)
+makes a stopped thread, paid for like an endpoint, and gives a capability with
+the `CONTROL` right; `THREAD_START` (21) starts it at an entry, with a stack
+and an argument, on the caller's core; `THREAD_EXIT` (22) ends the calling
+thread (the program ends with its last started thread), and `THREAD_STOP` (23)
+ends another and returns when it has stopped, even if it ran on another core.
+`EXIT` still ends the whole program, and a fault in any thread does too. The
+`threads` program is the example: four threads of one program each call the
+echo server (the fourth client) and add to a shared counter, then it stops a
+spinning thread and exits with another still running. `VERSION` reports 1.1
+and the `THREADS` feature bit.
+
 There is no one lock on the IPC path. `SEND`, `CALL`, `RECEIVE`, `REPLY`,
 `REPLY_RECEIVE`, `SIGNAL` and `WAIT` take the caller's capability table and the
 lock of each endpoint, reply object or notification they name, so calls on

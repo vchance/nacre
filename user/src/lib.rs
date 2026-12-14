@@ -131,6 +131,44 @@ pub fn exit() -> ! {
     unreachable!("the kernel does not return from exit")
 }
 
+/// A new thread of this program's domain, stopped, paid for by the budget in
+/// `budget`: returns the slot of the capability that names it. It does not run
+/// until `thread_start`.
+pub fn thread_create(budget: u64) -> Result<u64, Error> {
+    syscall(call::THREAD_CREATE, [budget, 0, 0, 0]).map(|[slot, _]| slot)
+}
+
+/// Starts the stopped thread `thread` names at `entry`, which gets `argument`,
+/// with `stack` as the top of its stack: an address of the program's own
+/// memory, 16-byte aligned, that the thread's stack may grow down from. It
+/// runs at once, on this thread's core or another. `entry` must not return.
+pub fn thread_start(
+    thread: u64,
+    entry: extern "C" fn(usize) -> !,
+    stack: usize,
+    argument: usize,
+) -> Result<(), Error> {
+    syscall(
+        call::THREAD_START,
+        [thread, entry as usize as u64, stack as u64, argument as u64],
+    )
+    .map(drop)
+}
+
+/// Ends this thread only. If it was the program's last thread that had been
+/// started, the program ends, as by `exit`.
+pub fn thread_exit() -> ! {
+    let _ = syscall(call::THREAD_EXIT, [0; 4]);
+    unreachable!("the kernel does not return from thread_exit")
+}
+
+/// Ends the thread `thread` names, which is one of this program's, and
+/// returns once it has stopped, even if it ran on another core. `Gone` if it
+/// has ended already.
+pub fn thread_stop(thread: u64) -> Result<(), Error> {
+    syscall(call::THREAD_STOP, [thread, 0, 0, 0]).map(drop)
+}
+
 /// No capability, in a message's slots.
 pub const NO_SLOT: u16 = abi::NO_SLOT as u16;
 
