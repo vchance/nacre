@@ -84,6 +84,7 @@ pub fn seq_cst_fence() {
 /// 6. `THREAD`: a thread's saved state and wake-up flags.
 /// 7. `TIMER`: a core's deadline queue.
 /// 8. `RUNQUEUE`: a core's run queue, by core.
+/// 9. `CONSOLE`: the kernel's output, one whole `WRITE` or log line a time.
 pub mod rank {
     pub const GLOBAL: u32 = 1 << 16;
     pub const TABLE: u32 = 2 << 16;
@@ -98,6 +99,8 @@ pub mod rank {
     pub const THREAD: u32 = 6 << 16;
     pub const TIMER: u32 = 7 << 16;
     pub const RUNQUEUE: u32 = 8 << 16;
+    /// What keeps one core's output whole: taken last, and nothing under it.
+    pub const CONSOLE: u32 = 9 << 16;
 }
 
 #[cfg(any(test, feature = "fake"))]

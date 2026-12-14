@@ -11,6 +11,7 @@ use core::fmt;
 pub mod boot;
 pub mod heap;
 pub mod link;
+pub mod latency;
 pub mod priority;
 pub mod spawn;
 pub mod sync;

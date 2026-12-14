@@ -250,24 +250,38 @@ impl<A: Arch> PageList<A> {
 
     /// `count` zeroed sandbox frames, or `None`, with nothing kept, if memory runs out.
     pub fn allocate(count: usize) -> Option<Self> {
-        assert!(count <= Self::MAX);
-        let mut pages = PageList {
+        let mut pages = Self::empty()?;
+        pages.extend(count).then_some(pages)
+    }
+
+    /// A list of no frames yet, or `None` if the kernel pool is out.
+    pub fn empty() -> Option<Self> {
+        Some(PageList {
             list: A::kernel_frames().allocate::<A>()?,
             count: 0,
             machine: PhantomData,
-        };
-        while pages.count < count {
-            let frame = A::frames().allocate::<A>()?;
+        })
+    }
+
+    /// Takes and zeroes `more` frames, which the list then owns: at most `MAX`
+    /// in all. False if memory runs out; the list keeps what it got.
+    pub fn extend(&mut self, more: usize) -> bool {
+        let count = self.count + more;
+        assert!(count <= Self::MAX);
+        while self.count < count {
+            let Some(frame) = A::frames().allocate::<A>() else {
+                return false;
+            };
             // SAFETY: the list frame is the kernel's own, identity mapped, and
             // `count` stays within it.
             unsafe {
-                (A::kernel_virt(pages.list.address()) as *mut usize)
-                    .add(pages.count)
+                (A::kernel_virt(self.list.address()) as *mut usize)
+                    .add(self.count)
                     .write(frame.address())
             };
-            pages.count += 1;
+            self.count += 1;
         }
-        Some(pages)
+        true
     }
 
     /// Writes `bytes` from the start of the pages, which nothing maps yet.
@@ -293,7 +307,7 @@ impl<A: Arch> PageList<A> {
 
     pub fn address(&self, index: usize) -> usize {
         assert!(index < self.count);
-        // SAFETY: as in `allocate`; entries below `count` are written.
+        // SAFETY: as in `extend`; entries below `count` are written.
         unsafe { (A::kernel_virt(self.list.address()) as *const usize).add(index).read() }
     }
 }

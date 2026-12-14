@@ -146,16 +146,44 @@ impl<A: Arch> AddressSpace<A> {
     /// Maps `frame`, which this space does not own, at `address`. Fails if out
     /// of memory or if `address` is already mapped, and says which.
     pub fn map_shared(&mut self, address: usize, frame: usize, kind: Kind) -> Result<(), MapError> {
+        self.write_shared(address, frame, kind)?;
+        A::publish_tables();
+        Ok(())
+    }
+
+    /// `map_shared`, without the barrier that lets other cores' walks see the
+    /// entry: for a range of pages, followed by one `publish`. (A new table is
+    /// published before it is linked, as always.)
+    pub fn write_shared(&mut self, address: usize, frame: usize, kind: Kind) -> Result<(), MapError> {
         let (leaf, slot) = self.leaf(address)?;
         // SAFETY: a table of this space.
         unsafe { table::<A>(leaf)[slot] = A::user_leaf_entry(frame, kind) };
-        A::publish_tables();
         Ok(())
+    }
+
+    /// Orders the entries written and cleared before this ahead of what comes.
+    pub fn publish(&self) {
+        A::publish_tables();
     }
 
     /// Removes a page put there by `map_shared`. A core switching to this
     /// space flushes its TLB; a core running it must be interrupted first.
     pub fn unmap(&mut self, address: usize) {
+        self.clear(address);
+        // Before any core is told to forget the translation.
+        A::publish_tables();
+    }
+
+    /// `unmap` of `pages` pages from `address`, with one barrier for them all:
+    /// a barrier a page is most of the time it takes.
+    pub fn unmap_range(&mut self, address: usize, pages: usize) {
+        for page in 0..pages {
+            self.clear(address + page * PAGE);
+        }
+        A::publish_tables();
+    }
+
+    fn clear(&mut self, address: usize) {
         let mut current = self.root;
         for depth in 0..3 {
             // SAFETY: a table of this space.
@@ -167,8 +195,6 @@ impl<A: Arch> AddressSpace<A> {
         }
         // SAFETY: as above.
         unsafe { table::<A>(current)[index(address, 3)] = 0 };
-        // Before any core is told to forget the translation.
-        A::publish_tables();
     }
 
     /// The frame behind the program page at `address`, if the program can read it.

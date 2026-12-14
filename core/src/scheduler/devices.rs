@@ -369,7 +369,7 @@ impl<H: Host> Locked<'_, '_, H> {
             let mut state = self.s.line(slot);
             assert!(state.bound.is_none(), "an interrupt goes while bound");
             H::mask_line(state.number);
-            H::log(format_args!(
+            self.s.log(format_args!(
                 "interrupt {}: fired {} times",
                 state.number, state.count
             ));

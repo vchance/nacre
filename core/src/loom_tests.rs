@@ -2304,3 +2304,102 @@ fn loom_a_revocation_racing_the_teardown_of_a_holders_budget() {
         s.check_waits();
     });
 }
+
+/// Thread `p`'s `ALLOCATE` of three pages (a chunk is one under loom) from the
+/// budget in `slot`, its steps taken one after another. Unlike `syscall`, a
+/// thread that is ended between two steps is `Done::Ended`.
+fn allocating(s: &Sched, p: usize, core: usize, slot: u64) -> Done {
+    let event = Event::Syscall {
+        number: call::ALLOCATE,
+        args: args([slot, 3, 0, 0]),
+    };
+    let mut after = s.finish(s.id(p), FakeContext::default(), event, core);
+    loop {
+        after = match after {
+            After::Continue(context) => return Done::Ran(context.result.expect("answered")),
+            After::Work(context, _) => s.finish(s.id(p), context, Event::Work, core),
+            After::Stop => {
+                assert!(s.park(s.id(p)).is_none());
+                assert!(!s.alive(p), "an ALLOCATE that did not come back");
+                return Done::Ended;
+            }
+            After::Switch(_) => panic!("an ALLOCATE that switched"),
+        };
+    }
+}
+
+/// An `ALLOCATE` in chunks by a thread on a budget lent to it, racing what its
+/// lender does to the budget: `what` is the call, on the lender's own slot for
+/// it. Whichever way they interleave, the allocation is made or answered
+/// `GONE` or `NO_CAPABILITY`, and nothing half made stays charged.
+fn allocation_against(what: u64) {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    check_big(move || {
+        let (s, budget, _) = world();
+        let m = s.spawn_bare("m", &[], budget).unwrap();
+        let x = s.spawn_bare("x", &[], budget).unwrap();
+        let sub = made(&s, m, call::SPLIT, [abi::BUDGET_SLOT as u64, 40, 0, 0]);
+        let object = s.capability_of(s.domain_of(m), sub).unwrap().object;
+        let lent = s.give(s.domain_of(m), sub, s.domain_of(x), rights::ALL);
+        let other = {
+            let s = s.clone();
+            spawn_big(move || allocating(&s, x, 1, lent))
+        };
+        let done = syscall(&s, m, 0, what, args([sub, 0, 0, 0]));
+        assert!(matches!(done, Done::Ran([status::OK, ..])), "{done:?}");
+        let allocated = other.join().unwrap();
+        let failed = match allocated {
+            Done::Ran([status::OK, ..]) => false,
+            Done::Ran([status::GONE | status::NO_CAPABILITY, ..]) => true,
+            other => panic!("{other:?}"),
+        };
+        s.check_waits();
+        assert_eq!(s.global().charged_ahead(), 0);
+        if what == call::DESTROY {
+            assert!(s.global().objects.get(object).is_none());
+        } else if failed {
+            assert_eq!(s.global().objects.left(object), 40);
+        }
+    });
+}
+
+#[test]
+fn loom_a_destroy_racing_an_allocation_from_the_budget() {
+    allocation_against(call::DESTROY);
+}
+
+#[test]
+fn loom_a_revocation_racing_an_allocation_from_the_budget() {
+    allocation_against(call::REVOKE);
+}
+
+/// The domain of a thread in the middle of an `ALLOCATE` ended under it: the
+/// thread goes, and what it had of the object with it.
+#[test]
+fn loom_the_end_of_a_domain_racing_its_allocation() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    check_big(|| {
+        let (s, budget, _) = world();
+        let m = s.spawn_bare("m", &[], budget).unwrap();
+        let x = s.spawn_bare("x", &[], budget).unwrap();
+        let sub = made(&s, m, call::SPLIT, [abi::BUDGET_SLOT as u64, 40, 0, 0]);
+        let object = s.capability_of(s.domain_of(m), sub).unwrap().object;
+        let lent = s.give(s.domain_of(m), sub, s.domain_of(x), rights::ALL);
+        let other = {
+            let s = s.clone();
+            spawn_big(move || allocating(&s, x, 1, lent))
+        };
+        s.end(x, format_args!("ended by the model"));
+        let allocated = other.join().unwrap();
+        // One that had its answer before the end is still with its core.
+        if s.alive(x) {
+            assert!(s.park(s.id(x)).is_none());
+        }
+        assert!(!s.alive(x));
+        s.check_waits();
+        assert_eq!(s.global().charged_ahead(), 0);
+        // All of it back, unless the object was made first and its capability
+        // went with the domain.
+        assert_eq!(s.global().objects.left(object), 40, "{allocated:?}");
+    });
+}

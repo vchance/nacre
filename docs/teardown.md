@@ -128,7 +128,8 @@ The calling thread does the work without returning to its program. Each step
 runs under the global lock with every table, and does one of: end one domain
 (at most 64 threads, 32 capabilities, 16 mappings of at most 512 pages each,
 or 16 384 of device memory, as `DOMAIN_END`); stop one thread; destroy one
-device; remove one mapping; or destroy one object (a sweep of 512 slots, at
+device; remove one mapping; drop an `ALLOCATE` half made from a budget that goes
+(docs/realtime.md); or destroy one object (a sweep of 512 slots, at
 most 64 wake-ups, at most 512 frames). Finding the object descends at most 16
 budgets. No cursor is kept: a step looks at what is left, so a `DESTROY` of
 the same budget, by anyone with the right, carries on from where one stopped,

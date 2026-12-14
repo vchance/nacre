@@ -52,6 +52,8 @@ pub(super) enum Work {
     Destroy(ObjectId),
     /// A `REVOKE`, which holds nothing (`revoke`).
     Revoke(Revocation),
+    /// An `ALLOCATE`, whose frames are in `Global::allocating` (`allocate`).
+    Allocate,
     /// The budget is gone: the call is to be answered.
     Done,
 }
@@ -126,6 +128,7 @@ impl<H: Host> Locked<'_, '_, H> {
         let root = match work {
             Some(Work::Destroy(root)) => root,
             Some(Work::Revoke(revocation)) => return self.continue_revoke(t, revocation),
+            Some(Work::Allocate) => return self.continue_allocation(t),
             _ => return self.answered(t),
         };
         s.metrics.teardown_step();
@@ -219,6 +222,17 @@ impl<H: Host> Locked<'_, '_, H> {
             self.stop_thread(t);
             return Step::More;
         }
+        // Then what is being made of memory it paid for, by threads that stay:
+        // their next step finds nothing, and they are answered `GONE`.
+        for t in 0..MAX_THREADS {
+            let paid = self.g.allocating[t]
+                .as_ref()
+                .is_some_and(|a| self.g.objects.within(a.budget, root));
+            if paid {
+                self.cancel_allocation(t);
+                return Step::More;
+            }
+        }
         // Then the devices its domains made, which sit in the kernel's chunks.
         for slot in 0..DEVICE_SLOTS {
             if let Some((object, owner)) = self.g.device_objects[slot] {
@@ -283,6 +297,7 @@ impl<H: Host> Locked<'_, '_, H> {
                 .iter()
                 .any(|d| d.is_some_and(|(_, owner)| owner == budget))
             || (0..MAX_THREADS).any(|t| self.s.thread(t).budget == Some(budget))
+            || self.g.allocating.iter().flatten().any(|a| a.budget == budget)
     }
 
     /// Ends thread `t` as `THREAD_STOP` does, without waiting: at once if no

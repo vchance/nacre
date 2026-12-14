@@ -1,6 +1,7 @@
 //! Host tests for the portable kernel logic. Each module also has property
 //! tests, which run many random cases and shrink a failure to a small one.
 
+mod allocate;
 mod cap;
 mod devices;
 mod closed;

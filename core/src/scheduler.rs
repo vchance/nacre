@@ -47,6 +47,9 @@ use devices::{Claim, DEVICE_SLOTS, Line, NO_LINE};
 mod teardown;
 use teardown::Work;
 
+mod allocate;
+use allocate::Allocation;
+
 mod revoke;
 use revoke::Revocation;
 
@@ -650,6 +653,8 @@ pub struct Global<H: Host> {
     /// found it has let go of every object's lock (`Locked::settle`). Empty
     /// whenever the global lock is free.
     pending: [Option<Pending>; MAX_THREADS],
+    /// Per thread: the memory object it is making a chunk at a time.
+    allocating: [Option<Allocation<H>>; MAX_THREADS],
 }
 
 pub struct Scheduler<H: Host> {
@@ -673,10 +678,15 @@ pub struct Scheduler<H: Host> {
     /// Per thread: its priority and core, packed (`Placement`), for a core to
     /// read without a lock. Written under the global lock.
     placements: [AtomicU32; MAX_THREADS],
+    /// One writer at a time to the kernel's output, apart from the global
+    /// lock: `WRITE` to a slow port then holds up no call but another's
+    /// output.
+    console: SpinLock<()>,
     /// Set while every domain is being ended: no thread is queued again, since
     /// its address space is about to be freed.
     ending_all: AtomicBool,
-    /// The threads, by slot, in the middle of a `DESTROY` or `REVOKE`, a bit each. Written
+    /// The threads, by slot, in the middle of a `DESTROY`, `REVOKE` or
+    /// `ALLOCATE`, a bit each. Written
     /// under the global lock; a core reads its own thread's bit.
     working: AtomicU64,
     /// What is counted about threads, domains and calls: see `metrics`. The
@@ -719,6 +729,7 @@ macro_rules! scheduler_body {
                 handled: 0,
                 faulted: 0,
                 pending: [None; MAX_THREADS],
+                allocating: [const { None }; MAX_THREADS],
             }),
             domains: array_of!(MAX_DOMAINS, Domain::new()),
             records: array_of!(MAX_THREADS, SpinLock::new(Thread::new())),
@@ -729,6 +740,7 @@ macro_rules! scheduler_body {
             line_numbers: array_of!(DEVICE_SLOTS, AtomicU32::new(NO_LINE)),
             threads: Threads::new(),
             placements: array_of!(MAX_THREADS, AtomicU32::new(0)),
+            console: SpinLock::new(()),
             ending_all: AtomicBool::new(false),
             working: AtomicU64::new(0),
             metrics: Metrics::new(),
@@ -747,7 +759,8 @@ pub enum Flow {
     /// It waits as `Blocked`, and the call made this thread runnable, on this
     /// core, to be run next without being queued: see `Scheduler::handoff`.
     Handoff(usize),
-    /// It has a step of a `DESTROY` or a `REVOKE` left; see `After::Work`.
+    /// It has a step of a `DESTROY`, a `REVOKE` or an `ALLOCATE` left; see
+    /// `After::Work`.
     Working(bool),
     /// It is gone.
     Ended,
@@ -918,6 +931,8 @@ impl<H: Host> Scheduler<H> {
         locked.g.handled = 0;
         locked.g.faulted = 0;
         locked.g.pending.fill(None);
+        // Frees the frames of what was being made.
+        locked.g.allocating.iter_mut().for_each(|a| *a = None);
         locked.g.tree.clear();
         for (number, line) in self.line_numbers.iter().zip(&self.lines) {
             number.store(NO_LINE, Release);
@@ -1537,11 +1552,45 @@ impl<H: Host> Scheduler<H> {
                 Flow::Ran
             }
             call::INTERRUPT_ACK => self.interrupt_ack(i, args[0]),
+            call::WRITE => {
+                let reply = self.write(i, args[0], args[1]);
+                self.complete(i, reply)
+            }
             _ => {
                 let mut slow = self.lock_slow(Some(i));
                 slow.view().syscall(i, number, args)
             }
         }
+    }
+
+    /// `WRITE` by thread `i`: copies the text under the global lock, which
+    /// keeps the program's memory there, and writes it out under the console
+    /// lock alone, so that a slow port stalls no other core's calls. The core
+    /// that writes still has interrupts masked (`docs/realtime.md`).
+    fn write(&self, i: usize, address: u64, length: u64) -> Reply {
+        let mut buffer = [0; MAX_WRITE];
+        let text = usize::try_from(length)
+            .ok()
+            .and_then(|n| buffer.get_mut(..n));
+        let text = text.ok_or(status::BAD_ADDRESS)?;
+        let address = usize::try_from(address).map_err(|_| status::BAD_ADDRESS)?;
+        {
+            let mut slow = self.lock_slow(Some(i));
+            let mut locked = slow.view();
+            let d = self.domain_of(i);
+            if !locked.domain(d).space.read(address, text) {
+                return Err(status::BAD_ADDRESS);
+            }
+        }
+        let _console = self.console.lock_rank(rank::CONSOLE);
+        H::output(text);
+        DONE
+    }
+
+    /// A line of the kernel's log, kept whole.
+    fn log(&self, message: fmt::Arguments) {
+        let _console = self.console.lock_rank(rank::CONSOLE);
+        H::log(message);
     }
 
     /// Gives thread `i` the results of a call that has them, or notes that it
@@ -2154,6 +2203,13 @@ impl<H: Host> Scheduler<H> {
             };
             assert_eq!(locked.g.handled & 1 << i != 0, alive && handler, "thread {i}");
             assert_eq!(locked.g.faulted & 1 << i != 0, alive && fault, "thread {i}");
+            if locked.g.allocating[i].is_some() {
+                let work = self.thread(i).work;
+                assert!(
+                    alive && work == Some(Work::Allocate),
+                    "thread {i} left an allocation"
+                );
+            }
             if !alive {
                 continue;
             }
@@ -2755,7 +2811,7 @@ impl<H: Host> Locked<'_, '_, H> {
         let object = match self.g.domains[d].as_mut() {
             Some(domain) if !domain.ending => {
                 domain.ending = true;
-                H::log(format_args!("{} {why}", domain.name));
+                s.log(format_args!("{} {why}", domain.name));
                 domain.object
             }
             // Already ending: its threads are marked and kicked.
@@ -2857,6 +2913,7 @@ impl<H: Host> Locked<'_, '_, H> {
         s.cancel(t, None, Filter::Any, &How::Quiet);
         let id = s.id(t);
         H::dequeue(id);
+        self.cancel_allocation(t);
         self.forget_context(t);
         let (waiters, handler, paid, work) = {
             let mut thread = s.thread(t);
@@ -2914,7 +2971,6 @@ impl<H: Host> Locked<'_, '_, H> {
         // `Err` is what the call did to its caller, if it answers itself.
         let done: Result<Reply, Flow> = 'call: {
             Ok(match number {
-            call::WRITE => self.write(d, a, b),
             call::EXIT => break 'call Err(self.exit(t, d, domain::how::EXIT)),
             call::THREAD_CREATE => self.thread_create(d, a, b),
             call::DOMAIN_CREATE => self.domain_create(d, a, Name::from_words([b, c])),
@@ -2949,7 +3005,10 @@ impl<H: Host> Locked<'_, '_, H> {
                 Ok(reply) => reply,
                 Err(flow) => break 'call Err(flow),
             },
-            call::ALLOCATE => self.allocate(d, a, b),
+            call::ALLOCATE => match self.allocate(t, d, a, b) {
+                Ok(reply) => reply,
+                Err(flow) => break 'call Err(flow),
+            },
             call::SPLIT => self.split(d, a, b),
             call::CREATE => self.create_object(d, a, b),
             call::CONTEXT_SET => self.context_set(t, d, a, b, c),
@@ -3267,20 +3326,6 @@ impl<H: Host> Locked<'_, '_, H> {
         Ok(None)
     }
 
-    fn write(&mut self, d: usize, address: u64, length: u64) -> Reply {
-        let mut buffer = [0; MAX_WRITE];
-        let text = usize::try_from(length)
-            .ok()
-            .and_then(|n| buffer.get_mut(..n));
-        let text = text.ok_or(status::BAD_ADDRESS)?;
-        let address = usize::try_from(address).map_err(|_| status::BAD_ADDRESS)?;
-        if !self.domain(d).space.read(address, text) {
-            return Err(status::BAD_ADDRESS);
-        }
-        H::output(text);
-        DONE
-    }
-
     /// Whether domain `to`, which will take `accept` capabilities, can be given
     /// the ones in `transfers` from domain `from`: `REFUSED` if not, and `GONE`
     /// or `NO_CAPABILITY` if one is not what it was when the send began.
@@ -3439,10 +3484,8 @@ impl<H: Host> Locked<'_, '_, H> {
                 // see that before anything can run it.
                 H::with_window(0, frame, |page| H::sync_code(page as usize, PAGE));
             }
-            if let Err(error) = domain.space.map_shared(address + k * PAGE, frame, kind) {
-                for done in 0..k {
-                    domain.space.unmap(address + done * PAGE);
-                }
+            if let Err(error) = domain.space.write_shared(address + k * PAGE, frame, kind) {
+                domain.space.unmap_range(address, k);
                 failed = Some(match error {
                     MapError::NoMemory => status::NO_MEMORY,
                     MapError::Taken => status::BAD_ADDRESS,
@@ -3450,6 +3493,7 @@ impl<H: Host> Locked<'_, '_, H> {
                 break;
             }
         }
+        domain.space.publish();
         let used = domain.space.frame_count() - before;
         domain.charged += used;
         assert!(self.g.objects.charge(budget, used), "budget overdrawn");
@@ -3470,35 +3514,6 @@ impl<H: Host> Locked<'_, '_, H> {
         });
         self.g.objects.acquire(capability.object);
         DONE
-    }
-
-    /// Creates a memory object of `pages` pages, paid for by the budget in
-    /// `slot`, and gives it a capability with the read, write and execute
-    /// rights (a mapping has at most one of the last two).
-    ///
-    /// This runs under the global lock, and the frame allocator zeroes every
-    /// frame it hands out, so a call for the most pages (`PageList::MAX`, 512)
-    /// holds the lock for 2 MiB of zeroing. Lowering that means taking the
-    /// frames before the lock, which this call path does not allow, because
-    /// the lock is taken before any call is dispatched; or lowering the most
-    /// pages one call may ask for, which is a change to the system call
-    /// interface. Neither is done here; the owner should decide.
-    fn allocate(&mut self, d: usize, slot: u64, pages: u64) -> Reply {
-        let budget = self
-            .capability(d, slot, rights::SPEND, is_budget::<H>)?
-            .object;
-        let pages = usize::try_from(pages)
-            .ok()
-            .filter(|p| (1..=PageList::<H>::MAX).contains(p))
-            .ok_or(status::INVALID)?;
-        let cost = Object::<H>::memory_cost(pages);
-        let object = self.create_charged(d, budget, cost, |budget| {
-            Object::memory(pages, Some(budget))
-        })?;
-        let all = rights::READ | rights::WRITE | rights::EXECUTE;
-        let capability = self.new_capability(object, all);
-        let slot = self.install(d, capability, None)?;
-        Ok(Some(short([status::OK, slot as u64, 0, 0])))
     }
 
     /// A new endpoint, notification or reply object, paid for by the budget in
@@ -3805,9 +3820,7 @@ impl<H: Host> Locked<'_, '_, H> {
     fn unmap_mapping(&mut self, d: usize, k: usize) {
         let domain = self.domain(d);
         let mapping = domain.mappings[k].take().expect("a mapping");
-        for page in 0..mapping.pages {
-            domain.space.unmap(mapping.address + page * PAGE);
-        }
+        domain.space.unmap_range(mapping.address, mapping.pages);
         // Before the pages can be freed, no core may still reach them.
         self.shootdown(d);
         self.release(mapping.object);

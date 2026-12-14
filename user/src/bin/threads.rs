@@ -163,6 +163,7 @@ fn main(_: usize) {
     }
 
     user::priority::run();
+    user::latency::run();
 
     let Ok(never) = create_notification(BUDGET) else {
         println!("threads: WRONG, could not make a notification");

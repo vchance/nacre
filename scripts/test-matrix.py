@@ -616,6 +616,12 @@ def check(text, cores, arm=False):
     prompt = re.search(r"priority: (\d+) of 20 wake-ups ran within 2 ms", text)
     if not prompt or int(prompt.group(1)) < 8:
         problems.append("a higher thread woken from another core was slow to run")
+    # A higher thread's timed wake-ups while a lower one on its core does the
+    # longest kernel operations (docs/realtime.md). The threshold is far above
+    # what is measured, so a loaded host does not fail it.
+    late = re.search(r"latency: (\d+) of 50 timed wake-ups", text)
+    if not late or int(late.group(1)) < 40 or "latency: WRONG" in text:
+        problems.append("a higher thread was late, or the latency measurement failed")
     if "threads: WRONG" in text:
         problems.append("the threads program saw something wrong")
     if "serial: WRONG" in text:
