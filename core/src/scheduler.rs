@@ -2629,7 +2629,7 @@ impl<H: Host> Locked<'_, '_, H> {
     ///    (`cancel`), its queued entry is taken back, if a core has not got
     ///    it already (`admit` refuses it), and its slot is emptied.
     /// 3. A thread a core holds stays, marked, and its core is kicked. That
-    ///    core ends it (`park`, `interrupted`, or at once if the call that ran
+    ///    core ends it (`park`, `let_go`, `interrupted`, or at once if the call that ran
     ///    was this one) only after it has switched to the kernel's tables, so
     ///    it is out of the domain's address space by then. Ending the last
     ///    thread of an ending domain frees the space, under this same lock.

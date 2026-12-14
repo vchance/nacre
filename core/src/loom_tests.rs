@@ -10,14 +10,14 @@ use loom::thread;
 use crate::ipc::{Notification, Reply, ReplyState, Threads};
 use crate::queue::RunQueues;
 use crate::shootdown::Shootdown;
-use crate::sync::{SpinLock, spin_hint};
+use crate::sync::{SpinLock, blocking_locks, spin_hint};
 use crate::timer::{Entry, Timers};
 
-/// Runs `body` under every interleaving with at most two forced preemptions,
+/// Runs `body` under every interleaving with at most three forced preemptions,
 /// which is where nearly all concurrency bugs are, and room for the lock's spin.
 fn check(body: impl Fn() + Send + Sync + 'static) {
     let mut model = loom::model::Builder::new();
-    model.preemption_bound = Some(2);
+    model.preemption_bound = Some(3);
     model.max_branches = 100_000;
     model.check(body);
 }
@@ -902,7 +902,9 @@ fn queued(p: usize) -> Vec<[u64; WORDS]> {
 /// A scheduler on the machine, with a budget and an endpoint made by the kernel.
 fn world() -> (Arc<Sched>, ObjectId, ObjectId) {
     machine::reset();
-    let s = Arc::new(Sched::new());
+    // These models check what the kernel does under its locks, not the lock:
+    // see `blocking_locks`.
+    let s = blocking_locks(|| Arc::new(Sched::new()));
     let budget = s.create(Object::budget(1_000));
     let endpoint = s.create(Object::endpoint());
     (s, budget, endpoint)
@@ -1146,7 +1148,7 @@ fn loom_a_signal_racing_a_wait_on_two_cores() {
     let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     check_big(|| {
         machine::reset();
-        let s = Arc::new(Sched::new());
+        let s = blocking_locks(|| Arc::new(Sched::new()));
         let budget = s.create(Object::budget(1_000));
         let notification = s.create(Object::notification());
         let a = s.spawn_bare("a", &[(notification, rights::SIGNAL)], budget).unwrap();
