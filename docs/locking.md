@@ -1,0 +1,621 @@
+# Fine-grained locking
+
+Status: proposed, 2026-12-14. Design only; nothing here is built. Implements the
+owner's decision to scale the kernel's lock use, with memory allocation first.
+Numbers marked *estimate* are derived, not measured. Claims about other systems
+are cited in section 12; what could not be checked is marked **(unverified)**.
+
+## 1. Today
+
+One lock, the global lock, guards everything that is not a plain IPC call:
+address spaces, the object table, budgets, the derivation tree, slot allocators
+and fault state (`Global` in `core/src/scheduler.rs`). A call that takes it also
+takes every domain's capability table, 17 locks before it starts, and up to 23
+in all (`core/src/sync.rs`). The IPC path already avoids it (docs/ipc.md 4.13).
+
+What that means for memory, the owner's concern:
+
+- `ALLOCATE` zeroes its pages **while holding the global lock**, 16 pages
+  (64 KiB) a hold (docs/realtime.md section 7). Zeroing 2 MiB was measured at
+  about 0.3 ms, so a hold is about 9 µs (*estimate*), during which no other core
+  can allocate, map, create, derive, delete or tear down anything.
+- The frame bitmap is atomic and takes no lock, but every allocation on every
+  core writes the same three words (`first`, `count`, `lowest`) and starts its
+  search at the same bitmap word. Two cores allocating at once pass the same
+  cache lines back and forth for every frame.
+- The search starts at a hint and walks the bitmap a word at a time: 32 768
+  words for 8 GiB at worst, and it grows with RAM.
+
+A parallel branch (`c581e58`, not merged) sizes the bitmaps at boot for any RAM,
+with summary levels of 64 to 1, and for a while put the allocator under one
+lock; it is being reworked to stay lock-free. Section 3.3 says how, and assumes
+nothing about RAM size.
+
+## 2. The design in short
+
+1. **Nothing is zeroed under a lock.** Frames are claimed from the bitmap with
+   atomic operations and zeroed by the core that claimed them, holding no lock.
+2. **Things get their own locks**: one per budget, one per domain (address
+   space and lifecycle), one per capability table (exists), and one per object
+   for *who holds it* (its part of the derivation tree).
+3. **Each core allocates from its own part of the bitmap**, a batch at a time,
+   so two cores share no cache line until memory is nearly full. No per-core
+   caches of pages (section 3.4 says why not).
+4. **The global lock becomes a world lock with two modes.** Ordinary calls
+   enter *shared*, which costs a write to the core's own flag and excludes
+   nobody. A few rare operations enter *exclusive*, which waits for every core
+   to leave its call and then behaves exactly as the global lock does today.
+5. **Revocation and teardown are not behind the exclusive mode** in the end
+   state. This is where the design departs from the option the owner was told
+   about; section 6 gives the reason.
+
+Two cores in different domains with different budgets, allocating at once, then
+take no lock in common and write no cache line in common.
+
+## 3. Memory allocation
+
+### 3.1 The call path today and proposed
+
+`ALLOCATE (budget slot, pages)`, up to 512 pages:
+
+| Step | Today (all under global + 16 tables) | Proposed |
+|---|---|---|
+| Find the budget capability, check the table has room | caller's table | caller's table lock, then released |
+| Charge `pages + 1` to the budget; refuse if it or an ancestor is dying | walk up to 16 budgets | the budget's lock; ancestors' `dying` flags read as atomics |
+| A kernel frame for the page list | kernel pool bitmap | the same, no lock |
+| Per chunk of 16: claim frames | 16 searches, 16 × 3 shared words | one or two atomic operations on the core's own group |
+| Per chunk: zero | **under the global lock** | no lock; through the core's window, as now |
+| Between chunks | lock dropped, interrupts taken | interrupts taken; then the caller's table lock, briefly, to check the capability is still in its slot |
+| Make the object in a chunk the budget paid for | object directory, global | the budget's lock |
+| Insert the capability, with a tree node that has no parent | caller's table, global tree | caller's table lock; the node links to nothing, so no tree lock |
+
+The last two rows are one nested hold, table then budget, so there is never an
+object without its capability. Per call: the table lock `2 + chunks` times, the
+budget lock twice, each for a few dozen instructions; no lock while zeroing.
+The table in docs/realtime.md (what happens if the thread, budget or capability
+goes half way) is unchanged.
+
+### 3.2 Budgets
+
+A charge touches one budget only: `SPLIT` moves pages from parent to child when
+the child is made, so `ALLOCATE` does not charge up the tree. What goes up the
+tree is the question "is any ancestor being destroyed?", at most 16 reads.
+
+**The budget lock** guards: `left`, `total`, `dying`; the list of chunks the
+budget paid for and which entries in them are used; and the allocations in
+progress against it. Rules:
+
+- At most one budget lock is held at a time, and nothing is taken under it. It
+  is a leaf, so its hold is a constant: a charge, or a search of one chunk's 48
+  entries.
+- `dying` is also readable as an atomic. `DESTROY` sets it, then takes the
+  budget's lock before it looks for what is left. A charge checks the flags
+  while holding the leaf budget's lock. So a charge either finished first, and
+  teardown finds what it made in the budget's chunks, or sees the flag and
+  answers `GONE`. Teardown already keeps no cursor and looks at what is left.
+- Reference counts on objects become atomics, as in `Arc`. The last release
+  takes the owner budget's lock to remove the entry and refund it; a refund to
+  a parent takes the parent's lock after the child's is let go.
+
+**Object ids without a directory.** Today a chunk number is found through a
+two-level directory, sized for 8 GiB, guarded by the global lock, whose frames
+are "spent for good". Proposed: a chunk's number is its frame's number in the
+kernel pool, so finding an object is arithmetic, there is no directory to lock
+or to pay for, and nothing depends on RAM size. Capabilities are the only
+holders of ids and are counted, and teardown rewrites them to dead ones before
+an id is reused, so an id in use always names a live chunk.
+
+Two threads charging the **same** budget on two cores do share its lock. That
+is a multi-threaded program allocating on several cores at once, one short hold
+a call. Linux's answer to the same problem in memory cgroups is a per-CPU stock
+of pre-charged pages, 64 a batch. Not proposed here: it strands budget in
+per-core stocks and complicates `left == total` at teardown. Measure first.
+
+### 3.3 The frame bitmap: search cost, any RAM size
+
+Keep the parallel branch's shape (extents, so holes cost nothing; summary
+levels of 64 to 1, so a search is one word a level, at most 8 levels for any
+address size) and make it lock-free:
+
+- Level 0 is the bitmap, one `AtomicU64` per 64 frames. A summary bit says "the
+  word below may have a free frame".
+- **Free**: set the frame's bit; if the word was zero before, set the summary
+  bit above, and so on upward.
+- **Claim**: clear bits in a word; if that leaves it zero, clear the summary
+  bit above, then read the word again; if it is no longer zero, set the bit
+  back.
+- The invariant: a summary bit may be set over an empty word (a search finds
+  nothing, clears it and moves on) but is never left clear over a word with a
+  free frame. It is the store-then-load pattern `core/src/shootdown.rs` already
+  uses and loom already checks there. It replaces the versioned `first` hint.
+- The extents and the shape are written once at boot and read without a lock.
+- The double-free check stays: the atomic OR returns the old word.
+
+A search is bounded by the depth plus one retry for each concurrent operation
+on the same words. That is lock-free, not wait-free: a core can lose a race,
+but only to another core that made progress.
+
+**What cores share.** 8 words are one 64-byte cache line and cover 512 frames,
+2 MiB. Each core keeps a private cursor to the 2 MiB group it is allocating
+from, and cores start in different groups, spread over the bitmap. A core
+claims from its group until it is empty, then asks the summaries for the
+nearest group with room. So:
+
+- A chunk of 16 frames is claimed with one atomic AND of 16 bits (the old value
+  says which were got), not 16 searches.
+- Cores write different cache lines until groups run short. Summary words are
+  written only when a word goes between empty and not empty.
+- Filling one group before starting another keeps other groups whole, which the
+  planned 2 MiB blocks need; it is no worse for them than lowest-first.
+- Frees go to wherever the frame lives, a word (up to 64 frames) at a time. A
+  free into another core's group costs that core one cache miss.
+- `count` and the low-water mark are updated once a batch, not once a frame:
+  one shared write per 64 KiB zeroed.
+
+The kernel pool (page tables, object chunks, page lists) is the same allocator
+with its own bitmap and the same per-core cursors.
+
+### 3.4 Per-core page caches: not yet
+
+Linux keeps per-CPU lists of free pages in front of its allocator because that
+allocator is behind a lock per zone, and moves pages between the two in batches.
+Zircon's allocator was, in the snapshots found, one list behind one lock.
+Nacre's bitmap has no lock, so a per-core cache would save only cache-line
+transfers, and the per-core cursor already keeps a core on lines it owns. Against
+that, caches strand frames (64 frames on each of 64 cores is 16 MiB), make
+"out of memory" need a drain of other cores' caches, which needs a lock or
+another protocol, and make the free count inexact, which the teardown tests
+rely on.
+
+*Estimate*: after 3.3 a 16-page chunk costs about 9 µs of zeroing and at most a
+handful of shared-line writes at roughly 0.1 µs each, a few percent. Single
+kernel frames are the weaker case: 0.6 µs of zeroing against the same few
+writes. So: build 3.3, measure (section 10), and add a small per-core stash for
+the kernel pool only if the measurement shows it. ARCHITECTURE.md section 5
+allows for a "refill path" as the allocator's only shared state; the batch claim
+is that path.
+
+### 3.5 Zeroing
+
+Stays at allocation, by the allocating core, through its own window slot, 16
+pages between interrupt checks. The bound is now for interrupt latency only; no
+other core waits for it. The object does not exist until the last page is
+zeroed, as now. Considered and not proposed: zeroing on free (moves the cost
+into teardown, already the longest path) and zeroing in idle time (needs a
+second bitmap and its own races). AArch64's `DC ZVA` zeroes a cache block
+without reading it first and is worth trying in the window **(unverified here,
+from the Arm manual by memory)**.
+
+### 3.6 Mapping and TLB shootdown
+
+`MAP` writes page tables of one domain and charges that domain's budget for new
+table frames. It takes the caller's table, then the target **domain's lock**
+(address space, mappings, lifecycle), then that domain's budget lock for the
+charge. Mapping new pages needs no shootdown.
+
+Unmapping does. `Shootdown` already works without the global lock: it sets the
+domain's flush bits, interrupts the cores running the domain, and waits only for
+each to **leave the program**, not to answer. A core that then spins on the
+domain's lock has already left, so holding the domain's lock across a shootdown
+cannot deadlock. The wait is one interrupt a core. Two changes:
+
+- One shootdown a hold for each domain, after all its unmapping, before any
+  frame is freed (today: one a mapping, up to 16 a hold). Linux gathers its
+  flushes the same way **(unverified, from memory)**.
+- The masks of cores become sets sized at boot (section 9).
+
+### 3.7 What two cores allocating at once still share
+
+| Shared | When | Cost |
+|---|---|---|
+| The world lock's shared mark | never: a core writes its own flag and reads one read-mostly word | none between shared calls |
+| A capability table's lock | only threads of one domain | 2 + chunks short holds a call |
+| A budget's lock | only threads charged to one budget | 2 short holds a call |
+| Ancestors' `dying` flags | budgets split from one parent | read-only, but they sit beside the parent's `left`, which its own charges write: false sharing to measure |
+| Bitmap and summary lines | groups running short; frees across cores | one line an event |
+| `count`, low-water | always | one write a batch |
+| Capability ids (`last_id`) | today always | none: each core numbers from its own range |
+| `working` (threads mid-call, one word) | today always | none: moves into the thread's record |
+| IPC slot pools (a scan of 1 024 under the global lock) | `CREATE` | atomic bitmaps, claimed as frames are |
+| Metrics | no | already per core |
+
+**Ticket locks and cache lines.** A ticket lock is two words in one line.
+Taking it writes the line; every waiter reads it; each hand-over invalidates it
+in every waiter, so a release costs in proportion to the waiters. The lock
+words sit in front of the data they guard, so a holder's writes to the first
+fields also disturb the waiters, and locks in an array (1 024 endpoints) share
+lines with their neighbours. With a lock a thing, waiters are few, and this is
+cheap. Where section 10 shows a lock with waiters, give that class its own
+cache line first. Linux replaced its ticket locks with queue locks, where each
+waiter spins on its own line, for this reason. `sync.rs` rejects MCS because a
+core holds up to 23 locks behind guards that move; after this design the most
+held at once outside the exclusive mode is about 9 (section 5), so a queue lock
+with a small per-core array of nodes becomes possible. Keep ticket locks until a
+measurement asks for more.
+
+## 4. The world lock
+
+What replaces `lock_global`:
+
+- **Shared**: the core sets its own flag, then checks that no exclusive holder
+  is waiting (the store-then-load pattern again). It holds the mark for one
+  step of a call, never across a step boundary or while zeroing.
+- **Exclusive**: take a ticket (so exclusive holders queue fairly), raise the
+  stop flag, wait until every core's mark is clear, then take every capability
+  table. From there it is today's `lock_slow`, and code under it is unchanged.
+- Fairness, for real time: when an exclusive hold ends, the shared calls that
+  were already waiting go before the next exclusive one. A shared call waits at
+  most one exclusive hold; an exclusive one at most one step of each core and
+  the exclusive holds queued before it.
+
+The exclusive mode costs a read of one flag a core, so it is for rare things.
+Its value is in the build order: on the first day every non-IPC call is
+exclusive, which is exactly today's behaviour, and calls move to shared one
+family at a time. An unconverted call always sees a stopped world, so it stays
+correct without being read again.
+
+What stays exclusive in the end state: boot, `clear`, `end_all`,
+`end_if_stuck`; device, interrupt and port claims; and the search for faults
+nothing can answer when a local check cannot decide (section 7).
+
+## 5. Lock order
+
+Outermost first. "One" means never two of the class at once.
+
+| Rank | Lock | Guards | Held together |
+|---|---|---|---|
+| 0 | World | shared mark, or exclusive | exclusive also holds every table |
+| 1 | Table, by domain | the domain's capability slots | two, ascending (source and destination) |
+| 1a | Interrupt line | as now | one |
+| 2 | Holders, per object | the object's derivation tree, its count of receivers, its dying mark | one |
+| 3 | Domain | address space, mappings, lifecycle, default fault handler, ceiling | one |
+| 4 | Budget | section 3.2 | one; nothing under it |
+| 5–11 | Endpoint or notification, reply, link, thread, timer, run queue, console | as now (docs/ipc.md 4.13) | as now |
+
+Most held at once by a shared call: two tables, holders, domain, budget (5); on
+the IPC path with capabilities, two tables, then object, reply, link, thread,
+timer and run queue (about 9). The exclusive mode still holds a table for each
+domain; when the 16-domain limit goes, it should stop the IPC path through the
+world mark instead of through the tables. The rank checker in `sync.rs` gains
+the new classes, enforces "one", and its depth of 32 can come down.
+
+## 6. The derivation tree, revocation and teardown
+
+### 6.1 Why not leave them behind one lock
+
+The option put to the owner: split budgets, address spaces and tables, and keep
+one lock for rare far-reaching operations, revocation and teardown. Two
+objections:
+
+- **Teardown is not rare.** It is how every sandbox ends (ARCHITECTURE.md
+  section 6: "the common case"), and the workload is many short-lived
+  sandboxes. Session revocation happens at every disconnect. If these are the
+  exclusive operations, sandbox churn on one core stops allocation on all of
+  them, and the 64-core scaling target is lost to the one remaining lock.
+- **It has to exclude the ordinary calls somehow.** Either they all take it
+  shared, which is the world lock above, or they do not, and it protects
+  nothing.
+
+So the world lock is the owner's option in its workable form, and the proposal
+is to use it as the way there, not as the end.
+
+### 6.2 Holders: the tree, one object at a time
+
+Every capability in a derivation tree names the same object as its parent
+(`check_tree` asserts it). So the tree is a forest with no link from one
+object's capabilities to another's, and it can be locked an object at a time.
+
+- Each object gets a **holders lock** and a root. Capabilities with no parent
+  hang from the object's root, so every capability to an object is reachable
+  from the object: no sweep of every table to find them.
+- Every mapping becomes a node under the capability it was mapped through
+  (today `MAP_INTO` mappings are found by scanning every domain's mappings).
+- The count of capabilities with `RECEIVE` on an endpoint moves under the
+  endpoint's holders lock.
+- Nodes are claimed from their pool with an atomic bitmap, like frames.
+
+| Operation | Takes |
+|---|---|
+| A new capability to a new object (`ALLOCATE`, `CREATE`, `SPLIT`) | own table; the node hangs from a root nobody else can reach yet |
+| `DERIVE`, `DELETE` | own table, then holders of the object. `DELETE` relinks children in the tree only; it touches no other table |
+| Transfer in a message, `DOMAIN_GIVE` | both tables ascending, then holders, one object at a time |
+| `REVOKE`, per leaf | below |
+
+Barrelfish, which shares nothing between cores, marks each capability with
+whether it has relations on other cores, so that operations on a capability
+without any stay local. The rule above is the same idea: an operation is as
+wide as the capability's relations, not as the system.
+
+**`REVOKE`** finds a leaf under the holders lock, but must take the leaf's table
+first. So: under the holders lock, mark the leaf *condemned* and read where it
+is; let go; take that table, then the holders lock; delete the leaf if it is
+still the one marked. A condemned capability cannot be moved, derived from, sent
+or mapped (`GONE`), which is "reached by the revocation" in the owner's decision
+1 of docs/revocation.md, a moment earlier. One retry at most, so a holder that
+keeps moving a capability cannot outrun the walk; today that is "an argument,
+not a proof". Deleting the leaf then takes its domain's lock to unmap, and the
+shootdown, with the holders lock held: only users of that one object wait.
+
+**An IPC call with capabilities** learns the receiver only under the endpoint's
+lock, after the tables in rank order. It uses the path's existing `RETRY`: let
+go before changing anything, take both tables, check the same receiver still
+waits. After two failures it goes exclusive.
+
+### 6.3 Teardown
+
+A `DESTROY` step, shared:
+
+1. The budget's lock: pick what is left (deepest budget first), let go.
+2. For an object: its holders lock, mark it dying (no new capability or
+   mapping: `GONE`). Then for each node, as `REVOKE` does: the holder's table,
+   then holders; rewrite the capability to a dead one and unlink the node; for
+   a mapping node, the domain's lock, unmap, one shootdown.
+3. When no node is left, the last reference goes, and the budget's lock refunds
+   it.
+
+A domain's end is local in the same way: its threads (the thread locks, as
+now), its table, each capability's object through holders, its domain lock.
+Other domains' calls that reach into it (`MAP_INTO`, `DOMAIN_GIVE`,
+`THREAD_CREATE`) take its table or domain lock and see that it is ending.
+
+One visible change: today a dead capability keeps its place in the tree. With
+the tree owned by the object, which is gone, a dead capability stands alone, so
+`REVOKE` of a dead capability no longer deletes dead copies made from it; their
+holders delete them (question 3).
+
+## 7. Faults
+
+Delivery is an IPC send by the kernel: the thread's own handler (thread lock)
+or its domain's (domain lock), then the endpoint, in rank order. What an answer
+asks for (end a thread or domain) is noted per core, not in `Global`, and done
+after the object locks are let go, as now.
+
+"Can anyone still answer this fault?" becomes local: the holders of the
+handler's endpoint with `RECEIVE`, read under its holders lock, and the state of
+their threads. The remaining case, a ring of faulted handlers waiting on each
+other, crosses objects; it is found by the search as it is today, in the
+exclusive mode, and only when a faulted thread exists and the local check could
+not decide.
+
+## 8. Real time
+
+Kernel code runs with interrupts masked, so a lock holder is never preempted by
+another thread and there is no unbounded priority inversion. What exists is a
+bounded one: ticket locks serve in order of arrival, whatever the priority, so
+an acquisition waits at most *(contenders − 1) × the longest hold of that lock*,
+and interrupts stay masked meanwhile. Today the contenders are every core and
+the hold is the longest slow call. After:
+
+| Lock | Contenders | Longest hold |
+|---|---|---|
+| Table | cores running the domain, and those sending it capabilities or revoking from it | a search of the table (32 slots) |
+| Holders | cores using that object's capabilities | one leaf: 512 pages unmapped and a shootdown (16 384 for device memory) |
+| Domain | cores mapping into, or unmapping from, that domain | 512 pages (16 384 for device memory) |
+| Budget | cores charging that budget | constant |
+| World, shared | exclusive holders | one exclusive hold: the rows of docs/realtime.md that stay exclusive |
+
+So a real-time domain with its own budget, mapped into by nobody, shares
+nothing with the rest but the world lock, whose exclusive users are few and
+listed. The admission test (stage 4 of docs/realtime.md) gains a blocking term
+from this table. The long holds of docs/realtime.md marked "remains" (a
+domain's end, large mappings, the console) are not shortened by this design,
+but they stop holding up cores that do not touch the same domain.
+
+Under a hypervisor a preempted virtual core stalls a ticket lock's queue
+(`sync.rs` says so). Fewer contenders a lock makes that rarer, not impossible;
+pinning virtual cores is the remedy.
+
+## 9. No core limit
+
+The cap is a constant, 8 (`MAX_CORES` in each architecture), with 64-bit masks
+behind it. What has to change:
+
+| Today | Becomes |
+|---|---|
+| `MAX_CORES = 8`; static arrays a core (stacks, GDT and TSS, GIC tables, pending interrupts, run queues, timers, metrics) | one block a core, allocated from the kernel pool at boot from the count the device tree or ACPI gives, cache-line aligned, found through the core's register (`TPIDR_EL1`, `GS`) |
+| `u64` masks of cores (`Shootdown`, idle, the rank checker's 64) | a set of cores: an array of words sized at boot; loops visit set bits only |
+| The window table: one page, 2 slots a core, so 256 cores | a table page for each 256 cores |
+| `Context.core: u8`; metrics `CORES = 8` | wider; sized at boot |
+
+Costs that grow with cores and are accepted: an exclusive entry reads a flag a
+core; a shootdown interrupts the cores running one domain. The per-core bitmap
+cursors want at least one 2 MiB group a core, true of any machine with that many
+cores. What limits the hardware offers (GICv3 affinity, x2APIC ids past 255,
+QEMU's `virt` maximum) was not checked **(unverified)**.
+
+## 10. Measuring, before and after
+
+docs/metrics.md lists "global-lock hold time and waits" as not built. Build it
+first, for every lock class:
+
+- **Counters, per core, per class**: acquisitions; contended ones (the ticket
+  was not being served when taken); and log2 histograms of wait and hold time.
+  Written to the core's own slots, as the counters are now. For the world lock,
+  also by call number.
+- **A `scale` program in the matrix**, run on 1, 2, 4, 8 and more cores,
+  reporting operations a second a core against one core:
+  1. each core in its own domain and budget: `ALLOCATE` 16 and 512 pages,
+     `MAP`, `DELETE`;
+  2. the same with all threads in one domain and budget;
+  3. churn: create a domain, give it a budget and memory, start it, `DESTROY`
+     it;
+  4. sessions: derive, send, revoke;
+  5. the IPC round trip and the latency test of docs/realtime.md beside each,
+     which must not get worse.
+- **Cache-line sharing** cannot be seen directly in a guest. Compare instead:
+  a build switch for shared against per-core cursors, and for padded against
+  unpadded locks, on the same runs.
+
+The "before" run is also the test of whether to go on. If, on the target
+workloads at the core counts that matter, the global lock is held a small part
+of the time, the later stages buy little; seL4's authors measured exactly that
+for their kernel and kept one lock. Nacre's slow calls are much longer than
+seL4's (zeroing, mapping, teardown), which is why the same result is not
+expected, but it is a measurement, not an assumption. Apple hosts give at most
+the host's cores and noisy timing (docs/realtime.md "Latency"); the 64-core
+figure in ARCHITECTURE.md section 15 needs a KVM host (question 5).
+
+## 11. Verifying
+
+- **Rank checker**: the new classes, "one at a time", and a lower depth. Every
+  host test and the debug kernel then check every path they run.
+- **Loom**, small models, one mechanism each: the summary-bit protocol (free
+  against the claim that empties a word); the batch claim; the world lock
+  (shared entry against exclusive, and fairness); charge against `DESTROY`
+  (the dying flag and the budget lock); condemn against move, derive and send;
+  teardown of an object against `DELETE` by a holder; two `ALLOCATE`s on one
+  budget (nothing lost or charged twice). `blocking_locks` keeps models of code
+  under locks small.
+- **Property tests**: each converted call keeps its exclusive form behind a
+  test switch, as the fast path has `set_fast_path`. Random call sequences run
+  both ways must give the same answers and state. On several fake cores, random
+  schedules at step boundaries must keep the invariants: `check_waits`, the
+  tree check, `left == total` after teardown, the free-frame count.
+- **Fuzzers**: the system-call fuzzer's input also picks which core steps next,
+  so interleavings are found, kept in the corpus and replayed.
+- **Miri**: the unsafe parts (the bitmap, the lock, the per-core blocks), and
+  host tests with real threads under many seeds for data races. It is slow, so
+  small configurations only.
+- **Kani** on the bitmap's index and summary arithmetic (ARCHITECTURE.md
+  section 14).
+- **The matrix**: `scale` on a debug kernel, which checks ranks on hardware.
+
+## 12. What others do
+
+| System | What it does | Taken or not |
+|---|---|---|
+| **seL4** | One big kernel lock for its multicore kernel (a CLH queue lock). Its authors argue a big lock is fine for a microkernel with short calls on closely coupled cores, and found fine-grained locking ahead only under extreme load. The project says the big-lock kernel "is not meant to scale to many cores" and plans a multikernel, one kernel image a core, whose verification is in progress. Long operations poll for interrupts at preemption points and restart. | Preemption points: already here (`After::Work`). The big lock: not taken, because Nacre's slow calls are long and its target is 64 cores; section 10 tests that reasoning. |
+| **QNX 8** | Its vendor says 7.1 had a "single kernel lock" and 8.0 has "finer grain locking", scaling "near linear" on 2 to 64 cores. The migration notes say the 8.0 kernel "is now superlocked by default". How the locking works is not published **(unverified beyond the vendor's pages)**. | Evidence that a real-time microkernel made this move at this core count; no mechanism to copy. |
+| **Linux** | Per-CPU page lists in front of a lock per zone, refilled in batches. Memory cgroups charge from a per-CPU stock, 64 pages a batch. Page faults take a lock per mapping (VMA) where they once took the whole address space's. Queue spin locks replaced ticket locks. The real-time kernel turns most spin locks into sleeping locks with priority inheritance and keeps a "raw" spinning kind. | Batching and per-core starting points (3.3). Not per-CPU lists (3.4), not the stock (3.2), not sleeping locks: the kernel never sleeps. Queue locks: later if measured (3.7). |
+| **Zircon** | Its physical allocator kept free pages in lists under one lock in the source snapshots found; a per-CPU page cache library exists, details not read **(unverified)**. A lock validator tracks the order of lock classes at run time, off by default. Per-process handle-table locking was not checked **(unverified)**. | The validator is what the rank checker already is. |
+| **Barrelfish** | A kernel a core, sharing nothing; capabilities are partitioned by core and flagged with whether they have copies, ancestors or descendants on other cores, so local operations stay local; operations across cores lock the capability and run a protocol through user-level monitors (whether that is a two-phase commit was not confirmed in what was read **(unverified)**). | "As wide as its relations" (6.2). Not the multikernel: ARCHITECTURE.md section 5 already weighed it. |
+
+Sources, read 2026-12-14:
+
+- seL4: <https://sel4.systems/About/FAQ.html>; Peters et al., "For a
+  microkernel, a big lock is fine", APSys 2015 (abstract only),
+  <https://www.trustworthy.systems/publications/nictaabstracts/Peters_DEH_15.abstract>;
+  Elphinstone et al., "An Evaluation of Coarse-Grained Locking for Multicore
+  Microkernels", <https://arxiv.org/abs/1609.08372>; the CLH lock,
+  <https://arxiv.org/abs/2407.20559> (search summary only); preemption points,
+  <https://lists.sel4.systems/hyperkitty/list/devel@sel4.systems/thread/SLX75KFHL2MONFNLUFWOKJT6J25I4ISF>.
+- QNX: <https://qnx.software/en/software/products-and-solutions/qnx-software-development-platform>;
+  <https://qnx.com/developers/docs/8.0/com.qnx.doc.qnxsdp.migration/topic/kernel.html>.
+- Linux: <https://docs.kernel.org/mm/physical_memory.html>;
+  <https://docs.kernel.org/mm/process_addrs.html>;
+  <https://docs.kernel.org/locking/locktypes.html>; queue spin locks,
+  <https://lwn.net/Articles/590243/>; the cgroup stock, from kernel mailing-list
+  posts, <https://lore.kernel.org/lkml/20220822001737.4120417-1-shakeelb@google.com/>
+  (search summary only).
+- Zircon: <https://fuchsia.dev/fuchsia-src/concepts/kernel/lockdep>;
+  `zircon/kernel/vm/pmm_node.cc` and `zircon/kernel/lib/page_cache` at
+  <https://fuchsia.googlesource.com/fuchsia/> (search snippets and a directory
+  listing only; the files would not load).
+- Barrelfish: Technical Note 013, "Capability Management in Barrelfish",
+  <https://barrelfish.org/publications/TN-013-CapabilityManagement.pdf>
+  (chapters 2 to 5 read).
+
+## 13. Build order
+
+Every stage ends with the matrix passing and can ship alone. Stop after any
+stage whose "after" numbers say the next is not worth it.
+
+| Stage | What | Calls that leave the exclusive mode |
+|---|---|---|
+| 0 | Lock metrics, the `scale` program, the "before" numbers. The core cap raised to 64, which the masks already allow, so there is something to measure on. | none |
+| 1 | Zeroing outside the lock: an `ALLOCATE` step lets go of the global lock, claims and zeroes, takes it again to record. The lock-free bitmap with summaries, per-core cursors and batch claims (with the parallel branch). | none; `ALLOCATE` holds the lock for microseconds less a chunk |
+| 2 | The world lock, every non-IPC call exclusive. Per-core capability ids and "current" call; atomic slot pools. | none: same behaviour, new mechanism |
+| 3 | Budget locks, atomic reference counts, object ids from frame numbers. | `ALLOCATE`, `CREATE`, `SPLIT` |
+| 4 | Domain locks; one shootdown a hold. | `MAP`, `WRITE`'s copy, `DOMAIN_INFO`, `CONTEXT_SET`, `CONTEXT_BIND`, `DOMAIN_CEILING`, `THREAD_CREATE`, `THREAD_START`, `THREAD_STOP` |
+| 5 | Holders locks, object roots, mappings as nodes, condemned capabilities. | `DERIVE`, `DELETE`, `MAP_INTO`, `DOMAIN_GIVE`, `FAULT_HANDLER`, IPC with capabilities, `REVOKE` |
+| 6 | Teardown, domain end and fault delivery as shared steps. | `DESTROY`, `EXIT`, `DOMAIN_END`, `THREAD_EXIT`, `DOMAIN_CREATE`, faults |
+| 7 | Per-core blocks and core sets sized at boot: no core limit. | none |
+
+Stage 1 alone removes the largest single hold on the allocation path, and is a
+small change. Stages 3 and 4 give the owner's option. Stages 5 and 6 are the
+hard ones and are where section 6.1's argument has to be borne out by the churn
+numbers. Stage 7 is independent of 3 to 6 and can go at any point after 2.
+
+## 14. What each call takes, at the end
+
+Every row also holds the world lock shared, except the last two. Locks are
+listed in the order taken; "then" means nested.
+
+| Call | Locks | Longest hold |
+|---|---|---|
+| `SEND`, `CALL`, `RECEIVE`, `REPLY`, `REPLY_RECEIVE`, `SIGNAL`, `WAIT`, no capabilities | as now: own table, then object, reply, link, thread, timer, run queue; no world mark | one message |
+| The same with capabilities | both tables, then holders an object, then as above | one message and 4 capabilities |
+| `CLOCK`, `VERSION`, `INTERRUPT_ACK` | as now | constant |
+| `ALLOCATE` | own table; budget; nothing while zeroing; own table then budget | a table search |
+| `CREATE`, `SPLIT` | own table then budget | a table search |
+| `MAP` | own table, then holders, then own domain, then its budget | 512 pages |
+| `MAP_INTO` | own table, then holders, then the target's domain, then its budget | 512 pages |
+| `DERIVE` | own table, then holders | constant |
+| `DELETE` | own table, then holders, then own domain (unmap, shootdown); the last reference: the owner's budget | children relinked; 512 pages |
+| `REVOKE`, per leaf | holders; then the leaf's table, holders, its domain | 512 pages, a shootdown |
+| `DESTROY`, per step | budget; then as `REVOKE` for a node, or a domain's end | as today's step, for one domain |
+| `EXIT`, `DOMAIN_END`, a fault that ends a domain | thread locks; the domain's table, then holders a capability, then its domain | as today (docs/realtime.md, "remains") |
+| `DOMAIN_CREATE`, `THREAD_CREATE` | own table then budget; the new or target domain | a few pages zeroed, outside locks |
+| `DOMAIN_GIVE` | both tables, then holders | constant |
+| `THREAD_START`, `THREAD_STOP`, `THREAD_EXIT`, `CONTEXT_SET`, `CONTEXT_BIND`, `DOMAIN_CEILING`, `DOMAIN_INFO` | own table, then the domain, then thread and run queue as now | 64 threads |
+| `FAULT_HANDLER` | own table, then holders of the endpoint, then the domain or thread | constant |
+| A fault delivered | the thread or its domain, then the endpoint as a send | one message |
+| `WRITE` | own domain for the copy; console alone for the output | 256 bytes copied; the port as now |
+| `DEVICE_MEMORY`, `INTERRUPT_CREATE`, `PORTS_CREATE`, `INTERRUPT_BIND` | world, exclusive | as today |
+| Boot, `end_all`, `end_if_stuck`, the stuck-fault search | world, exclusive | as today |
+
+## 15. Not in this design
+
+- A lock-free read path for a capability table. A server with threads on many
+  cores takes its one table lock on every IPC call; that is today's behaviour
+  and the first thing `scale` case 2 will show.
+- NUMA. The per-core cursor is where a node preference would go.
+- Shortening the holds docs/realtime.md marks "remains".
+- Growing the fixed tables (16 domains, 32 slots, 64 threads). Section 5 notes
+  the one place this design depends on them.
+
+## 16. Questions for the owner
+
+1. **How far to go.**
+   (a) Stage 1 only: zeroing out of the lock, one lock otherwise, as seL4 does.
+   (b) Through stage 4: budgets, address spaces and tables split; revocation
+   and teardown exclusive. This is the option you were told about.
+   (c) Through stage 6: revocation and teardown under per-object locks; the
+   exclusive mode only for boot, devices and the stuck-fault search.
+   *Recommended: (c) as the plan, decided stage by stage on the numbers.*
+   Teardown is how every sandbox ends, so under (b) it becomes the one lock
+   again.
+
+2. **Per-core page caches.**
+   (a) None: per-core cursors and batch claims on the lock-free bitmap.
+   (b) Per-core lists of free frames, as Linux has.
+   (c) (a) now, and a small per-core stash for the kernel pool only if stage 1's
+   numbers show single-frame allocation contending.
+   *Recommended: (c).* The bitmap has no lock for a cache to avoid, and caches
+   strand memory and blur the free count.
+
+3. **Dead capabilities after teardown.** With the tree kept per object, a dead
+   capability has no tree.
+   (a) Accept: `REVOKE` of a dead capability does nothing more; holders of dead
+   copies delete their own.
+   (b) Keep today's behaviour with one "graveyard" lock for dead capabilities'
+   links.
+   *Recommended: (a).* A dead capability already gives no access; (b) brings
+   back a lock every sandbox's end would touch.
+
+4. **The core limit.**
+   (a) 64 at stage 0 (the masks allow it), sized at boot at stage 7.
+   (b) Sized at boot at once, before any locking work.
+   (c) A larger constant (256) and no stage 7.
+   *Recommended: (a).* It gives cores to measure on at once and leaves the
+   larger change until the locks can use them.
+
+5. **Where to measure past the host's cores.** HVF on the development machine
+   stops at its core count and is noisy.
+   (a) A rented Arm server with KVM (16 to 64 cores) for the stage 0 run and
+   after each stage.
+   (b) The development machine only, up to its cores, and trust the trend.
+   (c) (b) now, (a) once before stage 5.
+   *Recommended: (c).* Stages 1 to 4 should show on 8 cores; the case for
+   stages 5 and 6 is a many-core one and should be seen there before they are
+   built.
