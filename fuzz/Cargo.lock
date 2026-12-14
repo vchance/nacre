@@ -150,6 +150,7 @@ dependencies = [
 name = "nacre-fuzz"
 version = "0.0.0"
 dependencies = [
+ "abi",
  "libfuzzer-sys",
  "loader",
  "nacre-core",
