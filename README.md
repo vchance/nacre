@@ -29,6 +29,8 @@ To see the fault handler work, add `--features fault-test` to either command.
 `--features stack-test` overflows the stack into its guard page; every core's kernel and exception stacks have one, and `--features ap-stack-test` overflows core 1's.
 `--features memory-test` allocates all free memory; `--features pan-test` has the kernel read program memory directly, which must fault where the CPU has PAN (Arm) or SMAP (x86-64). `MEM=1G` changes the RAM; `CORES=1` changes the core count (default 4, at most 8).
 
+For step-by-step instructions, with the serial cable, see docs/hardware.md.
+
 ## Boot a PC from USB
 
 1. `cargo x86` (builds and fills `target/usb/`).
