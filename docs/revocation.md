@@ -118,7 +118,8 @@ all of the handlers went at the end.
 One hold of the lock does at most 16 actions (1 under loom); a mapping of more
 than 512 pages (device memory) ends it. Then the thread is left as in a
 `DESTROY` (`After::Work`): its core takes its interrupts and preempts it if its
-time is up, and other cores may take the lock. The only state kept is the
+time is up, and other cores may take the lock. (Since docs/realtime.md stage 2 a
+hold also ends once it has unmapped 512 pages.) The only state kept is the
 thread's: the slot, the capability's id, where the walk was, and the count.
 
 ### `GONE`

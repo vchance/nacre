@@ -431,7 +431,8 @@ impl Rig {
         for domain in global.domains.iter().flatten() {
             assert_eq!(domain.charged, domain.space.frame_count());
         }
-        let mut paid = 0isize;
+        // Charged for an `ALLOCATE` in progress, not yet taken.
+        let mut paid = -(global.charged_ahead() as isize);
         let mut chunks = 0usize;
         // An object's number may be reused once it is gone, so a budget may
         // be listed twice.

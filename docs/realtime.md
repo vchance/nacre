@@ -1,7 +1,7 @@
 # Real-time scheduling
 
-Status: decided by the owner, 2026-12-13. Stage 1 (section 5) is built; the rest
-is not. This refines decision 3
+Status: decided by the owner, 2026-12-13. Stages 1 and 2 (section 5) are built;
+the rest is not. This refines decision 3
 in ARCHITECTURE.md (seL4 MCS-style scheduling) into a real-time goal.
 
 ## 1. Decisions
@@ -74,7 +74,7 @@ behaving as before.
 
 1. **Fixed priority (built).** Scheduling contexts that carry a priority and a
    core, the domain ceiling, preemption on wake with the cross-core interrupt.
-2. **Bounded paths.** `ALLOCATE` clearing pages in bounded steps (today up to
+2. **Bounded paths (built, section 7).** `ALLOCATE` clearing pages in bounded steps (today up to
    512 pages, 2 MiB, under the global lock with interrupts masked, for one
    call); the other long holds of the global lock (ending a domain with a
    large address space, `MAP` of a large object, `WRITE` to a slow serial
@@ -130,3 +130,90 @@ inheritance: kernel locks are held with interrupts masked, so no thread is
 preempted holding one, but IPC to a lower-priority server can be delayed by
 threads in between. A thread preempted by a higher one goes to the back of its
 level.
+
+## 7. Stage 2 as built
+
+No call or ABI version changed.
+
+**`ALLOCATE` in chunks** (`core/src/scheduler/allocate.rs`). The pages are taken
+and zeroed 16 at a time (64 KiB; one under loom); between chunks the lock is let
+go and the core takes its interrupts (`After::Work`, as `DESTROY` and `REVOKE`
+do). The whole cost is charged at the start, so a budget that cannot pay is
+refused at once. No object or capability exists until the last page is zeroed.
+The allocation is dropped, its frames freed and its charge refunded, if:
+
+| What happens half way | The call |
+|---|---|
+| the thread is stopped, or its domain ends | is never answered |
+| the budget is being destroyed (a step of the `DESTROY` takes it) | `GONE` |
+| the capability that named the budget leaves its slot (`REVOKE`, `DELETE`, a move) | `GONE` |
+| memory runs out | `NO_MEMORY` |
+| the table has filled by the end | `FULL` |
+
+**Other changes.** Unmapping a range, and mapping one, has one memory barrier for
+the range and not one a page. A hold of a `REVOKE` ends once it has unmapped 512
+pages (before: 16 mappings of 512). `WRITE` copies its text under the global lock
+and writes it out under a console lock of its own, which the kernel's log lines
+also take. The locks were already fair (ticket locks, `core/src/sync.rs`).
+
+### Every long hold
+
+Interrupts are masked in all kernel code; "global" means the global lock is held,
+which also stops every call that is not plain IPC on every core. Bounds are
+counts from the fixed tables; no worst-case time has been measured on hardware.
+
+| Path | Lock | Bound of one hold | State |
+|---|---|---|---|
+| `ALLOCATE` | global | 16 pages zeroed (before: 512) | fixed |
+| `REVOKE`, one hold | global | 16 capabilities deleted or mappings removed, ending once 512 pages are unmapped (under 1 024 pages in all), or one device mapping of 16 384; a shootdown a mapping | fixed (pages) |
+| `MAP`, `MAP_INTO` | global | 512 pages of memory, or 16 384 of device memory; executable memory adds cache maintenance a page (2 MiB) | barrier fixed; rest remains |
+| `DELETE` of one capability | global | the mappings made through it (16 in its domain) and, for the last capability to device memory, every mapping of it (256); 591 children relinked | remains |
+| A domain's end (`EXIT`, `DOMAIN_END`, a fault, a `DESTROY` step) | global | 64 threads, 32 capability deletions as above, 16 mappings; an address space has at most 128 frames, so about 64 000 mapped pages; 16 shootdowns; one log line | remains |
+| A `DESTROY` step | global | one of: a domain's end; a thread stopped; an allocation dropped (512 frames); a device or object destroyed (512 table slots, 64 wake-ups, 512 frames); one mapping removed (512 or 16 384 pages) | as its rows |
+| `DESTROY` of what pays for the caller | global | the last of it in one go: about 17 objects and a domain's end | remains |
+| Releasing a memory object | global | 512 frames marked free, no zeroing | small |
+| Closing an endpoint, a notification or reply object going | global | 64 wake-ups | small |
+| `SPLIT`, `CREATE`, `THREAD_CREATE`, `DOMAIN_CREATE` | global | a few pages zeroed; tables of 64 and less searched | small |
+| `DEVICE_MEMORY`, `PORTS_CREATE`, port capabilities | global | 32 claims; on a PC the screen's hand-over fills and redraws the kernel's strip; a port bitmap and a shootdown | remains (screen) |
+| Looking for faults nothing can answer (`settle`) | global | nothing unless a thread waits for a fault handler; then at most 64 passes over 64 faulted threads, each over 16 tables of 32 slots and the domain's threads | remains |
+| Shootdown wait (pages or ports) | global | the other cores that are in a program leave it: one interrupt each. A core in the kernel is not waited for | small |
+| Kernel log lines (a domain's end, an interrupt line freed) | global, console | a line, about 100 bytes: 9 ms at 115 200 baud; may first wait for each other core's `WRITE` | remains |
+| `WRITE` | console only (global for the copy) | 256 bytes: 22 ms at 115 200 baud, and on a PC the drawing of them. The writing core takes no interrupt meanwhile; an AArch64 port that never drains hangs it, and on a PC each byte gives up after 100 000 reads | global fixed; the core remains |
+| Screen text (PC) | console | a new line scrolls 5 lines of 256 cells and draws those that changed; boot and a crash clear the screen | remains |
+| The IPC path | the objects' | one message; 64 waiters woken by a signal or a close | small |
+| A device interrupt's delivery | a line, a notification | 64 waiters | small |
+| Deadlines falling due | one at a time | 64 entries, one after another before the core goes on | small |
+| Idle core finding nothing can run (`end_if_stuck`) | global | 64 threads, 32 lines; if stuck, every domain ended, which is the end of the run | small |
+| Boot and the end of the run (`clear`, memory checks) | global | everything; no program runs | not a concern |
+
+What remains large needs more than a small change: a domain's end and large
+mappings need steps with a domain half gone or half mapped, and the console needs
+a transmit interrupt and a buffer.
+
+### Latency
+
+The `threads` program (`user/src/latency.rs`) puts a thread at priority 5 and one
+at priority 1 on the first core. The higher sleeps about 2 ms, 50 times, and
+measures how long after its time it ran; the lower meanwhile allocates 512
+pages, maps and deletes them, derives and revokes copies, and now and then
+destroys a budget with a domain in it. The matrix requires 40 of the 50 within
+100 ms. Measured under HVF on an Apple core, three runs of the same program on
+the kernel before and after, late by (lowest to highest of the three) in
+microseconds:
+
+| Machine | median before / after | 90th percentile before / after | worst before / after |
+|---|---|---|---|
+| 1 core | 50-135 / 12-40 | 191-309 / 39-146 | 261-557 / 79-254 |
+| 4 cores | 73-100 / 30-221 | 282-416 / 102-2956 | 441-586 / 424-6644 |
+| 8 cores | 61-123 / 36-112 | 312-539 / 125-2165 | 879-2643 / 440-36256 |
+| 4 cores, release | 103-135 / 7-14 | 239-342 / 22-135 | 304-512 / 179-406 |
+
+The third run after had slow cases on 4 and 8 cores; five more runs on 8 cores,
+alternating with the kernel before, gave medians of 35-38 (before: 59-97) and
+worst cases of 385-3 908 (before: 439-1 692), so they look like the host and not
+the kernel, which is not proved. Zeroing 2 MiB takes about 0.3 ms on this
+hardware, so the old hold was short here too; what changed is its bound, from
+2 MiB to 64 KiB, which matters on slower memory. Under TCG a debug kernel is late
+by milliseconds, and sometimes tens, both before and after. In a debug kernel the
+steps cost something: under HVF an `ALLOCATE` of 512 pages took about 1.1 ms
+against 0.3 ms before; in a release kernel, about 0.3 ms both.

@@ -361,7 +361,8 @@ impl Driver {
         for domain in global.domains.iter().flatten() {
             assert_eq!(domain.charged, domain.space.frame_count());
         }
-        let mut paid = 0isize;
+        // Charged for an `ALLOCATE` in progress, not yet taken.
+        let mut paid = -(global.charged_ahead() as isize);
         let mut chunks = 0usize;
         let mut budgets: Vec<_> = self.budgets.iter().map(|id| id.0).collect();
         budgets.sort_unstable();

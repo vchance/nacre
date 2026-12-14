@@ -1,0 +1,174 @@
+//! The latency measurement (`docs/realtime.md`, section 7), which the
+//! `threads` program runs after its test of priorities. A higher thread on
+//! the first core sleeps until a time and measures how late it ran, while a
+//! lower one there does the operations that hold the kernel longest: a
+//! memory object of the largest size allocated, mapped and unmapped, copies
+//! of a capability revoked, and now and then a budget with a domain in it
+//! destroyed.
+
+use core::sync::atomic::AtomicU64;
+use core::sync::atomic::Ordering::SeqCst;
+
+use crate::rights::{ALL, SIGNAL};
+use crate::{
+    BUDGET, Error, allocate, allocate_from, clock, context_bind, context_set, create_context,
+    create_notification, delete, derive, destroy, domain_create, domain_give, map, map_into,
+    println, revoke, split, thread_create, thread_exit, thread_start, wait, wait_until,
+};
+
+const SAMPLES: usize = 50;
+/// How long the higher thread sleeps, and how much longer each time, so that
+/// it wakes at different points of the lower one's work.
+const PERIOD_NS: u64 = 2_000_000;
+const STEP_NS: u64 = 37_000;
+/// A wake-up later than this counts against the run: far above what a kernel
+/// step takes, for an emulator on a loaded host stops a core for tens of
+/// milliseconds by itself.
+const LATE_NS: u64 = 100_000_000;
+/// No thread works longer than this, whatever goes wrong.
+const PATIENCE_NS: u64 = 5_000_000_000;
+/// The most pages `ALLOCATE` gives at once.
+const PAGES: usize = 512;
+const COPIES: usize = 6;
+
+const STACKS: usize = 0x4000_a000_0000;
+/// Where the lower thread maps what it allocates.
+const AT: usize = 0x4000_b000_0000;
+const STACK_PAGES: usize = 8;
+const PAGE: usize = 4096;
+
+static LATE: [AtomicU64; SAMPLES] = [const { AtomicU64::new(0) }; SAMPLES];
+/// Rounds of the lower thread, and how many of its calls failed.
+static ROUNDS: AtomicU64 = AtomicU64::new(0);
+static FAILED: AtomicU64 = AtomicU64::new(0);
+static STOP: AtomicU64 = AtomicU64::new(0);
+/// Notifications: the one the higher thread's waits time out on, the one the
+/// lower thread copies, and one each to say they are done.
+static TIMER: AtomicU64 = AtomicU64::new(0);
+static COPIED: AtomicU64 = AtomicU64::new(0);
+static DONE: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+extern "C" fn sleeper(_: usize) -> ! {
+    let timer = TIMER.load(SeqCst);
+    for (k, late) in LATE.iter().enumerate() {
+        let due = clock() + PERIOD_NS + STEP_NS * k as u64;
+        let _ = wait_until(timer, 0, due);
+        late.store(clock().saturating_sub(due).max(1), SeqCst);
+    }
+    STOP.store(1, SeqCst);
+    let _ = crate::signal(DONE[0].load(SeqCst));
+    thread_exit()
+}
+
+fn note(result: Result<(), Error>) {
+    if result.is_err() {
+        FAILED.fetch_add(1, SeqCst);
+    }
+}
+
+fn large() -> Result<(), Error> {
+    let memory = allocate(PAGES)?;
+    let mapped = map(memory, AT);
+    delete(memory)?;
+    mapped
+}
+
+fn copies() -> Result<(), Error> {
+    let source = COPIED.load(SeqCst);
+    for _ in 0..COPIES {
+        derive(source, SIGNAL, 0)?;
+    }
+    revoke(source).map(drop)
+}
+
+/// A budget, a domain in it with capabilities and memory mapped, and all of it
+/// destroyed.
+fn teardown() -> Result<(), Error> {
+    let budget = split(BUDGET, 64)?;
+    let child = domain_create(budget, "latency")?;
+    for there in 0..16 {
+        domain_give(child, COPIED.load(SeqCst), there, ALL, 0)?;
+    }
+    let memory = allocate_from(budget, 32)?;
+    map_into(child, memory, AT as u64, abi::access::READ_WRITE)?;
+    destroy(budget)?;
+    delete(child)?;
+    delete(memory)?;
+    delete(budget)
+}
+
+extern "C" fn worker(_: usize) -> ! {
+    let give_up = clock() + PATIENCE_NS;
+    while STOP.load(SeqCst) == 0 && clock() < give_up {
+        note(large());
+        note(copies());
+        if ROUNDS.fetch_add(1, SeqCst) % 64 == 0 {
+            note(teardown());
+        }
+    }
+    let _ = crate::signal(DONE[1].load(SeqCst));
+    thread_exit()
+}
+
+fn start(n: usize, priority: u64, entry: extern "C" fn(usize) -> !) -> Result<u64, Error> {
+    let thread = thread_create(BUDGET)?;
+    let context = create_context(BUDGET)?;
+    context_set(context, priority, 0)?;
+    context_bind(context, thread)?;
+    thread_start(thread, entry, STACKS + (n + 1) * STACK_PAGES * PAGE, 0)?;
+    delete(thread)?;
+    Ok(context)
+}
+
+fn test() -> Result<(), Error> {
+    let stacks = allocate(2 * STACK_PAGES)?;
+    map(stacks, STACKS)?;
+    let timer = create_notification(BUDGET)?;
+    TIMER.store(timer, SeqCst);
+    let copied = create_notification(BUDGET)?;
+    COPIED.store(copied, SeqCst);
+    let done = [create_notification(BUDGET)?, create_notification(BUDGET)?];
+    for (slot, done) in DONE.iter().zip(done) {
+        slot.store(done, SeqCst);
+    }
+    // The higher one first: it preempts this thread and goes to sleep.
+    let high = start(0, 5, sleeper)?;
+    let low = start(1, 1, worker)?;
+    for done in done {
+        // Signalled through the capability that has every right.
+        wait(done)?;
+    }
+    for slot in [high, low, timer, copied, done[0], done[1], stacks] {
+        delete(slot)?;
+    }
+    Ok(())
+}
+
+/// Runs the measurement and prints what it saw.
+pub fn run() {
+    if let Err(error) = test() {
+        println!("latency: WRONG, {error:?}");
+        return;
+    }
+    // Sorted here, by insertion: there are few.
+    let mut late = [0u64; SAMPLES];
+    for (k, sample) in LATE.iter().enumerate() {
+        let value = sample.load(SeqCst);
+        let at = late[..k].partition_point(|&other| other < value);
+        late.copy_within(at..k, at + 1);
+        late[at] = value;
+    }
+    let (rounds, failed) = (ROUNDS.load(SeqCst), FAILED.load(SeqCst));
+    if late[0] == 0 || rounds == 0 || failed != 0 {
+        println!("latency: WRONG, {rounds} rounds of work, {failed} calls failed");
+        return;
+    }
+    let prompt = late.iter().filter(|&&ns| ns < LATE_NS).count();
+    println!(
+        "latency: {prompt} of {SAMPLES} timed wake-ups ran within 100 ms under {rounds} rounds \
+         of long calls; late by: median {} us, 90th percentile {} us, at most {} us",
+        late[SAMPLES / 2] / 1000,
+        late[SAMPLES * 9 / 10] / 1000,
+        late[SAMPLES - 1] / 1000
+    );
+}
