@@ -89,6 +89,10 @@ struct HostLog {
     deadlines: Vec<(usize, ThreadId, u64, u64)>,
     /// The cores the scheduler kicked, in order.
     kicks: Vec<usize>,
+    /// The cores it asked to reschedule, in order.
+    reschedules: Vec<usize>,
+    /// Every thread queued: (thread, core, priority), in order.
+    enqueued: Vec<(usize, usize, u16)>,
     /// The interrupt controller: lines not masked, and where each is routed.
     unmasked: BTreeSet<u32>,
     routes: BTreeMap<u32, usize>,
@@ -108,6 +112,8 @@ impl HostLog {
             deactivations: 0,
             deadlines: Vec::new(),
             kicks: Vec::new(),
+            reschedules: Vec::new(),
+            enqueued: Vec::new(),
             unmasked: BTreeSet::new(),
             routes: BTreeMap::new(),
             ports: Vec::new(),
@@ -315,6 +321,16 @@ impl World {
         HOST.with(|host| core::mem::take(&mut host.borrow_mut().kicks))
     }
 
+    /// The cores the scheduler asked to reschedule since the last call.
+    pub fn take_reschedules(&self) -> Vec<usize> {
+        HOST.with(|host| core::mem::take(&mut host.borrow_mut().reschedules))
+    }
+
+    /// The threads queued since the last call, as (thread, core, priority).
+    pub fn take_enqueued(&self) -> Vec<(usize, usize, u16)> {
+        HOST.with(|host| core::mem::take(&mut host.borrow_mut().enqueued))
+    }
+
     /// Whether `line` may interrupt.
     pub fn unmasked(&self, line: u32) -> bool {
         HOST.with(|host| host.borrow().unmasked.contains(&line))
@@ -496,7 +512,7 @@ impl Host for Fake {
         context.result = Some(values);
     }
 
-    fn enqueue(_core: usize, run: Run<&FakeContext>) {
+    fn enqueue(core: usize, priority: u16, run: Run<&FakeContext>) {
         // A copy of what the thread will resume with, for tests to look at.
         let run = Run {
             thread: run.thread,
@@ -505,7 +521,15 @@ impl Host for Fake {
             root: run.root,
             context: run.context.clone(),
         };
-        HOST.with(|host| host.borrow_mut().runs.push(run));
+        HOST.with(|host| {
+            let mut host = host.borrow_mut();
+            host.enqueued.push((run.thread, core, priority));
+            host.runs.push(run);
+        });
+    }
+
+    fn reschedule(core: usize) {
+        HOST.with(|host| host.borrow_mut().reschedules.push(core));
     }
 
     fn output(text: &[u8]) {
@@ -544,8 +568,8 @@ impl Host for Fake {
         HOST.with(|host| host.borrow_mut().kicks.push(core));
     }
 
-    fn dequeue(thread: ThreadId) {
-        take_entry(thread);
+    fn dequeue(thread: ThreadId) -> bool {
+        take_entry(thread).is_some()
     }
 
     fn device_memory_allowed(base: usize, bytes: usize) -> bool {

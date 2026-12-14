@@ -86,17 +86,17 @@ pub const LAYOUT_VERSION: u32 = 5;
 pub const CORES: usize = if cfg!(loom) { 4 } else { 8 };
 
 /// How many system call numbers have a counter: the numbers below this have
-/// one each (the last used is `abi::call::DESTROY`, 35, and the rest are
-/// room for more), and any other number is counted in `UNKNOWN_CALL`. Adding
+/// one each (the last used is `abi::call::DOMAIN_CEILING`, 38, and the rest
+/// are room for more), and any other number is counted in `UNKNOWN_CALL`. Adding
 /// a call above the last bucket means raising this and `LAYOUT_VERSION`.
 pub const CALLS: usize = 40;
 /// The bucket of a number that is not a system call.
 pub const UNKNOWN_CALL: usize = CALLS - 1;
-const _: () = assert!((abi::call::DESTROY as usize) < UNKNOWN_CALL);
+const _: () = assert!((abi::call::DOMAIN_CEILING as usize) < UNKNOWN_CALL);
 
 /// The bucket system call `number` is counted in.
 pub fn bucket(number: u64) -> usize {
-    if number <= abi::call::DESTROY {
+    if number <= abi::call::DOMAIN_CEILING {
         number as usize
     } else {
         UNKNOWN_CALL

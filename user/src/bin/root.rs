@@ -19,7 +19,7 @@ use user::rights::{ALL, CONTROL, GRANT, READ, RECEIVE, SEND, SPEND};
 use user::spawn::{Give, Program, spawn_then};
 use user::{
     BUDGET, Error, Fault, Message, allocate, clock, create_endpoint, create_notification,
-    create_reply, delete, derive, destroy, domain_create, domain_end, domain_give, domain_info, end_faulted_program,
+    create_reply, delete, derive, destroy, domain_ceiling, domain_create, domain_end, domain_give, domain_info, end_faulted_program,
     fault_handler,
     interrupt_create, map_into, println, receive, reply, resume, revoke, signal, split,
 };
@@ -36,6 +36,8 @@ const PATIENCE: u64 = 10_000_000_000;
 const CLIENTS: u64 = 4;
 /// Client n's badge is this plus n; `client` checks the server saw it.
 const CLIENT_BADGE: u64 = 0xc11e_0000;
+/// The highest priority `threads` may give its threads.
+const PRIORITY_CEILING: u64 = 10;
 
 user::program!(main);
 
@@ -497,7 +499,13 @@ fn main(_: usize) {
     let mut started = 0;
     let from = clock();
     for (name, argument, capabilities) in programs {
-        if let Some(child) = start(&boot, name, argument, capabilities, PAGES) {
+        // The one program given real-time priorities, before it runs.
+        let mut ceiling = |child| {
+            if name == "threads" && domain_ceiling(child, PRIORITY_CEILING).is_err() {
+                println!("root: WRONG, could not give {name} its ceiling");
+            }
+        };
+        if let Some(child) = start_then(&boot, name, argument, capabilities, PAGES, &mut ceiling) {
             // The program runs on without it.
             let _ = delete(child);
             started += 1;

@@ -376,6 +376,12 @@ impl<H: Host> Locked<'_, '_, H> {
                 Some(Reclaimed::Device)
             }
             Object::Ports { .. } => Some(Reclaimed::Device),
+            &Object::Context { thread, .. } => {
+                if let Some(thread) = thread {
+                    self.unbind(thread, id);
+                }
+                None
+            }
             Object::Thread { .. } => Some(Reclaimed::Thread),
             Object::Domain { .. } => Some(Reclaimed::Domain),
             &Object::Budget { left, total, .. } => {

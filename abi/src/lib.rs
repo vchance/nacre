@@ -236,12 +236,44 @@ pub mod call {
     /// thread, the call does not return: the caller ends with it, after the rest
     /// is gone.
     pub const DESTROY: u64 = 35;
+    /// (context, priority, core): the priority, `1..=super::sched::LEVELS`, and
+    /// the core of the scheduling context in the slot (`docs/realtime.md`);
+    /// `super::NONE` as the core is the caller's. A thread bound to it takes
+    /// them at once. Needs `rights::CONTROL`. `NOT_PERMITTED` for a priority
+    /// above the ceiling of the caller's domain, or of the bound thread's;
+    /// `INVALID` for a priority out of range or a core the kernel does not run.
+    pub const CONTEXT_SET: u64 = 36;
+    /// (context, thread): binds the scheduling context to the thread, which
+    /// then runs at its priority, on its core only; `super::NONE` as the thread
+    /// unbinds it, which makes its thread best-effort again. Needs
+    /// `rights::CONTROL` on both. `INVALID` for a context never set; `FULL` if
+    /// the context has another thread or the thread another context;
+    /// `NOT_PERMITTED` above the ceiling of the thread's domain; `GONE` if the
+    /// thread has ended. A context whose last capability goes, or whose budget
+    /// is destroyed, is unbound.
+    pub const CONTEXT_BIND: u64 = 37;
+    /// (domain, priority): the highest priority the domain's threads may have,
+    /// `super::sched::BEST_EFFORT` to `super::sched::LEVELS`. A new domain's is
+    /// `BEST_EFFORT`. Needs `rights::CONTROL` on the domain capability.
+    /// `NOT_PERMITTED` above the caller's own domain's; `INVALID` above
+    /// `LEVELS`; `GONE` if the domain is ending or has ended. Threads above a
+    /// lowered ceiling are lowered to it at once.
+    pub const DOMAIN_CEILING: u64 = 38;
+}
+
+/// Priorities (`docs/realtime.md`): a higher number runs first.
+pub mod sched {
+    /// The band below every real-time priority, which a thread with no
+    /// scheduling context runs in.
+    pub const BEST_EFFORT: u64 = 0;
+    /// The real-time priorities are 1 to this.
+    pub const LEVELS: u64 = 256;
 }
 
 /// The ABI version this interface describes. The kernel reports it with
 /// `call::VERSION`.
 pub const VERSION_MAJOR: u64 = 1;
-pub const VERSION_MINOR: u64 = 5;
+pub const VERSION_MINOR: u64 = 6;
 
 /// Bits of the feature bitmap `call::VERSION` returns, for parts of the
 /// interface a kernel may or may not have. A bit is never reused.
@@ -263,8 +295,10 @@ pub mod feature {
     /// Budget teardown: `DESTROY` (call 35), `rights::DESTROY`, and capabilities
     /// to destroyed objects answering `GONE`.
     pub const TEARDOWN: u64 = 16;
+    /// Fixed priorities: `CREATE` of `kind::CONTEXT` and calls 36 to 38.
+    pub const PRIORITY: u64 = 32;
     /// Every feature this kernel has.
-    pub const ALL: u64 = THREADS | DOMAINS | DEVICES | FAULTS | TEARDOWN;
+    pub const ALL: u64 = THREADS | DOMAINS | DEVICES | FAULTS | TEARDOWN | PRIORITY;
 }
 
 /// What `CREATE` makes. Threads and domains are not here: they are made by
@@ -276,6 +310,8 @@ pub mod kind {
     pub const ENDPOINT: u64 = 0;
     pub const NOTIFICATION: u64 = 1;
     pub const REPLY: u64 = 2;
+    /// A scheduling context (`call::CONTEXT_SET`), with `rights::CONTROL`.
+    pub const CONTEXT: u64 = 3;
 }
 
 /// Limits of budgets.

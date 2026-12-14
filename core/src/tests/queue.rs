@@ -1,4 +1,6 @@
 use std::collections::VecDeque;
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::Ordering::SeqCst;
 
 use proptest::prelude::*;
 
@@ -207,4 +209,78 @@ fn requeueing_with_other_work_waiting_wakes_a_core_for_it() {
     assert_eq!(queues.requeue(0, work), Some(2));
     assert_eq!(KICKS.load(std::sync::atomic::Ordering::SeqCst), 1 << 2);
     assert_eq!(queues.queued(0), 1);
+}
+
+#[test]
+fn higher_priorities_come_first_and_equals_in_the_order_they_came() {
+    let mut queue = Queue::<u32, 6>::new();
+    // Past the end of the ring as well.
+    queue.push(0);
+    assert_eq!(queue.pop(), Some(0));
+    queue.push(1);
+    queue.push_at(2, 20);
+    queue.push_at(9, 90);
+    queue.push(2);
+    queue.push_at(2, 21);
+    assert_eq!(queue.highest(), 9);
+    assert_eq!(queue.remove_where(|&run| run == 20), Some(20));
+    queue.push_at(2, 22);
+    let order: std::vec::Vec<_> = core::iter::from_fn(|| queue.pop_at()).collect();
+    assert_eq!(order, [(9, 90), (2, 21), (2, 22), (0, 1), (0, 2)]);
+    assert_eq!(queue.highest(), 0);
+}
+
+#[test]
+fn work_with_a_priority_is_never_stolen() {
+    let queues = RunQueues::<u32, 2, 4>::new(nobody);
+    queues.push_at(0, 3, 30);
+    queues.push(0, 1);
+    assert_eq!(queues.next(1), Some(1), "the best-effort work behind it");
+    assert_eq!(queues.next(1), None);
+    assert_eq!(queues.running(1), 0);
+    assert_eq!(queues.next(0), Some(30));
+    assert_eq!(queues.running(0), 3);
+}
+
+#[test]
+fn a_higher_push_interrupts_its_own_core_and_no_other() {
+    static KICKS: AtomicU64 = AtomicU64::new(0);
+    fn kick(core: usize) {
+        KICKS.fetch_or(1 << (8 * core), SeqCst);
+    }
+    let queues = RunQueues::<u32, 2, 8>::new(kick);
+    let kicked = || KICKS.swap(0, SeqCst);
+    queues.push_at(0, 5, 1);
+    assert_eq!(kicked(), 1, "it ran nothing");
+    assert_eq!(queues.next(0), Some(1));
+    queues.push_at(0, 5, 2);
+    queues.push_at(0, 4, 3);
+    assert_eq!(kicked(), 0, "not higher than what runs");
+    assert!(!queues.preempts(0) && !queues.waiting_above(0));
+    queues.push_at(0, 6, 4);
+    assert_eq!(kicked(), 1);
+    assert!(queues.preempts(0) && queues.waiting_above(0));
+    // Core 1 sleeps: best-effort work for a busy core 0 wakes it, and work
+    // with a priority does not.
+    queues.idle_enter(1);
+    queues.push_at(0, 7, 5);
+    assert_eq!(queues.idle_mask(), 2);
+    assert_eq!(kicked(), 1);
+    queues.push(0, 6);
+    assert_eq!(kicked(), 1 << 8);
+    // Running something switched to directly, and lower than what waits.
+    assert!(queues.set_running(0, 0));
+    assert!(!queues.set_running(0, 7));
+}
+
+#[test]
+fn a_preempted_thread_gives_way_to_the_higher_one_and_keeps_its_peers_in_turn() {
+    let queues = RunQueues::<u32, 1, 8>::new(nobody);
+    queues.push_at(0, 2, 20);
+    queues.push_at(0, 2, 21);
+    let held = queues.next(0).unwrap();
+    queues.push_at(0, 9, 90);
+    assert_eq!(queues.requeue_at(0, 2, held), Some(90));
+    assert_eq!(queues.next(0), Some(21));
+    assert_eq!(queues.next(0), Some(20));
 }

@@ -346,6 +346,79 @@ fn loom_a_sleeper_is_woken_at_the_end() {
     });
 }
 
+/// Work with a priority pushed to a core that is about to sleep: that core
+/// finds it or is interrupted, and the other core never takes it.
+#[test]
+fn loom_priority_work_reaches_its_own_core() {
+    let _serial = KICKED_USERS.lock().unwrap_or_else(|e| e.into_inner());
+    check(|| {
+        KICKED.store(0, std::sync::atomic::Ordering::SeqCst);
+        let queues = Arc::new(RunQueues::<u8, 2, 1>::new(|core| {
+            KICKED.fetch_or(1 << core, std::sync::atomic::Ordering::SeqCst);
+        }));
+        let pusher = {
+            let queues = queues.clone();
+            thread::spawn(move || queues.push_at(1, 3, 5))
+        };
+        assert_eq!(queues.next(0), None, "stolen");
+        queues.idle_enter(1);
+        let found = queues.next(1).is_some();
+        pusher.join().unwrap();
+        assert!(
+            found || KICKED.load(std::sync::atomic::Ordering::SeqCst) & 2 != 0,
+            "it would sleep with work only it can run"
+        );
+    });
+}
+
+/// A higher push racing a core that switches, without its queue, to lower
+/// work: the core learns that it should be preempted or is interrupted.
+#[test]
+fn loom_a_switch_to_lower_work_sees_a_higher_push() {
+    let _serial = KICKED_USERS.lock().unwrap_or_else(|e| e.into_inner());
+    check(|| {
+        KICKED.store(0, std::sync::atomic::Ordering::SeqCst);
+        let queues = Arc::new(RunQueues::<u8, 1, 2>::new(|core| {
+            KICKED.fetch_or(1 << core, std::sync::atomic::Ordering::SeqCst);
+        }));
+        queues.push_at(0, 7, 1);
+        queues.next(0).unwrap();
+        KICKED.store(0, std::sync::atomic::Ordering::SeqCst);
+        let pusher = {
+            let queues = queues.clone();
+            thread::spawn(move || queues.push_at(0, 5, 2))
+        };
+        let preempt = queues.set_running(0, 3);
+        pusher.join().unwrap();
+        assert!(
+            preempt || KICKED.load(std::sync::atomic::Ordering::SeqCst) & 1 != 0,
+            "lower work would run on beside higher work queued"
+        );
+    });
+}
+
+/// A queued entry moved to another core, as when its context is set, while its
+/// core looks for work: it is taken exactly once.
+#[test]
+fn loom_moving_a_queued_entry_runs_it_once() {
+    check(|| {
+        let queues = Arc::new(RunQueues::<u8, 2, 2>::new(|_| {}));
+        queues.push_at(0, 2, 5);
+        let mover = {
+            let queues = queues.clone();
+            thread::spawn(move || {
+                if queues.remove_where(|&run| run == 5).is_some() {
+                    queues.push_at(1, 4, 5);
+                }
+            })
+        };
+        let first = queues.next(0);
+        mover.join().unwrap();
+        let second = queues.next(1);
+        assert_eq!(usize::from(first.is_some()) + usize::from(second.is_some()), 1);
+    });
+}
+
 /// What the scheduler's lock guards in the model of a deadline: one thread,
 /// one notification, and how the thread was woken.
 struct Waiting {
@@ -767,7 +840,7 @@ mod machine {
         fn set_result(context: &mut FakeContext, values: [u64; WORDS]) {
             context.result = Some(values);
         }
-        fn enqueue(core: usize, run: Run<&FakeContext>) {
+        fn enqueue(core: usize, _priority: u16, run: Run<&FakeContext>) {
             let result = run.context.result.unwrap_or([u64::MAX; WORDS]);
             RUNS.lock().unwrap().push((core, run.thread, result));
         }
@@ -784,7 +857,10 @@ mod machine {
         }
         fn kick(_: usize) {}
         // The models keep a note of what was queued, not the entries.
-        fn dequeue(_: ThreadId) {}
+        fn dequeue(_: ThreadId) -> bool {
+            false
+        }
+        fn reschedule(_: usize) {}
         fn device_memory_allowed(_: usize, _: usize) -> bool {
             false
         }

@@ -81,6 +81,20 @@ fn kick_core(core: usize) {
     arch::interrupt_core(core);
 }
 
+/// Queues thread `id` at `priority` on `core`, which alone runs it if that is
+/// not best-effort.
+fn push(core: usize, priority: u16, id: ThreadId) {
+    QUEUES.push_at(core, priority, id);
+}
+
+/// Whether thread `id`, held by `core`, is now another core's to run.
+fn moved(scheduler: &Scheduler, core: usize, id: ThreadId) -> bool {
+    scheduler
+        .placement(id.slot)
+        .core
+        .is_some_and(|home| home != core)
+}
+
 /// The next thread to run from the queues, or none: an entry of a thread that
 /// ended while it was queued is dropped (`Scheduler::admit`).
 fn take(scheduler: &Scheduler, core: usize) -> Option<Run<Context>> {
@@ -95,9 +109,16 @@ fn take(scheduler: &Scheduler, core: usize) -> Option<Run<Context>> {
 
 /// Puts thread `id`, which this core held and has given back to the scheduler
 /// (`Scheduler::let_go`), on the back of its queue, and takes the next piece
-/// of work: usually the same thread again.
+/// of work: usually the same thread again. A thread whose scheduling context
+/// is another core's goes there instead.
 fn requeue(scheduler: &Scheduler, core: usize, id: ThreadId) -> Option<Run<Context>> {
-    let mut next = QUEUES.requeue(core, id);
+    let placement = scheduler.placement(id.slot);
+    if let Some(home) = placement.core.filter(|&home| home != core) {
+        push(home, placement.priority, id);
+        QUEUES.done();
+        return None;
+    }
+    let mut next = QUEUES.requeue_at(core, placement.priority, id);
     while let Some(id) = next {
         if let Some(run) = scheduler.admit(id, core) {
             return Some(run);
@@ -160,6 +181,7 @@ pub fn run_core(scheduler: &Scheduler, core: usize) {
                 Idle::Finished => return,
             }
         }
+        cpu.check_placement(scheduler);
         match cpu.run(scheduler) {
             Some(Trap::Interrupt) => cpu.interrupted(scheduler),
             trap => {
@@ -287,6 +309,24 @@ impl Cpu {
         }
     }
 
+    /// The thread about to run may not be the one the queues handed over (a
+    /// direct switch, a thread woken before it was parked), and its context may
+    /// have changed. If it is another core's now, or something queued here is
+    /// higher, this core interrupts itself, which is taken as soon as the
+    /// thread is run and makes `interrupted` sort it out. Best-effort threads
+    /// with nothing higher cost two loads.
+    fn check_placement(&self, scheduler: &Scheduler) {
+        let core = self.core;
+        let run = self.current.as_ref().expect("a thread to run");
+        let placement = scheduler.placement(run.thread);
+        let elsewhere = moved(scheduler, core, run.id());
+        let higher = placement.priority != QUEUES.running(core)
+            && QUEUES.set_running(core, placement.priority);
+        if elsewhere || higher {
+            arch::interrupt_core(core);
+        }
+    }
+
     /// Runs the thread held until it traps, or, in the middle of a `DESTROY`,
     /// looks at the interrupts. Charges it up to the trap.
     fn run(&mut self, scheduler: &Scheduler) -> Option<Trap> {
@@ -331,8 +371,9 @@ impl Cpu {
         // in the kernel, unless the timer is due.
         let trap = if scheduler.is_working(id) {
             arch::poll_interrupts();
-            self.armed
-                .is_some_and(|time| arch::now_ns() >= time)
+            (self.armed.is_some_and(|time| arch::now_ns() >= time)
+                || QUEUES.preempts(core)
+                || moved(scheduler, core, id))
                 .then_some(Trap::Interrupt)
         } else {
             let run = self.current.as_mut().expect("a thread to run");
@@ -369,14 +410,12 @@ impl Cpu {
         // Whoever a device interrupt wakes is queued before the queue is
         // looked at.
         deliver(scheduler, core);
-        // Only the timer takes the CPU. A kick, or a shootdown, that came
-        // first just makes the core look at its queue: the program goes to
-        // the back of it only if something is waiting there, and otherwise
-        // keeps its place and the rest of its slice. When the owner's
-        // scheduling-context model (ARCHITECTURE.md section 8) is built,
-        // this becomes a comparison of the priorities and budgets of the
-        // woken thread and the running one, not of queue lengths.
-        if timer_fired || QUEUES.queued(core) > 0 {
+        // Only the timer takes the CPU among equals. A kick, or a shootdown,
+        // that came first just makes the core look at its queue: a best-effort
+        // program goes to the back of it only if something is waiting there,
+        // a real-time one only for something higher (or if its context moved
+        // it), and otherwise it keeps its place and the rest of its slice.
+        if timer_fired || moved(scheduler, core, id) || QUEUES.waiting_above(core) {
             // Back of its own queue, and the next piece of work, usually this
             // thread again.
             self.since = None;
@@ -483,7 +522,8 @@ fn park_switched(scheduler: &Scheduler, core: usize, from: ThreadId) {
     if let Some(run) = scheduler.park(from) {
         let id = run.id();
         if scheduler.let_go(run) {
-            QUEUES.push(core, id);
+            let placement = scheduler.placement(id.slot);
+            push(placement.core.unwrap_or(core), placement.priority, id);
         }
     }
 }
@@ -587,8 +627,12 @@ impl Host for Hw {
         context.set_instruction_pointer(address as u64);
     }
 
-    fn enqueue(core: usize, run: Run<&Context>) {
-        QUEUES.push(core, run.id());
+    fn enqueue(core: usize, priority: u16, run: Run<&Context>) {
+        push(core, priority, run.id());
+    }
+
+    fn reschedule(core: usize) {
+        kick_core(core);
     }
 
     fn output(text: &[u8]) {
@@ -629,8 +673,8 @@ impl Host for Hw {
         }
     }
 
-    fn dequeue(thread: ThreadId) {
-        QUEUES.remove_where(|&queued| queued == thread);
+    fn dequeue(thread: ThreadId) -> bool {
+        QUEUES.remove_where(|&queued| queued == thread).is_some()
     }
 
     fn device_memory_allowed(base: usize, bytes: usize) -> bool {

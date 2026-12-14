@@ -11,9 +11,11 @@ use crate::sync::{SpinLock, rank};
 use crate::sync::atomic::Ordering::SeqCst;
 use crate::sync::atomic::{self, AtomicU64, AtomicUsize};
 
-/// A ring of at most `N` entries.
+/// A ring of at most `N` entries, highest priority first and in the order
+/// they came within one. Priority 0 is best-effort: an entry with it goes to
+/// the back.
 pub struct Queue<T, const N: usize> {
-    entries: [Option<T>; N],
+    entries: [Option<(u16, T)>; N],
     head: usize,
     length: usize,
 }
@@ -28,34 +30,82 @@ impl<T, const N: usize> Queue<T, N> {
     }
 
     pub fn push(&mut self, run: T) {
+        self.push_at(0, run);
+    }
+
+    /// Puts `run` behind every entry of `priority` or higher. At most `N`
+    /// steps; none for priority 0.
+    pub fn push_at(&mut self, priority: u16, run: T) {
         // Each thread is in at most one queue, and the owner of the queues
         // makes room for what is left of one that has ended.
         assert!(self.length < N, "queue full");
-        self.entries[(self.head + self.length) % N] = Some(run);
+        let mut at = self.length;
+        while at > 0 && self.priority_at(at - 1) < priority {
+            let from = (self.head + at - 1) % N;
+            self.entries[(self.head + at) % N] = self.entries[from].take();
+            at -= 1;
+        }
+        self.entries[(self.head + at) % N] = Some((priority, run));
         self.length += 1;
     }
 
+    fn priority_at(&self, at: usize) -> u16 {
+        self.entries[(self.head + at) % N].as_ref().map_or(0, |entry| entry.0)
+    }
+
+    /// The priority of the first entry; 0 if there is none.
+    pub fn highest(&self) -> u16 {
+        if self.length == 0 { 0 } else { self.priority_at(0) }
+    }
+
+    /// Whether there is an entry any core may take: best-effort ones are at
+    /// the back.
+    pub fn has_best_effort(&self) -> bool {
+        self.length > 0 && self.priority_at(self.length - 1) == 0
+    }
+
     pub fn pop(&mut self) -> Option<T> {
+        self.pop_at().map(|(_, run)| run)
+    }
+
+    /// As `pop`, with the entry's priority.
+    pub fn pop_at(&mut self) -> Option<(u16, T)> {
         if self.length == 0 {
             return None;
         }
-        let run = self.entries[self.head].take();
+        let entry = self.entries[self.head].take();
         self.head = (self.head + 1) % N;
         self.length -= 1;
-        run
+        entry
     }
 
     /// Takes out the first entry `wanted` is true of, keeping the order of the
     /// others.
     pub fn remove_where(&mut self, wanted: impl Fn(&T) -> bool) -> Option<T> {
+        self.remove_entry(|_, run| wanted(run))
+    }
+
+    /// Takes out the first best-effort entry, which is all another core may
+    /// take.
+    fn pop_best_effort(&mut self) -> Option<T> {
+        self.remove_entry(|priority, _| priority == 0)
+    }
+
+    fn remove_entry(&mut self, wanted: impl Fn(u16, &T) -> bool) -> Option<T> {
         let mut found = None;
         for _ in 0..self.length {
             let entry = self.entries[self.head].take();
             self.head = (self.head + 1) % N;
             self.length -= 1;
             match entry {
-                Some(entry) if found.is_none() && wanted(&entry) => found = Some(entry),
-                Some(entry) => self.push(entry),
+                Some((priority, run)) if found.is_none() && wanted(priority, &run) => {
+                    found = Some(run);
+                }
+                // Back in the order they were in.
+                Some(entry) => {
+                    self.entries[(self.head + self.length) % N] = Some(entry);
+                    self.length += 1;
+                }
                 None => {}
             }
         }
@@ -88,8 +138,15 @@ impl<T, const N: usize> Default for Queue<T, N> {
 /// least one of them sees the other, so a sleeper is never left asleep beside
 /// work. A waker takes the core's bit out of the mask as it wakes it, so two
 /// wakers wake two cores.
+///
+/// Priorities (`docs/realtime.md`): each core records the priority of what it
+/// runs, written under its queue's lock by `next` and `set_running`. A push of
+/// a higher priority reads it under the same lock and interrupts the core, so
+/// either the core's look at its queue finds the entry or the push sees what
+/// the core went on to run.
 pub struct RunQueues<T, const CORES: usize, const N: usize> {
     queues: [SpinLock<Queue<T, N>>; CORES],
+    running: [AtomicUsize; CORES],
     busy: AtomicUsize,
     idle: AtomicU64,
     /// Wakes the core it is given: an interrupt that ends its sleep.
@@ -102,6 +159,7 @@ impl<T, const CORES: usize, const N: usize> RunQueues<T, CORES, N> {
         assert!(CORES <= 64, "the idle mask has a bit per core");
         RunQueues {
             queues: [const { SpinLock::new(Queue::new()) }; CORES],
+            running: [const { AtomicUsize::new(0) }; CORES],
             busy: AtomicUsize::new(0),
             idle: AtomicU64::new(0),
             kick,
@@ -112,18 +170,69 @@ impl<T, const CORES: usize, const N: usize> RunQueues<T, CORES, N> {
     pub fn new(kick: fn(usize)) -> Self {
         RunQueues {
             queues: core::array::from_fn(|_| SpinLock::new(Queue::new())),
+            running: core::array::from_fn(|_| AtomicUsize::new(0)),
             busy: AtomicUsize::new(0),
             idle: AtomicU64::new(0),
             kick,
         }
     }
 
+    fn lock(&self, core: usize) -> crate::sync::Guard<'_, Queue<T, N>> {
+        self.queues[core].lock_rank(rank::RUNQUEUE | core as u32)
+    }
+
     /// Queues work on `core`, and wakes an idle core to take it, `core` itself
     /// if it sleeps, as it has the work's cache.
     pub fn push(&self, core: usize, run: T) {
-        self.queues[core].lock_rank(rank::RUNQUEUE | core as u32).push(run);
-        atomic::fence(SeqCst);
-        self.wake_one(core);
+        self.push_at(core, 0, run);
+    }
+
+    /// `push` with a priority. Work with one is only `core`'s to run: `core`
+    /// is interrupted if it runs something lower, idle or not, and no other
+    /// core is woken.
+    pub fn push_at(&self, core: usize, priority: u16, run: T) {
+        let higher = {
+            let mut queue = self.lock(core);
+            queue.push_at(priority, run);
+            usize::from(priority) > self.running[core].load(SeqCst)
+        };
+        if priority == 0 {
+            atomic::fence(SeqCst);
+            self.wake_one(core);
+        } else if higher {
+            self.idle.fetch_and(!(1 << core), SeqCst);
+            (self.kick)(core);
+        }
+    }
+
+    /// The core now runs work of `priority`, which it did not get from its
+    /// queue. True if something queued is higher, so it should be preempted.
+    pub fn set_running(&self, core: usize, priority: u16) -> bool {
+        let queue = self.lock(core);
+        self.running[core].store(usize::from(priority), SeqCst);
+        queue.highest() > priority
+    }
+
+    /// The priority `core` last said it runs.
+    pub fn running(&self, core: usize) -> u16 {
+        self.running[core].load(SeqCst) as u16
+    }
+
+    /// Whether something queued on `core` is higher than what it runs.
+    pub fn preempts(&self, core: usize) -> bool {
+        let queue = self.lock(core);
+        usize::from(queue.highest()) > self.running[core].load(SeqCst)
+    }
+
+    /// Whether an interrupt that is not the end of a slice should make `core`
+    /// look at its queue again: anything queued, for best-effort work, and
+    /// otherwise something higher than what runs.
+    pub fn waiting_above(&self, core: usize) -> bool {
+        let queue = self.lock(core);
+        match self.running[core].load(SeqCst) {
+            0 => !queue.is_empty(),
+            running => usize::from(queue.highest()) > running,
+        }
     }
 
     /// A core that held work puts it back and takes the next piece, as a
@@ -132,10 +241,15 @@ impl<T, const CORES: usize, const N: usize> RunQueues<T, CORES, N> {
     /// program thus stays on its core instead of being stolen by a core the
     /// push woke, and `done` does not mistake the moment for the end.
     pub fn requeue(&self, core: usize, run: T) -> Option<T> {
-        self.queues[core].lock_rank(rank::RUNQUEUE | core as u32).push(run);
+        self.requeue_at(core, 0, run)
+    }
+
+    /// `requeue` with the work's priority.
+    pub fn requeue_at(&self, core: usize, priority: u16, run: T) -> Option<T> {
+        self.lock(core).push_at(priority, run);
         let next = self.next(core);
         self.done();
-        if self.queued(core) > 0 {
+        if self.lock(core).has_best_effort() {
             atomic::fence(SeqCst);
             self.wake_one(core);
         }
@@ -197,13 +311,24 @@ impl<T, const CORES: usize, const N: usize> RunQueues<T, CORES, N> {
         }
     }
 
-    /// Work from this core's queue, or else stolen from another's. Counts the
+    /// Work from this core's queue, or else best-effort work stolen from
+    /// another's, and records its priority as what the core runs. Counts the
     /// core as busy before the queue lock is let go, so that `quiescent` never
     /// sees the work in neither place.
     pub fn next(&self, core: usize) -> Option<T> {
-        (0..CORES).map(|k| (core + k) % CORES).find_map(|q| {
-            let mut queue = self.queues[q].lock_rank(rank::RUNQUEUE | q as u32);
-            let run = queue.pop()?;
+        {
+            let mut queue = self.lock(core);
+            if let Some((priority, run)) = queue.pop_at() {
+                self.running[core].store(usize::from(priority), SeqCst);
+                self.busy.fetch_add(1, SeqCst);
+                return Some(run);
+            }
+            // Before the lock is let go: a later push to this core sees it.
+            self.running[core].store(0, SeqCst);
+        }
+        (1..CORES).map(|k| (core + k) % CORES).find_map(|q| {
+            let mut queue = self.lock(q);
+            let run = queue.pop_best_effort()?;
             self.busy.fetch_add(1, SeqCst);
             Some(run)
         })

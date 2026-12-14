@@ -204,8 +204,16 @@ makes an empty one, paid from a budget; `DOMAIN_GIVE` (25) derives a capability
 into its table; `MAP_INTO` (26) maps memory into its space, read-only,
 read-write or read-execute; `THREAD_CREATE` takes it as its second argument
 (`NO_SLOT` for the caller's own); `DOMAIN_END` (27) ends it; and `DOMAIN_INFO`
-(28) says whether it runs and how it ended. `VERSION` reports 1.5 and the
-`THREADS`, `DOMAINS`, `DEVICES`, `FAULTS` and `TEARDOWN` feature bits.
+(28) says whether it runs and how it ended. `VERSION` reports 1.6 and the
+`THREADS`, `DOMAINS`, `DEVICES`, `FAULTS`, `TEARDOWN` and `PRIORITY` feature
+bits.
+
+Threads may have fixed priorities (`docs/realtime.md`). A scheduling context
+(`CREATE`), set with a priority and a core by `CONTEXT_SET` (36) and bound to a
+thread by `CONTEXT_BIND` (37), makes that thread run ahead of everything lower
+on that core, as soon as it is woken. `DOMAIN_CEILING` (38) sets the highest
+priority a domain may use; a new domain has none. Threads with no context are
+best-effort, as before. The `threads` program shows it.
 
 A program's maker may take its faults (`docs/faults.md`). `FAULT_HANDLER` (34)
 names an endpoint for a thread or for every thread of a domain; a thread that
