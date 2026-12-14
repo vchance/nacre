@@ -5,7 +5,9 @@
 //! words, many of them chosen to be valid slots or awkward values. The
 //! processes start out holding a budget, an endpoint, a notification, a reply
 //! object, a memory object and the device control, so calls get past the first
-//! checks; device interrupts arrive between calls. A process
+//! checks; device interrupts arrive between calls, and programs fault. Some
+//! have fault handlers, whose faults queue, are received and are answered,
+//! well or badly. A process
 //! that blocks is skipped until a call by another wakes it, or the clock
 //! passes its deadline; the run just goes on with the others.
 //!
@@ -149,10 +151,15 @@ impl Driver {
             }
         );
         let mut answer = None;
-        match self
-            .scheduler
-            .finish(self.scheduler.id(p), FakeContext::default(), event, 0)
-        {
+        // The registers a fault is taken with.
+        let context = FakeContext {
+            entry: USER_BASE + 0x40,
+            stack: USER_BASE + 0x1000,
+            argument: USER_BASE + 0x5000,
+            result: None,
+        };
+        let id = self.scheduler.id(p);
+        match self.scheduler.finish(id, context, event, 0) {
             After::Continue(context) => answer = Some(context.result.expect("answered")),
             After::Switch(run) => {
                 assert!(self.scheduler.park(self.scheduler.id(p)).is_none());
@@ -177,7 +184,8 @@ impl Driver {
     fn woken(&mut self, run: Run<FakeContext>) {
         assert_eq!(self.scheduler.state(run.thread), State::Ready);
         let Some(result) = run.context.result else {
-            // A thread just started: it is one more to make calls, on core 1.
+            // A thread just started, or one a fault handler resumed: one to
+            // make calls, on core 1.
             if !self.processes.contains(&run.thread) {
                 self.processes.push(run.thread);
             }
@@ -258,6 +266,32 @@ impl Driver {
                 };
             }
             call::THREAD_START => args[0] = self.held(p, Kind::Thread, seed).unwrap_or(args[0]),
+            call::FAULT_HANDLER => {
+                let thread = self.held(p, Kind::Thread, seed >> 8);
+                let target = if seed & 1 == 0 { child } else { thread };
+                args[0] = target.or(child).unwrap_or(args[0]);
+                if seed & 6 != 0 {
+                    args[1] = self.held(p, Kind::Endpoint, seed >> 16).unwrap_or(args[1]);
+                }
+                args[2] %= 3;
+            }
+            // Answers a fault handler gives, and some it must not.
+            call::REPLY | call::REPLY_RECEIVE => {
+                let reply = self.held(p, Kind::Reply, seed >> 8).unwrap_or(args[0]);
+                if number == call::REPLY {
+                    args[0] = reply;
+                } else {
+                    let endpoint = self.held(p, Kind::Endpoint, seed >> 16).unwrap_or(args[0]);
+                    args[0] = endpoint | reply << 16;
+                    args[3] = 0;
+                }
+                args[1] %= 5;
+                args[2] = u64::MAX;
+                args[4] = [0, USER_BASE as u64 + 0x80, args[4]][(seed >> 24) as usize % 3];
+                if seed & 1 == 0 {
+                    args[5..].fill(0);
+                }
+            }
             // The device control is in slot 4; a few devices, so that claims
             // collide.
             call::DEVICE_MEMORY => {
@@ -377,7 +411,7 @@ fuzz_target!(|data: &[u8]| {
         }
         // Mostly the real numbers (and a few past the end).
         let number = match number {
-            0..=200 => number as u64 % 34,
+            0..=200 => number as u64 % 35,
             201..=249 => 1000 + number as u64,
             _ => u64::MAX,
         };
@@ -392,7 +426,7 @@ fuzz_target!(|data: &[u8]| {
             continue;
         }
         let event = if number == 1000 + 249 {
-            Event::Fault("fuzz")
+            Event::Fault(["write", "read", "illegal"][args[0] as usize % 3])
         } else {
             // A start, as the kernel makes it safe, names an address in program memory.
             if number == call::THREAD_START && mode & 0x10 != 0 {

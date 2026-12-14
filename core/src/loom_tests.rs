@@ -600,7 +600,7 @@ mod machine {
     use crate::fake::{Fake, FakeContext};
     use crate::frames::{Class, FrameAllocator};
     use crate::mm::{Kind, PAGE};
-    use crate::scheduler::{Host, Run, ThreadId, WORDS};
+    use crate::scheduler::{FaultReport, Host, Run, ThreadId, WORDS};
     use crate::sync::atomic::AtomicU64;
 
     pub static SERIAL: Mutex<()> = Mutex::new(());
@@ -707,6 +707,13 @@ mod machine {
         type Context = FakeContext;
         type Fault = &'static str;
         const MAX_CORES: usize = 4;
+
+        fn report_fault(fault: &&'static str, context: &FakeContext) -> FaultReport {
+            Fake::report_fault(fault, context)
+        }
+        fn resume_at(context: &mut FakeContext, address: usize) {
+            Fake::resume_at(context, address)
+        }
 
         fn new_context(entry: usize, stack: usize, argument: usize) -> FakeContext {
             Fake::new_context(entry, stack, argument)
@@ -1849,4 +1856,131 @@ fn loom_an_ack_racing_the_revocation_of_the_interrupt() {
         assert!(!UNMASKED.load(SeqCst), "the line stays masked");
         s.check_waits();
     });
+}
+
+
+/// Manager `m` with a child of one thread `t`, held by core 1, whose
+/// faults go to an endpoint only `srv` can receive on.
+fn handled(s: &Arc<Sched>, budget: ObjectId, endpoint: ObjectId, reply: ObjectId) -> (usize, usize, usize, u64) {
+    let m = s.spawn_bare("m", &[(endpoint, rights::ALL)], budget).unwrap();
+    let srv = s.spawn_bare("s", &[(reply, 0)], budget).unwrap();
+    assert_eq!(s.give(s.domain_of(m), 0, s.domain_of(srv), rights::RECEIVE), 1);
+    RUNS.lock().unwrap().clear();
+    let b = crate::scheduler::BUDGET_SLOT as u64;
+    let base = crate::space::USER_BASE as u64;
+    let child = made(s, m, call::DOMAIN_CREATE, [b, 0, 0, 0]);
+    let thread = made(s, m, call::THREAD_CREATE, [b, child, 0, 0]);
+    let start = [thread, base + 0x40, base + 0x1000, 0];
+    assert!(matches!(syscall(s, m, 0, call::THREAD_START, args(start)), Done::Ran([status::OK, ..])));
+    let t = RUNS.lock().unwrap().pop().expect("queued by the start").1;
+    let run = crate::scheduler::Run {
+        thread: t,
+        generation: s.id(t).generation,
+        domain: s.domain_of(t),
+        root: 0,
+        context: FakeContext::default(),
+    };
+    assert!(s.admit(&run, 1));
+    let set = [child, 0, 0, 0];
+    assert!(matches!(syscall(s, m, 0, call::FAULT_HANDLER, args(set)), Done::Ran([status::OK, ..])));
+    let deleted = syscall(s, m, 0, call::DELETE, args([0, 0, 0, 0]));
+    assert!(matches!(deleted, Done::Ran([status::OK, ..])), "{deleted:?}");
+    (m, t, srv, child)
+}
+
+/// Thread `t` faults on core 1 and is stopped as the run loop does it.
+fn faults(s: &Sched, t: usize) {
+    match s.finish(s.id(t), FakeContext::default(), Event::Fault("write"), 1) {
+        After::Stop if s.alive(t) => assert!(s.park(s.id(t)).is_none() || !s.alive(t)),
+        After::Stop => {}
+        other => panic!("a faulted thread went on: {}", matches!(other, After::Continue(_))),
+    }
+}
+
+/// The handler answers a fault while the faulted thread's domain ends:
+/// the answer comes first and takes effect, or finds nobody. Either way
+/// the domain goes, the thread is queued at most once, and nothing waits.
+fn answer_against_domain_end(label: u32) {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    check_big(move || {
+        let (s, budget, endpoint) = world();
+        let reply = s.create(Object::reply());
+        let (m, t, srv, child) = handled(&s, budget, endpoint, reply);
+        faults(&s, t);
+        let got = syscall(&s, srv, 1, call::RECEIVE, receive(1, 0, NEVER));
+        assert!(matches!(got, Done::Ran([status::OK, ..])), "{got:?}");
+        RUNS.lock().unwrap().clear();
+        let answer = {
+            let s = s.clone();
+            spawn_big(move || {
+                syscall(&s, srv, 1, call::REPLY, args([0, u64::from(label), NONE, 0]))
+            })
+        };
+        let ended = syscall(&s, m, 0, call::DOMAIN_END, args([child, 0, 0, 0]));
+        // `GONE` if the answer ended the domain's last thread first.
+        assert!(matches!(ended, Done::Ran([status::OK | status::GONE, ..])), "{ended:?}");
+        let answered = answer.join().unwrap();
+        assert!(
+            matches!(answered, Done::Ran([status::OK | status::GONE, ..])),
+            "{answered:?}"
+        );
+        // A core that took the resumed thread's entry is interrupted.
+        if s.alive(t) {
+            assert!(!s.interrupted(s.id(t), false));
+        }
+        assert!(!s.alive(t));
+        assert!(queued(t).len() <= 1);
+        assert_eq!(s.global().domains.iter().flatten().count(), 2);
+        s.check_waits();
+    });
+}
+
+#[test]
+fn loom_a_resume_racing_the_end_of_the_domain() {
+    answer_against_domain_end(abi::fault::reply::RESUME);
+}
+
+#[test]
+fn loom_an_end_thread_answer_racing_the_end_of_the_domain() {
+    answer_against_domain_end(abi::fault::reply::END_THREAD);
+}
+
+/// The only receiver of the handler endpoint ends, which closes it, while
+/// the thread faults. The fault finds no handler, or is queued and then
+/// loses it, or reaches a waiting receiver whose reply object then dies.
+/// In every case the thread ends, and its domain with it.
+fn delivery_against_closure(server_waits: bool) {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    check_big(move || {
+        let (s, budget, endpoint) = world();
+        let reply = s.create(Object::reply());
+        let (_, t, srv, _) = handled(&s, budget, endpoint, reply);
+        if server_waits {
+            let waiting = syscall(&s, srv, 0, call::RECEIVE, receive(1, 0, NEVER));
+            assert_eq!(waiting, Done::Blocked);
+        }
+        let faulting = {
+            let s = s.clone();
+            spawn_big(move || faults(&s, t))
+        };
+        s.end(srv, format_args!("killed"));
+        faulting.join().unwrap();
+        if s.alive(t) {
+            assert!(!s.interrupted(s.id(t), false));
+        }
+        assert!(!s.alive(t), "left waiting for a handler that is gone");
+        assert!(queued(t).is_empty(), "it was run: {:?}", queued(t));
+        assert_eq!(s.global().domains.iter().flatten().count(), 1);
+        s.check_waits();
+    });
+}
+
+#[test]
+fn loom_the_closing_of_a_handler_endpoint_racing_a_delivery_to_a_receiver() {
+    delivery_against_closure(true);
+}
+
+#[test]
+fn loom_the_closing_of_a_handler_endpoint_racing_a_fault_that_queues() {
+    delivery_against_closure(false);
 }

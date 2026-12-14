@@ -6,6 +6,7 @@
 #![no_main]
 
 use core::fmt::{self, Write};
+use core::sync::atomic::{AtomicU8, Ordering::Relaxed};
 
 use console::shell::{EndError, RunError, Shell, System};
 use user::boot::Boot;
@@ -14,8 +15,9 @@ use user::rights::{GRANT, SEND, SPEND};
 use user::spawn::{Failure, Give, Program, spawn_then};
 use user::terminal::{Client, Input, LENT};
 use user::{
-    BUDGET, Error, clock, create_notification, delete, derive, domain_end, domain_info, println,
-    revoke, split, wait_until,
+    BUDGET, Error, Fault, NEVER, allocate, clock, create_endpoint, create_notification,
+    create_reply, delete, derive, domain_end, domain_info, end_faulted_program, fault_handler, map,
+    println, receive, reply, revoke, split, thread_create, thread_start, wait_until,
 };
 
 /// What each program the shell runs may have the kernel use for it: 2 MiB.
@@ -27,6 +29,82 @@ const RUNNING: usize = 8;
 const LOOK_NS: u64 = 20_000_000;
 /// How long after a take-back the shell waits to say whether the program ended.
 const SETTLE_NS: u64 = 100_000_000;
+
+/// Where the stack of the thread that hears of crashes goes.
+const STACK: usize = 0x4000_8000_0000;
+const STACK_PAGES: usize = 4;
+
+/// The names of the images, by their place in the boot information, for that
+/// thread: written before it starts. A fault's badge is the job's number above
+/// the image's place.
+static NAMES: [[AtomicU8; abi::NAME_BYTES]; abi::boot::MAX_IMAGES] =
+    [const { [const { AtomicU8::new(0) }; abi::NAME_BYTES] }; abi::boot::MAX_IMAGES];
+
+/// Waits for the faults of the programs the shell runs, says what happened and
+/// ends the program. A thread of its own, because the shell's other one waits
+/// for the keyboard. `packed` is the endpoint and, above it, the reply object.
+extern "C" fn crashes(packed: usize) -> ! {
+    let (faults, answer) = ((packed & 0xffff) as u64, (packed >> 16) as u64);
+    let mut console = Client { endpoint: CONSOLE };
+    loop {
+        let got = match receive(faults, answer, 0, NEVER) {
+            Ok(got) => got,
+            Err(error) => {
+                println!("shell: WRONG, waiting for faults gave {error:?}");
+                user::thread_exit()
+            }
+        };
+        let Some(fault) = Fault::of(&got.message) else {
+            println!("shell: WRONG, something called the fault endpoint");
+            continue;
+        };
+        let number = got.badge >> 8;
+        let mut name = [0; abi::NAME_BYTES];
+        if let Some(stored) = NAMES.get((got.badge & 0xff) as usize) {
+            for (byte, stored) in name.iter_mut().zip(stored) {
+                *byte = stored.load(Relaxed);
+            }
+        }
+        let name = name.split(|&b| b == 0).next().unwrap_or(&[]);
+        let name = core::str::from_utf8(name).unwrap_or("?");
+        let Fault { address, ip, .. } = fault;
+        let _ = match fault.kind {
+            abi::fault::kind::MEMORY => writeln!(
+                console,
+                "shell: {number} {name} crashed: {} of {address:#x} at {ip:#x}",
+                fault.doing()
+            ),
+            abi::fault::kind::ILLEGAL_INSTRUCTION => writeln!(
+                console,
+                "shell: {number} {name} crashed: illegal instruction at {ip:#x}"
+            ),
+            abi::fault::kind::BREAKPOINT => {
+                writeln!(console, "shell: {number} {name} crashed: breakpoint at {ip:#x}")
+            }
+            _ => writeln!(console, "shell: {number} {name} crashed at {ip:#x}"),
+        };
+        if reply(answer, &end_faulted_program()).is_err() {
+            println!("shell: WRONG, could not end {name}");
+        }
+    }
+}
+
+/// Starts the thread above: returns the endpoint faults are to go to.
+fn hear_crashes(boot: &Boot) -> Result<u64, Error> {
+    for (stored, (name, _)) in NAMES.iter().zip(boot.entries()) {
+        for (byte, &from) in stored.iter().zip(name.as_bytes()) {
+            byte.store(from, Relaxed);
+        }
+    }
+    let faults = create_endpoint(BUDGET)?;
+    let answer = create_reply(BUDGET)?;
+    let stack = allocate(STACK_PAGES)?;
+    map(stack, STACK)?;
+    let thread = thread_create(BUDGET)?;
+    let packed = (faults | answer << 16) as usize;
+    thread_start(thread, crashes, STACK + STACK_PAGES * 4096, packed)?;
+    Ok(faults)
+}
 
 /// The images that are not for `run`.
 const HIDDEN: [&str; 3] = ["console", "shell", "devicetree"];
@@ -46,6 +124,8 @@ struct Jobs {
     jobs: [Option<Job>; RUNNING],
     /// The last number given.
     number: u32,
+    /// Where the faults of what the shell runs go.
+    faults: u64,
     /// The capability the foreground program's console derives from.
     lent: Option<u64>,
     started: u64,
@@ -102,6 +182,7 @@ impl Jobs {
 
     fn start(&mut self, name: &str) -> Result<u64, RunError> {
         let image = self.boot.image(name);
+        let index = self.boot.entries().position(|(n, _)| n == name).unwrap_or(0);
         let lent = derive(CONSOLE, SEND | GRANT, LENT).map_err(|_| RunError::Failed)?;
         let budget = match split(BUDGET, PAGES) {
             Ok(budget) => budget,
@@ -132,8 +213,12 @@ impl Jobs {
         };
         // Typed before the program had the console: not for it to act on.
         let _ = wait_until(self.interrupt, 0, 0);
-        let (mut console, number) = (self.console, self.number + 1);
-        let started = spawn_then(&program, budget, &mut || {
+        let (mut console, number, faults) = (self.console, self.number + 1, self.faults);
+        let started = spawn_then(&program, budget, &mut |child| {
+            let badge = u64::from(number) << 8 | index as u64;
+            if let Err(error) = fault_handler(child, faults, badge) {
+                println!("shell: WRONG, could not handle its faults: {error:?}");
+            }
             let _ = writeln!(console, "started {number}");
         });
         // The child has its own capability to the budget, if it started.
@@ -286,12 +371,14 @@ fn setup() -> Result<Jobs, Error> {
     let interrupt = create_notification(BUDGET)?;
     let console = Client { endpoint: CONSOLE };
     console.watch(interrupt, 1).map_err(|_| Error::Refused)?;
+    let faults = hear_crashes(&boot)?;
     Ok(Jobs {
         console,
         boot,
         interrupt,
         jobs: [None; RUNNING],
         number: 0,
+        faults,
         lent: None,
         started: 0,
         ended: 0,

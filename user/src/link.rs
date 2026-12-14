@@ -105,6 +105,14 @@ pub mod lodger {
     pub const TAKEN: u32 = 2;
 }
 
+/// What `root` and `lazy` share: the two addresses `lazy` writes to.
+pub mod lazy {
+    /// Where it finds nothing at first, and root maps a page.
+    pub const PAGE_AT: usize = 0x4000_a000_0000;
+    /// Where nothing is ever mapped.
+    pub const NOWHERE: usize = 0x4000_bad0_0000;
+}
+
 /// The slots of the console server's table, as `root` fills it: the serial
 /// port's registers or ports, its interrupt and the endpoint clients call.
 pub mod console {

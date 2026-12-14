@@ -21,7 +21,7 @@ the console and the shell instead of the test programs (`docs/terminal.md`):
 
 At the `> ` prompt: `help`, `list`, `run demo` (reads a line and echoes it),
 `run hog` (ignores Ctrl-C and will not give the terminal back), `end <n>`,
-`stats`. Ctrl-C goes to the running program; Ctrl-] takes the terminal back
+`run crash` (faults, which the shell reports), `stats`. Ctrl-C goes to the running program; Ctrl-] takes the terminal back
 from it, whatever it does. Quit QEMU with Ctrl-A
 then X.
 
@@ -92,6 +92,7 @@ numbers cores by affinity level 0), and it starts cores with PSCI through
       scheduler.rs         processes, system calls, wake-ups, budget charging,
                            behind the `Host` trait; the IPC calls take the
                            locks of the objects they name, not a global one
+      scheduler/faults.rs  fault handlers (docs/faults.md)
       queue.rs             per-core run queues with stealing, and the idle mask
       shootdown.rs         the protocol that makes unmapped pages unreachable
       sync.rs              the spin lock, the order its ranked locks are taken in
@@ -186,7 +187,8 @@ the `CONTROL` right; `THREAD_START` (21) starts it at an entry, with a stack
 and an argument, on the caller's core; `THREAD_EXIT` (22) ends the calling
 thread (the program ends with its last started thread), and `THREAD_STOP` (23)
 ends another and returns when it has stopped, even if it ran on another core.
-`EXIT` still ends the whole program, and a fault in any thread does too. The
+`EXIT` still ends the whole program, and a fault in any thread does too, unless
+it has a fault handler. The
 `threads` program is the example: four threads of one program each call the
 echo server (the fourth client) and add to a shared counter, then it stops a
 spinning thread and exits with another still running.
@@ -196,8 +198,16 @@ makes an empty one, paid from a budget; `DOMAIN_GIVE` (25) derives a capability
 into its table; `MAP_INTO` (26) maps memory into its space, read-only,
 read-write or read-execute; `THREAD_CREATE` takes it as its second argument
 (`NO_SLOT` for the caller's own); `DOMAIN_END` (27) ends it; and `DOMAIN_INFO`
-(28) says whether it runs and how it ended. `VERSION` reports 1.2 and the
-`THREADS` and `DOMAINS` feature bits.
+(28) says whether it runs and how it ended. `VERSION` reports 1.4 and the
+`THREADS`, `DOMAINS`, `DEVICES` and `FAULTS` feature bits.
+
+A program's maker may take its faults (`docs/faults.md`). `FAULT_HANDLER` (34)
+names an endpoint for a thread or for every thread of a domain; a thread that
+faults stops and its handler receives a message only the kernel can make,
+with the kind, address and instruction pointer. The reply resumes it (mapping
+the missing page first, say), ends the thread or ends its domain. With no
+handler the fault ends the whole domain. `root` shows this with `lazy`, and the
+shell is the handler of what it runs (`run crash`).
 
 The kernel starts one program, the root task (`user/src/bin/root.rs`), with the
 other programs' images as read-only memory objects and a budget of all free

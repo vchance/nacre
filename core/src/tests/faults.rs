@@ -1,0 +1,701 @@
+//! Fault handlers (`docs/faults.md`): delivery, each answer, forged messages,
+//! and every way a handler, or the means to answer, can be lost.
+
+use abi::fault::reply::{END_DOMAIN, END_THREAD, RESUME};
+use abi::fault::{access, kind};
+
+use super::harness::{OK, Outcome, Rig, failed};
+use crate::cap::{ObjectId, rights};
+use crate::fake::FakeContext;
+use crate::object::Object;
+use crate::scheduler::{
+    After, BUDGET_SLOT, Event, NO_SLOT, NONE, State, call, domain, info, status,
+};
+use crate::space::{USER_BASE, USER_END};
+use crate::timer::NEVER;
+
+const B: u64 = BUDGET_SLOT as u64;
+const CODE: u64 = USER_BASE as u64;
+const STACK_TOP: u64 = USER_BASE as u64 + (1 << 30);
+/// The supervisor's slots: the endpoint faults go to and its reply object.
+const EP: u64 = 0;
+const REPLY: u64 = 1;
+const BADGE: u64 = 0xbad;
+
+/// The supervisor `s`, holding an endpoint and a reply object.
+struct Sup {
+    rig: Rig,
+    s: usize,
+    budget: ObjectId,
+    endpoint: ObjectId,
+}
+
+/// A thread in a child of the supervisor.
+#[derive(Clone, Copy)]
+struct Thread {
+    t: usize,
+    /// The supervisor's capability to it.
+    cap: u64,
+}
+
+fn sup() -> Sup {
+    let mut rig = Rig::new(4096);
+    let endpoint = rig.endpoint();
+    let budget = rig.budget(900);
+    let s = rig.spawn(
+        &[(endpoint, rights::SEND | rights::RECEIVE | rights::GRANT)],
+        budget,
+    );
+    assert_eq!(rig.ok(s, call::CREATE, [B, 2, 0, 0])[1], REPLY);
+    Sup {
+        rig,
+        s,
+        budget,
+        endpoint,
+    }
+}
+
+fn registers(ip: u64, sp: u64, address: u64) -> FakeContext {
+    FakeContext {
+        entry: ip as usize,
+        stack: sp as usize,
+        argument: address as usize,
+        result: None,
+    }
+}
+
+impl Sup {
+    fn child(&mut self) -> u64 {
+        self.rig.ok(self.s, call::DOMAIN_CREATE, [B, 0, 0, 0])[1]
+    }
+
+    fn thread(&mut self, child: u64) -> Thread {
+        let cap = self.rig.ok(self.s, call::THREAD_CREATE, [B, child, 0, 0])[1];
+        self.rig
+            .ok(self.s, call::THREAD_START, [cap, CODE, STACK_TOP, 0]);
+        let object = self.rig.object_in(self.s, cap).unwrap();
+        let t = match self.rig.scheduler.global().objects.get(object) {
+            Some(&Object::Thread { slot, .. }) => slot,
+            _ => panic!("not a thread"),
+        };
+        let run = self
+            .rig
+            .world
+            .take_run(self.rig.scheduler.id(t))
+            .expect("queued by the start");
+        assert!(self.rig.scheduler.admit(&run, 0));
+        Thread { t, cap }
+    }
+
+    fn handle(&mut self, target: u64, endpoint: u64, badge: u64) -> Outcome {
+        self.rig
+            .call(self.s, call::FAULT_HANDLER, [target, endpoint, badge, 0])
+    }
+
+    /// A child with one thread whose faults come to `EP`.
+    fn handled(&mut self) -> (u64, Thread) {
+        let child = self.child();
+        let thread = self.thread(child);
+        assert_eq!(self.handle(thread.cap, EP, BADGE), Outcome::Reply(OK));
+        (child, thread)
+    }
+
+    /// Thread `t` writes to `address`.
+    fn write_fault(&mut self, t: usize, address: u64) -> Outcome {
+        self.rig
+            .fault_as(t, "write", registers(CODE + 8, STACK_TOP - 24, address))
+    }
+
+    fn receive(&mut self) -> Outcome {
+        self.rig
+            .call(self.s, call::RECEIVE, [EP | REPLY << 16, 0, NONE, NEVER])
+    }
+
+    /// The fault the supervisor now has: its info, badge and words.
+    fn got(&mut self) -> (u64, u64, [u64; 4]) {
+        let [status, info, slots, badge, w0, w1, w2, w3] = self.rig.answer(self.s);
+        assert_eq!((status, slots), (status::OK, crate::scheduler::NO_SLOTS));
+        (info, badge, [w0, w1, w2, w3])
+    }
+
+    fn answer(&mut self, label: u32, word: u64) -> Outcome {
+        let args = [REPLY, u64::from(label), NONE, 0, word, 0, 0, 0];
+        self.rig.call8(self.s, call::REPLY, args)
+    }
+
+    /// (state, threads, how) of the domain in slot `child`.
+    fn info(&mut self, child: u64) -> (u64, u64, u64) {
+        self.rig.ok(self.s, call::DOMAIN_INFO, [child, 0, 0, 0]);
+        let [_, state, threads, how, ..] = self.rig.answer(self.s);
+        (state, threads, how)
+    }
+
+    /// Where thread `t` was queued to run from with its registers as they
+    /// were (a fault resumed), if it was.
+    fn resumed(&mut self, t: usize) -> Option<u64> {
+        let id = self.rig.scheduler.id(t);
+        let run = self.rig.world.take_run(id)?;
+        assert!(run.context.result.is_none(), "its registers are its own");
+        assert!(self.rig.scheduler.admit(&run, 0));
+        Some(run.context.entry as u64)
+    }
+
+    /// The cores that hold threads come back to the kernel.
+    fn interrupt_all(&mut self) {
+        for t in 0..crate::scheduler::MAX_THREADS {
+            if t != self.s && self.rig.alive(t) {
+                self.rig.scheduler.interrupted(self.rig.scheduler.id(t), false);
+            }
+        }
+    }
+
+    fn ended_by_fault(&mut self, child: u64) {
+        self.interrupt_all();
+        assert_eq!(self.info(child), (domain::state::ENDED, 0, domain::how::FAULT));
+        self.rig.check();
+    }
+
+    /// The counters of the domain thread `t` is in.
+    fn faults(&self, t: usize) -> [u64; 4] {
+        let d = self.rig.domain(t);
+        self.rig.scheduler.metrics().domain_faults(d)
+    }
+}
+
+#[test]
+fn a_fault_goes_to_a_waiting_handler_as_a_message_the_kernel_made() {
+    let mut s = sup();
+    let (child, thread) = s.handled();
+    assert_eq!(s.receive(), Outcome::Blocked);
+    assert_eq!(s.write_fault(thread.t, 0x1234), Outcome::Blocked);
+    assert_eq!(
+        s.rig.woken(s.s),
+        Some([status::OK, info::FAULT | info::CALLED, crate::scheduler::NO_SLOTS])
+    );
+    let (info_word, badge, words) = s.got();
+    assert_eq!(info_word, info::FAULT | info::CALLED);
+    assert_eq!(badge, BADGE);
+    let page = (STACK_TOP - 24) & !0xfff;
+    assert_eq!(words, [kind::MEMORY, 0x1234, CODE + 8, page | access::WRITE]);
+    assert!(matches!(s.rig.state(thread.t), State::Calling(_)));
+    assert!(s.rig.world.queued().is_empty(), "it must not run");
+    assert_eq!(s.faults(thread.t), [1, 0, 0, 0]);
+    assert_eq!(s.info(child), (domain::state::RUNNING, 1, domain::how::NONE));
+    s.rig.check();
+}
+
+#[test]
+fn a_fault_queues_until_the_handler_receives() {
+    let mut s = sup();
+    let (_, thread) = s.handled();
+    for (what, expected, expected_access) in [
+        ("illegal", kind::ILLEGAL_INSTRUCTION, access::NONE),
+        ("breakpoint", kind::BREAKPOINT, access::NONE),
+        ("other", kind::OTHER, access::NONE),
+        ("read", kind::MEMORY, access::READ),
+        ("execute", kind::MEMORY, access::EXECUTE),
+    ] {
+        let context = registers(CODE, STACK_TOP, 0x5000);
+        assert_eq!(s.rig.fault_as(thread.t, what, context), Outcome::Blocked);
+        assert!(matches!(s.rig.state(thread.t), State::Sending(_)));
+        let received = s.receive();
+        assert_eq!(received, Outcome::Reply([status::OK, info::FAULT | info::CALLED, crate::scheduler::NO_SLOTS]));
+        let (_, _, [k, address, ip, last]) = s.got();
+        let memory = expected == kind::MEMORY;
+        assert_eq!((k, ip, last & access::MASK), (expected, CODE, expected_access));
+        assert_eq!(address, if memory { 0x5000 } else { 0 });
+        assert_eq!(s.answer(RESUME, 0), Outcome::Reply(OK));
+        assert_eq!(s.resumed(thread.t), Some(CODE));
+    }
+    assert_eq!(s.faults(thread.t), [5, 5, 0, 0]);
+    s.rig.check();
+}
+
+#[test]
+fn resume_runs_again_where_the_answer_says_and_only_in_program_memory() {
+    let mut s = sup();
+    let (_, thread) = s.handled();
+    s.write_fault(thread.t, 0x10);
+    s.receive();
+    assert_eq!(s.answer(RESUME, CODE + 0x100), Outcome::Reply(OK));
+    assert_eq!(s.resumed(thread.t), Some(CODE + 0x100));
+    assert_eq!(s.rig.state(thread.t), State::Ready);
+    // Answered already: nobody is bound.
+    assert_eq!(s.answer(RESUME, 0), failed(status::GONE));
+    for bad in [1, USER_END as u64, 0xffff_8000_0000_0000] {
+        let (child, thread) = s.handled();
+        s.write_fault(thread.t, 0x10);
+        s.receive();
+        assert_eq!(s.answer(RESUME, bad), Outcome::Reply(OK));
+        s.ended_by_fault(child);
+        assert!(!s.rig.alive(thread.t));
+    }
+}
+
+#[test]
+fn a_badly_formed_answer_ends_the_domain() {
+    let mut s = sup();
+    let cases: [[u64; 8]; 6] = [
+        [REPLY, 0, NONE, 0, 0, 0, 0, 0],
+        [REPLY, 99, NONE, 0, 0, 0, 0, 0],
+        [REPLY, RESUME as u64, NONE, 0, 0, 1, 0, 0],
+        [REPLY, END_THREAD as u64, NONE, 0, 7, 0, 0, 0],
+        [REPLY, END_DOMAIN as u64, NONE, 0, 0, 0, 0, 1],
+        // Carrying a capability: the endpoint, in the first position.
+        [REPLY, RESUME as u64, EP | 0xffff_ffff_ffff_0000, 0, 0, 0, 0, 0],
+    ];
+    for args in cases {
+        let (child, thread) = s.handled();
+        s.write_fault(thread.t, 0x10);
+        s.receive();
+        assert_eq!(s.rig.call8(s.s, call::REPLY, args), Outcome::Reply(OK), "{args:?}");
+        s.ended_by_fault(child);
+        assert!(s.rig.object_in(s.s, EP).is_some(), "nothing was moved");
+    }
+}
+
+#[test]
+fn end_thread_leaves_the_rest_and_end_domain_does_not() {
+    let mut s = sup();
+    let (child, a) = s.handled();
+    let b = s.thread(child);
+    s.write_fault(a.t, 0x10);
+    s.receive();
+    assert_eq!(s.answer(END_THREAD, 0), Outcome::Reply(OK));
+    assert!(!s.rig.alive(a.t));
+    assert_eq!(s.info(child), (domain::state::RUNNING, 1, domain::how::NONE));
+    assert_eq!(s.faults(b.t), [1, 0, 1, 0]);
+    // The last thread: the domain ends with it.
+    assert_eq!(s.handle(b.cap, EP, 0), Outcome::Reply(OK));
+    s.write_fault(b.t, 0x10);
+    s.receive();
+    s.answer(END_THREAD, 0);
+    s.ended_by_fault(child);
+
+    let (child, a) = s.handled();
+    let b = s.thread(child);
+    s.write_fault(a.t, 0x10);
+    s.receive();
+    s.answer(END_DOMAIN, 0);
+    s.ended_by_fault(child);
+    // The other thread was held by a core, which ends it at its next entry.
+    assert!(!s.rig.alive(b.t) || !s.rig.scheduler.interrupted(s.rig.scheduler.id(b.t), false));
+}
+
+#[test]
+fn reply_receive_answers_a_fault_and_takes_the_next() {
+    let mut s = sup();
+    let (child, a) = s.handled();
+    let b = s.thread(child);
+    s.handle(b.cap, EP, 2);
+    s.write_fault(a.t, 0x10);
+    s.write_fault(b.t, 0x20);
+    s.receive();
+    let args = [EP | REPLY << 16, RESUME as u64, NONE, NEVER, 0, 0, 0, 0];
+    let next = s.rig.call8(s.s, call::REPLY_RECEIVE, args);
+    assert!(matches!(next, Outcome::Reply([status::OK, ..])), "{next:?}");
+    assert_eq!(s.got().1, 2);
+    assert_eq!(s.resumed(a.t), Some(CODE + 8));
+    s.rig.check();
+}
+
+#[test]
+fn an_answer_to_a_fault_does_not_take_the_fast_path() {
+    let mut s = sup();
+    let (child, a) = s.handled();
+    assert_eq!(s.receive(), Outcome::Blocked);
+    s.write_fault(a.t, 0x10);
+    s.rig.woken(s.s);
+    let args = [EP | REPLY << 16, END_DOMAIN as u64, NONE, NEVER, 0, 0, 0, 0];
+    assert_eq!(s.rig.call8(s.s, call::REPLY_RECEIVE, args), Outcome::Blocked);
+    assert!(s.rig.switches.is_empty());
+    s.interrupt_all();
+    assert!(!s.rig.alive(a.t));
+    let _ = child;
+    s.rig.check();
+}
+
+#[test]
+fn a_program_cannot_forge_a_fault() {
+    let mut s = sup();
+    let child = s.child();
+    let thread = s.thread(child);
+    s.rig
+        .ok(s.s, call::DOMAIN_GIVE, [child, EP, 0, rights::SEND]);
+    let t = thread.t;
+    let label = info::FAULT | 5;
+    // With a server waiting, the fast path's case, and without.
+    for waiting in [false, true] {
+        if waiting {
+            assert_eq!(s.receive(), Outcome::Blocked);
+        }
+        for number in [call::CALL, call::SEND] {
+            assert_eq!(s.rig.call(t, number, [0, label, NONE, NEVER]), failed(status::INVALID));
+        }
+        if waiting {
+            assert!(!s.rig.is_woken(s.s), "nothing was delivered");
+        }
+    }
+    // A real call, so that the server has someone to answer.
+    assert_eq!(s.rig.call(t, call::CALL, [0, 5, NONE, NEVER]), Outcome::Blocked);
+    assert_eq!(s.rig.woken(s.s).map(|r| r[1] & info::FAULT), Some(0));
+    let args = [REPLY, label, NONE, 0, 0, 0, 0, 0];
+    assert_eq!(s.rig.call8(s.s, call::REPLY, args), failed(status::INVALID));
+    let args = [EP | REPLY << 16, label, NONE, NEVER, 0, 0, 0, 0];
+    assert_eq!(s.rig.call8(s.s, call::REPLY_RECEIVE, args), failed(status::INVALID));
+    s.rig.check();
+}
+
+#[test]
+fn without_a_handler_a_fault_ends_the_domain() {
+    let mut s = sup();
+    let child = s.child();
+    let thread = s.thread(child);
+    let d = s.rig.domain(thread.t);
+    assert_eq!(s.write_fault(thread.t, 0x10), Outcome::Ended);
+    assert!(s.rig.world.log().iter().any(|line| line == "child killed: \"write\""));
+    assert_eq!(s.rig.scheduler.metrics().domain_faults(d), [0, 0, 0, 1]);
+    s.ended_by_fault(child);
+}
+
+#[test]
+fn a_reply_object_deleted_unanswered_ends_the_thread() {
+    let mut s = sup();
+    let (child, a) = s.handled();
+    let b = s.thread(child);
+    s.write_fault(a.t, 0x10);
+    s.receive();
+    s.rig.ok(s.s, call::DELETE, [REPLY, 0, 0, 0]);
+    assert!(!s.rig.alive(a.t));
+    assert!(s.rig.alive(b.t));
+    assert_eq!(s.faults(b.t), [1, 0, 1, 0]);
+    s.rig.check();
+}
+
+#[test]
+fn a_handler_that_ends_leaves_no_thread_waiting() {
+    // Delivered or queued when the handler's domain ends.
+    for delivered in [true, false] {
+        let mut s = sup();
+        let handler = s.child();
+        let h = s.thread(handler);
+        s.rig.ok(s.s, call::DOMAIN_GIVE, [handler, EP, 0, rights::RECEIVE]);
+        s.rig.ok(s.s, call::DOMAIN_GIVE, [handler, B, B, rights::SPEND]);
+        s.rig.ok(h.t, call::CREATE, [B, 2, 0, 0]);
+        let (child, a) = s.handled();
+        let b = s.thread(child);
+        // The supervisor keeps only the right to send, so `h` is the handler.
+        let send = s.rig.ok(s.s, call::DERIVE, [EP, rights::SEND, 0, 0])[1];
+        s.rig.ok(s.s, call::DELETE, [EP, 0, 0, 0]);
+        s.handle(a.cap, send, 1);
+        if delivered {
+            assert_eq!(s.rig.call(h.t, call::RECEIVE, [1 << 16, 0, NONE, NEVER]), Outcome::Blocked);
+        }
+        s.write_fault(a.t, 0x10);
+        s.rig.ok(s.s, call::DOMAIN_END, [handler, 0, 0, 0]);
+        s.rig.collect();
+        if delivered {
+            // The thread ends; its domain's other thread runs on.
+            assert!(!s.rig.alive(a.t));
+            assert!(s.rig.alive(b.t));
+        } else {
+            // Its handler closed before it was told: as with none.
+            s.ended_by_fault(child);
+        }
+        s.rig.check();
+    }
+}
+
+#[test]
+fn a_revoked_or_removed_or_closed_handler_counts_as_none() {
+    let mut s = sup();
+    // Removed.
+    let (child, a) = s.handled();
+    assert_eq!(s.handle(a.cap, NO_SLOT, 0), Outcome::Reply(OK));
+    assert_eq!(s.write_fault(a.t, 0x10), Outcome::Ended);
+    s.ended_by_fault(child);
+    // Revoked, through the source or an ancestor of it.
+    for ancestor in [false, true] {
+        let child = s.child();
+        let a = s.thread(child);
+        let first = s.rig.ok(s.s, call::DERIVE, [EP, rights::SEND, 0, 0])[1];
+        let second = s.rig.ok(s.s, call::DERIVE, [first, rights::SEND, 0, 0])[1];
+        s.handle(a.cap, second, 3);
+        s.rig
+            .ok(s.s, call::REVOKE, [if ancestor { first } else { second }, 0, 0, 0]);
+        // The kernel's capability is derived from the one given, so revoking
+        // that, or what it was derived from, removes it.
+        assert_eq!(s.write_fault(a.t, 0x10), Outcome::Ended);
+        s.ended_by_fault(child);
+        s.rig.ok(s.s, call::DELETE, [first, 0, 0, 0]);
+    }
+    // Deleting the source leaves the handler; revoking its parent takes it.
+    let child = s.child();
+    let a = s.thread(child);
+    let first = s.rig.ok(s.s, call::DERIVE, [EP, rights::SEND, 0, 0])[1];
+    let second = s.rig.ok(s.s, call::DERIVE, [first, rights::SEND, 0, 0])[1];
+    s.handle(child, second, 3);
+    s.handle(a.cap, second, 3);
+    s.rig.ok(s.s, call::DELETE, [second, 0, 0, 0]);
+    assert_eq!(s.write_fault(a.t, 0x10), Outcome::Blocked);
+    s.rig.ok(s.s, call::REVOKE, [first, 0, 0, 0]);
+    s.rig.collect();
+    s.ended_by_fault(child);
+}
+
+#[test]
+fn a_lost_thread_handler_falls_back_to_the_domain_default() {
+    let mut s = sup();
+    let child = s.child();
+    let a = s.thread(child);
+    let own = s.rig.ok(s.s, call::DERIVE, [EP, rights::SEND, 0, 0])[1];
+    assert_eq!(s.handle(child, EP, 1), Outcome::Reply(OK));
+    assert_eq!(s.handle(a.cap, own, 2), Outcome::Reply(OK));
+    assert_eq!(s.write_fault(a.t, 0x10), Outcome::Blocked);
+    // Queued through the thread's own, which is revoked: it moves over.
+    s.rig.ok(s.s, call::REVOKE, [own, 0, 0, 0]);
+    s.receive();
+    assert_eq!(s.got().1, 1);
+    s.answer(RESUME, 0);
+    assert_eq!(s.faults(a.t), [1, 1, 0, 0]);
+    // A replaced handler gets what was queued.
+    s.write_fault(a.t, 0x10);
+    assert_eq!(s.handle(child, EP, 9), Outcome::Reply(OK));
+    s.receive();
+    assert_eq!(s.got().1, 9);
+    s.answer(RESUME, 0);
+    s.rig.check();
+}
+
+#[test]
+fn a_domain_default_handles_every_thread_without_its_own() {
+    let mut s = sup();
+    let child = s.child();
+    assert_eq!(s.handle(child, EP, 4), Outcome::Reply(OK));
+    let a = s.thread(child);
+    let b = s.thread(child);
+    s.handle(b.cap, EP, 5);
+    // A thread the child makes itself uses the default too.
+    s.rig.ok(s.s, call::DOMAIN_GIVE, [child, B, B, rights::SPEND]);
+    let made = s.rig.ok(a.t, call::THREAD_CREATE, [B, NO_SLOT, 0, 0])[1];
+    s.rig
+        .ok(a.t, call::THREAD_START, [made, CODE, STACK_TOP, 0]);
+    let c = (0..crate::scheduler::MAX_THREADS)
+        .find(|&t| {
+            s.rig.alive(t) && s.rig.domain(t) == s.rig.domain(a.t) && t != a.t && t != b.t
+        })
+        .unwrap();
+    let run = s.rig.world.take_run(s.rig.scheduler.id(c)).unwrap();
+    s.rig.scheduler.admit(&run, 0);
+    for (t, badge) in [(a.t, 4), (b.t, 5), (c, 4)] {
+        assert_eq!(s.write_fault(t, 0x10), Outcome::Blocked);
+        s.receive();
+        assert_eq!(s.got().1, badge);
+        s.answer(RESUME, 0);
+    }
+    s.rig.check();
+}
+
+#[test]
+fn a_faulted_thread_is_ended_like_any_other() {
+    for delivered in [true, false] {
+        // THREAD_STOP, by a thread of its domain.
+        let mut s = sup();
+        let (child, a) = s.handled();
+        let b = s.thread(child);
+        s.rig.ok(s.s, call::DOMAIN_GIVE, [child, a.cap, 2, rights::CONTROL]);
+        s.write_fault(a.t, 0x10);
+        if delivered {
+            s.receive();
+        }
+        s.rig.ok(b.t, call::THREAD_STOP, [2, 0, 0, 0]);
+        assert!(!s.rig.alive(a.t));
+        if delivered {
+            assert_eq!(s.answer(RESUME, 0), failed(status::GONE));
+        } else {
+            assert_eq!(s.receive(), Outcome::Blocked);
+        }
+        assert_eq!(s.resumed(a.t), None);
+        s.rig.check();
+        drop(s);
+
+        // DOMAIN_END and EXIT.
+        for exits in [false, true] {
+            let mut s = sup();
+            let (child, a) = s.handled();
+            let b = s.thread(child);
+            s.write_fault(a.t, 0x10);
+            if delivered {
+                s.receive();
+            }
+            if exits {
+                assert_eq!(s.rig.call(b.t, call::EXIT, [0; 4]), Outcome::Ended);
+            } else {
+                s.rig.ok(s.s, call::DOMAIN_END, [child, 0, 0, 0]);
+                s.rig.scheduler.interrupted(s.rig.scheduler.id(b.t), false);
+            }
+            assert!(!s.rig.alive(a.t) && !s.rig.alive(b.t));
+            if delivered {
+                assert_eq!(s.answer(END_DOMAIN, 0), failed(status::GONE));
+            }
+            assert_eq!(s.info(child).0, domain::state::ENDED);
+            s.rig.check();
+        }
+    }
+}
+
+#[test]
+fn an_answer_before_the_core_let_go_hands_the_thread_back() {
+    let mut s = sup();
+    let (_, a) = s.handled();
+    let id = s.rig.scheduler.id(a.t);
+    let context = registers(CODE, STACK_TOP, 0x10);
+    assert!(matches!(
+        s.rig.scheduler.finish(id, context, Event::Fault("write"), 0),
+        After::Stop
+    ));
+    s.receive();
+    s.answer(RESUME, CODE + 4);
+    assert_eq!(s.resumed(a.t), None, "not queued while its core holds it");
+    let run = s.rig.scheduler.park(id).expect("handed back");
+    assert_eq!(run.context.entry, CODE as usize + 4);
+    assert!(run.context.result.is_none(), "its registers are its own");
+}
+
+#[test]
+fn a_thread_cannot_be_its_own_handler() {
+    let mut s = sup();
+    let child = s.child();
+    let a = s.thread(child);
+    s.rig.ok(s.s, call::DOMAIN_GIVE, [child, EP, 0, rights::RECEIVE]);
+    let send = s.rig.ok(s.s, call::DERIVE, [EP, rights::SEND, 0, 0])[1];
+    s.rig.ok(s.s, call::DELETE, [EP, 0, 0, 0]);
+    s.handle(a.cap, send, 0);
+    assert_eq!(s.write_fault(a.t, 0x10), Outcome::Ended);
+    s.ended_by_fault(child);
+    drop(s);
+
+    // With another thread in the domain to receive, it may be handled, and
+    // when that one goes, it may not.
+    let mut s = sup();
+    let child = s.child();
+    let a = s.thread(child);
+    let b = s.thread(child);
+    s.rig.ok(s.s, call::DOMAIN_GIVE, [child, EP, 0, rights::RECEIVE]);
+    let send = s.rig.ok(s.s, call::DERIVE, [EP, rights::SEND, 0, 0])[1];
+    s.rig.ok(s.s, call::DELETE, [EP, 0, 0, 0]);
+    s.handle(a.cap, send, 0);
+    assert_eq!(s.write_fault(a.t, 0x10), Outcome::Blocked);
+    assert_eq!(s.rig.call(b.t, call::THREAD_EXIT, [0; 4]), Outcome::Ended);
+    s.ended_by_fault(child);
+}
+
+/// Two programs that handle each other's faults: the second to fault has no
+/// handler, and the chain ends.
+#[test]
+fn a_ring_of_faulted_handlers_ends() {
+    for delivered in [true, false] {
+        let mut s = sup();
+        let x = s.child();
+        let y = s.child();
+        let a = s.thread(x);
+        let b = s.thread(y);
+        let e1 = s.rig.ok(s.s, call::CREATE, [B, 0, 0, 0])[1];
+        let e2 = s.rig.ok(s.s, call::CREATE, [B, 0, 0, 0])[1];
+        s.rig.ok(s.s, call::DOMAIN_GIVE, [y, e1, 0, rights::RECEIVE]);
+        s.rig.ok(s.s, call::DOMAIN_GIVE, [x, e2, 0, rights::RECEIVE]);
+        s.rig.ok(s.s, call::DOMAIN_GIVE, [y, B, B, rights::SPEND]);
+        for (thread, endpoint) in [(a, e1), (b, e2)] {
+            let send = s.rig.ok(s.s, call::DERIVE, [endpoint, rights::SEND, 0, 0])[1];
+            s.handle(thread.cap, send, 0);
+        }
+        for e in [e1, e2] {
+            s.rig.ok(s.s, call::DELETE, [e, 0, 0, 0]);
+        }
+        if delivered {
+            s.rig.ok(b.t, call::CREATE, [B, 2, 0, 0]);
+            assert_eq!(s.rig.call(b.t, call::RECEIVE, [1 << 16, 0, NONE, NEVER]), Outcome::Blocked);
+        }
+        assert_eq!(s.write_fault(a.t, 0x10), Outcome::Blocked);
+        if delivered {
+            assert_eq!(s.rig.woken(b.t).map(|r| r[1] & info::FAULT), Some(info::FAULT));
+        }
+        assert_eq!(s.write_fault(b.t, 0x10), Outcome::Ended);
+        s.rig.collect();
+        assert!(!s.rig.alive(a.t) && !s.rig.alive(b.t));
+        s.ended_by_fault(x);
+        s.ended_by_fault(y);
+    }
+}
+
+#[test]
+fn a_fault_in_a_handler_goes_to_the_handlers_handler() {
+    let mut s = sup();
+    let handler = s.child();
+    let h = s.thread(handler);
+    let e2 = s.rig.ok(s.s, call::CREATE, [B, 0, 0, 0])[1];
+    s.rig.ok(s.s, call::DOMAIN_GIVE, [handler, e2, 0, rights::RECEIVE]);
+    s.rig.ok(s.s, call::DOMAIN_GIVE, [handler, B, B, rights::SPEND]);
+    s.rig.ok(h.t, call::CREATE, [B, 2, 0, 0]);
+    // h's faults go to the supervisor; the child's to h.
+    s.handle(h.cap, EP, 1);
+    let child = s.child();
+    let a = s.thread(child);
+    s.handle(a.cap, e2, 2);
+    assert_eq!(s.rig.call(h.t, call::RECEIVE, [1 << 16, 0, NONE, NEVER]), Outcome::Blocked);
+    s.write_fault(a.t, 0x10);
+    assert!(s.rig.woken(h.t).is_some());
+    assert_eq!(s.write_fault(h.t, 0x20), Outcome::Blocked);
+    s.receive();
+    assert_eq!(s.got().1, 1);
+    s.answer(RESUME, 0);
+    // h answers its own child's fault afterwards.
+    let args = [1, u64::from(RESUME), NONE, 0, 0, 0, 0, 0];
+    assert_eq!(s.rig.call8(h.t, call::REPLY, args), Outcome::Reply(OK));
+    assert_eq!(s.rig.state(a.t), State::Ready);
+    s.rig.check();
+}
+
+#[test]
+fn what_fault_handler_refuses() {
+    let mut s = sup();
+    let (child, a) = s.handled();
+    for (target, endpoint, expected) in [
+        (31, EP, status::NO_CAPABILITY),
+        (20, EP, status::NO_CAPABILITY),
+        (child, 20, status::NO_CAPABILITY),
+        (child, REPLY, status::NO_CAPABILITY),
+        (a.cap, B, status::NO_CAPABILITY),
+    ] {
+        assert_eq!(s.handle(target, endpoint, 0), failed(expected), "{target} {endpoint}");
+    }
+    let receive = s.rig.ok(s.s, call::DERIVE, [EP, rights::RECEIVE, 0, 0])[1];
+    assert_eq!(s.handle(child, receive, 0), failed(status::NOT_PERMITTED));
+    let badged = s.rig.ok(s.s, call::DERIVE, [EP, rights::SEND, 7, 0])[1];
+    assert_eq!(s.handle(child, badged, 8), failed(status::NOT_PERMITTED));
+    assert_eq!(s.handle(child, badged, 0), Outcome::Reply(OK));
+    let weak = s.rig.ok(s.s, call::DERIVE, [child, rights::READ, 0, 0])[1];
+    assert_eq!(s.handle(weak, EP, 0), failed(status::NOT_PERMITTED));
+    s.rig.ok(s.s, call::DOMAIN_END, [child, 0, 0, 0]);
+    s.rig.scheduler.interrupted(s.rig.scheduler.id(a.t), false);
+    assert_eq!(s.handle(child, EP, 0), failed(status::GONE));
+    assert_eq!(s.handle(a.cap, EP, 0), failed(status::GONE));
+    let _ = (s.budget, s.endpoint);
+    s.rig.check();
+}
+
+#[test]
+fn a_handler_is_not_in_the_programs_table_and_is_let_go_with_it() {
+    let mut s = sup();
+    let before = s.rig.scheduler.global().objects.references(s.endpoint);
+    let (child, a) = s.handled();
+    s.handle(child, EP, 0);
+    assert_eq!(s.rig.scheduler.global().objects.references(s.endpoint), before + 2);
+    for slot in 0..32 {
+        assert!(s.rig.scheduler.capability_of(s.rig.domain(a.t), slot).is_none());
+    }
+    s.rig.ok(s.s, call::DOMAIN_END, [child, 0, 0, 0]);
+    s.rig.scheduler.interrupted(s.rig.scheduler.id(a.t), false);
+    assert_eq!(s.rig.scheduler.global().objects.references(s.endpoint), before);
+    s.rig.check();
+}

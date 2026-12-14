@@ -227,11 +227,13 @@ SCRIPT = [
     (["demo: type a line: "], "\x03"),
     (["demo: interrupted", "> "], "stats\r"),
     (["programs: 5 started, 5 ended, 0 refused", "console take-backs: ",
-      "resets", "> "], "run hog\r"),
+      "resets", "> "], "run crash\r"),
+    # The shell is its handler: it says what happened and ends it.
+    (["shell: 6 crash crashed: write of 0x4000dead0000", "> "], "run hog\r"),
 ]
 # Programs that stay use up the shell's budget: seven fit, the eighth is
 # refused, and the shell carries on.
-for number in range(6, 13):
+for number in range(7, 14):
     SCRIPT += [
         (["hog: I will not let go"], "\x1d"),
         ([f"console taken back: {number} is still running", "> "], "run hog\r"),
@@ -297,7 +299,8 @@ def check_shell(text, problem):
         if wrong in text:
             problems.append(f"saw '{wrong}'")
     for line in ("hog: the console was taken back", "[kernel] root exited",
-                 "[kernel] demo exited", "[kernel] hog ended by another"):
+                 "[kernel] demo exited", "[kernel] hog ended by another",
+                 "[kernel] crash killed by its fault handler"):
         if find(text, line) < 0:
             problems.append(f"missing '{line}'")
     return problems
@@ -329,7 +332,12 @@ def check(text, cores, arm=False):
         "fuzzer: survived",
         "allocating after: answered",
         "fuzzer: a call that does not exist is invalid",
-        "version: 1.3 features 0x7",
+        "version: 1.4 features 0xf",
+        # A fault handler maps the missing page and resumes, then ends it.
+        "root: lazy: mapped the page it wrote to and resumed it",
+        "lazy: the page is here, and holds 42",
+        "root: lazy: ended it at its second fault",
+        "[kernel] lazy killed by its fault handler",
         "serial: woken by the transmit interrupt twice",
         "[kernel] serial killed",
         "clock: timed out after",

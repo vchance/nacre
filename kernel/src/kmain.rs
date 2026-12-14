@@ -25,7 +25,7 @@ mod programs {
     pub const ROOT: &[u8] = program!("root");
     /// The tests' programs.
     #[cfg(not(feature = "shell"))]
-    pub const IMAGES: [(&str, &[u8]); 12] = [
+    pub const IMAGES: [(&str, &[u8]); 13] = [
         ("producer", program!("producer")),
         ("consumer", program!("consumer")),
         ("spinner", program!("spinner")),
@@ -38,11 +38,12 @@ mod programs {
         ("threads", program!("threads")),
         ("lodger", program!("lodger")),
         ("serial", program!("serial")),
+        ("lazy", program!("lazy")),
     ];
     /// The console, the shell and what it can run (docs/terminal.md). The
     /// root task starts the shell when there is one.
     #[cfg(feature = "shell")]
-    pub const IMAGES: [(&str, &[u8]); 7] = [
+    pub const IMAGES: [(&str, &[u8]); 8] = [
         ("console", program!("console")),
         ("shell", program!("shell")),
         ("demo", program!("demo")),
@@ -50,6 +51,7 @@ mod programs {
         ("clock", program!("clock")),
         ("heap", program!("heap")),
         ("spinner", program!("spinner")),
+        ("crash", program!("crash")),
     ];
 }
 

@@ -50,7 +50,8 @@ pub const WORDS: usize = 4;
 /// What a blocked sender or caller is sending.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Parcel {
-    /// The label and the flags the sender may set (`MOVE`).
+    /// The label and the flags the sender may set (`MOVE`); or, for a fault,
+    /// which only the kernel makes, `FAULT`.
     pub info: u64,
     pub words: [u64; WORDS],
     /// Per position of the message's slots: the capability to give, if any.

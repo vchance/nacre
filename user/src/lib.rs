@@ -247,6 +247,65 @@ pub mod flags {
     pub const CALLED: u32 = (info::CALLED >> info::FLAGS_SHIFT) as u32;
     /// Received after a reply: the reply found no caller.
     pub const REPLY_LOST: u32 = (info::REPLY_LOST >> info::FLAGS_SHIFT) as u32;
+    /// Received: the message is a fault, which only the kernel can make.
+    pub const FAULT: u32 = (info::FAULT >> info::FLAGS_SHIFT) as u32;
+}
+
+/// Makes the endpoint in `endpoint` where the faults of `target` go, a thread
+/// or a domain this program may control, with `badge` if that is not zero
+/// (docs/faults.md). `NO_SLOT` as the endpoint removes what was set.
+pub fn fault_handler(target: u64, endpoint: u64, badge: u64) -> Result<(), Error> {
+    syscall(call::FAULT_HANDLER, [target, endpoint, badge, 0]).map(drop)
+}
+
+/// What a fault message says: see `abi::fault`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Fault {
+    pub kind: u64,
+    pub address: u64,
+    pub ip: u64,
+    pub access: u64,
+    pub stack_page: u64,
+}
+
+impl Fault {
+    /// The fault `message` tells of; `None` if a program sent it.
+    pub fn of(message: &Message) -> Option<Fault> {
+        let [kind, address, ip, last] = message.words;
+        (message.flags & flags::FAULT != 0).then_some(Fault {
+            kind,
+            address,
+            ip,
+            access: last & abi::fault::access::MASK,
+            stack_page: last & !abi::fault::access::MASK,
+        })
+    }
+
+    /// What a memory fault was doing, in a word.
+    pub fn doing(&self) -> &'static str {
+        match self.access {
+            abi::fault::access::READ => "read",
+            abi::fault::access::WRITE => "write",
+            abi::fault::access::EXECUTE => "execute",
+            _ => "not an access",
+        }
+    }
+}
+
+/// The answer to a fault that runs the thread again: where it faulted if `at`
+/// is zero, else at that address.
+pub fn resume(at: u64) -> Message {
+    Message::new(abi::fault::reply::RESUME, [at, 0, 0, 0])
+}
+
+/// The answer to a fault that ends the thread.
+pub fn end_faulted_thread() -> Message {
+    Message::new(abi::fault::reply::END_THREAD, [0; 4])
+}
+
+/// The answer to a fault that ends the thread's program.
+pub fn end_faulted_program() -> Message {
+    Message::new(abi::fault::reply::END_DOMAIN, [0; 4])
 }
 
 /// A message: a label, up to four capabilities by slot, and four words.

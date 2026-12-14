@@ -531,6 +531,10 @@ wake-up after it queues the thread on its home core, which kicks it if idle.
 Either way each wait ends once, and a thread is never run by a core while
 another still has its page tables active.
 
+A fault, and a reply that answers one, take the global lock and every table
+before any object, and end threads and domains only after letting the object
+locks go (`docs/faults.md` section 8).
+
 ### 4.14 Memory accounting
 
 | What | Paid by |
@@ -578,6 +582,11 @@ another still has its page tables active.
 | Caller cancelled | `CANCELLED`; context returned | As above |
 | Ring peer dies | — | Unmap notice bit; guarded copies fail; doorbell signal capability `GONE` |
 | Receiver's table full, or `accept` too small, or no `GRANT` | `REFUSED`, receiver unaffected | — |
+
+A thread stopped on a fault (`docs/faults.md`) waits as a caller does, but is
+never told anything: if its handler's endpoint closes while it is queued, the
+fault goes to the next handler or ends the domain, and if the reply object it
+is bound to is deleted, the thread ends.
 
 ### 4.17 Drivers and accelerators
 

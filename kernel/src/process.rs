@@ -33,7 +33,9 @@ use core::sync::atomic::Ordering::Relaxed;
 
 use nacre_core::metrics::CoreMetrics;
 use nacre_core::queue::RunQueues;
-use nacre_core::scheduler::{After, Event, Host, MAX_DOMAINS, MAX_THREADS, Run, ThreadId, WORDS};
+use nacre_core::scheduler::{
+    After, Event, FaultReport, Host, MAX_DOMAINS, MAX_THREADS, Run, ThreadId, WORDS,
+};
 use nacre_core::shootdown::Shootdown;
 use nacre_core::timer::{Entry, Timers};
 
@@ -426,6 +428,35 @@ impl Host for Hw {
 
     fn set_result(context: &mut Context, values: [u64; WORDS]) {
         context.set_result(values);
+    }
+
+    fn report_fault(fault: &crate::fault::Fault, context: &Context) -> FaultReport {
+        use crate::fault::{Access, Fault};
+        use abi::fault::{access, kind};
+        let (kind, address, access) = match *fault {
+            Fault::Memory { address, access } => {
+                let access = match access {
+                    Access::Read => access::READ,
+                    Access::Write => access::WRITE,
+                    Access::Execute => access::EXECUTE,
+                };
+                (kind::MEMORY, address as u64, access)
+            }
+            Fault::IllegalInstruction => (kind::ILLEGAL_INSTRUCTION, 0, access::NONE),
+            Fault::Breakpoint => (kind::BREAKPOINT, 0, access::NONE),
+            Fault::Unknown { .. } => (kind::OTHER, 0, access::NONE),
+        };
+        FaultReport {
+            kind,
+            address,
+            ip: context.instruction_pointer(),
+            access,
+            sp: context.stack_pointer(),
+        }
+    }
+
+    fn resume_at(context: &mut Context, address: usize) {
+        context.set_instruction_pointer(address as u64);
     }
 
     fn enqueue(core: usize, run: Run<Context>) {

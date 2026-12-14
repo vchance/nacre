@@ -37,6 +37,10 @@
 
 use core::fmt;
 
+mod faults;
+pub use faults::FaultReport;
+use faults::Pending;
+
 mod devices;
 use devices::{Claim, DEVICE_SLOTS, Line, NO_LINE};
 
@@ -82,6 +86,12 @@ pub trait Host: Arch {
     type Context;
     /// What a program did wrong, as the hardware reported it, for the log.
     type Fault: fmt::Debug;
+    /// What a fault handler is told about `fault`, which a thread took with
+    /// the registers `context`.
+    fn report_fault(fault: &Self::Fault, context: &Self::Context) -> FaultReport;
+    /// Makes a thread run from `address` when it next runs: an address of
+    /// program memory.
+    fn resume_at(context: &mut Self::Context, address: usize);
     /// How many cores the machine can have.
     const MAX_CORES: usize;
 
@@ -344,6 +354,11 @@ pub struct DomainState<H: Host> {
     /// The object that names it, which `DOMAIN_CREATE` made, holding a
     /// reference; none for a domain the kernel made at boot.
     pub object: Option<ObjectId>,
+    /// Where the faults of its threads that have no handler of their own go:
+    /// a capability to an endpoint with `SEND`, held by the kernel and in no
+    /// table, which holds a reference to the endpoint. Derived from the one
+    /// given to `FAULT_HANDLER`, so revoking that removes it.
+    pub handler: Option<Capability>,
 }
 
 /// The reply object a thread waits to receive with.
@@ -402,6 +417,14 @@ struct Thread<C> {
     dying: bool,
     /// The threads, by slot, that wait in `THREAD_STOP` for this one to stop.
     awaited_by: u64,
+    /// Where its faults go, if set, as `DomainState::handler` is for the
+    /// domain's. Set and cleared under the global lock; released when the
+    /// thread ends.
+    handler: Option<Capability>,
+    /// The fault it took, while it waits for its handler: it runs again only
+    /// if the handler says so. Its wait is as a caller's (in an endpoint's
+    /// queue of senders, or bound to a reply object).
+    fault: Option<FaultReport>,
 }
 
 const _: () = assert!(MAX_THREADS <= 64, "`awaited_by` has a bit per thread");
@@ -425,6 +448,8 @@ impl<C> Thread<C> {
             running: false,
             dying: false,
             awaited_by: 0,
+            handler: None,
+            fault: None,
         }
     }
 
@@ -551,6 +576,14 @@ pub struct Global<H: Host> {
     devices: [Option<Claim>; DEVICE_SLOTS],
     /// Per domain: the device slots whose ports it can reach, a bit each.
     port_masks: [u64; MAX_DOMAINS],
+    /// The threads that have a fault handler of their own, a bit each.
+    handled: u64,
+    /// The threads waiting for a fault handler, a bit each.
+    faulted: u64,
+    /// Per thread: what is to be done about its fault once the call that
+    /// found it has let go of every object's lock (`Locked::settle`). Empty
+    /// whenever the global lock is free.
+    pending: [Option<Pending>; MAX_THREADS],
 }
 
 pub struct Scheduler<H: Host> {
@@ -609,6 +642,9 @@ macro_rules! scheduler_body {
                 closed: [false; ENDPOINTS],
                 devices: [None; DEVICE_SLOTS],
                 port_masks: [0; MAX_DOMAINS],
+                handled: 0,
+                faulted: 0,
+                pending: [None; MAX_THREADS],
             }),
             domains: array_of!(MAX_DOMAINS, Domain::new()),
             records: array_of!(MAX_THREADS, SpinLock::new(Thread::new())),
@@ -750,7 +786,9 @@ impl<H: Host> Scheduler<H> {
     pub fn end(&self, t: usize, why: fmt::Arguments) {
         let d = self.domain_of(t);
         let mut slow = self.lock_slow(None);
-        slow.view().end(d, domain::how::ENDED, why);
+        let mut locked = slow.view();
+        locked.end(d, domain::how::ENDED, why);
+        locked.settle();
     }
 
     /// Ends every domain, for a reason. One ended may wake a thread of
@@ -795,6 +833,9 @@ impl<H: Host> Scheduler<H> {
         locked.g.closed = [false; ENDPOINTS];
         locked.g.devices = [None; DEVICE_SLOTS];
         locked.g.port_masks = [0; MAX_DOMAINS];
+        locked.g.handled = 0;
+        locked.g.faulted = 0;
+        locked.g.pending = [None; MAX_THREADS];
         for (number, line) in self.line_numbers.iter().zip(&self.lines) {
             number.store(NO_LINE, Release);
             let mut line = line.lock();
@@ -948,11 +989,7 @@ impl<H: Host> Scheduler<H> {
         let flow = match event {
             Event::Fault(fault) => {
                 self.metrics.fault(core, id, domain);
-                let d = self.domain_of(i);
-                let mut slow = self.lock_slow(Some(i));
-                slow.view()
-                    .end(d, domain::how::FAULT, format_args!("killed: {fault:x?}"));
-                Flow::Ended
+                self.fault(id, fault)
             }
             Event::Syscall { number, args } => {
                 self.metrics.syscall(core, id, domain, number);
@@ -962,7 +999,7 @@ impl<H: Host> Scheduler<H> {
         match flow {
             Flow::Ran => {
                 let mut thread = self.thread(i);
-                if thread.dying {
+                if !thread.is(id) || thread.dying {
                     // Stopped, or its domain ended, while its call ran.
                     return After::Stop;
                 }
@@ -1113,12 +1150,17 @@ impl<H: Host> Scheduler<H> {
 
     /// `wake`, with the thread's lock held.
     fn wake_locked(&self, i: usize, thread: &mut Thread<H::Context>, values: Results) {
-        thread.state = State::Ready;
-        thread.timed = false;
         H::set_result(
             thread.context.as_mut().expect("a blocked thread has its context"),
             values,
         );
+        self.run_again(i, thread);
+    }
+
+    /// Makes blocked thread `i` runnable with its registers as they are.
+    fn run_again(&self, i: usize, thread: &mut Thread<H::Context>) {
+        thread.state = State::Ready;
+        thread.timed = false;
         if self.ending_all.load(Acquire) || thread.dying {
             // About to be ended: if its core still holds it, that core ends it
             // when it parks it.
@@ -1382,6 +1424,7 @@ impl<H: Host> Scheduler<H> {
     /// changed anything.
     fn ipc(&self, i: usize, number: u64, args: [u64; WORDS]) -> Flow {
         let who = self.caller(i);
+        let id = self.id(i);
         if matches!(number, call::CALL | call::REPLY_RECEIVE) {
             if let Some(next) = self.handoff(i, number, args) {
                 return Flow::Handoff(next);
@@ -1409,11 +1452,20 @@ impl<H: Host> Scheduler<H> {
                 call::WAIT => self.wait(&mut held, who, args[0], args[1], args[3]),
                 _ => unreachable!("not an IPC call"),
             };
-            drop(held);
             if reply == Err(RETRY) {
+                drop(held);
                 slow = true;
                 continue;
             }
+            // What an answer to a fault, or the loss of a capability, asks
+            // for, now that no object is locked. It may end the caller.
+            if let Held::Slow(lock) = &mut held {
+                lock.view().settle();
+                if !self.thread(i).is(id) {
+                    return Flow::Ended;
+                }
+            }
+            drop(held);
             return self.complete(i, reply);
         }
     }
@@ -1438,7 +1490,11 @@ impl<H: Host> Scheduler<H> {
             return None;
         }
         let [target, info, slots, deadline, w0, w1, w2, w3] = args;
-        if deadline != NEVER || slot_fields(slots).iter().any(|&slot| slot != NO_SLOT) {
+        if deadline != NEVER
+            || slot_fields(slots).iter().any(|&slot| slot != NO_SLOT)
+            || info & info::FAULT != 0
+        {
+            // The general path refuses a message marked as a fault.
             return None;
         }
         // The table first: its lock ranks below the thread's.
@@ -1511,7 +1567,11 @@ impl<H: Host> Scheduler<H> {
             let ReplyState::Bound(caller) = state.state() else {
                 return None;
             };
-            if queue.has_senders() || !self.stopped_on(caller, core) {
+            // An answer to a fault is for the general path to read.
+            if queue.has_senders()
+                || !self.stopped_on(caller, core)
+                || self.thread(caller).fault.is_some()
+            {
                 return None;
             }
             // No capabilities (checked above): only the label and words go.
@@ -1750,7 +1810,8 @@ impl<H: Host> Scheduler<H> {
                     let [w0, w1, w2, w3] = parcel.words;
                     return Ok(Some([
                         status::OK,
-                        parcel.info & info::LABEL | flags,
+                        // `FAULT` is set only in what the kernel made.
+                        parcel.info & (info::LABEL | info::FAULT) | flags,
                         landed,
                         parcel.badge,
                         w0,
@@ -1845,6 +1906,16 @@ impl<H: Host> Scheduler<H> {
         let ReplyState::Bound(caller) = reply.state() else {
             return Ok(false);
         };
+        if self.thread(caller).fault.is_some() {
+            // An answer to a fault: it ends a thread or a domain, so it takes
+            // the global lock, and is not given to the thread, so nothing it
+            // carries moves.
+            let mut locked = held.slow()?;
+            self.threads.release_hold(caller);
+            reply.clear();
+            locked.answer_fault(caller, answer);
+            return Ok(true);
+        }
         let carries = answer.has_transfers();
         if carries {
             held.slow()?
@@ -1924,13 +1995,34 @@ impl<H: Host> Scheduler<H> {
             Some(Object::Reply(slot)) => *slot,
             _ => panic!("a wait names an object that is not a reply"),
         };
+        assert!(
+            locked.g.pending.iter().all(Option::is_none),
+            "a fault was left unsettled"
+        );
         for i in 0..MAX_THREADS {
-            let (alive, thread_state, armed, flags) = {
+            let (alive, thread_state, armed, flags, fault, dying, handler) = {
                 let thread = self.thread(i);
-                (thread.alive, thread.state, thread.armed, thread.flags)
+                (
+                    thread.alive,
+                    thread.state,
+                    thread.armed,
+                    thread.flags,
+                    thread.fault.is_some(),
+                    thread.dying,
+                    thread.handler.is_some(),
+                )
             };
+            assert_eq!(locked.g.handled & 1 << i != 0, alive && handler, "thread {i}");
+            assert_eq!(locked.g.faulted & 1 << i != 0, alive && fault, "thread {i}");
             if !alive {
                 continue;
+            }
+            // A thread waiting for its handler waits, unless it is ending.
+            if fault && !dying {
+                assert!(
+                    matches!(thread_state, State::Sending(_) | State::Calling(_)),
+                    "a faulted thread waits for its handler, not {thread_state:?}"
+                );
             }
             match thread_state {
                 State::Receiving(_) => {
@@ -2013,6 +2105,10 @@ fn parcel(
     through: Option<&Capability>,
     call: Option<u8>,
 ) -> Result<Parcel, u64> {
+    // Only the kernel makes a fault message.
+    if info & info::FAULT != 0 {
+        return Err(status::INVALID);
+    }
     let moving = info & info::MOVE != 0;
     let mut transfers = [None; CAPS];
     for (k, slot) in slot_fields(slots).into_iter().enumerate() {
@@ -2383,6 +2479,7 @@ impl<H: Host> Locked<'_, '_, H> {
             mappings: [None; MAX_MAPPINGS],
             ending: false,
             object,
+            handler: None,
         });
         self.s.metrics.domain_started(d);
         // Cores may still cache translations of the last domain with its tag.
@@ -2400,6 +2497,7 @@ impl<H: Host> Locked<'_, '_, H> {
                 self.end_domain(d, domain::how::ENDED, format_args!("{why}"), true);
             }
         }
+        self.settle();
         self.s.ending_all.store(false, Release);
     }
 
@@ -2483,6 +2581,11 @@ impl<H: Host> Locked<'_, '_, H> {
                 self.retire_thread(t);
             }
         }
+        // Its default fault handler goes with it; its threads' own go as
+        // each ends.
+        if let Some(handler) = self.g.domains[d].as_mut().and_then(|d| d.handler.take()) {
+            self.drop_handler(handler);
+        }
         for slot in 0..cap::SLOTS {
             self.delete_capability(d, slot);
         }
@@ -2538,12 +2641,19 @@ impl<H: Host> Locked<'_, '_, H> {
         s.cancel(t, None, Filter::Any, &How::Quiet);
         let id = s.id(t);
         drop(H::dequeue(id));
-        let waiters = {
+        let (waiters, handler) = {
             let mut thread = s.thread(t);
             let waiters = thread.awaited_by;
+            let handler = thread.handler.take();
             thread.reset();
-            waiters
+            (waiters, handler)
         };
+        self.g.handled &= !(1 << t);
+        self.g.faulted &= !(1 << t);
+        self.g.pending[t] = None;
+        if let Some(handler) = handler {
+            self.drop_handler(handler);
+        }
         for w in bits(waiters) {
             s.wake_stopper(w, id);
         }
@@ -2566,22 +2676,27 @@ impl<H: Host> Locked<'_, '_, H> {
         if ending && threads_of(s, d).next().is_none() {
             self.free_domain(d);
         }
+        // The last thread that could answer a fault may be gone.
+        self.settle();
     }
 
     /// The system calls that are not on the IPC path, made by thread `t`.
     fn syscall(&mut self, t: usize, number: u64, args: [u64; WORDS]) -> Flow {
         let [a, b, c, ..] = args;
         let d = self.s.domain_of(t);
-        let reply = match number {
+        let id = self.s.id(t);
+        // `Err` is what the call did to its caller, if it answers itself.
+        let done: Result<Reply, Flow> = 'call: {
+            Ok(match number {
             call::WRITE => self.write(d, a, b),
-            call::EXIT => return self.exit(t, d, domain::how::EXIT),
+            call::EXIT => break 'call Err(self.exit(t, d, domain::how::EXIT)),
             call::THREAD_CREATE => self.thread_create(d, a, b),
             call::DOMAIN_CREATE => self.domain_create(d, a, Name::from_words([b, c])),
             call::DOMAIN_GIVE => self.domain_give(d, args),
             call::MAP_INTO => self.map_into(d, a, b, c, args[3]),
             call::DOMAIN_END => match self.domain_running(d, a, rights::CONTROL) {
                 // Ending its own domain is `EXIT`.
-                Ok(e) if e == d => return self.exit(t, d, domain::how::EXIT),
+                Ok(e) if e == d => break 'call Err(self.exit(t, d, domain::how::EXIT)),
                 Ok(e) => {
                     self.end(e, domain::how::ENDED, format_args!("ended by another"));
                     DONE
@@ -2590,11 +2705,11 @@ impl<H: Host> Locked<'_, '_, H> {
             },
             call::DOMAIN_INFO => self.domain_info(d, a),
             call::THREAD_START => self.thread_start(t, d, a, b, c, args[3]),
-            call::THREAD_EXIT => return self.thread_exit(t, d),
+            call::THREAD_EXIT => break 'call Err(self.thread_exit(t, d)),
             call::THREAD_STOP => match self.thread_named(d, a) {
                 // A thread that stops itself exits.
                 Ok(id) if id.slot == t && self.s.thread(t).generation == id.generation => {
-                    return self.thread_exit(t, d);
+                    break 'call Err(self.thread_exit(t, d));
                 }
                 Ok(id) => self.thread_stop(t, d, id),
                 Err(status) => Err(status),
@@ -2613,9 +2728,20 @@ impl<H: Host> Locked<'_, '_, H> {
             // A call that does not exist, or no longer does, is an error the
             // caller can handle, not a fault: a program built for a newer
             // kernel can find out what this one offers.
+            call::FAULT_HANDLER => self.fault_handler(d, a, b, c),
             _ => Err(status::INVALID),
+            })
         };
-        self.s.complete(t, reply)
+        // What the call took away may leave a fault without a handler, and
+        // that may end the caller's own domain.
+        self.settle();
+        if !self.s.thread(t).is(id) {
+            return Flow::Ended;
+        }
+        match done {
+            Ok(reply) => self.s.complete(t, reply),
+            Err(flow) => flow,
+        }
     }
 
     /// Caller `t` ends its own domain `d`, as `EXIT` does; `how` says why.
@@ -3257,6 +3383,8 @@ impl<H: Host> Locked<'_, '_, H> {
         for d in 0..MAX_DOMAINS {
             self.unmap_where(d, |m| m.tie == Tie::Derived(Some(root)));
         }
+        // And the fault handlers derived from it, likewise.
+        self.drop_handlers_of(root);
         Ok(Some(short([status::OK, deleted, 0, 0])))
     }
 
@@ -3329,7 +3457,13 @@ impl<H: Host> Locked<'_, '_, H> {
         // wait cannot reach them, as they are taken from the queue their wait
         // (and its epoch) is in, under the endpoint's lock, as `cancel` does.
         while let Some((sender, _)) = endpoint.take_sender(&self.s.threads) {
-            self.s.ended(sender, &How::Wake(short([status::GONE, 0, 0, 0])));
+            if self.s.thread(sender).fault.is_some() {
+                // A fault queued here has lost its handler.
+                self.s.ended(sender, &How::Quiet);
+                self.g.pending[sender] = Some(Pending::Redeliver);
+            } else {
+                self.s.ended(sender, &How::Wake(short([status::GONE, 0, 0, 0])));
+            }
         }
     }
 
@@ -3362,6 +3496,7 @@ impl<H: Host> Locked<'_, '_, H> {
                 }
             }
         }
+        self.reparent_handlers(capability.id, capability.parent);
 
         // A thread waiting on an object its domain no longer holds would wait
         // forever. It leaves the queue before the object can go: a waiter's
@@ -3373,6 +3508,11 @@ impl<H: Host> Locked<'_, '_, H> {
         // badge, which must not be delivered once the capability is revoked.
         let s = self.s;
         for t in threads_of(s, d) {
+            // A faulted thread's wait is on its handler, not on anything
+            // its domain holds.
+            if s.thread(t).fault.is_some() {
+                continue;
+            }
             let Some(wait) = s.threads.wait(t) else {
                 continue;
             };
@@ -3444,6 +3584,13 @@ impl<H: Host> Locked<'_, '_, H> {
             ReplyState::Idle => return,
             ReplyState::Armed(thread) | ReplyState::Bound(thread) => thread,
         };
+        // A faulted thread whose answer can no longer come ends.
+        if self.s.thread(waiter).fault.is_some() {
+            self.s
+                .cancel(waiter, None, Filter::Reply(slot), &How::Quiet);
+            self.g.pending[waiter] = Some(Pending::EndThread);
+            return;
+        }
         self.s.cancel(
             waiter,
             None,
