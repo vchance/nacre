@@ -113,9 +113,10 @@ fn chunks_and_their_ids_are_reused() {
 
 #[test]
 fn a_deep_chain_of_budgets_is_destroyed_without_recursion() {
-    let world = World::with_pool(8, 4096);
+    let world = World::with_pool(8, if cfg!(miri) { 600 } else { 4096 });
     let mut objects = Objects::<Fake>::new();
-    let depth = 2000;
+    // Under Miri, only deep enough to need a second directory.
+    let depth = if cfg!(miri) { 520 } else { 2000 };
     let root = objects.create(Obj::budget(2 * depth + 10)).unwrap();
     objects.acquire(root);
     let mut chain = vec![root];
@@ -259,7 +260,7 @@ proptest! {
     /// total, and when every capability is gone so is every object, every page
     /// is back, and the roots are whole.
     #[test]
-    fn budgets_balance(ops in prop::collection::vec(op(), 0..150)) {
+    fn budgets_balance(ops in prop::collection::vec(op(), 0..if cfg!(miri) { 40 } else { 150 })) {
         let world = World::with_pool(200, 200);
         let mut objects = Objects::<Fake>::new();
         let mut made: Vec<Made> = Vec::new();
@@ -345,7 +346,8 @@ fn a_directory_frame_is_charged_to_the_budget_whose_chunk_needs_it() {
     // Every budget's first object takes a chunk of its own, so after enough of
     // them one needs a second directory.
     let mut paid = Vec::new();
-    for _ in 0..600 {
+    // One directory lists 512 chunks.
+    for _ in 0..if cfg!(miri) { 520 } else { 600 } {
         let budget = objects.create(Obj::budget(10)).unwrap();
         objects
             .create_charged(budget, 0, |_| Some(Obj::endpoint()))

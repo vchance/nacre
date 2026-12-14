@@ -24,7 +24,7 @@ pub const PER_CHUNK: usize = 48;
 /// Chunks one directory frame lists.
 const PER_DIRECTORY: usize = PAGE / 8;
 /// Directory frames; with `PER_DIRECTORY`, a chunk for every frame of 8 GiB.
-const DIRECTORIES: usize = 4096;
+const DIRECTORIES: usize = if cfg!(miri) { 16 } else { 4096 };
 
 /// Where an IPC object's state lives: its number in the kernel's table of
 /// endpoints, notifications or reply objects, whose entries each have a lock

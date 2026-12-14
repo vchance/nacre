@@ -76,10 +76,22 @@ use crate::tree::Tree;
 
 /// How many domains there can be: capability tables, address spaces, TLB tags.
 /// Small under loom, whose models take every lock of every domain.
-pub const MAX_DOMAINS: usize = if cfg!(loom) { 4 } else { 16 };
+pub const MAX_DOMAINS: usize = if cfg!(loom) {
+    4
+} else if cfg!(miri) {
+    8
+} else {
+    16
+};
 /// How many threads there can be: wait links, timer entries, run-queue entries.
 /// Small under loom, whose models build one scheduler per interleaving.
-pub const MAX_THREADS: usize = if cfg!(loom) { 4 } else { 64 };
+pub const MAX_THREADS: usize = if cfg!(loom) {
+    4
+} else if cfg!(miri) {
+    16
+} else {
+    64
+};
 /// How many words a system call takes and returns: every call has room for
 /// eight of each, and takes the ones it needs.
 pub const WORDS: usize = 8;
@@ -579,9 +591,27 @@ fn is_domain<H: Host>(object: &Object<H>) -> bool {
 /// answers `NO_MEMORY` to everyone. Making that bound per budget needs each
 /// budget to count its slots, and the slots to be given back when it is torn
 /// down; that waits for budget teardown.
-const ENDPOINTS: usize = if cfg!(loom) { 4 } else { 1024 };
-const NOTIFICATIONS: usize = if cfg!(loom) { 4 } else { 1024 };
-const REPLIES: usize = if cfg!(loom) { 4 } else { 1024 };
+const ENDPOINTS: usize = if cfg!(loom) {
+    4
+} else if cfg!(miri) {
+    32
+} else {
+    1024
+};
+const NOTIFICATIONS: usize = if cfg!(loom) {
+    4
+} else if cfg!(miri) {
+    32
+} else {
+    1024
+};
+const REPLIES: usize = if cfg!(loom) {
+    4
+} else if cfg!(miri) {
+    32
+} else {
+    1024
+};
 
 /// Which of `N` slots are taken.
 struct Slots<const N: usize>([bool; N]);

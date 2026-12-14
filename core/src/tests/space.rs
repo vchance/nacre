@@ -300,7 +300,7 @@ fn reading_a_frame_another_core_is_writing_copies_without_a_reference() {
             }
         });
         let mut out = [0u8; 64];
-        for _ in 0..2000 {
+        for _ in 0..if cfg!(miri) { 50 } else { 2000 } {
             assert!(space.read(USER_BASE, &mut out));
         }
         stop.store(true, std::sync::atomic::Ordering::Relaxed);
