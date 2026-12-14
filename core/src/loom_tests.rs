@@ -61,6 +61,52 @@ fn loom_the_lock_excludes() {
     });
 }
 
+/// First come, first served: with the lock held, `b` asks for it and then
+/// `c`; once it is released, `b` gets it before `c`, in every interleaving,
+/// though `c`'s thread is started first and may well run first. Asking is
+/// `join`, the first half of `lock`; `enter` is the other.
+#[test]
+fn loom_the_lock_is_taken_in_the_order_asked_for() {
+    check(|| {
+        let lock = Arc::new(SpinLock::new(Vec::new()));
+        let held = lock.lock();
+        let (b, c) = (lock.join(), lock.join());
+        let wait = |ticket: u32, who: u32| {
+            let lock = lock.clone();
+            thread::spawn(move || lock.enter(ticket, 0).push(who))
+        };
+        drop(held);
+        let c = wait(c, 2);
+        let b = wait(b, 1);
+        b.join().unwrap();
+        c.join().unwrap();
+        assert_eq!(*lock.lock(), [1, 2]);
+    });
+}
+
+/// With nothing fixing who asks first, holders still come in ticket order, each
+/// seeing what those before it wrote.
+#[test]
+fn loom_holders_come_in_ticket_order() {
+    check(|| {
+        let lock = Arc::new(SpinLock::new(Vec::new()));
+        let threads: Vec<_> = (0..2)
+            .map(|_| {
+                let lock = lock.clone();
+                thread::spawn(move || {
+                    let mut guard = lock.lock();
+                    let ticket = guard.ticket();
+                    guard.push(ticket);
+                })
+            })
+            .collect();
+        for thread in threads {
+            thread.join().unwrap();
+        }
+        assert_eq!(*lock.lock(), [0, 1]);
+    });
+}
+
 /// Work queued before two cores start is taken once and only once, whichever
 /// way they steal, and `quiescent` never says all is done while some is not.
 #[test]
