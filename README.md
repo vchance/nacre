@@ -122,8 +122,10 @@ final report lists each core's wake-ups and timer interrupts.
 ## Memory layout
 
 On both architectures the kernel runs in the upper half, at `DIRECT`
-(0xffff_8000_0000_0000) plus each physical address: its own image, and all RAM
-and devices it uses. A program's tables hold only its own memory in the lower
+(0xffff_8000_0000_0000) plus each physical address: its own image, the kernel
+pool (a sixteenth of RAM, 4 to 256 MiB, for page tables and kernel objects), and
+the devices it uses. It maps no other RAM: a program's pages are reached one at
+a time through a per-core window (`docs/no-direct-map.md`). A program's tables hold only its own memory in the lower
 half; on x86-64 they also share the kernel's upper-half entries. The kernel
 keeps a program's tables active while it handles that program's system calls.
 Cached translations are tagged per program (ASIDs; PCIDs where the CPU has
@@ -205,7 +207,7 @@ out returns an error.
 
 The portable logic lives in `core/` (`nacre-core`) and runs on the host, with
 no QEMU. What differs between machines is the `Arch` trait (page table entry
-bits, the direct map, the frame allocator, instruction cache sync); the kernel
+bits, the kernel pool and the window, the frame allocator, instruction cache sync); the kernel
 implements it in `kernel/src/machine.rs`, and the tests with `fake.rs`, whose
 physical memory is a heap buffer. The scheduler asks the kernel for what it
 cannot do itself (queueing a runnable process, console output, shootdowns, a

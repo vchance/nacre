@@ -1,6 +1,9 @@
 //! A simulated machine, so the portable code runs on the host. Physical memory
-//! is a heap buffer, aligned to pages, and the kernel sees physical address `p`
-//! at the buffer's address plus `p`. Page table entries use a simple format of
+//! is a heap buffer, aligned to pages: the sandbox frames first, then the kernel
+//! pool. The machine models what the kernel can reach: `kernel_virt` accepts
+//! only kernel pool frames, and a sandbox frame is reachable only inside
+//! `with_window`, one frame per slot at a time, so a test fails if portable code
+//! touches a sandbox frame any other way. (`host` is the tests' own way in.) Page table entries use a simple format of
 //! their own, which `decode` reads back.
 //!
 //! One machine per thread, installed by `World::new` and removed when it is
@@ -12,7 +15,7 @@ use std::string::String;
 use std::vec::Vec;
 
 use crate::arch::Arch;
-use crate::frames::FrameAllocator;
+use crate::frames::{Class, FrameAllocator};
 use crate::mm::{Kind, PAGE};
 use crate::scheduler::{Host, Run, ThreadId, WORDS};
 use crate::sync::atomic::AtomicU64;
@@ -30,14 +33,30 @@ const ADDRESS: u64 = 0x0000_ffff_ffff_f000;
 struct Page([u8; PAGE]);
 
 thread_local! {
-    /// Where physical address 0 is, and the allocator.
-    static MACHINE: Cell<Option<(usize, &'static FrameAllocator)>> = const { Cell::new(None) };
+    /// Where physical address 0 is, the sandbox allocator and the kernel pool's.
+    static MACHINE: Cell<Option<(usize, &'static FrameAllocator, &'static FrameAllocator)>> = const { Cell::new(None) };
     /// The ranges `sync_code` was called for.
     static SYNCED: RefCell<Vec<(usize, usize)>> = const { RefCell::new(Vec::new()) };
     /// What the scheduler asked the host to do, for tests to look at.
     static HOST: RefCell<HostLog> = const { RefCell::new(HostLog::new()) };
+    /// Which window slots are in use, and how often any was mapped.
+    static WINDOW: RefCell<WindowLog> = const { RefCell::new(WindowLog { in_use: [false; 2], maps: 0 }) };
     /// The monotonic clock, in nanoseconds; it moves only when a test says.
     static CLOCK: Cell<u64> = const { Cell::new(1_000) };
+}
+
+/// The fake machine's windows: the kernel reaches a sandbox frame only through
+/// one, one frame per slot at a time.
+struct WindowLog {
+    in_use: [bool; 2],
+    maps: usize,
+}
+
+/// Where a test sees physical address `physical`, bypassing the machine's
+/// model of what the kernel can reach: for a test to put bytes in a frame or
+/// check them, as a program would. The portable code never calls it.
+pub fn host(physical: usize) -> usize {
+    MACHINE.get().expect("no machine on this thread").0 + physical
 }
 
 /// What `Fake`, as a scheduler host, was asked for.
@@ -95,33 +114,72 @@ pub struct Decoded {
 
 /// A machine's memory. Dropping it removes the machine.
 pub struct World {
-    memory: Vec<Page>,
+    /// Owns the machine's memory, which the allocators and `host` point into.
+    _memory: Vec<Page>,
     frames: &'static FrameAllocator,
+    kernel: &'static FrameAllocator,
     total: usize,
+    kernel_total: usize,
+    /// Sandbox frames: physical addresses below this.
+    sandbox_size: usize,
+}
+
+/// Frames in the kernel pool of a world made by `World::new`.
+pub const DEFAULT_POOL: usize = 64;
+
+fn allocator(base: usize, frames: usize, class: Class) -> &'static FrameAllocator {
+    let words: &'static [AtomicU64] = std::boxed::Box::leak(
+        (0..frames.div_ceil(64).max(1))
+            .map(|_| AtomicU64::new(0))
+            .collect(),
+    );
+    let allocator = std::boxed::Box::leak(std::boxed::Box::new(FrameAllocator::new(words, class)));
+    allocator.set_base(base);
+    allocator.add(base, base + frames * PAGE);
+    allocator
 }
 
 impl World {
-    /// `frames` frames of memory, all of them free except frame 0.
+    /// `frames` frames of sandbox memory, all of them free except frame 0,
+    /// and a kernel pool of `DEFAULT_POOL` frames after them.
     pub fn new(frames: usize) -> World {
+        World::with_pool(frames, DEFAULT_POOL)
+    }
+
+    /// As `new`, with `pool` frames of kernel pool.
+    pub fn with_pool(frames: usize, pool: usize) -> World {
         assert!(MACHINE.get().is_none(), "one machine per thread");
-        let memory: Vec<Page> = (0..frames).map(|_| Page([0xa5; PAGE])).collect();
-        let words: &'static [AtomicU64] = std::boxed::Box::leak(
-            (0..frames.div_ceil(64).max(1))
-                .map(|_| AtomicU64::new(0))
-                .collect(),
-        );
-        let allocator = std::boxed::Box::leak(std::boxed::Box::new(FrameAllocator::new(words)));
-        allocator.add(0, frames * PAGE);
+        let memory: Vec<Page> = (0..frames + pool).map(|_| Page([0xa5; PAGE])).collect();
+        let sandbox = allocator(0, frames, Class::Sandbox);
+        let kernel = allocator(frames * PAGE, pool, Class::Kernel);
         let base = memory.as_ptr() as usize;
-        MACHINE.set(Some((base, allocator)));
+        MACHINE.set(Some((base, sandbox, kernel)));
         SYNCED.with(|synced| synced.borrow_mut().clear());
         HOST.with(|host| *host.borrow_mut() = HostLog::new());
         CLOCK.set(1_000);
+        WINDOW.with(|w| *w.borrow_mut() = WindowLog { in_use: [false; 2], maps: 0 });
         World {
-            memory,
-            frames: allocator,
-            total: allocator.free_count(),
+            _memory: memory,
+            frames: sandbox,
+            kernel,
+            total: sandbox.free_count(),
+            kernel_total: kernel.free_count(),
+            sandbox_size: frames * PAGE,
         }
+    }
+
+    /// How many frames the kernel pool was given.
+    pub fn kernel_total(&self) -> usize {
+        self.kernel_total
+    }
+
+    /// How many times the kernel mapped a frame in a window.
+    pub fn window_maps(&self) -> usize {
+        WINDOW.with(|w| w.borrow().maps)
+    }
+
+    pub fn kernel_free_count(&self) -> usize {
+        self.kernel.free_count()
     }
 
     /// How many frames the allocator was given.
@@ -135,7 +193,7 @@ impl World {
 
     /// Physical addresses the machine has.
     pub fn size(&self) -> usize {
-        self.memory.len() * PAGE
+        self.sandbox_size
     }
 
     /// The threads made runnable since the last call, in order, each with
@@ -265,12 +323,43 @@ fn permissions(kind: Kind) -> u64 {
 impl Arch for Fake {
     const ELF_MACHINE: u16 = 183;
 
-    fn virt(physical: usize) -> usize {
+    fn with_window<R>(slot: usize, physical: usize, f: impl FnOnce(*mut u8) -> R) -> R {
+        let (base, _, kernel) = MACHINE.get().expect("no machine on this thread");
+        assert!(slot < 2, "no such window slot");
+        assert!(
+            !kernel.contains(physical) && physical % PAGE == 0,
+            "the window is for sandbox frames: {physical:#x}"
+        );
+        WINDOW.with(|w| {
+            let mut w = w.borrow_mut();
+            assert!(!w.in_use[slot], "window slot {slot} used twice at once");
+            w.in_use[slot] = true;
+            w.maps += 1;
+        });
+        let result = f((base + physical) as *mut u8);
+        WINDOW.with(|w| w.borrow_mut().in_use[slot] = false);
+        result
+    }
+
+    fn kernel_virt(physical: usize) -> usize {
+        let (base, _, kernel) = MACHINE.get().expect("no machine on this thread");
+        assert!(
+            kernel.contains(physical),
+            "kernel touched frame {physical:#x}, which is not in the kernel pool"
+        );
+        base + physical
+    }
+
+    fn linear(physical: usize) -> usize {
         MACHINE.get().expect("no machine on this thread").0 + physical
     }
 
     fn frames() -> &'static FrameAllocator {
         MACHINE.get().expect("no machine on this thread").1
+    }
+
+    fn kernel_frames() -> &'static FrameAllocator {
+        MACHINE.get().expect("no machine on this thread").2
     }
 
     fn sync_code(address: usize, length: usize) {

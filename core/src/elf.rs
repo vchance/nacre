@@ -71,7 +71,7 @@ pub fn load<A: Arch>(image: &[u8], space: &mut AddressSpace<A>) -> Result<usize,
 
         let mut page = start - start % PAGE;
         while page < end {
-            let address = space
+            space
                 .map(page, kind, |bytes| {
                     // The part of the file that falls in this page.
                     let from = page.max(start);
@@ -82,9 +82,6 @@ pub fn load<A: Arch>(image: &[u8], space: &mut AddressSpace<A>) -> Result<usize,
                     }
                 })
                 .ok_or("out of memory, or segments share a page")?;
-            if matches!(kind, Kind::Code) {
-                A::sync_code(address, PAGE);
-            }
             page += PAGE;
         }
     }

@@ -187,6 +187,9 @@ def check(text, cores, arm=False):
     expected = [
         "page tables on: kernel",
         f"{cores} cores running",
+        "no direct map: sandbox frame ",
+        "unmapped in the kernel half; kernel pool ",
+        "kernel pool: at most ",
         "consumer: received 12 messages through the ring",
         "producer: all 12 delivered",
         "[kernel] consumer killed: Memory { address: 400010000000",

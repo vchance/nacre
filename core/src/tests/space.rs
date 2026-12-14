@@ -15,9 +15,10 @@ fn a_new_space_holds_only_its_root() {
     let world = World::new(32);
     let space = Space::new().unwrap();
     assert_eq!(space.frame_count(), 1);
-    assert_eq!(world.free_count(), world.total() - 1);
+    assert_eq!(world.free_count(), world.total(), "the root is a kernel frame");
+    assert_eq!(world.kernel_free_count(), world.kernel_total() - 1);
     drop(space);
-    assert_eq!(world.free_count(), world.total());
+    assert_eq!(world.kernel_free_count(), world.kernel_total());
 }
 
 #[test]
@@ -25,16 +26,15 @@ fn a_mapped_page_is_filled_and_readable() {
     let world = World::new(32);
     let mut space = Space::new().unwrap();
     let at = USER_BASE + 5 * PAGE;
-    let seen = space
+    space
         .map(at, Kind::Data, |bytes| {
             bytes[..4].copy_from_slice(b"nacre"[..4].as_ref())
         })
         .unwrap();
     // Root, three tables, and the page.
     assert_eq!(space.frame_count(), 5);
-    // SAFETY: the page is in the world's memory, which outlives this read.
-    let first = unsafe { std::slice::from_raw_parts(seen as *const u8, 4) };
-    assert_eq!(first, b"nacr");
+    // The page was reached through the window twice.
+    assert_eq!(world.window_maps(), 2, "zeroing it, then filling it");
     let mut out = [0u8; 6];
     assert!(space.read(at, &mut out));
     assert_eq!(&out, b"nacr\0\0");
@@ -107,13 +107,31 @@ fn the_limit_caps_frames_and_a_failure_keeps_the_count_in_bounds() {
 
 #[test]
 fn running_out_of_memory_is_reported_not_fatal() {
-    // Four frames: the root, then three tables and a page are one too many.
-    let world = World::new(5);
+    // Sandbox memory for one page only: the second is refused, but tables
+    // still come from the kernel pool.
+    let world = World::new(2);
     let mut space = Space::new().unwrap();
-    assert!(space.map(USER_BASE, Kind::Data, |_| {}).is_none());
+    assert!(space.map(USER_BASE, Kind::Data, |_| {}).is_some());
     assert_eq!(world.free_count(), 0);
+    assert!(space.map(USER_BASE + PAGE, Kind::Data, |_| {}).is_none());
     drop(space);
     assert_eq!(world.free_count(), world.total());
+    assert_eq!(world.kernel_free_count(), world.kernel_total());
+}
+
+#[test]
+fn running_out_of_the_kernel_pool_is_reported_and_leaves_sandbox_memory() {
+    // A pool of the root and two tables; a page needs three tables.
+    let world = World::with_pool(32, 3);
+    let mut space = Space::new().unwrap();
+    assert!(space.map(USER_BASE, Kind::Data, |_| {}).is_none());
+    assert_eq!(world.kernel_free_count(), 0);
+    assert_eq!(world.free_count(), world.total(), "no sandbox page was taken");
+    assert_eq!(space.map_shared(USER_BASE, PAGE, Kind::ReadOnly), Err(MapError::NoMemory));
+    drop(space);
+    assert_eq!(world.kernel_free_count(), world.kernel_total());
+    // Sandbox memory is still there for anything that needs none of the pool.
+    assert!(Fake::frames().allocate::<Fake>().is_some());
 }
 
 #[test]
@@ -121,7 +139,7 @@ fn a_shared_frame_is_read_but_never_owned_or_freed() {
     let world = World::new(32);
     let shared = Fake::frames().allocate::<Fake>().unwrap();
     // SAFETY: the frame is ours.
-    unsafe { (Fake::virt(shared.address()) as *mut u8).write(7) };
+    unsafe { (crate::fake::host(shared.address()) as *mut u8).write(7) };
     let mut space = Space::new().unwrap();
     space
         .map_shared(USER_BASE, shared.address(), Kind::ReadOnly)
@@ -186,7 +204,7 @@ proptest! {
     /// the space gives every one back.
     #[test]
     fn a_space_matches_a_model(ops in prop::collection::vec(op(), 0..120), frames in 8..80usize) {
-        let world = World::new(frames);
+        let world = World::with_pool(frames, 200);
         let mut space = Space::new().unwrap();
         let mut limit = usize::MAX;
         // Page number to its first byte; shared pages hold 0xee. The rest is 0.
@@ -196,7 +214,7 @@ proptest! {
             None => return Ok(()),
         };
         // SAFETY: the frame is ours.
-        unsafe { (Fake::virt(shared.address()) as *mut u8).write(0xee) };
+        unsafe { (crate::fake::host(shared.address()) as *mut u8).write(0xee) };
         for op in ops {
             match op {
                 Op::Map(p, v) => {
@@ -240,9 +258,15 @@ proptest! {
             // The root and its tables are in the count; the limit only stops
             // growth, so it can be passed by lowering it.
             prop_assert!(space.frame_count() >= 1);
-            prop_assert_eq!(world.free_count() + space.frame_count() + 1, world.total());
+            // Tables are kernel frames, pages sandbox ones; with the shared
+            // frame, every one of them is accounted for.
+            prop_assert_eq!(
+                world.free_count() + world.kernel_free_count() + space.frame_count() + 1,
+                world.total() + world.kernel_total()
+            );
         }
         drop(space);
+        prop_assert_eq!(world.kernel_free_count(), world.kernel_total());
         prop_assert_eq!(world.free_count() + 1, world.total());
         Fake::frames().free(shared);
         prop_assert_eq!(world.free_count(), world.total());
@@ -253,7 +277,7 @@ proptest! {
 fn reading_a_frame_another_core_is_writing_copies_without_a_reference() {
     let world = World::new(32);
     let shared = Fake::frames().allocate::<Fake>().unwrap();
-    let address = Fake::virt(shared.address());
+    let address = crate::fake::host(shared.address());
     let mut space = Space::new().unwrap();
     space
         .map_shared(USER_BASE, shared.address(), Kind::Data)

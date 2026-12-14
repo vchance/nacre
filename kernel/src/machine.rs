@@ -15,12 +15,28 @@ pub type Object = nacre_core::object::Object<Hw>;
 impl Arch for Hw {
     const ELF_MACHINE: u16 = arch::ELF_MACHINE;
 
-    fn virt(physical: usize) -> usize {
+    fn linear(physical: usize) -> usize {
+        physical + arch::DIRECT
+    }
+
+    fn with_window<R>(slot: usize, physical: usize, f: impl FnOnce(*mut u8) -> R) -> R {
+        crate::window::with(slot, physical, f)
+    }
+
+    fn kernel_virt(physical: usize) -> usize {
+        debug_assert!(
+            crate::frames::KERNEL.contains(physical),
+            "kernel_virt of a frame outside the kernel pool: {physical:#x}"
+        );
         physical + arch::DIRECT
     }
 
     fn frames() -> &'static FrameAllocator {
         &crate::frames::ALLOCATOR
+    }
+
+    fn kernel_frames() -> &'static FrameAllocator {
+        &crate::frames::KERNEL
     }
 
     fn sync_code(address: usize, length: usize) {

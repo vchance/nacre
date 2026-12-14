@@ -62,12 +62,35 @@ fn a_run_that_is_not_aligned_uses_pages() {
 }
 
 #[test]
-fn map_uses_the_direct_offset() {
+fn a_linked_table_hangs_below_empty_ones_and_is_not_walked() {
+    let mut tables = pool(8);
+    let mut mapper = Mapper::<Fake>::new(&mut tables, POOL);
+    let at = 3 * BLOCK;
+    mapper.link(at, 0x5000_0000);
+    // Root, and two tables on the way; the linked table is outside the pool.
+    assert_eq!(mapper.table_count(), 3);
+    assert_eq!(mapper.lookup(at), None);
+    // A neighbouring region shares those tables.
+    mapper.map_at(region(BLOCK, 512, Kind::Data), at + BLOCK);
+    assert_eq!(mapper.table_count(), 3);
+}
+
+#[test]
+#[should_panic(expected = "overlapping regions")]
+fn a_link_over_a_mapping_is_refused() {
+    let mut tables = pool(8);
+    let mut mapper = Mapper::<Fake>::new(&mut tables, POOL);
+    mapper.map_at(region(BLOCK, 512, Kind::Data), 3 * BLOCK);
+    mapper.link(3 * BLOCK, 0x5000_0000);
+}
+
+#[test]
+fn map_uses_the_linear_offset() {
     let world = World::new(4);
     let mut tables = pool(8);
     let mut mapper = Mapper::<Fake>::new(&mut tables, POOL);
     mapper.map(region(PAGE, 1, Kind::ReadOnly));
-    let at = <Fake as crate::arch::Arch>::virt(PAGE);
+    let at = <Fake as crate::arch::Arch>::linear(PAGE);
     assert_eq!(decode(mapper.lookup(at).unwrap()).address, PAGE);
     drop(world);
 }

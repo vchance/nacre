@@ -4,7 +4,7 @@
 use core::marker::PhantomData;
 
 use crate::arch::Arch;
-use crate::frames::Frame;
+use crate::frames::{Frame, FrameAllocator, release};
 use crate::mm::{Kind, PAGE, index};
 
 /// Root entry for program memory. The kernel maps nothing there.
@@ -36,10 +36,10 @@ pub struct AddressSpace<A: Arch> {
 
 /// # Safety
 /// `address` must be the physical address of a frame used as a page table,
-/// with no other live mutable reference to it.
+/// from the kernel pool, with no other live mutable reference to it.
 unsafe fn table<'a, A: Arch>(address: usize) -> &'a mut [u64; 512] {
-    // SAFETY: the caller's promise; the kernel sees every frame, page aligned.
-    unsafe { &mut *(A::virt(address) as *mut [u64; 512]) }
+    // SAFETY: the caller's promise; the kernel pool is mapped, page aligned.
+    unsafe { &mut *(A::kernel_virt(address) as *mut [u64; 512]) }
 }
 
 impl<A: Arch> AddressSpace<A> {
@@ -51,7 +51,7 @@ impl<A: Arch> AddressSpace<A> {
             limit: MAX_FRAMES,
             machine: PhantomData,
         };
-        space.root = space.allocate()?;
+        space.root = space.allocate_table()?;
         // SAFETY: `root` is our new frame.
         let root = unsafe { table::<A>(space.root) };
         A::prepare_user_root(root);
@@ -69,12 +69,22 @@ impl<A: Arch> AddressSpace<A> {
         self.limit = limit;
     }
 
-    fn allocate(&mut self) -> Option<usize> {
+    /// A page table frame, from the kernel pool.
+    fn allocate_table(&mut self) -> Option<usize> {
+        self.allocate(A::kernel_frames())
+    }
+
+    /// A frame for a program's page, from sandbox memory.
+    fn allocate_page(&mut self) -> Option<usize> {
+        self.allocate(A::frames())
+    }
+
+    fn allocate(&mut self, from: &FrameAllocator) -> Option<usize> {
         if self.frame_count() >= self.limit {
             return None;
         }
         let slot = self.frames.iter_mut().find(|f| f.is_none())?;
-        let frame = A::frames().allocate::<A>()?;
+        let frame = from.allocate::<A>()?;
         let address = frame.address();
         *slot = Some(frame);
         Some(address)
@@ -89,7 +99,7 @@ impl<A: Arch> AddressSpace<A> {
             // SAFETY: a table belonging to this space, borrowed only here.
             let entry = unsafe { table::<A>(current)[index(address, depth)] };
             current = if entry == 0 {
-                let next = self.allocate().ok_or(MapError::NoMemory)?;
+                let next = self.allocate_table().ok_or(MapError::NoMemory)?;
                 // SAFETY: as above.
                 unsafe { table::<A>(current)[index(address, depth)] = A::user_table_entry(next) };
                 next
@@ -103,22 +113,29 @@ impl<A: Arch> AddressSpace<A> {
         free.then_some((current, slot)).ok_or(MapError::Taken)
     }
 
-    /// Maps a new zeroed page at `address`, lets `fill` write its first
-    /// contents, and returns where the kernel sees it. `None` if out of memory
-    /// or if `address` is already mapped.
+    /// Maps a new zeroed page at `address`, and lets `fill` write its first
+    /// contents, which it reaches through the core's window. A code page is made
+    /// runnable once `fill` returns. `None` if out of memory or if `address` is
+    /// already mapped.
     pub fn map(
         &mut self,
         address: usize,
         kind: Kind,
         fill: impl FnOnce(&mut [u8]),
-    ) -> Option<usize> {
+    ) -> Option<()> {
         let (leaf, slot) = self.leaf(address).ok()?;
-        let page = self.allocate()?;
-        // SAFETY: `page` is a fresh, zeroed frame that only this space owns.
-        fill(unsafe { core::slice::from_raw_parts_mut(A::virt(page) as *mut u8, PAGE) });
+        let page = self.allocate_page()?;
+        A::with_window(0, page, |bytes| {
+            // SAFETY: `page` is a fresh, zeroed frame that only this space
+            // owns, mapped by the window at `bytes` for `PAGE` bytes.
+            fill(unsafe { core::slice::from_raw_parts_mut(bytes, PAGE) });
+            if matches!(kind, Kind::Code) {
+                A::sync_code(bytes as usize, PAGE);
+            }
+        });
         // SAFETY: a table of this space.
         unsafe { table::<A>(leaf)[slot] = A::user_leaf_entry(page, kind) };
-        Some(A::virt(page))
+        Some(())
     }
 
     /// Maps `frame`, which this space does not own, at `address`. Fails if out
@@ -177,7 +194,6 @@ impl<A: Arch> AddressSpace<A> {
             };
             let offset = at % PAGE;
             let length = (PAGE - offset).min(out.len() - done);
-            let source = A::virt(frame + offset) as *const u8;
             // The frame may be a shared memory object that a program on another
             // core writes while we read, so no reference to it may exist: a
             // `&[u8]` over memory that changes underneath is undefined
@@ -185,12 +201,14 @@ impl<A: Arch> AddressSpace<A> {
             // time, so the compiler can neither assume the bytes are stable nor
             // fuse or repeat the reads. We may see a mix of old and new bytes,
             // which is the program's own doing; nothing here relies on them.
-            for (k, byte) in out[done..done + length].iter_mut().enumerate() {
-                // SAFETY: `frame` is one of this space's frames, identity mapped,
-                // and `offset + k` is below `offset + length`, which stays inside
-                // it. `source` is derived from a raw address, never a reference.
-                *byte = unsafe { core::ptr::read_volatile(source.add(k)) };
-            }
+            A::with_window(0, frame, |page| {
+                for (k, byte) in out[done..done + length].iter_mut().enumerate() {
+                    // SAFETY: the window maps all of `frame`, and `offset + k`
+                    // is below `offset + length`, which stays inside it. The
+                    // pointer is derived from a raw address, never a reference.
+                    *byte = unsafe { core::ptr::read_volatile(page.add(offset + k)) };
+                }
+            });
             done += length;
         }
         true
@@ -205,7 +223,7 @@ impl<A: Arch> AddressSpace<A> {
 impl<A: Arch> Drop for AddressSpace<A> {
     fn drop(&mut self) {
         for frame in self.frames.iter_mut().filter_map(Option::take) {
-            A::frames().free(frame);
+            release::<A>(frame);
         }
     }
 }

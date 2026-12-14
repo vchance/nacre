@@ -154,7 +154,7 @@ fn exit_ends_the_process_and_gives_back_all_it_used() {
     assert_eq!(rig.world.log(), ["fake exited, preempted 0 times, used 0.000 ms CPU, ran on cores none"]);
     // Only the budget's own chunk remains.
     assert!(rig.frames_used() <= 2);
-    assert!(rig.world.free_count() < rig.before);
+    assert!(rig.world.kernel_free_count() < rig.kernel_before);
     rig.check();
     // The slot can be used again, and the shootdown state starts afresh.
     let q = rig.spawn(&[], budget);
@@ -1773,4 +1773,71 @@ fn fuzz(steps: &[(u8, u8, u8, u8, u8)]) {
     }
     rig.scheduler.clear();
     assert_eq!(rig.world.free_count(), rig.before);
+}
+
+#[test]
+fn write_reads_shared_memory_across_a_page_boundary_through_the_window() {
+    let (mut rig, p, _) = one(&[]);
+    let slot = BUDGET_SLOT as u64;
+    let made = rig.ok(p, call::ALLOCATE, args(slot, 2));
+    assert_eq!(rig.call(p, call::MAP, args(made[1], AT)), Outcome::Reply(OK));
+    // What another program would have written: the last bytes of page 0 and
+    // the first of page 1, put there by the test, not by the kernel.
+    let object = rig.object_in(p, made[1]).unwrap();
+    let frames: Vec<usize> = match rig.scheduler.global().objects.get(object) {
+        Some(Object::Memory { pages, .. }) => (0..pages.len()).map(|i| pages.address(i)).collect(),
+        _ => panic!("not a memory object"),
+    };
+    // SAFETY: two frames of the object, in the world's memory.
+    unsafe {
+        std::ptr::copy_nonoverlapping(b"abcd".as_ptr(), (crate::fake::host(frames[0]) + PAGE_SIZE - 4) as *mut u8, 4);
+        std::ptr::copy_nonoverlapping(b"efgh".as_ptr(), crate::fake::host(frames[1]) as *mut u8, 4);
+    }
+    let before = rig.world.window_maps();
+    assert_eq!(
+        rig.call(p, call::WRITE, args(AT + PAGE_SIZE as u64 - 4, 8)),
+        Outcome::Reply(OK)
+    );
+    assert_eq!(rig.world.output(), b"abcdefgh");
+    assert_eq!(rig.world.window_maps() - before, 2, "one window use per page");
+    rig.check();
+}
+
+#[test]
+fn an_empty_kernel_pool_fails_kernel_objects_and_leaves_sandbox_memory() {
+    use crate::arch::Arch;
+    let (mut rig, p, _) = one(&[]);
+    let slot = BUDGET_SLOT as u64;
+    let sandbox = rig.world.free_count();
+    let mut held = Vec::new();
+    while let Some(frame) = crate::fake::Fake::kernel_frames().allocate::<crate::fake::Fake>() {
+        held.push(frame);
+    }
+    // A memory object needs its list, a kernel frame; a split needs a chunk.
+    assert_eq!(rig.call(p, call::ALLOCATE, args(slot, 1)), failed(status::NO_MEMORY));
+    assert_eq!(rig.call(p, call::SPLIT, args(slot, 1)), failed(status::NO_MEMORY));
+    assert_eq!(rig.world.free_count(), sandbox, "no sandbox page was taken or lost");
+    for frame in held {
+        crate::fake::Fake::kernel_frames().free(frame);
+    }
+    rig.ok(p, call::ALLOCATE, args(slot, 1));
+    rig.check();
+}
+
+#[test]
+fn an_empty_sandbox_pool_fails_pages_and_leaves_kernel_objects() {
+    use crate::arch::Arch;
+    let (mut rig, p, _) = one(&[]);
+    let slot = BUDGET_SLOT as u64;
+    let mut held = Vec::new();
+    while let Some(frame) = crate::fake::Fake::frames().allocate::<crate::fake::Fake>() {
+        held.push(frame);
+    }
+    assert_eq!(rig.call(p, call::ALLOCATE, args(slot, 1)), failed(status::NO_MEMORY));
+    // Kernel objects need no sandbox frame.
+    rig.ok(p, call::SPLIT, args(slot, 1));
+    for frame in held {
+        crate::fake::Fake::frames().free(frame);
+    }
+    rig.check();
 }

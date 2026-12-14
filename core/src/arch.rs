@@ -11,11 +11,28 @@ pub trait Arch: 'static {
     /// The machine's number in an ELF header.
     const ELF_MACHINE: u16;
 
-    /// Where the kernel sees the physical address `physical`.
-    fn virt(physical: usize) -> usize;
+    /// Where the kernel's linear layout puts the physical address `physical`:
+    /// an address for building tables. Nothing says it is mapped; the kernel
+    /// maps only its image, the kernel pool, device registers and the windows.
+    fn linear(physical: usize) -> usize;
 
-    /// The allocator over this machine's free memory.
+    /// Where the kernel sees `physical`, a frame of the kernel pool, which it
+    /// keeps mapped. Debug builds refuse any other frame.
+    fn kernel_virt(physical: usize) -> usize;
+
+    /// Runs `f` with a pointer to the `PAGE` bytes of `physical`, a sandbox
+    /// frame, mapped in this core's window slot `slot` (0 or 1) for as long as
+    /// `f` runs, and unmapped after. This is the only way the kernel reaches a
+    /// sandbox frame. No other core can see the mapping, and `f` runs with
+    /// interrupts masked, so nothing on this core can use the slot meanwhile;
+    /// using a slot already in use is a bug. `f` must not block, and must not
+    /// keep the pointer.
+    fn with_window<R>(slot: usize, physical: usize, f: impl FnOnce(*mut u8) -> R) -> R;
+
+    /// The allocator over this machine's sandbox memory: pages programs use.
     fn frames() -> &'static FrameAllocator;
+    /// The allocator over the kernel pool: page tables, kernel objects.
+    fn kernel_frames() -> &'static FrameAllocator;
 
     /// Makes instructions just written at `address` runnable.
     fn sync_code(address: usize, length: usize);
