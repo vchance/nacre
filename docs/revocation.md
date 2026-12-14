@@ -55,6 +55,9 @@ touches is later work.
    removes it. No kernel background work.
 3. **No new limit on deriving.** Copies live in fixed tables paid for by the
    holder's domain, so their number is bounded and the work is preemptible.
+4. **`REVOKE` answers `GONE` if the capability leaves its slot mid-way**
+   (deleted, moved or reached by another revocation). The walk stops and
+   copies may remain; it never reports success while they do.
 
 ## 6. Metrics
 
