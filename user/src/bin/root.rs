@@ -1,8 +1,9 @@
 //! The root task: the one program the kernel starts (docs/domains.md, "Root
 //! task"). It holds the embedded images, the device control and a budget of all
 //! free memory. It first checks that it can lend a child an endpoint, take it
-//! back and end it, then runs the serial test driver to its end, then starts
-//! every other program and wires them together, and exits.
+//! back and end it, then that destroying the budget of a child that will not
+//! exit ends it and gives the pages back, then runs the serial test driver to
+//! its end, then starts every other program and wires them together, and exits.
 #![no_std]
 #![no_main]
 
@@ -11,13 +12,15 @@ use user::boot::Boot;
 use user::device_memory;
 use user::link::lazy::{NOWHERE, PAGE_AT};
 use user::link::lodger::{HELLO, LOAN, REPORT, TAKEN};
+use user::link::stubborn;
 #[cfg(target_arch = "x86_64")]
 use user::ports_create;
 use user::rights::{ALL, CONTROL, GRANT, READ, RECEIVE, SEND, SPEND};
 use user::spawn::{Give, Program, spawn_then};
 use user::{
     BUDGET, Error, Fault, Message, allocate, clock, create_endpoint, create_notification,
-    create_reply, delete, derive, domain_end, domain_info, end_faulted_program, fault_handler,
+    create_reply, delete, derive, destroy, domain_end, domain_info, end_faulted_program,
+    fault_handler,
     interrupt_create, map_into, println, receive, reply, resume, revoke, split,
 };
 
@@ -140,6 +143,67 @@ fn lodger(boot: &Boot) -> Result<(), &'static str> {
         return Err("the lodger did not end as ended by another");
     }
     for slot in [child, lent, loan, report, answer] {
+        delete(slot).map_err(|_| "could not delete")?;
+    }
+    Ok(())
+}
+
+/// The most pages that can be split from `budget` now: what is left of it.
+fn left(budget: u64) -> usize {
+    let (mut can, mut cannot) = (0, 1 << 32);
+    while cannot - can > 1 {
+        let middle = can + (cannot - can) / 2;
+        match split(budget, middle) {
+            Ok(slot) => {
+                let _ = delete(slot);
+                can = middle;
+            }
+            Err(_) => cannot = middle,
+        }
+    }
+    can
+}
+
+/// Starts `stubborn` on a budget of its own, which it takes from, and destroys
+/// that budget (docs/teardown.md): the program ends, its capability to it here
+/// is dead, and every page comes back.
+fn stubborn(boot: &Boot) -> Result<(), &'static str> {
+    const STUBBORN_PAGES: usize = 256;
+    let report = create_endpoint(BUDGET).map_err(|_| "no endpoint")?;
+    let answer = create_reply(BUDGET).map_err(|_| "no reply object")?;
+    // A first split makes the root task's chunk for budgets, if it has none,
+    // so that the two counts are of the same thing.
+    let before = left(BUDGET);
+    let budget = split(BUDGET, STUBBORN_PAGES).map_err(|_| "no budget")?;
+    let capabilities = [
+        give(report, stubborn::REPORT, SEND, 0),
+        give(budget, abi::BUDGET_SLOT as u64, SPEND, 0),
+    ];
+    let program = Program {
+        name: "stubborn",
+        image: boot.image("stubborn"),
+        argument: 0,
+        capabilities: &capabilities,
+    };
+    let spawned = spawn_then(&program, budget, &mut |_| {}).map_err(|_| "could not start it")?;
+    let got = receive(report, answer, 0, clock() + PATIENCE);
+    if !matches!(got, Ok(ref got) if got.message.label == stubborn::READY) {
+        return Err("stubborn did not say it was ready");
+    }
+    destroy(budget).map_err(|_| "could not destroy its budget")?;
+    if domain_info(spawned.child) != Err(Error::Gone) || destroy(budget) != Err(Error::Gone) {
+        return Err("something of stubborn is left");
+    }
+    for slot in [spawned.child, spawned.thread, budget] {
+        delete(slot).map_err(|_| "could not delete")?;
+    }
+    let after = left(BUDGET);
+    if after != before {
+        println!("root: WRONG, {before} pages before stubborn, {after} after");
+        return Err("pages did not come back");
+    }
+    println!("root: destroyed a child that would not exit; its {STUBBORN_PAGES} pages came back");
+    for slot in [report, answer] {
         delete(slot).map_err(|_| "could not delete")?;
     }
     Ok(())
@@ -305,7 +369,12 @@ fn interactive(boot: &Boot) -> Result<(), &'static str> {
     let mut capabilities = [give(INFO_SLOT as u64, INFO_SLOT as u64, READ, 0); abi::SLOTS - 1];
     capabilities[1] = give(service, user::link::shell::CONSOLE, SEND | GRANT, 0);
     let mut count = 2;
-    for (_, slot) in boot.entries() {
+    for (name, slot) in boot.entries() {
+        // The shell does not run these, and has slots for better: it keeps two
+        // for every program that runs.
+        if ["console", "shell", "devicetree"].contains(&name) {
+            continue;
+        }
         capabilities[count] = give(slot, slot, READ, 0);
         count += 1;
     }
@@ -351,6 +420,9 @@ fn main(_: usize) {
     match lodger(&boot) {
         Ok(()) => println!("root: lodger was lent an endpoint, had it revoked and was ended"),
         Err(what) => println!("root: WRONG, {what}"),
+    }
+    if let Err(what) = stubborn(&boot) {
+        println!("root: WRONG, {what}");
     }
     if let Err(what) = serial(&boot) {
         println!("root: WRONG, {what}");

@@ -7,7 +7,9 @@
 //! object, a memory object and the device control, so calls get past the first
 //! checks; device interrupts arrive between calls, and programs fault. Some
 //! have fault handlers, whose faults queue, are received and are answered,
-//! well or badly. A process
+//! well or badly. Budgets
+//! are split and destroyed, a step at a time, with other calls between. A
+//! process
 //! that blocks is skipped until a call by another wakes it, or the clock
 //! passes its deadline; the run just goes on with the others.
 //!
@@ -165,6 +167,8 @@ impl Driver {
                 assert!(self.scheduler.park(self.scheduler.id(p)).is_none());
                 self.woken(run);
             }
+            // A step of its `DESTROY` is left, taken when it is picked again.
+            After::Work(..) => {}
             After::Stop => {
                 // A thread that ended, or was stopped while it ran, is ended by
                 // the park its core makes after it has left the tables.
@@ -238,6 +242,8 @@ impl Driver {
         let child = self.held(p, Kind::Domain, seed);
         match number {
             call::DOMAIN_CREATE => args[0] = BUDGET_SLOT,
+            // A budget it split, and now and then anything else it holds.
+            call::DESTROY => args[0] = self.held(p, Kind::Other, seed >> 8).unwrap_or(args[0]),
             call::DOMAIN_GIVE => {
                 args[0] = child.unwrap_or(args[0]);
                 args[1] %= SLOTS as u64;
@@ -342,6 +348,7 @@ impl Driver {
                 left,
                 total,
                 parent,
+                ..
             }) = global.objects.get(id)
             {
                 assert!(left <= total, "a budget holds more than it was given");
@@ -409,9 +416,26 @@ fuzz_target!(|data: &[u8]| {
         if !d.scheduler.alive(p) || d.scheduler.state(p) != State::Ready {
             continue;
         }
+        // One in the middle of a `DESTROY` has no program to run: it takes
+        // its next step, after the other cores have come back, or not.
+        if d.scheduler.is_working(d.scheduler.id(p)) {
+            if mode & 1 == 0 {
+                for &t in &d.processes {
+                    if t != p {
+                        d.scheduler.interrupted(d.scheduler.id(t), false);
+                    }
+                }
+                d.collect();
+            }
+            if d.scheduler.alive(p) && d.scheduler.is_working(d.scheduler.id(p)) {
+                d.event(p, Event::Work);
+            }
+            d.check();
+            continue;
+        }
         // Mostly the real numbers (and a few past the end).
         let number = match number {
-            0..=200 => number as u64 % 35,
+            0..=200 => number as u64 % 36,
             201..=249 => 1000 + number as u64,
             _ => u64::MAX,
         };

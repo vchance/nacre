@@ -473,7 +473,10 @@ def check_shell(text, problem):
         if wrong in text:
             problems.append(f"saw '{wrong}'")
     for line in ("hog: the console was taken back", "[kernel] root exited",
-                 "[kernel] demo exited", "[kernel] hog ended by another",
+                 "[kernel] demo exited",
+                 # `end` destroys the program's budget: it goes, however it
+                 # would not.
+                 "[kernel] hog destroyed with its budget",
                  "[kernel] crash killed by its fault handler"):
         if find(text, line) < 0:
             problems.append(f"missing '{line}'")
@@ -532,7 +535,7 @@ def check(text, cores, arm=False):
         "fuzzer: survived",
         "allocating after: answered",
         "fuzzer: a call that does not exist is invalid",
-        "version: 1.4 features 0xf",
+        "version: 1.5 features 0x1f",
         # A fault handler maps the missing page and resumes, then ends it.
         "root: lazy: mapped the page it wrote to and resumed it",
         "lazy: the page is here, and holds 42",
@@ -553,6 +556,11 @@ def check(text, cores, arm=False):
         "lodger: the endpoint was taken back",
         "[kernel] lodger ended by another",
         "root: lodger was lent an endpoint, had it revoked and was ended",
+        # A child that will not exit goes with its budget, and every page it
+        # took comes back.
+        "[kernel] stubborn destroyed with its budget",
+        "root: destroyed a child that would not exit; its 256 pages came back",
+        "teardown: ",
         "root: started 13 of 13 programs",
         "[kernel] root exited",
         "all programs done, kernel still running",

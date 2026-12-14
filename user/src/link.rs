@@ -106,6 +106,13 @@ pub mod lodger {
 }
 
 /// What `root` and `lazy` share: the two addresses `lazy` writes to.
+pub mod stubborn {
+    /// The slot of the endpoint it says it is ready through, and the label.
+    pub const REPORT: u64 = 0;
+    pub const READY: u32 = 1;
+}
+
+/// Where `lazy` touches memory.
 pub mod lazy {
     /// Where it finds nothing at first, and root maps a page.
     pub const PAGE_AT: usize = 0x4000_a000_0000;

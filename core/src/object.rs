@@ -85,6 +85,12 @@ pub enum Object<A: Arch> {
         left: usize,
         total: usize,
         parent: Option<ObjectId>,
+        /// How many splits from a budget the kernel made: at most
+        /// `abi::budget::MAX_DEPTH`.
+        depth: u8,
+        /// It is being destroyed (`DESTROY`): nothing more is charged to it or
+        /// to a budget split from it.
+        dying: bool,
     },
 }
 
@@ -166,6 +172,8 @@ impl<A: Arch> Object<A> {
             left: pages,
             total: pages,
             parent: None,
+            depth: 0,
+            dying: false,
         }
     }
 
@@ -194,14 +202,24 @@ impl<A: Arch> Object<A> {
 struct Entry<A: Arch> {
     object: Object<A>,
     references: usize,
-    /// For a budget: a chunk it paid for that may have room.
-    room: Option<usize>,
+    /// For a budget: a chunk it paid for that may have room, or `NO_CHUNK`.
+    room: u32,
+    /// For a budget: the first of the chunks it paid for, a list, or
+    /// `NO_CHUNK`.
+    chunks: u32,
 }
+
+/// No chunk.
+const NO_CHUNK: u32 = u32::MAX;
+const _: () = assert!(DIRECTORIES * PER_DIRECTORY < NO_CHUNK as usize);
 
 struct Chunk<A: Arch> {
     /// The budget that paid for it; `None` for the kernel's own.
     owner: Option<ObjectId>,
     used: usize,
+    /// The next and previous chunk paid for by the same budget, or `NO_CHUNK`.
+    next: u32,
+    previous: u32,
     entries: [Option<Entry<A>>; PER_CHUNK],
 }
 
@@ -327,6 +345,7 @@ impl<A: Arch> Objects<A> {
                     left,
                     total,
                     parent,
+                    ..
                 } => {
                     // Everything charged to it holds a reference, directly or
                     // through its chunk, so has been freed and refunded by now.
@@ -367,8 +386,64 @@ impl<A: Arch> Objects<A> {
         })
     }
 
-    /// Takes `pages` from a budget. False, taking nothing, if it lacks them.
+    /// Whether `budget` is `ancestor` or was split, directly or not, from it.
+    /// False for anything but a budget. At most `MAX_DEPTH` steps.
+    pub fn within(&self, budget: ObjectId, ancestor: ObjectId) -> bool {
+        let mut next = Some(budget);
+        while let Some(id) = next {
+            let Some(Object::Budget { parent, .. }) = self.get(id) else {
+                return false;
+            };
+            if id == ancestor {
+                return true;
+            }
+            next = *parent;
+        }
+        false
+    }
+
+    /// Whether `budget`, or one it was split from, is being destroyed. False
+    /// for anything but a budget. At most `MAX_DEPTH` steps.
+    pub fn doomed(&self, budget: ObjectId) -> bool {
+        let mut next = Some(budget);
+        while let Some(Object::Budget { parent, dying, .. }) = next.and_then(|id| self.get(id)) {
+            if *dying {
+                return true;
+            }
+            next = *parent;
+        }
+        false
+    }
+
+    /// The budget that paid for `id`, whose chunk it sits in; `None` for the
+    /// kernel's own objects and for what is gone.
+    pub fn owner(&self, id: ObjectId) -> Option<ObjectId> {
+        self.chunk(id.0 / PER_CHUNK)?.owner
+    }
+
+    /// The objects `budget` paid for: the ones in its chunks, budgets split
+    /// from it among them.
+    pub fn children(&self, budget: ObjectId) -> impl Iterator<Item = ObjectId> + '_ {
+        let mut next = self.entry(budget).map_or(NO_CHUNK, |entry| entry.chunks);
+        core::iter::from_fn(move || {
+            let number = next as usize;
+            let chunk = (next != NO_CHUNK).then(|| self.chunk(number))??;
+            next = chunk.next;
+            Some((number, chunk))
+        })
+        .flat_map(|(number, chunk)| {
+            (0..PER_CHUNK)
+                .filter(|&slot| chunk.entries[slot].is_some())
+                .map(move |slot| ObjectId(number * PER_CHUNK + slot))
+        })
+    }
+
+    /// Takes `pages` from a budget. False, taking nothing, if it lacks them or
+    /// is being destroyed.
     pub fn charge(&mut self, budget: ObjectId, pages: usize) -> bool {
+        if self.doomed(budget) {
+            return false;
+        }
         match self.get_mut(budget) {
             Some(Object::Budget { left, .. }) if *left >= pages => {
                 *left -= pages;
@@ -410,17 +485,30 @@ impl<A: Arch> Objects<A> {
         self.chunk_mut(id.0 / PER_CHUNK)?.entries[id.0 % PER_CHUNK].as_mut()
     }
 
-    fn room(&mut self, owner: Option<ObjectId>) -> &mut Option<usize> {
+    fn room(&self, owner: Option<ObjectId>) -> Option<usize> {
         match owner {
-            None => &mut self.kernel_room,
-            Some(budget) => &mut self.entry_mut(budget).expect("no such budget").room,
+            None => self.kernel_room,
+            Some(budget) => {
+                let room = self.entry(budget).expect("no such budget").room;
+                (room != NO_CHUNK).then_some(room as usize)
+            }
+        }
+    }
+
+    fn set_room(&mut self, owner: Option<ObjectId>, room: Option<usize>) {
+        match owner {
+            None => self.kernel_room = room,
+            Some(budget) => {
+                self.entry_mut(budget).expect("no such budget").room =
+                    room.map_or(NO_CHUNK, |n| n as u32);
+            }
         }
     }
 
     /// Puts `object` in a chunk `owner` paid for, making one if none has room.
     /// `None`, with `object` dropped, if that fails.
     fn place(&mut self, owner: Option<ObjectId>, object: Object<A>) -> Option<ObjectId> {
-        let hint = *self.room(owner);
+        let hint = self.room(owner);
         let number = match hint.filter(|&n| {
             self.chunk(n)
                 .is_some_and(|c| c.owner == owner && c.used < PER_CHUNK)
@@ -428,7 +516,7 @@ impl<A: Arch> Objects<A> {
             Some(number) => number,
             None => {
                 let number = self.new_chunk(owner)?;
-                *self.room(owner) = Some(number);
+                self.set_room(owner, Some(number));
                 number
             }
         };
@@ -437,7 +525,8 @@ impl<A: Arch> Objects<A> {
         chunk.entries[slot] = Some(Entry {
             object,
             references: 0,
-            room: None,
+            room: NO_CHUNK,
+            chunks: NO_CHUNK,
         });
         chunk.used += 1;
         Some(ObjectId(number * PER_CHUNK + slot))
@@ -487,6 +576,8 @@ impl<A: Arch> Objects<A> {
         let chunk = FrameBox::new(Chunk {
             owner,
             used: 0,
+            next: NO_CHUNK,
+            previous: NO_CHUNK,
             entries: [const { None }; PER_CHUNK],
         });
         let Some(chunk) = chunk else {
@@ -503,8 +594,33 @@ impl<A: Arch> Objects<A> {
         self.lowest_free = number + 1;
         if let Some(budget) = owner {
             self.acquire(budget);
+            self.link(budget, number);
         }
         Some(number)
+    }
+
+    /// Puts chunk `number`, new, first in the list of `budget`'s.
+    fn link(&mut self, budget: ObjectId, number: usize) {
+        let entry = self.entry_mut(budget).expect("no such budget");
+        let head = core::mem::replace(&mut entry.chunks, number as u32);
+        self.chunk_mut(number).expect("just made").next = head;
+        if head != NO_CHUNK {
+            self.chunk_mut(head as usize).expect("listed").previous = number as u32;
+        }
+    }
+
+    /// Takes chunk `number` of `budget`'s out of its list.
+    fn unlink(&mut self, budget: ObjectId, number: usize) {
+        let chunk = self.chunk(number).expect("listed");
+        let (previous, next) = (chunk.previous, chunk.next);
+        if previous == NO_CHUNK {
+            self.entry_mut(budget).expect("no such budget").chunks = next;
+        } else {
+            self.chunk_mut(previous as usize).expect("listed").next = next;
+        }
+        if next != NO_CHUNK {
+            self.chunk_mut(next as usize).expect("listed").previous = previous;
+        }
     }
 
     /// Takes the object out of its chunk. If that empties the chunk, frees it
@@ -519,16 +635,19 @@ impl<A: Arch> Objects<A> {
         chunk.used -= 1;
         let owner = chunk.owner;
         if chunk.used > 0 {
-            *self.room(owner) = Some(number);
+            self.set_room(owner, Some(number));
             return (entry.object, None);
+        }
+        if let Some(budget) = owner {
+            self.unlink(budget, number);
         }
         let directory = self.directories[number / PER_DIRECTORY]
             .as_mut()
             .expect("chunk found above");
         directory[number % PER_DIRECTORY] = None;
         self.lowest_free = self.lowest_free.min(number);
-        if *self.room(owner) == Some(number) {
-            *self.room(owner) = None;
+        if self.room(owner) == Some(number) {
+            self.set_room(owner, None);
         }
         (entry.object, owner)
     }

@@ -70,7 +70,8 @@ pub use devices::{
 pub use efi::free_memory;
 pub use smp::{MAX_CORES, start_cores};
 pub use timer::{
-    arm_timer, disarm_timer, idle, interrupt_core, now_ns, start as start_timer, ticks,
+    arm_timer, disarm_timer, idle, interrupt_core, now_ns, poll_interrupts,
+    start as start_timer, ticks,
 };
 pub use user::{Context, run, sync_code};
 

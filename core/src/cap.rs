@@ -16,6 +16,11 @@ pub use abi::rights;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ObjectId(pub usize);
 
+/// The object of a capability whose object was destroyed. No object ever has
+/// this number, so a destroyed object's number can be used again at once without
+/// any capability left naming the newcomer.
+pub const DEAD: ObjectId = ObjectId(usize::MAX);
+
 /// What a capability names, as far as the IPC path needs to know without
 /// looking the object up: the one lock that protects an IPC object is found
 /// from the capability alone.
@@ -38,6 +43,10 @@ pub enum Kind {
     Ports,
     /// Memory or a budget: nothing the IPC path locks.
     Other,
+    /// The object was destroyed (`DESTROY`): the capability names nothing, its
+    /// `object` is `DEAD`, and every use of it but `DELETE` and `REVOKE` answers
+    /// `GONE`.
+    Dead,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

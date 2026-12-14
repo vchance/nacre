@@ -66,16 +66,26 @@ impl Boot {
                 return Err(Error::Invalid);
             }
             let at = IMAGES + i * REGION;
-            map(slot, at)?;
+            // A program that was not given the image, as the shell is not given
+            // the ones it does not run, has it as empty.
+            let mapped = match map(slot, at) {
+                Ok(()) => true,
+                Err(Error::NoCapability) => false,
+                Err(error) => return Err(error),
+            };
             // SAFETY: the two name words are part of the page above, which
             // stays mapped.
             let name = unsafe {
                 core::slice::from_raw_parts((INFO + entry * 8) as *const u8, abi::NAME_BYTES)
             };
             let name = name.split(|&b| b == 0).next().unwrap_or(&[]);
-            // SAFETY: the image was just mapped read-only for at least
-            // `length` bytes, and nothing writes it.
-            let image = unsafe { core::slice::from_raw_parts(at as *const u8, length) };
+            let image = if mapped {
+                // SAFETY: the image was just mapped read-only for at least
+                // `length` bytes, and nothing writes it.
+                unsafe { core::slice::from_raw_parts(at as *const u8, length) }
+            } else {
+                &[]
+            };
             boot.images[i] = (name, image, slot);
         }
         Ok(boot)

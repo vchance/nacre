@@ -51,6 +51,12 @@ pub struct Rig {
     /// The threads the scheduler handed to the core directly, in order,
     /// instead of queueing them (`After::Switch`).
     pub switches: Vec<usize>,
+    /// Leave a `DESTROY` after each step, for a test to carry on with `step`.
+    pub paused: bool,
+    /// Per thread: the registers of one left so.
+    working: [Option<FakeContext>; MAX_THREADS],
+    /// The last step found a thread still to stop on another core.
+    waits: bool,
 }
 
 /// The text each program holds at `USER_BASE`.
@@ -87,6 +93,9 @@ impl Rig {
             answers: [[0; WORDS]; MAX_THREADS],
             core: 0,
             switches: Vec::new(),
+            paused: false,
+            working: [None; MAX_THREADS],
+            waits: false,
         }
     }
 
@@ -242,6 +251,14 @@ impl Rig {
                 self.switched(run);
                 Outcome::Blocked
             }
+            After::Work(context, waiting) => {
+                self.working[p] = Some(context);
+                if self.paused || waiting {
+                    Outcome::Blocked
+                } else {
+                    self.finish_work(p)
+                }
+            }
             After::Stop => {
                 // Its core has switched away from its tables. Nothing else
                 // runs meanwhile in a test, so nobody woke it before. A thread
@@ -260,6 +277,49 @@ impl Rig {
         }
         self.collect();
         outcome
+    }
+
+    /// The next step of `p`'s `DESTROY`, as its core takes it: the answer once
+    /// it is done, `Ended` if the caller went with it, else `Blocked`.
+    pub fn step(&mut self, p: usize) -> Outcome {
+        let context = self.working[p].take().expect("in the middle of a DESTROY");
+        let id = self.scheduler.id(p);
+        assert!(self.scheduler.is_working(id));
+        let outcome = match self.scheduler.finish(id, context, Event::Work, self.core) {
+            After::Continue(context) => {
+                let result = context.result.expect("answered");
+                self.answers[p] = result;
+                Outcome::Reply(first_three(result))
+            }
+            After::Work(context, waiting) => {
+                self.working[p] = Some(context);
+                self.waits = waiting;
+                Outcome::Blocked
+            }
+            After::Stop => {
+                assert!(self.scheduler.park(id).is_none());
+                if self.scheduler.alive(p) {
+                    Outcome::Blocked
+                } else {
+                    Outcome::Ended
+                }
+            }
+            After::Switch(_) => panic!("a step switched"),
+        };
+        self.collect();
+        outcome
+    }
+
+    /// Steps `p`'s `DESTROY` until it is done, unless it waits for a thread
+    /// that a core holds.
+    pub fn finish_work(&mut self, p: usize) -> Outcome {
+        for _ in 0..100_000 {
+            let outcome = self.step(p);
+            if outcome != Outcome::Blocked || self.working[p].is_none() || self.waits {
+                return outcome;
+            }
+        }
+        panic!("a DESTROY that does not end");
     }
 
     /// Notes who the scheduler made runnable, and with what.
@@ -383,6 +443,7 @@ impl Rig {
                 left,
                 total,
                 parent,
+                ..
             }) = global.objects.get(id)
             {
                 assert!(left <= total, "a budget holds more than it was given");
