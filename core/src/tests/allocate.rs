@@ -59,6 +59,7 @@ impl World {
 }
 
 #[test]
+#[cfg_attr(miri, ignore = "needs more frames than the Miri rig has")]
 fn the_most_pages_take_several_steps_and_are_all_zero() {
     let mut w = world();
     // Frames that have been used: write them, then give them back.
