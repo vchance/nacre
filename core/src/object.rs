@@ -48,6 +48,15 @@ pub enum Object<A: Arch> {
     /// reads as dead once the record's generation or liveness differs, and
     /// stays until its last capability goes.
     Thread { slot: usize, generation: u64 },
+    /// A domain, named across time as a thread is: its slot and which use of
+    /// the slot it is. The domain's state is the scheduler's; `how` is how it
+    /// ended (`abi::domain::how`), kept here so that it can still be asked
+    /// after the slot has been used again.
+    Domain {
+        slot: usize,
+        generation: u64,
+        how: u64,
+    },
     /// Pages that holders with the read right can map, and the budget they
     /// were charged to, if any.
     Memory {
@@ -84,6 +93,15 @@ impl<A: Arch> Object<A> {
         Object::Thread { slot, generation }
     }
 
+    /// The domain in slot `slot`, which is the `generation`-th to use it.
+    pub fn domain(slot: usize, generation: u64) -> Self {
+        Object::Domain {
+            slot,
+            generation,
+            how: abi::domain::how::NONE,
+        }
+    }
+
     /// What kind of object this is to the IPC path, and its slot.
     pub fn ipc(&self) -> (Kind, Slot) {
         match self {
@@ -91,6 +109,7 @@ impl<A: Arch> Object<A> {
             Object::Notification(slot) => (Kind::Notification, *slot),
             Object::Reply(slot) => (Kind::Reply, *slot),
             Object::Thread { slot, .. } => (Kind::Thread, *slot as Slot),
+            Object::Domain { slot, .. } => (Kind::Domain, *slot as Slot),
             _ => (Kind::Other, 0),
         }
     }

@@ -207,7 +207,7 @@ impl fmt::Display for ExitDetail<'_> {
 
 // The system-call interface: numbers, status codes and message encoding,
 // shared with the `user` library through the `abi` crate.
-pub use abi::{MAX_ACCEPT, NO_SLOT, NO_SLOTS, NONE, call, info, kind, status};
+pub use abi::{MAX_ACCEPT, NO_SLOT, NO_SLOTS, NONE, call, domain, info, kind, status};
 const _: () = {
     assert!(WORDS == abi::ARGS);
     assert!(CAPS == abi::CAPS);
@@ -278,13 +278,26 @@ pub enum State {
     Stopping(ThreadId),
 }
 
-/// Shared memory mapped through a capability, removed when it is deleted.
+/// What a mapping goes with, besides its domain.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Tie {
+    /// Made through this capability of the domain's own table: deleting it, or
+    /// moving it away, removes the mapping.
+    Capability(u64),
+    /// Made by `MAP_INTO` in another domain, derived from a capability of the
+    /// mapper's: it is as a child of that one, which no table holds. It holds
+    /// the parent's id (`None` once there is none): deleting the parent moves
+    /// it up, `REVOKE` of an ancestor removes it, and so does the domain's end.
+    Derived(Option<u64>),
+}
+
+/// Shared memory mapped through a capability.
 #[derive(Clone, Copy)]
 pub struct Mapping {
     pub address: usize,
     pub pages: usize,
     pub object: ObjectId,
-    pub capability: u64,
+    pub tie: Tie,
 }
 
 /// What belongs to a domain apart from its capabilities and its threads:
@@ -301,6 +314,9 @@ pub struct DomainState<H: Host> {
     /// address space stays until the last of them has stopped (see
     /// `Locked::end`). Its capabilities are gone and no new thread is made.
     pub ending: bool,
+    /// The object that names it, which `DOMAIN_CREATE` made, holding a
+    /// reference; none for a domain the kernel made at boot.
+    pub object: Option<ObjectId>,
 }
 
 /// The reply object a thread waits to receive with.
@@ -434,6 +450,10 @@ fn is_thread<H: Host>(object: &Object<H>) -> bool {
     matches!(object, Object::Thread { .. })
 }
 
+fn is_domain<H: Host>(object: &Object<H>) -> bool {
+    matches!(object, Object::Domain { .. })
+}
+
 /// How many endpoints, notifications and reply objects can exist at once; a
 /// slot of each kind has a lock of its own. Small under loom, whose models
 /// build one scheduler per interleaving.
@@ -475,6 +495,9 @@ pub struct Global<H: Host> {
     pub domains: [Option<DomainState<H>>; MAX_DOMAINS],
     pub objects: Objects<H>,
     last_id: u64,
+    /// Per domain slot: how many domains have used it, counting the one there.
+    /// A domain capability names the slot and this number.
+    domain_generation: [u64; MAX_DOMAINS],
     /// How many cores take work, for spreading new domains.
     cores: usize,
     /// The domain whose thread's system call is being handled, by the core
@@ -538,6 +561,7 @@ macro_rules! scheduler_body {
                 domains: [const { None }; MAX_DOMAINS],
                 objects: Objects::new(),
                 last_id: 0,
+                domain_generation: [0; MAX_DOMAINS],
                 cores: 1,
                 current: None,
                 current_thread: None,
@@ -685,7 +709,7 @@ impl<H: Host> Scheduler<H> {
     pub fn end(&self, t: usize, why: fmt::Arguments) {
         let d = self.domain_of(t);
         let mut slow = self.lock_slow(None);
-        slow.view().end(d, why);
+        slow.view().end(d, domain::how::ENDED, why);
     }
 
     /// Ends every domain, for a reason. One ended may wake a thread of
@@ -869,7 +893,8 @@ impl<H: Host> Scheduler<H> {
                 self.metrics.fault(core, id, domain);
                 let d = self.domain_of(i);
                 let mut slow = self.lock_slow(Some(i));
-                slow.view().end(d, format_args!("killed: {fault:x?}"));
+                slow.view()
+                    .end(d, domain::how::FAULT, format_args!("killed: {fault:x?}"));
                 Flow::Ended
             }
             Event::Syscall { number, args } => {
@@ -2175,9 +2200,10 @@ impl<H: Host> Locked<'_, '_, H> {
                 *reply = ReplyObject::new();
                 self.g.reply_slots.give_back(slot);
             }
-            // A thread's record is the scheduler's, not a pool the object
-            // took a slot of: it keeps its slot until the thread ends.
-            Kind::Thread | Kind::Other => {}
+            // A thread's record and a domain's state are the scheduler's, not
+            // pools the object took a slot of: they keep their slots until the
+            // thread or domain ends.
+            Kind::Thread | Kind::Domain | Kind::Other => {}
         }
     }
 
@@ -2202,12 +2228,7 @@ impl<H: Host> Locked<'_, '_, H> {
         budget: ObjectId,
         load: impl FnOnce(&mut AddressSpace<H>) -> Result<usize, &'static str>,
     ) -> Result<usize, &'static str> {
-        let domain = self
-            .g
-            .domains
-            .iter()
-            .position(Option::is_none)
-            .ok_or("too many processes")?;
+        let domain = self.free_domain_slot().ok_or("too many processes")?;
         // Thread slots are taken from the top, and domain slots from the
         // bottom, so that the two indexes differ and a place that confuses
         // one with the other shows up in the tests.
@@ -2241,17 +2262,9 @@ impl<H: Host> Locked<'_, '_, H> {
         table
             .insert_at(BUDGET_SLOT, capability)
             .expect("checked above");
-        self.g.objects.acquire(budget);
         let root = space.root();
         let core = domain % self.g.cores;
-        self.g.domains[domain] = Some(DomainState {
-            name,
-            budget,
-            charged,
-            space,
-            mappings: [None; MAX_MAPPINGS],
-            ending: false,
-        });
+        self.install_domain(domain, name, budget, space, charged, None);
         *self.tables[domain] = table;
         // A new use of the slot: stale references to its last thread (a
         // `park` or a deadline that was still on its way) stop matching.
@@ -2265,9 +2278,6 @@ impl<H: Host> Locked<'_, '_, H> {
             ..Thread::new()
         };
         self.s.metrics.thread_started(thread, generation);
-        self.s.metrics.domain_started(domain);
-        // Cores may still cache translations of the last domain with its tag.
-        H::started(domain);
         let context = H::new_context(entry, STACK_TOP, argument);
         H::enqueue(
             core,
@@ -2282,6 +2292,43 @@ impl<H: Host> Locked<'_, '_, H> {
         Ok(thread)
     }
 
+    fn free_domain_slot(&self) -> Option<usize> {
+        self.g.domains.iter().position(Option::is_none)
+    }
+
+    /// Puts a domain with no threads in the free slot `d`: the one way a domain
+    /// is made, at boot and by `DOMAIN_CREATE`. The caller has charged
+    /// `budget` `charged` for `space`; the domain takes a reference to the
+    /// budget and to `object`. The table of the slot is empty, for the last
+    /// domain's capabilities went when it ended.
+    fn install_domain(
+        &mut self,
+        d: usize,
+        name: &'static str,
+        budget: ObjectId,
+        space: AddressSpace<H>,
+        charged: usize,
+        object: Option<ObjectId>,
+    ) {
+        self.g.objects.acquire(budget);
+        if let Some(object) = object {
+            self.g.objects.acquire(object);
+        }
+        self.g.domain_generation[d] += 1;
+        self.g.domains[d] = Some(DomainState {
+            name,
+            budget,
+            charged,
+            space,
+            mappings: [None; MAX_MAPPINGS],
+            ending: false,
+            object,
+        });
+        self.s.metrics.domain_started(d);
+        // Cores may still cache translations of the last domain with its tag.
+        H::started(d);
+    }
+
     /// Ends every domain, for a reason. A thread of one ended may wake a
     /// thread of another, which must not be queued, as its domain is ended next.
     /// Nothing runs (the caller has seen no core hold a thread), so every
@@ -2290,7 +2337,7 @@ impl<H: Host> Locked<'_, '_, H> {
         self.s.ending_all.store(true, Release);
         for d in 0..MAX_DOMAINS {
             if self.g.domains[d].is_some() {
-                self.end_domain(d, format_args!("{why}"), true);
+                self.end_domain(d, domain::how::ENDED, format_args!("{why}"), true);
             }
         }
         self.s.ending_all.store(false, Release);
@@ -2300,8 +2347,8 @@ impl<H: Host> Locked<'_, '_, H> {
     /// address space and gives its budget back what it used. If a thread of it
     /// still runs on another core, the address space stays until the last of
     /// them has stopped.
-    fn end(&mut self, d: usize, why: fmt::Arguments) {
-        self.end_domain(d, why, false);
+    fn end(&mut self, d: usize, how: u64, why: fmt::Arguments) {
+        self.end_domain(d, how, why, false);
     }
 
     /// `end`; with `nothing_runs`, no thread counts as running, whatever its
@@ -2332,16 +2379,24 @@ impl<H: Host> Locked<'_, '_, H> {
     /// begun on another core finds its table empty. (Its table's lock is held
     /// by this call now, so such a call either finished before, or finds the
     /// empty table.)
-    fn end_domain(&mut self, d: usize, why: fmt::Arguments, nothing_runs: bool) {
+    fn end_domain(&mut self, d: usize, how: u64, why: fmt::Arguments, nothing_runs: bool) {
         let s = self.s;
-        match self.g.domains[d].as_mut() {
+        let object = match self.g.domains[d].as_mut() {
             Some(domain) if !domain.ending => {
                 domain.ending = true;
                 H::log(format_args!("{} {why}", domain.name));
+                domain.object
             }
             // Already ending: its threads are marked and kicked.
             _ => return,
+        };
+        // Kept in the object, to be asked about when the domain has gone.
+        if let Some(Object::Domain { how: ended, .. }) =
+            object.and_then(|object| self.g.objects.get_mut(object))
+        {
+            *ended = how;
         }
+        s.metrics.domain_ended(how);
         // The caller's thread, if it is of this domain: its core is in the
         // kernel on this very call.
         let caller = self
@@ -2397,11 +2452,18 @@ impl<H: Host> Locked<'_, '_, H> {
             // Its tables are active here, and are about to be freed.
             H::deactivate_paging();
         }
+        // What others mapped into it, which no capability of its own took
+        // away: gone with it, and out of every core's reach before the memory
+        // can be freed.
+        self.unmap_where(d, |_| true);
         if let Some(domain) = self.g.domains[d].take() {
-            let (budget, charged) = (domain.budget, domain.charged);
+            let (budget, charged, object) = (domain.budget, domain.charged, domain.object);
             // Frees its address space.
             drop(domain);
             self.g.objects.refund(budget, charged);
+            if let Some(object) = object {
+                self.release(object);
+            }
             self.release(budget);
         }
     }
@@ -2452,15 +2514,21 @@ impl<H: Host> Locked<'_, '_, H> {
         let d = self.s.domain_of(t);
         let reply = match number {
             call::WRITE => self.write(d, a, b),
-            call::EXIT => {
-                let direct = self.s.thread(t).direct;
-                self.end(
-                    d,
-                    format_args!("exited, {}", ExitDetail(&self.s.metrics, d, direct)),
-                );
-                return Flow::Ended;
-            }
-            call::THREAD_CREATE => self.thread_create(d, a),
+            call::EXIT => return self.exit(t, d, domain::how::EXIT),
+            call::THREAD_CREATE => self.thread_create(d, a, b),
+            call::DOMAIN_CREATE => self.domain_create(d, a),
+            call::DOMAIN_GIVE => self.domain_give(d, args),
+            call::MAP_INTO => self.map_into(d, a, b, c, args[3]),
+            call::DOMAIN_END => match self.domain_running(d, a, rights::CONTROL) {
+                // Ending its own domain is `EXIT`.
+                Ok(e) if e == d => return self.exit(t, d, domain::how::EXIT),
+                Ok(e) => {
+                    self.end(e, domain::how::ENDED, format_args!("ended by another"));
+                    DONE
+                }
+                Err(status) => Err(status),
+            },
+            call::DOMAIN_INFO => self.domain_info(d, a),
             call::THREAD_START => self.thread_start(t, d, a, b, c, args[3]),
             call::THREAD_EXIT => return self.thread_exit(t, d),
             call::THREAD_STOP => match self.thread_named(d, a) {
@@ -2486,15 +2554,147 @@ impl<H: Host> Locked<'_, '_, H> {
         self.s.complete(t, reply)
     }
 
-    /// `THREAD_CREATE`: a new thread of domain `d`, stopped, paid for by the
-    /// budget in `slot`, as an endpoint is: it costs only its share of a
-    /// chunk. The thread slot is the kernel's, from the same fixed table as
-    /// every domain's threads, and no budget limits how many a program takes
-    /// (a bound per budget comes with budget teardown, as for endpoints).
-    fn thread_create(&mut self, d: usize, slot: u64) -> Reply {
+    /// Caller `t` ends its own domain `d`, as `EXIT` does; `how` says why.
+    fn exit(&mut self, t: usize, d: usize, how: u64) -> Flow {
+        let direct = self.s.thread(t).direct;
+        self.end(
+            d,
+            how,
+            format_args!("exited, {}", ExitDetail(&self.s.metrics, d, direct)),
+        );
+        Flow::Ended
+    }
+
+    /// What the domain capability in `slot` of domain `d` names: the domain's
+    /// slot, which use of the slot, and how it ended; needs `needed`.
+    fn domain_named(&self, d: usize, slot: u64, needed: Rights) -> Result<(usize, u64, u64), u64> {
+        let capability = self.capability(d, slot, needed, is_domain::<H>)?;
+        match self.g.objects.get(capability.object) {
+            Some(&Object::Domain {
+                slot,
+                generation,
+                how,
+            }) => Ok((slot, generation, how)),
+            _ => Err(status::NO_CAPABILITY),
+        }
+    }
+
+    /// The state of the domain in slot `e`, if the `generation`-th use of the
+    /// slot is still there.
+    fn domain_still(&self, e: usize, generation: u64) -> Option<&DomainState<H>> {
+        self.g.domains[e]
+            .as_ref()
+            .filter(|_| self.g.domain_generation[e] == generation)
+    }
+
+    /// The slot of the domain the capability in `slot` of domain `d` names, if
+    /// that domain can still be changed: `GONE` if it is ending or has ended.
+    ///
+    /// Why the global lock is all that changing another domain needs: none of
+    /// `DOMAIN_GIVE`, `MAP_INTO`, `THREAD_CREATE` and `DOMAIN_END` is on the
+    /// IPC path, so each runs under the global lock with every table, taken in
+    /// index order (`lock_slow`). Two tables are then held with no order of
+    /// their own to choose, the target's plain IPC calls, which take its table,
+    /// are kept out, and the domain cannot begin to end between this check and
+    /// the change.
+    fn domain_running(&self, d: usize, slot: u64, needed: Rights) -> Result<usize, u64> {
+        let (e, generation, _) = self.domain_named(d, slot, needed)?;
+        match self.domain_still(e, generation) {
+            Some(state) if !state.ending => Ok(e),
+            _ => Err(status::GONE),
+        }
+    }
+
+    /// `DOMAIN_CREATE`: a new, empty domain paid for by the budget in `slot`,
+    /// and a capability to it.
+    fn domain_create(&mut self, d: usize, slot: u64) -> Reply {
         let budget = self
             .capability(d, slot, rights::SPEND, is_budget::<H>)?
             .object;
+        if self.tables[d].is_full() {
+            return Err(status::FULL);
+        }
+        let e = self.free_domain_slot().ok_or(status::NO_MEMORY)?;
+        let space = AddressSpace::new().ok_or(status::NO_MEMORY)?;
+        let charged = space.frame_count();
+        if !self.g.objects.charge(budget, charged) {
+            return Err(status::NO_MEMORY);
+        }
+        // `install_domain` counts the slot's next use, which the object names.
+        let generation = self.g.domain_generation[e] + 1;
+        let object = match self.create_charged(d, budget, 0, |_| Some(Object::domain(e, generation)))
+        {
+            Ok(object) => object,
+            Err(status) => {
+                self.g.objects.refund(budget, charged);
+                return Err(status);
+            }
+        };
+        self.install_domain(e, "child", budget, space, charged, Some(object));
+        let capability = self.new_capability(object, rights::CONTROL | rights::READ, None);
+        // The table is not full (checked above), so this cannot fail.
+        let cap_slot = self.tables[d].insert(capability).map_err(status_of)?;
+        Ok(Some(short([status::OK, cap_slot as u64, 0, 0])))
+    }
+
+    /// `DOMAIN_GIVE`: as `DERIVE`, into a chosen slot of another domain's
+    /// table. Everything is checked before anything changes.
+    fn domain_give(&mut self, d: usize, args: [u64; WORDS]) -> Reply {
+        let [target, here, there, keep, badge, ..] = args;
+        let e = self.domain_running(d, target, rights::CONTROL)?;
+        let there = usize::try_from(there)
+            .ok()
+            .filter(|&slot| slot < cap::SLOTS)
+            .ok_or(status::INVALID)?;
+        if self.tables[e].get(there as u64).is_ok() {
+            return Err(status::FULL);
+        }
+        let capability = self.derived(d, here, keep, badge)?;
+        self.g.objects.acquire(capability.object);
+        self.note_received(&capability);
+        self.tables[e]
+            .insert_at(there, capability)
+            .map_err(status_of)?;
+        self.s.metrics.given(e);
+        DONE
+    }
+
+    /// `DOMAIN_INFO`.
+    fn domain_info(&mut self, d: usize, slot: u64) -> Reply {
+        let (e, generation, how) = self.domain_named(d, slot, rights::READ)?;
+        let (state, threads) = match self.domain_still(e, generation) {
+            Some(state) => {
+                let s = self.s;
+                let threads = threads_of(s, e)
+                    .filter(|&t| s.thread(t).state != State::Stopped)
+                    .count() as u64;
+                let state = if state.ending {
+                    domain::state::ENDING
+                } else {
+                    domain::state::RUNNING
+                };
+                (state, threads)
+            }
+            None => (domain::state::ENDED, 0),
+        };
+        Ok(Some(short([status::OK, state, threads, how])))
+    }
+
+    /// `THREAD_CREATE`: a new thread of the domain the capability in `target`
+    /// of domain `d` names (`NO_SLOT`: of `d`), stopped, paid for by the budget
+    /// in `slot`, as an endpoint is: it costs only its share of a chunk. The
+    /// thread slot is the kernel's, from the same fixed table as every domain's
+    /// threads, and no budget limits how many a program takes (a bound per
+    /// budget comes with budget teardown, as for endpoints).
+    fn thread_create(&mut self, d: usize, slot: u64, target: u64) -> Reply {
+        let budget = self
+            .capability(d, slot, rights::SPEND, is_budget::<H>)?
+            .object;
+        let e = if target == NO_SLOT {
+            d
+        } else {
+            self.domain_running(d, target, rights::CONTROL)?
+        };
         let s = self.s;
         // The global lock covers which slots are free: a slot is taken here,
         // by `spawn` and by `retire_thread`, and by nothing else. Taken from
@@ -2510,13 +2710,13 @@ impl<H: Host> Locked<'_, '_, H> {
         let capability = self.new_capability(object, rights::CONTROL, None);
         // The table is not full (`create_charged` checked), so this cannot fail.
         let cap_slot = self.tables[d].insert(capability).map_err(status_of)?;
-        let root = self.domain(d).space.root();
+        let root = self.domain(e).space.root();
         let core = s.thread(thread).last_core;
         *s.thread(thread) = Thread {
             alive: true,
             generation,
             state: State::Stopped,
-            domain: d,
+            domain: e,
             root,
             last_core: core,
             ..Thread::new()
@@ -2536,7 +2736,8 @@ impl<H: Host> Locked<'_, '_, H> {
     }
 
     /// `THREAD_START`: caller `t` of domain `d` starts the stopped thread the
-    /// capability in `slot` names, on the caller's core.
+    /// capability in `slot` names, in the thread's own domain, on the caller's
+    /// core.
     fn thread_start(
         &mut self,
         t: usize,
@@ -2555,8 +2756,10 @@ impl<H: Host> Locked<'_, '_, H> {
         }
         let user = USER_BASE as u64..USER_END as u64;
         // A stack grows down from its top, which may be the end of the space.
-        if thread.domain != d
-            || thread.state != State::Stopped
+        // The thread may be of another domain than the caller's: the thread
+        // capability is the authority. A domain that is ending has no stopped
+        // threads left, so a thread of one reads as gone above.
+        if thread.state != State::Stopped
             || !user.contains(&entry)
             || !(user.start < stack && stack <= user.end)
         {
@@ -2570,7 +2773,7 @@ impl<H: Host> Locked<'_, '_, H> {
             Run {
                 thread: id.slot,
                 generation: id.generation,
-                domain: d,
+                domain: thread.domain,
                 root: thread.root,
                 context,
             },
@@ -2591,11 +2794,7 @@ impl<H: Host> Locked<'_, '_, H> {
         if others {
             s.thread(t).dying = true;
         } else {
-            let direct = s.thread(t).direct;
-            self.end(
-                d,
-                format_args!("exited, {}", ExitDetail(&self.s.metrics, d, direct)),
-            );
+            return self.exit(t, d, domain::how::LAST_THREAD);
         }
         Flow::Ended
     }
@@ -2707,9 +2906,43 @@ impl<H: Host> Locked<'_, '_, H> {
         pack_slots(landed)
     }
 
-    /// Maps every page of a memory object, writable only with the write right.
+    /// `MAP`: `MAP_INTO` of the caller's own domain, with the read right and,
+    /// if the capability has it, the write right.
     fn map(&mut self, d: usize, slot: u64, address: u64) -> Reply {
         let capability = self.capability(d, slot, rights::READ, is_memory::<H>)?;
+        let asked = capability.rights & (rights::READ | rights::WRITE);
+        self.map_memory(d, d, capability, address, asked)
+    }
+
+    /// `MAP_INTO`: maps the memory in slot `memory` of domain `d` into the
+    /// domain `target` names.
+    fn map_into(&mut self, d: usize, target: u64, memory: u64, address: u64, asked: u64) -> Reply {
+        let e = self.domain_running(d, target, rights::CONTROL)?;
+        let capability = self.capability(d, memory, rights::READ, is_memory::<H>)?;
+        let allowed = rights::READ | rights::WRITE | rights::EXECUTE;
+        let both = rights::WRITE | rights::EXECUTE;
+        if asked & !allowed != 0 || asked & rights::READ == 0 || asked & both == both {
+            return Err(status::INVALID);
+        }
+        if capability.rights & asked != asked {
+            return Err(status::NOT_PERMITTED);
+        }
+        self.map_memory(d, e, capability, address, asked)?;
+        self.s.metrics.mapped_into(e);
+        DONE
+    }
+
+    /// Maps every page of the memory `capability` of domain `d` names into
+    /// domain `e` at `address`, writable or executable as `asked` says. The
+    /// page tables come out of the budget of `e`.
+    fn map_memory(
+        &mut self,
+        d: usize,
+        e: usize,
+        capability: Capability,
+        address: u64,
+        asked: Rights,
+    ) -> Reply {
         let object = self
             .g.objects
             .get(capability.object)
@@ -2722,15 +2955,17 @@ impl<H: Host> Locked<'_, '_, H> {
         if address % PAGE != 0 || address < USER_BASE || end > USER_END {
             return Err(status::BAD_ADDRESS);
         }
-        let kind = if capability.rights & rights::WRITE != 0 {
+        let kind = if asked & rights::WRITE != 0 {
             Access::Data
+        } else if asked & rights::EXECUTE != 0 {
+            Access::Code
         } else {
             Access::ReadOnly
         };
 
-        let budget = self.g.domains[d].as_ref().expect("no such domain").budget;
+        let budget = self.g.domains[e].as_ref().expect("no such domain").budget;
         let left = self.g.objects.left(budget);
-        let domain = self.g.domains[d].as_mut().expect("no such domain");
+        let domain = self.g.domains[e].as_mut().expect("no such domain");
         let free = domain
             .mappings
             .iter()
@@ -2742,6 +2977,11 @@ impl<H: Host> Locked<'_, '_, H> {
         let mut failed = None;
         for k in 0..pages {
             let frame = object.page_address(k);
+            if matches!(kind, Access::Code) {
+                // The memory was written as data: the instruction side must
+                // see that before anything can run it.
+                H::with_window(0, frame, |page| H::sync_code(page as usize, PAGE));
+            }
             if let Err(error) = domain.space.map_shared(address + k * PAGE, frame, kind) {
                 for done in 0..k {
                     domain.space.unmap(address + done * PAGE);
@@ -2759,19 +2999,25 @@ impl<H: Host> Locked<'_, '_, H> {
         if let Some(status) = failed {
             return Err(status);
         }
-        let domain = self.g.domains[d].as_mut().expect("no such domain");
+        let tie = if d == e {
+            Tie::Capability(capability.id)
+        } else {
+            Tie::Derived(Some(capability.id))
+        };
+        let domain = self.g.domains[e].as_mut().expect("no such domain");
         domain.mappings[free] = Some(Mapping {
             address,
             pages,
             object: capability.object,
-            capability: capability.id,
+            tie,
         });
         self.g.objects.acquire(capability.object);
         DONE
     }
 
     /// Creates a memory object of `pages` pages, paid for by the budget in
-    /// `slot`, and gives it a capability with the read and write rights.
+    /// `slot`, and gives it a capability with the read, write and execute
+    /// rights (a mapping has at most one of the last two).
     ///
     /// This runs under the global lock, and the frame allocator zeroes every
     /// frame it hands out, so a call for the most pages (`PageList::MAX`, 512)
@@ -2792,7 +3038,8 @@ impl<H: Host> Locked<'_, '_, H> {
         let object = self.create_charged(d, budget, cost, |budget| {
             Object::memory(pages, Some(budget))
         })?;
-        let capability = self.new_capability(object, rights::READ | rights::WRITE, None);
+        let all = rights::READ | rights::WRITE | rights::EXECUTE;
+        let capability = self.new_capability(object, all, None);
         let slot = self.tables[d]
             .insert(capability)
             .map_err(status_of)?;
@@ -2844,25 +3091,34 @@ impl<H: Host> Locked<'_, '_, H> {
     /// one is not permitted.
     fn derive_capability(&mut self, d: usize, slot: u64, keep: Rights, badge: u64) -> Reply {
         let source = self.tables[d].get(slot).map_err(status_of)?;
-        // A reply cannot be derived, so cannot be revoked apart from its object.
-        if source.kind == Kind::Reply {
-            return Err(status::NOT_PERMITTED);
-        }
-        if self.tables[d].is_full() {
+        if source.kind != Kind::Reply && self.tables[d].is_full() {
             return Err(status::FULL);
         }
-        let id = self.g.last_id + 1;
-        let capability = source
-            .derive_badged(id, keep, badge)
-            .ok_or(status::NOT_PERMITTED)?;
-        self.g.last_id = id;
-        self.g.objects.acquire(source.object);
+        let capability = self.derived(d, slot, keep, badge)?;
+        self.g.objects.acquire(capability.object);
         // The table is not full (checked above): the insertion cannot fail.
         self.note_received(&capability);
         let slot = self.tables[d]
             .insert(capability)
             .map_err(status_of)?;
         Ok(Some(short([status::OK, slot as u64, 0, 0])))
+    }
+
+    /// A child of the capability in `slot` of domain `d`, with the rights it
+    /// has that are in `keep`, and `badge` if that is not zero: what `DERIVE`
+    /// and `DOMAIN_GIVE` put in a table. It is not yet counted anywhere.
+    fn derived(&mut self, d: usize, slot: u64, keep: Rights, badge: u64) -> Result<Capability, u64> {
+        let source = self.tables[d].get(slot).map_err(status_of)?;
+        // A reply cannot be derived, so cannot be revoked apart from its object.
+        if source.kind == Kind::Reply {
+            return Err(status::NOT_PERMITTED);
+        }
+        let id = self.g.last_id + 1;
+        let capability = source
+            .derive_badged(id, keep, badge)
+            .ok_or(status::NOT_PERMITTED)?;
+        self.g.last_id = id;
+        Ok(capability)
     }
 
     /// Drops the capability in `slot`. What was derived from it stays, as if
@@ -2919,6 +3175,11 @@ impl<H: Host> Locked<'_, '_, H> {
         while let Some((d, s)) = self.find_descendant(root) {
             self.delete_capability(d, s);
             deleted += 1;
+        }
+        // What `MAP_INTO` derived from it in other domains: with the
+        // capabilities between gone, each is now its direct child.
+        for d in 0..MAX_DOMAINS {
+            self.unmap_where(d, |tie| tie == Tie::Derived(Some(root)));
         }
         Ok(Some(short([status::OK, deleted, 0, 0])))
     }
@@ -3004,6 +3265,13 @@ impl<H: Host> Locked<'_, '_, H> {
         for table in self.tables.iter_mut() {
             table.reparent(capability.id, capability.parent);
         }
+        for domain in self.g.domains.iter_mut().flatten() {
+            for mapping in domain.mappings.iter_mut().flatten() {
+                if mapping.tie == Tie::Derived(Some(capability.id)) {
+                    mapping.tie = Tie::Derived(capability.parent);
+                }
+            }
+        }
 
         // A thread waiting on an object its domain no longer holds would wait
         // forever. It leaves the queue before the object can go: a waiter's
@@ -3057,11 +3325,16 @@ impl<H: Host> Locked<'_, '_, H> {
 
     /// Removes every mapping domain `d` made through the capability `id`.
     fn unmap_through(&mut self, d: usize, id: u64) {
+        self.unmap_where(d, |tie| tie == Tie::Capability(id));
+    }
+
+    /// Removes every mapping of domain `d` whose tie `gone` picks.
+    fn unmap_where(&mut self, d: usize, gone: impl Fn(Tie) -> bool) {
         for k in 0..MAX_MAPPINGS {
             let Some(domain) = self.g.domains[d].as_mut() else {
                 return;
             };
-            let Some(mapping) = domain.mappings[k].filter(|m| m.capability == id) else {
+            let Some(mapping) = domain.mappings[k].filter(|m| gone(m.tie)) else {
                 continue;
             };
             for page in 0..mapping.pages {

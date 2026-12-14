@@ -171,8 +171,15 @@ ends another and returns when it has stopped, even if it ran on another core.
 `EXIT` still ends the whole program, and a fault in any thread does too. The
 `threads` program is the example: four threads of one program each call the
 echo server (the fourth client) and add to a shared counter, then it stops a
-spinning thread and exits with another still running. `VERSION` reports 1.1
-and the `THREADS` feature bit.
+spinning thread and exits with another still running.
+
+A program may make other domains (`docs/domains.md`). `DOMAIN_CREATE` (24)
+makes an empty one, paid from a budget; `DOMAIN_GIVE` (25) derives a capability
+into its table; `MAP_INTO` (26) maps memory into its space, read-only,
+read-write or read-execute; `THREAD_CREATE` takes it as its second argument
+(`NO_SLOT` for the caller's own); `DOMAIN_END` (27) ends it; and `DOMAIN_INFO`
+(28) says whether it runs and how it ended. `VERSION` reports 1.2 and the
+`THREADS` and `DOMAINS` feature bits.
 
 There is no one lock on the IPC path. `SEND`, `CALL`, `RECEIVE`, `REPLY`,
 `REPLY_RECEIVE`, `SIGNAL` and `WAIT` take the caller's capability table and the

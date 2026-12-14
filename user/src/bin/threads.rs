@@ -19,7 +19,7 @@ use user::link::echo::{DONE, DONE_REPLY, ECHO, ECHO_REPLY, MAGIC};
 use user::rights::SIGNAL;
 use user::{
     BUDGET, Error, Message, NEVER, allocate, call, clock, create_notification, derive, map,
-    println, signal, thread_create, thread_exit, thread_start, thread_stop, wait, wait_until,
+    println, signal, syscall, thread_exit, thread_start, thread_stop, wait, wait_until,
 };
 
 /// The capability slot the kernel fills in; it must match `kmain.rs`.
@@ -88,6 +88,13 @@ extern "C" fn spinner(n: usize) -> ! {
 /// Waits `nanoseconds` on a notification nobody signals.
 fn pause(never: u64, nanoseconds: u64) {
     let _ = wait_until(never, 0, clock() + nanoseconds);
+}
+
+/// A new, stopped thread of this program's own domain: `THREAD_CREATE` with
+/// `NO_SLOT` as its domain.
+fn thread_create(budget: u64) -> Result<u64, Error> {
+    let own = abi::NO_SLOT;
+    syscall(abi::call::THREAD_CREATE, [budget, own, 0, 0]).map(|[slot, _]| slot)
 }
 
 /// Starts a thread at `entry` with stack number `n` and argument `n`.

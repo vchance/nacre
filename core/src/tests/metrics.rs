@@ -37,7 +37,7 @@ fn system_calls_are_counted_by_number() {
 #[test]
 fn a_number_that_is_not_a_call_is_counted_as_unknown() {
     let (mut rig, p) = one();
-    for number in [24, 31, 99, call::RETIRED[0], u64::MAX] {
+    for number in [29, 31, 99, call::RETIRED[0], u64::MAX] {
         assert_eq!(
             rig.call(p, number, [0; 4]),
             Outcome::Reply([status::INVALID, 0, 0])
@@ -50,8 +50,8 @@ fn a_number_that_is_not_a_call_is_counted_as_unknown() {
     assert_eq!(metrics.thread_syscalls(p, u64::MAX), 4);
     assert_eq!(metrics.thread_syscalls(p, 99), 4);
     assert_eq!(metrics.thread(p).syscalls, 5);
-    assert_eq!(bucket(call::THREAD_STOP), call::THREAD_STOP as usize);
-    assert_eq!(bucket(call::THREAD_STOP + 1), UNKNOWN_CALL);
+    assert_eq!(bucket(call::DOMAIN_INFO), call::DOMAIN_INFO as usize);
+    assert_eq!(bucket(call::DOMAIN_INFO + 1), UNKNOWN_CALL);
     assert!(UNKNOWN_CALL < CALLS);
 }
 

@@ -17,7 +17,7 @@
 
 use libfuzzer_sys::arbitrary::Unstructured;
 use libfuzzer_sys::fuzz_target;
-use nacre_core::cap::{ObjectId, Rights, rights};
+use nacre_core::cap::{Kind, ObjectId, Rights, SLOTS, rights};
 use nacre_core::fake::{Fake, FakeContext, World};
 use nacre_core::object::Object;
 use nacre_core::scheduler::{
@@ -28,6 +28,7 @@ use nacre_core::space::{USER_BASE, USER_END};
 const PROCESSES: usize = 3;
 const FRAMES: usize = 2048;
 const BUDGET: usize = 200;
+const BUDGET_SLOT: u64 = abi::BUDGET_SLOT as u64;
 const AWKWARD: [u64; 20] = [
     0,
     1,
@@ -85,8 +86,9 @@ struct Driver {
 
 impl Driver {
     fn new() -> Driver {
-        let world = World::new(FRAMES);
-        let before = world.free_count();
+        // The kernel pool holds page tables and objects; both are counted.
+        let world = World::with_pool(FRAMES, FRAMES);
+        let before = world.free_count() + world.kernel_free_count();
         let mut d = Driver {
             scheduler: Box::new(Scheduler::new()),
             world,
@@ -195,6 +197,61 @@ impl Driver {
         self.collect();
     }
 
+    /// A slot of process `p` that holds a capability of `kind`, chosen by
+    /// `seed`, if it has any.
+    fn held(&self, p: usize, kind: Kind, seed: u64) -> Option<u64> {
+        let domain = self.scheduler.domain_of(p);
+        let held: Vec<u64> = (0..SLOTS as u64)
+            .filter(|&slot| {
+                self.scheduler
+                    .capability_of(domain, slot)
+                    .is_some_and(|c| c.kind == kind)
+            })
+            .collect();
+        (!held.is_empty()).then(|| held[seed as usize % held.len()])
+    }
+
+    /// Points the arguments of a call on domains at things `p` holds.
+    fn aim(&self, p: usize, number: u64, args: &mut [u64; WORDS]) {
+        if !self.scheduler.alive(p) {
+            return;
+        }
+        let seed = args[5];
+        let child = self.held(p, Kind::Domain, seed);
+        match number {
+            call::DOMAIN_CREATE => args[0] = BUDGET_SLOT,
+            call::DOMAIN_GIVE => {
+                args[0] = child.unwrap_or(args[0]);
+                args[1] %= SLOTS as u64;
+                args[2] %= SLOTS as u64 + 1;
+                args[4] %= 3;
+            }
+            call::MAP_INTO => {
+                args[0] = child.unwrap_or(args[0]);
+                // Memory and budgets are both `Other`: either may be named.
+                args[1] = self.held(p, Kind::Other, seed >> 8).unwrap_or(args[1]);
+                args[2] = USER_BASE as u64 + (args[2] % 64) * 4096;
+                let access = [
+                    abi::access::READ_ONLY,
+                    abi::access::READ_WRITE,
+                    abi::access::READ_EXECUTE,
+                    args[3],
+                ];
+                args[3] = access[(seed >> 16) as usize % access.len()];
+            }
+            call::DOMAIN_END | call::DOMAIN_INFO => args[0] = child.unwrap_or(args[0]),
+            call::THREAD_CREATE => {
+                args[0] = BUDGET_SLOT;
+                args[1] = match child {
+                    Some(child) if seed & 1 == 0 => child,
+                    _ => abi::NO_SLOT,
+                };
+            }
+            call::THREAD_START => args[0] = self.held(p, Kind::Thread, seed).unwrap_or(args[0]),
+            _ => {}
+        }
+    }
+
     /// What `Rig::check` of the unit tests checks.
     fn check(&self) {
         self.scheduler.check_waits();
@@ -224,7 +281,7 @@ impl Driver {
         }
         let kernel = global.objects.frames_used() - chunks;
         assert_eq!(
-            self.before - self.world.free_count(),
+            self.before - self.world.free_count() - self.world.kernel_free_count(),
             paid as usize + kernel + self.kernel_frames,
             "frames in use differ from what budgets paid for"
         );
@@ -276,10 +333,15 @@ fuzz_target!(|data: &[u8]| {
         }
         // Mostly the real numbers (and a few past the end).
         let number = match number {
-            0..=200 => number as u64 % 24,
+            0..=200 => number as u64 % 29,
             201..=250 => 1000 + number as u64,
             _ => u64::MAX,
         };
+        // The calls on domains get nowhere with random slots: often name a
+        // domain and a memory object the process holds, and sensible values.
+        if mode & 0x08 != 0 {
+            d.aim(p, number, &mut args);
+        }
         // Keep the process's budget and its exit rare, so runs go on.
         let ends = number == call::EXIT || number == call::THREAD_EXIT;
         if (ends || (number == call::DELETE && args[0] == 31)) && mode & 0x80 == 0 {

@@ -8,6 +8,11 @@
 //! notifications that only it can reach. Calling, sending and receiving on
 //! those would wait for ever, so it does not; waiting is safe, since it gives
 //! every wait a deadline.
+//!
+//! It makes domains too, one at a time: the only domain capabilities it can
+//! hold are to children it made, so what it ends, maps into and gives to is
+//! never itself or another program. A thread it starts in a child faults at
+//! once, which ends the child.
 #![no_std]
 #![no_main]
 
@@ -19,10 +24,16 @@ const CALLS: u32 = 50_000;
 /// The system calls it tries: everything but `EXIT` and `THREAD_EXIT`, which
 /// would end it (or, with no other thread, the program), and the two retired
 /// numbers (2 and 3), which it does try.
-// 2 and 3 are retired and 24 is past the end: they must return `INVALID`.
-const NUMBERS: [u64; 23] = [
-    0, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 23, 24,
+// 2 and 3 are retired and 29 is past the end: they must return `INVALID`.
+const NUMBERS: [u64; 28] = [
+    0, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 23, 24, 25, 26,
+    27, 28, 29,
 ];
+const DOMAIN_CREATE: u64 = abi::call::DOMAIN_CREATE;
+const DOMAIN_GIVE: u64 = abi::call::DOMAIN_GIVE;
+const MAP_INTO: u64 = abi::call::MAP_INTO;
+const DOMAIN_END: u64 = abi::call::DOMAIN_END;
+const DOMAIN_INFO: u64 = abi::call::DOMAIN_INFO;
 /// `THREAD_CREATE` and `THREAD_START`.
 const THREAD_CREATE: u64 = 20;
 const THREAD_START: u64 = 21;
@@ -106,6 +117,66 @@ extern "C" fn child(_: usize) -> ! {
     thread_exit()
 }
 
+/// Whether the child in slot `kid` has not ended.
+fn live(kid: Option<u64>) -> bool {
+    kid.is_some_and(|kid| {
+        let [status, state, ..] = syscall8(DOMAIN_INFO, [kid, 0, 0, 0, 0, 0, 0, 0]);
+        status == abi::status::OK && state != abi::domain::state::ENDED
+    })
+}
+
+/// Points most calls on domains at its child, with arguments that get past the
+/// first checks.
+fn aim(random: &mut Random, number: u64, kid: Option<u64>, args: &mut [u64; 8]) {
+    // Its own threads are made with `NO_SLOT`; one in four is made elsewhere.
+    if number == THREAD_CREATE && random.next() % 4 != 0 {
+        args[1] = abi::NO_SLOT;
+    }
+    if !(DOMAIN_CREATE..=DOMAIN_INFO).contains(&number) && number != THREAD_CREATE {
+        return;
+    }
+    if random.next() % 4 == 0 {
+        return;
+    }
+    let Some(kid) = kid else {
+        if number == DOMAIN_CREATE {
+            args[0] = BUDGET;
+        }
+        return;
+    };
+    match number {
+        DOMAIN_CREATE => args[0] = BUDGET,
+        THREAD_CREATE => {
+            args[0] = BUDGET;
+            if args[1] != abi::NO_SLOT {
+                args[1] = kid;
+            }
+        }
+        DOMAIN_GIVE => {
+            args[0] = kid;
+            args[1] = random.next() % 32;
+            args[2] = random.next() % 33;
+            args[4] = random.next() % 3;
+        }
+        MAP_INTO => {
+            args[0] = kid;
+            args[1] = random.next() % 32;
+            args[2] = USER_BASE + (random.next() % 64) * 4096;
+            args[3] = random.pick(&[
+                abi::access::READ_ONLY,
+                abi::access::READ_WRITE,
+                abi::access::READ_EXECUTE,
+                args[3],
+            ]);
+        }
+        DOMAIN_END => {
+            // Now and then, so that children last long enough to be built.
+            args[0] = if random.next() % 8 == 0 { kid } else { BUDGET };
+        }
+        _ => args[0] = kid,
+    }
+}
+
 fn main(seed: usize) {
     println!("fuzzer: making {CALLS} system calls with random arguments");
     let mut random = Random(seed as u64 | 1);
@@ -122,6 +193,9 @@ fn main(seed: usize) {
     // and `child`. Without the page, none is started.
     let (mut made, mut started) = (0u32, 0usize);
     let stacks = allocate(1).ok().filter(|&memory| map(memory, STACKS).is_ok());
+    // The slot of the capability to its latest child. Domain slots are shared
+    // by every program, so it has one live child at most.
+    let mut kid: Option<u64> = None;
     // SAFETY: x86-64 has SSE2.
     #[cfg(target_arch = "x86_64")]
     unsafe {
@@ -153,6 +227,14 @@ fn main(seed: usize) {
         }
         if number == 0 {
             args[0] = random.pick(&UNREADABLE);
+        }
+        aim(&mut random, number, kid, &mut args);
+        // A child is ended, never dropped while it lives.
+        if number == 11 && Some(args[0]) == kid && live(kid) {
+            continue;
+        }
+        if number == DOMAIN_CREATE && live(kid) {
+            continue;
         }
         let slot = 1u32
             .checked_shl(args[0] as u32)
@@ -198,13 +280,15 @@ fn main(seed: usize) {
         // receive a message, which cannot succeed here: the rest must come back
         // zero, not as the random words that went in.
         // `VERSION` gives three: the version and the features.
-        let receives = matches!(number, 14 | 16 | 18 | 19);
+        // So does `DOMAIN_INFO`: state, threads and how.
+        let receives = matches!(number, 14 | 16 | 18 | 19 | DOMAIN_INFO);
         if !receives && results[3..].iter().any(|&word| word != 0) {
             stray += 1;
         }
         match (number, result) {
             (THREAD_CREATE, Ok(())) => made += 1,
             (THREAD_START, Ok(())) => started += 1,
+            (DOMAIN_CREATE, Ok(())) => kid = Some(results[1]),
             (10, Ok(())) => own |= 1 << results[1],
             (11, Ok(_)) => own &= !slot,
             // Whatever is derived from an object of its own is as unreachable.
@@ -222,6 +306,10 @@ fn main(seed: usize) {
             Err(_) => 7,
         };
         answered[status] += 1;
+    }
+    // A child left alive would outlast it, holding a domain slot.
+    if let Some(kid) = kid {
+        let _ = syscall(DOMAIN_END, [kid, 0, 0, 0]);
     }
     // The kernel must still work for it: its budget pays for one more page.
     let after = allocate(1);

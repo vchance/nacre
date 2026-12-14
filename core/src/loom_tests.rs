@@ -1498,7 +1498,7 @@ fn two_threads(s: &Arc<Sched>, budget: ObjectId, notification: ObjectId) -> (usi
         .unwrap();
     RUNS.lock().unwrap().clear();
     let Done::Ran([status::OK, cap, ..]) =
-        syscall(s, m, 0, call::THREAD_CREATE, args([crate::scheduler::BUDGET_SLOT as u64, 0, 0, 0]))
+        syscall(s, m, 0, call::THREAD_CREATE, args([crate::scheduler::BUDGET_SLOT as u64, crate::scheduler::NO_SLOT, 0, 0]))
     else {
         panic!("no thread");
     };
@@ -1603,6 +1603,71 @@ fn loom_the_end_of_a_domain_racing_a_thread_that_finishes_on_another_core() {
         s.check_waits();
         assert!(!s.alive(t) && !s.alive(m));
         assert!(s.global().domains[d].is_none(), "freed with its last thread");
+    });
+}
+
+/// A call by thread `p` that must be answered at once with success; the word
+/// after the status.
+fn made(s: &Sched, p: usize, number: u64, a: [u64; 4]) -> u64 {
+    match syscall(s, p, 0, number, args(a)) {
+        Done::Ran([status::OK, word, ..]) => word,
+        other => panic!("call {number} gave {other:?}"),
+    }
+}
+
+/// `DOMAIN_END` of a child on one core racing a second call into the child on
+/// another: the call comes wholly first, and what it did is undone by the end,
+/// or finds the domain gone. Either way nothing of the child is left. `into` is
+/// that second call, made from the capabilities to the child, to a memory
+/// object and to a stopped thread of the child.
+fn end_against(into: fn(u64, u64, u64) -> (u64, [u64; 4])) {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    check_big(move || {
+        let (s, budget, _) = world();
+        let notification = s.create(Object::notification());
+        let (m, t, _) = two_threads(&s, budget, notification);
+        let b = crate::scheduler::BUDGET_SLOT as u64;
+        let child = made(&s, m, call::DOMAIN_CREATE, [b, 0, 0, 0]);
+        let memory = made(&s, m, call::ALLOCATE, [b, 1, 0, 0]);
+        let thread = made(&s, m, call::THREAD_CREATE, [b, child, 0, 0]);
+        let d = s.domain_of(m);
+        let object = s.capability_of(d, memory).expect("memory").object;
+        let (number, a) = into(child, memory, thread);
+        let other = {
+            let s = s.clone();
+            spawn_big(move || syscall(&s, t, 1, number, args(a)))
+        };
+        let ended = syscall(&s, m, 0, call::DOMAIN_END, args([child, 0, 0, 0]));
+        assert_eq!(ended, Done::Ran([status::OK, 0, 0, 0, 0, 0, 0, 0]));
+        let done = other.join().unwrap();
+        assert!(
+            matches!(done, Done::Ran([status::OK | status::GONE, ..])),
+            "{done:?}"
+        );
+        s.check_waits();
+        assert_eq!(s.global().domains.iter().flatten().count(), 1);
+        // No mapping keeps the memory, and no thread of the child is left.
+        assert_eq!(s.global().objects.references(object), 1);
+        assert_eq!((0..crate::scheduler::MAX_THREADS).filter(|&i| s.alive(i)).count(), 2);
+    });
+}
+
+#[test]
+fn loom_the_end_of_a_domain_racing_a_map_into_it() {
+    end_against(|child, memory, _| {
+        let address = crate::space::USER_BASE as u64;
+        (
+            call::MAP_INTO,
+            [child, memory, address, abi::access::READ_WRITE],
+        )
+    });
+}
+
+#[test]
+fn loom_the_end_of_a_domain_racing_a_thread_start_into_it() {
+    end_against(|_, _, thread| {
+        let base = crate::space::USER_BASE as u64;
+        (call::THREAD_START, [thread, base + 0x40, base + 0x1000, 0])
     });
 }
 
