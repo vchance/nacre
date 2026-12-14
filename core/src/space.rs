@@ -2,6 +2,8 @@
 //! touch, plus its own pages. Every frame it uses is freed when it is dropped.
 
 use core::marker::PhantomData;
+use core::sync::atomic::AtomicU8;
+use core::sync::atomic::Ordering::Relaxed;
 
 use crate::arch::Arch;
 use crate::frames::{Frame, FrameAllocator, release};
@@ -197,16 +199,21 @@ impl<A: Arch> AddressSpace<A> {
             // The frame may be a shared memory object that a program on another
             // core writes while we read, so no reference to it may exist: a
             // `&[u8]` over memory that changes underneath is undefined
-            // behaviour. Read it through a raw pointer, one volatile byte at a
-            // time, so the compiler can neither assume the bytes are stable nor
-            // fuse or repeat the reads. We may see a mix of old and new bytes,
-            // which is the program's own doing; nothing here relies on them.
+            // behaviour. Read it one relaxed atomic byte at a time: a plain or
+            // volatile read racing a write is a data race, and so undefined
+            // behaviour too, whereas an atomic read of memory another core
+            // writes is defined, and compiles to the same plain load. We may see
+            // a mix of old and new bytes, which is the program's own doing;
+            // nothing here relies on them.
             A::with_window(0, frame, |page| {
                 for (k, byte) in out[done..done + length].iter_mut().enumerate() {
                     // SAFETY: the window maps all of `frame`, and `offset + k`
-                    // is below `offset + length`, which stays inside it. The
-                    // pointer is derived from a raw address, never a reference.
-                    *byte = unsafe { core::ptr::read_volatile(page.add(offset + k)) };
+                    // is below `offset + length`, which stays inside it; a byte
+                    // is always aligned for `AtomicU8`, and every access to
+                    // the frame from the kernel is atomic like this one, or
+                    // made while no program can reach it.
+                    let cell = unsafe { AtomicU8::from_ptr(page.add(offset + k)) };
+                    *byte = cell.load(Relaxed);
                 }
             });
             done += length;

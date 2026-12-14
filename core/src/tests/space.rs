@@ -289,9 +289,13 @@ fn reading_a_frame_another_core_is_writing_copies_without_a_reference() {
             while !stop.load(std::sync::atomic::Ordering::Relaxed) {
                 value = value.wrapping_add(1);
                 for k in 0..64 {
-                    // SAFETY: inside the shared frame, which outlives the scope;
-                    // a raw volatile write, as a program on another core would do.
-                    unsafe { core::ptr::write_volatile((address + k) as *mut u8, value) };
+                    // SAFETY: inside the shared frame, which outlives the scope.
+                    // A program on another core writes with plain stores, which
+                    // the Rust model cannot express across the user boundary;
+                    // here the stand-in writes atomically so the test itself
+                    // has no data race.
+                    let cell = unsafe { std::sync::atomic::AtomicU8::from_ptr((address + k) as *mut u8) };
+                    cell.store(value, std::sync::atomic::Ordering::Relaxed);
                 }
             }
         });
