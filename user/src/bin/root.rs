@@ -8,7 +8,6 @@
 
 use abi::boot::{CONTROL_SLOT, INFO_SLOT};
 use user::boot::Boot;
-#[cfg(target_arch = "aarch64")]
 use user::device_memory;
 use user::link::lazy::{NOWHERE, PAGE_AT};
 use user::link::lodger::{HELLO, LOAN, REPORT, TAKEN};
@@ -218,10 +217,10 @@ fn lazy(boot: &Boot) -> Result<(), &'static str> {
 const CONSOLE_PAGES: usize = 256;
 const SHELL_PAGES: usize = 4096;
 
-/// The serial port: its registers or ports, its interrupt line and the
-/// argument the console gets, the first port (0 for registers).
+/// The serial port: its registers or ports, its interrupt line and the first
+/// port (0 for registers).
 #[cfg(target_arch = "aarch64")]
-fn serial_port(boot: &Boot) -> Result<(u64, u64, u64), &'static str> {
+fn serial_port(boot: &Boot) -> Result<(u64, u64, u16), &'static str> {
     // The console's UART, as the device tree names it.
     let tree = boot.image("devicetree");
     let (base, line) = fdt::console_uart(tree).ok_or("no serial port in the device tree")?;
@@ -232,27 +231,76 @@ fn serial_port(boot: &Boot) -> Result<(u64, u64, u64), &'static str> {
 }
 
 #[cfg(target_arch = "x86_64")]
-fn serial_port(_: &Boot) -> Result<(u64, u64, u64), &'static str> {
+fn serial_port(_: &Boot) -> Result<(u64, u64, u16), &'static str> {
     // COM1 and its ISA interrupt, which are fixed on a PC: no ACPI tables are
-    // read (docs/devices.md).
+    // read (docs/devices.md). The console finds out whether there is a port.
     const PORT: u16 = 0x3f8;
     const LINE: u64 = 4;
     let ports = ports_create(CONTROL_SLOT as u64, PORT, 8).map_err(|_| "no ports")?;
     let interrupt = interrupt_create(CONTROL_SLOT as u64, LINE).map_err(|_| "no interrupt")?;
-    Ok((ports, interrupt, u64::from(PORT)))
+    Ok((ports, interrupt, PORT))
+}
+
+/// The PS/2 keyboard: its data and command ports and its interrupt, fixed on a
+/// PC. The console finds out whether there is a controller.
+#[cfg(target_arch = "x86_64")]
+fn keyboard() -> Option<[u64; 3]> {
+    let control = CONTROL_SLOT as u64;
+    Some([
+        ports_create(control, 0x60, 1).ok()?,
+        ports_create(control, 0x64, 1).ok()?,
+        interrupt_create(control, 1).ok()?,
+    ])
+}
+
+#[cfg(target_arch = "aarch64")]
+fn keyboard() -> Option<[u64; 3]> {
+    None
 }
 
 /// Starts the console and the shell (docs/terminal.md). The shell gets the
 /// images, in the slots the boot information names, and the console.
 fn interactive(boot: &Boot) -> Result<(), &'static str> {
-    let (device, interrupt, argument) = serial_port(boot)?;
+    use user::link::console::{self, Argument};
+    let (device, interrupt, port) = serial_port(boot)?;
     let service = create_endpoint(BUDGET).map_err(|_| "no endpoint")?;
-    let capabilities = [
-        give(device, user::link::console::DEVICE, ALL, 0),
-        give(interrupt, user::link::console::INTERRUPT, CONTROL, 0),
-        give(service, user::link::console::SERVICE, RECEIVE, 0),
-    ];
-    start(boot, "console", argument, &capabilities, CONSOLE_PAGES).ok_or("no console")?;
+    let mut capabilities = [give(service, console::SERVICE, RECEIVE, 0); 7];
+    capabilities[1] = give(device, console::DEVICE, ALL, 0);
+    capabilities[2] = give(interrupt, console::INTERRUPT, CONTROL, 0);
+    let mut count = 3;
+    let mut argument = Argument {
+        port,
+        ..Argument::default()
+    };
+    // The screen, without which there is still the serial port.
+    if let Some(screen) = boot.screen
+        && let Ok(memory) = device_memory(CONTROL_SLOT as u64, screen.base, screen.pages())
+    {
+        capabilities[count] = give(memory, console::SCREEN, ALL, 0);
+        count += 1;
+        argument.width = screen.width;
+        argument.height = screen.height;
+        argument.stride = screen.stride;
+    }
+    if let Some([data, command, line]) = keyboard() {
+        for (from, to, rights) in [
+            (data, console::KEYBOARD_DATA, ALL),
+            (command, console::KEYBOARD_COMMAND, ALL),
+            (line, console::KEYBOARD_INTERRUPT, CONTROL),
+        ] {
+            capabilities[count] = give(from, to, rights, 0);
+            count += 1;
+        }
+        argument.keyboard = true;
+    }
+    start(
+        boot,
+        "console",
+        argument.pack(),
+        &capabilities[..count],
+        CONSOLE_PAGES,
+    )
+    .ok_or("no console")?;
     // The information, the console and the images.
     let mut capabilities = [give(INFO_SLOT as u64, INFO_SLOT as u64, READ, 0); abi::SLOTS - 1];
     capabilities[1] = give(service, user::link::shell::CONSOLE, SEND | GRANT, 0);

@@ -28,3 +28,6 @@ bench = false
 abi = { path = "../abi" }
 nacre-core = { path = "../core" }
 fdt = { path = "../fdt" }
+
+[target.'cfg(target_arch = "x86_64")'.dependencies]
+font = { path = "../font" }

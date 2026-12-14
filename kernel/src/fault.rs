@@ -40,6 +40,9 @@ pub enum Action {
 /// program's are returned from the arch layer's `run` as `Trap::Fault`), so all
 /// but a breakpoint are fatal.
 pub fn handle(fault: Fault, registers: &dyn fmt::Display) -> Action {
+    if !matches!(fault, Fault::Breakpoint) {
+        arch::crash();
+    }
     // A failed console write has nowhere to be reported.
     let _ = writeln!(arch::Console, "fault: {fault:x?}");
     match fault {

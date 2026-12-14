@@ -118,8 +118,8 @@ pub fn meltdown() -> &'static str {
 }
 
 pub use devices::{
-    clear_ports, device_memory_allowed, has_ports, interrupt_allowed, load_ports, mask_line,
-    ports_allowed, route_line, set_ports, unmask_line,
+    clear_ports, device_memory_allowed, device_memory_given, has_ports, interrupt_allowed,
+    load_ports, mask_line, ports_allowed, route_line, set_ports, unmask_line,
 };
 pub use paging::free_memory;
 pub use smp::{MAX_CORES, start_cores};
@@ -163,3 +163,11 @@ extern "C" fn arch_start(device_tree: usize) -> ! {
     exception::init();
     crate::kmain::kmain()
 }
+
+/// The screen a console program may be given: none, as no screen is driven.
+pub fn screen_for_programs() -> Option<[u64; 4]> {
+    None
+}
+
+/// Nothing to take back for a crash message: it goes to the serial port only.
+pub fn crash() {}

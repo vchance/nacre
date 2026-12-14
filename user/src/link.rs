@@ -114,11 +114,50 @@ pub mod lazy {
 }
 
 /// The slots of the console server's table, as `root` fills it: the serial
-/// port's registers or ports, its interrupt and the endpoint clients call.
+/// port's registers or ports, its interrupt and the endpoint clients call;
+/// then, where the machine has them, the screen and the PS/2 keyboard's two
+/// ports and interrupt. Its argument says which (`Argument`).
 pub mod console {
     pub const DEVICE: u64 = 0;
     pub const INTERRUPT: u64 = 1;
     pub const SERVICE: u64 = 2;
+    pub const SCREEN: u64 = 3;
+    pub const KEYBOARD_DATA: u64 = 4;
+    pub const KEYBOARD_COMMAND: u64 = 5;
+    pub const KEYBOARD_INTERRUPT: u64 = 6;
+
+    /// Set in the port if the keyboard's capabilities are there.
+    const KEYBOARD: usize = 1 << 15;
+
+    /// What the console is started with, in one word.
+    #[derive(Clone, Copy, Default)]
+    pub struct Argument {
+        /// The serial port's first I/O port; 0 where it has registers.
+        pub port: u16,
+        pub keyboard: bool,
+        /// The screen's size in pixels and pixels per line, each under 65536;
+        /// a width of 0 is no screen.
+        pub width: usize,
+        pub height: usize,
+        pub stride: usize,
+    }
+
+    impl Argument {
+        pub fn pack(self) -> u64 {
+            let port = usize::from(self.port) | if self.keyboard { KEYBOARD } else { 0 };
+            (port | self.width << 16 | self.height << 32 | self.stride << 48) as u64
+        }
+
+        pub fn unpack(word: usize) -> Argument {
+            Argument {
+                port: (word & (KEYBOARD - 1)) as u16,
+                keyboard: word & KEYBOARD != 0,
+                width: word >> 16 & 0xffff,
+                height: word >> 32 & 0xffff,
+                stride: word >> 48,
+            }
+        }
+    }
 }
 
 /// The shell's and what it runs.

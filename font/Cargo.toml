@@ -1,0 +1,7 @@
+[package]
+name = "font"
+version = "0.1.0"
+edition = "2024"
+description = "The bitmap font the kernel and the console program draw with."
+
+[dependencies]

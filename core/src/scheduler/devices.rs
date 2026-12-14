@@ -242,7 +242,7 @@ impl<H: Host> Locked<'_, '_, H> {
         if !H::device_memory_allowed(base as usize, bytes as usize) {
             return Err(status::NOT_PERMITTED);
         }
-        self.claim(
+        let made = self.claim(
             d,
             Claim::Memory { base, end },
             rights::READ | rights::WRITE,
@@ -251,7 +251,9 @@ impl<H: Host> Locked<'_, '_, H> {
                 pages: pages as usize,
                 slot,
             },
-        )
+        )?;
+        H::device_memory_given(base as usize, bytes as usize);
+        Ok(made)
     }
 
     /// `INTERRUPT_CREATE`.

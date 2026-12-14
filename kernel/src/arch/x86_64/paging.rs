@@ -48,13 +48,24 @@ pub fn user_table_entry(address: usize) -> u64 {
 }
 
 pub fn user_leaf_entry(address: usize, kind: Kind) -> u64 {
-    leaf_entry(address, kind, false) | USER
+    let mut entry = leaf_entry(address, kind, false) | USER;
+    // The screen is mapped write-combining (PAT entry 1, `set_pat`), not
+    // uncached: a program that scrolls writes much of it.
+    if matches!(kind, Kind::Device | Kind::DeviceReadOnly) && is_screen(address) {
+        entry &= !CACHE_DISABLE;
+    }
+    entry
+}
+
+fn is_screen(address: usize) -> bool {
+    screen::extent().is_some_and(|(start, size)| (start..start + size).contains(&address))
 }
 
 /// The frame behind a page a program can read, if `entry` maps one.
 pub fn user_frame(entry: u64) -> Option<usize> {
-    // Not device registers, which the kernel must not read for a program.
-    (entry & (PRESENT | USER | CACHE_DISABLE) == PRESENT | USER).then(|| table_address(entry))
+    // Not device memory, which the kernel must not read for a program.
+    (entry & (PRESENT | USER | CACHE_DISABLE | WRITE_THROUGH) == PRESENT | USER)
+        .then(|| table_address(entry))
 }
 
 /// The entry for a window page: kernel data, and global, so `invlpg` forgets it
@@ -100,7 +111,9 @@ pub fn kernel_entry(at: usize) -> Option<u64> {
     nacre_core::mm::lookup::<crate::machine::Hw>(tables, TABLES.get() as usize - DIRECT, at)
 }
 
-static TABLES: RawCell<[Table; 128]> = RawCell::new([Table::EMPTY; 128]);
+/// A real machine's memory map has many holes, each of which may need a table
+/// of its own.
+static TABLES: RawCell<[Table; 256]> = RawCell::new([Table::EMPTY; 256]);
 
 unsafe extern "C" {
     /// Provided by the linker: the start of the loaded PE image.
@@ -326,6 +339,11 @@ pub fn init(then: extern "sysv64" fn() -> !) -> ! {
     efi::free_ram(|start, end| {
         let (start, end) = (start.max(PAGE), end.min(FOUR_GIB));
         if start < end {
+            // Adjacent ranges, as firmware lists in pieces, are one.
+            if count > 1 && holes[count - 1].1 == start {
+                holes[count - 1].1 = end;
+                return;
+            }
             assert!(count < holes.len(), "too many memory map entries");
             holes[count] = (start, end);
             count += 1;
@@ -375,8 +393,14 @@ pub fn init(then: extern "sysv64" fn() -> !) -> ! {
     // DIRECT plus that, and the kernel continues up there before using any
     // pointer the relocation changed.
     unsafe {
-        let cr4: u64;
+        let mut cr4: u64;
         asm!("mov {}, cr4", out(reg) cr4, options(nomem, nostack));
+        // Control-flow enforcement, should firmware have turned it on, would
+        // forbid clearing CR0.WP below and fault the jumps that follow.
+        if cr4 & (1 << 23) != 0 {
+            cr4 &= !(1 << 23);
+            asm!("mov cr4, {}", in(reg) cr4, options(nostack));
+        }
         assert!(cr4 & (1 << 12) == 0, "firmware uses five-level paging");
         // Turn on no-execute (EFER.NXE) before loading tables that use it.
         asm!(
@@ -430,6 +454,7 @@ pub fn finish_move() {
 /// Per core: PCIDs, and SMEP and SMAP where the CPU has them, so the kernel can
 /// neither run nor touch program memory. Call with tag 0 loaded.
 pub fn enable_core_protections() {
+    set_pat();
     enable_tags();
     // SAFETY: CPUID, then CR4 bits the CPU reports.
     unsafe {
@@ -445,6 +470,23 @@ pub fn enable_core_protections() {
             SMAP.store(true, Relaxed);
         }
         asm!("mov {t}, cr4", "or {t}, {bits}", "mov cr4, {t}", t = out(reg) _, bits = in(reg) bits, options(nostack));
+    }
+}
+
+/// Makes entry 1 of this core's page attribute table write-combining, in place
+/// of write-through, which nothing uses: the kernel's device mappings are
+/// entry 3, uncached.
+fn set_pat() {
+    const PAT: u32 = 0x277;
+    const WRITE_COMBINING: u32 = 1;
+    // SAFETY: every x86-64 CPU has the PAT MSR; no live mapping uses the entry
+    // changed, and reloading CR3 forgets the translations made before.
+    unsafe {
+        let (low, high): (u32, u32);
+        asm!("rdmsr", in("ecx") PAT, out("eax") low, out("edx") high, options(nomem, nostack));
+        let low = low & !(0xff << 8) | WRITE_COMBINING << 8;
+        asm!("wrmsr", in("ecx") PAT, in("eax") low, in("edx") high, options(nostack));
+        asm!("mov {t}, cr3", "mov cr3, {t}", t = out(reg) _, options(nostack));
     }
 }
 

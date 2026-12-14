@@ -1,4 +1,42 @@
-//! 5x7 glyphs for ASCII space to '~': five columns each, bit 0 at the top.
+//! The bitmap font the kernel and the console program draw text with: 5x7
+//! glyphs for ASCII space to '~', five columns each, bit 0 at the top, in a
+//! cell of 6 by 9. Both draw on the same screen (docs/terminal.md), so both
+//! take the cell and its size from here.
+#![no_std]
+#![forbid(unsafe_code)]
+
+/// A character cell, before scaling.
+pub const WIDTH: usize = 6;
+pub const HEIGHT: usize = 9;
+
+/// How many pixels one dot of the font is, on a screen `pixels` wide: 2, and
+/// more on a dense laptop panel. From the width, which the kernel and the
+/// console both have whole, so both draw at one size.
+pub const fn scale(pixels: usize) -> usize {
+    let scale = pixels / 640;
+    if scale < 2 {
+        2
+    } else if scale > 4 {
+        4
+    } else {
+        scale
+    }
+}
+
+/// The dots of row `row` (0 to `HEIGHT - 1`) of the cell for `byte`: bit n is
+/// column n. A byte with no glyph is drawn as `?`.
+pub fn row(byte: u8, row: usize) -> u8 {
+    let glyph = FONT
+        .get(usize::from(byte.wrapping_sub(b' ')))
+        .unwrap_or(&FONT[usize::from(b'?' - b' ')]);
+    let mut dots = 0;
+    for (column, bits) in glyph.iter().enumerate() {
+        if row < 8 && bits & (1 << row) != 0 {
+            dots |= 1 << column;
+        }
+    }
+    dots
+}
 
 #[rustfmt::skip]
 pub const FONT: [[u8; 5]; 95] = [

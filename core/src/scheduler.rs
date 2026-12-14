@@ -149,6 +149,9 @@ pub trait Host: Arch {
     /// `base`: only registers of devices the machine knows cannot write
     /// memory, and none the kernel drives.
     fn device_memory_allowed(base: usize, bytes: usize) -> bool;
+    /// A capability for those bytes has been made: the program may draw or
+    /// write there from now on. The kernel gives up what it did with them.
+    fn device_memory_given(_base: usize, _bytes: usize) {}
     /// Whether a program may be given interrupt line `line`.
     fn interrupt_allowed(line: u32) -> bool;
     /// Whether the machine has I/O ports.

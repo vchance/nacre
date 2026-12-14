@@ -1,6 +1,7 @@
 //! The first serial port (COM1), a 16550 UART.
 
 use core::arch::asm;
+use core::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
 const PORT: u16 = 0x3f8;
 
@@ -20,8 +21,24 @@ fn read(register: u16) -> u8 {
     value
 }
 
+/// Whether there is a port: a machine without one reads all ones.
+static PRESENT: AtomicBool = AtomicBool::new(false);
+
+/// Whether the scratch register keeps what is written to it.
+fn detect() -> bool {
+    [0x5a, 0xa5].into_iter().all(|value| {
+        write(7, value);
+        read(7) == value
+    })
+}
+
 /// 115200 baud, 8 data bits, no parity, no interrupts.
 pub fn init() {
+    let present = detect();
+    PRESENT.store(present, Relaxed);
+    if !present {
+        return;
+    }
     for (register, value) in [
         (1, 0),
         (3, 0x80),
@@ -36,6 +53,9 @@ pub fn init() {
 }
 
 pub fn put(byte: u8) {
+    if !PRESENT.load(Relaxed) {
+        return;
+    }
     if byte == b'\n' {
         put(b'\r');
     }
