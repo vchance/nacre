@@ -116,7 +116,7 @@ fn loom_work_is_never_in_neither_place() {
     });
 }
 
-/// A core runs a process and caches a translation; another unmaps the page and
+/// A core runs a program of a domain and caches a translation; another unmaps the page and
 /// shoots down. Once the shootdown returns, the core must not be in the
 /// program using the old translation: it left, or it will flush on entering.
 fn shootdown_model(first_core_enters_twice: bool) {
@@ -628,7 +628,7 @@ mod machine {
         }
         fn enqueue(core: usize, run: Run<FakeContext>) {
             let result = run.context.result.unwrap_or([u64::MAX; WORDS]);
-            RUNS.lock().unwrap().push((core, run.index, result));
+            RUNS.lock().unwrap().push((core, run.thread, result));
         }
         fn output(_: &[u8]) {}
         fn log(_: core::fmt::Arguments) {}
@@ -670,7 +670,7 @@ enum Done {
     Ended,
 }
 
-/// Makes system call `number` for process `p` on `core`, and stops it as the
+/// Makes system call `number` for thread `p` on `core`, and stops it as the
 /// kernel's run loop does if it blocked.
 fn syscall(s: &Sched, p: usize, core: usize, number: u64, args: [u64; WORDS]) -> Done {
     let event = Event::Syscall { number, args };
@@ -687,7 +687,7 @@ fn syscall(s: &Sched, p: usize, core: usize, number: u64, args: [u64; WORDS]) ->
         // models can count wake-ups either way.
         After::Switch(run) => {
             let result = run.context.result.expect("handed over with a result");
-            RUNS.lock().unwrap().push((core, run.index, result));
+            RUNS.lock().unwrap().push((core, run.thread, result));
             match s.park(p) {
                 Some(run) => Done::WokenFirst(run.context.result.expect("woken with a result")),
                 None => Done::Blocked,
@@ -700,7 +700,7 @@ fn args(a: [u64; 4]) -> [u64; WORDS] {
     [a[0], a[1], a[2], a[3], 0, 0, 0, 0]
 }
 
-/// A process's `CALL` or `SEND` on its slot 0 with one data word, no capabilities.
+/// A thread's `CALL` or `SEND` on its slot 0 with one data word, no capabilities.
 fn message(label: u64, deadline: u64) -> [u64; WORDS] {
     [0, label, NONE, deadline, 11, 22, 33, 44]
 }
@@ -710,7 +710,7 @@ fn receive(e: u64, r: u64, deadline: u64) -> [u64; WORDS] {
     args([e | r << 16, 0, NONE, deadline])
 }
 
-/// How often process `p` was queued to run, by the wake-ups seen so far.
+/// How often thread `p` was queued to run, by the wake-ups seen so far.
 fn queued(p: usize) -> Vec<[u64; WORDS]> {
     RUNS.lock()
         .unwrap()
@@ -742,12 +742,11 @@ fn call_against_deletion(server_waits: bool) {
     check_big(move || {
         let (s, budget, endpoint) = world();
         let reply = s.create(Object::reply());
-        let (m, c, srv) = (0, 1, 2);
-        s.spawn_bare("m", &[(endpoint, rights::ALL)], budget).unwrap();
-        s.spawn_bare("c", &[], budget).unwrap();
-        s.spawn_bare("s", &[(reply, 0)], budget).unwrap();
-        assert_eq!(s.give(m, 0, c, rights::SEND | rights::GRANT), 0);
-        assert_eq!(s.give(m, 0, srv, rights::RECEIVE), 1);
+        let m = s.spawn_bare("m", &[(endpoint, rights::ALL)], budget).unwrap();
+        let c = s.spawn_bare("c", &[], budget).unwrap();
+        let srv = s.spawn_bare("s", &[(reply, 0)], budget).unwrap();
+        assert_eq!(s.give(s.domain_of(m), 0, s.domain_of(c), rights::SEND | rights::GRANT), 0);
+        assert_eq!(s.give(s.domain_of(m), 0, s.domain_of(srv), rights::RECEIVE), 1);
         RUNS.lock().unwrap().clear();
         if server_waits {
             assert_eq!(
@@ -825,9 +824,8 @@ fn call_against_server_end(server_waits: bool) {
     check_big(move || {
         let (s, budget, endpoint) = world();
         let reply = s.create(Object::reply());
-        let (c, srv) = (0, 1);
-        s.spawn_bare("c", &[(endpoint, rights::SEND)], budget).unwrap();
-        s.spawn_bare("s", &[(endpoint, rights::RECEIVE), (reply, 0)], budget)
+        let c = s.spawn_bare("c", &[(endpoint, rights::SEND)], budget).unwrap();
+        let srv = s.spawn_bare("s", &[(endpoint, rights::RECEIVE), (reply, 0)], budget)
             .unwrap();
         RUNS.lock().unwrap().clear();
         if server_waits {
@@ -882,9 +880,8 @@ fn loom_a_deadline_racing_the_close_of_the_endpoint() {
     check_big(|| {
         let (s, budget, endpoint) = world();
         let reply = s.create(Object::reply());
-        let (c, srv) = (0, 1);
-        s.spawn_bare("c", &[(endpoint, rights::SEND)], budget).unwrap();
-        s.spawn_bare("s", &[(endpoint, rights::RECEIVE), (reply, 0)], budget)
+        let c = s.spawn_bare("c", &[(endpoint, rights::SEND)], budget).unwrap();
+        let srv = s.spawn_bare("s", &[(endpoint, rights::RECEIVE), (reply, 0)], budget)
             .unwrap();
         RUNS.lock().unwrap().clear();
         assert_eq!(
@@ -917,9 +914,8 @@ fn loom_a_reply_racing_the_callers_deadline_on_another_core() {
     check_big(|| {
         let (s, budget, endpoint) = world();
         let reply = s.create(Object::reply());
-        let (c, srv) = (0, 1);
-        s.spawn_bare("c", &[(endpoint, rights::SEND)], budget).unwrap();
-        s.spawn_bare("s", &[(endpoint, rights::RECEIVE), (reply, 0)], budget)
+        let c = s.spawn_bare("c", &[(endpoint, rights::SEND)], budget).unwrap();
+        let srv = s.spawn_bare("s", &[(endpoint, rights::RECEIVE), (reply, 0)], budget)
             .unwrap();
         RUNS.lock().unwrap().clear();
         assert_eq!(
@@ -974,9 +970,8 @@ fn loom_a_signal_racing_a_wait_on_two_cores() {
         let s = Arc::new(Sched::new());
         let budget = s.create(Object::budget(1_000));
         let notification = s.create(Object::notification());
-        let (a, b) = (0, 1);
-        s.spawn_bare("a", &[(notification, rights::SIGNAL)], budget).unwrap();
-        s.spawn_bare("b", &[(notification, rights::WAIT)], budget).unwrap();
+        let a = s.spawn_bare("a", &[(notification, rights::SIGNAL)], budget).unwrap();
+        let b = s.spawn_bare("b", &[(notification, rights::WAIT)], budget).unwrap();
         RUNS.lock().unwrap().clear();
 
         let signaller = {
@@ -1021,10 +1016,9 @@ fn loom_two_senders_on_one_endpoint() {
     check_big(|| {
         let (s, budget, endpoint) = world();
         let reply = s.create(Object::reply());
-        let (c1, c2, srv) = (0, 1, 2);
-        s.spawn_bare("c1", &[(endpoint, rights::SEND)], budget).unwrap();
-        s.spawn_bare("c2", &[(endpoint, rights::SEND)], budget).unwrap();
-        s.spawn_bare("s", &[(endpoint, rights::RECEIVE), (reply, 0)], budget)
+        let c1 = s.spawn_bare("c1", &[(endpoint, rights::SEND)], budget).unwrap();
+        let c2 = s.spawn_bare("c2", &[(endpoint, rights::SEND)], budget).unwrap();
+        let srv = s.spawn_bare("s", &[(endpoint, rights::RECEIVE), (reply, 0)], budget)
             .unwrap();
         RUNS.lock().unwrap().clear();
         assert_eq!(
@@ -1083,9 +1077,8 @@ fn loom_a_deadline_racing_the_receive_that_takes_the_call() {
     check_big(|| {
         let (s, budget, endpoint) = world();
         let reply = s.create(Object::reply());
-        let (c, srv) = (0, 1);
-        s.spawn_bare("c", &[(endpoint, rights::SEND)], budget).unwrap();
-        s.spawn_bare("s", &[(endpoint, rights::RECEIVE), (reply, 0)], budget)
+        let c = s.spawn_bare("c", &[(endpoint, rights::SEND)], budget).unwrap();
+        let srv = s.spawn_bare("s", &[(endpoint, rights::RECEIVE), (reply, 0)], budget)
             .unwrap();
         RUNS.lock().unwrap().clear();
         assert_eq!(
@@ -1143,10 +1136,9 @@ fn loom_a_same_core_call_racing_a_call_from_another_core() {
     check_big(|| {
         let (s, budget, endpoint) = world();
         let reply = s.create(Object::reply());
-        let (c1, c2, srv) = (0, 1, 2);
-        s.spawn_bare("c1", &[(endpoint, rights::SEND)], budget).unwrap();
-        s.spawn_bare("c2", &[(endpoint, rights::SEND)], budget).unwrap();
-        s.spawn_bare("s", &[(endpoint, rights::RECEIVE), (reply, 0)], budget)
+        let c1 = s.spawn_bare("c1", &[(endpoint, rights::SEND)], budget).unwrap();
+        let c2 = s.spawn_bare("c2", &[(endpoint, rights::SEND)], budget).unwrap();
+        let srv = s.spawn_bare("s", &[(endpoint, rights::RECEIVE), (reply, 0)], budget)
             .unwrap();
         RUNS.lock().unwrap().clear();
         assert_eq!(
@@ -1195,10 +1187,9 @@ fn loom_a_same_core_reply_receive_racing_a_call_from_another_core() {
     check_big(|| {
         let (s, budget, endpoint) = world();
         let reply = s.create(Object::reply());
-        let (c1, c2, srv) = (0, 1, 2);
-        s.spawn_bare("c1", &[(endpoint, rights::SEND)], budget).unwrap();
-        s.spawn_bare("c2", &[(endpoint, rights::SEND)], budget).unwrap();
-        s.spawn_bare("s", &[(endpoint, rights::RECEIVE), (reply, 0)], budget)
+        let c1 = s.spawn_bare("c1", &[(endpoint, rights::SEND)], budget).unwrap();
+        let c2 = s.spawn_bare("c2", &[(endpoint, rights::SEND)], budget).unwrap();
+        let srv = s.spawn_bare("s", &[(endpoint, rights::RECEIVE), (reply, 0)], budget)
             .unwrap();
         RUNS.lock().unwrap().clear();
         assert_eq!(
@@ -1253,9 +1244,8 @@ fn loom_a_same_core_call_racing_the_receivers_deadline() {
     check_big(|| {
         let (s, budget, endpoint) = world();
         let reply = s.create(Object::reply());
-        let (c, srv) = (0, 1);
-        s.spawn_bare("c", &[(endpoint, rights::SEND)], budget).unwrap();
-        s.spawn_bare("s", &[(endpoint, rights::RECEIVE), (reply, 0)], budget)
+        let c = s.spawn_bare("c", &[(endpoint, rights::SEND)], budget).unwrap();
+        let srv = s.spawn_bare("s", &[(endpoint, rights::RECEIVE), (reply, 0)], budget)
             .unwrap();
         RUNS.lock().unwrap().clear();
         assert_eq!(
@@ -1301,9 +1291,8 @@ fn loom_a_same_core_reply_receive_racing_the_callers_deadline() {
     check_big(|| {
         let (s, budget, endpoint) = world();
         let reply = s.create(Object::reply());
-        let (c, srv) = (0, 1);
-        s.spawn_bare("c", &[(endpoint, rights::SEND)], budget).unwrap();
-        s.spawn_bare("s", &[(endpoint, rights::RECEIVE), (reply, 0)], budget)
+        let c = s.spawn_bare("c", &[(endpoint, rights::SEND)], budget).unwrap();
+        let srv = s.spawn_bare("s", &[(endpoint, rights::RECEIVE), (reply, 0)], budget)
             .unwrap();
         RUNS.lock().unwrap().clear();
         assert_eq!(
@@ -1352,12 +1341,11 @@ fn loom_a_same_core_reply_receive_racing_the_deletion_of_its_endpoint() {
     check_big(|| {
         let (s, budget, endpoint) = world();
         let reply = s.create(Object::reply());
-        let (m, c, srv) = (0, 1, 2);
-        s.spawn_bare("m", &[(endpoint, rights::ALL)], budget).unwrap();
-        s.spawn_bare("c", &[], budget).unwrap();
-        s.spawn_bare("s", &[(reply, 0)], budget).unwrap();
-        assert_eq!(s.give(m, 0, c, rights::SEND | rights::GRANT), 0);
-        assert_eq!(s.give(m, 0, srv, rights::RECEIVE), 1);
+        let m = s.spawn_bare("m", &[(endpoint, rights::ALL)], budget).unwrap();
+        let c = s.spawn_bare("c", &[], budget).unwrap();
+        let srv = s.spawn_bare("s", &[(reply, 0)], budget).unwrap();
+        assert_eq!(s.give(s.domain_of(m), 0, s.domain_of(c), rights::SEND | rights::GRANT), 0);
+        assert_eq!(s.give(s.domain_of(m), 0, s.domain_of(srv), rights::RECEIVE), 1);
         RUNS.lock().unwrap().clear();
         // Slot 0 of the server is the reply object, slot 1 the endpoint.
         assert_eq!(

@@ -21,7 +21,7 @@ use nacre_core::cap::{ObjectId, Rights, rights};
 use nacre_core::fake::{Fake, FakeContext, World};
 use nacre_core::object::Object;
 use nacre_core::scheduler::{
-    After, Event, MAX_PROCESSES, Run, Scheduler, State, WORDS, call, status,
+    After, Event, MAX_DOMAINS, Run, Scheduler, State, WORDS, call, status,
 };
 use nacre_core::space::{USER_BASE, USER_END};
 
@@ -79,6 +79,7 @@ struct Driver {
     before: usize,
     budgets: Vec<ObjectId>,
     kernel_frames: usize,
+    /// The thread of each program.
     processes: Vec<usize>,
 }
 
@@ -114,14 +115,14 @@ impl Driver {
                 (notification, all, 0),
                 (memory, all, 0),
             ];
-            let started = d.world.started().len();
-            d.scheduler
+            let thread = d
+                .scheduler
                 .spawn("fuzz", &program(), 7, &caps, budget)
                 .expect("spawn");
-            let index = d.world.started()[started];
             let runs = d.world.take_runs();
             assert_eq!(runs.len(), 1);
-            d.processes.push(index);
+            assert_eq!(runs[0].thread, thread);
+            d.processes.push(thread);
         }
         d
     }
@@ -158,7 +159,7 @@ impl Driver {
         }
         if let (true, Some(result)) = (is_split, answer) {
             if result[0] == status::OK {
-                let capability = self.scheduler.capability_of(p, result[1]).expect("budget");
+                let capability = self.scheduler.capability_of(self.scheduler.domain_of(p), result[1]).expect("budget");
                 self.budgets.push(capability.object);
             }
         }
@@ -167,7 +168,7 @@ impl Driver {
     }
 
     fn woken(&mut self, run: Run<FakeContext>) {
-        assert_eq!(self.scheduler.state(run.index), State::Ready);
+        assert_eq!(self.scheduler.state(run.thread), State::Ready);
         let result = run.context.result.expect("woken with a result");
         assert!(result[0] <= status::REFUSED, "woken with status {}", result[0]);
     }
@@ -190,8 +191,8 @@ impl Driver {
     fn check(&self) {
         self.scheduler.check_waits();
         let global = self.scheduler.global();
-        for process in global.processes.iter().flatten() {
-            assert_eq!(process.charged, process.space.frame_count());
+        for domain in global.domains.iter().flatten() {
+            assert_eq!(domain.charged, domain.space.frame_count());
         }
         let mut paid = 0isize;
         let mut chunks = 0usize;
@@ -236,7 +237,7 @@ fn argument(u: &mut Unstructured) -> u64 {
 fuzz_target!(|data: &[u8]| {
     let mut u = Unstructured::new(data);
     let mut d = Driver::new();
-    assert!(PROCESSES <= MAX_PROCESSES);
+    assert!(PROCESSES <= MAX_DOMAINS);
     d.check();
     while !u.is_empty() {
         let who = u.arbitrary::<u8>().unwrap_or(0) as usize % PROCESSES;

@@ -1,8 +1,9 @@
 //! Making sure no core can still use a translation for a page just unmapped
-//! from a process: which core runs each process, which cores are in a program,
-//! and which must flush before running a process again.
+//! from a domain: which core runs each domain, which cores are in a program,
+//! and which must flush before running a domain again. It is kept per domain,
+//! as translations are: while a domain has one thread, one core at most runs it.
 //!
-//! A core about to run process `p` marks itself in a program, records where `p`
+//! A core about to run domain `p` marks itself in a program, records where `p`
 //! runs, then reads and clears its bit in `flush[p]`, all sequentially
 //! consistent, as `shootdown` sets `flush[p]` and then reads where `p` runs. (It
 //! sets it with `fetch_or`, not a plain store, so that it is ordered against
@@ -20,7 +21,7 @@ use crate::sync::{seq_cst_fence, spin_hint};
 /// No core.
 pub const NOWHERE: usize = usize::MAX;
 
-pub struct Shootdown<const CORES: usize, const PROCESSES: usize> {
+pub struct Shootdown<const CORES: usize, const DOMAINS: usize> {
     /// Per core: how many times it has left a program, counted once it has
     /// switched back to the kernel's tables.
     exits: [AtomicU64; CORES],
@@ -28,22 +29,22 @@ pub struct Shootdown<const CORES: usize, const PROCESSES: usize> {
     /// back to the kernel's tables, so it then holds no stale entries for that
     /// program.
     in_user: [AtomicBool; CORES],
-    /// Per process: the core running it, or `NOWHERE`; set before it runs, so a
+    /// Per domain: the core running it, or `NOWHERE`; set before it runs, so a
     /// core unmapping its pages knows whom to interrupt.
-    running_on: [AtomicUsize; PROCESSES],
-    /// Per process: cores that must forget their cached translations for it
+    running_on: [AtomicUsize; DOMAINS],
+    /// Per domain: cores that must forget their cached translations for it
     /// before running it again, because pages were unmapped from it.
-    flush: [AtomicU64; PROCESSES],
+    flush: [AtomicU64; DOMAINS],
 }
 
-impl<const CORES: usize, const PROCESSES: usize> Shootdown<CORES, PROCESSES> {
+impl<const CORES: usize, const DOMAINS: usize> Shootdown<CORES, DOMAINS> {
     #[cfg(not(loom))]
     pub const fn new() -> Self {
         Shootdown {
             exits: [const { AtomicU64::new(0) }; CORES],
             in_user: [const { AtomicBool::new(false) }; CORES],
-            running_on: [const { AtomicUsize::new(NOWHERE) }; PROCESSES],
-            flush: [const { AtomicU64::new(0) }; PROCESSES],
+            running_on: [const { AtomicUsize::new(NOWHERE) }; DOMAINS],
+            flush: [const { AtomicU64::new(0) }; DOMAINS],
         }
     }
 
@@ -57,21 +58,21 @@ impl<const CORES: usize, const PROCESSES: usize> Shootdown<CORES, PROCESSES> {
         }
     }
 
-    /// A new process starts at `index`; cores may still cache translations of
+    /// A new domain starts at `domain`; cores may still cache translations of
     /// the last one with its tag.
-    pub fn reset(&self, index: usize) {
-        self.running_on[index].store(NOWHERE, SeqCst);
-        self.flush[index].store(u64::MAX, Relaxed);
+    pub fn reset(&self, domain: usize) {
+        self.running_on[domain].store(NOWHERE, SeqCst);
+        self.flush[domain].store(u64::MAX, Relaxed);
     }
 
-    /// Core `core` is about to enter process `index`'s program. True if it
+    /// Core `core` is about to enter a program of domain `domain`. True if it
     /// must flush its cached translations first.
-    pub fn enter(&self, core: usize, index: usize) -> bool {
+    pub fn enter(&self, core: usize, domain: usize) -> bool {
         // In this order, with `shootdown`: see above.
         self.in_user[core].store(true, SeqCst);
-        self.running_on[index].store(core, SeqCst);
+        self.running_on[domain].store(core, SeqCst);
         seq_cst_fence();
-        self.flush[index].fetch_and(!(1 << core), SeqCst) & (1 << core) != 0
+        self.flush[domain].fetch_and(!(1 << core), SeqCst) & (1 << core) != 0
     }
 
     /// Core `core` has left the program, and switched to the kernel's tables.
@@ -80,20 +81,20 @@ impl<const CORES: usize, const PROCESSES: usize> Shootdown<CORES, PROCESSES> {
         self.in_user[core].store(false, Release);
     }
 
-    /// No core runs process `index` any more.
-    pub fn stopped(&self, index: usize) {
-        self.running_on[index].store(NOWHERE, SeqCst);
+    /// No core runs domain `domain` any more.
+    pub fn stopped(&self, domain: usize) {
+        self.running_on[domain].store(NOWHERE, SeqCst);
     }
 
-    /// The core running process `index`, or `NOWHERE`.
-    pub fn running_on(&self, index: usize) -> usize {
-        self.running_on[index].load(SeqCst)
+    /// The core running domain `domain`, or `NOWHERE`.
+    pub fn running_on(&self, domain: usize) -> usize {
+        self.running_on[domain].load(SeqCst)
     }
 
-    /// Makes sure no core can still reach pages just unmapped from process
+    /// Makes sure no core can still reach pages just unmapped from domain
     /// `p`. Its core leaves the program at once, by way of `interrupt`, and
-    /// holds no stale entries after. `current` is the process whose system
-    /// call is being handled, whose core is in the kernel and needs no
+    /// holds no stale entries after. `current` is the domain whose thread's
+    /// system call is being handled, whose core is in the kernel and needs no
     /// interrupting.
     pub fn shootdown(&self, p: usize, current: Option<usize>, interrupt: impl FnOnce(usize)) {
         // Wherever it runs next, it forgets the old translations first.
@@ -114,7 +115,7 @@ impl<const CORES: usize, const PROCESSES: usize> Shootdown<CORES, PROCESSES> {
     }
 }
 
-impl<const CORES: usize, const PROCESSES: usize> Default for Shootdown<CORES, PROCESSES> {
+impl<const CORES: usize, const DOMAINS: usize> Default for Shootdown<CORES, DOMAINS> {
     fn default() -> Self {
         Self::new()
     }

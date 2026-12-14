@@ -104,7 +104,7 @@ fn revoking_the_servers_capability_closes_the_endpoint_when_the_last_goes() {
     // `o` made the endpoint and holds the root; the server holds a child.
     let o = process(&mut rig, &[(endpoint, rights::ALL)]);
     let s = process(&mut rig, &[]);
-    let given = rig.scheduler.give(o, 0, s, rights::RECEIVE);
+    let given = rig.scheduler.give(rig.domain(o), 0, rig.domain(s), rights::RECEIVE);
     assert_eq!(given, 1, "after its reply object");
     let (a, b) = queue(&mut rig, endpoint);
     // The server's is revoked; `o` still can receive, so the endpoint stays.
@@ -190,8 +190,8 @@ fn a_receiver_waiting_with_only_a_send_capability_left_is_woken() {
     let receiving = rig.ok(o, call::DERIVE, [0, rights::RECEIVE, 0, 0])[1];
     let s = process(&mut rig, &[]);
     let (to_receive, to_send) = (
-        rig.scheduler.give(o, receiving, s, rights::RECEIVE),
-        rig.scheduler.give(o, 0, s, rights::SEND),
+        rig.scheduler.give(rig.domain(o), receiving, rig.domain(s), rights::RECEIVE),
+        rig.scheduler.give(rig.domain(o), 0, rig.domain(s), rights::SEND),
     );
     assert_eq!((to_receive, to_send), (1, 2));
     assert_eq!(rig.call(s, call::RECEIVE, [to_receive, 0, 0, NEVER]), Outcome::Blocked);

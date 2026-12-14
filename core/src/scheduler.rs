@@ -1,18 +1,27 @@
-//! Processes, their system calls, and the state machine that wakes them:
-//! everything the scheduler decides, apart from what needs the hardware.
+//! Domains and threads, their system calls, and the state machine that wakes
+//! them: everything the scheduler decides, apart from what needs the hardware.
 //! Portable, so it builds for the host and its tests drive it with fake
-//! processes.
+//! programs.
+//!
+//! Two indexes are kept apart throughout. A domain index `d` (`MAX_DOMAINS`)
+//! names what isolates: a capability table, an address space, its mappings and
+//! budget, a TLB tag. A thread index `t` (`MAX_THREADS`) names what runs and
+//! waits: registers, state, wait links, epochs, deadlines and run-queue
+//! entries. A thread belongs to one domain (`Thread::domain`), and every
+//! capability lookup for a call made by a thread uses that domain. For now each
+//! domain has exactly one thread, created when the domain is spawned
+//! (docs/threads.md).
 //!
 //! The kernel keeps what only a machine can do: running a program, its page
 //! tables, the timer, sleeping cores, the console. It reaches them through
 //! `Host`, which says what this code needs and nothing more, so that a test can
 //! stand in for all of it.
 //!
-//! A runnable process's saved registers travel with it in a queue; a blocked
+//! A runnable thread's saved registers travel with it in a queue; a blocked
 //! one's stay in its thread record.
 //!
 //! Locks: the IPC calls (`SEND`, `CALL`, `RECEIVE`, `REPLY`, `REPLY_RECEIVE`,
-//! `SIGNAL`, `WAIT`) take their caller's capability table and the locks of the
+//! `SIGNAL`, `WAIT`) take their caller's domain's capability table and the locks of the
 //! endpoint, notification and reply objects they name, and nothing global; every
 //! other call, and an IPC call that moves capabilities, takes the global lock and
 //! every table. The order, outermost first, is in `sync::rank` and
@@ -44,13 +53,17 @@ use crate::sync::atomic::{AtomicBool, AtomicU64};
 use crate::sync::{Guard, SpinLock, array_of, rank};
 use crate::timer::NEVER;
 
+/// How many domains there can be: capability tables, address spaces, TLB tags.
 /// Small under loom, whose models take every lock of every domain.
-pub const MAX_PROCESSES: usize = if cfg!(loom) { 4 } else { 16 };
+pub const MAX_DOMAINS: usize = if cfg!(loom) { 4 } else { 16 };
+/// How many threads there can be: wait links, timer entries, run-queue entries.
+/// Small under loom, whose models build one scheduler per interleaving.
+pub const MAX_THREADS: usize = if cfg!(loom) { 4 } else { 64 };
 /// How many words a system call takes and returns: every call has room for
 /// eight of each, and takes the ones it needs.
 pub const WORDS: usize = 8;
 const MAX_MAPPINGS: usize = 16;
-/// Where every process finds a capability to its own budget, which pays for
+/// Where every domain finds a capability to its own budget, which pays for
 /// its address space and anything it allocates.
 pub const BUDGET_SLOT: usize = cap::SLOTS - 1;
 const STACK_PAGES: usize = 4;
@@ -61,7 +74,7 @@ const MAX_WRITE: usize = 256;
 /// associated function, as in `Arch`: there is one kernel, and the scheduler
 /// is generic over it rather than holding it.
 pub trait Host: Arch {
-    /// A program's saved registers.
+    /// A thread's saved registers.
     type Context;
     /// What a program did wrong, as the hardware reported it, for the log.
     type Fault: fmt::Debug;
@@ -74,48 +87,51 @@ pub trait Host: Arch {
     /// Sets the eight values the program's system call returns, the status
     /// first.
     fn set_result(context: &mut Self::Context, values: [u64; WORDS]);
-    /// Puts a runnable process on `core`'s queue.
+    /// Puts a runnable thread on `core`'s queue.
     fn enqueue(core: usize, run: Run<Self::Context>);
     /// Prints what a program asked to have written.
     fn output(text: &[u8]);
     /// Logs a line about the kernel's doing.
     fn log(message: fmt::Arguments);
-    /// Stops using the tables of the process whose system call is being
+    /// Stops using the tables of the domain whose system call is being
     /// handled, which are about to be freed.
     fn deactivate_paging();
-    /// Pages were just unmapped from `process`: makes sure no core can still
-    /// reach them. `current` is the process whose system call is being
+    /// Pages were just unmapped from `domain`: makes sure no core can still
+    /// reach them. `current` is the domain whose thread's system call is being
     /// handled, on this core. See `Shootdown`.
-    fn unmapped(process: usize, current: Option<usize>);
-    /// A new process starts at `index`: forgets what the last one there left.
-    fn started(index: usize);
-    /// Says how process `index` ran, for the line logged when it exits.
-    fn exit_detail(index: usize, out: &mut dyn fmt::Write) -> fmt::Result;
+    fn unmapped(domain: usize, current: Option<usize>);
+    /// A new domain starts at `domain`: forgets what the last one there left.
+    fn started(domain: usize);
+    /// Says how domain `domain` ran, for the line logged when it exits.
+    fn exit_detail(domain: usize, out: &mut dyn fmt::Write) -> fmt::Result;
     /// The monotonic clock, in nanoseconds. It never goes back, and every core
     /// sees the same one.
     fn now() -> u64;
-    /// Process `thread`, which blocked on `core` in the wait numbered `epoch`,
+    /// Thread `thread`, which blocked on `core` in the wait numbered `epoch`,
     /// is to be woken at `deadline` if nothing has by then: the host calls
     /// `Scheduler::timeout` with the same `thread` and `epoch` once the time
     /// has come, on any core, and need not take the entry back.
     fn deadline(core: usize, thread: usize, epoch: u64, deadline: u64);
 }
 
-/// What brought a process back to the kernel, apart from the timer, which is
+/// What brought a thread back to the kernel, apart from the timer, which is
 /// handled without the scheduler's lock.
 pub enum Event<F> {
     Fault(F),
     Syscall { number: u64, args: [u64; WORDS] },
 }
 
-/// A runnable process.
+/// A runnable thread: `thread` is what the scheduler knows it by, and `domain`
+/// is what the core needs to run it (its TLB tag and shootdown record) and
+/// `root` its address space's page-table root.
 pub struct Run<C> {
-    pub index: usize,
+    pub thread: usize,
+    pub domain: usize,
     pub root: usize,
     pub context: C,
 }
 
-/// What a core does after handling a process's system call or fault.
+/// What a core does after handling a thread's system call or fault.
 pub enum After<C> {
     /// It may run on.
     Continue(C),
@@ -129,9 +145,9 @@ pub enum After<C> {
     Stop,
 }
 
-/// Prints `Host::exit_detail`, and how many times the process's calls were
-/// handed straight to their partner (see `Scheduler::handoff`), so it can sit
-/// in a log line.
+/// Prints `Host::exit_detail` of a domain, and how many times its thread's
+/// calls were handed straight to their partner (see `Scheduler::handoff`), so
+/// it can sit in a log line.
 struct ExitDetail<H>(usize, u64, PhantomData<H>);
 
 impl<H: Host> fmt::Display for ExitDetail<H> {
@@ -194,7 +210,7 @@ const DONE: Reply = Ok(Some([status::OK, 0, 0, 0, 0, 0, 0, 0]));
 
 pub use crate::ipc::Transfer;
 
-/// What a process is doing, as far as who can wake it goes. Whoever it waits
+/// What a thread is doing, as far as who can wake it goes. Whoever it waits
 /// for is queued on the object, in `Scheduler::threads`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum State {
@@ -217,9 +233,9 @@ pub struct Mapping {
     pub capability: u64,
 }
 
-/// What belongs to a process apart from its capabilities and its thread:
+/// What belongs to a domain apart from its capabilities and its threads:
 /// its address space and what pays for it. Under the global lock.
-pub struct Process<H: Host> {
+pub struct DomainState<H: Host> {
     pub name: &'static str,
     /// Pays for its address space; holds a reference.
     pub budget: ObjectId,
@@ -236,9 +252,9 @@ struct Armed {
     slot: Slot,
 }
 
-/// A process's thread: what a waker needs to make it run again. Its own lock,
-/// below every object's, so that a wake-up can be made while holding the lock
-/// of the object the thread waited on.
+/// A thread: what a waker needs to make it run again. Its own lock, below every
+/// object's, so that a wake-up can be made while holding the lock of the object
+/// the thread waited on.
 struct Thread<C> {
     state: State,
     /// Whether it waits with a deadline, which will wake it.
@@ -253,9 +269,12 @@ struct Thread<C> {
     context: Option<C>,
     /// The core it last ran on, whose queue it goes back to when woken.
     last_core: usize,
-    /// Its address space's root, for the `Run` it is queued as.
+    /// The domain it belongs to: whose capabilities its calls use, and whose
+    /// address space it runs in. Set when the thread is made.
+    domain: usize,
+    /// Its domain's address space's root, for the `Run` it is queued as.
     root: usize,
-    /// There is a process.
+    /// There is a thread.
     alive: bool,
     /// Its core has finished stopping it (see `Scheduler::park`): the waker
     /// that finds it set puts it on a queue.
@@ -275,6 +294,7 @@ impl<C> Thread<C> {
             flags: 0,
             context: None,
             last_core: 0,
+            domain: 0,
             root: 0,
             alive: false,
             parked: false,
@@ -284,19 +304,17 @@ impl<C> Thread<C> {
     }
 }
 
-/// What belongs to one process's domain and is locked apart from the rest:
-/// its capability table, and its thread.
-struct Domain<C> {
+/// What belongs to a domain and is locked apart from the rest: its capability
+/// table.
+struct Domain {
     caps: SpinLock<cap::Table>,
-    thread: SpinLock<Thread<C>>,
 }
 
-impl<C> Domain<C> {
+impl Domain {
     #[cfg(not(loom))]
     const fn new() -> Self {
         Domain {
             caps: SpinLock::new(cap::Table::new()),
-            thread: SpinLock::new(Thread::new()),
         }
     }
 
@@ -304,7 +322,6 @@ impl<C> Domain<C> {
     fn new() -> Self {
         Domain {
             caps: SpinLock::new(cap::Table::new()),
-            thread: SpinLock::new(Thread::new()),
         }
     }
 }
@@ -352,16 +369,16 @@ impl<const N: usize> Slots<N> {
 }
 
 /// Everything that is not a plain IPC call needs this lock, and what it
-/// guards: the processes' address spaces, the objects and what they cost,
+/// guards: the domains' address spaces, the objects and what they cost,
 /// and which IPC slots are in use. It is the outermost lock.
 pub struct Global<H: Host> {
-    pub processes: [Option<Process<H>>; MAX_PROCESSES],
+    pub domains: [Option<DomainState<H>>; MAX_DOMAINS],
     pub objects: Objects<H>,
     last_id: u64,
-    /// How many cores take work, for spreading new processes.
+    /// How many cores take work, for spreading new domains.
     cores: usize,
-    /// The process whose system call is being handled, by the core that
-    /// holds the lock.
+    /// The domain whose thread's system call is being handled, by the core
+    /// that holds the lock.
     current: Option<usize>,
     endpoint_slots: Slots<ENDPOINTS>,
     notification_slots: Slots<NOTIFICATIONS>,
@@ -381,15 +398,18 @@ pub struct Global<H: Host> {
 
 pub struct Scheduler<H: Host> {
     global: SpinLock<Global<H>>,
-    domains: [Domain<H::Context>; MAX_PROCESSES],
+    /// Per domain: its capability table.
+    domains: [Domain; MAX_DOMAINS],
+    /// Per thread: its record. Indexed by thread, not by domain.
+    records: [SpinLock<Thread<H::Context>>; MAX_THREADS],
     /// The state of every endpoint, notification and reply object, each under
     /// its own lock; the objects in `Global` say which slot is whose.
     endpoints: [SpinLock<Endpoint>; ENDPOINTS],
     notifications: [SpinLock<Notification>; NOTIFICATIONS],
     replies: [SpinLock<ReplyObject>; REPLIES],
     /// Who waits where, each thread's link under a lock of its own; see `ipc`.
-    threads: Threads<MAX_PROCESSES>,
-    /// Set while every process is being ended: none is queued again, since
+    threads: Threads<MAX_THREADS>,
+    /// Set while every domain is being ended: no thread is queued again, since
     /// its address space is about to be freed.
     ending_all: AtomicBool,
     /// How many times a call took the global lock, for tests and reports.
@@ -413,7 +433,7 @@ macro_rules! scheduler_body {
     () => {
         Scheduler {
             global: SpinLock::new(Global {
-                processes: [const { None }; MAX_PROCESSES],
+                domains: [const { None }; MAX_DOMAINS],
                 objects: Objects::new(),
                 last_id: 0,
                 cores: 1,
@@ -424,7 +444,8 @@ macro_rules! scheduler_body {
                 receivers: [0; ENDPOINTS],
                 closed: [false; ENDPOINTS],
             }),
-            domains: array_of!(MAX_PROCESSES, Domain::new()),
+            domains: array_of!(MAX_DOMAINS, Domain::new()),
+            records: array_of!(MAX_THREADS, SpinLock::new(Thread::new())),
             endpoints: array_of!(ENDPOINTS, SpinLock::new(Endpoint::new())),
             notifications: array_of!(NOTIFICATIONS, SpinLock::new(Notification::new())),
             replies: array_of!(REPLIES, SpinLock::new(ReplyObject::new())),
@@ -445,7 +466,7 @@ pub enum Flow {
     Ran,
     /// It waits, and whoever wakes it answers it.
     Blocked,
-    /// It waits as `Blocked`, and the call made this process runnable, on this
+    /// It waits as `Blocked`, and the call made this thread runnable, on this
     /// core, to be run next without being queued: see `Scheduler::handoff`.
     Handoff(usize),
     /// It is gone.
@@ -495,12 +516,28 @@ impl<H: Host> Scheduler<H> {
         self.lock_global()
     }
 
-    fn table(&self, p: usize) -> Guard<'_, cap::Table> {
-        self.domains[p].caps.lock_rank(rank::TABLE | p as u32)
+    /// The capability table of domain `d`.
+    fn table(&self, d: usize) -> Guard<'_, cap::Table> {
+        self.domains[d].caps.lock_rank(rank::TABLE | d as u32)
     }
 
-    fn thread(&self, i: usize) -> Guard<'_, Thread<H::Context>> {
-        self.domains[i].thread.lock_rank(rank::THREAD | i as u32)
+    /// The record of thread `t`.
+    fn thread(&self, t: usize) -> Guard<'_, Thread<H::Context>> {
+        self.records[t].lock_rank(rank::THREAD | t as u32)
+    }
+
+    /// The domain thread `t` belongs to. Its lock is taken and let go, so this
+    /// is for a caller that holds nothing ranked above a thread's.
+    pub fn domain_of(&self, t: usize) -> usize {
+        self.thread(t).domain
+    }
+
+    /// Who is making a call: thread `t`, and the domain whose table it uses.
+    fn caller(&self, t: usize) -> Caller {
+        Caller {
+            thread: t,
+            domain: self.domain_of(t),
+        }
     }
 
     fn endpoint(&self, slot: Slot) -> Guard<'_, Endpoint> {
@@ -518,11 +555,14 @@ impl<H: Host> Scheduler<H> {
 
     /// The global lock and every capability table, in the order of the lock
     /// ranks: what everything that is not a plain IPC call runs under.
+    /// `current` is the thread whose call this is, if any.
     fn lock_slow(&self, current: Option<usize>) -> SlowLock<'_, H> {
         self.slow_calls.fetch_add(1, Relaxed);
+        // Before the global lock: a thread's lock ranks below it.
+        let current = current.map(|t| self.domain_of(t));
         let mut guard = self.lock_global();
         guard.current = current;
-        let tables = core::array::from_fn(|p| self.table(p));
+        let tables = core::array::from_fn(|d| self.table(d));
         SlowLock {
             scheduler: self,
             tables,
@@ -530,29 +570,31 @@ impl<H: Host> Scheduler<H> {
         }
     }
 
-    /// Spreads new processes over the first `cores` cores' queues.
+    /// Spreads new domains over the first `cores` cores' queues.
     pub fn set_cores(&self, cores: usize) {
         self.lock_global().cores = cores.clamp(1, H::MAX_CORES);
     }
 
-    /// Ends process `i`: deletes its capabilities, frees its address space and
-    /// gives its budget back what it used.
-    pub fn end(&self, i: usize, why: fmt::Arguments) {
+    /// Ends the domain thread `t` belongs to, and with it every thread in it:
+    /// deletes its capabilities, frees its address space and gives its budget
+    /// back what it used.
+    pub fn end(&self, t: usize, why: fmt::Arguments) {
+        let d = self.domain_of(t);
         let mut slow = self.lock_slow(None);
-        slow.view().end(i, why);
+        slow.view().end(d, why);
     }
 
-    /// Ends every process, for a reason. One ended may wake another, which
-    /// must not be queued, as it is ended next.
+    /// Ends every domain, for a reason. One ended may wake a thread of
+    /// another, which must not be queued, as its domain is ended next.
     pub fn end_all(&self, why: fmt::Arguments) {
         let mut slow = self.lock_slow(None);
         slow.view().end_all(why);
     }
 
-    /// For the kernel's end of the run: if no process can ever run again,
-    /// ends them all and says so. `quiescent` says whether no core holds work
-    /// and none is queued; it is asked with the global lock held, and so with
-    /// no call that blocks anyone in progress. A process that waits with a
+    /// For the kernel's end of the run: if no thread can ever run again,
+    /// ends every domain and says so. `quiescent` says whether no core holds
+    /// work and none is queued; it is asked with the global lock held, and so
+    /// with no call that blocks anyone in progress. A thread that waits with a
     /// deadline will be woken by it, so nothing is stuck while one does; it is
     /// looked for before and after, so that a deadline that set in or went
     /// off while the queues were looked at is not missed.
@@ -565,12 +607,12 @@ impl<H: Host> Scheduler<H> {
         true
     }
 
-    /// Ends every process and destroys every object, in place.
+    /// Ends every domain and destroys every object, in place.
     pub fn clear(&self) {
         let mut slow = self.lock_slow(None);
         let locked = slow.view();
-        for process in &mut locked.g.processes {
-            *process = None;
+        for domain in &mut locked.g.domains {
+            *domain = None;
         }
         locked.g.objects.clear();
         locked.g.endpoint_slots = Slots::new();
@@ -578,9 +620,11 @@ impl<H: Host> Scheduler<H> {
         locked.g.reply_slots = Slots::new();
         locked.g.receivers = [0; ENDPOINTS];
         locked.g.closed = [false; ENDPOINTS];
-        for p in 0..MAX_PROCESSES {
-            *locked.tables[p] = cap::Table::new();
-            *self.thread(p) = Thread::new();
+        for d in 0..MAX_DOMAINS {
+            *locked.tables[d] = cap::Table::new();
+        }
+        for t in 0..MAX_THREADS {
+            *self.thread(t) = Thread::new();
         }
         for slot in &self.endpoints {
             *slot.lock() = Endpoint::new();
@@ -599,9 +643,10 @@ impl<H: Host> Scheduler<H> {
         slow.view().create(object)
     }
 
-    /// Loads `image`, gives it `capabilities` in its first slots and `budget`
-    /// in `BUDGET_SLOT`, and makes it ready to start with `argument` in its
-    /// first argument register. The budget pays for its address space.
+    /// Makes a domain that loads `image`, gives it `capabilities` in its first
+    /// slots and `budget` in `BUDGET_SLOT`, and makes its one thread ready to
+    /// start with `argument` in its first argument register. The budget pays
+    /// for its address space. Returns the thread's slot.
     ///
     /// Each capability is (object, rights, badge); a badge of zero is none.
     /// Badges given here are the boot code's to choose, and, being set, cannot
@@ -613,7 +658,7 @@ impl<H: Host> Scheduler<H> {
         argument: usize,
         capabilities: &[(ObjectId, Rights, u64)],
         budget: ObjectId,
-    ) -> Result<(), &'static str> {
+    ) -> Result<usize, &'static str> {
         let mut slow = self.lock_slow(None);
         slow.view().spawn(
             name,
@@ -632,15 +677,15 @@ impl<H: Host> Scheduler<H> {
         )
     }
 
-    /// As `spawn`, for the model checks: a process whose address space holds
-    /// nothing, which starts at 0.
+    /// As `spawn`, for the model checks: a domain whose address space holds
+    /// nothing, and whose thread starts at 0.
     #[cfg(test)]
     pub fn spawn_bare(
         &self,
         name: &'static str,
         capabilities: &[(ObjectId, Rights)],
         budget: ObjectId,
-    ) -> Result<(), &'static str> {
+    ) -> Result<usize, &'static str> {
         let mut slow = self.lock_slow(None);
         slow.view()
             .spawn(
@@ -652,8 +697,8 @@ impl<H: Host> Scheduler<H> {
             )
     }
 
-    /// Gives process `to` a capability derived from the one in slot `slot` of
-    /// process `from`, with the rights in `keep`, as `DERIVE` and a `SEND` would;
+    /// Gives domain `to` a capability derived from the one in slot `slot` of
+    /// domain `from`, with the rights in `keep`, as `DERIVE` and a `SEND` would;
     /// returns its slot. For the model checks.
     #[cfg(test)]
     pub fn give(&self, from: usize, slot: u64, to: usize, keep: Rights) -> u64 {
@@ -667,11 +712,11 @@ impl<H: Host> Scheduler<H> {
         locked.tables[to].insert(capability).expect("room") as u64
     }
 
-    /// Handles what brought process `i` back to the kernel on `core`.
+    /// Handles what brought thread `i` back to the kernel on `core`.
     ///
-    /// After `After::Stop` the core must switch away from the process's page
+    /// After `After::Stop` the core must switch away from the thread's page
     /// tables and then call `park`; until it has, a waker only notes that the
-    /// process was woken.
+    /// thread was woken.
     pub fn finish(
         &self,
         i: usize,
@@ -686,8 +731,9 @@ impl<H: Host> Scheduler<H> {
         }
         let flow = match event {
             Event::Fault(fault) => {
+                let d = self.domain_of(i);
                 let mut slow = self.lock_slow(Some(i));
-                slow.view().end(i, format_args!("killed: {fault:x?}"));
+                slow.view().end(d, format_args!("killed: {fault:x?}"));
                 Flow::Ended
             }
             Event::Syscall { number, args } => self.syscall(i, number, args),
@@ -703,7 +749,8 @@ impl<H: Host> Scheduler<H> {
             Flow::Handoff(next) => {
                 let mut thread = self.thread(next);
                 After::Switch(Run {
-                    index: next,
+                    thread: next,
+                    domain: thread.domain,
                     root: thread.root,
                     context: thread.context.take().expect("its context is here"),
                 })
@@ -711,8 +758,8 @@ impl<H: Host> Scheduler<H> {
         }
     }
 
-    /// The core that handled a call that blocked process `i` has stopped
-    /// using its page tables, and the process may now be run elsewhere. If it
+    /// The core that handled a call that blocked thread `i` has stopped
+    /// using its page tables, and the thread may now be run elsewhere. If it
     /// was woken meanwhile it is returned, for this core to run; otherwise
     /// whoever wakes it queues it.
     pub fn park(&self, i: usize) -> Option<Run<H::Context>> {
@@ -722,9 +769,10 @@ impl<H: Host> Scheduler<H> {
         }
         if thread.woken {
             thread.woken = false;
-            let context = thread.context.take().expect("a woken process has its context");
+            let context = thread.context.take().expect("a woken thread has its context");
             return Some(Run {
-                index: i,
+                thread: i,
+                domain: thread.domain,
                 root: thread.root,
                 context,
             });
@@ -734,32 +782,32 @@ impl<H: Host> Scheduler<H> {
     }
 
     /// The partner of a call that took the fast path is handed to the core
-    /// directly: wakes parked process `i` with `values` as `wake` does, but
+    /// directly: wakes parked thread `i` with `values` as `wake` does, but
     /// leaves it, and its context, to `finish` to return as `After::Switch`
     /// instead of putting it on a run queue. Called with the object's lock
-    /// held, and only for a process that is `parked` and last ran on this core.
+    /// held, and only for a thread that is `parked` and last ran on this core.
     fn wake_directly(&self, i: usize, values: Results) {
         let mut thread = self.thread(i);
-        assert!(thread.parked, "only a stopped process is handed over");
+        assert!(thread.parked, "only a stopped thread is handed over");
         thread.state = State::Ready;
         thread.timed = false;
         thread.parked = false;
         H::set_result(
-            thread.context.as_mut().expect("a blocked process has its context"),
+            thread.context.as_mut().expect("a blocked thread has its context"),
             values,
         );
     }
 
-    /// Sets the results of process `i`'s system call.
+    /// Sets the results of thread `i`'s system call.
     fn answer(&self, i: usize, values: Results) {
         let mut thread = self.thread(i);
         H::set_result(
-            thread.context.as_mut().expect("process is running"),
+            thread.context.as_mut().expect("thread is running"),
             values,
         );
     }
 
-    /// Makes blocked process `i` runnable, with `values` as its system call's
+    /// Makes blocked thread `i` runnable, with `values` as its system call's
     /// result, on the queue of the core it last ran on, once its own core has
     /// stopped it. Called with the lock of the object it waited on held; the
     /// object's lock is what makes this the only wake-up of this wait.
@@ -768,7 +816,7 @@ impl<H: Host> Scheduler<H> {
         thread.state = State::Ready;
         thread.timed = false;
         H::set_result(
-            thread.context.as_mut().expect("a blocked process has its context"),
+            thread.context.as_mut().expect("a blocked thread has its context"),
             values,
         );
         if self.ending_all.load(Acquire) {
@@ -781,7 +829,8 @@ impl<H: Host> Scheduler<H> {
             H::enqueue(
                 thread.last_core,
                 Run {
-                    index: i,
+                    thread: i,
+                    domain: thread.domain,
                     root: thread.root,
                     context,
                 },
@@ -892,12 +941,13 @@ impl<H: Host> Scheduler<H> {
         true
     }
 
-    /// The deadline of the wait numbered `epoch` of process `i` has come:
+    /// The deadline of the wait numbered `epoch` of thread `t` has come:
     /// wakes it with `TIMED_OUT`, unless it has been woken since, or is
-    /// waiting again, or is another process, which the epoch says.
-    pub fn timeout(&self, i: usize, epoch: u64) {
+    /// waiting again, or is another thread in the same slot, which the epoch
+    /// says.
+    pub fn timeout(&self, t: usize, epoch: u64) {
         self.cancel(
-            i,
+            t,
             Some(epoch),
             Filter::Any,
             &How::Wake(short([status::TIMED_OUT, 0, 0, 0])),
@@ -926,25 +976,25 @@ impl<H: Host> Scheduler<H> {
         self.slow_calls.load(Relaxed)
     }
 
-    /// Process `i`'s state: what it waits for, if it does.
-    pub fn state(&self, i: usize) -> State {
-        self.thread(i).state
+    /// Thread `t`'s state: what it waits for, if it does.
+    pub fn state(&self, t: usize) -> State {
+        self.thread(t).state
     }
 
-    /// Whether there is a process `i`.
-    pub fn alive(&self, i: usize) -> bool {
-        self.thread(i).alive
+    /// Whether there is a thread `t`.
+    pub fn alive(&self, t: usize) -> bool {
+        self.thread(t).alive
     }
 
-    /// The capability in slot `slot` of process `p`, if there is one.
-    pub fn capability_of(&self, p: usize, slot: u64) -> Option<Capability> {
-        self.table(p).get(slot).ok()
+    /// The capability in slot `slot` of domain `d`, if there is one.
+    pub fn capability_of(&self, d: usize, slot: u64) -> Option<Capability> {
+        self.table(d).get(slot).ok()
     }
 
-    /// Whether some process waits for a deadline, so that it will be woken
+    /// Whether some thread waits for a deadline, so that it will be woken
     /// though nothing is running and nothing is runnable.
     pub fn has_deadlines(&self) -> bool {
-        (0..MAX_PROCESSES).any(|i| self.thread(i).timed)
+        (0..MAX_THREADS).any(|t| self.thread(t).timed)
     }
 
     /// The state of the reply object `id`.
@@ -956,7 +1006,7 @@ impl<H: Host> Scheduler<H> {
         Some(self.reply_object(slot).state())
     }
 
-    /// Dispatches system call `number` of process `i`.
+    /// Dispatches system call `number` of thread `i`.
     pub fn syscall(&self, i: usize, number: u64, args: [u64; WORDS]) -> Flow {
         match number {
             call::CALL | call::SEND | call::RECEIVE | call::REPLY | call::REPLY_RECEIVE
@@ -976,7 +1026,7 @@ impl<H: Host> Scheduler<H> {
         }
     }
 
-    /// Gives process `i` the results of a call that has them, or notes that it
+    /// Gives thread `i` the results of a call that has them, or notes that it
     /// now waits.
     fn complete(&self, i: usize, reply: Reply) -> Flow {
         match reply {
@@ -993,6 +1043,7 @@ impl<H: Host> Scheduler<H> {
     /// lock: then it is made again with that lock held, before it has
     /// changed anything.
     fn ipc(&self, i: usize, number: u64, args: [u64; WORDS]) -> Flow {
+        let who = self.caller(i);
         if matches!(number, call::CALL | call::REPLY_RECEIVE) {
             if let Some(next) = self.handoff(i, number, args) {
                 return Flow::Handoff(next);
@@ -1006,18 +1057,18 @@ impl<H: Host> Scheduler<H> {
                 Held::Slow(self.lock_slow(Some(i)))
             } else {
                 Held::Fast {
-                    caller: i,
-                    table: self.table(i),
+                    domain: who.domain,
+                    table: self.table(who.domain),
                 }
             };
             let reply = match number {
-                call::CALL => self.send(&mut held, i, args, true),
-                call::SEND => self.send(&mut held, i, args, false),
-                call::RECEIVE => self.receive(&mut held, i, args[0], args[3]),
-                call::REPLY => self.reply(&mut held, i, args),
-                call::REPLY_RECEIVE => self.reply_receive(&mut held, i, args),
-                call::SIGNAL => self.signal(&mut held, i, args[0]),
-                call::WAIT => self.wait(&mut held, i, args[0], args[1], args[3]),
+                call::CALL => self.send(&mut held, who, args, true),
+                call::SEND => self.send(&mut held, who, args, false),
+                call::RECEIVE => self.receive(&mut held, who, args[0], args[3]),
+                call::REPLY => self.reply(&mut held, who, args),
+                call::REPLY_RECEIVE => self.reply_receive(&mut held, who, args),
+                call::SIGNAL => self.signal(&mut held, who, args[0]),
+                call::WAIT => self.wait(&mut held, who, args[0], args[1], args[3]),
                 _ => unreachable!("not an IPC call"),
             };
             drop(held);
@@ -1031,7 +1082,7 @@ impl<H: Host> Scheduler<H> {
 
     /// The same-core fast path of `CALL` and `REPLY_RECEIVE` (section 4.11):
     /// if the partner is stopped on this core and nothing needs more than
-    /// the caller's table and the two objects, does the call and returns the
+    /// the caller's domain's table and the two objects, does the call and returns the
     /// partner for the core to run next, in place of the caller, which waits
     /// (a `CALL`) or goes on to wait to receive (a `REPLY_RECEIVE`). Otherwise
     /// it has changed nothing and returns `None`, and the general path makes
@@ -1053,7 +1104,7 @@ impl<H: Host> Scheduler<H> {
             return None;
         }
         // The table first: its lock ranks below the thread's.
-        let table = self.table(i);
+        let table = self.table(self.domain_of(i));
         let core = self.thread(i).last_core;
         if number == call::CALL {
             let sending = ipc_capability(&table, target & 0xffff, rights::SEND, Kind::Endpoint).ok()?;
@@ -1159,11 +1210,11 @@ impl<H: Host> Scheduler<H> {
         }
     }
 
-    /// Whether process `p` is alive, stopped by the core it last ran on and
+    /// Whether thread `t` is alive, stopped by the core it last ran on and
     /// parked, and that core is `core`: it is then not running anywhere, has
     /// its context here, and is not about to be handed to another core.
-    fn stopped_on(&self, p: usize, core: usize) -> bool {
-        let thread = self.thread(p);
+    fn stopped_on(&self, t: usize, core: usize) -> bool {
+        let thread = self.thread(t);
         thread.alive && thread.parked && thread.last_core == core && thread.context.is_some()
     }
 
@@ -1173,15 +1224,16 @@ impl<H: Host> Scheduler<H> {
     ///
     /// Locks, in order: the caller's table; the endpoint; the reply object of
     /// a receiver that waits.
-    fn send(&self, held: &mut Held<'_, H>, i: usize, args: [u64; WORDS], call: bool) -> Reply {
+    fn send(&self, held: &mut Held<'_, H>, who: Caller, args: [u64; WORDS], call: bool) -> Reply {
+        let Caller { thread: i, domain: d } = who;
         let [target, info, slots, deadline, w0, w1, w2, w3] = args;
-        let sending = ipc_capability(held.table(i), target & 0xffff, rights::SEND, Kind::Endpoint)?;
+        let sending = ipc_capability(held.table(d), target & 0xffff, rights::SEND, Kind::Endpoint)?;
         let accept = (target >> 32) & 0xffff;
         if call && accept > MAX_ACCEPT {
             return Err(status::INVALID);
         }
         let parcel = parcel(
-            held.table(i),
+            held.table(d),
             sending.rights & rights::GRANT != 0,
             [info, slots, w0, w1, w2, w3],
             Some(&sending),
@@ -1210,11 +1262,11 @@ impl<H: Host> Scheduler<H> {
             // If it cannot take the capabilities it keeps waiting.
             if carries {
                 held.slow()?
-                    .can_take(i, receiver, reply.accept(), &parcel.transfers)?;
+                    .can_take(d, self.domain_of(receiver), reply.accept(), &parcel.transfers)?;
             }
             endpoint.take_receiver(&self.threads);
             let landed = if carries {
-                held.slow()?.transfer(i, receiver, &parcel)
+                held.slow()?.transfer(d, self.domain_of(receiver), &parcel)
             } else {
                 NO_SLOTS
             };
@@ -1277,8 +1329,8 @@ impl<H: Host> Scheduler<H> {
         Ok((endpoint, reply, accept as u8))
     }
 
-    fn receive(&self, held: &mut Held<'_, H>, i: usize, target: u64, deadline: u64) -> Reply {
-        let (endpoint, reply, accept) = self.receiving(held.table(i), target)?;
+    fn receive(&self, held: &mut Held<'_, H>, who: Caller, target: u64, deadline: u64) -> Reply {
+        let (endpoint, reply, accept) = self.receiving(held.table(who.domain), target)?;
         let mut queue = self.endpoint(endpoint.slot);
         let mut state = self.reply_object(reply.slot);
         if state.state() != ReplyState::Idle {
@@ -1286,7 +1338,7 @@ impl<H: Host> Scheduler<H> {
         }
         self.receive_on(
             held,
-            i,
+            who,
             (&mut queue, endpoint.object),
             (&mut state, reply),
             accept,
@@ -1302,13 +1354,14 @@ impl<H: Host> Scheduler<H> {
     fn receive_on(
         &self,
         held: &mut Held<'_, H>,
-        i: usize,
+        who: Caller,
         (endpoint, endpoint_object): (&mut Endpoint, ObjectId),
         (reply, reply_capability): (&mut ReplyObject, Capability),
         accept: u8,
         deadline: u64,
         lost: u64,
     ) -> Reply {
+        let Caller { thread: i, domain: d } = who;
         // A sender's capabilities are taken under the global lock.
         if !held.is_slow() && endpoint.senders_carry(&self.threads) {
             return Err(RETRY);
@@ -1322,7 +1375,7 @@ impl<H: Host> Scheduler<H> {
             let taken = if carries {
                 held.slow()
                     .expect("a sender's capabilities were checked for")
-                    .can_take(sender, i, accept, &parcel.transfers)
+                    .can_take(self.domain_of(sender), d, accept, &parcel.transfers)
             } else {
                 Ok(())
             };
@@ -1331,7 +1384,7 @@ impl<H: Host> Scheduler<H> {
                     let landed = if carries {
                         held.slow()
                             .expect("a sender's capabilities were checked for")
-                            .transfer(sender, i, &parcel)
+                            .transfer(self.domain_of(sender), d, &parcel)
                     } else {
                         NO_SLOTS
                     };
@@ -1384,12 +1437,12 @@ impl<H: Host> Scheduler<H> {
     }
 
     /// `REPLY`: answers the caller bound to the reply object in `w0`.
-    fn reply(&self, held: &mut Held<'_, H>, i: usize, args: [u64; WORDS]) -> Reply {
+    fn reply(&self, held: &mut Held<'_, H>, who: Caller, args: [u64; WORDS]) -> Reply {
         let [slot, info, slots, _, w0, w1, w2, w3] = args;
-        let reply = ipc_capability(held.table(i), slot, 0, Kind::Reply)?;
-        let answer = parcel(held.table(i), true, [info, slots, w0, w1, w2, w3], None, None)?;
+        let reply = ipc_capability(held.table(who.domain), slot, 0, Kind::Reply)?;
+        let answer = parcel(held.table(who.domain), true, [info, slots, w0, w1, w2, w3], None, None)?;
         let mut state = self.reply_object(reply.slot);
-        if self.answer_caller(held, i, &mut state, &answer)? {
+        if self.answer_caller(held, who, &mut state, &answer)? {
             DONE
         } else {
             Err(status::GONE)
@@ -1399,27 +1452,27 @@ impl<H: Host> Scheduler<H> {
     /// `REPLY_RECEIVE`: answers the caller bound to the reply object, if
     /// there is one, and receives with it. Everything it checks is checked
     /// before it does either.
-    fn reply_receive(&self, held: &mut Held<'_, H>, i: usize, args: [u64; WORDS]) -> Reply {
+    fn reply_receive(&self, held: &mut Held<'_, H>, who: Caller, args: [u64; WORDS]) -> Reply {
         let [target, info, slots, deadline, w0, w1, w2, w3] = args;
-        let (endpoint, reply, accept) = self.receiving(held.table(i), target)?;
+        let (endpoint, reply, accept) = self.receiving(held.table(who.domain), target)?;
         let mut queue = self.endpoint(endpoint.slot);
         let mut state = self.reply_object(reply.slot);
         if matches!(state.state(), ReplyState::Armed(_)) {
             return Err(status::INVALID);
         }
-        let answer = parcel(held.table(i), true, [info, slots, w0, w1, w2, w3], None, None)?;
+        let answer = parcel(held.table(who.domain), true, [info, slots, w0, w1, w2, w3], None, None)?;
         // Not once the answer is given: see `receive_on`.
         if !held.is_slow() && queue.senders_carry(&self.threads) {
             return Err(RETRY);
         }
-        let lost = if self.answer_caller(held, i, &mut state, &answer)? {
+        let lost = if self.answer_caller(held, who, &mut state, &answer)? {
             0
         } else {
             info::REPLY_LOST
         };
         self.receive_on(
             held,
-            i,
+            who,
             (&mut queue, endpoint.object),
             (&mut state, reply),
             accept,
@@ -1428,14 +1481,14 @@ impl<H: Host> Scheduler<H> {
         )
     }
 
-    /// Gives the caller bound to `reply` the answer `answer`, from `i`, and
+    /// Gives the caller bound to `reply` the answer `answer`, from `who`, and
     /// wakes it. False if there is none, as when its deadline passed. A caller
     /// that cannot take what the answer carries keeps waiting, and the
     /// answerer is told `REFUSED`.
     fn answer_caller(
         &self,
         held: &mut Held<'_, H>,
-        i: usize,
+        who: Caller,
         reply: &mut ReplyObject,
         answer: &Parcel,
     ) -> Result<bool, u64> {
@@ -1445,10 +1498,10 @@ impl<H: Host> Scheduler<H> {
         let carries = answer.has_transfers();
         if carries {
             held.slow()?
-                .can_take(i, caller, reply.accept(), &answer.transfers)?;
+                .can_take(who.domain, self.domain_of(caller), reply.accept(), &answer.transfers)?;
         }
         let landed = if carries {
-            held.slow()?.transfer(i, caller, answer)
+            held.slow()?.transfer(who.domain, self.domain_of(caller), answer)
         } else {
             NO_SLOTS
         };
@@ -1473,9 +1526,9 @@ impl<H: Host> Scheduler<H> {
 
     /// `SIGNAL`: sets the bits, then serves the waiters. Locks the
     /// notification alone.
-    fn signal(&self, held: &mut Held<'_, H>, i: usize, slot: u64) -> Reply {
+    fn signal(&self, held: &mut Held<'_, H>, who: Caller, slot: u64) -> Reply {
         let signalling = ipc_capability(
-            held.table(i),
+            held.table(who.domain),
             slot,
             rights::SIGNAL,
             Kind::Notification,
@@ -1491,8 +1544,9 @@ impl<H: Host> Scheduler<H> {
 
     /// Collects the bits of `mask` (all, if it is zero) that are set, or
     /// waits for one until `deadline`.
-    fn wait(&self, held: &mut Held<'_, H>, i: usize, slot: u64, mask: u64, deadline: u64) -> Reply {
-        let waiting = ipc_capability(held.table(i), slot, rights::WAIT, Kind::Notification)?;
+    fn wait(&self, held: &mut Held<'_, H>, who: Caller, slot: u64, mask: u64, deadline: u64) -> Reply {
+        let i = who.thread;
+        let waiting = ipc_capability(held.table(who.domain), slot, rights::WAIT, Kind::Notification)?;
         let mut notification = self.notification(waiting.slot);
         let bits = notification.take(mask);
         if bits != 0 {
@@ -1508,8 +1562,8 @@ impl<H: Host> Scheduler<H> {
         Ok(None)
     }
 
-    /// Checks that what processes wait in and what reply objects say agree:
-    /// a process that receives is the one its reply object is armed with, a
+    /// Checks that what threads wait in and what reply objects say agree:
+    /// a thread that receives is the one its reply object is armed with, a
     /// caller that waits is the one it is bound to, and the reverse. Panics
     /// if not. For tests, between calls.
     pub fn check_waits(&self) {
@@ -1520,7 +1574,7 @@ impl<H: Host> Scheduler<H> {
             Some(Object::Reply(slot)) => *slot,
             _ => panic!("a wait names an object that is not a reply"),
         };
-        for i in 0..MAX_PROCESSES {
+        for i in 0..MAX_THREADS {
             let (alive, thread_state, armed, flags) = {
                 let thread = self.thread(i);
                 (thread.alive, thread.state, thread.armed, thread.flags)
@@ -1541,7 +1595,7 @@ impl<H: Host> Scheduler<H> {
                     assert!(armed.is_none());
                 }
                 State::Ready => {
-                    assert!(armed.is_none(), "a running process is not armed");
+                    assert!(armed.is_none(), "a running thread is not armed");
                     assert_eq!(flags, 0);
                     assert!(!self.threads.is_queued(i));
                 }
@@ -1551,7 +1605,7 @@ impl<H: Host> Scheduler<H> {
                 }
             }
         }
-        for (p, _, capability) in locked.capabilities() {
+        for (d, _, capability) in locked.capabilities() {
             if capability.kind != Kind::Reply {
                 continue;
             }
@@ -1563,7 +1617,7 @@ impl<H: Host> Scheduler<H> {
                     assert_eq!(
                         thread.armed.map(|a| a.object),
                         Some(capability.object),
-                        "held by {p}"
+                        "held by domain {d}"
                     );
                 }
                 ReplyState::Bound(t) => {
@@ -1643,11 +1697,19 @@ fn parcel(
     })
 }
 
-/// What a call on the IPC path holds: just the caller's table, or the global
-/// lock with every table.
+/// Who makes a call: the thread, which waits and is woken, and the domain
+/// whose capabilities it uses.
+#[derive(Clone, Copy)]
+struct Caller {
+    thread: usize,
+    domain: usize,
+}
+
+/// What a call on the IPC path holds: just the table of the caller's domain,
+/// or the global lock with every table.
 enum Held<'a, H: Host> {
     Fast {
-        caller: usize,
+        domain: usize,
         table: Guard<'a, cap::Table>,
     },
     Slow(SlowLock<'a, H>),
@@ -1658,13 +1720,13 @@ impl<'a, H: Host> Held<'a, H> {
         matches!(self, Held::Slow(_))
     }
 
-    fn table(&self, p: usize) -> &cap::Table {
+    fn table(&self, d: usize) -> &cap::Table {
         match self {
-            Held::Fast { caller, table } => {
-                assert_eq!(*caller, p, "a fast call reads only its caller's table");
+            Held::Fast { domain, table } => {
+                assert_eq!(*domain, d, "a fast call reads only its caller's table");
                 table
             }
-            Held::Slow(lock) => &lock.tables[p],
+            Held::Slow(lock) => &lock.tables[d],
         }
     }
 
@@ -1682,7 +1744,7 @@ impl<'a, H: Host> Held<'a, H> {
 struct SlowLock<'a, H: Host> {
     scheduler: &'a Scheduler<H>,
     /// First, so the tables go before the global lock does.
-    tables: [Guard<'a, cap::Table>; MAX_PROCESSES],
+    tables: [Guard<'a, cap::Table>; MAX_DOMAINS],
     guard: Guard<'a, Global<H>>,
 }
 
@@ -1696,35 +1758,44 @@ impl<'a, H: Host> SlowLock<'a, H> {
     }
 }
 
+/// The live threads of domain `d`. Each thread's lock is taken, and let go, as
+/// it is looked at.
+fn threads_of<H: Host>(s: &Scheduler<H>, d: usize) -> impl Iterator<Item = usize> + '_ {
+    (0..MAX_THREADS).filter(move |&t| {
+        let thread = s.thread(t);
+        thread.alive && thread.domain == d
+    })
+}
+
 /// What a system call that is not a plain IPC call works on: everything that
 /// is under the global lock, and every capability table.
 struct Locked<'l, 't, H: Host> {
     s: &'l Scheduler<H>,
     g: &'l mut Global<H>,
-    tables: &'l mut [Guard<'t, cap::Table>; MAX_PROCESSES],
+    tables: &'l mut [Guard<'t, cap::Table>; MAX_DOMAINS],
 }
 
 impl<H: Host> Locked<'_, '_, H> {
-    fn process(&mut self, i: usize) -> &mut Process<H> {
-        self.g.processes[i].as_mut().expect("no such process")
+    fn domain(&mut self, d: usize) -> &mut DomainState<H> {
+        self.g.domains[d].as_mut().expect("no such domain")
     }
 
-    /// Makes sure no core can still reach pages just unmapped from process
-    /// `p`; see `Shootdown`.
-    fn shootdown(&self, p: usize) {
-        H::unmapped(p, self.g.current);
+    /// Makes sure no core can still reach pages just unmapped from domain
+    /// `d`; see `Shootdown`.
+    fn shootdown(&self, d: usize) {
+        H::unmapped(d, self.g.current);
     }
 
     /// The capability in `slot`, if it names the right kind of object and has
     /// every right in `needed`.
     fn capability(
         &self,
-        i: usize,
+        d: usize,
         slot: u64,
         needed: Rights,
         kind: fn(&Object<H>) -> bool,
     ) -> Result<Capability, u64> {
-        let capability = self.tables[i].get(slot).map_err(status_of)?;
+        let capability = self.tables[d].get(slot).map_err(status_of)?;
         if !self.g.objects.get(capability.object).is_some_and(kind) {
             return Err(status::NO_CAPABILITY);
         }
@@ -1847,13 +1918,20 @@ impl<H: Host> Locked<'_, '_, H> {
         capabilities: impl ExactSizeIterator<Item = (ObjectId, Rights, u64)>,
         budget: ObjectId,
         load: impl FnOnce(&mut AddressSpace<H>) -> Result<usize, &'static str>,
-    ) -> Result<(), &'static str> {
-        let index = self
+    ) -> Result<usize, &'static str> {
+        let domain = self
             .g
-            .processes
+            .domains
             .iter()
             .position(Option::is_none)
             .ok_or("too many processes")?;
+        // Thread slots are taken from the top, and domain slots from the
+        // bottom, so that the two indexes differ and a place that confuses
+        // one with the other shows up in the tests.
+        let thread = (0..MAX_THREADS)
+            .rev()
+            .find(|&t| !self.s.thread(t).alive)
+            .ok_or("too many threads")?;
         if capabilities.len() >= BUDGET_SLOT {
             return Err("too many capabilities");
         }
@@ -1882,116 +1960,127 @@ impl<H: Host> Locked<'_, '_, H> {
             .expect("checked above");
         self.g.objects.acquire(budget);
         let root = space.root();
-        let core = index % self.g.cores;
-        self.g.processes[index] = Some(Process {
+        let core = domain % self.g.cores;
+        self.g.domains[domain] = Some(DomainState {
             name,
             budget,
             charged,
             space,
             mappings: [None; MAX_MAPPINGS],
         });
-        *self.tables[index] = table;
-        *self.s.thread(index) = Thread {
+        *self.tables[domain] = table;
+        *self.s.thread(thread) = Thread {
             alive: true,
             last_core: core,
+            domain,
             root,
             ..Thread::new()
         };
-        // Cores may still cache translations of the last process with its tag.
-        H::started(index);
+        // Cores may still cache translations of the last domain with its tag.
+        H::started(domain);
         let context = H::new_context(entry, STACK_TOP, argument);
         H::enqueue(
             core,
             Run {
-                index,
+                thread,
+                domain,
                 root,
                 context,
             },
         );
-        Ok(())
+        Ok(thread)
     }
 
-    /// Ends every process, for a reason. One ended may wake another, which
-    /// must not be queued, as it is ended next.
+    /// Ends every domain, for a reason. A thread of one ended may wake a
+    /// thread of another, which must not be queued, as its domain is ended next.
     fn end_all(&mut self, why: fmt::Arguments) {
         self.s.ending_all.store(true, Release);
-        for i in 0..MAX_PROCESSES {
-            if self.g.processes[i].is_some() {
-                self.end(i, format_args!("{why}"));
+        for d in 0..MAX_DOMAINS {
+            if self.g.domains[d].is_some() {
+                self.end(d, format_args!("{why}"));
             }
         }
         self.s.ending_all.store(false, Release);
     }
 
-    /// Ends process `i`: deletes its capabilities, frees its address space and
-    /// gives its budget back what it used.
-    fn end(&mut self, i: usize, why: fmt::Arguments) {
-        // A process that waits leaves what it waits in, and lets go of the
+    /// Ends domain `d`: ends its threads, deletes its capabilities, frees its
+    /// address space and gives its budget back what it used.
+    fn end(&mut self, d: usize, why: fmt::Arguments) {
+        // A thread that waits leaves what it waits in, and lets go of the
         // reply object it is armed or bound with, so that a server can use
         // that again. Nobody wakes it: it is ending.
-        self.s.cancel(i, None, Filter::Any, &How::Quiet);
-        for slot in 0..cap::SLOTS {
-            self.delete_capability(i, slot);
+        let s = self.s;
+        for t in threads_of(s, d) {
+            s.cancel(t, None, Filter::Any, &How::Quiet);
         }
-        if self.g.current == Some(i) {
+        for slot in 0..cap::SLOTS {
+            self.delete_capability(d, slot);
+        }
+        if self.g.current == Some(d) {
             // Its tables are active here, and are about to be freed.
             H::deactivate_paging();
         }
-        if let Some(process) = self.g.processes[i].take() {
-            H::log(format_args!("{} {why}", process.name));
-            let (budget, charged) = (process.budget, process.charged);
+        if let Some(domain) = self.g.domains[d].take() {
+            H::log(format_args!("{} {why}", domain.name));
+            let (budget, charged) = (domain.budget, domain.charged);
             // Frees its address space.
-            drop(process);
+            drop(domain);
             self.g.objects.refund(budget, charged);
             self.release(budget);
         }
-        *self.s.thread(i) = Thread::new();
+        for t in 0..MAX_THREADS {
+            let mut thread = self.s.thread(t);
+            if thread.alive && thread.domain == d {
+                *thread = Thread::new();
+            }
+        }
     }
 
-    /// The system calls that are not on the IPC path.
-    fn syscall(&mut self, i: usize, number: u64, args: [u64; WORDS]) -> Flow {
+    /// The system calls that are not on the IPC path, made by thread `t`.
+    fn syscall(&mut self, t: usize, number: u64, args: [u64; WORDS]) -> Flow {
         let [a, b, c, ..] = args;
+        let d = self.s.domain_of(t);
         let reply = match number {
-            call::WRITE => self.write(i, a, b),
+            call::WRITE => self.write(d, a, b),
             call::EXIT => {
-                let direct = self.s.thread(i).direct;
+                let direct = self.s.thread(t).direct;
                 self.end(
-                    i,
-                    format_args!("exited, {}", ExitDetail::<H>(i, direct, PhantomData)),
+                    d,
+                    format_args!("exited, {}", ExitDetail::<H>(d, direct, PhantomData)),
                 );
                 return Flow::Ended;
             }
-            call::MAP => self.map(i, a, b),
-            call::REVOKE => self.revoke(i, a),
-            call::ALLOCATE => self.allocate(i, a, b),
-            call::SPLIT => self.split(i, a, b),
-            call::CREATE => self.create_object(i, a, b),
-            call::DELETE => self.delete(i, a),
-            call::DERIVE => self.derive_capability(i, a, b, c),
+            call::MAP => self.map(d, a, b),
+            call::REVOKE => self.revoke(d, a),
+            call::ALLOCATE => self.allocate(d, a, b),
+            call::SPLIT => self.split(d, a, b),
+            call::CREATE => self.create_object(d, a, b),
+            call::DELETE => self.delete(d, a),
+            call::DERIVE => self.derive_capability(d, a, b, c),
             // A call that does not exist, or no longer does, is an error the
             // caller can handle, not a fault: a program built for a newer
             // kernel can find out what this one offers.
             _ => Err(status::INVALID),
         };
-        self.s.complete(i, reply)
+        self.s.complete(t, reply)
     }
 
-    fn write(&mut self, i: usize, address: u64, length: u64) -> Reply {
+    fn write(&mut self, d: usize, address: u64, length: u64) -> Reply {
         let mut buffer = [0; MAX_WRITE];
         let text = usize::try_from(length)
             .ok()
             .and_then(|n| buffer.get_mut(..n));
         let text = text.ok_or(status::BAD_ADDRESS)?;
         let address = usize::try_from(address).map_err(|_| status::BAD_ADDRESS)?;
-        if !self.process(i).space.read(address, text) {
+        if !self.domain(d).space.read(address, text) {
             return Err(status::BAD_ADDRESS);
         }
         H::output(text);
         DONE
     }
 
-    /// Whether `i`, which will take `accept` capabilities, can be given the
-    /// ones in `transfers` from process `from`: `REFUSED` if not, and `GONE`
+    /// Whether domain `to`, which will take `accept` capabilities, can be given
+    /// the ones in `transfers` from domain `from`: `REFUSED` if not, and `GONE`
     /// or `NO_CAPABILITY` if one is not what it was when the send began.
     /// Nothing is changed.
     fn can_take(
@@ -2014,7 +2103,7 @@ impl<H: Host> Locked<'_, '_, H> {
         Ok(())
     }
 
-    /// Gives process `to` the capabilities of `parcel`, which `can_take` has
+    /// Gives domain `to` the capabilities of `parcel`, which `can_take` has
     /// agreed to, and returns the slots word they land in: the position of
     /// each is the one it had in the message. With `MOVE` the capability
     /// itself changes hands, keeping its place in the tree, and mappings made
@@ -2049,8 +2138,8 @@ impl<H: Host> Locked<'_, '_, H> {
     }
 
     /// Maps every page of a memory object, writable only with the write right.
-    fn map(&mut self, i: usize, slot: u64, address: u64) -> Reply {
-        let capability = self.capability(i, slot, rights::READ, is_memory::<H>)?;
+    fn map(&mut self, d: usize, slot: u64, address: u64) -> Reply {
+        let capability = self.capability(d, slot, rights::READ, is_memory::<H>)?;
         let object = self
             .g.objects
             .get(capability.object)
@@ -2069,23 +2158,23 @@ impl<H: Host> Locked<'_, '_, H> {
             Access::ReadOnly
         };
 
-        let budget = self.g.processes[i].as_ref().expect("no such process").budget;
+        let budget = self.g.domains[d].as_ref().expect("no such domain").budget;
         let left = self.g.objects.left(budget);
-        let process = self.g.processes[i].as_mut().expect("no such process");
-        let free = process
+        let domain = self.g.domains[d].as_mut().expect("no such domain");
+        let free = domain
             .mappings
             .iter()
             .position(Option::is_none)
             .ok_or(status::FULL)?;
         // New page tables come out of its budget.
-        let before = process.space.frame_count();
-        process.space.set_limit(before + left);
+        let before = domain.space.frame_count();
+        domain.space.set_limit(before + left);
         let mut failed = None;
         for k in 0..pages {
             let frame = object.page_address(k);
-            if let Err(error) = process.space.map_shared(address + k * PAGE, frame, kind) {
+            if let Err(error) = domain.space.map_shared(address + k * PAGE, frame, kind) {
                 for done in 0..k {
-                    process.space.unmap(address + done * PAGE);
+                    domain.space.unmap(address + done * PAGE);
                 }
                 failed = Some(match error {
                     MapError::NoMemory => status::NO_MEMORY,
@@ -2094,14 +2183,14 @@ impl<H: Host> Locked<'_, '_, H> {
                 break;
             }
         }
-        let used = process.space.frame_count() - before;
-        process.charged += used;
+        let used = domain.space.frame_count() - before;
+        domain.charged += used;
         assert!(self.g.objects.charge(budget, used), "budget overdrawn");
         if let Some(status) = failed {
             return Err(status);
         }
-        let process = self.g.processes[i].as_mut().expect("no such process");
-        process.mappings[free] = Some(Mapping {
+        let domain = self.g.domains[d].as_mut().expect("no such domain");
+        domain.mappings[free] = Some(Mapping {
             address,
             pages,
             object: capability.object,
@@ -2121,20 +2210,20 @@ impl<H: Host> Locked<'_, '_, H> {
     /// the lock is taken before any call is dispatched; or lowering the most
     /// pages one call may ask for, which is a change to the system call
     /// interface. Neither is done here; the owner should decide.
-    fn allocate(&mut self, i: usize, slot: u64, pages: u64) -> Reply {
+    fn allocate(&mut self, d: usize, slot: u64, pages: u64) -> Reply {
         let budget = self
-            .capability(i, slot, rights::SPEND, is_budget::<H>)?
+            .capability(d, slot, rights::SPEND, is_budget::<H>)?
             .object;
         let pages = usize::try_from(pages)
             .ok()
             .filter(|p| (1..=PageList::<H>::MAX).contains(p))
             .ok_or(status::INVALID)?;
         let cost = Object::<H>::memory_cost(pages);
-        let object = self.create_charged(i, budget, cost, |budget| {
+        let object = self.create_charged(d, budget, cost, |budget| {
             Object::memory(pages, Some(budget))
         })?;
         let capability = self.new_capability(object, rights::READ | rights::WRITE, None);
-        let slot = self.tables[i]
+        let slot = self.tables[d]
             .insert(capability)
             .map_err(status_of)?;
         Ok(Some(short([status::OK, slot as u64, 0, 0])))
@@ -2143,9 +2232,9 @@ impl<H: Host> Locked<'_, '_, H> {
     /// A new endpoint, notification or reply object, paid for by the budget in
     /// `slot`: it costs no pages of its own, only its share of a chunk. A
     /// reply object's capability has no rights: it is held, not derived.
-    fn create_object(&mut self, i: usize, slot: u64, made: u64) -> Reply {
+    fn create_object(&mut self, d: usize, slot: u64, made: u64) -> Reply {
         let budget = self
-            .capability(i, slot, rights::SPEND, is_budget::<H>)?
+            .capability(d, slot, rights::SPEND, is_budget::<H>)?
             .object;
         let (mut object, rights) = match made {
             kind::ENDPOINT => (
@@ -2156,14 +2245,14 @@ impl<H: Host> Locked<'_, '_, H> {
             kind::REPLY => (Object::reply(), 0),
             _ => return Err(status::INVALID),
         };
-        if self.tables[i].is_full() {
+        if self.tables[d].is_full() {
             return Err(status::FULL);
         }
         if !self.assign_slot(&mut object) {
             return Err(status::NO_MEMORY);
         }
         let ipc = object.ipc();
-        let object = match self.create_charged(i, budget, 0, |_| Some(object)) {
+        let object = match self.create_charged(d, budget, 0, |_| Some(object)) {
             Ok(object) => object,
             Err(status) => {
                 self.free_slot(ipc);
@@ -2174,7 +2263,7 @@ impl<H: Host> Locked<'_, '_, H> {
         // The table is not full (checked above), so the insertion cannot fail
         // after the count is raised.
         self.note_received(&capability);
-        let slot = self.tables[i].insert(capability).map_err(status_of)?;
+        let slot = self.tables[d].insert(capability).map_err(status_of)?;
         Ok(Some(short([status::OK, slot as u64, 0, 0])))
     }
 
@@ -2183,13 +2272,13 @@ impl<H: Host> Locked<'_, '_, H> {
     /// the badge it has. It is the source's child, so revoking the source
     /// revokes it. A badge is set once: giving one to a capability that has
     /// one is not permitted.
-    fn derive_capability(&mut self, i: usize, slot: u64, keep: Rights, badge: u64) -> Reply {
-        let source = self.tables[i].get(slot).map_err(status_of)?;
+    fn derive_capability(&mut self, d: usize, slot: u64, keep: Rights, badge: u64) -> Reply {
+        let source = self.tables[d].get(slot).map_err(status_of)?;
         // A reply cannot be derived, so cannot be revoked apart from its object.
         if source.kind == Kind::Reply {
             return Err(status::NOT_PERMITTED);
         }
-        if self.tables[i].is_full() {
+        if self.tables[d].is_full() {
             return Err(status::FULL);
         }
         let id = self.g.last_id + 1;
@@ -2200,7 +2289,7 @@ impl<H: Host> Locked<'_, '_, H> {
         self.g.objects.acquire(source.object);
         // The table is not full (checked above): the insertion cannot fail.
         self.note_received(&capability);
-        let slot = self.tables[i]
+        let slot = self.tables[d]
             .insert(capability)
             .map_err(status_of)?;
         Ok(Some(short([status::OK, slot as u64, 0, 0])))
@@ -2209,18 +2298,18 @@ impl<H: Host> Locked<'_, '_, H> {
     /// Drops the capability in `slot`. What was derived from it stays, as if
     /// derived from its parent; the object goes if nothing else refers to it,
     /// and what it was charged goes back to its budget.
-    fn delete(&mut self, i: usize, slot: u64) -> Reply {
-        self.tables[i].get(slot).map_err(status_of)?;
-        self.delete_capability(i, slot as usize);
+    fn delete(&mut self, d: usize, slot: u64) -> Reply {
+        self.tables[d].get(slot).map_err(status_of)?;
+        self.delete_capability(d, slot as usize);
         Ok(Some(short([status::OK, 0, 0, 0])))
     }
 
     /// Moves `pages` from the budget in `slot` to a new budget, given back
     /// when the new one is destroyed.
-    fn split(&mut self, i: usize, slot: u64, pages: u64) -> Reply {
-        let capability = self.capability(i, slot, rights::SPEND, is_budget::<H>)?;
+    fn split(&mut self, d: usize, slot: u64, pages: u64) -> Reply {
+        let capability = self.capability(d, slot, rights::SPEND, is_budget::<H>)?;
         let pages = usize::try_from(pages).map_err(|_| status::INVALID)?;
-        let object = self.create_charged(i, capability.object, pages, |parent| {
+        let object = self.create_charged(d, capability.object, pages, |parent| {
             Some(Object::Budget {
                 left: pages,
                 total: pages,
@@ -2228,7 +2317,7 @@ impl<H: Host> Locked<'_, '_, H> {
             })
         })?;
         let capability = self.new_capability(object, capability.rights, None);
-        let slot = self.tables[i]
+        let slot = self.tables[d]
             .insert(capability)
             .map_err(status_of)?;
         Ok(Some(short([status::OK, slot as u64, 0, 0])))
@@ -2238,12 +2327,12 @@ impl<H: Host> Locked<'_, '_, H> {
     /// a chunk the budget paid for. Everything is undone on failure.
     fn create_charged(
         &mut self,
-        i: usize,
+        d: usize,
         budget: ObjectId,
         cost: usize,
         make: impl FnOnce(ObjectId) -> Option<Object<H>>,
     ) -> Result<ObjectId, u64> {
-        if self.tables[i].is_full() {
+        if self.tables[d].is_full() {
             return Err(status::FULL);
         }
         self.g.objects
@@ -2254,11 +2343,11 @@ impl<H: Host> Locked<'_, '_, H> {
 
     /// Deletes every capability derived, directly or not, from the one in
     /// `slot`, wherever it is, and every mapping made through them.
-    fn revoke(&mut self, i: usize, slot: u64) -> Reply {
-        let root = self.tables[i].get(slot).map_err(status_of)?.id;
+    fn revoke(&mut self, d: usize, slot: u64) -> Reply {
+        let root = self.tables[d].get(slot).map_err(status_of)?.id;
         let mut deleted = 0;
-        while let Some((p, s)) = self.find_descendant(root) {
-            self.delete_capability(p, s);
+        while let Some((d, s)) = self.find_descendant(root) {
+            self.delete_capability(d, s);
             deleted += 1;
         }
         Ok(Some(short([status::OK, deleted, 0, 0])))
@@ -2268,19 +2357,19 @@ impl<H: Host> Locked<'_, '_, H> {
         self.tables
             .iter()
             .enumerate()
-            .flat_map(|(p, table)| table.iter().map(move |(s, c)| (p, s, c)))
+            .flat_map(|(d, table)| table.iter().map(move |(s, c)| (d, s, c)))
     }
 
-    /// The first capability, in any process, that descends from the one with id
+    /// The first capability, in any domain, that descends from the one with id
     /// `root`.
     fn find_descendant(&self, root: u64) -> Option<(usize, usize)> {
-        self.capabilities().find_map(|(p, s, capability)| {
+        self.capabilities().find_map(|(d, s, capability)| {
             cap::descends_from(
                 || self.capabilities().map(|(_, _, c)| c),
                 capability.parent,
                 root,
             )
-            .then_some((p, s))
+            .then_some((d, s))
         })
     }
 
@@ -2337,35 +2426,39 @@ impl<H: Host> Locked<'_, '_, H> {
         }
     }
 
-    fn delete_capability(&mut self, p: usize, slot: usize) {
-        let Some(capability) = self.tables[p].remove(slot) else {
+    fn delete_capability(&mut self, d: usize, slot: usize) {
+        let Some(capability) = self.tables[d].remove(slot) else {
             return;
         };
-        self.unmap_through(p, capability.id);
+        self.unmap_through(d, capability.id);
         for table in self.tables.iter_mut() {
             table.reparent(capability.id, capability.parent);
         }
 
-        // A process waiting on an object it no longer holds would wait forever.
-        // It leaves the queue before the object can go: a waiter holds a
-        // capability, so the object outlives it until here. What it waits for
-        // is read from where it waits, which says the same as its state does
-        // and cannot change under this. A sender also leaves when the
-        // capability it sends through goes, even if it holds another to the
-        // same endpoint: its message carries this one's badge, which must not
-        // be delivered once the capability is revoked.
-        if let Some(wait) = self.s.threads.wait(p) {
-            let holds = self.tables[p].holds(capability.object);
+        // A thread waiting on an object its domain no longer holds would wait
+        // forever. It leaves the queue before the object can go: a waiter's
+        // domain holds a capability, so the object outlives the waiter until
+        // here. What it waits for is read from where it waits, which says the
+        // same as its state does and cannot change under this. A sender also
+        // leaves when the capability it sends through goes, even if its domain
+        // holds another to the same endpoint: its message carries this one's
+        // badge, which must not be delivered once the capability is revoked.
+        let s = self.s;
+        for t in threads_of(s, d) {
+            let Some(wait) = s.threads.wait(t) else {
+                continue;
+            };
+            let holds = self.tables[d].holds(capability.object);
             let waits_here = match (wait.on, capability.kind) {
                 (Queued::Senders, Kind::Endpoint) => {
                     wait.slot == capability.slot
-                        && (!holds || self.s.threads.parcel(p).via == capability.id)
+                        && (!holds || self.s.threads.parcel(t).via == capability.id)
                 }
                 // A receiver needs a capability that lets it receive, not just
                 // one to the same endpoint: it must not outlive the last.
                 (Queued::Receivers, Kind::Endpoint) => {
                     wait.slot == capability.slot
-                        && !self.tables[p]
+                        && !self.tables[d]
                             .iter()
                             .any(|(_, c)| c.object == capability.object && c.rights & rights::RECEIVE != 0)
                 }
@@ -2374,7 +2467,7 @@ impl<H: Host> Locked<'_, '_, H> {
             };
             if waits_here {
                 self.s.cancel(
-                    p,
+                    t,
                     Some(wait.epoch),
                     Filter::Any,
                     &How::Wake(short([status::GONE, 0, 0, 0])),
@@ -2392,21 +2485,21 @@ impl<H: Host> Locked<'_, '_, H> {
         self.release(capability.object);
     }
 
-    /// Removes every mapping process `p` made through the capability `id`.
-    fn unmap_through(&mut self, p: usize, id: u64) {
+    /// Removes every mapping domain `d` made through the capability `id`.
+    fn unmap_through(&mut self, d: usize, id: u64) {
         for k in 0..MAX_MAPPINGS {
-            let Some(process) = self.g.processes[p].as_mut() else {
+            let Some(domain) = self.g.domains[d].as_mut() else {
                 return;
             };
-            let Some(mapping) = process.mappings[k].filter(|m| m.capability == id) else {
+            let Some(mapping) = domain.mappings[k].filter(|m| m.capability == id) else {
                 continue;
             };
             for page in 0..mapping.pages {
-                process.space.unmap(mapping.address + page * PAGE);
+                domain.space.unmap(mapping.address + page * PAGE);
             }
-            process.mappings[k] = None;
+            domain.mappings[k] = None;
             // Before the pages can be freed, no core may still reach them.
-            self.shootdown(p);
+            self.shootdown(d);
             self.release(mapping.object);
         }
     }

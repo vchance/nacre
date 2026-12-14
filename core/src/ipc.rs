@@ -112,7 +112,7 @@ struct Link {
     prev: u16,
     on: Queued,
     /// Counts the times the thread has blocked. Never reset, even when the
-    /// process the thread stands for is replaced, so a wake-up meant for the
+    /// thread the slot stands for is replaced, so a wake-up meant for the
     /// old one cannot reach the new.
     epoch: u64,
     /// Whether the thread is blocked now; the wait of `epoch`.

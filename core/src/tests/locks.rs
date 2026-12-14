@@ -198,7 +198,8 @@ fn a_wake_up_before_the_core_has_parked_the_process_is_handed_back_to_it() {
     assert!(rig.world.take_runs().is_empty());
     // When it has, it is handed the process, with its results, to run on.
     let run = rig.scheduler.park(s).expect("woken before it was parked");
-    assert_eq!(run.index, s);
+    assert_eq!(run.thread, s);
+    assert_eq!(run.domain, rig.domain(s));
     assert_eq!(run.context.result.unwrap()[..3], [status::OK, 7, NONE]);
     assert!(rig.world.take_runs().is_empty());
     // And only once: it runs, calls again, and blocks as usual.
@@ -245,10 +246,10 @@ fn an_object_slot_is_free_again_when_its_object_goes_and_is_found_clean() {
     let (mut rig, _, s, _) = service();
     let made = rig.ok(s, call::CREATE, [BUDGET_SLOT as u64, 0, 0, 0]);
     let slot = made[1];
-    let first = rig.scheduler.capability_of(s, slot).unwrap();
+    let first = rig.scheduler.capability_of(rig.domain(s), slot).unwrap();
     assert_eq!(rig.ok(s, call::DELETE, [slot, 0, 0, 0])[0], status::OK);
     let made = rig.ok(s, call::CREATE, [BUDGET_SLOT as u64, 0, 0, 0]);
-    let second = rig.scheduler.capability_of(s, made[1]).unwrap();
+    let second = rig.scheduler.capability_of(rig.domain(s), made[1]).unwrap();
     assert_eq!(second.slot, first.slot, "the slot is reused");
     // And it is a new endpoint: nobody is in it, and it works.
     assert_eq!(

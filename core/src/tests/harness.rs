@@ -6,7 +6,7 @@ use crate::cap::{ObjectId, Rights};
 use crate::fake::{Fake, FakeContext, World};
 use crate::mm::PAGE;
 use crate::object::Object;
-use crate::scheduler::{After, Event, MAX_PROCESSES, Scheduler, State, WORDS, call, status};
+use crate::scheduler::{After, Event, MAX_THREADS, Scheduler, State, WORDS, call, status};
 use crate::space::USER_BASE;
 use crate::tests::elf::{EXECUTE, image, load_segment};
 
@@ -41,12 +41,12 @@ pub struct Rig {
     pub budgets: Vec<ObjectId>,
     /// Frames held by memory the kernel made, which no budget paid for.
     pub kernel_frames: usize,
-    /// Per process: the results it was woken with, until it calls again.
-    woken: [Option<[u64; 3]>; MAX_PROCESSES],
-    /// Per process: all eight results of the last answer it was given.
-    answers: [[u64; WORDS]; MAX_PROCESSES],
+    /// Per thread: the results it was woken with, until it calls again.
+    woken: [Option<[u64; 3]>; MAX_THREADS],
+    /// Per thread: all eight results of the last answer it was given.
+    answers: [[u64; WORDS]; MAX_THREADS],
     pub core: usize,
-    /// The processes the scheduler handed to the core directly, in order,
+    /// The threads the scheduler handed to the core directly, in order,
     /// instead of queueing them (`After::Switch`).
     pub switches: Vec<usize>,
 }
@@ -79,8 +79,8 @@ impl Rig {
             before,
             budgets: Vec::new(),
             kernel_frames: 0,
-            woken: [None; MAX_PROCESSES],
-            answers: [[0; WORDS]; MAX_PROCESSES],
+            woken: [None; MAX_THREADS],
+            answers: [[0; WORDS]; MAX_THREADS],
             core: 0,
             switches: Vec::new(),
         }
@@ -132,20 +132,31 @@ impl Rig {
         capabilities: &[(ObjectId, Rights)],
         budget: ObjectId,
     ) -> Result<usize, &'static str> {
+        // A process, to the tests, is named by its thread's slot, which is not
+        // its domain's.
         let started = self.world.started().len();
         let unbadged: std::vec::Vec<_> = capabilities
             .iter()
             .map(|&(object, rights)| (object, rights, 0))
             .collect();
-        self.scheduler
+        let thread = self
+            .scheduler
             .spawn("fake", bytes, 7, &unbadged, budget)?;
-        let index = self.world.started()[started];
+        let domain = self.world.started()[started];
         // Its first run, which the tests do not model.
         let runs = self.world.take_runs();
         assert_eq!(runs.len(), 1);
-        assert_eq!(runs[0].index, index);
+        assert_eq!(runs[0].thread, thread);
+        assert_eq!(runs[0].domain, domain);
+        assert_eq!(self.scheduler.domain_of(thread), domain);
+        assert_ne!(thread, domain, "thread and domain slots are kept apart");
         assert_eq!(runs[0].context.argument, 7);
-        Ok(index)
+        Ok(thread)
+    }
+
+    /// The domain of process `p`.
+    pub fn domain(&self, p: usize) -> usize {
+        self.scheduler.domain_of(p)
     }
 
     pub fn spawn(&mut self, capabilities: &[(ObjectId, Rights)], budget: ObjectId) -> usize {
@@ -230,17 +241,17 @@ impl Rig {
     }
 
     fn note_run(&mut self, run: crate::scheduler::Run<FakeContext>) {
-        assert!(self.woken[run.index].is_none(), "woken twice");
-        assert_eq!(self.scheduler.state(run.index), State::Ready);
+        assert!(self.woken[run.thread].is_none(), "woken twice");
+        assert_eq!(self.scheduler.state(run.thread), State::Ready);
         let result = run.context.result.expect("woken with a result");
-        self.answers[run.index] = result;
-        self.woken[run.index] = Some(first_three(result));
+        self.answers[run.thread] = result;
+        self.woken[run.thread] = Some(first_three(result));
     }
 
     /// The scheduler handed this partner to the core directly. It counts as
     /// woken, and was never on a queue.
     fn switched(&mut self, run: crate::scheduler::Run<FakeContext>) {
-        self.switches.push(run.index);
+        self.switches.push(run.thread);
         self.note_run(run);
     }
 
@@ -291,24 +302,24 @@ impl Rig {
 
     /// The object in `p`'s slot.
     pub fn object_in(&self, p: usize, slot: u64) -> Option<ObjectId> {
-        self.scheduler.capability_of(p, slot).map(|c| c.object)
+        self.scheduler.capability_of(self.domain(p), slot).map(|c| c.object)
     }
 
     /// The rights of the capability in `p`'s slot.
     pub fn rights_in(&self, p: usize, slot: u64) -> Option<Rights> {
-        self.scheduler.capability_of(p, slot).map(|c| c.rights)
+        self.scheduler.capability_of(self.domain(p), slot).map(|c| c.rights)
     }
 
     /// The badge of the capability in `p`'s slot.
     pub fn badge_in(&self, p: usize, slot: u64) -> Option<u64> {
-        self.scheduler.capability_of(p, slot).map(|c| c.badge)
+        self.scheduler.capability_of(self.domain(p), slot).map(|c| c.badge)
     }
 
     /// Whether `p` can read memory at `address`.
     pub fn can_read(&self, p: usize, address: usize) -> bool {
         let global = self.scheduler.global();
-        let process = global.processes[p].as_ref().expect("alive");
-        process.space.read(address, &mut [0u8; 1])
+        let domain = global.domains[self.domain(p)].as_ref().expect("alive");
+        domain.space.read(address, &mut [0u8; 1])
     }
 
     /// Frames in use: taken from the machine since the rig was made.
@@ -321,14 +332,14 @@ impl Rig {
     }
 
     /// Checks what must hold between system calls, whatever they were:
-    /// every process's charge matches its address space; and the machine's
+    /// every domain's charge matches its address space; and the machine's
     /// frames in use are exactly what the live budgets say they paid for,
     /// plus the kernel's own chunks and directories.
     pub fn check(&self) {
         self.scheduler.check_waits();
         let global = self.scheduler.global();
-        for process in global.processes.iter().flatten() {
-            assert_eq!(process.charged, process.space.frame_count());
+        for domain in global.domains.iter().flatten() {
+            assert_eq!(domain.charged, domain.space.frame_count());
         }
         let mut paid = 0isize;
         let mut chunks = 0usize;

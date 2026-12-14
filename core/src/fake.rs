@@ -135,7 +135,7 @@ impl World {
         self.memory.len() * PAGE
     }
 
-    /// The processes made runnable since the last call, in order, each with
+    /// The threads made runnable since the last call, in order, each with
     /// the context it will resume with.
     pub fn take_runs(&self) -> Vec<Run<FakeContext>> {
         HOST.with(|host| core::mem::take(&mut host.borrow_mut().runs))
@@ -152,17 +152,17 @@ impl World {
     }
 
     /// Every request to make sure no core reaches pages just unmapped, as
-    /// (process, process whose system call was being handled).
+    /// (domain, domain whose thread's system call was being handled).
     pub fn unmapped(&self) -> Vec<(usize, Option<usize>)> {
         HOST.with(|host| host.borrow().unmapped.clone())
     }
 
-    /// The indexes new processes started at.
+    /// The domain indexes new domains started at.
     pub fn started(&self) -> Vec<usize> {
         HOST.with(|host| host.borrow().started.clone())
     }
 
-    /// How often the scheduler stopped using a process's page tables.
+    /// How often the scheduler stopped using a domain's page tables.
     pub fn deactivations(&self) -> usize {
         HOST.with(|host| host.borrow().deactivations)
     }
@@ -312,15 +312,15 @@ impl Host for Fake {
         HOST.with(|host| host.borrow_mut().deactivations += 1);
     }
 
-    fn unmapped(process: usize, current: Option<usize>) {
-        HOST.with(|host| host.borrow_mut().unmapped.push((process, current)));
+    fn unmapped(domain: usize, current: Option<usize>) {
+        HOST.with(|host| host.borrow_mut().unmapped.push((domain, current)));
     }
 
-    fn started(index: usize) {
-        HOST.with(|host| host.borrow_mut().started.push(index));
+    fn started(domain: usize) {
+        HOST.with(|host| host.borrow_mut().started.push(domain));
     }
 
-    fn exit_detail(_index: usize, out: &mut dyn fmt::Write) -> fmt::Result {
+    fn exit_detail(_domain: usize, out: &mut dyn fmt::Write) -> fmt::Result {
         out.write_str("on the fake machine")
     }
 

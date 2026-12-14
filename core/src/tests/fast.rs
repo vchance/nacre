@@ -396,27 +396,32 @@ fn the_fast_path_can_be_turned_off() {
 }
 
 /// Three processes, each able to send to, receive from and call one endpoint,
-/// each with a reply object: so any of them can be client or server.
-fn trio() -> Rig {
+/// each with a reply object: so any of them can be client or server. Returns
+/// their thread slots, in the order they were made.
+fn trio() -> (Rig, [usize; 3]) {
     let mut rig = Rig::new(BIG);
     let endpoint = rig.endpoint();
-    for _ in 0..3 {
+    let mut threads = [0; 3];
+    for thread in &mut threads {
         let budget = rig.budget(BUDGET);
         let p = rig.spawn(&[(endpoint, rights::ALL)], budget);
         let made = rig.ok(p, call::CREATE, [BUDGET_SLOT as u64, 2, 0, 0]);
         assert_eq!(made[1], 1);
+        *thread = p;
     }
-    rig
+    (rig, threads)
 }
 
 /// Runs random calls by three processes on one or two cores, and everything
 /// that came of them.
 fn transcript(ops: &[(u8, u8, u8)], fast: bool) -> (Vec<String>, u64) {
-    let mut rig = trio();
+    let (mut rig, threads) = trio();
     rig.scheduler.set_fast_path(fast);
     let mut log = Vec::new();
     for &(who, op, core) in ops {
-        let p = usize::from(who % 3);
+        // The log names them by the order they were made, not by slot.
+        let n = usize::from(who % 3);
+        let p = threads[n];
         rig.core = usize::from(core % 2);
         let now = rig.world.now();
         let outcome = if op % 10 == 9 {
@@ -452,17 +457,17 @@ fn transcript(ops: &[(u8, u8, u8)], fast: bool) -> (Vec<String>, u64) {
             };
             Some(rig.call8(p, number, args))
         };
-        log.push(std::format!("{p} {op} {} {outcome:?}", rig.core));
-        for q in 0..3 {
+        log.push(std::format!("{n} {op} {} {outcome:?}", rig.core));
+        for (m, &q) in threads.iter().enumerate() {
             if rig.is_woken(q) {
-                log.push(std::format!("  woke {q}: {:?}", rig.answer(q)));
+                log.push(std::format!("  woke {m}: {:?}", rig.answer(q)));
                 rig.woken(q);
             }
         }
         rig.check();
     }
-    for q in 0..3 {
-        log.push(std::format!("end {q}: {:?}", rig.state(q)));
+    for (m, &q) in threads.iter().enumerate() {
+        log.push(std::format!("end {m}: {:?}", rig.state(q)));
     }
     (log, rig.scheduler.fast_calls() + rig.scheduler.fast_replies())
 }

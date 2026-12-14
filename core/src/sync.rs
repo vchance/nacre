@@ -123,7 +123,7 @@ mod held {
     /// As many cores as the idle mask has bits for.
     const CORES: usize = 64;
     /// The most locks one core holds at once. The slow path holds the global
-    /// lock and every process's table (`MAX_PROCESSES`, 16), and may then take
+    /// lock and every domain's table (`MAX_DOMAINS`, 16), and may then take
     /// an object, a reply object, a link, a thread, a timer queue and a run
     /// queue: 23 in all.
     const DEPTH: usize = 32;

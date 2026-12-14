@@ -763,7 +763,7 @@ Where this document was silent or ambiguous, the code chose as follows.
    blocks.
 9. **Timer queues.** One sorted array per core with one entry per thread: a
    thread that blocks again on a core that still holds its old entry replaces
-   it, so `MAX_PROCESSES` entries per core can never overflow. Entries are never
+   it, so `MAX_THREADS` entries per core can never overflow. Entries are never
    taken back when a wait ends early (lazy cancellation); the stale one fires,
    fails the epoch check and does nothing, and costs at most one timer
    interrupt. An entry is inserted on the core the call ran on, under the

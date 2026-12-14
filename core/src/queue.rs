@@ -1,5 +1,5 @@
 //! Per-core queues of runnable work, with stealing. Each core has its own queue
-//! and its own lock, so preempting a process touches only its core's queue, and
+//! and its own lock, so preempting a thread touches only its core's queue, and
 //! an idle core takes work from the others.
 //!
 //! Generic over what is queued, so the scheduler's choices can be tested without
@@ -28,7 +28,7 @@ impl<T, const N: usize> Queue<T, N> {
     }
 
     pub fn push(&mut self, run: T) {
-        // Each process is in at most one queue, so there is always room.
+        // Each thread is in at most one queue, so there is always room.
         assert!(self.length < N, "queue full");
         self.entries[(self.head + self.length) % N] = Some(run);
         self.length += 1;

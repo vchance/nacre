@@ -1,24 +1,24 @@
 //! The kernel's side of scheduling: what needs the hardware. Each core's run
-//! loop, its queue of runnable processes, idle sleep, the timer slice, and the
+//! loop, its queue of runnable threads, idle sleep, the timer slice, and the
 //! page tables a core has active. The scheduling decisions themselves, the
 //! system calls and the capabilities are `nacre_core::scheduler`, which reaches
 //! this through `Host`.
 //!
-//! Each core has its own queue of runnable processes and its own lock, and an
-//! idle core steals from the others. Preempting a process touches only its
+//! Each core has its own queue of runnable threads and its own lock, and an
+//! idle core steals from the others. Preempting a thread touches only its
 //! core's queue. The scheduler has no one lock for the system calls on the IPC
 //! path: each takes the locks of the objects it names (see `docs/ipc.md`
 //! section 4.13), so calls on different endpoints and notifications do not wait
 //! for each other, and what is not on that path takes the scheduler's global
 //! lock. After a call that does not block, the core goes back into the same
-//! process without queueing it.
+//! thread without queueing it.
 //!
-//! A call that blocks its process leaves it with the object it waits on. Whoever
+//! A call that blocks its thread leaves it with the object it waits on. Whoever
 //! wakes it may be another core, at once; so the core that blocked it first
 //! switches away from its page tables, and only then `park`s it, which hands it
 //! back if it was woken meanwhile and otherwise lets the waker queue it.
 //!
-//! Each core also has a queue of deadlines, for the processes that blocked on
+//! Each core also has a queue of deadlines, for the threads that blocked on
 //! it with one. Its timer is set before every run to the earlier of the end of
 //! the slice and the first deadline, and before every sleep to the first
 //! deadline, so that an idle core wakes for a deadline though nothing else
@@ -32,7 +32,7 @@ use core::sync::atomic::AtomicU64;
 use core::sync::atomic::Ordering::Relaxed;
 
 use nacre_core::queue::RunQueues;
-use nacre_core::scheduler::{After, Event, Host, MAX_PROCESSES, Run, WORDS};
+use nacre_core::scheduler::{After, Event, Host, MAX_DOMAINS, MAX_THREADS, Run, WORDS};
 use nacre_core::shootdown::Shootdown;
 use nacre_core::timer::{Entry, Timers};
 
@@ -44,23 +44,23 @@ pub use nacre_core::scheduler::Scheduler as Generic;
 /// The scheduler, fixed to this machine.
 pub type Scheduler = Generic<Hw>;
 
-/// Per core queues of runnable processes, and how many cores hold one.
+/// Per core queues of runnable threads, and how many cores hold one.
 /// Idle cores sleep, and are woken by the queues' kick.
-static QUEUES: RunQueues<Run<Context>, { arch::MAX_CORES }, MAX_PROCESSES> =
+static QUEUES: RunQueues<Run<Context>, { arch::MAX_CORES }, MAX_THREADS> =
     RunQueues::new(arch::interrupt_core);
-/// Per core: the deadlines of the processes that blocked on it.
-static TIMERS: Timers<{ arch::MAX_CORES }, MAX_PROCESSES> = Timers::new();
-/// How long a process runs before the timer takes the CPU from it, if any
-/// other process could use it, in nanoseconds.
+/// Per core: the deadlines of the threads that blocked on it.
+static TIMERS: Timers<{ arch::MAX_CORES }, MAX_THREADS> = Timers::new();
+/// How long a thread runs before the timer takes the CPU from it, if any
+/// other thread could use it, in nanoseconds.
 const SLICE: u64 = arch::TIME_SLICE_US * 1_000;
 /// Per core: how often it woke from sleeping with nothing to do or something.
 static WAKEUPS: [AtomicU64; arch::MAX_CORES] = [const { AtomicU64::new(0) }; arch::MAX_CORES];
-/// Which core runs each process, and who must flush: see `Shootdown`.
-static SHOOTDOWN: Shootdown<{ arch::MAX_CORES }, MAX_PROCESSES> = Shootdown::new();
-/// Per process: every core it has run on, one bit each, and how often the
+/// Which core runs each domain, and who must flush: see `Shootdown`.
+static SHOOTDOWN: Shootdown<{ arch::MAX_CORES }, MAX_DOMAINS> = Shootdown::new();
+/// Per domain: every core it has run on, one bit each, and how often the
 /// timer took the CPU from it.
-static CORES: [AtomicU64; MAX_PROCESSES] = [const { AtomicU64::new(0) }; MAX_PROCESSES];
-static PREEMPTIONS: [AtomicU64; MAX_PROCESSES] = [const { AtomicU64::new(0) }; MAX_PROCESSES];
+static CORES: [AtomicU64; MAX_DOMAINS] = [const { AtomicU64::new(0) }; MAX_DOMAINS];
+static PREEMPTIONS: [AtomicU64; MAX_DOMAINS] = [const { AtomicU64::new(0) }; MAX_DOMAINS];
 
 /// Prints a set of cores as "0, 2".
 struct Cores(u64);
@@ -76,28 +76,29 @@ impl fmt::Display for Cores {
     }
 }
 
-/// Each core runs this until no process is left.
+/// Each core runs this until no thread is left.
 ///
-/// A core keeps a process's tables active while it runs the process and while
-/// the kernel handles its system calls; there is no switch on entering the
-/// kernel, which lives in the other half of the address space. Before it lets
-/// a process go, to a queue or to wait, it drops the tables, so only the core
-/// running a process can have its tables active, and a process's tables can be
-/// freed once it is ended on its own core.
+/// A core keeps a domain's tables active while it runs one of its threads and
+/// while the kernel handles their system calls; there is no switch on entering
+/// the kernel, which lives in the other half of the address space. Before it
+/// lets a thread go, to a queue or to wait, it drops the tables, so only the
+/// core running a domain can have its tables active, and a domain's tables can
+/// be freed once it is ended on its own core.
 pub fn run_core(scheduler: &Scheduler, core: usize) {
+    // The domain whose tables are active.
     let mut loaded: Option<usize> = None;
     let mut current: Option<Run<Context>> = None;
     // When the slice now running ends, on the clock. A slice starts when a
     // core with nothing to run is given something, and is not restarted at
-    // each system call, so a process that makes them cannot keep the CPU by it.
+    // each system call, so a thread that makes them cannot keep the CPU by it.
     let mut slice_end: Option<u64> = None;
     // The time the core's timer is set for, if it is known.
     let mut armed: Option<u64> = None;
-    // A process that blocked and handed the CPU straight to its partner, and
+    // A thread that blocked and handed the CPU straight to its partner, and
     // is not parked yet: that waits until the partner's tables are active.
     let mut switched_from: Option<usize> = None;
     loop {
-        // After a direct switch nothing else is looked at: the next process
+        // After a direct switch nothing else is looked at: the next thread
         // is the partner, the queues are as they were, and no timer changed.
         if switched_from.is_none() && expire(scheduler, core) {
             // Something woke: it may run before what is running continues.
@@ -135,15 +136,16 @@ pub fn run_core(scheduler: &Scheduler, core: usize) {
             }
         };
         let Run {
-            index,
+            thread,
+            domain,
             root,
             mut context,
         } = run;
-        let stale = SHOOTDOWN.enter(core, index);
-        CORES[index].fetch_or(1 << core, Relaxed);
-        if loaded != Some(index) || stale {
-            arch::paging::activate(root, tag(index), stale);
-            loaded = Some(index);
+        let stale = SHOOTDOWN.enter(core, domain);
+        CORES[domain].fetch_or(1 << core, Relaxed);
+        if loaded != Some(domain) || stale {
+            arch::paging::activate(root, tag(domain), stale);
+            loaded = Some(domain);
         }
         // The caller of a direct switch has now been left: its tables are no
         // longer active, so it may be run elsewhere once parked. If it was
@@ -171,9 +173,9 @@ pub fn run_core(scheduler: &Scheduler, core: usize) {
             // assume it was.
             let timer_fired = armed.is_none_or(|time| arch::now_ns() >= time);
             if timer_fired {
-                PREEMPTIONS[index].fetch_add(1, Relaxed);
+                PREEMPTIONS[domain].fetch_add(1, Relaxed);
             }
-            SHOOTDOWN.stopped(index);
+            SHOOTDOWN.stopped(domain);
             arch::paging::deactivate();
             loaded = None;
             // The timer is spent if it was what interrupted: set it again.
@@ -182,7 +184,8 @@ pub fn run_core(scheduler: &Scheduler, core: usize) {
                 slice_end = None;
             }
             let run = Run {
-                index,
+                thread,
+                domain,
                 root,
                 context,
             };
@@ -195,7 +198,7 @@ pub fn run_core(scheduler: &Scheduler, core: usize) {
             // woken thread and the running one, not of queue lengths.
             current = if timer_fired || QUEUES.queued(core) > 0 {
                 // Back of its own queue, and the next piece of work, usually
-                // this process again.
+                // this thread again.
                 QUEUES.requeue(core, run)
             } else {
                 Some(run)
@@ -207,10 +210,11 @@ pub fn run_core(scheduler: &Scheduler, core: usize) {
             Trap::Fault(fault) => Event::Fault(fault),
             Trap::Syscall { number, args } => Event::Syscall { number, args },
         };
-        match scheduler.finish(index, context, event, core) {
+        match scheduler.finish(thread, context, event, core) {
             After::Continue(context) => {
                 current = Some(Run {
-                    index,
+                    thread,
+                    domain,
                     root,
                     context,
                 })
@@ -219,18 +223,18 @@ pub fn run_core(scheduler: &Scheduler, core: usize) {
                 // The partner runs next, on this CPU, with no queue or timer
                 // work in between. The caller is parked once the partner's
                 // tables have replaced its own; `loaded` forces that.
-                SHOOTDOWN.stopped(index);
+                SHOOTDOWN.stopped(domain);
                 loaded = None;
-                switched_from = Some(index);
+                switched_from = Some(thread);
                 current = Some(next);
             }
             After::Stop => {
                 // Before it is parked, which is when another core may start to
                 // run it, or end it and free its tables.
-                SHOOTDOWN.stopped(index);
+                SHOOTDOWN.stopped(domain);
                 arch::paging::deactivate();
                 loaded = None;
-                match scheduler.park(index) {
+                match scheduler.park(thread) {
                     // Woken meanwhile: this core still holds it.
                     Some(run) => current = Some(run),
                     None => QUEUES.done(),
@@ -240,14 +244,14 @@ pub fn run_core(scheduler: &Scheduler, core: usize) {
     }
 }
 
-/// Wakes the processes whose deadlines on `core` have come, if any; true if it
-/// did. Entries are not taken back when a process is woken some other way, so
+/// Wakes the threads whose deadlines on `core` have come, if any; true if it
+/// did. Entries are not taken back when a thread is woken some other way, so
 /// the scheduler decides whether each still means anything.
 fn expire(scheduler: &Scheduler, core: usize) -> bool {
     let now = arch::now_ns();
     // Taken off the queue first, and its lock let go: it is below the
     // objects' in the order of locks.
-    let mut due = [None; MAX_PROCESSES];
+    let mut due = [None; MAX_THREADS];
     let mut count = 0;
     while let Some(entry) = TIMERS.pop_due(core, now) {
         due[count] = Some(entry);
@@ -276,19 +280,19 @@ pub fn report_idle(console: &mut impl fmt::Write) {
     }
 }
 
-/// The tag a process's translations are cached under: never 0, the kernel's.
-fn tag(index: usize) -> usize {
-    index + 1
+/// The tag a domain's translations are cached under: never 0, the kernel's.
+fn tag(domain: usize) -> usize {
+    domain + 1
 }
 
-/// True once no process is left. If none can run, none runs and none is
+/// True once no thread is left. If none can run, none runs and none is
 /// queued, whatever still waits never continues, and is ended.
 fn finished(scheduler: &Scheduler) -> bool {
     if QUEUES.busy() != 0 {
         return false;
     }
     // With the global lock held, and every queue locked after it, as
-    // everywhere: nothing can be queued or taken meanwhile. A process waiting
+    // everywhere: nothing can be queued or taken meanwhile. A thread waiting
     // for a deadline will be woken by it, on some core, so is not stuck.
     scheduler.end_if_stuck(
         || QUEUES.quiescent(),
@@ -328,14 +332,14 @@ impl Host for Hw {
         arch::paging::deactivate();
     }
 
-    fn unmapped(process: usize, current: Option<usize>) {
-        SHOOTDOWN.shootdown(process, current, arch::interrupt_core);
+    fn unmapped(domain: usize, current: Option<usize>) {
+        SHOOTDOWN.shootdown(domain, current, arch::interrupt_core);
     }
 
-    fn started(index: usize) {
-        SHOOTDOWN.reset(index);
-        CORES[index].store(0, Relaxed);
-        PREEMPTIONS[index].store(0, Relaxed);
+    fn started(domain: usize) {
+        SHOOTDOWN.reset(domain);
+        CORES[domain].store(0, Relaxed);
+        PREEMPTIONS[domain].store(0, Relaxed);
     }
 
     fn now() -> u64 {
@@ -353,9 +357,9 @@ impl Host for Hw {
         );
     }
 
-    fn exit_detail(index: usize, out: &mut dyn fmt::Write) -> fmt::Result {
-        let preemptions = PREEMPTIONS[index].load(Relaxed);
-        let cores = Cores(CORES[index].load(Relaxed));
+    fn exit_detail(domain: usize, out: &mut dyn fmt::Write) -> fmt::Result {
+        let preemptions = PREEMPTIONS[domain].load(Relaxed);
+        let cores = Cores(CORES[domain].load(Relaxed));
         write!(out, "preempted {preemptions} times, ran on cores {cores}")
     }
 }

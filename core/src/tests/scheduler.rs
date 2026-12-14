@@ -6,7 +6,7 @@ use proptest::prelude::*;
 use super::harness::{OK, Outcome, PAGE_SIZE, Rig, failed};
 use crate::cap::{ObjectId, Rights, rights};
 use crate::object::Object;
-use crate::scheduler::{BUDGET_SLOT, MAX_PROCESSES, NO_SLOT, NONE, State, call, info, status};
+use crate::scheduler::{BUDGET_SLOT, MAX_DOMAINS, MAX_THREADS, NO_SLOT, NONE, State, call, info, status};
 use crate::space::{USER_BASE, USER_END};
 use crate::timer::NEVER;
 
@@ -83,7 +83,7 @@ fn a_spawned_process_has_its_capabilities_and_a_budget() {
     assert_eq!(rig.rights_in(p, BUDGET_SLOT as u64), Some(rights::SPEND));
     assert_eq!(rig.object_in(p, 1), None);
     // Its address space is paid for.
-    let charged = rig.scheduler.global().processes[p].as_ref().unwrap().charged;
+    let charged = rig.scheduler.global().domains[rig.domain(p)].as_ref().unwrap().charged;
     assert_eq!(rig.left(budget), BUDGET - charged);
     assert!(charged > STACK_AND_CODE);
     rig.check();
@@ -114,7 +114,7 @@ fn spawn_refuses_what_it_cannot_start() {
     assert_eq!(rig.frames_used(), used);
     assert_eq!(rig.left(poor), 3);
     // Only so many processes.
-    for _ in 0..MAX_PROCESSES {
+    for _ in 0..MAX_DOMAINS {
         rig.spawn(&[], budget);
     }
     assert_eq!(rig.try_spawn(&[], budget), Err("too many processes"));
@@ -159,7 +159,9 @@ fn exit_ends_the_process_and_gives_back_all_it_used() {
     // The slot can be used again, and the shootdown state starts afresh.
     let q = rig.spawn(&[], budget);
     assert_eq!(q, p);
-    assert_eq!(rig.world.started(), [p, p]);
+    // `started` is told the domain's slot, not the thread's.
+    let d = rig.domain(p);
+    assert_eq!(rig.world.started(), [d, d]);
 }
 
 #[test]
@@ -1167,7 +1169,8 @@ fn mapping_shares_memory_and_revoking_unmaps_it_from_the_other_process() {
     // Gone from b, and b's cores were asked to stop reaching it, from a's.
     assert!(!rig.can_read(b, AT as usize));
     assert!(rig.can_read(a, AT as usize));
-    assert_eq!(rig.world.unmapped(), [(b, Some(a))]);
+    let (da, db) = (rig.domain(a), rig.domain(b));
+    assert_eq!(rig.world.unmapped(), [(db, Some(da))]);
     assert_eq!(
         rig.call(b, call::MAP, args(slot, AT)),
         failed(status::NO_CAPABILITY)
@@ -1177,7 +1180,7 @@ fn mapping_shares_memory_and_revoking_unmaps_it_from_the_other_process() {
     // Deleting a's own capability unmaps its pages, and the object goes.
     assert_eq!(rig.call(a, call::DELETE, args(1, 0)), Outcome::Reply(OK));
     assert!(!rig.can_read(a, AT as usize));
-    assert_eq!(rig.world.unmapped(), [(b, Some(a)), (a, Some(a))]);
+    assert_eq!(rig.world.unmapped(), [(db, Some(da)), (da, Some(da))]);
     // The kernel still holds the object.
     assert!(rig.exists(memory));
     rig.check();
@@ -1190,8 +1193,8 @@ fn a_mapping_is_read_only_without_the_write_right() {
     assert_eq!(rig.call(b, call::MAP, args(slot, AT)), Outcome::Reply(OK));
     let entry = {
         let global = rig.scheduler.global();
-        let process = global.processes[b].as_ref().unwrap();
-        process.space.read(AT as usize, &mut [0u8; 1])
+        let domain = global.domains[rig.domain(b)].as_ref().unwrap();
+        domain.space.read(AT as usize, &mut [0u8; 1])
     };
     assert!(entry);
     // Without read there is nothing to map.
@@ -1250,12 +1253,12 @@ fn only_so_many_mappings_and_a_failed_map_leaves_nothing() {
             "{k}"
         );
     }
-    let before = rig.scheduler.global().processes[p].as_ref().unwrap().charged;
+    let before = rig.scheduler.global().domains[rig.domain(p)].as_ref().unwrap().charged;
     assert_eq!(
         rig.call(p, call::MAP, args(16, AT + 16 * PAGE_SIZE as u64)),
         failed(status::FULL)
     );
-    assert_eq!(rig.scheduler.global().processes[p].as_ref().unwrap().charged, before);
+    assert_eq!(rig.scheduler.global().domains[rig.domain(p)].as_ref().unwrap().charged, before);
     // Deleting one frees the place.
     assert_eq!(rig.call(p, call::DELETE, args(3, 0)), Outcome::Reply(OK));
     assert_eq!(
@@ -1271,7 +1274,7 @@ fn poor(extra: usize) -> (Rig, usize, ObjectId) {
     let big = rig.budget(BUDGET);
     let needed = {
         let p = rig.spawn(&[], big);
-        let charged = rig.scheduler.global().processes[p].as_ref().unwrap().charged;
+        let charged = rig.scheduler.global().domains[rig.domain(p)].as_ref().unwrap().charged;
         rig.call(p, call::EXIT, [0; 4]);
         charged
     };
@@ -1333,7 +1336,7 @@ fn allocate_pays_for_the_object_and_delete_pays_it_back() {
     assert_eq!(rig.call(p, call::DELETE, args(0, 0)), Outcome::Reply(OK));
     assert!(!rig.exists(object));
     assert!(!rig.can_read(p, AT as usize));
-    let tables = rig.scheduler.global().processes[p].as_ref().unwrap().charged;
+    let tables = rig.scheduler.global().domains[rig.domain(p)].as_ref().unwrap().charged;
     assert_eq!(rig.left(budget), BUDGET - tables);
     rig.check();
 }
@@ -1551,7 +1554,7 @@ fn ending_every_process_wakes_nobody_and_returns_every_frame() {
         "stopped: waiting for something that cannot come"
     ));
     assert!(rig.world.take_runs().is_empty());
-    assert!((0..MAX_PROCESSES).all(|p| !rig.alive(p)));
+    assert!((0..MAX_THREADS).all(|p| !rig.alive(p)));
     assert_eq!(rig.left(budget), BUDGET * 3);
     rig.check();
     rig.scheduler.clear();
@@ -1760,7 +1763,7 @@ fn fuzz(steps: &[(u8, u8, u8, u8, u8)]) {
         "stopped: waiting for something that cannot come"
     ));
     rig.world.take_runs();
-    assert!((0..MAX_PROCESSES).all(|p| !rig.alive(p)));
+    assert!((0..MAX_THREADS).all(|p| !rig.alive(p)));
     rig.check();
     // Everything the processes made is gone; what is left is the kernel's.
     assert_eq!(rig.left(root), BUDGET * 4);
