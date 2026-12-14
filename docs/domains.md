@@ -3,7 +3,8 @@
 Status: accepted by the owner, 2026-12-13. Implements the rest of the owner's decision 2
 (ARCHITECTURE.md section 6): thread, domain and address-space objects with
 generation-checked handles, and user-space spawn, before IPC steps 9 and 10.
-Threads are built (docs/threads.md). Budget teardown, fault endpoints and the
+Threads are built (docs/threads.md). Steps 1 and 2 of section 8 are built (as
+built, section 9), and the fuzzing and loom work of step 5. Budget teardown, fault endpoints and the
 linked derivation tree come after this and build on it.
 
 ## 1. Today
@@ -96,14 +97,14 @@ counts per domain; root-task spawn time.
 
 ## 8. Steps
 
-1. Domain and address-space objects; boot spawns through them, unchanged in
-   behaviour.
-2. The calls in section 3; the host tests.
+1. Done. Domain and address-space objects; boot spawns through them,
+   unchanged in behaviour.
+2. Done. The calls in section 3; the host tests.
 3. User-space spawn in the `user` library; a matrix program that spawns a
    child, talks to it and ends it.
 4. Boot through a root task.
-5. Fuzzers learn the new calls; loom for ending a domain racing `MAP_INTO`
-   and `THREAD_START` into it.
+5. Done. Fuzzers learn the new calls; loom for ending a domain racing
+   `MAP_INTO` and `THREAD_START` into it.
 
 ## Loader (as built)
 
@@ -157,3 +158,44 @@ The tests build every program in `user/src/bin` for both targets (with the
 flags `kernel/build.rs` uses) and parse and plan each; property tests and the
 `loader` fuzz target also check that the kernel's loader accepts what this one
 does and puts the same bytes in memory.
+
+## 9. As built: the kernel (steps 1 and 2)
+
+The exact arguments, results and statuses of each call are documented in
+`abi/src/lib.rs`. What section 3 did not settle:
+
+- **Objects.** A domain capability names a slot of the kernel's fixed table of
+  16 domains and the generation it was made for. A call on a capability to an
+  ended domain returns `GONE`, except `DOMAIN_INFO`, which answers `ENDED` and
+  how, even after the slot is used again: the object keeps that itself. The
+  object, unlike the domain, lasts as long as capabilities to it.
+- **Statuses.** No free domain slot is `NO_MEMORY`, as for threads and
+  endpoints; `FULL` is the caller's full table (or, for `DOMAIN_GIVE`, a taken
+  slot in the child). A domain that is ending or has ended refuses
+  `DOMAIN_GIVE`, `MAP_INTO`, `THREAD_CREATE` and `DOMAIN_END` with `GONE`.
+- **Executable memory.** A new right, `EXECUTE` (512), which `ALLOCATE` grants
+  with `READ` and `WRITE`. The last argument of `MAP_INTO` is one of
+  `abi::access::{READ_ONLY, READ_WRITE, READ_EXECUTE}`; anything else,
+  write with execute included, is `INVALID`, and asking for more than the
+  capability has is `NOT_PERMITTED`. Executable pages are synchronised with
+  the instruction cache (`sync_code`) as they are mapped, so what the parent
+  wrote before the call is what runs. `MAP` still never maps executable.
+- **What a mapping goes with.** One in the caller's own domain goes with the
+  capability it was made through, as before: `DELETE` removes it and frees the
+  address, which is how a loader removes its temporary mapping (`DERIVE`,
+  `MAP`, copy, `DELETE`). One in another domain is like a capability derived
+  from that one: `DELETE` leaves it (the mapping itself keeps the memory), and
+  `REVOKE` of the capability or of an ancestor removes it. It also goes when
+  the domain ends.
+- **Threads.** `THREAD_START` needs only the thread capability and starts the
+  thread in the thread's domain; `THREAD_STOP` still works only on a thread of
+  the caller's own domain (`INVALID` otherwise). `DOMAIN_END` returns without
+  waiting for threads that are running on other cores.
+- **Locking.** The new calls take the general path: the global lock and every
+  domain's table in slot order (`docs/ipc.md` section 4.13), so none needs a
+  new order for two tables.
+- **Compatibility.** `THREAD_CREATE`'s second argument was ignored in 1.1 and
+  is a domain slot from 1.2: a program must pass `NO_SLOT` for its own.
+- **A domain with no threads** ends only by `DOMAIN_END` or with the run.
+  Deleting the last capability to it does not end it, so its slot stays taken
+  until budget teardown is built.

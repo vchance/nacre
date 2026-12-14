@@ -1,6 +1,6 @@
 # Nacre: architecture and design goals
 
-Status: exploratory draft. A prototype kernel in this repository covers M0, M1 and much of M2, with threads and the counter layer with exact per-thread CPU time (docs/metrics.md step 1). "Nacre" is a working name.
+Status: exploratory draft. A prototype kernel in this repository covers M0, M1 and much of M2, with threads, domain objects with the calls that build one from user space (docs/domains.md steps 1 and 2) and the counter layer with exact per-thread CPU time (docs/metrics.md step 1). "Nacre" is a working name.
 
 How to read this document:
 
@@ -180,7 +180,7 @@ So there are two layers:
 
 The message layer is specified in [docs/ipc.md](docs/ipc.md), which replaces the earlier channel design (a pair of rings plus a kernel queue for capability transfer). Where this section and that document disagree, the document wins.
 
-**Versioning.** Decided (owner, 2026-12-13): a `VERSION` system call returns a major and minor ABI version and a bitmap of optional features. The major version changes only when a call's meaning changes, and call numbers are never reused (as with the retired 2 and 3); the minor version grows when calls are added. Programs check once at start. Unknown calls return `INVALID`. The interface is defined once, in the `abi` crate, for the kernel and programs alike. Version 1.1 added the four thread calls (`THREAD_CREATE`, `THREAD_START`, `THREAD_EXIT`, `THREAD_STOP`, numbers 20 to 23), the `CONTROL` right and the `THREADS` feature bit (`docs/threads.md`).
+**Versioning.** Decided (owner, 2026-12-13): a `VERSION` system call returns a major and minor ABI version and a bitmap of optional features. The major version changes only when a call's meaning changes, and call numbers are never reused (as with the retired 2 and 3); the minor version grows when calls are added. Programs check once at start. Unknown calls return `INVALID`. The interface is defined once, in the `abi` crate, for the kernel and programs alike. Version 1.1 added the four thread calls (`THREAD_CREATE`, `THREAD_START`, `THREAD_EXIT`, `THREAD_STOP`, numbers 20 to 23), the `CONTROL` right and the `THREADS` feature bit (`docs/threads.md`). Version 1.2 added the five domain calls (numbers 24 to 28), the `EXECUTE` right, the `DOMAINS` feature bit and a domain argument to `THREAD_CREATE` (`docs/domains.md`); the last gives a meaning to a word that 1.1 ignored, as `docs/domains.md` section 3 has it, so a program that passed zero there must now pass `NO_SLOT`.
 
 **Typed messages.** Messages are fixed-layout Rust structs, validated on receipt with no parsing step. Interfaces carry a version hash checked at connection time. WASI interfaces, defined in WIT, are mapped onto these at the runtime boundary. I would not design a new schema language until two real services exist.
 

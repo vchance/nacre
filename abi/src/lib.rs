@@ -177,11 +177,11 @@ pub mod feature {
     pub const ALL: u64 = THREADS | DOMAINS;
 }
 
-/// What `CREATE` makes. Threads are not here: a thread is made by
-/// `THREAD_CREATE`, which puts it in the caller's own domain and needs a free
-/// slot of the kernel's fixed table of threads, so it is not one more kind of
-/// object that any budget makes anywhere. `CREATE` of an unknown kind returns
-/// `INVALID`.
+/// What `CREATE` makes. Threads and domains are not here: they are made by
+/// `THREAD_CREATE`, which puts a thread in a domain, and `DOMAIN_CREATE`, and
+/// each needs a free slot of a fixed table of the kernel's, so they are not two
+/// more kinds of object that any budget makes without limit. `CREATE` of an
+/// unknown kind returns `INVALID`.
 pub mod kind {
     pub const ENDPOINT: u64 = 0;
     pub const NOTIFICATION: u64 = 1;
