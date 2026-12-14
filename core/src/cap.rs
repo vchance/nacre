@@ -24,6 +24,9 @@ pub enum Kind {
     Endpoint,
     Notification,
     Reply,
+    /// A thread: its slot is the number of its record, which the scheduler
+    /// compares with the generation the object remembers.
+    Thread,
     /// Memory or a budget: nothing the IPC path locks.
     Other,
 }

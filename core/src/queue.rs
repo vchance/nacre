@@ -28,7 +28,8 @@ impl<T, const N: usize> Queue<T, N> {
     }
 
     pub fn push(&mut self, run: T) {
-        // Each thread is in at most one queue, so there is always room.
+        // Each thread is in at most one queue, and the owner of the queues
+        // makes room for what is left of one that has ended.
         assert!(self.length < N, "queue full");
         self.entries[(self.head + self.length) % N] = Some(run);
         self.length += 1;
@@ -42,6 +43,23 @@ impl<T, const N: usize> Queue<T, N> {
         self.head = (self.head + 1) % N;
         self.length -= 1;
         run
+    }
+
+    /// Takes out the first entry `wanted` is true of, keeping the order of the
+    /// others.
+    pub fn remove_where(&mut self, wanted: impl Fn(&T) -> bool) -> Option<T> {
+        let mut found = None;
+        for _ in 0..self.length {
+            let entry = self.entries[self.head].take();
+            self.head = (self.head + 1) % N;
+            self.length -= 1;
+            match entry {
+                Some(entry) if found.is_none() && wanted(&entry) => found = Some(entry),
+                Some(entry) => self.push(entry),
+                None => {}
+            }
+        }
+        found
     }
 
     pub fn len(&self) -> usize {
@@ -122,6 +140,16 @@ impl<T, const CORES: usize, const N: usize> RunQueues<T, CORES, N> {
             self.wake_one(core);
         }
         next
+    }
+
+    /// Takes the first queued entry `wanted` is true of out of whichever queue
+    /// holds it. Counts nothing as taken: the entry is dropped, not run.
+    pub fn remove_where(&self, wanted: impl Fn(&T) -> bool) -> Option<T> {
+        (0..CORES).find_map(|q| {
+            self.queues[q]
+                .lock_rank(rank::RUNQUEUE | q as u32)
+                .remove_where(&wanted)
+        })
     }
 
     /// The core is about to look for work one last time and then sleep. Any

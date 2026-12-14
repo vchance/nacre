@@ -50,6 +50,8 @@ struct HostLog {
     deactivations: usize,
     /// What the scheduler asked to be woken for: (core, thread, epoch, time).
     deadlines: Vec<(usize, ThreadId, u64, u64)>,
+    /// The cores the scheduler kicked, in order.
+    kicks: Vec<usize>,
 }
 
 impl HostLog {
@@ -62,6 +64,7 @@ impl HostLog {
             started: Vec::new(),
             deactivations: 0,
             deadlines: Vec::new(),
+            kicks: Vec::new(),
         }
     }
 }
@@ -141,6 +144,31 @@ impl World {
         HOST.with(|host| core::mem::take(&mut host.borrow_mut().runs))
     }
 
+    /// The threads made runnable by being woken (their contexts hold the
+    /// results they were woken with) since the last call, in order. A thread
+    /// just started has none, and stays queued, for a test to take with
+    /// `take_run`, as a core would.
+    pub fn take_woken_runs(&self) -> Vec<Run<FakeContext>> {
+        HOST.with(|host| {
+            let mut host = host.borrow_mut();
+            let (woken, fresh): (Vec<_>, Vec<_>) = core::mem::take(&mut host.runs)
+                .into_iter()
+                .partition(|run| run.context.result.is_some());
+            host.runs = fresh;
+            woken
+        })
+    }
+
+    /// The threads on a run queue, in order.
+    pub fn queued(&self) -> Vec<ThreadId> {
+        HOST.with(|host| host.borrow().runs.iter().map(|run| run.id()).collect())
+    }
+
+    /// A core takes thread `thread`'s entry off its queue, if it is there.
+    pub fn take_run(&self, thread: ThreadId) -> Option<Run<FakeContext>> {
+        <Fake as Host>::dequeue(thread)
+    }
+
     /// What programs asked to have written so far.
     pub fn output(&self) -> Vec<u8> {
         HOST.with(|host| host.borrow().output.clone())
@@ -194,6 +222,11 @@ impl World {
             due.sort_by_key(|d| d.3);
             due.into_iter().map(|d| (d.1, d.2)).collect()
         })
+    }
+
+    /// The cores the scheduler kicked since the last call, in order.
+    pub fn take_kicks(&self) -> Vec<usize> {
+        HOST.with(|host| core::mem::take(&mut host.borrow_mut().kicks))
     }
 
     /// The ranges passed to `sync_code` so far, as (address, length).
@@ -334,5 +367,17 @@ impl Host for Fake {
                 .deadlines
                 .push((core, thread, epoch, deadline));
         });
+    }
+
+    fn kick(core: usize) {
+        HOST.with(|host| host.borrow_mut().kicks.push(core));
+    }
+
+    fn dequeue(thread: ThreadId) -> Option<Run<FakeContext>> {
+        HOST.with(|host| {
+            let mut host = host.borrow_mut();
+            let at = host.runs.iter().position(|run| run.id() == thread)?;
+            Some(host.runs.remove(at))
+        })
     }
 }

@@ -42,6 +42,12 @@ pub enum Object<A: Arch> {
     Notification(Slot),
     /// What a server answers one caller through: see `ipc::Reply`.
     Reply(Slot),
+    /// A thread of a domain, named across time: the slot of its record and
+    /// the generation of the use of the slot it is (see `ThreadId`). The
+    /// thread's record is the scheduler's, not this object's; the object
+    /// reads as dead once the record's generation or liveness differs, and
+    /// stays until its last capability goes.
+    Thread { slot: usize, generation: u64 },
     /// Pages that holders with the read right can map, and the budget they
     /// were charged to, if any.
     Memory {
@@ -73,12 +79,18 @@ impl<A: Arch> Object<A> {
         Object::Reply(UNASSIGNED)
     }
 
+    /// The thread in record `slot`, which is the `generation`-th to use it.
+    pub fn thread(slot: usize, generation: u64) -> Self {
+        Object::Thread { slot, generation }
+    }
+
     /// What kind of object this is to the IPC path, and its slot.
     pub fn ipc(&self) -> (Kind, Slot) {
         match self {
             Object::Endpoint(slot) => (Kind::Endpoint, *slot),
             Object::Notification(slot) => (Kind::Notification, *slot),
             Object::Reply(slot) => (Kind::Reply, *slot),
+            Object::Thread { slot, .. } => (Kind::Thread, *slot as Slot),
             _ => (Kind::Other, 0),
         }
     }

@@ -143,7 +143,9 @@ struct ModeInfo {
 /// Formats 0 to 2 are 32 bits per pixel in a linear framebuffer.
 const PIXEL_BLT_ONLY: u32 = 3;
 
-const STACK_SIZE: usize = 64 * 1024;
+/// Twice what a release build needs: a debug build passes a program's saved
+/// registers by value, many times over, through the scheduler's calls.
+const STACK_SIZE: usize = 128 * 1024;
 
 /// The guard page is left unmapped, so overflowing the stack faults.
 #[repr(C, align(4096))]

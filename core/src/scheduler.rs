@@ -119,6 +119,16 @@ pub trait Host: Arch {
     /// second way, so that the entry names the thread it was made for and
     /// `timeout` does not rely on that property of epochs.
     fn deadline(core: usize, thread: ThreadId, epoch: u64, deadline: u64);
+    /// Interrupts `core`, which then enters the kernel at once if it runs a
+    /// program, or at the next time it runs one if it is in the kernel: the
+    /// way a thread running on another core is made to end (see
+    /// `Scheduler::interrupted`). It may be called with locks held.
+    fn kick(core: usize);
+    /// Takes thread `thread`'s entry out of the run queues, if it is in one,
+    /// and gives it back. It need not find it: a core that took the entry out
+    /// a moment before has it in hand, and `Scheduler::admit` tells that core
+    /// the thread is gone. It may be called with locks held.
+    fn dequeue(thread: ThreadId) -> Option<Run<Self::Context>>;
 }
 
 /// What brought a thread back to the kernel, apart from the timer, which is
@@ -229,7 +239,7 @@ fn short([status, first, second, third]: [u64; 4]) -> Results {
 
 /// The results of `call::VERSION`: the status, major, minor and features.
 fn version() -> Results {
-    short([status::OK, abi::VERSION_MAJOR, abi::VERSION_MINOR, abi::feature::NONE])
+    short([status::OK, abi::VERSION_MAJOR, abi::VERSION_MINOR, abi::feature::ALL])
 }
 
 /// Results now, or `None` if the caller now waits and is answered later.
@@ -251,6 +261,15 @@ pub enum State {
     /// A caller whose message was taken, waiting for the reply object to be
     /// used to answer it. It holds no capability to the reply object.
     Calling(ObjectId),
+    /// Made by `THREAD_CREATE` and not started: it has no registers and is on
+    /// no queue, and only `THREAD_START` or the end of its domain changes
+    /// that. It is a thread of its domain (it has a slot, and the domain's
+    /// threads include it) but not a live one: it does not keep the domain
+    /// from ending when the last started thread has.
+    Stopped,
+    /// In `THREAD_STOP`, waiting for this thread, running on another core, to
+    /// be stopped by that core. Woken by whoever retires that thread.
+    Stopping(ThreadId),
 }
 
 /// Shared memory mapped through a capability, removed when it is deleted.
@@ -272,6 +291,10 @@ pub struct DomainState<H: Host> {
     pub charged: usize,
     pub space: AddressSpace<H>,
     pub mappings: [Option<Mapping>; MAX_MAPPINGS],
+    /// It has been ended, but a thread of it still runs on some core, so its
+    /// address space stays until the last of them has stopped (see
+    /// `Locked::end`). Its capabilities are gone and no new thread is made.
+    pub ending: bool,
 }
 
 /// The reply object a thread waits to receive with.
@@ -316,7 +339,23 @@ struct Thread<C> {
     woken: bool,
     /// How many of its calls were handed straight to their partner.
     direct: u64,
+    /// A core holds it: from when that core took it from a queue (`admit`) or
+    /// began handling its call (`finish`), to when it has switched away from
+    /// its domain's page tables and let it go (`park`, `yield_run`) or ended
+    /// it. While it is set the thread's domain's address space is not freed.
+    /// Set and cleared under the thread's lock, as `dying` is, so that
+    /// whoever marks it dying learns in the same step whether a core holds it.
+    running: bool,
+    /// It is to end: another thread stopped it, or its domain is ending. A
+    /// core that holds it ends it at its next entry to the kernel instead of
+    /// resuming it; one that does not is ended on the spot by whoever marked
+    /// it. A thread is never un-marked, and nothing admits or wakes it.
+    dying: bool,
+    /// The threads, by slot, that wait in `THREAD_STOP` for this one to stop.
+    awaited_by: u64,
 }
+
+const _: () = assert!(MAX_THREADS <= 64, "`awaited_by` has a bit per thread");
 
 impl<C> Thread<C> {
     const fn new() -> Self {
@@ -334,6 +373,9 @@ impl<C> Thread<C> {
             parked: false,
             woken: false,
             direct: 0,
+            running: false,
+            dying: false,
+            awaited_by: 0,
         }
     }
 
@@ -382,6 +424,10 @@ fn is_memory<H: Host>(object: &Object<H>) -> bool {
     matches!(object, Object::Memory { .. })
 }
 
+fn is_thread<H: Host>(object: &Object<H>) -> bool {
+    matches!(object, Object::Thread { .. })
+}
+
 /// How many endpoints, notifications and reply objects can exist at once; a
 /// slot of each kind has a lock of its own. Small under loom, whose models
 /// build one scheduler per interleaving.
@@ -428,6 +474,8 @@ pub struct Global<H: Host> {
     /// The domain whose thread's system call is being handled, by the core
     /// that holds the lock.
     current: Option<usize>,
+    /// The thread whose system call that is.
+    current_thread: Option<usize>,
     endpoint_slots: Slots<ENDPOINTS>,
     notification_slots: Slots<NOTIFICATIONS>,
     reply_slots: Slots<REPLIES>,
@@ -486,6 +534,7 @@ macro_rules! scheduler_body {
                 last_id: 0,
                 cores: 1,
                 current: None,
+                current_thread: None,
                 endpoint_slots: Slots::new(),
                 notification_slots: Slots::new(),
                 reply_slots: Slots::new(),
@@ -607,9 +656,11 @@ impl<H: Host> Scheduler<H> {
     fn lock_slow(&self, current: Option<usize>) -> SlowLock<'_, H> {
         self.slow_calls.fetch_add(1, Relaxed);
         // Before the global lock: a thread's lock ranks below it.
+        let thread = current;
         let current = current.map(|t| self.domain_of(t));
         let mut guard = self.lock_global();
         guard.current = current;
+        guard.current_thread = thread;
         let tables = core::array::from_fn(|d| self.table(d));
         SlowLock {
             scheduler: self,
@@ -793,8 +844,15 @@ impl<H: Host> Scheduler<H> {
             if !thread.is(id) {
                 return After::Stop;
             }
-            thread.context = Some(context);
+            // This core holds it, whichever way it came to.
+            thread.running = true;
             thread.last_core = core;
+            if thread.dying {
+                // Stopped while it ran: it does not make its call. Its core
+                // parks it next, which ends it.
+                return After::Stop;
+            }
+            thread.context = Some(context);
         }
         let flow = match event {
             Event::Fault(fault) => {
@@ -806,15 +864,25 @@ impl<H: Host> Scheduler<H> {
             Event::Syscall { number, args } => self.syscall(i, number, args),
         };
         match flow {
-            Flow::Ran => After::Continue(
-                self.thread(i)
-                    .context
-                    .take()
-                    .expect("its context is here"),
-            ),
+            Flow::Ran => {
+                let mut thread = self.thread(i);
+                if thread.dying {
+                    // Stopped, or its domain ended, while its call ran.
+                    return After::Stop;
+                }
+                After::Continue(thread.context.take().expect("its context is here"))
+            }
             Flow::Blocked | Flow::Ended => After::Stop,
             Flow::Handoff(next) => {
                 let mut thread = self.thread(next);
+                // The partner was taken off its wait by the call, with the
+                // caller's locks held, but its own domain may have ended since
+                // (end retires, or marks, a thread that is not running): then
+                // there is nothing to switch to, and the caller just waits.
+                if !thread.alive || thread.dying || thread.context.is_none() {
+                    return After::Stop;
+                }
+                thread.running = true;
                 After::Switch(Run {
                     thread: next,
                     generation: thread.generation,
@@ -824,6 +892,48 @@ impl<H: Host> Scheduler<H> {
                 })
             }
         }
+    }
+
+    /// A core took `run` from a run queue and is about to run it: true if it
+    /// may, and the thread is then held by that core (`running`); false if
+    /// the thread ended while it was queued (it was stopped, or its domain
+    /// ended, and the entry could not be taken back, or was taken just now),
+    /// and the core drops the entry. A core must not use `run.root` before
+    /// this says yes: the page tables it names may be freed with the domain.
+    ///
+    /// The thread's lock covers the test and the marking, and `end` and
+    /// `THREAD_STOP` mark a thread dying and look at `running` under that
+    /// lock too, so either this core sees the mark and refuses, or whoever
+    /// marks sees the thread held, and waits for this core to stop it.
+    pub fn admit(&self, run: &Run<H::Context>, core: usize) -> bool {
+        let mut thread = self.thread(run.thread);
+        if !thread.is(run.id()) || thread.dying {
+            return false;
+        }
+        thread.running = true;
+        thread.last_core = core;
+        true
+    }
+
+    /// A core that held thread `id` was interrupted (by its timer, or kicked)
+    /// and has switched to the kernel's tables. False if the thread is ending:
+    /// it has been ended here and the core drops it. If `queue`, the core is
+    /// about to put it on a queue, and it no longer counts as running.
+    pub fn interrupted(&self, id: ThreadId, queue: bool) -> bool {
+        {
+            let mut thread = self.thread(id.slot);
+            if !thread.is(id) {
+                return false;
+            }
+            if !thread.dying {
+                if queue {
+                    thread.running = false;
+                }
+                return true;
+            }
+        }
+        self.retire(id.slot);
+        false
     }
 
     /// The core that handled a call that blocked thread `id` has stopped
@@ -842,8 +952,17 @@ impl<H: Host> Scheduler<H> {
         if !thread.is(id) {
             return None;
         }
+        if thread.dying {
+            // Stopped, or its domain ended, while this core held it, and the
+            // core has now left its page tables: the last place it could be
+            // seen running. Ending it may free the domain.
+            drop(thread);
+            self.retire(i);
+            return None;
+        }
         if thread.woken {
             thread.woken = false;
+            // This core goes on with it: it still holds it.
             let context = thread.context.take().expect("a woken thread has its context");
             return Some(Run {
                 thread: i,
@@ -853,6 +972,7 @@ impl<H: Host> Scheduler<H> {
                 context,
             });
         }
+        thread.running = false;
         thread.parked = true;
         None
     }
@@ -889,14 +1009,20 @@ impl<H: Host> Scheduler<H> {
     /// object's lock is what makes this the only wake-up of this wait.
     fn wake(&self, i: usize, values: Results) {
         let mut thread = self.thread(i);
+        self.wake_locked(i, &mut thread, values);
+    }
+
+    /// `wake`, with the thread's lock held.
+    fn wake_locked(&self, i: usize, thread: &mut Thread<H::Context>, values: Results) {
         thread.state = State::Ready;
         thread.timed = false;
         H::set_result(
             thread.context.as_mut().expect("a blocked thread has its context"),
             values,
         );
-        if self.ending_all.load(Acquire) {
-            // About to be ended.
+        if self.ending_all.load(Acquire) || thread.dying {
+            // About to be ended: if its core still holds it, that core ends it
+            // when it parks it.
             return;
         }
         if thread.parked {
@@ -915,6 +1041,24 @@ impl<H: Host> Scheduler<H> {
         } else {
             thread.woken = true;
         }
+    }
+
+    /// The thread `target`, which a `THREAD_STOP` of thread `i` waited for, has
+    /// stopped: wakes `i`, if it still waits for that. Under the global lock,
+    /// which `THREAD_STOP` holds when it starts to wait, so that this finds
+    /// the wait either not begun (and the call sees the target gone) or begun.
+    fn wake_stopper(&self, i: usize, target: ThreadId) {
+        let mut thread = self.thread(i);
+        if thread.alive && thread.state == State::Stopping(target) {
+            self.wake_locked(i, &mut thread, short([status::OK, 0, 0, 0]));
+        }
+    }
+
+    /// Ends thread `t`, which a core no longer holds or is just now done with
+    /// (it was found dying by `park` or `interrupted`): see `Locked::retire`.
+    fn retire(&self, t: usize) {
+        let mut slow = self.lock_slow(None);
+        slow.view().retire(t);
     }
 
     /// Wakes `i` at `deadline`, if it is one: `epoch` is the wait it ends. On
@@ -1312,7 +1456,11 @@ impl<H: Host> Scheduler<H> {
     /// thread cannot make a new, running one look stopped.
     fn stopped_on(&self, t: usize, core: usize) -> bool {
         let thread = self.thread(t);
-        thread.alive && thread.parked && thread.last_core == core && thread.context.is_some()
+        thread.alive
+            && !thread.dying
+            && thread.parked
+            && thread.last_core == core
+            && thread.context.is_some()
     }
 
     /// `CALL` and `SEND`: `args` are the endpoint (low 16 bits; a call also
@@ -1700,6 +1848,10 @@ impl<H: Host> Scheduler<H> {
                     assert!(armed.is_none());
                     assert!(self.threads.is_queued(i));
                 }
+                State::Stopped | State::Stopping(_) => {
+                    assert!(armed.is_none());
+                    assert!(!self.threads.is_queued(i));
+                }
             }
         }
         for (d, _, capability) in locked.capabilities() {
@@ -1864,6 +2016,16 @@ fn threads_of<H: Host>(s: &Scheduler<H>, d: usize) -> impl Iterator<Item = usize
     })
 }
 
+/// The live threads of domain `d`, a bit for each slot.
+fn thread_mask<H: Host>(s: &Scheduler<H>, d: usize) -> u64 {
+    threads_of(s, d).fold(0, |mask, t| mask | 1 << t)
+}
+
+/// The numbers of the bits set in `mask`, lowest first.
+fn bits(mask: u64) -> impl Iterator<Item = usize> {
+    (0..MAX_THREADS).filter(move |&t| mask & (1 << t) != 0)
+}
+
 /// What a system call that is not a plain IPC call works on: everything that
 /// is under the global lock, and every capability table.
 struct Locked<'l, 't, H: Host> {
@@ -1991,7 +2153,9 @@ impl<H: Host> Locked<'_, '_, H> {
                 *reply = ReplyObject::new();
                 self.g.reply_slots.give_back(slot);
             }
-            Kind::Other => {}
+            // A thread's record is the scheduler's, not a pool the object
+            // took a slot of: it keeps its slot until the thread ends.
+            Kind::Thread | Kind::Other => {}
         }
     }
 
@@ -2064,6 +2228,7 @@ impl<H: Host> Locked<'_, '_, H> {
             charged,
             space,
             mappings: [None; MAX_MAPPINGS],
+            ending: false,
         });
         *self.tables[domain] = table;
         // A new use of the slot: stale references to its last thread (a
@@ -2095,46 +2260,165 @@ impl<H: Host> Locked<'_, '_, H> {
 
     /// Ends every domain, for a reason. A thread of one ended may wake a
     /// thread of another, which must not be queued, as its domain is ended next.
+    /// Nothing runs (the caller has seen no core hold a thread), so every
+    /// domain is freed at once.
     fn end_all(&mut self, why: fmt::Arguments) {
         self.s.ending_all.store(true, Release);
         for d in 0..MAX_DOMAINS {
             if self.g.domains[d].is_some() {
-                self.end(d, format_args!("{why}"));
+                self.end_domain(d, format_args!("{why}"), true);
             }
         }
         self.s.ending_all.store(false, Release);
     }
 
     /// Ends domain `d`: ends its threads, deletes its capabilities, frees its
-    /// address space and gives its budget back what it used.
+    /// address space and gives its budget back what it used. If a thread of it
+    /// still runs on another core, the address space stays until the last of
+    /// them has stopped.
     fn end(&mut self, d: usize, why: fmt::Arguments) {
+        self.end_domain(d, why, false);
+    }
+
+    /// `end`; with `nothing_runs`, no thread counts as running, whatever its
+    /// record says (see `end_all`).
+    ///
+    /// Why the address space is freed only after the last thread stopped, and
+    /// why that is enough:
+    ///
+    /// 1. Every thread of the domain is marked dying, and whether a core holds
+    ///    it is read, in one step under its lock. A core takes a thread (`admit`)
+    ///    or starts handling its call (`finish`) under the same lock and finds
+    ///    the mark, so it never runs a thread marked before it took it; a
+    ///    thread it took before is seen here as running.
+    /// 2. A thread no core holds is ended here and now: it leaves its wait
+    ///    (`cancel`), its queued entry is taken back, if a core has not got
+    ///    it already (`admit` refuses it), and its slot is emptied.
+    /// 3. A thread a core holds stays, marked, and its core is kicked. That
+    ///    core ends it (`park`, `interrupted`, or at once if the call that ran
+    ///    was this one) only after it has switched to the kernel's tables, so
+    ///    it is out of the domain's address space by then. Ending the last
+    ///    thread of an ending domain frees the space, under this same lock.
+    /// 4. So the space is freed with no thread of the domain held by any core:
+    ///    each core's use of it ends before that core's thread is ended, and
+    ///    the space is freed only when all threads have ended.
+    ///
+    /// The capabilities go at once, in step with this call and before any
+    /// other thread of the domain can make one more call: a call a thread has
+    /// begun on another core finds its table empty. (Its table's lock is held
+    /// by this call now, so such a call either finished before, or finds the
+    /// empty table.)
+    fn end_domain(&mut self, d: usize, why: fmt::Arguments, nothing_runs: bool) {
+        let s = self.s;
+        match self.g.domains[d].as_mut() {
+            Some(domain) if !domain.ending => {
+                domain.ending = true;
+                H::log(format_args!("{} {why}", domain.name));
+            }
+            // Already ending: its threads are marked and kicked.
+            _ => return,
+        }
+        // The caller's thread, if it is of this domain: its core is in the
+        // kernel on this very call.
+        let caller = self
+            .g
+            .current_thread
+            .filter(|&c| s.thread(c).alive && s.thread(c).domain == d);
+        // Step 1: mark every thread.
+        for t in 0..MAX_THREADS {
+            let mut thread = s.thread(t);
+            if thread.alive && thread.domain == d {
+                thread.dying = true;
+            }
+        }
         // A thread that waits leaves what it waits in, and lets go of the
         // reply object it is armed or bound with, so that a server can use
         // that again. Nobody wakes it: it is ending.
-        let s = self.s;
         for t in threads_of(s, d) {
             s.cancel(t, None, Filter::Any, &How::Quiet);
+        }
+        // Step 2.
+        for t in bits(thread_mask(s, d)) {
+            let held = !nothing_runs && (s.thread(t).running || Some(t) == caller);
+            if !held {
+                self.retire_thread(t);
+            }
         }
         for slot in 0..cap::SLOTS {
             self.delete_capability(d, slot);
         }
+        // What still lives is held by a core. Step 3.
+        let mut others = false;
+        for t in bits(thread_mask(s, d)) {
+            if Some(t) != caller {
+                others = true;
+                let core = s.thread(t).last_core;
+                H::kick(core);
+            }
+        }
+        if let (Some(caller), false) = (caller, others) {
+            // Only this core holds a thread of the domain, and it is about to
+            // leave: its tables are active here and are about to be freed.
+            self.retire_thread(caller);
+        }
+        if !others {
+            self.free_domain(d);
+        }
+    }
+
+    /// Frees domain `d`'s address space and gives its budget back what it
+    /// used. No thread of it exists any more, and its capabilities are gone.
+    fn free_domain(&mut self, d: usize) {
         if self.g.current == Some(d) {
             // Its tables are active here, and are about to be freed.
             H::deactivate_paging();
         }
         if let Some(domain) = self.g.domains[d].take() {
-            H::log(format_args!("{} {why}", domain.name));
             let (budget, charged) = (domain.budget, domain.charged);
             // Frees its address space.
             drop(domain);
             self.g.objects.refund(budget, charged);
             self.release(budget);
         }
-        for t in 0..MAX_THREADS {
-            let mut thread = self.s.thread(t);
-            if thread.alive && thread.domain == d {
-                thread.reset();
+    }
+
+    /// Empties thread `t`'s slot: it leaves what it waits in, its queued entry
+    /// is dropped, a `THREAD_STOP` that waited for it is woken, and the slot's
+    /// generation stays, so that what names the thread reads as gone. For a
+    /// thread no core holds, or whose core has stopped using its domain's
+    /// address space.
+    fn retire_thread(&mut self, t: usize) {
+        let s = self.s;
+        s.cancel(t, None, Filter::Any, &How::Quiet);
+        let id = s.id(t);
+        drop(H::dequeue(id));
+        let waiters = {
+            let mut thread = s.thread(t);
+            let waiters = thread.awaited_by;
+            thread.reset();
+            waiters
+        };
+        for w in bits(waiters) {
+            s.wake_stopper(w, id);
+        }
+    }
+
+    /// Thread `t` is dying and its core has left its domain's address space:
+    /// ends it, and, if its domain is ending and it was the last, frees the
+    /// domain.
+    fn retire(&mut self, t: usize) {
+        let s = self.s;
+        let d = {
+            let thread = s.thread(t);
+            if !thread.alive {
+                return;
             }
+            thread.domain
+        };
+        self.retire_thread(t);
+        let ending = self.g.domains[d].as_ref().is_some_and(|domain| domain.ending);
+        if ending && threads_of(s, d).next().is_none() {
+            self.free_domain(d);
         }
     }
 
@@ -2152,6 +2436,17 @@ impl<H: Host> Locked<'_, '_, H> {
                 );
                 return Flow::Ended;
             }
+            call::THREAD_CREATE => self.thread_create(d, a),
+            call::THREAD_START => self.thread_start(t, d, a, b, c, args[3]),
+            call::THREAD_EXIT => return self.thread_exit(t, d),
+            call::THREAD_STOP => match self.thread_named(d, a) {
+                // A thread that stops itself exits.
+                Ok(id) if id.slot == t && self.s.thread(t).generation == id.generation => {
+                    return self.thread_exit(t, d);
+                }
+                Ok(id) => self.thread_stop(t, d, id),
+                Err(status) => Err(status),
+            },
             call::MAP => self.map(d, a, b),
             call::REVOKE => self.revoke(d, a),
             call::ALLOCATE => self.allocate(d, a, b),
@@ -2165,6 +2460,154 @@ impl<H: Host> Locked<'_, '_, H> {
             _ => Err(status::INVALID),
         };
         self.s.complete(t, reply)
+    }
+
+    /// `THREAD_CREATE`: a new thread of domain `d`, stopped, paid for by the
+    /// budget in `slot`, as an endpoint is: it costs only its share of a
+    /// chunk. The thread slot is the kernel's, from the same fixed table as
+    /// every domain's threads, and no budget limits how many a program takes
+    /// (a bound per budget comes with budget teardown, as for endpoints).
+    fn thread_create(&mut self, d: usize, slot: u64) -> Reply {
+        let budget = self
+            .capability(d, slot, rights::SPEND, is_budget::<H>)?
+            .object;
+        let s = self.s;
+        // The global lock covers which slots are free: a slot is taken here,
+        // by `spawn` and by `retire_thread`, and by nothing else. Taken from
+        // the top, as `spawn` does.
+        let thread = (0..MAX_THREADS)
+            .rev()
+            .find(|&t| !s.thread(t).alive)
+            .ok_or(status::NO_MEMORY)?;
+        let generation = s.thread(thread).generation + 1;
+        let object = self.create_charged(d, budget, 0, |_| {
+            Some(Object::thread(thread, generation))
+        })?;
+        let capability = self.new_capability(object, rights::CONTROL, None);
+        // The table is not full (`create_charged` checked), so this cannot fail.
+        let cap_slot = self.tables[d].insert(capability).map_err(status_of)?;
+        let root = self.domain(d).space.root();
+        let core = s.thread(thread).last_core;
+        *s.thread(thread) = Thread {
+            alive: true,
+            generation,
+            state: State::Stopped,
+            domain: d,
+            root,
+            last_core: core,
+            ..Thread::new()
+        };
+        Ok(Some(short([status::OK, cap_slot as u64, 0, 0])))
+    }
+
+    /// The thread the capability in `slot` of domain `d` names, as it was
+    /// when made; needs the `CONTROL` right.
+    fn thread_named(&self, d: usize, slot: u64) -> Result<ThreadId, u64> {
+        let capability = self.capability(d, slot, rights::CONTROL, is_thread::<H>)?;
+        match self.g.objects.get(capability.object) {
+            Some(&Object::Thread { slot, generation }) => Ok(ThreadId { slot, generation }),
+            _ => Err(status::NO_CAPABILITY),
+        }
+    }
+
+    /// `THREAD_START`: caller `t` of domain `d` starts the stopped thread the
+    /// capability in `slot` names, on the caller's core.
+    fn thread_start(
+        &mut self,
+        t: usize,
+        d: usize,
+        slot: u64,
+        entry: u64,
+        stack: u64,
+        argument: u64,
+    ) -> Reply {
+        let id = self.thread_named(d, slot)?;
+        let s = self.s;
+        let core = s.thread(t).last_core;
+        let mut thread = s.thread(id.slot);
+        if !thread.is(id) {
+            return Err(status::GONE);
+        }
+        let user = USER_BASE as u64..USER_END as u64;
+        // A stack grows down from its top, which may be the end of the space.
+        if thread.domain != d
+            || thread.state != State::Stopped
+            || !user.contains(&entry)
+            || !(user.start < stack && stack <= user.end)
+        {
+            return Err(status::INVALID);
+        }
+        let context = H::new_context(entry as usize, stack as usize, argument as usize);
+        thread.state = State::Ready;
+        thread.last_core = core;
+        H::enqueue(
+            core,
+            Run {
+                thread: id.slot,
+                generation: id.generation,
+                domain: d,
+                root: thread.root,
+                context,
+            },
+        );
+        DONE
+    }
+
+    /// `THREAD_EXIT`: ends caller `t`. If no other started thread of its
+    /// domain `d` is left, the domain ends as by `EXIT`; if one is, this
+    /// thread is marked dying and its core, which is this one, ends it when
+    /// it has left the domain's address space (`park`).
+    fn thread_exit(&mut self, t: usize, d: usize) -> Flow {
+        let s = self.s;
+        let others = threads_of(s, d).any(|o| {
+            let thread = s.thread(o);
+            o != t && !thread.dying && thread.state != State::Stopped
+        });
+        if others {
+            s.thread(t).dying = true;
+        } else {
+            let direct = s.thread(t).direct;
+            self.end(
+                d,
+                format_args!("exited, {}", ExitDetail::<H>(d, direct, PhantomData)),
+            );
+        }
+        Flow::Ended
+    }
+
+    /// `THREAD_STOP`: caller `t` of domain `d` ends the thread `target` of the
+    /// same domain, and waits for it to have stopped.
+    ///
+    /// A thread no core holds is ended here. One that a core holds is marked
+    /// dying and its core kicked, and the caller blocks (it is woken when
+    /// `retire_thread` ends the target). It does not spin: the target's core
+    /// needs the global lock to end the thread, which the caller holds, and a
+    /// spin that let the lock go would have to find its way back to the call;
+    /// a blocked caller costs its core nothing, and two threads that stop each
+    /// other cannot deadlock, since each, finding the other blocked or dying,
+    /// ends it or is ended at its next entry.
+    fn thread_stop(&mut self, t: usize, d: usize, target: ThreadId) -> Reply {
+        let s = self.s;
+        let held = {
+            let mut thread = s.thread(target.slot);
+            if !thread.is(target) {
+                return Err(status::GONE);
+            }
+            if thread.domain != d {
+                return Err(status::INVALID);
+            }
+            thread.dying = true;
+            thread.running
+        };
+        s.cancel(target.slot, None, Filter::Any, &How::Quiet);
+        if !held {
+            self.retire_thread(target.slot);
+            return DONE;
+        }
+        H::kick(s.thread(target.slot).last_core);
+        s.thread(t).state = State::Stopping(target);
+        s.thread(target.slot).awaited_by |= 1 << t;
+        Ok(None)
     }
 
     fn write(&mut self, d: usize, address: u64, length: u64) -> Reply {

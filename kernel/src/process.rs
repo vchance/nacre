@@ -46,7 +46,12 @@ pub type Scheduler = Generic<Hw>;
 
 /// Per core queues of runnable threads, and how many cores hold one.
 /// Idle cores sleep, and are woken by the queues' kick.
-static QUEUES: RunQueues<Run<Context>, { arch::MAX_CORES }, MAX_THREADS> =
+///
+/// A queue has room for a thread each, and for one more entry per core: a
+/// thread that ends while a core is about to queue it leaves that entry, which
+/// the scheduler's `admit` refuses when it is taken, and a core has at most one
+/// thread in that moment.
+static QUEUES: RunQueues<Run<Context>, { arch::MAX_CORES }, { MAX_THREADS + arch::MAX_CORES }> =
     RunQueues::new(arch::interrupt_core);
 /// Per core: the deadlines of the threads that blocked on it.
 static TIMERS: Timers<{ arch::MAX_CORES }, MAX_THREADS> = Timers::new();
@@ -76,6 +81,35 @@ impl fmt::Display for Cores {
     }
 }
 
+/// The next thread to run from the queues, or none: an entry of a thread that
+/// ended while it was queued is dropped (`Scheduler::admit`).
+fn take(scheduler: &Scheduler, core: usize) -> Option<Run<Context>> {
+    while let Some(run) = QUEUES.next(core) {
+        if scheduler.admit(&run, core) {
+            return Some(run);
+        }
+        drop(run);
+        QUEUES.done();
+    }
+    None
+}
+
+/// Puts `run`, which this core held and has told the scheduler it lets go of
+/// (`Scheduler::interrupted`), on the back of its queue, and takes the next
+/// piece of work: usually the same thread again.
+fn requeue(scheduler: &Scheduler, core: usize, run: Run<Context>) -> Option<Run<Context>> {
+    let mut next = QUEUES.requeue(core, run);
+    while let Some(run) = next {
+        if scheduler.admit(&run, core) {
+            return Some(run);
+        }
+        drop(run);
+        QUEUES.done();
+        next = QUEUES.next(core);
+    }
+    None
+}
+
 /// Each core runs this until no thread is left.
 ///
 /// A core keeps a domain's tables active while it runs one of its threads and
@@ -102,9 +136,22 @@ pub fn run_core(scheduler: &Scheduler, core: usize) {
         // is the partner, the queues are as they were, and no timer changed.
         if switched_from.is_none() && expire(scheduler, core) {
             // Something woke: it may run before what is running continues.
-            current = current.take().and_then(|run| QUEUES.requeue(core, run));
+            if let Some(run) = current.take() {
+                // It may be run elsewhere once queued, so its tables go first.
+                if loaded.take().is_some() {
+                    SHOOTDOWN.stopped(core, run.domain);
+                    arch::paging::deactivate();
+                }
+                current = if scheduler.interrupted(run.id(), true) {
+                    requeue(scheduler, core, run)
+                } else {
+                    // It was ending, and is ended.
+                    QUEUES.done();
+                    None
+                };
+            }
         }
-        let run = match current.take().or_else(|| QUEUES.next(core)) {
+        let run = match current.take().or_else(|| take(scheduler, core)) {
             Some(run) => run,
             None => {
                 // Announce, then look once more, so that whatever is queued
@@ -112,7 +159,7 @@ pub fn run_core(scheduler: &Scheduler, core: usize) {
                 // `RunQueues`. Interrupts are masked, so a wake-up that comes
                 // before the sleep begins is still pending when it does.
                 QUEUES.idle_enter(core);
-                if let Some(run) = QUEUES.next(core) {
+                if let Some(run) = take(scheduler, core) {
                     QUEUES.idle_leave(core);
                     run
                 } else if finished(scheduler) {
@@ -153,7 +200,9 @@ pub fn run_core(scheduler: &Scheduler, core: usize) {
         // woken meanwhile, this core still holds it: queue it here.
         if let Some(from) = switched_from.take() {
             if let Some(run) = scheduler.park(from) {
-                QUEUES.push(core, run);
+                if scheduler.interrupted(run.id(), true) {
+                    QUEUES.push(core, run);
+                }
             }
         } else {
             // Interrupt at the end of the slice, or at the first deadline if
@@ -198,10 +247,15 @@ pub fn run_core(scheduler: &Scheduler, core: usize) {
             // scheduling-context model (ARCHITECTURE.md section 8) is built,
             // this becomes a comparison of the priorities and budgets of the
             // woken thread and the running one, not of queue lengths.
-            current = if timer_fired || QUEUES.queued(core) > 0 {
+            let queue = timer_fired || QUEUES.queued(core) > 0;
+            current = if !scheduler.interrupted(run.id(), queue) {
+                // A kick that was for it: it is ending, and has been ended.
+                QUEUES.done();
+                None
+            } else if queue {
                 // Back of its own queue, and the next piece of work, usually
                 // this thread again.
-                QUEUES.requeue(core, run)
+                requeue(scheduler, core, run)
             } else {
                 Some(run)
             };
@@ -351,6 +405,18 @@ impl Host for Hw {
 
     fn now() -> u64 {
         arch::now_ns()
+    }
+
+    fn kick(core: usize) {
+        // This core is in the kernel, and sees what it marked at its next
+        // entry; it is not running the thread.
+        if core != arch::core_id() {
+            arch::interrupt_core(core);
+        }
+    }
+
+    fn dequeue(thread: ThreadId) -> Option<Run<Context>> {
+        QUEUES.remove_where(|run| run.id() == thread)
     }
 
     fn deadline(core: usize, thread: ThreadId, epoch: u64, deadline: u64) {
