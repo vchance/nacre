@@ -16,7 +16,7 @@ fn frames_come_out_zeroed_and_page_zero_is_never_used() {
         let address = frame.address();
         assert!(address >= PAGE && address < world.size() && address % PAGE == 0);
         // SAFETY: the frame is ours, inside the world's memory.
-        let bytes = unsafe { std::slice::from_raw_parts(Fake::virt(address) as *const u8, PAGE) };
+        let bytes = unsafe { std::slice::from_raw_parts(crate::fake::host(address) as *const u8, PAGE) };
         assert!(bytes.iter().all(|&b| b == 0), "fresh frame is zeroed");
         seen.push(frame);
     }
@@ -30,12 +30,12 @@ fn a_freed_frame_is_zeroed_for_its_next_owner() {
     let frame = Fake::frames().allocate::<Fake>().unwrap();
     let address = frame.address();
     // SAFETY: the frame is ours.
-    unsafe { (Fake::virt(address) as *mut u8).write(0x5a) };
+    unsafe { (crate::fake::host(address) as *mut u8).write(0x5a) };
     Fake::frames().free(frame);
     let again = Fake::frames().allocate::<Fake>().unwrap();
     assert_eq!(again.address(), address, "the lowest free frame goes first");
     // SAFETY: as above.
-    assert_eq!(unsafe { (Fake::virt(address) as *const u8).read() }, 0);
+    assert_eq!(unsafe { (crate::fake::host(address) as *const u8).read() }, 0);
     drop(world);
 }
 
@@ -201,6 +201,9 @@ mod shared {
         }
         fn kernel_virt(physical: usize) -> usize {
             Self::virt(physical)
+        }
+        fn with_window<R>(_: usize, physical: usize, f: impl FnOnce(*mut u8) -> R) -> R {
+            f(Self::virt(physical) as *mut u8)
         }
         fn frames() -> &'static FrameAllocator {
             machine()

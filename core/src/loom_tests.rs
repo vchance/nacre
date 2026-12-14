@@ -660,6 +660,9 @@ mod machine {
         fn virt(physical: usize) -> usize {
             MEMORY.get().expect("no machine") + physical
         }
+        fn with_window<R>(_: usize, physical: usize, f: impl FnOnce(*mut u8) -> R) -> R {
+            f(Self::virt(physical) as *mut u8)
+        }
         fn kernel_virt(physical: usize) -> usize {
             assert!(Self::kernel_frames().contains(physical), "not in the kernel pool");
             Self::virt(physical)

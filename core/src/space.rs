@@ -113,22 +113,29 @@ impl<A: Arch> AddressSpace<A> {
         free.then_some((current, slot)).ok_or(MapError::Taken)
     }
 
-    /// Maps a new zeroed page at `address`, lets `fill` write its first
-    /// contents, and returns where the kernel sees it. `None` if out of memory
-    /// or if `address` is already mapped.
+    /// Maps a new zeroed page at `address`, and lets `fill` write its first
+    /// contents, which it reaches through the core's window. A code page is made
+    /// runnable once `fill` returns. `None` if out of memory or if `address` is
+    /// already mapped.
     pub fn map(
         &mut self,
         address: usize,
         kind: Kind,
         fill: impl FnOnce(&mut [u8]),
-    ) -> Option<usize> {
+    ) -> Option<()> {
         let (leaf, slot) = self.leaf(address).ok()?;
         let page = self.allocate_page()?;
-        // SAFETY: `page` is a fresh, zeroed frame that only this space owns.
-        fill(unsafe { core::slice::from_raw_parts_mut(A::virt(page) as *mut u8, PAGE) });
+        A::with_window(0, page, |bytes| {
+            // SAFETY: `page` is a fresh, zeroed frame that only this space
+            // owns, mapped by the window at `bytes` for `PAGE` bytes.
+            fill(unsafe { core::slice::from_raw_parts_mut(bytes, PAGE) });
+            if matches!(kind, Kind::Code) {
+                A::sync_code(bytes as usize, PAGE);
+            }
+        });
         // SAFETY: a table of this space.
         unsafe { table::<A>(leaf)[slot] = A::user_leaf_entry(page, kind) };
-        Some(A::virt(page))
+        Some(())
     }
 
     /// Maps `frame`, which this space does not own, at `address`. Fails if out
@@ -187,7 +194,6 @@ impl<A: Arch> AddressSpace<A> {
             };
             let offset = at % PAGE;
             let length = (PAGE - offset).min(out.len() - done);
-            let source = A::virt(frame + offset) as *const u8;
             // The frame may be a shared memory object that a program on another
             // core writes while we read, so no reference to it may exist: a
             // `&[u8]` over memory that changes underneath is undefined
@@ -195,12 +201,14 @@ impl<A: Arch> AddressSpace<A> {
             // time, so the compiler can neither assume the bytes are stable nor
             // fuse or repeat the reads. We may see a mix of old and new bytes,
             // which is the program's own doing; nothing here relies on them.
-            for (k, byte) in out[done..done + length].iter_mut().enumerate() {
-                // SAFETY: `frame` is one of this space's frames, identity mapped,
-                // and `offset + k` is below `offset + length`, which stays inside
-                // it. `source` is derived from a raw address, never a reference.
-                *byte = unsafe { core::ptr::read_volatile(source.add(k)) };
-            }
+            A::with_window(0, frame, |page| {
+                for (k, byte) in out[done..done + length].iter_mut().enumerate() {
+                    // SAFETY: the window maps all of `frame`, and `offset + k`
+                    // is below `offset + length`, which stays inside it. The
+                    // pointer is derived from a raw address, never a reference.
+                    *byte = unsafe { core::ptr::read_volatile(page.add(offset + k)) };
+                }
+            });
             done += length;
         }
         true

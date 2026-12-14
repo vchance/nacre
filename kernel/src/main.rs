@@ -13,6 +13,7 @@ mod raw_cell;
 #[cfg(feature = "pan-test")]
 mod space;
 mod trap;
+mod window;
 
 #[panic_handler]
 fn panic(info: &core::panic::PanicInfo) -> ! {

@@ -36,8 +36,24 @@ thread_local! {
     static SYNCED: RefCell<Vec<(usize, usize)>> = const { RefCell::new(Vec::new()) };
     /// What the scheduler asked the host to do, for tests to look at.
     static HOST: RefCell<HostLog> = const { RefCell::new(HostLog::new()) };
+    /// Which window slots are in use, and how often any was mapped.
+    static WINDOW: RefCell<WindowLog> = const { RefCell::new(WindowLog { in_use: [false; 2], maps: 0 }) };
     /// The monotonic clock, in nanoseconds; it moves only when a test says.
     static CLOCK: Cell<u64> = const { Cell::new(1_000) };
+}
+
+/// The fake machine's windows: the kernel reaches a sandbox frame only through
+/// one, one frame per slot at a time.
+struct WindowLog {
+    in_use: [bool; 2],
+    maps: usize,
+}
+
+/// Where a test sees physical address `physical`, bypassing the machine's
+/// model of what the kernel can reach: for a test to put bytes in a frame or
+/// check them, as a program would. The portable code never calls it.
+pub fn host(physical: usize) -> usize {
+    MACHINE.get().expect("no machine on this thread").0 + physical
 }
 
 /// What `Fake`, as a scheduler host, was asked for.
@@ -137,6 +153,7 @@ impl World {
         SYNCED.with(|synced| synced.borrow_mut().clear());
         HOST.with(|host| *host.borrow_mut() = HostLog::new());
         CLOCK.set(1_000);
+        WINDOW.with(|w| *w.borrow_mut() = WindowLog { in_use: [false; 2], maps: 0 });
         World {
             memory,
             frames: sandbox,
@@ -150,6 +167,11 @@ impl World {
     /// How many frames the kernel pool was given.
     pub fn kernel_total(&self) -> usize {
         self.kernel_total
+    }
+
+    /// How many times the kernel mapped a frame in a window.
+    pub fn window_maps(&self) -> usize {
+        WINDOW.with(|w| w.borrow().maps)
     }
 
     pub fn kernel_free_count(&self) -> usize {
@@ -299,6 +321,24 @@ impl Arch for Fake {
 
     fn virt(physical: usize) -> usize {
         MACHINE.get().expect("no machine on this thread").0 + physical
+    }
+
+    fn with_window<R>(slot: usize, physical: usize, f: impl FnOnce(*mut u8) -> R) -> R {
+        let (base, _, kernel) = MACHINE.get().expect("no machine on this thread");
+        assert!(slot < 2, "no such window slot");
+        assert!(
+            !kernel.contains(physical) && physical % PAGE == 0,
+            "the window is for sandbox frames: {physical:#x}"
+        );
+        WINDOW.with(|w| {
+            let mut w = w.borrow_mut();
+            assert!(!w.in_use[slot], "window slot {slot} used twice at once");
+            w.in_use[slot] = true;
+            w.maps += 1;
+        });
+        let result = f((base + physical) as *mut u8);
+        WINDOW.with(|w| w.borrow_mut().in_use[slot] = false);
+        result
     }
 
     fn kernel_virt(physical: usize) -> usize {

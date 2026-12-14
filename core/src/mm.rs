@@ -99,6 +99,32 @@ impl<'a, A: Arch> Mapper<'a, A> {
         }
     }
 
+    /// Makes the 2 MiB at `at`, aligned to it, a page table at physical
+    /// `table`, which the caller fills, creating the tables above it. Panics if
+    /// something is mapped there already.
+    pub fn link(&mut self, at: usize, table: usize) {
+        assert!(at % BLOCK == 0 && table % PAGE == 0, "unaligned link");
+        let mut current = 0;
+        for depth in 0..2 {
+            let slot = index(at, depth);
+            let entry = self.pool[current].0[slot];
+            current = if entry == 0 {
+                let next = self.used;
+                assert!(next < self.pool.len(), "out of page tables");
+                self.used += 1;
+                self.pool[current].0[slot] =
+                    A::table_entry(self.pool_physical + next * size_of::<Table>());
+                next
+            } else {
+                assert!(!A::is_block(entry), "overlapping regions");
+                (A::table_address(entry) - self.pool_physical) / size_of::<Table>()
+            };
+        }
+        let slot = &mut self.pool[current].0[index(at, 2)];
+        assert!(*slot == 0, "overlapping regions");
+        *slot = A::table_entry(table);
+    }
+
     /// The entry that maps `at`: a page's, or a 2 MiB block's. `None` if
     /// nothing is mapped there.
     pub fn lookup(&self, at: usize) -> Option<u64> {

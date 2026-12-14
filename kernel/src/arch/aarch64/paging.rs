@@ -75,6 +75,40 @@ pub fn user_frame(entry: u64) -> Option<usize> {
     (entry & wanted == wanted).then(|| table_address(entry))
 }
 
+/// The entry for a window page: kernel data, global, so one local invalidation
+/// by address forgets it whatever ASID is running.
+pub fn window_entry(physical: usize) -> u64 {
+    leaf_entry(physical, Kind::Data, false)
+}
+
+/// After writing a window entry: the table walk of this core sees it.
+pub fn window_published() {
+    // SAFETY: barriers only.
+    unsafe { asm!("dsb nsh", "isb", options(nostack)) };
+}
+
+/// After clearing a window entry: forgets, on this core only, any translation
+/// of the page at `at`, for every ASID.
+pub fn window_flush(at: usize) {
+    // SAFETY: a TLB invalidation by address, local to this core (no `is`).
+    unsafe {
+        asm!("dsb nsh", "tlbi vaae1, {}", "dsb nsh", "isb", in(reg) at >> 12, options(nostack));
+    }
+}
+
+/// Masks every interrupt on this core; returns what to give `restore_interrupts`.
+pub fn mask_interrupts() -> usize {
+    let saved: u64;
+    // SAFETY: reads DAIF and masks D, A, I and F; no memory.
+    unsafe { asm!("mrs {}, daif", "msr daifset, #0xf", out(reg) saved, options(nomem, nostack)) };
+    saved as usize
+}
+
+pub fn restore_interrupts(saved: usize) {
+    // SAFETY: puts back the mask `mask_interrupts` read.
+    unsafe { asm!("msr daif, {}", in(reg) saved as u64, options(nomem, nostack)) };
+}
+
 /// A root table with nothing in it, for TTBR0 while a core runs no program.
 static EMPTY: Table = Table::EMPTY;
 
@@ -322,6 +356,11 @@ pub fn init() -> &'static str {
             kind: Kind::Data,
         });
     }
+
+    mapper.link(
+        crate::window::BASE,
+        physical(&raw const crate::window::TABLE as usize),
+    );
 
     let mut chooser = frames::PoolChooser::new();
     for (start, end) in unused().iter() {

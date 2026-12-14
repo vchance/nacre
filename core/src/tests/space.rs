@@ -26,16 +26,15 @@ fn a_mapped_page_is_filled_and_readable() {
     let world = World::new(32);
     let mut space = Space::new().unwrap();
     let at = USER_BASE + 5 * PAGE;
-    let seen = space
+    space
         .map(at, Kind::Data, |bytes| {
             bytes[..4].copy_from_slice(b"nacre"[..4].as_ref())
         })
         .unwrap();
     // Root, three tables, and the page.
     assert_eq!(space.frame_count(), 5);
-    // SAFETY: the page is in the world's memory, which outlives this read.
-    let first = unsafe { std::slice::from_raw_parts(seen as *const u8, 4) };
-    assert_eq!(first, b"nacr");
+    // The page was reached through the window twice.
+    assert_eq!(world.window_maps(), 2, "zeroing it, then filling it");
     let mut out = [0u8; 6];
     assert!(space.read(at, &mut out));
     assert_eq!(&out, b"nacr\0\0");
@@ -140,7 +139,7 @@ fn a_shared_frame_is_read_but_never_owned_or_freed() {
     let world = World::new(32);
     let shared = Fake::frames().allocate::<Fake>().unwrap();
     // SAFETY: the frame is ours.
-    unsafe { (Fake::virt(shared.address()) as *mut u8).write(7) };
+    unsafe { (crate::fake::host(shared.address()) as *mut u8).write(7) };
     let mut space = Space::new().unwrap();
     space
         .map_shared(USER_BASE, shared.address(), Kind::ReadOnly)
@@ -215,7 +214,7 @@ proptest! {
             None => return Ok(()),
         };
         // SAFETY: the frame is ours.
-        unsafe { (Fake::virt(shared.address()) as *mut u8).write(0xee) };
+        unsafe { (crate::fake::host(shared.address()) as *mut u8).write(0xee) };
         for op in ops {
             match op {
                 Op::Map(p, v) => {
@@ -278,7 +277,7 @@ proptest! {
 fn reading_a_frame_another_core_is_writing_copies_without_a_reference() {
     let world = World::new(32);
     let shared = Fake::frames().allocate::<Fake>().unwrap();
-    let address = Fake::virt(shared.address());
+    let address = crate::fake::host(shared.address());
     let mut space = Space::new().unwrap();
     space
         .map_shared(USER_BASE, shared.address(), Kind::Data)

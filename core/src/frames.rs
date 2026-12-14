@@ -193,9 +193,18 @@ impl FrameAllocator {
                     let _ = self.first.compare_exchange(hint, raised, Relaxed, Relaxed);
                     let address = self.base.load(Relaxed) + (word * 64 + bit) * PAGE;
                     // So that nothing leaks from one owner to the next.
-                    // SAFETY: the frame was free, so nothing refers to it, and
-                    // `add` only accepts identity mapped, writable memory.
-                    unsafe { core::ptr::write_bytes(A::virt(address) as *mut u8, 0, PAGE) };
+                    match self.class {
+                        // SAFETY: the frame was free, so nothing refers to it,
+                        // and the kernel pool is mapped, writable memory.
+                        Class::Kernel => unsafe {
+                            core::ptr::write_bytes(A::kernel_virt(address) as *mut u8, 0, PAGE)
+                        },
+                        // SAFETY: the frame was free, so nothing refers to it;
+                        // the window maps all of it, writable.
+                        Class::Sandbox => A::with_window(0, address, |page| unsafe {
+                            core::ptr::write_bytes(page, 0, PAGE)
+                        }),
+                    }
                     return Some(Frame(address, self.class));
                 }
                 value = old;

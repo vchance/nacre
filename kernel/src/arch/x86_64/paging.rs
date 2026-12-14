@@ -14,6 +14,7 @@ const USER: u64 = 1 << 2;
 const WRITE_THROUGH: u64 = 1 << 3;
 const CACHE_DISABLE: u64 = 1 << 4;
 const HUGE: u64 = 1 << 7;
+const GLOBAL: u64 = 1 << 8;
 const NO_EXECUTE: u64 = 1 << 63;
 const ADDRESS: u64 = 0x000f_ffff_ffff_f000;
 const FOUR_GIB: usize = 1 << 32;
@@ -53,6 +54,37 @@ pub fn user_leaf_entry(address: usize, kind: Kind) -> u64 {
 /// The frame behind a page a program can read, if `entry` maps one.
 pub fn user_frame(entry: u64) -> Option<usize> {
     (entry & (PRESENT | USER) == PRESENT | USER).then(|| table_address(entry))
+}
+
+/// The entry for a window page: kernel data, and global, so `invlpg` forgets it
+/// whichever PCID is current.
+pub fn window_entry(physical: usize) -> u64 {
+    leaf_entry(physical, Kind::Data, false) | GLOBAL
+}
+
+/// After writing a window entry: nothing, as a core's walks see its own writes.
+pub fn window_published() {}
+
+/// After clearing a window entry: forgets, on this core only, translations of
+/// the page at `at`.
+pub fn window_flush(at: usize) {
+    // SAFETY: invalidates one page's translations on this core.
+    unsafe { asm!("invlpg [{}]", in(reg) at, options(nostack)) };
+}
+
+/// Clears the interrupt flag; returns what to give `restore_interrupts`.
+pub fn mask_interrupts() -> usize {
+    let flags: usize;
+    // SAFETY: reads RFLAGS and clears IF; the stack use is balanced.
+    unsafe { asm!("pushfq", "pop {}", "cli", out(reg) flags, options(preserves_flags)) };
+    flags
+}
+
+pub fn restore_interrupts(saved: usize) {
+    if saved & 1 << 9 != 0 {
+        // SAFETY: IF was set when `mask_interrupts` ran.
+        unsafe { asm!("sti", options(nomem, nostack)) };
+    }
 }
 
 static TABLES: RawCell<[Table; 32]> = RawCell::new([Table::EMPTY; 32]);
@@ -260,6 +292,11 @@ pub fn init(then: extern "sysv64" fn() -> !) -> ! {
             page,
         );
     }
+    // The window's table is in our image, which the firmware identity maps.
+    mapper.link(
+        crate::window::BASE,
+        (&raw const crate::window::TABLE) as usize,
+    );
     let mut chooser = crate::frames::PoolChooser::new();
     efi::free_ram(|start, end| chooser.see(start, end));
     crate::frames::set_pool(chooser.choose());
@@ -370,7 +407,8 @@ pub fn enable_core_protections() {
     // SAFETY: CPUID, then CR4 bits the CPU reports.
     unsafe {
         let ebx = core::arch::x86_64::__cpuid_count(7, 0).ebx;
-        let mut bits = 0u64;
+        // Global pages, which the window's entries are.
+        let mut bits = 1u64 << 7;
         if ebx & 1 << 7 != 0 {
             bits |= 1 << 20;
             SMEP.store(true, Relaxed);

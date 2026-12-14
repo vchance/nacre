@@ -19,6 +19,10 @@ impl Arch for Hw {
         physical + arch::DIRECT
     }
 
+    fn with_window<R>(slot: usize, physical: usize, f: impl FnOnce(*mut u8) -> R) -> R {
+        crate::window::with(slot, physical, f)
+    }
+
     fn kernel_virt(physical: usize) -> usize {
         debug_assert!(
             crate::frames::KERNEL.contains(physical),
