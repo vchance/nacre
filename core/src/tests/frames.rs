@@ -247,7 +247,7 @@ fn concurrent_allocation_and_freeing_never_hides_a_free_frame() {
         for _ in 0..4 {
             scope.spawn(|| {
                 let mut held = Vec::new();
-                for round in 0..2000 {
+                for round in 0..if cfg!(miri) { 100 } else { 2000 } {
                     if let Some(frame) = allocator.allocate::<Flat>() {
                         held.push(frame);
                     }

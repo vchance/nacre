@@ -562,9 +562,27 @@ fn is_domain<H: Host>(object: &Object<H>) -> bool {
 /// answers `NO_MEMORY` to everyone. Making that bound per budget needs each
 /// budget to count its slots, and the slots to be given back when it is torn
 /// down; that waits for budget teardown.
-const ENDPOINTS: usize = if cfg!(loom) { 4 } else { 1024 };
-const NOTIFICATIONS: usize = if cfg!(loom) { 4 } else { 1024 };
-const REPLIES: usize = if cfg!(loom) { 4 } else { 1024 };
+const ENDPOINTS: usize = if cfg!(loom) {
+    4
+} else if cfg!(miri) {
+    32
+} else {
+    1024
+};
+const NOTIFICATIONS: usize = if cfg!(loom) {
+    4
+} else if cfg!(miri) {
+    32
+} else {
+    1024
+};
+const REPLIES: usize = if cfg!(loom) {
+    4
+} else if cfg!(miri) {
+    32
+} else {
+    1024
+};
 
 /// Which of `N` slots are taken.
 struct Slots<const N: usize>([bool; N]);

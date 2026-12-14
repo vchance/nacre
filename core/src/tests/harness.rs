@@ -79,6 +79,9 @@ pub fn program() -> Vec<u8> {
 
 impl Rig {
     pub fn new(frames: usize) -> Rig {
+        // Miri takes over a millisecond for each page of the machine, and no
+        // test that asks for this many comes near using them.
+        let frames = if cfg!(miri) { frames.min(512) } else { frames };
         let world = World::with_pool(frames, frames);
         let before = world.free_count();
         let kernel_before = world.kernel_free_count();

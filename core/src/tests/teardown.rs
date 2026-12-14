@@ -848,7 +848,7 @@ fn make() -> impl Strategy<Value = (Make, usize, usize)> {
 }
 
 proptest! {
-    #![proptest_config(ProptestConfig::with_cases(96))]
+    #![proptest_config(ProptestConfig::with_cases(if cfg!(miri) { 2 } else { 96 }))]
 
     #[test]
     fn after_destroy_everything_is_back_and_nothing_reaches_it(

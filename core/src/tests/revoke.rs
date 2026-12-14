@@ -340,7 +340,7 @@ fn run(ops: Vec<Op>) {
 }
 
 proptest! {
-    #![proptest_config(ProptestConfig::with_cases(96))]
+    #![proptest_config(ProptestConfig::with_cases(if cfg!(miri) { 2 } else { 96 }))]
 
     /// Derive, move, copy, delete, give, handle faults with, tear down and
     /// revoke at random, with a revocation's steps among the other calls: after
