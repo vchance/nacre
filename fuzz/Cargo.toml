@@ -11,10 +11,18 @@ cargo-fuzz = true
 libfuzzer-sys = "0.4"
 nacre-core = { path = "../core", features = ["fake"] }
 ring = { path = "../ring" }
+loader = { path = "../loader" }
 
 [[bin]]
 name = "elf"
 path = "fuzz_targets/elf.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "loader"
+path = "fuzz_targets/loader.rs"
 test = false
 doc = false
 bench = false
