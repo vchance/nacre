@@ -55,7 +55,7 @@ static TIMERS: Timers<{ arch::MAX_CORES }, MAX_THREADS> = Timers::new();
 const SLICE: u64 = arch::TIME_SLICE_US * 1_000;
 /// Per core: how often it woke from sleeping with nothing to do or something.
 static WAKEUPS: [AtomicU64; arch::MAX_CORES] = [const { AtomicU64::new(0) }; arch::MAX_CORES];
-/// Which core runs each domain, and who must flush: see `Shootdown`.
+/// Which cores run each domain, and who must flush: see `Shootdown`.
 static SHOOTDOWN: Shootdown<{ arch::MAX_CORES }, MAX_DOMAINS> = Shootdown::new();
 /// Per domain: every core it has run on, one bit each, and how often the
 /// timer took the CPU from it.
@@ -176,7 +176,7 @@ pub fn run_core(scheduler: &Scheduler, core: usize) {
             if timer_fired {
                 PREEMPTIONS[domain].fetch_add(1, Relaxed);
             }
-            SHOOTDOWN.stopped(domain);
+            SHOOTDOWN.stopped(core, domain);
             arch::paging::deactivate();
             loaded = None;
             // The timer is spent if it was what interrupted: set it again.
@@ -230,7 +230,7 @@ pub fn run_core(scheduler: &Scheduler, core: usize) {
                 // The partner runs next, on this CPU, with no queue or timer
                 // work in between. The caller is parked once the partner's
                 // tables have replaced its own; `loaded` forces that.
-                SHOOTDOWN.stopped(domain);
+                SHOOTDOWN.stopped(core, domain);
                 loaded = None;
                 switched_from = Some(id);
                 current = Some(next);
@@ -238,7 +238,7 @@ pub fn run_core(scheduler: &Scheduler, core: usize) {
             After::Stop => {
                 // Before it is parked, which is when another core may start to
                 // run it, or end it and free its tables.
-                SHOOTDOWN.stopped(domain);
+                SHOOTDOWN.stopped(core, domain);
                 arch::paging::deactivate();
                 loaded = None;
                 match scheduler.park(id) {
@@ -339,8 +339,8 @@ impl Host for Hw {
         arch::paging::deactivate();
     }
 
-    fn unmapped(domain: usize, current: Option<usize>) {
-        SHOOTDOWN.shootdown(domain, current, arch::interrupt_core);
+    fn unmapped(domain: usize, _current: Option<usize>) {
+        SHOOTDOWN.shootdown(domain, arch::core_id(), arch::interrupt_core);
     }
 
     fn started(domain: usize) {

@@ -9,7 +9,7 @@ use loom::thread;
 
 use crate::ipc::{Notification, Reply, ReplyState, Threads};
 use crate::queue::RunQueues;
-use crate::shootdown::{NOWHERE, Shootdown};
+use crate::shootdown::Shootdown;
 use crate::sync::{SpinLock, spin_hint};
 use crate::timer::{Entry, Timers};
 
@@ -130,7 +130,7 @@ fn shootdown_model(first_core_enters_twice: bool) {
     // the first entry clears it.
     state.enter(0, 0);
     state.leave(0);
-    state.stopped(0);
+    state.stopped(0, 0);
 
     let core = {
         let (page, finished, kicked, state) = (
@@ -159,17 +159,79 @@ fn shootdown_model(first_core_enters_twice: bool) {
                     assert_eq!(translation, 0, "stale translation used after the shootdown");
                 }
                 state.leave(0);
-                state.stopped(0);
+                state.stopped(0, 0);
             }
         })
     };
 
     // The unmapper, on another core: unmap, then make sure no core can use it.
     page.store(0, Relaxed);
-    state.shootdown(0, None, |_| kicked.store(1, Release));
+    state.shootdown(0, 1, |_| kicked.store(1, Release));
     finished.store(1, Release);
     core.join().unwrap();
-    assert_eq!(state.running_on(0), NOWHERE);
+    assert_eq!(state.running_on(0), 0);
+}
+
+/// Two threads of one process run on cores 0 and 1 and cache a translation
+/// each; core 2 unmaps the page and shoots down. Once the shootdown returns,
+/// neither core may be in the program using the old translation.
+fn shootdown_two_cores_model() {
+    let page = Arc::new(AtomicUsize::new(1));
+    let finished = Arc::new(AtomicUsize::new(0));
+    // Per core: whether it has been interrupted.
+    let kicked = Arc::new([AtomicUsize::new(0), AtomicUsize::new(0)]);
+    let state = Arc::new(Shootdown::<3, 1>::new());
+    state.reset(0);
+    // The first entry of each core clears its flush bit, as above.
+    for core in 0..2 {
+        state.enter(core, 0);
+        state.leave(core);
+        state.stopped(core, 0);
+    }
+
+    let cores: Vec<_> = (0..2)
+        .map(|core| {
+            let (page, finished, kicked, state) = (
+                page.clone(),
+                finished.clone(),
+                kicked.clone(),
+                state.clone(),
+            );
+            thread::spawn(move || {
+                let mut cached: Option<usize> = Some(1);
+                if state.enter(core, 0) {
+                    cached = None;
+                }
+                let translation = *cached.get_or_insert_with(|| page.load(Relaxed));
+                while kicked[core].load(Acquire) == 0 && finished.load(Acquire) == 0 {
+                    spin_hint();
+                }
+                if finished.load(Acquire) == 1 {
+                    assert_eq!(translation, 0, "stale translation used after the shootdown");
+                }
+                state.leave(core);
+                state.stopped(core, 0);
+            })
+        })
+        .collect();
+
+    page.store(0, Relaxed);
+    state.shootdown(0, 2, |core| kicked[core].store(1, Release));
+    finished.store(1, Release);
+    for core in cores {
+        core.join().unwrap();
+    }
+    assert_eq!(state.running_on(0), 0);
+}
+
+#[test]
+fn loom_a_shootdown_reaches_every_core_running_a_process() {
+    // Three threads that spin make a large space: one forced preemption is
+    // enough to interleave the two cores' entries with the unmapper's steps.
+    let mut model = loom::model::Builder::new();
+    model.preemption_bound = Some(1);
+    model.max_branches = 400_000;
+    model.check(shootdown_two_cores_model);
 }
 
 #[test]
