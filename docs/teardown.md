@@ -65,12 +65,6 @@ while the rest is reclaimed.
    faults, and a supervisor hears of it, so fault endpoints are built before
    teardown. The unmap notice and guarded copy routines follow later.
 
-## 8. Order
-
-1. Fault endpoints (their own design note).
-2. The `DESTROY` right, dying budgets and dead capabilities.
-3. Teardown of each object kind, then the shell's `end` using it.
-
 ## 6. Metrics
 
 Budgets destroyed, objects reclaimed by kind, steps per teardown, time from
@@ -83,3 +77,9 @@ loom for teardown racing a call, a map and a thread start; the fuzzers learn
 `DESTROY`; a matrix program destroys a child that will not exit, and checks
 the free-page count returns. The budget's `left == total` after teardown is
 asserted in the kernel.
+
+## 8. Order
+
+1. Fault endpoints (their own design note).
+2. The `DESTROY` right, dying budgets and dead capabilities.
+3. Teardown of each object kind, then the shell's `end` using it.
