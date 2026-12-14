@@ -1,5 +1,28 @@
-//! A spin lock. Kernel code runs with interrupts masked, so a core holding it
-//! is never interrupted.
+//! A fair spin lock: a ticket lock. Cores get the lock in the order they asked
+//! for it, so a core cannot be starved by others that keep taking and dropping
+//! it (on real hardware the core whose cache holds the word wins a plain
+//! test-and-set again and again).
+//!
+//! Why a ticket lock and not MCS: MCS has each waiter spin on its own node,
+//! which saves cache traffic at high core counts, but every acquisition then
+//! needs a node whose address stays put while queued, and the kernel holds up
+//! to 23 ranked locks at once behind guards that move. A ticket lock is two
+//! words in the lock, needs no node, no core number (so it works before the
+//! kernel has one) and stays a `const` value. With at most 64 cores, and locks
+//! per object, table and queue, waiters on one lock are few.
+//!
+//! Interrupts: kernel code runs with interrupts masked, so a core holding or
+//! waiting for a lock is never interrupted, and no handler on that core can
+//! take a ticket behind its own and wait for itself. A fault handler that runs
+//! inside a critical section (a panic) must not take the same lock again: it
+//! would wait for ever, as it would for any spin lock.
+//!
+//! The cost of fairness: the lock passes to the next ticket whether or not
+//! that core is running. Under a hypervisor, or an emulator on a loaded host,
+//! a preempted waiter therefore stalls every waiter behind it until the host
+//! runs it again. A test-and-set lock would let a running core overtake. The
+//! kernel's critical sections are short and contention low, and the matrix's
+//! IPC round trips are what to watch if that changes.
 //!
 //! Also where the atomics come from: the standard ones, or loom's model of
 //! them when built with `--cfg loom`, so the concurrent pieces can be checked
@@ -12,7 +35,7 @@ pub use core::sync::atomic;
 #[cfg(loom)]
 pub use loom::sync::atomic;
 
-use atomic::AtomicBool;
+use atomic::AtomicU32;
 use atomic::Ordering::{Acquire, Relaxed, Release};
 
 #[cfg(not(loom))]
@@ -216,7 +239,11 @@ macro_rules! array_of {
 pub(crate) use array_of;
 
 pub struct SpinLock<T> {
-    locked: AtomicBool,
+    /// The next ticket to hand out.
+    next: AtomicU32,
+    /// The ticket that holds the lock; the lock is free when it equals `next`.
+    /// Both wrap, which is harmless: at most one ticket per core is out.
+    serving: AtomicU32,
     value: UnsafeCell<T>,
 }
 
@@ -227,7 +254,8 @@ impl<T> SpinLock<T> {
     #[cfg(not(loom))]
     pub const fn new(value: T) -> Self {
         SpinLock {
-            locked: AtomicBool::new(false),
+            next: AtomicU32::new(0),
+            serving: AtomicU32::new(0),
             value: UnsafeCell::new(value),
         }
     }
@@ -236,7 +264,8 @@ impl<T> SpinLock<T> {
     #[cfg(loom)]
     pub fn new(value: T) -> Self {
         SpinLock {
-            locked: AtomicBool::new(false),
+            next: AtomicU32::new(0),
+            serving: AtomicU32::new(0),
             value: UnsafeCell::new(value),
         }
     }
@@ -251,20 +280,30 @@ impl<T> SpinLock<T> {
         if rank != 0 {
             held::acquire(rank);
         }
-        // Loom would explore every spurious failure of the weak form, forever.
-        #[cfg(loom)]
-        let exchange = || self.locked.compare_exchange(false, true, Acquire, Relaxed);
-        #[cfg(not(loom))]
-        let exchange = || {
-            self.locked
-                .compare_exchange_weak(false, true, Acquire, Relaxed)
-        };
-        while exchange().is_err() {
-            while self.locked.load(Relaxed) {
-                spin_hint();
-            }
+        let ticket = self.join();
+        self.enter(ticket, rank)
+    }
+
+    /// Joins the queue: the ticket is the place in it. Nothing is read or
+    /// written under the lock yet, so it needs no ordering.
+    ///
+    /// Apart from `enter` only so that a model can fix the order in which two
+    /// threads asked without having them spin to see it.
+    pub(crate) fn join(&self) -> u32 {
+        self.next.fetch_add(1, Relaxed)
+    }
+
+    /// Waits for `ticket`'s turn. The load of `serving` is the hand-over: it
+    /// has to see what the last holder wrote.
+    pub(crate) fn enter(&self, ticket: u32, rank: u32) -> Guard<'_, T> {
+        while self.serving.load(Acquire) != ticket {
+            spin_hint();
         }
-        Guard { lock: self, rank }
+        Guard {
+            lock: self,
+            ticket,
+            rank,
+        }
     }
 
     /// Where the value is. Under loom the access is recorded, so that a missing
@@ -279,7 +318,16 @@ impl<T> SpinLock<T> {
 
 pub struct Guard<'a, T> {
     lock: &'a SpinLock<T>,
+    ticket: u32,
     rank: u32,
+}
+
+#[cfg(all(loom, test))]
+impl<T> Guard<'_, T> {
+    /// The place in the queue this guard was given.
+    pub(crate) fn ticket(&self) -> u32 {
+        self.ticket
+    }
 }
 
 impl<T> Deref for Guard<'_, T> {
@@ -300,7 +348,10 @@ impl<T> DerefMut for Guard<'_, T> {
 
 impl<T> Drop for Guard<'_, T> {
     fn drop(&mut self) {
-        self.lock.locked.store(false, Release);
+        // Only the holder writes `serving`, so no read-modify-write is needed.
+        self.lock
+            .serving
+            .store(self.ticket.wrapping_add(1), Release);
         if self.rank != 0 {
             held::release(self.rank);
         }

@@ -251,6 +251,7 @@ The honest consequence: agents today mostly drive Linux tools: Python with nativ
 4. The shared-memory access primitives in the ring library.
 5. The lock primitives (`core/src/sync.rs`). Added 2026-12-13.
 6. MMIO access for the virtio transport.
+7. The static cell for memory that hardware and assembly reach directly (`kernel/src/raw_cell.rs`): the one `unsafe impl Sync` that replaces `static mut` for the architecture module's stacks, page tables and descriptor tables. Listed 2026-12-14.
 
 Every other crate carries `#![forbid(unsafe_code)]`. Target: under 10% of kernel lines sit inside `unsafe` blocks and `unsafe fn` bodies (decided 2026-12-13: counted per line of unsafe code, not per file that permits it, with a CI check that fails above 10%). No `static mut`: shared state is atomics or locks. Every `unsafe` block states its safety argument, which CI enforces with clippy's `undocumented_unsafe_blocks`.
 
