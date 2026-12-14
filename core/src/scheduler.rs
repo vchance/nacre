@@ -70,10 +70,22 @@ use crate::tree::Tree;
 
 /// How many domains there can be: capability tables, address spaces, TLB tags.
 /// Small under loom, whose models take every lock of every domain.
-pub const MAX_DOMAINS: usize = if cfg!(loom) { 4 } else { 16 };
+pub const MAX_DOMAINS: usize = if cfg!(loom) {
+    4
+} else if cfg!(miri) {
+    8
+} else {
+    16
+};
 /// How many threads there can be: wait links, timer entries, run-queue entries.
 /// Small under loom, whose models build one scheduler per interleaving.
-pub const MAX_THREADS: usize = if cfg!(loom) { 4 } else { 64 };
+pub const MAX_THREADS: usize = if cfg!(loom) {
+    4
+} else if cfg!(miri) {
+    16
+} else {
+    64
+};
 /// How many words a system call takes and returns: every call has room for
 /// eight of each, and takes the ones it needs.
 pub const WORDS: usize = 8;
