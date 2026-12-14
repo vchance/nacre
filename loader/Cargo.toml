@@ -1,0 +1,12 @@
+[package]
+name = "loader"
+version = "0.1.0"
+edition = "2024"
+description = "Parses a program image and builds a child domain from it (docs/domains.md section 4)."
+
+[dependencies]
+
+[dev-dependencies]
+proptest = "1"
+# The kernel's loader and simulated machine, to check the two agree.
+nacre-core = { path = "../core", features = ["fake"] }

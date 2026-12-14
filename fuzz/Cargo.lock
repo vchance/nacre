@@ -101,6 +101,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "loader"
+version = "0.1.0"
+
+[[package]]
 name = "log"
 version = "0.4.35"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -147,6 +151,7 @@ name = "nacre-fuzz"
 version = "0.0.0"
 dependencies = [
  "libfuzzer-sys",
+ "loader",
  "nacre-core",
  "ring",
 ]

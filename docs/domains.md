@@ -104,3 +104,56 @@ counts per domain; root-task spawn time.
 4. Boot through a root task.
 5. Fuzzers learn the new calls; loom for ending a domain racing `MAP_INTO`
    and `THREAD_START` into it.
+
+## Loader (as built)
+
+The `loader` crate (workspace member; `no_std`, no heap, no `unsafe`, no
+system calls; `cargo test -p loader`) is the loading half of section 4:
+
+- `parse(image, machine, limits)` checks a static ELF64 executable and returns
+  its entry point and loadable segments. `abi` does not give the program
+  address range, so it is a parameter; `Limits::NACRE` is the kernel's.
+- `Plan::new(image, stack, limits)` is plain data: one step per memory object
+  (pages, the bytes to copy and their offset, address, access), the stack's
+  among them, with the entry point and first stack pointer. Access is
+  read-only, read-write or read-execute. What a step does not copy is zero, as
+  `ALLOCATE` gives it. A segment or stack over 512 pages takes several
+  objects; a plan has at most 16, the mappings a domain holds.
+- `execute(builder, plan, request)` performs it through the `Builder` trait:
+  create the domain; for each step allocate, copy, map into the child and
+  release; give the capabilities; create and start the thread. On failure it
+  releases what it allocated and abandons the child (`DOMAIN_END`).
+
+The `user` library's `spawn` (step 3) implements `Builder`. It has to:
+
+- remove its own temporary mapping after copying. With no unmap call, that is
+  `DERIVE`, `MAP` through the derived capability, copy, `DELETE` it;
+- release a memory object without removing the child's mapping of it.
+
+The kernel has to give `MAP_INTO` a way to map memory executable (`MAP` only
+makes data and read-only mappings, and `abi::rights` has no execute bit), and
+to make code written through the parent's mapping runnable (`sync_code`) when
+it does.
+
+Where the parser differs from the kernel's loader (`core/src/elf.rs`), it
+accepts less:
+
+| Rule | Kernel | `loader` |
+|---|---|---|
+| ELF version, header sizes | not checked | version 1, 64 and 56 bytes |
+| Program header table | read entry by entry | not empty or extended, wholly in the image |
+| `p_align` | ignored | a power of two that address and file offset agree on |
+| Entry point | in program memory | inside an executable segment |
+| Segments sharing a page | refused when mapping | refused when parsing |
+| Loadable segments | no limit but memory | at most 16 of non-zero size |
+| Empty segment | maps a page if it does not start on one | ignored |
+
+Both refuse a segment that is writable and executable, has more file than
+memory, or is outside program memory. The stack is the caller's choice; the
+kernel's is four pages ending 1 GiB into program memory
+(`Stack::at_default`).
+
+The tests build every program in `user/src/bin` for both targets (with the
+flags `kernel/build.rs` uses) and parse and plan each; property tests and the
+`loader` fuzz target also check that the kernel's loader accepts what this one
+does and puts the same bytes in memory.
