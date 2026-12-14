@@ -8,7 +8,7 @@
 use user::link::echo::{BAD, DONE, DONE_REPLY, ECHO, ECHO_REPLY, MAGIC};
 use user::{BUDGET, Message, NEVER, create_reply, println, receive, reply, reply_receive};
 
-/// The capability slot the kernel fills in; it must match `kmain.rs`.
+/// The capability slot the root task fills in; it must match `root.rs`.
 const SERVICE: u64 = 0;
 
 user::program!(main);

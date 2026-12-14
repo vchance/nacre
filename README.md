@@ -74,7 +74,7 @@ numbers cores by affinity level 0), and it starts cores with PSCI through
       frames.rs            free memory allocator, page lists
       mm.rs                page table building
       space.rs             a program's address space
-      elf.rs               loads the programs
+      elf.rs               loads the root task
       scheduler.rs         processes, system calls, wake-ups, budget charging,
                            behind the `Host` trait; the IPC calls take the
                            locks of the objects they name, not a global one
@@ -84,7 +84,7 @@ numbers cores by affinity level 0), and it starts cores with PSCI through
                            (checked on the host), and loom's atomics under
                            `--cfg loom`
       fake.rs              a simulated machine for tests
-    kernel/src/kmain.rs    boot and the test programs
+    kernel/src/kmain.rs    boot, and starting the root task
     kernel/src/fault.rs    fault handling
     kernel/src/process.rs  the per-core run loop and the scheduler's `Host`
                            (queues, timer slice, idle sleep, console)
@@ -181,6 +181,13 @@ read-write or read-execute; `THREAD_CREATE` takes it as its second argument
 (28) says whether it runs and how it ended. `VERSION` reports 1.2 and the
 `THREADS` and `DOMAINS` feature bits.
 
+The kernel starts one program, the root task (`user/src/bin/root.rs`), with the
+other programs' images as read-only memory objects and a budget of all free
+memory. It starts them with `user::spawn::spawn`, which parses the image (the
+`loader` crate) and builds the child with the calls above, and wires their
+endpoints (docs/domains.md section 10). Before that it lends a child, `lodger`,
+an endpoint, takes it back with `REVOKE` and ends it.
+
 There is no one lock on the IPC path. `SEND`, `CALL`, `RECEIVE`, `REPLY`,
 `REPLY_RECEIVE`, `SIGNAL` and `WAIT` take the caller's capability table and the
 lock of each endpoint, reply object or notification they name, so calls on
@@ -208,7 +215,8 @@ page-table isolation is still to do.
 
 ## Budgets
 
-Every program gets a budget of 1024 pages in capability slot 31. Its page
+Every program the root task starts gets a budget of 1024 pages in capability
+slot 31 (the root task's holds all free memory). Its page
 tables, code, stack and every memory object it allocates are charged to it and
 refunded when freed; `split` carves out a smaller budget to hand on. Running
 out returns an error.

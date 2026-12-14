@@ -252,6 +252,19 @@ impl<A: Arch> PageList<A> {
         Some(pages)
     }
 
+    /// Writes `bytes` from the start of the pages, which nothing maps yet.
+    /// What does not fit is left out.
+    pub fn fill(&mut self, bytes: &[u8]) {
+        for (index, chunk) in bytes.chunks(PAGE).take(self.count).enumerate() {
+            A::with_window(0, self.address(index), |page| {
+                // SAFETY: the window maps the whole frame at `page`, which this
+                // list owns and nothing else can reach yet, and `chunk` is no
+                // longer than a page and elsewhere.
+                unsafe { core::ptr::copy_nonoverlapping(chunk.as_ptr(), page, chunk.len()) }
+            });
+        }
+    }
+
     pub fn len(&self) -> usize {
         self.count
     }

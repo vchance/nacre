@@ -1,5 +1,5 @@
 //! Calls the echo server many times, checks every answer and that the server
-//! saw the badge the kernel gave this client, checks that the client cannot
+//! saw the badge the root task gave this client, checks that the client cannot
 //! give itself another, and prints how long a round trip took on average. Several run at once, on several cores.
 #![no_std]
 #![no_main]
@@ -8,11 +8,11 @@ use user::link::echo::{DONE, DONE_REPLY, ECHO, ECHO_REPLY, MAGIC};
 use user::rights::SEND;
 use user::{Message, NEVER, call, clock, derive, println};
 
-/// The capability slot the kernel fills in; it must match `kmain.rs`.
+/// The capability slot the root task fills in; it must match `root.rs`.
 const SERVICE: u64 = 0;
 const CALLS: u64 = 1000;
 /// What identifies a client to the server; the argument is added to it. The
-/// kernel sets it on the capability (`kmain.rs`); this is only to check it.
+/// root task sets it on the capability (`root.rs`); this is only to check it.
 const BADGE: u64 = 0xc11e_0000;
 
 user::program!(main);

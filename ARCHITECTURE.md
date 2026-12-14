@@ -1,6 +1,6 @@
 # Nacre: architecture and design goals
 
-Status: exploratory draft. A prototype kernel in this repository covers M0, M1 and much of M2, with threads, domain objects with the calls that build one from user space (docs/domains.md steps 1 and 2) and the counter layer with exact per-thread CPU time (docs/metrics.md step 1). "Nacre" is a working name.
+Status: exploratory draft. A prototype kernel in this repository covers M0, M1 and much of M2, with threads, domain objects with programs started from user space by a root task, the only program the kernel starts (docs/domains.md), and the counter layer with exact per-thread CPU time (docs/metrics.md step 1). "Nacre" is a working name.
 
 How to read this document:
 
@@ -186,7 +186,7 @@ The message layer is specified in [docs/ipc.md](docs/ipc.md), which replaces the
 
 **Shared memory is hostile.** A peer can change bytes while they are being read. The ring library never forms a Rust reference into shared memory; it copies out with volatile reads, then validates the copy. This is one of the few `unsafe` modules and gets the heaviest testing.
 
-**Spawn.** The parent creates an empty domain, maps code into it, installs capabilities and a budget, and starts a thread. The kernel contains no program loader.
+**Spawn.** The parent creates an empty domain, maps code into it, installs capabilities and a budget, and starts a thread. The kernel contains no program loader. As built (docs/domains.md): the `user` library spawns this way, and the kernel's ELF loader is used only to start the root task, which starts the other programs.
 
 ## 10. Drivers, storage, networking
 
