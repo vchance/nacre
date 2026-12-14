@@ -1,5 +1,5 @@
 [workspace]
-members = ["kernel", "user", "core", "ring", "abi"]
+members = ["kernel", "user", "core", "ring", "abi", "loader"]
 default-members = ["kernel"]
 resolver = "3"
 

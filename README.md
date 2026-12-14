@@ -95,7 +95,10 @@ numbers cores by affinity level 0), and it starts cores with PSCI through
                            the programs
     ring/                  the shared-memory ring protocol (descriptors, buffer
                            pools, doorbell suppression); builds on the host
-    fuzz/                  cargo-fuzz targets (ELF loader, hostile ring peer, system calls)
+    loader/                the user-space program loader (docs/domains.md):
+                           parses an image, plans the child, performs the plan
+    fuzz/                  cargo-fuzz targets (both ELF loaders, hostile ring
+                           peer, system calls)
     user/                  the programs and their library (system calls, the
                            ring link, heap), built for both targets; `fuzzer`
                            attacks the system calls
