@@ -447,10 +447,10 @@ impl Driver {
         let mut paid = -(ahead as isize);
         let mut kernel_paid = 0usize;
         let mut chunks = 0usize;
-        let mut budgets: Vec<_> = self.budgets.iter().map(|id| id.0).collect();
-        budgets.sort_unstable();
+        let mut budgets: Vec<_> = self.budgets.to_vec();
+        budgets.sort_unstable_by_key(|id| (id.index(), id.generation()));
         budgets.dedup();
-        for id in budgets.into_iter().map(ObjectId) {
+        for id in budgets {
             if let Some(Account {
                 left,
                 total,
