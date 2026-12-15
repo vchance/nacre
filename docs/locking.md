@@ -1,6 +1,6 @@
 # Fine-grained locking
 
-Status: accepted 2026-12-14 (section 16). Stages 0 and 1 are built (section 13); the
+Status: accepted 2026-12-14 (section 16). Stages 0 to 2 are built (section 13); the
 rest is design. Implements the
 owner's decision to scale the kernel's lock use, with memory allocation first.
 Numbers marked *estimate* are derived, not measured. Claims about other systems
@@ -304,6 +304,63 @@ correct without being read again.
 What stays exclusive in the end state: boot, `clear`, `end_all`,
 `end_if_stuck`; device, interrupt and port claims; and the search for faults
 nothing can answer when a local check cannot decide (section 7).
+
+### 4.1 Built in stage 2
+
+`core/src/world.rs`. Every call that is not plain IPC enters exclusively, so
+behaviour is unchanged; nothing enters shared yet.
+
+**State.** `phase`, a word on its own line that only the holder of the ticket
+lock writes: it counts up, even when no exclusive holder is there, odd from the
+moment one raises it until it lets go. A mark a core, on a line of the core's
+own: idle, in, or the odd phase the core saw and is waiting out. The marks come
+with the cores' other blocks at boot (`install_cores`), so there is no limit on
+cores in the code.
+
+**Entry.**
+
+- Shared: store "in" to the own mark; fence; load `phase`. Even: in. Odd, `p`:
+  store `p` in the mark, wait until `phase` is not `p`, and go in without
+  looking again. Leaving stores "idle".
+- Exclusive: take the ticket; store the next odd `p` to `phase`; fence; wait
+  until every mark is idle or `p`. Leaving stores `p + 1`, then passes the
+  ticket on.
+
+**Order.** The first two steps of each side are a store then a load, all
+sequentially consistent with a fence between: either the shared side reads the
+odd phase, or the exclusive side reads its mark (or a later one). So they are
+never both in. A shared section's writes reach the next exclusive holder
+through the release store of "idle" (or of `p`, by the core's next entry) that
+its drain reads. An exclusive hold's writes reach a shared section through the
+acquire load of a phase stored at or after the hold's end. `phase` may wrap: a
+core waiting out `p` holds back the holder of `p + 2`, so the phase cannot come
+round to `p` while it waits.
+
+**Fairness.** After the raise no core enters, so an exclusive entry waits for at
+most the section each core is in, and for the holders queued before it (each of
+which may let in one section a core). A shared entry waits for at most one
+exclusive hold: the next holder sees a mark that is not its own phase and waits
+for that core, whether or not the core has noticed that it is in. Neither side
+starves.
+
+**What else moved.**
+
+- Capability ids: each core counts its own, `count * cores + core`, so no two
+  cores share a counter and no id is zero. Ids are only compared for equality.
+- The caller of the current call is carried with the hold (`SlowLock`), not in
+  `Global`.
+- The endpoint, notification and reply slot pools are atomic bitmaps
+  (`core/src/slots.rs`), outside `Global`.
+- `working` (threads mid-call) is still one shared word; it goes with the call
+  that stops needing the exclusive mode.
+
+**Not yet.** Shared entries are not counted by the lock metrics; the stage that
+first uses them adds that. The global-lock counters now count exclusive holds,
+their waits including the wait for shared sections.
+
+**Checked.** Loom: a writer against one reader (3 preemptions) and against two
+(1 preemption, or the model takes minutes), a second writer against a reader
+waiting out the first, each side's bound on waiting, and the slot pools.
 
 ## 5. Lock order
 
@@ -679,7 +736,7 @@ stage whose "after" numbers say the next is not worth it.
 |---|---|---|
 | 0 | Lock metrics, the `scale` program, the "before" numbers. No core limit: per-core blocks and core sets sized at boot (section 9). | none |
 | 1 | **Built** (3.8, "After stage 1"). Zeroing outside the lock: an `ALLOCATE` step lets go of the global lock, claims and zeroes, takes it again to record. The lock-free bitmap with counts, per-core cursors and batch claims. | none; `ALLOCATE` holds the lock for microseconds less a chunk |
-| 2 | The world lock, every non-IPC call exclusive. Per-core capability ids and "current" call; atomic slot pools. | none: same behaviour, new mechanism |
+| 2 | **Built** (4.1, "After stage 2"). The world lock, every non-IPC call exclusive. Per-core capability ids and "current" call; atomic slot pools. | none: same behaviour, new mechanism |
 | 3 | Budget locks, atomic reference counts, object ids from frame numbers. | `ALLOCATE`, `CREATE`, `SPLIT` |
 | 4 | Domain locks; one shootdown a hold. | `MAP`, `WRITE`'s copy, `DOMAIN_INFO`, `CONTEXT_SET`, `CONTEXT_BIND`, `DOMAIN_CEILING`, `THREAD_CREATE`, `THREAD_START`, `THREAD_STOP` |
 | 5 | Holders locks, object roots, mappings as nodes, condemned capabilities. | `DERIVE`, `DELETE`, `MAP_INTO`, `DOMAIN_GIVE`, `FAULT_HANDLER`, IPC with capabilities, `REVOKE` |

@@ -126,6 +126,7 @@ impl<T> WorldLock<T> {
             lock: SpinLock::new(value),
             phase: Phase(AtomicU32::new(0)),
             installed: BootCell::new(),
+            #[cfg(any(test, feature = "fake"))]
             own: std::sync::OnceLock::new(),
         };
         // A model's atomics are made before its threads are.

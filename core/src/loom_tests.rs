@@ -147,10 +147,10 @@ impl Guarded {
 
 /// As `check`, with the writers' queue as loom's mutex (the ticket lock has
 /// models of its own, and its spins multiply those of the world lock's) and
-/// two forced preemptions.
-fn check_world(body: impl Fn() + Send + Sync + 'static) {
+/// `preemptions` forced preemptions.
+fn check_world(preemptions: usize, body: impl Fn() + Send + Sync + 'static) {
     let mut model = loom::model::Builder::new();
-    model.preemption_bound = Some(2);
+    model.preemption_bound = Some(preemptions);
     model.max_branches = 100_000;
     model.check(move || body());
 }
@@ -186,20 +186,27 @@ fn world_excludes(writers: usize, readers: usize) {
 
 #[test]
 fn loom_the_world_lock_keeps_exclusive_and_shared_apart() {
-    check_world(|| world_excludes(1, 2));
+    check_world(3, || world_excludes(1, 1));
+}
+
+/// With two readers, one forced preemption only: with two, the two spins and
+/// the third thread make hundreds of thousands of interleavings.
+#[test]
+fn loom_the_world_lock_keeps_exclusive_apart_from_two_shared() {
+    check_world(1, || world_excludes(1, 2));
 }
 
 /// The second exclusive holder waits for a shared entry that was waiting out
 /// the first, whether or not it has noticed that it is in.
 #[test]
 fn loom_the_world_lock_keeps_apart_a_second_exclusive_and_a_waiter() {
-    check_world(|| world_excludes(2, 1));
+    check_world(2, || world_excludes(2, 1));
 }
 
 /// A shared entry waits for at most one exclusive hold, however many queue.
 #[test]
 fn loom_a_shared_entry_waits_for_one_exclusive_hold() {
-    check_world(|| {
+    check_world(2, || {
         let world = Arc::new(blocking_locks(|| WorldLock::new(())));
         let held = Arc::new(AtomicUsize::new(0));
         let writers: Vec<_> = (0..2)
@@ -226,7 +233,7 @@ fn loom_a_shared_entry_waits_for_one_exclusive_hold() {
 /// raises the phase, however soon the core comes back.
 #[test]
 fn loom_an_exclusive_entry_waits_for_one_shared_section_a_core() {
-    check_world(|| {
+    check_world(2, || {
         let world = Arc::new(WorldLock::new(()));
         let sections = Arc::new(AtomicUsize::new(0));
         let reader = {
