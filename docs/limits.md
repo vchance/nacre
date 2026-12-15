@@ -299,6 +299,48 @@ supplies what they need (any kernel allocation is a page of a budget).
 steps), heap's and image limits. The number of mappings is no longer one of
 them. The ABI is 3.0 (`abi/CHANGELOG.md`).
 
+Why step 3 was not begun in the same sitting, found when it was planned
+against the code as step 2 once was. None of it is a reason not to build it;
+it is what the builder meets:
+
+- **Every release of an object is a free.** The last reference to a memory
+  object can be dropped by any call that drops a capability, a mapping or a
+  message: `objects.release_counted` runs in about twenty places, some under
+  a shared section, some in a message delivery, which has no steps. Today
+  that frees at most 512 frames in the hold. With a tree it is the whole
+  object, so the store has to keep a "being freed" object (still charged to
+  its budget, no longer named by anything) and somebody has to be given the
+  steps. The design says the caller; the calls that have no steps need a
+  place to leave it (a list in the budget, which a `DESTROY` and the next
+  call that charges the budget drain, is the likely form). The end of the
+  run and `DESTROY` of the budget must drain it too.
+- **A half-made allocation is one too.** `ALLOCATE` keeps its frames in a
+  `PageList` between steps (`Making::half`) and drops it in one hold when the
+  call is cancelled, its thread ends or the budget goes (`drop_allocation`,
+  `cancel_allocation`). With a tree that drop is unbounded: a cancelled
+  allocation becomes a "being freed" object of the same kind.
+- **A mapping is no longer all or nothing.** `map_object` writes every page
+  in one hold and `unmap_record` clears every page in one. Both need the
+  record to say how far they are (`Record::pages` is the length; a second
+  count is the progress), the `Allowance` of step 2 has to be spent in pages
+  inside a mapping and not only between mappings, and every walker of a ring
+  (`DELETE`, `REVOKE`, the domain's end, `DESTROY`) must be able to leave a
+  mapping half removed and find it again at the head of its ring. `MAP` and
+  `MAP_INTO` become `Work`, answer `GONE` when the capability, the domain or
+  the object goes between their steps, and `sync_code` (a page at a time,
+  through a window) is stepped with them.
+- **Device memory comes along.** A device mapping is up to 16 384 pages in
+  one hold today (the one exception in `docs/realtime.md` section 7); the
+  same steps remove the exception.
+- **`spawn`** loads an image in 2 MiB objects (`load_image`); with larger
+  objects the loop goes, and the kernel-started programs need a stepped map
+  at start (or keep 2 MiB objects, which costs nothing).
+
+So step 3 is: the tree and its stepped free in `core/src/frames.rs` with a
+proptest model; "being freed" objects in the store and who drains them;
+progress in the mapping record with stepped map, unmap and `sync_code`;
+then `ALLOCATE` and `spawn` on top. Step 4 needs only what step 3 accepts.
+
 #### Step 2 as built (2026-12-15)
 
 The owner decided (`docs/review-2026-12-15.md` 12d) that `DELETE` becomes
@@ -404,6 +446,30 @@ are no timing reference; the large gain at 8 cores there was not explained
 (the global linear entries are the likely cause, since they are the only
 x86-only change) and has not been measured on a real machine. The cost the
 change was expected to add, one load a kernel entry, does not show.
+
+### Measured at L2 step 2 (2026-12-15)
+
+Master (`fabd6a2`, step 1) against step 2, alternating, new run second each
+time; medians of 5 (host IPC bench) and of 3 (`arm-hvf-8-scale`, debug
+kernels, a busy Apple host). Ops/s a core at 1 / 8 cores.
+
+| Measure | master | step 2 |
+|---|---|---|
+| `cargo bench ... ipc_round_trip`, ns (host, fake machine) | 231.2 (228.5 to 235.6) | 235.8 (231.9 to 237.1), +2.0% |
+| IPC round trip | 94909 / 54863 | 92879 / 54559 |
+| `ALLOCATE` 16 pages, own domain | 22449 / 2210 | 22852 / 2470 |
+| `ALLOCATE` 512 pages, own domain | 2299 / 671 | 2555 / 662 |
+| map and delete, own domain | 20107 / 1574 | 20495 / 1655 |
+| map and delete, one domain | 20149 / 1252 | 20454 / 1350 |
+| create, start and destroy a domain (1 core) | 878 | 898 |
+| derive, send and revoke a session | 10215 / 824 | 10845 / 899 |
+
+Map and delete is no slower with a record on three rings than with a slot of
+an array (the array was searched at each unmap). The IPC path was not
+touched; the host bench's 2% and the 1-core `scale` figure (-2.1%, two of
+three runs) are at the edge of the runs' spread and were not explained. The
+x86-64 figures under QEMU's emulation were not taken this time: they are no
+timing reference (see step 1).
 
 ## 5. Capability spaces
 
