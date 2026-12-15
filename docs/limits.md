@@ -294,52 +294,154 @@ Review 11.2 holds for each: the mapping records, list frames and table frames
 are charged to a budget in the same change that lets them grow. L1 already
 supplies what they need (any kernel allocation is a page of a budget).
 
-**Steps 3 and 4 are not built.** What limits remain exactly as they were:
-2 MiB a memory object (`PageList::MAX`), and the loader's (16 segments, 2 MiB
-steps), heap's and image limits. The number of mappings is no longer one of
-them. The ABI is 3.0 (`abi/CHANGELOG.md`).
+#### Step 3: the design (2026-12-15; written before the code)
 
-Why step 3 was not begun in the same sitting, found when it was planned
-against the code as step 2 once was. None of it is a reason not to build it;
-it is what the builder meets:
+What the last agent found (every release is a free of any size; a half-made
+allocation too; a mapping is no longer all or nothing; device memory and
+`spawn` come along) is answered as follows.
 
-- **Every release of an object is a free.** The last reference to a memory
-  object can be dropped by any call that drops a capability, a mapping or a
-  message: `objects.release_counted` runs in about twenty places, some under
-  a shared section, some in a message delivery, which has no steps. Today
-  that frees at most 512 frames in the hold. With a tree it is the whole
-  object, so the store has to keep a "being freed" object (still charged to
-  its budget, no longer named by anything) and somebody has to be given the
-  steps. The design says the caller; the calls that have no steps need a
-  place to leave it (a list in the budget, which a `DESTROY` and the next
-  call that charges the budget drain, is the likely form). The end of the
-  run and `DESTROY` of the budget must drain it too.
-- **A half-made allocation is one too.** `ALLOCATE` keeps its frames in a
-  `PageList` between steps (`Making::half`) and drops it in one hold when the
-  call is cancelled, its thread ends or the budget goes (`drop_allocation`,
-  `cancel_allocation`). With a tree that drop is unbounded: a cancelled
-  allocation becomes a "being freed" object of the same kind.
-- **A mapping is no longer all or nothing.** `map_object` writes every page
-  in one hold and `unmap_record` clears every page in one. Both need the
-  record to say how far they are (`Record::pages` is the length; a second
-  count is the progress), the `Allowance` of step 2 has to be spent in pages
-  inside a mapping and not only between mappings, and every walker of a ring
-  (`DELETE`, `REVOKE`, the domain's end, `DESTROY`) must be able to leave a
-  mapping half removed and find it again at the head of its ring. `MAP` and
-  `MAP_INTO` become `Work`, answer `GONE` when the capability, the domain or
-  the object goes between their steps, and `sync_code` (a page at a time,
-  through a window) is stepped with them.
-- **Device memory comes along.** A device mapping is up to 16 384 pages in
-  one hold today (the one exception in `docs/realtime.md` section 7); the
-  same steps remove the exception.
-- **`spawn`** loads an image in 2 MiB objects (`load_image`); with larger
-  objects the loop goes, and the kernel-started programs need a stepped map
-  at start (or keep 2 MiB objects, which costs nothing).
+**The tree** (`core/src/frames.rs`, `PageTree`). A frame of F = 512 entries
+lists pages (a *leaf*); a tree of one level is one leaf and is exactly the
+old page list. Two levels: a root of leaves; three: a root of frames of
+leaves. The root of a tree of more than one level keeps its last three
+entries for the being-freed list below (how many pages are left, a ticket,
+the next tree), so it has F - 3 = 509 children:
 
-So step 3 is: the tree and its stepped free in `core/src/frames.rs` with a
-proptest model; "being freed" objects in the store and who drains them;
-progress in the mapping record with stepped map, unmap and `sync_code`;
-then `ALLOCATE` and `spawn` on top. Step 4 needs only what step 3 accepts.
+| Levels | Pages at most | Costs, for n pages |
+|---|---|---|
+| 1 | 512 (2 MiB) | n + 1, as before |
+| 2 | 260 608 (1 018 MiB) | n + ceil(n / 512) + 1 |
+| 3 | 133 431 296 (509 GiB) | n + ceil(n / 512) + ceil(n / 262 144) + 1 |
+
+The level is chosen from the size asked for. Pages are appended (`extend`)
+and taken off the end (`free`), so a tree always holds the pages 0 to
+count - 1 and the count is the only cursor; a list frame is taken when its
+first page is and freed when its last goes, so a tree of n pages holds
+exactly what n costs, at every moment. Finding a page is at most three
+reads. Tests make F small (`Global::tree_fan`), so that three levels are
+reached with a few dozen pages.
+
+**Being freed.** An object's *identity* goes at once, as today: its last
+reference removes it from its chunk, so no id, capability or mapping names
+it, and `DESTROY` can still assert that. Its *frames* do not, if the tree has
+more than one level: the tree, still charged to its budget, is put last on
+that budget's **being-freed list** (the kernel's own list for memory nobody
+paid for). A one-level tree is freed in the hold, at most 512 frames, as
+before. A half-made `ALLOCATE` that is dropped (cancelled, its thread ended,
+its budget's capability gone, out of memory) is the same thing: what it had
+not yet taken is refunded at once, the tree with what it had taken goes on
+the list.
+
+- *Invariants.* (1) A tree on the list is named by nothing but the list; its
+  pages are mapped nowhere (a mapping holds a reference, so the last
+  reference went after the last mapping). (2) The budget is charged exactly
+  the frames the listed trees still hold, and each tree holds a reference to
+  the budget, so a budget with a list is never destroyed and never reads as
+  whole (`left == total`). (3) Frames are freed before they are refunded,
+  step by step (section 3's order). (4) The list is first in, first out, and
+  every tree gets a **ticket**, a number that only grows; "is what I queued
+  freed?" is "is the list empty, or its first ticket above mine?": one read,
+  no search, no dangling name.
+- *Where it lives.* In the trees themselves: the three kept entries of each
+  root. The budget has one word (the last tree; the last's next is the
+  first). Queuing allocates nothing, so it cannot fail, and it is constant
+  work under the budget's lock; it may be done in a shared section.
+- *A step* (`Objects::free_step`) takes up to 512 pages off the end of the
+  first tree, gives the frames back, then refunds them; an emptied tree
+  leaves the list and lets go of the budget. Only holders of the world lock
+  exclusively take steps.
+
+**Who frees** (the drainers; each on its own time, never a message path):
+
+1. **The call that dropped it**, before it answers: `DELETE` (the thread
+   goes on as `Work::Free` after the capability is gone), an `ALLOCATE` that
+   is refused half way (it frees what it had taken, then answers `GONE`,
+   `NO_MEMORY` or `OCCUPIED`), the thread that frees an ending domain. They
+   free up to their ticket, so they also free what was queued on that budget
+   before theirs, and nothing queued after. So when `DELETE` returns, the
+   pages are back in the budget, as they always were.
+2. **`DESTROY`** of the budget or one above it: a step of it frees a step of
+   a list in the subtree, before the budget itself can go.
+3. **A domain's end**, for its own budget's list as it stood when the domain
+   ended: so a parent that ends a child and waits finds the child's budget
+   whole even if a thread of the child died in the middle of a free.
+4. **`ALLOCATE`**, when the budget cannot pay and has a list: it frees up to
+   the newest ticket and tries once more (`Work::Reclaim`). So memory that a
+   stopped thread left being freed is recovered by whoever next needs it.
+5. The end of the run (`clear`), in one go.
+
+What is left to nobody until 2, 3 or 4 happens: a tree whose freeing thread
+was stopped or ended (`THREAD_STOP`, a fault) with its domain alive. Calls
+other than `ALLOCATE` that charge that budget (`CREATE`, `SPLIT`,
+`DOMAIN_CREATE`, `THREAD_CREATE`, page tables and records of a `MAP`) do not
+free first and can answer `NO_MEMORY` meanwhile. That is the one gap, stated.
+
+`REVOKE` never drops the last reference (the capability revoked through
+holds one, and every capability below it names the same object). A message
+never does either: `MOVE` and delivery drop no reference. The paths that
+could, without steps of their own, are routed to one that has them: a
+domain's end no longer deletes capabilities to large memory in the hold that
+ends it, but leaves them, being deleted, to the steps that free the domain.
+
+*Rejected.* (a) Keep the dead object in the store as "being freed" (the
+first plan, 4.1): every `get`, `DESTROY`'s "nothing names it" assertion and
+the generation rule would need a third state, and a half-made allocation
+would have to be given a place in a chunk in a path that cannot fail.
+(b) One list for the kernel or a list a core: whoever drains pays for
+strangers' memory, and a thread that queues 100 GiB and is stopped taxes the
+next caller of any budget. (c) A kernel thread a budget that drains
+(as `undertake` makes for a domain): a thread needs a domain, and a thread
+with no program in a *live* domain breaks every count of "the domain's
+threads" (`THREAD_EXIT`'s last-thread rule, `DOMAIN_INFO`, the fault
+search); for an ending domain the thread exists already and is used.
+(d) Free on the next kernel entry of any thread the budget pays for:
+unbounded latency added to calls that have nothing to do with it.
+(e) A lazy free only (the next `ALLOCATE` pays): `DELETE` would return with
+the budget not refunded, which programs and `SPLIT` see.
+
+**Mappings with progress** (`records.rs`, `scheduler/mapping.rs`). A record
+has its length (`pages`) and how many pages from its start are in the page
+tables (`mapped`), and, while a `MAP` is still making it, the thread that
+is (`maker`).
+
+- *Invariant.* A record on its rings has 1 <= `mapped` <= `pages`, exactly
+  the entries `address .. address + mapped` are in the tables, and it holds
+  one reference to its object whatever `mapped` is. So a walker needs no
+  other state: mapping goes up from `mapped`, unmapping takes from the end
+  down, and a record at 0 is removed in the same hold.
+- *`MAP`, `MAP_INTO`.* The record is made and linked into its three rings
+  before the first page, then at most `MAP_PAGES` = 512 pages a hold (and
+  the tables they need, from the domain's budget; code pages are
+  synchronised as they are mapped, 512 a hold). Between holds the thread is
+  `Work::Map`, preemptible. Each step checks that the capability is the one
+  in its slot, that the target domain and the budgets involved are not
+  going. If not, or if a table cannot be paid or an address is taken, the
+  caller unmaps what it mapped, in steps, and then answers (`GONE`,
+  `NO_MEMORY`, `BAD_ADDRESS`): a refused mapping still leaves nothing.
+- *Anyone else who touches the record* (`DELETE`, `REVOKE`, the domain's
+  end, `DESTROY`) first **disowns** it: the maker is told (its work becomes
+  "answer `GONE`") and never names the record again, so no `RecordId`
+  outlives its record. The mapping then goes like any other.
+- *Unmapping* spends the hold's allowance in pages: a hold unmaps at most
+  `UNMAP_PAGES` = 512 pages and frees at most as many, in at most
+  `UNMAP_BATCH` = 16 mappings (a shootdown each); a mapping not finished is
+  found again at the head of the ring it was taken from.
+- *A thread stopped in the middle* leaves a mapping of a prefix, which goes
+  with its capability or its domain like a whole one.
+- *Device memory* is mapped and unmapped by the same steps: the exception of
+  16 384 pages in one hold is gone.
+
+**`ALLOCATE`** takes any size up to three levels; the whole cost is charged
+first (pages and list frames), 16 pages a step as before, list frames taken
+as their first page is. **`spawn`** (boot only) makes one object a segment
+and maps it whole; nothing runs yet, so no bound applies.
+
+**Bounds of one hold** (docs/realtime.md section 7 has the table): `MAP`
+512 pages and at most 3 new tables a 512 (4 at the start); unmapping 512
+pages in at most 16 mappings; a free step 512 pages and at most 3 list
+frames; queuing a tree a constant; `ALLOCATE` unchanged (16 pages zeroed with
+no lock). Under `docs/queue.md` each is a request like any other: nothing is
+held between holds but the record's count, the list and the thread's `Work`.
 
 #### Step 2 as built (2026-12-15)
 
