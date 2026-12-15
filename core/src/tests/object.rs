@@ -139,8 +139,8 @@ fn a_deep_chain_of_budgets_is_destroyed_without_recursion() {
         assert!(!objects.release(id));
     }
     assert!(objects.release(*chain.last().unwrap()));
-    // Every chunk lived in a budget somewhere down the chain, so directory
-    // frames were paid for by it, and the root's total shrank to match.
+    // Every chunk lived in a budget somewhere down the chain, and was paid for
+    // by it, and given back when it went.
     let Account {
         left,
         total,
@@ -154,7 +154,6 @@ fn a_deep_chain_of_budgets_is_destroyed_without_recursion() {
     assert_eq!(kernel_total, 2 * depth + 10, "nor was a kernel page lost");
     assert_eq!(objects.chunks_paid_by(root), 0);
     objects.release(root);
-    // Directory frames stay, for the next chunks.
     assert_eq!(objects.chunk_count(), 0);
     assert_eq!(world.kernel_free_count() + objects.frames_used(), world.kernel_total());
 }
@@ -179,7 +178,7 @@ fn memory_charged_to_a_budget_is_refunded_when_it_goes() {
     assert_eq!(objects.left(budget), 20);
     assert_eq!(objects.kernel_left(budget), 20);
     assert_eq!(objects.chunks_paid_by(budget), 0);
-    // Only the kernel's chunk, for the budget, and its directory remain.
+    // Only the kernel's chunk, for the budget, remains.
     assert_eq!(world.kernel_free_count(), base - objects.frames_used());
     assert_eq!(world.free_count(), world.total(), "every page is back");
 }
@@ -386,12 +385,12 @@ fn a_chunk_costs_its_budget_one_page_and_there_is_no_directory_to_pay_for() {
 }
 
 #[test]
-fn a_chunk_that_cannot_get_its_directory_charges_nothing() {
+fn a_chunk_that_cannot_get_its_frame_charges_nothing() {
     let _world = World::new(8);
     let objects = Objects::<Fake>::new();
     let budget = objects.create(Obj::budget(1000, 1000)).unwrap();
     let left = objects.left(budget);
-    // Take every kernel frame, so neither a directory nor a chunk can be made.
+    // Take every kernel frame, so no chunk can be made.
     let mut held = Vec::new();
     while let Some(frame) = Fake::kernel_frames().allocate::<Fake>() {
         held.push(frame);

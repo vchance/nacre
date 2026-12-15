@@ -595,17 +595,17 @@ pub fn kernel_share(pages: usize, left: usize, kernel_left: usize) -> usize {
 }
 
 /// What the kernel may take from a pool of `pool` free frames for no budget
-/// once programs run: the chunks of the device objects (at most one each), and
-/// the object directories those may be the first to need.
-pub fn kernel_reserve(pool: usize) -> usize {
-    DEVICE_SLOTS + pool.div_ceil(PAGE / 8) + 1
+/// once programs run: the chunks of the device objects (at most one each).
+/// There are no object directories to add (ids are chunks' frame numbers).
+pub const fn kernel_reserve() -> usize {
+    DEVICE_SLOTS
 }
 
 /// The root budget: `pages` pages, the free sandbox memory, and as kernel
 /// pages what is free in the pool, `pool` frames, beyond the kernel's own
 /// reserve. Make it after everything else the kernel takes at boot.
 pub fn root_budget<H: Host>(pages: usize, pool: usize) -> Object<H> {
-    Object::budget(pages, pool.saturating_sub(kernel_reserve(pool)))
+    Object::budget(pages, pool.saturating_sub(kernel_reserve()))
 }
 
 fn is_budget<H: Host>(object: &Object<H>) -> bool {

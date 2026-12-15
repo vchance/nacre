@@ -456,7 +456,7 @@ impl Rig {
     /// Checks what must hold between system calls, whatever they were:
     /// every domain's charge matches its address space; and the machine's
     /// frames in use are exactly what the live budgets say they paid for,
-    /// plus the kernel's own chunks and directories.
+    /// plus the kernel's own chunks.
     pub fn check(&self) {
         self.scheduler.check_waits();
         // Charged for an `ALLOCATE` in progress, not yet taken.
@@ -499,7 +499,7 @@ impl Rig {
             }
         }
         // Every process's address space and every object is paid for; what
-        // is not paid for is the kernel's own chunks and the directories.
+        // is not paid for is the kernel's own chunks.
         let kernel = global.objects.frames_used() - chunks;
         assert_eq!(
             self.frames_used(),
