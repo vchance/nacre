@@ -54,7 +54,9 @@ pub fn check(bytes: &[u8]) {
     }
     let world = World::new(64);
     let mut space = AddressSpace::<Fake>::new().expect("a fresh machine has memory");
-    match nacre_core::elf::load(bytes, &mut space) {
+    // The pages loaded are the caller's to keep and to free.
+    let mut pages = Vec::new();
+    match nacre_core::elf::load(bytes, &mut space, |page| pages.push(page)) {
         Ok(entry) => {
             assert_eq!(entry as u64, image.entry());
             let Ok(plan) = &plan else { return };
@@ -71,5 +73,8 @@ pub fn check(bytes: &[u8]) {
         Err(why) => assert_eq!(why, "out of memory, or segments share a page"),
     }
     drop(space);
+    for page in pages {
+        nacre_core::frames::release::<Fake>(page);
+    }
     drop(world);
 }

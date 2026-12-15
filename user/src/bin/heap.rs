@@ -12,11 +12,58 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 use user::{
-    BUDGET, Error, allocate_from, create_endpoint, create_notification, delete, heap, println,
-    split,
+    BUDGET, Error, allocate_from, create_endpoint, create_notification, delete, destroy,
+    domain_create, domain_end, heap, map_into, println, split,
 };
 
 user::program!(main);
+
+/// A domain whose address space has a page mapped in each of twenty
+/// gigabytes, so 41 page tables: more than one hold of the kernel's lock
+/// walks, so its end is finished in steps, by a thread the kernel makes for
+/// it or by the `DESTROY` of its budget (`docs/limits.md` 4.3). The domain's
+/// capability and the page's.
+fn wide(budget: u64) -> (u64, u64) {
+    const GIB: u64 = 1 << 30;
+    let child = domain_create(budget, "wide").expect("a domain");
+    let page = allocate_from(budget, 1).expect("a page");
+    for k in 0..20 {
+        let at = 0x4000_0000_0000 + (k + 8) * GIB;
+        map_into(child, page, at, abi::access::READ_ONLY).expect("map into the domain");
+    }
+    (child, page)
+}
+
+fn wide_domains() {
+    // Ended, and left to free itself: its budget has every table's page back
+    // once it has, and not before.
+    let budget = split(BUDGET, 120).expect("split");
+    let (child, _) = wide(budget);
+    assert_eq!(allocate_from(budget, 100), Err(Error::OutOfMemory));
+    domain_end(child).expect("end the domain");
+    let mut tries = 0u64;
+    let large = loop {
+        match allocate_from(budget, 100) {
+            Ok(large) => break large,
+            Err(Error::OutOfMemory) => tries += 1,
+            Err(other) => panic!("allocate: {other:?}"),
+        }
+        assert!(tries < 50_000_000, "the domain's page tables never came back");
+    };
+    delete(large).expect("delete");
+    destroy(budget).expect("destroy");
+    // Ended, and its budget destroyed at once: the `DESTROY` takes the steps.
+    let before = split(BUDGET, 0).and_then(delete);
+    assert_eq!(before, Ok(()));
+    let budget = split(BUDGET, 120).expect("split");
+    let (child, _) = wide(budget);
+    domain_end(child).expect("end the domain");
+    destroy(budget).expect("destroy");
+    // All 120 pages are ours again: they can be split off once more.
+    let again = split(BUDGET, 120).expect("the pages came back");
+    destroy(again).expect("destroy");
+    println!("heap: two domains of 41 page tables each ended and freed in steps");
+}
 
 fn main(_: usize) {
     let numbers: Vec<u64> = (0..50_000).collect();
@@ -88,6 +135,8 @@ fn main(_: usize) {
     }
     assert_eq!(delete(small), Ok(()));
     assert_eq!(delete(small), Err(Error::NoCapability));
+
+    wide_domains();
 
     let mut huge: Vec<u8> = Vec::new();
     let refused = huge.try_reserve_exact(8 << 20).is_err();

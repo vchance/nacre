@@ -45,7 +45,7 @@ mod devices;
 use devices::{Claim, DEVICE_SLOTS, Line, NO_LINE};
 
 mod teardown;
-use teardown::Work;
+use teardown::{End, Work};
 
 mod allocate;
 use allocate::Making;
@@ -101,7 +101,13 @@ pub const MAX_THREADS: usize = if cfg!(loom) {
 /// How many words a system call takes and returns: every call has room for
 /// eight of each, and takes the ones it needs.
 pub const WORDS: usize = 8;
-const MAX_MAPPINGS: usize = 16;
+/// The most mappings a domain holds: the sixteen a program could always
+/// make, and room for the ones the kernel makes for the image and stack of a
+/// program it loads, which were pages of the address space's own before
+/// (`docs/limits.md` 4.4, step 1). Step 2 replaces the array with records.
+const MAX_MAPPINGS: usize = 16 + IMAGE_MAPPINGS;
+/// The most mappings the image and stack of a program the kernel loads take.
+const IMAGE_MAPPINGS: usize = 8;
 /// Where every domain finds a capability to its own budget, which pays for
 /// its address space and anything it allocates.
 pub const BUDGET_SLOT: usize = cap::SLOTS - 1;
@@ -401,6 +407,11 @@ pub struct DomainState<H: Host> {
     /// address space stays until the last of them has stopped (see
     /// `Locked::end`). Its capabilities are gone and no new thread is made.
     pub ending: bool,
+    /// A budget whose `DESTROY` is finished once this domain is freed: a
+    /// thread of the domain destroyed a budget that pays for it, and ended
+    /// with it. Holds a reference. Whoever takes the last step of freeing
+    /// the domain is handed it (`Freed::Done`).
+    pub finish: Option<ObjectId>,
     /// The object that names it, which `DOMAIN_CREATE` made, holding a
     /// reference; none for a domain the kernel made at boot.
     pub object: Option<ObjectId>,
@@ -412,6 +423,28 @@ pub struct DomainState<H: Host> {
     /// The highest priority its threads may have (`DOMAIN_CEILING`).
     pub ceiling: u16,
 }
+
+/// How a step of freeing a domain left it (`Locked::free_domain_step`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Freed {
+    /// There is more to free.
+    More,
+    /// A core still holds a thread of it.
+    Wait,
+    /// It is gone, and its slot free. With it comes the budget whose
+    /// `DESTROY` the domain's end held up (`Domain::finish`), and the
+    /// reference to it, for the caller to finish or to let go.
+    Done(Option<ObjectId>),
+}
+
+/// How much one step of freeing an address space does
+/// (`AddressSpace::free_step`): how many entries of its upper tables it looks
+/// at (four tables' worth: reading is cheap, and a program that keeps to its
+/// first gigabyte is then done in one step), and how many page tables it
+/// frees, within three (about what an address space could hold in all before
+/// they were counted, which was the bound of this hold then). One table a
+/// step under loom, so that the models interleave calls between steps.
+pub const TABLE_STEP: (usize, usize) = if cfg!(loom) { (2048, 1) } else { (2048, 128) };
 
 /// The reply object a thread waits to receive with.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -713,6 +746,12 @@ pub struct Global<H: Host> {
     /// found it has let go of every object's lock (`Locked::settle`). Empty
     /// whenever the global lock is free.
     pending: [Option<Pending>; MAX_THREADS],
+    /// An ending domain has no thread to free it, for want of a thread slot
+    /// (`Locked::undertake`): one is made when a slot is free.
+    orphans: bool,
+    /// How much one step of freeing an address space does (`TABLE_STEP`);
+    /// tests make it small, so that a small space takes many steps.
+    pub table_step: (usize, usize),
 }
 
 /// The derivation tree: a node for each place a capability can be.
@@ -812,6 +851,8 @@ macro_rules! scheduler_body {
                 handled: 0,
                 faulted: 0,
                 pending: [None; MAX_THREADS],
+                orphans: false,
+                table_step: TABLE_STEP,
             }),
             endpoint_slots: Slots::new(),
             notification_slots: Slots::new(),
@@ -1042,6 +1083,7 @@ impl<H: Host> Scheduler<H> {
         locked.g.handled = 0;
         locked.g.faulted = 0;
         locked.g.pending.fill(None);
+        locked.g.orphans = false;
         // Frees the frames of what was being made.
         for making in &self.making {
             *making.lock() = Making::NONE;
@@ -1099,7 +1141,9 @@ impl<H: Host> Scheduler<H> {
     /// Makes a domain that loads `image`, gives it `capabilities` in its first
     /// slots and `budget` in `BUDGET_SLOT`, and makes its one thread ready to
     /// start with `argument` in its first argument register. The budget pays
-    /// for its address space. Returns the thread's slot.
+    /// for its page tables and for the memory objects its image and stack are
+    /// loaded into, which are mapped as `MAP_INTO` would map them and go with
+    /// the domain. Returns the thread's slot.
     ///
     /// Each capability is (object, rights, badge); a badge of zero is none.
     /// Badges given here are the boot code's to choose, and, being set, cannot
@@ -1118,15 +1162,7 @@ impl<H: Host> Scheduler<H> {
             argument,
             capabilities.iter().copied(),
             budget,
-            |space| {
-                let entry = elf::load(image, space)?;
-                for i in 1..=STACK_PAGES {
-                    space
-                        .map(STACK_TOP - i * PAGE, Access::Data, |_| {})
-                        .ok_or("out of memory or over its budget")?;
-                }
-                Ok(entry)
-            },
+            Some(image),
         )
     }
 
@@ -1146,7 +1182,7 @@ impl<H: Host> Scheduler<H> {
                 0,
                 capabilities.iter().map(|&(object, rights)| (object, rights, 0)),
                 budget,
-                |_| Ok(0),
+                None,
             )
     }
 
@@ -2734,7 +2770,7 @@ impl<H: Host> Locked<'_, '_, H> {
         argument: usize,
         capabilities: impl ExactSizeIterator<Item = (ObjectId, Rights, u64)>,
         budget: ObjectId,
-        load: impl FnOnce(&mut AddressSpace<H>) -> Result<usize, &'static str>,
+        image: Option<&[u8]>,
     ) -> Result<usize, &'static str> {
         let domain = self.free_domain_slot().ok_or("too many processes")?;
         // Thread slots are taken from the top, and domain slots from the
@@ -2750,13 +2786,28 @@ impl<H: Host> Locked<'_, '_, H> {
         if !matches!(self.g.objects.get(budget), Some(Object::Budget { .. })) {
             return Err("not a budget");
         }
-        let mut space = AddressSpace::new().ok_or("out of memory")?;
-        space.set_limit(self.g.objects.left(budget));
-        let entry = load(&mut space)?;
-        let charged = space.frame_count();
-        if !self.g.objects.charge(budget, charged) {
+        // The root table, charged before it is taken.
+        if !self.g.objects.charge(budget, 1) {
             return Err("over its budget");
         }
+        let Some(space) = AddressSpace::new() else {
+            self.g.objects.refund(budget, 1);
+            return Err("out of memory");
+        };
+        self.install_domain(domain, Name::new(name), budget, space, 1, None);
+        let entry = match image {
+            Some(image) => self.load_image(domain, image),
+            None => Ok(0),
+        };
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(why) => {
+                // What was loaded goes, as at the domain's end. Nothing ran.
+                self.domain(domain).ending = true;
+                self.free_domain_now(domain);
+                return Err(why);
+            }
+        };
         // Straight into the slot's table, which is empty: nothing below fails.
         let mut capabilities_placed = 0;
         for (object, rights, badge) in capabilities {
@@ -2775,9 +2826,8 @@ impl<H: Host> Locked<'_, '_, H> {
         let capability = self.new_capability(self.g.objects.retain(budget), rights::SPEND);
         self.install_at(domain, BUDGET_SLOT, capability, None)
             .expect("checked above");
-        let root = space.root();
+        let root = self.domain(domain).space.root();
         let core = domain % self.g.cores;
-        self.install_domain(domain, Name::new(name), budget, space, charged, None);
         // A program the kernel starts may be given any priority.
         self.domain(domain).ceiling = abi::sched::LEVELS as u16;
         self.note_ports(domain, Kind::Ports);
@@ -2790,6 +2840,63 @@ impl<H: Host> Locked<'_, '_, H> {
         record.context = Some(H::new_context(entry, STACK_TOP, argument));
         self.s.enqueue(thread, &record);
         Ok(thread)
+    }
+
+    /// Loads the program `image` into the new domain `d`: each segment, and
+    /// the stack, in memory objects its budget pays for, mapped where they
+    /// belong and held by those mappings alone. Returns the entry point.
+    fn load_image(&mut self, d: usize, image: &[u8]) -> Result<usize, &'static str> {
+        let entry = elf::segments::<H>(image, |segment| {
+            let (start, end) = segment.pages();
+            self.map_new_memory(d, start, (end - start) / PAGE, segment.kind, |page, bytes| {
+                segment.fill(page, bytes)
+            })
+        })?;
+        let stack = STACK_TOP - STACK_PAGES * PAGE;
+        self.map_new_memory(d, stack, STACK_PAGES, Access::Data, |_, _| {})?;
+        Ok(entry)
+    }
+
+    /// Makes memory objects of `pages` pages in all, paid for by domain `d`'s
+    /// budget, lets `fill` write each page (it is given the address the page
+    /// will have), and maps them from `address` on, as `kind`. An object is
+    /// at most `PageList::MAX` pages, so a larger range is several.
+    fn map_new_memory(
+        &mut self,
+        d: usize,
+        address: usize,
+        pages: usize,
+        kind: Access,
+        fill: impl Fn(usize, &mut [u8]),
+    ) -> Result<(), &'static str> {
+        let budget = self.domain(d).budget;
+        let mut done = 0;
+        while done < pages {
+            let count = (pages - done).min(PageList::<H>::MAX);
+            let at = address + done * PAGE;
+            let made = self.g.objects.create_charged(budget, Object::<H>::memory_cost(count), |b| {
+                let mut list = PageList::<H>::allocate(count)?;
+                list.fill_each(|index, bytes| fill(at + index * PAGE, bytes));
+                Some(Object::Memory {
+                    pages: list,
+                    budget: Some(b),
+                })
+            });
+            let Ok(handle) = made else {
+                return Err("out of memory or over its budget");
+            };
+            let object = handle.keep();
+            let mapped = self.map_object(d, object, at, kind, Tie::Derived(None));
+            // The mapping holds it now, or nothing does and it goes.
+            self.release(object);
+            mapped.map_err(|status| match status {
+                status::BAD_ADDRESS => "segments share a page",
+                status::FULL => "too many segments",
+                _ => "out of memory or over its budget",
+            })?;
+            done += count;
+        }
+        Ok(())
     }
 
     /// Makes the empty slot `t` a new thread of domain `d`, paid for by
@@ -2836,6 +2943,7 @@ impl<H: Host> Locked<'_, '_, H> {
             space,
             mappings: [None; MAX_MAPPINGS],
             ending: false,
+            finish: None,
             object,
             handler: None,
             ceiling: 0,
@@ -2854,16 +2962,23 @@ impl<H: Host> Locked<'_, '_, H> {
         for d in 0..MAX_DOMAINS {
             if self.g.domains[d].is_some() {
                 self.end_domain(d, domain::how::ENDED, format_args!("{why}"), true);
+                // One that was ending already keeps only threads that free
+                // it, or that a core held then; none is held now.
+                for t in bits(thread_mask(self.s, d)) {
+                    self.retire_thread(t);
+                }
+                // In one go: nothing runs that could be kept waiting.
+                self.free_domain_now(d);
             }
         }
         self.settle();
         self.s.ending_all.store(false, Release);
     }
 
-    /// Ends domain `d`: ends its threads, deletes its capabilities, frees its
-    /// address space and gives its budget back what it used. If a thread of it
-    /// still runs on another core, the address space stays until the last of
-    /// them has stopped.
+    /// Ends domain `d`: ends its threads, deletes its capabilities, and begins
+    /// to free its address space and give its budget back what it used
+    /// (`free_domain_step`). If a thread of it still runs on another core, the
+    /// address space stays whole until the last of them has stopped.
     fn end(&mut self, d: usize, how: u64, why: fmt::Arguments) {
         self.end_domain(d, how, why, false);
     }
@@ -2886,16 +3001,22 @@ impl<H: Host> Locked<'_, '_, H> {
     ///    core ends it (`park`, `let_go`, `interrupted`, or at once if the call that ran
     ///    was this one) only after it has switched to the kernel's tables, so
     ///    it is out of the domain's address space by then. Ending the last
-    ///    thread of an ending domain frees the space, under this same lock.
-    /// 4. So the space is freed with no thread of the domain held by any core:
-    ///    each core's use of it ends before that core's thread is ended, and
-    ///    the space is freed only when all threads have ended.
+    ///    thread of an ending domain begins to free the space, under this
+    ///    same lock.
+    /// 4. So no part of the space is freed while a thread of the domain is
+    ///    held by any core: each core's use of it ends before that core's
+    ///    thread is ended, and `free_domain_step` does nothing while a thread
+    ///    that ran the domain's program is left.
     ///
     /// The capabilities go at once, in step with this call and before any
     /// other thread of the domain can make one more call: a call a thread has
     /// begun on another core finds its table empty. (Its table's lock is held
     /// by this call now, so such a call either finished before, or finds the
     /// empty table.)
+    ///
+    /// What this hold costs is fixed by the tables of threads and
+    /// capabilities; the mappings and page tables, of which there may be any
+    /// number, go in steps (`free_domain_step`), the first of them here.
     fn end_domain(&mut self, d: usize, how: u64, why: fmt::Arguments, nothing_runs: bool) {
         let s = self.s;
         let object = match self.g.domains[d].as_mut() {
@@ -2961,36 +3082,201 @@ impl<H: Host> Locked<'_, '_, H> {
             // leave: its tables are active here and are about to be freed.
             self.retire_thread(caller);
         }
-        if !others {
-            self.free_domain(d);
+        if !others && !nothing_runs {
+            self.free_or_undertake(d);
         }
     }
 
-    /// Frees domain `d`'s address space and gives its budget back what it
-    /// used. No thread of it exists any more, and its capabilities are gone.
-    fn free_domain(&mut self, d: usize) {
+    /// One step of freeing domain `d`, which is ending: what is left of it
+    /// after its capabilities, in this order, each step bounded whatever the
+    /// domain held (`docs/limits.md` 4.3, 4.4):
+    ///
+    /// 1. its mappings (what others mapped into it, and what its image and
+    ///    stack were loaded into): no more is begun in this step once
+    ///    `PageList::MAX` pages are unmapped, so under twice that in all, or
+    ///    one mapping of device memory;
+    /// 2. its page tables, `Global::table_step` entries looked at and tables
+    ///    freed (`TABLE_STEP`: 2 048 and 128, within three), each given back
+    ///    to its budget at once;
+    /// 3. then the domain itself: its budget and its object are let go, and
+    ///    the slot is free.
+    ///
+    /// Nothing is remembered but what the domain holds (the cursor is the
+    /// address space's own), so any holder of the lock may take the next
+    /// step: the thread made for it (`undertake`), a `DESTROY` of its budget,
+    /// the end of the run. `Wait` if a thread that ran its program is still
+    /// held by a core, which may have its tables active, or if a thread made
+    /// to free it is held by another core, which then takes the last step
+    /// itself: the slot is not free while any thread but the caller names it.
+    fn free_domain_step(&mut self, d: usize) -> Freed {
+        let s = self.s;
+        if self.g.domains[d].is_none() {
+            return Freed::Done(None);
+        }
+        // A thread that ran its program, or one made to free it that has
+        // been told to end (below) and whose core has yet to let it go.
+        let held_up = threads_of(s, d).any(|t| {
+            let thread = s.thread(t);
+            !matches!(thread.work, Some(Work::End(_))) || (thread.dying && Some(t) != self.current_thread)
+        });
+        if held_up {
+            return Freed::Wait;
+        }
         if self.current == Some(d) {
-            // Its tables are active here, and are about to be freed.
+            // Its tables may be active here, and are about to be freed.
             H::deactivate_paging();
         }
-        // What others mapped into it, which no capability of its own took
-        // away: gone with it, and out of every core's reach before the memory
-        // can be freed.
-        self.unmap_where(d, |_| true);
-        let going = self.g.domains[d]
-            .as_ref()
-            .map(|domain| {
-                (domain.budget, domain.charged, domain.object)
-            });
-        if let Some((budget, charged, object)) = going {
-            // Frees its address space, where it is: moved out first, it would
-            // be a few kilobytes of stack.
-            self.g.domains[d] = None;
-            self.g.objects.refund(budget, charged);
-            if let Some(object) = object {
-                self.release(object);
+        let mut unmapped = 0;
+        loop {
+            let domain = self.domain(d);
+            let Some(k) = domain.mappings.iter().position(Option::is_some) else {
+                break;
+            };
+            if unmapped >= PageList::<H>::MAX {
+                return Freed::More;
             }
-            self.release(budget);
+            unmapped += domain.mappings[k].expect("found above").pages;
+            // Out of every core's reach before the memory can be freed.
+            self.unmap_mapping(d, k);
+        }
+        let (look, most) = self.g.table_step;
+        let domain = self.domain(d);
+        let (freed, done) = domain.space.free_step(look, most);
+        domain.charged -= freed;
+        let budget = domain.budget;
+        // The frames are back before the budget is told it has them.
+        self.g.objects.refund(budget, freed);
+        if !done {
+            return Freed::More;
+        }
+        // A thread made to free it, other than the caller, has nothing left
+        // to do. It is marked dying, and whether a core holds it is read
+        // under the same lock, as for any thread that is ended (`admit`): one
+        // no core holds goes now; one a core holds is ended by that core,
+        // which finds the mark at its next step, and the end of the last
+        // thread of an ending domain takes this step again (`retire`).
+        let mut held = false;
+        for t in bits(thread_mask(s, d)) {
+            if Some(t) == self.current_thread {
+                continue;
+            }
+            let running = {
+                let mut thread = s.thread(t);
+                thread.dying = true;
+                thread.running
+            };
+            if running {
+                held = true;
+            } else {
+                self.retire_thread(t);
+            }
+        }
+        if held {
+            return Freed::Wait;
+        }
+        let domain = self.g.domains[d].take().expect("seen above");
+        debug_assert_eq!(domain.charged, 0, "page tables were lost or counted twice");
+        let (budget, charged, object) = (domain.budget, domain.charged, domain.object);
+        let finish = domain.finish;
+        drop(domain);
+        self.g.objects.refund(budget, charged);
+        if let Some(object) = object {
+            self.release(object);
+        }
+        self.release(budget);
+        Freed::Done(finish)
+    }
+
+    /// Domain `d` is ending and no thread that ran its program is left:
+    /// takes the first step of freeing it, which is all there is to do for a
+    /// domain that held little, and otherwise leaves the rest to a thread
+    /// made for it.
+    fn free_or_undertake(&mut self, d: usize) {
+        match self.free_domain_step(d) {
+            Freed::Done(finish) => {
+                if let Some(root) = finish {
+                    self.release(root);
+                    self.finish_teardown(root);
+                }
+            }
+            Freed::More | Freed::Wait => self.undertake(d),
+        }
+    }
+
+    /// Frees the ending domain `d` in one go: only where nothing runs that
+    /// could be kept waiting (the end of the run, a program that could not be
+    /// loaded), and no core holds a thread of it.
+    fn free_domain_now(&mut self, d: usize) {
+        loop {
+            match self.free_domain_step(d) {
+                Freed::More => {}
+                Freed::Wait => unreachable!("a core holds a thread of a domain freed in one go"),
+                // The budget goes with everything else, or never had a
+                // `DESTROY`.
+                Freed::Done(finish) => {
+                    if let Some(root) = finish {
+                        self.release(root);
+                    }
+                    return;
+                }
+            }
+        }
+    }
+
+    /// Makes a thread that frees the ending domain `d` in steps
+    /// (`Work::End`), if it has none: a thread of that domain, paid for by its
+    /// budget and charged to it, with no program to run and no page tables
+    /// (`root` 0), at the best-effort priority. It takes the place of the
+    /// thread that exited, faulted or was stopped last, whose slot is free by
+    /// now; so the work is done on the domain's own time, preemptibly, and by
+    /// no thread of anybody else's.
+    ///
+    /// If there is no thread slot (the domain had no thread, and every slot
+    /// is taken), nothing is made: the domain stays as it is until a thread
+    /// ends (`retire`) or its budget is destroyed, whose steps take these.
+    fn undertake(&mut self, d: usize) {
+        let s = self.s;
+        let Some(domain) = self.g.domains[d].as_ref() else {
+            return;
+        };
+        // One thread frees it. (One that is dying is on its way out, and its
+        // end comes back here.)
+        if threads_of(s, d).next().is_some() {
+            return;
+        }
+        let (budget, generation) = (domain.budget, self.g.domain_generation[d]);
+        let Some(t) = (0..MAX_THREADS).rev().find(|&t| !s.thread(t).alive) else {
+            self.g.orphans = true;
+            return;
+        };
+        let core = H::core() % self.g.cores;
+        let thread_generation = self.new_thread(t, d, 0, core, budget);
+        self.g.objects.hold(budget);
+        s.metrics.thread_started(t, thread_generation);
+        s.working.fetch_or(1 << t, Relaxed);
+        let mut record = s.thread(t);
+        record.work = Some(Work::End(End {
+            domain: d,
+            generation,
+        }));
+        // It never runs a program: the registers are only there to be held
+        // (a stack address a machine can make a context of, no more).
+        record.context = Some(H::new_context(0, STACK_TOP, 0));
+        s.enqueue(t, &record);
+    }
+
+    /// Makes the threads that domains left without one are owed (`undertake`
+    /// found no slot), now that a slot may be free. Looked at when a call
+    /// that is not plain IPC is done (`settle`).
+    pub(super) fn adopt_orphans(&mut self) {
+        if !core::mem::take(&mut self.g.orphans) {
+            return;
+        }
+        for d in 0..MAX_DOMAINS {
+            let ending = self.g.domains[d].as_ref().is_some_and(|domain| domain.ending);
+            if ending && threads_of(self.s, d).next().is_none() {
+                self.undertake(d);
+            }
         }
     }
 
@@ -3022,8 +3308,9 @@ impl<H: Host> Locked<'_, '_, H> {
             self.drop_handler(thread_handler_place(t), handler);
         }
         // A `REVOKE` stops where it is: nothing is left to do or to hold.
-        if let Some(Work::Destroy(budget)) = work {
-            self.release(budget);
+        match work {
+            Some(Work::Destroy(budget)) => self.release(budget),
+            _ => {}
         }
         if let Some(paid) = paid {
             self.release(paid);
@@ -3048,7 +3335,7 @@ impl<H: Host> Locked<'_, '_, H> {
         self.retire_thread(t);
         let ending = self.g.domains[d].as_ref().is_some_and(|domain| domain.ending);
         if ending && threads_of(s, d).next().is_none() {
-            self.free_domain(d);
+            self.free_or_undertake(d);
         }
         // The last thread that could answer a fault may be gone.
         self.settle();
@@ -3199,8 +3486,8 @@ impl<H: Host> Locked<'_, '_, H> {
             self.g.objects.refund(budget, 1);
             return Err(status::NO_MEMORY);
         };
-        let charged = space.frame_count();
-        debug_assert_eq!((charged, space.table_count()), (1, 1));
+        let charged = space.table_count();
+        debug_assert_eq!(charged, 1);
         // `install_domain` counts the slot's next use, which the object names.
         let generation = self.g.domain_generation[e] + 1;
         let object = match self.create_charged(budget, 0, |_| Some(Object::domain(e, generation)))
@@ -3561,6 +3848,30 @@ impl<H: Host> Locked<'_, '_, H> {
             Access::ReadOnly
         };
 
+        let tie = if d == e {
+            Tie::Capability(capability.id)
+        } else {
+            Tie::Derived(Some(capability.id))
+        };
+        self.map_object(e, capability.object, address, kind, tie)?;
+        DONE
+    }
+
+    /// Maps every page of the memory object `id` into domain `e` at `address`,
+    /// which the caller has checked, as `kind`, and records the mapping, which
+    /// holds a reference to the object. The page tables come out of the budget
+    /// of `e`. Nothing is left mapped, and no mapping recorded, on failure;
+    /// tables made on the way stay, charged.
+    fn map_object(
+        &mut self,
+        e: usize,
+        id: ObjectId,
+        address: usize,
+        kind: Access,
+        tie: Tie,
+    ) -> Result<(), u64> {
+        let object = self.g.objects.get(id).ok_or(status::NO_CAPABILITY)?;
+        let pages = object.page_count();
         let budget = self.g.domains[e].as_ref().expect("no such domain").budget;
         // Each new page table is a page.
         let left = self.g.objects.left(budget);
@@ -3571,7 +3882,7 @@ impl<H: Host> Locked<'_, '_, H> {
             .position(Option::is_none)
             .ok_or(status::FULL)?;
         // New page tables come out of its budget.
-        let before = domain.space.frame_count();
+        let before = domain.space.table_count();
         domain.space.set_limit(before + left);
         let mut failed = None;
         for k in 0..pages {
@@ -3591,26 +3902,21 @@ impl<H: Host> Locked<'_, '_, H> {
             }
         }
         domain.space.publish();
-        let used = domain.space.frame_count() - before;
+        let used = domain.space.table_count() - before;
         domain.charged += used;
         assert!(self.g.objects.charge(budget, used), "budget overdrawn");
         if let Some(status) = failed {
             return Err(status);
         }
-        let tie = if d == e {
-            Tie::Capability(capability.id)
-        } else {
-            Tie::Derived(Some(capability.id))
-        };
         let domain = self.g.domains[e].as_mut().expect("no such domain");
         domain.mappings[free] = Some(Mapping {
             address,
             pages,
-            object: capability.object,
+            object: id,
             tie,
         });
-        self.g.objects.hold(capability.object);
-        DONE
+        self.g.objects.hold(id);
+        Ok(())
     }
 
     /// A new capability for the object of the one in `slot`, with the rights

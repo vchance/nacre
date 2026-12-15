@@ -1041,6 +1041,17 @@ impl<A: Arch> PageList<A> {
         }
     }
 
+    /// Lets `write` write each page, given its index, which nothing maps yet.
+    pub fn fill_each(&mut self, mut write: impl FnMut(usize, &mut [u8])) {
+        for index in 0..self.count {
+            A::with_window(0, self.address(index), |page| {
+                // SAFETY: the window maps the whole frame at `page`, which this
+                // list owns and nothing else can reach yet.
+                write(index, unsafe { core::slice::from_raw_parts_mut(page, PAGE) })
+            });
+        }
+    }
+
     pub fn len(&self) -> usize {
         self.count
     }

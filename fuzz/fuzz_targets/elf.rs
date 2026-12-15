@@ -21,7 +21,11 @@ fuzz_target!(|data: &[u8]| {
     }
     let world = World::new(64);
     let mut space = AddressSpace::<Fake>::new().expect("a fresh machine has memory");
-    let _ = load(&image, &mut space);
+    let mut pages = Vec::new();
+    let _ = load(&image, &mut space, |frame| pages.push(frame));
     drop(space);
+    for frame in pages {
+        Fake::frames().free(frame);
+    }
     assert_eq!(world.free_count(), world.total(), "frames leaked");
 });

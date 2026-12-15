@@ -890,14 +890,14 @@ fn a_reply_object_is_paid_for_by_its_creators_budget_and_given_back() {
     let start = rig.left(budget);
     let slot = BUDGET_SLOT as u64;
     let made = rig.ok(p, call::CREATE, [slot, 2, 0, 0]);
-    // A chunk of its own, a page; nothing more for the object.
-    assert_eq!(start - rig.left(budget), 1);
+    // A share of the chunk the program's own memory is in: no page more.
+    assert_eq!(start - rig.left(budget), 0);
     assert_eq!(rig.scheduler.global().objects.chunks_paid_by(budget), 1);
     let object = rig.object_in(p, made[1]).unwrap();
     rig.ok(p, call::CREATE, [slot, 2, 0, 0]);
-    assert_eq!(start - rig.left(budget), 1);
+    assert_eq!(start - rig.left(budget), 0);
     rig.check();
-    // Deleting the last capability destroys it and refunds the chunk.
+    // Deleting the last capability destroys it.
     rig.ok(p, call::DELETE, [made[1], 0, 0, 0]);
     assert!(!rig.exists(object));
     rig.ok(p, call::DELETE, [made[1] + 1, 0, 0, 0]);

@@ -382,11 +382,20 @@ impl Cpu {
         let metrics = scheduler.metrics();
         let run = self.current.as_ref().expect("a thread to run");
         let (id, domain, root) = (run.id(), run.domain, run.root);
+        // A thread the kernel made to free an ending domain (`root` 0) has no
+        // program and runs on the kernel's own tables: the domain's are being
+        // freed under it, so they are never made active for it, and it is in
+        // no program for a shootdown to wait for.
+        let bare = root == 0;
         // Frames other cores unmapped from the kernel's half since this core
         // last looked are forgotten here, before it runs a program or takes a
         // step of kernel work (x86-64; `linear`).
         arch::paging::forget_kernel_unmaps(&mut self.unmaps);
-        let stale = per_core().shootdown.enter(core, domain);
+        if bare && self.loaded.is_some() {
+            arch::paging::deactivate();
+            self.loaded = None;
+        }
+        let stale = !bare && per_core().shootdown.enter(core, domain);
         if stale {
             per_core().metrics.shootdown_received(core);
         }
@@ -395,7 +404,7 @@ impl Cpu {
             metrics.ran(core, id, domain);
             self.since = Some(arch::now_ns());
         }
-        if self.loaded != Some(domain) || stale {
+        if !bare && (self.loaded != Some(domain) || stale) {
             arch::paging::activate(root, tag(domain), stale);
             // The I/O ports it may use, which a revocation changes as it does
             // the mappings, and interrupts this core the same way.

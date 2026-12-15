@@ -736,6 +736,9 @@ def check(text, cores, arm=False):
         "[kernel] intruder killed",
         "[kernel] spinner exited",
         "split budget enforced; objects paid for and given back; 8 MiB over the limit refused",
+        # A domain with more page tables than one hold frees: ended, and
+        # freed in steps by its own thread and by its budget's DESTROY.
+        "heap: two domains of 41 page tables each ended and freed in steps",
         "[kernel] heap exited",
         "fuzzer: survived",
         "allocating after: answered",

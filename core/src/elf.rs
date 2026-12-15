@@ -1,10 +1,12 @@
-//! Loads a static ELF executable into an address space. Portable.
+//! Reads a static ELF executable: its loadable segments and entry point.
+//! Portable.
 //!
 //! Only the kernel uses this, for the programs built into it. The design
 //! (ARCHITECTURE.md section 9) moves loading out to a parent program later.
 #![forbid(unsafe_code)]
 
 use crate::arch::Arch;
+use crate::frames::Frame;
 use crate::mm::{Kind, PAGE};
 use crate::space::{AddressSpace, USER_BASE, USER_END};
 
@@ -34,8 +36,42 @@ fn usize_at(image: &[u8], offset: usize) -> Result<usize, &'static str> {
     usize::try_from(value).map_err(|_| "value too large")
 }
 
-/// Maps every loadable segment and returns the entry point.
-pub fn load<A: Arch>(image: &[u8], space: &mut AddressSpace<A>) -> Result<usize, &'static str> {
+/// One loadable segment: `memory_size` bytes of program memory from `start`,
+/// of which the first `file.len()` are `file` and the rest zero.
+#[derive(Clone, Copy, Debug)]
+pub struct Segment<'a> {
+    pub start: usize,
+    pub memory_size: usize,
+    pub file: &'a [u8],
+    pub kind: Kind,
+}
+
+impl Segment<'_> {
+    /// The first page it touches, and the end of the last.
+    pub fn pages(&self) -> (usize, usize) {
+        let end = self.start + self.memory_size;
+        (self.start - self.start % PAGE, end.next_multiple_of(PAGE))
+    }
+
+    /// Writes into `bytes`, the page at `page`, the part of the file that
+    /// falls in it.
+    pub fn fill(&self, page: usize, bytes: &mut [u8]) {
+        let from = page.max(self.start);
+        let to = (page + PAGE).min(self.start + self.file.len());
+        if from < to {
+            bytes[from - page..to - page]
+                .copy_from_slice(&self.file[from - self.start..to - self.start]);
+        }
+    }
+}
+
+/// Checks the image and gives every loadable segment to `each`, in the order
+/// of the program headers; returns the entry point. Nothing says the segments
+/// do not share a page: mapping the second finds out.
+pub fn segments<'a, A: Arch>(
+    image: &'a [u8],
+    mut each: impl FnMut(Segment<'a>) -> Result<(), &'static str>,
+) -> Result<usize, &'static str> {
     if image.get(..6) != Some(b"\x7fELF\x02\x01") || u16_at(image, 16)? != 2 {
         return Err("not a 64-bit little-endian executable");
     }
@@ -68,25 +104,37 @@ pub fn load<A: Arch>(image: &[u8], space: &mut AddressSpace<A>) -> Result<usize,
             (false, true) => Kind::Data,
             (false, false) => Kind::ReadOnly,
         };
-
-        let mut page = start - start % PAGE;
-        while page < end {
-            space
-                .map(page, kind, |bytes| {
-                    // The part of the file that falls in this page.
-                    let from = page.max(start);
-                    let to = (page + PAGE).min(start + file_size);
-                    if from < to {
-                        bytes[from - page..to - page]
-                            .copy_from_slice(&file[from - start..to - start]);
-                    }
-                })
-                .ok_or("out of memory, or segments share a page")?;
-            page += PAGE;
-        }
+        each(Segment {
+            start,
+            memory_size,
+            file,
+            kind,
+        })?;
     }
     if !(USER_BASE..USER_END).contains(&entry) {
         return Err("entry point outside program memory");
     }
     Ok(entry)
+}
+
+/// Maps every loadable segment in pages of their own, each given to `keep`,
+/// whose they are (the space owns only its tables), and returns the entry
+/// point. For the tests and the fuzzer; the kernel loads a program into
+/// memory objects (`Scheduler::spawn`).
+pub fn load<A: Arch>(
+    image: &[u8],
+    space: &mut AddressSpace<A>,
+    mut keep: impl FnMut(Frame),
+) -> Result<usize, &'static str> {
+    segments::<A>(image, |segment| {
+        let (mut page, end) = segment.pages();
+        while page < end {
+            let frame = space
+                .map_fresh(page, segment.kind, |bytes| segment.fill(page, bytes))
+                .ok_or("out of memory, or segments share a page")?;
+            keep(frame);
+            page += PAGE;
+        }
+        Ok(())
+    })
 }

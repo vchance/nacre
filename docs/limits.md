@@ -27,7 +27,7 @@ by capabilities (about 1 GiB), and 16 x 16 x 2 MiB more by such mappings
 |---|---|---|---|
 | 2 MiB a memory object (also an image, a loader step, a heap growth) | `PageList::MAX`, `loader`, `user/src/heap.rs` | one list frame | a tree of list frames (4.1) |
 | 16 mappings a domain (and 16 segments, `loader`) | `MAX_MAPPINGS` | an array in the domain | records, paid per mapping (4.2) |
-| 128 frames an address space (about 250 MiB of page tables' reach) | `space.rs` `MAX_FRAMES` | an array of owned frames | a count (4.3) |
+| 128 frames an address space (about 250 MiB of page tables' reach) | `space.rs` `MAX_FRAMES` | an array of owned frames | a count (4.3): **gone**, L2 step 1 |
 | Kernel pool: a sixteenth of RAM, at most 256 MiB or RAM/128 | `frames.rs` `Planner` | no kernel mapping changes after boot | grows and shrinks (section 3) |
 | 32 slots a domain | `abi::SLOTS` | an array | a capability space (5) |
 | 592 tree nodes | `PLACES` | a pool sized from the tables | links in the slots (5) |
@@ -217,21 +217,69 @@ The array of 128 frames goes; the space keeps a count, and charges as now. A
 space is freed by walking its own tables, one table a step, with a cursor. The
 root task's own pages become memory objects like anyone's.
 
-### 4.4 Status of L2 (2026-12-15): not built
+**Built (L2 step 1).** `core/src/space.rs`: an address space owns only its
+page tables, which it counts (`table_count`, a limit the budget sets), and
+frees by `free_step(look, most)`: a walk from a cursor that reads at most
+`look` entries of upper tables and frees at most `most` tables (and the up to
+three upper tables that emptied), giving `(freed, done)`. There is no list of
+frames, so no limit of 128.
 
-Stage L1 is built; L2 is not started in code. Raising any one of its limits
-alone would break a bound `docs/realtime.md` section 7 states, because today
-the fixed sizes *are* the bounds of the holds: `MAX_FRAMES` (128) bounds the
-end of an address space, `MAX_MAPPINGS` (16) bounds a domain's end and a
-`DELETE`, `PageList::MAX` (512) bounds a free and a `MAP`. So the pieces go
-together, in this order, each with its tests:
+- *A program's own pages.* The image and stack of a program the kernel starts
+  are loaded into memory objects paid for by its budget and mapped like any
+  other memory (`load_image`, `map_new_memory`): a list frame each, charged.
+  A started program costs about three pages more than before (two lists and
+  the chunk that holds the objects). The mapping array has eight more
+  entries for them until step 2 replaces it.
+- *A domain's end is stepped.* `end_domain` does what it did (threads,
+  capabilities, one log line) and then takes one step of `free_domain_step`:
+  mappings, no new one begun once 512 pages are unmapped; then tables,
+  `TABLE_STEP` = 2 048 entries read and 128 tables freed, each frame given
+  back to the budget as it goes; then the slot. A domain that kept to a
+  gigabyte or two ends in that one hold, as before. For a larger one the
+  kernel makes a thread *of that domain*, paid by its budget, with no program
+  and no page tables, at the best-effort priority (`undertake`,
+  `Work::End`), which takes the remaining steps as a `DESTROY` takes its own:
+  preemptible between steps, on the dead domain's time and nobody else's.
+  docs/teardown.md says "the thread that exits does the work"; that thread's
+  slot is what the new thread takes, since the exiting thread's own context
+  and tables are among what is freed.
+- *Who else steps.* The walk keeps no state but the cursor in the space, so
+  any holder of the lock continues it: a `DESTROY` of the budget
+  (`teardown_step`), the end of the run (in one go). A `DESTROY` never frees
+  the slot under a thread that a core holds: it marks it dying and waits, as
+  for any thread, and that core takes the last step.
+- *A `DESTROY` of one's own budget* ends the caller's domain; if that takes
+  steps, the budget is noted in the domain (`Domain::finish`) and whoever
+  takes the domain's last step finishes the `DESTROY`.
+- *No thread slot.* A domain that never had a thread, ended while all 64
+  slots are taken, waits (`Global::orphans`) until a slot is free; the check
+  is in `settle`. It holds only its tables meanwhile, which its budget pays.
+- `DOMAIN_END` and `EXIT` return as before; the budget gets the table pages
+  back as they are freed, so a parent that ends a large child and at once
+  needs every page back either waits or destroys the child's budget.
 
-1. Address-space tables counted, not listed (`core/src/space.rs`): free by
-   walking the tables with a cursor, a table a step, so a domain's end becomes
-   stepped (it is a single global hold today, `end` in the scheduler). The
-   kernel-started programs' own pages (image and stack, `spawn`) are the only
-   frames a space owns besides tables: they must become memory objects of the
-   spawn's budget first, or be tracked in a chain of kernel frames.
+Tests: `tests/space.rs` (`tables_are_freed_in_bounded_steps_from_a_cursor`,
+the proptest with random `look` and `most`), `tests/ending.rs` (five cases:
+the per-step bound, `DESTROY` taking over, `DESTROY` of one's own budget, the
+end of the run, no free slot), the loom model
+`loom_the_steps_of_a_domains_end_racing_a_destroy_of_its_budget`, the
+system-call fuzzer with one table a step, and the `heap` program on both
+architectures (two domains of 41 tables: one left to free itself, one
+destroyed at once).
+
+### 4.4 Status of L2 (2026-12-15)
+
+Raising any one of L2's limits alone would break a bound `docs/realtime.md`
+section 7 states, because the fixed sizes *were* the bounds of the holds:
+`MAX_FRAMES` (128) bounded the end of an address space, `MAX_MAPPINGS` (16)
+bounds a domain's end and a `DELETE`, `PageList::MAX` (512) bounds a free and
+a `MAP`. So the pieces go together, in this order, each with its tests.
+Step 1 is built (4.3); see the end of this section for the others.
+
+1. **Built.** Address-space tables counted, not listed (`core/src/space.rs`):
+   freed by walking the tables with a cursor, so a domain's end is stepped.
+   The kernel-started programs' own pages (image and stack, `spawn`) are
+   memory objects of the spawn's budget. See 4.3.
 2. Mapping records as budget-paid nodes on a per-domain list, replacing
    `mappings: [Option<Mapping>; 16]`, with `unmap_where`, `DELETE`, `REVOKE`,
    `destroy_object` and the teardown walking the list.
@@ -244,6 +292,43 @@ together, in this order, each with its tests:
 Review 11.2 holds for each: the mapping records, list frames and table frames
 are charged to a budget in the same change that lets them grow. L1 already
 supplies what they need (any kernel allocation is a page of a budget).
+
+**Steps 2 to 4 are not built**, and step 2 was stopped before any code, on
+purpose. What limits remain exactly as they were: 16 mappings a program can
+make (the array is 24 long since step 1: eight entries are for the mappings
+the kernel makes for an image and a stack), 2 MiB a memory object, and the
+loader's, heap's and image limits. The ABI is still 2.1.
+
+Why step 2 is larger than "an array becomes a list", found when it was
+planned against the code:
+
+- **`DELETE` is one hold, and must become stepped first.** Deleting a
+  capability removes every mapping made through it (`unmap_through`), each up
+  to 512 pages and a shootdown. Sixteen bounds that today. With records, one
+  capability can carry any number of mappings, so `DELETE` needs a cursor and
+  a "being deleted" capability that other calls refuse, as `REVOKE` has; and
+  `delete_capability` is also called from a domain's end (32 times in one
+  hold), from `REVOKE`, from `DESTROY` steps and from the last capability to
+  device memory (every mapping of it in every domain). Each of those callers
+  then needs the same step.
+- **Finding a mapping must not be a search.** `REVOKE` looks for "a mapping
+  that goes with this capability" over every domain's array at each node
+  (`mapping_of`, 16 x 16 compares); with records that is a walk of every
+  mapping in the system. The design's answer (4.2: a mapping is a node under
+  its capability) needs the capability tree to hold mapping nodes, and the
+  tree's nodes are the fixed `PLACES` pool (592) that section 5 replaces.
+  Without section 5, each capability needs a list head of its own for the
+  mappings made through it and for those derived from it into other domains.
+- **Re-tying is O(mappings).** Deleting the capability a `MAP_INTO` was made
+  from moves its mappings up to the parent (`Tie::Derived`), today a loop
+  over 16 entries a domain; with lists it is a splice plus a rewrite of each
+  record, unless records name a shared anchor and not the capability.
+
+So step 2 is: stepped `DELETE` (a new kind of `Work`), per-capability mapping
+lists, then the records. It is a change to the meaning of `DELETE` for every
+caller, and wants the owner's eye on the "being deleted" state before it is
+built; steps 3 and 4 stand on it (a large object is useless with 16
+mappings of 2 MiB, and the stepped unmap of step 3 is the same cursor).
 
 ## 5. Capability spaces
 
