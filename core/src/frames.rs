@@ -27,6 +27,20 @@
 //! - `None` means the total was zero: there is no false "out of memory" for a
 //!   frame whose `free` has returned.
 //!
+//! # Batches and cursors
+//!
+//! A core that wants several frames reserves them all on the total, then moves
+//! the reservation down as one, taking at each count what it has of it, and
+//! clears the bits of one word of the bitmap together (`claim_for`). It starts
+//! where it last took from: each core has a **cursor**, a word of the bitmap,
+//! and the cores start apart, so that until memory runs short two cores write
+//! no word of the bitmap in common, and the counts they write are one write a
+//! batch each. The cursor is only where to look first: the counts decide what
+//! is there. A core takes from the group of words its cursor is in
+//! (`GROUP`, 2 MiB of frames and one cache line) until it is empty, then from
+//! the next with any. Without cursors (`set_cursors` not called) every search
+//! starts at the bottom, so the lowest free frame is taken.
+//!
 //! # Bound
 //!
 //! One pass reads at most `FAN` entries at each level, however much memory
@@ -45,10 +59,12 @@ use core::mem::MaybeUninit;
 use core::num::NonZeroUsize;
 
 use crate::arch::Arch;
+use crate::cores::BootCell;
 use crate::mm::{BLOCK, PAGE};
 use crate::sync::atomic::Ordering::{AcqRel, Acquire, Relaxed, Release};
 use crate::sync::atomic::{AtomicU64, AtomicUsize};
 use crate::sync::spin_hint;
+use core::ops::Range;
 
 /// What a frame holds, which decides where it comes from and who may touch it.
 /// A frame keeps its class for as long as it exists, and goes back to the pool
@@ -113,6 +129,22 @@ const LEVELS: usize = 8;
 /// Entries of one level under one count of the next. Two under loom, so that
 /// a model has several levels in a few words.
 pub(crate) const FAN: usize = if cfg!(loom) { 2 } else { 64 };
+/// Words of the bitmap a core takes from before it looks further: a cache
+/// line, 512 frames, 2 MiB.
+pub(crate) const GROUP: usize = if FAN < 8 { FAN } else { 8 };
+
+/// Where one core last took frames from: a word of the bitmap. A hint and no
+/// more, so relaxed, and the standard atomic even under loom, which has
+/// nothing to explore in it. On a cache line of its own.
+#[repr(align(64))]
+#[derive(Default)]
+pub struct Cursor(core::sync::atomic::AtomicUsize);
+
+impl Cursor {
+    pub const fn new() -> Self {
+        Cursor(core::sync::atomic::AtomicUsize::new(0))
+    }
+}
 
 /// Where the RAM is, in frame numbers: sorted ranges that do not touch.
 #[derive(Clone, Copy, Debug)]
@@ -265,15 +297,15 @@ impl Map {
         }
     }
 
-    /// Clears a set bit, the lowest or the highest, for a caller that holds a
-    /// reservation on the total, so there is one for it. Returns its index.
-    fn take_reserved(&self, highest: bool) -> usize {
+    /// Clears the highest set bit, for a caller that holds a reservation on
+    /// the total, so there is one for it. Returns its index.
+    fn take_highest(&self) -> usize {
         let top = self.shape.levels - 1;
         // The entry the reservation is at; all of the top level, to begin.
         let mut under = 0..self.shape.len[top];
         for level in (1..=top).rev() {
             let counts = self.level(level);
-            let entry = find(under, highest, |i| {
+            let entry = find(under, |i| {
                 counts[i]
                     .fetch_update(AcqRel, Acquire, |n| n.checked_sub(1))
                     .ok()
@@ -282,14 +314,10 @@ impl Map {
             under = entry * FAN..((entry + 1) * FAN).min(self.shape.len[level - 1]);
         }
         let bitmap = self.level(0);
-        find(under, highest, |i| {
+        find(under, |i| {
             let mut value = bitmap[i].load(Acquire);
             while value != 0 {
-                let bit = if highest {
-                    63 - value.leading_zeros()
-                } else {
-                    value.trailing_zeros()
-                };
+                let bit = 63 - value.leading_zeros();
                 // Acquire: pairs with the Release in `give_back`, so the
                 // previous owner's writes are done before this one zeroes.
                 let old = bitmap[i].fetch_and(!(1 << bit), AcqRel);
@@ -301,23 +329,101 @@ impl Map {
             None
         })
     }
+
+    /// Clears `want` set bits under the entries `under` of `level`, for a
+    /// caller that holds that many reservations on them, so they are there.
+    /// Looks first where `word` of the bitmap is, and onwards from it. Gives
+    /// each bit's index to `taken`. As deep as there are levels.
+    fn take_batch(
+        &self,
+        level: usize,
+        under: Range<usize>,
+        word: usize,
+        mut want: usize,
+        taken: &mut dyn FnMut(usize),
+    ) {
+        let near = if level == 0 {
+            word & !(GROUP - 1)
+        } else {
+            word / FAN.pow(level as u32)
+        };
+        let first = if under.contains(&near) {
+            near
+        } else {
+            under.start
+        };
+        loop {
+            for i in (first..under.end).chain(under.start..first) {
+                if level == 0 {
+                    want -= self.take_bits(i, want, taken);
+                } else {
+                    // As much of the reservation as this count has.
+                    let had = self.level(level)[i].fetch_update(AcqRel, Acquire, |n| {
+                        (n > 0).then(|| n - n.min(want as u64))
+                    });
+                    if let Ok(had) = had {
+                        let some = had.min(want as u64) as usize;
+                        let below = i * FAN..((i + 1) * FAN).min(self.shape.len[level - 1]);
+                        self.take_batch(level - 1, below, word, some, taken);
+                        want -= some;
+                    }
+                }
+                if want == 0 {
+                    return;
+                }
+            }
+            // Other cores moved what was under it while this one read.
+            spin_hint();
+        }
+    }
+
+    /// Clears up to `want` set bits of word `i` of the bitmap, the lowest
+    /// ones, several at a time. How many it got.
+    fn take_bits(&self, i: usize, want: usize, taken: &mut dyn FnMut(usize)) -> usize {
+        let word = &self.level(0)[i];
+        let mut value = word.load(Acquire);
+        let mut got = 0;
+        while value != 0 && got < want {
+            let mut mask = 0u64;
+            let mut rest = value;
+            for _ in got..want {
+                mask |= rest & rest.wrapping_neg();
+                rest &= rest.wrapping_sub(1);
+                if rest == 0 {
+                    break;
+                }
+            }
+            // Acquire, as in `take_highest`. What it got is what was still set.
+            let old = word.fetch_and(!mask, AcqRel);
+            let mut mine = old & mask;
+            while mine != 0 {
+                taken(i * 64 + mine.trailing_zeros() as usize);
+                mine &= mine - 1;
+                got += 1;
+            }
+            value = old & !mask;
+        }
+        got
+    }
+
+    /// Sets the bits `mask` of word `word` of the bitmap, then counts them,
+    /// bottom up. `total` is the count above the levels.
+    fn put_bits(&self, word: usize, mask: u64, total: &AtomicUsize) {
+        // Release: the last owner's writes to the frames happen before whoever
+        // claims them next zeroes and uses them.
+        let old = self.level(0)[word].fetch_or(mask, AcqRel);
+        assert!(old & mask == 0, "frame freed twice: in bitmap word {word}");
+        self.count_up(word, u64::from(mask.count_ones()));
+        total.fetch_add(mask.count_ones() as usize, AcqRel);
+    }
 }
 
-/// The first of `entries`, from the low end or the high, that `take` takes
-/// from. The caller's reservation says one will: a pass that finds none raced
-/// with other cores, and is made again.
-fn find(
-    entries: core::ops::Range<usize>,
-    highest: bool,
-    mut take: impl FnMut(usize) -> Option<usize>,
-) -> usize {
+/// The first of `entries`, from the high end, that `take` takes from. The
+/// caller's reservation says one will: a pass that finds none raced with
+/// other cores, and is made again.
+fn find(entries: Range<usize>, mut take: impl FnMut(usize) -> Option<usize>) -> usize {
     loop {
-        let found = if highest {
-            entries.clone().rev().find_map(&mut take)
-        } else {
-            entries.clone().find_map(&mut take)
-        };
-        if let Some(found) = found {
+        if let Some(found) = entries.clone().rev().find_map(&mut take) {
             return found;
         }
         spin_hint();
@@ -366,8 +472,11 @@ pub struct FrameAllocator {
     base: AtomicUsize,
     /// The end of the highest range added.
     top: AtomicUsize,
-    /// The fewest free frames there have been since the memory was added.
-    lowest: AtomicUsize,
+    /// The fewest free frames there have been since the memory was added. A
+    /// statistic, so the standard atomic even under loom.
+    lowest: core::sync::atomic::AtomicUsize,
+    /// A cursor for each core, once `set_cursors` has given them.
+    cursors: BootCell<&'static [Cursor]>,
     /// All free frames that nobody has reserved: the count above the levels.
     count: AtomicUsize,
 }
@@ -384,7 +493,8 @@ impl FrameAllocator {
             class,
             base: AtomicUsize::new(0),
             top: AtomicUsize::new(0),
-            lowest: AtomicUsize::new(usize::MAX),
+            lowest: core::sync::atomic::AtomicUsize::new(usize::MAX),
+            cursors: BootCell::new(),
             count: AtomicUsize::new(0),
         }
     }
@@ -399,7 +509,8 @@ impl FrameAllocator {
             class,
             base: AtomicUsize::new(0),
             top: AtomicUsize::new(0),
-            lowest: AtomicUsize::new(usize::MAX),
+            lowest: core::sync::atomic::AtomicUsize::new(usize::MAX),
+            cursors: BootCell::new(),
             count: AtomicUsize::new(0),
         }
     }
@@ -420,6 +531,17 @@ impl FrameAllocator {
             extents: *extents,
             shape,
         });
+    }
+
+    /// Gives each core a cursor, spread over the bitmap, in groups. After
+    /// `install`, once; only when `Arch::core` may be asked.
+    pub fn set_cursors(&self, cursors: &'static [Cursor]) {
+        let words = self.map.get().map_or(0, |map| map.shape.len[0]);
+        for (core, cursor) in cursors.iter().enumerate() {
+            let word = words * core / cursors.len() / GROUP * GROUP;
+            cursor.0.store(word, Relaxed);
+        }
+        self.cursors.set(cursors);
     }
 
     /// The physical address of the first frame it covers.
@@ -454,10 +576,7 @@ impl FrameAllocator {
                     let l = low_bit.max(word * 64) % 64;
                     let h = (high_bit - 1).min(word * 64 + 63) % 64;
                     let mask = (u64::MAX >> (63 - h)) & (u64::MAX << l);
-                    let old = map.level(0)[word].fetch_or(mask, AcqRel);
-                    assert!(old & mask == 0, "frame freed twice: {:#x}", low * PAGE);
-                    map.count_up(word, u64::from(mask.count_ones()));
-                    self.count.fetch_add(mask.count_ones() as usize, AcqRel);
+                    map.put_bits(word, mask, &self.count);
                 }
             }
             before += to - from;
@@ -475,8 +594,9 @@ impl FrameAllocator {
         self.lowest.load(Relaxed)
     }
 
-    /// A zeroed frame: the lowest free one, if nobody else is taking or giving
-    /// back frames meanwhile.
+    /// A zeroed frame: from where this core last took one, or, without
+    /// cursors, the lowest free one, if nobody else is taking or giving back
+    /// frames meanwhile.
     pub fn allocate<A: Arch>(&self) -> Option<Frame> {
         self.take::<A>(false)
     }
@@ -488,8 +608,20 @@ impl FrameAllocator {
     }
 
     fn take<A: Arch>(&self, highest: bool) -> Option<Frame> {
-        let address = self.claim(highest)?;
-        // So that nothing leaks from one owner to the next.
+        let address = if highest {
+            self.claim(true)?
+        } else {
+            let mut found = None;
+            self.claim_for(self.cursor::<A>(), 1, |address| found = Some(address));
+            found?
+        };
+        self.zero::<A>(address);
+        Some(Frame::new(address, self.class))
+    }
+
+    /// Zeroes the frame at `address`, just claimed and nobody else's, so that
+    /// nothing leaks from one owner to the next.
+    fn zero<A: Arch>(&self, address: usize) {
         match self.class {
             // SAFETY: the frame was free, so nothing refers to it, and the
             // kernel pool is mapped, writable memory.
@@ -502,20 +634,74 @@ impl FrameAllocator {
                 core::ptr::write_bytes(page, 0, PAGE)
             }),
         }
-        Some(Frame::new(address, self.class))
     }
 
-    /// Marks the lowest free frame, or the highest, as taken.
+    /// This core's cursor, if the cores have them.
+    fn cursor<A: Arch>(&self) -> Option<&Cursor> {
+        let cursors: &[Cursor] = self.cursors.get()?;
+        cursors.get(A::core() % cursors.len().max(1))
+    }
+
+    /// Marks the lowest free frame, or the highest, as taken, whatever any
+    /// cursor says.
     pub(crate) fn claim(&self, highest: bool) -> Option<usize> {
-        let map = self.map.get()?;
-        // The reservation. Acquire: sees the counts, and bits, of every frame
-        // the total counts.
+        if highest {
+            let map = self.map.get()?;
+            self.reserve(1)?;
+            return Some(map.address(map.take_highest()));
+        }
+        let mut found = None;
+        self.claim_for(None, 1, |address| found = Some(address));
+        found
+    }
+
+    /// Takes up to `want` off the total, which reserves that many frames and
+    /// not yet particular ones. How many, or `None` if none is free.
+    fn reserve(&self, want: usize) -> Option<usize> {
+        // Acquire: sees the counts, and bits, of every frame the total counts.
         let before = self
             .count
-            .fetch_update(AcqRel, Acquire, |n| n.checked_sub(1))
+            .fetch_update(AcqRel, Acquire, |n| (n > 0).then(|| n - n.min(want)))
             .ok()?;
-        self.lowest.fetch_min(before - 1, Relaxed);
-        Some(map.address(map.take_reserved(highest)))
+        let got = before.min(want);
+        // Written only when it falls, so that cores do not pass the line
+        // between them for nothing.
+        if before - got < self.lowest.load(Relaxed) {
+            self.lowest.fetch_min(before - got, Relaxed);
+        }
+        Some(got)
+    }
+
+    /// Marks up to `want` free frames as taken, from where `cursor` says
+    /// onwards, or from the bottom, and gives each one's address to `taken`.
+    /// How many it got: fewer than `want` only if no more were free. They are
+    /// not zeroed.
+    pub(crate) fn claim_for(
+        &self,
+        cursor: Option<&Cursor>,
+        want: usize,
+        mut taken: impl FnMut(usize),
+    ) -> usize {
+        let Some(map) = self.map.get() else { return 0 };
+        if want == 0 {
+            return 0;
+        }
+        let Some(got) = self.reserve(want) else {
+            return 0;
+        };
+        let top = map.shape.levels - 1;
+        let word = cursor.map_or(0, |c| c.0.load(Relaxed));
+        let mut last = word;
+        map.take_batch(top, 0..map.shape.len[top], word, got, &mut |index| {
+            last = index / 64;
+            taken(map.address(index));
+        });
+        if let Some(cursor) = cursor {
+            if last != word {
+                cursor.0.store(last, Relaxed);
+            }
+        }
+        got
     }
 
     pub fn free(&self, frame: Frame) {
@@ -524,15 +710,27 @@ impl FrameAllocator {
     }
 
     pub(crate) fn give_back(&self, address: usize) {
+        self.give_back_all(core::iter::once(address));
+    }
+
+    /// Gives back the frames at `addresses`, those of one word of the bitmap
+    /// that follow each other with one write of it and one of each count.
+    pub(crate) fn give_back_all(&self, addresses: impl Iterator<Item = usize>) {
         let map = self.map.get().expect("no bitmap");
-        let index = map.index(address).expect("frame outside the bitmap");
-        let bit = 1 << (index % 64);
-        // Release: the last owner's writes to the frame happen before whoever
-        // claims it next zeroes and uses it.
-        let old = map.level(0)[index / 64].fetch_or(bit, AcqRel);
-        assert!(old & bit == 0, "frame freed twice: {address:#x}");
-        map.count_up(index / 64, 1);
-        self.count.fetch_add(1, AcqRel);
+        let (mut word, mut mask) = (0, 0u64);
+        for address in addresses {
+            let index = map.index(address).expect("frame outside the bitmap");
+            let bit = 1 << (index % 64);
+            if mask != 0 && (index / 64 != word || mask & bit != 0) {
+                map.put_bits(word, mask, &self.count);
+                mask = 0;
+            }
+            word = index / 64;
+            mask |= bit;
+        }
+        if mask != 0 {
+            map.put_bits(word, mask, &self.count);
+        }
     }
 }
 
@@ -668,22 +866,24 @@ impl<A: Arch> PageList<A> {
     /// Takes and zeroes `more` frames, which the list then owns: at most `MAX`
     /// in all. False if memory runs out; the list keeps what it got.
     pub fn extend(&mut self, more: usize) -> bool {
-        let count = self.count + more;
-        assert!(count <= Self::MAX);
-        while self.count < count {
-            let Some(frame) = A::frames().allocate::<A>() else {
-                return false;
-            };
-            // SAFETY: the list frame is the kernel's own, identity mapped, and
-            // `count` stays within it.
-            unsafe {
-                (A::kernel_virt(self.list.address()) as *mut usize)
-                    .add(self.count)
-                    .write(frame.address())
-            };
+        assert!(self.count + more <= Self::MAX);
+        let frames = A::frames();
+        let list = A::kernel_virt(self.list.address()) as *mut usize;
+        let mut at = self.count;
+        let got = frames.claim_for(frames.cursor::<A>(), more, |address| {
+            // SAFETY: the list frame is the kernel's own, mapped, and `at`
+            // stays within it: at most `more` frames are claimed.
+            unsafe { list.add(at).write(address) };
+            at += 1;
+        });
+        // Zeroed before the list counts them, so that nothing reads one that
+        // is not.
+        while self.count < at {
+            // SAFETY: as above; written just now.
+            frames.zero::<A>(unsafe { list.add(self.count).read() });
             self.count += 1;
         }
-        true
+        got == more
     }
 
     /// Writes `bytes` from the start of the pages, which nothing maps yet.
@@ -716,9 +916,7 @@ impl<A: Arch> PageList<A> {
 
 impl<A: Arch> Drop for PageList<A> {
     fn drop(&mut self) {
-        for index in 0..self.count {
-            A::frames().free(Frame::new(self.address(index), Class::Sandbox));
-        }
+        A::frames().give_back_all((0..self.count).map(|index| self.address(index)));
         A::kernel_frames().free(Frame::new(self.list.address(), Class::Kernel));
     }
 }

@@ -10,6 +10,7 @@
 //! dropped, so tests run in parallel without sharing memory.
 
 use core::fmt;
+use std::boxed::Box;
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
 use std::string::String;
@@ -52,6 +53,10 @@ thread_local! {
     static WINDOW: RefCell<WindowLog> = const { RefCell::new(WindowLog { in_use: [false; 2], maps: 0 }) };
     /// The monotonic clock, in nanoseconds; it moves only when a test says.
     static CLOCK: Cell<u64> = const { Cell::new(1_000) };
+    /// The number of the core this thread stands for.
+    static CORE: Cell<usize> = const { Cell::new(0) };
+    /// What happens in the next `ALLOCATE` window (`Host::allocation_filled`).
+    static IN_WINDOW: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
 }
 
 /// The fake machine's windows: the kernel reaches a sandbox frame only through
@@ -354,6 +359,17 @@ impl World {
         HOST.with(|host| host.borrow_mut().no_ports = true);
     }
 
+    /// From now on this thread stands for `core`.
+    pub fn set_core(&self, core: usize) {
+        CORE.set(core);
+    }
+
+    /// Runs `f` once, in the next `ALLOCATE` step between its zeroing and its
+    /// record, when no lock is held: what another core does meanwhile.
+    pub fn in_next_window(&self, f: impl FnOnce() + 'static) {
+        IN_WINDOW.with(|w| *w.borrow_mut() = Some(Box::new(f)));
+    }
+
     /// The ranges passed to `sync_code` so far, as (address, length).
     pub fn synced(&self) -> Vec<(usize, usize)> {
         SYNCED.with(|synced| synced.borrow().clone())
@@ -362,7 +378,11 @@ impl World {
 
 impl Drop for World {
     fn drop(&mut self) {
+        // First: it may hold the last reference to a scheduler, which frees
+        // its frames to this machine.
+        IN_WINDOW.with(|w| w.borrow_mut().take());
         MACHINE.set(None);
+        CORE.set(0);
     }
 }
 
@@ -422,6 +442,10 @@ impl Arch for Fake {
         MACHINE.get().expect("no machine on this thread").0 + physical
     }
 
+    fn core() -> usize {
+        CORE.get()
+    }
+
     fn frames() -> &'static FrameAllocator {
         MACHINE.get().expect("no machine on this thread").1
     }
@@ -471,8 +495,11 @@ impl Arch for Fake {
 impl Host for Fake {
     type Context = FakeContext;
     type Fault = &'static str;
-    fn core() -> usize {
-        0
+    fn allocation_filled() {
+        let hook = IN_WINDOW.with(|w| w.borrow_mut().take());
+        if let Some(hook) = hook {
+            hook();
+        }
     }
 
     fn report_fault(fault: &&'static str, context: &FakeContext) -> FaultReport {

@@ -5,7 +5,7 @@ use proptest::prelude::*;
 
 use crate::arch::Arch;
 use crate::fake::{Fake, World};
-use crate::frames::{Class, Extents, Frame, FrameAllocator, PageList, Planner, Reservation};
+use crate::frames::{Class, Cursor, Extents, Frame, FrameAllocator, PageList, Planner, Reservation};
 use crate::mm::{Kind, PAGE};
 
 /// Leaked storage for an allocator of `extents`, each word `value`.
@@ -26,6 +26,9 @@ impl Arch for NoMemory {
     }
     fn with_window<R>(_: usize, _: usize, f: impl FnOnce(*mut u8) -> R) -> R {
         f(vec![0u8; PAGE].as_mut_ptr())
+    }
+    fn core() -> usize {
+        0
     }
     fn frames() -> &'static FrameAllocator {
         unreachable!()
@@ -254,6 +257,9 @@ mod shared {
         }
         fn with_window<R>(_: usize, physical: usize, f: impl FnOnce(*mut u8) -> R) -> R {
             f(Self::linear(physical) as *mut u8)
+        }
+        fn core() -> usize {
+            0
         }
         fn frames() -> &'static FrameAllocator {
             machine()
@@ -672,4 +678,144 @@ fn cores_churning_across_many_counts_are_never_refused_a_free_frame() {
     let addresses: BTreeSet<_> = drain(allocator).iter().map(Frame::address).collect();
     assert_eq!(addresses.len(), free, "a frame was handed out twice or lost");
     drop(parked);
+}
+
+/// Frames of one group of the bitmap (`GROUP` words).
+const GROUP_FRAMES: usize = 64 * crate::frames::GROUP;
+
+/// An allocator of `groups` groups, all free, with a cursor for each of
+/// `cores` cores.
+fn with_cursors(groups: usize, cores: usize) -> (FrameAllocator, &'static [Cursor]) {
+    let allocator = FrameAllocator::new(Class::Sandbox);
+    let mut extents = Extents::new();
+    extents.add(PAGE, (groups * GROUP_FRAMES + 1) * PAGE);
+    allocator.install(&extents, storage(&extents, 0));
+    allocator.add(PAGE, (groups * GROUP_FRAMES + 1) * PAGE);
+    let cursors = crate::cores::leaked(cores, |_| Cursor::new());
+    allocator.set_cursors(cursors);
+    (allocator, cursors)
+}
+
+/// The group a frame at `address` is in.
+fn group_of(address: usize) -> usize {
+    (address / PAGE - 1) / GROUP_FRAMES
+}
+
+fn batch(allocator: &FrameAllocator, cursor: &Cursor, want: usize) -> Vec<usize> {
+    let mut got = Vec::new();
+    let n = allocator.claim_for(Some(cursor), want, |a| got.push(a));
+    assert_eq!(n, got.len());
+    got
+}
+
+#[test]
+fn cores_take_batches_from_groups_of_their_own() {
+    let (allocator, cursors) = with_cursors(8, 4);
+    let mut mine: Vec<Vec<usize>> = vec![Vec::new(); 4];
+    // Turn about, a chunk at a time, until each has a group's worth.
+    for _ in 0..GROUP_FRAMES / 16 {
+        for (core, cursor) in cursors.iter().enumerate() {
+            let got = batch(&allocator, cursor, 16);
+            assert_eq!(got.len(), 16);
+            mine[core].extend(got);
+        }
+    }
+    let mut groups = BTreeSet::new();
+    for frames in &mine {
+        let of: BTreeSet<usize> = frames.iter().map(|&a| group_of(a)).collect();
+        assert_eq!(of.len(), 1, "a core spread over {of:?}");
+        groups.extend(of);
+    }
+    assert_eq!(groups.len(), 4, "two cores share a group");
+    assert_eq!(allocator.free_count(), 4 * GROUP_FRAMES);
+    allocator.give_back_all(mine.into_iter().flatten());
+    assert_eq!(allocator.free_count(), 8 * GROUP_FRAMES);
+}
+
+/// A core whose group is empty goes on to the next with room, and any free
+/// frame is found wherever it is.
+#[test]
+fn a_batch_takes_what_there_is_wherever_it_is() {
+    let (allocator, cursors) = with_cursors(4, 2);
+    let all = batch(&allocator, &cursors[1], 4 * GROUP_FRAMES + 16);
+    assert_eq!(all.len(), 4 * GROUP_FRAMES);
+    assert_eq!(all.iter().collect::<BTreeSet<_>>().len(), all.len());
+    assert!(batch(&allocator, &cursors[0], 1).is_empty());
+    // One behind each cursor and one far off.
+    let back = [all[0], all[1], all[3 * GROUP_FRAMES]];
+    for &frame in &back {
+        allocator.give_back(frame);
+    }
+    let mut got = batch(&allocator, &cursors[0], 16);
+    got.sort_unstable();
+    let mut back = back.to_vec();
+    back.sort_unstable();
+    assert_eq!(got, back);
+    assert_eq!(allocator.low_water(), 0);
+}
+
+#[test]
+#[should_panic(expected = "freed twice")]
+fn a_batch_that_names_a_frame_twice_is_refused() {
+    let (allocator, cursors) = with_cursors(1, 1);
+    let got = batch(&allocator, &cursors[0], 2);
+    allocator.give_back_all([got[0], got[0]].into_iter());
+}
+
+/// Random batches and batch frees against a set, with several cursors.
+#[test]
+fn batches_match_a_model() {
+    let mut seed = 0x2545_f491_4f6c_dd1du64;
+    let mut random = move |n: usize| {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        (seed % n as u64) as usize
+    };
+    for _ in 0..if cfg!(miri) { 2 } else { 100 } {
+        let groups = 1 + random(5);
+        let (allocator, cursors) = with_cursors(groups, 1 + random(7));
+        let total = groups * GROUP_FRAMES;
+        let mut held: Vec<usize> = Vec::new();
+        for _ in 0..200 {
+            if random(2) == 0 {
+                let want = random(700);
+                let got = batch(&allocator, &cursors[random(cursors.len())], want);
+                assert_eq!(got.len(), want.min(total - held.len()));
+                held.extend(got);
+            } else if !held.is_empty() {
+                let give = random(held.len()) + 1;
+                let from = random(held.len() - give + 1);
+                allocator.give_back_all(held.drain(from..from + give));
+            }
+            assert_eq!(allocator.free_count(), total - held.len());
+        }
+        assert_eq!(held.iter().collect::<BTreeSet<_>>().len(), held.len());
+    }
+}
+
+#[test]
+fn concurrent_batches_hand_out_each_frame_once() {
+    let (allocator, cursors) = with_cursors(4, 4);
+    let total = allocator.free_count();
+    let owned: Vec<_> = (0..total).map(|_| std::sync::atomic::AtomicBool::new(false)).collect();
+    std::thread::scope(|scope| {
+        for cursor in cursors {
+            let (allocator, owned) = (&allocator, &owned);
+            scope.spawn(move || {
+                use std::sync::atomic::Ordering::SeqCst;
+                for round in 0..if cfg!(miri) { 20 } else { 2000 } {
+                    let got = batch(allocator, cursor, 1 + round % 700);
+                    for &a in &got {
+                        assert!(!owned[a / PAGE - 1].swap(true, SeqCst), "handed out twice");
+                    }
+                    for &a in &got {
+                        owned[a / PAGE - 1].store(false, SeqCst);
+                    }
+                    allocator.give_back_all(got.into_iter());
+                }
+            });
+        }
+    });
+    assert_eq!(allocator.free_count(), total);
 }

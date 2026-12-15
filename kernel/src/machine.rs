@@ -31,6 +31,10 @@ impl Arch for Hw {
         physical + arch::DIRECT
     }
 
+    fn core() -> usize {
+        crate::arch::core_id()
+    }
+
     fn frames() -> &'static FrameAllocator {
         &crate::frames::ALLOCATOR
     }

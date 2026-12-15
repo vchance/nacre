@@ -629,10 +629,6 @@ fn finished(scheduler: &Scheduler) -> bool {
 impl Host for Hw {
     type Context = Context;
     type Fault = crate::fault::Fault;
-    fn core() -> usize {
-        arch::core_id()
-    }
-
     fn new_context(entry: usize, stack: usize, argument: usize) -> Context {
         Context::new(entry, stack, argument)
     }

@@ -13,7 +13,7 @@ use core::sync::atomic::AtomicUsize;
 use core::sync::atomic::Ordering::Relaxed;
 
 use nacre_core::arch::Arch;
-use nacre_core::frames::{Class, Extents, FrameAllocator, Planner, Reservation};
+use nacre_core::frames::{Class, Cursor, Extents, FrameAllocator, Planner, Reservation};
 
 use crate::arch;
 use crate::machine::Hw;
@@ -100,6 +100,13 @@ pub fn init() {
 
 fn add(start: usize, end: usize) {
     ALLOCATOR.add(start, end.min(arch::PHYSICAL_LIMIT));
+}
+
+/// Gives each of `cores` cores its cursor in each allocator
+/// (`nacre_core::frames`), once their numbers can be read.
+pub fn set_cursors(cores: usize) {
+    ALLOCATOR.set_cursors(crate::percore::slice(cores, |_| Cursor::new()));
+    KERNEL.set_cursors(crate::percore::slice(cores, |_| Cursor::new()));
 }
 
 pub fn free_count() -> usize {

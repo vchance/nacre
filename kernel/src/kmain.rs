@@ -96,6 +96,8 @@ pub fn kmain() -> ! {
     // Debug builds now check the lock order on every core (`sync.rs`). Every
     // core knows its number from here, and none holds a ranked lock yet.
     nacre_core::sync::set_core_id(arch::core_id, held);
+    // Each core takes frames from a part of memory of its own.
+    frames::set_cursors(cores);
 
     let before = frames::free_count();
     let kernel_before = frames::KERNEL.free_count();

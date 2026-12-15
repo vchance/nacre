@@ -54,7 +54,7 @@ impl World {
     }
 
     fn ahead(&self) -> usize {
-        self.rig.scheduler.global().charged_ahead()
+        self.rig.scheduler.charged_ahead()
     }
 }
 

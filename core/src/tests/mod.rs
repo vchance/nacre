@@ -25,6 +25,7 @@ mod scheduler;
 mod space;
 mod sync;
 mod teardown;
+mod window;
 mod threads;
 mod timer;
 mod tree;

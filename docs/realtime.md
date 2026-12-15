@@ -144,10 +144,13 @@ level.
 No call or ABI version changed.
 
 **`ALLOCATE` in chunks** (`core/src/scheduler/allocate.rs`). The pages are taken
-and zeroed 16 at a time (64 KiB; one under loom); between chunks the lock is let
-go and the core takes its interrupts (`After::Work`, as `DESTROY` and `REVOKE`
-do). The whole cost is charged at the start, so a budget that cannot pay is
-refused at once. No object or capability exists until the last page is zeroed.
+and zeroed 16 at a time (64 KiB; one under loom) with no lock held
+(`docs/locking.md` 3.8); the global lock is taken to record each chunk, and
+between chunks the core takes its interrupts (`After::Work`, as `DESTROY` and
+`REVOKE` do). The whole cost is charged at the start, so a budget that cannot
+pay is refused at once. No object or capability exists until the last page is
+zeroed. A `DESTROY` of the budget waits for a core that is zeroing, at most one
+chunk.
 The allocation is dropped, its frames freed and its charge refunded, if:
 
 | What happens half way | The call |
@@ -172,7 +175,7 @@ counts from the fixed tables; no worst-case time has been measured on hardware.
 
 | Path | Lock | Bound of one hold | State |
 |---|---|---|---|
-| `ALLOCATE` | global | 16 pages zeroed (before: 512) | fixed |
+| `ALLOCATE` | global | a record: no zeroing; the last makes the object. 16 pages are zeroed with no lock (before: 16 under it, and 512 before that) | fixed |
 | `REVOKE`, one hold | global | 16 capabilities deleted or mappings removed, ending once 512 pages are unmapped (under 1 024 pages in all), or one device mapping of 16 384; a shootdown a mapping | fixed (pages) |
 | `MAP`, `MAP_INTO` | global | 512 pages of memory, or 16 384 of device memory; executable memory adds cache maintenance a page (2 MiB) | barrier fixed; rest remains |
 | `DELETE` of one capability | global | the mappings made through it (16 in its domain) and, for the last capability to device memory, every mapping of it (256); 591 children relinked | remains |
