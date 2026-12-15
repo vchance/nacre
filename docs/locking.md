@@ -806,15 +806,17 @@ stage run alternately, five runs each, medians; the host's load average was 2 to
 | `DERIVE`, `SEND`, `REVOKE` a session | 11713 / 11600 | 6661 / 6520 | 3257 / 2944 | 899 / 909 |
 | IPC round trip (same core) | 97661 / 95656 | 95825 / 94656 | 91963 / 92095 | 57173 / 57410 |
 
-The ranges of the five runs do not overlap for the `ALLOCATE` cases at any core
-count but 8 cores with 16 pages (1215 to 2301 after, 1450 to 1716 before).
+The ranges of the five runs do not overlap for the `ALLOCATE` cases, except 16
+pages in an own domain on 4 and 8 cores (4949 to 6187 before and 5133 to 8390
+after; 1450 to 1716 and 1215 to 2301).
 
 - **`ALLOCATE`, 512 pages**: 1.5 times the work on one core, 1.5 on 2, 1.9 to
   2.0 on 4, and 2.8 to 2.9 on 8. At 8 cores that is 30% of one core's rate (it was
   13%): the chunks' records no longer queue for the exclusive lock.
 - **`ALLOCATE`, 16 pages**: 21 to 23% more on one and two cores, 29 to 35% on
-  four, 23 to 33% on eight. More on one core than the lock's waits explain: a
-  call no longer takes the 16 tables, only its own, twice.
+  four, 23 to 33% on eight. More on one core than the lock's waits explain; a
+  call no longer takes the 16 tables, only its own, which is the likely reason
+  (not separated).
 - **The calls that still enter exclusively**: `DERIVE`, `MAP`, `DELETE` is 2 to
   4% lower at 1 and 2 cores, within the runs' spread at 4 and 8; the churn case
   (`SPLIT`, `DOMAIN_CREATE`, `DESTROY`) 5 to 8% lower at every core count, with the
