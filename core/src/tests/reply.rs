@@ -717,7 +717,9 @@ fn capabilities_need_the_grant_right_and_distinct_slots() {
     let apart = [0, 1, slots(&[NO_SLOT, NO_SLOT, 1]), NEVER, 0, 0, 0, 0];
     assert_eq!(rig.call8(c, call::SEND, apart), Outcome::Reply(OK));
     let word = rig.woken(s).unwrap()[2];
-    assert_eq!(word >> 32 & 0xffff, 2);
+    // The window starts at the lowest run of free slots the harness found
+    // (slot 2): the capability is in position 2, so it lands in slot 4.
+    assert_eq!(word >> 32 & 0xffff, 4);
     assert_eq!(word & 0xffff, NO_SLOT);
     assert_eq!(word >> 16 & 0xffff, NO_SLOT);
     assert_eq!(word >> 48, NO_SLOT);

@@ -157,20 +157,21 @@ impl Driver {
     }
 
     fn kept(&mut self, object: Object<Fake>) -> ObjectId {
-        let id = self.scheduler.create(object);
-        self.scheduler.global().objects.acquire(id);
+        let id = self.scheduler.create_unowned(object);
+        self.scheduler.global().objects.acquire_id(id);
         id
     }
 
     /// Process `p` takes the event; returns its answer if it got one at once.
     fn event(&mut self, p: usize, event: Event<&'static str>) -> Option<[u64; WORDS]> {
-        let is_split = matches!(
-            event,
+        // Where a `SPLIT` puts its budget, which the accounts must learn of.
+        let split_into = match event {
             Event::Syscall {
                 number: call::SPLIT,
-                ..
-            }
-        );
+                args,
+            } => Some(args[2]),
+            _ => None,
+        };
         let mut answer = None;
         // The registers a fault is taken with.
         let context = FakeContext {
@@ -195,9 +196,9 @@ impl Driver {
                 assert!(self.scheduler.park(self.scheduler.id(p)).is_none());
             }
         }
-        if let (true, Some(result)) = (is_split, answer) {
+        if let (Some(slot), Some(result)) = (split_into, answer) {
             if result[0] == status::OK {
-                let capability = self.scheduler.capability_of(self.scheduler.domain_of(p), result[1]).expect("budget");
+                let capability = self.scheduler.capability_of(self.scheduler.domain_of(p), slot).expect("budget");
                 self.budgets.push(capability.object);
             }
         }
@@ -216,7 +217,7 @@ impl Driver {
             assert!(self.scheduler.admit(run.id(), 1).is_some());
             return;
         };
-        assert!(result[0] <= status::REFUSED, "woken with status {}", result[0]);
+        assert!(result[0] <= status::OCCUPIED, "woken with status {}", result[0]);
     }
 
     fn collect(&mut self) {
@@ -290,6 +291,27 @@ impl Driver {
                 assert!(s.park(id).is_none());
             }
         });
+    }
+
+    /// Chooses the destination slot of a call that makes a capability in `p`'s
+    /// table: usually the lowest free one, so that runs go on, and now and then
+    /// any slot, or one past the table, which the kernel must refuse without a
+    /// trace.
+    fn place(&self, p: usize, number: u64, args: &mut [u64; WORDS]) {
+        let Some(word) = abi::destination_word(number) else {
+            return;
+        };
+        if !self.scheduler.alive(p) {
+            return;
+        }
+        if (args[5] >> 30) & 3 == 0 {
+            args[word] %= SLOTS as u64 + 1;
+            return;
+        }
+        let domain = self.scheduler.domain_of(p);
+        args[word] = (0..SLOTS as u64)
+            .find(|&slot| self.scheduler.capability_of(domain, slot).is_none())
+            .unwrap_or(args[word] % SLOTS as u64);
     }
 
     /// Points the arguments of a call on domains at things `p` holds.
@@ -425,10 +447,10 @@ impl Driver {
         let mut paid = -(ahead as isize);
         let mut kernel_paid = 0usize;
         let mut chunks = 0usize;
-        let mut budgets: Vec<_> = self.budgets.iter().map(|id| id.0).collect();
-        budgets.sort_unstable();
+        let mut budgets: Vec<_> = self.budgets.to_vec();
+        budgets.sort_unstable_by_key(|id| (id.index(), id.generation()));
         budgets.dedup();
-        for id in budgets.into_iter().map(ObjectId) {
+        for id in budgets {
             if let Some(Account {
                 left,
                 total,
@@ -529,6 +551,7 @@ fuzz_target!(|data: &[u8]| {
                     let mut theirs = args;
                     theirs[0] = if mode & 4 == 0 { BUDGET_SLOT } else { args[5] % 8 };
                     d.aim(q, other, &mut theirs);
+                    d.place(q, other, &mut theirs);
                     d.in_window(q, other, theirs);
                 }
                 d.event(p, Event::Work);
@@ -547,6 +570,7 @@ fuzz_target!(|data: &[u8]| {
         if mode & 0x08 != 0 {
             d.aim(p, number, &mut args);
         }
+        d.place(p, number, &mut args);
         // Keep the process's budget and its exit rare, so runs go on.
         let ends = number == call::EXIT || number == call::THREAD_EXIT;
         if (ends || (number == call::DELETE && args[0] == 31)) && mode & 0x80 == 0 {
@@ -570,12 +594,13 @@ fuzz_target!(|data: &[u8]| {
             theirs[0] = if mode & 1 == 0 { BUDGET_SLOT } else { args[5] % 8 };
             if d.scheduler.alive(q) && q != p {
                 d.aim(q, other, &mut theirs);
+                d.place(q, other, &mut theirs);
                 d.in_window(q, other, theirs);
             }
         }
         if let Some(result) = d.event(p, event) {
             assert!(
-                result[0] <= status::REFUSED,
+                result[0] <= status::OCCUPIED,
                 "call {number} gave status {}",
                 result[0]
             );

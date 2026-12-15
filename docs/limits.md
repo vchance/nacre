@@ -151,11 +151,16 @@ three reads with masked indices.
 
 - **Who pays.** Each page is charged to the domain's budget when first needed,
   never moves, and is freed when the domain ends. A small domain has one leaf.
-- **Lowest free slot**, as now, from "full" bits at each level.
+- **No search for a free slot.** The caller names every slot (ABI 2.0, `docs/ipc.md`
+  4.4a), so no "full" bits are kept at each level and no call walks the
+  levels to find room; a program that wants "any free slot" keeps its own
+  free list (the `user` library does). The earlier plan of "lowest free slot,
+  as now" is withdrawn.
 - **Growth is by the domain's own calls** (and `DOMAIN_GIVE` into a chosen
   slot, on the target's budget). Delivering a message never allocates:
   `RECEIVE` makes sure, before it waits, that there is room for 4; if room is
-  gone by delivery, the answer is today's `FULL`.
+  gone by delivery, or a slot of the receiver's window is taken, the sender
+  is told `REFUSED`.
 - `BUDGET_SLOT` stays 31.
 
 **The derivation tree** moves into the slots. Each has `first child`, `last

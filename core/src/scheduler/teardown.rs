@@ -120,7 +120,7 @@ impl<H: Host> Locked<'_, '_, H> {
             // made.
             _ => return Err(status::NOT_PERMITTED),
         }
-        self.g.objects.acquire(budget);
+        self.g.objects.hold(budget);
         self.s.thread(t).work = Some(Work::Destroy(budget));
         self.s.working.fetch_or(1 << t, Relaxed);
         Ok(self.advance(t))

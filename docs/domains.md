@@ -42,10 +42,10 @@ domain slot, `NO_SLOT` for the caller's own.
 
 | Call | Arguments | Does |
 |---|---|---|
-| `DOMAIN_CREATE` | budget | a new domain with an empty table and a new empty address space, paid from `budget`; returns a domain capability |
+| `DOMAIN_CREATE` | budget, name0, name1, destination | a new domain with an empty table and a new empty address space, paid from `budget`; its capability goes in slot `destination` (ABI 2.0; as built it returned the slot) |
 | `DOMAIN_GIVE` | domain, slot here, slot there, rights, badge | copies (derives) one of the caller's capabilities into the new domain's table, with no more rights |
 | `MAP_INTO` | domain, memory, address, rights | maps a memory object into the domain's space (as `MAP`, but into another space); `rights` may drop write or execute |
-| `THREAD_CREATE` | budget, domain | (extended) a stopped thread in `domain` instead of the caller's; needs `CONTROL` |
+| `THREAD_CREATE` | budget, domain, destination | (extended) a stopped thread in `domain` instead of the caller's; needs `CONTROL` |
 | `THREAD_START` | thread, entry, stack, argument | (unchanged) works for a thread of any domain the caller controls |
 | `DOMAIN_END` | domain | ends it as `EXIT` would; what its budget paid for stays until destroyed (`docs/teardown.md`) |
 | `DOMAIN_INFO` | domain | its state: running, ending, ended; its thread count; how it ended |
@@ -171,8 +171,9 @@ The exact arguments, results and statuses of each call are documented in
   how, even after the slot is used again: the object keeps that itself. The
   object, unlike the domain, lasts as long as capabilities to it.
 - **Statuses.** No free domain slot is `NO_MEMORY`, as for threads and
-  endpoints; `FULL` is the caller's full table (or, for `DOMAIN_GIVE`, a taken
-  slot in the child). A domain that is ending or has ended refuses
+  endpoints; as built, `FULL` was the caller's full table (or, for
+  `DOMAIN_GIVE`, a taken slot in the child). From ABI 2.0 the caller names the
+  slot, and a taken one is `OCCUPIED` for both (`docs/ipc.md` 4.4a). A domain that is ending or has ended refuses
   `DOMAIN_GIVE`, `MAP_INTO`, `THREAD_CREATE` and `DOMAIN_END` with `GONE`.
 - **Executable memory.** A new right, `EXECUTE` (512), which `ALLOCATE` grants
   with `READ` and `WRITE`. The last argument of `MAP_INTO` is one of

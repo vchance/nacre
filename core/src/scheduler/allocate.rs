@@ -54,6 +54,8 @@ pub(super) struct Allocation {
     /// that was in it.
     slot: u64,
     id: u64,
+    /// The slot the memory's capability goes in, free when the call began.
+    destination: usize,
     pub(super) budget: ObjectId,
     /// How many pages are asked for.
     pages: usize,
@@ -115,14 +117,14 @@ impl<H: Host> Scheduler<H> {
     /// `ALLOCATE` by thread `t`: a memory object of `pages` pages, paid for by
     /// the budget in `slot`, with a capability with the read, write and
     /// execute rights (a mapping has at most one of the last two).
-    pub(super) fn allocate(&self, t: usize, slot: u64, pages: u64) -> Flow {
+    pub(super) fn allocate(&self, t: usize, slot: u64, pages: u64, destination: u64) -> Flow {
         let id = self.id(t);
         let d = self.domain_of(t);
         let begun = {
             let mut hold = self.hold(t, d, metrics::bucket(call::ALLOCATE));
             let meter = hold.meter();
             let (g, table) = hold.parts(d);
-            let begun = self.begin_allocation(g, table, meter, t, slot, pages);
+            let begun = self.begin_allocation(g, table, meter, t, slot, pages, destination);
             if let Err(status) = begun {
                 // As every call in the exclusive form: what it took away may
                 // leave a fault without a handler.
@@ -189,15 +191,14 @@ impl<H: Host> Scheduler<H> {
         t: usize,
         slot: u64,
         pages: u64,
+        destination: u64,
     ) -> Result<usize, u64> {
         let capability = checked_capability(table, g, slot, rights::SPEND, is_budget::<H>)?;
         let pages = usize::try_from(pages)
             .ok()
             .filter(|p| (1..=PageList::<H>::MAX).contains(p))
             .ok_or(status::INVALID)?;
-        if table.is_full() {
-            return Err(status::FULL);
-        }
+        let destination = table.check_free(destination).map_err(status_of)?;
         // Only if the slot's last thread was ended while its core was in the
         // middle of one, which only the end of every domain does.
         if self.making(t).allocation.is_some() {
@@ -208,10 +209,11 @@ impl<H: Host> Scheduler<H> {
         if !g.objects.charge_with(meter, budget, cost, Object::<H>::MEMORY_KERNEL) {
             return Err(status::NO_MEMORY);
         }
-        g.objects.acquire(budget);
+        g.objects.hold(budget);
         self.making(t).allocation = Some(Allocation {
             slot,
             id: capability.id,
+            destination,
             budget,
             pages,
             taken: 0,
@@ -321,7 +323,12 @@ impl<H: Host> Scheduler<H> {
         d: usize,
         list: PageList<H>,
     ) -> Reply {
-        let Allocation { budget, pages, .. } = self
+        let Allocation {
+            budget,
+            pages,
+            destination,
+            ..
+        } = self
             .making(t)
             .allocation
             .take()
@@ -332,10 +339,12 @@ impl<H: Host> Scheduler<H> {
         // the frames go first, then the charge is given back.
         let cost = Object::<H>::memory_cost(pages);
         let kernel = Object::<H>::MEMORY_KERNEL;
-        let made = if table.is_full() {
+        // Another thread of the domain may have put something there since the
+        // call began.
+        let made = if table.check_free(destination as u64).is_err() {
             drop(list);
             g.objects.refund_with(meter, budget, cost, kernel);
-            Err(status::FULL)
+            Err(status::OCCUPIED)
         } else {
             let memory = Object::Memory {
                 pages: list,
@@ -349,8 +358,8 @@ impl<H: Host> Scheduler<H> {
         self.release_budget(g, meter, budget);
         let all = rights::READ | rights::WRITE | rights::EXECUTE;
         let capability = self.new_capability(g, made?, all);
-        let slot = self.install_root(g, table, d, capability)?;
-        Ok(Some(short([status::OK, slot as u64, 0, 0])))
+        self.install_root(g, table, d, destination, capability)?;
+        DONE
     }
 
     /// Ends thread `t`'s allocation: frees `list`, which has its frames, gives

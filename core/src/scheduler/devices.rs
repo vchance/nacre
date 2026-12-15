@@ -192,14 +192,13 @@ impl<H: Host> Locked<'_, '_, H> {
         d: usize,
         claim: Claim,
         rights: Rights,
+        destination: u64,
         make: impl FnOnce(Slot) -> Object<H>,
     ) -> Reply {
         if self.g.devices.iter().flatten().any(|c| c.overlaps(claim)) {
             return Err(status::FULL);
         }
-        if self.tables[d].is_full() {
-            return Err(status::FULL);
-        }
+        let destination = self.tables[d].check_free(destination).map_err(status_of)?;
         let slot = self
             .g
             .devices
@@ -217,8 +216,8 @@ impl<H: Host> Locked<'_, '_, H> {
             .create(make(slot as Slot))
             .ok_or(status::NO_MEMORY)?;
         self.g.devices[slot] = Some(claim);
-        self.g.objects.acquire(owner);
-        self.g.device_objects[slot] = Some((object, owner));
+        self.g.objects.hold(owner);
+        self.g.device_objects[slot] = Some((object.id(), owner));
         if let Claim::Line(line) = claim {
             *self.s.line(slot) = Line {
                 number: line,
@@ -228,14 +227,21 @@ impl<H: Host> Locked<'_, '_, H> {
             H::mask_line(line);
         }
         let capability = self.new_capability(object, rights);
-        // The table is not full (checked above), so this cannot fail.
-        let cap_slot = self.install(d, capability, None)?;
+        // The destination is free (checked above), so this cannot fail.
+        self.install_at(d, destination, capability, None)?;
         self.note_ports(d, capability.kind);
-        Ok(Some(short([status::OK, cap_slot as u64, 0, 0])))
+        DONE
     }
 
     /// `DEVICE_MEMORY`.
-    pub(super) fn device_memory(&mut self, d: usize, control: u64, base: u64, pages: u64) -> Reply {
+    pub(super) fn device_memory(
+        &mut self,
+        d: usize,
+        control: u64,
+        base: u64,
+        pages: u64,
+        destination: u64,
+    ) -> Reply {
         self.device_control(d, control)?;
         if base % PAGE as u64 != 0 || !(1..=abi::device::MAX_PAGES).contains(&pages) {
             return Err(status::INVALID);
@@ -253,6 +259,7 @@ impl<H: Host> Locked<'_, '_, H> {
             d,
             Claim::Memory { base, end },
             rights::READ | rights::WRITE,
+            destination,
             |slot| Object::DeviceMemory {
                 base: base as usize,
                 pages: pages as usize,
@@ -264,19 +271,26 @@ impl<H: Host> Locked<'_, '_, H> {
     }
 
     /// `INTERRUPT_CREATE`.
-    pub(super) fn interrupt_create(&mut self, d: usize, control: u64, line: u64) -> Reply {
+    pub(super) fn interrupt_create(&mut self, d: usize, control: u64, line: u64, destination: u64) -> Reply {
         self.device_control(d, control)?;
         let line = u32::try_from(line)
             .ok()
             .filter(|&line| line != NO_LINE && H::interrupt_allowed(line))
             .ok_or(status::NOT_PERMITTED)?;
-        self.claim(d, Claim::Line(line), rights::CONTROL, |slot| {
+        self.claim(d, Claim::Line(line), rights::CONTROL, destination, |slot| {
             Object::Interrupt { line, slot }
         })
     }
 
     /// `PORTS_CREATE`.
-    pub(super) fn ports_create(&mut self, d: usize, control: u64, first: u64, count: u64) -> Reply {
+    pub(super) fn ports_create(
+        &mut self,
+        d: usize,
+        control: u64,
+        first: u64,
+        count: u64,
+        destination: u64,
+    ) -> Reply {
         self.device_control(d, control)?;
         if !H::has_ports() || first > 0xffff || !(1..=0xffff).contains(&count) {
             return Err(status::INVALID);
@@ -292,7 +306,7 @@ impl<H: Host> Locked<'_, '_, H> {
             first: u32::from(first),
             end: u32::from(first) + u32::from(count),
         };
-        self.claim(d, claim, rights::READ | rights::WRITE, |slot| Object::Ports {
+        self.claim(d, claim, rights::READ | rights::WRITE, destination, |slot| Object::Ports {
             first,
             count,
             slot,
@@ -322,7 +336,7 @@ impl<H: Host> Locked<'_, '_, H> {
         if signalled.badge != 0 && bits & !signalled.badge != 0 {
             return Err(status::NOT_PERMITTED);
         }
-        self.g.objects.acquire(signalled.object);
+        self.g.objects.hold(signalled.object);
         let core = self.s.thread(t).last_core;
         let old = {
             let mut state = self.s.line(usize::from(line.slot));

@@ -4,7 +4,7 @@ use crate::cap::{Capability, Error, Kind, ObjectId, Rights, SLOTS, Table, rights
 
 fn capability(id: u64, rights: Rights) -> Capability {
     Capability {
-        object: ObjectId(id as usize),
+        object: ObjectId::new(id as usize, 1),
         rights,
         id,
         badge: 0,
@@ -13,41 +13,60 @@ fn capability(id: u64, rights: Rights) -> Capability {
     }
 }
 
+/// The first slot of the table that holds nothing, for tests that fill one.
+fn first_free(table: &Table) -> u64 {
+    (0..SLOTS as u64)
+        .find(|&slot| table.get(slot).is_err())
+        .expect("a free slot")
+}
+
 #[test]
-fn insert_takes_the_lowest_free_slot() {
+fn a_table_never_chooses_a_slot() {
+    // There is no insertion without a slot: the caller names it, and a slot
+    // freed is not preferred over any other.
     let mut table = Table::new();
-    assert_eq!(table.insert(capability(1, rights::ALL)), Ok(0));
-    assert_eq!(table.insert(capability(2, rights::ALL)), Ok(1));
+    table.insert_at(0, capability(1, rights::ALL)).unwrap();
+    table.insert_at(7, capability(2, rights::ALL)).unwrap();
     assert!(table.remove(0).is_some());
-    assert_eq!(table.insert(capability(3, rights::ALL)), Ok(0));
+    assert_eq!(table.check_free(0), Ok(0));
+    assert_eq!(table.check_free(7), Err(Error::Occupied));
+    assert_eq!(table.check_free(SLOTS as u64), Err(Error::OutOfRange));
+    assert_eq!(table.check_free(u64::MAX), Err(Error::OutOfRange));
+    table.insert_at(3, capability(3, rights::ALL)).unwrap();
+    assert_eq!(table.get(3).unwrap().id, 3);
 }
 
 #[test]
 fn a_table_fills_up_and_says_so() {
     let mut table = Table::new();
     for id in 0..SLOTS as u64 {
-        assert!(!table.is_full());
-        table.insert(capability(id, 0)).unwrap();
+        let slot = first_free(&table);
+        assert_eq!(table.check_free(slot), Ok(slot as usize));
+        table.insert_at(slot as usize, capability(id, 0)).unwrap();
     }
-    assert!(table.is_full());
-    assert_eq!(table.insert(capability(99, 0)), Err(Error::Full));
+    assert_eq!(table.iter().count(), SLOTS);
+    for slot in 0..SLOTS as u64 {
+        assert_eq!(table.check_free(slot), Err(Error::Occupied));
+    }
 }
 
 #[test]
 fn insert_at_refuses_an_occupied_or_missing_slot() {
     let mut table = Table::new();
     table.insert_at(5, capability(1, 0)).unwrap();
-    assert_eq!(table.insert_at(5, capability(2, 0)), Err(Error::Full));
+    assert_eq!(table.insert_at(5, capability(2, 0)), Err(Error::Occupied));
     assert_eq!(
         table.insert_at(SLOTS, capability(2, 0)),
-        Err(Error::NoCapability)
+        Err(Error::OutOfRange)
     );
+    // Nothing was changed by either.
+    assert_eq!(table.get(5).unwrap().id, 1);
 }
 
 #[test]
 fn get_refuses_empty_and_out_of_range_slots() {
     let mut table = Table::new();
-    table.insert(capability(1, 0)).unwrap();
+    table.insert_at(0, capability(1, 0)).unwrap();
     assert_eq!(table.get(0).unwrap().id, 1);
     for slot in [1, SLOTS as u64, u64::MAX] {
         assert_eq!(table.get(slot).map(|c| c.id), Err(Error::NoCapability));
@@ -94,18 +113,18 @@ proptest! {
             let c = capability(n as u64 + 1, 1);
             match op {
                 0 => {
-                    let expect = model.iter().position(Option::is_none);
-                    let got = table.insert(c);
-                    match expect {
-                        Some(i) => { model[i] = Some(c); prop_assert_eq!(got, Ok(i)); }
-                        None => prop_assert_eq!(got, Err(Error::Full)),
-                    }
+                    let expect = match model.get(slot) {
+                        None => Err(Error::OutOfRange),
+                        Some(e) if e.is_some() => Err(Error::Occupied),
+                        Some(_) => Ok(slot),
+                    };
+                    prop_assert_eq!(table.check_free(slot as u64), expect);
                 }
                 1 => {
                     let got = table.insert_at(slot, c);
                     match model.get_mut(slot) {
-                        None => prop_assert_eq!(got, Err(Error::NoCapability)),
-                        Some(e) if e.is_some() => prop_assert_eq!(got, Err(Error::Full)),
+                        None => prop_assert_eq!(got, Err(Error::OutOfRange)),
+                        Some(e) if e.is_some() => prop_assert_eq!(got, Err(Error::Occupied)),
                         Some(e) => { *e = Some(c); prop_assert_eq!(got, Ok(())); }
                     }
                 }
@@ -118,7 +137,6 @@ proptest! {
                     prop_assert_eq!(table.get(slot as u64), expect);
                 }
             }
-            prop_assert_eq!(table.is_full(), model.iter().all(Option::is_some));
             let listed: Vec<_> = table.iter().collect();
             let expect: Vec<_> = model.iter().enumerate().filter_map(|(i, c)| Some((i, (*c)?))).collect();
             prop_assert_eq!(listed, expect);

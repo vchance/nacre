@@ -234,7 +234,7 @@ fn a_full_table_and_a_full_kernel_refuse_and_take_nothing() {
         w.rig.call(w.p, call::DERIVE, [NOTIFY, rights::ALL, 0, 0]),
         Outcome::Reply([status::OK, ..])
     ) {}
-    w.refused(call::INTERRUPT_CREATE, [CONTROL, LINE, 0, 0], status::FULL);
+    w.refused(call::INTERRUPT_CREATE, [CONTROL, LINE, 0, 0], status::OCCUPIED);
     // Once there is room, the line is still free.
     w.ok(call::DELETE, [20, 0, 0, 0]);
     w.line(LINE);

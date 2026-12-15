@@ -6,7 +6,7 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use super::harness::{OK, Outcome, Rig, failed};
+use super::harness::{OK, Outcome, Rig, failed, place_destination};
 use crate::arch::Arch;
 use crate::cap::{ObjectId, rights};
 use crate::fake::{Fake, FakeContext};
@@ -70,12 +70,38 @@ fn world() -> World {
 /// A call another core makes: its answer, or `None` if it has more steps or
 /// does not come back.
 fn elsewhere(s: &Scheduler<Fake>, t: usize, number: u64, args: [u64; 4]) -> Option<[u64; WORDS]> {
+    elsewhere_placed(s, t, number, args, true)
+}
+
+/// As `elsewhere`, with the destination exactly as given.
+fn elsewhere_exact(s: &Scheduler<Fake>, t: usize, number: u64, args: [u64; 4]) -> Option<[u64; WORDS]> {
+    elsewhere_placed(s, t, number, args, false)
+}
+
+fn elsewhere_placed(
+    s: &Scheduler<Fake>,
+    t: usize,
+    number: u64,
+    args: [u64; 4],
+    place: bool,
+) -> Option<[u64; WORDS]> {
     let mut all = [0; WORDS];
     all[..4].copy_from_slice(&args);
     let id = s.id(t);
+    let placed = if place {
+        place_destination(s, t, number, &mut all)
+    } else {
+        None
+    };
     let event = Event::Syscall { number, args: all };
     match s.finish(id, FakeContext::default(), event, 1) {
-        After::Continue(context) => Some(context.result.expect("answered")),
+        After::Continue(context) => {
+            let mut result = context.result.expect("answered");
+            if let (Some(slot), status::OK) = (placed, result[0]) {
+                result[1] = slot;
+            }
+            Some(result)
+        }
         After::Work(..) => None,
         After::Stop => {
             assert!(s.park(id).is_none());
@@ -281,7 +307,10 @@ fn two_threads_allocate_from_one_budget_at_once() {
         let (t, sub) = (w.t, w.sub);
         let (who, slot) = (w.p, w.sub);
         let outcome = in_window_of(&mut w, who, slot, at, move |s| {
-            assert_eq!(elsewhere(s, t, call::ALLOCATE, [sub, 8, 0, 0]).unwrap()[0], status::OK);
+            // Its own destination: the first call chose the lowest free slot
+            // when it began, and would find it taken.
+            let other = elsewhere_exact(s, t, call::ALLOCATE, [sub, 8, 29, 0]);
+            assert_eq!(other.unwrap()[0], status::OK);
         });
         assert!(matches!(outcome, Outcome::Reply([status::OK, ..])), "{outcome:?}");
         // Both, each with its page list, and the chunk they sit in.
@@ -301,7 +330,7 @@ fn a_table_filled_in_the_window_answers_full() {
         let outcome = in_window_of(&mut w, who, slot, at, move |s| {
             while elsewhere(s, t, call::DERIVE, [B, rights::ALL, 0, 0]).unwrap()[0] == status::OK {}
         });
-        assert_eq!(outcome, failed(status::FULL), "step {at}");
+        assert_eq!(outcome, failed(status::OCCUPIED), "step {at}");
         nothing_left(&w, frames, left);
     }
 }
@@ -369,7 +398,7 @@ fn random_calls_in_the_windows_lose_nothing() {
                     w.rig.ok(w.p, call::DELETE, [slot, 0, 0, 0]);
                 }
                 Outcome::Reply([status, ..]) => assert!(
-                    [status::GONE, status::NO_CAPABILITY, status::NO_MEMORY, status::FULL]
+                    [status::GONE, status::NO_CAPABILITY, status::NO_MEMORY, status::OCCUPIED]
                         .contains(&status),
                     "round {round}: {status}"
                 ),

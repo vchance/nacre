@@ -764,7 +764,7 @@ fn derive_checks_its_slot_and_a_full_table_and_costs_no_budget() {
         assert_eq!(reply, failed(status::NO_CAPABILITY));
     }
     // Fill the table, then one more.
-    while rig.call(a, call::DERIVE, [0, rights::ALL, 0, 0]) != failed(status::FULL) {}
+    while rig.call(a, call::DERIVE, [0, rights::ALL, 0, 0]) != failed(status::OCCUPIED) {}
     assert!(rig.alive(a));
     rig.check();
 }
@@ -914,7 +914,7 @@ fn version_tells_the_abi_version_and_features() {
     );
     assert_eq!(
         rig.answer(p),
-        [status::OK, 1, 6, abi::feature::ALL, 0, 0, 0, 0]
+        [status::OK, 2, 0, abi::feature::ALL, 0, 0, 0, 0]
     );
     // The next number after it does not exist.
     assert_eq!(
@@ -1365,7 +1365,7 @@ fn allocate_checks_its_arguments_and_the_budget() {
     }
     assert_eq!(
         rig.call(p, call::ALLOCATE, args(slot, 1)),
-        failed(status::FULL)
+        failed(status::OCCUPIED)
     );
     rig.check();
 }
@@ -1468,7 +1468,7 @@ fn create_with_a_full_table_or_an_empty_budget_fails_cleanly() {
     let left = rig.left(budget);
     assert_eq!(
         rig.call(p, call::CREATE, args(slot, 0)),
-        failed(status::FULL)
+        failed(status::OCCUPIED)
     );
     assert_eq!(rig.left(budget), left);
     // Nothing left to pay a chunk with.

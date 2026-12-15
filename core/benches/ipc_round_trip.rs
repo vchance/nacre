@@ -70,8 +70,8 @@ fn main() {
     let world = World::new(2048);
     let scheduler = Box::new(Scheduler::<Fake>::new());
     let keep = |object| {
-        let id = scheduler.create(object);
-        scheduler.global().objects.acquire(id);
+        let id = scheduler.create_unowned(object);
+        scheduler.global().objects.acquire_id(id);
         id
     };
     let endpoint = keep(Object::endpoint());
@@ -84,9 +84,9 @@ fn main() {
         .spawn("server", &image, 0, &[(endpoint, rights::RECEIVE, 0)], budget_s)
         .expect("spawn");
     drop(world.take_runs());
-    // The server's reply object, in its slot 1.
-    match finish(&scheduler, server, call::CREATE, [BUDGET_SLOT as u64, 2, 0, 0, 0, 0, 0, 0]) {
-        After::Continue(context) => assert_eq!(context.result.expect("answered")[1], REPLY),
+    // The server's reply object, in its slot 1 (the caller names the slot).
+    match finish(&scheduler, server, call::CREATE, [BUDGET_SLOT as u64, 2, REPLY, 0, 0, 0, 0, 0]) {
+        After::Continue(context) => assert_eq!(context.result.expect("answered")[0], 0),
         _ => panic!("create blocked"),
     }
     // The server waits for the first call.

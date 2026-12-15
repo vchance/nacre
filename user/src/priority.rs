@@ -14,7 +14,7 @@ use core::sync::atomic::Ordering::SeqCst;
 use crate::rights::SIGNAL;
 use crate::{
     BUDGET, Error, allocate, clock, context_bind, context_set, create_context,
-    create_notification, delete, derive, map, println, signal, thread_create, thread_exit, thread_start,
+    create_notification, delete, derive_at, map, println, signal, thread_create, thread_exit, thread_start,
     wait,
 };
 
@@ -162,8 +162,10 @@ fn test() -> Result<(), Error> {
     let done = held(create_notification(BUDGET)?);
     DONE.store(done, SeqCst);
     // Two slots one after the other, one bit each: `finish` adds its number.
-    let bits = [held(derive(done, SIGNAL, 1)?), held(derive(done, SIGNAL, 2)?)];
-    assert!(bits[1] == bits[0] + 1, "slots in a row");
+    let first = crate::slots::take_run(2)?;
+    derive_at(done, SIGNAL, 1, first)?;
+    derive_at(done, SIGNAL, 2, first + 1)?;
+    let bits = [held(first), held(first + 1)];
     DONE.store(bits[0], SeqCst);
     for go in &GO {
         go.store(held(create_notification(BUDGET)?), SeqCst);

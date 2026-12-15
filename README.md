@@ -216,7 +216,10 @@ makes an empty one, paid from a budget; `DOMAIN_GIVE` (25) derives a capability
 into its table; `MAP_INTO` (26) maps memory into its space, read-only,
 read-write or read-execute; `THREAD_CREATE` takes it as its second argument
 (`NO_SLOT` for the caller's own); `DOMAIN_END` (27) ends it; and `DOMAIN_INFO`
-(28) says whether it runs and how it ended. `VERSION` reports 1.6 and the
+(28) says whether it runs and how it ended. Every call that makes a capability
+takes the slot to put it in from the caller (ABI 2.0, `abi/CHANGELOG.md`): the
+kernel never picks one, and the `user` library keeps the free list. `VERSION`
+reports 2.0 and the
 `THREADS`, `DOMAINS`, `DEVICES`, `FAULTS`, `TEARDOWN` and `PRIORITY` feature
 bits.
 

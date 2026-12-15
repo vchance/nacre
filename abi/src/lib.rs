@@ -6,6 +6,18 @@
 //! eight result words, the first a status. A call ignores the arguments it does
 //! not take, and the results it does not give are zero. An unknown number
 //! returns `status::INVALID`.
+//!
+//! **Destination slots.** Every call that puts a new capability in the
+//! caller's table (`ALLOCATE`, `SPLIT`, `CREATE`, `DERIVE`, `THREAD_CREATE`,
+//! `DOMAIN_CREATE`, `DEVICE_MEMORY`, `INTERRUPT_CREATE`, `PORTS_CREATE`) takes
+//! the slot to put it in from the caller, as its last argument, and a message
+//! received with capabilities puts them in the window of slots the receiver
+//! named (`RECEIVE_BASE_SHIFT`). The kernel never chooses a slot, and there is
+//! no "any free slot": a program that wants one asks the `user` library, which
+//! keeps the free list. A destination that is not a slot answers
+//! `status::INVALID`; one that holds a capability answers `status::OCCUPIED`.
+//! Both are answered before anything is changed or charged, and the call does
+//! not return the slot, which the caller knows. See `abi/CHANGELOG.md`.
 #![no_std]
 
 /// Argument and result words of a system call.
@@ -43,11 +55,12 @@ pub mod call {
     /// stops being in `slot` before the walk is done (another thread deleted or
     /// moved it, or another revocation reached it): the walk stops there.
     pub const REVOKE: u64 = 7;
-    /// (budget, pages) -> slot: a new memory object, paid for by the budget,
-    /// with the read, write and execute rights (no mapping has both of the
-    /// last two).
+    /// (budget, pages, destination): a new memory object, paid for by the
+    /// budget, with the read, write and execute rights (no mapping has both of
+    /// the last two), in slot `destination`.
     pub const ALLOCATE: u64 = 8;
-    /// (budget, pages) -> slot: a new budget holding pages taken from this one.
+    /// (budget, pages, destination): a new budget holding pages taken from
+    /// this one, in slot `destination`.
     /// The new capability has the source's rights and `rights::DESTROY`: the one
     /// who splits a budget off may destroy it. `FULL` past `budget::MAX_DEPTH`.
     /// The new budget also takes a share of the caller's kernel pages, how many
@@ -57,24 +70,34 @@ pub mod call {
     /// source has left). A budget with
     /// none left answers `NO_MEMORY` to what needs one.
     pub const SPLIT: u64 = 9;
-    /// (budget, kind: one of `super::kind`) -> slot
+    /// (budget, kind: one of `super::kind`, destination): a new object of that
+    /// kind, in slot `destination`.
     pub const CREATE: u64 = 10;
     /// (slot): drops that capability, and what was mapped through it.
     pub const DELETE: u64 = 11;
-    /// (slot, rights to keep, badge: 0 keeps the source's) -> slot: a new
-    /// capability for the same object, with fewer rights, and a badge if the
-    /// source has none.
+    /// (slot, rights to keep, badge: 0 keeps the source's, destination): a new
+    /// capability for the same object, in slot `destination`, with fewer
+    /// rights, and a badge if the source has none.
     pub const DERIVE: u64 = 12;
     /// () -> nanoseconds on the monotonic clock
     pub const CLOCK: u64 = 13;
-    /// (endpoint | accept << 32, info, slots, deadline, m0..m3) -> (info,
-    /// slots, -, -, m0..m3) of the reply. Sends, then waits for the answer,
-    /// both until the deadline.
+    /// (endpoint | accept << 32 | base << 48, info, slots, deadline, m0..m3) ->
+    /// (info, slots, -, -, m0..m3) of the reply. Sends, then waits for the
+    /// answer, both until the deadline. The reply's capabilities go to the
+    /// `accept` slots from `base` (see `RECEIVE`).
     pub const CALL: u64 = 14;
     /// As `CALL`, and returns only a status: waits only for a receiver.
     pub const SEND: u64 = 15;
-    /// (endpoint | reply << 16 | accept << 32, -, -, deadline) -> (info,
-    /// slots, badge, m0..m3 at r4..r7)
+    /// (endpoint | reply << 16 | accept << 32 | base << 48, -, -, deadline) ->
+    /// (info, slots, badge, m0..m3 at r4..r7). The receiver names a window of
+    /// `accept` (at most `MAX_ACCEPT`) slots, `base` to `base + accept - 1`:
+    /// the capability in position `k` of the message's slots lands in slot
+    /// `base + k`, and the result's slots word says where each landed. A
+    /// message with a capability in a position at or past `accept`, or whose
+    /// slot in the window holds a capability when it is delivered, is not
+    /// delivered: the sender gets `REFUSED` and the receiver goes on waiting.
+    /// `INVALID` if `accept` is more than `MAX_ACCEPT` or the window is not
+    /// all slots (`base + accept` above `SLOTS`).
     pub const RECEIVE: u64 = 16;
     /// (reply, info, slots, -, m0..m3): answers the caller bound to the reply.
     pub const REPLY: u64 = 17;
@@ -86,17 +109,16 @@ pub mod call {
     /// are never reused. The minor version grows when calls are added. Programs
     /// check it once, at start.
     pub const VERSION: u64 = 19;
-    /// (budget, domain) -> slot: a new thread of the domain the capability in
-    /// `domain` names (`NO_SLOT`: the caller's own), stopped: it has no
-    /// registers yet and never runs until `THREAD_START`. The capability in
-    /// `slot` names it and has `rights::CONTROL`. The thread's object is paid
+    /// (budget, domain, destination): a new thread of the domain the
+    /// capability in `domain` names (`NO_SLOT`: the caller's own), stopped: it
+    /// has no registers yet and never runs until `THREAD_START`. The
+    /// capability in slot `destination` names it and has `rights::CONTROL`. The thread's object is paid
     /// for by the budget (its share of an object chunk, as an endpoint's is).
     /// A domain capability needs `rights::CONTROL` (`NO_CAPABILITY` if the
     /// slot holds none, `NOT_PERMITTED` without the right, `GONE` if the domain
     /// is ending or has ended). `NO_MEMORY` if the budget cannot pay or the
-    /// kernel has no free thread slot; `FULL` if the caller's table is full.
-    /// The second argument is new in version 1.2: a program must pass `NO_SLOT`
-    /// for its own domain, not zero.
+    /// kernel has no free thread slot. The domain argument is new in version
+    /// 1.2: a program must pass `NO_SLOT` for its own domain, not zero.
     pub const THREAD_CREATE: u64 = 20;
     /// (thread, entry, stack, argument): starts a stopped thread at `entry`,
     /// with `stack` as its stack pointer and `argument` in its first argument
@@ -118,18 +140,18 @@ pub mod call {
     /// `GONE` if the thread has ended already; `INVALID` if it is in another
     /// domain. A thread that stops itself does what `THREAD_EXIT` does.
     pub const THREAD_STOP: u64 = 23;
-    /// (budget, name0, name1) -> slot: a new domain with an empty capability
+    /// (budget, name0, name1, destination): a new domain with an empty capability
     /// table, an empty address space and no threads. The two words are its name
     /// in the kernel's log lines, as `super::pack_name` packs it: up to
     /// `super::NAME_BYTES` of `a-z A-Z 0-9 _ -`, then zeroes. Anything else,
     /// both words zero included, names it `child`. The name is no authority and
-    /// need not be unique. The capability in `slot` names it and has
+    /// need not be unique. The capability in slot `destination` names it and has
     /// `rights::CONTROL` and `rights::READ`. The budget (which needs
     /// `rights::SPEND`) pays for the domain's page tables, for as long as the
     /// domain lasts, and for its object; it is not put in the new table: give
     /// the domain a budget with `DOMAIN_GIVE` if it is to allocate.
     /// `NO_MEMORY` if the budget cannot pay, memory has run out or the kernel
-    /// has no free domain slot; `FULL` if the caller's table is full.
+    /// has no free domain slot.
     pub const DOMAIN_CREATE: u64 = 24;
     /// (domain, slot here, slot there, rights, badge): puts in slot `there` of
     /// the domain's table a capability derived from the one in slot `here` of
@@ -139,8 +161,8 @@ pub mod call {
     /// capability. `NO_CAPABILITY` if `domain` is not a domain capability or
     /// slot `here` is empty; `NOT_PERMITTED` without the right, for a reply
     /// object (which cannot be derived) or for a second badge; `INVALID` if
-    /// `there` is not a slot; `FULL` if it is taken; `GONE` if the domain is
-    /// ending or has ended.
+    /// `there` is not a slot; `OCCUPIED` if it is taken; `GONE` if the domain
+    /// is ending or has ended.
     pub const DOMAIN_GIVE: u64 = 25;
     /// (domain, memory, address, rights): maps the memory object in slot
     /// `memory` of the caller's table into the domain's address space, as
@@ -171,8 +193,8 @@ pub mod call {
     /// started and not yet ended. It answers for as long as the capability
     /// exists, after the domain has ended and its slot has been used again.
     pub const DOMAIN_INFO: u64 = 28;
-    /// (device control, physical base, pages) -> slot: the device registers
-    /// there, as an object `MAP` and `MAP_INTO` map uncached and never
+    /// (device control, physical base, pages, destination): the device
+    /// registers there, in slot `destination`, as an object `MAP` and `MAP_INTO` map uncached and never
     /// executable, with the read and write rights. The control capability
     /// needs `rights::CONTROL`, as for the other two calls that make device
     /// objects. The kernel hands out only devices it knows cannot write
@@ -180,18 +202,16 @@ pub mod call {
     /// the kernel's own devices among them; `INVALID` for a base that is not
     /// page aligned or a size of no pages or more than
     /// `super::device::MAX_PAGES`; `FULL` if part of the range is held
-    /// already, or the caller's table is full; `NO_MEMORY` if the kernel has
-    /// no free device slot.
+    /// already; `NO_MEMORY` if the kernel has no free device slot.
     pub const DEVICE_MEMORY: u64 = 29;
-    /// (device control, line) -> slot: the interrupt line, with
-    /// `rights::CONTROL`, masked until it is bound. A line is a GIC interrupt
+    /// (device control, line, destination): the interrupt line, in slot
+    /// `destination`, with `rights::CONTROL`, masked until it is bound. A line is a GIC interrupt
     /// number on AArch64 and a global system interrupt on x86-64.
     /// `NOT_PERMITTED` for a line that is the kernel's, not there, or not of a
-    /// device the kernel hands out; `FULL` if it is held already, or the
-    /// table is full.
+    /// device the kernel hands out; `FULL` if it is held already.
     pub const INTERRUPT_CREATE: u64 = 30;
-    /// (device control, first port, count) -> slot: I/O ports, x86-64 only,
-    /// with the read and write rights, both of which the capability needs for
+    /// (device control, first port, count, destination): I/O ports, x86-64
+    /// only, in slot `destination`, with the read and write rights, both of which the capability needs for
     /// its holder's domain to reach the ports. `INVALID` on a machine without
     /// port I/O, for no ports or past port 65535; `NOT_PERMITTED` and `FULL`
     /// as for `DEVICE_MEMORY`.
@@ -267,6 +287,21 @@ pub mod call {
     pub const DOMAIN_CEILING: u64 = 38;
 }
 
+/// Which of a call's argument words is the destination slot of the capability
+/// it makes in the caller's table, if it makes one (see the module notes).
+/// For tools that fill it in: the tests, the fuzzers and the `user` library.
+pub const fn destination_word(number: u64) -> Option<usize> {
+    match number {
+        call::ALLOCATE
+        | call::SPLIT
+        | call::CREATE
+        | call::THREAD_CREATE
+        | call::INTERRUPT_CREATE => Some(2),
+        call::DERIVE | call::DOMAIN_CREATE | call::DEVICE_MEMORY | call::PORTS_CREATE => Some(3),
+        _ => None,
+    }
+}
+
 /// Priorities (`docs/realtime.md`): a higher number runs first.
 pub mod sched {
     /// The band below every real-time priority, which a thread with no
@@ -278,8 +313,8 @@ pub mod sched {
 
 /// The ABI version this interface describes. The kernel reports it with
 /// `call::VERSION`.
-pub const VERSION_MAJOR: u64 = 1;
-pub const VERSION_MINOR: u64 = 6;
+pub const VERSION_MAJOR: u64 = 2;
+pub const VERSION_MINOR: u64 = 0;
 
 /// Bits of the feature bitmap `call::VERSION` returns, for parts of the
 /// interface a kernel may or may not have. A bit is never reused.
@@ -452,9 +487,14 @@ pub mod status {
     pub const INVALID: u64 = 7;
     /// The deadline came before what the call waited for.
     pub const TIMED_OUT: u64 = 8;
-    /// The receiver of a message cannot take its capabilities: too many for
-    /// its `accept`, or no room in its table. The receiver is unaffected.
+    /// The receiver of a message cannot take its capabilities: one is in a
+    /// position past its `accept`, or a slot of its window is taken. The
+    /// receiver is unaffected.
     pub const REFUSED: u64 = 9;
+    /// The destination slot of a call that makes a capability holds one
+    /// already (`DOMAIN_GIVE` too). Nothing was changed. A destination that is
+    /// not a slot at all answers `INVALID`.
+    pub const OCCUPIED: u64 = 10;
 }
 
 /// Rights bits of a capability.
@@ -490,6 +530,11 @@ pub const NO_SLOT: u64 = 0xffff;
 pub const NO_SLOTS: u64 = u64::MAX;
 /// The most capabilities a receiver may say it takes.
 pub const MAX_ACCEPT: u64 = CAPS as u64;
+/// Where the first slot of a receiver's window is in the first argument of
+/// `CALL`, `RECEIVE` and `REPLY_RECEIVE` (16 bits). `accept` is at bit 32.
+pub const RECEIVE_BASE_SHIFT: u32 = 48;
+/// Where `accept` is in that argument (16 bits).
+pub const ACCEPT_SHIFT: u32 = 32;
 /// A deadline that never comes.
 pub const NEVER: u64 = u64::MAX;
 

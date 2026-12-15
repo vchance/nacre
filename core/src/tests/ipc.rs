@@ -3,7 +3,12 @@
 
 use proptest::prelude::*;
 
-use crate::ipc::{Endpoint, Notification, Parcel, Threads, Transfer};
+use crate::ipc::{Endpoint, Notification, Parcel, Threads, Transfer, Window};
+
+/// A window of `len` slots from slot 0.
+fn window(len: u8) -> Window {
+    Window { len, base: 0 }
+}
 
 const N: usize = 6;
 
@@ -57,7 +62,7 @@ fn a_sender_carries_what_it_was_sending() {
             transfers: [None, transfer, None, None],
             badge: 6,
             call: true,
-            accept: 2,
+            accept: window(2),
             ..Parcel::word(77)
         },
     );
@@ -66,7 +71,7 @@ fn a_sender_carries_what_it_was_sending() {
     assert_eq!(taken.transfers[1], transfer);
     assert_eq!(taken.badge, 6);
     assert!(taken.call);
-    assert_eq!(taken.accept, 2);
+    assert_eq!(taken.accept, window(2));
 }
 
 #[test]
@@ -194,12 +199,12 @@ fn a_reply_is_armed_bound_and_cleared() {
     use crate::ipc::{Reply, ReplyState};
     let mut reply = Reply::new();
     assert_eq!(reply.state(), ReplyState::Idle);
-    reply.arm(3, 2);
-    assert_eq!((reply.state(), reply.accept()), (ReplyState::Armed(3), 2));
-    reply.bind(1, 4);
-    assert_eq!((reply.state(), reply.accept()), (ReplyState::Bound(1), 4));
+    reply.arm(3, window(2));
+    assert_eq!((reply.state(), reply.accept()), (ReplyState::Armed(3), window(2)));
+    reply.bind(1, window(4));
+    assert_eq!((reply.state(), reply.accept()), (ReplyState::Bound(1), window(4)));
     reply.clear();
-    assert_eq!((reply.state(), reply.accept()), (ReplyState::Idle, 0));
+    assert_eq!((reply.state(), reply.accept()), (ReplyState::Idle, Window::NONE));
 }
 
 #[test]

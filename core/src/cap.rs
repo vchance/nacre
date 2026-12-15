@@ -13,13 +13,41 @@ pub type Rights = u64;
 /// Rights bits, from the `abi` crate that the `user` library shares.
 pub use abi::rights;
 
+/// A **weak** name for an object: its place and the generation of the object
+/// that was put there. Copying one counts nothing and keeps nothing alive; an
+/// id whose object is gone, even if another has taken its place since, finds
+/// nothing (`Objects::get` and the rest check the generation). The count that
+/// keeps an object alive is held by a capability, a mapping or a chunk, and
+/// passes through a [`Handle`](crate::object::Handle) when it is made or given
+/// back (`object.rs`, "References").
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct ObjectId(pub usize);
+pub struct ObjectId {
+    index: u32,
+    generation: u32,
+}
+
+impl ObjectId {
+    /// The id of the object in place `index` made in `generation`.
+    pub(crate) const fn new(index: usize, generation: u32) -> Self {
+        assert!(index <= u32::MAX as usize);
+        ObjectId { index: index as u32, generation }
+    }
+
+    /// Its place: the chunk number times `PER_CHUNK`, plus the place in the chunk.
+    pub const fn index(self) -> usize {
+        self.index as usize
+    }
+
+    /// The generation of the object it names, never 0.
+    pub const fn generation(self) -> u32 {
+        self.generation
+    }
+}
 
 /// The object of a capability whose object was destroyed. No object ever has
-/// this number, so a destroyed object's number can be used again at once without
-/// any capability left naming the newcomer.
-pub const DEAD: ObjectId = ObjectId(usize::MAX);
+/// this place (and none has generation 0), so a destroyed object's place can be
+/// used again at once without any capability left naming the newcomer.
+pub const DEAD: ObjectId = ObjectId::new(u32::MAX as usize, 0);
 
 /// What a capability names, as far as the IPC path needs to know without
 /// looking the object up: the one lock that protects an IPC object is found
@@ -100,9 +128,16 @@ impl Capability {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {
     NoCapability,
-    Full,
+    /// The destination slot holds a capability.
+    Occupied,
+    /// The destination is not a slot of the table.
+    OutOfRange,
 }
 
+/// A table of `SLOTS` capabilities. The caller of every operation that makes
+/// a capability names the slot (`insert_at`); the table never searches for a
+/// free one, which is what keeps two creations in one table independent of each
+/// other (`abi/CHANGELOG.md`, 2.0).
 pub struct Table([Option<Capability>; SLOTS]);
 
 impl Table {
@@ -119,18 +154,25 @@ impl Table {
             .ok_or(Error::NoCapability)
     }
 
-    /// Puts `capability` in the lowest free slot and returns that slot.
-    pub fn insert(&mut self, capability: Capability) -> Result<usize, Error> {
-        let slot = self.0.iter().position(Option::is_none).ok_or(Error::Full)?;
-        self.0[slot] = Some(capability);
+    /// `destination` as a slot of the table that is free: `OutOfRange` if it is
+    /// not a slot, `Occupied` if it holds a capability. Changes nothing, so a
+    /// call can check its destination before it charges for anything.
+    pub fn check_free(&self, destination: u64) -> Result<usize, Error> {
+        let slot = usize::try_from(destination)
+            .ok()
+            .filter(|&slot| slot < SLOTS)
+            .ok_or(Error::OutOfRange)?;
+        if self.0[slot].is_some() {
+            return Err(Error::Occupied);
+        }
         Ok(slot)
     }
 
     /// Puts `capability` in `slot`, which must be empty.
     pub fn insert_at(&mut self, slot: usize, capability: Capability) -> Result<(), Error> {
-        let entry = self.0.get_mut(slot).ok_or(Error::NoCapability)?;
+        let entry = self.0.get_mut(slot).ok_or(Error::OutOfRange)?;
         if entry.is_some() {
-            return Err(Error::Full);
+            return Err(Error::Occupied);
         }
         *entry = Some(capability);
         Ok(())
@@ -138,15 +180,6 @@ impl Table {
 
     pub fn remove(&mut self, slot: usize) -> Option<Capability> {
         self.0.get_mut(slot)?.take()
-    }
-
-    pub fn is_full(&self) -> bool {
-        self.0.iter().all(Option::is_some)
-    }
-
-    /// How many capabilities can still be inserted.
-    pub fn free_slots(&self) -> usize {
-        self.0.iter().filter(|c| c.is_none()).count()
     }
 
     pub fn holds(&self, object: ObjectId) -> bool {

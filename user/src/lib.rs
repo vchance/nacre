@@ -13,6 +13,7 @@ pub mod heap;
 pub mod link;
 pub mod latency;
 pub mod priority;
+pub mod slots;
 pub mod spawn;
 pub mod sync;
 pub mod terminal;
@@ -32,8 +33,10 @@ pub enum Error {
     BadAddress,
     /// The object or capability went away, for example by revocation.
     Gone,
-    /// A table is full.
+    /// A table is full, or a limit of the call was reached.
     Full,
+    /// The destination slot holds a capability already.
+    Occupied,
     /// Out of memory, or over this program's limit.
     OutOfMemory,
     /// An argument the kernel does not accept.
@@ -116,6 +119,7 @@ pub fn check(status: u64) -> Result<(), Error> {
         status::BAD_ADDRESS => Err(Error::BadAddress),
         status::GONE => Err(Error::Gone),
         status::FULL => Err(Error::Full),
+        status::OCCUPIED => Err(Error::Occupied),
         status::NO_MEMORY => Err(Error::OutOfMemory),
         status::INVALID => Err(Error::Invalid),
         status::TIMED_OUT => Err(Error::TimedOut),
@@ -141,7 +145,7 @@ pub fn exit() -> ! {
 /// `budget`: returns the slot of the capability that names it. It does not run
 /// until `thread_start`.
 pub fn thread_create(budget: u64) -> Result<u64, Error> {
-    syscall(call::THREAD_CREATE, [budget, abi::NO_SLOT, 0, 0]).map(|[slot, _]| slot)
+    thread_create_in(budget, abi::NO_SLOT)
 }
 
 /// Starts the stopped thread `thread` names at `entry`, which gets `argument`,
@@ -178,8 +182,13 @@ pub fn thread_stop(thread: u64) -> Result<(), Error> {
 /// A new, empty domain named `name` in the kernel's log, paid for by the
 /// budget in `budget`: returns the slot of the capability to it.
 pub fn domain_create(budget: u64, name: &str) -> Result<u64, Error> {
+    slots::placed(|slot| domain_create_at(budget, name, slot))
+}
+
+/// As `domain_create`, with the capability in `slot`, which must be free.
+pub fn domain_create_at(budget: u64, name: &str, slot: u64) -> Result<(), Error> {
     let [low, high] = abi::pack_name(name);
-    syscall(call::DOMAIN_CREATE, [budget, low, high, 0]).map(|[slot, _]| slot)
+    syscall(call::DOMAIN_CREATE, [budget, low, high, slot]).map(drop)
 }
 
 /// Derives the capability in `here` into slot `there` of `domain`'s table, with
@@ -227,7 +236,12 @@ pub fn domain_info(domain: u64) -> Result<DomainInfo, Error> {
 /// A new, stopped thread of `domain`, paid for by the budget in `budget`, as
 /// `thread_create` makes one of this program's.
 pub fn thread_create_in(budget: u64, domain: u64) -> Result<u64, Error> {
-    syscall(call::THREAD_CREATE, [budget, domain, 0, 0]).map(|[slot, _]| slot)
+    slots::placed(|slot| thread_create_at(budget, domain, slot))
+}
+
+/// As `thread_create_in`, with the capability in `slot`, which must be free.
+pub fn thread_create_at(budget: u64, domain: u64, slot: u64) -> Result<(), Error> {
+    syscall(call::THREAD_CREATE, [budget, domain, slot, 0]).map(drop)
 }
 
 /// `THREAD_START` of a thread in any domain: `entry` and `stack` are addresses
@@ -399,10 +413,42 @@ fn sending(target: u64, message: &Message, deadline: u64) -> [u64; 8] {
     ]
 }
 
-/// What a receiving call names: the endpoint, the reply object, and how many
-/// capabilities (at most four) it will take.
-fn receiving(endpoint: u64, reply: u64, accept: u64) -> u64 {
-    endpoint | reply << 16 | accept << 32
+/// What a receiving call names: the endpoint, the reply object, and the window
+/// of `accept` slots (at most four) from `base` that it takes capabilities in.
+fn receiving(endpoint: u64, reply: u64, accept: u64, base: u64) -> u64 {
+    endpoint | reply << 16 | accept << abi::ACCEPT_SHIFT | base << abi::RECEIVE_BASE_SHIFT
+}
+
+/// Takes the window a receive will use: `accept` slots in a row from the
+/// library's slots (`slots::take_run`), which are the program's until
+/// `landed` gives back the ones no capability came to.
+fn window(accept: u64) -> Result<u64, Error> {
+    if accept > abi::MAX_ACCEPT {
+        return Err(Error::Invalid);
+    }
+    slots::take_run(accept)
+}
+
+/// After a receive (or a call that takes a reply) with a window of `accept`
+/// slots from `base`: the slots of the window that nothing landed in are the
+/// library's again.
+fn landed<T>(accept: u64, base: u64, result: Result<T, Error>, slots_word: impl Fn(&T) -> [u16; 4]) -> Result<T, Error> {
+    let kept = result.as_ref().map(&slots_word).unwrap_or([NO_SLOT; 4]);
+    for slot in base..base + accept {
+        if !kept.iter().any(|&k| u64::from(k) == slot) {
+            slots::release(slot);
+        }
+    }
+    result
+}
+
+/// The slots a message moves out of this program's table when it is delivered.
+fn moved(message: &Message) {
+    if message.flags & flags::MOVE != 0 {
+        for &slot in message.slots.iter().filter(|&&slot| slot != NO_SLOT) {
+            slots::release(u64::from(slot));
+        }
+    }
 }
 
 fn received(results: [u64; 8]) -> Result<Received, Error> {
@@ -423,35 +469,49 @@ pub fn call(
     accept: u64,
     deadline: u64,
 ) -> Result<Message, Error> {
+    let base = window(accept)?;
     let results = syscall8(
         call::CALL,
-        sending(endpoint | accept << 32, message, deadline),
+        sending(receiving(endpoint, 0, accept, base), message, deadline),
     );
-    check(results[0])?;
-    Ok(Message::from_results(results))
+    let answer = check(results[0]).map(|()| Message::from_results(results));
+    if answer.is_ok() {
+        moved(message);
+    }
+    landed(accept, base, answer, |m| m.slots)
 }
 
 /// Sends `message` and waits until a server takes it, or `deadline`: with a
 /// deadline that has passed, as 0 has, only if one already waits.
 pub fn send(endpoint: u64, message: &Message, deadline: u64) -> Result<(), Error> {
-    check(syscall8(call::SEND, sending(endpoint, message, deadline))[0])
+    let sent = check(syscall8(call::SEND, sending(endpoint, message, deadline))[0]);
+    if sent.is_ok() {
+        moved(message);
+    }
+    sent
 }
 
 /// Waits for a message on `endpoint`, with the reply object in `reply`, which
 /// it may be answered through, and up to `accept` capabilities, until
 /// `deadline`.
 pub fn receive(endpoint: u64, reply: u64, accept: u64, deadline: u64) -> Result<Received, Error> {
+    let base = window(accept)?;
     let mut args = [0; 8];
-    args[0] = receiving(endpoint, reply, accept);
+    args[0] = receiving(endpoint, reply, accept, base);
     args[3] = deadline;
-    received(syscall8(call::RECEIVE, args))
+    let got = received(syscall8(call::RECEIVE, args));
+    landed(accept, base, got, |r| r.message.slots)
 }
 
 /// Answers the caller bound to the reply object in `reply`: `Gone` if there
 /// is none, as when its deadline passed, and `Refused` if the caller does not
 /// take what the answer carries, in which case it waits on.
 pub fn reply(reply: u64, message: &Message) -> Result<(), Error> {
-    check(syscall8(call::REPLY, sending(reply, message, 0))[0])
+    let answered = check(syscall8(call::REPLY, sending(reply, message, 0))[0]);
+    if answered.is_ok() {
+        moved(message);
+    }
+    answered
 }
 
 /// `reply`, then `receive` with the same reply object, in one call. If the
@@ -463,8 +523,15 @@ pub fn reply_receive(
     accept: u64,
     deadline: u64,
 ) -> Result<Received, Error> {
-    let args = sending(receiving(endpoint, reply, accept), answer, deadline);
-    received(syscall8(call::REPLY_RECEIVE, args))
+    let base = window(accept)?;
+    let args = sending(receiving(endpoint, reply, accept, base), answer, deadline);
+    let got = received(syscall8(call::REPLY_RECEIVE, args));
+    // The answer left with the call, whether or not the receive then found
+    // anything (`reply_lost` says it found no caller).
+    if got.is_ok() {
+        moved(answer);
+    }
+    landed(accept, base, got, |r| r.message.slots)
 }
 
 pub fn signal(notification: u64) -> Result<(), Error> {
@@ -551,13 +618,23 @@ pub fn allocate(pages: usize) -> Result<u64, Error> {
 
 /// As `allocate`, paid for by the budget in `budget`.
 pub fn allocate_from(budget: u64, pages: usize) -> Result<u64, Error> {
-    syscall(call::ALLOCATE, [budget, pages as u64, 0, 0]).map(|[slot, _]| slot)
+    slots::placed(|slot| allocate_at(budget, pages, slot))
+}
+
+/// As `allocate_from`, with the capability in `slot`, which must be free.
+pub fn allocate_at(budget: u64, pages: usize, slot: u64) -> Result<(), Error> {
+    syscall(call::ALLOCATE, [budget, pages as u64, slot, 0]).map(drop)
 }
 
 /// Moves `pages` from the budget in `budget` to a new one, for example to hand
 /// to another program: returns its slot. They go back when it is destroyed.
 pub fn split(budget: u64, pages: usize) -> Result<u64, Error> {
-    syscall(call::SPLIT, [budget, pages as u64, 0, 0]).map(|[slot, _]| slot)
+    slots::placed(|slot| split_at(budget, pages, slot))
+}
+
+/// As `split`, with the new budget in `slot`, which must be free.
+pub fn split_at(budget: u64, pages: usize, slot: u64) -> Result<(), Error> {
+    syscall(call::SPLIT, [budget, pages as u64, slot, 0]).map(drop)
 }
 
 /// Destroys the budget in `budget` and everything it paid for, and every
@@ -573,7 +650,13 @@ pub fn destroy(budget: u64) -> Result<(), Error> {
 /// The object goes, and its pages go back to its budget, once nothing else
 /// refers to it.
 pub fn delete(slot: u64) -> Result<(), Error> {
-    syscall(call::DELETE, [slot, 0, 0, 0]).map(|_| ())
+    let result = syscall(call::DELETE, [slot, 0, 0, 0]).map(|_| ());
+    // A slot that holds nothing (a revoked capability is gone from it) is free
+    // either way.
+    if matches!(result, Ok(()) | Err(Error::Gone | Error::NoCapability)) {
+        slots::release(slot);
+    }
+    result
 }
 
 /// A new capability for the object of the one in `slot`, with only the rights
@@ -582,13 +665,29 @@ pub fn delete(slot: u64) -> Result<(), Error> {
 /// sent through the new capability, and a signal through it sets the badge's
 /// bits in the notification. Revoking the source revokes the new one.
 pub fn derive(slot: u64, keep: u64, badge: u64) -> Result<u64, Error> {
-    syscall(call::DERIVE, [slot, keep, badge, 0]).map(|[slot, _]| slot)
+    slots::placed(|destination| derive_at(slot, keep, badge, destination))
+}
+
+/// As `derive`, with the new capability in `destination`, which must be free.
+pub fn derive_at(slot: u64, keep: u64, badge: u64, destination: u64) -> Result<(), Error> {
+    syscall(call::DERIVE, [slot, keep, badge, destination]).map(drop)
 }
 
 /// A new scheduling context (`docs/realtime.md`), not set and not bound,
 /// paid for by the budget in `budget`: returns its slot.
 pub fn create_context(budget: u64) -> Result<u64, Error> {
-    syscall(call::CREATE, [budget, kind::CONTEXT, 0, 0]).map(|[slot, _]| slot)
+    create(budget, kind::CONTEXT)
+}
+
+/// A new object of `made` (an `abi::kind`) paid for by `budget`, in a slot of
+/// the library's choosing; `create_at` names it.
+pub fn create(budget: u64, made: u64) -> Result<u64, Error> {
+    slots::placed(|slot| create_at(budget, made, slot))
+}
+
+/// As `create`, with the capability in `slot`, which must be free.
+pub fn create_at(budget: u64, made: u64, slot: u64) -> Result<(), Error> {
+    syscall(call::CREATE, [budget, made, slot, 0]).map(drop)
 }
 
 /// Sets the context's priority (higher runs first, 1 to `abi::sched::LEVELS`)
@@ -610,20 +709,20 @@ pub fn domain_ceiling(domain: u64, priority: u64) -> Result<(), Error> {
 /// A new endpoint, which the program can send and receive on, paid for by the
 /// budget in `budget`: returns its slot.
 pub fn create_endpoint(budget: u64) -> Result<u64, Error> {
-    syscall(call::CREATE, [budget, kind::ENDPOINT, 0, 0]).map(|[slot, _]| slot)
+    create(budget, kind::ENDPOINT)
 }
 
 /// A new notification, which the program can signal and wait on, paid for by
 /// the budget in `budget`: returns its slot.
 pub fn create_notification(budget: u64) -> Result<u64, Error> {
-    syscall(call::CREATE, [budget, kind::NOTIFICATION, 0, 0]).map(|[slot, _]| slot)
+    create(budget, kind::NOTIFICATION)
 }
 
 /// A new reply object, which a server receives with and answers through, paid
 /// for by the budget in `budget`: returns its slot. A server that handles
 /// `n` calls at once needs `n`.
 pub fn create_reply(budget: u64) -> Result<u64, Error> {
-    syscall(call::CREATE, [budget, kind::REPLY, 0, 0]).map(|[slot, _]| slot)
+    create(budget, kind::REPLY)
 }
 
 /// One line of output, sent in a single system call so lines from different
@@ -702,19 +801,23 @@ fn panic(info: &core::panic::PanicInfo) -> ! {
 /// the device control in `control`: returns the slot of the capability, which
 /// `map` maps uncached.
 pub fn device_memory(control: u64, base: usize, pages: usize) -> Result<u64, Error> {
-    syscall(call::DEVICE_MEMORY, [control, base as u64, pages as u64, 0]).map(|[slot, _]| slot)
+    slots::placed(|slot| {
+        syscall(call::DEVICE_MEMORY, [control, base as u64, pages as u64, slot]).map(drop)
+    })
 }
 
 /// Interrupt line `line`, masked until it is bound: returns its slot.
 pub fn interrupt_create(control: u64, line: u64) -> Result<u64, Error> {
-    syscall(call::INTERRUPT_CREATE, [control, line, 0, 0]).map(|[slot, _]| slot)
+    slots::placed(|slot| syscall(call::INTERRUPT_CREATE, [control, line, slot, 0]).map(drop))
 }
 
 /// The `count` I/O ports from `first` (x86-64): returns the slot of the
 /// capability, which lets this program use them as long as it holds it.
 pub fn ports_create(control: u64, first: u16, count: u16) -> Result<u64, Error> {
-    let args = [control, u64::from(first), u64::from(count), 0];
-    syscall(call::PORTS_CREATE, args).map(|[slot, _]| slot)
+    slots::placed(|slot| {
+        let args = [control, u64::from(first), u64::from(count), slot];
+        syscall(call::PORTS_CREATE, args).map(drop)
+    })
 }
 
 /// The interrupt signals `notification` with `bits` from now on, and is

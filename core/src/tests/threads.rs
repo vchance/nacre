@@ -7,7 +7,7 @@
 //! follows). A thread started and then `take_run` and `admit`ted counts as held
 //! by the core given, which is how a test makes one run "on another core".
 
-use super::harness::{OK, Outcome, Rig, failed};
+use super::harness::{OK, Outcome, Rig, failed, place_destination};
 use crate::cap::{ObjectId, rights};
 use crate::fake::FakeContext;
 use crate::object::Object;
@@ -60,7 +60,8 @@ fn run_on(rig: &mut Rig, p: usize, core: usize) -> (u64, usize) {
 
 /// A thread's call, as its core makes it, when the result matters less than
 /// what the call did: whether the thread goes on.
-fn finish(rig: &mut Rig, t: usize, number: u64, args: [u64; 8]) -> After<FakeContext> {
+fn finish(rig: &mut Rig, t: usize, number: u64, mut args: [u64; 8]) -> After<FakeContext> {
+    place_destination(&rig.scheduler, t, number, &mut args);
     rig.scheduler
         .finish(rig.scheduler.id(t), FakeContext::default(), Event::Syscall { number, args }, 1)
 }

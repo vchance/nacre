@@ -280,6 +280,85 @@ address space's end (up to 128 frames, one at a time) stays. `CREATE`, `SPLIT`,
 lock; this note moves them with those calls (stages 3 to 6). Zeroing of the
 boot images is at boot only.
 
+### 3.8a Slots are the caller's (ABI 2.0, 2026-12-15)
+
+Owner decision 2026-12-15 (review 2.1, 12a items 2 and 3): the caller names the
+slot of every capability a call makes (`docs/ipc.md` 4.4a). What this removes
+from the locking story, and what it does not:
+
+- **The search for a free slot is gone**, from the hold of the caller's table
+  by `CREATE`, `ALLOCATE`, `SPLIT`, `DERIVE`, `THREAD_CREATE`,
+  `DOMAIN_CREATE`, the device calls, and from the delivery of a message with
+  capabilities (`can_take` looked for room in a table, and `transfer` took the
+  lowest slot). Each is now a check of named slots, constant, and the table's
+  "longest hold" row of section 4 ("a search of the table") becomes a few
+  loads. There is no "lowest free" order for two creations in one table to
+  disagree on, so they commute (the scalable commutativity rule's test): two threads of one domain
+  creating objects in different slots depend on each other through nothing but
+  the table's own lock, which is what a per-slot or per-table-page lock could
+  later replace (stage 4 and after). Free-slot hints per core were not needed
+  and were not built.
+- **What stays:** the table lock itself. A destination is checked free under
+  it and written under it in one hold, so another thread cannot take it
+  between; `ALLOCATE`, whose hold is in steps, checks it at the first step
+  (to refuse early, charging nothing) and again at the last (a slot taken
+  meanwhile gives back every page, `OCCUPIED`). Delivery of a message checks
+  the receiver's window under the global lock, as before: a message with
+  capabilities is still an exclusive call (stage 5).
+- **Not changed:** the pools of endpoint, notification and reply slots
+  (`core/src/slots.rs`) are kernel tables and still hand out the lowest free
+  slot; they are not what a program names.
+- **Proof obligations that got simpler:** "the table is not full (checked
+  above), so the insertion cannot fail" is now "the destination is free
+  (checked above, table held since)": no argument about counting free slots, and
+  `Table::insert` (the search) no longer exists, so no caller can use it.
+
+### 3.8b Handles and generations (2026-12-15, owner decision D4)
+
+`core/src/object.rs` has the full account ("References" in its module comment);
+this is what it means for the locks.
+
+- **`ObjectId` is weak and carries a generation.** It is `Copy`, counts nothing,
+  and is what capabilities, mappings and records store. Each place in a chunk
+  has the generation of the object in it, from one counter that is bumped
+  (relaxed `fetch_add`) when an object is made, under the owning budget's lock,
+  and is written before the place's `occupied` bit is set (Release). Every
+  lookup compares it, so an id that outlived its object finds nothing even when
+  the place has another object by then. The check adds one load of a line the
+  lookup reads anyway. IPC calls never look an object up (they find the lock
+  from the capability's `Kind` and slot), so the check is not on the fast path.
+- **`Handle` is the owned count**, not `Copy`, `#[must_use]`. Making an object
+  returns the handle that holds its one count; `Objects::release(handle)`
+  consumes it, and `keep()` hands it to whatever stores the id. `retain(id)`
+  makes another from a counted id, and `reclaim(id)` turns a holder's stored count
+  back into a handle to give back. So the hand-kept `acquire` and `release(id)`
+  of the old API, which could be called with any id and any number of times, do
+  not exist outside tests, and every count now enters and leaves through a
+  typed value. `view(&handle)` is the lookup whose soundness the borrow checker
+  states: the object cannot be destroyed while the handle is borrowed.
+- **Release is explicit, not `Drop`.** Giving a count back can destroy the
+  object, which takes the budget's lock, the highest rank. A `Drop` runs at the
+  end of whatever scope holds the handle, with whatever is held there, so the
+  rank order would depend on every such scope; `release` is called where the
+  held locks are known (the same places that called `release_counted` before:
+  `release` in the scheduler, `release_budget`). A handle dropped unreleased
+  fires a debug assertion (not under another panic).
+- **What it does not do.** A capability still stores a weak id and an unwritten
+  promise of one count, so a holder that gives it back twice while other holders
+  keep the object alive is not seen until the object goes (then the generation
+  check and the count assertion see it). And a lookup through a weak id with no
+  count behind it is as unsafe against a concurrent last release as it was: the
+  generation turns the stale-id case, which used to read the next object in the
+  place, into a refusal, but nothing short of never reusing the memory covers
+  the other. The kernel's lookups are of ids that a held table or an owned
+  handle counts, as before.
+- **Stage 3 stays sound.** The shared calls' orderings are those of
+  3.9: the generation is written under the budget's lock before the place is
+  published, read after the Acquire of the bit. `loom_a_stale_id_finds_nothing_while_its_place_is_filled_again`
+  runs a lookup of a destroyed object's id against the same place being
+  filled; the existing loom tests of the last release against a sibling's lookup
+  and of `CREATE` against `DESTROY` pass unchanged.
+
 ### 3.9 Built in stage 3
 
 `core/src/object.rs`, `core/src/scheduler/shared.rs`, `allocate.rs`.
@@ -843,6 +922,58 @@ after; 1450 to 1716 and 1215 to 2301).
   s waiting in all, held 0.62 s in all (p50 under 2 us, p99 under 16 us);
   103 thousand budget-lock holds, none of which waited, 37 ms in all (p99
   under 2 us).
+
+### After ABI 2.0 and handles (2026-12-15)
+
+The same machine and method (QEMU with HVF, 8 cores, debug kernels, 200 ms a
+case), the kernel of e656857 (master when this work began) and the kernel of
+the two commits (caller-named slots, handles and generations) run alternately,
+five runs each, medians; the host's load average was 3 to 9 while these ran (an
+earlier set of runs at 17 to 21 is not used: its 8-core cases swung by a factor
+of thirty in the same kernel). Operations a second a core, before / after:
+
+| Case | 1 core | 2 | 4 | 8 |
+|---|---|---|---|---|
+| `ALLOCATE` 16 pages and `DELETE`, own domain | 23253 / 22841 | 15640 / 14939 | 8468 / 8223 | 2239 / 2210 |
+| `ALLOCATE` 512 pages and `DELETE`, own domain | 2719 / 2608 | 2408 / 2238 | 1806 / 1580 | 720 / 703 |
+| `DERIVE`, `MAP`, `DELETE`, own domain | 20089 / 19530 | 11599 / 11318 | 5711 / 5607 | 1572 / 1560 |
+| `ALLOCATE` 16 pages, one domain and budget | 22690 / 22607 | 14821 / 14540 | 7820 / 7645 | 2018 / 2007 |
+| `ALLOCATE` 512 pages, one domain | 2643 / 2688 | 2357 / 2367 | 1786 / 1789 | 688 / 676 |
+| `DERIVE`, `MAP`, `DELETE`, one domain | 20244 / 19719 | 11025 / 10817 | 5067 / 4934 | 1251 / 1226 |
+| Split a budget, start a domain, `DESTROY` | 1038 / 938 | 567 / 503 | 248 / 226 | 116 / 103 at 6 cores |
+| `DERIVE`, `SEND`, `REVOKE` a session | 11716 / 10520 | 6603 / 6063 | 3264 / 3001 | 906 / 818 |
+| IPC round trip (same core) | 96088 / 97253 | 95422 / 95106 | 94350 / 93602 | 58237 / 58345 |
+
+- **IPC round trip**: unchanged, +1.2% to -0.8% across the core counts, inside
+  the runs' spread. The scheduler's own cost of one round trip, with no
+  machine around it (`cargo bench -p nacre-core --features fake --bench
+  ipc_round_trip`, six runs each alternately, best of seven samples each): 229.3
+  ns before (227.4 to 239.2) and 231.9 ns after (228.8 to 233.4), +1.1%. The
+  fast path takes no table search before or after and looks no object up, so
+  the generation check is not on it. What a program now does around a call (the
+  library names a receive window and gives back the slots nothing landed in)
+  is in the QEMU figure, and does not show.
+- **`ALLOCATE`, `DERIVE`/`MAP`/`DELETE`**: 0 to 5% lower in the medians, except
+  `ALLOCATE` of 512 pages in an own domain at 2 and 4 cores (7% and 12% lower in
+  the median, 1% and 2% lower in the best of five, so mostly the spread of a
+  case whose medians differ between runs by that much). Each now has the
+  destination slot to check, and `DELETE` and the release path look an id up
+  once more (`reclaim`, then the release itself) with a generation compare.
+- **The calls that were not converted** and the programs that call them cost
+  more: the churn case (`SPLIT`, `DOMAIN_CREATE`, `DESTROY`) is 9 to 11% lower
+  at every core count, and the session case 9 to 10% (a send that carries a
+  capability now also has the receiver name the slot, and the benchmark's
+  server gives the slot back with a `DELETE`, one more call a round, which the
+  old one did not make). Neither is separated between the kernel's added
+  checks, the library's work around the calls (`user::slots`), and the
+  programs' extra calls; I have not run the kernel of the first commit alone
+  with the old program, which does not exist (the ABI changed).
+- The first set of runs of this comparison, taken under the load average of 17
+  to 21, put the IPC round trip at 3 to 4% lower on one and two cores, with a server
+  that named a receive window on every call; the benchmark's server now names
+  one only in the sessions case. The likely cause is the library work per
+  call (not isolated) (a bitmap compare-and-swap in each of `take_run` and
+  `release`), and a program that wants no capabilities passes 0 and pays none.
 
 ## 11. Verifying
 
