@@ -104,6 +104,9 @@ numbers cores by affinity level 0), and it starts cores with PSCI through
       sync.rs              the spin lock, the order its ranked locks are taken in
                            (checked on the host), and loom's atomics under
                            `--cfg loom`
+      world.rs             the world lock: exclusive, which is what was the global
+                           lock, or shared (docs/locking.md 4)
+      slots.rs             fixed pools claimed with atomic bitmaps
       fake.rs              a simulated machine for tests
     kernel/src/kmain.rs    boot, and starting the root task
     kernel/src/fault.rs    fault handling
