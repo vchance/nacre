@@ -164,6 +164,21 @@ fn a_tree_has_as_many_levels_as_its_size_needs_and_costs_what_it_holds() {
     assert!(Tree::empty(Tree::most(fan) + 1, fan).is_none());
 }
 
+/// What the interface says an object costs is what the kernel charges.
+#[test]
+fn the_cost_the_interface_states_is_the_cost_of_a_tree() {
+    type Tree = PageTree<Fake>;
+    let fan = Tree::FAN_LOG;
+    assert_eq!(abi::MEMORY_PAGES_MAX, Tree::most(fan) as u64);
+    assert_eq!(abi::memory_cost(0), None);
+    assert_eq!(abi::memory_cost(abi::MEMORY_PAGES_MAX + 1), None);
+    let edges = [1, 511, 512, 513, 1024, 1025, 509 * 512, 509 * 512 + 1, 1 << 18, (1 << 18) + 1];
+    for pages in edges.into_iter().chain([1 << 21, (1 << 22) + 77, Tree::most(fan)]) {
+        let cost = Tree::cost(pages, fan).map(|cost| cost as u64);
+        assert_eq!(abi::memory_cost(pages as u64), cost, "{pages} pages");
+    }
+}
+
 #[derive(Debug, Clone)]
 enum TreeOp {
     Extend(usize),

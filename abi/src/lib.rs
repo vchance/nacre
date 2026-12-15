@@ -47,6 +47,11 @@ pub mod call {
     pub const WAIT: u64 = 5;
     /// (memory, address): `MAP_INTO` of the caller's own domain, writable if
     /// the capability has `rights::WRITE` and never executable.
+    /// From version 3.2 an object of any size is mapped 512 pages at a time:
+    /// the caller can be preempted between, and a part of the object may be
+    /// seen mapped by other threads before the call answers. `GONE` if the
+    /// capability is deleted, moved or revoked, or the object destroyed,
+    /// before the last page is mapped; any failure leaves nothing mapped.
     pub const MAP: u64 = 6;
     /// (slot) -> how many capabilities were deleted. Deletes everything
     /// derived from the one in `slot`, and the mappings and fault handlers that
@@ -58,6 +63,13 @@ pub mod call {
     /// (budget, pages, destination): a new memory object, paid for by the
     /// budget, with the read, write and execute rights (no mapping has both of
     /// the last two), in slot `destination`.
+    /// From version 3.2 `pages` is anything up to `MEMORY_PAGES_MAX` (it was
+    /// 512): `INVALID` above that, `NO_MEMORY` if the budget cannot pay. The
+    /// object costs its pages and the pages that list them
+    /// (`memory_cost`). The pages are taken and cleared 512 at a time: the
+    /// caller can be preempted between. If the budget cannot pay while memory
+    /// it paid for is still being freed (see `DELETE`), the call frees that
+    /// first, in the same steps, and tries once more.
     pub const ALLOCATE: u64 = 8;
     /// (budget, pages, destination): a new budget holding pages taken from
     /// this one, in slot `destination`.
@@ -79,6 +91,14 @@ pub mod call {
     /// The call answers when the capability is gone. What `MAP_INTO` put in
     /// other domains from it stays, and goes with the capability it was
     /// derived from (`REVOKE` of that one removes it).
+    /// From version 3.2 the pages of a mapping are unmapped, and the pages of
+    /// a memory object nothing names any more are freed, 512 at a time, the
+    /// caller preempted between: the object is gone at once, its pages are
+    /// *being freed*, still charged to its budget, and the call answers when
+    /// they are free. Pages left being freed by a thread that was stopped
+    /// are freed by the `DESTROY` of the budget, by the end of a domain
+    /// that the budget pays for, or by the next `ALLOCATE` the budget cannot
+    /// pay.
     pub const DELETE: u64 = 11;
     /// (slot, rights to keep, badge: 0 keeps the source's, destination): a new
     /// capability for the same object, in slot `destination`, with fewer
@@ -417,7 +437,30 @@ pub mod sched {
 /// The ABI version this interface describes. The kernel reports it with
 /// `call::VERSION`.
 pub const VERSION_MAJOR: u64 = 3;
-pub const VERSION_MINOR: u64 = 1;
+pub const VERSION_MINOR: u64 = 2;
+
+/// The most pages one memory object has (`call::ALLOCATE`): 509 GiB, what a
+/// tree of three levels of page lists holds. More than any machine's budget
+/// pays for today; the limit that matters is the budget.
+pub const MEMORY_PAGES_MAX: u64 = 509 * 512 * 512;
+
+/// What a memory object of `pages` pages costs its budget, in pages: the
+/// pages, and the pages of the tree that lists them (one for up to 512; one
+/// for every 512 and a root up to 260 608; one more for every 262 144 above
+/// that). `None` above `MEMORY_PAGES_MAX` and for no pages. The first object
+/// a budget pays for costs a page more, for the chunk the kernel keeps its
+/// objects in.
+pub const fn memory_cost(pages: u64) -> Option<u64> {
+    if pages == 0 || pages > MEMORY_PAGES_MAX {
+        None
+    } else if pages <= 512 {
+        Some(pages + 1)
+    } else if pages <= 509 * 512 {
+        Some(pages + pages.div_ceil(512) + 1)
+    } else {
+        Some(pages + pages.div_ceil(512) + pages.div_ceil(512 * 512) + 1)
+    }
+}
 
 /// Bits of the feature bitmap `call::VERSION` returns, for parts of the
 /// interface a kernel may or may not have. A bit is never reused.
