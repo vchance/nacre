@@ -166,15 +166,10 @@ pub fn kmain() -> ! {
 /// waited, and the wait and hold times, of which the percentiles are the upper
 /// ends of the histograms' buckets, powers of two.
 fn report_lock(metrics: &Metrics) {
-    for kind in 0..LOCK_KINDS {
-        let totals = metrics.global_lock_totals(kind);
-        if totals.acquisitions == 0 {
-            continue;
-        }
-        let name = lock_kind_name(kind);
+    let line = |what: &str, name: &str, totals: &LockTotals| {
         let _ = writeln!(
             arch::Console,
-            "global lock, {name}: {} holds, {} waited; wait total {} us, p99 <{} ns; \
+            "{what}{name}: {} holds, {} waited; wait total {} us, p99 <{} ns; \
              hold total {} us, p50 <{} ns, p99 <{} ns",
             totals.acquisitions,
             totals.contended,
@@ -184,6 +179,20 @@ fn report_lock(metrics: &Metrics) {
             LockTotals::percentile(&totals.hold, 50),
             LockTotals::percentile(&totals.hold, 99),
         );
+    };
+    for kind in 0..LOCK_KINDS {
+        let totals = metrics.global_lock_totals(kind);
+        if totals.acquisitions != 0 {
+            line("global lock, ", lock_kind_name(kind), &totals);
+        }
+        let totals = metrics.shared_lock_totals(kind);
+        if totals.acquisitions != 0 {
+            line("global lock shared, ", lock_kind_name(kind), &totals);
+        }
+    }
+    let totals = metrics.budget_lock_totals();
+    if totals.acquisitions != 0 {
+        line("budget locks", "", &totals);
     }
 }
 
