@@ -501,6 +501,7 @@ fn a_map_with_more_ranges_than_extents_loses_no_memory() {
 }
 
 #[test]
+#[cfg_attr(miri, ignore = "2^24 frames: hours under Miri; runs natively")]
 fn every_level_of_the_summaries_finds_the_last_frame() {
     // 2^24 + 3 frames: the bitmap and three levels of counts, the last entries
     // of each part full.
