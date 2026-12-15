@@ -296,18 +296,42 @@ pub struct KernelCounters {
     pub revocation_preemptions: AtomicU64,
 }
 
+/// A counter no model is to interleave: the standard atomic under loom too.
+///
+/// For the global lock's counts only. Nothing is published or decided by them
+/// and no model reads them. As loom's atomics they took the scheduler's models
+/// from seconds to minutes: every hold of the lock writes some after the lock
+/// is let go, which loom interleaves (the models' threads all say they are core
+/// 0, so they meet in one slot), and there are thousands of words to build for
+/// each interleaving.
+type Statistic = core::sync::atomic::AtomicU64;
+
+/// `add` and `get` for a `Statistic`.
+#[inline]
+fn tally(word: &Statistic, n: u64) {
+    if cfg!(feature = "no-metrics") {
+        return;
+    }
+    word.store(word.load(Relaxed).wrapping_add(n), Relaxed);
+}
+
+#[inline]
+fn tallied(word: &Statistic) -> u64 {
+    word.load(Relaxed)
+}
+
 /// What a core has counted of the global lock, for one kind of hold.
 #[repr(C, align(64))]
 pub struct LockSlot {
-    pub acquisitions: AtomicU64,
+    pub acquisitions: Statistic,
     /// Of those, the ones that found the lock held and waited.
-    pub contended: AtomicU64,
-    pub wait_ns: AtomicU64,
-    pub hold_ns: AtomicU64,
+    pub contended: Statistic,
+    pub wait_ns: Statistic,
+    pub hold_ns: Statistic,
     /// The waits and holds by `time_bucket`; an acquisition that did not
     /// wait is in the first bucket of the waits.
-    pub wait: [AtomicU64; BUCKETS],
-    pub hold: [AtomicU64; BUCKETS],
+    pub wait: [Statistic; BUCKETS],
+    pub hold: [Statistic; BUCKETS],
 }
 
 /// Everything one core counts for the scheduler.
@@ -524,12 +548,12 @@ impl LockSlot {
         #[cfg(any(test, feature = "fake"))]
         fn new() -> LockSlot {
             LockSlot {
-                acquisitions: AtomicU64::new(0),
-                contended: AtomicU64::new(0),
-                wait_ns: AtomicU64::new(0),
-                hold_ns: AtomicU64::new(0),
-                wait: array_of!(BUCKETS, AtomicU64::new(0)),
-                hold: array_of!(BUCKETS, AtomicU64::new(0)),
+                acquisitions: Statistic::new(0),
+                contended: Statistic::new(0),
+                wait_ns: Statistic::new(0),
+                hold_ns: Statistic::new(0),
+                wait: array_of!(BUCKETS, Statistic::new(0)),
+                hold: array_of!(BUCKETS, Statistic::new(0)),
             }
         }
     }
@@ -729,15 +753,15 @@ impl Metrics {
             return;
         };
         let slot = &counters.global_lock[kind];
-        add(&slot.acquisitions, 1);
+        tally(&slot.acquisitions, 1);
         let waited = wait_ns.unwrap_or(0);
         if wait_ns.is_some() {
-            add(&slot.contended, 1);
-            add(&slot.wait_ns, waited);
+            tally(&slot.contended, 1);
+            tally(&slot.wait_ns, waited);
         }
-        add(&slot.wait[time_bucket(waited)], 1);
-        add(&slot.hold_ns, hold_ns);
-        add(&slot.hold[time_bucket(hold_ns)], 1);
+        tally(&slot.wait[time_bucket(waited)], 1);
+        tally(&slot.hold_ns, hold_ns);
+        tally(&slot.hold[time_bucket(hold_ns)], 1);
     }
 
     /// What all cores counted of the global lock for `kind`.
@@ -745,13 +769,13 @@ impl Metrics {
         let mut totals = LockTotals::default();
         for counters in self.cores() {
             let slot = &counters.global_lock[kind];
-            totals.acquisitions += get(&slot.acquisitions);
-            totals.contended += get(&slot.contended);
-            totals.wait_ns += get(&slot.wait_ns);
-            totals.hold_ns += get(&slot.hold_ns);
+            totals.acquisitions += tallied(&slot.acquisitions);
+            totals.contended += tallied(&slot.contended);
+            totals.wait_ns += tallied(&slot.wait_ns);
+            totals.hold_ns += tallied(&slot.hold_ns);
             for bucket in 0..BUCKETS {
-                totals.wait[bucket] += get(&slot.wait[bucket]);
-                totals.hold[bucket] += get(&slot.hold[bucket]);
+                totals.wait[bucket] += tallied(&slot.wait[bucket]);
+                totals.hold[bucket] += tallied(&slot.hold[bucket]);
             }
         }
         totals
