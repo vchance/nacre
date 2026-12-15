@@ -75,8 +75,8 @@ pub fn seq_cst_fence() {
 ///
 /// The classes, as `docs/ipc.md` section 4.13 gives them:
 ///
-/// 1. `GLOBAL`: the scheduler's remaining global lock, taken by everything
-///    that is not a plain IPC call.
+/// 1. `WORLD`: the world lock (`world`), a shared mark or exclusive, taken
+///    by everything that is not a plain IPC call.
 /// 2. `TABLE`: a domain's capability table, by domain number.
 /// - `INTERRUPT`: one interrupt line, by its slot, below the tables and above
 ///   the objects: taken alone by a delivery and by `INTERRUPT_ACK` (under a
@@ -89,7 +89,7 @@ pub fn seq_cst_fence() {
 /// 8. `RUNQUEUE`: a core's run queue, by core.
 /// 9. `CONSOLE`: the kernel's output, one whole `WRITE` or log line a time.
 pub mod rank {
-    pub const GLOBAL: u32 = 1 << 16;
+    pub const WORLD: u32 = 1 << 16;
     pub const TABLE: u32 = 2 << 16;
     /// Above every table's index.
     pub const INTERRUPT: u32 = TABLE | 0x8000;
@@ -105,7 +105,7 @@ pub mod rank {
     /// What keeps one core's output whole: taken last, and nothing under it.
     pub const CONSOLE: u32 = 9 << 16;
     /// The frames of an `ALLOCATE` in progress, by thread: taken with the
-    /// global lock held or with nothing held, and nothing under it.
+    /// world lock held or with nothing held, and nothing under it.
     pub const PAGES: u32 = 10 << 16;
 }
 
@@ -287,6 +287,15 @@ macro_rules! array_of {
     };
 }
 pub(crate) use array_of;
+
+/// The rank checker, for a mark that is no `SpinLock` (`world`).
+pub(crate) fn acquire_rank(rank: u32) {
+    held::acquire(rank);
+}
+
+pub(crate) fn release_rank(rank: u32) {
+    held::release(rank);
+}
 
 /// Under loom, locks made while `blocking_locks` holds are loom's own blocking
 /// mutex instead of the ticket lock, for the models that check what is done
