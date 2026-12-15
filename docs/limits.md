@@ -330,6 +330,32 @@ caller, and wants the owner's eye on the "being deleted" state before it is
 built; steps 3 and 4 stand on it (a large object is useless with 16
 mappings of 2 MiB, and the stepped unmap of step 3 is the same cursor).
 
+### Measured at L2 step 1 (2026-12-15)
+
+Master (`6f1b5df`) against step 1 with the x86-64 invalidation change,
+alternating, new run second each time; medians of 5 (host IPC bench) and of 3
+(`scale`, debug kernels, a busy Apple host). Ops/s a core at 1 / 8 cores.
+
+| Measure | master | step 1 |
+|---|---|---|
+| `cargo bench ... ipc_round_trip`, ns (host, fake machine) | 232.4 | 233.7 (+0.6%) |
+| `arm-hvf-8-scale` IPC round trip | 94467 / 57091 | 97828 / 56683 |
+| `arm-hvf-8-scale` `ALLOCATE` 16 pages, own domain | 21888 / 2029 | 22556 / 2174 |
+| `arm-hvf-8-scale` `ALLOCATE` 512 pages, own domain | 2362 / 638 | 2413 / 664 |
+| `arm-hvf-8-scale` map and delete, own domain | 19415 / 1506 | 20097 / 1558 |
+| `arm-hvf-8-scale` create, start and destroy a domain (1 core) | 932 | 887 (-4.8%) |
+| `x86-usb-q35-8-scale` (TCG) IPC round trip | 936 / 1495 | 1042 / 1616 |
+| `x86-usb-q35-8-scale` (TCG) `ALLOCATE` 16 pages, own domain | 334 / 25 | 481 / 199 |
+| `x86-usb-q35-8-scale` (TCG) map and delete, own domain | 318 / 15 | 363 / 132 |
+
+On Arm everything is inside the runs' spread except starting and destroying
+a domain, about 5% slower: a started program is two more memory objects and
+two more mappings. The x86-64 figures are QEMU's emulation, not hardware, and
+are no timing reference; the large gain at 8 cores there was not explained
+(the global linear entries are the likely cause, since they are the only
+x86-only change) and has not been measured on a real machine. The cost the
+change was expected to add, one load a kernel entry, does not show.
+
 ## 5. Capability spaces
 
 Slots stay plain numbers, so no call changes. A domain's table is a radix tree
