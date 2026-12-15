@@ -17,20 +17,28 @@
 //!
 //! **Unmapping.** AArch64 broadcasts the invalidation to every core, so no core
 //! has a translation of the frame when it goes back to sandbox memory. x86-64
-//! forgets it on the core that unmaps, under the current PCID only; a
-//! translation another core, or another PCID, still caches is stale but never
-//! used: the frame was the kernel's and is nobody's now, no kernel code reads
-//! it (a bug that did would have read a free kernel frame before), and if it is
-//! mapped again it is at the same address with the same permissions.
-//! The cost of making that exact on x86-64 (an interrupt to every core and a
-//! wait, with locks held) was judged more than the weakness is worth;
-//! `docs/limits.md` section 3 says so.
+//! has no such instruction. There the entry is global, so the `invlpg` of the
+//! core that unmaps forgets it under every PCID, and the unmap is counted
+//! (`paging::kernel_unmapped`); every other core compares the count with what
+//! it last saw, and forgets all its translations if they differ, when it
+//! comes from a program or from sleep and before it runs a program or takes a
+//! step of kernel work (`process::Cpu::run`, `idle`). So a core other than the
+//! one that unmapped keeps the stale translation at most to the end of the
+//! stretch of kernel code it was in at the time, in which interrupts are
+//! masked and nothing new reaches it from a program. No kernel code reads
+//! the frame through it (a bug that did would have read a free kernel frame
+//! before), and if the frame is mapped again it is at the same address with
+//! the same permissions. Making it exact (an interrupt to every core and a
+//! wait for cores that are in the kernel, with locks held, for each frame
+//! freed) was judged more than that window is worth; `docs/limits.md`
+//! section 3 gives the reasoning, and what the earlier form (no flush on
+//! other cores at all, nor under other PCIDs) left open.
 
 use core::sync::atomic::AtomicU64;
 use core::sync::atomic::Ordering::{Acquire, Relaxed, Release};
 
 use nacre_core::arch::Arch;
-use nacre_core::mm::{BLOCK, Kind, PAGE, index};
+use nacre_core::mm::{BLOCK, PAGE, index};
 
 use crate::arch::{self, paging};
 use crate::frames::{KERNEL, LIMIT};
@@ -108,7 +116,7 @@ fn entry(at: usize) -> &'static AtomicU64 {
 pub fn map(physical: usize) {
     let slot = entry(Hw::linear(physical));
     debug_assert!(slot.load(Relaxed) == 0, "frame mapped in the kernel's half twice");
-    slot.store(paging::leaf_entry(physical, Kind::Data, false), Release);
+    slot.store(paging::grown_entry(physical), Release);
     paging::kernel_mapped();
 }
 

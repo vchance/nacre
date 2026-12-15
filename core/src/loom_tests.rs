@@ -458,6 +458,45 @@ fn shootdown_two_cores_model() {
     assert!((0..3).all(|core| !state.is_running(core, 0)));
 }
 
+/// A core unmaps a frame from the kernel's half where the invalidation is its
+/// own only (x86-64): it clears the entry, then counts. Another core, which
+/// has the translation cached, comes into the kernel (catches up), may use
+/// kernel memory, and catches up again. After a catch-up that began once the
+/// count was made, it holds no translation of the frame: it flushed after the
+/// entry was cleared, so what it walks again is not there.
+#[test]
+fn loom_a_core_that_catches_up_holds_no_translation_of_a_frame_unmapped_before() {
+    use crate::shootdown::KernelUnmaps;
+    loom::model(|| {
+        // The entry (1: mapped), and whether the unmap has been counted.
+        let entry = Arc::new(AtomicUsize::new(1));
+        let counted = Arc::new(AtomicUsize::new(0));
+        let unmaps = Arc::new(KernelUnmaps::new());
+        let other = {
+            let (entry, counted, unmaps) = (entry.clone(), counted.clone(), unmaps.clone());
+            thread::spawn(move || {
+                // What this core's TLB holds of the frame.
+                let mut cached = Some(1);
+                let mut seen = 0;
+                for _ in 0..2 {
+                    let after = counted.load(SeqCst) == 1;
+                    unmaps.catch_up(&mut seen, || cached = None);
+                    if after {
+                        // Kernel code touches the address: a cached
+                        // translation is used, a missing one is walked.
+                        let used = *cached.get_or_insert_with(|| entry.load(SeqCst));
+                        assert_eq!(used, 0, "a translation outlived a catch-up after the unmap");
+                    }
+                }
+            })
+        };
+        entry.store(0, SeqCst);
+        unmaps.unmapped();
+        counted.store(1, SeqCst);
+        other.join().unwrap();
+    });
+}
+
 #[test]
 fn loom_a_shootdown_reaches_every_core_running_a_process() {
     // Three threads that spin make a large space: one forced preemption is

@@ -90,16 +90,9 @@ has any free.
   that a chunk is refused (`new_chunk`). Stage L4 widens the id.
 - The root budget is the sandbox's free pages less a reserve for what the
   kernel makes for nobody (the 32 device claims). The floor is not counted.
-- Invalidation. Arm: `tlbi vaae1is` with the barriers, exact. x86-64: a local
-  `invlpg` only. A remote core may keep the translation of a frame that was
-  freed. That is harmless here, and the reason is worth stating: the kernel
-  never reads a freed kernel frame through it, the same address maps the same
-  frame if it is grown again (linear: `DIRECT + physical`), with the same
-  permissions, and a sandbox frame is never reached through the kernel half
-  except by the window. A stale entry would matter only if a frame could be
-  reused for something the kernel half must not reach, and none is. This is a
-  weaker guarantee than Arm's and a deliberate one; a stage that adds kernel
-  memory of another kind of permission must add a shootdown here.
+- Invalidation. Arm: `tlbi vaae1is` with the barriers, exact. x86-64 has no
+  broadcast invalidation; see "The x86-64 invalidation, reviewed" below for
+  what L1 did, why it was not sound, and what is built now.
 
 Then both kinds come from the same frames, one number per budget is correct
 again, and 1.3 is gone. Sandbox frames are still never mapped in the kernel's
@@ -112,6 +105,59 @@ fixes the pool as it was and fails the way the original fault did), threaded
 isolation tests, a proptest that frames held never exceed what budgets hold,
 a loom model of two cores allocating with the floor empty, the fuzzer's
 accounting, and the boot's `kernel memory grows` check on both architectures.
+
+### The x86-64 invalidation, reviewed (L2, 2026-12-15)
+
+L1 unmapped a grown frame on x86-64 with one `invlpg` on the core that freed
+it, and argued that a stale translation elsewhere was harmless. The review
+for L2 found that argument wrong in two ways.
+
+1. *The frame is reused for what the kernel half must not reach.* A grown
+   frame goes back to the sandbox allocator, and the next `ALLOCATE` may hand
+   it to a program as its memory. Any core that still caches the linear
+   translation then has a kernel-half mapping, writable, of a page of sandbox
+   memory: exactly what docs/no-direct-map.md section 1 exists to prevent (a
+   wild kernel pointer or a speculative gadget reaching sandbox memory). The
+   L1 text said "none is"; a sandbox page is.
+2. *`invlpg` did not even cover the freeing core.* The linear entries were not
+   global, so `invlpg` forgot the translation under the current PCID only. The
+   same core kept it under every other domain's PCID, with no bound in time
+   (PCIDs are kept across switches with no flush).
+
+Nothing reads through such an entry in correct kernel code, so this was a
+weakening of the no-direct-map defence, not a way to corrupt memory by
+itself. It is fixed as follows (`kernel/src/linear.rs`,
+`arch/x86_64/paging.rs`, `core/src/shootdown.rs` `KernelUnmaps`):
+
+- A grown frame's entry is **global** (CR4.PGE is on; the window's entries
+  already were), so the freeing core's `invlpg` forgets it under every PCID.
+- Each unmap is **counted** after the entry is cleared and the local
+  invalidation is done. Every core keeps the count it last caught up with,
+  and compares on its way in from a program, before it runs a program or
+  takes a step of kernel work, and when it wakes from idle. If the count
+  moved it forgets every translation it has, global ones included (CR4.PGE
+  off and on). It reads the count before it flushes, so the flush is after
+  the clearing of every entry the count covers.
+- The cost when nothing was unmapped (nearly always: only grown frames are
+  ever unmapped) is one load of a shared, rarely written word on each kernel
+  entry. A flush costs a core its TLB, once for any number of frames.
+
+What is left open, on purpose: a core that is inside the kernel when another
+core frees a grown frame keeps the stale entry until it next leaves the
+kernel or takes its next step, a hold bounded by docs/realtime.md section 7
+with interrupts masked. In that window the frame may already be a program's.
+Closing it would take an interrupt to every core and a wait for cores that
+are in the kernel, for each kernel frame freed, with locks held, on the path
+of every `release`; the kernel's cores do not take interrupts in kernel code
+at all, so "wait" would mean each core polling at safe points. That was
+judged not worth it: an attacker needs a kernel read or write primitive
+aimed at one address, inside one bounded kernel stretch of another core,
+that it cannot extend. Arm has no such window.
+
+Tests: `tests/cores.rs` `a_core_catches_up_with_kernel_unmaps_once`, the loom
+model `loom_a_core_that_catches_up_holds_no_translation_of_a_frame_unmapped_before`,
+and the boot's `kernel memory grows` check, which on x86-64 now also asserts
+the unmap was counted and that a core that had not seen it flushes once.
 
 ### Measured at L1 (2026-12-15)
 

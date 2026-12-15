@@ -196,6 +196,7 @@ pub fn run_core(scheduler: &Scheduler, core: usize) {
     let mut cpu = Cpu {
         core,
         loaded: None,
+        unmaps: 0,
         current: None,
         slice_end: None,
         armed: None,
@@ -239,6 +240,9 @@ struct Cpu {
     core: usize,
     /// The domain whose tables are active.
     loaded: Option<usize>,
+    /// The count of frames unmapped from the kernel's half that this core has
+    /// caught up with (`paging::forget_kernel_unmaps`).
+    unmaps: u64,
     /// The thread this core holds.
     current: Option<Run<Context>>,
     /// When the slice now running ends, on the clock. A slice starts when a
@@ -344,6 +348,8 @@ impl Cpu {
             self.armed = None;
             let from = arch::now_ns();
             arch::idle();
+            // What was unmapped from the kernel's half while this core slept.
+            arch::paging::forget_kernel_unmaps(&mut self.unmaps);
             per_core().metrics.idle(core, arch::now_ns().saturating_sub(from));
             per_core().wakeups[core].fetch_add(1, Relaxed);
             per_core().queues.idle_leave(core);
@@ -376,6 +382,10 @@ impl Cpu {
         let metrics = scheduler.metrics();
         let run = self.current.as_ref().expect("a thread to run");
         let (id, domain, root) = (run.id(), run.domain, run.root);
+        // Frames other cores unmapped from the kernel's half since this core
+        // last looked are forgotten here, before it runs a program or takes a
+        // step of kernel work (x86-64; `linear`).
+        arch::paging::forget_kernel_unmaps(&mut self.unmaps);
         let stale = per_core().shootdown.enter(core, domain);
         if stale {
             per_core().metrics.shootdown_received(core);
@@ -422,6 +432,9 @@ impl Cpu {
             Some(arch::run(&mut run.context))
         };
         per_core().shootdown.leave(core);
+        // And here, as the core comes from the program: before any kernel
+        // code that a program's arguments steer.
+        arch::paging::forget_kernel_unmaps(&mut self.unmaps);
         // Charged up to the trap, whichever it is.
         let trapped = arch::now_ns();
         if let Some(from) = self.since.replace(trapped) {

@@ -338,12 +338,23 @@ fn growth_check() {
     assert!(!frames::KERNEL.contains(address), "it is not of the floor");
     assert!(crate::linear::is_mapped(address), "a grown frame is not mapped");
     assert!(crate::linear::exercise(address), "a grown frame is not zeroed, or does not hold what is written");
+    let unmaps = arch::paging::kernel_unmaps();
     nacre_core::frames::release::<H>(frame);
     assert_eq!(frames::ALLOCATOR.free_count(), before, "it is the sandbox's again");
     assert!(!crate::linear::is_mapped(address), "a freed frame stays mapped");
+    // Where the invalidation does not reach the other cores (x86-64), the
+    // unmap is counted, and a core that has not seen it forgets everything,
+    // once: as every core does when it next comes into or leaves the kernel.
+    let counted = arch::paging::kernel_unmaps() - unmaps;
+    let mut seen = unmaps;
+    let flushed = arch::paging::forget_kernel_unmaps(&mut seen);
+    let lazy = cfg!(target_arch = "x86_64");
+    assert_eq!((counted, flushed), (u64::from(lazy), lazy), "the unmap is not told to other cores");
+    assert!(!arch::paging::forget_kernel_unmaps(&mut seen), "caught up, and flushed again");
+    let how = if lazy { "counted, and forgotten by a core that catches up" } else { "forgotten on every core at once" };
     let _ = writeln!(
         arch::Console,
-        "kernel memory grows: sandbox frame {address:#x} mapped for the kernel, used, unmapped and given back"
+        "kernel memory grows: sandbox frame {address:#x} mapped for the kernel, used, unmapped and given back; its translation {how}"
     );
 }
 

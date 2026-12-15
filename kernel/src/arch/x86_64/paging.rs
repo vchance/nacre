@@ -4,6 +4,7 @@ use core::arch::asm;
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
 
 use crate::mm::{Kind, Mapper, PAGE, Region, Table};
+use nacre_core::shootdown::KernelUnmaps;
 use crate::raw_cell::RawCell;
 
 use super::{DIRECT, efi, exception, screen, smp};
@@ -92,11 +93,57 @@ pub fn window_flush(at: usize) {
 /// (`crate::linear`): nothing, as a walk of a not-present entry caches nothing.
 pub fn kernel_mapped() {}
 
-/// After clearing that entry: forgets the translation of `at` on this core,
-/// under the current PCID. Another core's, or another PCID's, stays and is
-/// never used (`crate::linear`).
+/// The entry that maps a frame the kernel took from sandbox memory at its
+/// linear address (`crate::linear`): kernel data, and global, so that the
+/// `invlpg` of the core that unmaps it forgets it whichever PCID is current.
+pub fn grown_entry(physical: usize) -> u64 {
+    leaf_entry(physical, Kind::Data, false) | GLOBAL
+}
+
+/// Frames unmapped from the kernel's half, which the other cores have still to
+/// forget: x86-64 has no invalidation that reaches them.
+static KERNEL_UNMAPS: KernelUnmaps = KernelUnmaps::new();
+
+/// After clearing that entry: forgets the translation of `at` on this core
+/// (the entry is global, so under every PCID), and counts the unmap, which
+/// every other core catches up with before it next runs a program and when it
+/// next comes from one or from sleep (`forget_kernel_unmaps`).
 pub fn kernel_unmapped(at: usize) {
     window_flush(at);
+    KERNEL_UNMAPS.unmapped();
+}
+
+/// How many frames have been unmapped from the kernel's half: for the boot
+/// check.
+pub fn kernel_unmaps() -> u64 {
+    KERNEL_UNMAPS.count()
+}
+
+/// Forgets, on this core, the translation of every frame another core has
+/// unmapped from the kernel's half since `seen`, the count this core last
+/// caught up with: all of this core's translations go, the global ones too,
+/// under every PCID (changing CR4.PGE does that). One load when no frame was
+/// unmapped, which is nearly always: only kernel frames taken from sandbox
+/// memory are ever unmapped. Whether it flushed.
+pub fn forget_kernel_unmaps(seen: &mut u64) -> bool {
+    KERNEL_UNMAPS.catch_up(seen, || {
+        // SAFETY: turns global pages off and on again, which forgets every
+        // cached translation; the tables are untouched, so everything is
+        // walked again as it was. Interrupts are masked in the kernel.
+        unsafe {
+            asm!(
+                "mov {t}, cr4",
+                "mov {u}, {t}",
+                "and {u}, {mask}",
+                "mov cr4, {u}",
+                "mov cr4, {t}",
+                t = out(reg) _,
+                u = out(reg) _,
+                mask = in(reg) !(1u64 << 7),
+                options(nostack),
+            );
+        }
+    })
 }
 
 /// Clears the interrupt flag; returns what to give `restore_interrupts`.
