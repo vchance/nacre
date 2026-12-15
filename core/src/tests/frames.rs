@@ -643,8 +643,9 @@ fn a_pool_that_shares_its_range_with_the_bitmaps_shrinks_to_fit() {
 #[test]
 fn cores_churning_across_many_counts_are_never_refused_a_free_frame() {
     // Three counts' worth of frames, of which the threads hold at most half,
-    // so an allocation that answers `None` has hidden a free one.
-    const FRAMES: usize = 3 * 4096;
+    // so an allocation that answers `None` has hidden a free one. Under Miri
+    // only just over one count's worth: draining three takes too long.
+    const FRAMES: usize = if cfg!(miri) { 4096 + 64 } else { 3 * 4096 };
     let (allocator, _) = over(&[(PAGE, (FRAMES + 1) * PAGE)]);
     // Leave a frame here and there: the searches cross many words and counts.
     let mut held = drain(allocator);
