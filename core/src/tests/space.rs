@@ -120,9 +120,10 @@ fn running_out_of_memory_is_reported_not_fatal() {
 }
 
 #[test]
-fn running_out_of_the_kernel_pool_is_reported_and_leaves_sandbox_memory() {
+fn running_out_of_a_fixed_pool_is_reported_and_leaves_sandbox_memory() {
     // A pool of the root and two tables; a page needs three tables.
     let world = World::with_pool(32, 3);
+    world.fix_the_pool();
     let mut space = Space::new().unwrap();
     assert!(space.map(USER_BASE, Kind::Data, |_| {}).is_none());
     assert_eq!(world.kernel_free_count(), 0);
@@ -132,6 +133,24 @@ fn running_out_of_the_kernel_pool_is_reported_and_leaves_sandbox_memory() {
     assert_eq!(world.kernel_free_count(), world.kernel_total());
     // Sandbox memory is still there for anything that needs none of the pool.
     assert!(Fake::frames().allocate::<Fake>().is_some());
+}
+
+/// With the pool empty a table is a frame of sandbox memory, mapped for the
+/// kernel until the space goes.
+#[test]
+fn an_empty_pool_takes_sandbox_frames_for_tables_and_gives_them_back() {
+    let world = World::with_pool(32, 3);
+    let mut space = Space::new().unwrap();
+    assert!(space.map(USER_BASE, Kind::Data, |_| {}).is_some());
+    // The root and two tables from the pool; the third from sandbox memory,
+    // with the page.
+    assert_eq!(world.kernel_free_count(), 0);
+    assert_eq!(world.grown(), 1);
+    assert_eq!(world.free_count(), world.total() - 2);
+    drop(space);
+    assert_eq!(world.kernel_free_count(), world.kernel_total());
+    assert_eq!(world.grown(), 0);
+    assert_eq!(world.free_count(), world.total(), "every frame is back where it came from");
 }
 
 #[test]

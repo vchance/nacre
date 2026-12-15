@@ -122,7 +122,11 @@ pool frames it may hold (docs/limits.md 1.3). What is charged to nobody:
 | The boot checks' one frame | boot | given back at once |
 
 Everything else a program causes (page tables, object chunks,
-page lists) is charged to a budget's kernel pages before or as it is taken.
+page lists) is charged to a budget's pages before or as it is taken, and comes
+from the pool or, when that is empty, from sandbox memory mapped for the
+kernel until it is freed (`docs/limits.md` 3, stage L1: this changes the
+accepted choice of section 3, that sandbox frames are never in the kernel's half; they
+are, one frame at a time, while the kernel holds one as its own).
 
 **The bitmaps** (added 2026-12-14). There is no fixed limit on RAM. Both
 allocators' bitmaps follow the pool, in the same reservation, sized at boot: a

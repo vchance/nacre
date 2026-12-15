@@ -47,8 +47,6 @@ pub struct Rig {
     pub kernel_frames: usize,
     /// Frames the kernel pool had free when the rig was made.
     pub kernel_before: usize,
-    /// Page lists of memory the kernel made, in the pool.
-    pub kernel_lists: usize,
     /// Per thread: the results it was woken with, until it calls again.
     woken: [Option<[u64; 3]>; MAX_THREADS],
     /// Per thread: all eight results of the last answer it was given.
@@ -106,7 +104,6 @@ impl Rig {
             before,
             budgets: Vec::new(),
             kernel_frames: 0,
-            kernel_lists: 0,
             woken: [None; MAX_THREADS],
             answers: [[0; WORDS]; MAX_THREADS],
             core: 0,
@@ -135,7 +132,7 @@ impl Rig {
 
     /// A budget of `pages`, the kernel's.
     pub fn budget(&mut self, pages: usize) -> ObjectId {
-        let id = self.kept(Object::budget(pages, pages));
+        let id = self.kept(Object::budget(pages));
         self.budgets.push(id);
         id
     }
@@ -159,7 +156,6 @@ impl Rig {
 
     pub fn memory(&mut self, pages: usize) -> ObjectId {
         self.kernel_frames += Object::<Fake>::memory_cost(pages);
-        self.kernel_lists += Object::<Fake>::MEMORY_KERNEL;
         self.kept(Object::memory(pages, None).expect("memory"))
     }
 
@@ -473,13 +469,16 @@ impl Rig {
             - self.world.kernel_free_count()
     }
 
-    /// Frames of the kernel pool in use since the rig was made.
+    /// Frames of the kernel pool (the floor) in use since the rig was made.
     pub fn pool_used(&self) -> usize {
         self.kernel_before - self.world.kernel_free_count()
     }
 
-    pub fn kernel_left(&self, budget: ObjectId) -> usize {
-        self.scheduler.global().objects.kernel_left(budget)
+    /// Frames of sandbox memory in use since the rig was made, whether
+    /// programs map them or the kernel took them for its own use because the
+    /// pool was empty.
+    pub fn sandbox_used(&self) -> usize {
+        self.before - self.world.free_count()
     }
 
     pub fn exists(&self, object: ObjectId) -> bool {
@@ -499,7 +498,6 @@ impl Rig {
             assert_eq!(domain.charged, domain.space.frame_count());
         }
         let mut paid = -(ahead as isize);
-        let mut kernel_paid = 0usize;
         let mut chunks = 0usize;
         // A budget may be listed twice; one that is gone finds nothing.
         let mut budgets: Vec<_> = self.budgets.to_vec();
@@ -509,20 +507,12 @@ impl Rig {
             if let Some(Account {
                 left,
                 total,
-                kernel_left,
-                kernel_total,
                 parent,
                 ..
             }) = global.objects.get(id).and_then(Object::account)
             {
                 assert!(left <= total, "a budget holds more than it was given");
-                assert!(kernel_left <= kernel_total, "as above, of the pool");
                 paid += (total - left) as isize;
-                kernel_paid = kernel_paid.wrapping_add(kernel_total - kernel_left);
-                if parent.is_some() {
-                    // Its total was taken from its parent's left.
-                    kernel_paid = kernel_paid.wrapping_sub(kernel_total);
-                }
                 if parent.is_some() {
                     // Its total is not frames, but pages its parent gave away.
                     paid -= total as isize;
@@ -538,12 +528,13 @@ impl Rig {
             paid as usize + kernel + self.kernel_frames,
             "frames in use differ from what budgets paid for"
         );
-        // And the same of the pool: what is held of it is what budgets were
-        // charged for it, plus what the kernel made for itself.
-        assert_eq!(
-            self.pool_used(),
-            kernel_paid + kernel + self.kernel_lists,
-            "pool frames in use differ from what budgets paid for"
+        // And one pool: the frames of sandbox memory in use are all covered
+        // by pages that budgets were charged (the floor of the kernel pool
+        // holds some of the kernel's frames, at no page of sandbox memory), so
+        // a budget with pages left can always get a frame.
+        assert!(
+            self.sandbox_used() <= paid as usize + kernel + self.kernel_frames,
+            "sandbox frames in use exceed what budgets paid for"
         );
     }
 }

@@ -16,9 +16,26 @@ pub trait Arch: 'static + Send + Sync {
     /// maps only its image, the kernel pool, device registers and the windows.
     fn linear(physical: usize) -> usize;
 
-    /// Where the kernel sees `physical`, a frame of the kernel pool, which it
-    /// keeps mapped. Debug builds refuse any other frame.
+    /// Where the kernel sees `physical`, a frame it has: one of the kernel
+    /// pool (the floor), which it keeps mapped, or one it took from sandbox
+    /// memory with `kernel_map` and has not given back. Debug builds refuse any
+    /// other frame.
     fn kernel_virt(physical: usize) -> usize;
+
+    /// Maps `physical`, a frame of sandbox memory the caller has claimed, at
+    /// its linear address in the kernel's half, writable data, never
+    /// executable. The tables that hold the entry exist already (they were
+    /// made at boot for all of RAM), so this writes one entry, which nobody
+    /// else writes: no lock, no allocation. Makes the entry visible to every
+    /// core's table walker before it returns.
+    fn kernel_map(physical: usize);
+
+    /// Removes the mapping `kernel_map` made, and forgets translations of it:
+    /// on every core on AArch64 (a broadcast invalidation); on this core on
+    /// x86-64, where another core's stale translation is harmless (nothing
+    /// reads the frame through it, and any new mapping of the frame is at the
+    /// same address with the same permissions; `docs/limits.md` section 3).
+    fn kernel_unmap(physical: usize);
 
     /// Runs `f` with a pointer to the `PAGE` bytes of `physical`, a sandbox
     /// frame, mapped in this core's window slot `slot` (0 or 1) for as long as

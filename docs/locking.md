@@ -154,7 +154,10 @@ nearest group with room. So:
   one shared write per 64 KiB zeroed.
 
 The kernel pool (page tables, object chunks, page lists) is the same allocator
-with its own bitmap and the same per-core cursors.
+with its own bitmap and the same per-core cursors. Its bitmap covers all of RAM;
+only the floor is free in it, and when the floor is empty `take` claims a
+sandbox frame, maps it and zeroes it (`docs/limits.md` 3). Its cost is the
+sandbox's `claim` plus one entry written.
 
 ### 3.4 Per-core page caches: not yet
 
@@ -381,8 +384,9 @@ is wholly before a `DESTROY` or sees the flag.
 the entry; the owner is held by a reference of its own until the refund is done,
 and the entry's object (and with it the memory's frames) is dropped, and an
 emptied chunk's frame freed, **before** the refund. That ordering keeps the
-guarantee of section 3.2's "kernel pages" exact: no core is told it has pool
-pages that are not yet free. A refund to a parent is a new hold after the child's
+guarantee of section 3.2 exact (since stage L1 of docs/limits.md the count is
+pages only): no core is told it has pages that are not yet free, and a grown
+kernel frame goes back to the sandbox before the refund. A refund to a parent is a new hold after the child's
 is let go.
 
 **Ids.** A chunk's number is the number of its frame in the kernel pool; a bit a
@@ -396,7 +400,7 @@ alone, and a budget's first object costs one page, not two, once in 512 chunks.
 | Call | Takes | Why it is safe against other shared calls and against IPC |
 |---|---|---|
 | `CREATE` | own table; the budget's lock once (charge for the chunk if new, place the object); the pool for a new chunk; an endpoint, notification or reply slot (atomic bitmap); one tree node (atomic bitmap); its own counter of ids | the slot and the node are claimed by an atomic and are nobody's until the capability is in the table; the IPC path reaches a slot only through a capability, and the new one is not yet anywhere; a count of receivers is raised while the table is held, for a new endpoint only; exclusive calls are kept out by the world lock |
-| `SPLIT` | own table; the parent's lock once (share computed, charge, child placed with its depth, kernel pages granted); tree node | the share is computed under the parent's lock, so another charge cannot change it between the choice and the charge |
+| `SPLIT` | own table; the parent's lock once (charge, child placed with its depth); tree node | one charge under the parent's lock; no share is computed (stage L1 of docs/limits.md removed the kernel pages) |
 | `ALLOCATE`, first step | own table; the budget's lock once for the whole cost; a reference to the budget; the thread's `making` lock | two allocations from one budget are separate by what each charged; the reference stops the budget being freed under the record |
 | later steps and the record | the thread's `making` lock alone; then (shared, own table) the budget's lock once to place the object (`place_charged`, the pages already charged), tree node | no frame is free while zeroed (stage 1's rule); the object appears with all its pages or not at all |
 | `ALLOCATE` cancelled (`REVOKE`, `DESTROY`, the thread's end) | exclusive: the `making` lock, then frames freed, then refund | as stage 1 |

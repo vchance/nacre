@@ -8,13 +8,14 @@
 //! budget and nothing anyone else depends on. A chunk is freed, and its page
 //! refunded, when its last object goes.
 //!
-//! A budget counts two things. Its **pages** are what it may have the kernel
-//! use for it. Its **kernel pages** are how many of those may come from the
-//! kernel pool, which is much smaller than the rest of memory: a chunk, a
-//! page table or a memory object's page list is charged to both,
-//! and a page a program maps only to the first. Both are split down the tree
-//! and come back together, so the pool frames held for programs never exceed
-//! what their budgets were given of the pool (`docs/limits.md` 1.3).
+//! A budget counts one thing: its **pages**, what it may have the kernel use
+//! for it, whether the frame is one a program maps or one the kernel uses for
+//! the program (a chunk, a page table, a memory object's page list). The kernel
+//! pool is only where such a frame comes from first: when it is empty a kernel
+//! object takes a frame of sandbox memory and maps it (`frames`,
+//! `docs/limits.md` section 3). So the frames held for a budget, of either
+//! kind, never exceed the pages it was given of the one pool of memory, and one
+//! budget cannot take memory another was given.
 //!
 //! A chunk's number is its frame's number in the kernel pool, so finding an
 //! object is arithmetic: there is no directory to lock or to pay for, and
@@ -85,7 +86,7 @@
 //!   through an id that some counted capability, mapping, chunk or handle
 //!   holds, so nothing can look up an object whose last reference is being
 //!   dropped, and whoever drops it has the entry to itself.
-//! * **A budget's lock** guards its `left` and `kernel_left`, its list of the
+//! * **A budget's lock** guards its `left`, its list of the
 //!   chunks it paid for, which of their places are taken, and where it has
 //!   room. The kernel's own chunks have a lock of their own. It is a leaf: at
 //!   most one is held, nothing ranked is taken under it (the rank checker sees
@@ -187,15 +188,12 @@ pub enum Object<A: Arch> {
     /// Pages of memory that holders with the spend right may have the kernel
     /// use for them: `left` of `total`. A budget split from a `parent` gives
     /// its total back to it when destroyed, by which time everything charged
-    /// to it has been freed. `kernel_left` of `kernel_total` are the same for
-    /// frames of the kernel pool, which are counted in both.
+    /// to it has been freed.
     /// The counts change under the budget's lock (see the module comment);
     /// `account` reads them.
     Budget {
         left: Count,
         total: Count,
-        kernel_left: Count,
-        kernel_total: Count,
         parent: Option<ObjectId>,
         /// How many splits from a budget the kernel made: at most
         /// `abi::budget::MAX_DEPTH`.
@@ -212,8 +210,6 @@ pub enum Object<A: Arch> {
 pub struct Account {
     pub left: usize,
     pub total: usize,
-    pub kernel_left: usize,
-    pub kernel_total: usize,
     pub parent: Option<ObjectId>,
     pub depth: u8,
     pub dying: bool,
@@ -301,31 +297,23 @@ impl<A: Arch> Object<A> {
         count + 1
     }
 
-    /// How many of `memory_cost` are from the kernel pool: the list.
-    pub const MEMORY_KERNEL: usize = 1;
-
-    /// A budget of `pages`, of which `kernel` may be frames of the kernel pool.
-    pub fn budget(pages: usize, kernel: usize) -> Self {
+    /// A budget of `pages`.
+    pub fn budget(pages: usize) -> Self {
         Object::Budget {
             left: Count::new(pages),
             total: Count::new(pages),
-            kernel_left: Count::new(kernel),
-            kernel_total: Count::new(kernel),
             parent: None,
             depth: 0,
             dying: AtomicBool::new(false),
         }
     }
 
-    /// A budget of `pages` pages and no kernel pages, a child of `parent`, at
-    /// `depth`: for tests that make one by hand.
+    /// A budget of `pages` pages, a child of `parent`, at `depth`: for tests that make one by hand.
     #[cfg(any(test, feature = "fake"))]
     pub fn child_budget(pages: usize, parent: ObjectId, depth: u8) -> Self {
         Object::Budget {
             left: Count::new(pages),
             total: Count::new(pages),
-            kernel_left: Count::new(0),
-            kernel_total: Count::new(0),
             parent: Some(parent),
             depth,
             dying: AtomicBool::new(false),
@@ -338,16 +326,12 @@ impl<A: Arch> Object<A> {
             Object::Budget {
                 left,
                 total,
-                kernel_left,
-                kernel_total,
                 parent,
                 depth,
                 dying,
             } => Some(Account {
                 left: left.load(Relaxed),
                 total: total.load(Relaxed),
-                kernel_left: kernel_left.load(Relaxed),
-                kernel_total: kernel_total.load(Relaxed),
                 parent: *parent,
                 depth: *depth,
                 dying: dying.load(Relaxed),
@@ -758,7 +742,7 @@ impl<A: Arch> Objects<A> {
                 paid_by(&entry.object).is_none_or(|b| Some(b) == owner),
                 "charged to another than paid for its chunk"
             );
-            let (pages, kernel) = if refunds { cost_of(&entry.object) } else { (0, 0) };
+            let pages = if refunds { cost_of(&entry.object) } else { 0 };
             // Take the entry out, under the owner's lock. The owner is kept
             // alive until it has been paid back: by the chunk's reference to it
             // if that goes with the chunk, else by one more taken here.
@@ -780,7 +764,7 @@ impl<A: Arch> Objects<A> {
                 } else {
                     self.set_room(owner, Some(number));
                 }
-                let owes = emptied || (pages, kernel) != (0, 0);
+                let owes = emptied || pages != 0;
                 if !emptied && owes {
                     if let Some(budget) = owner {
                         self.hold(budget);
@@ -788,21 +772,10 @@ impl<A: Arch> Objects<A> {
                 }
                 (entry.object, emptied, owner.filter(|_| owes))
             };
-            if let Some(Account {
-                left,
-                total,
-                kernel_left,
-                kernel_total,
-                ..
-            }) = object.account()
-            {
+            if let Some(Account { left, total, .. }) = object.account() {
                 // Everything charged to it holds a reference, directly or
                 // through its chunk, so has been freed and refunded by now.
                 assert_eq!(left, total, "budget destroyed with pages still charged");
-                assert_eq!(
-                    kernel_left, kernel_total,
-                    "budget destroyed with kernel pages still charged"
-                );
             }
             // Dropping it frees its pages, and the frame goes, **before**
             // either is refunded.
@@ -812,8 +785,8 @@ impl<A: Arch> Objects<A> {
             }
             if let Some(budget) = held_owner {
                 let chunk_page = usize::from(emptied);
-                if (pages, kernel) != (0, 0) || emptied {
-                    self.refund_with(meter, budget, pages + chunk_page, kernel + chunk_page);
+                if pages != 0 || emptied {
+                    self.refund_with(meter, budget, pages + chunk_page);
                 }
                 next = Some(budget);
             }
@@ -821,19 +794,17 @@ impl<A: Arch> Objects<A> {
         gone
     }
 
-    /// Charges `budget` for `cost` pages, `kernel` of them of the kernel pool,
-    /// then creates the object `make` returns, in a chunk `budget` paid for,
-    /// which keeps a reference to it. A new chunk costs `budget` a page more,
-    /// of the pool. Everything is undone on failure. `make` runs under the
+    /// Charges `budget` for `cost` pages, then creates the object `make`
+    /// returns, in a chunk `budget` paid for, which keeps a reference to it. A
+    /// new chunk costs `budget` a page more. Everything is undone on failure. `make` runs under the
     /// budget's lock, so does nothing that takes long.
     pub fn create_charged(
         &self,
         budget: ObjectId,
         cost: usize,
-        kernel: usize,
         make: impl FnOnce(ObjectId) -> Option<Object<A>>,
     ) -> Result<Handle, ChargeError> {
-        self.create_charged_with(None, budget, cost, kernel, make)
+        self.create_charged_with(None, budget, cost, make)
     }
 
     pub fn create_charged_with(
@@ -841,15 +812,14 @@ impl<A: Arch> Objects<A> {
         meter: Option<Meter>,
         budget: ObjectId,
         cost: usize,
-        kernel: usize,
         make: impl FnOnce(ObjectId) -> Option<Object<A>>,
     ) -> Result<Handle, ChargeError> {
         let held = self.lock_budget(budget, meter).ok_or(ChargeError::NoMemory)?;
-        if !self.take(budget, cost, kernel) {
+        if !self.take(budget, cost) {
             return Err(ChargeError::NoMemory);
         }
         let Some(object) = make(budget) else {
-            self.put_back(budget, cost, kernel);
+            self.put_back(budget, cost);
             return Err(ChargeError::NoMemory);
         };
         match self.place(Some(budget), object) {
@@ -858,13 +828,13 @@ impl<A: Arch> Objects<A> {
                 drop(held);
                 // Frees its frames before they are refunded.
                 drop(object);
-                self.refund_with(meter, budget, cost, kernel);
+                self.refund_with(meter, budget, cost);
                 Err(ChargeError::NoMemory)
             }
         }
     }
 
-    /// As `create_charged`, for an object whose `cost` and `kernel` `budget`
+    /// As `create_charged`, for an object whose `cost` `budget`
     /// has been charged already (an `ALLOCATE`'s): in one hold of the lock, so
     /// that no other charge comes between. On failure they are refunded.
     pub fn place_charged(
@@ -872,7 +842,6 @@ impl<A: Arch> Objects<A> {
         meter: Option<Meter>,
         budget: ObjectId,
         cost: usize,
-        kernel: usize,
         object: Object<A>,
     ) -> Result<Handle, ChargeError> {
         let held = self.lock_budget(budget, meter).ok_or(ChargeError::NoMemory)?;
@@ -881,48 +850,37 @@ impl<A: Arch> Objects<A> {
             Err(object) => {
                 drop(held);
                 drop(object);
-                self.refund_with(meter, budget, cost, kernel);
+                self.refund_with(meter, budget, cost);
                 Err(ChargeError::NoMemory)
             }
         }
     }
 
-    /// `SPLIT`: moves `pages` of budget `parent` to a new budget split from it,
-    /// and `share(left, kernel_left)` of its kernel pages (of what it had
-    /// before the split), at most what it has left after. One hold of the
-    /// parent's lock, so the two counts move together and no other charge sees
-    /// them half moved.
+    /// `SPLIT`: moves `pages` of budget `parent` to a new budget split from it.
+    /// One hold of the parent's lock, so no other charge sees the pages half
+    /// moved.
     pub fn split(
         &self,
         meter: Option<Meter>,
         parent: ObjectId,
         pages: usize,
-        share: impl FnOnce(usize, usize) -> usize,
     ) -> Result<Handle, ChargeError> {
         let _held = self.lock_budget(parent, meter).ok_or(ChargeError::NoMemory)?;
         let account = self.get(parent).and_then(Object::account).expect("locked");
-        let share = share(account.left, account.kernel_left);
-        if !self.take(parent, pages, 0) {
+        if !self.take(parent, pages) {
             return Err(ChargeError::NoMemory);
         }
         let child = Object::Budget {
             left: Count::new(pages),
             total: Count::new(pages),
-            kernel_left: Count::new(0),
-            kernel_total: Count::new(0),
             parent: Some(parent),
             depth: account.depth + 1,
             dying: AtomicBool::new(false),
         };
         match self.place(Some(parent), child) {
-            Ok(id) => {
-                // After the chunk the new budget may have needed, so that the
-                // split itself never fails for want of what it gives away.
-                self.grant_locked(parent, id, share);
-                Ok(Handle::new(id))
-            }
+            Ok(id) => Ok(Handle::new(id)),
             Err(_) => {
-                self.put_back(parent, pages, 0);
+                self.put_back(parent, pages);
                 Err(ChargeError::NoMemory)
             }
         }
@@ -987,11 +945,10 @@ impl<A: Arch> Objects<A> {
         })
     }
 
-    /// Takes `pages` from a budget, `kernel` of them from what it may have of
-    /// the kernel pool. False, taking nothing, if it lacks either or is being
-    /// destroyed.
-    pub fn charge(&self, budget: ObjectId, pages: usize, kernel: usize) -> bool {
-        self.charge_with(None, budget, pages, kernel)
+    /// Takes `pages` from a budget. False, taking nothing, if it lacks them or
+    /// is being destroyed.
+    pub fn charge(&self, budget: ObjectId, pages: usize) -> bool {
+        self.charge_with(None, budget, pages)
     }
 
     pub fn charge_with(
@@ -999,17 +956,16 @@ impl<A: Arch> Objects<A> {
         meter: Option<Meter>,
         budget: ObjectId,
         pages: usize,
-        kernel: usize,
     ) -> bool {
         let Some(_held) = self.lock_budget(budget, meter) else {
             return false;
         };
-        self.take(budget, pages, kernel)
+        self.take(budget, pages)
     }
 
     /// Gives back what `charge` took.
-    pub fn refund(&self, budget: ObjectId, pages: usize, kernel: usize) {
-        self.refund_with(None, budget, pages, kernel);
+    pub fn refund(&self, budget: ObjectId, pages: usize) {
+        self.refund_with(None, budget, pages);
     }
 
     pub fn refund_with(
@@ -1017,19 +973,10 @@ impl<A: Arch> Objects<A> {
         meter: Option<Meter>,
         budget: ObjectId,
         pages: usize,
-        kernel: usize,
     ) {
         if let Some(_held) = self.lock_budget(budget, meter) {
-            self.put_back(budget, pages, kernel);
+            self.put_back(budget, pages);
         }
-    }
-
-    /// Moves up to `kernel` of the kernel pages left in `parent` to `child`, a
-    /// budget just split from it that has none: they come back when it is
-    /// destroyed.
-    pub fn grant_kernel(&self, parent: ObjectId, child: ObjectId, kernel: usize) {
-        let _held = self.lock_budget(parent, None).expect("not a budget");
-        self.grant_locked(parent, child, kernel);
     }
 
     /// What is left in a budget; 0 for anything else.
@@ -1037,13 +984,6 @@ impl<A: Arch> Objects<A> {
         self.get(budget)
             .and_then(Object::account)
             .map_or(0, |a| a.left)
-    }
-
-    /// How many kernel pages are left in a budget; 0 for anything else.
-    pub fn kernel_left(&self, budget: ObjectId) -> usize {
-        self.get(budget)
-            .and_then(Object::account)
-            .map_or(0, |a| a.kernel_left)
     }
 
     fn chunk(&self, number: usize) -> Option<&Chunk<A>> {
@@ -1094,59 +1034,25 @@ impl<A: Arch> Objects<A> {
     /// `charge`, with the budget's lock held: the dying flags are read under
     /// it, so a charge either finished before a `DESTROY` looked for what the
     /// budget paid for, or sees the flag.
-    fn take(&self, budget: ObjectId, pages: usize, kernel: usize) -> bool {
-        debug_assert!(kernel <= pages, "a kernel page is a page");
+    fn take(&self, budget: ObjectId, pages: usize) -> bool {
         if self.doomed(budget) {
             return false;
         }
-        let Some(Object::Budget {
-            left, kernel_left, ..
-        }) = self.get(budget)
-        else {
+        let Some(Object::Budget { left, .. }) = self.get(budget) else {
             return false;
         };
-        let (l, k) = (left.load(Relaxed), kernel_left.load(Relaxed));
-        if l < pages || k < kernel {
+        let l = left.load(Relaxed);
+        if l < pages {
             return false;
         }
         left.store(l - pages, Relaxed);
-        kernel_left.store(k - kernel, Relaxed);
         true
     }
 
     /// `refund`, with the budget's lock held.
-    fn put_back(&self, budget: ObjectId, pages: usize, kernel: usize) {
-        if let Some(Object::Budget {
-            left, kernel_left, ..
-        }) = self.get(budget)
-        {
+    fn put_back(&self, budget: ObjectId, pages: usize) {
+        if let Some(Object::Budget { left, .. }) = self.get(budget) {
             left.store(left.load(Relaxed) + pages, Relaxed);
-            kernel_left.store(kernel_left.load(Relaxed) + kernel, Relaxed);
-        }
-    }
-
-    /// `grant_kernel`, with the parent's lock held.
-    fn grant_locked(&self, parent: ObjectId, child: ObjectId, kernel: usize) {
-        let kernel = kernel.min(self.kernel_left(parent));
-        if let Some(Object::Budget {
-            kernel_left,
-            kernel_total,
-            parent: of,
-            ..
-        }) = self.get(child)
-        {
-            assert!(
-                *of == Some(parent) && kernel_total.load(Relaxed) == 0,
-                "not a budget just split from this one"
-            );
-            // Nobody else has the child's id yet.
-            kernel_left.store(kernel, Relaxed);
-            kernel_total.store(kernel, Relaxed);
-        } else {
-            panic!("not a budget");
-        }
-        if let Some(Object::Budget { kernel_left, .. }) = self.get(parent) {
-            kernel_left.store(kernel_left.load(Relaxed) - kernel, Relaxed);
         }
     }
 
@@ -1209,7 +1115,7 @@ impl<A: Arch> Objects<A> {
     /// With `owner`'s lock held.
     fn new_chunk(&self, owner: Option<ObjectId>) -> Option<usize> {
         if let Some(budget) = owner {
-            if !self.take(budget, 1, 1) {
+            if !self.take(budget, 1) {
                 return None;
             }
         }
@@ -1219,12 +1125,21 @@ impl<A: Arch> Objects<A> {
         let pool = Self::pool();
         let Some(frame) = pool.allocate::<A>() else {
             if let Some(budget) = owner {
-                self.put_back(budget, 1, 1);
+                self.put_back(budget, 1);
             }
             return None;
         };
         assert!(frame.class() == Class::Kernel);
         let number = pool.index_of(frame.address()).expect("a frame of the pool");
+        // The place of an object is a chunk's number times `PER_CHUNK`, which
+        // must fit an `ObjectId`: the number is a frame's index in all of RAM.
+        if (number + 1) * PER_CHUNK >= DEAD.index() {
+            crate::frames::release::<A>(frame);
+            if let Some(budget) = owner {
+                self.put_back(budget, 1);
+            }
+            return None;
+        }
         let at = A::kernel_virt(frame.address()) as *mut Chunk<A>;
         // SAFETY: the frame is ours alone, mapped at `at`, zeroed, and large and
         // aligned enough for a chunk (checked above). The places need no
@@ -1255,7 +1170,7 @@ impl<A: Arch> Objects<A> {
         let at = A::kernel_virt(address) as *mut Chunk<A>;
         // SAFETY: the chunk is empty and untagged, so it is the caller's alone.
         unsafe { core::ptr::drop_in_place(&raw mut (*at).occupied) };
-        pool.give_back(address);
+        crate::frames::release_kernel::<A>(address);
     }
 
     /// Puts chunk `number`, new, first in the list of `budget`'s, whose lock is
@@ -1292,20 +1207,12 @@ impl<A: Arch> Objects<A> {
     }
 }
 
-/// The pages, and kernel pages, an object was charged for, apart from its place
-/// in a chunk.
-fn cost_of<A: Arch>(object: &Object<A>) -> (usize, usize) {
+/// The pages an object was charged for, apart from its place in a chunk.
+fn cost_of<A: Arch>(object: &Object<A>) -> usize {
     match object {
-        Object::Memory { pages, .. } => (
-            Object::<A>::memory_cost(pages.len()),
-            Object::<A>::MEMORY_KERNEL,
-        ),
-        Object::Budget {
-            total,
-            kernel_total,
-            ..
-        } => (total.load(Relaxed), kernel_total.load(Relaxed)),
-        _ => (0, 0),
+        Object::Memory { pages, .. } => Object::<A>::memory_cost(pages.len()),
+        Object::Budget { total, .. } => total.load(Relaxed),
+        _ => 0,
     }
 }
 
@@ -1335,10 +1242,9 @@ impl<A: Arch> Objects<A> {
         &self,
         budget: ObjectId,
         cost: usize,
-        kernel: usize,
         make: impl FnOnce(ObjectId) -> Option<Object<A>>,
     ) -> Result<ObjectId, ChargeError> {
-        self.create_charged(budget, cost, kernel, make)
+        self.create_charged(budget, cost, make)
             .map(|handle| self.forget_count(handle))
     }
 
@@ -1347,9 +1253,8 @@ impl<A: Arch> Objects<A> {
         &self,
         parent: ObjectId,
         pages: usize,
-        share: impl FnOnce(usize, usize) -> usize,
     ) -> Result<ObjectId, ChargeError> {
-        self.split(None, parent, pages, share)
+        self.split(None, parent, pages)
             .map(|handle| self.forget_count(handle))
     }
 

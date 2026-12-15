@@ -925,6 +925,9 @@ mod machine {
         pub(super) static CORE: std::cell::Cell<usize> = std::cell::Cell::new(0);
     }
     static KERNEL: Mutex<Option<&'static FrameAllocator>> = Mutex::new(None);
+    /// Sandbox frames the kernel has mapped (`kernel_map`).
+    static MAPPED: Mutex<std::collections::BTreeSet<usize>> =
+        Mutex::new(std::collections::BTreeSet::new());
     /// Frames in the kernel pool, after the sandbox ones.
     const POOL: usize = 128;
     /// Processes made runnable: (core, process, the results they run with).
@@ -957,6 +960,11 @@ mod machine {
         FRESH_FROM + core as u64 * FRESH_EACH + used
     }
 
+    /// Sandbox frames the kernel has taken and not given back.
+    pub fn grown() -> usize {
+        MAPPED.lock().unwrap().len()
+    }
+
     pub fn advance(ns: u64) {
         NOW.fetch_add(ns, SeqCst);
     }
@@ -968,7 +976,10 @@ mod machine {
     /// An allocator of `frames` frames from frame `first`, all free.
     fn allocator(class: Class, first: usize, frames: usize) -> &'static FrameAllocator {
         let mut extents = Extents::new();
-        extents.add(first * PAGE, (first + frames) * PAGE);
+        // The kernel's covers all memory, as the machine's does, to take
+        // sandbox frames from when its pool is out.
+        let from = if class == Class::Kernel { 0 } else { first };
+        extents.add(from * PAGE, (first + frames) * PAGE);
         // The pool's tags are wanted only for the pool, and cost loom a word
         // each.
         let tags = if class == Class::Kernel { extents.tag_words() } else { 0 };
@@ -985,6 +996,12 @@ mod machine {
 
     /// A fresh machine: all its memory free, nothing queued or asked for.
     pub fn reset() {
+        reset_with_pool(POOL);
+    }
+
+    /// As `reset`, the kernel pool being `pool` frames: when they are gone it
+    /// takes sandbox frames.
+    pub fn reset_with_pool(pool: usize) {
         let base = *MEMORY.get_or_init(|| {
             let pages: Vec<Page> = (0..FRAMES + POOL).map(|_| Page([0; PAGE])).collect();
             let base = pages.as_ptr() as usize;
@@ -993,7 +1010,8 @@ mod machine {
         });
         let _ = base;
         *ALLOCATOR.lock().unwrap() = Some(allocator(Class::Sandbox, 0, FRAMES));
-        *KERNEL.lock().unwrap() = Some(allocator(Class::Kernel, FRAMES, POOL));
+        *KERNEL.lock().unwrap() = Some(allocator(Class::Kernel, FRAMES, pool));
+        MAPPED.lock().unwrap().clear();
         RUNS.lock().unwrap().clear();
         DEADLINES.lock().unwrap().clear();
         for used in &FRESH {
@@ -1015,8 +1033,13 @@ mod machine {
             f(Self::linear(physical) as *mut u8)
         }
         fn kernel_virt(physical: usize) -> usize {
-            assert!(Self::kernel_frames().contains(physical), "not in the kernel pool");
             Self::linear(physical)
+        }
+        fn kernel_map(physical: usize) {
+            MAPPED.lock().unwrap().insert(physical);
+        }
+        fn kernel_unmap(physical: usize) {
+            assert!(MAPPED.lock().unwrap().remove(&physical), "unmapped but not mapped");
         }
         fn frames() -> &'static FrameAllocator {
             ALLOCATOR.lock().unwrap().expect("no machine")
@@ -1238,11 +1261,19 @@ fn queued(p: usize) -> Vec<[u64; WORDS]> {
 
 /// A scheduler on the machine, with a budget and an endpoint made by the kernel.
 fn world() -> (Arc<Sched>, ObjectId, ObjectId) {
-    machine::reset();
+    world_with_pool(None)
+}
+
+/// As `world`, with a kernel pool of `pool` frames if given.
+fn world_with_pool(pool: Option<usize>) -> (Arc<Sched>, ObjectId, ObjectId) {
+    match pool {
+        Some(pool) => machine::reset_with_pool(pool),
+        None => machine::reset(),
+    }
     // These models check what the kernel does under its locks, not the lock:
     // see `blocking_locks`.
     let s = blocking_locks(|| Arc::new(Sched::new()));
-    let budget = s.create_unowned(Object::budget(1_000, 1_000));
+    let budget = s.create_unowned(Object::budget(1_000));
     let endpoint = s.create_unowned(Object::endpoint());
     (s, budget, endpoint)
 }
@@ -1486,7 +1517,7 @@ fn loom_a_signal_racing_a_wait_on_two_cores() {
     check_big(|| {
         machine::reset();
         let s = blocking_locks(|| Arc::new(Sched::new()));
-        let budget = s.create_unowned(Object::budget(1_000, 1_000));
+        let budget = s.create_unowned(Object::budget(1_000));
         let notification = s.create_unowned(Object::notification());
         let a = s.spawn_bare("a", &[(notification, rights::SIGNAL)], budget).unwrap();
         let b = s.spawn_bare("b", &[(notification, rights::WAIT)], budget).unwrap();
@@ -2678,6 +2709,37 @@ fn loom_the_end_of_a_domain_racing_its_allocation() {
     });
 }
 
+/// As `loom_two_allocations_from_one_budget`, with the kernel's pool so small
+/// that the page lists and the chunk are frames the kernel takes from sandbox
+/// memory, as two cores do at once: both are made, each frame is one core's,
+/// and the budget is charged for exactly what it holds.
+#[test]
+fn loom_two_allocations_when_the_pool_is_empty_take_sandbox_frames() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    check_big_shallow(|| {
+        let (s, budget, _) = world_with_pool(Some(3));
+        let m = s.spawn_bare("m", &[], budget).unwrap();
+        let x = s.spawn_bare("x", &[], budget).unwrap();
+        let sub = made(&s, m, call::SPLIT, [abi::BUDGET_SLOT as u64, 40, 0, 0]);
+        let object = s.capability_of(s.domain_of(m), sub).unwrap().object;
+        let lent = s.give(s.domain_of(m), sub, s.domain_of(x), rights::ALL);
+        let before = machine::grown();
+        let other = {
+            let s = s.clone();
+            spawn_big(move || allocating(&s, x, 1, lent))
+        };
+        let mine = allocating(&s, m, 0, sub);
+        let theirs = other.join().unwrap();
+        for done in [mine, theirs] {
+            assert!(matches!(done, Done::Ran([status::OK, ..])), "{done:?}");
+        }
+        s.check_waits();
+        assert_eq!(s.charged_ahead(), 0);
+        assert!(machine::grown() > before, "the pool was not empty");
+        assert_eq!(s.global().objects.left(object), 40 - 2 * 4 - 1);
+    });
+}
+
 /// Two threads of two domains allocate from one budget at once, their frames
 /// taken and zeroed with no lock held: nothing is lost or charged twice.
 #[test]
@@ -2855,11 +2917,11 @@ fn loom_the_last_reference_dropped_racing_a_lookup_of_a_sibling() {
         let objects = blocking_locks(|| {
             Arc::new(crate::object::Objects::<LoomHost>::new())
         });
-        let budget = objects.create_unowned(Object::budget(20, 20)).unwrap();
+        let budget = objects.create_unowned(Object::budget(20)).unwrap();
         objects.acquire_id(budget);
         let make = || {
             let id = objects
-                .create_charged_unowned(budget, 0, 0, |_| Some(Object::endpoint()))
+                .create_charged_unowned(budget, 0, |_| Some(Object::endpoint()))
                 .unwrap();
             objects.acquire_id(id);
             id
@@ -2899,10 +2961,10 @@ fn loom_a_stale_id_finds_nothing_while_its_place_is_filled_again() {
         let objects = blocking_locks(|| {
             Arc::new(crate::object::Objects::<LoomHost>::new())
         });
-        let budget = objects.create_unowned(Object::budget(20, 20)).unwrap();
+        let budget = objects.create_unowned(Object::budget(20)).unwrap();
         objects.acquire_id(budget);
         let first = objects
-            .create_charged(budget, 0, 0, |_| Some(Object::endpoint()))
+            .create_charged(budget, 0, |_| Some(Object::endpoint()))
             .unwrap();
         let stale = first.id();
         assert!(objects.release_counted(None, first));
@@ -2915,7 +2977,7 @@ fn loom_a_stale_id_finds_nothing_while_its_place_is_filled_again() {
             })
         };
         let new = objects
-            .create_charged(budget, 0, 0, |_| Some(Object::notification()))
+            .create_charged(budget, 0, |_| Some(Object::notification()))
             .unwrap();
         assert_ne!(new.id(), stale);
         assert!(matches!(objects.view(&new), Object::Notification(_)));

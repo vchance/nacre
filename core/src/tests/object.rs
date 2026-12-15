@@ -17,17 +17,17 @@ fn a_memory_object_costs_its_pages_and_their_list() {
 fn charging_takes_pages_and_refusing_takes_none() {
     let _world = World::new(8);
     let objects = Objects::<Fake>::new();
-    let budget = objects.create_unowned(Obj::budget(10, 10)).unwrap();
-    assert!(objects.charge(budget, 4, 0));
+    let budget = objects.create_unowned(Obj::budget(10)).unwrap();
+    assert!(objects.charge(budget, 4));
     assert_eq!(objects.left(budget), 6);
-    assert!(!objects.charge(budget, 7, 0));
+    assert!(!objects.charge(budget, 7));
     assert_eq!(objects.left(budget), 6);
-    objects.refund(budget, 4, 0);
+    objects.refund(budget, 4);
     assert_eq!(objects.left(budget), 10);
     // Only budgets have anything left.
     let endpoint = objects.create_unowned(Obj::endpoint()).unwrap();
     assert_eq!(objects.left(endpoint), 0);
-    assert!(!objects.charge(endpoint, 0, 0));
+    assert!(!objects.charge(endpoint, 0));
 }
 
 #[test]
@@ -47,7 +47,7 @@ fn an_object_goes_when_its_last_reference_does() {
 fn objects_are_not_limited_by_a_table_but_paid_for_in_chunks() {
     let world = World::new(64);
     let mut objects = Objects::<Fake>::new();
-    let budget = objects.create_unowned(Obj::budget(10, 10)).unwrap();
+    let budget = objects.create_unowned(Obj::budget(10)).unwrap();
     objects.acquire_id(budget);
     let base = world.kernel_free_count();
     // Far more than the old fixed table held; each chunk costs a page.
@@ -55,7 +55,7 @@ fn objects_are_not_limited_by_a_table_but_paid_for_in_chunks() {
     let ids: Vec<_> = (0..count)
         .map(|_| {
             let id = objects
-                .create_charged_unowned(budget, 0, 0, |_| Some(Obj::endpoint()))
+                .create_charged_unowned(budget, 0, |_| Some(Obj::endpoint()))
                 .unwrap();
             objects.acquire_id(id);
             id
@@ -76,13 +76,13 @@ fn objects_are_not_limited_by_a_table_but_paid_for_in_chunks() {
 fn one_budget_making_objects_cannot_stop_another() {
     let _world = World::new(64);
     let objects = Objects::<Fake>::new();
-    let greedy = objects.create_unowned(Obj::budget(3, 3)).unwrap();
-    let other = objects.create_unowned(Obj::budget(3, 3)).unwrap();
+    let greedy = objects.create_unowned(Obj::budget(3)).unwrap();
+    let other = objects.create_unowned(Obj::budget(3)).unwrap();
     objects.acquire_id(greedy);
     objects.acquire_id(other);
     let mut made = 0;
     while objects
-        .create_charged_unowned(greedy, 0, 0, |_| Some(Obj::endpoint()))
+        .create_charged_unowned(greedy, 0, |_| Some(Obj::endpoint()))
         .is_ok()
     {
         made += 1;
@@ -92,7 +92,7 @@ fn one_budget_making_objects_cannot_stop_another() {
     assert_eq!(objects.left(greedy), 0);
     assert!(
         objects
-            .create_charged_unowned(other, 0, 0, |_| Some(Obj::endpoint()))
+            .create_charged_unowned(other, 0, |_| Some(Obj::endpoint()))
             .is_ok()
     );
 }
@@ -119,7 +119,7 @@ fn a_deep_chain_of_budgets_is_destroyed_without_recursion() {
     let world = World::with_pool(8, if cfg!(miri) { 600 } else { 4096 });
     let mut objects = Objects::<Fake>::new();
     let depth = if cfg!(miri) { 520 } else { 2000 };
-    let root = objects.create_unowned(Obj::budget(2 * depth + 10, 2 * depth + 10)).unwrap();
+    let root = objects.create_unowned(Obj::budget(2 * depth + 10)).unwrap();
     objects.acquire_id(root);
     let mut chain = vec![root];
     for _ in 0..depth {
@@ -127,11 +127,10 @@ fn a_deep_chain_of_budgets_is_destroyed_without_recursion() {
         // Each costs what it holds, plus a chunk page in its parent.
         let pages = objects.left(parent) - 2;
         let child = objects
-            .create_charged_unowned(parent, pages, 0, |p| {
+            .create_charged_unowned(parent, pages, |p| {
                 Some(Obj::child_budget(pages, p, 1))
             })
             .unwrap();
-        objects.grant_kernel(parent, child, objects.kernel_left(parent).saturating_sub(1));
         objects.acquire_id(child);
         chain.push(child);
     }
@@ -143,17 +142,9 @@ fn a_deep_chain_of_budgets_is_destroyed_without_recursion() {
     assert!(objects.release_id(*chain.last().unwrap()));
     // Every chunk lived in a budget somewhere down the chain, and was paid for
     // by it, and given back when it went.
-    let Account {
-        left,
-        total,
-        kernel_left,
-        kernel_total,
-        ..
-    } = objects.get(root).and_then(Object::account).expect("a budget");
+    let Account { left, total, .. } = objects.get(root).and_then(Object::account).expect("a budget");
     assert_eq!(left, total, "the root's accounts balance");
-    assert_eq!(kernel_left, kernel_total, "and its kernel pages");
     assert_eq!(total, 2 * depth + 10, "nothing but chunks was paid for");
-    assert_eq!(kernel_total, 2 * depth + 10, "nor was a kernel page lost");
     assert_eq!(objects.chunks_paid_by(root), 0);
     objects.release_id(root);
     assert_eq!(objects.chunk_count(), 0);
@@ -165,20 +156,18 @@ fn memory_charged_to_a_budget_is_refunded_when_it_goes() {
     let world = World::new(64);
     let base = world.kernel_free_count();
     let mut objects = Objects::<Fake>::new();
-    let budget = objects.create_unowned(Obj::budget(20, 20)).unwrap();
+    let budget = objects.create_unowned(Obj::budget(20)).unwrap();
     objects.acquire_id(budget);
     let memory = objects
-        .create_charged_unowned(budget, Obj::memory_cost(5), 1, |b| Obj::memory(5, Some(b)))
+        .create_charged_unowned(budget, Obj::memory_cost(5), |b| Obj::memory(5, Some(b)))
         .unwrap();
     objects.acquire_id(memory);
     // Five pages, their list, and a page for the chunk holding the object.
     assert_eq!(objects.left(budget), 13);
     // The list and the chunk are from the pool, the five pages are not.
-    assert_eq!(objects.kernel_left(budget), 18);
     assert_eq!(objects.get(memory).unwrap().page_count(), 5);
     assert!(objects.release_id(memory));
     assert_eq!(objects.left(budget), 20);
-    assert_eq!(objects.kernel_left(budget), 20);
     assert_eq!(objects.chunks_paid_by(budget), 0);
     // Only the kernel's chunk, for the budget, remains.
     assert_eq!(world.kernel_free_count(), base - objects.frames_used());
@@ -189,14 +178,14 @@ fn memory_charged_to_a_budget_is_refunded_when_it_goes() {
 fn creating_over_budget_or_out_of_memory_changes_nothing() {
     let world = World::new(8);
     let objects = Objects::<Fake>::new();
-    let budget = objects.create_unowned(Obj::budget(100, 100)).unwrap();
+    let budget = objects.create_unowned(Obj::budget(100)).unwrap();
     objects.acquire_id(budget);
     let base = (world.free_count(), world.kernel_free_count());
     // Over the budget.
-    let over = objects.create_charged_unowned(budget, 101, 0, |_| unreachable!());
+    let over = objects.create_charged_unowned(budget, 101, |_| unreachable!());
     assert_eq!(over, Err(ChargeError::NoMemory));
     // Within it, but the machine has too little.
-    let big = objects.create_charged_unowned(budget, 50, 1, |b| Obj::memory(50, Some(b)));
+    let big = objects.create_charged_unowned(budget, 50, |b| Obj::memory(50, Some(b)));
     assert_eq!(big, Err(ChargeError::NoMemory));
     assert_eq!(objects.left(budget), 100);
     assert_eq!((world.free_count(), world.kernel_free_count()), base);
@@ -206,13 +195,16 @@ fn creating_over_budget_or_out_of_memory_changes_nothing() {
 fn no_memory_for_a_chunk_refunds_the_charge() {
     let world = World::new(8);
     let objects = Objects::<Fake>::new();
-    let budget = objects.create_unowned(Obj::budget(10, 10)).unwrap();
+    let budget = objects.create_unowned(Obj::budget(10)).unwrap();
     objects.acquire_id(budget);
     let mut hog = Vec::new();
-    while world.kernel_free_count() > 0 {
-        hog.push(objects.create_unowned(Obj::memory(0, None).unwrap()).unwrap());
+    // The pool, and then the sandbox memory the kernel takes when it is out.
+    while world.kernel_free_count() + world.free_count() > 0 {
+        let Some(list) = Obj::memory(0, None) else { break };
+        hog.extend(objects.create_unowned(list));
     }
-    let result = objects.create_charged_unowned(budget, 3, 0, |_| Some(Obj::endpoint()));
+    assert_eq!(world.kernel_free_count() + world.free_count(), 0);
+    let result = objects.create_charged_unowned(budget, 3, |_| Some(Obj::endpoint()));
     assert_eq!(result, Err(ChargeError::NoMemory));
     assert_eq!(objects.left(budget), 10);
 }
@@ -222,9 +214,9 @@ fn no_memory_for_a_chunk_refunds_the_charge() {
 fn destroying_a_budget_with_pages_out_is_a_bug() {
     let _world = World::new(8);
     let mut objects = Objects::<Fake>::new();
-    let budget = objects.create_unowned(Obj::budget(10, 10)).unwrap();
+    let budget = objects.create_unowned(Obj::budget(10)).unwrap();
     objects.acquire_id(budget);
-    assert!(objects.charge(budget, 1, 0));
+    assert!(objects.charge(budget, 1));
     objects.release_id(budget);
 }
 
@@ -234,8 +226,6 @@ struct Made {
     id: ObjectId,
     paid_by: Option<ObjectId>,
     cost: usize,
-    /// How much of the budget's kernel pages it took.
-    kernel: usize,
     budget: bool,
     /// Capabilities that refer to it.
     handles: usize,
@@ -244,7 +234,7 @@ struct Made {
 #[derive(Debug, Clone)]
 enum Op {
     Budget(usize),
-    Split(usize, usize, usize),
+    Split(usize, usize),
     Allocate(usize, usize),
     Release(usize),
 }
@@ -252,7 +242,7 @@ enum Op {
 fn op() -> impl Strategy<Value = Op> {
     prop_oneof![
         2 => (1..80usize).prop_map(Op::Budget),
-        4 => (any::<usize>(), 0..40usize, 0..40usize).prop_map(|(b, n, k)| Op::Split(b, n, k)),
+        4 => (any::<usize>(), 0..40usize).prop_map(|(b, n)| Op::Split(b, n)),
         4 => (any::<usize>(), 1..12usize).prop_map(|(b, n)| Op::Allocate(b, n)),
         4 => any::<usize>().prop_map(Op::Release),
     ]
@@ -261,33 +251,32 @@ fn op() -> impl Strategy<Value = Op> {
 proptest! {
     /// Whatever is allocated, split and released, in any order, each live
     /// budget has `left` plus what was charged to it still live equal to its
-    /// total, the same of its kernel pages, the pool frames held never exceed
-    /// what the roots were given of it, and when every capability is gone so is
-    /// every object, every page is back, and the roots are whole.
+    /// total, the frames held (of the pool or taken from sandbox memory) never
+    /// exceed what the roots were given, and when every capability is gone so
+    /// is every object, every page is back, and the roots are whole.
     #[test]
     #[cfg_attr(miri, ignore = "too slow under Miri; runs natively")]
     fn budgets_balance(ops in prop::collection::vec(op(), 0..150)) {
-        let world = World::with_pool(200, 200);
+        // A pool far smaller than the pages: its frames run out, and the
+        // kernel takes frames of sandbox memory.
+        let world = World::with_pool(200, 24);
         let mut objects = Objects::<Fake>::new();
         let mut made: Vec<Made> = Vec::new();
         for op in ops {
             match op {
                 Op::Budget(pages) => {
-                    // Less of the pool than pages, as a real root has.
-                    let kernel = pages / 3;
-                    if let Some(id) = objects.create_unowned(Obj::budget(pages, kernel)) {
+                    if let Some(id) = objects.create_unowned(Obj::budget(pages)) {
                         objects.acquire_id(id);
-                        made.push(Made { id, paid_by: None, cost: pages, kernel, budget: true, handles: 1 });
+                        made.push(Made { id, paid_by: None, cost: pages, budget: true, handles: 1 });
                     }
                 }
-                Op::Split(b, pages, _) | Op::Allocate(b, pages) if made.iter().any(|m| m.budget && m.handles > 0) => {
+                Op::Split(b, pages) | Op::Allocate(b, pages) if made.iter().any(|m| m.budget && m.handles > 0) => {
                     let spenders: Vec<_> = made.iter().filter(|m| m.budget && m.handles > 0).map(|m| m.id).collect();
                     let from = spenders[b % spenders.len()];
                     let split = matches!(op, Op::Split(..));
                     let cost = if split { pages } else { Obj::memory_cost(pages) };
-                    let kernel = if split { 0 } else { Obj::MEMORY_KERNEL };
-                    let before = (objects.left(from), objects.kernel_left(from));
-                    let result = objects.create_charged_unowned(from, cost, kernel, |parent| if split {
+                    let before = objects.left(from);
+                    let result = objects.create_charged_unowned(from, cost, |parent| if split {
                         Some(Obj::child_budget(pages, parent, 1))
                     } else {
                         Obj::memory(pages, Some(parent))
@@ -296,20 +285,12 @@ proptest! {
                         Ok(id) => {
                             objects.acquire_id(id);
                             // A chunk may have been paid for too.
-                            let chunk = before.0 - objects.left(from) - cost;
+                            let chunk = before - objects.left(from) - cost;
                             prop_assert!(chunk <= 1);
-                            prop_assert_eq!(objects.kernel_left(from) + kernel + chunk, before.1);
-                            let kernel = if let Op::Split(_, _, share) = op {
-                                let share = share.min(objects.kernel_left(from));
-                                objects.grant_kernel(from, id, share);
-                                share
-                            } else {
-                                kernel
-                            };
-                            made.push(Made { id, paid_by: Some(from), cost, kernel, budget: split, handles: 1 });
+                            made.push(Made { id, paid_by: Some(from), cost, budget: split, handles: 1 });
                         }
                         Err(_) => prop_assert_eq!(
-                            (objects.left(from), objects.kernel_left(from)),
+                            objects.left(from),
                             before,
                             "a failure charges nothing"
                         ),
@@ -332,19 +313,17 @@ proptest! {
             let mut lists = 0;
             let mut given = 0;
             for m in &made {
-                if let Some(Account { left, total, kernel_left, kernel_total, parent, .. }) = objects.get(m.id).and_then(Object::account) {
+                if let Some(Account { left, total, parent, .. }) = objects.get(m.id).and_then(Object::account) {
                     let charged: usize = made.iter().filter(|c| c.paid_by == Some(m.id)).map(|c| c.cost).sum();
-                    let kernel: usize = made.iter().filter(|c| c.paid_by == Some(m.id)).map(|c| c.kernel).sum();
                     let chunks = objects.chunks_paid_by(m.id);
                     prop_assert_eq!(left + charged + chunks, total);
-                    prop_assert_eq!(kernel_left + kernel + chunks, kernel_total);
                     if parent.is_none() {
-                        given += kernel_total;
+                        given += total;
                     }
                 }
                 if !m.budget && m.paid_by.is_some() {
                     pages_held += m.cost;
-                    lists += m.kernel;
+                    lists += 1;
                 }
             }
             prop_assert_eq!(
@@ -353,7 +332,7 @@ proptest! {
             );
             // Held for budgets: their chunks and lists, not the kernel's own.
             let chunks: usize = made.iter().filter(|m| m.budget).map(|m| objects.chunks_paid_by(m.id)).sum();
-            prop_assert!(chunks + lists <= given, "{} pool frames held, {} given", chunks + lists, given);
+            prop_assert!(chunks + lists <= given, "{} kernel frames held, {} given", chunks + lists, given);
         }
         // Everything still held is a root or has a holder; check the roots are
         // whole, then let every capability go.
@@ -378,10 +357,10 @@ fn a_chunk_costs_its_budget_one_page_and_there_is_no_directory_to_pay_for() {
     let objects = Objects::<Fake>::new();
     // Ids are the frame numbers of chunks, so what lists the chunks costs nothing.
     for _ in 0..if cfg!(miri) { 60 } else { 600 } {
-        let budget = objects.create_unowned(Obj::budget(10, 10)).unwrap();
+        let budget = objects.create_unowned(Obj::budget(10)).unwrap();
         objects.acquire_id(budget);
         objects
-            .create_charged_unowned(budget, 0, 0, |_| Some(Obj::endpoint()))
+            .create_charged_unowned(budget, 0, |_| Some(Obj::endpoint()))
             .unwrap();
         assert_eq!(objects.left(budget), 9, "a first object pays for its chunk alone");
     }
@@ -391,7 +370,7 @@ fn a_chunk_costs_its_budget_one_page_and_there_is_no_directory_to_pay_for() {
 fn a_chunk_that_cannot_get_its_frame_charges_nothing() {
     let _world = World::new(8);
     let objects = Objects::<Fake>::new();
-    let budget = objects.create_unowned(Obj::budget(1000, 1000)).unwrap();
+    let budget = objects.create_unowned(Obj::budget(1000)).unwrap();
     let left = objects.left(budget);
     // Take every kernel frame, so no chunk can be made.
     let mut held = Vec::new();
@@ -400,12 +379,12 @@ fn a_chunk_that_cannot_get_its_frame_charges_nothing() {
     }
     assert!(
         objects
-            .create_charged_unowned(budget, 0, 0, |_| Some(Obj::endpoint()))
+            .create_charged_unowned(budget, 0, |_| Some(Obj::endpoint()))
             .is_err()
     );
     assert_eq!(objects.left(budget), left, "a failure charges nothing");
     for frame in held {
-        Fake::kernel_frames().free(frame);
+        crate::frames::release::<Fake>(frame);
     }
 }
 
@@ -416,7 +395,7 @@ fn a_chunk_that_cannot_get_its_frame_charges_nothing() {
 fn threads_on_one_budget_keep_its_books() {
     let world = World::with_pool(8, 4096);
     let objects = Objects::<Fake>::new();
-    let budget = objects.create_unowned(Obj::budget(3_000, 3_000)).unwrap();
+    let budget = objects.create_unowned(Obj::budget(3_000)).unwrap();
     objects.acquire_id(budget);
     let base = objects.frames_used();
     let machine = world.machine();
@@ -432,16 +411,16 @@ fn threads_on_one_budget_keep_its_books() {
                         0 | 1 => {
                             // A reference of the creator's own, as a capability's.
                             if let Ok(id) =
-                                objects.create_charged_unowned(budget, 0, 0, |_| Some(Obj::endpoint()))
+                                objects.create_charged_unowned(budget, 0, |_| Some(Obj::endpoint()))
                             {
                                 objects.acquire_id(id);
                                 mine.push(id);
                             }
                         }
                         2 => {
-                            if objects.charge(budget, 3, 1) {
+                            if objects.charge(budget, 3) {
                                 assert!(objects.left(budget) <= 3_000 - 3);
-                                objects.refund(budget, 3, 1);
+                                objects.refund(budget, 3);
                             }
                         }
                         3 => {
@@ -467,7 +446,6 @@ fn threads_on_one_budget_keep_its_books() {
         }
     });
     assert_eq!(objects.left(budget), 3_000);
-    assert_eq!(objects.kernel_left(budget), 3_000);
     assert_eq!(objects.chunks_paid_by(budget), 0);
     assert_eq!(objects.frames_used(), base);
     assert_eq!(world.kernel_free_count() + objects.frames_used(), world.kernel_total());
@@ -481,7 +459,7 @@ fn threads_on_one_budget_keep_its_books() {
 fn threads_splitting_one_budget_lose_no_page() {
     let world = World::with_pool(8, 4096);
     let objects = Objects::<Fake>::new();
-    let budget = objects.create_unowned(Obj::budget(1_000, 1_000)).unwrap();
+    let budget = objects.create_unowned(Obj::budget(1_000)).unwrap();
     objects.acquire_id(budget);
     let machine = world.machine();
     let (threads, rounds) = if cfg!(miri) { (3, 6) } else { (4, 100) };
@@ -492,9 +470,7 @@ fn threads_splitting_one_budget_lose_no_page() {
                 let _on = machine.attach(core);
                 let mut children = Vec::new();
                 for _ in 0..rounds {
-                    if let Ok(child) = objects.split_unowned(budget, 2, |left, kernel| {
-                        (kernel * 2 / left.max(1)).min(kernel / 2)
-                    }) {
+                    if let Ok(child) = objects.split_unowned(budget, 2) {
                         objects.acquire_id(child);
                         children.push(child);
                     }
@@ -506,7 +482,6 @@ fn threads_splitting_one_budget_lose_no_page() {
         }
     });
     assert_eq!(objects.left(budget), 1_000);
-    assert_eq!(objects.kernel_left(budget), 1_000);
     assert_eq!(objects.chunks_paid_by(budget), 0);
 }
 
@@ -549,7 +524,7 @@ fn a_stale_id_finds_nothing_even_where_another_object_now_is() {
     assert!(objects.get_mut(stale).is_none());
     assert_eq!(objects.references(stale), 0);
     assert!(objects.owner(stale).is_none());
-    assert!(!objects.charge(stale, 0, 0));
+    assert!(!objects.charge(stale, 0));
     assert!(objects.get(new).is_some());
     assert_eq!(objects.references(new), 1, "the newcomer is not touched");
     assert!(objects.release(second));
@@ -615,10 +590,10 @@ fn a_kept_or_released_handle_is_not_a_leak() {
 fn a_budget_that_pays_for_a_chunk_is_kept_by_it_and_found_by_its_generation() {
     let _world = World::new(16);
     let mut objects = Objects::<Fake>::new();
-    let budget = objects.create(Obj::budget(10, 10)).unwrap();
+    let budget = objects.create(Obj::budget(10)).unwrap();
     let id = budget.id();
     let object = objects
-        .create_charged(id, 0, 0, |_| Some(Obj::endpoint()))
+        .create_charged(id, 0, |_| Some(Obj::endpoint()))
         .unwrap();
     // The chunk counts the budget, as the handle does.
     assert_eq!(objects.references(id), 2);

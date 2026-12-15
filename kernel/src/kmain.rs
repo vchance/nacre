@@ -210,8 +210,7 @@ pub fn secondary(core: usize) -> ! {
 /// Starts the root task, the only program the kernel starts
 /// (docs/domains.md, "Root task"): it holds the boot information, every
 /// embedded image as a read-only memory object, the device control
-/// (docs/devices.md), and a budget of all the memory that is free, with the
-/// kernel pool that is free as its kernel pages.
+/// (docs/devices.md), and a budget of all the memory that is free.
 fn start_root(scheduler: &Scheduler) {
     use abi::boot::{
         CONTROL_SLOT, ENTRY_WORDS, HEADER_WORDS, IMAGE_SLOTS, INFO_SLOT, MAGIC, MAX_IMAGES,
@@ -279,10 +278,7 @@ fn start_root(scheduler: &Scheduler) {
         (handles[slot].id(), rights, 0)
     });
     // After the boot objects, which took their frames from the pool.
-    let budget = scheduler.create(nacre_core::scheduler::root_budget(
-        frames::free_count(),
-        frames::KERNEL.free_count(),
-    ));
+    let budget = scheduler.create(nacre_core::scheduler::root_budget(frames::free_count()));
     if let Err(error) = scheduler.spawn("root", programs::ROOT, 0, &capabilities, budget.id()) {
         let _ = writeln!(arch::Console, "[kernel] could not start root: {error}");
     }
@@ -313,6 +309,7 @@ fn direct_map_check() {
     );
     frames::ALLOCATOR.free(sandbox);
     frames::KERNEL.free(kernel);
+    growth_check();
     // The other end of memory, wherever that is, can be used too.
     let top = frames::ALLOCATOR.allocate_highest::<crate::machine::Hw>();
     let top = top.expect("no sandbox memory");
@@ -326,6 +323,28 @@ fn direct_map_check() {
         top.address()
     );
     frames::ALLOCATOR.free(top);
+}
+
+/// Kernel memory grows from sandbox memory (`docs/limits.md` section 3): a
+/// frame taken that way is mapped at its linear address, the kernel writes and
+/// reads it, and when it is freed it is unmapped and back in the sandbox
+/// allocator's count.
+fn growth_check() {
+    type H = crate::machine::Hw;
+    let before = frames::ALLOCATOR.free_count();
+    let frame = frames::KERNEL.allocate_grown::<H>().expect("no sandbox memory");
+    let address = frame.address();
+    assert_eq!(frames::ALLOCATOR.free_count(), before - 1, "the frame is the sandbox's");
+    assert!(!frames::KERNEL.contains(address), "it is not of the floor");
+    assert!(crate::linear::is_mapped(address), "a grown frame is not mapped");
+    assert!(crate::linear::exercise(address), "a grown frame is not zeroed, or does not hold what is written");
+    nacre_core::frames::release::<H>(frame);
+    assert_eq!(frames::ALLOCATOR.free_count(), before, "it is the sandbox's again");
+    assert!(!crate::linear::is_mapped(address), "a freed frame stays mapped");
+    let _ = writeln!(
+        arch::Console,
+        "kernel memory grows: sandbox frame {address:#x} mapped for the kernel, used, unmapped and given back"
+    );
 }
 
 /// Takes every frame, which writes to all free memory, then gives one back and

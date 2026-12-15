@@ -25,10 +25,18 @@ impl Arch for Hw {
 
     fn kernel_virt(physical: usize) -> usize {
         debug_assert!(
-            crate::frames::KERNEL.contains(physical),
-            "kernel_virt of a frame outside the kernel pool: {physical:#x}"
+            crate::frames::KERNEL.contains(physical) || crate::linear::is_mapped(physical),
+            "kernel_virt of a frame the kernel does not have mapped: {physical:#x}"
         );
         physical + arch::DIRECT
+    }
+
+    fn kernel_map(physical: usize) {
+        crate::linear::map(physical)
+    }
+
+    fn kernel_unmap(physical: usize) {
+        crate::linear::unmap(physical)
     }
 
     fn core() -> usize {

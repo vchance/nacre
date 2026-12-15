@@ -49,34 +49,12 @@ tables, object chunks and page lists are charged to budgets and taken from the
 can be in credit while the pool is empty, and one program can empty it.
 Section 3 fixes this.
 
-**Fixed narrowly (2026-12-14), ahead of section 3.** A budget now counts
-*kernel pages* beside its pages: how many of them may come from the pool. A
-page table, a chunk and a page list are charged to both, a page a
-program maps only to the first; both are refunded together. The root budget's
-kernel pages are what is free in the pool at boot, less a reserve for what the
-kernel takes for nobody once programs run (`kernel_reserve`: a chunk for each
-of the 32 device claims; object ids are chunks' frame numbers, so there are no
-directories to pay for, stage 3 of `docs/locking.md`). So the pool frames held
-for programs never exceed what budgets were given of it, and one budget can no
-longer empty it for the others. `SPLIT` gives the new budget the same share of
-the kernel pages as of the pages, but at least an eighth of its pages and at
-least 64, for that minimum never more than its pages, nor than half of what is
-left (`kernel_share`; the proportion alone left the shell's budget too little
-for the seven programs it holds by pages). No call
-changed, and there is no way yet to ask for another share or to read the count.
-The limit this leaves is the one of question 1(b): the pool is fixed, so a
-budget can run out of kernel pages with pages to spare. Section 3 removes it,
-and the second count with it.
-
-### 1.4 What stays, and why it is not a table limit
-
-| Kept | Why |
-|---|---|
-| 4 message words and 4 capabilities, 256 bytes a `WRITE` | the size of one operation; longer data goes in rings |
-| Budgets 16 deep | bounds the walk up the tree on every charge; how many budgets there are is not limited |
-| 512 GiB of program memory, 48 or 52 bit physical addresses, 8 cores on GICv2, interrupt lines | hardware or page-table shape |
-| 256 priorities, 16 pages zeroed a step | tuning |
-| 32 RAM extents, the boot's range and depth limits | boot only; extents are joined, not lost |
+**Fixed narrowly (2026-12-14), then for good (stage L1).** For a day a budget
+counted "kernel pages" beside its pages, with a share of them handed out by
+`SPLIT` (`kernel_share`). Stage L1 (section 3 as built) removed that second
+currency: kernel memory grows from sandbox memory, a budget counts pages
+only, and a budget with pages left is never refused a frame while the machine
+has any free.
 
 ## 2. What others do
 
@@ -88,23 +66,52 @@ and the second count with it.
 
 ## 3. Kernel memory: one account
 
-The fixed pool stays as the **floor** (boot needs it), and grows:
+**Status: built (stage L1, ABI 2.1).** The fixed pool stays as the **floor**
+(boot needs it), and grows:
 
-- When it is empty, the kernel allocator takes a free sandbox frame, maps it at
-  its linear address and marks it kernel. Page granularity, so no contiguity is
-  needed; a reserve of pool frames covers the tables the mapping needs.
-- Adding a mapping needs a barrier and no shootdown.
-- Free kernel frames above a watermark are unmapped and given back, a bounded
-  batch a step, by whoever freed them. The frame is reused only after every
-  core has dropped the translation: a broadcast invalidation on Arm; on x86-64
-  a quarantine until each core has flushed at a kernel entry, so no core waits
-  for another.
-- The allocator's bitmaps cover all of RAM for both kinds, sized at boot.
+- When the floor is empty, the kernel allocator takes a free sandbox frame
+  (`FrameAllocator::grow`), maps it at its linear address (`kernel_map`) and
+  zeroes it through that mapping. Page granularity, so no contiguity is
+  needed. The tables of the linear range for all free RAM are built at boot
+  from the floor (`kernel/src/linear.rs`; the planner reserves `total/256` for
+  them), so mapping a frame is one entry written: no lock, no allocation, a
+  barrier on Arm and nothing on x86-64 (a not-present entry is never cached).
+- A grown frame is freed at once, by whoever frees it (`frames::release`): the
+  entry is cleared, the translation dropped (`kernel_unmap`) and the frame
+  given back to the sandbox allocator *before* the budget is refunded. That
+  order keeps the isolation guarantee exact: frames in use from the sandbox
+  never exceed the pages budgets are charged, so a budget with credit always
+  finds a frame. There is no watermark and no quarantine, which the first
+  design had.
+- The kernel allocator's bitmap and class tags cover all of RAM, as the
+  sandbox's does (the planner counts both); only the floor is free in it.
+  Object chunk numbers are frame numbers over all RAM, so the `ObjectId` index
+  (u32) bounds the RAM an object table can address to about 340 GiB; past
+  that a chunk is refused (`new_chunk`). Stage L4 widens the id.
+- The root budget is the sandbox's free pages less a reserve for what the
+  kernel makes for nobody (the 32 device claims). The floor is not counted.
+- Invalidation. Arm: `tlbi vaae1is` with the barriers, exact. x86-64: a local
+  `invlpg` only. A remote core may keep the translation of a frame that was
+  freed. That is harmless here, and the reason is worth stating: the kernel
+  never reads a freed kernel frame through it, the same address maps the same
+  frame if it is grown again (linear: `DIRECT + physical`), with the same
+  permissions, and a sandbox frame is never reached through the kernel half
+  except by the window. A stale entry would matter only if a frame could be
+  reused for something the kernel half must not reach, and none is. This is a
+  weaker guarantee than Arm's and a deliberate one; a stage that adds kernel
+  memory of another kind of permission must add a shootdown here.
 
 Then both kinds come from the same frames, one number per budget is correct
 again, and 1.3 is gone. Sandbox frames are still never mapped in the kernel's
-half. This changes the accepted choice in docs/no-direct-map.md section 3
-(question 1).
+half except while the kernel holds them as its own. This changes the accepted
+choice in docs/no-direct-map.md section 3 (question 1).
+
+Tests: the budget-bug regression (`tests/budget.rs`,
+`with_a_fixed_pool_a_budget_in_credit_has_no_memory_the_original_fault`, which
+fixes the pool as it was and fails the way the original fault did), threaded
+isolation tests, a proptest that frames held never exceed what budgets hold,
+a loom model of two cores allocating with the floor empty, the fuzzer's
+accounting, and the boot's `kernel memory grows` check on both architectures.
 
 ## 4. Memory
 
@@ -242,7 +249,7 @@ section 13.
 
 | Stage | What | Follows | Gets |
 |---|---|---|---|
-| L1 | Kernel memory grows from sandbox memory; one account (3) | now (locking stage 1 is built) | budgets cover what they pay for |
+| L1 | Kernel memory grows from sandbox memory; one account (3) | **built** | budgets cover what they pay for |
 | L2 | List trees, stepped free and `MAP`, mapping records, page-table count, loader, heap and image limits (4) | L1; before locking stage 4, so that domain locks are written once, for the stepped form | **all of RAM usable** |
 | L3 | IPC takes the world mark; exclusive drops the tables | part of locking stage 2 | domains no longer tied to lock guards |
 | L4 | IPC state in objects; thread records, run queues, timers, lists (6) | locking stage 3 (ids from frame numbers) | threads, endpoints and the rest unlimited |

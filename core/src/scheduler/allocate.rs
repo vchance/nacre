@@ -206,7 +206,7 @@ impl<H: Host> Scheduler<H> {
         }
         let budget = capability.object;
         let cost = Object::<H>::memory_cost(pages);
-        if !g.objects.charge_with(meter, budget, cost, Object::<H>::MEMORY_KERNEL) {
+        if !g.objects.charge_with(meter, budget, cost) {
             return Err(status::NO_MEMORY);
         }
         g.objects.hold(budget);
@@ -338,12 +338,11 @@ impl<H: Host> Scheduler<H> {
         // object cannot fail for want of what it was charged for. If it fails,
         // the frames go first, then the charge is given back.
         let cost = Object::<H>::memory_cost(pages);
-        let kernel = Object::<H>::MEMORY_KERNEL;
         // Another thread of the domain may have put something there since the
         // call began.
         let made = if table.check_free(destination as u64).is_err() {
             drop(list);
-            g.objects.refund_with(meter, budget, cost, kernel);
+            g.objects.refund_with(meter, budget, cost);
             Err(status::OCCUPIED)
         } else {
             let memory = Object::Memory {
@@ -351,7 +350,7 @@ impl<H: Host> Scheduler<H> {
                 budget: Some(budget),
             };
             g.objects
-                .place_charged(meter, budget, cost, kernel, memory)
+                .place_charged(meter, budget, cost, memory)
                 .map_err(|ChargeError::NoMemory| status::NO_MEMORY)
         };
         // The object's chunk has its own reference to the budget.
@@ -376,12 +375,8 @@ impl<H: Host> Scheduler<H> {
         drop(list);
         let allocation = self.making(t).allocation.take();
         if let Some(Allocation { budget, pages, .. }) = allocation {
-            g.objects.refund_with(
-                meter,
-                budget,
-                Object::<H>::memory_cost(pages),
-                Object::<H>::MEMORY_KERNEL,
-            );
+            g.objects
+                .refund_with(meter, budget, Object::<H>::memory_cost(pages));
             self.release_budget(g, meter, budget);
         }
     }

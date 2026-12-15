@@ -914,7 +914,7 @@ fn version_tells_the_abi_version_and_features() {
     );
     assert_eq!(
         rig.answer(p),
-        [status::OK, 2, 0, abi::feature::ALL, 0, 0, 0, 0]
+        [status::OK, 2, 1, abi::feature::ALL, 0, 0, 0, 0]
     );
     // The next number after it does not exist.
     assert_eq!(
@@ -1809,23 +1809,31 @@ fn write_reads_shared_memory_across_a_page_boundary_through_the_window() {
 }
 
 #[test]
-fn an_empty_kernel_pool_fails_kernel_objects_and_leaves_sandbox_memory() {
+fn an_empty_kernel_pool_takes_sandbox_frames_for_kernel_objects() {
     use crate::arch::Arch;
     let (mut rig, p, _) = one(&[]);
     let slot = BUDGET_SLOT as u64;
     let sandbox = rig.world.free_count();
+    // Empty the pool: it may not take sandbox frames while this holds them.
+    rig.world.fix_the_pool();
     let mut held = Vec::new();
     while let Some(frame) = crate::fake::Fake::kernel_frames().allocate::<crate::fake::Fake>() {
         held.push(frame);
     }
-    // A memory object needs its list, a kernel frame; a split needs a chunk.
+    // A fixed pool, as it was: a memory object needs its list, a kernel frame,
+    // and a split needs a chunk; neither is made, and no sandbox page is taken.
     assert_eq!(rig.call(p, call::ALLOCATE, args(slot, 1)), failed(status::NO_MEMORY));
     assert_eq!(rig.call(p, call::SPLIT, args(slot, 1)), failed(status::NO_MEMORY));
     assert_eq!(rig.world.free_count(), sandbox, "no sandbox page was taken or lost");
-    for frame in held {
-        crate::fake::Fake::kernel_frames().free(frame);
-    }
+    // As it is: the kernel takes the frames from sandbox memory.
+    rig.world.forbid_growth(false);
+    let grown = rig.world.grown();
     rig.ok(p, call::ALLOCATE, args(slot, 1));
+    rig.ok(p, call::SPLIT, args(slot, 1));
+    assert!(rig.world.grown() > grown, "the list and the chunk came from sandbox memory");
+    for frame in held {
+        crate::frames::release::<crate::fake::Fake>(frame);
+    }
     rig.check();
 }
 

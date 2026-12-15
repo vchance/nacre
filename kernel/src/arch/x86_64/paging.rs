@@ -88,6 +88,17 @@ pub fn window_flush(at: usize) {
     unsafe { asm!("invlpg [{}]", in(reg) at, options(nostack)) };
 }
 
+/// After writing the entry that maps a frame in the kernel's half
+/// (`crate::linear`): nothing, as a walk of a not-present entry caches nothing.
+pub fn kernel_mapped() {}
+
+/// After clearing that entry: forgets the translation of `at` on this core,
+/// under the current PCID. Another core's, or another PCID's, stays and is
+/// never used (`crate::linear`).
+pub fn kernel_unmapped(at: usize) {
+    window_flush(at);
+}
+
 /// Clears the interrupt flag; returns what to give `restore_interrupts`.
 pub fn mask_interrupts() -> usize {
     let flags: usize;

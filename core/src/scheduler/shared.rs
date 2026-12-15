@@ -313,7 +313,7 @@ impl<H: Host> Scheduler<H> {
             return Err(status::NO_MEMORY);
         }
         let ipc = object.ipc();
-        let object = match g.objects.create_charged_with(meter, budget, 0, 0, |_| Some(object)) {
+        let object = match g.objects.create_charged_with(meter, budget, 0, |_| Some(object)) {
             Ok(object) => object,
             Err(ChargeError::NoMemory) => {
                 if matches!(ipc.0, Kind::Endpoint | Kind::Notification | Kind::Reply) {
@@ -331,8 +331,7 @@ impl<H: Host> Scheduler<H> {
     }
 
     /// Moves `pages` from the budget in `slot` to a new budget, given back when
-    /// the new one is destroyed, with its share of the kernel pages
-    /// (`kernel_share`).
+    /// the new one is destroyed.
     fn split_budget(
         &self,
         g: &Global<H>,
@@ -353,13 +352,10 @@ impl<H: Host> Scheduler<H> {
             return Err(status::FULL);
         }
         let destination = table.check_free(destination).map_err(status_of)?;
-        // One hold of the budget's lock: what the share is of, the charge and
-        // the move of kernel pages.
+        // One hold of the budget's lock: the charge and the new budget.
         let object = g
             .objects
-            .split(meter, capability.object, pages, |left, kernel_left| {
-                kernel_share(pages, left, kernel_left)
-            })
+            .split(meter, capability.object, pages)
             .map_err(|ChargeError::NoMemory| status::NO_MEMORY)?;
         let rights = capability.rights | rights::DESTROY;
         let capability = self.new_capability(g, object, rights);
