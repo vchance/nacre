@@ -268,7 +268,15 @@ def gpt_disk(partition):
     return bytes(disk)
 
 
-def x86(name, cores, smp=None, machine="q35", memory="256M", cpu=None, note="", release=False):
+# What seeds the generator on a PC under QEMU with no CPU model named:
+# nothing. qemu64 has neither RDRAND nor RDSEED, and the firmware then has no
+# generator to offer, so these machines run unseeded and must say so. The
+# machines that name a CPU or a device are the seeded ones (`machines`).
+X86_ENTROPY = ()
+
+
+def x86(name, cores, smp=None, machine="q35", memory="256M", cpu=None, note="", release=False,
+        entropy=X86_ENTROPY, devices=()):
     command = [
         "qemu-system-x86_64", "-machine", machine, "-smp", smp or str(cores), "-m", memory,
         "-nographic", "-net", "none", "-no-reboot",
@@ -279,8 +287,10 @@ def x86(name, cores, smp=None, machine="q35", memory="256M", cpu=None, note="", 
     ]
     if cpu:
         command += ["-cpu", cpu]
+    for device in devices:
+        command += ["-device", device]
     return dict(name=name, command=command, cores=cores, ram=mib(memory),
-                supported=True, note=note)
+                supported=True, note=note, entropy=entropy, clock=1)
 
 
 def mib(memory):
@@ -308,7 +318,7 @@ def check_memory(text, ram):
 
 
 def arm(name, cores, smp=None, gic=2, cpu="cortex-a76", accel=None, machine="virt", memory="128M",
-        supported=True, note="", el2=False, release=False):
+        supported=True, note="", el2=False, release=False, entropy=("tree",), clock=3):
     if machine == "virt":
         machine = f"virt,gic-version={gic}" + (",virtualization=on" if el2 else "")
     # QEMU's virt machine allows at most 8 cores with GICv2, 123 with GICv3.
@@ -321,7 +331,7 @@ def arm(name, cores, smp=None, gic=2, cpu="cortex-a76", accel=None, machine="vir
     if accel:
         command += ["-accel", accel]
     return dict(name=name, command=command, cores=cores, ram=mib(memory),
-                supported=supported, note=note)
+                supported=supported, note=note, entropy=entropy, clock=clock)
 
 
 def machines():
@@ -333,7 +343,12 @@ def machines():
         x86("x86-usb-q35-16", 16, note="as many threads as the laptop the kernel is for"),
         x86("x86-usb-q35-64", 64, memory="512M", note="one word of a core set full"),
         x86("x86-usb-pc-4", 4, machine="pc", note="older i440FX chipset"),
-        x86("x86-usb-q35-4-cpumax", 4, cpu="max", note="every CPU feature QEMU has"),
+        x86("x86-usb-q35-4-cpumax", 4, cpu="max", entropy=("seed", "generator"),
+            note="every CPU feature QEMU has, RDSEED and RDRAND among them"),
+        # The firmware drives the device and offers its random number
+        # protocol; the kernel only asks the firmware, before it leaves it.
+        x86("x86-usb-q35-4-rng", 4, devices=("virtio-rng-pci",), entropy=("firmware",),
+            note="no CPU source: seeded by the firmware's generator"),
         x86("x86-usb-q35-4-6G", 4, memory="6G", note="RAM above 4 GiB"),
         x86("x86-usb-q35-4-128M", 4, memory="128M", note="little RAM"),
         x86("x86-usb-q35-4-16G", 4, memory="16G", note="RAM to 18 GiB: more than the old 8 GiB limit"),
@@ -341,7 +356,8 @@ def machines():
         arm("arm-virt-4", 4),
         arm("arm-virt-8", 8),
         arm("arm-virt-4-a53", 4, cpu="cortex-a53", note="oldest ARMv8.0 core"),
-        arm("arm-virt-4-cpumax", 4, cpu="max", note="every CPU feature QEMU has"),
+        arm("arm-virt-4-cpumax", 4, cpu="max", entropy=("tree", "seed", "generator"),
+            note="every CPU feature QEMU has, RNDR among them"),
         arm("arm-virt-4-2G", 4, memory="2G", note="more RAM"),
         arm("arm-virt-4-16G", 4, memory="16G", note="RAM to 17 GiB: more than the old 8 GiB limit"),
         arm("arm-virt-4-gicv3", 4, gic=3, note="newer interrupt controller"),
@@ -358,7 +374,9 @@ def machines():
         arm("arm-virt-4-release", 4, release=True, note="release kernel"),
         arm("arm-hvf-4-release", 4, gic=3, cpu="host", accel="hvf", release=True,
             note="release kernel on real Apple cores"),
-        arm("arm-raspi4b", 4, machine="raspi4b", cpu="cortex-a72", memory="2G",
+        # Its tree has no seed and the board no clock: the generator is not
+        # seeded and says so, and the wall clock waits to be set.
+        arm("arm-raspi4b", 4, machine="raspi4b", cpu="cortex-a72", memory="2G", entropy=(), clock=0,
             note="Raspberry Pi 4: starts at EL2, spin-table cores, device tree from x0"),
     ]
 
@@ -713,9 +731,83 @@ TIMING = (TIMING_PRIORITY, TIMING_LATENCY)
 PANIC = re.compile(r"kernel panic|unrecoverable fault|could not start|stopped: waiting")
 
 
-def check(text, cores, arm=False):
+# The bits of the quality word `random` prints (abi::entropy::quality), by the
+# names machines use for the sources they must have.
+SOURCES = {"seed": 0x100, "generator": 0x200, "firmware": 0x400, "tree": 0x800}
+
+
+def check_services(text, machine, window):
+    """The random number generator and the wall clock
+    (docs/entropy-and-time.md): the generator is seeded from the sources this
+    machine has and from no CPU source it lacks, or says it is not seeded and
+    refuses; its output passes `random`'s crude checks; and the wall clock
+    reads the host's time, where the machine has a clock."""
+    problems = []
+    for line in ["root: boot seed of 32 bytes", "random: 4096 bytes: no block repeated",
+                 "random: a reader can neither add to the generator nor set the clock",
+                 "random: done", "[kernel] random exited"]:
+        if line not in text:
+            problems.append(f"missing '{line}'")
+    if "random: WRONG" in text:
+        problems.append("the random program saw something wrong")
+    want = machine["entropy"]
+    quality = re.search(r"random: the generator is (seeded|NOT seeded), sources (0x[0-9a-f]+)", text)
+    counts = re.search(r"^entropy: (\d+) reads \((\d+) weak\), (\d+) refused, (\d+) reseeds", text, re.MULTILINE)
+    if not quality or not counts:
+        return problems + ["the generator did not say what it is seeded from, or what it counted"]
+    bits = int(quality.group(2), 16)
+    reads, weak, refused, reseeds = (int(n) for n in counts.groups())
+    if (quality.group(1) == "seeded") != bool(want) or bool(bits & 1) != bool(want):
+        problems.append(f"the generator is {quality.group(1)}, with sources {bits:#x}; expected {want or 'none'}")
+    for name, bit in SOURCES.items():
+        # The firmware's generator and the tree's seed depend on the version
+        # of QEMU and its firmware, so one that was not expected is no error.
+        if name in want and not bits & bit:
+            problems.append(f"the generator lacks the source '{name}' (sources {bits:#x})")
+        if name in ("seed", "generator") and name not in want and bits & bit:
+            problems.append(f"the generator has a CPU source '{name}' this CPU lacks")
+    if want:
+        if "entropy: seeded from " not in text or "root: boot seed of 32 bytes, from a seeded" not in text:
+            problems.append("the kernel or root does not say the generator is seeded")
+        if weak or refused:
+            problems.append(f"a seeded generator refused {refused} reads and gave {weak} weak ones")
+    else:
+        if "entropy: NOT SEEDED" not in text or "root: boot seed of 32 bytes, WEAK" not in text:
+            problems.append("the kernel or root does not say the generator is not seeded")
+        # `random` and root are each refused before they ask for weak output.
+        if refused < 2 or weak < 128:
+            problems.append(f"an unseeded generator refused {refused} reads and gave {weak} weak ones")
+    if reads < 128 or not reseeds:
+        problems.append(f"the generator counted {reads} reads and {reseeds} reseeds")
+    wall = re.search(r"random: wall clock (\d+) s since 1970 UTC, source (\d+), boot at (\d+) s", text)
+    sets = re.search(r"^wall clock: (\d+) reads, set (\d+) times", text, re.MULTILINE)
+    if machine["clock"]:
+        # QEMU's clocks follow the host's, in UTC, to the second.
+        if not wall:
+            problems.append("the wall clock was not read")
+        elif int(wall.group(2)) != machine["clock"]:
+            problems.append(f"the wall clock's source is {wall.group(2)}, not {machine['clock']}")
+        elif not window[0] - 3 <= int(wall.group(3)) <= int(wall.group(1)) <= window[1] + 3:
+            problems.append(f"the wall clock read {wall.group(1)} s (boot at {wall.group(3)} s); "
+                            f"the host's was {window[0]:.0f} to {window[1]:.0f}")
+        if "root: set the wall clock forward an hour and back" not in text or not sets or sets.group(2) != "2":
+            problems.append("the wall clock was not set forward and back")
+        # A PC has two clocks the kernel can read; both are read at boot.
+        if machine["clock"] == 1 and "from the firmware; the CMOS clock agrees" not in text:
+            problems.append("the CMOS clock was not read, or does not agree with the firmware's time")
+    else:
+        if "random: no wall clock on this machine" not in text or "wall clock: none until a program sets it" not in text:
+            problems.append("a machine with no clock did not say so")
+        if "root: the machine has no clock; set the wall clock, and it reads back" not in text or not sets or sets.group(2) != "1":
+            problems.append("the wall clock of a machine with none was not set")
+    return problems
+
+
+def check(text, cores, arm=False, machine=None, window=None):
     """Returns a list of problems; empty means it passed."""
     problems = []
+    if machine:
+        problems += check_services(text, machine, window)
     if PANIC.search(text):
         line = PANIC.search(text).group(0)
         problems.append(f"saw '{line}'")
@@ -743,7 +835,7 @@ def check(text, cores, arm=False):
         "fuzzer: survived",
         "allocating after: answered",
         "fuzzer: a call that does not exist is invalid",
-        "version: 2.1 features 0x3f",
+        "version: 2.2 features 0xff",
         # A fault handler maps the missing page and resumes, then ends it.
         "root: lazy: mapped the page it wrote to and resumed it",
         "lazy: the page is here, and holds 42",
@@ -876,6 +968,8 @@ def run(machine, attempt, timeout):
     name = machine["name"] + (f"-{attempt}" if attempt else "")
     log = os.path.join(OUT, name + ".log")
     start = time.monotonic()
+    # The host's wall clock over the run, which the machine's must read within.
+    began = time.time()
     shell = machine.get("shell", False)
     problem = None
     driven = machine.get("monitor", False)
@@ -922,7 +1016,8 @@ def run(machine, attempt, timeout):
     elif machine.get("scale"):
         problems = check_scale(text, machine["cores"])
     else:
-        problems = check(text, machine["cores"], "qemu-system-aarch64" in machine["command"])
+        problems = check(text, machine["cores"], "qemu-system-aarch64" in machine["command"],
+                         machine, (began, time.time()))
     if not (driven and not machine["serial"]) and machine["supported"]:
         problems += check_memory(text, machine["ram"])
     if seconds >= timeout:

@@ -5,7 +5,13 @@
 use nacre_core::entropy::{Entropy, quality};
 use nacre_core::wallclock::source;
 
+use core::sync::atomic::{AtomicU8, Ordering::Relaxed};
+
 use super::{firmware, random, rtc, timer};
+
+/// How the CMOS clock compared with the firmware's time: 0 not compared, 1
+/// within two seconds, 2 not.
+static CMOS_AGREES: AtomicU8 = AtomicU8::new(0);
 
 /// Finds the CPU's instructions; says which, for the log.
 pub fn probe_entropy() -> &'static str {
@@ -35,9 +41,28 @@ pub fn entropy_failures() -> u64 {
 /// 1970 UTC, and what the monotonic clock read then. The firmware's time if it
 /// gave one, else the CMOS clock's, read now. After the timer has started.
 pub fn boot_time() -> Option<(u64, u64, u64)> {
+    let cmos = rtc::read().and_then(|civil| civil.unix_seconds()).map(|seconds| (seconds, timer::now_ns()));
     if let Some((wall, cycles)) = firmware::time() {
-        return Some((source::FIRMWARE, wall, timer::ns_of_cycles(cycles)));
+        let at = timer::ns_of_cycles(cycles);
+        // The firmware's time is usually the CMOS clock's. Reading that too
+        // costs little and says when it is not: a clock kept in local time,
+        // or a firmware that has a zone.
+        if let Some((seconds, now)) = cmos {
+            let then = (seconds * 1_000_000_000).saturating_sub(now.saturating_sub(at));
+            let agrees = then.abs_diff(wall) <= 2_000_000_000;
+            CMOS_AGREES.store(if agrees { 1 } else { 2 }, Relaxed);
+        }
+        return Some((source::FIRMWARE, wall, at));
     }
-    let seconds = rtc::read()?.unix_seconds()?;
-    Some((source::CMOS, seconds.checked_mul(1_000_000_000)?, timer::now_ns()))
+    let (seconds, now) = cmos?;
+    Some((source::CMOS, seconds.checked_mul(1_000_000_000)?, now))
+}
+
+/// What else there is to say of the boot time, for the log.
+pub fn boot_time_note() -> &'static str {
+    match CMOS_AGREES.load(Relaxed) {
+        1 => "; the CMOS clock agrees",
+        2 => "; the CMOS clock does NOT agree: it may keep local time",
+        _ => "",
+    }
 }

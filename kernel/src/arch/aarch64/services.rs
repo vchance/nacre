@@ -106,3 +106,8 @@ pub fn boot_time() -> Option<(u64, u64, u64)> {
     let seconds = RTC_SECONDS.load(Relaxed);
     (seconds != 0).then(|| (source::PL031, seconds * 1_000_000_000, RTC_AT.load(Relaxed)))
 }
+
+/// What else there is to say of the boot time, for the log: nothing.
+pub fn boot_time_note() -> &'static str {
+    ""
+}

@@ -40,8 +40,9 @@ pub fn init(scheduler: &Scheduler, cores: usize) {
             };
             let _ = writeln!(
                 arch::Console,
-                "wall clock: {} s since 1970 UTC at boot, from {name}",
-                (wall - monotonic.min(wall)) / 1_000_000_000
+                "wall clock: {} s since 1970 UTC at boot, from {name}{}",
+                (wall - monotonic.min(wall)) / 1_000_000_000,
+                arch::boot_time_note()
             );
         }
         Some(_) => {

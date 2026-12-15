@@ -165,7 +165,9 @@ pub use devices::{
     load_ports, mask_line, ports_allowed, route_line, set_ports, unmask_line,
 };
 pub use paging::{free_memory, free_ram};
-pub use services::{boot_entropy, boot_time, entropy_failures, fresh_entropy, probe_entropy};
+pub use services::{
+    boot_entropy, boot_time, boot_time_note, entropy_failures, fresh_entropy, probe_entropy,
+};
 pub use smp::start_cores;
 pub use timer::{
     arm_timer, disarm_timer, idle, interrupt_core, now_ns, poll_interrupts,
