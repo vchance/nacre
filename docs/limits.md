@@ -171,6 +171,34 @@ The array of 128 frames goes; the space keeps a count, and charges as now. A
 space is freed by walking its own tables, one table a step, with a cursor. The
 root task's own pages become memory objects like anyone's.
 
+### 4.4 Status of L2 (2026-12-15): not built
+
+Stage L1 is built; L2 is not started in code. Raising any one of its limits
+alone would break a bound `docs/realtime.md` section 7 states, because today
+the fixed sizes *are* the bounds of the holds: `MAX_FRAMES` (128) bounds the
+end of an address space, `MAX_MAPPINGS` (16) bounds a domain's end and a
+`DELETE`, `PageList::MAX` (512) bounds a free and a `MAP`. So the pieces go
+together, in this order, each with its tests:
+
+1. Address-space tables counted, not listed (`core/src/space.rs`): free by
+   walking the tables with a cursor, a table a step, so a domain's end becomes
+   stepped (it is a single global hold today, `end` in the scheduler). The
+   kernel-started programs' own pages (image and stack, `spawn`) are the only
+   frames a space owns besides tables: they must become memory objects of the
+   spawn's budget first, or be tracked in a chain of kernel frames.
+2. Mapping records as budget-paid nodes on a per-domain list, replacing
+   `mappings: [Option<Mapping>; 16]`, with `unmap_where`, `DELETE`, `REVOKE`,
+   `destroy_object` and the teardown walking the list.
+3. List trees and the stepped free, `MAP`, `MAP_INTO`, unmap and `sync_code`
+   with "being freed" objects and a recorded mapping progress.
+4. `loader` (16 segments, 2 MiB steps), `user/src/heap.rs` and the image limit
+   follow once the kernel accepts what they ask for; ABI 3.0 (a bigger
+   `ALLOCATE`, a `MAP` that can answer `GONE` half way).
+
+Review 11.2 holds for each: the mapping records, list frames and table frames
+are charged to a budget in the same change that lets them grow. L1 already
+supplies what they need (any kernel allocation is a page of a budget).
+
 ## 5. Capability spaces
 
 Slots stay plain numbers, so no call changes. A domain's table is a radix tree
@@ -272,7 +300,7 @@ section 13.
 | Stage | What | Follows | Gets |
 |---|---|---|---|
 | L1 | Kernel memory grows from sandbox memory; one account (3) | **built** | budgets cover what they pay for |
-| L2 | List trees, stepped free and `MAP`, mapping records, page-table count, loader, heap and image limits (4) | L1; before locking stage 4, so that domain locks are written once, for the stepped form | **all of RAM usable** |
+| L2 | **not built; see 4.4** List trees, stepped free and `MAP`, mapping records, page-table count, loader, heap and image limits (4) | L1; before locking stage 4, so that domain locks are written once, for the stepped form | **all of RAM usable** |
 | L3 | IPC takes the world mark; exclusive drops the tables | part of locking stage 2 | domains no longer tied to lock guards |
 | L4 | IPC state in objects; thread records, run queues, timers, lists (6) | locking stage 3 (ids from frame numbers) | threads, endpoints and the rest unlimited |
 | L5 | Domain records, TLB tags, shootdown sets; admission bound (6, 7) | locking stage 4 | |
