@@ -10,6 +10,9 @@
 //! first, or remove one mapping of it. Nothing is remembered between steps but
 //! the budget's `dying` mark: each step looks at what is left, so any holder of
 //! `DESTROY` can carry on from where another stopped, and two can work at once.
+//! An `ALLOCATE` whose core is zeroing frames with no lock held cannot be taken
+//! by a step: it is marked, and the `DESTROY` waits as for a running thread
+//! (`allocate`).
 //!
 //! # What a step costs
 //!
@@ -52,7 +55,7 @@ pub(super) enum Work {
     Destroy(ObjectId),
     /// A `REVOKE`, which holds nothing (`revoke`).
     Revoke(Revocation),
-    /// An `ALLOCATE`, whose frames are in `Global::allocating` (`allocate`).
+    /// An `ALLOCATE`, whose state is in `Global::allocating` (`allocate`).
     Allocate,
     /// The budget is gone: the call is to be answered.
     Done,
@@ -80,6 +83,14 @@ impl<H: Host> Scheduler<H> {
 
     /// Takes one step of thread `t`'s `DESTROY` or `REVOKE`.
     pub(super) fn work(&self, t: usize) -> Flow {
+        // An `ALLOCATE`'s steps let go of the lock, so they are their own.
+        let (work, dying) = {
+            let thread = self.thread(t);
+            (thread.work, thread.dying)
+        };
+        if work == Some(Work::Allocate) && !dying {
+            return self.continue_allocation(t);
+        }
         let id = self.id(t);
         let mut slow = self.lock_slow_for(Some(t), metrics::LOCK_WORK);
         let mut locked = slow.view();
@@ -128,7 +139,7 @@ impl<H: Host> Locked<'_, '_, H> {
         let root = match work {
             Some(Work::Destroy(root)) => root,
             Some(Work::Revoke(revocation)) => return self.continue_revoke(t, revocation),
-            Some(Work::Allocate) => return self.continue_allocation(t),
+            Some(Work::Allocate) => unreachable!("an ALLOCATE's steps are not taken here"),
             _ => return self.answered(t),
         };
         s.metrics.teardown_step();
@@ -223,14 +234,18 @@ impl<H: Host> Locked<'_, '_, H> {
             return Step::More;
         }
         // Then what is being made of memory it paid for, by threads that stay:
-        // their next step finds nothing, and they are answered `GONE`.
+        // their next step finds nothing, and they are answered `GONE`. One
+        // whose core is zeroing more frames cannot go until that core has
+        // taken the lock again, which it does after at most one chunk.
         for t in 0..MAX_THREADS {
             let paid = self.g.allocating[t]
                 .as_ref()
                 .is_some_and(|a| self.g.objects.within(a.budget, root));
             if paid {
-                self.cancel_allocation(t);
-                return Step::More;
+                if self.cancel_allocation(t) {
+                    return Step::More;
+                }
+                waiting = true;
             }
         }
         // Then the devices its domains made, which sit in the kernel's chunks.

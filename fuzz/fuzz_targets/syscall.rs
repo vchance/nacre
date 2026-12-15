@@ -11,7 +11,9 @@
 //! are split and destroyed, a step at a time, with other calls between. A
 //! process
 //! that blocks is skipped until a call by another wakes it, or the clock
-//! passes its deadline; the run just goes on with the others.
+//! passes its deadline; the run just goes on with the others. An `ALLOCATE`
+//! step holds no lock while it zeroes (`docs/locking.md`): the input also
+//! picks a call for another core to make right then.
 //!
 //! After every operation the scheduler's own wait check runs, and the
 //! charges and frame accounting that the unit tests' `Rig::check` makes. Every
@@ -19,6 +21,8 @@
 //!
 //! Run with `cargo +nightly fuzz run syscall` from the repository root.
 #![no_main]
+
+use std::rc::Rc;
 
 use libfuzzer_sys::arbitrary::Unstructured;
 use libfuzzer_sys::fuzz_target;
@@ -81,7 +85,8 @@ fn program() -> Vec<u8> {
 
 struct Driver {
     /// First, so it is dropped before the machine it frees its frames to.
-    scheduler: Box<Scheduler<Fake>>,
+    /// Shared with what runs in an `ALLOCATE` window.
+    scheduler: Rc<Scheduler<Fake>>,
     world: World,
     before: usize,
     budgets: Vec<ObjectId>,
@@ -96,7 +101,7 @@ impl Driver {
         let world = World::with_pool(FRAMES, FRAMES);
         let before = world.free_count() + world.kernel_free_count();
         let mut d = Driver {
-            scheduler: Box::new(Scheduler::new()),
+            scheduler: Rc::new(Scheduler::new()),
             world,
             before,
             budgets: Vec::new(),
@@ -233,6 +238,38 @@ impl Driver {
         (!held.is_empty()).then(|| held[seed as usize % held.len()])
     }
 
+    /// Has process `q` make call `number` on another core inside the next
+    /// `ALLOCATE` window, if there is one and it can then. Not an IPC call,
+    /// which might switch threads, nor one that makes a budget the accounts
+    /// would have to learn of.
+    fn in_window(&self, q: usize, number: u64, args: [u64; WORDS]) {
+        let skipped = [
+            call::CALL,
+            call::SEND,
+            call::RECEIVE,
+            call::REPLY,
+            call::REPLY_RECEIVE,
+            call::SIGNAL,
+            call::WAIT,
+            call::SPLIT,
+        ];
+        if skipped.contains(&number) {
+            return;
+        }
+        let s = self.scheduler.clone();
+        self.world.in_next_window(move || {
+            if !s.alive(q) || s.state(q) != State::Ready || s.is_working(s.id(q)) {
+                return;
+            }
+            let id = s.id(q);
+            let event = Event::Syscall { number, args };
+            // It is in the middle of nothing: the caller is on core 0.
+            if let After::Stop = s.finish(id, FakeContext::default(), event, 1) {
+                assert!(s.park(id).is_none());
+            }
+        });
+    }
+
     /// Points the arguments of a call on domains at things `p` holds.
     fn aim(&self, p: usize, number: u64, args: &mut [u64; WORDS]) {
         if !self.scheduler.alive(p) {
@@ -357,12 +394,13 @@ impl Driver {
     /// What `Rig::check` of the unit tests checks.
     fn check(&self) {
         self.scheduler.check_waits();
+        // Charged for an `ALLOCATE` in progress, not yet taken.
+        let ahead = self.scheduler.charged_ahead();
         let global = self.scheduler.global();
         for domain in global.domains.iter().flatten() {
             assert_eq!(domain.charged, domain.space.frame_count());
         }
-        // Charged for an `ALLOCATE` in progress, not yet taken.
-        let mut paid = -(global.charged_ahead() as isize);
+        let mut paid = -(ahead as isize);
         let mut chunks = 0usize;
         let mut budgets: Vec<_> = self.budgets.iter().map(|id| id.0).collect();
         budgets.sort_unstable();
@@ -452,6 +490,14 @@ fuzz_target!(|data: &[u8]| {
                 d.collect();
             }
             if d.scheduler.alive(p) && d.scheduler.is_working(d.scheduler.id(p)) {
+                let q = d.processes[args[6] as usize % d.processes.len()];
+                if d.scheduler.alive(q) && q != p {
+                    let other = args[7] % 39;
+                    let mut theirs = args;
+                    theirs[0] = if mode & 4 == 0 { BUDGET_SLOT } else { args[5] % 8 };
+                    d.aim(q, other, &mut theirs);
+                    d.in_window(q, other, theirs);
+                }
                 d.event(p, Event::Work);
             }
             d.check();
@@ -483,6 +529,17 @@ fuzz_target!(|data: &[u8]| {
             }
             Event::Syscall { number, args }
         };
+        // Another core's call, should this one open a window.
+        if mode & 0x04 != 0 || number == call::ALLOCATE {
+            let q = d.processes[args[6] as usize % d.processes.len()];
+            let other = args[7] % 39;
+            let mut theirs = args;
+            theirs[0] = if mode & 1 == 0 { BUDGET_SLOT } else { args[5] % 8 };
+            if d.scheduler.alive(q) && q != p {
+                d.aim(q, other, &mut theirs);
+                d.in_window(q, other, theirs);
+            }
+        }
         if let Some(result) = d.event(p, event) {
             assert!(
                 result[0] <= status::REFUSED,

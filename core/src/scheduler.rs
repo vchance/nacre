@@ -48,7 +48,7 @@ mod teardown;
 use teardown::Work;
 
 mod allocate;
-use allocate::Allocation;
+use allocate::{Allocation, Half};
 
 mod revoke;
 use revoke::Revocation;
@@ -118,10 +118,10 @@ pub trait Host: Arch {
     /// Makes a thread run from `address` when it next runs: an address of
     /// program memory.
     fn resume_at(context: &mut Self::Context, address: usize);
-    /// The number of the core this runs on, from 0: for what is counted
-    /// about each.
-    fn core() -> usize;
-
+    /// Called with no lock held, after an `ALLOCATE` step has taken and
+    /// zeroed its frames and before it takes the lock to record them: where
+    /// the tests and the fuzzer put what other cores may do meanwhile.
+    fn allocation_filled() {}
     /// The registers of a program about to start at `entry`, with `stack` as
     /// its stack pointer and `argument` in its first argument register.
     fn new_context(entry: usize, stack: usize, argument: usize) -> Self::Context;
@@ -685,8 +685,9 @@ pub struct Global<H: Host> {
     /// found it has let go of every object's lock (`Locked::settle`). Empty
     /// whenever the global lock is free.
     pending: [Option<Pending>; MAX_THREADS],
-    /// Per thread: the memory object it is making a chunk at a time.
-    allocating: [Option<Allocation<H>>; MAX_THREADS],
+    /// Per thread: the memory object it is making a chunk at a time. The
+    /// frames it has so far are in `Scheduler::half_made`.
+    allocating: [Option<Allocation>; MAX_THREADS],
 }
 
 pub struct Scheduler<H: Host> {
@@ -695,6 +696,11 @@ pub struct Scheduler<H: Host> {
     domains: [Domain; MAX_DOMAINS],
     /// Per thread: its record. Indexed by thread, not by domain.
     records: [SpinLock<Thread<H::Context>>; MAX_THREADS],
+    /// Per thread: the frames of the `ALLOCATE` it is in (`allocate`). Taken
+    /// out, without the global lock, by the thread's core while it zeroes
+    /// more, so that nothing else can free them then; `Global::allocating`
+    /// says the rest.
+    half_made: [SpinLock<Option<Half<H>>>; MAX_THREADS],
     /// The state of every endpoint, notification and reply object, each under
     /// its own lock; the objects in `Global` say which slot is whose.
     endpoints: [SpinLock<Endpoint>; ENDPOINTS],
@@ -764,6 +770,7 @@ macro_rules! scheduler_body {
             }),
             domains: array_of!(MAX_DOMAINS, Domain::new()),
             records: array_of!(MAX_THREADS, SpinLock::new(Thread::new())),
+            half_made: array_of!(MAX_THREADS, SpinLock::new(None)),
             endpoints: array_of!(ENDPOINTS, SpinLock::new(Endpoint::new())),
             notifications: array_of!(NOTIFICATIONS, SpinLock::new(Notification::new())),
             replies: array_of!(REPLIES, SpinLock::new(ReplyObject::new())),
@@ -979,6 +986,9 @@ impl<H: Host> Scheduler<H> {
         locked.g.pending.fill(None);
         // Frees the frames of what was being made.
         locked.g.allocating.iter_mut().for_each(|a| *a = None);
+        for half in &self.half_made {
+            *half.lock() = None;
+        }
         locked.g.tree.clear();
         for (number, line) in self.line_numbers.iter().zip(&self.lines) {
             number.store(NO_LINE, Release);
@@ -1598,6 +1608,7 @@ impl<H: Host> Scheduler<H> {
                 Flow::Ran
             }
             call::INTERRUPT_ACK => self.interrupt_ack(i, args[0]),
+            call::ALLOCATE => self.allocate(i, args[0], args[1]),
             call::WRITE => {
                 let reply = self.write(i, args[0], args[1]);
                 self.complete(i, reply)
@@ -2249,12 +2260,15 @@ impl<H: Host> Scheduler<H> {
             };
             assert_eq!(locked.g.handled & 1 << i != 0, alive && handler, "thread {i}");
             assert_eq!(locked.g.faulted & 1 << i != 0, alive && fault, "thread {i}");
-            if locked.g.allocating[i].is_some() {
-                let work = self.thread(i).work;
-                assert!(
-                    alive && work == Some(Work::Allocate),
-                    "thread {i} left an allocation"
-                );
+            // One cancelled while its core was zeroing outlives its thread
+            // only until that core takes the lock. A thread between two steps
+            // owes one.
+            if locked.g.allocating[i].as_ref().is_some_and(|a| !a.cancelled) {
+                assert!(alive, "thread {i} left an allocation");
+                if self.half_made[i].lock_rank(rank::PAGES | i as u32).is_some() {
+                    let work = self.thread(i).work;
+                    assert!(work == Some(Work::Allocate), "thread {i} left an allocation");
+                }
             }
             if !alive {
                 continue;
@@ -3067,10 +3081,6 @@ impl<H: Host> Locked<'_, '_, H> {
             call::INTERRUPT_BIND => self.interrupt_bind(t, d, a, b, c),
             call::MAP => self.map(d, a, b),
             call::REVOKE => match self.revoke(t, d, a) {
-                Ok(reply) => reply,
-                Err(flow) => break 'call Err(flow),
-            },
-            call::ALLOCATE => match self.allocate(t, d, a, b) {
                 Ok(reply) => reply,
                 Err(flow) => break 'call Err(flow),
             },

@@ -6,6 +6,8 @@ use crate::cap::{ObjectId, Rights};
 use crate::fake::{Fake, FakeContext, World};
 use crate::mm::PAGE;
 use crate::object::Object;
+use std::rc::Rc;
+
 use crate::scheduler::{After, Event, MAX_THREADS, Scheduler, State, WORDS, call, status};
 use crate::space::USER_BASE;
 use crate::tests::elf::{EXECUTE, image, load_segment};
@@ -33,7 +35,9 @@ pub fn failed(status: u64) -> Outcome {
 
 pub struct Rig {
     /// First, so it is dropped before the machine it frees its frames to.
-    pub scheduler: Box<Scheduler<Fake>>,
+    /// Shared, so that what a test has run in an `ALLOCATE` window can hold it
+    /// (`World::in_next_window`).
+    pub scheduler: Rc<Scheduler<Fake>>,
     pub world: World,
     /// Frames free before the first object was made.
     pub before: usize,
@@ -88,7 +92,7 @@ impl Rig {
         Rig {
             world,
             kernel_before,
-            scheduler: Box::new(Scheduler::new()),
+            scheduler: Rc::new(Scheduler::new()),
             before,
             budgets: Vec::new(),
             kernel_frames: 0,
@@ -430,12 +434,13 @@ impl Rig {
     /// plus the kernel's own chunks and directories.
     pub fn check(&self) {
         self.scheduler.check_waits();
+        // Charged for an `ALLOCATE` in progress, not yet taken.
+        let ahead = self.scheduler.charged_ahead();
         let global = self.scheduler.global();
         for domain in global.domains.iter().flatten() {
             assert_eq!(domain.charged, domain.space.frame_count());
         }
-        // Charged for an `ALLOCATE` in progress, not yet taken.
-        let mut paid = -(global.charged_ahead() as isize);
+        let mut paid = -(ahead as isize);
         let mut chunks = 0usize;
         // An object's number may be reused once it is gone, so a budget may
         // be listed twice.

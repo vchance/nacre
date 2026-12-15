@@ -104,6 +104,9 @@ pub mod rank {
     pub const RUNQUEUE: u32 = 8 << 16;
     /// What keeps one core's output whole: taken last, and nothing under it.
     pub const CONSOLE: u32 = 9 << 16;
+    /// The frames of an `ALLOCATE` in progress, by thread: taken with the
+    /// global lock held or with nothing held, and nothing under it.
+    pub const PAGES: u32 = 10 << 16;
 }
 
 #[cfg(any(test, feature = "fake"))]

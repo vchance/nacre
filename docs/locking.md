@@ -1,6 +1,7 @@
 # Fine-grained locking
 
-Status: accepted 2026-12-14 (section 16). Design only; nothing here is built. Implements the
+Status: accepted 2026-12-14 (section 16). Stages 0 and 1 are built (section 13); the
+rest is design. Implements the
 owner's decision to scale the kernel's lock use, with memory allocation first.
 Numbers marked *estimate* are derived, not measured. Claims about other systems
 are cited in section 12; what could not be checked is marked **(unverified)**.
@@ -232,6 +233,52 @@ core holds up to 23 locks behind guards that move; after this design the most
 held at once outside the exclusive mode is about 9 (section 5), so a queue lock
 with a small per-core array of nodes becomes possible. Keep ticket locks until a
 measurement asks for more.
+
+### 3.8 Built in stage 1
+
+**The window.** An `ALLOCATE` step is two parts (`core/src/scheduler/allocate.rs`).
+The first takes no lock but the thread's own `half_made` slot (rank above every
+other), which holds the frames between steps; it takes and zeroes 16 pages.
+The second takes the global lock and records. The first step also has a part
+before them, under the global lock, that checks the call and charges the whole
+cost. So a call of `n` chunks holds the lock `n + 1` times, none of them with
+anything to zero.
+
+Whether the frames are in the slot says who may free them. In the slot, a
+`DESTROY` step or the thread's end frees them at once. Taken out by the thread's
+core, it can only mark the allocation; the charge and the reference to the
+budget stay until that core takes the lock, sees the mark, and frees
+everything, and the `DESTROY` waits (`Step::Wait`) until then, at most one
+chunk. So no frame is free while it is being zeroed, and no page is given back
+while its frame is held.
+
+| What happens while the core zeroes | What the record does |
+|---|---|
+| the thread is stopped, or its domain ends (another core can only mark it: the thread is held) | frees; the call is never answered |
+| every domain is ended (`end_all`), which retires even a held thread | the entry outlives the thread; frees |
+| the budget, or one above it, is marked dying | frees; `GONE`; the `DESTROY` was waiting |
+| the capability leaves its slot (`REVOKE`, `DELETE`, a move by another thread) | frees; `GONE` |
+| another thread allocates from the same budget | nothing: each was charged in full before it began |
+| the caller's table fills | frees; `FULL` |
+| memory runs out | frees; `NO_MEMORY` |
+
+**The bitmap.** The levels stayed counts, not the summary bits of 3.3: a
+reservation is taken off the total, moved down as one for a whole batch, and
+ends in one atomic AND of the bits of a word. No lock. A free of a list sets
+one word's bits with one write (`give_back_all`). Each core's cursor is a word
+of the bitmap, on its own cache line, the cores started `words / cores` apart;
+it takes from the 2 MiB group its cursor is in until that is empty, then from
+the next with room. Without cursors (the host tests, and the kernel before the
+cores are up) the lowest free frame is taken, as before. The count and the
+low-water mark are written once a batch.
+
+**Audit: what else zeroes or frees many frames under the global lock.** Freeing
+a memory object or an allocation (up to 512 pages, in `DELETE`, a `DESTROY`
+step or a domain's end) stays under the lock, as a few writes a word now. An
+address space's end (up to 128 frames, one at a time) stays. `CREATE`, `SPLIT`,
+`THREAD_CREATE`, `DOMAIN_CREATE` and `MAP` zero a few kernel frames under the
+lock; this note moves them with those calls (stages 3 to 6). Zeroing of the
+boot images is at boot only.
 
 ## 4. The world lock
 
@@ -524,6 +571,45 @@ are the least reliable: the machine has four fast cores, other programs ran, and
 a preempted virtual core stalls the ticket lock's queue (section 8). The
 stages that follow are compared against this table, on the same machine.
 
+### After stage 1 (2026-12-14)
+
+The same machine, host and build as above, with the kernels before and after
+stage 1 run alternately, five runs each, medians. The host's load average was 5
+to 8 throughout, from other programs. The figures differ from the stage 0 table
+(the host was quieter), so compare the two columns here, not the tables.
+Operations a second a core, before / after:
+
+| Case | 1 core | 2 | 4 | 8 |
+|---|---|---|---|---|
+| `ALLOCATE` 16 pages and `DELETE`, own domain | 19350 / 18217 | 10489 / 11759 | 4658 / 5365 | 1491 / 1638 |
+| `ALLOCATE` 512 pages and `DELETE`, own domain | 1385 / 1586 | 732 / 1442 | 303 / 833 | 85 / 233 |
+| `DERIVE`, `MAP`, `DELETE`, own domain | 20113 / 20154 | 11477 / 11539 | 5531 / 5319 | 1584 / 1613 |
+| `ALLOCATE` 16 pages, one domain and budget | 19470 / 18019 | 10552 / 11655 | 4949 / 5405 | 1378 / 1575 |
+| `ALLOCATE` 512 pages, one domain | 1348 / 1602 | 735 / 1474 | 308 / 806 | 90 / 222 |
+| `DERIVE`, `MAP`, `DELETE`, one domain | 20220 / 20065 | 11134 / 11045 | 4954 / 4787 | 1297 / 1244 |
+| Split a budget, start a domain, `DESTROY` | 1117 / 981 | 584 / 586 | 254 / 251 | 123 / 121 at 6 cores |
+| `DERIVE`, `SEND`, `REVOKE` a session | 11415 / 11421 | 6614 / 6478 | 2981 / 3070 | 868 / 899 |
+| IPC round trip (same core) | 94326 / 93912 | 93366 / 93401 | 87169 / 88296 | 54347 / 54463 |
+
+The observer on core 0: its round trip beside the `ALLOCATE` cases at 2, 4 and
+8 workers went from 37, 69 and 82 us to 20, 44 and 56 us (16 pages) and from 34,
+65 and 91 us to 12, 24 and 34 us (512 pages); beside IPC workers it is 9.2 to
+19 us before and after. How late it wakes did not change beyond the noise,
+except beside 512-page allocations on 8 workers (223 to 92 us).
+
+- 512 pages: about twice the work on 2 cores, 2.6 times on 4 and 8, and more
+  on one core too. Still 13% of one core's rate on 8: each chunk takes the
+  global lock once to record.
+- 16 pages: 10% more on 2 to 8 cores, and **6 to 7% less on one**, the cost of
+  a second hold of the lock (with its 16 table locks) for a call that had one.
+  The lock is still the bound; stage 3 takes `ALLOCATE` off it.
+- The churn case on one core is noisy (one run in five far lower in each
+  kernel); its other figures are unchanged.
+- The global lock, summed over a run: held 6.3 s before and 5.9 s after, waited
+  for 16.4 s and 15.2 s. `ALLOCATE`'s holds are more and shorter (p50 under
+  32 us before, under 8 us after); its later steps were counted as "teardown
+  work" before and as `ALLOCATE` now.
+
 ## 11. Verifying
 
 - **Rank checker**: the new classes, "one at a time", and a lower depth. Every
@@ -592,7 +678,7 @@ stage whose "after" numbers say the next is not worth it.
 | Stage | What | Calls that leave the exclusive mode |
 |---|---|---|
 | 0 | Lock metrics, the `scale` program, the "before" numbers. No core limit: per-core blocks and core sets sized at boot (section 9). | none |
-| 1 | Zeroing outside the lock: an `ALLOCATE` step lets go of the global lock, claims and zeroes, takes it again to record. The lock-free bitmap with summaries, per-core cursors and batch claims (with the parallel branch). | none; `ALLOCATE` holds the lock for microseconds less a chunk |
+| 1 | **Built** (3.8, "After stage 1"). Zeroing outside the lock: an `ALLOCATE` step lets go of the global lock, claims and zeroes, takes it again to record. The lock-free bitmap with counts, per-core cursors and batch claims. | none; `ALLOCATE` holds the lock for microseconds less a chunk |
 | 2 | The world lock, every non-IPC call exclusive. Per-core capability ids and "current" call; atomic slot pools. | none: same behaviour, new mechanism |
 | 3 | Budget locks, atomic reference counts, object ids from frame numbers. | `ALLOCATE`, `CREATE`, `SPLIT` |
 | 4 | Domain locks; one shootdown a hold. | `MAP`, `WRITE`'s copy, `DOMAIN_INFO`, `CONTEXT_SET`, `CONTEXT_BIND`, `DOMAIN_CEILING`, `THREAD_CREATE`, `THREAD_START`, `THREAD_STOP` |

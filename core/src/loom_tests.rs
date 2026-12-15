@@ -800,6 +800,9 @@ mod machine {
             KERNEL.lock().unwrap().expect("no machine")
         }
         fn sync_code(_: usize, _: usize) {}
+        fn core() -> usize {
+            0
+        }
         fn table_entry(address: usize) -> u64 {
             Fake::table_entry(address)
         }
@@ -829,10 +832,6 @@ mod machine {
     impl Host for LoomHost {
         type Context = FakeContext;
         type Fault = &'static str;
-        fn core() -> usize {
-            0
-        }
-
         fn report_fault(fault: &&'static str, context: &FakeContext) -> FaultReport {
             Fake::report_fault(fault, context)
         }
@@ -920,12 +919,16 @@ fn syscall(s: &Sched, p: usize, core: usize, number: u64, args: [u64; WORDS]) ->
     match s.finish(s.id(p), FakeContext::default(), event, core) {
         After::Continue(context) => Done::Ran(context.result.expect("answered")),
         // The steps of a `DESTROY`, one after another, as its core takes them.
-        After::Work(context, _) => {
-            let mut context = context;
+        After::Work(context, waiting) => {
+            let (mut context, mut waiting) = (context, waiting);
             loop {
+                // One that waits for another core lets it run.
+                if waiting {
+                    thread::yield_now();
+                }
                 match s.finish(s.id(p), context, Event::Work, core) {
                     After::Continue(context) => break Done::Ran(context.result.expect("answered")),
-                    After::Work(next, _) => context = next,
+                    After::Work(next, wait) => (context, waiting) = (next, wait),
                     _ => panic!("a DESTROY that did not come back"),
                 }
             }
@@ -1907,7 +1910,8 @@ fn loom_destroy_racing_a_thread_start() {
 /// As `check_big`, with one forced preemption: a counter slot is dozens of
 /// words, each a point loom must interleave, so the models of the counters keep
 /// to what one preemption can show (a reader cut in the middle of a writer, or
-/// a writer in the middle of a reset).
+/// a writer in the middle of a reset). Also two `ALLOCATE`s at once, whose
+/// holds of the lock are too many to interleave further.
 fn check_big_shallow(body: impl Fn() + Send + Sync + 'static) {
     let body = std::sync::Arc::new(body);
     let mut model = loom::model::Builder::new();
@@ -2360,7 +2364,7 @@ fn allocation_against(what: u64) {
             other => panic!("{other:?}"),
         };
         s.check_waits();
-        assert_eq!(s.global().charged_ahead(), 0);
+        assert_eq!(s.charged_ahead(), 0);
         if what == call::DESTROY {
             assert!(s.global().objects.get(object).is_none());
         } else if failed {
@@ -2403,10 +2407,39 @@ fn loom_the_end_of_a_domain_racing_its_allocation() {
         }
         assert!(!s.alive(x));
         s.check_waits();
-        assert_eq!(s.global().charged_ahead(), 0);
+        assert_eq!(s.charged_ahead(), 0);
         // All of it back, unless the object was made first and its capability
         // went with the domain.
         assert_eq!(s.global().objects.left(object), 40, "{allocated:?}");
+    });
+}
+
+/// Two threads of two domains allocate from one budget at once, their frames
+/// taken and zeroed with no lock held: nothing is lost or charged twice.
+#[test]
+fn loom_two_allocations_from_one_budget() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    check_big_shallow(|| {
+        let (s, budget, _) = world();
+        let m = s.spawn_bare("m", &[], budget).unwrap();
+        let x = s.spawn_bare("x", &[], budget).unwrap();
+        let sub = made(&s, m, call::SPLIT, [abi::BUDGET_SLOT as u64, 40, 0, 0]);
+        let object = s.capability_of(s.domain_of(m), sub).unwrap().object;
+        let lent = s.give(s.domain_of(m), sub, s.domain_of(x), rights::ALL);
+        let other = {
+            let s = s.clone();
+            spawn_big(move || allocating(&s, x, 1, lent))
+        };
+        let mine = allocating(&s, m, 0, sub);
+        let theirs = other.join().unwrap();
+        for done in [mine, theirs] {
+            assert!(matches!(done, Done::Ran([status::OK, ..])), "{done:?}");
+        }
+        s.check_waits();
+        assert_eq!(s.charged_ahead(), 0);
+        // Three pages and a page list each, and the chunk the two objects
+        // share.
+        assert_eq!(s.global().objects.left(object), 40 - 2 * 4 - 1);
     });
 }
 
@@ -2416,7 +2449,7 @@ fn loom_the_end_of_a_domain_racing_its_allocation() {
 mod frames {
     use loom::sync::Arc;
 
-    use crate::frames::{Class, Extents, FAN, FrameAllocator};
+    use crate::frames::{Class, Cursor, Extents, FAN, FrameAllocator};
     use crate::mm::PAGE;
     use crate::sync::atomic::AtomicU64;
 
@@ -2526,5 +2559,48 @@ mod frames {
             allocator.give_back(mine);
             assert_eq!(drain(&allocator), [address(0), address(2 * GROUP)]);
         });
+    }
+
+    /// Two batches, each from a cursor of its own: no frame twice, and none
+    /// left while either wanted more.
+    #[test]
+    fn loom_frames_two_batches_share_nothing() {
+        model(|| {
+            let allocator = with_free(&[0, 1, 64, GROUP]);
+            let other = allocator.clone();
+            let thread = loom::thread::spawn(move || batch(&other, 3));
+            let mine = batch(&allocator, 3);
+            let theirs = thread.join().unwrap();
+            let mut all = [mine, theirs].concat();
+            all.sort_unstable();
+            assert_eq!(all, [0, 1, 64, GROUP].map(address));
+            assert_eq!(allocator.claim(false), None);
+        });
+    }
+
+    /// A batch given back as one, word by word, while a batch is taken: the
+    /// taker has no less than was free all along, and nothing is lost.
+    #[test]
+    fn loom_frames_a_batch_racing_a_batch_free_loses_nothing() {
+        model(|| {
+            let allocator = with_free(&[0, 1, 64]);
+            let held = batch(&allocator, 2);
+            let other = allocator.clone();
+            let thread = loom::thread::spawn(move || other.give_back_all(held.into_iter()));
+            let mine = batch(&allocator, 3);
+            thread.join().unwrap();
+            assert!(!mine.is_empty(), "one was free throughout");
+            let mut all = [mine, drain(&allocator)].concat();
+            all.sort_unstable();
+            assert_eq!(all, [0, 1, 64].map(address));
+        });
+    }
+
+    /// Up to `want` frames, from a cursor that starts past them.
+    fn batch(allocator: &FrameAllocator, want: usize) -> std::vec::Vec<usize> {
+        let cursor = Cursor::new();
+        let mut got = std::vec::Vec::new();
+        allocator.claim_for(Some(&cursor), want, |address| got.push(address));
+        got
     }
 }

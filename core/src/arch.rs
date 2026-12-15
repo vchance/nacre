@@ -29,6 +29,10 @@ pub trait Arch: 'static {
     /// keep the pointer.
     fn with_window<R>(slot: usize, physical: usize, f: impl FnOnce(*mut u8) -> R) -> R;
 
+    /// The number of the core the caller runs on, from 0. The allocators ask
+    /// only once their cores have cursors (`FrameAllocator::set_cursors`).
+    fn core() -> usize;
+
     /// The allocator over this machine's sandbox memory: pages programs use.
     fn frames() -> &'static FrameAllocator;
     /// The allocator over the kernel pool: page tables, kernel objects.
