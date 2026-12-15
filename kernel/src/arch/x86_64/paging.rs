@@ -123,6 +123,11 @@ unsafe extern "C" {
 /// The kernel's root table, which also serves while a core runs no program.
 static KERNEL_ROOT: AtomicUsize = AtomicUsize::new(0);
 
+/// The physical address of the kernel's root table.
+pub fn kernel_root() -> usize {
+    KERNEL_ROOT.load(Relaxed)
+}
+
 /// A program's new root table gets the kernel's entries: on x86-64 one root
 /// covers both, and the kernel's pages are not user accessible.
 pub fn prepare_user_root(root: &mut [u64; 512]) {
@@ -195,7 +200,6 @@ fn map_image(mapper: &mut Mapper, offset: usize) -> (usize, usize) {
     let mut guards = [0usize; 48];
     let mut count = 0;
     for page in core::iter::once(efi::guard_page())
-        .chain(smp::guard_pages())
         .chain(exception::guard_pages())
     {
         guards[count] = page;
@@ -324,7 +328,7 @@ pub fn init(then: extern "sysv64" fn() -> !) -> ! {
         crate::window::BASE,
         (&raw const crate::window::TABLE) as usize,
     );
-    let reserved = crate::frames::reserve(|see| efi::free_ram(see));
+    let reserved = crate::frames::reserve(super::acpi::processor_count(), |see| efi::free_ram(see));
 
     // Below 4 GiB: everything but free RAM and our image, which is mapped
     // above. That leaves the devices, ACPI tables and the other memory the

@@ -7,6 +7,7 @@ mod efi;
 mod exception;
 mod fpu;
 mod ioapic;
+mod local;
 pub mod paging;
 mod screen;
 mod serial;
@@ -68,7 +69,7 @@ pub use devices::{
     load_ports, mask_line, ports_allowed, route_line, set_ports, unmask_line,
 };
 pub use efi::{free_memory, free_ram};
-pub use smp::{MAX_CORES, start_cores};
+pub use smp::start_cores;
 pub use timer::{
     arm_timer, disarm_timer, idle, interrupt_core, now_ns, poll_interrupts,
     start as start_timer, ticks,

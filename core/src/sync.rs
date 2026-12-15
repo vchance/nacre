@@ -8,8 +8,11 @@
 //! needs a node whose address stays put while queued, and the kernel holds up
 //! to 23 ranked locks at once behind guards that move. A ticket lock is two
 //! words in the lock, needs no node, no core number (so it works before the
-//! kernel has one) and stays a `const` value. With at most 64 cores, and locks
-//! per object, table and queue, waiters on one lock are few.
+//! kernel has one) and stays a `const` value. A release costs in proportion to
+//! the cores waiting, so with many cores a lock that all of them want, the
+//! global lock above all, is where this shows: `metrics` counts its waits, and
+//! `docs/locking.md` says what is to be done if they are long. Locks per
+//! object, table and queue have few waiters.
 //!
 //! Interrupts: kernel code runs with interrupts masked, so a core holding or
 //! waiting for a lock is never interrupted, and no handler on that core can
@@ -141,18 +144,19 @@ mod held {
     }
 }
 
-/// Kernel debug builds check ranks too, with a stack of held ranks per core
-/// in a fixed array. A core holds locks only with interrupts masked, so only
-/// it touches its own stack. The core's number comes from a function the
-/// kernel registers with `set_core_id`; until it has, nothing is checked.
+/// Kernel debug builds check ranks too, with a stack of held ranks per core,
+/// sized at boot. A core holds locks only with interrupts masked, so only it
+/// touches its own stack. The core's number comes from a function the kernel
+/// registers with `set_core_id`, with the stacks; until it has, nothing is
+/// checked.
 #[cfg(all(not(any(test, feature = "fake")), debug_assertions))]
 mod held {
     use core::sync::atomic::AtomicU32;
     use core::sync::atomic::AtomicUsize;
     use core::sync::atomic::Ordering::Relaxed;
 
-    /// As many cores as the idle mask has bits for.
-    const CORES: usize = 64;
+    use crate::cores::BootCell;
+
     /// The most locks one core holds at once. The slow path holds the global
     /// lock and every domain's table (`MAX_DOMAINS`, 16), and may then take
     /// an object, a reply object, a link, a thread, a timer queue and a run
@@ -161,11 +165,32 @@ mod held {
 
     /// The registered function, as an address; 0 if there is none.
     static CORE_ID: AtomicUsize = AtomicUsize::new(0);
-    static HELD: [[AtomicU32; DEPTH]; CORES] =
-        [const { [const { AtomicU32::new(0) }; DEPTH] }; CORES];
-    static COUNT: [AtomicUsize; CORES] = [const { AtomicUsize::new(0) }; CORES];
+    static STACKS: BootCell<&'static [HeldStack]> = BootCell::new();
 
-    pub fn set_core_id(core_id: fn() -> usize) {
+    /// The ranks one core holds, and how many.
+    #[repr(align(64))]
+    pub struct HeldStack {
+        ranks: [AtomicU32; DEPTH],
+        count: AtomicUsize,
+    }
+
+    impl HeldStack {
+        pub const fn new() -> Self {
+            HeldStack {
+                ranks: [const { AtomicU32::new(0) }; DEPTH],
+                count: AtomicUsize::new(0),
+            }
+        }
+    }
+
+    impl Default for HeldStack {
+        fn default() -> Self {
+            Self::new()
+        }
+    }
+
+    pub fn set_core_id(core_id: fn() -> usize, stacks: &'static [HeldStack]) {
+        STACKS.set(stacks);
         CORE_ID.store(core_id as usize, Relaxed);
     }
 
@@ -182,9 +207,9 @@ mod held {
     }
 
     pub fn acquire(rank: u32) {
-        let Some(core) = core() else { return };
-        let count = COUNT[core].load(Relaxed);
-        let held = &HELD[core];
+        let Some(mine) = mine() else { return };
+        let count = mine.count.load(Relaxed);
+        let held = &mine.ranks;
         let highest = held[..count].iter().map(|r| r.load(Relaxed)).max();
         if let Some(last) = highest {
             assert!(
@@ -194,13 +219,18 @@ mod held {
         }
         assert!(count < DEPTH, "too many ranked locks held at once");
         held[count].store(rank, Relaxed);
-        COUNT[core].store(count + 1, Relaxed);
+        mine.count.store(count + 1, Relaxed);
+    }
+
+    fn mine() -> Option<&'static HeldStack> {
+        let core = core()?;
+        Some(&STACKS.get()?[core])
     }
 
     pub fn release(rank: u32) {
-        let Some(core) = core() else { return };
-        let count = COUNT[core].load(Relaxed);
-        let held = &HELD[core];
+        let Some(mine) = mine() else { return };
+        let count = mine.count.load(Relaxed);
+        let held = &mine.ranks;
         // A lock taken before the function was registered is not in the stack.
         let Some(at) = (0..count).rev().find(|&i| held[i].load(Relaxed) == rank) else {
             return;
@@ -208,17 +238,31 @@ mod held {
         for i in at..count - 1 {
             held[i].store(held[i + 1].load(Relaxed), Relaxed);
         }
-        COUNT[core].store(count - 1, Relaxed);
+        mine.count.store(count - 1, Relaxed);
     }
 }
 
 #[cfg(not(any(test, feature = "fake")))]
-pub use held::set_core_id;
+pub use held::{HeldStack, set_core_id};
 
 #[cfg(not(any(test, feature = "fake", debug_assertions)))]
 mod held {
-    /// Release builds do not check, so there is nothing to register.
-    pub fn set_core_id(_core_id: fn() -> usize) {}
+    /// Release builds do not check, so there is nothing to keep or register.
+    pub struct HeldStack;
+
+    impl HeldStack {
+        pub const fn new() -> Self {
+            HeldStack
+        }
+    }
+
+    impl Default for HeldStack {
+        fn default() -> Self {
+            Self::new()
+        }
+    }
+
+    pub fn set_core_id(_core_id: fn() -> usize, _stacks: &'static [HeldStack]) {}
     #[inline(always)]
     pub fn acquire(_rank: u32) {}
     #[inline(always)]
@@ -326,6 +370,33 @@ impl<T> SpinLock<T> {
         }
         let ticket = self.join();
         self.enter(ticket, rank)
+    }
+
+    /// As `lock_rank`, and if the lock was held when asked for, how long the
+    /// wait was on `clock`. An acquisition that does not wait reads no clock.
+    pub fn lock_rank_timed(&self, rank: u32, clock: fn() -> u64) -> (Guard<'_, T>, Option<u64>) {
+        if rank != 0 {
+            held::acquire(rank);
+        }
+        #[cfg(all(loom, test))]
+        if let Some(mutex) = &self.blocking {
+            return (
+                Guard {
+                    lock: self,
+                    ticket: 0,
+                    rank,
+                    blocked: Some(mutex.lock().expect("not poisoned")),
+                },
+                None,
+            );
+        }
+        let ticket = self.join();
+        if self.serving.load(Acquire) == ticket {
+            return (self.enter(ticket, rank), None);
+        }
+        let from = clock();
+        let guard = self.enter(ticket, rank);
+        (guard, Some(clock().saturating_sub(from)))
     }
 
     /// Joins the queue: the ticket is the place in it. Nothing is read or

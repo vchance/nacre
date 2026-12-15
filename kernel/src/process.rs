@@ -31,13 +31,14 @@ use core::fmt::{self, Write};
 use core::sync::atomic::AtomicU64;
 use core::sync::atomic::Ordering::Relaxed;
 
-use nacre_core::metrics::CoreMetrics;
-use nacre_core::queue::RunQueues;
+use nacre_core::cores::BootCell;
+use nacre_core::metrics::{CoreMetrics, CoreSlot};
+use nacre_core::queue::{Both, CoreQueue, RunQueues, idle_words};
 use nacre_core::scheduler::{
     After, Event, FaultReport, Host, MAX_DOMAINS, MAX_THREADS, Run, ThreadId, WORDS,
 };
-use nacre_core::shootdown::Shootdown;
-use nacre_core::timer::{Entry, Timers};
+use nacre_core::shootdown::{ShootCore, Shootdown, set_words};
+use nacre_core::timer::{CoreTimers, Entry, Timers};
 
 use crate::arch::{self, Context, Trap};
 use crate::irq;
@@ -48,43 +49,82 @@ pub use nacre_core::scheduler::Scheduler as Generic;
 /// The scheduler, fixed to this machine.
 pub type Scheduler = Generic<Hw>;
 
-/// Per core queues of runnable threads, and how many cores hold one. An entry
-/// is only a thread's name; its registers stay in its record in the scheduler
-/// until the core that takes the entry is given them (`Scheduler::admit`, which
-/// says why no context is then run or overwritten while another core uses it).
-/// Idle cores sleep, and are woken by the queues' kick.
-///
-/// A queue has room for a thread each, and for one more entry per core: a
-/// thread that ends while a core is about to queue it leaves that entry, which
-/// the scheduler's `admit` refuses when it is taken, and a core has at most one
-/// thread in that moment.
-static QUEUES: RunQueues<ThreadId, { arch::MAX_CORES }, { MAX_THREADS + arch::MAX_CORES }> =
-    RunQueues::new(kick_core);
-/// Per core: the deadlines of the threads that blocked on it.
-static TIMERS: Timers<{ arch::MAX_CORES }, MAX_THREADS> = Timers::new();
+/// What there is one of per core, made at boot for the cores there are
+/// (`init`).
+struct PerCore {
+    /// Per core queues of runnable threads, and how many cores hold one. An
+    /// entry is only a thread's name; its registers stay in its record in the
+    /// scheduler until the core that takes the entry is given them
+    /// (`Scheduler::admit`, which says why no context is then run or
+    /// overwritten while another core uses it). Idle cores sleep, and are woken
+    /// by the queues' kick. A queue holds one entry a thread slot.
+    queues: RunQueues<'static, ThreadId, MAX_THREADS>,
+    /// Per core: the deadlines of the threads that blocked on it.
+    timers: Timers<'static, MAX_THREADS>,
+    /// Per core: how often it woke from sleeping with nothing to do or
+    /// something.
+    wakeups: &'static [AtomicU64],
+    /// Which cores run each domain, and who must flush: see `Shootdown`.
+    shootdown: Shootdown<'static>,
+    /// What each core counts about itself: time idle, interrupts, kicks and
+    /// shootdowns. What is counted about threads and domains, and the CPU time
+    /// charged to them, is in the scheduler (`Scheduler::metrics`).
+    metrics: CoreMetrics<'static>,
+}
+
+static PER_CORE: BootCell<PerCore> = BootCell::new();
+
+fn per_core() -> &'static PerCore {
+    PER_CORE.get().expect("the cores' queues are not made")
+}
+
 /// How long a thread runs before the timer takes the CPU from it, if any
 /// other thread could use it, in nanoseconds.
 const SLICE: u64 = arch::TIME_SLICE_US * 1_000;
-/// Per core: how often it woke from sleeping with nothing to do or something.
-static WAKEUPS: [AtomicU64; arch::MAX_CORES] = [const { AtomicU64::new(0) }; arch::MAX_CORES];
-/// Which cores run each domain, and who must flush: see `Shootdown`.
-static SHOOTDOWN: Shootdown<{ arch::MAX_CORES }, MAX_DOMAINS> = Shootdown::new();
-/// What each core counts about itself: time idle, interrupts, kicks and
-/// shootdowns. What is counted about threads and domains, and the CPU time
-/// charged to them, is in the scheduler (`Scheduler::metrics`).
-static CORE_METRICS: CoreMetrics = CoreMetrics::new();
+
+/// An entry of a thread that ended, still queued, gives way to one of the
+/// thread that has its slot now, and never the other way round.
+fn same_thread(queued: &ThreadId, pushed: &ThreadId) -> Both<()> {
+    if queued.slot != pushed.slot {
+        Both::Stay
+    } else if queued.generation <= pushed.generation {
+        Both::Drop(())
+    } else {
+        Both::Refuse
+    }
+}
+
+/// Makes what each of `cores` cores needs here and in `scheduler`, before any
+/// but core 0 runs more than its own start-up.
+pub fn init(scheduler: &Scheduler, cores: usize) {
+    use crate::percore::slice;
+    let queues = slice(cores, |_| CoreQueue::new());
+    let idle = slice(idle_words(cores), |_| AtomicU64::new(0));
+    let timers = slice(cores, |_| CoreTimers::new());
+    let shoot = slice(cores, |_| ShootCore::new());
+    let sets = slice(set_words(MAX_DOMAINS, cores), |_| AtomicU64::new(0));
+    PER_CORE.set(PerCore {
+        queues: RunQueues::new(queues, idle, kick_core).replacing(same_thread),
+        timers: Timers::new(timers),
+        wakeups: slice(cores, |_| AtomicU64::new(0)),
+        shootdown: Shootdown::new(shoot, sets, MAX_DOMAINS),
+        metrics: CoreMetrics::new(slice(cores, |_| CoreSlot::new())),
+    });
+    scheduler.metrics().install(crate::percore::counters(cores));
+    scheduler.set_cores(cores);
+}
 
 /// Interrupts `core`, so that it looks at its queue, and counts it as a kick
 /// by the core that does it.
 fn kick_core(core: usize) {
-    CORE_METRICS.kick(arch::core_id());
+    per_core().metrics.kick(arch::core_id());
     arch::interrupt_core(core);
 }
 
 /// Queues thread `id` at `priority` on `core`, which alone runs it if that is
 /// not best-effort.
 fn push(core: usize, priority: u16, id: ThreadId) {
-    QUEUES.push_at(core, priority, id);
+    per_core().queues.push_at(core, priority, id);
 }
 
 /// Whether thread `id`, held by `core`, is now another core's to run.
@@ -98,11 +138,11 @@ fn moved(scheduler: &Scheduler, core: usize, id: ThreadId) -> bool {
 /// The next thread to run from the queues, or none: an entry of a thread that
 /// ended while it was queued is dropped (`Scheduler::admit`).
 fn take(scheduler: &Scheduler, core: usize) -> Option<Run<Context>> {
-    while let Some(id) = QUEUES.next(core) {
+    while let Some(id) = per_core().queues.next(core) {
         if let Some(run) = scheduler.admit(id, core) {
             return Some(run);
         }
-        QUEUES.done();
+        per_core().queues.done();
     }
     None
 }
@@ -115,16 +155,16 @@ fn requeue(scheduler: &Scheduler, core: usize, id: ThreadId) -> Option<Run<Conte
     let placement = scheduler.placement(id.slot);
     if let Some(home) = placement.core.filter(|&home| home != core) {
         push(home, placement.priority, id);
-        QUEUES.done();
+        per_core().queues.done();
         return None;
     }
-    let mut next = QUEUES.requeue_at(core, placement.priority, id);
+    let mut next = per_core().queues.requeue_at(core, placement.priority, id);
     while let Some(id) = next {
         if let Some(run) = scheduler.admit(id, core) {
             return Some(run);
         }
-        QUEUES.done();
-        next = QUEUES.next(core);
+        per_core().queues.done();
+        next = per_core().queues.next(core);
     }
     None
 }
@@ -241,7 +281,7 @@ impl Cpu {
 
     /// Leaves `domain`'s page tables, before its thread is let go.
     fn leave(&mut self, domain: usize) {
-        SHOOTDOWN.stopped(self.core, domain);
+        per_core().shootdown.stopped(self.core, domain);
         arch::paging::deactivate();
         self.loaded = None;
     }
@@ -256,7 +296,7 @@ impl Cpu {
         self.current = if scheduler.let_go(run) {
             requeue(scheduler, self.core, id)
         } else {
-            QUEUES.done();
+            per_core().queues.done();
             None
         };
     }
@@ -282,29 +322,29 @@ impl Cpu {
         // after the announcement wakes this core: see `RunQueues`. Interrupts
         // are masked, so a wake-up that comes before the sleep begins is still
         // pending when it does.
-        QUEUES.idle_enter(core);
+        per_core().queues.idle_enter(core);
         self.current = take(scheduler, core);
         if self.current.is_some() {
-            QUEUES.idle_leave(core);
+            per_core().queues.idle_leave(core);
             Idle::Found
         } else if finished(scheduler) {
-            QUEUES.idle_leave(core);
+            per_core().queues.idle_leave(core);
             // The others sleep, and must see it too.
-            QUEUES.wake_all();
+            per_core().queues.wake_all();
             Idle::Finished
         } else {
             // Nothing runs, so no slice; but wake for a deadline.
             self.slice_end = None;
-            match TIMERS.earliest(core) {
+            match per_core().timers.earliest(core) {
                 Some(due) => arch::arm_timer(due),
                 None => arch::disarm_timer(),
             }
             self.armed = None;
             let from = arch::now_ns();
             arch::idle();
-            CORE_METRICS.idle(core, arch::now_ns().saturating_sub(from));
-            WAKEUPS[core].fetch_add(1, Relaxed);
-            QUEUES.idle_leave(core);
+            per_core().metrics.idle(core, arch::now_ns().saturating_sub(from));
+            per_core().wakeups[core].fetch_add(1, Relaxed);
+            per_core().queues.idle_leave(core);
             Idle::Slept
         }
     }
@@ -320,8 +360,8 @@ impl Cpu {
         let run = self.current.as_ref().expect("a thread to run");
         let placement = scheduler.placement(run.thread);
         let elsewhere = moved(scheduler, core, run.id());
-        let higher = placement.priority != QUEUES.running(core)
-            && QUEUES.set_running(core, placement.priority);
+        let higher = placement.priority != per_core().queues.running(core)
+            && per_core().queues.set_running(core, placement.priority);
         if elsewhere || higher {
             arch::interrupt_core(core);
         }
@@ -334,9 +374,9 @@ impl Cpu {
         let metrics = scheduler.metrics();
         let run = self.current.as_ref().expect("a thread to run");
         let (id, domain, root) = (run.id(), run.domain, run.root);
-        let stale = SHOOTDOWN.enter(core, domain);
+        let stale = per_core().shootdown.enter(core, domain);
         if stale {
-            CORE_METRICS.shootdown_received(core);
+            per_core().metrics.shootdown_received(core);
         }
         // A thread taken up (a direct switch counted its partner already).
         if self.since.is_none() {
@@ -360,7 +400,7 @@ impl Cpu {
             // it comes sooner. A direct switch changes neither, and keeps the
             // timer as it is.
             let end = *self.slice_end.get_or_insert_with(|| arch::now_ns() + SLICE);
-            let target = TIMERS.earliest(core).map_or(end, |due| due.min(end));
+            let target = per_core().timers.earliest(core).map_or(end, |due| due.min(end));
             if self.armed != Some(target) {
                 arch::arm_timer(target);
                 self.armed = Some(target);
@@ -372,14 +412,14 @@ impl Cpu {
         let trap = if scheduler.is_working(id) {
             arch::poll_interrupts();
             (self.armed.is_some_and(|time| arch::now_ns() >= time)
-                || QUEUES.preempts(core)
+                || per_core().queues.preempts(core)
                 || moved(scheduler, core, id))
                 .then_some(Trap::Interrupt)
         } else {
             let run = self.current.as_mut().expect("a thread to run");
             Some(arch::run(&mut run.context))
         };
-        SHOOTDOWN.leave(core);
+        per_core().shootdown.leave(core);
         // Charged up to the trap, whichever it is.
         let trapped = arch::now_ns();
         if let Some(from) = self.since.replace(trapped) {
@@ -393,7 +433,7 @@ impl Cpu {
         let core = self.core;
         let run = self.current.as_ref().expect("a thread held");
         let (id, domain) = (run.id(), run.domain);
-        CORE_METRICS.interrupt(core);
+        per_core().metrics.interrupt(core);
         // Whether the timer was what interrupted, judged by the time it was
         // set for, which is forgotten below. If that is not known, assume it
         // was.
@@ -415,7 +455,7 @@ impl Cpu {
         // program goes to the back of it only if something is waiting there,
         // a real-time one only for something higher (or if its context moved
         // it), and otherwise it keeps its place and the rest of its slice.
-        if timer_fired || moved(scheduler, core, id) || QUEUES.waiting_above(core) {
+        if timer_fired || moved(scheduler, core, id) || per_core().queues.waiting_above(core) {
             // Back of its own queue, and the next piece of work, usually this
             // thread again.
             self.since = None;
@@ -424,7 +464,7 @@ impl Cpu {
             // A kick that was for it: it is ending, and has been ended.
             self.current = None;
             self.since = None;
-            QUEUES.done();
+            per_core().queues.done();
         }
     }
 
@@ -479,7 +519,7 @@ impl Cpu {
             After::Work(context, waiting) => {
                 self.current = Some(held(context));
                 // If what it waits for is elsewhere, others here go first.
-                if waiting && QUEUES.queued(core) > 0 {
+                if waiting && per_core().queues.queued(core) > 0 {
                     self.charge(scheduler, id, domain);
                     self.leave(domain);
                     self.requeue(scheduler);
@@ -496,7 +536,7 @@ impl Cpu {
                     metrics.cpu(core, id, domain, now.saturating_sub(from));
                 }
                 metrics.ran(core, next.id(), next.domain);
-                SHOOTDOWN.stopped(core, domain);
+                per_core().shootdown.stopped(core, domain);
                 self.loaded = None;
                 self.switched_from = Some(id);
                 self.current = Some(next);
@@ -509,7 +549,7 @@ impl Cpu {
                 // Woken meanwhile: this core still holds it.
                 self.current = scheduler.park(id);
                 if self.current.is_none() {
-                    QUEUES.done();
+                    per_core().queues.done();
                 }
             }
         }
@@ -544,7 +584,7 @@ fn expire(scheduler: &Scheduler, core: usize) -> bool {
     // order of locks, is let go by the time `timeout` takes theirs. Nothing
     // adds to this queue meanwhile, as only this core does.
     let mut any = false;
-    while let Some(entry) = TIMERS.pop_due(core, now) {
+    while let Some(entry) = per_core().timers.pop_due(core, now) {
         scheduler.timeout(entry.id(), entry.epoch);
         any = true;
     }
@@ -554,8 +594,8 @@ fn expire(scheduler: &Scheduler, core: usize) -> bool {
 /// Says how often each core woke and was interrupted by its timer, so a run
 /// shows that idle cores sleep: they wake for work, not on a clock.
 pub fn report_idle(console: &mut impl fmt::Write) {
-    for core in 0..arch::MAX_CORES {
-        let (wakeups, ticks) = (WAKEUPS[core].load(Relaxed), arch::ticks(core));
+    for core in 0..per_core().wakeups.len() {
+        let (wakeups, ticks) = (per_core().wakeups[core].load(Relaxed), arch::ticks(core));
         if wakeups + ticks != 0 {
             let _ = writeln!(
                 console,
@@ -573,14 +613,15 @@ fn tag(domain: usize) -> usize {
 /// True once no thread is left. If none can run, none runs and none is
 /// queued, whatever still waits never continues, and is ended.
 fn finished(scheduler: &Scheduler) -> bool {
-    if QUEUES.busy() != 0 {
+    if per_core().queues.busy() != 0 {
         return false;
     }
-    // With the global lock held, and every queue locked after it, as
-    // everywhere: nothing can be queued or taken meanwhile. A thread waiting
-    // for a deadline will be woken by it, on some core, so is not stuck.
+    // With the global lock held, under which nothing that holds no work queues
+    // any: the queues are then looked at one at a time (`quiescent`). A thread
+    // waiting for a deadline will be woken by it, on some core, so is not
+    // stuck.
     scheduler.end_if_stuck(
-        || QUEUES.quiescent(),
+        || per_core().queues.quiescent(),
         format_args!("stopped: waiting for something that cannot come"),
     )
 }
@@ -588,7 +629,9 @@ fn finished(scheduler: &Scheduler) -> bool {
 impl Host for Hw {
     type Context = Context;
     type Fault = crate::fault::Fault;
-    const MAX_CORES: usize = arch::MAX_CORES;
+    fn core() -> usize {
+        arch::core_id()
+    }
 
     fn new_context(entry: usize, stack: usize, argument: usize) -> Context {
         Context::new(entry, stack, argument)
@@ -652,13 +695,13 @@ impl Host for Hw {
 
     fn unmapped(domain: usize, _current: Option<usize>) {
         let core = arch::core_id();
-        CORE_METRICS.shootdown_sent(core);
-        SHOOTDOWN.shootdown(domain, core, kick_core);
+        per_core().metrics.shootdown_sent(core);
+        per_core().shootdown.shootdown(domain, core, kick_core);
     }
 
     fn started(domain: usize) {
         arch::clear_ports(domain);
-        SHOOTDOWN.reset(domain);
+        per_core().shootdown.reset(domain);
     }
 
     fn now() -> u64 {
@@ -674,7 +717,7 @@ impl Host for Hw {
     }
 
     fn dequeue(thread: ThreadId) -> bool {
-        QUEUES.remove_where(|&queued| queued == thread).is_some()
+        per_core().queues.remove_where(|&queued| queued == thread).is_some()
     }
 
     fn device_memory_allowed(base: usize, bytes: usize) -> bool {
@@ -714,12 +757,12 @@ impl Host for Hw {
         // As for pages: every core running the domain leaves it, and loads its
         // ports again before it goes back (it sees the flush this asks for).
         let core = arch::core_id();
-        CORE_METRICS.shootdown_sent(core);
-        SHOOTDOWN.shootdown(domain, core, kick_core);
+        per_core().metrics.shootdown_sent(core);
+        per_core().shootdown.shootdown(domain, core, kick_core);
     }
 
     fn deadline(core: usize, thread: ThreadId, epoch: u64, deadline: u64) {
-        TIMERS.insert(
+        per_core().timers.insert(
             core,
             Entry {
                 deadline,

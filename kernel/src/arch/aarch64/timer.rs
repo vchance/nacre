@@ -6,18 +6,13 @@
 //! it was armed for, and is off otherwise.
 
 use core::arch::asm;
-use core::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use core::sync::atomic::Ordering::Relaxed;
 
-use super::gic;
-use super::smp::MAX_CORES;
+use super::{gic, local};
 use nacre_core::timer::scale;
 
-/// The EL1 virtual timer's private interrupt.
 const TIMER_INTERRUPT: u32 = 27;
-/// The software interrupt one core sends another.
 const KICK: u32 = 0;
-/// Per core: how many times the timer interrupted.
-static TICKS: [AtomicU64; MAX_CORES] = [const { AtomicU64::new(0) }; MAX_CORES];
 
 const NANOSECONDS: u64 = 1_000_000_000;
 
@@ -81,7 +76,7 @@ fn acknowledge() -> bool {
     if id == TIMER_INTERRUPT {
         // Off, which also drops the level the timer holds the interrupt at.
         disarm_timer();
-        TICKS[super::core_id()].fetch_add(1, Relaxed);
+        local::of(super::core_id()).ticks.fetch_add(1, Relaxed);
     } else if id >= 32 {
         // A device's: masked until its driver says it has dealt with it, so
         // it cannot interrupt again and again; delivered by the run loop.
@@ -115,7 +110,7 @@ pub fn poll_interrupts() {
 
 /// How many times the timer interrupted `core`.
 pub fn ticks(core: usize) -> u64 {
-    TICKS[core].load(Relaxed)
+    local::of(core).ticks.load(Relaxed)
 }
 
 /// Interrupts `core`, which takes it as soon as it runs a program, or wakes

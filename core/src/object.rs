@@ -66,7 +66,7 @@ pub enum Object<A: Arch> {
     /// scheduler unbinds it then.
     Context {
         priority: u16,
-        core: u8,
+        core: u32,
         thread: Option<ThreadId>,
     },
     /// The authority to ask for devices: one, made at boot.

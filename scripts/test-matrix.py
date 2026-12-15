@@ -56,7 +56,20 @@ def shell_file(path):
     """The file a machine boots, as made for the kernel with the shell."""
     name, extension = os.path.splitext(os.path.basename(path))
     return os.path.join(OUT, f"{name}-shell{extension}")
-MAX_CORES = 8
+
+# The debug kernels that run the `scale` program alone (docs/locking.md).
+SCALE_TARGET = os.path.join(ROOT, "target", "scale")
+
+
+def scale_file(path):
+    """The file a machine boots, as made for the kernel that runs `scale`."""
+    name, extension = os.path.splitext(os.path.basename(path))
+    return os.path.join(OUT, f"{name}-scale{extension}")
+
+
+def in_scale_target(kernel):
+    return os.path.join(SCALE_TARGET, os.path.relpath(kernel, os.path.join(ROOT, "target")))
+
 
 ESP_TYPE = uuid.UUID("c12a7328-f81f-11d2-ba4b-00a0c93ec93b")
 
@@ -80,6 +93,11 @@ def build():
                            cwd=ROOT, check=True)
 
 
+    for target in (ARM_TARGET, X86_TARGET):
+        subprocess.run(["cargo", "build", "-q", "-p", "kernel", "--target", target,
+                        "--features", "scale", "--target-dir", SCALE_TARGET], cwd=ROOT, check=True)
+
+
 def in_shell_target(kernel):
     return os.path.join(SHELL_TARGET, os.path.relpath(kernel, os.path.join(ROOT, "target")))
 
@@ -93,6 +111,8 @@ def make_arm_files():
     for kernel, image in ((ARM_KERNEL, ARM_IMAGE), (ARM_KERNEL_RELEASE, ARM_IMAGE_RELEASE)):
         subprocess.run([sys.executable, os.path.join(ROOT, "scripts", "make-image.py"),
                         in_shell_target(kernel), shell_file(image)], check=True)
+    subprocess.run([sys.executable, os.path.join(ROOT, "scripts", "make-image.py"),
+                    in_scale_target(ARM_KERNEL), scale_file(ARM_IMAGE)], check=True)
     subprocess.run(["dtc", "-q", "-I", "dts", "-O", "dtb", "-o", RASPI_DTB,
                     os.path.join(ROOT, "scripts", "raspi4b.dts")], check=True)
 
@@ -149,7 +169,7 @@ def x86(name, cores, smp=None, machine="q35", memory="256M", cpu=None, note="", 
     ]
     if cpu:
         command += ["-cpu", cpu]
-    return dict(name=name, command=command, cores=min(cores, MAX_CORES), ram=mib(memory),
+    return dict(name=name, command=command, cores=cores, ram=mib(memory),
                 supported=True, note=note)
 
 
@@ -190,7 +210,7 @@ def arm(name, cores, smp=None, gic=2, cpu="cortex-a76", accel=None, machine="vir
         command += ["-dtb", RASPI_DTB]
     if accel:
         command += ["-accel", accel]
-    return dict(name=name, command=command, cores=min(cores, MAX_CORES), ram=mib(memory),
+    return dict(name=name, command=command, cores=cores, ram=mib(memory),
                 supported=supported, note=note)
 
 
@@ -199,7 +219,9 @@ def machines():
         x86("x86-usb-q35-1", 1, note="USB stick, one core"),
         x86("x86-usb-q35-4", 4, note="USB stick, four cores"),
         x86("x86-usb-q35-8-2sockets", 8, smp="8,sockets=2,cores=4", note="two sockets"),
-        x86("x86-usb-q35-12", 12, note="more cores than the kernel supports"),
+        x86("x86-usb-q35-12", 12, note="more than eight cores"),
+        x86("x86-usb-q35-16", 16, note="as many threads as the laptop the kernel is for"),
+        x86("x86-usb-q35-64", 64, memory="512M", note="one word of a core set full"),
         x86("x86-usb-pc-4", 4, machine="pc", note="older i440FX chipset"),
         x86("x86-usb-q35-4-cpumax", 4, cpu="max", note="every CPU feature QEMU has"),
         x86("x86-usb-q35-4-6G", 4, memory="6G", note="RAM above 4 GiB"),
@@ -215,7 +237,8 @@ def machines():
         arm("arm-virt-4-gicv3", 4, gic=3, note="newer interrupt controller"),
         arm("arm-virt-4-gicv3-el2", 4, gic=3, el2=True, note="starts at EL2 on GICv3: EL1 needs ICC_SRE_EL2"),
         arm("arm-virt-8-gicv3-2sockets", 8, gic=3, smp="8,sockets=2,cores=4", note="cores numbered across affinity levels"),
-        arm("arm-virt-12-gicv3", 12, gic=3, note="more cores than the kernel supports"),
+        arm("arm-virt-12-gicv3", 12, gic=3, note="more than GICv2 can reach"),
+        arm("arm-virt-72-gicv3", 72, gic=3, memory="512M", note="more than one word of a core set"),
         # Apple's hypervisor only offers GICv3.
         arm("arm-hvf-1", 1, gic=3, cpu="host", accel="hvf", note="real Apple core, one core: calls take the fast path"),
         arm("arm-hvf-4", 4, gic=3, cpu="host", accel="hvf", note="real Apple cores, real memory ordering"),
@@ -228,6 +251,35 @@ def machines():
         arm("arm-raspi4b", 4, machine="raspi4b", cpu="cortex-a72", memory="2G",
             note="Raspberry Pi 4: starts at EL2, spin-table cores, device tree from x0"),
     ]
+
+
+def scale_machine(machine):
+    """The same machine booting the kernel that runs `scale`."""
+    command = machine["command"]
+    for path in (ARM_IMAGE, STICK):
+        command = [a.replace(path, scale_file(path)) for a in command]
+    return dict(machine, name=machine["name"] + "-scale", command=command, scale=True,
+                note="operations a second on 1 to 8 cores")
+
+
+def scale_machines():
+    return [scale_machine(m) for m in (
+        x86("x86-usb-q35-8", 8, memory="512M"),
+        arm("arm-virt-8-gicv3", 8, gic=3, memory="512M"),
+        arm("arm-hvf-8", 8, gic=3, cpu="host", accel="hvf", memory="512M"),
+    )]
+
+
+def check_scale(text, cores):
+    problems = []
+    if PANIC.search(text):
+        problems.append(f"saw '{PANIC.search(text).group(0)}'")
+    for line in (f"{cores} cores running", "scale: done", "all programs done"):
+        if line not in text:
+            problems.append(f"missing '{line}'")
+    if "WRONG" in text:
+        problems.append("saw 'WRONG'")
+    return problems
 
 
 def shell_machine(machine):
@@ -740,6 +792,8 @@ def run(machine, attempt, timeout):
             problems.append(f"saw '{PANIC.search(text).group(0)}'")
     elif shell:
         problems = check_shell(text, problem)
+    elif machine.get("scale"):
+        problems = check_scale(text, machine["cores"])
     else:
         problems = check(text, machine["cores"], "qemu-system-aarch64" in machine["command"])
     if not (driven and not machine["serial"]) and machine["supported"]:
@@ -764,10 +818,11 @@ def main():
     make_stick(X86_KERNEL_RELEASE, STICK_RELEASE)
     for kernel, stick in ((X86_KERNEL, STICK), (X86_KERNEL_RELEASE, STICK_RELEASE)):
         make_stick(in_shell_target(kernel), shell_file(stick))
+    make_stick(in_scale_target(X86_KERNEL), scale_file(STICK))
     make_arm_files()
     everything = machines()
     shells = [shell_machine(m) for m in everything if m["supported"]]
-    everything += shells + keyboard_machines(shells)
+    everything += shells + keyboard_machines(shells) + scale_machines()
     chosen = [m for m in everything if not args.only or args.only in m["name"]]
     work = [(m, a if args.repeat > 1 else 0) for m in chosen for a in range(1, args.repeat + 1)]
     with concurrent.futures.ThreadPoolExecutor(args.jobs) as pool:

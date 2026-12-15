@@ -115,3 +115,8 @@ bench = false
 name = "lazy"
 test = false
 bench = false
+
+[[bin]]
+name = "scale"
+test = false
+bench = false

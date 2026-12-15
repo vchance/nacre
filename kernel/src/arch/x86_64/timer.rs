@@ -17,7 +17,8 @@ use core::sync::atomic::{
     Ordering::{Acquire, Relaxed, Release},
 };
 
-use super::smp::MAX_CORES;
+use super::local;
+use super::exception::CORE_SELECTOR;
 use nacre_core::timer::scale;
 
 pub const VECTOR: u64 = 0x20;
@@ -31,8 +32,6 @@ const WINDOWS_PER_SECOND: u64 = 100;
 
 static BASE: AtomicUsize = AtomicUsize::new(0);
 static X2APIC: AtomicBool = AtomicBool::new(false);
-/// Each core's APIC ID, by core number.
-static IDS: [AtomicU32; MAX_CORES] = [const { AtomicU32::new(u32::MAX) }; MAX_CORES];
 /// Whether the timer uses the TSC-deadline mode.
 static DEADLINE_MODE: AtomicBool = AtomicBool::new(false);
 const NANOSECONDS: u64 = 1_000_000_000;
@@ -40,8 +39,6 @@ const NANOSECONDS: u64 = 1_000_000_000;
 /// Until measured, the guesses `calibrate` falls back to.
 static TSC_HZ: AtomicU64 = AtomicU64::new(2_000_000_000);
 static APIC_HZ: AtomicU64 = AtomicU64::new(62_500_000);
-/// Per core: how many times the timer interrupted.
-static TICKS: [AtomicU64; MAX_CORES] = [const { AtomicU64::new(0) }; MAX_CORES];
 
 fn read_msr(msr: u32) -> u64 {
     let (low, high): (u32, u32);
@@ -82,12 +79,21 @@ fn apic_id() -> u32 {
     if X2APIC.load(Relaxed) { id } else { id >> 24 }
 }
 
-/// This core's number.
+/// This core's number: the limit of a descriptor in its own GDT, which
+/// `exception::init` sets before anything asks. Reading it costs no exit
+/// from a virtual machine, as reading the APIC's ID would.
 pub fn core_id() -> usize {
-    let id = apic_id();
-    IDS.iter()
-        .position(|i| i.load(Relaxed) == id)
-        .expect("core not started")
+    let core: usize;
+    // SAFETY: `lsl` reads a descriptor's limit; it changes only the flags.
+    unsafe {
+        asm!(
+            "lsl {core:e}, {selector:e}",
+            core = out(reg) core,
+            selector = in(reg) u32::from(CORE_SELECTOR),
+            options(nostack, readonly),
+        );
+    }
+    core
 }
 
 fn mask_legacy_controller() {
@@ -241,7 +247,7 @@ pub fn start_core(core: usize) {
             write_msr(0x1b, apic | 1 << 11 | 1 << 10);
         }
     }
-    IDS[core].store(apic_id(), Relaxed);
+    local::of(core).apic_id.store(apic_id(), Relaxed);
     write(0x0f0, 0x100 | SPURIOUS as u32);
     // Divide by 16; TSC-deadline or one-shot, and off until armed.
     write(0x3e0, 0x3);
@@ -295,7 +301,7 @@ pub fn disarm_timer() {
 /// Acknowledges the timer interrupt or a kick.
 pub fn interrupt(tick: bool) {
     if tick {
-        TICKS[core_id()].fetch_add(1, Relaxed);
+        local::of(core_id()).ticks.fetch_add(1, Relaxed);
     }
     end_of_interrupt();
 }
@@ -306,7 +312,7 @@ pub fn end_of_interrupt() {
 
 /// Core `core`'s APIC ID.
 pub fn apic_id_of(core: usize) -> u32 {
-    IDS[core].load(Relaxed)
+    local::of(core).apic_id.load(Relaxed)
 }
 
 /// Sleeps until an interrupt. `sti` takes effect after the next instruction,
@@ -329,7 +335,7 @@ pub fn poll_interrupts() {
 
 /// How many times the timer interrupted `core`.
 pub fn ticks(core: usize) -> u64 {
-    TICKS[core].load(Relaxed)
+    local::of(core).ticks.load(Relaxed)
 }
 
 fn send(destination: u32, command: u32) {
@@ -348,7 +354,7 @@ fn send(destination: u32, command: u32) {
 pub fn interrupt_core(core: usize) {
     // SAFETY: a barrier only, so page table writes come before the interrupt.
     unsafe { asm!("mfence", options(nostack)) };
-    send(IDS[core].load(Relaxed), KICK as u32);
+    send(apic_id_of(core), KICK as u32);
 }
 
 /// INIT to every other core, which stops it where it is. For a crash.
@@ -371,6 +377,17 @@ pub fn wake_others(page: usize) {
 }
 
 /// The APIC ID of the core this runs on.
+/// Core 0, before it wakes cores whose IDs need more than 8 bits: the APIC
+/// goes into x2APIC mode, if it has one, and every core after does the same
+/// (`start_core`).
+pub fn enable_x2apic() {
+    use core::arch::x86_64::__cpuid;
+    if !X2APIC.load(Relaxed) && __cpuid(1).ecx & 1 << 21 != 0 {
+        write_msr(0x1b, read_msr(0x1b) | 1 << 11 | 1 << 10);
+        X2APIC.store(true, Relaxed);
+    }
+}
+
 pub fn boot_apic_id() -> u32 {
     apic_id()
 }

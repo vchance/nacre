@@ -7,7 +7,7 @@ use core::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
 use super::DIRECT;
 use fdt::Gic;
-use super::smp::MAX_CORES;
+use super::{local, paging};
 
 const SPURIOUS: u32 = 1020;
 
@@ -17,11 +17,6 @@ static DISTRIBUTOR: AtomicUsize = AtomicUsize::new(0);
 /// GICv2: the CPU interface. GICv3: the redistributor region.
 static SECOND: AtomicUsize = AtomicUsize::new(0);
 static SECOND_SIZE: AtomicUsize = AtomicUsize::new(0);
-/// GICv3: each core's redistributor and affinity, by core number.
-static REDISTRIBUTOR: [AtomicUsize; MAX_CORES] = [const { AtomicUsize::new(0) }; MAX_CORES];
-static AFFINITY: [AtomicUsize; MAX_CORES] = [const { AtomicUsize::new(0) }; MAX_CORES];
-/// GICv2: each core's CPU interface, as a bit in the target lists.
-static INTERFACE: [AtomicUsize; MAX_CORES] = [const { AtomicUsize::new(0) }; MAX_CORES];
 
 fn write(address: usize, value: u32) {
     // In assembly, so that a loop of these cannot become stores that also move
@@ -59,7 +54,7 @@ fn read64(address: usize) -> u64 {
     unsafe { (address as *const u64).read_volatile() }
 }
 
-fn v3() -> bool {
+pub fn v3() -> bool {
     VERSION.load(Relaxed) == 3
 }
 
@@ -103,21 +98,23 @@ pub fn detect(gic: Gic) {
     }
 }
 
-/// The ranges the kernel must map as device memory, by physical address.
-pub fn regions() -> [(usize, usize); 2] {
-    let page = |a: usize| (a - DIRECT) & !0xfff;
-    let distributor = DISTRIBUTOR.load(Relaxed);
-    let second = SECOND.load(Relaxed);
-    [
-        (
-            page(distributor),
-            (distributor - DIRECT + if v3() { 0x1_0000 } else { 0x1000 }).next_multiple_of(0x1000),
-        ),
-        (
-            page(second),
-            (second - DIRECT + SECOND_SIZE.load(Relaxed)).next_multiple_of(0x1000),
-        ),
-    ]
+/// Calls `map` with the ranges the kernel must map as device memory, by
+/// physical address.
+pub fn regions(mut map: impl FnMut(usize, usize)) {
+    let mut range = |start: usize, size: usize| {
+        map(start & !0xfff, (start + size).next_multiple_of(0x1000));
+    };
+    let distributor = DISTRIBUTOR.load(Relaxed) - DIRECT;
+    if v3() {
+        range(distributor, 0x1_0000);
+        fdt::redistributors(paging::device_tree(), range);
+    } else {
+        range(distributor, 0x1000);
+        range(
+            SECOND.load(Relaxed) - DIRECT,
+            SECOND_SIZE.load(Relaxed),
+        );
+    }
 }
 
 /// Core 0, once, with interrupts masked: the shared distributor.
@@ -185,13 +182,13 @@ pub fn unmask(id: u32) {
 pub fn route(id: u32, core: usize) {
     let distributor = DISTRIBUTOR.load(Relaxed);
     if v3() {
-        let affinity = AFFINITY[core].load(Relaxed) as u64 & 0xff_00ff_ffff;
+        let affinity = local::of(core).affinity.load(Relaxed) as u64 & 0xff_00ff_ffff;
         // SAFETY: the routing register of a shared interrupt, 8-byte aligned.
         unsafe {
             ((distributor + 0x6000 + 8 * id as usize) as *mut u64).write_volatile(affinity);
         }
     } else {
-        let target = INTERFACE[core].load(Relaxed) as u8;
+        let target = local::of(core).interface.load(Relaxed) as u8;
         write_byte(distributor + 0x800 + id as usize, target);
     }
 }
@@ -208,29 +205,42 @@ fn affinity(mpidr: u64) -> u64 {
     (mpidr >> 32 & 0xff) << 24 | (mpidr & 0xff_ffff)
 }
 
+/// The redistributor in the region at `start` of the core with affinity `me`.
+fn redistributor_of(me: u64, start: usize, size: usize) -> Option<usize> {
+    // Each redistributor is two 64 KiB frames, or four with virtual LPIs.
+    let mut frame = start;
+    while frame < start + size {
+        let typer = read64(frame + 0x8);
+        if typer >> 32 == me {
+            return Some(frame);
+        }
+        // The last of the region.
+        if typer & 1 << 4 != 0 {
+            break;
+        }
+        frame += if typer & 1 << 1 != 0 {
+            0x4_0000
+        } else {
+            0x2_0000
+        };
+    }
+    None
+}
+
 /// Every core: its banked share of the controller, with `ids` enabled at a
 /// middle priority, then its CPU interface.
 pub fn start_core(core: usize, ids: &[u32]) {
     if v3() {
         let me = affinity(mpidr());
-        let (start, size) = (SECOND.load(Relaxed), SECOND_SIZE.load(Relaxed));
-        // Each redistributor is two 64 KiB frames, or four with virtual LPIs.
-        let mut frame = start;
-        let redistributor = loop {
-            assert!(frame < start + size, "no redistributor for this core");
-            let typer = read64(frame + 0x8);
-            if typer >> 32 == me {
-                break frame;
-            }
-            assert!(typer & 1 << 4 == 0, "no redistributor for this core");
-            frame += if typer & 1 << 1 != 0 {
-                0x4_0000
-            } else {
-                0x2_0000
-            };
-        };
-        REDISTRIBUTOR[core].store(redistributor, Relaxed);
-        AFFINITY[core].store(mpidr() as usize, Relaxed);
+        let mut found = None;
+        fdt::redistributors(paging::device_tree(), |start, size| {
+            found = found.or_else(|| redistributor_of(me, DIRECT + start, size));
+        });
+        let redistributor = found.expect("no redistributor for this core");
+        local::of(core)
+            .redistributor
+            .store(redistributor, Relaxed);
+        local::of(core).affinity.store(mpidr() as usize, Relaxed);
         // Wake it.
         write(redistributor + 0x14, read(redistributor + 0x14) & !(1 << 1));
         while read(redistributor + 0x14) & 1 << 2 != 0 {
@@ -265,7 +275,9 @@ pub fn start_core(core: usize, ids: &[u32]) {
         // The target register of the first 32 interrupts reads as this core's
         // own interface, whatever number the hardware gave it.
         let mine = read(distributor + 0x800) & 0xff;
-        INTERFACE[core].store(if mine != 0 { mine } else { 1 << core } as usize, Relaxed);
+        local::of(core)
+            .interface
+            .store(if mine != 0 { mine } else { 1 << core } as usize, Relaxed);
         write(distributor + 0x100, ids.iter().fold(0, |m, id| m | 1 << id));
         for &id in ids {
             write_byte(distributor + 0x400 + id as usize, 0x80);
@@ -307,7 +319,7 @@ pub fn send(core: usize, id: u32) {
     // SAFETY: a barrier only, so earlier writes come before the interrupt.
     unsafe { asm!("dsb ish", options(nostack)) };
     if v3() {
-        let target = AFFINITY[core].load(Relaxed) as u64;
+        let target = local::of(core).affinity.load(Relaxed) as u64;
         let value = (target >> 32 & 0xff) << 48
             | (target >> 16 & 0xff) << 32
             | (target >> 8 & 0xff) << 16
@@ -317,7 +329,7 @@ pub fn send(core: usize, id: u32) {
         unsafe { asm!("msr S3_0_C12_C11_5, {}", "isb", in(reg) value, options(nostack)) };
     } else {
         // GICv2 names the target by CPU interface, which need not be the core number.
-        let targets = INTERFACE[core].load(Relaxed) as u32;
+        let targets = local::of(core).interface.load(Relaxed) as u32;
         write(DISTRIBUTOR.load(Relaxed) + 0xf00, targets << 16 | id);
     }
 }

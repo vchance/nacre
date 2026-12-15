@@ -420,8 +420,29 @@ behind it. What has to change:
 Costs that grow with cores and are accepted: an exclusive entry reads a flag a
 core; a shootdown interrupts the cores running one domain. The per-core bitmap
 cursors want at least one 2 MiB group a core, true of any machine with that many
-cores. What limits the hardware offers (GICv3 affinity, x2APIC ids past 255,
-QEMU's `virt` maximum) was not checked **(unverified)**.
+cores.
+
+**Built in stage 0.** What there is one of per core is made at boot from the
+kernel pool (`kernel/src/percore.rs`: a region of the kernel's addresses of its
+own, with an unmapped page below each stack), and the pool is made larger by
+256 KiB a core. A core finds its number in `TPIDR_EL1` on Arm, and as the limit
+of a descriptor of its own GDT (`lsl`) on x86-64. A core set is a slice of words.
+The limits that remain are the hardware's:
+
+- **GICv2** reaches 8 cores; the kernel runs 8 and says so. GICv3 (already
+  supported) has no such limit, but its software interrupts name a core by 4
+  bits within a cluster, so a core with affinity level 0 of 16 or more is not
+  started. QEMU's `virt` allows 123 cores with one redistributor region and 512
+  with two.
+- **x86-64**: APIC ids past 254 need x2APIC, which the kernel turns on. Device
+  interrupts are routed with 8-bit destinations (no interrupt remapping), so a
+  core with a larger id takes none. Untested: QEMU needs an emulated IOMMU past
+  255 cores.
+- Without ACPI the cores are counted as they arrive, and the pool is not made
+  larger for them.
+- **Still fixed**: 16 domains, 64 threads and 32 slots a domain, which limit
+  what can be run on many cores; `Shootdown` and the run queues no longer
+  assume one word of cores.
 
 ## 10. Measuring, before and after
 
@@ -446,6 +467,14 @@ first, for every lock class:
   a build switch for shared against per-core cursors, and for padded against
   unpadded locks, on the same runs.
 
+**Built in stage 0**: the counters for the global lock only (there is no other
+lock that all cores share), by call, fault and step of teardown, and printed by
+the kernel at the end; `user/src/bin/scale.rs`, in a kernel built with the
+`scale` feature, which runs each case on 1, 2, 4 and 8 cores in one boot, a
+worker pinned to each, with the latency and round-trip observer on core 0. The
+`ALLOCATE` cases are also in the matrix (`*-scale`). Churn stops at 6 cores,
+for the 16 domains.
+
 The "before" run is also the test of whether to go on. If, on the target
 workloads at the core counts that matter, the global lock is held a small part
 of the time, the later stages buy little; seL4's authors measured exactly that
@@ -454,6 +483,46 @@ seL4's (zeroing, mapping, teardown), which is why the same result is not
 expected, but it is a measurement, not an assumption. Apple hosts give at most
 the host's cores and noisy timing (docs/realtime.md "Latency"); the 64-core
 figure in ARCHITECTURE.md section 15 needs a KVM host (question 5).
+
+### Before (stage 0, 2026-12-14)
+
+Debug kernel, `scale` on QEMU 11.1.4 with HVF (`arm-hvf-8-scale`: GICv3, 8
+virtual cores, 512 MiB) on an Apple M4 (4 performance and 6 efficiency cores),
+macOS. The host was not idle: load average 8 to 10, three other `node`
+processes taking about 320% of a core between them. Medians of three runs of
+200 ms a case. Operations a second **a core**, and what that is of one core's:
+
+| Case | 1 core | 2 | 4 | 8 |
+|---|---|---|---|---|
+| `ALLOCATE` 16 pages and `DELETE`, own domain | 11294 | 5738 (50%) | 2605 (23%) | 567 (5%) |
+| `ALLOCATE` 512 pages and `DELETE`, own domain | 726 | 392 (53%) | 168 (23%) | 27 (3%) |
+| `DERIVE`, `MAP`, `DELETE`, own domain | 11984 | 6700 (55%) | 2674 (22%) | 353 (2%) |
+| `ALLOCATE` 16 pages, one domain and budget | 11658 | 5751 (49%) | 2513 (21%) | 657 (5%) |
+| `ALLOCATE` 512 pages, one domain | 699 | 382 (54%) | 169 (24%) | 26 (3%) |
+| `DERIVE`, `MAP`, `DELETE`, one domain | 12056 | 6213 (51%) | 2571 (21%) | 342 (2%) |
+| Split a budget, start a domain, `DESTROY` | 689 | 326 (47%) | 131 (19%) | 47 at 6 cores (6%) |
+| `DERIVE`, `SEND`, `REVOKE` a session | 6653 | 3833 (57%) | 1594 (23%) | 229 (3%) |
+| IPC round trip (same core, no global lock) | 58118 | 52765 (90%) | 47017 (80%) | 32087 (55%) |
+
+The observer on core 0, above the workers (median of the runs' averages):
+woken late 35 to 40 us with one worker and 1.3 to 1.8 ms with eight (at worst
+25 ms; 1.3 ms and 19 ms in the churn case's six), and its round trip 14 to 17 us
+with one worker, 100 to 145 us with eight in every case that takes the global
+lock, against 43 us when the workers only do IPC.
+
+The global lock, summed over one whole run (about 8 s of measurement): held
+about 5.7 s in all, of which `DELETE` 2.2 s, a step of teardown or revocation
+1.5 s, `ALLOCATE` 0.7 s, `MAP`, `DERIVE`, `DESTROY` and `REVOKE` about 0.25 to
+0.3 s each; waits for it summed over the cores, about 17 s, of which teardown
+4.8 s, `DELETE` 4.6 s, `ALLOCATE` 2.3 s and `DERIVE` 2.2 s. 99th percentiles:
+holds under 262 us (`DESTROY` 4 ms), waits under 2 ms (`DESTROY` and faults
+under 8 ms).
+
+So the lock is held most of the time under these loads, and every case but IPC
+does less work in total on eight cores than on one. The figures at eight cores
+are the least reliable: the machine has four fast cores, other programs ran, and
+a preempted virtual core stalls the ticket lock's queue (section 8). The
+stages that follow are compared against this table, on the same machine.
 
 ## 11. Verifying
 

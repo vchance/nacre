@@ -12,11 +12,11 @@ pub struct Placement {
 }
 
 impl Placement {
-    fn pack(self) -> u32 {
-        u32::from(self.priority) | self.core.map_or(0, |core| core as u32 + 1) << 16
+    fn pack(self) -> u64 {
+        u64::from(self.priority) | self.core.map_or(0, |core| core as u64 + 1) << 16
     }
 
-    fn unpack(word: u32) -> Placement {
+    fn unpack(word: u64) -> Placement {
         Placement {
             priority: word as u16,
             core: (word >> 16).checked_sub(1).map(|core| core as usize),
@@ -51,7 +51,7 @@ impl<H: Host> Scheduler<H> {
 
 impl<H: Host> Locked<'_, '_, H> {
     /// What the context `id` names, if it is one.
-    fn context_of(&self, id: ObjectId) -> Option<(u16, u8, Option<ThreadId>)> {
+    fn context_of(&self, id: ObjectId) -> Option<(u16, u32, Option<ThreadId>)> {
         match self.g.objects.get(id) {
             Some(&Object::Context {
                 priority,
@@ -62,7 +62,7 @@ impl<H: Host> Locked<'_, '_, H> {
         }
     }
 
-    fn put_context(&mut self, id: ObjectId, priority: u16, core: u8, thread: Option<ThreadId>) {
+    fn put_context(&mut self, id: ObjectId, priority: u16, core: u32, thread: Option<ThreadId>) {
         if let Some(object) = self.g.objects.get_mut(id) {
             *object = Object::Context {
                 priority,
@@ -88,7 +88,7 @@ impl<H: Host> Locked<'_, '_, H> {
         let ceiling = self.ceiling(d);
         let placement = sched
             .and_then(|context| self.context_of(context))
-            .map(|(priority, core, _)| (priority.min(ceiling), usize::from(core)))
+            .map(|(priority, core, _)| (priority.min(ceiling), core as usize))
             .filter(|&(priority, _)| priority > 0)
             .map_or_else(Placement::default, |(priority, core)| Placement {
                 priority,
@@ -173,7 +173,7 @@ impl<H: Host> Locked<'_, '_, H> {
         if above {
             return Err(status::NOT_PERMITTED);
         }
-        self.put_context(context, priority, core as u8, bound);
+        self.put_context(context, priority, core as u32, bound);
         if let Some(id) = bound {
             self.place(id.slot);
         }

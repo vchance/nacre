@@ -1,5 +1,6 @@
 // ap_long_mode: where the start-up routine lands, in 64-bit mode on the
-// copy of the kernel's root table; switches to the real one first. Takes a core number and its stack, then calls ap_entry.
+// copy of the kernel's root table; switches to the real one first. Takes a core number, waits for core 0 to have
+// counted the cores and made their stacks, then calls ap_entry on its own.
 .section .text
 .global ap_long_mode
 ap_long_mode:
@@ -16,13 +17,19 @@ ap_long_mode:
     mov eax, 1
     lock xadd dword ptr [rip + {count}], eax
     inc eax
-    cmp eax, {max}
-    jae 2f
     mov edi, eax
-    lea rsp, [rip + {stacks}]
-    mov ecx, eax
-    imul rcx, rcx, {stride}
-    add rsp, rcx
+    // No stack yet: nothing here needs one.
+3:  mov ecx, dword ptr [rip + {go}]
+    test ecx, ecx
+    jnz 4f
+    pause
+    jmp 3b
+    // A core numbered `go` or more arrived too late to be counted: it parks.
+4:  cmp edi, ecx
+    jae 2f
+    // Core k's stack top is entry k - 1.
+    mov rax, [rip + {stacks}]
+    mov rsp, [rax + rdi * 8 - 8]
     call {entry}
 2:  cli
     hlt

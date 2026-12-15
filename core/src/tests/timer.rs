@@ -55,7 +55,7 @@ fn a_thread_that_blocks_again_replaces_its_earlier_entry() {
 
 #[test]
 fn each_core_has_its_own_queue_and_its_earliest_is_visible_without_the_lock() {
-    let timers = Timers::<2, 3>::new();
+    let timers = Timers::<3>::leaked(2);
     assert_eq!(timers.earliest(0), None);
     timers.insert(0, entry(40, 1, 1));
     timers.insert(1, entry(10, 2, 1));

@@ -26,7 +26,11 @@ pub static KERNEL: FrameAllocator = FrameAllocator::new(Class::Kernel);
 
 /// The kernel's linear layout reaches physical addresses below this: from
 /// `DIRECT` to the window, which takes the last 512 GiB of the address space.
-pub const MAPPABLE: usize = crate::window::BASE - arch::DIRECT;
+pub const MAPPABLE: usize = crate::percore::BASE - arch::DIRECT;
+
+/// What each core but the first takes from the pool at boot: its stacks, its
+/// counters and queues, and the tables that map them, and some to spare.
+const PER_CORE: usize = 256 * 1024;
 
 static POOL_START: AtomicUsize = AtomicUsize::new(0);
 static POOL_END: AtomicUsize = AtomicUsize::new(0);
@@ -35,10 +39,15 @@ static BITMAPS_END: AtomicUsize = AtomicUsize::new(0);
 /// Chooses where the kernel pool and the bitmaps go, from the ranges of RAM
 /// nobody uses, which `unused` passes to what it is given, and records it.
 /// Before `init`, and before the tables that map them are built.
-pub fn reserve(unused: impl FnOnce(&mut dyn FnMut(usize, usize))) -> Reservation {
+/// `cores` is how many the machine says it has, or 1 if it does not say: the
+/// pool is made that much larger (`percore`).
+pub fn reserve(
+    cores: usize,
+    unused: impl FnOnce(&mut dyn FnMut(usize, usize)),
+) -> Reservation {
     let mut planner = Planner::new();
     unused(&mut |start, end| planner.see(start, end.min(arch::PHYSICAL_LIMIT), MAPPABLE));
-    let reservation = planner.choose();
+    let reservation = planner.choose(cores.saturating_sub(1).saturating_mul(PER_CORE));
     POOL_START.store(reservation.pool_start, Relaxed);
     POOL_END.store(reservation.pool_end, Relaxed);
     BITMAPS_END.store(reservation.end, Relaxed);

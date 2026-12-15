@@ -84,24 +84,37 @@ The counter layer, exact per-thread CPU time, and the old ad-hoc counters
 moved onto it. No pages, capability, `METRICS_MAP`, histograms or events yet.
 
 **Where.** `core/src/metrics.rs`. `Metrics` (threads, domains, calls) is a
-field of `Scheduler`, so each test scheduler counts alone; `CoreMetrics` (idle
-time, interrupts, kicks, shootdowns) is a static in `kernel/src/process.rs`.
+field of `Scheduler`, so each test scheduler counts alone; its per-core slots
+are `CoreCounters`, one a core, taken from the kernel pool at boot
+(`Metrics::install`). `CoreMetrics` (idle time, interrupts, kicks, shootdowns)
+is made there too, in `kernel/src/process.rs`.
 
-**Layout, version 4 (`LAYOUT_VERSION`).** Version 4 adds to each domain's
+**Layout, version 6 (`LAYOUT_VERSION`).** Version 6 puts everything a core
+counts in one `CoreCounters`, so there is no fixed number of cores, and adds
+the global lock. Version 4 added to each domain's
 header the faults delivered, resumed, ended and unhandled (`docs/faults.md`
 section 8). Plain `#[repr(C)]`, every slot
-aligned to 64 bytes, sizes checked at compile time. Per thread slot: a
-generation word, then one `ThreadSlot` (384 bytes: epoch, `cpu_ns`, `runs`,
+aligned to 64 bytes, sizes checked at compile time. Shared: per thread slot
+and domain slot a header (the generation, and the domain's counts that are not
+per core), and the kernel's (`slow_calls` and so on). Per core, a
+`CoreCounters`: a `ThreadSlot` (384 bytes: epoch, `cpu_ns`, `runs`,
 `ipc_sent`, `ipc_received`, `faults`, `preemptions`, `migrations`, then 40
-system-call buckets) for each of 8 cores (`CORES`). Per domain slot: a
-generation, then one 64-byte `DomainSlot` per core (epoch, `cpu_ns`, `runs`,
-`syscalls`, `ipc_sent`, `ipc_received`, `faults`, `preemptions`). Kernel:
-`slow_calls`, then a 64-byte slot per core (`fast_calls`, `fast_replies`).
-Core: a 64-byte `CoreSlot` per core (`idle_ns`, `interrupts`, `kicks`,
-`shootdowns_sent`, `shootdowns_received`). Fixed tables, indexed by thread
-slot, domain slot and core; about 170 KiB with 64 threads. Not charged to any
-budget (budget charging comes with the metrics pages and budgets as
+system-call buckets) a thread slot, a 64-byte `DomainSlot` (epoch, `cpu_ns`,
+`runs`, `syscalls`, `ipc_sent`, `ipc_received`, `faults`, `preemptions`) a
+domain slot, a 64-byte `KernelSlot` (`fast_calls`, `fast_replies`), and a
+448-byte `LockSlot` for each of 43 kinds of hold of the global lock: the call
+buckets, a fault, a step of teardown or revocation, and the rest. Also a
+64-byte `CoreSlot` a core (`idle_ns`, `interrupts`, `kicks`,
+`shootdowns_sent`, `shootdowns_received`). About 45 KiB a core. Not charged to
+any budget (budget charging comes with the metrics pages and budgets as
 capabilities) and not mapped anywhere.
+
+**The global lock** (docs/locking.md section 10). Per core and kind:
+acquisitions; contended ones (the ticket was not being served when taken); the
+total wait and hold, and log2 histograms of both (24 buckets of nanoseconds).
+The clock is read twice for an acquisition that does not wait, and twice more
+for one that does. The kernel prints a line a kind when the last program has
+ended. Other locks are not counted.
 
 **Writing.** One writer per slot: a relaxed load and store, not `fetch_add`.
 A core's slots are written only by that core, in the kernel with interrupts
@@ -154,5 +167,5 @@ loop, not the scheduler.
 **Not built, as the note must say.** Thread budget overruns (needs scheduling
 contexts); domain memory mapped, frames held and objects by kind (they go up
 and down, better read from the domain's accounting under the global lock than
-counted per core); run-queue length (sampled); global-lock hold time and waits;
-budget counters; every histogram and event; budget charging of the tables.
+counted per core); run-queue length (sampled); wait and hold times of locks
+other than the global one; budget counters; other histograms and every event; budget charging of the tables.

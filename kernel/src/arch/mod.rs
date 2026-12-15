@@ -18,7 +18,7 @@
 //! * `idle()`: sleep until an interrupt, with interrupts masked on entry and on
 //!   return. An interrupt sent before it is called still ends it at once.
 //! * `ticks(core)`: how many slices ended on that core, for the idle report.
-//! * `MAX_CORES`, `start_cores()`: start the other cores, each of which calls
+//! * `start_cores()`: start the other cores, all there are, each of which calls
 //!   `kmain::secondary`; returns how many cores run.
 //! * `interrupt_core(core)`: make that core leave the program it runs.
 //! * `halt()`: stop this core for good.

@@ -17,6 +17,9 @@ ap-stack-test = []
 memory-test = []
 # Has the kernel read program memory directly, which must fault (PAN, SMAP).
 pan-test = []
+# Run the `scale` program alone, which measures the kernel on several cores
+# (docs/locking.md).
+scale = []
 
 [[bin]]
 name = "kernel"

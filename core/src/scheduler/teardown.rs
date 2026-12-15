@@ -81,7 +81,7 @@ impl<H: Host> Scheduler<H> {
     /// Takes one step of thread `t`'s `DESTROY` or `REVOKE`.
     pub(super) fn work(&self, t: usize) -> Flow {
         let id = self.id(t);
-        let mut slow = self.lock_slow(Some(t));
+        let mut slow = self.lock_slow_for(Some(t), metrics::LOCK_WORK);
         let mut locked = slow.view();
         let flow = locked.advance(t);
         locked.settle();

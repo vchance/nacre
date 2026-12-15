@@ -371,6 +371,27 @@ pub fn gic(data: &[u8]) -> Option<Gic> {
     })
 }
 
+/// Calls `add` with each region of GICv3 redistributors: a machine with more
+/// cores than one region holds has more than one.
+pub fn redistributors(data: &[u8], mut add: impl FnMut(usize, usize)) {
+    find(data, b"#redistributor-regions", |path| {
+        let node = path.last()?;
+        node.is_compatible(b"arm,gic-v3").then(|| {
+            let count = if node.keyed.len() >= 4 {
+                word(node.keyed, 0) as usize
+            } else {
+                1
+            };
+            // The first pair of `reg` is the distributor.
+            for index in 1..=count {
+                if let Some((start, size)) = mmio(path, index) {
+                    add(start, size);
+                }
+            }
+        })
+    });
+}
+
 /// How a core is started.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Start {

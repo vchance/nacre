@@ -3,7 +3,7 @@
 
 use super::harness::{Outcome, Rig};
 use crate::cap::rights;
-use crate::metrics::{CALLS, CORES, CoreMetrics, UNKNOWN_CALL, bucket};
+use crate::metrics::{CALLS, CoreMetrics, FAKE_CORES as CORES, UNKNOWN_CALL, bucket};
 use crate::scheduler::{call, status};
 
 const BUDGET: usize = 300;
@@ -95,9 +95,9 @@ fn counts_from_several_cores_are_summed_and_a_move_is_a_migration() {
     let metrics = rig.scheduler.metrics();
     let id = rig.scheduler.id(p);
     metrics.ran(1, id, rig.domain(p));
-    assert_eq!(metrics.domain_cores(rig.domain(p)), 0b10);
+    assert_eq!(cores_of(metrics, rig.domain(p)), 0b10);
     metrics.ran(3, id, rig.domain(p));
-    assert_eq!(metrics.domain_cores(rig.domain(p)), 0b1010);
+    assert_eq!(cores_of(metrics, rig.domain(p)), 0b1010);
     assert_eq!(metrics.thread(p).runs, 2);
 }
 
@@ -141,7 +141,7 @@ fn a_slot_used_again_starts_at_zero() {
     let metrics = rig.scheduler.metrics();
     assert_eq!(metrics.thread(q), Default::default());
     assert_eq!(metrics.domain(rig.domain(q)), Default::default());
-    assert_eq!(metrics.domain_cores(rig.domain(q)), 0);
+    assert_eq!(cores_of(metrics, rig.domain(q)), 0);
     // A late charge for the old thread is dropped once the new one has counted
     // on that core, and the new one's counts stay.
     rig.core = 1;
@@ -186,7 +186,7 @@ fn the_fast_and_slow_path_counts_are_kept() {
 
 #[test]
 fn a_core_counts_its_own_idle_time_interrupts_kicks_and_shootdowns() {
-    let cores = CoreMetrics::new();
+    let cores = CoreMetrics::leaked(8);
     cores.idle(0, 100);
     cores.idle(0, 50);
     cores.idle(1, 7);
@@ -204,4 +204,9 @@ fn a_core_counts_its_own_idle_time_interrupts_kicks_and_shootdowns() {
     );
     assert_eq!((total.shootdowns_sent, total.shootdowns_received), (1, 1));
     assert_eq!(cores.core(CORES - 1), Default::default());
+}
+
+/// The cores `domain` has run on, a bit for each.
+fn cores_of(metrics: &crate::metrics::Metrics, domain: usize) -> u64 {
+    metrics.domain_cores(domain).fold(0, |mask, core| mask | 1 << core)
 }

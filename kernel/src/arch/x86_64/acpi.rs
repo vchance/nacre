@@ -4,9 +4,26 @@
 //!
 //! Only tables below 4 GiB are read: the kernel maps that much at `DIRECT`.
 
+use core::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+
 use super::{DIRECT, efi};
 
 const FOUR_GIB: usize = 1 << 32;
+/// Where the tables are read: at their own addresses until the kernel moves,
+/// and `DIRECT` above after (`moved`).
+static OFFSET: AtomicUsize = AtomicUsize::new(0);
+
+/// The kernel now runs in the upper half.
+pub fn moved() {
+    OFFSET.store(DIRECT, Relaxed);
+}
+
+/// How many processors the tables list as usable, this one and any listed
+/// twice included; 1 if they do not say.
+pub fn processor_count() -> usize {
+    // No APIC ID is `u32::MAX`, so this counts every entry.
+    other_processors(u32::MAX, &mut []).map_or(1, |listed| listed.max(1))
+}
 /// No table this big is believed.
 const MAX_TABLE: usize = 1 << 20;
 
@@ -16,7 +33,7 @@ fn bytes<const N: usize>(address: usize) -> Option<[u8; N]> {
         return None;
     }
     // SAFETY: below 4 GiB, which the kernel maps; reading RAM or ROM bytes.
-    Some(unsafe { ((DIRECT + address) as *const [u8; N]).read_unaligned() })
+    Some(unsafe { ((OFFSET.load(Relaxed) + address) as *const [u8; N]).read_unaligned() })
 }
 
 fn u32_at(address: usize) -> Option<u32> {

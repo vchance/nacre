@@ -9,6 +9,7 @@ mod irq;
 mod kmain;
 mod machine;
 mod mm;
+mod percore;
 mod process;
 mod raw_cell;
 #[cfg(feature = "pan-test")]

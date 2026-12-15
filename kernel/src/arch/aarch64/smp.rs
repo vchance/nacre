@@ -4,11 +4,10 @@
 
 use core::arch::{asm, global_asm};
 use core::fmt::Write as _;
-use core::mem::offset_of;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 
-use super::{DIRECT, exception, paging, timer};
-use crate::mm::PAGE;
+use super::{DIRECT, exception, gic, local, paging, timer};
+use crate::percore;
 use crate::raw_cell::RawCell;
 use fdt::Start;
 
@@ -16,10 +15,8 @@ global_asm!(
     // With LTO the two blocks that include the macros become one module, so
     // each forgets them after use.
     concat!(include_str!("macros.s"), include_str!("smp.s"), ".purgem drop_to_el1\n"),
-    max = const MAX_CORES,
+    root = sym paging::ROOT,
 );
-
-pub const MAX_CORES: usize = 8;
 
 /// Each core's kernel stack, core 0's too (`linker.ld`). Measured by painting
 /// the stacks and running the test matrix: at most 26 KiB deep in a debug
@@ -29,78 +26,28 @@ const STACK: usize = 64 * 1024;
 const EXCEPTION_STACK: usize = 16 * 1024;
 const CPU_ON: u64 = 0xc400_0003;
 
-/// One core's stacks, each with an unmapped page below it: an overflow of
-/// either runs into the guard instead of into the next core's memory, and
-/// faults. `paging::init` leaves the guards unmapped.
-#[repr(C, align(4096))]
-struct CoreStacks {
-    exception_guard: [u8; PAGE],
-    exception: [u8; EXCEPTION_STACK],
-    stack_guard: [u8; PAGE],
-    stack: [u8; STACK],
-}
-
-/// Core 0 uses the stacks from the linker script instead of entry 0.
-static CORE_STACKS: RawCell<[CoreStacks; MAX_CORES]> = RawCell::new(
-    [const {
-        CoreStacks {
-            exception_guard: [0; PAGE],
-            exception: [0; EXCEPTION_STACK],
-            stack_guard: [0; PAGE],
-            stack: [0; STACK],
-        }
-    }; MAX_CORES],
-);
-
-/// The address of the pages that stay unmapped below the other cores' stacks,
-/// lowest first.
-pub fn guard_pages() -> impl Iterator<Item = usize> {
-    (1..MAX_CORES).flat_map(|core| {
-        // SAFETY: only the address is taken.
-        let base = unsafe { &raw const (*CORE_STACKS.get())[core] } as usize;
-        [
-            base + offset_of!(CoreStacks, exception_guard),
-            base + offset_of!(CoreStacks, stack_guard),
-        ]
-    })
-}
-
-fn stack_top(core: usize) -> u64 {
-    // SAFETY: only the address is taken.
-    unsafe { (&raw const (*CORE_STACKS.get())[core]).add(1) as u64 }
-}
-
-/// What a new core reads, in the layout `smp.s` expects.
-#[repr(C)]
+/// What a new core reads, with its MMU off, in the layout `smp.s` expects.
+#[repr(C, align(64))]
 struct Boot {
     stack: u64,
     exception_stack: u64,
     core: u64,
+    /// The core's MPIDR affinity, and the physical address of the next
+    /// `Boot`, 0 for none: how a core released from a spin table, which is told
+    /// nothing, finds its own.
+    mpidr: u64,
+    next: u64,
 }
 
-/// Where `smp.s` finds a core's `Boot` when it is not told: by core number.
+/// The physical address of the first `Boot`, or 0.
 #[unsafe(no_mangle)]
-static SECONDARY_BOOT: RawCell<[Boot; MAX_CORES]> = RawCell::new(
-    [const {
-        Boot {
-            stack: 0,
-            exception_stack: 0,
-            core: 0,
-        }
-    }; MAX_CORES],
-);
+static SPIN_LIST: AtomicU64 = AtomicU64::new(0);
 
 /// The MPIDR bits that identify a core: affinity levels 3 to 0.
 const AFFINITY_MASK: u64 = 0xff_00ff_ffff;
-const NO_CORE: u64 = u64::MAX;
 
-/// Each core's MPIDR affinity, by core number, as `build_core_table` made it
-/// from the device tree: the boot core is core 0 and the rest follow in tree
-/// order. Written only by core 0: by `build_core_table`, and by `drop_core`
-/// for a core that would not start, which moves entries of cores not started
-/// yet only. Read without a lock, by `core_id` and by `secondary_spin_entry`.
-#[unsafe(no_mangle)]
-static CORE_MPIDR: [AtomicU64; MAX_CORES] = [const { AtomicU64::new(NO_CORE) }; MAX_CORES];
+/// What GICv2's target lists can name.
+const GICV2_CORES: usize = 8;
 
 fn mpidr() -> u64 {
     let value: u64;
@@ -109,60 +56,42 @@ fn mpidr() -> u64 {
     value & AFFINITY_MASK
 }
 
-/// This core's number: its place in `CORE_MPIDR`. 0 for a core not in it,
-/// which is only ever the boot core before the table exists.
+/// This core's number, which it put in `TPIDR_EL1` before anything asked.
 pub fn core_id() -> usize {
-    let me = mpidr();
-    CORE_MPIDR
-        .iter()
-        .position(|entry| entry.load(Relaxed) == me)
-        .unwrap_or(0)
+    let core: usize;
+    // SAFETY: reading a register that only `set_core_id` writes.
+    unsafe { asm!("mrs {}, tpidr_el1", out(reg) core, options(nomem, nostack)) };
+    core
 }
 
-/// The core number of the core with this affinity, if it has one.
-fn core_of(affinity: u64) -> Option<usize> {
-    let affinity = affinity & AFFINITY_MASK;
-    CORE_MPIDR
-        .iter()
-        .position(|entry| entry.load(Relaxed) == affinity)
+/// Says which core this one is.
+pub fn set_core_id(core: usize) {
+    // SAFETY: the register holds nothing else, and programs cannot reach it.
+    unsafe { asm!("msr tpidr_el1, {}", in(reg) core, options(nomem, nostack)) };
 }
 
-/// Core 0, once, first thing: numbers the cores. Core 0 is the one running
-/// this; the others, up to `MAX_CORES`, follow in the order the tree lists
-/// them, whatever their affinity (on a Raspberry Pi 5 it is level 1 that
-/// differs, not level 0).
-pub fn build_core_table() {
-    CORE_MPIDR[0].store(mpidr(), Relaxed);
-    let mut next = 1;
+/// Whether the machine can run the core with this affinity other than core 0,
+/// which is running this: the interrupt controller must be able to interrupt
+/// it. GICv3 names a core within its group of 16 by the lowest level.
+fn usable(affinity: u64) -> bool {
+    affinity != mpidr() && (!gic::v3() || affinity & 0xff < 16)
+}
+
+/// How many cores the kernel will try to run, core 0 included: all the device
+/// tree lists that the interrupt controller can reach, which for GICv2 is at
+/// most 8.
+pub fn core_count() -> usize {
+    let mut cores = 1;
     fdt::cpus(paging::device_tree(), |affinity, _| {
-        let affinity = affinity & AFFINITY_MASK;
-        if next < MAX_CORES && core_of(affinity).is_none() {
-            CORE_MPIDR[next].store(affinity, Relaxed);
-            next += 1;
+        if usable(affinity & AFFINITY_MASK) {
+            cores += 1;
         }
     });
-}
-
-/// Takes core `core`, which would not start, out of the table, so that the
-/// numbers of the cores that run have no gap: the kernel counts them and uses
-/// 0..count. Only the entries after it move, and none of those cores has been
-/// started, so no core's number changes under it.
-fn drop_core(core: usize) {
-    for i in core..MAX_CORES {
-        let next = CORE_MPIDR
-            .get(i + 1)
-            .map_or(NO_CORE, |entry| entry.load(Relaxed));
-        CORE_MPIDR[i].store(next, Relaxed);
+    if gic::v3() {
+        cores
+    } else {
+        cores.min(GICV2_CORES)
     }
-    clean_core_table();
-}
-
-/// Writes the table out to memory, for cores that start with their caches off.
-fn clean_core_table() {
-    clean(
-        (&raw const CORE_MPIDR) as usize,
-        size_of::<[AtomicU64; MAX_CORES]>(),
-    );
 }
 
 unsafe extern "C" {
@@ -171,12 +100,12 @@ unsafe extern "C" {
     fn secondary_spin_entry();
 }
 
+/// The top of core `core`'s stack for exceptions.
 pub fn exception_stack_top(core: usize) -> u64 {
     if core == 0 {
         (&raw const __exception_stack_top) as u64
     } else {
-        // SAFETY: only the address is taken.
-        unsafe { &raw const (*CORE_STACKS.get())[core].stack_guard as u64 }
+        local::of(core).exception_stack.load(Relaxed)
     }
 }
 
@@ -235,40 +164,96 @@ pub fn spin_tables(mut visit: impl FnMut(usize)) {
     });
 }
 
-/// Core 0, once: starts every other core the machine has, up to `MAX_CORES`,
-/// and returns how many cores run in all. Their numbers are 0 to that, less
-/// one: a core the firmware refuses to start gives its number to the next.
-/// A core released from a spin table cannot report failure.
+/// Makes the record of core `number`, with affinity `affinity`: its stacks,
+/// and a place in the list `smp.s` searches.
+fn prepare_core(boot: &RawCell<Boot>, number: usize, affinity: u64) {
+    let exception_stack = percore::stack(EXCEPTION_STACK) as u64;
+    local::of(number)
+        .exception_stack
+        .store(exception_stack, Relaxed);
+    let value = Boot {
+        stack: percore::stack(STACK) as u64,
+        exception_stack,
+        core: number as u64,
+        mpidr: affinity,
+        next: SPIN_LIST.load(Relaxed),
+    };
+    // SAFETY: only core 0 runs here, and the core that reads it has not
+    // started.
+    unsafe { boot.get().write(value) };
+    clean(boot.get() as usize, size_of::<Boot>());
+    SPIN_LIST.store(percore::physical(boot.get() as usize) as u64, Relaxed);
+    clean((&raw const SPIN_LIST) as usize, size_of::<AtomicU64>());
+}
+
+/// Core 0, once: starts every other core the machine has, and returns how many
+/// cores run in all. Their numbers are 0 to that, less one: a core the
+/// firmware refuses to start gives its number to the next. A core released
+/// from a spin table cannot report failure.
 pub fn start_cores() -> usize {
     let tree = paging::device_tree();
     SMC.store(fdt::psci_smc(tree) == Some(true), Relaxed);
-    // Cores that start with their caches off read the table from memory.
-    clean_core_table();
+    let wanted = core_count();
+    let mut listed = 1;
+    fdt::cpus(tree, |_, _| listed += 1);
+    // The affinities of core 0 among them, so one more than are needed.
+    if listed > wanted + 1 {
+        let _ = writeln!(
+            super::Console,
+            "only {wanted} of the machine's cores can be run: the interrupt controller \
+             cannot reach the rest"
+        );
+    }
+    if wanted == 1 {
+        return 1;
+    }
+    local::prepare(wanted);
+    let boots = percore::slice(wanted - 1, |_| {
+        RawCell::new(Boot {
+            stack: 0,
+            exception_stack: 0,
+            core: 0,
+            mpidr: 0,
+            next: 0,
+        })
+    });
+    // Every record before any core is released: cores that share a release
+    // address all wake at once.
+    let mut number = 1;
+    fdt::cpus(tree, |affinity, _| {
+        let affinity = affinity & AFFINITY_MASK;
+        if usable(affinity) && number < wanted {
+            prepare_core(&boots[number - 1], number, affinity);
+            number += 1;
+        }
+    });
     let mut cores = 1;
-    let mut started = [false; MAX_CORES];
+    let mut at = 0;
     fdt::cpus(tree, |affinity, start| {
-        // Core 0 is the one running this, and was numbered first.
-        let Some(core) = core_of(affinity).filter(|&c| c != 0 && !started[c]) else {
+        if !usable(affinity & AFFINITY_MASK) || at >= boots.len() {
             return;
-        };
-        // SAFETY: only core 0 runs here, and core `core` has not started.
-        let boot = unsafe {
-            let boot = &raw mut (*SECONDARY_BOOT.get())[core];
-            *boot = Boot {
-                stack: stack_top(core),
-                exception_stack: exception_stack_top(core),
-                core: core as u64,
-            };
-            boot
-        };
-        clean(boot as usize, size_of::<Boot>());
+        }
+        let boot = boots[at].get();
+        at += 1;
+        // SAFETY: only core 0 writes a record, and the core that reads this
+        // one has not started.
+        unsafe {
+            if (*boot).core != cores as u64 {
+                // An earlier core would not start: this one takes its number.
+                (*boot).core = cores as u64;
+                local::of(cores)
+                    .exception_stack
+                    .store((*boot).exception_stack, Relaxed);
+                clean(boot as usize, size_of::<Boot>());
+            }
+        }
         let ok = match start {
             Start::Psci => {
                 psci(
                     CPU_ON,
                     affinity,
                     (secondary_entry as *const () as usize - DIRECT) as u64,
-                    (boot as usize - DIRECT) as u64,
+                    percore::physical(boot as usize) as u64,
                 ) == 0
             }
             Start::SpinTable(release) => {
@@ -283,14 +268,12 @@ pub fn start_cores() -> usize {
             }
         };
         if ok {
-            started[core] = true;
             cores += 1;
         } else {
             let _ = writeln!(
                 super::Console,
                 "core with affinity {affinity:#x} did not start"
             );
-            drop_core(core);
         }
     });
     cores
@@ -298,6 +281,7 @@ pub fn start_cores() -> usize {
 
 #[unsafe(no_mangle)]
 extern "C" fn secondary_start(core: u64) -> ! {
+    set_core_id(core as usize);
     let _ = paging::install();
     exception::init();
     timer::start_core(core as usize);
