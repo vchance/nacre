@@ -48,7 +48,9 @@ mod teardown;
 use teardown::Work;
 
 mod allocate;
-use allocate::{Allocation, Half};
+use allocate::Making;
+
+mod shared;
 
 mod revoke;
 use revoke::Revocation;
@@ -66,7 +68,7 @@ use crate::ipc::{
 use crate::metrics::{self, Cores, Metrics, Millis};
 use crate::mm::{Kind as Access, PAGE};
 use crate::name::Name;
-use crate::object::{ChargeError, Object, Objects, Slot};
+use crate::object::{ChargeError, Meter, Object, Objects, Slot};
 use crate::slots::Slots;
 use crate::space::{AddressSpace, MapError, USER_BASE, USER_END};
 use crate::sync::atomic::Ordering::{AcqRel, Acquire, Relaxed, Release};
@@ -74,6 +76,7 @@ use crate::sync::atomic::{AtomicBool, AtomicU32, AtomicU64};
 use crate::sync::{Guard, SpinLock, array_of, rank};
 use crate::timer::NEVER;
 use crate::tree::Tree;
+use core::sync::atomic::{AtomicBool as Flag, AtomicU32 as Counter};
 use crate::world::{CoreBlock, Exclusive, WorldLock};
 use core::marker::PhantomData;
 
@@ -621,6 +624,32 @@ fn is_domain<H: Host>(object: &Object<H>) -> bool {
     matches!(object, Object::Domain { .. })
 }
 
+/// The capability in `slot` of `table`, if it names the right kind of object and
+/// has every right in `needed`.
+fn checked_capability<H: Host>(
+    table: &cap::Table,
+    g: &Global<H>,
+    slot: u64,
+    needed: Rights,
+    kind: fn(&Object<H>) -> bool,
+) -> Result<Capability, u64> {
+    let capability = table.get(slot).map_err(status_of)?;
+    if capability.kind == Kind::Dead {
+        return Err(status::GONE);
+    }
+    if !g.objects.get(capability.object).is_some_and(kind) {
+        return Err(status::NO_CAPABILITY);
+    }
+    if capability.rights & needed != needed {
+        return Err(status::NOT_PERMITTED);
+    }
+    // Nothing more can be paid for by a budget that is being destroyed.
+    if needed & rights::SPEND != 0 && g.objects.doomed(capability.object) {
+        return Err(status::GONE);
+    }
+    Ok(capability)
+}
+
 /// How many endpoints, notifications and reply objects can exist at once; a
 /// slot of each kind has a lock of its own. Small under loom, whose models
 /// build one scheduler per interleaving.
@@ -653,15 +682,17 @@ const REPLIES: usize = if cfg!(loom) {
     1024
 };
 
-/// Everything that is not a plain IPC call needs the world lock exclusively,
-/// and what it guards: the domains' address spaces and the objects and what
-/// they cost. It is the outermost lock.
+/// What the world lock guards: the domains' address spaces and the objects and
+/// what they cost. It is the outermost lock. Most calls that are not plain IPC
+/// need it exclusively, and may change anything in it; `ALLOCATE`, `CREATE`
+/// and `SPLIT` hold it shared, and change only what is an atomic, a lock or a
+/// slot of their own: see `shared`.
 pub struct Global<H: Host> {
     pub domains: [Option<DomainState<H>>; MAX_DOMAINS],
     pub objects: Objects<H>,
     /// What every capability, in a table or held by the kernel, was derived
     /// from. It has a node exactly where there is a capability.
-    tree: Tree<PLACES>,
+    tree: Derivations,
     /// Per domain slot: how many domains have used it, counting the one there.
     /// A domain capability names the slot and this number.
     domain_generation: [u64; MAX_DOMAINS],
@@ -670,14 +701,17 @@ pub struct Global<H: Host> {
     /// For each endpoint slot: how many capabilities, in any table, name it
     /// with the `RECEIVE` right. Kept exactly: every place a capability is put
     /// in a table (`note_received`) and every deletion (`delete_capability`)
-    /// updates it, and all of them run under this lock, so it needs no other.
-    /// The IPC path, which never takes this lock, does not read it: when it
-    /// falls to zero, the endpoint is closed (`Endpoint::close`) under the
-    /// endpoint's own lock, and `CALL` and `SEND` read that flag there.
-    receivers: [u32; ENDPOINTS],
+    /// updates it. They run with the world lock held, and a count changes only
+    /// with the table of the capability held too, except by a call that holds
+    /// it shared: that is `CREATE`, whose endpoint is new and not yet anyone's
+    /// (see `shared`). The counts are atomic for that. The IPC path, which
+    /// never takes this lock, does not read it: when it falls to zero, the
+    /// endpoint is closed (`Endpoint::close`) under the endpoint's own lock,
+    /// and `CALL` and `SEND` read that flag there.
+    receivers: [Counter; ENDPOINTS],
     /// Which endpoints have been closed (their count fell from some to none).
     /// A closed endpoint never opens again: see `note_received`.
-    closed: [bool; ENDPOINTS],
+    closed: [Flag; ENDPOINTS],
     /// What each device slot's object has to itself, so nothing else can be
     /// given the same.
     devices: [Option<Claim>; DEVICE_SLOTS],
@@ -694,9 +728,25 @@ pub struct Global<H: Host> {
     /// found it has let go of every object's lock (`Locked::settle`). Empty
     /// whenever the global lock is free.
     pending: [Option<Pending>; MAX_THREADS],
-    /// Per thread: the memory object it is making a chunk at a time. The
-    /// frames it has so far are in `Scheduler::half_made`.
-    allocating: [Option<Allocation>; MAX_THREADS],
+}
+
+/// The derivation tree: a node for each place a capability can be.
+type Derivations = Tree<PLACES, { PLACES.div_ceil(64) }>;
+
+impl<H: Host> Global<H> {
+    /// Counts `capability`, about to be put in a table, if it lets its holder
+    /// receive from an endpoint. See `Locked::note_received`.
+    fn note_received(&self, capability: &Capability) {
+        if capability.kind != Kind::Endpoint || capability.rights & rights::RECEIVE == 0 {
+            return;
+        }
+        let slot = usize::from(capability.slot);
+        assert!(
+            !self.closed[slot].load(Relaxed),
+            "an endpoint without receivers cannot open again"
+        );
+        self.receivers[slot].fetch_add(1, Relaxed);
+    }
 }
 
 pub struct Scheduler<H: Host> {
@@ -709,11 +759,15 @@ pub struct Scheduler<H: Host> {
     domains: [Domain; MAX_DOMAINS],
     /// Per thread: its record. Indexed by thread, not by domain.
     records: [SpinLock<Thread<H::Context>>; MAX_THREADS],
-    /// Per thread: the frames of the `ALLOCATE` it is in (`allocate`). Taken
-    /// out, without the global lock, by the thread's core while it zeroes
-    /// more, so that nothing else can free them then; `Global::allocating`
-    /// says the rest.
-    half_made: [SpinLock<Option<Half<H>>>; MAX_THREADS],
+    /// Per thread: the memory object it is making a chunk at a time, and the
+    /// frames it has so far (`allocate`). Frames taken out, with no world lock,
+    /// by the thread's core while it zeroes more, so that nothing else can free
+    /// them then. Locked by the thread's core when it is in a shared section
+    /// of its own `ALLOCATE`, and by anything that cancels one.
+    making: [SpinLock<Making<H>>; MAX_THREADS],
+    /// Whether `ALLOCATE`, `CREATE` and `SPLIT` hold the world lock shared (as
+    /// always) or, for tests that compare the two, exclusively.
+    shared_calls: AtomicBool,
     /// The state of every endpoint, notification and reply object, each under
     /// its own lock; the objects in `Global` say which slot is whose.
     endpoints: [SpinLock<Endpoint>; ENDPOINTS],
@@ -765,22 +819,22 @@ macro_rules! scheduler_body {
                 tree: Tree::new(),
                 domain_generation: [0; MAX_DOMAINS],
                 cores: 1,
-                receivers: [0; ENDPOINTS],
-                closed: [false; ENDPOINTS],
+                receivers: [const { Counter::new(0) }; ENDPOINTS],
+                closed: [const { Flag::new(false) }; ENDPOINTS],
                 devices: [None; DEVICE_SLOTS],
                 device_objects: [None; DEVICE_SLOTS],
                 port_masks: [0; MAX_DOMAINS],
                 handled: 0,
                 faulted: 0,
                 pending: [None; MAX_THREADS],
-                allocating: [const { None }; MAX_THREADS],
             }),
             endpoint_slots: Slots::new(),
             notification_slots: Slots::new(),
             reply_slots: Slots::new(),
             domains: array_of!(MAX_DOMAINS, Domain::new()),
             records: array_of!(MAX_THREADS, SpinLock::new(Thread::new())),
-            half_made: array_of!(MAX_THREADS, SpinLock::new(None)),
+            making: array_of!(MAX_THREADS, SpinLock::new(Making::NONE)),
+            shared_calls: AtomicBool::new(true),
             endpoints: array_of!(ENDPOINTS, SpinLock::new(Endpoint::new())),
             notifications: array_of!(NOTIFICATIONS, SpinLock::new(Notification::new())),
             replies: array_of!(REPLIES, SpinLock::new(ReplyObject::new())),
@@ -992,8 +1046,10 @@ impl<H: Host> Scheduler<H> {
         self.endpoint_slots.clear();
         self.notification_slots.clear();
         self.reply_slots.clear();
-        locked.g.receivers.fill(0);
-        locked.g.closed.fill(false);
+        for (receivers, closed) in locked.g.receivers.iter().zip(&locked.g.closed) {
+            receivers.store(0, Relaxed);
+            closed.store(false, Relaxed);
+        }
         locked.g.devices.fill(None);
         locked.g.device_objects.fill(None);
         self.working.store(0, Relaxed);
@@ -1002,9 +1058,8 @@ impl<H: Host> Scheduler<H> {
         locked.g.faulted = 0;
         locked.g.pending.fill(None);
         // Frees the frames of what was being made.
-        locked.g.allocating.iter_mut().for_each(|a| *a = None);
-        for half in &self.half_made {
-            *half.lock() = None;
+        for making in &self.making {
+            *making.lock() = Making::NONE;
         }
         locked.g.tree.clear();
         for (number, line) in self.line_numbers.iter().zip(&self.lines) {
@@ -1630,6 +1685,8 @@ impl<H: Host> Scheduler<H> {
             }
             call::INTERRUPT_ACK => self.interrupt_ack(i, args[0]),
             call::ALLOCATE => self.allocate(i, args[0], args[1]),
+            call::CREATE => self.create_call(i, args[0], args[1]),
+            call::SPLIT => self.split_call(i, args[0], args[1]),
             call::WRITE => {
                 let reply = self.write(i, args[0], args[1]);
                 self.complete(i, reply)
@@ -2284,11 +2341,14 @@ impl<H: Host> Scheduler<H> {
             // One cancelled while its core was zeroing outlives its thread
             // only until that core takes the lock. A thread between two steps
             // owes one.
-            if locked.g.allocating[i].as_ref().is_some_and(|a| !a.cancelled) {
-                assert!(alive, "thread {i} left an allocation");
-                if self.half_made[i].lock_rank(rank::PAGES | i as u32).is_some() {
-                    let work = self.thread(i).work;
-                    assert!(work == Some(Work::Allocate), "thread {i} left an allocation");
+            {
+                let making = self.making(i);
+                if making.allocation.as_ref().is_some_and(|a| !a.cancelled) {
+                    assert!(alive, "thread {i} left an allocation");
+                    if making.half.is_some() {
+                        let work = self.thread(i).work;
+                        assert!(work == Some(Work::Allocate), "thread {i} left an allocation");
+                    }
                 }
             }
             if !alive {
@@ -2587,21 +2647,7 @@ impl<H: Host> Locked<'_, '_, H> {
         needed: Rights,
         kind: fn(&Object<H>) -> bool,
     ) -> Result<Capability, u64> {
-        let capability = self.tables[d].get(slot).map_err(status_of)?;
-        if capability.kind == Kind::Dead {
-            return Err(status::GONE);
-        }
-        if !self.g.objects.get(capability.object).is_some_and(kind) {
-            return Err(status::NO_CAPABILITY);
-        }
-        if capability.rights & needed != needed {
-            return Err(status::NOT_PERMITTED);
-        }
-        // Nothing more can be paid for by a budget that is being destroyed.
-        if needed & rights::SPEND != 0 && self.g.objects.doomed(capability.object) {
-            return Err(status::GONE);
-        }
-        Ok(capability)
+        checked_capability(&self.tables[d], self.g, slot, needed, kind)
     }
 
     /// Puts `capability` in the lowest free slot of domain `d`'s table, linked
@@ -2650,90 +2696,19 @@ impl<H: Host> Locked<'_, '_, H> {
     }
 
     fn new_capability(&mut self, object: ObjectId, rights: Rights) -> Capability {
-        let (kind, slot) = self
-            .g
-            .objects
-            .get(object)
-            .map_or((Kind::Other, 0), Object::ipc);
-        self.g.objects.acquire(object);
-        Capability {
-            object,
-            rights,
-            id: self.s.next_id(),
-            badge: 0,
-            kind,
-            slot,
-        }
+        self.s.new_capability(self.g, object, rights)
     }
 
     /// Gives an IPC object the slot of its own, which it will be found by.
     /// False if there are no more.
     fn assign_slot(&mut self, object: &mut Object<H>) -> bool {
-        match object {
-            Object::Endpoint(slot) => {
-                let Some(taken) = self.s.endpoint_slots.take() else {
-                    return false;
-                };
-                let taken = taken as Slot;
-                *slot = taken;
-                self.g.receivers[usize::from(taken)] = 0;
-                self.g.closed[usize::from(taken)] = false;
-                *self.s.endpoints[usize::from(taken)].lock() = {
-                    let mut endpoint = Endpoint::new();
-                    endpoint.set_slot(taken);
-                    endpoint
-                };
-            }
-            Object::Notification(slot) => {
-                let Some(taken) = self.s.notification_slots.take() else {
-                    return false;
-                };
-                let taken = taken as Slot;
-                *slot = taken;
-                *self.s.notifications[usize::from(taken)].lock() = {
-                    let mut notification = Notification::new();
-                    notification.set_slot(taken);
-                    notification
-                };
-            }
-            Object::Reply(slot) => {
-                let Some(taken) = self.s.reply_slots.take() else {
-                    return false;
-                };
-                let taken = taken as Slot;
-                *slot = taken;
-                *self.s.replies[usize::from(taken)].lock() = {
-                    let mut reply = ReplyObject::new();
-                    reply.set_slot(taken);
-                    reply
-                };
-            }
-            _ => {}
-        }
-        true
+        self.s.assign_slot(self.g, object)
     }
 
     /// Takes the slot of an IPC object that is gone, or never was, back.
     fn free_slot(&mut self, (kind, slot): (Kind, Slot)) {
         match kind {
-            Kind::Endpoint => {
-                let mut endpoint = self.s.endpoints[usize::from(slot)].lock();
-                assert!(endpoint.is_idle(), "an endpoint goes with someone waiting");
-                *endpoint = Endpoint::new();
-                self.s.endpoint_slots.give_back(usize::from(slot));
-            }
-            Kind::Notification => {
-                let mut notification = self.s.notifications[usize::from(slot)].lock();
-                assert!(notification.is_idle(), "a notification goes with someone waiting");
-                *notification = Notification::new();
-                self.s.notification_slots.give_back(usize::from(slot));
-            }
-            Kind::Reply => {
-                let mut reply = self.s.replies[usize::from(slot)].lock();
-                assert_eq!(reply.state(), ReplyState::Idle, "a reply goes in use");
-                *reply = ReplyObject::new();
-                self.s.reply_slots.give_back(usize::from(slot));
-            }
+            Kind::Endpoint | Kind::Notification | Kind::Reply => self.s.free_ipc_slot(kind, slot),
             Kind::DeviceMemory | Kind::Interrupt | Kind::Ports => self.free_device(kind, slot),
             // A thread's record and a domain's state are the scheduler's, not
             // pools the object took a slot of: they keep their slots until the
@@ -3118,8 +3093,6 @@ impl<H: Host> Locked<'_, '_, H> {
                 Ok(reply) => reply,
                 Err(flow) => break 'call Err(flow),
             },
-            call::SPLIT => self.split(d, a, b),
-            call::CREATE => self.create_object(d, a, b),
             call::CONTEXT_SET => self.context_set(t, d, a, b, c),
             call::CONTEXT_BIND => self.context_bind(d, a, b),
             call::DOMAIN_CEILING => self.domain_ceiling(d, a, b),
@@ -3631,45 +3604,6 @@ impl<H: Host> Locked<'_, '_, H> {
         DONE
     }
 
-    /// A new endpoint, notification or reply object, paid for by the budget in
-    /// `slot`: it costs no pages of its own, only its share of a chunk. A
-    /// reply object's capability has no rights: it is held, not derived.
-    fn create_object(&mut self, d: usize, slot: u64, made: u64) -> Reply {
-        let budget = self
-            .capability(d, slot, rights::SPEND, is_budget::<H>)?
-            .object;
-        let (mut object, rights) = match made {
-            kind::ENDPOINT => (
-                Object::endpoint(),
-                rights::SEND | rights::RECEIVE | rights::GRANT,
-            ),
-            kind::NOTIFICATION => (Object::notification(), rights::SIGNAL | rights::WAIT),
-            kind::REPLY => (Object::reply(), 0),
-            kind::CONTEXT => (Object::context(), rights::CONTROL),
-            _ => return Err(status::INVALID),
-        };
-        if self.tables[d].is_full() {
-            return Err(status::FULL);
-        }
-        if !self.assign_slot(&mut object) {
-            return Err(status::NO_MEMORY);
-        }
-        let ipc = object.ipc();
-        let object = match self.create_charged(d, budget, 0, 0, |_| Some(object)) {
-            Ok(object) => object,
-            Err(status) => {
-                self.free_slot(ipc);
-                return Err(status);
-            }
-        };
-        let capability = self.new_capability(object, rights);
-        // The table is not full (checked above), so the insertion cannot fail
-        // after the count is raised.
-        self.note_received(&capability);
-        let slot = self.install(d, capability, None)?;
-        Ok(Some(short([status::OK, slot as u64, 0, 0])))
-    }
-
     /// A new capability for the object of the one in `slot`, with the rights
     /// it has and are in `keep`, and `badge` if that is not zero; zero keeps
     /// the badge it has. It is the source's child, so revoking the source
@@ -3717,45 +3651,6 @@ impl<H: Host> Locked<'_, '_, H> {
         Ok(Some(short([status::OK, 0, 0, 0])))
     }
 
-    /// Moves `pages` from the budget in `slot` to a new budget, given back
-    /// when the new one is destroyed, with its share of the kernel pages
-    /// (`kernel_share`).
-    fn split(&mut self, d: usize, slot: u64, pages: u64) -> Reply {
-        let capability = self.capability(d, slot, rights::SPEND, is_budget::<H>)?;
-        let pages = usize::try_from(pages).map_err(|_| status::INVALID)?;
-        let depth = match self.g.objects.get(capability.object) {
-            Some(&Object::Budget { depth, .. }) => depth,
-            _ => return Err(status::NO_CAPABILITY),
-        };
-        if u64::from(depth) >= abi::budget::MAX_DEPTH {
-            return Err(status::FULL);
-        }
-        // Before anything is charged: what the share is of.
-        let share = kernel_share(
-            pages,
-            self.g.objects.left(capability.object),
-            self.g.objects.kernel_left(capability.object),
-        );
-        let object = self.create_charged(d, capability.object, pages, 0, |parent| {
-            Some(Object::Budget {
-                left: pages,
-                total: pages,
-                kernel_left: 0,
-                kernel_total: 0,
-                parent: Some(parent),
-                depth: depth + 1,
-                dying: false,
-            })
-        })?;
-        // After the chunk the new budget may have needed, so that the split
-        // itself never fails for want of what it gives away.
-        self.g.objects.grant_kernel(capability.object, object, share);
-        let rights = capability.rights | rights::DESTROY;
-        let capability = self.new_capability(object, rights);
-        let slot = self.install(d, capability, None)?;
-        Ok(Some(short([status::OK, slot as u64, 0, 0])))
-    }
-
     /// Charges `budget` for `cost` pages, `kernel` of them of the kernel pool,
     /// then creates the object `make` returns, in a chunk the budget paid for.
     /// Everything is undone on failure.
@@ -3789,9 +3684,7 @@ impl<H: Host> Locked<'_, '_, H> {
         if capability.kind != Kind::Endpoint || capability.rights & rights::RECEIVE == 0 {
             return;
         }
-        let slot = usize::from(capability.slot);
-        assert!(!self.g.closed[slot], "an endpoint without receivers cannot open again");
-        self.g.receivers[slot] += 1;
+        self.g.note_received(capability);
     }
 
     /// `capability`, just taken out of a table, was counted by `note_received`
@@ -3808,13 +3701,12 @@ impl<H: Host> Locked<'_, '_, H> {
             return;
         }
         let slot = usize::from(capability.slot);
-        self.g.receivers[slot] = self.g.receivers[slot]
-            .checked_sub(1)
-            .expect("a capability with RECEIVE was counted");
-        if self.g.receivers[slot] > 0 {
+        let before = self.g.receivers[slot].fetch_sub(1, Relaxed);
+        assert!(before > 0, "a capability with RECEIVE was counted");
+        if before > 1 {
             return;
         }
-        self.g.closed[slot] = true;
+        self.g.closed[slot].store(true, Relaxed);
         let mut endpoint = self.s.endpoint(capability.slot);
         assert!(
             endpoint.receivers_idle(),

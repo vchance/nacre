@@ -170,7 +170,11 @@ fn allocator(base: usize, frames: usize, class: Class) -> &'static FrameAllocato
     let mut extents = Extents::new();
     extents.add(base, base + frames * PAGE);
     let words: &'static [AtomicU64] =
-        std::boxed::Box::leak((0..extents.words()).map(|_| AtomicU64::new(0)).collect());
+        std::boxed::Box::leak(
+            (0..extents.words() + extents.tag_words())
+                .map(|_| AtomicU64::new(0))
+                .collect(),
+        );
     let allocator = std::boxed::Box::leak(std::boxed::Box::new(FrameAllocator::new(class)));
     allocator.install(&extents, words);
     allocator.add(base, base + frames * PAGE);

@@ -3,7 +3,7 @@ use proptest::prelude::*;
 use crate::arch::Arch;
 use crate::cap::ObjectId;
 use crate::fake::{Fake, World};
-use crate::object::{ChargeError, Object, Objects, PER_CHUNK};
+use crate::object::{Account, ChargeError, Object, Objects, PER_CHUNK};
 
 type Obj = Object<Fake>;
 
@@ -16,7 +16,7 @@ fn a_memory_object_costs_its_pages_and_their_list() {
 #[test]
 fn charging_takes_pages_and_refusing_takes_none() {
     let _world = World::new(8);
-    let mut objects = Objects::<Fake>::new();
+    let objects = Objects::<Fake>::new();
     let budget = objects.create(Obj::budget(10, 10)).unwrap();
     assert!(objects.charge(budget, 4, 0));
     assert_eq!(objects.left(budget), 6);
@@ -75,7 +75,7 @@ fn objects_are_not_limited_by_a_table_but_paid_for_in_chunks() {
 #[test]
 fn one_budget_making_objects_cannot_stop_another() {
     let _world = World::new(64);
-    let mut objects = Objects::<Fake>::new();
+    let objects = Objects::<Fake>::new();
     let greedy = objects.create(Obj::budget(3, 3)).unwrap();
     let other = objects.create(Obj::budget(3, 3)).unwrap();
     objects.acquire(greedy);
@@ -127,15 +127,7 @@ fn a_deep_chain_of_budgets_is_destroyed_without_recursion() {
         let pages = objects.left(parent) - 2;
         let child = objects
             .create_charged(parent, pages, 0, |p| {
-                Some(Object::Budget {
-                    left: pages,
-                    total: pages,
-                    kernel_left: 0,
-                    kernel_total: 0,
-                    parent: Some(p),
-                    depth: 1,
-                    dying: false,
-                })
+                Some(Obj::child_budget(pages, p, 1))
             })
             .unwrap();
         objects.grant_kernel(parent, child, objects.kernel_left(parent).saturating_sub(1));
@@ -150,16 +142,13 @@ fn a_deep_chain_of_budgets_is_destroyed_without_recursion() {
     assert!(objects.release(*chain.last().unwrap()));
     // Every chunk lived in a budget somewhere down the chain, so directory
     // frames were paid for by it, and the root's total shrank to match.
-    let Some(&Object::Budget {
+    let Account {
         left,
         total,
         kernel_left,
         kernel_total,
         ..
-    }) = objects.get(root)
-    else {
-        panic!("not a budget");
-    };
+    } = objects.get(root).and_then(Object::account).expect("a budget");
     assert_eq!(left, total, "the root's accounts balance");
     assert_eq!(kernel_left, kernel_total, "and its kernel pages");
     assert_eq!(2 * depth + 10 - total, 2 * depth + 10 - kernel_total);
@@ -202,7 +191,7 @@ fn memory_charged_to_a_budget_is_refunded_when_it_goes() {
 #[test]
 fn creating_over_budget_or_out_of_memory_changes_nothing() {
     let world = World::new(8);
-    let mut objects = Objects::<Fake>::new();
+    let objects = Objects::<Fake>::new();
     let budget = objects.create(Obj::budget(100, 100)).unwrap();
     objects.acquire(budget);
     let base = (world.free_count(), world.kernel_free_count());
@@ -219,7 +208,7 @@ fn creating_over_budget_or_out_of_memory_changes_nothing() {
 #[test]
 fn no_memory_for_a_chunk_refunds_the_charge() {
     let world = World::new(8);
-    let mut objects = Objects::<Fake>::new();
+    let objects = Objects::<Fake>::new();
     let budget = objects.create(Obj::budget(10, 10)).unwrap();
     objects.acquire(budget);
     let mut hog = Vec::new();
@@ -302,7 +291,7 @@ proptest! {
                     let kernel = if split { 0 } else { Obj::MEMORY_KERNEL };
                     let before = (objects.left(from), objects.kernel_left(from));
                     let result = objects.create_charged(from, cost, kernel, |parent| if split {
-                        Some(Object::Budget { left: pages, total: pages, kernel_left: 0, kernel_total: 0, parent: Some(parent), depth: 1, dying: false })
+                        Some(Obj::child_budget(pages, parent, 1))
                     } else {
                         Obj::memory(pages, Some(parent))
                     });
@@ -346,7 +335,7 @@ proptest! {
             let mut lists = 0;
             let mut given = 0;
             for m in &made {
-                if let Some(&Object::Budget { left, total, kernel_left, kernel_total, parent, .. }) = objects.get(m.id) {
+                if let Some(Account { left, total, kernel_left, kernel_total, parent, .. }) = objects.get(m.id).and_then(Object::account) {
                     let charged: usize = made.iter().filter(|c| c.paid_by == Some(m.id)).map(|c| c.cost).sum();
                     let kernel: usize = made.iter().filter(|c| c.paid_by == Some(m.id)).map(|c| c.kernel).sum();
                     let chunks = objects.chunks_paid_by(m.id);
@@ -390,7 +379,7 @@ proptest! {
 #[cfg_attr(miri, ignore = "too slow under Miri; runs natively")]
 fn a_directory_frame_is_charged_to_the_budget_whose_chunk_needs_it() {
     let _world = World::with_pool(8, 2048);
-    let mut objects = Objects::<Fake>::new();
+    let objects = Objects::<Fake>::new();
     // The kernel's own chunk made the first directory, at no one's expense.
     // Every budget's first object takes a chunk of its own, so after enough of
     // them one needs a second directory.
@@ -414,7 +403,7 @@ fn a_directory_frame_is_charged_to_the_budget_whose_chunk_needs_it() {
 #[test]
 fn a_chunk_that_cannot_get_its_directory_charges_nothing() {
     let _world = World::new(8);
-    let mut objects = Objects::<Fake>::new();
+    let objects = Objects::<Fake>::new();
     let budget = objects.create(Obj::budget(1000, 1000)).unwrap();
     let left = objects.left(budget);
     // Take every kernel frame, so neither a directory nor a chunk can be made.

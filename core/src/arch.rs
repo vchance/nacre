@@ -7,7 +7,7 @@
 use crate::frames::FrameAllocator;
 use crate::mm::Kind;
 
-pub trait Arch: 'static {
+pub trait Arch: 'static + Send + Sync {
     /// The machine's number in an ELF header.
     const ELF_MACHINE: u16;
 

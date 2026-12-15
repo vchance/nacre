@@ -16,25 +16,58 @@
 //! and come back together, so the pool frames held for programs never exceed
 //! what their budgets were given of the pool (`docs/limits.md` 1.3).
 //!
-//! Chunks are found by number through a two-level directory with room for two
-//! million, a chunk per frame of 8 GiB. A chunk is a frame of the kernel pool,
-//! which is that large only on a machine of 1 TiB, so up to there the pool
-//! runs out before the directory does; past it, creating fails with
-//! `NO_MEMORY`. An object's id is its chunk number and its place there.
-#![forbid(unsafe_code)]
+//! A chunk's number is its frame's number in the kernel pool, so finding an
+//! object is arithmetic: there is no directory to lock or to pay for, and
+//! nothing depends on how much memory there is. A bit a frame of the pool says
+//! which frames are chunks (`FrameAllocator::tag`), so a number that names no
+//! chunk finds nothing. An object's id is its chunk number and its place there.
+//!
+//! # Concurrency (`docs/locking.md` 3.2)
+//!
+//! Some calls hold the world lock only shared, so several cores are in here at
+//! once. What they do is safe for these reasons.
+//!
+//! * **References** are atomic counts, as in `Arc`. An object is reached only
+//!   through an id that some counted capability, mapping or chunk holds, so
+//!   nothing can look up an object whose last reference is being dropped, and
+//!   whoever drops it has the entry to itself.
+//! * **A budget's lock** guards its `left` and `kernel_left`, its list of the
+//!   chunks it paid for, which of their places are taken, and where it has
+//!   room. The kernel's own chunks have a lock of their own. It is a leaf: at
+//!   most one is held, nothing ranked is taken under it (the rank checker sees
+//!   to both), and each hold is a constant: a charge, a place in a chunk, at
+//!   most with the one new chunk that takes, or a removal. No frames of an
+//!   object are zeroed or freed under it.
+//! * **A place in a chunk** is written only while its bit in the chunk's
+//!   `occupied` is clear, under the owner's lock, and read only once the bit is
+//!   seen set; it is set after the entry is written.
+//! * Everything else about an object (`dying`, a domain's `how`, a context)
+//!   changes only under the world lock held exclusively.
+//!
+//! The order in which a budget is paid back keeps the isolation guarantee
+//! exact while other cores charge: frames are freed **before** the pages they
+//! cost are refunded, so no core can be told it has pages of the pool that are
+//! not yet free.
+
+use core::cell::UnsafeCell;
+use core::marker::PhantomData;
+use core::mem::MaybeUninit;
+use core::sync::atomic::Ordering::{Acquire, Relaxed};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize as Count};
 
 use crate::arch::Arch;
 use crate::cap::{Kind, ObjectId};
-use crate::frames::{Blank, FrameBox, PageList};
+use crate::frames::{Class, FrameAllocator, PageList};
+use crate::metrics::Metrics;
 use crate::mm::PAGE;
 use crate::scheduler::ThreadId;
+use crate::sync::atomic::Ordering::{AcqRel, Release};
+use crate::sync::atomic::{AtomicU64, AtomicUsize, fence};
+use crate::sync::{Guard, SpinLock, rank};
 
-/// Objects in one chunk.
-pub const PER_CHUNK: usize = 48;
-/// Chunks one directory frame lists.
-const PER_DIRECTORY: usize = PAGE / 8;
-/// Directory frames; with `PER_DIRECTORY`, 2^21 chunks.
-const DIRECTORIES: usize = if cfg!(miri) { 16 } else { 4096 };
+/// Objects in one chunk. Fewer under loom, whose atomics are larger.
+pub const PER_CHUNK: usize = if cfg!(loom) { 8 } else { 48 };
+const _: () = assert!(PER_CHUNK < 64, "`occupied` has a bit per place");
 
 /// Where an IPC object's state lives: its number in the kernel's table of
 /// endpoints, notifications or reply objects, whose entries each have a lock
@@ -102,19 +135,34 @@ pub enum Object<A: Arch> {
     /// its total back to it when destroyed, by which time everything charged
     /// to it has been freed. `kernel_left` of `kernel_total` are the same for
     /// frames of the kernel pool, which are counted in both.
+    /// The counts change under the budget's lock (see the module comment);
+    /// `account` reads them.
     Budget {
-        left: usize,
-        total: usize,
-        kernel_left: usize,
-        kernel_total: usize,
+        left: Count,
+        total: Count,
+        kernel_left: Count,
+        kernel_total: Count,
         parent: Option<ObjectId>,
         /// How many splits from a budget the kernel made: at most
         /// `abi::budget::MAX_DEPTH`.
         depth: u8,
         /// It is being destroyed (`DESTROY`): nothing more is charged to it or
-        /// to a budget split from it.
-        dying: bool,
+        /// to a budget split from it. Set only with the world lock held
+        /// exclusively.
+        dying: AtomicBool,
     },
+}
+
+/// What a budget holds, as read at one moment.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Account {
+    pub left: usize,
+    pub total: usize,
+    pub kernel_left: usize,
+    pub kernel_total: usize,
+    pub parent: Option<ObjectId>,
+    pub depth: u8,
+    pub dying: bool,
 }
 
 impl<A: Arch> Object<A> {
@@ -205,13 +253,52 @@ impl<A: Arch> Object<A> {
     /// A budget of `pages`, of which `kernel` may be frames of the kernel pool.
     pub fn budget(pages: usize, kernel: usize) -> Self {
         Object::Budget {
-            left: pages,
-            total: pages,
-            kernel_left: kernel,
-            kernel_total: kernel,
+            left: Count::new(pages),
+            total: Count::new(pages),
+            kernel_left: Count::new(kernel),
+            kernel_total: Count::new(kernel),
             parent: None,
             depth: 0,
-            dying: false,
+            dying: AtomicBool::new(false),
+        }
+    }
+
+    /// A budget of `pages` pages and no kernel pages, a child of `parent`, at
+    /// `depth`: for tests that make one by hand.
+    #[cfg(any(test, feature = "fake"))]
+    pub fn child_budget(pages: usize, parent: ObjectId, depth: u8) -> Self {
+        Object::Budget {
+            left: Count::new(pages),
+            total: Count::new(pages),
+            kernel_left: Count::new(0),
+            kernel_total: Count::new(0),
+            parent: Some(parent),
+            depth,
+            dying: AtomicBool::new(false),
+        }
+    }
+
+    /// A budget's counts; `None` for anything else.
+    pub fn account(&self) -> Option<Account> {
+        match self {
+            Object::Budget {
+                left,
+                total,
+                kernel_left,
+                kernel_total,
+                parent,
+                depth,
+                dying,
+            } => Some(Account {
+                left: left.load(Relaxed),
+                total: total.load(Relaxed),
+                kernel_left: kernel_left.load(Relaxed),
+                kernel_total: kernel_total.load(Relaxed),
+                parent: *parent,
+                depth: *depth,
+                dying: dying.load(Relaxed),
+            }),
+            _ => None,
         }
     }
 
@@ -239,46 +326,73 @@ impl<A: Arch> Object<A> {
 
 struct Entry<A: Arch> {
     object: Object<A>,
-    references: usize,
+    references: AtomicUsize,
     /// For a budget: a chunk it paid for that may have room, or `NO_CHUNK`.
-    room: u32,
+    /// Under its lock.
+    room: AtomicU32,
     /// For a budget: the first of the chunks it paid for, a list, or
-    /// `NO_CHUNK`.
-    chunks: u32,
+    /// `NO_CHUNK`. Under its lock.
+    chunks: AtomicU32,
+    /// A budget's lock; unused for anything else.
+    lock: SpinLock<()>,
 }
 
 /// No chunk.
 const NO_CHUNK: u32 = u32::MAX;
-const _: () = assert!(DIRECTORIES * PER_DIRECTORY < NO_CHUNK as usize);
+/// No budget paid for a chunk: it is the kernel's own.
+const NO_OWNER: usize = usize::MAX;
 
+/// A frame of objects, in the kernel pool.
 struct Chunk<A: Arch> {
-    /// The budget that paid for it; `None` for the kernel's own.
-    owner: Option<ObjectId>,
-    used: usize,
+    /// A bit for each place that has an object.
+    occupied: AtomicU64,
+    /// The budget that paid for it, or `NO_OWNER`. Never changes.
+    owner: usize,
     /// The next and previous chunk paid for by the same budget, or `NO_CHUNK`.
-    next: u32,
-    previous: u32,
-    entries: [Option<Entry<A>>; PER_CHUNK],
+    /// Under its lock.
+    next: AtomicU32,
+    previous: AtomicU32,
+    places: [UnsafeCell<MaybeUninit<Entry<A>>>; PER_CHUNK],
 }
 
-impl<A: Arch> Blank for Chunk<A> {
-    const BLANK: Self = Chunk {
-        owner: None,
-        used: 0,
-        next: NO_CHUNK,
-        previous: NO_CHUNK,
-        entries: [const { None }; PER_CHUNK],
-    };
+impl<A: Arch> Chunk<A> {
+    fn owner(&self) -> Option<ObjectId> {
+        (self.owner != NO_OWNER).then_some(ObjectId(self.owner))
+    }
+
+    /// The entry in place `slot`, if it has one.
+    fn entry(&self, slot: usize) -> Option<&Entry<A>> {
+        if self.occupied.load(Acquire) & (1 << slot) == 0 {
+            return None;
+        }
+        // SAFETY: the bit is set after the entry is written (Release), and
+        // cleared before the entry is taken out, which happens only when
+        // nothing refers to the object, so no caller asks for it then.
+        Some(unsafe { (*self.places[slot].get()).assume_init_ref() })
+    }
 }
 
-type Directory<A> = [Option<FrameBox<A, Chunk<A>>>; PER_DIRECTORY];
+/// What the scheduler counts of budget locks taken by shared calls.
+#[derive(Clone, Copy)]
+pub struct Meter<'a> {
+    pub metrics: &'a Metrics,
+    pub core: usize,
+    pub now: fn() -> u64,
+}
 
-pub struct Objects<A: Arch> {
-    directories: [Option<FrameBox<A, Directory<A>>>; DIRECTORIES],
-    /// No chunk number below this one is free.
-    lowest_free: usize,
-    /// A kernel chunk that may have room.
-    kernel_room: Option<usize>,
+/// A budget's lock, held; counted when let go, if metered.
+struct Held<'a> {
+    _guard: Guard<'a, ()>,
+    counted: Option<(Meter<'a>, Option<u64>, u64)>,
+}
+
+impl Drop for Held<'_> {
+    fn drop(&mut self) {
+        if let Some((meter, waited, since)) = self.counted {
+            let held = (meter.now)().saturating_sub(since);
+            meter.metrics.budget_lock(meter.core, waited, held);
+        }
+    }
 }
 
 /// Why an object could not be created and paid for.
@@ -288,19 +402,59 @@ pub enum ChargeError {
     NoMemory,
 }
 
+pub struct Objects<A: Arch> {
+    /// The lock of the kernel's own chunks, as a budget's is of the ones it
+    /// paid for.
+    kernel: SpinLock<()>,
+    /// A kernel chunk that may have room, or `NO_CHUNK`; under `kernel`.
+    kernel_room: AtomicU32,
+    machine: PhantomData<A>,
+}
+
+// SAFETY: what several cores do to an `Objects` at once is what the module comment
+// describes: it counts references and locks budgets, and the places it writes
+// are written under a lock and read only after a bit says they are there. It is
+// sound for them to use it so on condition that each passes only ids it
+// holds a counted reference to (or that nothing can destroy meanwhile), which
+// is how the scheduler uses it, and borrows nothing from `get` across a
+// `release_counted`.
+unsafe impl<A: Arch> Sync for Objects<A> {}
+// SAFETY: it owns frames of the pool, as a `Box` owns memory, and holds no thread-bound data.
+unsafe impl<A: Arch> Send for Objects<A> {}
+
+impl<A: Arch> Default for Objects<A> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl<A: Arch> Objects<A> {
+    #[cfg(not(loom))]
     pub const fn new() -> Self {
         Objects {
-            directories: [const { None }; DIRECTORIES],
-            lowest_free: 0,
-            kernel_room: None,
+            kernel: SpinLock::new(()),
+            kernel_room: AtomicU32::new(NO_CHUNK),
+            machine: PhantomData,
         }
+    }
+
+    #[cfg(loom)]
+    pub fn new() -> Self {
+        Objects {
+            kernel: SpinLock::new(()),
+            kernel_room: AtomicU32::new(NO_CHUNK),
+            machine: PhantomData,
+        }
+    }
+
+    fn pool() -> &'static FrameAllocator {
+        A::kernel_frames()
     }
 
     /// The kernel's own object, paid for by nobody; it must not be charged to
     /// a budget. Starts with no references. `None`, with `object` dropped, if
     /// memory runs out.
-    pub fn create(&mut self, object: Object<A>) -> Option<ObjectId> {
+    pub fn create(&self, object: Object<A>) -> Option<ObjectId> {
         debug_assert!(
             matches!(
                 object,
@@ -316,7 +470,11 @@ impl<A: Arch> Objects<A> {
             ),
             "charged objects are made with create_charged"
         );
-        self.place(None, object)
+        let held = self.lock(None, None);
+        let placed = self.place(None, object);
+        drop(held);
+        // Dropped, with what it holds, outside the lock.
+        placed.ok()
     }
 
     pub fn get(&self, id: ObjectId) -> Option<&Object<A>> {
@@ -324,49 +482,63 @@ impl<A: Arch> Objects<A> {
     }
 
     pub fn get_mut(&mut self, id: ObjectId) -> Option<&mut Object<A>> {
-        Some(&mut self.entry_mut(id)?.object)
+        let chunk = self.chunk(id.0 / PER_CHUNK)?;
+        let slot = id.0 % PER_CHUNK;
+        chunk.entry(slot)?;
+        // SAFETY: the entry is there (above), and `&mut self` means nothing
+        // else is looking at any object.
+        Some(unsafe { &mut (*chunk.places[slot].get()).assume_init_mut().object })
     }
 
-    /// How many chunks there are; for tests and reports.
+    /// How many chunks there are; for tests and reports. Nothing may be making
+    /// or removing objects meanwhile.
     pub fn chunk_count(&self) -> usize {
-        self.directories
-            .iter()
-            .flatten()
-            .map(|directory| directory.iter().flatten().count())
-            .sum()
+        Self::pool().tagged().count()
     }
 
-    /// Frames holding chunks and directories; for tests and reports.
+    /// Frames holding objects; for tests and reports.
     pub fn frames_used(&self) -> usize {
-        self.chunk_count() + self.directories.iter().flatten().count()
+        self.chunk_count()
     }
 
-    /// Chunks `budget` has paid for: a page each.
+    /// Chunks `budget` has paid for: a page each. As `chunk_count`.
     pub fn chunks_paid_by(&self, budget: ObjectId) -> usize {
-        self.directories
-            .iter()
-            .flatten()
-            .flat_map(|directory| directory.iter().flatten())
-            .filter(|chunk| chunk.owner == Some(budget))
+        Self::pool()
+            .tagged()
+            .filter(|&n| self.chunk(n).is_some_and(|c| c.owner() == Some(budget)))
             .count()
     }
 
     /// Destroys every object, references or not, and frees every chunk.
     pub fn clear(&mut self) {
-        for directory in &mut self.directories {
-            *directory = None;
+        while let Some(number) = Self::pool().tagged().next() {
+            let chunk = self.chunk(number).expect("tagged");
+            for slot in 0..PER_CHUNK {
+                if chunk.entry(slot).is_some() {
+                    chunk.occupied.fetch_and(!(1 << slot), AcqRel);
+                    // SAFETY: it was there, `&mut self` means nothing else
+                    // looks at it, and its bit is now clear.
+                    drop(unsafe { (*chunk.places[slot].get()).assume_init_read() });
+                }
+            }
+            self.free_chunk(number);
         }
-        self.lowest_free = 0;
-        self.kernel_room = None;
+        self.kernel_room.store(NO_CHUNK, Relaxed);
     }
 
     /// How many capabilities and mappings refer to the object; 0 if it is gone.
     pub fn references(&self, id: ObjectId) -> usize {
-        self.entry(id).map_or(0, |entry| entry.references)
+        self.entry(id).map_or(0, |e| e.references.load(Acquire))
     }
 
-    pub fn acquire(&mut self, id: ObjectId) {
-        self.entry_mut(id).expect("no such object").references += 1;
+    /// Counts one more reference. The caller has one already, or the object is
+    /// one it has just made.
+    pub fn acquire(&self, id: ObjectId) {
+        let entry = self.entry(id).expect("no such object");
+        // Relaxed, as `Arc`'s clone: a new reference is made from one that
+        // exists, so the object cannot go meanwhile, and whoever is handed the
+        // new one synchronizes by what hands it over.
+        entry.references.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
     }
 
     /// Returns true if that was the last reference and the object is gone.
@@ -374,50 +546,95 @@ impl<A: Arch> Objects<A> {
     /// that empties its chunk, the chunk goes too, its page is refunded, and
     /// its reference to the budget is dropped, which may destroy that in turn.
     pub fn release(&mut self, id: ObjectId) -> bool {
+        self.release_counted(None, id)
+    }
+
+    /// `release` where other cores may be using other objects, so `&self`: the
+    /// borrow checker no longer says that nothing borrowed from `get` outlives
+    /// the object. The caller owns the reference it drops and holds no `&Object`
+    /// from `get` of `id` (dropping the last reference destroys the object) or
+    /// of the budget that paid for it (its chunk's reference goes then).
+    pub fn release_counted(&self, meter: Option<Meter>, id: ObjectId) -> bool {
         let mut next = Some(id);
         let (mut gone, mut first) = (false, true);
         while let Some(id) = next.take() {
-            let entry = self.entry_mut(id).expect("no such object");
-            entry.references -= 1;
-            if entry.references > 0 {
+            let entry = self.entry(id).expect("no such object");
+            // Release, so that everything done with this reference is seen by
+            // whoever destroys the object; Acquire, for that one (as `Arc`).
+            if entry.references.fetch_sub(1, Release) > 1 {
                 break;
             }
+            fence(Acquire);
             gone |= first;
             first = false;
-            let (object, emptied) = self.remove(id);
-            let (budget, pages, kernel) = match &object {
-                Object::Memory { pages, budget } => (
-                    *budget,
-                    Object::<A>::memory_cost(pages.len()),
-                    Object::<A>::MEMORY_KERNEL,
-                ),
-                Object::Budget {
-                    left,
-                    total,
-                    kernel_left,
-                    kernel_total,
-                    parent,
-                    ..
-                } => {
-                    // Everything charged to it holds a reference, directly or
-                    // through its chunk, so has been freed and refunded by now.
-                    assert_eq!(left, total, "budget destroyed with pages still charged");
-                    assert_eq!(
-                        kernel_left, kernel_total,
-                        "budget destroyed with kernel pages still charged"
-                    );
-                    (*parent, *total, *kernel_total)
+            let (number, slot) = (id.0 / PER_CHUNK, id.0 % PER_CHUNK);
+            let chunk = self.chunk(number).expect("has the object");
+            let owner = chunk.owner();
+            // What it was charged, which goes back to the budget that paid for
+            // the chunk once its frames are free.
+            let refunds = paid_by(&entry.object).is_some();
+            debug_assert!(
+                paid_by(&entry.object).is_none_or(|b| Some(b) == owner),
+                "charged to another than paid for its chunk"
+            );
+            let (pages, kernel) = if refunds { cost_of(&entry.object) } else { (0, 0) };
+            // Take the entry out, under the owner's lock. The owner is kept
+            // alive until it has been paid back: by the chunk's reference to it
+            // if that goes with the chunk, else by one more taken here.
+            let (object, emptied, held_owner) = {
+                let _held = self.lock(owner, meter);
+                chunk.occupied.fetch_and(!(1 << slot), AcqRel);
+                // SAFETY: the bit was set, and no reference is left, so nobody
+                // else reads or writes the place; it is not filled again until
+                // the lock is let go.
+                let entry = unsafe { (*chunk.places[slot].get()).assume_init_read() };
+                let emptied = chunk.occupied.load(Acquire) == 0;
+                if emptied {
+                    if let Some(budget) = owner {
+                        self.unlink(budget, number);
+                    }
+                    if self.room(owner) == Some(number) {
+                        self.set_room(owner, None);
+                    }
+                } else {
+                    self.set_room(owner, Some(number));
                 }
-                _ => (None, 0, 0),
+                let owes = emptied || (pages, kernel) != (0, 0);
+                if !emptied && owes {
+                    if let Some(budget) = owner {
+                        self.acquire(budget);
+                    }
+                }
+                (entry.object, emptied, owner.filter(|_| owes))
             };
-            // Dropping it frees its pages.
-            drop(object);
-            if let Some(budget) = budget {
-                self.refund(budget, pages, kernel);
+            if let Some(Account {
+                left,
+                total,
+                kernel_left,
+                kernel_total,
+                ..
+            }) = object.account()
+            {
+                // Everything charged to it holds a reference, directly or
+                // through its chunk, so has been freed and refunded by now.
+                assert_eq!(left, total, "budget destroyed with pages still charged");
+                assert_eq!(
+                    kernel_left, kernel_total,
+                    "budget destroyed with kernel pages still charged"
+                );
             }
-            if let Some(owner) = emptied {
-                self.refund(owner, 1, 1);
-                next = Some(owner);
+            // Dropping it frees its pages, and the frame goes, **before**
+            // either is refunded.
+            drop(object);
+            if emptied {
+                self.free_chunk(number);
+            }
+            if let Some(budget) = held_owner {
+                let chunk_page = usize::from(emptied);
+                if (pages, kernel) != (0, 0) || emptied {
+                    self.refund_with(meter, budget, pages + chunk_page, kernel + chunk_page);
+                }
+                next = Some(budget);
             }
         }
         gone
@@ -426,22 +643,108 @@ impl<A: Arch> Objects<A> {
     /// Charges `budget` for `cost` pages, `kernel` of them of the kernel pool,
     /// then creates the object `make` returns, in a chunk `budget` paid for,
     /// which keeps a reference to it. A new chunk costs `budget` a page more,
-    /// of the pool. Everything is undone on failure.
+    /// of the pool. Everything is undone on failure. `make` runs under the
+    /// budget's lock, so does nothing that takes long.
     pub fn create_charged(
-        &mut self,
+        &self,
         budget: ObjectId,
         cost: usize,
         kernel: usize,
         make: impl FnOnce(ObjectId) -> Option<Object<A>>,
     ) -> Result<ObjectId, ChargeError> {
-        if !self.charge(budget, cost, kernel) {
+        self.create_charged_with(None, budget, cost, kernel, make)
+    }
+
+    pub fn create_charged_with(
+        &self,
+        meter: Option<Meter>,
+        budget: ObjectId,
+        cost: usize,
+        kernel: usize,
+        make: impl FnOnce(ObjectId) -> Option<Object<A>>,
+    ) -> Result<ObjectId, ChargeError> {
+        let held = self.lock_budget(budget, meter).ok_or(ChargeError::NoMemory)?;
+        if !self.take(budget, cost, kernel) {
             return Err(ChargeError::NoMemory);
         }
-        let placed = make(budget).and_then(|object| self.place(Some(budget), object));
-        placed.ok_or_else(|| {
-            self.refund(budget, cost, kernel);
-            ChargeError::NoMemory
-        })
+        let Some(object) = make(budget) else {
+            self.put_back(budget, cost, kernel);
+            return Err(ChargeError::NoMemory);
+        };
+        match self.place(Some(budget), object) {
+            Ok(id) => Ok(id),
+            Err(object) => {
+                drop(held);
+                // Frees its frames before they are refunded.
+                drop(object);
+                self.refund_with(meter, budget, cost, kernel);
+                Err(ChargeError::NoMemory)
+            }
+        }
+    }
+
+    /// As `create_charged`, for an object whose `cost` and `kernel` `budget`
+    /// has been charged already (an `ALLOCATE`'s): in one hold of the lock, so
+    /// that no other charge comes between. On failure they are refunded.
+    pub fn place_charged(
+        &self,
+        meter: Option<Meter>,
+        budget: ObjectId,
+        cost: usize,
+        kernel: usize,
+        object: Object<A>,
+    ) -> Result<ObjectId, ChargeError> {
+        let held = self.lock_budget(budget, meter).ok_or(ChargeError::NoMemory)?;
+        match self.place(Some(budget), object) {
+            Ok(id) => Ok(id),
+            Err(object) => {
+                drop(held);
+                drop(object);
+                self.refund_with(meter, budget, cost, kernel);
+                Err(ChargeError::NoMemory)
+            }
+        }
+    }
+
+    /// `SPLIT`: moves `pages` of budget `parent` to a new budget split from it,
+    /// and `share(left, kernel_left)` of its kernel pages (of what it had
+    /// before the split), at most what it has left after. One hold of the
+    /// parent's lock, so the two counts move together and no other charge sees
+    /// them half moved.
+    pub fn split(
+        &self,
+        meter: Option<Meter>,
+        parent: ObjectId,
+        pages: usize,
+        share: impl FnOnce(usize, usize) -> usize,
+    ) -> Result<ObjectId, ChargeError> {
+        let _held = self.lock_budget(parent, meter).ok_or(ChargeError::NoMemory)?;
+        let account = self.get(parent).and_then(Object::account).expect("locked");
+        let share = share(account.left, account.kernel_left);
+        if !self.take(parent, pages, 0) {
+            return Err(ChargeError::NoMemory);
+        }
+        let child = Object::Budget {
+            left: Count::new(pages),
+            total: Count::new(pages),
+            kernel_left: Count::new(0),
+            kernel_total: Count::new(0),
+            parent: Some(parent),
+            depth: account.depth + 1,
+            dying: AtomicBool::new(false),
+        };
+        match self.place(Some(parent), child) {
+            Ok(id) => {
+                // After the chunk the new budget may have needed, so that the
+                // split itself never fails for want of what it gives away.
+                self.grant_locked(parent, id, share);
+                Ok(id)
+            }
+            Err(_) => {
+                self.put_back(parent, pages, 0);
+                Err(ChargeError::NoMemory)
+            }
+        }
     }
 
     /// Whether `budget` is `ancestor` or was split, directly or not, from it.
@@ -465,7 +768,7 @@ impl<A: Arch> Objects<A> {
     pub fn doomed(&self, budget: ObjectId) -> bool {
         let mut next = Some(budget);
         while let Some(Object::Budget { parent, dying, .. }) = next.and_then(|id| self.get(id)) {
-            if *dying {
+            if dying.load(Relaxed) {
                 return true;
             }
             next = *parent;
@@ -476,22 +779,25 @@ impl<A: Arch> Objects<A> {
     /// The budget that paid for `id`, whose chunk it sits in; `None` for the
     /// kernel's own objects and for what is gone.
     pub fn owner(&self, id: ObjectId) -> Option<ObjectId> {
-        self.chunk(id.0 / PER_CHUNK)?.owner
+        self.chunk(id.0 / PER_CHUNK)?.owner()
     }
 
     /// The objects `budget` paid for: the ones in its chunks, budgets split
-    /// from it among them.
+    /// from it among them. Nothing may be making or removing objects
+    /// meanwhile (teardown, which holds the world lock exclusively).
     pub fn children(&self, budget: ObjectId) -> impl Iterator<Item = ObjectId> + '_ {
-        let mut next = self.entry(budget).map_or(NO_CHUNK, |entry| entry.chunks);
+        let mut next = self
+            .entry(budget)
+            .map_or(NO_CHUNK, |e| e.chunks.load(Relaxed));
         core::iter::from_fn(move || {
             let number = next as usize;
             let chunk = (next != NO_CHUNK).then(|| self.chunk(number))??;
-            next = chunk.next;
+            next = chunk.next.load(Relaxed);
             Some((number, chunk))
         })
         .flat_map(|(number, chunk)| {
             (0..PER_CHUNK)
-                .filter(|&slot| chunk.entries[slot].is_some())
+                .filter(|&slot| chunk.entry(slot).is_some())
                 .map(move |slot| ObjectId(number * PER_CHUNK + slot))
         })
     }
@@ -499,202 +805,250 @@ impl<A: Arch> Objects<A> {
     /// Takes `pages` from a budget, `kernel` of them from what it may have of
     /// the kernel pool. False, taking nothing, if it lacks either or is being
     /// destroyed.
-    pub fn charge(&mut self, budget: ObjectId, pages: usize, kernel: usize) -> bool {
-        debug_assert!(kernel <= pages, "a kernel page is a page");
-        if self.doomed(budget) {
+    pub fn charge(&self, budget: ObjectId, pages: usize, kernel: usize) -> bool {
+        self.charge_with(None, budget, pages, kernel)
+    }
+
+    pub fn charge_with(
+        &self,
+        meter: Option<Meter>,
+        budget: ObjectId,
+        pages: usize,
+        kernel: usize,
+    ) -> bool {
+        let Some(_held) = self.lock_budget(budget, meter) else {
             return false;
-        }
-        match self.get_mut(budget) {
-            Some(Object::Budget {
-                left, kernel_left, ..
-            }) if *left >= pages && *kernel_left >= kernel => {
-                *left -= pages;
-                *kernel_left -= kernel;
-                true
-            }
-            _ => false,
-        }
+        };
+        self.take(budget, pages, kernel)
     }
 
     /// Gives back what `charge` took.
-    pub fn refund(&mut self, budget: ObjectId, pages: usize, kernel: usize) {
-        if let Some(Object::Budget {
-            left, kernel_left, ..
-        }) = self.get_mut(budget)
-        {
-            *left += pages;
-            *kernel_left += kernel;
+    pub fn refund(&self, budget: ObjectId, pages: usize, kernel: usize) {
+        self.refund_with(None, budget, pages, kernel);
+    }
+
+    pub fn refund_with(
+        &self,
+        meter: Option<Meter>,
+        budget: ObjectId,
+        pages: usize,
+        kernel: usize,
+    ) {
+        if let Some(_held) = self.lock_budget(budget, meter) {
+            self.put_back(budget, pages, kernel);
         }
     }
 
     /// Moves up to `kernel` of the kernel pages left in `parent` to `child`, a
     /// budget just split from it that has none: they come back when it is
     /// destroyed.
-    pub fn grant_kernel(&mut self, parent: ObjectId, child: ObjectId, kernel: usize) {
+    pub fn grant_kernel(&self, parent: ObjectId, child: ObjectId, kernel: usize) {
+        let _held = self.lock_budget(parent, None).expect("not a budget");
+        self.grant_locked(parent, child, kernel);
+    }
+
+    /// What is left in a budget; 0 for anything else.
+    pub fn left(&self, budget: ObjectId) -> usize {
+        self.get(budget)
+            .and_then(Object::account)
+            .map_or(0, |a| a.left)
+    }
+
+    /// How many kernel pages are left in a budget; 0 for anything else.
+    pub fn kernel_left(&self, budget: ObjectId) -> usize {
+        self.get(budget)
+            .and_then(Object::account)
+            .map_or(0, |a| a.kernel_left)
+    }
+
+    fn chunk(&self, number: usize) -> Option<&Chunk<A>> {
+        let pool = Self::pool();
+        if !pool.is_tagged(number) {
+            return None;
+        }
+        let at = A::kernel_virt(pool.address_of(number)) as *const Chunk<A>;
+        // SAFETY: a tagged frame of the pool is a chunk, initialized before it
+        // was tagged, and it is untagged before the frame is freed, which is
+        // only when it has no object, so no caller with a live id, and no
+        // exclusive holder, can still be reading it.
+        Some(unsafe { &*at })
+    }
+
+    fn entry(&self, id: ObjectId) -> Option<&Entry<A>> {
+        self.chunk(id.0 / PER_CHUNK)?.entry(id.0 % PER_CHUNK)
+    }
+
+    /// The lock of budget `owner`, or of the kernel's chunks. `owner` must be
+    /// there.
+    fn lock<'a>(&'a self, owner: Option<ObjectId>, meter: Option<Meter<'a>>) -> Held<'a> {
+        let lock = match owner {
+            None => &self.kernel,
+            Some(budget) => &self.entry(budget).expect("no such budget").lock,
+        };
+        let Some(meter) = meter else {
+            return Held {
+                _guard: lock.lock_rank(rank::BUDGET),
+                counted: None,
+            };
+        };
+        let (guard, waited) = lock.lock_rank_timed(rank::BUDGET, meter.now);
+        Held {
+            _guard: guard,
+            counted: Some((meter, waited, (meter.now)())),
+        }
+    }
+
+    /// As `lock`, for what may not be a budget.
+    fn lock_budget<'a>(&'a self, budget: ObjectId, meter: Option<Meter<'a>>) -> Option<Held<'a>> {
+        matches!(self.get(budget), Some(Object::Budget { .. }))
+            .then(|| self.lock(Some(budget), meter))
+    }
+
+    /// `charge`, with the budget's lock held: the dying flags are read under
+    /// it, so a charge either finished before a `DESTROY` looked for what the
+    /// budget paid for, or sees the flag.
+    fn take(&self, budget: ObjectId, pages: usize, kernel: usize) -> bool {
+        debug_assert!(kernel <= pages, "a kernel page is a page");
+        if self.doomed(budget) {
+            return false;
+        }
+        let Some(Object::Budget {
+            left, kernel_left, ..
+        }) = self.get(budget)
+        else {
+            return false;
+        };
+        let (l, k) = (left.load(Relaxed), kernel_left.load(Relaxed));
+        if l < pages || k < kernel {
+            return false;
+        }
+        left.store(l - pages, Relaxed);
+        kernel_left.store(k - kernel, Relaxed);
+        true
+    }
+
+    /// `refund`, with the budget's lock held.
+    fn put_back(&self, budget: ObjectId, pages: usize, kernel: usize) {
+        if let Some(Object::Budget {
+            left, kernel_left, ..
+        }) = self.get(budget)
+        {
+            left.store(left.load(Relaxed) + pages, Relaxed);
+            kernel_left.store(kernel_left.load(Relaxed) + kernel, Relaxed);
+        }
+    }
+
+    /// `grant_kernel`, with the parent's lock held.
+    fn grant_locked(&self, parent: ObjectId, child: ObjectId, kernel: usize) {
         let kernel = kernel.min(self.kernel_left(parent));
         if let Some(Object::Budget {
             kernel_left,
             kernel_total,
             parent: of,
             ..
-        }) = self.get_mut(child)
+        }) = self.get(child)
         {
             assert!(
-                *of == Some(parent) && *kernel_total == 0,
+                *of == Some(parent) && kernel_total.load(Relaxed) == 0,
                 "not a budget just split from this one"
             );
-            *kernel_left = kernel;
-            *kernel_total = kernel;
+            // Nobody else has the child's id yet.
+            kernel_left.store(kernel, Relaxed);
+            kernel_total.store(kernel, Relaxed);
         } else {
             panic!("not a budget");
         }
-        if let Some(Object::Budget { kernel_left, .. }) = self.get_mut(parent) {
-            *kernel_left -= kernel;
+        if let Some(Object::Budget { kernel_left, .. }) = self.get(parent) {
+            kernel_left.store(kernel_left.load(Relaxed) - kernel, Relaxed);
         }
-    }
-
-    /// What is left in a budget; 0 for anything else.
-    pub fn left(&self, budget: ObjectId) -> usize {
-        match self.get(budget) {
-            Some(Object::Budget { left, .. }) => *left,
-            _ => 0,
-        }
-    }
-
-    /// How many kernel pages are left in a budget; 0 for anything else.
-    pub fn kernel_left(&self, budget: ObjectId) -> usize {
-        match self.get(budget) {
-            Some(Object::Budget { kernel_left, .. }) => *kernel_left,
-            _ => 0,
-        }
-    }
-
-    fn chunk(&self, number: usize) -> Option<&Chunk<A>> {
-        let directory = self.directories.get(number / PER_DIRECTORY)?.as_ref()?;
-        directory[number % PER_DIRECTORY].as_deref()
-    }
-
-    fn chunk_mut(&mut self, number: usize) -> Option<&mut Chunk<A>> {
-        let directory = self.directories.get_mut(number / PER_DIRECTORY)?.as_mut()?;
-        directory[number % PER_DIRECTORY].as_deref_mut()
-    }
-
-    fn entry(&self, id: ObjectId) -> Option<&Entry<A>> {
-        self.chunk(id.0 / PER_CHUNK)?.entries[id.0 % PER_CHUNK].as_ref()
-    }
-
-    fn entry_mut(&mut self, id: ObjectId) -> Option<&mut Entry<A>> {
-        self.chunk_mut(id.0 / PER_CHUNK)?.entries[id.0 % PER_CHUNK].as_mut()
     }
 
     fn room(&self, owner: Option<ObjectId>) -> Option<usize> {
-        match owner {
-            None => self.kernel_room,
-            Some(budget) => {
-                let room = self.entry(budget).expect("no such budget").room;
-                (room != NO_CHUNK).then_some(room as usize)
-            }
+        let room = match owner {
+            None => &self.kernel_room,
+            Some(budget) => &self.entry(budget).expect("no such budget").room,
         }
+        .load(Relaxed);
+        (room != NO_CHUNK).then_some(room as usize)
     }
 
-    fn set_room(&mut self, owner: Option<ObjectId>, room: Option<usize>) {
+    fn set_room(&self, owner: Option<ObjectId>, room: Option<usize>) {
         match owner {
-            None => self.kernel_room = room,
-            Some(budget) => {
-                self.entry_mut(budget).expect("no such budget").room =
-                    room.map_or(NO_CHUNK, |n| n as u32);
-            }
+            None => &self.kernel_room,
+            Some(budget) => &self.entry(budget).expect("no such budget").room,
         }
+        .store(room.map_or(NO_CHUNK, |n| n as u32), Relaxed);
     }
 
-    /// Puts `object` in a chunk `owner` paid for, making one if none has room.
-    /// `None`, with `object` dropped, if that fails.
-    fn place(&mut self, owner: Option<ObjectId>, object: Object<A>) -> Option<ObjectId> {
-        let hint = self.room(owner);
-        let number = match hint.filter(|&n| {
+    /// Puts `object` in a chunk `owner` paid for, making one if none has room,
+    /// with `owner`'s lock held. `object` back if that fails.
+    fn place(&self, owner: Option<ObjectId>, object: Object<A>) -> Result<ObjectId, Object<A>> {
+        let full = (1u64 << PER_CHUNK) - 1;
+        let hint = self.room(owner).filter(|&n| {
             self.chunk(n)
-                .is_some_and(|c| c.owner == owner && c.used < PER_CHUNK)
-        }) {
+                .is_some_and(|c| c.owner() == owner && c.occupied.load(Acquire) != full)
+        });
+        let number = match hint {
             Some(number) => number,
             None => {
-                let number = self.new_chunk(owner)?;
+                let Some(number) = self.new_chunk(owner) else {
+                    return Err(object);
+                };
                 self.set_room(owner, Some(number));
                 number
             }
         };
-        let chunk = self.chunk_mut(number).expect("chunk just found");
-        let slot = chunk.entries.iter().position(Option::is_none)?;
-        chunk.entries[slot] = Some(Entry {
+        let chunk = self.chunk(number).expect("chunk just found");
+        let slot = chunk.occupied.load(Acquire).trailing_ones() as usize;
+        assert!(slot < PER_CHUNK, "a chunk with room is full");
+        let entry = Entry {
             object,
-            references: 0,
-            room: NO_CHUNK,
-            chunks: NO_CHUNK,
-        });
-        chunk.used += 1;
-        Some(ObjectId(number * PER_CHUNK + slot))
-    }
-
-    /// Takes one kernel page, already charged to `budget`, off both totals of
-    /// it and of every budget above it, since none of them will ever have it back.
-    fn spend_for_good(&mut self, budget: Option<ObjectId>) {
-        let mut next = budget;
-        while let Some(Object::Budget {
-            total,
-            kernel_total,
-            parent,
-            ..
-        }) = next.and_then(|b| self.get_mut(b))
-        {
-            *total -= 1;
-            *kernel_total -= 1;
-            next = *parent;
-        }
+            references: AtomicUsize::new(0),
+            room: AtomicU32::new(NO_CHUNK),
+            chunks: AtomicU32::new(NO_CHUNK),
+            lock: SpinLock::new(()),
+        };
+        // SAFETY: the place is empty (its bit is clear), so nobody reads it,
+        // and only a holder of the owner's lock, as the caller is, writes it.
+        unsafe { (*chunk.places[slot].get()).write(entry) };
+        chunk.occupied.fetch_or(1 << slot, AcqRel);
+        Ok(ObjectId(number * PER_CHUNK + slot))
     }
 
     /// A new, empty chunk, paid for by `owner`, which it keeps a reference to.
-    fn new_chunk(&mut self, owner: Option<ObjectId>) -> Option<usize> {
-        let number = (self.lowest_free..DIRECTORIES * PER_DIRECTORY).find(|&n| {
-            self.directories[n / PER_DIRECTORY]
-                .as_ref()
-                .is_none_or(|d| d[n % PER_DIRECTORY].is_none())
-        })?;
-        // A directory frame is kernel memory too, so the budget whose chunk
-        // needs a new one pays for it, along with the chunk's own page. A
-        // directory is never freed, so that page is spent for good: it comes
-        // off the totals of the budget and of those above it as well as what is
-        // left, which keeps their accounts balanced when they are destroyed. Budget teardown,
-        // when it exists, is where directory frames can be freed and refunded.
-        let needs_directory = self.directories[number / PER_DIRECTORY].is_none();
-        let cost = 1 + usize::from(needs_directory);
+    /// With `owner`'s lock held.
+    fn new_chunk(&self, owner: Option<ObjectId>) -> Option<usize> {
         if let Some(budget) = owner {
-            if !self.charge(budget, cost, cost) {
+            if !self.take(budget, 1, 1) {
                 return None;
             }
         }
-        if needs_directory {
-            let directory = FrameBox::blank();
-            let Some(directory) = directory else {
-                if let Some(budget) = owner {
-                    self.refund(budget, cost, cost);
-                }
-                return None;
-            };
-            self.directories[number / PER_DIRECTORY] = Some(directory);
-            self.spend_for_good(owner);
+        const {
+            assert!(size_of::<Chunk<A>>() <= PAGE, "a chunk is a frame");
         }
-        let Some(mut chunk) = FrameBox::<A, Chunk<A>>::blank() else {
-            // The directory, if one was just made, stays and stays paid for.
+        let pool = Self::pool();
+        let Some(frame) = pool.allocate::<A>() else {
             if let Some(budget) = owner {
-                self.refund(budget, 1, 1);
+                self.put_back(budget, 1, 1);
             }
             return None;
         };
-        chunk.owner = owner;
-        let directory = self.directories[number / PER_DIRECTORY]
-            .as_mut()
-            .expect("made above");
-        directory[number % PER_DIRECTORY] = Some(chunk);
-        self.lowest_free = number + 1;
+        assert!(frame.class() == Class::Kernel);
+        let number = pool.index_of(frame.address()).expect("a frame of the pool");
+        let at = A::kernel_virt(frame.address()) as *mut Chunk<A>;
+        // SAFETY: the frame is ours alone, mapped at `at`, zeroed, and large and
+        // aligned enough for a chunk (checked above). The places need no
+        // value: they are `MaybeUninit`. The tag, set after, is what lets
+        // anyone else look.
+        unsafe {
+            (&raw mut (*at).occupied).write(AtomicU64::new(0));
+            (&raw mut (*at).owner).write(owner.map_or(NO_OWNER, |b| b.0));
+            (&raw mut (*at).next).write(AtomicU32::new(NO_CHUNK));
+            (&raw mut (*at).previous).write(AtomicU32::new(NO_CHUNK));
+        }
+        pool.tag(number);
+        // The frame has no `Drop`; the tag holds it now.
+        let _ = frame;
         if let Some(budget) = owner {
             self.acquire(budget);
             self.link(budget, number);
@@ -702,56 +1056,74 @@ impl<A: Arch> Objects<A> {
         Some(number)
     }
 
-    /// Puts chunk `number`, new, first in the list of `budget`'s.
-    fn link(&mut self, budget: ObjectId, number: usize) {
-        let entry = self.entry_mut(budget).expect("no such budget");
-        let head = core::mem::replace(&mut entry.chunks, number as u32);
-        self.chunk_mut(number).expect("just made").next = head;
+    /// Frees the frame of chunk `number`, which has no object and is in no
+    /// budget's list.
+    fn free_chunk(&self, number: usize) {
+        let pool = Self::pool();
+        let address = pool.address_of(number);
+        pool.untag(number);
+        let at = A::kernel_virt(address) as *mut Chunk<A>;
+        // SAFETY: the chunk is empty and untagged, so it is the caller's alone.
+        unsafe { core::ptr::drop_in_place(&raw mut (*at).occupied) };
+        pool.give_back(address);
+    }
+
+    /// Puts chunk `number`, new, first in the list of `budget`'s, whose lock is
+    /// held.
+    fn link(&self, budget: ObjectId, number: usize) {
+        let entry = self.entry(budget).expect("no such budget");
+        let head = entry.chunks.load(Relaxed);
+        entry.chunks.store(number as u32, Relaxed);
+        self.chunk(number).expect("just made").next.store(head, Relaxed);
         if head != NO_CHUNK {
-            self.chunk_mut(head as usize).expect("listed").previous = number as u32;
+            let head = self.chunk(head as usize).expect("listed");
+            head.previous.store(number as u32, Relaxed);
         }
     }
 
-    /// Takes chunk `number` of `budget`'s out of its list.
-    fn unlink(&mut self, budget: ObjectId, number: usize) {
+    /// Takes chunk `number` of `budget`'s, whose lock is held, out of its list.
+    fn unlink(&self, budget: ObjectId, number: usize) {
         let chunk = self.chunk(number).expect("listed");
-        let (previous, next) = (chunk.previous, chunk.next);
+        let (previous, next) = (
+            chunk.previous.load(Relaxed),
+            chunk.next.load(Relaxed),
+        );
         if previous == NO_CHUNK {
-            self.entry_mut(budget).expect("no such budget").chunks = next;
+            let entry = self.entry(budget).expect("no such budget");
+            entry.chunks.store(next, Relaxed);
         } else {
-            self.chunk_mut(previous as usize).expect("listed").next = next;
+            let previous = self.chunk(previous as usize).expect("listed");
+            previous.next.store(next, Relaxed);
         }
         if next != NO_CHUNK {
-            self.chunk_mut(next as usize).expect("listed").previous = previous;
+            let next = self.chunk(next as usize).expect("listed");
+            next.previous.store(previous, Relaxed);
         }
     }
+}
 
-    /// Takes the object out of its chunk. If that empties the chunk, frees it
-    /// and returns the budget that paid for it, which the caller refunds and
-    /// releases.
-    fn remove(&mut self, id: ObjectId) -> (Object<A>, Option<ObjectId>) {
-        let number = id.0 / PER_CHUNK;
-        let chunk = self.chunk_mut(number).expect("no such object");
-        let entry = chunk.entries[id.0 % PER_CHUNK]
-            .take()
-            .expect("no such object");
-        chunk.used -= 1;
-        let owner = chunk.owner;
-        if chunk.used > 0 {
-            self.set_room(owner, Some(number));
-            return (entry.object, None);
-        }
-        if let Some(budget) = owner {
-            self.unlink(budget, number);
-        }
-        let directory = self.directories[number / PER_DIRECTORY]
-            .as_mut()
-            .expect("chunk found above");
-        directory[number % PER_DIRECTORY] = None;
-        self.lowest_free = self.lowest_free.min(number);
-        if self.room(owner) == Some(number) {
-            self.set_room(owner, None);
-        }
-        (entry.object, owner)
+/// The pages, and kernel pages, an object was charged for, apart from its place
+/// in a chunk.
+fn cost_of<A: Arch>(object: &Object<A>) -> (usize, usize) {
+    match object {
+        Object::Memory { pages, .. } => (
+            Object::<A>::memory_cost(pages.len()),
+            Object::<A>::MEMORY_KERNEL,
+        ),
+        Object::Budget {
+            total,
+            kernel_total,
+            ..
+        } => (total.load(Relaxed), kernel_total.load(Relaxed)),
+        _ => (0, 0),
+    }
+}
+
+/// The budget that `cost_of` was charged to.
+fn paid_by<A: Arch>(object: &Object<A>) -> Option<ObjectId> {
+    match object {
+        Object::Memory { budget, .. } => *budget,
+        Object::Budget { parent, .. } => *parent,
+        _ => None,
     }
 }

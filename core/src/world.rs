@@ -5,8 +5,10 @@
 //!   order they asked, and then every core's step out of its shared section.
 //!   Every call that is not plain IPC enters this way today.
 //! * **Shared** costs a write to the core's own mark and a read of one
-//!   read-mostly word, and excludes nobody but an exclusive holder. Nothing
-//!   enters this way yet; calls move to it a family at a time (stages 3 to 6).
+//!   read-mostly word, and excludes nobody but an exclusive holder. It gives
+//!   `&T`, so what a shared section changes of `T` is behind locks or atomics of
+//!   its own. `ALLOCATE`, `CREATE` and `SPLIT` enter this way (stage 3); calls
+//!   move to it a family at a time (stages 4 to 6).
 //!
 //! # The protocol
 //!
@@ -168,9 +170,21 @@ impl<T> WorldLock<T> {
 
     /// Enters a shared section on `core`, the caller's own, which must be in
     /// none.
-    pub fn shared(&self, core: usize) -> Shared<'_> {
+    pub fn shared(&self, core: usize) -> Shared<'_, T> {
         let seen = self.announce(core);
         self.admit(core, seen)
+    }
+
+    /// As `shared`, and if the entry had to wait for an exclusive holder, how
+    /// long on `clock`. An entry that does not wait reads no clock.
+    pub fn shared_timed(&self, core: usize, clock: fn() -> u64) -> (Shared<'_, T>, Option<u64>) {
+        let seen = self.announce(core);
+        if seen & 1 == 0 {
+            return (self.admit(core, seen), None);
+        }
+        let from = clock();
+        let shared = self.admit(core, seen);
+        (shared, Some(clock().saturating_sub(from)))
     }
 
     /// The first half of `shared`: says this core is coming in, and looks. The
@@ -191,7 +205,7 @@ impl<T> WorldLock<T> {
         phase
     }
 
-    pub(crate) fn admit(&self, core: usize, seen: u32) -> Shared<'_> {
+    pub(crate) fn admit(&self, core: usize, seen: u32) -> Shared<'_, T> {
         if seen & 1 != 0 {
             while self.phase.0.load(Acquire) == seen {
                 spin_hint();
@@ -199,6 +213,7 @@ impl<T> WorldLock<T> {
         }
         Shared {
             mark: &self.blocks()[core].mark,
+            value: &self.lock,
         }
     }
 
@@ -261,11 +276,23 @@ impl<T> WorldLock<T> {
 }
 
 /// A shared section, ended when dropped.
-pub struct Shared<'a> {
+pub struct Shared<'a, T> {
     mark: &'a AtomicU32,
+    value: &'a SpinLock<T>,
 }
 
-impl Drop for Shared<'_> {
+impl<T: Sync> Deref for Shared<'_, T> {
+    type Target = T;
+
+    fn deref(&self) -> &T {
+        // SAFETY: a shared section excludes every exclusive holder (the
+        // protocol above), the only writers of the value, until it is dropped;
+        // and `T: Sync` lets several sections read it at once.
+        unsafe { &*self.value.read_pointer() }
+    }
+}
+
+impl<T> Drop for Shared<'_, T> {
     fn drop(&mut self) {
         self.mark.store(IDLE, Release);
         sync::release_rank(rank::WORLD);

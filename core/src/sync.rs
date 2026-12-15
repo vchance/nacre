@@ -88,6 +88,8 @@ pub fn seq_cst_fence() {
 /// 7. `TIMER`: a core's deadline queue.
 /// 8. `RUNQUEUE`: a core's run queue, by core.
 /// 9. `CONSOLE`: the kernel's output, one whole `WRITE` or log line a time.
+/// - `BUDGET`: one budget's lock, taken under a table or under nothing, and
+///   nothing under it (`docs/locking.md` section 5).
 pub mod rank {
     pub const WORLD: u32 = 1 << 16;
     pub const TABLE: u32 = 2 << 16;
@@ -107,6 +109,10 @@ pub mod rank {
     /// The frames of an `ALLOCATE` in progress, by thread: taken with the
     /// world lock held or with nothing held, and nothing under it.
     pub const PAGES: u32 = 10 << 16;
+    /// A budget's lock (`object`): a leaf. It is the highest rank, so nothing
+    /// ranked can be taken under it, and it has no index, so no core holds
+    /// two.
+    pub const BUDGET: u32 = 11 << 16;
 }
 
 #[cfg(any(test, feature = "fake"))]
@@ -433,6 +439,20 @@ impl<T> SpinLock<T> {
             #[cfg(all(loom, test))]
             blocked: None,
         }
+    }
+
+    /// Where the value is, to be read only: for a holder of the world lock
+    /// shared (`world`), which reads what the exclusive holders left. Under
+    /// loom the access is recorded as a read.
+    ///
+    /// # Safety
+    /// Nobody may hold the lock, or write the value, while the pointer is used:
+    /// the caller is in a shared section, which excludes the exclusive holders.
+    pub(crate) unsafe fn read_pointer(&self) -> *const T {
+        #[cfg(loom)]
+        return self.value.with(|pointer| pointer);
+        #[cfg(not(loom))]
+        return self.value.get();
     }
 
     /// Where the value is. Under loom the access is recorded, so that a missing

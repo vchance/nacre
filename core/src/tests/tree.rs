@@ -22,7 +22,7 @@ fn descends_from(model: &Model, mut parent: Option<u64>, root: u64) -> bool {
     false
 }
 
-fn delete(model: &mut Model, tree: &mut Tree<PLACES>, at: usize) {
+fn delete(model: &mut Model, tree: &mut Tree<PLACES, { PLACES.div_ceil(64) }>, at: usize) {
     let Some((id, parent)) = model[at].take() else {
         return;
     };
@@ -59,7 +59,7 @@ proptest! {
     /// each other after every operation, and say what the model says.
     #[test]
     fn the_tree_matches_a_search_for_parents(ops in prop::collection::vec(op(), 0..200)) {
-        let mut tree: Tree<PLACES> = Tree::new();
+        let mut tree: Tree<PLACES, { PLACES.div_ceil(64) }> = Tree::new();
         let mut model: Model = [None; PLACES];
         for (n, op) in ops.into_iter().enumerate() {
             let id = n as u64 + 1;
@@ -116,7 +116,7 @@ proptest! {
 
 #[test]
 fn clearing_frees_every_node() {
-    let mut tree: Tree<3> = Tree::new();
+    let mut tree: Tree<3, 1> = Tree::new();
     tree.insert(0, None);
     tree.insert(1, Some(0));
     tree.insert(2, Some(1));

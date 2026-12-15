@@ -55,7 +55,7 @@ pub(super) enum Work {
     Destroy(ObjectId),
     /// A `REVOKE`, which holds nothing (`revoke`).
     Revoke(Revocation),
-    /// An `ALLOCATE`, whose state is in `Global::allocating` (`allocate`).
+    /// An `ALLOCATE`, whose state is in `Scheduler::making` (`allocate`).
     Allocate,
     /// The budget is gone: the call is to be answered.
     Done,
@@ -110,12 +110,12 @@ impl<H: Host> Locked<'_, '_, H> {
         let budget = self
             .capability(d, slot, rights::DESTROY, is_budget::<H>)?
             .object;
-        match self.g.objects.get_mut(budget) {
+        match self.g.objects.get(budget) {
             Some(Object::Budget {
                 parent: Some(_),
                 dying,
                 ..
-            }) => *dying = true,
+            }) => dying.store(true, Release),
             // Not split from any other: the root budget, or another the kernel
             // made.
             _ => return Err(status::NOT_PERMITTED),
@@ -238,7 +238,9 @@ impl<H: Host> Locked<'_, '_, H> {
         // whose core is zeroing more frames cannot go until that core has
         // taken the lock again, which it does after at most one chunk.
         for t in 0..MAX_THREADS {
-            let paid = self.g.allocating[t]
+            let paid = s
+                .making(t)
+                .allocation
                 .as_ref()
                 .is_some_and(|a| self.g.objects.within(a.budget, root));
             if paid {
@@ -312,7 +314,10 @@ impl<H: Host> Locked<'_, '_, H> {
                 .iter()
                 .any(|d| d.is_some_and(|(_, owner)| owner == budget))
             || (0..MAX_THREADS).any(|t| self.s.thread(t).budget == Some(budget))
-            || self.g.allocating.iter().flatten().any(|a| a.budget == budget)
+            || (0..MAX_THREADS).any(|t| {
+                let making = self.s.making(t);
+                making.allocation.as_ref().is_some_and(|a| a.budget == budget)
+            })
     }
 
     /// Ends thread `t` as `THREAD_STOP` does, without waiting: at once if no
@@ -414,16 +419,14 @@ impl<H: Host> Locked<'_, '_, H> {
             }
             Object::Thread { .. } => Some(Reclaimed::Thread),
             Object::Domain { .. } => Some(Reclaimed::Domain),
-            &Object::Budget {
-                left,
-                total,
-                kernel_left,
-                kernel_total,
-                ..
-            } => {
-                assert_eq!(left, total, "a destroyed budget did not get its pages back");
+            Object::Budget { .. } => {
+                let account = self.g.objects.get(id).and_then(Object::account).expect("a budget");
                 assert_eq!(
-                    kernel_left, kernel_total,
+                    account.left, account.total,
+                    "a destroyed budget did not get its pages back"
+                );
+                assert_eq!(
+                    account.kernel_left, account.kernel_total,
                     "a destroyed budget did not get its kernel pages back"
                 );
                 // Every `DESTROY` of it, and of nothing else, is done.
@@ -482,7 +485,7 @@ impl<H: Host> Locked<'_, '_, H> {
     /// named it are no more.
     fn close_endpoint(&mut self, id: ObjectId, slot: Slot) {
         let s = self.s;
-        self.g.closed[usize::from(slot)] = true;
+        self.g.closed[usize::from(slot)].store(true, Relaxed);
         s.endpoint(slot).close();
         for t in 0..MAX_THREADS {
             let Some(wait) = s.threads.wait(t) else {

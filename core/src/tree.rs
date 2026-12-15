@@ -10,91 +10,128 @@
 //! Nothing here knows what a capability is, and nothing is allocated: there are
 //! `N` nodes for `N` locations, so there is always one for a location that has
 //! none. Every operation is constant time but `remove`, which takes time in the
-//! number of the removed node's children, and `leaf_below`, in the depth.
+//! number of the removed node's children, `leaf_below`, in the depth, and
+//! `insert_root`'s and `insert`'s search for a free node, in the words of the
+//! pool.
+//!
+//! # Who may call what
+//!
+//! Everything that changes links takes `&mut self`: the caller has the whole
+//! tree, which in the kernel is the world lock held exclusively. The one
+//! exception is `insert_root`, a node on its own at a location the caller owns
+//! (its table's lock), which shared sections do at once: it links to nothing,
+//! and claims its node in an atomic bitmap, so two of them write no node in
+//! common (`docs/locking.md` 6.2). The fields are atomics, relaxed, for that:
+//! what orders them is the lock that lets the caller at the location.
 #![forbid(unsafe_code)]
+
+use core::sync::atomic::AtomicU16;
+use core::sync::atomic::Ordering::Relaxed;
+
+use crate::slots::Slots;
 
 /// No node, or no location.
 const NIL: u16 = u16::MAX;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
 struct Node {
     /// Where the capability is; `NIL` while the node is free.
-    at: u16,
-    parent: u16,
+    at: AtomicU16,
+    parent: AtomicU16,
     /// The first of its children.
-    child: u16,
-    /// Its siblings; `NIL` for a node without a parent, which has none. A free
-    /// node's `next` is the next free one.
-    next: u16,
-    prev: u16,
+    child: AtomicU16,
+    /// Its siblings; `NIL` for a node without a parent, which has none.
+    next: AtomicU16,
+    prev: AtomicU16,
 }
 
-pub struct Tree<const N: usize> {
+impl Node {
+    const fn empty() -> Node {
+        Node {
+            at: AtomicU16::new(NIL),
+            parent: AtomicU16::new(NIL),
+            child: AtomicU16::new(NIL),
+            next: AtomicU16::new(NIL),
+            prev: AtomicU16::new(NIL),
+        }
+    }
+}
+
+#[inline]
+fn get(word: &AtomicU16) -> u16 {
+    word.load(Relaxed)
+}
+
+#[inline]
+fn set(word: &AtomicU16, value: u16) {
+    word.store(value, Relaxed);
+}
+
+/// `N` nodes for `N` locations; `W` is `N.div_ceil(64)`.
+pub struct Tree<const N: usize, const W: usize> {
     nodes: [Node; N],
     /// Per location: its node, or `NIL`.
-    of: [u16; N],
-    free: u16,
+    of: [AtomicU16; N],
+    /// The nodes in use.
+    used: Slots<N, W>,
 }
 
-impl<const N: usize> Default for Tree<N> {
+impl<const N: usize, const W: usize> Default for Tree<N, W> {
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl<const N: usize> Tree<N> {
+impl<const N: usize, const W: usize> Tree<N, W> {
+    #[cfg(not(loom))]
     pub const fn new() -> Self {
         assert!(N < NIL as usize, "nodes are named by sixteen bits");
-        let empty = Node {
-            at: NIL,
-            parent: NIL,
-            child: NIL,
-            next: NIL,
-            prev: NIL,
-        };
-        let mut tree = Tree {
-            nodes: [empty; N],
-            of: [NIL; N],
-            free: NIL,
-        };
-        tree.clear();
-        tree
+        Tree {
+            nodes: [const { Node::empty() }; N],
+            of: [const { AtomicU16::new(NIL) }; N],
+            used: Slots::new(),
+        }
+    }
+
+    /// Not constant: the bitmap is loom's, built at run time.
+    #[cfg(loom)]
+    pub fn new() -> Self {
+        assert!(N < NIL as usize, "nodes are named by sixteen bits");
+        Tree {
+            nodes: core::array::from_fn(|_| Node::empty()),
+            of: core::array::from_fn(|_| AtomicU16::new(NIL)),
+            used: Slots::new(),
+        }
     }
 
     /// Forgets every node, in place.
-    pub const fn clear(&mut self) {
-        let mut i = N;
-        self.free = NIL;
-        while i > 0 {
-            i -= 1;
-            self.of[i] = NIL;
-            self.nodes[i] = Node {
-                at: NIL,
-                parent: NIL,
-                child: NIL,
-                next: self.free,
-                prev: NIL,
-            };
-            self.free = i as u16;
+    pub fn clear(&mut self) {
+        for (of, node) in self.of.iter().zip(&self.nodes) {
+            set(of, NIL);
+            set(&node.at, NIL);
+            set(&node.parent, NIL);
+            set(&node.child, NIL);
+            set(&node.next, NIL);
+            set(&node.prev, NIL);
         }
+        self.used.clear();
     }
 
     /// The node of the capability at `at`, if there is one.
     pub fn node(&self, at: usize) -> Option<u16> {
-        some(self.of[at])
+        some(get(&self.of[at]))
     }
 
     /// Where node `n`'s capability is, if the node is in use.
     pub fn at(&self, n: u16) -> Option<usize> {
-        some(self.nodes[usize::from(n)].at).map(usize::from)
+        some(get(&self.nodes[usize::from(n)].at)).map(usize::from)
     }
 
     pub fn parent(&self, n: u16) -> Option<u16> {
-        some(self.nodes[usize::from(n)].parent)
+        some(get(&self.nodes[usize::from(n)].parent))
     }
 
     pub fn first_child(&self, n: u16) -> Option<u16> {
-        some(self.nodes[usize::from(n)].child)
+        some(get(&self.nodes[usize::from(n)].child))
     }
 
     /// A node with no children at or below `n`, found by first children.
@@ -105,57 +142,68 @@ impl<const N: usize> Tree<N> {
         n
     }
 
+    /// Puts a node on its own at `at`, which has none. The caller owns the
+    /// location; others may do the same at other locations at once.
+    pub fn insert_root(&self, at: usize) {
+        self.claim(at);
+    }
+
     /// Puts a node at `at`, which has none, as the first child of the one at
     /// `parent`, which has one; with no `parent`, a node on its own.
     pub fn insert(&mut self, at: usize, parent: Option<usize>) {
-        assert!(self.of[at] == NIL, "a location has one capability");
         let parent = parent.map_or(NIL, |p| self.node(p).expect("a parent has a node"));
-        let n = self.free;
-        assert!(n != NIL, "there is a node for each location");
-        self.free = self.nodes[usize::from(n)].next;
-        self.of[at] = n;
-        self.nodes[usize::from(n)] = Node {
-            at: at as u16,
-            parent: NIL,
-            child: NIL,
-            next: NIL,
-            prev: NIL,
-        };
+        let n = self.claim(at);
         self.link(n, parent);
+    }
+
+    /// A node on its own for `at`, claimed.
+    fn claim(&self, at: usize) -> u16 {
+        assert!(get(&self.of[at]) == NIL, "a location has one capability");
+        // There is a free one: there are as many nodes as locations, and this
+        // one has none. Looked for from the location's word, so that the
+        // domains of different cores mostly claim in different words.
+        let n = self.used.take_from(at / 64).expect("there is a node for each location");
+        let node = &self.nodes[n];
+        set(&node.at, at as u16);
+        set(&node.parent, NIL);
+        set(&node.child, NIL);
+        set(&node.next, NIL);
+        set(&node.prev, NIL);
+        set(&self.of[at], n as u16);
+        n as u16
     }
 
     /// The capability at `from` is now at `to`, which has none (or is `from`):
     /// its place in the tree is unchanged.
     pub fn relocate(&mut self, from: usize, to: usize) {
-        let n = self.of[from];
+        let n = get(&self.of[from]);
         assert!(n != NIL, "a capability moves");
-        self.of[from] = NIL;
-        assert!(self.of[to] == NIL, "a location has one capability");
-        self.of[to] = n;
-        self.nodes[usize::from(n)].at = to as u16;
+        set(&self.of[from], NIL);
+        assert!(get(&self.of[to]) == NIL, "a location has one capability");
+        set(&self.of[to], n);
+        set(&self.nodes[usize::from(n)].at, to as u16);
     }
 
     /// Takes the node at `at` out. Its children become its parent's.
     pub fn remove(&mut self, at: usize) {
-        let n = self.of[at];
+        let n = get(&self.of[at]);
         assert!(n != NIL, "a capability is removed");
-        let parent = self.nodes[usize::from(n)].parent;
+        let parent = get(&self.nodes[usize::from(n)].parent);
         self.unlink(n);
-        let mut child = self.nodes[usize::from(n)].child;
+        let mut child = get(&self.nodes[usize::from(n)].child);
         while child != NIL {
-            let next = self.nodes[usize::from(child)].next;
+            let next = get(&self.nodes[usize::from(child)].next);
             self.link(child, parent);
             child = next;
         }
-        self.of[at] = NIL;
-        self.nodes[usize::from(n)] = Node {
-            at: NIL,
-            parent: NIL,
-            child: NIL,
-            next: self.free,
-            prev: NIL,
-        };
-        self.free = n;
+        set(&self.of[at], NIL);
+        let node = &self.nodes[usize::from(n)];
+        set(&node.at, NIL);
+        set(&node.parent, NIL);
+        set(&node.child, NIL);
+        set(&node.next, NIL);
+        set(&node.prev, NIL);
+        self.used.give_back(usize::from(n));
     }
 
     /// Makes `n` the first child of `parent`, if there is one. `n`'s own
@@ -163,40 +211,40 @@ impl<const N: usize> Tree<N> {
     fn link(&mut self, n: u16, parent: u16) {
         let mut next = NIL;
         if parent != NIL {
-            next = self.nodes[usize::from(parent)].child;
-            self.nodes[usize::from(parent)].child = n;
+            next = get(&self.nodes[usize::from(parent)].child);
+            set(&self.nodes[usize::from(parent)].child, n);
             if next != NIL {
-                self.nodes[usize::from(next)].prev = n;
+                set(&self.nodes[usize::from(next)].prev, n);
             }
         }
-        let node = &mut self.nodes[usize::from(n)];
-        node.parent = parent;
-        node.next = next;
-        node.prev = NIL;
+        let node = &self.nodes[usize::from(n)];
+        set(&node.parent, parent);
+        set(&node.next, next);
+        set(&node.prev, NIL);
     }
 
     /// Takes `n` out of its parent's children.
     fn unlink(&mut self, n: u16) {
-        let Node {
-            parent, next, prev, ..
-        } = self.nodes[usize::from(n)];
+        let node = &self.nodes[usize::from(n)];
+        let (parent, next, prev) = (get(&node.parent), get(&node.next), get(&node.prev));
         if prev != NIL {
-            self.nodes[usize::from(prev)].next = next;
+            set(&self.nodes[usize::from(prev)].next, next);
         } else if parent != NIL {
-            self.nodes[usize::from(parent)].child = next;
+            set(&self.nodes[usize::from(parent)].child, next);
         }
         if next != NIL {
-            self.nodes[usize::from(next)].prev = prev;
+            set(&self.nodes[usize::from(next)].prev, prev);
         }
     }
 
     /// Panics unless the links agree: each location and its node name each
     /// other, a node's children name it and each other both ways, a node
-    /// without a parent has no siblings, every parent chain ends, and every
-    /// node not in use is on the free list once. For tests.
+    /// without a parent has no siblings, every parent chain ends, and exactly
+    /// the nodes in use are claimed. For tests.
     pub fn check(&self) {
         let mut used = 0;
-        for (at, &n) in self.of.iter().enumerate() {
+        for (at, of) in self.of.iter().enumerate() {
+            let n = get(of);
             if n != NIL {
                 used += 1;
                 assert_eq!(self.at(n), Some(at), "node {n} and its location disagree");
@@ -205,55 +253,54 @@ impl<const N: usize> Tree<N> {
         let (mut live, mut listed) = (0, 0);
         for (i, node) in self.nodes.iter().enumerate() {
             let n = i as u16;
-            if node.at == NIL {
+            if get(&node.at) == NIL {
                 continue;
             }
             live += 1;
-            assert_eq!(self.of[usize::from(node.at)], n);
-            if node.parent == NIL {
-                assert!(node.next == NIL && node.prev == NIL, "a root has no siblings");
+            assert_eq!(get(&self.of[usize::from(get(&node.at))]), n);
+            let (parent, next, prev) = (get(&node.parent), get(&node.next), get(&node.prev));
+            if parent == NIL {
+                assert!(next == NIL && prev == NIL, "a root has no siblings");
             } else {
-                assert!(self.at(node.parent).is_some(), "node {n}'s parent is free");
-                if node.prev == NIL {
-                    assert_eq!(self.nodes[usize::from(node.parent)].child, n);
+                assert!(self.at(parent).is_some(), "node {n}'s parent is free");
+                if prev == NIL {
+                    assert_eq!(get(&self.nodes[usize::from(parent)].child), n);
                 }
                 listed += 1;
             }
-            if node.prev != NIL {
-                let prev = self.nodes[usize::from(node.prev)];
-                assert_eq!((prev.next, prev.parent), (n, node.parent));
+            if prev != NIL {
+                let prev = &self.nodes[usize::from(prev)];
+                assert_eq!((get(&prev.next), get(&prev.parent)), (n, parent));
             }
-            if node.next != NIL {
-                let next = self.nodes[usize::from(node.next)];
-                assert_eq!((next.prev, next.parent), (n, node.parent));
+            if next != NIL {
+                let next = &self.nodes[usize::from(next)];
+                assert_eq!((get(&next.prev), get(&next.parent)), (n, parent));
             }
-            let mut up = node.parent;
+            let mut up = parent;
             for _ in 0..N {
                 if up == NIL {
                     break;
                 }
-                up = self.nodes[usize::from(up)].parent;
+                up = get(&self.nodes[usize::from(up)].parent);
             }
             assert_eq!(up, NIL, "node {n} is in a cycle");
         }
         assert_eq!(used, live, "a node without a location");
         // Each child list, walked, holds as many as name a parent.
         let mut walked = 0;
-        for node in self.nodes.iter().filter(|node| node.at != NIL) {
-            let mut child = node.child;
+        for node in self.nodes.iter().filter(|node| get(&node.at) != NIL) {
+            let mut child = get(&node.child);
             while child != NIL {
                 walked += 1;
                 assert!(walked <= N, "a list of children is a cycle");
-                child = self.nodes[usize::from(child)].next;
+                child = get(&self.nodes[usize::from(child)].next);
             }
         }
         assert_eq!(walked, listed, "a child is missing from its parent's list");
-        let mut free = self.free;
-        for _ in 0..N - live {
-            assert!(free != NIL && self.nodes[usize::from(free)].at == NIL);
-            free = self.nodes[usize::from(free)].next;
+        // Exactly the nodes in use are claimed.
+        for (n, node) in self.nodes.iter().enumerate() {
+            assert_eq!(self.used.is_taken(n), get(&node.at) != NIL, "node {n}");
         }
-        assert_eq!(free, NIL, "the free list is too long");
     }
 }
 

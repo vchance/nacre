@@ -5,7 +5,7 @@
 use crate::cap::{ObjectId, Rights};
 use crate::fake::{Fake, FakeContext, World};
 use crate::mm::PAGE;
-use crate::object::Object;
+use crate::object::{Account, Object};
 use std::rc::Rc;
 
 use crate::scheduler::{After, Event, MAX_THREADS, Scheduler, State, WORDS, call, status};
@@ -474,14 +474,14 @@ impl Rig {
         budgets.sort_unstable();
         budgets.dedup();
         for id in budgets.into_iter().map(ObjectId) {
-            if let Some(Object::Budget {
+            if let Some(Account {
                 left,
                 total,
                 kernel_left,
                 kernel_total,
                 parent,
                 ..
-            }) = global.objects.get(id)
+            }) = global.objects.get(id).and_then(Object::account)
             {
                 assert!(left <= total, "a budget holds more than it was given");
                 assert!(kernel_left <= kernel_total, "as above, of the pool");
@@ -489,11 +489,11 @@ impl Rig {
                 kernel_paid = kernel_paid.wrapping_add(kernel_total - kernel_left);
                 if parent.is_some() {
                     // Its total was taken from its parent's left.
-                    kernel_paid = kernel_paid.wrapping_sub(*kernel_total);
+                    kernel_paid = kernel_paid.wrapping_sub(kernel_total);
                 }
                 if parent.is_some() {
                     // Its total is not frames, but pages its parent gave away.
-                    paid -= *total as isize;
+                    paid -= total as isize;
                 }
                 chunks += global.objects.chunks_paid_by(id);
             }

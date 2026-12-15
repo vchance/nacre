@@ -941,8 +941,14 @@ mod machine {
     fn allocator(class: Class, first: usize, frames: usize) -> &'static FrameAllocator {
         let mut extents = Extents::new();
         extents.add(first * PAGE, (first + frames) * PAGE);
-        let words: &'static [AtomicU64] =
-            Box::leak((0..extents.words()).map(|_| AtomicU64::new(0)).collect());
+        // The pool's tags are wanted only for the pool, and cost loom a word
+        // each.
+        let tags = if class == Class::Kernel { extents.tag_words() } else { 0 };
+        let words: &'static [AtomicU64] = Box::leak(
+            (0..extents.words() + tags)
+                .map(|_| AtomicU64::new(0))
+                .collect(),
+        );
         let allocator = Box::leak(Box::new(FrameAllocator::new(class)));
         allocator.install(&extents, words);
         allocator.add(first * PAGE, (first + frames) * PAGE);
