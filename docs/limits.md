@@ -210,6 +210,13 @@ so that exclusive means the world alone. This amends its sections 4 and 14
 
 ## 7. Real time
 
+Superseded in part (owner, 2026-12-15): admission is now a utilisation test
+(docs/realtime.md section 8), constant time at any number of contexts, so the
+bound of N admitted contexts a core is no longer needed for the analysis and
+question 3 below is answered by that decision, close to its option (b). The
+smallest period survives as the floor F there. The rest of this section
+stands.
+
 docs/realtime.md decision 4 analyses "at most the 64 threads the kernel has".
 Best-effort threads are not in the analysis and become unlimited. Admitted
 ones keep a bound: **at most N scheduling contexts admitted a core** (N = 64,

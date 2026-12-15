@@ -1,41 +1,81 @@
 # Real-time scheduling
 
-Status: decided by the owner, 2026-12-13. Stages 1 and 2 (section 5) are built;
-the rest is not. This refines decision 3
-in ARCHITECTURE.md (seL4 MCS-style scheduling) into a real-time goal.
+Status: stages 1 and 2 (section 5) are built and stay. Stages 3 to 5 are
+revised here for the owner's decision of 2026-12-15
+(docs/review-2026-12-15.md 12a, decision 6): **deadline-scheduled
+reservations with a utilisation test, plus a small fixed-priority band for
+drivers**, in place of fixed priority with budgets and response-time
+analysis. That much is decided. The detail in sections 2 and 8 to 10 is a
+proposal, and nothing in it is built.
 
 ## 1. Decisions
 
-1. **Thread attributes, domain ceiling.** Each thread runs on a scheduling
-   context: a priority, a budget and a period ("2 ms every 10 ms"). Each
-   domain has a ceiling, set by whoever created it: the highest priority its
-   threads may use and the total CPU share they may hold between them, plus
-   default attributes for threads that set none. A domain cannot give its
-   threads more than its ceiling, so a sandbox cannot exceed what it was
-   granted.
-2. **Admission control.** The kernel refuses a budget that would overload a
-   core at that priority and above. Every admitted thread is guaranteed its
-   budget within each period, provided kernel paths are bounded (section 3).
-3. **Fixed priority.** The highest-priority ready thread on a core runs;
-   budgets cap each thread; equal priorities take turns. Admission is a
-   per-core response-time test (rate-monotonic analysis).
+In force, with their dates:
+
+1. **Thread attributes, domain ceiling** (2026-12-13). Each real-time thread
+   runs on a scheduling context, named by a capability. Each domain has a
+   ceiling, set by whoever created it: what its threads may use at most. A
+   domain cannot give its threads more than its ceiling, so a sandbox cannot
+   exceed what it was granted.
+2. **Admission control** (2026-12-13). The kernel refuses a context that would
+   overload a core. Every admitted thread is guaranteed its budget within each
+   period, provided kernel paths are bounded (section 3).
+3. **Reservations by deadline, and a driver band** (2026-12-15). A reservation
+   is a budget every period. Among ready reservations the one with the
+   earliest deadline runs. Admission is a utilisation test per core. Above the
+   reservations is a small band of fixed priorities for drivers.
+4. **A thread that uses up its budget waits for its next period** (2026-12-14).
+   A supervisor may ask for a notification of the overrun.
+5. **5% of each core is reserved** from real-time threads (2026-12-14):
+   admission grants at most 95%, so best-effort programs, the shell among
+   them, still run. The share is a boot setting.
+6. **Budgets and donation come before any shared server takes untrusted
+   callers** (2026-12-15).
+7. Kept from the model of 2026-12-13: a context is bound to one thread and one
+   core; no automatic migration of admitted threads; interrupts reach drivers
+   as notifications; on `CALL` the caller's context is donated to a passive
+   server and returned on `REPLY` (docs/ipc.md 4.6, with its home context and
+   withdrawal rule).
+
+Superseded on 2026-12-15:
+
+| Earlier decision | Now |
+|---|---|
+| Fixed priority: the highest-priority ready thread runs, budgets cap each thread (2026-12-13, decision 3) | Holds only inside the driver band |
+| Admission is a per-core response-time test, rate-monotonic analysis (2026-12-13; detail 4 of 2026-12-14, "over at most the 64 threads the kernel has") | A utilisation test, constant time at any number of threads |
+| 256 priority levels (2026-12-14, detail 1) | A small band; how small is question 4. Stage 1's 256 levels stay in the code until stage 3 |
+| "seL4 MCS-style scheduling" as the name of the model (ARCHITECTURE.md section 8, 2026-12-13) | Contexts as capabilities and donation are kept; fixed priority as the general policy is not |
+| docs/limits.md section 7 and its question 3, which recommended a bound of N admitted contexts a core so that response-time analysis stays bounded | The test no longer iterates. Whether a count bound is still wanted for the queue is a detail of stage 3 |
 
 ## 2. Model
 
-- A scheduling context is a kernel object paid for by a budget, named by a
-  capability, bound to one thread and one core. CPU time is handed down the
-  way memory is: a parent splits its ceiling among its children.
-- A thread without a context of its own runs at its domain's default
-  attributes in a best-effort band below every admitted priority.
-- Running out of budget stops the thread until its next period, whatever its
-  priority.
-- On `CALL`, the caller's context is donated to a passive server and returned
-  on `REPLY` (IPC step 10), so a server runs at its client's priority and on
-  its client's time; this prevents priority inversion through IPC.
-- No automatic migration between cores (no work stealing for admitted
-  threads); moving a thread is an explicit call, re-admitted on its new core.
-- Interrupts are delivered to threads as notifications, so a driver's thread
-  gets the priority and budget of its context.
+A core runs, in this order:
+
+1. **The driver band.** Priorities 1 to N, higher first, first in first out
+   within one. For threads that must run within microseconds of an interrupt.
+   Each band context also has a budget and a period, so a driver that spins is
+   stopped like anything else.
+2. **Reservations.** Each is (budget Q, period T, core): the thread may run
+   for Q in every T, and its deadline is the end of its current period. The
+   ready reservation with the earliest deadline runs.
+3. **Best effort.** Threads with no context, taking turns at a 10 ms slice in
+   whatever the first two leave, which admission keeps at 5% or more.
+
+A scheduling context is a kernel object paid for by a budget, named by a
+capability, bound to one thread and one core, as stage 1 built it. It gains a
+budget and a period, and its priority is either a band level or "none",
+meaning a reservation.
+
+CPU time is handed down the way memory is. A domain's ceiling is two numbers:
+the highest band level its threads may use (0 for none, as today), and a
+**share**, the sum of Q/T its contexts may hold, in parts per million of one
+core. A parent gives a child domain a ceiling out of its own; the child's
+share is taken from the parent's and comes back when the child ends. The root
+task starts with every core's 95%.
+
+Time is in nanoseconds of the kernel's clock on the context's core. On a
+machine with unlike cores that is not one unit (ARCHITECTURE.md section 11);
+the `user` library is the stable interface, so the unit can change with it.
 
 ## 3. What the guarantee depends on
 
@@ -59,21 +99,16 @@ guarantees.
 
 ## Decisions on the details (owner, 2026-12-14)
 
-1. **256 priority levels**, with the best-effort band below all of them.
-2. **A thread that uses up its budget waits for its next period.** A
-   supervisor may ask for a notification of the overrun.
-3. **5% of each core is reserved** from real-time threads: admission grants at
-   most 95%, so best-effort programs, the shell among them, still run. The
-   share is a boot setting.
-4. **Admission is by response-time analysis**, per core, over at most the 64
-   threads the kernel has, whenever a scheduling context is made or changed.
+Details 2 and 3 are decisions 4 and 5 of section 1. Details 1 and 4 are
+superseded (section 1).
 
 ## 4. Order
 
-Thread support (docs/threads.md) first, then scheduling contexts with
-priorities and admission, before IPC step 10 (donation), which builds on
-them. The bounded-path work in section 3 goes alongside the linked
-derivation tree and budget teardown already planned.
+Scheduling contexts with budgets and admission (stages 3 and 4) come before
+IPC step 10 (donation, stage 5), and all three before any shared server takes
+untrusted callers. The bounded-path work of section 3 continues beside them:
+the admission test carries the longest kernel hold as a term (section 8), so
+every hold still marked "remains" in section 7 costs admitted utilisation.
 
 ## 5. Stages
 
@@ -82,19 +117,21 @@ behaving as before.
 
 1. **Fixed priority (built).** Scheduling contexts that carry a priority and a
    core, the domain ceiling, preemption on wake with the cross-core interrupt.
-2. **Bounded paths (built, section 7).** `ALLOCATE` clearing pages in bounded steps (today up to
-   512 pages, 2 MiB, under the global lock with interrupts masked, for one
-   call); the other long holds of the global lock (ending a domain with a
-   large address space, `MAP` of a large object, `WRITE` to a slow serial
-   port); fair locks; a latency test in the matrix.
-3. **Budgets and periods.** Time charged to a context, throttling until the
-   next period, the overrun notification, a tickless timer programmed for the
-   next budget event, the 5% reserve as a boot setting.
-4. **Admission.** Response-time analysis per core, the domain's total share,
-   default attributes, splitting a ceiling among children.
-5. **Donation and inheritance** (IPC step 10): a server runs on its caller's
-   context. Until then a high-priority caller of a low-priority server waits at
-   the server's priority.
+2. **Bounded paths (built, section 7).** `ALLOCATE` in bounded steps, the
+   other long holds listed, fair locks, a latency test in the matrix.
+3. **Budgets, periods and deadlines.** A context carries Q and T. Time is
+   charged to it at every switch. Reservations are queued by deadline; the
+   band keeps stage 1's queue, cut to N levels. Throttling until the next
+   period, the overrun notification, a timer programmed for the next budget
+   or replenishment event and for nothing else, the 5% reserve as a boot
+   setting. No admission yet: a context is refused only by the ceiling, so
+   this stage is still trust, but a spinning thread no longer owns its core.
+4. **Admission.** The utilisation test of section 8 per core, the domain's
+   share, splitting a ceiling among children, re-admission when a context
+   moves core. The blocking term of docs/locking.md section 8 enters here.
+5. **Donation** (IPC step 10): a passive server runs on its caller's context,
+   at its caller's deadline and on its caller's budget (section 9). Until
+   then a server runs on its own context and a caller waits for it.
 
 ## 6. Stage 1 as built
 
@@ -132,7 +169,8 @@ its program. The same-core fast path still hands over directly; if the partner
 is lower than something queued, the core preempts it at once.
 
 **Not yet.** No budgets: a real-time thread that does not block has its core to
-itself, and there is no 5% reserve, so a ceiling above 0 is trust. A ceiling
+itself, and there is no 5% reserve, so a ceiling above 0 is trust. The 256
+levels become a band of N at stage 3 (section 10). A ceiling
 lowered on a parent does not lower ceilings already given to its children. No
 inheritance: kernel locks are held with interrupts masked, so no thread is
 preempted holding one, but IPC to a lower-priority server can be delayed by
@@ -234,3 +272,196 @@ hardware, so the old hold was short here too; what changed is its bound, from
 by milliseconds, and sometimes tens, both before and after. In a debug kernel the
 steps cost something: under HVF an `ALLOCATE` of 512 pages took about 1.1 ms
 against 0.3 ms before; in a release kernel, about 0.3 ms both.
+
+## 8. Reservations in detail (proposal)
+
+**State.** A reservation has a remaining budget q and a deadline d.
+
+**Waking.** When its thread becomes ready: if d has passed, or what is left
+is more than its rate allows (q / (d - now) > Q / T), it starts a new period:
+d = now + T, q = Q. Otherwise it goes on with the q and d it has. This is the
+rule of the constant bandwidth server, as Linux's deadline scheduler states
+it [1]. It stops a thread that sleeps most of its period from waking late
+and running its whole budget against a deadline that is nearly due.
+
+**Running.** The running thread's q falls by the time it runs, measured by
+the cycle counter at every switch, which the counters of docs/metrics.md
+already do for each thread. Time in the kernel on a thread's behalf is its
+own. A reservation is preempted by a band thread, or by a reservation that
+becomes ready with an earlier deadline, through stage 1's push-and-interrupt.
+
+**Replenishment and overrun.** At q = 0 the thread is throttled: it does not
+run, even on an idle core, until d. Then d = d + T and q = Q (decision 4).
+The overrun is counted for the context and, if a supervisor bound a
+notification to it, signalled. Unused budget is lost at the end of the
+period; idle time goes to best effort. No reclaiming of unused budget in the
+first version (Linux has it as an option, GRUB [1]).
+
+**A missed deadline** is a different event: a reservation that has been ready
+since its period began reaches d with q left. That means the kernel broke its
+promise (a hold longer
+than the test assumed, or a wrong test). It is counted per core and logged,
+and the matrix fails on it.
+
+**The band.** A band context's budget is set back to Q every T, on a fixed
+grid from when it was admitted; that is the simplest rule. Its cost is that a
+thread can spend one budget at the end of a period and the next at once, so
+in a short stretch the band can take twice its budgets, and the test below
+counts 2B. Out of budget, a band thread waits like a reservation.
+
+**Limits on the numbers.** Every period is at least a floor F, a boot setting
+(proposed default 1 ms), and at most 1 s. Q is at least 10 µs and at most T.
+
+**Admission, per core.** With U the sum of Q/T over the core's reservations,
+U_b the same over its band contexts, B the sum of the band contexts' budgets,
+and L the longest time the kernel keeps a core from switching (section 7's
+table; a boot setting until it is measured on the machine):
+
+    U + U_b + (2B + L) / F  <=  1 - reserve          (reserve = 0.05)
+
+and each band context needs T >= 2B + L. A new or changed context is admitted
+if the test still holds, else refused; a context that goes gives its share
+back. The kernel keeps U, U_b and B per core as integers (parts per million,
+nanoseconds), so the test is a few additions whatever the number of threads.
+
+Why this form. Deadline scheduling of threads whose deadline is their period
+meets every deadline on one core exactly when utilisation is at most 1 [1].
+Here the band and the kernel take time first. In any stretch of length t the
+band takes at most U_b·t + 2B and one kernel hold takes L, so reservations
+are left at least (1 - U_b)·t - 2B - L, and they demand at most U·t. A
+reservation that was ready for its whole period can only miss at the end of
+a busy stretch at least as long as its period, so at least F; the line above
+is the inequality at t = F, with the reserve, and it then holds for every
+longer t. **The derivation is mine, from the usual supply-and-demand
+argument; it must be checked against the literature, or against a simulator,
+before stage 4 is built.** It is safe and not tight: it refuses loads that would have fitted,
+and it charges every reservation for the worst band burst.
+
+What it costs, with F = 1 ms: a band holding 100 µs of budgets and a kernel
+hold of 100 µs take 30% of the core from admission before any reservation is
+made. So the band must stay small, the long holds of section 7 must go, and
+a core that needs neither drivers nor short periods can be given a larger F.
+The lock-free frame allocator's unbounded retry (section 3) is not covered by
+L; allocation stays out of guaranteed paths until it is.
+
+**What the guarantee is.** An admitted reservation that is ready from the
+start of a period gets Q by its end. One that sleeps and wakes inside a
+period gets its rate from then on, late by at most 2B + L. An admitted band
+thread with budget left starts within 2B + L of becoming ready. None of this
+says anything about a thread's own
+blocking on other threads (section 9).
+
+## 9. Donation and inheritance (proposal)
+
+**Donation** is stage 5 and docs/ipc.md 4.6, unchanged in shape:
+
+- A passive server thread receiving on a donating endpoint runs on its
+  caller's context. With a reservation that means: at the caller's deadline,
+  spending the caller's q. With a band context: at the caller's level and on
+  its budget. Nested calls pass the context on; each reply returns it a step.
+- The server moves to the context's core. Admission is not consulted: no
+  utilisation was added, the same reservation is running somewhere else.
+- Nothing needs priority assignment: a server has no priority of its own to
+  get wrong, which was the main cost of the fixed-priority plan.
+- The home context of docs/ipc.md 4.6 is a small reservation of the server's
+  own, admitted like any other. Withdrawal (deadline passed, caller
+  cancelled, caller's budget destroyed) is as written there.
+- A barrier between trust groups on the switch (docs/speculation.md section 6)
+  is time on the context being switched to, so the caller pays for calling
+  across groups.
+- When the donated budget runs out in the middle of a call, other callers of
+  that server wait behind a throttled thread. docs/ipc.md 4.6 accepts that
+  ("the client paid for slowness it caused"); for a server shared by
+  distrusting callers it lets one caller with a small budget and a long
+  period stall the rest. That is question 5.
+
+**Inheritance.**
+
+- The kernel needs none. Its locks are held with interrupts masked, so no
+  thread is preempted holding one; what they cost is the L of section 8.
+- Between programs, a lock is a server: a call to a donating endpoint, where
+  the holder runs on the waiter's context. That is inheritance by donation,
+  and the only kind the kernel provides.
+- Inside one program, `user`'s lock sleeps on a notification, and a
+  notification carries no context. A thread waiting for a lock held by a
+  throttled thread waits out the holder's period. First version: stated, not
+  solved. Threads that share such a lock should share a reservation's
+  parameters, or the holder should not be throttled while it holds (a later
+  option: the lock tells the kernel, and the overrun is charged to the next
+  period).
+
+## 10. Stage 1's priorities, and what changes in code
+
+**Mapping.** Stage 1 has levels 1 to 256 and 0 for best effort. Under this
+plan levels 1 to N are the driver band, with the same meaning as today
+(higher first, first in first out, preempt on wake, one core, never stolen).
+Levels above N go: `CONTEXT_SET` and `DOMAIN_CEILING` refuse them. The root
+task's ceiling becomes N. A context with no band level and a budget is a
+reservation, which stage 1 has no word for. The programs in the repository
+use levels 1 and 5, which stay valid for any N of 8 or more. Until stage 3
+is built nothing changes.
+
+**The list** (not done; file names as they are today):
+
+| Where | Change |
+|---|---|
+| `abi/src/lib.rs` | `CONTEXT_SET` takes a budget and a period; level 0 with a budget means a reservation. `DOMAIN_CEILING` takes a share. A call to bind an overrun notification. A feature bit. New statuses are not needed: `NOT_PERMITTED` above the ceiling, `FULL` for a failed admission, `INVALID` for numbers out of range |
+| `core/src/object.rs` | `Object::Context` gains Q, T, q, d (or the replenishment time), the overrun count and notification |
+| `core/src/scheduler/priority.rs` | `Placement` carries the class and the deadline; ceilings carry a share, charged up the chain of domains and returned on a domain's end |
+| new `core/src/scheduler/admit.rs` | The per-core sums and the test; nothing else may change them |
+| `core/src/queue.rs` | A core's queue becomes three: N band lists with a bitmap, reservations ordered by deadline, best effort as now. The record of what a core runs becomes (class, level or deadline). Stealing keeps to best effort |
+| `core/src/timer.rs` | Replenishment times join the per-core deadline queue |
+| `core/src/scheduler.rs` | Charging at every switch from the counters that exist; the wake rule; throttling; the miss check; unbinding returns utilisation |
+| `core/src/scheduler/teardown.rs` | A destroyed context or budget returns its share and its place in the sums |
+| `core/src/ipc.rs`, the fast path | Stage 5: the context moves with the call. The fast path keeps its rule that the armed timer is unchanged, because the context is |
+| `kernel/src/process.rs` | The timer is armed for the running context's budget end, the next replenishment or deadline on the core, and the 10 ms slice only when two best-effort threads are ready. That also makes "tickless" true (ARCHITECTURE.md section 8) |
+| `core/src/metrics.rs` | Overruns, misses, admissions refused, throttled time |
+| `user/src/lib.rs`, `priority.rs`, `latency.rs` | Wrappers; the latency test gains a spinning reservation and a spinning band thread beside it, and asserts no miss |
+| Tests | The queue against a simple simulator under random loads; admission against the same simulator (no admitted set misses); loom for replenishment against wake and against unbind; the fuzzer with the new arguments |
+
+## 11. Questions for the owner
+
+Numbered across the documents: 1 is in ARCHITECTURE.md section 17, 2 and 3
+in docs/speculation.md section 10.
+
+4. **How small is the driver band, and must a band context have a budget?**
+   (a) 16 levels, and a budget is required: no thread on the machine can
+   take a whole core. A driver with a wrong budget stalls its device until
+   its next period.
+   (b) 16 levels, and a context without a budget is allowed to holders of a
+   right only the root task starts with: an escape for a driver that cannot
+   state a budget, and a hole in admission wherever it is used.
+   (c) Keep stage 1's 256 levels as the band, budgets required: no change
+   for existing callers, and "small" in name only.
+   **Recommend (a).** Sixteen is more than the drivers of one machine need
+   on one core, it keeps the band's bitmap in one word, and a required
+   budget is what turns a ceiling above 0 from trust into a grant. The
+   admission test of section 8 depends on every band context having one.
+
+5. **What happens to a shared server when a donated budget runs out in the
+   middle of a call?**
+   (a) As docs/ipc.md 4.6 has it: the server waits for the caller's next
+   period. Simple; one slow caller stalls every other caller of that thread.
+   (b) The kernel withdraws the context, as it already does when a caller's
+   deadline passes: the server goes on at once on its home context, on its
+   own time, and is told, so it can finish or drop the request. Bounded by
+   the home context's budget, which the server's owner chose.
+   (c) The server goes on with the context of the next caller waiting on the
+   endpoint (bandwidth inheritance). Fairest, and the most machinery: the
+   kernel must track which caller is paying for which request.
+   **Recommend (b).** It reuses a mechanism already fixed in docs/ipc.md,
+   needs no new state, and puts the cost on a budget somebody chose for that
+   purpose. (a) is acceptable only for servers whose callers trust each
+   other, which is what decision 6 says cannot be assumed.
+
+## 12. Sources
+
+1. Linux, Deadline Task Scheduling, read 2026-12-15 through a tool that
+   returns a summary: <https://docs.kernel.org/scheduler/sched-deadline.html>.
+   Used for the wake and replenishment rules, the utilisation bound of 1 on
+   one core when deadlines equal periods, Linux's default limit of 95%, and
+   the existence of GRUB reclaiming.
+
+Not checked against any source: the admission inequality of section 8 and
+the bound of twice the band's budgets in a short stretch (both my
+derivation).
