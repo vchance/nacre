@@ -69,6 +69,8 @@ pub enum Kind {
     Interrupt,
     /// A range of I/O ports: its slot is the claim on the range.
     Ports,
+    /// A service of the kernel's own (`object::Service`): its slot says which.
+    Service,
     /// Memory or a budget: nothing the IPC path locks.
     Other,
     /// The object was destroyed (`DESTROY`): the capability names nothing, its

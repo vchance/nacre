@@ -9,6 +9,7 @@ pub mod arch;
 pub mod cap;
 pub mod cores;
 pub mod elf;
+pub mod entropy;
 pub mod frames;
 pub mod ipc;
 pub mod metrics;
@@ -23,6 +24,7 @@ pub mod space;
 pub mod sync;
 pub mod timer;
 pub mod tree;
+pub mod wallclock;
 pub mod world;
 
 #[cfg(any(test, feature = "fake"))]
@@ -33,3 +35,6 @@ mod tests;
 
 #[cfg(all(test, loom))]
 mod loom_tests;
+
+#[cfg(all(test, loom))]
+mod loom_services;

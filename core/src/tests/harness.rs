@@ -142,6 +142,11 @@ impl Rig {
         self.kept(Object::DeviceControl)
     }
 
+    /// One of the kernel's services (`docs/entropy-and-time.md`).
+    pub fn service(&mut self, which: crate::object::Service) -> ObjectId {
+        self.kept(Object::Service(which))
+    }
+
     pub fn endpoint(&mut self) -> ObjectId {
         self.kept(Object::endpoint())
     }

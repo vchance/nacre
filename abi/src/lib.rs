@@ -282,6 +282,103 @@ pub mod call {
     /// `LEVELS`; `GONE` if the domain is ending or has ended. Threads above a
     /// lowered ceiling are lowered to it at once.
     pub const DOMAIN_CEILING: u64 = 38;
+
+    // Version 2.2: entropy and wall-clock time (`docs/entropy-and-time.md`).
+    // None of the four reads or writes the caller's memory: bytes travel in
+    // the argument and result words.
+
+    /// (entropy, flags: `super::entropy::ALLOW_WEAK` or 0) -> (quality: bits
+    /// of `super::entropy::quality`, w0..w3): 32 bytes from the kernel's
+    /// generator, as four words. Needs `rights::READ`. While the generator has
+    /// not been seeded from a source the kernel credits, the call answers
+    /// `status::NOT_READY` (with the quality word, and no bytes) unless
+    /// `ALLOW_WEAK` is passed, in which case it answers bytes that an attacker
+    /// may be able to predict, and the quality word lacks `SEEDED`. It never
+    /// waits. `INVALID` for any other flag.
+    pub const ENTROPY_READ: u64 = 39;
+    /// (entropy, length | credit << 32, w0..w3): mixes the first `length` (at
+    /// most 32) bytes of the four words into the kernel's pool; what a driver
+    /// for a hardware generator calls. Needs `rights::WRITE`. Mixing can only
+    /// add to what the pool holds, never take away. `credit` is how many bits
+    /// of entropy the caller vouches for, at most eight a byte: more than 0
+    /// needs `rights::CONTROL` too, and counts towards seeding. `INVALID` for
+    /// a length over 32 or a credit over eight bits a byte.
+    pub const ENTROPY_ADD: u64 = 40;
+    /// (clock) -> (wall, monotonic, info: bits of `super::time`, boot): the
+    /// wall-clock time, in nanoseconds of UTC since 1970-01-01T00:00:00 not
+    /// counting leap seconds (Unix time); what `CLOCK` read at the same
+    /// moment; where the time came from and how many times it was set; and
+    /// the wall-clock time at which the monotonic clock read 0, as now
+    /// believed. Needs `rights::READ`. `NOT_READY` if the machine has no
+    /// clock the kernel reads and none was set.
+    pub const TIME_READ: u64 = 41;
+    /// (clock, wall): sets the wall-clock time to `wall` (as `TIME_READ`
+    /// gives it) at this moment. Needs `rights::WRITE`, which a time service
+    /// holds and readers do not. The clock steps, forwards or backwards;
+    /// `TIME_READ`'s info counts the steps. The monotonic clock is not
+    /// affected. `INVALID` for a time before `super::time::EARLIEST`.
+    pub const TIME_SET: u64 = 42;
+}
+
+/// `call::ENTROPY_READ` and `call::ENTROPY_ADD` (`docs/entropy-and-time.md`).
+pub mod entropy {
+    /// Bytes one `ENTROPY_READ` gives and one `ENTROPY_ADD` takes.
+    pub const BYTES: usize = 32;
+    /// Flag of `ENTROPY_READ`: answer even if the generator is not seeded.
+    pub const ALLOW_WEAK: u64 = 1;
+    /// Where the credit is in `ENTROPY_ADD`'s second argument.
+    pub const CREDIT_SHIFT: u32 = 32;
+    /// The bits of credit at which the generator counts as seeded.
+    pub const SEED_BITS: u64 = 256;
+
+    /// The quality word: whether the generator is seeded, and every source
+    /// that has gone into it since boot.
+    pub mod quality {
+        /// At least `SEED_BITS` bits have been credited from sources the
+        /// kernel trusts. Never cleared once set.
+        pub const SEEDED: u64 = 1;
+        /// A CPU instruction that gives conditioned noise: RDSEED, RNDRRS.
+        pub const CPU_SEED: u64 = 1 << 8;
+        /// A CPU instruction that gives the output of the CPU's own
+        /// generator: RDRAND, RNDR. Credited at half the rate.
+        pub const CPU_GENERATOR: u64 = 1 << 9;
+        /// The firmware's generator, asked at boot (the UEFI RNG protocol).
+        pub const FIRMWARE: u64 = 1 << 10;
+        /// A seed the boot loader left in the device tree (`rng-seed`,
+        /// `kaslr-seed`).
+        pub const DEVICE_TREE: u64 = 1 << 11;
+        /// `ENTROPY_ADD` with credit: a driver the system trusts.
+        pub const DRIVER: u64 = 1 << 12;
+        /// `ENTROPY_ADD` without credit.
+        pub const UNCREDITED: u64 = 1 << 13;
+        /// The times of events on the cycle counter. Never credited.
+        pub const TIMING: u64 = 1 << 14;
+    }
+}
+
+/// `call::TIME_READ` and `call::TIME_SET` (`docs/entropy-and-time.md`).
+pub mod time {
+    /// The low bits of the info word: where the time came from.
+    pub const SOURCE_MASK: u64 = 0xff;
+    pub mod source {
+        /// No clock: `TIME_READ` answers `NOT_READY`.
+        pub const NONE: u64 = 0;
+        /// The firmware's `GetTime`, read once at boot (UEFI).
+        pub const FIRMWARE: u64 = 1;
+        /// The PC's battery-backed clock (CMOS), read once at boot, taken to
+        /// be UTC.
+        pub const CMOS: u64 = 2;
+        /// An Arm PL031 named by the device tree, read once at boot.
+        pub const PL031: u64 = 3;
+        /// `TIME_SET`.
+        pub const SET: u64 = 4;
+    }
+    /// Where the count of `TIME_SET` calls is in the info word.
+    pub const STEPS_SHIFT: u32 = 8;
+    /// The earliest time `TIME_SET` takes, and the earliest a hardware clock
+    /// is believed: 2024-01-01T00:00:00Z. A clock that reads before it has
+    /// lost its battery.
+    pub const EARLIEST: u64 = 1_704_067_200_000_000_000;
 }
 
 /// Which of a call's argument words is the destination slot of the capability
@@ -311,7 +408,7 @@ pub mod sched {
 /// The ABI version this interface describes. The kernel reports it with
 /// `call::VERSION`.
 pub const VERSION_MAJOR: u64 = 2;
-pub const VERSION_MINOR: u64 = 1;
+pub const VERSION_MINOR: u64 = 2;
 
 /// Bits of the feature bitmap `call::VERSION` returns, for parts of the
 /// interface a kernel may or may not have. A bit is never reused.
@@ -335,8 +432,13 @@ pub mod feature {
     pub const TEARDOWN: u64 = 16;
     /// Fixed priorities: `CREATE` of `kind::CONTEXT` and calls 36 to 38.
     pub const PRIORITY: u64 = 32;
+    /// The entropy capability: calls 39 and 40, `status::NOT_READY`.
+    pub const ENTROPY: u64 = 64;
+    /// The wall-clock capability: calls 41 and 42.
+    pub const WALL_CLOCK: u64 = 128;
     /// Every feature this kernel has.
-    pub const ALL: u64 = THREADS | DOMAINS | DEVICES | FAULTS | TEARDOWN | PRIORITY;
+    pub const ALL: u64 =
+        THREADS | DOMAINS | DEVICES | FAULTS | TEARDOWN | PRIORITY | ENTROPY | WALL_CLOCK;
 }
 
 /// What `CREATE` makes. Threads and domains are not here: they are made by
@@ -492,6 +594,10 @@ pub mod status {
     /// already (`DOMAIN_GIVE` too). Nothing was changed. A destination that is
     /// not a slot at all answers `INVALID`.
     pub const OCCUPIED: u64 = 10;
+    /// What was asked for does not exist yet and the call does not wait for
+    /// it: `ENTROPY_READ` before the generator is seeded, `TIME_READ` on a
+    /// machine whose clock was never read or set (version 2.2).
+    pub const NOT_READY: u64 = 11;
 }
 
 /// Rights bits of a capability.
@@ -566,9 +672,24 @@ pub mod boot {
     /// The slot of the device control (`CONTROL` right), the one authority to
     /// ask for device memory, interrupts and ports (`docs/devices.md`).
     pub const CONTROL_SLOT: usize = 1;
+    /// The slot of the entropy capability (`call::ENTROPY_READ`), with the
+    /// read, write and control rights (version 2.2).
+    pub const ENTROPY_SLOT: usize = 2;
+    /// The slot of the wall clock (`call::TIME_READ`), with the read and
+    /// write rights (version 2.2).
+    pub const CLOCK_SLOT: usize = 3;
+    /// The slot of the boot seed (version 2.2): a memory object, read only,
+    /// of one page whose first `SEED_WORDS` words are 32 bytes from the
+    /// kernel's generator and then their quality word
+    /// (`super::entropy::quality`): what the root task has before its first
+    /// call. If the quality lacks `SEEDED` the bytes are weak. The root task
+    /// copies what it wants and deletes the capability; it must not hand the
+    /// page on.
+    pub const SEED_SLOT: usize = 4;
+    pub const SEED_WORDS: usize = 5;
     /// The images' capabilities are in the slots from this one up, as the
     /// information says.
-    pub const IMAGE_SLOTS: usize = 2;
+    pub const IMAGE_SLOTS: usize = 5;
     /// The header: the magic number, the address of kernel code, how many
     /// images, then the screen a console program may be given: its physical
     /// address, width, height and pixels per line, all 0 if there is none
