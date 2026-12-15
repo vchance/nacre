@@ -20,7 +20,7 @@ does not merge as the protocol until the note is accepted. (Review of
 | What | Where | When |
 |---|---|---|
 | Host tests, loom, kernel builds, clippy safety lints | `ci.yml`, on the runner `RUNS_ON_SMALL__<login>` names (Ubicloud) | every push and pull request |
-| The QEMU matrix, `scripts/test-matrix.py --ci`, Linux, TCG | `ci.yml` job `matrix` | every push and pull request |
+| The QEMU matrix, `scripts/test-matrix.py --ci`, Linux, TCG | `ci.yml` job `matrix` | manual only (Actions tab) until the runner has QEMU, edk2 and dtc |
 | The QEMU matrix, all machines, with Apple's hypervisor | a Mac, by hand: `python3 scripts/test-matrix.py --jobs 3 --timeout 240` | before merging kernel changes |
 | Miri (`scripts/miri.sh --local`) | `nightly.yml`, self-hosted runner `["self-hosted","nacre-gmktec"]` only | nightly |
 | Fuzz targets, five minutes each | `nightly.yml`, the `RUNS_ON_SMALL` runner | nightly |

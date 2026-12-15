@@ -4,6 +4,7 @@ on:
   push:
     branches: [master]
   pull_request:
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -171,6 +172,8 @@ jobs:
   # left out on Linux by the script.
   matrix:
     name: QEMU matrix (Linux, TCG)
+    # Manual only until the runner has QEMU, edk2 and dtc (CONTRIBUTING.md).
+    if: github.event_name == 'workflow_dispatch'
     needs: placement
     runs-on: ${{ fromJSON(vars[format('RUNS_ON_SMALL__{0}', github.triggering_actor)] || '["unplaced"]') }}
     timeout-minutes: 120
