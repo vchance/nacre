@@ -953,9 +953,10 @@ of thirty in the same kernel). Operations a second a core, before / after:
   the generation check is not on it. What a program now does around a call (the
   library names a receive window and gives back the slots nothing landed in)
   is in the QEMU figure, and does not show.
-- **`ALLOCATE`, `DERIVE`/`MAP`/`DELETE`**: 0 to 2% lower on one core, 1 to 6%
-  lower at 2 and 4 cores for the 512-page own-domain case (1806 / 1580 at 4;
-  the best of five 1850 / 1822), otherwise within the spread. Each now has the
+- **`ALLOCATE`, `DERIVE`/`MAP`/`DELETE`**: 0 to 5% lower in the medians, except
+  `ALLOCATE` of 512 pages in an own domain at 2 and 4 cores (7% and 12% lower in
+  the median, 1% and 2% lower in the best of five, so mostly the spread of a
+  case whose medians differ between runs by that much). Each now has the
   destination slot to check, and `DELETE` and the release path look an id up
   once more (`reclaim`, then the release itself) with a generation compare.
 - **The calls that were not converted** and the programs that call them cost
@@ -968,10 +969,10 @@ of thirty in the same kernel). Operations a second a core, before / after:
   programs' extra calls; I have not run the kernel of the first commit alone
   with the old program, which does not exist (the ABI changed).
 - The first set of runs of this comparison, taken under the load average of 17
-  to 21, put the IPC round trip at 3 to 4% lower on one and two cores for the
-  server that always named a receive window, which is why the benchmark's
-  server now names one only in the sessions case; it is the library work per
-  call that shows there (a bitmap compare-and-swap in each of `take_run` and
+  to 21, put the IPC round trip at 3 to 4% lower on one and two cores, with a server
+  that named a receive window on every call; the benchmark's server now names
+  one only in the sessions case. The likely cause is the library work per
+  call (not isolated) (a bitmap compare-and-swap in each of `take_run` and
   `release`), and a program that wants no capabilities passes 0 and pays none.
 
 ## 11. Verifying
