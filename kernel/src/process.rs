@@ -38,8 +38,8 @@ use nacre_core::scheduler::{
     After, Event, FaultReport, Host, MAX_DOMAINS, MAX_THREADS, Run, ThreadId, WORDS,
 };
 use nacre_core::shootdown::{ShootCore, Shootdown, set_words};
-use nacre_core::world::CoreBlock;
 use nacre_core::timer::{CoreTimers, Entry, Timers};
+use nacre_core::world::CoreBlock;
 
 use crate::arch::{self, Context, Trap};
 use crate::irq;
