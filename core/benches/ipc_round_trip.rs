@@ -75,7 +75,7 @@ fn main() {
         id
     };
     let endpoint = keep(Object::endpoint());
-    let (budget_c, budget_s) = (keep(Object::budget(300)), keep(Object::budget(300)));
+    let (budget_c, budget_s) = (keep(Object::budget(300, 300)), keep(Object::budget(300, 300)));
     let image = program();
     let client = scheduler
         .spawn("client", &image, 0, &[(endpoint, rights::SEND, 0)], budget_c)

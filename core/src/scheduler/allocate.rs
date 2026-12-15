@@ -175,7 +175,8 @@ impl<H: Host> Locked<'_, '_, H> {
             return Err(status::NO_MEMORY);
         }
         let budget = capability.object;
-        if !self.g.objects.charge(budget, Object::<H>::memory_cost(pages)) {
+        let cost = Object::<H>::memory_cost(pages);
+        if !self.g.objects.charge(budget, cost, Object::<H>::MEMORY_KERNEL) {
             return Err(status::NO_MEMORY);
         }
         self.g.objects.acquire(budget);
@@ -278,8 +279,9 @@ impl<H: Host> Locked<'_, '_, H> {
         // Given back and charged again at once, under one hold of the lock, by
         // `create_charged`; if it fails, the frames go with `list`.
         let cost = Object::<H>::memory_cost(pages);
-        self.g.objects.refund(budget, cost);
-        let made = self.create_charged(d, budget, cost, |budget| {
+        let kernel = Object::<H>::MEMORY_KERNEL;
+        self.g.objects.refund(budget, cost, kernel);
+        let made = self.create_charged(d, budget, cost, kernel, |budget| {
             Some(Object::Memory {
                 pages: list,
                 budget: Some(budget),
@@ -298,9 +300,11 @@ impl<H: Host> Locked<'_, '_, H> {
     fn drop_allocation(&mut self, t: usize, list: Option<PageList<H>>) {
         drop(list);
         if let Some(Allocation { budget, pages, .. }) = self.g.allocating[t].take() {
-            self.g
-                .objects
-                .refund(budget, Object::<H>::memory_cost(pages));
+            self.g.objects.refund(
+                budget,
+                Object::<H>::memory_cost(pages),
+                Object::<H>::MEMORY_KERNEL,
+            );
             self.release(budget);
         }
     }

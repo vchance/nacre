@@ -8,6 +8,14 @@
 //! budget and nothing anyone else depends on. A chunk is freed, and its page
 //! refunded, when its last object goes.
 //!
+//! A budget counts two things. Its **pages** are what it may have the kernel
+//! use for it. Its **kernel pages** are how many of those may come from the
+//! kernel pool, which is much smaller than the rest of memory: a chunk, a
+//! directory, a page table or a memory object's page list is charged to both,
+//! and a page a program maps only to the first. Both are split down the tree
+//! and come back together, so the pool frames held for programs never exceed
+//! what their budgets were given of the pool (`docs/limits.md` 1.3).
+//!
 //! Chunks are found by number through a two-level directory with room for two
 //! million, a chunk per frame of 8 GiB. A chunk is a frame of the kernel pool,
 //! which is that large only on a machine of 1 TiB, so up to there the pool
@@ -92,10 +100,13 @@ pub enum Object<A: Arch> {
     /// Pages of memory that holders with the spend right may have the kernel
     /// use for them: `left` of `total`. A budget split from a `parent` gives
     /// its total back to it when destroyed, by which time everything charged
-    /// to it has been freed.
+    /// to it has been freed. `kernel_left` of `kernel_total` are the same for
+    /// frames of the kernel pool, which are counted in both.
     Budget {
         left: usize,
         total: usize,
+        kernel_left: usize,
+        kernel_total: usize,
         parent: Option<ObjectId>,
         /// How many splits from a budget the kernel made: at most
         /// `abi::budget::MAX_DEPTH`.
@@ -188,10 +199,16 @@ impl<A: Arch> Object<A> {
         count + 1
     }
 
-    pub fn budget(pages: usize) -> Self {
+    /// How many of `memory_cost` are from the kernel pool: the list.
+    pub const MEMORY_KERNEL: usize = 1;
+
+    /// A budget of `pages`, of which `kernel` may be frames of the kernel pool.
+    pub fn budget(pages: usize, kernel: usize) -> Self {
         Object::Budget {
             left: pages,
             total: pages,
+            kernel_left: kernel,
+            kernel_total: kernel,
             parent: None,
             depth: 0,
             dying: false,
@@ -368,51 +385,61 @@ impl<A: Arch> Objects<A> {
             gone |= first;
             first = false;
             let (object, emptied) = self.remove(id);
-            let (budget, amount) = match &object {
-                Object::Memory { pages, budget } => {
-                    (*budget, Object::<A>::memory_cost(pages.len()))
-                }
+            let (budget, pages, kernel) = match &object {
+                Object::Memory { pages, budget } => (
+                    *budget,
+                    Object::<A>::memory_cost(pages.len()),
+                    Object::<A>::MEMORY_KERNEL,
+                ),
                 Object::Budget {
                     left,
                     total,
+                    kernel_left,
+                    kernel_total,
                     parent,
                     ..
                 } => {
                     // Everything charged to it holds a reference, directly or
                     // through its chunk, so has been freed and refunded by now.
                     assert_eq!(left, total, "budget destroyed with pages still charged");
-                    (*parent, *total)
+                    assert_eq!(
+                        kernel_left, kernel_total,
+                        "budget destroyed with kernel pages still charged"
+                    );
+                    (*parent, *total, *kernel_total)
                 }
-                _ => (None, 0),
+                _ => (None, 0, 0),
             };
             // Dropping it frees its pages.
             drop(object);
             if let Some(budget) = budget {
-                self.refund(budget, amount);
+                self.refund(budget, pages, kernel);
             }
             if let Some(owner) = emptied {
-                self.refund(owner, 1);
+                self.refund(owner, 1, 1);
                 next = Some(owner);
             }
         }
         gone
     }
 
-    /// Charges `budget` for `cost`, then creates the object `make` returns, in
-    /// a chunk `budget` paid for, which keeps a reference to it. A new chunk
-    /// costs `budget` a page more. Everything is undone on failure.
+    /// Charges `budget` for `cost` pages, `kernel` of them of the kernel pool,
+    /// then creates the object `make` returns, in a chunk `budget` paid for,
+    /// which keeps a reference to it. A new chunk costs `budget` a page more,
+    /// of the pool. Everything is undone on failure.
     pub fn create_charged(
         &mut self,
         budget: ObjectId,
         cost: usize,
+        kernel: usize,
         make: impl FnOnce(ObjectId) -> Option<Object<A>>,
     ) -> Result<ObjectId, ChargeError> {
-        if !self.charge(budget, cost) {
+        if !self.charge(budget, cost, kernel) {
             return Err(ChargeError::NoMemory);
         }
         let placed = make(budget).and_then(|object| self.place(Some(budget), object));
         placed.ok_or_else(|| {
-            self.refund(budget, cost);
+            self.refund(budget, cost, kernel);
             ChargeError::NoMemory
         })
     }
@@ -469,24 +496,60 @@ impl<A: Arch> Objects<A> {
         })
     }
 
-    /// Takes `pages` from a budget. False, taking nothing, if it lacks them or
-    /// is being destroyed.
-    pub fn charge(&mut self, budget: ObjectId, pages: usize) -> bool {
+    /// Takes `pages` from a budget, `kernel` of them from what it may have of
+    /// the kernel pool. False, taking nothing, if it lacks either or is being
+    /// destroyed.
+    pub fn charge(&mut self, budget: ObjectId, pages: usize, kernel: usize) -> bool {
+        debug_assert!(kernel <= pages, "a kernel page is a page");
         if self.doomed(budget) {
             return false;
         }
         match self.get_mut(budget) {
-            Some(Object::Budget { left, .. }) if *left >= pages => {
+            Some(Object::Budget {
+                left, kernel_left, ..
+            }) if *left >= pages && *kernel_left >= kernel => {
                 *left -= pages;
+                *kernel_left -= kernel;
                 true
             }
             _ => false,
         }
     }
 
-    pub fn refund(&mut self, budget: ObjectId, pages: usize) {
-        if let Some(Object::Budget { left, .. }) = self.get_mut(budget) {
+    /// Gives back what `charge` took.
+    pub fn refund(&mut self, budget: ObjectId, pages: usize, kernel: usize) {
+        if let Some(Object::Budget {
+            left, kernel_left, ..
+        }) = self.get_mut(budget)
+        {
             *left += pages;
+            *kernel_left += kernel;
+        }
+    }
+
+    /// Moves up to `kernel` of the kernel pages left in `parent` to `child`, a
+    /// budget just split from it that has none: they come back when it is
+    /// destroyed.
+    pub fn grant_kernel(&mut self, parent: ObjectId, child: ObjectId, kernel: usize) {
+        let kernel = kernel.min(self.kernel_left(parent));
+        if let Some(Object::Budget {
+            kernel_left,
+            kernel_total,
+            parent: of,
+            ..
+        }) = self.get_mut(child)
+        {
+            assert!(
+                *of == Some(parent) && *kernel_total == 0,
+                "not a budget just split from this one"
+            );
+            *kernel_left = kernel;
+            *kernel_total = kernel;
+        } else {
+            panic!("not a budget");
+        }
+        if let Some(Object::Budget { kernel_left, .. }) = self.get_mut(parent) {
+            *kernel_left -= kernel;
         }
     }
 
@@ -494,6 +557,14 @@ impl<A: Arch> Objects<A> {
     pub fn left(&self, budget: ObjectId) -> usize {
         match self.get(budget) {
             Some(Object::Budget { left, .. }) => *left,
+            _ => 0,
+        }
+    }
+
+    /// How many kernel pages are left in a budget; 0 for anything else.
+    pub fn kernel_left(&self, budget: ObjectId) -> usize {
+        match self.get(budget) {
+            Some(Object::Budget { kernel_left, .. }) => *kernel_left,
             _ => 0,
         }
     }
@@ -563,12 +634,19 @@ impl<A: Arch> Objects<A> {
         Some(ObjectId(number * PER_CHUNK + slot))
     }
 
-    /// Takes one page, already charged to `budget`, off the total of it and of
-    /// every budget above it, since none of them will ever have it back.
+    /// Takes one kernel page, already charged to `budget`, off both totals of
+    /// it and of every budget above it, since none of them will ever have it back.
     fn spend_for_good(&mut self, budget: Option<ObjectId>) {
         let mut next = budget;
-        while let Some(Object::Budget { total, parent, .. }) = next.and_then(|b| self.get_mut(b)) {
+        while let Some(Object::Budget {
+            total,
+            kernel_total,
+            parent,
+            ..
+        }) = next.and_then(|b| self.get_mut(b))
+        {
             *total -= 1;
+            *kernel_total -= 1;
             next = *parent;
         }
     }
@@ -589,7 +667,7 @@ impl<A: Arch> Objects<A> {
         let needs_directory = self.directories[number / PER_DIRECTORY].is_none();
         let cost = 1 + usize::from(needs_directory);
         if let Some(budget) = owner {
-            if !self.charge(budget, cost) {
+            if !self.charge(budget, cost, cost) {
                 return None;
             }
         }
@@ -597,7 +675,7 @@ impl<A: Arch> Objects<A> {
             let directory = FrameBox::blank();
             let Some(directory) = directory else {
                 if let Some(budget) = owner {
-                    self.refund(budget, cost);
+                    self.refund(budget, cost, cost);
                 }
                 return None;
             };
@@ -607,7 +685,7 @@ impl<A: Arch> Objects<A> {
         let Some(mut chunk) = FrameBox::<A, Chunk<A>>::blank() else {
             // The directory, if one was just made, stays and stays paid for.
             if let Some(budget) = owner {
-                self.refund(budget, 1);
+                self.refund(budget, 1, 1);
             }
             return None;
         };

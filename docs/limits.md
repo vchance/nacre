@@ -49,6 +49,24 @@ tables, object chunks and page lists are charged to budgets and taken from the
 can be in credit while the pool is empty, and one program can empty it.
 Section 3 fixes this.
 
+**Fixed narrowly (2026-12-14), ahead of section 3.** A budget now counts
+*kernel pages* beside its pages: how many of them may come from the pool. A
+page table, a chunk, a directory and a page list are charged to both, a page a
+program maps only to the first; both are refunded together. The root budget's
+kernel pages are what is free in the pool at boot, less a reserve for what the
+kernel takes for nobody once programs run (`kernel_reserve`: a chunk for each
+of the 32 device claims, and the object directories). So the pool frames held
+for programs never exceed what budgets were given of it, and one budget can no
+longer empty it for the others. `SPLIT` gives the new budget the same share of
+the kernel pages as of the pages, but at least an eighth of its pages and at
+least 64, for that minimum never more than its pages, nor than half of what is
+left (`kernel_share`; the proportion alone left the shell's budget too little
+for the seven programs it holds by pages). No call
+changed, and there is no way yet to ask for another share or to read the count.
+The limit this leaves is the one of question 1(b): the pool is fixed, so a
+budget can run out of kernel pages with pages to spare. Section 3 removes it,
+and the second count with it.
+
 ### 1.4 What stays, and why it is not a table limit
 
 | Kept | Why |
