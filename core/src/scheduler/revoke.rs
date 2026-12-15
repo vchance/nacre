@@ -17,9 +17,9 @@
 //! Fixed by the kernel's tables, however much is revoked. Finding the leaf
 //! follows first children from where the walk was, at most `PLACES` links, and
 //! over a whole walk each link is followed about once. Deleting it repoints
-//! its neighbours (it has no children), looks at every mapping and every
+//! its neighbours (it has no children), looks at every
 //! thread, wakes at most every thread, and may let go of one object. Removing
-//! a mapping is at most `PageList::MAX` pages and one shootdown, and a batch
+//! a mapping (the head of one of the leaf's two rings, `mapping.rs`) is at most `PageList::MAX` pages and one shootdown, and a batch
 //! ends once it has unmapped that many; a mapping of device memory, which may be
 //! larger, ends it.
 //!
@@ -120,15 +120,17 @@ impl<H: Host> Locked<'_, '_, H> {
             let id = self.capability_at(place).expect("a node has a capability").id;
             revocation.cursor = Some((leaf, id));
             // The revoked capability's own mappings stay; what was mapped into
-            // others through it goes.
-            let own = (leaf != root && place < TABLE_PLACES).then_some(place / cap::SLOTS);
-            if let Some((e, k)) = self.mapping_of(own, id) {
-                let pages = self.domain(e).mappings[k].expect("found above").pages;
-                self.unmap_mapping(e, k);
+            // others through it goes. Below it, what stands in the way of
+            // deleting a capability goes too (`blocking`).
+            let own = leaf != root && place < TABLE_PLACES;
+            let mapped = self.first_mapped(place, mapping::DERIVED).or_else(|| {
+                own.then(|| self.blocking(place / cap::SLOTS, place % cap::SLOTS))?
+            });
+            if let Some(record) = mapped {
                 // As many pages as one mapping of memory has end the hold, as
                 // does a mapping of device memory, which may be larger.
-                unmapped += pages;
-                if unmapped >= PageList::<H>::MAX {
+                unmapped += self.unmap_record(record);
+                if unmapped >= UNMAP_PAGES {
                     return None;
                 }
                 continue;
@@ -141,7 +143,7 @@ impl<H: Host> Locked<'_, '_, H> {
             let parent_id = self.capability_at(at).expect("a node has a capability").id;
             revocation.cursor = Some((parent, parent_id));
             if place < TABLE_PLACES {
-                self.delete_capability(place / cap::SLOTS, place % cap::SLOTS);
+                self.delete_finish(place / cap::SLOTS, place % cap::SLOTS);
                 revocation.deleted += 1;
                 self.s.metrics.capability_revoked();
             } else {
@@ -149,20 +151,6 @@ impl<H: Host> Locked<'_, '_, H> {
             }
         }
         None
-    }
-
-    /// A mapping that goes with the capability with id `id`: one derived from
-    /// it, or one made through it by domain `own`, which holds it.
-    fn mapping_of(&self, own: Option<usize>, id: u64) -> Option<(usize, usize)> {
-        self.g.domains.iter().enumerate().find_map(|(e, domain)| {
-            let k = domain.as_ref()?.mappings.iter().position(|m| {
-                m.is_some_and(|m| {
-                    m.tie == Tie::Derived(Some(id))
-                        || (own == Some(e) && m.tie == Tie::Capability(id))
-                })
-            })?;
-            Some((e, k))
-        })
     }
 
     /// Takes the fault handler at `place`, which the walk has reached, from

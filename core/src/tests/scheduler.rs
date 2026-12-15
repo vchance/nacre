@@ -918,7 +918,7 @@ fn version_tells_the_abi_version_and_features() {
     );
     assert_eq!(
         rig.answer(p),
-        [status::OK, 2, 1, abi::feature::ALL, 0, 0, 0, 0]
+        [status::OK, 3, 0, abi::feature::ALL, 0, 0, 0, 0]
     );
     // The next number after it does not exist.
     assert_eq!(
@@ -1243,16 +1243,14 @@ fn map_checks_the_address() {
 }
 
 #[test]
-fn only_so_many_mappings_and_a_failed_map_leaves_nothing() {
+fn many_mappings_and_a_failed_map_leaves_nothing() {
     let mut rig = Rig::new(BIG);
     let budget = rig.budget(BUDGET * 4);
-    // Its image and its stack are two mappings already.
     let memory: Vec<_> = (0..17).map(|_| rig.memory(1)).collect();
     let caps: Vec<_> = memory.iter().take(17).map(|&m| (m, rights::READ)).collect();
     let p = rig.spawn(&caps, budget);
-    // The array has room for eight mappings of an image and stack, of which
-    // this one's are two: 22 more fit.
-    for k in 0..22 {
+    // More than the sixteen a domain could once hold.
+    for k in 0..60 {
         let address = AT + (k + 20) * PAGE_SIZE as u64;
         assert_eq!(
             rig.call(p, call::MAP, args(k % 15, address)),
@@ -1260,16 +1258,18 @@ fn only_so_many_mappings_and_a_failed_map_leaves_nothing() {
             "{k}"
         );
     }
-    let before = rig.scheduler.global().domains[rig.domain(p)].as_ref().unwrap().charged;
+    let charged = |rig: &Rig| rig.scheduler.global().domains[rig.domain(p)].as_ref().unwrap().charged;
+    let before = (charged(&rig), rig.scheduler.mappings(rig.domain(p)).len());
+    // One that fails for where it is leaves nothing: no record, no charge.
     assert_eq!(
-        rig.call(p, call::MAP, args(16, AT + 16 * PAGE_SIZE as u64)),
-        failed(status::FULL)
+        rig.call(p, call::MAP, args(16, AT + 20 * PAGE_SIZE as u64)),
+        failed(status::BAD_ADDRESS)
     );
-    assert_eq!(rig.scheduler.global().domains[rig.domain(p)].as_ref().unwrap().charged, before);
-    // Deleting one frees the place.
-    assert_eq!(rig.call(p, call::DELETE, args(3, 0)), Outcome::Reply(OK));
+    assert_eq!((charged(&rig), rig.scheduler.mappings(rig.domain(p)).len()), before);
+    // Deleting a capability frees the places it was mapped at.
+    assert_eq!(rig.call(p, call::DELETE, args(0, 0)), Outcome::Reply(OK));
     assert_eq!(
-        rig.call(p, call::MAP, args(16, AT + 16 * PAGE_SIZE as u64)),
+        rig.call(p, call::MAP, args(16, AT + 20 * PAGE_SIZE as u64)),
         Outcome::Reply(OK)
     );
     rig.check();

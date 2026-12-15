@@ -103,8 +103,11 @@ no siblings, so its children become such nodes. Teardown's dead capabilities
 keep their node. All of it happens under the global lock with every table, as
 before; the IPC path does not look at the tree.
 
-A mapping made by `MAP_INTO` is not a node. It keeps its parent's id, which a
-deletion rewrites by looking at the 256 mappings, as before.
+A mapping is not a node. It is a record on a ring whose head belongs to the
+node of the capability it goes with (`docs/limits.md` 4.4, step 2): one ring
+for what the holder mapped through the capability, one for what `MAP_INTO`
+derived from it into other domains. A deletion hands the second ring to the
+parent by a splice, without looking at the mappings.
 
 ### The walk
 
@@ -122,6 +125,11 @@ time is up, and other cores may take the lock. (Since docs/realtime.md stage 2 a
 hold also ends once it has unmapped 512 pages.) The only state kept is the
 thread's: the slot, the capability's id, where the walk was, and the count.
 
+A capability the walk reaches while a `DELETE` of it is in progress (it is
+*being deleted*) is treated as any other: the walk removes what is left of its
+mappings and then the capability, and the `DELETE` finds its work done. A
+`REVOKE` *of* a capability that is being deleted answers `GONE`.
+
 ### `GONE`
 
 The walk goes on only while the slot it was given still holds the same
@@ -136,10 +144,10 @@ capability itself, so `GONE` then means only that the work was done by another.
 | Step | Bounded by |
 |---|---|
 | Finding a leaf | 592 links at worst; over a walk, about one a capability |
-| Deleting it | no children; 256 mappings, 64 threads and their wake-ups, at most one endpoint closed (64 queued), one object released (512 frames, if the last reference) |
-| Removing a mapping | 256 entries to find it; 512 pages and one shootdown (16 384 pages for device memory, which ends the hold) |
-| `DELETE` | the above, and one link for each child (at most 591) |
-| A domain's end | 32 deletions, each with its children |
+| Deleting it | no children; nothing mapped (the walk removed it first); 64 threads and their wake-ups, at most one endpoint closed (64 queued), one object released (512 frames, if the last reference) |
+| Removing a mapping | the head of a ring; 512 pages and one shootdown (16 384 pages for device memory, which ends the hold) |
+| `DELETE` | its mappings 16 a hold (docs/realtime.md section 7), then the above, and one link for each child (at most 591) |
+| A domain's end | 32 deletions, each with its children; their mappings in the steps that free the domain |
 
 A hold is at most 16 of the middle two rows, so at worst 16 shootdowns and
 8 192 pages (16 384 more if the last is device memory). No time bound is

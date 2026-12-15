@@ -131,6 +131,13 @@ pub fn kmain() -> ! {
             metrics.revocation_preemptions()
         );
     }
+    if metrics.deletion_preemptions() != 0 {
+        let _ = writeln!(
+            arch::Console,
+            "deletion: {} times a DELETE was preempted between its steps",
+            metrics.deletion_preemptions()
+        );
+    }
     report_lock(metrics);
     SCHEDULER.clear();
     process::report_idle(&mut arch::Console);

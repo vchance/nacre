@@ -70,7 +70,15 @@ pub mod call {
     /// (budget, kind: one of `super::kind`, destination): a new object of that
     /// kind, in slot `destination`.
     pub const CREATE: u64 = 10;
-    /// (slot): drops that capability, and what was mapped through it.
+    /// (slot): drops that capability, and what its holder mapped through it.
+    /// From version 3.0 the mappings are removed a bounded number at a time:
+    /// the caller can be preempted between, and until the last is gone the
+    /// capability is *being deleted*: it stays in its slot (which is
+    /// `OCCUPIED`), every other call that names it answers `GONE`, and a
+    /// `DELETE` of the slot by another thread carries on with the same work.
+    /// The call answers when the capability is gone. What `MAP_INTO` put in
+    /// other domains from it stays, and goes with the capability it was
+    /// derived from (`REVOKE` of that one removes it).
     pub const DELETE: u64 = 11;
     /// (slot, rights to keep, badge: 0 keeps the source's, destination): a new
     /// capability for the same object, in slot `destination`, with fewer
@@ -173,9 +181,10 @@ pub mod call {
     /// `INVALID` for rights without `READ`, with both `WRITE` and `EXECUTE`,
     /// or with any other bit; `NOT_PERMITTED` for more than the capability
     /// has; `BAD_ADDRESS` if the address is not page aligned, not program
-    /// memory or already mapped; `FULL` if the domain has its most mappings;
-    /// `NO_MEMORY` if its budget cannot pay; `GONE` if it is ending or has
-    /// ended. Executable pages are synchronised with the instruction cache
+    /// memory or already mapped; `NO_MEMORY` if its budget cannot pay for the
+    /// page tables or the mapping's record (a domain holds as many mappings
+    /// as its budget pays for: there is no `FULL` from version 3.0); `GONE`
+    /// if it is ending or has ended, or the capability is being deleted. Executable pages are synchronised with the instruction cache
     /// when mapped, so write them before.
     pub const MAP_INTO: u64 = 26;
     /// (domain): ends the domain, as `EXIT` by one of its threads would: its
@@ -310,8 +319,8 @@ pub mod sched {
 
 /// The ABI version this interface describes. The kernel reports it with
 /// `call::VERSION`.
-pub const VERSION_MAJOR: u64 = 2;
-pub const VERSION_MINOR: u64 = 1;
+pub const VERSION_MAJOR: u64 = 3;
+pub const VERSION_MINOR: u64 = 0;
 
 /// Bits of the feature bitmap `call::VERSION` returns, for parts of the
 /// interface a kernel may or may not have. A bit is never reused.
@@ -407,6 +416,10 @@ pub mod info {
     /// Where the flags start.
     pub const FLAGS_SHIFT: u32 = 32;
     /// Sent: the capabilities leave the sender's table instead of being derived.
+    /// What the sender mapped through a memory capability stays mapped and
+    /// goes with the capability (version 3.0; before, it was unmapped): the
+    /// receiver's `REVOKE` of it removes those mappings, and its `DELETE`
+    /// leaves them to the capability it was derived from.
     pub const MOVE: u64 = 1 << 32;
     /// Received: a reply is expected, through the reply object.
     pub const CALLED: u64 = 1 << 33;

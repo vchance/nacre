@@ -236,7 +236,7 @@ The honest consequence: most software people expect of a general OS (Python with
 `unsafe` is allowed only in:
 
 1. The architecture module (`kernel/src/arch`): boot, exception vectors, context switch, system registers, page-table writes.
-2. The frame allocator and the temporary-mapping code.
+2. The frame allocator and the temporary-mapping code, and the kernel pages typed on top of them: object chunks, page tables, and mapping records (`core/src/records.rs`, 2026-12-15).
 3. The capability table internals, if measurement shows safe code is too slow.
 4. The shared-memory access primitives in the ring library.
 5. The lock primitives (`core/src/sync.rs`). Added 2026-12-13.

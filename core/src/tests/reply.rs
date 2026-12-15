@@ -750,8 +750,10 @@ fn move_hands_over_the_capability_itself_and_keeps_its_place_in_the_tree() {
     rig.check();
 }
 
+/// What the sender mapped through a capability it moves stays mapped, and
+/// goes with the capability (`tests/mapping.rs` has the whole of it).
 #[test]
-fn moving_a_mapped_memory_capability_unmaps_it_from_the_sender() {
+fn moving_a_mapped_memory_capability_leaves_the_mapping_to_its_new_holder() {
     let mut rig = Rig::new(BIG);
     let (endpoint, memory) = (rig.endpoint(), rig.memory(1));
     let (budget_c, budget_s) = (rig.budget(BUDGET), rig.budget(BUDGET));
@@ -771,9 +773,13 @@ fn moving_a_mapped_memory_capability_unmaps_it_from_the_sender() {
     let args = [0, info::MOVE, slots(&[1]), NEVER, 0, 0, 0, 0];
     assert_eq!(rig.call8(c, call::SEND, args), Outcome::Reply(OK));
     let there = first(rig.woken(s).unwrap()[2]);
-    assert!(!rig.can_read(c, at as usize), "the sender lost the mapping");
+    assert!(rig.can_read(c, at as usize), "the sender's mapping stays");
     assert_eq!(rig.object_in(c, 1), None);
     rig.ok(s, call::MAP, [there, at, 0, 0]);
+    assert!(rig.can_read(s, at as usize));
+    // Revoking it takes what the sender kept, and leaves the holder's own.
+    rig.ok(s, call::REVOKE, [there, 0, 0, 0]);
+    assert!(!rig.can_read(c, at as usize), "the sender lost the mapping");
     assert!(rig.can_read(s, at as usize));
     rig.check();
 }

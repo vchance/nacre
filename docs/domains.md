@@ -188,7 +188,9 @@ The exact arguments, results and statuses of each call are documented in
   `MAP`, copy, `DELETE`). One in another domain is like a capability derived
   from that one: `DELETE` leaves it (the mapping itself keeps the memory), and
   `REVOKE` of the capability or of an ancestor removes it. It also goes when
-  the domain ends.
+  the domain ends. A domain holds as many mappings as its budget pays for
+  (ABI 3.0, docs/limits.md 4.4 step 2); a capability sent with `MOVE` keeps
+  what its sender mapped through it, as if derived from it.
 - **Threads.** `THREAD_START` needs only the thread capability and starts the
   thread in the thread's domain; `THREAD_STOP` still works only on a thread of
   the caller's own domain (`INVALID` otherwise). `DOMAIN_END` returns without

@@ -883,8 +883,10 @@ Where this document was silent or ambiguous, the code chose as follows.
     `GONE` if the slot now holds another, as before.
 19. **`MOVE`.** The capability itself changes hands: same id, same place in the
     derivation tree, so its parent can still revoke it. The mappings the sender
-    made through it are removed first, with the usual shootdown, so a moved
-    memory capability cannot leave a mapping the new holder's revocation would
+    made through it stay, and go with the capability as what `MAP_INTO`
+    derives from one does (ABI 3.0; before, they were removed in the
+    delivery, which is not bounded for any number of mappings): the new
+    holder's `REVOKE` removes them, so none is one its revocation would
     miss. A reply object may only be moved: sending it without `MOVE`, or
     `DERIVE`, is `NOT_PERMITTED`.
 20. **One deadline per call.** `CALL`'s deadline covers waiting for a server and

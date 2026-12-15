@@ -294,6 +294,8 @@ pub struct KernelCounters {
     pub revocations: AtomicU64,
     pub capabilities_revoked: AtomicU64,
     pub revocation_preemptions: AtomicU64,
+    /// How often a `DELETE` left the lock with mappings still to remove.
+    pub deletion_preemptions: AtomicU64,
 }
 
 /// A counter no model is to interleave: the standard atomic under loom too.
@@ -735,6 +737,7 @@ impl Metrics {
                     revocations: AtomicU64::new(0),
                     capabilities_revoked: AtomicU64::new(0),
                     revocation_preemptions: AtomicU64::new(0),
+                    deletion_preemptions: AtomicU64::new(0),
                 },
                 installed: BootCell::new(),
                 #[cfg(any(test, feature = "fake"))]
@@ -892,6 +895,10 @@ impl Metrics {
 
     pub fn revocation_preempted(&self) {
         add(&self.kernel.revocation_preemptions, 1);
+    }
+
+    pub fn deletion_preempted(&self) {
+        add(&self.kernel.deletion_preemptions, 1);
     }
 
     pub fn mapped_into(&self, domain: usize) {
@@ -1178,6 +1185,11 @@ impl Metrics {
     /// Times a `REVOKE` left the lock with work still to do.
     pub fn revocation_preemptions(&self) -> u64 {
         get(&self.kernel.revocation_preemptions)
+    }
+
+    /// Times a `DELETE` left the lock with mappings still to remove.
+    pub fn deletion_preemptions(&self) -> u64 {
+        get(&self.kernel.deletion_preemptions)
     }
 
     pub fn slow_calls(&self) -> u64 {

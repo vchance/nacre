@@ -475,11 +475,10 @@ fn mappings_made_through_the_revoked_go_one_at_a_time_in_steps() {
         at += 4096;
     }
     let mappings = |rig: &Rig| {
-        let global = rig.scheduler.global();
-        let domains = global.domains.iter().flatten();
         // Not what the program itself was loaded into.
-        let made = |m: &&crate::scheduler::Mapping| m.tie != crate::scheduler::Tie::Derived(None);
-        domains.flat_map(|d| d.mappings.iter().flatten()).filter(made).count()
+        let made = |m: &crate::scheduler::Mapping| m.tie != crate::scheduler::Tie::Derived(None);
+        let all = (0..crate::scheduler::MAX_DOMAINS).flat_map(|d| rig.scheduler.mappings(d));
+        all.filter(made).count()
     };
     assert_eq!(mappings(&rig), 20);
     rig.paused = true;

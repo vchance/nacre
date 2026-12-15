@@ -348,6 +348,7 @@ impl<H: Host> Scheduler<H> {
             let memory = Object::Memory {
                 pages: list,
                 budget: Some(budget),
+                mapped: None,
             };
             g.objects
                 .place_charged(meter, budget, cost, memory)

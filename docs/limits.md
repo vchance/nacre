@@ -1,6 +1,7 @@
 # Removing the fixed table limits
 
-Status: proposal, nothing built. The owner's requirement: a real operating
+Status: L1 and steps 1 and 2 of L2 are built (sections 3, 4.3, 4.4); the
+rest is a proposal. The owner's requirement: a real operating
 system cannot have fixed table limits. Numbers marked *estimate* are derived,
 not measured. Claims about other systems that were not checked are marked
 **(unverified)**.
@@ -228,8 +229,8 @@ frames, so no limit of 128.
   are loaded into memory objects paid for by its budget and mapped like any
   other memory (`load_image`, `map_new_memory`): a list frame each, charged.
   A started program costs about three pages more than before (two lists and
-  the chunk that holds the objects). The mapping array has eight more
-  entries for them until step 2 replaces it.
+  the chunk that holds the objects), and since step 2 one more for its
+  first page of mapping records.
 - *A domain's end is stepped.* `end_domain` does what it did (threads,
   capabilities, one log line) and then takes one step of `free_domain_step`:
   mappings, no new one begun once 512 pages are unmapped; then tables,
@@ -272,63 +273,153 @@ destroyed at once).
 Raising any one of L2's limits alone would break a bound `docs/realtime.md`
 section 7 states, because the fixed sizes *were* the bounds of the holds:
 `MAX_FRAMES` (128) bounded the end of an address space, `MAX_MAPPINGS` (16)
-bounds a domain's end and a `DELETE`, `PageList::MAX` (512) bounds a free and
+bounded a domain's end and a `DELETE`, `PageList::MAX` (512) bounds a free and
 a `MAP`. So the pieces go together, in this order, each with its tests.
-Step 1 is built (4.3); see the end of this section for the others.
+Steps 1 and 2 are built (4.3, and below); 3 and 4 are not.
 
 1. **Built.** Address-space tables counted, not listed (`core/src/space.rs`):
    freed by walking the tables with a cursor, so a domain's end is stepped.
    The kernel-started programs' own pages (image and stack, `spawn`) are
    memory objects of the spawn's budget. See 4.3.
-2. Mapping records as budget-paid nodes on a per-domain list, replacing
-   `mappings: [Option<Mapping>; 16]`, with `unmap_where`, `DELETE`, `REVOKE`,
-   `destroy_object` and the teardown walking the list.
+2. **Built.** Mapping records paid by the domain's budget, on rings
+   (`core/src/records.rs`, `core/src/scheduler/mapping.rs`); `DELETE` in
+   steps with a "being deleted" capability. See "Step 2 as built" below.
 3. List trees and the stepped free, `MAP`, `MAP_INTO`, unmap and `sync_code`
    with "being freed" objects and a recorded mapping progress.
 4. `loader` (16 segments, 2 MiB steps), `user/src/heap.rs` and the image limit
-   follow once the kernel accepts what they ask for; ABI 3.0 (a bigger
-   `ALLOCATE`, a `MAP` that can answer `GONE` half way).
+   follow once the kernel accepts what they ask for (a bigger `ALLOCATE`, a
+   `MAP` that can answer `GONE` half way).
 
 Review 11.2 holds for each: the mapping records, list frames and table frames
 are charged to a budget in the same change that lets them grow. L1 already
 supplies what they need (any kernel allocation is a page of a budget).
 
-**Steps 2 to 4 are not built**, and step 2 was stopped before any code, on
-purpose. What limits remain exactly as they were: 16 mappings a program can
-make (the array is 24 long since step 1: eight entries are for the mappings
-the kernel makes for an image and a stack), 2 MiB a memory object, and the
-loader's, heap's and image limits. The ABI is still 2.1.
+**Steps 3 and 4 are not built.** What limits remain exactly as they were:
+2 MiB a memory object (`PageList::MAX`), and the loader's (16 segments, 2 MiB
+steps), heap's and image limits. The number of mappings is no longer one of
+them. The ABI is 3.0 (`abi/CHANGELOG.md`).
 
-Why step 2 is larger than "an array becomes a list", found when it was
-planned against the code:
+Why step 3 was not begun in the same sitting, found when it was planned
+against the code as step 2 once was. None of it is a reason not to build it;
+it is what the builder meets:
 
-- **`DELETE` is one hold, and must become stepped first.** Deleting a
-  capability removes every mapping made through it (`unmap_through`), each up
-  to 512 pages and a shootdown. Sixteen bounds that today. With records, one
-  capability can carry any number of mappings, so `DELETE` needs a cursor and
-  a "being deleted" capability that other calls refuse, as `REVOKE` has; and
-  `delete_capability` is also called from a domain's end (32 times in one
-  hold), from `REVOKE`, from `DESTROY` steps and from the last capability to
-  device memory (every mapping of it in every domain). Each of those callers
-  then needs the same step.
-- **Finding a mapping must not be a search.** `REVOKE` looks for "a mapping
-  that goes with this capability" over every domain's array at each node
-  (`mapping_of`, 16 x 16 compares); with records that is a walk of every
-  mapping in the system. The design's answer (4.2: a mapping is a node under
-  its capability) needs the capability tree to hold mapping nodes, and the
-  tree's nodes are the fixed `PLACES` pool (592) that section 5 replaces.
-  Without section 5, each capability needs a list head of its own for the
-  mappings made through it and for those derived from it into other domains.
-- **Re-tying is O(mappings).** Deleting the capability a `MAP_INTO` was made
-  from moves its mappings up to the parent (`Tie::Derived`), today a loop
-  over 16 entries a domain; with lists it is a splice plus a rewrite of each
-  record, unless records name a shared anchor and not the capability.
+- **Every release of an object is a free.** The last reference to a memory
+  object can be dropped by any call that drops a capability, a mapping or a
+  message: `objects.release_counted` runs in about twenty places, some under
+  a shared section, some in a message delivery, which has no steps. Today
+  that frees at most 512 frames in the hold. With a tree it is the whole
+  object, so the store has to keep a "being freed" object (still charged to
+  its budget, no longer named by anything) and somebody has to be given the
+  steps. The design says the caller; the calls that have no steps need a
+  place to leave it (a list in the budget, which a `DESTROY` and the next
+  call that charges the budget drain, is the likely form). The end of the
+  run and `DESTROY` of the budget must drain it too.
+- **A half-made allocation is one too.** `ALLOCATE` keeps its frames in a
+  `PageList` between steps (`Making::half`) and drops it in one hold when the
+  call is cancelled, its thread ends or the budget goes (`drop_allocation`,
+  `cancel_allocation`). With a tree that drop is unbounded: a cancelled
+  allocation becomes a "being freed" object of the same kind.
+- **A mapping is no longer all or nothing.** `map_object` writes every page
+  in one hold and `unmap_record` clears every page in one. Both need the
+  record to say how far they are (`Record::pages` is the length; a second
+  count is the progress), the `Allowance` of step 2 has to be spent in pages
+  inside a mapping and not only between mappings, and every walker of a ring
+  (`DELETE`, `REVOKE`, the domain's end, `DESTROY`) must be able to leave a
+  mapping half removed and find it again at the head of its ring. `MAP` and
+  `MAP_INTO` become `Work`, answer `GONE` when the capability, the domain or
+  the object goes between their steps, and `sync_code` (a page at a time,
+  through a window) is stepped with them.
+- **Device memory comes along.** A device mapping is up to 16 384 pages in
+  one hold today (the one exception in `docs/realtime.md` section 7); the
+  same steps remove the exception.
+- **`spawn`** loads an image in 2 MiB objects (`load_image`); with larger
+  objects the loop goes, and the kernel-started programs need a stepped map
+  at start (or keep 2 MiB objects, which costs nothing).
 
-So step 2 is: stepped `DELETE` (a new kind of `Work`), per-capability mapping
-lists, then the records. It is a change to the meaning of `DELETE` for every
-caller, and wants the owner's eye on the "being deleted" state before it is
-built; steps 3 and 4 stand on it (a large object is useless with 16
-mappings of 2 MiB, and the stepped unmap of step 3 is the same cursor).
+So step 3 is: the tree and its stepped free in `core/src/frames.rs` with a
+proptest model; "being freed" objects in the store and who drains them;
+progress in the mapping record with stepped map, unmap and `sync_code`;
+then `ALLOCATE` and `spawn` on top. Step 4 needs only what step 3 accepts.
+
+#### Step 2 as built (2026-12-15)
+
+The owner decided (`docs/review-2026-12-15.md` 12d) that `DELETE` becomes
+stepped, with a capability that is "being deleted" and refused by other
+calls. Built so:
+
+- **Records.** A mapping is a `Record` of 80 bytes in a kernel page of 50,
+  taken from the budget of the domain mapped into when the domain's pages of
+  records are full, and given back when a page empties (`Pool`, in the
+  domain). `domain.charged` is page tables plus pages of records. `MAP` and
+  `MAP_INTO` answer `NO_MEMORY`, never `FULL`; a mapping that fails takes
+  nothing. A program the kernel starts has its first page of records (for its
+  image and stack) from its own budget: one page more than before.
+- **Three rings.** Every record is on a circular list of its domain (walked
+  by the domain's end), of its memory object (walked by `DESTROY` and by the
+  last capability to device memory; the head is in the object), and of what
+  it goes with: the capability it was mapped through (`MAP`, or `MAP_INTO`
+  into the caller's own domain) or the capability it was derived from
+  (`MAP_INTO` into another domain). The heads of the last are two a place of
+  the derivation tree (`Global::heads`), so they follow a capability that
+  moves without being touched. Nothing is ever searched for: `unmap_where`
+  and `mapping_of` are gone.
+- **Re-tying is constant.** Only the first record of a ring names the
+  capability it belongs to. Deleting the capability a `MAP_INTO` was made
+  from splices its ring into its parent's (or leaves it headless, to go with
+  the domain): two records written, whatever the number (`hand_up`).
+- **`DELETE` in steps.** The capability is marked being deleted
+  (`cap::Table::deleting`): it stays in its slot, `get` refuses it
+  (`Error::Deleting`, `GONE` to the caller), nothing is mapped through or
+  derived from it. Then what stands in its way is unmapped (`blocking`: what
+  its holder mapped through it; for the last usable capability to device
+  memory, every mapping of the device), at most `UNMAP_BATCH` = 16 mappings a
+  hold and none begun once `UNMAP_PAGES` = 512 pages are done; then it is
+  removed as it always was (`delete_finish`), in a hold that does not depend
+  on what it had mapped. Between holds the thread is `Work::Delete`,
+  preemptible like a `REVOKE`. No cursor: a step looks at what is left, so
+  another `DELETE` of the slot, a `REVOKE` that reaches it, the domain's end
+  or a `DESTROY` takes the next. The owner's text allows `DELETE` to answer
+  "in progress"; as built it does not return until the capability is gone,
+  which keeps `user::delete` as it was. A thread stopped in the middle leaves
+  the capability being deleted, for the next `DELETE` of the slot or the
+  domain's end.
+- **Who else changed.** A domain's end marks all 32 capabilities being
+  deleted, removes at once those with nothing mapped, and leaves the rest to
+  `free_domain_step`, which unmaps along the domain's ring within the same
+  allowance and then deletes what is left. `REVOKE` takes a mapping by a
+  ring's head. `DESTROY` removes one mapping of the object a step, by the
+  object's ring, and makes a capability dead in place whether or not it is
+  being deleted.
+- **`MOVE`.** A moved capability used to have its sender's mappings removed
+  in the delivery, which one hold cannot do for any number of them, and a
+  message delivery has no steps. Now the ring of what the sender mapped is
+  spliced into the ring of what is derived from the capability
+  (`leave_mapped`, constant): the mappings stay in the sender's domain and
+  the receiver's `REVOKE` removes them. This changes what a program sees
+  (ABI 3.0). **For the owner:** the alternative is to refuse `MOVE` of a
+  capability with mappings (`FULL` or a new status), which keeps the old
+  guarantee and makes the sender unmap first; it was not chosen because
+  `MOVE` never gave the receiver the memory to itself (the sender may hold
+  capabilities derived from it), so a receiver that cares already revokes.
+
+Under `docs/queue.md` (a proposal, not built) these steps are requests like
+any other: a step holds nothing between holds but the capability's mark.
+
+Tests: `tests/records.rs` (proptest models of pools and rings against a
+model, with full pages), `tests/mapping.rs` (the per-hold bounds counted in
+shootdowns; `GONE` while being deleted; a second `DELETE` joining; a stopped
+thread; hand-up in one hold; the budget's edge; `DESTROY` overtaking a
+`DELETE`; a proptest of random `MAP`, `MAP_INTO`, `DERIVE`, `DELETE`,
+`REVOKE`, `MOVE` and domain ends against a model of what each mapping goes
+with), `tests/devices.rs`
+(`the_last_capability_to_device_memory_with_many_mappings_goes_in_steps`),
+`check_mappings` after every call of every host test (rings, pools, page
+tables, heads and charges agree), four loom models (`DELETE` in steps
+against `MAP`, against `REVOKE`, against the domain's end, against
+`DESTROY`), the system-call fuzzer with three records a page and one mapping
+a hold, and the `heap` program on both architectures (a domain mapped into
+until its budget of 40 pages cannot pay, ended with every mapping; a
+capability mapped 300 times, deleted).
 
 ### Measured at L2 step 1 (2026-12-15)
 
@@ -355,6 +446,30 @@ are no timing reference; the large gain at 8 cores there was not explained
 (the global linear entries are the likely cause, since they are the only
 x86-only change) and has not been measured on a real machine. The cost the
 change was expected to add, one load a kernel entry, does not show.
+
+### Measured at L2 step 2 (2026-12-15)
+
+Master (`fabd6a2`, step 1) against step 2, alternating, new run second each
+time; medians of 5 (host IPC bench) and of 3 (`arm-hvf-8-scale`, debug
+kernels, a busy Apple host). Ops/s a core at 1 / 8 cores.
+
+| Measure | master | step 2 |
+|---|---|---|
+| `cargo bench ... ipc_round_trip`, ns (host, fake machine) | 231.2 (228.5 to 235.6) | 235.8 (231.9 to 237.1), +2.0% |
+| IPC round trip | 94909 / 54863 | 92879 / 54559 |
+| `ALLOCATE` 16 pages, own domain | 22449 / 2210 | 22852 / 2470 |
+| `ALLOCATE` 512 pages, own domain | 2299 / 671 | 2555 / 662 |
+| map and delete, own domain | 20107 / 1574 | 20495 / 1655 |
+| map and delete, one domain | 20149 / 1252 | 20454 / 1350 |
+| create, start and destroy a domain (1 core) | 878 | 898 |
+| derive, send and revoke a session | 10215 / 824 | 10845 / 899 |
+
+Map and delete is no slower with a record on three rings than with a slot of
+an array (the array was searched at each unmap). The IPC path was not
+touched; the host bench's 2% and the 1-core `scale` figure (-2.1%, two of
+three runs) are at the edge of the runs' spread and were not explained. The
+x86-64 figures under QEMU's emulation were not taken this time: they are no
+timing reference (see step 1).
 
 ## 5. Capability spaces
 
@@ -457,7 +572,7 @@ section 13.
 | Stage | What | Follows | Gets |
 |---|---|---|---|
 | L1 | Kernel memory grows from sandbox memory; one account (3) | **built** | budgets cover what they pay for |
-| L2 | **not built; see 4.4** List trees, stepped free and `MAP`, mapping records, page-table count, loader, heap and image limits (4) | L1; before locking stage 4, so that domain locks are written once, for the stepped form | **all of RAM usable** |
+| L2 | **steps 1 and 2 of 4 built (page-table count, mapping records and the stepped `DELETE`); see 4.4** List trees, stepped free and `MAP`, mapping records, page-table count, loader, heap and image limits (4) | L1; before locking stage 4, so that domain locks are written once, for the stepped form | **all of RAM usable** |
 | L3 | IPC takes the world mark; exclusive drops the tables | part of locking stage 2 | domains no longer tied to lock guards |
 | L4 | IPC state in objects; thread records, run queues, timers, lists (6) | locking stage 3 (ids from frame numbers) | threads, endpoints and the rest unlimited |
 | L5 | Domain records, TLB tags, shootdown sets; admission bound (6, 7) | locking stage 4 | |

@@ -116,6 +116,9 @@ impl Driver {
             processes: Vec::new(),
             caller: Rc::new(Cell::new(0)),
         };
+        // Few mapping records a page, so that pages of them come and go and
+        // a full one is common. Set before the first record is made.
+        d.scheduler.global().records.per_page = 3;
         let endpoint = d.kept(Object::endpoint());
         let notification = d.kept(Object::notification());
         d.kernel_frames += Object::<Fake>::memory_cost(2);
@@ -150,6 +153,9 @@ impl Driver {
         // Few tables a step, so that a domain's end takes several, with a
         // thread the kernel makes for it, and other calls come in between.
         d.scheduler.global().table_step = (64, 1);
+        // A mapping a hold, so that a `DELETE` of a capability mapped twice
+        // is in steps, and other calls find it being deleted.
+        d.scheduler.global().unmap_step = (1, 1);
         d
     }
 
@@ -439,7 +445,7 @@ impl Driver {
         let ahead = self.scheduler.charged_ahead();
         let global = self.scheduler.global();
         for domain in global.domains.iter().flatten() {
-            assert_eq!(domain.charged, domain.space.table_count());
+            assert_eq!(domain.charged, domain.space.table_count() + domain.records.pages());
         }
         let mut paid = -(ahead as isize);
         let mut chunks = 0usize;

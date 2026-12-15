@@ -52,6 +52,7 @@ use allocate::Making;
 
 mod shared;
 
+mod mapping;
 mod revoke;
 use revoke::Revocation;
 
@@ -69,6 +70,7 @@ use crate::metrics::{self, Cores, Metrics, Millis};
 use crate::mm::{Kind as Access, PAGE};
 use crate::name::Name;
 use crate::object::{ChargeError, Handle, Meter, Object, Objects, Slot};
+use crate::records::{Pool, RecordId, Records};
 use crate::slots::Slots;
 use crate::space::{AddressSpace, MapError, USER_BASE, USER_END};
 use crate::sync::atomic::Ordering::{AcqRel, Acquire, Relaxed, Release};
@@ -101,13 +103,6 @@ pub const MAX_THREADS: usize = if cfg!(loom) {
 /// How many words a system call takes and returns: every call has room for
 /// eight of each, and takes the ones it needs.
 pub const WORDS: usize = 8;
-/// The most mappings a domain holds: the sixteen a program could always
-/// make, and room for the ones the kernel makes for the image and stack of a
-/// program it loads, which were pages of the address space's own before
-/// (`docs/limits.md` 4.4, step 1). Step 2 replaces the array with records.
-const MAX_MAPPINGS: usize = 16 + IMAGE_MAPPINGS;
-/// The most mappings the image and stack of a program the kernel loads take.
-const IMAGE_MAPPINGS: usize = 8;
 /// Where every domain finds a capability to its own budget, which pays for
 /// its address space and anything it allocates.
 pub const BUDGET_SLOT: usize = cap::SLOTS - 1;
@@ -325,6 +320,7 @@ fn status_of(error: cap::Error) -> u64 {
         cap::Error::NoCapability => status::NO_CAPABILITY,
         cap::Error::Occupied => status::OCCUPIED,
         cap::Error::OutOfRange => status::INVALID,
+        cap::Error::Deleting => status::GONE,
     }
 }
 
@@ -371,27 +367,10 @@ pub enum State {
     Stopping(ThreadId),
 }
 
-/// What a mapping goes with, besides its domain.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Tie {
-    /// Made through this capability of the domain's own table: deleting it, or
-    /// moving it away, removes the mapping.
-    Capability(u64),
-    /// Made by `MAP_INTO` in another domain, derived from a capability of the
-    /// mapper's: it is as a child of that one, which no table holds. It holds
-    /// the parent's id (`None` once there is none): deleting the parent moves
-    /// it up, `REVOKE` of an ancestor removes it, and so does the domain's end.
-    Derived(Option<u64>),
-}
-
-/// Shared memory mapped through a capability.
-#[derive(Clone, Copy)]
-pub struct Mapping {
-    pub address: usize,
-    pub pages: usize,
-    pub object: ObjectId,
-    pub tie: Tie,
-}
+pub use mapping::{UNMAP_BATCH, UNMAP_PAGES};
+#[cfg(any(test, feature = "fake"))]
+pub use mapping::{Mapping, Tie};
+use mapping::{Allowance, Bond, Deletion};
 
 /// What belongs to a domain apart from its capabilities and its threads:
 /// its address space and what pays for it. Under the global lock.
@@ -399,10 +378,14 @@ pub struct DomainState<H: Host> {
     pub name: Name,
     /// Pays for its address space; holds a reference.
     pub budget: ObjectId,
-    /// How much of the budget its address space uses.
+    /// How much of the budget it uses itself: its page tables and its pages
+    /// of mapping records.
     pub charged: usize,
     pub space: AddressSpace<H>,
-    pub mappings: [Option<Mapping>; MAX_MAPPINGS],
+    /// Its mappings (`records`, the `DOMAIN` ring: what its threads mapped,
+    /// what others mapped into it, and what its image and stack were loaded
+    /// into), and the pages their records are in, which its budget pays for.
+    pub records: Pool<H>,
     /// It has been ended, but a thread of it still runs on some core, so its
     /// address space stays until the last of them has stopped (see
     /// `Locked::end`). Its capabilities are gone and no new thread is made.
@@ -711,6 +694,12 @@ pub struct Global<H: Host> {
     /// What every capability, in a table or held by the kernel, was derived
     /// from. It has a node exactly where there is a capability.
     tree: Derivations,
+    /// Every mapping's record (`mapping`).
+    pub records: Records<H>,
+    /// Per node of the tree: the first mapping its capability's holder made
+    /// through it, and the first made from it into another domain
+    /// (`mapping::OWN`, `mapping::DERIVED`). Both empty for a free node.
+    heads: [[Option<RecordId>; 2]; PLACES],
     /// Per domain slot: how many domains have used it, counting the one there.
     /// A domain capability names the slot and this number.
     domain_generation: [u64; MAX_DOMAINS],
@@ -718,7 +707,7 @@ pub struct Global<H: Host> {
     cores: usize,
     /// For each endpoint slot: how many capabilities, in any table, name it
     /// with the `RECEIVE` right. Kept exactly: every place a capability is put
-    /// in a table (`note_received`) and every deletion (`delete_capability`)
+    /// in a table (`note_received`) and every deletion (`delete_finish`)
     /// updates it. They run with the world lock held, and a count changes only
     /// with the table of the capability held too, except by a call that holds
     /// it shared: that is `CREATE`, whose endpoint is new and not yet anyone's
@@ -752,6 +741,10 @@ pub struct Global<H: Host> {
     /// How much one step of freeing an address space does (`TABLE_STEP`);
     /// tests make it small, so that a small space takes many steps.
     pub table_step: (usize, usize),
+    /// How many mappings, and how many pages, one hold of the lock unmaps
+    /// before it begins no further mapping: `(UNMAP_BATCH, UNMAP_PAGES)`. A
+    /// test or a fuzzer may make it small.
+    pub unmap_step: (usize, usize),
 }
 
 /// The derivation tree: a node for each place a capability can be.
@@ -841,6 +834,8 @@ macro_rules! scheduler_body {
                 domains: [const { None }; MAX_DOMAINS],
                 objects: Objects::new(),
                 tree: Tree::new(),
+                records: Records::new(),
+                heads: [[None; 2]; PLACES],
                 domain_generation: [0; MAX_DOMAINS],
                 cores: 1,
                 receivers: [const { Counter::new(0) }; ENDPOINTS],
@@ -853,6 +848,7 @@ macro_rules! scheduler_body {
                 pending: [None; MAX_THREADS],
                 orphans: false,
                 table_step: TABLE_STEP,
+                unmap_step: (UNMAP_BATCH, UNMAP_PAGES),
             }),
             endpoint_slots: Slots::new(),
             notification_slots: Slots::new(),
@@ -1064,10 +1060,11 @@ impl<H: Host> Scheduler<H> {
         let mut slow = self.lock_slow(None);
         let locked = slow.view();
         // Each in place: a whole array of these, built first, is kilobytes of
-        // stack.
+        // stack. A domain's records go with it, all at once.
         for domain in &mut locked.g.domains {
             *domain = None;
         }
+        locked.g.heads.fill([None; 2]);
         locked.g.objects.clear();
         self.endpoint_slots.clear();
         self.notification_slots.clear();
@@ -1200,7 +1197,7 @@ impl<H: Host> Scheduler<H> {
         locked.note_received(&capability);
         let parent = slot_place(from, slot as usize);
         let there = (0..cap::SLOTS as u64)
-            .find(|&s| locked.tables[to].get(s).is_err())
+            .find(|&s| locked.tables[to].peek(s as usize).is_none())
             .expect("room");
         locked
             .install_at(to, there as usize, capability, Some(parent))
@@ -1682,7 +1679,14 @@ impl<H: Host> Scheduler<H> {
 
     /// The capability in slot `slot` of domain `d`, if there is one.
     pub fn capability_of(&self, d: usize, slot: u64) -> Option<Capability> {
-        self.table(d).get(slot).ok()
+        self.table(d).peek(usize::try_from(slot).ok()?)
+    }
+
+    /// Every mapping of domain `d`, with what it goes with. For tests.
+    #[cfg(any(test, feature = "fake"))]
+    pub fn mappings(&self, d: usize) -> Vec<Mapping> {
+        let mut slow = self.lock_slow(None);
+        slow.view().mappings(d)
     }
 
     /// Whether some thread waits for a deadline, so that it will be woken
@@ -2355,6 +2359,8 @@ impl<H: Host> Scheduler<H> {
         let mut slow = self.lock_slow(None);
         let locked = slow.view();
         locked.check_tree();
+        #[cfg(any(test, feature = "fake"))]
+        locked.check_mappings();
         let state = |reply: Slot| self.reply_object(reply).state();
         let slot_of = |reply: ObjectId| match locked.g.objects.get(reply) {
             Some(Object::Reply(slot)) => *slot,
@@ -2713,9 +2719,7 @@ impl<H: Host> Locked<'_, '_, H> {
     /// The capability that is at `place`, if there is one.
     fn capability_at(&self, place: usize) -> Option<Capability> {
         if place < TABLE_PLACES {
-            self.tables[place / cap::SLOTS]
-                .get((place % cap::SLOTS) as u64)
-                .ok()
+            self.tables[place / cap::SLOTS].peek(place % cap::SLOTS)
         } else if place < TABLE_PLACES + MAX_DOMAINS {
             self.g.domains[place - TABLE_PLACES].as_ref()?.handler
         } else {
@@ -2724,6 +2728,7 @@ impl<H: Host> Locked<'_, '_, H> {
     }
 
     /// The id of the capability the one at `place` was derived from.
+    #[cfg(any(test, feature = "fake"))]
     fn parent_id(&self, place: usize) -> Option<u64> {
         let parent = self.g.tree.parent(self.g.tree.node(place)?)?;
         Some(self.capability_at(self.g.tree.at(parent)?)?.id)
@@ -2880,18 +2885,18 @@ impl<H: Host> Locked<'_, '_, H> {
                 Some(Object::Memory {
                     pages: list,
                     budget: Some(b),
+                    mapped: None,
                 })
             });
             let Ok(handle) = made else {
                 return Err("out of memory or over its budget");
             };
             let object = handle.keep();
-            let mapped = self.map_object(d, object, at, kind, Tie::Derived(None));
+            let mapped = self.map_object(d, object, at, kind, Bond::Nothing);
             // The mapping holds it now, or nothing does and it goes.
             self.release(object);
             mapped.map_err(|status| match status {
                 status::BAD_ADDRESS => "segments share a page",
-                status::FULL => "too many segments",
                 _ => "out of memory or over its budget",
             })?;
             done += count;
@@ -2941,7 +2946,7 @@ impl<H: Host> Locked<'_, '_, H> {
             budget,
             charged,
             space,
-            mappings: [None; MAX_MAPPINGS],
+            records: Pool::new(),
             ending: false,
             finish: None,
             object,
@@ -3065,8 +3070,17 @@ impl<H: Host> Locked<'_, '_, H> {
         if let Some(handler) = self.g.domains[d].as_mut().and_then(|d| d.handler.take()) {
             self.drop_handler(domain_handler_place(d), handler);
         }
+        // Its capabilities are of no use from here on, and those with nothing
+        // mapped that stands in their way go now. The others are being
+        // deleted, and go in the steps that free the domain
+        // (`free_domain_step`), which remove its mappings first.
         for slot in 0..cap::SLOTS {
-            self.delete_capability(d, slot);
+            if self.tables[d].peek(slot).is_some() {
+                self.tables[d].set_deleting(slot);
+                if self.blocking(d, slot).is_none() {
+                    self.delete_finish(d, slot);
+                }
+            }
         }
         // What still lives is held by a core. Step 3.
         let mut others = false;
@@ -3126,18 +3140,20 @@ impl<H: Host> Locked<'_, '_, H> {
             // Its tables may be active here, and are about to be freed.
             H::deactivate_paging();
         }
-        let mut unmapped = 0;
-        loop {
-            let domain = self.domain(d);
-            let Some(k) = domain.mappings.iter().position(Option::is_some) else {
-                break;
-            };
-            if unmapped >= PageList::<H>::MAX {
+        // Its mappings, along its own ring; then what is left of its
+        // capabilities, which nothing of its own is mapped through any more.
+        let mut allowance = Allowance::new(self.g.unmap_step);
+        while let Some(record) = self.domain(d).records.first {
+            if allowance.spent() {
                 return Freed::More;
             }
-            unmapped += domain.mappings[k].expect("found above").pages;
             // Out of every core's reach before the memory can be freed.
-            self.unmap_mapping(d, k);
+            allowance.took(self.unmap_record(record));
+        }
+        for slot in 0..cap::SLOTS {
+            if !self.delete_within(d, slot, &mut allowance) {
+                return Freed::More;
+            }
         }
         let (look, most) = self.g.table_step;
         let domain = self.domain(d);
@@ -3386,7 +3402,10 @@ impl<H: Host> Locked<'_, '_, H> {
             call::CONTEXT_SET => self.context_set(t, d, a, b, c),
             call::CONTEXT_BIND => self.context_bind(d, a, b),
             call::DOMAIN_CEILING => self.domain_ceiling(d, a, b),
-            call::DELETE => self.delete(d, a),
+            call::DELETE => match self.delete(t, d, a) {
+                Ok(reply) => reply,
+                Err(flow) => break 'call Err(flow),
+            },
             call::DERIVE => self.derive_capability(d, a, b, c, args[3]),
             // A call that does not exist, or no longer does, is an error the
             // caller can handle, not a fault: a program built for a newer
@@ -3515,7 +3534,7 @@ impl<H: Host> Locked<'_, '_, H> {
             .ok()
             .filter(|&slot| slot < cap::SLOTS)
             .ok_or(status::INVALID)?;
-        if self.tables[e].get(there as u64).is_ok() {
+        if self.tables[e].peek(there).is_some() {
             return Err(status::OCCUPIED);
         }
         let capability = self.derived(d, here, keep, badge)?;
@@ -3736,8 +3755,9 @@ impl<H: Host> Locked<'_, '_, H> {
     /// agreed to, in the slots of `accept`, and returns the slots word they
     /// land in: the position of each is the one it had in the message, and its
     /// slot is `accept.base` more. With `MOVE` the capability
-    /// itself changes hands, keeping its place in the tree, and mappings made
-    /// through it are removed; otherwise a child of it is made.
+    /// itself changes hands, keeping its place in the tree, and what the
+    /// sender mapped through it stays below it there, as what `MAP_INTO`
+    /// derived from it does; otherwise a child of it is made.
     fn transfer(&mut self, from: usize, to: usize, accept: Window, parcel: &Parcel) -> u64 {
         let moving = parcel.info & info::MOVE != 0;
         let mut landed = [None; CAPS];
@@ -3748,7 +3768,9 @@ impl<H: Host> Locked<'_, '_, H> {
                 .expect("checked by can_take");
             let here = slot_place(from, transfer.slot as usize);
             let capability = if moving {
-                self.unmap_through(from, source.id);
+                // What the sender mapped through it stays mapped, and goes
+                // with the capability from now on (`leave_mapped`).
+                self.leave_mapped(here);
                 // Moved, not made or deleted: a `RECEIVE` capability stays
                 // counted, and the endpoint never sees a moment with none.
                 self.tables[from].remove(transfer.slot as usize);
@@ -3783,7 +3805,7 @@ impl<H: Host> Locked<'_, '_, H> {
     fn map(&mut self, d: usize, slot: u64, address: u64) -> Reply {
         let capability = self.capability(d, slot, rights::READ, is_memory::<H>)?;
         let asked = capability.rights & (rights::READ | rights::WRITE);
-        self.map_memory(d, d, capability, address, asked)
+        self.map_memory(d, d, slot, capability, address, asked)
     }
 
     /// `MAP_INTO`: maps the memory in slot `memory` of domain `d` into the
@@ -3799,7 +3821,7 @@ impl<H: Host> Locked<'_, '_, H> {
         if capability.rights & asked != asked {
             return Err(status::NOT_PERMITTED);
         }
-        self.map_memory(d, e, capability, address, asked)?;
+        self.map_memory(d, e, memory, capability, address, asked)?;
         self.s.metrics.mapped_into(e);
         DONE
     }
@@ -3811,6 +3833,7 @@ impl<H: Host> Locked<'_, '_, H> {
         &mut self,
         d: usize,
         e: usize,
+        slot: u64,
         capability: Capability,
         address: u64,
         asked: Rights,
@@ -3848,75 +3871,14 @@ impl<H: Host> Locked<'_, '_, H> {
             Access::ReadOnly
         };
 
-        let tie = if d == e {
-            Tie::Capability(capability.id)
+        let place = slot_place(d, slot as usize);
+        let bond = if d == e {
+            Bond::Own(place)
         } else {
-            Tie::Derived(Some(capability.id))
+            Bond::Derived(place)
         };
-        self.map_object(e, capability.object, address, kind, tie)?;
+        self.map_object(e, capability.object, address, kind, bond)?;
         DONE
-    }
-
-    /// Maps every page of the memory object `id` into domain `e` at `address`,
-    /// which the caller has checked, as `kind`, and records the mapping, which
-    /// holds a reference to the object. The page tables come out of the budget
-    /// of `e`. Nothing is left mapped, and no mapping recorded, on failure;
-    /// tables made on the way stay, charged.
-    fn map_object(
-        &mut self,
-        e: usize,
-        id: ObjectId,
-        address: usize,
-        kind: Access,
-        tie: Tie,
-    ) -> Result<(), u64> {
-        let object = self.g.objects.get(id).ok_or(status::NO_CAPABILITY)?;
-        let pages = object.page_count();
-        let budget = self.g.domains[e].as_ref().expect("no such domain").budget;
-        // Each new page table is a page.
-        let left = self.g.objects.left(budget);
-        let domain = self.g.domains[e].as_mut().expect("no such domain");
-        let free = domain
-            .mappings
-            .iter()
-            .position(Option::is_none)
-            .ok_or(status::FULL)?;
-        // New page tables come out of its budget.
-        let before = domain.space.table_count();
-        domain.space.set_limit(before + left);
-        let mut failed = None;
-        for k in 0..pages {
-            let frame = object.page_address(k);
-            if matches!(kind, Access::Code) {
-                // The memory was written as data: the instruction side must
-                // see that before anything can run it.
-                H::with_window(0, frame, |page| H::sync_code(page as usize, PAGE));
-            }
-            if let Err(error) = domain.space.write_shared(address + k * PAGE, frame, kind) {
-                domain.space.unmap_range(address, k);
-                failed = Some(match error {
-                    MapError::NoMemory => status::NO_MEMORY,
-                    MapError::Taken => status::BAD_ADDRESS,
-                });
-                break;
-            }
-        }
-        domain.space.publish();
-        let used = domain.space.table_count() - before;
-        domain.charged += used;
-        assert!(self.g.objects.charge(budget, used), "budget overdrawn");
-        if let Some(status) = failed {
-            return Err(status);
-        }
-        let domain = self.g.domains[e].as_mut().expect("no such domain");
-        domain.mappings[free] = Some(Mapping {
-            address,
-            pages,
-            object: id,
-            tie,
-        });
-        self.g.objects.hold(id);
-        Ok(())
     }
 
     /// A new capability for the object of the one in `slot`, with the rights
@@ -3966,15 +3928,6 @@ impl<H: Host> Locked<'_, '_, H> {
         source
             .derive_badged(self.s.next_id(), keep, badge)
             .ok_or(status::NOT_PERMITTED)
-    }
-
-    /// Drops the capability in `slot`. What was derived from it stays, as if
-    /// derived from its parent; the object goes if nothing else refers to it,
-    /// and what it was charged goes back to its budget.
-    fn delete(&mut self, d: usize, slot: u64) -> Reply {
-        self.tables[d].get(slot).map_err(status_of)?;
-        self.delete_capability(d, slot as usize);
-        Ok(Some(short([status::OK, 0, 0, 0])))
     }
 
     /// Charges `budget` for `cost` pages, then creates the object `make`
@@ -4045,124 +3998,6 @@ impl<H: Host> Locked<'_, '_, H> {
                 self.s.ended(sender, &How::Wake(short([status::GONE, 0, 0, 0])));
             }
         }
-    }
-
-    /// Removes the capability in `slot` of domain `d`, if any. What was derived
-    /// from it becomes its parent's, so this takes time in the number of its
-    /// children, and otherwise in the fixed tables.
-    fn delete_capability(&mut self, d: usize, slot: usize) {
-        let place = slot_place(d, slot);
-        let parent = self.parent_id(place);
-        let Some(capability) = self.tables[d].remove(slot) else {
-            return;
-        };
-        self.g.tree.remove(place);
-        self.unmap_through(d, capability.id);
-        match capability.kind {
-            Kind::Interrupt => self.unbind_through(capability.slot, capability.id),
-            Kind::Ports => self.note_ports(d, capability.kind),
-            // The last capability to device memory takes every mapping of it
-            // with it, `MAP_INTO`'s in other domains among them.
-            Kind::DeviceMemory => {
-                if !self.tables.iter().any(|t| t.holds(capability.object)) {
-                    for e in 0..MAX_DOMAINS {
-                        self.unmap_where(e, |m| m.object == capability.object);
-                    }
-                }
-            }
-            _ => {}
-        }
-        for domain in self.g.domains.iter_mut().flatten() {
-            for mapping in domain.mappings.iter_mut().flatten() {
-                if mapping.tie == Tie::Derived(Some(capability.id)) {
-                    mapping.tie = Tie::Derived(parent);
-                }
-            }
-        }
-
-        // A thread waiting on an object its domain no longer holds would wait
-        // forever. It leaves the queue before the object can go: a waiter's
-        // domain holds a capability, so the object outlives the waiter until
-        // here. What it waits for is read from where it waits, which says the
-        // same as its state does and cannot change under this. A sender also
-        // leaves when the capability it sends through goes, even if its domain
-        // holds another to the same endpoint: its message carries this one's
-        // badge, which must not be delivered once the capability is revoked.
-        let s = self.s;
-        for t in threads_of(s, d) {
-            // A faulted thread's wait is on its handler, not on anything
-            // its domain holds.
-            if s.thread(t).fault.is_some() {
-                continue;
-            }
-            let Some(wait) = s.threads.wait(t) else {
-                continue;
-            };
-            let holds = self.tables[d].holds(capability.object);
-            let waits_here = match (wait.on, capability.kind) {
-                (Queued::Senders, Kind::Endpoint) => {
-                    wait.slot == capability.slot
-                        && (!holds || self.s.threads.parcel(t).via == capability.id)
-                }
-                // A receiver needs a capability that lets it receive, not just
-                // one to the same endpoint: it must not outlive the last.
-                (Queued::Receivers, Kind::Endpoint) => {
-                    wait.slot == capability.slot
-                        && !self.tables[d]
-                            .iter()
-                            .any(|(_, c)| c.object == capability.object && c.rights & rights::RECEIVE != 0)
-                }
-                (Queued::Waiters, Kind::Notification) => !holds && wait.slot == capability.slot,
-                _ => false,
-            };
-            if waits_here {
-                self.s.cancel(
-                    t,
-                    Some(wait.epoch),
-                    Filter::Any,
-                    &How::Wake(short([status::GONE, 0, 0, 0])),
-                );
-            }
-        }
-        // The last capability to receive from an endpoint closes it, waking
-        // every sender and caller still queued.
-        self.note_unreceived(&capability);
-        // The last capability to a reply object: whoever waits on it, to be
-        // armed or answered, will wait for ever.
-        if capability.kind == Kind::Reply && self.g.objects.references(capability.object) == 1 {
-            self.drop_reply(capability.slot);
-        }
-        // A dead capability holds nothing.
-        if capability.kind != Kind::Dead {
-            self.release(capability.object);
-        }
-    }
-
-    /// Removes every mapping domain `d` made through the capability `id`.
-    fn unmap_through(&mut self, d: usize, id: u64) {
-        self.unmap_where(d, |m| m.tie == Tie::Capability(id));
-    }
-
-    /// Removes every mapping of domain `d` that `gone` picks.
-    fn unmap_where(&mut self, d: usize, gone: impl Fn(&Mapping) -> bool) {
-        for k in 0..MAX_MAPPINGS {
-            let Some(domain) = self.g.domains[d].as_ref() else {
-                return;
-            };
-            if domain.mappings[k].is_some_and(|m| gone(&m)) {
-                self.unmap_mapping(d, k);
-            }
-        }
-    }
-
-    /// Removes mapping `k` of domain `d`, which it has.
-    fn unmap_mapping(&mut self, d: usize, k: usize) {
-        let domain = self.domain(d);
-        let mapping = domain.mappings[k].take().expect("a mapping");
-        domain.space.unmap_range(mapping.address, mapping.pages);
-        // Before the pages can be freed, no core may still reach them.
-        self.shootdown(d);
-        self.release(mapping.object);
     }
 
     /// The reply object goes: a server that waits to receive with it is told,

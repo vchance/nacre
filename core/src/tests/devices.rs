@@ -382,12 +382,10 @@ fn deleting_the_last_capability_to_device_memory_unmaps_it_everywhere() {
     assert!(w.entry(w.p, AT).is_none());
     let before = w.rig.world.unmapped().len();
     let used = |w: &World| {
-        let global = w.rig.scheduler.global();
-        global
-            .domains
-            .iter()
-            .flatten()
-            .flat_map(|d| d.mappings.iter().flatten())
+        let s = &w.rig.scheduler;
+        let all: Vec<_> = (0..crate::scheduler::MAX_DOMAINS).flat_map(|d| s.mappings(d)).collect();
+        let global = s.global();
+        all.iter()
             // Not what the programs themselves were loaded into.
             .filter(|m| matches!(global.objects.get(m.object), Some(crate::object::Object::DeviceMemory { .. })))
             .count()
@@ -398,6 +396,55 @@ fn deleting_the_last_capability_to_device_memory_unmaps_it_everywhere() {
     assert!(w.rig.world.unmapped().len() > before, "with a shootdown");
     // And the range is free again.
     w.memory(DEVICE, 2);
+    w.rig.check();
+}
+
+/// The same with many mappings, which one hold does not remove: the last
+/// capability is being deleted while the mappings of the device, in whatever
+/// domain, go a bounded number a hold (`docs/realtime.md` section 7).
+#[test]
+fn the_last_capability_to_device_memory_with_many_mappings_goes_in_steps() {
+    use crate::scheduler::UNMAP_BATCH;
+    let mut w = world();
+    let memory = w.memory(DEVICE, 1);
+    let child = w.ok(call::DOMAIN_CREATE, [B, 0, 0, 0]);
+    let n = 3 * UNMAP_BATCH + 2;
+    for k in 0..n as u64 {
+        let at = AT + k * PAGE as u64;
+        w.ok(call::MAP_INTO, [child, memory, at, abi::access::READ_WRITE]);
+    }
+    let used = |w: &World| {
+        let s = &w.rig.scheduler;
+        let all: Vec<_> = (0..crate::scheduler::MAX_DOMAINS).flat_map(|d| s.mappings(d)).collect();
+        let global = s.global();
+        all.iter()
+            .filter(|m| matches!(global.objects.get(m.object), Some(crate::object::Object::DeviceMemory { .. })))
+            .count()
+    };
+    assert_eq!(used(&w), n);
+    w.rig.paused = true;
+    assert_eq!(w.rig.call(w.p, call::DELETE, [memory, 0, 0, 0]), Outcome::Blocked);
+    let mut holds = 1;
+    loop {
+        let (left, shot) = (used(&w), w.rig.world.unmapped().len());
+        assert!(left < n, "a hold removes some");
+        // The device is still claimed while its last capability is going.
+        w.rig.check();
+        let outcome = w.rig.step(w.p);
+        holds += 1;
+        let gone = left - used(&w);
+        assert!(gone <= UNMAP_BATCH, "a hold removed {gone} mappings");
+        assert_eq!(w.rig.world.unmapped().len() - shot, gone);
+        if outcome != Outcome::Blocked {
+            assert_eq!(outcome, Outcome::Reply(OK));
+            break;
+        }
+    }
+    assert_eq!(holds, n.div_ceil(UNMAP_BATCH));
+    assert_eq!(used(&w), 0);
+    w.rig.paused = false;
+    // The range is free again.
+    w.memory(DEVICE, 1);
     w.rig.check();
 }
 
