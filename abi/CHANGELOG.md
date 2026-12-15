@@ -7,6 +7,27 @@ meaning of an argument, a result or a status bumps the major version; one that
 adds a call or a feature bit bumps the minor version. `call::VERSION` reports
 both. Call numbers are never reused.
 
+## 2.1 (2026-12-15): a budget counts pages only
+
+Why: kernel memory (page tables, object chunks, page lists) came from a pool
+much smaller than the sandbox, while a budget was sized by the sandbox, so a
+budget with pages left could find the pool empty (`docs/limits.md` 1.3). The
+fix of "kernel pages" in a second currency is gone: kernel memory grows from
+sandbox memory, one account (`docs/limits.md` 3).
+
+Changed, no argument or result moves:
+
+- `SPLIT` takes pages only. The new budget no longer gets a share of "kernel
+  pages", and there are none to run out of. Every page a budget holds is
+  spendable on memory objects, page tables and kernel objects alike.
+- A budget with pages left is not refused a frame for them while the machine
+  has free memory; `NO_MEMORY` still means the budget or the machine is out.
+- The root budget is the sandbox's free pages less a reserve of 32 (the
+  devices' slots).
+
+Programs that ran under 2.0 run unchanged; they may split smaller budgets than
+before. `user` checks `minor >= 2.0`'s minor, so it still starts on 2.0 kernels.
+
 ## 2.0 (2026-12-15): the caller names the destination slot
 
 Why: the kernel put every new capability in the lowest free slot of the

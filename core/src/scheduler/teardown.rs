@@ -425,10 +425,6 @@ impl<H: Host> Locked<'_, '_, H> {
                     account.left, account.total,
                     "a destroyed budget did not get its pages back"
                 );
-                assert_eq!(
-                    account.kernel_left, account.kernel_total,
-                    "a destroyed budget did not get its kernel pages back"
-                );
                 // Every `DESTROY` of it, and of nothing else, is done.
                 for t in 0..MAX_THREADS {
                     let works = s.thread(t).work == Some(Work::Destroy(id));

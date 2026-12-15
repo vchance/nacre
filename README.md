@@ -280,9 +280,9 @@ Every program the root task starts gets a budget of 1024 pages in capability
 slot 31 (the root task's holds all free memory). Its page
 tables, code, stack and every memory object it allocates are charged to it and
 refunded when freed; `split` carves out a smaller budget to hand on. Running
-out returns an error. Page tables, kernel objects and page lists come from the
-kernel pool, which is small, so a budget also limits how many of its pages may
-be those; `split` shares that limit out too (`docs/limits.md` 1.3).
+out returns an error. Page tables, kernel objects and page lists are paid for
+from the same pages; the kernel takes their frames from a small floor and then
+from sandbox memory (`docs/limits.md` 3).
 
 `DESTROY` (35, `docs/teardown.md`) destroys a budget, the budgets split from
 it and everything they paid for: domains, threads, objects, memory wherever it

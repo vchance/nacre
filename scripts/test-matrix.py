@@ -725,6 +725,7 @@ def check(text, cores, arm=False):
         "no direct map: sandbox frame ",
         "unmapped in the kernel half; kernel pool ",
         "kernel pool: at most ",
+        "kernel memory grows: sandbox frame ",
         "consumer: received 12 messages through the ring",
         "producer: all 12 delivered",
         "[kernel] consumer killed: Memory { address: 400010000000",
@@ -735,7 +736,7 @@ def check(text, cores, arm=False):
         "fuzzer: survived",
         "allocating after: answered",
         "fuzzer: a call that does not exist is invalid",
-        "version: 2.0 features 0x3f",
+        "version: 2.1 features 0x3f",
         # A fault handler maps the missing page and resumes, then ends it.
         "root: lazy: mapped the page it wrote to and resumed it",
         "lazy: the page is here, and holds 42",

@@ -63,12 +63,9 @@ pub mod call {
     /// this one, in slot `destination`.
     /// The new capability has the source's rights and `rights::DESTROY`: the one
     /// who splits a budget off may destroy it. `FULL` past `budget::MAX_DEPTH`.
-    /// The new budget also takes a share of the caller's kernel pages, how many
-    /// of its pages may be page tables, kernel objects and page lists: the same
-    /// share as of the pages, but at least an eighth of `pages` and at least 64
-    /// (for that minimum, never more than `pages`, nor than half of what the
-    /// source has left). A budget with
-    /// none left answers `NO_MEMORY` to what needs one.
+    /// A budget counts pages only: page tables, kernel objects and page lists
+    /// are paid for from the same pages as memory objects (version 2.1; before
+    /// it a share of "kernel pages" went with the pages).
     pub const SPLIT: u64 = 9;
     /// (budget, kind: one of `super::kind`, destination): a new object of that
     /// kind, in slot `destination`.
@@ -314,7 +311,7 @@ pub mod sched {
 /// The ABI version this interface describes. The kernel reports it with
 /// `call::VERSION`.
 pub const VERSION_MAJOR: u64 = 2;
-pub const VERSION_MINOR: u64 = 0;
+pub const VERSION_MINOR: u64 = 1;
 
 /// Bits of the feature bitmap `call::VERSION` returns, for parts of the
 /// interface a kernel may or may not have. A bit is never reused.

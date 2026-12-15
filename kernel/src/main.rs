@@ -7,6 +7,7 @@ mod fault;
 mod frames;
 mod irq;
 mod kmain;
+mod linear;
 mod machine;
 mod mm;
 mod percore;

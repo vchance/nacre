@@ -44,7 +44,7 @@ struct Page([u8; PAGE]);
 
 thread_local! {
     /// Where physical address 0 is, the sandbox allocator and the kernel pool's.
-    static MACHINE: Cell<Option<(usize, &'static FrameAllocator, &'static FrameAllocator)>> = const { Cell::new(None) };
+    static MACHINE: Cell<Option<MachineParts>> = const { Cell::new(None) };
     /// The ranges `sync_code` was called for.
     static SYNCED: RefCell<Vec<(usize, usize)>> = const { RefCell::new(Vec::new()) };
     /// What the scheduler asked the host to do, for tests to look at.
@@ -58,6 +58,20 @@ thread_local! {
     /// What happens in the next `ALLOCATE` window (`Host::allocation_filled`).
     static IN_WINDOW: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
 }
+
+/// Where physical address 0 is, the sandbox allocator, the kernel pool's, and
+/// the sandbox frames the kernel has mapped (`kernel_map`), shared by every
+/// thread on the machine.
+type MachineParts = (
+    usize,
+    &'static FrameAllocator,
+    &'static FrameAllocator,
+    &'static Mapped,
+);
+
+/// The sandbox frames mapped in the kernel's half, as the real kernel's tables
+/// say it: `kernel_virt` reaches them, the window refuses them.
+struct Mapped(std::sync::Mutex<BTreeSet<usize>>);
 
 /// The fake machine's windows: the kernel reaches a sandbox frame only through
 /// one, one frame per slot at a time.
@@ -167,6 +181,19 @@ pub struct World {
 pub const DEFAULT_POOL: usize = 64;
 
 fn allocator(base: usize, frames: usize, class: Class) -> &'static FrameAllocator {
+    covering(base, frames, base, frames, class)
+}
+
+/// An allocator whose bitmap covers `frames` frames from `base` and has
+/// `free` frames from `start` free: the kernel pool covers all memory, so that
+/// it can take frames from the sandbox, and has only its own free at first.
+fn covering(
+    base: usize,
+    frames: usize,
+    start: usize,
+    free: usize,
+    class: Class,
+) -> &'static FrameAllocator {
     let mut extents = Extents::new();
     extents.add(base, base + frames * PAGE);
     let words: &'static [AtomicU64] =
@@ -177,7 +204,7 @@ fn allocator(base: usize, frames: usize, class: Class) -> &'static FrameAllocato
         );
     let allocator = std::boxed::Box::leak(std::boxed::Box::new(FrameAllocator::new(class)));
     allocator.install(&extents, words);
-    allocator.add(base, base + frames * PAGE);
+    allocator.add(start, start + free * PAGE);
     allocator
 }
 
@@ -193,9 +220,14 @@ impl World {
         assert!(MACHINE.get().is_none(), "one machine per thread");
         let memory: Vec<Page> = (0..frames + pool).map(|_| Page([0xa5; PAGE])).collect();
         let sandbox = allocator(0, frames, Class::Sandbox);
-        let kernel = allocator(frames * PAGE, pool, Class::Kernel);
+        // The kernel's bitmap covers all memory: it takes sandbox frames when
+        // its own pool is out. Page 0 is never a frame (`Extents::add`), so
+        // the sandbox's first frame is not the kernel's to take either.
+        let kernel = covering(0, frames + pool, frames * PAGE, pool, Class::Kernel);
         let base = memory.as_ptr() as usize;
-        MACHINE.set(Some((base, sandbox, kernel)));
+        let mapped: &'static Mapped =
+            Box::leak(Box::new(Mapped(std::sync::Mutex::new(BTreeSet::new()))));
+        MACHINE.set(Some((base, sandbox, kernel, mapped)));
         SYNCED.with(|synced| synced.borrow_mut().clear());
         HOST.with(|host| *host.borrow_mut() = HostLog::new());
         CLOCK.set(1_000);
@@ -216,6 +248,7 @@ impl World {
             base: self._memory.as_ptr() as usize,
             sandbox: self.frames,
             kernel: self.kernel,
+            mapped: MACHINE.get().expect("no machine on this thread").3,
         }
     }
 
@@ -231,6 +264,23 @@ impl World {
 
     pub fn kernel_free_count(&self) -> usize {
         self.kernel.free_count()
+    }
+
+    /// The kernel pool is a fixed pool: it never takes sandbox frames, as it
+    /// did before `docs/limits.md` section 3.
+    pub fn fix_the_pool(&self) {
+        self.kernel.forbid_growth(true);
+    }
+
+    /// `fix_the_pool(true)` or `forbid_growth(false)`: whether the pool may
+    /// take sandbox frames.
+    pub fn forbid_growth(&self, forbid: bool) {
+        self.kernel.forbid_growth(forbid);
+    }
+
+    /// How many sandbox frames the kernel has mapped for its own use.
+    pub fn grown(&self) -> usize {
+        MACHINE.get().expect("no machine on this thread").3 .0.lock().unwrap().len()
     }
 
     /// How many frames the allocator was given.
@@ -395,6 +445,7 @@ pub struct Machine {
     base: usize,
     sandbox: &'static FrameAllocator,
     kernel: &'static FrameAllocator,
+    mapped: &'static Mapped,
 }
 
 /// A thread on a machine (`Machine::attach`), until dropped.
@@ -406,7 +457,7 @@ impl Machine {
     /// them. The thread's clock and logs are its own.
     pub fn attach(self, core: usize) -> Attached {
         assert!(MACHINE.get().is_none(), "one machine per thread");
-        MACHINE.set(Some((self.base, self.sandbox, self.kernel)));
+        MACHINE.set(Some((self.base, self.sandbox, self.kernel, self.mapped)));
         CORE.set(core);
         Attached(())
     }
@@ -455,10 +506,12 @@ impl Arch for Fake {
     const ELF_MACHINE: u16 = 183;
 
     fn with_window<R>(slot: usize, physical: usize, f: impl FnOnce(*mut u8) -> R) -> R {
-        let (base, _, kernel) = MACHINE.get().expect("no machine on this thread");
+        let (base, _, kernel, mapped) = MACHINE.get().expect("no machine on this thread");
         assert!(slot < 2, "no such window slot");
         assert!(
-            !kernel.contains(physical) && physical % PAGE == 0,
+            !kernel.contains(physical)
+                && !mapped.0.lock().unwrap().contains(&physical)
+                && physical % PAGE == 0,
             "the window is for sandbox frames: {physical:#x}"
         );
         WINDOW.with(|w| {
@@ -473,12 +526,28 @@ impl Arch for Fake {
     }
 
     fn kernel_virt(physical: usize) -> usize {
-        let (base, _, kernel) = MACHINE.get().expect("no machine on this thread");
+        let (base, _, kernel, mapped) = MACHINE.get().expect("no machine on this thread");
         assert!(
-            kernel.contains(physical),
-            "kernel touched frame {physical:#x}, which is not in the kernel pool"
+            kernel.contains(physical) || mapped.0.lock().unwrap().contains(&physical),
+            "kernel touched frame {physical:#x}, which it does not have mapped"
         );
         base + physical
+    }
+
+    fn kernel_map(physical: usize) {
+        let (_, sandbox, kernel, mapped) = MACHINE.get().expect("no machine on this thread");
+        assert!(
+            physical % PAGE == 0 && !kernel.contains(physical) && sandbox.contains(physical),
+            "kernel_map of a frame that is not sandbox memory: {physical:#x}"
+        );
+        let new = mapped.0.lock().unwrap().insert(physical);
+        assert!(new, "frame {physical:#x} mapped in the kernel's half twice");
+    }
+
+    fn kernel_unmap(physical: usize) {
+        let (_, _, _, mapped) = MACHINE.get().expect("no machine on this thread");
+        let was = mapped.0.lock().unwrap().remove(&physical);
+        assert!(was, "frame {physical:#x} unmapped from the kernel's half but not mapped");
     }
 
     fn linear(physical: usize) -> usize {

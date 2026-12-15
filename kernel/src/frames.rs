@@ -1,11 +1,15 @@
 //! The machine's memory, from `nacre-core`, in two allocators. Sandbox memory
 //! (what programs use) is every other frame of RAM. The kernel pool (page
-//! tables, kernel objects) is a range of RAM reserved at boot, which the
-//! kernel keeps mapped; `docs/no-direct-map.md`. The bitmaps of both lie in
-//! RAM after the pool, sized at boot for the machine's memory, so nothing
-//! here has a fixed limit on it: what RAM can be used is what page table
-//! entries can name (`arch::PHYSICAL_LIMIT`), and the pool and bitmaps must
-//! lie where the kernel can map them (`MAPPABLE`).
+//! tables, kernel objects) is a range of RAM reserved at boot, the **floor**,
+//! which the kernel keeps mapped (`docs/no-direct-map.md`); when it is empty
+//! the kernel takes a frame of sandbox memory and maps it until it is freed
+//! (`linear`, `docs/limits.md` section 3), so there is one account of memory,
+//! the budgets'. The bitmaps of both lie in RAM after the pool, sized at boot
+//! for the machine's memory (both cover all of RAM), so nothing here has a
+//! fixed limit on it: what RAM can be used is what page table entries can
+//! name (`arch::PHYSICAL_LIMIT`) and the kernel's linear layout can reach
+//! (`MAPPABLE`), and the pool and bitmaps must lie where the kernel can map
+//! them.
 
 use core::sync::atomic::AtomicBool;
 use core::sync::atomic::AtomicU64;
@@ -28,6 +32,13 @@ pub static KERNEL: FrameAllocator = FrameAllocator::new(Class::Kernel);
 /// `DIRECT` to the window, which takes the last 512 GiB of the address space.
 pub const MAPPABLE: usize = crate::percore::BASE - arch::DIRECT;
 
+/// The highest physical address the allocators cover.
+pub const LIMIT: usize = if arch::PHYSICAL_LIMIT < MAPPABLE {
+    arch::PHYSICAL_LIMIT
+} else {
+    MAPPABLE
+};
+
 /// What each core but the first takes from the pool at boot: its stacks, its
 /// counters and queues, and the tables that map them, and some to spare.
 const PER_CORE: usize = 256 * 1024;
@@ -46,7 +57,7 @@ pub fn reserve(
     unused: impl FnOnce(&mut dyn FnMut(usize, usize)),
 ) -> Reservation {
     let mut planner = Planner::new();
-    unused(&mut |start, end| planner.see(start, end.min(arch::PHYSICAL_LIMIT), MAPPABLE));
+    unused(&mut |start, end| planner.see(start, end.min(LIMIT), MAPPABLE));
     let reservation = planner.choose(cores.saturating_sub(1).saturating_mul(PER_CORE));
     POOL_START.store(reservation.pool_start, Relaxed);
     POOL_END.store(reservation.pool_end, Relaxed);
@@ -76,10 +87,9 @@ pub fn init() {
     assert!(!DONE.swap(true, Relaxed), "the allocators were set up twice");
     let reservation = reservation();
     let mut ram = Extents::new();
-    arch::free_ram(|start, end| ram.add(start, end.min(arch::PHYSICAL_LIMIT)));
-    let mut pool = Extents::new();
-    pool.add(reservation.pool_start, reservation.pool_end);
-    let words = ram.words() + pool.words() + pool.tag_words();
+    arch::free_ram(|start, end| ram.add(start, end.min(LIMIT)));
+    // The kernel's bitmap covers all RAM, and has a tag a frame.
+    let words = ram.words() * 2 + ram.tag_words();
     assert!(
         reservation.pool_end + words * 8 <= reservation.end,
         "the bitmaps do not fit what was reserved for them"
@@ -93,13 +103,16 @@ pub fn init() {
     };
     let (ram_words, pool_words) = storage.split_at(ram.words());
     ALLOCATOR.install(&ram, ram_words);
-    KERNEL.install(&pool, pool_words);
+    KERNEL.install(&ram, pool_words);
     KERNEL.add(reservation.pool_start, reservation.pool_end);
     arch::free_memory(add);
+    // After the floor has frames: a table for every 2 MiB of RAM the kernel
+    // may later map a frame of.
+    crate::linear::prepare();
 }
 
 fn add(start: usize, end: usize) {
-    ALLOCATOR.add(start, end.min(arch::PHYSICAL_LIMIT));
+    ALLOCATOR.add(start, end.min(LIMIT));
 }
 
 /// Gives each of `cores` cores its cursor in each allocator

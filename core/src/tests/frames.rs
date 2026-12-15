@@ -24,6 +24,8 @@ impl Arch for NoMemory {
     fn kernel_virt(physical: usize) -> usize {
         physical
     }
+    fn kernel_map(_: usize) {}
+    fn kernel_unmap(_: usize) {}
     fn with_window<R>(_: usize, _: usize, f: impl FnOnce(*mut u8) -> R) -> R {
         f(vec![0u8; PAGE].as_mut_ptr())
     }
@@ -255,6 +257,8 @@ mod shared {
         fn kernel_virt(physical: usize) -> usize {
             Self::linear(physical)
         }
+        fn kernel_map(_: usize) {}
+        fn kernel_unmap(_: usize) {}
         fn with_window<R>(_: usize, physical: usize, f: impl FnOnce(*mut u8) -> R) -> R {
             f(Self::linear(physical) as *mut u8)
         }
@@ -383,7 +387,7 @@ fn the_low_water_mark_tracks_the_fewest_free() {
 }
 
 #[test]
-#[should_panic(expected = "not in the kernel pool")]
+#[should_panic(expected = "does not have mapped")]
 fn the_kernel_cannot_reach_a_sandbox_frame_except_through_the_window() {
     let _world = World::new(8);
     let sandbox = Fake::frames().allocate::<Fake>().unwrap();
@@ -425,7 +429,10 @@ fn the_pool_allocator_covers_its_own_range_only() {
     assert!(pool.contains(world.size()));
     assert!(!pool.contains(PAGE));
     assert!(!pool.contains(world.size() + (world.kernel_total() + 1) * PAGE));
-    assert_eq!(pool.base(), world.size());
+    // Its bitmap covers all memory, to take frames of sandbox memory from;
+    // only the pool's own are free to start with.
+    assert_eq!(pool.base(), PAGE);
+    assert_eq!(pool.free_count(), world.kernel_total());
 }
 
 /// An allocator of `ranges`, all free, with its bitmap leaked.
@@ -595,9 +602,12 @@ const LINEAR: usize = 255 << 39;
 fn a_laptop_of_32_gib_has_a_256_mib_pool_and_1_mib_of_bitmaps() {
     let ranges = [(PAGE, 0xa0000), (MIB, 2 * GIB), (4 * GIB, 34 * GIB)];
     let r = plan(&ranges, LINEAR);
-    assert_eq!((r.pool_start, r.pool_end), (4 * GIB, 4 * GIB + 256 * MIB));
+    // 256 MiB, and the last level tables for all 32 GiB (about 64 MiB, twice
+    // that is asked for).
+    assert_eq!((r.pool_start, r.pool_end), (4 * GIB, 4 * GIB + 256 * MIB + 128 * MIB));
+    // The sandbox bitmap, the kernel's (both cover all of RAM) and its tags.
     let bitmaps = r.end - r.pool_end;
-    assert!((MIB..MIB + 64 * 1024).contains(&bitmaps), "{bitmaps}");
+    assert!((3 * MIB..3 * MIB + 192 * 1024).contains(&bitmaps), "{bitmaps}");
     let mut left = Vec::new();
     r.without(4 * GIB, 34 * GIB, |s, e| left.push((s, e)));
     assert_eq!(left, [(r.end, 34 * GIB)]);
@@ -606,8 +616,9 @@ fn a_laptop_of_32_gib_has_a_256_mib_pool_and_1_mib_of_bitmaps() {
 #[test]
 fn a_small_machine_keeps_most_of_its_memory() {
     let r = plan(&[(MIB, 128 * MIB)], LINEAR);
-    assert_eq!((r.pool_start, r.pool_end), (2 * MIB, 10 * MIB));
-    assert_eq!(r.end - r.pool_end, 2 * PAGE);
+    // 8 MiB, and 2 MiB for the tables that map 127 MiB.
+    assert_eq!((r.pool_start, r.pool_end), (2 * MIB, 12 * MIB));
+    assert_eq!(r.end - r.pool_end, 4 * PAGE);
 }
 
 #[test]
@@ -616,7 +627,11 @@ fn the_pool_grows_with_a_large_machine_and_stays_where_it_can_be_mapped() {
     let r = plan(&ranges, LINEAR);
     // The largest range below what can be mapped, though one above is as large.
     assert_eq!(r.pool_start, TIB);
-    assert_eq!(r.pool_end - r.pool_start, ((2 * TIB + 8 * GIB - 2 * MIB) / 128) & !(2 * MIB - 1));
+    let total = 2 * TIB + 8 * GIB - 2 * MIB;
+    assert_eq!(
+        r.pool_end - r.pool_start,
+        ((total / 128) & !(2 * MIB - 1)) + (total / 256).next_multiple_of(2 * MIB)
+    );
     assert!(r.end < 2 * TIB);
 }
 
@@ -629,15 +644,15 @@ fn a_pool_that_shares_its_range_with_the_bitmaps_shrinks_to_fit() {
     for &(start, end) in &ranges {
         planner.see(start, end, 512 * GIB);
     }
-    // The bitmaps of 2 TiB are some 64 MiB: nowhere to put them.
+    // The bitmaps of 2 TiB are some 200 MiB: nowhere to put them.
     assert!(std::panic::catch_unwind(|| planner.choose(0)).is_err());
     let mut planner = Planner::new();
-    planner.see(2 * MIB, 130 * MIB, 512 * GIB);
+    planner.see(2 * MIB, 330 * MIB, 512 * GIB);
     for &(start, end) in &ranges[..2000] {
         planner.see(start, end, 512 * GIB);
     }
     let r = planner.choose(0);
-    assert!(r.pool_start == 2 * MIB && r.end <= 130 * MIB && r.pool_end > r.pool_start);
+    assert!(r.pool_start == 2 * MIB && r.end <= 330 * MIB && r.pool_end > r.pool_start);
 }
 
 #[test]

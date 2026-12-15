@@ -108,6 +108,25 @@ pub fn window_flush(at: usize) {
     }
 }
 
+/// After writing the entry that maps a frame in the kernel's half
+/// (`crate::linear`): every core's table walks see it, and this core's next
+/// instruction can use it.
+pub fn kernel_mapped() {
+    // SAFETY: barriers only.
+    unsafe { asm!("dsb ish", "isb", options(nostack)) };
+}
+
+/// After clearing that entry: forgets the translation of `at` on every core,
+/// for every ASID (a broadcast invalidation by address), so that when this
+/// returns no core can reach the frame through the kernel's half.
+pub fn kernel_unmapped(at: usize) {
+    // SAFETY: a TLB invalidation by address, broadcast (`is`), with the
+    // barriers that order it after the entry's clearing and complete it.
+    unsafe {
+        asm!("dsb ishst", "tlbi vaae1is, {}", "dsb ish", "isb", in(reg) at >> 12, options(nostack));
+    }
+}
+
 /// Masks every interrupt on this core; returns what to give `restore_interrupts`.
 pub fn mask_interrupts() -> usize {
     let saved: u64;

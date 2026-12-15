@@ -573,40 +573,24 @@ impl Domain {
     }
 }
 
-/// The least a split is given in kernel pages, if its parent can spare it: a
-/// budget this small is limited by its pages alone, and a larger one can still
-/// hold a domain and its objects.
-pub const SPLIT_KERNEL_FLOOR: usize = 64;
-/// And at least this part of its pages. The pool is a smaller part of memory
-/// than that, so the share in proportion alone would leave a program that
-/// shares its budget out again (the shell) too little for each.
-pub const SPLIT_KERNEL_PART: usize = 8;
-
-/// The kernel pages that go with `pages` of a budget with `left` pages and
-/// `kernel_left` kernel pages: the same share of them as of the pages, but at
-/// least one in `SPLIT_KERNEL_PART` of `pages` and `SPLIT_KERNEL_FLOOR`,
-/// though for those never more than `pages`, nor than half of what is left.
-pub fn kernel_share(pages: usize, left: usize, kernel_left: usize) -> usize {
-    if pages > left || left == 0 {
-        return 0;
-    }
-    let share = (kernel_left as u128 * pages as u128 / left as u128) as usize;
-    let least = (pages / SPLIT_KERNEL_PART).max(SPLIT_KERNEL_FLOOR);
-    share.max(least.min(pages).min(kernel_left / 2))
-}
-
-/// What the kernel may take from a pool of `pool` free frames for no budget
-/// once programs run: the chunks of the device objects (at most one each).
-/// There are no object directories to add (ids are chunks' frame numbers).
+/// What the kernel may take for no budget once programs run: the chunks of the
+/// device objects (at most one each). There are no object directories to add
+/// (ids are chunks' frame numbers). It comes from the kernel pool, or from
+/// sandbox memory when the pool is empty, so the root budget leaves that many
+/// pages of sandbox memory out.
 pub const fn kernel_reserve() -> usize {
     DEVICE_SLOTS
 }
 
-/// The root budget: `pages` pages, the free sandbox memory, and as kernel
-/// pages what is free in the pool, `pool` frames, beyond the kernel's own
-/// reserve. Make it after everything else the kernel takes at boot.
-pub fn root_budget<H: Host>(pages: usize, pool: usize) -> Object<H> {
-    Object::budget(pages, pool.saturating_sub(kernel_reserve()))
+/// The root budget: `pages` pages, the free sandbox memory, less the kernel's
+/// own reserve. Frames of the kernel pool are not counted: the pool is where
+/// the kernel's frames come from first, and sandbox memory is where they come
+/// from next, so every page a budget pays, for a program's memory or the
+/// kernel's, is covered by a free frame of sandbox memory
+/// (`docs/limits.md` section 3). Make it after everything else the kernel takes
+/// at boot.
+pub fn root_budget<H: Host>(pages: usize) -> Object<H> {
+    Object::budget(pages.saturating_sub(kernel_reserve()))
 }
 
 fn is_budget<H: Host>(object: &Object<H>) -> bool {
@@ -2770,7 +2754,7 @@ impl<H: Host> Locked<'_, '_, H> {
         space.set_limit(self.g.objects.left(budget));
         let entry = load(&mut space)?;
         let charged = space.frame_count();
-        if !self.g.objects.charge(budget, charged, space.table_count()) {
+        if !self.g.objects.charge(budget, charged) {
             return Err("over its budget");
         }
         // Straight into the slot's table, which is empty: nothing below fails.
@@ -2996,14 +2980,13 @@ impl<H: Host> Locked<'_, '_, H> {
         let going = self.g.domains[d]
             .as_ref()
             .map(|domain| {
-                let tables = domain.space.table_count();
-                (domain.budget, domain.charged, tables, domain.object)
+                (domain.budget, domain.charged, domain.object)
             });
-        if let Some((budget, charged, tables, object)) = going {
+        if let Some((budget, charged, object)) = going {
             // Frees its address space, where it is: moved out first, it would
             // be a few kilobytes of stack.
             self.g.domains[d] = None;
-            self.g.objects.refund(budget, charged, tables);
+            self.g.objects.refund(budget, charged);
             if let Some(object) = object {
                 self.release(object);
             }
@@ -3208,23 +3191,23 @@ impl<H: Host> Locked<'_, '_, H> {
             .object;
         let destination = self.tables[d].check_free(destination).map_err(status_of)?;
         let e = self.free_domain_slot().ok_or(status::NO_MEMORY)?;
-        // The root table, charged before it is taken from the pool.
-        if !self.g.objects.charge(budget, 1, 1) {
+        // The root table, charged before it is taken.
+        if !self.g.objects.charge(budget, 1) {
             return Err(status::NO_MEMORY);
         }
         let Some(space) = AddressSpace::new() else {
-            self.g.objects.refund(budget, 1, 1);
+            self.g.objects.refund(budget, 1);
             return Err(status::NO_MEMORY);
         };
         let charged = space.frame_count();
         debug_assert_eq!((charged, space.table_count()), (1, 1));
         // `install_domain` counts the slot's next use, which the object names.
         let generation = self.g.domain_generation[e] + 1;
-        let object = match self.create_charged(budget, 0, 0, |_| Some(Object::domain(e, generation)))
+        let object = match self.create_charged(budget, 0, |_| Some(Object::domain(e, generation)))
         {
             Ok(object) => object,
             Err(status) => {
-                self.g.objects.refund(budget, charged, charged);
+                self.g.objects.refund(budget, charged);
                 return Err(status);
             }
         };
@@ -3306,7 +3289,7 @@ impl<H: Host> Locked<'_, '_, H> {
             .find(|&t| !s.thread(t).alive)
             .ok_or(status::NO_MEMORY)?;
         let generation = s.thread(thread).generation + 1;
-        let object = self.create_charged(budget, 0, 0, |_| {
+        let object = self.create_charged(budget, 0, |_| {
             Some(Object::thread(thread, generation))
         })?;
         let capability = self.new_capability(object, rights::CONTROL);
@@ -3579,9 +3562,8 @@ impl<H: Host> Locked<'_, '_, H> {
         };
 
         let budget = self.g.domains[e].as_ref().expect("no such domain").budget;
-        // Each new page table is a page and a kernel page.
+        // Each new page table is a page.
         let left = self.g.objects.left(budget);
-        let left = left.min(self.g.objects.kernel_left(budget));
         let domain = self.g.domains[e].as_mut().expect("no such domain");
         let free = domain
             .mappings
@@ -3611,7 +3593,7 @@ impl<H: Host> Locked<'_, '_, H> {
         domain.space.publish();
         let used = domain.space.frame_count() - before;
         domain.charged += used;
-        assert!(self.g.objects.charge(budget, used, used), "budget overdrawn");
+        assert!(self.g.objects.charge(budget, used), "budget overdrawn");
         if let Some(status) = failed {
             return Err(status);
         }
@@ -3689,18 +3671,16 @@ impl<H: Host> Locked<'_, '_, H> {
         Ok(Some(short([status::OK, 0, 0, 0])))
     }
 
-    /// Charges `budget` for `cost` pages, `kernel` of them of the kernel pool,
-    /// then creates the object `make` returns, in a chunk the budget paid for.
-    /// Everything is undone on failure.
+    /// Charges `budget` for `cost` pages, then creates the object `make`
+    /// returns, in a chunk the budget paid for. Everything is undone on failure.
     fn create_charged(
         &mut self,
         budget: ObjectId,
         cost: usize,
-        kernel: usize,
         make: impl FnOnce(ObjectId) -> Option<Object<H>>,
     ) -> Result<Handle, u64> {
         self.g.objects
-            .create_charged(budget, cost, kernel, make)
+            .create_charged(budget, cost, make)
             .map_err(|ChargeError::NoMemory| status::NO_MEMORY)
     }
 

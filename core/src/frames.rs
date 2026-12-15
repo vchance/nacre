@@ -72,7 +72,9 @@ use core::ops::Range;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Class {
     /// The kernel's own data: page tables, kernel objects. Drawn from the
-    /// fixed kernel pool, which the kernel keeps mapped.
+    /// kernel pool, the **floor**, which the kernel keeps mapped; when the
+    /// floor is empty, from sandbox memory, which the kernel then maps at its
+    /// linear address until the frame is freed (`FrameAllocator::grow`).
     Kernel,
     /// What programs use: pages they map, shared memory. The kernel does not
     /// map these; it reaches one only through a core's window.
@@ -109,12 +111,31 @@ impl Frame {
     }
 }
 
-/// Gives `frame` back to the allocator it came from.
+/// Gives `frame` back to the allocator it came from. A kernel frame of the
+/// floor goes back to the floor; one that was taken from sandbox memory is
+/// unmapped from the kernel's half, then goes back to sandbox memory, **before**
+/// the caller refunds what it cost, so that the sandbox allocator holds every
+/// page a budget is told it has (`docs/limits.md` section 3).
 pub fn release<A: Arch>(frame: Frame) {
     match frame.class() {
-        Class::Kernel => A::kernel_frames().free(frame),
+        Class::Kernel => {
+            let floor = A::kernel_frames();
+            if floor.contains(frame.address()) {
+                floor.free(frame);
+            } else {
+                let address = frame.address();
+                A::kernel_unmap(address);
+                A::frames().give_back(address);
+            }
+        }
         Class::Sandbox => A::frames().free(frame),
     }
+}
+
+/// `release` of the kernel frame at `address`, for a holder that kept only the
+/// address (a chunk, whose frame the tag marked).
+pub(crate) fn release_kernel<A: Arch>(address: usize) {
+    release::<A>(Frame::new(address, Class::Kernel));
 }
 
 /// The most separate ranges of RAM an allocator covers. A map with more has
@@ -479,7 +500,9 @@ pub struct FrameAllocator {
     class: Class,
     /// The physical address of the first frame it covers.
     base: AtomicUsize,
-    /// The end of the highest range added.
+    /// The start of the lowest range added, and the end of the highest: for
+    /// the kernel pool, the floor.
+    bottom: AtomicUsize,
     top: AtomicUsize,
     /// The fewest free frames there have been since the memory was added. A
     /// statistic, so the standard atomic even under loom.
@@ -488,6 +511,10 @@ pub struct FrameAllocator {
     cursors: BootCell<&'static [Cursor]>,
     /// All free frames that nobody has reserved: the count above the levels.
     count: AtomicUsize,
+    /// The kernel pool may not take frames from sandbox memory: what it was
+    /// before `docs/limits.md` section 3, kept for tests of what that fixed.
+    /// A plain atomic: nothing is explored in it.
+    fixed: core::sync::atomic::AtomicBool,
 }
 
 impl FrameAllocator {
@@ -501,10 +528,12 @@ impl FrameAllocator {
             },
             class,
             base: AtomicUsize::new(0),
+            bottom: AtomicUsize::new(usize::MAX),
             top: AtomicUsize::new(0),
             lowest: core::sync::atomic::AtomicUsize::new(usize::MAX),
             cursors: BootCell::new(),
             count: AtomicUsize::new(0),
+            fixed: core::sync::atomic::AtomicBool::new(false),
         }
     }
 
@@ -517,10 +546,12 @@ impl FrameAllocator {
             },
             class,
             base: AtomicUsize::new(0),
+            bottom: AtomicUsize::new(usize::MAX),
             top: AtomicUsize::new(0),
             lowest: core::sync::atomic::AtomicUsize::new(usize::MAX),
             cursors: BootCell::new(),
             count: AtomicUsize::new(0),
+            fixed: core::sync::atomic::AtomicBool::new(false),
         }
     }
 
@@ -611,10 +642,11 @@ impl FrameAllocator {
         self.class
     }
 
-    /// Whether `address` is between the first frame it covers and the end of
-    /// the highest range added.
+    /// Whether `address` is between the start of the lowest range added and
+    /// the end of the highest: for the kernel pool, whether a frame is of the
+    /// floor, which is always mapped, and not one taken from sandbox memory.
     pub fn contains(&self, address: usize) -> bool {
-        (self.base.load(Relaxed)..self.top.load(Relaxed)).contains(&address)
+        (self.bottom.load(Relaxed)..self.top.load(Relaxed)).contains(&address)
     }
 
     /// Adds the whole frames inside `start..end` that the bitmap covers. Only for
@@ -629,6 +661,7 @@ impl FrameAllocator {
             if low < high {
                 let (low_bit, high_bit) = (before + low - from, before + high - from);
                 self.top.fetch_max(high * PAGE, Relaxed);
+                self.bottom.fetch_min(low * PAGE, Relaxed);
                 for word in low_bit / 64..=(high_bit - 1) / 64 {
                     let l = low_bit.max(word * 64) % 64;
                     let h = (high_bit - 1).min(word * 64 + 63) % 64;
@@ -642,6 +675,14 @@ impl FrameAllocator {
 
     pub fn free_count(&self) -> usize {
         self.count.load(Relaxed)
+    }
+
+    /// Stops the kernel pool taking frames from sandbox memory when it is
+    /// empty, as it did before it could: for tests that show what that
+    /// fixed.
+    #[cfg(any(test, feature = "fake"))]
+    pub fn forbid_growth(&self, forbid: bool) {
+        self.fixed.store(forbid, Relaxed);
     }
 
     /// The fewest frames that have been free at once since the memory was
@@ -670,10 +711,42 @@ impl FrameAllocator {
         } else {
             let mut found = None;
             self.claim_for(self.cursor::<A>(), 1, |address| found = Some(address));
-            found?
+            match found {
+                Some(address) => address,
+                None if self.class == Class::Kernel => self.grow::<A>()?,
+                None => return None,
+            }
         };
         self.zero::<A>(address);
         Some(Frame::new(address, self.class))
+    }
+
+    /// A zeroed frame for the kernel taken from sandbox memory whether or not
+    /// the floor has any, mapped in the kernel's half: for the boot check of
+    /// that path. Free it with `release`.
+    pub fn allocate_grown<A: Arch>(&self) -> Option<Frame> {
+        assert!(self.class == Class::Kernel);
+        let address = self.grow::<A>()?;
+        self.zero::<A>(address);
+        Some(Frame::new(address, Class::Kernel))
+    }
+
+    /// A frame for the kernel from sandbox memory, because the floor is
+    /// empty: claimed from the sandbox allocator (one reservation on its one
+    /// count, so the budgets' pages stay exact: the page this frame costs was
+    /// charged before it was asked for) and mapped at its linear address,
+    /// where the kernel's tables have a table ready for it. Not zeroed. It is
+    /// freed with `release`, which unmaps it again.
+    fn grow<A: Arch>(&self) -> Option<usize> {
+        if self.fixed.load(Relaxed) {
+            return None;
+        }
+        let sandbox = A::frames();
+        let mut found = None;
+        sandbox.claim_for(sandbox.cursor::<A>(), 1, |address| found = Some(address));
+        let address = found?;
+        A::kernel_map(address);
+        Some(address)
     }
 
     /// Zeroes the frame at `address`, just claimed and nobody else's, so that
@@ -763,6 +836,10 @@ impl FrameAllocator {
 
     pub fn free(&self, frame: Frame) {
         assert!(frame.class() == self.class, "frame freed to the wrong allocator");
+        assert!(
+            self.class != Class::Kernel || self.contains(frame.address()),
+            "a frame grown from sandbox memory is freed with `release`"
+        );
         self.give_back(frame.address());
     }
 
@@ -849,6 +926,11 @@ impl Planner {
     /// added to the pool: what the kernel will take from it at boot for each
     /// core but the first, so that more cores do not leave less for the rest.
     pub fn choose(&self, extra: usize) -> Reservation {
+        // The tables that let the kernel map any frame of sandbox memory
+        // (`kernel_map`), made at boot for all of RAM: a table of 512 entries
+        // for each 2 MiB, and one more for each 512 of those. Twice as much
+        // as that is asked for, for the root and rounding.
+        let extra = extra.saturating_add(self.total / 256);
         let most = POOL_MAX.max((self.total / 128) & !(BLOCK - 1));
         let want = (self.total / 16)
             .next_multiple_of(BLOCK)
@@ -858,7 +940,9 @@ impl Planner {
         let want = (want + extra.next_multiple_of(BLOCK)).min((self.total / 2) & !(BLOCK - 1)).max(want);
         let mut pool = Extents::new();
         pool.add(PAGE, PAGE + want);
-        let words = self.extents.words() + pool.words() + pool.tag_words();
+        // The sandbox bitmap, and the kernel's, which covers all RAM too so
+        // that it can take frames from the sandbox, with a tag a frame.
+        let words = self.extents.words() * 2 + self.extents.tag_words();
         let bitmaps = (words * 8).next_multiple_of(PAGE);
         let (from, to) = self.best;
         let room = to.saturating_sub(from).saturating_sub(bitmaps) & !(BLOCK - 1);
@@ -975,7 +1059,7 @@ impl<A: Arch> PageList<A> {
 impl<A: Arch> Drop for PageList<A> {
     fn drop(&mut self) {
         A::frames().give_back_all((0..self.count).map(|index| self.address(index)));
-        A::kernel_frames().free(Frame::new(self.list.address(), Class::Kernel));
+        release::<A>(Frame::new(self.list.address(), Class::Kernel));
     }
 }
 
@@ -1041,10 +1125,8 @@ impl<A: Arch, T> FrameBox<A, T> {
     }
 
     fn physical(&self) -> usize {
-        // The pool is mapped linearly, so the offset from its first frame is
-        // the same in both.
-        let base = A::kernel_frames().base();
-        base + (self.at.as_ptr() as usize - A::kernel_virt(base))
+        // Kernel frames are mapped linearly, floor and grown alike.
+        self.at.as_ptr() as usize - A::linear(0)
     }
 }
 
@@ -1068,7 +1150,7 @@ impl<A: Arch, T> Drop for FrameBox<A, T> {
     fn drop(&mut self) {
         // SAFETY: the value is valid, and is not used again.
         unsafe { core::ptr::drop_in_place(self.at.as_ptr()) };
-        A::kernel_frames().free(Frame::new(self.physical(), Class::Kernel));
+        release::<A>(Frame::new(self.physical(), Class::Kernel));
     }
 }
 
