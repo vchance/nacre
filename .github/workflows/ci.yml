@@ -19,6 +19,8 @@ env:
 # on the first cargo call. The QEMU matrix (scripts/test-matrix.py) is not run
 # here: it is macOS-only for now (hdiutil).
 #
+# cache-bin is off on every cache step: its clean-up deletes programs in
+# CARGO_HOME/bin, which on a self-hosted runner may be someone's own.
 # Placement, as in a sister repository: `runs-on` reads the repository
 # variable RUNS_ON_SMALL__<login of the person who triggered the run>, a JSON
 # list of runner labels (vchance: ["ubicloud-standard-4"], Ubicloud's managed
@@ -32,6 +34,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: Swatinem/rust-cache@v2
+        with:
+          cache-bin: false
       - name: nacre-core unit and property tests
         run: cargo host-test
       - name: ring unit and property tests
@@ -55,6 +59,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: Swatinem/rust-cache@v2
         with:
+          cache-bin: false
           workspaces: ". -> target/loom"
       - name: nacre-core
         run: cargo test -p nacre-core --release --target-dir target/loom loom
@@ -74,6 +79,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: Swatinem/rust-cache@v2
         with:
+          cache-bin: false
           key: ${{ matrix.target }}-${{ matrix.profile }}
       - name: Build
         run: cargo build -p kernel --target ${{ matrix.target }} ${{ matrix.profile == 'release' && '--release' || '' }}
@@ -95,6 +101,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: Swatinem/rust-cache@v2
+        with:
+          cache-bin: false
       - name: IPC round trip with and without counters
         run: python3 scripts/bench-metrics.py --runs 15
 
@@ -107,6 +115,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: Swatinem/rust-cache@v2
+        with:
+          cache-bin: false
       - name: Install clippy
         run: rustup component add clippy
       - name: No static mut in the kernel
