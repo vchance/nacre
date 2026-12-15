@@ -166,3 +166,21 @@ fn counters_are_for_as_many_cores_as_installed() {
     assert_eq!(time_bucket(0), 0);
     assert_eq!(time_bucket(u64::MAX), crate::metrics::BUCKETS - 1);
 }
+
+/// A core catches up with the frames unmapped from the kernel's half once
+/// for each change of the count, and not when there is none.
+#[test]
+fn a_core_catches_up_with_kernel_unmaps_once() {
+    use crate::shootdown::KernelUnmaps;
+    let unmaps = KernelUnmaps::new();
+    let (mut seen, mut flushes) = (0, 0);
+    assert!(!unmaps.catch_up(&mut seen, || flushes += 1), "nothing was unmapped");
+    unmaps.unmapped();
+    unmaps.unmapped();
+    assert!(unmaps.catch_up(&mut seen, || flushes += 1));
+    assert_eq!((seen, flushes), (2, 1), "one flush covers every unmap before it");
+    assert!(!unmaps.catch_up(&mut seen, || flushes += 1));
+    unmaps.unmapped();
+    assert!(unmaps.catch_up(&mut seen, || flushes += 1));
+    assert_eq!((seen, unmaps.count(), flushes), (3, 3, 2));
+}

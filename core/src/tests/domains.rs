@@ -163,8 +163,8 @@ fn a_new_domain_is_empty_and_paid_for() {
     for slot in 0..crate::cap::SLOTS as u64 {
         assert!(t.rig.scheduler.capability_of(e, slot).is_none());
     }
-    // Its root table, and a chunk for its object.
-    assert_eq!(left - t.rig.left(t.budget), 2);
+    // Its root table; its object shares the chunk the parent's memory is in.
+    assert_eq!(left - t.rig.left(t.budget), 1);
     assert_eq!(t.info(child), (domain::state::RUNNING, 0, domain::how::NONE));
     assert_eq!(t.rig.world.started().last(), Some(&e));
     t.rig.check();
@@ -389,7 +389,7 @@ fn what_map_into_refuses() {
             other => break other,
         }
     };
-    assert_eq!((k, refused), (16, failed(status::FULL)));
+    assert_eq!((k, refused), (24, failed(status::FULL)));
     t.rig.check();
 }
 

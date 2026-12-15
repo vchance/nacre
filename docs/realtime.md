@@ -223,9 +223,10 @@ yet, so today the second wait is nothing and the first is what it was.
 | `REVOKE`, one hold | global | 16 capabilities deleted or mappings removed, ending once 512 pages are unmapped (under 1 024 pages in all), or one device mapping of 16 384; a shootdown a mapping | fixed (pages) |
 | `MAP`, `MAP_INTO` | global | 512 pages of memory, or 16 384 of device memory; executable memory adds cache maintenance a page (2 MiB) | barrier fixed; rest remains |
 | `DELETE` of one capability | global | the mappings made through it (16 in its domain) and, for the last capability to device memory, every mapping of it (256); 591 children relinked | remains |
-| A domain's end (`EXIT`, `DOMAIN_END`, a fault, a `DESTROY` step) | global | 64 threads, 32 capability deletions as above, 16 mappings; an address space has at most 128 frames, so about 64 000 mapped pages; 16 shootdowns; one log line | remains |
+| A domain's end (`EXIT`, `DOMAIN_END`, a fault, a `DESTROY` step) | global | 64 threads, 32 capability deletions as above, one log line, and one step of freeing it (next row) | remains (capabilities) |
+| A step of freeing an ended domain (the first in the hold that ends it; the rest by a thread of the domain the kernel makes, or by a `DESTROY` of its budget; docs/limits.md 4.3) | global | mappings until 512 pages are unmapped (under 1 024 in all, or one device mapping of 16 384), a shootdown each; then 2 048 page-table entries read and at most 131 tables freed; 64 threads looked at | fixed (L2 step 1). Test: `tests/ending.rs` `a_domain_with_many_tables_is_freed_in_steps_by_a_thread_of_its_own` |
 | A `DESTROY` step | global | one of: a domain's end; a thread stopped; an allocation dropped (512 frames); a device or object destroyed (512 table slots, 64 wake-ups, 512 frames); one mapping removed (512 or 16 384 pages) | as its rows |
-| `DESTROY` of what pays for the caller | global | the last of it in one go: about 17 objects and a domain's end | remains |
+| `DESTROY` of what pays for the caller | global | the last of it in one go: about 17 objects and a domain's end, whose freeing is stepped as above (the last step finishes the `DESTROY`) | remains |
 | Releasing a memory object | global | 512 frames marked free, no zeroing | small |
 | Closing an endpoint, a notification or reply object going | global | 64 wake-ups | small |
 | `SPLIT`, `CREATE`, `THREAD_CREATE`, `DOMAIN_CREATE` | global | a few pages zeroed; tables of 64 and less searched | small |

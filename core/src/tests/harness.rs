@@ -290,10 +290,8 @@ impl Rig {
             "a blocked process makes no call"
         );
         self.woken[p] = None;
-        let outcome = match self
-            .scheduler
-            .finish(self.scheduler.id(p), context, event, self.core)
-        {
+        let id = self.scheduler.id(p);
+        let outcome = match self.scheduler.finish(id, context, event, self.core) {
             After::Continue(context) => {
                 let result = context.result.expect("answered");
                 self.answers[p] = result;
@@ -319,8 +317,10 @@ impl Rig {
                 // Its core has switched away from its tables. Nothing else
                 // runs meanwhile in a test, so nobody woke it before. A thread
                 // that ended is ended by this (or was, by the call).
-                assert!(self.scheduler.park(self.scheduler.id(p)).is_none());
-                if self.scheduler.alive(p) {
+                assert!(self.scheduler.park(id).is_none());
+                // The slot may hold another thread already: one the kernel
+                // made to free the domain this one ended.
+                if self.scheduler.alive(p) && self.scheduler.id(p) == id {
                     Outcome::Blocked
                 } else {
                     Outcome::Ended
@@ -350,7 +350,7 @@ impl Rig {
             }
             After::Stop => {
                 assert!(self.scheduler.park(id).is_none());
-                if self.scheduler.alive(p) {
+                if self.scheduler.alive(p) && self.scheduler.id(p) == id {
                     Outcome::Blocked
                 } else {
                     Outcome::Ended
@@ -372,6 +372,22 @@ impl Rig {
             }
         }
         panic!("a DESTROY that does not end");
+    }
+
+    /// A core takes from its queue a thread the kernel made to free an ending
+    /// domain, if one is queued: it has no program, and is stepped as a
+    /// `DESTROY` is (`step`, `finish_work`). Its slot.
+    pub fn undertaker(&mut self) -> Option<usize> {
+        let id = self
+            .world
+            .queued()
+            .into_iter()
+            .find(|&id| self.scheduler.is_working(id))?;
+        let queued = self.world.take_run(id).expect("found in the queue");
+        assert_eq!(queued.root, 0, "it runs on no program's tables");
+        let run = self.scheduler.admit(id, self.core).expect("just queued");
+        self.working[id.slot] = Some(run.context);
+        Some(id.slot)
     }
 
     /// Notes who the scheduler made runnable, and with what.
@@ -495,7 +511,7 @@ impl Rig {
         let ahead = self.scheduler.charged_ahead();
         let global = self.scheduler.global();
         for domain in global.domains.iter().flatten() {
-            assert_eq!(domain.charged, domain.space.frame_count());
+            assert_eq!(domain.charged, domain.space.table_count());
         }
         let mut paid = -(ahead as isize);
         let mut chunks = 0usize;

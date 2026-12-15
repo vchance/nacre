@@ -99,9 +99,11 @@ pub fn test_pan() {
     use crate::space::{AddressSpace, USER_BASE};
     use fmt::Write;
     let mut space = AddressSpace::new().expect("out of memory");
-    space
-        .map(USER_BASE, Kind::Data, |bytes| bytes[0] = 42)
+    // The page is never freed: the test ends the run.
+    let page = space
+        .map_fresh(USER_BASE, Kind::Data, |bytes| bytes[0] = 42)
         .expect("out of memory");
+    core::mem::forget(page);
     paging::activate(space.root(), 1, true);
     let _ = writeln!(Console, "kernel reading program memory directly");
     // SAFETY: none if SMAP works; the read is the test.

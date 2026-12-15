@@ -82,10 +82,14 @@ fn a_spawned_process_has_its_capabilities_and_a_budget() {
     assert_eq!(rig.object_in(p, BUDGET_SLOT as u64), Some(budget));
     assert_eq!(rig.rights_in(p, BUDGET_SLOT as u64), Some(rights::SPEND));
     assert_eq!(rig.object_in(p, 1), None);
-    // Its address space is paid for.
+    // Its page tables are paid for, and the memory objects its code page and
+    // its four stack pages are in, each with its list, in one chunk.
     let charged = rig.scheduler.global().domains[rig.domain(p)].as_ref().unwrap().charged;
-    assert_eq!(rig.left(budget), BUDGET - charged);
-    assert!(charged > STACK_AND_CODE);
+    let memory = Object::<crate::fake::Fake>::memory_cost(1)
+        + Object::<crate::fake::Fake>::memory_cost(STACK_AND_CODE - 1)
+        + 1;
+    assert_eq!(rig.left(budget), BUDGET - charged - memory);
+    assert!(charged >= 4, "a root and the tables under it");
     rig.check();
 }
 
@@ -109,7 +113,7 @@ fn spawn_refuses_what_it_cannot_start() {
     let poor = rig.budget(3);
     assert_eq!(
         rig.try_spawn(&[], poor),
-        Err("out of memory, or segments share a page")
+        Err("out of memory or over its budget")
     );
     assert_eq!(rig.frames_used(), used);
     assert_eq!(rig.left(poor), 3);
@@ -1242,13 +1246,16 @@ fn map_checks_the_address() {
 fn only_so_many_mappings_and_a_failed_map_leaves_nothing() {
     let mut rig = Rig::new(BIG);
     let budget = rig.budget(BUDGET * 4);
+    // Its image and its stack are two mappings already.
     let memory: Vec<_> = (0..17).map(|_| rig.memory(1)).collect();
     let caps: Vec<_> = memory.iter().take(17).map(|&m| (m, rights::READ)).collect();
     let p = rig.spawn(&caps, budget);
-    for k in 0..16 {
-        let address = AT + k * PAGE_SIZE as u64;
+    // The array has room for eight mappings of an image and stack, of which
+    // this one's are two: 22 more fit.
+    for k in 0..22 {
+        let address = AT + (k + 20) * PAGE_SIZE as u64;
         assert_eq!(
-            rig.call(p, call::MAP, args(k, address)),
+            rig.call(p, call::MAP, args(k % 15, address)),
             Outcome::Reply(OK),
             "{k}"
         );
@@ -1272,11 +1279,13 @@ fn only_so_many_mappings_and_a_failed_map_leaves_nothing() {
 fn poor(extra: usize) -> (Rig, usize, ObjectId) {
     let mut rig = Rig::new(BIG);
     let big = rig.budget(BUDGET);
+    // What a program costs: its tables, and the memory its image and stack
+    // are loaded into.
     let needed = {
         let p = rig.spawn(&[], big);
-        let charged = rig.scheduler.global().domains[rig.domain(p)].as_ref().unwrap().charged;
+        let cost = BUDGET - rig.left(big);
         rig.call(p, call::EXIT, [0; 4]);
-        charged
+        cost
     };
     let memory = rig.memory(2);
     let budget = rig.budget(needed + extra);
@@ -1324,10 +1333,11 @@ fn allocate_pays_for_the_object_and_delete_pays_it_back() {
     assert_eq!(made[1], 0);
     let all = rights::READ | rights::WRITE | rights::EXECUTE;
     assert_eq!(rig.rights_in(p, 0), Some(all));
-    // Its pages and their list, and a chunk to hold it.
+    // Its pages and their list; the chunk that holds it was paid for when
+    // the program's own memory was made.
     assert_eq!(
         start - rig.left(budget),
-        Object::<crate::fake::Fake>::memory_cost(3) + 1
+        Object::<crate::fake::Fake>::memory_cost(3)
     );
     rig.check();
     // It can be mapped, and written through.
@@ -1337,8 +1347,7 @@ fn allocate_pays_for_the_object_and_delete_pays_it_back() {
     assert_eq!(rig.call(p, call::DELETE, args(0, 0)), Outcome::Reply(OK));
     assert!(!rig.exists(object));
     assert!(!rig.can_read(p, AT as usize));
-    let tables = rig.scheduler.global().domains[rig.domain(p)].as_ref().unwrap().charged;
-    assert_eq!(rig.left(budget), BUDGET - tables);
+    assert_eq!(rig.left(budget), start);
     rig.check();
 }
 
@@ -1423,20 +1432,22 @@ fn create_makes_endpoints_and_notifications_at_the_price_of_a_chunk() {
     let (mut rig, p, budget) = one(&[]);
     let slot = BUDGET_SLOT as u64;
     let start = rig.left(budget);
+    // The chunk they go in was paid for with the program's own memory.
+    assert_eq!(rig.scheduler.global().objects.chunks_paid_by(budget), 1);
     let e = rig.ok(p, call::CREATE, args(slot, 0));
     assert_eq!(
         rig.rights_in(p, e[1]),
         Some(rights::SEND | rights::RECEIVE | rights::GRANT)
     );
-    assert_eq!(start - rig.left(budget), 1);
+    assert_eq!(start - rig.left(budget), 0);
     let n = rig.ok(p, call::CREATE, args(slot, 1));
     assert_eq!(rig.rights_in(p, n[1]), Some(rights::SIGNAL | rights::WAIT));
     // Same chunk, no more cost.
-    assert_eq!(start - rig.left(budget), 1);
+    assert_eq!(start - rig.left(budget), 0);
     // A reply object has no rights of its own, and costs no more.
     let r = rig.ok(p, call::CREATE, args(slot, 2));
     assert_eq!(rig.rights_in(p, r[1]), Some(0));
-    assert_eq!(start - rig.left(budget), 1);
+    assert_eq!(start - rig.left(budget), 0);
     assert_eq!(
         rig.call(p, call::CREATE, args(slot, 4)),
         failed(status::INVALID)
@@ -1471,11 +1482,11 @@ fn create_with_a_full_table_or_an_empty_budget_fails_cleanly() {
         failed(status::OCCUPIED)
     );
     assert_eq!(rig.left(budget), left);
-    // Nothing left to pay a chunk with.
+    // Nothing left to pay a page with.
     drop(rig);
     let (mut rig, p, _) = poor(0);
     assert_eq!(
-        rig.call(p, call::CREATE, args(slot, 0)),
+        rig.call(p, call::ALLOCATE, args(slot, 1)),
         failed(status::NO_MEMORY)
     );
     rig.check();
@@ -1820,17 +1831,16 @@ fn an_empty_kernel_pool_takes_sandbox_frames_for_kernel_objects() {
     while let Some(frame) = crate::fake::Fake::kernel_frames().allocate::<crate::fake::Fake>() {
         held.push(frame);
     }
-    // A fixed pool, as it was: a memory object needs its list, a kernel frame,
-    // and a split needs a chunk; neither is made, and no sandbox page is taken.
+    // A fixed pool, as it was: a memory object needs its list, a kernel
+    // frame; it is not made, and no sandbox page is taken.
     assert_eq!(rig.call(p, call::ALLOCATE, args(slot, 1)), failed(status::NO_MEMORY));
-    assert_eq!(rig.call(p, call::SPLIT, args(slot, 1)), failed(status::NO_MEMORY));
     assert_eq!(rig.world.free_count(), sandbox, "no sandbox page was taken or lost");
     // As it is: the kernel takes the frames from sandbox memory.
     rig.world.forbid_growth(false);
     let grown = rig.world.grown();
     rig.ok(p, call::ALLOCATE, args(slot, 1));
     rig.ok(p, call::SPLIT, args(slot, 1));
-    assert!(rig.world.grown() > grown, "the list and the chunk came from sandbox memory");
+    assert!(rig.world.grown() > grown, "the list came from sandbox memory");
     for frame in held {
         crate::frames::release::<crate::fake::Fake>(frame);
     }

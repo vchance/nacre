@@ -1,12 +1,14 @@
 //! A program's address space: the kernel's mappings, which the program cannot
-//! touch, plus its own pages. Every frame it uses is freed when it is dropped.
+//! touch, plus its page tables. The tables are its own, counted and charged to
+//! its owner's budget, and freed in bounded steps (`free_step`) or when it is
+//! dropped; the pages mapped are not.
 
 use core::marker::PhantomData;
 use core::sync::atomic::AtomicU8;
 use core::sync::atomic::Ordering::Relaxed;
 
 use crate::arch::Arch;
-use crate::frames::{Frame, FrameAllocator, release};
+use crate::frames::{Frame, release_kernel};
 use crate::mm::{Kind, PAGE, index};
 
 /// Root entry for program memory. The kernel maps nothing there.
@@ -15,7 +17,10 @@ const USER_ENTRY: usize = 128;
 pub const USER_BASE: usize = USER_ENTRY << 39;
 pub const USER_END: usize = USER_BASE + (1 << 39);
 
-const MAX_FRAMES: usize = 128;
+/// How much of program memory one last-level table maps: 2 MiB.
+const LEAF_SPAN: usize = 512 * PAGE;
+/// How much one table of the level above maps: 1 GiB.
+const MIDDLE_SPAN: usize = 512 * LEAF_SPAN;
 
 /// Why a page could not be mapped.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -27,14 +32,22 @@ pub enum MapError {
     NoMemory,
 }
 
+/// A program's page tables. It owns its tables and nothing else: the pages
+/// mapped are memory objects', which outlive it or not as their references
+/// say. The tables are **counted, not listed** (`docs/limits.md` 4.3): how many
+/// there can be follows from what the owner's budget pays, and they are found
+/// again, to be freed, by walking them (`free_step`).
 pub struct AddressSpace<A: Arch> {
+    /// The root table; 0 once `free_step` has freed everything.
     root: usize,
-    frames: [Option<Frame>; MAX_FRAMES],
-    /// How many of them are page tables, which are from the kernel pool.
+    /// How many page tables it holds, the root among them: kernel frames.
     tables: usize,
-    /// How many frames it may hold; the owner raises it to what its budget
+    /// How many tables it may hold; the owner raises it to what its budget
     /// allows before any change that may need more.
     limit: usize,
+    /// Where `free_step` goes on from: an address of program memory, a
+    /// multiple of `LEAF_SPAN`. Every table below it is freed already.
+    cursor: usize,
     machine: PhantomData<A>,
 }
 
@@ -51,9 +64,9 @@ impl<A: Arch> AddressSpace<A> {
     pub fn new() -> Option<Self> {
         let mut space = AddressSpace {
             root: 0,
-            frames: [const { None }; MAX_FRAMES],
             tables: 0,
-            limit: MAX_FRAMES,
+            limit: usize::MAX,
+            cursor: USER_BASE,
             machine: PhantomData,
         };
         space.root = space.allocate_table()?;
@@ -64,42 +77,96 @@ impl<A: Arch> AddressSpace<A> {
         Some(space)
     }
 
-    /// How many frames it holds: its tables and its own pages.
-    pub fn frame_count(&self) -> usize {
-        self.frames.iter().flatten().count()
-    }
-
-    /// How many of them are page tables, frames of the kernel pool.
+    /// How many page tables it holds, frames of the kernel's: all it owns.
     pub fn table_count(&self) -> usize {
         self.tables
     }
 
-    /// Lets it hold at most `limit` frames from now on.
+    /// Lets it hold at most `limit` tables from now on.
     pub fn set_limit(&mut self, limit: usize) {
         self.limit = limit;
     }
 
-    /// A page table frame, from the kernel pool.
+    /// A page table frame, the kernel's, zeroed.
     fn allocate_table(&mut self) -> Option<usize> {
-        let table = self.allocate(A::kernel_frames())?;
-        self.tables += 1;
-        Some(table)
-    }
-
-    /// A frame for a program's page, from sandbox memory.
-    fn allocate_page(&mut self) -> Option<usize> {
-        self.allocate(A::frames())
-    }
-
-    fn allocate(&mut self, from: &FrameAllocator) -> Option<usize> {
-        if self.frame_count() >= self.limit {
+        if self.tables >= self.limit {
             return None;
         }
-        let slot = self.frames.iter_mut().find(|f| f.is_none())?;
-        let frame = from.allocate::<A>()?;
+        let frame = A::kernel_frames().allocate::<A>()?;
         let address = frame.address();
-        *slot = Some(frame);
+        // Kept by its address in the table above it (the root, by `root`),
+        // and freed by `free_step`, which finds it there.
+        core::mem::forget(frame);
+        self.tables += 1;
         Some(address)
+    }
+
+    /// Frees one table, which nothing links to any more.
+    fn free_table(&mut self, address: usize) {
+        release_kernel::<A>(address);
+        self.tables -= 1;
+    }
+
+    /// Frees the tables, a bounded number of them: looks at up to `look`
+    /// entries of the tables above the last level from where the last step
+    /// stopped, and frees each last-level table found, and each table above
+    /// once all it covers is done; at the very end the root. It stops once
+    /// it has freed `most` tables, too. So one step reads at most `look`
+    /// entries and frees at most `most + 3` frames (the last-level table that
+    /// reached `most`, then the two tables above it and the root, if that
+    /// was all). Returns how many frames it freed, and whether the space is
+    /// now empty (it holds nothing, and is of no use but to be dropped).
+    ///
+    /// No core may have these tables active, and none may again: what the
+    /// pages mapped were is the caller's to have dealt with (their entries
+    /// are dropped with the tables, unread).
+    pub fn free_step(&mut self, mut look: usize, most: usize) -> (usize, bool) {
+        let before = self.tables;
+        if self.root == 0 {
+            return (0, true);
+        }
+        loop {
+            // SAFETY: the root of this space, borrowed only here.
+            let top = unsafe { table::<A>(self.root)[USER_ENTRY] };
+            if top == 0 || self.cursor >= USER_END {
+                if top != 0 {
+                    self.free_table(A::table_address(top));
+                }
+                let root = core::mem::replace(&mut self.root, 0);
+                self.free_table(root);
+                debug_assert_eq!(self.tables, 0, "a table was lost or counted twice");
+                return (before - self.tables, true);
+            }
+            if look == 0 || before - self.tables >= most {
+                return (before - self.tables, false);
+            }
+            let upper = A::table_address(top);
+            let slot = index(self.cursor, 1);
+            // SAFETY: a table of this space.
+            let entry = unsafe { table::<A>(upper)[slot] };
+            if entry == 0 {
+                self.cursor = (self.cursor & !(MIDDLE_SPAN - 1)) + MIDDLE_SPAN;
+                look -= 1;
+                continue;
+            }
+            let middle = A::table_address(entry);
+            let mut at = index(self.cursor, 2);
+            while at < 512 && look > 0 && before - self.tables < most {
+                // SAFETY: a table of this space.
+                let leaf = unsafe { core::mem::take(&mut table::<A>(middle)[at]) };
+                if leaf != 0 {
+                    self.free_table(A::table_address(leaf));
+                }
+                at += 1;
+                self.cursor += LEAF_SPAN;
+                look -= 1;
+            }
+            if at == 512 {
+                // SAFETY: a table of this space.
+                unsafe { table::<A>(upper)[slot] = 0 };
+                self.free_table(middle);
+            }
+        }
     }
 
     /// The page table and index of the entry for `address`, creating tables
@@ -127,21 +194,24 @@ impl<A: Arch> AddressSpace<A> {
         free.then_some((current, slot)).ok_or(MapError::Taken)
     }
 
-    /// Maps a new zeroed page at `address`, and lets `fill` write its first
-    /// contents, which it reaches through the core's window. A code page is made
-    /// runnable once `fill` returns. `None` if out of memory or if `address` is
-    /// already mapped.
-    pub fn map(
+    /// Takes a new zeroed page of sandbox memory, lets `fill` write its first
+    /// contents (through the core's window), and maps it at `address`; a code
+    /// page is made runnable once `fill` returns. The page is the caller's: the
+    /// space owns only its tables. `None`, with nothing taken, if out of
+    /// memory or if `address` is already mapped. For the boot checks and the
+    /// tests; programs' pages are memory objects'.
+    pub fn map_fresh(
         &mut self,
         address: usize,
         kind: Kind,
         fill: impl FnOnce(&mut [u8]),
-    ) -> Option<()> {
+    ) -> Option<Frame> {
         let (leaf, slot) = self.leaf(address).ok()?;
-        let page = self.allocate_page()?;
+        let frame = A::frames().allocate::<A>()?;
+        let page = frame.address();
         A::with_window(0, page, |bytes| {
-            // SAFETY: `page` is a fresh, zeroed frame that only this space
-            // owns, mapped by the window at `bytes` for `PAGE` bytes.
+            // SAFETY: `page` is a fresh, zeroed frame that only the caller
+            // will own, mapped by the window at `bytes` for `PAGE` bytes.
             fill(unsafe { core::slice::from_raw_parts_mut(bytes, PAGE) });
             if matches!(kind, Kind::Code) {
                 A::sync_code(bytes as usize, PAGE);
@@ -150,7 +220,7 @@ impl<A: Arch> AddressSpace<A> {
         // SAFETY: a table of this space.
         unsafe { table::<A>(leaf)[slot] = A::user_leaf_entry(page, kind) };
         A::publish_tables();
-        Some(())
+        Some(frame)
     }
 
     /// Maps `frame`, which this space does not own, at `address`. Fails if out
@@ -286,11 +356,10 @@ impl<A: Arch> AddressSpace<A> {
     }
 }
 
-/// The space must not be active.
+/// The space must not be active. Frees what `free_step` has not, in one go:
+/// the paths that must stay bounded have called it to the end before.
 impl<A: Arch> Drop for AddressSpace<A> {
     fn drop(&mut self) {
-        for frame in self.frames.iter_mut().filter_map(Option::take) {
-            release::<A>(frame);
-        }
+        while !self.free_step(usize::MAX, usize::MAX).1 {}
     }
 }

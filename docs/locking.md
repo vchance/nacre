@@ -278,7 +278,8 @@ low-water mark are written once a batch.
 **Audit: what else zeroes or frees many frames under the global lock.** Freeing
 a memory object or an allocation (up to 512 pages, in `DELETE`, a `DESTROY`
 step or a domain's end) stays under the lock, as a few writes a word now. An
-address space's end (up to 128 frames, one at a time) stays. `CREATE`, `SPLIT`,
+address space's end was up to 128 frames in one hold; since L2 step 1
+(docs/limits.md 4.3) it is stepped, 131 tables a hold at most. `CREATE`, `SPLIT`,
 `THREAD_CREATE`, `DOMAIN_CREATE` and `MAP` zero a few kernel frames under the
 lock; this note moves them with those calls (stages 3 to 6). Zeroing of the
 boot images is at boot only.

@@ -9,6 +9,7 @@ mod closed;
 mod cores;
 mod domains;
 mod elf;
+mod ending;
 mod fast;
 mod faults;
 mod frames;

@@ -288,6 +288,7 @@ impl<H: Host> Locked<'_, '_, H> {
     /// go, with no object locked.
     pub(super) fn settle(&mut self) {
         let s = self.s;
+        self.adopt_orphans();
         loop {
             if let Some(t) = (0..MAX_THREADS).find(|&t| self.g.pending[t].is_some()) {
                 let pending = self.g.pending[t].take().expect("found above");

@@ -126,8 +126,8 @@ kernel's own chunks, goes with the budget of the domain that made it.
 
 The calling thread does the work without returning to its program. Each step
 runs under the global lock with every table, and does one of: end one domain
-(at most 64 threads, 32 capabilities, 16 mappings of at most 512 pages each,
-or 16 384 of device memory, as `DOMAIN_END`); stop one thread; destroy one
+(at most 64 threads and 32 capabilities, as `DOMAIN_END`) or take one step of
+freeing a domain that has ended (see below); stop one thread; destroy one
 device; remove one mapping; drop an `ALLOCATE` half made from a budget that goes
 (docs/realtime.md); or destroy one object (a sweep of 512 slots, at
 most 64 wake-ups, at most 512 frames). Finding the object descends at most 16
@@ -146,6 +146,20 @@ A caller paid for by the budget, or in a domain that is, does everything that
 it can do without first, then finishes what is left in one go, without
 preemption: its own domain or thread and the budgets above it, at most about
 17 objects and one domain end.
+
+**A domain's end is itself stepped** (docs/limits.md 4.3, L2 step 1). Ending
+a domain stops its threads and deletes its capabilities in one hold, as
+before; freeing its mappings and page tables is `free_domain_step`, bounded
+(docs/realtime.md section 7), and a `DESTROY` step on a domain that is
+ending is one such step. A domain that ends by itself (`EXIT`, a fault,
+`DOMAIN_END`) and is not freed in the first step gets a thread of its own
+from the kernel to take the rest, paid by its budget and preemptible like a
+`DESTROY`; the two may run at once, and the slot is freed only when no core
+holds a thread that names it. When the caller of a `DESTROY` is in a domain
+the budget pays for, and that domain's end takes steps, the budget is noted
+in the domain and the `DESTROY` is finished by whoever takes the domain's
+last step: "in one go" above then covers the about 17 objects, not the
+tables.
 
 ### Metrics
 

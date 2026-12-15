@@ -147,6 +147,9 @@ impl Driver {
             assert_eq!(runs[0].thread, thread);
             d.processes.push(thread);
         }
+        // Few tables a step, so that a domain's end takes several, with a
+        // thread the kernel makes for it, and other calls come in between.
+        d.scheduler.global().table_step = (64, 1);
         d
     }
 
@@ -436,7 +439,7 @@ impl Driver {
         let ahead = self.scheduler.charged_ahead();
         let global = self.scheduler.global();
         for domain in global.domains.iter().flatten() {
-            assert_eq!(domain.charged, domain.space.frame_count());
+            assert_eq!(domain.charged, domain.space.table_count());
         }
         let mut paid = -(ahead as isize);
         let mut chunks = 0usize;

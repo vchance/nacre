@@ -78,8 +78,10 @@ fn a_thread_is_made_stopped_started_once_and_ends_by_its_own_call() {
     assert_eq!(rig.scheduler.domain_of(t), d);
     assert_eq!(rig.rights_in(p, cap), Some(rights::CONTROL));
     assert!(rig.world.queued().is_empty(), "stopped, so queued nowhere");
-    // The object is paid for like an endpoint: a share of a chunk.
-    assert!(rig.left(budget) < left);
+    // The object is paid for like an endpoint: a share of a chunk, here the
+    // one the program's own memory is in.
+    assert_eq!(rig.left(budget), left);
+    assert_eq!(rig.scheduler.global().objects.chunks_paid_by(budget), 1);
     rig.check();
     // Started: queued on the caller's core with what it was given.
     rig.ok(p, call::THREAD_START, [cap, ENTRY, STACK, 99]);
@@ -376,7 +378,7 @@ fn exit_ends_every_thread_and_frees_the_space_when_the_last_core_lets_go() {
     assert_eq!(rig.call(blocked, call::WAIT, [0, 0, 0, NEVER]), Outcome::Blocked);
     let (_, unstarted) = create(&mut rig, p);
     rig.world.take_kicks();
-    let space = rig.scheduler.global().domains[d].as_ref().unwrap().space.frame_count();
+    let space = rig.scheduler.global().domains[d].as_ref().unwrap().space.table_count();
     // `p` exits the program: its core is the caller's, the other two cores
     // hold threads of it.
     assert_eq!(rig.call(p, call::EXIT, [0; 4]), Outcome::Ended);
@@ -394,7 +396,7 @@ fn exit_ends_every_thread_and_frees_the_space_when_the_last_core_lets_go() {
         let global = rig.scheduler.global();
         let domain = global.domains[d].as_ref().unwrap();
         assert!(domain.ending);
-        assert_eq!(domain.space.frame_count(), space, "the space is still there");
+        assert_eq!(domain.space.table_count(), space, "the space is still there");
     }
     // The first of those cores to stop its thread frees nothing.
     assert!(matches!(finish(&mut rig, running, call::CLOCK, [0; 8]), After::Stop));

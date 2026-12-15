@@ -14,7 +14,7 @@ use crate::cap::ObjectId;
 use crate::fake::{Fake, World};
 use crate::object::{ChargeError, Object, Objects};
 use crate::scheduler::{
-    BUDGET_SLOT, NO_SLOT, call, kernel_reserve, kind, root_budget, status,
+    BUDGET_SLOT, call, kernel_reserve, kind, root_budget, status,
 };
 use crate::space::USER_BASE;
 use crate::tests::harness::{Outcome, Rig, failed};
@@ -187,7 +187,7 @@ fn every_release_gives_the_pages_back() {
 #[test]
 fn a_budget_that_cannot_pay_takes_nothing() {
     let (mut rig, _, first) = boot();
-    // What starting a program costs: its tables.
+    // What starting a program costs: its tables and its own memory.
     let probe = rig.kept_budget(Obj::budget(100));
     rig.spawn(&[], probe);
     let start = 100 - rig.left(probe);
@@ -199,23 +199,22 @@ fn a_budget_that_cannot_pay_takes_nothing() {
     assert_eq!(before.0, 0);
     let budget = BUDGET_SLOT as u64;
     let [low, high] = abi::pack_name("child");
+    // What costs a page. (An endpoint or a thread costs none while the chunk
+    // the program's own memory is in has room.)
     for (number, args) in [
         (call::ALLOCATE, [budget, 1, 0, 0]),
-        (call::CREATE, [budget, kind::ENDPOINT, 0, 0]),
         (call::DOMAIN_CREATE, [budget, low, high, 0]),
-        (call::THREAD_CREATE, [budget, NO_SLOT, 0, 0]),
         (call::SPLIT, [budget, 10, 0, 0]),
     ] {
         assert_eq!(rig.call(p, number, args), failed(status::NO_MEMORY));
         assert_eq!((rig.left(tight), rig.pool_used(), rig.sandbox_used()), before);
     }
-    // One page: enough for a domain's root table and not for the chunk its
-    // object needs, so the charge for the table is given back.
+    // One page: not enough for a page and its list.
     let one = rig.kept_budget(Obj::budget(start + 1));
     let q = rig.spawn(&[], one);
     let before = (rig.left(one), rig.pool_used(), rig.sandbox_used());
     assert_eq!(before.0, 1);
-    let made = rig.call(q, call::DOMAIN_CREATE, [budget, low, high, 0]);
+    let made = rig.call(q, call::ALLOCATE, [budget, 1, 0, 0]);
     assert_eq!(made, failed(status::NO_MEMORY));
     assert_eq!((rig.left(one), rig.pool_used(), rig.sandbox_used()), before);
     let _ = first;
@@ -231,8 +230,9 @@ fn a_mapping_takes_no_more_tables_than_the_budget_covers() {
     let probe = rig.kept_budget(Obj::budget(100));
     rig.spawn(&[], probe);
     let start = 100 - rig.left(probe);
-    // Its start, one page with its list and the chunk, and one page more.
-    let budget = rig.kept_budget(Obj::budget(start + 4));
+    // Its start, one page with its list (the chunk is there), and one page
+    // more.
+    let budget = rig.kept_budget(Obj::budget(start + 3));
     let p = rig.spawn(&[], budget);
     let made = rig.call(p, call::ALLOCATE, [BUDGET_SLOT as u64, 1, 0, 0]);
     let Outcome::Reply([status::OK, memory, _]) = made else {

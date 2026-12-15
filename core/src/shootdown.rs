@@ -203,3 +203,66 @@ impl Shootdown<'static> {
         Shootdown::new(state, sets, domains)
     }
 }
+
+/// Frames unmapped from the kernel's half, on a machine whose invalidation
+/// reaches only the core that makes it (x86-64): a count every core catches up
+/// with at its next entry to the kernel and before it next leaves it, by
+/// forgetting every translation it holds (`docs/limits.md` section 3).
+///
+/// The core that unmaps clears the entry, forgets the translation itself, and
+/// only then counts (`unmapped`). A core that finds the count ahead of what it
+/// last saw (`catch_up`) reads the count **before** it flushes, so its flush
+/// comes after the clearing of every entry the count covers, and a walk after
+/// it finds none of them: once a core has caught up with a count, it holds no
+/// translation of a frame unmapped before that count. A frame unmapped while
+/// it flushes is counted after what it read, and is caught up with next time.
+pub struct KernelUnmaps {
+    count: AtomicU64,
+}
+
+impl KernelUnmaps {
+    #[cfg(not(loom))]
+    pub const fn new() -> Self {
+        KernelUnmaps {
+            count: AtomicU64::new(0),
+        }
+    }
+
+    #[cfg(loom)]
+    pub fn new() -> Self {
+        KernelUnmaps {
+            count: AtomicU64::new(0),
+        }
+    }
+
+    /// An entry of the kernel's half was cleared, and this core has forgotten
+    /// its translation: every other core is to forget it too.
+    pub fn unmapped(&self) {
+        self.count.fetch_add(1, SeqCst);
+    }
+
+    /// How many unmaps there have been.
+    pub fn count(&self) -> u64 {
+        self.count.load(SeqCst)
+    }
+
+    /// Brings a core up to date: if frames were unmapped since `seen`, the
+    /// count this core last caught up with, runs `flush`, which forgets every
+    /// translation the core holds, and notes the count read before it.
+    /// Whether it flushed. One load when there is nothing to do.
+    pub fn catch_up(&self, seen: &mut u64, flush: impl FnOnce()) -> bool {
+        let now = self.count.load(SeqCst);
+        if now == *seen {
+            return false;
+        }
+        flush();
+        *seen = now;
+        true
+    }
+}
+
+impl Default for KernelUnmaps {
+    fn default() -> Self {
+        Self::new()
+    }
+}

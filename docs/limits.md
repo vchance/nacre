@@ -27,7 +27,7 @@ by capabilities (about 1 GiB), and 16 x 16 x 2 MiB more by such mappings
 |---|---|---|---|
 | 2 MiB a memory object (also an image, a loader step, a heap growth) | `PageList::MAX`, `loader`, `user/src/heap.rs` | one list frame | a tree of list frames (4.1) |
 | 16 mappings a domain (and 16 segments, `loader`) | `MAX_MAPPINGS` | an array in the domain | records, paid per mapping (4.2) |
-| 128 frames an address space (about 250 MiB of page tables' reach) | `space.rs` `MAX_FRAMES` | an array of owned frames | a count (4.3) |
+| 128 frames an address space (about 250 MiB of page tables' reach) | `space.rs` `MAX_FRAMES` | an array of owned frames | a count (4.3): **gone**, L2 step 1 |
 | Kernel pool: a sixteenth of RAM, at most 256 MiB or RAM/128 | `frames.rs` `Planner` | no kernel mapping changes after boot | grows and shrinks (section 3) |
 | 32 slots a domain | `abi::SLOTS` | an array | a capability space (5) |
 | 592 tree nodes | `PLACES` | a pool sized from the tables | links in the slots (5) |
@@ -90,16 +90,9 @@ has any free.
   that a chunk is refused (`new_chunk`). Stage L4 widens the id.
 - The root budget is the sandbox's free pages less a reserve for what the
   kernel makes for nobody (the 32 device claims). The floor is not counted.
-- Invalidation. Arm: `tlbi vaae1is` with the barriers, exact. x86-64: a local
-  `invlpg` only. A remote core may keep the translation of a frame that was
-  freed. That is harmless here, and the reason is worth stating: the kernel
-  never reads a freed kernel frame through it, the same address maps the same
-  frame if it is grown again (linear: `DIRECT + physical`), with the same
-  permissions, and a sandbox frame is never reached through the kernel half
-  except by the window. A stale entry would matter only if a frame could be
-  reused for something the kernel half must not reach, and none is. This is a
-  weaker guarantee than Arm's and a deliberate one; a stage that adds kernel
-  memory of another kind of permission must add a shootdown here.
+- Invalidation. Arm: `tlbi vaae1is` with the barriers, exact. x86-64 has no
+  broadcast invalidation; see "The x86-64 invalidation, reviewed" below for
+  what L1 did, why it was not sound, and what is built now.
 
 Then both kinds come from the same frames, one number per budget is correct
 again, and 1.3 is gone. Sandbox frames are still never mapped in the kernel's
@@ -112,6 +105,59 @@ fixes the pool as it was and fails the way the original fault did), threaded
 isolation tests, a proptest that frames held never exceed what budgets hold,
 a loom model of two cores allocating with the floor empty, the fuzzer's
 accounting, and the boot's `kernel memory grows` check on both architectures.
+
+### The x86-64 invalidation, reviewed (L2, 2026-12-15)
+
+L1 unmapped a grown frame on x86-64 with one `invlpg` on the core that freed
+it, and argued that a stale translation elsewhere was harmless. The review
+for L2 found that argument wrong in two ways.
+
+1. *The frame is reused for what the kernel half must not reach.* A grown
+   frame goes back to the sandbox allocator, and the next `ALLOCATE` may hand
+   it to a program as its memory. Any core that still caches the linear
+   translation then has a kernel-half mapping, writable, of a page of sandbox
+   memory: exactly what docs/no-direct-map.md section 1 exists to prevent (a
+   wild kernel pointer or a speculative gadget reaching sandbox memory). The
+   L1 text said "none is"; a sandbox page is.
+2. *`invlpg` did not even cover the freeing core.* The linear entries were not
+   global, so `invlpg` forgot the translation under the current PCID only. The
+   same core kept it under every other domain's PCID, with no bound in time
+   (PCIDs are kept across switches with no flush).
+
+Nothing reads through such an entry in correct kernel code, so this was a
+weakening of the no-direct-map defence, not a way to corrupt memory by
+itself. It is fixed as follows (`kernel/src/linear.rs`,
+`arch/x86_64/paging.rs`, `core/src/shootdown.rs` `KernelUnmaps`):
+
+- A grown frame's entry is **global** (CR4.PGE is on; the window's entries
+  already were), so the freeing core's `invlpg` forgets it under every PCID.
+- Each unmap is **counted** after the entry is cleared and the local
+  invalidation is done. Every core keeps the count it last caught up with,
+  and compares on its way in from a program, before it runs a program or
+  takes a step of kernel work, and when it wakes from idle. If the count
+  moved it forgets every translation it has, global ones included (CR4.PGE
+  off and on). It reads the count before it flushes, so the flush is after
+  the clearing of every entry the count covers.
+- The cost when nothing was unmapped (nearly always: only grown frames are
+  ever unmapped) is one load of a shared, rarely written word on each kernel
+  entry. A flush costs a core its TLB, once for any number of frames.
+
+What is left open, on purpose: a core that is inside the kernel when another
+core frees a grown frame keeps the stale entry until it next leaves the
+kernel or takes its next step, a hold bounded by docs/realtime.md section 7
+with interrupts masked. In that window the frame may already be a program's.
+Closing it would take an interrupt to every core and a wait for cores that
+are in the kernel, for each kernel frame freed, with locks held, on the path
+of every `release`; the kernel's cores do not take interrupts in kernel code
+at all, so "wait" would mean each core polling at safe points. That was
+judged not worth it: an attacker needs a kernel read or write primitive
+aimed at one address, inside one bounded kernel stretch of another core,
+that it cannot extend. Arm has no such window.
+
+Tests: `tests/cores.rs` `a_core_catches_up_with_kernel_unmaps_once`, the loom
+model `loom_a_core_that_catches_up_holds_no_translation_of_a_frame_unmapped_before`,
+and the boot's `kernel memory grows` check, which on x86-64 now also asserts
+the unmap was counted and that a core that had not seen it flushes once.
 
 ### Measured at L1 (2026-12-15)
 
@@ -171,21 +217,69 @@ The array of 128 frames goes; the space keeps a count, and charges as now. A
 space is freed by walking its own tables, one table a step, with a cursor. The
 root task's own pages become memory objects like anyone's.
 
-### 4.4 Status of L2 (2026-12-15): not built
+**Built (L2 step 1).** `core/src/space.rs`: an address space owns only its
+page tables, which it counts (`table_count`, a limit the budget sets), and
+frees by `free_step(look, most)`: a walk from a cursor that reads at most
+`look` entries of upper tables and frees at most `most` tables (and the up to
+three upper tables that emptied), giving `(freed, done)`. There is no list of
+frames, so no limit of 128.
 
-Stage L1 is built; L2 is not started in code. Raising any one of its limits
-alone would break a bound `docs/realtime.md` section 7 states, because today
-the fixed sizes *are* the bounds of the holds: `MAX_FRAMES` (128) bounds the
-end of an address space, `MAX_MAPPINGS` (16) bounds a domain's end and a
-`DELETE`, `PageList::MAX` (512) bounds a free and a `MAP`. So the pieces go
-together, in this order, each with its tests:
+- *A program's own pages.* The image and stack of a program the kernel starts
+  are loaded into memory objects paid for by its budget and mapped like any
+  other memory (`load_image`, `map_new_memory`): a list frame each, charged.
+  A started program costs about three pages more than before (two lists and
+  the chunk that holds the objects). The mapping array has eight more
+  entries for them until step 2 replaces it.
+- *A domain's end is stepped.* `end_domain` does what it did (threads,
+  capabilities, one log line) and then takes one step of `free_domain_step`:
+  mappings, no new one begun once 512 pages are unmapped; then tables,
+  `TABLE_STEP` = 2 048 entries read and 128 tables freed, each frame given
+  back to the budget as it goes; then the slot. A domain that kept to a
+  gigabyte or two ends in that one hold, as before. For a larger one the
+  kernel makes a thread *of that domain*, paid by its budget, with no program
+  and no page tables, at the best-effort priority (`undertake`,
+  `Work::End`), which takes the remaining steps as a `DESTROY` takes its own:
+  preemptible between steps, on the dead domain's time and nobody else's.
+  docs/teardown.md says "the thread that exits does the work"; that thread's
+  slot is what the new thread takes, since the exiting thread's own context
+  and tables are among what is freed.
+- *Who else steps.* The walk keeps no state but the cursor in the space, so
+  any holder of the lock continues it: a `DESTROY` of the budget
+  (`teardown_step`), the end of the run (in one go). A `DESTROY` never frees
+  the slot under a thread that a core holds: it marks it dying and waits, as
+  for any thread, and that core takes the last step.
+- *A `DESTROY` of one's own budget* ends the caller's domain; if that takes
+  steps, the budget is noted in the domain (`Domain::finish`) and whoever
+  takes the domain's last step finishes the `DESTROY`.
+- *No thread slot.* A domain that never had a thread, ended while all 64
+  slots are taken, waits (`Global::orphans`) until a slot is free; the check
+  is in `settle`. It holds only its tables meanwhile, which its budget pays.
+- `DOMAIN_END` and `EXIT` return as before; the budget gets the table pages
+  back as they are freed, so a parent that ends a large child and at once
+  needs every page back either waits or destroys the child's budget.
 
-1. Address-space tables counted, not listed (`core/src/space.rs`): free by
-   walking the tables with a cursor, a table a step, so a domain's end becomes
-   stepped (it is a single global hold today, `end` in the scheduler). The
-   kernel-started programs' own pages (image and stack, `spawn`) are the only
-   frames a space owns besides tables: they must become memory objects of the
-   spawn's budget first, or be tracked in a chain of kernel frames.
+Tests: `tests/space.rs` (`tables_are_freed_in_bounded_steps_from_a_cursor`,
+the proptest with random `look` and `most`), `tests/ending.rs` (five cases:
+the per-step bound, `DESTROY` taking over, `DESTROY` of one's own budget, the
+end of the run, no free slot), the loom model
+`loom_the_steps_of_a_domains_end_racing_a_destroy_of_its_budget`, the
+system-call fuzzer with one table a step, and the `heap` program on both
+architectures (two domains of 41 tables: one left to free itself, one
+destroyed at once).
+
+### 4.4 Status of L2 (2026-12-15)
+
+Raising any one of L2's limits alone would break a bound `docs/realtime.md`
+section 7 states, because the fixed sizes *were* the bounds of the holds:
+`MAX_FRAMES` (128) bounded the end of an address space, `MAX_MAPPINGS` (16)
+bounds a domain's end and a `DELETE`, `PageList::MAX` (512) bounds a free and
+a `MAP`. So the pieces go together, in this order, each with its tests.
+Step 1 is built (4.3); see the end of this section for the others.
+
+1. **Built.** Address-space tables counted, not listed (`core/src/space.rs`):
+   freed by walking the tables with a cursor, so a domain's end is stepped.
+   The kernel-started programs' own pages (image and stack, `spawn`) are
+   memory objects of the spawn's budget. See 4.3.
 2. Mapping records as budget-paid nodes on a per-domain list, replacing
    `mappings: [Option<Mapping>; 16]`, with `unmap_where`, `DELETE`, `REVOKE`,
    `destroy_object` and the teardown walking the list.
@@ -198,6 +292,69 @@ together, in this order, each with its tests:
 Review 11.2 holds for each: the mapping records, list frames and table frames
 are charged to a budget in the same change that lets them grow. L1 already
 supplies what they need (any kernel allocation is a page of a budget).
+
+**Steps 2 to 4 are not built**, and step 2 was stopped before any code, on
+purpose. What limits remain exactly as they were: 16 mappings a program can
+make (the array is 24 long since step 1: eight entries are for the mappings
+the kernel makes for an image and a stack), 2 MiB a memory object, and the
+loader's, heap's and image limits. The ABI is still 2.1.
+
+Why step 2 is larger than "an array becomes a list", found when it was
+planned against the code:
+
+- **`DELETE` is one hold, and must become stepped first.** Deleting a
+  capability removes every mapping made through it (`unmap_through`), each up
+  to 512 pages and a shootdown. Sixteen bounds that today. With records, one
+  capability can carry any number of mappings, so `DELETE` needs a cursor and
+  a "being deleted" capability that other calls refuse, as `REVOKE` has; and
+  `delete_capability` is also called from a domain's end (32 times in one
+  hold), from `REVOKE`, from `DESTROY` steps and from the last capability to
+  device memory (every mapping of it in every domain). Each of those callers
+  then needs the same step.
+- **Finding a mapping must not be a search.** `REVOKE` looks for "a mapping
+  that goes with this capability" over every domain's array at each node
+  (`mapping_of`, 16 x 16 compares); with records that is a walk of every
+  mapping in the system. The design's answer (4.2: a mapping is a node under
+  its capability) needs the capability tree to hold mapping nodes, and the
+  tree's nodes are the fixed `PLACES` pool (592) that section 5 replaces.
+  Without section 5, each capability needs a list head of its own for the
+  mappings made through it and for those derived from it into other domains.
+- **Re-tying is O(mappings).** Deleting the capability a `MAP_INTO` was made
+  from moves its mappings up to the parent (`Tie::Derived`), today a loop
+  over 16 entries a domain; with lists it is a splice plus a rewrite of each
+  record, unless records name a shared anchor and not the capability.
+
+So step 2 is: stepped `DELETE` (a new kind of `Work`), per-capability mapping
+lists, then the records. It is a change to the meaning of `DELETE` for every
+caller, and wants the owner's eye on the "being deleted" state before it is
+built; steps 3 and 4 stand on it (a large object is useless with 16
+mappings of 2 MiB, and the stepped unmap of step 3 is the same cursor).
+
+### Measured at L2 step 1 (2026-12-15)
+
+Master (`6f1b5df`) against step 1 with the x86-64 invalidation change,
+alternating, new run second each time; medians of 5 (host IPC bench) and of 3
+(`scale`, debug kernels, a busy Apple host). Ops/s a core at 1 / 8 cores.
+
+| Measure | master | step 1 |
+|---|---|---|
+| `cargo bench ... ipc_round_trip`, ns (host, fake machine) | 232.4 | 233.7 (+0.6%) |
+| `arm-hvf-8-scale` IPC round trip | 94467 / 57091 | 97828 / 56683 |
+| `arm-hvf-8-scale` `ALLOCATE` 16 pages, own domain | 21888 / 2029 | 22556 / 2174 |
+| `arm-hvf-8-scale` `ALLOCATE` 512 pages, own domain | 2362 / 638 | 2413 / 664 |
+| `arm-hvf-8-scale` map and delete, own domain | 19415 / 1506 | 20097 / 1558 |
+| `arm-hvf-8-scale` create, start and destroy a domain (1 core) | 932 | 887 (-4.8%) |
+| `x86-usb-q35-8-scale` (TCG) IPC round trip | 936 / 1495 | 1042 / 1616 |
+| `x86-usb-q35-8-scale` (TCG) `ALLOCATE` 16 pages, own domain | 334 / 25 | 481 / 199 |
+| `x86-usb-q35-8-scale` (TCG) map and delete, own domain | 318 / 15 | 363 / 132 |
+
+On Arm everything is inside the runs' spread except starting and destroying
+a domain, about 5% slower: a started program is two more memory objects and
+two more mappings. The x86-64 figures are QEMU's emulation, not hardware, and
+are no timing reference; the large gain at 8 cores there was not explained
+(the global linear entries are the likely cause, since they are the only
+x86-only change) and has not been measured on a real machine. The cost the
+change was expected to add, one load a kernel entry, does not show.
 
 ## 5. Capability spaces
 

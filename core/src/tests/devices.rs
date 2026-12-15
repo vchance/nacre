@@ -388,6 +388,8 @@ fn deleting_the_last_capability_to_device_memory_unmaps_it_everywhere() {
             .iter()
             .flatten()
             .flat_map(|d| d.mappings.iter().flatten())
+            // Not what the programs themselves were loaded into.
+            .filter(|m| matches!(global.objects.get(m.object), Some(crate::object::Object::DeviceMemory { .. })))
             .count()
     };
     assert_eq!(used(&w), 1);

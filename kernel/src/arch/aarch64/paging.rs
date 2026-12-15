@@ -127,6 +127,24 @@ pub fn kernel_unmapped(at: usize) {
     }
 }
 
+/// The entry that maps a frame the kernel took from sandbox memory at its
+/// linear address (`crate::linear`): kernel data. Entries of the kernel's half
+/// are global here as they are.
+pub fn grown_entry(physical: usize) -> u64 {
+    leaf_entry(physical, Kind::Data, false)
+}
+
+/// How many unmaps of the kernel's half other cores have still to hear of:
+/// none ever, as `kernel_unmapped` reaches every core.
+pub fn kernel_unmaps() -> u64 {
+    0
+}
+
+/// Nothing to forget: the core that unmapped a frame invalidated it here too.
+pub fn forget_kernel_unmaps(_seen: &mut u64) -> bool {
+    false
+}
+
 /// Masks every interrupt on this core; returns what to give `restore_interrupts`.
 pub fn mask_interrupts() -> usize {
     let saved: u64;

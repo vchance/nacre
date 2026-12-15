@@ -1,6 +1,5 @@
 use proptest::prelude::*;
 
-use crate::elf::load;
 use crate::fake::{Fake, World};
 use crate::mm::PAGE;
 use crate::space::{AddressSpace, USER_BASE, USER_END};
@@ -71,8 +70,38 @@ pub(super) fn load_segment(
     }
 }
 
-fn space() -> AddressSpace<Fake> {
-    AddressSpace::new().unwrap()
+/// A space and the pages a program was loaded into, which are the test's.
+struct Loaded {
+    space: AddressSpace<Fake>,
+    pages: Vec<crate::frames::Frame>,
+}
+
+impl std::ops::Deref for Loaded {
+    type Target = AddressSpace<Fake>;
+    fn deref(&self) -> &Self::Target {
+        &self.space
+    }
+}
+
+impl Drop for Loaded {
+    fn drop(&mut self) {
+        use crate::arch::Arch;
+        for frame in self.pages.drain(..) {
+            Fake::frames().free(frame);
+        }
+    }
+}
+
+fn space() -> Loaded {
+    Loaded {
+        space: AddressSpace::new().unwrap(),
+        pages: Vec::new(),
+    }
+}
+
+fn load(image: &[u8], into: &mut Loaded) -> Result<usize, &'static str> {
+    let Loaded { space, pages } = into;
+    crate::elf::load(image, space, |frame| pages.push(frame))
 }
 
 fn good() -> Vec<u8> {

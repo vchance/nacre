@@ -458,6 +458,45 @@ fn shootdown_two_cores_model() {
     assert!((0..3).all(|core| !state.is_running(core, 0)));
 }
 
+/// A core unmaps a frame from the kernel's half where the invalidation is its
+/// own only (x86-64): it clears the entry, then counts. Another core, which
+/// has the translation cached, comes into the kernel (catches up), may use
+/// kernel memory, and catches up again. After a catch-up that began once the
+/// count was made, it holds no translation of the frame: it flushed after the
+/// entry was cleared, so what it walks again is not there.
+#[test]
+fn loom_a_core_that_catches_up_holds_no_translation_of_a_frame_unmapped_before() {
+    use crate::shootdown::KernelUnmaps;
+    loom::model(|| {
+        // The entry (1: mapped), and whether the unmap has been counted.
+        let entry = Arc::new(AtomicUsize::new(1));
+        let counted = Arc::new(AtomicUsize::new(0));
+        let unmaps = Arc::new(KernelUnmaps::new());
+        let other = {
+            let (entry, counted, unmaps) = (entry.clone(), counted.clone(), unmaps.clone());
+            thread::spawn(move || {
+                // What this core's TLB holds of the frame.
+                let mut cached = Some(1);
+                let mut seen = 0;
+                for _ in 0..2 {
+                    let after = counted.load(SeqCst) == 1;
+                    unmaps.catch_up(&mut seen, || cached = None);
+                    if after {
+                        // Kernel code touches the address: a cached
+                        // translation is used, a missing one is walked.
+                        let used = *cached.get_or_insert_with(|| entry.load(SeqCst));
+                        assert_eq!(used, 0, "a translation outlived a catch-up after the unmap");
+                    }
+                }
+            })
+        };
+        entry.store(0, SeqCst);
+        unmaps.unmapped();
+        counted.store(1, SeqCst);
+        other.join().unwrap();
+    });
+}
+
 #[test]
 fn loom_a_shootdown_reaches_every_core_running_a_process() {
     // Three threads that spin make a large space: one forced preemption is
@@ -2063,6 +2102,82 @@ fn made(s: &Sched, p: usize, number: u64, a: [u64; 4]) -> u64 {
     }
 }
 
+/// Core `core` takes from its queue each thread the kernel made to free an
+/// ending domain, and runs its steps to the end, as a core does: a domain's
+/// tables are freed a few a step (one, under loom), by such a thread when the
+/// hold that ended the domain did not finish. How many it ran.
+fn free_endings(s: &Sched, core: usize) -> usize {
+    CORE.with(|c| c.set(core));
+    let queued: Vec<usize> = RUNS.lock().unwrap().iter().map(|run| run.1).collect();
+    let mut ran = 0;
+    for t in queued {
+        let id = s.id(t);
+        if !s.alive(t) || !s.is_working(id) {
+            continue;
+        }
+        // One a `DESTROY` ended meanwhile is no longer there to take.
+        let Some(run) = s.admit(id, core) else {
+            continue;
+        };
+        assert_eq!(run.root, 0, "it runs on no program's tables");
+        ran += 1;
+        let mut context = run.context;
+        loop {
+            match s.finish(id, context, Event::Work, core) {
+                After::Work(next, waiting) => {
+                    if waiting {
+                        thread::yield_now();
+                    }
+                    context = next;
+                }
+                After::Stop => {
+                    assert!(s.park(id).is_none());
+                    break;
+                }
+                _ => panic!("a thread with no program was given an answer"),
+            }
+        }
+    }
+    ran
+}
+
+/// A domain's end takes several steps, by a thread of its own on one core,
+/// while another core destroys the budget that pays for it: the `DESTROY`
+/// takes steps of the same walk, never frees the domain's slot under the
+/// thread while a core holds it, and waits for it; the thread finds less to
+/// do, or nothing, and ends. Either way the domain, its tables, its thread
+/// and the budget are gone, and everything is given back, once.
+#[test]
+fn loom_the_steps_of_a_domains_end_racing_a_destroy_of_its_budget() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    check_big_shallow(|| {
+        let (s, budget, _) = world();
+        let m = s.spawn_bare("m", &[], budget).unwrap();
+        let b = crate::scheduler::BUDGET_SLOT as u64;
+        let left = s.global().objects.left(budget);
+        let sub = made(&s, m, call::SPLIT, [b, 40, 0, 0]);
+        let child = made(&s, m, call::DOMAIN_CREATE, [sub, 0, 0, 0]);
+        let memory = made(&s, m, call::ALLOCATE, [sub, 1, 0, 0]);
+        let at = crate::space::USER_BASE as u64;
+        made(&s, m, call::MAP_INTO, [child, memory, at, abi::access::READ_ONLY]);
+        RUNS.lock().unwrap().clear();
+        let ended = syscall(&s, m, 0, call::DOMAIN_END, args([child, 0, 0, 0]));
+        assert_eq!(ended, Done::Ran([status::OK, 0, 0, 0, 0, 0, 0, 0]));
+        assert_eq!(s.global().domains.iter().flatten().count(), 2, "four tables are several steps");
+        let other = {
+            let s = s.clone();
+            spawn_big(move || free_endings(&s, 1))
+        };
+        let destroyed = syscall(&s, m, 0, call::DESTROY, args([sub, 0, 0, 0]));
+        assert_eq!(destroyed, Done::Ran([status::OK, 0, 0, 0, 0, 0, 0, 0]));
+        other.join().unwrap();
+        s.check_waits();
+        assert_eq!(s.global().domains.iter().flatten().count(), 1);
+        assert_eq!((0..crate::scheduler::MAX_THREADS).filter(|&i| s.alive(i)).count(), 1);
+        assert_eq!(s.global().objects.left(budget), left, "all of it given back, once");
+    });
+}
+
 /// `DOMAIN_END` of a child on one core racing a second call into the child on
 /// another: the call comes wholly first, and what it did is undone by the end,
 /// or finds the domain gone. Either way nothing of the child is left. `into` is
@@ -2092,6 +2207,8 @@ fn end_against(into: fn(u64, u64, u64) -> (u64, [u64; 4])) {
             matches!(done, Done::Ran([status::OK | status::GONE, ..])),
             "{done:?}"
         );
+        // What the end left of the child's tables, a thread of its own frees.
+        free_endings(&s, 0);
         s.check_waits();
         assert_eq!(s.global().domains.iter().flatten().count(), 1);
         // No mapping keeps the memory, and no thread of the child is left.

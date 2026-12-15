@@ -726,12 +726,19 @@ def check(text, cores, arm=False):
         "unmapped in the kernel half; kernel pool ",
         "kernel pool: at most ",
         "kernel memory grows: sandbox frame ",
+        # What the other cores do about a frame unmapped from the kernel's
+        # half: Arm tells them at once, x86 counts it for them to catch up.
+        ("given back; its translation forgotten on every core at once" if arm
+         else "given back; its translation counted, and forgotten by a core that catches up"),
         "consumer: received 12 messages through the ring",
         "producer: all 12 delivered",
         "[kernel] consumer killed: Memory { address: 400010000000",
         "[kernel] intruder killed",
         "[kernel] spinner exited",
         "split budget enforced; objects paid for and given back; 8 MiB over the limit refused",
+        # A domain with more page tables than one hold frees: ended, and
+        # freed in steps by its own thread and by its budget's DESTROY.
+        "heap: two domains of 41 page tables each ended and freed in steps",
         "[kernel] heap exited",
         "fuzzer: survived",
         "allocating after: answered",

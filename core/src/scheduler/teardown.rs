@@ -57,8 +57,19 @@ pub(super) enum Work {
     Revoke(Revocation),
     /// An `ALLOCATE`, whose state is in `Scheduler::making` (`allocate`).
     Allocate,
+    /// Freeing an ending domain, by a thread the kernel made for it
+    /// (`Locked::undertake`), which ends when the domain is gone.
+    End(End),
     /// The budget is gone: the call is to be answered.
     Done,
+}
+
+/// What a thread made to free an ending domain works on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct End {
+    /// The domain's slot, and which use of it.
+    pub(super) domain: usize,
+    pub(super) generation: u64,
 }
 
 /// How a step left things.
@@ -140,6 +151,7 @@ impl<H: Host> Locked<'_, '_, H> {
             Some(Work::Destroy(root)) => root,
             Some(Work::Revoke(revocation)) => return self.continue_revoke(t, revocation),
             Some(Work::Allocate) => unreachable!("an ALLOCATE's steps are not taken here"),
+            Some(Work::End(end)) => return self.continue_end(t, end),
             _ => return self.answered(t),
         };
         s.metrics.teardown_step();
@@ -151,10 +163,17 @@ impl<H: Host> Locked<'_, '_, H> {
             Step::OwnDomain => {
                 let d = s.domain_of(t);
                 self.end(d, domain::how::ENDED, format_args!("destroyed its own budget"));
-                // The caller is gone, so what is left, a domain object and the
-                // budgets above it, goes now.
-                while self.teardown_step(None, root) == Step::More {
-                    s.metrics.teardown_step();
+                // The caller is gone. If its domain went with it, what is
+                // left, a domain object and the budgets above it, goes now.
+                // If the domain is still being freed (in steps, or a core
+                // holds a thread of it), the budget waits for that: whoever
+                // takes the domain's last step finishes this (`Freed::Done`).
+                if self.g.domains[d].is_some() {
+                    let held = self.g.objects.hold(root);
+                    let before = self.domain(d).finish.replace(held);
+                    debug_assert!(before.is_none(), "a domain that had ended made a call");
+                } else {
+                    self.finish_teardown(root);
                 }
                 Flow::Ended
             }
@@ -177,9 +196,49 @@ impl<H: Host> Locked<'_, '_, H> {
     pub(super) fn clear_work(&mut self, t: usize) {
         let work = self.s.thread(t).work.take();
         self.s.working.fetch_and(!(1 << t), Relaxed);
-        if let Some(Work::Destroy(budget)) = work {
-            self.release(budget);
+        match work {
+            Some(Work::Destroy(budget)) => self.release(budget),
+            _ => {}
         }
+    }
+
+    /// The rest of a `DESTROY` of `root` whose caller has ended: what is left
+    /// when only the caller's domain kept it from finishing, a domain object
+    /// and the budgets above it, at most about 17 objects.
+    pub(super) fn finish_teardown(&mut self, root: ObjectId) {
+        while self.teardown_step(None, root) == Step::More {
+            self.s.metrics.teardown_step();
+        }
+    }
+
+    /// A step of thread `t`, which the kernel made to free an ending domain
+    /// (`undertake`): one step of freeing it, and, when it is gone, the end of
+    /// the thread.
+    fn continue_end(&mut self, t: usize, end: End) -> Flow {
+        let d = end.domain;
+        let there = self.g.domains[d].is_some() && self.g.domain_generation[d] == end.generation;
+        let mut finish = None;
+        if there {
+            match self.free_domain_step(d) {
+                Freed::More => return Flow::Working(false),
+                Freed::Wait => return Flow::Working(true),
+                Freed::Done(owed) => finish = owed,
+            }
+        }
+        // Its budget's `DESTROY`, if the domain's end held one up.
+        if let Some(root) = finish {
+            self.release(root);
+            // This thread is paid for by what goes: it lets go first, as a
+            // thread that destroys the budget that paid for it does.
+            let paid = self.s.thread(t).budget.take();
+            if let Some(paid) = paid {
+                self.release(paid);
+            }
+            self.finish_teardown(root);
+        }
+        self.clear_work(t);
+        self.retire_thread(t);
+        Flow::Ended
     }
 
     /// The budget thread `t` was destroying is gone: answers its call.
@@ -202,28 +261,50 @@ impl<H: Host> Locked<'_, '_, H> {
                 .is_some_and(|domain| g.objects.within(domain.budget, root))
         };
         // Domains first, so that nothing of them runs while the rest goes.
+        // One that is ending is freed a step at a time, once no core holds a
+        // thread that ran its program.
+        let mut waiting = false;
         for d in 0..MAX_DOMAINS {
+            if own == Some(d) || !doomed_domain(self.g, d) {
+                continue;
+            }
             let running = self.g.domains[d].as_ref().is_some_and(|domain| !domain.ending);
-            if own != Some(d) && running && doomed_domain(self.g, d) {
+            if running {
                 self.end(d, domain::how::ENDED, format_args!("destroyed with its budget"));
                 return Step::More;
+            }
+            match self.free_domain_step(d) {
+                Freed::More | Freed::Done(None) => return Step::More,
+                Freed::Wait => waiting = true,
+                // The domain's end held up a `DESTROY` whose caller is gone:
+                // of this budget or of one below it, which this one covers.
+                // (Not of one above: that one came to its caller's domain
+                // only once everything else it paid for was gone, this
+                // budget too.)
+                Freed::Done(Some(other)) => {
+                    debug_assert!(self.g.objects.within(other, root), "a larger DESTROY was held up");
+                    self.release(other);
+                    return Step::More;
+                }
             }
         }
         // Then threads paid for, in domains that stay; and the other threads of
         // the worker's domain, if it is to go.
         let own_doomed = own.is_some_and(|d| doomed_domain(self.g, d));
-        let mut waiting = false;
         for t in 0..MAX_THREADS {
             if Some(t) == worker {
                 continue;
             }
-            let (alive, dying, d, paid) = {
+            let (alive, dying, d, paid, frees) = {
                 let thread = s.thread(t);
-                (thread.alive, thread.dying, thread.domain, thread.budget)
+                let frees = matches!(thread.work, Some(Work::End(_)));
+                (thread.alive, thread.dying, thread.domain, thread.budget, frees)
             };
             let goes = paid.is_some_and(|paid| self.g.objects.within(paid, root))
                 || (own_doomed && own == Some(d));
-            if !alive || !goes {
+            // A thread made to free a domain goes with that domain, which is
+            // paid for as the thread is, by the steps above.
+            if !alive || !goes || frees {
                 continue;
             }
             if dying {
@@ -427,10 +508,13 @@ impl<H: Host> Locked<'_, '_, H> {
                 );
                 // Every `DESTROY` of it, and of nothing else, is done.
                 for t in 0..MAX_THREADS {
-                    let works = s.thread(t).work == Some(Work::Destroy(id));
-                    if works {
-                        s.thread(t).work = Some(Work::Done);
-                        self.release(id);
+                    let work = s.thread(t).work;
+                    match work {
+                        Some(Work::Destroy(budget)) if budget == id => {
+                            s.thread(t).work = Some(Work::Done);
+                            self.release(id);
+                        }
+                        _ => {}
                     }
                 }
                 s.metrics.budget_destroyed();
