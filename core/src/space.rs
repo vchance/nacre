@@ -30,6 +30,8 @@ pub enum MapError {
 pub struct AddressSpace<A: Arch> {
     root: usize,
     frames: [Option<Frame>; MAX_FRAMES],
+    /// How many of them are page tables, which are from the kernel pool.
+    tables: usize,
     /// How many frames it may hold; the owner raises it to what its budget
     /// allows before any change that may need more.
     limit: usize,
@@ -50,6 +52,7 @@ impl<A: Arch> AddressSpace<A> {
         let mut space = AddressSpace {
             root: 0,
             frames: [const { None }; MAX_FRAMES],
+            tables: 0,
             limit: MAX_FRAMES,
             machine: PhantomData,
         };
@@ -66,6 +69,11 @@ impl<A: Arch> AddressSpace<A> {
         self.frames.iter().flatten().count()
     }
 
+    /// How many of them are page tables, frames of the kernel pool.
+    pub fn table_count(&self) -> usize {
+        self.tables
+    }
+
     /// Lets it hold at most `limit` frames from now on.
     pub fn set_limit(&mut self, limit: usize) {
         self.limit = limit;
@@ -73,7 +81,9 @@ impl<A: Arch> AddressSpace<A> {
 
     /// A page table frame, from the kernel pool.
     fn allocate_table(&mut self) -> Option<usize> {
-        self.allocate(A::kernel_frames())
+        let table = self.allocate(A::kernel_frames())?;
+        self.tables += 1;
+        Some(table)
     }
 
     /// A frame for a program's page, from sandbox memory.

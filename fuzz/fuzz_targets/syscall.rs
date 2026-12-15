@@ -22,6 +22,7 @@
 //! Run with `cargo +nightly fuzz run syscall` from the repository root.
 #![no_main]
 
+use std::cell::Cell;
 use std::rc::Rc;
 
 use libfuzzer_sys::arbitrary::Unstructured;
@@ -37,6 +38,8 @@ use nacre_core::space::{USER_BASE, USER_END};
 const PROCESSES: usize = 3;
 const FRAMES: usize = 2048;
 const BUDGET: usize = 200;
+/// Of which this many may be frames of the kernel pool: few enough to run out.
+const KERNEL: usize = 40;
 const BUDGET_SLOT: u64 = abi::BUDGET_SLOT as u64;
 const CONTROL: u64 = 4;
 const AWKWARD: [u64; 20] = [
@@ -91,8 +94,14 @@ struct Driver {
     before: usize,
     budgets: Vec<ObjectId>,
     kernel_frames: usize,
+    /// Frames the kernel pool had free at the start, and the page lists of the
+    /// kernel's own memory in it.
+    kernel_before: usize,
+    kernel_lists: usize,
     /// The thread of each program.
     processes: Vec<usize>,
+    /// The one whose call is being made.
+    caller: Rc<Cell<usize>>,
 }
 
 impl Driver {
@@ -100,17 +109,22 @@ impl Driver {
         // The kernel pool holds page tables and objects; both are counted.
         let world = World::with_pool(FRAMES, FRAMES);
         let before = world.free_count() + world.kernel_free_count();
+        let kernel_before = world.kernel_free_count();
         let mut d = Driver {
             scheduler: Rc::new(Scheduler::new()),
             world,
             before,
             budgets: Vec::new(),
             kernel_frames: 0,
+            kernel_before,
+            kernel_lists: 0,
             processes: Vec::new(),
+            caller: Rc::new(Cell::new(0)),
         };
         let endpoint = d.kept(Object::endpoint());
         let notification = d.kept(Object::notification());
         d.kernel_frames += Object::<Fake>::memory_cost(2);
+        d.kernel_lists += Object::<Fake>::MEMORY_KERNEL;
         let memory = d.kept(Object::memory(2, None).expect("memory"));
         let control = d.kept(Object::DeviceControl);
         let all = rights::ALL;
@@ -120,7 +134,7 @@ impl Driver {
             rights::SEND | rights::GRANT,
         ];
         for ends in ends {
-            let budget = d.kept(Object::budget(BUDGET));
+            let budget = d.kept(Object::budget(BUDGET, KERNEL));
             d.budgets.push(budget);
             let reply = d.kept(Object::reply());
             let caps: [(ObjectId, Rights, u64); 5] = [
@@ -166,6 +180,7 @@ impl Driver {
             result: None,
         };
         let id = self.scheduler.id(p);
+        self.caller.set(p);
         match self.scheduler.finish(id, context, event, 0) {
             After::Continue(context) => answer = Some(context.result.expect("answered")),
             After::Switch(run) => {
@@ -257,7 +272,12 @@ impl Driver {
             return;
         }
         let s = self.scheduler.clone();
+        let caller = self.caller.clone();
         self.world.in_next_window(move || {
+            // Not the thread whose `ALLOCATE` this is: it is on a core, in it.
+            if q == caller.get() {
+                return;
+            }
             if !s.alive(q) || s.state(q) != State::Ready || s.is_working(s.id(q)) {
                 return;
             }
@@ -401,6 +421,7 @@ impl Driver {
             assert_eq!(domain.charged, domain.space.frame_count());
         }
         let mut paid = -(ahead as isize);
+        let mut kernel_paid = 0usize;
         let mut chunks = 0usize;
         let mut budgets: Vec<_> = self.budgets.iter().map(|id| id.0).collect();
         budgets.sort_unstable();
@@ -409,14 +430,19 @@ impl Driver {
             if let Some(Object::Budget {
                 left,
                 total,
+                kernel_left,
+                kernel_total,
                 parent,
                 ..
             }) = global.objects.get(id)
             {
                 assert!(left <= total, "a budget holds more than it was given");
+                assert!(kernel_left <= kernel_total, "as above, of the pool");
                 paid += (total - left) as isize;
+                kernel_paid = kernel_paid.wrapping_add(kernel_total - kernel_left);
                 if parent.is_some() {
                     paid -= *total as isize;
+                    kernel_paid = kernel_paid.wrapping_sub(*kernel_total);
                 }
                 chunks += global.objects.chunks_paid_by(id);
             }
@@ -426,6 +452,11 @@ impl Driver {
             self.before - self.world.free_count() - self.world.kernel_free_count(),
             paid as usize + kernel + self.kernel_frames,
             "frames in use differ from what budgets paid for"
+        );
+        assert_eq!(
+            self.kernel_before - self.world.kernel_free_count(),
+            kernel_paid + kernel + self.kernel_lists,
+            "pool frames in use differ from what budgets paid for"
         );
     }
 }

@@ -200,7 +200,8 @@ pub fn secondary(core: usize) -> ! {
 /// Starts the root task, the only program the kernel starts
 /// (docs/domains.md, "Root task"): it holds the boot information, every
 /// embedded image as a read-only memory object, the device control
-/// (docs/devices.md), and a budget of all the memory that is free.
+/// (docs/devices.md), and a budget of all the memory that is free, with the
+/// kernel pool that is free as its kernel pages.
 fn start_root(scheduler: &Scheduler) {
     use abi::boot::{
         CONTROL_SLOT, ENTRY_WORDS, HEADER_WORDS, IMAGE_SLOTS, INFO_SLOT, MAGIC, MAX_IMAGES,
@@ -263,7 +264,11 @@ fn start_root(scheduler: &Scheduler) {
                 Object::memory_holding(bytes).expect("out of memory for the boot images");
             (scheduler.create(object), rights::READ, 0)
         });
-    let budget = scheduler.create(Object::budget(frames::free_count()));
+    // After the boot objects, which took their frames from the pool.
+    let budget = scheduler.create(nacre_core::scheduler::root_budget(
+        frames::free_count(),
+        frames::KERNEL.free_count(),
+    ));
     if let Err(error) = scheduler.spawn("root", programs::ROOT, 0, &capabilities, budget) {
         let _ = writeln!(arch::Console, "[kernel] could not start root: {error}");
     }

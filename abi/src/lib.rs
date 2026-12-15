@@ -50,6 +50,12 @@ pub mod call {
     /// (budget, pages) -> slot: a new budget holding pages taken from this one.
     /// The new capability has the source's rights and `rights::DESTROY`: the one
     /// who splits a budget off may destroy it. `FULL` past `budget::MAX_DEPTH`.
+    /// The new budget also takes a share of the caller's kernel pages, how many
+    /// of its pages may be page tables, kernel objects and page lists: the same
+    /// share as of the pages, but at least an eighth of `pages` and at least 64
+    /// (for that minimum, never more than `pages`, nor than half of what the
+    /// source has left). A budget with
+    /// none left answers `NO_MEMORY` to what needs one.
     pub const SPLIT: u64 = 9;
     /// (budget, kind: one of `super::kind`) -> slot
     pub const CREATE: u64 = 10;

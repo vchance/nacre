@@ -62,7 +62,7 @@ take no lock in common and write no cache line in common.
 | Step | Today (all under global + 16 tables) | Proposed |
 |---|---|---|
 | Find the budget capability, check the table has room | caller's table | caller's table lock, then released |
-| Charge `pages + 1` to the budget; refuse if it or an ancestor is dying | walk up to 16 budgets | the budget's lock; ancestors' `dying` flags read as atomics |
+| Charge `pages + 1` to the budget, one of them a kernel page; refuse if it or an ancestor is dying | walk up to 16 budgets | the budget's lock; ancestors' `dying` flags read as atomics |
 | A kernel frame for the page list | kernel pool bitmap | the same, no lock |
 | Per chunk of 16: claim frames | 16 searches, 16 × 3 shared words | one or two atomic operations on the core's own group |
 | Per chunk: zero | **under the global lock** | no lock; through the core's window, as now |

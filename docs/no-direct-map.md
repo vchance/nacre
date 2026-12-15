@@ -109,6 +109,21 @@ objects, page tables and memory objects fail with the usual `NO_MEMORY` while
 sandbox frames remain (tested both ways). The boot line says how big it is and
 where.
 
+**Who may take from the pool** (added 2026-12-14). "Objects are charged to
+budgets" did not bound a program's use of the pool, since a budget's pages are
+of sandbox memory, far more than the pool has. A budget now also counts the
+pool frames it may hold (docs/limits.md 1.3). What is charged to nobody:
+
+| Taken | When | Covered by |
+|---|---|---|
+| Per-core stacks, tables, cursors; the window's tables; the kernel's mappings of them (`percore`, `window`) | boot, core 0 | the pool is made 256 KiB a core larger; the root budget gets only what is free afterwards |
+| Boot images' page lists and the chunk of the kernel's objects | boot | taken before the root budget is made |
+| Chunks for device objects (`DEVICE_CLAIM`), and a directory they may be first to need | while programs run | `kernel_reserve`, left out of the root budget |
+| The boot checks' one frame | boot | given back at once |
+
+Everything else a program causes (page tables, object chunks and directories,
+page lists) is charged to a budget's kernel pages before or as it is taken.
+
 **The bitmaps** (added 2026-12-14). There is no fixed limit on RAM. Both
 allocators' bitmaps follow the pool, in the same reservation, sized at boot: a
 bit a frame of RAM (1 MiB for 32 GiB), over up to 32 extents so that holes in

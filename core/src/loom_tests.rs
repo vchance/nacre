@@ -1178,7 +1178,7 @@ fn world() -> (Arc<Sched>, ObjectId, ObjectId) {
     // These models check what the kernel does under its locks, not the lock:
     // see `blocking_locks`.
     let s = blocking_locks(|| Arc::new(Sched::new()));
-    let budget = s.create(Object::budget(1_000));
+    let budget = s.create(Object::budget(1_000, 1_000));
     let endpoint = s.create(Object::endpoint());
     (s, budget, endpoint)
 }
@@ -1422,7 +1422,7 @@ fn loom_a_signal_racing_a_wait_on_two_cores() {
     check_big(|| {
         machine::reset();
         let s = blocking_locks(|| Arc::new(Sched::new()));
-        let budget = s.create(Object::budget(1_000));
+        let budget = s.create(Object::budget(1_000, 1_000));
         let notification = s.create(Object::notification());
         let a = s.spawn_bare("a", &[(notification, rights::SIGNAL)], budget).unwrap();
         let b = s.spawn_bare("b", &[(notification, rights::WAIT)], budget).unwrap();

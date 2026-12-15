@@ -47,6 +47,8 @@ pub struct Rig {
     pub kernel_frames: usize,
     /// Frames the kernel pool had free when the rig was made.
     pub kernel_before: usize,
+    /// Page lists of memory the kernel made, in the pool.
+    pub kernel_lists: usize,
     /// Per thread: the results it was woken with, until it calls again.
     woken: [Option<[u64; 3]>; MAX_THREADS],
     /// Per thread: all eight results of the last answer it was given.
@@ -86,7 +88,12 @@ impl Rig {
         // Miri takes over a millisecond for each page of the machine, and no
         // test that asks for this many comes near using them.
         let frames = if cfg!(miri) { frames.min(512) } else { frames };
-        let world = World::with_pool(frames, frames);
+        Rig::with_pool(frames, frames)
+    }
+
+    /// As `new`, with `pool` frames of kernel pool.
+    pub fn with_pool(frames: usize, pool: usize) -> Rig {
+        let world = World::with_pool(frames, pool);
         let before = world.free_count();
         let kernel_before = world.kernel_free_count();
         Rig {
@@ -96,6 +103,7 @@ impl Rig {
             before,
             budgets: Vec::new(),
             kernel_frames: 0,
+            kernel_lists: 0,
             woken: [None; MAX_THREADS],
             answers: [[0; WORDS]; MAX_THREADS],
             core: 0,
@@ -108,6 +116,13 @@ impl Rig {
 
     /// An object the kernel made and keeps a reference to, so it outlives the
     /// processes that hold it.
+    /// A budget the kernel makes and keeps, counted by `check`.
+    pub fn kept_budget(&mut self, object: Object<Fake>) -> ObjectId {
+        let id = self.kept(object);
+        self.budgets.push(id);
+        id
+    }
+
     fn kept(&mut self, object: Object<Fake>) -> ObjectId {
         let id = self.scheduler.create(object);
         self.scheduler.global().objects.acquire(id);
@@ -116,7 +131,7 @@ impl Rig {
 
     /// A budget of `pages`, the kernel's.
     pub fn budget(&mut self, pages: usize) -> ObjectId {
-        let id = self.kept(Object::budget(pages));
+        let id = self.kept(Object::budget(pages, pages));
         self.budgets.push(id);
         id
     }
@@ -140,6 +155,7 @@ impl Rig {
 
     pub fn memory(&mut self, pages: usize) -> ObjectId {
         self.kernel_frames += Object::<Fake>::memory_cost(pages);
+        self.kernel_lists += Object::<Fake>::MEMORY_KERNEL;
         self.kept(Object::memory(pages, None).expect("memory"))
     }
 
@@ -424,6 +440,15 @@ impl Rig {
             - self.world.kernel_free_count()
     }
 
+    /// Frames of the kernel pool in use since the rig was made.
+    pub fn pool_used(&self) -> usize {
+        self.kernel_before - self.world.kernel_free_count()
+    }
+
+    pub fn kernel_left(&self, budget: ObjectId) -> usize {
+        self.scheduler.global().objects.kernel_left(budget)
+    }
+
     pub fn exists(&self, object: ObjectId) -> bool {
         self.scheduler.global().objects.get(object).is_some()
     }
@@ -441,6 +466,7 @@ impl Rig {
             assert_eq!(domain.charged, domain.space.frame_count());
         }
         let mut paid = -(ahead as isize);
+        let mut kernel_paid = 0usize;
         let mut chunks = 0usize;
         // An object's number may be reused once it is gone, so a budget may
         // be listed twice.
@@ -451,12 +477,20 @@ impl Rig {
             if let Some(Object::Budget {
                 left,
                 total,
+                kernel_left,
+                kernel_total,
                 parent,
                 ..
             }) = global.objects.get(id)
             {
                 assert!(left <= total, "a budget holds more than it was given");
+                assert!(kernel_left <= kernel_total, "as above, of the pool");
                 paid += (total - left) as isize;
+                kernel_paid = kernel_paid.wrapping_add(kernel_total - kernel_left);
+                if parent.is_some() {
+                    // Its total was taken from its parent's left.
+                    kernel_paid = kernel_paid.wrapping_sub(*kernel_total);
+                }
                 if parent.is_some() {
                     // Its total is not frames, but pages its parent gave away.
                     paid -= *total as isize;
@@ -471,6 +505,13 @@ impl Rig {
             self.frames_used(),
             paid as usize + kernel + self.kernel_frames,
             "frames in use differ from what budgets paid for"
+        );
+        // And the same of the pool: what is held of it is what budgets were
+        // charged for it, plus what the kernel made for itself.
+        assert_eq!(
+            self.pool_used(),
+            kernel_paid + kernel + self.kernel_lists,
+            "pool frames in use differ from what budgets paid for"
         );
     }
 }
