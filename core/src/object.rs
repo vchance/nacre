@@ -115,6 +115,7 @@ use crate::cap::{DEAD, Kind, ObjectId};
 use crate::frames::{Class, FrameAllocator, PageList};
 use crate::metrics::Metrics;
 use crate::mm::PAGE;
+use crate::records::RecordId;
 use crate::scheduler::ThreadId;
 use crate::sync::atomic::Ordering::{AcqRel, Release};
 use crate::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, fence};
@@ -174,6 +175,8 @@ pub enum Object<A: Arch> {
         base: usize,
         pages: usize,
         slot: Slot,
+        /// The first of its mappings (`records`, the `OBJECT` ring).
+        mapped: Option<RecordId>,
     },
     /// An interrupt line; `slot` is where the scheduler keeps its state.
     Interrupt { line: u32, slot: Slot },
@@ -184,6 +187,9 @@ pub enum Object<A: Arch> {
     Memory {
         pages: PageList<A>,
         budget: Option<ObjectId>,
+        /// The first of its mappings (`records`, the `OBJECT` ring). Each
+        /// holds a reference, so there is none when the object goes.
+        mapped: Option<RecordId>,
     },
     /// Pages of memory that holders with the spend right may have the kernel
     /// use for them: `left` of `total`. A budget split from a `parent` gives
@@ -273,6 +279,7 @@ impl<A: Arch> Object<A> {
         Some(Object::Memory {
             pages: PageList::<A>::allocate(count)?,
             budget,
+            mapped: None,
         })
     }
 
@@ -289,6 +296,7 @@ impl<A: Arch> Object<A> {
         Some(Object::Memory {
             pages,
             budget: None,
+            mapped: None,
         })
     }
 
@@ -346,6 +354,22 @@ impl<A: Arch> Object<A> {
             Object::Memory { pages, .. } => pages.len(),
             Object::DeviceMemory { pages, .. } => *pages,
             _ => 0,
+        }
+    }
+
+    /// The first of a memory object's mappings; `None` for anything else.
+    pub fn mapped(&self) -> Option<RecordId> {
+        match self {
+            Object::Memory { mapped, .. } | Object::DeviceMemory { mapped, .. } => *mapped,
+            _ => None,
+        }
+    }
+
+    /// Where a memory object names the first of its mappings.
+    pub fn mapped_mut(&mut self) -> Option<&mut Option<RecordId>> {
+        match self {
+            Object::Memory { mapped, .. } | Object::DeviceMemory { mapped, .. } => Some(mapped),
+            _ => None,
         }
     }
 

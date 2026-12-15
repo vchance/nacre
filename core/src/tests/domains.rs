@@ -381,15 +381,12 @@ fn what_map_into_refuses() {
     );
     let e = t.domain(child);
     assert!(t.page(e, DATA - PAGE as u64).is_none());
-    // The most mappings a domain holds.
-    let mut k = 1;
-    let refused = loop {
-        match t.map_into(child, memory, DATA + k * 2 * PAGE as u64, RO) {
-            Outcome::Reply(OK) => k += 1,
-            other => break other,
-        }
-    };
-    assert_eq!((k, refused), (24, failed(status::FULL)));
+    // There is no most number of mappings: the child's budget pays for each
+    // record, and that is the limit (`tests/mapping.rs`).
+    for k in 1..100 {
+        let at = DATA + k * 2 * PAGE as u64;
+        assert_eq!(t.map_into(child, memory, at, RO), Outcome::Reply(OK), "{k}");
+    }
     t.rig.check();
 }
 
@@ -426,7 +423,7 @@ fn a_mapping_in_another_domain_outlives_delete_and_goes_with_revoke() {
     let mut out = [0; 4];
     assert!(t.read(e, DATA, &mut out), "DELETE leaves the child's mapping");
     let tie = |t: &Parent| {
-        t.rig.scheduler.global().domains[e].as_ref().unwrap().mappings[0].map(|m| m.tie)
+        t.rig.scheduler.mappings(e).first().map(|m| m.tie)
     };
     let id = t.rig.scheduler.capability_of(t.rig.domain(p), memory).unwrap().id;
     assert_eq!(tie(&t), Some(Tie::Derived(Some(id))));

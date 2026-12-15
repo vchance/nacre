@@ -55,6 +55,9 @@ pub(super) enum Work {
     Destroy(ObjectId),
     /// A `REVOKE`, which holds nothing (`revoke`).
     Revoke(Revocation),
+    /// A `DELETE` of a capability with much mapped through it, which holds
+    /// nothing either (`mapping`).
+    Delete(Deletion),
     /// An `ALLOCATE`, whose state is in `Scheduler::making` (`allocate`).
     Allocate,
     /// Freeing an ending domain, by a thread the kernel made for it
@@ -150,6 +153,7 @@ impl<H: Host> Locked<'_, '_, H> {
         let root = match work {
             Some(Work::Destroy(root)) => root,
             Some(Work::Revoke(revocation)) => return self.continue_revoke(t, revocation),
+            Some(Work::Delete(deletion)) => return self.continue_delete(t, deletion),
             Some(Work::Allocate) => unreachable!("an ALLOCATE's steps are not taken here"),
             Some(Work::End(end)) => return self.continue_end(t, end),
             _ => return self.answered(t),
@@ -428,16 +432,9 @@ impl<H: Host> Locked<'_, '_, H> {
                     Some(Object::Memory { .. }) => Reclaimed::Memory,
                     _ => Reclaimed::Device,
                 };
-                let mapped = (0..MAX_DOMAINS).find_map(|d| {
-                    let domain = self.g.domains[d].as_ref()?;
-                    let k = domain
-                        .mappings
-                        .iter()
-                        .position(|m| m.is_some_and(|m| m.object == id))?;
-                    Some((d, k))
-                });
-                if let Some((d, k)) = mapped {
-                    self.unmap_mapping(d, k);
+                let mapped = self.g.objects.get(id).and_then(Object::mapped);
+                if let Some(record) = mapped {
+                    self.unmap_record(record);
                     if self.g.objects.get(id).is_none() {
                         s.metrics.object_reclaimed(kind);
                     }
@@ -537,21 +534,21 @@ impl<H: Host> Locked<'_, '_, H> {
         for d in 0..MAX_DOMAINS {
             let mut ports = false;
             for slot in 0..cap::SLOTS {
-                let Ok(capability) = self.tables[d].get(slot as u64) else {
+                // One that is being deleted too: it holds a reference.
+                let Some(capability) = self.tables[d].peek(slot) else {
                     continue;
                 };
                 if capability.object != id {
                     continue;
                 }
                 ports |= capability.kind == Kind::Ports;
-                self.tables[d].remove(slot);
                 let dead = Capability {
                     object: cap::DEAD,
                     kind: Kind::Dead,
                     slot: 0,
                     ..capability
                 };
-                self.tables[d].insert_at(slot, dead).expect("just emptied");
+                self.tables[d].replace(slot, dead);
                 self.release(id);
             }
             if ports {

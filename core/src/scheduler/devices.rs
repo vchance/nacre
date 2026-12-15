@@ -264,6 +264,7 @@ impl<H: Host> Locked<'_, '_, H> {
                 base: base as usize,
                 pages: pages as usize,
                 slot,
+                mapped: None,
             },
         )?;
         H::device_memory_given(base as usize, bytes as usize);

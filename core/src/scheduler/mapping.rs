@@ -1,0 +1,573 @@
+//! Mappings and the deletion of capabilities (`docs/limits.md` 4.2).
+//!
+//! # Records
+//!
+//! A mapping is a record (`records`), in a page the budget of the domain
+//! mapped into pays for. There is no table of them and no limit but that
+//! budget. A record is on three rings: its domain's, its memory object's, and
+//! the ring of the capability it goes with, of which a capability has two:
+//!
+//! * `OWN`: made through it by `MAP`, in its holder's domain. They go when
+//!   the capability is deleted.
+//! * `DERIVED`: made from it by `MAP_INTO` in another domain, or left behind
+//!   when it was moved away. They are as its children: deleting it hands them
+//!   to its parent (or to nobody), `REVOKE` of it or of an ancestor removes
+//!   them, and so does the end of the domain they are in.
+//!
+//! The firsts of a capability's rings are kept by the node of the derivation
+//! tree it has (`Global::heads`), so they move with it. Nothing is ever
+//! searched: the end of a domain walks the domain's ring, the destruction of a
+//! memory object the object's, `DELETE` and `REVOKE` the capability's.
+//! Handing a ring on is constant work (`Records::splice`).
+//!
+//! # Deleting a capability, in steps
+//!
+//! One capability may carry any number of mappings, so deleting it cannot be
+//! one hold of the lock (owner decision, `docs/review-2026-12-15.md` 12d).
+//! `DELETE` marks the capability **being deleted** (`cap::Table`): from then
+//! on every call but `DELETE` answers `GONE` for it, and nothing can be
+//! mapped through it or derived from it. Then mappings are removed, at most
+//! an [`Allowance`] a hold, and when none stands in the way the capability is
+//! removed as it always was (`delete_finish`), in one hold whose cost does
+//! not depend on what it had mapped.
+//!
+//! What stands in the way (`blocking`): the mappings made through it, and,
+//! for the last capability to device memory that can be used, every mapping
+//! of that memory anywhere.
+//!
+//! No cursor is kept. A step looks at what is left, so anyone may take the
+//! next: the caller's own thread between its interrupts (`Work::Delete`),
+//! another thread of the domain that calls `DELETE` on the slot, a `REVOKE`
+//! that reaches the capability, the end of the domain, a `DESTROY`. A thread
+//! that is stopped in the middle leaves a capability that is being deleted,
+//! which the next `DELETE` of the slot or the domain's end finishes.
+
+use super::*;
+use crate::records::{self, RecordId};
+
+/// The ring of what was mapped through a capability by its holder.
+pub(super) const OWN: usize = 0;
+/// The ring of what was mapped from a capability into other domains.
+pub(super) const DERIVED: usize = 1;
+
+/// How many mappings one hold removes at most: each is a shootdown. One
+/// under loom, so that the models interleave calls between them.
+pub const UNMAP_BATCH: usize = if cfg!(loom) { 1 } else { 16 };
+
+/// How many pages one hold unmaps before it begins no further mapping.
+pub const UNMAP_PAGES: usize = PAGE / 8;
+
+/// What one hold of the lock may still unmap: at most `UNMAP_BATCH` mappings,
+/// and none begun once `UNMAP_PAGES` pages are done. So a hold unmaps fewer
+/// than `UNMAP_PAGES` pages and then one mapping more, whatever its size.
+pub(super) struct Allowance {
+    mappings: usize,
+    pages: usize,
+}
+
+impl Allowance {
+    pub(super) fn new() -> Self {
+        Allowance {
+            mappings: 0,
+            pages: 0,
+        }
+    }
+
+    /// Whether the hold has done what it may.
+    pub(super) fn spent(&self) -> bool {
+        self.mappings >= UNMAP_BATCH || self.pages >= UNMAP_PAGES
+    }
+
+    pub(super) fn took(&mut self, pages: usize) {
+        self.mappings += 1;
+        self.pages += pages;
+    }
+}
+
+/// What a new mapping goes with.
+#[derive(Clone, Copy)]
+pub(super) enum Bond {
+    /// The capability at this place, through which its holder mapped it.
+    Own(usize),
+    /// The capability at this place, from which it was mapped into another
+    /// domain.
+    Derived(usize),
+    /// Nothing: the kernel made it, for a program it loaded.
+    Nothing,
+}
+
+/// Where a thread's `DELETE` is: the slot, and the id of the capability that
+/// was in it. Nothing else: see the module comment.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Deletion {
+    slot: usize,
+    id: u64,
+}
+
+impl<H: Host> Locked<'_, '_, H> {
+    /// The tag of ring `which` of the capability whose node is `node`.
+    fn tag(node: u16, which: usize) -> u32 {
+        u32::from(node) * 2 + which as u32
+    }
+
+    /// The first of ring `which` of the capability at `place`.
+    pub(super) fn first_mapped(&self, place: usize, which: usize) -> Option<RecordId> {
+        let node = self.g.tree.node(place)?;
+        self.g.heads[usize::from(node)][which]
+    }
+
+    /// Maps every page of the memory object `id` into domain `e` at `address`,
+    /// which the caller has checked, as `kind`, and records the mapping, which
+    /// holds a reference to the object. The record and the page tables come
+    /// out of the budget of `e`. Nothing is left mapped, and no mapping
+    /// recorded, on failure; tables made on the way stay, charged.
+    pub(super) fn map_object(
+        &mut self,
+        e: usize,
+        id: ObjectId,
+        address: usize,
+        kind: Access,
+        bond: Bond,
+    ) -> Result<(), u64> {
+        let g = &mut *self.g;
+        let object = g.objects.get(id).ok_or(status::NO_CAPABILITY)?;
+        let pages = object.page_count();
+        let domain = g.domains[e].as_mut().expect("no such domain");
+        let budget = domain.budget;
+        // The record first, in a page of the domain's budget's.
+        let page = g.records.needs_page(&domain.records);
+        if page && !g.objects.charge(budget, 1) {
+            return Err(status::NO_MEMORY);
+        }
+        let Some(record) = g.records.insert(&mut domain.records, e, id, address, pages) else {
+            g.objects.refund(budget, usize::from(page));
+            return Err(status::NO_MEMORY);
+        };
+        domain.charged += usize::from(page);
+        // Each new page table is a page of the same budget.
+        let left = g.objects.left(budget);
+        let before = domain.space.table_count();
+        domain.space.set_limit(before + left);
+        let mut failed = None;
+        for k in 0..pages {
+            let frame = object.page_address(k);
+            if matches!(kind, Access::Code) {
+                // The memory was written as data: the instruction side must
+                // see that before anything can run it.
+                H::with_window(0, frame, |page| H::sync_code(page as usize, PAGE));
+            }
+            if let Err(error) = domain.space.write_shared(address + k * PAGE, frame, kind) {
+                domain.space.unmap_range(address, k);
+                failed = Some(match error {
+                    MapError::NoMemory => status::NO_MEMORY,
+                    MapError::Taken => status::BAD_ADDRESS,
+                });
+                break;
+            }
+        }
+        domain.space.publish();
+        let used = domain.space.table_count() - before;
+        domain.charged += used;
+        assert!(g.objects.charge(budget, used), "budget overdrawn");
+        if let Some(status) = failed {
+            if g.records.remove(&mut domain.records, record) {
+                // The frame is back before the budget is told it has it.
+                domain.charged -= 1;
+                g.objects.refund(budget, 1);
+            }
+            return Err(status);
+        }
+        g.records.link(records::DOMAIN, &mut domain.records.first, record);
+        let first = g.objects.get_mut(id).and_then(Object::mapped_mut);
+        g.records.link(records::OBJECT, first.expect("memory is mapped"), record);
+        let tied = match bond {
+            Bond::Own(place) => Some((place, OWN)),
+            Bond::Derived(place) => Some((place, DERIVED)),
+            Bond::Nothing => None,
+        };
+        if let Some((place, which)) = tied {
+            let node = g.tree.node(place).expect("a capability has a node");
+            let first = &mut g.heads[usize::from(node)][which];
+            g.records.tie(first, Self::tag(node, which), record);
+        }
+        g.objects.hold(id);
+        Ok(())
+    }
+
+    /// Removes the mapping `id`: out of its rings, out of its domain's page
+    /// tables and every core's reach, and then its reference to its object
+    /// goes, which may free the memory. Returns how many pages it was.
+    pub(super) fn unmap_record(&mut self, id: RecordId) -> usize {
+        let g = &mut *self.g;
+        let record = *g.records.get(id);
+        let d = usize::from(record.domain);
+        let domain = g.domains[d].as_mut().expect("a mapping's domain is there");
+        g.records.unlink(records::DOMAIN, &mut domain.records.first, id);
+        let first = g.objects.get_mut(record.object).and_then(Object::mapped_mut);
+        g.records.unlink(records::OBJECT, first.expect("a mapping's object is memory"), id);
+        if let Some((tag, first)) = g.records.untie(id) {
+            g.heads[(tag / 2) as usize][(tag % 2) as usize] = first;
+        }
+        domain.space.unmap_range(record.address, record.pages);
+        let budget = domain.budget;
+        if g.records.remove(&mut domain.records, id) {
+            // The frame is back before the budget is told it has it.
+            domain.charged -= 1;
+            g.objects.refund(budget, 1);
+        }
+        // Before the pages can be freed, no core may still reach them.
+        self.shootdown(d);
+        self.release(record.object);
+        record.pages
+    }
+
+    /// Hands what was mapped from the capability at `place` into other
+    /// domains to the capability whose node is `parent`, or to nobody.
+    /// Constant work.
+    fn hand_up(&mut self, node: u16, parent: Option<u16>) {
+        let g = &mut *self.g;
+        let mut from = g.heads[usize::from(node)][DERIVED].take();
+        match parent {
+            Some(parent) => {
+                let mut to = g.heads[usize::from(parent)][DERIVED];
+                g.records.splice(&mut from, Some((&mut to, Self::tag(parent, DERIVED))));
+                g.heads[usize::from(parent)][DERIVED] = to;
+            }
+            None => g.records.splice(&mut from, None),
+        }
+    }
+
+    /// The capability at `place` is about to change hands (`MOVE`): what its
+    /// holder mapped through it stays mapped, and from now on goes with the
+    /// capability as what was mapped from it into another domain does.
+    /// Constant work, so that delivering a message stays bounded however much
+    /// the sender mapped.
+    pub(super) fn leave_mapped(&mut self, place: usize) {
+        let g = &mut *self.g;
+        let node = g.tree.node(place).expect("a capability has a node");
+        let heads = &mut g.heads[usize::from(node)];
+        let mut from = heads[OWN].take();
+        let mut to = heads[DERIVED];
+        g.records.splice(&mut from, Some((&mut to, Self::tag(node, DERIVED))));
+        g.heads[usize::from(node)][DERIVED] = to;
+    }
+
+    /// Whether a capability that can be used, other than the one in `slot` of
+    /// domain `d`, names `object`. A sweep of the tables.
+    fn held_elsewhere(&self, d: usize, slot: usize, object: ObjectId) -> bool {
+        self.tables.iter().enumerate().any(|(e, table)| {
+            table
+                .iter()
+                .any(|(s, c)| c.object == object && (e, s) != (d, slot))
+        })
+    }
+
+    /// A mapping that must go before the capability in `slot` of domain `d`
+    /// can: one made through it, or, if it is the last capability that can be
+    /// used to device memory, any mapping of that memory (`MAP_INTO`'s in
+    /// other domains among them). `None` when nothing stands in the way.
+    pub(super) fn blocking(&self, d: usize, slot: usize) -> Option<RecordId> {
+        let capability = self.tables[d].peek(slot)?;
+        if let Some(own) = self.first_mapped(slot_place(d, slot), OWN) {
+            return Some(own);
+        }
+        if capability.kind != Kind::DeviceMemory {
+            return None;
+        }
+        let mapped = self.g.objects.get(capability.object)?.mapped()?;
+        (!self.held_elsewhere(d, slot, capability.object)).then_some(mapped)
+    }
+
+    /// Deletes the capability in `slot` of domain `d`, if there is one, as far
+    /// as `allowance` lets it: it is being deleted from now on, mappings that
+    /// stand in the way are removed while the allowance lasts, and then it is
+    /// removed. True if it is gone (or there was none).
+    pub(super) fn delete_within(&mut self, d: usize, slot: usize, allowance: &mut Allowance) -> bool {
+        if self.tables[d].peek(slot).is_none() {
+            return true;
+        }
+        self.tables[d].set_deleting(slot);
+        while let Some(record) = self.blocking(d, slot) {
+            if allowance.spent() {
+                return false;
+            }
+            allowance.took(self.unmap_record(record));
+        }
+        self.delete_finish(d, slot);
+        true
+    }
+
+    /// One hold's worth of deleting the capability in `slot` of domain `d`.
+    /// True if it is gone.
+    pub(super) fn delete_step(&mut self, d: usize, slot: usize) -> bool {
+        self.delete_within(d, slot, &mut Allowance::new())
+    }
+
+    /// `DELETE` by thread `t` of domain `d`: drops the capability in `slot`.
+    /// What was derived from it stays, as if derived from its parent; what
+    /// its holder mapped through it is unmapped; the object goes if nothing
+    /// else refers to it, and what it was charged goes back to its budget.
+    /// `Err` is what is left of the thread if one hold was not enough.
+    pub(super) fn delete(&mut self, t: usize, d: usize, slot: u64) -> Result<Reply, Flow> {
+        let found = usize::try_from(slot)
+            .ok()
+            .and_then(|slot| Some((slot, self.tables[d].peek(slot)?)));
+        let Some((slot, capability)) = found else {
+            return Ok(Err(status::NO_CAPABILITY));
+        };
+        if self.delete_step(d, slot) {
+            return Ok(DONE);
+        }
+        self.s.metrics.deletion_preempted();
+        self.s.working.fetch_or(1 << t, Relaxed);
+        self.s.thread(t).work = Some(Work::Delete(Deletion {
+            slot,
+            id: capability.id,
+        }));
+        Err(Flow::Working(false))
+    }
+
+    /// The next step of thread `t`'s `DELETE`. If the capability has left the
+    /// slot, whoever took the last step (another `DELETE`, a `REVOKE`) did
+    /// what was asked.
+    pub(super) fn continue_delete(&mut self, t: usize, deletion: Deletion) -> Flow {
+        let d = self.s.domain_of(t);
+        let there = self.tables[d]
+            .peek(deletion.slot)
+            .is_some_and(|c| c.id == deletion.id);
+        if there && !self.delete_step(d, deletion.slot) {
+            self.s.metrics.deletion_preempted();
+            return Flow::Working(false);
+        }
+        self.clear_work(t);
+        self.s.complete(t, DONE)
+    }
+
+    /// Removes the capability in `slot` of domain `d`, which has one and
+    /// nothing mapped that stands in its way (`blocking`). What was derived
+    /// from it becomes its parent's, capabilities and mappings alike, so this
+    /// takes time in the number of capabilities derived from it, and otherwise
+    /// in the fixed tables; not in how much is mapped.
+    pub(super) fn delete_finish(&mut self, d: usize, slot: usize) {
+        let place = slot_place(d, slot);
+        let node = self.g.tree.node(place).expect("a capability has a node");
+        debug_assert!(self.g.heads[usize::from(node)][OWN].is_none(), "still mapped through");
+        self.hand_up(node, self.g.tree.parent(node));
+        let capability = self.tables[d].remove(slot).expect("a capability to delete");
+        self.g.tree.remove(place);
+        match capability.kind {
+            Kind::Interrupt => self.unbind_through(capability.slot, capability.id),
+            Kind::Ports => self.note_ports(d, capability.kind),
+            _ => {}
+        }
+
+        // A thread waiting on an object its domain no longer holds would wait
+        // forever. It leaves the queue before the object can go: a waiter's
+        // domain holds a capability, so the object outlives the waiter until
+        // here. What it waits for is read from where it waits, which says the
+        // same as its state does and cannot change under this. A sender also
+        // leaves when the capability it sends through goes, even if its domain
+        // holds another to the same endpoint: its message carries this one's
+        // badge, which must not be delivered once the capability is revoked.
+        let s = self.s;
+        let waited = matches!(capability.kind, Kind::Endpoint | Kind::Notification);
+        for t in threads_of(s, d).filter(|_| waited) {
+            // A faulted thread's wait is on its handler, not on anything
+            // its domain holds.
+            if s.thread(t).fault.is_some() {
+                continue;
+            }
+            let Some(wait) = s.threads.wait(t) else {
+                continue;
+            };
+            let holds = self.tables[d].holds(capability.object);
+            let waits_here = match (wait.on, capability.kind) {
+                (Queued::Senders, Kind::Endpoint) => {
+                    wait.slot == capability.slot
+                        && (!holds || self.s.threads.parcel(t).via == capability.id)
+                }
+                // A receiver needs a capability that lets it receive, not just
+                // one to the same endpoint: it must not outlive the last.
+                (Queued::Receivers, Kind::Endpoint) => {
+                    wait.slot == capability.slot
+                        && !self.tables[d]
+                            .iter()
+                            .any(|(_, c)| c.object == capability.object && c.rights & rights::RECEIVE != 0)
+                }
+                (Queued::Waiters, Kind::Notification) => !holds && wait.slot == capability.slot,
+                _ => false,
+            };
+            if waits_here {
+                self.s.cancel(
+                    t,
+                    Some(wait.epoch),
+                    Filter::Any,
+                    &How::Wake(short([status::GONE, 0, 0, 0])),
+                );
+            }
+        }
+        // The last capability to receive from an endpoint closes it, waking
+        // every sender and caller still queued.
+        self.note_unreceived(&capability);
+        // The last capability to a reply object: whoever waits on it, to be
+        // armed or answered, will wait for ever.
+        if capability.kind == Kind::Reply && self.g.objects.references(capability.object) == 1 {
+            self.drop_reply(capability.slot);
+        }
+        // A dead capability holds nothing.
+        if capability.kind != Kind::Dead {
+            self.release(capability.object);
+        }
+    }
+}
+
+/// A mapping as the tests see it.
+#[cfg(any(test, feature = "fake"))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Mapping {
+    pub address: usize,
+    pub pages: usize,
+    pub object: ObjectId,
+    pub tie: Tie,
+}
+
+/// What a mapping goes with, besides its domain, as the tests see it.
+#[cfg(any(test, feature = "fake"))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Tie {
+    /// Made through the capability with this id, of the domain's own table.
+    Capability(u64),
+    /// Mapped from the capability with this id into another domain, or left
+    /// behind when it moved; `None` once there is none, or if the kernel made
+    /// the mapping for a program it loaded.
+    Derived(Option<u64>),
+}
+
+#[cfg(any(test, feature = "fake"))]
+impl<H: Host> Locked<'_, '_, H> {
+    /// The records of the ring whose first is `first`.
+    fn ring(&self, ring: usize, first: Option<RecordId>) -> Vec<RecordId> {
+        let mut found = Vec::new();
+        let Some(first) = first else {
+            return found;
+        };
+        let mut at = first;
+        loop {
+            found.push(at);
+            assert!(found.len() <= 1 << 20, "a ring of mappings does not close");
+            at = self.g.records.next(ring, at);
+            if at == first {
+                return found;
+            }
+        }
+    }
+
+    /// Every mapping of domain `d`, with what it goes with.
+    pub(super) fn mappings(&self, d: usize) -> Vec<Mapping> {
+        let ties = self.ties();
+        let first = self.g.domains[d].as_ref().and_then(|domain| domain.records.first);
+        let ring = self.ring(records::DOMAIN, first);
+        ring.into_iter()
+            .map(|id| {
+                let record = self.g.records.get(id);
+                let tie = ties.get(&id).copied().unwrap_or(Tie::Derived(None));
+                Mapping {
+                    address: record.address,
+                    pages: record.pages,
+                    object: record.object,
+                    tie,
+                }
+            })
+            .collect()
+    }
+
+    /// What each mapping that goes with a capability goes with.
+    fn ties(&self) -> std::collections::HashMap<RecordId, Tie> {
+        let mut ties = std::collections::HashMap::new();
+        for place in 0..PLACES {
+            let Some(node) = self.g.tree.node(place) else {
+                continue;
+            };
+            let id = self.capability_at(place).expect("a node has a capability").id;
+            for (which, tie) in [(OWN, Tie::Capability(id)), (DERIVED, Tie::Derived(Some(id)))] {
+                for record in self.ring(records::TIE, self.g.heads[usize::from(node)][which]) {
+                    assert!(ties.insert(record, tie).is_none(), "a mapping on two rings");
+                }
+            }
+        }
+        ties
+    }
+
+    /// Panics unless the records, the rings and the page tables agree: every
+    /// domain's ring holds exactly its pool's records, each of them mapped
+    /// where it says and on its object's ring; a capability's rings have
+    /// their tag on the first record and nowhere else, belong to a capability
+    /// that is there, and hold what its holder mapped only in its domain; a
+    /// free node has none; and a domain is charged for its tables and its
+    /// pages of records. For tests.
+    pub(super) fn check_mappings(&self) {
+        let mut all = std::collections::HashSet::new();
+        let mut by_object = std::collections::HashMap::<ObjectId, usize>::new();
+        for (d, domain) in self.g.domains.iter().enumerate() {
+            let Some(domain) = domain else { continue };
+            let ring = self.ring(records::DOMAIN, domain.records.first);
+            assert_eq!(ring.len(), domain.records.len(), "domain {d}'s ring and its pool");
+            assert_eq!(
+                domain.charged,
+                domain.space.table_count() + domain.records.pages(),
+                "domain {d} is charged for its tables and records"
+            );
+            for id in ring {
+                let record = self.g.records.get(id);
+                assert_eq!(usize::from(record.domain), d);
+                let object = self.g.objects.get(record.object).expect("a mapping keeps its object");
+                assert_eq!(object.page_count(), record.pages);
+                for k in [0, record.pages - 1] {
+                    assert!(
+                        domain.space.entry(record.address + k * PAGE).is_some(),
+                        "a recorded mapping is not in the tables"
+                    );
+                }
+                *by_object.entry(record.object).or_default() += 1;
+                assert!(all.insert(id));
+            }
+        }
+        for (object, count) in by_object {
+            let first = self.g.objects.get(object).and_then(Object::mapped);
+            let ring = self.ring(records::OBJECT, first);
+            assert_eq!(ring.len(), count, "an object's ring and its mappings");
+            assert!(ring.iter().all(|&id| self.g.records.get(id).object == object));
+        }
+        let ties = self.ties();
+        assert!(ties.keys().all(|id| all.contains(id)), "a ring holds a record no domain has");
+        let mut used = [false; PLACES];
+        for place in 0..PLACES {
+            let Some(node) = self.g.tree.node(place) else {
+                continue;
+            };
+            used[usize::from(node)] = true;
+            for which in [OWN, DERIVED] {
+                let first = self.g.heads[usize::from(node)][which];
+                let ring = self.ring(records::TIE, first);
+                for (k, &id) in ring.iter().enumerate() {
+                    let tag = (k == 0).then_some(Self::tag(node, which));
+                    assert_eq!(self.g.records.tag(id), tag, "place {place}, ring {which}");
+                    if which == OWN {
+                        let d = usize::from(self.g.records.get(id).domain);
+                        assert_eq!(d, place / cap::SLOTS, "mapped through another's capability");
+                        assert!(place < TABLE_PLACES);
+                    }
+                    let capability = self.capability_at(place).expect("a node has a capability");
+                    assert_eq!(self.g.records.get(id).object, capability.object);
+                }
+            }
+        }
+        for (node, heads) in self.g.heads.iter().enumerate() {
+            assert!(used[node] || heads.iter().all(Option::is_none), "a free node has mappings");
+        }
+        // A record that goes with no capability carries no tag.
+        for &id in &all {
+            assert!(ties.contains_key(&id) || self.g.records.tag(id).is_none());
+        }
+    }
+}

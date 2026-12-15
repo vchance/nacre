@@ -382,12 +382,10 @@ fn deleting_the_last_capability_to_device_memory_unmaps_it_everywhere() {
     assert!(w.entry(w.p, AT).is_none());
     let before = w.rig.world.unmapped().len();
     let used = |w: &World| {
-        let global = w.rig.scheduler.global();
-        global
-            .domains
-            .iter()
-            .flatten()
-            .flat_map(|d| d.mappings.iter().flatten())
+        let s = &w.rig.scheduler;
+        let all: Vec<_> = (0..crate::scheduler::MAX_DOMAINS).flat_map(|d| s.mappings(d)).collect();
+        let global = s.global();
+        all.iter()
             // Not what the programs themselves were loaded into.
             .filter(|m| matches!(global.objects.get(m.object), Some(crate::object::Object::DeviceMemory { .. })))
             .count()

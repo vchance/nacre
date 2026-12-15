@@ -20,7 +20,7 @@ pub use abi::rights;
 /// keeps an object alive is held by a capability, a mapping or a chunk, and
 /// passes through a [`Handle`](crate::object::Handle) when it is made or given
 /// back (`object.rs`, "References").
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct ObjectId {
     index: u32,
     generation: u32,
@@ -132,26 +132,68 @@ pub enum Error {
     Occupied,
     /// The destination is not a slot of the table.
     OutOfRange,
+    /// The capability is being deleted (`DELETE` in steps): every call but
+    /// `DELETE`, which carries on, is refused.
+    Deleting,
 }
 
 /// A table of `SLOTS` capabilities. The caller of every operation that makes
 /// a capability names the slot (`insert_at`); the table never searches for a
 /// free one, which is what keeps two creations in one table independent of each
 /// other (`abi/CHANGELOG.md`, 2.0).
-pub struct Table([Option<Capability>; SLOTS]);
+///
+/// A capability can be **being deleted** (`docs/limits.md` 4.2): `DELETE`
+/// removes what was mapped through it a bounded step at a time, and until the
+/// last step the capability stays in its slot, with its place in the
+/// derivation tree and its reference to its object, but is of no use: `get`
+/// refuses it, `holds` and `iter` leave it out, and the slot is not free.
+/// Only the calls that finish the deletion look at it (`peek`).
+pub struct Table {
+    slots: [Option<Capability>; SLOTS],
+    /// A bit for each slot whose capability is being deleted.
+    deleting: u64,
+}
+
+const _: () = assert!(SLOTS <= 64, "`deleting` has a bit per slot");
 
 impl Table {
     pub const fn new() -> Self {
-        Table([None; SLOTS])
+        Table {
+            slots: [None; SLOTS],
+            deleting: 0,
+        }
     }
 
+    /// The capability in `slot`, for use: `Deleting` if it is being deleted.
     pub fn get(&self, slot: u64) -> Result<Capability, Error> {
         let slot = usize::try_from(slot).map_err(|_| Error::NoCapability)?;
-        self.0
+        let capability = self
+            .slots
             .get(slot)
             .copied()
             .flatten()
-            .ok_or(Error::NoCapability)
+            .ok_or(Error::NoCapability)?;
+        if self.deleting & (1 << slot) != 0 {
+            return Err(Error::Deleting);
+        }
+        Ok(capability)
+    }
+
+    /// What is in `slot`, being deleted or not: for the calls that delete.
+    pub fn peek(&self, slot: usize) -> Option<Capability> {
+        self.slots.get(slot).copied().flatten()
+    }
+
+    /// Whether the capability in `slot` is being deleted.
+    pub fn is_deleting(&self, slot: usize) -> bool {
+        slot < SLOTS && self.deleting & (1 << slot) != 0
+    }
+
+    /// Marks the capability in `slot`, which holds one, as being deleted. It
+    /// is never unmarked: it stays so until it is removed.
+    pub fn set_deleting(&mut self, slot: usize) {
+        assert!(self.slots[slot].is_some(), "nothing to delete");
+        self.deleting |= 1 << slot;
     }
 
     /// `destination` as a slot of the table that is free: `OutOfRange` if it is
@@ -162,7 +204,7 @@ impl Table {
             .ok()
             .filter(|&slot| slot < SLOTS)
             .ok_or(Error::OutOfRange)?;
-        if self.0[slot].is_some() {
+        if self.slots[slot].is_some() {
             return Err(Error::Occupied);
         }
         Ok(slot)
@@ -170,7 +212,7 @@ impl Table {
 
     /// Puts `capability` in `slot`, which must be empty.
     pub fn insert_at(&mut self, slot: usize, capability: Capability) -> Result<(), Error> {
-        let entry = self.0.get_mut(slot).ok_or(Error::OutOfRange)?;
+        let entry = self.slots.get_mut(slot).ok_or(Error::OutOfRange)?;
         if entry.is_some() {
             return Err(Error::Occupied);
         }
@@ -178,16 +220,34 @@ impl Table {
         Ok(())
     }
 
+    /// Takes what is in `slot` out, being deleted or not.
     pub fn remove(&mut self, slot: usize) -> Option<Capability> {
-        self.0.get_mut(slot)?.take()
+        let capability = self.slots.get_mut(slot)?.take();
+        self.deleting &= !(1 << slot);
+        capability
     }
 
+    /// Puts `capability` where the one in `slot` was, which stays being
+    /// deleted if it was: a capability whose object was destroyed is made
+    /// dead in place.
+    pub fn replace(&mut self, slot: usize, capability: Capability) {
+        let entry = self.slots[slot].as_mut().expect("a capability to replace");
+        *entry = capability;
+    }
+
+    /// Whether a capability that can be used names `object`.
     pub fn holds(&self, object: ObjectId) -> bool {
         self.iter().any(|(_, c)| c.object == object)
     }
 
+    /// The capabilities that can be used: not those being deleted.
     pub fn iter(&self) -> impl Iterator<Item = (usize, Capability)> + '_ {
-        self.0
+        self.iter_all().filter(|&(slot, _)| self.deleting & (1 << slot) == 0)
+    }
+
+    /// Every capability, those being deleted among them.
+    pub fn iter_all(&self) -> impl Iterator<Item = (usize, Capability)> + '_ {
+        self.slots
             .iter()
             .enumerate()
             .filter_map(|(slot, c)| Some((slot, (*c)?)))
