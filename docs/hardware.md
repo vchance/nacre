@@ -1,8 +1,10 @@
 # Trying Nacre on real hardware
 
-**Nacre has never run on real hardware.** Expect something to fail. Use a
-machine and card you can afford to have not boot, and note what the screen or
-serial line shows.
+Nacre has booted on one real machine: a Lenovo 21A9 laptop (i9-11950H, 32 GB),
+2026-12-14, with its own screen and keyboard. The owner reported that
+everything tried worked. The Raspberry Pi steps have **never been run** on
+hardware. Expect something to fail elsewhere; note what the screen or serial
+line shows.
 
 ## What you need
 
@@ -94,7 +96,7 @@ does not work.
 - A prompt but no typing: the line above the rule may say `console: no
   keyboard`; report what it says, and what Device Manager shows.
 
-**Never tried on a real laptop, so likely places to fail:** the keyboard
+**Tried on only one laptop, so likely places to fail elsewhere:** the keyboard
 controller and its interrupt, timer calibration on machines that switch off the
 old interval timer, and the screen's speed.
 
