@@ -1,0 +1,130 @@
+name: Nightly
+
+# Miri and the fuzz targets, once a night. Neither is a pull request check: Miri
+# takes hours and the fuzzers are time-boxed, not exhaustive.
+#
+# OWNER RULE (2026-12-14): Miri never runs on Ubicloud or on GitHub-hosted
+# runners. It runs only on the self-hosted runner of the nacre-gmktec box, whose
+# labels are ["self-hosted","nacre-gmktec"]. The fuzzers run where the
+# RUNS_ON_SMALL variable puts them, like the CI jobs.
+
+on:
+  schedule:
+    - cron: '17 2 * * *'
+  workflow_dispatch:
+    inputs:
+      fuzz_seconds:
+        description: Seconds per fuzz target
+        default: '300'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: nightly
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  # A missing placement variable fails the run here, as in ci.yml.
+  placement:
+    name: Runner placement (RUNS_ON_SMALL variable)
+    runs-on: ${{ fromJSON(vars[format('RUNS_ON_SMALL__{0}', github.triggering_actor)] || '["ubuntu-latest"]') }}
+    env:
+      PLACEMENT: ${{ vars[format('RUNS_ON_SMALL__{0}', github.triggering_actor)] }}
+      ACTOR: ${{ github.triggering_actor }}
+    steps:
+      - name: The repository variable names a runner
+        run: |
+          if [ -z "$PLACEMENT" ]; then
+            echo "::error::The repository variable RUNS_ON_SMALL__${ACTOR} is not set, so no job can be placed. Set it to a JSON list of runner labels, for example [\"ubicloud-standard-4\"]." >&2
+            exit 1
+          fi
+
+  # scripts/miri.sh --local: ring, then nacre-core under Stacked Borrows with
+  # the data race detector (the modules with unsafe code and the tests that use
+  # real threads: sync, world, cores), and the rest under Tree Borrows. The
+  # script times each part. The runner has its own CARGO_HOME and RUSTUP_HOME
+  # under ~/actions-runner-nacre, never the owner's ~/.cargo: they need, once,
+  #   RUSTUP_HOME=~/actions-runner-nacre/rustup CARGO_HOME=~/actions-runner-nacre/toolchain \
+  #     rustup toolchain install nightly --profile minimal -c miri,rust-src
+  #   (same variables) cargo install cargo-nextest --locked
+  # and this job fails with that text if they are missing. It installs nothing.
+  miri:
+    name: Miri (nacre-gmktec only)
+    runs-on: [self-hosted, nacre-gmktec]
+    timeout-minutes: 600
+    env:
+      CARGO_HOME: /home/vchance/actions-runner-nacre/toolchain
+      RUSTUP_HOME: /home/vchance/actions-runner-nacre/rustup
+    steps:
+      - uses: actions/checkout@v4
+      - name: This runner's own toolchain has Miri and nextest
+        run: |
+          export PATH="$CARGO_HOME/bin:$PATH"
+          fail=0
+          if ! cargo +nightly miri --version; then
+            echo "::error::no nightly toolchain with Miri in RUSTUP_HOME=$RUSTUP_HOME. One-time setup by the owner: RUSTUP_HOME=$RUSTUP_HOME CARGO_HOME=$CARGO_HOME rustup toolchain install nightly --profile minimal -c miri,rust-src"
+            fail=1
+          fi
+          if ! cargo nextest --version; then
+            echo "::error::cargo-nextest is missing from CARGO_HOME=$CARGO_HOME. One-time setup by the owner: CARGO_HOME=$CARGO_HOME RUSTUP_HOME=$RUSTUP_HOME cargo install cargo-nextest --locked"
+            fail=1
+          fi
+          exit $fail
+      - name: Miri
+        run: |
+          export PATH="$CARGO_HOME/bin:$PATH"
+          scripts/miri.sh --local
+
+  # Each target for FUZZ_SECONDS (default 300), from the corpus of earlier
+  # nights (cached), and a crash is uploaded as an artifact. Fuzzing needs
+  # nightly and cargo-fuzz: cargo-fuzz is installed into its own directory, not
+  # into CARGO_HOME/bin, and cached.
+  fuzz:
+    name: Fuzz ${{ matrix.target }}
+    needs: placement
+    runs-on: ${{ fromJSON(vars[format('RUNS_ON_SMALL__{0}', github.triggering_actor)] || '["unplaced"]') }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [console, elf, loader, pci, ring, syscall]
+    env:
+      FUZZ_SECONDS: ${{ github.event.inputs.fuzz_seconds || '300' }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: Swatinem/rust-cache@v2
+        with:
+          cache-bin: false
+          workspaces: "fuzz -> target"
+          key: fuzz
+      - name: Nightly toolchain
+        run: rustup toolchain install nightly --profile minimal
+      - name: cargo-fuzz
+        id: tool
+        uses: actions/cache@v4
+        with:
+          path: ~/fuzz-tool
+          key: cargo-fuzz-${{ runner.os }}-0.12
+      - name: Install cargo-fuzz
+        if: steps.tool.outputs.cache-hit != 'true'
+        run: cargo +nightly install cargo-fuzz --locked --root ~/fuzz-tool
+      - name: Corpus of earlier nights
+        uses: actions/cache@v4
+        with:
+          path: fuzz/corpus/${{ matrix.target }}
+          key: fuzz-corpus-${{ matrix.target }}-${{ github.run_id }}
+          restore-keys: fuzz-corpus-${{ matrix.target }}-
+      - name: Fuzz
+        run: |
+          mkdir -p fuzz/corpus/${{ matrix.target }}
+          PATH=$HOME/fuzz-tool/bin:$PATH cargo +nightly fuzz run ${{ matrix.target }} -- -max_total_time=$FUZZ_SECONDS
+      - name: A crash
+        if: ${{ failure() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: fuzz-crash-${{ matrix.target }}
+          path: fuzz/artifacts/${{ matrix.target }}
