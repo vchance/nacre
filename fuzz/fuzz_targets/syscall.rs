@@ -22,6 +22,7 @@
 //! Run with `cargo +nightly fuzz run syscall` from the repository root.
 #![no_main]
 
+use std::cell::Cell;
 use std::rc::Rc;
 
 use libfuzzer_sys::arbitrary::Unstructured;
@@ -93,6 +94,8 @@ struct Driver {
     kernel_frames: usize,
     /// The thread of each program.
     processes: Vec<usize>,
+    /// The one whose call is being made.
+    caller: Rc<Cell<usize>>,
 }
 
 impl Driver {
@@ -107,6 +110,7 @@ impl Driver {
             budgets: Vec::new(),
             kernel_frames: 0,
             processes: Vec::new(),
+            caller: Rc::new(Cell::new(0)),
         };
         let endpoint = d.kept(Object::endpoint());
         let notification = d.kept(Object::notification());
@@ -166,6 +170,7 @@ impl Driver {
             result: None,
         };
         let id = self.scheduler.id(p);
+        self.caller.set(p);
         match self.scheduler.finish(id, context, event, 0) {
             After::Continue(context) => answer = Some(context.result.expect("answered")),
             After::Switch(run) => {
@@ -257,7 +262,12 @@ impl Driver {
             return;
         }
         let s = self.scheduler.clone();
+        let caller = self.caller.clone();
         self.world.in_next_window(move || {
+            // Not the thread whose `ALLOCATE` this is: it is on a core, in it.
+            if q == caller.get() {
+                return;
+            }
             if !s.alive(q) || s.state(q) != State::Ready || s.is_working(s.id(q)) {
                 return;
             }
