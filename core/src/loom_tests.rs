@@ -10,8 +10,10 @@ use loom::thread;
 use crate::ipc::{Notification, Reply, ReplyState, Threads};
 use crate::queue::RunQueues;
 use crate::shootdown::Shootdown;
+use crate::slots::Slots;
 use crate::sync::{SpinLock, blocking_locks, spin_hint};
 use crate::timer::{Entry, Timers};
+use crate::world::WorldLock;
 
 /// Runs `body` under every interleaving with at most three forced preemptions,
 /// which is where nearly all concurrency bugs are, and room for the lock's spin.
@@ -104,6 +106,192 @@ fn loom_holders_come_in_ticket_order() {
             thread.join().unwrap();
         }
         assert_eq!(*lock.lock(), [0, 1]);
+    });
+}
+
+/// What a shared section and an exclusive hold reach, for loom to watch: a
+/// word only exclusive holders write, and one a core that only its shared
+/// section does.
+struct Guarded {
+    everyone: loom::cell::UnsafeCell<u32>,
+    mine: [loom::cell::UnsafeCell<u32>; 2],
+}
+
+impl Guarded {
+    fn new() -> Self {
+        Guarded {
+            everyone: loom::cell::UnsafeCell::new(0),
+            mine: core::array::from_fn(|_| loom::cell::UnsafeCell::new(0)),
+        }
+    }
+
+    /// A shared section of `core`: reads the one and writes its own.
+    fn shared(&self, core: usize) {
+        // SAFETY: only an exclusive holder writes it, and there is none:
+        // which is what loom checks.
+        self.everyone.with(|p| unsafe { p.read() });
+        // SAFETY: as above, and only this core's section writes its own.
+        self.mine[core].with_mut(|p| unsafe { p.write(p.read() + 1) });
+    }
+
+    /// An exclusive hold: writes the one and reads them all.
+    fn exclusive(&self) {
+        // SAFETY: nothing else is in, which is what loom checks.
+        self.everyone.with_mut(|p| unsafe { p.write(p.read() + 1) });
+        for mine in &self.mine {
+            // SAFETY: as above.
+            mine.with(|p| unsafe { p.read() });
+        }
+    }
+}
+
+/// As `check`, with the writers' queue as loom's mutex (the ticket lock has
+/// models of its own, and its spins multiply those of the world lock's) and
+/// `preemptions` forced preemptions.
+fn check_world(preemptions: usize, body: impl Fn() + Send + Sync + 'static) {
+    let mut model = loom::model::Builder::new();
+    model.preemption_bound = Some(preemptions);
+    model.max_branches = 100_000;
+    model.check(move || body());
+}
+
+/// `writers` exclusive entries, each on a thread, against a shared entry on
+/// each of `readers` cores.
+fn world_excludes(writers: usize, readers: usize) {
+    let world = Arc::new(blocking_locks(|| WorldLock::new(())));
+    let data = Arc::new(Guarded::new());
+    let mut threads = Vec::new();
+    for core in 0..readers {
+        let (world, data) = (world.clone(), data.clone());
+        threads.push(thread::spawn(move || {
+            let _in = world.shared(core);
+            data.shared(core);
+        }));
+    }
+    for _ in 1..writers {
+        let (world, data) = (world.clone(), data.clone());
+        threads.push(thread::spawn(move || {
+            let _held = world.exclusive();
+            data.exclusive();
+        }));
+    }
+    {
+        let _held = world.exclusive();
+        data.exclusive();
+    }
+    for thread in threads {
+        thread.join().unwrap();
+    }
+}
+
+#[test]
+fn loom_the_world_lock_keeps_exclusive_and_shared_apart() {
+    check_world(3, || world_excludes(1, 1));
+}
+
+/// With two readers, one forced preemption only: with two, the two spins and
+/// the third thread make hundreds of thousands of interleavings.
+#[test]
+fn loom_the_world_lock_keeps_exclusive_apart_from_two_shared() {
+    check_world(1, || world_excludes(1, 2));
+}
+
+/// The second exclusive holder waits for a shared entry that was waiting out
+/// the first, whether or not it has noticed that it is in.
+#[test]
+fn loom_the_world_lock_keeps_apart_a_second_exclusive_and_a_waiter() {
+    check_world(2, || world_excludes(2, 1));
+}
+
+/// A shared entry waits for at most one exclusive hold, however many queue.
+#[test]
+fn loom_a_shared_entry_waits_for_one_exclusive_hold() {
+    check_world(2, || {
+        let world = Arc::new(blocking_locks(|| WorldLock::new(())));
+        let held = Arc::new(AtomicUsize::new(0));
+        let writers: Vec<_> = (0..2)
+            .map(|_| {
+                let (world, held) = (world.clone(), held.clone());
+                thread::spawn(move || {
+                    let _exclusive = world.exclusive();
+                    held.fetch_add(1, SeqCst);
+                })
+            })
+            .collect();
+        let seen = world.announce(0);
+        let before = held.load(SeqCst);
+        let inside = world.admit(0, seen);
+        assert!(held.load(SeqCst) - before <= 1, "overtaken");
+        drop(inside);
+        for writer in writers {
+            writer.join().unwrap();
+        }
+    });
+}
+
+/// An exclusive entry waits for at most the section a core is in when it
+/// raises the phase, however soon the core comes back.
+#[test]
+fn loom_an_exclusive_entry_waits_for_one_shared_section_a_core() {
+    check_world(2, || {
+        let world = Arc::new(WorldLock::new(()));
+        let sections = Arc::new(AtomicUsize::new(0));
+        let reader = {
+            let (world, sections) = (world.clone(), sections.clone());
+            thread::spawn(move || {
+                for _ in 0..2 {
+                    let _in = world.shared(0);
+                    sections.fetch_add(1, SeqCst);
+                }
+            })
+        };
+        let phase = world.raise();
+        let before = sections.load(SeqCst);
+        world.drain(phase, || {});
+        assert!(sections.load(SeqCst) - before <= 1, "starved");
+        world.lower();
+        reader.join().unwrap();
+    });
+}
+
+/// Two cores take different slots, and a taker of a slot given back sees what
+/// its last holder wrote.
+#[test]
+fn loom_slots_are_one_core_s_at_a_time() {
+    check(|| {
+        let pool = Arc::new(Slots::<2, 1>::new());
+        let cells: Arc<[loom::cell::UnsafeCell<u32>; 2]> =
+            Arc::new(core::array::from_fn(|_| loom::cell::UnsafeCell::new(0)));
+        let user = |pool: Arc<Slots<2, 1>>, cells: Arc<[loom::cell::UnsafeCell<u32>; 2]>| {
+            move || {
+                for _ in 0..2 {
+                    // Two users and two slots: there is always one.
+                    let slot = pool.take().expect("a free slot");
+                    // SAFETY: the slot is this thread's until given back,
+                    // which is what loom checks.
+                    cells[slot].with_mut(|p| unsafe { p.write(p.read() + 1) });
+                    pool.give_back(slot);
+                }
+            }
+        };
+        let other = thread::spawn(user(pool.clone(), cells.clone()));
+        user(pool.clone(), cells.clone())();
+        other.join().unwrap();
+    });
+}
+
+#[test]
+fn loom_the_last_slot_goes_to_one_core() {
+    check(|| {
+        let pool = Arc::new(Slots::<2, 1>::new());
+        assert_eq!(pool.take(), Some(0));
+        let other = {
+            let pool = pool.clone();
+            thread::spawn(move || pool.take())
+        };
+        let mine = pool.take();
+        let theirs = other.join().unwrap();
+        assert!(matches!((mine, theirs), (Some(1), None) | (None, Some(1))));
     });
 }
 

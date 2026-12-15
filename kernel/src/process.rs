@@ -39,6 +39,7 @@ use nacre_core::scheduler::{
 };
 use nacre_core::shootdown::{ShootCore, Shootdown, set_words};
 use nacre_core::timer::{CoreTimers, Entry, Timers};
+use nacre_core::world::CoreBlock;
 
 use crate::arch::{self, Context, Trap};
 use crate::irq;
@@ -111,6 +112,7 @@ pub fn init(scheduler: &Scheduler, cores: usize) {
         metrics: CoreMetrics::new(slice(cores, |_| CoreSlot::new())),
     });
     scheduler.metrics().install(crate::percore::counters(cores));
+    scheduler.install_cores(crate::percore::slice(cores, |_| CoreBlock::new()));
     scheduler.set_cores(cores);
 }
 

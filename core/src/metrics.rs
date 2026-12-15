@@ -125,8 +125,8 @@ pub enum Reclaimed {
 /// How many `Reclaimed` there are.
 pub const RECLAIMED: usize = 7;
 
-/// What a hold of the global lock was for, beyond the call numbers' buckets
-/// (`bucket`): a fault, a step of a `DESTROY`, `REVOKE` or `ALLOCATE`, and
+/// What a hold of the global lock (the world lock, held exclusively) was for,
+/// beyond the call numbers' buckets (`bucket`): a fault, a step of a `DESTROY`, `REVOKE` or `ALLOCATE`, and
 /// everything else (boot, the end, the kernel's own).
 pub const LOCK_FAULT: usize = CALLS;
 pub const LOCK_WORK: usize = CALLS + 1;

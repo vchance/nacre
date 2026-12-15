@@ -15,7 +15,7 @@ const BIG: usize = 4096;
 #[test]
 fn locks_taken_in_rank_order_are_allowed() {
     let (a, b, c) = (SpinLock::new(0), SpinLock::new(0), SpinLock::new(0));
-    let _a = a.lock_rank(rank::GLOBAL);
+    let _a = a.lock_rank(rank::WORLD);
     let _b = b.lock_rank(rank::TABLE | 3);
     let _c = c.lock_rank(rank::OBJECT);
     // An unranked lock is not checked.

@@ -18,10 +18,12 @@ pub mod object;
 pub mod queue;
 pub mod scheduler;
 pub mod shootdown;
+pub mod slots;
 pub mod space;
 pub mod sync;
 pub mod timer;
 pub mod tree;
+pub mod world;
 
 #[cfg(any(test, feature = "fake"))]
 pub mod fake;

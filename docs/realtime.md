@@ -173,6 +173,12 @@ Interrupts are masked in all kernel code; "global" means the global lock is held
 which also stops every call that is not plain IPC on every core. Bounds are
 counts from the fixed tables; no worst-case time has been measured on hardware.
 
+Since stage 2 of docs/locking.md (section 4) "global" means the world lock held
+exclusively; the holds below are unchanged. An exclusive entry waits for the
+holds queued before it, as before, and for at most one shared section on each
+core; a shared entry waits for at most one exclusive hold. No call enters shared
+yet, so today the second wait is nothing and the first is what it was.
+
 | Path | Lock | Bound of one hold | State |
 |---|---|---|---|
 | `ALLOCATE` | global | a record: no zeroing; the last makes the object. 16 pages are zeroed with no lock (before: 16 under it, and 512 before that) | fixed |

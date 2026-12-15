@@ -109,8 +109,9 @@ buckets, a fault, a step of teardown or revocation, and the rest. Also a
 any budget (budget charging comes with the metrics pages and budgets as
 capabilities) and not mapped anywhere.
 
-**The global lock** (docs/locking.md section 10). Per core and kind:
-acquisitions; contended ones (the ticket was not being served when taken); the
+**The global lock** (docs/locking.md section 10): since its stage 2, the world
+lock held exclusively. Per core and kind: acquisitions; contended ones (the
+ticket was not being served when taken, or a core was in a shared section); the
 total wait and hold, and log2 histograms of both (24 buckets of nanoseconds).
 The clock is read twice for an acquisition that does not wait, and twice more
 for one that does. The kernel prints a line a kind when the last program has

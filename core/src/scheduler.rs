@@ -67,12 +67,14 @@ use crate::metrics::{self, Cores, Metrics, Millis};
 use crate::mm::{Kind as Access, PAGE};
 use crate::name::Name;
 use crate::object::{ChargeError, Object, Objects, Slot};
+use crate::slots::Slots;
 use crate::space::{AddressSpace, MapError, USER_BASE, USER_END};
 use crate::sync::atomic::Ordering::{AcqRel, Acquire, Relaxed, Release};
 use crate::sync::atomic::{AtomicBool, AtomicU32, AtomicU64};
 use crate::sync::{Guard, SpinLock, array_of, rank};
 use crate::timer::NEVER;
 use crate::tree::Tree;
+use crate::world::{CoreBlock, Exclusive, WorldLock};
 use core::marker::PhantomData;
 
 /// How many domains there can be: capability tables, address spaces, TLB tags.
@@ -615,33 +617,12 @@ const REPLIES: usize = if cfg!(loom) {
     1024
 };
 
-/// Which of `N` slots are taken.
-struct Slots<const N: usize>([bool; N]);
-
-impl<const N: usize> Slots<N> {
-    const fn new() -> Self {
-        Slots([false; N])
-    }
-
-    fn take(&mut self) -> Option<Slot> {
-        let slot = self.0.iter().position(|taken| !taken)?;
-        self.0[slot] = true;
-        Some(slot as Slot)
-    }
-
-    fn give_back(&mut self, slot: Slot) {
-        assert!(self.0[usize::from(slot)], "slot freed twice");
-        self.0[usize::from(slot)] = false;
-    }
-}
-
-/// Everything that is not a plain IPC call needs this lock, and what it
-/// guards: the domains' address spaces, the objects and what they cost,
-/// and which IPC slots are in use. It is the outermost lock.
+/// Everything that is not a plain IPC call needs the world lock exclusively,
+/// and what it guards: the domains' address spaces and the objects and what
+/// they cost. It is the outermost lock.
 pub struct Global<H: Host> {
     pub domains: [Option<DomainState<H>>; MAX_DOMAINS],
     pub objects: Objects<H>,
-    last_id: u64,
     /// What every capability, in a table or held by the kernel, was derived
     /// from. It has a node exactly where there is a capability.
     tree: Tree<PLACES>,
@@ -650,14 +631,6 @@ pub struct Global<H: Host> {
     domain_generation: [u64; MAX_DOMAINS],
     /// How many cores take work, for spreading new domains.
     cores: usize,
-    /// The domain whose thread's system call is being handled, by the core
-    /// that holds the lock.
-    current: Option<usize>,
-    /// The thread whose system call that is.
-    current_thread: Option<usize>,
-    endpoint_slots: Slots<ENDPOINTS>,
-    notification_slots: Slots<NOTIFICATIONS>,
-    reply_slots: Slots<REPLIES>,
     /// For each endpoint slot: how many capabilities, in any table, name it
     /// with the `RECEIVE` right. Kept exactly: every place a capability is put
     /// in a table (`note_received`) and every deletion (`delete_capability`)
@@ -691,7 +664,11 @@ pub struct Global<H: Host> {
 }
 
 pub struct Scheduler<H: Host> {
-    global: SpinLock<Global<H>>,
+    world: WorldLock<Global<H>>,
+    /// Which IPC slots are in use: claimed with atomics, under no lock.
+    endpoint_slots: Slots<ENDPOINTS, { ENDPOINTS.div_ceil(64) }>,
+    notification_slots: Slots<NOTIFICATIONS, { NOTIFICATIONS.div_ceil(64) }>,
+    reply_slots: Slots<REPLIES, { REPLIES.div_ceil(64) }>,
     /// Per domain: its capability table.
     domains: [Domain; MAX_DOMAINS],
     /// Per thread: its record. Indexed by thread, not by domain.
@@ -746,18 +723,12 @@ impl<H: Host> Default for Scheduler<H> {
 macro_rules! scheduler_body {
     () => {{
         Scheduler {
-            global: SpinLock::new(Global {
+            world: WorldLock::new(Global {
                 domains: [const { None }; MAX_DOMAINS],
                 objects: Objects::new(),
-                last_id: 0,
                 tree: Tree::new(),
                 domain_generation: [0; MAX_DOMAINS],
                 cores: 1,
-                current: None,
-                current_thread: None,
-                endpoint_slots: Slots::new(),
-                notification_slots: Slots::new(),
-                reply_slots: Slots::new(),
                 receivers: [0; ENDPOINTS],
                 closed: [false; ENDPOINTS],
                 devices: [None; DEVICE_SLOTS],
@@ -768,6 +739,9 @@ macro_rules! scheduler_body {
                 pending: [None; MAX_THREADS],
                 allocating: [const { None }; MAX_THREADS],
             }),
+            endpoint_slots: Slots::new(),
+            notification_slots: Slots::new(),
+            reply_slots: Slots::new(),
             domains: array_of!(MAX_DOMAINS, Domain::new()),
             records: array_of!(MAX_THREADS, SpinLock::new(Thread::new())),
             half_made: array_of!(MAX_THREADS, SpinLock::new(None)),
@@ -837,13 +811,14 @@ impl<H: Host> Scheduler<H> {
         scheduler_body!()
     }
 
-    fn lock_global(&self) -> Guard<'_, Global<H>> {
-        self.global.lock_rank(rank::GLOBAL)
+    /// The world lock, exclusively, with no capability table.
+    fn lock_global(&self) -> Exclusive<'_, Global<H>> {
+        self.world.exclusive()
     }
 
     /// The global lock, for what a test or the kernel's boot code needs to
     /// look at or do while nothing else is running.
-    pub fn global(&self) -> Guard<'_, Global<H>> {
+    pub fn global(&self) -> Exclusive<'_, Global<H>> {
         self.lock_global()
     }
 
@@ -884,8 +859,14 @@ impl<H: Host> Scheduler<H> {
         self.replies[usize::from(slot)].lock_rank(rank::REPLY | u32::from(slot))
     }
 
-    /// The global lock and every capability table, in the order of the lock
-    /// ranks: what everything that is not a plain IPC call runs under.
+    /// Gives the world lock what each core has to itself, one a core. Once,
+    /// at boot, before any core enters shared or a capability is made.
+    pub fn install_cores(&self, cores: &'static [CoreBlock]) {
+        self.world.install(cores);
+    }
+
+    /// The world lock exclusively and every capability table, in the order of
+    /// the lock ranks: what everything that is not a plain IPC call runs under.
     /// `current` is the thread whose call this is, if any.
     fn lock_slow(&self, current: Option<usize>) -> SlowLock<'_, H> {
         self.lock_slow_for(current, metrics::LOCK_OTHER)
@@ -897,7 +878,7 @@ impl<H: Host> Scheduler<H> {
         // Before the global lock: a thread's lock ranks below it.
         let thread = current;
         let current = current.map(|t| self.domain_of(t));
-        let (mut guard, waited) = self.global.lock_rank_timed(rank::GLOBAL, H::now);
+        let (guard, waited) = self.world.exclusive_timed(H::now);
         let timed = Timed {
             metrics: &self.metrics,
             core: H::core(),
@@ -908,11 +889,11 @@ impl<H: Host> Scheduler<H> {
         };
         // Counted with the lock held, which is what makes one writer at a time.
         self.metrics.slow_call();
-        guard.current = current;
-        guard.current_thread = thread;
         let tables = core::array::from_fn(|d| self.table(d));
         SlowLock {
             scheduler: self,
+            current,
+            current_thread: thread,
             tables,
             guard,
             _timed: timed,
@@ -972,9 +953,9 @@ impl<H: Host> Scheduler<H> {
             *domain = None;
         }
         locked.g.objects.clear();
-        locked.g.endpoint_slots.0.fill(false);
-        locked.g.notification_slots.0.fill(false);
-        locked.g.reply_slots.0.fill(false);
+        self.endpoint_slots.clear();
+        self.notification_slots.clear();
+        self.reply_slots.clear();
         locked.g.receivers.fill(0);
         locked.g.closed.fill(false);
         locked.g.devices.fill(None);
@@ -1083,8 +1064,7 @@ impl<H: Host> Scheduler<H> {
         let mut slow = self.lock_slow(None);
         let mut locked = slow.view();
         let source = locked.tables[from].get(slot).expect("a capability to give");
-        locked.g.last_id += 1;
-        let capability = source.derive(locked.g.last_id, keep);
+        let capability = source.derive(self.next_id(), keep);
         locked.g.objects.acquire(source.object);
         locked.note_received(&capability);
         let parent = slot_place(from, slot as usize);
@@ -1542,6 +1522,11 @@ impl<H: Host> Scheduler<H> {
     /// call or by the kernel: the calls that stay off it do not count.
     pub fn slow_calls(&self) -> u64 {
         self.metrics.slow_calls()
+    }
+
+    /// A new capability's id, from this core's own range.
+    fn next_id(&self) -> u64 {
+        self.world.next_id(H::core())
     }
 
     /// The counters of threads, domains and calls.
@@ -2456,7 +2441,11 @@ struct SlowLock<'a, H: Host> {
     scheduler: &'a Scheduler<H>,
     /// First, so the tables go before the global lock does.
     tables: [Guard<'a, cap::Table>; MAX_DOMAINS],
-    guard: Guard<'a, Global<H>>,
+    guard: Exclusive<'a, Global<H>>,
+    /// The domain whose thread's system call this hold is for, and the
+    /// thread.
+    current: Option<usize>,
+    current_thread: Option<usize>,
     /// Last, so that the hold is counted to the moment the locks are let go.
     _timed: Timed<'a, H>,
 }
@@ -2484,6 +2473,8 @@ impl<'a, H: Host> SlowLock<'a, H> {
             s: self.scheduler,
             g: &mut self.guard,
             tables: &mut self.tables,
+            current: self.current,
+            current_thread: self.current_thread,
         }
     }
 }
@@ -2513,6 +2504,9 @@ struct Locked<'l, 't, H: Host> {
     s: &'l Scheduler<H>,
     g: &'l mut Global<H>,
     tables: &'l mut [Guard<'t, cap::Table>; MAX_DOMAINS],
+    /// Who is calling, if a call: see `SlowLock`.
+    current: Option<usize>,
+    current_thread: Option<usize>,
 }
 
 impl<H: Host> Locked<'_, '_, H> {
@@ -2545,7 +2539,7 @@ impl<H: Host> Locked<'_, '_, H> {
     /// Makes sure no core can still reach pages just unmapped from domain
     /// `d`; see `Shootdown`.
     fn shootdown(&self, d: usize) {
-        H::unmapped(d, self.g.current);
+        H::unmapped(d, self.current);
     }
 
     /// The capability in `slot`, if it names the right kind of object and has
@@ -2626,11 +2620,10 @@ impl<H: Host> Locked<'_, '_, H> {
             .get(object)
             .map_or((Kind::Other, 0), Object::ipc);
         self.g.objects.acquire(object);
-        self.g.last_id += 1;
         Capability {
             object,
             rights,
-            id: self.g.last_id,
+            id: self.s.next_id(),
             badge: 0,
             kind,
             slot,
@@ -2642,9 +2635,10 @@ impl<H: Host> Locked<'_, '_, H> {
     fn assign_slot(&mut self, object: &mut Object<H>) -> bool {
         match object {
             Object::Endpoint(slot) => {
-                let Some(taken) = self.g.endpoint_slots.take() else {
+                let Some(taken) = self.s.endpoint_slots.take() else {
                     return false;
                 };
+                let taken = taken as Slot;
                 *slot = taken;
                 self.g.receivers[usize::from(taken)] = 0;
                 self.g.closed[usize::from(taken)] = false;
@@ -2655,9 +2649,10 @@ impl<H: Host> Locked<'_, '_, H> {
                 };
             }
             Object::Notification(slot) => {
-                let Some(taken) = self.g.notification_slots.take() else {
+                let Some(taken) = self.s.notification_slots.take() else {
                     return false;
                 };
+                let taken = taken as Slot;
                 *slot = taken;
                 *self.s.notifications[usize::from(taken)].lock() = {
                     let mut notification = Notification::new();
@@ -2666,9 +2661,10 @@ impl<H: Host> Locked<'_, '_, H> {
                 };
             }
             Object::Reply(slot) => {
-                let Some(taken) = self.g.reply_slots.take() else {
+                let Some(taken) = self.s.reply_slots.take() else {
                     return false;
                 };
+                let taken = taken as Slot;
                 *slot = taken;
                 *self.s.replies[usize::from(taken)].lock() = {
                     let mut reply = ReplyObject::new();
@@ -2688,19 +2684,19 @@ impl<H: Host> Locked<'_, '_, H> {
                 let mut endpoint = self.s.endpoints[usize::from(slot)].lock();
                 assert!(endpoint.is_idle(), "an endpoint goes with someone waiting");
                 *endpoint = Endpoint::new();
-                self.g.endpoint_slots.give_back(slot);
+                self.s.endpoint_slots.give_back(usize::from(slot));
             }
             Kind::Notification => {
                 let mut notification = self.s.notifications[usize::from(slot)].lock();
                 assert!(notification.is_idle(), "a notification goes with someone waiting");
                 *notification = Notification::new();
-                self.g.notification_slots.give_back(slot);
+                self.s.notification_slots.give_back(usize::from(slot));
             }
             Kind::Reply => {
                 let mut reply = self.s.replies[usize::from(slot)].lock();
                 assert_eq!(reply.state(), ReplyState::Idle, "a reply goes in use");
                 *reply = ReplyObject::new();
-                self.g.reply_slots.give_back(slot);
+                self.s.reply_slots.give_back(usize::from(slot));
             }
             Kind::DeviceMemory | Kind::Interrupt | Kind::Ports => self.free_device(kind, slot),
             // A thread's record and a domain's state are the scheduler's, not
@@ -2906,7 +2902,6 @@ impl<H: Host> Locked<'_, '_, H> {
         // The caller's thread, if it is of this domain: its core is in the
         // kernel on this very call.
         let caller = self
-            .g
             .current_thread
             .filter(|&c| s.thread(c).alive && s.thread(c).domain == d);
         // Step 1: mark every thread.
@@ -2959,7 +2954,7 @@ impl<H: Host> Locked<'_, '_, H> {
     /// Frees domain `d`'s address space and gives its budget back what it
     /// used. No thread of it exists any more, and its capabilities are gone.
     fn free_domain(&mut self, d: usize) {
-        if self.g.current == Some(d) {
+        if self.current == Some(d) {
             // Its tables are active here, and are about to be freed.
             H::deactivate_paging();
         }
@@ -3451,8 +3446,7 @@ impl<H: Host> Locked<'_, '_, H> {
                 if source.kind != Kind::Dead {
                     self.g.objects.acquire(source.object);
                 }
-                self.g.last_id += 1;
-                let derived = source.derive(self.g.last_id, transfer.rights);
+                let derived = source.derive(self.s.next_id(), transfer.rights);
                 self.note_received(&derived);
                 derived
             };
@@ -3662,12 +3656,10 @@ impl<H: Host> Locked<'_, '_, H> {
         if source.kind == Kind::Reply {
             return Err(status::NOT_PERMITTED);
         }
-        let id = self.g.last_id + 1;
-        let capability = source
-            .derive_badged(id, keep, badge)
-            .ok_or(status::NOT_PERMITTED)?;
-        self.g.last_id = id;
-        Ok(capability)
+        // An id taken for a capability that is refused is never used.
+        source
+            .derive_badged(self.s.next_id(), keep, badge)
+            .ok_or(status::NOT_PERMITTED)
     }
 
     /// Drops the capability in `slot`. What was derived from it stays, as if
