@@ -132,44 +132,63 @@ impl<const N: usize> Queue<N> {
     }
 }
 
-/// A queue for each of `CORES` cores, each under its own lock, and a note of
-/// when each is next due that can be read without it, so that a core going
-/// back to a program does not take a lock to learn that nothing is due.
-pub struct Timers<const CORES: usize, const N: usize> {
-    queues: [SpinLock<Queue<N>>; CORES],
-    earliest: [AtomicU64; CORES],
+/// A core's queue, under its own lock, and a note of when it is next due that
+/// can be read without it, so that a core going back to a program does not
+/// take a lock to learn that nothing is due.
+#[repr(align(64))]
+pub struct CoreTimers<const N: usize> {
+    queue: SpinLock<Queue<N>>,
+    earliest: AtomicU64,
 }
 
-impl<const CORES: usize, const N: usize> Timers<CORES, N> {
+impl<const N: usize> CoreTimers<N> {
     #[cfg(not(loom))]
     pub const fn new() -> Self {
-        Timers {
-            queues: [const { SpinLock::new(Queue::new()) }; CORES],
-            earliest: [const { AtomicU64::new(NEVER) }; CORES],
+        CoreTimers {
+            queue: SpinLock::new(Queue::new()),
+            earliest: AtomicU64::new(NEVER),
         }
     }
 
     #[cfg(loom)]
     pub fn new() -> Self {
-        Timers {
-            queues: core::array::from_fn(|_| SpinLock::new(Queue::new())),
-            earliest: core::array::from_fn(|_| AtomicU64::new(NEVER)),
+        CoreTimers {
+            queue: SpinLock::new(Queue::new()),
+            earliest: AtomicU64::new(NEVER),
         }
+    }
+}
+
+impl<const N: usize> Default for CoreTimers<N> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// A queue for each core.
+pub struct Timers<'a, const N: usize> {
+    cores: &'a [CoreTimers<N>],
+}
+
+impl<'a, const N: usize> Timers<'a, N> {
+    pub const fn new(cores: &'a [CoreTimers<N>]) -> Self {
+        Timers { cores }
     }
 
     /// Adds a deadline to `core`'s queue. The caller is that core, which is
     /// where the thread blocks.
     pub fn insert(&self, core: usize, entry: Entry) {
-        let mut queue = self.queues[core].lock_rank(rank::TIMER | core as u32);
+        let mine = &self.cores[core];
+        let mut queue = mine.queue.lock_rank(rank::TIMER | core as u32);
         queue.insert(entry);
-        self.earliest[core].store(queue.earliest().unwrap_or(NEVER), Release);
+        mine.earliest.store(queue.earliest().unwrap_or(NEVER), Release);
     }
 
     /// When `core` is next due, as of some moment just now: a deadline
     /// inserted by another core meanwhile may be missed, which is why only the
     /// core itself inserts, before it goes back to a program or sleeps.
     pub fn earliest(&self, core: usize) -> Option<u64> {
-        match self.earliest[core].load(Acquire) {
+        match self.cores[core].earliest.load(Acquire) {
             NEVER => None,
             deadline => Some(deadline),
         }
@@ -181,9 +200,18 @@ impl<const CORES: usize, const N: usize> Timers<CORES, N> {
         if self.earliest(core).is_none_or(|due| due > now) {
             return None;
         }
-        let mut queue = self.queues[core].lock_rank(rank::TIMER | core as u32);
+        let mine = &self.cores[core];
+        let mut queue = mine.queue.lock_rank(rank::TIMER | core as u32);
         let entry = queue.pop_due(now);
-        self.earliest[core].store(queue.earliest().unwrap_or(NEVER), Release);
+        mine.earliest.store(queue.earliest().unwrap_or(NEVER), Release);
         entry
+    }
+}
+
+#[cfg(any(test, feature = "fake"))]
+impl<const N: usize> Timers<'static, N> {
+    /// Queues for `cores` cores, in storage that is never given back.
+    pub fn leaked(cores: usize) -> Self {
+        Timers::new(crate::cores::leaked(cores, |_| CoreTimers::new()))
     }
 }

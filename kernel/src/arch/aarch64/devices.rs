@@ -4,7 +4,7 @@
 //! the timer, and every device not on the list, virtio's among them. There are
 //! no I/O ports.
 
-use super::{gic, paging, smp};
+use super::{gic, local, paging};
 use crate::mm::PAGE;
 
 /// Devices that have no way to write memory by themselves. A PL011 can raise
@@ -57,7 +57,7 @@ pub fn unmask_line(line: u32) {
 }
 
 pub fn route_line(line: u32, core: usize) {
-    if core < smp::MAX_CORES {
+    if core < local::count() {
         gic::route(line, core);
     }
 }

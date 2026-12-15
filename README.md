@@ -28,7 +28,7 @@ then X.
 
 To see the fault handler work, add `--features fault-test` to either command.
 `--features stack-test` overflows the stack into its guard page; every core's kernel and exception stacks have one, and `--features ap-stack-test` overflows core 1's.
-`--features memory-test` allocates all free memory; `--features pan-test` has the kernel read program memory directly, which must fault where the CPU has PAN (Arm) or SMAP (x86-64). `MEM=1G` changes the RAM; `CORES=1` changes the core count (default 4, at most 8).
+`--features memory-test` allocates all free memory; `--features pan-test` has the kernel read program memory directly, which must fault where the CPU has PAN (Arm) or SMAP (x86-64). `MEM=1G` changes the RAM; `CORES=1` changes the core count (default 4). The kernel has no limit of its own; the Arm scripts use GICv2, which reaches at most 8 cores.
 
 For step-by-step instructions (a PC needs no serial port), see docs/hardware.md.
 
@@ -314,13 +314,17 @@ The kernel itself still only runs under QEMU (`cargo arm`, `cargo x86`).
 ## Test matrix
 
 `scripts/test-matrix.py` boots the kernel on a range of simulated machines and
-checks the output: x86 from a GPT USB stick image through UEFI (1 to 12 cores,
+checks the output: x86 from a GPT USB stick image through UEFI (1 to 64 cores,
 two sockets, the older `pc` chipset, `-cpu max`, 128 MiB, 6 GiB and 16 GiB of
 RAM), and Arm `virt`
-(1 to 12 cores, GICv2 and GICv3, Cortex-A53, `-cpu max`, 2 and 16 GiB, and on the
+(1 to 72 cores, GICv2 and GICv3, Cortex-A53, `-cpu max`, 2 and 16 GiB, and on the
 Mac's own cores through Apple's hypervisor). `--repeat N` boots each N times.
 The Raspberry Pi 4B (QEMU `raspi4b`, from a device tree in `scripts/`) is run too. Logs go to `target/matrix/`. Needs macOS
 (`hdiutil` builds the stick image).
+
+Three machines of 8 cores also boot a kernel built with `--features scale`,
+which runs only `scale`: operations a second on 1, 2, 4 and 8 cores
+(docs/locking.md section 10).
 
 Each machine is booted a second time with the kernel built with the shell, and
 typed at through its serial port: `help`, `run demo`, Ctrl-C against a program

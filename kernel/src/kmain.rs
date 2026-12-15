@@ -7,11 +7,16 @@ use core::sync::atomic::{AtomicBool, AtomicUsize};
 
 use crate::arch;
 use nacre_core::cap::{ObjectId, Rights, rights};
+use nacre_core::metrics::{LOCK_KINDS, LockTotals, Metrics, lock_kind_name};
+use nacre_core::sync::HeldStack;
 
 use crate::frames;
+use crate::irq;
 use crate::machine::Object;
 use crate::mm::PAGE;
+use crate::percore;
 use crate::process::{self, Scheduler};
+use crate::window;
 
 /// Programs from the `user` crate, built by `build.rs` for this architecture.
 /// The kernel starts only `ROOT`, which gets the others as memory objects, by
@@ -23,8 +28,12 @@ mod programs {
         };
     }
     pub const ROOT: &[u8] = program!("root");
+    /// The one program of a kernel built to measure (docs/locking.md): the
+    /// root task runs it alone.
+    #[cfg(feature = "scale")]
+    pub const IMAGES: [(&str, &[u8]); 1] = [("scale", program!("scale"))];
     /// The tests' programs.
-    #[cfg(not(feature = "shell"))]
+    #[cfg(not(any(feature = "shell", feature = "scale")))]
     pub const IMAGES: [(&str, &[u8]); 14] = [
         ("producer", program!("producer")),
         ("consumer", program!("consumer")),
@@ -75,16 +84,21 @@ pub fn kmain() -> ! {
     let _ = writeln!(arch::Console, "{free} MiB free");
     arch::start_timer();
     let cores = arch::start_cores();
+    // What there is one of per core. The others wait for `STARTED` before
+    // they use any of it.
+    window::init(cores);
+    irq::init(cores);
+    process::init(&SCHEDULER, cores);
+    let held = percore::slice(cores, |_| HeldStack::new());
     let _ = writeln!(arch::Console, "{cores} cores running");
     // The window needs this core's number, so no sooner.
     direct_map_check();
     // Debug builds now check the lock order on every core (`sync.rs`). Every
     // core knows its number from here, and none holds a ranked lock yet.
-    nacre_core::sync::set_core_id(arch::core_id);
+    nacre_core::sync::set_core_id(arch::core_id, held);
 
     let before = frames::free_count();
     let kernel_before = frames::KERNEL.free_count();
-    SCHEDULER.set_cores(cores);
     start_root(&SCHEDULER);
     STARTED.store(true, Release);
     process::run_core(&SCHEDULER, 0);
@@ -114,6 +128,7 @@ pub fn kmain() -> ! {
             metrics.revocation_preemptions()
         );
     }
+    report_lock(metrics);
     SCHEDULER.clear();
     process::report_idle(&mut arch::Console);
     assert_eq!(frames::free_count(), before, "a program's memory leaked");
@@ -143,6 +158,31 @@ pub fn kmain() -> ! {
     #[cfg(feature = "fault-test")]
     arch::test_faults();
     arch::halt()
+}
+
+/// Says what the global lock cost, for each kind of hold: how many, how many
+/// waited, and the wait and hold times, of which the percentiles are the upper
+/// ends of the histograms' buckets, powers of two.
+fn report_lock(metrics: &Metrics) {
+    for kind in 0..LOCK_KINDS {
+        let totals = metrics.global_lock_totals(kind);
+        if totals.acquisitions == 0 {
+            continue;
+        }
+        let name = lock_kind_name(kind);
+        let _ = writeln!(
+            arch::Console,
+            "global lock, {name}: {} holds, {} waited; wait total {} us, p99 <{} ns; \
+             hold total {} us, p50 <{} ns, p99 <{} ns",
+            totals.acquisitions,
+            totals.contended,
+            totals.wait_ns / 1000,
+            LockTotals::percentile(&totals.wait, 99),
+            totals.hold_ns / 1000,
+            LockTotals::percentile(&totals.hold, 50),
+            LockTotals::percentile(&totals.hold, 99),
+        );
+    }
 }
 
 /// Entered by every other core once the architecture code has set it up.

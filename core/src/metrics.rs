@@ -56,10 +56,13 @@
 //! a reader that knows `LAYOUT_VERSION` knows every offset. Nothing here is
 //! mapped anywhere yet. Changing a field or its place means a new version.
 //!
-//! The tables are fixed-size arrays indexed by thread slot, domain slot and
-//! core. They are not charged to any budget yet (budget charging comes with
+//! What a core counts for threads, domains, calls and the global lock is one
+//! structure, `CoreCounters`, of which there is one per core, in memory sized
+//! at boot (`Metrics::install`): fixed tables indexed by thread slot and
+//! domain slot. A core's structure is its own, so no core's counting takes a
+//! cache line from another. They are not charged to any budget yet (budget charging comes with
 //! the metrics pages, which need budgets as capabilities); they are part of the
-//! scheduler, static in the kernel.
+//! scheduler.
 //!
 //! # Not built yet
 //!
@@ -68,22 +71,23 @@
 //! mapped, frames held and objects by kind (these go up and down, and are
 //! better read from the domain's own accounting, under the global lock, than
 //! counted per core); the core's run-queue length (a sampled gauge); the
-//! kernel's global-lock hold time and waits (the lock's timestamps); budget
-//! charges and refunds; every histogram; every event.
+//! wait and hold times of locks other than the global one; budget
+//! charges and refunds; other histograms; every event.
 
 use core::fmt;
 
+use crate::cores::BootCell;
 use crate::scheduler::{MAX_DOMAINS, MAX_THREADS, ThreadId};
 use crate::sync::array_of;
 use crate::sync::atomic::Ordering::{Acquire, Relaxed, Release};
 use crate::sync::atomic::{AtomicU64, fence};
 
 /// The version of the layout of the structures below.
-pub const LAYOUT_VERSION: u32 = 5;
+pub const LAYOUT_VERSION: u32 = 6;
 
-/// How many cores have counters. A machine with more cores than this cannot
-/// run the kernel (`Scheduler::new` checks).
-pub const CORES: usize = if cfg!(loom) { 4 } else { 8 };
+/// How many cores the tests' and fakes' counters are for.
+#[cfg(any(test, feature = "fake"))]
+pub const FAKE_CORES: usize = if cfg!(loom) { 4 } else { 8 };
 
 /// How many system call numbers have a counter: the numbers below this have
 /// one each (the last used is `abi::call::DOMAIN_CEILING`, 38, and the rest
@@ -120,6 +124,41 @@ pub enum Reclaimed {
 
 /// How many `Reclaimed` there are.
 pub const RECLAIMED: usize = 7;
+
+/// What a hold of the global lock was for, beyond the call numbers' buckets
+/// (`bucket`): a fault, a step of a `DESTROY`, `REVOKE` or `ALLOCATE`, and
+/// everything else (boot, the end, the kernel's own).
+pub const LOCK_FAULT: usize = CALLS;
+pub const LOCK_WORK: usize = CALLS + 1;
+pub const LOCK_OTHER: usize = CALLS + 2;
+pub const LOCK_KINDS: usize = CALLS + 3;
+/// What a lock kind is called.
+pub fn lock_kind_name(kind: usize) -> &'static str {
+    const CALL_NAMES: [&str; CALLS] = [
+        "write", "exit", "2", "3", "signal", "wait", "map", "revoke", "allocate", "split",
+        "create", "delete", "derive", "clock", "call", "send", "receive", "reply",
+        "reply_receive", "version", "thread_create", "thread_start", "thread_exit",
+        "thread_stop", "domain_create", "domain_give", "map_into", "domain_end", "domain_info",
+        "device_memory", "interrupt_create", "ports_create", "interrupt_bind", "interrupt_ack",
+        "fault_handler", "destroy", "context_set", "context_bind", "domain_ceiling", "unknown",
+    ];
+    match kind {
+        LOCK_FAULT => "fault",
+        LOCK_WORK => "teardown work",
+        LOCK_OTHER => "other",
+        _ => CALL_NAMES[kind],
+    }
+}
+
+/// Buckets of the wait and hold histograms: bucket `n` is for times of
+/// `2^(n-1)` to `2^n - 1` nanoseconds, bucket 0 for 0, and the last for all
+/// longer ones (4 ms and up).
+pub const BUCKETS: usize = 24;
+
+/// The bucket a time of `ns` goes in.
+pub fn time_bucket(ns: u64) -> usize {
+    ((u64::BITS - ns.leading_zeros()) as usize).min(BUCKETS - 1)
+}
 
 /// The epoch of a slot that is being cleared for a newer generation, which no
 /// reader trusts.
@@ -195,17 +234,15 @@ pub struct DomainSlot {
     pub preemptions: AtomicU64,
 }
 
-/// A thread's counters: its current generation, and a slot for each core.
+/// What is kept of a thread apart from the cores' slots.
 #[repr(C, align(64))]
 pub struct ThreadCounters {
     /// The generation counted now. Written when the thread is made, under the
     /// global lock.
     pub generation: AtomicU64,
-    _pad: [u64; 7],
-    pub cores: [ThreadSlot; CORES],
 }
 
-/// A domain's counters: its current generation, and a slot for each core.
+/// What is kept of a domain apart from the cores' slots.
 #[repr(C, align(64))]
 pub struct DomainCounters {
     /// Counts up each time a domain starts in the slot.
@@ -223,8 +260,6 @@ pub struct DomainCounters {
     pub faults_resumed: AtomicU64,
     pub faults_ended: AtomicU64,
     pub faults_unhandled: AtomicU64,
-    _pad: [u64; 1],
-    pub cores: [DomainSlot; CORES],
 }
 
 /// What a core counts for the kernel as a whole.
@@ -259,8 +294,29 @@ pub struct KernelCounters {
     pub revocations: AtomicU64,
     pub capabilities_revoked: AtomicU64,
     pub revocation_preemptions: AtomicU64,
-    _pad: [u64; 1],
-    pub cores: [KernelSlot; CORES],
+}
+
+/// What a core has counted of the global lock, for one kind of hold.
+#[repr(C, align(64))]
+pub struct LockSlot {
+    pub acquisitions: AtomicU64,
+    /// Of those, the ones that found the lock held and waited.
+    pub contended: AtomicU64,
+    pub wait_ns: AtomicU64,
+    pub hold_ns: AtomicU64,
+    /// The waits and holds by `time_bucket`; an acquisition that did not
+    /// wait is in the first bucket of the waits.
+    pub wait: [AtomicU64; BUCKETS],
+    pub hold: [AtomicU64; BUCKETS],
+}
+
+/// Everything one core counts for the scheduler.
+#[repr(C, align(64))]
+pub struct CoreCounters {
+    pub threads: [ThreadSlot; MAX_THREADS],
+    pub domains: [DomainSlot; MAX_DOMAINS],
+    pub kernel: KernelSlot,
+    pub global_lock: [LockSlot; LOCK_KINDS],
 }
 
 /// What a core counts about itself.
@@ -288,14 +344,16 @@ const _: () = {
     assert!(core::mem::size_of::<DomainSlot>() == 64);
     assert!(core::mem::size_of::<KernelSlot>() == 64);
     assert!(core::mem::size_of::<CoreSlot>() == 64);
-    assert!(core::mem::size_of::<ThreadCounters>() == 64 + CORES * 384);
-    assert!(core::mem::size_of::<DomainCounters>() == 64 + CORES * 64);
+    assert!(core::mem::size_of::<ThreadCounters>() == 64);
+    assert!(core::mem::size_of::<DomainCounters>() == 64);
+    assert!(core::mem::size_of::<LockSlot>() == 448);
     assert!(core::mem::align_of::<ThreadSlot>() == 64);
     assert!(core::mem::offset_of!(ThreadSlot, syscalls) == 64);
 };
 
 impl ThreadSlot {
     new_fn! {
+        #[cfg(any(test, feature = "fake"))]
         fn new() -> ThreadSlot {
             ThreadSlot {
                 epoch: AtomicU64::new(0),
@@ -370,6 +428,7 @@ impl ThreadSlot {
 
 impl DomainSlot {
     new_fn! {
+        #[cfg(any(test, feature = "fake"))]
         fn new() -> DomainSlot {
             DomainSlot {
                 epoch: AtomicU64::new(0),
@@ -433,6 +492,7 @@ impl DomainSlot {
 
 impl KernelSlot {
     new_fn! {
+        #[cfg(any(test, feature = "fake"))]
         fn new() -> KernelSlot {
             KernelSlot {
                 fast_calls: AtomicU64::new(0),
@@ -445,7 +505,8 @@ impl KernelSlot {
 
 impl CoreSlot {
     new_fn! {
-        fn new() -> CoreSlot {
+        /// Nothing counted.
+        pub fn new() -> CoreSlot {
             CoreSlot {
                 idle_ns: AtomicU64::new(0),
                 interrupts: AtomicU64::new(0),
@@ -455,6 +516,68 @@ impl CoreSlot {
                 _pad: [0; 3],
             }
         }
+    }
+}
+
+impl LockSlot {
+    new_fn! {
+        #[cfg(any(test, feature = "fake"))]
+        fn new() -> LockSlot {
+            LockSlot {
+                acquisitions: AtomicU64::new(0),
+                contended: AtomicU64::new(0),
+                wait_ns: AtomicU64::new(0),
+                hold_ns: AtomicU64::new(0),
+                wait: array_of!(BUCKETS, AtomicU64::new(0)),
+                hold: array_of!(BUCKETS, AtomicU64::new(0)),
+            }
+        }
+    }
+}
+
+#[cfg(any(test, feature = "fake"))]
+impl Default for CoreCounters {
+    fn default() -> Self {
+        CoreCounters::new()
+    }
+}
+
+#[cfg(any(test, feature = "fake"))]
+impl CoreCounters {
+    fn new() -> CoreCounters {
+        CoreCounters {
+            threads: array_of!(MAX_THREADS, ThreadSlot::new()),
+            domains: array_of!(MAX_DOMAINS, DomainSlot::new()),
+            kernel: KernelSlot::new(),
+            global_lock: array_of!(LOCK_KINDS, LockSlot::new()),
+        }
+    }
+}
+
+/// What all cores counted of the global lock, for one kind of hold.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct LockTotals {
+    pub acquisitions: u64,
+    pub contended: u64,
+    pub wait_ns: u64,
+    pub hold_ns: u64,
+    pub wait: [u64; BUCKETS],
+    pub hold: [u64; BUCKETS],
+}
+
+impl LockTotals {
+    /// The upper end in nanoseconds of the bucket that holds the `percent`th
+    /// percentile of `histogram`; 0 if it is empty.
+    pub fn percentile(histogram: &[u64; BUCKETS], percent: u64) -> u64 {
+        let total: u64 = histogram.iter().sum();
+        let mut seen = 0;
+        for (bucket, &count) in histogram.iter().enumerate() {
+            seen += count;
+            if total > 0 && seen * 100 >= total * percent {
+                return if bucket == 0 { 0 } else { (1u64 << bucket) - 1 };
+            }
+        }
+        0
     }
 }
 
@@ -525,19 +648,23 @@ pub struct Metrics {
     threads: [ThreadCounters; MAX_THREADS],
     domains: [DomainCounters; MAX_DOMAINS],
     kernel: KernelCounters,
+    /// One per core, given at boot.
+    installed: BootCell<&'static [CoreCounters]>,
+    /// The fakes' and tests' own, for `FAKE_CORES` cores, made when first
+    /// needed and freed with this.
+    #[cfg(any(test, feature = "fake"))]
+    own: std::sync::OnceLock<std::boxed::Box<[CoreCounters]>>,
 }
 
 impl Metrics {
     new_fn! {
-        /// All counters zero.
+        /// All counters zero, with no core's counters until `install`.
         pub fn new() -> Metrics {
-            Metrics {
+            let metrics = Metrics {
                 threads: array_of!(
                     MAX_THREADS,
                     ThreadCounters {
                         generation: AtomicU64::new(0),
-                        _pad: [0; 7],
-                        cores: array_of!(CORES, ThreadSlot::new()),
                     }
                 ),
                 domains: array_of!(
@@ -550,8 +677,6 @@ impl Metrics {
                         faults_resumed: AtomicU64::new(0),
                         faults_ended: AtomicU64::new(0),
                         faults_unhandled: AtomicU64::new(0),
-                        _pad: [0; 1],
-                        cores: array_of!(CORES, DomainSlot::new()),
                     }
                 ),
                 kernel: KernelCounters {
@@ -564,11 +689,72 @@ impl Metrics {
                     revocations: AtomicU64::new(0),
                     capabilities_revoked: AtomicU64::new(0),
                     revocation_preemptions: AtomicU64::new(0),
-                    _pad: [0; 1],
-                    cores: array_of!(CORES, KernelSlot::new()),
                 },
+                installed: BootCell::new(),
+                #[cfg(any(test, feature = "fake"))]
+                own: std::sync::OnceLock::new(),
+            };
+            // A model's atomics are made before its threads are.
+            #[cfg(loom)]
+            metrics.cores();
+            metrics
+        }
+    }
+
+    /// Gives the counters their memory, one element a core, all zero. Once,
+    /// before any core counts.
+    pub fn install(&self, cores: &'static [CoreCounters]) {
+        self.installed.set(cores);
+    }
+
+    /// The cores' counters: none before `install`, except in a fake.
+    fn cores(&self) -> &[CoreCounters] {
+        match self.installed.get() {
+            Some(cores) => cores,
+            #[cfg(any(test, feature = "fake"))]
+            None => self.own.get_or_init(|| (0..FAKE_CORES).map(|_| CoreCounters::new()).collect()),
+            #[cfg(not(any(test, feature = "fake")))]
+            None => &[],
+        }
+    }
+
+    /// Core `core` held the global lock for `hold_ns` nanoseconds, for `kind`
+    /// (`bucket` of a call, or `LOCK_*`), after waiting `wait_ns` for it, if it
+    /// waited at all.
+    pub fn global_lock(&self, core: usize, kind: usize, wait_ns: Option<u64>, hold_ns: u64) {
+        if cfg!(feature = "no-metrics") {
+            return;
+        }
+        let Some(counters) = self.cores().get(core) else {
+            return;
+        };
+        let slot = &counters.global_lock[kind];
+        add(&slot.acquisitions, 1);
+        let waited = wait_ns.unwrap_or(0);
+        if wait_ns.is_some() {
+            add(&slot.contended, 1);
+            add(&slot.wait_ns, waited);
+        }
+        add(&slot.wait[time_bucket(waited)], 1);
+        add(&slot.hold_ns, hold_ns);
+        add(&slot.hold[time_bucket(hold_ns)], 1);
+    }
+
+    /// What all cores counted of the global lock for `kind`.
+    pub fn global_lock_totals(&self, kind: usize) -> LockTotals {
+        let mut totals = LockTotals::default();
+        for counters in self.cores() {
+            let slot = &counters.global_lock[kind];
+            totals.acquisitions += get(&slot.acquisitions);
+            totals.contended += get(&slot.contended);
+            totals.wait_ns += get(&slot.wait_ns);
+            totals.hold_ns += get(&slot.hold_ns);
+            for bucket in 0..BUCKETS {
+                totals.wait[bucket] += get(&slot.wait[bucket]);
+                totals.hold[bucket] += get(&slot.hold[bucket]);
             }
         }
+        totals
     }
 
     // What the scheduler and the kernel's run loop record. Each takes the core
@@ -693,14 +879,14 @@ impl Metrics {
     }
 
     fn thread_slot(&self, core: usize, thread: ThreadId) -> Option<&ThreadSlot> {
-        let slot = &self.threads[thread.slot].cores[core];
+        let slot = &self.cores().get(core)?.threads[thread.slot];
         slot.open(thread.generation).then_some(slot)
     }
 
     fn domain_slot(&self, core: usize, domain: usize) -> Option<&DomainSlot> {
-        let counters = &self.domains[domain];
-        let slot = &counters.cores[core];
-        slot.open(get(&counters.generation)).then_some(slot)
+        let slot = &self.cores().get(core)?.domains[domain];
+        slot.open(get(&self.domains[domain].generation))
+            .then_some(slot)
     }
 
     /// `core` took `thread` of `domain` up to run.
@@ -791,12 +977,16 @@ impl Metrics {
 
     /// `core` handed a `CALL` straight to a waiting server.
     pub fn fast_call(&self, core: usize) {
-        add(&self.kernel.cores[core].fast_calls, 1);
+        if let Some(counters) = self.cores().get(core) {
+            add(&counters.kernel.fast_calls, 1);
+        }
     }
 
     /// `core` handed a `REPLY_RECEIVE` straight to a waiting caller.
     pub fn fast_reply(&self, core: usize) {
-        add(&self.kernel.cores[core].fast_replies, 1);
+        if let Some(counters) = self.cores().get(core) {
+            add(&counters.kernel.fast_replies, 1);
+        }
     }
 
     /// A call took the global lock, which the caller holds.
@@ -811,8 +1001,8 @@ impl Metrics {
         let counters = &self.threads[slot];
         let generation = counters.generation.load(Acquire);
         let mut totals = ThreadTotals::default();
-        for core in &counters.cores {
-            core.sum_into(generation, &mut totals);
+        for core in self.cores() {
+            core.threads[slot].sum_into(generation, &mut totals);
         }
         totals
     }
@@ -823,7 +1013,8 @@ impl Metrics {
         let counters = &self.threads[slot];
         let generation = counters.generation.load(Acquire);
         let mut total = 0;
-        for core in &counters.cores {
+        for counters in self.cores() {
+            let core = &counters.threads[slot];
             let before = core.epoch.load(Acquire);
             if before != generation {
                 continue;
@@ -842,9 +1033,9 @@ impl Metrics {
     pub fn thread_syscalls(&self, slot: usize, number: u64) -> u64 {
         let counters = &self.threads[slot];
         let generation = counters.generation.load(Acquire);
-        counters
-            .cores
+        self.cores()
             .iter()
+            .map(|core| &core.threads[slot])
             .filter(|core| core.epoch.load(Acquire) == generation)
             .map(|core| get(&core.syscalls[bucket(number)]))
             .sum()
@@ -855,35 +1046,33 @@ impl Metrics {
         let counters = &self.domains[domain];
         let generation = counters.generation.load(Acquire);
         let mut totals = DomainTotals::default();
-        for slot in &counters.cores {
-            if let Some(seen) = slot.read(generation) {
+        for core in self.cores() {
+            if let Some(seen) = core.domains[domain].read(generation) {
                 totals.add(&seen);
             }
         }
         totals
     }
 
-    /// The cores the domain in slot `domain` has run on, a bit for each.
-    pub fn domain_cores(&self, domain: usize) -> u64 {
-        let counters = &self.domains[domain];
-        let generation = counters.generation.load(Acquire);
-        (0..CORES)
-            .filter(|&core| {
-                counters.cores[core]
-                    .read(generation)
-                    .is_some_and(|seen| seen.runs != 0)
-            })
-            .fold(0, |mask, core| mask | 1 << core)
+    /// The cores the domain in slot `domain` has run on, lowest first.
+    pub fn domain_cores(&self, domain: usize) -> impl Iterator<Item = usize> + '_ {
+        let generation = self.domains[domain].generation.load(Acquire);
+        self.cores().iter().enumerate().filter_map(move |(core, counters)| {
+            counters.domains[domain]
+                .read(generation)
+                .is_some_and(|seen| seen.runs != 0)
+                .then_some(core)
+        })
     }
 
     /// `CALL`s handed straight to a waiting server, on all cores.
     pub fn fast_calls(&self) -> u64 {
-        self.kernel.cores.iter().map(|core| get(&core.fast_calls)).sum()
+        self.cores().iter().map(|core| get(&core.kernel.fast_calls)).sum()
     }
 
     /// `REPLY_RECEIVE`s handed straight to a waiting caller, on all cores.
     pub fn fast_replies(&self) -> u64 {
-        self.kernel.cores.iter().map(|core| get(&core.fast_replies)).sum()
+        self.cores().iter().map(|core| get(&core.kernel.fast_replies)).sum()
     }
 
     /// Calls that took the global lock.
@@ -929,19 +1118,14 @@ impl Default for Metrics {
 }
 
 /// What each core counts about itself, which is all in the kernel's run loop
-/// and interrupt paths. Static in the kernel.
-pub struct CoreMetrics {
-    cores: [CoreSlot; CORES],
+/// and interrupt paths, in the slots the kernel gives, one a core.
+pub struct CoreMetrics<'a> {
+    cores: &'a [CoreSlot],
 }
 
-impl CoreMetrics {
-    new_fn! {
-        /// All counters zero.
-        pub fn new() -> CoreMetrics {
-            CoreMetrics {
-                cores: array_of!(CORES, CoreSlot::new()),
-            }
-        }
+impl<'a> CoreMetrics<'a> {
+    pub const fn new(cores: &'a [CoreSlot]) -> Self {
+        CoreMetrics { cores }
     }
 
     /// `core` slept for `ns` nanoseconds with nothing to run.
@@ -983,7 +1167,7 @@ impl CoreMetrics {
 
     /// What all cores have counted together.
     pub fn total(&self) -> CoreTotals {
-        (0..CORES).fold(CoreTotals::default(), |sum, core| {
+        (0..self.cores.len()).fold(CoreTotals::default(), |sum, core| {
             let one = self.core(core);
             CoreTotals {
                 idle_ns: sum.idle_ns + one.idle_ns,
@@ -996,24 +1180,26 @@ impl CoreMetrics {
     }
 }
 
-impl Default for CoreMetrics {
-    fn default() -> Self {
-        Self::new()
+#[cfg(any(test, feature = "fake"))]
+impl CoreMetrics<'static> {
+    /// Slots for `cores` cores, in storage that is never given back.
+    pub fn leaked(cores: usize) -> Self {
+        CoreMetrics::new(crate::cores::leaked(cores, |_| CoreSlot::new()))
     }
 }
 
-/// Prints a set of cores, one bit each, as "0, 2", or "none".
-pub struct Cores(pub u64);
+/// Prints the cores a domain ran on, as "0, 2", or "none".
+pub struct Cores<'a>(pub &'a Metrics, pub usize);
 
-impl fmt::Display for Cores {
+impl fmt::Display for Cores<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        if self.0 == 0 {
-            return f.write_str("none");
-        }
         let mut first = true;
-        for core in (0..64).filter(|core| self.0 & (1 << core) != 0) {
+        for core in self.0.domain_cores(self.1) {
             write!(f, "{}{core}", if first { "" } else { ", " })?;
             first = false;
+        }
+        if first {
+            f.write_str("none")?;
         }
         Ok(())
     }

@@ -4,6 +4,7 @@
 mod devices;
 mod exception;
 mod gic;
+mod local;
 pub mod paging;
 mod smp;
 mod timer;
@@ -160,7 +161,7 @@ pub use devices::{
     load_ports, mask_line, ports_allowed, route_line, set_ports, unmask_line,
 };
 pub use paging::{free_memory, free_ram};
-pub use smp::{MAX_CORES, start_cores};
+pub use smp::start_cores;
 pub use timer::{
     arm_timer, disarm_timer, idle, interrupt_core, now_ns, poll_interrupts,
     start as start_timer, ticks,
@@ -192,8 +193,8 @@ pub fn halt() -> ! {
 
 #[unsafe(no_mangle)]
 extern "C" fn arch_start(device_tree: usize) -> ! {
+    smp::set_core_id(0);
     paging::set_device_tree(device_tree);
-    smp::build_core_table();
     // The boot tables map the first 4 GiB, which holds the console on `virt`
     // and the Raspberry Pi 4; without one, output is dropped.
     if let Some(uart) = fdt::uart(paging::device_tree()).filter(|&uart| uart < 4 << 30) {

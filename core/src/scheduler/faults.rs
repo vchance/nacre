@@ -109,7 +109,7 @@ impl<H: Host> Scheduler<H> {
             let context = thread.context.as_ref().expect("its context is here");
             H::report_fault(&fault, context)
         };
-        let mut slow = self.lock_slow(Some(t));
+        let mut slow = self.lock_slow_for(Some(t), metrics::LOCK_FAULT);
         let mut locked = slow.view();
         locked.raise(t, report, Some(&fault));
         locked.settle();

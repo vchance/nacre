@@ -2,8 +2,9 @@
 //! 16-bit routine in low memory (`trampoline.s`), which switches it straight to
 //! 64-bit mode on the kernel's tables and calls `ap_entry`.
 //!
-//! Each stack has an unmapped guard page below it (`guard_pages`), so an
-//! overflow faults instead of running into the next stack.
+//! There is no limit on how many: each takes its number in the order it
+//! arrives and waits, without a stack, until core 0 has counted them and made
+//! each one's memory (`percore`), with an unmapped page below every stack.
 
 use core::arch::{asm, global_asm};
 use core::sync::atomic::{
@@ -11,41 +12,19 @@ use core::sync::atomic::{
     Ordering::Release,
 };
 
-use super::{exception, timer};
-use crate::raw_cell::RawCell;
+use super::{exception, local, timer};
 
-pub const MAX_CORES: usize = 8;
 /// As the first core's (`efi.rs`, which says why this size).
 const STACK_SIZE: usize = 64 * 1024;
 
-/// A stack and, below it, a page `paging::init` leaves unmapped.
-#[repr(C, align(4096))]
-struct Stack {
-    guard: [u8; 4096],
-    memory: [u8; STACK_SIZE],
-}
-
-/// Core k uses entry k - 1.
-static STACKS: RawCell<[Stack; MAX_CORES - 1]> = RawCell::new(
-    [const {
-        Stack {
-            guard: [0; 4096],
-            memory: [0; STACK_SIZE],
-        }
-    }; MAX_CORES - 1],
-);
-
-/// The guard page of each other core's stack.
-pub fn guard_pages() -> impl Iterator<Item = usize> {
-    // SAFETY: only addresses are taken.
-    (0..MAX_CORES - 1).map(|i| unsafe { (&raw const (*STACKS.get())[i].guard) as usize })
-}
-/// Cores that reached 64-bit mode, counting any beyond `MAX_CORES`.
+/// Cores that reached 64-bit mode.
 static COUNT: AtomicU32 = AtomicU32::new(0);
 /// How many cores the kernel counted and will run, core 0 included; 0 until
-/// `start_cores` has decided. A core that arrives after that is not among
-/// them and must not run programs: it has a number of this or more.
-static ADMITTED: AtomicUsize = AtomicUsize::new(0);
+/// their memory is made. A core that arrives after that is not among them and
+/// must not run programs: it has a number of this or more.
+static GO: AtomicU32 = AtomicU32::new(0);
+/// Where the stack tops of cores 1 and up are.
+static STACKS: AtomicUsize = AtomicUsize::new(0);
 /// The kernel's root table, for new cores.
 static ROOT: AtomicU64 = AtomicU64::new(0);
 /// The low page holding the start-up routine, or 0 if there is none.
@@ -57,9 +36,8 @@ global_asm!(
     count = sym COUNT,
     root = sym ROOT,
     stacks = sym STACKS,
+    go = sym GO,
     entry = sym ap_entry,
-    max = const MAX_CORES,
-    stride = const size_of::<Stack>(),
 );
 
 unsafe extern "C" {
@@ -134,40 +112,68 @@ pub fn entry_address() -> usize {
     ap_long_mode as *const () as usize
 }
 
-/// Core 0, once: starts the other cores, up to `MAX_CORES`, and returns how
+/// Core 0, once: starts the other cores, as many as there are, and returns how
 /// many cores run in all.
 pub fn start_cores() -> usize {
-    let cores = count_cores();
-    ADMITTED.store(cores, Release);
-    cores
-}
-
-fn count_cores() -> usize {
     let page = PAGE.load(Relaxed);
     if page == 0 {
         return 1;
     }
-    let mut ids = [0u32; MAX_CORES - 1];
-    match super::acpi::other_processors(timer::boot_apic_id(), &mut ids) {
-        Some(total) => {
-            let wanted = total.min(MAX_CORES - 1);
-            if wanted == 0 {
-                return 1;
+    let arrived = match super::acpi::other_processors(timer::boot_apic_id(), &mut []) {
+        // With duplicates, which the second look drops, this is too many.
+        Some(0) => 0,
+        Some(listed) => {
+            // SAFETY: fresh, zeroed, page-aligned memory for `listed` numbers.
+            let ids = unsafe {
+                core::slice::from_raw_parts_mut(
+                    crate::percore::pages(listed * size_of::<u32>()).cast::<u32>(),
+                    listed,
+                )
+            };
+            let wanted = super::acpi::other_processors(timer::boot_apic_id(), ids)
+                .unwrap_or(0)
+                .min(listed);
+            let ids = &ids[..wanted];
+            // An APIC ID that does not fit 8 bits can only be sent to in
+            // x2APIC mode.
+            if ids.iter().any(|&id| id >= 0xff) {
+                timer::enable_x2apic();
             }
-            timer::wake(&ids[..wanted], page);
-            // Exactly these cores are coming; give each a second, as in an
+            timer::wake(ids, page);
+            // Exactly these cores are coming; give them time, as in an
             // emulator on a busy host a started core can wait long for a thread.
-            for _ in 0..wanted * 1000 {
-                if COUNT.load(Acquire) as usize >= wanted && timer::tsc_checked() as usize >= wanted
-                {
+            for _ in 0..1000 + wanted * 100 {
+                if COUNT.load(Acquire) as usize >= wanted {
                     break;
                 }
                 timer::delay_us(1_000);
             }
-            timer::report_tsc();
-            1 + (COUNT.load(Acquire) as usize).min(wanted)
+            (COUNT.load(Acquire) as usize).min(wanted)
         }
         None => start_unlisted(page),
+    };
+    let cores = 1 + arrived;
+    if cores > 1 {
+        admit(cores);
+    }
+    timer::report_tsc();
+    cores
+}
+
+/// Makes what cores 1 to `cores - 1` keep, lets them go on, and waits for
+/// each to have compared its time stamp counter with this core's.
+fn admit(cores: usize) {
+    local::prepare(cores);
+    exception::prepare(cores);
+    let stacks = crate::percore::slice(cores - 1, |_| crate::percore::stack(STACK_SIZE));
+    STACKS.store(stacks.as_ptr() as usize, Relaxed);
+    // After everything those cores read.
+    GO.store(cores as u32, Release);
+    for _ in 0..1000 + cores * 100 {
+        if timer::tsc_checked() as usize >= cores - 1 {
+            break;
+        }
+        timer::delay_us(1_000);
     }
 }
 
@@ -187,8 +193,7 @@ fn start_unlisted(page: usize) -> usize {
         seen = COUNT.load(Acquire);
         timer::delay_us(50_000);
     }
-    timer::report_tsc();
-    1 + (seen as usize).min(MAX_CORES - 1)
+    seen as usize
 }
 
 extern "sysv64" fn ap_entry(core: u32) -> ! {
@@ -201,17 +206,6 @@ extern "sysv64" fn ap_entry(core: u32) -> ! {
     super::fpu::enable();
     timer::start_core(core as usize);
     timer::check_tsc();
-    // Numbers are given in order of arrival, so a core that came after the
-    // wait gave up has a number past those counted: it stays parked.
-    let admitted = loop {
-        match ADMITTED.load(Acquire) {
-            0 => core::hint::spin_loop(),
-            n => break n,
-        }
-    };
-    if core as usize >= admitted {
-        super::halt();
-    }
     crate::kmain::secondary(core as usize)
 }
 

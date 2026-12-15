@@ -7,7 +7,7 @@ use core::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
 use crate::raw_cell::RawCell;
 
-use super::{exception, paging, screen, serial};
+use super::{acpi, exception, paging, screen, serial};
 
 type Status = usize;
 
@@ -317,6 +317,7 @@ extern "sysv64" fn start() -> ! {
 
 /// Where `start` goes on once the kernel has moved up.
 extern "sysv64" fn moved() -> ! {
+    acpi::moved();
     exception::init(0);
     screen::move_up(super::DIRECT);
     paging::finish_move();

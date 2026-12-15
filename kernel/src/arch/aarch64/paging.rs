@@ -348,7 +348,7 @@ pub fn init() -> &'static str {
     let uart = fdt::uart(device_tree());
     // The kernel pool and the allocators' bitmaps, from the RAM nobody uses.
     let unused = unused();
-    let reserved = frames::reserve(|see| {
+    let reserved = frames::reserve(smp::core_count(), |see| {
         for (start, end) in unused.iter() {
             see(start, end);
         }
@@ -370,13 +370,14 @@ pub fn init() -> &'static str {
             kind: Kind::Data,
         });
     }
-    let [distributor, second] = gic::regions();
-    for (start, end, kind) in [
-        (distributor.0, distributor.1, Kind::Device),
-        (second.0, second.1, Kind::Device),
-        (text, rodata, Kind::Code),
-        (rodata, data, Kind::ReadOnly),
-    ] {
+    gic::regions(|start, end| {
+        mapper.map(Region {
+            start,
+            end,
+            kind: Kind::Device,
+        });
+    });
+    for (start, end, kind) in [(text, rodata, Kind::Code), (rodata, data, Kind::ReadOnly)] {
         mapper.map(Region { start, end, kind });
     }
     // The console, which may be above the 4 GiB the boot tables map.
@@ -389,18 +390,9 @@ pub fn init() -> &'static str {
         });
         super::set_console(uart);
     }
-    // The kernel's data, minus the guard pages below the other cores' stacks,
-    // which stay unmapped (as does the one below core 0's stack, further on).
-    let mut start = data;
-    for hole in smp::guard_pages().map(physical) {
-        mapper.map(Region {
-            start,
-            end: hole,
-            kind: Kind::Data,
-        });
-        start = hole + PAGE;
-    }
-    for (start, end) in [(start, guard), (stack, image_end)] {
+    // The kernel's data, minus the guard page below core 0's stack, which
+    // stays unmapped. The other cores' stacks are made at boot (`percore`).
+    for (start, end) in [(data, guard), (stack, image_end)] {
         mapper.map(Region {
             start,
             end,
@@ -417,7 +409,13 @@ pub fn init() -> &'static str {
     install()
 }
 
-static ROOT: AtomicUsize = AtomicUsize::new(0);
+/// The kernel's root table, which `smp.s` reads for each new core.
+pub(super) static ROOT: AtomicUsize = AtomicUsize::new(0);
+
+/// The physical address of the kernel's root table.
+pub fn kernel_root() -> usize {
+    ROOT.load(Relaxed)
+}
 
 /// Replaces this core's boot tables with the kernel's, leaves the lower half
 /// empty, and turns on the protections the boot tables could not have:

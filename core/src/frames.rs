@@ -590,14 +590,17 @@ impl Planner {
         }
     }
 
-    /// Panics if no range can hold the pool and the bitmaps.
-    pub fn choose(&self) -> Reservation {
+    /// Panics if no range can hold the pool and the bitmaps. `extra` bytes are
+    /// added to the pool: what the kernel will take from it at boot for each
+    /// core but the first, so that more cores do not leave less for the rest.
+    pub fn choose(&self, extra: usize) -> Reservation {
         let most = POOL_MAX.max((self.total / 128) & !(BLOCK - 1));
         let want = (self.total / 16)
             .next_multiple_of(BLOCK)
             .clamp(POOL_MIN, most)
             .min((self.total / 2) & !(BLOCK - 1))
             .max(BLOCK);
+        let want = (want + extra.next_multiple_of(BLOCK)).min((self.total / 2) & !(BLOCK - 1)).max(want);
         let mut pool = Extents::new();
         pool.add(PAGE, PAGE + want);
         let bitmaps = ((self.extents.words() + pool.words()) * 8).next_multiple_of(PAGE);

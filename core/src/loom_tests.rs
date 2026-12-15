@@ -112,7 +112,7 @@ fn loom_holders_come_in_ticket_order() {
 #[test]
 fn loom_stealing_takes_each_item_once() {
     check(|| {
-        let queues = Arc::new(RunQueues::<usize, 2, 2>::new(|_| {}));
+        let queues = Arc::new(RunQueues::<usize, 2>::leaked(2, |_| {}));
         let taken = Arc::new([AtomicUsize::new(0), AtomicUsize::new(0)]);
         queues.push(0, 0);
         queues.push(0, 1);
@@ -144,7 +144,7 @@ fn loom_stealing_takes_each_item_once() {
 #[test]
 fn loom_work_is_never_in_neither_place() {
     check(|| {
-        let queues = Arc::new(RunQueues::<u8, 2, 1>::new(|_| {}));
+        let queues = Arc::new(RunQueues::<u8, 1>::leaked(2, |_| {}));
         queues.push(0, 7);
         let worker = {
             let queues = queues.clone();
@@ -170,7 +170,7 @@ fn shootdown_model(first_core_enters_twice: bool) {
     let page = Arc::new(AtomicUsize::new(1));
     let finished = Arc::new(AtomicUsize::new(0));
     let kicked = Arc::new(AtomicUsize::new(0));
-    let state = Arc::new(Shootdown::<2, 1>::new());
+    let state = Arc::new(Shootdown::leaked(2, 1));
     state.reset(0);
     // Setting up leaves the flush bit set for every core, as spawning does;
     // the first entry clears it.
@@ -215,7 +215,7 @@ fn shootdown_model(first_core_enters_twice: bool) {
     state.shootdown(0, 1, |_| kicked.store(1, Release));
     finished.store(1, Release);
     core.join().unwrap();
-    assert_eq!(state.running_on(0), 0);
+    assert!(!state.is_running(0, 0) && !state.is_running(1, 0));
 }
 
 /// Two threads of one process run on cores 0 and 1 and cache a translation
@@ -226,7 +226,7 @@ fn shootdown_two_cores_model() {
     let finished = Arc::new(AtomicUsize::new(0));
     // Per core: whether it has been interrupted.
     let kicked = Arc::new([AtomicUsize::new(0), AtomicUsize::new(0)]);
-    let state = Arc::new(Shootdown::<3, 1>::new());
+    let state = Arc::new(Shootdown::leaked(3, 1));
     state.reset(0);
     // The first entry of each core clears its flush bit, as above.
     for core in 0..2 {
@@ -267,7 +267,7 @@ fn shootdown_two_cores_model() {
     for core in cores {
         core.join().unwrap();
     }
-    assert_eq!(state.running_on(0), 0);
+    assert!((0..3).all(|core| !state.is_running(core, 0)));
 }
 
 #[test]
@@ -303,7 +303,7 @@ fn loom_a_sleeper_is_never_left_beside_work() {
     let _serial = KICKED_USERS.lock().unwrap_or_else(|e| e.into_inner());
     check(|| {
         KICKED.store(0, std::sync::atomic::Ordering::SeqCst);
-        let queues = Arc::new(RunQueues::<u8, 2, 1>::new(|core| {
+        let queues = Arc::new(RunQueues::<u8, 1>::leaked(2, |core| {
             KICKED.fetch_or(1 << core, std::sync::atomic::Ordering::SeqCst);
         }));
         let pusher = {
@@ -327,7 +327,7 @@ fn loom_a_sleeper_is_woken_at_the_end() {
     let _serial = KICKED_USERS.lock().unwrap_or_else(|e| e.into_inner());
     check(|| {
         KICKED.store(0, std::sync::atomic::Ordering::SeqCst);
-        let queues = Arc::new(RunQueues::<u8, 2, 1>::new(|core| {
+        let queues = Arc::new(RunQueues::<u8, 1>::leaked(2, |core| {
             KICKED.fetch_or(1 << core, std::sync::atomic::Ordering::SeqCst);
         }));
         queues.push(0, 5);
@@ -353,7 +353,7 @@ fn loom_priority_work_reaches_its_own_core() {
     let _serial = KICKED_USERS.lock().unwrap_or_else(|e| e.into_inner());
     check(|| {
         KICKED.store(0, std::sync::atomic::Ordering::SeqCst);
-        let queues = Arc::new(RunQueues::<u8, 2, 1>::new(|core| {
+        let queues = Arc::new(RunQueues::<u8, 1>::leaked(2, |core| {
             KICKED.fetch_or(1 << core, std::sync::atomic::Ordering::SeqCst);
         }));
         let pusher = {
@@ -378,7 +378,7 @@ fn loom_a_switch_to_lower_work_sees_a_higher_push() {
     let _serial = KICKED_USERS.lock().unwrap_or_else(|e| e.into_inner());
     check(|| {
         KICKED.store(0, std::sync::atomic::Ordering::SeqCst);
-        let queues = Arc::new(RunQueues::<u8, 1, 2>::new(|core| {
+        let queues = Arc::new(RunQueues::<u8, 2>::leaked(1, |core| {
             KICKED.fetch_or(1 << core, std::sync::atomic::Ordering::SeqCst);
         }));
         queues.push_at(0, 7, 1);
@@ -402,7 +402,7 @@ fn loom_a_switch_to_lower_work_sees_a_higher_push() {
 #[test]
 fn loom_moving_a_queued_entry_runs_it_once() {
     check(|| {
-        let queues = Arc::new(RunQueues::<u8, 2, 2>::new(|_| {}));
+        let queues = Arc::new(RunQueues::<u8, 2>::leaked(2, |_| {}));
         queues.push_at(0, 2, 5);
         let mover = {
             let queues = queues.clone();
@@ -463,7 +463,7 @@ fn loom_a_signal_racing_a_deadline_wakes_once() {
         let epoch = waiting
             .notification
             .queue_waiter(&waiting.threads, 0, 0);
-        let timers = Arc::new(Timers::<1, 1>::new());
+        let timers = Arc::new(Timers::<1>::leaked(1));
         timers.insert(
             0,
             Entry {
@@ -512,7 +512,7 @@ fn loom_a_late_deadline_does_not_wake_the_next_wait() {
         let first = waiting
             .notification
             .queue_waiter(&waiting.threads, 0, 0);
-        let timers = Arc::new(Timers::<1, 1>::new());
+        let timers = Arc::new(Timers::<1>::leaked(1));
         timers.insert(
             0,
             Entry {
@@ -619,7 +619,7 @@ impl Calling {
 fn loom_a_reply_racing_a_deadline_wakes_once() {
     check(|| {
         let (calling, epoch) = Calling::new();
-        let timers = Arc::new(Timers::<1, 1>::new());
+        let timers = Arc::new(Timers::<1>::leaked(1));
         timers.insert(
             0,
             Entry {
@@ -658,7 +658,7 @@ fn loom_a_reply_racing_a_deadline_wakes_once() {
 fn loom_a_late_deadline_does_not_time_out_the_next_call() {
     check(|| {
         let (calling, first) = Calling::new();
-        let timers = Arc::new(Timers::<1, 1>::new());
+        let timers = Arc::new(Timers::<1>::leaked(1));
         timers.insert(
             0,
             Entry {
@@ -829,7 +829,9 @@ mod machine {
     impl Host for LoomHost {
         type Context = FakeContext;
         type Fault = &'static str;
-        const MAX_CORES: usize = 4;
+        fn core() -> usize {
+            0
+        }
 
         fn report_fault(fault: &&'static str, context: &FakeContext) -> FaultReport {
             Fake::report_fault(fault, context)

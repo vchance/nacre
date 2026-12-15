@@ -4,92 +4,162 @@
 //! as translations are: while a domain has one thread, one core at most runs it.
 //!
 //! A core about to run domain `p` marks itself in a program, adds itself to
-//! the mask of cores running `p`, then reads and clears its bit in `flush[p]`,
+//! the set of cores running `p`, then reads and clears its bit in `flush[p]`,
 //! all sequentially consistent, as `shootdown` sets `flush[p]` and then reads
-//! the mask. (Both are set with read-modify-writes, `fetch_or` and
+//! the set. (Both are set with read-modify-writes, `fetch_or` and
 //! `fetch_and`, not plain stores, so that they are ordered against the other
 //! cores' operations in the one modification order; loom only models that for
 //! read-modify-writes.) So for each core `c`, either `shootdown` sees `c`'s
 //! bit in the mask, and waits until `c` has left the program (it flushes
 //! before entering again), or `c` sees its flush bit and flushes before
-//! entering. Each core has its own bit in the mask, so several cores may run
+//! entering. Each core has its own bit in the set, so several cores may run
 //! threads of one domain at once, and none of them is missed. Cores not
 //! running `p` have its tables inactive, and flush when they next run it.
+//!
+//! The wait needs nothing kept by the core that waits, which a set of cores of
+//! any size would make large: a shootdown counts itself in `count` after it has
+//! set the flush bits, and each core notes the count it saw on its way into a
+//! program, before it looked at its flush bit. A core that noted this count or
+//! a later one saw the bit, and flushes.
 
+use crate::cores::{CoreSet, words};
 use crate::sync::atomic::Ordering::{Acquire, Relaxed, Release, SeqCst};
 use crate::sync::atomic::{AtomicBool, AtomicU64};
 use crate::sync::{seq_cst_fence, spin_hint};
 
-pub struct Shootdown<const CORES: usize, const DOMAINS: usize> {
-    /// Per core: how many times it has left a program, counted once it has
-    /// switched back to the kernel's tables.
-    exits: [AtomicU64; CORES],
+/// What a core has to itself here. A cache line each, as every entry of a
+/// program writes it.
+#[repr(align(64))]
+pub struct ShootCore {
     /// Cores in a program right now. Cleared only after the core has switched
     /// back to the kernel's tables, so it then holds no stale entries for that
     /// program.
-    in_user: [AtomicBool; CORES],
-    /// Per domain: the cores running it, one bit each; set before a core runs
-    /// it, so a core unmapping its pages knows whom to interrupt.
-    running_on: [AtomicU64; DOMAINS],
-    /// Per domain: cores that must forget their cached translations for it
-    /// before running it again, because pages were unmapped from it.
-    flush: [AtomicU64; DOMAINS],
+    in_user: AtomicBool,
+    /// The count of shootdowns as of the core's last entry into a program,
+    /// read before it looked at its flush bit.
+    entered: AtomicU64,
 }
 
-impl<const CORES: usize, const DOMAINS: usize> Shootdown<CORES, DOMAINS> {
+impl ShootCore {
     #[cfg(not(loom))]
     pub const fn new() -> Self {
-        const { assert!(CORES <= 64, "the core masks are 64 bits") };
-        Shootdown {
-            exits: [const { AtomicU64::new(0) }; CORES],
-            in_user: [const { AtomicBool::new(false) }; CORES],
-            running_on: [const { AtomicU64::new(0) }; DOMAINS],
-            flush: [const { AtomicU64::new(0) }; DOMAINS],
+        ShootCore {
+            in_user: AtomicBool::new(false),
+            entered: AtomicU64::new(0),
         }
     }
 
     #[cfg(loom)]
     pub fn new() -> Self {
-        assert!(CORES <= 64, "the core masks are 64 bits");
-        Shootdown {
-            exits: core::array::from_fn(|_| AtomicU64::new(0)),
-            in_user: core::array::from_fn(|_| AtomicBool::new(false)),
-            running_on: core::array::from_fn(|_| AtomicU64::new(0)),
-            flush: core::array::from_fn(|_| AtomicU64::new(0)),
+        ShootCore {
+            in_user: AtomicBool::new(false),
+            entered: AtomicU64::new(0),
         }
+    }
+}
+
+impl Default for ShootCore {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// How many words `Shootdown::new` needs for `domains` domains on `cores`
+/// cores: two sets of cores a domain.
+pub const fn set_words(domains: usize, cores: usize) -> usize {
+    2 * domains * words(cores)
+}
+
+pub struct Shootdown<'a> {
+    cores: &'a [ShootCore],
+    /// Per domain: the cores running it, set before a core runs it, so a core
+    /// unmapping its pages knows whom to interrupt. Then, per domain: cores
+    /// that must forget their cached translations for it before running it
+    /// again, because pages were unmapped from it.
+    sets: &'a [AtomicU64],
+    /// Words in each set.
+    width: usize,
+    domains: usize,
+    /// How many shootdowns there have been. Read on every entry and written
+    /// only by a shootdown.
+    count: AtomicU64,
+}
+
+impl<'a> Shootdown<'a> {
+    /// `cores` has one element a core, and `sets` `set_words` words, all zero.
+    #[cfg(not(loom))]
+    pub const fn new(cores: &'a [ShootCore], sets: &'a [AtomicU64], domains: usize) -> Self {
+        let width = words(cores.len());
+        assert!(sets.len() == 2 * domains * width, "the wrong number of words");
+        Shootdown {
+            cores,
+            sets,
+            width,
+            domains,
+            count: AtomicU64::new(0),
+        }
+    }
+
+    #[cfg(loom)]
+    pub fn new(cores: &'a [ShootCore], sets: &'a [AtomicU64], domains: usize) -> Self {
+        let width = words(cores.len());
+        assert!(sets.len() == 2 * domains * width, "the wrong number of words");
+        Shootdown {
+            cores,
+            sets,
+            width,
+            domains,
+            count: AtomicU64::new(0),
+        }
+    }
+
+    fn running_set(&self, domain: usize) -> CoreSet<'a> {
+        assert!(domain < self.domains);
+        CoreSet(&self.sets[domain * self.width..][..self.width])
+    }
+
+    fn flush_set(&self, domain: usize) -> CoreSet<'a> {
+        assert!(domain < self.domains);
+        CoreSet(&self.sets[(self.domains + domain) * self.width..][..self.width])
     }
 
     /// A new domain starts at `domain`; cores may still cache translations of
     /// the last one with its tag.
     pub fn reset(&self, domain: usize) {
-        self.running_on[domain].store(0, SeqCst);
-        self.flush[domain].store(u64::MAX, Relaxed);
+        for word in self.running_set(domain).0 {
+            word.store(0, SeqCst);
+        }
+        for word in self.flush_set(domain).0 {
+            word.store(u64::MAX, Relaxed);
+        }
     }
 
     /// Core `core` is about to enter a program of domain `domain`. True if it
     /// must flush its cached translations first.
     pub fn enter(&self, core: usize, domain: usize) -> bool {
         // In this order, with `shootdown`: see above.
-        self.in_user[core].store(true, SeqCst);
-        self.running_on[domain].fetch_or(1 << core, SeqCst);
+        let mine = &self.cores[core];
+        mine.in_user.store(true, SeqCst);
+        self.running_set(domain).insert(core);
         seq_cst_fence();
-        self.flush[domain].fetch_and(!(1 << core), SeqCst) & (1 << core) != 0
+        mine.entered.store(self.count.load(SeqCst), Release);
+        seq_cst_fence();
+        self.flush_set(domain).remove(core)
     }
 
     /// Core `core` has left the program, and switched to the kernel's tables.
     pub fn leave(&self, core: usize) {
-        self.exits[core].fetch_add(1, Release);
-        self.in_user[core].store(false, Release);
+        self.cores[core].in_user.store(false, Release);
     }
 
     /// Core `core` no longer runs domain `domain`.
     pub fn stopped(&self, core: usize, domain: usize) {
-        self.running_on[domain].fetch_and(!(1 << core), SeqCst);
+        self.running_set(domain).remove(core);
     }
 
-    /// The cores running domain `domain`, one bit each.
-    pub fn running_on(&self, domain: usize) -> u64 {
-        self.running_on[domain].load(SeqCst)
+    /// Whether core `core` runs domain `domain`.
+    pub fn is_running(&self, core: usize, domain: usize) -> bool {
+        self.running_set(domain).contains(core)
     }
 
     /// Makes sure no core can still reach pages just unmapped from domain
@@ -99,28 +169,37 @@ impl<const CORES: usize, const DOMAINS: usize> Shootdown<CORES, DOMAINS> {
     /// interrupting, whatever it last ran.
     pub fn shootdown(&self, p: usize, this_core: usize, mut interrupt: impl FnMut(usize)) {
         // Wherever it runs next, it forgets the old translations first.
-        self.flush[p].fetch_or(u64::MAX, SeqCst);
+        self.flush_set(p).fill();
         seq_cst_fence();
-        let mask = self.running_on[p].load(SeqCst) & !(1 << this_core);
-        // Each may leave and enter a program again before this looks, so wait
-        // for either it being out or it having left once since. Every core is
-        // interrupted before any is waited for.
-        let mut exits = [0; CORES];
-        for core in (0..CORES).filter(|core| mask & (1 << core) != 0) {
-            exits[core] = self.exits[core].load(Acquire);
+        let mine = self.count.fetch_add(1, SeqCst) + 1;
+        seq_cst_fence();
+        let running = self.running_set(p);
+        // Every core is interrupted before any is waited for. A core that
+        // appears in the set between the two loops entered after `count` went
+        // up, or its flush bit was set before it looked: waiting for it too
+        // is harmless.
+        for core in running.iter().filter(|&core| core != this_core) {
             interrupt(core);
         }
-        for core in (0..CORES).filter(|core| mask & (1 << core) != 0) {
-            while self.in_user[core].load(Acquire) && self.exits[core].load(Acquire) == exits[core]
-            {
+        // Each may leave and enter a program again before this looks, so wait
+        // for either it being out, or it having entered after the flush was
+        // asked for, which it then sees.
+        for core in running.iter().filter(|&core| core != this_core) {
+            let other = &self.cores[core];
+            while other.in_user.load(Acquire) && other.entered.load(Acquire) < mine {
                 spin_hint();
             }
         }
     }
 }
 
-impl<const CORES: usize, const DOMAINS: usize> Default for Shootdown<CORES, DOMAINS> {
-    fn default() -> Self {
-        Self::new()
+#[cfg(any(test, feature = "fake"))]
+impl Shootdown<'static> {
+    /// State for `cores` cores and `domains` domains, in storage that is never
+    /// given back.
+    pub fn leaked(cores: usize, domains: usize) -> Self {
+        let state = crate::cores::leaked(cores, |_| ShootCore::new());
+        let sets = crate::cores::leaked(set_words(domains, cores), |_| AtomicU64::new(0));
+        Shootdown::new(state, sets, domains)
     }
 }

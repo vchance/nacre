@@ -214,7 +214,7 @@ Proposal: **the virtio queue transport lives in the kernel** (descriptor handlin
 - **Mixed core types.** Recent Intel CPUs mix performance and efficiency cores, as do most Arm phones and laptops; the Pi 5 does not (four Cortex-A76). The kernel would read each core's type at boot (CPUID leaf 0x1A on x86-64; MIDR and the device tree's `capacity-dmips-mhz` on Arm) and give the scheduler a capacity per core, so that busy programs prefer fast cores and stealing does not pull them onto slow ones. A scheduling budget (section 8) would be stated against a reference core.
 - **NUMA.** None of the target machines has more than one memory node. If one does, frames, run queues and budgets would gain a node, and stealing would prefer the same node.
 - **Frequency and deep idle states.** Idle cores sleep (`wfi`, `hlt`) and take no timer interrupts, but the kernel sets no frequencies and uses no deeper idle states (PSCI CPU_SUSPEND, ACPI C-states). On a laptop or a Pi that costs power, not correctness.
-- **Core count.** Capped by a constant (8), with bitmasks of 64 bits; past 64 cores those become arrays.
+- **Core count.** No limit in the kernel: what there is one of per core is made at boot for the cores there are (docs/locking.md section 9). The hardware sets limits: GICv2 reaches 8 cores, and one global lock stops scaling long before 64.
 
 **GPUs and other accelerators.** None are supported. On x86-64 the kernel draws text into the framebuffer the firmware leaves behind; on Arm it has only a serial port. A GPU fits the driver model of section 10 with nothing new in the kernel:
 

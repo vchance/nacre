@@ -16,6 +16,8 @@
 use core::sync::atomic::AtomicU64;
 use core::sync::atomic::Ordering::Relaxed;
 
+use nacre_core::cores::BootCell;
+
 use crate::arch::{self, paging};
 use crate::frames::KERNEL;
 use crate::mm::PAGE;
@@ -28,13 +30,35 @@ pub const SLOTS: usize = 2;
 /// below it can reach all the physical memory the kernel maps (`frames`).
 pub const BASE: usize = arch::DIRECT + (255 << 39);
 
-/// The window's page table: one level-1 table, 2 MiB of addresses.
+/// A page table of the window: a level-1 table, 2 MiB of addresses, which is
+/// enough for 256 cores.
 #[repr(C, align(4096))]
 pub struct Table([AtomicU64; 512]);
 
 pub static TABLE: Table = Table([const { AtomicU64::new(0) }; 512]);
 
-const _: () = assert!(arch::MAX_CORES * SLOTS <= 512);
+/// The tables after the first, for the cores past 256, made at boot.
+static MORE: BootCell<&'static [Table]> = BootCell::new();
+
+const ENTRIES: usize = 512;
+
+/// Makes the window of each of `cores` cores, before any but core 0 uses one.
+pub fn init(cores: usize) {
+    let more = (cores * SLOTS).div_ceil(ENTRIES).saturating_sub(1);
+    if more == 0 {
+        return;
+    }
+    let tables = crate::percore::slice(more, |_| {
+        Table([const { AtomicU64::new(0) }; ENTRIES])
+    });
+    for (k, table) in tables.iter().enumerate() {
+        crate::percore::link(
+            BASE + (k + 1) * ENTRIES * PAGE,
+            crate::percore::physical(table as *const Table as usize),
+        );
+    }
+    MORE.set(tables);
+}
 
 /// Runs `f` with the sandbox frame `physical` mapped in this core's slot.
 pub fn with<R>(slot: usize, physical: usize, f: impl FnOnce(*mut u8) -> R) -> R {
@@ -45,8 +69,11 @@ pub fn with<R>(slot: usize, physical: usize, f: impl FnOnce(*mut u8) -> R) -> R 
     );
     let saved = paging::mask_interrupts();
     let index = arch::core_id() * SLOTS + slot;
-    assert!(index < arch::MAX_CORES * SLOTS);
-    let entry = &TABLE.0[index];
+    let table = match index / ENTRIES {
+        0 => &TABLE,
+        k => &MORE.get().expect("a window for this core")[k - 1],
+    };
+    let entry = &table.0[index % ENTRIES];
     let at = BASE + index * PAGE;
     debug_assert!(entry.load(Relaxed) == 0, "window slot used twice");
     entry.store(paging::window_entry(physical), Relaxed);

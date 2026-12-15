@@ -5,6 +5,7 @@ mod allocate;
 mod cap;
 mod devices;
 mod closed;
+mod cores;
 mod domains;
 mod elf;
 mod fast;

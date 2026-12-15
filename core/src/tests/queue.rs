@@ -35,7 +35,7 @@ fn a_full_queue_is_a_bug() {
 
 #[test]
 fn a_core_takes_its_own_work_before_stealing() {
-    let queues = RunQueues::<u32, 3, 4>::new(nobody);
+    let queues = RunQueues::<u32, 4>::leaked(3, nobody);
     queues.push(0, 10);
     queues.push(1, 11);
     queues.push(1, 12);
@@ -50,7 +50,7 @@ fn a_core_takes_its_own_work_before_stealing() {
 
 #[test]
 fn work_taken_counts_as_busy_until_done() {
-    let queues = RunQueues::<u32, 2, 4>::new(nobody);
+    let queues = RunQueues::<u32, 4>::leaked(2, nobody);
     assert!(queues.quiescent());
     queues.push(0, 1);
     assert!(!queues.quiescent(), "queued work");
@@ -69,7 +69,7 @@ fn work_taken_counts_as_busy_until_done() {
 #[test]
 #[should_panic(expected = "done without work taken")]
 fn done_without_work_is_a_bug() {
-    RunQueues::<u32, 2, 4>::new(nobody).done();
+    RunQueues::<u32, 4>::leaked(2, nobody).done();
 }
 
 #[derive(Debug, Clone)]
@@ -92,7 +92,7 @@ proptest! {
     /// the first non-empty queue at or after the asking core's, in order.
     #[test]
     fn stealing_matches_a_model(ops in prop::collection::vec(op(), 0..200)) {
-        let queues = RunQueues::<u32, 3, 8>::new(nobody);
+        let queues = RunQueues::<u32, 8>::leaked(3, nobody);
         let mut model: [VecDeque<u32>; 3] = Default::default();
         let (mut next_item, mut busy) = (0, 0);
         for op in ops {
@@ -135,17 +135,17 @@ macro_rules! recorder {
 fn pushing_wakes_the_idle_core_it_is_for_else_the_lowest() {
     recorder!(KICKS, kick);
     let kicks = || KICKS.swap(0, std::sync::atomic::Ordering::SeqCst);
-    let queues = RunQueues::<u32, 4, 4>::new(kick);
+    let queues = RunQueues::<u32, 4>::leaked(4, kick);
     queues.push(0, 1);
     assert_eq!(kicks(), 0, "nobody sleeps");
     queues.idle_enter(2);
     queues.idle_enter(3);
     queues.push(3, 2);
     assert_eq!(kicks(), 1 << 3, "the queue's own core first");
-    assert_eq!(queues.idle_mask(), 1 << 2, "a woken core is no longer idle");
+    assert_eq!(idle_mask(&queues), 1 << 2, "a woken core is no longer idle");
     queues.push(0, 3);
     assert_eq!(kicks(), 1 << 2);
-    assert_eq!(queues.idle_mask(), 0);
+    assert_eq!(idle_mask(&queues), 0);
     queues.push(0, 4);
     assert_eq!(kicks(), 0, "nobody left to wake");
 }
@@ -153,7 +153,7 @@ fn pushing_wakes_the_idle_core_it_is_for_else_the_lowest() {
 #[test]
 fn a_core_leaving_idle_cannot_be_woken() {
     recorder!(KICKS, kick);
-    let queues = RunQueues::<u32, 2, 4>::new(kick);
+    let queues = RunQueues::<u32, 4>::leaked(2, kick);
     queues.idle_enter(1);
     queues.idle_leave(1);
     queues.push(0, 1);
@@ -163,7 +163,7 @@ fn a_core_leaving_idle_cannot_be_woken() {
 #[test]
 fn the_last_work_done_wakes_every_sleeper() {
     recorder!(KICKS, kick);
-    let queues = RunQueues::<u32, 4, 4>::new(kick);
+    let queues = RunQueues::<u32, 4>::leaked(4, kick);
     queues.push(0, 1);
     queues.next(0).unwrap();
     queues.push(0, 2);
@@ -181,26 +181,26 @@ fn the_last_work_done_wakes_every_sleeper() {
         KICKS.load(std::sync::atomic::Ordering::SeqCst),
         1 << 1 | 1 << 3
     );
-    assert_eq!(queues.idle_mask(), 0);
+    assert_eq!(idle_mask(&queues), 0);
 }
 
 #[test]
 fn requeueing_a_lone_process_wakes_nobody_and_returns_it() {
     recorder!(KICKS, kick);
-    let queues = RunQueues::<u32, 3, 4>::new(kick);
+    let queues = RunQueues::<u32, 4>::leaked(3, kick);
     queues.push(0, 1);
     let work = queues.next(0).unwrap();
     queues.idle_enter(2);
     assert_eq!(queues.requeue(0, work), Some(1));
     assert_eq!(KICKS.load(std::sync::atomic::Ordering::SeqCst), 0);
     assert_eq!(queues.busy(), 1);
-    assert_eq!(queues.idle_mask(), 1 << 2);
+    assert_eq!(idle_mask(&queues), 1 << 2);
 }
 
 #[test]
 fn requeueing_with_other_work_waiting_wakes_a_core_for_it() {
     recorder!(KICKS, kick);
-    let queues = RunQueues::<u32, 3, 4>::new(kick);
+    let queues = RunQueues::<u32, 4>::leaked(3, kick);
     queues.push(0, 1);
     queues.push(0, 2);
     let work = queues.next(0).unwrap();
@@ -232,7 +232,7 @@ fn higher_priorities_come_first_and_equals_in_the_order_they_came() {
 
 #[test]
 fn work_with_a_priority_is_never_stolen() {
-    let queues = RunQueues::<u32, 2, 4>::new(nobody);
+    let queues = RunQueues::<u32, 4>::leaked(2, nobody);
     queues.push_at(0, 3, 30);
     queues.push(0, 1);
     assert_eq!(queues.next(1), Some(1), "the best-effort work behind it");
@@ -248,7 +248,7 @@ fn a_higher_push_interrupts_its_own_core_and_no_other() {
     fn kick(core: usize) {
         KICKS.fetch_or(1 << (8 * core), SeqCst);
     }
-    let queues = RunQueues::<u32, 2, 8>::new(kick);
+    let queues = RunQueues::<u32, 8>::leaked(2, kick);
     let kicked = || KICKS.swap(0, SeqCst);
     queues.push_at(0, 5, 1);
     assert_eq!(kicked(), 1, "it ran nothing");
@@ -264,7 +264,7 @@ fn a_higher_push_interrupts_its_own_core_and_no_other() {
     // with a priority does not.
     queues.idle_enter(1);
     queues.push_at(0, 7, 5);
-    assert_eq!(queues.idle_mask(), 2);
+    assert_eq!(idle_mask(&queues), 2);
     assert_eq!(kicked(), 1);
     queues.push(0, 6);
     assert_eq!(kicked(), 1 << 8);
@@ -275,7 +275,7 @@ fn a_higher_push_interrupts_its_own_core_and_no_other() {
 
 #[test]
 fn a_preempted_thread_gives_way_to_the_higher_one_and_keeps_its_peers_in_turn() {
-    let queues = RunQueues::<u32, 1, 8>::new(nobody);
+    let queues = RunQueues::<u32, 8>::leaked(1, nobody);
     queues.push_at(0, 2, 20);
     queues.push_at(0, 2, 21);
     let held = queues.next(0).unwrap();
@@ -283,4 +283,9 @@ fn a_preempted_thread_gives_way_to_the_higher_one_and_keeps_its_peers_in_turn() 
     assert_eq!(queues.requeue_at(0, 2, held), Some(90));
     assert_eq!(queues.next(0), Some(21));
     assert_eq!(queues.next(0), Some(20));
+}
+
+/// The idle cores among the first 64, a bit for each.
+fn idle_mask<const N: usize>(queues: &RunQueues<u32, N>) -> u64 {
+    (0..4).filter(|&core| queues.is_idle(core)).fold(0, |mask, core| mask | 1 << core)
 }

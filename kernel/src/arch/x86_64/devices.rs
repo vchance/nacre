@@ -16,7 +16,7 @@ use nacre_core::scheduler::MAX_DOMAINS;
 
 use crate::mm::PAGE;
 
-use super::smp::MAX_CORES;
+use super::local;
 use super::{exception, ioapic, screen};
 
 /// The four serial ports, as (first port, count). COM1 is also the kernel's
@@ -36,14 +36,11 @@ const PORTS: [(u16, u16); 6] = [
 /// Their ISA interrupt requests: the serial ports' and the keyboard's.
 const IRQS: [u8; 3] = [4, 3, 1];
 /// The most ranges a domain can have: one per device slot.
-const RANGES: usize = 32;
+pub(super) const RANGES: usize = 32;
 
 /// Per domain: its ranges, `first << 16 | count`, 0 for none.
 static DOMAINS: [[AtomicU32; RANGES]; MAX_DOMAINS] =
     [const { [const { AtomicU32::new(0) }; RANGES] }; MAX_DOMAINS];
-/// Per core: the ranges its bitmap allows now.
-static LOADED: [[AtomicU32; RANGES]; MAX_CORES] =
-    [const { [const { AtomicU32::new(0) }; RANGES] }; MAX_CORES];
 
 /// Only the console's part of the screen, whole.
 pub fn device_memory_allowed(base: usize, bytes: usize) -> bool {
@@ -96,12 +93,14 @@ pub fn load_ports(core: usize, domain: usize) {
         }
     };
     let ranges = DOMAINS[domain].each_ref().map(|r| r.load(Relaxed));
-    let loaded = LOADED[core].each_ref().map(|r| r.load(Relaxed));
+    // The ranges this core's bitmap allows now.
+    let bitmap = &local::of(core).ports;
+    let loaded = bitmap.each_ref().map(|r| r.load(Relaxed));
     if ranges == loaded {
         return;
     }
     loaded.into_iter().for_each(|range| permit(range, false));
-    for (slot, range) in LOADED[core].iter().zip(ranges) {
+    for (slot, range) in bitmap.iter().zip(ranges) {
         permit(range, true);
         slot.store(range, Relaxed);
     }
@@ -116,7 +115,7 @@ pub fn unmask_line(line: u32) {
 }
 
 pub fn route_line(line: u32, core: usize) {
-    if core < MAX_CORES {
+    if core < local::count() {
         ioapic::route(line, core);
     }
 }

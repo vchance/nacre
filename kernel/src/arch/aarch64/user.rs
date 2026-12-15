@@ -4,14 +4,14 @@
 //! and eight results, the status first, in x0 to x7.
 
 use core::arch::{asm, global_asm};
-use core::sync::atomic::{AtomicPtr, AtomicU64, Ordering::Relaxed};
+use core::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 use nacre_core::scheduler::WORDS;
 
 use crate::trap::Trap;
 
 use super::exception::{Frame, decode};
-use super::smp::{self, MAX_CORES};
+use super::{local, smp};
 
 global_asm!(include_str!("user.s"));
 
@@ -74,18 +74,12 @@ impl Context {
     }
 }
 
-/// Per core: the program running there, and the kernel stack to return to.
-static CURRENT: [AtomicPtr<Context>; MAX_CORES] =
-    [const { AtomicPtr::new(core::ptr::null_mut()) }; MAX_CORES];
-static KERNEL_SP: [AtomicU64; MAX_CORES] = [const { AtomicU64::new(0) }; MAX_CORES];
-
 /// Which program's floating-point state each core's registers hold: the token
 /// of the last load there. A load takes a fresh token from `NEXT` and gives it
 /// to the program's context too, so the two match only if nothing else was
 /// loaded on that core since, and the kernel, which never touches these
 /// registers, has left them exactly as the program did. A new context's token
 /// is 0, which no core holds, so its first run always loads.
-static LOADED: [AtomicU64; MAX_CORES] = [const { AtomicU64::new(u64::MAX) }; MAX_CORES];
 static NEXT: AtomicU64 = AtomicU64::new(1);
 
 unsafe extern "C" {
@@ -101,22 +95,24 @@ pub fn run(context: &mut Context) -> Trap {
     // `trapped` saves the registers every time, since the program may run
     // next on another core; loading them is needed only if another program's
     // were loaded here since.
-    if LOADED[core].load(Relaxed) != context.fp_token {
+    // The program running here, and the kernel stack to return to.
+    let mine = local::of(core);
+    if mine.fpu.load(Relaxed) != context.fp_token {
         // SAFETY: `fp` is a whole, aligned `FpState`.
         unsafe { load_fp(&raw const context.fp) };
         let token = NEXT.fetch_add(1, Relaxed);
         context.fp_token = token;
-        LOADED[core].store(token, Relaxed);
+        mine.fpu.store(token, Relaxed);
     }
     let pointer: *mut Context = context;
-    CURRENT[core].store(pointer, Relaxed);
+    mine.current.store(pointer, Relaxed);
     // SAFETY: the frame returns to EL0, where the active tables decide what it
     // can reach. `trapped` brings us back here.
     unsafe {
         enter_user(
             &raw const (*pointer).frame,
             (*pointer).stack,
-            KERNEL_SP[core].as_ptr(),
+            mine.kernel_sp.as_ptr(),
             smp::exception_stack_top(core),
         );
     }
@@ -138,7 +134,8 @@ pub fn run(context: &mut Context) -> Trap {
 /// from `run`.
 pub fn trapped(frame: &Frame, interrupted: bool) -> ! {
     let core = super::core_id();
-    let context = CURRENT[core].load(Relaxed);
+    let mine = local::of(core);
+    let context = mine.current.load(Relaxed);
     // SAFETY: only `run` enters EL0, and it set `CURRENT` to its live context.
     unsafe {
         save_fp(&raw mut (*context).fp);
@@ -149,7 +146,7 @@ pub fn trapped(frame: &Frame, interrupted: bool) -> ! {
             out(reg)(*context).stack,
             options(nomem, nostack)
         );
-        leave_user(KERNEL_SP[core].load(Relaxed))
+        leave_user(mine.kernel_sp.load(Relaxed))
     }
 }
 

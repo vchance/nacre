@@ -7,6 +7,7 @@
 
 pub mod arch;
 pub mod cap;
+pub mod cores;
 pub mod elf;
 pub mod frames;
 pub mod ipc;

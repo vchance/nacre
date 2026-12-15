@@ -73,6 +73,7 @@ use crate::sync::atomic::{AtomicBool, AtomicU32, AtomicU64};
 use crate::sync::{Guard, SpinLock, array_of, rank};
 use crate::timer::NEVER;
 use crate::tree::Tree;
+use core::marker::PhantomData;
 
 /// How many domains there can be: capability tables, address spaces, TLB tags.
 /// Small under loom, whose models take every lock of every domain.
@@ -117,8 +118,9 @@ pub trait Host: Arch {
     /// Makes a thread run from `address` when it next runs: an address of
     /// program memory.
     fn resume_at(context: &mut Self::Context, address: usize);
-    /// How many cores the machine can have.
-    const MAX_CORES: usize;
+    /// The number of the core this runs on, from 0: for what is counted
+    /// about each.
+    fn core() -> usize;
 
     /// The registers of a program about to start at `entry`, with `stack` as
     /// its stack pointer and `argument` in its first argument register.
@@ -275,7 +277,7 @@ impl fmt::Display for ExitDetail<'_> {
             "preempted {} times, used {} CPU, ran on cores {}",
             totals.preemptions,
             Millis(totals.cpu_ns),
-            Cores(self.0.domain_cores(self.1)),
+            Cores(self.0, self.1),
         )?;
         if self.2 != 0 {
             write!(f, ", {} direct switches", self.2)?;
@@ -707,7 +709,7 @@ pub struct Scheduler<H: Host> {
     threads: Threads<MAX_THREADS>,
     /// Per thread: its priority and core, packed (`Placement`), for a core to
     /// read without a lock. Written under the global lock.
-    placements: [AtomicU32; MAX_THREADS],
+    placements: [AtomicU64; MAX_THREADS],
     /// One writer at a time to the kernel's output, apart from the global
     /// lock: `WRITE` to a slow port then holds up no call but another's
     /// output.
@@ -737,7 +739,6 @@ impl<H: Host> Default for Scheduler<H> {
 
 macro_rules! scheduler_body {
     () => {{
-        const { assert!(H::MAX_CORES <= metrics::CORES, "the counters have a slot for each core") };
         Scheduler {
             global: SpinLock::new(Global {
                 domains: [const { None }; MAX_DOMAINS],
@@ -769,7 +770,7 @@ macro_rules! scheduler_body {
             lines: array_of!(DEVICE_SLOTS, SpinLock::new(Line::new())),
             line_numbers: array_of!(DEVICE_SLOTS, AtomicU32::new(NO_LINE)),
             threads: Threads::new(),
-            placements: array_of!(MAX_THREADS, AtomicU32::new(0)),
+            placements: array_of!(MAX_THREADS, AtomicU64::new(0)),
             console: SpinLock::new(()),
             ending_all: AtomicBool::new(false),
             working: AtomicU64::new(0),
@@ -880,10 +881,24 @@ impl<H: Host> Scheduler<H> {
     /// ranks: what everything that is not a plain IPC call runs under.
     /// `current` is the thread whose call this is, if any.
     fn lock_slow(&self, current: Option<usize>) -> SlowLock<'_, H> {
+        self.lock_slow_for(current, metrics::LOCK_OTHER)
+    }
+
+    /// `lock_slow`, saying what the hold is for (`metrics::LOCK_*`, or a
+    /// call's `bucket`), for what is counted of the global lock.
+    fn lock_slow_for(&self, current: Option<usize>, kind: usize) -> SlowLock<'_, H> {
         // Before the global lock: a thread's lock ranks below it.
         let thread = current;
         let current = current.map(|t| self.domain_of(t));
-        let mut guard = self.lock_global();
+        let (mut guard, waited) = self.global.lock_rank_timed(rank::GLOBAL, H::now);
+        let timed = Timed {
+            metrics: &self.metrics,
+            core: H::core(),
+            kind,
+            waited,
+            since: H::now(),
+            machine: PhantomData,
+        };
         // Counted with the lock held, which is what makes one writer at a time.
         self.metrics.slow_call();
         guard.current = current;
@@ -893,12 +908,13 @@ impl<H: Host> Scheduler<H> {
             scheduler: self,
             tables,
             guard,
+            _timed: timed,
         }
     }
 
     /// Spreads new domains over the first `cores` cores' queues.
     pub fn set_cores(&self, cores: usize) {
-        self.lock_global().cores = cores.clamp(1, H::MAX_CORES);
+        self.lock_global().cores = cores.max(1);
     }
 
     /// Ends the domain thread `t` belongs to, and with it every thread in it:
@@ -1587,7 +1603,7 @@ impl<H: Host> Scheduler<H> {
                 self.complete(i, reply)
             }
             _ => {
-                let mut slow = self.lock_slow(Some(i));
+                let mut slow = self.lock_slow_for(Some(i), metrics::bucket(number));
                 slow.view().syscall(i, number, args)
             }
         }
@@ -1605,7 +1621,7 @@ impl<H: Host> Scheduler<H> {
         let text = text.ok_or(status::BAD_ADDRESS)?;
         let address = usize::try_from(address).map_err(|_| status::BAD_ADDRESS)?;
         {
-            let mut slow = self.lock_slow(Some(i));
+            let mut slow = self.lock_slow_for(Some(i), metrics::bucket(call::WRITE));
             let mut locked = slow.view();
             let d = self.domain_of(i);
             if !locked.domain(d).space.read(address, text) {
@@ -1652,7 +1668,7 @@ impl<H: Host> Scheduler<H> {
         let mut slow = carries;
         loop {
             let mut held = if slow {
-                Held::Slow(self.lock_slow(Some(i)))
+                Held::Slow(self.lock_slow_for(Some(i), metrics::bucket(number)))
             } else {
                 Held::Fast {
                     domain: who.domain,
@@ -2427,6 +2443,25 @@ struct SlowLock<'a, H: Host> {
     /// First, so the tables go before the global lock does.
     tables: [Guard<'a, cap::Table>; MAX_DOMAINS],
     guard: Guard<'a, Global<H>>,
+    /// Last, so that the hold is counted to the moment the locks are let go.
+    _timed: Timed<'a, H>,
+}
+
+/// A hold of the global lock being timed: counted when it is dropped.
+struct Timed<'a, H: Host> {
+    metrics: &'a Metrics,
+    core: usize,
+    kind: usize,
+    waited: Option<u64>,
+    since: u64,
+    machine: PhantomData<fn() -> H>,
+}
+
+impl<H: Host> Drop for Timed<'_, H> {
+    fn drop(&mut self) {
+        let held = H::now().saturating_sub(self.since);
+        self.metrics.global_lock(self.core, self.kind, self.waited, held);
+    }
 }
 
 impl<'a, H: Host> SlowLock<'a, H> {

@@ -471,7 +471,9 @@ impl Arch for Fake {
 impl Host for Fake {
     type Context = FakeContext;
     type Fault = &'static str;
-    const MAX_CORES: usize = 4;
+    fn core() -> usize {
+        0
+    }
 
     fn report_fault(fault: &&'static str, context: &FakeContext) -> FaultReport {
         use abi::fault::{access, kind};

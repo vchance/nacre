@@ -6,7 +6,8 @@ use core::fmt;
 use crate::fault::{self, Access, Action, Fault};
 use crate::raw_cell::RawCell;
 
-use super::smp::MAX_CORES;
+use nacre_core::cores::BootCell;
+
 use super::{ioapic, timer, user};
 
 global_asm!(
@@ -25,9 +26,10 @@ pub const USER_CODE_SELECTOR: u16 = 0x20 | 3;
 /// vector: it is the one `int 0x80` used.
 pub const SYSTEM_CALL: u64 = 0x80;
 
-/// Null, kernel code and data, user data and code, and two slots for the task
-/// state segment.
-const GDT: [u64; 7] = [
+/// Null, kernel code and data, user data and code, two slots for the task
+/// state segment, and one whose limit is the core's number. The GDT every core
+/// has a copy of: `init` fills in the last three.
+const GDT: [u64; GDT_ENTRIES] = [
     0,
     0x00af_9a00_0000_ffff,
     0x00cf_9200_0000_ffff,
@@ -35,10 +37,14 @@ const GDT: [u64; 7] = [
     0x00af_fa00_0000_ffff,
     0,
     0,
+    0,
 ];
 
-/// Each core has its own, for its own task state segment.
-static GDTS: RawCell<[[u64; 7]; MAX_CORES]> = RawCell::new([GDT; MAX_CORES]);
+const GDT_ENTRIES: usize = 8;
+
+/// The selector of the descriptor whose limit is the number of the core whose
+/// table it is in, which `timer::core_id` reads with `lsl`.
+pub const CORE_SELECTOR: u16 = 0x38;
 
 const TASK_SELECTOR: u16 = 0x28;
 
@@ -67,15 +73,6 @@ struct SyscallData {
     user_rsp: u64,
 }
 
-static SYSCALL_DATA: RawCell<[SyscallData; MAX_CORES]> = RawCell::new(
-    [const {
-        SyscallData {
-            kernel_rsp: 0,
-            user_rsp: 0,
-        }
-    }; MAX_CORES],
-);
-
 const EFER: u32 = 0xc000_0080;
 const STAR: u32 = 0xc000_0081;
 const LSTAR: u32 = 0xc000_0082;
@@ -102,10 +99,10 @@ unsafe fn wrmsr(msr: u32, value: u64) {
 ///
 /// # Safety
 /// Once per core, after its task state is set up, with interrupts off.
-unsafe fn enable_system_calls(core: usize) {
+unsafe fn enable_system_calls(tables: *mut Tables) {
     // SAFETY: the MSRs are the architectural ones; the selectors match the GDT.
     unsafe {
-        (*SYSCALL_DATA.get())[core].kernel_rsp = (*TASKS.get())[core].privilege_stacks[0];
+        (*tables).syscall.kernel_rsp = (*tables).task.privilege_stacks[0];
         let (low, high): (u32, u32);
         asm!("rdmsr", in("ecx") EFER, out("eax") low, out("edx") high, options(nomem, nostack));
         wrmsr(EFER, u64::from(high) << 32 | u64::from(low) | 1);
@@ -114,26 +111,82 @@ unsafe fn enable_system_calls(core: usize) {
         wrmsr(STAR, 0x10 << 48 | u64::from(CODE_SELECTOR) << 32);
         wrmsr(LSTAR, syscall_entry as *const () as u64);
         wrmsr(FMASK, SYSCALL_MASK);
-        wrmsr(
-            KERNEL_GS_BASE,
-            (&raw const (*SYSCALL_DATA.get())[core]) as u64,
-        );
+        wrmsr(KERNEL_GS_BASE, (&raw const (*tables).syscall) as u64);
     }
 }
 
-static TASKS: RawCell<[TaskState; MAX_CORES]> = RawCell::new(
-    [const {
-        TaskState {
-            reserved0: 0,
-            privilege_stacks: [0; 3],
-            reserved1: 0,
-            interrupt_stacks: [0; 7],
-            reserved2: [0; 5],
-            io_map: core::mem::offset_of!(TaskState, ports) as u16,
-            ports: [0xff; PORT_BITMAP],
+/// The tables one core has to itself.
+#[repr(C, align(64))]
+struct Tables {
+    gdt: [u64; GDT_ENTRIES],
+    syscall: SyscallData,
+    task: TaskState,
+}
+
+/// Core 0's, used before there is anywhere to take memory from.
+static BOOT_TABLES: RawCell<Tables> = RawCell::new(Tables {
+    gdt: GDT,
+    syscall: SyscallData {
+        kernel_rsp: 0,
+        user_rsp: 0,
+    },
+    task: TaskState {
+        reserved0: 0,
+        privilege_stacks: [0; 3],
+        reserved1: 0,
+        interrupt_stacks: [0; 7],
+        reserved2: [0; 5],
+        io_map: core::mem::offset_of!(TaskState, ports) as u16,
+        ports: [0xff; PORT_BITMAP],
+    },
+});
+
+/// Cores 1 and up's, made before they start.
+static OTHER_TABLES: BootCell<&'static [RawCell<Tables>]> = BootCell::new();
+
+fn tables(core: usize) -> *mut Tables {
+    match core {
+        0 => BOOT_TABLES.get(),
+        _ => OTHER_TABLES.get().expect("the other cores are not set up")[core - 1].get(),
+    }
+}
+
+/// For page faults and traps from programs.
+const FAULT_STACK: usize = 16 * 1024;
+/// For double faults, NMIs and machine checks.
+const SMALL_STACK: usize = 8 * 1024;
+
+/// Makes the tables and exception stacks of cores 1 to `cores - 1`, which
+/// `init` on each of them then loads.
+pub fn prepare(cores: usize) {
+    // SAFETY: all zero bytes are a valid `Tables`, which is plain integers.
+    let others: &'static [RawCell<Tables>] = unsafe { crate::percore::zeroed(cores - 1) };
+    for each in others {
+        let each = each.get();
+        let fault = crate::percore::stack(FAULT_STACK) as u64;
+        let stacks = [
+            fault,
+            crate::percore::stack(SMALL_STACK) as u64,
+            crate::percore::stack(SMALL_STACK) as u64,
+            crate::percore::stack(SMALL_STACK) as u64,
+            0,
+            0,
+            0,
+        ];
+        // SAFETY: the core that will use these has not started; only this one
+        // reaches them.
+        unsafe {
+            (*each).gdt = GDT;
+            (*each).task.io_map = core::mem::offset_of!(TaskState, ports) as u16;
+            (&raw mut (*each).task.ports)
+                .cast::<u8>()
+                .write_bytes(0xff, PORT_BITMAP);
+            (*each).task.privilege_stacks = [fault, 0, 0];
+            (*each).task.interrupt_stacks = stacks;
         }
-    }; MAX_CORES],
-);
+    }
+    OTHER_TABLES.set(others);
+}
 
 /// Lets programs on `core`, which this runs on, use the `count` ports from
 /// `first`, or stops them.
@@ -143,7 +196,9 @@ pub fn permit_ports(core: usize, first: u16, count: u16, allow: bool) {
         // SAFETY: a byte of this core's own bitmap, which only this core
         // writes, in the kernel; the CPU reads it at each port instruction.
         unsafe {
-            let byte = (&raw mut (*TASKS.get())[core].ports).cast::<u8>().add(port / 8);
+            let byte = (&raw mut (*tables(core)).task.ports)
+                .cast::<u8>()
+                .add(port / 8);
             let bit = 1 << (port % 8);
             byte.write(if allow {
                 byte.read() & !bit
@@ -169,33 +224,32 @@ impl<const SIZE: usize> FaultStack<SIZE> {
     };
 }
 
+// Core 0's stacks; the others' come from `percore`.
+
 /// For page faults and traps from programs.
-static FAULT_STACKS: RawCell<[FaultStack<{ 16 * 1024 }>; MAX_CORES]> =
-    RawCell::new([FaultStack::NEW; MAX_CORES]);
+static FAULT_STACKS: RawCell<FaultStack<FAULT_STACK>> = RawCell::new(FaultStack::NEW);
 /// For double faults alone, so that overflowing the stack above, which
 /// faults, can still be reported rather than triple-faulting.
-static DOUBLE_FAULT_STACKS: RawCell<[FaultStack<{ 8 * 1024 }>; MAX_CORES]> =
-    RawCell::new([FaultStack::NEW; MAX_CORES]);
+static DOUBLE_FAULT_STACKS: RawCell<FaultStack<SMALL_STACK>> = RawCell::new(FaultStack::NEW);
 
 /// For non-maskable interrupts, which can arrive at any instruction, including
 /// the few after SYSCALL where RSP is still the program's.
-static NMI_STACKS: RawCell<[FaultStack<{ 8 * 1024 }>; MAX_CORES]> =
-    RawCell::new([FaultStack::NEW; MAX_CORES]);
+static NMI_STACKS: RawCell<FaultStack<SMALL_STACK>> = RawCell::new(FaultStack::NEW);
 /// For machine checks, which are as unpredictable.
-static MACHINE_CHECK_STACKS: RawCell<[FaultStack<{ 8 * 1024 }>; MAX_CORES]> =
-    RawCell::new([FaultStack::NEW; MAX_CORES]);
+static MACHINE_CHECK_STACKS: RawCell<FaultStack<SMALL_STACK>> = RawCell::new(FaultStack::NEW);
 
-/// The guard page of every exception stack.
+/// The guard page of each of core 0's exception stacks.
 pub fn guard_pages() -> impl Iterator<Item = usize> {
     // SAFETY: only addresses are taken.
-    (0..MAX_CORES).flat_map(|i| unsafe {
+    unsafe {
         [
-            (&raw const (*FAULT_STACKS.get())[i].guard) as usize,
-            (&raw const (*DOUBLE_FAULT_STACKS.get())[i].guard) as usize,
-            (&raw const (*NMI_STACKS.get())[i].guard) as usize,
-            (&raw const (*MACHINE_CHECK_STACKS.get())[i].guard) as usize,
+            (&raw const (*FAULT_STACKS.get()).guard) as usize,
+            (&raw const (*DOUBLE_FAULT_STACKS.get()).guard) as usize,
+            (&raw const (*NMI_STACKS.get()).guard) as usize,
+            (&raw const (*MACHINE_CHECK_STACKS.get()).guard) as usize,
         ]
-    })
+    }
+    .into_iter()
 }
 
 #[repr(C)]
@@ -298,30 +352,38 @@ impl fmt::Display for Frame {
 /// Call once on each core, with interrupts off; core 0 first, which also
 /// builds the shared interrupt table.
 pub fn init(core: usize) {
-    // SAFETY: nothing else touches the tables, which live for ever. The new
-    // selectors describe the same flat memory the firmware used.
+    let tables = tables(core);
+    // SAFETY: nothing else touches this core's tables, which live for ever. The
+    // new selectors describe the same flat memory the firmware used.
     unsafe {
-        (*TASKS.get())[core].interrupt_stacks[0] =
-            (&raw mut (*FAULT_STACKS.get())[core]).add(1) as u64;
-        (*TASKS.get())[core].interrupt_stacks[1] =
-            (&raw mut (*DOUBLE_FAULT_STACKS.get())[core]).add(1) as u64;
-        (*TASKS.get())[core].interrupt_stacks[2] =
-            (&raw mut (*NMI_STACKS.get())[core]).add(1) as u64;
-        (*TASKS.get())[core].interrupt_stacks[3] =
-            (&raw mut (*MACHINE_CHECK_STACKS.get())[core]).add(1) as u64;
-        (*TASKS.get())[core].privilege_stacks[0] =
-            (&raw mut (*FAULT_STACKS.get())[core]).add(1) as u64;
-        let base = (&raw const (*TASKS.get())[core]) as u64;
+        if core == 0 {
+            let fault = FAULT_STACKS.get().add(1) as u64;
+            (*tables).task.interrupt_stacks = [
+                fault,
+                DOUBLE_FAULT_STACKS.get().add(1) as u64,
+                NMI_STACKS.get().add(1) as u64,
+                MACHINE_CHECK_STACKS.get().add(1) as u64,
+                0,
+                0,
+                0,
+            ];
+            (*tables).task.privilege_stacks = [fault, 0, 0];
+        }
+        let base = (&raw const (*tables).task) as u64;
         // Present, available 64-bit task state segment.
-        (*GDTS.get())[core][5] = (size_of::<TaskState>() as u64 - 1)
+        (*tables).gdt[5] = (size_of::<TaskState>() as u64 - 1)
             | ((base & 0x00ff_ffff) << 16)
             | (0x89 << 40)
             | ((base & 0xff00_0000) << 32);
-        (*GDTS.get())[core][6] = base >> 32;
+        (*tables).gdt[6] = base >> 32;
+        // A data segment of ring 0 whose limit, in bytes, is the core's number.
+        assert!(core < 1 << 20, "no descriptor limit holds this core's number");
+        let number = core as u64;
+        (*tables).gdt[7] = (number & 0xffff) | 0x92 << 40 | (number >> 16) << 48;
 
         let gdt = TablePointer {
-            limit: size_of::<[u64; 7]>() as u16 - 1,
-            base: (&raw const (*GDTS.get())[core]) as u64,
+            limit: size_of::<[u64; GDT_ENTRIES]>() as u16 - 1,
+            base: (&raw const (*tables).gdt) as u64,
         };
         asm!(
             "lgdt [{gdt}]",
@@ -341,7 +403,7 @@ pub fn init(core: usize) {
             tmp = out(reg) _,
         );
         asm!("ltr {0:x}", in(reg) TASK_SELECTOR, options(nostack));
-        enable_system_calls(core);
+        enable_system_calls(tables);
 
         if core == 0 {
             let idt = &mut *IDT.get();

@@ -18,6 +18,7 @@ use user::ports_create;
 use user::rights::{ALL, CONTROL, GRANT, READ, RECEIVE, SEND, SPEND};
 use user::spawn::{Give, Program, spawn_then};
 use user::{
+    context_bind, context_set, create_context, wait_until,
     BUDGET, Error, Fault, Message, allocate, clock, create_endpoint, create_notification,
     create_reply, delete, derive, destroy, domain_ceiling, domain_create, domain_end, domain_give, domain_info, end_faulted_program,
     fault_handler,
@@ -301,6 +302,53 @@ fn lazy(boot: &Boot) -> Result<(), &'static str> {
     Ok(())
 }
 
+/// Pages of the `scale` program, which measures with them: it needs a machine
+/// of 512 MiB.
+const SCALE_PAGES: usize = 20_000;
+
+/// Starts `scale`, which alone is built into a kernel that measures, with a
+/// copy of its own image to start its parts from, above them in priority.
+fn scale(boot: &Boot) -> Result<(), &'static str> {
+    let (_, image) = boot
+        .entries()
+        .find(|&(name, _)| name == "scale")
+        .ok_or("no image")?;
+    let bytes = boot.image("scale");
+    let budget = split(BUDGET, SCALE_PAGES).map_err(|_| "no budget")?;
+    let capabilities = [
+        give(image, 1, READ, 0),
+        give(budget, abi::BUDGET_SLOT as u64, ALL, 0),
+    ];
+    let program = Program {
+        name: "scale",
+        image: bytes,
+        // As `scale`'s argument: the parent, with the image's length.
+        argument: (bytes.len() << 24) as u64,
+        capabilities: &capabilities,
+    };
+    let mut ceiling = Ok(());
+    let started = spawn_then(&program, budget, &mut |child| {
+        ceiling = domain_ceiling(child, PRIORITY_CEILING);
+    })
+    .map_err(|_| "could not start it")?;
+    ceiling.map_err(|_| "no ceiling")?;
+    let context = create_context(BUDGET).map_err(|_| "no context")?;
+    context_set(context, SCALE_PRIORITY, 0).map_err(|_| "no priority")?;
+    // The context stays bound while this capability does, so it is kept.
+    context_bind(context, started.thread).map_err(|_| "not bound")?;
+    let never = create_notification(BUDGET).map_err(|_| "no notification")?;
+    loop {
+        let info = domain_info(started.child).map_err(|_| "no information")?;
+        if info.state == abi::domain::state::ENDED {
+            return Ok(());
+        }
+        let _ = wait_until(never, u64::MAX, clock() + 100_000_000);
+    }
+}
+
+/// Over everything `scale` starts.
+const SCALE_PRIORITY: u64 = 6;
+
 /// Pages of the console and of the shell, which pays for what it runs.
 const CONSOLE_PAGES: usize = 256;
 const SHELL_PAGES: usize = 4096;
@@ -437,6 +485,12 @@ fn main(_: usize) {
     if !boot.image("shell").is_empty() {
         if let Err(what) = interactive(&boot) {
             println!("root: could not start the shell: {what}");
+        }
+        return;
+    }
+    if !boot.image("scale").is_empty() {
+        if let Err(what) = scale(&boot) {
+            println!("root: WRONG, scale: {what}");
         }
         return;
     }

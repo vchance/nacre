@@ -578,7 +578,7 @@ fn plan(ranges: &[(usize, usize)], mappable: usize) -> Reservation {
     for &(start, end) in ranges {
         planner.see(start, end, mappable);
     }
-    planner.choose()
+    planner.choose(0)
 }
 
 const MIB: usize = 1 << 20;
@@ -623,13 +623,13 @@ fn a_pool_that_shares_its_range_with_the_bitmaps_shrinks_to_fit() {
         planner.see(start, end, 512 * GIB);
     }
     // The bitmaps of 2 TiB are some 64 MiB: nowhere to put them.
-    assert!(std::panic::catch_unwind(|| planner.choose()).is_err());
+    assert!(std::panic::catch_unwind(|| planner.choose(0)).is_err());
     let mut planner = Planner::new();
     planner.see(2 * MIB, 130 * MIB, 512 * GIB);
     for &(start, end) in &ranges[..2000] {
         planner.see(start, end, 512 * GIB);
     }
-    let r = planner.choose();
+    let r = planner.choose(0);
     assert!(r.pool_start == 2 * MIB && r.end <= 130 * MIB && r.pool_end > r.pool_start);
 }
 
