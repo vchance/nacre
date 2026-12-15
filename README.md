@@ -312,7 +312,7 @@ too and records what it was asked, so the system-call tests drive a
     cargo +nightly fuzz run ring                     # a hostile ring peer
     cargo +nightly fuzz run syscall                  # random system calls from fake processes
     scripts/miri.sh                                  # ring and nacre-core under Miri, on a
-                                                     # build box; CI does not run Miri
+                                                     # build box; CI runs it nightly, on nacre-gmktec only
 
 The kernel itself still only runs under QEMU (`cargo arm`, `cargo x86`).
 
@@ -324,8 +324,11 @@ two sockets, the older `pc` chipset, `-cpu max`, 128 MiB, 6 GiB and 16 GiB of
 RAM), and Arm `virt`
 (1 to 72 cores, GICv2 and GICv3, Cortex-A53, `-cpu max`, 2 and 16 GiB, and on the
 Mac's own cores through Apple's hypervisor). `--repeat N` boots each N times.
-The Raspberry Pi 4B (QEMU `raspi4b`, from a device tree in `scripts/`) is run too. Logs go to `target/matrix/`. Needs macOS
-(`hdiutil` builds the stick image).
+The Raspberry Pi 4B (QEMU `raspi4b`, from a device tree in `scripts/`) is run too. Logs go to `target/matrix/`. It runs on
+macOS and Linux (the stick image is written by the script itself, in Python; the
+Linux runs use TCG and need `qemu-system-x86`, `qemu-system-arm`, `dtc` and the
+edk2 firmware, `ovmf` on Debian); the `hvf` machines run only on a Mac. CI runs
+it on Linux with `--ci`. See CONTRIBUTING.md.
 
 Three machines of 8 cores also boot a kernel built with `--features scale`,
 which runs only `scale`: operations a second on 1, 2, 4 and 8 cores

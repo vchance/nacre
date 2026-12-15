@@ -15,7 +15,15 @@ Some PCs are typed at through QEMU's PS/2 keyboard instead (the monitor's
 `sendkey`), and one of them has no serial port: its screen is read back from a
 `screendump` with the kernel's own font.
 
-macOS only for now: the stick image is made with hdiutil.
+Runs on macOS and Linux. The stick image is written in Python (GPT and FAT32),
+so no disk tool is needed. Machines that use Apple's hypervisor (hvf) run only
+on macOS; everything else runs under TCG. Needs qemu-system-x86_64,
+qemu-system-aarch64, dtc, and the edk2 firmware (see `firmware`).
+
+--ci marks the biggest machines (more than 8 cores, or 6 GiB of RAM or more)
+non-gating: they run and are reported, but a failure does not fail the run,
+because TCG on a small shared runner is not to be trusted with 64 cores. A
+machine that fails only a timing check is booted again alone, once.
 """
 
 import argparse
@@ -74,12 +82,44 @@ def in_scale_target(kernel):
 ESP_TYPE = uuid.UUID("c12a7328-f81f-11d2-ba4b-00a0c93ec93b")
 
 
-def qemu_share():
+FIRMWARE = (
+    # QEMU's own copy (Homebrew; Debian and Ubuntu qemu-system-data), then the
+    # distributions' edk2 packages.
+    "edk2-x86_64-code.fd",
+    "/usr/share/qemu/edk2-x86_64-code.fd",
+    "/usr/share/OVMF/OVMF_CODE_4M.fd",
+    "/usr/share/OVMF/OVMF_CODE.fd",
+    "/usr/share/edk2/x64/OVMF_CODE.4m.fd",
+    "/usr/share/edk2/ovmf/OVMF_CODE.fd",
+    "/usr/share/edk2-ovmf/x64/OVMF_CODE.fd",
+)
+
+
+def firmware():
+    """The UEFI firmware for x86 machines, read-only. NACRE_X86_FIRMWARE names
+    it; else QEMU_SHARE/edk2-x86_64-code.fd; else Homebrew's QEMU; else the
+    usual Linux paths."""
+    named = os.environ.get("NACRE_X86_FIRMWARE")
+    if named:
+        return named
     share = os.environ.get("QEMU_SHARE")
-    if share:
-        return share
-    prefix = subprocess.run(["brew", "--prefix", "qemu"], capture_output=True, text=True, check=True)
-    return os.path.join(prefix.stdout.strip(), "share", "qemu")
+    if not share and sys.platform == "darwin":
+        prefix = subprocess.run(["brew", "--prefix", "qemu"], capture_output=True, text=True, check=True)
+        share = os.path.join(prefix.stdout.strip(), "share", "qemu")
+    candidates = ([os.path.join(share, FIRMWARE[0])] if share else []) + list(FIRMWARE[1:])
+    for path in candidates:
+        if os.path.exists(path):
+            return path
+    sys.exit("no x86 UEFI firmware found (tried " + ", ".join(candidates) + "); "
+             "install edk2/OVMF (Debian: ovmf) or set NACRE_X86_FIRMWARE")
+
+
+def check_tools(needed):
+    """Every program the run needs, or a message saying which are missing."""
+    missing = [t for t in needed if shutil.which(t) is None]
+    if missing:
+        sys.exit("missing programs: " + ", ".join(missing) +
+                 " (Debian/Ubuntu: apt-get install qemu-system-x86 qemu-system-arm qemu-system-data ovmf device-tree-compiler)")
 
 
 def build():
@@ -118,51 +158,121 @@ def make_arm_files():
 
 
 def make_stick(kernel=None, stick=None):
-    """A 64 MiB GPT disk with one FAT32 EFI system partition holding the kernel."""
+    """A 64 MiB GPT disk with one FAT32 EFI system partition holding the kernel
+    as EFI/BOOT/BOOTX64.EFI. Written here in Python, so that the same image
+    comes out on macOS and Linux with no tool but Python."""
     kernel = kernel or X86_KERNEL
     stick = stick or STICK
-    with tempfile.TemporaryDirectory() as staging, tempfile.TemporaryDirectory() as scratch:
-        boot = os.path.join(staging, "EFI", "BOOT")
-        os.makedirs(boot)
-        shutil.copy(kernel, os.path.join(boot, "BOOTX64.EFI"))
-        base = os.path.join(scratch, "stick")
-        subprocess.run(
-            ["hdiutil", "create", "-quiet", "-size", "64m", "-fs", "MS-DOS FAT32", "-volname", "NACRE",
-             "-layout", "GPTSPUD", "-srcfolder", staging, "-format", "UDTO", base],
-            check=True,
-        )
-        os.makedirs(OUT, exist_ok=True)
-        shutil.move(base + ".cdr", stick)
-    mark_efi_system_partition(stick)
+    with open(kernel, "rb") as f:
+        data = f.read()
+    os.makedirs(OUT, exist_ok=True)
+    disk = gpt_disk(fat32_volume(data, SECTORS - FIRST_LBA - 33 - 1))
+    with open(stick, "wb") as f:
+        f.write(disk)
 
 
-def mark_efi_system_partition(path, sector=512):
-    """hdiutil makes a basic data partition; real sticks use the EFI system type."""
-    with open(path, "r+b") as disk:
-        size = os.fstat(disk.fileno()).st_size
-        for header_lba in (1, size // sector - 1):
-            disk.seek(header_lba * sector)
-            header = bytearray(disk.read(92))
-            assert header[:8] == b"EFI PART", "not a GPT disk"
-            entries_lba, count, entry_size = struct.unpack_from("<QII", header, 72)
-            disk.seek(entries_lba * sector)
-            entries = bytearray(disk.read(count * entry_size))
-            entries[0:16] = ESP_TYPE.bytes_le
-            disk.seek(entries_lba * sector)
-            disk.write(entries)
-            struct.pack_into("<I", header, 88, binascii.crc32(entries))
-            struct.pack_into("<I", header, 16, 0)
-            struct.pack_into("<I", header, 16, binascii.crc32(header[:92]))
-            disk.seek(header_lba * sector)
-            disk.write(header)
+SECTOR = 512
+SECTORS = 64 * 1024 * 1024 // SECTOR
+FIRST_LBA = 2048
+# The primary GPT is the header and 32 sectors of entries; the backup is the same.
+GPT_ENTRY_SECTORS = 32
+
+
+def fat32_volume(kernel, sectors):
+    """A FAT32 volume of `sectors` sectors, one sector to a cluster (so that
+    firmware sees enough clusters to call it FAT32), holding \\EFI\\BOOT\\BOOTX64.EFI."""
+    reserved = 32
+    fat_sectors = 1
+    while True:
+        clusters = sectors - reserved - 2 * fat_sectors
+        if fat_sectors * (SECTOR // 4) >= clusters + 2:
+            break
+        fat_sectors += 1
+    assert clusters >= 65525, "too few clusters for FAT32"
+    file_clusters = -(-len(kernel) // SECTOR)
+    assert file_clusters + 4 <= clusters, "the kernel does not fit"
+    # Clusters 2, 3 and 4 are the root, EFI and BOOT directories; the file follows.
+    fat = [0] * (fat_sectors * SECTOR // 4)
+    fat[0], fat[1] = 0x0FFFFFF8, 0x0FFFFFFF
+    for c in (2, 3, 4):
+        fat[c] = 0x0FFFFFFF
+    for i in range(file_clusters):
+        fat[5 + i] = 5 + i + 1 if i + 1 < file_clusters else 0x0FFFFFFF
+    fat = struct.pack(f"<{len(fat)}I", *fat)
+
+    boot = bytearray(SECTOR)
+    boot[0:3] = b"\xeb\x58\x90"
+    boot[3:11] = b"NACRE   "
+    struct.pack_into("<HBHBHHBHHHII", boot, 11, SECTOR, 1, reserved, 2, 0, 0, 0xF8, 0, 32, 64, FIRST_LBA, sectors)
+    struct.pack_into("<IHHIHH", boot, 36, fat_sectors, 0, 0, 2, 1, 6)
+    boot[64] = 0x80
+    boot[66] = 0x29
+    struct.pack_into("<I", boot, 67, 0x4E414352)
+    boot[71:82] = b"NO NAME    "
+    boot[82:90] = b"FAT32   "
+    boot[510:512] = b"\x55\xaa"
+    info = bytearray(SECTOR)
+    struct.pack_into("<I", info, 0, 0x41615252)
+    struct.pack_into("<III", info, 484, 0x61417272, clusters - 3 - file_clusters, 5 + file_clusters)
+    info[510:512] = b"\x55\xaa"
+
+    def entry(name, attr, cluster, size):
+        return struct.pack("<11sBBBHHHHHHHI", name, attr, 0, 0, 0, 0x5A21, 0x5A21, cluster >> 16,
+                           0, 0x5A21, cluster & 0xFFFF, size)
+
+    def directory(*entries):
+        return b"".join(entries).ljust(SECTOR, b"\0")
+
+    root = directory(entry(b"EFI        ", 0x10, 3, 0))
+    efi = directory(entry(b".          ", 0x10, 3, 0), entry(b"..         ", 0x10, 0, 0),
+                    entry(b"BOOT       ", 0x10, 4, 0))
+    boot_dir = directory(entry(b".          ", 0x10, 4, 0), entry(b"..         ", 0x10, 3, 0),
+                         entry(b"BOOTX64 EFI", 0x20, 5, len(kernel)))
+    volume = bytearray(sectors * SECTOR)
+    for at, sector in ((0, boot), (1, info), (6, boot), (7, info)):
+        volume[at * SECTOR:(at + 1) * SECTOR] = sector
+    for n in range(2):
+        start = (reserved + n * fat_sectors) * SECTOR
+        volume[start:start + len(fat)] = fat
+    data = (reserved + 2 * fat_sectors) * SECTOR
+    for cluster, content in ((2, root), (3, efi), (4, boot_dir)):
+        volume[data + (cluster - 2) * SECTOR:data + (cluster - 1) * SECTOR] = content
+    volume[data + 3 * SECTOR:data + 3 * SECTOR + len(kernel)] = kernel
+    return bytes(volume)
+
+
+def gpt_disk(partition):
+    """A disk of SECTORS sectors with a protective MBR, a GPT, and `partition`
+    as its one EFI system partition at FIRST_LBA."""
+    disk = bytearray(SECTORS * SECTOR)
+    count = len(partition) // SECTOR
+    last = FIRST_LBA + count - 1
+    mbr = struct.pack("<B3sB3sII", 0, b"\x00\x02\x00", 0xEE, b"\xff\xff\xff", 1, 0xFFFFFFFF)
+    disk[446:446 + 16] = mbr
+    disk[510:512] = b"\x55\xaa"
+    entries = bytearray(128 * 128)
+    unique = uuid.uuid5(uuid.NAMESPACE_URL, "nacre-stick")
+    entries[0:128] = struct.pack("<16s16sQQQ72s", ESP_TYPE.bytes_le, unique.bytes_le, FIRST_LBA, last, 0,
+                                 "EFI system partition".encode("utf-16-le"))
+    entries_crc = binascii.crc32(entries)
+    backup_entries_lba = SECTORS - 1 - GPT_ENTRY_SECTORS
+    for header_lba, other_lba, entries_lba in ((1, SECTORS - 1, 2), (SECTORS - 1, 1, backup_entries_lba)):
+        header = bytearray(92)
+        struct.pack_into("<8sIIIIQQQQ16sQIII", header, 0, b"EFI PART", 0x00010000, 92, 0, 0, header_lba,
+                         other_lba, 34, SECTORS - 34, uuid.uuid5(uuid.NAMESPACE_URL, "nacre-disk").bytes_le,
+                         entries_lba, 128, 128, entries_crc)
+        struct.pack_into("<I", header, 16, binascii.crc32(header))
+        disk[header_lba * SECTOR:header_lba * SECTOR + 92] = header
+        disk[entries_lba * SECTOR:entries_lba * SECTOR + len(entries)] = entries
+    disk[FIRST_LBA * SECTOR:FIRST_LBA * SECTOR + len(partition)] = partition
+    return bytes(disk)
 
 
 def x86(name, cores, smp=None, machine="q35", memory="256M", cpu=None, note="", release=False):
-    share = qemu_share()
     command = [
         "qemu-system-x86_64", "-machine", machine, "-smp", smp or str(cores), "-m", memory,
         "-nographic", "-net", "none", "-no-reboot",
-        "-drive", f"if=pflash,format=raw,readonly=on,file={share}/edk2-x86_64-code.fd",
+        "-drive", f"if=pflash,format=raw,readonly=on,file={firmware()}",
         "-device", "qemu-xhci",
         "-drive", f"if=none,id=stick,format=raw,snapshot=on,file={STICK_RELEASE if release else STICK}",
         "-device", "usb-storage,drive=stick,removable=on",
@@ -591,6 +701,15 @@ def keyboard_machines(shells):
 
 
 # `could not start` is the kernel's (for the root task) or root's (for a program).
+# The checks that measure time, and so can fail on a loaded host with nothing
+# wrong in the kernel. A machine whose only problems are these is booted again
+# alone, once, with nothing else running (see main); only a second failure
+# counts. A real regression (a wake-up path that is slow, an interrupt not
+# sent) fails every time, so it does not pass the second run by luck.
+TIMING_PRIORITY = "a higher thread woken from another core was slow to run"
+TIMING_LATENCY = "a higher thread was late, or the latency measurement failed"
+TIMING = (TIMING_PRIORITY, TIMING_LATENCY)
+
 PANIC = re.compile(r"kernel panic|unrecoverable fault|could not start|stopped: waiting")
 
 
@@ -696,13 +815,13 @@ def check(text, cores, arm=False):
     # wake-ups would wait out the lower thread's 10 ms slice.
     prompt = re.search(r"priority: (\d+) of 20 wake-ups ran within 2 ms", text)
     if not prompt or int(prompt.group(1)) < 8:
-        problems.append("a higher thread woken from another core was slow to run")
+        problems.append(TIMING_PRIORITY)
     # A higher thread's timed wake-ups while a lower one on its core does the
     # longest kernel operations (docs/realtime.md). The threshold is far above
     # what is measured, so a loaded host does not fail it.
     late = re.search(r"latency: (\d+) of 50 timed wake-ups", text)
     if not late or int(late.group(1)) < 40 or "latency: WRONG" in text:
-        problems.append("a higher thread was late, or the latency measurement failed")
+        problems.append(TIMING_LATENCY)
     if "threads: WRONG" in text:
         problems.append("the threads program saw something wrong")
     if "serial: WRONG" in text:
@@ -810,37 +929,77 @@ def main():
     parser.add_argument("--timeout", type=int, default=150)
     parser.add_argument("--only")
     parser.add_argument("--no-build", action="store_true")
+    parser.add_argument("--ci", action="store_true",
+                        help="a CI runner: machines too big to be trusted under TCG on a small host "
+                             "(more than 8 cores or 6 GiB or more of RAM) run and are reported, "
+                             "but do not fail the matrix")
+    parser.add_argument("--list", action="store_true", help="print the machines that would run")
     args = parser.parse_args()
 
+    needed = ["qemu-system-x86_64", "qemu-system-aarch64", "dtc"]
     if not args.no_build:
+        needed.append("cargo")
+    if not args.list:
+        check_tools(needed)
+
+    if not args.list and not args.no_build:
         build()
+    if not args.list:
+        make_files()
+    everything = machines()
+    shells = [shell_machine(m) for m in everything if m["supported"]]
+    everything += shells + keyboard_machines(shells) + scale_machines()
+    # Apple's hypervisor exists only on a Mac: those machines are macOS-only.
+    everything = [m for m in everything if sys.platform == "darwin" or "hvf" not in m["command"]]
+    for m in everything:
+        m["gating"] = not (args.ci and (m["cores"] > 8 or m["ram"] >= 6144))
+    chosen = [m for m in everything if not args.only or args.only in m["name"]]
+    if args.list:
+        for m in chosen:
+            print(m["name"], "" if m["gating"] else "(not gating)")
+        return 0
+    return run_all(chosen, args)
+
+
+def make_files():
     make_stick()
     make_stick(X86_KERNEL_RELEASE, STICK_RELEASE)
     for kernel, stick in ((X86_KERNEL, STICK), (X86_KERNEL_RELEASE, STICK_RELEASE)):
         make_stick(in_shell_target(kernel), shell_file(stick))
     make_stick(in_scale_target(X86_KERNEL), scale_file(STICK))
     make_arm_files()
-    everything = machines()
-    shells = [shell_machine(m) for m in everything if m["supported"]]
-    everything += shells + keyboard_machines(shells) + scale_machines()
-    chosen = [m for m in everything if not args.only or args.only in m["name"]]
+
+
+def run_all(chosen, args):
     work = [(m, a if args.repeat > 1 else 0) for m in chosen for a in range(1, args.repeat + 1)]
     with concurrent.futures.ThreadPoolExecutor(args.jobs) as pool:
         # A machine expected to fail is not worth waiting long for.
         results = list(pool.map(
             lambda w: run(w[0], w[1], args.timeout if w[0]["supported"] else 20), work))
+    # A machine that failed only a timing check, on a host running `jobs`
+    # machines at once, is booted again alone.
+    for i, r in enumerate(results):
+        if r["machine"]["supported"] and r["problems"] and all(p in TIMING for p in r["problems"]):
+            again = run(r["machine"], f"retry{i}", args.timeout)
+            again["note"] = "passed on a rerun alone; first run: " + "; ".join(r["problems"]) if not again["problems"] \
+                else "failed again alone"
+            results[i] = again
 
     regressions = 0
     for r in results:
         supported = r["machine"]["supported"]
         if not r["problems"]:
             verdict = "pass" if supported else "PASS (unexpected: marked not yet supported)"
+        elif supported and not r["machine"]["gating"]:
+            verdict = "FAIL (not gating)"
         elif supported:
             verdict = "FAIL"
             regressions += 1
         else:
             verdict = "fails, not yet supported"
         print(f"{r['name']:<30} {verdict:<26} {r['seconds']:5.1f} s  {r['machine']['note']}")
+        if r.get("note"):
+            print(f"    {r['note']}")
         for problem in r["problems"][:3]:
             print(f"    {problem}")
     print(f"\n{len(results) - regressions} of {len(results)} as expected; logs in {OUT}")

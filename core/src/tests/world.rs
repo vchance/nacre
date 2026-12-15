@@ -9,6 +9,13 @@ use crate::metrics::FAKE_CORES;
 use crate::slots::Slots;
 use crate::world::WorldLock;
 
+/// Under Miri, which is slow and runs these with the data race detector on,
+/// the threads go round a fiftieth as often: the interleavings that matter
+/// are in the first few rounds, and Miri's scheduler adds its own.
+fn rounds(full: usize) -> usize {
+    if cfg!(miri) { (full / 50).max(5) } else { full }
+}
+
 #[test]
 fn exclusive_holds_exclude_shared_sections_and_each_other() {
     let world = WorldLock::new(0u64);
@@ -17,7 +24,7 @@ fn exclusive_holds_exclude_shared_sections_and_each_other() {
         for core in 0..3 {
             let (world, shared, exclusive) = (&world, &shared, &exclusive);
             scope.spawn(move || {
-                for _ in 0..2_000 {
+                for _ in 0..rounds(2_000) {
                     let inside = world.shared(core);
                     shared.fetch_add(1, SeqCst);
                     assert_eq!(exclusive.load(SeqCst), 0);
@@ -29,7 +36,7 @@ fn exclusive_holds_exclude_shared_sections_and_each_other() {
         for _ in 0..2 {
             let (world, shared, exclusive) = (&world, &shared, &exclusive);
             scope.spawn(move || {
-                for _ in 0..500 {
+                for _ in 0..rounds(500) {
                     let mut held = world.exclusive();
                     assert_eq!(exclusive.fetch_add(1, SeqCst), 0);
                     assert_eq!(shared.load(SeqCst), 0);
@@ -39,7 +46,7 @@ fn exclusive_holds_exclude_shared_sections_and_each_other() {
             });
         }
     });
-    assert_eq!(*world.exclusive(), 1_000);
+    assert_eq!(*world.exclusive(), 2 * rounds(500) as u64);
 }
 
 #[test]
@@ -95,7 +102,7 @@ fn threads_that_share_a_pool_never_hold_one_slot_at_once() {
     thread::scope(|scope| {
         for _ in 0..3 {
             scope.spawn(|| {
-                for _ in 0..3_000 {
+                for _ in 0..rounds(3_000) {
                     let slot = pool.take().expect("a slot for each thread");
                     assert_eq!(held[slot].fetch_add(1, SeqCst), 0);
                     held[slot].fetch_sub(1, SeqCst);

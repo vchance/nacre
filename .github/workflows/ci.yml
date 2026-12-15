@@ -16,20 +16,39 @@ env:
   CARGO_TERM_COLOR: always
 
 # The toolchain and targets come from rust-toolchain.toml, which rustup reads
-# on the first cargo call. The QEMU matrix (scripts/test-matrix.py) is not run
-# here: it is macOS-only for now (hdiutil).
+# on the first cargo call. The QEMU matrix (scripts/test-matrix.py) runs here on
+# Linux under TCG (the `matrix` job); the machines that need Apple's hypervisor
+# run only on a Mac. Miri and the fuzzers run nightly (nightly.yml), and Miri
+# only on the self-hosted `nacre-gmktec` runner.
 #
 # cache-bin is off on every cache step: its clean-up deletes programs in
 # CARGO_HOME/bin, which on a self-hosted runner may be someone's own.
 # Placement, as in a sister repository: `runs-on` reads the repository
 # variable RUNS_ON_SMALL__<login of the person who triggered the run>, a JSON
 # list of runner labels (vchance: ["ubicloud-standard-4"], Ubicloud's managed
-# runners). With it unset every job is skipped: there is no GitHub-hosted
-# fallback, since GitHub-hosted minutes are out of budget.
+# runners). With it unset the first job, `placement`, fails the run with a
+# message, and no other job starts: a run with nothing executed is red, not
+# green. (`placement` falls back to ubuntu-latest to be able to say so, which
+# costs a few seconds; every other job needs the variable.)
 jobs:
+  placement:
+    name: Runner placement (RUNS_ON_SMALL variable)
+    runs-on: ${{ fromJSON(vars[format('RUNS_ON_SMALL__{0}', github.triggering_actor)] || '["ubuntu-latest"]') }}
+    env:
+      PLACEMENT: ${{ vars[format('RUNS_ON_SMALL__{0}', github.triggering_actor)] }}
+      ACTOR: ${{ github.triggering_actor }}
+    steps:
+      - name: The repository variable names a runner
+        run: |
+          if [ -z "$PLACEMENT" ]; then
+            echo "::error::The repository variable RUNS_ON_SMALL__${ACTOR} is not set, so no job can be placed. Set it (Settings, Variables) to a JSON list of runner labels, for example [\"ubicloud-standard-4\"]." >&2
+            exit 1
+          fi
+          echo "placed on $PLACEMENT"
+
   host-tests:
     name: Host tests (core, ring, loader, console, fdt, pci)
-    if: ${{ vars[format('RUNS_ON_SMALL__{0}', github.triggering_actor)] != '' }}
+    needs: placement
     runs-on: ${{ fromJSON(vars[format('RUNS_ON_SMALL__{0}', github.triggering_actor)] || '["unplaced"]') }}
     steps:
       - uses: actions/checkout@v4
@@ -51,7 +70,7 @@ jobs:
 
   loom:
     name: Loom models
-    if: ${{ vars[format('RUNS_ON_SMALL__{0}', github.triggering_actor)] != '' }}
+    needs: placement
     runs-on: ${{ fromJSON(vars[format('RUNS_ON_SMALL__{0}', github.triggering_actor)] || '["unplaced"]') }}
     env:
       RUSTFLAGS: --cfg loom
@@ -68,7 +87,7 @@ jobs:
 
   kernel:
     name: Kernel ${{ matrix.target }} ${{ matrix.profile }}
-    if: ${{ vars[format('RUNS_ON_SMALL__{0}', github.triggering_actor)] != '' }}
+    needs: placement
     runs-on: ${{ fromJSON(vars[format('RUNS_ON_SMALL__{0}', github.triggering_actor)] || '["unplaced"]') }}
     strategy:
       fail-fast: false
@@ -96,7 +115,7 @@ jobs:
   # runners.
   metrics-overhead:
     name: Counter overhead (report only)
-    if: ${{ vars[format('RUNS_ON_SMALL__{0}', github.triggering_actor)] != '' }}
+    needs: placement
     runs-on: ${{ fromJSON(vars[format('RUNS_ON_SMALL__{0}', github.triggering_actor)] || '["unplaced"]') }}
     steps:
       - uses: actions/checkout@v4
@@ -110,7 +129,7 @@ jobs:
   # Only that lint is enforced; clippy's style lints are not.
   safety-comments:
     name: Safety comments on unsafe blocks
-    if: ${{ vars[format('RUNS_ON_SMALL__{0}', github.triggering_actor)] != '' }}
+    needs: placement
     runs-on: ${{ fromJSON(vars[format('RUNS_ON_SMALL__{0}', github.triggering_actor)] || '["unplaced"]') }}
     steps:
       - uses: actions/checkout@v4
@@ -141,5 +160,46 @@ jobs:
             cargo clippy -p user --bins --target "$target" -- -A clippy::all -D clippy::undocumented_unsafe_blocks
           done
 
-  # Miri does not run on these runners (owner, 2026-12-14). It is run by hand on
-  # the gmktec build box: scripts/miri.sh.
+  # Miri does not run on these runners (owner, 2026-12-14): see nightly.yml
+  # (the self-hosted nacre-gmktec runner) and scripts/miri.sh.
+
+  # What boots the kernel binary. The x86 machines boot a GPT stick image that
+  # the script writes itself (no disk tools); the firmware is edk2/OVMF. Under
+  # TCG on a small runner the largest machines (more than 8 cores or 6 GiB of
+  # RAM) run but do not gate (--ci); timing checks that fail alone are rerun
+  # alone once (see the script). The machines that need Apple's hypervisor are
+  # left out on Linux by the script.
+  matrix:
+    name: QEMU matrix (Linux, TCG)
+    needs: placement
+    runs-on: ${{ fromJSON(vars[format('RUNS_ON_SMALL__{0}', github.triggering_actor)] || '["unplaced"]') }}
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+      - uses: Swatinem/rust-cache@v2
+        with:
+          cache-bin: false
+          workspaces: ". -> target"
+      - name: QEMU, firmware and device tree compiler
+        run: |
+          need="qemu-system-x86_64 qemu-system-aarch64 dtc"
+          missing=$(for t in $need; do command -v $t >/dev/null || echo $t; done)
+          if [ -n "$missing" ] || ! ls /usr/share/OVMF/OVMF_CODE*.fd /usr/share/qemu/edk2-x86_64-code.fd >/dev/null 2>&1; then
+            if sudo -n true 2>/dev/null; then
+              sudo apt-get update -qq
+              sudo apt-get install -y -qq qemu-system-x86 qemu-system-arm qemu-system-data ovmf device-tree-compiler
+            else
+              echo "::error::missing: ${missing:-edk2 firmware}. This runner needs qemu-system-x86, qemu-system-arm, qemu-system-data, ovmf and device-tree-compiler installed once by its owner." >&2
+              exit 1
+            fi
+          fi
+          qemu-system-x86_64 --version | head -1
+      - name: Matrix
+        run: python3 scripts/test-matrix.py --ci --jobs 3 --timeout 300
+      - name: Logs
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: matrix-logs
+          path: target/matrix/*.log
+          retention-days: 7
