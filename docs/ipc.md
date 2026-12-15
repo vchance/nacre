@@ -50,8 +50,10 @@ Problems this design fixes:
 
 ### 2.1 Performance
 
-Measured on the section 15 reference host (AArch64 guest under KVM,
-Neoverse V1 class), with HVF on Apple silicon as the development proxy.
+Measured as ARCHITECTURE.md section 15 says (release kernels on real
+hardware; which machines is open), with HVF on Apple silicon as the
+development proxy. The call rows are for two domains in one trust group;
+docs/speculation.md section 6 gives them with a barrier between groups.
 
 | Measure | Target | Source |
 |---|---|---|
@@ -414,8 +416,8 @@ path, which gives the same result:
 3. The endpoint's lock is free (try-lock; contention goes to the slow path).
 4. A receiver waits whose thread is on this core, or is passive and the
    endpoint donates.
-5. No trust-group boundary that requires a predictor flush (section 4), or the
-   flush is folded into the switch.
+5. No trust-group boundary that requires a barrier (docs/speculation.md
+   sections 3 and 6), or the barrier is folded into the switch.
 
 It then: dequeues the receiver; binds the reply; writes badge, info and
 m0–m3 into the receiver's saved registers; for a donating endpoint moves the
@@ -447,8 +449,9 @@ activates that process's tables, which also leaves the caller's, and parks the
 caller. Items 2 to 4 above hold as written, with item 4 read as "the partner
 last ran on this core and is parked"; item 3 is not a try-lock (the object's lock
 is taken as on the general path; there is no contention case to avoid, since
-it is not held across anything), item 1's masking is done by the capability
-table, and item 5 does not arise yet (no trust groups).
+it is not held across anything), item 1's index is bounds-checked by the
+capability table, not masked (docs/speculation.md section 2), and item 5 does
+not arise yet (no trust groups).
 
 ### 4.12 Blocking, waking, idle and timers
 
@@ -650,7 +653,8 @@ Reordered (owner, 2026-12-13, after the design review): before steps 9 and
 handles and spawning from user space; then budget teardown that reclaims
 (ARCHITECTURE.md section 6); then the linked derivation tree with preemptible
 revocation. Step 10 follows the scheduling model of ARCHITECTURE.md section 8
-(seL4 MCS-style contexts, no automatic stealing).
+(since 2026-12-15: deadline reservations and a driver band, docs/realtime.md;
+no automatic stealing).
 
 1. **Move the IPC state machine into `nacre-core`.** New `core/src/ipc.rs`,
    generic over thread handles: endpoint and notification wait queues as

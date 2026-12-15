@@ -14,9 +14,10 @@ Statements about hardware carry a source ([n], section 10). Those marked
   only for hardware that has no IOMMU. One the kernel cannot drive yet does not
   count as none.
 
-Behind an IOMMU a `virtio` driver is an ordinary driver, so this note does not
-use the kernel-side `virtio` transport proposed in ARCHITECTURE.md section 10
-(question 4 covers machines without an IOMMU).
+Behind an IOMMU a `virtio` driver is an ordinary driver. The kernel-side
+`virtio` transport once proposed in ARCHITECTURE.md section 10 is withdrawn
+(owner, 2026-12-15: user-space drivers only); question 4 covers machines
+without an IOMMU.
 
 ## 2. The hardware
 
@@ -211,10 +212,11 @@ wants it. A PC with no IOMMU needs it too.
    *Recommended: (a). No trusted option either: the machine has an IOMMU.*
 4. **A VM with no virtual IOMMU** — is that "hardware that has no IOMMU"?
    (a) Yes: trusted DMA applies, and the driver is in the trusted base. (b) No
-   DMA devices in such VMs. (c) Build the kernel `virtio` transport of
-   ARCHITECTURE.md section 10 for them.
+   DMA devices in such VMs. (c) Build a kernel `virtio` transport for them.
    *Recommended: (a). (c) is a second driver model, and (b) leaves most VMs
-   without disk or network.*
+   without disk or network.* **Decided (owner, 2026-12-15): not (c)**; named
+   trusted-DMA devices are the model where there is no IOMMU (ARCHITECTURE.md
+   section 10), which is (a).
 5. **A device with a firmware-reserved region** (`RMRR`, `IVMD`, `RMR`).
    (a) Do not hand it out. (b) Map the region into the driver's space, which
    lets its device reach firmware memory. (c) Ignore the region and let the
