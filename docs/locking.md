@@ -1114,3 +1114,11 @@ differ.
    needs a GICv3 driver.
 5. **Measure on the development machine now**, and on a rented many-core Arm
    server once before stage 5.
+
+### After stage L1 of docs/limits.md (2026-12-15)
+
+Kernel memory grows from sandbox memory and budgets count pages only; the
+measurement is in `docs/limits.md` section 3 ("Measured at L1"): the host IPC
+bench 230.2 against 231.4 ns a round trip (medians of 5, alternating), and
+`scale` runs on a busy host too noisy to show any difference (every case,
+IPC included, moved the same way at one core).

@@ -113,6 +113,28 @@ isolation tests, a proptest that frames held never exceed what budgets hold,
 a loom model of two cores allocating with the floor empty, the fuzzer's
 accounting, and the boot's `kernel memory grows` check on both architectures.
 
+### Measured at L1 (2026-12-15)
+
+Master against the L1 commit, alternating, medians of 5 (host IPC bench) and of
+3 (`arm-hvf-8-scale`, debug kernel, a busy Apple host, new run second each
+time):
+
+| Measure | master | L1 |
+|---|---|---|
+| `cargo bench ... ipc_round_trip`, ns a round trip (host, fake machine) | 230.2 | 231.4 (+0.5%) |
+| `scale` IPC round trip, 1 core / 8 cores, ops/s a core | 71195 / 39781 | 57100 / 26406 |
+| `ALLOCATE` 16 pages, own domain, 1 / 8 cores | 20252 / 776 | 17351 / 1307 |
+| `ALLOCATE` 512 pages, own domain, 1 / 8 cores | 882 / 199 | 1290 / 315 |
+
+The `scale` runs differ by -13 to -20% at one core in *every* case, including
+the IPC round trip, which no L1 code is on (the host bench, which isolates the
+scheduler, says +0.5%), and by -36% to +68% at eight cores in both
+directions. That is the host's load and order, not the change, so the honest
+reading is: no effect that these runs can see on IPC; `ALLOCATE` takes a
+frame from the floor exactly as before except when the floor is empty (then one
+more frame claim and one entry written). A quiet host, or the test laptop, is
+needed for a finer figure.
+
 ## 4. Memory
 
 ### 4.1 Large memory objects
