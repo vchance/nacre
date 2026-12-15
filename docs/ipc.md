@@ -50,8 +50,10 @@ Problems this design fixes:
 
 ### 2.1 Performance
 
-Measured on the section 15 reference host (AArch64 guest under KVM,
-Neoverse V1 class), with HVF on Apple silicon as the development proxy.
+Measured as ARCHITECTURE.md section 15 says (release kernels on real
+hardware; which machines is open), with HVF on Apple silicon as the
+development proxy. The call rows are for two domains in one trust group;
+docs/speculation.md section 6 gives them with a barrier between groups.
 
 | Measure | Target | Source |
 |---|---|---|
@@ -650,7 +652,8 @@ Reordered (owner, 2026-12-13, after the design review): before steps 9 and
 handles and spawning from user space; then budget teardown that reclaims
 (ARCHITECTURE.md section 6); then the linked derivation tree with preemptible
 revocation. Step 10 follows the scheduling model of ARCHITECTURE.md section 8
-(seL4 MCS-style contexts, no automatic stealing).
+(since 2026-12-15: deadline reservations and a driver band, docs/realtime.md;
+no automatic stealing).
 
 1. **Move the IPC state machine into `nacre-core`.** New `core/src/ipc.rs`,
    generic over thread handles: endpoint and notification wait queues as
