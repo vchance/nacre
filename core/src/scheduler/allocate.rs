@@ -209,7 +209,7 @@ impl<H: Host> Scheduler<H> {
         if !g.objects.charge_with(meter, budget, cost, Object::<H>::MEMORY_KERNEL) {
             return Err(status::NO_MEMORY);
         }
-        g.objects.acquire(budget);
+        g.objects.hold(budget);
         self.making(t).allocation = Some(Allocation {
             slot,
             id: capability.id,

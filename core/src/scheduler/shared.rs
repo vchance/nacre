@@ -133,15 +133,16 @@ impl<H: Host> Scheduler<H> {
         false
     }
 
-    /// A new capability to `object`, counted: it holds a reference.
+    /// A new capability to the object `object` is a handle to, which it takes
+    /// the count of: the capability holds a reference.
     pub(super) fn new_capability(
         &self,
         g: &Global<H>,
-        object: ObjectId,
+        object: Handle,
         rights: Rights,
     ) -> Capability {
-        let (kind, slot) = g.objects.get(object).map_or((Kind::Other, 0), Object::ipc);
-        g.objects.acquire(object);
+        let (kind, slot) = g.objects.get(object.id()).map_or((Kind::Other, 0), Object::ipc);
+        let object = object.keep();
         Capability {
             object,
             rights,
@@ -171,7 +172,7 @@ impl<H: Host> Scheduler<H> {
     /// Lets go of the reference to `budget` that an allocation or an object's
     /// chunk held.
     pub(super) fn release_budget(&self, g: &Global<H>, meter: Option<Meter<'_>>, budget: ObjectId) {
-        g.objects.release_counted(meter, budget);
+        g.objects.release_counted(meter, g.objects.reclaim(budget));
     }
 
     /// Gives an IPC object the slot of its own, which it will be found by.

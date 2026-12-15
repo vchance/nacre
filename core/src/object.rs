@@ -22,15 +22,69 @@
 //! which frames are chunks (`FrameAllocator::tag`), so a number that names no
 //! chunk finds nothing. An object's id is its chunk number and its place there.
 //!
+//! # References (`docs/review-2026-12-15.md` 12a, D4)
+//!
+//! An object lives while something **counts** it: a capability, a mapping, a
+//! thread's or a domain's record, a chunk's pointer to its budget. Three types
+//! say who holds what.
+//!
+//! * [`ObjectId`] (`cap.rs`) is a **weak** name: a place and a generation. It is
+//!   `Copy`, counts nothing, and is what capabilities, mappings and records
+//!   store. Every lookup (`get`, `get_mut`, `retain`, `reclaim`, the budget
+//!   calls) compares the generation with that of the object in the place, so an
+//!   id whose object has been destroyed finds nothing even once another object
+//!   has taken its place; a stale id cannot reach, charge, release or destroy
+//!   the newcomer. Generations come from one counter (`next_generation`, a
+//!   relaxed `fetch_add` under the budget's lock when an object is made), which
+//!   no object gets twice until 2^32 have been made, and are never 0, which
+//!   `DEAD` has.
+//! * [`Handle`] is an **owned** count: not `Copy`, not `Clone`, `#[must_use]`.
+//!   Every call that makes an object returns the one `Handle` the object starts
+//!   with (its count is 1 from the moment it is visible; nothing is ever
+//!   reachable with none, as the old "0 until the first capability" objects
+//!   were). A handle ends in exactly one of two ways, and the type system sees
+//!   to it that it ends once:
+//!   `Objects::release(handle)` gives the count back and may destroy the
+//!   object (it consumes the handle, so a second release does not compile);
+//!   `Handle::keep` passes the count to whatever stores the id next, which
+//!   owes `reclaim` and `release` when it lets go. `retain` makes a further
+//!   count from a handle or from a held id (a capability being copied).
+//!   Dropping a handle unended is a leak: a debug assertion fires (not under
+//!   another panic). `Drop` does not give the count back itself, because
+//!   giving it back can destroy the object, which takes a budget's lock
+//!   (`sync::rank::BUDGET`, the highest): a `Drop` runs wherever the handle
+//!   goes out of scope, with whatever locks are held there, so the rank
+//!   discipline would depend on every scope; the explicit `release` is at a
+//!   place that was checked.
+//! * What a holder keeps is therefore a weak id plus an **unwritten promise**
+//!   of one count. That promise is the one reference rule the types do not
+//!   state: a `reclaim` of an id gives back a count whoever stored it was owed,
+//!   and a holder that reclaims twice is found only when the object's count
+//!   would go below 0 (`release` asserts it) or the object is already gone (the
+//!   generation check). Capabilities are the common holder and they are removed
+//!   from their table exactly once, under the table's lock.
+//!
+//! Looking an object up through a weak id (`get`) reads the place without
+//! counting. It is sound for what holds a count (the capability the id came
+//! from, in a table whose lock is held, or a `Handle` the caller owns: `view`
+//! borrows the object from the handle, so it cannot be released meanwhile) because that count keeps the object from
+//! being destroyed: whoever drops the last one has the place to itself, and a
+//! lookup with an id taken from a counted holder cannot meet that. The
+//! generation check turns a stale id, which would otherwise read whatever
+//! lives in the place now, into a refusal; it does not make a lookup with no
+//! count behind it safe against a concurrent last release (nothing
+//! does, short of never reusing the memory), and nothing here looks things up
+//! that way.
+//!
 //! # Concurrency (`docs/locking.md` 3.2)
 //!
 //! Some calls hold the world lock only shared, so several cores are in here at
 //! once. What they do is safe for these reasons.
 //!
 //! * **References** are atomic counts, as in `Arc`. An object is reached only
-//!   through an id that some counted capability, mapping or chunk holds, so
-//!   nothing can look up an object whose last reference is being dropped, and
-//!   whoever drops it has the entry to itself.
+//!   through an id that some counted capability, mapping, chunk or handle
+//!   holds, so nothing can look up an object whose last reference is being
+//!   dropped, and whoever drops it has the entry to itself.
 //! * **A budget's lock** guards its `left` and `kernel_left`, its list of the
 //!   chunks it paid for, which of their places are taken, and where it has
 //!   room. The kernel's own chunks have a lock of their own. It is a leaf: at
@@ -53,16 +107,16 @@ use core::cell::UnsafeCell;
 use core::marker::PhantomData;
 use core::mem::MaybeUninit;
 use core::sync::atomic::Ordering::{Acquire, Relaxed};
-use core::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize as Count};
+use core::sync::atomic::{AtomicBool, AtomicUsize as Count};
 
 use crate::arch::Arch;
-use crate::cap::{Kind, ObjectId};
+use crate::cap::{DEAD, Kind, ObjectId};
 use crate::frames::{Class, FrameAllocator, PageList};
 use crate::metrics::Metrics;
 use crate::mm::PAGE;
 use crate::scheduler::ThreadId;
 use crate::sync::atomic::Ordering::{AcqRel, Release};
-use crate::sync::atomic::{AtomicU64, AtomicUsize, fence};
+use crate::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, fence};
 use crate::sync::{Guard, SpinLock, rank};
 
 /// Objects in one chunk. Fewer under loom, whose atomics are larger.
@@ -326,6 +380,10 @@ impl<A: Arch> Object<A> {
 
 struct Entry<A: Arch> {
     object: Object<A>,
+    /// Which object of this place it is: the one an `ObjectId` names has this
+    /// generation, and no other has (`Objects::next_generation`). Written
+    /// before the entry is seen (the `occupied` bit), never changed.
+    generation: u32,
     references: AtomicUsize,
     /// For a budget: a chunk it paid for that may have room, or `NO_CHUNK`.
     /// Under its lock.
@@ -340,14 +398,14 @@ struct Entry<A: Arch> {
 /// No chunk.
 const NO_CHUNK: u32 = u32::MAX;
 /// No budget paid for a chunk: it is the kernel's own.
-const NO_OWNER: usize = usize::MAX;
+const NO_OWNER: ObjectId = DEAD;
 
 /// A frame of objects, in the kernel pool.
 struct Chunk<A: Arch> {
     /// A bit for each place that has an object.
     occupied: AtomicU64,
     /// The budget that paid for it, or `NO_OWNER`. Never changes.
-    owner: usize,
+    owner: ObjectId,
     /// The next and previous chunk paid for by the same budget, or `NO_CHUNK`.
     /// Under its lock.
     next: AtomicU32,
@@ -357,7 +415,7 @@ struct Chunk<A: Arch> {
 
 impl<A: Arch> Chunk<A> {
     fn owner(&self) -> Option<ObjectId> {
-        (self.owner != NO_OWNER).then_some(ObjectId(self.owner))
+        (self.owner != NO_OWNER).then_some(self.owner)
     }
 
     /// The entry in place `slot`, if it has one.
@@ -402,21 +460,86 @@ pub enum ChargeError {
     NoMemory,
 }
 
+/// A reference to an object that its holder **owns**: one count of the
+/// object's `references`, which keeps it alive. It is not `Copy` or `Clone`
+/// (`Objects::retain` makes another, counted), and it must be given back, or
+/// handed on:
+///
+/// * `Objects::release(handle)` gives the count back and may destroy the
+///   object; it consumes the handle, so a handle cannot be released twice.
+/// * `Handle::keep` hands the count to what stores the id from then on, a
+///   capability, a mapping, a chunk, an object's own record: the id it returns
+///   is weak, and whoever stores it owes one `Objects::reclaim` and `release`
+///   when it lets go.
+///
+/// Dropping a handle that was neither is a leak, a count nothing will give
+/// back, and a debug assertion fires. It is not given back on `Drop` because
+/// giving one back can destroy the object, and that takes a budget's lock, the
+/// highest of the ranks (`sync::rank`), which no `Drop` may be trusted to be
+/// run under (a drop in the middle of a call holding a table lock would be a
+/// rank violation found only when it ran); the explicit call stands where the
+/// rank is known.
+#[must_use = "a handle owns a reference: `Objects::release` it, or `keep` it where its count belongs"]
+pub struct Handle {
+    id: ObjectId,
+    owned: bool,
+}
+
+impl Handle {
+    /// A handle to the reference just counted for `id`.
+    fn new(id: ObjectId) -> Handle {
+        Handle { id, owned: true }
+    }
+
+    /// The object it names, weakly: for looking it up while the handle is held.
+    pub fn id(&self) -> ObjectId {
+        self.id
+    }
+
+    /// Hands the count to whatever stores the id from now on. See the type.
+    pub fn keep(mut self) -> ObjectId {
+        self.owned = false;
+        self.id
+    }
+}
+
+impl Drop for Handle {
+    fn drop(&mut self) {
+        // Not while another assertion is already unwinding: that one is the
+        // report, and a second panic would abort.
+        #[cfg(any(test, feature = "fake"))]
+        if std::thread::panicking() {
+            return;
+        }
+        debug_assert!(
+            !self.owned,
+            "a Handle to {:?} was dropped, neither released nor kept: a leaked reference",
+            self.id
+        );
+    }
+}
+
 pub struct Objects<A: Arch> {
     /// The lock of the kernel's own chunks, as a budget's is of the ones it
     /// paid for.
     kernel: SpinLock<()>,
     /// A kernel chunk that may have room, or `NO_CHUNK`; under `kernel`.
     kernel_room: AtomicU32,
+    /// The generation the next object made is given: counts up, skipping 0,
+    /// so an id is not matched by an object made after its own was destroyed
+    /// until 2^32 objects have been made in between.
+    next_generation: AtomicU32,
     machine: PhantomData<A>,
 }
 
 // SAFETY: what several cores do to an `Objects` at once is what the module comment
 // describes: it counts references and locks budgets, and the places it writes
 // are written under a lock and read only after a bit says they are there. It is
-// sound for them to use it so on condition that each passes only ids it
-// holds a counted reference to (or that nothing can destroy meanwhile), which
-// is how the scheduler uses it, and borrows nothing from `get` across a
+// sound for them to use it so on condition that each looks up only objects it
+// has a count for, through a `Handle` it owns or an id its table (whose lock it
+// holds) counts (a stale id is refused by its generation, but a lookup with no
+// count behind it is not safe against a concurrent last release), which is how
+// the scheduler uses it, and borrows nothing from `get` across a
 // `release_counted`.
 unsafe impl<A: Arch> Sync for Objects<A> {}
 // SAFETY: it owns frames of the pool, as a `Box` owns memory, and holds no thread-bound data.
@@ -434,6 +557,7 @@ impl<A: Arch> Objects<A> {
         Objects {
             kernel: SpinLock::new(()),
             kernel_room: AtomicU32::new(NO_CHUNK),
+            next_generation: AtomicU32::new(1),
             machine: PhantomData,
         }
     }
@@ -443,7 +567,18 @@ impl<A: Arch> Objects<A> {
         Objects {
             kernel: SpinLock::new(()),
             kernel_room: AtomicU32::new(NO_CHUNK),
+            next_generation: AtomicU32::new(1),
             machine: PhantomData,
+        }
+    }
+
+    /// A generation no object of any place has had lately, never 0.
+    fn new_generation(&self) -> u32 {
+        loop {
+            let generation = self.next_generation.fetch_add(1, Relaxed);
+            if generation != 0 {
+                return generation;
+            }
         }
     }
 
@@ -452,9 +587,9 @@ impl<A: Arch> Objects<A> {
     }
 
     /// The kernel's own object, paid for by nobody; it must not be charged to
-    /// a budget. Starts with no references. `None`, with `object` dropped, if
-    /// memory runs out.
-    pub fn create(&self, object: Object<A>) -> Option<ObjectId> {
+    /// a budget. The [`Handle`] returned is its one reference. `None`, with
+    /// `object` dropped, if memory runs out.
+    pub fn create(&self, object: Object<A>) -> Option<Handle> {
         debug_assert!(
             matches!(
                 object,
@@ -474,17 +609,25 @@ impl<A: Arch> Objects<A> {
         let placed = self.place(None, object);
         drop(held);
         // Dropped, with what it holds, outside the lock.
-        placed.ok()
+        placed.ok().map(Handle::new)
     }
 
     pub fn get(&self, id: ObjectId) -> Option<&Object<A>> {
         Some(&self.entry(id)?.object)
     }
 
+    /// The object `handle` owns a reference to. Borrowed from the handle, so the
+    /// reference cannot be given back (`release` takes the handle) while the
+    /// object is looked at: the one lookup whose soundness the borrow checker
+    /// states.
+    pub fn view<'h>(&'h self, handle: &'h Handle) -> &'h Object<A> {
+        self.get(handle.id()).expect("a handle's object is alive")
+    }
+
     pub fn get_mut(&mut self, id: ObjectId) -> Option<&mut Object<A>> {
-        let chunk = self.chunk(id.0 / PER_CHUNK)?;
-        let slot = id.0 % PER_CHUNK;
-        chunk.entry(slot)?;
+        let chunk = self.chunk(id.index() / PER_CHUNK)?;
+        let slot = id.index() % PER_CHUNK;
+        (chunk.entry(slot)?.generation == id.generation()).then_some(())?;
         // SAFETY: the entry is there (above), and `&mut self` means nothing
         // else is looking at any object.
         Some(unsafe { &mut (*chunk.places[slot].get()).assume_init_mut().object })
@@ -526,48 +669,86 @@ impl<A: Arch> Objects<A> {
         self.kernel_room.store(NO_CHUNK, Relaxed);
     }
 
-    /// How many capabilities and mappings refer to the object; 0 if it is gone.
+    /// Counts one more reference to the object `id` names, and returns it as a
+    /// [`Handle`]: give it back with `release`, or `keep` it where the count
+    /// belongs (a capability's, a mapping's).
+    ///
+    /// Panics if `id` is stale, or the object has no reference left (it is
+    /// being destroyed). That the caller holds a reference of its own, or that
+    /// what holds one cannot let go meanwhile (a capability in a table whose
+    /// lock the caller holds), is the caller's: the one thing here that no
+    /// type states (`docs/locking.md` 3.2).
+    pub fn retain(&self, id: ObjectId) -> Handle {
+        let entry = self.entry(id).expect("no such object: a stale or dead id");
+        // Relaxed, as `Arc`'s clone: a new reference is made from one that
+        // exists, so the object cannot go meanwhile, and whoever is handed the
+        // new one synchronizes by what hands it over.
+        let before = entry.references.fetch_add(1, Relaxed);
+        // Tests make objects with no count (`create_unowned`) and count them
+        // one by one; nothing in the kernel does, where a count of 0 is an
+        // object being destroyed.
+        #[cfg(not(any(test, feature = "fake")))]
+        assert!(before > 0, "retained an object with no references");
+        #[cfg(any(test, feature = "fake"))]
+        let _ = before;
+        Handle::new(id)
+    }
+
+    /// The reference that a capability, a mapping or another object counted for
+    /// `id`, as a [`Handle`] to give back with `release`: what a holder does
+    /// when it lets go. Panics if `id` is stale or nothing counts it; a
+    /// reference given back twice is found here, or in the `release` that
+    /// follows, while any other reference keeps the object, and by this check
+    /// once it is gone.
+    pub fn reclaim(&self, id: ObjectId) -> Handle {
+        let entry = self.entry(id).expect("no such object: a stale or dead id");
+        assert!(entry.references.load(Acquire) > 0, "no reference to give back");
+        Handle::new(id)
+    }
+
+    /// How many capabilities and mappings refer to the object; 0 if it is
+    /// gone, or `id` is stale.
     pub fn references(&self, id: ObjectId) -> usize {
         self.entry(id).map_or(0, |e| e.references.load(Acquire))
     }
 
-    /// Counts one more reference. The caller has one already, or the object is
-    /// one it has just made.
-    pub fn acquire(&self, id: ObjectId) {
-        let entry = self.entry(id).expect("no such object");
-        // Relaxed, as `Arc`'s clone: a new reference is made from one that
-        // exists, so the object cannot go meanwhile, and whoever is handed the
-        // new one synchronizes by what hands it over.
-        entry.references.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+    /// `retain`, for a holder that stores the id: counts a reference for it and
+    /// returns the id it keeps (a thread's budget, a domain's, a capability
+    /// copy's). The holder owes `reclaim` and `release` when it lets go.
+    pub fn hold(&self, id: ObjectId) -> ObjectId {
+        self.retain(id).keep()
     }
 
-    /// Returns true if that was the last reference and the object is gone.
-    /// Destroying an object gives what it was charged back to its budget; if
-    /// that empties its chunk, the chunk goes too, its page is refunded, and
-    /// its reference to the budget is dropped, which may destroy that in turn.
-    pub fn release(&mut self, id: ObjectId) -> bool {
-        self.release_counted(None, id)
+    /// Gives back the reference `handle` owns. Returns true if that was the
+    /// last and the object is gone. Destroying an object gives what it was
+    /// charged back to its budget; if that empties its chunk, the chunk goes
+    /// too, its page is refunded, and its reference to the budget is dropped,
+    /// which may destroy that in turn.
+    pub fn release(&mut self, handle: Handle) -> bool {
+        self.release_counted(None, handle)
     }
 
     /// `release` where other cores may be using other objects, so `&self`: the
     /// borrow checker no longer says that nothing borrowed from `get` outlives
     /// the object. The caller owns the reference it drops and holds no `&Object`
-    /// from `get` of `id` (dropping the last reference destroys the object) or
-    /// of the budget that paid for it (its chunk's reference goes then).
-    pub fn release_counted(&self, meter: Option<Meter>, id: ObjectId) -> bool {
-        let mut next = Some(id);
+    /// from `get` of `handle` (dropping the last reference destroys the object)
+    /// or of the budget that paid for it (its chunk's reference goes then).
+    pub fn release_counted(&self, meter: Option<Meter>, handle: Handle) -> bool {
+        let mut next = Some(handle.keep());
         let (mut gone, mut first) = (false, true);
         while let Some(id) = next.take() {
             let entry = self.entry(id).expect("no such object");
             // Release, so that everything done with this reference is seen by
             // whoever destroys the object; Acquire, for that one (as `Arc`).
-            if entry.references.fetch_sub(1, Release) > 1 {
+            let before = entry.references.fetch_sub(1, Release);
+            assert!(before > 0, "a reference given back twice");
+            if before > 1 {
                 break;
             }
             fence(Acquire);
             gone |= first;
             first = false;
-            let (number, slot) = (id.0 / PER_CHUNK, id.0 % PER_CHUNK);
+            let (number, slot) = (id.index() / PER_CHUNK, id.index() % PER_CHUNK);
             let chunk = self.chunk(number).expect("has the object");
             let owner = chunk.owner();
             // What it was charged, which goes back to the budget that paid for
@@ -602,7 +783,7 @@ impl<A: Arch> Objects<A> {
                 let owes = emptied || (pages, kernel) != (0, 0);
                 if !emptied && owes {
                     if let Some(budget) = owner {
-                        self.acquire(budget);
+                        self.hold(budget);
                     }
                 }
                 (entry.object, emptied, owner.filter(|_| owes))
@@ -651,7 +832,7 @@ impl<A: Arch> Objects<A> {
         cost: usize,
         kernel: usize,
         make: impl FnOnce(ObjectId) -> Option<Object<A>>,
-    ) -> Result<ObjectId, ChargeError> {
+    ) -> Result<Handle, ChargeError> {
         self.create_charged_with(None, budget, cost, kernel, make)
     }
 
@@ -662,7 +843,7 @@ impl<A: Arch> Objects<A> {
         cost: usize,
         kernel: usize,
         make: impl FnOnce(ObjectId) -> Option<Object<A>>,
-    ) -> Result<ObjectId, ChargeError> {
+    ) -> Result<Handle, ChargeError> {
         let held = self.lock_budget(budget, meter).ok_or(ChargeError::NoMemory)?;
         if !self.take(budget, cost, kernel) {
             return Err(ChargeError::NoMemory);
@@ -672,7 +853,7 @@ impl<A: Arch> Objects<A> {
             return Err(ChargeError::NoMemory);
         };
         match self.place(Some(budget), object) {
-            Ok(id) => Ok(id),
+            Ok(id) => Ok(Handle::new(id)),
             Err(object) => {
                 drop(held);
                 // Frees its frames before they are refunded.
@@ -693,10 +874,10 @@ impl<A: Arch> Objects<A> {
         cost: usize,
         kernel: usize,
         object: Object<A>,
-    ) -> Result<ObjectId, ChargeError> {
+    ) -> Result<Handle, ChargeError> {
         let held = self.lock_budget(budget, meter).ok_or(ChargeError::NoMemory)?;
         match self.place(Some(budget), object) {
-            Ok(id) => Ok(id),
+            Ok(id) => Ok(Handle::new(id)),
             Err(object) => {
                 drop(held);
                 drop(object);
@@ -717,7 +898,7 @@ impl<A: Arch> Objects<A> {
         parent: ObjectId,
         pages: usize,
         share: impl FnOnce(usize, usize) -> usize,
-    ) -> Result<ObjectId, ChargeError> {
+    ) -> Result<Handle, ChargeError> {
         let _held = self.lock_budget(parent, meter).ok_or(ChargeError::NoMemory)?;
         let account = self.get(parent).and_then(Object::account).expect("locked");
         let share = share(account.left, account.kernel_left);
@@ -738,7 +919,7 @@ impl<A: Arch> Objects<A> {
                 // After the chunk the new budget may have needed, so that the
                 // split itself never fails for want of what it gives away.
                 self.grant_locked(parent, id, share);
-                Ok(id)
+                Ok(Handle::new(id))
             }
             Err(_) => {
                 self.put_back(parent, pages, 0);
@@ -779,7 +960,8 @@ impl<A: Arch> Objects<A> {
     /// The budget that paid for `id`, whose chunk it sits in; `None` for the
     /// kernel's own objects and for what is gone.
     pub fn owner(&self, id: ObjectId) -> Option<ObjectId> {
-        self.chunk(id.0 / PER_CHUNK)?.owner()
+        self.entry(id)?;
+        self.chunk(id.index() / PER_CHUNK)?.owner()
     }
 
     /// The objects `budget` paid for: the ones in its chunks, budgets split
@@ -798,7 +980,10 @@ impl<A: Arch> Objects<A> {
         .flat_map(|(number, chunk)| {
             (0..PER_CHUNK)
                 .filter(|&slot| chunk.entry(slot).is_some())
-                .map(move |slot| ObjectId(number * PER_CHUNK + slot))
+                .map(move |slot| {
+                    let place = chunk.entry(slot).expect("found above");
+                    ObjectId::new(number * PER_CHUNK + slot, place.generation)
+                })
         })
     }
 
@@ -875,7 +1060,9 @@ impl<A: Arch> Objects<A> {
     }
 
     fn entry(&self, id: ObjectId) -> Option<&Entry<A>> {
-        self.chunk(id.0 / PER_CHUNK)?.entry(id.0 % PER_CHUNK)
+        let entry = self.chunk(id.index() / PER_CHUNK)?.entry(id.index() % PER_CHUNK)?;
+        // A stale id: the object it named is gone, and another is in its place.
+        (entry.generation == id.generation()).then_some(entry)
     }
 
     /// The lock of budget `owner`, or of the kernel's chunks. `owner` must be
@@ -1001,9 +1188,12 @@ impl<A: Arch> Objects<A> {
         let chunk = self.chunk(number).expect("chunk just found");
         let slot = chunk.occupied.load(Acquire).trailing_ones() as usize;
         assert!(slot < PER_CHUNK, "a chunk with room is full");
+        let generation = self.new_generation();
         let entry = Entry {
             object,
-            references: AtomicUsize::new(0),
+            generation,
+            // The one `Handle` the caller is given counts for it.
+            references: AtomicUsize::new(1),
             room: AtomicU32::new(NO_CHUNK),
             chunks: AtomicU32::new(NO_CHUNK),
             lock: SpinLock::new(()),
@@ -1012,7 +1202,7 @@ impl<A: Arch> Objects<A> {
         // and only a holder of the owner's lock, as the caller is, writes it.
         unsafe { (*chunk.places[slot].get()).write(entry) };
         chunk.occupied.fetch_or(1 << slot, AcqRel);
-        Ok(ObjectId(number * PER_CHUNK + slot))
+        Ok(ObjectId::new(number * PER_CHUNK + slot, generation))
     }
 
     /// A new, empty chunk, paid for by `owner`, which it keeps a reference to.
@@ -1042,7 +1232,7 @@ impl<A: Arch> Objects<A> {
         // anyone else look.
         unsafe {
             (&raw mut (*at).occupied).write(AtomicU64::new(0));
-            (&raw mut (*at).owner).write(owner.map_or(NO_OWNER, |b| b.0));
+            (&raw mut (*at).owner).write(owner.unwrap_or(NO_OWNER));
             (&raw mut (*at).next).write(AtomicU32::new(NO_CHUNK));
             (&raw mut (*at).previous).write(AtomicU32::new(NO_CHUNK));
         }
@@ -1050,7 +1240,7 @@ impl<A: Arch> Objects<A> {
         // The frame has no `Drop`; the tag holds it now.
         let _ = frame;
         if let Some(budget) = owner {
-            self.acquire(budget);
+            self.hold(budget);
             self.link(budget, number);
         }
         Some(number)
@@ -1125,5 +1315,66 @@ fn paid_by<A: Arch>(object: &Object<A>) -> Option<ObjectId> {
         Object::Memory { budget, .. } => *budget,
         Object::Budget { parent, .. } => *parent,
         _ => None,
+    }
+}
+
+/// What tests and the fuzzers use, written for objects counted by hand: an
+/// object that starts with no references, one reference at a time added and
+/// given back by id. Not in the kernel, where a count passes through a
+/// [`Handle`].
+#[cfg(any(test, feature = "fake"))]
+impl<A: Arch> Objects<A> {
+    /// As `create`, with no reference counted: the object stays until one is
+    /// counted (`acquire_id`) and given back.
+    pub fn create_unowned(&self, object: Object<A>) -> Option<ObjectId> {
+        self.create(object).map(|handle| self.forget_count(handle))
+    }
+
+    /// As `create_charged`, with no reference counted.
+    pub fn create_charged_unowned(
+        &self,
+        budget: ObjectId,
+        cost: usize,
+        kernel: usize,
+        make: impl FnOnce(ObjectId) -> Option<Object<A>>,
+    ) -> Result<ObjectId, ChargeError> {
+        self.create_charged(budget, cost, kernel, make)
+            .map(|handle| self.forget_count(handle))
+    }
+
+    /// As `split`, with no reference counted.
+    pub fn split_unowned(
+        &self,
+        parent: ObjectId,
+        pages: usize,
+        share: impl FnOnce(usize, usize) -> usize,
+    ) -> Result<ObjectId, ChargeError> {
+        self.split(None, parent, pages, share)
+            .map(|handle| self.forget_count(handle))
+    }
+
+    /// Gives up the count `handle` owns without giving it back: the object is
+    /// left with one reference fewer, possibly none.
+    pub fn forget_count(&self, handle: Handle) -> ObjectId {
+        let id = handle.keep();
+        self.entry(id).expect("just made").references.store(0, Relaxed);
+        id
+    }
+
+    /// Counts one reference, even to an object with none.
+    pub fn acquire_id(&self, id: ObjectId) {
+        let entry = self.entry(id).expect("no such object");
+        entry.references.fetch_add(1, Relaxed);
+    }
+
+    /// Gives back one reference. True if that destroyed the object.
+    pub fn release_id(&mut self, id: ObjectId) -> bool {
+        let handle = self.reclaim(id);
+        self.release(handle)
+    }
+
+    /// As `release_id`, for `&self`.
+    pub fn release_counted_id(&self, meter: Option<Meter>, id: ObjectId) -> bool {
+        self.release_counted(meter, self.reclaim(id))
     }
 }

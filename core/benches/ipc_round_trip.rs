@@ -70,8 +70,8 @@ fn main() {
     let world = World::new(2048);
     let scheduler = Box::new(Scheduler::<Fake>::new());
     let keep = |object| {
-        let id = scheduler.create(object);
-        scheduler.global().objects.acquire(id);
+        let id = scheduler.create_unowned(object);
+        scheduler.global().objects.acquire_id(id);
         id
     };
     let endpoint = keep(Object::endpoint());

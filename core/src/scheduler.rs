@@ -68,7 +68,7 @@ use crate::ipc::{
 use crate::metrics::{self, Cores, Metrics, Millis};
 use crate::mm::{Kind as Access, PAGE};
 use crate::name::Name;
-use crate::object::{ChargeError, Meter, Object, Objects, Slot};
+use crate::object::{ChargeError, Handle, Meter, Object, Objects, Slot};
 use crate::slots::Slots;
 use crate::space::{AddressSpace, MapError, USER_BASE, USER_END};
 use crate::sync::atomic::Ordering::{AcqRel, Acquire, Relaxed, Release};
@@ -1088,10 +1088,28 @@ impl<H: Host> Scheduler<H> {
         }
     }
 
-    /// The kernel's own object, made at boot; running out of memory then is fatal.
-    pub fn create(&self, object: Object<H>) -> ObjectId {
+    /// The kernel's own object, made at boot; running out of memory then is
+    /// fatal. The [`Handle`] is the boot code's reference, which it gives back
+    /// with `release` once what it made is counted by what holds it.
+    pub fn create(&self, object: Object<H>) -> Handle {
         let mut slow = self.lock_slow(None);
         slow.view().create(object)
+    }
+
+    /// Gives back the reference a [`Handle`] from `create` owns.
+    pub fn release(&self, handle: Handle) {
+        let mut slow = self.lock_slow(None);
+        slow.view().release(handle.keep());
+    }
+
+    /// As `create`, for tests and the fuzzers: with no reference counted, as
+    /// objects were before handles (`Objects::create_unowned`).
+    #[cfg(any(test, feature = "fake"))]
+    pub fn create_unowned(&self, object: Object<H>) -> ObjectId {
+        let handle = self.create(object);
+        let id = handle.id();
+        self.global().objects.forget_count(handle);
+        id
     }
 
     /// Makes a domain that loads `image`, gives it `capabilities` in its first
@@ -1158,7 +1176,7 @@ impl<H: Host> Scheduler<H> {
         let mut locked = slow.view();
         let source = locked.tables[from].get(slot).expect("a capability to give");
         let capability = source.derive(self.next_id(), keep);
-        locked.g.objects.acquire(source.object);
+        locked.g.objects.hold(source.object);
         locked.note_received(&capability);
         let parent = slot_place(from, slot as usize);
         let there = (0..cap::SLOTS as u64)
@@ -2691,7 +2709,7 @@ impl<H: Host> Locked<'_, '_, H> {
         Some(self.capability_at(self.g.tree.at(parent)?)?.id)
     }
 
-    fn new_capability(&mut self, object: ObjectId, rights: Rights) -> Capability {
+    fn new_capability(&mut self, object: Handle, rights: Rights) -> Capability {
         self.s.new_capability(self.g, object, rights)
     }
 
@@ -2714,7 +2732,7 @@ impl<H: Host> Locked<'_, '_, H> {
     }
 
     /// The kernel's own object, made at boot; running out of memory then is fatal.
-    fn create(&mut self, mut object: Object<H>) -> ObjectId {
+    fn create(&mut self, mut object: Object<H>) -> Handle {
         assert!(self.assign_slot(&mut object), "too many kernel objects");
         let ipc = object.ipc();
         match self.g.objects.create(object) {
@@ -2760,7 +2778,7 @@ impl<H: Host> Locked<'_, '_, H> {
         for (object, rights, badge) in capabilities {
             let capability = Capability {
                 badge,
-                ..self.new_capability(object, rights)
+                ..self.new_capability(self.g.objects.retain(object), rights)
             };
             self.note_received(&capability);
             // The kernel places a program's first capabilities in slots 0 up
@@ -2770,7 +2788,7 @@ impl<H: Host> Locked<'_, '_, H> {
             self.install_at(domain, slot, capability, None)
                 .expect("checked above");
         }
-        let capability = self.new_capability(budget, rights::SPEND);
+        let capability = self.new_capability(self.g.objects.retain(budget), rights::SPEND);
         self.install_at(domain, BUDGET_SLOT, capability, None)
             .expect("checked above");
         let root = space.root();
@@ -2782,7 +2800,7 @@ impl<H: Host> Locked<'_, '_, H> {
         // A new use of the slot: stale references to its last thread (a
         // `park` or a deadline that was still on its way) stop matching.
         let generation = self.new_thread(thread, domain, root, core, budget);
-        self.g.objects.acquire(budget);
+        self.g.objects.hold(budget);
         self.s.metrics.thread_started(thread, generation);
         let mut record = self.s.thread(thread);
         record.context = Some(H::new_context(entry, STACK_TOP, argument));
@@ -2822,9 +2840,9 @@ impl<H: Host> Locked<'_, '_, H> {
         charged: usize,
         object: Option<ObjectId>,
     ) {
-        self.g.objects.acquire(budget);
+        self.g.objects.hold(budget);
         if let Some(object) = object {
-            self.g.objects.acquire(object);
+            self.g.objects.hold(object);
         }
         self.g.domain_generation[d] += 1;
         self.g.domains[d] = Some(DomainState {
@@ -3210,7 +3228,7 @@ impl<H: Host> Locked<'_, '_, H> {
                 return Err(status);
             }
         };
-        self.install_domain(e, name, budget, space, charged, Some(object));
+        self.install_domain(e, name, budget, space, charged, Some(object.id()));
         let capability = self.new_capability(object, rights::CONTROL | rights::READ);
         // The destination is free (checked above), so this cannot fail.
         self.install_at(d, destination, capability, None)?;
@@ -3231,7 +3249,7 @@ impl<H: Host> Locked<'_, '_, H> {
             return Err(status::OCCUPIED);
         }
         let capability = self.derived(d, here, keep, badge)?;
-        self.g.objects.acquire(capability.object);
+        self.g.objects.hold(capability.object);
         self.note_received(&capability);
         // `derived` found `here` in the table.
         let parent = slot_place(d, here as usize);
@@ -3298,7 +3316,7 @@ impl<H: Host> Locked<'_, '_, H> {
         let core = s.thread(thread).last_core;
         self.new_thread(thread, e, root, core, budget);
         s.thread(thread).state = State::Stopped;
-        self.g.objects.acquire(budget);
+        self.g.objects.hold(budget);
         s.metrics.thread_started(thread, generation);
         DONE
     }
@@ -3469,7 +3487,7 @@ impl<H: Host> Locked<'_, '_, H> {
             } else {
                 // A dead one arrives dead: there is nothing to hold.
                 if source.kind != Kind::Dead {
-                    self.g.objects.acquire(source.object);
+                    self.g.objects.hold(source.object);
                 }
                 let derived = source.derive(self.s.next_id(), transfer.rights);
                 self.note_received(&derived);
@@ -3609,7 +3627,7 @@ impl<H: Host> Locked<'_, '_, H> {
             object: capability.object,
             tie,
         });
-        self.g.objects.acquire(capability.object);
+        self.g.objects.hold(capability.object);
         DONE
     }
 
@@ -3635,7 +3653,7 @@ impl<H: Host> Locked<'_, '_, H> {
         };
         let capability = self.derived(d, slot, keep, badge)?;
         let destination = destination.expect("a reply was refused by `derived`");
-        self.g.objects.acquire(capability.object);
+        self.g.objects.hold(capability.object);
         // The destination is free (checked above): the insertion cannot fail.
         self.note_received(&capability);
         let parent = slot_place(d, slot as usize);
@@ -3680,7 +3698,7 @@ impl<H: Host> Locked<'_, '_, H> {
         cost: usize,
         kernel: usize,
         make: impl FnOnce(ObjectId) -> Option<Object<H>>,
-    ) -> Result<ObjectId, u64> {
+    ) -> Result<Handle, u64> {
         self.g.objects
             .create_charged(budget, cost, kernel, make)
             .map_err(|ChargeError::NoMemory| status::NO_MEMORY)
@@ -3892,7 +3910,8 @@ impl<H: Host> Locked<'_, '_, H> {
             Some(&Object::Context { thread, .. }) => thread,
             _ => None,
         };
-        if self.g.objects.release(object) {
+        let handle = self.g.objects.reclaim(object);
+        if self.g.objects.release(handle) {
             // Its last capability is gone: its thread is best-effort again.
             if let Some(thread) = bound {
                 self.unbind(thread, object);

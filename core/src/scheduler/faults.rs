@@ -417,7 +417,7 @@ impl<H: Host> Locked<'_, '_, H> {
             ipc_capability(&self.tables[d], endpoint, rights::SEND, Kind::Endpoint)?;
             let new = self.derived(d, endpoint, rights::SEND, badge)?;
             // Before the old one goes, which may be to the same endpoint.
-            self.g.objects.acquire(new.object);
+            self.g.objects.hold(new.object);
             Some(new)
         };
         let old = match thread {

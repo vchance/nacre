@@ -4,7 +4,7 @@ use crate::cap::{Capability, Error, Kind, ObjectId, Rights, SLOTS, Table, rights
 
 fn capability(id: u64, rights: Rights) -> Capability {
     Capability {
-        object: ObjectId(id as usize),
+        object: ObjectId::new(id as usize, 1),
         rights,
         id,
         badge: 0,

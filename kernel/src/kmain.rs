@@ -7,6 +7,7 @@ use core::sync::atomic::{AtomicBool, AtomicUsize};
 
 use crate::arch;
 use nacre_core::cap::{ObjectId, Rights, rights};
+use nacre_core::object::Handle;
 use nacre_core::metrics::{LOCK_KINDS, LockTotals, Metrics, lock_kind_name};
 use nacre_core::sync::HeldStack;
 
@@ -257,30 +258,38 @@ fn start_root(scheduler: &Scheduler) {
     for (to, word) in bytes.chunks_exact_mut(8).zip(info) {
         to.copy_from_slice(&word.to_le_bytes());
     }
-    let capabilities: [(ObjectId, Rights, u64); COUNT + IMAGE_SLOTS] =
-        core::array::from_fn(|slot| {
-            if slot == CONTROL_SLOT {
-                // The authority to ask for devices: there is one.
-                return (scheduler.create(Object::DeviceControl), rights::CONTROL, 0);
-            }
-            let bytes: &[u8] = match slot {
-                INFO_SLOT => &bytes,
-                // An entry with nothing in it is not listed; its slot holds
-                // a page of zeroes, so that there is no hole.
-                _ => Some(images[slot - IMAGE_SLOTS].1).filter(|b| !b.is_empty()).unwrap_or(&[0]),
-            };
-            let object =
-                Object::memory_holding(bytes).expect("out of memory for the boot images");
-            (scheduler.create(object), rights::READ, 0)
-        });
+    // The boot code's own references, given back once the program has counted
+    // what it was given.
+    let handles: [Handle; COUNT + IMAGE_SLOTS] = core::array::from_fn(|slot| {
+        if slot == CONTROL_SLOT {
+            // The authority to ask for devices: there is one.
+            return scheduler.create(Object::DeviceControl);
+        }
+        let bytes: &[u8] = match slot {
+            INFO_SLOT => &bytes,
+            // An entry with nothing in it is not listed; its slot holds
+            // a page of zeroes, so that there is no hole.
+            _ => Some(images[slot - IMAGE_SLOTS].1).filter(|b| !b.is_empty()).unwrap_or(&[0]),
+        };
+        let object = Object::memory_holding(bytes).expect("out of memory for the boot images");
+        scheduler.create(object)
+    });
+    let capabilities: [(ObjectId, Rights, u64); COUNT + IMAGE_SLOTS] = core::array::from_fn(|slot| {
+        let rights = if slot == CONTROL_SLOT { rights::CONTROL } else { rights::READ };
+        (handles[slot].id(), rights, 0)
+    });
     // After the boot objects, which took their frames from the pool.
     let budget = scheduler.create(nacre_core::scheduler::root_budget(
         frames::free_count(),
         frames::KERNEL.free_count(),
     ));
-    if let Err(error) = scheduler.spawn("root", programs::ROOT, 0, &capabilities, budget) {
+    if let Err(error) = scheduler.spawn("root", programs::ROOT, 0, &capabilities, budget.id()) {
         let _ = writeln!(arch::Console, "[kernel] could not start root: {error}");
     }
+    for handle in handles {
+        scheduler.release(handle);
+    }
+    scheduler.release(budget);
 }
 
 /// The kernel's half maps no sandbox memory (`docs/no-direct-map.md`): a frame

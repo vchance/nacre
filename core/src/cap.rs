@@ -13,13 +13,41 @@ pub type Rights = u64;
 /// Rights bits, from the `abi` crate that the `user` library shares.
 pub use abi::rights;
 
+/// A **weak** name for an object: its place and the generation of the object
+/// that was put there. Copying one counts nothing and keeps nothing alive; an
+/// id whose object is gone, even if another has taken its place since, finds
+/// nothing (`Objects::get` and the rest check the generation). The count that
+/// keeps an object alive is held by a capability, a mapping or a chunk, and
+/// passes through a [`Handle`](crate::object::Handle) when it is made or given
+/// back (`object.rs`, "References").
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct ObjectId(pub usize);
+pub struct ObjectId {
+    index: u32,
+    generation: u32,
+}
+
+impl ObjectId {
+    /// The id of the object in place `index` made in `generation`.
+    pub(crate) const fn new(index: usize, generation: u32) -> Self {
+        assert!(index <= u32::MAX as usize);
+        ObjectId { index: index as u32, generation }
+    }
+
+    /// Its place: the chunk number times `PER_CHUNK`, plus the place in the chunk.
+    pub const fn index(self) -> usize {
+        self.index as usize
+    }
+
+    /// The generation of the object it names, never 0.
+    pub const fn generation(self) -> u32 {
+        self.generation
+    }
+}
 
 /// The object of a capability whose object was destroyed. No object ever has
-/// this number, so a destroyed object's number can be used again at once without
-/// any capability left naming the newcomer.
-pub const DEAD: ObjectId = ObjectId(usize::MAX);
+/// this place (and none has generation 0), so a destroyed object's place can be
+/// used again at once without any capability left naming the newcomer.
+pub const DEAD: ObjectId = ObjectId::new(u32::MAX as usize, 0);
 
 /// What a capability names, as far as the IPC path needs to know without
 /// looking the object up: the one lock that protects an IPC object is found

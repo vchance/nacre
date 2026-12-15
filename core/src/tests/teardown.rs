@@ -628,7 +628,7 @@ fn a_stale_capability_never_names_what_takes_its_number() {
     for _ in 0..8 {
         let other = w.ok(call::SPLIT, [B, 4, 0, 0]);
         let new = w.create(other, ENDPOINT);
-        if w.rig.object_in(w.p, new) == Some(number) {
+        if w.rig.object_in(w.p, new).map(ObjectId::index) == Some(number.index()) {
             reused = Some(new);
             break;
         }
@@ -639,7 +639,8 @@ fn a_stale_capability_never_names_what_takes_its_number() {
     // Deleting the stale one takes nothing from the new one.
     w.ok(call::DELETE, [old, 0, 0, 0]);
     let copy = w.ok(call::DERIVE, [new, rights::ALL, 0, 0]);
-    assert!(w.rig.exists(number));
+    assert!(!w.rig.exists(number), "the old id finds nothing in the new one's place");
+    assert!(w.rig.exists(w.rig.object_in(w.p, new).unwrap()));
     w.ok(call::DELETE, [copy, 0, 0, 0]);
     w.rig.check();
 }

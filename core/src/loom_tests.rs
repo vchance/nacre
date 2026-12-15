@@ -1242,8 +1242,8 @@ fn world() -> (Arc<Sched>, ObjectId, ObjectId) {
     // These models check what the kernel does under its locks, not the lock:
     // see `blocking_locks`.
     let s = blocking_locks(|| Arc::new(Sched::new()));
-    let budget = s.create(Object::budget(1_000, 1_000));
-    let endpoint = s.create(Object::endpoint());
+    let budget = s.create_unowned(Object::budget(1_000, 1_000));
+    let endpoint = s.create_unowned(Object::endpoint());
     (s, budget, endpoint)
 }
 
@@ -1259,7 +1259,7 @@ fn call_against_deletion(server_waits: bool) {
     let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     check_big(move || {
         let (s, budget, endpoint) = world();
-        let reply = s.create(Object::reply());
+        let reply = s.create_unowned(Object::reply());
         let m = s.spawn_bare("m", &[(endpoint, rights::ALL)], budget).unwrap();
         let c = s.spawn_bare("c", &[], budget).unwrap();
         let srv = s.spawn_bare("s", &[(reply, 0)], budget).unwrap();
@@ -1341,7 +1341,7 @@ fn call_against_server_end(server_waits: bool) {
     let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     check_big(move || {
         let (s, budget, endpoint) = world();
-        let reply = s.create(Object::reply());
+        let reply = s.create_unowned(Object::reply());
         let c = s.spawn_bare("c", &[(endpoint, rights::SEND)], budget).unwrap();
         let srv = s.spawn_bare("s", &[(endpoint, rights::RECEIVE), (reply, 0)], budget)
             .unwrap();
@@ -1397,7 +1397,7 @@ fn loom_a_deadline_racing_the_close_of_the_endpoint() {
     let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     check_big(|| {
         let (s, budget, endpoint) = world();
-        let reply = s.create(Object::reply());
+        let reply = s.create_unowned(Object::reply());
         let c = s.spawn_bare("c", &[(endpoint, rights::SEND)], budget).unwrap();
         let srv = s.spawn_bare("s", &[(endpoint, rights::RECEIVE), (reply, 0)], budget)
             .unwrap();
@@ -1431,7 +1431,7 @@ fn loom_a_reply_racing_the_callers_deadline_on_another_core() {
     let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     check_big(|| {
         let (s, budget, endpoint) = world();
-        let reply = s.create(Object::reply());
+        let reply = s.create_unowned(Object::reply());
         let c = s.spawn_bare("c", &[(endpoint, rights::SEND)], budget).unwrap();
         let srv = s.spawn_bare("s", &[(endpoint, rights::RECEIVE), (reply, 0)], budget)
             .unwrap();
@@ -1486,8 +1486,8 @@ fn loom_a_signal_racing_a_wait_on_two_cores() {
     check_big(|| {
         machine::reset();
         let s = blocking_locks(|| Arc::new(Sched::new()));
-        let budget = s.create(Object::budget(1_000, 1_000));
-        let notification = s.create(Object::notification());
+        let budget = s.create_unowned(Object::budget(1_000, 1_000));
+        let notification = s.create_unowned(Object::notification());
         let a = s.spawn_bare("a", &[(notification, rights::SIGNAL)], budget).unwrap();
         let b = s.spawn_bare("b", &[(notification, rights::WAIT)], budget).unwrap();
         RUNS.lock().unwrap().clear();
@@ -1533,7 +1533,7 @@ fn loom_two_senders_on_one_endpoint() {
     let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     check_big(|| {
         let (s, budget, endpoint) = world();
-        let reply = s.create(Object::reply());
+        let reply = s.create_unowned(Object::reply());
         let c1 = s.spawn_bare("c1", &[(endpoint, rights::SEND)], budget).unwrap();
         let c2 = s.spawn_bare("c2", &[(endpoint, rights::SEND)], budget).unwrap();
         let srv = s.spawn_bare("s", &[(endpoint, rights::RECEIVE), (reply, 0)], budget)
@@ -1594,7 +1594,7 @@ fn loom_a_deadline_racing_the_receive_that_takes_the_call() {
     let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     check_big(|| {
         let (s, budget, endpoint) = world();
-        let reply = s.create(Object::reply());
+        let reply = s.create_unowned(Object::reply());
         let c = s.spawn_bare("c", &[(endpoint, rights::SEND)], budget).unwrap();
         let srv = s.spawn_bare("s", &[(endpoint, rights::RECEIVE), (reply, 0)], budget)
             .unwrap();
@@ -1653,7 +1653,7 @@ fn loom_a_same_core_call_racing_a_call_from_another_core() {
     let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     check_big(|| {
         let (s, budget, endpoint) = world();
-        let reply = s.create(Object::reply());
+        let reply = s.create_unowned(Object::reply());
         let c1 = s.spawn_bare("c1", &[(endpoint, rights::SEND)], budget).unwrap();
         let c2 = s.spawn_bare("c2", &[(endpoint, rights::SEND)], budget).unwrap();
         let srv = s.spawn_bare("s", &[(endpoint, rights::RECEIVE), (reply, 0)], budget)
@@ -1704,7 +1704,7 @@ fn loom_a_same_core_reply_receive_racing_a_call_from_another_core() {
     let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     check_big(|| {
         let (s, budget, endpoint) = world();
-        let reply = s.create(Object::reply());
+        let reply = s.create_unowned(Object::reply());
         let c1 = s.spawn_bare("c1", &[(endpoint, rights::SEND)], budget).unwrap();
         let c2 = s.spawn_bare("c2", &[(endpoint, rights::SEND)], budget).unwrap();
         let srv = s.spawn_bare("s", &[(endpoint, rights::RECEIVE), (reply, 0)], budget)
@@ -1761,7 +1761,7 @@ fn loom_a_same_core_call_racing_the_receivers_deadline() {
     let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     check_big(|| {
         let (s, budget, endpoint) = world();
-        let reply = s.create(Object::reply());
+        let reply = s.create_unowned(Object::reply());
         let c = s.spawn_bare("c", &[(endpoint, rights::SEND)], budget).unwrap();
         let srv = s.spawn_bare("s", &[(endpoint, rights::RECEIVE), (reply, 0)], budget)
             .unwrap();
@@ -1808,7 +1808,7 @@ fn loom_a_same_core_reply_receive_racing_the_callers_deadline() {
     let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     check_big(|| {
         let (s, budget, endpoint) = world();
-        let reply = s.create(Object::reply());
+        let reply = s.create_unowned(Object::reply());
         let c = s.spawn_bare("c", &[(endpoint, rights::SEND)], budget).unwrap();
         let srv = s.spawn_bare("s", &[(endpoint, rights::RECEIVE), (reply, 0)], budget)
             .unwrap();
@@ -1858,7 +1858,7 @@ fn loom_a_same_core_reply_receive_racing_the_deletion_of_its_endpoint() {
     let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     check_big(|| {
         let (s, budget, endpoint) = world();
-        let reply = s.create(Object::reply());
+        let reply = s.create_unowned(Object::reply());
         let m = s.spawn_bare("m", &[(endpoint, rights::ALL)], budget).unwrap();
         let c = s.spawn_bare("c", &[], budget).unwrap();
         let srv = s.spawn_bare("s", &[(reply, 0)], budget).unwrap();
@@ -1945,7 +1945,7 @@ fn loom_a_stop_racing_the_targets_own_call_on_another_core() {
     let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     check_big(|| {
         let (s, budget, _) = world();
-        let notification = s.create(Object::notification());
+        let notification = s.create_unowned(Object::notification());
         let (m, t, cap) = two_threads(&s, budget, notification);
         let target = {
             let s = s.clone();
@@ -1988,7 +1988,7 @@ fn loom_the_end_of_a_domain_racing_a_thread_that_finishes_on_another_core() {
     let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     check_big(|| {
         let (s, budget, _) = world();
-        let notification = s.create(Object::notification());
+        let notification = s.create_unowned(Object::notification());
         let (m, t, _) = two_threads(&s, budget, notification);
         let d = s.domain_of(m);
         let other = {
@@ -2041,7 +2041,7 @@ fn end_against(into: fn(u64, u64, u64) -> (u64, [u64; 4])) {
     let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     check_big(move || {
         let (s, budget, _) = world();
-        let notification = s.create(Object::notification());
+        let notification = s.create_unowned(Object::notification());
         let (m, t, _) = two_threads(&s, budget, notification);
         let b = crate::scheduler::BUDGET_SLOT as u64;
         let child = made(&s, m, call::DOMAIN_CREATE, [b, 0, 0, 0]);
@@ -2098,7 +2098,7 @@ fn destroy_against(into: fn(u64, u64, u64) -> (u64, [u64; 4])) {
     let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     check_big_shallow(move || {
         let (s, budget, _) = world();
-        let notification = s.create(Object::notification());
+        let notification = s.create_unowned(Object::notification());
         let (m, t, _) = two_threads(&s, budget, notification);
         let b = crate::scheduler::BUDGET_SLOT as u64;
         let sub = made(&s, m, call::SPLIT, [b, 40, 0, 0]);
@@ -2245,8 +2245,8 @@ const LINE_SLOT: u64 = FRESH_FROM;
 /// it to a driver `d`, which binds it to its notification.
 fn bound_line() -> (Arc<Sched>, usize, usize) {
     let (s, budget, _) = world();
-    let control = s.create(Object::DeviceControl);
-    let notification = s.create(Object::notification());
+    let control = s.create_unowned(Object::DeviceControl);
+    let notification = s.create_unowned(Object::notification());
     let m = s.spawn_bare("m", &[(control, rights::CONTROL)], budget).unwrap();
     let d = s
         .spawn_bare("d", &[(notification, rights::SIGNAL | rights::WAIT)], budget)
@@ -2360,7 +2360,7 @@ fn answer_against_domain_end(label: u32) {
     let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     check_big(move || {
         let (s, budget, endpoint) = world();
-        let reply = s.create(Object::reply());
+        let reply = s.create_unowned(Object::reply());
         let (m, t, srv, child) = handled(&s, budget, endpoint, reply);
         faults(&s, t);
         let got = syscall(&s, srv, 1, call::RECEIVE, receive(1, 0, NEVER));
@@ -2409,7 +2409,7 @@ fn delivery_against_closure(server_waits: bool) {
     let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     check_big(move || {
         let (s, budget, endpoint) = world();
-        let reply = s.create(Object::reply());
+        let reply = s.create_unowned(Object::reply());
         let (_, t, srv, _) = handled(&s, budget, endpoint, reply);
         if server_waits {
             let waiting = syscall(&s, srv, 0, call::RECEIVE, receive(1, 0, NEVER));
@@ -2459,8 +2459,8 @@ fn revocation_against_transfer(moving: bool) {
     let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     check_big(move || {
         let (s, budget, endpoint) = world();
-        let notification = s.create(Object::notification());
-        let reply = s.create(Object::reply());
+        let notification = s.create_unowned(Object::notification());
+        let reply = s.create_unowned(Object::reply());
         let m = s.spawn_bare("m", &[(notification, rights::ALL)], budget).unwrap();
         let from = s.spawn_bare("x", &[(endpoint, rights::SEND | rights::GRANT)], budget).unwrap();
         let to = s
@@ -2509,7 +2509,7 @@ fn loom_a_revocation_racing_the_use_of_what_it_revokes() {
     let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     check_big(|| {
         let (s, budget, _) = world();
-        let notification = s.create(Object::notification());
+        let notification = s.create_unowned(Object::notification());
         let m = s.spawn_bare("m", &[(notification, rights::ALL)], budget).unwrap();
         let x = s.spawn_bare("x", &[], budget).unwrap();
         let lent = s.give(s.domain_of(m), 0, s.domain_of(x), rights::ALL);
@@ -2547,7 +2547,7 @@ fn loom_a_revocation_racing_the_teardown_of_a_holders_budget() {
     let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     check_big(|| {
         let (s, budget, _) = world();
-        let notification = s.create(Object::notification());
+        let notification = s.create_unowned(Object::notification());
         let m = s.spawn_bare("m", &[(notification, rights::ALL)], budget).unwrap();
         let other = s.spawn_bare("o", &[], budget).unwrap();
         let slot = made(&s, other, call::SPLIT, [abi::BUDGET_SLOT as u64, 100, 0, 0]);
@@ -2820,7 +2820,7 @@ fn loom_two_allocations_into_one_domain() {
     let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     check_big_shallow(|| {
         let (s, budget, _) = world();
-        let notification = s.create(Object::notification());
+        let notification = s.create_unowned(Object::notification());
         let (m, t, _) = two_threads(&s, budget, notification);
         let b = crate::scheduler::BUDGET_SLOT as u64;
         let before = s.global().objects.left(budget);
@@ -2855,13 +2855,13 @@ fn loom_the_last_reference_dropped_racing_a_lookup_of_a_sibling() {
         let objects = blocking_locks(|| {
             Arc::new(crate::object::Objects::<LoomHost>::new())
         });
-        let budget = objects.create(Object::budget(20, 20)).unwrap();
-        objects.acquire(budget);
+        let budget = objects.create_unowned(Object::budget(20, 20)).unwrap();
+        objects.acquire_id(budget);
         let make = || {
             let id = objects
-                .create_charged(budget, 0, 0, |_| Some(Object::endpoint()))
+                .create_charged_unowned(budget, 0, 0, |_| Some(Object::endpoint()))
                 .unwrap();
-            objects.acquire(id);
+            objects.acquire_id(id);
             id
         };
         let (a, b) = (make(), make());
@@ -2870,20 +2870,58 @@ fn loom_the_last_reference_dropped_racing_a_lookup_of_a_sibling() {
             spawn_big(move || {
                 CORE.with(|c| c.set(1));
                 assert!(objects.get(b).is_some(), "a sibling that is not being dropped");
-                objects.acquire(b);
-                assert!(!objects.release_counted(None, b));
+                objects.acquire_id(b);
+                assert!(!objects.release_counted_id(None, b));
                 assert!(objects.get(b).is_some());
             })
         };
-        assert!(objects.release_counted(None, a));
+        assert!(objects.release_counted_id(None, a));
         other.join().unwrap();
         assert!(objects.get(a).is_none());
         assert_eq!(objects.references(b), 1);
         // The chunk still has b: one page for it, and the budget's reference.
         assert_eq!(objects.left(budget), 19);
-        assert!(objects.release_counted(None, b));
+        assert!(objects.release_counted_id(None, b));
         assert_eq!(objects.left(budget), 20);
         assert_eq!(objects.chunks_paid_by(budget), 0);
+    });
+}
+
+/// An id whose object is gone, looked up on one core while another makes an
+/// object in the place it had: the old id finds nothing in whatever order the
+/// two run (the generation is written before the place is seen), and the
+/// newcomer is found whole through its own.
+#[test]
+fn loom_a_stale_id_finds_nothing_while_its_place_is_filled_again() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    check_big_shallow(|| {
+        machine::reset();
+        let objects = blocking_locks(|| {
+            Arc::new(crate::object::Objects::<LoomHost>::new())
+        });
+        let budget = objects.create_unowned(Object::budget(20, 20)).unwrap();
+        objects.acquire_id(budget);
+        let first = objects
+            .create_charged(budget, 0, 0, |_| Some(Object::endpoint()))
+            .unwrap();
+        let stale = first.id();
+        assert!(objects.release_counted(None, first));
+        let other = {
+            let objects = objects.clone();
+            spawn_big(move || {
+                CORE.with(|c| c.set(1));
+                assert!(objects.get(stale).is_none(), "a stale id found an object");
+                assert_eq!(objects.references(stale), 0);
+            })
+        };
+        let new = objects
+            .create_charged(budget, 0, 0, |_| Some(Object::notification()))
+            .unwrap();
+        assert_ne!(new.id(), stale);
+        assert!(matches!(objects.view(&new), Object::Notification(_)));
+        other.join().unwrap();
+        assert!(objects.release_counted(None, new));
+        assert_eq!(objects.left(budget), 20);
     });
 }
 

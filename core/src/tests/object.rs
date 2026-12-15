@@ -17,7 +17,7 @@ fn a_memory_object_costs_its_pages_and_their_list() {
 fn charging_takes_pages_and_refusing_takes_none() {
     let _world = World::new(8);
     let objects = Objects::<Fake>::new();
-    let budget = objects.create(Obj::budget(10, 10)).unwrap();
+    let budget = objects.create_unowned(Obj::budget(10, 10)).unwrap();
     assert!(objects.charge(budget, 4, 0));
     assert_eq!(objects.left(budget), 6);
     assert!(!objects.charge(budget, 7, 0));
@@ -25,7 +25,7 @@ fn charging_takes_pages_and_refusing_takes_none() {
     objects.refund(budget, 4, 0);
     assert_eq!(objects.left(budget), 10);
     // Only budgets have anything left.
-    let endpoint = objects.create(Obj::endpoint()).unwrap();
+    let endpoint = objects.create_unowned(Obj::endpoint()).unwrap();
     assert_eq!(objects.left(endpoint), 0);
     assert!(!objects.charge(endpoint, 0, 0));
 }
@@ -34,12 +34,12 @@ fn charging_takes_pages_and_refusing_takes_none() {
 fn an_object_goes_when_its_last_reference_does() {
     let _world = World::new(8);
     let mut objects = Objects::<Fake>::new();
-    let id = objects.create(Obj::notification()).unwrap();
-    objects.acquire(id);
-    objects.acquire(id);
-    assert!(!objects.release(id));
+    let id = objects.create_unowned(Obj::notification()).unwrap();
+    objects.acquire_id(id);
+    objects.acquire_id(id);
+    assert!(!objects.release_id(id));
     assert!(objects.get(id).is_some());
-    assert!(objects.release(id));
+    assert!(objects.release_id(id));
     assert!(objects.get(id).is_none());
 }
 
@@ -47,17 +47,17 @@ fn an_object_goes_when_its_last_reference_does() {
 fn objects_are_not_limited_by_a_table_but_paid_for_in_chunks() {
     let world = World::new(64);
     let mut objects = Objects::<Fake>::new();
-    let budget = objects.create(Obj::budget(10, 10)).unwrap();
-    objects.acquire(budget);
+    let budget = objects.create_unowned(Obj::budget(10, 10)).unwrap();
+    objects.acquire_id(budget);
     let base = world.kernel_free_count();
     // Far more than the old fixed table held; each chunk costs a page.
     let count = 3 * PER_CHUNK + 1;
     let ids: Vec<_> = (0..count)
         .map(|_| {
             let id = objects
-                .create_charged(budget, 0, 0, |_| Some(Obj::endpoint()))
+                .create_charged_unowned(budget, 0, 0, |_| Some(Obj::endpoint()))
                 .unwrap();
-            objects.acquire(id);
+            objects.acquire_id(id);
             id
         })
         .collect();
@@ -65,7 +65,7 @@ fn objects_are_not_limited_by_a_table_but_paid_for_in_chunks() {
     assert_eq!(objects.left(budget), 6);
     assert_eq!(world.kernel_free_count(), base - 4);
     for id in ids {
-        assert!(objects.release(id));
+        assert!(objects.release_id(id));
     }
     assert_eq!(objects.chunks_paid_by(budget), 0);
     assert_eq!(objects.left(budget), 10);
@@ -76,13 +76,13 @@ fn objects_are_not_limited_by_a_table_but_paid_for_in_chunks() {
 fn one_budget_making_objects_cannot_stop_another() {
     let _world = World::new(64);
     let objects = Objects::<Fake>::new();
-    let greedy = objects.create(Obj::budget(3, 3)).unwrap();
-    let other = objects.create(Obj::budget(3, 3)).unwrap();
-    objects.acquire(greedy);
-    objects.acquire(other);
+    let greedy = objects.create_unowned(Obj::budget(3, 3)).unwrap();
+    let other = objects.create_unowned(Obj::budget(3, 3)).unwrap();
+    objects.acquire_id(greedy);
+    objects.acquire_id(other);
     let mut made = 0;
     while objects
-        .create_charged(greedy, 0, 0, |_| Some(Obj::endpoint()))
+        .create_charged_unowned(greedy, 0, 0, |_| Some(Obj::endpoint()))
         .is_ok()
     {
         made += 1;
@@ -92,7 +92,7 @@ fn one_budget_making_objects_cannot_stop_another() {
     assert_eq!(objects.left(greedy), 0);
     assert!(
         objects
-            .create_charged(other, 0, 0, |_| Some(Obj::endpoint()))
+            .create_charged_unowned(other, 0, 0, |_| Some(Obj::endpoint()))
             .is_ok()
     );
 }
@@ -101,13 +101,15 @@ fn one_budget_making_objects_cannot_stop_another() {
 fn chunks_and_their_ids_are_reused() {
     let world = World::new(64);
     let mut objects = Objects::<Fake>::new();
-    let first = objects.create(Obj::endpoint()).unwrap();
-    objects.acquire(first);
+    let first = objects.create_unowned(Obj::endpoint()).unwrap();
+    objects.acquire_id(first);
     let used = world.kernel_free_count();
-    assert!(objects.release(first));
+    assert!(objects.release_id(first));
     assert_eq!(objects.chunk_count(), 0);
-    let again = objects.create(Obj::endpoint()).unwrap();
-    assert_eq!(again, first);
+    let again = objects.create_unowned(Obj::endpoint()).unwrap();
+    // The place is the same; the object, and so its id, is not.
+    assert_eq!(again.index(), first.index());
+    assert_ne!(again, first);
     assert_eq!(world.kernel_free_count(), used);
 }
 
@@ -117,28 +119,28 @@ fn a_deep_chain_of_budgets_is_destroyed_without_recursion() {
     let world = World::with_pool(8, if cfg!(miri) { 600 } else { 4096 });
     let mut objects = Objects::<Fake>::new();
     let depth = if cfg!(miri) { 520 } else { 2000 };
-    let root = objects.create(Obj::budget(2 * depth + 10, 2 * depth + 10)).unwrap();
-    objects.acquire(root);
+    let root = objects.create_unowned(Obj::budget(2 * depth + 10, 2 * depth + 10)).unwrap();
+    objects.acquire_id(root);
     let mut chain = vec![root];
     for _ in 0..depth {
         let parent = *chain.last().unwrap();
         // Each costs what it holds, plus a chunk page in its parent.
         let pages = objects.left(parent) - 2;
         let child = objects
-            .create_charged(parent, pages, 0, |p| {
+            .create_charged_unowned(parent, pages, 0, |p| {
                 Some(Obj::child_budget(pages, p, 1))
             })
             .unwrap();
         objects.grant_kernel(parent, child, objects.kernel_left(parent).saturating_sub(1));
-        objects.acquire(child);
+        objects.acquire_id(child);
         chain.push(child);
     }
     // Let go of all but the root's own reference, deepest last, so the whole
     // chain goes at once when the deepest goes.
     for &id in &chain[1..chain.len() - 1] {
-        assert!(!objects.release(id));
+        assert!(!objects.release_id(id));
     }
-    assert!(objects.release(*chain.last().unwrap()));
+    assert!(objects.release_id(*chain.last().unwrap()));
     // Every chunk lived in a budget somewhere down the chain, and was paid for
     // by it, and given back when it went.
     let Account {
@@ -153,7 +155,7 @@ fn a_deep_chain_of_budgets_is_destroyed_without_recursion() {
     assert_eq!(total, 2 * depth + 10, "nothing but chunks was paid for");
     assert_eq!(kernel_total, 2 * depth + 10, "nor was a kernel page lost");
     assert_eq!(objects.chunks_paid_by(root), 0);
-    objects.release(root);
+    objects.release_id(root);
     assert_eq!(objects.chunk_count(), 0);
     assert_eq!(world.kernel_free_count() + objects.frames_used(), world.kernel_total());
 }
@@ -163,18 +165,18 @@ fn memory_charged_to_a_budget_is_refunded_when_it_goes() {
     let world = World::new(64);
     let base = world.kernel_free_count();
     let mut objects = Objects::<Fake>::new();
-    let budget = objects.create(Obj::budget(20, 20)).unwrap();
-    objects.acquire(budget);
+    let budget = objects.create_unowned(Obj::budget(20, 20)).unwrap();
+    objects.acquire_id(budget);
     let memory = objects
-        .create_charged(budget, Obj::memory_cost(5), 1, |b| Obj::memory(5, Some(b)))
+        .create_charged_unowned(budget, Obj::memory_cost(5), 1, |b| Obj::memory(5, Some(b)))
         .unwrap();
-    objects.acquire(memory);
+    objects.acquire_id(memory);
     // Five pages, their list, and a page for the chunk holding the object.
     assert_eq!(objects.left(budget), 13);
     // The list and the chunk are from the pool, the five pages are not.
     assert_eq!(objects.kernel_left(budget), 18);
     assert_eq!(objects.get(memory).unwrap().page_count(), 5);
-    assert!(objects.release(memory));
+    assert!(objects.release_id(memory));
     assert_eq!(objects.left(budget), 20);
     assert_eq!(objects.kernel_left(budget), 20);
     assert_eq!(objects.chunks_paid_by(budget), 0);
@@ -187,14 +189,14 @@ fn memory_charged_to_a_budget_is_refunded_when_it_goes() {
 fn creating_over_budget_or_out_of_memory_changes_nothing() {
     let world = World::new(8);
     let objects = Objects::<Fake>::new();
-    let budget = objects.create(Obj::budget(100, 100)).unwrap();
-    objects.acquire(budget);
+    let budget = objects.create_unowned(Obj::budget(100, 100)).unwrap();
+    objects.acquire_id(budget);
     let base = (world.free_count(), world.kernel_free_count());
     // Over the budget.
-    let over = objects.create_charged(budget, 101, 0, |_| unreachable!());
+    let over = objects.create_charged_unowned(budget, 101, 0, |_| unreachable!());
     assert_eq!(over, Err(ChargeError::NoMemory));
     // Within it, but the machine has too little.
-    let big = objects.create_charged(budget, 50, 1, |b| Obj::memory(50, Some(b)));
+    let big = objects.create_charged_unowned(budget, 50, 1, |b| Obj::memory(50, Some(b)));
     assert_eq!(big, Err(ChargeError::NoMemory));
     assert_eq!(objects.left(budget), 100);
     assert_eq!((world.free_count(), world.kernel_free_count()), base);
@@ -204,13 +206,13 @@ fn creating_over_budget_or_out_of_memory_changes_nothing() {
 fn no_memory_for_a_chunk_refunds_the_charge() {
     let world = World::new(8);
     let objects = Objects::<Fake>::new();
-    let budget = objects.create(Obj::budget(10, 10)).unwrap();
-    objects.acquire(budget);
+    let budget = objects.create_unowned(Obj::budget(10, 10)).unwrap();
+    objects.acquire_id(budget);
     let mut hog = Vec::new();
     while world.kernel_free_count() > 0 {
-        hog.push(objects.create(Obj::memory(0, None).unwrap()).unwrap());
+        hog.push(objects.create_unowned(Obj::memory(0, None).unwrap()).unwrap());
     }
-    let result = objects.create_charged(budget, 3, 0, |_| Some(Obj::endpoint()));
+    let result = objects.create_charged_unowned(budget, 3, 0, |_| Some(Obj::endpoint()));
     assert_eq!(result, Err(ChargeError::NoMemory));
     assert_eq!(objects.left(budget), 10);
 }
@@ -220,10 +222,10 @@ fn no_memory_for_a_chunk_refunds_the_charge() {
 fn destroying_a_budget_with_pages_out_is_a_bug() {
     let _world = World::new(8);
     let mut objects = Objects::<Fake>::new();
-    let budget = objects.create(Obj::budget(10, 10)).unwrap();
-    objects.acquire(budget);
+    let budget = objects.create_unowned(Obj::budget(10, 10)).unwrap();
+    objects.acquire_id(budget);
     assert!(objects.charge(budget, 1, 0));
-    objects.release(budget);
+    objects.release_id(budget);
 }
 
 /// What the model knows of an object: the budget that paid for it, and how
@@ -273,8 +275,8 @@ proptest! {
                 Op::Budget(pages) => {
                     // Less of the pool than pages, as a real root has.
                     let kernel = pages / 3;
-                    if let Some(id) = objects.create(Obj::budget(pages, kernel)) {
-                        objects.acquire(id);
+                    if let Some(id) = objects.create_unowned(Obj::budget(pages, kernel)) {
+                        objects.acquire_id(id);
                         made.push(Made { id, paid_by: None, cost: pages, kernel, budget: true, handles: 1 });
                     }
                 }
@@ -285,14 +287,14 @@ proptest! {
                     let cost = if split { pages } else { Obj::memory_cost(pages) };
                     let kernel = if split { 0 } else { Obj::MEMORY_KERNEL };
                     let before = (objects.left(from), objects.kernel_left(from));
-                    let result = objects.create_charged(from, cost, kernel, |parent| if split {
+                    let result = objects.create_charged_unowned(from, cost, kernel, |parent| if split {
                         Some(Obj::child_budget(pages, parent, 1))
                     } else {
                         Obj::memory(pages, Some(parent))
                     });
                     match result {
                         Ok(id) => {
-                            objects.acquire(id);
+                            objects.acquire_id(id);
                             // A chunk may have been paid for too.
                             let chunk = before.0 - objects.left(from) - cost;
                             prop_assert!(chunk <= 1);
@@ -318,7 +320,7 @@ proptest! {
                     if !held.is_empty() {
                         let i = held[n % held.len()];
                         made[i].handles -= 1;
-                        objects.release(made[i].id);
+                        objects.release_id(made[i].id);
                         // Ids are reused, so forget what has gone before more is made.
                         made.retain(|m| objects.get(m.id).is_some());
                     }
@@ -361,7 +363,7 @@ proptest! {
         }
         let ids: Vec<_> = made.iter().flat_map(|m| std::iter::repeat_n(m.id, m.handles)).collect();
         for id in ids {
-            objects.release(id);
+            objects.release_id(id);
         }
         prop_assert!(made.iter().all(|m| objects.get(m.id).is_none()), "every object is gone");
         prop_assert_eq!(objects.chunk_count(), 0);
@@ -376,9 +378,10 @@ fn a_chunk_costs_its_budget_one_page_and_there_is_no_directory_to_pay_for() {
     let objects = Objects::<Fake>::new();
     // Ids are the frame numbers of chunks, so what lists the chunks costs nothing.
     for _ in 0..if cfg!(miri) { 60 } else { 600 } {
-        let budget = objects.create(Obj::budget(10, 10)).unwrap();
+        let budget = objects.create_unowned(Obj::budget(10, 10)).unwrap();
+        objects.acquire_id(budget);
         objects
-            .create_charged(budget, 0, 0, |_| Some(Obj::endpoint()))
+            .create_charged_unowned(budget, 0, 0, |_| Some(Obj::endpoint()))
             .unwrap();
         assert_eq!(objects.left(budget), 9, "a first object pays for its chunk alone");
     }
@@ -388,7 +391,7 @@ fn a_chunk_costs_its_budget_one_page_and_there_is_no_directory_to_pay_for() {
 fn a_chunk_that_cannot_get_its_frame_charges_nothing() {
     let _world = World::new(8);
     let objects = Objects::<Fake>::new();
-    let budget = objects.create(Obj::budget(1000, 1000)).unwrap();
+    let budget = objects.create_unowned(Obj::budget(1000, 1000)).unwrap();
     let left = objects.left(budget);
     // Take every kernel frame, so no chunk can be made.
     let mut held = Vec::new();
@@ -397,7 +400,7 @@ fn a_chunk_that_cannot_get_its_frame_charges_nothing() {
     }
     assert!(
         objects
-            .create_charged(budget, 0, 0, |_| Some(Obj::endpoint()))
+            .create_charged_unowned(budget, 0, 0, |_| Some(Obj::endpoint()))
             .is_err()
     );
     assert_eq!(objects.left(budget), left, "a failure charges nothing");
@@ -413,8 +416,8 @@ fn a_chunk_that_cannot_get_its_frame_charges_nothing() {
 fn threads_on_one_budget_keep_its_books() {
     let world = World::with_pool(8, 4096);
     let objects = Objects::<Fake>::new();
-    let budget = objects.create(Obj::budget(3_000, 3_000)).unwrap();
-    objects.acquire(budget);
+    let budget = objects.create_unowned(Obj::budget(3_000, 3_000)).unwrap();
+    objects.acquire_id(budget);
     let base = objects.frames_used();
     let machine = world.machine();
     let (threads, rounds) = if cfg!(miri) { (3, 12) } else { (4, 600) };
@@ -429,9 +432,9 @@ fn threads_on_one_budget_keep_its_books() {
                         0 | 1 => {
                             // A reference of the creator's own, as a capability's.
                             if let Ok(id) =
-                                objects.create_charged(budget, 0, 0, |_| Some(Obj::endpoint()))
+                                objects.create_charged_unowned(budget, 0, 0, |_| Some(Obj::endpoint()))
                             {
-                                objects.acquire(id);
+                                objects.acquire_id(id);
                                 mine.push(id);
                             }
                         }
@@ -445,20 +448,20 @@ fn threads_on_one_budget_keep_its_books() {
                             // Another reference and one of them let go: the
                             // object stays, and so does its chunk.
                             if let Some(&id) = mine.last() {
-                                objects.acquire(id);
-                                assert!(!objects.release_counted(None, id));
+                                objects.acquire_id(id);
+                                assert!(!objects.release_counted_id(None, id));
                                 assert!(objects.get(id).is_some());
                             }
                         }
                         _ => {
                             if let Some(id) = mine.pop() {
-                                assert!(objects.release_counted(None, id));
+                                assert!(objects.release_counted_id(None, id));
                             }
                         }
                     }
                 }
                 for id in mine {
-                    assert!(objects.release_counted(None, id));
+                    assert!(objects.release_counted_id(None, id));
                 }
             });
         }
@@ -478,8 +481,8 @@ fn threads_on_one_budget_keep_its_books() {
 fn threads_splitting_one_budget_lose_no_page() {
     let world = World::with_pool(8, 4096);
     let objects = Objects::<Fake>::new();
-    let budget = objects.create(Obj::budget(1_000, 1_000)).unwrap();
-    objects.acquire(budget);
+    let budget = objects.create_unowned(Obj::budget(1_000, 1_000)).unwrap();
+    objects.acquire_id(budget);
     let machine = world.machine();
     let (threads, rounds) = if cfg!(miri) { (3, 6) } else { (4, 100) };
     std::thread::scope(|scope| {
@@ -489,15 +492,15 @@ fn threads_splitting_one_budget_lose_no_page() {
                 let _on = machine.attach(core);
                 let mut children = Vec::new();
                 for _ in 0..rounds {
-                    if let Ok(child) = objects.split(None, budget, 2, |left, kernel| {
+                    if let Ok(child) = objects.split_unowned(budget, 2, |left, kernel| {
                         (kernel * 2 / left.max(1)).min(kernel / 2)
                     }) {
-                        objects.acquire(child);
+                        objects.acquire_id(child);
                         children.push(child);
                     }
                 }
                 for child in children {
-                    assert!(objects.release_counted(None, child));
+                    assert!(objects.release_counted_id(None, child));
                 }
             });
         }
@@ -505,4 +508,123 @@ fn threads_splitting_one_budget_lose_no_page() {
     assert_eq!(objects.left(budget), 1_000);
     assert_eq!(objects.kernel_left(budget), 1_000);
     assert_eq!(objects.chunks_paid_by(budget), 0);
+}
+
+// Handles, generations and what is caught (`object.rs`, "References").
+
+#[test]
+fn an_object_starts_with_one_reference_its_handle_owns() {
+    let _world = World::new(8);
+    let mut objects = Objects::<Fake>::new();
+    let handle = objects.create(Obj::notification()).unwrap();
+    assert_eq!(objects.references(handle.id()), 1);
+    assert!(matches!(objects.view(&handle), Object::Notification(_)));
+    // A copy is counted, and ends on its own.
+    let more = objects.retain(handle.id());
+    assert_eq!(objects.references(handle.id()), 2);
+    assert!(!objects.release(more));
+    // Kept: the count now belongs to whatever stores the id.
+    let id = handle.keep();
+    assert_eq!(objects.references(id), 1);
+    let again = objects.reclaim(id);
+    assert!(objects.release(again));
+    assert!(objects.get(id).is_none());
+}
+
+#[test]
+fn a_stale_id_finds_nothing_even_where_another_object_now_is() {
+    let world = World::new(64);
+    let mut objects = Objects::<Fake>::new();
+    let first = objects.create(Obj::endpoint()).unwrap();
+    let stale = first.id();
+    let used = world.kernel_free_count();
+    assert!(objects.release(first));
+    let second = objects.create(Obj::notification()).unwrap();
+    let new = second.id();
+    // The same place, and it holds a live object, but not the one `stale` named.
+    assert_eq!(new.index(), stale.index());
+    assert_ne!(new, stale);
+    assert_eq!(world.kernel_free_count(), used);
+    assert!(objects.get(stale).is_none());
+    assert!(objects.get_mut(stale).is_none());
+    assert_eq!(objects.references(stale), 0);
+    assert!(objects.owner(stale).is_none());
+    assert!(!objects.charge(stale, 0, 0));
+    assert!(objects.get(new).is_some());
+    assert_eq!(objects.references(new), 1, "the newcomer is not touched");
+    assert!(objects.release(second));
+}
+
+#[test]
+#[should_panic(expected = "no such object")]
+fn a_stale_id_cannot_be_retained() {
+    let _world = World::new(8);
+    let mut objects = Objects::<Fake>::new();
+    let handle = objects.create(Obj::endpoint()).unwrap();
+    let id = handle.id();
+    assert!(objects.release(handle));
+    let _ = objects.create(Obj::endpoint()).unwrap().keep();
+    objects.retain(id).keep();
+}
+
+#[test]
+#[should_panic(expected = "no such object")]
+fn a_reference_given_back_twice_is_caught_once_the_object_is_gone() {
+    let _world = World::new(8);
+    let mut objects = Objects::<Fake>::new();
+    // One count, kept by a holder that lets go of it twice.
+    let id = objects.create(Obj::endpoint()).unwrap().keep();
+    let first = objects.reclaim(id);
+    assert!(objects.release(first));
+    let second = objects.reclaim(id);
+    objects.release(second);
+}
+
+#[test]
+#[should_panic(expected = "no reference to give back")]
+fn a_reference_nobody_counted_cannot_be_given_back() {
+    let _world = World::new(8);
+    let mut objects = Objects::<Fake>::new();
+    // An object made by hand with no count, as tests and boot code once had.
+    let id = objects.create_unowned(Obj::endpoint()).unwrap();
+    objects.release_id(id);
+}
+
+#[cfg(debug_assertions)]
+#[test]
+#[should_panic(expected = "leaked reference")]
+fn a_handle_dropped_without_being_released_or_kept_is_caught() {
+    let _world = World::new(8);
+    let objects = Objects::<Fake>::new();
+    let handle = objects.create(Obj::endpoint()).unwrap();
+    drop(handle);
+}
+
+#[test]
+fn a_kept_or_released_handle_is_not_a_leak() {
+    let _world = World::new(8);
+    let mut objects = Objects::<Fake>::new();
+    let kept = objects.create(Obj::endpoint()).unwrap().keep();
+    let released = objects.create(Obj::endpoint()).unwrap();
+    assert!(objects.release(released));
+    let handle = objects.reclaim(kept);
+    assert!(objects.release(handle));
+}
+
+#[test]
+fn a_budget_that_pays_for_a_chunk_is_kept_by_it_and_found_by_its_generation() {
+    let _world = World::new(16);
+    let mut objects = Objects::<Fake>::new();
+    let budget = objects.create(Obj::budget(10, 10)).unwrap();
+    let id = budget.id();
+    let object = objects
+        .create_charged(id, 0, 0, |_| Some(Obj::endpoint()))
+        .unwrap();
+    // The chunk counts the budget, as the handle does.
+    assert_eq!(objects.references(id), 2);
+    assert_eq!(objects.owner(object.id()), Some(id));
+    assert!(!objects.release(budget));
+    assert!(objects.get(id).is_some(), "its chunk still counts it");
+    assert!(objects.release(object));
+    assert!(objects.get(id).is_none());
 }

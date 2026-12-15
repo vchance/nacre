@@ -128,8 +128,8 @@ impl Rig {
     }
 
     fn kept(&mut self, object: Object<Fake>) -> ObjectId {
-        let id = self.scheduler.create(object);
-        self.scheduler.global().objects.acquire(id);
+        let id = self.scheduler.create_unowned(object);
+        self.scheduler.global().objects.acquire_id(id);
         id
     }
 
@@ -501,12 +501,11 @@ impl Rig {
         let mut paid = -(ahead as isize);
         let mut kernel_paid = 0usize;
         let mut chunks = 0usize;
-        // An object's number may be reused once it is gone, so a budget may
-        // be listed twice.
-        let mut budgets: Vec<_> = self.budgets.iter().map(|id| id.0).collect();
-        budgets.sort_unstable();
+        // A budget may be listed twice; one that is gone finds nothing.
+        let mut budgets: Vec<_> = self.budgets.to_vec();
+        budgets.sort_unstable_by_key(|id| (id.index(), id.generation()));
         budgets.dedup();
-        for id in budgets.into_iter().map(ObjectId) {
+        for id in budgets {
             if let Some(Account {
                 left,
                 total,

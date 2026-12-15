@@ -216,8 +216,8 @@ impl<H: Host> Locked<'_, '_, H> {
             .create(make(slot as Slot))
             .ok_or(status::NO_MEMORY)?;
         self.g.devices[slot] = Some(claim);
-        self.g.objects.acquire(owner);
-        self.g.device_objects[slot] = Some((object, owner));
+        self.g.objects.hold(owner);
+        self.g.device_objects[slot] = Some((object.id(), owner));
         if let Claim::Line(line) = claim {
             *self.s.line(slot) = Line {
                 number: line,
@@ -336,7 +336,7 @@ impl<H: Host> Locked<'_, '_, H> {
         if signalled.badge != 0 && bits & !signalled.badge != 0 {
             return Err(status::NOT_PERMITTED);
         }
-        self.g.objects.acquire(signalled.object);
+        self.g.objects.hold(signalled.object);
         let core = self.s.thread(t).last_core;
         let old = {
             let mut state = self.s.line(usize::from(line.slot));

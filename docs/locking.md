@@ -313,6 +313,52 @@ from the locking story, and what it does not:
   (checked above, table held since)": no argument about counting free slots, and
   `Table::insert` (the search) no longer exists, so no caller can use it.
 
+### 3.8b Handles and generations (2026-12-15, owner decision D4)
+
+`core/src/object.rs` has the full account ("References" in its module comment);
+this is what it means for the locks.
+
+- **`ObjectId` is weak and carries a generation.** It is `Copy`, counts nothing,
+  and is what capabilities, mappings and records store. Each place in a chunk
+  has the generation of the object in it, from one counter that is bumped
+  (relaxed `fetch_add`) when an object is made, under the owning budget's lock,
+  and is written before the place's `occupied` bit is set (Release). Every
+  lookup compares it, so an id that outlived its object finds nothing even when
+  the place has another object by then. The check adds one load of a line the
+  lookup reads anyway. IPC calls never look an object up (they find the lock
+  from the capability's `Kind` and slot), so the check is not on the fast path.
+- **`Handle` is the owned count**, not `Copy`, `#[must_use]`. Making an object
+  returns the handle that holds its one count; `Objects::release(handle)`
+  consumes it, and `keep()` hands it to whatever stores the id. `retain(id)`
+  makes another from a counted id, and `reclaim(id)` turns a holder's stored count
+  back into a handle to give back. So the hand-kept `acquire` and `release(id)`
+  of the old API, which could be called with any id and any number of times, do
+  not exist outside tests, and every count now enters and leaves through a
+  typed value. `view(&handle)` is the lookup whose soundness the borrow checker
+  states: the object cannot be destroyed while the handle is borrowed.
+- **Release is explicit, not `Drop`.** Giving a count back can destroy the
+  object, which takes the budget's lock, the highest rank. A `Drop` runs at the
+  end of whatever scope holds the handle, with whatever is held there, so the
+  rank order would depend on every such scope; `release` is called where the
+  held locks are known (the same places that called `release_counted` before:
+  `release` in the scheduler, `release_budget`). A handle dropped unreleased
+  fires a debug assertion (not under another panic).
+- **What it does not do.** A capability still stores a weak id and an unwritten
+  promise of one count, so a holder that gives it back twice while other holders
+  keep the object alive is not seen until the object goes (then the generation
+  check and the count assertion see it). And a lookup through a weak id with no
+  count behind it is as unsafe against a concurrent last release as it was: the
+  generation turns the stale-id case, which used to read the next object in the
+  place, into a refusal, but nothing short of never reusing the memory covers
+  the other. The kernel's lookups are of ids that a held table or an owned
+  handle counts, as before.
+- **Stage 3 stays sound.** The shared calls' orderings are those of
+  3.9: the generation is written under the budget's lock before the place is
+  published, read after the Acquire of the bit. `loom_a_stale_id_finds_nothing_while_its_place_is_filled_again`
+  runs a lookup of a destroyed object's id against the same place being
+  filled; the existing loom tests of the last release against a sibling's lookup
+  and of `CREATE` against `DESTROY` pass unchanged.
+
 ### 3.9 Built in stage 3
 
 `core/src/object.rs`, `core/src/scheduler/shared.rs`, `allocate.rs`.

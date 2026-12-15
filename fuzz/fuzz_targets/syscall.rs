@@ -157,8 +157,8 @@ impl Driver {
     }
 
     fn kept(&mut self, object: Object<Fake>) -> ObjectId {
-        let id = self.scheduler.create(object);
-        self.scheduler.global().objects.acquire(id);
+        let id = self.scheduler.create_unowned(object);
+        self.scheduler.global().objects.acquire_id(id);
         id
     }
 
