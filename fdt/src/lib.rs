@@ -104,12 +104,16 @@ fn mmio(path: &[Node], index: usize) -> Option<(usize, usize)> {
         };
         let (child, outer, length) = (bus.address_cells, above.address_cells, bus.size_cells);
         let stride = 4 * (child + outer + length);
+        if stride == 0 {
+            return None;
+        }
         let moved = (0..ranges.len() / stride).find_map(|i| {
             let at = i * stride;
             let start = cells(ranges, at, child);
             let span = cells(ranges, at + 4 * (child + outer), length);
             (start <= address && address - start < span)
-                .then(|| cells(ranges, at + 4 * child, outer) + address - start)
+                .then(|| cells(ranges, at + 4 * child, outer).checked_add(address - start))
+                .flatten()
         });
         address = moved?;
     }
