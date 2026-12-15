@@ -65,8 +65,8 @@ pub struct Parcel {
     pub via: u64,
     /// Whether the sender is a caller, and so waits for the reply.
     pub call: bool,
-    /// For a caller: how many capabilities its reply may carry.
-    pub accept: u8,
+    /// For a caller: where the capabilities of its reply go.
+    pub accept: Window,
 }
 
 impl Parcel {
@@ -82,7 +82,7 @@ impl Parcel {
         badge: 0,
         via: 0,
         call: false,
-        accept: 0,
+        accept: Window::NONE,
     };
 
     /// A message of one word and nothing else; for tests.
@@ -91,6 +91,34 @@ impl Parcel {
             words: [message, 0, 0, 0],
             ..Parcel::EMPTY
         }
+    }
+}
+
+/// The slots in which a receiver takes the capabilities of a message: `len`
+/// of them from `base` (`abi::call::RECEIVE`). The capability in position `k`
+/// of the message goes in slot `base + k`; the kernel never picks a slot.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Window {
+    pub len: u8,
+    pub base: u16,
+}
+
+impl Window {
+    /// Takes no capabilities.
+    pub const NONE: Window = Window { len: 0, base: 0 };
+
+    /// The window the first word of a `CALL`, `RECEIVE` or `REPLY_RECEIVE`
+    /// names; `None` if it is longer than a message or not all slots.
+    pub fn from_word(word: u64) -> Option<Window> {
+        let len = (word >> abi::ACCEPT_SHIFT) & 0xffff;
+        let base = (word >> abi::RECEIVE_BASE_SHIFT) & 0xffff;
+        if len > abi::MAX_ACCEPT || base + len > abi::SLOTS as u64 {
+            return None;
+        }
+        Some(Window {
+            len: len as u8,
+            base: base as u16,
+        })
     }
 }
 
@@ -540,8 +568,8 @@ pub enum ReplyState {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Reply {
     state: ReplyState,
-    /// How many capabilities the thread it is armed or bound for will take.
-    accept: u8,
+    /// Where the thread it is armed or bound for takes capabilities.
+    accept: Window,
     /// This reply object's slot in the kernel's table of them.
     slot: u16,
 }
@@ -550,7 +578,7 @@ impl Reply {
     pub const fn new() -> Self {
         Reply {
             state: ReplyState::Idle,
-            accept: 0,
+            accept: Window::NONE,
             slot: 0,
         }
     }
@@ -567,20 +595,20 @@ impl Reply {
         self.state
     }
 
-    /// How many capabilities the armed receiver, or the bound caller, takes.
-    pub fn accept(&self) -> u8 {
+    /// Where the armed receiver, or the bound caller, takes capabilities.
+    pub fn accept(&self) -> Window {
         self.accept
     }
 
     /// `receiver` waits to receive with it.
-    pub fn arm(&mut self, receiver: usize, accept: u8) {
+    pub fn arm(&mut self, receiver: usize, accept: Window) {
         assert_eq!(self.state, ReplyState::Idle, "only an idle reply is armed");
         self.state = ReplyState::Armed(receiver);
         self.accept = accept;
     }
 
     /// The call of `caller` was taken by the thread armed with it.
-    pub fn bind(&mut self, caller: usize, accept: u8) {
+    pub fn bind(&mut self, caller: usize, accept: Window) {
         assert!(
             !matches!(self.state, ReplyState::Bound(_)),
             "a reply answers one caller"
@@ -592,7 +620,7 @@ impl Reply {
     /// Nobody is armed or bound any longer.
     pub fn clear(&mut self) {
         self.state = ReplyState::Idle;
-        self.accept = 0;
+        self.accept = Window::NONE;
     }
 }
 

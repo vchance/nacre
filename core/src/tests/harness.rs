@@ -63,6 +63,9 @@ pub struct Rig {
     working: [Option<FakeContext>; MAX_THREADS],
     /// The last step found a thread still to stop on another core.
     waits: bool,
+    /// Per thread: the slot the harness chose for a capability its call in
+    /// progress makes, which the answer reports as the old interface did.
+    placed: [Option<u64>; MAX_THREADS],
 }
 
 /// The text each program holds at `USER_BASE`.
@@ -111,6 +114,7 @@ impl Rig {
             paused: false,
             working: [None; MAX_THREADS],
             waits: false,
+            placed: [None; MAX_THREADS],
         }
     }
 
@@ -211,9 +215,49 @@ impl Rig {
         self.call8(p, number, [a, b, c, d, 0, 0, 0, 0])
     }
 
-    /// Process `p` makes system call `number` with all eight words.
-    pub fn call8(&mut self, p: usize, number: u64, args: [u64; WORDS]) -> Outcome {
-        self.event(p, Event::Syscall { number, args })
+    /// Process `p` makes system call `number` with all eight words. A call
+    /// that makes a capability in `p`'s table is given the lowest free slot of
+    /// it as its destination, wherever the test left the word (the tests were
+    /// written when the kernel chose), and the slot is put in the second
+    /// result as the old interface gave it. `call_exact8` is the call as the
+    /// kernel sees it.
+    pub fn call8(&mut self, p: usize, number: u64, mut args: [u64; WORDS]) -> Outcome {
+        let placed = place_destination(&self.scheduler, p, number, &mut args);
+        self.placed[p] = placed;
+        let outcome = self.call_exact8(p, number, args);
+        self.reported(p, outcome)
+    }
+
+    /// `outcome` of `p`'s call with the slot the harness chose as the second
+    /// result, if the call made a capability and succeeded.
+    fn reported(&mut self, p: usize, outcome: Outcome) -> Outcome {
+        match (self.placed[p], outcome) {
+            (Some(slot), Outcome::Reply([status::OK, 0, c])) => {
+                self.placed[p] = None;
+                Outcome::Reply([status::OK, slot, c])
+            }
+            (_, outcome @ Outcome::Reply(_)) => {
+                self.placed[p] = None;
+                outcome
+            }
+            (_, outcome) => outcome,
+        }
+    }
+
+    /// As `call`, with the destination exactly as given.
+    pub fn call_exact(&mut self, p: usize, number: u64, args: [u64; 4]) -> Outcome {
+        let [a, b, c, d] = args;
+        self.call_exact8(p, number, [a, b, c, d, 0, 0, 0, 0])
+    }
+
+    /// As `call8`, with the destination exactly as given.
+    pub fn call_exact8(&mut self, p: usize, number: u64, args: [u64; WORDS]) -> Outcome {
+        let outcome = self.event(p, Event::Syscall { number, args });
+        if let (call::SPLIT, Outcome::Reply([status::OK, ..])) = (number, outcome) {
+            let object = self.object_in(p, args[2]).expect("a new budget");
+            self.budgets.push(object);
+        }
+        outcome
     }
 
     /// All eight results of the last answer `p` was given, by a call that
@@ -250,13 +294,6 @@ impl Rig {
             "a blocked process makes no call"
         );
         self.woken[p] = None;
-        let is_split = matches!(
-            event,
-            Event::Syscall {
-                number: call::SPLIT,
-                ..
-            }
-        );
         let outcome = match self
             .scheduler
             .finish(self.scheduler.id(p), context, event, self.core)
@@ -294,10 +331,6 @@ impl Rig {
                 }
             }
         };
-        if let (true, Outcome::Reply([status::OK, slot, _])) = (is_split, outcome) {
-            let object = self.object_in(p, slot).expect("a new budget");
-            self.budgets.push(object);
-        }
         self.collect();
         outcome
     }
@@ -330,7 +363,7 @@ impl Rig {
             After::Switch(_) => panic!("a step switched"),
         };
         self.collect();
-        outcome
+        self.reported(p, outcome)
     }
 
     /// Steps `p`'s `DESTROY` until it is done, unless it waits for a thread
@@ -516,3 +549,39 @@ impl Rig {
     }
 }
 pub const PAGE_SIZE: usize = PAGE;
+
+/// What a test leaves to the kernel, now that the kernel chooses nothing:
+///
+/// - If call `number` makes a capability in the caller's table, sets its
+///   destination word in `args` to the lowest slot of `p`'s table that holds
+///   nothing (one that is taken if there is none, so that the call answers
+///   `OCCUPIED`), and returns it.
+/// - If it receives (`CALL`, `RECEIVE`, `REPLY_RECEIVE`), sets the base of the
+///   window its `accept` names to the lowest run of that many free slots.
+///
+/// The tests were written when the kernel took the lowest free slot; this keeps
+/// them reading the same. The tests of the new interface give both exactly
+/// (`Rig::call_exact`).
+pub fn place_destination(
+    s: &Scheduler<Fake>,
+    p: usize,
+    number: u64,
+    args: &mut [u64; WORDS],
+) -> Option<u64> {
+    let domain = s.domain_of(p);
+    let free = |slot: u64| s.capability_of(domain, slot).is_none();
+    if matches!(number, call::CALL | call::RECEIVE | call::REPLY_RECEIVE) {
+        let accept = (args[0] >> abi::ACCEPT_SHIFT) & 0xffff;
+        if accept <= abi::MAX_ACCEPT {
+            let base = (0..=crate::cap::SLOTS as u64 - accept)
+                .find(|&base| (base..base + accept).all(free))
+                .unwrap_or(0);
+            args[0] = args[0] & !(0xffff << abi::RECEIVE_BASE_SHIFT) | base << abi::RECEIVE_BASE_SHIFT;
+        }
+        return None;
+    }
+    let word = abi::destination_word(number)?;
+    let slot = (0..crate::cap::SLOTS as u64).find(|&slot| free(slot)).unwrap_or(0);
+    args[word] = slot;
+    Some(slot)
+}

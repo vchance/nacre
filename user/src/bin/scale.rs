@@ -155,6 +155,11 @@ fn report(words: [u64; 4]) -> Result<(), Error> {
 extern "C" fn server(slots: usize) -> ! {
     let (endpoint, answer) = ((slots & 0xffff) as u64, (slots >> 16) as u64);
     while let Ok(got) = receive(endpoint, answer, 1, NEVER) {
+        // What a send carried is not kept: give its slot back (the sender
+        // revokes it, so this may find it gone).
+        for &slot in got.message.slots.iter().filter(|&&slot| slot != user::NO_SLOT) {
+            let _ = delete(u64::from(slot));
+        }
         if got.message.called() && reply(answer, &Message::new(0, [0; 4])).is_err() {
             break;
         }

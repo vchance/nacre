@@ -4,7 +4,7 @@
 
 use proptest::prelude::*;
 
-use super::harness::{OK, Outcome, Rig};
+use super::harness::{OK, Outcome, Rig, place_destination};
 use crate::cap::{ObjectId, rights};
 use crate::fake::FakeContext;
 use crate::ipc::ReplyState;
@@ -60,7 +60,8 @@ fn answered(label: u64, reply_lost: bool) -> [u64; 8] {
 }
 
 /// A call that is only made, not stopped or parked by its core.
-fn call_only(rig: &mut Rig, p: usize, number: u64, args: [u64; 8]) -> After<FakeContext> {
+fn call_only(rig: &mut Rig, p: usize, number: u64, mut args: [u64; 8]) -> After<FakeContext> {
+    place_destination(&rig.scheduler, p, number, &mut args);
     rig.scheduler
         .finish(rig.scheduler.id(p), FakeContext::default(), Event::Syscall { number, args }, rig.core)
 }

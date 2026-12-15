@@ -216,30 +216,74 @@ rather than relative so a retry loop does not stretch its total wait.
 
 ### 4.4 System calls
 
-New and changed calls. Unchanged: `WRITE`, `EXIT`, `REVOKE`, `ALLOCATE`,
-`SPLIT`, `DELETE`. Status codes gain `TIMED_OUT`, `CANCELLED` and `REFUSED`.
+New and changed calls. Unchanged: `WRITE`, `EXIT`, `REVOKE`, `DELETE`.
+Status codes gain `TIMED_OUT`, `CANCELLED` and `REFUSED`. **ABI 2.0 changed
+every call below that makes a capability, and the receiving calls: the caller
+names the slot (section 4.4a).** The table shows the arguments as of 2.0;
+"Decisions made while implementing" below records each as it was built.
 
 | Call | Arguments | Results | Rights | Blocks |
 |---|---|---|---|---|
-| `CALL` | w0 endpoint, w1 info, w2 slots, w3 deadline, w4–w7 m0–m3 | status, info (reply's label), slots received, –, m0–m3 | `SEND`; `GRANT` if slots given | Until replied, deadline, cancel or peer death |
+| `CALL` | w0 endpoint \| accept ≪ 32 \| base ≪ 48, w1 info, w2 slots, w3 deadline, w4–w7 m0–m3 | status, info (reply's label), slots received, –, m0–m3 | `SEND`; `GRANT` if slots given | Until replied, deadline, cancel or peer death |
 | `SEND` | as `CALL` | status | `SEND`; `GRANT` if slots given | Until received or deadline; deadline 0 delivers only to a waiting receiver |
-| `RECEIVE` | w0 endpoint \| reply ≪ 16 \| accept ≪ 32, w3 deadline | status, info, slots received, badge, m0–m3 | `RECEIVE` | Until a message, deadline, cancel or a bound notification |
+| `RECEIVE` | w0 endpoint \| reply ≪ 16 \| accept ≪ 32 \| base ≪ 48, w3 deadline | status, info, slots received, badge, m0–m3 | `RECEIVE` | Until a message, deadline, cancel or a bound notification |
 | `REPLY` | w0 reply, w1 info, w2 slots, w4–w7 m0–m3 | status (`GONE` if the caller went) | holding the reply | No |
-| `REPLY_RECEIVE` | w0 endpoint \| reply ≪ 16 \| accept ≪ 32, w1 info, w2 slots, w3 deadline, w4–w7 m0–m3 | as `RECEIVE`; `REPLY_LOST` flag if the reply found no caller | `RECEIVE` | As `RECEIVE` |
+| `REPLY_RECEIVE` | w0 endpoint \| reply ≪ 16 \| accept ≪ 32 \| base ≪ 48, w1 info, w2 slots, w3 deadline, w4–w7 m0–m3 | as `RECEIVE`; `REPLY_LOST` flag if the reply found no caller | `RECEIVE` | As `RECEIVE` |
 | `SIGNAL` | w0 notification | status | `SIGNAL` | No |
 | `WAIT` | w0 notification, w1 mask (0: all), w3 deadline | status, bits taken | `WAIT` | Until a bit in mask, deadline or cancel |
 | `BIND` | w0 notification or `NONE` | status | `WAIT` | No. Binds it to the calling thread: a blocked `RECEIVE` also returns when it is signalled, with status `OK` and flag `NOTIFIED` and the bits in m0. |
-| `DERIVE` | w0 slot, w1 rights to keep, w2 badge (0: keep the source's) | status, new slot | any; setting a badge needs an unbadged source | No |
-| `CREATE` | w0 budget, w1 kind (0 endpoint, 1 notification, 2 reply), w2 flags (`DONATING` for endpoints) | status, slot | `SPEND` | No |
+| `DERIVE` | w0 slot, w1 rights to keep, w2 badge (0: keep the source's), w3 destination | status | any; setting a badge needs an unbadged source | No |
+| `CREATE` | w0 budget, w1 kind (0 endpoint, 1 notification, 2 reply, 3 context), w2 destination | status | `SPEND` | No |
 | `MAP` | w0 memory, w1 address, w2 notification or `NONE`, w3 badge | status | `READ`; `WRITE` for a writable mapping; `SIGNAL` on the notification | No. If the mapping is later removed by anything but the mapper's own `DELETE`, the kernel signals the badge on the notification. |
 | `RECOVER` | w0 start, w1 end, w2 resume address | status | none (own domain) | No. A fault at a PC in [start, end) on a shared mapping resumes at `resume` with the fault address in w0 instead of killing the thread. One range per domain. |
 | `CLOCK` | | status, nanoseconds now | none | No. A read-only time page can replace it later. |
 | `CANCEL` (with thread objects) | w0 thread | status | thread capability | No. Its blocked call returns `CANCELLED`. |
 
-`accept` (0–4) is how many capabilities the receiver will take. A message
-carrying more is refused at the sender with `REFUSED`, and the receiver keeps
-waiting. A receiver therefore never has its capability table filled by a
-client. A full table is also `REFUSED` at the sender.
+`accept` (0–4) and `base` name the receiver's **window**: the slots `base` to
+`base + accept - 1` of its table. The capability in position `k` of the
+message's slots lands in slot `base + k`. A message with a capability in a
+position at or past `accept`, or whose slot in the window holds a capability
+when the message is delivered, is refused at the sender with `REFUSED`, and
+the receiver keeps waiting. A receiver therefore never has its capability
+table filled by a client, and a client never makes the kernel choose a slot
+for it. A window that is not all slots (`base + accept` above 32) is `INVALID`
+at the receiver.
+
+### 4.4a Slots are the caller's (ABI 2.0)
+
+Decided (owner, 2026-12-15, `docs/review-2026-12-15.md` 2.1 and 12a, items 2
+and 3). The kernel used to put every new capability in the lowest free slot of
+the caller's table, as POSIX does for descriptors, which has three costs: the
+search ran under the table's lock for every `CREATE`, `ALLOCATE`, `SPLIT`,
+`DERIVE` and receive; a program could not say "create an endpoint, then derive
+from it" without a trap in between; and the threads of a program raced for slot
+numbers. Now:
+
+- Every call that makes a capability in the caller's table (`ALLOCATE`,
+  `SPLIT`, `CREATE`, `DERIVE`, `THREAD_CREATE`, `DOMAIN_CREATE`,
+  `DEVICE_MEMORY`, `INTERRUPT_CREATE`, `PORTS_CREATE`) takes the destination
+  slot as an argument and returns no slot. `DOMAIN_GIVE` already did.
+- A destination that is not a slot is `INVALID`; one that holds a capability
+  is `OCCUPIED` (new, status 10). Both are answered before anything is
+  charged or changed. For a call in steps (`ALLOCATE`) the slot is checked
+  again at the last step, and a slot taken meanwhile by another thread of the
+  program answers `OCCUPIED` and gives back every page.
+- Received capabilities go to the window the receiver names (above). The
+  result's slots word says where each landed.
+- The kernel keeps no "any free slot". An escape would bring back the search,
+  and with it the one lock that every creation in a table shares. Programs
+  that want one use the `user` library's `slots` module (a bitmap in user
+  space, highest slot first), which tries the next slot when one answers
+  `OCCUPIED`. The `user` library, not the call numbers, is the stable
+  interface (decision 2 of 12a); `abi/CHANGELOG.md` lists the changes.
+- The first capabilities of a program the kernel starts are placed by the
+  kernel, in the order given, from slot 0, with the budget in `BUDGET_SLOT`
+  (`abi::boot`): a boot contract, not a choice made on a call.
+
+What this makes possible: a batch of calls (the submission queue of review
+3.2) can refer to the results of earlier entries, since the
+slot is known before the call is made; and two threads of one program creating
+capabilities no longer depend on each other's results.
 
 A capability given without `MOVE` is derived from the sender's, with the same
 rights and badge, as a child in the derivation tree: the sender can revoke it.
@@ -542,7 +586,7 @@ locks go (`docs/faults.md` section 8).
 | Endpoint, notification | Creator |
 | Reply object | The server that creates it; its number bounds the server's concurrency |
 | A blocked thread's message, queue link, timer entry | Nothing extra: inside the thread object, paid by the thread's domain |
-| Capabilities received | The receiver's table; a full table refuses, never grows |
+| Capabilities received | The receiver's table, in the window it named; a taken slot refuses, the table never grows |
 | Session memory and the service's page tables for it | The client, through the budget moved at open |
 | Mapping records and unmap notices | The mapper |
 | Per message | Nothing, by rule |
@@ -581,7 +625,7 @@ locks go (`docs/faults.md` section 8).
 | Caller's deadline passes while served | `TIMED_OUT`; context returned | As above |
 | Caller cancelled | `CANCELLED`; context returned | As above |
 | Ring peer dies | — | Unmap notice bit; guarded copies fail; doorbell signal capability `GONE` |
-| Receiver's table full, or `accept` too small, or no `GRANT` | `REFUSED`, receiver unaffected | — |
+| A slot of the receiver's window taken, or a capability past its `accept`, or no `GRANT` | `REFUSED`, receiver unaffected | — |
 
 A thread stopped on a fault (`docs/faults.md`) waits as a caller does, but is
 never told anything: if its handler's endpoint closes while it is queued, the
@@ -758,7 +802,8 @@ Where this document was silent or ambiguous, the code chose as follows.
 6. **Badges.** Zero means "none", so a `DERIVE` badge of zero keeps the source's
    badge and a badge cannot be set to zero. Setting a badge on a capability
    that has one is `NOT_PERMITTED`. `DERIVE` works on every kind of object, and
-   a table that is full is `FULL`. `DERIVE` is a child of its source for
+   a table that is full is `FULL` (as built; from 2.0 the destination slot
+   taken is `OCCUPIED`). `DERIVE` is a child of its source for
    `REVOKE`. A capability given by `SEND` keeps the badge it has. A message
    carries the badge of the sender's endpoint capability, read when the send
    begins, so deleting that capability while the sender waits does not change
@@ -803,8 +848,9 @@ Where this document was silent or ambiguous, the code chose as follows.
     its reply may carry: the document gives a caller no `accept`, but a reply
     with capabilities needs one for the same reason a message does. It is 0 if
     unset, so a reply carrying a capability is `REFUSED` to the server, and the
-    caller waits on. `accept` above 4 is `INVALID`. `REPLY`'s first word is the
-    reply slot alone. Result words are as in the table: `RECEIVE` returns info,
+    caller waits on. `accept` above 4 is `INVALID`. (ABI 2.0: bits 48 to 63 are
+    `base`, the first slot of the window `accept` slots long; section 4.4a.)
+    `REPLY`'s first word is the reply slot alone. Result words are as in the table: `RECEIVE` returns info,
     slots, badge in r1 to r3 and the words in r4 to r7; `CALL` returns info,
     slots, 0 and the words.
 15. **Info and slots.** Only the label (bits 0 to 31) and `MOVE` (bit 32) are

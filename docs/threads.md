@@ -27,8 +27,9 @@ lookup goes through the thread's domain.
 A thread is a kernel object, paid for by a budget like an endpoint, named by
 a capability of kind `Thread`.
 
-- `THREAD_CREATE (budget) -> slot`: a new, stopped thread in the caller's
-  domain. Costs its share of an object chunk.
+- `THREAD_CREATE (budget, domain, destination)`: a new, stopped thread in the
+  caller's domain, its capability in slot `destination` (ABI 2.0; it was
+  `(budget) -> slot` when built). Costs its share of an object chunk.
 - `THREAD_START (thread, entry, stack, argument)`: starts a stopped thread
   at `entry` with stack pointer `stack` and `argument` in the first
   argument register, on the caller's core's queue. `INVALID` if it is not
@@ -140,7 +141,7 @@ handle it.
 
 Where the build differs from, or settles, what sections 2 and 3 say.
 
-**Calls.** `THREAD_CREATE (budget) -> slot` (20), `THREAD_START (thread, entry,
+**Calls.** `THREAD_CREATE (budget, domain, destination)` (20; `(budget) -> slot` as built), `THREAD_START (thread, entry,
 stack, argument)` (21), `THREAD_EXIT ()` (22), `THREAD_STOP (thread)` (23);
 `rights::CONTROL` (a new right, 256, which is all a thread capability has and
 needs); `feature::THREADS`; `VERSION` 1.1. There is no `kind::THREAD`: a

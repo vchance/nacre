@@ -290,8 +290,27 @@ fn main(seed: usize) {
                 _ => clock() + 50_000,
             };
         }
+        // A call that makes a capability is told where, from the library's free
+        // slots, most of the time; the rest keep their random destination,
+        // which the kernel must refuse without a trace (out of range) or
+        // answer `Occupied`.
+        let mut placed = None;
+        if let Some(word) = abi::destination_word(number)
+            && random.next() % 8 != 0
+            && let Ok(slot) = user::slots::take()
+        {
+            args[word] = slot;
+            placed = Some(slot);
+        }
         let results = syscall8(number, args);
         let result = check(results[0]);
+        match (placed, result) {
+            (Some(slot), Err(error)) if error != Error::Occupied => user::slots::release(slot),
+            _ => {}
+        }
+        if number == 11 && result.is_ok() {
+            user::slots::release(args[0]);
+        }
         // No call that fails gives more than its status, and none that
         // succeeds gives more than two words besides it, except the ones that
         // receive a message, which cannot succeed here: the rest must come back
@@ -305,11 +324,11 @@ fn main(seed: usize) {
         match (number, result) {
             (THREAD_CREATE, Ok(())) => made += 1,
             (THREAD_START, Ok(())) => started += 1,
-            (DOMAIN_CREATE, Ok(())) => kid = Some(results[1]),
-            (10, Ok(())) => own |= 1 << results[1],
+            (DOMAIN_CREATE, Ok(())) => kid = Some(args[3]),
+            (10, Ok(())) => own |= 1u32.checked_shl(args[2] as u32).unwrap_or(0),
             (11, Ok(_)) => own &= !slot,
             // Whatever is derived from an object of its own is as unreachable.
-            (12, Ok(())) if own & slot != 0 => own |= 1 << results[1],
+            (12, Ok(())) if own & slot != 0 => own |= 1u32.checked_shl(args[3] as u32).unwrap_or(0),
             _ => {}
         }
         let status = match result {

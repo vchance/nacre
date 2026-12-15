@@ -63,7 +63,7 @@ use crate::cap::{self, Capability, Kind, ObjectId, Rights, rights};
 use crate::elf;
 use crate::frames::PageList;
 use crate::ipc::{
-    CAPS, Endpoint, Notification, Parcel, Queued, Reply as ReplyObject, ReplyState, Threads,
+    CAPS, Endpoint, Notification, Parcel, Queued, Reply as ReplyObject, ReplyState, Threads, Window,
 };
 use crate::metrics::{self, Cores, Metrics, Millis};
 use crate::mm::{Kind as Access, PAGE};
@@ -317,7 +317,8 @@ fn pack_slots(slots: [Option<u64>; CAPS]) -> u64 {
 fn status_of(error: cap::Error) -> u64 {
     match error {
         cap::Error::NoCapability => status::NO_CAPABILITY,
-        cap::Error::Full => status::FULL,
+        cap::Error::Occupied => status::OCCUPIED,
+        cap::Error::OutOfRange => status::INVALID,
     }
 }
 
@@ -1148,8 +1149,9 @@ impl<H: Host> Scheduler<H> {
     }
 
     /// Gives domain `to` a capability derived from the one in slot `slot` of
-    /// domain `from`, with the rights in `keep`, as `DERIVE` and a `SEND` would;
-    /// returns its slot. For the model checks.
+    /// domain `from`, with the rights in `keep`, as `DERIVE` and a `SEND` would,
+    /// in the lowest free slot of its table; returns that slot. For the model
+    /// checks, which have no use for choosing one.
     #[cfg(test)]
     pub fn give(&self, from: usize, slot: u64, to: usize, keep: Rights) -> u64 {
         let mut slow = self.lock_slow(None);
@@ -1159,9 +1161,14 @@ impl<H: Host> Scheduler<H> {
         locked.g.objects.acquire(source.object);
         locked.note_received(&capability);
         let parent = slot_place(from, slot as usize);
-        let slot = locked.install(to, capability, Some(parent)).expect("room");
+        let there = (0..cap::SLOTS as u64)
+            .find(|&s| locked.tables[to].get(s).is_err())
+            .expect("room");
+        locked
+            .install_at(to, there as usize, capability, Some(parent))
+            .expect("room");
         locked.note_ports(to, capability.kind);
-        slot as u64
+        there
     }
 
     /// The current `ThreadId` of the thread in slot `t`. For the test rigs,
@@ -1684,9 +1691,9 @@ impl<H: Host> Scheduler<H> {
                 Flow::Ran
             }
             call::INTERRUPT_ACK => self.interrupt_ack(i, args[0]),
-            call::ALLOCATE => self.allocate(i, args[0], args[1]),
-            call::CREATE => self.create_call(i, args[0], args[1]),
-            call::SPLIT => self.split_call(i, args[0], args[1]),
+            call::ALLOCATE => self.allocate(i, args[0], args[1], args[2]),
+            call::CREATE => self.create_call(i, args[0], args[1], args[2]),
+            call::SPLIT => self.split_call(i, args[0], args[1], args[2]),
             call::WRITE => {
                 let reply = self.write(i, args[0], args[1]);
                 self.complete(i, reply)
@@ -1824,10 +1831,8 @@ impl<H: Host> Scheduler<H> {
         let core = self.thread(i).last_core;
         if number == call::CALL {
             let sending = ipc_capability(&table, target & 0xffff, rights::SEND, Kind::Endpoint).ok()?;
-            let accept = (target >> 32) & 0xffff;
-            if accept > MAX_ACCEPT {
-                return None;
-            }
+            // A window that is not slots is for the general path to refuse.
+            let accept = Window::from_word(target)?;
             // No capabilities (checked above), so none of `parcel`'s checks
             // can fail: the message is built directly, as `parcel` would.
             let parcel = Parcel {
@@ -1837,7 +1842,7 @@ impl<H: Host> Scheduler<H> {
                 badge: sending.badge,
                 via: sending.id,
                 call: true,
-                accept: accept as u8,
+                accept,
             };
             let mut endpoint = self.endpoint(sending.slot);
             // A closed endpoint has no receiver, so this would fall back; it
@@ -1961,16 +1966,17 @@ impl<H: Host> Scheduler<H> {
         let Caller { thread: i, domain: d } = who;
         let [target, info, slots, deadline, w0, w1, w2, w3] = args;
         let sending = ipc_capability(held.table(d), target & 0xffff, rights::SEND, Kind::Endpoint)?;
-        let accept = (target >> 32) & 0xffff;
-        if call && accept > MAX_ACCEPT {
-            return Err(status::INVALID);
-        }
+        let accept = if call {
+            Some(Window::from_word(target).ok_or(status::INVALID)?)
+        } else {
+            None
+        };
         let parcel = parcel(
             held.table(d),
             sending.rights & rights::GRANT != 0,
             [info, slots, w0, w1, w2, w3],
             Some(&sending),
-            call.then_some(accept as u8),
+            accept,
         )?;
         let expired = deadline != NEVER && deadline <= H::now();
         let mut endpoint = self.endpoint(sending.slot);
@@ -1999,7 +2005,7 @@ impl<H: Host> Scheduler<H> {
             }
             endpoint.take_receiver(&self.threads);
             let landed = if carries {
-                held.slow()?.transfer(d, self.domain_of(receiver), &parcel)
+                held.slow()?.transfer(d, self.domain_of(receiver), reply.accept(), &parcel)
             } else {
                 NO_SLOTS
             };
@@ -2052,14 +2058,11 @@ impl<H: Host> Scheduler<H> {
         &self,
         table: &cap::Table,
         target: u64,
-    ) -> Result<(Capability, Capability, u8), u64> {
+    ) -> Result<(Capability, Capability, Window), u64> {
         let endpoint = ipc_capability(table, target & 0xffff, rights::RECEIVE, Kind::Endpoint)?;
         let reply = ipc_capability(table, (target >> 16) & 0xffff, 0, Kind::Reply)?;
-        let accept = (target >> 32) & 0xffff;
-        if accept > MAX_ACCEPT {
-            return Err(status::INVALID);
-        }
-        Ok((endpoint, reply, accept as u8))
+        let accept = Window::from_word(target).ok_or(status::INVALID)?;
+        Ok((endpoint, reply, accept))
     }
 
     fn receive(&self, held: &mut Held<'_, H>, who: Caller, target: u64, deadline: u64) -> Reply {
@@ -2090,7 +2093,7 @@ impl<H: Host> Scheduler<H> {
         who: Caller,
         (endpoint, endpoint_object): (&mut Endpoint, ObjectId),
         (reply, reply_capability): (&mut ReplyObject, Capability),
-        accept: u8,
+        accept: Window,
         deadline: u64,
         lost: u64,
     ) -> Reply {
@@ -2117,7 +2120,7 @@ impl<H: Host> Scheduler<H> {
                     let landed = if carries {
                         held.slow()
                             .expect("a sender's capabilities were checked for")
-                            .transfer(self.domain_of(sender), d, &parcel)
+                            .transfer(self.domain_of(sender), d, accept, &parcel)
                     } else {
                         NO_SLOTS
                     };
@@ -2245,7 +2248,7 @@ impl<H: Host> Scheduler<H> {
                 .can_take(who.domain, self.domain_of(caller), reply.accept(), &answer.transfers)?;
         }
         let landed = if carries {
-            held.slow()?.transfer(who.domain, self.domain_of(caller), answer)
+            held.slow()?.transfer(who.domain, self.domain_of(caller), reply.accept(), answer)
         } else {
             NO_SLOTS
         };
@@ -2442,14 +2445,13 @@ fn ipc_capability(
 }
 
 /// The message a call sends, checked: `words` are info, slots and the four
-/// data words. `call` is the number of capabilities the reply may carry, for
-/// a call.
+/// data words. `call` is where the capabilities of the reply go, for a call.
 fn parcel(
     table: &cap::Table,
     grant: bool,
     [info, slots, w0, w1, w2, w3]: [u64; 6],
     through: Option<&Capability>,
-    call: Option<u8>,
+    call: Option<Window>,
 ) -> Result<Parcel, u64> {
     // Only the kernel makes a fault message.
     if info & info::FAULT != 0 {
@@ -2489,7 +2491,7 @@ fn parcel(
         badge: through.map_or(0, |c| c.badge),
         via: through.map_or(0, |c| c.id),
         call: call.is_some(),
-        accept: call.unwrap_or(0),
+        accept: call.unwrap_or(Window::NONE),
     })
 }
 
@@ -2654,20 +2656,10 @@ impl<H: Host> Locked<'_, '_, H> {
         checked_capability(&self.tables[d], self.g, slot, needed, kind)
     }
 
-    /// Puts `capability` in the lowest free slot of domain `d`'s table, linked
-    /// as a child of the one at `parent`, if it has one.
-    fn install(
-        &mut self,
-        d: usize,
-        capability: Capability,
-        parent: Option<usize>,
-    ) -> Result<usize, u64> {
-        let slot = self.tables[d].insert(capability).map_err(status_of)?;
-        self.g.tree.insert(slot_place(d, slot), parent);
-        Ok(slot)
-    }
-
-    /// As `install`, in `slot`.
+    /// Puts `capability` in `slot` of domain `d`'s table, linked as a child of
+    /// the one at `parent`, if it has one. `OCCUPIED` or `INVALID` if `slot`
+    /// is not free: the calls check their destination before they change
+    /// anything, so this does not fail after that.
     fn install_at(
         &mut self,
         d: usize,
@@ -2764,13 +2756,19 @@ impl<H: Host> Locked<'_, '_, H> {
             return Err("over its budget");
         }
         // Straight into the slot's table, which is empty: nothing below fails.
+        let mut capabilities_placed = 0;
         for (object, rights, badge) in capabilities {
             let capability = Capability {
                 badge,
                 ..self.new_capability(object, rights)
             };
             self.note_received(&capability);
-            self.install(domain, capability, None).expect("checked above");
+            // The kernel places a program's first capabilities in slots 0 up
+            // (`abi::boot`), in the order given.
+            let slot = capabilities_placed;
+            capabilities_placed += 1;
+            self.install_at(domain, slot, capability, None)
+                .expect("checked above");
         }
         let capability = self.new_capability(budget, rights::SPEND);
         self.install_at(domain, BUDGET_SLOT, capability, None)
@@ -3064,8 +3062,8 @@ impl<H: Host> Locked<'_, '_, H> {
         let done: Result<Reply, Flow> = 'call: {
             Ok(match number {
             call::EXIT => break 'call Err(self.exit(t, d, domain::how::EXIT)),
-            call::THREAD_CREATE => self.thread_create(d, a, b),
-            call::DOMAIN_CREATE => self.domain_create(d, a, Name::from_words([b, c])),
+            call::THREAD_CREATE => self.thread_create(d, a, b, c),
+            call::DOMAIN_CREATE => self.domain_create(d, a, Name::from_words([b, c]), args[3]),
             call::DOMAIN_GIVE => self.domain_give(d, args),
             call::MAP_INTO => self.map_into(d, a, b, c, args[3]),
             call::DOMAIN_END => match self.domain_running(d, a, rights::CONTROL) {
@@ -3088,9 +3086,9 @@ impl<H: Host> Locked<'_, '_, H> {
                 Ok(id) => self.thread_stop(t, d, id),
                 Err(status) => Err(status),
             },
-            call::DEVICE_MEMORY => self.device_memory(d, a, b, c),
-            call::INTERRUPT_CREATE => self.interrupt_create(d, a, b),
-            call::PORTS_CREATE => self.ports_create(d, a, b, c),
+            call::DEVICE_MEMORY => self.device_memory(d, a, b, c, args[3]),
+            call::INTERRUPT_CREATE => self.interrupt_create(d, a, b, c),
+            call::PORTS_CREATE => self.ports_create(d, a, b, c, args[3]),
             call::INTERRUPT_BIND => self.interrupt_bind(t, d, a, b, c),
             call::MAP => self.map(d, a, b),
             call::REVOKE => match self.revoke(t, d, a) {
@@ -3101,7 +3099,7 @@ impl<H: Host> Locked<'_, '_, H> {
             call::CONTEXT_BIND => self.context_bind(d, a, b),
             call::DOMAIN_CEILING => self.domain_ceiling(d, a, b),
             call::DELETE => self.delete(d, a),
-            call::DERIVE => self.derive_capability(d, a, b, c),
+            call::DERIVE => self.derive_capability(d, a, b, c, args[3]),
             // A call that does not exist, or no longer does, is an error the
             // caller can handle, not a fault: a program built for a newer
             // kernel can find out what this one offers.
@@ -3186,13 +3184,11 @@ impl<H: Host> Locked<'_, '_, H> {
 
     /// `DOMAIN_CREATE`: a new, empty domain paid for by the budget in `slot`,
     /// and a capability to it.
-    fn domain_create(&mut self, d: usize, slot: u64, name: Name) -> Reply {
+    fn domain_create(&mut self, d: usize, slot: u64, name: Name, destination: u64) -> Reply {
         let budget = self
             .capability(d, slot, rights::SPEND, is_budget::<H>)?
             .object;
-        if self.tables[d].is_full() {
-            return Err(status::FULL);
-        }
+        let destination = self.tables[d].check_free(destination).map_err(status_of)?;
         let e = self.free_domain_slot().ok_or(status::NO_MEMORY)?;
         // The root table, charged before it is taken from the pool.
         if !self.g.objects.charge(budget, 1, 1) {
@@ -3206,7 +3202,7 @@ impl<H: Host> Locked<'_, '_, H> {
         debug_assert_eq!((charged, space.table_count()), (1, 1));
         // `install_domain` counts the slot's next use, which the object names.
         let generation = self.g.domain_generation[e] + 1;
-        let object = match self.create_charged(d, budget, 0, 0, |_| Some(Object::domain(e, generation)))
+        let object = match self.create_charged(budget, 0, 0, |_| Some(Object::domain(e, generation)))
         {
             Ok(object) => object,
             Err(status) => {
@@ -3216,9 +3212,9 @@ impl<H: Host> Locked<'_, '_, H> {
         };
         self.install_domain(e, name, budget, space, charged, Some(object));
         let capability = self.new_capability(object, rights::CONTROL | rights::READ);
-        // The table is not full (checked above), so this cannot fail.
-        let cap_slot = self.install(d, capability, None)?;
-        Ok(Some(short([status::OK, cap_slot as u64, 0, 0])))
+        // The destination is free (checked above), so this cannot fail.
+        self.install_at(d, destination, capability, None)?;
+        DONE
     }
 
     /// `DOMAIN_GIVE`: as `DERIVE`, into a chosen slot of another domain's
@@ -3232,7 +3228,7 @@ impl<H: Host> Locked<'_, '_, H> {
             .filter(|&slot| slot < cap::SLOTS)
             .ok_or(status::INVALID)?;
         if self.tables[e].get(there as u64).is_ok() {
-            return Err(status::FULL);
+            return Err(status::OCCUPIED);
         }
         let capability = self.derived(d, here, keep, badge)?;
         self.g.objects.acquire(capability.object);
@@ -3272,10 +3268,11 @@ impl<H: Host> Locked<'_, '_, H> {
     /// thread slot is the kernel's, from the same fixed table as every domain's
     /// threads, and no budget limits how many a program takes (a bound per
     /// budget comes with budget teardown, as for endpoints).
-    fn thread_create(&mut self, d: usize, slot: u64, target: u64) -> Reply {
+    fn thread_create(&mut self, d: usize, slot: u64, target: u64, destination: u64) -> Reply {
         let budget = self
             .capability(d, slot, rights::SPEND, is_budget::<H>)?
             .object;
+        let destination = self.tables[d].check_free(destination).map_err(status_of)?;
         let e = if target == NO_SLOT {
             d
         } else {
@@ -3291,19 +3288,19 @@ impl<H: Host> Locked<'_, '_, H> {
             .find(|&t| !s.thread(t).alive)
             .ok_or(status::NO_MEMORY)?;
         let generation = s.thread(thread).generation + 1;
-        let object = self.create_charged(d, budget, 0, 0, |_| {
+        let object = self.create_charged(budget, 0, 0, |_| {
             Some(Object::thread(thread, generation))
         })?;
         let capability = self.new_capability(object, rights::CONTROL);
-        // The table is not full (`create_charged` checked), so this cannot fail.
-        let cap_slot = self.install(d, capability, None)?;
+        // The destination is free (checked above), so this cannot fail.
+        self.install_at(d, destination, capability, None)?;
         let root = self.domain(e).space.root();
         let core = s.thread(thread).last_core;
         self.new_thread(thread, e, root, core, budget);
         s.thread(thread).state = State::Stopped;
         self.g.objects.acquire(budget);
         s.metrics.thread_started(thread, generation);
-        Ok(Some(short([status::OK, cap_slot as u64, 0, 0])))
+        DONE
     }
 
     /// The thread the capability in `slot` of domain `d` names, as it was
@@ -3417,15 +3414,16 @@ impl<H: Host> Locked<'_, '_, H> {
         Ok(None)
     }
 
-    /// Whether domain `to`, which will take `accept` capabilities, can be given
-    /// the ones in `transfers` from domain `from`: `REFUSED` if not, and `GONE`
-    /// or `NO_CAPABILITY` if one is not what it was when the send began.
-    /// Nothing is changed.
+    /// Whether domain `to`, which takes capabilities in the slots of `accept`,
+    /// can be given the ones in `transfers` from domain `from`: `REFUSED` if
+    /// not (one is in a position past the window, or a slot of it is taken),
+    /// and `GONE` or `NO_CAPABILITY` if one is not what it was when the send
+    /// began. Nothing is changed.
     fn can_take(
         &mut self,
         from: usize,
         to: usize,
-        accept: u8,
+        accept: Window,
         transfers: &[Option<Transfer>; CAPS],
     ) -> Result<(), u64> {
         for transfer in transfers.iter().flatten() {
@@ -3434,19 +3432,25 @@ impl<H: Host> Locked<'_, '_, H> {
                 return Err(status::GONE);
             }
         }
-        let count = transfers.iter().flatten().count();
-        if count > usize::from(accept) || self.tables[to].free_slots() < count {
-            return Err(status::REFUSED);
+        for (k, _) in transfers.iter().enumerate().filter(|(_, t)| t.is_some()) {
+            if k >= usize::from(accept.len)
+                || self.tables[to]
+                    .check_free(u64::from(accept.base) + k as u64)
+                    .is_err()
+            {
+                return Err(status::REFUSED);
+            }
         }
         Ok(())
     }
 
     /// Gives domain `to` the capabilities of `parcel`, which `can_take` has
-    /// agreed to, and returns the slots word they land in: the position of
-    /// each is the one it had in the message. With `MOVE` the capability
+    /// agreed to, in the slots of `accept`, and returns the slots word they
+    /// land in: the position of each is the one it had in the message, and its
+    /// slot is `accept.base` more. With `MOVE` the capability
     /// itself changes hands, keeping its place in the tree, and mappings made
     /// through it are removed; otherwise a child of it is made.
-    fn transfer(&mut self, from: usize, to: usize, parcel: &Parcel) -> u64 {
+    fn transfer(&mut self, from: usize, to: usize, accept: Window, parcel: &Parcel) -> u64 {
         let moving = parcel.info & info::MOVE != 0;
         let mut landed = [None; CAPS];
         for (k, transfer) in parcel.transfers.iter().enumerate() {
@@ -3471,8 +3475,9 @@ impl<H: Host> Locked<'_, '_, H> {
                 self.note_received(&derived);
                 derived
             };
-            let slot = self.tables[to]
-                .insert(capability)
+            let slot = usize::from(accept.base) + k;
+            self.tables[to]
+                .insert_at(slot, capability)
                 .expect("checked by can_take");
             if moving {
                 self.g.tree.relocate(here, slot_place(to, slot));
@@ -3613,19 +3618,30 @@ impl<H: Host> Locked<'_, '_, H> {
     /// the badge it has. It is the source's child, so revoking the source
     /// revokes it. A badge is set once: giving one to a capability that has
     /// one is not permitted.
-    fn derive_capability(&mut self, d: usize, slot: u64, keep: Rights, badge: u64) -> Reply {
+    fn derive_capability(
+        &mut self,
+        d: usize,
+        slot: u64,
+        keep: Rights,
+        badge: u64,
+        destination: u64,
+    ) -> Reply {
         let source = self.tables[d].get(slot).map_err(status_of)?;
-        if source.kind != Kind::Reply && self.tables[d].is_full() {
-            return Err(status::FULL);
-        }
+        // A reply object cannot be derived, whatever the destination.
+        let destination = if source.kind == Kind::Reply {
+            None
+        } else {
+            Some(self.tables[d].check_free(destination).map_err(status_of)?)
+        };
         let capability = self.derived(d, slot, keep, badge)?;
+        let destination = destination.expect("a reply was refused by `derived`");
         self.g.objects.acquire(capability.object);
-        // The table is not full (checked above): the insertion cannot fail.
+        // The destination is free (checked above): the insertion cannot fail.
         self.note_received(&capability);
         let parent = slot_place(d, slot as usize);
-        let slot = self.install(d, capability, Some(parent))?;
+        self.install_at(d, destination, capability, Some(parent))?;
         self.note_ports(d, capability.kind);
-        Ok(Some(short([status::OK, slot as u64, 0, 0])))
+        DONE
     }
 
     /// A child of the capability in `slot` of domain `d`, with the rights it
@@ -3660,15 +3676,11 @@ impl<H: Host> Locked<'_, '_, H> {
     /// Everything is undone on failure.
     fn create_charged(
         &mut self,
-        d: usize,
         budget: ObjectId,
         cost: usize,
         kernel: usize,
         make: impl FnOnce(ObjectId) -> Option<Object<H>>,
     ) -> Result<ObjectId, u64> {
-        if self.tables[d].is_full() {
-            return Err(status::FULL);
-        }
         self.g.objects
             .create_charged(budget, cost, kernel, make)
             .map_err(|ChargeError::NoMemory| status::NO_MEMORY)

@@ -60,9 +60,11 @@ extern "C" fn sleeper(_: usize) -> ! {
     thread_exit()
 }
 
-fn note(result: Result<(), Error>) {
-    if result.is_err() {
-        FAILED.fetch_add(1, SeqCst);
+fn note(what: &str, result: Result<(), Error>) {
+    if let Err(error) = result {
+        if FAILED.fetch_add(1, SeqCst) == 0 {
+            println!("latency: first failure {what}: {error:?}");
+        }
     }
 }
 
@@ -75,10 +77,16 @@ fn large() -> Result<(), Error> {
 
 fn copies() -> Result<(), Error> {
     let source = COPIED.load(SeqCst);
-    for _ in 0..COPIES {
-        derive(source, SIGNAL, 0)?;
+    let mut made = [0; COPIES];
+    for slot in &mut made {
+        *slot = derive(source, SIGNAL, 0)?;
     }
-    revoke(source).map(drop)
+    let revoked = revoke(source).map(drop);
+    // Revoking empties the slots; the library is told they are free again.
+    for slot in made {
+        let _ = delete(slot);
+    }
+    revoked
 }
 
 /// A budget, a domain in it with capabilities and memory mapped, and all of it
@@ -91,19 +99,20 @@ fn teardown() -> Result<(), Error> {
     }
     let memory = allocate_from(budget, 32)?;
     map_into(child, memory, AT as u64, abi::access::READ_WRITE)?;
-    destroy(budget)?;
-    delete(child)?;
-    delete(memory)?;
-    delete(budget)
+    let destroyed = destroy(budget);
+    // What destruction took leaves its slot empty: each is given back whether
+    // or not the capability was still there.
+    let (a, b, c) = (delete(child), delete(memory), delete(budget));
+    destroyed.map(drop).and(a).and(b).and(c)
 }
 
 extern "C" fn worker(_: usize) -> ! {
     let give_up = clock() + PATIENCE_NS;
     while STOP.load(SeqCst) == 0 && clock() < give_up {
-        note(large());
-        note(copies());
+        note("large", large());
+        note("copies", copies());
         if ROUNDS.fetch_add(1, SeqCst) % 64 == 0 {
-            note(teardown());
+            note("teardown", teardown());
         }
     }
     let _ = crate::signal(DONE[1].load(SeqCst));

@@ -194,7 +194,7 @@ impl<H: Host> Locked<'_, '_, H> {
                 thread.armed = None;
                 core::mem::take(&mut thread.flags)
             };
-            reply.bind(t, 0);
+            reply.bind(t, Window::NONE);
             let [w0, w1, w2, w3] = words;
             s.wake(
                 receiver,

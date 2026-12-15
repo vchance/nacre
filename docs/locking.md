@@ -280,6 +280,39 @@ address space's end (up to 128 frames, one at a time) stays. `CREATE`, `SPLIT`,
 lock; this note moves them with those calls (stages 3 to 6). Zeroing of the
 boot images is at boot only.
 
+### 3.8a Slots are the caller's (ABI 2.0, 2026-12-15)
+
+Owner decision 2026-12-15 (review 2.1, 12a items 2 and 3): the caller names the
+slot of every capability a call makes (`docs/ipc.md` 4.4a). What this removes
+from the locking story, and what it does not:
+
+- **The search for a free slot is gone**, from the hold of the caller's table
+  by `CREATE`, `ALLOCATE`, `SPLIT`, `DERIVE`, `THREAD_CREATE`,
+  `DOMAIN_CREATE`, the device calls, and from the delivery of a message with
+  capabilities (`can_take` looked for room in a table, and `transfer` took the
+  lowest slot). Each is now a check of named slots, constant, and the table's
+  "longest hold" row of section 4 ("a search of the table") becomes a few
+  loads. There is no "lowest free" order for two creations in one table to
+  disagree on, so they commute (the scalable commutativity rule's test): two threads of one domain
+  creating objects in different slots depend on each other through nothing but
+  the table's own lock, which is what a per-slot or per-table-page lock could
+  later replace (stage 4 and after). Free-slot hints per core were not needed
+  and were not built.
+- **What stays:** the table lock itself. A destination is checked free under
+  it and written under it in one hold, so another thread cannot take it
+  between; `ALLOCATE`, whose hold is in steps, checks it at the first step
+  (to refuse early, charging nothing) and again at the last (a slot taken
+  meanwhile gives back every page, `OCCUPIED`). Delivery of a message checks
+  the receiver's window under the global lock, as before: a message with
+  capabilities is still an exclusive call (stage 5).
+- **Not changed:** the pools of endpoint, notification and reply slots
+  (`core/src/slots.rs`) are kernel tables and still hand out the lowest free
+  slot; they are not what a program names.
+- **Proof obligations that got simpler:** "the table is not full (checked
+  above), so the insertion cannot fail" is now "the destination is free
+  (checked above, table held since)": no argument about counting free slots, and
+  `Table::insert` (the search) no longer exists, so no caller can use it.
+
 ### 3.9 Built in stage 3
 
 `core/src/object.rs`, `core/src/scheduler/shared.rs`, `allocate.rs`.

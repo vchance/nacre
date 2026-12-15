@@ -765,9 +765,9 @@ impl Calling {
             timed_out: 0,
             lost: 0,
         };
-        calling.reply.arm(1, 0);
+        calling.reply.arm(1, crate::ipc::Window::NONE);
         let epoch = calling.threads.begin_hold(0, 0);
-        calling.reply.bind(0, 0);
+        calling.reply.bind(0, crate::ipc::Window::NONE);
         (calling, epoch)
     }
 
@@ -864,8 +864,8 @@ fn loom_a_late_deadline_does_not_time_out_the_next_call() {
                 if calling.answer() {
                     // Woken, it runs, and calls again with no deadline.
                     calling.threads.begin_hold(0, 0);
-                    calling.reply.arm(1, 0);
-                    calling.reply.bind(0, 0);
+                    calling.reply.arm(1, crate::ipc::Window::NONE);
+                    calling.reply.bind(0, crate::ipc::Window::NONE);
                 }
             })
         };
@@ -935,6 +935,28 @@ mod machine {
     /// The models' interrupt controller: its one line, unmasked or not.
     pub static UNMASKED: StdAtomicBool = StdAtomicBool::new(false);
 
+    /// Per core: how many slots the models have used of the range it makes
+    /// capabilities in. Each core has a range of its own, so that two cores
+    /// making capabilities in one table never name the same slot; the kernel
+    /// chooses none, and the models were written when it did.
+    static FRESH: [StdAtomicU64; 4] = [
+        StdAtomicU64::new(0),
+        StdAtomicU64::new(0),
+        StdAtomicU64::new(0),
+        StdAtomicU64::new(0),
+    ];
+    /// Slots of a table the models do not use for the first capabilities of a
+    /// process, and how many each core has.
+    pub const FRESH_FROM: u64 = 8;
+    const FRESH_EACH: u64 = 6;
+
+    /// `count` slots in a row, fresh for `core`.
+    pub fn fresh_slots(core: usize, count: u64) -> u64 {
+        let used = FRESH[core].fetch_add(count, SeqCst);
+        assert!(used + count <= FRESH_EACH, "the models used all of a core's slots");
+        FRESH_FROM + core as u64 * FRESH_EACH + used
+    }
+
     pub fn advance(ns: u64) {
         NOW.fetch_add(ns, SeqCst);
     }
@@ -974,6 +996,9 @@ mod machine {
         *KERNEL.lock().unwrap() = Some(allocator(Class::Kernel, FRAMES, POOL));
         RUNS.lock().unwrap().clear();
         DEADLINES.lock().unwrap().clear();
+        for used in &FRESH {
+            used.store(0, SeqCst);
+        }
         NOW.store(1_000, SeqCst);
         UNMASKED.store(false, SeqCst);
     }
@@ -1089,7 +1114,7 @@ mod machine {
     }
 }
 
-use machine::{CORE, DEADLINES, LoomHost, RUNS, SERIAL, UNMASKED};
+use machine::{CORE, DEADLINES, FRESH_FROM, LoomHost, RUNS, SERIAL, UNMASKED, fresh_slots};
 
 use crate::cap::{ObjectId, rights};
 use crate::fake::FakeContext;
@@ -1114,7 +1139,33 @@ enum Done {
 
 /// Makes system call `number` for thread `p` on `core`, and stops it as the
 /// kernel's run loop does if it blocked.
-fn syscall(s: &Sched, p: usize, core: usize, number: u64, args: [u64; WORDS]) -> Done {
+fn syscall(s: &Sched, p: usize, core: usize, number: u64, mut args: [u64; WORDS]) -> Done {
+    // The slots the call makes capabilities in, and receives them in, are the
+    // caller's to name: these are fresh ones.
+    let placed = abi::destination_word(number).map(|word| {
+        let slot = fresh_slots(core, 1);
+        args[word] = slot;
+        slot
+    });
+    if matches!(number, call::CALL | call::RECEIVE | call::REPLY_RECEIVE) {
+        let accept = (args[0] >> abi::ACCEPT_SHIFT) & 0xffff;
+        if accept > 0 && accept <= abi::MAX_ACCEPT {
+            let base = fresh_slots(core, accept);
+            args[0] = args[0] & !(0xffff << abi::RECEIVE_BASE_SHIFT) | base << abi::RECEIVE_BASE_SHIFT;
+        }
+    }
+    match (placed, syscall_as_given(s, p, core, number, args)) {
+        (Some(slot), Done::Ran([status::OK, 0, rest @ ..])) => {
+            let mut result = [status::OK, slot, 0, 0, 0, 0, 0, 0];
+            result[2..].copy_from_slice(&rest[..6]);
+            Done::Ran(result)
+        }
+        (_, done) => done,
+    }
+}
+
+/// `syscall` with the arguments exactly as given.
+fn syscall_as_given(s: &Sched, p: usize, core: usize, number: u64, args: [u64; WORDS]) -> Done {
     CORE.with(|c| c.set(core));
     let event = Event::Syscall { number, args };
     match s.finish(s.id(p), FakeContext::default(), event, core) {
@@ -2187,6 +2238,8 @@ fn a_reader_never_sees_a_mixture_of_two_threads_in_a_reused_slot() {
 // Interrupts (`docs/devices.md`): a line firing while its binding goes away.
 
 const LINE: u64 = 33;
+/// Where the manager's first capability goes: the first fresh slot of core 0.
+const LINE_SLOT: u64 = FRESH_FROM;
 
 /// A manager `m` with the device control, which makes an interrupt and lends
 /// it to a driver `d`, which binds it to its notification.
@@ -2198,11 +2251,13 @@ fn bound_line() -> (Arc<Sched>, usize, usize) {
     let d = s
         .spawn_bare("d", &[(notification, rights::SIGNAL | rights::WAIT)], budget)
         .unwrap();
-    assert!(matches!(
-        syscall(&s, m, 0, call::INTERRUPT_CREATE, args([0, LINE, 0, 0])),
-        Done::Ran([status::OK, 1, ..])
-    ));
-    assert_eq!(s.give(s.domain_of(m), 1, s.domain_of(d), rights::CONTROL), 1);
+    let Done::Ran([status::OK, line, ..]) =
+        syscall(&s, m, 0, call::INTERRUPT_CREATE, args([0, LINE, 0, 0]))
+    else {
+        panic!("no interrupt");
+    };
+    assert_eq!(line, LINE_SLOT);
+    assert_eq!(s.give(s.domain_of(m), line, s.domain_of(d), rights::CONTROL), 1);
     assert!(matches!(
         syscall(&s, d, 1, call::INTERRUPT_BIND, args([1, 0, 1, 0])),
         Done::Ran([status::OK, ..])
@@ -2228,7 +2283,7 @@ fn loom_an_interrupt_racing_the_revocation_of_its_capability() {
             let s = s.clone();
             spawn_big(move || s.interrupt(LINE as u32))
         };
-        let revoked = syscall(&s, m, 0, call::REVOKE, args([1, 0, 0, 0]));
+        let revoked = syscall(&s, m, 0, call::REVOKE, args([LINE_SLOT, 0, 0, 0]));
         assert!(matches!(revoked, Done::Ran([status::OK, ..])), "{revoked:?}");
         fire.join().unwrap();
         assert!(!UNMASKED.load(SeqCst), "the line stays masked");
@@ -2254,7 +2309,7 @@ fn loom_an_ack_racing_the_revocation_of_the_interrupt() {
             let s = s.clone();
             spawn_big(move || syscall(&s, d, 1, call::INTERRUPT_ACK, args([1, 0, 0, 0])))
         };
-        let revoked = syscall(&s, m, 0, call::REVOKE, args([1, 0, 0, 0]));
+        let revoked = syscall(&s, m, 0, call::REVOKE, args([LINE_SLOT, 0, 0, 0]));
         assert!(matches!(revoked, Done::Ran([status::OK, ..])), "{revoked:?}");
         let acked = ack.join().unwrap();
         assert!(
@@ -2521,14 +2576,21 @@ fn loom_a_revocation_racing_the_teardown_of_a_holders_budget() {
 /// thread that is ended between two steps is `Done::Ended`.
 fn allocating(s: &Sched, p: usize, core: usize, slot: u64) -> Done {
     CORE.with(|c| c.set(core));
+    let destination = fresh_slots(core, 1);
     let event = Event::Syscall {
         number: call::ALLOCATE,
-        args: args([slot, 3, 0, 0]),
+        args: args([slot, 3, destination, 0]),
     };
     let mut after = s.finish(s.id(p), FakeContext::default(), event, core);
     loop {
         after = match after {
-            After::Continue(context) => return Done::Ran(context.result.expect("answered")),
+            After::Continue(context) => {
+                let mut result = context.result.expect("answered");
+                if result[0] == status::OK {
+                    result[1] = destination;
+                }
+                return Done::Ran(result);
+            }
             After::Work(context, _) => s.finish(s.id(p), context, Event::Work, core),
             After::Stop => {
                 assert!(s.park(s.id(p)).is_none());

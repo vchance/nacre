@@ -2,7 +2,7 @@
 //! lock, and the hand-over between a core that blocks a process and the core
 //! that wakes it.
 
-use super::harness::{OK, Outcome, Rig};
+use super::harness::{OK, Outcome, Rig, place_destination};
 use crate::cap::{ObjectId, rights};
 use crate::fake::FakeContext;
 use crate::scheduler::{After, BUDGET_SLOT, Event, NONE, State, call, status};
@@ -177,7 +177,8 @@ fn a_receive_with_a_queued_call_that_carries_nothing_stays_off_the_lock_even_aft
 
 /// What a core does with a call: the system call itself, without stopping the
 /// process, which is the kernel's to do next.
-fn call_only(rig: &mut Rig, p: usize, number: u64, args: [u64; 8]) -> After<FakeContext> {
+fn call_only(rig: &mut Rig, p: usize, number: u64, mut args: [u64; 8]) -> After<FakeContext> {
+    place_destination(&rig.scheduler, p, number, &mut args);
     rig.scheduler
         .finish(rig.scheduler.id(p), FakeContext::default(), Event::Syscall { number, args }, 0)
 }

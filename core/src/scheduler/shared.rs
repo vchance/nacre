@@ -152,18 +152,20 @@ impl<H: Host> Scheduler<H> {
         }
     }
 
-    /// Puts `capability`, to a new object, in the lowest free slot of domain
-    /// `d`'s `table`, linked to no parent.
+    /// Puts `capability`, to a new object, in `slot` of domain `d`'s `table`,
+    /// linked to no parent. `slot` was checked free by the call, under the same
+    /// hold of the table.
     pub(super) fn install_root(
         &self,
         g: &Global<H>,
         table: &mut cap::Table,
         d: usize,
+        slot: usize,
         capability: Capability,
-    ) -> Result<usize, u64> {
-        let slot = table.insert(capability).map_err(status_of)?;
+    ) -> Result<(), u64> {
+        table.insert_at(slot, capability).map_err(status_of)?;
         g.tree.insert_root(slot_place(d, slot));
-        Ok(slot)
+        Ok(())
     }
 
     /// Lets go of the reference to `budget` that an allocation or an object's
@@ -250,13 +252,13 @@ impl<H: Host> Scheduler<H> {
     }
 
     /// `CREATE` by thread `t`.
-    pub(super) fn create_call(&self, t: usize, slot: u64, made: u64) -> Flow {
+    pub(super) fn create_call(&self, t: usize, slot: u64, made: u64, destination: u64) -> Flow {
         let id = self.id(t);
         let d = self.domain_of(t);
         let mut hold = self.hold(t, d, metrics::bucket(call::CREATE));
         let meter = hold.meter();
         let (g, table) = hold.parts(d);
-        let reply = self.create_object(g, table, meter, d, slot, made);
+        let reply = self.create_object(g, table, meter, d, slot, made, destination);
         if self.settled(&mut hold, id) {
             return Flow::Ended;
         }
@@ -265,13 +267,13 @@ impl<H: Host> Scheduler<H> {
     }
 
     /// `SPLIT` by thread `t`.
-    pub(super) fn split_call(&self, t: usize, slot: u64, pages: u64) -> Flow {
+    pub(super) fn split_call(&self, t: usize, slot: u64, pages: u64, destination: u64) -> Flow {
         let id = self.id(t);
         let d = self.domain_of(t);
         let mut hold = self.hold(t, d, metrics::bucket(call::SPLIT));
         let meter = hold.meter();
         let (g, table) = hold.parts(d);
-        let reply = self.split_budget(g, table, meter, d, slot, pages);
+        let reply = self.split_budget(g, table, meter, d, slot, pages, destination);
         if self.settled(&mut hold, id) {
             return Flow::Ended;
         }
@@ -292,6 +294,7 @@ impl<H: Host> Scheduler<H> {
         d: usize,
         slot: u64,
         made: u64,
+        destination: u64,
     ) -> Reply {
         let budget = checked_capability(table, g, slot, rights::SPEND, is_budget::<H>)?.object;
         let (mut object, rights) = match made {
@@ -304,9 +307,7 @@ impl<H: Host> Scheduler<H> {
             kind::CONTEXT => (Object::context(), rights::CONTROL),
             _ => return Err(status::INVALID),
         };
-        if table.is_full() {
-            return Err(status::FULL);
-        }
+        let destination = table.check_free(destination).map_err(status_of)?;
         if !self.assign_slot(g, &mut object) {
             return Err(status::NO_MEMORY);
         }
@@ -321,11 +322,11 @@ impl<H: Host> Scheduler<H> {
             }
         };
         let capability = self.new_capability(g, object, rights);
-        // The table is not full (checked above, and held since), so the
-        // insertion cannot fail after the count is raised.
+        // The destination was free (checked above, and the table held since),
+        // so the insertion cannot fail after the count is raised.
         g.note_received(&capability);
-        let slot = self.install_root(g, table, d, capability)?;
-        Ok(Some(short([status::OK, slot as u64, 0, 0])))
+        self.install_root(g, table, d, destination, capability)?;
+        DONE
     }
 
     /// Moves `pages` from the budget in `slot` to a new budget, given back when
@@ -339,6 +340,7 @@ impl<H: Host> Scheduler<H> {
         d: usize,
         slot: u64,
         pages: u64,
+        destination: u64,
     ) -> Reply {
         let capability = checked_capability(table, g, slot, rights::SPEND, is_budget::<H>)?;
         let pages = usize::try_from(pages).map_err(|_| status::INVALID)?;
@@ -349,9 +351,7 @@ impl<H: Host> Scheduler<H> {
         if u64::from(depth) >= abi::budget::MAX_DEPTH {
             return Err(status::FULL);
         }
-        if table.is_full() {
-            return Err(status::FULL);
-        }
+        let destination = table.check_free(destination).map_err(status_of)?;
         // One hold of the budget's lock: what the share is of, the charge and
         // the move of kernel pages.
         let object = g
@@ -362,7 +362,7 @@ impl<H: Host> Scheduler<H> {
             .map_err(|ChargeError::NoMemory| status::NO_MEMORY)?;
         let rights = capability.rights | rights::DESTROY;
         let capability = self.new_capability(g, object, rights);
-        let slot = self.install_root(g, table, d, capability)?;
-        Ok(Some(short([status::OK, slot as u64, 0, 0])))
+        self.install_root(g, table, d, destination, capability)?;
+        DONE
     }
 }

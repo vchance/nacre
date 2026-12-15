@@ -100,9 +100,16 @@ impl Capability {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {
     NoCapability,
-    Full,
+    /// The destination slot holds a capability.
+    Occupied,
+    /// The destination is not a slot of the table.
+    OutOfRange,
 }
 
+/// A table of `SLOTS` capabilities. The caller of every operation that makes
+/// a capability names the slot (`insert_at`); the table never searches for a
+/// free one, which is what keeps two creations in one table independent of each
+/// other (`abi/CHANGELOG.md`, 2.0).
 pub struct Table([Option<Capability>; SLOTS]);
 
 impl Table {
@@ -119,18 +126,25 @@ impl Table {
             .ok_or(Error::NoCapability)
     }
 
-    /// Puts `capability` in the lowest free slot and returns that slot.
-    pub fn insert(&mut self, capability: Capability) -> Result<usize, Error> {
-        let slot = self.0.iter().position(Option::is_none).ok_or(Error::Full)?;
-        self.0[slot] = Some(capability);
+    /// `destination` as a slot of the table that is free: `OutOfRange` if it is
+    /// not a slot, `Occupied` if it holds a capability. Changes nothing, so a
+    /// call can check its destination before it charges for anything.
+    pub fn check_free(&self, destination: u64) -> Result<usize, Error> {
+        let slot = usize::try_from(destination)
+            .ok()
+            .filter(|&slot| slot < SLOTS)
+            .ok_or(Error::OutOfRange)?;
+        if self.0[slot].is_some() {
+            return Err(Error::Occupied);
+        }
         Ok(slot)
     }
 
     /// Puts `capability` in `slot`, which must be empty.
     pub fn insert_at(&mut self, slot: usize, capability: Capability) -> Result<(), Error> {
-        let entry = self.0.get_mut(slot).ok_or(Error::NoCapability)?;
+        let entry = self.0.get_mut(slot).ok_or(Error::OutOfRange)?;
         if entry.is_some() {
-            return Err(Error::Full);
+            return Err(Error::Occupied);
         }
         *entry = Some(capability);
         Ok(())
@@ -138,15 +152,6 @@ impl Table {
 
     pub fn remove(&mut self, slot: usize) -> Option<Capability> {
         self.0.get_mut(slot)?.take()
-    }
-
-    pub fn is_full(&self) -> bool {
-        self.0.iter().all(Option::is_some)
-    }
-
-    /// How many capabilities can still be inserted.
-    pub fn free_slots(&self) -> usize {
-        self.0.iter().filter(|c| c.is_none()).count()
     }
 
     pub fn holds(&self, object: ObjectId) -> bool {

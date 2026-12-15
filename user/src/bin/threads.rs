@@ -95,8 +95,7 @@ fn pause(never: u64, nanoseconds: u64) {
 /// A new, stopped thread of this program's own domain: `THREAD_CREATE` with
 /// `NO_SLOT` as its domain.
 fn thread_create(budget: u64) -> Result<u64, Error> {
-    let own = abi::NO_SLOT;
-    syscall(abi::call::THREAD_CREATE, [budget, own, 0, 0]).map(|[slot, _]| slot)
+    user::thread_create(budget)
 }
 
 /// Starts a thread at `entry` with stack number `n` and argument `n`.
@@ -147,6 +146,16 @@ fn main(_: usize) {
         thread_stop(w) == Err(Error::Gone)
     });
     let unstartable = workers.iter().all(|&w| thread_start(w, spinner, 0, 0) == Err(Error::Gone));
+    // The workers are done: their thread capabilities (dead, but still in
+    // their slots), their signalling capabilities and the notification go
+    // back, for the table has few slots.
+    for &worker in &workers {
+        let _ = user::delete(worker);
+    }
+    for signal in &SIGNALS {
+        let _ = user::delete(signal.load(Relaxed));
+    }
+    let _ = user::delete(done);
     let expected = THREADS as u64 * CALLS * PER_CALL;
     if counter == expected && wrong == 0 && gone && unstartable {
         println!("threads: {THREADS} threads, counter {counter}, all answered");
@@ -186,6 +195,7 @@ fn main(_: usize) {
     pause(never, 2_000_000);
     let after = SPIN[0].load(Relaxed);
     let again = thread_stop(spinning);
+    let _ = user::delete(spinning);
     if stopped == Ok(()) && before == after && again == Err(Error::Gone) {
         println!("threads: stopped a spinning thread; it stayed stopped, and its capability is gone");
     } else {

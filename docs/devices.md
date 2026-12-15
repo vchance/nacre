@@ -103,16 +103,17 @@ upwards) with the `CONTROL` right. Every request for a device needs it.
 
 | call | arguments | result |
 |---|---|---|
-| 29 `DEVICE_MEMORY` | control, physical base, pages | capability (`READ`, `WRITE`) |
-| 30 `INTERRUPT_CREATE` | control, line | capability (`CONTROL`) |
-| 31 `PORTS_CREATE` | control, first port, count | capability (`READ`, `WRITE`) |
+| 29 `DEVICE_MEMORY` | control, physical base, pages, destination | capability (`READ`, `WRITE`) in slot `destination` |
+| 30 `INTERRUPT_CREATE` | control, line, destination | capability (`CONTROL`) in slot `destination` |
+| 31 `PORTS_CREATE` | control, first port, count, destination | capability (`READ`, `WRITE`) in slot `destination` |
 | 32 `INTERRUPT_BIND` | interrupt, notification, bits | |
 | 33 `INTERRUPT_ACK` | interrupt | |
 
 Refusals: not the device control, `NO_CAPABILITY`; without its right, or a
 device the machine does not give out, `NOT_PERMITTED`; bad arguments, or ports
 where there are none, `INVALID`; a claim overlapping one still held, `FULL`;
-all 32 device objects in use, `NO_MEMORY`.
+all 32 device objects in use, `NO_MEMORY`. The destination slot (ABI 2.0) is
+the caller's to name: a taken one is `OCCUPIED`, one past the table `INVALID`.
 
 **What is given out.** An allowlist, because of section 5:
 
