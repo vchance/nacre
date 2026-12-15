@@ -128,3 +128,29 @@ fn clearing_frees_every_node() {
     }
     tree.check();
 }
+
+/// Threads put roots at locations of their own at once (the shared calls do, each
+/// in its own table): every one gets a node, and the tree is whole.
+#[test]
+fn roots_put_by_several_threads_at_once_each_get_a_node() {
+    const CORES: usize = 4;
+    const EACH: usize = if cfg!(miri) { 4 } else { 12 };
+    const SLOTS: usize = CORES * EACH;
+    let mut tree = Box::new(Tree::<SLOTS, { SLOTS.div_ceil(64) }>::new());
+    std::thread::scope(|scope| {
+        for core in 0..CORES {
+            let tree = &*tree;
+            scope.spawn(move || {
+                for k in 0..EACH {
+                    tree.insert_root(k * CORES + core);
+                }
+            });
+        }
+    });
+    tree.check();
+    // Then the exclusive holder removes them.
+    for at in 0..SLOTS {
+        tree.remove(at);
+    }
+    tree.check();
+}

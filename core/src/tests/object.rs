@@ -405,3 +405,104 @@ fn a_chunk_that_cannot_get_its_frame_charges_nothing() {
         Fake::kernel_frames().free(frame);
     }
 }
+
+/// Threads standing for cores charge, refund, make and let go of objects of one
+/// budget at once, as calls in shared sections do (stage 3): when they are done
+/// the budget has all it had, and no chunk is left of theirs.
+#[test]
+fn threads_on_one_budget_keep_its_books() {
+    let world = World::with_pool(8, 4096);
+    let objects = Objects::<Fake>::new();
+    let budget = objects.create(Obj::budget(3_000, 3_000)).unwrap();
+    objects.acquire(budget);
+    let base = objects.frames_used();
+    let machine = world.machine();
+    let (threads, rounds) = if cfg!(miri) { (3, 12) } else { (4, 600) };
+    std::thread::scope(|scope| {
+        for core in 0..threads {
+            let objects = &objects;
+            scope.spawn(move || {
+                let _on = machine.attach(core);
+                let mut mine = Vec::new();
+                for round in 0..rounds {
+                    match (round + core) % 5 {
+                        0 | 1 => {
+                            // A reference of the creator's own, as a capability's.
+                            if let Ok(id) =
+                                objects.create_charged(budget, 0, 0, |_| Some(Obj::endpoint()))
+                            {
+                                objects.acquire(id);
+                                mine.push(id);
+                            }
+                        }
+                        2 => {
+                            if objects.charge(budget, 3, 1) {
+                                assert!(objects.left(budget) <= 3_000 - 3);
+                                objects.refund(budget, 3, 1);
+                            }
+                        }
+                        3 => {
+                            // Another reference and one of them let go: the
+                            // object stays, and so does its chunk.
+                            if let Some(&id) = mine.last() {
+                                objects.acquire(id);
+                                assert!(!objects.release_counted(None, id));
+                                assert!(objects.get(id).is_some());
+                            }
+                        }
+                        _ => {
+                            if let Some(id) = mine.pop() {
+                                assert!(objects.release_counted(None, id));
+                            }
+                        }
+                    }
+                }
+                for id in mine {
+                    assert!(objects.release_counted(None, id));
+                }
+            });
+        }
+    });
+    assert_eq!(objects.left(budget), 3_000);
+    assert_eq!(objects.kernel_left(budget), 3_000);
+    assert_eq!(objects.chunks_paid_by(budget), 0);
+    assert_eq!(objects.frames_used(), base);
+    assert_eq!(world.kernel_free_count() + objects.frames_used(), world.kernel_total());
+}
+
+/// Threads splitting one budget at once, each child with the one lock hold that
+/// charges the parent and places the child: the parent's pages are exactly
+/// what the children and chunks hold, and destroying the children by letting go
+/// gives it all back.
+#[test]
+fn threads_splitting_one_budget_lose_no_page() {
+    let world = World::with_pool(8, 4096);
+    let objects = Objects::<Fake>::new();
+    let budget = objects.create(Obj::budget(1_000, 1_000)).unwrap();
+    objects.acquire(budget);
+    let machine = world.machine();
+    let (threads, rounds) = if cfg!(miri) { (3, 6) } else { (4, 100) };
+    std::thread::scope(|scope| {
+        for core in 0..threads {
+            let objects = &objects;
+            scope.spawn(move || {
+                let _on = machine.attach(core);
+                let mut children = Vec::new();
+                for _ in 0..rounds {
+                    if let Ok(child) = objects.split(None, budget, 2, |left, kernel| {
+                        (kernel * 2 / left.max(1)).min(kernel / 2)
+                    }) {
+                        objects.acquire(child);
+                        children.push(child);
+                    }
+                }
+                for child in children {
+                    assert!(objects.release_counted(None, child));
+                }
+            });
+        }
+    });
+    assert_eq!(objects.left(budget), 1_000);
+    assert_eq!(objects.kernel_left(budget), 1_000);
+    assert_eq!(objects.chunks_paid_by(budget), 0);
+}

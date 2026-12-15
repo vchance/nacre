@@ -210,6 +210,15 @@ impl World {
         }
     }
 
+    /// This machine, for another thread to stand on: see `Machine::attach`.
+    pub fn machine(&self) -> Machine {
+        Machine {
+            base: self._memory.as_ptr() as usize,
+            sandbox: self.frames,
+            kernel: self.kernel,
+        }
+    }
+
     /// How many frames the kernel pool was given.
     pub fn kernel_total(&self) -> usize {
         self.kernel_total
@@ -377,6 +386,36 @@ impl World {
     /// The ranges passed to `sync_code` so far, as (address, length).
     pub fn synced(&self) -> Vec<(usize, usize)> {
         SYNCED.with(|synced| synced.borrow().clone())
+    }
+}
+
+/// A `World`'s machine, which other threads can be put on.
+#[derive(Clone, Copy)]
+pub struct Machine {
+    base: usize,
+    sandbox: &'static FrameAllocator,
+    kernel: &'static FrameAllocator,
+}
+
+/// A thread on a machine (`Machine::attach`), until dropped.
+pub struct Attached(());
+
+impl Machine {
+    /// Puts the calling thread, standing for core `core`, on this machine:
+    /// for tests that run several threads on one world, which must outlive
+    /// them. The thread's clock and logs are its own.
+    pub fn attach(self, core: usize) -> Attached {
+        assert!(MACHINE.get().is_none(), "one machine per thread");
+        MACHINE.set(Some((self.base, self.sandbox, self.kernel)));
+        CORE.set(core);
+        Attached(())
+    }
+}
+
+impl Drop for Attached {
+    fn drop(&mut self) {
+        MACHINE.set(None);
+        CORE.set(0);
     }
 }
 

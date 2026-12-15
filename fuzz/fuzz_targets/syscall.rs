@@ -29,7 +29,7 @@ use libfuzzer_sys::arbitrary::Unstructured;
 use libfuzzer_sys::fuzz_target;
 use nacre_core::cap::{Kind, ObjectId, Rights, SLOTS, rights};
 use nacre_core::fake::{COM_PORTS, DEVICE_BASE, DEVICE_PAGES, Fake, FakeContext, LINES, World};
-use nacre_core::object::Object;
+use nacre_core::object::{Account, Object};
 use nacre_core::scheduler::{
     After, Event, MAX_DOMAINS, Run, Scheduler, State, WORDS, call, status,
 };
@@ -256,7 +256,9 @@ impl Driver {
     /// Has process `q` make call `number` on another core inside the next
     /// `ALLOCATE` window, if there is one and it can then. Not an IPC call,
     /// which might switch threads, nor one that makes a budget the accounts
-    /// would have to learn of.
+    /// would have to learn of. `ALLOCATE` and `CREATE` made here enter the world
+    /// lock shared, as another core's would beside the first one's step, and
+    /// every other call of the table exclusively.
     fn in_window(&self, q: usize, number: u64, args: [u64; WORDS]) {
         let skipped = [
             call::CALL,
@@ -427,22 +429,22 @@ impl Driver {
         budgets.sort_unstable();
         budgets.dedup();
         for id in budgets.into_iter().map(ObjectId) {
-            if let Some(Object::Budget {
+            if let Some(Account {
                 left,
                 total,
                 kernel_left,
                 kernel_total,
                 parent,
                 ..
-            }) = global.objects.get(id)
+            }) = global.objects.get(id).and_then(Object::account)
             {
                 assert!(left <= total, "a budget holds more than it was given");
                 assert!(kernel_left <= kernel_total, "as above, of the pool");
                 paid += (total - left) as isize;
                 kernel_paid = kernel_paid.wrapping_add(kernel_total - kernel_left);
                 if parent.is_some() {
-                    paid -= *total as isize;
-                    kernel_paid = kernel_paid.wrapping_sub(*kernel_total);
+                    paid -= total as isize;
+                    kernel_paid = kernel_paid.wrapping_sub(kernel_total);
                 }
                 chunks += global.objects.chunks_paid_by(id);
             }
