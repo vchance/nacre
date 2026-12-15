@@ -7,6 +7,43 @@ meaning of an argument, a result or a status bumps the major version; one that
 adds a call or a feature bit bumps the minor version. `call::VERSION` reports
 both. Call numbers are never reused.
 
+## 3.0 (2026-12-15): mappings without a limit, `DELETE` in steps
+
+Why: a domain held at most 24 mappings in a fixed array, and deleting a
+capability, ending a domain or moving a capability searched or unmapped all
+of them in one hold of the kernel's lock (`docs/limits.md` 1.2 and 4.2). A
+mapping is now a record paid for by the budget of the domain it is in, on
+rings the kernel walks a bounded number at a time (`docs/limits.md` 4.4 step
+2; owner decision in `docs/review-2026-12-15.md` 12d).
+
+Changed, no argument or result moves:
+
+- `MAP` and `MAP_INTO` never answer `FULL`. A domain holds as many mappings
+  as its budget pays for: each page of mapping records (50 records) is one
+  page of the budget of the domain mapped into, as its page tables are.
+  `NO_MEMORY` when the budget cannot pay.
+- `DELETE` removes what was mapped through the capability at most 16 mappings
+  a hold of the lock, and the caller can be preempted between holds. Until
+  the last is gone the capability is *being deleted*: it stays in its slot
+  (a call that names the slot as a destination answers `OCCUPIED`), every
+  other call that names it answers `GONE`, and another `DELETE` of the slot
+  carries on with the same work and answers when the capability is gone. A
+  thread stopped in the middle of its `DELETE` leaves the capability being
+  deleted; the next `DELETE` of the slot, or the domain's end, finishes it.
+  `user::delete` is unchanged: it returns when the capability is gone.
+- A capability sent with `MOVE` keeps what the sender mapped through it: the
+  mappings stay in the sender's domain and go with the capability, as what
+  `MAP_INTO` derives from one does. The receiver's `REVOKE` of the capability
+  removes them; its `DELETE` leaves them to the capability it was derived
+  from. Before 3.0 the move unmapped them, which one hold cannot do for any
+  number of mappings. A receiver that needs the sender out of the memory
+  revokes what it received, as it already had to for capabilities the sender
+  derived before moving.
+- Deleting the last capability to a device-memory object removes every
+  mapping of it, in steps as above, before the object goes.
+
+Programs built for 2.x must be rebuilt: `user` checks the major version.
+
 ## 2.1 (2026-12-15): a budget counts pages only
 
 Why: kernel memory (page tables, object chunks, page lists) came from a pool

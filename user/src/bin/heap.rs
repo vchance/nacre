@@ -12,8 +12,8 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 use user::{
-    BUDGET, Error, allocate_from, create_endpoint, create_notification, delete, destroy,
-    domain_create, domain_end, heap, map_into, println, split,
+    BUDGET, Error, allocate, allocate_from, create_endpoint, create_notification, delete, derive,
+    destroy, domain_create, domain_end, heap, map, map_into, println, split,
 };
 
 user::program!(main);
@@ -63,6 +63,60 @@ fn wide_domains() {
     let again = split(BUDGET, 120).expect("the pages came back");
     destroy(again).expect("destroy");
     println!("heap: two domains of 41 page tables each ended and freed in steps");
+}
+
+/// Mappings without a limit (`docs/limits.md` 4.2): a domain is mapped into
+/// until its budget cannot pay for another page of records, and ended with
+/// all of them; and a capability mapped 300 times here is deleted, which the
+/// kernel does sixteen mappings a hold.
+fn many_mappings() {
+    const PAGE: u64 = 4096;
+    const GIB: u64 = 1 << 30;
+    let budget = split(BUDGET, 40).expect("split");
+    let child = domain_create(budget, "many").expect("a domain");
+    let page = allocate(1).expect("a page");
+    let mut mapped = 0u64;
+    let edge = loop {
+        let at = 0x4000_0000_0000 + GIB + mapped * PAGE;
+        match map_into(child, page, at, abi::access::READ_ONLY) {
+            Ok(()) => mapped += 1,
+            Err(error) => break error,
+        }
+        assert!(mapped < 100_000, "a budget of 40 pages paid for 100 000 mappings");
+    };
+    assert_eq!(edge, Error::OutOfMemory);
+    assert!(mapped > 1_000, "only {mapped} mappings for 40 pages");
+    // The budget is at its edge: nothing more comes from it.
+    assert_eq!(allocate_from(budget, 1), Err(Error::OutOfMemory));
+    domain_end(child).expect("end the domain");
+    destroy(budget).expect("destroy");
+    let again = split(BUDGET, 40).expect("the pages came back");
+    destroy(again).expect("destroy");
+
+    let through = derive(page, abi::rights::ALL, 0).expect("derive");
+    let base = 0x4000_0000_0000 + 40 * GIB;
+    for k in 0..300 {
+        map(through, (base + k * PAGE) as usize).expect("map");
+    }
+    // One page, 300 times.
+    // SAFETY: both addresses were mapped just above, writable, to one page
+    // nothing else uses.
+    unsafe {
+        ((base + 7 * PAGE) as *mut u64).write_volatile(0x6e61_6372_65);
+        assert_eq!(((base + 299 * PAGE) as *const u64).read_volatile(), 0x6e61_6372_65);
+    }
+    delete(through).expect("delete");
+    // Every place is free again, and the page is still ours.
+    for k in [0, 150, 299] {
+        map(page, (base + k * PAGE) as usize).expect("map where it was");
+    }
+    // SAFETY: mapped just above; the page is as it was left.
+    assert_eq!(unsafe { (base as *const u64).read_volatile() }, 0x6e61_6372_65);
+    delete(page).expect("delete");
+    println!(
+        "heap: a domain mapped into to its budget's edge ({mapped} mappings) and ended; \
+         a capability mapped 300 times deleted"
+    );
 }
 
 fn main(_: usize) {
@@ -137,6 +191,7 @@ fn main(_: usize) {
     assert_eq!(delete(small), Err(Error::NoCapability));
 
     wide_domains();
+    many_mappings();
 
     let mut huge: Vec<u8> = Vec::new();
     let refused = huge.try_reserve_exact(8 << 20).is_err();

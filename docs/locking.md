@@ -587,8 +587,10 @@ object's capabilities to another's, and it can be locked an object at a time.
 - Each object gets a **holders lock** and a root. Capabilities with no parent
   hang from the object's root, so every capability to an object is reachable
   from the object: no sweep of every table to find them.
-- Every mapping becomes a node under the capability it was mapped through
-  (today `MAP_INTO` mappings are found by scanning every domain's mappings).
+- Every mapping becomes a node under the capability it was mapped through.
+  (Built another way in docs/limits.md 4.4 step 2, under the world lock: a
+  mapping is a record on a ring whose head belongs to the capability's node,
+  and nothing scans. The rings are what a per-domain lock would guard.)
 - The count of capabilities with `RECEIVE` on an endpoint moves under the
   endpoint's holders lock.
 - Nodes are claimed from their pool with an atomic bitmap, like frames.

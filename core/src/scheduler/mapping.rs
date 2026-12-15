@@ -63,19 +63,22 @@ pub const UNMAP_PAGES: usize = PAGE / 8;
 pub(super) struct Allowance {
     mappings: usize,
     pages: usize,
+    /// The most of each: `Global::unmap_step`.
+    most: (usize, usize),
 }
 
 impl Allowance {
-    pub(super) fn new() -> Self {
+    pub(super) fn new(most: (usize, usize)) -> Self {
         Allowance {
             mappings: 0,
             pages: 0,
+            most,
         }
     }
 
     /// Whether the hold has done what it may.
     pub(super) fn spent(&self) -> bool {
-        self.mappings >= UNMAP_BATCH || self.pages >= UNMAP_PAGES
+        self.mappings >= self.most.0 || self.pages >= self.most.1
     }
 
     pub(super) fn took(&mut self, pages: usize) {
@@ -300,7 +303,7 @@ impl<H: Host> Locked<'_, '_, H> {
     /// One hold's worth of deleting the capability in `slot` of domain `d`.
     /// True if it is gone.
     pub(super) fn delete_step(&mut self, d: usize, slot: usize) -> bool {
-        self.delete_within(d, slot, &mut Allowance::new())
+        self.delete_within(d, slot, &mut Allowance::new(self.g.unmap_step))
     }
 
     /// `DELETE` by thread `t` of domain `d`: drops the capability in `slot`.

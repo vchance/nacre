@@ -128,7 +128,8 @@ The calling thread does the work without returning to its program. Each step
 runs under the global lock with every table, and does one of: end one domain
 (at most 64 threads and 32 capabilities, as `DOMAIN_END`) or take one step of
 freeing a domain that has ended (see below); stop one thread; destroy one
-device; remove one mapping; drop an `ALLOCATE` half made from a budget that goes
+device; remove one mapping (the first on the object's ring of mapping
+records, in whatever domain: nothing is searched); drop an `ALLOCATE` half made from a budget that goes
 (docs/realtime.md); or destroy one object (a sweep of 512 slots, at
 most 64 wake-ups, at most 512 frames). Finding the object descends at most 16
 budgets. No cursor is kept: a step looks at what is left, so a `DESTROY` of
@@ -149,7 +150,9 @@ preemption: its own domain or thread and the budgets above it, at most about
 
 **A domain's end is itself stepped** (docs/limits.md 4.3, L2 step 1). Ending
 a domain stops its threads and deletes its capabilities in one hold, as
-before; freeing its mappings and page tables is `free_domain_step`, bounded
+before, except that a capability with something mapped through it is only
+marked being deleted (docs/limits.md 4.4, step 2) and goes in the steps;
+freeing its mappings and page tables is `free_domain_step`, bounded
 (docs/realtime.md section 7), and a `DESTROY` step on a domain that is
 ending is one such step. A domain that ends by itself (`EXIT`, a fault,
 `DOMAIN_END`) and is not freed in the first step gets a thread of its own
@@ -174,3 +177,15 @@ yet.
   touching memory that teardown removed faults.
 - `REVOKE` and `DELETE` take no objects away but by their last reference
   (`REVOKE` is now preemptible, docs/revocation.md).
+
+### A capability that is being deleted (L2 step 2)
+
+A `DELETE` takes steps when the capability has many mappings, and the
+capability is marked being deleted meanwhile. A `DESTROY` that reaches the
+object first removes the object's mappings itself, by the object's ring, and
+makes the capability dead in its slot with the mark kept; the `DELETE` then
+finds nothing mapped and frees the slot. A `DESTROY` that reaches the
+deleting thread or its domain ends them as any other, and the domain's end
+finishes the deletion. Model:
+`loom_the_steps_of_a_delete_racing_a_destroy_of_the_memorys_budget`; test:
+`tests/mapping.rs` `a_destroy_overtakes_a_delete_in_progress`.

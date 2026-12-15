@@ -19,9 +19,11 @@
 //! Fixed by the kernel's tables, whatever the budget paid for: ending a domain is
 //! at most `MAX_THREADS` threads, `cap::SLOTS` capabilities (each deletion
 //! hands its children in the derivation tree to its parent, at most `PLACES` of
-//! them) and `MAX_MAPPINGS` mappings; a mapping is at most `PageList::MAX` pages (16 384 for device
-//! memory); destroying an object looks at every table's every slot, every
-//! thread and every mapping, and frees at most `PageList::MAX` pages. Finding
+//! them; one with mappings is left being deleted for the steps that free the
+//! domain); removing a mapping is at most `PageList::MAX` pages (16 384 for
+//! device memory), found by the object's ring of records; destroying an
+//! object looks at every table's every slot and every thread, and frees at
+//! most `PageList::MAX` pages. Finding
 //! the next object follows budgets down at most `abi::budget::MAX_DEPTH` levels,
 //! taking the first object in the first chunk, and skips only what a domain or
 //! thread still being ended holds, of which there are at most `MAX_DOMAINS`

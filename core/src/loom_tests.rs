@@ -1240,10 +1240,18 @@ fn syscall_as_given(s: &Sched, p: usize, core: usize, number: u64, args: [u64; W
                 if waiting {
                     thread::yield_now();
                 }
-                match s.finish(s.id(p), context, Event::Work, core) {
+                let id = s.id(p);
+                match s.finish(id, context, Event::Work, core) {
                     After::Continue(context) => break Done::Ran(context.result.expect("answered")),
                     After::Work(next, wait) => (context, waiting) = (next, wait),
-                    _ => panic!("a DESTROY that did not come back"),
+                    // Ended between two steps (its domain's end reached it):
+                    // its core lets it go.
+                    After::Stop => {
+                        assert!(s.park(id).is_none());
+                        assert!(!s.alive(p) || s.id(p) != id, "stopped in its work, and alive");
+                        break Done::Ended;
+                    }
+                    After::Switch(_) => panic!("a step switched"),
                 }
             }
         }
@@ -2278,11 +2286,7 @@ fn destroy_against(into: fn(u64, u64, u64) -> (u64, [u64; 4])) {
         assert!(s.global().objects.get(object).is_none());
         assert_eq!(s.global().domains.iter().flatten().count(), 1);
         assert_eq!((0..crate::scheduler::MAX_THREADS).filter(|&i| s.alive(i)).count(), 2);
-        assert!(
-            s.global().domains[d]
-                .as_ref()
-                .is_some_and(|domain| domain.mappings.iter().all(Option::is_none))
-        );
+        assert!(s.mappings(d).is_empty());
     });
 }
 
@@ -2304,6 +2308,183 @@ fn loom_destroy_racing_a_thread_start() {
     destroy_against(|_, _, thread| {
         let base = crate::space::USER_BASE as u64;
         (call::THREAD_START, [thread, base + 0x40, base + 0x1000, 0])
+    });
+}
+
+/// A `DELETE` that takes several holds of the lock (a mapping a hold, under
+/// loom) by `m` on core 0, racing a call by another thread `t` of the same
+/// domain on core 1. `m` holds memory and a capability `through` derived from
+/// it, through which two mappings are made; `other` is the racing call, made
+/// from those two slots. Whichever way they interleave: the deleted
+/// capability is gone, nothing stays mapped through it, the memory is held by
+/// its one capability, and the records and rings agree.
+fn delete_against(other: fn(u64, u64) -> (u64, [u64; 4]), answers: &'static [u64]) {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    check_big(move || {
+        let (s, budget, _) = world();
+        let notification = s.create_unowned(Object::notification());
+        let (m, t, _) = two_threads(&s, budget, notification);
+        let b = crate::scheduler::BUDGET_SLOT as u64;
+        let d = s.domain_of(m);
+        let memory = made(&s, m, call::ALLOCATE, [b, 1, 0, 0]);
+        let through = made(&s, m, call::DERIVE, [memory, rights::ALL, 0, 0]);
+        let object = s.capability_of(d, memory).expect("memory").object;
+        let at = crate::space::USER_BASE as u64 + 0x10_0000;
+        for k in 0..2 {
+            made(&s, m, call::MAP, [through, at + k * 4096, 0, 0]);
+        }
+        let (number, a) = other(memory, through);
+        let racing = {
+            let s = s.clone();
+            spawn_big(move || syscall(&s, t, 1, number, args(a)))
+        };
+        let deleted = syscall(&s, m, 0, call::DELETE, args([through, 0, 0, 0]));
+        // Gone by its own steps, or found gone already.
+        assert!(
+            matches!(deleted, Done::Ran([status::OK | status::NO_CAPABILITY, ..])),
+            "{deleted:?}"
+        );
+        let done = racing.join().unwrap();
+        match done {
+            Done::Ran([status, ..]) if answers.contains(&status) => {}
+            other => panic!("{other:?}"),
+        }
+        s.check_waits();
+        assert!(s.capability_of(d, through).is_none());
+        assert!(s.mappings(d).is_empty(), "{:?}", s.mappings(d));
+        assert_eq!(s.global().objects.references(object), 1);
+    });
+}
+
+/// A `MAP` through a capability while it is being deleted: it comes wholly
+/// before, and what it mapped goes with the rest, or it is refused, `GONE`
+/// while the capability is being deleted and `NO_CAPABILITY` once it is not
+/// there.
+#[test]
+fn loom_a_delete_in_steps_racing_a_map_through_the_capability() {
+    delete_against(
+        |_, through| {
+            let address = crate::space::USER_BASE as u64 + 0x20_0000;
+            (call::MAP, [through, address, 0, 0])
+        },
+        &[status::OK, status::GONE, status::NO_CAPABILITY],
+    );
+}
+
+/// A `REVOKE` of the capability the deleted one was derived from: the walk
+/// reaches the capability while it is being deleted, takes a step of the
+/// same work, and removes it; the `DELETE` finds less to do, or nothing.
+#[test]
+fn loom_a_delete_in_steps_racing_a_revocation_that_reaches_the_capability() {
+    delete_against(|memory, _| (call::REVOKE, [memory, 0, 0, 0]), &[status::OK]);
+}
+
+/// A `DELETE` in steps by a thread of a child domain on core 1, racing the
+/// end of that domain by its parent on core 0. The end marks the capability
+/// being deleted (it is already) and the steps that free the domain remove
+/// what is left; the thread is ended at a step, never within one, or
+/// finishes first. Nothing of the child is left, and the memory is held by
+/// the parent's capability alone.
+#[test]
+fn loom_a_delete_in_steps_racing_the_end_of_its_domain() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    check_big(|| {
+        let (s, budget, _) = world();
+        let m = s.spawn_bare("m", &[], budget).unwrap();
+        let b = crate::scheduler::BUDGET_SLOT as u64;
+        let child = made(&s, m, call::DOMAIN_CREATE, [b, 0, 0, 0]);
+        let memory = made(&s, m, call::ALLOCATE, [b, 1, 0, 0]);
+        let object = s.capability_of(s.domain_of(m), memory).expect("memory").object;
+        let given = [child, memory, 3, rights::ALL, 0, 0, 0, 0];
+        assert!(matches!(syscall(&s, m, 0, call::DOMAIN_GIVE, given), Done::Ran([status::OK, ..])));
+        let thread = made(&s, m, call::THREAD_CREATE, [b, child, 0, 0]);
+        RUNS.lock().unwrap().clear();
+        let base = crate::space::USER_BASE as u64;
+        made(&s, m, call::THREAD_START, [thread, base + 0x40, base + 0x1000, 0]);
+        let x = RUNS.lock().unwrap().pop().expect("queued by the start").1;
+        let id = s.id(x);
+        assert!(s.admit(id, 1).is_some());
+        for k in 0..2 {
+            let mapped = syscall(&s, x, 1, call::MAP, args([3, base + 0x10_0000 + k * 4096, 0, 0]));
+            assert!(matches!(mapped, Done::Ran([status::OK, ..])), "{mapped:?}");
+        }
+        RUNS.lock().unwrap().clear();
+        let deleter = {
+            let s = s.clone();
+            spawn_big(move || {
+                let done = syscall(&s, x, 1, call::DELETE, args([3, 0, 0, 0]));
+                // Answered: its core is interrupted, and ends it if the
+                // domain's end has marked it meanwhile.
+                if let Done::Ran(_) = done {
+                    s.interrupted(id);
+                }
+                // Ended, and its slot taken at once by the thread that frees
+                // the domain: `syscall` sees a thread alive in the slot.
+                if s.id(x) != id { Done::Ended } else { done }
+            })
+        };
+        let ended = syscall(&s, m, 0, call::DOMAIN_END, args([child, 0, 0, 0]));
+        assert_eq!(ended, Done::Ran([status::OK, 0, 0, 0, 0, 0, 0, 0]));
+        let done = deleter.join().unwrap();
+        assert!(
+            matches!(done, Done::Ran([status::OK, ..]) | Done::Ended),
+            "{done:?}"
+        );
+        // The kick reaches its core if the thread was not ended by then.
+        if s.alive(x) && s.id(x) == id {
+            assert!(!s.interrupted(id));
+        }
+        // What the end left, a thread of the child's own frees.
+        free_endings(&s, 0);
+        s.check_waits();
+        assert_eq!(s.global().domains.iter().flatten().count(), 1);
+        assert_eq!(s.global().objects.references(object), 1);
+        assert_eq!((0..crate::scheduler::MAX_THREADS).filter(|&i| s.alive(i)).count(), 1);
+    });
+}
+
+/// The steps of a `DELETE` by `t` on core 1 racing a `DESTROY`, by `m` on
+/// core 0, of the budget that paid for the memory: the `DESTROY` removes the
+/// object's mappings by the object's own ring, a step each, and makes the
+/// capability dead where it is, still being deleted; the `DELETE` removes
+/// what it finds and then the capability, dead or not. Both are answered,
+/// the memory and the budget are gone, and the slot is free.
+#[test]
+fn loom_the_steps_of_a_delete_racing_a_destroy_of_the_memorys_budget() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    check_big(|| {
+        let (s, budget, _) = world();
+        let notification = s.create_unowned(Object::notification());
+        let (m, t, _) = two_threads(&s, budget, notification);
+        let b = crate::scheduler::BUDGET_SLOT as u64;
+        let d = s.domain_of(m);
+        let left = s.global().objects.left(budget);
+        let sub = made(&s, m, call::SPLIT, [b, 40, 0, 0]);
+        let memory = made(&s, m, call::ALLOCATE, [sub, 1, 0, 0]);
+        let object = s.capability_of(d, memory).expect("memory").object;
+        let at = crate::space::USER_BASE as u64 + 0x10_0000;
+        for k in 0..2 {
+            made(&s, m, call::MAP, [memory, at + k * 4096, 0, 0]);
+        }
+        let tables = s.global().domains[d].as_ref().unwrap().charged;
+        let deleter = {
+            let s = s.clone();
+            spawn_big(move || syscall(&s, t, 1, call::DELETE, args([memory, 0, 0, 0])))
+        };
+        let destroyed = syscall(&s, m, 0, call::DESTROY, args([sub, 0, 0, 0]));
+        assert_eq!(destroyed, Done::Ran([status::OK, 0, 0, 0, 0, 0, 0, 0]));
+        let deleted = deleter.join().unwrap();
+        assert_eq!(deleted, Done::Ran([status::OK, 0, 0, 0, 0, 0, 0, 0]));
+        s.check_waits();
+        assert!(s.global().objects.get(object).is_none());
+        assert!(s.capability_of(d, memory).is_none());
+        assert!(s.mappings(d).is_empty());
+        // The budget has all of it back but the tables the mappings needed,
+        // which stay the domain's, and the dead capability to the sub-budget
+        // costs nothing.
+        let kept = s.global().domains[d].as_ref().unwrap().charged;
+        assert!(kept <= tables);
+        assert_eq!(s.global().objects.left(budget), left - (kept - 1));
     });
 }
 

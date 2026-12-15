@@ -707,7 +707,7 @@ pub struct Global<H: Host> {
     cores: usize,
     /// For each endpoint slot: how many capabilities, in any table, name it
     /// with the `RECEIVE` right. Kept exactly: every place a capability is put
-    /// in a table (`note_received`) and every deletion (`delete_capability`)
+    /// in a table (`note_received`) and every deletion (`delete_finish`)
     /// updates it. They run with the world lock held, and a count changes only
     /// with the table of the capability held too, except by a call that holds
     /// it shared: that is `CREATE`, whose endpoint is new and not yet anyone's
@@ -741,6 +741,10 @@ pub struct Global<H: Host> {
     /// How much one step of freeing an address space does (`TABLE_STEP`);
     /// tests make it small, so that a small space takes many steps.
     pub table_step: (usize, usize),
+    /// How many mappings, and how many pages, one hold of the lock unmaps
+    /// before it begins no further mapping: `(UNMAP_BATCH, UNMAP_PAGES)`. A
+    /// test or a fuzzer may make it small.
+    pub unmap_step: (usize, usize),
 }
 
 /// The derivation tree: a node for each place a capability can be.
@@ -844,6 +848,7 @@ macro_rules! scheduler_body {
                 pending: [None; MAX_THREADS],
                 orphans: false,
                 table_step: TABLE_STEP,
+                unmap_step: (UNMAP_BATCH, UNMAP_PAGES),
             }),
             endpoint_slots: Slots::new(),
             notification_slots: Slots::new(),
@@ -3137,7 +3142,7 @@ impl<H: Host> Locked<'_, '_, H> {
         }
         // Its mappings, along its own ring; then what is left of its
         // capabilities, which nothing of its own is mapped through any more.
-        let mut allowance = Allowance::new();
+        let mut allowance = Allowance::new(self.g.unmap_step);
         while let Some(record) = self.domain(d).records.first {
             if allowance.spent() {
                 return Freed::More;

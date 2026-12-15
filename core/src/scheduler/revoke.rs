@@ -17,9 +17,9 @@
 //! Fixed by the kernel's tables, however much is revoked. Finding the leaf
 //! follows first children from where the walk was, at most `PLACES` links, and
 //! over a whole walk each link is followed about once. Deleting it repoints
-//! its neighbours (it has no children), looks at every mapping and every
+//! its neighbours (it has no children), looks at every
 //! thread, wakes at most every thread, and may let go of one object. Removing
-//! a mapping is at most `PageList::MAX` pages and one shootdown, and a batch
+//! a mapping (the head of one of the leaf's two rings, `mapping.rs`) is at most `PageList::MAX` pages and one shootdown, and a batch
 //! ends once it has unmapped that many; a mapping of device memory, which may be
 //! larger, ends it.
 //!

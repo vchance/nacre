@@ -739,11 +739,16 @@ def check(text, cores, arm=False):
         # A domain with more page tables than one hold frees: ended, and
         # freed in steps by its own thread and by its budget's DESTROY.
         "heap: two domains of 41 page tables each ended and freed in steps",
+        # Mappings without a limit: a domain mapped into until its budget
+        # cannot pay, ended with them all; a DELETE in steps.
+        "heap: a domain mapped into to its budget's edge (",
+        "mappings) and ended; a capability mapped 300 times deleted",
+        "deletion: ",
         "[kernel] heap exited",
         "fuzzer: survived",
         "allocating after: answered",
         "fuzzer: a call that does not exist is invalid",
-        "version: 2.1 features 0x3f",
+        "version: 3.0 features 0x3f",
         # A fault handler maps the missing page and resumes, then ends it.
         "root: lazy: mapped the page it wrote to and resumed it",
         "lazy: the page is here, and holds 42",
