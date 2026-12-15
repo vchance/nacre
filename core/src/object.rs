@@ -11,7 +11,7 @@
 //! A budget counts two things. Its **pages** are what it may have the kernel
 //! use for it. Its **kernel pages** are how many of those may come from the
 //! kernel pool, which is much smaller than the rest of memory: a chunk, a
-//! directory, a page table or a memory object's page list is charged to both,
+//! page table or a memory object's page list is charged to both,
 //! and a page a program maps only to the first. Both are split down the tree
 //! and come back together, so the pool frames held for programs never exceed
 //! what their budgets were given of the pool (`docs/limits.md` 1.3).

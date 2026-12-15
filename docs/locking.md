@@ -280,6 +280,97 @@ address space's end (up to 128 frames, one at a time) stays. `CREATE`, `SPLIT`,
 lock; this note moves them with those calls (stages 3 to 6). Zeroing of the
 boot images is at boot only.
 
+### 3.9 Built in stage 3
+
+`core/src/object.rs`, `core/src/scheduler/shared.rs`, `allocate.rs`.
+`ALLOCATE`, `CREATE` and `SPLIT` hold the world lock **shared** and their
+caller's table, and nothing else is global. `Scheduler::set_shared_calls(false)`
+runs the same bodies under the exclusive lock, which the property test compares.
+
+**Budget locks.** A budget's `left`, `kernel_left` and `total`s are atomics; its
+lock (`Entry::lock`, rank `BUDGET`, the highest, with no index so that no core
+can hold two) guards what changes together: the charge, the list of chunks it
+paid for, which of their places are taken and where there is room. The kernel's
+own chunks have one lock of their own. A hold is constant: a charge, a place in
+a chunk, one new chunk's frame, or a removal. Frames of an object are never
+zeroed or freed under it. `dying` is read under the lock for the budget and each
+ancestor (at most 16 reads); it is set only by an exclusive holder, so a charge
+is wholly before a `DESTROY` or sees the flag.
+
+**Reference counts** are atomic, as in `Arc` (decrement `Release`, fence
+`Acquire` before destroying). The last release takes the owner's lock to remove
+the entry; the owner is held by a reference of its own until the refund is done,
+and the entry's object (and with it the memory's frames) is dropped, and an
+emptied chunk's frame freed, **before** the refund. That ordering keeps the
+guarantee of section 3.2's "kernel pages" exact: no core is told it has pool
+pages that are not yet free. A refund to a parent is a new hold after the child's
+is let go.
+
+**Ids.** A chunk's number is the number of its frame in the kernel pool; a bit a
+frame (`FrameAllocator::tag`, words after the bitmap's levels) says it is a
+chunk, so a number that names none finds nothing. The directory, its lock and
+its pages ("spent for good") are gone, so `kernel_reserve` is the device claims
+alone, and a budget's first object costs one page, not two, once in 512 chunks.
+
+**What each shared call touches** (the table of `shared.rs`, with the reasons):
+
+| Call | Takes | Why it is safe against other shared calls and against IPC |
+|---|---|---|
+| `CREATE` | own table; the budget's lock once (charge for the chunk if new, place the object); the pool for a new chunk; an endpoint, notification or reply slot (atomic bitmap); one tree node (atomic bitmap); its own counter of ids | the slot and the node are claimed by an atomic and are nobody's until the capability is in the table; the IPC path reaches a slot only through a capability, and the new one is not yet anywhere; a count of receivers is raised while the table is held, for a new endpoint only; exclusive calls are kept out by the world lock |
+| `SPLIT` | own table; the parent's lock once (share computed, charge, child placed with its depth, kernel pages granted); tree node | the share is computed under the parent's lock, so another charge cannot change it between the choice and the charge |
+| `ALLOCATE`, first step | own table; the budget's lock once for the whole cost; a reference to the budget; the thread's `making` lock | two allocations from one budget are separate by what each charged; the reference stops the budget being freed under the record |
+| later steps and the record | the thread's `making` lock alone; then (shared, own table) the budget's lock once to place the object (`place_charged`, the pages already charged), tree node | no frame is free while zeroed (stage 1's rule); the object appears with all its pages or not at all |
+| `ALLOCATE` cancelled (`REVOKE`, `DESTROY`, the thread's end) | exclusive: the `making` lock, then frames freed, then refund | as stage 1 |
+
+None of it is read by the IPC path without capabilities, which holds only a
+table and the locks of IPC objects. A call with capabilities holds the
+exclusive lock still (stage 5). `receivers` and `closed` of the endpoints, and
+the tree's nodes and `of` table, are atomics for this stage; the tree's links
+are still changed only exclusively (`&mut Tree`), which the type enforces, and
+`insert_root` is the one `&self` change. A tree node is claimed from a bitmap in
+place of the free list that threaded through them, which the note's "a root
+capability links to nothing, so no tree lock" did not allow for.
+
+**Where the note and the code disagree.**
+
+- The note ranks the budget lock 4, under the domain's. It is the highest rank
+  here (11, above the stage-1 `PAGES` lock): nothing is taken under it, and the
+  checker shows that by rank alone; "one at a time" is by having no index.
+- The note says an id in use "always names a live chunk" because teardown
+  rewrites capabilities to dead ones before an id is reused. That still holds
+  and is what `a_stale_capability_never_names_what_takes_its_number` tests, but
+  the number of a freed chunk is now reused by the very next chunk of any budget
+  (the lowest free frame goes first), as a directory slot was. The tag bit only
+  rejects numbers of frames that are not chunks at all.
+- The note has `DESTROY` set `dying`, then take the budget's lock. `DESTROY`
+  holds the world exclusively, so no charge is in progress when it sets the flag;
+  it does not need the lock.
+- The note says `ALLOCATE` is "a table search" under its lock. Its hold of the
+  table is that, and the budget's lock is held for less.
+
+**What is not shared yet.** `working`, the word of threads in the middle of a
+call (a bit per thread), is still one cache line that all shared calls write.
+`Objects::children`, `chunk_count` and the like are for exclusive holders.
+`THREAD_CREATE`, `DOMAIN_CREATE` and `MAP` still zero a few kernel frames
+under the exclusive lock.
+
+**Metrics.** Each core counts shared entries by kind (`shared_lock`: waits are
+for an exclusive holder) and budget locks (`budget_lock`); layout version 7.
+`slow_calls` and `global_lock` count only exclusive entries. The kernel prints
+`global lock shared, ...` and `budget locks` lines beside `global lock, ...`.
+
+**Checked.** Loom (each with threads on cores of their own, the machine's
+`core()` now a thread-local): two `SPLIT`s from one budget; a `SPLIT` and a
+`CREATE` against the `DESTROY` of their budget; an `ALLOCATE` against a
+`CREATE` from one budget (reference count against lookup); two `ALLOCATE`s into
+one domain; the last reference dropped against the lookup of a sibling in the
+same chunk. Host threads (`Machine::attach`): four threads charging, refunding,
+making and releasing against one budget, and splitting it; roots put by four
+threads at once. A property test runs random `SPLIT`, `CREATE`, `ALLOCATE`,
+`DELETE`, `DESTROY` sequences in both forms and compares answers and books. The
+system-call fuzzer's window runs the other core's non-IPC calls, now shared,
+beside an `ALLOCATE` step, and its accounts read the budgets' atomics.
+
 ## 4. The world lock
 
 What replaces `lock_global`:
@@ -354,9 +445,9 @@ starves.
 - `working` (threads mid-call) is still one shared word; it goes with the call
   that stops needing the exclusive mode.
 
-**Not yet.** Shared entries are not counted by the lock metrics; the stage that
-first uses them adds that. The global-lock counters now count exclusive holds,
-their waits including the wait for shared sections.
+**Counting.** Shared entries are counted from stage 3 (3.9). The global-lock
+counters count exclusive holds, their waits including the wait for shared
+sections.
 
 **Checked.** Loom: a writer against one reader (3 preemptions) and against two
 (1 preemption, or the model takes minutes), a second writer against a reader
@@ -373,7 +464,7 @@ Outermost first. "One" means never two of the class at once.
 | 1a | Interrupt line | as now | one |
 | 2 | Holders, per object | the object's derivation tree, its count of receivers, its dying mark | one |
 | 3 | Domain | address space, mappings, lifecycle, default fault handler, ceiling | one |
-| 4 | Budget | section 3.2 | one; nothing under it |
+| 4 | Budget (built: rank 11, above every other, no index) | section 3.2 | one; nothing under it |
 | 5–11 | Endpoint or notification, reply, link, thread, timer, run queue, console | as now (docs/ipc.md 4.13) | as now |
 
 Most held at once by a shared call: two tables, holders, domain, budget (5); on
@@ -659,7 +750,7 @@ except beside 512-page allocations on 8 workers (223 to 92 us).
   global lock once to record.
 - 16 pages: 10% more on 2 to 8 cores, and **6 to 7% less on one**, the cost of
   a second hold of the lock (with its 16 table locks) for a call that had one.
-  The lock is still the bound; stage 3 takes `ALLOCATE` off it.
+  The lock is still the bound; stage 3 takes `ALLOCATE` off it ("After stage 3").
 - The churn case on one core is noisy (one run in five far lower in each
   kernel); its other figures are unchanged.
 - The global lock, summed over a run: held 6.3 s before and 5.9 s after, waited
@@ -695,6 +786,61 @@ as a gain. The observer's round trip on core 0 (9.1 to 9.4 us beside one
 worker, 9.1 to 19 us beside IPC workers) and how late it woke are unchanged
 within the noise. The global lock over a run: held 5.9 s before and after,
 waited for 15.2 s before and after.
+
+### After stage 3 (2026-12-15)
+
+The same machine (QEMU with HVF, 8 cores, debug kernels, 200 ms a case), the
+kernel of master (5934a27, stage 2 and what followed it) and the kernel of this
+stage run alternately, five runs each, medians; the host's load average was 2 to
+5 from other programs. Operations a second a core, before / after:
+
+| Case | 1 core | 2 | 4 | 8 |
+|---|---|---|---|---|
+| `ALLOCATE` 16 pages and `DELETE`, own domain | 18687 / 22704 | 12088 / 14813 | 5977 / 8086 | 1694 / 2256 |
+| `ALLOCATE` 512 pages and `DELETE`, own domain | 1676 / 2584 | 1527 / 2278 | 867 / 1755 | 226 / 694 |
+| `DERIVE`, `MAP`, `DELETE`, own domain | 20518 / 19826 | 11885 / 11432 | 5491 / 5669 | 1633 / 1570 |
+| `ALLOCATE` 16 pages, one domain and budget | 18417 / 22527 | 11989 / 14683 | 5895 / 7576 | 1623 / 2003 |
+| `ALLOCATE` 512 pages, one domain | 1710 / 2560 | 1532 / 2262 | 886 / 1649 | 238 / 677 |
+| `DERIVE`, `MAP`, `DELETE`, one domain | 20540 / 20112 | 11358 / 11007 | 5007 / 4976 | 1295 / 1263 |
+| Split a budget, start a domain, `DESTROY` | 1113 / 1054 | 600 / 561 | 269 / 247 | 124 / 115 at 6 cores |
+| `DERIVE`, `SEND`, `REVOKE` a session | 11713 / 11600 | 6661 / 6520 | 3257 / 2944 | 899 / 909 |
+| IPC round trip (same core) | 97661 / 95656 | 95825 / 94656 | 91963 / 92095 | 57173 / 57410 |
+
+The ranges of the five runs do not overlap for the `ALLOCATE` cases at any core
+count but 8 cores with 16 pages (1215 to 2301 after, 1450 to 1716 before).
+
+- **`ALLOCATE`, 512 pages**: 1.5 times the work on one core, 1.5 on 2, 1.9 to
+  2.0 on 4, and 2.8 to 2.9 on 8. At 8 cores that is 30% of one core's rate (it was
+  13%): the chunks' records no longer queue for the exclusive lock.
+- **`ALLOCATE`, 16 pages**: 21 to 23% more on one and two cores, 29 to 35% on
+  four, 23 to 33% on eight. More on one core than the lock's waits explain: a
+  call no longer takes the 16 tables, only its own, twice.
+- **The calls that still enter exclusively**: `DERIVE`, `MAP`, `DELETE` is 2 to
+  4% lower at 1 and 2 cores, within the runs' spread at 4 and 8; the churn case
+  (`SPLIT`, `DOMAIN_CREATE`, `DESTROY`) 5 to 8% lower at every core count, with the
+  runs' ranges apart; the session case 1 to 2% lower at 1 and 2 cores, noisier
+  above. None of these calls was converted. What changed on their paths is an
+  atomic reference count and an atomic tree node for a plain count, a lock
+  taken on every object removal, and a pool frame number for a directory lookup;
+  the exclusive call's own hold also waits for shared sections now. I have not
+  separated these; the cost is a few per cent, and it is what stage 3 charges the
+  calls it did not convert.
+- **IPC round trip**: unchanged within the runs' spread (-2.1% to +0.4%). It
+  takes no world lock and no budget lock.
+- The observer on core 0 (docs/realtime.md): its round trip beside `ALLOCATE`
+  of 512 pages at 4 workers went from 23 to 12 us, and beside 16 pages at 8
+  workers it went from 52 to 76 us (it was 50 to 71 in the one-domain case):
+  the workers are doing a third more `ALLOCATE`s, and the lock they leave is one
+  that the observer's own calls, which go through it exclusively when they
+  `DELETE`, wait for. How late it wakes did not get worse beyond the noise
+  (8 workers: 192 to 248 us beside 16-page allocations, 117 to 53 us beside
+  512-page ones).
+- The global lock, exclusive, summed over a run: held 5.9 s before and 4.8 s
+  after, waited for 15.2 s and 10.4 s. Shared entries over a run (median of the
+  five): 340 thousand, of which 75 thousand waited for an exclusive holder, 2.7
+  s waiting in all, held 0.62 s in all (p50 under 2 us, p99 under 16 us);
+  103 thousand budget-lock holds, none of which waited, 37 ms in all (p99
+  under 2 us).
 
 ## 11. Verifying
 
@@ -766,7 +912,7 @@ stage whose "after" numbers say the next is not worth it.
 | 0 | Lock metrics, the `scale` program, the "before" numbers. No core limit: per-core blocks and core sets sized at boot (section 9). | none |
 | 1 | **Built** (3.8, "After stage 1"). Zeroing outside the lock: an `ALLOCATE` step lets go of the global lock, claims and zeroes, takes it again to record. The lock-free bitmap with counts, per-core cursors and batch claims. | none; `ALLOCATE` holds the lock for microseconds less a chunk |
 | 2 | **Built** (4.1, "After stage 2"). The world lock, every non-IPC call exclusive. Per-core capability ids and "current" call; atomic slot pools. | none: same behaviour, new mechanism |
-| 3 | Budget locks, atomic reference counts, object ids from frame numbers. | `ALLOCATE`, `CREATE`, `SPLIT` |
+| 3 | **Built** (3.9, "After stage 3"). Budget locks, atomic reference counts, object ids from frame numbers. | `ALLOCATE`, `CREATE`, `SPLIT` |
 | 4 | Domain locks; one shootdown a hold. | `MAP`, `WRITE`'s copy, `DOMAIN_INFO`, `CONTEXT_SET`, `CONTEXT_BIND`, `DOMAIN_CEILING`, `THREAD_CREATE`, `THREAD_START`, `THREAD_STOP` |
 | 5 | Holders locks, object roots, mappings as nodes, condemned capabilities. | `DERIVE`, `DELETE`, `MAP_INTO`, `DOMAIN_GIVE`, `FAULT_HANDLER`, IPC with capabilities, `REVOKE` |
 | 6 | Teardown, domain end and fault delivery as shared steps. | `DESTROY`, `EXIT`, `DOMAIN_END`, `THREAD_EXIT`, `DOMAIN_CREATE`, faults |
