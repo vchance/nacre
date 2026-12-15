@@ -64,14 +64,14 @@ pub use priority::Placement;
 use crate::arch::Arch;
 use crate::cap::{self, Capability, Kind, ObjectId, Rights, rights};
 use crate::elf;
-use crate::frames::PageList;
+use crate::frames::PageTree;
 use crate::ipc::{
     CAPS, Endpoint, Notification, Parcel, Queued, Reply as ReplyObject, ReplyState, Threads, Window,
 };
 use crate::metrics::{self, Cores, Metrics, Millis};
 use crate::mm::{Kind as Access, PAGE};
 use crate::name::Name;
-use crate::object::{ChargeError, Handle, Meter, Object, Objects, Slot};
+use crate::object::{ChargeError, Handle, Meter, Object, Objects, Owed, Slot};
 use crate::records::{Pool, RecordId, Records};
 use crate::slots::Slots;
 use crate::space::{AddressSpace, MapError, USER_BASE, USER_END};
@@ -375,7 +375,7 @@ pub enum State {
     Stopping(ThreadId),
 }
 
-pub use mapping::{UNMAP_BATCH, UNMAP_PAGES};
+pub use mapping::{MAP_PAGES, UNMAP_BATCH, UNMAP_PAGES};
 #[cfg(any(test, feature = "fake"))]
 pub use mapping::{Mapping, Tie};
 use mapping::{Allowance, Bond, Deletion};
@@ -403,6 +403,14 @@ pub struct DomainState<H: Host> {
     /// with it. Holds a reference. Whoever takes the last step of freeing
     /// the domain is handed it (`Freed::Done`).
     pub finish: Option<ObjectId>,
+    /// While it is being freed: memory that is being freed and that the
+    /// steps that free the domain free before they go on (`free_domain_step`):
+    /// what each of its mappings and capabilities dropped, then what its
+    /// budget had being freed when those were gone (`swept`).
+    pub owed: Option<Owed>,
+    /// The steps that free it have looked at what its budget has being
+    /// freed.
+    pub swept: bool,
     /// The object that names it, which `DOMAIN_CREATE` made, holding a
     /// reference; none for a domain the kernel made at boot.
     pub object: Option<ObjectId>,
@@ -753,6 +761,18 @@ pub struct Global<H: Host> {
     /// before it begins no further mapping: `(UNMAP_BATCH, UNMAP_PAGES)`. A
     /// test or a fuzzer may make it small.
     pub unmap_step: (usize, usize),
+    /// How many pages one hold of a `MAP` maps: `MAP_PAGES`, or fewer for a
+    /// test.
+    pub map_step: usize,
+    /// The log2 of the entries a frame of a memory object's tree has
+    /// (`PageTree::FAN_LOG`): a test or a fuzzer may make it small, so that
+    /// objects of a few pages have trees of three levels.
+    pub tree_fan: u32,
+    /// What the last release in this hold left **being freed**
+    /// (`Objects::release_noting`), for a call that frees what it drops
+    /// before it answers: it empties this before the release it means, and
+    /// looks after.
+    queued: Option<Owed>,
 }
 
 /// The derivation tree: a node for each place a capability can be.
@@ -861,6 +881,9 @@ macro_rules! scheduler_body {
                 orphans: false,
                 table_step: TABLE_STEP,
                 unmap_step: (UNMAP_BATCH, UNMAP_PAGES),
+                map_step: MAP_PAGES,
+                tree_fan: PageTree::<H>::FAN_LOG,
+                queued: None,
             }),
             endpoint_slots: Slots::new(),
             notification_slots: Slots::new(),
@@ -1701,6 +1724,21 @@ impl<H: Host> Scheduler<H> {
     pub fn mappings(&self, d: usize) -> Vec<Mapping> {
         let mut slow = self.lock_slow(None);
         slow.view().mappings(d)
+    }
+
+    /// How far each mapping of domain `d` has got: its address, how many of
+    /// its pages are in the page tables, and how many it has. For tests.
+    #[cfg(any(test, feature = "fake"))]
+    pub fn progress(&self, d: usize) -> Vec<(usize, usize, usize)> {
+        let mut slow = self.lock_slow(None);
+        slow.view().progress(d)
+    }
+
+    /// How many frames `budget` (the kernel, for `None`) is still charged
+    /// for memory that is being freed. For tests and the fuzzers.
+    #[cfg(any(test, feature = "fake"))]
+    pub fn freeing_frames(&self, budget: Option<ObjectId>) -> usize {
+        self.global().objects.freeing_frames(budget)
     }
 
     /// Whether some thread waits for a deadline, so that it will be woken
@@ -2825,9 +2863,11 @@ impl<H: Host> Locked<'_, '_, H> {
         let entry = match entry {
             Ok(entry) => entry,
             Err(why) => {
-                // What was loaded goes, as at the domain's end. Nothing ran.
+                // What was loaded goes, as at the domain's end. Nothing ran,
+                // so what a failed segment left being freed is freed in one go.
                 self.domain(domain).ending = true;
                 self.free_domain_now(domain);
+                while self.g.objects.free_step(Some(budget), usize::MAX) != 0 {}
                 return Err(why);
             }
         };
@@ -2880,10 +2920,10 @@ impl<H: Host> Locked<'_, '_, H> {
         Ok(entry)
     }
 
-    /// Makes memory objects of `pages` pages in all, paid for by domain `d`'s
+    /// Makes a memory object of `pages` pages, paid for by domain `d`'s
     /// budget, lets `fill` write each page (it is given the address the page
-    /// will have), and maps them from `address` on, as `kind`. An object is
-    /// at most `PageList::MAX` pages, so a larger range is several.
+    /// will have), and maps it at `address`, as `kind`. In one go, whatever
+    /// its size: nothing runs yet that could be kept waiting.
     fn map_new_memory(
         &mut self,
         d: usize,
@@ -2893,33 +2933,28 @@ impl<H: Host> Locked<'_, '_, H> {
         fill: impl Fn(usize, &mut [u8]),
     ) -> Result<(), &'static str> {
         let budget = self.domain(d).budget;
-        let mut done = 0;
-        while done < pages {
-            let count = (pages - done).min(PageList::<H>::MAX);
-            let at = address + done * PAGE;
-            let made = self.g.objects.create_charged(budget, Object::<H>::memory_cost(count), |b| {
-                let mut list = PageList::<H>::allocate(count)?;
-                list.fill_each(|index, bytes| fill(at + index * PAGE, bytes));
-                Some(Object::Memory {
-                    pages: list,
-                    budget: Some(b),
-                    mapped: None,
-                })
-            });
-            let Ok(handle) = made else {
-                return Err("out of memory or over its budget");
-            };
-            let object = handle.keep();
-            let mapped = self.map_object(d, object, at, kind, Bond::Nothing);
-            // The mapping holds it now, or nothing does and it goes.
-            self.release(object);
-            mapped.map_err(|status| match status {
-                status::BAD_ADDRESS => "segments share a page",
-                _ => "out of memory or over its budget",
-            })?;
-            done += count;
-        }
-        Ok(())
+        let fan = self.g.tree_fan;
+        let cost = PageTree::<H>::cost(pages, fan).ok_or("a segment larger than memory can be")?;
+        let made = self.g.objects.create_charged(budget, cost, |b| {
+            let mut list = PageTree::<H>::allocate_with(pages, fan)?;
+            list.fill_each(|index, bytes| fill(address + index * PAGE, bytes));
+            Some(Object::Memory {
+                pages: list,
+                budget: Some(b),
+                mapped: None,
+            })
+        });
+        let Ok(handle) = made else {
+            return Err("out of memory or over its budget");
+        };
+        let object = handle.keep();
+        let mapped = self.map_whole(d, object, address, kind);
+        // The mapping holds it now, or nothing does and it goes.
+        self.release(object);
+        mapped.map_err(|status| match status {
+            status::BAD_ADDRESS => "segments share a page",
+            _ => "out of memory or over its budget",
+        })
     }
 
     /// Makes the empty slot `t` a new thread of domain `d`, paid for by
@@ -2967,6 +3002,8 @@ impl<H: Host> Locked<'_, '_, H> {
             records: Pool::new(),
             ending: false,
             finish: None,
+            owed: None,
+            swept: false,
             object,
             handler: None,
             ceiling: 0,
@@ -3092,14 +3129,21 @@ impl<H: Host> Locked<'_, '_, H> {
         // mapped that stands in their way go now. The others are being
         // deleted, and go in the steps that free the domain
         // (`free_domain_step`), which remove its mappings first.
+        // So do those to a large memory object, which this may be the last
+        // to hold: its pages are freed by those steps, not by this hold.
         for slot in 0..cap::SLOTS {
-            if self.tables[d].peek(slot).is_some() {
+            if let Some(capability) = self.tables[d].peek(slot) {
                 self.tables[d].set_deleting(slot);
-                if self.blocking(d, slot).is_none() {
+                let large = matches!(
+                    self.g.objects.get(capability.object),
+                    Some(Object::Memory { pages, .. }) if pages.is_large()
+                );
+                if self.blocking(d, slot).is_none() && !large {
                     self.delete_finish(d, slot);
                 }
             }
         }
+
         // What still lives is held by a core. Step 3.
         let mut others = false;
         for t in bits(thread_mask(s, d)) {
@@ -3160,18 +3204,53 @@ impl<H: Host> Locked<'_, '_, H> {
         }
         // Its mappings, along its own ring; then what is left of its
         // capabilities, which nothing of its own is mapped through any more.
+        // What any of these drops the last reference to, if it is large, is
+        // freed before the next is begun (`drain`), within the same
+        // allowance: one thing is owed at a time.
         let mut allowance = Allowance::new(self.g.unmap_step);
-        while let Some(record) = self.domain(d).records.first {
-            if allowance.spent() {
-                return Freed::More;
+        let mut slot = 0;
+        loop {
+            if let Some(owed) = self.domain(d).owed {
+                if !self.drain(owed, &mut allowance) {
+                    return Freed::More;
+                }
+                self.domain(d).owed = None;
             }
-            // Out of every core's reach before the memory can be freed.
-            allowance.took(self.unmap_record(record));
-        }
-        for slot in 0..cap::SLOTS {
-            if !self.delete_within(d, slot, &mut allowance) {
-                return Freed::More;
+            self.g.queued = None;
+            if let Some(record) = self.domain(d).records.first {
+                if allowance.spent() {
+                    return Freed::More;
+                }
+                // Out of every core's reach before the memory can be freed.
+                self.unmap_within(record, &mut allowance);
+            } else if slot < cap::SLOTS {
+                let gone = self.delete_within(d, slot, &mut allowance);
+                slot += usize::from(gone);
+                if !gone {
+                    let queued = self.g.queued.take();
+                    self.domain(d).owed = queued;
+                    return Freed::More;
+                }
+            } else if !self.domain(d).swept {
+                // Last, what its budget has being freed now that every
+                // thread of the domain is gone: one of them may have been
+                // ended in the middle of freeing, or of an `ALLOCATE`. Up to
+                // the newest of now, once, so that others who share the
+                // budget cannot keep these steps going.
+                let budget = self.domain(d).budget;
+                let newest = self.g.objects.freeing(None, Some(budget));
+                let domain = self.domain(d);
+                domain.swept = true;
+                domain.owed = newest.map(|(_, ticket)| Owed {
+                    budget: Some(budget),
+                    ticket,
+                });
+                continue;
+            } else {
+                break;
             }
+            let queued = self.g.queued.take();
+            self.domain(d).owed = queued;
         }
         let (look, most) = self.g.table_step;
         let domain = self.domain(d);
@@ -3334,6 +3413,9 @@ impl<H: Host> Locked<'_, '_, H> {
             thread.reset();
             (waiters, handler, paid, work)
         };
+        // A mapping it was making stays as far as it got; memory it was
+        // freeing stays being freed, for whoever comes next (`mapping`).
+        self.forget_mapping(work);
         s.working.fetch_and(!(1 << t), Relaxed);
         self.g.handled &= !(1 << t);
         self.g.faulted &= !(1 << t);
@@ -3387,7 +3469,10 @@ impl<H: Host> Locked<'_, '_, H> {
             call::THREAD_CREATE => self.thread_create(d, a, b, c),
             call::DOMAIN_CREATE => self.domain_create(d, a, Name::from_words([b, c]), args[3]),
             call::DOMAIN_GIVE => self.domain_give(d, args),
-            call::MAP_INTO => self.map_into(d, a, b, c, args[3]),
+            call::MAP_INTO => match self.map_into(t, d, a, b, c, args[3]) {
+                Ok(reply) => reply,
+                Err(flow) => break 'call Err(flow),
+            },
             call::DOMAIN_END => match self.domain_running(d, a, rights::CONTROL) {
                 // Ending its own domain is `EXIT`.
                 Ok(e) if e == d => break 'call Err(self.exit(t, d, domain::how::EXIT)),
@@ -3412,7 +3497,10 @@ impl<H: Host> Locked<'_, '_, H> {
             call::INTERRUPT_CREATE => self.interrupt_create(d, a, b, c),
             call::PORTS_CREATE => self.ports_create(d, a, b, c, args[3]),
             call::INTERRUPT_BIND => self.interrupt_bind(t, d, a, b, c),
-            call::MAP => self.map(d, a, b),
+            call::MAP => match self.map(t, d, a, b) {
+                Ok(reply) => reply,
+                Err(flow) => break 'call Err(flow),
+            },
             call::REVOKE => match self.revoke(t, d, a) {
                 Ok(reply) => reply,
                 Err(flow) => break 'call Err(flow),
@@ -3819,29 +3907,45 @@ impl<H: Host> Locked<'_, '_, H> {
     }
 
     /// `MAP`: `MAP_INTO` of the caller's own domain, with the read right and,
-    /// if the capability has it, the write right.
-    fn map(&mut self, d: usize, slot: u64, address: u64) -> Reply {
-        let capability = self.capability(d, slot, rights::READ, is_memory::<H>)?;
+    /// if the capability has it, the write right. `Err` is what is left of
+    /// the thread if one hold did not map it all (`mapping`).
+    fn map(&mut self, t: usize, d: usize, slot: u64, address: u64) -> Result<Reply, Flow> {
+        let capability = match self.capability(d, slot, rights::READ, is_memory::<H>) {
+            Ok(capability) => capability,
+            Err(status) => return Ok(Err(status)),
+        };
         let asked = capability.rights & (rights::READ | rights::WRITE);
-        self.map_memory(d, d, slot, capability, address, asked)
+        self.map_memory(t, d, d, slot, capability, address, asked)
     }
 
     /// `MAP_INTO`: maps the memory in slot `memory` of domain `d` into the
     /// domain `target` names.
-    fn map_into(&mut self, d: usize, target: u64, memory: u64, address: u64, asked: u64) -> Reply {
-        let e = self.domain_running(d, target, rights::CONTROL)?;
-        let capability = self.capability(d, memory, rights::READ, is_memory::<H>)?;
-        let allowed = rights::READ | rights::WRITE | rights::EXECUTE;
-        let both = rights::WRITE | rights::EXECUTE;
-        if asked & !allowed != 0 || asked & rights::READ == 0 || asked & both == both {
-            return Err(status::INVALID);
+    fn map_into(
+        &mut self,
+        t: usize,
+        d: usize,
+        target: u64,
+        memory: u64,
+        address: u64,
+        asked: u64,
+    ) -> Result<Reply, Flow> {
+        let checked = (|| {
+            let e = self.domain_running(d, target, rights::CONTROL)?;
+            let capability = self.capability(d, memory, rights::READ, is_memory::<H>)?;
+            let allowed = rights::READ | rights::WRITE | rights::EXECUTE;
+            let both = rights::WRITE | rights::EXECUTE;
+            if asked & !allowed != 0 || asked & rights::READ == 0 || asked & both == both {
+                return Err(status::INVALID);
+            }
+            if capability.rights & asked != asked {
+                return Err(status::NOT_PERMITTED);
+            }
+            Ok((e, capability))
+        })();
+        match checked {
+            Ok((e, capability)) => self.map_memory(t, d, e, memory, capability, address, asked),
+            Err(status) => Ok(Err(status)),
         }
-        if capability.rights & asked != asked {
-            return Err(status::NOT_PERMITTED);
-        }
-        self.map_memory(d, e, memory, capability, address, asked)?;
-        self.s.metrics.mapped_into(e);
-        DONE
     }
 
     /// Maps every page of the memory `capability` of domain `d` names into
@@ -3849,54 +3953,62 @@ impl<H: Host> Locked<'_, '_, H> {
     /// page tables come out of the budget of `e`.
     fn map_memory(
         &mut self,
+        t: usize,
         d: usize,
         e: usize,
         slot: u64,
         capability: Capability,
         address: u64,
         asked: Rights,
-    ) -> Reply {
-        let object = self
-            .g.objects
-            .get(capability.object)
-            .ok_or(status::NO_CAPABILITY)?;
-        let paid = self.g.objects.owner(capability.object);
-        if paid.is_some_and(|paid| self.g.objects.doomed(paid)) {
-            return Err(status::GONE);
-        }
-        self.refuse_dying(e)?;
-        let pages = object.page_count();
-        let address = usize::try_from(address).map_err(|_| status::BAD_ADDRESS)?;
-        let end = address
-            .checked_add(pages * PAGE)
-            .ok_or(status::BAD_ADDRESS)?;
-        if address % PAGE != 0 || address < USER_BASE || end > USER_END {
-            return Err(status::BAD_ADDRESS);
-        }
-        // Device registers are mapped uncached, and are never executable: the
-        // capability has no execute right to ask for.
-        let kind = if matches!(object, Object::DeviceMemory { .. }) {
-            if asked & rights::WRITE != 0 {
-                Access::Device
-            } else {
-                Access::DeviceReadOnly
+    ) -> Result<Reply, Flow> {
+        let checked = (|| {
+            let object = self
+                .g
+                .objects
+                .get(capability.object)
+                .ok_or(status::NO_CAPABILITY)?;
+            let paid = self.g.objects.owner(capability.object);
+            if paid.is_some_and(|paid| self.g.objects.doomed(paid)) {
+                return Err(status::GONE);
             }
-        } else if asked & rights::WRITE != 0 {
-            Access::Data
-        } else if asked & rights::EXECUTE != 0 {
-            Access::Code
-        } else {
-            Access::ReadOnly
+            self.refuse_dying(e)?;
+            let pages = object.page_count();
+            let address = usize::try_from(address).map_err(|_| status::BAD_ADDRESS)?;
+            let end = pages
+                .checked_mul(PAGE)
+                .and_then(|length| address.checked_add(length))
+                .ok_or(status::BAD_ADDRESS)?;
+            if address % PAGE != 0 || address < USER_BASE || end > USER_END {
+                return Err(status::BAD_ADDRESS);
+            }
+            // Device registers are mapped uncached, and are never executable: the
+            // capability has no execute right to ask for.
+            let kind = if matches!(object, Object::DeviceMemory { .. }) {
+                if asked & rights::WRITE != 0 {
+                    Access::Device
+                } else {
+                    Access::DeviceReadOnly
+                }
+            } else if asked & rights::WRITE != 0 {
+                Access::Data
+            } else if asked & rights::EXECUTE != 0 {
+                Access::Code
+            } else {
+                Access::ReadOnly
+            };
+            Ok((address, kind))
+        })();
+        let (address, kind) = match checked {
+            Ok(checked) => checked,
+            Err(status) => return Ok(Err(status)),
         };
-
         let place = slot_place(d, slot as usize);
         let bond = if d == e {
             Bond::Own(place)
         } else {
             Bond::Derived(place)
         };
-        self.map_object(e, capability.object, address, kind, bond)?;
-        DONE
+        self.map_begin(t, e, (slot, capability), address, kind, bond, d != e)
     }
 
     /// A new capability for the object of the one in `slot`, with the rights
@@ -4050,7 +4162,12 @@ impl<H: Host> Locked<'_, '_, H> {
             _ => None,
         };
         let handle = self.g.objects.reclaim(object);
-        if self.g.objects.release(handle) {
+        let mut queued = None;
+        let gone = self.g.objects.release_noting(None, handle, &mut queued);
+        if queued.is_some() {
+            self.g.queued = queued;
+        }
+        if gone {
             // Its last capability is gone: its thread is best-effort again.
             if let Some(thread) = bound {
                 self.unbind(thread, object);

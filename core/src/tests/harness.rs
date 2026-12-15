@@ -58,7 +58,7 @@ pub struct Rig {
     /// Leave a `DESTROY` after each step, for a test to carry on with `step`.
     pub paused: bool,
     /// Per thread: the registers of one left so.
-    working: [Option<FakeContext>; MAX_THREADS],
+    pub working: [Option<FakeContext>; MAX_THREADS],
     /// The last step found a thread still to stop on another core.
     waits: bool,
     /// Per thread: the slot the harness chose for a capability its call in

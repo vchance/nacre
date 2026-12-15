@@ -73,15 +73,25 @@ impl RecordId {
     }
 }
 
-/// One mapping: `pages` pages of `object` at `address` of domain `domain`.
+/// One mapping: `pages` pages of `object` at `address` of domain `domain`,
+/// of which the first `mapped` are in the domain's page tables: a mapping is
+/// made upwards from there and removed downwards, a bounded number of pages a
+/// hold (`scheduler::mapping`), and this count is all that says how far.
 #[derive(Clone, Copy, Debug)]
 pub struct Record {
     pub address: usize,
-    pub pages: usize,
+    pub pages: u32,
+    /// How many pages, from the first, are mapped: 1 to `pages` for a record
+    /// on its rings between holds.
+    pub mapped: u32,
     /// The memory object mapped, which the mapping holds a reference to.
     pub object: ObjectId,
     /// The slot of the domain it is mapped in.
     pub domain: u16,
+    /// The thread whose `MAP` is still making it, as its slot and one, or 0:
+    /// whoever else changes the record tells that thread first, which then
+    /// does not name the record again.
+    pub maker: u16,
     /// The tag of the head whose ring this is the first of, or `NO_TAG`.
     tag: u32,
     /// The next and the previous record of each ring; itself, when alone or
@@ -115,6 +125,7 @@ pub const MOST: usize = {
     if fit < 64 { fit } else { 64 }
 };
 const _: () = assert!(size_of::<Page>() <= PAGE && align_of::<Page>() <= PAGE && MOST >= 32);
+const _: () = assert!(size_of::<Record>() == 80, "a record grew: fewer fit a page");
 
 /// A domain's mapping records and the pages they are in. It names the first
 /// record (of the `DOMAIN` ring, which holds them all) and the pages with
@@ -242,7 +253,7 @@ impl<A: Arch> Records<A> {
         unsafe { (*Self::place(id)).assume_init_ref() }
     }
 
-    fn get_mut(&mut self, id: RecordId) -> &mut Record {
+    pub(crate) fn get_mut(&mut self, id: RecordId) -> &mut Record {
         // SAFETY: as in `get`, and `&mut self` means nothing else looks at
         // any record.
         unsafe { (*Self::place(id)).assume_init_mut() }
@@ -283,9 +294,11 @@ impl<A: Arch> Records<A> {
         let id = RecordId::new(at, index);
         let record = Record {
             address,
-            pages,
+            pages: u32::try_from(pages).expect("a mapping of more pages than memory has"),
+            mapped: 0,
             object,
             domain: domain as u16,
+            maker: 0,
             tag: NO_TAG,
             links: [[id; 2]; 3],
         };

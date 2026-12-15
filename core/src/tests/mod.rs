@@ -15,6 +15,7 @@ mod faults;
 mod frames;
 mod harness;
 mod ipc;
+mod large;
 mod locks;
 mod mapping;
 mod metrics;

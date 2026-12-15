@@ -1357,7 +1357,12 @@ fn allocate_checks_its_arguments_and_the_budget() {
     let slot = BUDGET_SLOT as u64;
     let invalid = failed(status::INVALID);
     assert_eq!(rig.call(p, call::ALLOCATE, args(slot, 0)), invalid);
-    assert_eq!(rig.call(p, call::ALLOCATE, args(slot, 513)), invalid);
+    // More than a tree of three levels lists; anything up to that is a
+    // question of what the budget has (below).
+    let most = crate::frames::PageTree::<crate::fake::Fake>::most(9) as u64;
+    assert_eq!(rig.call(p, call::ALLOCATE, args(slot, most + 1)), invalid);
+    assert_eq!(rig.call(p, call::ALLOCATE, args(slot, most)), failed(status::NO_MEMORY));
+    assert_eq!(rig.call(p, call::ALLOCATE, args(slot, 513)), failed(status::NO_MEMORY));
     assert_eq!(rig.call(p, call::ALLOCATE, args(slot, u64::MAX)), invalid);
     let before = rig.left(budget);
     let frames = rig.frames_used();

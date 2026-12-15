@@ -43,6 +43,7 @@
 //! which the next `DELETE` of the slot or the domain's end finishes.
 
 use super::*;
+use crate::object::Owed;
 use crate::records::{self, RecordId};
 
 /// The ring of what was mapped through a capability by its holder.
@@ -50,16 +51,21 @@ pub(super) const OWN: usize = 0;
 /// The ring of what was mapped from a capability into other domains.
 pub(super) const DERIVED: usize = 1;
 
-/// How many mappings one hold removes at most: each is a shootdown. One
+/// How many mappings one hold touches at most: each is a shootdown. One
 /// under loom, so that the models interleave calls between them.
 pub const UNMAP_BATCH: usize = if cfg!(loom) { 1 } else { 16 };
 
-/// How many pages one hold unmaps before it begins no further mapping.
+/// How many pages one hold unmaps, and how many it frees, at most.
 pub const UNMAP_PAGES: usize = PAGE / 8;
 
-/// What one hold of the lock may still unmap: at most `UNMAP_BATCH` mappings,
-/// and none begun once `UNMAP_PAGES` pages are done. So a hold unmaps fewer
-/// than `UNMAP_PAGES` pages and then one mapping more, whatever its size.
+/// How many pages one hold of a `MAP` maps at most.
+pub const MAP_PAGES: usize = PAGE / 8;
+
+/// What one hold of the lock may still unmap and free: pages, of at most
+/// `UNMAP_BATCH` mappings. A mapping larger than what is left is unmapped
+/// in part (`Record::mapped`) and found again by the next hold; freeing the
+/// pages of an object dropped on the way (`Locked::drain`) is counted in the
+/// same pages.
 pub(super) struct Allowance {
     mappings: usize,
     pages: usize,
@@ -76,14 +82,30 @@ impl Allowance {
         }
     }
 
+    /// For where nothing runs that could be kept waiting.
+    pub(super) fn unbounded() -> Self {
+        Self::new((usize::MAX, usize::MAX))
+    }
+
     /// Whether the hold has done what it may.
     pub(super) fn spent(&self) -> bool {
         self.mappings >= self.most.0 || self.pages >= self.most.1
     }
 
+    /// How many pages it may still unmap or free.
+    pub(super) fn left(&self) -> usize {
+        if self.spent() { 0 } else { self.most.1 - self.pages }
+    }
+
+    /// One mapping was touched, and `pages` of it unmapped.
     pub(super) fn took(&mut self, pages: usize) {
         self.mappings += 1;
-        self.pages += pages;
+        self.pages = self.pages.saturating_add(pages);
+    }
+
+    /// `pages` pages were freed.
+    pub(super) fn freed(&mut self, pages: usize) {
+        self.pages = self.pages.saturating_add(pages);
     }
 }
 
@@ -97,6 +119,36 @@ pub(super) enum Bond {
     Derived(usize),
     /// Nothing: the kernel made it, for a program it loaded.
     Nothing,
+}
+
+/// Where a thread's `MAP` or `MAP_INTO` is between two holds: the record it
+/// is making (which names this thread as its `maker` for as long as this
+/// does: whoever else touches the record takes this away first, `disown`),
+/// the capability it maps through, to see that it is still there, and how.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct MapWork {
+    record: RecordId,
+    slot: u64,
+    id: u64,
+    kind: Access,
+    /// `status::OK` while it maps; once it cannot go on, what the call will
+    /// answer when what it mapped is unmapped again.
+    failed: u64,
+    /// A `MAP_INTO`, for the count of them.
+    into: bool,
+}
+
+/// What a thread frees before its call is answered with `status`: memory
+/// that the call dropped the last reference to (`Locked::drain`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Freeing {
+    pub(super) owed: Owed,
+    pub(super) status: u64,
+}
+
+/// What a call answers with `status`.
+pub(super) fn reply_of(status: u64) -> Reply {
+    if status == status::OK { DONE } else { Err(status) }
 }
 
 /// Where a thread's `DELETE` is: the slot, and the id of the capability that
@@ -119,25 +171,17 @@ impl<H: Host> Locked<'_, '_, H> {
         self.g.heads[usize::from(node)][which]
     }
 
-    /// Maps every page of the memory object `id` into domain `e` at `address`,
-    /// which the caller has checked, as `kind`, and records the mapping, which
-    /// holds a reference to the object. The record and the page tables come
-    /// out of the budget of `e`. Nothing is left mapped, and no mapping
-    /// recorded, on failure; tables made on the way stay, charged.
-    pub(super) fn map_object(
-        &mut self,
-        e: usize,
-        id: ObjectId,
-        address: usize,
-        kind: Access,
-        bond: Bond,
-    ) -> Result<(), u64> {
+    /// Records a mapping of the memory object `id` into domain `e` at
+    /// `address`, which the caller has checked, with no page mapped yet: on
+    /// its three rings, holding a reference to the object. The record comes
+    /// out of the budget of `e`. The caller maps at least a page in the same
+    /// hold, or removes the record again.
+    fn map_record(&mut self, e: usize, id: ObjectId, address: usize, bond: Bond) -> Result<RecordId, u64> {
         let g = &mut *self.g;
-        let object = g.objects.get(id).ok_or(status::NO_CAPABILITY)?;
-        let pages = object.page_count();
+        let pages = g.objects.get(id).ok_or(status::NO_CAPABILITY)?.page_count();
         let domain = g.domains[e].as_mut().expect("no such domain");
         let budget = domain.budget;
-        // The record first, in a page of the domain's budget's.
+        // In a page of the domain's budget's.
         let page = g.records.needs_page(&domain.records);
         if page && !g.objects.charge(budget, 1) {
             return Err(status::NO_MEMORY);
@@ -147,39 +191,6 @@ impl<H: Host> Locked<'_, '_, H> {
             return Err(status::NO_MEMORY);
         };
         domain.charged += usize::from(page);
-        // Each new page table is a page of the same budget.
-        let left = g.objects.left(budget);
-        let before = domain.space.table_count();
-        domain.space.set_limit(before + left);
-        let mut failed = None;
-        for k in 0..pages {
-            let frame = object.page_address(k);
-            if matches!(kind, Access::Code) {
-                // The memory was written as data: the instruction side must
-                // see that before anything can run it.
-                H::with_window(0, frame, |page| H::sync_code(page as usize, PAGE));
-            }
-            if let Err(error) = domain.space.write_shared(address + k * PAGE, frame, kind) {
-                domain.space.unmap_range(address, k);
-                failed = Some(match error {
-                    MapError::NoMemory => status::NO_MEMORY,
-                    MapError::Taken => status::BAD_ADDRESS,
-                });
-                break;
-            }
-        }
-        domain.space.publish();
-        let used = domain.space.table_count() - before;
-        domain.charged += used;
-        assert!(g.objects.charge(budget, used), "budget overdrawn");
-        if let Some(status) = failed {
-            if g.records.remove(&mut domain.records, record) {
-                // The frame is back before the budget is told it has it.
-                domain.charged -= 1;
-                g.objects.refund(budget, 1);
-            }
-            return Err(status);
-        }
         g.records.link(records::DOMAIN, &mut domain.records.first, record);
         let first = g.objects.get_mut(id).and_then(Object::mapped_mut);
         g.records.link(records::OBJECT, first.expect("memory is mapped"), record);
@@ -194,16 +205,259 @@ impl<H: Host> Locked<'_, '_, H> {
             g.records.tie(first, Self::tag(node, which), record);
         }
         g.objects.hold(id);
-        Ok(())
+        Ok(record)
     }
 
-    /// Removes the mapping `id`: out of its rings, out of its domain's page
-    /// tables and every core's reach, and then its reference to its object
-    /// goes, which may free the memory. Returns how many pages it was.
-    pub(super) fn unmap_record(&mut self, id: RecordId) -> usize {
+    /// Maps up to `most` more pages of the mapping `id`, from where it has
+    /// got to, as `kind`. The page tables come out of the budget of its
+    /// domain, which the caller has seen is not going. `Ok(true)` when every
+    /// page is mapped. On an error (a table cannot be paid for, or an address
+    /// is taken) what was mapped stays, counted: the caller unmaps it.
+    fn map_pages(&mut self, id: RecordId, kind: Access, most: usize) -> Result<bool, u64> {
+        let g = &mut *self.g;
+        let record = *g.records.get(id);
+        let object = g.objects.get(record.object).expect("a mapping keeps its object");
+        let domain = g.domains[usize::from(record.domain)].as_mut().expect("a mapping's domain is there");
+        let budget = domain.budget;
+        // Each new page table is a page of the same budget.
+        let left = g.objects.left(budget);
+        let before = domain.space.table_count();
+        domain.space.set_limit(before + left);
+        let (pages, mut at) = (record.pages as usize, record.mapped as usize);
+        let end = pages.min(at.saturating_add(most));
+        let mut failed = None;
+        while at < end {
+            let frame = object.page_address(at);
+            if matches!(kind, Access::Code) {
+                // The memory was written as data: the instruction side must
+                // see that before anything can run it.
+                H::with_window(0, frame, |page| H::sync_code(page as usize, PAGE));
+            }
+            if let Err(error) = domain.space.write_shared(record.address + at * PAGE, frame, kind) {
+                failed = Some(match error {
+                    MapError::NoMemory => status::NO_MEMORY,
+                    MapError::Taken => status::BAD_ADDRESS,
+                });
+                break;
+            }
+            at += 1;
+        }
+        domain.space.publish();
+        let used = domain.space.table_count() - before;
+        domain.charged += used;
+        assert!(g.objects.charge(budget, used), "budget overdrawn");
+        g.records.get_mut(id).mapped = at as u32;
+        match failed {
+            Some(status) => Err(status),
+            None => Ok(at == pages),
+        }
+    }
+
+    /// Maps the whole of the memory object `id` into domain `e` at `address`
+    /// in one go: for a program the kernel loads, before anything runs.
+    /// Nothing is left mapped or recorded on failure; tables made on the way
+    /// stay, charged.
+    pub(super) fn map_whole(&mut self, e: usize, id: ObjectId, address: usize, kind: Access) -> Result<(), u64> {
+        let record = self.map_record(e, id, address, Bond::Nothing)?;
+        match self.map_pages(record, kind, usize::MAX) {
+            Ok(_) => Ok(()),
+            Err(status) => {
+                self.unmap_some(record, &mut Allowance::unbounded());
+                Err(status)
+            }
+        }
+    }
+
+    /// `MAP` and `MAP_INTO` by thread `t`: maps the memory object `id`, which
+    /// the capability `capability` in `slot` of the caller's table names,
+    /// into domain `e` at `address`, which the caller has checked. The first
+    /// `Global::map_step` pages in this hold; if there are more, the thread
+    /// goes on by steps (`Err`), preemptible between them.
+    pub(super) fn map_begin(
+        &mut self,
+        t: usize,
+        e: usize,
+        (slot, capability): (u64, Capability),
+        address: usize,
+        kind: Access,
+        bond: Bond,
+        into: bool,
+    ) -> Result<Reply, Flow> {
+        let record = match self.map_record(e, capability.object, address, bond) {
+            Ok(record) => record,
+            Err(status) => return Ok(Err(status)),
+        };
+        match self.map_pages(record, kind, self.g.map_step) {
+            Ok(true) => {
+                if into {
+                    self.s.metrics.mapped_into(e);
+                }
+                Ok(DONE)
+            }
+            Ok(false) => {
+                self.g.records.get_mut(record).maker = t as u16 + 1;
+                self.s.working.fetch_or(1 << t, Relaxed);
+                self.s.thread(t).work = Some(Work::Map(MapWork {
+                    record,
+                    slot,
+                    id: capability.id,
+                    kind,
+                    failed: status::OK,
+                    into,
+                }));
+                Err(Flow::Working(false))
+            }
+            // What one hold mapped, one hold unmaps: a refused mapping
+            // leaves nothing. The capability holds the object, so nothing
+            // is freed.
+            Err(status) => {
+                self.unmap_some(record, &mut Allowance::unbounded());
+                Ok(Err(status))
+            }
+        }
+    }
+
+    /// The next step of thread `t`'s `MAP`. Its record is there: had anyone
+    /// else touched it, the thread's work would say so (`disown`).
+    pub(super) fn continue_map(&mut self, t: usize, mut mapping: MapWork) -> Flow {
+        let d = self.s.domain_of(t);
+        if mapping.failed == status::OK {
+            let record = *self.g.records.get(mapping.record);
+            let e = usize::from(record.domain);
+            // The capability it maps through is where it was, and neither
+            // the domain mapped into nor a budget that pays is going.
+            let held = self.tables[d].get(mapping.slot).map(|c| c.id) == Ok(mapping.id);
+            let going = self.g.domains[e].as_ref().is_none_or(|domain| domain.ending)
+                || self.refuse_dying(e).is_err()
+                || self.g.objects.owner(record.object).is_some_and(|paid| self.g.objects.doomed(paid));
+            let step = if held && !going {
+                self.map_pages(mapping.record, mapping.kind, self.g.map_step)
+            } else {
+                Err(status::GONE)
+            };
+            match step {
+                Ok(true) => {
+                    self.g.records.get_mut(mapping.record).maker = 0;
+                    if mapping.into {
+                        self.s.metrics.mapped_into(e);
+                    }
+                    self.clear_work(t);
+                    return self.s.complete(t, DONE);
+                }
+                Ok(false) => return Flow::Working(false),
+                Err(status) => {
+                    mapping.failed = status;
+                    self.s.thread(t).work = Some(Work::Map(mapping));
+                }
+            }
+        }
+        // It cannot go on: what it mapped is unmapped, in steps, and then
+        // the call is answered. Freeing the object, if this was the last to
+        // hold it, is the caller's too.
+        let mut allowance = Allowance::new(self.g.unmap_step);
+        self.g.queued = None;
+        if !self.unmap_some(mapping.record, &mut allowance) {
+            return Flow::Working(false);
+        }
+        self.clear_work(t);
+        self.answer_freed(t, mapping.failed, &mut allowance)
+    }
+
+    /// Thread `t`'s call is done but for freeing what it dropped, if it
+    /// dropped the last reference to a large memory object in this hold
+    /// (`Global::queued`): frees what `allowance` still lets it, and answers
+    /// `status` if that was all; else the thread goes on freeing
+    /// (`Work::Free`). The thread has no other work.
+    pub(super) fn answer_freed(&mut self, t: usize, status: u64, allowance: &mut Allowance) -> Flow {
+        match self.g.queued.take() {
+            Some(owed) if !self.drain(owed, allowance) => {
+                self.s.working.fetch_or(1 << t, Relaxed);
+                self.s.thread(t).work = Some(Work::Free(Freeing { owed, status }));
+                Flow::Working(false)
+            }
+            _ => self.s.complete(t, reply_of(status)),
+        }
+    }
+
+    /// The next step of a thread that frees what its call dropped.
+    pub(super) fn continue_free(&mut self, t: usize, freeing: Freeing) -> Flow {
+        let mut allowance = Allowance::new(self.g.unmap_step);
+        if !self.drain(freeing.owed, &mut allowance) {
+            return Flow::Working(false);
+        }
+        self.clear_work(t);
+        self.s.complete(t, reply_of(freeing.status))
+    }
+
+    /// Frees memory that is being freed, as far as `allowance` lets: the
+    /// trees on the list `owed` names, first come first, up to the one with
+    /// its ticket. True when none of those is left.
+    pub(super) fn drain(&mut self, owed: Owed, allowance: &mut Allowance) -> bool {
+        while self.g.objects.owed(owed) {
+            let most = allowance.left();
+            if most == 0 {
+                return false;
+            }
+            let freed = self.g.objects.free_step(owed.budget, most);
+            allowance.freed(freed.max(1));
+        }
+        true
+    }
+
+    /// The thread that is still making the mapping `id`, if one is, is told
+    /// that somebody else has taken the mapping in hand: its `MAP` answers
+    /// `GONE` (or what it had failed with) at its next step, and does not
+    /// name the record again.
+    fn disown(&mut self, id: RecordId) {
+        let maker = core::mem::take(&mut self.g.records.get_mut(id).maker);
+        if maker == 0 {
+            return;
+        }
+        let mut thread = self.s.thread(usize::from(maker) - 1);
+        if let Some(Work::Map(mapping)) = thread.work {
+            let status = if mapping.failed == status::OK { status::GONE } else { mapping.failed };
+            thread.work = Some(Work::Reply(status));
+        }
+    }
+
+    /// Thread `t`, which is ending, was making a mapping: the mapping stays
+    /// as far as it got, and nobody is making it.
+    pub(super) fn forget_mapping(&mut self, work: Option<Work>) {
+        if let Some(Work::Map(mapping)) = work {
+            self.g.records.get_mut(mapping.record).maker = 0;
+        }
+    }
+
+    /// Unmaps the mapping `id` as far as `allowance` lets, from its end, and
+    /// removes it when no page is left: out of its rings, and then its
+    /// reference to its object goes, which may free the memory or leave it
+    /// being freed (`Global::queued`). True if it is gone. Whoever was
+    /// making it is told first.
+    pub(super) fn unmap_within(&mut self, id: RecordId, allowance: &mut Allowance) -> bool {
+        self.disown(id);
+        self.unmap_some(id, allowance)
+    }
+
+    /// `unmap_within`, without telling its maker: for the maker itself.
+    fn unmap_some(&mut self, id: RecordId, allowance: &mut Allowance) -> bool {
         let g = &mut *self.g;
         let record = *g.records.get(id);
         let d = usize::from(record.domain);
+        let mapped = record.mapped as usize;
+        let take = mapped.min(allowance.left());
+        if take != 0 {
+            let domain = g.domains[d].as_mut().expect("a mapping's domain is there");
+            domain.space.unmap_range(record.address + (mapped - take) * PAGE, take);
+            g.records.get_mut(id).mapped = (mapped - take) as u32;
+            allowance.took(take);
+            // Before the pages can be freed, or the addresses used again, no
+            // core may still reach them.
+            self.shootdown(d);
+        }
+        if take < mapped {
+            return false;
+        }
+        let g = &mut *self.g;
         let domain = g.domains[d].as_mut().expect("a mapping's domain is there");
         g.records.unlink(records::DOMAIN, &mut domain.records.first, id);
         let first = g.objects.get_mut(record.object).and_then(Object::mapped_mut);
@@ -211,17 +465,14 @@ impl<H: Host> Locked<'_, '_, H> {
         if let Some((tag, first)) = g.records.untie(id) {
             g.heads[(tag / 2) as usize][(tag % 2) as usize] = first;
         }
-        domain.space.unmap_range(record.address, record.pages);
         let budget = domain.budget;
         if g.records.remove(&mut domain.records, id) {
             // The frame is back before the budget is told it has it.
             domain.charged -= 1;
             g.objects.refund(budget, 1);
         }
-        // Before the pages can be freed, no core may still reach them.
-        self.shootdown(d);
         self.release(record.object);
-        record.pages
+        true
     }
 
     /// Hands what was mapped from the capability at `place` into other
@@ -294,16 +545,10 @@ impl<H: Host> Locked<'_, '_, H> {
             if allowance.spent() {
                 return false;
             }
-            allowance.took(self.unmap_record(record));
+            self.unmap_within(record, allowance);
         }
         self.delete_finish(d, slot);
         true
-    }
-
-    /// One hold's worth of deleting the capability in `slot` of domain `d`.
-    /// True if it is gone.
-    pub(super) fn delete_step(&mut self, d: usize, slot: usize) -> bool {
-        self.delete_within(d, slot, &mut Allowance::new(self.g.unmap_step))
     }
 
     /// `DELETE` by thread `t` of domain `d`: drops the capability in `slot`.
@@ -318,8 +563,19 @@ impl<H: Host> Locked<'_, '_, H> {
         let Some((slot, capability)) = found else {
             return Ok(Err(status::NO_CAPABILITY));
         };
-        if self.delete_step(d, slot) {
-            return Ok(DONE);
+        let mut allowance = Allowance::new(self.g.unmap_step);
+        self.g.queued = None;
+        if self.delete_within(d, slot, &mut allowance) {
+            // Gone; what is left is to free the memory, if this dropped it.
+            return match self.g.queued.take() {
+                Some(owed) if !self.drain(owed, &mut allowance) => {
+                    self.s.metrics.deletion_preempted();
+                    self.s.working.fetch_or(1 << t, Relaxed);
+                    self.s.thread(t).work = Some(Work::Free(Freeing { owed, status: status::OK }));
+                    Err(Flow::Working(false))
+                }
+                _ => Ok(DONE),
+            };
         }
         self.s.metrics.deletion_preempted();
         self.s.working.fetch_or(1 << t, Relaxed);
@@ -338,12 +594,14 @@ impl<H: Host> Locked<'_, '_, H> {
         let there = self.tables[d]
             .peek(deletion.slot)
             .is_some_and(|c| c.id == deletion.id);
-        if there && !self.delete_step(d, deletion.slot) {
+        let mut allowance = Allowance::new(self.g.unmap_step);
+        self.g.queued = None;
+        if there && !self.delete_within(d, deletion.slot, &mut allowance) {
             self.s.metrics.deletion_preempted();
             return Flow::Working(false);
         }
         self.clear_work(t);
-        self.s.complete(t, DONE)
+        self.answer_freed(t, status::OK, &mut allowance)
     }
 
     /// Removes the capability in `slot` of domain `d`, which has one and
@@ -440,7 +698,7 @@ pub struct Mapping {
 pub enum Tie {
     /// Made through the capability with this id, of the domain's own table.
     Capability(u64),
-    /// Mapped from the capability with this id into another domain, or left
+    /// Mapping from the capability with this id into another domain, or left
     /// behind when it moved; `None` once there is none, or if the kernel made
     /// the mapping for a program it loaded.
     Derived(Option<u64>),
@@ -476,10 +734,22 @@ impl<H: Host> Locked<'_, '_, H> {
                 let tie = ties.get(&id).copied().unwrap_or(Tie::Derived(None));
                 Mapping {
                     address: record.address,
-                    pages: record.pages,
+                    pages: record.pages as usize,
                     object: record.object,
                     tie,
                 }
+            })
+            .collect()
+    }
+
+    /// The address, mapped pages and pages of every mapping of domain `d`.
+    pub(super) fn progress(&self, d: usize) -> Vec<(usize, usize, usize)> {
+        let first = self.g.domains[d].as_ref().and_then(|domain| domain.records.first);
+        self.ring(records::DOMAIN, first)
+            .into_iter()
+            .map(|id| {
+                let record = self.g.records.get(id);
+                (record.address, record.mapped as usize, record.pages as usize)
             })
             .collect()
     }
@@ -524,8 +794,17 @@ impl<H: Host> Locked<'_, '_, H> {
                 let record = self.g.records.get(id);
                 assert_eq!(usize::from(record.domain), d);
                 let object = self.g.objects.get(record.object).expect("a mapping keeps its object");
-                assert_eq!(object.page_count(), record.pages);
-                for k in [0, record.pages - 1] {
+                assert_eq!(object.page_count(), record.pages as usize);
+                assert!((1..=record.pages).contains(&record.mapped), "a mapping of no page, or of too many");
+                let making = record.maker != 0;
+                if making {
+                    let work = self.s.thread(usize::from(record.maker) - 1).work;
+                    assert!(
+                        matches!(work, Some(Work::Map(m)) if m.record == id),
+                        "a mapping names a maker that is not making it"
+                    );
+                }
+                for k in [0, record.mapped as usize - 1] {
                     assert!(
                         domain.space.entry(record.address + k * PAGE).is_some(),
                         "a recorded mapping is not in the tables"
