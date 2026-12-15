@@ -14,6 +14,7 @@ abi = { path = "../abi" }
 ring = { path = "../ring" }
 loader = { path = "../loader" }
 console = { path = "../console" }
+pci = { path = "../pci" }
 
 [[bin]]
 name = "console"
@@ -32,6 +33,13 @@ bench = false
 [[bin]]
 name = "loader"
 path = "fuzz_targets/loader.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "pci"
+path = "fuzz_targets/pci.rs"
 test = false
 doc = false
 bench = false
