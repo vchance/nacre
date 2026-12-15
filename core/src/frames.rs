@@ -212,6 +212,12 @@ impl Extents {
     pub fn words(&self) -> usize {
         Shape::of(self.frames()).words
     }
+
+    /// How many further words the kernel pool needs, for a bit a frame that
+    /// says which frames hold kernel objects (`FrameAllocator::tag`).
+    pub fn tag_words(&self) -> usize {
+        self.frames().div_ceil(64)
+    }
 }
 
 impl Default for Extents {
@@ -255,6 +261,9 @@ struct Map {
     words: &'static [AtomicU64],
     extents: Extents,
     shape: Shape,
+    /// A bit a frame, set by the frame's owner to say what it holds
+    /// (`FrameAllocator::tag`); empty if `install` was given no room for it.
+    tags: &'static [AtomicU64],
 }
 
 impl Map {
@@ -517,11 +526,13 @@ impl FrameAllocator {
 
     /// Makes it cover `extents`, with `words` for the bitmap and counts: at
     /// least `extents.words()` of them, in any state. All of it starts as not
-    /// free. Once.
+    /// free. If there are `extents.tag_words()` more after those, the frames
+    /// can be tagged (`tag`). Once.
     pub fn install(&self, extents: &Extents, words: &'static [AtomicU64]) {
         let shape = Shape::of(extents.frames());
-        let words = &words[..shape.words];
-        for word in words {
+        let (words, rest) = words.split_at(shape.words);
+        let tags = rest.get(..extents.tag_words()).unwrap_or(&[]);
+        for word in words.iter().chain(tags) {
             word.store(0, Relaxed);
         }
         let base = extents.ranges().first().map_or(0, |r| r.0 * PAGE);
@@ -530,7 +541,53 @@ impl FrameAllocator {
             words,
             extents: *extents,
             shape,
+            tags,
         });
+    }
+
+    /// The number of the frame at `address` in this allocator, holes not
+    /// counted; `None` if it is not one it covers.
+    pub(crate) fn index_of(&self, address: usize) -> Option<usize> {
+        self.map.get()?.index(address)
+    }
+
+    /// The physical address of frame `index`, which `index_of` gave.
+    pub(crate) fn address_of(&self, index: usize) -> usize {
+        self.map.get().expect("no bitmap").address(index)
+    }
+
+    /// Marks frame `index`, which the caller owns, as holding what the tags
+    /// are for. Release: what the caller wrote to the frame before this is
+    /// seen by whoever finds the tag.
+    pub(crate) fn tag(&self, index: usize) {
+        let map = self.map.get().expect("no bitmap");
+        map.tags[index / 64].fetch_or(1 << (index % 64), Release);
+    }
+
+    /// Takes the mark off, before the owner gives the frame back.
+    pub(crate) fn untag(&self, index: usize) {
+        let map = self.map.get().expect("no bitmap");
+        map.tags[index / 64].fetch_and(!(1 << (index % 64)), Release);
+    }
+
+    /// Whether frame `index` is tagged; false for any number past the frames.
+    pub(crate) fn is_tagged(&self, index: usize) -> bool {
+        let word = self.map.get().and_then(|map| map.tags.get(index / 64));
+        word.is_some_and(|word| word.load(Acquire) & (1 << (index % 64)) != 0)
+    }
+
+    /// The tagged frames, lowest first. Those tagged or untagged while this
+    /// runs may or may not be given.
+    pub(crate) fn tagged(&self) -> impl Iterator<Item = usize> + '_ {
+        let tags: &[AtomicU64] = self.map.get().map_or(&[], |map| map.tags);
+        tags.iter().enumerate().flat_map(|(at, word)| {
+            let mut bits = word.load(Acquire);
+            core::iter::from_fn(move || {
+                let bit = (bits != 0).then(|| bits.trailing_zeros() as usize)?;
+                bits &= bits - 1;
+                Some(at * 64 + bit)
+            })
+        })
     }
 
     /// Gives each core a cursor, spread over the bitmap, in groups. After
@@ -801,7 +858,8 @@ impl Planner {
         let want = (want + extra.next_multiple_of(BLOCK)).min((self.total / 2) & !(BLOCK - 1)).max(want);
         let mut pool = Extents::new();
         pool.add(PAGE, PAGE + want);
-        let bitmaps = ((self.extents.words() + pool.words()) * 8).next_multiple_of(PAGE);
+        let words = self.extents.words() + pool.words() + pool.tag_words();
+        let bitmaps = (words * 8).next_multiple_of(PAGE);
         let (from, to) = self.best;
         let room = to.saturating_sub(from).saturating_sub(bitmaps) & !(BLOCK - 1);
         assert!(room > 0, "no range of free memory holds the kernel pool and bitmaps");

@@ -23,6 +23,7 @@ mod queue;
 mod reply;
 mod revoke;
 mod scheduler;
+mod shared;
 mod space;
 mod sync;
 mod teardown;

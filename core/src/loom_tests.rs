@@ -918,6 +918,12 @@ mod machine {
     const FRAMES: usize = 48;
     static MEMORY: OnceLock<usize> = OnceLock::new();
     static ALLOCATOR: Mutex<Option<&'static FrameAllocator>> = Mutex::new(None);
+
+    // The core each loom thread is on: set by the models' helpers, so that
+    // threads enter the world lock shared on marks of their own.
+    loom::thread_local! {
+        pub(super) static CORE: std::cell::Cell<usize> = std::cell::Cell::new(0);
+    }
     static KERNEL: Mutex<Option<&'static FrameAllocator>> = Mutex::new(None);
     /// Frames in the kernel pool, after the sandbox ones.
     const POOL: usize = 128;
@@ -941,8 +947,14 @@ mod machine {
     fn allocator(class: Class, first: usize, frames: usize) -> &'static FrameAllocator {
         let mut extents = Extents::new();
         extents.add(first * PAGE, (first + frames) * PAGE);
-        let words: &'static [AtomicU64] =
-            Box::leak((0..extents.words()).map(|_| AtomicU64::new(0)).collect());
+        // The pool's tags are wanted only for the pool, and cost loom a word
+        // each.
+        let tags = if class == Class::Kernel { extents.tag_words() } else { 0 };
+        let words: &'static [AtomicU64] = Box::leak(
+            (0..extents.words() + tags)
+                .map(|_| AtomicU64::new(0))
+                .collect(),
+        );
         let allocator = Box::leak(Box::new(FrameAllocator::new(class)));
         allocator.install(&extents, words);
         allocator.add(first * PAGE, (first + frames) * PAGE);
@@ -989,7 +1001,7 @@ mod machine {
         }
         fn sync_code(_: usize, _: usize) {}
         fn core() -> usize {
-            0
+            CORE.with(|core| core.get())
         }
         fn table_entry(address: usize) -> u64 {
             Fake::table_entry(address)
@@ -1077,12 +1089,12 @@ mod machine {
     }
 }
 
-use machine::{DEADLINES, LoomHost, RUNS, SERIAL, UNMASKED};
+use machine::{CORE, DEADLINES, LoomHost, RUNS, SERIAL, UNMASKED};
 
 use crate::cap::{ObjectId, rights};
 use crate::fake::FakeContext;
 use crate::object::Object;
-use crate::scheduler::{After, Event, NONE, Scheduler, State, WORDS, call, status};
+use crate::scheduler::{After, Event, NONE, Scheduler, State, WORDS, call, kind, status};
 use crate::timer::NEVER;
 
 type Sched = Scheduler<LoomHost>;
@@ -1103,6 +1115,7 @@ enum Done {
 /// Makes system call `number` for thread `p` on `core`, and stops it as the
 /// kernel's run loop does if it blocked.
 fn syscall(s: &Sched, p: usize, core: usize, number: u64, args: [u64; WORDS]) -> Done {
+    CORE.with(|c| c.set(core));
     let event = Event::Syscall { number, args };
     match s.finish(s.id(p), FakeContext::default(), event, core) {
         After::Continue(context) => Done::Ran(context.result.expect("answered")),
@@ -2507,6 +2520,7 @@ fn loom_a_revocation_racing_the_teardown_of_a_holders_budget() {
 /// budget in `slot`, its steps taken one after another. Unlike `syscall`, a
 /// thread that is ended between two steps is `Done::Ended`.
 fn allocating(s: &Sched, p: usize, core: usize, slot: u64) -> Done {
+    CORE.with(|c| c.set(core));
     let event = Event::Syscall {
         number: call::ALLOCATE,
         args: args([slot, 3, 0, 0]),
@@ -2628,6 +2642,186 @@ fn loom_two_allocations_from_one_budget() {
         // Three pages and a page list each, and the chunk the two objects
         // share.
         assert_eq!(s.global().objects.left(object), 40 - 2 * 4 - 1);
+    });
+}
+
+/// Calls that hold the world lock only shared (`ALLOCATE`, `CREATE`, `SPLIT`:
+/// stage 3), each on a core of its own, against each other and against the
+/// exclusive calls that must not overlap them. `lent` is a budget of 40 pages
+/// that `m` made and lent to `x`.
+fn lent_budget(s: &Arc<Sched>, budget: ObjectId) -> (usize, usize, u64, u64, ObjectId) {
+    let m = s.spawn_bare("m", &[], budget).unwrap();
+    let x = s.spawn_bare("x", &[], budget).unwrap();
+    let sub = made(s, m, call::SPLIT, [abi::BUDGET_SLOT as u64, 40, 0, 0]);
+    let object = s.capability_of(s.domain_of(m), sub).unwrap().object;
+    let lent = s.give(s.domain_of(m), sub, s.domain_of(x), rights::ALL);
+    (m, x, sub, lent, object)
+}
+
+/// Charge against charge: two `SPLIT`s of one budget on two cores, each taking
+/// pages and a place for its budget in a chunk of the one budget's lock. Both
+/// are made, and what is left is exact.
+#[test]
+fn loom_two_splits_from_one_budget() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    check_big_shallow(|| {
+        let (s, budget, _) = world();
+        let (m, x, sub, lent, object) = lent_budget(&s, budget);
+        let other = {
+            let s = s.clone();
+            spawn_big(move || syscall(&s, x, 1, call::SPLIT, args([lent, 10, 0, 0])))
+        };
+        let mine = syscall(&s, m, 0, call::SPLIT, args([sub, 10, 0, 0]));
+        let theirs = other.join().unwrap();
+        for done in [mine, theirs] {
+            assert!(matches!(done, Done::Ran([status::OK, ..])), "{done:?}");
+        }
+        s.check_waits();
+        let chunks = s.global().objects.chunks_paid_by(object);
+        assert_eq!(s.global().objects.left(object), 40 - 2 * 10 - chunks);
+    });
+}
+
+/// Charge against the marking of a `DESTROY`: a `SPLIT` or a `CREATE` from a
+/// lent budget on one core, the owner's `DESTROY` of it on another. Either the
+/// call is wholly before the `DESTROY`, which then gives back what it made, or
+/// it finds the budget doomed or gone. Nothing made is left.
+fn shared_call_against_destroy(call_number: u64, argument: u64) {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    check_big_shallow(move || {
+        let (s, budget, _) = world();
+        let (m, x, sub, lent, object) = lent_budget(&s, budget);
+        let before = s.global().objects.left(budget);
+        let other = {
+            let s = s.clone();
+            spawn_big(move || syscall(&s, x, 1, call_number, args([lent, argument, 0, 0])))
+        };
+        let destroyed = syscall(&s, m, 0, call::DESTROY, args([sub, 0, 0, 0]));
+        assert!(matches!(destroyed, Done::Ran([status::OK, ..])), "{destroyed:?}");
+        let made = other.join().unwrap();
+        assert!(
+            matches!(
+                made,
+                Done::Ran([status::OK | status::GONE | status::NO_CAPABILITY, ..])
+            ),
+            "{made:?}"
+        );
+        s.check_waits();
+        assert!(s.global().objects.get(object).is_none());
+        // The parent has what it gave back.
+        assert_eq!(s.global().objects.left(budget), before + 40 + 1);
+    });
+}
+
+#[test]
+fn loom_a_split_racing_the_destroy_of_its_budget() {
+    shared_call_against_destroy(call::SPLIT, 10);
+}
+
+#[test]
+fn loom_a_create_racing_the_destroy_of_its_budget() {
+    shared_call_against_destroy(call::CREATE, kind::ENDPOINT);
+}
+
+/// Reference count against lookup: an `ALLOCATE` of the lent budget's, whose
+/// last step lets go of the budget it held, on one core; a `CREATE` from the
+/// same budget on another, which looks it up and takes a reference to it.
+#[test]
+fn loom_an_allocation_racing_a_create_from_one_budget() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    check_big_shallow(|| {
+        let (s, budget, _) = world();
+        let (m, x, sub, lent, object) = lent_budget(&s, budget);
+        let other = {
+            let s = s.clone();
+            spawn_big(move || allocating(&s, x, 1, lent))
+        };
+        let created = syscall(&s, m, 0, call::CREATE, args([sub, kind::ENDPOINT, 0, 0]));
+        let allocated = other.join().unwrap();
+        for done in [created, allocated] {
+            assert!(matches!(done, Done::Ran([status::OK, ..])), "{done:?}");
+        }
+        s.check_waits();
+        assert_eq!(s.charged_ahead(), 0);
+        // The two capabilities to it, and the one the chunk of both objects
+        // holds. None is left over by the allocation's own.
+        assert_eq!(s.global().objects.references(object), 3);
+        let chunks = s.global().objects.chunks_paid_by(object);
+        assert_eq!(s.global().objects.left(object), 40 - 4 - chunks);
+    });
+}
+
+/// Two `ALLOCATE`s of one domain on two cores, from the one budget: both are
+/// made, in slots of their own of the one table.
+#[test]
+fn loom_two_allocations_into_one_domain() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    check_big_shallow(|| {
+        let (s, budget, _) = world();
+        let notification = s.create(Object::notification());
+        let (m, t, _) = two_threads(&s, budget, notification);
+        let b = crate::scheduler::BUDGET_SLOT as u64;
+        let before = s.global().objects.left(budget);
+        let chunks = s.global().objects.chunks_paid_by(budget);
+        let other = {
+            let s = s.clone();
+            spawn_big(move || allocating(&s, t, 1, b))
+        };
+        let mine = allocating(&s, m, 0, b);
+        let theirs = other.join().unwrap();
+        let (Done::Ran([status::OK, one, ..]), Done::Ran([status::OK, two, ..])) = (mine, theirs)
+        else {
+            panic!("not both made");
+        };
+        assert_ne!(one, two, "one slot for two capabilities");
+        s.check_waits();
+        assert_eq!(s.charged_ahead(), 0);
+        let extra = s.global().objects.chunks_paid_by(budget) - chunks;
+        assert_eq!(s.global().objects.left(budget), before - 2 * (3 + 1) - extra);
+    });
+}
+
+/// The last reference to an object dropped (its entry taken out of the chunk
+/// under the budget's lock, its charge refunded) against another core's lookup
+/// of a sibling in the same chunk and its reference counting: the sibling is
+/// always found whole, and what was charged is exactly what is left.
+#[test]
+fn loom_the_last_reference_dropped_racing_a_lookup_of_a_sibling() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    check_big_shallow(|| {
+        machine::reset();
+        let objects = blocking_locks(|| {
+            Arc::new(crate::object::Objects::<LoomHost>::new())
+        });
+        let budget = objects.create(Object::budget(20, 20)).unwrap();
+        objects.acquire(budget);
+        let make = || {
+            let id = objects
+                .create_charged(budget, 0, 0, |_| Some(Object::endpoint()))
+                .unwrap();
+            objects.acquire(id);
+            id
+        };
+        let (a, b) = (make(), make());
+        let other = {
+            let objects = objects.clone();
+            spawn_big(move || {
+                CORE.with(|c| c.set(1));
+                assert!(objects.get(b).is_some(), "a sibling that is not being dropped");
+                objects.acquire(b);
+                assert!(!objects.release_counted(None, b));
+                assert!(objects.get(b).is_some());
+            })
+        };
+        assert!(objects.release_counted(None, a));
+        other.join().unwrap();
+        assert!(objects.get(a).is_none());
+        assert_eq!(objects.references(b), 1);
+        // The chunk still has b: one page for it, and the budget's reference.
+        assert_eq!(objects.left(budget), 19);
+        assert!(objects.release_counted(None, b));
+        assert_eq!(objects.left(budget), 20);
+        assert_eq!(objects.chunks_paid_by(budget), 0);
     });
 }
 

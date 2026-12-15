@@ -28,7 +28,16 @@ impl<const N: usize, const W: usize> Slots<N, W> {
     /// while this runs is not missed. Acquire: what the slot's last holder
     /// wrote before giving it back is seen.
     pub fn take(&self) -> Option<usize> {
-        for (at, word) in self.0.iter().enumerate() {
+        self.take_from(0)
+    }
+
+    /// As `take`, looking first at the word of slots `64 * start` and up, and
+    /// round from there, so that callers that start apart write different
+    /// words.
+    pub fn take_from(&self, start: usize) -> Option<usize> {
+        for i in 0..W {
+            let at = (start + i) % W;
+            let word = &self.0[at];
             let mut taken = word.load(Relaxed);
             loop {
                 let bit = taken.trailing_ones() as usize;
@@ -52,6 +61,12 @@ impl<const N: usize, const W: usize> Slots<N, W> {
         assert!(slot < N);
         let before = self.0[slot / 64].fetch_and(!(1 << (slot % 64)), Release);
         assert!(before & (1 << (slot % 64)) != 0, "slot freed twice");
+    }
+
+    /// Whether `slot` is taken; for checks made while nothing changes.
+    pub fn is_taken(&self, slot: usize) -> bool {
+        assert!(slot < N);
+        self.0[slot / 64].load(Relaxed) & (1 << (slot % 64)) != 0
     }
 
     /// Frees every slot. Only when nothing else uses the pool.

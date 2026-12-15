@@ -79,7 +79,7 @@ pub fn init() {
     arch::free_ram(|start, end| ram.add(start, end.min(arch::PHYSICAL_LIMIT)));
     let mut pool = Extents::new();
     pool.add(reservation.pool_start, reservation.pool_end);
-    let words = ram.words() + pool.words();
+    let words = ram.words() + pool.words() + pool.tag_words();
     assert!(
         reservation.pool_end + words * 8 <= reservation.end,
         "the bitmaps do not fit what was reserved for them"

@@ -12,7 +12,7 @@ Every frame of RAM is mapped in the kernel's half at `physical + DIRECT`
 | Use | Where | Holds |
 |---|---|---|
 | Walking and editing page tables | core/src/space.rs, x86 paging.rs | kernel data |
-| Kernel objects in frames (`FrameBox`: endpoint chunks, thread and budget records, directories) | core/src/frames.rs, object.rs | kernel data |
+| Kernel objects in frames (`FrameBox`: endpoint chunks, thread and budget records) | core/src/frames.rs, object.rs | kernel data |
 | The frame allocator's page lists | core/src/frames.rs | kernel data |
 | Zeroing a frame before handing it out | frames.rs, space.rs | sandbox data |
 | `WRITE` copying a program's bytes | space.rs `read` | sandbox data |
@@ -93,7 +93,7 @@ and `frames::release` returns it to the allocator it came from (freeing to the
 wrong one panics). Two `FrameAllocator`s: the sandbox one over RAM as before,
 and the kernel pool's, whose bitmap starts at the pool's base. Free lists were
 already off the frames (a bitmap in kernel statics), so step 1's metadata part
-needed no change. Kernel: page tables, `FrameBox` (object chunks, directories),
+needed no change. Kernel: page tables, `FrameBox` (object chunks),
 the list frame of a memory object. Sandbox: pages a program maps, the pages of
 memory objects. The allocator also keeps a low-water mark of free frames.
 
@@ -118,10 +118,10 @@ pool frames it may hold (docs/limits.md 1.3). What is charged to nobody:
 |---|---|---|
 | Per-core stacks, tables, cursors; the window's tables; the kernel's mappings of them (`percore`, `window`) | boot, core 0 | the pool is made 256 KiB a core larger; the root budget gets only what is free afterwards |
 | Boot images' page lists and the chunk of the kernel's objects | boot | taken before the root budget is made |
-| Chunks for device objects (`DEVICE_CLAIM`), and a directory they may be first to need | while programs run | `kernel_reserve`, left out of the root budget |
+| Chunks for device objects (`DEVICE_CLAIM`) | while programs run | `kernel_reserve`, left out of the root budget |
 | The boot checks' one frame | boot | given back at once |
 
-Everything else a program causes (page tables, object chunks and directories,
+Everything else a program causes (page tables, object chunks,
 page lists) is charged to a budget's kernel pages before or as it is taken.
 
 **The bitmaps** (added 2026-12-14). There is no fixed limit on RAM. Both

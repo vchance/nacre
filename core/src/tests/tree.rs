@@ -22,7 +22,7 @@ fn descends_from(model: &Model, mut parent: Option<u64>, root: u64) -> bool {
     false
 }
 
-fn delete(model: &mut Model, tree: &mut Tree<PLACES>, at: usize) {
+fn delete(model: &mut Model, tree: &mut Tree<PLACES, { PLACES.div_ceil(64) }>, at: usize) {
     let Some((id, parent)) = model[at].take() else {
         return;
     };
@@ -59,7 +59,7 @@ proptest! {
     /// each other after every operation, and say what the model says.
     #[test]
     fn the_tree_matches_a_search_for_parents(ops in prop::collection::vec(op(), 0..200)) {
-        let mut tree: Tree<PLACES> = Tree::new();
+        let mut tree: Tree<PLACES, { PLACES.div_ceil(64) }> = Tree::new();
         let mut model: Model = [None; PLACES];
         for (n, op) in ops.into_iter().enumerate() {
             let id = n as u64 + 1;
@@ -116,7 +116,7 @@ proptest! {
 
 #[test]
 fn clearing_frees_every_node() {
-    let mut tree: Tree<3> = Tree::new();
+    let mut tree: Tree<3, 1> = Tree::new();
     tree.insert(0, None);
     tree.insert(1, Some(0));
     tree.insert(2, Some(1));
@@ -125,6 +125,32 @@ fn clearing_frees_every_node() {
     for at in 0..3 {
         assert_eq!(tree.node(at), None);
         tree.insert(at, None);
+    }
+    tree.check();
+}
+
+/// Threads put roots at locations of their own at once (the shared calls do, each
+/// in its own table): every one gets a node, and the tree is whole.
+#[test]
+fn roots_put_by_several_threads_at_once_each_get_a_node() {
+    const CORES: usize = 4;
+    const EACH: usize = if cfg!(miri) { 4 } else { 12 };
+    const SLOTS: usize = CORES * EACH;
+    let mut tree = Box::new(Tree::<SLOTS, { SLOTS.div_ceil(64) }>::new());
+    std::thread::scope(|scope| {
+        for core in 0..CORES {
+            let tree = &*tree;
+            scope.spawn(move || {
+                for k in 0..EACH {
+                    tree.insert_root(k * CORES + core);
+                }
+            });
+        }
+    });
+    tree.check();
+    // Then the exclusive holder removes them.
+    for at in 0..SLOTS {
+        tree.remove(at);
     }
     tree.check();
 }

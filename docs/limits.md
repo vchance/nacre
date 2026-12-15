@@ -51,11 +51,12 @@ Section 3 fixes this.
 
 **Fixed narrowly (2026-12-14), ahead of section 3.** A budget now counts
 *kernel pages* beside its pages: how many of them may come from the pool. A
-page table, a chunk, a directory and a page list are charged to both, a page a
+page table, a chunk and a page list are charged to both, a page a
 program maps only to the first; both are refunded together. The root budget's
 kernel pages are what is free in the pool at boot, less a reserve for what the
 kernel takes for nobody once programs run (`kernel_reserve`: a chunk for each
-of the 32 device claims, and the object directories). So the pool frames held
+of the 32 device claims; object ids are chunks' frame numbers, so there are no
+directories to pay for, stage 3 of `docs/locking.md`). So the pool frames held
 for programs never exceed what budgets were given of it, and one budget can no
 longer empty it for the others. `SPLIT` gives the new budget the same share of
 the kernel pages as of the pages, but at least an eighth of its pages and at

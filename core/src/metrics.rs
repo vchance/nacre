@@ -83,7 +83,7 @@ use crate::sync::atomic::Ordering::{Acquire, Relaxed, Release};
 use crate::sync::atomic::{AtomicU64, fence};
 
 /// The version of the layout of the structures below.
-pub const LAYOUT_VERSION: u32 = 6;
+pub const LAYOUT_VERSION: u32 = 7;
 
 /// How many cores the tests' and fakes' counters are for.
 #[cfg(any(test, feature = "fake"))]
@@ -341,6 +341,12 @@ pub struct CoreCounters {
     pub domains: [DomainSlot; MAX_DOMAINS],
     pub kernel: KernelSlot,
     pub global_lock: [LockSlot; LOCK_KINDS],
+    /// Entries to the world lock shared, by kind as `global_lock` is: a wait is
+    /// for an exclusive holder, a hold is the section's.
+    pub shared_lock: [LockSlot; LOCK_KINDS],
+    /// Budget locks taken by calls in shared sections (a call in the
+    /// exclusive form takes them uncontended, so they are not counted).
+    pub budget_lock: LockSlot,
 }
 
 /// What a core counts about itself.
@@ -544,6 +550,20 @@ impl CoreSlot {
 }
 
 impl LockSlot {
+    /// One acquisition: it waited `wait_ns` if that is `Some`, and held for
+    /// `hold_ns`. Only the core this slot is of writes it.
+    fn count(&self, wait_ns: Option<u64>, hold_ns: u64) {
+        tally(&self.acquisitions, 1);
+        let waited = wait_ns.unwrap_or(0);
+        if wait_ns.is_some() {
+            tally(&self.contended, 1);
+            tally(&self.wait_ns, waited);
+        }
+        tally(&self.wait[time_bucket(waited)], 1);
+        tally(&self.hold_ns, hold_ns);
+        tally(&self.hold[time_bucket(hold_ns)], 1);
+    }
+
     new_fn! {
         #[cfg(any(test, feature = "fake"))]
         fn new() -> LockSlot {
@@ -574,6 +594,8 @@ impl CoreCounters {
             domains: array_of!(MAX_DOMAINS, DomainSlot::new()),
             kernel: KernelSlot::new(),
             global_lock: array_of!(LOCK_KINDS, LockSlot::new()),
+            shared_lock: array_of!(LOCK_KINDS, LockSlot::new()),
+            budget_lock: LockSlot::new(),
         }
     }
 }
@@ -752,23 +774,51 @@ impl Metrics {
         let Some(counters) = self.cores().get(core) else {
             return;
         };
-        let slot = &counters.global_lock[kind];
-        tally(&slot.acquisitions, 1);
-        let waited = wait_ns.unwrap_or(0);
-        if wait_ns.is_some() {
-            tally(&slot.contended, 1);
-            tally(&slot.wait_ns, waited);
+        counters.global_lock[kind].count(wait_ns, hold_ns);
+    }
+
+    /// Core `core` was in a shared section of the world lock for `hold_ns`
+    /// nanoseconds, for `kind`, after waiting `wait_ns` for an exclusive holder,
+    /// if it waited at all.
+    pub fn shared_lock(&self, core: usize, kind: usize, wait_ns: Option<u64>, hold_ns: u64) {
+        if cfg!(feature = "no-metrics") {
+            return;
         }
-        tally(&slot.wait[time_bucket(waited)], 1);
-        tally(&slot.hold_ns, hold_ns);
-        tally(&slot.hold[time_bucket(hold_ns)], 1);
+        if let Some(counters) = self.cores().get(core) {
+            counters.shared_lock[kind].count(wait_ns, hold_ns);
+        }
+    }
+
+    /// Core `core` held a budget's lock for `hold_ns` nanoseconds, after
+    /// waiting `wait_ns` for it, if it waited at all.
+    pub fn budget_lock(&self, core: usize, wait_ns: Option<u64>, hold_ns: u64) {
+        if cfg!(feature = "no-metrics") {
+            return;
+        }
+        if let Some(counters) = self.cores().get(core) {
+            counters.budget_lock.count(wait_ns, hold_ns);
+        }
     }
 
     /// What all cores counted of the global lock for `kind`.
     pub fn global_lock_totals(&self, kind: usize) -> LockTotals {
+        self.lock_totals(|counters| &counters.global_lock[kind])
+    }
+
+    /// What all cores counted of shared entries to the world lock for `kind`.
+    pub fn shared_lock_totals(&self, kind: usize) -> LockTotals {
+        self.lock_totals(|counters| &counters.shared_lock[kind])
+    }
+
+    /// What all cores counted of budget locks.
+    pub fn budget_lock_totals(&self) -> LockTotals {
+        self.lock_totals(|counters| &counters.budget_lock)
+    }
+
+    fn lock_totals(&self, slot: impl Fn(&CoreCounters) -> &LockSlot) -> LockTotals {
         let mut totals = LockTotals::default();
         for counters in self.cores() {
-            let slot = &counters.global_lock[kind];
+            let slot = slot(counters);
             totals.acquisitions += tallied(&slot.acquisitions);
             totals.contended += tallied(&slot.contended);
             totals.wait_ns += tallied(&slot.wait_ns);

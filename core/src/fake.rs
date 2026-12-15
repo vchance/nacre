@@ -170,7 +170,11 @@ fn allocator(base: usize, frames: usize, class: Class) -> &'static FrameAllocato
     let mut extents = Extents::new();
     extents.add(base, base + frames * PAGE);
     let words: &'static [AtomicU64] =
-        std::boxed::Box::leak((0..extents.words()).map(|_| AtomicU64::new(0)).collect());
+        std::boxed::Box::leak(
+            (0..extents.words() + extents.tag_words())
+                .map(|_| AtomicU64::new(0))
+                .collect(),
+        );
     let allocator = std::boxed::Box::leak(std::boxed::Box::new(FrameAllocator::new(class)));
     allocator.install(&extents, words);
     allocator.add(base, base + frames * PAGE);
@@ -203,6 +207,15 @@ impl World {
             total: sandbox.free_count(),
             kernel_total: kernel.free_count(),
             sandbox_size: frames * PAGE,
+        }
+    }
+
+    /// This machine, for another thread to stand on: see `Machine::attach`.
+    pub fn machine(&self) -> Machine {
+        Machine {
+            base: self._memory.as_ptr() as usize,
+            sandbox: self.frames,
+            kernel: self.kernel,
         }
     }
 
@@ -373,6 +386,36 @@ impl World {
     /// The ranges passed to `sync_code` so far, as (address, length).
     pub fn synced(&self) -> Vec<(usize, usize)> {
         SYNCED.with(|synced| synced.borrow().clone())
+    }
+}
+
+/// A `World`'s machine, which other threads can be put on.
+#[derive(Clone, Copy)]
+pub struct Machine {
+    base: usize,
+    sandbox: &'static FrameAllocator,
+    kernel: &'static FrameAllocator,
+}
+
+/// A thread on a machine (`Machine::attach`), until dropped.
+pub struct Attached(());
+
+impl Machine {
+    /// Puts the calling thread, standing for core `core`, on this machine:
+    /// for tests that run several threads on one world, which must outlive
+    /// them. The thread's clock and logs are its own.
+    pub fn attach(self, core: usize) -> Attached {
+        assert!(MACHINE.get().is_none(), "one machine per thread");
+        MACHINE.set(Some((self.base, self.sandbox, self.kernel)));
+        CORE.set(core);
+        Attached(())
+    }
+}
+
+impl Drop for Attached {
+    fn drop(&mut self) {
+        MACHINE.set(None);
+        CORE.set(0);
     }
 }
 

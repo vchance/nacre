@@ -5,7 +5,7 @@
 use crate::cap::{ObjectId, Rights};
 use crate::fake::{Fake, FakeContext, World};
 use crate::mm::PAGE;
-use crate::object::Object;
+use crate::object::{Account, Object};
 use std::rc::Rc;
 
 use crate::scheduler::{After, Event, MAX_THREADS, Scheduler, State, WORDS, call, status};
@@ -456,7 +456,7 @@ impl Rig {
     /// Checks what must hold between system calls, whatever they were:
     /// every domain's charge matches its address space; and the machine's
     /// frames in use are exactly what the live budgets say they paid for,
-    /// plus the kernel's own chunks and directories.
+    /// plus the kernel's own chunks.
     pub fn check(&self) {
         self.scheduler.check_waits();
         // Charged for an `ALLOCATE` in progress, not yet taken.
@@ -474,14 +474,14 @@ impl Rig {
         budgets.sort_unstable();
         budgets.dedup();
         for id in budgets.into_iter().map(ObjectId) {
-            if let Some(Object::Budget {
+            if let Some(Account {
                 left,
                 total,
                 kernel_left,
                 kernel_total,
                 parent,
                 ..
-            }) = global.objects.get(id)
+            }) = global.objects.get(id).and_then(Object::account)
             {
                 assert!(left <= total, "a budget holds more than it was given");
                 assert!(kernel_left <= kernel_total, "as above, of the pool");
@@ -489,17 +489,17 @@ impl Rig {
                 kernel_paid = kernel_paid.wrapping_add(kernel_total - kernel_left);
                 if parent.is_some() {
                     // Its total was taken from its parent's left.
-                    kernel_paid = kernel_paid.wrapping_sub(*kernel_total);
+                    kernel_paid = kernel_paid.wrapping_sub(kernel_total);
                 }
                 if parent.is_some() {
                     // Its total is not frames, but pages its parent gave away.
-                    paid -= *total as isize;
+                    paid -= total as isize;
                 }
                 chunks += global.objects.chunks_paid_by(id);
             }
         }
         // Every process's address space and every object is paid for; what
-        // is not paid for is the kernel's own chunks and the directories.
+        // is not paid for is the kernel's own chunks.
         let kernel = global.objects.frames_used() - chunks;
         assert_eq!(
             self.frames_used(),

@@ -89,8 +89,11 @@ are `CoreCounters`, one a core, taken from the kernel pool at boot
 (`Metrics::install`). `CoreMetrics` (idle time, interrupts, kicks, shootdowns)
 is made there too, in `kernel/src/process.rs`.
 
-**Layout, version 6 (`LAYOUT_VERSION`).** Version 6 puts everything a core
-counts in one `CoreCounters`, so there is no fixed number of cores, and adds
+**Layout, version 7 (`LAYOUT_VERSION`).** Version 7 adds to each core's
+counters a `LockSlot` for each of the 43 kinds of shared entry to the world
+lock and one for budget locks (docs/locking.md 3.9; about 20 KiB more a core).
+Version 6 put everything a core
+counts in one `CoreCounters`, so there is no fixed number of cores, and added
 the global lock. Version 4 added to each domain's
 header the faults delivered, resumed, ended and unhandled (`docs/faults.md`
 section 8). Plain `#[repr(C)]`, every slot
@@ -115,7 +118,9 @@ ticket was not being served when taken, or a core was in a shared section); the
 total wait and hold, and log2 histograms of both (24 buckets of nanoseconds).
 The clock is read twice for an acquisition that does not wait, and twice more
 for one that does. The kernel prints a line a kind when the last program has
-ended. Other locks are not counted.
+ended. Since its stage 3, shared entries (their wait is for an exclusive
+holder, their hold the section's) and budget locks are counted the same way,
+in their own slots; other locks are not counted.
 
 **Writing.** One writer per slot: a relaxed load and store, not `fetch_add`.
 A core's slots are written only by that core, in the kernel with interrupts

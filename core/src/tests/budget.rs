@@ -231,14 +231,13 @@ fn a_split_takes_its_share_of_the_kernel_pages() {
 #[test]
 fn the_root_budget_leaves_the_kernel_its_reserve() {
     let _world = crate::fake::World::new(8);
-    let Object::Budget { left, kernel_left, .. } = root_budget::<Fake>(1_000, 500) else {
-        panic!("not a budget");
-    };
-    assert_eq!((left, kernel_left), (1_000, 500 - kernel_reserve(500)));
-    let Object::Budget { kernel_left, .. } = root_budget::<Fake>(1_000, 3) else {
-        panic!("not a budget");
-    };
-    assert_eq!(kernel_left, 0);
+    let account = root_budget::<Fake>(1_000, 500).account().expect("a budget");
+    assert_eq!(
+        (account.left, account.kernel_left),
+        (1_000, 500 - kernel_reserve())
+    );
+    let account = root_budget::<Fake>(1_000, 3).account().expect("a budget");
+    assert_eq!(account.kernel_left, 0);
 }
 
 /// The reserve is enough: device objects sit in the kernel's chunks, which no
@@ -257,7 +256,7 @@ fn a_device_can_be_claimed_when_the_budgets_have_all_their_pool() {
         while answered(rig.call(p, call::ALLOCATE, one_page)) {}
     }
     assert_eq!(rig.kernel_left(root), 0);
-    assert!(rig.world.kernel_free_count() >= kernel_reserve(pool) - 1);
+    assert!(rig.world.kernel_free_count() >= kernel_reserve() - 1);
     rig.check();
 }
 
