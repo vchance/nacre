@@ -232,6 +232,24 @@ pub fn set_device_tree(address: usize) {
     DEVICE_TREE.store(address, Relaxed);
 }
 
+/// Zeroes `length` bytes at `offset` in the device tree: a seed the kernel
+/// has taken (`services::early`). Only at boot, on core 0, with no reference
+/// to the tree alive.
+pub fn wipe_device_tree(offset: usize, length: usize) {
+    let address = DEVICE_TREE.load(Relaxed);
+    let size = device_tree().len();
+    if address == 0 || offset.checked_add(length).is_none_or(|end| end > size) {
+        return;
+    }
+    let start = (OFFSET + address + offset) as *mut u8;
+    for i in 0..length {
+        // SAFETY: inside the tree, which is RAM the boot tables map writable
+        // and nothing else uses; the caller holds no reference to it, and no
+        // other core runs yet. Volatile, so that it is not elided.
+        unsafe { start.add(i).write_volatile(0) };
+    }
+}
+
 /// The device tree, or nothing if the boot loader passed none or a bad one.
 pub fn device_tree() -> &'static [u8] {
     let address = DEVICE_TREE.load(Relaxed);

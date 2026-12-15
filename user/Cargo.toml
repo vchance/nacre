@@ -120,3 +120,8 @@ bench = false
 name = "scale"
 test = false
 bench = false
+
+[[bin]]
+name = "random"
+test = false
+bench = false

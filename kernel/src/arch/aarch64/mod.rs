@@ -6,6 +6,8 @@ mod exception;
 mod gic;
 mod local;
 pub mod paging;
+mod random;
+mod services;
 mod smp;
 mod timer;
 mod user;
@@ -163,6 +165,7 @@ pub use devices::{
     load_ports, mask_line, ports_allowed, route_line, set_ports, unmask_line,
 };
 pub use paging::{free_memory, free_ram};
+pub use services::{boot_entropy, boot_time, entropy_failures, fresh_entropy, probe_entropy};
 pub use smp::start_cores;
 pub use timer::{
     arm_timer, disarm_timer, idle, interrupt_core, now_ns, poll_interrupts,
@@ -203,6 +206,8 @@ extern "C" fn arch_start(device_tree: usize) -> ! {
         set_console(uart);
     }
     exception::init();
+    // The tree's seeds and the clock's time (docs/entropy-and-time.md).
+    services::early();
     crate::kmain::kmain()
 }
 

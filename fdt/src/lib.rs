@@ -431,3 +431,13 @@ pub fn psci_smc(data: &[u8]) -> Option<bool> {
         (path.len() == 2 && node.name == b"psci").then_some(node.method == b"smc")
     })
 }
+
+/// The value of property `name` of `/chosen`, if it has one that is not
+/// empty: where a boot loader leaves `rng-seed` and `kaslr-seed`. The slice
+/// is part of `data`, so its place in the tree can be found from it.
+pub fn chosen<'a>(data: &'a [u8], name: &[u8]) -> Option<&'a [u8]> {
+    find(data, name, |path| {
+        let node = path.last()?;
+        (path.len() == 2 && node.name == b"chosen" && !node.keyed.is_empty()).then_some(node.keyed)
+    })
+}

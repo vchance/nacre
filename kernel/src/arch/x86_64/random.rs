@@ -114,7 +114,7 @@ pub fn probe() -> &'static str {
 /// bits). Either alone seeds the generator. On any core.
 pub fn fresh(entropy: &Entropy) {
     let have = HAVE.load(Relaxed);
-    let mut gather = |read: fn(usize) -> Option<u64>, tries, source, bits_a_word: u64| {
+    let gather = |read: fn(usize) -> Option<u64>, tries, source, bits_a_word: u64| {
         let mut bytes = [0u8; 32];
         let mut got = 0;
         for chunk in bytes.chunks_exact_mut(8) {
@@ -146,5 +146,6 @@ pub fn fresh(entropy: &Entropy) {
 
 /// The time-stamp counter, unscaled: mixed in as timing.
 pub fn cycles() -> u64 {
-    core::arch::x86_64::_rdtsc()
+    // SAFETY: reads the time stamp counter.
+    unsafe { core::arch::x86_64::_rdtsc() }
 }

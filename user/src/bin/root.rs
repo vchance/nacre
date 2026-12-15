@@ -7,7 +7,7 @@
 #![no_std]
 #![no_main]
 
-use abi::boot::{CONTROL_SLOT, INFO_SLOT};
+use abi::boot::{CLOCK_SLOT, CONTROL_SLOT, ENTROPY_SLOT, INFO_SLOT, SEED_SLOT};
 use user::boot::Boot;
 use user::device_memory;
 use user::link::lazy::{NOWHERE, PAGE_AT};
@@ -258,6 +258,98 @@ fn serial(boot: &Boot) -> Result<(), &'static str> {
     delete(child).map_err(|_| "could not delete")
 }
 
+/// Where the boot seed is mapped while it is read.
+const SEED_AT: usize = 0x4000_a000_0000;
+
+/// Takes the boot seed (docs/entropy-and-time.md): 32 bytes from the kernel's
+/// generator and their quality, in a page of this program's alone, which it
+/// then gives up. A root task that randomised anything of its own would key
+/// that with these bytes; this one only says what it was given.
+fn boot_seed() -> Result<(), &'static str> {
+    user::map(SEED_SLOT as u64, SEED_AT).map_err(|_| "could not map the boot seed")?;
+    // SAFETY: the page was just mapped, read only, and nothing writes it.
+    let words = unsafe { core::slice::from_raw_parts(SEED_AT as *const u64, abi::boot::SEED_WORDS) };
+    let (seed, quality) = (&words[..4], user::entropy::Quality(words[4]));
+    let distinct = seed.iter().all(|&w| w != 0) && (1..4).all(|i| seed[i] != seed[0]);
+    // The mapping goes with the capability, and the page with both.
+    delete(SEED_SLOT as u64).map_err(|_| "could not delete the boot seed")?;
+    if !distinct {
+        return Err("the boot seed is not random bytes");
+    }
+    if quality.seeded() {
+        println!("root: boot seed of 32 bytes, from a seeded generator");
+    } else {
+        println!("root: boot seed of 32 bytes, WEAK: the generator has no trusted source");
+    }
+    Ok(())
+}
+
+/// Runs `random`, which may only read the generator and the clock, to its
+/// end, and then does what only this program's capabilities allow: adds to
+/// the generator, and sets the clock (docs/entropy-and-time.md). Alone, as
+/// the checks before it are.
+fn entropy_and_time(boot: &Boot) -> Result<(), &'static str> {
+    use user::{entropy, time};
+    let (generator, wall) = (ENTROPY_SLOT as u64, CLOCK_SLOT as u64);
+    let readers = [give(generator, 0, READ, 0), give(wall, 1, READ, 0)];
+    let child = start(boot, "random", 0, &readers, PAGES).ok_or("no random")?;
+    let give_up = clock() + PATIENCE;
+    while domain_info(child).map_err(|_| "no information")?.state != abi::domain::state::ENDED {
+        if clock() > give_up {
+            let _ = domain_end(child);
+            return Err("random did not end");
+        }
+    }
+    delete(child).map_err(|_| "could not delete")?;
+
+    // Input nobody vouches for is mixed in and noted, and seeds nothing.
+    let before = entropy::quality(generator).map_err(|_| "no quality")?;
+    entropy::add(generator, b"nothing an attacker could not guess", 0).map_err(|_| "could not add")?;
+    let after = entropy::quality(generator).map_err(|_| "no quality")?;
+    if after.0 & abi::entropy::quality::UNCREDITED == 0 || after.seeded() != before.seeded() {
+        return Err("uncredited input changed whether the generator is seeded");
+    }
+    if !after.seeded() && entropy::fill(generator, &mut [0; 8]) != Err(Error::NotReady) {
+        return Err("an unseeded generator gave bytes that were not asked for as weak");
+    }
+
+    // The clock: forward an hour and back, or, on a machine with none, set
+    // for the first time. Each is a step that readers can see.
+    let hour = 3_600_000_000_000;
+    let (to, was) = match time::now(wall) {
+        Ok(now) => (now.wall + hour, Some(now)),
+        Err(Error::NotReady) => (abi::time::EARLIEST + hour, None),
+        Err(_) => return Err("could not read the clock"),
+    };
+    if time::set(wall, abi::time::EARLIEST - 1) != Err(Error::Invalid) {
+        return Err("the clock took a time before any it can be");
+    }
+    time::set(wall, to).map_err(|_| "could not set the clock")?;
+    let set = time::now(wall).map_err(|_| "no time after setting it")?;
+    let stepped = set.source == time::source::SET
+        && set.steps == 1
+        && set.wall >= to
+        && set.wall - to < PATIENCE
+        && was.is_none_or(|was| set.monotonic >= was.monotonic);
+    if !stepped {
+        return Err("the clock did not read what it was set to");
+    }
+    match was {
+        Some(was) => {
+            // Back to where it would have been, by the monotonic clock.
+            let now = clock();
+            time::set(wall, was.wall + (now - was.monotonic)).map_err(|_| "could not set it back")?;
+            let back = time::now(wall).map_err(|_| "no time")?;
+            if back.steps != 2 || back.wall.abs_diff(was.wall + (back.monotonic - was.monotonic)) > PATIENCE {
+                return Err("the clock did not go back");
+            }
+            println!("root: set the wall clock forward an hour and back");
+        }
+        None => println!("root: the machine has no clock; set the wall clock, and it reads back"),
+    }
+    Ok(())
+}
+
 /// Starts `lazy` with a fault handler and answers its two faults: the first
 /// by mapping the page it wrote to and resuming it, the second by ending it
 /// (docs/faults.md). Alone, as the checks above are.
@@ -481,6 +573,11 @@ fn main(_: usize) {
             return;
         }
     };
+    // The seed is this program's alone: taken and given up before any other
+    // program exists.
+    if let Err(what) = boot_seed() {
+        println!("root: WRONG, {what}");
+    }
     // A kernel built with the shell has a shell image and none of the tests'.
     if !boot.image("shell").is_empty() {
         if let Err(what) = interactive(&boot) {
@@ -510,6 +607,9 @@ fn main(_: usize) {
         println!("root: WRONG, {what}");
     }
     if let Err(what) = lazy(&boot) {
+        println!("root: WRONG, {what}");
+    }
+    if let Err(what) = entropy_and_time(&boot) {
         println!("root: WRONG, {what}");
     }
     let w = match wires() {

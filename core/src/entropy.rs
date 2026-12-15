@@ -470,7 +470,7 @@ impl Entropy {
     }
 
     /// Core `core`'s key, for the tests of key erasure.
-    #[cfg(test)]
+    #[cfg(all(test, not(loom)))]
     pub(crate) fn key_of(&self, core: usize) -> [u8; KEY] {
         self.cores()[core].lock().key
     }

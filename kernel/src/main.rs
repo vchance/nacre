@@ -13,6 +13,7 @@ mod mm;
 mod percore;
 mod process;
 mod raw_cell;
+mod services;
 #[cfg(feature = "pan-test")]
 mod space;
 mod trap;
