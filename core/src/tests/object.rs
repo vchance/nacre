@@ -116,7 +116,6 @@ fn chunks_and_their_ids_are_reused() {
 fn a_deep_chain_of_budgets_is_destroyed_without_recursion() {
     let world = World::with_pool(8, if cfg!(miri) { 600 } else { 4096 });
     let mut objects = Objects::<Fake>::new();
-    // Under Miri, only deep enough to need a second directory.
     let depth = if cfg!(miri) { 520 } else { 2000 };
     let root = objects.create(Obj::budget(2 * depth + 10, 2 * depth + 10)).unwrap();
     objects.acquire(root);
@@ -151,11 +150,8 @@ fn a_deep_chain_of_budgets_is_destroyed_without_recursion() {
     } = objects.get(root).and_then(Object::account).expect("a budget");
     assert_eq!(left, total, "the root's accounts balance");
     assert_eq!(kernel_left, kernel_total, "and its kernel pages");
-    assert_eq!(2 * depth + 10 - total, 2 * depth + 10 - kernel_total);
-    assert!(
-        total < 2 * depth + 10,
-        "some directory frames were paid for"
-    );
+    assert_eq!(total, 2 * depth + 10, "nothing but chunks was paid for");
+    assert_eq!(kernel_total, 2 * depth + 10, "nor was a kernel page lost");
     assert_eq!(objects.chunks_paid_by(root), 0);
     objects.release(root);
     // Directory frames stay, for the next chunks.
@@ -376,28 +372,17 @@ proptest! {
 }
 
 #[test]
-#[cfg_attr(miri, ignore = "too slow under Miri; runs natively")]
-fn a_directory_frame_is_charged_to_the_budget_whose_chunk_needs_it() {
+fn a_chunk_costs_its_budget_one_page_and_there_is_no_directory_to_pay_for() {
     let _world = World::with_pool(8, 2048);
     let objects = Objects::<Fake>::new();
-    // The kernel's own chunk made the first directory, at no one's expense.
-    // Every budget's first object takes a chunk of its own, so after enough of
-    // them one needs a second directory.
-    let mut paid = Vec::new();
-    // One directory lists 512 chunks.
-    for _ in 0..if cfg!(miri) { 520 } else { 600 } {
+    // Ids are the frame numbers of chunks, so what lists the chunks costs nothing.
+    for _ in 0..if cfg!(miri) { 60 } else { 600 } {
         let budget = objects.create(Obj::budget(10, 10)).unwrap();
         objects
             .create_charged(budget, 0, 0, |_| Some(Obj::endpoint()))
             .unwrap();
-        paid.push(10 - objects.left(budget));
+        assert_eq!(objects.left(budget), 9, "a first object pays for its chunk alone");
     }
-    assert_eq!(
-        paid.iter().filter(|&&p| p == 2).count(),
-        1,
-        "one paid for a directory"
-    );
-    assert_eq!(paid.iter().filter(|&&p| p == 1).count(), paid.len() - 1);
 }
 
 #[test]

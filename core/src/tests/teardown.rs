@@ -621,10 +621,12 @@ fn a_stale_capability_never_names_what_takes_its_number() {
     let old = w.ok(call::ALLOCATE, [w.sub, 1, 0, 0]);
     let number = w.rig.object_in(w.p, old).unwrap();
     w.destroy();
-    // Another budget's first chunk takes the number of the one that went.
-    let other = w.ok(call::SPLIT, [B, 40, 0, 0]);
+    // Another budget's first chunk takes the number of the one that went: a
+    // chunk's number is its frame's, and the lowest free frame goes first, so
+    // budgets that each make a first object take the frames in turn.
     let mut reused = None;
-    for _ in 0..20 {
+    for _ in 0..8 {
+        let other = w.ok(call::SPLIT, [B, 4, 0, 0]);
         let new = w.create(other, ENDPOINT);
         if w.rig.object_in(w.p, new) == Some(number) {
             reused = Some(new);

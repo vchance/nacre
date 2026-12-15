@@ -2341,14 +2341,18 @@ impl<H: Host> Scheduler<H> {
             // One cancelled while its core was zeroing outlives its thread
             // only until that core takes the lock. A thread between two steps
             // owes one.
-            {
+            let (allocating, half) = {
                 let making = self.making(i);
-                if making.allocation.as_ref().is_some_and(|a| !a.cancelled) {
-                    assert!(alive, "thread {i} left an allocation");
-                    if making.half.is_some() {
-                        let work = self.thread(i).work;
-                        assert!(work == Some(Work::Allocate), "thread {i} left an allocation");
-                    }
+                (
+                    making.allocation.as_ref().is_some_and(|a| !a.cancelled),
+                    making.half.is_some(),
+                )
+            };
+            if allocating {
+                assert!(alive, "thread {i} left an allocation");
+                if half {
+                    let work = self.thread(i).work;
+                    assert!(work == Some(Work::Allocate), "thread {i} left an allocation");
                 }
             }
             if !alive {
