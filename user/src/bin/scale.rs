@@ -153,8 +153,10 @@ fn report(words: [u64; 4]) -> Result<(), Error> {
 /// A server on the endpoint and reply object in the two halves of `slots`:
 /// answers every call, and takes what a send carries.
 extern "C" fn server(slots: usize) -> ! {
-    let (endpoint, answer) = ((slots & 0xffff) as u64, (slots >> 16) as u64);
-    while let Ok(got) = receive(endpoint, answer, 1, NEVER) {
+    let (endpoint, answer) = ((slots & 0xffff) as u64, ((slots >> 16) & 0xffff) as u64);
+    // Room for one capability, if this server is to take what a send carries.
+    let accept = (slots >> 32) as u64;
+    while let Ok(got) = receive(endpoint, answer, accept, NEVER) {
         // What a send carried is not kept: give its slot back (the sender
         // revokes it, so this may find it gone).
         for &slot in got.message.slots.iter().filter(|&&slot| slot != user::NO_SLOT) {
@@ -204,7 +206,7 @@ impl Task {
                     core,
                     WORKER_PRIORITY,
                     server,
-                    (endpoint | answer << 16) as usize,
+                    (endpoint | answer << 16 | u64::from(case == SESSIONS) << 32) as usize,
                 )?;
                 endpoint
             }

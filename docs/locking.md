@@ -923,6 +923,57 @@ after; 1450 to 1716 and 1215 to 2301).
   103 thousand budget-lock holds, none of which waited, 37 ms in all (p99
   under 2 us).
 
+### After ABI 2.0 and handles (2026-12-15)
+
+The same machine and method (QEMU with HVF, 8 cores, debug kernels, 200 ms a
+case), the kernel of e656857 (master when this work began) and the kernel of
+the two commits (caller-named slots, handles and generations) run alternately,
+five runs each, medians; the host's load average was 3 to 9 while these ran (an
+earlier set of runs at 17 to 21 is not used: its 8-core cases swung by a factor
+of thirty in the same kernel). Operations a second a core, before / after:
+
+| Case | 1 core | 2 | 4 | 8 |
+|---|---|---|---|---|
+| `ALLOCATE` 16 pages and `DELETE`, own domain | 23253 / 22841 | 15640 / 14939 | 8468 / 8223 | 2239 / 2210 |
+| `ALLOCATE` 512 pages and `DELETE`, own domain | 2719 / 2608 | 2408 / 2238 | 1806 / 1580 | 720 / 703 |
+| `DERIVE`, `MAP`, `DELETE`, own domain | 20089 / 19530 | 11599 / 11318 | 5711 / 5607 | 1572 / 1560 |
+| `ALLOCATE` 16 pages, one domain and budget | 22690 / 22607 | 14821 / 14540 | 7820 / 7645 | 2018 / 2007 |
+| `ALLOCATE` 512 pages, one domain | 2643 / 2688 | 2357 / 2367 | 1786 / 1789 | 688 / 676 |
+| `DERIVE`, `MAP`, `DELETE`, one domain | 20244 / 19719 | 11025 / 10817 | 5067 / 4934 | 1251 / 1226 |
+| Split a budget, start a domain, `DESTROY` | 1038 / 938 | 567 / 503 | 248 / 226 | 116 / 103 at 6 cores |
+| `DERIVE`, `SEND`, `REVOKE` a session | 11716 / 10520 | 6603 / 6063 | 3264 / 3001 | 906 / 818 |
+| IPC round trip (same core) | 96088 / 97253 | 95422 / 95106 | 94350 / 93602 | 58237 / 58345 |
+
+- **IPC round trip**: unchanged, +1.2% to -0.8% across the core counts, inside
+  the runs' spread. The scheduler's own cost of one round trip, with no
+  machine around it (`cargo bench -p nacre-core --features fake --bench
+  ipc_round_trip`, six runs each alternately, best of seven samples each): 229.3
+  ns before (227.4 to 239.2) and 231.9 ns after (228.8 to 233.4), +1.1%. The
+  fast path takes no table search before or after and looks no object up, so
+  the generation check is not on it. What a program now does around a call (the
+  library names a receive window and gives back the slots nothing landed in)
+  is in the QEMU figure, and does not show.
+- **`ALLOCATE`, `DERIVE`/`MAP`/`DELETE`**: 0 to 2% lower on one core, 1 to 6%
+  lower at 2 and 4 cores for the 512-page own-domain case (1806 / 1580 at 4;
+  the best of five 1850 / 1822), otherwise within the spread. Each now has the
+  destination slot to check, and `DELETE` and the release path look an id up
+  once more (`reclaim`, then the release itself) with a generation compare.
+- **The calls that were not converted** and the programs that call them cost
+  more: the churn case (`SPLIT`, `DOMAIN_CREATE`, `DESTROY`) is 9 to 11% lower
+  at every core count, and the session case 9 to 10% (a send that carries a
+  capability now also has the receiver name the slot, and the benchmark's
+  server gives the slot back with a `DELETE`, one more call a round, which the
+  old one did not make). Neither is separated between the kernel's added
+  checks, the library's work around the calls (`user::slots`), and the
+  programs' extra calls; I have not run the kernel of the first commit alone
+  with the old program, which does not exist (the ABI changed).
+- The first set of runs of this comparison, taken under the load average of 17
+  to 21, put the IPC round trip at 3 to 4% lower on one and two cores for the
+  server that always named a receive window, which is why the benchmark's
+  server now names one only in the sessions case; it is the library work per
+  call that shows there (a bitmap compare-and-swap in each of `take_run` and
+  `release`), and a program that wants no capabilities passes 0 and pays none.
+
 ## 11. Verifying
 
 - **Rank checker**: the new classes, "one at a time", and a lower depth. Every
