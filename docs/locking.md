@@ -667,6 +667,35 @@ except beside 512-page allocations on 8 workers (223 to 92 us).
   32 us before, under 8 us after); its later steps were counted as "teardown
   work" before and as `ALLOCATE` now.
 
+### After stage 2 (2026-12-14)
+
+The same machine and build as above, the kernels of 99e5cb4 (stage 1) and of
+stage 2 run alternately, five runs each, medians. The "after" kernel also has
+what master had gained since (none of it on these paths). Other work kept the
+host busy, more at the start (load average 3 to 5 while these ran, after a spell
+above 30). Operations a second a core, before / after:
+
+| Case | 1 core | 2 | 4 | 8 |
+|---|---|---|---|---|
+| `ALLOCATE` 16 pages and `DELETE`, own domain | 18010 / 18573 | 11493 / 12112 | 4613 / 6058 | 1677 / 1651 |
+| `ALLOCATE` 512 pages and `DELETE`, own domain | 1534 / 1678 | 1466 / 1517 | 744 / 863 | 223 / 223 |
+| `DERIVE`, `MAP`, `DELETE`, own domain | 20022 / 20246 | 11622 / 11606 | 4436 / 4556 | 1556 / 1577 |
+| `ALLOCATE` 16 pages, one domain and budget | 17938 / 18666 | 11643 / 11886 | 4764 / 5863 | 1525 / 1616 |
+| `ALLOCATE` 512 pages, one domain | 1602 / 1692 | 1472 / 1534 | 684 / 766 | 216 / 234 |
+| `DERIVE`, `MAP`, `DELETE`, one domain | 19885 / 20163 | 10870 / 11160 | 3853 / 4819 | 1101 / 1247 |
+| Split a budget, start a domain, `DESTROY` | 1078 / 1094 | 582 / 593 | 221 / 243 | 110 / 122 at 6 cores |
+| `DERIVE`, `SEND`, `REVOKE` a session | 11519 / 11557 | 6604 / 6554 | 3232 / 3156 | 907 / 877 |
+| IPC round trip (same core) | 94247 / 94784 | 94178 / 95522 | 91094 / 93400 | 56828 / 56977 |
+
+No change that can be told from the host's noise, which is what the stage
+promised: every call still enters exclusively. An entry now also reads each
+core's mark, eight lines here that nobody writes. Where "after" looks better
+(4 cores) some "before" runs were far below their own median; it is not claimed
+as a gain. The observer's round trip on core 0 (9.1 to 9.4 us beside one
+worker, 9.1 to 19 us beside IPC workers) and how late it woke are unchanged
+within the noise. The global lock over a run: held 5.9 s before and after,
+waited for 15.2 s before and after.
+
 ## 11. Verifying
 
 - **Rank checker**: the new classes, "one at a time", and a lower depth. Every
