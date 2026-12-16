@@ -8,7 +8,9 @@
 //! (the random number generator and the wall clock), so calls get past the first
 //! checks; device interrupts arrive between calls, and programs fault. Some
 //! have fault handlers, whose faults queue, are received and are answered,
-//! well or badly. Budgets
+//! well or badly; some set a recovery range (`RECOVER`) around where they
+//! fault, and run on. Mappings are made with unmap notices, which whatever
+//! removes them signals. Budgets
 //! are split and destroyed, a step at a time, with other calls between. A
 //! process
 //! that blocks is skipped until a call by another wakes it, or the clock
@@ -198,6 +200,7 @@ impl Driver {
             } => Some(args[2]),
             _ => None,
         };
+        let faulted = matches!(event, Event::Fault(_));
         let mut answer = None;
         // The registers a fault is taken with.
         let context = FakeContext {
@@ -209,6 +212,8 @@ impl Driver {
         let id = self.scheduler.id(p);
         self.caller.set(p);
         match self.scheduler.finish(id, context, event, 0) {
+            // A fault its domain recovers from is answered nothing.
+            After::Continue(context) if faulted => answer = context.result,
             After::Continue(context) => answer = Some(context.result.expect("answered")),
             After::Switch(run) => {
                 assert!(self.scheduler.park(self.scheduler.id(p)).is_none());
@@ -557,9 +562,28 @@ impl Driver {
             call::INTERRUPT_ACK => {
                 args[0] = self.held(p, Kind::Interrupt, seed).unwrap_or(args[0]);
             }
-            call::MAP if seed & 1 == 0 => {
-                args[0] = self.held(p, Kind::DeviceMemory, seed >> 8).unwrap_or(args[0]);
-                args[1] = USER_BASE as u64 + (args[1] % 64) * 4096;
+            call::MAP => {
+                if seed & 1 == 0 {
+                    args[0] = self.held(p, Kind::DeviceMemory, seed >> 8).unwrap_or(args[0]);
+                    args[1] = USER_BASE as u64 + (args[1] % 64) * 4096;
+                }
+                // An unmap notice: a notification it holds, mostly, and a
+                // few bits, a badge's or not.
+                if seed & 6 != 0 {
+                    args[2] = self.held(p, Kind::Notification, seed >> 16).unwrap_or(args[2]);
+                    args[3] = [1, 4, 1 << 63, args[3]][(seed >> 24) as usize % 4];
+                }
+            }
+            // A range around where the faults of `event` are taken, or
+            // beside it, a place to go on at, and now and then none.
+            call::RECOVER => {
+                let base = USER_BASE as u64;
+                args[0] = base + [0, 0x40, 0x41, 0x80][seed as usize % 4];
+                args[1] = args[0] + [1, 0x40, 0x1000, 0][(seed >> 8) as usize % 4];
+                args[2] = [base + 0x80, base, args[2]][(seed >> 16) as usize % 3];
+                if seed & 7 << 24 == 0 {
+                    args[..3].fill(0);
+                }
             }
             _ => {}
         }
@@ -704,7 +728,9 @@ fuzz_target!(|data: &[u8]| {
             201..=220 => 39 + (number as u64 - 201) % 4,
             // The two calls on a context's budget (43 and 44), likewise.
             221..=228 => 43 + (number as u64 - 221) % 2,
-            229..=249 => 1000 + number as u64,
+            // `RECOVER` (56), likewise.
+            229..=232 => call::RECOVER,
+            233..=249 => 1000 + number as u64,
             _ => u64::MAX,
         };
         // The calls on domains get nowhere with random slots: often name a
