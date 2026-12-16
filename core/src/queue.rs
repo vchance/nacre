@@ -1,6 +1,7 @@
-//! Per-core queues of runnable work, with stealing. Each core has its own queue
-//! and its own lock, so preempting a thread touches only its core's queue, and
-//! an idle core takes work from the others.
+//! Per-core queues of runnable work. Each core has its own queue and its own
+//! lock, so preempting a thread touches only its core's queue. A core takes
+//! work from its own queue only: nothing is stolen (owner, 2026-12-13;
+//! `docs/realtime.md` 7a), so work stays on the core it was pushed to.
 //!
 //! Generic over what is queued, so the scheduler's choices can be tested without
 //! a machine. Lock order, which the scheduler relies on: every other lock (see
@@ -59,12 +60,6 @@ impl<T, const N: usize> Queue<T, N> {
         if self.length == 0 { 0 } else { self.priority_at(0) }
     }
 
-    /// Whether there is an entry any core may take: best-effort ones are at
-    /// the back.
-    pub fn has_best_effort(&self) -> bool {
-        self.length > 0 && self.priority_at(self.length - 1) == 0
-    }
-
     pub fn pop(&mut self) -> Option<T> {
         self.pop_at().map(|(_, run)| run)
     }
@@ -84,12 +79,6 @@ impl<T, const N: usize> Queue<T, N> {
     /// others.
     pub fn remove_where(&mut self, mut wanted: impl FnMut(&T) -> bool) -> Option<T> {
         self.remove_entry(|_, run| wanted(run))
-    }
-
-    /// Takes out the first best-effort entry, which is all another core may
-    /// take.
-    fn pop_best_effort(&mut self) -> Option<T> {
-        self.remove_entry(|priority, _| priority == 0)
     }
 
     fn remove_entry(&mut self, mut wanted: impl FnMut(u16, &T) -> bool) -> Option<T> {
@@ -133,12 +122,16 @@ impl<T, const N: usize> Default for Queue<T, N> {
 /// runnable, so no work is left once nothing is queued and none is held.
 ///
 /// Cores with nothing to do sleep, and are listed in a mask of idle cores so
-/// that whoever makes work or an end visible can wake one. A core announces
-/// itself idle first and looks for work after, and a waker publishes the work
-/// first and reads the mask after; with a full fence between each pair, at
-/// least one of them sees the other, so a sleeper is never left asleep beside
-/// work. A waker takes the core's bit out of the mask as it wakes it, so two
-/// wakers wake two cores.
+/// that whoever queues work for one, or makes an end visible, can wake it. A
+/// core announces itself idle first and looks for work after, and a waker
+/// publishes the work first and reads the mask after; with a full fence
+/// between each pair, at least one of them sees the other, so a sleeper is
+/// never left asleep beside work.
+///
+/// A busy core sets no timer for a slice while its queue is empty (the
+/// kernel's run loop; `docs/realtime.md` 7a), so the push that makes its
+/// queue non-empty tells it (`nudge`): it then starts a slice, or lets the
+/// new work run at once.
 ///
 /// Priorities (`docs/realtime.md`): each core records the priority of what it
 /// runs, written under its queue's lock by `next` and `set_running`. A push of
@@ -151,6 +144,10 @@ pub struct RunQueues<'a, T, const N: usize> {
     idle: CoreSet<'a>,
     /// Wakes the core it is given: an interrupt that ends its sleep.
     kick: fn(usize),
+    /// Tells a busy core that its queue is no longer empty. The kernel's
+    /// does nothing for the calling core, which looks at its queue before it
+    /// runs a program again.
+    nudge: fn(usize),
     /// Whether two entries are of the same thing, and which to keep.
     same: fn(&T, &T) -> Both<()>,
 }
@@ -171,8 +168,7 @@ pub enum Both<K> {
 pub struct CoreQueue<T, const N: usize> {
     queue: SpinLock<Queue<T, N>>,
     running: AtomicUsize,
-    /// How many entries it holds, so that a core looking for work to steal
-    /// does not take the lock of every queue that has none.
+    /// How many entries it holds, for whoever asks without the lock.
     queued: AtomicUsize,
     /// How many entries were ever put in it, which `quiescent` compares.
     pushes: AtomicU64,
@@ -230,6 +226,7 @@ impl<'a, T, const N: usize> RunQueues<'a, T, N> {
             busy: AtomicUsize::new(0),
             idle: CoreSet(idle),
             kick,
+            nudge: kick,
             same: distinct::<T>,
         }
     }
@@ -247,6 +244,7 @@ impl<'a, T, const N: usize> RunQueues<'a, T, N> {
             busy: AtomicUsize::new(0),
             idle: CoreSet(idle),
             kick,
+            nudge: kick,
             same: distinct::<T>,
         }
     }
@@ -256,6 +254,13 @@ impl<'a, T, const N: usize> RunQueues<'a, T, N> {
     /// however many cores push entries that are no longer good.
     pub fn replacing(mut self, same: fn(&T, &T) -> Both<()>) -> Self {
         self.same = same;
+        self
+    }
+
+    /// With `nudge` in place of the kick for a busy core whose queue has
+    /// just stopped being empty.
+    pub fn nudging(mut self, nudge: fn(usize)) -> Self {
+        self.nudge = nudge;
         self
     }
 
@@ -288,27 +293,30 @@ impl<'a, T, const N: usize> RunQueues<'a, T, N> {
         result
     }
 
-    /// Queues work on `core`, and wakes an idle core to take it, `core` itself
-    /// if it sleeps, as it has the work's cache.
+    /// Queues work on `core`, and wakes it if it sleeps.
     pub fn push(&self, core: usize, run: T) {
         self.push_at(core, 0, run);
     }
 
-    /// `push` with a priority. Work with one is only `core`'s to run: `core`
-    /// is interrupted if it runs something lower, idle or not, and no other
-    /// core is woken.
+    /// `push` with a priority. The work is `core`'s to run and no other's:
+    /// `core` is interrupted if it sleeps or runs something lower, and told
+    /// (`nudge`) if it is busy and this is the first entry of its queue.
     pub fn push_at(&self, core: usize, priority: u16, run: T) {
-        let higher = {
+        let (higher, first) = {
             let mut queue = self.lock(core);
+            let first = queue.is_empty();
             self.insert(core, &mut queue, priority, run);
-            usize::from(priority) > self.cores[core].running.load(SeqCst)
+            (
+                usize::from(priority) > self.cores[core].running.load(SeqCst),
+                first,
+            )
         };
-        if priority == 0 {
-            atomic::fence(SeqCst);
-            self.wake_one(core);
-        } else if higher {
-            self.idle.remove(core);
+        atomic::fence(SeqCst);
+        // Whoever clears the bit wakes the core.
+        if self.idle.remove(core) || higher {
             (self.kick)(core);
+        } else if first {
+            (self.nudge)(core);
         }
     }
 
@@ -343,10 +351,9 @@ impl<'a, T, const N: usize> RunQueues<'a, T, N> {
     }
 
     /// A core that held work puts it back and takes the next piece, as a
-    /// preempted program does, which is `push`, `next` and `done` but for
-    /// when it wakes another core: only if work is left for one. A lone
-    /// program thus stays on its core instead of being stolen by a core the
-    /// push woke, and `done` does not mistake the moment for the end.
+    /// preempted program does, which is `push`, `next` and `done` but that
+    /// nobody is woken or told: the core is here, looking at its queue, and
+    /// `done` does not mistake the moment for the end.
     pub fn requeue(&self, core: usize, run: T) -> Option<T> {
         self.requeue_at(core, 0, run)
     }
@@ -359,10 +366,6 @@ impl<'a, T, const N: usize> RunQueues<'a, T, N> {
         }
         let next = self.next(core);
         self.done();
-        if self.lock(core).has_best_effort() {
-            atomic::fence(SeqCst);
-            self.wake_one(core);
-        }
         next
     }
 
@@ -396,17 +399,6 @@ impl<'a, T, const N: usize> RunQueues<'a, T, N> {
         self.idle.contains(core)
     }
 
-    /// Wakes one idle core, preferring `prefer`; none if none is idle.
-    pub fn wake_one(&self, prefer: usize) {
-        while let Some(core) = self.idle.first_from(prefer) {
-            // Whoever clears the bit wakes the core; the other tries again.
-            if self.idle.remove(core) {
-                (self.kick)(core);
-                return;
-            }
-        }
-    }
-
     /// Wakes every idle core, as when the last work is gone and they must see it.
     pub fn wake_all(&self) {
         for core in self.idle.drain() {
@@ -414,33 +406,26 @@ impl<'a, T, const N: usize> RunQueues<'a, T, N> {
         }
     }
 
-    /// Work from this core's queue, or else best-effort work stolen from
-    /// another's, and records its priority as what the core runs. Counts the
-    /// core as busy before the queue lock is let go, so that `quiescent` never
-    /// sees the work in neither place.
+    /// Work from this core's queue, and records its priority as what the
+    /// core runs; none if the queue is empty, whatever other cores have.
+    /// Counts the core as busy before the queue lock is let go, so that
+    /// `quiescent` never sees the work in neither place.
     pub fn next(&self, core: usize) -> Option<T> {
-        {
-            let mut queue = self.lock(core);
-            if let Some((priority, run)) = queue.pop_at() {
-                self.cores[core].running.store(usize::from(priority), SeqCst);
-                self.busy.fetch_add(1, SeqCst);
-                return self.taken(core, &queue, Some(run));
-            }
-            // Before the lock is let go: a later push to this core sees it.
-            self.cores[core].running.store(0, SeqCst);
-        }
-        let count = self.cores.len();
-        (1..count).map(|k| (core + k) % count).find_map(|q| {
-            // A push this core must see, because it went idle before the push
-            // looked for idle cores, has stored the count before the fences.
-            if self.cores[q].queued.load(Acquire) == 0 {
-                return None;
-            }
-            let mut queue = self.lock(q);
-            let run = queue.pop_best_effort()?;
+        let mut queue = self.lock(core);
+        if let Some((priority, run)) = queue.pop_at() {
+            self.cores[core].running.store(usize::from(priority), SeqCst);
             self.busy.fetch_add(1, SeqCst);
-            self.taken(q, &queue, Some(run))
-        })
+            return self.taken(core, &queue, Some(run));
+        }
+        // Before the lock is let go: a later push to this core sees it.
+        self.cores[core].running.store(0, SeqCst);
+        None
+    }
+
+    /// Whether anything is queued on `core`, without its lock: what a core
+    /// asks before it runs a program, to know whether a slice is needed.
+    pub fn waiting(&self, core: usize) -> bool {
+        self.cores[core].queued.load(Acquire) != 0
     }
 
     /// The core is done with work it took: it has queued it again, or it is
@@ -459,6 +444,15 @@ impl<'a, T, const N: usize> RunQueues<'a, T, N> {
                 self.wake_all();
             }
         }
+    }
+
+    /// As `done`, for work that is neither queued nor gone: its thread is set
+    /// aside until its next period (`docs/realtime.md` 7a), and whoever puts
+    /// it back pushes it. Nobody is woken to look for the end, which this is
+    /// not.
+    pub fn set_aside(&self) {
+        let before = self.busy.fetch_sub(1, SeqCst);
+        assert!(before > 0, "set aside without work taken");
     }
 
     /// How many cores hold work.

@@ -58,6 +58,12 @@ mod revoke;
 use revoke::Revocation;
 
 mod priority;
+/// L of admission unless the kernel sets another at boot
+/// (`Scheduler::set_hold`): 100 us.
+pub const DEFAULT_HOLD_NS: u64 = 100_000;
+
+mod budget;
+pub use budget::{CoreTime, Yielded};
 
 mod services;
 pub use priority::Placement;
@@ -422,6 +428,14 @@ pub struct DomainState<H: Host> {
     pub handler: Option<Capability>,
     /// The highest priority its threads may have (`DOMAIN_CEILING`).
     pub ceiling: u16,
+    /// Its share of CPU, in parts per million of a core
+    /// (`docs/realtime.md` 7b): what it was given, what the contexts bound
+    /// to its threads take of it, what it has given to children that live,
+    /// and the domain that gave it its own, if that still lives.
+    pub share: u32,
+    pub share_bound: u32,
+    pub share_given: u32,
+    pub giver: Option<usize>,
 }
 
 /// How a step of freeing a domain left it (`Locked::free_domain_step`).
@@ -722,6 +736,13 @@ pub struct Global<H: Host> {
     domain_generation: [u64; MAX_DOMAINS],
     /// How many cores take work, for spreading new domains.
     cores: usize,
+    /// The core the next thread started by `THREAD_START` goes to.
+    next_core: usize,
+    /// What admission assumes of the machine (`docs/realtime.md` 7b).
+    limits: crate::admit::Limits,
+    /// Per thread slot: what the context bound to the thread there takes of
+    /// its domain's CPU share, parts per million.
+    thread_share: [u32; MAX_THREADS],
     /// For each endpoint slot: how many capabilities, in any table, name it
     /// with the `RECEIVE` right. Kept exactly: every place a capability is put
     /// in a table (`note_received`) and every deletion (`delete_finish`)
@@ -831,6 +852,22 @@ pub struct Scheduler<H: Host> {
     /// Per thread: its priority and core, packed (`Placement`), for a core to
     /// read without a lock. Written under the global lock.
     placements: [AtomicU64; MAX_THREADS],
+    /// Per thread slot: the CPU account of the context bound to the thread
+    /// there (`budget`), `Account::NONE` otherwise, under a lock of its own.
+    accounts: [SpinLock<crate::reserve::Account>; MAX_THREADS],
+    /// Per thread slot: what an overrun of that context signals.
+    overruns: [SpinLock<Option<budget::Overrun>>; MAX_THREADS],
+    /// The thread slots bound to a context with a budget, a bit each: what a
+    /// core reads before it takes an account's lock. Written under the
+    /// global lock.
+    budgeted: AtomicU64,
+    /// The thread slots set aside until their next period, a bit each; the
+    /// account's own flag, under its lock, is what decides.
+    throttled: AtomicU64,
+    /// The thread slots whose overrun is still to be signalled.
+    overrun_pending: AtomicU64,
+    /// Per core: when its first thread set aside is due back.
+    times: budget::CoreTimes,
     /// One writer at a time to the kernel's output, apart from the global
     /// lock: `WRITE` to a slow port then holds up no call but another's
     /// output.
@@ -873,6 +910,12 @@ macro_rules! scheduler_body {
                 heads: [[None; 2]; PLACES],
                 domain_generation: [0; MAX_DOMAINS],
                 cores: 1,
+                next_core: 0,
+                limits: crate::admit::Limits {
+                    hold: DEFAULT_HOLD_NS,
+                    reserve: abi::sched::RESERVE,
+                },
+                thread_share: [0; MAX_THREADS],
                 receivers: [const { Counter::new(0) }; ENDPOINTS],
                 closed: [const { Flag::new(false) }; ENDPOINTS],
                 devices: [None; DEVICE_SLOTS],
@@ -903,6 +946,12 @@ macro_rules! scheduler_body {
             line_numbers: array_of!(DEVICE_SLOTS, AtomicU32::new(NO_LINE)),
             threads: Threads::new(),
             placements: array_of!(MAX_THREADS, AtomicU64::new(0)),
+            accounts: array_of!(MAX_THREADS, SpinLock::new(crate::reserve::Account::NONE)),
+            overruns: array_of!(MAX_THREADS, SpinLock::new(None)),
+            budgeted: AtomicU64::new(0),
+            throttled: AtomicU64::new(0),
+            overrun_pending: AtomicU64::new(0),
+            times: budget::CoreTimes::new(),
             console: SpinLock::new(()),
             ending_all: AtomicBool::new(false),
             working: AtomicU64::new(0),
@@ -1058,6 +1107,19 @@ impl<H: Host> Scheduler<H> {
         self.lock_global().cores = cores.max(1);
     }
 
+    /// L of admission (`docs/realtime.md` section 8): the longest time, in
+    /// nanoseconds, a core of this machine runs without being able to
+    /// switch threads. Once, at boot, before any context has a budget.
+    pub fn set_hold(&self, nanoseconds: u64) {
+        self.lock_global().limits.hold = nanoseconds;
+    }
+
+    /// What admission keeps of every core, in parts per million; for tests.
+    #[cfg(any(test, feature = "fake"))]
+    pub fn set_reserve(&self, reserve: u64) {
+        self.lock_global().limits.reserve = reserve;
+    }
+
     /// Ends the domain thread `t` belongs to, and with it every thread in it:
     /// deletes its capabilities, frees its address space and gives its budget
     /// back what it used.
@@ -1082,13 +1144,16 @@ impl<H: Host> Scheduler<H> {
     /// with no call that blocks anyone in progress. A thread that waits with a
     /// deadline will be woken by it, so nothing is stuck while one does; it is
     /// looked for before and after, so that a deadline that set in or went
-    /// off while the queues were looked at is not missed.
+    /// off while the queues were looked at is not missed. A thread set aside
+    /// until its next period (`budget`) will run then, and counts the same.
     pub fn end_if_stuck(&self, quiescent: impl FnOnce() -> bool, why: fmt::Arguments) -> bool {
         let mut slow = self.lock_slow(None);
         if self.has_armed_interrupts()
             || self.has_deadlines()
+            || self.has_throttled()
             || !quiescent()
             || self.has_deadlines()
+            || self.has_throttled()
         {
             return false;
         }
@@ -1469,6 +1534,11 @@ impl<H: Host> Scheduler<H> {
         }
         thread.running = false;
         thread.parked = true;
+        if self.budgeted(i) {
+            // It no longer wants the CPU: its context's period is not missed
+            // for it.
+            self.with_account(i, |account| account.block(H::now()));
+        }
         None
     }
 
@@ -1827,6 +1897,7 @@ impl<H: Host> Scheduler<H> {
                 return Err(status::BAD_ADDRESS);
             }
         }
+        self.console_write();
         let _console = self.console.lock_rank(rank::CONSOLE);
         H::output(text);
         DONE
@@ -1834,6 +1905,7 @@ impl<H: Host> Scheduler<H> {
 
     /// A line of the kernel's log, kept whole.
     fn log(&self, message: fmt::Arguments) {
+        self.console_write();
         let _console = self.console.lock_rank(rank::CONSOLE);
         H::log(message);
     }
@@ -2905,6 +2977,10 @@ impl<H: Host> Locked<'_, '_, H> {
         let core = domain % self.g.cores;
         // A program the kernel starts may be given any priority.
         self.domain(domain).ceiling = abi::sched::LEVELS as u16;
+        // And all the CPU there is: a core's worth a core.
+        self.domain(domain).share = (abi::sched::SHARE_WHOLE as usize)
+            .saturating_mul(self.g.cores)
+            .min(u32::MAX as usize) as u32;
         self.note_ports(domain, Kind::Ports);
         // A new use of the slot: stale references to its last thread (a
         // `park` or a deadline that was still on its way) stop matching.
@@ -3019,6 +3095,10 @@ impl<H: Host> Locked<'_, '_, H> {
             object,
             handler: None,
             ceiling: 0,
+            share: 0,
+            share_bound: 0,
+            share_given: 0,
+            giver: None,
         });
         self.s.metrics.domain_started(d);
         // Cores may still cache translations of the last domain with its tag.
@@ -3302,6 +3382,7 @@ impl<H: Host> Locked<'_, '_, H> {
         }
         let domain = self.g.domains[d].take().expect("seen above");
         debug_assert_eq!(domain.charged, 0, "page tables were lost or counted twice");
+        self.return_share(d, &domain);
         let (budget, charged, object) = (domain.budget, domain.charged, domain.object);
         let finish = domain.finish;
         drop(domain);
@@ -3529,9 +3610,11 @@ impl<H: Host> Locked<'_, '_, H> {
                 Ok(reply) => reply,
                 Err(flow) => break 'call Err(flow),
             },
-            call::CONTEXT_SET => self.context_set(t, d, a, b, c),
+            call::CONTEXT_SET => self.context_set(t, d, args),
             call::CONTEXT_BIND => self.context_bind(d, a, b),
-            call::DOMAIN_CEILING => self.domain_ceiling(d, a, b),
+            call::CONTEXT_NOTIFY => self.context_notify(d, a, b, c),
+            call::CONTEXT_INFO => self.context_info(d, a),
+            call::DOMAIN_CEILING => self.domain_ceiling(d, a, b, c),
             call::DELETE => match self.delete(t, d, a) {
                 Ok(reply) => reply,
                 Err(flow) => break 'call Err(flow),
@@ -3775,7 +3858,12 @@ impl<H: Host> Locked<'_, '_, H> {
             return Err(status::GONE);
         }
         self.refuse_dying(home)?;
-        let core = s.thread(t).last_core;
+        // Cores take no work from each other (`queue`), so where a thread
+        // starts is where it stays unless a context moves it: each new one
+        // goes to the next core in turn. With one core, the caller's.
+        let _ = t;
+        let core = self.g.next_core % self.g.cores;
+        self.g.next_core = (core + 1) % self.g.cores;
         let mut thread = s.thread(id.slot);
         if !thread.is(id) {
             return Err(status::GONE);
@@ -4181,10 +4269,8 @@ impl<H: Host> Locked<'_, '_, H> {
     /// after the waiter has left. Its slot, if it has one, is free again.
     fn release(&mut self, object: ObjectId) {
         let ipc = self.g.objects.get(object).map(Object::ipc);
-        let bound = match self.g.objects.get(object) {
-            Some(&Object::Context { thread, .. }) => thread,
-            _ => None,
-        };
+        let bound = self.g.objects.get(object).and_then(Object::bound_thread);
+        let admitted = self.admission_of(object);
         let handle = self.g.objects.reclaim(object);
         let mut queued = None;
         let gone = self.g.objects.release_noting(None, handle, &mut queued);
@@ -4196,6 +4282,8 @@ impl<H: Host> Locked<'_, '_, H> {
             if let Some(thread) = bound {
                 self.unbind(thread, object);
             }
+            // And its core promises it nothing more.
+            self.drop_admission(admitted);
             if let Some(ipc) = ipc {
                 self.free_slot(ipc);
             }

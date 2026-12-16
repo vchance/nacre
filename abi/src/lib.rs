@@ -288,12 +288,26 @@ pub mod call {
     /// thread, the call does not return: the caller ends with it, after the rest
     /// is gone.
     pub const DESTROY: u64 = 35;
-    /// (context, priority, core): the priority, `1..=super::sched::LEVELS`, and
-    /// the core of the scheduling context in the slot (`docs/realtime.md`);
-    /// `super::NONE` as the core is the caller's. A thread bound to it takes
-    /// them at once. Needs `rights::CONTROL`. `NOT_PERMITTED` for a priority
-    /// above the ceiling of the caller's domain, or of the bound thread's;
-    /// `INVALID` for a priority out of range or a core the kernel does not run.
+    /// (context, priority, core, budget, period): the priority,
+    /// `1..=super::sched::LEVELS`, and the core of the scheduling context in
+    /// the slot (`docs/realtime.md`); `super::NONE` as the core is the
+    /// caller's. Since 3.4 the fourth and fifth words are its CPU budget and
+    /// its period in nanoseconds: its thread runs for at most the budget in
+    /// each period and then waits for the next. Both 0: no budget. A thread
+    /// bound to it takes priority and core at once, and a new budget or
+    /// period at the context's next period (what is left of this one is cut
+    /// to the new budget). Needs `rights::CONTROL`. `NOT_PERMITTED` for a
+    /// priority above the ceiling of the caller's domain, or of the bound
+    /// thread's; `INVALID` for a priority out of range, a core the kernel
+    /// does not run, a period outside `super::sched::PERIOD_MIN_NS` to
+    /// `PERIOD_MAX_NS`, or a budget below `BUDGET_MIN_NS` or above the period.
+    ///
+    /// Version 3.5: a context with a budget is admitted to its core
+    /// (`docs/realtime.md` 7b) from this call until the budget is taken
+    /// away or the context goes; `NOT_ADMITTED` if the core cannot promise
+    /// it beside what it has promised, or if the context is bound and the
+    /// share of its thread's domain does not cover the new budget. Refused,
+    /// the context is as it was.
     pub const CONTEXT_SET: u64 = 36;
     /// (context, thread): binds the scheduling context to the thread, which
     /// then runs at its priority, on its core only; `super::NONE` as the thread
@@ -302,7 +316,10 @@ pub mod call {
     /// the context has another thread or the thread another context;
     /// `NOT_PERMITTED` above the ceiling of the thread's domain; `GONE` if the
     /// thread has ended. A context whose last capability goes, or whose budget
-    /// is destroyed, is unbound.
+    /// is destroyed, is unbound. Version 3.5: binding a context with a budget
+    /// takes its rate (budget over period) from the CPU share of the
+    /// thread's domain while it is bound; `NOT_ADMITTED` if the share does
+    /// not cover it.
     pub const CONTEXT_BIND: u64 = 37;
     /// (domain, priority): the highest priority the domain's threads may have,
     /// `super::sched::BEST_EFFORT` to `super::sched::LEVELS`. A new domain's is
@@ -310,6 +327,16 @@ pub mod call {
     /// `NOT_PERMITTED` above the caller's own domain's; `INVALID` above
     /// `LEVELS`; `GONE` if the domain is ending or has ended. Threads above a
     /// lowered ceiling are lowered to it at once.
+    ///
+    /// Version 3.5: (domain, priority, share). `share` is the CPU the
+    /// domain's threads may be promised by contexts with budgets, in parts
+    /// per million of one core (`super::sched::SHARE_WHOLE`), over all
+    /// cores. It is split off the caller's own share while the domain
+    /// lives, and comes back when it ends or the share is lowered. A new
+    /// domain's is 0, with which it can bind no context that has a budget.
+    /// `NOT_ADMITTED` for more than the caller has left, or less than the
+    /// domain has spent; `NOT_PERMITTED` to change a share another domain
+    /// gave (pass it as it is to change only the priority).
     pub const DOMAIN_CEILING: u64 = 38;
 
     // Version 2.2: entropy and wall-clock time (`docs/entropy-and-time.md`).
@@ -351,9 +378,29 @@ pub mod call {
     /// 2^63 ns or more (the year 2262), which the clock could not carry.
     pub const TIME_SET: u64 = 42;
 
+    // Version 3.4: CPU budgets (`docs/realtime.md` section 7a).
+
+    /// (context, notification, bits): from now on each overrun of the
+    /// context (its thread used up its budget before its period ended, and
+    /// waits for the next) signals `bits` on the notification, as `SIGNAL`
+    /// would; `super::NONE` as the notification ends that. Needs
+    /// `rights::CONTROL` on the context and `rights::SIGNAL` on the
+    /// notification; a badge on the notification capability limits the bits
+    /// (`NOT_PERMITTED`). `INVALID` for no bits.
+    pub const CONTEXT_NOTIFY: u64 = 43;
+    /// (context) -> (overruns, misses, used, periods, budget, period, left):
+    /// what the context's account says. `overruns` counts the times its
+    /// thread was made to wait for its next period, `misses` the periods
+    /// that ended with budget left although its thread wanted the CPU for
+    /// all of them, `used` the nanoseconds charged to it, `periods` how many
+    /// periods have begun; then its budget and period as set, and what is
+    /// left of the budget in this period. Any capability to the context
+    /// reads it.
+    pub const CONTEXT_INFO: u64 = 44;
+
     // PCI functions and DMA (`docs/iommu.md` sections 11 and 12, and
-    // `super::dma`). The numbers begin at 48: 43 to 47 are left for calls
-    // being added elsewhere at the same time.
+    // `super::dma`), version 3.3. The numbers begin at 48: 43 to 47 were
+    // left for calls added at the same time (43 and 44, above).
 
     /// (control, index, bar) -> address, ids, state, base, pages, faults:
     /// the `index`-th PCI function the kernel found at boot (`INVALID` past
@@ -564,12 +611,24 @@ pub mod sched {
     pub const BEST_EFFORT: u64 = 0;
     /// The real-time priorities are 1 to this.
     pub const LEVELS: u64 = 256;
+    /// The shortest and the longest period a context may have, in
+    /// nanoseconds: 1 ms and 1 s.
+    pub const PERIOD_MIN_NS: u64 = 1_000_000;
+    pub const PERIOD_MAX_NS: u64 = 1_000_000_000;
+    /// The smallest budget, in nanoseconds: 10 us.
+    pub const BUDGET_MIN_NS: u64 = 10_000;
+    /// A CPU share of one whole core (`call::DOMAIN_CEILING`): shares are
+    /// parts per million of a core.
+    pub const SHARE_WHOLE: u64 = 1_000_000;
+    /// What admission keeps of every core for threads with no budget, in
+    /// parts per million.
+    pub const RESERVE: u64 = 50_000;
 }
 
 /// The ABI version this interface describes. The kernel reports it with
 /// `call::VERSION`.
 pub const VERSION_MAJOR: u64 = 3;
-pub const VERSION_MINOR: u64 = 3;
+pub const VERSION_MINOR: u64 = 5;
 
 /// The most pages one memory object has (`call::ALLOCATE`): 509 GiB, what a
 /// tree of three levels of page lists holds. More than any machine's budget
@@ -623,9 +682,24 @@ pub mod feature {
     /// PCI functions and DMA spaces: calls 48 to 55 (`super::dma`). The bit
     /// says the calls are there; `PCI_INFO` says what the machine has.
     pub const DMA: u64 = 256;
+    /// CPU budgets: the budget and period of `CONTEXT_SET`, and calls 43
+    /// and 44.
+    pub const BUDGETS: u64 = 512;
+    /// Admission: contexts with budgets are admitted to their core, and
+    /// domains have a CPU share (`status::NOT_ADMITTED`).
+    pub const ADMISSION: u64 = 1024;
     /// Every feature this kernel has.
-    pub const ALL: u64 =
-        THREADS | DOMAINS | DEVICES | FAULTS | TEARDOWN | PRIORITY | ENTROPY | WALL_CLOCK | DMA;
+    pub const ALL: u64 = THREADS
+        | DOMAINS
+        | DEVICES
+        | FAULTS
+        | TEARDOWN
+        | PRIORITY
+        | ENTROPY
+        | WALL_CLOCK
+        | DMA
+        | BUDGETS
+        | ADMISSION;
 }
 
 /// What `CREATE` makes. Threads and domains are not here: they are made by
@@ -789,6 +863,10 @@ pub mod status {
     /// it: `ENTROPY_READ` before the generator is seeded, `TIME_READ` on a
     /// machine whose clock was never read or set (version 2.2).
     pub const NOT_READY: u64 = 11;
+    /// The CPU time asked for cannot be promised: the core has promised too
+    /// much already, or the domain's share does not cover it (version 3.5,
+    /// `call::CONTEXT_SET`, `CONTEXT_BIND`, `DOMAIN_CEILING`).
+    pub const NOT_ADMITTED: u64 = 12;
 }
 
 /// Rights bits of a capability.

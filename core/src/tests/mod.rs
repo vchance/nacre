@@ -2,7 +2,10 @@
 //! tests, which run many random cases and shrink a failure to a small one.
 
 mod allocate;
+mod admit;
+mod admission;
 mod budget;
+mod budget_time;
 mod cap;
 mod devices;
 mod dma;
@@ -26,6 +29,7 @@ mod priority;
 mod queue;
 mod records;
 mod reply;
+mod reserve;
 mod revoke;
 mod scheduler;
 mod services;

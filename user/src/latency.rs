@@ -147,7 +147,10 @@ fn test() -> Result<(), Error> {
         // Signalled through the capability that has every right.
         wait(done)?;
     }
-    for slot in [high, low, timer, copied, done[0], done[1], stacks] {
+    // Not the stacks: a thread that has signalled it is done is still on
+    // its stack until `thread_exit` (see `reserve`).
+    let _ = stacks;
+    for slot in [high, low, timer, copied, done[0], done[1]] {
         delete(slot)?;
     }
     Ok(())

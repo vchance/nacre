@@ -516,7 +516,9 @@ not arise yet (no trust groups).
 - **Deadlines.** Each core keeps a timer queue ordered by deadline, threaded
   through the thread objects (one entry each, so no allocation). Before running
   anything the core arms its one-shot timer for the earlier of the slice end
-  and the first deadline; an idle core with no deadline sleeps with no timer,
+  and the first deadline (since `docs/realtime.md` 7a: also the running
+  thread's budget and the next replenishment, and the slice only while
+  something else is queued); an idle core with no deadline sleeps with no timer,
   as now. A deadline set on one core and woken on another is cancelled lazily:
   the entry stays until it fires or is reached, and the epoch check makes it a
   no-op. The timer interrupt pops expired entries under the timer-queue lock,

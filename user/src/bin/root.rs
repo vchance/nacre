@@ -39,6 +39,9 @@ const CLIENTS: u64 = 4;
 const CLIENT_BADGE: u64 = 0xc11e_0000;
 /// The highest priority `threads` may give its threads.
 const PRIORITY_CEILING: u64 = 10;
+/// The CPU share `threads` is given for its test of budgets
+/// (`user::reserve`): a fifth of a core.
+const THREADS_SHARE: u64 = 200_000;
 
 user::program!(main);
 
@@ -750,7 +753,7 @@ fn main(_: usize) {
     for (name, argument, capabilities) in programs {
         // The one program given real-time priorities, before it runs.
         let mut ceiling = |child| {
-            if name == "threads" && domain_ceiling(child, PRIORITY_CEILING).is_err() {
+            if name == "threads" && user::domain_share(child, PRIORITY_CEILING, THREADS_SHARE).is_err() {
                 println!("root: WRONG, could not give {name} its ceiling");
             }
         };

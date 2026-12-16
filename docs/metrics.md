@@ -89,7 +89,19 @@ are `CoreCounters`, one a core, taken from the kernel pool at boot
 (`Metrics::install`). `CoreMetrics` (idle time, interrupts, kicks, shootdowns)
 is made there too, in `kernel/src/process.rs`.
 
-**Layout, version 7 (`LAYOUT_VERSION`).** Version 7 adds to each core's
+**Layout, version 9 (`LAYOUT_VERSION`).** Version 9 adds two more counts
+to each core's `KernelSlot`, in what was padding: `refused` (budgets and
+shares admission refused, `docs/realtime.md` 7b) and `console_on_reserved`
+(console writes and kernel log lines on the core while it held an admitted
+context: each may have broken a promise). The end-of-run report prints
+their sums when either is not zero. Version 8 adds three counts to
+each core's `KernelSlot`, in what was padding: `overruns` (threads set aside
+out of CPU budget), `misses` (periods that ended with budget left though the
+thread was ready throughout) and `replenishments` (threads put back at their
+next period), `docs/realtime.md` 7a; and system-call buckets for
+`CONTEXT_NOTIFY` and `CONTEXT_INFO`. The end-of-run report prints their sums
+when any is not zero. What one context used is not in the pages: it is
+`CONTEXT_INFO`'s answer. Version 7 adds to each core's
 counters a `LockSlot` for each of the 43 kinds of shared entry to the world
 lock and one for budget locks (docs/locking.md 3.9; about 20 KiB more a core).
 Version 6 put everything a core
@@ -104,7 +116,9 @@ per core), and the kernel's (`slow_calls` and so on). Per core, a
 `ipc_sent`, `ipc_received`, `faults`, `preemptions`, `migrations`, then 40
 system-call buckets) a thread slot, a 64-byte `DomainSlot` (epoch, `cpu_ns`,
 `runs`, `syscalls`, `ipc_sent`, `ipc_received`, `faults`, `preemptions`) a
-domain slot, a 64-byte `KernelSlot` (`fast_calls`, `fast_replies`), and a
+domain slot, a 64-byte `KernelSlot` (`fast_calls`, `fast_replies`,
+`overruns`, `misses`, `replenishments`, `refused`, `console_on_reserved`),
+and a
 448-byte `LockSlot` for each of 43 kinds of hold of the global lock: the call
 buckets, a fault, a step of teardown or revocation, and the rest. Also a
 64-byte `CoreSlot` a core (`idle_ns`, `interrupts`, `kicks`,
