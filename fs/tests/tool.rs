@@ -101,5 +101,39 @@ fn make_fill_check_and_export() {
     let (ok, out) = tool(&["export", image, again.to_str().unwrap()]);
     assert!(!ok && out.contains("ERROR: big.bin"), "{out}");
     assert_eq!(std::fs::read(again.join("docs/a.txt")).unwrap(), b"other version\n");
+
+    // The newest root's pool tree damaged: the tools read the root before
+    // it and say so, an open for writing refuses, and `rollback` goes on
+    // only when told to.
+    let (root, tree) = {
+        let fs = Fs::open(FileDevice::open(Path::new(image), true).unwrap(), OpenOptions { read_only: true, ..OpenOptions::default() }).unwrap();
+        let info = fs.info();
+        let bytes = std::fs::read(image).unwrap();
+        let at = (1 + info.sequence % nacre_fs::format::SLOTS) as usize * 4096;
+        let record = nacre_fs::format::RootRecord::decode(&bytes[at..at + 4096], true).unwrap().unwrap();
+        assert_eq!(record.sequence, info.sequence);
+        (info.sequence, record.tree.address)
+    };
+    let (ok, out) = tool(&["rollback", image]);
+    assert!(ok && out.contains("nothing to do"), "{out}");
+    let mut bytes = std::fs::read(image).unwrap();
+    bytes[(nacre_fs::format::DATA_FIRST + tree) as usize * 4096 + 50] ^= 1;
+    std::fs::write(image, &bytes).unwrap();
+    let writable = || Fs::open(FileDevice::open(Path::new(image), false).unwrap(), OpenOptions::default()).map(|fs| fs.info().sequence);
+    assert_eq!(writable(), Err(Error::OlderRoot { newest: root, readable: root - 1 }));
+    let (ok, out) = tool(&["info", image]);
+    assert!(ok && out.contains("WARNING") && out.contains(&format!("root {} of", root - 1)), "{out}");
+    let (ok, out) = tool(&["check", image]);
+    assert!(!ok && out.contains("WARNING") && out.contains("is newer than the root in use"), "{out}");
+    assert_eq!(tool(&["cat", image, "docs/a.txt"]), (true, "first version\n".into()));
+    let (ok, out) = tool(&["rollback", image]);
+    assert!(!ok && out.contains("Nothing was changed"), "{out}");
+    assert!(std::fs::read(image).unwrap() == bytes, "a rollback that was not allowed wrote");
+    assert!(!tool(&["info", image, "--allow-rollback"]).0);
+    let (ok, out) = tool(&["rollback", image, "--allow-rollback"]);
+    assert!(ok && out.contains("given up"), "{out}");
+    assert_eq!(writable(), Ok(root - 1));
+    let (ok, out) = tool(&["check", image]);
+    assert!(ok && !out.contains("WARNING"), "{out}");
     std::fs::remove_dir_all(&dir).unwrap();
 }

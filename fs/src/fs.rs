@@ -53,6 +53,15 @@ impl Default for FormatOptions {
 pub struct OpenOptions {
     /// Write nothing, ever (`docs/filesystem.md` 23.2).
     pub read_only: bool,
+    /// Lets an open for writing go on from an older root when the newest
+    /// root's trees do not read (`docs/filesystem-format.md` 7). Without it
+    /// such an open is refused with [`Error::OlderRoot`]: going on from the
+    /// older root gives up every checkpoint after it, and that is a choice
+    /// for a person. With it, the open first erases the root records newer
+    /// than the one it uses, so that they can never be taken for the pool
+    /// again. A read-only open uses the older root either way and writes
+    /// nothing.
+    pub allow_rollback: bool,
     /// Has an effect only in a build with `--cfg fuzzing`: hashes are not
     /// compared, so that damaged images reach the code behind them.
     pub skip_verification_for_fuzzing: bool,
@@ -88,6 +97,9 @@ pub struct PoolInfo {
     pub reserve_blocks: u64,
     /// Nothing will be written.
     pub read_only: bool,
+    /// The pool was opened at an older root because the trees of its newest
+    /// root, the one with this sequence number, did not read.
+    pub rolled_back_from: Option<u64>,
     /// A write failed; the pool must be reopened.
     pub failed: bool,
     /// The format may still change and may lose data.
@@ -195,6 +207,8 @@ pub struct Fs<D: BlockDevice> {
     pub(crate) vol_dirty: bool,
     pub(crate) pool_dirty: bool,
     pub(crate) read_only: bool,
+    /// The newest root's sequence number, when this is not it.
+    rolled_back_from: Option<u64>,
     pub(crate) failed: bool,
     stamp: Stamp,
     note: String,
@@ -292,6 +306,7 @@ impl<D: BlockDevice> Fs<D> {
             vol_dirty: true,
             pool_dirty: true,
             read_only: false,
+            rolled_back_from: None,
             failed: false,
             stamp: options.stamp,
             note: String::new(),
@@ -316,7 +331,11 @@ impl<D: BlockDevice> Fs<D> {
     }
 
     /// Opens the pool on `dev` at its newest root that reads and verifies.
-    /// Nothing is replayed and nothing is written.
+    /// Nothing is replayed. Nothing is written, with one exception: an open
+    /// for writing that was told to go on from an older root
+    /// ([`OpenOptions::allow_rollback`]) erases the newer root records.
+    /// Without that option an open for writing is refused when only an older
+    /// root reads ([`Error::OlderRoot`]); a read-only open uses it.
     pub fn open(mut dev: D, options: OpenOptions) -> Result<Self, Error> {
         let info = dev.info();
         if info.blocks == 0 {
@@ -382,6 +401,8 @@ impl<D: BlockDevice> Fs<D> {
             || (info.volatile_cache && !info.flush)
             || newest.features[1] & !KNOWN_RO_COMPAT != 0;
 
+        let newest = newest.sequence;
+
         let mut st = Store::new(dev, geo);
         st.verify = verify;
         let mut first_error = None;
@@ -391,6 +412,25 @@ impl<D: BlockDevice> Fs<D> {
                 Ok((pool, vol, tree, commits, head_id)) => {
                     if let Some(upto) = record.sequence.checked_sub(REUSE_DELAY) {
                         st.space.mature(upto)?;
+                    }
+                    let rolled_back_from = (record.sequence != newest).then_some(newest);
+                    if rolled_back_from.is_some() && !read_only {
+                        if !options.allow_rollback {
+                            return Err(Error::OlderRoot { newest, readable: record.sequence });
+                        }
+                        // The newer roots go before anything else is written.
+                        // Left in place, one of them would be the newest root
+                        // again at the next opening, over blocks that the
+                        // checkpoints made from here have since used again.
+                        // Every one of them failed to load, so a power cut
+                        // part of the way leaves this same choice.
+                        let zeros = alloc::vec![0u8; BLOCK];
+                        for newer in candidates.iter().filter(|c| c.sequence > record.sequence) {
+                            for ring in 0..2 {
+                                st.dev.write(geo.slot(ring, newer.sequence % SLOTS), &zeros, false).map_err(Error::Device)?;
+                            }
+                        }
+                        st.dev.flush().map_err(Error::Device)?;
                     }
                     return Ok(Self {
                         st,
@@ -413,6 +453,7 @@ impl<D: BlockDevice> Fs<D> {
                         vol_dirty: false,
                         pool_dirty: false,
                         read_only,
+                        rolled_back_from,
                         failed: false,
                         stamp: Stamp::default(),
                         note: String::new(),
@@ -526,6 +567,7 @@ impl<D: BlockDevice> Fs<D> {
             waiting_blocks: self.st.space.waiting_blocks,
             reserve_blocks: self.reserve(),
             read_only: self.read_only,
+            rolled_back_from: self.rolled_back_from,
             failed: self.failed,
             experimental: self.label.flags & FLAG_EXPERIMENTAL != 0,
         }

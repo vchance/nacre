@@ -206,9 +206,22 @@ impl ExportSink for Sink {
 }
 
 /// A damaged pool opened for writing: it may refuse, or fail later, but it
-/// does not panic, and if every step succeeds the result is sound.
+/// does not panic, and if every step succeeds the result is sound. When only
+/// an older root reads it refuses, having written nothing, until it is told
+/// to go on from there.
 fn write_to(image: Vec<u8>) {
-    let Ok(mut fs) = Fs::open(MemDevice::from_image(image), OpenOptions::default()) else {
+    let mut device = MemDevice::from_image(image);
+    let before = device.image().to_vec();
+    let options = match Fs::open(&mut device, OpenOptions::default()).map(|_| ()) {
+        Ok(()) => OpenOptions::default(),
+        Err(Error::OlderRoot { newest, readable }) => {
+            assert!(readable < newest);
+            assert!(device.image() == before, "a refused open wrote to its device");
+            OpenOptions { allow_rollback: true, ..OpenOptions::default() }
+        }
+        Err(_) => return,
+    };
+    let Ok(mut fs) = Fs::open(device, options) else {
         return;
     };
     let root = fs.root();
@@ -402,6 +415,120 @@ fn root_records_and_labels() {
         same(&mut fs, &snapshots[&newest]).unwrap();
         damaged[second + 3] ^= 4;
         assert!(matches!(open(&damaged), Err(Error::NotFormatted | Error::Corrupt(_))));
+    }
+}
+
+/// The owner's rule (`docs/review-2026-12-15.md` 12o.1): when the trees of
+/// the newest root do not read and an older root's do, an open for writing
+/// refuses and writes nothing; a read-only open uses the older root; and an
+/// open that was told to go on erases the newer roots first, so that the
+/// pool opens for writing from then on.
+#[test]
+fn a_writable_open_refuses_an_older_root() {
+    let (image, snapshots) = built();
+    let geo = Geometry::new(BLOCKS).unwrap();
+    let newest = *snapshots.keys().next_back().unwrap();
+    let slot = |ring: usize, sequence: u64| geo.slot(ring, sequence % SLOTS) as usize * BLOCK;
+    let read_only = OpenOptions { read_only: true, ..OpenOptions::default() };
+    let rollback = OpenOptions { allow_rollback: true, ..OpenOptions::default() };
+
+    // Undamaged, the option changes nothing and nothing is written.
+    let fs = Fs::open(MemDevice::from_image(image.clone()), rollback).unwrap();
+    assert_eq!((fs.info().sequence, fs.info().rolled_back_from), (newest, None));
+    assert!(fs.into_device().image() == image);
+
+    for back in 1..=nacre_fs::format::REUSE_DELAY {
+        // The root node of the pool tree of each of the newest roots.
+        let mut damaged = image.clone();
+        for sequence in newest + 1 - back..=newest {
+            let at = slot(0, sequence);
+            let record = nacre_fs::format::RootRecord::decode(&image[at..at + BLOCK], true).unwrap().unwrap();
+            assert_eq!(record.sequence, sequence);
+            damaged[offset_of(record.tree.address) + 40] ^= 0x04;
+        }
+        let readable = newest - back;
+        let mut model = snapshots[&readable].clone();
+        model.crash();
+
+        // Read-only: the older root, and it says so.
+        let mut fs = Fs::open(MemDevice::from_image(damaged.clone()), read_only).unwrap();
+        assert_eq!((fs.info().sequence, fs.info().rolled_back_from), (readable, Some(newest)));
+        same(&mut fs, &model).unwrap();
+        assert!(fs.into_device().image() == damaged);
+        // So does a device that takes no writes, whatever was asked.
+        let fs = Fs::open(MemDevice::from_image(damaged.clone()).read_only(), rollback).unwrap();
+        assert!(fs.info().read_only && fs.info().rolled_back_from == Some(newest));
+        assert!(fs.into_device().image() == damaged);
+
+        // For writing: refused, and nothing written.
+        let mut device = MemDevice::from_image(damaged.clone());
+        let refused = Fs::open(&mut device, OpenOptions::default()).map(|_| ());
+        assert_eq!(refused, Err(Error::OlderRoot { newest, readable }), "{back} roots back");
+        assert!(device.image() == damaged);
+
+        // A power cut while the newer roots were being erased leaves some
+        // of them; each is as unreadable as before, so the answer is the
+        // same and nothing was lost by starting.
+        let mut partly = damaged.clone();
+        partly[slot(0, newest)..slot(0, newest) + BLOCK].fill(0);
+        let refused = Fs::open(MemDevice::from_image(partly.clone()), OpenOptions::default()).map(|_| ());
+        assert_eq!(refused, Err(Error::OlderRoot { newest, readable }));
+        partly[slot(1, newest)..slot(1, newest) + BLOCK].fill(0);
+        let refused = Fs::open(MemDevice::from_image(partly), OpenOptions::default()).map(|_| ());
+        if back == 1 {
+            assert_eq!(refused, Ok(()));
+        } else {
+            assert_eq!(refused, Err(Error::OlderRoot { newest: newest - 1, readable }));
+        }
+
+        // Told to go on: the older root, whole, and the newer roots are gone
+        // from both rings.
+        let mut fs = Fs::open(&mut device, rollback).unwrap();
+        assert_eq!((fs.info().sequence, fs.info().rolled_back_from), (readable, Some(newest)));
+        assert!(!fs.info().read_only);
+        same(&mut fs, &model).unwrap();
+        sound(&mut fs).unwrap();
+        drop(fs);
+        for sequence in readable + 1..=newest {
+            for ring in 0..2 {
+                let at = slot(ring, sequence);
+                assert!(device.image()[at..at + BLOCK].iter().all(|&b| b == 0));
+            }
+        }
+        // Even before anything else is written, it now opens as any pool.
+        let mut fs = Fs::open(&mut device, OpenOptions::default()).unwrap();
+        assert_eq!((fs.info().sequence, fs.info().rolled_back_from), (readable, None));
+        // It goes on from there, over the numbers the lost roots had.
+        let root = fs.root();
+        for round in 0..2 * back + 2 {
+            common::with(&mut fs, Durability::Durable, |fs, t| {
+                let file = fs.lookup(Some(t), &root, "big")?;
+                fs.write(t, &file, round * 40_000, &pattern(round, 30_000))
+            })
+            .unwrap();
+            sound(&mut fs).unwrap();
+        }
+        assert!(fs.info().sequence > newest);
+        drop(fs);
+        let mut fs = Fs::open(&mut device, OpenOptions::default()).unwrap();
+        assert_eq!(fs.info().rolled_back_from, None);
+        sound(&mut fs).unwrap();
+        assert!(fs.scrub().unwrap().errors.is_empty());
+    }
+
+    // No root reads: the reason is the damage, not this rule.
+    let mut damaged = image.clone();
+    for ring in 0..2 {
+        for s in 0..SLOTS {
+            let at = geo.slot(ring, s) as usize * BLOCK;
+            if let Ok(Some(record)) = nacre_fs::format::RootRecord::decode(&image[at..at + BLOCK], true) {
+                damaged[offset_of(record.tree.address) + 40] |= 0x04;
+            }
+        }
+    }
+    for options in [OpenOptions::default(), read_only, rollback] {
+        let refused = Fs::open(MemDevice::from_image(damaged.clone()), options).map(|_| ());
+        assert!(matches!(refused, Err(Error::Mismatch(_) | Error::Corrupt(_))), "{refused:?}");
     }
 }
 

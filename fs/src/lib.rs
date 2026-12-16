@@ -55,6 +55,16 @@ pub enum Error {
     Version(u32),
     /// The pool uses features this code does not know and must not ignore.
     Feature(u64),
+    /// The trees of the pool's newest root (`newest`) do not read and an older
+    /// root (`readable`) does. An open for writing refuses to choose: going
+    /// on from the older root gives up every checkpoint after it. Open
+    /// read-only, or say so with `OpenOptions::allow_rollback`.
+    OlderRoot {
+        /// The sequence number of the newest root record.
+        newest: u64,
+        /// The newest root whose trees read.
+        readable: u64,
+    },
     /// The pool is open read-only, or the device takes no writes.
     ReadOnly,
     /// A write to the device failed earlier. Nothing more is done until the
