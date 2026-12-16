@@ -1,11 +1,16 @@
 //! Starts with only a way to receive, is handed a shared ring, and reads from
-//! it until its access is revoked.
+//! it until its access is revoked: first through a guarded copy, which fails
+//! and leaves it running, with the mapping's unmap notice to say why
+//! (`docs/ipc.md` 4.15), and then once plainly, which ends it.
 #![no_std]
 #![no_main]
 
 use ring::{Descriptor, Server};
 use user::link::{self, Doorbell, MESSAGE, OP_END, OP_MESSAGE};
-use user::{BUDGET, NEVER, RING, create_reply, map, println, receive, signal};
+use user::{
+    BUDGET, NEVER, RING, create_notification, create_reply, guarded, map_with_notice, println,
+    receive, signal, wait,
+};
 
 // The one capability slot the root task fills in; it must match `root.rs`.
 const CHANNEL: u64 = 0;
@@ -30,7 +35,11 @@ fn main(_: usize) {
         signal(ready)
     );
 
-    map(memory, RING).expect("map");
+    // The kernel says when the page is taken away, and a guarded copy from
+    // it then fails where a plain read would be the end of this program.
+    let gone = create_notification(BUDGET).expect("create a notification");
+    guarded::arm().expect("set the recovery range");
+    map_with_notice(memory, RING, gone, 1).expect("map");
     // SAFETY: RING is the shared page just mapped; the producer wrote the
     // header before it handed over the capability.
     let (page, pool) = unsafe { (link::page(), link::pool()) };
@@ -74,6 +83,14 @@ fn main(_: usize) {
     // Keep reading in a loop, possibly on another core while the producer
     // revokes access: the kernel has to stop this core too.
     println!("consumer: polling the shared page until access is revoked");
+    let mut word = [0u8; 4];
+    // SAFETY: the shared page while it is mapped, and nothing after.
+    while unsafe { guarded::copy_in(RING as *const u8, &mut word) }.is_ok() {}
+    match wait(gone) {
+        Ok(1) => println!("consumer: access revoked, told"),
+        told => println!("consumer: WRONG, the unmap notice gave {told:?}"),
+    }
+    // And without the guard, as before: the kernel ends it.
     loop {
         // SAFETY: none once access is revoked; that is the point.
         unsafe { (RING as *const u32).read_volatile() };

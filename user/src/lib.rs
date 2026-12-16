@@ -10,10 +10,12 @@ use core::fmt;
 
 pub mod boot;
 pub mod entropy;
+pub mod guarded;
 pub mod heap;
 pub mod link;
 pub mod latency;
 pub mod priority;
+pub mod recover;
 pub mod reserve;
 pub mod slots;
 pub mod spawn;
@@ -611,6 +613,29 @@ pub fn check_version() {
 /// Maps a memory object at `address`, writable if the capability allows it.
 pub fn map(memory: u64, address: usize) -> Result<(), Error> {
     syscall(call::MAP, [memory, address as u64, 0, 0]).map(drop)
+}
+
+/// As `map`, with an unmap notice (`docs/ipc.md` 4.15): the kernel sets
+/// `bits`, which must not be zero, in `notification` when the mapping has
+/// been removed by anything but this program's own `delete` of `memory`: a
+/// `revoke` by whoever it came from, the end of the budget that paid for
+/// it. The capability to the notification needs the right to signal those
+/// bits. A thread that reads the mapping as it goes faults before the
+/// notice is there: see `guarded`.
+pub fn map_with_notice(memory: u64, address: usize, notification: u64, bits: u64) -> Result<(), Error> {
+    if bits == 0 {
+        return Err(Error::Invalid);
+    }
+    syscall(call::MAP, [memory, address as u64, notification, bits]).map(drop)
+}
+
+/// Sets this program's recovery range, of which it has one: a thread that
+/// takes a fault reading or writing memory while it runs code in
+/// `start..end` goes on at `resume`, with the address it could not reach in
+/// its first argument register, in place of ending the program. All three
+/// zero removes the range. Programs use `guarded`, which owns the range.
+pub fn recover(start: usize, end: usize, resume: usize) -> Result<(), Error> {
+    syscall(call::RECOVER, [start as u64, end as u64, resume as u64, 0]).map(drop)
 }
 
 /// Deletes every capability derived from the one in `slot`, and returns how
