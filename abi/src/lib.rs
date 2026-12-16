@@ -288,12 +288,19 @@ pub mod call {
     /// thread, the call does not return: the caller ends with it, after the rest
     /// is gone.
     pub const DESTROY: u64 = 35;
-    /// (context, priority, core): the priority, `1..=super::sched::LEVELS`, and
-    /// the core of the scheduling context in the slot (`docs/realtime.md`);
-    /// `super::NONE` as the core is the caller's. A thread bound to it takes
-    /// them at once. Needs `rights::CONTROL`. `NOT_PERMITTED` for a priority
-    /// above the ceiling of the caller's domain, or of the bound thread's;
-    /// `INVALID` for a priority out of range or a core the kernel does not run.
+    /// (context, priority, core, budget, period): the priority,
+    /// `1..=super::sched::LEVELS`, and the core of the scheduling context in
+    /// the slot (`docs/realtime.md`); `super::NONE` as the core is the
+    /// caller's. Since 3.4 the fourth and fifth words are its CPU budget and
+    /// its period in nanoseconds: its thread runs for at most the budget in
+    /// each period and then waits for the next. Both 0: no budget. A thread
+    /// bound to it takes priority and core at once, and a new budget or
+    /// period at the context's next period (what is left of this one is cut
+    /// to the new budget). Needs `rights::CONTROL`. `NOT_PERMITTED` for a
+    /// priority above the ceiling of the caller's domain, or of the bound
+    /// thread's; `INVALID` for a priority out of range, a core the kernel
+    /// does not run, a period outside `super::sched::PERIOD_MIN_NS` to
+    /// `PERIOD_MAX_NS`, or a budget below `BUDGET_MIN_NS` or above the period.
     pub const CONTEXT_SET: u64 = 36;
     /// (context, thread): binds the scheduling context to the thread, which
     /// then runs at its priority, on its core only; `super::NONE` as the thread
@@ -351,9 +358,29 @@ pub mod call {
     /// 2^63 ns or more (the year 2262), which the clock could not carry.
     pub const TIME_SET: u64 = 42;
 
+    // Version 3.4: CPU budgets (`docs/realtime.md` section 7a).
+
+    /// (context, notification, bits): from now on each overrun of the
+    /// context (its thread used up its budget before its period ended, and
+    /// waits for the next) signals `bits` on the notification, as `SIGNAL`
+    /// would; `super::NONE` as the notification ends that. Needs
+    /// `rights::CONTROL` on the context and `rights::SIGNAL` on the
+    /// notification; a badge on the notification capability limits the bits
+    /// (`NOT_PERMITTED`). `INVALID` for no bits.
+    pub const CONTEXT_NOTIFY: u64 = 43;
+    /// (context) -> (overruns, misses, used, periods, budget, period, left):
+    /// what the context's account says. `overruns` counts the times its
+    /// thread was made to wait for its next period, `misses` the periods
+    /// that ended with budget left although its thread wanted the CPU for
+    /// all of them, `used` the nanoseconds charged to it, `periods` how many
+    /// periods have begun; then its budget and period as set, and what is
+    /// left of the budget in this period. Any capability to the context
+    /// reads it.
+    pub const CONTEXT_INFO: u64 = 44;
+
     // PCI functions and DMA (`docs/iommu.md` sections 11 and 12, and
-    // `super::dma`). The numbers begin at 48: 43 to 47 are left for calls
-    // being added elsewhere at the same time.
+    // `super::dma`), version 3.3. The numbers begin at 48: 43 to 47 were
+    // left for calls added at the same time (43 and 44, above).
 
     /// (control, index, bar) -> address, ids, state, base, pages, faults:
     /// the `index`-th PCI function the kernel found at boot (`INVALID` past
@@ -564,12 +591,18 @@ pub mod sched {
     pub const BEST_EFFORT: u64 = 0;
     /// The real-time priorities are 1 to this.
     pub const LEVELS: u64 = 256;
+    /// The shortest and the longest period a context may have, in
+    /// nanoseconds: 1 ms and 1 s.
+    pub const PERIOD_MIN_NS: u64 = 1_000_000;
+    pub const PERIOD_MAX_NS: u64 = 1_000_000_000;
+    /// The smallest budget, in nanoseconds: 10 us.
+    pub const BUDGET_MIN_NS: u64 = 10_000;
 }
 
 /// The ABI version this interface describes. The kernel reports it with
 /// `call::VERSION`.
 pub const VERSION_MAJOR: u64 = 3;
-pub const VERSION_MINOR: u64 = 3;
+pub const VERSION_MINOR: u64 = 4;
 
 /// The most pages one memory object has (`call::ALLOCATE`): 509 GiB, what a
 /// tree of three levels of page lists holds. More than any machine's budget
@@ -623,9 +656,20 @@ pub mod feature {
     /// PCI functions and DMA spaces: calls 48 to 55 (`super::dma`). The bit
     /// says the calls are there; `PCI_INFO` says what the machine has.
     pub const DMA: u64 = 256;
+    /// CPU budgets: the budget and period of `CONTEXT_SET`, and calls 43
+    /// and 44.
+    pub const BUDGETS: u64 = 512;
     /// Every feature this kernel has.
-    pub const ALL: u64 =
-        THREADS | DOMAINS | DEVICES | FAULTS | TEARDOWN | PRIORITY | ENTROPY | WALL_CLOCK | DMA;
+    pub const ALL: u64 = THREADS
+        | DOMAINS
+        | DEVICES
+        | FAULTS
+        | TEARDOWN
+        | PRIORITY
+        | ENTROPY
+        | WALL_CLOCK
+        | DMA
+        | BUDGETS;
 }
 
 /// What `CREATE` makes. Threads and domains are not here: they are made by

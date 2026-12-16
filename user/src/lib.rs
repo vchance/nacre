@@ -14,6 +14,7 @@ pub mod heap;
 pub mod link;
 pub mod latency;
 pub mod priority;
+pub mod reserve;
 pub mod slots;
 pub mod spawn;
 pub mod sync;
@@ -701,6 +702,70 @@ pub fn create_at(budget: u64, made: u64, slot: u64) -> Result<(), Error> {
 /// and core (`abi::NONE`: this one). `Invalid` for a core there is not.
 pub fn context_set(context: u64, priority: u64, core: u64) -> Result<(), Error> {
     syscall(call::CONTEXT_SET, [context, priority, core, 0]).map(drop)
+}
+
+/// As `context_set`, with a CPU budget: threads bound to the context run for
+/// at most `budget` nanoseconds in every `period`, and are set aside when it
+/// is used up until the next period begins (`docs/realtime.md` 7a). Zero for
+/// both takes the budget away. `Invalid` for a period outside
+/// `abi::sched::PERIOD_MIN_NS` to `PERIOD_MAX_NS` or a budget below
+/// `BUDGET_MIN_NS` or above the period. A new budget counts from the next
+/// period; a smaller one also cuts what is left of this one.
+pub fn context_set_budget(
+    context: u64,
+    priority: u64,
+    core: u64,
+    budget: u64,
+    period: u64,
+) -> Result<(), Error> {
+    let [status, ..] = syscall8(
+        call::CONTEXT_SET,
+        [context, priority, core, budget, period, 0, 0, 0],
+    );
+    check(status)
+}
+
+/// Has the kernel set `bits` of `notification` whenever the context's budget
+/// runs out before its period ends (`abi::NONE`: no longer). The context
+/// must be bound, and the binding ends when it is unbound; the capability to
+/// the notification needs the right to signal those bits.
+pub fn context_notify(context: u64, notification: u64, bits: u64) -> Result<(), Error> {
+    syscall(call::CONTEXT_NOTIFY, [context, notification, bits, 0]).map(drop)
+}
+
+/// What a scheduling context has used and missed since it was bound.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ContextInfo {
+    /// Times its budget ran out before the period ended.
+    pub overruns: u64,
+    /// Periods that ended with budget left though its thread was ready to
+    /// run throughout.
+    pub misses: u64,
+    /// Nanoseconds of processor time charged to it.
+    pub used: u64,
+    /// Periods begun.
+    pub periods: u64,
+    /// Its budget and period in nanoseconds, as last set; zero: none.
+    pub budget: u64,
+    pub period: u64,
+    /// Nanoseconds left of the budget in the period that is running.
+    pub left: u64,
+}
+
+/// Reads a scheduling context's account. The counts are kept while it is
+/// bound to a thread and start again from zero when it is bound again.
+pub fn context_info(context: u64) -> Result<ContextInfo, Error> {
+    let [status, overruns, misses, used, periods, budget, period, left] =
+        syscall8(call::CONTEXT_INFO, [context, 0, 0, 0, 0, 0, 0, 0]);
+    check(status).map(|()| ContextInfo {
+        overruns,
+        misses,
+        used,
+        periods,
+        budget,
+        period,
+        left,
+    })
 }
 
 /// Binds the context to the thread (`abi::NONE`: unbinds it).

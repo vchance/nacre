@@ -1,12 +1,12 @@
 # Real-time scheduling
 
-Status: stages 1 and 2 (section 5) are built and stay. Stages 3 to 5 are
-revised here for the owner's decision of 2026-12-15
-(docs/review-2026-12-15.md 12a, decision 6): **deadline-scheduled
-reservations with a utilisation test, plus a small fixed-priority band for
-drivers**, in place of fixed priority with budgets and response-time
-analysis. That much is decided. The detail in sections 2 and 8 to 10 is a
-proposal, and nothing in it is built.
+Status: stages 1 and 2 (section 5) are built and stay. Stages 3 to 6 follow
+the owner's decision of 2026-12-15 (docs/review-2026-12-15.md 12a, decision
+6; 12b, decisions 4 and 5): **deadline-scheduled reservations with a
+utilisation test, plus a band of 16 fixed priorities for drivers**, in place
+of fixed priority with budgets and response-time analysis. Each stage's
+"as built" section (7a onwards) is written before its code; sections 8 to 10
+are the plan they follow, and say where a stage changed it.
 
 ## 1. Decisions
 
@@ -119,19 +119,26 @@ behaving as before.
    core, the domain ceiling, preemption on wake with the cross-core interrupt.
 2. **Bounded paths (built, section 7).** `ALLOCATE` in bounded steps, the
    other long holds listed, fair locks, a latency test in the matrix.
-3. **Budgets, periods and deadlines.** A context carries Q and T. Time is
-   charged to it at every switch. Reservations are queued by deadline; the
-   band keeps stage 1's queue, cut to N levels. Throttling until the next
-   period, the overrun notification, a timer programmed for the next budget
-   or replenishment event and for nothing else, the 5% reserve as a boot
-   setting. No admission yet: a context is refused only by the ceiling, so
-   this stage is still trust, but a spinning thread no longer owns its core.
-4. **Admission.** The utilisation test of section 8 per core, the domain's
-   share, splitting a ceiling among children, re-admission when a context
-   moves core. The blocking term of docs/locking.md section 8 enters here.
-5. **Donation** (IPC step 10): a passive server runs on its caller's context,
-   at its caller's deadline and on its caller's budget (section 9). Until
-   then a server runs on its own context and a caller waits for it.
+3. **Budgets and periods (section 7a).** A context carries Q and T. Time is
+   charged to it at every switch. A thread out of budget waits for its next
+   period, with an optional notification of the overrun; missed deadlines are
+   counted. The timer is programmed for the next event and for nothing else.
+   No stealing. The priorities are still stage 1's 256, and a context with no
+   budget is still allowed, so this stage is still trust, but a thread that
+   was given a budget no longer owns its core.
+4. **Admission (section 7b).** The utilisation test of section 8 per core,
+   the domain's share, splitting a ceiling among children.
+5. **The deadline class and the driver band (section 7c).** Reservations
+   queued by deadline; the band cut to 16 levels, every band context with a
+   budget.
+6. **Donation** (IPC step 10, section 7d): a passive server runs on its
+   caller's context, at its caller's deadline and on its caller's budget
+   (section 9). Until then a server runs on its own context and a caller
+   waits for it.
+
+The order was 3 (budgets, deadlines and the band together), 4, 5 in the plan
+of 2026-12-15; it is built in four steps so that each is small enough to
+check, and the numbers above are the build order.
 
 ## 6. Stage 1 as built
 
@@ -286,6 +293,157 @@ hardware, so the old hold was short here too; what changed is its bound, from
 by milliseconds, and sometimes tens, both before and after. In a debug kernel the
 steps cost something: under HVF an `ALLOCATE` of 512 pages took about 1.1 ms
 against 0.3 ms before; in a release kernel, about 0.3 ms both.
+
+## 7a. Stage 3: budgets and periods (as built)
+
+ABI 3.3, `feature::BUDGETS`. Nothing a 3.2 program does changes meaning.
+
+**The calls.**
+
+- `CONTEXT_SET (context, priority, core, budget, period)`: the two new words
+  are nanoseconds. Both 0 is "no budget", stage 1's context, which stays
+  until stage 5 requires one. Otherwise the period is 1 ms to 1 s and the
+  budget 10 us to the period (`sched::PERIOD_MIN_NS`, `PERIOD_MAX_NS`,
+  `BUDGET_MIN_NS`), else `INVALID`.
+- `CONTEXT_NOTIFY (context, notification, bits)` (43): each overrun of the
+  context signals `bits`; `NONE` as the notification takes the binding away.
+  `CONTROL` on the context, `SIGNAL` on the notification, a badge limits the
+  bits, as `INTERRUPT_BIND`. The context must be bound (`INVALID` if not) and
+  the binding ends when it is unbound; while it lasts it holds a reference to
+  the notification, and destroying the notification ends it.
+- `CONTEXT_INFO (context)` (44) answers `(overruns, misses, used ns, periods,
+  budget, period, left)`. `CONTROL` is not needed: any capability to it
+  reads. The four totals count from the binding and read 0 while the context
+  is unbound.
+
+**The account.** A context with a budget has an account (`core/src/reserve.rs`,
+no lock or machine in it): Q, T, what is left of this period (q), when the
+period ends (d), and four totals. Its rule is the band's of section 8, a
+fixed grid:
+
+- The grid starts when the context is first given a budget: d = now + T,
+  q = Q.
+- Running costs q the time run, measured by the clock at every switch and
+  trap (the same reads `docs/metrics.md` already makes), kernel time on the
+  thread's behalf included.
+- At d a new period begins: d = d + T, q = Q; what was left is lost. This is
+  done when the account is next looked at (a charge, a wake, the
+  replenishment), for as many periods as have gone by.
+- At q = 0 before d the thread is **throttled**: taken off its core, on no
+  queue, until d, even if the core idles. That is one **overrun**: counted,
+  and signalled if a notification is bound.
+- A **miss** is a period that ends with q left although the thread wanted
+  the CPU for all of it (it was queued or running from the period's start to
+  its end). Without admission (stage 4) a miss says only that the core was
+  given more than it has; after it, that the kernel broke a promise.
+- A change of Q or T takes effect at the next period, except that what is
+  left is cut to the new Q at once. Unbinding a context gives up what is
+  left of a period it used any of: the object remembers only when that
+  period ends, and bound again before then it starts spent and is put back
+  at that time, the grid going on from there. Bound after it, or never used,
+  it starts a new grid with a full budget. So no sequence of `CONTEXT_SET`
+  and `CONTEXT_BIND` gives a thread more than Q in a period of a context.
+  (Two contexts bound in turn give the sum of both; admission counts every
+  context that has a budget, bound or not, for that reason.) Taking the
+  budget away (both words 0) and giving one again starts a new grid at once:
+  that is a new reservation, which stage 4 will have to admit again.
+- A charge that comes late, because the core could not stop the thread at
+  its event (it was in the kernel, or the interrupt was late), is not
+  forgotten: time run past the end of a period is taken from the period it
+  ran into. (Only from that one: a thread that ran through several whole
+  periods without a charge, which takes a core that could not be
+  interrupted for that long, is charged the last of them.)
+
+**Where it is kept.** The account is the context's, but it is charged by a
+core that holds no world lock, so while the context is bound it lives in a
+table of the scheduler's, one entry a thread slot under a lock of its own
+(`rank::ACCOUNT`, between a thread's and the timer queue's). The context
+object holds Q, T and the end of the period it was unbound in, nothing more:
+an object is 48 bytes at most, which is why the totals do not outlive the
+binding. One word of the scheduler has a bit a thread slot, "has a budget",
+so a thread without one costs the charging path one load. The overrun
+notification's slot is under a second lock a thread slot (`rank::OVERRUN`,
+beside an interrupt line's, below every IPC object), so that signalling it
+takes the locks the delivery of an interrupt takes. A wake-up that finds its
+thread out of budget holds locks above those; it only marks the overrun, and
+the next core through `replenish` or `yielded`, which hold nothing, signals
+it.
+
+**What the core does** (`kernel/src/process.rs`; the decisions are
+`Scheduler::charge`, `yielded`, `replenish`, which the host tests drive):
+
+- Wherever CPU time is counted for a thread it is charged to its account:
+  `charge(thread, now, ns)` answers when the thread's next budget event is,
+  the earlier of now + q and d.
+- The timer is set for the earliest of: that event; the first wait deadline
+  on the core; the first replenishment on the core; and the end of the 10 ms
+  slice **only if something else is queued on the core**. A thread alone on
+  its core, with no budget, runs with no timer set. A core that pushes work
+  onto a busy core whose queue was empty interrupts it, so that it starts a
+  slice; the same core pushing to itself sees its queue when it next runs a
+  program.
+- A thread whose event has come is interrupted by that timer like any
+  preempted thread. A core that gives a thread up asks `yielded`: on its own
+  queue, on another core's, or throttled. Throttled threads are a bit each
+  in one word and a time in their account; each core has the time of its
+  first replenishment in an atomic, and `replenish` puts back those whose
+  time has come. A wake of a thread whose account is spent throttles it
+  there, and interrupts the context's core if that brings its first
+  replenishment forward. The core that sets a thread aside writes its bit
+  and then the time; the core that replenishes clears the time and then
+  reads the bits. All four are sequentially consistent, so one of the two
+  always sees the other (with weaker orderings the model checker found the
+  thread set aside for good).
+- A direct switch (the IPC fast path) charges the caller and asks for the
+  partner's event; the timer is written only if the earliest time changed,
+  so two best-effort partners, or two threads on one account, still write no
+  timer. A partner with a budget of its own costs one timer write.
+
+**No stealing.** A core takes work from its own queue only (owner,
+2026-12-13: threads move between cores only on request). What moves a
+thread: binding a context, which names a core, and a thread unbound stays
+where its context had it. What places one: a new domain's first thread goes
+to core `domain mod cores`, as before, and `THREAD_START` puts a thread
+with no context on the next core in turn (a count in the kernel), where it
+went to the caller's core and was stolen from there. That is placement once,
+not balancing: an idle core beside a busy one stays idle.
+
+**Bounds** (section 7's table gains these; none takes the world lock):
+
+| Path | Lock | Bound of one hold |
+|---|---|---|
+| A charge | one account | constant (periods gone by unseen are counted by a division, not a loop) |
+| A replenishment event | one thread and its account at a time | constant a hold; `MAX_THREADS` (64) threads looked at, one after another, interrupts off |
+| An overrun's signal | the context's notification lock, a notification | 64 waiters, as an interrupt's delivery |
+
+
+**What a budget does not yet give.** No admission: budgets on one core may
+add up to more than the core, and then periods are missed. A context with a
+priority and no budget is still stage 1's: its thread can keep its core.
+Best-effort threads get what is left, which may be nothing. `user`'s lock
+(section 9) is unchanged: a thread waiting for a lock a throttled thread
+holds waits out the holder's period.
+
+**Tests.** `tests/reserve.rs`: the account against a model that steps a
+clock one tick at a time (proptest: every field and total after every
+operation, and that no period sees more than Q run), late charges, the miss
+rule, the unbind rule. `tests/budget_time.rs`: the scheduler's side
+(throttle and replenish, a miss, a wake while spent and its signal, what
+ends a budget while its thread is set aside, a stop while set aside, unbind
+and bind again within a period, a new budget, a move to another core while
+set aside, what the calls refuse, a destroyed notification, `end_if_stuck`
+not ending a machine that only waits for a period, `THREAD_START` taking the
+cores in turn). `tests/queue.rs`: the queues without stealing, against a
+model. Loom: a replenishment against a wake out of budget, and against an
+unbind; a push against a busy core's look at its empty queue; each core
+taking only its own work. Matrix (`user/src/reserve.rs`, run by `threads`):
+a spinning thread with a budget of 2 ms in 20 ms, above a second thread on
+its core, which runs only if the first is set aside; three overruns waited
+for one after another on the context's notification; the counters agree.
+Counters and order only, no times.
+
+**Not measured.** The cost of a charge on the IPC paths in the real kernel,
+and the timer writes a second with and without the slice.
 
 ## 8. Reservations in detail (proposal)
 

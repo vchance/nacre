@@ -7,6 +7,40 @@ meaning of an argument, a result or a status bumps the major version; one that
 adds a call or a feature bit bumps the minor version. `call::VERSION` reports
 both. Call numbers are never reused.
 
+## 3.4 (2026-12-15): CPU budgets on scheduling contexts
+
+Why: a thread with a priority could keep its core for ever. A scheduling
+context can now carry a budget and a period, the first of the four stages
+that make CPU time a reservation (`docs/realtime.md` 7a; owner's decision 6
+of `docs/review-2026-12-15.md` 12a).
+
+Added:
+
+- `CONTEXT_SET` reads two more words, `budget` and `period`, in
+  nanoseconds. Both 0, which is what every program before 3.4 passes, is a context
+  with no budget, as before. Otherwise the period is `sched::PERIOD_MIN_NS`
+  (1 ms) to `PERIOD_MAX_NS` (1 s) and the budget `BUDGET_MIN_NS` (10 us) to
+  the period, else `INVALID`. The thread bound to the context runs at most
+  `budget` in each period and is then set aside until the next begins.
+- `CONTEXT_NOTIFY` (43) `(context, notification, bits)`: an overrun (the
+  budget used up before the period's end) signals the bits. The context
+  must be bound; unbinding it ends the binding.
+- `CONTEXT_INFO` (44) `(context)` answers `(overruns, misses, used ns,
+  periods, budget, period, left)`.
+- `feature::BUDGETS` (bit 9); `VERSION` answers 3.4 and features `0x3ff`.
+- `user`: `context_set_budget`, `context_notify`, `context_info` and
+  `ContextInfo`. `context_set` is unchanged and sets no budget.
+
+Changed in behaviour, not in any argument or result:
+
+- A core no longer takes threads from another core's queue. `THREAD_START`
+  puts a thread that has no context on the next core in turn; it went to the
+  caller's core and could be taken by an idle one. A program that started
+  more threads than there are cores and relied on idle cores finding them
+  still has them spread, but only once, at the start.
+- The 10 ms slice applies only while another thread is queued on the same
+  core; a thread alone on its core is not interrupted by it.
+
 ## 3.3 addendum (2026-12-16): entropy and clock calls made stricter
 
 Done with the review fixes of `docs/review-entropy-and-queue.md`; no layout

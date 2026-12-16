@@ -150,7 +150,7 @@ numbers cores by affinity level 0), and it starts cores with PSCI through
       scheduler/teardown.rs  budget teardown (docs/teardown.md)
       scheduler/revoke.rs  `REVOKE`, a leaf at a time (docs/revocation.md)
       tree.rs              the derivation tree, linked
-      queue.rs             per-core run queues with stealing, and the idle mask
+      queue.rs             per-core run queues, and the idle mask
       shootdown.rs         the protocol that makes unmapped pages unreachable
       sync.rs              the spin lock, the order its ranked locks are taken in
                            (checked on the host), and loom's atomics under
@@ -192,9 +192,14 @@ generic timer's virtual counter on Arm and the time stamp counter on x86-64, in
 nanoseconds. Before a program runs, its core arms a one-shot timer (the
 generic timer on Arm; on x86-64 the APIC timer in TSC-deadline mode, or
 one-shot if the CPU lacks it, both calibrated against the legacy PIT at boot)
-for the end of a 10 ms slice, or for the first deadline of a process that
-blocked on that core, if that is sooner. The slice is not restarted by system
-calls, and is dropped when the core goes idle. A core with nothing to run
+for the next thing that must happen on it: the first deadline of a thread
+that blocked on that core, the end of the running thread's CPU budget or
+period, the time a thread out of budget is due back (`docs/realtime.md` 7a),
+or the end of a 10 ms slice, which counts only while another thread is
+queued on the core. A thread alone on its core, with no budget, runs with no
+timer set. The slice is not restarted by system calls, and is dropped when
+the core goes idle. A core runs only its own queue: none takes work from
+another. A core with nothing to run
 announces itself in an idle mask, looks once more, then sleeps (`wfi`, or
 `sti; hlt`), with its timer set for its first deadline, if it has one, so that
 a deadline wakes it. Work pushed onto a queue, and the last busy core

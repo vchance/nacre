@@ -1,7 +1,10 @@
-//! Fixed priorities (`docs/realtime.md`): scheduling contexts, the domain
-//! ceiling, and where a thread is queued because of them.
+//! Scheduling contexts (`docs/realtime.md`): their priority and core, the
+//! domain ceiling, where a thread is queued because of them, and the calls
+//! that give a context its budget (`budget` has what a core does with it).
 
 use super::*;
+use super::budget::Overrun;
+use crate::reserve::Account;
 
 /// The priority a thread runs at (0 is best-effort) and, if it has one, the
 /// only core it runs on.
@@ -24,6 +27,19 @@ impl Placement {
     }
 }
 
+/// What a context object says.
+#[derive(Clone, Copy)]
+struct Context {
+    priority: u16,
+    core: u32,
+    thread: Option<ThreadId>,
+    /// Q and T as last set, 0 for none.
+    budget: u64,
+    period: u64,
+    /// While unbound: until when the budget counts as used up, or 0.
+    resume: u64,
+}
+
 impl<H: Host> Scheduler<H> {
     /// Thread `t`'s priority and core as of now, without a lock: a core that
     /// holds the thread is told by `Host::reschedule` when they change.
@@ -32,11 +48,17 @@ impl<H: Host> Scheduler<H> {
     }
 
     /// Queues thread `t`, whose lock is held and whose context is in its
-    /// record, on its context's core, or else the core it last ran on.
+    /// record, on its context's core, or else the core it last ran on. If its
+    /// context is out of budget it is set aside until its next period
+    /// instead (`budget`).
     pub(super) fn enqueue(&self, t: usize, thread: &Thread<H::Context>) {
         let placement = self.placement(t);
+        let core = placement.core.unwrap_or(thread.last_core);
+        if self.budgeted(t) && self.set_aside(t, core) {
+            return;
+        }
         H::enqueue(
-            placement.core.unwrap_or(thread.last_core),
+            core,
             placement.priority,
             Run {
                 thread: t,
@@ -51,23 +73,42 @@ impl<H: Host> Scheduler<H> {
 
 impl<H: Host> Locked<'_, '_, H> {
     /// What the context `id` names, if it is one.
-    fn context_of(&self, id: ObjectId) -> Option<(u16, u32, Option<ThreadId>)> {
+    fn context_of(&self, id: ObjectId) -> Option<Context> {
         match self.g.objects.get(id) {
             Some(&Object::Context {
                 priority,
                 core,
+                bound,
                 thread,
-            }) => Some((priority, core, thread)),
+                budget,
+                period,
+                resume,
+            }) => Some(Context {
+                priority,
+                core,
+                thread: bound.then_some(thread),
+                budget: budget.into(),
+                period: period.into(),
+                resume,
+            }),
             _ => None,
         }
     }
 
-    fn put_context(&mut self, id: ObjectId, priority: u16, core: u32, thread: Option<ThreadId>) {
+    fn put_context(&mut self, id: ObjectId, context: Context) {
         if let Some(object) = self.g.objects.get_mut(id) {
             *object = Object::Context {
-                priority,
-                core,
-                thread,
+                priority: context.priority,
+                core: context.core,
+                bound: context.thread.is_some(),
+                thread: context.thread.unwrap_or(ThreadId {
+                    slot: 0,
+                    generation: 0,
+                }),
+                // A period is at most a second, and a budget at most that.
+                budget: context.budget as u32,
+                period: context.period as u32,
+                resume: context.resume,
             };
         }
     }
@@ -78,7 +119,8 @@ impl<H: Host> Locked<'_, '_, H> {
 
     /// Makes thread `t`'s placement what its context and its domain's ceiling
     /// now say, and moves it there: a queued thread is queued again, and a
-    /// core that holds it is interrupted. A blocked one finds out when woken.
+    /// core that holds it is interrupted. A blocked one finds out when woken,
+    /// and one set aside when it is put back.
     fn place(&mut self, t: usize) {
         let s = self.s;
         let (d, sched) = {
@@ -88,7 +130,7 @@ impl<H: Host> Locked<'_, '_, H> {
         let ceiling = self.ceiling(d);
         let placement = sched
             .and_then(|context| self.context_of(context))
-            .map(|(priority, core, _)| (priority.min(ceiling), core as usize))
+            .map(|context| (context.priority.min(ceiling), context.core as usize))
             .filter(|&(priority, _)| priority > 0)
             .map_or_else(Placement::default, |(priority, core)| Placement {
                 priority,
@@ -107,54 +149,142 @@ impl<H: Host> Locked<'_, '_, H> {
             // Not found if a core has just taken it, which looks at its
             // placement before it runs it.
             s.enqueue(t, &thread);
+        } else if s.budgeted(t) {
+            // Set aside, perhaps: the core it now belongs to must know when
+            // it is due back.
+            let account = s.account(t);
+            if account.is_throttled() {
+                let at = account.deadline();
+                drop(account);
+                s.due(placement.core.unwrap_or(thread.last_core), at);
+            }
+        }
+    }
+
+    /// Gives thread `t` the account of the context being bound to it.
+    fn attach(&mut self, t: usize, context: &Context) {
+        let s = self.s;
+        let now = H::now();
+        let thread = s.thread(t);
+        let wants = thread.state == State::Ready;
+        s.with_account(t, |account| {
+            *account = Account::bound(now, context.budget, context.period, context.resume);
+            // It did not have this context for all of the period.
+            account.block(now);
+            if wants {
+                account.wake(now);
+            }
+        });
+        if context.budget != 0 {
+            s.budgeted.fetch_or(1 << t, AcqRel);
+            // Its core learns of the budget at its next charge.
+            if thread.running {
+                H::reschedule(thread.last_core);
+            }
+        }
+    }
+
+    /// Takes the account from thread `t` and ends what its overruns
+    /// signalled. Answers what its context keeps (`Account::resume`), and
+    /// whether the thread was set aside, which it is no longer: the caller
+    /// queues it once its placement is right (`unthrottle`).
+    fn detach(&mut self, t: usize) -> (u64, bool) {
+        let s = self.s;
+        let now = H::now();
+        let signalled = s.overrun(t).take();
+        if let Some(signalled) = signalled {
+            self.release(signalled.object);
+        }
+        s.budgeted.fetch_and(!(1 << t), AcqRel);
+        s.overrun_pending.fetch_and(!(1 << t), AcqRel);
+        s.with_account(t, |account| {
+            let was = account.release();
+            if was {
+                s.throttled.fetch_and(!(1 << t), AcqRel);
+            }
+            let resume = account.resume(now);
+            *account = Account::NONE;
+            (resume, was)
+        })
+    }
+
+    /// A notification is being destroyed: no context signals it any more.
+    pub(super) fn forget_overruns(&mut self, notification: ObjectId) {
+        for t in 0..MAX_THREADS {
+            let signalled = {
+                let mut bound = self.s.overrun(t);
+                if !bound.is_some_and(|b| b.object == notification) {
+                    continue;
+                }
+                bound.take()
+            };
+            if signalled.is_some() {
+                self.release(notification);
+            }
+        }
+    }
+
+    /// Queues thread `t`, which was set aside and was just released.
+    fn unthrottle(&mut self, t: usize) {
+        let thread = self.s.thread(t);
+        if thread.alive && !thread.dying {
+            self.s.enqueue(t, &thread);
         }
     }
 
     /// Takes the context `context` off thread `id`, if it is still the
     /// thread's.
     pub(super) fn unbind(&mut self, id: ThreadId, context: ObjectId) {
-        if let Some((priority, core, _)) = self.context_of(context) {
-            self.put_context(context, priority, core, None);
-        }
         {
-            let mut thread = self.s.thread(id.slot);
+            let thread = self.s.thread(id.slot);
             if !thread.is(id) || thread.sched != Some(context) {
+                drop(thread);
+                if let Some(mut found) = self.context_of(context) {
+                    found.thread = None;
+                    self.put_context(context, found);
+                }
                 return;
             }
-            thread.sched = None;
         }
+        let (resume, was_throttled) = self.detach(id.slot);
+        if let Some(mut found) = self.context_of(context) {
+            found.thread = None;
+            found.resume = resume;
+            self.put_context(context, found);
+        }
+        self.s.thread(id.slot).sched = None;
         self.place(id.slot);
+        if was_throttled {
+            self.unthrottle(id.slot);
+        }
     }
 
     /// Thread `t` is being ended and is on no queue: frees its context for
     /// another, and leaves the slot best-effort for its next thread.
     pub(super) fn forget_context(&mut self, t: usize) {
         let sched = self.s.thread(t).sched.take();
+        let (resume, _) = self.detach(t);
         if let Some(context) = sched
-            && let Some((priority, core, _)) = self.context_of(context)
+            && let Some(mut found) = self.context_of(context)
         {
-            self.put_context(context, priority, core, None);
+            found.thread = None;
+            found.resume = resume;
+            self.put_context(context, found);
         }
         self.s.placements[t].store(0, Release);
     }
 
     /// The context object the capability in `slot` of domain `d` names; needs
-    /// `CONTROL`.
-    fn context_named(&self, d: usize, slot: u64) -> Result<ObjectId, u64> {
+    /// `needed`.
+    fn context_named(&self, d: usize, slot: u64, needed: Rights) -> Result<ObjectId, u64> {
         let is_context: fn(&Object<H>) -> bool = |o| matches!(o, Object::Context { .. });
-        Ok(self.capability(d, slot, rights::CONTROL, is_context)?.object)
+        Ok(self.capability(d, slot, needed, is_context)?.object)
     }
 
     /// `CONTEXT_SET` by thread `t` of domain `d`.
-    pub(super) fn context_set(
-        &mut self,
-        t: usize,
-        d: usize,
-        slot: u64,
-        priority: u64,
-        core: u64,
-    ) -> Reply {
-        let context = self.context_named(d, slot)?;
+    pub(super) fn context_set(&mut self, t: usize, d: usize, args: [u64; WORDS]) -> Reply {
+        let [slot, priority, core, budget, period, ..] = args;
+        let context = self.context_named(d, slot, rights::CONTROL)?;
         let core = if core == NONE {
             self.s.thread(t).last_core
         } else {
@@ -166,26 +296,66 @@ impl<H: Host> Locked<'_, '_, H> {
         if !(1..=abi::sched::LEVELS).contains(&priority) {
             return Err(status::INVALID);
         }
+        let none = budget == 0 && period == 0;
+        let fits = (abi::sched::PERIOD_MIN_NS..=abi::sched::PERIOD_MAX_NS).contains(&period)
+            && (abi::sched::BUDGET_MIN_NS..=period).contains(&budget);
+        if !none && !fits {
+            return Err(status::INVALID);
+        }
         let priority = priority as u16;
-        let bound = self.context_of(context).and_then(|(_, _, thread)| thread);
+        let mut found = self.context_of(context).ok_or(status::NO_CAPABILITY)?;
         let above = priority > self.ceiling(d)
-            || bound.is_some_and(|id| priority > self.ceiling(self.s.domain_of(id.slot)));
+            || found
+                .thread
+                .is_some_and(|id| priority > self.ceiling(self.s.domain_of(id.slot)));
         if above {
             return Err(status::NOT_PERMITTED);
         }
-        self.put_context(context, priority, core as u32, bound);
-        if let Some(id) = bound {
-            self.place(id.slot);
+        found.priority = priority;
+        found.core = core as u32;
+        let now = H::now();
+        let changed = (found.budget, found.period) != (budget, period);
+        found.budget = budget;
+        found.period = period;
+        self.put_context(context, found);
+        let Some(id) = found.thread else {
+            return DONE;
+        };
+        // The bound thread's account is the scheduler's.
+        let s = self.s;
+        let was_throttled = s.with_account(id.slot, |account| {
+            let was = account.is_throttled();
+            account.set(now, budget, period);
+            was && !account.is_throttled()
+        });
+        if none {
+            s.budgeted.fetch_and(!(1 << id.slot), AcqRel);
+        } else {
+            s.budgeted.fetch_or(1 << id.slot, AcqRel);
+        }
+        if was_throttled {
+            s.throttled.fetch_and(!(1 << id.slot), AcqRel);
+        }
+        if changed {
+            // Its core learns of a new budget at its next charge.
+            let thread = s.thread(id.slot);
+            if thread.is(id) && thread.running {
+                H::reschedule(thread.last_core);
+            }
+        }
+        self.place(id.slot);
+        if was_throttled {
+            self.unthrottle(id.slot);
         }
         DONE
     }
 
     /// `CONTEXT_BIND`.
     pub(super) fn context_bind(&mut self, d: usize, slot: u64, target: u64) -> Reply {
-        let context = self.context_named(d, slot)?;
-        let (priority, core, bound) = self.context_of(context).ok_or(status::NO_CAPABILITY)?;
+        let context = self.context_named(d, slot, rights::CONTROL)?;
+        let mut found = self.context_of(context).ok_or(status::NO_CAPABILITY)?;
         if target == NONE {
-            if let Some(id) = bound {
+            if let Some(id) = found.thread {
                 self.unbind(id, context);
             }
             return DONE;
@@ -198,19 +368,89 @@ impl<H: Host> Locked<'_, '_, H> {
             }
             (thread.domain, thread.sched)
         };
-        if priority == 0 {
+        if found.priority == 0 {
             return Err(status::INVALID);
         }
-        if bound.is_some_and(|bound| bound != id) || sched.is_some_and(|sched| sched != context) {
+        if found.thread.is_some_and(|bound| bound != id) || sched.is_some_and(|sched| sched != context) {
             return Err(status::FULL);
         }
-        if priority > self.ceiling(domain) {
+        if found.priority > self.ceiling(domain) {
             return Err(status::NOT_PERMITTED);
         }
-        self.put_context(context, priority, core, Some(id));
-        self.s.thread(id.slot).sched = Some(context);
+        if found.thread.is_none() {
+            self.attach(id.slot, &found);
+            found.thread = Some(id);
+            self.put_context(context, found);
+            self.s.thread(id.slot).sched = Some(context);
+        }
         self.place(id.slot);
         DONE
+    }
+
+    /// `CONTEXT_NOTIFY`: what an overrun of the context signals, for as
+    /// long as it stays bound to its thread.
+    pub(super) fn context_notify(&mut self, d: usize, slot: u64, notification: u64, bits: u64) -> Reply {
+        let context = self.context_named(d, slot, rights::CONTROL)?;
+        let found = self.context_of(context).ok_or(status::NO_CAPABILITY)?;
+        let Some(id) = found.thread else {
+            return Err(status::INVALID);
+        };
+        let notify = if notification == NONE {
+            None
+        } else {
+            let signalled =
+                ipc_capability(&self.tables[d], notification, rights::SIGNAL, Kind::Notification)?;
+            if bits == 0 {
+                return Err(status::INVALID);
+            }
+            // A badge says which bits its holder may set.
+            if signalled.badge != 0 && bits & !signalled.badge != 0 {
+                return Err(status::NOT_PERMITTED);
+            }
+            self.g.objects.hold(signalled.object);
+            Some(Overrun {
+                object: signalled.object,
+                slot: signalled.slot,
+                bits,
+            })
+        };
+        // Out of where a core reads it before the reference goes: the
+        // notification's slot may be another's once it is released.
+        let old = core::mem::replace(&mut *self.s.overrun(id.slot), notify);
+        if let Some(old) = old {
+            self.release(old.object);
+        }
+        DONE
+    }
+
+    /// `CONTEXT_INFO`: what the context's account says now.
+    pub(super) fn context_info(&mut self, d: usize, slot: u64) -> Reply {
+        let context = self.context_named(d, slot, 0)?;
+        let found = self.context_of(context).ok_or(status::NO_CAPABILITY)?;
+        let now = H::now();
+        // Unbound, it has no account: what it would start with if bound now.
+        let account = match found.thread {
+            Some(id) => self.s.with_account(id.slot, |account| {
+                account.roll(now);
+                *account
+            }),
+            None => Account::bound(now, found.budget, found.period, found.resume),
+        };
+        let mut totals = account.totals();
+        if found.thread.is_none() {
+            totals.periods = 0;
+        }
+        let (budget, period) = account.parameters();
+        Ok(Some([
+            status::OK,
+            totals.overruns,
+            totals.misses,
+            totals.used,
+            totals.periods,
+            budget,
+            period,
+            account.left(),
+        ]))
     }
 
     /// `DOMAIN_CEILING` by domain `d`.

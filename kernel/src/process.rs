@@ -4,9 +4,9 @@
 //! system calls and the capabilities are `nacre_core::scheduler`, which reaches
 //! this through `Host`.
 //!
-//! Each core has its own queue of runnable threads and its own lock, and an
-//! idle core steals from the others. Preempting a thread touches only its
-//! core's queue. The scheduler has no one lock for the system calls on the IPC
+//! Each core has its own queue of runnable threads and its own lock, and takes
+//! work from no other's (`docs/realtime.md` 7a). Preempting a thread touches
+//! only its core's queue. The scheduler has no one lock for the system calls on the IPC
 //! path: each takes the locks of the objects it names (see `docs/ipc.md`
 //! section 4.13), so calls on different endpoints and notifications do not wait
 //! for each other, and what is not on that path takes the scheduler's global
@@ -19,10 +19,13 @@
 //! back if it was woken meanwhile and otherwise lets the waker queue it.
 //!
 //! Each core also has a queue of deadlines, for the threads that blocked on
-//! it with one. Its timer is set before every run to the earlier of the end of
-//! the slice and the first deadline, and before every sleep to the first
-//! deadline, so that an idle core wakes for a deadline though nothing else
-//! would wake it. When one has come, the core takes its entries off its queue
+//! it with one. Its timer is set before every run to the earliest of: the
+//! first deadline; the first replenishment of a thread set aside out of
+//! budget; the end of the running thread's budget or period; and the end of
+//! the slice, if anything else is queued here. If there is none of them it is
+//! not set at all: a thread alone on its core runs without timer interrupts.
+//! Before every sleep it is set for the first deadline or replenishment, so
+//! that an idle core wakes for one though nothing else would wake it. When one has come, the core takes its entries off its queue
 //! and, under the lock of the object each waits on, wakes whoever still waits
 //! for them.
 #![forbid(unsafe_code)]
@@ -35,10 +38,11 @@ use nacre_core::cores::BootCell;
 use nacre_core::metrics::{CoreMetrics, CoreSlot};
 use nacre_core::queue::{Both, CoreQueue, RunQueues, idle_words};
 use nacre_core::scheduler::{
-    After, Event, FaultReport, Host, MAX_DOMAINS, MAX_THREADS, Run, ThreadId, WORDS,
+    After, CoreTime, Event, FaultReport, Host, MAX_DOMAINS, MAX_THREADS, Run, ThreadId, WORDS,
+    Yielded,
 };
 use nacre_core::shootdown::{ShootCore, Shootdown, set_words};
-use nacre_core::timer::{CoreTimers, Entry, Timers};
+use nacre_core::timer::{CoreTimers, Entry, NEVER, Timers};
 use nacre_core::world::CoreBlock;
 
 use crate::arch::{self, Context, Trap};
@@ -79,8 +83,8 @@ fn per_core() -> &'static PerCore {
     PER_CORE.get().expect("the cores' queues are not made")
 }
 
-/// How long a thread runs before the timer takes the CPU from it, if any
-/// other thread could use it, in nanoseconds.
+/// How long a thread runs before the timer takes the CPU from it, if another
+/// thread is queued on its core, in nanoseconds.
 const SLICE: u64 = arch::TIME_SLICE_US * 1_000;
 
 /// An entry of a thread that ended, still queued, gives way to one of the
@@ -105,7 +109,9 @@ pub fn init(scheduler: &Scheduler, cores: usize) {
     let shoot = slice(cores, |_| ShootCore::new());
     let sets = slice(set_words(MAX_DOMAINS, cores), |_| AtomicU64::new(0));
     PER_CORE.set(PerCore {
-        queues: RunQueues::new(queues, idle, kick_core).replacing(same_thread),
+        queues: RunQueues::new(queues, idle, kick_core)
+            .replacing(same_thread)
+            .nudging(nudge_core),
         timers: Timers::new(timers),
         wakeups: slice(cores, |_| AtomicU64::new(0)),
         shootdown: Shootdown::new(shoot, sets, MAX_DOMAINS),
@@ -113,6 +119,7 @@ pub fn init(scheduler: &Scheduler, cores: usize) {
     });
     scheduler.metrics().install(crate::percore::counters(cores));
     scheduler.install_cores(crate::percore::slice(cores, |_| CoreBlock::new()));
+    scheduler.install_times(crate::percore::slice(cores, |_| CoreTime::new()));
     scheduler.set_cores(cores);
 }
 
@@ -123,8 +130,15 @@ fn kick_core(core: usize) {
     arch::interrupt_core(core);
 }
 
-/// Queues thread `id` at `priority` on `core`, which alone runs it if that is
-/// not best-effort.
+/// Tells `core`, which is busy, that its queue is no longer empty: it starts
+/// a slice. Not this core, which looks at its queue before it runs a program.
+fn nudge_core(core: usize) {
+    if core != arch::core_id() {
+        kick_core(core);
+    }
+}
+
+/// Queues thread `id` at `priority` on `core`, which alone runs it.
 fn push(core: usize, priority: u16, id: ThreadId) {
     per_core().queues.push_at(core, priority, id);
 }
@@ -152,15 +166,22 @@ fn take(scheduler: &Scheduler, core: usize) -> Option<Run<Context>> {
 /// Puts thread `id`, which this core held and has given back to the scheduler
 /// (`Scheduler::let_go`), on the back of its queue, and takes the next piece
 /// of work: usually the same thread again. A thread whose scheduling context
-/// is another core's goes there instead.
+/// is another core's goes there instead, and one that is out of budget
+/// nowhere: the scheduler has set it aside (`Scheduler::yielded`).
 fn requeue(scheduler: &Scheduler, core: usize, id: ThreadId) -> Option<Run<Context>> {
-    let placement = scheduler.placement(id.slot);
-    if let Some(home) = placement.core.filter(|&home| home != core) {
-        push(home, placement.priority, id);
-        per_core().queues.done();
-        return None;
-    }
-    let mut next = per_core().queues.requeue_at(core, placement.priority, id);
+    let priority = match scheduler.yielded(id, core) {
+        Yielded::Throttled => {
+            per_core().queues.set_aside();
+            return None;
+        }
+        Yielded::Queue { core: home, priority } if home != core => {
+            push(home, priority, id);
+            per_core().queues.done();
+            return None;
+        }
+        Yielded::Queue { priority, .. } => priority,
+    };
+    let mut next = per_core().queues.requeue_at(core, priority, id);
     while let Some(id) = next {
         if let Some(run) = scheduler.admit(id, core) {
             return Some(run);
@@ -179,7 +200,10 @@ fn requeue(scheduler: &Scheduler, core: usize, id: ThreadId) -> Option<Run<Conte
 /// is charged to the thread that made it, at the next trap or when it is
 /// let go), and cleared when the core lets the thread go. The clock is
 /// `arch::now_ns`, the one deadlines use (the cycle counter, scaled), read once
-/// per trap and once more if the thread is let go after a call.
+/// per trap and once more if the thread is let go after a call. What is
+/// counted for a thread is charged to its scheduling context's budget at the
+/// same moments (`Scheduler::charge`), and the answer, when that budget or its
+/// period ends, is one of the times the timer is set for (`budget`).
 ///
 /// A core keeps a domain's tables active while it runs one of its threads and
 /// while the kernel handles their system calls; there is no switch on entering
@@ -202,6 +226,7 @@ pub fn run_core(scheduler: &Scheduler, core: usize) {
         armed: None,
         switched_from: None,
         since: None,
+        budget: NEVER,
     };
     loop {
         // After a direct switch nothing else is looked at: the next thread
@@ -209,7 +234,9 @@ pub fn run_core(scheduler: &Scheduler, core: usize) {
         if cpu.switched_from.is_none() {
             // A device interrupt taken while this core slept.
             deliver(scheduler, core);
-            if expire(scheduler, core) {
+            // Both, whatever the first finds: deadlines that have come, and
+            // threads whose next period has.
+            if expire(scheduler, core) | scheduler.replenish(core, arch::now_ns()) {
                 // Something woke: it may run before what is running continues.
                 cpu.yield_to_woken(scheduler);
             }
@@ -245,17 +272,22 @@ struct Cpu {
     unmaps: u64,
     /// The thread this core holds.
     current: Option<Run<Context>>,
-    /// When the slice now running ends, on the clock. A slice starts when a
-    /// core with nothing to run is given something, and is not restarted at
-    /// each system call, so a thread that makes them cannot keep the CPU by it.
+    /// When the slice now running ends, on the clock. A slice starts when the
+    /// core, about to run a thread, finds another queued, and is not restarted
+    /// at each system call, so a thread that makes them cannot keep the CPU by
+    /// it. No slice while the queue is empty.
     slice_end: Option<u64>,
-    /// The time the core's timer is set for, if it is known.
+    /// The time the core's timer is set for, if it is known; `NEVER` if it is
+    /// known not to be set.
     armed: Option<u64>,
     /// A thread that blocked and handed the CPU straight to its partner, and
     /// is not parked yet: that waits until the partner's tables are active.
     switched_from: Option<ThreadId>,
     /// Up to when the thread this core holds has been charged CPU time.
     since: Option<u64>,
+    /// When the budget or the period of the thread this core holds ends, as
+    /// of its last charge (`Scheduler::charge`); `NEVER` without a budget.
+    budget: u64,
 }
 
 /// A thread's event, handled: who it was and what the scheduler answered.
@@ -280,9 +312,12 @@ impl Cpu {
     /// Charges `run` up to now, and no longer counts it as held for time.
     fn charge(&mut self, scheduler: &Scheduler, id: ThreadId, domain: usize) {
         if let Some(from) = self.since.take() {
-            let spent = arch::now_ns().saturating_sub(from);
+            let now = arch::now_ns();
+            let spent = now.saturating_sub(from);
             scheduler.metrics().cpu(self.core, id, domain, spent);
+            scheduler.charge(id, now, spent);
         }
+        self.budget = NEVER;
     }
 
     /// Leaves `domain`'s page tables, before its thread is let go.
@@ -339,9 +374,11 @@ impl Cpu {
             per_core().queues.wake_all();
             Idle::Finished
         } else {
-            // Nothing runs, so no slice; but wake for a deadline.
+            // Nothing runs, so no slice; but wake for a deadline, or for a
+            // thread set aside whose next period begins.
             self.slice_end = None;
-            match per_core().timers.earliest(core) {
+            let due = [per_core().timers.earliest(core), scheduler.next_replenishment(core)];
+            match due.into_iter().flatten().min() {
                 Some(due) => arch::arm_timer(due),
                 None => arch::disarm_timer(),
             }
@@ -402,7 +439,9 @@ impl Cpu {
         // A thread taken up (a direct switch counted its partner already).
         if self.since.is_none() {
             metrics.ran(core, id, domain);
-            self.since = Some(arch::now_ns());
+            let now = arch::now_ns();
+            self.since = Some(now);
+            self.budget = scheduler.charge(id, now, 0);
         }
         if !bare && (self.loaded != Some(domain) || stale) {
             arch::paging::activate(root, tag(domain), stale);
@@ -416,23 +455,35 @@ impl Cpu {
         // woken meanwhile, this core still holds it: queue it here.
         if let Some(from) = self.switched_from.take() {
             park_switched(scheduler, core, from);
+        }
+        // Interrupt at the earliest of: the end of the thread's budget or
+        // period; the first deadline; the first replenishment; and the end of
+        // the slice, which there is only while something else is queued here.
+        // With none of them the timer is not set. A direct switch between two
+        // threads without budgets, or on one budget, changes none of these, so
+        // it finds the timer as it must be and writes nothing.
+        let slice = if per_core().queues.waiting(core) {
+            *self.slice_end.get_or_insert_with(|| arch::now_ns() + SLICE)
         } else {
-            // Interrupt at the end of the slice, or at the first deadline if
-            // it comes sooner. A direct switch changes neither, and keeps the
-            // timer as it is.
-            let end = *self.slice_end.get_or_insert_with(|| arch::now_ns() + SLICE);
-            let target = per_core().timers.earliest(core).map_or(end, |due| due.min(end));
-            if self.armed != Some(target) {
+            self.slice_end = None;
+            NEVER
+        };
+        let due = [per_core().timers.earliest(core), scheduler.next_replenishment(core)];
+        let target = due.into_iter().flatten().fold(slice.min(self.budget), u64::min);
+        if self.armed != Some(target) {
+            if target == NEVER {
+                arch::disarm_timer();
+            } else {
                 arch::arm_timer(target);
-                self.armed = Some(target);
             }
+            self.armed = Some(target);
         }
         // A thread in the middle of a `DESTROY` has no program to run: it
         // takes what interrupts are pending, as its program would, and goes on
         // in the kernel, unless the timer is due.
         let trap = if scheduler.is_working(id) {
             arch::poll_interrupts();
-            (self.armed.is_some_and(|time| arch::now_ns() >= time)
+            (self.armed.is_some_and(|time| time != NEVER && arch::now_ns() >= time)
                 || per_core().queues.preempts(core)
                 || moved(scheduler, core, id))
                 .then_some(Trap::Interrupt)
@@ -447,7 +498,9 @@ impl Cpu {
         // Charged up to the trap, whichever it is.
         let trapped = arch::now_ns();
         if let Some(from) = self.since.replace(trapped) {
-            metrics.cpu(core, id, domain, trapped.saturating_sub(from));
+            let spent = trapped.saturating_sub(from);
+            metrics.cpu(core, id, domain, spent);
+            self.budget = scheduler.charge(id, trapped, spent);
         }
         trap
     }
@@ -461,7 +514,7 @@ impl Cpu {
         // Whether the timer was what interrupted, judged by the time it was
         // set for, which is forgotten below. If that is not known, assume it
         // was.
-        let timer_fired = self.armed.is_none_or(|time| arch::now_ns() >= time);
+        let timer_fired = self.armed.is_none_or(|time| time != NEVER && arch::now_ns() >= time);
         if timer_fired {
             scheduler.metrics().preempted(core, id, domain);
         }
@@ -557,9 +610,12 @@ impl Cpu {
                 let metrics = scheduler.metrics();
                 let now = arch::now_ns();
                 if let Some(from) = self.since.replace(now) {
-                    metrics.cpu(core, id, domain, now.saturating_sub(from));
+                    let spent = now.saturating_sub(from);
+                    metrics.cpu(core, id, domain, spent);
+                    scheduler.charge(id, now, spent);
                 }
                 metrics.ran(core, next.id(), next.domain);
+                self.budget = scheduler.charge(next.id(), now, 0);
                 per_core().shootdown.stopped(core, domain);
                 self.loaded = None;
                 self.switched_from = Some(id);
@@ -585,9 +641,10 @@ impl Cpu {
 fn park_switched(scheduler: &Scheduler, core: usize, from: ThreadId) {
     if let Some(run) = scheduler.park(from) {
         let id = run.id();
-        if scheduler.let_go(run) {
-            let placement = scheduler.placement(id.slot);
-            push(placement.core.unwrap_or(core), placement.priority, id);
+        if scheduler.let_go(run)
+            && let Yielded::Queue { core, priority } = scheduler.yielded(id, core)
+        {
+            push(core, priority, id);
         }
     }
 }

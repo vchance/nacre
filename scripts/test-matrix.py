@@ -979,7 +979,7 @@ def check(text, cores, arm=False, machine=None, window=None):
         "fuzzer: survived",
         "allocating after: answered",
         "fuzzer: a call that does not exist is invalid",
-        "version: 3.3 features 0x1ff",
+        "version: 3.4 features 0x3ff",
         # A fault handler maps the missing page and resumes, then ends it.
         "root: lazy: mapped the page it wrote to and resumed it",
         "lazy: the page is here, and holds 42",
@@ -1019,6 +1019,11 @@ def check(text, cores, arm=False, machine=None, window=None):
         # Fixed priorities (docs/realtime.md): a higher thread runs the moment
         # it is woken, ahead of a lower one and of busy best-effort ones.
         "priority: the higher thread ran at every one of 50 signals, before the lower one went on",
+        # CPU budgets (docs/realtime.md 7a): a thread that never waits is set
+        # aside when its budget is spent, a lower one runs meanwhile, and the
+        # budget comes back at each period. Counters and order, no times.
+        "reserve: a lower thread ran beside a higher one that never waits",
+        "reserve: a budget of 2 ms in 20 ms ran out 3 times and came back",
         "[kernel] root exited",
         "all programs done, kernel still running",
     ]
@@ -1063,6 +1068,8 @@ def check(text, cores, arm=False, machine=None, window=None):
         problems.append("root's check of a child it spawned saw something wrong")
     if "priority: WRONG" in text:
         problems.append("the priority program saw something wrong")
+    if "reserve: WRONG" in text:
+        problems.append("the test of CPU budgets saw something wrong")
     # Across cores it is the interrupt that makes it prompt: without it most
     # wake-ups would wait out the lower thread's 10 ms slice.
     prompt = re.search(r"priority: (\d+) of 20 wake-ups ran within 2 ms", text)
@@ -1100,8 +1107,12 @@ def check(text, cores, arm=False, machine=None, window=None):
         if server < floor:
             problems.append(f"only {server} of 3003 server replies took the same-core fast path")
     # The spinner never gives up the CPU: only the timer can take it away.
+    # With one core the other programs are queued beside it, so the timer
+    # must. With more it may be alone on its core, and then no timer is set
+    # for it at all (docs/realtime.md 7a: the slice only while something else
+    # is queued), so no preemption is no error.
     spinner = re.search(r"spinner exited, preempted (\d+) times", text)
-    if spinner and int(spinner.group(1)) == 0:
+    if cores == 1 and spinner and int(spinner.group(1)) == 0:
         problems.append("the timer never preempted the spinner")
     # CPU time is exact (docs/metrics.md): every exit line says it, and the
     # spinner, which never gives up the CPU, used a good part of a slice at

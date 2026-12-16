@@ -84,7 +84,12 @@ pub fn seq_cst_fence() {
 /// 3. `OBJECT`: one IPC object (endpoint or notification), then
 ///    4. `REPLY`: a reply object, the only nesting of two.
 /// 5. `LINK`: a thread's wait links; never two at once.
+/// - `OVERRUN`: what one scheduling context signals when its thread is out
+///   of budget, by thread slot: ranked as an interrupt line, and taken
+///   alone, before the notification.
 /// 6. `THREAD`: a thread's saved state and wake-up flags.
+/// - `ACCOUNT`: one scheduling context's CPU account, by thread slot: taken
+///   alone or under the thread's lock, and nothing under it.
 /// 7. `TIMER`: a core's deadline queue.
 /// 8. `RUNQUEUE`: a core's run queue, by core.
 /// 9. `CONSOLE`: the kernel's output, one whole `WRITE` or log line a time.
@@ -95,6 +100,10 @@ pub mod rank {
     pub const TABLE: u32 = 2 << 16;
     /// Above every table's index.
     pub const INTERRUPT: u32 = TABLE | 0x8000;
+    /// What a scheduling context signals at an overrun, by thread slot: as an
+    /// interrupt line's binding, below every IPC object, and above every
+    /// line's index.
+    pub const OVERRUN: u32 = TABLE | 0xc000;
     pub const OBJECT: u32 = 3 << 16;
     /// Notifications' index is offset by this, so that an endpoint and a
     /// notification are never mistaken for each other.
@@ -102,6 +111,10 @@ pub mod rank {
     pub const REPLY: u32 = 4 << 16;
     pub const LINK: u32 = 5 << 16;
     pub const THREAD: u32 = 6 << 16;
+    /// A scheduling context's account, by thread slot: above every thread's
+    /// index, so that it is taken with the thread's lock held and never the
+    /// other way round.
+    pub const ACCOUNT: u32 = THREAD | 0x8000;
     pub const TIMER: u32 = 7 << 16;
     pub const RUNQUEUE: u32 = 8 << 16;
     /// What keeps one core's output whole: taken last, and nothing under it.

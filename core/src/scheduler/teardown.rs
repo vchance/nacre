@@ -551,6 +551,7 @@ impl<H: Host> Locked<'_, '_, H> {
                         self.release(id);
                     }
                 }
+                self.forget_overruns(id);
                 Some(Reclaimed::Notification)
             }
             &Object::Reply(slot) => {
@@ -577,8 +578,8 @@ impl<H: Host> Locked<'_, '_, H> {
                 }
                 None
             }
-            &Object::Context { thread, .. } => {
-                if let Some(thread) = thread {
+            context @ Object::Context { .. } => {
+                if let Some(thread) = context.bound_thread() {
                     self.unbind(thread, id);
                 }
                 None
