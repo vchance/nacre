@@ -405,6 +405,16 @@ it.
   reads the bits. All four are sequentially consistent, so one of the two
   always sees the other (with weaker orderings the model checker found the
   thread set aside for good).
+- An account says "set aside" until the thread is queued again, by a
+  replenishment, an unbind or a new budget, and not merely until its next
+  period has begun. As first built, anything that brought the account up
+  to date ended it, and `CONTEXT_INFO` does that: read after the period's
+  end and before the thread's core had replenished, it left a thread that
+  no path would queue again. The hosted matrix found it as a hang (four
+  machines of sixty, 2026-12-16), where before stage 3 an idle core would
+  have had nothing to steal either: the thread was on no queue. Tests:
+  `looking_at_an_account_after_its_period_ended_does_not_lose_the_thread_set_aside`
+  and the two beside it.
 - A direct switch (the IPC fast path) charges the caller and asks for the
   partner's event; the timer is written only if the earliest time changed,
   so two best-effort partners, or two threads on one account, still write no

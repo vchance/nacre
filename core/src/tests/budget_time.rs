@@ -7,7 +7,7 @@
 //! `admit` it, let the fake clock pass, `charge` it and give it up, as
 //! `kernel/src/process.rs` does.
 
-use super::harness::{Rig, failed};
+use super::harness::{Outcome, Rig, failed};
 use crate::cap::{ObjectId, rights};
 use crate::object::Object;
 use crate::scheduler::{
@@ -457,5 +457,64 @@ fn unbinding_a_context_that_has_missed_periods_counts_no_miss_and_does_not_fail(
     rig.ok(p, call::CONTEXT_BIND, [sc, NONE, 0, 0]);
     assert_eq!(rig.scheduler.metrics().budget_totals().1, 1, "no new miss");
     assert_eq!(rig.scheduler.account_of(t), crate::reserve::Account::NONE);
+    rig.check();
+}
+
+/// The hang of the hosted matrix (2026-12-16, four machines): the reserve
+/// test reads `CONTEXT_INFO` and unbinds while its thread is set aside. If
+/// the period had ended and the thread's core had not yet put it back, the
+/// look began the new period in the account, which then no longer said
+/// "set aside": the core's replenishment passed the thread by, the unbind
+/// found nothing to release, and the thread was on no queue for good.
+#[test]
+fn looking_at_an_account_after_its_period_ended_does_not_lose_the_thread_set_aside() {
+    let (mut rig, p, _) = one();
+    let (_, t, id, sc, deadline) = running(&mut rig, p);
+    run_for(&mut rig, id, Q);
+    rig.world.take_enqueued();
+    assert_eq!(give_up(&mut rig, id), Yielded::Throttled);
+    // The period ends; the core is late, and another looks first.
+    rig.world.advance(deadline + 3 - rig.world.now());
+    assert_eq!(info(&mut rig, p, sc), [1, 0, Q, 2, Q, T, Q]);
+    assert!(rig.scheduler.has_throttled(), "still set aside: nobody queued it");
+    assert!(rig.world.take_enqueued().is_empty());
+    assert!(rig.scheduler.replenish(1, rig.world.now()));
+    assert_eq!(rig.world.take_enqueued(), [(t, 1, 5)]);
+    assert!(!rig.scheduler.has_throttled());
+    rig.check();
+}
+
+/// The same, put back by the unbind, as the test program does it.
+#[test]
+fn unbinding_after_such_a_look_queues_the_thread() {
+    let (mut rig, p, _) = one();
+    let (_, t, id, sc, deadline) = running(&mut rig, p);
+    run_for(&mut rig, id, Q);
+    rig.world.take_enqueued();
+    assert_eq!(give_up(&mut rig, id), Yielded::Throttled);
+    rig.world.advance(deadline + 3 - rig.world.now());
+    info(&mut rig, p, sc);
+    rig.ok(p, call::CONTEXT_BIND, [sc, NONE, 0, 0]);
+    assert_eq!(rig.world.take_enqueued(), [(t, 1, 0)], "best-effort, on the core it last ran on");
+    assert!(!rig.scheduler.has_throttled());
+    // The replenishment that was due finds nothing to do.
+    assert!(!rig.scheduler.replenish(1, rig.world.now()));
+    assert!(rig.world.take_enqueued().is_empty());
+    rig.check();
+}
+
+/// The same, put back by a new budget.
+#[test]
+fn a_new_budget_after_such_a_look_queues_the_thread() {
+    let (mut rig, p, _) = one();
+    let (_, t, id, sc, deadline) = running(&mut rig, p);
+    run_for(&mut rig, id, Q);
+    rig.world.take_enqueued();
+    assert_eq!(give_up(&mut rig, id), Yielded::Throttled);
+    rig.world.advance(deadline + 3 - rig.world.now());
+    info(&mut rig, p, sc);
+    assert_eq!(set(&mut rig, p, sc, 5, 1, Q / 2, T), Outcome::Reply([status::OK, 0, 0]));
+    assert_eq!(rig.world.take_enqueued(), [(t, 1, 5)]);
+    assert!(!rig.scheduler.has_throttled());
     rig.check();
 }

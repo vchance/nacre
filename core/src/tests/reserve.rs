@@ -369,3 +369,25 @@ fn a_thread_that_is_charged_wants_the_cpu_however_it_was_woken() {
     account.roll(300);
     assert_eq!(account.totals().misses, 1);
 }
+
+#[test]
+fn a_look_at_an_account_does_not_end_its_threads_wait() {
+    let mut account = Account::bound(0, 2, 10, 0);
+    account.wake(0);
+    account.charge(2, 2);
+    assert!(account.spent());
+    assert_eq!(account.throttle(), 10);
+    // Somebody reads it after the period's end, before the thread's core.
+    account.roll(13);
+    assert_eq!((account.left(), account.deadline()), (2, 20));
+    assert!(account.is_throttled(), "only `replenish`, `release` and `set` end it");
+    assert!(account.replenish(13));
+    assert!(!account.is_throttled());
+    // A new budget set in such a moment ends it too.
+    let mut account = Account::bound(0, 2, 10, 0);
+    account.wake(0);
+    account.charge(2, 2);
+    account.throttle();
+    account.set(13, 1, 10);
+    assert!(!account.is_throttled());
+}

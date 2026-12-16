@@ -167,6 +167,9 @@ impl Account {
             self.roll(now);
             self.next = ((budget, period) != (self.budget, self.period)).then_some((budget, period));
             self.left = self.left.min(budget);
+            // A period that began meanwhile ends the wait; the caller
+            // queues the thread (`is_throttled` before and after).
+            self.throttled &= self.left == 0;
         }
     }
 
@@ -201,7 +204,11 @@ impl Account {
         self.left = self.budget - pay;
         self.totals.periods += gone + 1;
         self.slept = self.blocked;
-        self.throttled = false;
+        // `throttled` stays: a thread set aside is put back by whoever
+        // asks `replenish`, `release` or `set`, and by nobody who only
+        // looks (`CONTEXT_INFO` rolled an account whose period had ended
+        // before its core did, the flag went, and the thread was never
+        // queued again: the hosted matrix, 2026-12-16).
     }
 
     /// Takes `ns` of running from what is left; what is not there is owed.
@@ -272,17 +279,17 @@ impl Account {
         core::mem::take(&mut self.throttled)
     }
 
-    /// If its thread is set aside and the period has ended, begins the next;
-    /// true if the thread is to be put back.
+    /// If its thread is set aside and a period with budget in it has begun
+    /// (now, or when the account was last looked at), ends the wait: true
+    /// if the thread is to be put back. A thread still paying for an
+    /// overrun waits another period.
     pub fn replenish(&mut self, now: u64) -> bool {
-        if self.throttled && now >= self.deadline {
-            self.roll(now);
-            // Still paying for an overrun: it waits another period.
-            self.throttled = self.left == 0;
-            !self.throttled
-        } else {
-            false
+        if !self.throttled {
+            return false;
         }
+        self.roll(now);
+        self.throttled = self.left == 0;
+        !self.throttled
     }
 
     /// Its thread stops wanting the CPU.
