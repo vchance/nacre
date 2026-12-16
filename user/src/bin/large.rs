@@ -39,10 +39,12 @@ extern "C" fn counter(_: usize) -> ! {
     }
 }
 
-/// The pages a check touches: about 4 000 of them, evenly, and the last.
+/// The pages a check touches: about 4 000 of them, evenly, and the last,
+/// each once.
 fn touched(pages: usize) -> impl Iterator<Item = usize> {
     let stride = (pages / 4096).max(1);
-    (0..pages).step_by(stride).chain([pages - 1])
+    let last = (!(pages - 1).is_multiple_of(stride)).then_some(pages - 1);
+    (0..pages).step_by(stride).chain(last)
 }
 
 fn milliseconds(from: u64) -> u64 {
