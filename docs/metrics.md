@@ -175,3 +175,13 @@ contexts); domain memory mapped, frames held and objects by kind (they go up
 and down, better read from the domain's accounting under the global lock than
 counted per core); run-queue length (sampled); wait and hold times of locks
 other than the global one; budget counters; other histograms and every event; budget charging of the tables.
+
+## 7. Entropy and time (ABI 3.1)
+
+`docs/entropy-and-time.md` section 9. Per core: random reads answered, weak
+ones among them, reads refused, keys made from the base key. For the kernel:
+reseeds, inputs mixed, bits credited, CPU source failures; wall-clock reads and
+sets. They are kept beside what they count (`core/src/entropy.rs`,
+`core/src/wallclock.rs`), one writer a slot under that slot's own lock, not in
+`CoreCounters`: layout version 7 is unchanged. They move into the layout with
+the metrics pages. Printed when the last program has ended.

@@ -4,7 +4,8 @@
 //! which system call (valid numbers and invalid ones), and eight argument
 //! words, many of them chosen to be valid slots or awkward values. The
 //! processes start out holding a budget, an endpoint, a notification, a reply
-//! object, a memory object and the device control, so calls get past the first
+//! object, a memory object, the device control and the kernel's two services
+//! (the random number generator and the wall clock), so calls get past the first
 //! checks; device interrupts arrive between calls, and programs fault. Some
 //! have fault handlers, whose faults queue, are received and are answered,
 //! well or badly. Budgets
@@ -29,7 +30,7 @@ use libfuzzer_sys::arbitrary::Unstructured;
 use libfuzzer_sys::fuzz_target;
 use nacre_core::cap::{Kind, ObjectId, Rights, SLOTS, rights};
 use nacre_core::fake::{COM_PORTS, DEVICE_BASE, DEVICE_PAGES, Fake, FakeContext, LINES, World};
-use nacre_core::object::{Account, Object};
+use nacre_core::object::{Account, Object, Service};
 use nacre_core::scheduler::{
     After, Event, MAX_DOMAINS, Run, Scheduler, State, WORDS, call, status,
 };
@@ -124,6 +125,10 @@ impl Driver {
         d.kernel_frames += Object::<Fake>::memory_cost(2);
         let memory = d.kept(Object::memory(2, None).expect("memory"));
         let control = d.kept(Object::DeviceControl);
+        // Not seeded and not set: a call may be refused, be answered weakly,
+        // or seed the one and set the other.
+        let entropy = d.kept(Object::Service(Service::Entropy));
+        let clock = d.kept(Object::Service(Service::WallClock));
         let all = rights::ALL;
         let ends = [
             all,
@@ -134,12 +139,14 @@ impl Driver {
             let budget = d.kept(Object::budget(BUDGET));
             d.budgets.push(budget);
             let reply = d.kept(Object::reply());
-            let caps: [(ObjectId, Rights, u64); 5] = [
+            let caps: [(ObjectId, Rights, u64); 7] = [
                 (endpoint, ends, 0),
                 (reply, 0, 0),
                 (notification, all, 0),
                 (memory, all, 0),
                 (control, rights::CONTROL, 0),
+                (entropy, all, 0),
+                (clock, all, 0),
             ];
             let thread = d
                 .scheduler
@@ -220,7 +227,7 @@ impl Driver {
             assert!(self.scheduler.admit(run.id(), 1).is_some());
             return;
         };
-        assert!(result[0] <= status::OCCUPIED, "woken with status {}", result[0]);
+        assert!(result[0] <= status::NOT_READY, "woken with status {}", result[0]);
     }
 
     fn collect(&mut self) {
@@ -554,7 +561,10 @@ fuzz_target!(|data: &[u8]| {
         // Mostly the real numbers (and a few past the end).
         let number = match number {
             0..=200 => number as u64 % 39,
-            201..=249 => 1000 + number as u64,
+            // Entropy and time (calls 39 to 42), from what were numbers
+            // that do not exist, so that older inputs mean what they did.
+            201..=220 => 39 + (number as u64 - 201) % 4,
+            221..=249 => 1000 + number as u64,
             _ => u64::MAX,
         };
         // The calls on domains get nowhere with random slots: often name a
@@ -592,7 +602,7 @@ fuzz_target!(|data: &[u8]| {
         }
         if let Some(result) = d.event(p, event) {
             assert!(
-                result[0] <= status::OCCUPIED,
+                result[0] <= status::NOT_READY,
                 "call {number} gave status {}",
                 result[0]
             );

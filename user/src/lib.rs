@@ -9,6 +9,7 @@ use core::arch::asm;
 use core::fmt;
 
 pub mod boot;
+pub mod entropy;
 pub mod heap;
 pub mod link;
 pub mod latency;
@@ -17,6 +18,7 @@ pub mod slots;
 pub mod spawn;
 pub mod sync;
 pub mod terminal;
+pub mod time;
 #[cfg(target_arch = "x86_64")]
 pub mod simd;
 
@@ -45,6 +47,10 @@ pub enum Error {
     TimedOut,
     /// The receiver of a message cannot take the capabilities it carries.
     Refused,
+    /// What was asked for does not exist yet, and the call does not wait:
+    /// random bytes before the generator is seeded, the time on a machine
+    /// with no clock.
+    NotReady,
     Unknown(u64),
 }
 
@@ -124,6 +130,7 @@ pub fn check(status: u64) -> Result<(), Error> {
         status::INVALID => Err(Error::Invalid),
         status::TIMED_OUT => Err(Error::TimedOut),
         status::REFUSED => Err(Error::Refused),
+        status::NOT_READY => Err(Error::NotReady),
         other => Err(Error::Unknown(other)),
     }
 }

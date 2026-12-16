@@ -752,6 +752,10 @@ impl Host for Hw {
         arch::interrupt_allowed(line)
     }
 
+    fn fresh_entropy(entropy: &nacre_core::entropy::Entropy) {
+        arch::fresh_entropy(entropy)
+    }
+
     fn has_ports() -> bool {
         arch::has_ports()
     }

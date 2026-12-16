@@ -9,10 +9,10 @@ use crate::raw_cell::RawCell;
 
 use super::{acpi, exception, paging, screen, serial};
 
-type Status = usize;
+pub(super) type Status = usize;
 
 #[repr(C)]
-struct TableHeader {
+pub(super) struct TableHeader {
     signature: u64,
     revision: u32,
     header_size: u32,
@@ -89,7 +89,7 @@ unsafe fn find_rsdp(table: *const SystemTable) {
 
 /// The services used here, with the unused ones between them as padding.
 #[repr(C)]
-struct BootServices {
+pub(super) struct BootServices {
     header: TableHeader,
     unused0: [usize; 4],
     get_memory_map:
@@ -99,13 +99,13 @@ struct BootServices {
     unused2: [usize; 2],
     set_watchdog_timer: unsafe extern "efiapi" fn(usize, u64, usize, *const u16) -> Status,
     unused3: [usize; 7],
-    locate_protocol:
+    pub(super) locate_protocol:
         unsafe extern "efiapi" fn(*const Guid, *mut c_void, *mut *mut c_void) -> Status,
 }
 
 #[repr(C)]
 #[derive(PartialEq)]
-struct Guid(u32, u16, u16, [u8; 8]);
+pub(super) struct Guid(pub(super) u32, pub(super) u16, pub(super) u16, pub(super) [u8; 8]);
 
 const GRAPHICS_OUTPUT: Guid = Guid(
     0x9042_a9de,
@@ -293,6 +293,9 @@ extern "efiapi" fn efi_main(image: *mut c_void, table: *mut SystemTable) -> Stat
         ((*services).set_watchdog_timer)(0, 0, 0, core::ptr::null());
         find_rsdp(table);
         find_screen(services);
+        // Random bytes and the time, which only boot services give
+        // (docs/entropy-and-time.md).
+        super::firmware::collect(services, (*table).runtime_services.cast());
         exit_boot_services(image, services);
     }
     // SAFETY: the firmware no longer runs the machine. Interrupts stay off, and

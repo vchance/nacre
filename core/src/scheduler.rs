@@ -57,6 +57,8 @@ mod revoke;
 use revoke::Revocation;
 
 mod priority;
+
+mod services;
 pub use priority::Placement;
 
 use crate::arch::Arch;
@@ -206,6 +208,12 @@ pub trait Host: Arch {
     /// Domain `domain` can reach the ports in `ranges`, as (first, count), and
     /// no others. Returns only when no core can reach any other port for it.
     fn set_ports(domain: usize, ranges: &[(u16, u16)]);
+
+    /// Mixes into `entropy` what the machine can give at this moment, with
+    /// the credit it deserves: called by the core that does a reseed, with no
+    /// lock held (`docs/entropy-and-time.md`). A machine with no source of its
+    /// own does nothing.
+    fn fresh_entropy(_entropy: &crate::entropy::Entropy) {}
 }
 
 /// What brought a thread back to the kernel, apart from the timer, which is
@@ -816,6 +824,10 @@ pub struct Scheduler<H: Host> {
     /// handed straight to a partner on the same core (section 4.11), are
     /// counted there.
     metrics: Metrics,
+    /// The random number generator and the wall clock, which are capabilities
+    /// (`services`); neither is under the world lock.
+    entropy: crate::entropy::Entropy,
+    wall_clock: crate::wallclock::WallClock,
     /// Whether the same-core fast path is used at all: tests turn it off to
     /// compare it with the general path.
     fast_enabled: AtomicBool,
@@ -868,6 +880,8 @@ macro_rules! scheduler_body {
             ending_all: AtomicBool::new(false),
             working: AtomicU64::new(0),
             metrics: Metrics::new(),
+            entropy: crate::entropy::Entropy::new(),
+            wall_clock: crate::wallclock::WallClock::new(),
             fast_enabled: AtomicBool::new(true),
         }
     }};
@@ -1733,6 +1747,10 @@ impl<H: Host> Scheduler<H> {
                 Flow::Ran
             }
             call::INTERRUPT_ACK => self.interrupt_ack(i, args[0]),
+            call::ENTROPY_READ => self.entropy_read(i, args[0], args[1]),
+            call::ENTROPY_ADD => self.entropy_add(i, args),
+            call::TIME_READ => self.time_read(i, args[0]),
+            call::TIME_SET => self.time_set(i, args[0], args[1]),
             call::ALLOCATE => self.allocate(i, args[0], args[1], args[2]),
             call::CREATE => self.create_call(i, args[0], args[1], args[2]),
             call::SPLIT => self.split_call(i, args[0], args[1], args[2]),
@@ -2752,7 +2770,7 @@ impl<H: Host> Locked<'_, '_, H> {
             // A thread's record and a domain's state are the scheduler's, not
             // pools the object took a slot of: they keep their slots until the
             // thread or domain ends.
-            Kind::Thread | Kind::Domain | Kind::Other | Kind::Dead => {}
+            Kind::Thread | Kind::Domain | Kind::Service | Kind::Other | Kind::Dead => {}
         }
     }
 

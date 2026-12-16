@@ -1,0 +1,486 @@
+//! The random number generator and the wall clock
+//! (`docs/entropy-and-time.md`): the primitives against published vectors,
+//! the generator's rules, and the four calls on the fake machine.
+
+use proptest::prelude::*;
+
+use super::harness::{Outcome, Rig, failed};
+use crate::cap::rights;
+use crate::entropy::{
+    BYTES, Blake2s, Entropy, RESEED_FIRST_NS, RESEED_NS, SEED_BITS, chacha20_block, quality,
+};
+use crate::object::Service;
+use crate::scheduler::{BUDGET_SLOT, call, status};
+use crate::wallclock::{Civil, EARLIEST, WallClock, source};
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// RFC 8439 section 2.3.2, and the all-zero key and nonce (its appendix
+/// A.1, vector 1). Both were also made with OpenSSL's `enc -chacha20`.
+#[test]
+fn chacha20_matches_the_rfc() {
+    let key: [u8; 32] = core::array::from_fn(|i| i as u8);
+    let block = chacha20_block(&key, 1, [0x0900_0000, 0x4a00_0000, 0]);
+    assert_eq!(
+        hex(&block),
+        "10f1e7e4d13b5915500fdd1fa32071c4c7d1f4c733c068030422aa9ac3d46c4e\
+         d2826446079faa0914c2d705d98b02a2b5129cd1de164eb9cbd083e8a2503c4e"
+    );
+    let block = chacha20_block(&[0; 32], 0, [0; 3]);
+    assert_eq!(
+        hex(&block),
+        "76b8e0ada0f13d90405d6ae55386bd28bdd219b8a08ded1aa836efcc8b770dc7\
+         da41597c5157488d7724e03fb8d84a376a43b8f41518a11cc387b669b2ee6586"
+    );
+}
+
+fn blake2s(key: Option<&[u8; 32]>, data: &[u8]) -> String {
+    let mut hash = key.map_or_else(Blake2s::new, Blake2s::keyed);
+    hash.update(data);
+    hex(&hash.finalize())
+}
+
+/// RFC 7693 appendix B ("abc"), and three more made with Python's
+/// `hashlib.blake2s`: empty, and keyed over one byte and over 200.
+#[test]
+fn blake2s_matches_the_rfc() {
+    assert_eq!(
+        blake2s(None, b"abc"),
+        "508c5e8c327c14e2e1a72ba34eeb452f37458b209ed63a294d999b4c86675982"
+    );
+    assert_eq!(
+        blake2s(None, b""),
+        "69217a3079908094e11121d042354a7c1f55b6482ca1a51e1b250dfd1ed0eef9"
+    );
+    let key: [u8; 32] = core::array::from_fn(|i| i as u8);
+    let data: Vec<u8> = (0..200).map(|i| i as u8).collect();
+    assert_eq!(
+        blake2s(Some(&key), &data),
+        "13c88480a5d00d6c8c7ad2110d76a82d9b70f4fa6696d4e5dd42a066dcaf9920"
+    );
+    assert_eq!(
+        blake2s(Some(&key), &[1]),
+        "09bc37a9299f3c678db55bc9964eaae34f83b16a5dca296eb36c95a6837a5924"
+    );
+}
+
+proptest! {
+    /// However the input is cut into updates, the hash is the same.
+    #[test]
+    fn blake2s_does_not_depend_on_how_it_is_fed(
+        data in prop::collection::vec(any::<u8>(), 0..300),
+        cuts in prop::collection::vec(0usize..300, 0..6),
+        keyed in any::<bool>(),
+    ) {
+        let key = [7; 32];
+        let key = keyed.then_some(&key);
+        let whole = blake2s(key, &data);
+        let mut hash = key.map_or_else(Blake2s::new, Blake2s::keyed);
+        let mut cuts: Vec<usize> = cuts.into_iter().map(|c| c.min(data.len())).collect();
+        cuts.sort();
+        let mut at = 0;
+        for cut in cuts {
+            hash.update(&data[at..cut]);
+            at = cut;
+        }
+        hash.update(&data[at..]);
+        prop_assert_eq!(hex(&hash.finalize()), whole);
+    }
+}
+
+fn no_fresh(_: &Entropy) {}
+
+/// A generator seeded from `seed`, as a trusted source would.
+fn seeded(seed: &[u8; 32]) -> Entropy {
+    let entropy = Entropy::new();
+    entropy.mix(quality::CPU_SEED, seed, SEED_BITS);
+    entropy
+}
+
+#[test]
+fn an_unseeded_generator_refuses_unless_weak_output_is_allowed() {
+    let entropy = Entropy::new();
+    entropy.mix(quality::TIMING, &[1, 2, 3], 0);
+    assert_eq!(entropy.read(0, 0, false, no_fresh), Err(quality::TIMING));
+    let (bytes, word) = entropy.read(0, 0, true, no_fresh).expect("weak output allowed");
+    assert_ne!(bytes, [0; BYTES]);
+    assert_eq!(word & quality::SEEDED, 0, "weak output says it is weak");
+    let totals = entropy.totals();
+    assert_eq!((totals.refused, totals.weak, totals.reads), (1, 1, 1));
+}
+
+#[test]
+fn credit_seeds_at_256_bits_and_stays() {
+    let entropy = Entropy::new();
+    entropy.mix(quality::FIRMWARE, &[9; 16], 128);
+    assert!(!entropy.seeded());
+    // A source cannot vouch for more than eight bits a byte.
+    entropy.mix(quality::DEVICE_TREE, &[9; 8], 1000);
+    assert!(!entropy.seeded(), "8 bytes gave more than 64 bits");
+    entropy.mix(quality::CPU_GENERATOR, &[9; 8], 64);
+    assert!(entropy.seeded());
+    let want = quality::SEEDED | quality::FIRMWARE | quality::DEVICE_TREE | quality::CPU_GENERATOR;
+    assert_eq!(entropy.quality(), want);
+    let (_, word) = entropy.read(3, 0, false, no_fresh).expect("seeded");
+    // The read's own reseed adds the time.
+    assert_eq!(word, want | quality::TIMING);
+    entropy.reseed(1);
+    assert!(entropy.seeded(), "a reseed with no credit does not unseed");
+    assert_eq!(entropy.totals().credited, 256);
+}
+
+#[test]
+fn uncredited_input_never_seeds() {
+    let entropy = Entropy::new();
+    for _ in 0..100 {
+        entropy.mix(quality::UNCREDITED, &[0xaa; 32], 0);
+        entropy.mix(quality::TIMING, &[0xbb; 8], 0);
+    }
+    entropy.reseed(5);
+    assert!(!entropy.seeded());
+}
+
+#[test]
+fn the_same_inputs_give_the_same_output_and_any_other_input_another() {
+    let read = |entropy: &Entropy| entropy.read(0, 0, true, no_fresh).expect("read").0;
+    let (a, b) = (seeded(&[1; 32]), seeded(&[1; 32]));
+    assert_eq!(read(&a), read(&b), "the generator is a function of its inputs");
+    let c = seeded(&[2; 32]);
+    assert_ne!(read(&c), read(&seeded(&[1; 32])));
+    // An input with no credit still changes what comes out.
+    let d = seeded(&[1; 32]);
+    d.mix(quality::UNCREDITED, &[0], 0);
+    assert_ne!(read(&d), read(&seeded(&[1; 32])));
+    // The same bytes from another source, or cut differently, are another
+    // input.
+    let e = Entropy::new();
+    e.mix(quality::FIRMWARE, &[1; 32], SEED_BITS);
+    assert_ne!(read(&e), read(&seeded(&[1; 32])));
+    let (f, g) = (Entropy::new(), Entropy::new());
+    f.mix(quality::TIMING, &[1, 2], 0);
+    f.mix(quality::TIMING, &[3], 0);
+    g.mix(quality::TIMING, &[1], 0);
+    g.mix(quality::TIMING, &[2, 3], 0);
+    assert_ne!(read(&f), read(&g));
+}
+
+#[test]
+fn cores_and_reads_never_repeat() {
+    let entropy = seeded(&[3; 32]);
+    let mut seen = std::collections::HashSet::new();
+    for round in 0..50 {
+        for core in 0..4 {
+            let (bytes, _) = entropy.read(core, round, false, no_fresh).expect("seeded");
+            assert!(seen.insert(bytes), "an output came twice");
+        }
+    }
+    let totals = entropy.totals();
+    assert_eq!(totals.reads, 200);
+    assert_eq!(totals.rekeys, 4, "a core takes the shared lock once a base key");
+}
+
+/// Fast key erasure: the key that made an output is gone when the output is
+/// handed over, and the key that is left does not give it.
+#[test]
+fn the_key_is_erased_by_every_read() {
+    let entropy = seeded(&[4; 32]);
+    entropy.read(0, 0, false, no_fresh).expect("seeded");
+    let before = entropy.key_of(0);
+    let (out, _) = entropy.read(0, 0, false, no_fresh).expect("seeded");
+    let after = entropy.key_of(0);
+    assert_ne!(before, after);
+    assert_ne!(out, after);
+    // The output was the second half of the old key's block, and the new key
+    // its first half.
+    let block = chacha20_block(&before, 0, [0; 3]);
+    assert_eq!((&block[..32], &block[32..]), (&after[..], &out[..]));
+    assert!(!chacha20_block(&after, 0, [0; 3]).windows(32).any(|w| w == out));
+}
+
+#[test]
+fn a_reseed_is_done_when_due_by_one_reader_and_rekeys_every_core() {
+    let entropy = seeded(&[5; 32]);
+    let fresh = std::cell::Cell::new(0);
+    let read = |core, now| {
+        entropy
+            .read(core, now, false, |e| {
+                fresh.set(fresh.get() + 1);
+                e.mix(quality::CPU_SEED, &[fresh.get() as u8; 32], 256);
+            })
+            .expect("seeded")
+            .0
+    };
+    // The first read reseeds; no other does until the first interval is over.
+    read(0, 1000);
+    read(1, 2000);
+    read(0, RESEED_FIRST_NS);
+    assert_eq!(fresh.get(), 1);
+    read(1, 1000 + RESEED_FIRST_NS);
+    assert_eq!(fresh.get(), 2);
+    let rekeys = entropy.totals().rekeys;
+    read(0, 1001 + RESEED_FIRST_NS);
+    assert_eq!(entropy.totals().rekeys, rekeys + 1, "core 0 took the new base key");
+    // Later the interval is the full one.
+    let late = 10 * RESEED_NS;
+    read(0, late);
+    assert_eq!(fresh.get(), 3);
+    read(0, late + RESEED_NS - 1);
+    assert_eq!(fresh.get(), 3);
+    read(0, late + RESEED_NS);
+    assert_eq!(fresh.get(), 4);
+}
+
+/// A reseed from a pool the attacker knows all of leaves the output unknown
+/// to them: the old base key goes into the new one.
+#[test]
+fn a_reseed_keeps_what_the_base_key_had() {
+    let (a, b) = (seeded(&[6; 32]), seeded(&[7; 32]));
+    for entropy in [&a, &b] {
+        // The pools are now alike: both start again from their own seed, so
+        // make them alike by force of a second, known, seeding.
+        entropy.read(0, 0, false, no_fresh).expect("seeded");
+    }
+    a.reseed(99);
+    b.reseed(99);
+    assert_ne!(
+        a.read(0, 100, false, no_fresh).expect("seeded").0,
+        b.read(0, 100, false, no_fresh).expect("seeded").0
+    );
+}
+
+/// Not a proof of anything: a generator that is badly broken (a stuck bit, a
+/// short cycle, a repeated block) fails these, and one that is subtly weak
+/// passes. The input is fixed, so the test cannot flake.
+#[test]
+fn output_passes_monobit_and_chi_square() {
+    let entropy = seeded(&[8; 32]);
+    let mut counts = [0u64; 256];
+    let mut ones = 0u64;
+    const READS: u64 = 2048;
+    for i in 0..READS {
+        let (bytes, _) = entropy.read((i % 3) as usize, i, false, no_fresh).expect("seeded");
+        for byte in bytes {
+            counts[byte as usize] += 1;
+            ones += u64::from(byte.count_ones());
+        }
+    }
+    let bytes = READS * BYTES as u64;
+    let bits = (8 * bytes) as f64;
+    // Within four standard deviations of half.
+    assert!((ones as f64 - bits / 2.0).abs() < 4.0 * bits.sqrt() / 2.0, "{ones} ones in {bits} bits");
+    let expected = bytes as f64 / 256.0;
+    let chi: f64 = counts.iter().map(|&c| (c as f64 - expected).powi(2) / expected).sum();
+    // 255 degrees of freedom: mean 255, standard deviation about 22.6.
+    assert!((160.0..350.0).contains(&chi), "chi-square {chi}");
+}
+
+const ENTROPY: u64 = 0;
+const CLOCK: u64 = 1;
+const READ_ONLY: u64 = 2;
+const WRITE_ONLY: u64 = 3;
+const CLOCK_READ_ONLY: u64 = 4;
+
+/// A program holding the generator with every right, the clock with read and
+/// write, and weaker capabilities to each.
+fn world() -> (Rig, usize) {
+    let mut rig = Rig::new(1024);
+    let entropy = rig.service(Service::Entropy);
+    let clock = rig.service(Service::WallClock);
+    let budget = rig.budget(64);
+    let p = rig.spawn(
+        &[
+            (entropy, rights::READ | rights::WRITE | rights::CONTROL),
+            (clock, rights::READ | rights::WRITE),
+            (entropy, rights::READ),
+            (entropy, rights::WRITE),
+            (clock, rights::READ),
+        ],
+        budget,
+    );
+    (rig, p)
+}
+
+fn add(length: u64, credit: u64) -> u64 {
+    length | credit << abi::entropy::CREDIT_SHIFT
+}
+
+#[test]
+fn entropy_read_needs_the_capability_the_right_and_a_seed() {
+    let (mut rig, p) = world();
+    assert_eq!(rig.call(p, call::ENTROPY_READ, [9, 0, 0, 0]), failed(status::NO_CAPABILITY));
+    assert_eq!(rig.call(p, call::ENTROPY_READ, [CLOCK, 0, 0, 0]), failed(status::NO_CAPABILITY));
+    assert_eq!(
+        rig.call(p, call::ENTROPY_READ, [BUDGET_SLOT as u64, 0, 0, 0]),
+        failed(status::NO_CAPABILITY)
+    );
+    assert_eq!(rig.call(p, call::ENTROPY_READ, [WRITE_ONLY, 0, 0, 0]), failed(status::NOT_PERMITTED));
+    assert_eq!(rig.call(p, call::ENTROPY_READ, [ENTROPY, 2, 0, 0]), failed(status::INVALID));
+    // Not seeded: refused, with the quality word, and no bytes.
+    let Outcome::Reply([refused, word, _]) = rig.call(p, call::ENTROPY_READ, [READ_ONLY, 0, 0, 0])
+    else {
+        panic!("the call waited");
+    };
+    assert_eq!((refused, word & quality::SEEDED), (status::NOT_READY, 0));
+    assert_eq!(rig.answer(p)[2..], [0; 6]);
+    // Weak output, if asked for.
+    let weak = rig.ok(p, call::ENTROPY_READ, [READ_ONLY, abi::entropy::ALLOW_WEAK, 0, 0]);
+    assert_eq!(weak[1] & quality::SEEDED, 0);
+    assert_ne!(rig.answer(p)[2..6], [0; 4]);
+    assert_eq!(rig.answer(p)[6..], [0; 2]);
+    rig.check();
+}
+
+#[test]
+fn entropy_add_mixes_and_credits_only_with_control() {
+    let (mut rig, p) = world();
+    let words = |length, credit| [0, add(length, credit), 1, 2, 3, 4, 0, 0];
+    let call = |rig: &mut Rig, slot, length, credit| {
+        let mut args = words(length, credit);
+        args[0] = slot;
+        rig.call8(p, call::ENTROPY_ADD, args)
+    };
+    assert_eq!(call(&mut rig, READ_ONLY, 32, 0), failed(status::NOT_PERMITTED));
+    assert_eq!(call(&mut rig, WRITE_ONLY, 32, 1), failed(status::NOT_PERMITTED));
+    assert_eq!(call(&mut rig, CLOCK, 32, 0), failed(status::NO_CAPABILITY));
+    assert_eq!(call(&mut rig, ENTROPY, 33, 0), failed(status::INVALID));
+    assert_eq!(call(&mut rig, ENTROPY, 4, 33), failed(status::INVALID));
+    // Without credit anyone with the write right may add, and it does not seed.
+    for _ in 0..20 {
+        assert_eq!(call(&mut rig, WRITE_ONLY, 32, 0), failed(status::OK));
+    }
+    assert!(!rig.scheduler.entropy().seeded());
+    assert_eq!(rig.call(p, call::ENTROPY_READ, [ENTROPY, 0, 0, 0]), Outcome::Reply([status::NOT_READY, quality::UNCREDITED | quality::TIMING, 0]));
+    // With it, 32 bytes seed.
+    assert_eq!(call(&mut rig, ENTROPY, 32, 256), failed(status::OK));
+    let read = rig.ok(p, call::ENTROPY_READ, [READ_ONLY, 0, 0, 0]);
+    assert_eq!(read[1], quality::SEEDED | quality::DRIVER | quality::UNCREDITED | quality::TIMING);
+    let first = rig.answer(p);
+    rig.ok(p, call::ENTROPY_READ, [READ_ONLY, 0, 0, 0]);
+    assert_ne!(first[2..6], rig.answer(p)[2..6]);
+    rig.check();
+}
+
+#[test]
+fn a_derived_capability_has_no_more_than_it_kept() {
+    let (mut rig, p) = world();
+    let [_, reader, _] = rig.ok(p, call::DERIVE, [ENTROPY, rights::READ, 0, 0]);
+    let mut args = [reader, add(8, 0), 0, 0, 0, 0, 0, 0];
+    assert_eq!(rig.call8(p, call::ENTROPY_ADD, args), failed(status::NOT_PERMITTED));
+    args[0] = ENTROPY;
+    assert_eq!(rig.call8(p, call::ENTROPY_ADD, args), failed(status::OK));
+    rig.ok(p, call::ENTROPY_READ, [reader, abi::entropy::ALLOW_WEAK, 0, 0]);
+    // Deleting and revoking a service capability frees nothing of the kernel's.
+    rig.ok(p, call::DELETE, [reader, 0, 0, 0]);
+    rig.ok(p, call::REVOKE, [ENTROPY, 0, 0, 0]);
+    rig.ok(p, call::DELETE, [ENTROPY, 0, 0, 0]);
+    rig.ok(p, call::ENTROPY_READ, [READ_ONLY, abi::entropy::ALLOW_WEAK, 0, 0]);
+    rig.check();
+}
+
+#[test]
+fn the_wall_clock_follows_the_monotonic_clock_until_it_is_set() {
+    let (mut rig, p) = world();
+    assert_eq!(rig.call(p, call::TIME_READ, [CLOCK, 0, 0, 0]), failed(status::NOT_READY));
+    assert_eq!(rig.call(p, call::TIME_READ, [ENTROPY, 0, 0, 0]), failed(status::NO_CAPABILITY));
+    rig.advance(5_000);
+    let [_, now, _] = rig.ok(p, call::CLOCK, [0; 4]);
+    let boot = EARLIEST + 1_000_000_000;
+    assert!(rig.scheduler.wall_clock().start(source::PL031, boot + now, now));
+    rig.ok(p, call::TIME_READ, [CLOCK_READ_ONLY, 0, 0, 0]);
+    let [_, wall, monotonic, info, at_boot, ..] = rig.answer(p);
+    assert_eq!((wall - monotonic, info, at_boot), (boot, source::PL031, boot));
+    rig.advance(7_000_000);
+    rig.ok(p, call::TIME_READ, [CLOCK, 0, 0, 0]);
+    let later = rig.answer(p);
+    assert_eq!(later[1] - wall, later[2] - monotonic, "both clocks moved alike");
+    assert!(later[2] - monotonic >= 7_000_000);
+
+    // Setting needs the write right, and a time that can be.
+    let next = boot + 3_600_000_000_000;
+    assert_eq!(rig.call(p, call::TIME_SET, [CLOCK_READ_ONLY, next, 0, 0]), failed(status::NOT_PERMITTED));
+    assert_eq!(rig.call(p, call::TIME_SET, [READ_ONLY, next, 0, 0]), failed(status::NO_CAPABILITY));
+    assert_eq!(rig.call(p, call::TIME_SET, [CLOCK, EARLIEST - 1, 0, 0]), failed(status::INVALID));
+    rig.ok(p, call::TIME_SET, [CLOCK, next, 0, 0]);
+    rig.ok(p, call::TIME_READ, [CLOCK_READ_ONLY, 0, 0, 0]);
+    let [_, wall, monotonic, info, at_boot, ..] = rig.answer(p);
+    assert!(wall >= next && wall - next < 1_000_000, "set, and a little later");
+    assert_eq!(info, source::SET | 1 << abi::time::STEPS_SHIFT);
+    assert_eq!(at_boot, wall - monotonic);
+    // The clock can be put back, which counts as another step; the monotonic
+    // clock does not notice.
+    rig.ok(p, call::TIME_SET, [CLOCK, boot, 0, 0]);
+    rig.ok(p, call::TIME_READ, [CLOCK, 0, 0, 0]);
+    let back = rig.answer(p);
+    assert!(back[1] < wall && back[2] >= monotonic);
+    assert_eq!(back[3] >> abi::time::STEPS_SHIFT, 2);
+    assert_eq!(rig.scheduler.wall_clock().reads(), 4);
+    rig.check();
+}
+
+#[test]
+fn a_clock_that_lost_its_battery_is_no_clock() {
+    let clock = WallClock::new();
+    assert!(!clock.start(source::CMOS, 946_684_800_000_000_000, 5));
+    assert_eq!(clock.read(10), None);
+    assert!(clock.start(source::CMOS, EARLIEST, 5));
+    assert_eq!(clock.read(10).map(|r| r.wall), Some(EARLIEST + 5));
+}
+
+fn civil(year: u32, month: u32, day: u32, hour: u32, minute: u32, second: u32) -> Option<u64> {
+    Civil { year, month, day, hour, minute, second }.unix_seconds()
+}
+
+/// The expected values are Python's `calendar.timegm`.
+#[test]
+fn civil_dates_become_unix_seconds() {
+    assert_eq!(civil(1970, 1, 1, 0, 0, 0), Some(0));
+    assert_eq!(civil(2000, 3, 1, 0, 0, 0), Some(951_868_800));
+    assert_eq!(civil(2024, 2, 29, 12, 34, 56), Some(1_709_210_096));
+    assert_eq!(civil(2026, 12, 15, 8, 0, 0), Some(1_797_321_600));
+    assert_eq!(civil(2100, 3, 1, 0, 0, 0), Some(4_107_542_400));
+    assert_eq!(civil(9999, 12, 31, 23, 59, 59), Some(253_402_300_799));
+    assert_eq!(civil(2024, 1, 1, 0, 0, 0).map(|s| s * 1_000_000_000), Some(EARLIEST));
+    // A leap second reads as the second before it.
+    assert_eq!(civil(2016, 12, 31, 23, 59, 60), civil(2016, 12, 31, 23, 59, 59));
+    for bad in [
+        civil(1969, 12, 31, 0, 0, 0),
+        civil(2023, 2, 29, 0, 0, 0),
+        civil(2100, 2, 29, 0, 0, 0),
+        civil(2024, 13, 1, 0, 0, 0),
+        civil(2024, 0, 1, 0, 0, 0),
+        civil(2024, 4, 31, 0, 0, 0),
+        civil(2024, 4, 0, 0, 0, 0),
+        civil(2024, 4, 1, 24, 0, 0),
+        civil(2024, 4, 1, 0, 60, 0),
+        civil(2024, 4, 1, 0, 0, 61),
+    ] {
+        assert_eq!(bad, None);
+    }
+}
+
+proptest! {
+    /// Against counting the days one year and one month at a time.
+    #[test]
+    fn civil_dates_agree_with_counting(
+        year in 1970u32..2400, month in 1u32..=12, day in 1u32..=28,
+        hour in 0u32..24, minute in 0u32..60, second in 0u32..60,
+    ) {
+        let leap = |y: u32| y % 4 == 0 && (y % 100 != 0 || y % 400 == 0);
+        let mut days = 0u64;
+        for y in 1970..year {
+            days += if leap(y) { 366 } else { 365 };
+        }
+        for m in 1..month {
+            days += match m {
+                2 => if leap(year) { 29 } else { 28 },
+                4 | 6 | 9 | 11 => 30,
+                _ => 31,
+            };
+        }
+        days += u64::from(day - 1);
+        let want = days * 86_400 + u64::from(hour * 3600 + minute * 60 + second);
+        prop_assert_eq!(civil(year, month, day, hour, minute, second), Some(want));
+    }
+}

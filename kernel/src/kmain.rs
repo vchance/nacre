@@ -35,7 +35,7 @@ mod programs {
     pub const IMAGES: [(&str, &[u8]); 1] = [("scale", program!("scale"))];
     /// The tests' programs.
     #[cfg(not(any(feature = "shell", feature = "scale")))]
-    pub const IMAGES: [(&str, &[u8]); 14] = [
+    pub const IMAGES: [(&str, &[u8]); 15] = [
         ("producer", program!("producer")),
         ("consumer", program!("consumer")),
         ("spinner", program!("spinner")),
@@ -50,6 +50,7 @@ mod programs {
         ("serial", program!("serial")),
         ("lazy", program!("lazy")),
         ("stubborn", program!("stubborn")),
+        ("random", program!("random")),
     ];
     /// The console, the shell and what it can run (docs/terminal.md). The
     /// root task starts the shell when there is one.
@@ -90,6 +91,7 @@ pub fn kmain() -> ! {
     window::init(cores);
     irq::init(cores);
     process::init(&SCHEDULER, cores);
+    crate::services::init(&SCHEDULER, cores);
     let held = percore::slice(cores, |_| HeldStack::new());
     let _ = writeln!(arch::Console, "{cores} cores running");
     // The window needs this core's number, so no sooner.
@@ -139,6 +141,7 @@ pub fn kmain() -> ! {
         );
     }
     report_lock(metrics);
+    crate::services::report(&SCHEDULER);
     SCHEDULER.clear();
     process::report_idle(&mut arch::Console);
     assert_eq!(frames::free_count(), before, "a program's memory leaked");
@@ -220,9 +223,10 @@ pub fn secondary(core: usize) -> ! {
 /// (docs/devices.md), and a budget of all the memory that is free.
 fn start_root(scheduler: &Scheduler) {
     use abi::boot::{
-        CONTROL_SLOT, ENTRY_WORDS, HEADER_WORDS, IMAGE_SLOTS, INFO_SLOT, MAGIC, MAX_IMAGES,
-        SCREEN_WORD,
+        CLOCK_SLOT, CONTROL_SLOT, ENTROPY_SLOT, ENTRY_WORDS, HEADER_WORDS, IMAGE_SLOTS, INFO_SLOT,
+        MAGIC, MAX_IMAGES, SCREEN_WORD, SEED_SLOT,
     };
+    use nacre_core::object::Service;
     // With the shell, the root task also gets the device tree, if the machine
     // has one, as if it were an image: it finds the serial port in it.
     #[cfg(feature = "shell")]
@@ -241,15 +245,18 @@ fn start_root(scheduler: &Scheduler) {
     // A machine without a tree has one entry fewer.
     let count = images.iter().filter(|(_, image)| !image.is_empty()).count();
     const _: () = assert!(COUNT <= MAX_IMAGES);
-    const _: () = assert!(INFO_SLOT == 0 && CONTROL_SLOT == 1 && IMAGE_SLOTS == 2);
+    const _: () = assert!(INFO_SLOT == 0 && CONTROL_SLOT == 1 && IMAGE_SLOTS == 5);
+    const _: () = assert!(ENTROPY_SLOT == 2 && CLOCK_SLOT == 3 && SEED_SLOT == 4);
 
     let mut info = [0u64; HEADER_WORDS + COUNT * ENTRY_WORDS];
     info[..SCREEN_WORD].copy_from_slice(&[MAGIC, kmain as *const () as u64, count as u64]);
     if let Some(screen) = arch::screen_for_programs() {
         info[SCREEN_WORD..HEADER_WORDS].copy_from_slice(&screen);
     }
-    // The information is in slot 0, the device control in slot 1, and the
-    // images it lists in the slots from 2 upwards.
+    // The information is in slot 0, the device control in slot 1, the random
+    // number generator, the wall clock and the boot seed in slots 2 to 4
+    // (docs/entropy-and-time.md), and the images it lists in the slots from 5
+    // upwards.
     for (i, (name, image)) in images.iter().take(count).enumerate() {
         let [low, high] = abi::pack_name(name);
         let entry = HEADER_WORDS + i * ENTRY_WORDS;
@@ -271,8 +278,19 @@ fn start_root(scheduler: &Scheduler) {
             // The authority to ask for devices: there is one.
             return scheduler.create(Object::DeviceControl);
         }
+        if slot == ENTROPY_SLOT {
+            return scheduler.create(Object::Service(Service::Entropy));
+        }
+        if slot == CLOCK_SLOT {
+            return scheduler.create(Object::Service(Service::WallClock));
+        }
+        let seed;
         let bytes: &[u8] = match slot {
             INFO_SLOT => &bytes,
+            SEED_SLOT => {
+                seed = crate::services::boot_seed(scheduler);
+                &seed
+            }
             // An entry with nothing in it is not listed; its slot holds
             // a page of zeroes, so that there is no hole.
             _ => Some(images[slot - IMAGE_SLOTS].1).filter(|b| !b.is_empty()).unwrap_or(&[0]),
@@ -281,7 +299,12 @@ fn start_root(scheduler: &Scheduler) {
         scheduler.create(object)
     });
     let capabilities: [(ObjectId, Rights, u64); COUNT + IMAGE_SLOTS] = core::array::from_fn(|slot| {
-        let rights = if slot == CONTROL_SLOT { rights::CONTROL } else { rights::READ };
+        let rights = match slot {
+            CONTROL_SLOT => rights::CONTROL,
+            ENTROPY_SLOT => rights::READ | rights::WRITE | rights::CONTROL,
+            CLOCK_SLOT => rights::READ | rights::WRITE,
+            _ => rights::READ,
+        };
         (handles[slot].id(), rights, 0)
     });
     // After the boot objects, which took their frames from the pool.

@@ -54,8 +54,9 @@ Searched `kernel/` and `core/`, 2026-12-15:
 Does not exist: any write to `IA32_SPEC_CTRL` or `IA32_PRED_CMD`, VERW, a
 return-stack fill, a branch-history clear, SSBD or SSBS handling, any firmware
 workaround call, index masking on capability lookups, trust groups, any notion
-of sibling threads (x86-64 starts every processor the ACPI MADT lists), an
-entropy source. Nothing restricts the clock registers: `CR4.TSD` is not set,
+of sibling threads (x86-64 starts every processor the ACPI MADT lists).
+An entropy source exists since ABI 3.1 (docs/entropy-and-time.md) and nothing
+uses it yet (section 4.4). Nothing restricts the clock registers: `CR4.TSD` is not set,
 so x86-64 programs can read the time-stamp counter, and `CNTKCTL_EL1` is left
 as firmware set it. The same-core IPC fast path switches domains with no
 barrier.
@@ -108,7 +109,7 @@ second group is created and stay on.
 | **Meltdown** (rogue data cache load) | **Refuse to boot (built)** | `RDCL_NO`, or AMD or Hygon, or an Intel CPU that does not speculate; else panic. No page-table isolation | None | [2], code |
 | **L1TF** | By construction | The kernel is no hypervisor. On bare metal the attack needs a not-present entry that points at cached memory; every CPU the Meltdown refusal accepts is outside Linux's affected list (AMD; `RDCL_NO`; family below 6; the in-order Atoms **(unverified that the kernel's five models are the named families)**). Rule kept anyway: a not-present entry is all zeroes | None | [9] |
 | **MDS, TAA, MMIO stale data, RFDS** (Intel), **TSA** (AMD) | By code at exit †; refuse a second group without the microcode | One mechanism: VERW before every return to a program, on cores that report the class and the fix (`MD_CLEAR`; `FB_CLEAR`; `RFDS_CLEAR`, bit 28; AMD's bit **(unverified)**). Not affected when the core says so (`MDS_NO` bit 5, `TAA_NO` bit 8, `RFDS_NO` bit 27, the three MMIO bits 13 to 15). TAA where `TSX_CTRL` exists: turn TSX off instead. MDS, TAA and MMIO cross sibling threads and VERW does not stop that: SMT off (section 5). RFDS is on efficiency cores, which have no SMT. Narrowing VERW from every exit to group switches is an optimisation to take only with review | VERW an exit; no figure in the Linux or Intel pages read **(unverified)** | [10][11][12][13][14][15] |
-| **SRBDS** (RDRAND and RDSEED values read from another core) | By code when an entropy source exists | On affected CPUs require `SRBDS_CTRL` (CPUID.7.0.EDX[9]) and leave the microcode's serialisation on; without it, do not seed from RDRAND alone | Slower RDRAND | [16] |
+| **SRBDS** (RDRAND and RDSEED values read from another core) | By code; **not built**, though the entropy source now is (section 4.4) | On affected CPUs require `SRBDS_CTRL` (CPUID.7.0.EDX[9]) and leave the microcode's serialisation on; without it, do not seed from RDRAND alone | Slower RDRAND | [16] |
 | **Retbleed** | Intel: by construction of the v2 answer. AMD: by code at entry †, or refuse | Intel's form is on Skylake-generation parts without enhanced IBRS, which the v2 row already refuses for a second group. AMD's is on families 0x15 to 0x17 (Zen 1 and 2): see the next row | As the next row | [4][5][17] |
 | **SRSO / Inception** (AMD families 0x17 and 0x19, Zen 1 to 4) | By code at entry †; refuse a second group without the microcode. Question 3 | IBPB at every entry, with the microcode that makes IBPB cover it; before Zen 4 also the return-stack fill. Linux's cheaper default, "safe RET", rewrites every kernel return through a thunk and needs a compiler option the Rust toolchain has only as unstable **(unverified)**; not taken (rule 4) | An IBPB on every system call and interrupt. This ends the 150 ns null call on these CPUs | [5][6][4] |
 | **GDS / Downfall** | By code, set once; else by code | Not affected with `GDS_NO`. With `GDS_CTRL`: the microcode's mitigation is on by default; leave `GDS_MITG_DIS` clear and set `GDS_MITG_LOCK`. With neither: leave AVX off in `XCR0`, which is what Linux does when told to force the mitigation | Slower gather instructions; without microcode, no AVX for programs | [18] |
@@ -141,6 +142,21 @@ control flow, not against speculation [27][28][29]. None is used by the
 kernel today and none is counted on in the tables. Pointer authentication and
 BTI in the kernel wait for a stable Rust option (ARCHITECTURE.md section 4).
 MTE remains a debugging aid.
+
+### 4.4 What needs entropy, and what has it
+
+The kernel has a random number generator and an entropy capability since ABI
+2.2 (docs/entropy-and-time.md). That note is the design; this is what of this
+note it touches. **None of the users is built.**
+
+| Use | State |
+|---|---|
+| Address-space randomisation of programs | Not built. The loader is `user::spawn`; it would draw from the spawner's entropy capability. It hinders an attacker who must guess addresses; it is no speculation barrier |
+| Randomisation of the kernel's own addresses | Not built. Less to gain with no kernel map of RAM |
+| Pointer-authentication keys (Arm) | Not built: the kernel does not enable pointer authentication (section 4.3). The five keys of each domain would come from the generator, and must not be made while it is unseeded |
+| Stack canaries, hash seeds | Not built; programs can draw their own |
+| **SRBDS** (section 4.1) | **Not built.** The generator seeds from `RDSEED` and `RDRAND` wherever CPUID lists them and they pass a sanity check. On an affected Intel CPU without the microcode, another core can sample those values. The check needs Linux's affected-model list, as the Meltdown refusal did. Until then such a machine reports "seeded" when an attacker on a sibling or another core may know the seed; where the firmware or a device tree also gave a seed, that one is not exposed this way |
+| The CPU's own random instructions, run by a program | Not restricted, and cannot be |
 
 ## 5. SMT
 

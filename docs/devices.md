@@ -131,6 +131,10 @@ the caller's to name: a taken one is `OCCUPIED`, one past the table `INVALID`.
 A driver for anything else needs its device added to the list
 (`kernel/src/arch/*/devices.rs`).
 
+The kernel reads two of these itself, once each, at boot, and never again: the
+PL031's time and the CMOS clock's (`docs/entropy-and-time.md` section 7). The
+PL031 can still be given out; the CMOS clock's ports are not on the list.
+
 **Capabilities.** A mapping of device memory is uncached (`Device-nGnRnE`;
 `PCD | PWT`; the screen on x86 is write-combining, through PAT entry 1), one
 object holds up to 64 MiB,, never executable, not zeroed and not charged; `WRITE` will not

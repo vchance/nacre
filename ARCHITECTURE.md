@@ -68,7 +68,9 @@ Built for two architectures, kept apart from the rest in `kernel/src/arch`:
 
 RISC-V is not planned: fast hardware is scarce, so performance claims would rest on emulation.
 
-Planned and not built: 2 MiB and 1 GiB mappings (4 KiB only today); an entropy source (RDRAND/RDSEED, FEAT_RNG, or a device); pointer authentication and BTI in the kernel, for which the Rust option is still unstable (docs/review-2026-12-15.md source 2); MTE as a debugging aid only.
+Built (docs/entropy-and-time.md): a random number generator seeded from RDSEED/RDRAND, FEAT_RNG, the UEFI generator and the device tree's seeds, which says so and refuses when a machine has none of them; and wall-clock time from the firmware, the CMOS clock or a PL031, read once at boot. Nothing in the kernel uses the random numbers yet.
+
+Planned and not built: 2 MiB and 1 GiB mappings (4 KiB only today); pointer authentication and BTI in the kernel, for which the Rust option is still unstable (docs/review-2026-12-15.md source 2); MTE as a debugging aid only.
 
 Hardware side channels are the subject of docs/speculation.md. What is built is one rule from it:
 
@@ -115,7 +117,7 @@ Kernel rules:
 
 - A **domain** is the unit of isolation: an address space, a capability table and a budget. "Sandbox" means a domain running untrusted code.
 - A capability is an index into the domain's table. Each entry holds an object reference and a rights mask. Capabilities cannot be forged and are never looked up by name.
-- Object types, kept few: memory object (of RAM or of device memory), address space, domain, thread, scheduling context, endpoint, reply object, notification, interrupt, I/O ports, and budget.
+- Object types, kept few: memory object (of RAM or of device memory), address space, domain, thread, scheduling context, endpoint, reply object, notification, interrupt, I/O ports, budget, and the kernel's two services, the random number generator and the wall clock (docs/entropy-and-time.md).
 - The first domain receives every capability at boot and hands them out according to its own table of programs (a signed manifest is planned, section 12). After that there is no privileged identity.
 
 **Revocation.** Two mechanisms:
@@ -160,7 +162,7 @@ The message layer is specified in [docs/ipc.md](docs/ipc.md), which replaces the
 
 **The stable interface is the `user` library, not the call numbers** (owner, 2026-12-15): raw numbers and argument layouts may change with any kernel, and a kernel-provided page of entry stubs comes later. Also decided then: the caller chooses the slot a new capability lands in, and a batched submission and completion queue for kernel operations is designed now and built with the limits work; `CALL` and `REPLY_RECEIVE` stay synchronous. Both are built as ABI 2.0 except the queue (`docs/queue.md`, a proposal); the caller-chosen slots are in the `abi` crate and `abi/CHANGELOG.md`.
 
-**Versioning.** Decided (owner, 2026-12-13), relaxed on 2026-12-15 as above: a `VERSION` system call returns a major and minor ABI version and a bitmap of optional features. The major version changes only when a call's meaning changes, and call numbers are never reused (as with the retired 2 and 3); the minor version grows when calls are added. Programs check once at start. Unknown calls return `INVALID`. The interface is defined once, in the `abi` crate, for the kernel and programs alike. Version 1.1 added the four thread calls (`THREAD_CREATE`, `THREAD_START`, `THREAD_EXIT`, `THREAD_STOP`, numbers 20 to 23), the `CONTROL` right and the `THREADS` feature bit (`docs/threads.md`). Version 1.2 added the five domain calls (numbers 24 to 28), the `EXECUTE` right, the `DOMAINS` feature bit and a domain argument to `THREAD_CREATE` (`docs/domains.md`); the last gives a meaning to a word that 1.1 ignored, as `docs/domains.md` section 3 has it, so a program that passed zero there must now pass `NO_SLOT`. Version 1.3 added the five device calls (numbers 29 to 33) and the `DEVICES` feature bit (`docs/devices.md`). Version 2.0 (owner, 2026-12-15) makes the `user` library, not the call numbers, the stable interface, and has the caller name the slot of every capability a call makes and the window a receive lands capabilities in, so the kernel never searches for a free slot (`docs/ipc.md` 4.4a, `abi/CHANGELOG.md`).
+**Versioning.** Decided (owner, 2026-12-13), relaxed on 2026-12-15 as above: a `VERSION` system call returns a major and minor ABI version and a bitmap of optional features. The major version changes only when a call's meaning changes, and call numbers are never reused (as with the retired 2 and 3); the minor version grows when calls are added. Programs check once at start. Unknown calls return `INVALID`. The interface is defined once, in the `abi` crate, for the kernel and programs alike. Version 1.1 added the four thread calls (`THREAD_CREATE`, `THREAD_START`, `THREAD_EXIT`, `THREAD_STOP`, numbers 20 to 23), the `CONTROL` right and the `THREADS` feature bit (`docs/threads.md`). Version 1.2 added the five domain calls (numbers 24 to 28), the `EXECUTE` right, the `DOMAINS` feature bit and a domain argument to `THREAD_CREATE` (`docs/domains.md`); the last gives a meaning to a word that 1.1 ignored, as `docs/domains.md` section 3 has it, so a program that passed zero there must now pass `NO_SLOT`. Version 1.3 added the five device calls (numbers 29 to 33) and the `DEVICES` feature bit (`docs/devices.md`). Version 2.0 (owner, 2026-12-15) makes the `user` library, not the call numbers, the stable interface, and has the caller name the slot of every capability a call makes and the window a receive lands capabilities in, so the kernel never searches for a free slot (`docs/ipc.md` 4.4a, `abi/CHANGELOG.md`). Version 3.1 added the entropy and wall-clock calls (numbers 39 to 42), `NOT_READY` and the `ENTROPY` and `WALL_CLOCK` feature bits (`docs/entropy-and-time.md`).
 
 **Typed messages.** Messages are fixed-layout Rust structs, validated on receipt with no parsing step. Interfaces carry a version hash checked at connection time. WASI interfaces, defined in WIT, are mapped onto these at the runtime boundary. I would not design a new schema language until two real services exist.
 
@@ -174,7 +176,7 @@ The message layer is specified in [docs/ipc.md](docs/ipc.md), which replaces the
 
 A DMA-capable device is handed out only behind an IOMMU the kernel controls (VT-d, AMD-Vi, SMMUv3), which confines it to memory its driver holds. Where the hardware has no IOMMU, a device may be named **trusted DMA** at boot, off by default and reported; its driver is then in the trusted base. That covers a VM with no virtual IOMMU and boards that have none. docs/iommu.md is the design; none of it is built, so today no disk or network device can be driven.
 
-Order: an entropy source and wall-clock time as capabilities first, then virtio-blk-pci and virtio-net-pci as ordinary PCI drivers, then real controllers (NVMe, a common Ethernet chip, xHCI for USB keyboards and storage).
+Order: an entropy source and wall-clock time as capabilities first (built, docs/entropy-and-time.md: the kernel has only the CPU's and the firmware's sources, and a driver for a hardware generator feeds it through a capability), then virtio-blk-pci and virtio-net-pci as ordinary PCI drivers, then real controllers (NVMe, a common Ethernet chip, xHCI for USB keyboards and storage).
 
 **Networking.** Proposal, unchanged in shape:
 
@@ -292,7 +294,7 @@ Order from here, each item the owner's decision of 2026-12-15 unless marked:
 | 4 | Caller-chosen slots; the operation queue designed | section 9 |
 | 5 | Reservations: budgets, admission, the driver band, then donation | docs/realtime.md stages 3 to 5 |
 | 6 | Trust groups, the boot checks and the barriers | docs/speculation.md section 8 |
-| 7 | Entropy and wall-clock time; the IOMMU; virtio-blk-pci and virtio-net-pci | section 10, docs/iommu.md |
+| 7 | Entropy and wall-clock time (built, docs/entropy-and-time.md); the IOMMU; virtio-blk-pci and virtio-net-pci | section 10, docs/iommu.md |
 | 8 | A measurement of release kernels on a many-core machine, and the write-up of domain ownership, before more locking | docs/locking.md |
 | 9 | Signed boot and a manifest as data | section 12 |
 | 10 | A file system, a network stack in a program, real device drivers, a second machine of each architecture | proposal; order open |

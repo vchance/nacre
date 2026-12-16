@@ -24,7 +24,8 @@ const CALLS: u32 = 50_000;
 /// The system calls it tries: everything but `EXIT` and `THREAD_EXIT`, which
 /// would end it (or, with no other thread, the program), and the two retired
 /// numbers (2 and 3), which it does try.
-// 2 and 3 are retired and 39 is past the end: they must return `INVALID`.
+// 2 and 3 are retired and 43 is past the end: they must return `INVALID`.
+// 39 to 42 are entropy and time: it holds neither capability.
 // 35 destroys budgets: those it splits, since the one it was given it may only
 // spend, so it cannot take itself away.
 // 34 sets fault handlers: on its children, whose threads then wait for an
@@ -32,10 +33,10 @@ const CALLS: u32 = 50_000;
 // 36 to 38 set priorities: its domain's ceiling is none, so it can set none.
 // 29 to 33 are the calls on devices: it has no device control and so no
 // interrupt either, and each must be refused.
-const NUMBERS: [u64; 38] = [
+const NUMBERS: [u64; 42] = [
     0, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 23, 24, 25, 26,
     27, 28, 29, 30, 31, 32, 33, 34, 35, 36,
-    37, 38, 39,
+    37, 38, 39, 40, 41, 42, 43,
 ];
 const DOMAIN_CREATE: u64 = abi::call::DOMAIN_CREATE;
 const DOMAIN_GIVE: u64 = abi::call::DOMAIN_GIVE;

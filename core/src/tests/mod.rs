@@ -26,6 +26,7 @@ mod records;
 mod reply;
 mod revoke;
 mod scheduler;
+mod services;
 mod slots;
 mod shared;
 mod space;

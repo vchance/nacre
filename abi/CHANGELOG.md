@@ -7,6 +7,41 @@ meaning of an argument, a result or a status bumps the major version; one that
 adds a call or a feature bit bumps the minor version. `call::VERSION` reports
 both. Call numbers are never reused.
 
+## 3.1 (2026-12-15): entropy and wall-clock time
+
+Why: the first two devices of the plan (`ARCHITECTURE.md` sections 10 and 16
+item 7). Nothing could get a random number or the date. Design, threat model
+and what is not built: `docs/entropy-and-time.md`.
+
+Added, nothing existing changes meaning:
+
+| call | arguments | results |
+|---|---|---|
+| 39 `ENTROPY_READ` | entropy, flags | quality, then 32 bytes as four words |
+| 40 `ENTROPY_ADD` | entropy, length \| credit << 32, four words | none |
+| 41 `TIME_READ` | clock | wall, monotonic, info, boot |
+| 42 `TIME_SET` | clock, wall | none |
+
+- `status::NOT_READY` (11): the generator is not seeded, or the machine has no
+  clock and none was set. Neither call waits.
+- `feature::ENTROPY` (64) and `feature::WALL_CLOCK` (128); `feature::ALL` is
+  now `0xff`.
+- `abi::entropy` (the `ALLOW_WEAK` flag, the quality word) and `abi::time`
+  (sources, `EARLIEST`).
+- No call reads or writes the caller's memory: bytes travel in argument and
+  result words. `user::entropy::fill` and `user::time::now` are the interface.
+
+Changed in `abi::boot` (the contract between a kernel image and the root task
+built into it, not a system call): the root task's slots 2 to 4 now hold the
+entropy capability (`ENTROPY_SLOT`), the wall clock (`CLOCK_SLOT`) and the boot
+seed (`SEED_SLOT`), and the images start at slot 5 (`IMAGE_SLOTS`, was 2). The
+boot information still says where each image is, so a root task that reads it
+needs no change.
+
+Programs that ran under 3.0 run unchanged. `user` asks for a kernel of at least
+its own minor version, so programs built against 3.1 do not start on a 3.0
+kernel, whether or not they use the new calls.
+
 ## 3.0 (2026-12-15): mappings without a limit, `DELETE` in steps
 
 Why: a domain held at most 24 mappings in a fixed array, and deleting a

@@ -37,7 +37,7 @@ fn system_calls_are_counted_by_number() {
 #[test]
 fn a_number_that_is_not_a_call_is_counted_as_unknown() {
     let (mut rig, p) = one();
-    for number in [39, 40, 99, call::RETIRED[0], u64::MAX] {
+    for number in [43, 44, 99, call::RETIRED[0], u64::MAX] {
         assert_eq!(
             rig.call(p, number, [0; 4]),
             Outcome::Reply([status::INVALID, 0, 0])

@@ -266,6 +266,12 @@ pub fn start_core(core: usize) {
     disarm_timer();
 }
 
+/// What `now_ns` read, or would have, when the time stamp counter read
+/// `cycles`: for a reading taken before the counter's rate was known.
+pub fn ns_of_cycles(cycles: u64) -> u64 {
+    scale(cycles, NANOSECONDS, TSC_HZ.load(Relaxed))
+}
+
 /// The time stamp counter, in nanoseconds since it started.
 pub fn now_ns() -> u64 {
     scale(timestamp(), NANOSECONDS, TSC_HZ.load(Relaxed))

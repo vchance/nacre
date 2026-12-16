@@ -134,6 +134,16 @@ pub type Slot = u16;
 /// The slot of an object not yet given one.
 pub const UNASSIGNED: Slot = Slot::MAX;
 
+/// The kernel's own services that are capabilities, by the slot their
+/// capabilities carry.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Service {
+    /// The random number generator: `ENTROPY_READ`, `ENTROPY_ADD`.
+    Entropy = 0,
+    /// The wall clock: `TIME_READ`, `TIME_SET`.
+    WallClock = 1,
+}
+
 pub enum Object<A: Arch> {
     /// A meeting point: a sender waits for a receiver, or the other way round.
     Endpoint(Slot),
@@ -168,6 +178,9 @@ pub enum Object<A: Arch> {
     },
     /// The authority to ask for devices: one, made at boot.
     DeviceControl,
+    /// A service of the kernel's own, made at boot and never destroyed
+    /// (`docs/entropy-and-time.md`). It has no state here: the scheduler has.
+    Service(Service),
     /// The registers of a device: `pages` pages at physical `base`, which are
     /// not RAM, so are never zeroed, charged or freed. `slot` is the claim
     /// that keeps anyone else from asking for them.
@@ -269,6 +282,7 @@ impl<A: Arch> Object<A> {
             Object::DeviceMemory { slot, .. } => (Kind::DeviceMemory, *slot),
             Object::Interrupt { slot, .. } => (Kind::Interrupt, *slot),
             Object::Ports { slot, .. } => (Kind::Ports, *slot),
+            Object::Service(which) => (Kind::Service, *which as Slot),
             _ => (Kind::Other, 0),
         }
     }
@@ -607,6 +621,7 @@ impl<A: Arch> Objects<A> {
                     | Object::Notification(_)
                     | Object::Reply(_)
                     | Object::DeviceControl
+                    | Object::Service(_)
                     | Object::DeviceMemory { .. }
                     | Object::Interrupt { .. }
                     | Object::Ports { .. }
