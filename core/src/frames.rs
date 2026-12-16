@@ -979,53 +979,302 @@ impl Reservation {
     }
 }
 
-/// Up to `PageList::MAX` sandbox frames, whose addresses are listed in one more
-/// frame, a kernel one. Owns them all, and frees them when dropped.
-pub struct PageList<A: Arch> {
-    list: Frame,
+/// Words in a frame: the most entries a frame of a [`PageTree`] can list.
+const WORDS: usize = PAGE / 8;
+/// The words of the root of a tree of more than one level that are not
+/// entries: how many pages it has, its ticket and the next tree, while it is on
+/// a list of trees being freed (`object`). The last three of the frame,
+/// whatever the fan.
+const KEPT: usize = 3;
+const KEPT_COUNT: usize = WORDS - 3;
+const KEPT_TICKET: usize = WORDS - 2;
+const KEPT_NEXT: usize = WORDS - 1;
+
+/// Word `index` of the kernel frame at `frame`, which a tree owns.
+fn word<A: Arch>(frame: usize, index: usize) -> usize {
+    assert!(index < WORDS && frame % PAGE == 0);
+    // SAFETY: a frame of a tree is a kernel frame that the tree owns, mapped
+    // at its linear address, and `index` is inside it (checked).
+    unsafe { (A::kernel_virt(frame) as *const usize).add(index).read() }
+}
+
+/// Writes word `index` of the kernel frame at `frame`, which a tree owns.
+fn set_word<A: Arch>(frame: usize, index: usize, value: usize) {
+    assert!(index < WORDS && frame % PAGE == 0);
+    // SAFETY: as in `word`; whoever holds the tree (by `&mut`, or by the lock
+    // of the list it is on) is the only one to write it.
+    unsafe { (A::kernel_virt(frame) as *mut usize).add(index).write(value) }
+}
+
+/// Sandbox frames, listed in a tree of kernel frames (`docs/limits.md` 4.1).
+/// Owns them all.
+///
+/// A frame of the tree has `fan` entries (512; a test may ask for fewer, so
+/// that a few pages make three levels). A tree of one level is one frame
+/// listing pages: up to `fan` of them. A tree of two levels is a root listing
+/// such frames, and one of three a root listing frames that list them; the
+/// root of those keeps `KEPT` entries back, so it has `fan - KEPT` children.
+/// The level is chosen when the tree is made, from how many pages it is to
+/// hold, and never changes.
+///
+/// Pages are added at the end (`extend`) and taken from the end (`free`), so
+/// the tree holds pages 0 to `len() - 1` at every moment, and a list frame is
+/// there exactly while a page under it is: `frames()` is what `cost` says for
+/// `len()` pages. Dropping it frees everything in one go; where a hold must
+/// stay bounded, `free` is called first, as often as it takes.
+pub struct PageTree<A: Arch> {
+    /// The root's address; below a page, the levels (two bits) and the log2
+    /// of the fan (above them).
+    root: usize,
     count: usize,
     machine: PhantomData<A>,
 }
 
-impl<A: Arch> PageList<A> {
-    pub const MAX: usize = PAGE / 8;
+impl<A: Arch> PageTree<A> {
+    /// The log2 of the entries a frame of a tree has, unless a test asks for
+    /// fewer.
+    pub const FAN_LOG: u32 = WORDS.trailing_zeros();
+    /// The most pages a tree of one level holds: what is freed in one hold.
+    pub const MAX: usize = WORDS;
+    /// The fewest entries a test may ask for: more than `KEPT`.
+    pub const MIN_FAN_LOG: u32 = 3;
 
-    /// `count` zeroed sandbox frames, or `None`, with nothing kept, if memory runs out.
+    /// The most pages a tree of `levels` levels holds.
+    pub const fn capacity(levels: usize, fan_log: u32) -> usize {
+        let fan = 1usize << fan_log;
+        match levels {
+            1 => fan,
+            2 => (fan - KEPT) * fan,
+            _ => (fan - KEPT) * fan * fan,
+        }
+    }
+
+    /// The most pages any tree holds: 509 GiB with the usual fan.
+    pub const fn most(fan_log: u32) -> usize {
+        Self::capacity(3, fan_log)
+    }
+
+    /// How many levels a tree for `count` pages has; `None` past `most`.
+    pub const fn levels_for(count: usize, fan_log: u32) -> Option<usize> {
+        let mut levels = 1;
+        while levels <= 3 {
+            if count <= Self::capacity(levels, fan_log) {
+                return Some(levels);
+            }
+            levels += 1;
+        }
+        None
+    }
+
+    /// The frames of the tree itself when a tree of `levels` holds `count`.
+    const fn list_frames(count: usize, levels: usize, fan_log: u32) -> usize {
+        match levels {
+            1 => 1,
+            2 => 1 + count.div_ceil(1 << fan_log),
+            _ => 1 + count.div_ceil(1 << (2 * fan_log)) + count.div_ceil(1 << fan_log),
+        }
+    }
+
+    /// What a memory object of `count` pages costs: the pages and the frames
+    /// that list them. `None` past `most`.
+    pub const fn cost(count: usize, fan_log: u32) -> Option<usize> {
+        match Self::levels_for(count, fan_log) {
+            Some(levels) => Some(count + Self::list_frames(count, levels, fan_log)),
+            None => None,
+        }
+    }
+
+    /// The frames a tree of `levels` levels holds when it has `count` pages.
+    pub const fn frames_of(count: usize, levels: usize, fan_log: u32) -> usize {
+        count + Self::list_frames(count, levels, fan_log)
+    }
+
+    /// `count` zeroed sandbox frames, or `None`, with nothing kept, if memory
+    /// runs out or `count` is past `most`. In one go.
     pub fn allocate(count: usize) -> Option<Self> {
-        let mut pages = Self::empty()?;
+        Self::allocate_with(count, Self::FAN_LOG)
+    }
+
+    /// As `allocate`, with frames of `1 << fan_log` entries.
+    pub fn allocate_with(count: usize, fan_log: u32) -> Option<Self> {
+        let mut pages = Self::empty(count, fan_log)?;
         pages.extend(count).then_some(pages)
     }
 
-    /// A list of no frames yet, or `None` if the kernel pool is out.
-    pub fn empty() -> Option<Self> {
-        Some(PageList {
-            list: A::kernel_frames().allocate::<A>()?,
+    /// A tree of no frames yet, to hold up to `count`; `None` if the kernel is
+    /// out of memory or `count` is past `most`.
+    pub fn empty(count: usize, fan_log: u32) -> Option<Self> {
+        assert!((Self::MIN_FAN_LOG..=Self::FAN_LOG).contains(&fan_log));
+        let levels = Self::levels_for(count, fan_log)?;
+        let root = A::kernel_frames().allocate::<A>()?;
+        let address = root.address();
+        // Kept by its address from here on, and freed when the tree is dropped.
+        core::mem::forget(root);
+        Some(PageTree {
+            root: address | levels | (fan_log as usize) << 2,
             count: 0,
             machine: PhantomData,
         })
     }
 
-    /// Takes and zeroes `more` frames, which the list then owns: at most `MAX`
-    /// in all. False if memory runs out; the list keeps what it got.
-    pub fn extend(&mut self, more: usize) -> bool {
-        assert!(self.count + more <= Self::MAX);
-        let frames = A::frames();
-        let list = A::kernel_virt(self.list.address()) as *mut usize;
-        let mut at = self.count;
-        let got = frames.claim_for(frames.cursor::<A>(), more, |address| {
-            // SAFETY: the list frame is the kernel's own, mapped, and `at`
-            // stays within it: at most `more` frames are claimed.
-            unsafe { list.add(at).write(address) };
-            at += 1;
-        });
-        // Zeroed before the list counts them, so that nothing reads one that
-        // is not.
-        while self.count < at {
-            // SAFETY: as above; written just now.
-            frames.zero::<A>(unsafe { list.add(self.count).read() });
-            self.count += 1;
+    fn root(&self) -> usize {
+        self.root & !(PAGE - 1)
+    }
+
+    /// How many levels it has: 1 to 3.
+    pub fn levels(&self) -> usize {
+        self.root & 3
+    }
+
+    fn fan_log(&self) -> u32 {
+        ((self.root & (PAGE - 1)) >> 2) as u32
+    }
+
+    fn fan(&self) -> usize {
+        1 << self.fan_log()
+    }
+
+    /// Whether freeing it is more than one hold may do (`free` in steps, or a
+    /// list of trees being freed): it has more than one level.
+    pub fn is_large(&self) -> bool {
+        self.levels() > 1
+    }
+
+    /// The most pages it can hold.
+    pub fn room(&self) -> usize {
+        Self::capacity(self.levels(), self.fan_log())
+    }
+
+    /// How many frames it holds: its pages and the frames that list them,
+    /// which is what `cost` says for `len()` pages in a tree of its levels.
+    pub fn frames(&self) -> usize {
+        self.count + Self::list_frames(self.count, self.levels(), self.fan_log())
+    }
+
+    /// The entry for page `index` in the frame `level` levels above the one
+    /// that lists it (0: the entry of the page itself).
+    fn entry(&self, index: usize, level: usize) -> usize {
+        let entry = index >> (self.fan_log() * level as u32);
+        if level + 1 == self.levels() {
+            // The root: `index` is within `room()`, so this is too.
+            entry
+        } else {
+            entry & (self.fan() - 1)
         }
-        got == more
+    }
+
+    /// The frame that lists page `index`, and the entry there; with `make`,
+    /// the frames on the way are taken if they are not there (they are not
+    /// exactly when `index` is the first page under them). `None` if one was
+    /// needed and the kernel is out of memory, or, without `make`, is not
+    /// there.
+    fn leaf(&mut self, index: usize, make: bool) -> Option<(usize, usize)> {
+        let mut frame = self.root();
+        for level in (1..self.levels()).rev() {
+            let entry = self.entry(index, level);
+            let mut below = word::<A>(frame, entry);
+            if below == 0 {
+                if !make {
+                    return None;
+                }
+                let new = A::kernel_frames().allocate::<A>()?;
+                below = new.address();
+                // Kept by its address in the frame above it.
+                core::mem::forget(new);
+                set_word::<A>(frame, entry, below);
+            }
+            frame = below;
+        }
+        Some((frame, self.entry(index, 0)))
+    }
+
+    /// Frees the frames of the tree that list no page: those on the way to
+    /// the page after the last, if it would be the first under them. The root
+    /// stays.
+    fn trim(&mut self) {
+        let index = self.count;
+        if index >= self.room() {
+            // Full: no frame lies past the last page.
+            return;
+        }
+        let mut frame = self.root();
+        for level in (1..self.levels()).rev() {
+            let entry = self.entry(index, level);
+            let mut below = word::<A>(frame, entry);
+            if below == 0 {
+                return;
+            }
+            if index & ((1 << (self.fan_log() * level as u32)) - 1) == 0 {
+                // `index` would be the first page under `below`: it lists
+                // nothing, and neither does the one frame it may list.
+                set_word::<A>(frame, entry, 0);
+                for _ in 1..level {
+                    let first = word::<A>(below, 0);
+                    release_kernel::<A>(below);
+                    below = first;
+                    if below == 0 {
+                        return;
+                    }
+                }
+                release_kernel::<A>(below);
+                return;
+            }
+            frame = below;
+        }
+    }
+
+    /// Takes and zeroes `more` frames, which the tree then owns, and the
+    /// frames that list them: at most `room()` in all. False if memory runs
+    /// out; the tree keeps what it got.
+    pub fn extend(&mut self, more: usize) -> bool {
+        assert!(self.count + more <= self.room());
+        let frames = A::frames();
+        let fan = self.fan();
+        let mut left = more;
+        while left > 0 {
+            let Some((leaf, at)) = self.leaf(self.count, true) else {
+                self.trim();
+                return false;
+            };
+            let want = left.min(fan - at);
+            let mut next = at;
+            let got = frames.claim_for(frames.cursor::<A>(), want, |address| {
+                set_word::<A>(leaf, next, address);
+                next += 1;
+            });
+            // Zeroed before the tree counts them, so that nothing reads one
+            // that is not.
+            for k in at..next {
+                frames.zero::<A>(word::<A>(leaf, k));
+                self.count += 1;
+            }
+            left -= got;
+            if got < want {
+                self.trim();
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Gives back up to `most` pages from the end, and the frames of the tree
+    /// that then list nothing (never the root). How many frames that was, of
+    /// both kinds: what whoever was charged for them is owed.
+    pub fn free(&mut self, most: usize) -> usize {
+        let fan = self.fan();
+        let before = self.frames();
+        let mut left = most;
+        while left > 0 && self.count > 0 {
+            let last = self.count - 1;
+            let (leaf, at) = self.leaf(last, false).expect("a page has its frames");
+            let take = left.min(at + 1);
+            debug_assert!(at < fan);
+            A::frames().give_back_all((at + 1 - take..=at).map(|k| word::<A>(leaf, k)));
+            self.count -= take;
+            left -= take;
+            self.trim();
+        }
+        before - self.frames()
     }
 
     /// Writes `bytes` from the start of the pages, which nothing maps yet.
@@ -1034,7 +1283,7 @@ impl<A: Arch> PageList<A> {
         for (index, chunk) in bytes.chunks(PAGE).take(self.count).enumerate() {
             A::with_window(0, self.address(index), |page| {
                 // SAFETY: the window maps the whole frame at `page`, which this
-                // list owns and nothing else can reach yet, and `chunk` is no
+                // tree owns and nothing else can reach yet, and `chunk` is no
                 // longer than a page and elsewhere.
                 unsafe { core::ptr::copy_nonoverlapping(chunk.as_ptr(), page, chunk.len()) }
             });
@@ -1046,7 +1295,7 @@ impl<A: Arch> PageList<A> {
         for index in 0..self.count {
             A::with_window(0, self.address(index), |page| {
                 // SAFETY: the window maps the whole frame at `page`, which this
-                // list owns and nothing else can reach yet.
+                // tree owns and nothing else can reach yet.
                 write(index, unsafe { core::slice::from_raw_parts_mut(page, PAGE) })
             });
         }
@@ -1060,17 +1309,70 @@ impl<A: Arch> PageList<A> {
         self.count == 0
     }
 
+    /// The physical address of page `index`: a read a level.
     pub fn address(&self, index: usize) -> usize {
         assert!(index < self.count);
-        // SAFETY: as in `extend`; entries below `count` are written.
-        unsafe { (A::kernel_virt(self.list.address()) as *const usize).add(index).read() }
+        let mut frame = self.root();
+        for level in (1..self.levels()).rev() {
+            frame = word::<A>(frame, self.entry(index, level));
+        }
+        word::<A>(frame, self.entry(index, 0))
     }
+
+    /// Makes a large tree a member of a list of trees: it is from now on
+    /// named by its root's address, which is returned, and its count and
+    /// `ticket` are in the root (`KEPT`). `listed` makes it a tree again.
+    pub(crate) fn list(self, ticket: u64) -> usize {
+        assert!(self.is_large(), "only a tree with a root of its own is listed");
+        let root = self.root();
+        set_word::<A>(root, KEPT_COUNT, self.count);
+        set_word::<A>(root, KEPT_TICKET, ticket as usize);
+        set_word::<A>(root, KEPT_NEXT, self.root);
+        core::mem::forget(self);
+        root
+    }
+
+    /// The tree whose root is at `root`, which `list` returned and which has
+    /// not been made a tree again since: the caller is the one holder of the
+    /// list it was on, and has taken it out or will `list` it again.
+    pub(crate) fn listed(root: usize) -> Self {
+        let meta = word::<A>(root, KEPT_NEXT) & (PAGE - 1);
+        PageTree {
+            root: root | meta,
+            count: word::<A>(root, KEPT_COUNT),
+            machine: PhantomData,
+        }
+    }
+
+    /// Puts a tree that `listed` made back where it was, with the pages it
+    /// has now.
+    pub(crate) fn keep_listed(self) {
+        set_word::<A>(self.root(), KEPT_COUNT, self.count);
+        core::mem::forget(self);
+    }
+
+    /// The ticket of the listed tree at `root`.
+    pub(crate) fn listed_ticket(root: usize) -> u64 {
+        word::<A>(root, KEPT_TICKET) as u64
+    }
+
+    /// The root of the tree after the listed tree at `root`.
+    pub(crate) fn listed_next(root: usize) -> usize {
+        word::<A>(root, KEPT_NEXT) & !(PAGE - 1)
+    }
+
+    /// Makes `next` the tree after the listed tree at `root`.
+    pub(crate) fn set_listed_next(root: usize, next: usize) {
+        let meta = word::<A>(root, KEPT_NEXT) & (PAGE - 1);
+        set_word::<A>(root, KEPT_NEXT, next | meta);
+    }
+
 }
 
-impl<A: Arch> Drop for PageList<A> {
+impl<A: Arch> Drop for PageTree<A> {
     fn drop(&mut self) {
-        A::frames().give_back_all((0..self.count).map(|index| self.address(index)));
-        release::<A>(Frame::new(self.list.address(), Class::Kernel));
+        self.free(usize::MAX);
+        release_kernel::<A>(self.root());
     }
 }
 

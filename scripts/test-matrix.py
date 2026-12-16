@@ -811,11 +811,38 @@ def check_services(text, machine, window):
     return problems
 
 
+def check_large(text, cores, ram):
+    """The `large` program (docs/limits.md 4.4 step 3): one memory object of a
+    quarter of the machine's free memory (at most root's `LARGE_MOST`), made, mapped, shared, freed in
+    steps while another thread runs, a domain ended holding it, its budget run
+    to its edge and then destroyed with such an object mapped."""
+    problems = []
+    made = re.search(r"large: (\d+) pages \((\d+) MiB\) in one object: made in", text)
+    # A quarter of what is free: at least a fifth of the RAM less what the
+    # kernel and the firmware keep (`check_memory`), so 3 GiB of 16.
+    least = min((ram - min(ram // 16, 256) - max(ram // 50, 80)) // 5, 300_000 // 256)
+    if not made or int(made.group(2)) < least:
+        problems.append(f"no memory object of {least} MiB or more was made")
+    # A second thread ran while the first was in the kernel, unmapping and
+    # then freeing: on another core it counted, if the call lasted long enough
+    # for an emulated core to be given time by the host (a release kernel
+    # frees 60 MiB in under a millisecond); on one core only if the call
+    # outlasted a time slice, which is not asked.
+    for what in (r"unmapped here", r"freed in steps"):
+        found = re.search(rf"large: .*{what} in (\d+) ms while another thread counted to (\d+)", text)
+        if not found:
+            problems.append(f"no large object was {what}")
+        elif cores > 1 and int(found.group(1)) >= 20 and int(found.group(2)) == 0:
+            problems.append(f"nothing else ran while a large object was {what}")
+    return problems
+
+
 def check(text, cores, arm=False, machine=None, window=None):
     """Returns a list of problems; empty means it passed."""
     problems = []
     if machine:
         problems += check_services(text, machine, window)
+        problems += check_large(text, cores, machine["ram"])
     if PANIC.search(text):
         line = PANIC.search(text).group(0)
         problems.append(f"saw '{line}'")
@@ -835,7 +862,11 @@ def check(text, cores, arm=False, machine=None, window=None):
         "[kernel] consumer killed: Memory { address: 400010000000",
         "[kernel] intruder killed",
         "[kernel] spinner exited",
-        "split budget enforced; objects paid for and given back; 8 MiB over the limit refused",
+        # The heap grows by one object of any size (docs/limits.md 4.4 step 4).
+        "reused after freeing; a block of 2800 KiB in one object; split budget enforced; ",
+        "objects paid for and given back; 8 MiB over the limit refused",
+        # A program whose image has a segment larger than 2 MiB.
+        "large: started from an image with a segment of 3 MiB, all of it here",
         # A domain with more page tables than one hold frees: ended, and
         # freed in steps by its own thread and by its budget's DESTROY.
         "heap: two domains of 41 page tables each ended and freed in steps",
@@ -848,7 +879,7 @@ def check(text, cores, arm=False, machine=None, window=None):
         "fuzzer: survived",
         "allocating after: answered",
         "fuzzer: a call that does not exist is invalid",
-        "version: 3.1 features 0xff",
+        "version: 3.2 features 0xff",
         # A fault handler maps the missing page and resumes, then ends it.
         "root: lazy: mapped the page it wrote to and resumed it",
         "lazy: the page is here, and holds 42",
@@ -873,6 +904,14 @@ def check(text, cores, arm=False, machine=None, window=None):
         # took comes back.
         "[kernel] stubborn destroyed with its budget",
         "root: destroyed a child that would not exit; its 256 pages came back",
+        # One object of a quarter of the machine's memory (`check_large`).
+        "large: shared with a child domain; unmapped here in ",
+        "[kernel] sharer ended by another",
+        "large: the child ended holding it; all ",
+        "made and mapped again, every page cleared",
+        "large: the budget run to its edge: ",
+        "[kernel] large destroyed with its budget",
+        "root: destroyed the budget of a domain with ",
         "teardown: ",
         # REVOKE of more copies than one hold of the lock deletes, preempted.
         "root: revoked 20 copies of a capability",

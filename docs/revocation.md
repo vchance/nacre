@@ -144,14 +144,15 @@ capability itself, so `GONE` then means only that the work was done by another.
 | Step | Bounded by |
 |---|---|
 | Finding a leaf | 592 links at worst; over a walk, about one a capability |
-| Deleting it | no children; nothing mapped (the walk removed it first); 64 threads and their wake-ups, at most one endpoint closed (64 queued), one object released (512 frames, if the last reference) |
-| Removing a mapping | the head of a ring; 512 pages and one shootdown (16 384 pages for device memory, which ends the hold) |
+| Deleting it | no children; nothing mapped (the walk removed it first); 64 threads and their wake-ups, at most one endpoint closed (64 queued), one object released (513 frames, if the last reference; `REVOKE` never drops the last reference to memory, which the capability revoked through holds) |
+| Removing a mapping | the head of a ring; one shootdown, and at most what the hold has left of its 512 pages: a larger mapping, of memory or of a device, is unmapped in part and is the head again for the next hold (docs/limits.md 4.4 step 3) |
 | `DELETE` | its mappings 16 a hold (docs/realtime.md section 7), then the above, and one link for each child (at most 591) |
 | A domain's end | 32 deletions, each with its children; their mappings in the steps that free the domain |
 
-A hold is at most 16 of the middle two rows, so at worst 16 shootdowns and
-8 192 pages (16 384 more if the last is device memory). No time bound is
-measured.
+A hold is at most 16 of the middle two rows, so at worst 16 shootdowns, and
+512 pages unmapped in all whatever the mappings' sizes (docs/limits.md 4.4
+step 3; before it, under 1 024, or a device mapping of 16 384). No time
+bound is measured.
 
 A holder of a descendant may go on deriving, or mapping, while the walk runs, on
 other cores, and it works until reached. The lock is taken in turn, so each other

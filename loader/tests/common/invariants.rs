@@ -1,7 +1,7 @@
 //! What must hold of anything the loader accepts, whatever the bytes. Shared
 //! by the property tests and `fuzz/fuzz_targets/loader.rs`.
 
-use loader::{Limits, MAX_MAPPINGS, MAX_OBJECT_PAGES, PAGE, Plan, Stack, StepKind, parse};
+use loader::{Limits, PAGE, Plan, Stack, StepKind, parse};
 use nacre_core::arch::Arch;
 use nacre_core::fake::{Fake, World};
 use nacre_core::space::AddressSpace;
@@ -19,18 +19,22 @@ fn has_empty_unaligned_segment(image: &[u8]) -> bool {
 }
 
 fn check_plan(plan: &Plan<'_>, limits: &Limits) {
-    let steps = plan.steps();
-    assert!(steps.len() <= MAX_MAPPINGS);
+    let steps: Vec<_> = plan.steps().collect();
     let mut code = false;
     for (i, step) in steps.iter().enumerate() {
-        assert!((1..=MAX_OBJECT_PAGES).contains(&step.pages));
+        assert!(step.pages >= 1);
         assert_eq!(step.address % PAGE, 0);
         let end = step.address.checked_add(step.pages * PAGE).unwrap();
         assert!(step.address >= limits.user_base && end <= limits.user_end);
         assert!(step.offset + step.data.len() as u64 <= step.size());
         assert!(!(step.access.write() && step.access.execute()));
-        for other in &steps[..i] {
-            assert!(end <= other.address || other.address + other.size() <= step.address);
+        // Segments ascend; the stack, last, is clear of them all.
+        if step.kind == StepKind::Segment {
+            assert!(i == 0 || steps[i - 1].address + steps[i - 1].size() <= step.address);
+        } else {
+            for other in &steps[..i] {
+                assert!(end <= other.address || other.address + other.size() <= step.address);
+            }
         }
         code |= step.access.execute() && (step.address..end).contains(&plan.entry());
     }
@@ -60,7 +64,7 @@ pub fn check(bytes: &[u8]) {
         Ok(entry) => {
             assert_eq!(entry as u64, image.entry());
             let Ok(plan) = &plan else { return };
-            for step in plan.steps().iter().filter(|s| s.kind == StepKind::Segment) {
+            for step in plan.steps().filter(|s| s.kind == StepKind::Segment) {
                 let mut expected = vec![0; step.size() as usize];
                 expected[step.offset as usize..][..step.data.len()].copy_from_slice(step.data);
                 let mut got = vec![0; expected.len()];

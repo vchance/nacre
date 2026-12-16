@@ -139,7 +139,7 @@ numbers cores by affinity level 0), and it starts cores with PSCI through
                            object, in what order, and which wake-ups are still
                            wanted
       timer.rs             the per-core deadline queues
-      frames.rs            free memory allocator, page lists
+      frames.rs            free memory allocator; the trees that list a memory object's pages
       mm.rs                page table building
       space.rs             a program's address space
       elf.rs               loads the root task

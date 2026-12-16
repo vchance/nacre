@@ -4,7 +4,7 @@
 //! The rules are those of the kernel's loader (`core/src/elf.rs`) and more;
 //! docs/domains.md, "Loader (as built)", lists where they differ.
 
-use crate::{MAX_SEGMENTS, PAGE};
+use crate::PAGE;
 
 /// Numbers of an ELF header's `e_machine`.
 pub mod machine {
@@ -87,8 +87,6 @@ pub enum ElfError {
     HeaderSize,
     /// The program header table is empty, extended, or not inside the image.
     ProgramHeaders,
-    /// More than [`MAX_SEGMENTS`] loadable segments.
-    TooManySegments,
     /// A segment's file bytes are not inside the image.
     FileRange,
     /// A segment has more file bytes than memory.
@@ -98,8 +96,12 @@ pub enum ElfError {
     /// `p_align` is not a power of two, or the address and file offset
     /// disagree modulo it.
     Alignment,
-    /// Two segments share a page.
+    /// A segment shares a page with the one before it.
     Overlap,
+    /// A segment starts below the one before it. ELF has loadable segments
+    /// in ascending order of address; any number of them can then be checked
+    /// against each other in one pass and with no table.
+    Unordered,
     /// A segment is both writable and executable.
     WritableAndExecutable,
     /// The entry point is not inside an executable segment.
@@ -119,13 +121,6 @@ pub struct Segment<'a> {
 }
 
 impl Segment<'_> {
-    pub(crate) const EMPTY: Self = Segment {
-        address: 0,
-        memory_size: 0,
-        data: &[],
-        access: Access::ReadOnly,
-    };
-
     /// The pages it touches, as addresses. A parsed segment's end is inside
     /// program memory, which ends on a page, so neither overflows.
     pub(crate) fn page_range(&self) -> (u64, u64) {
@@ -135,12 +130,15 @@ impl Segment<'_> {
     }
 }
 
-/// An image that passed every check.
+/// An image that passed every check: its entry point and its program
+/// headers, which [`Image::segments`] reads again. Nothing is copied out of
+/// the image, so it has as many segments as its file holds.
 #[derive(Clone, Copy, Debug)]
 pub struct Image<'a> {
     entry: u64,
-    segments: [Segment<'a>; MAX_SEGMENTS],
-    count: usize,
+    image: &'a [u8],
+    table: &'a [u8],
+    limits: Limits,
 }
 
 impl<'a> Image<'a> {
@@ -148,9 +146,36 @@ impl<'a> Image<'a> {
         self.entry
     }
 
-    /// In the order of the program headers.
-    pub fn segments(&self) -> &[Segment<'a>] {
-        &self.segments[..self.count]
+    /// The loadable segments of non-zero size, in the order of the program
+    /// headers, which is ascending order of address.
+    pub fn segments(&self) -> Segments<'a> {
+        Segments {
+            image: self.image,
+            headers: self.table.chunks_exact(PROGRAM_HEADER),
+            limits: self.limits,
+        }
+    }
+}
+
+/// The segments of an [`Image`].
+#[derive(Clone, Debug)]
+pub struct Segments<'a> {
+    image: &'a [u8],
+    headers: core::slice::ChunksExact<'a, u8>,
+    limits: Limits,
+}
+
+impl<'a> Iterator for Segments<'a> {
+    type Item = Segment<'a>;
+
+    fn next(&mut self) -> Option<Segment<'a>> {
+        loop {
+            let header = self.headers.next()?;
+            // `parse` accepted every header, so none fails here.
+            if let Ok(Some(segment)) = segment(self.image, header, &self.limits) {
+                return Some(segment);
+            }
+        }
     }
 }
 
@@ -219,65 +244,78 @@ pub fn parse<'a>(image: &'a [u8], machine: u16, limits: &Limits) -> Result<Image
     )
     .ok_or(ElfError::ProgramHeaders)?;
 
-    let mut parsed = Image {
-        entry,
-        segments: [Segment::EMPTY; MAX_SEGMENTS],
-        count: 0,
-    };
     let mut entry_is_code = false;
+    // The pages of the last segment: the next is wholly above them.
+    let mut last: Option<(u64, u64)> = None;
     for header in table.chunks_exact(PROGRAM_HEADER) {
-        if u32_at(header, 0)? != LOAD {
+        let Some(segment) = segment(image, header, limits)? else {
             continue;
-        }
-        let flags = u32_at(header, 4)?;
-        let offset = u64_at(header, 8)?;
-        let address = u64_at(header, 16)?;
-        let file_size = u64_at(header, 32)?;
-        let memory_size = u64_at(header, 40)?;
-        let align = u64_at(header, 48)?;
-
-        if file_size > memory_size {
-            return Err(ElfError::FileLargerThanMemory);
-        }
-        let end = address
-            .checked_add(memory_size)
-            .filter(|&end| limits.holds(address, end))
-            .ok_or(ElfError::OutsideUserMemory)?;
-        let data = range(image, offset, file_size).ok_or(ElfError::FileRange)?;
-        if align > 1 && (!align.is_power_of_two() || address % align != offset % align) {
-            return Err(ElfError::Alignment);
-        }
-        let access = match (flags & EXECUTE != 0, flags & WRITE != 0) {
-            (true, true) => return Err(ElfError::WritableAndExecutable),
-            (true, false) => Access::ReadExecute,
-            (false, true) => Access::ReadWrite,
-            (false, false) => Access::ReadOnly,
-        };
-        if memory_size == 0 {
-            continue;
-        }
-        let segment = Segment {
-            address,
-            memory_size,
-            data,
-            access,
         };
         let (start, page_end) = segment.page_range();
-        if parsed.segments().iter().any(|other| {
-            let (from, to) = other.page_range();
-            start < to && from < page_end
-        }) {
-            return Err(ElfError::Overlap);
+        if let Some((from, to)) = last {
+            if start < from {
+                return Err(ElfError::Unordered);
+            }
+            if start < to {
+                return Err(ElfError::Overlap);
+            }
         }
-        entry_is_code |= access.execute() && (address..end).contains(&entry);
-        *parsed
-            .segments
-            .get_mut(parsed.count)
-            .ok_or(ElfError::TooManySegments)? = segment;
-        parsed.count += 1;
+        last = Some((start, page_end));
+        let end = segment.address + segment.memory_size;
+        entry_is_code |= segment.access.execute() && (segment.address..end).contains(&entry);
     }
     if !entry_is_code {
         return Err(ElfError::Entry);
     }
-    Ok(parsed)
+    Ok(Image {
+        entry,
+        image,
+        table,
+        limits: *limits,
+    })
+}
+
+/// The segment program header `header` of `image` describes: `None` if it is
+/// not loadable or loads nothing, an error if it is not acceptable.
+fn segment<'a>(
+    image: &'a [u8],
+    header: &[u8],
+    limits: &Limits,
+) -> Result<Option<Segment<'a>>, ElfError> {
+    if u32_at(header, 0)? != LOAD {
+        return Ok(None);
+    }
+    let flags = u32_at(header, 4)?;
+    let offset = u64_at(header, 8)?;
+    let address = u64_at(header, 16)?;
+    let file_size = u64_at(header, 32)?;
+    let memory_size = u64_at(header, 40)?;
+    let align = u64_at(header, 48)?;
+
+    if file_size > memory_size {
+        return Err(ElfError::FileLargerThanMemory);
+    }
+    address
+        .checked_add(memory_size)
+        .filter(|&end| limits.holds(address, end))
+        .ok_or(ElfError::OutsideUserMemory)?;
+    let data = range(image, offset, file_size).ok_or(ElfError::FileRange)?;
+    if align > 1 && (!align.is_power_of_two() || address % align != offset % align) {
+        return Err(ElfError::Alignment);
+    }
+    let access = match (flags & EXECUTE != 0, flags & WRITE != 0) {
+        (true, true) => return Err(ElfError::WritableAndExecutable),
+        (true, false) => Access::ReadExecute,
+        (false, true) => Access::ReadWrite,
+        (false, false) => Access::ReadOnly,
+    };
+    if memory_size == 0 {
+        return Ok(None);
+    }
+    Ok(Some(Segment {
+        address,
+        memory_size,
+        data,
+        access,
+    }))
 }

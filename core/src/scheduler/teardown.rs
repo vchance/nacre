@@ -7,7 +7,9 @@
 //! which is let go between them. A step is one of, in this order of preference:
 //! end one domain the subtree pays for; stop one thread it pays for; destroy one
 //! device a domain of the subtree made; destroy one object, deepest budget
-//! first, or remove one mapping of it. Nothing is remembered between steps but
+//! first, or unmap a hold's pages of one mapping of it; free a hold's pages
+//! of memory a budget of the subtree has **being freed** (`object.rs`), which
+//! comes before the budget itself can go. Nothing is remembered between steps but
 //! the budget's `dying` mark: each step looks at what is left, so any holder of
 //! `DESTROY` can carry on from where another stopped, and two can work at once.
 //! An `ALLOCATE` whose core is zeroing frames with no lock held cannot be taken
@@ -20,10 +22,12 @@
 //! at most `MAX_THREADS` threads, `cap::SLOTS` capabilities (each deletion
 //! hands its children in the derivation tree to its parent, at most `PLACES` of
 //! them; one with mappings is left being deleted for the steps that free the
-//! domain); removing a mapping is at most `PageList::MAX` pages (16 384 for
-//! device memory), found by the object's ring of records; destroying an
-//! object looks at every table's every slot and every thread, and frees at
-//! most `PageList::MAX` pages. Finding
+//! domain); a step at a mapping unmaps at most `UNMAP_PAGES` pages of it,
+//! found by the object's ring of records, whatever its size and whether it
+//! is memory or a device's; destroying an object looks at every table's every
+//! slot and every thread, and frees at most 513 frames (a memory object of
+//! more than 512 pages is left being freed, and later steps free it
+//! `UNMAP_PAGES` pages each). Finding
 //! the next object follows budgets down at most `abi::budget::MAX_DEPTH` levels,
 //! taking the first object in the first chunk, and skips only what a domain or
 //! thread still being ended holds, of which there are at most `MAX_DOMAINS`
@@ -49,6 +53,8 @@
 
 use super::*;
 use crate::metrics::Reclaimed;
+use allocate::Reclaim;
+use mapping::{Freeing, MapWork};
 
 /// What a thread doing a `DESTROY` has left to do. It holds a reference to the
 /// budget, so that the number stays the budget's while the thread has it.
@@ -65,6 +71,17 @@ pub(super) enum Work {
     /// Freeing an ending domain, by a thread the kernel made for it
     /// (`Locked::undertake`), which ends when the domain is gone.
     End(End),
+    /// A `MAP` or `MAP_INTO` of more pages than one hold maps (`mapping`).
+    Map(MapWork),
+    /// Freeing memory the thread's call dropped the last reference to,
+    /// before the call is answered (`mapping`).
+    Free(Freeing),
+    /// An `ALLOCATE` that its budget could not pay while memory of the
+    /// budget's was being freed: it frees that first (`allocate`).
+    Reclaim(Reclaim),
+    /// The call is to be answered with this status at the thread's next
+    /// step: a `MAP` whose mapping somebody else removed.
+    Reply(u64),
     /// The budget is gone: the call is to be answered.
     Done,
 }
@@ -75,6 +92,15 @@ pub(super) struct End {
     /// The domain's slot, and which use of it.
     pub(super) domain: usize,
     pub(super) generation: u64,
+}
+
+/// What a step of a `DESTROY` takes next (`Locked::victim`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Victim {
+    /// An object to destroy.
+    Object(ObjectId),
+    /// A budget with memory being freed: a step of that.
+    Freeing(ObjectId),
 }
 
 /// How a step left things.
@@ -108,6 +134,25 @@ impl<H: Host> Scheduler<H> {
             return self.continue_allocation(t);
         }
         let id = self.id(t);
+        if let (Some(Work::Reclaim(reclaim)), false) = (work, dying) {
+            // What its budget has being freed, up to what was there when it
+            // asked; then the call again, which does not come back here.
+            {
+                let mut slow = self.lock_slow_for(Some(t), metrics::LOCK_WORK);
+                let mut locked = slow.view();
+                let mut allowance = Allowance::new(locked.g.unmap_step);
+                let done = locked.drain(reclaim.owed, &mut allowance);
+                locked.settle();
+                if !self.thread(t).is(id) {
+                    return Flow::Ended;
+                }
+                if !done {
+                    return Flow::Working(false);
+                }
+                locked.clear_work(t);
+            }
+            return self.allocate_again(t, reclaim);
+        }
         let mut slow = self.lock_slow_for(Some(t), metrics::LOCK_WORK);
         let mut locked = slow.view();
         let flow = locked.advance(t);
@@ -157,7 +202,16 @@ impl<H: Host> Locked<'_, '_, H> {
             Some(Work::Revoke(revocation)) => return self.continue_revoke(t, revocation),
             Some(Work::Delete(deletion)) => return self.continue_delete(t, deletion),
             Some(Work::Allocate) => unreachable!("an ALLOCATE's steps are not taken here"),
+            // One whose thread was marked as ending just as its core came
+            // here is stopped by the check above, at this step or the next.
+            Some(Work::Reclaim(_)) => return Flow::Working(false),
             Some(Work::End(end)) => return self.continue_end(t, end),
+            Some(Work::Map(mapping)) => return self.continue_map(t, mapping),
+            Some(Work::Free(freeing)) => return self.continue_free(t, freeing),
+            Some(Work::Reply(status)) => {
+                self.clear_work(t);
+                return self.s.complete(t, Err(status));
+            }
             _ => return self.answered(t),
         };
         s.metrics.teardown_step();
@@ -346,10 +400,19 @@ impl<H: Host> Locked<'_, '_, H> {
                 }
             }
         }
-        // Then the objects, the deepest budget's first.
-        if let Some(object) = self.victim(root) {
-            self.destroy_object(object);
-            return Step::More;
+        // Then the objects, the deepest budget's first; and what memory a
+        // budget has being freed, a step of it (`Objects::free_step`): its
+        // objects went before, but their pages go in steps.
+        match self.victim(root) {
+            Some(Victim::Object(object)) => {
+                self.destroy_object(object);
+                return Step::More;
+            }
+            Some(Victim::Freeing(budget)) => {
+                self.g.objects.free_step(Some(budget), self.g.unmap_step.1);
+                return Step::More;
+            }
+            None => {}
         }
         // Nothing can go until a domain or a thread has.
         waiting |= (0..MAX_DOMAINS).any(|d| own != Some(d) && doomed_domain(self.g, d));
@@ -375,20 +438,28 @@ impl<H: Host> Locked<'_, '_, H> {
 
     /// The first object `budget` or a budget below it paid for that can go now:
     /// not a domain object whose domain is still there, and a budget only when
-    /// it is empty and nothing runs on it. Recursion is as deep as budgets are.
-    fn victim(&self, budget: ObjectId) -> Option<ObjectId> {
+    /// it is empty, nothing runs on it and none of its memory is still being
+    /// freed; or such memory, of a budget that has nothing else left.
+    /// Recursion is as deep as budgets are.
+    fn victim(&self, budget: ObjectId) -> Option<Victim> {
         let objects = &self.g.objects;
-        objects.children(budget).find_map(|id| match objects.get(id)? {
+        let found = objects.children(budget).find_map(|id| match objects.get(id)? {
             Object::Budget { .. } => self.victim(id).or_else(|| {
-                (objects.children(id).next().is_none() && !self.held_up(id)).then_some(id)
+                (objects.children(id).next().is_none() && !self.held_up(id))
+                    .then_some(Victim::Object(id))
             }),
             &Object::Domain { slot, .. } => {
                 let held = self.g.domains[slot]
                     .as_ref()
                     .is_some_and(|domain| domain.object == Some(id));
-                (!held).then_some(id)
+                (!held).then_some(Victim::Object(id))
             }
-            _ => Some(id),
+            _ => Some(Victim::Object(id)),
+        });
+        found.or_else(|| {
+            objects
+                .freeing(None, Some(budget))
+                .map(|_| Victim::Freeing(budget))
         })
     }
 
@@ -436,7 +507,8 @@ impl<H: Host> Locked<'_, '_, H> {
                 };
                 let mapped = self.g.objects.get(id).and_then(Object::mapped);
                 if let Some(record) = mapped {
-                    self.unmap_record(record);
+                    let mut allowance = Allowance::new(self.g.unmap_step);
+                    self.unmap_within(record, &mut allowance);
                     if self.g.objects.get(id).is_none() {
                         s.metrics.object_reclaimed(kind);
                     }

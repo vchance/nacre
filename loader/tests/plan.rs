@@ -38,7 +38,7 @@ fn a_plan_says_what_to_do() {
         access,
     };
     assert_eq!(
-        plan.steps(),
+        plan.steps().collect::<Vec<_>>(),
         [
             step(
                 StepKind::Segment,
@@ -67,35 +67,41 @@ fn a_plan_says_what_to_do() {
         ]
     );
     assert_eq!(plan.memory_pages(), 8);
-    assert_eq!(plan.steps()[1].zero_fill(), 3 * PAGE - 4);
+    assert_eq!(plan.steps().nth(1).unwrap().zero_fill(), 3 * PAGE - 4);
 }
 
+/// A segment is one memory object whatever its size (it was cut into
+/// objects of 2 MiB while that was the most the kernel gave).
 #[test]
-fn a_big_segment_becomes_several_objects() {
-    let size = (MAX_OBJECT_PAGES * PAGE) as usize;
+fn a_big_segment_is_one_object() {
+    let size = 3 * 512 * PAGE as usize;
     let payload: Vec<u8> = (0..size + 100).map(|i| (i % 251) as u8).collect();
     let length = payload.len() as u64;
     let bytes = image(
         BASE + 1,
-        &[seg(
-            X,
-            BASE + 1,
-            length,
-            length + 3 * MAX_OBJECT_PAGES * PAGE,
-        )],
+        &[seg(X, BASE + 1, length, length + 3 * 512 * PAGE)],
         &payload,
     );
     let plan = plan_of(&bytes, Stack::at_default(&L, 1)).unwrap();
-    let steps = &plan.steps()[..plan.steps().len() - 1];
-    assert_eq!(steps.len(), 5);
-    let mut copied = Vec::new();
-    for (i, step) in steps.iter().enumerate() {
-        assert_eq!(step.address, BASE + i as u64 * MAX_OBJECT_PAGES * PAGE);
-        assert_eq!(step.offset, u64::from(i == 0));
-        copied.extend_from_slice(step.data);
-    }
-    assert_eq!(copied, payload);
-    assert_eq!(steps[4].pages, 1);
+    let steps: Vec<_> = plan.steps().collect();
+    assert_eq!(steps.len(), 2);
+    assert_eq!((steps[0].address, steps[0].pages), (BASE, 6 * 512 + 1));
+    assert_eq!(steps[0].offset, 1);
+    assert_eq!(steps[0].data, payload);
+    assert_eq!(steps[0].zero_fill(), steps[0].size() - length);
+    assert_eq!(plan.memory_pages(), 6 * 512 + 2);
+}
+
+/// As many steps as the image has segments, and the stack's.
+#[test]
+fn a_plan_has_a_step_for_every_segment() {
+    let segments: Vec<Seg> = (0..300u64).map(|i| seg(X, BASE + 2 * i * PAGE, 0, 1)).collect();
+    let bytes = image(BASE, &segments, b"");
+    let plan = plan_of(&bytes, Stack::at_default(&L, 2)).unwrap();
+    assert_eq!(plan.steps().count(), 301);
+    assert_eq!(plan.memory_pages(), 302);
+    let last = plan.steps().last().unwrap();
+    assert_eq!((last.kind, last.pages), (StepKind::Stack, 2));
 }
 
 #[test]
@@ -122,21 +128,9 @@ fn the_stack_is_checked() {
         )
         .is_ok()
     );
-    // Two segments and fifteen stack objects are one mapping too many.
-    assert_eq!(
-        fails(top, 14 * MAX_OBJECT_PAGES + 1),
-        PlanError::TooManyMappings
-    );
-    assert!(
-        plan_of(
-            &bytes,
-            Stack {
-                top,
-                pages: 14 * MAX_OBJECT_PAGES
-            }
-        )
-        .is_ok()
-    );
+    // A stack of any size that fits is one object.
+    let plan = plan_of(&bytes, Stack { top, pages: 100_000 }).unwrap();
+    assert_eq!(plan.steps().last().unwrap().pages, 100_000);
 }
 
 #[derive(Debug, PartialEq, Eq, Clone)]

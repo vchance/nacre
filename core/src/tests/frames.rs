@@ -5,7 +5,7 @@ use proptest::prelude::*;
 
 use crate::arch::Arch;
 use crate::fake::{Fake, World};
-use crate::frames::{Class, Cursor, Extents, Frame, FrameAllocator, PageList, Planner, Reservation};
+use crate::frames::{Class, Cursor, Extents, Frame, FrameAllocator, PageTree, Planner, Reservation};
 use crate::mm::{Kind, PAGE};
 
 /// Leaked storage for an allocator of `extents`, each word `value`.
@@ -120,7 +120,7 @@ fn add_ignores_partial_frames_and_what_the_bitmap_does_not_cover() {
 #[test]
 fn a_page_list_gives_back_everything_when_dropped() {
     let world = World::new(32);
-    let list = PageList::<Fake>::allocate(10).unwrap();
+    let list = PageTree::<Fake>::allocate(10).unwrap();
     assert_eq!(list.len(), 10);
     assert_eq!(world.free_count(), world.total() - 10, "pages are sandbox frames");
     assert_eq!(world.kernel_free_count(), world.kernel_total() - 1, "the list is a kernel one");
@@ -134,17 +134,162 @@ fn a_page_list_gives_back_everything_when_dropped() {
 #[test]
 fn a_page_list_that_runs_out_of_memory_keeps_nothing() {
     let world = World::new(8);
-    assert!(PageList::<Fake>::allocate(8).is_none());
+    assert!(PageTree::<Fake>::allocate(8).is_none());
     assert_eq!(world.free_count(), world.total());
     assert_eq!(world.kernel_free_count(), world.kernel_total());
-    assert!(PageList::<Fake>::allocate(7).is_some());
+    assert!(PageTree::<Fake>::allocate(7).is_some());
 }
 
 #[test]
-#[should_panic]
-fn a_page_list_has_a_maximum() {
+fn a_tree_has_as_many_levels_as_its_size_needs_and_costs_what_it_holds() {
+    type Tree = PageTree<Fake>;
+    let fan = Tree::FAN_LOG;
+    // One level is the old page list: a page more than its pages.
+    assert_eq!(Tree::levels_for(512, fan), Some(1));
+    assert_eq!(Tree::cost(1, fan), Some(2));
+    assert_eq!(Tree::cost(512, fan), Some(513));
+    // Two: a root of 509 lists (three of its words are kept for the list of
+    // trees being freed), 1 018 MiB.
+    assert_eq!(Tree::levels_for(513, fan), Some(2));
+    assert_eq!(Tree::cost(513, fan), Some(513 + 2 + 1));
+    assert_eq!(Tree::capacity(2, fan), 509 * 512);
+    assert_eq!(Tree::levels_for(509 * 512, fan), Some(2));
+    // Three: 509 GiB, all a program can map.
+    assert_eq!(Tree::levels_for(509 * 512 + 1, fan), Some(3));
+    assert_eq!(Tree::cost(509 * 512 + 1, fan), Some(509 * 512 + 1 + 510 + 1 + 1));
+    assert_eq!(Tree::most(fan), 509 * 512 * 512);
+    assert_eq!(Tree::levels_for(Tree::most(fan) + 1, fan), None);
+    assert_eq!(Tree::cost(Tree::most(fan) + 1, fan), None);
     let _world = World::new(8);
-    let _ = PageList::<Fake>::allocate(PageList::<Fake>::MAX + 1);
+    assert!(Tree::empty(Tree::most(fan) + 1, fan).is_none());
+}
+
+/// What the interface says an object costs is what the kernel charges.
+#[test]
+fn the_cost_the_interface_states_is_the_cost_of_a_tree() {
+    type Tree = PageTree<Fake>;
+    let fan = Tree::FAN_LOG;
+    assert_eq!(abi::MEMORY_PAGES_MAX, Tree::most(fan) as u64);
+    assert_eq!(abi::memory_cost(0), None);
+    assert_eq!(abi::memory_cost(abi::MEMORY_PAGES_MAX + 1), None);
+    let edges = [1, 511, 512, 513, 1024, 1025, 509 * 512, 509 * 512 + 1, 1 << 18, (1 << 18) + 1];
+    for pages in edges.into_iter().chain([1 << 21, (1 << 22) + 77, Tree::most(fan)]) {
+        let cost = Tree::cost(pages, fan).map(|cost| cost as u64);
+        assert_eq!(abi::memory_cost(pages as u64), cost, "{pages} pages");
+    }
+}
+
+#[derive(Debug, Clone)]
+enum TreeOp {
+    Extend(usize),
+    Free(usize),
+    /// Onto a list of trees and back, as one being freed is between steps.
+    List(u64),
+}
+
+fn tree_op() -> impl Strategy<Value = TreeOp> {
+    prop_oneof![
+        4 => (0..40usize).prop_map(TreeOp::Extend),
+        3 => (0..40usize).prop_map(TreeOp::Free),
+        1 => any::<u64>().prop_map(TreeOp::List),
+    ]
+}
+
+proptest! {
+    /// A tree against a plain list of pages: it holds pages 0 to its length
+    /// in the order they were taken, whatever was added and taken from the
+    /// end and in whatever steps; it holds exactly the frames its length
+    /// costs, of both kinds; running out of memory keeps what it got; and
+    /// everything comes back in the end.
+    #[test]
+    fn a_tree_is_a_list_of_pages_whatever_its_levels(
+        fan in 3..=5u32,
+        size in 1..400usize,
+        sandbox in 2..420usize,
+        ops in prop::collection::vec(tree_op(), 0..if cfg!(miri) { 12 } else { 60 }),
+    ) {
+        type Tree = PageTree<Fake>;
+        let world = World::with_pool(sandbox, 600);
+        let size = size.min(Tree::most(fan));
+        let levels = Tree::levels_for(size, fan).unwrap();
+        let mut tree = Some(Tree::empty(size, fan).unwrap());
+        let mut model: Vec<usize> = Vec::new();
+        for op in ops {
+            let mut t = tree.take().unwrap();
+            prop_assert_eq!(t.levels(), levels);
+            match op {
+                TreeOp::Extend(n) => {
+                    let n = n.min(t.room() - t.len());
+                    let free = world.free_count();
+                    let all = t.extend(n);
+                    prop_assert_eq!(all, free >= n, "it fails only when memory is out");
+                    prop_assert_eq!(t.len(), model.len() + n.min(free), "and keeps what it got");
+                    for i in model.len()..t.len() {
+                        model.push(t.address(i));
+                    }
+                }
+                TreeOp::Free(n) => {
+                    let before = t.frames();
+                    let freed = t.free(n);
+                    model.truncate(model.len().saturating_sub(n));
+                    prop_assert_eq!(before - t.frames(), freed, "it says what it freed");
+                }
+                TreeOp::List(ticket) if t.is_large() => {
+                    let root = t.list(ticket);
+                    prop_assert_eq!(Tree::listed_ticket(root), ticket);
+                    prop_assert_eq!(Tree::listed_next(root), root, "alone, it is its own next");
+                    t = Tree::listed(root);
+                }
+                TreeOp::List(_) => {}
+            }
+            prop_assert_eq!(t.len(), model.len());
+            for (i, &address) in model.iter().enumerate() {
+                prop_assert_eq!(t.address(i), address, "page {}", i);
+            }
+            let distinct: BTreeSet<_> = model.iter().copied().collect();
+            prop_assert_eq!(distinct.len(), model.len(), "no frame twice");
+            prop_assert_eq!(t.frames(), Tree::frames_of(model.len(), levels, fan));
+            prop_assert_eq!(world.free_count() + model.len(), world.total(), "its pages");
+            prop_assert_eq!(
+                world.kernel_free_count() + t.frames() - model.len(),
+                world.kernel_total(),
+                "the frames that list them, and no more"
+            );
+            if t.len() == t.room() {
+                prop_assert_eq!(Some(t.frames()), Tree::cost(t.len(), fan));
+            }
+            tree = Some(t);
+        }
+        drop(tree);
+        prop_assert_eq!(world.free_count(), world.total());
+        prop_assert_eq!(world.kernel_free_count(), world.kernel_total());
+    }
+}
+
+#[test]
+fn a_large_tree_is_freed_in_steps_of_as_many_pages_as_asked() {
+    type Tree = PageTree<Fake>;
+    let world = World::with_pool(300, 200);
+    // Three levels: frames of 8 entries, a root of 5.
+    let mut tree = Tree::allocate_with(200, 3).unwrap();
+    assert_eq!(tree.levels(), 3);
+    assert!(tree.is_large());
+    assert_eq!(tree.frames(), 200 + 25 + 4 + 1);
+    let mut steps = 0;
+    while !tree.is_empty() {
+        let before = tree.len();
+        let freed = tree.free(16);
+        assert_eq!(before - tree.len(), 16.min(before), "a step frees what it is asked");
+        // The frames of the tree that emptied go with it: two lists of 8,
+        // and now and then the frame above them.
+        assert!((16.min(before)..=16.min(before) + 3).contains(&freed));
+        assert_eq!(world.free_count() + tree.len(), world.total());
+        steps += 1;
+    }
+    assert_eq!(steps, 13);
+    assert_eq!(tree.frames(), 1, "the root is left, to be dropped");
+    drop(tree);
+    assert_eq!(world.kernel_free_count(), world.kernel_total());
 }
 
 #[derive(Debug, Clone)]
@@ -171,8 +316,8 @@ proptest! {
     fn the_allocator_never_double_allocates(frames in 2..150usize, ops in prop::collection::vec(op(), 0..if cfg!(miri) { 60 } else { 300 })) {
         let world = World::with_pool(frames, 400);
         let mut held: Vec<Frame> = Vec::new();
-        let mut lists: Vec<PageList<Fake>> = Vec::new();
-        let in_lists = |lists: &[PageList<Fake>]| lists.iter().map(|l| l.len()).sum::<usize>();
+        let mut lists: Vec<PageTree<Fake>> = Vec::new();
+        let in_lists = |lists: &[PageTree<Fake>]| lists.iter().map(|l| l.len()).sum::<usize>();
         for op in ops {
             match op {
                 Op::Allocate => {
@@ -188,7 +333,7 @@ proptest! {
                 }
                 Op::List(n) => {
                     let free = world.free_count();
-                    match PageList::<Fake>::allocate(n) {
+                    match PageTree::<Fake>::allocate(n) {
                         Some(l) => { prop_assert!(free >= n); lists.push(l); }
                         None => {
                             prop_assert!(free < n);

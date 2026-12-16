@@ -1,7 +1,13 @@
 //! The program's heap, so `Box`, `Vec`, `String` and the rest of `alloc` work.
 //!
 //! Memory comes from the kernel in memory objects, mapped one after another
-//! from `BASE` up, each twice the size of the last (up to 2 MiB). Small blocks,
+//! from `BASE` up, each twice the size of the last, or as large as the
+//! request that needs it: one object whatever the size, so a heap of any
+//! size takes few of the program's capability slots (the 2 MiB an object
+//! could have, and the 1 GiB the heap could reach, are gone: `docs/limits.md`
+//! 4.4 step 4). What a program can have is what its budget pays for: the
+//! pages, a page for every 512 of them for the object's tree, and the page
+//! tables. Small blocks,
 //! up to 2 KiB, come in power-of-two size classes with a free list each.
 //! Larger ones are whole pages, reused first fit. Free blocks are not merged.
 
@@ -9,19 +15,20 @@ use core::alloc::{GlobalAlloc, Layout};
 use core::ptr::null_mut;
 use core::sync::atomic::{AtomicBool, Ordering::Acquire, Ordering::Release};
 
-use crate::{allocate, map};
+use crate::{allocate, delete, map};
 
-/// Where the heap starts, and how far it may grow.
-pub const BASE: usize = 0x4000_2000_0000;
-const LIMIT: usize = BASE + (1 << 30);
+/// Where the heap starts: 256 GiB into program memory, clear of everything
+/// else a program maps (its image at the bottom, its stack below 1 GiB, what
+/// `spawn` and `boot` map from 384 GiB up).
+pub const BASE: usize = 0x4040_0000_0000;
+/// The addresses kept for it, not a limit on memory: 128 GiB.
+const LIMIT: usize = BASE + (128 << 30);
 const PAGE: usize = 4096;
 /// The largest small block; larger ones are whole pages.
 const SMALL: usize = 2048;
 /// 16, 32, ... 2048 bytes.
 const CLASSES: usize = 8;
 const FIRST_GROWTH: usize = 16;
-/// The kernel's limit on one memory object.
-const MAX_GROWTH: usize = 512;
 
 struct Large {
     next: *mut Large,
@@ -92,31 +99,35 @@ fn pages(layout: Layout) -> usize {
 impl State {
     /// Maps at least `bytes` more, in as few memory objects as it can.
     fn grow(&mut self, bytes: usize) -> bool {
-        let mut needed = bytes.div_ceil(PAGE);
-        while needed > 0 {
-            let mut pages = self.growth.max(needed).min(MAX_GROWTH);
-            if self.end + pages * PAGE > LIMIT {
-                return false;
-            }
-            let slot = match allocate(pages) {
-                Ok(slot) => slot,
-                // Near the limit, ask for only what is needed.
-                Err(_) if pages > needed.min(MAX_GROWTH) => {
-                    pages = needed.min(MAX_GROWTH);
-                    match allocate(pages) {
-                        Ok(slot) => slot,
-                        Err(_) => return false,
-                    }
-                }
-                Err(_) => return false,
-            };
-            if map(slot, self.end).is_err() {
-                return false;
-            }
-            self.end += pages * PAGE;
-            self.growth = (self.growth * 2).min(MAX_GROWTH);
-            needed = needed.saturating_sub(pages);
+        let needed = bytes.div_ceil(PAGE);
+        let mut pages = self.growth.max(needed);
+        let fits = |pages: usize| pages <= (LIMIT - self.end) / PAGE;
+        if !fits(needed) {
+            return false;
         }
+        if !fits(pages) {
+            pages = needed;
+        }
+        let slot = match allocate(pages) {
+            Ok(slot) => slot,
+            // Near the end of the budget, ask for only what is needed.
+            Err(_) if pages > needed => {
+                pages = needed;
+                match allocate(pages) {
+                    Ok(slot) => slot,
+                    Err(_) => return false,
+                }
+            }
+            Err(_) => return false,
+        };
+        if map(slot, self.end).is_err() {
+            // The budget paid for the pages and cannot pay for their page
+            // tables: the pages go back.
+            let _ = delete(slot);
+            return false;
+        }
+        self.end += pages * PAGE;
+        self.growth = self.growth.saturating_mul(2);
         true
     }
 

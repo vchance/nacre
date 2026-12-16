@@ -1,7 +1,7 @@
 mod common;
 
 use common::*;
-use loader::{Access, ElfError, Limits, MAX_SEGMENTS, PAGE, machine, parse};
+use loader::{Access, ElfError, Limits, PAGE, machine, parse};
 
 const L: Limits = Limits::NACRE;
 
@@ -18,10 +18,11 @@ fn the_limits_are_the_kernels() {
     assert_eq!(L.user_base, nacre_core::space::USER_BASE as u64);
     assert_eq!(L.user_end, nacre_core::space::USER_END as u64);
     assert_eq!(PAGE, nacre_core::mm::PAGE as u64);
-    assert_eq!(
-        loader::MAX_OBJECT_PAGES,
-        nacre_core::frames::PageList::<nacre_core::fake::Fake>::MAX as u64
-    );
+    // The loader has no limit on an object's size; the kernel's is all a
+    // program's memory and more, so a plan never asks for too much.
+    let program = (L.user_end - L.user_base) / PAGE;
+    type Tree = nacre_core::frames::PageTree<nacre_core::fake::Fake>;
+    assert!(Tree::most(Tree::FAN_LOG) as u64 >= program - 3 * 512 * 512, "{program}");
 }
 
 #[test]
@@ -41,8 +42,9 @@ fn a_good_image_parses() {
     let bytes = image(BASE + 4, &segments, b"codecodedata");
     let parsed = parse(&bytes, machine::AARCH64, &L).unwrap();
     assert_eq!(parsed.entry(), BASE + 4);
-    let [code, data] = parsed.segments() else {
-        panic!("{:?}", parsed.segments())
+    let segments: Vec<_> = parsed.segments().collect();
+    let [code, data] = &segments[..] else {
+        panic!("{segments:?}")
     };
     assert_eq!(
         (code.data, code.access),
@@ -133,7 +135,7 @@ fn segments_are_checked() {
 
 #[test]
 fn segments_may_not_share_a_page() {
-    for second in [BASE + 8, BASE, BASE + PAGE - 1] {
+    for second in [BASE + 8, BASE + 1, BASE + PAGE - 1] {
         let bytes = image(
             BASE,
             &[seg(X, BASE, 4, 4), seg(W, second, 4, 4)],
@@ -152,13 +154,40 @@ fn the_entry_must_be_in_an_executable_segment() {
     }
 }
 
+/// No table holds the segments, so their number has no limit but the image
+/// (a program header count is 16 bits); and since they come in ascending
+/// order, checking them against each other is one pass.
 #[test]
-fn the_segment_count_is_limited() {
-    let segments: Vec<Seg> = (0..=MAX_SEGMENTS as u64)
-        .map(|i| seg(X, BASE + i * PAGE, 0, 1))
-        .collect();
-    let fits = image(BASE, &segments[..MAX_SEGMENTS], b"");
-    assert!(parse(&fits, machine::AARCH64, &L).is_ok());
-    let over = image(BASE, &segments, b"");
-    assert_eq!(refused(&over), ElfError::TooManySegments);
+fn an_image_has_as_many_segments_as_its_file_holds() {
+    let segments: Vec<Seg> = (0..5_000u64).map(|i| seg(X, BASE + i * PAGE, 0, 1)).collect();
+    let bytes = image(BASE, &segments, b"");
+    let parsed = parse(&bytes, machine::AARCH64, &L).unwrap();
+    assert_eq!(parsed.segments().count(), 5_000);
+    let last = parsed.segments().last().unwrap();
+    assert_eq!(last.address, BASE + 4_999 * PAGE);
+}
+
+#[test]
+fn segments_come_in_ascending_order() {
+    let bytes = image(
+        BASE + 2 * PAGE,
+        &[seg(X, BASE + 2 * PAGE, 4, 4), seg(W, BASE, 4, 4)],
+        b"nacre!!!",
+    );
+    assert_eq!(refused(&bytes), ElfError::Unordered);
+    // Not against the one before the last only: a third between the first
+    // two is below the second.
+    let bytes = image(
+        BASE,
+        &[seg(X, BASE, 4, 4), seg(W, BASE + 4 * PAGE, 4, 4), seg(W, BASE + 2 * PAGE, 4, 4)],
+        b"nacre!!!",
+    );
+    assert_eq!(refused(&bytes), ElfError::Unordered);
+    // One that loads nothing is no segment, wherever it says it is.
+    let bytes = image(
+        BASE + 2 * PAGE,
+        &[seg(X, BASE + 2 * PAGE, 4, 4), seg(W, BASE, 0, 0), seg(W, BASE + 3 * PAGE, 4, 4)],
+        b"nacre!!!",
+    );
+    assert_eq!(parse(&bytes, machine::AARCH64, &L).unwrap().segments().count(), 2);
 }

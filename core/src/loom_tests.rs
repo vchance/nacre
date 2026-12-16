@@ -2488,6 +2488,306 @@ fn loom_the_steps_of_a_delete_racing_a_destroy_of_the_memorys_budget() {
     });
 }
 
+/// Memory objects whose trees have more than one level with nine pages, as
+/// one of a gigabyte has (frames of 8 entries), mapped, unmapped and freed
+/// four pages a hold: three holds each, with other cores between them
+/// (`docs/limits.md` 4.4 step 3).
+const LARGE: u64 = 9;
+
+/// The answers a model's racing call was given, over all its interleavings:
+/// a model that means to show a call cut half way checks that it was.
+static SEEN: std::sync::Mutex<std::collections::BTreeSet<u64>> =
+    std::sync::Mutex::new(std::collections::BTreeSet::new());
+
+fn saw(done: Done) {
+    if let Done::Ran([status, ..]) = done {
+        SEEN.lock().unwrap().insert(status);
+    }
+}
+
+/// Whether some interleaving since the last call gave each of `answers`.
+fn seen(answers: &[u64]) -> bool {
+    let mut seen = SEEN.lock().unwrap();
+    let all = answers.iter().all(|answer| seen.contains(answer));
+    seen.clear();
+    all
+}
+
+fn small_steps(s: &Sched) {
+    let mut global = s.global();
+    global.tree_fan = 3;
+    global.map_step = 4;
+    global.unmap_step = (1, 4);
+}
+
+/// What races a `MAP` in steps.
+#[derive(Clone, Copy, PartialEq)]
+enum Against {
+    /// `DELETE` of the capability it maps through.
+    Delete,
+    /// `REVOKE` of the capability that one was derived from.
+    Revoke,
+    /// `DOMAIN_END` of the domain it maps into.
+    End,
+    /// `DESTROY` of the budget that paid for the memory.
+    Destroy,
+}
+
+/// A `MAP` (or `MAP_INTO` a child domain) of a large object by `t` on core 1,
+/// three holds of the lock, racing a call by `m` on core 0 that takes away
+/// what it maps through or into, in steps of its own. The `MAP` comes wholly
+/// first and is undone, or is refused, or loses its mapping half way: then
+/// it answers `GONE` and whoever took the mapping removes the rest of it.
+/// Whichever: no page of it stays mapped, the record and the rings agree
+/// (`check_waits`), and when everything is deleted every page is back.
+fn map_in_steps_against(into_child: bool, against: Against) {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    seen(&[]);
+    check_big(move || {
+        let (s, budget, _) = world();
+        small_steps(&s);
+        let notification = s.create_unowned(Object::notification());
+        let (m, t, _) = two_threads(&s, budget, notification);
+        let b = crate::scheduler::BUDGET_SLOT as u64;
+        let d = s.domain_of(m);
+        let left = s.global().objects.left(budget);
+        let sub = made(&s, m, call::SPLIT, [b, 30, 0, 0]);
+        let paying = s.capability_of(d, sub).expect("the budget").object;
+        let memory = made(&s, m, call::ALLOCATE, [sub, LARGE, 0, 0]);
+        let through = made(&s, m, call::DERIVE, [memory, rights::ALL, 0, 0]);
+        let object = s.capability_of(d, memory).expect("memory").object;
+        let child = made(&s, m, call::DOMAIN_CREATE, [b, 0, 0, 0]);
+        let at = crate::space::USER_BASE as u64 + 0x10_0000;
+        let (number, a) = if into_child {
+            (call::MAP_INTO, [child, through, at, rights::READ | rights::WRITE])
+        } else {
+            (call::MAP, [through, at, 0, 0])
+        };
+        let mapper = {
+            let s = s.clone();
+            spawn_big(move || syscall(&s, t, 1, number, args(a)))
+        };
+        let (number, a) = match against {
+            Against::Delete => (call::DELETE, [through, 0, 0, 0]),
+            Against::Revoke => (call::REVOKE, [memory, 0, 0, 0]),
+            Against::End => (call::DOMAIN_END, [child, 0, 0, 0]),
+            Against::Destroy => (call::DESTROY, [sub, 0, 0, 0]),
+        };
+        let done = syscall(&s, m, 0, number, args(a));
+        assert!(matches!(done, Done::Ran([status::OK, ..])), "{done:?}");
+        let mapped = mapper.join().unwrap();
+        saw(mapped);
+        match mapped {
+            // Wholly first (or, for the end of the domain, wholly after: the
+            // domain's capability is then `GONE`).
+            Done::Ran([status::OK | status::GONE | status::NO_CAPABILITY, ..]) => {}
+            other => panic!("{other:?}"),
+        }
+        s.check_waits();
+        assert_eq!(s.charged_ahead(), 0);
+        match against {
+            Against::Delete | Against::Revoke => {
+                assert!(s.capability_of(d, through).is_none());
+                // What `MAP_INTO` put in the child from a capability that
+                // was deleted is left to the one it was derived from; a
+                // revocation takes it.
+                if !(into_child && against == Against::Delete) {
+                    assert!(s.mappings(d).is_empty(), "{:?}", s.mappings(d));
+                    assert_eq!(s.global().objects.references(object), 1);
+                }
+            }
+            Against::End => {}
+            Against::Destroy => {
+                assert!(s.global().objects.get(object).is_none());
+                assert!(s.global().objects.get(paying).is_none());
+                assert!(s.mappings(d).is_empty(), "{:?}", s.mappings(d));
+            }
+        }
+        // Everything goes, and every page is back where it came from: the
+        // domain keeps the page tables it made, and nothing is being freed.
+        for slot in [through, memory, sub] {
+            let deleted = syscall(&s, m, 0, call::DELETE, args([slot, 0, 0, 0]));
+            assert!(
+                matches!(deleted, Done::Ran([status::OK | status::NO_CAPABILITY, ..])),
+                "{deleted:?}"
+            );
+        }
+        if against != Against::End {
+            let ended = syscall(&s, m, 0, call::DOMAIN_END, args([child, 0, 0, 0]));
+            assert!(matches!(ended, Done::Ran([status::OK, ..])), "{ended:?}");
+        }
+        free_endings(&s, 0);
+        s.check_waits();
+        assert!(s.global().objects.get(object).is_none());
+        assert!(s.mappings(d).is_empty());
+        assert_eq!(s.global().domains.iter().flatten().count(), 1);
+        assert_eq!(s.freeing_frames(Some(budget)), 0);
+        let tables = s.global().domains[d].as_ref().unwrap().charged;
+        let spent = left - s.global().objects.left(budget);
+        assert!(spent <= tables + 1, "{spent} pages not back, {tables} of them tables");
+    });
+    assert!(seen(&[status::OK, status::GONE]), "the model never cut the MAP, or always did");
+}
+
+#[test]
+fn loom_a_map_in_steps_racing_the_delete_of_its_capability() {
+    map_in_steps_against(false, Against::Delete);
+}
+
+#[test]
+fn loom_a_map_in_steps_racing_a_revocation_that_reaches_its_capability() {
+    map_in_steps_against(false, Against::Revoke);
+}
+
+#[test]
+fn loom_a_map_into_in_steps_racing_a_revocation_that_reaches_its_capability() {
+    map_in_steps_against(true, Against::Revoke);
+}
+
+#[test]
+fn loom_a_map_into_in_steps_racing_the_end_of_the_domain() {
+    map_in_steps_against(true, Against::End);
+}
+
+#[test]
+fn loom_a_map_in_steps_racing_a_destroy_of_the_memorys_budget() {
+    map_in_steps_against(false, Against::Destroy);
+}
+
+/// The last capability to a large object is deleted by `m` on core 0 (the
+/// object is gone at once and its pages are being freed, three holds) while
+/// `t` on core 1 maps it into a child domain through that capability, three
+/// holds. The `MAP_INTO` comes first, and its mapping keeps the object until
+/// the child ends, so that nothing is freed under it; or it finds no
+/// capability; or the capability goes between its holds and it answers
+/// `GONE`, after which the pages are freed, by one of the two. No page is
+/// free while it is mapped (the kernel's own checks: a frame freed twice or
+/// a mapped page cleared would be caught by the allocator), and all are back
+/// when the child has ended.
+#[test]
+fn loom_the_steps_that_free_an_object_racing_a_map_into_of_it() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    seen(&[]);
+    check_big(|| {
+        let (s, budget, _) = world();
+        small_steps(&s);
+        let notification = s.create_unowned(Object::notification());
+        let (m, t, _) = two_threads(&s, budget, notification);
+        let b = crate::scheduler::BUDGET_SLOT as u64;
+        let d = s.domain_of(m);
+        let left = s.global().objects.left(budget);
+        let memory = made(&s, m, call::ALLOCATE, [b, LARGE, 0, 0]);
+        let object = s.capability_of(d, memory).expect("memory").object;
+        let child = made(&s, m, call::DOMAIN_CREATE, [b, 0, 0, 0]);
+        let at = crate::space::USER_BASE as u64 + 0x10_0000;
+        let mapper = {
+            let s = s.clone();
+            let a = [child, memory, at, rights::READ];
+            spawn_big(move || syscall(&s, t, 1, call::MAP_INTO, args(a)))
+        };
+        let deleted = syscall(&s, m, 0, call::DELETE, args([memory, 0, 0, 0]));
+        assert!(matches!(deleted, Done::Ran([status::OK, ..])), "{deleted:?}");
+        let mapped = mapper.join().unwrap();
+        saw(mapped);
+        match mapped {
+            Done::Ran([status::OK | status::GONE | status::NO_CAPABILITY, ..]) => {}
+            other => panic!("{other:?}"),
+        }
+        s.check_waits();
+        assert!(s.capability_of(d, memory).is_none());
+        let ended = syscall(&s, m, 0, call::DOMAIN_END, args([child, 0, 0, 0]));
+        assert!(matches!(ended, Done::Ran([status::OK, ..])), "{ended:?}");
+        free_endings(&s, 0);
+        s.check_waits();
+        assert!(s.global().objects.get(object).is_none());
+        assert_eq!(s.global().domains.iter().flatten().count(), 1);
+        assert_eq!(s.freeing_frames(Some(budget)), 0);
+        let tables = s.global().domains[d].as_ref().unwrap().charged;
+        let spent = left - s.global().objects.left(budget);
+        assert!(spent <= tables + 1, "{spent} pages not back, {tables} of them tables");
+    });
+    assert!(
+        seen(&[status::OK, status::GONE, status::NO_CAPABILITY]),
+        "the model never cut the MAP_INTO, or always did"
+    );
+}
+
+/// Memory that is being freed, and two who free it. `t` on core 1 deletes
+/// the last capability to a large object (three holds, a refund each); `m`
+/// on core 0, meanwhile, either destroys the budget that paid for it, whose
+/// steps free what the budget has being freed, or asks the budget for more
+/// than it has left without those pages, and frees them itself before it
+/// tries again. Every step takes pages from the end of the tree under the
+/// budget's lock, so no page is freed twice and none is left: both calls
+/// answer, and the budget has exactly what the answers say.
+fn freeing_against(destroy: bool) {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    seen(&[]);
+    check_big(move || {
+        let (s, budget, _) = world();
+        small_steps(&s);
+        let notification = s.create_unowned(Object::notification());
+        let (m, t, _) = two_threads(&s, budget, notification);
+        let b = crate::scheduler::BUDGET_SLOT as u64;
+        let d = s.domain_of(m);
+        let left = s.global().objects.left(budget);
+        // A budget that pays for the object (12 pages and a chunk) and has
+        // two pages over: three more pages, which cost four, need the
+        // object's.
+        let sub = made(&s, m, call::SPLIT, [b, 15, 0, 0]);
+        let paying = s.capability_of(d, sub).expect("the budget").object;
+        let memory = made(&s, m, call::ALLOCATE, [sub, LARGE, 0, 0]);
+        let object = s.capability_of(d, memory).expect("memory").object;
+        assert_eq!(s.global().objects.left(paying), 2);
+        let deleter = {
+            let s = s.clone();
+            spawn_big(move || syscall(&s, t, 1, call::DELETE, args([memory, 0, 0, 0])))
+        };
+        let done = if destroy {
+            syscall(&s, m, 0, call::DESTROY, args([sub, 0, 0, 0]))
+        } else {
+            allocating(&s, m, 0, sub)
+        };
+        let deleted = deleter.join().unwrap();
+        assert!(matches!(deleted, Done::Ran([status::OK, ..])), "{deleted:?}");
+        saw(done);
+        s.check_waits();
+        assert_eq!(s.charged_ahead(), 0);
+        assert!(s.global().objects.get(object).is_none());
+        if destroy {
+            assert!(matches!(done, Done::Ran([status::OK, ..])), "{done:?}");
+            assert!(s.global().objects.get(paying).is_none());
+            assert_eq!(s.freeing_frames(Some(budget)), 0);
+            assert_eq!(s.global().objects.left(budget), left);
+        } else {
+            assert_eq!(s.freeing_frames(Some(paying)), 0);
+            match done {
+                // Before the `DELETE` began there was nothing to free.
+                Done::Ran([status::NO_MEMORY, ..]) => {
+                    assert_eq!(s.global().objects.left(paying), 15);
+                }
+                Done::Ran([status::OK, ..]) => {
+                    assert_eq!(s.global().objects.left(paying), 15 - 4 - 1);
+                }
+                other => panic!("{other:?}"),
+            }
+        }
+    });
+    if !destroy {
+        assert!(seen(&[status::OK, status::NO_MEMORY]), "the model never found memory being freed");
+    }
+}
+
+#[test]
+fn loom_the_steps_that_free_an_object_racing_a_destroy_of_its_budget() {
+    freeing_against(true);
+}
+
+#[test]
+fn loom_the_steps_that_free_an_object_racing_an_allocation_that_needs_its_pages() {
+    freeing_against(false);
+}
+
 /// As `check_big`, with one forced preemption: a counter slot is dozens of
 /// words, each a point loom must interleave, so the models of the counters keep
 /// to what one preemption can show (a reader cut in the middle of a writer, or

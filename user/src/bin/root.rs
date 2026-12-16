@@ -12,7 +12,7 @@ use user::boot::Boot;
 use user::device_memory;
 use user::link::lazy::{NOWHERE, PAGE_AT};
 use user::link::lodger::{HELLO, LOAN, REPORT, TAKEN};
-use user::link::stubborn;
+use user::link::{large, stubborn};
 #[cfg(target_arch = "x86_64")]
 use user::ports_create;
 use user::rights::{ALL, CONTROL, GRANT, READ, RECEIVE, SEND, SPEND};
@@ -228,6 +228,80 @@ fn stubborn(boot: &Boot) -> Result<(), &'static str> {
         return Err("pages did not come back");
     }
     println!("root: destroyed a child that would not exit; its {STUBBORN_PAGES} pages came back");
+    for slot in [report, answer] {
+        delete(slot).map_err(|_| "could not delete")?;
+    }
+    Ok(())
+}
+
+/// Starts `large` on a budget that pays for one object of a quarter of the
+/// machine's free memory, or of `LARGE_MOST` pages if that is less, and
+/// little more (`docs/limits.md` 4.4 step 3), waits
+/// while it makes, maps, shares and frees objects of that size, and then
+/// destroys the budget under it, with such an object mapped and two threads
+/// running: every page comes back.
+fn large(boot: &Boot) -> Result<(), &'static str> {
+    /// It clears a quarter of the machine three times, on an emulator.
+    const LARGE_PATIENCE: u64 = 200_000_000_000;
+    let report = create_endpoint(BUDGET).map_err(|_| "no endpoint")?;
+    let answer = create_reply(BUDGET).map_err(|_| "no reply object")?;
+    /// The most pages of the object: 1.14 GiB, which is past what a tree of
+    /// two levels holds (260 608 pages), so a machine with 5 GiB or more has
+    /// a tree of three. Not more, because every page the kernel clears is a
+    /// page the host of an emulated machine must find, and the matrix runs
+    /// several machines at once: a quarter of 16 GiB each was more than a
+    /// 16 GiB host has. The kernel has no such limit; raise this to measure.
+    const LARGE_MOST: usize = 300_000;
+    let before = left(BUDGET);
+    let pages = (before / 4).min(LARGE_MOST);
+    let cost = abi::memory_cost(pages as u64).ok_or("too large")? as usize;
+    // The program itself (its image has 3 MiB of zeroes: 768 pages and their
+    // tree), and the page tables of two mappings of the object, one of them
+    // in a child: one for every 512 pages and a few above.
+    let budget_pages = cost + 2 * (pages / 512 + pages / (512 * 512) + 8) + 512 + 800;
+    let budget = split(BUDGET, budget_pages).map_err(|_| "no budget")?;
+    let capabilities = [
+        give(report, large::REPORT, SEND, 0),
+        give(budget, abi::BUDGET_SLOT as u64, SPEND, 0),
+    ];
+    let program = Program {
+        name: "large",
+        image: boot.image("large"),
+        argument: pages as u64,
+        capabilities: &capabilities,
+    };
+    let spawned = spawn_then(&program, budget, &mut |_| {}).map_err(|_| "could not start it")?;
+    // What starting it cost root itself: the page tables of the window it
+    // filled the image's 3 MiB segment through, which stay with root's
+    // domain (`docs/limits.md` 4.4 step 4). No more than the segment needs.
+    let started = left(BUDGET);
+    let own = before - budget_pages - started;
+    if own > program.image.len() / (512 * 4096) + 1 {
+        println!("root: WRONG, starting large cost root {own} pages of its own");
+        return Err("the window cost too much");
+    }
+    let got = receive(report, answer, 0, clock() + LARGE_PATIENCE);
+    if !matches!(got, Ok(ref got) if got.message.label == large::READY) {
+        return Err("large did not say it was ready");
+    }
+    let from = clock();
+    destroy(budget).map_err(|_| "could not destroy its budget")?;
+    let destroyed = (clock() - from) / 1_000_000;
+    if domain_info(spawned.child) != Err(Error::Gone) || destroy(budget) != Err(Error::Gone) {
+        return Err("something of large is left");
+    }
+    for slot in [spawned.child, spawned.thread, budget] {
+        delete(slot).map_err(|_| "could not delete")?;
+    }
+    let after = left(BUDGET);
+    if after != started + budget_pages {
+        println!("root: WRONG, {started} pages and {budget_pages} of large before, {after} after");
+        return Err("pages did not come back");
+    }
+    println!(
+        "root: destroyed the budget of a domain with {pages} pages mapped in {destroyed} ms; all \
+         {budget_pages} pages came back"
+    );
     for slot in [report, answer] {
         delete(slot).map_err(|_| "could not delete")?;
     }
@@ -621,6 +695,9 @@ fn main(_: usize) {
     if let Err(what) = stubborn(&boot) {
         println!("root: WRONG, {what}");
     }
+    if let Err(what) = large(&boot) {
+        println!("root: WRONG, {what}");
+    }
     match many_copies() {
         Ok(()) => println!("root: revoked 20 copies of a capability"),
         Err(what) => println!("root: WRONG, {what}"),
@@ -681,7 +758,9 @@ fn main(_: usize) {
                 println!("root: WRONG, could not give {name} its ceiling");
             }
         };
-        if let Some(child) = start_then(&boot, name, argument, capabilities, PAGES, &mut ceiling) {
+        // The heap test takes a block of 2.7 MiB beside the rest.
+        let pages = if name == "heap" { 2 * PAGES } else { PAGES };
+        if let Some(child) = start_then(&boot, name, argument, capabilities, pages, &mut ceiling) {
             // The program runs on without it.
             let _ = delete(child);
             started += 1;

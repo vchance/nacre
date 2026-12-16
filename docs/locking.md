@@ -404,7 +404,7 @@ alone, and a budget's first object costs one page, not two, once in 512 chunks.
 | `SPLIT` | own table; the parent's lock once (charge, child placed with its depth); tree node | one charge under the parent's lock; no share is computed (stage L1 of docs/limits.md removed the kernel pages) |
 | `ALLOCATE`, first step | own table; the budget's lock once for the whole cost; a reference to the budget; the thread's `making` lock | two allocations from one budget are separate by what each charged; the reference stops the budget being freed under the record |
 | later steps and the record | the thread's `making` lock alone; then (shared, own table) the budget's lock once to place the object (`place_charged`, the pages already charged), tree node | no frame is free while zeroed (stage 1's rule); the object appears with all its pages or not at all |
-| `ALLOCATE` cancelled (`REVOKE`, `DESTROY`, the thread's end) | exclusive: the `making` lock, then frames freed, then refund | as stage 1 |
+| `ALLOCATE` cancelled (`REVOKE`, `DESTROY`, the thread's end) | exclusive: the `making` lock, then frames freed, then refund; since L2 step 3 of docs/limits.md a tree of more than one level is not freed there but linked on its budget's list of memory being freed, under the budget's lock, and freed in steps | as stage 1 |
 
 None of it is read by the IPC path without capabilities, which holds only a
 table and the locks of IPC objects. A call with capabilities holds the
@@ -670,8 +670,8 @@ the hold is the longest slow call. After:
 | Lock | Contenders | Longest hold |
 |---|---|---|
 | Table | cores running the domain, and those sending it capabilities or revoking from it | a search of the table (32 slots) |
-| Holders | cores using that object's capabilities | one leaf: 512 pages unmapped and a shootdown (16 384 for device memory) |
-| Domain | cores mapping into, or unmapping from, that domain | 512 pages (16 384 for device memory) |
+| Holders | cores using that object's capabilities | one leaf: at most 512 pages unmapped and a shootdown, at any size of mapping (docs/limits.md 4.4 step 3) |
+| Domain | cores mapping into, or unmapping from, that domain | 512 pages, at any size of mapping |
 | Budget | cores charging that budget | constant |
 | World, shared | exclusive holders | one exclusive hold: the rows of docs/realtime.md that stay exclusive |
 
@@ -1117,6 +1117,37 @@ differ.
    needs a GICv3 driver.
 5. **Measure on the development machine now**, and on a rented many-core Arm
    server once before stage 5.
+
+### L2 step 3 of docs/limits.md: what it adds to the locks (2026-12-15)
+
+No lock is added and no rank changes. Stages 4 and later of this plan are
+still not built (owner decision 5).
+
+- **The budget's lock** now also guards the budget's list of memory **being
+  freed**: one word in the budget (the last tree) and three words in each
+  listed tree's root. Linking a tree in is constant, allocates nothing, and
+  is done by whoever drops the last reference to a large memory object or
+  gives up a half-made one, in a shared section (`ALLOCATE`) or an exclusive
+  hold. The kernel's own lock guards the same list for memory no budget paid
+  for.
+- **Freeing from a list** (`Objects::free_step`) is done only under the world
+  lock held exclusively. It reads the first tree under the budget's lock,
+  frees at most 512 pages from the tree's end with no budget lock held, and
+  takes the lock again to unlink an emptied tree; then it refunds. Frames are
+  free before the budget is told so, as for every refund (3.9).
+- **`MAP`, `MAP_INTO`, `DELETE` and the rest stay exclusive**, and are now
+  several holds for a large object, the thread a `Work` between them as a
+  `DESTROY` is. What is kept between holds is in the mapping's record (how
+  many pages are mapped, and the thread that is mapping), in the list, and
+  in the thread: nothing a later stage's per-domain or per-object lock would
+  have to hold across a preemption. When `MAP` moves under a domain lock
+  (stage 4) each hold of that lock is one of these steps, 512 pages.
+- **`ALLOCATE` that reclaims.** A shared `ALLOCATE` that its budget cannot
+  pay, when the budget has a list, leaves the shared section, frees the
+  list in exclusive holds (`Work::Reclaim`), and tries once more, shared.
+- Loom models of the new pairs: `loom_a_map_in_steps_racing_*`,
+  `loom_a_map_into_in_steps_racing_*`, `loom_the_steps_that_free_an_object_*`
+  (`core/src/loom_tests.rs`).
 
 ### After stage L1 of docs/limits.md (2026-12-15)
 

@@ -15,9 +15,10 @@ use crate::{
 };
 
 /// Where a memory object is mapped while the parent fills it, and no longer:
-/// room for one of 512 pages. Above the heap. Two threads of a program must not
-/// spawn at once: the second would find the address taken.
-const WINDOW: usize = 0x4000_7000_0000;
+/// 384 GiB into program memory, above the heap, with room for one of 64 GiB
+/// (a segment is one object whatever its size). Two threads of a program
+/// must not spawn at once: the second would find the address taken.
+const WINDOW: usize = 0x4060_0000_0000;
 
 /// The pages of a child's first stack, as the kernel gives the root task.
 const STACK_PAGES: u64 = 4;

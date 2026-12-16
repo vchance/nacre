@@ -5,7 +5,7 @@ use crate::mm::PAGE;
 use crate::space::{AddressSpace, USER_BASE, USER_END};
 
 pub(super) const EXECUTE: u32 = 1;
-const WRITE: u32 = 2;
+pub(super) const WRITE: u32 = 2;
 
 /// One program header's worth.
 #[derive(Clone, Copy)]

@@ -7,6 +7,68 @@ meaning of an argument, a result or a status bumps the major version; one that
 adds a call or a feature bit bumps the minor version. `call::VERSION` reports
 both. Call numbers are never reused.
 
+## 3.2 (2026-12-15): memory objects of any size
+
+Why: a memory object held at most 512 pages (2 MiB), because its pages were
+listed in one frame and mapped, unmapped and freed in one hold of the kernel's
+lock (`docs/limits.md` 1.2 and 4.1). Its pages are now listed by a tree of up
+to three levels, and everything done to them is done 512 pages a hold
+(`docs/limits.md` 4.4 step 3).
+
+Added:
+
+- `MEMORY_PAGES_MAX` (133 431 296 pages, 509 GiB) and `memory_cost(pages)`,
+  what an object costs its budget.
+
+Changed, no argument or result moves; a program built for 3.0 or 3.1 runs unchanged
+(nothing that succeeded now fails):
+
+- `ALLOCATE` takes up to `MEMORY_PAGES_MAX` pages; it answered `INVALID`
+  above 512. An object of more than 512 pages costs its pages, a page for
+  every 512 of them, a page for every 262 144 above 260 608, and one more.
+- `MAP` and `MAP_INTO` map 512 pages a hold. Between holds the caller can be
+  preempted, other threads may see the first part of the object mapped, and
+  the capability can go: the call then answers `GONE`. Whatever the failure,
+  nothing stays mapped when the call answers (what was mapped is unmapped
+  first, in the same steps).
+- `DELETE`, `REVOKE`, `DESTROY` and a domain's end unmap 512 pages a hold,
+  and free the pages of a memory object of more than 512 pages 512 a hold.
+  The object itself is gone at once (capabilities to it are gone, nothing
+  can map it); its pages are *being freed* and stay charged to its budget
+  until each is free. The call that dropped the last reference answers when
+  they all are, so `user::delete` followed by `user::allocate` of the same
+  size succeeds as before.
+- A thread stopped (`THREAD_STOP`, its domain's end) in the middle of
+  freeing leaves the pages being freed. They are freed by the `DESTROY` of
+  the budget, by the end of a domain that budget pays for, or by the next
+  `ALLOCATE` from the budget that it cannot otherwise pay, which frees them
+  and tries once more. Other calls that charge the budget (`CREATE`,
+  `SPLIT`, `DOMAIN_CREATE`, `THREAD_CREATE`, the page tables and records of
+  `MAP`) do not: they may answer `NO_MEMORY` until one of the three has run.
+- Device memory of any size is mapped and unmapped in the same steps (a
+  screen of 16 384 pages was mapped in one hold).
+### The `user` and `loader` libraries at 3.2 (no kernel change)
+
+The libraries no longer cut what they ask the kernel for into 2 MiB
+(`docs/limits.md` 4.4 step 4):
+
+- `loader`: an image has any number of loadable segments, each of any size,
+  and a plan is one memory object a segment and one for the stack.
+  `Image::segments` and `Plan::steps` are iterators (they were slices of a
+  fixed table); `MAX_SEGMENTS`, `MAX_OBJECT_PAGES`, `MAX_MAPPINGS`,
+  `ElfError::TooManySegments` and `PlanError::TooManyMappings` are gone.
+  New: loadable segments must be in ascending order of address, as ELF has
+  them (`ElfError::Unordered`); images built by the toolchains in use are.
+- `user::heap`: the heap grows by one memory object of whatever size is
+  needed (it grew 2 MiB at a time, a capability slot each). Its addresses
+  moved to 256 GiB into program memory (`heap::BASE`), with 128 GiB kept for
+  it; it was within the first 1.5 GiB, where it met the stack. A program
+  that mapped its own memory at fixed addresses from 256 GiB to 384 GiB
+  must move it.
+- `user::spawn` fills a segment through a window at 384 GiB (64 GiB of
+  addresses), and `user::boot` maps the boot images from 448 GiB, 1 GiB of
+  addresses each: an image is no longer limited to 2 MiB.
+
 ## 3.1 (2026-12-15): entropy and wall-clock time
 
 Why: the first two devices of the plan (`ARCHITECTURE.md` sections 10 and 16

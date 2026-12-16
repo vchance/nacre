@@ -10,7 +10,8 @@
 //!
 //! A budget counts one thing: its **pages**, what it may have the kernel use
 //! for it, whether the frame is one a program maps or one the kernel uses for
-//! the program (a chunk, a page table, a memory object's page list). The kernel
+//! the program (a chunk, a page table, the tree that lists a memory object's
+//! pages). The kernel
 //! pool is only where such a frame comes from first: when it is empty a kernel
 //! object takes a frame of sandbox memory and maps it (`frames`,
 //! `docs/limits.md` section 3). So the frames held for a budget, of either
@@ -77,6 +78,29 @@
 //! does, short of never reusing the memory), and nothing here looks things up
 //! that way.
 //!
+//! # Memory being freed (`docs/limits.md` 4.4 step 3)
+//!
+//! A memory object has any number of pages (`frames::PageTree`), and no hold
+//! of a lock may free more than a bounded number of them. So when the last
+//! reference to one goes, its *identity* goes at once, as for any object (its
+//! place is free, no id finds it), but a tree of more than one level is not
+//! freed: it is put last on its budget's list of trees **being freed**
+//! (`release_noting`, `enqueue`), still charged, holding the reference to
+//! the budget that the object's chunk held for it. The kernel's own memory
+//! has a list of its own. A list is first in, first out; each tree on it has
+//! a ticket, from a counter that only grows, and `Owed` (a budget and a
+//! ticket) is how a caller says "what I left there": `owed` is true while a
+//! tree with that ticket or an earlier one is listed. `free_step` takes up
+//! to so many pages off the end of the first tree, frees them and then
+//! refunds them, and takes the tree off when it is empty. The list is linked
+//! through three words of each tree's root, so listing a tree allocates
+//! nothing and cannot fail. Who calls `free_step`, and when, is the
+//! scheduler's business (`scheduler/mapping.rs` `drain`).
+//!
+//! A budget with a list is not whole (`left < total`) and is referred to by
+//! its trees, so it is not destroyed with a list: `DESTROY` frees the list
+//! first, a step at a time.
+//!
 //! # Concurrency (`docs/locking.md` 3.2)
 //!
 //! Some calls hold the world lock only shared, so several cores are in here at
@@ -92,7 +116,13 @@
 //!   most one is held, nothing ranked is taken under it (the rank checker sees
 //!   to both), and each hold is a constant: a charge, a place in a chunk, at
 //!   most with the one new chunk that takes, or a removal. No frames of an
-//!   object are zeroed or freed under it.
+//!   object are zeroed or freed under it. Its list of trees being freed is
+//!   under it too: a tree is linked in or out in a constant (`enqueue`,
+//!   which a shared section may do). `free_step`, which only exclusive
+//!   holders of the world lock call, reads which tree is first under it,
+//!   frees from that tree with no budget lock held (nobody else frees while
+//!   the world is held exclusively, and nobody queues), and unlinks the
+//!   tree under it when no page is left.
 //! * **A place in a chunk** is written only while its bit in the chunk's
 //!   `occupied` is clear, under the owner's lock, and read only once the bit is
 //!   seen set; it is set after the entry is written.
@@ -112,7 +142,7 @@ use core::sync::atomic::{AtomicBool, AtomicUsize as Count};
 
 use crate::arch::Arch;
 use crate::cap::{DEAD, Kind, ObjectId};
-use crate::frames::{Class, FrameAllocator, PageList};
+use crate::frames::{Class, FrameAllocator, PageTree};
 use crate::metrics::Metrics;
 use crate::mm::PAGE;
 use crate::records::RecordId;
@@ -198,7 +228,7 @@ pub enum Object<A: Arch> {
     /// Pages that holders with the read right can map, and the budget they
     /// were charged to, if any.
     Memory {
-        pages: PageList<A>,
+        pages: PageTree<A>,
         budget: Option<ObjectId>,
         /// The first of its mappings (`records`, the `OBJECT` ring). Each
         /// holds a reference, so there is none when the object goes.
@@ -221,6 +251,10 @@ pub enum Object<A: Arch> {
         /// to a budget split from it. Set only with the world lock held
         /// exclusively.
         dying: AtomicBool,
+        /// The last of the trees of memory it paid for that are **being
+        /// freed** (the module comment), by its root's address, or 0. Under
+        /// its lock.
+        freeing: Count,
     },
 }
 
@@ -287,25 +321,26 @@ impl<A: Arch> Object<A> {
         }
     }
 
-    /// `count` zeroed pages, at most `PageList::<A>::MAX`; `None` if memory runs out.
-    /// The caller charges `budget` for `memory_cost(count)` and acquires it.
+    /// `count` zeroed pages, taken in one go; `None` if memory runs out or
+    /// `count` is more than a tree holds. The caller charges `budget` for
+    /// `memory_cost(count)` and acquires it.
     pub fn memory(count: usize, budget: Option<ObjectId>) -> Option<Self> {
         Some(Object::Memory {
-            pages: PageList::<A>::allocate(count)?,
+            pages: PageTree::<A>::allocate(count)?,
             budget,
             mapped: None,
         })
     }
 
     /// A memory object of the kernel's own, charged to nobody, holding
-    /// `bytes` and zeroes after them; `None` if memory runs out or `bytes` need
-    /// more than `PageList::<A>::MAX` pages or are empty.
+    /// `bytes` and zeroes after them, made in one go (at boot); `None` if
+    /// memory runs out or `bytes` are empty.
     pub fn memory_holding(bytes: &[u8]) -> Option<Self> {
         let count = bytes.len().div_ceil(crate::mm::PAGE);
-        if !(1..=PageList::<A>::MAX).contains(&count) {
+        if count == 0 {
             return None;
         }
-        let mut pages = PageList::<A>::allocate(count)?;
+        let mut pages = PageTree::<A>::allocate(count)?;
         pages.fill(bytes);
         Some(Object::Memory {
             pages,
@@ -314,9 +349,10 @@ impl<A: Arch> Object<A> {
         })
     }
 
-    /// What a memory object of `count` pages costs: the pages and their list.
+    /// What a memory object of `count` pages costs: the pages and the frames
+    /// that list them (`PageTree::cost`). Panics past what a tree holds.
     pub fn memory_cost(count: usize) -> usize {
-        count + 1
+        PageTree::<A>::cost(count, PageTree::<A>::FAN_LOG).expect("more pages than a memory object has")
     }
 
     /// A budget of `pages`.
@@ -327,6 +363,7 @@ impl<A: Arch> Object<A> {
             parent: None,
             depth: 0,
             dying: AtomicBool::new(false),
+            freeing: Count::new(0),
         }
     }
 
@@ -339,6 +376,7 @@ impl<A: Arch> Object<A> {
             parent: Some(parent),
             depth,
             dying: AtomicBool::new(false),
+            freeing: Count::new(0),
         }
     }
 
@@ -351,6 +389,7 @@ impl<A: Arch> Object<A> {
                 parent,
                 depth,
                 dying,
+                ..
             } => Some(Account {
                 left: left.load(Relaxed),
                 total: total.load(Relaxed),
@@ -482,6 +521,16 @@ pub enum ChargeError {
     NoMemory,
 }
 
+/// Memory that is being freed and that somebody means to see freed: the list
+/// it is on (a budget's, or the kernel's own) and its ticket there
+/// (`Objects::owed`). It names nothing that can dangle: a budget that is gone
+/// has no list, and a ticket is never given twice.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Owed {
+    pub budget: Option<ObjectId>,
+    pub ticket: u64,
+}
+
 /// A reference to an object that its holder **owns**: one count of the
 /// object's `references`, which keeps it alive. It is not `Copy` or `Clone`
 /// (`Objects::retain` makes another, counted), and it must be given back, or
@@ -551,6 +600,11 @@ pub struct Objects<A: Arch> {
     /// so an id is not matched by an object made after its own was destroyed
     /// until 2^32 objects have been made in between.
     next_generation: AtomicU32,
+    /// The last of the kernel's own trees of memory that are being freed, as
+    /// a budget's `freeing`; under `kernel`.
+    kernel_freeing: Count,
+    /// The ticket the next tree to be freed is given: they only grow.
+    next_ticket: core::sync::atomic::AtomicU64,
     machine: PhantomData<A>,
 }
 
@@ -580,6 +634,8 @@ impl<A: Arch> Objects<A> {
             kernel: SpinLock::new(()),
             kernel_room: AtomicU32::new(NO_CHUNK),
             next_generation: AtomicU32::new(1),
+            kernel_freeing: Count::new(0),
+            next_ticket: core::sync::atomic::AtomicU64::new(1),
             machine: PhantomData,
         }
     }
@@ -590,6 +646,8 @@ impl<A: Arch> Objects<A> {
             kernel: SpinLock::new(()),
             kernel_room: AtomicU32::new(NO_CHUNK),
             next_generation: AtomicU32::new(1),
+            kernel_freeing: Count::new(0),
+            next_ticket: core::sync::atomic::AtomicU64::new(1),
             machine: PhantomData,
         }
     }
@@ -684,12 +742,17 @@ impl<A: Arch> Objects<A> {
                     chunk.occupied.fetch_and(!(1 << slot), AcqRel);
                     // SAFETY: it was there, `&mut self` means nothing else
                     // looks at it, and its bit is now clear.
-                    drop(unsafe { (*chunk.places[slot].get()).assume_init_read() });
+                    let entry = unsafe { (*chunk.places[slot].get()).assume_init_read() };
+                    if let Object::Budget { freeing, .. } = &entry.object {
+                        Self::drop_list(freeing);
+                    }
+                    drop(entry);
                 }
             }
             self.free_chunk(number);
         }
         self.kernel_room.store(NO_CHUNK, Relaxed);
+        Self::drop_list(&self.kernel_freeing);
     }
 
     /// Counts one more reference to the object `id` names, and returns it as a
@@ -757,6 +820,19 @@ impl<A: Arch> Objects<A> {
     /// from `get` of `handle` (dropping the last reference destroys the object)
     /// or of the budget that paid for it (its chunk's reference goes then).
     pub fn release_counted(&self, meter: Option<Meter>, handle: Handle) -> bool {
+        self.release_noting(meter, handle, &mut None)
+    }
+
+    /// `release_counted`, for a caller that frees what it drops: if the object
+    /// was memory in a tree too large to free in one hold, the tree is now
+    /// last on its budget's list of trees **being freed**, and `queued` says
+    /// which list and with what ticket (`free_step`, `owed`).
+    pub fn release_noting(
+        &self,
+        meter: Option<Meter>,
+        handle: Handle,
+        queued: &mut Option<Owed>,
+    ) -> bool {
         let mut next = Some(handle.keep());
         let (mut gone, mut first) = (false, true);
         while let Some(id) = next.take() {
@@ -775,13 +851,15 @@ impl<A: Arch> Objects<A> {
             let chunk = self.chunk(number).expect("has the object");
             let owner = chunk.owner();
             // What it was charged, which goes back to the budget that paid for
-            // the chunk once its frames are free.
+            // the chunk once its frames are free: now, unless its frames are
+            // freed later, in steps, and refunded as they go.
             let refunds = paid_by(&entry.object).is_some();
             debug_assert!(
                 paid_by(&entry.object).is_none_or(|b| Some(b) == owner),
                 "charged to another than paid for its chunk"
             );
-            let pages = if refunds { cost_of(&entry.object) } else { 0 };
+            let large = matches!(&entry.object, Object::Memory { pages, .. } if pages.is_large());
+            let pages = if refunds && !large { cost_of(&entry.object) } else { 0 };
             // Take the entry out, under the owner's lock. The owner is kept
             // alive until it has been paid back: by the chunk's reference to it
             // if that goes with the chunk, else by one more taken here.
@@ -809,12 +887,26 @@ impl<A: Arch> Objects<A> {
                         self.hold(budget);
                     }
                 }
-                (entry.object, emptied, owner.filter(|_| owes))
+                let object = match entry.object {
+                    // Nothing names it any more; its frames stay charged, on
+                    // the list, which holds a reference to the budget.
+                    Object::Memory { pages, .. } if large => {
+                        *queued = Some(self.enqueue(owner, pages));
+                        None
+                    }
+                    object => Some(object),
+                };
+                (object, emptied, owner.filter(|_| owes))
             };
-            if let Some(Account { left, total, .. }) = object.account() {
+            if let Some(Object::Budget { left, total, freeing, .. }) = &object {
                 // Everything charged to it holds a reference, directly or
                 // through its chunk, so has been freed and refunded by now.
-                assert_eq!(left, total, "budget destroyed with pages still charged");
+                assert_eq!(
+                    left.load(Relaxed),
+                    total.load(Relaxed),
+                    "budget destroyed with pages still charged"
+                );
+                assert_eq!(freeing.load(Relaxed), 0, "budget destroyed with memory being freed");
             }
             // Dropping it frees its pages, and the frame goes, **before**
             // either is refunded.
@@ -831,6 +923,164 @@ impl<A: Arch> Objects<A> {
             }
         }
         gone
+    }
+
+    /// Where `owner` (a budget, or the kernel) names the last of its trees
+    /// being freed. `None` if `owner` is not a budget any more.
+    fn freeing_cell(&self, owner: Option<ObjectId>) -> Option<&Count> {
+        match owner {
+            None => Some(&self.kernel_freeing),
+            Some(budget) => match self.get(budget) {
+                Some(Object::Budget { freeing, .. }) => Some(freeing),
+                _ => None,
+            },
+        }
+    }
+
+    /// Puts `tree` last on `owner`'s list of trees being freed, with
+    /// `owner`'s lock held. Constant work; nothing is allocated. The list
+    /// holds a reference to the budget from now until the tree is freed.
+    fn enqueue(&self, owner: Option<ObjectId>, tree: PageTree<A>) -> Owed {
+        let ticket = self.next_ticket.fetch_add(1, Relaxed);
+        // Alone, it is its own next.
+        let root = tree.list(ticket);
+        let cell = self.freeing_cell(owner).expect("locked, so there");
+        let last = cell.load(Relaxed);
+        if last != 0 {
+            let first = PageTree::<A>::listed_next(last);
+            PageTree::<A>::set_listed_next(root, first);
+            PageTree::<A>::set_listed_next(last, root);
+        }
+        cell.store(root, Relaxed);
+        if let Some(budget) = owner {
+            self.hold(budget);
+        }
+        Owed { budget: owner, ticket }
+    }
+
+    /// Puts `tree`, memory that nothing names any more and that `owner` (a
+    /// budget, or the kernel for `None`) is still charged for, frame for
+    /// frame, on `owner`'s list of trees being freed. The caller holds a
+    /// reference to the budget. May be called in a shared section.
+    pub fn queue(&self, meter: Option<Meter>, owner: Option<ObjectId>, tree: PageTree<A>) -> Owed {
+        let _held = self.lock(owner, meter);
+        self.enqueue(owner, tree)
+    }
+
+    /// The tickets of the first and the last tree on `owner`'s list of trees
+    /// being freed; `None` if it has none, or is no budget any more.
+    pub fn freeing(&self, meter: Option<Meter>, owner: Option<ObjectId>) -> Option<(u64, u64)> {
+        if let Some(budget) = owner {
+            matches!(self.get(budget), Some(Object::Budget { .. })).then_some(())?;
+        }
+        let _held = self.lock(owner, meter);
+        let last = self.freeing_cell(owner)?.load(Relaxed);
+        (last != 0).then(|| {
+            let first = PageTree::<A>::listed_next(last);
+            (PageTree::<A>::listed_ticket(first), PageTree::<A>::listed_ticket(last))
+        })
+    }
+
+    /// Whether what `owed` names is still to be freed: the list it is on has
+    /// a tree with its ticket or an older one. Tickets only grow and the list
+    /// is first in, first out, so this is one look at the first tree.
+    pub fn owed(&self, owed: Owed) -> bool {
+        self.freeing(None, owed.budget).is_some_and(|(first, _)| first <= owed.ticket)
+    }
+
+    /// One step of freeing `owner`'s trees: gives back up to `most` pages
+    /// from the end of the first one, with the frames of the tree that then
+    /// list nothing, and refunds the budget what was freed, after it is free.
+    /// A tree left with no page leaves the list, its root goes, and so does
+    /// its reference to the budget. Returns how many frames were freed; 0 if
+    /// there was no tree.
+    ///
+    /// Only for a holder of the world lock exclusively: no two cores may take
+    /// steps on one list at once, and the caller holds no `&Object` of the
+    /// budget from `get` (its last reference may go here).
+    pub fn free_step(&self, owner: Option<ObjectId>, most: usize) -> usize {
+        let first = {
+            if let Some(budget) = owner {
+                if !matches!(self.get(budget), Some(Object::Budget { .. })) {
+                    return 0;
+                }
+            }
+            let _held = self.lock(owner, None);
+            let last = self.freeing_cell(owner).expect("locked").load(Relaxed);
+            if last == 0 {
+                return 0;
+            }
+            PageTree::<A>::listed_next(last)
+        };
+        // With no lock: the first tree is this caller's alone (see above); a
+        // tree queued meanwhile touches the last tree's link, not this.
+        let mut tree = PageTree::<A>::listed(first);
+        let mut freed = tree.free(most);
+        if !tree.is_empty() {
+            tree.keep_listed();
+            if let Some(budget) = owner {
+                self.refund(budget, freed);
+            }
+            return freed;
+        }
+        {
+            let _held = self.lock(owner, None);
+            let cell = self.freeing_cell(owner).expect("locked");
+            let last = cell.load(Relaxed);
+            if last == first {
+                cell.store(0, Relaxed);
+            } else {
+                PageTree::<A>::set_listed_next(last, PageTree::<A>::listed_next(first));
+            }
+        }
+        // The root, the last frame it was charged for.
+        drop(tree);
+        freed += 1;
+        if let Some(budget) = owner {
+            self.refund(budget, freed);
+            self.release_counted(None, self.reclaim(budget));
+        }
+        freed
+    }
+
+    /// How many frames the trees on `owner`'s list still hold, which `owner`
+    /// is still charged for. Walks the list: for tests and reports, by the
+    /// exclusive holder.
+    pub fn freeing_frames(&self, owner: Option<ObjectId>) -> usize {
+        let Some(last) = self.freeing_cell(owner).map(|cell| cell.load(Relaxed)) else {
+            return 0;
+        };
+        if last == 0 {
+            return 0;
+        }
+        let (mut at, mut frames) = (last, 0);
+        loop {
+            at = PageTree::<A>::listed_next(at);
+            let tree = PageTree::<A>::listed(at);
+            frames += tree.frames();
+            tree.keep_listed();
+            if at == last {
+                return frames;
+            }
+        }
+    }
+
+    /// Frees every tree on the list whose last is in `cell`, in one go: for
+    /// the end of everything.
+    fn drop_list(cell: &Count) {
+        let last = cell.swap(0, Relaxed);
+        if last == 0 {
+            return;
+        }
+        let mut at = PageTree::<A>::listed_next(last);
+        loop {
+            let next = PageTree::<A>::listed_next(at);
+            drop(PageTree::<A>::listed(at));
+            if at == last {
+                return;
+            }
+            at = next;
+        }
     }
 
     /// Charges `budget` for `cost` pages, then creates the object `make`
@@ -873,26 +1123,21 @@ impl<A: Arch> Objects<A> {
         }
     }
 
-    /// As `create_charged`, for an object whose `cost` `budget`
-    /// has been charged already (an `ALLOCATE`'s): in one hold of the lock, so
-    /// that no other charge comes between. On failure they are refunded.
+    /// As `create_charged`, for an object that `budget` has been charged for
+    /// already (an `ALLOCATE`'s): in one hold of the lock, so that no other
+    /// charge comes between. On failure (no chunk has room and the budget
+    /// cannot pay for one, or it is going) the object is given back, still
+    /// charged: the caller frees it and refunds.
     pub fn place_charged(
         &self,
         meter: Option<Meter>,
         budget: ObjectId,
-        cost: usize,
         object: Object<A>,
-    ) -> Result<Handle, ChargeError> {
-        let held = self.lock_budget(budget, meter).ok_or(ChargeError::NoMemory)?;
-        match self.place(Some(budget), object) {
-            Ok(id) => Ok(Handle::new(id)),
-            Err(object) => {
-                drop(held);
-                drop(object);
-                self.refund_with(meter, budget, cost);
-                Err(ChargeError::NoMemory)
-            }
-        }
+    ) -> Result<Handle, Object<A>> {
+        let Some(_held) = self.lock_budget(budget, meter) else {
+            return Err(object);
+        };
+        self.place(Some(budget), object).map(Handle::new)
     }
 
     /// `SPLIT`: moves `pages` of budget `parent` to a new budget split from it.
@@ -915,6 +1160,7 @@ impl<A: Arch> Objects<A> {
             parent: Some(parent),
             depth: account.depth + 1,
             dying: AtomicBool::new(false),
+            freeing: Count::new(0),
         };
         match self.place(Some(parent), child) {
             Ok(id) => Ok(Handle::new(id)),
@@ -1249,7 +1495,7 @@ impl<A: Arch> Objects<A> {
 /// The pages an object was charged for, apart from its place in a chunk.
 fn cost_of<A: Arch>(object: &Object<A>) -> usize {
     match object {
-        Object::Memory { pages, .. } => Object::<A>::memory_cost(pages.len()),
+        Object::Memory { pages, .. } => pages.frames(),
         Object::Budget { total, .. } => total.load(Relaxed),
         _ => 0,
     }

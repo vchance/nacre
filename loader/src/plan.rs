@@ -1,8 +1,8 @@
 //! The steps a parent performs to build a child from an image. Plain data:
 //! nothing here makes a system call.
 
-use crate::elf::{Access, Image, Limits};
-use crate::{MAX_MAPPINGS, MAX_OBJECT_PAGES, PAGE};
+use crate::elf::{Access, Image, Limits, Segments};
+use crate::PAGE;
 
 /// Where the child's first stack goes. The caller chooses its size.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -37,7 +37,7 @@ pub struct Step<'a> {
     pub kind: StepKind,
     /// In the child, page aligned.
     pub address: u64,
-    /// At most [`MAX_OBJECT_PAGES`].
+    /// Any number: a segment or a stack is one object, whatever its size.
     pub pages: u64,
     /// Where in the object `data` goes. 0 if there is no data.
     pub offset: u64,
@@ -46,15 +46,6 @@ pub struct Step<'a> {
 }
 
 impl Step<'_> {
-    const EMPTY: Self = Step {
-        kind: StepKind::Segment,
-        address: 0,
-        pages: 0,
-        offset: 0,
-        data: &[],
-        access: Access::ReadOnly,
-    };
-
     /// The object's size in bytes.
     pub fn size(&self) -> u64 {
         self.pages * PAGE
@@ -81,17 +72,15 @@ pub enum PlanError {
     /// The segments or the entry point are outside these limits: the image
     /// was parsed with others.
     OutsideUserMemory,
-    /// More memory objects than a domain can map ([`MAX_MAPPINGS`]).
-    TooManyMappings,
 }
 
-/// What it takes to build one child.
-#[derive(Clone, Copy, Debug)]
+/// What it takes to build one child: plain data, and no table of steps, so
+/// as many as the image has segments.
+#[derive(Clone, Debug)]
 pub struct Plan<'a> {
     entry: u64,
-    stack_top: u64,
-    steps: [Step<'a>; MAX_MAPPINGS],
-    count: usize,
+    stack: Stack,
+    segments: Segments<'a>,
 }
 
 impl<'a> Plan<'a> {
@@ -115,12 +104,6 @@ impl<'a> Plan<'a> {
             .filter(|&bottom| limits.holds(bottom, stack.top))
             .ok_or(PlanError::StackOutsideUserMemory)?;
 
-        let mut plan = Plan {
-            entry: image.entry(),
-            stack_top: stack.top,
-            steps: [Step::EMPTY; MAX_MAPPINGS],
-            count: 0,
-        };
         for segment in image.segments() {
             let (start, end) = segment.page_range();
             if !limits.holds(start, end) {
@@ -129,68 +112,12 @@ impl<'a> Plan<'a> {
             if start < stack.top && bottom < end {
                 return Err(PlanError::StackOverlapsSegment);
             }
-            plan.region(
-                StepKind::Segment,
-                start,
-                end,
-                segment.address - start,
-                segment.data,
-                segment.access,
-            )?;
         }
-        plan.region(
-            StepKind::Stack,
-            bottom,
-            stack.top,
-            0,
-            &[],
-            Access::ReadWrite,
-        )?;
-        Ok(plan)
-    }
-
-    /// Adds the steps for the pages `[start, end)`, which hold `data` from
-    /// `lead` bytes in.
-    fn region(
-        &mut self,
-        kind: StepKind,
-        start: u64,
-        end: u64,
-        lead: u64,
-        data: &'a [u8],
-        access: Access,
-    ) -> Result<(), PlanError> {
-        let data_end = lead + data.len() as u64;
-        let mut at = 0;
-        while at < end - start {
-            let pages = ((end - start - at) / PAGE).min(MAX_OBJECT_PAGES);
-            let next = at + pages * PAGE;
-            // The part of the data that falls in this object.
-            let from = lead.max(at);
-            let to = data_end.min(next);
-            let (offset, part) = if from < to {
-                (
-                    from - at,
-                    &data[(from - lead) as usize..(to - lead) as usize],
-                )
-            } else {
-                (0, &data[..0])
-            };
-            *self
-                .steps
-                .get_mut(self.count)
-                .ok_or(PlanError::TooManyMappings)? = Step {
-                kind,
-                address: start + at,
-                pages,
-                offset,
-                data: part,
-                access,
-            };
-            self.count += 1;
-            at = next;
-        }
-        Ok(())
+        Ok(Plan {
+            entry: image.entry(),
+            stack,
+            segments: image.segments(),
+        })
     }
 
     /// The child's first instruction.
@@ -200,16 +127,56 @@ impl<'a> Plan<'a> {
 
     /// The child's first stack pointer.
     pub fn stack_top(&self) -> u64 {
-        self.stack_top
+        self.stack.top
     }
 
-    pub fn steps(&self) -> &[Step<'a>] {
-        &self.steps[..self.count]
+    /// One step a segment, in the image's order, then the stack's.
+    pub fn steps(&self) -> Steps<'a> {
+        Steps {
+            segments: self.segments.clone(),
+            stack: Some(self.stack),
+        }
     }
 
-    /// The pages the budget pays for the memory objects. Page tables, kernel
-    /// objects and the domain itself cost more.
+    /// The pages the budget pays for the memory objects. The frames that
+    /// list each object's pages, page tables, kernel objects and the domain
+    /// itself cost more.
     pub fn memory_pages(&self) -> u64 {
-        self.steps().iter().map(|s| s.pages).sum()
+        self.steps().map(|s| s.pages).sum()
+    }
+}
+
+/// The steps of a [`Plan`].
+#[derive(Clone, Debug)]
+pub struct Steps<'a> {
+    segments: Segments<'a>,
+    stack: Option<Stack>,
+}
+
+impl<'a> Iterator for Steps<'a> {
+    type Item = Step<'a>;
+
+    fn next(&mut self) -> Option<Step<'a>> {
+        if let Some(segment) = self.segments.next() {
+            let (start, end) = segment.page_range();
+            return Some(Step {
+                kind: StepKind::Segment,
+                address: start,
+                pages: (end - start) / PAGE,
+                offset: segment.address - start,
+                data: segment.data,
+                access: segment.access,
+            });
+        }
+        let stack = self.stack.take()?;
+        Some(Step {
+            kind: StepKind::Stack,
+            // `Plan::new` checked that this does not overflow.
+            address: stack.top - stack.pages * PAGE,
+            pages: stack.pages,
+            offset: 0,
+            data: &[],
+            access: Access::ReadWrite,
+        })
     }
 }

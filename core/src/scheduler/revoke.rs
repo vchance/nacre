@@ -19,9 +19,11 @@
 //! over a whole walk each link is followed about once. Deleting it repoints
 //! its neighbours (it has no children), looks at every
 //! thread, wakes at most every thread, and may let go of one object. Removing
-//! a mapping (the head of one of the leaf's two rings, `mapping.rs`) is at most `PageList::MAX` pages and one shootdown, and a batch
-//! ends once it has unmapped that many; a mapping of device memory, which may be
-//! larger, ends it.
+//! a mapping (the head of one of the leaf's two rings, `mapping.rs`) is one
+//! shootdown, and a batch unmaps at most `UNMAP_PAGES` pages: a mapping
+//! larger than what is left of that, of memory or of a device, is unmapped
+//! in part from its end and is the head of its ring again for the next
+//! batch.
 //!
 //! # Why it gets to the end
 //!
@@ -95,7 +97,8 @@ impl<H: Host> Locked<'_, '_, H> {
     /// At most `BATCH` actions of `revocation`, by a thread of domain `d`. The
     /// call's reply when there is nothing left to do, and `None` until then.
     fn revoke_batch(&mut self, d: usize, revocation: &mut Revocation) -> Option<Reply> {
-        let mut unmapped = 0;
+        // The pages one hold unmaps; how many things it does, `BATCH` says.
+        let mut allowance = Allowance::new((usize::MAX, self.g.unmap_step.1));
         for _ in 0..BATCH {
             // The capability revoked through is no longer where it was named:
             // deleted, moved away, or revoked by another. What was derived
@@ -127,12 +130,12 @@ impl<H: Host> Locked<'_, '_, H> {
                 own.then(|| self.blocking(place / cap::SLOTS, place % cap::SLOTS))?
             });
             if let Some(record) = mapped {
-                // As many pages as one mapping of memory has end the hold, as
-                // does a mapping of device memory, which may be larger.
-                unmapped += self.unmap_record(record);
-                if unmapped >= UNMAP_PAGES {
+                // As many pages as one hold may unmap end it; a mapping not
+                // finished is found here again by the next.
+                if allowance.spent() {
                     return None;
                 }
+                self.unmap_within(record, &mut allowance);
                 continue;
             }
             if leaf == root {
