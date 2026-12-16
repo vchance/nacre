@@ -441,3 +441,35 @@ pub fn chosen<'a>(data: &'a [u8], name: &[u8]) -> Option<&'a [u8]> {
         (path.len() == 2 && node.name == b"chosen" && !node.keyed.is_empty()).then_some(node.keyed)
     })
 }
+
+/// Removes every property `name` of `/chosen` that has a value, and says how
+/// many there were: for a seed the kernel has taken, which nobody given the
+/// tree after it may read, and which must not look like a seed if the tree is
+/// ever presented again. The whole property (its token, length, name and
+/// value) is overwritten with no-op tokens, as Linux does with
+/// `fdt_nop_property`: the value is gone from the blob, the tree's size and
+/// every other offset are as they were, and a parser skips the gap. (Zeroing
+/// the value in place would leave a property that reads as a seed of
+/// zeroes.) The name stays in the strings block, where it names nothing.
+pub fn remove_chosen(data: &mut [u8], name: &[u8]) -> usize {
+    let mut removed = 0;
+    loop {
+        let Some(value) = chosen(data, name) else {
+            return removed;
+        };
+        // The value follows the token, the length and the name's offset, and
+        // is padded to a word.
+        let at = value.as_ptr() as usize - data.as_ptr() as usize;
+        let end = (at + value.len()).next_multiple_of(4).min(data.len());
+        let Some(property) = at.checked_sub(12).and_then(|start| data.get_mut(start..end)) else {
+            return removed;
+        };
+        let mut words = property.chunks_exact_mut(4);
+        for word in &mut words {
+            word.copy_from_slice(&NOP.to_be_bytes());
+        }
+        // A tree cut short in the padding: no token fits, and no seed stays.
+        words.into_remainder().fill(0);
+        removed += 1;
+    }
+}

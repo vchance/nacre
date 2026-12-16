@@ -232,22 +232,23 @@ pub fn set_device_tree(address: usize) {
     DEVICE_TREE.store(address, Relaxed);
 }
 
-/// Zeroes `length` bytes at `offset` in the device tree: a seed the kernel
-/// has taken (`services::early`). Only at boot, on core 0, with no reference
-/// to the tree alive.
-pub fn wipe_device_tree(offset: usize, length: usize) {
+/// Lets `edit` change the device tree in place: to remove a seed the kernel
+/// has taken (`services::early`). `None` if there is no tree.
+///
+/// # Safety
+/// Only at boot, on core 0, before any other core runs, and with no
+/// reference to the tree (`device_tree`) alive across the call.
+pub unsafe fn edit_device_tree<T>(edit: impl FnOnce(&mut [u8]) -> T) -> Option<T> {
     let address = DEVICE_TREE.load(Relaxed);
     let size = device_tree().len();
-    if address == 0 || offset.checked_add(length).is_none_or(|end| end > size) {
-        return;
+    if address == 0 || size == 0 {
+        return None;
     }
-    let start = (OFFSET + address + offset) as *mut u8;
-    for i in 0..length {
-        // SAFETY: inside the tree, which is RAM the boot tables map writable
-        // and nothing else uses; the caller holds no reference to it, and no
-        // other core runs yet. Volatile, so that it is not elided.
-        unsafe { start.add(i).write_volatile(0) };
-    }
+    // SAFETY: the tree is `size` bytes of RAM that the boot tables map
+    // writable at this address and nothing else uses; the caller holds no
+    // other reference to it, and no other core runs yet.
+    let tree = unsafe { core::slice::from_raw_parts_mut((OFFSET + address) as *mut u8, size) };
+    Some(edit(tree))
 }
 
 /// The device tree, or nothing if the boot loader passed none or a bad one.

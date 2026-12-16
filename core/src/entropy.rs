@@ -92,6 +92,17 @@ pub fn wipe_registers(words: &mut [u64]) {
     compiler_fence(SeqCst);
 }
 
+/// Whether every byte of `bytes` has the same value (or there are none): a
+/// boot seed like that is no seed. A firmware that answered success without
+/// filling its buffer, a seed somebody zeroed in place, and a consumed
+/// `kaslr-seed` all look like this; a real seed of 8 bytes or more does with
+/// a chance of 2^-56 or less. The check cannot tell a seed that is a counter,
+/// or the same at every boot: those are trusted with the firmware
+/// (`docs/entropy-and-time.md` section 3).
+pub fn all_one_value(bytes: &[u8]) -> bool {
+    bytes.iter().all(|&byte| byte == bytes[0])
+}
+
 /// How much stack `scrub_stack` overwrites, in bytes. More than the deepest
 /// chain of calls under any function it is called after uses in a release
 /// kernel, which `scripts/check-wipe.py` measures in the linked image and

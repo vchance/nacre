@@ -684,9 +684,11 @@ def type_script(process, log, timeout, type_text=None):
 def check_shell(text, problem, machine=None):
     problems = [problem] if problem else []
     # The root task of a shell kernel is given the device tree, which must not
-    # still hold the seed the kernel took from it (docs/entropy-and-time.md).
-    if machine and "tree" in machine["entropy"] and "root: the device tree's seed of " not in text:
-        problems.append("root did not find the device tree's seed erased")
+    # still hold the seed the kernel took from it: the property is removed,
+    # not zeroed (docs/entropy-and-time.md). That it was there is the
+    # generator's source, which check_services checks.
+    if machine and "tree" in machine["entropy"] and "root: the device tree holds no seed property" not in text:
+        problems.append("root did not find the device tree's seed removed")
     if PANIC.search(text):
         problems.append(f"saw '{PANIC.search(text).group(0)}'")
     for wrong in ("WRONG", "[kernel] console killed", "[kernel] shell killed"):

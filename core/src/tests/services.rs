@@ -7,8 +7,8 @@ use proptest::prelude::*;
 use super::harness::{Outcome, Rig, failed};
 use crate::cap::rights;
 use crate::entropy::{
-    BYTES, Blake2s, Entropy, RESEED_FIRST_NS, RESEED_NS, SCRUB_BYTES, SEED_BITS, quality, scrub_stack, wipe,
-    wipe_registers, wipe_words,
+    BYTES, Blake2s, Entropy, RESEED_FIRST_NS, RESEED_NS, SCRUB_BYTES, SEED_BITS, all_one_value, quality,
+    scrub_stack, wipe, wipe_registers, wipe_words,
 };
 use crate::object::Service;
 use crate::scheduler::{BUDGET_SLOT, call, status};
@@ -762,4 +762,35 @@ fn a_read_leaves_no_key_or_output_on_the_stack() {
     assert!(!found_old, "the key that gave the output was left on the stack");
     assert!(!found_new, "the new key was left on the stack");
     assert!(!found_out, "the output was left on the stack");
+}
+
+/// E6: what the boot code asks of a firmware or device-tree seed before it
+/// credits it.
+#[test]
+fn a_boot_seed_that_is_all_one_value_is_no_seed() {
+    // What a firmware that filled nothing, a seed zeroed in place and a
+    // consumed `kaslr-seed` look like.
+    assert!(all_one_value(&[]));
+    assert!(all_one_value(&[0; 32]));
+    assert!(all_one_value(&[0; 8]));
+    assert!(all_one_value(&[0xff; 64]));
+    assert!(all_one_value(&[0x5a]));
+    // Any byte that differs makes it a seed, wherever it is.
+    for at in 0..32 {
+        let mut seed = [0u8; 32];
+        seed[at] = 1;
+        assert!(!all_one_value(&seed), "byte {at}");
+    }
+    assert!(!all_one_value(b"thirty-two bytes from a firmware"));
+    // As the boot code uses it: a real seed is credited in full and seeds; a
+    // refused one is not mixed, and the generator says it is not seeded.
+    let credit = |seed: &[u8]| {
+        let entropy = Entropy::new();
+        if !all_one_value(seed) {
+            entropy.mix(quality::FIRMWARE, seed, 8 * seed.len() as u64);
+        }
+        (entropy.seeded(), entropy.quality() & quality::FIRMWARE != 0)
+    };
+    assert_eq!(credit(b"thirty-two bytes from a firmware"), (true, true));
+    assert_eq!(credit(&[0; 32]), (false, false));
 }

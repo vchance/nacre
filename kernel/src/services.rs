@@ -20,7 +20,9 @@ pub fn init(scheduler: &Scheduler, cores: usize) {
     let entropy = scheduler.entropy();
     entropy.install(percore::slice(cores, |_| SpinLock::new(CoreRng::new())));
     let cpu = arch::probe_entropy();
-    arch::boot_entropy(entropy);
+    if let Some(seed) = arch::boot_entropy(entropy) {
+        let _ = writeln!(arch::Console, "entropy: {seed} was refused: every byte of it has one value");
+    }
     let sources = Sources(entropy.quality());
     if entropy.seeded() {
         let _ = writeln!(arch::Console, "entropy: seeded from {sources}; CPU source: {cpu}");

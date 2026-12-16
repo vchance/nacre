@@ -2,7 +2,7 @@
 //! (`docs/entropy-and-time.md`): the CPU's instructions, the firmware's
 //! generator and time, and the CMOS clock.
 
-use nacre_core::entropy::{Entropy, quality};
+use nacre_core::entropy::{Entropy, all_one_value, quality};
 use nacre_core::wallclock::{nanoseconds, source};
 
 use core::sync::atomic::{AtomicU8, Ordering::Relaxed};
@@ -18,12 +18,22 @@ pub fn probe_entropy() -> &'static str {
     random::probe()
 }
 
-/// Everything the machine has at boot. Core 0, once.
-pub fn boot_entropy(entropy: &Entropy) {
-    // The firmware's bytes are credited in full: it is trusted
-    // (ARCHITECTURE.md section 3), and it says nothing of where they are from.
-    firmware::take_seed(|bytes| entropy.mix(quality::FIRMWARE, bytes, 8 * bytes.len() as u64));
+/// Everything the machine has at boot. Core 0, once. Says which seed was
+/// refused for being all one value, if one was.
+pub fn boot_entropy(entropy: &Entropy) -> Option<&'static str> {
+    let mut refused = None;
+    firmware::take_seed(|bytes| {
+        if all_one_value(bytes) {
+            // Success, and a buffer the firmware did not fill.
+            refused = Some("the firmware's seed");
+        } else {
+            // Credited in full: the firmware is trusted (ARCHITECTURE.md
+            // section 3), and it says nothing of where the bytes are from.
+            entropy.mix(quality::FIRMWARE, bytes, 8 * bytes.len() as u64);
+        }
+    });
     fresh_entropy(entropy);
+    refused
 }
 
 /// What the machine can give at any time, on any core.

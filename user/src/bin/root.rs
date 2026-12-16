@@ -564,19 +564,15 @@ fn keyboard() -> Option<[u64; 3]> {
 #[cfg(target_arch = "aarch64")]
 fn seeds_erased(boot: &Boot) {
     // The kernel took the seeds a boot loader left in the device tree and
-    // erased them before it gave the tree to anyone
-    // (docs/entropy-and-time.md): this program is the first to see it.
+    // removed them before it gave the tree to anyone
+    // (docs/entropy-and-time.md): this program is the first to see it. The
+    // properties are gone, not zeroed: a seed of zeroes is still a property
+    // somebody could take for a seed.
     let tree = boot.image("devicetree");
-    for name in [&b"rng-seed"[..], b"kaslr-seed"] {
-        match fdt::chosen(tree, name) {
-            Some(seed) if seed.iter().any(|&b| b != 0) => {
-                println!("root: WRONG, the device tree still holds a seed")
-            }
-            Some(seed) if name == b"rng-seed" => {
-                println!("root: the device tree's seed of {} bytes is erased", seed.len())
-            }
-            _ => {}
-        }
+    if [&b"rng-seed"[..], b"kaslr-seed"].iter().any(|name| fdt::chosen(tree, name).is_some()) {
+        println!("root: WRONG, the device tree still holds a seed property");
+    } else {
+        println!("root: the device tree holds no seed property");
     }
 }
 
