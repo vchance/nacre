@@ -5,6 +5,15 @@ on:
     branches: [master]
   pull_request:
   workflow_dispatch:
+    inputs:
+      only:
+        description: "Run only the matrix machines whose name contains this text (empty: all)"
+        required: false
+        default: ""
+      repeat:
+        description: "Run each selected machine this many times"
+        required: false
+        default: "1"
 
 permissions:
   contents: read
@@ -196,7 +205,13 @@ jobs:
           fi
           qemu-system-x86_64 --version | head -1
       - name: Matrix
-        run: python3 scripts/test-matrix.py --ci --jobs 3 --timeout 300
+        env:
+          ONLY: ${{ github.event.inputs.only }}
+          REPEAT: ${{ github.event.inputs.repeat }}
+        run: |
+          extra=()
+          if [ -n "$ONLY" ]; then extra+=(--only "$ONLY"); fi
+          python3 scripts/test-matrix.py --ci --jobs 3 --timeout 300 --repeat "${REPEAT:-1}" "${extra[@]}"
       - name: Logs
         if: ${{ !cancelled() }}
         uses: actions/upload-artifact@v4
