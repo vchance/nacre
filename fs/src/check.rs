@@ -31,6 +31,10 @@ pub struct CheckReport {
     /// Every broken invariant, in words. Empty for a sound pool. At most 200
     /// are kept.
     pub errors: Vec<String>,
+    /// What is not as it is written but breaks no rule: a root record that
+    /// only one ring holds, as a power cut between the two writes, or damage
+    /// to one copy, leaves it. The checkpoints that follow write over it.
+    pub notes: Vec<String>,
     /// Kept commits walked.
     pub commits: u64,
     /// Tree nodes visited, the pool tree's included, counting a shared node
@@ -269,6 +273,12 @@ impl<D: BlockDevice> Fs<D> {
                 if record.sequence == self.seq {
                     root = Some(record);
                 }
+            }
+        }
+        for (ring, found) in rings.iter().enumerate() {
+            let held = found.get((self.seq % SLOTS) as usize).copied().flatten();
+            if !found.is_empty() && held.is_none_or(|r| r.sequence != self.seq) {
+                report.notes.push(format!("ring {ring} does not hold root {}", self.seq));
             }
         }
         let Some(root) = root else {
