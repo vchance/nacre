@@ -32,7 +32,7 @@ use nacre_core::cap::{Kind, ObjectId, Rights, SLOTS, rights};
 use nacre_core::fake::{COM_PORTS, DEVICE_BASE, DEVICE_PAGES, Fake, FakeContext, LINES, World};
 use nacre_core::object::{Account, Object, Service};
 use nacre_core::scheduler::{
-    After, Event, MAX_DOMAINS, Run, Scheduler, State, WORDS, call, status,
+    After, Event, MAX_DOMAINS, Run, Scheduler, State, WORDS, Yielded, call, status,
 };
 use nacre_core::space::{USER_BASE, USER_END};
 
@@ -254,7 +254,57 @@ impl Driver {
         for (thread, epoch) in self.world.take_due() {
             self.scheduler.timeout(thread, epoch);
         }
+        // Threads set aside out of CPU budget whose next period has begun
+        // are put back, by whichever core's time has come.
+        for core in 0..2 {
+            self.scheduler.replenish(core, self.world.now());
+        }
         self.collect();
+    }
+
+    /// Whether thread `p` is set aside out of CPU budget: no core holds it
+    /// and it makes no call until `replenish`, an unbind or a new budget
+    /// queues it.
+    fn set_aside(&self, p: usize) -> bool {
+        self.scheduler.account_of(p).is_throttled()
+    }
+
+    /// Thread `p`, which makes the next call, has run for `ns`, as its core
+    /// would count: charged to its context's budget, and if that is used up
+    /// the core gives it up. True if it was set aside.
+    fn ran(&mut self, p: usize, ns: u64) -> bool {
+        let id = self.scheduler.id(p);
+        let now = self.world.now();
+        if self.scheduler.charge(id, now, ns) > now {
+            return false;
+        }
+        let run = Run {
+            thread: p,
+            generation: id.generation,
+            domain: self.scheduler.domain_of(p),
+            root: 0,
+            context: FakeContext {
+                entry: USER_BASE + 0x40,
+                stack: USER_BASE + 0x1000,
+                argument: USER_BASE + 0x5000,
+                result: None,
+            },
+        };
+        if !self.scheduler.let_go(run) {
+            self.collect();
+            return true;
+        }
+        match self.scheduler.yielded(id, 1) {
+            Yielded::Throttled => {
+                self.collect();
+                true
+            }
+            // With budget after all (a new period began): taken up again.
+            Yielded::Queue { .. } => {
+                assert!(self.scheduler.admit(id, 1).is_some());
+                false
+            }
+        }
     }
 
     /// A slot of process `p` that holds a capability of `kind`, chosen by
@@ -371,6 +421,26 @@ impl Driver {
                 args[0] = self.held(p, Kind::Other, seed >> 8).unwrap_or(args[0]);
                 args[1] %= abi::sched::LEVELS + 2;
                 args[2] = [0, abi::NONE, args[2]][seed as usize % 3];
+                // A budget and a period, mostly ones that can be: short, so
+                // that the little time that passes here uses them up.
+                if seed & 0x30 != 0 {
+                    args[3] = abi::sched::BUDGET_MIN_NS + args[3] % 300_000;
+                    args[4] = abi::sched::PERIOD_MIN_NS + args[4] % 2_000_000;
+                } else if seed & 0x40 != 0 {
+                    (args[3], args[4]) = (0, 0);
+                }
+            }
+            call::CONTEXT_NOTIFY => {
+                args[0] = self.held(p, Kind::Other, seed >> 8).unwrap_or(args[0]);
+                args[1] = if seed & 3 == 0 {
+                    abi::NONE
+                } else {
+                    self.held(p, Kind::Other, seed >> 16).unwrap_or(args[1])
+                };
+                args[2] %= 9;
+            }
+            call::CONTEXT_INFO => {
+                args[0] = self.held(p, Kind::Other, seed >> 8).unwrap_or(args[0]);
             }
             call::CONTEXT_BIND => {
                 args[0] = self.held(p, Kind::Other, seed >> 8).unwrap_or(args[0]);
@@ -536,7 +606,7 @@ fuzz_target!(|data: &[u8]| {
             d.check();
             continue;
         }
-        if !d.scheduler.alive(p) || d.scheduler.state(p) != State::Ready {
+        if !d.scheduler.alive(p) || d.scheduler.state(p) != State::Ready || d.set_aside(p) {
             continue;
         }
         // One in the middle of a `DESTROY` has no program to run: it takes
@@ -571,13 +641,21 @@ fuzz_target!(|data: &[u8]| {
             // Entropy and time (calls 39 to 42), from what were numbers
             // that do not exist, so that older inputs mean what they did.
             201..=220 => 39 + (number as u64 - 201) % 4,
-            221..=249 => 1000 + number as u64,
+            // The two calls on a context's budget (43 and 44), likewise.
+            221..=228 => 43 + (number as u64 - 221) % 2,
+            229..=249 => 1000 + number as u64,
             _ => u64::MAX,
         };
         // The calls on domains get nowhere with random slots: often name a
         // domain and a memory object the process holds, and sensible values.
         if mode & 0x08 != 0 {
             d.aim(p, number, &mut args);
+        }
+        // It ran before it called, and its budget, if it has one, may be
+        // used up: then it is set aside and does not call.
+        if mode & 0x10 != 0 && d.ran(p, args[7] % 400_000) {
+            d.check();
+            continue;
         }
         d.place(p, number, &mut args);
         // Keep the process's budget and its exit rare, so runs go on.

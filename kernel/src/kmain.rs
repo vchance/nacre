@@ -134,6 +134,13 @@ pub fn kmain() -> ! {
             metrics.revocation_preemptions()
         );
     }
+    let (overruns, misses, replenishments) = metrics.budget_totals();
+    if overruns + misses + replenishments != 0 {
+        let _ = writeln!(
+            arch::Console,
+            "budgets: {overruns} overruns, {misses} periods missed, {replenishments} threads put back"
+        );
+    }
     if metrics.deletion_preemptions() != 0 {
         let _ = writeln!(
             arch::Console,

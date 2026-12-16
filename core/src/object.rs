@@ -198,13 +198,24 @@ pub enum Object<A: Arch> {
         how: u64,
     },
     /// A scheduling context (`docs/realtime.md`): the priority (0 until set)
-    /// and core a thread bound to it runs with, and that thread. The thread
-    /// holds no reference: the context goes with its last capability, and the
-    /// scheduler unbinds it then.
+    /// and core a thread bound to it runs with, and that thread, if `bound`.
+    /// The thread holds no reference: the context goes with its last
+    /// capability, and the scheduler unbinds it then.
+    ///
+    /// Its CPU budget and period are in nanoseconds, 0 for none; a period is
+    /// at most a second, so each fits 32 bits, and the object stays the size
+    /// of the others. While a thread is bound, the account they make
+    /// (`reserve`) is in the scheduler's table, under a lock of its own.
+    /// While none is, `resume` says until when the budget counts as used up:
+    /// the end of the period it was unbound in, if it had used any of it.
     Context {
         priority: u16,
         core: u32,
-        thread: Option<ThreadId>,
+        bound: bool,
+        thread: ThreadId,
+        budget: u32,
+        period: u32,
+        resume: u64,
     },
     /// The authority to ask for devices: one, made at boot.
     DeviceControl,
@@ -292,7 +303,22 @@ impl<A: Arch> Object<A> {
         Object::Context {
             priority: 0,
             core: 0,
-            thread: None,
+            bound: false,
+            thread: ThreadId {
+                slot: 0,
+                generation: 0,
+            },
+            budget: 0,
+            period: 0,
+            resume: 0,
+        }
+    }
+
+    /// The thread a scheduling context is bound to, if this is one and it is.
+    pub fn bound_thread(&self) -> Option<ThreadId> {
+        match *self {
+            Object::Context { bound: true, thread, .. } => Some(thread),
+            _ => None,
         }
     }
 
