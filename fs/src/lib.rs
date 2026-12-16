@@ -23,8 +23,11 @@ extern crate alloc;
 pub mod blake3;
 pub mod device;
 pub mod format;
+mod store;
+mod tree;
 
 pub use device::{BlockDevice, DeviceError, DeviceInfo, FaultDevice, MemDevice};
+pub use store::Written;
 
 /// Why an operation was refused or failed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
