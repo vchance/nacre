@@ -819,11 +819,17 @@ def check_large(text, cores, ram):
     least = min((ram - min(ram // 16, 256) - max(ram // 50, 80)) // 5, 300_000 // 256)
     if not made or int(made.group(2)) < least:
         problems.append(f"no memory object of {least} MiB or more was made")
-    # A second thread ran while the first was freeing: on another core it
-    # certainly counted; on one core only if the free outlasted a time slice.
-    counted = re.search(r"large: freed in steps in \d+ ms while another thread counted to (\d+)", text)
-    if not counted or (cores > 1 and int(counted.group(1)) == 0):
-        problems.append("nothing else ran while a large object was freed")
+    # A second thread ran while the first was in the kernel, unmapping and
+    # then freeing: on another core it counted, if the call lasted long enough
+    # for an emulated core to be given time by the host (a release kernel
+    # frees 60 MiB in under a millisecond); on one core only if the call
+    # outlasted a time slice, which is not asked.
+    for what in (r"unmapped here", r"freed in steps"):
+        found = re.search(rf"large: .*{what} in (\d+) ms while another thread counted to (\d+)", text)
+        if not found:
+            problems.append(f"no large object was {what}")
+        elif cores > 1 and int(found.group(1)) >= 20 and int(found.group(2)) == 0:
+            problems.append(f"nothing else ran while a large object was {what}")
     return problems
 
 
