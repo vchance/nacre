@@ -11,7 +11,7 @@ use crate::entropy::{
 };
 use crate::object::Service;
 use crate::scheduler::{BUDGET_SLOT, call, status};
-use crate::wallclock::{Civil, EARLIEST, WallClock, source};
+use crate::wallclock::{Civil, EARLIEST, UNSPECIFIED_ZONE, WallClock, firmware_time, nanoseconds, source};
 
 fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
@@ -523,4 +523,56 @@ fn a_buffer_filled_across_seeding_is_weak() {
     let refused = fill::fill_from(&mut untouched, || unseeded.read(0, 1, false, no_fresh));
     assert!(refused.is_err());
     assert_eq!(untouched, [0xaa; 40]);
+}
+
+#[test]
+fn a_firmware_time_past_what_the_clock_can_hold_is_no_time() {
+    let at = |year, month, day| Civil { year, month, day, hour: 0, minute: 0, second: 0 };
+    // 2554-07-21T23:34:33.709551615 is the last nanosecond of a `u64`.
+    let last = Civil { year: 2554, month: 7, day: 21, hour: 23, minute: 34, second: 33 };
+    assert_eq!(firmware_time(last, 709_551_615, UNSPECIFIED_ZONE), Some((u64::MAX, false)));
+    assert_eq!(firmware_time(last, 709_551_616, UNSPECIFIED_ZONE), None);
+    // The year the review named (E3), and the last UEFI allows: no panic, no
+    // time.
+    assert_eq!(firmware_time(at(2555, 1, 1), 0, UNSPECIFIED_ZONE), None);
+    assert_eq!(firmware_time(at(9999, 12, 31), 999_999_999, 0), None);
+    // A zone can carry a time over either end.
+    assert_eq!(firmware_time(last, 709_551_615, 1), None);
+    assert_eq!(firmware_time(at(1970, 1, 1), 0, -1), None);
+    assert_eq!(firmware_time(at(1970, 1, 1), 0, 1), Some((60_000_000_000, true)));
+    // UTC is the time shown plus the zone; a zone of 0 is a zone.
+    let noon = Civil { year: 2026, month: 12, day: 15, hour: 12, minute: 0, second: 0 };
+    let utc = noon.unix_seconds().expect("a date") * 1_000_000_000;
+    assert_eq!(firmware_time(noon, 5, 0), Some((utc + 5, true)));
+    assert_eq!(firmware_time(noon, 5, 300), Some((utc + 5 + 300 * 60_000_000_000, true)));
+    assert_eq!(firmware_time(noon, 5, -60), Some((utc + 5 - 3_600_000_000_000, true)));
+    // No zone, or one that cannot be: the time shown, not vouched for.
+    assert_eq!(firmware_time(noon, 0, UNSPECIFIED_ZONE), Some((utc, false)));
+    assert_eq!(firmware_time(noon, 0, 1441), Some((utc, false)));
+    assert_eq!(firmware_time(noon, 0, i16::MIN), Some((utc, false)));
+    // More nanoseconds than a second has are the last of it.
+    assert_eq!(firmware_time(noon, u32::MAX, 0), Some((utc + 999_999_999, true)));
+    // Not a date.
+    assert_eq!(firmware_time(at(2026, 2, 30), 0, 0), None);
+
+    assert_eq!(nanoseconds(18_446_744_073, 709_551_615), Some(u64::MAX));
+    assert_eq!(nanoseconds(18_446_744_074, 0), None);
+    assert_eq!(nanoseconds(u64::from(u32::MAX), 0), Some(4_294_967_295_000_000_000));
+}
+
+proptest! {
+    /// No reading of any clock overflows: whatever the firmware says, the
+    /// answer is a time or none.
+    #[test]
+    fn no_firmware_time_panics(
+        year in 0u32..=65535, month in 0u32..=255, day in 0u32..=255, hour in 0u32..=255,
+        minute in 0u32..=255, second in 0u32..=255, nanosecond: u32, zone: i16,
+    ) {
+        let shown = Civil { year, month, day, hour, minute, second };
+        if let Some((wall, zoned)) = firmware_time(shown, nanosecond, zone) {
+            prop_assert!(shown.unix_seconds().is_some());
+            prop_assert_eq!(zoned, (-1440..=1440).contains(&zone));
+            prop_assert!(wall / 1_000_000_000 <= 18_446_744_073);
+        }
+    }
 }

@@ -10,7 +10,7 @@
 use core::ffi::c_void;
 use core::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
-use nacre_core::wallclock::Civil;
+use nacre_core::wallclock::{Civil, firmware_time};
 
 use super::efi::{BootServices, Guid, Status, TableHeader};
 
@@ -44,13 +44,12 @@ struct Time {
     second: u8,
     pad1: u8,
     nanosecond: u32,
-    /// Minutes: local time is UTC less this. 2047 if the clock has no zone.
+    /// Minutes: local time is UTC less this. 2047 if the clock has no zone
+    /// (`nacre_core::wallclock::UNSPECIFIED_ZONE`).
     time_zone: i16,
     daylight: u8,
     pad2: u8,
 }
-
-const UNSPECIFIED_ZONE: i16 = 0x7ff;
 
 /// The firmware's random bytes, as four words, and how many bytes they are.
 static SEED: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
@@ -104,21 +103,12 @@ pub(super) unsafe fn collect(services: *mut BootServices, runtime: *mut RuntimeS
         minute: u32::from(time.minute),
         second: u32::from(time.second),
     };
-    let Some(seconds) = civil.unix_seconds() else {
+    // Checked all the way: a firmware that says the year is 2555 or later
+    // has no time a `u64` of nanoseconds can hold, and so gave none.
+    let Some((wall, _zoned)) = firmware_time(civil, time.nanosecond, time.time_zone) else {
         return;
     };
-    // UEFI 2.10, section 8.3: "Localtime = UTC - TimeZone". A clock with no
-    // zone is taken to be UTC, as the CMOS clock is (`rtc.rs`).
-    let zone = if time.time_zone == UNSPECIFIED_ZONE || !(-1440..=1440).contains(&time.time_zone) {
-        0
-    } else {
-        i64::from(time.time_zone) * 60
-    };
-    let Some(seconds) = seconds.checked_add_signed(zone) else {
-        return;
-    };
-    let nanosecond = u64::from(time.nanosecond.min(999_999_999));
-    TIME.store(seconds * 1_000_000_000 + nanosecond, Relaxed);
+    TIME.store(wall, Relaxed);
     TIME_CYCLES.store(cycles, Relaxed);
 }
 

@@ -6,7 +6,7 @@ use core::arch::asm;
 use core::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 use nacre_core::entropy::{Entropy, quality};
-use nacre_core::wallclock::source;
+use nacre_core::wallclock::{nanoseconds, source};
 
 use super::{paging, random, timer};
 
@@ -104,7 +104,10 @@ pub fn entropy_failures() -> u64 {
 /// 1970 UTC, and what the monotonic clock read then.
 pub fn boot_time() -> Option<(u64, u64, u64)> {
     let seconds = RTC_SECONDS.load(Relaxed);
-    (seconds != 0).then(|| (source::PL031, seconds * 1_000_000_000, RTC_AT.load(Relaxed)))
+    // The register has 32 bits, so this cannot be out of range; checked all
+    // the same, as every clock's reading is.
+    let wall = nanoseconds(seconds, 0).filter(|_| seconds != 0)?;
+    Some((source::PL031, wall, RTC_AT.load(Relaxed)))
 }
 
 /// What else there is to say of the boot time, for the log: nothing.

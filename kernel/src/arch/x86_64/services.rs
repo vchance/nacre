@@ -3,7 +3,7 @@
 //! generator and time, and the CMOS clock.
 
 use nacre_core::entropy::{Entropy, quality};
-use nacre_core::wallclock::source;
+use nacre_core::wallclock::{nanoseconds, source};
 
 use core::sync::atomic::{AtomicU8, Ordering::Relaxed};
 
@@ -43,7 +43,7 @@ pub fn entropy_failures() -> u64 {
 pub fn boot_time() -> Option<(u64, u64, u64)> {
     let cmos = rtc::read()
         .and_then(|civil| civil.unix_seconds())
-        .and_then(|seconds| seconds.checked_mul(1_000_000_000))
+        .and_then(|seconds| nanoseconds(seconds, 0))
         .map(|wall| (wall, timer::now_ns()));
     let Some((wall, cycles)) = firmware::time() else {
         let (wall, now) = cmos?;

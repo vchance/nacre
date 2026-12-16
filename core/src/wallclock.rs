@@ -152,3 +152,30 @@ impl Civil {
         Some(days * 86_400 + u64::from(hour) * 3600 + u64::from(minute) * 60 + u64::from(second.min(59)))
     }
 }
+
+/// `seconds` since 1970 and `nanosecond` within the second (taken as
+/// 999 999 999 if more) as nanoseconds since 1970; `None` for a time a `u64`
+/// of nanoseconds cannot hold, which is one after July 2554. Every hardware
+/// clock's reading goes through this: a clock that reads such a year is no
+/// clock, and must not be an overflow.
+pub fn nanoseconds(seconds: u64, nanosecond: u32) -> Option<u64> {
+    seconds.checked_mul(1_000_000_000)?.checked_add(u64::from(nanosecond.min(999_999_999)))
+}
+
+/// The value of UEFI's `EFI_TIME.TimeZone` that means the clock has no zone
+/// (`EFI_UNSPECIFIED_TIMEZONE`, UEFI 2.10 section 8.3).
+pub const UNSPECIFIED_ZONE: i16 = 0x7ff;
+
+/// The firmware's time (UEFI `GetTime`) in nanoseconds of UTC since 1970, and
+/// whether the firmware gave a time zone. `zone` is in minutes, and "Localtime
+/// = UTC - TimeZone" (UEFI 2.10 section 8.3), so UTC is the time shown plus
+/// the zone. With no zone, or one outside a day either way, the time shown is
+/// taken to be UTC and the answer says the firmware did not vouch for that.
+/// `None` for a date that is not one, or a time before 1970 or past what a
+/// `u64` of nanoseconds holds.
+pub fn firmware_time(shown: Civil, nanosecond: u32, zone: i16) -> Option<(u64, bool)> {
+    let zoned = zone != UNSPECIFIED_ZONE && (-1440..=1440).contains(&zone);
+    let offset = if zoned { i64::from(zone) * 60 } else { 0 };
+    let seconds = shown.unix_seconds()?.checked_add_signed(offset)?;
+    Some((nanoseconds(seconds, nanosecond)?, zoned))
+}
