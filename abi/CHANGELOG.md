@@ -7,6 +7,31 @@ meaning of an argument, a result or a status bumps the major version; one that
 adds a call or a feature bit bumps the minor version. `call::VERSION` reports
 both. Call numbers are never reused.
 
+## 3.5 (2026-12-16): admission, and a CPU share for domains
+
+Why: a budget limited its thread and promised nothing, since a core could be
+given more budgets than it has time (`docs/realtime.md` 7b; owner's
+decisions of `docs/review-2026-12-15.md` 12h).
+
+Added:
+
+- `status::NOT_ADMITTED` (12).
+- `feature::ADMISSION` (bit 10); `VERSION` answers 3.5 and features `0x7ff`.
+- `sched::SHARE_WHOLE` and `sched::RESERVE`.
+- `user`: `Error::NotAdmitted`, `domain_share`.
+
+Changed in meaning (3.4 is a day old, and only programs that set budgets
+see it, so the major version stays):
+
+- `CONTEXT_SET` with a budget is refused with `NOT_ADMITTED` when the
+  context's core cannot promise it. It always succeeded.
+- `DOMAIN_CEILING` reads a third word, the domain's CPU share. A program
+  that passes 0, as every program before 3.5 does, gives a share of 0, and the
+  domain can bind no context with a budget: `CONTEXT_BIND` answers
+  `NOT_ADMITTED`. Contexts without a budget are bound as before.
+- A thread that runs beyond its budget pays it back from its next periods
+  (it kept what it ran inside the period).
+
 ## 3.4 (2026-12-15): CPU budgets on scheduling contexts
 
 Why: a thread with a priority could keep its core for ever. A scheduling
