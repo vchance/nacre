@@ -910,3 +910,48 @@ fn the_cmos_clock_is_confirmed_only_by_a_firmware_time_with_a_zone() {
     assert!(pc_boot_time(Some((u64::MAX, 0, false)), Some((0, u64::MAX))).is_some());
     assert!(pc_boot_time(Some((0, u64::MAX, true)), Some((u64::MAX, 0))).is_some());
 }
+
+/// Nit 3 of the review: what `ENTROPY_ADD` does not take must be zero, so
+/// that it can be given a meaning later.
+#[test]
+fn entropy_add_refuses_anything_in_what_it_does_not_take() {
+    let (mut rig, p) = world();
+    let mut call = |length, words: [u64; 6]| {
+        let [a, b, c, d, e, f] = words;
+        let outcome = rig.call8(p, call::ENTROPY_ADD, [ENTROPY, add(length, 0), a, b, c, d, e, f]);
+        (outcome, rig.scheduler.entropy().totals().mixed)
+    };
+    let (ok, invalid) = (failed(status::OK), failed(status::INVALID));
+    // The four bytes asked for, and nothing after them.
+    assert_eq!(call(4, [0xffff_ffff, 0, 0, 0, 0, 0]), (ok, 1));
+    // A bit in the fifth byte, in the last byte, and in each word after.
+    assert_eq!(call(4, [0x1_ffff_ffff, 0, 0, 0, 0, 0]), (invalid, 1));
+    assert_eq!(call(4, [0xffff_ffff, 0, 0, 1 << 63, 0, 0]), (invalid, 1));
+    assert_eq!(call(32, [1, 2, 3, 4, 1, 0]), (invalid, 1));
+    assert_eq!(call(32, [1, 2, 3, 4, 0, 1]), (invalid, 1));
+    assert_eq!(call(32, [1, 2, 3, u64::MAX, 0, 0]), (ok, 2));
+    // No bytes is a call like any other: the capability is checked, and the
+    // words must be zero.
+    assert_eq!(call(0, [0; 6]), (ok, 3));
+    assert_eq!(call(0, [1, 0, 0, 0, 0, 0]), (invalid, 3));
+    assert_eq!(call(31, [u64::MAX, u64::MAX, u64::MAX, u64::MAX >> 8, 0, 0]), (ok, 4));
+    assert_eq!(call(31, [u64::MAX, u64::MAX, u64::MAX, u64::MAX, 0, 0]), (invalid, 4));
+    rig.check();
+}
+
+/// Nits 1 and 2: an empty buffer is still one call, so the capability and
+/// the generator's state are checked.
+#[test]
+fn an_empty_fill_still_asks() {
+    let unseeded = Entropy::new();
+    let mut calls = 0;
+    let refused = fill::fill_from(&mut [], || {
+        calls += 1;
+        unseeded.read(0, 1, false, no_fresh)
+    });
+    assert_eq!((refused.is_err(), calls), (true, 1));
+    let entropy = seeded(&[4; 32]);
+    let word = fill::fill_from(&mut [], || entropy.read(0, 1, false, no_fresh));
+    assert_ne!(word.expect("seeded") & quality::SEEDED, 0);
+    assert_eq!(entropy.totals().reads, 1);
+}

@@ -331,7 +331,9 @@ pub mod call {
     /// add to what the pool holds, never take away. `credit` is how many bits
     /// of entropy the caller vouches for, at most eight a byte: more than 0
     /// needs `rights::CONTROL` too, and counts towards seeding. `INVALID` for
-    /// a length over 32 or a credit over eight bits a byte.
+    /// a length over 32 or a credit over eight bits a byte, and for anything
+    /// but zero in the bytes of the words past `length` or in the two
+    /// argument words after them, which are kept for later use.
     pub const ENTROPY_ADD: u64 = 40;
     /// (clock) -> (wall, monotonic, info: bits of `super::time`, boot): the
     /// wall-clock time, in nanoseconds of UTC since 1970-01-01T00:00:00 not

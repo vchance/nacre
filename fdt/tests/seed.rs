@@ -196,3 +196,46 @@ fn a_tree_cut_short_in_a_seed_does_not_panic() {
         assert_eq!(fdt::chosen(&blob, b"kaslr-seed"), None);
     }
 }
+
+/// A device the tree marks as not to be used is not one the kernel touches
+/// (the PL031 it reads the time from): `usable_devices` leaves it out, and
+/// one under a bus that is marked so; `devices` lists them all, as before.
+#[test]
+fn a_device_whose_status_is_not_okay_is_not_usable() {
+    let mut t = Tree::default();
+    t.begin("");
+    t.cells("#address-cells", &[2]);
+    t.cells("#size-cells", &[2]);
+    let clock = |t: &mut Tree, address: u32, status: Option<&[u8]>| {
+        t.begin(&format!("pl031@{address:x}"));
+        t.property("compatible", b"arm,pl031\0arm,primecell\0");
+        t.cells("reg", &[0, address, 0, 0x1000]);
+        if let Some(status) = status {
+            t.property("status", status);
+        }
+        t.end();
+    };
+    clock(&mut t, 0x901_0000, Some(b"disabled\0"));
+    clock(&mut t, 0x902_0000, Some(b"fail-sss\0"));
+    clock(&mut t, 0x903_0000, Some(b"okay\0"));
+    clock(&mut t, 0x904_0000, Some(b"ok\0"));
+    clock(&mut t, 0x905_0000, None);
+    t.begin("bus@0");
+    t.cells("#address-cells", &[2]);
+    t.cells("#size-cells", &[2]);
+    t.property("ranges", b"");
+    t.property("status", b"disabled\0");
+    clock(&mut t, 0x906_0000, Some(b"okay\0"));
+    t.end();
+    t.end();
+    let blob = t.build();
+    let list = |find: fn(&[u8], &[&[u8]], &mut dyn FnMut(usize, usize, &[u8]))| {
+        let mut found = Vec::new();
+        find(&blob, &[b"arm,pl031"], &mut |start, _, _| found.push(start));
+        found
+    };
+    let all = list(|data, compatible, visit| fdt::devices(data, compatible, visit));
+    let usable = list(|data, compatible, visit| fdt::usable_devices(data, compatible, visit));
+    assert_eq!(all, [0x901_0000, 0x902_0000, 0x903_0000, 0x904_0000, 0x905_0000, 0x906_0000]);
+    assert_eq!(usable, [0x903_0000, 0x904_0000, 0x905_0000]);
+}

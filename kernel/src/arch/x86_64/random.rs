@@ -131,14 +131,15 @@ pub fn fresh(entropy: &Entropy) {
             entropy.mix(source, &bytes[..8 * got], bits_a_word * got as u64);
         }
         wipe(&mut bytes);
+        got
     };
-    if have & RDSEED != 0 {
-        gather(rdseed, 16, quality::CPU_SEED, 64);
-    }
+    // A seed's worth from RDSEED: four words. It gives fewer when the CPU's
+    // source has run dry, which another program can cause.
+    let seeded = have & RDSEED != 0 && gather(rdseed, 16, quality::CPU_SEED, 64) == 4;
     if have & RDRAND != 0 {
-        // With no RDSEED, twice as much, so that RDRAND alone can seed.
-        let rounds = if have & RDSEED != 0 { 1 } else { 2 };
-        for _ in 0..rounds {
+        // If RDSEED gave less than a seed this time (or there is none),
+        // twice as much, so that RDRAND alone can seed: as on AArch64.
+        for _ in 0..if seeded { 1 } else { 2 } {
             gather(rdrand, 10, quality::CPU_GENERATOR, 32);
         }
     }

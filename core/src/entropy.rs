@@ -629,7 +629,7 @@ impl Entropy {
     ) -> Result<u64, u64> {
         let due = self.due.load(Relaxed);
         if now >= due {
-            let next = now + now.clamp(RESEED_FIRST_NS, RESEED_NS);
+            let next = now.saturating_add(now.clamp(RESEED_FIRST_NS, RESEED_NS));
             if self.due.compare_exchange(due, next, Relaxed, Relaxed).is_ok() {
                 fresh(self);
                 self.reseed_unscrubbed(now);

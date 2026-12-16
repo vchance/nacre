@@ -48,6 +48,8 @@ struct Node<'a> {
     release: &'a [u8],
     method: &'a [u8],
     interrupts: &'a [u8],
+    /// Empty if the node has no `status`.
+    status: &'a [u8],
     /// The property the search asked for by name.
     keyed: &'a [u8],
     /// For this node's children.
@@ -67,6 +69,7 @@ impl Default for Node<'_> {
             release: &[],
             method: &[],
             interrupts: &[],
+            status: &[],
             keyed: &[],
             // The defaults the specification gives.
             address_cells: 2,
@@ -78,6 +81,13 @@ impl Default for Node<'_> {
 impl Node<'_> {
     fn is_compatible(&self, with: &[u8]) -> bool {
         self.compatible.split(|&b| b == 0).any(|c| c == with)
+    }
+
+    /// Whether the node's `status` lets it be used: absent, "okay" or "ok"
+    /// (Devicetree Specification, section 2.3.4). "disabled", "reserved",
+    /// "fail" and anything else do not.
+    fn usable(&self) -> bool {
+        matches!(self.status, b"" | b"okay" | b"ok")
     }
 }
 
@@ -179,6 +189,7 @@ fn find<'a, T>(
                         b"cpu-release-addr" => node.release = value,
                         b"method" => node.method = text(value),
                         b"interrupts" => node.interrupts = value,
+                        b"status" => node.status = text(value),
                         b"#address-cells" => node.address_cells = word(value, 0) as usize,
                         b"#size-cells" => node.size_cells = word(value, 0) as usize,
                         _ => {}
@@ -322,11 +333,23 @@ pub fn uart(data: &[u8]) -> Option<usize> {
 
 /// Calls `visit` with the address and size of the first register range of
 /// each device compatible with one of `compatible`, and its `interrupts`
-/// property.
-pub fn devices(data: &[u8], compatible: &[&[u8]], mut visit: impl FnMut(usize, usize, &[u8])) {
+/// property. Whatever the nodes' `status`: see `usable_devices`.
+pub fn devices(data: &[u8], compatible: &[&[u8]], visit: impl FnMut(usize, usize, &[u8])) {
+    matching(data, compatible, false, visit);
+}
+
+/// As `devices`, leaving out a device whose node, or a node above it, has a
+/// `status` that says it is not to be used ("disabled" and the rest): for a
+/// device the kernel itself is about to touch.
+pub fn usable_devices(data: &[u8], compatible: &[&[u8]], visit: impl FnMut(usize, usize, &[u8])) {
+    matching(data, compatible, true, visit);
+}
+
+fn matching(data: &[u8], compatible: &[&[u8]], only_usable: bool, mut visit: impl FnMut(usize, usize, &[u8])) {
     find(data, b"", |path| {
         let node = path.last()?;
         if compatible.iter().any(|c| node.is_compatible(c))
+            && (!only_usable || path.iter().all(Node::usable))
             && let Some((start, size)) = mmio(path, 0)
         {
             visit(start, size, node.interrupts);

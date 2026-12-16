@@ -7,7 +7,8 @@
 
 use abi::entropy::{BYTES, quality};
 
-/// Fills `out` from `read`, one call for each 32 bytes or part of them, and
+/// Fills `out` from `read`, one call for each 32 bytes or part of them (and
+/// one call for an empty buffer, so that the capability is always checked), and
 /// gives the quality word of the whole buffer: every source any call named,
 /// and `SEEDED` only if every call had it. A buffer whose first part was
 /// given before the generator was seeded is weak, whatever the last call
@@ -16,6 +17,12 @@ pub fn fill_from<E>(
     out: &mut [u8],
     mut read: impl FnMut() -> Result<([u8; BYTES], u64), E>,
 ) -> Result<u64, E> {
+    if out.is_empty() {
+        // Still one call, whose bytes are dropped: an empty buffer is not a
+        // way to be told "seeded" by a capability that is none, or by a
+        // generator that is not.
+        return read().map(|(_, word)| word);
+    }
     let mut sources = 0;
     let mut seeded = quality::SEEDED;
     for chunk in out.chunks_mut(BYTES) {

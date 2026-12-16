@@ -55,7 +55,8 @@ pub fn early() {
     wipe(&mut bytes);
 
     let mut clock = None;
-    fdt::devices(paging::device_tree(), &[b"arm,pl031"], |start, _, _| {
+    // Only a clock the tree does not mark as not to be used.
+    fdt::usable_devices(paging::device_tree(), &[b"arm,pl031"], |start, _, _| {
         clock = clock.or(Some(start));
     });
     if let Some(base) = clock.filter(|&base| base < 4 << 30) {

@@ -77,7 +77,11 @@ pub fn add(entropy: u64, bytes: &[u8], credit: u64) -> Result<(), Error> {
         return Err(Error::Invalid);
     }
     let mut left = credit;
-    for chunk in bytes.chunks(BYTES) {
+    // Nothing to add is still one call, of no bytes: the kernel checks the
+    // capability and its rights whatever the length.
+    let none: &[u8] = &[];
+    let chunks = bytes.chunks(BYTES).chain(bytes.is_empty().then_some(none));
+    for chunk in chunks {
         // Each call carries as much of the credit as its bytes can.
         let share = left.min(8 * chunk.len() as u64);
         left -= share;

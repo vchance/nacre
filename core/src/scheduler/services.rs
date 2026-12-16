@@ -98,6 +98,12 @@ impl<H: Host> Scheduler<H> {
             for (bytes, word) in bytes.chunks_exact_mut(8).zip(words) {
                 bytes.copy_from_slice(&word.to_le_bytes());
             }
+            // What the call does not take must be zero, so that it can be
+            // given a meaning later: the bytes past `length`, and the two
+            // argument words after the four of bytes.
+            if bytes[length as usize..].iter().any(|&byte| byte != 0) || words[4] != 0 || words[5] != 0 {
+                return Err(status::INVALID);
+            }
             let source = if credit == 0 {
                 abi::entropy::quality::UNCREDITED
             } else {
