@@ -115,6 +115,10 @@ pub struct Txn {
     pub(crate) ranges: Vec<(Vec<u8>, Vec<u8>)>,
     /// Whether anything it did needs space.
     pub(crate) grows: bool,
+    /// Objects whose change stamp this transaction set, and whether it
+    /// created them: the stamps are set again at commit, to the checkpoint
+    /// the transaction really lands in.
+    pub(crate) stamps: BTreeMap<u64, bool>,
 }
 
 impl Txn {
@@ -171,6 +175,10 @@ pub struct Fs<D: BlockDevice> {
     epoch_counted: bool,
     pub(crate) pool: Tree,
     pub(crate) vol: VolumeRecord,
+    /// The next object id to hand out. Ids handed to transactions that never
+    /// commit are not used again while the pool is open; the volume record
+    /// moves only when a transaction that created an object commits.
+    pub(crate) next_id: u64,
     /// The volume's head.
     pub(crate) tree: Tree,
     /// The volume's kept commits.
@@ -238,6 +246,7 @@ impl<D: BlockDevice> Fs<D> {
             epoch: 0,
             epoch_counted: false,
             pool,
+            next_id: ROOT + 1,
             vol: VolumeRecord {
                 root: ROOT,
                 next_object: ROOT + 1,
@@ -363,6 +372,7 @@ impl<D: BlockDevice> Fs<D> {
                         epoch: record.epoch,
                         epoch_counted: false,
                         pool,
+                        next_id: vol.next_object,
                         vol,
                         tree,
                         commits,
@@ -690,6 +700,7 @@ impl<D: BlockDevice> Fs<D> {
             reads: BTreeSet::new(),
             ranges: Vec::new(),
             grows: false,
+            stamps: BTreeMap::new(),
         }
     }
 
@@ -735,7 +746,7 @@ impl<D: BlockDevice> Fs<D> {
     /// one read or wrote. With `Durable` a checkpoint follows.
     ///
     /// Answers the sequence number of the commit it is in, or will be in.
-    pub fn commit(&mut self, txn: Txn, durability: Durability) -> Result<u64, Error> {
+    pub fn commit(&mut self, mut txn: Txn, durability: Durability) -> Result<u64, Error> {
         self.writable()?;
         if txn.over.is_empty() {
             return if durability == Durability::Durable {
@@ -755,7 +766,20 @@ impl<D: BlockDevice> Fs<D> {
                 return Err(Error::NoSpace);
             }
         }
+        let next = self.next();
+        for (&object, &created) in &txn.stamps {
+            if let Some(Over::Put(value)) = txn.over.get_mut(&object_key(object, item::RECORD, &[])) {
+                let mut record = ObjectRecord::decode(value)?;
+                record.changed = next;
+                if created {
+                    record.created = next;
+                }
+                *value = record.encode();
+            }
+        }
+        let created = txn.stamps.iter().filter(|(_, created)| **created).map(|(&object, _)| object + 1).max();
         self.mutate(|fs| {
+            fs.vol.next_object = fs.vol.next_object.max(created.unwrap_or(0));
             let mut keys = Vec::with_capacity(txn.over.len());
             for (k, over) in txn.over {
                 let (object, kind, rest) = format::object_key_parts(&k)?;

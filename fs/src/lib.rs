@@ -31,7 +31,7 @@ mod ops;
 mod store;
 mod tree;
 
-pub use check::{CheckReport, ExportCounts, ExportSink, ScrubError, ScrubReport};
+pub use check::{CheckReport, ExportCounts, ExportSink, LiveRun, ScrubError, ScrubReport};
 pub use device::{BlockDevice, DeviceError, DeviceInfo, FaultDevice, MemDevice};
 pub use format::{Kind, Retention, Stamp, Tier};
 pub use fs::{Durability, FormatOptions, Fs, OpenOptions, PoolInfo, Txn};

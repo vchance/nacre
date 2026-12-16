@@ -77,6 +77,23 @@ pub struct ScrubError {
     pub error: Error,
 }
 
+/// One run of blocks the pool keeps.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LiveRun {
+    /// Virtual address of the run.
+    pub address: u64,
+    /// Blocks in it.
+    pub blocks: u64,
+    /// Bytes of it that are hashed.
+    pub bytes: u64,
+    /// `"pool node"`, `"volume node"` or `"chunk"`.
+    pub what: &'static str,
+    /// A node's level.
+    pub level: u8,
+    /// The oldest kept commit that reaches it; 0 for the pool tree.
+    pub commit: u64,
+}
+
 /// What `scrub` found.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ScrubReport {
@@ -669,6 +686,19 @@ impl<D: BlockDevice> Fs<D> {
     /// Reports what failed and goes on. Nothing is repaired: version 1 has
     /// one copy.
     pub fn scrub(&mut self) -> Result<ScrubReport, Error> {
+        self.sweep(true, &mut |_| {})
+    }
+
+    /// Every run of blocks the pool keeps, each once: the pool tree's nodes
+    /// and what the kept commits reach. For the host tool and for tests that
+    /// damage a chosen kind of block.
+    pub fn live_runs(&mut self) -> Result<Vec<LiveRun>, Error> {
+        let mut runs = Vec::new();
+        self.sweep(false, &mut |run| runs.push(run))?;
+        Ok(runs)
+    }
+
+    fn sweep(&mut self, read_chunks: bool, each: &mut dyn FnMut(LiveRun)) -> Result<ScrubReport, Error> {
         let mut report = ScrubReport::default();
         let mut done: BTreeSet<u64> = BTreeSet::new();
         let mut trees: Vec<(u64, u8, Pointer)> = Vec::new();
@@ -709,6 +739,14 @@ impl<D: BlockDevice> Fs<D> {
                             report.nodes += 1;
                             report.bytes += NODE as u64;
                             fresh.push(pointer.address);
+                            each(LiveRun {
+                                address: pointer.address,
+                                blocks: pointer.blocks(),
+                                bytes: NODE as u64,
+                                what,
+                                level: pointer.level,
+                                commit,
+                            });
                         }
                         Seen::Bad(pointer, error) => report.errors.push(ScrubError {
                             address: pointer.address,
@@ -733,6 +771,17 @@ impl<D: BlockDevice> Fs<D> {
             }
             for (object, pointer) in chunks {
                 if !done.insert(pointer.address) {
+                    continue;
+                }
+                each(LiveRun {
+                    address: pointer.address,
+                    blocks: pointer.blocks(),
+                    bytes: u64::from(pointer.length),
+                    what: "chunk",
+                    level: 0,
+                    commit,
+                });
+                if !read_chunks {
                     continue;
                 }
                 match self.st.read_run(&pointer) {

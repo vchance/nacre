@@ -198,6 +198,14 @@ impl<D: BlockDevice> Fs<D> {
         Ok(())
     }
 
+    /// Saves a record whose object changed: it carries the sequence number
+    /// of the commit the change will be in.
+    fn touch(&mut self, src: &mut Src<'_>, object: u64, record: &mut ObjectRecord) -> Result<(), Error> {
+        record.changed = self.next();
+        src.txn()?.stamps.entry(object).or_insert(false);
+        self.save(src, object, record)
+    }
+
     /// The handle of the object at `path` below `dir`: names separated by
     /// `/`, walked downward only. There is no `..` and no leading `/`.
     pub fn lookup(&mut self, txn: Option<&mut Txn>, dir: &Handle, path: &str) -> Result<Handle, Error> {
@@ -227,8 +235,8 @@ impl<D: BlockDevice> Fs<D> {
         if self.entry(&mut src, dir.object, name)?.is_some() {
             return Err(Error::Exists);
         }
-        let object = self.vol.next_object;
-        self.vol.next_object = object.checked_add(1).ok_or(Error::TooLarge)?;
+        let object = self.next_id;
+        self.next_id = object.checked_add(1).ok_or(Error::TooLarge)?;
         let record = ObjectRecord {
             kind,
             chunk_shift,
@@ -240,6 +248,7 @@ impl<D: BlockDevice> Fs<D> {
             parent: if kind == Kind::Dir { dir.object } else { 0 },
         };
         let txn = src.txn()?;
+        txn.stamps.insert(object, true);
         txn.put(object_key(object, item::RECORD, &[]), record.encode());
         txn.put(object_key(dir.object, item::ENTRY, name.as_bytes()), entry_encode(object, kind));
         Ok(Handle { object, kind, ..*dir })
@@ -311,8 +320,7 @@ impl<D: BlockDevice> Fs<D> {
         }
         if kind == Kind::File && record.links > 1 {
             record.links -= 1;
-            record.changed = self.next();
-            self.save(&mut src, object, &record)?;
+            self.touch(&mut src, object, &mut record)?;
         } else {
             self.erase(&mut src, object, &record)?;
             src.txn()?.gone(object_key(object, item::RECORD, &[]));
@@ -391,8 +399,7 @@ impl<D: BlockDevice> Fs<D> {
             return Err(Error::Exists);
         }
         record.links = record.links.checked_add(1).ok_or(Error::TooLarge)?;
-        record.changed = self.next();
-        self.save(&mut src, file.object, &record)?;
+        self.touch(&mut src, file.object, &mut record)?;
         src.txn()?
             .put(object_key(dir.object, item::ENTRY, name.as_bytes()), entry_encode(file.object, Kind::File));
         Ok(())
@@ -469,8 +476,7 @@ impl<D: BlockDevice> Fs<D> {
             }
         }
         record.size = size;
-        record.changed = self.next();
-        self.save(src, object, record)
+        self.touch(src, object, record)
     }
 
     /// Writes `data` at `offset`, growing the file if it ends later. A gap
@@ -548,8 +554,7 @@ impl<D: BlockDevice> Fs<D> {
             record.flags |= OBJECT_INLINE;
         }
         record.size = size;
-        record.changed = self.next();
-        self.save(&mut src, object, &record)
+        self.touch(&mut src, object, &mut record)
     }
 
     /// Reads up to `length` bytes at `offset`: fewer at the end of the file,
@@ -651,8 +656,7 @@ impl<D: BlockDevice> Fs<D> {
                 src.txn()?.gone(k);
             }
         }
-        record.changed = self.next();
-        self.save(&mut src, handle.object, &record)
+        self.touch(&mut src, handle.object, &mut record)
     }
 
     /// An attribute's value.
