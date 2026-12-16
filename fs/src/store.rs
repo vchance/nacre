@@ -153,14 +153,6 @@ impl Space {
             .ok_or(Error::Corrupt("waiting table"))?;
         Ok(())
     }
-
-    pub fn free_runs(&self) -> impl Iterator<Item = (u64, u64)> + '_ {
-        self.free.iter().map(|(&s, &l)| (s, l))
-    }
-
-    pub fn waiting_runs(&self) -> impl Iterator<Item = (u64, u64, u64)> + '_ {
-        self.waiting.iter().map(|(&(q, s), &l)| (q, s, l))
-    }
 }
 
 /// What was written, by kind (`docs/filesystem.md` section 21).

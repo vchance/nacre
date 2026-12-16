@@ -131,19 +131,6 @@ impl Tree {
         })
     }
 
-    /// Whether a checkpoint has anything of this tree to write.
-    pub fn dirty(&self) -> bool {
-        matches!(self.root, Link::Mem(_))
-    }
-
-    /// The root's pointer, when the tree is all on the disk.
-    pub fn pointer(&self) -> Option<Pointer> {
-        match &self.root {
-            Link::Disk(pointer) => Some(*pointer),
-            Link::Mem(_) => None,
-        }
-    }
-
     /// The value of `key`.
     pub fn get<D: BlockDevice>(&self, st: &mut Store<D>, key: &[u8]) -> Result<Option<Vec<u8>>, Error> {
         fn find<D: BlockDevice>(link: &Link, st: &mut Store<D>, kind: u8, key: &[u8]) -> Result<Option<Vec<u8>>, Error> {
@@ -417,7 +404,16 @@ impl Tree {
         };
         match (&mut into.body, &mut from.body) {
             (Body::Leaf(a), Body::Leaf(b)) => a.append(b),
-            (Body::Inner(a), Body::Inner(b)) => a.append(b),
+            (Body::Inner(a), Body::Inner(b)) => {
+                // The first key of a node need not be a lower bound of its
+                // first subtree; the key its parent held for it is. Once it
+                // is no longer first it must be one.
+                if let Some(first) = b.first_mut() {
+                    from.size = from.size + k.len() - first.0.len();
+                    first.0 = k;
+                }
+                a.append(b);
+            }
             _ => return Err(Error::Corrupt("tree")),
         }
         into.size += from.size - NODE_HEADER;
@@ -507,6 +503,7 @@ impl Tree {
     }
 
     /// Nodes in memory: what a flush would write.
+    #[cfg(test)]
     pub fn dirty_nodes(&self) -> u64 {
         fn count(link: &Link) -> u64 {
             match link {
@@ -526,6 +523,150 @@ impl Tree {
             Link::Disk(pointer) => pointer.level,
             Link::Mem(node) => node.level,
         })
+    }
+}
+
+/// A place in a tree that is all on the disk: before an item, or before a
+/// subtree not yet entered.
+struct Cursor {
+    root: Option<Pointer>,
+    stack: Vec<(Arc<Node>, usize)>,
+    kind: u8,
+}
+
+impl Cursor {
+    fn settle(&mut self) {
+        while let Some((node, at)) = self.stack.last() {
+            let length = match &node.body {
+                Body::Leaf(items) => items.len(),
+                Body::Inner(children) => children.len(),
+            };
+            if *at < length {
+                break;
+            }
+            self.stack.pop();
+            if let Some(above) = self.stack.last_mut() {
+                above.1 += 1;
+            }
+        }
+    }
+
+    /// The subtree the cursor is about to enter, if it is before one.
+    fn subtree(&self) -> Option<Pointer> {
+        if self.root.is_some() {
+            return self.root;
+        }
+        let (node, at) = self.stack.last()?;
+        match &node.body {
+            Body::Inner(children) => match children.get(*at)?.1 {
+                Link::Disk(pointer) => Some(pointer),
+                Link::Mem(_) => None,
+            },
+            Body::Leaf(_) => None,
+        }
+    }
+
+    fn enter<D: BlockDevice>(&mut self, st: &mut Store<D>, pointer: &Pointer) -> Result<(), Error> {
+        let node = st.load(pointer, self.kind)?;
+        self.root = None;
+        self.stack.push((node, 0));
+        self.settle();
+        Ok(())
+    }
+
+    fn skip(&mut self) {
+        if self.root.take().is_none() {
+            if let Some(top) = self.stack.last_mut() {
+                top.1 += 1;
+            }
+        }
+        self.settle();
+    }
+
+    fn item(&self) -> Option<(Vec<u8>, Vec<u8>)> {
+        let (node, at) = self.stack.last()?;
+        match &node.body {
+            Body::Leaf(items) => items.get(*at).cloned(),
+            Body::Inner(_) => None,
+        }
+    }
+}
+
+/// Calls `emit` with every key whose value differs between the trees at
+/// `old` and `new`, in key order: the key, its value in `old`, its value in
+/// `new`. Subtrees the two share are not read, so the cost follows the size
+/// of the difference (`docs/filesystem.md` 6.2).
+pub(crate) fn diff<D: BlockDevice>(
+    st: &mut Store<D>,
+    kind: u8,
+    old: Pointer,
+    new: Pointer,
+    emit: &mut dyn FnMut(&[u8], Option<&[u8]>, Option<&[u8]>),
+) -> Result<(), Error> {
+    let mut a = Cursor {
+        root: Some(old),
+        stack: Vec::new(),
+        kind,
+    };
+    let mut b = Cursor {
+        root: Some(new),
+        stack: Vec::new(),
+        kind,
+    };
+    loop {
+        match (a.subtree(), b.subtree()) {
+            (Some(pa), Some(pb)) => {
+                if pa.address == pb.address && pa.hash == pb.hash {
+                    a.skip();
+                    b.skip();
+                } else {
+                    if pa.level >= pb.level {
+                        a.enter(st, &pa)?;
+                    }
+                    if pb.level >= pa.level {
+                        b.enter(st, &pb)?;
+                    }
+                }
+                continue;
+            }
+            (Some(pa), None) => {
+                a.enter(st, &pa)?;
+                continue;
+            }
+            (None, Some(pb)) => {
+                b.enter(st, &pb)?;
+                continue;
+            }
+            (None, None) => {}
+        }
+        match (a.item(), b.item()) {
+            (None, None) => return Ok(()),
+            (Some((k, v)), None) => {
+                emit(&k, Some(&v), None);
+                a.skip();
+            }
+            (None, Some((k, v))) => {
+                emit(&k, None, Some(&v));
+                b.skip();
+            }
+            (Some((ka, va)), Some((kb, vb))) => match ka.cmp(&kb) {
+                core::cmp::Ordering::Less => {
+                    emit(&ka, Some(&va), None);
+                    a.skip();
+                }
+                core::cmp::Ordering::Greater => {
+                    emit(&kb, None, Some(&vb));
+                    b.skip();
+                }
+                core::cmp::Ordering::Equal => {
+                    if va != vb {
+                        emit(&ka, Some(&va), Some(&vb));
+                    }
+                    a.skip();
+                    b.skip();
+                }
+            },
+        }
     }
 }
 

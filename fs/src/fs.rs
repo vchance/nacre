@@ -1,0 +1,1024 @@
+//! The pool: making one, opening one, transactions, and the checkpoint.
+
+use alloc::collections::{BTreeMap, BTreeSet, VecDeque};
+use alloc::string::String;
+use alloc::vec::Vec;
+
+use crate::Error;
+use crate::device::{BLOCK, BlockDevice};
+use crate::format::{
+    self, CommitRecord, FLAG_EXPERIMENTAL, Geometry, Hash, KIND_CHUNK, KNOWN_INCOMPAT, KNOWN_RO_COMPAT, Kind, Label,
+    NAME_MAX, NODE, NODE_BLOCKS, ObjectRecord, Pointer, REUSE_DELAY, Retention, RootRecord, SLOTS, Stamp, TREE_POOL,
+    TREE_VOLUME, VERSION, VolumeRecord, item, key, key_numbers, object_key, table,
+};
+use crate::store::{Store, Written};
+use crate::tree::Tree;
+
+/// The one volume of a version 1 pool.
+pub(crate) const VOLUME: u64 = 1;
+/// The root directory's object id.
+pub(crate) const ROOT: u64 = 1;
+/// Keys the conflict log remembers before it forgets the oldest commits.
+const LOG_KEYS: usize = 1 << 16;
+/// Bytes of written content held in memory before it is written ahead of the
+/// checkpoint.
+const DIRTY_BYTES: u64 = 64 << 20;
+
+/// How to make a pool.
+#[derive(Clone, Debug)]
+pub struct FormatOptions {
+    /// The pool's identifier: 16 random bytes from the caller.
+    pub pool: [u8; 16],
+    /// The volume's name.
+    pub name: String,
+    /// The volume's retention policy.
+    pub retention: Retention,
+    /// The time of making.
+    pub stamp: Stamp,
+}
+
+impl Default for FormatOptions {
+    fn default() -> Self {
+        Self {
+            pool: [0; 16],
+            name: String::new(),
+            retention: Retention::DEFAULT,
+            stamp: Stamp::default(),
+        }
+    }
+}
+
+/// How to open a pool.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct OpenOptions {
+    /// Write nothing, ever (`docs/filesystem.md` 23.2).
+    pub read_only: bool,
+    /// Has an effect only in a build with `--cfg fuzzing`: hashes are not
+    /// compared, so that damaged images reach the code behind them.
+    pub skip_verification_for_fuzzing: bool,
+}
+
+/// Whether a commit must be on the device before `commit` returns.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Durability {
+    /// All or nothing, durable at the next checkpoint.
+    Atomic,
+    /// Durable when `commit` returns: a checkpoint is made.
+    Durable,
+}
+
+/// What a pool is, in numbers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PoolInfo {
+    /// The pool's identifier.
+    pub pool: [u8; 16],
+    /// The last durable checkpoint.
+    pub sequence: u64,
+    /// Openings for writing, this one included once it has written.
+    pub epoch: u64,
+    /// Device blocks.
+    pub blocks: u64,
+    /// Blocks of the data area.
+    pub data_blocks: u64,
+    /// Free blocks.
+    pub free_blocks: u64,
+    /// Blocks waiting for reuse.
+    pub waiting_blocks: u64,
+    /// Blocks kept back from ordinary transactions.
+    pub reserve_blocks: u64,
+    /// Nothing will be written.
+    pub read_only: bool,
+    /// A write failed; the pool must be reopened.
+    pub failed: bool,
+    /// The format may still change and may lose data.
+    pub experimental: bool,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) enum Over {
+    /// An item's new value.
+    Put(Vec<u8>),
+    /// A chunk's new content.
+    Data(Vec<u8>),
+    /// The item or chunk is deleted.
+    Gone,
+}
+
+/// An open transaction: a private view that starts at the head
+/// (`docs/filesystem.md` section 10). It holds what the transaction wrote and
+/// what it read; nothing of it is in the volume until `Fs::commit`.
+#[derive(Debug)]
+pub struct Txn {
+    pub(crate) base: u64,
+    pub(crate) over: BTreeMap<Vec<u8>, Over>,
+    pub(crate) reads: BTreeSet<Vec<u8>>,
+    pub(crate) ranges: Vec<(Vec<u8>, Vec<u8>)>,
+    /// Whether anything it did needs space.
+    pub(crate) grows: bool,
+}
+
+impl Txn {
+    pub(crate) fn put(&mut self, key: Vec<u8>, value: Vec<u8>) {
+        self.grows = true;
+        self.over.insert(key, Over::Put(value));
+    }
+    /// A put that needs no new space to speak of (a record made smaller or
+    /// rewritten).
+    pub(crate) fn update(&mut self, key: Vec<u8>, value: Vec<u8>) {
+        self.over.insert(key, Over::Put(value));
+    }
+    pub(crate) fn data(&mut self, key: Vec<u8>, bytes: Vec<u8>) {
+        self.grows = true;
+        self.over.insert(key, Over::Data(bytes));
+    }
+    pub(crate) fn gone(&mut self, key: Vec<u8>) {
+        self.over.insert(key, Over::Gone);
+    }
+    /// Whether the transaction changed anything.
+    pub fn is_empty(&self) -> bool {
+        self.over.is_empty()
+    }
+}
+
+impl Src<'_> {
+    /// The transaction a change goes into.
+    pub(crate) fn txn(&mut self) -> Result<&mut Txn, Error> {
+        match self {
+            Src::Txn(txn) => Ok(txn),
+            _ => Err(Error::Denied),
+        }
+    }
+}
+
+/// Where a read looks.
+pub(crate) enum Src<'a> {
+    /// The head: everything committed.
+    Head,
+    /// A transaction's view: its own changes over the head.
+    Txn(&'a mut Txn),
+    /// A kept commit's tree.
+    At(Pointer),
+}
+
+/// A pool on a device, holding one volume.
+pub struct Fs<D: BlockDevice> {
+    pub(crate) st: Store<D>,
+    pub(crate) label: Label,
+    pub(crate) features: [u64; 3],
+    /// The last durable checkpoint.
+    pub(crate) seq: u64,
+    epoch: u64,
+    epoch_counted: bool,
+    pub(crate) pool: Tree,
+    pub(crate) vol: VolumeRecord,
+    /// The volume's head.
+    pub(crate) tree: Tree,
+    /// The volume's kept commits.
+    pub(crate) commits: BTreeSet<u64>,
+    head_id: Hash,
+    /// Content committed and not yet written: (object, offset) to bytes.
+    pub(crate) dirty: BTreeMap<(u64, u64), Vec<u8>>,
+    dirty_bytes: u64,
+    pub(crate) vol_dirty: bool,
+    pub(crate) pool_dirty: bool,
+    pub(crate) read_only: bool,
+    pub(crate) failed: bool,
+    stamp: Stamp,
+    note: String,
+    tick: u64,
+    log: VecDeque<(u64, Vec<Vec<u8>>)>,
+    log_keys: usize,
+    log_floor: u64,
+}
+
+fn blocks_of(bytes: usize) -> u64 {
+    (bytes as u64).div_ceil(BLOCK as u64)
+}
+
+impl<D: BlockDevice> Fs<D> {
+    /// Makes a pool on `dev`, destroying what it held, and opens it. The
+    /// volume has an empty root directory and one commit, sequence 1.
+    pub fn format(mut dev: D, options: FormatOptions) -> Result<Self, Error> {
+        let info = dev.info();
+        if info.read_only {
+            return Err(Error::ReadOnly);
+        }
+        if options.name.len() > NAME_MAX {
+            return Err(Error::InvalidName);
+        }
+        let geo = Geometry::new(info.blocks).ok_or(Error::NoSpace)?;
+        // No root record of an earlier pool may survive: one with the same
+        // identifier would be taken for ours.
+        let zeros = alloc::vec![0u8; SLOTS as usize * BLOCK];
+        for ring in 0..2 {
+            dev.write(geo.slot(ring, 0), &zeros, false).map_err(Error::Device)?;
+        }
+        dev.flush().map_err(Error::Device)?;
+        let label = Label {
+            version: VERSION,
+            features: [0; 3],
+            pool: options.pool,
+            blocks: geo.blocks,
+            flags: FLAG_EXPERIMENTAL,
+        };
+        for block in geo.labels() {
+            dev.write(block, &label.encode(), false).map_err(Error::Device)?;
+        }
+        dev.flush().map_err(Error::Device)?;
+
+        let mut st = Store::new(dev, geo);
+        st.space.release(0, geo.data_blocks())?;
+        let pool = Tree::empty(&mut st, TREE_POOL)?;
+        let tree = Tree::empty(&mut st, TREE_VOLUME)?;
+        let mut fs = Self {
+            st,
+            label,
+            features: [0; 3],
+            seq: 0,
+            epoch: 0,
+            epoch_counted: false,
+            pool,
+            vol: VolumeRecord {
+                root: ROOT,
+                next_object: ROOT + 1,
+                head: 0,
+                head_blocks: 0,
+                dead_blocks: 0,
+                retention: options.retention,
+                name: options.name,
+            },
+            tree,
+            commits: BTreeSet::new(),
+            head_id: [0; 32],
+            dirty: BTreeMap::new(),
+            dirty_bytes: 0,
+            vol_dirty: true,
+            pool_dirty: true,
+            read_only: false,
+            failed: false,
+            stamp: options.stamp,
+            note: String::new(),
+            tick: 0,
+            log: VecDeque::new(),
+            log_keys: 0,
+            log_floor: 0,
+        };
+        let root = ObjectRecord {
+            kind: Kind::Dir,
+            chunk_shift: 0,
+            flags: 0,
+            links: 1,
+            size: 0,
+            created: 1,
+            changed: 1,
+            parent: 0,
+        };
+        fs.tree.put(&mut fs.st, &object_key(ROOT, item::RECORD, &[]), root.encode())?;
+        fs.checkpoint()?;
+        Ok(fs)
+    }
+
+    /// Opens the pool on `dev` at its newest root that reads and verifies.
+    /// Nothing is replayed and nothing is written.
+    pub fn open(mut dev: D, options: OpenOptions) -> Result<Self, Error> {
+        let info = dev.info();
+        if info.blocks == 0 {
+            return Err(Error::NotFormatted);
+        }
+        let mut block = alloc::vec![0u8; BLOCK];
+        let mut label = Err(Error::NotFormatted);
+        for at in [0, info.blocks - 1] {
+            let read = dev.read(at, &mut block).map_err(Error::Device).and_then(|()| Label::decode(&block));
+            match read {
+                Ok(found) => {
+                    label = Ok(found);
+                    break;
+                }
+                // The first copy's reason is the one reported, unless the
+                // second is better news.
+                Err(error) if at == 0 => label = Err(error),
+                Err(_) => {}
+            }
+        }
+        let label = label?;
+        if label.blocks > info.blocks {
+            return Err(Error::Corrupt("the device is smaller than its label says"));
+        }
+        let geo = Geometry::new(label.blocks).ok_or(Error::Corrupt("label"))?;
+        let verify = !(cfg!(fuzzing) && options.skip_verification_for_fuzzing);
+
+        // Every slot of both rings; the newest first.
+        let mut candidates: Vec<RootRecord> = Vec::new();
+        let mut slots = alloc::vec![0u8; SLOTS as usize * BLOCK];
+        let mut unread = None;
+        for ring in 0..2 {
+            if let Err(error) = dev.read(geo.slot(ring, 0), &mut slots) {
+                unread = Some(Error::Device(error));
+                continue;
+            }
+            for slot in 0..SLOTS {
+                let bytes = &slots[slot as usize * BLOCK..(slot as usize + 1) * BLOCK];
+                match RootRecord::decode(bytes, verify) {
+                    Ok(Some(record)) if record.pool == label.pool && record.sequence % SLOTS == slot => {
+                        candidates.push(record);
+                    }
+                    // A root of a version this code does not know: the pool
+                    // has moved on, and an older root must not be used.
+                    Err(Error::Version(version)) => return Err(Error::Version(version)),
+                    _ => {}
+                }
+            }
+        }
+        candidates.sort_by(|a, b| b.sequence.cmp(&a.sequence));
+        candidates.dedup_by_key(|record| record.sequence);
+        let Some(newest) = candidates.first() else {
+            return Err(unread.unwrap_or(Error::NotFormatted));
+        };
+        // Features are judged on the newest root, whether or not its tree
+        // reads: an older root does not say what the pool uses now.
+        let unknown = newest.features[2] & !KNOWN_INCOMPAT;
+        if unknown != 0 {
+            return Err(Error::Feature(unknown));
+        }
+        let read_only = options.read_only
+            || info.read_only
+            || (info.volatile_cache && !info.flush)
+            || newest.features[1] & !KNOWN_RO_COMPAT != 0;
+
+        let mut st = Store::new(dev, geo);
+        st.verify = verify;
+        let mut first_error = None;
+        for record in &candidates {
+            st.space = crate::store::Space::new(geo.data_blocks());
+            match Self::load(&mut st, record) {
+                Ok((pool, vol, tree, commits, head_id)) => {
+                    if let Some(upto) = record.sequence.checked_sub(REUSE_DELAY) {
+                        st.space.mature(upto)?;
+                    }
+                    return Ok(Self {
+                        st,
+                        label,
+                        features: record.features,
+                        seq: record.sequence,
+                        epoch: record.epoch,
+                        epoch_counted: false,
+                        pool,
+                        vol,
+                        tree,
+                        commits,
+                        head_id,
+                        dirty: BTreeMap::new(),
+                        dirty_bytes: 0,
+                        vol_dirty: false,
+                        pool_dirty: false,
+                        read_only,
+                        failed: false,
+                        stamp: Stamp::default(),
+                        note: String::new(),
+                        tick: 0,
+                        log: VecDeque::new(),
+                        log_keys: 0,
+                        log_floor: 0,
+                    });
+                }
+                Err(error) => {
+                    first_error.get_or_insert(error);
+                }
+            }
+        }
+        Err(first_error.unwrap_or(Error::NotFormatted))
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn load(st: &mut Store<D>, record: &RootRecord) -> Result<(Tree, VolumeRecord, Tree, BTreeSet<u64>, Hash), Error> {
+        let pool = Tree::open(record.tree, TREE_POOL);
+        st.load(&record.tree, TREE_POOL)?;
+        let bytes = pool.get(st, &key(table::VOLUME, &[VOLUME], &[]))?.ok_or(Error::Corrupt("no volume"))?;
+        let vol = VolumeRecord::decode(&bytes)?;
+
+        let mut commits = BTreeSet::new();
+        let mut bad = false;
+        pool.scan(
+            st,
+            &key(table::COMMIT, &[VOLUME], &[]),
+            Some(&key(table::COMMIT, &[VOLUME + 1], &[])),
+            &mut |k, _| {
+                match key_numbers::<2>(k) {
+                    Ok(([_, sequence], [])) if sequence >= 1 && sequence <= record.sequence => {
+                        commits.insert(sequence);
+                    }
+                    _ => bad = true,
+                }
+                true
+            },
+        )?;
+        if bad || commits.last() != Some(&vol.head) {
+            return Err(Error::Corrupt("commit table"));
+        }
+        let head = pool
+            .get(st, &key(table::COMMIT, &[VOLUME, vol.head], &[]))?
+            .ok_or(Error::Corrupt("no head commit"))?;
+        let head = CommitRecord::decode(&head)?;
+        if head.sequence != vol.head || head.tree.birth > head.sequence {
+            return Err(Error::Corrupt("head commit"));
+        }
+        st.load(&head.tree, TREE_VOLUME)?;
+        let tree = Tree::open(head.tree, TREE_VOLUME);
+
+        let mut runs: Vec<(u8, [u64; 2], u64)> = Vec::new();
+        pool.scan(st, &[table::FREE], Some(&[table::WAITING + 1]), &mut |k, v| {
+            let length = <[u8; 8]>::try_from(v).map(u64::from_le_bytes);
+            let numbers = if k[0] == table::FREE {
+                key_numbers::<1>(k).ok().filter(|(_, rest)| rest.is_empty()).map(|([start], _)| [0, start])
+            } else {
+                key_numbers::<2>(k).ok().filter(|(_, rest)| rest.is_empty()).map(|(n, _)| n)
+            };
+            match (numbers, length) {
+                (Some(numbers), Ok(length)) => runs.push((k[0], numbers, length)),
+                _ => bad = true,
+            }
+            true
+        })?;
+        if bad {
+            return Err(Error::Corrupt("free table"));
+        }
+        for (which, [sequence, start], length) in runs {
+            if which == table::FREE {
+                st.space.load_free(start, length)?;
+            } else if sequence <= record.sequence {
+                st.space.load_waiting(sequence, start, length)?;
+            } else {
+                return Err(Error::Corrupt("waiting table"));
+            }
+        }
+        if st.space.free_blocks != record.free || st.space.waiting_blocks != record.waiting {
+            return Err(Error::Corrupt("free space does not add up"));
+        }
+        Ok((pool, vol, tree, commits, head.id()))
+    }
+
+    /// Gives the device back. Changes not in a checkpoint are lost, as in a
+    /// crash.
+    pub fn into_device(self) -> D {
+        self.st.dev
+    }
+
+    /// The device.
+    pub fn device(&self) -> &D {
+        &self.st.dev
+    }
+
+    /// The device, to inject faults.
+    pub fn device_mut(&mut self) -> &mut D {
+        &mut self.st.dev
+    }
+
+    /// What the pool is.
+    pub fn info(&self) -> PoolInfo {
+        PoolInfo {
+            pool: self.label.pool,
+            sequence: self.seq,
+            epoch: self.epoch,
+            blocks: self.st.geo.blocks,
+            data_blocks: self.st.geo.data_blocks(),
+            free_blocks: self.st.space.free_blocks,
+            waiting_blocks: self.st.space.waiting_blocks,
+            reserve_blocks: self.reserve(),
+            read_only: self.read_only,
+            failed: self.failed,
+            experimental: self.label.flags & FLAG_EXPERIMENTAL != 0,
+        }
+    }
+
+    /// Bytes written to the device since the pool was opened, by kind.
+    pub fn written(&self) -> Written {
+        self.st.written
+    }
+
+    /// Sets the time the next checkpoints are stamped with. The core has no
+    /// clock: time is an input.
+    pub fn set_time(&mut self, stamp: Stamp) {
+        self.stamp = stamp;
+    }
+
+    /// Sets the note of the next commit.
+    pub fn set_note(&mut self, note: &str) -> Result<(), Error> {
+        if note.len() > NAME_MAX {
+            return Err(Error::TooLarge);
+        }
+        self.note = note.into();
+        Ok(())
+    }
+
+    /// The sequence number the next checkpoint will have: what a change made
+    /// now is stamped with.
+    pub(crate) fn next(&self) -> u64 {
+        self.seq + 1
+    }
+
+    pub(crate) fn reserve(&self) -> u64 {
+        (self.st.geo.data_blocks() / 64).max(64)
+    }
+
+    pub(crate) fn writable(&self) -> Result<(), Error> {
+        if self.failed {
+            Err(Error::Failed)
+        } else if self.read_only {
+            Err(Error::ReadOnly)
+        } else {
+            Ok(())
+        }
+    }
+
+    /// Runs a change to the head. If it fails the pool is failed: what is in
+    /// memory may be half done, and is never written
+    /// (`docs/filesystem.md` 10.4).
+    pub(crate) fn mutate<T>(&mut self, change: impl FnOnce(&mut Self) -> Result<T, Error>) -> Result<T, Error> {
+        self.writable()?;
+        let result = change(self);
+        if result.is_err() {
+            self.failed = true;
+        }
+        result
+    }
+
+    // ---- reading items ----
+
+    pub(crate) fn commit_record(&mut self, sequence: u64) -> Result<CommitRecord, Error> {
+        if !self.commits.contains(&sequence) {
+            return Err(Error::NotFound);
+        }
+        let bytes = self
+            .pool
+            .get(&mut self.st, &key(table::COMMIT, &[VOLUME, sequence], &[]))?
+            .ok_or(Error::Corrupt("commit table"))?;
+        let record = CommitRecord::decode(&bytes)?;
+        if record.sequence != sequence || record.tree.birth > sequence {
+            return Err(Error::Corrupt("commit record"));
+        }
+        Ok(record)
+    }
+
+    pub(crate) fn item(&mut self, src: &mut Src<'_>, key: &[u8]) -> Result<Option<Vec<u8>>, Error> {
+        match src {
+            Src::Head => self.tree.get(&mut self.st, key),
+            Src::At(root) => Tree::open(*root, TREE_VOLUME).get(&mut self.st, key),
+            Src::Txn(txn) => {
+                txn.reads.insert(key.to_vec());
+                match txn.over.get(key) {
+                    Some(Over::Put(value)) => Ok(Some(value.clone())),
+                    Some(Over::Gone) => Ok(None),
+                    Some(Over::Data(_)) => Err(Error::Corrupt("a chunk read as an item")),
+                    None => self.tree.get(&mut self.st, key),
+                }
+            }
+        }
+    }
+
+    /// The items with keys in `[low, high)`, chunks excluded by the callers'
+    /// choice of range.
+    #[allow(clippy::type_complexity)]
+    pub(crate) fn items(&mut self, src: &mut Src<'_>, low: &[u8], high: &[u8]) -> Result<Vec<(Vec<u8>, Vec<u8>)>, Error> {
+        match src {
+            Src::Head => self.tree.range(&mut self.st, low, Some(high)),
+            Src::At(root) => Tree::open(*root, TREE_VOLUME).range(&mut self.st, low, Some(high)),
+            Src::Txn(txn) => {
+                txn.ranges.push((low.to_vec(), high.to_vec()));
+                let mut merged: BTreeMap<Vec<u8>, Vec<u8>> =
+                    self.tree.range(&mut self.st, low, Some(high))?.into_iter().collect();
+                for (k, over) in txn.over.range::<[u8], _>((
+                    core::ops::Bound::Included(low),
+                    core::ops::Bound::Excluded(high),
+                )) {
+                    match over {
+                        Over::Put(value) => {
+                            merged.insert(k.clone(), value.clone());
+                        }
+                        Over::Gone => {
+                            merged.remove(k);
+                        }
+                        Over::Data(_) => {}
+                    }
+                }
+                Ok(merged.into_iter().collect())
+            }
+        }
+    }
+
+    fn stored_chunk(st: &mut Store<D>, tree: &Tree, k: &[u8]) -> Result<Option<Vec<u8>>, Error> {
+        let Some(value) = tree.get(st, k)? else {
+            return Ok(None);
+        };
+        let pointer = Pointer::decode(&value)?;
+        if pointer.kind != KIND_CHUNK {
+            return Err(Error::Corrupt("chunk pointer"));
+        }
+        st.read_run(&pointer).map(Some)
+    }
+
+    /// The stored bytes of the chunk of `object` at `offset`.
+    pub(crate) fn chunk(&mut self, src: &mut Src<'_>, object: u64, offset: u64) -> Result<Option<Vec<u8>>, Error> {
+        let k = format::chunk_key(object, offset);
+        if let Src::At(root) = src {
+            let tree = Tree::open(*root, TREE_VOLUME);
+            return Self::stored_chunk(&mut self.st, &tree, &k);
+        }
+        if let Src::Txn(txn) = src {
+            txn.reads.insert(k.clone());
+            match txn.over.get(&k) {
+                Some(Over::Data(bytes)) => return Ok(Some(bytes.clone())),
+                Some(Over::Gone) => return Ok(None),
+                Some(Over::Put(_)) => return Err(Error::Corrupt("an item read as a chunk")),
+                None => {}
+            }
+        }
+        if let Some(bytes) = self.dirty.get(&(object, offset)) {
+            return Ok(Some(bytes.clone()));
+        }
+        Self::stored_chunk(&mut self.st, &self.tree, &k)
+    }
+
+    /// The offsets, from `from` up, at which `object` has a chunk.
+    pub(crate) fn chunk_offsets(&mut self, src: &mut Src<'_>, object: u64, from: u64) -> Result<Vec<u64>, Error> {
+        let low = format::chunk_key(object, from);
+        let high = object_key(object, item::CHUNK + 1, &[]);
+        let mut offsets = BTreeSet::new();
+        let mut bad = false;
+        let mut visit = |k: &[u8], _: &[u8]| {
+            match format::object_key_parts(k).and_then(|(_, _, rest)| format::chunk_offset(rest)) {
+                Ok(offset) => {
+                    offsets.insert(offset);
+                }
+                Err(_) => bad = true,
+            }
+            true
+        };
+        match src {
+            Src::At(root) => Tree::open(*root, TREE_VOLUME).scan(&mut self.st, &low, Some(&high), &mut visit)?,
+            _ => self.tree.scan(&mut self.st, &low, Some(&high), &mut visit)?,
+        }
+        if bad {
+            return Err(Error::Corrupt("chunk key"));
+        }
+        if !matches!(src, Src::At(_)) {
+            offsets.extend(self.dirty.range((object, from)..=(object, u64::MAX)).map(|(&(_, offset), _)| offset));
+        }
+        if let Src::Txn(txn) = src {
+            txn.ranges.push((low.clone(), high.clone()));
+            for (k, over) in txn.over.range(low..high) {
+                let offset = format::object_key_parts(k).and_then(|(_, _, rest)| format::chunk_offset(rest))?;
+                match over {
+                    Over::Gone => {
+                        offsets.remove(&offset);
+                    }
+                    _ => {
+                        offsets.insert(offset);
+                    }
+                }
+            }
+        }
+        Ok(offsets.into_iter().collect())
+    }
+
+    // ---- transactions ----
+
+    /// Starts a transaction.
+    pub fn begin(&mut self) -> Txn {
+        Txn {
+            base: self.tick,
+            over: BTreeMap::new(),
+            reads: BTreeSet::new(),
+            ranges: Vec::new(),
+            grows: false,
+        }
+    }
+
+    /// Drops a transaction. Nothing of it was in the volume.
+    pub fn abort(&mut self, txn: Txn) {
+        drop(txn);
+    }
+
+    fn conflicts(&self, txn: &Txn) -> bool {
+        if txn.base < self.log_floor {
+            return true;
+        }
+        self.log.iter().filter(|(tick, _)| *tick > txn.base).any(|(_, keys)| {
+            keys.iter().any(|k| {
+                txn.reads.contains(k)
+                    || txn.over.contains_key(k)
+                    || txn.ranges.iter().any(|(low, high)| low <= k && k < high)
+            })
+        })
+    }
+
+    /// Blocks a transaction may need, at worst, to reach the next root.
+    fn needs(&self, txn: &Txn) -> u64 {
+        let mut data = 0;
+        let mut bytes = 0;
+        for (k, over) in &txn.over {
+            match over {
+                Over::Data(d) => data += blocks_of(d.len()),
+                Over::Put(v) => bytes += k.len() + v.len() + 4,
+                Over::Gone => bytes += 64,
+            }
+        }
+        let items = txn.over.len() as u64;
+        // Nodes made new: no more than the paths of the items, nor than the
+        // nodes the head has, plus splits, plus the dead list's growth.
+        let paths = (items * self.tree.height()).min(self.vol.head_blocks / NODE_BLOCKS + 1);
+        let nodes = paths + (bytes / (NODE / 2)) as u64 + self.tree.height() + 2;
+        data + nodes * NODE_BLOCKS + (items / 128) * NODE_BLOCKS
+    }
+
+    /// Commits a transaction: all of it or none. `Conflict` if another
+    /// transaction committed, since this one began, a change to anything this
+    /// one read or wrote. With `Durable` a checkpoint follows.
+    ///
+    /// Answers the sequence number of the commit it is in, or will be in.
+    pub fn commit(&mut self, txn: Txn, durability: Durability) -> Result<u64, Error> {
+        self.writable()?;
+        if txn.over.is_empty() {
+            return if durability == Durability::Durable {
+                self.checkpoint()
+            } else {
+                Ok(if self.vol_dirty { self.next() } else { self.vol.head })
+            };
+        }
+        if self.conflicts(&txn) {
+            return Err(Error::Conflict);
+        }
+        let waiting = blocks_of(self.dirty_bytes as usize);
+        let needs = self.needs(&txn) + waiting + if txn.grows { self.reserve() } else { 0 };
+        if self.st.space.free_blocks < needs {
+            self.reclaim(needs)?;
+            if self.st.space.free_blocks < needs {
+                return Err(Error::NoSpace);
+            }
+        }
+        self.mutate(|fs| {
+            let mut keys = Vec::with_capacity(txn.over.len());
+            for (k, over) in txn.over {
+                let (object, kind, rest) = format::object_key_parts(&k)?;
+                if kind == item::CHUNK {
+                    let offset = format::chunk_offset(rest)?;
+                    if let Some(old) = fs.dirty.remove(&(object, offset)) {
+                        fs.dirty_bytes -= old.len() as u64;
+                    }
+                    match over {
+                        Over::Data(bytes) if !bytes.is_empty() => {
+                            fs.dirty_bytes += bytes.len() as u64;
+                            fs.dirty.insert((object, offset), bytes);
+                        }
+                        _ => {
+                            if let Some(old) = fs.tree.delete(&mut fs.st, &k)? {
+                                fs.kill(Pointer::decode(&old)?)?;
+                            }
+                        }
+                    }
+                } else {
+                    match over {
+                        Over::Put(value) => {
+                            fs.tree.put(&mut fs.st, &k, value)?;
+                        }
+                        _ => {
+                            fs.tree.delete(&mut fs.st, &k)?;
+                        }
+                    }
+                }
+                keys.push(k);
+            }
+            fs.dispose()?;
+            fs.tick += 1;
+            fs.log_keys += keys.len();
+            fs.log.push_back((fs.tick, keys));
+            while fs.log_keys > LOG_KEYS {
+                let Some((tick, keys)) = fs.log.pop_front() else { break };
+                fs.log_keys -= keys.len();
+                fs.log_floor = tick;
+            }
+            fs.vol_dirty = true;
+            if fs.dirty_bytes > DIRTY_BYTES {
+                fs.write_chunks()?;
+                fs.dispose()?;
+            }
+            Ok(())
+        })?;
+        match durability {
+            Durability::Durable => self.checkpoint(),
+            Durability::Atomic => Ok(self.next()),
+        }
+    }
+
+    // ---- freeing ----
+
+    /// The volume no longer uses the blocks `pointer` names: the dead-list
+    /// rule (format note, section 9).
+    pub(crate) fn kill(&mut self, pointer: Pointer) -> Result<(), Error> {
+        let k = self.next();
+        let count = pointer.blocks();
+        if pointer.birth > k {
+            return Err(Error::Corrupt("a block born in the future"));
+        }
+        self.vol.head_blocks = self
+            .vol
+            .head_blocks
+            .checked_sub(count)
+            .ok_or(Error::Corrupt("the head's block count"))?;
+        if self.commits.range(pointer.birth..k).next().is_some() {
+            let dead = key(table::DEAD, &[VOLUME, k, pointer.birth, pointer.address], &[]);
+            if self.pool.put(&mut self.st, &dead, (count as u32).to_le_bytes().to_vec())?.is_some() {
+                return Err(Error::Corrupt("a block died twice"));
+            }
+            self.vol.dead_blocks += count;
+        } else {
+            self.st.space.defer(k, pointer.address, count)?;
+        }
+        Ok(())
+    }
+
+    /// Applies the rule to every node the head's tree has replaced.
+    pub(crate) fn dispose(&mut self) -> Result<(), Error> {
+        for pointer in core::mem::take(&mut self.tree.freed) {
+            self.kill(pointer)?;
+        }
+        Ok(())
+    }
+
+    // ---- the checkpoint ----
+
+    fn write_chunks(&mut self) -> Result<(), Error> {
+        let k = self.next();
+        for ((object, offset), bytes) in core::mem::take(&mut self.dirty) {
+            let blocks = blocks_of(bytes.len());
+            let address = self.st.alloc(blocks)?;
+            let hash = self.st.write_run(address, &bytes)?;
+            let pointer = Pointer {
+                address,
+                length: bytes.len() as u32,
+                hash,
+                birth: k,
+                kind: KIND_CHUNK,
+                level: 0,
+            };
+            let old = self
+                .tree
+                .put(&mut self.st, &format::chunk_key(object, offset), pointer.encode().to_vec())?;
+            if let Some(old) = old {
+                self.kill(Pointer::decode(&old)?)?;
+            }
+            self.vol.head_blocks += blocks;
+            self.st.written.data_bytes += blocks * BLOCK as u64;
+        }
+        self.dirty_bytes = 0;
+        Ok(())
+    }
+
+    /// Makes everything committed durable (format note, section 7), and
+    /// leaves a commit if the volume changed. Answers the sequence number of
+    /// the last durable checkpoint: a new one, or the old one if there was
+    /// nothing to write.
+    ///
+    /// If the device fails, the pool is failed: nothing more is done until
+    /// it is opened again, which finds the last durable root.
+    pub fn checkpoint(&mut self) -> Result<u64, Error> {
+        self.writable()?;
+        if !self.vol_dirty && !self.pool_dirty {
+            return Ok(self.seq);
+        }
+        self.mutate(Self::checkpoint_now)
+    }
+
+    fn checkpoint_now(&mut self) -> Result<u64, Error> {
+        let k = self.next();
+        if self.vol_dirty {
+            self.write_chunks()?;
+            self.dispose()?;
+            let (root, nodes) = self.tree.flush(&mut self.st, k)?;
+            self.vol.head_blocks += nodes * NODE_BLOCKS;
+            self.st.written.volume_node_bytes += nodes * NODE as u64;
+            let record = CommitRecord {
+                tree: root,
+                sequence: k,
+                parent: self.vol.head,
+                parent_id: self.head_id,
+                stamp: self.stamp,
+                next_object: self.vol.next_object,
+                note: core::mem::take(&mut self.note),
+            };
+            self.head_id = record.id();
+            self.pool
+                .put(&mut self.st, &key(table::COMMIT, &[VOLUME, k], &[]), record.encode())?;
+            self.vol.head = k;
+        }
+        self.pool
+            .put(&mut self.st, &key(table::VOLUME, &[VOLUME], &[]), self.vol.encode())?;
+
+        // The free and waiting tables describe the pool tree's own nodes
+        // too, so writing them is repeated until nothing changes.
+        self.pool.frozen = true;
+        let mut rounds = 0;
+        loop {
+            for pointer in core::mem::take(&mut self.pool.freed) {
+                self.st.space.defer(k, pointer.address, pointer.blocks())?;
+            }
+            if self.st.space.untouched() {
+                break;
+            }
+            let (free, waiting) = self.st.space.take_touched();
+            for (start, now) in free {
+                let at = key(table::FREE, &[start], &[]);
+                match now {
+                    Some(count) => self.pool.put(&mut self.st, &at, count.to_le_bytes().to_vec())?,
+                    None => self.pool.delete(&mut self.st, &at)?,
+                };
+            }
+            for ((sequence, start), now) in waiting {
+                let at = key(table::WAITING, &[sequence, start], &[]);
+                match now {
+                    Some(count) => self.pool.put(&mut self.st, &at, count.to_le_bytes().to_vec())?,
+                    None => self.pool.delete(&mut self.st, &at)?,
+                };
+            }
+            rounds += 1;
+            if rounds > 100_000 {
+                return Err(Error::Corrupt("the free table does not settle"));
+            }
+        }
+        self.pool.frozen = false;
+        let (root, nodes) = self.pool.flush(&mut self.st, k)?;
+        self.st.written.pool_node_bytes += nodes * NODE as u64;
+
+        self.st.dev.flush().map_err(Error::Device)?;
+        self.st.written.flushes += 1;
+        if !self.epoch_counted {
+            self.epoch += 1;
+            self.epoch_counted = true;
+        }
+        let record = RootRecord {
+            version: VERSION,
+            flags: self.label.flags,
+            features: self.features,
+            pool: self.label.pool,
+            sequence: k,
+            epoch: self.epoch,
+            tree: root,
+            free: self.st.space.free_blocks,
+            waiting: self.st.space.waiting_blocks,
+            stamp: self.stamp,
+        }
+        .encode();
+        let fua = self.st.dev.info().fua;
+        for ring in 0..2 {
+            let slot = self.st.geo.slot(ring, k % SLOTS);
+            self.st.dev.write(slot, &record, fua).map_err(Error::Device)?;
+            self.st.written.root_bytes += BLOCK as u64;
+        }
+        if !fua {
+            self.st.dev.flush().map_err(Error::Device)?;
+            self.st.written.flushes += 1;
+        }
+        self.st.written.checkpoints += 1;
+
+        // Durable.
+        self.seq = k;
+        if self.vol_dirty {
+            self.commits.insert(k);
+        }
+        self.vol_dirty = false;
+        self.pool_dirty = false;
+        if let Some(upto) = k.checked_sub(REUSE_DELAY) {
+            self.st.space.mature(upto)?;
+        }
+        Ok(k)
+    }
+
+    /// Finds space for a transaction that needs `needs` free blocks: drops
+    /// the oldest commits that no pin holds, then makes the checkpoints that
+    /// let their blocks be reused. History never makes a write fail while
+    /// history that could be dropped remains (`docs/filesystem.md` 6.3).
+    fn reclaim(&mut self, needs: u64) -> Result<(), Error> {
+        let pinned = self.pinned()?;
+        while self.st.space.free_blocks + self.st.space.waiting_blocks < needs {
+            let oldest = self
+                .commits
+                .iter()
+                .copied()
+                .find(|c| *c != self.vol.head && !pinned.contains(c));
+            let Some(oldest) = oldest else { break };
+            self.drop_commit(oldest)?;
+        }
+        for _ in 0..=REUSE_DELAY + 1 {
+            if self.st.space.free_blocks >= needs || self.st.space.waiting_blocks == 0 {
+                break;
+            }
+            // Not worth trying with too little room for the checkpoint
+            // itself: a checkpoint that runs out fails the pool.
+            if self.st.space.free_blocks < 8 * NODE_BLOCKS {
+                break;
+            }
+            self.pool_dirty = true;
+            self.checkpoint()?;
+        }
+        Ok(())
+    }
+}
