@@ -40,6 +40,10 @@ import tempfile
 import time
 import uuid
 
+# Fewest of 3003 calls that must take the same-core fast path on a one-core
+# machine; --ci (TCG on Linux) lowers it, see its use.
+FAST_PATH_FLOOR = 2700
+
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 OUT = os.path.join(ROOT, "target", "matrix")
 ARM_TARGET = "aarch64-unknown-none-softfloat"
@@ -947,10 +951,14 @@ def check(text, cores, arm=False, machine=None, window=None):
         server = re.search(r"\[kernel\] echo exited, .*?, (\d+) direct switches", text)
         server = int(server.group(1)) if server else 0
         # 3003 calls and as many replies; preemption by the other programs
-        # costs a few, and the end of the run some.
-        if clients < 2700:
+        # costs a few, and the end of the run some. Under TCG (--ci, Linux)
+        # emulation is slow, so the timer preempts more often in the middle of
+        # an exchange: a hosted run gave 2661 and 2676. 2400 still fails a
+        # broken fast path, which hands over almost none.
+        floor = FAST_PATH_FLOOR
+        if clients < floor:
             problems.append(f"only {clients} of 3003 client calls took the same-core fast path")
-        if server < 2700:
+        if server < floor:
             problems.append(f"only {server} of 3003 server replies took the same-core fast path")
     # The spinner never gives up the CPU: only the timer can take it away.
     spinner = re.search(r"spinner exited, preempted (\d+) times", text)
@@ -1047,6 +1055,9 @@ def main():
                              "but do not fail the matrix")
     parser.add_argument("--list", action="store_true", help="print the machines that would run")
     args = parser.parse_args()
+    global FAST_PATH_FLOOR
+    if args.ci:
+        FAST_PATH_FLOOR = 2400
 
     needed = ["qemu-system-x86_64", "qemu-system-aarch64", "dtc"]
     if not args.no_build:
