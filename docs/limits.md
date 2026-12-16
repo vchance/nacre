@@ -1,7 +1,7 @@
 # Removing the fixed table limits
 
 Status: L1 and steps 1 to 3 of L2 are built (sections 3, 4.3, 4.4: a memory
-object has any size, ABI 3.1); the rest is a proposal. The owner's requirement: a real operating
+object has any size, ABI 3.2); the rest is a proposal. The owner's requirement: a real operating
 system cannot have fixed table limits. Numbers marked *estimate* are derived,
 not measured. Claims about other systems that were not checked are marked
 **(unverified)**.
@@ -284,7 +284,7 @@ Steps 1 to 3 are built (4.3, and below); 4 is not.
 2. **Built.** Mapping records paid by the domain's budget, on rings
    (`core/src/records.rs`, `core/src/scheduler/mapping.rs`); `DELETE` in
    steps with a "being deleted" capability. See "Step 2 as built" below.
-3. **Built (ABI 3.1).** List trees and the stepped free, `MAP`, `MAP_INTO`,
+3. **Built (ABI 3.2).** List trees and the stepped free, `MAP`, `MAP_INTO`,
    unmap and `sync_code`, with memory "being freed" and a recorded mapping
    progress. See "Step 3: the design" and "Step 3 as built" below.
 4. `loader` (16 segments, 2 MiB steps), `user/src/heap.rs` and the image limit
@@ -453,7 +453,7 @@ held between holds but the record's count, the list and the thread's `Work`.
 #### Step 3 as built (2026-12-15)
 
 Built as designed above, with the one correction marked there (a domain's
-end reads its budget's list last). ABI 3.1 (`abi/CHANGELOG.md`): `ALLOCATE`
+end reads its budget's list last). ABI 3.2 (`abi/CHANGELOG.md`): `ALLOCATE`
 takes up to `MEMORY_PAGES_MAX` = 133 431 296 pages; `abi::memory_cost` says
 what an object costs.
 
