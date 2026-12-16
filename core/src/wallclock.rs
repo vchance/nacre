@@ -8,14 +8,31 @@
 //! counts a step. Nothing here slews, disciplines or knows of leap seconds:
 //! that is a time service's work, through `TIME_SET`.
 //!
-//! No lock: a reader loads two words. One that races a `set` may pair the new
-//! offset with the old count of steps, or the other way round; it could not
-//! have said which side of the step it was on anyway.
+//! **A reading is one moment's.** The clock is two words, the offset and the
+//! info word (the source and the count of steps), and `TIME_READ` gives both:
+//! a reader that sees the same count in two readings must be able to take
+//! the difference of their times as time that passed. So the two are read as
+//! a pair, by a sequence count (as Linux's `seqcount`): a writer makes the
+//! count odd, replaces both words and makes it even again; a reader loads the
+//! count, the words, and the count again, and tries again if the count was
+//! odd or has changed. Writers exclude each other with a lock. A reader
+//! takes no lock and writes nothing shared unless a writer was in its way
+//! `TRIES` times running, and then it takes the writers' lock once, so a
+//! read is bounded whatever writers do.
 
+use crate::sync::SpinLock;
 use crate::sync::atomic::AtomicU64;
-use crate::sync::atomic::Ordering::{Acquire, Relaxed, Release};
+use crate::sync::atomic::Ordering::{Relaxed, SeqCst};
 
 pub use abi::time::{EARLIEST, SOURCE_MASK, STEPS_SHIFT, source};
+
+/// The first time `TIME_SET` does not take: 2^63 ns, in the year 2262. Past
+/// it a reading could not be carried forward by the monotonic clock without
+/// saturating, and the clock would stop.
+pub const LATEST: u64 = 1 << 63;
+
+/// How often a reader tries without a lock before it waits for the writers.
+const TRIES: usize = 4;
 
 /// What `TIME_READ` answers.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -29,22 +46,72 @@ pub struct Reading {
 }
 
 pub struct WallClock {
+    /// Even while `offset` and `info` are a pair; odd while a writer is
+    /// replacing them. Changed with `writer` held.
+    sequence: AtomicU64,
     /// Wall-clock time less monotonic time. Meaningless while `info` is 0.
     offset: AtomicU64,
     /// 0 until the clock is first given a time: then the source and steps.
     info: AtomicU64,
     reads: AtomicU64,
+    /// One writer at a time.
+    writer: SpinLock<()>,
+}
+
+macro_rules! wall_clock_new {
+    () => {
+        WallClock {
+            sequence: AtomicU64::new(0),
+            offset: AtomicU64::new(0),
+            info: AtomicU64::new(0),
+            reads: AtomicU64::new(0),
+            writer: SpinLock::new(()),
+        }
+    };
 }
 
 impl WallClock {
     #[cfg(not(loom))]
     pub const fn new() -> Self {
-        WallClock { offset: AtomicU64::new(0), info: AtomicU64::new(0), reads: AtomicU64::new(0) }
+        wall_clock_new!()
     }
 
     #[cfg(loom)]
     pub fn new() -> Self {
-        WallClock { offset: AtomicU64::new(0), info: AtomicU64::new(0), reads: AtomicU64::new(0) }
+        wall_clock_new!()
+    }
+
+    /// Replaces the offset, and the info word with what `next` makes of it,
+    /// as one change to every reader.
+    ///
+    /// Every access to the three words is `SeqCst`: the sequence count's
+    /// argument is about one order of all of them (a reader whose two loads
+    /// of the count are equal and even has no writer's stores between them
+    /// in that order), and that is the ordering that gives one.
+    fn replace(&self, offset: u64, next: impl FnOnce(u64) -> u64) {
+        let _writer = self.writer.lock();
+        let sequence = self.sequence.load(SeqCst);
+        self.sequence.store(sequence.wrapping_add(1), SeqCst);
+        self.offset.store(offset, SeqCst);
+        self.info.store(next(self.info.load(SeqCst)), SeqCst);
+        self.sequence.store(sequence.wrapping_add(2), SeqCst);
+    }
+
+    /// The offset and the info word of one moment.
+    fn pair(&self) -> (u64, u64) {
+        for _ in 0..TRIES {
+            let before = self.sequence.load(SeqCst);
+            if before & 1 == 0 {
+                let pair = (self.offset.load(SeqCst), self.info.load(SeqCst));
+                if self.sequence.load(SeqCst) == before {
+                    return pair;
+                }
+            }
+            core::hint::spin_loop();
+        }
+        // Writers kept coming: wait for them, once.
+        let _writer = self.writer.lock();
+        (self.offset.load(SeqCst), self.info.load(SeqCst))
     }
 
     /// The hardware clock `from` read `wall` when the monotonic clock read
@@ -54,37 +121,29 @@ impl WallClock {
         if wall < EARLIEST || from == source::NONE {
             return false;
         }
-        self.offset.store(wall - monotonic.min(wall), Relaxed);
-        self.info.store(from, Release);
+        self.replace(wall - monotonic.min(wall), |_| from);
         true
     }
 
     /// `TIME_SET`: it is `wall` now, at `monotonic`. False for a time before
-    /// `EARLIEST`.
+    /// `EARLIEST` or not before `LATEST`.
     pub fn set(&self, wall: u64, monotonic: u64) -> bool {
-        if wall < EARLIEST {
+        if !(EARLIEST..LATEST).contains(&wall) {
             return false;
         }
-        self.offset.store(wall - monotonic.min(wall), Relaxed);
-        let mut info = self.info.load(Relaxed);
-        loop {
-            let steps = (info >> STEPS_SHIFT) + 1;
-            let next = steps << STEPS_SHIFT | source::SET;
-            match self.info.compare_exchange_weak(info, next, Release, Relaxed) {
-                Ok(_) => return true,
-                Err(now) => info = now,
-            }
-        }
+        self.replace(wall - monotonic.min(wall), |info| ((info >> STEPS_SHIFT) + 1) << STEPS_SHIFT | source::SET);
+        true
     }
 
     /// The time at `monotonic` on the monotonic clock; `None` if the clock
-    /// was never started or set.
+    /// was never started or set. The time and the count of steps are of one
+    /// moment: no reading has the time of after a step with the count of
+    /// before it, or the other way round.
     pub fn read(&self, monotonic: u64) -> Option<Reading> {
-        let info = self.info.load(Acquire);
+        let (boot, info) = self.pair();
         if info & SOURCE_MASK == source::NONE {
             return None;
         }
-        let boot = self.offset.load(Relaxed);
         Some(Reading { wall: boot.saturating_add(monotonic), monotonic, info, boot })
     }
 
@@ -99,7 +158,7 @@ impl WallClock {
     }
 
     pub fn steps(&self) -> u64 {
-        self.info.load(Relaxed) >> STEPS_SHIFT
+        self.info.load(SeqCst) >> STEPS_SHIFT
     }
 }
 
@@ -178,4 +237,87 @@ pub fn firmware_time(shown: Civil, nanosecond: u32, zone: i16) -> Option<(u64, b
     let offset = if zoned { i64::from(zone) * 60 } else { 0 };
     let seconds = shown.unix_seconds()?.checked_add_signed(offset)?;
     Some((nanoseconds(seconds, nanosecond)?, zoned))
+}
+
+/// How far apart, at most, the CMOS clock and the firmware's time may be and
+/// still be the same time: five minutes. The firmware's time is old by the
+/// time it is compared (the firmware may run for a minute after it is asked,
+/// measured by a counter whose calibration is seconds out on a loaded
+/// emulator); time zones are a quarter of an hour apart at the least.
+pub const AGREE_NS: u64 = 300_000_000_000;
+
+/// What a PC's wall clock at boot rests on, for the log. The firmware's time
+/// is the CMOS clock's, read by the firmware, so the two agreeing shows
+/// nothing by itself: only a firmware that gives a time zone says what the
+/// clock keeps (UEFI 2.10 section 8.3: with no zone, "the time is interpreted
+/// as a local time").
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Standing {
+    /// The CMOS clock, with no firmware time to hold against it.
+    CmosAlone,
+    /// The CMOS clock; the firmware gave a time with a zone, and as UTC it
+    /// is the CMOS clock's: the clock keeps UTC.
+    Confirmed,
+    /// The CMOS clock; the firmware gave the same time and no zone, which
+    /// shows only that both read the same clock.
+    Unconfirmed,
+    /// The firmware's time, with its zone; there was no CMOS reading.
+    FirmwareZoned,
+    /// The firmware's time, which had no zone; there was no CMOS reading.
+    FirmwareUnzoned,
+    /// The firmware's time, with its zone; the CMOS clock is more than
+    /// `AGREE_NS` from it, as a clock kept in local time is.
+    DisagreesZoned,
+    /// The firmware's time, which had no zone; the CMOS clock is more than
+    /// `AGREE_NS` from it, which nothing here explains.
+    DisagreesUnzoned,
+}
+
+impl Standing {
+    /// What follows the source's name in the boot log. "confirmed" is said
+    /// only when the firmware gave a zone.
+    pub fn note(self) -> &'static str {
+        match self {
+            Standing::CmosAlone => ", taken to be UTC",
+            Standing::Confirmed => ", confirmed as UTC by the firmware's time and zone",
+            Standing::Unconfirmed | Standing::FirmwareUnzoned => {
+                ", taken to be UTC: unconfirmed (firmware gave no zone)"
+            }
+            Standing::FirmwareZoned => "",
+            Standing::DisagreesZoned => "; the CMOS clock does NOT agree: it may keep local time",
+            Standing::DisagreesUnzoned => {
+                ", taken to be UTC: unconfirmed (firmware gave no zone); the CMOS clock does NOT agree"
+            }
+        }
+    }
+}
+
+/// A PC's wall-clock time at boot: the source, the time, what the monotonic
+/// clock read then, and what it rests on. `firmware` is the firmware's time
+/// as UTC, when on the monotonic clock it was read, and whether it had a
+/// zone (`firmware_time`); `cmos` is the CMOS clock's reading, taken to be
+/// UTC, and when it was read, which is later.
+///
+/// Where the two are within `AGREE_NS` the CMOS reading is used, being the
+/// fresher. Further apart, the firmware's is: with a zone it is UTC, and
+/// without one it is no worse a guess.
+pub fn pc_boot_time(
+    firmware: Option<(u64, u64, bool)>,
+    cmos: Option<(u64, u64)>,
+) -> Option<(u64, u64, u64, Standing)> {
+    let Some((wall, at, zoned)) = firmware else {
+        let (wall, now) = cmos?;
+        return Some((source::CMOS, wall, now, Standing::CmosAlone));
+    };
+    let Some((fresh, now)) = cmos else {
+        let standing = if zoned { Standing::FirmwareZoned } else { Standing::FirmwareUnzoned };
+        return Some((source::FIRMWARE, wall, at, standing));
+    };
+    let carried = wall.saturating_add(now.saturating_sub(at));
+    if carried.abs_diff(fresh) <= AGREE_NS {
+        let standing = if zoned { Standing::Confirmed } else { Standing::Unconfirmed };
+        return Some((source::CMOS, fresh, now, standing));
+    }
+    let standing = if zoned { Standing::DisagreesZoned } else { Standing::DisagreesUnzoned };
+    Some((source::FIRMWARE, wall, at, standing))
 }

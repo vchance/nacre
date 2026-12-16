@@ -8,7 +8,7 @@
 //! the time-stamp counter beside it, and carried forward from that.
 
 use core::ffi::c_void;
-use core::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 
 use nacre_core::entropy::wipe;
 use nacre_core::wallclock::{Civil, firmware_time};
@@ -59,6 +59,9 @@ static SEED_BYTES: AtomicU64 = AtomicU64::new(0);
 /// time-stamp counter when it was read.
 static TIME: AtomicU64 = AtomicU64::new(0);
 static TIME_CYCLES: AtomicU64 = AtomicU64::new(0);
+/// Whether the firmware gave a time zone with it. Without one the time is the
+/// clock's own, taken to be UTC, and vouches for nothing.
+static TIME_ZONED: AtomicBool = AtomicBool::new(false);
 
 /// Asks the firmware for random bytes and the time.
 ///
@@ -105,10 +108,11 @@ pub(super) unsafe fn collect(services: *mut BootServices, runtime: *mut RuntimeS
     };
     // Checked all the way: a firmware that says the year is 2555 or later
     // has no time a `u64` of nanoseconds can hold, and so gave none.
-    let Some((wall, _zoned)) = firmware_time(civil, time.nanosecond, time.time_zone) else {
+    let Some((wall, zoned)) = firmware_time(civil, time.nanosecond, time.time_zone) else {
         return;
     };
     TIME.store(wall, Relaxed);
+    TIME_ZONED.store(zoned, Relaxed);
     TIME_CYCLES.store(cycles, Relaxed);
 }
 
@@ -125,9 +129,9 @@ pub fn take_seed(mut give: impl FnMut(&[u8])) {
     wipe(&mut bytes);
 }
 
-/// The firmware's time and the time-stamp counter when it was read, if the
-/// firmware gave one.
-pub fn time() -> Option<(u64, u64)> {
+/// The firmware's time, the time-stamp counter when it was read, and whether
+/// the firmware gave a time zone, if the firmware gave a time.
+pub fn time() -> Option<(u64, u64, bool)> {
     let time = TIME.load(Relaxed);
-    (time != 0).then(|| (time, TIME_CYCLES.load(Relaxed)))
+    (time != 0).then(|| (time, TIME_CYCLES.load(Relaxed), TIME_ZONED.load(Relaxed)))
 }

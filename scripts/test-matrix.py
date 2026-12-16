@@ -805,8 +805,13 @@ def check_services(text, machine, window):
                             f"the host's was {window[0]:.0f} to {window[1]:.0f}")
         if "root: set the wall clock forward an hour and back" not in text or not sets or sets.group(2) != "2":
             problems.append("the wall clock was not set forward and back")
-        # A PC has two readings of its clock; both are taken at boot.
-        if machine["clock"] == 2 and "from the CMOS clock, which the firmware's time confirms" not in text:
+        # A PC has two readings of its clock; both are taken at boot, and they
+        # must agree. The kernel may call the clock confirmed only if the
+        # firmware gave a time zone; edk2 gives none unless one was stored, so
+        # "unconfirmed" is what these machines are expected to say.
+        agreed = re.search(r"from the CMOS clock, (confirmed as UTC by the firmware's time and zone"
+                           r"|taken to be UTC: unconfirmed \(firmware gave no zone\))\s*$", text, re.MULTILINE)
+        if machine["clock"] == 2 and not agreed:
             problems.append("the CMOS clock does not agree with the firmware's time, or there was none")
     else:
         if "random: no wall clock on this machine" not in text or "wall clock: none until a program sets it" not in text:

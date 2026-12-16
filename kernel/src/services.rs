@@ -35,9 +35,10 @@ pub fn init(scheduler: &Scheduler, cores: usize) {
     let clock = scheduler.wall_clock();
     match arch::boot_time() {
         Some((from, wall, monotonic)) if clock.start(from, wall, monotonic) => {
+            // What the clock rests on follows the name (`arch::boot_time_note`):
+            // on a PC, "confirmed" only if the firmware gave a time zone.
             let name = match from {
                 source::FIRMWARE => "the firmware",
-                source::CMOS if arch::boot_time_note().is_empty() => "the CMOS clock, taken to be UTC",
                 source::CMOS => "the CMOS clock",
                 _ => "a PL031",
             };

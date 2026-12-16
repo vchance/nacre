@@ -345,7 +345,8 @@ pub mod call {
     /// gives it) at this moment. Needs `rights::WRITE`, which a time service
     /// holds and readers do not. The clock steps, forwards or backwards;
     /// `TIME_READ`'s info counts the steps. The monotonic clock is not
-    /// affected. `INVALID` for a time before `super::time::EARLIEST`.
+    /// affected. `INVALID` for a time before `super::time::EARLIEST`, or of
+    /// 2^63 ns or more (the year 2262), which the clock could not carry.
     pub const TIME_SET: u64 = 42;
 }
 

@@ -12,7 +12,10 @@ use crate::entropy::{
 };
 use crate::object::Service;
 use crate::scheduler::{BUDGET_SLOT, call, status};
-use crate::wallclock::{Civil, EARLIEST, UNSPECIFIED_ZONE, WallClock, firmware_time, nanoseconds, source};
+use crate::wallclock::{
+    AGREE_NS, Civil, EARLIEST, LATEST, Standing, UNSPECIFIED_ZONE, WallClock, firmware_time, nanoseconds,
+    pc_boot_time, source,
+};
 
 fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
@@ -793,4 +796,117 @@ fn a_boot_seed_that_is_all_one_value_is_no_seed() {
     };
     assert_eq!(credit(b"thirty-two bytes from a firmware"), (true, true));
     assert_eq!(credit(&[0; 32]), (false, false));
+}
+
+/// E7: a reading is the time and the step count of one moment, whatever a
+/// setter on another thread is doing; and the count counts every set.
+#[test]
+fn readings_pair_the_time_with_its_step_count_while_the_clock_is_set() {
+    let clock = WallClock::new();
+    assert!(clock.start(source::PL031, EARLIEST, 0));
+    let second = 1_000_000_000;
+    let sets = if cfg!(miri) { 200u64 } else { 20_000 };
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            for step in 1..=sets {
+                assert!(clock.set(EARLIEST + step * second, 0));
+            }
+        });
+        for _ in 0..2 {
+            scope.spawn(|| {
+                let mut last = 0;
+                while last < sets {
+                    let reading = clock.read(7).expect("started");
+                    let steps = reading.info >> abi::time::STEPS_SHIFT;
+                    // Step `n` set the time at boot to `n` seconds past
+                    // `EARLIEST`: any other pairing is two moments.
+                    assert_eq!(reading.boot, EARLIEST + steps * second);
+                    assert_eq!(reading.wall, reading.boot + 7);
+                    assert!(steps >= last, "the count went back");
+                    last = steps;
+                }
+            });
+        }
+    });
+    assert_eq!(clock.steps(), sets);
+}
+
+#[test]
+fn the_clock_is_not_set_to_a_time_it_could_not_carry() {
+    let clock = WallClock::new();
+    assert!(!clock.set(LATEST, 0));
+    assert!(!clock.set(u64::MAX, 0));
+    assert!(!clock.set(EARLIEST - 1, 0));
+    assert_eq!(clock.read(0), None);
+    assert_eq!(clock.steps(), 0);
+    assert!(clock.set(LATEST - 1, 5));
+    // The reading moves on from there, and does not saturate for centuries.
+    let reading = clock.read(1_000_000_000).expect("set");
+    assert_eq!(reading.wall, LATEST - 1 - 5 + 1_000_000_000);
+    assert_eq!(reading.info, source::SET | 1 << abi::time::STEPS_SHIFT);
+    // Through the call: `INVALID`, and the count is not moved.
+    let (mut rig, p) = world();
+    assert_eq!(rig.call(p, call::TIME_SET, [CLOCK, u64::MAX, 0, 0]), failed(status::INVALID));
+    assert_eq!(rig.call(p, call::TIME_SET, [CLOCK, LATEST, 0, 0]), failed(status::INVALID));
+    assert_eq!(rig.scheduler.wall_clock().steps(), 0);
+    rig.check();
+}
+
+/// E8: what a PC's boot time rests on. The firmware's time is the CMOS
+/// clock's own, so agreement shows nothing unless the firmware gave a zone.
+#[test]
+fn the_cmos_clock_is_confirmed_only_by_a_firmware_time_with_a_zone() {
+    let wall = EARLIEST + 86_400_000_000_000;
+    let minute = 60_000_000_000;
+    // The firmware read its time at 1 s on the monotonic clock; the CMOS
+    // clock is read a minute later.
+    let (at, now) = (1_000_000_000, 61_000_000_000);
+    let cmos = Some((wall + minute, now));
+
+    // The same time and a zone: confirmed, and the fresher reading is used.
+    let chosen = pc_boot_time(Some((wall, at, true)), cmos);
+    assert_eq!(chosen, Some((source::CMOS, wall + minute, now, Standing::Confirmed)));
+    assert!(Standing::Confirmed.note().contains("confirmed") && !Standing::Confirmed.note().contains("unconfirmed"));
+    // The same time and no zone (what most firmware gives): the CMOS clock,
+    // and nothing is said to be confirmed.
+    let chosen = pc_boot_time(Some((wall, at, false)), cmos);
+    assert_eq!(chosen, Some((source::CMOS, wall + minute, now, Standing::Unconfirmed)));
+    assert_eq!(Standing::Unconfirmed.note(), ", taken to be UTC: unconfirmed (firmware gave no zone)");
+    // A clock kept in local time, two hours from the firmware's UTC: the
+    // firmware's time, and the log says the clock does not agree.
+    let local = Some((wall + minute - 7_200_000_000_000, now));
+    assert_eq!(pc_boot_time(Some((wall, at, true)), local), Some((source::FIRMWARE, wall, at, Standing::DisagreesZoned)));
+    assert_eq!(
+        pc_boot_time(Some((wall, at, false)), local),
+        Some((source::FIRMWARE, wall, at, Standing::DisagreesUnzoned))
+    );
+    // The edge of agreement, either side.
+    for (off, agrees) in [(AGREE_NS, true), (AGREE_NS + 1, false)] {
+        for cmos in [(wall + minute + off, now), (wall + minute - off, now)] {
+            let (from, ..) = pc_boot_time(Some((wall, at, true)), Some(cmos)).expect("a time");
+            assert_eq!(from == source::CMOS, agrees);
+        }
+    }
+    // One of the two only.
+    assert_eq!(pc_boot_time(None, cmos), Some((source::CMOS, wall + minute, now, Standing::CmosAlone)));
+    assert_eq!(pc_boot_time(Some((wall, at, true)), None), Some((source::FIRMWARE, wall, at, Standing::FirmwareZoned)));
+    assert_eq!(
+        pc_boot_time(Some((wall, at, false)), None),
+        Some((source::FIRMWARE, wall, at, Standing::FirmwareUnzoned))
+    );
+    assert_eq!(pc_boot_time(None, None), None);
+    // No standing but `Confirmed` says "confirmed" without "un".
+    for standing in [
+        Standing::CmosAlone,
+        Standing::Unconfirmed,
+        Standing::FirmwareZoned,
+        Standing::FirmwareUnzoned,
+        Standing::DisagreesZoned,
+        Standing::DisagreesUnzoned,
+    ] {
+        assert!(!standing.note().replace("unconfirmed", "").contains("confirmed"), "{standing:?}");
+    }
+    // Nothing overflows at the ends.
+    assert!(pc_boot_time(Some((u64::MAX, 0, false)), Some((0, u64::MAX))).is_some());
+    assert!(pc_boot_time(Some((0, u64::MAX, true)), Some((u64::MAX, 0))).is_some());
 }
