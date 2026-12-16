@@ -1,5 +1,5 @@
 [workspace]
-members = ["kernel", "user", "core", "ring", "abi", "loader", "console", "fdt", "font", "pci", "iommu"]
+members = ["kernel", "user", "core", "ring", "abi", "loader", "console", "fdt", "font", "pci", "iommu", "fs"]
 default-members = ["kernel"]
 resolver = "3"
 
@@ -12,3 +12,8 @@ lto = true
 # ARCHITECTURE.md section 2, conflict rule 3: overflow checks stay on in
 # kernel release builds.
 overflow-checks = true
+
+# The file system's tests hash megabytes and reopen images thousands of times:
+# unoptimised they take minutes. Overflow checks and debug assertions stay on.
+[profile.dev.package.nacre-fs]
+opt-level = 3

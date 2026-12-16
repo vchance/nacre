@@ -1,0 +1,508 @@
+//! The block device the store is driven through, and three of them for the
+//! host: memory, memory that records and injects faults, and a file.
+//!
+//! The contract is `docs/filesystem.md` section 4.3, made synchronous: a call
+//! that returns is a request that completed. The store relies on nothing else.
+//! In particular it never needs two writes to reach the device in order: the
+//! only ordering it uses is "everything written before a completed `flush`
+//! is durable", and a write with `fua` is durable when it returns. Between two
+//! flushes it never writes the same block twice, so a device may keep any
+//! subset of those writes, whole or torn, in any order (`FaultDevice` holds it
+//! to that).
+
+use alloc::collections::BTreeSet;
+use alloc::vec;
+use alloc::vec::Vec;
+
+/// Bytes in a block: the unit of every address.
+pub const BLOCK: usize = 4096;
+/// Bytes in a sector: the smallest unit a write can tear at.
+pub const SECTOR: usize = 512;
+
+/// What a device says about itself (the `INFO` answer of the block service,
+/// as far as the core uses it).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DeviceInfo {
+    /// Size in blocks.
+    pub blocks: u64,
+    /// The unit a power cut may tear a write at, in bytes. Reported, not
+    /// relied on.
+    pub atomic_bytes: u32,
+    /// The device has a volatile write cache.
+    pub volatile_cache: bool,
+    /// `flush` works.
+    pub flush: bool,
+    /// A write with `fua` is durable when it returns.
+    pub fua: bool,
+    /// Writes are refused.
+    pub read_only: bool,
+}
+
+/// Why a request failed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DeviceError {
+    /// The medium failed at this block.
+    Medium(u64),
+    /// The request did not complete in time.
+    Timeout,
+    /// The device is gone.
+    Gone,
+    /// The request leaves the device or is not whole blocks.
+    Range,
+    /// The device takes no writes.
+    ReadOnly,
+}
+
+/// A device of numbered 4096-byte blocks.
+pub trait BlockDevice {
+    /// What the device is.
+    fn info(&self) -> DeviceInfo;
+    /// Reads whole blocks starting at `block`.
+    fn read(&mut self, block: u64, buffer: &mut [u8]) -> Result<(), DeviceError>;
+    /// Writes whole blocks starting at `block`. With `fua` (only if the
+    /// device has it) the data is durable on return.
+    fn write(&mut self, block: u64, data: &[u8], fua: bool) -> Result<(), DeviceError>;
+    /// Makes every write that has returned durable.
+    fn flush(&mut self) -> Result<(), DeviceError>;
+}
+
+impl<D: BlockDevice + ?Sized> BlockDevice for &mut D {
+    fn info(&self) -> DeviceInfo {
+        (**self).info()
+    }
+    fn read(&mut self, block: u64, buffer: &mut [u8]) -> Result<(), DeviceError> {
+        (**self).read(block, buffer)
+    }
+    fn write(&mut self, block: u64, data: &[u8], fua: bool) -> Result<(), DeviceError> {
+        (**self).write(block, data, fua)
+    }
+    fn flush(&mut self) -> Result<(), DeviceError> {
+        (**self).flush()
+    }
+}
+
+fn span(blocks: u64, block: u64, length: usize) -> Result<core::ops::Range<usize>, DeviceError> {
+    if length % BLOCK != 0 {
+        return Err(DeviceError::Range);
+    }
+    let count = (length / BLOCK) as u64;
+    let end = block.checked_add(count).ok_or(DeviceError::Range)?;
+    if end > blocks {
+        return Err(DeviceError::Range);
+    }
+    Ok(block as usize * BLOCK..end as usize * BLOCK)
+}
+
+/// Counts of what a device was asked to do.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DeviceCounts {
+    /// Read requests.
+    pub reads: u64,
+    /// Write requests.
+    pub writes: u64,
+    /// Flush requests.
+    pub flushes: u64,
+    /// Bytes read.
+    pub bytes_read: u64,
+    /// Bytes written.
+    pub bytes_written: u64,
+}
+
+/// A device in memory. Nothing is ever lost.
+#[derive(Clone)]
+pub struct MemDevice {
+    image: Vec<u8>,
+    info: DeviceInfo,
+    /// What it was asked to do.
+    pub counts: DeviceCounts,
+}
+
+impl MemDevice {
+    /// A zeroed device of `blocks` blocks.
+    pub fn new(blocks: u64) -> Self {
+        Self::from_image(vec![0; blocks as usize * BLOCK])
+    }
+
+    /// A device holding `image`, cut to whole blocks.
+    pub fn from_image(mut image: Vec<u8>) -> Self {
+        image.truncate(image.len() / BLOCK * BLOCK);
+        let info = DeviceInfo {
+            blocks: (image.len() / BLOCK) as u64,
+            atomic_bytes: SECTOR as u32,
+            volatile_cache: true,
+            flush: true,
+            fua: true,
+            read_only: false,
+        };
+        Self {
+            image,
+            info,
+            counts: DeviceCounts::default(),
+        }
+    }
+
+    /// The same device, refusing writes.
+    pub fn read_only(mut self) -> Self {
+        self.info.read_only = true;
+        self
+    }
+
+    /// The bytes.
+    pub fn image(&self) -> &[u8] {
+        &self.image
+    }
+
+    /// The bytes, to damage them.
+    pub fn image_mut(&mut self) -> &mut [u8] {
+        &mut self.image
+    }
+
+    /// The bytes, taken.
+    pub fn into_image(self) -> Vec<u8> {
+        self.image
+    }
+}
+
+impl BlockDevice for MemDevice {
+    fn info(&self) -> DeviceInfo {
+        self.info
+    }
+
+    fn read(&mut self, block: u64, buffer: &mut [u8]) -> Result<(), DeviceError> {
+        let range = span(self.info.blocks, block, buffer.len())?;
+        buffer.copy_from_slice(&self.image[range]);
+        self.counts.reads += 1;
+        self.counts.bytes_read += buffer.len() as u64;
+        Ok(())
+    }
+
+    fn write(&mut self, block: u64, data: &[u8], _fua: bool) -> Result<(), DeviceError> {
+        if self.info.read_only {
+            return Err(DeviceError::ReadOnly);
+        }
+        let range = span(self.info.blocks, block, data.len())?;
+        self.image[range].copy_from_slice(data);
+        self.counts.writes += 1;
+        self.counts.bytes_written += data.len() as u64;
+        Ok(())
+    }
+
+    fn flush(&mut self) -> Result<(), DeviceError> {
+        self.counts.flushes += 1;
+        Ok(())
+    }
+}
+
+/// One request a `FaultDevice` completed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Event {
+    /// A write of whole blocks.
+    Write {
+        /// First block.
+        block: u64,
+        /// What was written.
+        data: Vec<u8>,
+        /// Whether it was forced to the medium.
+        fua: bool,
+    },
+    /// A flush.
+    Flush,
+}
+
+/// What a power cut did to one write that no flush had covered.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Fate {
+    /// It reached the medium whole.
+    Kept,
+    /// It did not reach the medium.
+    Lost,
+    /// Its first sectors reached the medium; the rest hold what was there.
+    Prefix(usize),
+    /// Its last sectors reached the medium; the rest hold what was there.
+    Suffix(usize),
+    /// Each sector holds the old bytes, the new bytes or noise, by this seed.
+    Mixed(u64),
+}
+
+/// A device in memory that records every request, can be told to fail, and
+/// checks the store's side of the contract. Its log, replayed up to any point
+/// with any fate for the writes no flush covered, gives every disk a power
+/// cut could have left (`crash_image`).
+#[derive(Clone)]
+pub struct FaultDevice {
+    base: Vec<u8>,
+    image: Vec<u8>,
+    info: DeviceInfo,
+    log: Vec<Event>,
+    unflushed: BTreeSet<u64>,
+    /// Writes to a block already written since the last flush: the store must
+    /// never make one.
+    pub overlaps: u64,
+    /// What it was asked to do.
+    pub counts: DeviceCounts,
+    /// Requests of each kind still to succeed before every later one of that
+    /// kind fails: a device that stops.
+    pub fail_writes_after: Option<u64>,
+    /// As `fail_writes_after`, for flushes.
+    pub fail_flushes_after: Option<u64>,
+    /// As `fail_writes_after`, for reads.
+    pub fail_reads_after: Option<u64>,
+}
+
+impl FaultDevice {
+    /// A zeroed device.
+    pub fn new(blocks: u64) -> Self {
+        Self::from_image(vec![0; blocks as usize * BLOCK])
+    }
+
+    /// A device that holds `image` durably.
+    pub fn from_image(image: Vec<u8>) -> Self {
+        let inner = MemDevice::from_image(image);
+        Self {
+            base: inner.image.clone(),
+            info: inner.info,
+            image: inner.image,
+            log: Vec::new(),
+            unflushed: BTreeSet::new(),
+            overlaps: 0,
+            counts: DeviceCounts::default(),
+            fail_writes_after: None,
+            fail_flushes_after: None,
+            fail_reads_after: None,
+        }
+    }
+
+    /// The same device, with or without `FUA`.
+    pub fn with_fua(mut self, fua: bool) -> Self {
+        self.info.fua = fua;
+        self
+    }
+
+    /// What the device held before the first logged request.
+    pub fn base(&self) -> &[u8] {
+        &self.base
+    }
+
+    /// Every write and flush that completed, in order.
+    pub fn log(&self) -> &[Event] {
+        &self.log
+    }
+
+    /// What a reader sees now.
+    pub fn image(&self) -> &[u8] {
+        &self.image
+    }
+
+    /// What a reader sees now, to damage it.
+    pub fn image_mut(&mut self) -> &mut [u8] {
+        &mut self.image
+    }
+
+    fn spend(budget: &mut Option<u64>) -> Result<(), DeviceError> {
+        match budget {
+            Some(0) => Err(DeviceError::Gone),
+            Some(left) => {
+                *left -= 1;
+                Ok(())
+            }
+            None => Ok(()),
+        }
+    }
+}
+
+impl BlockDevice for FaultDevice {
+    fn info(&self) -> DeviceInfo {
+        self.info
+    }
+
+    fn read(&mut self, block: u64, buffer: &mut [u8]) -> Result<(), DeviceError> {
+        let range = span(self.info.blocks, block, buffer.len())?;
+        Self::spend(&mut self.fail_reads_after)?;
+        buffer.copy_from_slice(&self.image[range]);
+        self.counts.reads += 1;
+        self.counts.bytes_read += buffer.len() as u64;
+        Ok(())
+    }
+
+    fn write(&mut self, block: u64, data: &[u8], fua: bool) -> Result<(), DeviceError> {
+        if self.info.read_only {
+            return Err(DeviceError::ReadOnly);
+        }
+        let range = span(self.info.blocks, block, data.len())?;
+        Self::spend(&mut self.fail_writes_after)?;
+        for b in block..block + (data.len() / BLOCK) as u64 {
+            if !self.unflushed.insert(b) {
+                self.overlaps += 1;
+            }
+        }
+        self.image[range].copy_from_slice(data);
+        self.counts.writes += 1;
+        self.counts.bytes_written += data.len() as u64;
+        self.log.push(Event::Write {
+            block,
+            data: data.to_vec(),
+            fua: fua && self.info.fua,
+        });
+        Ok(())
+    }
+
+    fn flush(&mut self) -> Result<(), DeviceError> {
+        Self::spend(&mut self.fail_flushes_after)?;
+        self.unflushed.clear();
+        self.counts.flushes += 1;
+        self.log.push(Event::Flush);
+        Ok(())
+    }
+}
+
+/// The writes among the first `upto` requests of `log` that a power cut at
+/// that moment may have lost: those no later flush covered and that were not
+/// forced. Indices into `log`.
+pub fn unflushed(log: &[Event], upto: usize) -> Vec<usize> {
+    let upto = upto.min(log.len());
+    let covered = log[..upto]
+        .iter()
+        .rposition(|event| *event == Event::Flush)
+        .map_or(0, |at| at + 1);
+    (covered..upto)
+        .filter(|&at| matches!(log[at], Event::Write { fua: false, .. }))
+        .collect()
+}
+
+fn noise(state: &mut u64) -> u64 {
+    // splitmix64
+    *state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    let mut z = *state;
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^ (z >> 31)
+}
+
+fn apply(image: &mut [u8], block: u64, data: &[u8], fate: Fate) {
+    let start = block as usize * BLOCK;
+    let Some(target) = image.get_mut(start..start + data.len()) else {
+        return;
+    };
+    let sectors = data.len() / SECTOR;
+    match fate {
+        Fate::Kept => target.copy_from_slice(data),
+        Fate::Lost => {}
+        Fate::Prefix(count) => {
+            let bytes = count.min(sectors) * SECTOR;
+            target[..bytes].copy_from_slice(&data[..bytes]);
+        }
+        Fate::Suffix(count) => {
+            let bytes = (sectors - count.min(sectors)) * SECTOR;
+            target[bytes..].copy_from_slice(&data[bytes..]);
+        }
+        Fate::Mixed(seed) => {
+            let mut state = seed;
+            for sector in 0..sectors {
+                let range = sector * SECTOR..(sector + 1) * SECTOR;
+                match noise(&mut state) % 3 {
+                    0 => {}
+                    1 => target[range.clone()].copy_from_slice(&data[range]),
+                    _ => {
+                        for byte in &mut target[range] {
+                            *byte = noise(&mut state) as u8;
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// The disk a power cut leaves after the first `upto` requests of `log`
+/// completed, starting from `base`. `fate` is asked about every write that no
+/// flush covered (see `unflushed`) and, if request `upto` is a write, about
+/// that one too: it was in flight.
+pub fn crash_image(base: &[u8], log: &[Event], upto: usize, fate: &mut dyn FnMut(usize) -> Fate) -> Vec<u8> {
+    let upto = upto.min(log.len());
+    let mut image = base.to_vec();
+    let pending = unflushed(log, upto);
+    for (at, event) in log[..upto].iter().enumerate() {
+        if let Event::Write { block, data, .. } = event {
+            let how = if pending.binary_search(&at).is_ok() { fate(at) } else { Fate::Kept };
+            apply(&mut image, *block, data, how);
+        }
+    }
+    if let Some(Event::Write { block, data, .. }) = log.get(upto) {
+        apply(&mut image, *block, data, fate(upto));
+    }
+    image
+}
+
+/// A device in a file of the host.
+#[cfg(feature = "std")]
+pub struct FileDevice {
+    file: std::fs::File,
+    blocks: u64,
+    read_only: bool,
+}
+
+#[cfg(feature = "std")]
+impl FileDevice {
+    /// Opens an image file. Its size, cut to whole blocks, is the device.
+    pub fn open(path: &std::path::Path, read_only: bool) -> std::io::Result<Self> {
+        let file = std::fs::OpenOptions::new().read(true).write(!read_only).open(path)?;
+        let blocks = file.metadata()?.len() / BLOCK as u64;
+        Ok(Self { file, blocks, read_only })
+    }
+
+    /// Makes (or cuts to nothing and remakes) an image file of `blocks` zeroed
+    /// blocks.
+    pub fn create(path: &std::path::Path, blocks: u64) -> std::io::Result<Self> {
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(path)?;
+        file.set_len(blocks * BLOCK as u64)?;
+        Ok(Self {
+            file,
+            blocks,
+            read_only: false,
+        })
+    }
+}
+
+#[cfg(feature = "std")]
+impl BlockDevice for FileDevice {
+    fn info(&self) -> DeviceInfo {
+        DeviceInfo {
+            blocks: self.blocks,
+            atomic_bytes: SECTOR as u32,
+            volatile_cache: true,
+            flush: true,
+            fua: false,
+            read_only: self.read_only,
+        }
+    }
+
+    fn read(&mut self, block: u64, buffer: &mut [u8]) -> Result<(), DeviceError> {
+        use std::io::{Read, Seek, SeekFrom};
+        span(self.blocks, block, buffer.len())?;
+        self.file
+            .seek(SeekFrom::Start(block * BLOCK as u64))
+            .and_then(|_| self.file.read_exact(buffer))
+            .map_err(|_| DeviceError::Medium(block))
+    }
+
+    fn write(&mut self, block: u64, data: &[u8], _fua: bool) -> Result<(), DeviceError> {
+        use std::io::{Seek, SeekFrom, Write};
+        if self.read_only {
+            return Err(DeviceError::ReadOnly);
+        }
+        span(self.blocks, block, data.len())?;
+        self.file
+            .seek(SeekFrom::Start(block * BLOCK as u64))
+            .and_then(|_| self.file.write_all(data))
+            .map_err(|_| DeviceError::Medium(block))
+    }
+
+    fn flush(&mut self) -> Result<(), DeviceError> {
+        self.file.sync_data().map_err(|_| DeviceError::Gone)
+    }
+}
