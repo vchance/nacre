@@ -7,6 +7,17 @@ meaning of an argument, a result or a status bumps the major version; one that
 adds a call or a feature bit bumps the minor version. `call::VERSION` reports
 both. Call numbers are never reused.
 
+## 3.3 addendum (2026-12-16): entropy and clock calls made stricter
+
+Done with the review fixes of `docs/review-entropy-and-queue.md`; no layout
+change and no new call, but a program that was sloppy now sees `INVALID`:
+
+- `ENTROPY_ADD` answers `INVALID` for nonzero bits past `length` and in the two
+  unused argument words.
+- `TIME_SET` answers `INVALID` for a time of 2^63 ns or more.
+- A reseed before the generator is seeded no longer changes weak keys; a
+  refused read no longer loses partial credit.
+
 ## 3.3 (2026-12-15): PCI functions and DMA spaces
 
 Why: a driver in user space could be given a device's registers and its
