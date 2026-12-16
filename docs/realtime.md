@@ -239,6 +239,7 @@ yet, so today the second wait is nothing and the first is what it was.
 | Kernel log lines (a domain's end, an interrupt line freed) | global, console | a line, about 100 bytes: 9 ms at 115 200 baud; may first wait for each other core's `WRITE` | remains |
 | `WRITE` | console only (global for the copy) | 256 bytes: 22 ms at 115 200 baud, and on a PC the drawing of them. The writing core takes no interrupt meanwhile; an AArch64 port that never drains hangs it, and on a PC each byte gives up after 100 000 reads | global fixed; the core remains |
 | Screen text (PC) | console | a new line scrolls 5 lines of 256 cells and draws those that changed; boot and a crash clear the screen | remains |
+| `ENTROPY_READ` when a reseed is due (the first read after an interval of 5 to 60 s; `docs/entropy-and-time.md` section 5) | none while the CPU is asked; then the entropy lock | with interrupts masked, in the reader's call: at most 64 `RDSEED` and 80 `RDRAND` attempts (on Arm 32 `RNDRRS` and 64 `RNDR`), then a few blocks hashed under the lock and 3 KiB of stack overwritten. Another program draining `RDSEED` forces the worst case, once an interval | small |
 | The IPC path | the objects' | one message; 64 waiters woken by a signal or a close | small |
 | A device interrupt's delivery | a line, a notification | 64 waiters | small |
 | Deadlines falling due | one at a time | 64 entries, one after another before the core goes on | small |

@@ -15,6 +15,8 @@ use abi::{call, status};
 
 use crate::{Error, check, syscall8};
 
+mod fill;
+
 /// What the generator has been fed (`abi::entropy::quality`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Quality(pub u64);
@@ -39,13 +41,8 @@ fn read(entropy: u64, flags: u64) -> Result<([u8; BYTES], Quality), (Error, Qual
 
 fn fill_with(entropy: u64, flags: u64, out: &mut [u8]) -> Result<Quality, Error> {
     // The first call says whether there will be bytes, before any is written.
-    let mut quality = Quality(0);
-    for chunk in out.chunks_mut(BYTES) {
-        let (bytes, now) = read(entropy, flags).map_err(|(error, _)| error)?;
-        chunk.copy_from_slice(&bytes[..chunk.len()]);
-        quality = now;
-    }
-    Ok(quality)
+    fill::fill_from(out, || read(entropy, flags).map(|(bytes, quality)| (bytes, quality.0)).map_err(|(error, _)| error))
+        .map(Quality)
 }
 
 /// Fills `out` with random bytes fit for keys. `NotReady`, with `out`
@@ -54,7 +51,9 @@ pub fn fill(entropy: u64, out: &mut [u8]) -> Result<Quality, Error> {
     fill_with(entropy, 0, out)
 }
 
-/// Fills `out` whether or not the generator is seeded; the answer says which.
+/// Fills `out` whether or not the generator is seeded; the answer says which:
+/// it is seeded only if every byte of `out` came from a seeded generator. If
+/// the generator was seeded part way through, the buffer is weak.
 pub fn fill_weak(entropy: u64, out: &mut [u8]) -> Result<Quality, Error> {
     fill_with(entropy, ALLOW_WEAK, out)
 }
@@ -78,7 +77,11 @@ pub fn add(entropy: u64, bytes: &[u8], credit: u64) -> Result<(), Error> {
         return Err(Error::Invalid);
     }
     let mut left = credit;
-    for chunk in bytes.chunks(BYTES) {
+    // Nothing to add is still one call, of no bytes: the kernel checks the
+    // capability and its rights whatever the length.
+    let none: &[u8] = &[];
+    let chunks = bytes.chunks(BYTES).chain(bytes.is_empty().then_some(none));
+    for chunk in chunks {
         // Each call carries as much of the credit as its bytes can.
         let share = left.min(8 * chunk.len() as u64);
         left -= share;

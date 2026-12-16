@@ -7,11 +7,15 @@ use proptest::prelude::*;
 use super::harness::{Outcome, Rig, failed};
 use crate::cap::rights;
 use crate::entropy::{
-    BYTES, Blake2s, Entropy, RESEED_FIRST_NS, RESEED_NS, SEED_BITS, chacha20_block, quality,
+    BYTES, Blake2s, Entropy, RESEED_FIRST_NS, RESEED_NS, SCRUB_BYTES, SEED_BITS, all_one_value, quality,
+    scrub_stack, wipe, wipe_registers, wipe_words,
 };
 use crate::object::Service;
 use crate::scheduler::{BUDGET_SLOT, call, status};
-use crate::wallclock::{Civil, EARLIEST, WallClock, source};
+use crate::wallclock::{
+    AGREE_NS, Civil, EARLIEST, LATEST, Standing, UNSPECIFIED_ZONE, WallClock, firmware_time, nanoseconds,
+    pc_boot_time, source,
+};
 
 fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
@@ -19,6 +23,13 @@ fn hex(bytes: &[u8]) -> String {
 
 /// RFC 8439 section 2.3.2, and the all-zero key and nonce (its appendix
 /// A.1, vector 1). Both were also made with OpenSSL's `enc -chacha20`.
+/// `entropy::chacha20_block` by value.
+fn chacha20_block(key: &[u8; 32], counter: u32, nonce: [u32; 3]) -> [u8; 64] {
+    let mut block = [0xa5; 64];
+    crate::entropy::chacha20_block(key, counter, nonce, &mut block);
+    block
+}
+
 #[test]
 fn chacha20_matches_the_rfc() {
     let key: [u8; 32] = core::array::from_fn(|i| i as u8);
@@ -483,4 +494,464 @@ proptest! {
         let want = days * 86_400 + u64::from(hour * 3600 + minute * 60 + second);
         prop_assert_eq!(civil(year, month, day, hour, minute, second), Some(want));
     }
+}
+
+/// The loop of `user::entropy::fill` and `fill_weak`, as the library builds
+/// it: the file has no dependency but `abi`.
+#[path = "../../../user/src/entropy/fill.rs"]
+mod fill;
+
+#[test]
+fn a_buffer_filled_across_seeding_is_weak() {
+    // The generator is seeded between the first call and the second.
+    let entropy = Entropy::new();
+    let mut calls = 0;
+    let mut out = [0u8; 80];
+    let word = fill::fill_from(&mut out, || {
+        if calls == 1 {
+            entropy.mix(quality::DRIVER, &[7; 32], 256);
+        }
+        calls += 1;
+        entropy.read(0, 1, true, no_fresh).map_err(|_| ())
+    })
+    .expect("weak output is allowed");
+    assert_eq!(calls, 3);
+    assert!(entropy.seeded());
+    // The last call said seeded; the buffer is not.
+    assert_eq!(word & quality::SEEDED, 0);
+    // Every source any call named is there.
+    assert_ne!(word & quality::DRIVER, 0);
+    assert_ne!(word & quality::TIMING, 0);
+    assert!(out[..32] != out[32..64] && out[64..] != [0; 16]);
+
+    // Seeded throughout: seeded.
+    let word = fill::fill_from(&mut out, || entropy.read(0, 1, false, no_fresh).map_err(|_| ()));
+    assert_ne!(word.expect("seeded") & quality::SEEDED, 0);
+
+    // A refusal ends it with nothing written.
+    let unseeded = Entropy::new();
+    let mut untouched = [0xaa_u8; 40];
+    let refused = fill::fill_from(&mut untouched, || unseeded.read(0, 1, false, no_fresh));
+    assert!(refused.is_err());
+    assert_eq!(untouched, [0xaa; 40]);
+}
+
+#[test]
+fn a_firmware_time_past_what_the_clock_can_hold_is_no_time() {
+    let at = |year, month, day| Civil { year, month, day, hour: 0, minute: 0, second: 0 };
+    // 2554-07-21T23:34:33.709551615 is the last nanosecond of a `u64`.
+    let last = Civil { year: 2554, month: 7, day: 21, hour: 23, minute: 34, second: 33 };
+    assert_eq!(firmware_time(last, 709_551_615, UNSPECIFIED_ZONE), Some((u64::MAX, false)));
+    assert_eq!(firmware_time(last, 709_551_616, UNSPECIFIED_ZONE), None);
+    // The year the review named (E3), and the last UEFI allows: no panic, no
+    // time.
+    assert_eq!(firmware_time(at(2555, 1, 1), 0, UNSPECIFIED_ZONE), None);
+    assert_eq!(firmware_time(at(9999, 12, 31), 999_999_999, 0), None);
+    // A zone can carry a time over either end.
+    assert_eq!(firmware_time(last, 709_551_615, 1), None);
+    assert_eq!(firmware_time(at(1970, 1, 1), 0, -1), None);
+    assert_eq!(firmware_time(at(1970, 1, 1), 0, 1), Some((60_000_000_000, true)));
+    // UTC is the time shown plus the zone; a zone of 0 is a zone.
+    let noon = Civil { year: 2026, month: 12, day: 15, hour: 12, minute: 0, second: 0 };
+    let utc = noon.unix_seconds().expect("a date") * 1_000_000_000;
+    assert_eq!(firmware_time(noon, 5, 0), Some((utc + 5, true)));
+    assert_eq!(firmware_time(noon, 5, 300), Some((utc + 5 + 300 * 60_000_000_000, true)));
+    assert_eq!(firmware_time(noon, 5, -60), Some((utc + 5 - 3_600_000_000_000, true)));
+    // No zone, or one that cannot be: the time shown, not vouched for.
+    assert_eq!(firmware_time(noon, 0, UNSPECIFIED_ZONE), Some((utc, false)));
+    assert_eq!(firmware_time(noon, 0, 1441), Some((utc, false)));
+    assert_eq!(firmware_time(noon, 0, i16::MIN), Some((utc, false)));
+    // More nanoseconds than a second has are the last of it.
+    assert_eq!(firmware_time(noon, u32::MAX, 0), Some((utc + 999_999_999, true)));
+    // Not a date.
+    assert_eq!(firmware_time(at(2026, 2, 30), 0, 0), None);
+
+    assert_eq!(nanoseconds(18_446_744_073, 709_551_615), Some(u64::MAX));
+    assert_eq!(nanoseconds(18_446_744_074, 0), None);
+    assert_eq!(nanoseconds(u64::from(u32::MAX), 0), Some(4_294_967_295_000_000_000));
+}
+
+proptest! {
+    /// No reading of any clock overflows: whatever the firmware says, the
+    /// answer is a time or none.
+    #[test]
+    fn no_firmware_time_panics(
+        year in 0u32..=65535, month in 0u32..=255, day in 0u32..=255, hour in 0u32..=255,
+        minute in 0u32..=255, second in 0u32..=255, nanosecond: u32, zone: i16,
+    ) {
+        let shown = Civil { year, month, day, hour, minute, second };
+        if let Some((wall, zoned)) = firmware_time(shown, nanosecond, zone) {
+            prop_assert!(shown.unix_seconds().is_some());
+            prop_assert_eq!(zoned, (-1440..=1440).contains(&zone));
+            prop_assert!(wall / 1_000_000_000 <= 18_446_744_073);
+        }
+    }
+}
+
+/// E4 of `docs/review-entropy-and-queue.md`: credit short of a seed was
+/// thrown away by any reseed, and any read, even a refused one, could cause
+/// one.
+#[test]
+fn partial_credit_survives_reads_and_reseeds_while_unseeded() {
+    // The review's case: half, a refused read (whose reseed is due), half.
+    let e = Entropy::new();
+    e.mix(quality::DRIVER, &[1; 16], 128);
+    assert!(e.read(0, 0, false, no_fresh).is_err());
+    e.mix(quality::DRIVER, &[2; 16], 128);
+    assert!(e.seeded());
+    assert!(e.read(0, 1, false, no_fresh).is_ok());
+
+    // In pieces of a few bits, with refused reads, weak reads and reseeds
+    // falling due between them, and an explicit reseed.
+    let e = Entropy::new();
+    let mut now = 0;
+    for piece in 0..32u8 {
+        assert!(!e.seeded(), "seeded after {piece} pieces of 8 bits");
+        e.mix(quality::DRIVER, &[piece], 8);
+        now += RESEED_NS + 1;
+        // Refused until the last piece makes the seed whole.
+        assert_eq!(e.read(0, now, false, no_fresh).is_ok(), piece == 31);
+        assert!(e.read(1, now, true, no_fresh).is_ok());
+        e.reseed(now);
+    }
+    assert!(e.seeded());
+    let totals = e.totals();
+    assert_eq!(totals.credited, 256);
+    assert_eq!(totals.refused, 31);
+    assert_eq!(totals.weak, 31);
+    // Before seeding the pool was extracted once, for core 1's first weak
+    // key, and no reseed by time extracted it again: core 1 kept that key
+    // through 31 rounds. Then the piece that seeded (an extraction), the
+    // reseed by time of the read after it, and the explicit one; core 0's
+    // first key and core 1's second were made from the seeded base key.
+    assert_eq!(totals.reseeds, 4);
+    assert_eq!(totals.rekeys, 3);
+
+    // Uncredited input, however much and however often, is still no seed.
+    let e = Entropy::new();
+    for round in 0..64u64 {
+        e.mix(quality::UNCREDITED, &[9; 32], 0);
+        e.reseed(round * RESEED_NS);
+    }
+    e.mix(quality::DRIVER, &[1; 31], 248);
+    assert!(!e.seeded());
+    e.mix(quality::DRIVER, &[1], 8);
+    assert!(e.seeded());
+}
+
+/// Once seeded, a reseed still extracts, and credit starts again: seeding is
+/// not undone, and the count does not grow without bound.
+#[test]
+fn a_seeded_generator_still_reseeds_by_time() {
+    let e = seeded(&[3; 32]);
+    let before = e.totals().reseeds;
+    assert!(e.read(0, 0, false, no_fresh).is_ok());
+    assert_eq!(e.totals().reseeds, before + 1);
+    let key = e.key_of(0);
+    assert!(e.read(0, RESEED_NS, false, no_fresh).is_ok());
+    assert_eq!(e.totals().reseeds, before + 2);
+    assert_eq!(e.totals().rekeys, 2);
+    assert_ne!(e.key_of(0), key);
+}
+
+/// E5: the wipes are writes, and what they wipe is zero after them.
+#[test]
+fn wipes_zero_what_they_are_given() {
+    let mut bytes = [0xa5u8; 67];
+    wipe(&mut bytes[1..66]);
+    assert_eq!((bytes[0], bytes[66]), (0xa5, 0xa5));
+    assert!(bytes[1..66].iter().all(|&b| b == 0));
+    let mut words = [0xdead_beefu32; 16];
+    wipe_words(&mut words[..15]);
+    assert_eq!(words[15], 0xdead_beef);
+    assert!(words[..15].iter().all(|&w| w == 0));
+    let mut registers = [u64::MAX; 8];
+    wipe_registers(&mut registers);
+    assert_eq!(registers, [0; 8]);
+    wipe(&mut []);
+    // The scrub returns, and is under a page.
+    scrub_stack();
+    assert!(SCRUB_BYTES >= 1024 && SCRUB_BYTES < 4096 && SCRUB_BYTES % 8 == 0);
+}
+
+/// An address just under the caller's frame: where the frame of the next
+/// function it calls will start.
+#[cfg(not(miri))]
+#[inline(never)]
+fn stack_here() -> usize {
+    let marker = 0u8;
+    core::hint::black_box(&marker as *const u8) as usize
+}
+
+/// Whether `needle` is in the `depth` bytes of stack under `top`: what calls
+/// that have returned left there. Reads memory no object owns, which only a
+/// test may do.
+#[cfg(not(miri))]
+#[inline(never)]
+fn left_on_the_stack(needle: &[u8], top: usize, depth: usize) -> bool {
+    let mut at = top - depth;
+    while at + needle.len() <= top {
+        let mut same = true;
+        for (i, &byte) in needle.iter().enumerate() {
+            // SAFETY: not sound by the language's rules (the bytes belong to
+            // no live object, or to this frame); on the host it reads this
+            // thread's own stack, which is mapped: the calls under test have
+            // just used it. The test is skipped under Miri, which would
+            // rightly refuse.
+            same &= unsafe { core::ptr::read_volatile((at + i) as *const u8) } == byte;
+        }
+        if same {
+            return true;
+        }
+        at += 1;
+    }
+    false
+}
+
+/// E5: after a read, the stack it used holds neither the bytes given nor the
+/// key that gave them nor the key kept; and the same search does find a key
+/// left by a call that is not scrubbed after, and does not once it is
+/// scrubbed, so the search can find something and the scrub removes it.
+///
+/// What this shows is limited. The search is for 32 bytes together, so it
+/// does not see a key spilled a word at a time; on the machine this was
+/// written on, the read passes with the named wipes alone. Only what lies
+/// within `SCRUB_BYTES` is looked at, and this build is the host's, not the
+/// kernel's: that the release kernel has the wipes and the scrubs, and that
+/// its calls stay within the scrub, is `scripts/check-wipe.py`'s to check.
+#[cfg(not(miri))]
+#[test]
+fn a_read_leaves_no_key_or_output_on_the_stack() {
+    // The key is left 512 bytes and more down, clear of the frame of the
+    // search itself, which runs where these calls ran.
+    #[inline(never)]
+    fn careless(key: &[u8; 32], block: &mut [u8; 64]) {
+        let mut spacer = [0u8; 512];
+        core::hint::black_box(&mut spacer);
+        leaves_a_copy(key, block);
+        core::hint::black_box(&mut spacer);
+    }
+    #[inline(never)]
+    fn leaves_a_copy(key: &[u8; 32], block: &mut [u8; 64]) {
+        let mut copy = core::hint::black_box(*key);
+        crate::entropy::chacha20_block(core::hint::black_box(&copy), 0, [0; 3], block);
+        core::hint::black_box(&mut copy);
+    }
+    let top = stack_here();
+    let reach = SCRUB_BYTES - 64;
+    let key = *b"a key that must not be left here";
+    let mut block = [0; 64];
+    careless(&key, &mut block);
+    assert!(left_on_the_stack(&key, top, reach), "the search does not find what is there");
+    careless(&key, &mut block);
+    scrub_stack();
+    assert!(!left_on_the_stack(&key, top, reach), "the scrub left the key");
+
+    // What the next read will use and give, worked out first, and what that
+    // left on the stack scrubbed.
+    let entropy = seeded(&[5; 32]);
+    let mut out = [0; BYTES];
+    entropy.read_into(0, 0, false, no_fresh, &mut out).expect("seeded");
+    let old = entropy.key_of(0);
+    let expected = chacha20_block(&old, 0, [0; 3]);
+    scrub_stack();
+    entropy.read_into(0, 0, false, no_fresh, &mut out).expect("seeded");
+    // Looked for at once: nothing runs between that could leave them there.
+    let found_old = left_on_the_stack(&old, top, reach);
+    let found_new = left_on_the_stack(&expected[..32], top, reach);
+    let found_out = left_on_the_stack(&expected[32..], top, reach);
+    assert_eq!(out, expected[32..]);
+    assert_eq!(entropy.key_of(0), expected[..32]);
+    assert!(!found_old, "the key that gave the output was left on the stack");
+    assert!(!found_new, "the new key was left on the stack");
+    assert!(!found_out, "the output was left on the stack");
+}
+
+/// E6: what the boot code asks of a firmware or device-tree seed before it
+/// credits it.
+#[test]
+fn a_boot_seed_that_is_all_one_value_is_no_seed() {
+    // What a firmware that filled nothing, a seed zeroed in place and a
+    // consumed `kaslr-seed` look like.
+    assert!(all_one_value(&[]));
+    assert!(all_one_value(&[0; 32]));
+    assert!(all_one_value(&[0; 8]));
+    assert!(all_one_value(&[0xff; 64]));
+    assert!(all_one_value(&[0x5a]));
+    // Any byte that differs makes it a seed, wherever it is.
+    for at in 0..32 {
+        let mut seed = [0u8; 32];
+        seed[at] = 1;
+        assert!(!all_one_value(&seed), "byte {at}");
+    }
+    assert!(!all_one_value(b"thirty-two bytes from a firmware"));
+    // As the boot code uses it: a real seed is credited in full and seeds; a
+    // refused one is not mixed, and the generator says it is not seeded.
+    let credit = |seed: &[u8]| {
+        let entropy = Entropy::new();
+        if !all_one_value(seed) {
+            entropy.mix(quality::FIRMWARE, seed, 8 * seed.len() as u64);
+        }
+        (entropy.seeded(), entropy.quality() & quality::FIRMWARE != 0)
+    };
+    assert_eq!(credit(b"thirty-two bytes from a firmware"), (true, true));
+    assert_eq!(credit(&[0; 32]), (false, false));
+}
+
+/// E7: a reading is the time and the step count of one moment, whatever a
+/// setter on another thread is doing; and the count counts every set.
+#[test]
+fn readings_pair_the_time_with_its_step_count_while_the_clock_is_set() {
+    let clock = WallClock::new();
+    assert!(clock.start(source::PL031, EARLIEST, 0));
+    let second = 1_000_000_000;
+    let sets = if cfg!(miri) { 200u64 } else { 20_000 };
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            for step in 1..=sets {
+                assert!(clock.set(EARLIEST + step * second, 0));
+            }
+        });
+        for _ in 0..2 {
+            scope.spawn(|| {
+                let mut last = 0;
+                while last < sets {
+                    let reading = clock.read(7).expect("started");
+                    let steps = reading.info >> abi::time::STEPS_SHIFT;
+                    // Step `n` set the time at boot to `n` seconds past
+                    // `EARLIEST`: any other pairing is two moments.
+                    assert_eq!(reading.boot, EARLIEST + steps * second);
+                    assert_eq!(reading.wall, reading.boot + 7);
+                    assert!(steps >= last, "the count went back");
+                    last = steps;
+                }
+            });
+        }
+    });
+    assert_eq!(clock.steps(), sets);
+}
+
+#[test]
+fn the_clock_is_not_set_to_a_time_it_could_not_carry() {
+    let clock = WallClock::new();
+    assert!(!clock.set(LATEST, 0));
+    assert!(!clock.set(u64::MAX, 0));
+    assert!(!clock.set(EARLIEST - 1, 0));
+    assert_eq!(clock.read(0), None);
+    assert_eq!(clock.steps(), 0);
+    assert!(clock.set(LATEST - 1, 5));
+    // The reading moves on from there, and does not saturate for centuries.
+    let reading = clock.read(1_000_000_000).expect("set");
+    assert_eq!(reading.wall, LATEST - 1 - 5 + 1_000_000_000);
+    assert_eq!(reading.info, source::SET | 1 << abi::time::STEPS_SHIFT);
+    // Through the call: `INVALID`, and the count is not moved.
+    let (mut rig, p) = world();
+    assert_eq!(rig.call(p, call::TIME_SET, [CLOCK, u64::MAX, 0, 0]), failed(status::INVALID));
+    assert_eq!(rig.call(p, call::TIME_SET, [CLOCK, LATEST, 0, 0]), failed(status::INVALID));
+    assert_eq!(rig.scheduler.wall_clock().steps(), 0);
+    rig.check();
+}
+
+/// E8: what a PC's boot time rests on. The firmware's time is the CMOS
+/// clock's own, so agreement shows nothing unless the firmware gave a zone.
+#[test]
+fn the_cmos_clock_is_confirmed_only_by_a_firmware_time_with_a_zone() {
+    let wall = EARLIEST + 86_400_000_000_000;
+    let minute = 60_000_000_000;
+    // The firmware read its time at 1 s on the monotonic clock; the CMOS
+    // clock is read a minute later.
+    let (at, now) = (1_000_000_000, 61_000_000_000);
+    let cmos = Some((wall + minute, now));
+
+    // The same time and a zone: confirmed, and the fresher reading is used.
+    let chosen = pc_boot_time(Some((wall, at, true)), cmos);
+    assert_eq!(chosen, Some((source::CMOS, wall + minute, now, Standing::Confirmed)));
+    assert!(Standing::Confirmed.note().contains("confirmed") && !Standing::Confirmed.note().contains("unconfirmed"));
+    // The same time and no zone (what most firmware gives): the CMOS clock,
+    // and nothing is said to be confirmed.
+    let chosen = pc_boot_time(Some((wall, at, false)), cmos);
+    assert_eq!(chosen, Some((source::CMOS, wall + minute, now, Standing::Unconfirmed)));
+    assert_eq!(Standing::Unconfirmed.note(), ", taken to be UTC: unconfirmed (firmware gave no zone)");
+    // A clock kept in local time, two hours from the firmware's UTC: the
+    // firmware's time, and the log says the clock does not agree.
+    let local = Some((wall + minute - 7_200_000_000_000, now));
+    assert_eq!(pc_boot_time(Some((wall, at, true)), local), Some((source::FIRMWARE, wall, at, Standing::DisagreesZoned)));
+    assert_eq!(
+        pc_boot_time(Some((wall, at, false)), local),
+        Some((source::FIRMWARE, wall, at, Standing::DisagreesUnzoned))
+    );
+    // The edge of agreement, either side.
+    for (off, agrees) in [(AGREE_NS, true), (AGREE_NS + 1, false)] {
+        for cmos in [(wall + minute + off, now), (wall + minute - off, now)] {
+            let (from, ..) = pc_boot_time(Some((wall, at, true)), Some(cmos)).expect("a time");
+            assert_eq!(from == source::CMOS, agrees);
+        }
+    }
+    // One of the two only.
+    assert_eq!(pc_boot_time(None, cmos), Some((source::CMOS, wall + minute, now, Standing::CmosAlone)));
+    assert_eq!(pc_boot_time(Some((wall, at, true)), None), Some((source::FIRMWARE, wall, at, Standing::FirmwareZoned)));
+    assert_eq!(
+        pc_boot_time(Some((wall, at, false)), None),
+        Some((source::FIRMWARE, wall, at, Standing::FirmwareUnzoned))
+    );
+    assert_eq!(pc_boot_time(None, None), None);
+    // No standing but `Confirmed` says "confirmed" without "un".
+    for standing in [
+        Standing::CmosAlone,
+        Standing::Unconfirmed,
+        Standing::FirmwareZoned,
+        Standing::FirmwareUnzoned,
+        Standing::DisagreesZoned,
+        Standing::DisagreesUnzoned,
+    ] {
+        assert!(!standing.note().replace("unconfirmed", "").contains("confirmed"), "{standing:?}");
+    }
+    // Nothing overflows at the ends.
+    assert!(pc_boot_time(Some((u64::MAX, 0, false)), Some((0, u64::MAX))).is_some());
+    assert!(pc_boot_time(Some((0, u64::MAX, true)), Some((u64::MAX, 0))).is_some());
+}
+
+/// Nit 3 of the review: what `ENTROPY_ADD` does not take must be zero, so
+/// that it can be given a meaning later.
+#[test]
+fn entropy_add_refuses_anything_in_what_it_does_not_take() {
+    let (mut rig, p) = world();
+    let mut call = |length, words: [u64; 6]| {
+        let [a, b, c, d, e, f] = words;
+        let outcome = rig.call8(p, call::ENTROPY_ADD, [ENTROPY, add(length, 0), a, b, c, d, e, f]);
+        (outcome, rig.scheduler.entropy().totals().mixed)
+    };
+    let (ok, invalid) = (failed(status::OK), failed(status::INVALID));
+    // The four bytes asked for, and nothing after them.
+    assert_eq!(call(4, [0xffff_ffff, 0, 0, 0, 0, 0]), (ok, 1));
+    // A bit in the fifth byte, in the last byte, and in each word after.
+    assert_eq!(call(4, [0x1_ffff_ffff, 0, 0, 0, 0, 0]), (invalid, 1));
+    assert_eq!(call(4, [0xffff_ffff, 0, 0, 1 << 63, 0, 0]), (invalid, 1));
+    assert_eq!(call(32, [1, 2, 3, 4, 1, 0]), (invalid, 1));
+    assert_eq!(call(32, [1, 2, 3, 4, 0, 1]), (invalid, 1));
+    assert_eq!(call(32, [1, 2, 3, u64::MAX, 0, 0]), (ok, 2));
+    // No bytes is a call like any other: the capability is checked, and the
+    // words must be zero.
+    assert_eq!(call(0, [0; 6]), (ok, 3));
+    assert_eq!(call(0, [1, 0, 0, 0, 0, 0]), (invalid, 3));
+    assert_eq!(call(31, [u64::MAX, u64::MAX, u64::MAX, u64::MAX >> 8, 0, 0]), (ok, 4));
+    assert_eq!(call(31, [u64::MAX, u64::MAX, u64::MAX, u64::MAX, 0, 0]), (invalid, 4));
+    rig.check();
+}
+
+/// Nits 1 and 2: an empty buffer is still one call, so the capability and
+/// the generator's state are checked.
+#[test]
+fn an_empty_fill_still_asks() {
+    let unseeded = Entropy::new();
+    let mut calls = 0;
+    let refused = fill::fill_from(&mut [], || {
+        calls += 1;
+        unseeded.read(0, 1, false, no_fresh)
+    });
+    assert_eq!((refused.is_err(), calls), (true, 1));
+    let entropy = seeded(&[4; 32]);
+    let word = fill::fill_from(&mut [], || entropy.read(0, 1, false, no_fresh));
+    assert_ne!(word.expect("seeded") & quality::SEEDED, 0);
+    assert_eq!(entropy.totals().reads, 1);
 }

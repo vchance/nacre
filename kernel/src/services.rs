@@ -5,7 +5,7 @@
 
 use core::fmt::Write;
 
-use nacre_core::entropy::{CoreRng, Sources};
+use nacre_core::entropy::{CoreRng, Sources, wipe};
 use nacre_core::sync::SpinLock;
 use nacre_core::wallclock::source;
 
@@ -20,7 +20,9 @@ pub fn init(scheduler: &Scheduler, cores: usize) {
     let entropy = scheduler.entropy();
     entropy.install(percore::slice(cores, |_| SpinLock::new(CoreRng::new())));
     let cpu = arch::probe_entropy();
-    arch::boot_entropy(entropy);
+    if let Some(seed) = arch::boot_entropy(entropy) {
+        let _ = writeln!(arch::Console, "entropy: {seed} was refused: every byte of it has one value");
+    }
     let sources = Sources(entropy.quality());
     if entropy.seeded() {
         let _ = writeln!(arch::Console, "entropy: seeded from {sources}; CPU source: {cpu}");
@@ -33,9 +35,10 @@ pub fn init(scheduler: &Scheduler, cores: usize) {
     let clock = scheduler.wall_clock();
     match arch::boot_time() {
         Some((from, wall, monotonic)) if clock.start(from, wall, monotonic) => {
+            // What the clock rests on follows the name (`arch::boot_time_note`):
+            // on a PC, "confirmed" only if the firmware gave a time zone.
             let name = match from {
                 source::FIRMWARE => "the firmware",
-                source::CMOS if arch::boot_time_note().is_empty() => "the CMOS clock, taken to be UTC",
                 source::CMOS => "the CMOS clock",
                 _ => "a PL031",
             };
@@ -56,15 +59,21 @@ pub fn init(scheduler: &Scheduler, cores: usize) {
 }
 
 /// 32 bytes for the root task and their quality word (`abi::boot::SEED_SLOT`),
-/// as the bytes of the page it is given. Weak if the generator is not seeded.
-pub fn boot_seed(scheduler: &Scheduler) -> [u8; abi::boot::SEED_WORDS * 8] {
+/// as the bytes of the page it is given, handed to `keep`, which copies them
+/// to where they will live. Weak if the generator is not seeded. The copy
+/// made here is wiped before this returns.
+pub fn boot_seed<T>(scheduler: &Scheduler, keep: impl FnOnce(&[u8; abi::boot::SEED_WORDS * 8]) -> T) -> T {
     let mut page = [0; abi::boot::SEED_WORDS * 8];
-    let read = scheduler.entropy().read(arch::core_id(), arch::now_ns(), true, arch::fresh_entropy);
-    if let Ok((bytes, quality)) = read {
+    let mut bytes = [0; 32];
+    let read = scheduler.entropy().read_into(arch::core_id(), arch::now_ns(), true, arch::fresh_entropy, &mut bytes);
+    if let Ok(quality) = read {
         page[..32].copy_from_slice(&bytes);
         page[32..].copy_from_slice(&quality.to_le_bytes());
     }
-    page
+    let kept = keep(&page);
+    wipe(&mut bytes);
+    wipe(&mut page);
+    kept
 }
 
 /// Says what was counted (`docs/metrics.md`).

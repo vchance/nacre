@@ -113,6 +113,17 @@ jobs:
         run: cargo build -p kernel --target ${{ matrix.target }} ${{ matrix.profile == 'release' && '--release' || '' }}
       - name: Build with the shell
         run: cargo build -p kernel --features shell --target ${{ matrix.target }} ${{ matrix.profile == 'release' && '--release' || '' }}
+      # docs/entropy-and-time.md section 3: the generator's wipes of key
+      # material are writes a compiler may drop, so the linked image's
+      # disassembly is read for them (the script says what it checks and what
+      # it cannot). Release only: that is the kernel that ships, and a build
+      # that is not optimised has frames larger than the scrub.
+      - name: Key material is wiped in the linked image
+        if: matrix.profile == 'release'
+        run: |
+          rustup component add llvm-tools
+          python3 scripts/check-wipe.py --target ${{ matrix.target }}
+          python3 scripts/check-wipe.py --target ${{ matrix.target }} --features shell
 
   # What the counters (docs/metrics.md) cost on the IPC round trip, on the
   # simulated machine: the benchmark built with and without them, run

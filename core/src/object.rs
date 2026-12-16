@@ -208,8 +208,10 @@ pub enum Object<A: Arch> {
     },
     /// The authority to ask for devices: one, made at boot.
     DeviceControl,
-    /// A service of the kernel's own, made at boot and never destroyed
+    /// A service of the kernel's own, made at boot
     /// (`docs/entropy-and-time.md`). It has no state here: the scheduler has.
+    /// The object goes by its count like any other, when the last capability
+    /// to it is deleted; the service then cannot be reached until reboot.
     Service(Service),
     /// The registers of a device: `pages` pages at physical `base`, which are
     /// not RAM, so are never zeroed, charged or freed. `slot` is the claim

@@ -2,14 +2,15 @@
 //! against the base key they come from, and a reseed against readers.
 //!
 //! What is new and shared there: the base key and its generation, read by a
-//! core that holds only its own state's lock. The wall clock is two atomic
-//! words with no invariant between them that a reader relies on
-//! (`wallclock`), so it has no model.
+//! core that holds only its own state's lock. And of the wall clock
+//! (`wallclock`): its two words against the sequence count that makes a
+//! reading of them one moment's.
 
 use loom::sync::Arc;
 use loom::thread;
 
 use crate::entropy::{Entropy, quality};
+use crate::wallclock::{EARLIEST, STEPS_SHIFT, WallClock, source};
 
 fn seeded() -> Arc<Entropy> {
     let entropy = Entropy::new();
@@ -86,5 +87,97 @@ fn loom_one_core_does_a_reseed_that_is_due() {
         let fresh: u32 = readers.into_iter().map(|t| t.join().expect("reader")).sum();
         assert_eq!(fresh, 1);
         assert_eq!(entropy.totals().reseeds, 3);
+    });
+}
+
+/// A machine that starts unseeded: a core holds a key made before seeding,
+/// and reads without allowing weak output while another core seeds the
+/// generator. If the read is answered, it is from a key made after seeding:
+/// the core made its key again. (`docs/review-entropy-and-queue.md` E1: with
+/// `SEEDED` published before the generation, the read could be answered as
+/// seeded from the old key.)
+#[test]
+fn loom_a_seeded_answer_never_comes_from_an_unseeded_key() {
+    loom::model(|| {
+        let entropy = Arc::new(Entropy::new());
+        // Core 1's weak key.
+        entropy.read(1, 0, true, |_| {}).expect("weak");
+        assert_eq!(entropy.totals().rekeys, 1);
+        let seeder = {
+            let entropy = entropy.clone();
+            thread::spawn(move || entropy.mix(quality::DRIVER, &[2; 32], 256))
+        };
+        let answered = entropy.read(1, 1, false, |_| {});
+        let rekeys = entropy.totals().rekeys;
+        seeder.join().expect("seeder");
+        match answered {
+            Ok((_, word)) => {
+                assert_ne!(word & quality::SEEDED, 0);
+                assert_eq!(rekeys, 2);
+            }
+            Err(word) => assert_eq!(word & quality::SEEDED, 0),
+        }
+    });
+}
+
+/// E7 of the review: a `TIME_READ` while the clock is set, twice. Each
+/// reading has the time and the step count of one moment (never the time of
+/// after a step with the count of before it), and the count never goes back.
+/// With the two words loaded one after the other and no sequence count, a
+/// reading could pair the new time with the old count, and two readings with
+/// the same count could be a step apart.
+#[test]
+fn loom_a_time_reading_pairs_the_time_with_its_step_count() {
+    loom::model(|| {
+        let clock = Arc::new(WallClock::new());
+        assert!(clock.start(source::PL031, EARLIEST, 0));
+        let hour = 3_600_000_000_000;
+        let setter = {
+            let clock = clock.clone();
+            thread::spawn(move || {
+                assert!(clock.set(EARLIEST + hour, 0));
+                assert!(clock.set(EARLIEST + 2 * hour, 0));
+            })
+        };
+        let moment = |reading: crate::wallclock::Reading| {
+            let steps = reading.info >> STEPS_SHIFT;
+            // The time at boot is the hour of the step, and the source is
+            // the clock's until it is set.
+            assert_eq!(reading.boot, EARLIEST + steps * hour, "the time of one step with the count of another");
+            let from = if steps == 0 { source::PL031 } else { source::SET };
+            assert_eq!(reading.info & crate::wallclock::SOURCE_MASK, from);
+            steps
+        };
+        let first = moment(clock.read(0).expect("started"));
+        let second = moment(clock.read(0).expect("started"));
+        assert!(second >= first, "the count went back");
+        setter.join().expect("setter");
+        assert_eq!(moment(clock.read(0).expect("started")), 2);
+        assert_eq!(clock.steps(), 2);
+    });
+}
+
+/// Two programs set the clock at once: both steps are counted, and the clock
+/// ends at one of the two times with the count of both. (A reader as well is
+/// more threads on one spin lock than loom will explore; a reader against a
+/// setter is the model above.)
+#[test]
+fn loom_two_setters_of_the_clock_are_both_counted() {
+    loom::model(|| {
+        let clock = Arc::new(WallClock::new());
+        assert!(clock.start(source::CMOS, EARLIEST, 0));
+        let setters: Vec<_> = [1u64, 2]
+            .into_iter()
+            .map(|who| {
+                let clock = clock.clone();
+                thread::spawn(move || assert!(clock.set(EARLIEST + who * 1_000_000, 0)))
+            })
+            .collect();
+        for setter in setters {
+            setter.join().expect("setter");
+        }
+        let last = clock.read(0).expect("started");
+        assert_eq!(last.info, source::SET | 2 << STEPS_SHIFT);
+        assert!([EARLIEST + 1_000_000, EARLIEST + 2_000_000].contains(&last.boot));
     });
 }

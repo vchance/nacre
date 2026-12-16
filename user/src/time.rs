@@ -26,7 +26,9 @@ pub struct Time {
     /// Where the time came from: one of `source`.
     pub source: u64,
     /// How many times the clock has been set since boot. A reader that sees
-    /// it change knows the clock stepped.
+    /// it change knows the clock stepped, and one that sees the same count in
+    /// two readings knows it did not step between them: a reading's time and
+    /// count are of one moment.
     pub steps: u64,
 }
 
@@ -46,7 +48,8 @@ pub fn now(clock: u64) -> Result<Time, Error> {
 }
 
 /// Sets the clock: it is `wall` nanoseconds since 1970 UTC now. Needs the
-/// write right, which only a time service should hold.
+/// write right, which only a time service should hold. `Invalid` for a time
+/// before 2024 or from the year 2262 (2^63 ns) on.
 pub fn set(clock: u64, wall: u64) -> Result<(), Error> {
     let [status, ..] = syscall8(call::TIME_SET, [clock, wall, 0, 0, 0, 0, 0, 0]);
     check(status)

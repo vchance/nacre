@@ -285,13 +285,14 @@ fn start_root(scheduler: &Scheduler) {
         if slot == CLOCK_SLOT {
             return scheduler.create(Object::Service(Service::WallClock));
         }
-        let seed;
+        if slot == SEED_SLOT {
+            // The seed's only other copy is wiped once the page holds it.
+            return crate::services::boot_seed(scheduler, |seed| {
+                scheduler.create(Object::memory_holding(seed).expect("out of memory for the boot seed"))
+            });
+        }
         let bytes: &[u8] = match slot {
             INFO_SLOT => &bytes,
-            SEED_SLOT => {
-                seed = crate::services::boot_seed(scheduler);
-                &seed
-            }
             // An entry with nothing in it is not listed; its slot holds
             // a page of zeroes, so that there is no hole.
             _ => Some(images[slot - IMAGE_SLOTS].1).filter(|b| !b.is_empty()).unwrap_or(&[0]),

@@ -15,7 +15,7 @@
 use core::arch::asm;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 
-use nacre_core::entropy::{Entropy, quality};
+use nacre_core::entropy::{Entropy, quality, wipe};
 
 static HAVE: AtomicBool = AtomicBool::new(false);
 /// Times a register gave nothing after its retries.
@@ -97,7 +97,7 @@ pub fn fresh(entropy: &Entropy) {
         if got != 0 {
             entropy.mix(source, &bytes[..8 * got], bits_a_word * got as u64);
         }
-        bytes.fill(0);
+        wipe(&mut bytes);
         got
     };
     let reseeded = gather(rndrrs, quality::CPU_SEED, 64);

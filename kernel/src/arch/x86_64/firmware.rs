@@ -8,9 +8,10 @@
 //! the time-stamp counter beside it, and carried forward from that.
 
 use core::ffi::c_void;
-use core::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 
-use nacre_core::wallclock::Civil;
+use nacre_core::entropy::wipe;
+use nacre_core::wallclock::{Civil, firmware_time};
 
 use super::efi::{BootServices, Guid, Status, TableHeader};
 
@@ -44,13 +45,12 @@ struct Time {
     second: u8,
     pad1: u8,
     nanosecond: u32,
-    /// Minutes: local time is UTC less this. 2047 if the clock has no zone.
+    /// Minutes: local time is UTC less this. 2047 if the clock has no zone
+    /// (`nacre_core::wallclock::UNSPECIFIED_ZONE`).
     time_zone: i16,
     daylight: u8,
     pad2: u8,
 }
-
-const UNSPECIFIED_ZONE: i16 = 0x7ff;
 
 /// The firmware's random bytes, as four words, and how many bytes they are.
 static SEED: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
@@ -59,6 +59,9 @@ static SEED_BYTES: AtomicU64 = AtomicU64::new(0);
 /// time-stamp counter when it was read.
 static TIME: AtomicU64 = AtomicU64::new(0);
 static TIME_CYCLES: AtomicU64 = AtomicU64::new(0);
+/// Whether the firmware gave a time zone with it. Without one the time is the
+/// clock's own, taken to be UTC, and vouches for nothing.
+static TIME_ZONED: AtomicBool = AtomicBool::new(false);
 
 /// Asks the firmware for random bytes and the time.
 ///
@@ -82,8 +85,7 @@ pub(super) unsafe fn collect(services: *mut BootServices, runtime: *mut RuntimeS
             }
             SEED_BYTES.store(bytes.len() as u64, Relaxed);
         }
-        // SAFETY: the buffer is ours; written so that the wipe is not elided.
-        unsafe { core::ptr::write_volatile(&mut bytes, [0; 32]) };
+        wipe(&mut bytes);
     }
     if runtime.is_null() {
         return;
@@ -104,21 +106,13 @@ pub(super) unsafe fn collect(services: *mut BootServices, runtime: *mut RuntimeS
         minute: u32::from(time.minute),
         second: u32::from(time.second),
     };
-    let Some(seconds) = civil.unix_seconds() else {
+    // Checked all the way: a firmware that says the year is 2555 or later
+    // has no time a `u64` of nanoseconds can hold, and so gave none.
+    let Some((wall, zoned)) = firmware_time(civil, time.nanosecond, time.time_zone) else {
         return;
     };
-    // UEFI 2.10, section 8.3: "Localtime = UTC - TimeZone". A clock with no
-    // zone is taken to be UTC, as the CMOS clock is (`rtc.rs`).
-    let zone = if time.time_zone == UNSPECIFIED_ZONE || !(-1440..=1440).contains(&time.time_zone) {
-        0
-    } else {
-        i64::from(time.time_zone) * 60
-    };
-    let Some(seconds) = seconds.checked_add_signed(zone) else {
-        return;
-    };
-    let nanosecond = u64::from(time.nanosecond.min(999_999_999));
-    TIME.store(seconds * 1_000_000_000 + nanosecond, Relaxed);
+    TIME.store(wall, Relaxed);
+    TIME_ZONED.store(zoned, Relaxed);
     TIME_CYCLES.store(cycles, Relaxed);
 }
 
@@ -132,13 +126,12 @@ pub fn take_seed(mut give: impl FnMut(&[u8])) {
     if length != 0 {
         give(&bytes[..length.min(32)]);
     }
-    bytes.fill(0);
-    core::hint::black_box(&mut bytes);
+    wipe(&mut bytes);
 }
 
-/// The firmware's time and the time-stamp counter when it was read, if the
-/// firmware gave one.
-pub fn time() -> Option<(u64, u64)> {
+/// The firmware's time, the time-stamp counter when it was read, and whether
+/// the firmware gave a time zone, if the firmware gave a time.
+pub fn time() -> Option<(u64, u64, bool)> {
     let time = TIME.load(Relaxed);
-    (time != 0).then(|| (time, TIME_CYCLES.load(Relaxed)))
+    (time != 0).then(|| (time, TIME_CYCLES.load(Relaxed), TIME_ZONED.load(Relaxed)))
 }
