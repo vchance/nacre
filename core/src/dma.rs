@@ -42,7 +42,7 @@ pub const INTERRUPTS: (u64, u64) = abi::dma::INTERRUPTS;
 pub use abi::dma::{access, quality, reason};
 
 /// How many PCI functions can be held at once: the device slots.
-pub const FUNCTIONS: usize = 32;
+pub const FUNCTIONS: usize = if cfg!(loom) { 2 } else { 32 };
 
 /// A PCI function as the machine found it at boot.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
