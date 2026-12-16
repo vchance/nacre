@@ -312,7 +312,36 @@ its magic, hash, version, pool identifier and slot position
 the first whose pool tree root reads and verifies, and whose volume, commit,
 free and waiting tables load, is the pool. The two rings hold the same record
 for the same sequence number; either will do. Nothing is replayed and nothing
-is written by opening. A pool with no candidate is not a pool.
+is written by opening (one exception, below). A pool with no candidate is not
+a pool.
+
+**An older root is used for reading only, unless someone says otherwise**
+(owner's decision, `docs/review-2026-12-15.md` 12o.1). When the pool that
+opens is not the newest candidate (that one's trees did not read):
+
+- a read-only open uses it, writes nothing, and reports the newest
+  candidate's sequence number beside its own (`PoolInfo::rolled_back_from`);
+- an open for writing is refused (`Error::OlderRoot`, naming both sequence
+  numbers) and writes nothing. Going on from the older root gives up every
+  checkpoint after it, and the newest root may be unreadable only for now (a
+  cable, a read error that passes); that choice is a person's;
+- an open for writing with the override (`OpenOptions::allow_rollback`; the
+  host tool's `rollback <image> --allow-rollback`; the salvage tool of F2)
+  goes on from the older root. Before it returns it **writes zeros over the
+  slot, in both rings, of every candidate newer than the one it uses, and
+  flushes.** This is the one write an opening makes. Without it the next
+  checkpoint would have a lower sequence number than a root record still in
+  the rings, and that record would be the newest candidate again at the next
+  opening, over blocks used again since. Every record erased failed to load,
+  so a power cut part of the way leaves the same older root and the same
+  refusal.
+
+A power cut never causes the refusal: a root record is written only after the
+flush that covers its trees (the power-cut tests open every disk for
+writing without the override). A root record that is itself torn or damaged
+is not a candidate and is stepped over as before; so is the loss of the
+newest record from both rings, which cannot be told from a power cut during
+its write.
 
 A root record of an unknown version, or the newest candidate carrying an
 `incompat` bit the reader does not know, ends the search with a refusal: an
@@ -518,10 +547,12 @@ Each is also recorded in the note at the place it changes.
 13. **An object identifier is never used again**, and one handed to a
     transaction that aborts is skipped while the pool stays open (the volume
     record's counter moves only at a commit that created something).
-14. **A writable open steps back to an older root** when the newest root's
-    trees do not read, as a read-only one does, and then writes on from
-    there. Whether a writable open should refuse instead and leave the
-    choice to a person is an open question for the owner.
+14. **A writable open refuses an older root** when the newest root's trees
+    do not read, unless it is told to go on; a read-only open uses the older
+    root (section 7). The note's 5.5 said only "the previous one is tried".
+    Decided by the owner (`docs/review-2026-12-15.md` 12o.1); as first built,
+    a writable open stepped back and wrote on, and left the newer root
+    records in the rings.
 
 ## 13. What a reader must refuse
 
@@ -549,4 +580,4 @@ Each is also recorded in the note at the place it changes.
 
 A reader that refuses says so with an error. It does not guess, repair, or
 fall back to a different interpretation; opening falls back only to an older
-root (section 7).
+root, and for writing only when told to (section 7).
