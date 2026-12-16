@@ -213,7 +213,9 @@ dependencies = [
  "abi",
  "fdt",
  "font",
+ "iommu",
  "nacre-core",
+ "pci",
 ]
 
 [[package]]

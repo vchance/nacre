@@ -35,3 +35,5 @@ fdt = { path = "../fdt" }
 
 [target.'cfg(target_arch = "x86_64")'.dependencies]
 font = { path = "../font" }
+pci = { path = "../pci" }
+iommu = { path = "../iommu" }

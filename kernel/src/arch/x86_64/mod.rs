@@ -10,6 +10,7 @@ mod fpu;
 mod ioapic;
 mod iommu;
 mod local;
+mod options;
 pub mod paging;
 mod random;
 mod rtc;
@@ -74,6 +75,10 @@ pub use devices::{
     load_ports, mask_line, ports_allowed, route_line, set_ports, unmask_line,
 };
 pub use efi::{free_memory, free_ram};
+pub use iommu::{
+    FAULT_LINE as DMA_FAULT_LINE, fault_event as dma_fault_event, init as start_dma,
+    report as dma_report,
+};
 pub use services::{
     boot_entropy, boot_time, boot_time_note, entropy_failures, fresh_entropy, probe_entropy,
 };

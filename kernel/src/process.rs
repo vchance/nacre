@@ -595,6 +595,12 @@ fn park_switched(scheduler: &Scheduler, core: usize, from: ThreadId) {
 /// Delivers the device interrupts this core has taken. Holds nothing.
 fn deliver(scheduler: &Scheduler, core: usize) {
     while let Some(line) = irq::take(core) {
+        // An IOMMU recorded a refused request: no program's interrupt.
+        #[cfg(target_arch = "x86_64")]
+        if line == arch::DMA_FAULT_LINE {
+            arch::dma_fault_event();
+            continue;
+        }
         scheduler.interrupt(line);
     }
 }

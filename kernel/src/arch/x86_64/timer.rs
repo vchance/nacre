@@ -312,6 +312,11 @@ pub fn interrupt(tick: bool) {
     end_of_interrupt();
 }
 
+/// Whether the local APICs run in x2APIC mode.
+pub fn x2apic() -> bool {
+    X2APIC.load(Relaxed)
+}
+
 pub fn end_of_interrupt() {
     write(0x0b0, 0);
 }

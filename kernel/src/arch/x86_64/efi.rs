@@ -94,7 +94,10 @@ pub(super) struct BootServices {
     unused0: [usize; 4],
     get_memory_map:
         unsafe extern "efiapi" fn(*mut usize, *mut u64, *mut usize, *mut usize, *mut u32) -> Status,
-    unused1: [usize; 21],
+    unused1: [usize; 11],
+    pub(super) handle_protocol:
+        unsafe extern "efiapi" fn(*mut c_void, *const Guid, *mut *mut c_void) -> Status,
+    unused1b: [usize; 9],
     exit_boot_services: unsafe extern "efiapi" fn(*mut c_void, usize) -> Status,
     unused2: [usize; 2],
     set_watchdog_timer: unsafe extern "efiapi" fn(usize, u64, usize, *const u16) -> Status,
@@ -296,6 +299,8 @@ extern "efiapi" fn efi_main(image: *mut c_void, table: *mut SystemTable) -> Stat
         // Random bytes and the time, which only boot services give
         // (docs/entropy-and-time.md).
         super::firmware::collect(services, (*table).runtime_services.cast());
+        // The boot options, which only the firmware's file system gives.
+        super::options::collect(image, services);
         exit_boot_services(image, services);
     }
     // SAFETY: the firmware no longer runs the machine. Interrupts stay off, and
