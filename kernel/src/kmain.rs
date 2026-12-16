@@ -35,7 +35,7 @@ mod programs {
     pub const IMAGES: [(&str, &[u8]); 1] = [("scale", program!("scale"))];
     /// The tests' programs.
     #[cfg(not(any(feature = "shell", feature = "scale")))]
-    pub const IMAGES: [(&str, &[u8]); 15] = [
+    pub const IMAGES: [(&str, &[u8]); 16] = [
         ("producer", program!("producer")),
         ("consumer", program!("consumer")),
         ("spinner", program!("spinner")),
@@ -51,6 +51,7 @@ mod programs {
         ("lazy", program!("lazy")),
         ("stubborn", program!("stubborn")),
         ("random", program!("random")),
+        ("large", program!("large")),
     ];
     /// The console, the shell and what it can run (docs/terminal.md). The
     /// root task starts the shell when there is one.

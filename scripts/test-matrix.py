@@ -807,11 +807,32 @@ def check_services(text, machine, window):
     return problems
 
 
+def check_large(text, cores, ram):
+    """The `large` program (docs/limits.md 4.4 step 3): one memory object of a
+    quarter of the machine's free memory, made, mapped, shared, freed in
+    steps while another thread runs, a domain ended holding it, its budget run
+    to its edge and then destroyed with such an object mapped."""
+    problems = []
+    made = re.search(r"large: (\d+) pages \((\d+) MiB\) in one object: made in", text)
+    # A quarter of what is free: at least a fifth of the RAM less what the
+    # kernel and the firmware keep (`check_memory`), so 3 GiB of 16.
+    least = (ram - min(ram // 16, 256) - max(ram // 50, 80)) // 5
+    if not made or int(made.group(2)) < least:
+        problems.append(f"no memory object of {least} MiB or more was made")
+    # A second thread ran while the first was freeing: on another core it
+    # certainly counted; on one core only if the free outlasted a time slice.
+    counted = re.search(r"large: freed in steps in \d+ ms while another thread counted to (\d+)", text)
+    if not counted or (cores > 1 and int(counted.group(1)) == 0):
+        problems.append("nothing else ran while a large object was freed")
+    return problems
+
+
 def check(text, cores, arm=False, machine=None, window=None):
     """Returns a list of problems; empty means it passed."""
     problems = []
     if machine:
         problems += check_services(text, machine, window)
+        problems += check_large(text, cores, machine["ram"])
     if PANIC.search(text):
         line = PANIC.search(text).group(0)
         problems.append(f"saw '{line}'")
@@ -869,6 +890,14 @@ def check(text, cores, arm=False, machine=None, window=None):
         # took comes back.
         "[kernel] stubborn destroyed with its budget",
         "root: destroyed a child that would not exit; its 256 pages came back",
+        # One object of a quarter of the machine's memory (`check_large`).
+        "large: shared with a child domain; unmapped here in ",
+        "[kernel] sharer ended by another",
+        "large: the child ended holding it; all ",
+        "made and mapped again, every page cleared",
+        "large: the budget run to its edge: ",
+        "[kernel] large destroyed with its budget",
+        "root: destroyed the budget of a domain with ",
         "teardown: ",
         # REVOKE of more copies than one hold of the lock deletes, preempted.
         "root: revoked 20 copies of a capability",

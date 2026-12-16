@@ -10,7 +10,8 @@
 //!
 //! A budget counts one thing: its **pages**, what it may have the kernel use
 //! for it, whether the frame is one a program maps or one the kernel uses for
-//! the program (a chunk, a page table, a memory object's page list). The kernel
+//! the program (a chunk, a page table, the tree that lists a memory object's
+//! pages). The kernel
 //! pool is only where such a frame comes from first: when it is empty a kernel
 //! object takes a frame of sandbox memory and maps it (`frames`,
 //! `docs/limits.md` section 3). So the frames held for a budget, of either
@@ -77,6 +78,29 @@
 //! does, short of never reusing the memory), and nothing here looks things up
 //! that way.
 //!
+//! # Memory being freed (`docs/limits.md` 4.4 step 3)
+//!
+//! A memory object has any number of pages (`frames::PageTree`), and no hold
+//! of a lock may free more than a bounded number of them. So when the last
+//! reference to one goes, its *identity* goes at once, as for any object (its
+//! place is free, no id finds it), but a tree of more than one level is not
+//! freed: it is put last on its budget's list of trees **being freed**
+//! (`release_noting`, `enqueue`), still charged, holding the reference to
+//! the budget that the object's chunk held for it. The kernel's own memory
+//! has a list of its own. A list is first in, first out; each tree on it has
+//! a ticket, from a counter that only grows, and `Owed` (a budget and a
+//! ticket) is how a caller says "what I left there": `owed` is true while a
+//! tree with that ticket or an earlier one is listed. `free_step` takes up
+//! to so many pages off the end of the first tree, frees them and then
+//! refunds them, and takes the tree off when it is empty. The list is linked
+//! through three words of each tree's root, so listing a tree allocates
+//! nothing and cannot fail. Who calls `free_step`, and when, is the
+//! scheduler's business (`scheduler/mapping.rs` `drain`).
+//!
+//! A budget with a list is not whole (`left < total`) and is referred to by
+//! its trees, so it is not destroyed with a list: `DESTROY` frees the list
+//! first, a step at a time.
+//!
 //! # Concurrency (`docs/locking.md` 3.2)
 //!
 //! Some calls hold the world lock only shared, so several cores are in here at
@@ -92,7 +116,13 @@
 //!   most one is held, nothing ranked is taken under it (the rank checker sees
 //!   to both), and each hold is a constant: a charge, a place in a chunk, at
 //!   most with the one new chunk that takes, or a removal. No frames of an
-//!   object are zeroed or freed under it.
+//!   object are zeroed or freed under it. Its list of trees being freed is
+//!   under it too: a tree is linked in or out in a constant (`enqueue`,
+//!   which a shared section may do). `free_step`, which only exclusive
+//!   holders of the world lock call, reads which tree is first under it,
+//!   frees from that tree with no budget lock held (nobody else frees while
+//!   the world is held exclusively, and nobody queues), and unlinks the
+//!   tree under it when no page is left.
 //! * **A place in a chunk** is written only while its bit in the chunk's
 //!   `occupied` is clear, under the owner's lock, and read only once the bit is
 //!   seen set; it is set after the entry is written.

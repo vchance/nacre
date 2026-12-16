@@ -19,9 +19,11 @@
 //! over a whole walk each link is followed about once. Deleting it repoints
 //! its neighbours (it has no children), looks at every
 //! thread, wakes at most every thread, and may let go of one object. Removing
-//! a mapping (the head of one of the leaf's two rings, `mapping.rs`) is at most `PageList::MAX` pages and one shootdown, and a batch
-//! ends once it has unmapped that many; a mapping of device memory, which may be
-//! larger, ends it.
+//! a mapping (the head of one of the leaf's two rings, `mapping.rs`) is one
+//! shootdown, and a batch unmaps at most `UNMAP_PAGES` pages: a mapping
+//! larger than what is left of that, of memory or of a device, is unmapped
+//! in part from its end and is the head of its ring again for the next
+//! batch.
 //!
 //! # Why it gets to the end
 //!

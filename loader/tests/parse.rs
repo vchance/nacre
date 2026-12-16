@@ -18,10 +18,10 @@ fn the_limits_are_the_kernels() {
     assert_eq!(L.user_base, nacre_core::space::USER_BASE as u64);
     assert_eq!(L.user_end, nacre_core::space::USER_END as u64);
     assert_eq!(PAGE, nacre_core::mm::PAGE as u64);
-    assert_eq!(
-        loader::MAX_OBJECT_PAGES,
-        nacre_core::frames::PageList::<nacre_core::fake::Fake>::MAX as u64
-    );
+    // What one frame lists; the kernel gives far larger objects since ABI
+    // 3.1, which a plan does not ask for yet (`docs/limits.md` 4.4 step 4).
+    type Tree = nacre_core::frames::PageTree<nacre_core::fake::Fake>;
+    assert_eq!(loader::MAX_OBJECT_PAGES, Tree::capacity(1, Tree::FAN_LOG) as u64);
 }
 
 #[test]

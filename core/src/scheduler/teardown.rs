@@ -7,7 +7,9 @@
 //! which is let go between them. A step is one of, in this order of preference:
 //! end one domain the subtree pays for; stop one thread it pays for; destroy one
 //! device a domain of the subtree made; destroy one object, deepest budget
-//! first, or remove one mapping of it. Nothing is remembered between steps but
+//! first, or unmap a hold's pages of one mapping of it; free a hold's pages
+//! of memory a budget of the subtree has **being freed** (`object.rs`), which
+//! comes before the budget itself can go. Nothing is remembered between steps but
 //! the budget's `dying` mark: each step looks at what is left, so any holder of
 //! `DESTROY` can carry on from where another stopped, and two can work at once.
 //! An `ALLOCATE` whose core is zeroing frames with no lock held cannot be taken
@@ -20,10 +22,12 @@
 //! at most `MAX_THREADS` threads, `cap::SLOTS` capabilities (each deletion
 //! hands its children in the derivation tree to its parent, at most `PLACES` of
 //! them; one with mappings is left being deleted for the steps that free the
-//! domain); removing a mapping is at most `PageList::MAX` pages (16 384 for
-//! device memory), found by the object's ring of records; destroying an
-//! object looks at every table's every slot and every thread, and frees at
-//! most `PageList::MAX` pages. Finding
+//! domain); a step at a mapping unmaps at most `UNMAP_PAGES` pages of it,
+//! found by the object's ring of records, whatever its size and whether it
+//! is memory or a device's; destroying an object looks at every table's every
+//! slot and every thread, and frees at most 513 frames (a memory object of
+//! more than 512 pages is left being freed, and later steps free it
+//! `UNMAP_PAGES` pages each). Finding
 //! the next object follows budgets down at most `abi::budget::MAX_DEPTH` levels,
 //! taking the first object in the first chunk, and skips only what a domain or
 //! thread still being ended holds, of which there are at most `MAX_DOMAINS`

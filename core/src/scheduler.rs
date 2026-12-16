@@ -3168,9 +3168,10 @@ impl<H: Host> Locked<'_, '_, H> {
     /// domain held (`docs/limits.md` 4.3, 4.4):
     ///
     /// 1. its mappings (what others mapped into it, and what its image and
-    ///    stack were loaded into): no more is begun in this step once
-    ///    `PageList::MAX` pages are unmapped, so under twice that in all, or
-    ///    one mapping of device memory;
+    ///    stack were loaded into) and then its capabilities: at most
+    ///    `UNMAP_PAGES` pages unmapped or freed in this step, a mapping or
+    ///    memory object larger than what is left of that being taken up
+    ///    again by the next step (`Record::mapped`, `DomainState::owed`);
     /// 2. its page tables, `Global::table_step` entries looked at and tables
     ///    freed (`TABLE_STEP`: 2 048 and 128, within three), each given back
     ///    to its budget at once;

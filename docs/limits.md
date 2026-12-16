@@ -1,7 +1,7 @@
 # Removing the fixed table limits
 
-Status: L1 and steps 1 and 2 of L2 are built (sections 3, 4.3, 4.4); the
-rest is a proposal. The owner's requirement: a real operating
+Status: L1 and steps 1 to 3 of L2 are built (sections 3, 4.3, 4.4: a memory
+object has any size, ABI 3.1); the rest is a proposal. The owner's requirement: a real operating
 system cannot have fixed table limits. Numbers marked *estimate* are derived,
 not measured. Claims about other systems that were not checked are marked
 **(unverified)**.
@@ -275,7 +275,7 @@ section 7 states, because the fixed sizes *were* the bounds of the holds:
 `MAX_FRAMES` (128) bounded the end of an address space, `MAX_MAPPINGS` (16)
 bounded a domain's end and a `DELETE`, `PageList::MAX` (512) bounds a free and
 a `MAP`. So the pieces go together, in this order, each with its tests.
-Steps 1 and 2 are built (4.3, and below); 3 and 4 are not.
+Steps 1 to 3 are built (4.3, and below); 4 is not.
 
 1. **Built.** Address-space tables counted, not listed (`core/src/space.rs`):
    freed by walking the tables with a cursor, so a domain's end is stepped.
@@ -284,8 +284,9 @@ Steps 1 and 2 are built (4.3, and below); 3 and 4 are not.
 2. **Built.** Mapping records paid by the domain's budget, on rings
    (`core/src/records.rs`, `core/src/scheduler/mapping.rs`); `DELETE` in
    steps with a "being deleted" capability. See "Step 2 as built" below.
-3. List trees and the stepped free, `MAP`, `MAP_INTO`, unmap and `sync_code`
-   with "being freed" objects and a recorded mapping progress.
+3. **Built (ABI 3.1).** List trees and the stepped free, `MAP`, `MAP_INTO`,
+   unmap and `sync_code`, with memory "being freed" and a recorded mapping
+   progress. See "Step 3: the design" and "Step 3 as built" below.
 4. `loader` (16 segments, 2 MiB steps), `user/src/heap.rs` and the image limit
    follow once the kernel accepts what they ask for (a bigger `ALLOCATE`, a
    `MAP` that can answer `GONE` half way).
@@ -362,9 +363,15 @@ the list.
    pages are back in the budget, as they always were.
 2. **`DESTROY`** of the budget or one above it: a step of it frees a step of
    a list in the subtree, before the budget itself can go.
-3. **A domain's end**, for its own budget's list as it stood when the domain
-   ended: so a parent that ends a child and waits finds the child's budget
-   whole even if a thread of the child died in the middle of a free.
+3. **A domain's end**, for its own budget's list as it stands when the
+   domain's mappings and capabilities are gone (every thread of the domain
+   has stopped by then, so whatever one of them was freeing, or allocating,
+   is on the list): up to the newest ticket of that moment, once. So a
+   parent that ends a child and waits finds the child's budget whole even if
+   a thread of the child died in the middle of a free. (As first written
+   this read "as it stood when the domain ended"; a thread ended half way
+   through an `ALLOCATE` queues its tree after that, so the list is read
+   last.)
 4. **`ALLOCATE`**, when the budget cannot pay and has a list: it frees up to
    the newest ticket and tries once more (`Work::Reclaim`). So memory that a
    stopped thread left being freed is recovered by whoever next needs it.
@@ -442,6 +449,85 @@ pages in at most 16 mappings; a free step 512 pages and at most 3 list
 frames; queuing a tree a constant; `ALLOCATE` unchanged (16 pages zeroed with
 no lock). Under `docs/queue.md` each is a request like any other: nothing is
 held between holds but the record's count, the list and the thread's `Work`.
+
+#### Step 3 as built (2026-12-15)
+
+Built as designed above, with the one correction marked there (a domain's
+end reads its budget's list last). ABI 3.1 (`abi/CHANGELOG.md`): `ALLOCATE`
+takes up to `MEMORY_PAGES_MAX` = 133 431 296 pages; `abi::memory_cost` says
+what an object costs.
+
+| Piece | Where |
+|---|---|
+| The tree: `PageTree`, levels from the size, `extend`, `free(most)`, the three kept words of a root | `core/src/frames.rs` |
+| Being freed: `release_noting`, `enqueue`, `Owed`, `owed`, `free_step`, a budget's `freeing` word | `core/src/object.rs` |
+| Mapping progress: `Record::{pages, mapped, maker}` (a record is still 80 bytes, 50 a page) | `core/src/records.rs` |
+| `MAP` in steps (`map_begin`, `continue_map`, `Work::Map`), `disown`, unmapping within an `Allowance` of pages, `drain`, `Work::Free` | `core/src/scheduler/mapping.rs` |
+| `ALLOCATE` of any size, a refused one freed in steps, `Work::Reclaim` | `core/src/scheduler/allocate.rs` |
+| `DESTROY`'s step at a list (`Victim::Freeing`), `Work::Reply` | `core/src/scheduler/teardown.rs` |
+| A domain's end: large memory left to its steps, `DomainState::{owed, swept}` | `core/src/scheduler.rs` |
+
+**Accounting (review 11.2).** The limit raised is the size of an object. Its
+cost, pages and every frame of the tree, is charged whole to the budget
+before the first frame is taken, as before; a tree being freed stays charged
+frame for frame until each is free (`Rig::check`, and the fuzzer's, hold
+with trees on lists: the frames in use are exactly what budgets are charged).
+A mapping of any size costs its page tables and its record's page, from the
+budget of the domain mapped into, as before.
+
+**What is not as one might expect.**
+
+- Page tables made for a mapping stay with the domain until it ends, as
+  before; a program that maps 4 GiB once keeps about 2 050 pages of tables.
+- The one-level tree (512 pages or fewer) is freed in the hold that drops
+  it, as before, and such an object costs what it did: nothing changes for
+  small objects but the name of the type.
+- A hold that removes 16 mappings may release 16 small objects (16 x 513
+  frames marked free). That was so at step 2; the allowance counts pages
+  unmapped and pages of *large* trees freed, not these.
+- The gap stated in the design stands: memory left being freed by a thread
+  that was stopped is recovered by `ALLOCATE`, `DESTROY` or a domain's end,
+  and by no other call that charges the budget.
+- `g.queued` (what the last release in a hold left being freed) holds one
+  `Owed`. Every path that can drop the last reference to large memory looks
+  at it after each release (a `DELETE`'s mappings are all of one object; the
+  steps of a domain's end take one record or capability at a time), so one
+  is enough; a path added later that releases two large objects of different
+  budgets in one hold would have to do the same.
+
+**Tests.** `core/src/tests/large.rs` (13 tests: cost, the per-hold counts of
+`MAP`, unmapping and freeing, `GONE` half way for `DELETE`, `REVOKE`, a
+domain's end and `DESTROY`, a `MAP` refused half way, a stopped thread's
+leftover recovered by `ALLOCATE`, an allocation dropped half way, a domain
+and a budget ended with large memory, and a property test of mapping
+progress against a model with random step sizes); `core/src/tests/frames.rs`
+(a property test of trees of 1 to 3 levels against a list of pages, with
+frames of 8, 16 and 32 entries, steps, listing and running out of memory;
+the interface's `memory_cost` against the kernel's); eight loom models
+(`loom_a_map_in_steps_racing_*`, `loom_a_map_into_in_steps_racing_*`,
+`loom_the_steps_that_free_an_object_*`: a `MAP` step against `DELETE`,
+`REVOKE`, a domain's end and `DESTROY`; a free step against `MAP_INTO`,
+against `DESTROY` and against an `ALLOCATE` that reclaims; each asserts that
+some interleaving cut the call half way); the system-call fuzzer with frames
+of 8 entries, 2 pages mapped and 3 unmapped or freed a hold; and the `large`
+program on every machine of the matrix (below).
+
+**On the machines** (`user/src/bin/large.rs`, started by `root` on a budget
+that pays for one object of a quarter of the machine's free memory and the
+tables of two mappings of it; `scripts/test-matrix.py` `check_large`). On a
+16 GiB machine that is one object of 4 GiB, a tree of three levels; on the
+128 MiB machine, 25 MiB and two levels. The program makes the object, maps it
+and writes a word to about 4 000 of its pages and reads them back; shares it
+with a child domain (a capability and a mapping); deletes its own
+capability, which unmaps it here in steps; is refused the same again (the
+child holds the pages); ends the child, which holds the last reference,
+mapped, and allocates the same size as soon as the kernel has freed it in
+steps; deletes that, the last capability, with a second thread counting
+meanwhile; allocates and maps again and finds every page cleared; runs its
+budget to its edge (it is refused the same again, takes smaller and smaller
+objects until one page is refused); and is then destroyed with its budget,
+two threads running and 4 GiB mapped, after which `root` finds every page of
+the budget back.
 
 #### Step 2 as built (2026-12-15)
 

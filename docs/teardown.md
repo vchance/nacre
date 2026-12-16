@@ -128,11 +128,18 @@ The calling thread does the work without returning to its program. Each step
 runs under the global lock with every table, and does one of: end one domain
 (at most 64 threads and 32 capabilities, as `DOMAIN_END`) or take one step of
 freeing a domain that has ended (see below); stop one thread; destroy one
-device; remove one mapping (the first on the object's ring of mapping
-records, in whatever domain: nothing is searched); drop an `ALLOCATE` half made from a budget that goes
-(docs/realtime.md); or destroy one object (a sweep of 512 slots, at
-most 64 wake-ups, at most 512 frames). Finding the object descends at most 16
-budgets. No cursor is kept: a step looks at what is left, so a `DESTROY` of
+device; unmap at most 512 pages of one mapping (the first on the object's
+ring of mapping records, in whatever domain: nothing is searched; a larger
+mapping is the first again for the next step); drop an `ALLOCATE` half made
+from a budget that goes (docs/realtime.md); destroy one object (a sweep of
+512 slots, at most 64 wake-ups, at most 513 frames); or free at most 512
+pages of memory that a budget of the subtree has **being freed**. A memory
+object of more than 512 pages is not freed by the step that destroys it, nor
+is a half-made allocation of that size: its tree of pages is left on its
+budget's list of memory being freed (docs/limits.md 4.4 step 3), and the
+budget, which the tree refers to and which is not whole while it is charged
+for it, goes only after later steps have freed the list. Finding the object
+descends at most 16 budgets. No cursor is kept: a step looks at what is left, so a `DESTROY` of
 the same budget, by anyone with the right, carries on from where one stopped,
 and two may work at once; all are answered when the budget goes.
 
