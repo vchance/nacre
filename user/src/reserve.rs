@@ -128,6 +128,7 @@ fn test() -> Result<(), Error> {
     for slot in [context, below, over, done[0], done[1], stacks] {
         delete(slot)?;
     }
+    println!("reserve: unbound, its thread ran on and ended");
     Ok(())
 }
 

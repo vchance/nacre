@@ -1025,6 +1025,7 @@ def check(text, cores, arm=False, machine=None, window=None):
         # Admission (7b): refused by the core's test, and by the share.
         "reserve: a budget its core cannot keep and one beyond the share were refused",
         "reserve: a lower thread ran beside a higher one that never waits",
+        "reserve: unbound, its thread ran on and ended",
         "reserve: a budget of 2 ms in 20 ms ran out 3 times and came back",
         "[kernel] root exited",
         "all programs done, kernel still running",

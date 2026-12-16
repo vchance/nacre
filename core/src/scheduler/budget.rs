@@ -209,7 +209,9 @@ impl<H: Host> Scheduler<H> {
             let mut account = self.account(t);
             let before = account.totals().misses;
             let result = f(&mut account);
-            (result, account.totals().misses - before)
+            // Nothing new if `f` took the account away (an unbind): its
+            // counts start again, below what they were.
+            (result, account.totals().misses.saturating_sub(before))
         };
         self.metrics.budget_events(H::core(), 0, missed, 0);
         result
