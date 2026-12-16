@@ -80,7 +80,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        target: [console, dmar, elf, loader, pci, ring, syscall]
+        target: [console, dmar, elf, fs, loader, pci, ring, syscall]
     env:
       FUZZ_SECONDS: ${{ github.event.inputs.fuzz_seconds || '300' }}
     steps:
