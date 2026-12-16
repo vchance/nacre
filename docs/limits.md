@@ -824,6 +824,26 @@ No global table of anything.
 | TLB tag = domain + 1 (8-bit ASIDs on Arm, 255) | tags handed out per generation and recycled, flushing when they run out; 16-bit where the CPU has them | constant |
 | Shootdown sets, port bitmap, metric counters in arrays | in the domain and thread records; the metrics page layout changes, so do this before docs/metrics.md step 2 | |
 
+**Waiters and timer entries are of two kinds** (added 2026-12-16, for
+`docs/queue.md` sections 11 and 19; that note is a proposal, and this
+paragraph binds L4 only if it is accepted). Stage Q3 of the queue parks
+requests, so L4's lists must not be written for threads alone:
+
+- A notification has two waiter lists, thread records and queue records,
+  each resumable with a fixed number a hold. A signal serves the threads
+  first. The link node (next, previous, mask) is one type, embedded in a
+  thread record and in a queue's in-flight record.
+- The timer tree takes entries of two kinds: a thread's and a queue's (one a
+  queue, whatever its requests). A pass takes a fixed number, threads' first.
+- A budget has a list of half-made allocations and a list of those
+  destroying it, through the same records, in place of the scans of every
+  thread's `making` and `work`.
+- "Before a thread is freed it is unlinked from every queue" holds for a
+  queue's records and its timer entry too, before the queue is freed.
+- The rows above that say "a bounded number a hold" count records as
+  entries. By the queue's rules a thread brings at most one record beside
+  itself to any one object.
+
 **The lock of every table.** The exclusive mode of docs/locking.md takes every
 table, one guard a domain. That cannot survive unlimited domains, and its
 section 5 says so. The IPC path has to take the world's shared mark instead,
