@@ -835,6 +835,10 @@ requests, so L4's lists must not be written for threads alone:
   thread record and in a queue's in-flight record.
 - The timer tree takes entries of two kinds: a thread's and a queue's (one a
   queue, whatever its requests). A pass takes a fixed number, threads' first.
+- A notification that an interrupt is bound to has no queue records (the
+  queue's rule P8, owner decision 12i.3 of 2026-12-16): an interrupt's
+  delivery walks thread waiters only, so its walk is L4's walk for threads
+  and nothing more.
 - A budget has a list of half-made allocations and a list of those
   destroying it, through the same records, in place of the scans of every
   thread's `making` and `work`.
