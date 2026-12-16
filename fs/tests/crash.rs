@@ -1,0 +1,604 @@
+//! Power cuts (`docs/filesystem-format.md` 11, oracle 2).
+//!
+//! A scenario runs on a device that logs every request, with the reference
+//! model beside it; the model is saved at every acknowledged checkpoint with
+//! the length of the log at that moment. Then, for EVERY prefix of the log,
+//! the disks a power cut could have left are built: the writes no flush
+//! covered all kept, all lost, each one lost alone, each one kept alone,
+//! every subset when they are few, random subsets when they are many, and
+//! the write in flight torn at sector boundaries from either end or turned
+//! partly to noise. Every such disk must
+//!
+//! 1. open,
+//! 2. pass the checker,
+//! 3. hold exactly the model's state at the last acknowledged checkpoint or
+//!    at the one that was being made: the head, every kept commit and the
+//!    pins. Nothing acknowledged is missing, and nothing is half there,
+//! 4. take further writes: a sample is written to, checked and reopened,
+//!    and a sample of those is cut again while that write runs.
+//!
+//! The default depth keeps `cargo host-test` short. `NACRE_FS_CRASH=full`
+//! removes the bounds; `the_long_run` (ignored) adds random scenarios.
+
+mod common;
+
+use std::collections::BTreeSet;
+
+use common::world::{End, Probe, Step, World, step};
+use common::{options, pattern, same, sound, stamp};
+use nacre_fs::device::{BLOCK, Event, Fate, SECTOR, crash_image, unflushed};
+use nacre_fs::model::{Model, Op};
+use nacre_fs::*;
+use proptest::strategy::{Strategy, ValueTree};
+use proptest::test_runner::{Config, RngAlgorithm, TestRng, TestRunner};
+
+/// How far to go.
+#[derive(Clone, Copy)]
+struct Depth {
+    /// Every subset of the pending writes when there are at most this many.
+    subsets: usize,
+    /// Otherwise: at most this many "lost alone" and "kept alone" each.
+    singles: usize,
+    /// And this many random fates.
+    random: u64,
+    /// A torn write is tried at every sector boundary when it has at most
+    /// this many sectors, and at this many boundaries otherwise.
+    tears: usize,
+    /// One recovered disk in this many is written to again; 0 for none.
+    again: u64,
+    /// One of those in this many is cut again during that write.
+    twice: u64,
+}
+
+impl Depth {
+    const QUICK: Depth = Depth {
+        subsets: 3,
+        singles: 2,
+        random: 2,
+        tears: 3,
+        again: 67,
+        twice: 4,
+    };
+    const FULL: Depth = Depth {
+        subsets: 10,
+        singles: usize::MAX,
+        random: 48,
+        tears: usize::MAX,
+        again: 1,
+        twice: 5,
+    };
+    /// For the second cut: prefixes, with everything pending kept or lost.
+    const INNER: Depth = Depth {
+        subsets: 0,
+        singles: 0,
+        random: 1,
+        tears: 0,
+        again: 0,
+        twice: 0,
+    };
+
+    fn chosen() -> Depth {
+        match std::env::var("NACRE_FS_CRASH").as_deref() {
+            Ok("full") => Depth::FULL,
+            _ => Depth::QUICK,
+        }
+    }
+}
+
+#[derive(Default, Debug)]
+struct Stats {
+    scenarios: u64,
+    /// Prefixes of a log: moments the power was cut.
+    points: u64,
+    /// Disks built, opened, checked and compared.
+    images: u64,
+    /// Of those, how many held the checkpoint that was in the making.
+    newer: u64,
+    /// Disks written to again after recovery.
+    again: u64,
+    /// Disks of the second cut.
+    twice: u64,
+    /// The most writes one cut had to decide about.
+    widest: usize,
+}
+
+/// A scenario that ran: what the device held before, what it was asked, and
+/// the model at each acknowledged checkpoint.
+struct Run {
+    name: String,
+    base: Vec<u8>,
+    log: Vec<Event>,
+    snapshots: Vec<(usize, Model)>,
+}
+
+fn mix(mut x: u64) -> u64 {
+    x = x.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    x ^ (x >> 31)
+}
+
+/// What happens to the writes no flush covered.
+#[derive(Clone, Copy, Debug)]
+enum Pending {
+    Kept,
+    Lost,
+    LostAlone(usize),
+    KeptAlone(usize),
+    /// Bit `j` set: the `j`th pending write arrived.
+    Subset(u64),
+    /// Each kept, lost or torn by the seed.
+    Random(u64),
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Cut {
+    pending: Pending,
+    flight: Fate,
+}
+
+fn sectors(event: Option<&Event>) -> usize {
+    match event {
+        Some(Event::Write { data, .. }) => data.len() / SECTOR,
+        _ => 0,
+    }
+}
+
+/// The cuts to try at one point.
+fn cuts(window: &[Event], upto: usize, depth: &Depth, salt: u64) -> Vec<Cut> {
+    let pending = unflushed(window, upto);
+    let n = pending.len();
+    let flight = sectors(window.get(upto));
+    let mut out = vec![Cut { pending: Pending::Kept, flight: Fate::Lost }];
+    if n > 0 {
+        out.push(Cut { pending: Pending::Lost, flight: Fate::Lost });
+    }
+    if 0 < n && n <= depth.subsets {
+        for mask in 1..(1u64 << n) - 1 {
+            out.push(Cut { pending: Pending::Subset(mask), flight: Fate::Lost });
+        }
+    } else if n > 1 {
+        let stride = n.div_ceil(depth.singles.max(1)).max(1);
+        if depth.singles > 0 {
+            for j in (0..n).step_by(stride) {
+                out.push(Cut { pending: Pending::LostAlone(j), flight: Fate::Lost });
+                out.push(Cut { pending: Pending::KeptAlone(n - 1 - j), flight: Fate::Lost });
+            }
+        }
+    }
+    if n > depth.subsets {
+        for seed in 0..depth.random {
+            out.push(Cut { pending: Pending::Random(mix(salt ^ seed)), flight: Fate::Lost });
+        }
+    }
+    if flight > 0 {
+        // The write in flight arrived and those before it did not.
+        if n > 0 {
+            out.push(Cut { pending: Pending::Lost, flight: Fate::Kept });
+        }
+        let tears: Vec<usize> = if flight - 1 <= depth.tears {
+            (1..flight).collect()
+        } else {
+            (0..depth.tears).map(|i| 1 + (mix(salt ^ i as u64) as usize) % (flight - 1)).collect()
+        };
+        for count in tears {
+            out.push(Cut { pending: Pending::Kept, flight: Fate::Prefix(count) });
+            out.push(Cut { pending: Pending::Kept, flight: Fate::Suffix(count) });
+        }
+        for seed in 0..depth.random.max(1) {
+            let seed = mix(salt ^ seed ^ 0xfeed);
+            out.push(Cut { pending: Pending::Kept, flight: Fate::Mixed(seed) });
+            if n > 0 {
+                out.push(Cut { pending: Pending::Random(seed), flight: Fate::Mixed(seed) });
+            }
+        }
+    }
+    out
+}
+
+fn image_of(stable: &[u8], window: &[Event], upto: usize, cut: Cut) -> Vec<u8> {
+    let pending = unflushed(window, upto);
+    crash_image(stable, window, upto, &mut |at| {
+        if at == upto {
+            return cut.flight;
+        }
+        let j = pending.binary_search(&at).unwrap();
+        let kept = |yes: bool| if yes { Fate::Kept } else { Fate::Lost };
+        match cut.pending {
+            Pending::Kept => Fate::Kept,
+            Pending::Lost => Fate::Lost,
+            Pending::LostAlone(one) => kept(j != one),
+            Pending::KeptAlone(one) => kept(j == one),
+            Pending::Subset(mask) => kept(mask >> j & 1 == 1),
+            Pending::Random(seed) => {
+                let roll = mix(seed ^ (j as u64) << 20);
+                match roll % 8 {
+                    0..=2 => Fate::Kept,
+                    3..=5 => Fate::Lost,
+                    6 => Fate::Prefix(1 + (roll >> 8) as usize % sectors(window.get(at)).max(2)),
+                    _ => Fate::Mixed(roll),
+                }
+            }
+        }
+    })
+}
+
+/// Opens a disk a cut left and says which of `allowed` it holds.
+fn recovered(image: Vec<u8>, allowed: &[&Model]) -> Result<(Fs<MemDevice>, usize), String> {
+    let mut fs = Fs::open(MemDevice::from_image(image), OpenOptions::default()).map_err(|e| format!("does not open: {e:?}"))?;
+    sound(&mut fs)?;
+    let mut said = Vec::new();
+    for (which, model) in allowed.iter().enumerate().rev() {
+        let mut model = (*model).clone();
+        model.crash();
+        match same(&mut fs, &model) {
+            Ok(()) => return Ok((fs, which)),
+            Err(why) => said.push(why),
+        }
+    }
+    Err(format!("holds none of the {} allowed states: {said:?}", allowed.len()))
+}
+
+/// What is done to a recovered disk to see that it still takes writes.
+fn afterwards(model: &Model) -> Vec<Step> {
+    let mut ops = vec![
+        Op::CreateFile { dir: String::new(), name: "after".into(), shift: 12 },
+        Op::Write { path: "after".into(), offset: 0, data: pattern(7, 9000) },
+    ];
+    // And change something that was there.
+    if let Some((path, _)) = model.tree().iter().find(|(_, e)| e.facts.kind == Kind::File) {
+        ops.push(Op::Write { path: path.clone(), offset: 10, data: pattern(8, 3000) });
+    }
+    vec![
+        Step::Txn(ops, End::Durable),
+        Step::Txn(vec![Op::Remove { dir: String::new(), name: "after".into() }], End::Atomic),
+        Step::Checkpoint,
+    ]
+}
+
+/// Runs `steps` on a logging device that holds `image`, whose state is
+/// `model`.
+fn continued(name: String, image: Vec<u8>, fua: bool, model: &Model, steps: &[Step]) -> Result<Run, String> {
+    let device = FaultDevice::from_image(image).with_fua(fua);
+    let base = device.base().to_vec();
+    let fs = Fs::open(device, OpenOptions::default()).map_err(|e| format!("{name}: open: {e:?}"))?;
+    let mut world = World::new(fs);
+    let mut model = model.clone();
+    model.crash();
+    world.model = model.clone();
+    world.durable = model.clone();
+    world.snapshots = vec![(world.fs().device().mark(), model)];
+    for step in steps.iter().chain([&Step::Checkpoint]) {
+        world.run(step).map_err(|e| format!("{name}: {step:?}: {e}"))?;
+    }
+    if world.reclaimed {
+        return Err(format!("{name}: the device is too small for the scenario"));
+    }
+    let snapshots = std::mem::take(&mut world.snapshots);
+    let mut fs = world.into_fs();
+    sound(&mut fs).map_err(|e| format!("{name}: at the end: {e}"))?;
+    let device = fs.into_device();
+    if device.overlaps != 0 {
+        return Err(format!("{name}: {} blocks were written twice between flushes", device.overlaps));
+    }
+    Ok(Run {
+        name,
+        base,
+        log: device.log().to_vec(),
+        snapshots,
+    })
+}
+
+/// Cuts the power at every point of `run`.
+fn explore(run: &Run, depth: &Depth, fua: bool, stats: &mut Stats) -> Result<(), String> {
+    let inner = depth.again == 0;
+    let mut stable = run.base.clone();
+    let mut start = 0;
+    let mut counter = 0u64;
+    for upto in 0..=run.log.len() {
+        let window = &run.log[start..];
+        let rel = upto - start;
+        let last = run.snapshots.iter().rposition(|(mark, _)| *mark <= upto).expect("a state before the first request");
+        let allowed: Vec<&Model> = run.snapshots[last..].iter().take(2).map(|(_, model)| model).collect();
+        let pending = unflushed(window, rel).len();
+        stats.widest = stats.widest.max(pending);
+        if inner {
+            stats.twice += 0;
+        } else {
+            stats.points += 1;
+        }
+        for cut in cuts(window, rel, depth, mix(upto as u64)) {
+            let image = image_of(&stable, window, rel, cut);
+            let context = |why: String| format!("{}: cut before request {upto} of {} ({pending} pending) {cut:?}: {why}", run.name, run.log.len());
+            let (fs, which) = recovered(image, &allowed).map_err(context)?;
+            if inner {
+                stats.twice += 1;
+            } else {
+                stats.images += 1;
+                stats.newer += which as u64;
+            }
+            counter += 1;
+            if depth.again != 0 && counter % depth.again == 0 {
+                // The recovered disk takes writes, and survives a second cut
+                // while it does.
+                stats.again += 1;
+                let image = fs.into_device().into_image();
+                let name = format!("{} then {cut:?} before {upto}, then", run.name);
+                let next = continued(name, image, fua, allowed[which], &afterwards(allowed[which])).map_err(context)?;
+                let mut end = next.snapshots.last().unwrap().1.clone();
+                end.crash();
+                let mut last = Fs::open(MemDevice::from_image(crash_image(&next.base, &next.log, next.log.len(), &mut |_| Fate::Kept)), OpenOptions { read_only: true, ..OpenOptions::default() })
+                    .map_err(|e| context(format!("after more writes: {e:?}")))?;
+                same(&mut last, &end).map_err(context)?;
+                sound(&mut last).map_err(context)?;
+                if depth.twice != 0 && stats.again % depth.twice == 0 {
+                    explore(&next, &Depth::INNER, fua, stats)?;
+                }
+            }
+        }
+        if run.log.get(upto) == Some(&Event::Flush) {
+            stable = crash_image(&stable, window, rel, &mut |_| Fate::Kept);
+            start = upto + 1;
+        }
+    }
+    Ok(())
+}
+
+fn formatted(blocks: u64) -> Vec<u8> {
+    Fs::format(MemDevice::new(blocks), options()).unwrap().into_device().into_image()
+}
+
+fn scenario(name: &str, blocks: u64, steps: &[Step], depth: &Depth, stats: &mut Stats) {
+    for fua in [true, false] {
+        let name = format!("{name} ({})", if fua { "FUA" } else { "no FUA" });
+        let run = continued(name, formatted(blocks), fua, &Model::new(), steps).unwrap_or_else(|e| panic!("{e}"));
+        explore(&run, depth, fua, stats).unwrap_or_else(|e| panic!("{e}"));
+        stats.scenarios += 1;
+    }
+}
+
+fn txn(ops: Vec<Op>) -> Step {
+    Step::Txn(ops, End::Durable)
+}
+
+fn quiet(ops: Vec<Op>) -> Step {
+    Step::Txn(ops, End::Atomic)
+}
+
+fn create(path: &str) -> Op {
+    let (dir, name) = path.rsplit_once('/').unwrap_or(("", path));
+    Op::CreateFile { dir: dir.into(), name: name.into(), shift: 12 }
+}
+
+fn write(path: &str, offset: u64, seed: u64, length: usize) -> Op {
+    Op::Write { path: path.into(), offset, data: pattern(seed, length) }
+}
+
+fn remove(path: &str) -> Op {
+    let (dir, name) = path.rsplit_once('/').unwrap_or(("", path));
+    Op::Remove { dir: dir.into(), name: name.into() }
+}
+
+/// Every kind of change, each in a durable transaction of its own or riding
+/// on a later checkpoint.
+fn everyday() -> Vec<Step> {
+    vec![
+        txn(vec![create("small"), write("small", 0, 1, 300)]),
+        txn(vec![Op::Mkdir { dir: String::new(), name: "d".into() }, create("d/chunked"), write("d/chunked", 0, 2, 40_000)]),
+        // Inline to chunked, and a hole.
+        txn(vec![write("small", 1000, 3, 5000), write("d/chunked", 100_000, 4, 5000)]),
+        quiet(vec![Op::SetAttr { path: "small".into(), name: "user.tag".into(), value: Some(pattern(5, 3000)) }]),
+        quiet(vec![Op::Link { file: "small".into(), dir: "d".into(), name: "alias".into() }]),
+        Step::Checkpoint,
+        // Overwrite in the middle of chunks; shrink; chunked to inline.
+        txn(vec![write("d/chunked", 6000, 6, 10_000), Op::Truncate { path: "small".into(), size: 100 }]),
+        txn(vec![Op::Rename { from: "d".into(), name: "chunked".into(), to: String::new(), to_name: "moved".into() }]),
+        // Replace a file by renaming over it; its blocks go to the dead list.
+        txn(vec![create("new"), write("new", 0, 7, 20_000), Op::Rename { from: String::new(), name: "new".into(), to: String::new(), to_name: "moved".into() }]),
+        txn(vec![remove("d/alias"), remove("d")]),
+        Step::Txn(vec![create("never"), write("never", 0, 8, 9000)], End::Abort),
+        txn(vec![Op::Truncate { path: "moved".into(), size: 0 }, remove("small")]),
+        Step::Checkpoint,
+    ]
+}
+
+/// Pins and dropped commits: blocks pass through the dead list, the waiting
+/// list and the free table and are written again.
+fn history() -> Vec<Step> {
+    let mut steps = vec![txn(vec![create("a"), write("a", 0, 1, 100_000), create("b"), write("b", 0, 2, 30_000)])];
+    for round in 0..14u64 {
+        steps.push(txn(vec![write("a", 0, 10 + round, 100_000)]));
+        match round {
+            1 => steps.push(Step::Pin(0, 1)),
+            3 => steps.push(txn(vec![remove("b")])),
+            5 => steps.push(Step::Unpin(0)),
+            _ => {}
+        }
+        // Drop the oldest commit that is not pinned (a pinned one answers
+        // PINNED and stays).
+        steps.push(Step::Drop(0));
+        steps.push(Step::Drop(1));
+    }
+    steps.push(Step::Checkpoint);
+    steps
+}
+
+/// More checkpoints than the ring has slots.
+fn around_the_ring() -> Vec<Step> {
+    let mut steps = vec![txn(vec![create("counter")])];
+    for round in 0..70u64 {
+        steps.push(txn(vec![write("counter", 0, round, 24)]));
+        if round % 3 == 0 {
+            steps.push(Step::Drop(0));
+        }
+    }
+    steps
+}
+
+/// A tree with interior nodes: hundreds of entries, removed again.
+fn many_files() -> Vec<Step> {
+    let mut steps = Vec::new();
+    for batch in 0..6u64 {
+        let mut ops = Vec::new();
+        for i in 0..90 {
+            let name = format!("f{batch}-{i}");
+            ops.push(create(&name));
+            ops.push(write(&name, 0, batch * 100 + i, 700));
+        }
+        steps.push(txn(ops));
+    }
+    steps.push(txn((0..90).map(|i| remove(&format!("f2-{i}"))).collect()));
+    steps.push(Step::Drop(0));
+    steps.push(txn((0..90).map(|i| remove(&format!("f4-{i}"))).collect()));
+    steps
+}
+
+/// Whether a scenario writes some block of the data area a second time.
+fn reuses(blocks: u64, steps: &[Step]) -> bool {
+    let run = continued("reuse".into(), formatted(blocks), true, &Model::new(), steps).unwrap();
+    let mut seen = BTreeSet::new();
+    let mut again = false;
+    for event in &run.log {
+        if let Event::Write { block, data, .. } = event {
+            for b in *block..*block + (data.len() / BLOCK) as u64 {
+                // Label and rings aside.
+                if (65..blocks - 65).contains(&b) {
+                    again |= !seen.insert(b);
+                }
+            }
+        }
+    }
+    again
+}
+
+#[test]
+fn everyday_changes() {
+    let mut stats = Stats::default();
+    scenario("everyday", 512, &everyday(), &Depth::chosen(), &mut stats);
+    println!("{stats:?}");
+}
+
+#[test]
+fn history_and_reuse() {
+    assert!(reuses(512, &history()), "the scenario must write freed blocks again");
+    let mut stats = Stats::default();
+    scenario("history", 512, &history(), &Depth::chosen(), &mut stats);
+    println!("{stats:?}");
+}
+
+#[test]
+fn around_the_ring_of_roots() {
+    let mut stats = Stats::default();
+    scenario("ring", 1024, &around_the_ring(), &Depth::chosen(), &mut stats);
+    println!("{stats:?}");
+}
+
+#[test]
+fn a_tree_with_levels() {
+    let mut stats = Stats::default();
+    scenario("many files", 1024, &many_files(), &Depth::chosen(), &mut stats);
+    println!("{stats:?}");
+}
+
+/// A power cut while a device is being formatted, over nothing and over an
+/// older pool: it opens as the new empty pool or it does not open; it never
+/// opens as anything else.
+#[test]
+fn during_format() {
+    let depth = Depth::chosen();
+    let mut old = Fs::format(
+        MemDevice::new(300),
+        FormatOptions { pool: *b"the pool before!", ..options() },
+    )
+    .unwrap();
+    common::with(&mut old, Durability::Durable, |fs, t| {
+        let root = fs.root();
+        let file = fs.create_file(t, &root, "old")?;
+        fs.write(t, &file, 0, &pattern(1, 50_000))
+    })
+    .unwrap();
+    let mut before = Model::new();
+    before.apply(&create("old")).unwrap();
+    before.apply(&write("old", 0, 1, 50_000)).unwrap();
+    before.checkpointed(2);
+    let old = old.into_device().into_image();
+    let empty = Model::new();
+    let (mut images, mut opened) = (0u64, 0u64);
+    for (base, fua) in [(vec![0u8; 300 * BLOCK], true), (vec![0u8; 300 * BLOCK], false), (old.clone(), true), (old, false)] {
+        let device = FaultDevice::from_image(base.clone()).with_fua(fua);
+        let device = Fs::format(device, options()).unwrap().into_device();
+        assert_eq!(device.overlaps, 0);
+        let log = device.log().to_vec();
+        let mut stable = base;
+        let mut start = 0;
+        for upto in 0..=log.len() {
+            let window = &log[start..];
+            let rel = upto - start;
+            for cut in cuts(window, rel, &depth, mix(upto as u64)) {
+                images += 1;
+                let image = image_of(&stable, window, rel, cut);
+                match Fs::open(MemDevice::from_image(image), OpenOptions::default()) {
+                    Err(_) => assert!(upto < log.len(), "a formatted device does not open"),
+                    Ok(mut fs) => {
+                        opened += 1;
+                        // The old pool, whole, as long as the format was not
+                        // acknowledged; or the new one, empty.
+                        let new = fs.info().pool == options().pool;
+                        assert!(new || upto < log.len(), "the old pool opened after the format");
+                        sound(&mut fs).unwrap_or_else(|e| panic!("cut before {upto} {cut:?}: {e}"));
+                        same(&mut fs, if new { &empty } else { &before }).unwrap_or_else(|e| panic!("cut before {upto} {cut:?}: {e}"));
+                    }
+                }
+            }
+            if log.get(upto) == Some(&Event::Flush) {
+                stable = crash_image(&stable, window, rel, &mut |_| Fate::Kept);
+                start = upto + 1;
+            }
+        }
+    }
+    println!("format: {images} images, {opened} opened");
+}
+
+/// Random scenarios, from the generator of the property tests.
+fn random_scenarios(count: u64, depth: &Depth, stats: &mut Stats) {
+    let mut skipped = 0;
+    for seed in 0..count {
+        let mut bytes = [0u8; 32];
+        bytes[..8].copy_from_slice(&mix(seed).to_le_bytes());
+        let mut runner = TestRunner::new_with_rng(Config::default(), TestRng::from_seed(RngAlgorithm::ChaCha, &bytes));
+        let steps = proptest::collection::vec(step(), 4..14).new_tree(&mut runner).unwrap().current();
+        let fua = seed % 2 == 0;
+        // A scenario that fills the device is not followed: the store then
+        // makes checkpoints the model does not see one by one.
+        match continued(format!("random {seed}"), formatted(1536), fua, &Model::new(), &steps) {
+            Ok(run) => {
+                explore(&run, depth, fua, stats).unwrap_or_else(|e| panic!("{e}\nsteps: {steps:#?}"));
+                stats.scenarios += 1;
+            }
+            Err(why) if why.contains("too small") => skipped += 1,
+            Err(why) => panic!("{why}\nsteps: {steps:#?}"),
+        }
+    }
+    println!("{skipped} random scenarios skipped");
+}
+
+#[test]
+fn random_changes() {
+    let mut stats = Stats::default();
+    let full = std::env::var("NACRE_FS_CRASH").as_deref() == Ok("full");
+    random_scenarios(if full { 40 } else { 6 }, &Depth::chosen(), &mut stats);
+    println!("{stats:?}");
+}
+
+/// `cargo test -p nacre-fs --test crash -- --ignored --nocapture`: many
+/// random scenarios at the quick depth. `NACRE_FS_CRASH_RUNS` sets how many.
+#[test]
+#[ignore = "minutes"]
+fn the_long_run() {
+    let count = std::env::var("NACRE_FS_CRASH_RUNS").ok().and_then(|s| s.parse().ok()).unwrap_or(400);
+    let mut stats = Stats::default();
+    let start = std::time::Instant::now();
+    random_scenarios(count, &Depth::QUICK, &mut stats);
+    println!("{stats:?} in {:?}", start.elapsed());
+    let _ = stamp(0);
+}

@@ -215,9 +215,16 @@ impl<D: BlockDevice> Fs<D> {
             return Err(Error::InvalidName);
         }
         let geo = Geometry::new(info.blocks).ok_or(Error::NoSpace)?;
-        // No root record of an earlier pool may survive: one with the same
-        // identifier would be taken for ours.
+        // In three steps, each flushed before the next, so that a power cut
+        // leaves the earlier pool whole, or nothing that opens, or the new
+        // pool: never the earlier pool at an older root. First the labels go;
+        // then every root record (one of an earlier pool with the same
+        // identifier would be taken for ours); then the new labels.
         let zeros = alloc::vec![0u8; SLOTS as usize * BLOCK];
+        for block in geo.labels() {
+            dev.write(block, &zeros[..BLOCK], false).map_err(Error::Device)?;
+        }
+        dev.flush().map_err(Error::Device)?;
         for ring in 0..2 {
             dev.write(geo.slot(ring, 0), &zeros, false).map_err(Error::Device)?;
         }
