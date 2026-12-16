@@ -118,8 +118,13 @@ system calls; `cargo test -p loader`) is the loading half of section 4:
   (pages, the bytes to copy and their offset, address, access), the stack's
   among them, with the entry point and first stack pointer. Access is
   read-only, read-write or read-execute. What a step does not copy is zero, as
-  `ALLOCATE` gives it. A segment or stack over 512 pages takes several
-  objects; a plan has at most 16, the mappings a domain holds.
+  `ALLOCATE` gives it. A segment or a stack is one object whatever its size,
+  and a plan has a step for each segment the image has: no table holds the
+  segments or the steps, they are read from the image as the plan is
+  performed (docs/limits.md 4.4 step 4; before it, objects of at most 512
+  pages and at most 16 of them). Loadable segments must come in ascending
+  order of address, as ELF has them, so that any number is checked in one
+  pass.
 - `execute(builder, plan, request)` performs it through the `Builder` trait:
   create the domain; for each step allocate, copy, map into the child and
   release; give the capabilities; create and start the thread. On failure it
@@ -247,8 +252,9 @@ The kernel starts one program, `root` (`user/src/bin/root.rs`), with
 
 The information is little-endian words: `MAGIC`; the address of a kernel
 function, for the intruder test; the number of images; then for each, its name
-(two words), its length in bytes and its slot. At most 16 images, each at most
-512 pages (2 MiB). Root has no console capability: `WRITE` needs none.
+(two words), its length in bytes and its slot. At most 16 images, each of any
+size (one memory object; `user::boot` keeps 1 GiB of addresses for each).
+Root has no console capability: `WRITE` needs none.
 Endpoints, notifications, reply objects and memory it makes from its budget.
 
 In a kernel built with the shell (`docs/terminal.md`) the images are others,

@@ -858,7 +858,11 @@ def check(text, cores, arm=False, machine=None, window=None):
         "[kernel] consumer killed: Memory { address: 400010000000",
         "[kernel] intruder killed",
         "[kernel] spinner exited",
-        "split budget enforced; objects paid for and given back; 8 MiB over the limit refused",
+        # The heap grows by one object of any size (docs/limits.md 4.4 step 4).
+        "reused after freeing; a block of 2800 KiB in one object; split budget enforced; ",
+        "objects paid for and given back; 8 MiB over the limit refused",
+        # A program whose image has a segment larger than 2 MiB.
+        "large: started from an image with a segment of 3 MiB, all of it here",
         # A domain with more page tables than one hold frees: ended, and
         # freed in steps by its own thread and by its budget's DESTROY.
         "heap: two domains of 41 page tables each ended and freed in steps",

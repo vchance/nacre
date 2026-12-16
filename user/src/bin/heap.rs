@@ -119,6 +119,21 @@ fn many_mappings() {
     );
 }
 
+/// How many slots of this program's table hold nothing: found by deriving
+/// the budget into every one that will take it, and deleting those again.
+fn free_slots() -> usize {
+    let mut made = [0u64; abi::SLOTS];
+    let mut count = 0;
+    while let Ok(slot) = derive(BUDGET, abi::rights::ALL, 0) {
+        made[count] = slot;
+        count += 1;
+    }
+    for &slot in &made[..count] {
+        delete(slot).expect("delete");
+    }
+    count
+}
+
 fn main(_: usize) {
     let numbers: Vec<u64> = (0..50_000).collect();
     assert_eq!(numbers.iter().sum::<u64>(), 50_000 * 49_999 / 2);
@@ -193,11 +208,20 @@ fn main(_: usize) {
     wide_domains();
     many_mappings();
 
+    // A block larger than 2 MiB, which was the most one memory object held
+    // and so the most the heap grew by at once: one object now.
+    let slots = free_slots();
+    let block = alloc::vec![3u8; 700 * 4096];
+    assert!(block.iter().step_by(4096).all(|&x| x == 3) && block[block.len() - 1] == 3);
+    assert_eq!(slots - free_slots(), 1, "the block took more than one memory object");
+    drop(block);
+
     let mut huge: Vec<u8> = Vec::new();
     let refused = huge.try_reserve_exact(8 << 20).is_err();
     println!(
         "heap: vectors, strings, a map and a 512 KiB block all fine; {} KiB mapped, \
-         reused after freeing; split budget enforced; objects paid for and given back; 8 MiB over the limit {}",
+         reused after freeing; a block of 2800 KiB in one object; split budget enforced; \
+         objects paid for and given back; 8 MiB over the limit {}",
         before / 1024,
         if refused { "refused" } else { "GRANTED" },
     );

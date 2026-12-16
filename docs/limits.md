@@ -1,7 +1,8 @@
 # Removing the fixed table limits
 
-Status: L1 and steps 1 to 3 of L2 are built (sections 3, 4.3, 4.4: a memory
-object has any size, ABI 3.2); the rest is a proposal. The owner's requirement: a real operating
+Status: L1 and L2 are built (sections 3, 4.3, 4.4: a memory object, a
+mapping, an image and a heap have any size the budget pays for, ABI 3.2);
+the rest is a proposal. The owner's requirement: a real operating
 system cannot have fixed table limits. Numbers marked *estimate* are derived,
 not measured. Claims about other systems that were not checked are marked
 **(unverified)**.
@@ -13,7 +14,12 @@ kernel still does not map sandbox memory.
 
 ## 1. The limits
 
-### 1.1 Why programs get about 1 to 1.5 GiB
+### 1.1 Why programs got about 1 to 1.5 GiB
+
+As it was before L2. Since L2 (4.4) one memory object is as large as its
+budget pays for, a domain maps as much as its budget pays the records and
+tables of, and the matrix's `large` program holds a quarter of a 16 GiB
+machine in one object. The slots, domains and threads below are unchanged.
 
 A memory object is at most 512 pages (2 MiB, one frame of addresses,
 `PageList`). A domain has 32 slots (31 free beside its budget) and 16
@@ -26,8 +32,8 @@ by capabilities (about 1 GiB), and 16 x 16 x 2 MiB more by such mappings
 
 | Limit | Where | What holds it there | Becomes |
 |---|---|---|---|
-| 2 MiB a memory object (also an image, a loader step, a heap growth) | `PageList::MAX`, `loader`, `user/src/heap.rs` | one list frame | a tree of list frames (4.1) |
-| 16 mappings a domain (and 16 segments, `loader`) | `MAX_MAPPINGS` | an array in the domain | records, paid per mapping (4.2) |
+| 2 MiB a memory object (also an image, a loader step, a heap growth) | `PageList::MAX`, `loader`, `user/src/heap.rs` | one list frame | a tree of list frames (4.1): **gone**, L2 steps 3 and 4 (509 GiB an object) |
+| 16 mappings a domain (and 16 segments, `loader`) | `MAX_MAPPINGS` | an array in the domain | records, paid per mapping (4.2): **gone**, L2 steps 2 and 4 |
 | 128 frames an address space (about 250 MiB of page tables' reach) | `space.rs` `MAX_FRAMES` | an array of owned frames | a count (4.3): **gone**, L2 step 1 |
 | Kernel pool: a sixteenth of RAM, at most 256 MiB or RAM/128 | `frames.rs` `Planner` | no kernel mapping changes after boot | grows and shrinks (section 3) |
 | 32 slots a domain | `abi::SLOTS` | an array | a capability space (5) |
@@ -37,7 +43,7 @@ by capabilities (about 1 GiB), and 16 x 16 x 2 MiB more by such mappings
 | 1 024 endpoints, notifications, replies, shared by all budgets | `ENDPOINTS` etc. | static arrays of locks | state inside the object (6) |
 | 16 images, one page of boot information | `abi::boot` | one capability each in 32 slots | gone with the slots and 4.1 |
 | 32 device claims, 64 MiB a device memory object | `DEVICE_SLOTS`, `port_masks`, `device::MAX_PAGES` | an array; one unpreemptible `MAP` | claim records; stepped `MAP` |
-| Heap and stack within 1 GiB | `user` library | user space's choice | the whole of program memory |
+| Heap and stack within 1 GiB | `user` library | user space's choice | the whole of program memory. The heap: **gone**, L2 step 4 (128 GiB of addresses from 256 GiB up, one object a growth). The first stack is still four pages below 1 GiB, the caller's choice in `loader::Stack` |
 
 The 1 024 pools are also a fault today: one program can take every slot and
 nobody else gets one (`scheduler.rs` says so).
@@ -275,7 +281,7 @@ section 7 states, because the fixed sizes *were* the bounds of the holds:
 `MAX_FRAMES` (128) bounded the end of an address space, `MAX_MAPPINGS` (16)
 bounded a domain's end and a `DELETE`, `PageList::MAX` (512) bounds a free and
 a `MAP`. So the pieces go together, in this order, each with its tests.
-Steps 1 to 3 are built (4.3, and below); 4 is not.
+All four steps are built (4.3, and below).
 
 1. **Built.** Address-space tables counted, not listed (`core/src/space.rs`):
    freed by walking the tables with a cursor, so a domain's end is stepped.
@@ -287,9 +293,9 @@ Steps 1 to 3 are built (4.3, and below); 4 is not.
 3. **Built (ABI 3.2).** List trees and the stepped free, `MAP`, `MAP_INTO`,
    unmap and `sync_code`, with memory "being freed" and a recorded mapping
    progress. See "Step 3: the design" and "Step 3 as built" below.
-4. `loader` (16 segments, 2 MiB steps), `user/src/heap.rs` and the image limit
-   follow once the kernel accepts what they ask for (a bigger `ALLOCATE`, a
-   `MAP` that can answer `GONE` half way).
+4. **Built.** `loader` (16 segments, 2 MiB steps), `user/src/heap.rs` and
+   the image limit, which followed once the kernel accepted what they ask
+   for. See "Step 4 as built" below.
 
 Review 11.2 holds for each: the mapping records, list frames and table frames
 are charged to a budget in the same change that lets them grow. L1 already
@@ -449,6 +455,64 @@ pages in at most 16 mappings; a free step 512 pages and at most 3 list
 frames; queuing a tree a constant; `ALLOCATE` unchanged (16 pages zeroed with
 no lock). Under `docs/queue.md` each is a request like any other: nothing is
 held between holds but the record's count, the list and the thread's `Work`.
+
+#### Step 4 as built (2026-12-15)
+
+No kernel change and no ABI version: the libraries stop cutting their
+requests into 2 MiB (`abi/CHANGELOG.md`, "The `user` and `loader` libraries
+at 3.2").
+
+- **`loader`** has no table. `parse` checks every program header and keeps
+  the image; `Image::segments` reads the headers again, and `Plan::steps`
+  gives one step a segment, then the stack's: an image has as many segments
+  as its 16-bit header count allows, each one memory object of any size.
+  Without a table the old check of every segment against every other would
+  be quadratic in an untrusted count, so segments must come in ascending
+  order of address (which ELF requires and the toolchains emit): one pass,
+  each against the one before (`ElfError::Unordered`, `Overlap`).
+  *Rejected:* a sorted copy (needs a table or a heap, which `loader` has
+  not); keeping 16 and raising it (still a limit).
+- **Accounting.** A larger object is charged as step 3 charges it. The
+  loader maps each object whole in the parent to fill it and deletes that
+  mapping; the parent's budget keeps the page tables of the window (one
+  for every 512 pages of the largest segment it ever loaded). `root` checks
+  this of `large`: starting it costs `root` at most two pages of its own,
+  and the destroyed budget comes back whole.
+- **`user::heap`** grows by one object of the size needed, or twice its last
+  growth if that is more, and falls back to exactly what is needed when
+  the budget cannot pay for more. A growth that cannot be mapped (the budget
+  paid for the pages and not for their tables) is deleted, not leaked. It
+  starts 256 GiB into program memory and may reach 128 GiB; before, it was
+  in the first 1.5 GiB and would have met the stack at 512 MiB.
+- **Images.** The kernel copies a boot image into one object of its size
+  (`Object::memory_holding`, any size since step 3); `user::boot` maps each
+  in 1 GiB of addresses of its own.
+- **What still limits a program**, beside its budget: 32 capability slots
+  (section 5; each heap growth and each mapped object holds one), 16 boot
+  images (one slot each), 16 domains and 64 threads (section 6), and 509
+  GiB an object, which is also all the addresses a program has.
+
+Tests: `loader/tests` (5 000 segments parsed and 300 planned; a segment of
+6 MiB as one step; order and overlap; the property tests and the comparison
+with the kernel's loader as before); `core/src/tests/large.rs`
+`a_started_program_and_a_boot_image_may_be_larger_than_one_frame_lists`; on
+every machine, `large` is started by `root` from an image with a 3 MiB
+segment, and `heap` takes a 2.7 MiB block as one object (it counts its free
+slots before and after).
+
+**How steps 3 and 4 were verified on machines.** By owner rule the matrix
+(`scripts/test-matrix.py`) runs on the GitHub-hosted runners only, with
+`--ci`, and no longer on the development machine: the verdict of the matrix
+for this stage is the hosted run of the commit, not a local one. Before the
+rule, on the development machine: step 3 (rebased on ABI 3.1) passed 68 of
+69, the other a shell machine that timed out under load and passed alone;
+step 4 was run once in full, where every machine that runs `root`'s tests
+failed one check (`root` asked for every page back after `large` and had
+itself spent a page table on the window it loads a 3 MiB segment through;
+the check now counts that page), and after the correction the 18 machines
+named `x86-usb-q35-4*` passed; the full run after it was stopped by the
+rule, unfinished. The object of the matrix's `large` test is at most 1.14
+GiB, which a hosted runner of 16 GB carries.
 
 #### Step 3 as built (2026-12-15)
 
@@ -797,7 +861,7 @@ section 13.
 | Stage | What | Follows | Gets |
 |---|---|---|---|
 | L1 | Kernel memory grows from sandbox memory; one account (3) | **built** | budgets cover what they pay for |
-| L2 | **steps 1 and 2 of 4 built (page-table count, mapping records and the stepped `DELETE`); see 4.4** List trees, stepped free and `MAP`, mapping records, page-table count, loader, heap and image limits (4) | L1; before locking stage 4, so that domain locks are written once, for the stepped form | **all of RAM usable** |
+| L2 | **built, all four steps; see 4.4.** List trees, stepped free and `MAP`, mapping records, page-table count, loader, heap and image limits (4) | L1; before locking stage 4, so that domain locks are written once, for the stepped form | **all of RAM usable** |
 | L3 | IPC takes the world mark; exclusive drops the tables | part of locking stage 2 | domains no longer tied to lock guards |
 | L4 | IPC state in objects; thread records, run queues, timers, lists (6) | locking stage 3 (ids from frame numbers) | threads, endpoints and the rest unlimited |
 | L5 | Domain records, TLB tags, shootdown sets; admission bound (6, 7) | locking stage 4 | |

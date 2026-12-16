@@ -155,12 +155,12 @@ fn build<B: Builder>(
     plan: &Plan<'_>,
     request: &SpawnRequest<'_>,
 ) -> Result<B::Thread, SpawnError<B::Error>> {
-    for (i, step) in plan.steps().iter().enumerate() {
+    for (i, step) in plan.steps().enumerate() {
         let memory = at(
             Stage::Allocate(i),
             builder.allocate(request.budget, step.pages),
         )?;
-        let filled = fill(builder, child, memory, i, step);
+        let filled = fill(builder, child, memory, i, &step);
         // Released whether or not it was filled; the first error is the one
         // reported.
         let released = at(Stage::Release(i), builder.release(memory));

@@ -47,6 +47,28 @@ Changed, no argument or result moves; a program built for 3.0 or 3.1 runs unchan
   `MAP`) do not: they may answer `NO_MEMORY` until one of the three has run.
 - Device memory of any size is mapped and unmapped in the same steps (a
   screen of 16 384 pages was mapped in one hold).
+### The `user` and `loader` libraries at 3.2 (no kernel change)
+
+The libraries no longer cut what they ask the kernel for into 2 MiB
+(`docs/limits.md` 4.4 step 4):
+
+- `loader`: an image has any number of loadable segments, each of any size,
+  and a plan is one memory object a segment and one for the stack.
+  `Image::segments` and `Plan::steps` are iterators (they were slices of a
+  fixed table); `MAX_SEGMENTS`, `MAX_OBJECT_PAGES`, `MAX_MAPPINGS`,
+  `ElfError::TooManySegments` and `PlanError::TooManyMappings` are gone.
+  New: loadable segments must be in ascending order of address, as ELF has
+  them (`ElfError::Unordered`); images built by the toolchains in use are.
+- `user::heap`: the heap grows by one memory object of whatever size is
+  needed (it grew 2 MiB at a time, a capability slot each). Its addresses
+  moved to 256 GiB into program memory (`heap::BASE`), with 128 GiB kept for
+  it; it was within the first 1.5 GiB, where it met the stack. A program
+  that mapped its own memory at fixed addresses from 256 GiB to 384 GiB
+  must move it.
+- `user::spawn` fills a segment through a window at 384 GiB (64 GiB of
+  addresses), and `user::boot` maps the boot images from 448 GiB, 1 GiB of
+  addresses each: an image is no longer limited to 2 MiB.
+
 ## 3.1 (2026-12-15): entropy and wall-clock time
 
 Why: the first two devices of the plan (`ARCHITECTURE.md` sections 10 and 16

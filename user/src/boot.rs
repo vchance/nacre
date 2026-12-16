@@ -5,11 +5,14 @@ use abi::boot::{ENTRY_WORDS, HEADER_WORDS, INFO_SLOT, MAGIC, MAX_IMAGES, SCREEN_
 
 use crate::{Error, map};
 
-/// Where the boot information is mapped, and then the images, each in a region
-/// of its own of the largest size a memory object has.
+/// Where the boot information is mapped, and where the images are: 448 GiB
+/// into program memory, each in a region of its own of 1 GiB. An image is one
+/// memory object of whatever size (it was at most 2 MiB while an object was);
+/// the region is addresses set aside, 16 GiB for the 16 images the
+/// information lists.
 const INFO: usize = 0x4000_9000_0000;
-const IMAGES: usize = INFO + REGION;
-const REGION: usize = 512 * 4096;
+const IMAGES: usize = 0x4070_0000_0000;
+const REGION: usize = 1 << 30;
 
 /// The part of the screen a console program may be given: the physical
 /// address of its memory, its size in pixels, and pixels per line.

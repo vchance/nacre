@@ -53,10 +53,7 @@ fn check_programs(target: &str, flags: &str, machine: u16) {
         let image = parse(&bytes, machine, &limits).unwrap_or_else(|e| panic!("{name}: {e:?}"));
         let plan = Plan::new(&image, Stack::at_default(&limits, 4), &limits)
             .unwrap_or_else(|e| panic!("{name}: {e:?}"));
-        let code = plan
-            .steps()
-            .iter()
-            .find(|s| s.access == Access::ReadExecute);
+        let code = plan.steps().find(|s| s.access == Access::ReadExecute);
         assert_eq!(code.map(|s| s.address), Some(limits.user_base), "{name}");
         assert_eq!(plan.steps().last().unwrap().kind, StepKind::Stack);
 

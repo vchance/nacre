@@ -23,7 +23,7 @@ use user::{
 const PAGE: usize = 4096;
 const GIB: usize = 1 << 30;
 /// Where the object is mapped, here and in the child: 128 GiB up, with room
-/// for one of 256 GiB.
+/// for one of 128 GiB (the heap's addresses begin at 256 GiB).
 const AT: usize = 0x4000_0000_0000 + 128 * GIB;
 const STACK: usize = 0x4000_0000_0000 + 100 * GIB;
 const STACK_PAGES: usize = 4;
@@ -31,6 +31,12 @@ const MAGIC: u64 = 0x6e61_6372_6500_0000;
 
 /// What the second thread counts to while the first is in the kernel.
 static COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// 3 MiB of zeroes: a segment of this program's image larger than the 2 MiB
+/// a memory object held, which whoever starts the program loads as one
+/// object (`loader`, `docs/limits.md` 4.4 step 4).
+const BLOCK_WORDS: usize = (3 << 20) / 8;
+static BLOCK: [AtomicU64; BLOCK_WORDS] = [const { AtomicU64::new(0) }; BLOCK_WORDS];
 
 extern "C" fn counter(_: usize) -> ! {
     loop {
@@ -52,6 +58,16 @@ fn milliseconds(from: u64) -> u64 {
 }
 
 fn run(pages: usize) -> Result<(), Error> {
+    // Its own image first: every word of the block is there, zero, and holds
+    // what is written to it.
+    assert!(BLOCK.iter().all(|word| word.load(Relaxed) == 0));
+    for (i, word) in BLOCK.iter().enumerate().step_by(511) {
+        word.store(MAGIC | i as u64, Relaxed);
+    }
+    for (i, word) in BLOCK.iter().enumerate().step_by(511) {
+        assert_eq!(word.load(Relaxed), MAGIC | i as u64);
+    }
+    println!("large: started from an image with a segment of 3 MiB, all of it here");
     let megabytes = pages / 256;
     // Made: the pages are taken and cleared 512 a hold of the kernel's lock.
     let from = clock();

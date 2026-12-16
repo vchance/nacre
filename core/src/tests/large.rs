@@ -498,6 +498,46 @@ fn a_half_removed_mapping_is_finished_by_whoever_comes_next() {
     rig.check();
 }
 
+/// A program the kernel starts may have a segment of any size: one memory
+/// object of its budget, as large as the segment, mapped whole (nothing runs
+/// yet). And the kernel's own copy of bytes into an object (a boot image)
+/// has no size of its own either.
+#[test]
+fn a_started_program_and_a_boot_image_may_be_larger_than_one_frame_lists() {
+    use crate::tests::elf::{EXECUTE, WRITE, image, load_segment};
+    let mut rig = Rig::new(8192);
+    let budget = rig.budget(4000);
+    // 700 pages of data after a page of code.
+    let data = USER_BASE + 16 * crate::mm::PAGE;
+    let segments = [
+        load_segment(EXECUTE, USER_BASE, 8, 8),
+        load_segment(WRITE, data, 0, 700 * PAGE),
+    ];
+    let bytes = image(USER_BASE as u64, 183, &segments, b"nacre!!!");
+    let p = rig.try_spawn_image(&bytes, &[], budget).expect("spawn");
+    let d = rig.domain(p);
+    let all = rig.scheduler.progress(d);
+    let found = all.iter().find(|m| m.0 == data).expect("the segment's mapping");
+    assert_eq!((found.1, found.2), (700, 700), "one mapping, all of it mapped");
+    assert!(rig.can_read(p, data + 699 * crate::mm::PAGE));
+    rig.check();
+    assert_eq!(rig.call(p, call::EXIT, [0; 4]), Outcome::Ended);
+    while let Some(u) = rig.undertaker() {
+        rig.finish_work(u);
+    }
+    assert_eq!(rig.left(budget), 4000);
+    // The bytes of a boot image of 3 MiB, in one object.
+    let bytes: Vec<u8> = (0..3 << 20).map(|i| (i % 251) as u8).collect();
+    let object = Object::<Fake>::memory_holding(&bytes).expect("memory");
+    match &object {
+        Object::Memory { pages, .. } => {
+            assert_eq!((pages.len(), pages.levels()), (768, 2));
+        }
+        _ => panic!("not memory"),
+    }
+    drop(object);
+}
+
 #[derive(Clone, Copy, Debug)]
 enum Op {
     /// The mapper's next step (its `MAP`, if it has not begun).

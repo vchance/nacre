@@ -11,6 +11,11 @@
 //!
 //! No heap, no `unsafe`, no system calls of its own. An image is untrusted
 //! input: nothing here panics on any bytes.
+//!
+//! No table either, so no limit of its own (`docs/limits.md` 4.4 step 4): an
+//! image has as many segments as its file holds, each of any size, and a
+//! plan is one memory object a segment and one for the stack, read from the
+//! image as it is performed. What bounds a program is its budget.
 #![no_std]
 #![forbid(unsafe_code)]
 
@@ -18,17 +23,9 @@ mod elf;
 mod exec;
 mod plan;
 
-pub use elf::{Access, ElfError, Image, Limits, Segment, machine, parse};
+pub use elf::{Access, ElfError, Image, Limits, Segment, Segments, machine, parse};
 pub use exec::{Builder, Give, SpawnError, SpawnRequest, Spawned, Stage, execute};
-pub use plan::{Plan, PlanError, Stack, Step, StepKind};
+pub use plan::{Plan, PlanError, Stack, Step, StepKind, Steps};
 
 /// The size of a page.
 pub const PAGE: u64 = 4096;
-/// The most loadable segments of non-zero size an image may have.
-pub const MAX_SEGMENTS: usize = 16;
-/// The most pages one `ALLOCATE` gives (the kernel's `PageList::MAX`). A plan
-/// splits anything larger into several objects.
-pub const MAX_OBJECT_PAGES: u64 = 512;
-/// The most mappings a domain holds (the kernel's `MAX_MAPPINGS`), and so the
-/// most steps a plan has, the stack's among them.
-pub const MAX_MAPPINGS: usize = 16;

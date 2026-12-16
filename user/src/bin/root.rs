@@ -255,9 +255,10 @@ fn large(boot: &Boot) -> Result<(), &'static str> {
     let before = left(BUDGET);
     let pages = (before / 4).min(LARGE_MOST);
     let cost = abi::memory_cost(pages as u64).ok_or("too large")? as usize;
-    // The program itself, and the page tables of two mappings of the object,
-    // one of them in a child: one for every 512 pages and a few above.
-    let budget_pages = cost + 2 * (pages / 512 + pages / (512 * 512) + 8) + 512;
+    // The program itself (its image has 3 MiB of zeroes: 768 pages and their
+    // tree), and the page tables of two mappings of the object, one of them
+    // in a child: one for every 512 pages and a few above.
+    let budget_pages = cost + 2 * (pages / 512 + pages / (512 * 512) + 8) + 512 + 800;
     let budget = split(BUDGET, budget_pages).map_err(|_| "no budget")?;
     let capabilities = [
         give(report, large::REPORT, SEND, 0),
@@ -270,6 +271,15 @@ fn large(boot: &Boot) -> Result<(), &'static str> {
         capabilities: &capabilities,
     };
     let spawned = spawn_then(&program, budget, &mut |_| {}).map_err(|_| "could not start it")?;
+    // What starting it cost root itself: the page tables of the window it
+    // filled the image's 3 MiB segment through, which stay with root's
+    // domain (`docs/limits.md` 4.4 step 4). No more than the segment needs.
+    let started = left(BUDGET);
+    let own = before - budget_pages - started;
+    if own > program.image.len() / (512 * 4096) + 1 {
+        println!("root: WRONG, starting large cost root {own} pages of its own");
+        return Err("the window cost too much");
+    }
     let got = receive(report, answer, 0, clock() + LARGE_PATIENCE);
     if !matches!(got, Ok(ref got) if got.message.label == large::READY) {
         return Err("large did not say it was ready");
@@ -284,8 +294,8 @@ fn large(boot: &Boot) -> Result<(), &'static str> {
         delete(slot).map_err(|_| "could not delete")?;
     }
     let after = left(BUDGET);
-    if after != before {
-        println!("root: WRONG, {before} pages before large, {after} after");
+    if after != started + budget_pages {
+        println!("root: WRONG, {started} pages and {budget_pages} of large before, {after} after");
         return Err("pages did not come back");
     }
     println!(
@@ -748,7 +758,9 @@ fn main(_: usize) {
                 println!("root: WRONG, could not give {name} its ceiling");
             }
         };
-        if let Some(child) = start_then(&boot, name, argument, capabilities, PAGES, &mut ceiling) {
+        // The heap test takes a block of 2.7 MiB beside the rest.
+        let pages = if name == "heap" { 2 * PAGES } else { PAGES };
+        if let Some(child) = start_then(&boot, name, argument, capabilities, pages, &mut ceiling) {
             // The program runs on without it.
             let _ = delete(child);
             started += 1;
