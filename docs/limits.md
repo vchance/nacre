@@ -835,6 +835,10 @@ requests, so L4's lists must not be written for threads alone:
   thread record and in a queue's in-flight record.
 - The timer tree takes entries of two kinds: a thread's and a queue's (one a
   queue, whatever its requests). A pass takes a fixed number, threads' first.
+  A queue's entry is kept under its owner thread, one a thread a core,
+  replaced by that thread's next (the queue note, section 11, second read
+  of 2026-12-16): a queue that goes leaves its entry behind, and entries
+  kept by queue would be as many as the queues a program makes and kills.
 - A notification that an interrupt is bound to has no queue records (the
   queue's rule P8, owner decision 12i.3 of 2026-12-16): an interrupt's
   delivery walks thread waiters only, so its walk is L4's walk for threads
@@ -854,8 +858,10 @@ requests, so L4's lists must not be written for threads alone:
 - "Before a thread is freed it is unlinked from every queue" holds for a
   queue's records and its timer entry too, before the queue is freed.
 - The rows above that say "a bounded number a hold" count records as
-  entries. By the queue's rules a thread brings at most one record beside
-  itself to any one object.
+  entries. By the queue's rules a thread brings at most one record of its
+  live queue beside itself to any one object; dead queues' records are held
+  to a fixed number an object by a count (the queue's rule P9, 64 today,
+  open as its question 7). L4 names the number that replaces 64.
 
 **The lock of every table.** The exclusive mode of docs/locking.md takes every
 table, one guard a domain. That cannot survive unlimited domains, and its
