@@ -1,8 +1,8 @@
 # Real-time scheduling
 
 Status: stages 1 to 4 (section 5) are built: fixed priorities, bounded
-paths, budgets and periods on scheduling contexts (7a, ABI 3.3), and
-admission with a split share (7b, ABI 3.4). Stages 5 and 6 follow the
+paths, budgets and periods on scheduling contexts (7a, ABI 3.4), and
+admission with a split share (7b, ABI 3.5). Stages 5 and 6 follow the
 owner's decision of 2026-12-15 (docs/review-2026-12-15.md 12a, decision 6;
 12b, decisions 4 and 5; 12h): **deadline-scheduled reservations with a
 utilisation test, plus a band of 16 fixed priorities for drivers**, in place
@@ -300,7 +300,7 @@ against 0.3 ms before; in a release kernel, about 0.3 ms both.
 
 ## 7a. Stage 3: budgets and periods (as built)
 
-ABI 3.3, `feature::BUDGETS`. Nothing a 3.2 program does changes meaning.
+ABI 3.4, `feature::BUDGETS` (3.3 is the DMA calls, added at the same time). Nothing an earlier program does changes meaning.
 
 **The calls.**
 
@@ -468,7 +468,7 @@ and the timer writes a second with and without the slice.
 
 ## 7b. Stage 4: admission (as built)
 
-ABI 3.4, `feature::ADMISSION`, a new status `NOT_ADMITTED` (12).
+ABI 3.5, `feature::ADMISSION`, a new status `NOT_ADMITTED` (12).
 
 **What is admitted, and when.** Every context that has a budget is counted
 on the core it names, bound or not, from the `CONTEXT_SET` that gave it the
