@@ -835,6 +835,19 @@ requests, so L4's lists must not be written for threads alone:
   thread record and in a queue's in-flight record.
 - The timer tree takes entries of two kinds: a thread's and a queue's (one a
   queue, whatever its requests). A pass takes a fixed number, threads' first.
+- A notification that an interrupt is bound to has no queue records (the
+  queue's rule P8, owner decision 12i.3 of 2026-12-16): an interrupt's
+  delivery walks thread waiters only, so its walk is L4's walk for threads
+  and nothing more.
+- A signal that readies queue records does so inside one shared section of
+  the world lock (the queue note, section 11, steps 2 to 4), which exclusive
+  holders wait for. L4's fixed number must bound that section, not only each
+  hold in it: a resumable walk leaves the section between batches and looks
+  the notification up again for the next. A queue's timer entry carries the
+  queue's id and generation, as a thread's does today. Whatever form the
+  entry takes in the tree, the expiry reads that id under the timer lock and
+  reaches the queue only by looking it up inside a section; it never follows
+  the node to the queue after the timer lock is let go.
 - A budget has a list of half-made allocations and a list of those
   destroying it, through the same records, in place of the scans of every
   thread's `making` and `work`.
