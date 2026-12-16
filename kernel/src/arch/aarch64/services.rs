@@ -5,7 +5,7 @@
 use core::arch::asm;
 use core::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
-use nacre_core::entropy::{Entropy, quality};
+use nacre_core::entropy::{Entropy, quality, wipe};
 use nacre_core::wallclock::{nanoseconds, source};
 
 use super::{paging, random, timer};
@@ -44,8 +44,7 @@ pub fn early() {
         word.store(u64::from_le_bytes(chunk.try_into().expect("8 bytes")), Relaxed);
     }
     SEED_BYTES.store(kept as u64, Relaxed);
-    bytes.fill(0);
-    core::hint::black_box(&mut bytes);
+    wipe(&mut bytes);
 
     let mut clock = None;
     fdt::devices(paging::device_tree(), &[b"arm,pl031"], |start, _, _| {
@@ -84,8 +83,7 @@ pub fn boot_entropy(entropy: &Entropy) {
         // boot; nothing here can tell.
         entropy.mix(quality::DEVICE_TREE, &bytes[..length], 8 * length as u64);
     }
-    bytes.fill(0);
-    core::hint::black_box(&mut bytes);
+    wipe(&mut bytes);
     fresh_entropy(entropy);
 }
 

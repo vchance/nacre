@@ -7,7 +7,8 @@ use proptest::prelude::*;
 use super::harness::{Outcome, Rig, failed};
 use crate::cap::rights;
 use crate::entropy::{
-    BYTES, Blake2s, Entropy, RESEED_FIRST_NS, RESEED_NS, SEED_BITS, chacha20_block, quality,
+    BYTES, Blake2s, Entropy, RESEED_FIRST_NS, RESEED_NS, SCRUB_BYTES, SEED_BITS, quality, scrub_stack, wipe,
+    wipe_registers, wipe_words,
 };
 use crate::object::Service;
 use crate::scheduler::{BUDGET_SLOT, call, status};
@@ -19,6 +20,13 @@ fn hex(bytes: &[u8]) -> String {
 
 /// RFC 8439 section 2.3.2, and the all-zero key and nonce (its appendix
 /// A.1, vector 1). Both were also made with OpenSSL's `enc -chacha20`.
+/// `entropy::chacha20_block` by value.
+fn chacha20_block(key: &[u8; 32], counter: u32, nonce: [u32; 3]) -> [u8; 64] {
+    let mut block = [0xa5; 64];
+    crate::entropy::chacha20_block(key, counter, nonce, &mut block);
+    block
+}
+
 #[test]
 fn chacha20_matches_the_rfc() {
     let key: [u8; 32] = core::array::from_fn(|i| i as u8);
@@ -641,4 +649,117 @@ fn a_seeded_generator_still_reseeds_by_time() {
     assert_eq!(e.totals().reseeds, before + 2);
     assert_eq!(e.totals().rekeys, 2);
     assert_ne!(e.key_of(0), key);
+}
+
+/// E5: the wipes are writes, and what they wipe is zero after them.
+#[test]
+fn wipes_zero_what_they_are_given() {
+    let mut bytes = [0xa5u8; 67];
+    wipe(&mut bytes[1..66]);
+    assert_eq!((bytes[0], bytes[66]), (0xa5, 0xa5));
+    assert!(bytes[1..66].iter().all(|&b| b == 0));
+    let mut words = [0xdead_beefu32; 16];
+    wipe_words(&mut words[..15]);
+    assert_eq!(words[15], 0xdead_beef);
+    assert!(words[..15].iter().all(|&w| w == 0));
+    let mut registers = [u64::MAX; 8];
+    wipe_registers(&mut registers);
+    assert_eq!(registers, [0; 8]);
+    wipe(&mut []);
+    // The scrub returns, and is under a page.
+    scrub_stack();
+    assert!(SCRUB_BYTES >= 1024 && SCRUB_BYTES < 4096 && SCRUB_BYTES % 8 == 0);
+}
+
+/// An address just under the caller's frame: where the frame of the next
+/// function it calls will start.
+#[cfg(not(miri))]
+#[inline(never)]
+fn stack_here() -> usize {
+    let marker = 0u8;
+    core::hint::black_box(&marker as *const u8) as usize
+}
+
+/// Whether `needle` is in the `depth` bytes of stack under `top`: what calls
+/// that have returned left there. Reads memory no object owns, which only a
+/// test may do.
+#[cfg(not(miri))]
+#[inline(never)]
+fn left_on_the_stack(needle: &[u8], top: usize, depth: usize) -> bool {
+    let mut at = top - depth;
+    while at + needle.len() <= top {
+        let mut same = true;
+        for (i, &byte) in needle.iter().enumerate() {
+            // SAFETY: not sound by the language's rules (the bytes belong to
+            // no live object, or to this frame); on the host it reads this
+            // thread's own stack, which is mapped: the calls under test have
+            // just used it. The test is skipped under Miri, which would
+            // rightly refuse.
+            same &= unsafe { core::ptr::read_volatile((at + i) as *const u8) } == byte;
+        }
+        if same {
+            return true;
+        }
+        at += 1;
+    }
+    false
+}
+
+/// E5: after a read, the stack it used holds neither the bytes given nor the
+/// key that gave them nor the key kept; and the same search does find a key
+/// left by a call that is not scrubbed after, and does not once it is
+/// scrubbed, so the search can find something and the scrub removes it.
+///
+/// What this shows is limited. The search is for 32 bytes together, so it
+/// does not see a key spilled a word at a time; on the machine this was
+/// written on, the read passes with the named wipes alone. Only what lies
+/// within `SCRUB_BYTES` is looked at, and this build is the host's, not the
+/// kernel's: that the release kernel has the wipes and the scrubs, and that
+/// its calls stay within the scrub, is `scripts/check-wipe.py`'s to check.
+#[cfg(not(miri))]
+#[test]
+fn a_read_leaves_no_key_or_output_on_the_stack() {
+    // The key is left 512 bytes and more down, clear of the frame of the
+    // search itself, which runs where these calls ran.
+    #[inline(never)]
+    fn careless(key: &[u8; 32], block: &mut [u8; 64]) {
+        let mut spacer = [0u8; 512];
+        core::hint::black_box(&mut spacer);
+        leaves_a_copy(key, block);
+        core::hint::black_box(&mut spacer);
+    }
+    #[inline(never)]
+    fn leaves_a_copy(key: &[u8; 32], block: &mut [u8; 64]) {
+        let mut copy = core::hint::black_box(*key);
+        crate::entropy::chacha20_block(core::hint::black_box(&copy), 0, [0; 3], block);
+        core::hint::black_box(&mut copy);
+    }
+    let top = stack_here();
+    let reach = SCRUB_BYTES - 64;
+    let key = *b"a key that must not be left here";
+    let mut block = [0; 64];
+    careless(&key, &mut block);
+    assert!(left_on_the_stack(&key, top, reach), "the search does not find what is there");
+    careless(&key, &mut block);
+    scrub_stack();
+    assert!(!left_on_the_stack(&key, top, reach), "the scrub left the key");
+
+    // What the next read will use and give, worked out first, and what that
+    // left on the stack scrubbed.
+    let entropy = seeded(&[5; 32]);
+    let mut out = [0; BYTES];
+    entropy.read_into(0, 0, false, no_fresh, &mut out).expect("seeded");
+    let old = entropy.key_of(0);
+    let expected = chacha20_block(&old, 0, [0; 3]);
+    scrub_stack();
+    entropy.read_into(0, 0, false, no_fresh, &mut out).expect("seeded");
+    // Looked for at once: nothing runs between that could leave them there.
+    let found_old = left_on_the_stack(&old, top, reach);
+    let found_new = left_on_the_stack(&expected[..32], top, reach);
+    let found_out = left_on_the_stack(&expected[32..], top, reach);
+    assert_eq!(out, expected[32..]);
+    assert_eq!(entropy.key_of(0), expected[..32]);
+    assert!(!found_old, "the key that gave the output was left on the stack");
+    assert!(!found_new, "the new key was left on the stack");
+    assert!(!found_out, "the output was left on the stack");
 }

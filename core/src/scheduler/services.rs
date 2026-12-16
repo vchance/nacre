@@ -43,24 +43,44 @@ impl<H: Host> Scheduler<H> {
     }
 
     /// `ENTROPY_READ`.
+    ///
+    /// The bytes pass through this call's stack on their way to the caller's
+    /// saved registers. `entropy_answer` wipes the copies it names, and the
+    /// stack it and everything under it used is scrubbed after it, for the
+    /// copies it cannot name (`entropy::scrub_stack`).
     pub(super) fn entropy_read(&self, i: usize, slot: u64, flags: u64) -> Flow {
-        let results = self.service(i, slot, rights::READ, Service::Entropy).and_then(|_| {
-            if flags & !abi::entropy::ALLOW_WEAK != 0 {
-                return Err(status::INVALID);
-            }
-            let weak = flags & abi::entropy::ALLOW_WEAK != 0;
-            Ok(match self.entropy.read(H::core(), H::now(), weak, H::fresh_entropy) {
-                Ok((bytes, quality)) => {
-                    let mut results = [status::OK, quality, 0, 0, 0, 0, 0, 0];
-                    for (word, bytes) in results[2..6].iter_mut().zip(bytes.chunks_exact(8)) {
-                        *word = u64::from_le_bytes(bytes.try_into().expect("8 bytes"));
-                    }
-                    results
+        let flow = self.entropy_answer(i, slot, flags);
+        crate::entropy::scrub_stack();
+        flow
+    }
+
+    /// `ENTROPY_READ`, leaving on the stack what the work left there. Never
+    /// inlined: see `entropy::scrub_stack`.
+    #[inline(never)]
+    fn entropy_answer(&self, i: usize, slot: u64, flags: u64) -> Flow {
+        let mut bytes = [0; abi::entropy::BYTES];
+        let mut results = self
+            .service(i, slot, rights::READ, Service::Entropy)
+            .and_then(|_| {
+                if flags & !abi::entropy::ALLOW_WEAK != 0 {
+                    return Err(status::INVALID);
                 }
-                Err(quality) => short([status::NOT_READY, quality, 0, 0]),
+                let weak = flags & abi::entropy::ALLOW_WEAK != 0;
+                Ok(match self.entropy.read_into(H::core(), H::now(), weak, H::fresh_entropy, &mut bytes) {
+                    Ok(quality) => {
+                        let mut results = [status::OK, quality, 0, 0, 0, 0, 0, 0];
+                        for (word, bytes) in results[2..6].iter_mut().zip(bytes.chunks_exact(8)) {
+                            *word = u64::from_le_bytes(bytes.try_into().expect("8 bytes"));
+                        }
+                        results
+                    }
+                    Err(quality) => short([status::NOT_READY, quality, 0, 0]),
+                })
             })
-        });
-        self.answer(i, results.unwrap_or_else(|status| short([status, 0, 0, 0])));
+            .unwrap_or_else(|status| short([status, 0, 0, 0]));
+        self.answer(i, results);
+        crate::entropy::wipe(&mut bytes);
+        crate::entropy::wipe_registers(&mut results);
         Flow::Ran
     }
 

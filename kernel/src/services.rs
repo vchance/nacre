@@ -5,7 +5,7 @@
 
 use core::fmt::Write;
 
-use nacre_core::entropy::{CoreRng, Sources};
+use nacre_core::entropy::{CoreRng, Sources, wipe};
 use nacre_core::sync::SpinLock;
 use nacre_core::wallclock::source;
 
@@ -56,15 +56,21 @@ pub fn init(scheduler: &Scheduler, cores: usize) {
 }
 
 /// 32 bytes for the root task and their quality word (`abi::boot::SEED_SLOT`),
-/// as the bytes of the page it is given. Weak if the generator is not seeded.
-pub fn boot_seed(scheduler: &Scheduler) -> [u8; abi::boot::SEED_WORDS * 8] {
+/// as the bytes of the page it is given, handed to `keep`, which copies them
+/// to where they will live. Weak if the generator is not seeded. The copy
+/// made here is wiped before this returns.
+pub fn boot_seed<T>(scheduler: &Scheduler, keep: impl FnOnce(&[u8; abi::boot::SEED_WORDS * 8]) -> T) -> T {
     let mut page = [0; abi::boot::SEED_WORDS * 8];
-    let read = scheduler.entropy().read(arch::core_id(), arch::now_ns(), true, arch::fresh_entropy);
-    if let Ok((bytes, quality)) = read {
+    let mut bytes = [0; 32];
+    let read = scheduler.entropy().read_into(arch::core_id(), arch::now_ns(), true, arch::fresh_entropy, &mut bytes);
+    if let Ok(quality) = read {
         page[..32].copy_from_slice(&bytes);
         page[32..].copy_from_slice(&quality.to_le_bytes());
     }
-    page
+    let kept = keep(&page);
+    wipe(&mut bytes);
+    wipe(&mut page);
+    kept
 }
 
 /// Says what was counted (`docs/metrics.md`).

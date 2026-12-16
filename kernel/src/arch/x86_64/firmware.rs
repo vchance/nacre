@@ -10,6 +10,7 @@
 use core::ffi::c_void;
 use core::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
+use nacre_core::entropy::wipe;
 use nacre_core::wallclock::{Civil, firmware_time};
 
 use super::efi::{BootServices, Guid, Status, TableHeader};
@@ -81,8 +82,7 @@ pub(super) unsafe fn collect(services: *mut BootServices, runtime: *mut RuntimeS
             }
             SEED_BYTES.store(bytes.len() as u64, Relaxed);
         }
-        // SAFETY: the buffer is ours; written so that the wipe is not elided.
-        unsafe { core::ptr::write_volatile(&mut bytes, [0; 32]) };
+        wipe(&mut bytes);
     }
     if runtime.is_null() {
         return;
@@ -122,8 +122,7 @@ pub fn take_seed(mut give: impl FnMut(&[u8])) {
     if length != 0 {
         give(&bytes[..length.min(32)]);
     }
-    bytes.fill(0);
-    core::hint::black_box(&mut bytes);
+    wipe(&mut bytes);
 }
 
 /// The firmware's time and the time-stamp counter when it was read, if the

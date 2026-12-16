@@ -29,7 +29,7 @@ use core::arch::asm;
 use core::arch::x86_64::__cpuid_count;
 use core::sync::atomic::{AtomicU64, AtomicU8, Ordering::Relaxed};
 
-use nacre_core::entropy::{Entropy, quality};
+use nacre_core::entropy::{Entropy, quality, wipe};
 
 const PROBED: u8 = 1;
 const RDRAND: u8 = 2;
@@ -130,7 +130,7 @@ pub fn fresh(entropy: &Entropy) {
         if got != 0 {
             entropy.mix(source, &bytes[..8 * got], bits_a_word * got as u64);
         }
-        bytes.fill(0);
+        wipe(&mut bytes);
     };
     if have & RDSEED != 0 {
         gather(rdseed, 16, quality::CPU_SEED, 64);
