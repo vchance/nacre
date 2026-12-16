@@ -314,6 +314,22 @@ free and waiting tables load, is the pool. The two rings hold the same record
 for the same sequence number; either will do. Nothing is replayed and nothing
 is written by opening. A pool with no candidate is not a pool.
 
+A root record of an unknown version, or the newest candidate carrying an
+`incompat` bit the reader does not know, ends the search with a refusal: an
+older root does not say what the pool uses now (section 13).
+
+A root record that only one ring holds is not an error: a power cut between
+the two writes leaves it, and so does damage to one copy. The checker notes
+it; the checkpoints that follow write over it.
+
+**Formatting.** Three steps, each flushed before the next: write zeros over
+both labels; write zeros over both rings; write the labels. Then the first
+checkpoint, number 1, with an empty root directory. A power cut during it
+leaves the pool that was there before, whole (the first step did not land),
+or a device that does not open, or the new pool. It never leaves the earlier
+pool opening at an older root, which zeroing the rings first would (found by
+the power-cut tests).
+
 ## 8. Free space, and blocks waiting for reuse
 
 Table 5 holds the free runs of the data area: sorted, not overlapping, not
@@ -336,9 +352,20 @@ checkpoint `s` and may not be reused yet.
   changes. During that it does not merge or remove nodes, which is why a leaf
   may be empty.
 
-A reserve of `max(32, data blocks / 64)` blocks is kept from ordinary
-transactions, so that removal and retention can always run (note 13). It is a
-rule of the writer, not of the format.
+A reserve of `max(64, data blocks / 64)` blocks is kept from transactions
+that add data, so that removal and retention can always run (note 13). It is
+a rule of the writer, not of the format. When a transaction does not fit, the
+writer drops the oldest commits no pin holds and makes the checkpoints that
+let their blocks be reused, before it answers `NO_SPACE`.
+
+A chunk and a node are each one run of blocks, so free blocks in pieces
+shorter than a chunk are of no use to it. The writer admits a commit only if
+the free runs hold places for the longest run it must write, enough for that
+commit and for what earlier commits have not yet written; a pool is never
+failed by a checkpoint that finds blocks but no run (found by the
+measurement, not by a test). Nothing in version 1 moves data to join free
+space: a pool whose pinned history is scattered can refuse a large chunk
+while it has blocks. Moving segments is the note's stage F2.
 
 ## 9. The dead list
 
@@ -426,6 +453,23 @@ The oracles:
    request `i`, or `j + 1`. Nothing else is allowed.
 3. *Reachability.* Section 8's partition and section 9's invariants, after
    every checkpoint.
+4. *Damage.* With any bytes of the device changed: nothing panics or runs
+   without end; whatever is read is what the model says or an error; a pool
+   opened read-only writes nothing; and the scrub names every damaged run
+   that the root in use reaches.
+
+Where they are run (`fs/tests`): 1 and 3 in `model.rs` (random transactions,
+races, checkpoints, pins, drops, reopenings, on an empty volume and on one
+with trees of several levels); 2 in `crash.rs`, for every prefix of the
+request log of each scenario, with the pending writes all kept, all lost,
+each lost alone, each kept alone, every subset when few and random subsets
+otherwise, and the write in flight torn at sector boundaries from either end
+or turned partly to noise, with and without `FUA`, and with a second power
+cut during the writes that follow recovery; 4 in `corrupt.rs` and in the fuzz
+target `fuzz/fuzz_targets/fs.rs`, which can also tell the store not to
+compare hashes (`cfg(fuzzing)` only) so that changed nodes reach the code
+that reads them. `tests/data/golden-v1.txt` is the byte-exact image of a
+small pool; a change to it is a format change.
 
 ## 12. Where this document changes the note
 
@@ -453,6 +497,32 @@ Each is also recorded in the note at the place it changes.
    directory record names its parent (needed to refuse moving a directory
    into itself without a search).
 
+8. **Two transactions that write the same file conflict**, whichever bytes
+   they write. The record (size, change stamp) is one item and both change
+   it. Entries of one directory under different names do commute (7).
+9. **`link` refuses to give a directory's holders more than the caller
+   holds**: the file handle's rights must include the directory handle's.
+   Otherwise a holder of a read-only file handle and a writable directory
+   could look the file up again with the directory's rights.
+10. **The block device is a synchronous trait** (`read`, `write` with `FUA`,
+    `flush`, `info`) in F1, not the note's request state machine. The store
+    is driven by one caller and has no thread of its own; the ring protocol
+    of F4 goes behind the same four calls or replaces them then.
+11. **Not in F1**: `restore` and hole punching as operations (a file is
+    truncated and written again); `diff` scoped to a directory (it is of two
+    whole commits, and skips shared subtrees); branches, encryption, mirrors,
+    repair, quotas (all F2, as the note has them).
+12. **The free and waiting tables are read whole at opening**, and the
+    checker walks every kept commit in full. Both are linear in what the pool
+    holds and will want to be lazy before pools are large.
+13. **An object identifier is never used again**, and one handed to a
+    transaction that aborts is skipped while the pool stays open (the volume
+    record's counter moves only at a commit that created something).
+14. **A writable open steps back to an older root** when the newest root's
+    trees do not read, as a read-only one does, and then writes on from
+    there. Whether a writable open should refuse instead and leave the
+    choice to a person is an open question for the owner.
+
 ## 13. What a reader must refuse
 
 - A label or root record whose magic, hash or length is wrong; a format
@@ -470,7 +540,7 @@ Each is also recorded in the note at the place it changes.
 - A node whose magic, level (against its pointer), birth (against its
   pointer), tree byte, used length, item bounds or key order is wrong, whose
   bytes after `used` are not zero, whose level is above 12, or whose child
-  pointers are not of the level below.
+  pointers are not of the level below or are born after the node.
 - A record (volume, commit, object, entry) of the wrong length or with
   non-zero reserved bytes, an unknown object kind, a chunk shift outside
   12..20.

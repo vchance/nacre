@@ -1,6 +1,8 @@
 # The file system: a versioned, verified, capability-named store
 
-Status: **proposal**, second revision, 2026-12-16. Nothing here is built.
+Status: **proposal**, second revision, 2026-12-16. Stages F0 and F1 are
+built (section 24.1): the format note and the core crate `fs`, on the host
+only. Nothing else is.
 It is not accepted: `CONTRIBUTING.md` requires a calendar day and a hostile
 read by someone who did not write it (section 27).
 
@@ -2167,6 +2169,96 @@ it does not need FM2 unless a program it must run does.
 "Seems to work" (section 23) is a judgement the owner makes at any
 stage from F4 on. The plan does not mark a stage at which it becomes
 true.
+
+### 24.1 What is built: F0 and F1 (2026-12-16)
+
+**F0.** `docs/filesystem-format.md`: the on-disk format, version 1, byte
+for byte; the checkpoint and opening rules; the free-space and dead-list
+rules; what a reader refuses; the reference model and the four oracles.
+
+**F1.** The crate `fs` (package `nacre-fs`): `no_std` with `alloc`,
+`#![forbid(unsafe_code)]`, no dependency, no I/O of its own. About 6,100
+lines without tests (BLAKE3 340, codecs 1,000, devices 510, the tree 830,
+the allocator and verified reads 300, the pool, transactions and checkpoint
+1,130, operations and handles 710, history 440, the checker, scrub and
+export 900), the reference model 700, the host tool 375, and 3,400 lines
+of tests and fuzz target.
+
+- One device, one clear volume: files (inline to 2,048 bytes, else chunks
+  of 4 KiB to 1 MiB chosen at creation), directories, attributes, hard
+  links to files, rename; handles with rights that only shrink.
+- Transactions as the primitive, optimistic, serialisable on what they
+  read and wrote; `Atomic` or `Durable`.
+- The checkpoint protocol and the two rings of 64 root records; opening
+  after a power cut with nothing replayed; the reuse delay of three
+  checkpoints.
+- History: every checkpoint that changed the volume is a commit; `open_at`,
+  pins, `drop_commit` with the dead-list rule, retention tiers, `versions`,
+  `diff`, usage; history is given up before a write is refused.
+- The format version, the three kinds of feature flag, the `EXPERIMENTAL`
+  flag; read-only opening that writes nothing.
+- `check` (every invariant of the format note), `scrub`, `export`; the host
+  tool `nacre-fs` (mkfs, info, check, scrub, ls, cat, export, tar).
+- Devices: in memory; in a file; and one that logs every request, fails on
+  demand, and whose log rebuilds every disk a power cut could leave.
+
+**Not built, and left where this note has it**: encryption and `purge`
+(the format keeps their fields zero), two metadata copies, mirrors, repair,
+segment moves, branches, quotas, the salvage tool (F2); the service, the
+caches and mapping (F3, FM); `restore` and hole punching as operations; a
+`diff` scoped to a directory.
+
+**How it was tested** (format note, section 11). The model-based tests
+compare the store with the model after every step and every kept commit at
+every checkpoint. The power-cut tests take five scenarios and forty random
+ones, and for every prefix of the request log build the disks a cut could
+leave; each must open, pass the checker, equal the model at the last
+acknowledged checkpoint or the one in the making, and take further writes
+with a second cut during them. Run once without bounds: 2,919 moments of
+power loss (and those of formatting), 394,750 disks from the first cut and
+319,318 from the second, none failing, in 25 minutes of processor time.
+`cargo host-test` runs a bounded part (about 29,000 disks). The damage
+tests change every kind of block; the fuzz target does the same with hash
+comparison switched off. Mutations of the store (no flush before the root
+record, none after it, no reuse delay) are caught by these tests.
+
+**What the tests found in the code**, all fixed: an aborted `create`
+advanced the object counter in memory and not on disk; change stamps
+carried the sequence number of the operation's moment, not of the commit's
+checkpoint; a power cut while formatting over an older pool could leave
+that pool opening at an older root; removing a large file on a nearly full
+pool was refused (the space estimate counted file data as tree nodes); a
+pool whose free space was in pieces shorter than a chunk failed at the
+checkpoint instead of refusing or reclaiming at the commit; and, before
+any test ran, a merge of interior nodes that left a wrong separator.
+
+**Measured** (in memory, one core of an Apple M4, release build, other
+work running; not a gate): 23,000 to 57,000 small-file creates a second
+when a checkpoint covers a thousand, with 2.2 bytes written for each byte
+of content; 1,200 to 3,000 a second when each is durable, which writes 172
+KiB for a 1 KiB file (five volume nodes, five pool-tree nodes and two root
+blocks at every checkpoint: the cost of a checkpoint is the thing to
+reduce, and an intent log is the note's answer in F6); 320 to 750 MiB/s
+writing a large file in order at 1.00 bytes written for each byte, and 410
+to 790 MiB/s reading it back verified; a 4 KiB overwrite of a 128 KiB
+chunk writes the chunk again, 33 bytes for each byte. The checker walks
+every kept commit in full, which took 9 to 140 seconds on that pool of
+thousands of commits; it must become incremental before pools are large.
+
+**Where F1 departs from this note** (format note, section 12, has each
+with its reason): a root slot is a 4 KiB block; `restore` cannot share old
+chunks; two transactions that write one file conflict; `link` refuses to
+add rights; the block device is a synchronous trait, not a request state
+machine (section 22), in F1; the free tables are read whole at opening
+and the checker is linear in commits times tree; formatting destroys the
+labels before the rings; free space is admitted by runs as well as blocks;
+a writable open steps back to an older root as a read-only one does.
+
+**Next: F2**, as the table has it. Before it: the hostile read of this
+note and of the format note that F0 asks for; the owner's answer on
+whether a writable open may step back to an older root; and a decision on
+whether F2 or F3 comes first, since F3 (the service on a RAM block device)
+needs nothing of F2.
 
 ## 25. Sources
 
