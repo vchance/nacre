@@ -49,13 +49,15 @@ pub(super) enum Claim {
     Line(u32),
     /// Ports `first..end`.
     Ports { first: u32, end: u32 },
+    /// The PCI function at this address (`scheduler::dma`).
+    Function(u32),
 }
 
 impl Claim {
     fn overlaps(self, other: Claim) -> bool {
         match (self, other) {
             (Claim::Memory { base: a, end: b }, Claim::Memory { base: c, end: d }) => a < d && c < b,
-            (Claim::Line(a), Claim::Line(b)) => a == b,
+            (Claim::Line(a), Claim::Line(b)) | (Claim::Function(a), Claim::Function(b)) => a == b,
             (Claim::Ports { first: a, end: b }, Claim::Ports { first: c, end: d }) => {
                 a < d && c < b
             }
@@ -176,7 +178,7 @@ impl<H: Host> Scheduler<H> {
 impl<H: Host> Locked<'_, '_, H> {
     /// The capability in `slot` of domain `d` is the authority to make device
     /// objects.
-    fn device_control(&self, d: usize, slot: u64) -> Result<(), u64> {
+    pub(super) fn device_control(&self, d: usize, slot: u64) -> Result<(), u64> {
         self.capability(d, slot, rights::CONTROL, |object| {
             matches!(object, Object::DeviceControl)
         })
@@ -187,7 +189,7 @@ impl<H: Host> Locked<'_, '_, H> {
     /// it, with a capability in domain `d`. The object sits in a chunk of the
     /// kernel's: the call names no budget, and `DEVICE_SLOTS` bounds how many
     /// there are.
-    fn claim(
+    pub(super) fn claim(
         &mut self,
         d: usize,
         claim: Claim,

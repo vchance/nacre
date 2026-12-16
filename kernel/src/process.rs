@@ -650,6 +650,11 @@ fn finished(scheduler: &Scheduler) -> bool {
     )
 }
 
+/// A machine with no PCI functions and no IOMMU the kernel drives: on x86-64
+/// the functions and the VT-d units are in `arch::x86_64::iommu`.
+#[cfg(not(target_arch = "x86_64"))]
+impl nacre_core::dma::DmaHost for Hw {}
+
 impl Host for Hw {
     type Context = Context;
     type Fault = crate::fault::Fault;

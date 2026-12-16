@@ -29,7 +29,9 @@ use std::rc::Rc;
 use libfuzzer_sys::arbitrary::Unstructured;
 use libfuzzer_sys::fuzz_target;
 use nacre_core::cap::{Kind, ObjectId, Rights, SLOTS, rights};
+use nacre_core::dma::quality;
 use nacre_core::fake::{COM_PORTS, DEVICE_BASE, DEVICE_PAGES, Fake, FakeContext, LINES, World};
+use nacre_core::fake_dma;
 use nacre_core::object::{Account, Object, Service};
 use nacre_core::scheduler::{
     After, Event, MAX_DOMAINS, Run, Scheduler, State, WORDS, call, status,
@@ -107,6 +109,13 @@ impl Driver {
         // The kernel pool holds page tables and objects, and when it is empty
         // the kernel takes sandbox frames; both are counted.
         let world = World::with_pool(FRAMES, FLOOR);
+        // Three PCI functions behind the machine's IOMMU, whose model keeps
+        // translations cached until they are invalidated (`check_waits`
+        // compares the cache with the windows), and one with no IOMMU.
+        fake_dma::add_function(FUNCTIONS[0], quality::CONFINED, 0, 0);
+        fake_dma::add_function(FUNCTIONS[1], quality::CONFINED | quality::WEAKER, 0, 0);
+        fake_dma::add_function(FUNCTIONS[2], quality::CONFINED, 0, 0);
+        fake_dma::add_function(FUNCTIONS[3], quality::TRUSTED, 0, 0);
         let before = world.free_count() + world.kernel_free_count();
         let mut d = Driver {
             scheduler: Rc::new(Scheduler::new()),
@@ -436,6 +445,38 @@ impl Driver {
                 args[1] = u64::from(first) + (seed >> 8) % 3;
                 args[2] = (seed >> 16) % u64::from(count);
             }
+            // PCI functions and DMA: a few functions, spaces and addresses,
+            // so that claims, attachments and windows collide.
+            call::PCI_INFO => {
+                args[0] = CONTROL;
+                args[1] %= 6;
+                args[2] %= 7;
+            }
+            call::PCI_CLAIM => {
+                args[0] = CONTROL;
+                args[1] = u64::from(FUNCTIONS[seed as usize % FUNCTIONS.len()]);
+            }
+            call::DMA_CREATE if seed & 3 != 0 => args[0] = BUDGET_SLOT,
+            call::DMA_ATTACH => {
+                args[0] = self.held(p, Kind::Dma, seed).unwrap_or(args[0]);
+                args[1] = self.held(p, Kind::Function, seed >> 8).unwrap_or(args[1]);
+            }
+            call::DMA_MAP => {
+                args[0] = self.held(p, Kind::Dma, seed).unwrap_or(args[0]);
+                args[1] = self.held(p, Kind::Other, seed >> 8).unwrap_or(args[1]);
+                args[2] = device_address(seed >> 16);
+                args[3] = if seed & 1 << 40 == 0 { 3 } else { args[3] % 5 };
+            }
+            call::DMA_UNMAP => {
+                args[0] = self.held(p, Kind::Dma, seed).unwrap_or(args[0]);
+                args[1] = device_address(seed >> 16);
+            }
+            call::DMA_INFO => args[0] = self.held(p, Kind::Function, seed).unwrap_or(args[0]),
+            call::DMA_PHYSICAL => {
+                args[0] = self.held(p, Kind::Function, seed).unwrap_or(args[0]);
+                args[1] = self.held(p, Kind::Other, seed >> 8).unwrap_or(args[1]);
+                args[2] %= 9;
+            }
             call::INTERRUPT_BIND => {
                 args[0] = self.held(p, Kind::Interrupt, seed).unwrap_or(args[0]);
                 args[1] = 2;
@@ -491,6 +532,16 @@ impl Driver {
     }
 }
 
+/// The PCI functions of the machine: 00:03.0 to 00:06.0.
+const FUNCTIONS: [u32; 4] = [3 << 3, 4 << 3, 5 << 3, 6 << 3];
+
+/// One of a few device addresses, close enough for windows to overlap, and
+/// on both sides of a last-level table and of a gigabyte.
+fn device_address(seed: u64) -> u64 {
+    let base = [0, 0x1f_8000, 0x3fff_c000, 0x7f_ffff_0000][(seed & 3) as usize];
+    base + ((seed >> 2) % 12) * 4096
+}
+
 fn argument(u: &mut Unstructured) -> u64 {
     match u.arbitrary::<u8>().unwrap_or(0) % 5 {
         0 => AWKWARD[u.arbitrary::<u8>().unwrap_or(0) as usize % AWKWARD.len()],
@@ -530,6 +581,14 @@ fuzz_target!(|data: &[u8]| {
             // Time passes, and deadlines fall due.
             d.advance(args[7] % 200_000);
             d.check();
+        }
+        if (240..250).contains(&number) {
+            // A device asks for memory: what it reaches is cached by the
+            // IOMMU's model, and checked against the windows from here on.
+            let function = FUNCTIONS[args[6] as usize % FUNCTIONS.len()];
+            fake_dma::device_access(function, device_address(args[5]), mode & 1 != 0);
+            d.check();
+            continue;
         }
         if number >= 250 {
             d.interrupt(LINES.start + (args[6] % 4) as u32);

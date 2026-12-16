@@ -225,6 +225,12 @@ pub enum Object<A: Arch> {
     Interrupt { line: u32, slot: Slot },
     /// `count` I/O ports from `first`.
     Ports { first: u16, count: u16, slot: Slot },
+    /// A PCI function a program holds (`docs/iommu.md`): `address` is its
+    /// segment, bus, device and function, and `slot` the claim on it.
+    Function { address: u32, slot: Slot },
+    /// A DMA space: what a device may reach. Its tables and windows are the
+    /// scheduler's (`crate::dma`), in `slot`.
+    Dma { slot: Slot },
     /// Pages that holders with the read right can map, and the budget they
     /// were charged to, if any.
     Memory {
@@ -316,6 +322,8 @@ impl<A: Arch> Object<A> {
             Object::DeviceMemory { slot, .. } => (Kind::DeviceMemory, *slot),
             Object::Interrupt { slot, .. } => (Kind::Interrupt, *slot),
             Object::Ports { slot, .. } => (Kind::Ports, *slot),
+            Object::Function { slot, .. } => (Kind::Function, *slot),
+            Object::Dma { slot } => (Kind::Dma, *slot),
             Object::Service(which) => (Kind::Service, *which as Slot),
             _ => (Kind::Other, 0),
         }
@@ -683,6 +691,7 @@ impl<A: Arch> Objects<A> {
                     | Object::DeviceMemory { .. }
                     | Object::Interrupt { .. }
                     | Object::Ports { .. }
+                    | Object::Function { .. }
             ),
             "charged objects are made with create_charged"
         );

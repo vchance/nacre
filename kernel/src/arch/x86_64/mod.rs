@@ -8,6 +8,7 @@ mod exception;
 mod firmware;
 mod fpu;
 mod ioapic;
+mod iommu;
 mod local;
 pub mod paging;
 mod random;

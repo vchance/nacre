@@ -1,0 +1,865 @@
+//! PCI functions and DMA spaces (`docs/iommu.md` sections 11 and 12), on the
+//! fake machine's IOMMU (`fake_dma`), which translates a device's accesses
+//! through a cache that only an invalidation empties.
+
+use std::collections::BTreeMap;
+
+use proptest::prelude::*;
+
+use super::harness::{Outcome, Rig, failed};
+use crate::cap::{ObjectId, rights};
+use crate::dma::{self, quality, reason};
+use crate::fake::{DEVICE_BASE, Fake};
+use crate::fake_dma::{self, Event};
+use crate::mm::PAGE;
+use crate::scheduler::{BUDGET_SLOT, call, status};
+
+const BUDGET: usize = 1600;
+const B: u64 = BUDGET_SLOT as u64;
+const CONTROL: u64 = 0;
+/// 00:03.0, 00:04.0, 00:05.0 and 00:06.0.
+const EDU: u32 = 3 << 3;
+const WEAK: u32 = 4 << 3;
+const TRUSTED: u32 = 5 << 3;
+const REFUSED: u32 = 6 << 3;
+const READ: u64 = dma::access::READ;
+const WRITE: u64 = dma::access::WRITE;
+const P: u64 = PAGE as u64;
+
+struct World {
+    rig: Rig,
+    p: usize,
+    budget: ObjectId,
+}
+
+fn world() -> World {
+    let mut rig = Rig::new(4096);
+    fake_dma::add_function(EDU, quality::CONFINED, 0xfea0_0000, 256);
+    fake_dma::add_function(WEAK, quality::CONFINED | quality::WEAKER, 0, 0);
+    fake_dma::add_function(TRUSTED, quality::TRUSTED, 0, 0);
+    fake_dma::add_function(REFUSED, reason::MULTI_FUNCTION << quality::REASON_SHIFT, 0, 0);
+    let control = rig.control();
+    let budget = rig.budget(BUDGET);
+    let p = rig.spawn(&[(control, rights::CONTROL)], budget);
+    World { rig, p, budget }
+}
+
+impl World {
+    fn ok(&mut self, number: u64, args: [u64; 4]) -> [u64; 3] {
+        let answer = self.rig.ok(self.p, number, args);
+        self.rig.check();
+        answer
+    }
+
+    fn refused(&mut self, number: u64, args: [u64; 4], status: u64) {
+        assert_eq!(self.rig.call(self.p, number, args), failed(status), "call {number} {args:x?}");
+        self.rig.check();
+    }
+
+    /// A free slot of the program's table, from the top.
+    fn free_slot(&self) -> u64 {
+        let d = self.rig.domain(self.p);
+        (8..BUDGET_SLOT as u64)
+            .rev()
+            .find(|&slot| self.rig.scheduler.capability_of(d, slot).is_none())
+            .expect("a free slot")
+    }
+
+    /// Claims the function at `address`: its slot and its mark.
+    fn claim(&mut self, address: u32) -> (u64, u64) {
+        let slot = self.free_slot();
+        let args = [CONTROL, u64::from(address), slot, 0];
+        match self.rig.call_exact(self.p, call::PCI_CLAIM, args) {
+            Outcome::Reply([status::OK, mark, _]) => (slot, mark),
+            other => panic!("PCI_CLAIM gave {other:?}"),
+        }
+    }
+
+    fn space(&mut self) -> u64 {
+        self.ok(call::DMA_CREATE, [B, 0, 0, 0])[1]
+    }
+
+    fn memory(&mut self, pages: u64) -> u64 {
+        self.ok(call::ALLOCATE, [B, pages, 0, 0])[1]
+    }
+
+    /// The physical address of page `page` of the memory object in `slot`.
+    fn frame(&self, slot: u64, page: usize) -> usize {
+        let object = self.rig.object_in(self.p, slot).expect("a capability");
+        self.rig.scheduler.global().objects.get(object).expect("an object").page_address(page)
+    }
+
+    /// A space with the confined function attached: space, function.
+    fn attached(&mut self) -> (u64, u64) {
+        let space = self.space();
+        let (device, _) = self.claim(EDU);
+        self.ok(call::DMA_ATTACH, [space, device, 0, 0]);
+        (space, device)
+    }
+
+    fn left(&self) -> usize {
+        self.rig.left(self.budget)
+    }
+
+    fn free(&self) -> usize {
+        self.rig.world.free_count() + self.rig.world.kernel_free_count()
+    }
+}
+
+fn reads(address: u32, at: u64) -> Option<usize> {
+    fake_dma::device_access(address, at, false)
+}
+
+fn writes(address: u32, at: u64) -> Option<usize> {
+    fake_dma::device_access(address, at, true)
+}
+
+#[test]
+fn functions_are_listed_with_what_the_rule_says_of_them() {
+    let mut w = world();
+    let info = |w: &mut World, index: u64, bar: u64| {
+        w.rig.call8(w.p, call::PCI_INFO, [CONTROL, index, bar, 0, 0, 0, 0, 0]);
+        w.rig.answer(w.p)
+    };
+    let edu = info(&mut w, 0, 0);
+    assert_eq!(edu[..6], [status::OK, u64::from(EDU), 0x1000_ff00_11e8_1234, quality::CONFINED, 0xfea0_0000, 256]);
+    assert_eq!(info(&mut w, 0, 1)[4..6], [0, 0]);
+    assert_eq!(info(&mut w, 1, 0)[3], quality::CONFINED | quality::WEAKER);
+    assert_eq!(info(&mut w, 2, 0)[3], quality::TRUSTED);
+    assert_eq!(info(&mut w, 3, 0)[3], reason::MULTI_FUNCTION << quality::REASON_SHIFT);
+    w.refused(call::PCI_INFO, [CONTROL, 4, 0, 0], status::INVALID);
+    w.refused(call::PCI_INFO, [CONTROL, 0, 6, 0], status::INVALID);
+    w.refused(call::PCI_INFO, [CONTROL, u64::MAX, 0, 0], status::INVALID);
+    // Only the holder of the device control asks.
+    w.refused(call::PCI_INFO, [B, 0, 0, 0], status::NO_CAPABILITY);
+    w.refused(call::PCI_INFO, [9, 0, 0, 0], status::NO_CAPABILITY);
+    // Held, it says so; and what it faulted.
+    let (device, _) = w.claim(EDU);
+    assert_eq!(info(&mut w, 0, 0)[3], quality::CONFINED | quality::CLAIMED);
+    w.ok(call::DELETE, [device, 0, 0, 0]);
+    assert_eq!(info(&mut w, 0, 0)[3], quality::CONFINED | quality::SPENT);
+}
+
+#[test]
+fn a_function_is_handed_out_as_the_rule_says_marked_and_once() {
+    let mut w = world();
+    let slot = w.free_slot();
+    w.refused(call::PCI_CLAIM, [B, u64::from(EDU), slot, 0], status::NO_CAPABILITY);
+    assert_eq!(
+        w.rig.call_exact(w.p, call::PCI_CLAIM, [CONTROL, 0x777, slot, 0]),
+        failed(status::INVALID)
+    );
+    assert_eq!(
+        w.rig.call_exact(w.p, call::PCI_CLAIM, [CONTROL, 1 << 40, slot, 0]),
+        failed(status::INVALID)
+    );
+    assert_eq!(
+        w.rig.call_exact(w.p, call::PCI_CLAIM, [CONTROL, u64::from(REFUSED), slot, 0]),
+        failed(status::NOT_PERMITTED)
+    );
+    // A destination that is taken: nothing is claimed.
+    assert_eq!(
+        w.rig.call_exact(w.p, call::PCI_CLAIM, [CONTROL, u64::from(EDU), CONTROL, 0]),
+        failed(status::OCCUPIED)
+    );
+    assert!(fake_dma::take_events().is_empty());
+
+    let used = w.rig.frames_used();
+    let left = w.left();
+    let (device, mark) = w.claim(EDU);
+    assert_eq!(mark, quality::CONFINED);
+    assert_eq!(w.rig.rights_in(w.p, device), Some(rights::CONTROL));
+    // Paid for by nobody, as other device objects are.
+    assert_eq!(w.left(), left);
+    assert!(w.rig.frames_used() <= used + 1);
+    assert_eq!(w.claim(WEAK).1, quality::CONFINED | quality::WEAKER);
+    let (trusted, mark) = w.claim(TRUSTED);
+    assert_eq!(mark, quality::TRUSTED);
+    assert_eq!(
+        fake_dma::take_events(),
+        [Event::Claimed(EDU), Event::Claimed(WEAK), Event::Claimed(TRUSTED)]
+    );
+    // The marks reach the log.
+    let log = w.rig.world.log().join("\n");
+    assert!(log.contains("pci 0000:00:03.0: handed out, confined"), "{log}");
+    assert!(log.contains("pci 0000:00:04.0: handed out, confined, WEAKER"), "{log}");
+    assert!(log.contains("pci 0000:00:05.0: handed out, TRUSTED"), "{log}");
+    // Held: nobody else gets it.
+    let slot = w.free_slot();
+    assert_eq!(
+        w.rig.call_exact(w.p, call::PCI_CLAIM, [CONTROL, u64::from(EDU), slot, 0]),
+        failed(status::FULL)
+    );
+    // A confined function reaches nothing until it is attached; a trusted one
+    // masters the bus from the start, and is never attached.
+    assert!(!fake_dma::with(|iommu| iommu.mastering.contains(&EDU)));
+    assert!(fake_dma::with(|iommu| iommu.mastering.contains(&TRUSTED)));
+    let space = w.space();
+    w.refused(call::DMA_ATTACH, [space, trusted, 0, 0], status::REFUSED);
+    assert_eq!(w.ok(call::DMA_INFO, [device, 0, 0, 0])[1], quality::CONFINED | quality::CLAIMED);
+    assert_eq!(w.ok(call::DMA_INFO, [trusted, 0, 0, 0])[1], quality::TRUSTED | quality::CLAIMED);
+    w.refused(call::DMA_INFO, [space, 0, 0, 0], status::NO_CAPABILITY);
+
+    // Released, it masters the bus no longer and is not handed out again.
+    w.ok(call::DELETE, [trusted, 0, 0, 0]);
+    w.ok(call::DELETE, [device, 0, 0, 0]);
+    assert_eq!(fake_dma::take_events(), [Event::Released(TRUSTED), Event::Released(EDU)]);
+    assert!(!fake_dma::with(|iommu| iommu.mastering.contains(&TRUSTED)));
+    let slot = w.free_slot();
+    assert_eq!(
+        w.rig.call_exact(w.p, call::PCI_CLAIM, [CONTROL, u64::from(EDU), slot, 0]),
+        failed(status::NOT_PERMITTED)
+    );
+    w.rig.check();
+}
+
+#[test]
+fn a_device_reaches_its_windows_and_nothing_else() {
+    let mut w = world();
+    let space = w.space();
+    let (device, _) = w.claim(EDU);
+    let both = w.memory(3);
+    let read = w.memory(1);
+    w.ok(call::DMA_MAP, [space, both, 0x10_0000, WRITE]);
+    // Not attached: it cannot even ask, so nothing faults.
+    assert_eq!(reads(EDU, 0x10_0000), None);
+    assert_eq!(w.ok(call::DMA_INFO, [device, 0, 0, 0]), [status::OK, quality::CONFINED | quality::CLAIMED, 0]);
+    w.ok(call::DMA_ATTACH, [space, device, 0, 0]);
+    let root = match fake_dma::take_events()[..] {
+        [Event::Claimed(EDU), Event::Attached(EDU, 1, root)] => root,
+        ref other => panic!("{other:?}"),
+    };
+    assert!(root != 0);
+    // Mapped after the attachment: the IOMMU is told.
+    w.ok(call::DMA_MAP, [space, read, 0x7f_ffff_f000, READ]);
+    assert_eq!(fake_dma::take_events(), [Event::Mapped(1, 0x7f_ffff_f000, 1)]);
+
+    for page in 0..3 {
+        let at = 0x10_0000 + page as u64 * P;
+        assert_eq!(reads(EDU, at + 8), Some(w.frame(both, page) + 8));
+        assert_eq!(writes(EDU, at), Some(w.frame(both, page)));
+    }
+    assert_eq!(reads(EDU, 0x7f_ffff_fff8), Some(w.frame(read, 0) + 0xff8));
+    // A read-only window is not written; nothing else is reached at all.
+    assert_eq!(writes(EDU, 0x7f_ffff_f000), None);
+    for outside in [0, 0xf_f000, 0x10_3000, 0x7f_ffff_e000, 1 << 39, 1 << 47, u64::MAX] {
+        assert_eq!(reads(EDU, outside), None, "{outside:#x}");
+        assert_eq!(writes(EDU, outside), None, "{outside:#x}");
+    }
+    // Each refusal was counted, and the holder can ask.
+    let info = w.rig.ok(w.p, call::DMA_INFO, [device, 0, 0, 0]);
+    assert_eq!(info, [status::OK, quality::CONFINED | quality::CLAIMED | quality::ATTACHED, 15]);
+    assert_eq!(w.rig.answer(w.p)[3], 2);
+    // Another function reaches none of it.
+    let (other, _) = w.claim(WEAK);
+    assert_eq!(reads(WEAK, 0x10_0000), None);
+    // What happened is counted.
+    let counts = w.rig.scheduler.dma_counts();
+    assert_eq!((counts.confined, counts.weaker, counts.trusted), (1, 1, 0));
+    assert_eq!((counts.mapped, counts.pages_mapped, counts.unmapped, counts.attached), (2, 4, 0, 1));
+    // One function a space, one space a function.
+    w.refused(call::DMA_ATTACH, [space, other, 0, 0], status::OCCUPIED);
+    let second = w.space();
+    w.refused(call::DMA_ATTACH, [second, device, 0, 0], status::OCCUPIED);
+    w.ok(call::DMA_ATTACH, [second, other, 0, 0]);
+    assert_eq!(reads(WEAK, 0x10_0000), None);
+    w.rig.check();
+}
+
+#[test]
+fn what_a_window_may_be() {
+    let mut w = world();
+    let (space, _) = w.attached();
+    let memory = w.memory(2);
+    let big = w.memory(513);
+    let whole = w.memory(512);
+    for (address, status) in [
+        (0x1001, status::INVALID),
+        (0x800, status::INVALID),
+        ((1 << 39) - P, status::INVALID),
+        (1 << 39, status::INVALID),
+        (u64::MAX & !(P - 1), status::INVALID),
+        // The interrupt range, touched from below, inside and at its end.
+        (0xfee0_0000 - P, status::INVALID),
+        (0xfee0_0000, status::INVALID),
+        (0xfeef_f000, status::INVALID),
+    ] {
+        w.refused(call::DMA_MAP, [space, memory, address, WRITE], status);
+    }
+    w.refused(call::DMA_MAP, [space, big, 0, WRITE], status::INVALID);
+    w.refused(call::DMA_MAP, [space, memory, 0, 0], status::INVALID);
+    w.refused(call::DMA_MAP, [space, memory, 0, 2], status::INVALID);
+    w.refused(call::DMA_MAP, [space, memory, 0, 7], status::INVALID);
+    w.refused(call::DMA_MAP, [memory, memory, 0, WRITE], status::NO_CAPABILITY);
+    w.refused(call::DMA_MAP, [space, space, 0, WRITE], status::NO_CAPABILITY);
+    w.refused(call::DMA_MAP, [space, B, 0, WRITE], status::NO_CAPABILITY);
+    // A device's registers are not RAM: one device is not let drive another.
+    let registers = w.ok(call::DEVICE_MEMORY, [CONTROL, DEVICE_BASE as u64, 1, 0])[1];
+    w.refused(call::DMA_MAP, [space, registers, 0, READ], status::NO_CAPABILITY);
+    // The capability's rights bound what the device may do.
+    let read_only = w.ok(call::DERIVE, [memory, rights::READ, 0, 0])[1];
+    w.refused(call::DMA_MAP, [space, read_only, 0, WRITE], status::NOT_PERMITTED);
+    let no_read = w.ok(call::DERIVE, [memory, rights::WRITE, 0, 0])[1];
+    w.refused(call::DMA_MAP, [space, no_read, 0, READ], status::NOT_PERMITTED);
+    // Right next to the interrupt range, and at the very top, are fine.
+    w.ok(call::DMA_MAP, [space, memory, 0xfee0_0000 - 2 * P, WRITE]);
+    w.ok(call::DMA_MAP, [space, read_only, 0xfef0_0000, READ]);
+    w.ok(call::DMA_MAP, [space, whole, (1 << 39) - 512 * P, WRITE]);
+    assert_eq!(writes(EDU, (1 << 39) - 8), Some(w.frame(whole, 511) + 0xff8));
+    assert_eq!(writes(EDU, 0xfef0_0000), None);
+    // Windows do not overlap: before, across, inside, after.
+    for address in [0xfee0_0000 - 3 * P, 0xfee0_0000 - 2 * P, (1 << 39) - 2 * P, (1 << 39) - 513 * P] {
+        w.refused(call::DMA_MAP, [space, memory, address, WRITE], status::OCCUPIED);
+    }
+    w.refused(call::DMA_UNMAP, [space, 0xfee0_0000 - P, 0, 0], status::INVALID);
+    w.refused(call::DMA_UNMAP, [space, 0, 0, 0], status::INVALID);
+    w.refused(call::DMA_UNMAP, [memory, 0, 0, 0], status::NO_CAPABILITY);
+    // The same object twice, elsewhere, is two windows.
+    w.ok(call::DMA_MAP, [space, memory, 0x4000, READ]);
+    assert_eq!(reads(EDU, 0x5000), Some(w.frame(memory, 1)));
+    assert_eq!(writes(EDU, 0x5000), None);
+    // DMA_PHYSICAL is for trusted functions alone.
+    let (trusted, _) = w.claim(TRUSTED);
+    let device = w.free_slot() + 1;
+    let _ = device;
+    assert_eq!(
+        w.ok(call::DMA_PHYSICAL, [trusted, memory, 1, 0])[1],
+        w.frame(memory, 1) as u64
+    );
+    w.refused(call::DMA_PHYSICAL, [trusted, memory, 2, 0], status::INVALID);
+    w.refused(call::DMA_PHYSICAL, [trusted, read_only, 0, 0], status::NOT_PERMITTED);
+    w.refused(call::DMA_PHYSICAL, [trusted, registers, 0, 0], status::NO_CAPABILITY);
+    w.refused(call::DMA_PHYSICAL, [space, memory, 0, 0], status::NO_CAPABILITY);
+}
+
+#[test]
+fn a_space_and_its_tables_are_paid_for_by_its_budget_and_given_back() {
+    let mut w = world();
+    let (left, used) = (w.left(), w.rig.frames_used());
+    let space = w.space();
+    // Its list and its root, and (at first) a chunk for its object.
+    let cost = left - w.left();
+    assert!((2..=3).contains(&cost), "{cost}");
+    let left = w.left();
+    let memory = w.memory(2);
+    let paid = left - w.left();
+    // Two tables for the first window; none for one beside it; one for a
+    // window 2 MiB on; two for one in another gigabyte.
+    for (address, tables) in [(0x1000, 2), (0x8000, 0), (0x20_0000, 1), (0x4000_0000, 2)] {
+        let before = w.left();
+        w.ok(call::DMA_MAP, [space, memory, address, WRITE]);
+        assert_eq!(before - w.left(), tables, "{address:#x}");
+    }
+    // A window across two tables that fails for want of a slot costs what
+    // tables it made, which stay.
+    w.ok(call::DMA_UNMAP, [space, 0x8000, 0, 0]);
+    assert_eq!(left - paid - w.left(), 5);
+    // Out of budget: nothing is mapped and nothing is lost.
+    let poor = w.ok(call::SPLIT, [B, 3, 0, 0])[1];
+    let small = w.ok(call::DMA_CREATE, [poor, 0, 0, 0])[1];
+    w.refused(call::DMA_MAP, [small, memory, 0, WRITE], status::NO_MEMORY);
+    let none = w.ok(call::SPLIT, [B, 1, 0, 0])[1];
+    w.refused(call::DMA_CREATE, [none, 0, 0, 0], status::NO_MEMORY);
+    w.refused(call::DMA_CREATE, [memory, 0, 0, 0], status::NO_CAPABILITY);
+    w.ok(call::DELETE, [small, 0, 0, 0]);
+    w.ok(call::DELETE, [poor, 0, 0, 0]);
+    w.ok(call::DELETE, [none, 0, 0, 0]);
+    // Everything comes back with the space.
+    w.ok(call::DELETE, [space, 0, 0, 0]);
+    w.ok(call::DELETE, [memory, 0, 0, 0]);
+    assert_eq!(w.left(), left + cost);
+    assert_eq!(w.rig.frames_used(), used);
+}
+
+#[test]
+fn there_are_only_so_many_spaces_and_windows() {
+    let mut w = world();
+    let spaces: Vec<u64> = (0..dma::SPACES).map(|_| w.space()).collect();
+    w.refused(call::DMA_CREATE, [B, 0, 0, 0], status::FULL);
+    w.ok(call::DELETE, [spaces[3], 0, 0, 0]);
+    let again = w.space();
+    let memory = w.memory(1);
+    for n in 0..dma::WINDOWS as u64 {
+        w.rig.ok(w.p, call::DMA_MAP, [again, memory, n * 2 * P, READ]);
+    }
+    w.rig.check();
+    w.refused(call::DMA_MAP, [again, memory, 0x100_0000, READ], status::FULL);
+    w.ok(call::DMA_UNMAP, [again, 10 * P, 0, 0]);
+    w.ok(call::DMA_MAP, [again, memory, 0x100_0000, READ]);
+    // One capability's windows, all 64, go with it.
+    let left = w.left();
+    w.ok(call::DELETE, [memory, 0, 0, 0]);
+    // Its page, and perhaps the chunk its object was in.
+    assert!(w.left() > left);
+    assert_eq!(w.rig.scheduler.global().dma.windows, 0);
+}
+
+/// The frames free when the IOMMU confirmed each unmapping or detachment.
+fn confirmations() -> Vec<usize> {
+    fake_dma::take_events()
+        .into_iter()
+        .filter_map(|event| match event {
+            Event::Unmapped(.., free) | Event::Detached(.., free) => Some(free),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The rule of `crate::dma`, each way a window can go: the device, which has
+/// the translation cached, cannot reach the frames once they are free, and
+/// they were not free when the IOMMU confirmed it.
+#[test]
+fn memory_is_free_only_after_the_iommu_confirms_the_device_cannot_reach_it() {
+    for way in 0..6 {
+        let mut w = world();
+        let (space, device) = w.attached();
+        let parent = w.memory(4);
+        let memory = w.ok(call::DERIVE, [parent, rights::READ | rights::WRITE, 0, 0])[1];
+        w.ok(call::DMA_MAP, [space, memory, 0x2000, WRITE]);
+        let frame = w.frame(memory, 3);
+        assert_eq!(writes(EDU, 0x5000), Some(frame));
+        fake_dma::take_events();
+        let free = w.free();
+        let gone = |w: &mut World| {
+            assert_eq!(writes(EDU, 0x5000), None, "way {way}: still reached");
+            assert_eq!(reads(EDU, 0x2000), None, "way {way}: still reached");
+            w.rig.check();
+        };
+        match way {
+            // `DMA_UNMAP`: the window goes, the memory stays.
+            0 => {
+                w.ok(call::DMA_UNMAP, [space, 0x2000, 0, 0]);
+                assert_eq!(confirmations(), [free]);
+                gone(&mut w);
+                assert_eq!(w.free(), free);
+                w.ok(call::DELETE, [memory, 0, 0, 0]);
+                w.ok(call::DELETE, [parent, 0, 0, 0]);
+            }
+            // `DELETE` of the capability it was made through: the window
+            // goes, though another capability keeps the memory.
+            1 => {
+                w.ok(call::DELETE, [memory, 0, 0, 0]);
+                assert_eq!(confirmations(), [free]);
+                gone(&mut w);
+                assert_eq!(w.free(), free);
+                w.ok(call::DELETE, [parent, 0, 0, 0]);
+            }
+            // The other capability goes first: the window keeps the memory.
+            2 => {
+                w.ok(call::DELETE, [parent, 0, 0, 0]);
+                assert_eq!(writes(EDU, 0x5000), Some(frame));
+                assert_eq!(w.free(), free);
+                w.ok(call::DELETE, [memory, 0, 0, 0]);
+                assert_eq!(confirmations(), [free]);
+                gone(&mut w);
+            }
+            // `REVOKE` of its parent.
+            3 => {
+                w.ok(call::REVOKE, [parent, 0, 0, 0]);
+                assert_eq!(confirmations(), [free]);
+                gone(&mut w);
+                w.ok(call::DELETE, [parent, 0, 0, 0]);
+            }
+            // The space's last capability: the window, then the device.
+            4 => {
+                w.ok(call::DELETE, [space, 0, 0, 0]);
+                assert_eq!(confirmations(), [free, free]);
+                gone(&mut w);
+                assert_eq!(w.ok(call::DMA_INFO, [device, 0, 0, 0])[1], quality::CONFINED | quality::CLAIMED);
+                w.ok(call::DELETE, [memory, 0, 0, 0]);
+                w.ok(call::DELETE, [parent, 0, 0, 0]);
+            }
+            // The function's capability: it is detached, and blocked.
+            _ => {
+                w.ok(call::DELETE, [device, 0, 0, 0]);
+                assert_eq!(confirmations(), [free]);
+                gone(&mut w);
+                // The window is still the space's; nothing reaches it.
+                assert_eq!(w.rig.scheduler.global().dma.windows, 1);
+                w.ok(call::DELETE, [memory, 0, 0, 0]);
+                w.ok(call::DELETE, [parent, 0, 0, 0]);
+            }
+        }
+        assert!(w.free() >= free + 4, "way {way}: the memory was not freed");
+        gone(&mut w);
+    }
+}
+
+#[test]
+fn a_budget_destroyed_takes_its_windows_spaces_and_functions_in_bounded_steps() {
+    let mut w = world();
+    let (left, used) = (w.left(), w.rig.frames_used());
+    let sub = w.ok(call::SPLIT, [B, 400, 0, 0])[1];
+    // The space and the memory are paid for by the budget; the function is
+    // nobody's, and stays.
+    let (device_here, _) = w.claim(EDU);
+    let space = w.ok(call::DMA_CREATE, [sub, 0, 0, 0])[1];
+    w.ok(call::DMA_ATTACH, [space, device_here, 0, 0]);
+    let mut frames = Vec::new();
+    for n in 0..6u64 {
+        let memory = w.ok(call::ALLOCATE, [sub, 8, 0, 0])[1];
+        w.ok(call::DMA_MAP, [space, memory, n << 30, WRITE]);
+        assert_eq!(writes(EDU, n << 30), Some(w.frame(memory, 0)));
+        frames.push(memory);
+    }
+    // One of the windows is of memory another budget paid for.
+    let mine = w.memory(2);
+    w.ok(call::DMA_MAP, [space, mine, 0x7_0000, WRITE]);
+    assert_eq!(writes(EDU, 0x7_0000), Some(w.frame(mine, 0)));
+    fake_dma::take_events();
+    {
+        let mut global = w.rig.scheduler.global();
+        global.unmap_step = (2, 16);
+        global.table_step = (64, 2);
+    }
+    w.rig.paused = true;
+    assert_eq!(w.rig.call(w.p, call::DESTROY, [sub, 0, 0, 0]), Outcome::Blocked);
+    let mut steps = 0;
+    loop {
+        let free = w.free();
+        let outcome = w.rig.step(w.p);
+        // What the IOMMU confirmed in this step, it confirmed before the
+        // step freed anything.
+        let confirmed = confirmations();
+        assert!(confirmed.len() <= 2, "a step unmapped {} windows", confirmed.len());
+        if let Some(&first) = confirmed.first() {
+            assert_eq!(first, free);
+        }
+        steps += 1;
+        if outcome != Outcome::Blocked {
+            assert_eq!(outcome, Outcome::Reply([status::OK, 0, 0]));
+            break;
+        }
+        assert!(steps < 10_000);
+    }
+    assert!(steps > 8, "{steps} steps");
+    for n in 0..6u64 {
+        assert_eq!(writes(EDU, n << 30), None);
+    }
+    assert_eq!(writes(EDU, 0x7_0000), None);
+    let global = w.rig.scheduler.global();
+    assert!(global.dma.spaces.iter().all(Option::is_none));
+    assert_eq!(global.dma.windows, 0);
+    drop(global);
+    // The space's capability names nothing; the function is held, detached.
+    w.refused(call::DMA_MAP, [space, mine, 0, WRITE], status::GONE);
+    assert_eq!(w.ok(call::DMA_INFO, [device_here, 0, 0, 0])[1], quality::CONFINED | quality::CLAIMED);
+    for slot in [space, device_here, sub, mine] {
+        w.ok(call::DELETE, [slot, 0, 0, 0]);
+    }
+    for slot in frames {
+        w.ok(call::DELETE, [slot, 0, 0, 0]);
+    }
+    assert_eq!(w.left(), left);
+    assert_eq!(w.rig.frames_used(), used);
+}
+
+#[test]
+fn a_domain_that_ends_takes_its_windows_and_its_space_in_bounded_steps() {
+    let mut w = world();
+    let (left, used) = (w.left(), w.rig.frames_used());
+    let (space, device) = w.attached();
+    // Another program holds the function too, so it stays attached while
+    // this one's windows go.
+    let other = w.rig.budget(100);
+    let q = w.rig.spawn(&[], other);
+    let kept = w.rig.scheduler.give(w.rig.domain(w.p), device, w.rig.domain(q), rights::CONTROL);
+    let mut reached = Vec::new();
+    for n in 0..5u64 {
+        let memory = w.memory(16);
+        w.ok(call::DMA_MAP, [space, memory, n << 30 | 0x3000, WRITE]);
+        assert!(writes(EDU, n << 30 | 0x3000).is_some());
+        reached.push(n << 30 | 0x3000);
+    }
+    fake_dma::take_events();
+    {
+        let mut global = w.rig.scheduler.global();
+        global.unmap_step = (2, 32);
+        global.table_step = (64, 2);
+    }
+    assert_eq!(w.rig.call(w.p, call::EXIT, [0; 4]), Outcome::Ended);
+    // The exit's own hold removed no window: they go in the steps after.
+    assert!(confirmations().is_empty());
+    let u = w.rig.undertaker().expect("a thread to free the domain");
+    let mut steps = 0;
+    loop {
+        let free = w.free();
+        let outcome = w.rig.step(u);
+        let confirmed = confirmations();
+        assert!(confirmed.len() <= 2, "a step unmapped {} windows", confirmed.len());
+        if let Some(&first) = confirmed.first() {
+            assert_eq!(first, free);
+        }
+        steps += 1;
+        if outcome != Outcome::Blocked {
+            break;
+        }
+        assert!(steps < 10_000);
+    }
+    assert!(steps > 4, "{steps} steps");
+    for at in reached {
+        assert_eq!(writes(EDU, at), None);
+    }
+    w.rig.check();
+    assert!(w.rig.scheduler.global().dma.spaces.iter().all(Option::is_none));
+    // Everything is back, what the program itself cost too.
+    assert!(w.left() > left);
+    assert_eq!(w.left(), BUDGET);
+    // The other program still holds the function, which is attached to
+    // nothing; when it lets go, the function is released.
+    assert_eq!(w.rig.ok(q, call::DMA_INFO, [kept, 0, 0, 0])[1], quality::CONFINED | quality::CLAIMED);
+    assert!(!fake_dma::with(|iommu| iommu.spent.contains(&EDU)));
+    w.rig.ok(q, call::DELETE, [kept, 0, 0, 0]);
+    assert!(fake_dma::with(|iommu| iommu.spent.contains(&EDU)));
+    assert_eq!(w.rig.call(q, call::EXIT, [0; 4]), Outcome::Ended);
+    w.rig.check();
+    assert!(w.rig.frames_used() <= used + 1);
+}
+
+#[test]
+fn a_function_goes_with_the_budget_of_the_program_that_claimed_it() {
+    let mut w = world();
+    let sub = w.ok(call::SPLIT, [B, 300, 0, 0])[1];
+    let control = w.rig.control();
+    let paying = w.rig.object_in(w.p, sub).unwrap();
+    let q = w.rig.spawn(&[(control, rights::CONTROL)], paying);
+    assert_eq!(
+        w.rig.call_exact(q, call::PCI_CLAIM, [CONTROL, u64::from(EDU), 9, 0]),
+        Outcome::Reply([status::OK, quality::CONFINED, 0])
+    );
+    // This program holds it too, and attaches it to a space of its own.
+    let here = w.rig.scheduler.give(w.rig.domain(q), 9, w.rig.domain(w.p), rights::CONTROL);
+    let space = w.space();
+    let memory = w.memory(1);
+    w.ok(call::DMA_ATTACH, [space, here, 0, 0]);
+    w.ok(call::DMA_MAP, [space, memory, 0, WRITE]);
+    assert!(writes(EDU, 0).is_some());
+    fake_dma::take_events();
+    let mut outcome = w.rig.call(w.p, call::DESTROY, [sub, 0, 0, 0]);
+    for _ in 0..1000 {
+        if outcome != Outcome::Blocked {
+            break;
+        }
+        // The other program's thread leaves its core.
+        if w.rig.alive(q) {
+            let id = w.rig.scheduler.id(q);
+            w.rig.scheduler.interrupted(id);
+        }
+        outcome = w.rig.step(w.p);
+    }
+    assert_eq!(outcome, Outcome::Reply([status::OK, 0, 0]));
+    w.rig.check();
+    let events = fake_dma::take_events();
+    assert!(matches!(events[..], [Event::Detached(EDU, 1, _), Event::Released(EDU)]), "{events:?}");
+    assert_eq!(writes(EDU, 0), None);
+    w.refused(call::DMA_INFO, [here, 0, 0, 0], status::GONE);
+    // The space is whole, and takes another function.
+    let (other, _) = w.claim(WEAK);
+    w.ok(call::DMA_ATTACH, [space, other, 0, 0]);
+    assert!(writes(WEAK, 0).is_some());
+}
+
+#[test]
+fn a_space_held_twice_goes_with_its_last_capability() {
+    let mut w = world();
+    let (space, _) = w.attached();
+    let memory = w.memory(1);
+    w.ok(call::DMA_MAP, [space, memory, 0, WRITE]);
+    let copy = w.ok(call::DERIVE, [space, rights::CONTROL, 0, 0])[1];
+    w.ok(call::DELETE, [space, 0, 0, 0]);
+    assert!(writes(EDU, 0).is_some());
+    w.ok(call::DMA_MAP, [copy, memory, 0x1000, WRITE]);
+    w.ok(call::DELETE, [copy, 0, 0, 0]);
+    assert_eq!(writes(EDU, 0), None);
+    assert_eq!(writes(EDU, 0x1000), None);
+    assert!(w.rig.scheduler.global().dma.spaces.iter().all(Option::is_none));
+}
+
+#[test]
+fn four_levels_of_tables_work_as_three_do() {
+    let mut w = world();
+    fake_dma::with(|iommu| iommu.levels = 4);
+    let (left, used) = (w.left(), w.rig.frames_used());
+    let (space, _) = w.attached();
+    let memory = w.memory(2);
+    w.ok(call::DMA_MAP, [space, memory, 0x7f_c000_0000, WRITE]);
+    assert_eq!(writes(EDU, 0x7f_c000_1000), Some(w.frame(memory, 1)));
+    assert_eq!(writes(EDU, 0x80_c000_1000), None);
+    assert_eq!(writes(EDU, 0), None);
+    w.ok(call::DELETE, [memory, 0, 0, 0]);
+    assert_eq!(writes(EDU, 0x7f_c000_1000), None);
+    w.ok(call::DELETE, [space, 0, 0, 0]);
+    // The function object's share of a kernel chunk is not the budget's.
+    assert_eq!(w.left(), left);
+    assert!(w.rig.frames_used() <= used + 1);
+}
+
+#[test]
+#[should_panic(expected = "the IOMMU did not confirm an invalidation")]
+fn an_iommu_that_does_not_confirm_stops_the_kernel_before_memory_is_reused() {
+    let mut w = world();
+    let (space, _) = w.attached();
+    let memory = w.memory(1);
+    w.ok(call::DMA_MAP, [space, memory, 0, WRITE]);
+    fake_dma::with(|iommu| iommu.broken = true);
+    w.rig.call(w.p, call::DELETE, [memory, 0, 0, 0]);
+}
+
+#[test]
+fn every_table_written_is_synced_before_the_iommu_is_told() {
+    let mut w = world();
+    let (space, _) = w.attached();
+    let memory = w.memory(3);
+    let before = fake_dma::with(|iommu| iommu.synced);
+    w.ok(call::DMA_MAP, [space, memory, 0x1f_f000, WRITE]);
+    // Two new last-level tables and their parent's entries, and the entries
+    // written in each.
+    assert!(fake_dma::with(|iommu| iommu.synced) - before >= 4);
+    let before = fake_dma::with(|iommu| iommu.synced);
+    w.ok(call::DMA_UNMAP, [space, 0x1f_f000, 0, 0]);
+    assert!(fake_dma::with(|iommu| iommu.synced) - before >= 2);
+}
+
+#[derive(Clone, Debug)]
+enum Op {
+    /// Allocate an object of these pages.
+    Allocate(u64),
+    /// Map object `.0` at slot `.1` of a small set of addresses, in space `.2`.
+    Map(usize, usize, usize, bool),
+    Unmap(usize, usize),
+    /// Delete the capability of object `.0`.
+    Delete(usize),
+    /// The device of space `.0` touches address slot `.1`, page `.2`.
+    Touch(usize, usize, u64, bool),
+    /// Delete space `.0` and make another in its place, attached again.
+    Renew(usize),
+}
+
+fn op() -> impl Strategy<Value = Op> {
+    prop_oneof![
+        (1u64..9).prop_map(Op::Allocate),
+        (0usize..6, 0usize..8, 0usize..2, any::<bool>()).prop_map(|(o, a, s, w)| Op::Map(o, a, s, w)),
+        (0usize..8, 0usize..2).prop_map(|(a, s)| Op::Unmap(a, s)),
+        (0usize..6).prop_map(Op::Delete),
+        (0usize..2, 0usize..8, 0u64..9, any::<bool>()).prop_map(|(s, a, p, w)| Op::Touch(s, a, p, w)),
+        (0usize..2).prop_map(Op::Renew),
+    ]
+}
+
+/// Addresses close enough to overlap, across a table and across a gigabyte.
+const PLACES: [u64; 8] = [
+    0,
+    4 * P,
+    8 * P,
+    0x1f_c000,
+    0x20_0000,
+    0x3fff_e000,
+    0x4000_0000,
+    0x7f_ffff_8000,
+];
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(if cfg!(miri) { 2 } else { 64 }))]
+
+    /// Whatever is done, each device reaches exactly what a plain model of
+    /// its space's windows says, through its cache or not; the budget pays
+    /// for exactly the frames in use; and at the end everything comes back.
+    #[test]
+    fn a_device_reaches_what_a_model_of_its_windows_says(ops in prop::collection::vec(op(), 1..80)) {
+        let mut w = world();
+        let (left, used) = (w.left(), w.rig.frames_used());
+        let devices = [EDU, WEAK];
+        let mut spaces = Vec::new();
+        for address in devices {
+            let space = w.space();
+            let (device, _) = w.claim(address);
+            w.ok(call::DMA_ATTACH, [space, device, 0, 0]);
+            spaces.push((space, device));
+        }
+        // Slot and pages of each object; per space, place to (object, write).
+        let mut objects: Vec<Option<(u64, u64)>> = vec![None; 6];
+        let mut model: [BTreeMap<usize, (usize, bool)>; 2] = [BTreeMap::new(), BTreeMap::new()];
+        for op in ops {
+            match op {
+                Op::Allocate(pages) => {
+                    if let Some(free) = objects.iter().position(Option::is_none) {
+                        objects[free] = Some((w.memory(pages), pages));
+                    }
+                }
+                Op::Map(object, place, space, write) => {
+                    let Some((slot, pages)) = objects[object] else { continue };
+                    let overlaps = model[space].iter().any(|(&other, &(o, _))| {
+                        let (a, b) = (PLACES[place], PLACES[other]);
+                        let length = objects[o].unwrap().1 * P;
+                        a < b + length && b < a + pages * P
+                    });
+                    let access = if write { WRITE } else { READ };
+                    let outcome = w.rig.call(w.p, call::DMA_MAP, [spaces[space].0, slot, PLACES[place], access]);
+                    if PLACES[place] + pages * P > 1 << 39 {
+                        prop_assert_eq!(outcome, failed(status::INVALID));
+                    } else if overlaps {
+                        prop_assert_eq!(outcome, failed(status::OCCUPIED));
+                    } else {
+                        prop_assert_eq!(outcome, Outcome::Reply([status::OK, 0, 0]));
+                        model[space].insert(place, (object, write));
+                    }
+                }
+                Op::Unmap(place, space) => {
+                    let outcome = w.rig.call(w.p, call::DMA_UNMAP, [spaces[space].0, PLACES[place], 0, 0]);
+                    if model[space].remove(&place).is_some() {
+                        prop_assert_eq!(outcome, Outcome::Reply([status::OK, 0, 0]));
+                    } else {
+                        prop_assert_eq!(outcome, failed(status::INVALID));
+                    }
+                }
+                Op::Delete(object) => {
+                    if let Some((slot, _)) = objects[object].take() {
+                        w.rig.ok(w.p, call::DELETE, [slot, 0, 0, 0]);
+                        for windows in &mut model {
+                            windows.retain(|_, &mut (o, _)| o != object);
+                        }
+                    }
+                }
+                Op::Touch(space, place, page, write) => {
+                    let at = PLACES[place] + page * P + 0x10;
+                    let expected = model[space].iter().find_map(|(&other, &(o, writable))| {
+                        let (slot, pages) = objects[o].unwrap();
+                        let base = PLACES[other];
+                        (at >= base && at < base + pages * P && (writable || !write))
+                            .then(|| w.frame(slot, ((at - base) / P) as usize) + 0x10)
+                    });
+                    prop_assert_eq!(fake_dma::device_access(devices[space], at, write), expected);
+                }
+                Op::Renew(space) => {
+                    w.rig.ok(w.p, call::DELETE, [spaces[space].0, 0, 0, 0]);
+                    model[space].clear();
+                    spaces[space].0 = w.space();
+                    w.rig.ok(w.p, call::DMA_ATTACH, [spaces[space].0, spaces[space].1, 0, 0]);
+                }
+            }
+            w.rig.check();
+            // Whatever the device has cached, it reaches nothing but windows.
+            for (space, &device) in devices.iter().enumerate() {
+                for (place, &base) in PLACES.iter().enumerate() {
+                    let reached = fake_dma::device_access(device, base, false);
+                    prop_assert_eq!(reached.is_some(), model[space].contains_key(&place)
+                        || model[space].iter().any(|(&other, &(o, _))| {
+                            let b = PLACES[other];
+                            base >= b && base < b + objects[o].unwrap().1 * P
+                        }));
+                }
+            }
+        }
+        for (space, device) in spaces {
+            w.rig.ok(w.p, call::DELETE, [space, 0, 0, 0]);
+            w.rig.ok(w.p, call::DELETE, [device, 0, 0, 0]);
+        }
+        for (slot, _) in objects.into_iter().flatten() {
+            w.rig.ok(w.p, call::DELETE, [slot, 0, 0, 0]);
+        }
+        w.rig.check();
+        prop_assert_eq!(w.left(), left);
+        prop_assert!(w.rig.frames_used() <= used + 1);
+        let _ = Fake;
+    }
+}

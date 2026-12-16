@@ -138,6 +138,14 @@ impl<H: Host> Locked<'_, '_, H> {
                 self.unmap_within(record, &mut allowance);
                 continue;
             }
+            // And what a device was let reach through it (`dma_blocks`).
+            if own && self.dma_blocks(place / cap::SLOTS, place % cap::SLOTS) {
+                if allowance.spent() {
+                    return None;
+                }
+                self.dma_unblock(place / cap::SLOTS, place % cap::SLOTS, &mut allowance);
+                continue;
+            }
             if leaf == root {
                 return Some(Ok(Some(short([status::OK, revocation.deleted, 0, 0]))));
             }

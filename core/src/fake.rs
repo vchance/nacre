@@ -231,6 +231,7 @@ impl World {
         SYNCED.with(|synced| synced.borrow_mut().clear());
         HOST.with(|host| *host.borrow_mut() = HostLog::new());
         CLOCK.set(1_000);
+        crate::fake_dma::reset();
         WINDOW.with(|w| *w.borrow_mut() = WindowLog { in_use: [false; 2], maps: 0 });
         World {
             _memory: memory,

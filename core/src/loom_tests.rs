@@ -1116,7 +1116,10 @@ mod machine {
         }
     }
 
-    impl Host for LoomHost {
+    /// A machine with no PCI functions and no IOMMU.
+impl crate::dma::DmaHost for LoomHost {}
+
+impl Host for LoomHost {
         type Context = FakeContext;
         type Fault = &'static str;
         fn report_fault(fault: &&'static str, context: &FakeContext) -> FaultReport {
