@@ -185,3 +185,16 @@ sets. They are kept beside what they count (`core/src/entropy.rs`,
 `core/src/wallclock.rs`), one writer a slot under that slot's own lock, not in
 `CoreCounters`: layout version 7 is unchanged. They move into the layout with
 the metrics pages. Printed when the last program has ended.
+
+## 8. DMA (ABI 3.3)
+
+`docs/iommu.md` section 12. For the kernel: functions handed out confined,
+confined but `WEAKER`, and `TRUSTED`; spaces attached and detached; windows
+mapped and unmapped and their pages (`core/src/dma.rs`, `Counts`, changed
+only under the global lock). Per PCI function: requests the IOMMU refused,
+and whether their recording was stopped (`kernel/src/arch/x86_64/iommu.rs`,
+under the IOMMU's own lock); a function's holder reads its count with
+`DMA_INFO`, a holder of the device control any function's with `PCI_INFO`.
+Not in `KernelCounters`, as section 7: layout version 7 is unchanged.
+Printed when the last program has ended, if anything was handed out or
+refused.

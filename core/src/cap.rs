@@ -71,6 +71,10 @@ pub enum Kind {
     Ports,
     /// A service of the kernel's own (`object::Service`): its slot says which.
     Service,
+    /// A DMA space (`crate::dma`): its slot is the space's.
+    Dma,
+    /// A PCI function: its slot is the kernel's claim on it.
+    Function,
     /// Memory or a budget: nothing the IPC path locks.
     Other,
     /// The object was destroyed (`DESTROY`): the capability names nothing, its

@@ -43,6 +43,7 @@ use faults::Pending;
 
 mod devices;
 use devices::{Claim, DEVICE_SLOTS, Line, NO_LINE};
+mod dma;
 
 mod teardown;
 use teardown::{End, Work};
@@ -115,7 +116,7 @@ const MAX_WRITE: usize = 256;
 /// What the scheduler needs from the kernel it runs in. Everything is an
 /// associated function, as in `Arch`: there is one kernel, and the scheduler
 /// is generic over it rather than holding it.
-pub trait Host: Arch {
+pub trait Host: Arch + crate::dma::DmaHost {
     /// A thread's saved registers.
     type Context;
     /// What a program did wrong, as the hardware reported it, for the log.
@@ -743,6 +744,8 @@ pub struct Global<H: Host> {
     device_objects: [Option<(ObjectId, ObjectId)>; DEVICE_SLOTS],
     /// Per domain: the device slots whose ports it can reach, a bit each.
     port_masks: [u64; MAX_DOMAINS],
+    /// DMA spaces and the PCI functions handed out (`scheduler::dma`).
+    pub dma: crate::dma::Dma<H>,
     /// The threads that have a fault handler of their own, a bit each.
     handled: u64,
     /// The threads waiting for a fault handler, a bit each.
@@ -875,6 +878,7 @@ macro_rules! scheduler_body {
                 devices: [None; DEVICE_SLOTS],
                 device_objects: [None; DEVICE_SLOTS],
                 port_masks: [0; MAX_DOMAINS],
+                dma: crate::dma::Dma::new(),
                 handled: 0,
                 faulted: 0,
                 pending: [None; MAX_THREADS],
@@ -1114,6 +1118,7 @@ impl<H: Host> Scheduler<H> {
         locked.g.device_objects.fill(None);
         self.working.store(0, Relaxed);
         locked.g.port_masks.fill(0);
+        locked.g.dma = crate::dma::Dma::new();
         locked.g.handled = 0;
         locked.g.faulted = 0;
         locked.g.pending.fill(None);
@@ -2417,6 +2422,8 @@ impl<H: Host> Scheduler<H> {
         locked.check_tree();
         #[cfg(any(test, feature = "fake"))]
         locked.check_mappings();
+        #[cfg(any(test, feature = "fake"))]
+        locked.check_dma();
         let state = |reply: Slot| self.reply_object(reply).state();
         let slot_of = |reply: ObjectId| match locked.g.objects.get(reply) {
             Some(Object::Reply(slot)) => *slot,
@@ -2805,6 +2812,11 @@ impl<H: Host> Locked<'_, '_, H> {
         match kind {
             Kind::Endpoint | Kind::Notification | Kind::Reply => self.s.free_ipc_slot(kind, slot),
             Kind::DeviceMemory | Kind::Interrupt | Kind::Ports => self.free_device(kind, slot),
+            Kind::Function => {
+                self.free_function(slot);
+                self.free_device(kind, slot);
+            }
+            Kind::Dma => self.free_dma(slot),
             // A thread's record and a domain's state are the scheduler's, not
             // pools the object took a slot of: they keep their slots until the
             // thread or domain ends.
@@ -3138,7 +3150,7 @@ impl<H: Host> Locked<'_, '_, H> {
                     self.g.objects.get(capability.object),
                     Some(Object::Memory { pages, .. }) if pages.is_large()
                 );
-                if self.blocking(d, slot).is_none() && !large {
+                if self.blocking(d, slot).is_none() && !large && !self.dma_blocks(d, slot) {
                     self.delete_finish(d, slot);
                 }
             }
@@ -3498,6 +3510,17 @@ impl<H: Host> Locked<'_, '_, H> {
             call::INTERRUPT_CREATE => self.interrupt_create(d, a, b, c),
             call::PORTS_CREATE => self.ports_create(d, a, b, c, args[3]),
             call::INTERRUPT_BIND => self.interrupt_bind(t, d, a, b, c),
+            call::PCI_INFO => self.pci_info(d, a, b, c),
+            call::PCI_CLAIM => self.pci_claim(d, a, b, c),
+            call::DMA_CREATE => self.dma_create(d, a, b),
+            call::DMA_ATTACH => self.dma_attach(d, a, b),
+            call::DMA_MAP => self.dma_map(d, a, b, c, args[3]),
+            call::DMA_UNMAP => match self.dma_unmap(t, d, a, b) {
+                Ok(reply) => reply,
+                Err(flow) => break 'call Err(flow),
+            },
+            call::DMA_INFO => self.dma_info(d, a),
+            call::DMA_PHYSICAL => self.dma_physical(d, a, b, c),
             call::MAP => match self.map(t, d, a, b) {
                 Ok(reply) => reply,
                 Err(flow) => break 'call Err(flow),

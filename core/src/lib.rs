@@ -8,6 +8,7 @@
 pub mod arch;
 pub mod cap;
 pub mod cores;
+pub mod dma;
 pub mod elf;
 pub mod entropy;
 pub mod frames;
@@ -30,6 +31,8 @@ pub mod world;
 
 #[cfg(any(test, feature = "fake"))]
 pub mod fake;
+#[cfg(any(test, feature = "fake"))]
+pub mod fake_dma;
 
 #[cfg(all(test, not(loom)))]
 mod tests;

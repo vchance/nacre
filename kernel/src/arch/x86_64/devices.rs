@@ -42,14 +42,20 @@ pub(super) const RANGES: usize = 32;
 static DOMAINS: [[AtomicU32; RANGES]; MAX_DOMAINS] =
     [const { [const { AtomicU32::new(0) }; RANGES] }; MAX_DOMAINS];
 
-/// Only the console's part of the screen, whole.
-pub fn device_memory_allowed(base: usize, bytes: usize) -> bool {
+/// The console's part of the screen, whole.
+fn is_console(base: usize, bytes: usize) -> bool {
     screen::console_region()
         .is_some_and(|([at, ..], pages)| base as u64 == at && bytes == pages * PAGE)
 }
 
+/// Only the console's part of the screen, whole, and a memory BAR, whole, of
+/// a PCI function a program holds (`iommu`).
+pub fn device_memory_allowed(base: usize, bytes: usize) -> bool {
+    is_console(base, bytes) || super::iommu::bar_allowed(base, bytes)
+}
+
 pub fn device_memory_given(base: usize, bytes: usize) {
-    if device_memory_allowed(base, bytes) {
+    if is_console(base, bytes) {
         screen::hand_over();
     }
 }

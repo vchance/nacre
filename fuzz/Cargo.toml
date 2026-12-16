@@ -16,10 +16,18 @@ ring = { path = "../ring" }
 loader = { path = "../loader" }
 console = { path = "../console" }
 pci = { path = "../pci" }
+iommu = { path = "../iommu" }
 
 [[bin]]
 name = "console"
 path = "fuzz_targets/console.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "dmar"
+path = "fuzz_targets/dmar.rs"
 test = false
 doc = false
 bench = false

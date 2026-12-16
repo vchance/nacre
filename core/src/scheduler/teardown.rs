@@ -514,6 +514,13 @@ impl<H: Host> Locked<'_, '_, H> {
                     }
                     return;
                 }
+                // And a window a device reaches it through.
+                if self.dma_destroy_window(id) {
+                    if self.g.objects.get(id).is_none() {
+                        s.metrics.object_reclaimed(kind);
+                    }
+                    return;
+                }
                 Some(kind)
             }
             &Object::Endpoint(slot) => {
@@ -562,7 +569,14 @@ impl<H: Host> Locked<'_, '_, H> {
                 }
                 Some(Reclaimed::Device)
             }
-            Object::Ports { .. } => Some(Reclaimed::Device),
+            Object::Ports { .. } | Object::Function { .. } => Some(Reclaimed::Device),
+            // Emptied in steps before it goes.
+            &Object::Dma { slot } => {
+                if self.dma_destroy(slot) {
+                    return;
+                }
+                None
+            }
             &Object::Context { thread, .. } => {
                 if let Some(thread) = thread {
                     self.unbind(thread, id);

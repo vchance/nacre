@@ -508,7 +508,7 @@ impl<H: Host> Locked<'_, '_, H> {
 
     /// Whether a capability that can be used, other than the one in `slot` of
     /// domain `d`, names `object`. A sweep of the tables.
-    fn held_elsewhere(&self, d: usize, slot: usize, object: ObjectId) -> bool {
+    pub(super) fn held_elsewhere(&self, d: usize, slot: usize, object: ObjectId) -> bool {
         self.tables.iter().enumerate().any(|(e, table)| {
             table
                 .iter()
@@ -546,6 +546,12 @@ impl<H: Host> Locked<'_, '_, H> {
                 return false;
             }
             self.unmap_within(record, allowance);
+        }
+        while self.dma_blocks(d, slot) {
+            if allowance.spent() {
+                return false;
+            }
+            self.dma_unblock(d, slot, allowance);
         }
         self.delete_finish(d, slot);
         true

@@ -5,6 +5,7 @@ mod allocate;
 mod budget;
 mod cap;
 mod devices;
+mod dma;
 mod closed;
 mod cores;
 mod domains;

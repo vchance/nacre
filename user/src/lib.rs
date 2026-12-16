@@ -827,6 +827,104 @@ pub fn ports_create(control: u64, first: u16, count: u16) -> Result<u64, Error> 
     })
 }
 
+/// A PCI function as `pci_info` reports it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PciFunction {
+    /// `segment << 16 | bus << 8 | device << 3 | function`.
+    pub address: u32,
+    pub vendor: u16,
+    pub device: u16,
+    /// Base class, subclass and programming interface, from the high bits.
+    pub class: u32,
+    pub revision: u8,
+    /// `abi::dma::quality` bits.
+    pub quality: u64,
+    /// Why it is not handed out (`abi::dma::reason`), or 0.
+    pub reason: u64,
+    /// The memory BAR asked for, known only while a program holds the
+    /// function (it is measured when it is handed out): its physical base and
+    /// its pages, 0 if there is none.
+    pub bar: (usize, usize),
+    /// How many of its requests the IOMMU has refused since boot.
+    pub faults: u64,
+}
+
+/// The `index`-th PCI function the kernel found at boot and its memory BAR
+/// number `bar`, asked with the device control in `control`; `None` past the
+/// last function.
+pub fn pci_info(control: u64, index: usize, bar: usize) -> Result<Option<PciFunction>, Error> {
+    let [status, address, ids, state, base, pages, faults, _] =
+        syscall8(call::PCI_INFO, [control, index as u64, bar as u64, 0, 0, 0, 0, 0]);
+    if status == abi::status::INVALID {
+        return Ok(None);
+    }
+    check(status)?;
+    Ok(Some(PciFunction {
+        address: address as u32,
+        vendor: ids as u16,
+        device: (ids >> 16) as u16,
+        class: (ids >> 32) as u32 & 0xff_ffff,
+        revision: (ids >> 56) as u8,
+        quality: state & ((1 << abi::dma::quality::REASON_SHIFT) - 1),
+        reason: state >> abi::dma::quality::REASON_SHIFT,
+        bar: (base as usize, pages as usize),
+        faults,
+    }))
+}
+
+/// Takes the PCI function at `address`: returns the slot of its capability
+/// and the mark on it (`abi::dma::quality`). **Read the mark**: `TRUSTED`
+/// means nothing confines the device, and `WEAKER` that nothing confines the
+/// interrupts it can raise.
+pub fn pci_claim(control: u64, address: u32) -> Result<(u64, u64), Error> {
+    let mut mark = 0;
+    let slot = slots::placed(|slot| {
+        let [quality, _] = syscall(call::PCI_CLAIM, [control, u64::from(address), slot, 0])?;
+        mark = quality;
+        Ok(())
+    })?;
+    Ok((slot, mark))
+}
+
+/// A DMA space with no window, paid for by `budget`: returns its slot.
+pub fn dma_create(budget: u64) -> Result<u64, Error> {
+    slots::placed(|slot| syscall(call::DMA_CREATE, [budget, slot, 0, 0]).map(drop))
+}
+
+/// Lets the function in `device` reach the windows of `space`, and nothing
+/// else, and master the bus.
+pub fn dma_attach(space: u64, device: u64) -> Result<(), Error> {
+    syscall(call::DMA_ATTACH, [space, device, 0, 0]).map(drop)
+}
+
+/// Makes a window: the whole memory object in `memory` at device address
+/// `address`, which the device may read, and write if `write`. It goes with
+/// the capability in `memory`, with `dma_unmap`, and with the space.
+pub fn dma_map(space: u64, memory: u64, address: u64, write: bool) -> Result<(), Error> {
+    let access = if write { abi::dma::access::WRITE } else { abi::dma::access::READ };
+    syscall(call::DMA_MAP, [space, memory, address, access]).map(drop)
+}
+
+/// Removes the window that begins at device address `address`. When this
+/// returns the device cannot reach its pages.
+pub fn dma_unmap(space: u64, address: u64) -> Result<(), Error> {
+    syscall(call::DMA_UNMAP, [space, address, 0, 0]).map(drop)
+}
+
+/// The mark on the function in `device` now, how many of its requests the
+/// IOMMU has refused, and how many windows its space has.
+pub fn dma_info(device: u64) -> Result<(u64, u64, u64), Error> {
+    let [status, quality, faults, windows, ..] =
+        syscall8(call::DMA_INFO, [device, 0, 0, 0, 0, 0, 0, 0]);
+    check(status).map(|()| (quality, faults, windows))
+}
+
+/// The physical address of page `page` of the memory object in `memory`, for
+/// the holder of a `TRUSTED` function.
+pub fn dma_physical(device: u64, memory: u64, page: usize) -> Result<u64, Error> {
+    syscall(call::DMA_PHYSICAL, [device, memory, page as u64, 0]).map(|[address, _]| address)
+}
+
 /// The interrupt signals `notification` with `bits` from now on, and is
 /// unmasked.
 pub fn interrupt_bind(interrupt: u64, notification: u64, bits: u64) -> Result<(), Error> {

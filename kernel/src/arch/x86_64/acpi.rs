@@ -70,6 +70,29 @@ fn table_length(address: usize, signature: Option<&[u8; 4]>) -> Option<usize> {
 
 /// The physical address of the MADT, through the XSDT or else the RSDT.
 fn find_madt(rsdp: usize) -> Option<usize> {
+    find(rsdp, b"APIC", true)
+}
+
+/// Copies the table with `signature` to `into`: its length, `Err(false)` if
+/// the firmware lists none, and `Err(true)` if it lists one that cannot be
+/// read (a bad checksum, above 4 GiB, or longer than `into`).
+pub fn copy_table(signature: &[u8; 4], into: &mut [u8]) -> Result<usize, bool> {
+    let Some(table) = find(efi::rsdp(), signature, false) else {
+        return Err(false);
+    };
+    let length = table_length(table, Some(signature))
+        .filter(|&length| length <= into.len())
+        .ok_or(true)?;
+    for (i, byte) in into[..length].iter_mut().enumerate() {
+        *byte = bytes::<1>(table + i).ok_or(true)?[0];
+    }
+    Ok(length)
+}
+
+/// The physical address of the table with `signature`, through the XSDT or
+/// else the RSDT: the first with a good length and checksum, or, if not
+/// `checked`, the first with the signature.
+fn find(rsdp: usize, wanted: &[u8; 4], checked: bool) -> Option<usize> {
     if bytes::<8>(rsdp)? != *b"RSD PTR " || !checksum_ok(rsdp, 20) {
         return None;
     }
@@ -100,7 +123,12 @@ fn find_madt(rsdp: usize) -> Option<usize> {
             let Some(entry) = entry.filter(|&e| e != 0) else {
                 continue;
             };
-            if table_length(entry, Some(b"APIC")).is_some() {
+            let found = if checked {
+                table_length(entry, Some(wanted)).is_some()
+            } else {
+                bytes::<4>(entry) == Some(*wanted)
+            };
+            if found {
                 return Some(entry);
             }
         }
@@ -111,6 +139,8 @@ fn find_madt(rsdp: usize) -> Option<usize> {
 /// An I/O APIC, as the MADT lists it.
 #[derive(Clone, Copy)]
 pub struct IoApic {
+    /// Its ID, by which the `DMAR` table names it.
+    pub id: u8,
     pub address: usize,
     /// The global system interrupt of its first pin.
     pub base: u32,
@@ -141,6 +171,7 @@ pub fn interrupt_controllers(mut apic: impl FnMut(IoApic), mut source: impl FnMu
             match kind {
                 // I/O APIC: ID, reserved, address, interrupt base.
                 1 if size >= 12 => apic(IoApic {
+                    id: bytes::<1>(madt + offset + 2)?[0],
                     address: u32_at(madt + offset + 4)? as usize,
                     base: u32_at(madt + offset + 8)?,
                 }),

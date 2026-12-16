@@ -350,6 +350,133 @@ pub mod call {
     /// affected. `INVALID` for a time before `super::time::EARLIEST`, or of
     /// 2^63 ns or more (the year 2262), which the clock could not carry.
     pub const TIME_SET: u64 = 42;
+
+    // PCI functions and DMA (`docs/iommu.md` sections 11 and 12, and
+    // `super::dma`). The numbers begin at 48: 43 to 47 are left for calls
+    // being added elsewhere at the same time.
+
+    /// (control, index, bar) -> address, ids, state, base, pages, faults:
+    /// the `index`-th PCI function the kernel found at boot (`INVALID` past
+    /// the last), for the holder of the device control capability. `address`
+    /// is `segment << 16 | bus << 8 | device << 3 | function`; `ids` is the
+    /// vendor (16 bits), the device (16), the class code (24) and the
+    /// revision (8), from the low bits up; `state` is `dma::quality` bits and,
+    /// above `dma::quality::REASON_SHIFT`, why the function is not handed
+    /// out (`dma::reason`, 0 if it is); `base` and `pages` are its memory BAR
+    /// number `bar` (0 to 5), measured when it is handed out and given only
+    /// while a program holds it (0 before, and if there is none), and what
+    /// `DEVICE_MEMORY` takes once the function is claimed; `faults` is how
+    /// many of its requests the IOMMU has refused since boot.
+    pub const PCI_INFO: u64 = 48;
+    /// (control, address, destination) -> quality: a capability for the PCI
+    /// function at `address`, with `rights::CONTROL`, and the mark on it
+    /// (`dma::quality`): `CONFINED` (its DMA goes through an IOMMU and
+    /// reaches only the windows of the space it is attached to; nothing
+    /// until then), with `WEAKER` if nothing confines the interrupts it can
+    /// raise, or `TRUSTED` (no IOMMU, named in the boot option: it reaches
+    /// all of memory). `INVALID` for no such function, `NOT_PERMITTED` for
+    /// one that is not handed out (`PCI_INFO` says why), `FULL` if it is held
+    /// already. A function is held once a boot: after its capability goes it
+    /// is `SPENT`, because nothing resets it.
+    pub const PCI_CLAIM: u64 = 49;
+    /// (budget, destination): a DMA space with no window, with
+    /// `rights::CONTROL`, paid for by `budget` (two pages, and up to four for
+    /// each window's tables). `FULL` if there are `dma::SPACES` already.
+    pub const DMA_CREATE: u64 = 50;
+    /// (space, device): attaches the function in `device` to the space: it
+    /// may master the bus, and reaches the space's windows and nothing else.
+    /// One function a space and one space a function, `OCCUPIED` otherwise;
+    /// `REFUSED` for a `TRUSTED` function. It is detached when either
+    /// capability's object goes.
+    pub const DMA_ATTACH: u64 = 51;
+    /// (space, memory, address, access): makes a window: the whole of the
+    /// memory object in `memory` (RAM, of at most `dma::WINDOW_PAGES` pages)
+    /// at device address `address`, for the device to read
+    /// (`dma::access::READ`, needs `rights::READ`) or read and write
+    /// (`dma::access::WRITE`, needs `rights::WRITE` too). `INVALID` for an
+    /// address not page aligned, a window that would end above
+    /// `dma::ADDRESS_LIMIT` or touch `dma::INTERRUPTS`, or an object too
+    /// large; `OCCUPIED` if it would overlap a window; `FULL` at
+    /// `dma::WINDOWS` windows. The window keeps the memory, and goes with
+    /// the capability in `memory` (`DELETE`, `REVOKE` of an ancestor, the
+    /// domain's end), with `DMA_UNMAP`, and with the space. Whichever way,
+    /// the device can no longer reach the pages before they are used again.
+    pub const DMA_MAP: u64 = 52;
+    /// (space, address): removes the window that begins at `address`;
+    /// `INVALID` if none does.
+    pub const DMA_UNMAP: u64 = 53;
+    /// (device) -> quality, faults, windows: the mark on the function in
+    /// `device` now (`dma::quality`, with `ATTACHED` and `FAULTS_OFF` as they
+    /// are), how many of its requests the IOMMU has refused, and how many
+    /// windows the space it is attached to has.
+    pub const DMA_INFO: u64 = 54;
+    /// (device, memory, page) -> address: the physical address of page
+    /// `page` of the memory object in `memory` (needs `rights::READ` and
+    /// `rights::WRITE`), for the holder of a `TRUSTED` function, whose device
+    /// is given physical addresses because nothing translates for it.
+    /// `NOT_PERMITTED` for any other function.
+    pub const DMA_PHYSICAL: u64 = 55;
+}
+
+/// PCI functions and DMA: `call::PCI_INFO` to `call::DMA_PHYSICAL`
+/// (`docs/iommu.md`).
+pub mod dma {
+    /// The mark on a PCI function: what confines it, and its state.
+    pub mod quality {
+        /// Its DMA goes through an IOMMU the kernel drives.
+        pub const CONFINED: u64 = 1;
+        /// Nothing confines the interrupts it can raise: a device that
+        /// writes to the interrupt address range can raise any vector on any
+        /// core (`docs/iommu.md` section 3). Its memory access is confined.
+        pub const WEAKER: u64 = 2;
+        /// No IOMMU: named in the boot option, it reaches all of memory, and
+        /// its driver is trusted as the kernel is.
+        pub const TRUSTED: u64 = 4;
+        /// It faulted so often that its faults are no longer recorded.
+        pub const FAULTS_OFF: u64 = 8;
+        /// A program holds it.
+        pub const CLAIMED: u64 = 16;
+        /// It was held since boot and cannot be reset: not handed out again.
+        pub const SPENT: u64 = 32;
+        /// It is attached to a DMA space.
+        pub const ATTACHED: u64 = 64;
+        /// Above this many bits of `PCI_INFO`'s state: a `reason`.
+        pub const REASON_SHIFT: u32 = 8;
+    }
+    /// Why a function is not handed out.
+    pub mod reason {
+        /// A bridge, or a header the kernel does not know.
+        pub const NOT_ENDPOINT: u64 = 1;
+        pub const HOST_BRIDGE: u64 = 2;
+        /// Behind a bridge: what else shares its requester ID is not worked
+        /// out yet.
+        pub const BEHIND_BRIDGE: u64 = 3;
+        /// One function of several in a device: they may reach each other.
+        pub const MULTI_FUNCTION: u64 = 4;
+        /// No IOMMU in its path, and the boot option does not name it.
+        pub const NOT_TRUSTED: u64 = 5;
+        /// Firmware reserved memory for it (an RMRR).
+        pub const RESERVED: u64 = 6;
+        /// Behind an IOMMU the kernel does not drive.
+        pub const NOT_DRIVEN: u64 = 7;
+        /// The firmware's tables contradict themselves about it.
+        pub const CONFLICT: u64 = 8;
+    }
+    /// What a device may do with a window.
+    pub mod access {
+        pub const READ: u64 = 1;
+        pub const WRITE: u64 = 3;
+    }
+    /// How many DMA spaces there can be.
+    pub const SPACES: usize = 8;
+    /// The most windows a space has.
+    pub const WINDOWS: usize = 64;
+    /// The most pages a window has.
+    pub const WINDOW_PAGES: usize = 512;
+    /// Device addresses are below this.
+    pub const ADDRESS_LIMIT: u64 = 1 << 39;
+    /// Device addresses no window may cover: interrupt requests on x86.
+    pub const INTERRUPTS: (u64, u64) = (0xfee0_0000, 0xfef0_0000);
 }
 
 /// `call::ENTROPY_READ` and `call::ENTROPY_ADD` (`docs/entropy-and-time.md`).
@@ -422,8 +549,10 @@ pub const fn destination_word(number: u64) -> Option<usize> {
         | call::SPLIT
         | call::CREATE
         | call::THREAD_CREATE
-        | call::INTERRUPT_CREATE => Some(2),
+        | call::INTERRUPT_CREATE
+        | call::PCI_CLAIM => Some(2),
         call::DERIVE | call::DOMAIN_CREATE | call::DEVICE_MEMORY | call::PORTS_CREATE => Some(3),
+        call::DMA_CREATE => Some(1),
         _ => None,
     }
 }
@@ -440,7 +569,7 @@ pub mod sched {
 /// The ABI version this interface describes. The kernel reports it with
 /// `call::VERSION`.
 pub const VERSION_MAJOR: u64 = 3;
-pub const VERSION_MINOR: u64 = 2;
+pub const VERSION_MINOR: u64 = 3;
 
 /// The most pages one memory object has (`call::ALLOCATE`): 509 GiB, what a
 /// tree of three levels of page lists holds. More than any machine's budget
@@ -491,9 +620,12 @@ pub mod feature {
     pub const ENTROPY: u64 = 64;
     /// The wall-clock capability: calls 41 and 42.
     pub const WALL_CLOCK: u64 = 128;
+    /// PCI functions and DMA spaces: calls 48 to 55 (`super::dma`). The bit
+    /// says the calls are there; `PCI_INFO` says what the machine has.
+    pub const DMA: u64 = 256;
     /// Every feature this kernel has.
     pub const ALL: u64 =
-        THREADS | DOMAINS | DEVICES | FAULTS | TEARDOWN | PRIORITY | ENTROPY | WALL_CLOCK;
+        THREADS | DOMAINS | DEVICES | FAULTS | TEARDOWN | PRIORITY | ENTROPY | WALL_CLOCK | DMA;
 }
 
 /// What `CREATE` makes. Threads and domains are not here: they are made by

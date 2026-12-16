@@ -9,7 +9,7 @@
 //! (`docs/devices.md`).
 
 use core::sync::atomic::Ordering::Relaxed;
-use core::sync::atomic::{AtomicU32, AtomicUsize};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize};
 
 use nacre_core::sync::SpinLock;
 
@@ -26,6 +26,11 @@ const OVERRIDES: usize = 16;
 static BASE: [AtomicUsize; APICS] = [const { AtomicUsize::new(0) }; APICS];
 static FIRST: [AtomicU32; APICS] = [const { AtomicU32::new(0) }; APICS];
 static COUNT: [AtomicU32; APICS] = [const { AtomicU32::new(0) }; APICS];
+/// Each one's ID, and whether its entries are in the remappable format: the
+/// vector and the core of a line are then in the IOMMU's interrupt table
+/// (`iommu::route`), at the index the line's number.
+static ID: [AtomicU32; APICS] = [const { AtomicU32::new(0) }; APICS];
+static REMAPPED: [AtomicBool; APICS] = [const { AtomicBool::new(false) }; APICS];
 /// Per ISA interrupt request: the line it arrives as, plus one.
 static ISA: [AtomicU32; OVERRIDES] = [const { AtomicU32::new(0) }; OVERRIDES];
 
@@ -56,14 +61,56 @@ fn access(base: usize, register: u32, value: Option<u32>) -> u32 {
 
 /// The I/O APIC and pin of `line`.
 fn pin(line: u32) -> Option<(usize, u32)> {
+    controller_of(line).map(|(_, base, pin)| (base, pin))
+}
+
+/// The number of the I/O APIC of `line`, its registers, and the pin.
+fn controller_of(line: u32) -> Option<(usize, usize, u32)> {
     if line as usize >= LINES {
         return None;
     }
     (0..APICS).find_map(|i| {
         let base = BASE[i].load(Relaxed);
         let pin = line.checked_sub(FIRST[i].load(Relaxed))?;
-        (base != 0 && pin < COUNT[i].load(Relaxed)).then_some((base, pin))
+        (base != 0 && pin < COUNT[i].load(Relaxed)).then_some((i, base, pin))
     })
+}
+
+/// I/O APIC number `i`, if there is one: its ID, its first line and how
+/// many lines it has.
+pub fn controller(i: usize) -> Option<(u8, u32, u32)> {
+    (i < APICS && BASE[i].load(Relaxed) != 0).then(|| {
+        (ID[i].load(Relaxed) as u8, FIRST[i].load(Relaxed), COUNT[i].load(Relaxed))
+    })
+}
+
+/// Core 0, once, with interrupts off and every line masked (`init`): puts
+/// the entries of I/O APIC `i` in the remappable format (the VT-d
+/// specification, 5.1.5.1), each pointing at the interrupt table entry whose
+/// index is its line. `entry` is given the line, its vector and whether it is
+/// level-triggered, writes that table entry, and says whether it could; a
+/// line it could not keeps the old format.
+pub fn remap(i: usize, mut entry: impl FnMut(u32, u8, bool) -> bool) {
+    let Some((_, first, count)) = controller(i) else {
+        return;
+    };
+    let base = BASE[i].load(Relaxed);
+    for pin in 0..count {
+        let line = first + pin;
+        let low = {
+            let _registers = REGISTERS.lock();
+            access(base, 0x10 + 2 * pin, None)
+        };
+        if line as usize >= LINES || !entry(line, low as u8, low & LEVEL != 0) {
+            continue;
+        }
+        let _registers = REGISTERS.lock();
+        // Bits 63:49 are the index, bit 48 says the format; the low half
+        // keeps the vector (for the end of a level interrupt), the trigger,
+        // the polarity and the mask, with bits 11:8 zero.
+        access(base, 0x10 + 2 * pin + 1, Some(line << 17 | 1 << 16));
+    }
+    REMAPPED[i].store(true, Relaxed);
 }
 
 /// Whether `line` is wired to an I/O APIC.
@@ -88,6 +135,7 @@ pub fn init() {
         |apic| {
             if found < APICS && apic.address != 0 && apic.address < 1 << 32 {
                 BASE[found].store(DIRECT + apic.address, Relaxed);
+                ID[found].store(u32::from(apic.id), Relaxed);
                 FIRST[found].store(apic.base, Relaxed);
                 found += 1;
             }
@@ -148,9 +196,14 @@ pub fn unmask(line: u32) {
 /// Sends `line` to `core`, by its APIC ID. The entry has 8 bits for it: a core
 /// past that gets none, and core 0 takes the line.
 pub fn route(line: u32, core: usize) {
-    let Some((base, pin)) = pin(line) else {
+    let Some((i, base, pin)) = controller_of(line) else {
         return;
     };
+    if REMAPPED[i].load(Relaxed) {
+        // The core is in the interrupt table, not here.
+        super::iommu::route(line, timer::apic_id_of(core));
+        return;
+    }
     let id = Some(timer::apic_id_of(core))
         .filter(|&id| id < 0xff)
         .unwrap_or_else(|| timer::apic_id_of(0));

@@ -1,0 +1,15 @@
+[package]
+name = "iommu"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+description = "Intel VT-d without unsafe: the DMAR table, the boot option, and the register sequences, over access the caller supplies."
+
+[dependencies]
+pci = { path = "../pci" }
+
+[dev-dependencies]
+proptest = "1"
+
+[lib]
+bench = false

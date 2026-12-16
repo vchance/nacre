@@ -91,6 +91,10 @@ pub fn kmain() -> ! {
     // they use any of it.
     window::init(cores);
     irq::init(cores);
+    // The PCI functions and the IOMMU (docs/iommu.md): every device under a
+    // unit the kernel drives is blocked from here until it is handed out.
+    #[cfg(target_arch = "x86_64")]
+    arch::start_dma();
     process::init(&SCHEDULER, cores);
     crate::services::init(&SCHEDULER, cores);
     let held = percore::slice(cores, |_| HeldStack::new());
@@ -141,6 +145,8 @@ pub fn kmain() -> ! {
             metrics.deletion_preemptions()
         );
     }
+    #[cfg(target_arch = "x86_64")]
+    arch::dma_report(SCHEDULER.dma_counts());
     report_lock(metrics);
     crate::services::report(&SCHEDULER);
     SCHEDULER.clear();

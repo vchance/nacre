@@ -51,8 +51,17 @@ use) or RAM.
 (owner). A device doing DMA can write any physical address it is told to, so
 without one its driver could reach all of memory. Serial ports do not do DMA.
 `virtio`, network and disk devices do, so they wait for IOMMU support on both
-architectures (SMMU on AArch64, VT-d or AMD-Vi on x86), which needs its own
-design note. This includes `virtio-console`.
+architectures (SMMU on AArch64, VT-d or AMD-Vi on x86). This includes
+`virtio-console`.
+
+Built for Intel VT-d on x86-64 (docs/iommu.md sections 11 and 12): a program
+with the device control takes a PCI function with `PCI_CLAIM`, which the
+kernel grants only if its rule says the function is confined by a unit it
+drives (or named trusted, below); the capability's quality word says
+`CONFINED`, `WEAKER` (no interrupt remapping) or `TRUSTED`. The device then
+reaches exactly the memory objects its holder maps as windows of a DMA space
+(`DMA_CREATE`, `DMA_ATTACH`, `DMA_MAP`), and a window's memory is not reused
+before the unit has confirmed it forgot the translation.
 
 ### Trusted DMA (owner, 2026-12-14)
 
@@ -61,7 +70,8 @@ Raspberry Pi 4. A machine that has one the kernel cannot drive yet does not
 qualify: its DMA devices wait for IOMMU support.
 
 - **A boot option, off by default.** It names the devices that may be handed
-  out; nothing running can turn it on or add to the list.
+  out; nothing running can turn it on or add to the list. On x86-64 it is
+  the line `trusted-dma=` of `\EFI\BOOT\NACRE.CFG` (docs/iommu.md 12.3).
 - A driver given such a device **can reach all of memory** and is part of the
   trusted base. Its capability is marked so.
 - **Reported:** the kernel prints it at boot, and `VERSION` or domain
