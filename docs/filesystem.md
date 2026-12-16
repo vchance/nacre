@@ -442,7 +442,7 @@ key = (object id: u64, kind: u8, rest)
   zeros, so sparse files need nothing special, and punching a hole is
   deleting items.
 
-A **pointer** is about 88 bytes (the format note fixes it):
+A **pointer** is 88 bytes (`docs/filesystem-format.md` 3):
 
 ```
  virtual address (8) | stored length (4) | logical length (4) |
@@ -547,7 +547,11 @@ always has two copies. **No parity RAID** (section 19).
 ```
 
 Each ring has 64 slots, written in turn, so the newest valid record is
-never the one being overwritten. The **pool tree** holds the pool-wide
+never the one being overwritten. **A slot is one 4 KiB block** with the
+record in its first 512 bytes (corrected by the format note,
+`docs/filesystem-format.md` 12.1: with eight records to a block, a torn
+write of the newest on a device with 4 KiB logical blocks would take the
+seven before it, in both rings at once). The **pool tree** holds the pool-wide
 tables: volumes, commits, pins, the dead table, free space, segments,
 keys, boots (section 14).
 
@@ -633,8 +637,14 @@ holds space until retention drops it; freeing is by dead lists
   below it; the program then asks for the diff since the commit it last
   saw. This is the change-notification interface, and it cannot drop
   events, because it is derived from history instead of queued.
-- `restore` is a transaction that copies items from an old commit into
-  the head. It shares the old chunks; nothing is rewritten.
+- `restore` is a transaction that copies an old commit's content into
+  the head. **It writes the data again.** The first two revisions said it
+  shares the old chunks; the format note (`docs/filesystem-format.md` 9)
+  shows that is wrong: the dead-list rule of 6.4 rests on a block being
+  reached by one unbroken line of commits, and a pointer copied back into
+  the head after its block was listed dead would be freed under the head
+  when the old commits go. Sharing needs the count for shared chunks that
+  D9 reserves for file clones. Not in F1.
 
 **Merge is not in the core.** The core gives `diff`, shared chunks, and
 "commit this transaction only if the head is still commit C". A merge
