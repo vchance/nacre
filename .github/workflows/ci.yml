@@ -56,7 +56,7 @@ jobs:
           echo "placed on $PLACEMENT"
 
   host-tests:
-    name: Host tests (core, ring, loader, console, fdt, pci, iommu)
+    name: Host tests (core, fs, ring, loader, console, fdt, pci, iommu)
     needs: placement
     runs-on: ${{ fromJSON(vars[format('RUNS_ON_SMALL__{0}', github.triggering_actor)] || '["unplaced"]') }}
     steps:
@@ -64,8 +64,14 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           cache-bin: false
-      - name: nacre-core unit and property tests
+      # The file system's are in the same alias: its model-based tests, its
+      # power-cut tests over every prefix of the write log (bounded here;
+      # NACRE_FS_CRASH=full removes the bounds), its damage tests and its
+      # golden image (docs/filesystem-format.md section 11).
+      - name: nacre-core and nacre-fs unit, property and power-cut tests
         run: cargo host-test
+      - name: nacre-fs builds without std
+        run: cargo build -p nacre-fs --lib --no-default-features
       - name: ring unit and property tests
         run: cargo ring-test
       - name: loader tests (builds the programs for both targets)
@@ -169,7 +175,7 @@ jobs:
       - name: Unsafe lines under 10% of kernel lines
         run: python3 scripts/unsafe-lines.py --max 10.0
       - name: Host crates
-        run: cargo clippy -p nacre-core -p ring -p abi -p loader -p console -p fdt -p font -p pci -p iommu --all-targets -- -A clippy::all -D clippy::undocumented_unsafe_blocks
+        run: cargo clippy -p nacre-core -p ring -p abi -p loader -p console -p fdt -p font -p pci -p iommu -p nacre-fs --all-targets -- -A clippy::all -D clippy::undocumented_unsafe_blocks
       - name: Kernel, both targets
         run: |
           for target in aarch64-unknown-none-softfloat x86_64-unknown-uefi; do

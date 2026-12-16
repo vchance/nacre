@@ -1,0 +1,28 @@
+[package]
+name = "nacre-fs"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+description = "The file system's core (docs/filesystem.md, stage F1): a versioned, verified copy-on-write store over a block device the caller supplies. No unsafe, no I/O of its own, no_std with alloc."
+
+[features]
+default = ["std"]
+# The file-backed device, the host tool, and `std::error::Error`. Without it
+# the crate is `no_std` with `alloc`, as the file service will use it.
+std = []
+
+[lib]
+bench = false
+
+[[bin]]
+name = "nacre-fs"
+path = "src/bin/nacre-fs.rs"
+required-features = ["std"]
+test = false
+bench = false
+
+[dev-dependencies]
+proptest = "1"
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(fuzzing)"] }

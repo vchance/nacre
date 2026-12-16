@@ -1,0 +1,99 @@
+//! The file system's core: `docs/filesystem.md`, stage F1.
+//!
+//! A versioned, verified, copy-on-write store. It does no I/O of its own: it
+//! is driven through a [`BlockDevice`] the caller supplies, so every write
+//! order, crash point and device fault can be reproduced on the host. The
+//! bytes on the device are `docs/filesystem-format.md`, and [`format`] is that
+//! document as code.
+//!
+//! [`Fs`] is the store: one pool on one device holding one volume. Programs
+//! change it through transactions ([`Fs::begin`], [`Fs::commit`]); a
+//! checkpoint ([`Fs::checkpoint`]) makes everything committed durable and
+//! leaves a commit that stays readable ([`Fs::open_at`]) until retention drops
+//! it. [`model`] is the specification the tests compare it with.
+//!
+//! No `unsafe`. `no_std` with `alloc` unless the `std` feature is on, which
+//! adds the file-backed device and the host tool.
+#![cfg_attr(not(feature = "std"), no_std)]
+#![forbid(unsafe_code)]
+#![warn(missing_docs)]
+
+extern crate alloc;
+
+pub mod blake3;
+mod check;
+pub mod device;
+pub mod format;
+mod fs;
+mod history;
+pub mod model;
+mod ops;
+mod store;
+mod tree;
+
+pub use check::{CheckReport, ExportCounts, ExportSink, LiveRun, ScrubError, ScrubReport};
+pub use device::{BlockDevice, DeviceError, DeviceInfo, FaultDevice, MemDevice};
+pub use format::{Kind, Retention, Stamp, Tier};
+pub use fs::{Durability, FormatOptions, Fs, OpenOptions, PoolInfo, Txn};
+pub use history::{Change, CommitInfo, Usage, Version, retention_drops};
+pub use ops::{DirEntry, Handle, READ_MAX, Rights, Stat};
+pub use store::Written;
+
+/// Why an operation was refused or failed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Error {
+    /// The device failed a request.
+    Device(DeviceError),
+    /// Something on the device is not what the format allows.
+    Corrupt(&'static str),
+    /// The blocks at this virtual address do not have the hash their pointer
+    /// holds.
+    Mismatch(u64),
+    /// The device does not hold a pool.
+    NotFormatted,
+    /// The pool has a format version this code does not know.
+    Version(u32),
+    /// The pool uses features this code does not know and must not ignore.
+    Feature(u64),
+    /// The pool is open read-only, or the device takes no writes.
+    ReadOnly,
+    /// A write to the device failed earlier. Nothing more is done until the
+    /// pool is opened again, which is crash recovery
+    /// (`docs/filesystem.md` 10.4).
+    Failed,
+    /// There is not enough free space.
+    NoSpace,
+    /// No such name, object, attribute, commit or pin.
+    NotFound,
+    /// The name is taken.
+    Exists,
+    /// The object is not a directory.
+    NotDir,
+    /// The object is a directory.
+    IsDir,
+    /// The directory is not empty.
+    NotEmpty,
+    /// Not a valid name or path.
+    InvalidName,
+    /// An argument is out of range.
+    InvalidArgument,
+    /// Too large for a file, an attribute or a tree.
+    TooLarge,
+    /// The handle does not carry the right.
+    Denied,
+    /// Another transaction changed something this one read or wrote.
+    Conflict,
+    /// The commit is pinned, or is the head.
+    Pinned,
+    /// There are changes not yet in a checkpoint.
+    Busy,
+}
+
+impl core::fmt::Display for Error {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(f, "{self:?}")
+    }
+}
+
+#[cfg(feature = "std")]
+impl std::error::Error for Error {}

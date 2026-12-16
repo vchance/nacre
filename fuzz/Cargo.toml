@@ -17,6 +17,7 @@ loader = { path = "../loader" }
 console = { path = "../console" }
 pci = { path = "../pci" }
 iommu = { path = "../iommu" }
+nacre-fs = { path = "../fs" }
 
 [[bin]]
 name = "console"
@@ -35,6 +36,13 @@ bench = false
 [[bin]]
 name = "elf"
 path = "fuzz_targets/elf.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fs"
+path = "fuzz_targets/fs.rs"
 test = false
 doc = false
 bench = false

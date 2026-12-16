@@ -1,0 +1,692 @@
+//! The volume's rules one at a time: rights, names, read-only pools, format
+//! versions and feature flags, space and history, device faults, and the
+//! byte-exact image of a new pool.
+
+mod common;
+
+use std::collections::BTreeSet;
+
+use common::{fresh, options, pattern, sound, stamp, with};
+use nacre_fs::device::BLOCK;
+use nacre_fs::format::{Geometry, Label, RootRecord, SLOTS};
+use nacre_fs::*;
+
+fn file<D: BlockDevice>(fs: &mut Fs<D>, name: &str, bytes: &[u8]) -> Result<Handle, Error> {
+    let root = fs.root();
+    with(fs, Durability::Durable, |fs, t| {
+        let handle = match fs.lookup(Some(t), &root, name) {
+            Ok(handle) => handle,
+            Err(Error::NotFound) => fs.create_file_with(t, &root, name, 12)?,
+            Err(error) => return Err(error),
+        };
+        fs.truncate(t, &handle, 0)?;
+        fs.write(t, &handle, 0, bytes)?;
+        Ok(handle)
+    })
+}
+
+#[test]
+fn rights_only_shrink() {
+    let mut fs = fresh(512);
+    let root = fs.root();
+    let f = file(&mut fs, "f", b"content").unwrap();
+    let mut t = fs.begin();
+    fs.create_dir(&mut t, &root, "d").unwrap();
+    fs.commit(t, Durability::Atomic).unwrap();
+
+    // derive cannot add.
+    let reader = f.derive(Rights::READ);
+    assert_eq!(reader.rights(), Rights::READ);
+    assert_eq!(reader.derive(Rights::ALL).rights(), Rights::READ);
+
+    let mut t = fs.begin();
+    assert_eq!(fs.read(Some(&mut t), &reader, 0, 10).unwrap(), b"content");
+    assert_eq!(fs.write(&mut t, &reader, 0, b"x"), Err(Error::Denied));
+    assert_eq!(fs.truncate(&mut t, &reader, 0), Err(Error::Denied));
+    assert_eq!(fs.append(&mut t, &reader, b"x"), Err(Error::Denied));
+    assert_eq!(fs.set_attr(&mut t, &reader, "user.a", Some(b"x")), Err(Error::Denied));
+    let appender = f.derive(Rights::APPEND);
+    assert_eq!(fs.read(Some(&mut t), &appender, 0, 10), Err(Error::Denied));
+    assert_eq!(fs.write(&mut t, &appender, 0, b"x"), Err(Error::Denied));
+    assert_eq!(fs.append(&mut t, &appender, b"!").unwrap(), 7);
+
+    // A directory handle without the right does not look up, list, create
+    // or remove; and what it looks up has no more rights than it has.
+    let blind = root.derive(Rights::LIST);
+    assert_eq!(fs.lookup(Some(&mut t), &blind, "f").err(), Some(Error::Denied));
+    let looker = root.derive(Rights::LOOKUP.with(Rights::READ));
+    assert_eq!(fs.list(Some(&mut t), &looker, None, 10).err(), Some(Error::Denied));
+    assert_eq!(fs.create_file(&mut t, &looker, "g").err(), Some(Error::Denied));
+    assert_eq!(fs.remove(&mut t, &looker, "f"), Err(Error::Denied));
+    let found = fs.lookup(Some(&mut t), &looker, "f").unwrap();
+    assert!(looker.rights().has(found.rights()));
+    assert_eq!(fs.write(&mut t, &found, 0, b"x"), Err(Error::Denied));
+
+    // A link must not hand a directory's holders more than the file's holder
+    // had.
+    let d = fs.lookup(Some(&mut t), &root, "d").unwrap();
+    assert_eq!(fs.link(&mut t, &reader, &d, "alias"), Err(Error::Denied));
+    fs.link(&mut t, &f, &d, "alias").unwrap();
+
+    // Downward only.
+    for path in ["..", ".", "d/..", "d/../f", "/f", "d//alias", ""] {
+        let got = fs.lookup(Some(&mut t), &root, path);
+        assert_eq!(got.err(), Some(Error::InvalidName), "{path:?}");
+    }
+    for name in ["", ".", "..", "a/b", "a\0b", &"n".repeat(256)] {
+        assert_eq!(fs.create_file(&mut t, &root, name).err(), Some(Error::InvalidName), "{name:?}");
+    }
+    fs.create_file(&mut t, &root, &"n".repeat(255)).unwrap();
+    fs.commit(t, Durability::Durable).unwrap();
+
+    // The past cannot be changed: a handle on a commit has no changing right.
+    let old = fs.open_at(&root, fs.head()).unwrap();
+    assert_eq!(old.rights().and(Rights::CHANGING), Rights(0));
+    let mut t = fs.begin();
+    assert_eq!(fs.create_file(&mut t, &old, "g").err(), Some(Error::Denied));
+    let old_f = fs.lookup(None, &old, "f").unwrap();
+    assert_eq!(fs.write(&mut t, &old_f, 0, b"x"), Err(Error::Denied));
+    assert_eq!(fs.open_at(&root.derive(Rights::READ), 1).err(), Some(Error::Denied));
+    sound(&mut fs).unwrap();
+}
+
+#[test]
+fn history_reads_and_time() {
+    let mut fs = fresh(1024);
+    let root = fs.root();
+    let mut at = Vec::new();
+    for n in 0..6u64 {
+        fs.set_time(stamp(1000 + n * 100));
+        fs.set_note(&format!("version {n}")).unwrap();
+        file(&mut fs, "f", &pattern(n, 3000 + 4000 * n as usize)).unwrap();
+        at.push(fs.head());
+    }
+    for (n, &sequence) in at.iter().enumerate() {
+        let old = fs.open_at(&root, sequence).unwrap();
+        let f = fs.lookup(None, &old, "f").unwrap();
+        assert_eq!(fs.read(None, &f, 0, 1 << 20).unwrap(), pattern(n as u64, 3000 + 4000 * n));
+        let info = fs.commit_info(sequence).unwrap();
+        assert_eq!(info.note, format!("version {n}"));
+        assert_eq!(info.stamp.wall, Some(1000 + n as i64 * 100));
+        // The newest commit at or before a time.
+        assert_eq!(fs.commit_at_time(1000 + n as i64 * 100 + 50).unwrap(), Some(sequence));
+    }
+    assert_eq!(fs.commit_at_time(0).unwrap(), None);
+    // The chain: each commit names its parent by number and by identifier.
+    let commits = fs.commits().unwrap();
+    for pair in commits.windows(2) {
+        assert_eq!(pair[1].parent, pair[0].sequence);
+        assert_eq!(pair[1].parent_id, pair[0].id);
+    }
+    let f = fs.lookup(None, &root, "f").unwrap();
+    assert_eq!(fs.versions(&f).unwrap().len(), 6);
+    assert_eq!(fs.open_at(&root, 999).err(), Some(Error::NotFound));
+
+    // A dropped commit is gone; its neighbours are whole.
+    fs.drop_commit(at[2]).unwrap();
+    assert_eq!(fs.open_at(&root, at[2]).err(), Some(Error::NotFound));
+    fs.checkpoint().unwrap();
+    for n in [1usize, 3] {
+        let old = fs.open_at(&root, at[n]).unwrap();
+        let f = fs.lookup(None, &old, "f").unwrap();
+        assert_eq!(fs.read(None, &f, 0, 1 << 20).unwrap(), pattern(n as u64, 3000 + 4000 * n));
+    }
+    sound(&mut fs).unwrap();
+}
+
+#[test]
+fn retention_thins_by_tier() {
+    let hour = 3600i64;
+    let day = 24 * hour;
+    let now = 400 * day;
+    // One commit every ten minutes for three days, then one a day for 500.
+    let mut commits = Vec::new();
+    let mut sequence = 1u64;
+    for d in (3..500).rev() {
+        commits.push((sequence, Some(now - d * day)));
+        sequence += 1;
+    }
+    for m in (0..3 * 24 * 6).rev() {
+        commits.push((sequence, Some(now - m * 600)));
+        sequence += 1;
+    }
+    let head = sequence - 1;
+    let pinned = BTreeSet::from([5u64]);
+    let drops: BTreeSet<u64> = retention_drops(&Retention::DEFAULT, &commits, head, &pinned, now).into_iter().collect();
+    let kept: Vec<(u64, i64)> = commits.iter().filter(|c| !drops.contains(&c.0)).map(|c| (c.0, now - c.1.unwrap())).collect();
+    assert!(!drops.contains(&head) && !drops.contains(&5));
+    // Everything of the last hour.
+    assert_eq!(kept.iter().filter(|c| c.1 < hour).count(), 6);
+    // About one an hour to two days, one a day to thirty, one a week to a
+    // year, nothing older but the pin.
+    let between = |from: i64, to: i64| kept.iter().filter(|c| c.1 >= from && c.1 < to).count() as i64;
+    assert!((46..=48).contains(&between(hour, 2 * day)), "{}", between(hour, 2 * day));
+    assert!((27..=29).contains(&between(2 * day, 30 * day)), "{}", between(2 * day, 30 * day));
+    assert!((47..=49).contains(&between(30 * day, 365 * day)), "{}", between(30 * day, 365 * day));
+    assert_eq!(between(365 * day, i64::MAX), 1);
+    // Applying it again drops nothing more.
+    let left: Vec<_> = commits.iter().copied().filter(|c| !drops.contains(&c.0)).collect();
+    assert!(retention_drops(&Retention::DEFAULT, &left, head, &pinned, now).is_empty());
+    // No retention: the head and the pins.
+    let all = retention_drops(&Retention::NONE, &commits, head, &pinned, now);
+    assert_eq!(all.len(), commits.len() - 2);
+    // A commit without a wall clock is never thinned by age.
+    assert!(retention_drops(&Retention::DEFAULT, &[(1, None), (2, Some(0))], 2, &BTreeSet::new(), now).is_empty());
+
+    // And on a store.
+    let mut fs = fresh(1024);
+    for n in 0..30u64 {
+        fs.set_time(stamp(1 + n * 1200));
+        file(&mut fs, "f", &pattern(n, 5000)).unwrap();
+    }
+    let before = fs.commits().unwrap().len();
+    let dropped = fs.apply_retention(30 * 1200).unwrap();
+    assert!(!dropped.is_empty());
+    assert_eq!(fs.commits().unwrap().len(), before - dropped.len());
+    fs.checkpoint().unwrap();
+    sound(&mut fs).unwrap();
+    fs.set_retention(Retention::NONE).unwrap();
+    fs.apply_retention(30 * 1200).unwrap();
+    fs.checkpoint().unwrap();
+    assert_eq!(fs.commits().unwrap().len(), 1);
+    let mut fs = Fs::open(fs.into_device(), OpenOptions::default()).unwrap();
+    assert_eq!(fs.retention(), Retention::NONE);
+    sound(&mut fs).unwrap();
+}
+
+#[test]
+fn a_full_pool_gives_history_up_before_it_refuses() {
+    let mut fs = fresh(700);
+    let data = fs.info().data_blocks;
+    // Rewrite a file of a quarter of the pool many times: history must go.
+    let size = (data / 4) as usize * BLOCK;
+    for n in 0..12u64 {
+        file(&mut fs, "f", &pattern(n, size)).unwrap_or_else(|e| panic!("round {n}: {e:?}"));
+        sound(&mut fs).unwrap();
+    }
+    assert!(fs.commits().unwrap().len() < 12);
+    let root = fs.root();
+    let f = fs.lookup(None, &root, "f").unwrap();
+    assert_eq!(fs.read(None, &f, 0, size).unwrap(), pattern(11, size)[..READ_MAX.min(size)]);
+
+    // Pins hold their commits: with every version pinned the write is
+    // refused in the end, and nothing is lost.
+    fs.pin("keep0", fs.head()).unwrap();
+    let mut refused = false;
+    let mut pins = 1;
+    for n in 0..6u64 {
+        match file(&mut fs, "g", &pattern(100 + n, size)) {
+            Ok(_) => {
+                fs.pin(&format!("keep{pins}"), fs.head()).unwrap();
+                pins += 1;
+            }
+            Err(Error::NoSpace) => {
+                refused = true;
+                break;
+            }
+            Err(error) => panic!("{error:?}"),
+        }
+    }
+    assert!(refused);
+    assert!(!fs.info().failed);
+    sound(&mut fs).unwrap();
+    let kept = fs.pins().unwrap();
+    assert_eq!(kept.len(), pins);
+    for (_, sequence) in &kept {
+        let old = fs.open_at(&root, *sequence).unwrap();
+        let f = fs.lookup(None, &old, "f").unwrap();
+        assert_eq!(fs.read(None, &f, 0, 64).unwrap(), pattern(11, 64));
+    }
+    // Deleting still works on a full pool, and after the pin goes the space
+    // comes back.
+    with(&mut fs, Durability::Durable, |fs, t| fs.remove(t, &root, "f")).unwrap();
+    for n in 0..pins {
+        fs.unpin(&format!("keep{n}")).unwrap();
+    }
+    file(&mut fs, "h", &pattern(7, size)).unwrap();
+    sound(&mut fs).unwrap();
+    let mut fs = Fs::open(fs.into_device(), OpenOptions::default()).unwrap();
+    sound(&mut fs).unwrap();
+
+    // A file larger than the pool.
+    let mut t = fs.begin();
+    let big = fs.create_file(&mut t, &root, "big").unwrap();
+    let chunk = pattern(1, 1 << 20);
+    let mut result = Ok(0);
+    for n in 0..8u64 {
+        if let Err(error) = fs.write(&mut t, &big, n << 20, &chunk) {
+            result = Err(error);
+            break;
+        }
+    }
+    let result = result.and_then(|_| fs.commit(t, Durability::Durable));
+    assert_eq!(result, Err(Error::NoSpace));
+    assert!(!fs.info().failed);
+    sound(&mut fs).unwrap();
+}
+
+#[test]
+fn a_read_only_pool_writes_nothing() {
+    let mut fs = fresh(512);
+    file(&mut fs, "f", b"content").unwrap();
+    let image = fs.into_device().into_image();
+    for device in [MemDevice::from_image(image.clone()), MemDevice::from_image(image.clone()).read_only()] {
+        let mut fs = Fs::open(device, OpenOptions { read_only: true, ..OpenOptions::default() }).unwrap();
+        assert!(fs.info().read_only);
+        let root = fs.root();
+        let f = fs.lookup(None, &root, "f").unwrap();
+        assert_eq!(fs.read(None, &f, 0, 100).unwrap(), b"content");
+        let mut t = fs.begin();
+        // Building a transaction touches nothing; committing is refused.
+        let _ = fs.write(&mut t, &f, 0, b"x");
+        assert_eq!(fs.commit(t, Durability::Durable), Err(Error::ReadOnly));
+        assert_eq!(fs.checkpoint(), Err(Error::ReadOnly));
+        assert_eq!(fs.pin("p", 1), Err(Error::ReadOnly));
+        assert_eq!(fs.drop_commit(1), Err(Error::ReadOnly));
+        assert_eq!(fs.set_retention(Retention::NONE), Err(Error::ReadOnly));
+        sound(&mut fs).unwrap();
+        fs.scrub().unwrap();
+        let device = fs.into_device();
+        assert_eq!(device.counts.writes, 0);
+        assert_eq!(device.counts.flushes, 0);
+        assert!(device.image() == &image[..]);
+    }
+    // A device that is read-only makes the pool read-only without being asked.
+    let fs = Fs::open(MemDevice::from_image(image).read_only(), OpenOptions::default()).unwrap();
+    assert!(fs.info().read_only);
+    assert_eq!(Fs::format(MemDevice::new(512).read_only(), options()).err(), Some(Error::ReadOnly));
+    assert_eq!(Fs::format(MemDevice::new(100), options()).err(), Some(Error::NoSpace));
+}
+
+/// The newest root record of an image, rewritten by `change` in both rings.
+fn with_root(image: &[u8], change: impl Fn(&mut RootRecord)) -> Vec<u8> {
+    let blocks = (image.len() / BLOCK) as u64;
+    let geo = Geometry::new(blocks).unwrap();
+    let mut newest: Option<RootRecord> = None;
+    for slot in 0..SLOTS {
+        let at = geo.slot(0, slot) as usize * BLOCK;
+        if let Ok(Some(record)) = RootRecord::decode(&image[at..at + BLOCK], true) {
+            if newest.is_none_or(|n| n.sequence < record.sequence) {
+                newest = Some(record);
+            }
+        }
+    }
+    let mut record = newest.unwrap();
+    change(&mut record);
+    let mut out = image.to_vec();
+    for ring in 0..2 {
+        let at = geo.slot(ring, record.sequence % SLOTS) as usize * BLOCK;
+        out[at..at + BLOCK].copy_from_slice(&record.encode());
+    }
+    out
+}
+
+#[test]
+fn versions_and_feature_flags() {
+    let mut fs = fresh(512);
+    file(&mut fs, "f", b"one").unwrap();
+    file(&mut fs, "f", b"two").unwrap();
+    let image = fs.into_device().into_image();
+    let open = |image: Vec<u8>, read_only: bool| Fs::open(MemDevice::from_image(image), OpenOptions { read_only, ..OpenOptions::default() });
+
+    // An unknown feature that may be ignored: opens, and the flag survives
+    // the next checkpoint.
+    let mut fs = open(with_root(&image, |r| r.features[0] = 1 << 40), false).unwrap();
+    assert!(!fs.info().read_only);
+    file(&mut fs, "f", b"three").unwrap();
+    let after = fs.into_device().into_image();
+    let kept = with_root(&after, |_| {});
+    assert!(kept == after);
+    let geo = Geometry::new(512).unwrap();
+    let newest = (0..SLOTS)
+        .filter_map(|slot| {
+            let at = geo.slot(0, slot) as usize * BLOCK;
+            RootRecord::decode(&after[at..at + BLOCK], true).ok().flatten()
+        })
+        .max_by_key(|r| r.sequence)
+        .unwrap();
+    assert_eq!(newest.features[0], 1 << 40);
+
+    // One that allows reading only: the pool is read-only whatever was asked.
+    let mut fs = open(with_root(&image, |r| r.features[1] = 2), false).unwrap();
+    assert!(fs.info().read_only);
+    let root = fs.root();
+    let f = fs.lookup(None, &root, "f").unwrap();
+    assert_eq!(fs.read(None, &f, 0, 9).unwrap(), b"two");
+    assert_eq!(fs.checkpoint(), Err(Error::ReadOnly));
+
+    // One that must be understood: refused, read-only too, and the older
+    // root that lacks the flag is NOT used instead.
+    for read_only in [false, true] {
+        assert_eq!(open(with_root(&image, |r| r.features[2] = 1 << 7), read_only).err(), Some(Error::Feature(1 << 7)));
+        assert_eq!(open(with_root(&image, |r| r.version = 2), read_only).err(), Some(Error::Version(2)));
+    }
+
+    // The label's version.
+    let mut labelled = image.clone();
+    let label = Label::decode(&image[..BLOCK]).unwrap();
+    let newer = Label { version: 9, ..label }.encode();
+    for block in geo.labels() {
+        labelled[block as usize * BLOCK..][..BLOCK].copy_from_slice(&newer);
+    }
+    assert_eq!(open(labelled, true).err(), Some(Error::Version(9)));
+
+    // A device that shrank.
+    assert!(matches!(open(image[..400 * BLOCK].to_vec(), true), Err(Error::Corrupt(_) | Error::NotFormatted)));
+    // Not a pool at all.
+    assert_eq!(open(vec![0; 300 * BLOCK], true).err(), Some(Error::NotFormatted));
+    assert_eq!(open(pattern(3, 300 * BLOCK), true).err(), Some(Error::NotFormatted));
+}
+
+#[test]
+fn transactions_conflict_or_commute() {
+    let mut fs = fresh(512);
+    let root = fs.root();
+    file(&mut fs, "a", b"aaaa").unwrap();
+    file(&mut fs, "b", b"bbbb").unwrap();
+
+    // Different names in one directory commute.
+    let mut one = fs.begin();
+    let mut two = fs.begin();
+    fs.create_file(&mut one, &root, "x").unwrap();
+    fs.create_file(&mut two, &root, "y").unwrap();
+    fs.commit(one, Durability::Atomic).unwrap();
+    fs.commit(two, Durability::Atomic).unwrap();
+
+    // The same name does not.
+    let mut one = fs.begin();
+    let mut two = fs.begin();
+    fs.create_file(&mut one, &root, "z").unwrap();
+    fs.create_file(&mut two, &root, "z").unwrap();
+    fs.commit(one, Durability::Atomic).unwrap();
+    assert_eq!(fs.commit(two, Durability::Atomic), Err(Error::Conflict));
+
+    // A read of what another changed.
+    let a = fs.lookup(None, &root, "a").unwrap();
+    let b = fs.lookup(None, &root, "b").unwrap();
+    let mut one = fs.begin();
+    let mut two = fs.begin();
+    let seen = fs.read(Some(&mut two), &a, 0, 4).unwrap();
+    fs.write(&mut two, &b, 0, &seen).unwrap();
+    fs.write(&mut one, &a, 0, b"AAAA").unwrap();
+    fs.commit(one, Durability::Atomic).unwrap();
+    assert_eq!(fs.commit(two, Durability::Atomic), Err(Error::Conflict));
+    assert_eq!(fs.read(None, &b, 0, 4).unwrap(), b"bbbb");
+
+    // A listing and a new name in it.
+    let mut one = fs.begin();
+    let mut two = fs.begin();
+    let count = fs.list(Some(&mut two), &root, None, 100).unwrap().len();
+    fs.write(&mut two, &b, 0, &[count as u8]).unwrap();
+    fs.create_file(&mut one, &root, "new").unwrap();
+    fs.commit(one, Durability::Atomic).unwrap();
+    assert_eq!(fs.commit(two, Durability::Atomic), Err(Error::Conflict));
+
+    // A transaction sees its own changes and nobody else's; an abort leaves
+    // nothing.
+    let mut one = fs.begin();
+    fs.write(&mut one, &a, 0, b"mine").unwrap();
+    assert_eq!(fs.read(Some(&mut one), &a, 0, 4).unwrap(), b"mine");
+    assert_eq!(fs.read(None, &a, 0, 4).unwrap(), b"AAAA");
+    fs.abort(one);
+    assert_eq!(fs.read(None, &a, 0, 4).unwrap(), b"AAAA");
+    fs.checkpoint().unwrap();
+    sound(&mut fs).unwrap();
+}
+
+#[test]
+fn sparse_and_large_files() {
+    let mut fs = fresh(2048);
+    let root = fs.root();
+    let mut t = fs.begin();
+    let f = fs.create_file(&mut t, &root, "sparse").unwrap();
+    // A byte far out: the file is a terabyte long and takes one chunk.
+    fs.write(&mut t, &f, 1 << 40, b"end").unwrap();
+    fs.write(&mut t, &f, 5, b"start").unwrap();
+    fs.commit(t, Durability::Durable).unwrap();
+    assert_eq!(fs.stat(None, &f).unwrap().size, (1 << 40) + 3);
+    assert_eq!(fs.read(None, &f, 0, 12).unwrap(), b"\0\0\0\0\0start\0\0");
+    assert_eq!(fs.read(None, &f, 1 << 39, 4096).unwrap(), vec![0; 4096]);
+    assert_eq!(fs.read(None, &f, (1 << 40) - 2, 100).unwrap(), b"\0\0end");
+    assert_eq!(fs.read(None, &f, 1 << 41, 100).unwrap(), b"");
+    assert!(fs.usage().unwrap().head_blocks < 200);
+    let mut t = fs.begin();
+    assert_eq!(fs.write(&mut t, &f, u64::MAX - 2, b"over"), Err(Error::TooLarge));
+    assert_eq!(fs.truncate(&mut t, &f, u64::MAX), Err(Error::TooLarge));
+    fs.truncate(&mut t, &f, 7).unwrap();
+    fs.commit(t, Durability::Durable).unwrap();
+    assert_eq!(fs.read(None, &f, 0, 100).unwrap(), b"\0\0\0\0\0st");
+    sound(&mut fs).unwrap();
+}
+
+/// A device that stops: the store fails closed, and what it left opens as
+/// the last acknowledged state or the one in the making.
+#[test]
+fn a_device_that_stops() {
+    let image = {
+        let mut fs = fresh(700);
+        file(&mut fs, "f", &pattern(0, 40_000)).unwrap();
+        fs.into_device().into_image()
+    };
+    let rounds = |fs: &mut Fs<FaultDevice>, done: &mut u64| -> Result<(), Error> {
+        for n in 1..=6u64 {
+            file(fs, "f", &pattern(n, 40_000 + 5000 * n as usize))?;
+            *done = n;
+        }
+        Ok(())
+    };
+    // How many requests of each kind a clean run makes.
+    let mut clean = Fs::open(FaultDevice::from_image(image.clone()), OpenOptions::default()).unwrap();
+    rounds(&mut clean, &mut 0).unwrap();
+    let counts = clean.device().counts;
+    let mut cases = 0;
+    for kind in 0..3 {
+        let total = [counts.writes, counts.flushes, counts.reads][kind];
+        for budget in 0..total {
+            let mut device = FaultDevice::from_image(image.clone());
+            match kind {
+                0 => device.fail_writes_after = Some(budget),
+                1 => device.fail_flushes_after = Some(budget),
+                _ => device.fail_reads_after = Some(budget),
+            }
+            let mut done = 0;
+            let (failed, device) = match Fs::open(device, OpenOptions::default()) {
+                Ok(mut fs) => {
+                    let result = rounds(&mut fs, &mut done);
+                    if kind < 2 {
+                        assert!(matches!(result, Err(Error::Device(_))), "{result:?}");
+                    }
+                    if result.is_err() && fs.info().failed {
+                        // Failed closed: nothing more is written.
+                        let writes = fs.device().counts.writes;
+                        assert_eq!(fs.checkpoint(), Err(Error::Failed));
+                        assert_eq!(file(&mut fs, "g", b"x").err(), Some(Error::Failed));
+                        assert_eq!(fs.device().counts.writes, writes);
+                        // Reads still answer.
+                        if kind < 2 {
+                            let root = fs.root();
+                            fs.lookup(None, &root, "f").unwrap();
+                        }
+                    }
+                    (result.is_err(), fs.into_device())
+                }
+                Err(error) => {
+                    assert!(kind == 2 && matches!(error, Error::Device(_)), "{error:?}");
+                    (true, device_after_refusal(&image))
+                }
+            };
+            // The device comes back: what is on it is the last acknowledged
+            // state or the next.
+            let mut fs = Fs::open(MemDevice::from_image(device.image().to_vec()), OpenOptions::default()).unwrap();
+            sound(&mut fs).unwrap_or_else(|e| panic!("kind {kind} budget {budget}: {e}"));
+            let root = fs.root();
+            let f = fs.lookup(None, &root, "f").unwrap();
+            let got = fs.read(None, &f, 0, 1 << 20).unwrap();
+            let is = |n: u64| got == pattern(n, 40_000 + 5000 * n as usize) || (n == 0 && got == pattern(0, 40_000));
+            assert!(is(done) || (failed && is(done + 1)), "kind {kind} budget {budget}: after {done} rounds");
+            cases += 1;
+        }
+    }
+    println!("{cases} points of failure: {counts:?}");
+}
+
+fn device_after_refusal(image: &[u8]) -> FaultDevice {
+    FaultDevice::from_image(image.to_vec())
+}
+
+/// A new pool is the same bytes every time, and those bytes are these.
+#[test]
+fn golden_image() {
+    let make = || {
+        let mut fs = Fs::format(MemDevice::new(256), options()).unwrap();
+        fs.set_time(stamp(2));
+        fs.set_note("golden").unwrap();
+        let root = fs.root();
+        with(&mut fs, Durability::Durable, |fs, t| {
+            let d = fs.create_dir(t, &root, "dir")?;
+            let small = fs.create_file(t, &d, "inline")?;
+            fs.write(t, &small, 0, b"kept in the tree")?;
+            fs.set_attr(t, &small, "user.kind", Some(b"text"))?;
+            let chunked = fs.create_file_with(t, &root, "chunked", 12)?;
+            fs.write(t, &chunked, 0, &pattern(42, 6000))
+        })
+        .unwrap();
+        fs.into_device().into_image()
+    };
+    let image = make();
+    assert!(image == make(), "format and commit are not deterministic");
+    let hash = nacre_fs::blake3::hash(&image);
+    let hex: String = hash.iter().map(|b| format!("{b:02x}")).collect();
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data/golden-v1.txt");
+    // The image as its blocks that are not zero, in hexadecimal.
+    let mut text = format!("# nacre-fs format version 1: a 256-block pool; blocks not listed are zero.\n# BLAKE3 of the whole image: {hex}\n");
+    for (number, block) in image.chunks(BLOCK).enumerate() {
+        if block.iter().any(|&b| b != 0) {
+            let used = block.len() - block.iter().rev().take_while(|&&b| b == 0).count();
+            let body: String = block[..used].iter().map(|b| format!("{b:02x}")).collect();
+            text.push_str(&format!("{number} {body}\n"));
+        }
+    }
+    if std::env::var_os("NACRE_FS_BLESS").is_some() {
+        std::fs::write(path, &text).unwrap();
+    }
+    let golden = std::fs::read_to_string(path).expect("tests/data/golden-v1.txt (NACRE_FS_BLESS=1 writes it)");
+    assert!(golden == text, "the bytes of a new pool changed: this is a format change (docs/filesystem-format.md)");
+
+    // And the checked-in bytes, not the ones just made, open and read.
+    let mut rebuilt = vec![0u8; 256 * BLOCK];
+    for line in golden.lines().filter(|l| !l.starts_with('#')) {
+        let (number, body) = line.split_once(' ').unwrap();
+        let at = number.parse::<usize>().unwrap() * BLOCK;
+        for (i, pair) in body.as_bytes().chunks(2).enumerate() {
+            rebuilt[at + i] = u8::from_str_radix(std::str::from_utf8(pair).unwrap(), 16).unwrap();
+        }
+    }
+    let mut fs = Fs::open(MemDevice::from_image(rebuilt), OpenOptions { read_only: true, ..OpenOptions::default() }).unwrap();
+    let root = fs.root();
+    let small = fs.lookup(None, &root, "dir/inline").unwrap();
+    assert_eq!(fs.read(None, &small, 0, 100).unwrap(), b"kept in the tree");
+    assert_eq!(fs.get_attr(None, &small, "user.kind").unwrap().as_deref(), Some(&b"text"[..]));
+    let chunked = fs.lookup(None, &root, "chunked").unwrap();
+    assert_eq!(fs.read(None, &chunked, 0, 10_000).unwrap(), pattern(42, 6000));
+    assert_eq!(fs.commit_info(fs.head()).unwrap().note, "golden");
+    sound(&mut fs).unwrap();
+}
+
+/// Not a gate: `cargo test -p nacre-fs --release --test volume -- --ignored
+/// --nocapture measure`.
+#[test]
+#[ignore = "a measurement"]
+fn measure() {
+    use std::time::Instant;
+    let report = |what: &str, ops: u64, logical: u64, start: Instant, fs: &Fs<MemDevice>, before: Written| {
+        let w = fs.written();
+        let total = w.total() - before.total();
+        let secs = start.elapsed().as_secs_f64();
+        println!(
+            "{what}: {ops} ops in {secs:.3} s = {:.0} ops/s; {:.1} MiB/s logical; wrote {total} bytes for {logical} logical = x{:.2} (data {}, volume nodes {}, pool nodes {}, roots {}); {} checkpoints, {} flushes",
+            ops as f64 / secs,
+            logical as f64 / secs / 1048576.0,
+            total as f64 / logical.max(1) as f64,
+            w.data_bytes - before.data_bytes,
+            w.volume_node_bytes - before.volume_node_bytes,
+            w.pool_node_bytes - before.pool_node_bytes,
+            w.root_bytes - before.root_bytes,
+            w.checkpoints - before.checkpoints,
+            w.flushes - before.flushes,
+        );
+    };
+    let mut fs = fresh(131_072); // 512 MiB
+    fs.set_retention(Retention::NONE).unwrap();
+    let root = fs.root();
+
+    // Small files, one transaction each, a checkpoint every 1000.
+    let (start, before) = (Instant::now(), fs.written());
+    let body = pattern(1, 1000);
+    for i in 0..20_000u64 {
+        with(&mut fs, Durability::Atomic, |fs, t| {
+            let f = fs.create_file(t, &root, &format!("small-{i}"))?;
+            fs.write(t, &f, 0, &body)
+        })
+        .unwrap();
+        if i % 1000 == 999 {
+            fs.checkpoint().unwrap();
+        }
+    }
+    report("create 20000 files of 1000 bytes, checkpoint per 1000", 20_000, 20_000 * 1000, start, &fs, before);
+
+    // The same, each one durable.
+    let (start, before) = (Instant::now(), fs.written());
+    for i in 0..2000u64 {
+        with(&mut fs, Durability::Durable, |fs, t| {
+            let f = fs.create_file(t, &root, &format!("durable-{i}"))?;
+            fs.write(t, &f, 0, &body)
+        })
+        .unwrap();
+    }
+    report("create 2000 files of 1000 bytes, each durable", 2000, 2000 * 1000, start, &fs, before);
+
+    // A large file written in order, 1 MiB at a time.
+    let (start, before) = (Instant::now(), fs.written());
+    let mega = pattern(2, 1 << 20);
+    let big = with(&mut fs, Durability::Atomic, |fs, t| fs.create_file(t, &root, "big")).unwrap();
+    for i in 0..128u64 {
+        with(&mut fs, Durability::Atomic, |fs, t| fs.write(t, &big, i << 20, &mega)).unwrap();
+    }
+    fs.checkpoint().unwrap();
+    report("write 128 MiB in order (128 KiB chunks)", 128, 128 << 20, start, &fs, before);
+
+    // Random 4 KiB overwrites of it, a durable commit every 64.
+    let (start, before) = (Instant::now(), fs.written());
+    let page = pattern(3, 4096);
+    let mut state = 1u64;
+    for i in 0..4096u64 {
+        state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        let at = (state >> 33) % (128 << 8) * 4096;
+        let durability = if i % 64 == 63 { Durability::Durable } else { Durability::Atomic };
+        with(&mut fs, durability, |fs, t| fs.write(t, &big, at, &page)).unwrap();
+    }
+    report("4096 random 4 KiB overwrites, durable per 64", 4096, 4096 * 4096, start, &fs, before);
+
+    // Reads.
+    let start = Instant::now();
+    let mut read = 0u64;
+    for i in 0..128u64 {
+        read += fs.read(None, &big, i << 20, 1 << 20).unwrap().len() as u64;
+    }
+    let secs = start.elapsed().as_secs_f64();
+    println!("read {read} bytes in order, verified: {:.0} MiB/s", read as f64 / secs / 1048576.0);
+    let start = Instant::now();
+    for i in 0..20_000u64 {
+        let f = fs.lookup(None, &root, &format!("small-{}", (i * 7919) % 20_000)).unwrap();
+        fs.read(None, &f, 0, 1000).unwrap();
+    }
+    println!("20000 lookups and reads of small files: {:.0} ops/s", 20_000.0 / start.elapsed().as_secs_f64());
+    let start = Instant::now();
+    let check = fs.check().unwrap();
+    println!("check: {:?}, {} nodes, {} chunks, ok {}", start.elapsed(), check.nodes, check.chunks, check.ok());
+    let start = Instant::now();
+    let scrub = fs.scrub().unwrap();
+    println!("scrub: {:?}, {} bytes, {} errors", start.elapsed(), scrub.bytes, scrub.errors.len());
+    println!("{:?}", fs.info());
+}

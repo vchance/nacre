@@ -1,0 +1,105 @@
+//! The host tool, run as a program on a pool in a file.
+
+mod common;
+
+use std::path::Path;
+use std::process::Command;
+
+use common::{pattern, with};
+use nacre_fs::device::FileDevice;
+use nacre_fs::*;
+
+fn tool(arguments: &[&str]) -> (bool, String) {
+    let out = Command::new(env!("CARGO_BIN_EXE_nacre-fs")).args(arguments).output().unwrap();
+    (out.status.success(), String::from_utf8_lossy(&out.stdout).into_owned() + &String::from_utf8_lossy(&out.stderr))
+}
+
+#[test]
+fn make_fill_check_and_export() {
+    let dir = std::env::temp_dir().join(format!("nacre-fs-tool-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let image = dir.join("pool.img");
+    let image = image.to_str().unwrap();
+
+    let (ok, out) = tool(&["mkfs", image, "8", "tool"]);
+    assert!(ok && out.contains("EXPERIMENTAL"), "{out}");
+    assert!(!tool(&["mkfs", image, "8"]).0, "mkfs wrote over a file");
+
+    let long = format!("{}/{}", "d".repeat(90), "n".repeat(95));
+    {
+        let mut fs = Fs::open(FileDevice::open(Path::new(image), false).unwrap(), OpenOptions::default()).unwrap();
+        let root = fs.root();
+        with(&mut fs, Durability::Durable, |fs, t| {
+            let d = fs.create_dir(t, &root, "docs")?;
+            let a = fs.create_file(t, &d, "a.txt")?;
+            fs.write(t, &a, 0, b"first version\n")?;
+            let deep = fs.create_dir(t, &root, &"d".repeat(90))?;
+            let far = fs.create_file(t, &deep, &"n".repeat(95))?;
+            fs.write(t, &far, 0, b"far")?;
+            let big = fs.create_file(t, &root, "big.bin")?;
+            fs.write(t, &big, 0, &pattern(5, 700_001))?;
+            fs.create_file(t, &root, "empty").map(|_| ())
+        })
+        .unwrap();
+        with(&mut fs, Durability::Durable, |fs, t| {
+            let a = fs.lookup(Some(t), &root, "docs/a.txt")?;
+            fs.write(t, &a, 0, b"other")
+        })
+        .unwrap();
+    }
+
+    let (ok, out) = tool(&["info", image]);
+    assert!(ok && out.contains("commit      3"), "{out}");
+    let (ok, out) = tool(&["check", image]);
+    assert!(ok && out.contains("sound"), "{out}");
+    let (ok, out) = tool(&["scrub", image]);
+    assert!(ok && out.contains(": 0 errors"), "{out}");
+    let (ok, out) = tool(&["ls", image]);
+    assert!(ok && out.contains("big.bin") && out.contains("700001") && out.contains("d ") && out.contains("docs"), "{out}");
+    assert_eq!(tool(&["cat", image, "docs/a.txt"]), (true, "other version\n".into()));
+    assert_eq!(tool(&["cat", image, "docs/a.txt", "@2"]), (true, "first version\n".into()));
+    assert!(!tool(&["cat", image, "docs/missing"]).0);
+    assert!(!tool(&["ls", image, "@77"]).0);
+
+    let out_dir = dir.join("out");
+    let (ok, out) = tool(&["export", image, out_dir.to_str().unwrap()]);
+    assert!(ok, "{out}");
+    assert_eq!(std::fs::read(out_dir.join("big.bin")).unwrap(), pattern(5, 700_001));
+    assert_eq!(std::fs::read(out_dir.join("docs/a.txt")).unwrap(), b"other version\n");
+    assert_eq!(std::fs::read(out_dir.join(&long)).unwrap(), b"far");
+    assert_eq!(std::fs::read(out_dir.join("empty")).unwrap(), b"");
+
+    // The archive, read back by the system's tar where there is one.
+    let archive = dir.join("out.tar");
+    let (ok, out) = tool(&["tar", image, archive.to_str().unwrap(), "@2"]);
+    assert!(ok, "{out}");
+    let bytes = std::fs::read(&archive).unwrap();
+    assert_eq!(bytes.len() % 512, 0);
+    assert_eq!(&bytes[257..262], b"ustar");
+    let untarred = dir.join("untarred");
+    std::fs::create_dir_all(&untarred).unwrap();
+    if let Ok(status) = Command::new("tar").arg("-xf").arg(&archive).arg("-C").arg(&untarred).status() {
+        assert!(status.success());
+        assert_eq!(std::fs::read(untarred.join("big.bin")).unwrap(), pattern(5, 700_001));
+        assert_eq!(std::fs::read(untarred.join("docs/a.txt")).unwrap(), b"first version\n");
+        assert_eq!(std::fs::read(untarred.join(&long)).unwrap(), b"far");
+    }
+
+    // Damage: the tools say so and say where, and the export goes on.
+    {
+        let mut fs = Fs::open(FileDevice::open(Path::new(image), true).unwrap(), OpenOptions { read_only: true, ..OpenOptions::default() }).unwrap();
+        let run = fs.live_runs().unwrap().into_iter().rfind(|r| r.what == "chunk" && r.commit == 2 && r.blocks > 1).unwrap();
+        drop(fs);
+        let mut bytes = std::fs::read(image).unwrap();
+        bytes[(nacre_fs::format::DATA_FIRST + run.address) as usize * 4096 + 9] ^= 1;
+        std::fs::write(image, bytes).unwrap();
+    }
+    let (ok, out) = tool(&["scrub", image]);
+    assert!(!ok && out.contains("ERROR: chunk") && out.contains(": 1 errors"), "{out}");
+    let again = dir.join("again");
+    let (ok, out) = tool(&["export", image, again.to_str().unwrap()]);
+    assert!(!ok && out.contains("ERROR: big.bin"), "{out}");
+    assert_eq!(std::fs::read(again.join("docs/a.txt")).unwrap(), b"other version\n");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
