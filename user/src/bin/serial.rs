@@ -4,6 +4,9 @@
 //! needs nothing from outside the machine, wake it twice. Then gives the port
 //! up and touches it once more, which must end this program.
 //!
+//! Before that, on x86-64, it takes a PCI device that does DMA, if the
+//! machine has the test device (`mod dma`, `docs/iommu.md`).
+//!
 //! Where the port is, root does not say yet (it has no device tree or ACPI
 //! tables to read): this program tries the places it has on the machines the
 //! tests use.
@@ -155,7 +158,213 @@ mod port {
 
 user::program!(main);
 
+/// A PCI device that reads and writes memory by itself, taken as its driver
+/// would (`docs/iommu.md`): QEMU's `edu`, if the machine has one. Its
+/// transfers inside a window of its DMA space must arrive, and those outside
+/// must be refused by the IOMMU and counted; with no IOMMU it is handed out
+/// only if the boot options name it, and is then given physical addresses.
+#[cfg(target_arch = "x86_64")]
+mod dma {
+    use abi::dma::quality;
+    use user::{
+        BUDGET, Error, allocate, clock, delete, device_memory, dma_attach, dma_create, dma_info,
+        dma_map, dma_physical, dma_unmap, map, pci_claim, pci_info, println,
+    };
+
+    /// Where its registers and the page it transfers are mapped.
+    const REGISTERS: usize = 0x4000_3000_0000;
+    const PAGE_AT: usize = 0x4000_3800_0000;
+    /// The window's address in the device's space, and one outside it: both
+    /// below the 256 MiB the device can address.
+    const WINDOW: u64 = 0x10_0000;
+    const OUTSIDE: u64 = 0x20_0000;
+    /// The device's own buffer, as it addresses it.
+    const BUFFER: u64 = 0x4_0000;
+    const BYTES: usize = 4096;
+    /// The most a transfer may take (the device waits 100 ms before each).
+    const PATIENCE_NS: u64 = 10_000_000_000;
+
+    fn read(register: usize) -> u32 {
+        // SAFETY: a register of the device, in its BAR mapped at `REGISTERS`.
+        unsafe { ((REGISTERS + register) as *const u32).read_volatile() }
+    }
+
+    fn write(register: usize, value: u64) {
+        // SAFETY: as in `read`; the registers from 0x80 on are 8 bytes wide.
+        unsafe {
+            if register >= 0x80 {
+                ((REGISTERS + register) as *mut u64).write_volatile(value);
+            } else {
+                ((REGISTERS + register) as *mut u32).write_volatile(value as u32);
+            }
+        }
+    }
+
+    fn page() -> &'static [core::sync::atomic::AtomicU8; BYTES] {
+        // SAFETY: a page of this program's, mapped at `PAGE_AT` before this
+        // is called and never unmapped; the device may write it meanwhile,
+        // which atomics allow.
+        unsafe { &*(PAGE_AT as *const [core::sync::atomic::AtomicU8; BYTES]) }
+    }
+
+    fn fill(value: impl Fn(usize) -> u8) {
+        for (i, byte) in page().iter().enumerate() {
+            byte.store(value(i), core::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    fn holds(value: impl Fn(usize) -> u8) -> bool {
+        page()
+            .iter()
+            .enumerate()
+            .all(|(i, byte)| byte.load(core::sync::atomic::Ordering::Relaxed) == value(i))
+    }
+
+    /// One transfer between memory at `address`, as the device addresses it,
+    /// and the device's buffer: `false` if it did not end in time.
+    fn transfer(address: u64, to_memory: bool) -> bool {
+        if to_memory {
+            write(0x80, BUFFER);
+            write(0x88, address);
+        } else {
+            write(0x80, address);
+            write(0x88, BUFFER);
+        }
+        write(0x90, BYTES as u64);
+        write(0x98, if to_memory { 3 } else { 1 });
+        let give_up = clock() + PATIENCE_NS;
+        while read(0x98) & 1 != 0 {
+            if clock() > give_up {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn pattern(i: usize) -> u8 {
+        (i * 7 + 3) as u8
+    }
+
+    pub fn run(control: u64) -> Result<(), Error> {
+        let mut found = None;
+        let mut index = 0;
+        while let Some(function) = pci_info(control, index, 0)? {
+            if (function.vendor, function.device) == (0x1234, 0x11e8) {
+                found = Some(function);
+            }
+            index += 1;
+        }
+        let Some(function) = found else {
+            println!("dma: {index} PCI functions, no test device among them");
+            return Ok(());
+        };
+        if function.quality & (quality::CONFINED | quality::TRUSTED) == 0 {
+            if pci_claim(control, function.address).err() != Some(Error::NotPermitted) {
+                println!("dma: WRONG, a device that is not handed out was handed out");
+            }
+            println!("dma: the test device is not handed out (reason {})", function.reason);
+            return Ok(());
+        }
+        let (device, mark) = pci_claim(control, function.address)?;
+        if pci_claim(control, function.address).is_ok() {
+            println!("dma: WRONG, the device was handed out twice");
+        }
+        // Its registers: the BAR is measured when it is handed out.
+        let (base, pages) = pci_info(control, index_of(control, function.address)?, 0)?
+            .ok_or(Error::Invalid)?
+            .bar;
+        let registers = device_memory(control, base, pages)?;
+        map(registers, REGISTERS)?;
+        if read(0) != 0x0100_00ed {
+            println!("dma: WRONG, the device does not answer as edu does");
+        }
+        let memory = allocate(1)?;
+        map(memory, PAGE_AT)?;
+
+        if mark & quality::TRUSTED != 0 {
+            println!("dma: test device handed out TRUSTED: no IOMMU confines it");
+            if dma_create(BUDGET).and_then(|space| dma_attach(space, device)).is_ok() {
+                println!("dma: WRONG, a trusted device was attached to a space");
+            }
+            let address = dma_physical(device, memory, 0)?;
+            if address >= 1 << 28 {
+                println!("dma: its page is beyond the 256 MiB the device reaches: no transfer");
+                return Ok(());
+            }
+            fill(pattern);
+            let out = transfer(address, false);
+            fill(|_| 0);
+            if out && transfer(address, true) && holds(pattern) {
+                println!("dma: trusted: 4096 bytes out and back by physical address");
+            } else {
+                println!("dma: WRONG, the trusted transfer did not arrive");
+            }
+            return delete(device);
+        }
+
+        let weaker = mark & quality::WEAKER != 0;
+        println!(
+            "dma: test device handed out confined{}",
+            if weaker { ", WEAKER: interrupts are not remapped" } else { "" }
+        );
+        if dma_physical(device, memory, 0) != Err(Error::NotPermitted) {
+            println!("dma: WRONG, a confined device's holder was told a physical address");
+        }
+        let space = dma_create(BUDGET)?;
+        dma_attach(space, device)?;
+        dma_map(space, memory, WINDOW, true)?;
+        fill(pattern);
+        let out = transfer(WINDOW, false);
+        fill(|_| 0);
+        let (_, before, windows) = dma_info(device)?;
+        if out && transfer(WINDOW, true) && holds(pattern) && before == 0 && windows == 1 {
+            println!("dma: inside its window: 4096 bytes out and back, no fault");
+        } else {
+            println!("dma: WRONG, the transfer inside the window: {before} faults");
+        }
+        // Outside the window: the device is refused, and that is counted.
+        if !transfer(OUTSIDE, true) {
+            println!("dma: WRONG, the refused transfer did not end");
+        }
+        let (_, outside, _) = dma_info(device)?;
+        // And inside it once it is gone: the page keeps what it has.
+        fill(|_| 0x5a);
+        dma_unmap(space, WINDOW)?;
+        if !transfer(WINDOW, true) {
+            println!("dma: WRONG, the refused transfer did not end");
+        }
+        let (_, after, windows) = dma_info(device)?;
+        if outside > before && after > outside && holds(|_| 0x5a) && windows == 0 {
+            println!("dma: outside its window and after the unmap: refused and counted");
+        } else {
+            println!("dma: WRONG, faults {before}, {outside}, {after}; {windows} windows");
+        }
+        delete(device)?;
+        delete(space)?;
+        // Nothing resets the device, so it is not handed out a second time.
+        if pci_claim(control, function.address).err() != Some(Error::NotPermitted) {
+            println!("dma: WRONG, the device was handed out again");
+        }
+        Ok(())
+    }
+
+    fn index_of(control: u64, address: u32) -> Result<usize, Error> {
+        let mut index = 0;
+        while let Some(function) = pci_info(control, index, 0)? {
+            if function.address == address {
+                return Ok(index);
+            }
+            index += 1;
+        }
+        Err(Error::Invalid)
+    }
+}
+
 fn main(_: usize) {
+    #[cfg(target_arch = "x86_64")]
+    if let Err(error) = dma::run(CONTROL) {
+        println!("dma: WRONG, {error:?}");
+    }
     if let Err(error) = run() {
         println!("serial: WRONG, {error:?}");
     }

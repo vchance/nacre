@@ -62,6 +62,13 @@ X86_KERNEL = os.path.join(ROOT, "target", X86_TARGET, "debug", "kernel.efi")
 X86_KERNEL_RELEASE = os.path.join(ROOT, "target", X86_TARGET, "release", "kernel.efi")
 STICK = os.path.join(OUT, "stick.img")
 STICK_RELEASE = os.path.join(OUT, "stick-release.img")
+# The same kernel beside a boot options file that names the test device as a
+# trusted-DMA device (docs/iommu.md).
+STICK_TRUSTED = os.path.join(OUT, "stick-trusted.img")
+# Where the machines that have QEMU's `edu` device put it, and the options.
+EDU = "edu,addr=0x10"
+EDU_ADDRESS = "0000:00:10.0"
+TRUSTED_OPTIONS = f"# the test device, on a machine with no IOMMU\ntrusted-dma={EDU_ADDRESS}\n".encode()
 # The kernels built with the shell, in a target directory of their own, and
 # what is made from them.
 SHELL_TARGET = os.path.join(ROOT, "target", "shell")
@@ -164,16 +171,17 @@ def make_arm_files():
                     os.path.join(ROOT, "scripts", "raspi4b.dts")], check=True)
 
 
-def make_stick(kernel=None, stick=None):
+def make_stick(kernel=None, stick=None, options=None):
     """A 64 MiB GPT disk with one FAT32 EFI system partition holding the kernel
-    as EFI/BOOT/BOOTX64.EFI. Written here in Python, so that the same image
+    as EFI/BOOT/BOOTX64.EFI and, if there are `options`, those as
+    EFI/BOOT/NACRE.CFG. Written here in Python, so that the same image
     comes out on macOS and Linux with no tool but Python."""
     kernel = kernel or X86_KERNEL
     stick = stick or STICK
     with open(kernel, "rb") as f:
         data = f.read()
     os.makedirs(OUT, exist_ok=True)
-    disk = gpt_disk(fat32_volume(data, SECTORS - FIRST_LBA - 33 - 1))
+    disk = gpt_disk(fat32_volume(data, SECTORS - FIRST_LBA - 33 - 1, options))
     with open(stick, "wb") as f:
         f.write(disk)
 
@@ -185,9 +193,10 @@ FIRST_LBA = 2048
 GPT_ENTRY_SECTORS = 32
 
 
-def fat32_volume(kernel, sectors):
+def fat32_volume(kernel, sectors, options=None):
     """A FAT32 volume of `sectors` sectors, one sector to a cluster (so that
-    firmware sees enough clusters to call it FAT32), holding \\EFI\\BOOT\\BOOTX64.EFI."""
+    firmware sees enough clusters to call it FAT32), holding \\EFI\\BOOT\\BOOTX64.EFI
+    and, if there are `options`, \\EFI\\BOOT\\NACRE.CFG, of one cluster."""
     reserved = 32
     fat_sectors = 1
     while True:
@@ -197,7 +206,9 @@ def fat32_volume(kernel, sectors):
         fat_sectors += 1
     assert clusters >= 65525, "too few clusters for FAT32"
     file_clusters = -(-len(kernel) // SECTOR)
-    assert file_clusters + 4 <= clusters, "the kernel does not fit"
+    assert file_clusters + 5 <= clusters, "the kernel does not fit"
+    assert options is None or 0 < len(options) <= SECTOR, "the options are one cluster"
+    options_cluster = 5 + file_clusters
     # Clusters 2, 3 and 4 are the root, EFI and BOOT directories; the file follows.
     fat = [0] * (fat_sectors * SECTOR // 4)
     fat[0], fat[1] = 0x0FFFFFF8, 0x0FFFFFFF
@@ -205,6 +216,8 @@ def fat32_volume(kernel, sectors):
         fat[c] = 0x0FFFFFFF
     for i in range(file_clusters):
         fat[5 + i] = 5 + i + 1 if i + 1 < file_clusters else 0x0FFFFFFF
+    if options is not None:
+        fat[options_cluster] = 0x0FFFFFFF
     fat = struct.pack(f"<{len(fat)}I", *fat)
 
     boot = bytearray(SECTOR)
@@ -220,7 +233,8 @@ def fat32_volume(kernel, sectors):
     boot[510:512] = b"\x55\xaa"
     info = bytearray(SECTOR)
     struct.pack_into("<I", info, 0, 0x41615252)
-    struct.pack_into("<III", info, 484, 0x61417272, clusters - 3 - file_clusters, 5 + file_clusters)
+    used = 3 + file_clusters + (options is not None)
+    struct.pack_into("<III", info, 484, 0x61417272, clusters - used, 2 + used)
     info[510:512] = b"\x55\xaa"
 
     def entry(name, attr, cluster, size):
@@ -233,8 +247,10 @@ def fat32_volume(kernel, sectors):
     root = directory(entry(b"EFI        ", 0x10, 3, 0))
     efi = directory(entry(b".          ", 0x10, 3, 0), entry(b"..         ", 0x10, 0, 0),
                     entry(b"BOOT       ", 0x10, 4, 0))
-    boot_dir = directory(entry(b".          ", 0x10, 4, 0), entry(b"..         ", 0x10, 3, 0),
-                         entry(b"BOOTX64 EFI", 0x20, 5, len(kernel)))
+    files = [entry(b"BOOTX64 EFI", 0x20, 5, len(kernel))]
+    if options is not None:
+        files.append(entry(b"NACRE   CFG", 0x20, options_cluster, len(options)))
+    boot_dir = directory(entry(b".          ", 0x10, 4, 0), entry(b"..         ", 0x10, 3, 0), *files)
     volume = bytearray(sectors * SECTOR)
     for at, sector in ((0, boot), (1, info), (6, boot), (7, info)):
         volume[at * SECTOR:(at + 1) * SECTOR] = sector
@@ -245,6 +261,9 @@ def fat32_volume(kernel, sectors):
     for cluster, content in ((2, root), (3, efi), (4, boot_dir)):
         volume[data + (cluster - 2) * SECTOR:data + (cluster - 1) * SECTOR] = content
     volume[data + 3 * SECTOR:data + 3 * SECTOR + len(kernel)] = kernel
+    if options is not None:
+        at = data + (options_cluster - 2) * SECTOR
+        volume[at:at + len(options)] = options
     return bytes(volume)
 
 
@@ -283,13 +302,18 @@ X86_ENTROPY = ()
 
 
 def x86(name, cores, smp=None, machine="q35", memory="256M", cpu=None, note="", release=False,
-        entropy=X86_ENTROPY, devices=()):
+        entropy=X86_ENTROPY, devices=(), dma=None):
+    """`dma` says what becomes of the `edu` test device among `devices`
+    (`check_dma`); the one where it is "trusted" boots the stick with the boot
+    options. Of these machines one has a variant with the shell: its keyboard
+    and serial interrupts then come through the interrupt remapping table."""
+    stick = STICK_TRUSTED if dma == "trusted" else STICK_RELEASE if release else STICK
     command = [
         "qemu-system-x86_64", "-machine", machine, "-smp", smp or str(cores), "-m", memory,
         "-nographic", "-net", "none", "-no-reboot",
         "-drive", f"if=pflash,format=raw,readonly=on,file={firmware()}",
         "-device", "qemu-xhci",
-        "-drive", f"if=none,id=stick,format=raw,snapshot=on,file={STICK_RELEASE if release else STICK}",
+        "-drive", f"if=none,id=stick,format=raw,snapshot=on,file={stick}",
         "-device", "usb-storage,drive=stick,removable=on",
     ]
     if cpu:
@@ -297,7 +321,8 @@ def x86(name, cores, smp=None, machine="q35", memory="256M", cpu=None, note="", 
     for device in devices:
         command += ["-device", device]
     return dict(name=name, command=command, cores=cores, ram=mib(memory),
-                supported=True, note=note, entropy=entropy, clock=2)
+                supported=True, note=note, entropy=entropy, clock=2, dma=dma,
+                variants=dma is None or name == "x86-usb-q35-4-iommu")
 
 
 def mib(memory):
@@ -359,6 +384,21 @@ def machines():
         x86("x86-usb-q35-4-6G", 4, memory="6G", note="RAM above 4 GiB"),
         x86("x86-usb-q35-4-128M", 4, memory="128M", note="little RAM"),
         x86("x86-usb-q35-4-16G", 4, memory="16G", note="RAM to 18 GiB: more than the old 8 GiB limit"),
+        # DMA (docs/iommu.md): QEMU's `edu` device is taken by the driver
+        # test program. Under TCG the emulated VT-d unit is complete; what
+        # QEMU does not model is said in docs/iommu.md section 12.
+        x86("x86-usb-q35-4-iommu", 4, devices=("intel-iommu,intremap=on", EDU), dma="confined",
+            note="VT-d with interrupt remapping: the test device is confined"),
+        x86("x86-usb-q35-4-iommu-weaker", 4, devices=("intel-iommu,intremap=off", EDU), dma="weaker",
+            note="VT-d without interrupt remapping: confined but marked WEAKER"),
+        x86("x86-usb-q35-4-iommu-caching", 4, devices=("intel-iommu,intremap=on,caching-mode=on", EDU),
+            dma="confined", note="VT-d that caches entries that are not present"),
+        x86("x86-usb-q35-1-iommu", 1, devices=("intel-iommu,intremap=on", EDU), dma="confined",
+            note="VT-d, one core"),
+        x86("x86-usb-q35-4-edu", 4, devices=(EDU,), dma="refused",
+            note="no IOMMU and no boot option: the test device is not handed out"),
+        x86("x86-usb-q35-4-edu-trusted", 4, devices=(EDU,), dma="trusted",
+            note="no IOMMU: the boot options name the test device as trusted"),
         arm("arm-virt-1", 1),
         arm("arm-virt-4", 4),
         arm("arm-virt-8", 8),
@@ -840,10 +880,60 @@ def check_large(text, cores, ram):
     return problems
 
 
+def check_dma(text, dma):
+    """What the kernel and the driver test program say of DMA
+    (docs/iommu.md): counts and order, nothing timed."""
+    confined = "dma: test device handed out confined"
+    refused = re.search(rf"dma: {EDU_ADDRESS}: (\d+) requests refused by the IOMMU", text)
+    if dma in ("confined", "weaker"):
+        on = dma == "confined"
+        expected = [
+            "iommu: unit 0 at 0xfed90000 driven",
+            "iommu: 1 of 1 units driven; interrupt remapping " + ("on" if on else "OFF"),
+            f"[kernel] pci {EDU_ADDRESS}: handed out, confined" + ("" if on else ", WEAKER"),
+            confined + ("\n" if on else ", WEAKER: interrupts are not remapped\n"),
+            "dma: inside its window: 4096 bytes out and back, no fault",
+            "dma: outside its window and after the unmap: refused and counted",
+            "dma: functions handed out: " + ("1 confined, 0" if on else "0 confined, 1") + " confined but WEAKER, 0 TRUSTED",
+        ]
+    elif dma == "refused":
+        expected = [
+            "iommu: none (no DMAR table)",
+            "dma: the test device is not handed out (reason ",
+        ]
+    elif dma == "trusted":
+        expected = [
+            "iommu: none (no DMAR table)",
+            f"pci {EDU_ADDRESS}: TRUSTED by the boot option",
+            f"[kernel] pci {EDU_ADDRESS}: handed out, TRUSTED",
+            "dma: test device handed out TRUSTED: no IOMMU confines it",
+            "dma: trusted: 4096 bytes out and back by physical address",
+            "dma: functions handed out: 0 confined, 0 confined but WEAKER, 1 TRUSTED",
+        ]
+    else:
+        # A machine with no test device: nothing is handed out or refused.
+        expected = []
+        if "dma: functions handed out" in text or "requests refused by the IOMMU" in text:
+            return ["DMA on a machine with no test device"]
+    problems = [f"missing '{line.strip()}'" for line in expected if line not in text]
+    if dma in ("confined", "weaker"):
+        # One transfer outside the window and one after the unmap.
+        if not refused or int(refused.group(1)) < 2:
+            problems.append("the kernel did not count the test device's two refused transfers")
+        if text.find("dma: inside its window") > text.find("dma: outside its window"):
+            problems.append("the transfers are out of order")
+    elif refused or (dma != "trusted" and "dma: functions handed out" in text):
+        problems.append("DMA counted on a machine that confines nothing")
+    if "dma: WRONG" in text:
+        problems.append("the driver test program saw something wrong with DMA")
+    return problems
+
+
 def check(text, cores, arm=False, machine=None, window=None):
     """Returns a list of problems; empty means it passed."""
     problems = []
     if machine:
+        problems += check_dma(text, machine.get("dma"))
         problems += check_services(text, machine, window)
         problems += check_large(text, cores, machine["ram"])
     if PANIC.search(text):
@@ -1112,7 +1202,7 @@ def main():
     if not args.list:
         make_files()
     everything = machines()
-    shells = [shell_machine(m) for m in everything if m["supported"]]
+    shells = [shell_machine(m) for m in everything if m["supported"] and m.get("variants", True)]
     everything += shells + keyboard_machines(shells) + scale_machines()
     # Apple's hypervisor exists only on a Mac: those machines are macOS-only.
     everything = [m for m in everything if sys.platform == "darwin" or "hvf" not in m["command"]]
@@ -1129,6 +1219,7 @@ def main():
 def make_files():
     make_stick()
     make_stick(X86_KERNEL_RELEASE, STICK_RELEASE)
+    make_stick(stick=STICK_TRUSTED, options=TRUSTED_OPTIONS)
     for kernel, stick in ((X86_KERNEL, STICK), (X86_KERNEL_RELEASE, STICK_RELEASE)):
         make_stick(in_shell_target(kernel), shell_file(stick))
     make_stick(in_scale_target(X86_KERNEL), scale_file(STICK))
