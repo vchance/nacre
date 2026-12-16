@@ -360,7 +360,8 @@ pub mod call {
     /// revision (8), from the low bits up; `state` is `dma::quality` bits and,
     /// above `dma::quality::REASON_SHIFT`, why the function is not handed
     /// out (`dma::reason`, 0 if it is); `base` and `pages` are its memory BAR
-    /// number `bar` (0 to 5) as firmware set it, 0 if there is none, and what
+    /// number `bar` (0 to 5), measured when it is handed out and given only
+    /// while a program holds it (0 before, and if there is none), and what
     /// `DEVICE_MEMORY` takes once the function is claimed; `faults` is how
     /// many of its requests the IOMMU has refused since boot.
     pub const PCI_INFO: u64 = 48;

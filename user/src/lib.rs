@@ -841,7 +841,8 @@ pub struct PciFunction {
     pub quality: u64,
     /// Why it is not handed out (`abi::dma::reason`), or 0.
     pub reason: u64,
-    /// The memory BAR asked for, as firmware set it: its physical base and
+    /// The memory BAR asked for, known only while a program holds the
+    /// function (it is measured when it is handed out): its physical base and
     /// its pages, 0 if there is none.
     pub bar: (usize, usize),
     /// How many of its requests the IOMMU has refused since boot.
