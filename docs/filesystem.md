@@ -949,6 +949,12 @@ that stops while holding a lock would hold up the others, and the service
 would need a timeout policy for every lock. *Would change it:* a workload
 of long transactions on one hot object.
 
+As built in F1 (`docs/filesystem-format.md` 12.8) this is narrower: every
+write to a file changes its record, so **two transactions that write the
+same file conflict**, appends and different chunks included, and what a
+transaction read is always checked. Adding different names to one
+directory does commute.
+
 Bulk data does not wait for commit. Chunks of a large write go to disk as
 they arrive, to space that belongs to no root yet; only the pointers wait.
 A transaction's size is bounded by its metadata, and an aborted or
@@ -1106,8 +1112,12 @@ A session's memory is the client's. What the service keeps per session
 (the handle table, open transactions, pending completions) is charged to
 the budget the client moved at open, and bounded by sizes agreed then; a
 request beyond them answers `FULL`. A client dying removes its session's
-memory under the service, which the ring library's guarded copies already
-handle (`docs/ipc.md` 4.15).
+memory under the service. The ring library's guarded copies are to handle
+that (`docs/ipc.md` 4.15), and **they are not built**: unmap notices and
+`RECOVER` are step 9 of that note's plan, and there is no such call in
+ABI 3.5. Until they are, a service that touches a dead client's session
+memory is ended by the fault (corrected 2026-12-16;
+`docs/review-filesystem-f3.md`, finding F-1).
 
 ### 12.4 Memory-mapped files: the full semantics, and what they cost
 
@@ -2007,7 +2017,10 @@ How:
 ## 22. Testing and verification
 
 The core crate `fs` is `no_std` with an allocator and **does no I/O**: it
-is a state machine. It is given completions (`this read returned these
+is a state machine. (As built in F1 it is not yet one: the device is a
+synchronous trait the core calls, `docs/filesystem-format.md` 12.10. The
+runs are reproducible all the same, because the device is the test's.)
+It is given completions (`this read returned these
 bytes`, `this flush completed`) and returns requests to issue. The clock
 and the random source are inputs too. Therefore every run is
 reproducible from a seed, and a test can stop the world between any two
@@ -2580,9 +2593,12 @@ hostile read by someone who did not write it.
   9. Section 12.4.12, item 1: whether a reservation's admission test
      (`docs/realtime.md` 8) survives tens of thousands of exclusive
      holds a second from one program's faults.
-- Not yet written: the format note (byte layouts, the feature flags,
-  the limits a parser enforces), needed before F1's format is frozen;
-  the pager note (`docs/pager.md`), needed before kernel stage M1.
+- Written since: the format note (`docs/filesystem-format.md`, stage
+  F0). Not yet written: the pager note (`docs/pager.md`), needed before
+  kernel stage M1.
+- Read hostilely on 2026-12-16, before stage F3:
+  `docs/review-filesystem-f3.md`. Its findings are not yet worked into
+  this note.
 - Many claims about other systems rest on abstracts, search summaries
   or memory (section 25). None of them carries a decision alone, but a
   reader who knows ZFS's dead lists, Btrfs's chunk layer or Zircon's
