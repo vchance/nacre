@@ -569,7 +569,12 @@ Opening a pool: read every slot of every ring, take the record with the
 highest sequence number whose hash, MAC and pool-tree root verify. There is
 **no log to replay and no check to run**; opening costs the same after a
 crash as after a clean stop. If the newest root's tree is damaged, the
-previous one is tried, and so on.
+previous one is tried, and so on, **for reading**. An open for writing
+that finds only an older root readable refuses, and writes on from it
+only when a person says so through the host tool or the salvage tool:
+going on gives up every checkpoint after that root (owner's decision,
+12o.1; `docs/filesystem-format.md` 7 has the rule and the one write the
+override makes).
 
 **A freed block is not reused until the checkpoint that freed it is
 durable, plus a reuse delay** (default 3 checkpoints), so that the last
@@ -944,6 +949,12 @@ that stops while holding a lock would hold up the others, and the service
 would need a timeout policy for every lock. *Would change it:* a workload
 of long transactions on one hot object.
 
+As built in F1 (`docs/filesystem-format.md` 12.8) this is narrower: every
+write to a file changes its record, so **two transactions that write the
+same file conflict**, appends and different chunks included, and what a
+transaction read is always checked. Adding different names to one
+directory does commute.
+
 Bulk data does not wait for commit. Chunks of a large write go to disk as
 they arrive, to space that belongs to no root yet; only the pointers wait.
 A transaction's size is bounded by its metadata, and an aborted or
@@ -1101,8 +1112,12 @@ A session's memory is the client's. What the service keeps per session
 (the handle table, open transactions, pending completions) is charged to
 the budget the client moved at open, and bounded by sizes agreed then; a
 request beyond them answers `FULL`. A client dying removes its session's
-memory under the service, which the ring library's guarded copies already
-handle (`docs/ipc.md` 4.15).
+memory under the service. The ring library's guarded copies are to handle
+that (`docs/ipc.md` 4.15), and **they are not built**: unmap notices and
+`RECOVER` are step 9 of that note's plan, and there is no such call in
+ABI 3.5. Until they are, a service that touches a dead client's session
+memory is ended by the fault (corrected 2026-12-16;
+`docs/review-filesystem-f3.md`, finding F-1).
 
 ### 12.4 Memory-mapped files: the full semantics, and what they cost
 
@@ -1904,7 +1919,7 @@ Failure modes, with what happens:
 |---|---|
 | Power loss at any instant | Section 10.2 |
 | A bad sector, bit rot, a misdirected or dropped write | Detected by hash; repaired from the other copy if there is one; else `CORRUPT` for that range and those versions |
-| A device that acknowledges a flush it did not do | Recovery steps back up to the reuse delay; beyond that, loss, detected |
+| A device that acknowledges a flush it did not do | Recovery steps back up to the reuse delay, read-only; writing on from the older root needs a person's word (5.5). Beyond the delay, loss, detected |
 | Device full | Unpinned history is dropped first; then writes fail with `NO_SPACE`; removal still works (the reserve) |
 | Memory corruption | **Not detected** if it happens before hashing |
 | The generator not seeded | Encrypted volumes are read-only |
@@ -2002,7 +2017,10 @@ How:
 ## 22. Testing and verification
 
 The core crate `fs` is `no_std` with an allocator and **does no I/O**: it
-is a state machine. It is given completions (`this read returned these
+is a state machine. (As built in F1 it is not yet one: the device is a
+synchronous trait the core calls, `docs/filesystem-format.md` 12.10. The
+runs are reproducible all the same, because the device is the test's.)
+It is given completions (`this read returned these
 bytes`, `this flush completed`) and returns requests to issue. The clock
 and the random source are inputs too. Therefore every run is
 reproducible from a seed, and a test can stop the world between any two
@@ -2198,7 +2216,8 @@ of tests and fuzz target.
 - The format version, the three kinds of feature flag, the `EXPERIMENTAL`
   flag; read-only opening that writes nothing.
 - `check` (every invariant of the format note), `scrub`, `export`; the host
-  tool `nacre-fs` (mkfs, info, check, scrub, ls, cat, export, tar).
+  tool `nacre-fs` (mkfs, info, check, scrub, ls, cat, export, tar, and
+  `rollback`, which alone may open an existing pool for writing).
 - Devices: in memory; in a file; and one that logs every request, fails on
   demand, and whose log rebuilds every disk a power cut could leave.
 
@@ -2251,14 +2270,16 @@ chunks; two transactions that write one file conflict; `link` refuses to
 add rights; the block device is a synchronous trait, not a request state
 machine (section 22), in F1; the free tables are read whole at opening
 and the checker is linear in commits times tree; formatting destroys the
-labels before the rings; free space is admitted by runs as well as blocks;
-a writable open steps back to an older root as a read-only one does.
+labels before the rings; free space is admitted by runs as well as blocks.
+As first built a writable open stepped back to an older root as a
+read-only one does; by the owner's decision (12o.1) it now refuses unless
+told to go on (5.5).
 
-**Next: F2**, as the table has it. Before it: the hostile read of this
-note and of the format note that F0 asks for; the owner's answer on
-whether a writable open may step back to an older root; and a decision on
-whether F2 or F3 comes first, since F3 (the service on a RAM block device)
-needs nothing of F2.
+**Next: F3, then F2** (owner, 12o.3), after the hostile read of this
+note and of the format note that F0 asks for
+(`docs/review-filesystem-f3.md`). The owner's other answers of 12o: a
+writable open refuses an older root (done, above), and the cost of a
+durable small create is accepted for F2 and F3.
 
 ## 25. Sources
 
@@ -2572,9 +2593,12 @@ hostile read by someone who did not write it.
   9. Section 12.4.12, item 1: whether a reservation's admission test
      (`docs/realtime.md` 8) survives tens of thousands of exclusive
      holds a second from one program's faults.
-- Not yet written: the format note (byte layouts, the feature flags,
-  the limits a parser enforces), needed before F1's format is frozen;
-  the pager note (`docs/pager.md`), needed before kernel stage M1.
+- Written since: the format note (`docs/filesystem-format.md`, stage
+  F0). Not yet written: the pager note (`docs/pager.md`), needed before
+  kernel stage M1.
+- Read hostilely on 2026-12-16, before stage F3:
+  `docs/review-filesystem-f3.md`. Its findings are not yet worked into
+  this note.
 - Many claims about other systems rest on abstracts, search summaries
   or memory (section 25). None of them carries a decision alone, but a
   reader who knows ZFS's dead lists, Btrfs's chunk layer or Zircon's

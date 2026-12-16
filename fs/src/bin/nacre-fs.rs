@@ -1,6 +1,6 @@
 //! The host tool: makes, inspects, checks and exports a pool in a file or on
 //! a block device node (`docs/filesystem.md` 23.2). Everything but `mkfs`
-//! opens the pool read-only.
+//! and `rollback --allow-rollback` opens the pool read-only.
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -19,6 +19,10 @@ const USAGE: &str = "usage: nacre-fs <command> <image> [arguments]
   cat <image> <path> [@commit] a file's bytes to standard output
   export <image> <directory> [@commit]   copy the tree out to a directory
   tar <image> <file.tar> [@commit]       copy the tree out to a tar archive
+  rollback <image> [--allow-rollback]    when the newest root does not read:
+                               say which older root does and, with the flag,
+                               give up the newer ones so that the pool opens
+                               for writing again
 
 The format is experimental: a pool made today may not open tomorrow.";
 
@@ -29,6 +33,19 @@ fn fail<T>(what: impl std::fmt::Display) -> Result<T, String> {
 fn open(image: &str) -> Result<Fs<FileDevice>, String> {
     let device = FileDevice::open(Path::new(image), true).map_err(|e| format!("{image}: {e}"))?;
     Fs::open(device, OpenOptions { read_only: true, ..OpenOptions::default() }).map_err(|e| format!("{image}: {e}"))
+}
+
+/// Says so when the pool is open at an older root than its newest.
+fn warn_older_root(fs: &Fs<FileDevice>) -> bool {
+    let info = fs.info();
+    if let Some(newest) = info.rolled_back_from {
+        println!(
+            "WARNING: root {newest} is the newest and its trees do not read; this is root {}, an older state. \
+             The pool opens read-only until `rollback --allow-rollback` gives up the newer roots.",
+            info.sequence
+        );
+    }
+    info.rolled_back_from.is_some()
 }
 
 /// The root now, or at `@commit` if the arguments have one.
@@ -202,7 +219,10 @@ fn run(arguments: &[String]) -> Result<bool, String> {
     let [command, image, rest @ ..] = arguments else {
         return fail(USAGE);
     };
-    let plain: Vec<&String> = rest.iter().filter(|a| !a.starts_with('@')).collect();
+    let plain: Vec<&String> = rest.iter().filter(|a| !a.starts_with('@') && !a.starts_with("--")).collect();
+    if let Some(flag) = rest.iter().find(|a| a.starts_with("--") && !(command == "rollback" && *a == "--allow-rollback")) {
+        return fail(format!("{flag}: not a flag of {command}\n\n{USAGE}"));
+    }
     match command.as_str() {
         "mkfs" => {
             let megabytes: u64 = match plain.first().map(|s| s.parse()) {
@@ -235,6 +255,7 @@ fn run(arguments: &[String]) -> Result<bool, String> {
         }
         "info" => {
             let mut fs = open(image)?;
+            warn_older_root(&fs);
             let info = fs.info();
             let usage = fs.usage().map_err(|e| e.to_string())?;
             let hex: String = info.pool.iter().map(|b| format!("{b:02x}")).collect();
@@ -259,6 +280,7 @@ fn run(arguments: &[String]) -> Result<bool, String> {
         }
         "check" => {
             let mut fs = open(image)?;
+            let older = warn_older_root(&fs);
             let report = fs.check().map_err(|e| e.to_string())?;
             for note in &report.notes {
                 println!("note: {note}");
@@ -277,7 +299,33 @@ fn run(arguments: &[String]) -> Result<bool, String> {
                 report.waiting_blocks,
                 if report.ok() { "sound" } else { "NOT SOUND" }
             );
-            Ok(report.ok())
+            Ok(report.ok() && !older)
+        }
+        "rollback" => {
+            let fs = open(image)?;
+            let info = fs.info();
+            let Some(newest) = info.rolled_back_from else {
+                println!("root {} is the newest and it reads: nothing to do", info.sequence);
+                return Ok(true);
+            };
+            drop(fs);
+            if !rest.iter().any(|a| a == "--allow-rollback") {
+                println!(
+                    "root {newest} is the newest and its trees do not read; root {} reads. Nothing was changed. \
+                     Going on from root {} gives up every change made after it. Look first (info, check, ls @commit, export); \
+                     then run `rollback {image} --allow-rollback`.",
+                    info.sequence, info.sequence
+                );
+                return Ok(false);
+            }
+            let device = FileDevice::open(Path::new(image), false).map_err(|e| format!("{image}: {e}"))?;
+            let fs = Fs::open(device, OpenOptions { allow_rollback: true, ..OpenOptions::default() }).map_err(|e| format!("{image}: {e}"))?;
+            let now = fs.info();
+            if now.read_only {
+                return fail(format!("{image}: the pool opens read-only; nothing was changed"));
+            }
+            println!("the roots after {} are given up ({newest} was the newest); the pool is at root {} and opens for writing", now.sequence, now.sequence);
+            Ok(true)
         }
         "scrub" => {
             let mut fs = open(image)?;

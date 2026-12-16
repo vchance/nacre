@@ -82,7 +82,9 @@ impl ExportSink for Null {
 /// Everything a reader does, then what a writer does.
 fn exercise(image: Vec<u8>, verify: bool, write: bool, patched: bool) {
     let base = base();
-    let options = OpenOptions { read_only: !write, skip_verification_for_fuzzing: !verify };
+    // A writer goes on from an older root too: the point is to reach the
+    // code that writes, over damage.
+    let options = OpenOptions { read_only: !write, allow_rollback: write, skip_verification_for_fuzzing: !verify };
     let Ok(mut fs) = Fs::open(MemDevice::from_image(image), options) else {
         assert!(patched, "the pool as it was made does not open");
         return;
