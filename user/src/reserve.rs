@@ -125,7 +125,13 @@ fn test() -> Result<(), Error> {
     }
     STOP.store(1, SeqCst);
     wait(done[0])?;
-    for slot in [context, below, over, done[0], done[1], stacks] {
+    // The stacks stay mapped until the program ends. A thread signals that
+    // it is done and only then calls `thread_exit`, on its stack: with the
+    // stacks deleted here, one that was preempted between the two faulted
+    // on its way out and the kernel ended the program (the hosted matrix,
+    // 2026-12-16, five machines).
+    let _ = stacks;
+    for slot in [context, below, over, done[0], done[1]] {
         delete(slot)?;
     }
     println!("reserve: unbound, its thread ran on and ended");
