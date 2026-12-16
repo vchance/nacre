@@ -146,3 +146,41 @@ fn damaged_trees_do_not_panic() {
     }
     assert_eq!(fdt::console_uart(&[]), None);
 }
+
+/// A tree whose `/chosen` holds what a boot loader leaves for a kernel, and
+/// another node a property of the same name, which is not the seed.
+fn seeded() -> Vec<u8> {
+    let mut t = Tree::default();
+    t.begin("");
+    t.begin("other");
+    t.property("rng-seed", &[9; 8]);
+    t.begin("chosen");
+    t.property("rng-seed", &[8; 8]);
+    t.end();
+    t.end();
+    t.begin("chosen");
+    t.property("stdout-path", b"/pl011@9000000\0");
+    t.property("kaslr-seed", &[]);
+    t.property("rng-seed", &[7; 32]);
+    t.end();
+    t.end();
+    t.build()
+}
+
+#[test]
+fn chosen_finds_a_seed_only_in_the_chosen_node() {
+    let tree = seeded();
+    let seed = fdt::chosen(&tree, b"rng-seed").expect("the seed");
+    assert_eq!(seed, &[7; 32]);
+    // The slice is the tree's own bytes: the kernel erases the seed by where
+    // it lies.
+    let at = seed.as_ptr() as usize - tree.as_ptr() as usize;
+    assert_eq!(&tree[at..at + 32], &[7; 32]);
+    // An empty property and one that is not there are both no seed.
+    assert_eq!(fdt::chosen(&tree, b"kaslr-seed"), None);
+    assert_eq!(fdt::chosen(&tree, b"bootargs"), None);
+    assert_eq!(fdt::chosen(&virt(), b"rng-seed"), None);
+    for length in 0..tree.len() {
+        let _ = fdt::chosen(&tree[..length], b"rng-seed");
+    }
+}

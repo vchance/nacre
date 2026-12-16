@@ -35,7 +35,8 @@ pub fn init(scheduler: &Scheduler, cores: usize) {
         Some((from, wall, monotonic)) if clock.start(from, wall, monotonic) => {
             let name = match from {
                 source::FIRMWARE => "the firmware",
-                source::CMOS => "the CMOS clock, taken to be UTC",
+                source::CMOS if arch::boot_time_note().is_empty() => "the CMOS clock, taken to be UTC",
+                source::CMOS => "the CMOS clock",
                 _ => "a PL031",
             };
             let _ = writeln!(

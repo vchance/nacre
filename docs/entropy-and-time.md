@@ -264,8 +264,8 @@ clock; the hardware clock is not read again.
 
 | Source | Machine | How |
 |---|---|---|
-| UEFI `GetTime` | x86-64 | Called before `ExitBootServices`, with the TSC beside it. After that the kernel keeps no mapping for runtime services and makes no firmware call, so it cannot ask again. A time zone the firmware gives is applied (UTC = local + zone); none means UTC |
-| CMOS clock (ports 0x70, 0x71) | x86-64, if the firmware gave no time | Read until two readings agree, outside an update; BCD or binary, 12 or 24 hours. Taken to be UTC; years are 20xx |
+| CMOS clock (ports 0x70, 0x71) | x86-64 | Read in the kernel's start, until two readings agree, outside an update; BCD or binary, 12 or 24 hours; years are 20xx. Used when the firmware's time is within five minutes of it, which shows it keeps UTC, or when the firmware gave no time (then it is *taken* to keep UTC) |
+| UEFI `GetTime` | x86-64 | Called before `ExitBootServices`, with the TSC beside it; after that the kernel makes no firmware call. A time zone the firmware gives is applied (UTC = local + zone); none means UTC. Used when the CMOS clock disagrees (a clock kept in local time) or cannot be read |
 | PL031 named by the device tree | AArch64 | The data register, seconds since 1970, read on the boot tables |
 
 Not sources: UEFI on AArch64 (the kernel boots there as a Linux Image with a
@@ -423,7 +423,33 @@ They cannot show that output is unpredictable; nothing run from outside can.
 
 ## 13. Machines in the matrix
 
-MATRIX_TABLE
+As run under QEMU 11.1 with its edk2 firmware (`scripts/test-matrix.py`,
+`machines`). The script checks each row.
+
+| Machines | Generator seeded from | Wall clock |
+|---|---|---|
+| x86-64, no CPU model named (`qemu64`): `q35` with 1 to 64 cores, `pc`, 128 MiB to 16 GiB, release | **Nothing: not seeded.** No `RDRAND` or `RDSEED`, and the firmware then has no generator to offer. Reads are refused; `random` runs on weak output | the CMOS clock, confirmed by firmware `GetTime` |
+| `x86-usb-q35-4-cpumax` | `RDSEED`, `RDRAND`, and the firmware (whose generator is `RDRAND`) | same |
+| `x86-usb-q35-4-rng` (a virtio-rng device, which the firmware drives) | the firmware only | same |
+| AArch64 `virt`, Cortex-A76 or A53 under emulation, GICv2 and GICv3, 1 to 72 cores, release | the device tree: QEMU writes a 32-byte `rng-seed` and an 8-byte `kaslr-seed`. No FEAT_RNG | PL031 |
+| `arm-virt-4-cpumax` | the device tree, `RNDRRS` and `RNDR` | PL031 |
+| `arm-hvf-*` (Apple cores under Apple's hypervisor) | the device tree only: the guest is shown no FEAT_RNG | PL031 |
+| `arm-raspi4b` | **Nothing: not seeded.** The tree is `scripts/raspi4b.dts`, which has no seed, and a Cortex-A72 has no FEAT_RNG | **None.** The board has no clock; `TIME_READ` is refused until root sets it |
+
+So both ends are exercised on both architectures: a machine with every
+source, and one with none that must say so. Neither x86-64 fallback is
+exercised: the firmware always answers and the CMOS clock always agrees. The
+firmware's time alone was used at first, and on the 16 GiB machine, where the
+firmware runs for a minute after it is asked, it came out more than two
+seconds from the CMOS clock on a loaded host: the counter's calibration, which
+is why the fresher reading is preferred. The shell kernels' root task checks that
+the tree it is given no longer holds the seed.
+
+On real hardware (none was tried): Intel CPUs since Broadwell and AMD's since
+Zen have `RDSEED`, so a PC of the last ten years is seeded. A Raspberry Pi 4
+has a hardware generator the kernel does not drive; it is seeded only if its
+firmware puts a seed in the tree it passes, which recent firmware is said to
+do **(unverified)**, and otherwise waits for a driver.
 
 ## 14. Sources
 

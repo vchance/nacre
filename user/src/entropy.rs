@@ -72,12 +72,15 @@ pub fn quality(entropy: u64) -> Result<Quality, Error> {
 /// Mixes `bytes` into the kernel's pool, vouching for `credit` bits of
 /// entropy in all of them: 0 unless the caller is the driver of a hardware
 /// generator and holds the control right. Needs the write right.
+/// `Invalid`, with nothing mixed, for more credit than eight bits a byte.
 pub fn add(entropy: u64, bytes: &[u8], credit: u64) -> Result<(), Error> {
-    let chunks = bytes.len().div_ceil(BYTES).max(1) as u64;
+    if credit > 8 * bytes.len() as u64 {
+        return Err(Error::Invalid);
+    }
     let mut left = credit;
-    for (i, chunk) in bytes.chunks(BYTES).enumerate() {
-        // The credit is spread over the calls, no more than a chunk can carry.
-        let share = left.div_ceil(chunks - i as u64).min(8 * chunk.len() as u64);
+    for chunk in bytes.chunks(BYTES) {
+        // Each call carries as much of the credit as its bytes can.
+        let share = left.min(8 * chunk.len() as u64);
         left -= share;
         let mut words = [0u64; 4];
         let mut padded = [0u8; BYTES];

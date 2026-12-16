@@ -436,9 +436,13 @@ impl Entropy {
                 self.reseed(now);
             }
         }
-        let cores = self.cores();
-        let mut rng = cores[core % cores.len().max(1)].lock();
         let quality = self.quality();
+        let cores = self.cores();
+        // No generators before `install`: nothing to give.
+        let Some(rng) = cores.get(core % cores.len().max(1)) else {
+            return Err(quality);
+        };
+        let mut rng = rng.lock();
         if quality & quality::SEEDED == 0 {
             if !allow_weak {
                 rng.refused += 1;

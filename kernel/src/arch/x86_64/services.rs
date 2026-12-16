@@ -10,7 +10,7 @@ use core::sync::atomic::{AtomicU8, Ordering::Relaxed};
 use super::{firmware, random, rtc, timer};
 
 /// How the CMOS clock compared with the firmware's time: 0 not compared, 1
-/// within two seconds, 2 not.
+/// within five minutes, 2 not.
 static CMOS_AGREES: AtomicU8 = AtomicU8::new(0);
 
 /// Finds the CPU's instructions; says which, for the log.
@@ -41,27 +41,38 @@ pub fn entropy_failures() -> u64 {
 /// 1970 UTC, and what the monotonic clock read then. The firmware's time if it
 /// gave one, else the CMOS clock's, read now. After the timer has started.
 pub fn boot_time() -> Option<(u64, u64, u64)> {
-    let cmos = rtc::read().and_then(|civil| civil.unix_seconds()).map(|seconds| (seconds, timer::now_ns()));
-    if let Some((wall, cycles)) = firmware::time() {
-        let at = timer::ns_of_cycles(cycles);
-        // The firmware's time is usually the CMOS clock's. Reading that too
-        // costs little and says when it is not: a clock kept in local time,
-        // or a firmware that has a zone.
-        if let Some((seconds, now)) = cmos {
-            let then = (seconds * 1_000_000_000).saturating_sub(now.saturating_sub(at));
-            let agrees = then.abs_diff(wall) <= 2_000_000_000;
-            CMOS_AGREES.store(if agrees { 1 } else { 2 }, Relaxed);
+    let cmos = rtc::read()
+        .and_then(|civil| civil.unix_seconds())
+        .and_then(|seconds| seconds.checked_mul(1_000_000_000))
+        .map(|wall| (wall, timer::now_ns()));
+    let Some((wall, cycles)) = firmware::time() else {
+        let (wall, now) = cmos?;
+        return Some((source::CMOS, wall, now));
+    };
+    let at = timer::ns_of_cycles(cycles);
+    // The firmware's time is the CMOS clock's, with the zone the firmware
+    // knows of, and by now it is old: the firmware may have spent a minute
+    // after it was asked, and that minute is measured by a counter whose rate
+    // is only as good as its calibration (seconds out, on a loaded emulator).
+    // So where the CMOS clock, read now, is within five minutes of it, the
+    // firmware has shown that clock to keep UTC, and the fresher reading is
+    // used. Further apart is a clock kept in local time (zones are a quarter
+    // of an hour apart at the least): the firmware's time is used.
+    if let Some((fresh, now)) = cmos {
+        let carried = wall.saturating_add(now.saturating_sub(at));
+        if carried.abs_diff(fresh) <= 300_000_000_000 {
+            CMOS_AGREES.store(1, Relaxed);
+            return Some((source::CMOS, fresh, now));
         }
-        return Some((source::FIRMWARE, wall, at));
+        CMOS_AGREES.store(2, Relaxed);
     }
-    let (seconds, now) = cmos?;
-    Some((source::CMOS, seconds.checked_mul(1_000_000_000)?, now))
+    Some((source::FIRMWARE, wall, at))
 }
 
 /// What else there is to say of the boot time, for the log.
 pub fn boot_time_note() -> &'static str {
     match CMOS_AGREES.load(Relaxed) {
-        1 => "; the CMOS clock agrees",
+        1 => ", which the firmware's time confirms",
         2 => "; the CMOS clock does NOT agree: it may keep local time",
         _ => "",
     }

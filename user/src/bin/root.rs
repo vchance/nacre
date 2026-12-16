@@ -486,10 +486,32 @@ fn keyboard() -> Option<[u64; 3]> {
     None
 }
 
+/// Checks that the device tree this program is given holds no seed.
+#[cfg(target_arch = "aarch64")]
+fn seeds_erased(boot: &Boot) {
+    // The kernel took the seeds a boot loader left in the device tree and
+    // erased them before it gave the tree to anyone
+    // (docs/entropy-and-time.md): this program is the first to see it.
+    let tree = boot.image("devicetree");
+    for name in [&b"rng-seed"[..], b"kaslr-seed"] {
+        match fdt::chosen(tree, name) {
+            Some(seed) if seed.iter().any(|&b| b != 0) => {
+                println!("root: WRONG, the device tree still holds a seed")
+            }
+            Some(seed) if name == b"rng-seed" => {
+                println!("root: the device tree's seed of {} bytes is erased", seed.len())
+            }
+            _ => {}
+        }
+    }
+}
+
 /// Starts the console and the shell (docs/terminal.md). The shell gets the
 /// images, in the slots the boot information names, and the console.
 fn interactive(boot: &Boot) -> Result<(), &'static str> {
     use user::link::console::{self, Argument};
+    #[cfg(target_arch = "aarch64")]
+    seeds_erased(boot);
     let (device, interrupt, port) = serial_port(boot)?;
     let service = create_endpoint(BUDGET).map_err(|_| "no endpoint")?;
     let mut capabilities = [give(service, console::SERVICE, RECEIVE, 0); 7];
