@@ -21,14 +21,17 @@
 extern crate alloc;
 
 pub mod blake3;
+mod check;
 pub mod device;
 pub mod format;
 mod fs;
 mod history;
+pub mod model;
 mod ops;
 mod store;
 mod tree;
 
+pub use check::{CheckReport, ExportCounts, ExportSink, ScrubError, ScrubReport};
 pub use device::{BlockDevice, DeviceError, DeviceInfo, FaultDevice, MemDevice};
 pub use format::{Kind, Retention, Stamp, Tier};
 pub use fs::{Durability, FormatOptions, Fs, OpenOptions, PoolInfo, Txn};
