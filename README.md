@@ -1,6 +1,57 @@
 # Nacre
 
-An experimental operating system in Rust. See `ARCHITECTURE.md` for the design.
+An experimental operating system in Rust: a small capability microkernel for
+x86-64 (UEFI) and AArch64, with drivers, file systems, network stacks and
+everything else meant to be ordinary programs.
+
+> **Work in progress, experimental.** Nacre is a research project in active
+> development by one person (with AI assistance). It is not ready for any real
+> use. Interfaces, including the system-call interface, change without notice;
+> there is no stable release; large parts of the plan are not built; and it
+> has had no outside security review. Do not run it where its isolation
+> matters. Some of the security protections the design calls for do not exist
+> yet (see "Status" below).
+
+## Goals
+
+The aim is a general-purpose operating system for real machines, built around
+these goals, in priority order (`ARCHITECTURE.md` section 2 has the full list,
+the non-goals and the rules for when goals conflict):
+
+1. **Isolation and least authority.** A program can affect only what its
+   capabilities name. There are no users, no root and no global namespace.
+2. **A trusted base one person can understand.** Drivers and protocols stay out
+   of the kernel; `unsafe` stays under 10% of kernel lines; every kernel path
+   is bounded or preemptible.
+3. **Predictable performance.** Low tail latency, CPU-time guarantees for
+   admitted threads, and scaling across cores matter more than peak
+   single-thread speed.
+4. **Runs on real machines.** x86-64 PCs and AArch64 boards first; device
+   support grows through user-space drivers.
+5. **A usable way to get software:** native Rust programs against the `user`
+   library, and WASI components.
+
+Not goals: POSIX or the Linux ABI, 32-bit CPUs, kernel drivers, swap and
+overcommit, full formal verification.
+
+## Status
+
+Built and tested (in QEMU on both architectures, and a first boot on a real
+x86 laptop): boot, capabilities and budgets, message passing with a same-core
+fast path, threads and domains, user-space programs, fault handling, teardown
+and revocation, fixed priorities with bounded kernel paths, a screen and
+keyboard console and a shell, entropy and wall-clock services, and the first
+stages of fine-grained locking.
+
+In progress or planned: removing the fixed limits (large memory objects), the
+batched call queue, CPU-time reservations, speculation-attack protections,
+the IOMMU and user-space drivers (disk, network), a file system, signed boot.
+
+Known gaps you should not rely on: no speculation-attack mitigations beyond a
+Meltdown check, no address-space randomisation, no IOMMU yet (so no DMA
+devices), no signed or measured boot. `docs/review-2026-12-15.md` is an
+independent design review with the open problems and the owner's decisions;
+`docs/` holds a design note for each part.
 
 ## Run in QEMU
 
