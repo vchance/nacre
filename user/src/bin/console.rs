@@ -21,7 +21,7 @@ use console::{Console, Handled, Ring, Signal};
 use user::link::console::{Argument, DEVICE, INTERRUPT, KEYBOARD_INTERRUPT, SCREEN, SERVICE};
 use user::rights::SIGNAL;
 use user::sync::Mutex;
-use user::terminal::{STATS, from_message, to_message};
+use user::terminal::{INTERRUPTS, STATS, from_message, to_message};
 use user::{
     BUDGET, Error, Message, NEVER, allocate, create_notification, create_reply, delete, derive,
     interrupt_ack, interrupt_bind, map, println, receive, reply, signal, thread_create,
@@ -374,7 +374,11 @@ impl State {
         let (protocol, _) = from_message(message);
         if badge == 0 && message.label == STATS && cap.is_none() {
             let c = self.console.counters();
-            let words = [c.bytes_in, c.bytes_out, c.dropped, c.resets];
+            let words = if message.words[0] == INTERRUPTS {
+                [c.interrupts_read, c.interrupts_watch, c.interrupts_kept, 0]
+            } else {
+                [c.bytes_in, c.bytes_out, c.dropped, c.resets]
+            };
             let _ = reply(from, &Message::new(STATS, words));
             return false;
         }

@@ -40,6 +40,12 @@ pub struct Counters {
     pub bytes_out: u64,
     pub dropped: u64,
     pub resets: u64,
+    /// Interrupt keys that ended a waiting read.
+    pub interrupts_read: u64,
+    /// Interrupt keys that signalled the watch.
+    pub interrupts_watch: u64,
+    /// Interrupt keys kept for the next read, as nobody heard them.
+    pub interrupts_kept: u64,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -59,10 +65,14 @@ pub struct Console<W> {
     /// The `max` of the read that waits.
     waiting: Option<u8>,
     watch: Option<Watch<W>>,
+    /// The interrupt key was pressed when no read waited and no watch took
+    /// it: the next read is answered with it.
+    interrupted: bool,
     size: Size,
     bytes_in: u64,
     bytes_out: u64,
     resets: u64,
+    interrupts: [u64; 3],
 }
 
 impl<W: Copy> Console<W> {
@@ -71,10 +81,12 @@ impl<W: Copy> Console<W> {
             line: LineDiscipline::new(),
             waiting: None,
             watch: None,
+            interrupted: false,
             size,
             bytes_in: 0,
             bytes_out: 0,
             resets: 0,
+            interrupts: [0; 3],
         }
     }
 
@@ -93,6 +105,9 @@ impl<W: Copy> Console<W> {
             bytes_out: self.bytes_out,
             dropped: self.line.dropped(),
             resets: self.resets,
+            interrupts_read: self.interrupts[0],
+            interrupts_watch: self.interrupts[1],
+            interrupts_kept: self.interrupts[2],
         }
     }
 
@@ -134,6 +149,12 @@ impl<W: Copy> Console<W> {
                         op: Some(Op::Read),
                         error: Error::Busy,
                     })
+                } else if core::mem::take(&mut self.interrupted) {
+                    Some(Reply::Input {
+                        data: Chunk::default(),
+                        end: false,
+                        interrupted: true,
+                    })
                 } else {
                     let now = self.take(max);
                     if now.is_none() {
@@ -145,6 +166,8 @@ impl<W: Copy> Console<W> {
             Request::Mode(mode) => {
                 let before = self.line.mode();
                 self.line.set_mode(mode);
+                // Raw mode has no interrupt.
+                self.interrupted &= !mode.raw;
                 handled.reader = self.wake();
                 Some(Reply::Mode(before))
             }
@@ -167,6 +190,8 @@ impl<W: Copy> Console<W> {
                     });
                 }
                 self.line.set_mode(Mode::default());
+                // What was pressed was for the holder before.
+                self.interrupted = false;
                 handled.release = self.watch.take().map(|w| w.to);
                 self.resets = self.resets.saturating_add(1);
                 Some(Reply::Reset)
@@ -178,7 +203,8 @@ impl<W: Copy> Console<W> {
     /// Takes one byte from the terminal.
     ///
     /// The interrupt key ends a waiting read, which tells the holder that is
-    /// reading; with no read waiting, the watch is signalled.
+    /// reading; with no read waiting, the watch is signalled; with no watch
+    /// that takes it, it is kept and ends the next read at once.
     pub fn typed(&mut self, byte: u8, output: &mut dyn FnMut(&[u8]) -> bool) -> Typed<W> {
         self.bytes_in = self.bytes_in.saturating_add(1);
         let mut sent = 0;
@@ -197,6 +223,7 @@ impl<W: Copy> Console<W> {
         match event {
             LineEvent::Interrupt if self.waiting.is_some() => {
                 self.waiting = None;
+                self.interrupts[0] = self.interrupts[0].saturating_add(1);
                 typed.reader = Some(Reply::Input {
                     data: Chunk::default(),
                     end: false,
@@ -205,6 +232,12 @@ impl<W: Copy> Console<W> {
             }
             LineEvent::Interrupt => {
                 typed.signal = self.watch.and_then(|w| signal(w.to, w.interrupt));
+                // A program between its prompt and its read is not reading
+                // yet: without this the key would be lost and the read that
+                // follows would wait as if it had not been pressed.
+                self.interrupted = typed.signal.is_none();
+                let kept = usize::from(self.interrupted);
+                self.interrupts[1 + kept] = self.interrupts[1 + kept].saturating_add(1);
             }
             LineEvent::None => typed.reader = self.wake(),
         }

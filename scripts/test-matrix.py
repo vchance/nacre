@@ -699,6 +699,27 @@ def type_script(process, log, timeout, type_text=None):
     returns the problem, or None."""
     start = time.monotonic()
     seen = 0
+
+    def send(text):
+        if type_text:
+            type_text(text)
+        else:
+            process.stdin.write(text.encode())
+            process.stdin.flush()
+
+    def stuck(want):
+        """Asks a machine that still runs where it is, for the log: Ctrl-]
+        takes the terminal back from a program that has it, and `stats` says
+        where the console sent each Ctrl-C (to a read, to a watch, or kept
+        for the next read). No answer at all says input no longer arrives."""
+        try:
+            for text in ("\x1d", "stats\r", "list\r"):
+                send(text)
+                time.sleep(2)
+        except Exception:  # whatever it is, the problem to report is the first
+            pass
+        return f"no '{want}' after typing"
+
     for expected, typed in SCRIPT:
         for want in expected:
             while True:
@@ -710,14 +731,13 @@ def type_script(process, log, timeout, type_text=None):
                     break
                 if PANIC.search(text):
                     return f"saw '{PANIC.search(text).group(0)}'"
-                if process.poll() is not None or time.monotonic() - start > timeout:
+                if process.poll() is not None:
                     return f"no '{want}' after typing"
+                if time.monotonic() - start > timeout:
+                    return stuck(want)
                 time.sleep(0.05)
-        if typed is not None and type_text:
-            type_text(typed)
-        elif typed is not None:
-            process.stdin.write(typed.encode())
-            process.stdin.flush()
+        if typed is not None:
+            send(typed)
     return None
 
 
