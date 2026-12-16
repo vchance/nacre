@@ -1160,6 +1160,9 @@ impl Host for LoomHost {
         fn resume_at(context: &mut FakeContext, address: usize) {
             Fake::resume_at(context, address)
         }
+        fn recover_at(context: &mut FakeContext, address: usize, unreached: u64) {
+            Fake::recover_at(context, address, unreached)
+        }
 
         fn new_context(entry: usize, stack: usize, argument: usize) -> FakeContext {
             Fake::new_context(entry, stack, argument)
@@ -2388,6 +2391,48 @@ fn delete_against(other: fn(u64, u64) -> (u64, [u64; 4]), answers: &'static [u64
         assert!(s.capability_of(d, through).is_none());
         assert!(s.mappings(d).is_empty(), "{:?}", s.mappings(d));
         assert_eq!(s.global().objects.references(object), 1);
+    });
+}
+
+/// A mapping with an unmap notice is revoked by `m` on core 0 while another
+/// thread `t` of the domain, on core 1, waits for the notice (`docs/ipc.md`
+/// 4.15). The notice is set under the world lock held exclusively and the
+/// wait takes only its table and the notification, so they meet at the
+/// notification's lock: the waiter finds the bits, or is queued and woken
+/// with them, once, whichever comes first. A notice is never lost.
+#[test]
+fn loom_an_unmap_notice_racing_a_wait_for_it() {
+    const BITS: u64 = 0b100;
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    check_big(|| {
+        let (s, budget, _) = world();
+        let notification = s.create_unowned(Object::notification());
+        // The notification is in slot 0 of their domain.
+        let (m, t, _) = two_threads(&s, budget, notification);
+        let b = crate::scheduler::BUDGET_SLOT as u64;
+        let d = s.domain_of(m);
+        let memory = made(&s, m, call::ALLOCATE, [b, 1, 0, 0]);
+        let through = made(&s, m, call::DERIVE, [memory, rights::ALL, 0, 0]);
+        let at = crate::space::USER_BASE as u64 + 0x10_0000;
+        made(&s, m, call::MAP, [through, at, 0, BITS]);
+        let waiting = {
+            let s = s.clone();
+            spawn_big(move || syscall(&s, t, 1, call::WAIT, args([0, 0, 0, NEVER])))
+        };
+        let revoked = syscall(&s, m, 0, call::REVOKE, args([memory, 0, 0, 0]));
+        assert!(matches!(revoked, Done::Ran([status::OK, 1, ..])), "{revoked:?}");
+        match waiting.join().unwrap() {
+            Done::Ran([status::OK, BITS, ..]) | Done::WokenFirst([status::OK, BITS, ..]) => {}
+            Done::Blocked => {
+                let woken = queued(t);
+                assert_eq!(woken.len(), 1, "woken once: {woken:?}");
+                assert_eq!(woken[0][..2], [status::OK, BITS]);
+            }
+            other => panic!("{other:?}"),
+        }
+        s.check_waits();
+        assert!(s.mappings(d).is_empty(), "{:?}", s.mappings(d));
+        assert_eq!(s.notification_bits(notification), 0, "taken by the one waiter");
     });
 }
 

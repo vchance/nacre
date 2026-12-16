@@ -133,6 +133,10 @@ pub trait Host: Arch + crate::dma::DmaHost {
     /// Makes a thread run from `address` when it next runs: an address of
     /// program memory.
     fn resume_at(context: &mut Self::Context, address: usize);
+    /// Makes a thread that took a fault run on at `address`, an address of
+    /// program memory, with `unreached` in its first argument register and
+    /// every other register as the fault left it (`abi::call::RECOVER`).
+    fn recover_at(context: &mut Self::Context, address: usize, unreached: u64);
     /// Called with no lock held, after an `ALLOCATE` step has taken and
     /// zeroed its frames and before it takes the lock to record them: where
     /// the tests and the fuzzer put what other cores may do meanwhile.
@@ -385,7 +389,16 @@ pub enum State {
 pub use mapping::{MAP_PAGES, UNMAP_BATCH, UNMAP_PAGES};
 #[cfg(any(test, feature = "fake"))]
 pub use mapping::{Mapping, Tie};
-use mapping::{Allowance, Bond, Deletion};
+use mapping::{Allowance, Bond, Deletion, Notice};
+
+/// A domain's recovery range (`abi::call::RECOVER`): a data fault of one of
+/// its threads at an instruction in `start..end` goes on at `resume`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Recovery {
+    pub start: u64,
+    pub end: u64,
+    pub resume: u64,
+}
 
 /// What belongs to a domain apart from its capabilities and its threads:
 /// its address space and what pays for it. Under the global lock.
@@ -426,6 +439,9 @@ pub struct DomainState<H: Host> {
     /// table, which holds a reference to the endpoint. Derived from the one
     /// given to `FAULT_HANDLER`, so revoking that removes it.
     pub handler: Option<Capability>,
+    /// Where its threads go on after a data fault in a range of its code,
+    /// in place of everything else a fault does (`RECOVER`).
+    pub recovery: Option<Recovery>,
     /// The highest priority its threads may have (`DOMAIN_CEILING`).
     pub ceiling: u16,
     /// Its share of CPU, in parts per million of a core
@@ -1846,6 +1862,16 @@ impl<H: Host> Scheduler<H> {
         Some(self.reply_object(slot).state())
     }
 
+    /// The bits pending in the notification `id`, left there; for tests.
+    #[cfg(any(test, feature = "fake"))]
+    pub fn notification_bits(&self, id: ObjectId) -> u64 {
+        let slot = match self.lock_global().objects.get(id) {
+            Some(Object::Notification(slot)) => *slot,
+            _ => return 0,
+        };
+        self.notification(slot).pending()
+    }
+
     /// Dispatches system call `number` of thread `i`.
     pub fn syscall(&self, i: usize, number: u64, args: [u64; WORDS]) -> Flow {
         match number {
@@ -3094,6 +3120,7 @@ impl<H: Host> Locked<'_, '_, H> {
             swept: false,
             object,
             handler: None,
+            recovery: None,
             ceiling: 0,
             share: 0,
             share_bound: 0,
@@ -3602,7 +3629,8 @@ impl<H: Host> Locked<'_, '_, H> {
             },
             call::DMA_INFO => self.dma_info(d, a),
             call::DMA_PHYSICAL => self.dma_physical(d, a, b, c),
-            call::MAP => match self.map(t, d, a, b) {
+            call::RECOVER => self.recover(d, a, b, c),
+            call::MAP => match self.map(t, d, a, b, c, args[3]) {
                 Ok(reply) => reply,
                 Err(flow) => break 'call Err(flow),
             },
@@ -4021,13 +4049,82 @@ impl<H: Host> Locked<'_, '_, H> {
     /// `MAP`: `MAP_INTO` of the caller's own domain, with the read right and,
     /// if the capability has it, the write right. `Err` is what is left of
     /// the thread if one hold did not map it all (`mapping`).
-    fn map(&mut self, t: usize, d: usize, slot: u64, address: u64) -> Result<Reply, Flow> {
-        let capability = match self.capability(d, slot, rights::READ, is_memory::<H>) {
-            Ok(capability) => capability,
+    ///
+    /// With `bits` not zero the mapping has an unmap notice: those bits of
+    /// the notification in slot `notification`, set when it is removed by
+    /// anything but the caller's own `DELETE` (`mapping`).
+    fn map(
+        &mut self,
+        t: usize,
+        d: usize,
+        slot: u64,
+        address: u64,
+        notification: u64,
+        bits: u64,
+    ) -> Result<Reply, Flow> {
+        let checked = (|| {
+            let capability = self.capability(d, slot, rights::READ, is_memory::<H>)?;
+            if bits == 0 {
+                return Ok((capability, None));
+            }
+            let signalled =
+                ipc_capability(&self.tables[d], notification, rights::SIGNAL, Kind::Notification)?;
+            // A badge says which bits its holder may set.
+            if signalled.badge != 0 && bits & !signalled.badge != 0 {
+                return Err(status::NOT_PERMITTED);
+            }
+            let notice = Notice {
+                object: signalled.object,
+                bits,
+            };
+            Ok((capability, Some(notice)))
+        })();
+        let (capability, notice) = match checked {
+            Ok(checked) => checked,
             Err(status) => return Ok(Err(status)),
         };
         let asked = capability.rights & (rights::READ | rights::WRITE);
-        self.map_memory(t, d, d, slot, capability, address, asked)
+        self.map_memory(t, d, d, slot, capability, address, asked, notice)
+    }
+
+    /// `RECOVER`: the recovery range of domain `d` (`abi::call::RECOVER`).
+    fn recover(&mut self, d: usize, start: u64, end: u64, resume: u64) -> Reply {
+        let range = if (start, end, resume) == (0, 0, 0) {
+            None
+        } else {
+            if start >= end {
+                return Err(status::INVALID);
+            }
+            let user = USER_BASE as u64..USER_END as u64;
+            if !user.contains(&start) || end > user.end || !user.contains(&resume) {
+                return Err(status::BAD_ADDRESS);
+            }
+            Some(Recovery { start, end, resume })
+        };
+        self.domain(d).recovery = range;
+        DONE
+    }
+
+    /// Thread `t` took the fault `report`: if it is a data fault inside its
+    /// domain's recovery range, the thread is made to run on at the range's
+    /// resume address, told the address it could not reach, and this
+    /// answers true. Its context is in its record.
+    fn recovered(&mut self, t: usize, report: &FaultReport) -> bool {
+        use abi::fault::{access, kind};
+        let mut thread = self.s.thread(t);
+        if !thread.alive || thread.dying {
+            return false;
+        }
+        let data = report.kind == kind::MEMORY && matches!(report.access, access::READ | access::WRITE);
+        let range = self.g.domains[thread.domain].as_ref().and_then(|domain| domain.recovery);
+        match range {
+            Some(range) if data && (range.start..range.end).contains(&report.ip) => {
+                let context = thread.context.as_mut().expect("its context is here");
+                H::recover_at(context, range.resume as usize, report.address);
+                true
+            }
+            _ => false,
+        }
     }
 
     /// `MAP_INTO`: maps the memory in slot `memory` of domain `d` into the
@@ -4055,7 +4152,7 @@ impl<H: Host> Locked<'_, '_, H> {
             Ok((e, capability))
         })();
         match checked {
-            Ok((e, capability)) => self.map_memory(t, d, e, memory, capability, address, asked),
+            Ok((e, capability)) => self.map_memory(t, d, e, memory, capability, address, asked, None),
             Err(status) => Ok(Err(status)),
         }
     }
@@ -4063,6 +4160,7 @@ impl<H: Host> Locked<'_, '_, H> {
     /// Maps every page of the memory `capability` of domain `d` names into
     /// domain `e` at `address`, writable or executable as `asked` says. The
     /// page tables come out of the budget of `e`.
+    #[allow(clippy::too_many_arguments)]
     fn map_memory(
         &mut self,
         t: usize,
@@ -4072,6 +4170,7 @@ impl<H: Host> Locked<'_, '_, H> {
         capability: Capability,
         address: u64,
         asked: Rights,
+        notice: Option<Notice>,
     ) -> Result<Reply, Flow> {
         let checked = (|| {
             let object = self
@@ -4120,7 +4219,7 @@ impl<H: Host> Locked<'_, '_, H> {
         } else {
             Bond::Derived(place)
         };
-        self.map_begin(t, e, (slot, capability), address, kind, bond, d != e)
+        self.map_begin(t, e, (slot, capability), address, kind, bond, notice)
     }
 
     /// A new capability for the object of the one in `slot`, with the rights

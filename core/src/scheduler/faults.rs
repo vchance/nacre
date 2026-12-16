@@ -111,6 +111,10 @@ impl<H: Host> Scheduler<H> {
         };
         let mut slow = self.lock_slow_for(Some(t), metrics::LOCK_FAULT);
         let mut locked = slow.view();
+        // A fault its domain said it recovers from is nobody else's affair.
+        if locked.recovered(t, &report) {
+            return Flow::Ran;
+        }
         locked.raise(t, report, Some(&fault));
         locked.settle();
         let thread = self.thread(t);

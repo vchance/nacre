@@ -640,6 +640,11 @@ impl Host for Fake {
         context.entry = address;
     }
 
+    fn recover_at(context: &mut FakeContext, address: usize, unreached: u64) {
+        context.entry = address;
+        context.argument = unreached as usize;
+    }
+
     fn new_context(entry: usize, stack: usize, argument: usize) -> FakeContext {
         FakeContext {
             entry,

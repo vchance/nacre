@@ -60,6 +60,11 @@ impl Context {
         self.frame.x[..WORDS].copy_from_slice(&values);
     }
 
+    /// Sets the first argument register, x0, and nothing else.
+    pub fn set_argument(&mut self, value: u64) {
+        self.frame.x[0] = value;
+    }
+
     pub fn instruction_pointer(&self) -> u64 {
         self.frame.elr
     }

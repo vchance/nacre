@@ -766,6 +766,11 @@ impl Host for Hw {
         context.set_instruction_pointer(address as u64);
     }
 
+    fn recover_at(context: &mut Context, address: usize, unreached: u64) {
+        context.set_instruction_pointer(address as u64);
+        context.set_argument(unreached);
+    }
+
     fn enqueue(core: usize, priority: u16, run: Run<&Context>) {
         push(core, priority, run.id());
     }

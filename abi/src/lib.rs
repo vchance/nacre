@@ -52,6 +52,24 @@ pub mod call {
     /// seen mapped by other threads before the call answers. `GONE` if the
     /// capability is deleted, moved or revoked, or the object destroyed,
     /// before the last page is mapped; any failure leaves nothing mapped.
+    ///
+    /// Version 3.6, the unmap notice (`docs/ipc.md` 4.15): the call reads
+    /// two more words, (memory, address, notification, bits). With `bits`
+    /// zero, which is what every program before 3.6 passes, the third word
+    /// is not read and nothing is different. Otherwise `notification` is a
+    /// slot holding a notification capability with `rights::SIGNAL`, and
+    /// the kernel sets `bits` in it when the mapping has been removed by
+    /// anything but the mapper's own `DELETE` of the capability it mapped
+    /// through: a `REVOKE`, the `DESTROY` of the budget that paid for the
+    /// memory or of any other that takes the mapping with it, the end of a
+    /// domain. The notice is given once, when the last page is out of the
+    /// tables; before that a thread that reads the mapping may already
+    /// fault (`RECOVER`). `NO_CAPABILITY` if the slot holds no notification;
+    /// `NOT_PERMITTED` without the right, or if the capability has a badge
+    /// and `bits` has a bit the badge lacks. The kernel remembers the
+    /// notification and holds no reference to it: if it is gone when the
+    /// mapping goes, nothing is signalled. A `MAP` that fails, or is cut
+    /// short and answers `GONE`, gives no notice.
     pub const MAP: u64 = 6;
     /// (slot) -> how many capabilities were deleted. Deletes everything
     /// derived from the one in `slot`, and the mappings and fault handlers that
@@ -463,6 +481,27 @@ pub mod call {
     /// is given physical addresses because nothing translates for it.
     /// `NOT_PERMITTED` for any other function.
     pub const DMA_PHYSICAL: u64 = 55;
+    /// (start, end, resume): the calling domain's recovery range, of which
+    /// it has one (version 3.6, `docs/ipc.md` 4.15). From now on, when a
+    /// thread of the domain takes a memory fault reading or writing while
+    /// its instruction pointer is in `start..end`, the kernel does not stop
+    /// the thread, tell its fault handler or end the domain: the thread
+    /// runs on at `resume`, with the address it could not reach in its
+    /// first argument register (x0 on AArch64, rdi on x86-64) and every
+    /// other register as the fault left it. It is how a service copies from
+    /// memory a client pays for, which goes when the client does: the copy
+    /// routine is the range, and where it resumes returns an error.
+    ///
+    /// The kernel does not ask what the address was: a mapping that has
+    /// gone has left nothing to ask, so every data fault in the range
+    /// recovers, and the routine in the range must touch only memory whose
+    /// loss it means to survive. A fault fetching an instruction, an
+    /// illegal instruction or a breakpoint in the range is a fault as ever.
+    ///
+    /// A second call replaces the range; all three words zero removes it.
+    /// `INVALID` if `start` is not below `end`; `BAD_ADDRESS` if the range
+    /// or `resume` is not in program memory. Needs no capability.
+    pub const RECOVER: u64 = 56;
 }
 
 /// PCI functions and DMA: `call::PCI_INFO` to `call::DMA_PHYSICAL`
@@ -628,7 +667,7 @@ pub mod sched {
 /// The ABI version this interface describes. The kernel reports it with
 /// `call::VERSION`.
 pub const VERSION_MAJOR: u64 = 3;
-pub const VERSION_MINOR: u64 = 5;
+pub const VERSION_MINOR: u64 = 6;
 
 /// The most pages one memory object has (`call::ALLOCATE`): 509 GiB, what a
 /// tree of three levels of page lists holds. More than any machine's budget
@@ -688,6 +727,9 @@ pub mod feature {
     /// Admission: contexts with budgets are admitted to their core, and
     /// domains have a CPU share (`status::NOT_ADMITTED`).
     pub const ADMISSION: u64 = 1024;
+    /// Unmap notices and recoverable faults: the notification and bits of
+    /// `MAP`, and `RECOVER` (call 56).
+    pub const RECOVERY: u64 = 2048;
     /// Every feature this kernel has.
     pub const ALL: u64 = THREADS
         | DOMAINS
@@ -699,7 +741,8 @@ pub mod feature {
         | WALL_CLOCK
         | DMA
         | BUDGETS
-        | ADMISSION;
+        | ADMISSION
+        | RECOVERY;
 }
 
 /// What `CREATE` makes. Threads and domains are not here: they are made by
