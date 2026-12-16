@@ -7,6 +7,31 @@ meaning of an argument, a result or a status bumps the major version; one that
 adds a call or a feature bit bumps the minor version. `call::VERSION` reports
 both. Call numbers are never reused.
 
+## 3.3 (2026-12-15): PCI functions and DMA spaces
+
+Why: a driver in user space could be given a device's registers and its
+interrupt, but nothing bounded what the device itself wrote to memory, so no
+device that does DMA could be handed out (`docs/iommu.md`). A PCI function is
+now a capability, handed out only if the kernel knows what confines it, and
+its holder says what memory the device may reach.
+
+Added (nothing existing changes; a program built for 3.2 runs unchanged):
+
+- `feature::DMA` (256).
+- `PCI_INFO` (48), `PCI_CLAIM` (49), `DMA_CREATE` (50), `DMA_ATTACH` (51),
+  `DMA_MAP` (52), `DMA_UNMAP` (53), `DMA_INFO` (54), `DMA_PHYSICAL` (55), and
+  the module `dma`: the marks (`dma::quality`: `CONFINED`, `WEAKER`,
+  `TRUSTED`, `FAULTS_OFF`, `CLAIMED`, `SPENT`, `ATTACHED`), the reasons a
+  function is not handed out (`dma::reason`), `dma::access` and the limits.
+  Numbers 43 to 47 are not used by this version.
+- `DEVICE_MEMORY` also gives a memory BAR of a PCI function that is held
+  (`PCI_CLAIM`), as `PCI_INFO` reports it.
+- `DELETE`, `REVOKE`, `DESTROY` and a domain's end remove DMA windows as they
+  remove mappings: a window goes with the memory capability it was made
+  through, and the device cannot reach the pages before they are used again.
+- In `user`: `pci_info`, `pci_claim`, `dma_create`, `dma_attach`, `dma_map`,
+  `dma_unmap`, `dma_info`, `dma_physical`.
+
 ## 3.2 (2026-12-15): memory objects of any size
 
 Why: a memory object held at most 512 pages (2 MiB), because its pages were
