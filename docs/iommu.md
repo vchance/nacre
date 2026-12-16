@@ -1,8 +1,9 @@
 # IOMMU and DMA devices
 
-Status: proposal; its open questions were decided by the owner on 2026-12-15
+Status: its open questions were decided by the owner on 2026-12-15
 (docs/review-2026-12-15.md section 12e). Stage 1, Intel VT-d, is designed in
-section 11 and what exists of it is listed in section 12. Follows
+section 11 and built; section 12 says what exists, where it differs from
+section 11 (section 12 then stands), and what has not been run. Follows
 docs/devices.md section 5 and uses the teardown and revocation of
 docs/teardown.md and docs/revocation.md.
 
@@ -353,7 +354,8 @@ sequences against a model of the hardware):
    unit is left as firmware left it and every device under it waits.
 2. Root table: one frame; a context table for each bus that has a function,
    at boot, from the kernel pool, charged to nobody (at most 257 frames).
-   Every context entry not present: **every device blocked**.
+   Every context entry not present: **every device blocked**. (As built:
+   bus 0 only, and a unit with an `RMRR` device is not taken; section 12.)
 3. Invalidation: the queue ([19] 6.5.2) when `ECAP.QI`, else the registers
    ([19] 6.5.1; not on a unit of major version 6 or more, which refuses
    them, [19] 11.4.6.1). The queue is one frame of 256 descriptors; each
@@ -512,7 +514,8 @@ windows above 2 MiB or more than 64; resetting a device; ACS and anything
 behind a bridge; hot-plug; `RMRR` devices (never handed out; their context
 entries are not present, so a firmware that still uses one faults and is
 counted); scalable mode, first-stage tables, PASID, ATS, large pages;
-protected memory regions (`PMEN`: left as firmware set them); AMD-Vi, SMMUv3,
+protected memory regions (`PMEN`: turned off once translation is on, since
+they would refuse what the tables allow; [19] 11.4.8.1); AMD-Vi, SMMUv3,
 PCI on AArch64; the asynchronous wait.
 
 ### 11.9 Tests
@@ -530,6 +533,146 @@ PCI on AArch64; the asynchronous wait.
   changes under the world lock held exclusively, so no loom model is added.
 - QEMU matrix, x86 `q35` with `-device edu`: `intel-iommu,intremap=on`;
   `intremap=off` (weaker); `caching-mode=on`; no IOMMU with and without the
-  boot option. The program `dma` reads and writes through its window, then
-  aims the device outside it and at a read-only window and checks that
-  memory is unchanged and the fault count rose by one each time.
+  boot option. The driver test program reads and writes through its window,
+  then aims the device outside it, and at it again after the unmap, and
+  checks that its memory is unchanged and the fault count rose each time.
+  (As built: section 12.5.)
+
+## 12. Stage 1 as built (2026-12-15)
+
+### 12.1 Where it is
+
+| part | where | unsafe |
+|---|---|---|
+| `DMAR` parser, boot options, the hand-out rule, a unit's register sequences | `iommu/` (a crate of its own) | none |
+| PCI function and DMA space objects, windows, the calls, teardown | `core/src/dma.rs`, `core/src/scheduler/dma.rs` | none |
+| A unit's registers, table frames, configuration space, the fault interrupt, the I/O APICs' remapped entries | `kernel/src/arch/x86_64/iommu.rs`, `ioapic.rs`, `acpi.rs` | register and frame accesses |
+| The boot options file | `kernel/src/arch/x86_64/options.rs` | the firmware calls |
+| The interface | ABI 3.3: calls 48 to 55, feature `DMA` (`abi/CHANGELOG.md`); `user::{pci_info, pci_claim, dma_*}` | |
+
+### 12.2 What differs from section 11
+
+- **A unit with a device that firmware reserved memory for (`RMRR`) is not
+  taken.** Section 11 blocked such devices. On the laptop the kernel is for,
+  integrated graphics and the USB controller are the usual `RMRR` devices:
+  blocking them can stop the screen the kernel prints to. So the unit is
+  left exactly as firmware set it, the kernel says so at boot, and every
+  device under it waits (`reason::NOT_DRIVEN`), as owner decision 4 has it.
+  An `RMRR` whose device cannot be told (a path through a bridge the kernel
+  did not find) holds back every unit of its segment. Driving such a unit
+  with the reserved regions mapped for their devices is stage 2 (owner
+  question, section 12.7).
+- **Only bus 0 has a context table.** Functions behind a bridge are never
+  handed out (the rule, 11.4), so the other buses have no root entry: their
+  requests are refused. Three frames a unit (root, context, interrupt
+  table) and two for its queue, taken at boot and never freed, charged to
+  nobody.
+- **One interrupt table a unit**, not one shared: 256 entries, the index the
+  line's number. Remapping is turned on only if the `DMAR` table allows it,
+  every I/O APIC of the machine is in the scope of a driven unit that has it
+  and a queue, and, with the processors in x2APIC mode, that unit has
+  `ECAP.EIM`. Otherwise it stays off everywhere and devices are `WEAKER`.
+- **BARs are measured when the function is handed out**, not at boot: sizing
+  writes the BAR, which must not happen to a device firmware or the kernel
+  still uses. `PCI_INFO` gives a function's memory BARs only while a program
+  holds it; a function whose BAR holds the kernel's screen is not measured.
+  `DEVICE_MEMORY` accepts exactly a whole measured BAR of a held function.
+- **Bus mastering** is off from the hand-out until `DMA_ATTACH` (a trusted
+  function: on at the hand-out), and off again before the detach's
+  invalidations and when the capability goes.
+- **A function is handed out once a boot** (`quality::SPENT` afterwards):
+  nothing resets a device, so what its last holder left in it would reach
+  the next.
+- **A second brake on faults**: after 8 192 refused requests in all, the
+  fault interrupt is masked for good (`FECTL.IM`) and records are read only
+  when `PCI_INFO`, `DMA_INFO` or the end-of-run report asks. The first brake
+  (`FPD` after 1 024 from one function) is as designed, for bus 0.
+- **Counts are not in `KernelCounters`** (its layout is unchanged): they are
+  kept beside what they count and printed by the kernel when the last
+  program has ended, as entropy's are (docs/metrics.md).
+- **The fault interrupt** is a message in the compatibility format to core
+  0, vector 0xef: the "line" 191, which no I/O APIC may have (QEMU's has 24
+  pins; a machine with 192 I/O APIC lines would lose its last). The handler
+  notes it like a device's interrupt; core 0's run loop reads the records
+  with only the IOMMU's own lock.
+
+### 12.3 The boot options
+
+`\EFI\BOOT\NACRE.CFG` on the volume the kernel was started from, read
+through the firmware's file protocol before boot services end; at most 1 024
+bytes; `#` starts a comment. The kernel had no boot option mechanism: it is
+started as the removable-media default, which gets no load options, and an
+UEFI variable can be written by anything that runs before it with less
+effort than the boot volume. The file is not signed; neither is the kernel
+(ARCHITECTURE.md section 3), and whoever can write one can write the other.
+
+    trusted-dma=0000:00:10.0,01:00.0
+
+A named function is handed out, marked `TRUSTED`, only if the machine has no
+`DMAR` table at all. The kernel prints each at boot.
+
+### 12.4 Not built
+
+Everything in 11.8, and: units with `RMRR` devices (above); the wait as a
+step that comes back (11.7); the read-only window is built and host-tested
+but the QEMU test does not aim a device at one; no driver uses any of this
+yet (virtio is next, section 8); AArch64 has the calls and no functions.
+
+### 12.5 Tests, and what has not been run
+
+Run locally: the `iommu` crate's tests (parser, options, rule, sequences
+against the model unit) and its fuzz target `dmar`; `nacre-core`'s (15, one
+a property test against a model; the system-call fuzzer makes the new calls
+against the fake IOMMU, which panics if a frame is released while the model
+unit could still translate to it); builds, clippy and the unsafe count.
+
+**Not run by the author: anything under QEMU.** The kernel's x86 part
+(`iommu.rs`, the options file, the remapped I/O APIC entries) was compiled
+and read, not executed: the matrix runs on the hosted runners only. The
+machines added to `scripts/test-matrix.py`:
+
+| machine | checks |
+|---|---|
+| `x86-usb-q35-4-iommu`, `x86-usb-q35-1-iommu` (`intel-iommu,intremap=on`, `edu`) | unit driven, remapping on, the device confined; a transfer out and back through the window; one outside it and one after the unmap refused, the page unchanged, at least 2 faults counted for the device; every other check of the matrix, with all interrupts through the interrupt table |
+| `...-iommu-weaker` (`intremap=off`) | the same, marked `WEAKER` |
+| `...-iommu-caching` (`caching-mode=on`) | the same, with an invalidation after every map |
+| `x86-usb-q35-4-edu` | no IOMMU, no option: the device is not handed out |
+| `x86-usb-q35-4-edu-trusted` | no IOMMU, the options file names it: `TRUSTED`, a transfer by physical address |
+| `x86-usb-q35-4-iommu-shell` | the shell's keyboard and serial interrupts through the interrupt table |
+
+The test is part of the driver test program (`user/src/bin/serial.rs`,
+`mod dma`), which already holds the device control; the kernel's image table
+is full (16). `edu` raises no interrupt in it: the program polls.
+
+What QEMU cannot show: its unit passes compatibility-format interrupts even
+with remapping on, so a forged interrupt being *blocked* is not tested; it
+does not check an I/O APIC's source ID; it completes an invalidation at
+once, so the wait and its limit are tested only against the model; its
+`DMAR` has no `RMRR`. None of this has run on hardware.
+
+### 12.6 Specification
+
+Intel Virtualization Technology for Directed I/O, Architecture
+Specification, revision 4.0, June 2022 (order number D51397-015) [19].
+Read and used: 3.4.2 (the walk), 3.15, 5.1.5.1 and 5.1.6 (interrupt
+formats), 6.1, 6.2.2.1, 6.5.1, 6.5.2 (.3, .8, .11), 6.5.4 (draining), 6.8,
+6.9, 7.2 and 7.3 (faults), 8.1 to 8.5 (`DMAR`), 9.1, 9.3, 9.9 (entries),
+11.4 (registers). Linux 6.6 `drivers/iommu/intel/` (`dmar.c`, `iommu.c`,
+`irq_remapping.c`) and QEMU 9.2 `hw/i386/intel_iommu.c`, `hw/misc/edu.c`
+and `hw/i386/acpi-build.c` were read for the order of the sequences and for
+what the test machine does. **Not verified**: timing of any wait on real
+hardware; behaviour of a unit firmware left with translation or interrupt
+remapping already on (the sequences do not turn translation off on the way,
+by reading [19] 6.9 and Linux, and this has run only against the model).
+
+### 12.7 Open (owner)
+
+1. Units with `RMRR` devices: keep them untaken (today), or take them with
+   each reserved region mapped for its device alone, never handed out.
+   Recommended: the second, as stage 2, before any real machine is expected
+   to confine a device: without it the laptop's units are likely all left.
+2. A function is handed out once a boot. Recommended: keep, until a reset
+   (function-level reset or a secondary bus reset) is built with the first
+   real driver.
+3. The options file is as trustworthy as the kernel image beside it.
+   Recommended: keep, and sign both together when boot is signed.
