@@ -217,8 +217,11 @@ struct Shared {
     pool: Blake2s,
     /// The key the cores' keys are made from; replaced each time one is.
     base: [u8; KEY],
-    /// Bits credited to the pool since it was last extracted, at most
-    /// `SEED_BITS`.
+    /// Bits credited to the pool towards a seed, at most `SEED_BITS`. It
+    /// only rises until it is a seed: an extraction short of one (the first
+    /// weak key) leaves it, as what was credited is still in the pool, which
+    /// is keyed from what it held. The extraction that has a seed's worth
+    /// starts the count again.
     credit: u64,
     /// Whether the base key has ever been extracted from the pool.
     extracted: bool,
@@ -233,7 +236,9 @@ impl Shared {
         self.pool = Blake2s::keyed(&next);
         let mut base = keyed_hash(&seed, &[&[1], &self.base]);
         self.base = base;
-        self.credit = 0;
+        if self.credit >= SEED_BITS {
+            self.credit = 0;
+        }
         self.extracted = true;
         wipe(&mut seed);
         wipe(&mut next);
@@ -406,12 +411,24 @@ impl Entropy {
         self.reseeds.store(self.reseeds.load(Relaxed) + 1, Relaxed);
     }
 
-    /// Mixes in the time `now` (uncredited) and extracts the pool: every
-    /// core's next read uses a key made from the new base key.
+    /// Mixes in the time `now` (uncredited) and, once the generator is
+    /// seeded, extracts the pool: every core's next read uses a key made from
+    /// the new base key.
+    ///
+    /// Before seeding it only mixes. An extraction then would renew nothing
+    /// worth renewing, and it would let a reader of weak output search, piece
+    /// by piece, whatever small credit went in between two extractions, so
+    /// that pieces which add up to `SEED_BITS` would not be a seed. So the
+    /// pool is left to gather until the credit is whole (`mix` extracts it
+    /// then), as Linux does no timed reseed before its generator is ready.
+    /// The one extraction before seeding is the first weak key's, in `read`.
     pub fn reseed(&self, now: u64) {
         self.mix(quality::TIMING, &now.to_le_bytes(), 0);
         let mut shared = self.shared.lock();
-        self.extract(&mut shared);
+        // `SEEDED` is set only with `shared` held, so this cannot be stale.
+        if self.quality.load(Relaxed) & quality::SEEDED != 0 {
+            self.extract(&mut shared);
+        }
     }
 
     /// The quality word: the sources mixed in so far, and whether seeded.

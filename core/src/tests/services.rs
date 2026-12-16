@@ -576,3 +576,69 @@ proptest! {
         }
     }
 }
+
+/// E4 of `docs/review-entropy-and-queue.md`: credit short of a seed was
+/// thrown away by any reseed, and any read, even a refused one, could cause
+/// one.
+#[test]
+fn partial_credit_survives_reads_and_reseeds_while_unseeded() {
+    // The review's case: half, a refused read (whose reseed is due), half.
+    let e = Entropy::new();
+    e.mix(quality::DRIVER, &[1; 16], 128);
+    assert!(e.read(0, 0, false, no_fresh).is_err());
+    e.mix(quality::DRIVER, &[2; 16], 128);
+    assert!(e.seeded());
+    assert!(e.read(0, 1, false, no_fresh).is_ok());
+
+    // In pieces of a few bits, with refused reads, weak reads and reseeds
+    // falling due between them, and an explicit reseed.
+    let e = Entropy::new();
+    let mut now = 0;
+    for piece in 0..32u8 {
+        assert!(!e.seeded(), "seeded after {piece} pieces of 8 bits");
+        e.mix(quality::DRIVER, &[piece], 8);
+        now += RESEED_NS + 1;
+        // Refused until the last piece makes the seed whole.
+        assert_eq!(e.read(0, now, false, no_fresh).is_ok(), piece == 31);
+        assert!(e.read(1, now, true, no_fresh).is_ok());
+        e.reseed(now);
+    }
+    assert!(e.seeded());
+    let totals = e.totals();
+    assert_eq!(totals.credited, 256);
+    assert_eq!(totals.refused, 31);
+    assert_eq!(totals.weak, 31);
+    // Before seeding the pool was extracted once, for core 1's first weak
+    // key, and no reseed by time extracted it again: core 1 kept that key
+    // through 31 rounds. Then the piece that seeded (an extraction), the
+    // reseed by time of the read after it, and the explicit one; core 0's
+    // first key and core 1's second were made from the seeded base key.
+    assert_eq!(totals.reseeds, 4);
+    assert_eq!(totals.rekeys, 3);
+
+    // Uncredited input, however much and however often, is still no seed.
+    let e = Entropy::new();
+    for round in 0..64u64 {
+        e.mix(quality::UNCREDITED, &[9; 32], 0);
+        e.reseed(round * RESEED_NS);
+    }
+    e.mix(quality::DRIVER, &[1; 31], 248);
+    assert!(!e.seeded());
+    e.mix(quality::DRIVER, &[1], 8);
+    assert!(e.seeded());
+}
+
+/// Once seeded, a reseed still extracts, and credit starts again: seeding is
+/// not undone, and the count does not grow without bound.
+#[test]
+fn a_seeded_generator_still_reseeds_by_time() {
+    let e = seeded(&[3; 32]);
+    let before = e.totals().reseeds;
+    assert!(e.read(0, 0, false, no_fresh).is_ok());
+    assert_eq!(e.totals().reseeds, before + 1);
+    let key = e.key_of(0);
+    assert!(e.read(0, RESEED_NS, false, no_fresh).is_ok());
+    assert_eq!(e.totals().reseeds, before + 2);
+    assert_eq!(e.totals().rekeys, 2);
+    assert_ne!(e.key_of(0), key);
+}
