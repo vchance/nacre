@@ -71,9 +71,11 @@ pub(super) struct Allowance {
     pages: usize,
     /// The most of each: `Global::unmap_step`.
     most: (usize, usize),
-    /// The hold is the mapper's own doing, its `DELETE` or the `MAP` that
-    /// failed: a mapping it removes gives no unmap notice.
-    quiet: bool,
+    /// The hold is this domain's own doing, its `DELETE` or its `MAP` that
+    /// failed: a mapping of that domain it removes gives no unmap notice.
+    /// (Another domain's mapping it removes on the way, as the `DELETE` of
+    /// the last capability to device memory does, gives its notice.)
+    quiet: Option<usize>,
 }
 
 impl Allowance {
@@ -82,14 +84,14 @@ impl Allowance {
             mappings: 0,
             pages: 0,
             most,
-            quiet: false,
+            quiet: None,
         }
     }
 
-    /// The same, for the mapper's own `DELETE` or failed `MAP`: what it
-    /// removes gives no unmap notice.
-    pub(super) fn quietly(mut self) -> Self {
-        self.quiet = true;
+    /// The same, for domain `d`'s own `DELETE` or failed `MAP`: what it
+    /// removes of its own mappings gives no unmap notice.
+    pub(super) fn quietly(mut self, d: usize) -> Self {
+        self.quiet = Some(d);
         self
     }
 
@@ -292,7 +294,7 @@ impl<H: Host> Locked<'_, '_, H> {
         match self.map_pages(record, kind, usize::MAX) {
             Ok(_) => Ok(()),
             Err(status) => {
-                self.unmap_some(record, &mut Allowance::unbounded().quietly());
+                self.unmap_some(record, &mut Allowance::unbounded().quietly(e));
                 Err(status)
             }
         }
@@ -343,7 +345,7 @@ impl<H: Host> Locked<'_, '_, H> {
             // leaves nothing. The capability holds the object, so nothing
             // is freed.
             Err(status) => {
-                self.unmap_some(record, &mut Allowance::unbounded().quietly());
+                self.unmap_some(record, &mut Allowance::unbounded().quietly(e));
                 Ok(Err(status))
             }
         }
@@ -386,7 +388,7 @@ impl<H: Host> Locked<'_, '_, H> {
         // It cannot go on: what it mapped is unmapped, in steps, and then
         // the call is answered. Freeing the object, if this was the last to
         // hold it, is the caller's too. The answer says it all: no notice.
-        let mut allowance = Allowance::new(self.g.unmap_step).quietly();
+        let mut allowance = Allowance::new(self.g.unmap_step).quietly(d);
         self.g.queued = None;
         if !self.unmap_some(mapping.record, &mut allowance) {
             return Flow::Working(false);
@@ -505,7 +507,7 @@ impl<H: Host> Locked<'_, '_, H> {
             domain.charged -= 1;
             g.objects.refund(budget, 1);
         }
-        if record.bits != 0 && !allowance.quiet {
+        if record.bits != 0 && allowance.quiet != Some(d) {
             self.notify_unmapped(record.notice, record.bits);
         }
         self.release(record.object);
@@ -625,7 +627,7 @@ impl<H: Host> Locked<'_, '_, H> {
         let Some((slot, capability)) = found else {
             return Ok(Err(status::NO_CAPABILITY));
         };
-        let mut allowance = Allowance::new(self.g.unmap_step).quietly();
+        let mut allowance = Allowance::new(self.g.unmap_step).quietly(d);
         self.g.queued = None;
         if self.delete_within(d, slot, &mut allowance) {
             // Gone; what is left is to free the memory, if this dropped it.
@@ -656,7 +658,7 @@ impl<H: Host> Locked<'_, '_, H> {
         let there = self.tables[d]
             .peek(deletion.slot)
             .is_some_and(|c| c.id == deletion.id);
-        let mut allowance = Allowance::new(self.g.unmap_step).quietly();
+        let mut allowance = Allowance::new(self.g.unmap_step).quietly(d);
         self.g.queued = None;
         if there && !self.delete_within(d, deletion.slot, &mut allowance) {
             self.s.metrics.deletion_preempted();
