@@ -38,9 +38,13 @@ list of runner labels, for example `["ubuntu-latest"]`.
 
 Needs `qemu-system-x86`, `qemu-system-arm`, `qemu-system-data`, `ovmf` and
 `device-tree-compiler`; the script says which are missing. The firmware is found
-in the usual places, or named by `NACRE_X86_FIRMWARE`. `--ci` runs the biggest
-machines (more than 8 cores, or 6 GiB of RAM or more) without letting them fail
-the run, because TCG on a small shared runner cannot be trusted with them: look
+in the usual places, or named by `NACRE_X86_FIRMWARE`. `--ci` runs the machines the
+runner cannot host faithfully (more emulated cores than the runner has real
+ones, 4 on a GitHub-hosted runner, or 6 GiB of RAM or more) without letting them
+fail the run, because QEMU's cores are host threads and an oversubscribed runner
+pauses them, which fails the timing checks without the kernel being wrong (owner
+decision, 2026-12-16). Machines with more than 4 cores are therefore checked on a
+Mac by hand before big changes to the SMP code; look
 at their results when you change the SMP code, and promote them to gating once
 they have been seen to pass steadily there.
 

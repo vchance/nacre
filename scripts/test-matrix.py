@@ -20,9 +20,12 @@ so no disk tool is needed. Machines that use Apple's hypervisor (hvf) run only
 on macOS; everything else runs under TCG. Needs qemu-system-x86_64,
 qemu-system-aarch64, dtc, and the edk2 firmware (see `firmware`).
 
---ci marks the biggest machines (more than 8 cores, or 6 GiB of RAM or more)
-non-gating: they run and are reported, but a failure does not fail the run,
-because TCG on a small shared runner is not to be trusted with 64 cores. A
+--ci marks the machines the runner cannot host faithfully non-gating: those
+with more emulated cores than the runner has real ones (os.cpu_count(), 4 on
+a GitHub-hosted runner), or 6 GiB of RAM or more. They run and are reported,
+but a failure does not fail the run, because QEMU's cores are host threads and
+an oversubscribed runner pauses them for milliseconds, so the timing checks
+fail without the kernel being wrong (owner decision, 2026-12-16). A
 machine that fails only a timing check is booted again alone, once.
 """
 
@@ -1089,8 +1092,8 @@ def main():
     parser.add_argument("--only")
     parser.add_argument("--no-build", action="store_true")
     parser.add_argument("--ci", action="store_true",
-                        help="a CI runner: machines too big to be trusted under TCG on a small host "
-                             "(more than 8 cores or 6 GiB or more of RAM) run and are reported, "
+                        help="a CI runner: machines the host cannot run faithfully under TCG "
+                             "(more emulated cores than the host has, or 6 GiB or more of RAM) run and are reported, "
                              "but do not fail the matrix")
     parser.add_argument("--list", action="store_true", help="print the machines that would run")
     args = parser.parse_args()
@@ -1114,7 +1117,7 @@ def main():
     # Apple's hypervisor exists only on a Mac: those machines are macOS-only.
     everything = [m for m in everything if sys.platform == "darwin" or "hvf" not in m["command"]]
     for m in everything:
-        m["gating"] = not (args.ci and (m["cores"] > 8 or m["ram"] >= 6144))
+        m["gating"] = not (args.ci and (m["cores"] > (os.cpu_count() or 4) or m["ram"] >= 6144))
     chosen = [m for m in everything if not args.only or args.only in m["name"]]
     if args.list:
         for m in chosen:
