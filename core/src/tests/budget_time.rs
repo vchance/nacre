@@ -435,3 +435,27 @@ fn a_thread_that_ran_far_past_its_budget_waits_until_it_has_paid() {
     assert_eq!(info(&mut rig, p, sc), [1, 0, 3 * Q + Q / 2, 4, Q, T, Q / 2]);
     rig.check();
 }
+
+/// The hosted matrix found this on six machines (2026-12-16): a context
+/// whose account had counted a missed period was unbound, the account went
+/// back to nothing, and the count of new misses was taken as a difference
+/// below zero.
+#[test]
+fn unbinding_a_context_that_has_missed_periods_counts_no_miss_and_does_not_fail() {
+    let (mut rig, p, _) = one();
+    let (_, t, id, sc, deadline) = running(&mut rig, p);
+    // Ready for a whole period, and not run in it: one miss.
+    rig.world.advance(deadline - rig.world.now());
+    rig.scheduler.charge(id, rig.world.now(), 0);
+    run_for(&mut rig, id, MS);
+    assert_eq!(give_up(&mut rig, id), Yielded::Queue { core: 1, priority: 5 });
+    rig.world.advance(T);
+    assert!(rig.scheduler.admit(id, 1).is_some());
+    rig.scheduler.charge(id, rig.world.now(), 0);
+    assert_eq!(info(&mut rig, p, sc)[1], 1);
+    assert_eq!(rig.scheduler.metrics().budget_totals().1, 1);
+    rig.ok(p, call::CONTEXT_BIND, [sc, NONE, 0, 0]);
+    assert_eq!(rig.scheduler.metrics().budget_totals().1, 1, "no new miss");
+    assert_eq!(rig.scheduler.account_of(t), crate::reserve::Account::NONE);
+    rig.check();
+}
