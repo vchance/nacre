@@ -295,31 +295,31 @@ fn loom_the_last_slot_goes_to_one_core() {
     });
 }
 
-/// Work queued before two cores start is taken once and only once, whichever
-/// way they steal, and `quiescent` never says all is done while some is not.
+/// Work queued on two cores before they start is taken once and only once,
+/// each item by its own core, and `quiescent` never says all is done while
+/// some is not.
 #[test]
-fn loom_stealing_takes_each_item_once() {
+fn loom_each_core_takes_its_own_item_once() {
     check(|| {
         let queues = Arc::new(RunQueues::<usize, 2>::leaked(2, |_| {}));
         let taken = Arc::new([AtomicUsize::new(0), AtomicUsize::new(0)]);
         queues.push(0, 0);
-        queues.push(0, 1);
+        queues.push(1, 1);
         let workers: Vec<_> = (0..2)
             .map(|core| {
                 let (queues, taken) = (queues.clone(), taken.clone());
                 thread::spawn(move || {
-                    if let Some(item) = queues.next(core) {
-                        taken[item].fetch_add(1, Relaxed);
-                        queues.done();
-                    }
+                    assert!(!queues.quiescent(), "this core's item is queued or held");
+                    let item = queues.next(core).expect("its own item");
+                    assert_eq!(item, core, "nothing is stolen");
+                    taken[item].fetch_add(1, Relaxed);
+                    queues.done();
                 })
             })
             .collect();
         for worker in workers {
             worker.join().unwrap();
         }
-        // One each: a core takes one item, and the other takes the other from
-        // its own queue or by stealing.
         assert_eq!(taken[0].load(SeqCst), 1);
         assert_eq!(taken[1].load(SeqCst), 1);
         assert!(queues.quiescent());
@@ -327,8 +327,9 @@ fn loom_stealing_takes_each_item_once() {
 }
 
 /// One item moves from one core's queue to another's by being taken, queued
-/// again and let go, as a preempted process is. It is always in a queue or
-/// held, so a core checking for the end of all work never finds it quiescent.
+/// again and let go, as a thread whose context names another core is. It is
+/// always in a queue or held, so a core checking for the end of all work
+/// never finds it quiescent.
 #[test]
 fn loom_work_is_never_in_neither_place() {
     check(|| {
@@ -337,8 +338,8 @@ fn loom_work_is_never_in_neither_place() {
         let worker = {
             let queues = queues.clone();
             thread::spawn(move || {
-                // Core 1 steals it from core 0's queue and keeps it on its own.
-                let item = queues.next(1).expect("it was queued before this began");
+                // Core 0 takes it and sends it to core 1.
+                let item = queues.next(0).expect("it was queued before this began");
                 queues.push(1, item);
                 queues.done();
             })
@@ -535,7 +536,7 @@ fn loom_a_sleeper_is_never_left_beside_work() {
         }));
         let pusher = {
             let queues = queues.clone();
-            thread::spawn(move || queues.push(0, 5))
+            thread::spawn(move || queues.push(1, 5))
         };
         queues.idle_enter(1);
         let found = queues.next(1).is_some();
@@ -543,6 +544,37 @@ fn loom_a_sleeper_is_never_left_beside_work() {
         assert!(
             found || KICKED.load(std::sync::atomic::Ordering::SeqCst) & 2 != 0,
             "it would sleep with work queued and nobody to wake it"
+        );
+    });
+}
+
+/// A busy core sets no timer for a slice while its queue is empty
+/// (`docs/realtime.md` 7a). A push racing the core's look at its queue:
+/// either the core sees the entry, and starts a slice, or the push found the
+/// queue empty and tells the core.
+#[test]
+fn loom_a_busy_core_learns_that_its_queue_is_no_longer_empty() {
+    let _serial = KICKED_USERS.lock().unwrap_or_else(|e| e.into_inner());
+    check(|| {
+        KICKED.store(0, std::sync::atomic::Ordering::SeqCst);
+        let queues = Arc::new(
+            RunQueues::<u8, 2>::leaked(1, |_| {}).nudging(|core| {
+                KICKED.fetch_or(1 << core, std::sync::atomic::Ordering::SeqCst);
+            }),
+        );
+        // The core holds work, and is about to run it.
+        queues.push(0, 1);
+        queues.next(0).unwrap();
+        KICKED.store(0, std::sync::atomic::Ordering::SeqCst);
+        let pusher = {
+            let queues = queues.clone();
+            thread::spawn(move || queues.push(0, 2))
+        };
+        let slice = queues.waiting(0);
+        pusher.join().unwrap();
+        assert!(
+            slice || KICKED.load(std::sync::atomic::Ordering::SeqCst) & 1 != 0,
+            "it would run on with no slice beside work queued"
         );
     });
 }
@@ -587,7 +619,7 @@ fn loom_priority_work_reaches_its_own_core() {
             let queues = queues.clone();
             thread::spawn(move || queues.push_at(1, 3, 5))
         };
-        assert_eq!(queues.next(0), None, "stolen");
+        assert_eq!(queues.next(0), None, "another core's work");
         queues.idle_enter(1);
         let found = queues.next(1).is_some();
         pusher.join().unwrap();
@@ -2496,6 +2528,127 @@ const LARGE: u64 = 9;
 
 /// The answers a model's racing call was given, over all its interleavings:
 /// a model that means to show a call cut half way checks that it was.
+/// `two_threads`, with `t` bound to a scheduling context of budget `Q_NS`
+/// every `T_NS` on core 1, which has run it until the budget is spent. The
+/// context's slot, and when its period ends.
+fn spent_thread(s: &Arc<Sched>, budget: ObjectId, notification: ObjectId) -> (usize, usize, u64, u64) {
+    s.set_cores(2);
+    let (m, t, cap) = two_threads(s, budget, notification);
+    let Done::Ran([status::OK, sc, ..]) = syscall(
+        s,
+        m,
+        0,
+        call::CREATE,
+        args([crate::scheduler::BUDGET_SLOT as u64, crate::scheduler::kind::CONTEXT, 0, 0]),
+    ) else {
+        panic!("no context");
+    };
+    let ok = Done::Ran([status::OK, 0, 0, 0, 0, 0, 0, 0]);
+    assert_eq!(syscall(s, m, 0, call::CONTEXT_SET, [sc, 1, 1, Q_NS, T_NS, 0, 0, 0]), ok);
+    assert_eq!(syscall(s, m, 0, call::CONTEXT_BIND, args([sc, cap, 0, 0])), ok);
+    let deadline = machine::now() + T_NS;
+    machine::advance(Q_NS);
+    assert_eq!(s.charge(s.id(t), machine::now(), Q_NS), machine::now());
+    (m, t, sc, deadline)
+}
+
+const Q_NS: u64 = 2_000_000;
+const T_NS: u64 = 10_000_000;
+
+/// Core 1 gives up thread `t`, which it holds, as at a timer interrupt.
+fn give_up(s: &Sched, t: usize) -> crate::scheduler::Yielded {
+    let id = s.id(t);
+    CORE.with(|c| c.set(1));
+    assert!(s.let_go(crate::scheduler::Run {
+        thread: t,
+        generation: id.generation,
+        domain: s.domain_of(t),
+        root: 0,
+        context: FakeContext::default(),
+    }));
+    s.yielded(id, 1)
+}
+
+/// A thread set aside out of budget, whose period has ended: its core's
+/// replenishment races an unbind of its context from another core. Whichever
+/// is first releases it; it is queued exactly once, and is set aside no
+/// longer.
+#[test]
+fn loom_a_replenishment_racing_an_unbind_queues_the_thread_once() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    check_big(|| {
+        let (s, budget, _) = world();
+        let notification = s.create_unowned(Object::notification());
+        let (m, t, sc, deadline) = spent_thread(&s, budget, notification);
+        assert_eq!(give_up(&s, t), crate::scheduler::Yielded::Throttled);
+        assert!(s.has_throttled());
+        machine::advance(deadline - machine::now());
+        RUNS.lock().unwrap().clear();
+        let core = {
+            let s = s.clone();
+            spawn_big(move || {
+                CORE.with(|c| c.set(1));
+                s.replenish(1, machine::now())
+            })
+        };
+        let unbound = syscall(&s, m, 0, call::CONTEXT_BIND, args([sc, NONE, 0, 0]));
+        assert_eq!(unbound, Done::Ran([status::OK, 0, 0, 0, 0, 0, 0, 0]));
+        core.join().unwrap();
+        assert_eq!(queued(t).len(), 1, "queued once, by one of the two");
+        assert!(!s.has_throttled());
+        assert_eq!(s.placement(t), crate::scheduler::Placement::default());
+        assert!(!s.replenish(1, machine::now()), "nothing left to put back");
+        assert_eq!(queued(t).len(), 1);
+    });
+}
+
+/// A thread that used up its budget in the call it waits in is woken from
+/// another core, and so set aside, while its own core looks for threads to
+/// put back (its note of the next one is out of date and early). However the
+/// two interleave, the thread is not queued, and its core is left knowing
+/// when it is due.
+#[test]
+fn loom_a_wake_out_of_budget_racing_a_replenishment_is_not_forgotten() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    check_big(|| {
+        let (s, budget, _) = world();
+        let notification = s.create_unowned(Object::notification());
+        let (m, t, sc, deadline) = spent_thread(&s, budget, notification);
+        // Set aside once and released by a new budget, which leaves core 1's
+        // note of its first replenishment behind, at the old period's end.
+        assert_eq!(give_up(&s, t), crate::scheduler::Yielded::Throttled);
+        let ok = Done::Ran([status::OK, 0, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(syscall(&s, m, 0, call::CONTEXT_SET, args([sc, 1, 1, 0])), ok);
+        assert_eq!(s.next_replenishment(1), Some(deadline));
+        machine::advance(deadline - machine::now());
+        assert_eq!(syscall(&s, m, 0, call::CONTEXT_SET, [sc, 1, 1, Q_NS, T_NS, 0, 0, 0]), ok);
+        let due = machine::now() + T_NS;
+        // Core 1 takes it up again, and it spends its budget in a call that
+        // blocks.
+        assert!(s.admit(s.id(t), 1).is_some());
+        machine::advance(Q_NS);
+        s.charge(s.id(t), machine::now(), Q_NS);
+        assert_eq!(syscall(&s, t, 1, call::WAIT, args([0, 0, 0, NEVER])), Done::Blocked);
+        RUNS.lock().unwrap().clear();
+        let core = {
+            let s = s.clone();
+            spawn_big(move || {
+                CORE.with(|c| c.set(1));
+                s.replenish(1, machine::now())
+            })
+        };
+        assert_eq!(syscall(&s, m, 0, call::SIGNAL, args([0, 0, 0, 0])), ok);
+        assert!(!core.join().unwrap(), "nothing was due");
+        assert!(queued(t).is_empty(), "out of budget: not queued");
+        assert!(s.has_throttled());
+        assert_eq!(s.next_replenishment(1), Some(due));
+        machine::advance(T_NS);
+        CORE.with(|c| c.set(1));
+        assert!(s.replenish(1, machine::now()));
+        assert_eq!(queued(t).len(), 1);
+    });
+}
+
 static SEEN: std::sync::Mutex<std::collections::BTreeSet<u64>> =
     std::sync::Mutex::new(std::collections::BTreeSet::new());
 

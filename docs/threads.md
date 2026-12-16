@@ -101,9 +101,10 @@ two threads of one domain on two cores.
 
 ## 5. Scheduling
 
-Unchanged in policy: per-core queues, a woken thread goes back to the core
-it last ran on, stealing as today (the scheduling-context redesign replaces
-this later). A new thread starts on the creating core's queue. The same-core
+Per-core queues; a woken thread goes back to the core it last ran on. As
+first built, idle cores stole work and a new thread started on the creating
+core's queue. Since `docs/realtime.md` 7a no core steals, and `THREAD_START`
+puts a thread that has no scheduling context on the next core in turn. The same-core
 fast path is unchanged: it hands off between threads, whichever domains
 they are in.
 

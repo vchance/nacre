@@ -18,6 +18,7 @@ pub mod name;
 pub mod object;
 pub mod queue;
 pub mod records;
+pub mod reserve;
 pub mod scheduler;
 pub mod shootdown;
 pub mod slots;

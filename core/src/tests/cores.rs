@@ -38,7 +38,7 @@ fn a_boot_cell_is_set_once() {
 }
 
 #[test]
-fn work_is_stolen_and_sleepers_woken_across_words() {
+fn work_wakes_its_own_core_and_sleepers_are_woken_across_words() {
     static KICKED: AtomicUsize = AtomicUsize::new(0);
     fn kick(core: usize) {
         KICKED.store(core + 1, SeqCst);
@@ -46,12 +46,14 @@ fn work_is_stolen_and_sleepers_woken_across_words() {
     let queues = RunQueues::<u32, 4>::leaked(200, kick);
     assert!(queues.quiescent());
     queues.idle_enter(150);
-    queues.push(3, 7);
+    queues.idle_enter(3);
+    queues.push(150, 7);
     assert_eq!(KICKED.load(SeqCst), 151);
-    assert!(!queues.is_idle(150));
+    assert!(!queues.is_idle(150) && queues.is_idle(3));
     assert!(!queues.quiescent());
-    // The core furthest round finds it.
-    assert_eq!(queues.next(4), Some(7));
+    // No other core finds it: nothing is stolen.
+    assert_eq!(queues.next(4), None);
+    assert_eq!(queues.next(150), Some(7));
     assert!(!queues.quiescent(), "held");
     queues.done();
     assert!(queues.quiescent());
