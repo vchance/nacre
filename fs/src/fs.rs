@@ -187,6 +187,11 @@ pub struct Fs<D: BlockDevice> {
     /// Content committed and not yet written: (object, offset) to bytes.
     pub(crate) dirty: BTreeMap<(u64, u64), Vec<u8>>,
     dirty_bytes: u64,
+    /// Blocks the dirty chunks will take, the most one of them takes, and
+    /// how many of them are longer than a node.
+    dirty_blocks: u64,
+    dirty_biggest: u64,
+    dirty_long: u64,
     pub(crate) vol_dirty: bool,
     pub(crate) pool_dirty: bool,
     pub(crate) read_only: bool,
@@ -198,6 +203,19 @@ pub struct Fs<D: BlockDevice> {
     log_keys: usize,
     log_floor: u64,
 }
+
+/// What a transaction may take from the free space, at worst, before the
+/// next root: blocks in all; how many runs longer than a node, and the
+/// longest of them; and the blocks that go in runs no longer than a node.
+struct Needs {
+    blocks: u64,
+    long: u64,
+    biggest: u64,
+    short_blocks: u64,
+}
+
+/// Runs kept back for the pool tree's own nodes while a checkpoint is made.
+const POOL_RUNS: u64 = 8;
 
 fn blocks_of(bytes: usize) -> u64 {
     (bytes as u64).div_ceil(BLOCK as u64)
@@ -268,6 +286,9 @@ impl<D: BlockDevice> Fs<D> {
             head_id: [0; 32],
             dirty: BTreeMap::new(),
             dirty_bytes: 0,
+            dirty_blocks: 0,
+            dirty_biggest: 0,
+            dirty_long: 0,
             vol_dirty: true,
             pool_dirty: true,
             read_only: false,
@@ -386,6 +407,9 @@ impl<D: BlockDevice> Fs<D> {
                         head_id,
                         dirty: BTreeMap::new(),
                         dirty_bytes: 0,
+                        dirty_blocks: 0,
+                        dirty_biggest: 0,
+                        dirty_long: 0,
                         vol_dirty: false,
                         pool_dirty: false,
                         read_only,
@@ -732,12 +756,23 @@ impl<D: BlockDevice> Fs<D> {
     /// Blocks a transaction may need, at worst, to reach the next root.
     /// `nodes` is how many nodes the head's tree has, when the caller went
     /// to the trouble of counting them.
-    fn needs(&self, txn: &Txn, nodes: Option<u64>) -> u64 {
+    fn needs(&self, txn: &Txn, nodes: Option<u64>) -> Needs {
         let mut data = 0;
         let mut bytes = 0;
+        let mut long = 0;
+        let mut long_blocks = 0;
+        let mut biggest = NODE_BLOCKS;
         for (k, over) in &txn.over {
             match over {
-                Over::Data(d) => data += blocks_of(d.len()),
+                Over::Data(d) => {
+                    let blocks = blocks_of(d.len());
+                    data += blocks;
+                    if blocks > NODE_BLOCKS {
+                        long += 1;
+                        long_blocks += blocks;
+                        biggest = biggest.max(blocks);
+                    }
+                }
                 Over::Put(v) => bytes += k.len() + v.len() + 4,
                 Over::Gone => bytes += 64,
             }
@@ -747,7 +782,32 @@ impl<D: BlockDevice> Fs<D> {
         // nodes the head has, plus splits, plus the dead list's growth.
         let paths = (items * self.tree.height()).min(nodes.unwrap_or(self.vol.head_blocks / NODE_BLOCKS + 1));
         let nodes = paths + (bytes / (NODE / 2)) as u64 + self.tree.height() + 2;
-        data + nodes * NODE_BLOCKS + (items / 128) * NODE_BLOCKS
+        let nodes = nodes + items / 128;
+        Needs {
+            blocks: data + nodes * NODE_BLOCKS,
+            long,
+            biggest,
+            short_blocks: data - long_blocks + nodes * NODE_BLOCKS,
+        }
+    }
+
+    /// Whether the free space holds what `needs` asks for and what earlier
+    /// commits still have to write, with `extra` blocks to spare. Blocks are
+    /// not enough: a chunk or a node is one run, and free space in pieces
+    /// smaller than it is of no use to it.
+    ///
+    /// The test: count the places a longest run fits. A long run takes at
+    /// most one away. The allocator goes forward from where it last took, so
+    /// short runs fill a place before they start on the next, and are set
+    /// back to a new place at most once for each long run between them.
+    fn enough(&self, needs: &Needs, extra: u64) -> bool {
+        let space = &self.st.space;
+        let biggest = needs.biggest.max(self.dirty_biggest);
+        let long = needs.long + self.dirty_long;
+        // The dirty chunks' short blocks are no more than all their blocks.
+        let short_blocks = needs.short_blocks + self.dirty_blocks + POOL_RUNS * NODE_BLOCKS;
+        space.free_blocks >= needs.blocks + self.dirty_blocks + extra
+            && space.slots(biggest, 2 * long + short_blocks.div_ceil(biggest) + 2)
     }
 
     /// Commits a transaction: all of it or none. `Conflict` if another
@@ -767,17 +827,16 @@ impl<D: BlockDevice> Fs<D> {
         if self.conflicts(&txn) {
             return Err(Error::Conflict);
         }
-        let waiting = blocks_of(self.dirty_bytes as usize);
-        let extra = waiting + if txn.grows { self.reserve() } else { 0 };
-        let mut needs = self.needs(&txn, None) + extra;
-        if self.st.space.free_blocks < needs {
+        let extra = if txn.grows { self.reserve() } else { 0 };
+        let mut needs = self.needs(&txn, None);
+        if !self.enough(&needs, extra) {
             // The quick estimate is generous; count before giving history up.
             let nodes = self.tree.nodes(&mut self.st)?;
-            needs = self.needs(&txn, Some(nodes)) + extra;
+            needs = self.needs(&txn, Some(nodes));
         }
-        if self.st.space.free_blocks < needs {
-            self.reclaim(needs)?;
-            if self.st.space.free_blocks < needs {
+        if !self.enough(&needs, extra) {
+            self.reclaim(&needs, extra)?;
+            if !self.enough(&needs, extra) {
                 return Err(Error::NoSpace);
             }
         }
@@ -802,10 +861,19 @@ impl<D: BlockDevice> Fs<D> {
                     let offset = format::chunk_offset(rest)?;
                     if let Some(old) = fs.dirty.remove(&(object, offset)) {
                         fs.dirty_bytes -= old.len() as u64;
+                        fs.dirty_blocks -= blocks_of(old.len());
+                        if blocks_of(old.len()) > NODE_BLOCKS {
+                            fs.dirty_long -= 1;
+                        }
                     }
                     match over {
                         Over::Data(bytes) if !bytes.is_empty() => {
                             fs.dirty_bytes += bytes.len() as u64;
+                            fs.dirty_blocks += blocks_of(bytes.len());
+                            if blocks_of(bytes.len()) > NODE_BLOCKS {
+                                fs.dirty_long += 1;
+                                fs.dirty_biggest = fs.dirty_biggest.max(blocks_of(bytes.len()));
+                            }
                             fs.dirty.insert((object, offset), bytes);
                         }
                         _ => {
@@ -909,6 +977,9 @@ impl<D: BlockDevice> Fs<D> {
             self.st.written.data_bytes += blocks * BLOCK as u64;
         }
         self.dirty_bytes = 0;
+        self.dirty_blocks = 0;
+        self.dirty_biggest = 0;
+        self.dirty_long = 0;
         Ok(())
     }
 
@@ -1035,29 +1106,52 @@ impl<D: BlockDevice> Fs<D> {
     /// the oldest commits that no pin holds, then makes the checkpoints that
     /// let their blocks be reused. History never makes a write fail while
     /// history that could be dropped remains (`docs/filesystem.md` 6.3).
-    fn reclaim(&mut self, needs: u64) -> Result<(), Error> {
+    fn reclaim(&mut self, needs: &Needs, extra: u64) -> Result<(), Error> {
         let pinned = self.pinned()?;
-        while self.st.space.free_blocks + self.st.space.waiting_blocks < needs {
-            let oldest = self
-                .commits
-                .iter()
-                .copied()
-                .find(|c| *c != self.vol.head && !pinned.contains(c));
-            let Some(oldest) = oldest else { break };
-            self.drop_commit(oldest)?;
-        }
-        for _ in 0..=REUSE_DELAY + 1 {
-            if self.st.space.free_blocks >= needs || self.st.space.waiting_blocks == 0 {
-                break;
+        // It aims for room to spare, in blocks and in runs, so that a pool
+        // that lives at its limit does not come back here at every commit.
+        let spare = self.st.geo.data_blocks() / 16;
+        let blocks = needs.blocks + self.dirty_blocks + extra + spare;
+        let roomy = Needs {
+            blocks: needs.blocks,
+            long: needs.long,
+            biggest: needs.biggest,
+            short_blocks: needs.short_blocks + spare,
+        };
+        // More commits each round: the free space may have the blocks and
+        // not the runs, and only freeing more can join its pieces.
+        let mut batch = 8;
+        loop {
+            if self.enough(&roomy, extra) && self.st.space.free_blocks >= blocks {
+                return Ok(());
             }
-            // Not worth trying with too little room for the checkpoint
-            // itself: a checkpoint that runs out fails the pool.
-            if self.st.space.free_blocks < 8 * NODE_BLOCKS {
-                break;
+            let mut dropped = 0;
+            while dropped < batch || self.st.space.free_blocks + self.st.space.waiting_blocks < blocks {
+                let oldest = self
+                    .commits
+                    .iter()
+                    .copied()
+                    .find(|c| *c != self.vol.head && !pinned.contains(c));
+                let Some(oldest) = oldest else { break };
+                self.drop_commit(oldest)?;
+                dropped += 1;
             }
-            self.pool_dirty = true;
-            self.checkpoint()?;
+            for _ in 0..=REUSE_DELAY + 1 {
+                if self.st.space.waiting_blocks == 0 {
+                    break;
+                }
+                // Not worth trying with too little room for the checkpoint
+                // itself: a checkpoint that runs out fails the pool.
+                if !self.st.space.slots(NODE_BLOCKS, POOL_RUNS) {
+                    return Ok(());
+                }
+                self.pool_dirty = true;
+                self.checkpoint()?;
+            }
+            if dropped == 0 {
+                return Ok(());
+            }
+            batch *= 4;
         }
-        Ok(())
     }
 }

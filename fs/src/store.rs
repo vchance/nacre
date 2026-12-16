@@ -62,6 +62,22 @@ impl Space {
         Some(start)
     }
 
+    /// Whether `want` runs of `size` blocks can be cut from the free runs.
+    /// If so, any `want` allocations of at most `size` blocks succeed,
+    /// whatever runs they are taken from: one allocation takes at most one
+    /// such place away.
+    pub fn slots(&self, size: u64, want: u64) -> bool {
+        let mut found = 0;
+        let size = size.max(1);
+        for (_, &length) in self.free.range(self.cursor..).chain(self.free.range(..self.cursor)) {
+            found += length / size;
+            if found >= want {
+                return true;
+            }
+        }
+        found >= want
+    }
+
     /// Makes blocks free now. For blocks nothing was written to, and for
     /// waiting runs whose time has come.
     pub fn release(&mut self, start: u64, count: u64) -> Result<(), Error> {
