@@ -1,12 +1,10 @@
 #!/usr/bin/env bash
-# Runs Miri over ring and nacre-core. Miri never runs on Ubicloud or
-# GitHub-hosted runners (owner rule, 2026-12-14): only on the self-hosted
-# `nacre-gmktec` runner (nightly workflow) or on a build box by hand.
+# Runs Miri over ring and nacre-core: nightly on the placement runner (the
+# nightly workflow), or on a build box by hand.
 #
 #   scripts/miri.sh --local          run in this checkout (what the nightly does)
 #   scripts/miri.sh [user@host]      send the committed tree of HEAD to a build
-#                                    box and run it there; default: $MIRI_HOST,
-#                                    or vchance@gmktec
+#                                    box and run it there; default: $MIRI_HOST
 #
 # Needs a nightly toolchain with the miri component, and cargo-nextest. The
 # script checks and says what is missing; it installs nothing. MIRI_REMOTE_ENV
@@ -15,7 +13,11 @@
 set -euo pipefail
 
 if [[ ${1:-} != --local ]]; then
-  host=${1:-${MIRI_HOST:-vchance@gmktec}}
+  host=${1:-${MIRI_HOST:-}}
+  if [[ -z $host ]]; then
+    echo "miri.sh: name a build box (user@host or MIRI_HOST), or use --local" >&2
+    exit 2
+  fi
   cd "$(git rev-parse --show-toplevel)"
   dir="nacre-miri-$(git rev-parse --short HEAD)"
   ssh -o BatchMode=yes "$host" "mkdir $dir"

@@ -3,10 +3,10 @@ name: Nightly
 # Miri and the fuzz targets, once a night. Neither is a pull request check: Miri
 # takes hours and the fuzzers are time-boxed, not exhaustive.
 #
-# OWNER RULE (2026-12-14): Miri never runs on Ubicloud or on GitHub-hosted
-# runners. It runs only on the self-hosted runner of the nacre-gmktec box, whose
-# labels are ["self-hosted","nacre-gmktec"]. The fuzzers run where the
-# RUNS_ON_SMALL variable puts them, like the CI jobs.
+# Placement: both jobs run where the RUNS_ON_SMALL variable puts them,
+# GitHub-hosted since the repository became public (owner, 2026-12-15). The
+# earlier rule that Miri runs only on the self-hosted nacre-gmktec runner
+# (2026-12-14) is withdrawn; that runner is removed from the repository.
 
 on:
   schedule:
@@ -43,41 +43,30 @@ jobs:
             exit 1
           fi
 
-  # scripts/miri.sh --local: ring, then nacre-core under Stacked Borrows with
-  # the data race detector (the modules with unsafe code and the tests that use
-  # real threads: sync, world, cores), and the rest under Tree Borrows. The
-  # script times each part. The runner has its own CARGO_HOME and RUSTUP_HOME
-  # under ~/actions-runner-nacre, never the owner's ~/.cargo: they need, once,
-  #   RUSTUP_HOME=~/actions-runner-nacre/rustup CARGO_HOME=~/actions-runner-nacre/toolchain \
-  #     rustup toolchain install nightly --profile minimal -c miri,rust-src
-  #   (same variables) cargo install cargo-nextest --locked
-  # and this job fails with that text if they are missing. It installs nothing.
+  # Miri, on the repository's placement runner (GitHub-hosted, free for a
+  # public repository). Owner decision of 2026-12-15: Miri moves here from the
+  # self-hosted runner. A hosted job may run 6 hours at most; the last run on an
+  # 8-core build box took about 47 minutes, so the 4-core hosted runner should
+  # take a few hours, and `--local` times each part so the log shows it.
   miri:
-    name: Miri (nacre-gmktec only)
-    runs-on: [self-hosted, nacre-gmktec]
-    timeout-minutes: 600
-    env:
-      CARGO_HOME: /home/vchance/actions-runner-nacre/toolchain
-      RUSTUP_HOME: /home/vchance/actions-runner-nacre/rustup
+    name: Miri
+    needs: placement
+    runs-on: ${{ fromJSON(vars[format('RUNS_ON_SMALL__{0}', github.triggering_actor)] || '["unplaced"]') }}
+    timeout-minutes: 345
     steps:
       - uses: actions/checkout@v4
-      - name: This runner's own toolchain has Miri and nextest
+      - uses: Swatinem/rust-cache@v2
+        with:
+          cache-bin: false
+          workspaces: ". -> target"
+      - name: Nightly toolchain with Miri, and cargo-nextest
         run: |
-          export PATH="$CARGO_HOME/bin:$PATH"
-          fail=0
-          if ! cargo +nightly miri --version; then
-            echo "::error::no nightly toolchain with Miri in RUSTUP_HOME=$RUSTUP_HOME. One-time setup by the owner: RUSTUP_HOME=$RUSTUP_HOME CARGO_HOME=$CARGO_HOME rustup toolchain install nightly --profile minimal -c miri,rust-src"
-            fail=1
-          fi
-          if ! cargo nextest --version; then
-            echo "::error::cargo-nextest is missing from CARGO_HOME=$CARGO_HOME. One-time setup by the owner: CARGO_HOME=$CARGO_HOME RUSTUP_HOME=$RUSTUP_HOME cargo install cargo-nextest --locked"
-            fail=1
-          fi
-          exit $fail
+          rustup toolchain install nightly --profile minimal -c miri,rust-src
+          mkdir -p "$HOME/.cargo/bin"
+          curl -LsSf https://get.nexte.st/latest/linux | tar zxf - -C "$HOME/.cargo/bin"
+          cargo nextest --version
       - name: Miri
-        run: |
-          export PATH="$CARGO_HOME/bin:$PATH"
-          scripts/miri.sh --local
+        run: scripts/miri.sh --local
 
   # Each target for FUZZ_SECONDS (default 300), from the corpus of earlier
   # nights (cached), and a crash is uploaded as an artifact. Fuzzing needs

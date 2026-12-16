@@ -366,7 +366,7 @@ too and records what it was asked, so the system-call tests drive a
     cargo +nightly fuzz run ring                     # a hostile ring peer
     cargo +nightly fuzz run syscall                  # random system calls from fake processes
     scripts/miri.sh                                  # ring and nacre-core under Miri, on a
-                                                     # build box; CI runs it nightly, on nacre-gmktec only
+                                                     # build box; CI runs it nightly
 
 The kernel itself still only runs under QEMU (`cargo arm`, `cargo x86`).
 

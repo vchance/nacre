@@ -19,8 +19,7 @@ env:
 # The toolchain and targets come from rust-toolchain.toml, which rustup reads
 # on the first cargo call. The QEMU matrix (scripts/test-matrix.py) runs here on
 # Linux under TCG (the `matrix` job); the machines that need Apple's hypervisor
-# run only on a Mac. Miri and the fuzzers run nightly (nightly.yml), and Miri
-# only on the self-hosted `nacre-gmktec` runner.
+# run only on a Mac. Miri and the fuzzers run nightly (nightly.yml).
 #
 # cache-bin is off on every cache step: its clean-up deletes programs in
 # CARGO_HOME/bin, which on a self-hosted runner may be someone's own.
@@ -161,8 +160,7 @@ jobs:
             cargo clippy -p user --bins --target "$target" -- -A clippy::all -D clippy::undocumented_unsafe_blocks
           done
 
-  # Miri does not run on these runners (owner, 2026-12-14): see nightly.yml
-  # (the self-hosted nacre-gmktec runner) and scripts/miri.sh.
+  # Miri runs nightly, not here: see nightly.yml and scripts/miri.sh.
 
   # What boots the kernel binary. The x86 machines boot a GPT stick image that
   # the script writes itself (no disk tools); the firmware is edk2/OVMF. Under

@@ -19,18 +19,20 @@ does not merge as the protocol until the note is accepted. (Review of
 
 | What | Where | When |
 |---|---|---|
-| Host tests, loom, kernel builds, clippy safety lints | `ci.yml`, on the runner `RUNS_ON_SMALL__<login>` names (Ubicloud) | every push and pull request |
+| Host tests, loom, kernel builds, clippy safety lints | `ci.yml`, on the runner `RUNS_ON_SMALL__<login>` names (GitHub-hosted) | every push and pull request |
 | The QEMU matrix, `scripts/test-matrix.py --ci`, Linux, TCG | `ci.yml` job `matrix` | manual only (Actions tab) until the runner has QEMU, edk2 and dtc |
 | The QEMU matrix, all machines, with Apple's hypervisor | a Mac, by hand: `python3 scripts/test-matrix.py --jobs 3 --timeout 240` | before merging kernel changes |
-| Miri (`scripts/miri.sh --local`) | `nightly.yml`, self-hosted runner `["self-hosted","nacre-gmktec"]` only | nightly |
+| Miri (`scripts/miri.sh --local`) | `nightly.yml`, on the placement runner (GitHub-hosted) | nightly |
 | Fuzz targets, five minutes each | `nightly.yml`, the `RUNS_ON_SMALL` runner | nightly |
 
-**Miri never runs on Ubicloud or on GitHub-hosted runners** (owner rule). Do not
-add a Miri job to any workflow with another `runs-on`.
+Miri runs nightly on the placement runner, GitHub-hosted since the repository
+became public (owner, 2026-12-15; this withdraws the rule of 2026-12-14 that
+kept Miri off hosted runners). It takes hours: a hosted job may run 6 hours at
+most, and the workflow's timeout is just under that.
 
 If the repository variable `RUNS_ON_SMALL__<your login>` is not set, the first
 job of each workflow, `placement`, fails the run with a message. Set it to a JSON
-list of runner labels, for example `["ubicloud-standard-4"]`.
+list of runner labels, for example `["ubuntu-latest"]`.
 
 ### The matrix on Linux
 
@@ -48,13 +50,4 @@ A machine that fails only those is booted again alone, once, with nothing else
 running; a second failure fails it. A real regression fails both times; a
 loaded host does not.
 
-### One-time setup of the `nacre-gmktec` runner (owner)
-
-The nightly Miri job uses the runner's own homes, never `~/.cargo`, and installs
-nothing; it fails with these commands if they have not been run:
-
-    export RUSTUP_HOME=~/actions-runner-nacre/rustup CARGO_HOME=~/actions-runner-nacre/toolchain
-    rustup toolchain install nightly --profile minimal -c miri,rust-src
-    cargo install cargo-nextest --locked
-
-Steps on that runner that use `Swatinem/rust-cache` keep `cache-bin: false`.
+Steps that use `Swatinem/rust-cache` keep `cache-bin: false`, so the action never touches a binary directory that is not the job's own.
