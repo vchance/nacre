@@ -809,14 +809,14 @@ def check_services(text, machine, window):
 
 def check_large(text, cores, ram):
     """The `large` program (docs/limits.md 4.4 step 3): one memory object of a
-    quarter of the machine's free memory, made, mapped, shared, freed in
+    quarter of the machine's free memory (at most root's `LARGE_MOST`), made, mapped, shared, freed in
     steps while another thread runs, a domain ended holding it, its budget run
     to its edge and then destroyed with such an object mapped."""
     problems = []
     made = re.search(r"large: (\d+) pages \((\d+) MiB\) in one object: made in", text)
     # A quarter of what is free: at least a fifth of the RAM less what the
     # kernel and the firmware keep (`check_memory`), so 3 GiB of 16.
-    least = (ram - min(ram // 16, 256) - max(ram // 50, 80)) // 5
+    least = min((ram - min(ram // 16, 256) - max(ram // 50, 80)) // 5, 300_000 // 256)
     if not made or int(made.group(2)) < least:
         problems.append(f"no memory object of {least} MiB or more was made")
     # A second thread ran while the first was freeing: on another core it

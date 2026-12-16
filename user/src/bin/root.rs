@@ -235,7 +235,8 @@ fn stubborn(boot: &Boot) -> Result<(), &'static str> {
 }
 
 /// Starts `large` on a budget that pays for one object of a quarter of the
-/// machine's free memory and little more (`docs/limits.md` 4.4 step 3), waits
+/// machine's free memory, or of `LARGE_MOST` pages if that is less, and
+/// little more (`docs/limits.md` 4.4 step 3), waits
 /// while it makes, maps, shares and frees objects of that size, and then
 /// destroys the budget under it, with such an object mapped and two threads
 /// running: every page comes back.
@@ -244,8 +245,15 @@ fn large(boot: &Boot) -> Result<(), &'static str> {
     const LARGE_PATIENCE: u64 = 200_000_000_000;
     let report = create_endpoint(BUDGET).map_err(|_| "no endpoint")?;
     let answer = create_reply(BUDGET).map_err(|_| "no reply object")?;
+    /// The most pages of the object: 1.14 GiB, which is past what a tree of
+    /// two levels holds (260 608 pages), so a machine with 5 GiB or more has
+    /// a tree of three. Not more, because every page the kernel clears is a
+    /// page the host of an emulated machine must find, and the matrix runs
+    /// several machines at once: a quarter of 16 GiB each was more than a
+    /// 16 GiB host has. The kernel has no such limit; raise this to measure.
+    const LARGE_MOST: usize = 300_000;
     let before = left(BUDGET);
-    let pages = before / 4;
+    let pages = (before / 4).min(LARGE_MOST);
     let cost = abi::memory_cost(pages as u64).ok_or("too large")? as usize;
     // The program itself, and the page tables of two mappings of the object,
     // one of them in a child: one for every 512 pages and a few above.

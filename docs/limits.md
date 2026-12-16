@@ -513,10 +513,16 @@ of 8 entries, 2 pages mapped and 3 unmapped or freed a hold; and the `large`
 program on every machine of the matrix (below).
 
 **On the machines** (`user/src/bin/large.rs`, started by `root` on a budget
-that pays for one object of a quarter of the machine's free memory and the
-tables of two mappings of it; `scripts/test-matrix.py` `check_large`). On a
-16 GiB machine that is one object of 4 GiB, a tree of three levels; on the
-128 MiB machine, 25 MiB and two levels. The program makes the object, maps it
+that pays for one object of a quarter of the machine's free memory, at most
+300 000 pages, and the tables of two mappings of it; `scripts/test-matrix.py`
+`check_large`). On a machine with 5 GiB or more that is one object of 1.14
+GiB, a tree of three levels; on the 128 MiB machine, 25 MiB and two levels.
+The 300 000 are `root`'s (`LARGE_MOST`), not the kernel's: the object was a
+quarter of the machine, 4 GiB of 16, when the numbers below were taken, and
+the two 16 GiB machines passed so, alone. It is less in the matrix because
+every page the kernel clears is a page the host must find, and three
+emulated machines at once with 4 GiB each, twice over, was more than a 16
+GiB host had (it ran out of memory and the run was stopped). The program makes the object, maps it
 and writes a word to about 4 000 of its pages and reads them back; shares it
 with a child domain (a capability and a mapping); deletes its own
 capability, which unmaps it here in steps; is refused the same again (the
@@ -526,8 +532,39 @@ steps; deletes that, the last capability, with a second thread counting
 meanwhile; allocates and maps again and finds every page cleared; runs its
 budget to its edge (it is refused the same again, takes smaller and smaller
 objects until one page is refused); and is then destroyed with its budget,
-two threads running and 4 GiB mapped, after which `root` finds every page of
-the budget back.
+two threads running and the object mapped, after which `root` finds every
+page of the budget back.
+
+**Measured at L2 step 3** (2026-12-15). One object of a quarter of a 16 GiB
+machine (about 1 027 000 pages, 4 GiB, a tree of three levels), 4 cores,
+emulated without acceleration (QEMU TCG) with the debug kernel, each machine
+alone on the host; milliseconds on the guest's clock:
+
+| | arm `virt` | x86 `q35` |
+|---|---|---|
+| `ALLOCATE` (take and clear every page, 512 a hold) | 6 639 | 16 157 |
+| `MAP` (512 pages a hold) | 2 633 | 3 538 |
+| `DELETE` of the capability mapped through (unmap in steps) | 1 848 | 1 930 |
+| The child that held the last reference ends, mapped, to a new object of the same size made | 21 193 | 14 035 |
+| `DELETE` of the last capability (free in steps) | 1 290 | 1 079 |
+| `DESTROY` of the budget with the object mapped, to every page back | 7 494 | 5 535 |
+
+These are emulated times, good for their proportions and for showing that
+each call is cut (a second thread counted throughout): about 6 to 16
+microseconds a page to clear, 1 to 2 to free. They are not times of real
+hardware.
+
+*Not measured: the comparison with before.* The IPC round trip, `ALLOCATE`
+of 1 and of 512 pages, `DERIVE`/`MAP`/`DELETE` and `scale` were run before
+and after, alternating, but on a host other work kept at a load average of
+55 to over 500 throughout, and the runs differ more among themselves than
+between the two trees (host IPC bench: before 350 to 461 ns, median 365;
+after 328 to 486 ns, median 436; `scale` gave a sixth of its usual figures
+on both). No conclusion can be drawn from them and none is recorded; the
+comparison is owed on a quiet host. What changed on those paths is small
+and counted: `ALLOCATE` of 512 pages or fewer is still one hold and one
+list frame; `MAP` of 512 pages or fewer is one hold and records its
+progress in two more words; the paths of IPC are untouched.
 
 #### Step 2 as built (2026-12-15)
 
