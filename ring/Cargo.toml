@@ -3,6 +3,7 @@ name = "ring"
 version = "0.1.0"
 edition = "2024"
 description = "The shared-memory ring protocol of docs/ipc.md section 4.8, which builds for the host so cargo test can run it."
+license = "Apache-2.0"
 
 [dev-dependencies]
 proptest = "1"

@@ -3,6 +3,7 @@ name = "nacre-core"
 version = "0.1.0"
 edition = "2024"
 description = "The kernel's portable logic, which builds for the host so cargo test can run it."
+license = "Apache-2.0"
 
 [dependencies]
 abi = { path = "../abi" }

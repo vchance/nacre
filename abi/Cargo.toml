@@ -3,6 +3,7 @@ name = "abi"
 version = "0.1.0"
 edition = "2024"
 description = "The system-call interface between the kernel and programs: numbers, status codes, rights and message encoding. Both sides take it from here."
+license = "Apache-2.0"
 
 [lints.rust]
 unsafe_code = "forbid"

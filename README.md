@@ -342,3 +342,7 @@ typed at through its serial port: `help`, `run demo`, Ctrl-C against a program
 that keeps the console, `end`, `stats`, and running until there is no room.
 Some x86 machines are typed at through QEMU's PS/2 keyboard, one of them with no
 serial port, whose screen is read back.
+
+## Licence
+
+Apache License 2.0; see `LICENSE`.

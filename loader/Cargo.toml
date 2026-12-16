@@ -3,6 +3,7 @@ name = "loader"
 version = "0.1.0"
 edition = "2024"
 description = "Parses a program image and builds a child domain from it (docs/domains.md section 4)."
+license = "Apache-2.0"
 
 [dependencies]
 

@@ -3,6 +3,7 @@ name = "console"
 version = "0.1.0"
 edition = "2024"
 description = "The console protocol, line discipline, UART drivers and shell core (docs/terminal.md)."
+license = "Apache-2.0"
 
 [dependencies]
 abi = { path = "../abi" }
