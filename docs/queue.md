@@ -9,15 +9,22 @@ It is not accepted: `CONTRIBUTING.md` leaves that to the owner, after a reader
 who did not write this revision has read it. That read was made on 2026-12-16
 and changed sections 4, 5, 7 to 9, 11, 13, 15, 16, 18 and 19; what it found is
 in section 27, its questions in section 28 and its verdict in section 29.
+The owner decided those questions (12j) and asked for one more read, of the
+text that read had written. It was made on 2026-12-16 by a second reader and
+changed sections 5.2, 6.2, 7, 8, 11 to 13, 15, 16, 18.1, 19 and 21; it is the
+last part of section 27, questions 7 to 9 of section 28, and the verdict now
+in section 29.
 
 Where to look: section 26 lists each review item, whether the reviewer was
 right, and where the answer is. Section 27 is the review log. Section 28 has
-the questions for the owner: three decided (12i) and three open, from the
-read of 2026-12-16.
+the questions for the owner: six decided (12i, 12j) and three open, from the
+second read of 2026-12-16.
 
 Numbers marked *estimate* are derived, not measured. Facts about other systems
 carry a source in section 24 or **(unverified)**. Statements about this
-kernel's code were checked against `master` at `220bcc6` (ABI 3.2).
+kernel's code were checked against `master` at `220bcc6` (ABI 3.2), and those
+of sections 5.2, 8, 11, 13, 16 and 19 again at `4a2aa73` (ABI 3.3, with the
+DMA calls) by the second read.
 
 Words used: a **request** is one entry on the submission side, a
 **completion** one entry on the completion side, **ENTER** the one system call
@@ -89,7 +96,8 @@ uses it for one thing, section 13, and adds none.)
   (decision 12c.2). An event on another core marks a record under the lock of
   the object waited on and signals the queue's notification.
 - **A queue can cost other parties little.** At most one parked request a
-  queue on any one notification, one timer entry a queue, and a queue's own
+  queue on any one notification, at most 64 queue records on one notification
+  whoever's they are (P9), one timer entry a queue, and a queue's own
   notification wakes threads only (decision 12g.2). No request parks on a
   notification that an interrupt signals (decision 12i.3). Section 11.
 - Kernel memory for a queue is fixed when it is made and charged then. A
@@ -285,6 +293,27 @@ below uses the shared mark alone, so L3 does not disturb it.
   can reach and which a destroyer waits out (`allocate.rs`, "the `DESTROY`
   waits").
 
+  Made exact by the second read of 2026-12-16, three points. **Found** means
+  three tests, not two: the place holds a queue, of that generation, **whose
+  owner is this thread** (slot and generation, section 4). Generations are
+  32 bits from one counter and come round after 2^32 objects have been made
+  (`core/src/object.rs`, "until 2^32 have been made"), which a program can
+  bring about (*estimate*: 72 minutes at a microsecond an object) while it
+  keeps its own thread from running between two stretches; the owner test is what makes a place that then
+  holds another thread's queue answer `GONE` and not be entered. **Ended**
+  means the record is given back to the queue. Another party may *mark* a
+  live queue's record, and take from it what belongs to the object whose
+  list it is on, under that object's lock: a signal takes bits into it and
+  readies it (in a section, so at the same time as the owner's own
+  section: section 15 says which words that makes atomic); a notification
+  that goes readies it with `GONE`, and a `DESTROY` of a budget takes its
+  half-made frames, both in exclusive holds. None of them frees the record
+  or touches anything else of the queue but the ready word. And **the
+  frames so far** of a stepped `ALLOCATE`, which the call as built takes
+  out of `making` under that lock alone, with no section
+  (`allocate.rs`, step 1, "under that lock alone"), are for a record taken
+  out inside the stretch's section: the record is the queue's memory.
+
 **Proof.** Take any window use, in section S on core A. By A1, S saw `dead`
 clear. An exclusive hold cannot overlap S: an exclusive entry waits until
 every core's mark is idle, and a shared entry that sees the raised phase waits
@@ -328,7 +357,21 @@ So: `ENTER` looks the capability up once, in its first section, and the
 thread keeps the queue's `ObjectId` (weak, with its generation,
 `docs/locking.md` 3.8b). Each later section or hold finds the object by that
 id (one load more) and reads `dead`: rule A4. An id whose object has gone
-finds nothing and `ENTER` answers `GONE`. Deleting the capability during
+finds nothing and `ENTER` answers `GONE`. (That note says a look-up through
+a weak id with no count behind it is unsafe against a concurrent last
+release. Here the last release of a queue is exclusive and the look-up is
+in a section or a hold, so the two do not overlap; and a look-up of an id
+whose place is being filled again by a shared `CREATE` is the case
+`loom_a_stale_id_finds_nothing_while_its_place_is_filled_again` already
+checks.)
+
+The thread record holds two ids, not one (second read): the queue the
+thread **owns**, written by `QUEUE_CREATE` and cleared by the kill, which
+is what `QUEUE_CREATE` tests for `OCCUPIED` and what a stopping hold marks
+dead (its one store, section 13); and the queue it is **inside**, written
+by `ENTER`'s first stretch. They differ when the owner enters a dead queue
+to end its records after making another. Both are looked up with the three
+tests of A4. Deleting the capability during
 `ENTER` does not free the object under the owner because the deletion is
 itself the death of section 13: the capability stays *being deleted*, and
 keeps its reference, until the records are ended.
@@ -465,6 +508,7 @@ is not known until the first hold.
 | `WAIT` (once, or `MULTI`), `TIMEOUT` | parked | Q3 |
 | `SEND` with deadline 0 and `REPLY`, with capabilities, through `WIDE` entries; a domain's stepped end (limits L6) | | Q4 |
 | Never: `CALL`, `REPLY_RECEIVE` (owner decision); `RECEIVE` (section 18); `EXIT`, `THREAD_EXIT`; `VERSION`, `CLOCK`, `WRITE`, `DOMAIN_INFO`, the entropy and time calls (nothing to gain, or more result words than a completion has); `QUEUE_CREATE`, `ENTER` | | |
+| Not in this plan, and synchronous until a later note says otherwise (second read: the table did not say): `DEVICE_MEMORY`, `INTERRUPT_CREATE`, `PORTS_CREATE`, `INTERRUPT_BIND`, and the PCI and DMA calls of ABI 3.3 (48 to 55). An unknown code completes `INVALID`, so nothing is promised by leaving them out | | |
 
 **A request with steps left** goes one of two ways:
 
@@ -483,6 +527,14 @@ know they need steps they have begun.
 
 A parked request needs a record. On a queue with `f` = 0 it completes with
 `FULL`; with `f` > 0 and none free it waits, held.
+
+`TIMEOUT` takes its instant in `a5`, where every other request has its
+deadline, and completes **`OK`** when the instant has passed: the time
+coming is what was asked for, so a chain may begin with one. Cancelled, it
+completes `CANCELLED`. (Second read: no status was given. Question 9 of
+section 28; io_uring's timeout completes with an error code when it
+expires, which would break every chain behind it here **(unverified by this
+read: from memory of [2], not fetched)**.)
 
 A program can rely on this much and no more: a request without `LINK` *may*
 be overtaken by later ones; whether it is depends on records.
@@ -559,8 +611,8 @@ Statuses that are new or gain a meaning:
 
 | Status | Meaning here |
 |---|---|
-| `CANCELLED` (new; named in `docs/ipc.md` 4.4, absent from `abi` 3.2) | not run because an earlier request in the chain failed; or stopped by a cancel |
-| `FULL` | a parked request on a queue with `f` = 0 |
+| `CANCELLED` (new; named in `docs/ipc.md` 4.4, absent from `abi` 3.3) | not run because an earlier request in the chain failed; or stopped by a cancel |
+| `FULL` | a parked request on a queue with `f` = 0; a `WAIT` on a notification, or a `DESTROY` of a budget, that already has 64 queue records on its list (P9, section 11) |
 | `OCCUPIED` | a second parked `WAIT` on a notification this queue already waits on; a second in-flight `DESTROY` of a budget this queue is already destroying (section 11) |
 
 **Partial results.** What stopping early (cancel, the request's deadline)
@@ -625,6 +677,23 @@ notification (b), a section of its own, with the object's lock inside it.
 None touches the queue's kernel object outside one (A4, section 5.2). So a
 stretch is one section and then at most one hold or one more section.
 
+One request's call takes no hold of the world lock at all as built: an
+in-line `SIGNAL` holds its caller's table and nothing else (`Held::Fast`),
+and enters a section only if it finds queue waiters (section 11). So that A4
+holds for it, and for a request whose hold frees the queue (section 13, "the
+queue kills itself"): **the copy of a request that is run in line, and its
+status and result words until the next stretch's section writes them, are
+kept in the thread**, beside `Thread::work`, never in the queue's object.
+The count `reserved` (section 9) is raised in the section that copies the
+request. (Second read.)
+
+Between the section of step 1 and the hold of step 2 nothing is held, so a
+kill can come there. The request copied in step 1 was taken from a live
+queue; one run in line may still run (it is a call the program asked for,
+made with the capabilities it has now), one that needs a record does not,
+because taking the record is a touch of the object and finds `dead`. Either
+way no completion is written.
+
 A request **may be taken** when the tail is ahead of the head, no request is
 held, none is running in line, no chain is waiting at the head, and a
 completion place is free (section 9).
@@ -640,6 +709,7 @@ records for `CANCEL`.
 | completions between the caller's head and the tail ≥ `wait` | returns `OK` |
 | deadline is 0, and step 2 found only (d) or nothing | returns `OK` |
 | **nothing is in flight, nothing is held or running in line, and no request may be taken** | returns `OK`, whatever `wait` says (review Q6.1) |
+| **a `MULTI` record holds bits that cannot be written** (no place beyond the reservations, section 9), and step 2 found nothing | returns `OK`, whatever `wait` says: only the program, by collecting, can make the place. (Second read: otherwise a `wait` above `entries - reserved` with no deadline sleeps through every event of a `MULTI` wait, waking for each and writing none. It harmed only the owner. A once-only record's completion always has its reserved place and is not affected) |
 | the deadline has passed | returns `TIMED_OUT` |
 | step 2 found nothing and something is parked | **blocks**: a `WAIT` on the queue's notification for the queue's badge, with `ENTER`'s deadline |
 | otherwise | next stretch |
@@ -651,6 +721,22 @@ Otherwise a kill between the test and the wait finds no waiter to wake
 (section 13) and the owner sleeps on a dead queue, with deadline `NEVER` for
 ever. The locks inside that section are the notification's and the thread's,
 in today's order below the world lock.
+
+**A wake of a thread blocked in `ENTER` never answers the call** (second
+read). As built every wake writes the woken thread's result registers
+(`wake(t, values)`: the bits from a signal or an interrupt's delivery,
+`TIMED_OUT` from `timeout`, `GONE` from `destroy_object`), and the thread
+returns to its program. `ENTER`'s answer has three counters that only a
+stretch may read (A4), and a killed queue has records the owner is to end.
+So a thread that blocks in `ENTER` is marked so in its record, under the
+lock every wake already takes, and a wake of a thread so marked sets no
+register: it makes the thread runnable in the kernel, where its next
+stretch reads `dead`, the ready word and the clock, and answers. That holds
+for the badge, for `ENTER`'s own deadline, for a kill, and for an
+interrupt's delivery to a queue's own notification that an interrupt is
+also bound to (allowed, section 11). `THREAD_STOP` of such a thread is as
+built: the wait is ended quietly and the thread retired. The bits a wake
+hands such a thread are dropped; the ready word is what says what is ready.
 
 So `ENTER` blocks only while a parked request is in flight, which an event,
 that request's deadline or `ENTER`'s deadline ends. With nothing in flight it
@@ -788,16 +874,40 @@ chain or a loop. The rules:
 | Rule | Enforced |
 |---|---|
 | **P1.** At most one parked request a queue on any one notification. | when a `WAIT` is parked: the owner compares the notification's `ObjectId` (generation included, so a notification that went and another in its slot are not confused) against its own parked records (at most `f`, its own time, inside the section that parks: A4). A second completes `OCCUPIED`. A program that wants several masks submits one `WAIT` with their OR; a `MULTI` wait gathers bits in its record. |
-| **P2.** One timer entry a queue, whatever its requests' deadlines. | the queue keeps the earliest deadline of its records and arms one entry for it; the owner finds the next on its own time (at most `f` deadlines). |
+| **P2.** One timer entry a queue, whatever its requests' deadlines. | the queue keeps the earliest deadline of its records and arms one entry for it, from the owner's `ENTER`, on the core that runs it, under the owner's thread slot (below); the owner finds the next on its own time (at most `f` deadlines). |
 | **P3.** A notification is the own notification of at most one queue. | `QUEUE_CREATE`: `OCCUPIED`. |
 | **P4.** No parked request waits on a notification that is a queue's own; a queue's own notification wakes threads only. | parking on one: completion `INVALID`. `QUEUE_CREATE` naming a notification that has parked requests: `INVALID`. Two counts in the notification, under its lock. |
 | **P5.** At most one in-flight `DESTROY` a queue on any one budget. | as P1: `OCCUPIED`. |
 | **P6.** A record is found from what it depends on by a list through the record, never by a scan of threads or of records. | below. |
 | **P7.** A walk takes at most 64 entries a hold today; limits L4 makes each resumable with a fixed number a hold, records included. | below, and `docs/limits.md` section 6. The signal's steps 2 to 4 are one section, so L4's number must bound the **section**, not only each hold: a resumable walk leaves the section between batches and begins step 2 again (look-up included) for the next. |
 | **P8.** No parked request waits on a notification that an interrupt signals, and no interrupt is bound to a notification that has parked requests (decision 12i.3). | parking a `WAIT` on a notification that an interrupt is bound to: completion `INVALID`. `INTERRUPT_BIND` naming a notification that has parked requests: `INVALID`, and nothing is changed (the status P4 uses for the same kind of refusal; `abi::status::INVALID`, "an argument the kernel does not accept"). A third count in the notification, beside P4's two and under the same lock: how many interrupts are bound to it. `INTERRUPT_BIND` (exclusive, as built) tests the count of parked requests and raises the count of bindings in one hold of the notification's lock, before the binding is put on the line; every path that removes a binding (a new `INTERRUPT_BIND` of the line, the interrupt capability going, the notification or the interrupt destroyed: `core/src/scheduler/devices.rs`, `teardown.rs`) lowers it after the binding is off the line. Parking tests it under the same lock that links the record. |
+| **P9** (added by the second read of 2026-12-16; question 7 of section 28). At most 64 queue records on any one notification's list, and at most 64 on any one budget's list of those destroying it, whoever's queues they are, live or dead. 64 is the thread table's size today and becomes L4's fixed number. | the count P4 already keeps in the notification, and one like it in the budget, tested under the lock that links the record: a `WAIT` or a `DESTROY` that would be the 65th completes `FULL`. Live queues cannot reach it (one a thread, one record each: P1, P5), so a live queue meets `FULL` only where dead queues' records have filled the list. |
 
 Since a thread has one queue, P1 to P5 mean: **on any one object, a thread
-brings at most its own wait and one record of its queue.** P8 means: **an
+brings at most its own wait and one record of its live queue.**
+
+**Why P9, which P1 to P5 do not give.** They are rules a queue, and they
+bound an object's list only through "one live queue a thread". But a dead
+queue's records stay on their lists until somebody ends them (section 13: a
+kill is one store), a thread whose queue is dead may make another (section
+4), and a new thread may take the slot of one that ended. So one program
+that holds `WAIT` on X could make a queue, park a `WAIT` on X, kill the
+queue by deleting the capability its memory was named through, keep the
+queue's capability, and do it again: one record on X for every queue it
+can pay for (*estimate*: three pages each). Every signal of X, in somebody else's call,
+would then walk them all in one section with interrupts masked, X's
+destruction and a `REVOKE` reaching X would walk them in one exclusive
+hold, and "64 queue records" in every row of section 19 would be a number
+the hostile party chooses. The same holds for the list of those destroying
+a budget, walked by the budget's last step. With P9 the rows are true as
+written. What P9 costs: a program with `WAIT` on X can fill X's 64 places
+with dead queues' records and so make other queues' `WAIT`s on X complete
+`FULL` (their threads can still wait synchronously). That is the nuisance
+section 13 already allows such a program against `QUEUE_CREATE` and
+`INTERRUPT_BIND`, and the holder of X ends it the same way: revoking the
+capability the records were parked through unlinks them, by its id.
+
+P8 means: **an
 interrupt's delivery meets thread waiters only, as today, and is not changed
 by this note.** A queue's own notification may have interrupts bound to it
 (section 20's driver waits there for its interrupt, its doorbells and the
@@ -907,9 +1017,43 @@ entry a stale entry is harmless, and as built nothing has to be unlinked
 from another core's timer queue when a queue goes. (When L4 makes the timer
 queue a tree through the records, the node is unlinked before the queue is
 freed, `docs/limits.md` section 6; the expiry still carries the id, not the
-node, out of the timer lock.) "One entry a queue" (P2) is then, as
-for a thread today, one entry a queue **on each core its owner blocked on**;
-a core's pass is still bounded by the count of threads and queues.
+node, out of the timer lock.)
+
+**The entry is kept under the owner's thread slot, not under the queue**
+(second read). A core's timer queue as built is an array of one entry a
+thread slot, and stays within it because a new entry replaces the slot's
+old one (`Queue::insert`; its assertion is "more entries than threads").
+Entries kept by queue id would have no such bound: a queue that goes
+leaves its entry behind until it is due, which may be never, and a thread
+can make queue after queue, so the array would overflow (a kernel panic a
+program can cause) and L4's tree would grow without limit. So an entry has
+a kind (thread or queue) and a slot, and an insert replaces the entry of
+the same kind and slot. The queue's entry sits under its owner's slot and
+carries the queue's id for the look-up. That replaces only what may be
+replaced: a slot's live queue is one (section 4), and whatever else that
+slot armed belongs to a queue that is dead. "One entry a queue" (P2) is
+then one entry a thread slot **on each core its owner armed one on**, the
+array is twice the thread table, and a core's pass is bounded by twice the
+count of threads. Only the owner arms it, from `ENTER`, on the core it runs
+on, which is the rule the queue already has ("only the core itself
+inserts", `Timers::earliest`); it does so before the section in which it
+may block, so an expiry either finds the ready word swapped and signals,
+or its `TIMER` is in the word the owner swaps.
+
+An id that outlived its queue and meets, after 2^32 objects, another queue
+of the same generation in its place sets `TIMER` and the badge of a queue
+that asked for neither: one empty `ENTER` for its owner, as for any badge
+left over. Nothing else is reached through the id.
+
+**The check that ends a run in which nothing can happen** must learn of
+this entry. `end_if_stuck` asks `has_deadlines`, which is a scan of
+`Thread::timed`. An owner blocked with no deadline of its own (in `ENTER`
+with `NEVER`, or in a synchronous `WAIT` on the queue's notification)
+whose queue has a `TIMEOUT` parked is waiting for something that will
+come, and as built the check would call it stuck and end every domain. So
+the owner's record gets a second flag beside `timed`, which `has_deadlines`
+reads too: set while its live queue has an entry armed, cleared by the
+stretch that finds nothing left with a deadline, and by the kill.
 
 **Where a section may be entered from.** The world lock's shared entry is
 "on the caller's own core, which must be in none" (`WorldLock::shared`), and
@@ -923,7 +1067,17 @@ the line or lets the run loop see the time, `kernel/src/irq.rs`,
 (`devices.rs`), under which a shared entry would be a rank violation and a
 deadlock against `INTERRUPT_BIND`. This was the second revision's open point
 "a section entered from an interrupt's delivery"; P8 removes the case, and
-the model below covers what is left.
+the models below cover what is left.
+
+A fourth signaller is coming and is not on `master` (second read, from
+`docs/realtime.md` only; the code is on a branch and was not read): a
+reservation's **overrun notification**, signalled by the kernel, and
+replenishment times as a further kind of entry in the per-core timer queue.
+Whichever of the two works merges second must say which rule its signal
+takes: made from the run loop holding nothing, entering a section as the
+timer entry above does; or its notification closed to parked requests, as
+P8 closes an interrupt's. And the timer array's size is then threads,
+queues and contexts. Neither is decided here.
 
 **What the bounds become** is the table of section 19. In short: no hold
 grows, and two rows (a signal; deadlines falling due) go from "64 waiters" to
@@ -934,28 +1088,57 @@ queue. An interrupt's delivery stays at 64 (P8).
 notification loses wake-ups to it. It harms itself only; the library gives a
 queue a notification, or a bit, of its own.
 
-**The model that is owed** (sketch; loom, in the manner of
-`loom_the_lock_*`, with the real `WorldLock`, real ranks and two cores):
+**The models that are owed** (loom, in the manner of `loom_the_lock_*`,
+with the real `WorldLock` and the real ranks; rewritten by the second read
+of 2026-12-16, which judged the first sketch incomplete: it had a signaller,
+a killer and a timer but **no owner**, so the edge, the sleep, the owner's
+unlocked read of a record and the stale id inside `ENTER` were in no model).
 
-- *Objects:* a queue slot and a notification slot, each with a generation
-  and a `freed` flag that panics on any access after it is set; a table
-  lock; a timer queue lock; X's lock.
-- *Thread A, the signaller:* table, X's lock, sees a queue waiter, lets both
-  go; `shared(0)`; table; look-up by generation; X's lock; ready the record;
-  unlock; signal the noted queue's notification; leave.
-- *Thread B, the killer:* `exclusive()` with the table, as `lock_slow`: set
-  `dead`, unlink the record under X's lock, free the queue and its
-  notification, put a new notification of the next generation in the slot.
-- *Thread C, in a second model, the timer:* pop the entry under the timer
-  lock; unlock; `shared(0)`; look the queue up; OR; signal; leave.
-- *Must hold in every interleaving:* no access to a freed object; no signal
-  reaches the new notification; the record is readied by A or unlinked by B
-  and never both; no deadlock (loom reports one).
-- *Must fail when broken, one model each:* A enters the section while still
-  holding the table (deadlock with B); C ORs before it enters the section
-  (access after free); A notes a dead queue (signal to the new
-  notification); the look-up in step 2 left out (X's lock taken on another
-  object's slot).
+*What every model is built from.* A place for a queue and a place for a
+notification, each with a generation, a kind, and a `freed` flag that panics
+on any access after it is set. The queue: `dead` and the ready word as
+atomics, an owner id, the id of its own notification N. One record R: its
+state word an atomic, its bits in a loom `UnsafeCell`, so that two accesses
+not ordered by a lock or by the state word are reported. Notification X:
+its lock, its bits, a thread-waiter flag, a list of at most one record, the
+count of P4. N the same with no list. A table lock with one slot that names
+X by place and generation. A timer lock over a two-entry array keyed by kind
+and slot. Each loom thread is a core with its own mark.
+
+| Model | Threads | Must hold in every interleaving |
+|---|---|---|
+| **M1. The retry against a kill.** | **A**, a signaller: table, X's lock, sees the count, changes nothing, lets both go; `shared`; table; look the slot up again by generation; X's lock; OR the bits; wake the thread waiter; for R, if its queue is not `dead`: write the bits, store the state `READY`, unlink, OR the ready word, note the queue; unlock X; let the table go; for the noted queue lock N and set its badge; leave. **B**, a killer, in three variants: `exclusive` with the table as `lock_slow` takes it, then (i) set `dead`, unlink R under X's lock, free the queue and N, put a notification of the next generation in N's place; (ii) remove A's capability and put another notification in X's slot; (iii) set `dead` only (a stopping hold) and leave R linked. | No access to a freed object. No bit and no badge reaches the notification that took N's place, or the one in X's slot after (ii): A answers `NO_CAPABILITY` there, having set nothing. R is readied by A or unlinked by B, never both. In (iii) A passes R over and signals nothing. No deadlock. |
+| **M2. The edge and the sleep.** | **A** as in M1 from `shared` on. **O**, the owner, one stretch and then the block: `shared`; find the queue by place, generation and owner; read `dead`; swap the ready word to zero; if it was not zero, load R's state, and if `READY` read its bits and count one completion; else lock N, and if the badge is set take it and go round again, otherwise queue itself and leave the section asleep. Woken, it goes round again. A second variant adds **A'**, readying a second record on a second notification. | O counts exactly one completion for each record readied and ends awake: no interleaving leaves O asleep with a record `READY` (loom reports it as a deadlock). N's badge is set at most once for each swap. No unordered access to a record's bits. |
+| **M3. The owner going to sleep against a kill.** | **O** as in M2. **B**: `exclusive`; set `dead`; if O is queued on N, end its wait and make it runnable (the kernel wake of section 8, which answers nothing). | O ends awake having read `dead` set, and answers `GONE`. |
+| **M4. The timer.** | **C**, a core's expiry: timer lock; pop the entry; unlock; `shared`; find the queue by the entry's id, with kind; if there is none or it is `dead`, leave; OR `TIMER` into the ready word; if it was zero, lock N and set the badge; leave. **O**: insert the entry under the timer lock (its own core's); then as in M2, treating `TIMER` as "look at the clock". **B** as M1 (i), in a second variant putting **another owner's queue with the same generation** in the queue's place (the counter come round). | No access to a freed object. O is never asleep after C has run, unless B ran. In the second variant C's worst is `TIMER` and a badge for the new queue; and an O that resumes with the old id finds the owner test fail and answers `GONE` without reading or writing the new queue. |
+| **M5. A cancel against the event.** | **A** as in M2. **O**: `shared`; X's lock; if R is linked, unlink it and count `CANCELLED`; else leave it for the collection of M2. | Exactly one of "completed with its bits" and "`CANCELLED`" is counted. (This is section 22's "cancel against the event"; it shares M2's objects, so it is built with them.) |
+
+*Must fail when broken, one model each, or the model proves nothing:*
+
+- M1: A enters the section still holding the table (deadlock with B). A ORs
+  the bits in its first pass, before letting go (after (ii) a bit is set
+  through a capability that has gone). The second look-up left out (X's
+  lock taken on another object's slot). A notes a dead queue (a badge for
+  the notification in N's place). A signals N while it still holds X's lock
+  (the rank checker: two IPC object locks).
+- M2: A signals N and then ORs the ready word (O sleeps with a record
+  `READY`). O queues itself in a section after the one that swapped (the
+  same). R's state a plain word (an unordered access). O reads R's bits
+  before it loads the state (the same). A ORs the ready word without the
+  test for zero and signals every time (the count of badges).
+- M3: O reads `dead` in one section and queues itself in the next (O asleep
+  for ever). B sets the badge in place of waking the thread, with a second
+  waiter on N that takes it (the same).
+- M4: C ORs the ready word under the timer lock, before the section (access
+  after free). The look-up without the kind (a notification's word ORed).
+  The owner test left out of O's look-up (O writes another thread's queue).
+  O arms its entry after the section in which it blocked (asleep past its
+  deadline).
+
+Not for loom, a host test of `timer.rs`: a thread's entry and its queue's
+under one slot both stay; a second queue entry of that slot replaces the
+first; 64 threads each with a queue fill the array of 128 and a 129th
+insert cannot be made to happen.
 
 **Tests.** Loom: two queues each asked to wait on the other's notification
 (the second is refused; with the check removed the model must loop, which
@@ -963,13 +1146,19 @@ shows the check is what stops it); a signal against the owner going to sleep
 in `ENTER`; a signal's step 3 against the queue's deletion on another core;
 the rank checker panics on two IPC object locks. Host: a notification with 64
 thread waiters and 64 queue waiters, counting entries walked a hold and in
-all; `OCCUPIED` and `INVALID` for each of P1, P3, P4, P5; P8 both ways
+all; `OCCUPIED` and `INVALID` for each of P1, P3, P4, P5; P9 (64 dead queues each with a
+record on one notification: the 65th `WAIT` there completes `FULL`, a signal
+walks 64 records, and revoking the capability they were parked through
+empties the list; the same for a budget's destroyers); P8 both ways
 (a `WAIT` parked on a notification with an interrupt bound completes
 `INVALID`; `INTERRUPT_BIND` to one with a parked request answers `INVALID`
 and leaves the line as it was; after the binding goes, parking works again),
 and an interrupt's delivery to a notification with 64 thread waiters walks
 64 entries and takes no shared mark; 256 `TIMEOUT`s on one instant put one
-entry in the timer queue.
+entry in the timer queue; a thread that makes and kills 1 000 queues, each
+with a `TIMEOUT` a year away, leaves one entry a core; a program whose only
+thread sleeps in `ENTER` with no deadline behind a parked `TIMEOUT` is not
+ended as stuck, and is woken by it.
 
 ## 12. Cancellation and deadlines
 
@@ -1057,6 +1246,19 @@ lock; a half-made `ALLOCATE` is dropped as a `DESTROY` step drops one today
 512 pages a step, so it may take several; `DESTROY`, `REVOKE` and `DELETE`
 records are simply let go (their work has no cursor and anyone may carry on).
 
+One record cannot be ended by another party at once (second read): that of
+an `ALLOCATE` whose chunk the owner's core is zeroing at that moment, with
+no lock (A4's one exception). It is marked, as `cancel_allocation` marks a
+thread's today, and the other party goes on to the next record. The owner's
+core comes out of the zeroing into its step 3, finds the queue by id (it is
+there: that record is in flight, so nothing has freed it), sees the mark,
+frees its frames and gives the record back, in that step's hold. A `DESTROY`
+of the queue's budget, and a deleter, wait for that one step and for nothing
+else of the owner: at most one chunk's zeroing on a core that has its
+interrupts masked, as a `DESTROY` waits today (`docs/realtime.md` section
+7). "Does not wait for the owner" in sections 5.2 and 16 means: for no
+stretch, and never for the owner to be scheduled.
+
 **Who ends the records.**
 
 | When the queue dies its owner is | Records are ended by |
@@ -1107,6 +1309,14 @@ steps.
   call does (`docs/teardown.md`): everything that can be done without the
   caller first, its own queue's records among that, then the last of it in
   one go, and the thread is gone.
+  A `DELETE` of the queue's own last capability that got a record (second
+  read) is let go with the other records when the owner ends them: then
+  nobody is deleting, the capability stays *being deleted* with its
+  reference, and the queue is ended but not freed. That is section 7's row
+  for a `DELETE` stopped early, and the same remedy: the program deletes the
+  slot again, by a call, after `GONE`; or its domain's end does. With no
+  record free the `DELETE` runs in line, in steps, and is itself the deleter
+  to the end.
 - **The owner ends on a path that is one hold** (`THREAD_STOP`, `EXIT`, a
   fault, a domain's end, which stops 64 threads in one hold). The hold sets
   `dead`: one store a thread. `stop_thread` already takes the thread off
@@ -1128,8 +1338,15 @@ records stay on their lists, one a notification (P1), until then; a signal
 walks past them (section 11, step 2) and they still count for P4 and P8, so
 a notification stays closed to `QUEUE_CREATE` and `INTERRUPT_BIND` until the
 dead queue's capability is deleted. That is a nuisance one program can keep
-up against a notification it holds `WAIT` on, and no more than a live parked
-request does.
+up against a notification it holds `WAIT` on. The second revision's "and no
+more than a live parked request does" was wrong (second read): live records
+are one a thread, dead queues are as many as a program pays for, and each
+may leave a record on the same notification. P9 (section 11) is what holds
+them to 64 there; within that they can fill the list, which the holder of
+the notification undoes by revoking the capability they were parked
+through. The same for a dead queue's `DESTROY` record on a budget. A dead
+queue's notification likewise stays "some queue's own" (P3) until the last
+step lets it go, except for cause (4), where the kill does.
 
 **Tests.** Each cause against each owner state, in the model test; a batch
 whose request deletes the queue; one whose `REVOKE` reaches the queue's
@@ -1202,6 +1419,21 @@ object's lock, unlinked it, and
 then ORed the ready word, which the owner's swap reads. A `MULTI` record
 stays linked, so the owner takes the notification's lock to take its bits.
 
+That argument orders the owner only after records readied **before** its
+swap (second read). The ready word is one word for up to 256 records, so
+after the swap the owner looks at every parked record's state, and a signal
+in a section of its own on another core may be readying a different record
+at that moment: its OR comes later, and two sections exclude nothing. So
+**a record's state is an atomic word**: the event's path writes the bits,
+then stores the state with release, under the object's lock; the owner
+loads it with acquire and reads the bits only if it says ready. A record
+the owner finds still parked is either readied later, with an OR that finds
+the word zero or not and a signal accordingly, so nothing is lost; or was
+ready and is collected one swap early, and the signal that follows costs
+one empty `ENTER`. The owner's other scans (P1, P5, P2's deadlines, the
+tags) read words only the owner writes. Model M2 of section 11 fails if the
+state is a plain word.
+
 **Each request takes what its call takes**, in the mode its call uses: shared
 for `ALLOCATE`, `CREATE` and `SPLIT` (`docs/locking.md` 3.9), exclusive for
 the rest until they are converted. A hold is for one request or one step and
@@ -1228,13 +1460,15 @@ business (decision 12a.5).
 | A huge batch monopolises a core | Every request and step ends a stretch; the time is the caller's, charged and throttled with its reservation. |
 | Many queued long operations exhaust kernel memory | Fixed at creation (section 9). |
 | A batch of exclusive requests hammers the world lock | About as fast as a loop of calls can. Exclusive entry is fair and the bound per hold is unchanged. Each stretch adds one shared entry, which waits at most one exclusive hold. |
-| Parked requests slow other parties' signals, interrupts and timers | One record a queue a notification, one timer entry a queue, none on a notification an interrupt signals (section 11). The bounds are in section 19 and are not "a constant", as the first revision claimed. |
+| Parked requests slow other parties' signals, interrupts and timers | One record a queue a notification and 64 records a notification in all, dead queues' included (P9), one timer entry a thread slot a core, none on a notification an interrupt signals (section 11). The bounds are in section 19 and are not "a constant", as the first revision claimed. |
 | A flood of signals at a `MULTI` wait | Bits are ORed into the record; one signal of the queue's notification per collection. |
 | Completion array full | Requests are not taken. The program stalls itself only. |
 | Device memory as queue memory | Refused at creation. |
-| A device does DMA into the queue's pages (`docs/iommu.md`) | Only if a domain mapped the memory object into the device's DMA space, which is a mapping made through a capability to it: the same case as another domain writing the arrays. Requests are still copied once; completions may be overwritten, which the kernel never reads. The DMA mapping is a mapping record of its own and is removed by the paths that remove mappings; the queue's death neither needs nor does anything to it. On a machine with no IOMMU a driver can reach every frame and the queue is no more exposed than the rest (`docs/iommu.md`). |
+| A device does DMA into the queue's pages (`docs/iommu.md`) | Only if a domain mapped the memory object into the device's DMA space, which is a mapping made through a capability to it: the same case as another domain writing the arrays. Requests are still copied once; completions may be overwritten, which the kernel never reads. As built (ABI 3.3, checked by the second read) the device's view is a **window** of a DMA space, not a record of `records.rs`: it holds its own reference to the memory object, is found by `Dma::window_of`, and goes by `DMA_UNMAP`, the space's end, or `destroy_object`, which removes the object's mappings first (the queue's use record is one of those and kills the queue), then its windows one a step, each after the IOMMU has confirmed the invalidation. So the queue's death neither needs nor does anything to a window, and a window never keeps a dead queue's frames from being the object's own: A3 is about the object's life, which the window's reference only lengthens. On a machine with no IOMMU a driver can reach every frame and the queue is no more exposed than the rest (`docs/iommu.md`). |
 | The capability to the queue's notification is revoked | The queue dies (section 13, cause 4): it cannot go on setting its badge. |
-| A `DESTROY` of the queue's budget while the owner will not run | The `DESTROY` ends the records and frees the object itself; it does not wait for the owner (5.2, 13). |
+| A `DESTROY` of the queue's budget while the owner will not run | The `DESTROY` ends the records and frees the object itself; it does not wait for the owner to be scheduled, only, as today, for a core that is zeroing one chunk (5.2, 13). |
+| A program holds its own thread inside `ENTER` while the generation counter comes round | The owner test of A4 (5.2): the stale id finds another thread's queue, is refused, and `ENTER` answers `GONE`. |
+| Dead queues piled on one notification, or queues made and killed to fill a core's timer queue | P9; the timer entry is one a thread slot a core (section 11). |
 | Window abuse | Per core, interrupts masked, local invalidation only. |
 
 ## 17. Speculation
@@ -1279,7 +1513,7 @@ The rule: **the fast path does not learn that queues exist.**
 
 **`BIND`.** The reviewer is right: the first revision relied on a server
 blocking in `RECEIVE` with the queue's notification bound, and `BIND` is
-specified (`docs/ipc.md` 4.4 and 4.7) but not in `abi` 3.2 and in no stage.
+specified (`docs/ipc.md` 4.4 and 4.7) but not in `abi` 3.3 and in no stage.
 
 - It is now stage **QB**, before Q3 (section 23): `BIND` as `docs/ipc.md`
   4.4 gives it. Since the queue signals its notification by an ordinary
@@ -1326,7 +1560,8 @@ thread has the id of the notification bound to it, in its record.
   **without waking it**. If that succeeded: take N's lock, then T's record
   (object, then thread: the order of every wake-up); if the record is still
   that thread (generation), take all N's bits and wake T with `OK`,
-  `NOTIFIED` and the bits.
+  `NOTIFIED` and the bits, **whatever the bits are by then, none included**
+  (second read; below).
 - **B4. The gap.** Between the unlink and the wake T waits nowhere, for two
   lock holds of a core that is in the kernel with interrupts masked. In it
   T's deadline finds no wait and does nothing; a `THREAD_STOP` finds no wait
@@ -1340,12 +1575,22 @@ thread has the id of the notification bound to it, in its record.
 writes its wait, then reads the bits; each write and read is under a lock (N's
 for the bits, E's and the thread's link for the wait), so one of the two
 sees the other. If both do, both call `cancel` on the same wait, which ends
-a wait once; the winner delivers. *The bits are never zero at delivery:* a
-wait has one winner, and by B1 only winners and T take bits. If a later
-change lets anyone else take them, the answer must be `NOTIFIED` with no
-bits, never a thread left in the gap. *Locks:* E, N, E, N on the receiving
+a wait once; the winner delivers. *The bits may be zero at delivery*
+(second read; the re-read said "never", by "a wait has one winner"). One
+wait has one winner, but a slow signaller ends **whichever** wait T is in
+when its `cancel` runs: S1 and S2 both remember T; S1 ends T's wait, takes
+every bit, S2's among them, and wakes T; T returns, calls `RECEIVE` again,
+sees no bit and queues; S2's `cancel`, with no epoch to name the wait it
+meant, ends this new wait and finds no bit under N's lock. If B3 woke only
+on bits, T would be left in the gap for ever, waiting nowhere. So after a
+successful unlink the signaller always wakes, and `NOTIFIED` with no bits
+is an answer a program must expect. (The alternative, reading the wait's
+epoch with `bound` under N's lock and passing it to `cancel`, fails when T
+has not queued yet. `BIND`'s own note decides; 12j.6.) *Locks:* E, N, E, N on the receiving
 side and N, E, N on the signalling side, never two at once. An interrupt's
-delivery holds its line's lock throughout, which ranks above both. A queue's
+delivery holds its line's lock throughout, which is taken before both
+(`rank::INTERRUPT` is below `rank::OBJECT`; the re-read said "ranks above",
+which in `sync.rs`'s sense would forbid it). A queue's
 step 3 does B3 inside its section. *Cost:* a signal to a bound notification
 is one endpoint hold and one notification hold more; section 19's row for a
 signal's step 3 becomes "each its own hold, and for a bound owner one
@@ -1397,8 +1642,9 @@ not edited by this note; the stage that builds each part edits its rows.
 | `DEVICE_MEMORY`, ports, `settle`, shootdown wait, the kernel log, `WRITE`, the screen | | **unchanged** |
 | The IPC path: a signal | one message; 64 waiters | first hold **unchanged** (64 thread waiters). Then, only if queue records wait there: a section in which at most 64 records are readied in a second hold of the same lock, and at most 64 queues' notifications signalled, each its own hold. Every thread is on one list only, so in all **at most one entry a thread and one a queue: 128, where it was 64**. The section may first wait for one exclusive hold |
 | A device interrupt's delivery | a line, a notification; 64 waiters | **unchanged: 64 entries.** No queue record waits on a notification that an interrupt signals (P8, decision 12i.3), so the delivery walks thread waiters only and enters no section. `INTERRUPT_BIND` gains one test and one count under the notification's lock |
-| Deadlines falling due | 64 entries, one after another | **at most 64 entries a pass**, threads' first; a queue has one entry (P2), so 128 can be due; the rest are taken by the next timer interrupt, armed at once. A queue's entry costs a section (which may first wait for one exclusive hold), a look-up, one OR and one signal (11) |
-| Idle core finding nothing can run | 64 threads, 32 lines | **unchanged**: a thread blocked in `ENTER` is a notification's waiter with or without a deadline, which the check already understands |
+| Deadlines falling due | 64 entries, one after another | **at most 64 entries a pass**, threads' first; a thread slot has one entry for its queue beside its own (P2, section 11), so 128 can be due and the core's array is 128; the rest are taken by the next timer interrupt, armed at once. A queue's entry costs a section (which may first wait for one exclusive hold), a look-up, one OR and one signal (11) |
+| Idle core finding nothing can run | 64 threads, 32 lines | the same scan, **with one flag more a thread** (second read; the re-read had "unchanged"): a thread blocked in `ENTER` is a notification's waiter, which the check understands, but a deadline of its queue's parked requests is not a deadline of the thread, and without the flag of section 11 a program asleep behind a `TIMEOUT` is ended as stuck |
+| `DMA_MAP`, `DMA_UNMAP`, `DMA_ATTACH`, a function, a window's memory or a DMA space going (ABI 3.3; a row `docs/realtime.md` gained after the re-read) | global, and the IOMMU's own | **unchanged**: none is a request (6.2). A window on a queue's memory holds its own reference and is no business of the queue's (16) |
 | Boot and the end of the run | everything | **unchanged** |
 
 New rows, for `ENTER` itself:
@@ -1425,7 +1671,9 @@ New rows, for `ENTER` itself:
 - **Two rows double in entries**, from 64 to 64 + 64: a signal, and
   deadlines falling due (and with the first a notification's destruction and
   a revoked capability to one). That is the price of letting each thread
-  bring one record beside itself. It is paid only on notifications that queue
+  bring one record beside itself. The second 64 is a count the kernel
+  enforces (P9, and the timer entry's slot), not a consequence of "one
+  queue a thread": dead queues are not one a thread. It is paid only on notifications that queue
   records wait on. **An interrupt's delivery is not among them**: it stays at
   64 entries (P8; decision 12i.3 took the recommendation of question 3).
 - **The stretch with interrupts masked** for those two rows is the 128 entries,
@@ -1481,7 +1729,8 @@ completions; and, for runtimes, the raw queue with tags. The second is how
 
 ## 21. Migration and versioning
 
-- **A feature bit**, `feature::QUEUE` (256, the next free after `WALL_CLOCK`),
+- **A feature bit**, `feature::QUEUE` (512, the next free after `DMA`, which
+  took 256 in ABI 3.3),
   in `VERSION`; a minor version of the ABI for each stage that adds requests.
   `QUEUE_CREATE` takes the layout version (1) in its geometry word.
 - **Stable interface:** the `user` library (decision 12a.2). Operation codes
@@ -1550,7 +1799,7 @@ starts until this note is accepted.
 | Q1 | **The in-line queue.** `core/src/batch.rs`; the object and its use record; `QUEUE_CREATE` (only `f` = 0); `ENTER` with sections and window slot 1 (5.2); copy-then-validate; every operation of the first three rows of 6.2, the long ones in line, in steps, through `Thread::work`; `LINK` (no chain can wait yet), `QUIET`; death by every cause, with no records to end; `abi::batch`; the `user` batch builder; `spawn` through it; the measurements | Q0 | 900 + 1 000; `abi` 120; `user` 350 |
 | Q2 | **Records and stepped requests.** The record type, measured (section 9); `Work` and `Making` moved into it, for threads and queues alike; the budget's two lists in place of the scans of threads; `ALLOCATE`, `DESTROY`, `REVOKE`, `MAP`, `MAP_INTO`, `DELETE` and the freeing steps interleaved; the waiting chain; `CANCEL` and `CANCEL_ALL`; request deadlines checked at steps; ending records in steps (13) | Q1. No longer waits for limits L2, which is built: the stepped calls exist in the thread form, and moving them is this stage's largest part | 1 400 + 1 300 |
 | QB | `BIND`, as `docs/ipc.md` 4.4, after its lock protocol is written into `docs/ipc.md` 4.13 (a proposal and what it lacks: section 18.1) | independent of Q1 and Q2 | 250 + 350 |
-| Q3 | **Parked requests.** First the loom model of section 11 ("the model that is owed"), passing and failing where it says; then the second waiter list of a notification and the signal's steps 2 and 3; rules P1 to P5; the queue's timer entry; blocking in `ENTER`; `WAIT`, `MULTI`, `TIMEOUT` | Q2; limits L4 with the paragraph added to `docs/limits.md` section 6 by this revision (waiter and timer entries of two kinds); QB for servers that block in `RECEIVE` | 700 + 900 |
+| Q3 | **Parked requests.** First the loom models M1 to M5 of section 11 ("the models that are owed"), passing and failing where it says; then the second waiter list of a notification and the signal's steps 2 and 3; rules P1 to P5, P8 and P9; the queue's timer entry, by thread slot, and the flag for `has_deadlines`; blocking in `ENTER`; `WAIT`, `MULTI`, `TIMEOUT` | Q2; limits L4 with the paragraph added to `docs/limits.md` section 6 by this revision (waiter and timer entries of two kinds); QB for servers that block in `RECEIVE` | 700 + 900 |
 | Q4 | `WIDE` entries; queued `SEND` (deadline 0) and `REPLY` with capabilities; a domain's stepped end | Q3; limits L6 | 400 + 400 |
 | Q5 | Measure on real machines. Only then decide: completions from any core, steps while blocked, several requests a stretch, whether synchronous `ALLOCATE`, `DESTROY` and `REVOKE` go | Q3 | none planned |
 
@@ -1663,8 +1912,9 @@ one section costs in nanoseconds.
 
 The first revision ended with five questions. The owner decided them
 (`docs/review-2026-12-15.md` 12c, 2026-12-15), decided two more after the
-review (12g, 2026-12-16), and decided the three questions of this revision
-(12i, 2026-12-16). They are the frame of this note, not open.
+review (12g, 2026-12-16), decided the three questions of this revision
+(12i, 2026-12-16) and the three of its re-read (12j, 2026-12-16). They are
+the frame of this note, not open.
 
 | Decision | Where it is in this note |
 |---|---|
@@ -1678,6 +1928,9 @@ review (12g, 2026-12-16), and decided the three questions of this revision
 | 12i.1 Cancel in the flags of `ENTER` only | 8, 12 |
 | 12i.2 The head stops at a waiting chain; looked at again at Q5 | 6.3 |
 | 12i.3 No parked request on a notification an interrupt signals; `INTERRUPT_BIND` refused for one with parked requests; interrupt delivery stays at 64 | 11 (P8), 19 |
+| 12j.4 `ENTER` keeps a weak id, with rule A4 on every touch, not a counted handle | 5.2, 8, 13, 15 |
+| 12j.5 Revoking or deleting the capability the queue's notification was named through kills the queue | 13 (cause 4), 16 |
+| 12j.6 `BIND`: section 18.1 is the starting proposal, settled in a short note with a loom model before stage QB; this note's acceptance does not wait for it | 18, 18.1, 23 |
 
 ## 26. Answers to the review, item by item
 
@@ -1685,7 +1938,7 @@ review (12g, 2026-12-16), and decided the three questions of this revision
 |---|---|---|
 | **Q1** pages freed under the window | **Yes.** | Every access and the liveness test are in one section of the world lock's shared mark; the kill is exclusive; the queue holds a counted handle on the memory. Rules A1 to A3 and a proof, 5.2. "With nothing held" is gone. The reviewer's "the caller's table lock today" is **not** taken: the shared mark is right today and after L3, so there is one argument, not two. |
 | **Q2** where a chain waits | **Yes.** | The head stops at a waiting chain; one word is kept; nothing is copied; said plainly that such a chain stops the queue (6.3). "Only its chain" is gone from section 10's table. |
-| **Q3** work pushed onto others | **Yes**, including the scans. | Rules P1 to P7 (11), and P8 since decision 12i.3; lists in place of scans; every row recomputed (19). **One point where the reviewer's change is not enough:** even with the rules, rows go from 64 to 128 entries (three as revised; two, a signal and deadlines falling due, since decision 12i.3 and P8 took interrupt delivery out), which the note now says instead of claiming "no row longer". |
+| **Q3** work pushed onto others | **Yes**, including the scans. | Rules P1 to P7 (11), P8 since decision 12i.3, and P9 since the second read (the rules a queue did not bound dead queues); lists in place of scans; every row recomputed (19). **One point where the reviewer's change is not enough:** even with the rules, rows go from 64 to 128 entries (three as revised; two, a signal and deadlines falling due, since decision 12i.3 and P8 took interrupt delivery out), which the note now says instead of claiming "no row longer". |
 | **Q4** two IPC object locks; chains of signals | **Yes.** | The first lock is dropped before the second; the signal is on the zero to non-zero edge; a queue's notification has no queue waiters (P4), so the chain is one deep. The gap between the two locks is covered by a section, which the review did not ask for but the fix needs. |
 | **Q5** death | **Yes**, all three cases. | Dead is a constant-time mark; records are ended in steps by a named party; self-kill, one-hold paths and a blocked owner each specified (13). |
 | **Q6** liveness | **Yes**, all four. | 1: `ENTER` returns when nothing is in flight and nothing can be taken (8). 2: `f` = 0 is the in-line queue; a parked request there completes `FULL` (6.2). The reviewer proposed a status for stepped requests too; running them in line is better, because it makes stage Q1 able to carry a whole spawn. 3: a `MORE` completion needs a place beyond every reservation (9). 4: 16 completions and one cancel a stretch (8, 12). |
@@ -1714,6 +1967,8 @@ reasons in the rows for Q1 and Q6.
 | 2026-12-16 | the owner | Decided the revision's three questions as recommended (`docs/review-2026-12-15.md` 12i): cancel in `ENTER`'s flags only; the head stops at a waiting chain; no parked request on a notification an interrupt signals. |
 | 2026-12-16 | an editor (an agent; a mechanical edit, not a read) | Decision 12i.3 written in as rule P8 (11), the interrupt row put back to 64 (19), questions 1 to 3 marked decided (28). |
 | 2026-12-16 | **the hostile reader `CONTRIBUTING.md` asks for**: an agent (Claude) in a session and worktree of its own, which wrote neither revision. It had this note, both reviews and the tree at `b4ae373` (ABI 3.2). The same session made the mechanical edit of the row above first; that edit is not part of the read. Nothing was run: no test, no model, no QEMU | Read in full, sections 5.2, 6.3, 8, 11, 13 and 19 first, against `world.rs`, `sync.rs`, `scheduler.rs` (the IPC path, `cancel`, `timeout`), `scheduler/devices.rs`, `teardown.rs`, `allocate.rs`, `ipc.rs`, `timer.rs`, `kernel/src/process.rs`, `irq.rs`, `window.rs`, `abi`, and `docs/ipc.md` 4.13, `docs/locking.md` 3.8b, `docs/limits.md` 6. Eight findings that changed the text, below; three questions (28); verdict in 29. |
+| 2026-12-16 | the owner | Decided the re-read's three questions as recommended (`docs/review-2026-12-15.md` 12j): a weak id with A4; revoking the notification's capability kills the queue; `BIND` in a note of its own before QB. Asked that a reader other than the re-reader read the re-reader's rewrites once. |
+| 2026-12-16 | **a second hostile reader**: an agent (Claude) in a session and worktree of its own, which wrote neither revision and none of the re-read's text. It had this note, the owner's decisions through 12j and the tree at `4a2aa73` (ABI 3.3, with the DMA work merged). Nothing was run: no test, no model, no QEMU | Read in full; then A4 and "What `ENTER` keeps" (5.2), the signal's steps and the timer entry (11, P1 to P8), "always a party that works in steps" (13), 18.1 and sections 27 to 29, each against the code: `world.rs` and `timer.rs` whole; `sync.rs` (ranks); `scheduler.rs` (`ipc`, `signal`, `wait`, `cancel`, `timeout`, `lock_slow`, `end_if_stuck`, `has_deadlines`); `scheduler/devices.rs` (`interrupt`, the line); `teardown.rs` (`stop_thread`, `destroy_object`, `held_up`); `allocate.rs` (its account of a step, `cancel_allocation`); `object.rs` (references, the look-up, generations); `kernel/src/process.rs` (`expire`, `deliver`), `irq.rs`; `abi` (calls, features, statuses); `dma.rs` and `scheduler/dma.rs` (windows and their end); and `docs/locking.md` 3.8b, `docs/ipc.md` 4.13, `docs/limits.md` 6, `docs/realtime.md` 7, `docs/teardown.md` 9. Fourteen findings, below, all fixed in the text; the loom sketch of section 11 rewritten as five models; three questions (28, 7 to 9); verdict in 29. |
 
 **What the second pass objected to, and what was done.**
 
@@ -1863,6 +2118,141 @@ line counts of section 23; any cost in nanoseconds. Nothing was executed.
 - L4: the number that bounds a signal's section, and how a walk is resumed.
 - All sizes and all nanoseconds are still estimates.
 
+**What the second read of 2026-12-16 found, most serious first, and what
+was done.** The re-read's four mechanisms (the id and A4, the signal that
+starts again, the timer entry by id, the deleter that always works in
+steps) were each attacked and each stands; none of the findings asks for
+another design. Three are holes in what surrounds them that a hostile
+program reaches (1 to 3), three are states the text did not have (4 to 6),
+the rest are statements that were not true as written.
+
+1. **Dead queues are not one a thread, and every bound of section 11 leaned
+   on "one a thread".** A kill is one store and leaves the records on their
+   lists; a thread with a dead queue may make another; so one program could
+   leave a record on a notification for every queue it could pay for, and
+   somebody else's signal walked them all in one section with interrupts
+   masked (likewise the notification's destruction, a `REVOKE` reaching it,
+   and a budget's last step). Section 13 said this was "no more than a live
+   parked request does". *Done:* rule P9, a count the kernel keeps: 64 queue
+   records a notification and a budget, the 65th completes `FULL` (11, 7,
+   13, 16, 19). A new refusal: question 7.
+2. **A queue's timer entry, kept by queue id, overflows the timer queue.**
+   As built a core's timer queue is an array of one entry a thread slot and
+   asserts it. Entries "never taken back", named by queue id, of queues made
+   and killed one after another, each with a far deadline, fill it: a kernel
+   panic from user mode. *Done:* the entry is kept under the owner's thread
+   slot, as a second kind, replaced like a thread's; the array is twice the
+   thread table (11, 19).
+3. **The id of A4 can come round.** Generations are 32 bits from one
+   counter. A program that keeps its own thread between two stretches of
+   `ENTER` while 2^32 objects are made can have the thread's id name
+   another thread's queue, and "found by id and generation" lets it in.
+   *Done:* found means place, generation **and owner**; the timer's stale
+   id is shown harmless; the thread's two ids (owned, inside) are told
+   apart (5.2, 11, 16).
+4. **The owner reads a record that a signal on another core is writing.**
+   The re-read's ordering argument (the ready word) covers only records
+   readied before the owner's swap; the scan after it meets records being
+   readied in another section. *Done:* a record's state is an atomic word,
+   written with release under the object's lock and loaded with acquire
+   (15); model M2 fails without it.
+5. **A wake of a thread blocked in `ENTER` answers the call, as built.**
+   Every wake writes result registers and the thread returns to its
+   program: with a notification's bits for a status, without the counters,
+   and for a kill without ending its records. *Done:* such a thread is
+   marked, and a wake makes it runnable in the kernel and sets nothing (8).
+6. **A program asleep behind a `TIMEOUT` is ended as stuck.**
+   `end_if_stuck` knows threads' deadlines only. *Done:* a flag in the
+   owner's record while its queue has an entry armed (11, 19).
+7. **"Each piece of work is inside a hold of the world lock" is not true of
+   an in-line `SIGNAL`**, which holds its table only; and a request's hold
+   may free the queue. A4 then had nowhere to keep the request's result.
+   *Done:* the copy and the result of a request run in line are in the
+   thread; what happens to a request copied before a kill and run after it
+   is said (8).
+8. **A4 said no one but the owner ends a live queue's record before
+   `dead`**, while section 11 has a signal ready one and a budget's
+   `DESTROY` drop its half-made frames. *Done:* "ended" and "marked" are
+   told apart, and the frames so far, which the call as built takes out
+   under a lock alone, are taken out in the section (5.2).
+9. **"The `DESTROY` does not wait for the owner" is true of stretches, not
+   of a chunk being zeroed.** *Done:* the record being zeroed is marked and
+   ended by the owner's step 3, which the `DESTROY` waits for, as today
+   (13, 16).
+10. **A `DELETE` of the queue's own capability that ran in a record** is
+    let go with the other records, and then nobody is the deleter. Nothing
+    leaks, but "always a party" was said without it. *Done:* said, with the
+    remedy section 7 already has (13).
+11. **`ENTER` with a `wait` the array cannot hold and a `MULTI` wait in
+    flight** sleeps through every event. *Done:* a row in section 8's
+    table. The owner's own harm only.
+12. **18.1: "the bits are never zero at delivery" is false** with two
+    signallers, the second of which ends a later wait than the one it
+    signalled for. B3 as written still wakes, so no thread is lost; the
+    claim and the program's expectation were wrong. And a line's lock is
+    taken before an object's, not "ranked above". *Done* in 18.1, for the
+    note 12j.6 asks for.
+13. **`TIMEOUT` had no completion status.** *Done:* `OK`. Question 9.
+14. **Stale against the tree and the decisions.** Decision 12j was not
+    written in (28 said "open"); `feature::QUEUE` was 256, which `DMA` took
+    in ABI 3.3; section 16 called a DMA mapping "a mapping record", and as
+    built it is a window with its own reference; section 19 lacked the DMA
+    row `docs/realtime.md` gained; section 6.2 did not say whether the
+    device and DMA calls are requests. *Done* in each place.
+
+**What was tried and held** (second read).
+
+- *The signal that starts again.* World, table, object is the order
+  `lock_slow` takes them in, so the section taken first cannot deadlock
+  with an exclusive holder that has raised the phase and wants the table:
+  the signaller holds nothing while it waits. Nothing
+  is changed in the first pass, so a capability gone by the second is the
+  call's whole answer. The second pass cannot start a third. As built there
+  are two places that signal (`scheduler.rs` `signal`, `devices.rs`
+  `interrupt`) and no other.
+- *P8 against a delivery that holds only its line's lock.* The count of
+  bindings is raised before the binding is on the line and lowered after it
+  is off; a delivery holds the line's lock from reading the binding to the
+  last wake; parking tests the count under the lock that links. No schedule
+  puts a queue record under an interrupt's walk.
+- *The timer entry by id.* `expire` holds nothing and runs from the run
+  loop (`process.rs`), on a core that is in no section, since a section
+  does not span a stretch. A stale id finds nothing, a dead queue is left
+  alone, and the worst a come-round id does is an empty `ENTER`.
+- *A kill against the owner.* Asleep: one section for the test and the
+  wait. Between a section and a hold: section 8, now said. In its own hold:
+  the id. Stopped for good between stretches: nothing is owed by it, since
+  it holds no count.
+- *Always a party.* The object goes by the last capability or by its
+  budget, and by nothing else: only capabilities count a queue. A deleter
+  stopped half way leaves the capability being deleted for the next
+  `DELETE`, `REVOKE` or the domain's end, as built. A domain's end leaves
+  no record behind when the queue's capability is in that domain; when it
+  is in another, the queue is a dead one that nobody ends, and P9 is what
+  bounds it.
+- *Accounting.* At most `f` + 2 places reserved against at least
+  max(128, 2`f`) entries: one is always beyond the reservations. The
+  counts of P4, P8 and P9 change under the lock that links.
+- *The stale look-up itself.* In a section, against a place being filled
+  by a shared `CREATE`: the case an existing loom test covers
+  (`loom_a_stale_id_finds_nothing_while_its_place_is_filled_again`).
+
+**Not checked by the second read:** the outside sources; sections 3, 17
+and 20 to 24 beyond the lines changed; `docs/iommu.md`; `records.rs`
+beyond its rings; the reservation branch (only `docs/realtime.md`); any
+number in nanoseconds or lines. Nothing was executed.
+
+**Still open, for whoever builds.**
+
+- This read's own text (P9, the timer entry's slot, the owner test, the
+  atomic state, the kernel wake, the stuck check's flag) has been read by
+  nobody else. Question 8.
+- The models M1 to M5 are a specification, not a result. Stage Q3's first
+  commit is them, passing and failing as listed.
+- The overrun notification and replenishment entries of the reservation
+  work (11, "a fourth signaller").
+- `BIND` (12j.6), L4's numbers, and every size and nanosecond, as before.
+
 ## 28. Questions for the owner
 
 Three were asked by the second revision, each with a recommendation. **All
@@ -1904,8 +2294,9 @@ recommendation was taken each time. They are kept here for the record.
    **Decided: (b)** (12i.3). It is rule P8 of section 11, and the interrupt
    row of section 19 is back at 64 entries.
 
-Three more, from the hostile read of 2026-12-16. **Open.** The text is
-written for the recommended answer in each case.
+Three more, from the hostile read of 2026-12-16. **All three are decided**
+(`docs/review-2026-12-15.md` 12j, 2026-12-16): the recommendation was taken
+each time, and the text was already written for it.
 
 4. **What `ENTER` keeps of its queue** (5.2, 13).
    (a) As now written: the queue's id; every touch of the queue's kernel
@@ -1920,6 +2311,7 @@ written for the recommended answer in each case.
    half-made `ALLOCATE` ("seen at a step and never within one"), no teardown
    waits on another party's CPU time, and a stopping hold stays one store.
    The price is one look-up a section and the scans inside the section.
+   **Decided: (a)** (12j.4).
 
 5. **Revoking or deleting the capability a queue's notification was named
    through** (13, cause 4).
@@ -1931,6 +2323,7 @@ written for the recommended answer in each case.
    **Recommend (a).** (b) keeps a right after revocation. (c) is a second
    half-alive state. A program that wants to drop the capability asks for a
    kernel-made notification (`NO_SLOT`).
+   **Decided: (a)** (12j.5).
 
 6. **`BIND`** (18.1).
    (a) Take section 18.1 as the starting proposal for `docs/ipc.md` 4.13,
@@ -1942,54 +2335,103 @@ written for the recommended answer in each case.
    `BIND`").
    **Recommend (a).** Stages Q0 to Q2 park nothing and do not need it; Q3
    works without it for programs that block in `ENTER` or `WAIT`.
+   **Decided: (a)** (12j.6).
+
+Three more, from the second read of 2026-12-16. **Open.** The text is
+written for the recommended answer in each case.
+
+7. **Dead queues' records on other parties' lists** (11, P9; finding 1).
+   (a) As now written: at most 64 queue records on one notification and on
+   one budget's list of destroyers; the 65th `WAIT` or `DESTROY` completes
+   `FULL`.
+   (b) No count; the rows of section 19 say "64 thread waiters and as many
+   queue records as there are queues, live or dead, parked there", until
+   L4's resumable walks.
+   (c) A kill unlinks the queue's parked records itself: up to 256 unlinks
+   in the hold that kills, 64 times that at a domain's end.
+   **Recommend (a).** (b) lets a program that holds `WAIT` on a
+   notification choose how long every signal of it takes, in the
+   signaller's time and inside a section every exclusive holder waits for.
+   (c) is what review item Q5 was about. (a) costs one comparison where the
+   count is already read, and what it lets a hostile holder of `WAIT` do
+   (fill the 64) the notification's owner undoes with one `REVOKE`.
+
+8. **Does the second read's text need a reader before acceptance?** It is
+   about two pages spread over sections 5.2, 8, 11, 13 and 15, again by one
+   hand.
+   (a) No: the owner reads the commit's diff and accepts; the models M1 to
+   M5 are the first commit of Q3 and are the check that reading is not.
+   (b) Yes: one more read of those pages, by the author or the re-reader.
+   (c) Accept stages Q0 to Q2 now and the parked part (Q3) after its models
+   pass.
+   **Recommend (a), with (c) as what it means in practice.** Every finding
+   but 3 and 7 touches only parked requests, which nothing builds before
+   Q3, and the build plan already puts the models first there. Findings 3
+   and 7 are one test and one place to keep two words. A third read by
+   reading alone is the least likely thing to find what is left.
+
+9. **What a `TIMEOUT` completes with** (6.2; finding 13).
+   (a) As now written: `OK` when its instant has passed.
+   (b) `TIMED_OUT`, as a request's own deadline gives and as io_uring's
+   timeout does **(unverified, as in 6.2)**. A chain cannot then begin with
+   a `TIMEOUT`.
+   **Recommend (a).** Nothing is built on it before Q3, and it is one
+   constant.
 
 ## 29. Ready for acceptance?
 
-**Verdict of the hostile read of 2026-12-16: accept after the listed
-changes.** Not "as it stands", and not "not yet": the read found no fault
-that needs another design, and eight that needed other words, which are now
-in the text.
+**Verdict of the second read of 2026-12-16: accept after question 7 is
+answered; stages Q0 to Q2 as the text stands, stage Q3 with its models
+first, as the build plan already has it.** Not "as it stands": this read
+was asked to look once at four rewrites and found, around them, three
+things a hostile program could reach (findings 1 to 3 of section 27). Not
+"not yet": the rewrites themselves held, every finding is fixed in the text
+by a rule or a sentence, and none asks for another design.
 
-The listed changes:
+What the owner has to do:
 
-1. **The owner answers questions 4 and 5** of section 28. Each changes a
-   rule (5.2 and 13). The text is written for the recommended answers; if
-   they are taken, nothing more is to be written.
-2. **The reader's rewrites are looked at once by someone other than the
-   reader**: rule A4 and "What `ENTER` keeps" (5.2), the signal's steps and
-   the timer entry (11), and "always a party that works in steps" (13).
-   About two pages. They replace mechanisms the read found unsound as built,
-   and they have had one pair of eyes. This can be the author.
-3. **Nothing else.** Question 6 (`BIND`) does not hold acceptance; it holds
-   stage QB. The model of section 11 does not hold acceptance; it is the
-   first thing stage Q3 builds.
+1. **Answer question 7** (rule P9). It is a new refusal and a new use of
+   `FULL`. The text is written for the recommended answer. If (b) is
+   taken instead, sections 11, 13, 16 and 19 must say that a signal's walk
+   has no bound today, and the answer for stage Q3 is "not yet".
+2. **Answer question 8**: whether this read's two pages need a reader.
+   The recommendation is no, because the remaining risk is the kind models
+   find and reading has now twice not found: both reads added rules to the
+   parked half of the design.
+3. **Question 9** (`TIMEOUT`'s status) holds nothing; it is one constant
+   before Q3.
 
 What stands behind the verdict:
 
-- All twelve items of the first review are answered in the text, and the
-  owner's decisions 12c, 12g and 12i are all in it (12i.3 as rule P8).
-- The proof of 5.2 for the pages held against every schedule tried, and the
-  paths it relies on are exclusive as built. Copy-once, the completion
-  array's bound, the one-deep chain and the edge held.
-- The interrupt path's open point is closed: P8 takes delivery out, and the
-  two places left that enter a section outside a call's own hold do so
-  holding nothing.
+- Decisions 12c, 12g, 12i and 12j are all in the text, 12j now marked as
+  decided (it was not).
+- The four mechanisms the owner asked to have read were attacked and
+  stand: A4 with the id (once "found" includes the owner); the signal that
+  starts again in the order world, table, object; the timer entry that
+  carries an id and is looked up in a section; the deleter and the
+  destroyer that always end the records themselves.
+- Everything the in-line queue (Q1) and the stepped requests (Q2) rest on
+  was touched by two findings only (3 and 7; 8 to 10 are wording), and
+  each is one test or one place to keep two words. Findings 1, 2, 4 to 6,
+  11 and 13 exist only once requests park, which is Q3; 12 is `BIND`'s; 14
+  is housekeeping.
+- The loom models of section 11 are now written out as five, each with
+  the breakages that must make it fail. They are owed, not run.
 - The calendar day has passed (first committed 2026-12-15, `70d6993`).
-- Stage Q1 (the in-line queue) is touched by one finding only, the second,
-  and only by "an id, not a count" and A4.
 
-If the owner does not take the recommended answer to question 4 or 5:
-sections 5.2 and 13 need another revision and another read, and then the
-answer is "not yet" for stages Q2 and later; stage Q1 could still be
-accepted with question 4 answered either way, since with `f` = 0 there are
-no records to end.
+What does not stand behind it, and should be read as such: nothing was
+executed by any of the three reads; the parked half has had a rule added by
+every reader so far; and the kernel will have a fourth signaller (the
+reservation work's overrun notification) that this note has not met.
 
 Left open by design, not blocking: `BIND`'s lock protocol and its fast-path
-rule (before QB; 18.1); the model of section 11 (first commit of Q3); the
-record's measured size (first commit of Q2); L4's resumable walks and the
-number that bounds a signal's section (before Q3); every cost in
-nanoseconds (Q1).
+rule, in its own note with a model before QB (12j.6; 18.1 is its start,
+with one claim of it corrected by this read); the models M1 to M5 (first
+commit of Q3); the record's measured size (first commit of Q2); L4's
+resumable walks and the number that replaces 64 in P9 and in a signal's
+section (before Q3); which rule the overrun notification's signal takes
+(whichever of the two works merges second); every cost in nanoseconds (Q1).
 
 This section does not mark the note accepted. `CONTRIBUTING.md` leaves that
-to the owner, in a commit that names the reader (section 27) and the date
+to the owner, in a commit that names the readers (section 27) and the date
 the proposal was committed.
