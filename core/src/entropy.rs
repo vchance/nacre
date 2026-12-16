@@ -33,7 +33,7 @@
 use crate::cores::BootCell;
 use crate::sync::SpinLock;
 use crate::sync::atomic::AtomicU64;
-use crate::sync::atomic::Ordering::Relaxed;
+use crate::sync::atomic::Ordering::{Acquire, Relaxed, Release};
 
 pub use abi::entropy::{BYTES, SEED_BITS, quality};
 
@@ -301,6 +301,13 @@ pub struct Entropy {
     /// makes its key again. Changed with `shared` held.
     generation: AtomicU64,
     /// `abi::entropy::quality` bits: sources seen, and `SEEDED`.
+    ///
+    /// `SEEDED` is published after the generation of the extraction that
+    /// seeds, with `Release`, and `read` loads this word with `Acquire`
+    /// before it loads the generation. So a reader that sees `SEEDED` sees
+    /// that generation or a later one, finds its own key older, and makes it
+    /// again from the seeded base key: no key from before seeding answers a
+    /// read as seeded.
     quality: AtomicU64,
     /// The time on the monotonic clock from which a read reseeds first.
     due: AtomicU64,
@@ -389,10 +396,13 @@ impl Entropy {
     fn extract(&self, shared: &mut Shared) {
         let seeds = shared.credit >= SEED_BITS;
         shared.extract();
+        // The generation first, `SEEDED` after it: see `quality`. The other
+        // way round, a core that took a key before seeding could see
+        // `SEEDED`, find its generation current, and answer from that key.
+        self.generation.store(self.generation.load(Relaxed) + 1, Release);
         if seeds {
-            self.quality.fetch_or(quality::SEEDED, Relaxed);
+            self.quality.fetch_or(quality::SEEDED, Release);
         }
-        self.generation.store(self.generation.load(Relaxed) + 1, Relaxed);
         self.reseeds.store(self.reseeds.load(Relaxed) + 1, Relaxed);
     }
 
@@ -406,7 +416,7 @@ impl Entropy {
 
     /// The quality word: the sources mixed in so far, and whether seeded.
     pub fn quality(&self) -> u64 {
-        self.quality.load(Relaxed)
+        self.quality.load(Acquire)
     }
 
     pub fn seeded(&self) -> bool {
@@ -436,6 +446,7 @@ impl Entropy {
                 self.reseed(now);
             }
         }
+        // `Acquire`, and before the generation is loaded below: see `quality`.
         let quality = self.quality();
         let cores = self.cores();
         // No generators before `install`: nothing to give.

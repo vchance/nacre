@@ -88,3 +88,33 @@ fn loom_one_core_does_a_reseed_that_is_due() {
         assert_eq!(entropy.totals().reseeds, 3);
     });
 }
+
+/// A machine that starts unseeded: a core holds a key made before seeding,
+/// and reads without allowing weak output while another core seeds the
+/// generator. If the read is answered, it is from a key made after seeding:
+/// the core made its key again. (`docs/review-entropy-and-queue.md` E1: with
+/// `SEEDED` published before the generation, the read could be answered as
+/// seeded from the old key.)
+#[test]
+fn loom_a_seeded_answer_never_comes_from_an_unseeded_key() {
+    loom::model(|| {
+        let entropy = Arc::new(Entropy::new());
+        // Core 1's weak key.
+        entropy.read(1, 0, true, |_| {}).expect("weak");
+        assert_eq!(entropy.totals().rekeys, 1);
+        let seeder = {
+            let entropy = entropy.clone();
+            thread::spawn(move || entropy.mix(quality::DRIVER, &[2; 32], 256))
+        };
+        let answered = entropy.read(1, 1, false, |_| {});
+        let rekeys = entropy.totals().rekeys;
+        seeder.join().expect("seeder");
+        match answered {
+            Ok((_, word)) => {
+                assert_ne!(word & quality::SEEDED, 0);
+                assert_eq!(rekeys, 2);
+            }
+            Err(word) => assert_eq!(word & quality::SEEDED, 0),
+        }
+    });
+}
