@@ -1,12 +1,17 @@
 # Real-time scheduling
 
-Status: stages 1 and 2 (section 5) are built and stay. Stages 3 to 6 follow
-the owner's decision of 2026-12-15 (docs/review-2026-12-15.md 12a, decision
-6; 12b, decisions 4 and 5): **deadline-scheduled reservations with a
-utilisation test, plus a band of 16 fixed priorities for drivers**, in place
-of fixed priority with budgets and response-time analysis. Each stage's
-"as built" section (7a onwards) is written before its code; sections 8 to 10
-are the plan they follow, and say where a stage changed it.
+Status: stages 1 to 3 (section 5) are built: fixed priorities, bounded
+paths, and budgets and periods on scheduling contexts (7a, ABI 3.3). Stages
+4 to 6 are not: admission, the deadline class with the band of 16 levels,
+and donation. They follow the owner's decision of 2026-12-15
+(docs/review-2026-12-15.md 12a, decision 6; 12b, decisions 4 and 5):
+**deadline-scheduled reservations with a utilisation test, plus a band of 16
+fixed priorities for drivers**, in place of fixed priority with budgets and
+response-time analysis. Sections 8 to 10 are their plan; section 8's
+admission test was checked and corrected on 2026-12-15 and its arithmetic is
+in the tree, unused. Until stage 4 a budget is a limit on its thread and a
+promise to nobody: a core may be given more than it has, and a context with
+a priority and no budget can still keep its core.
 
 ## 1. Decisions
 
@@ -126,12 +131,15 @@ behaving as before.
    No stealing. The priorities are still stage 1's 256, and a context with no
    budget is still allowed, so this stage is still trust, but a thread that
    was given a budget no longer owns its core.
-4. **Admission (section 7b).** The utilisation test of section 8 per core,
-   the domain's share, splitting a ceiling among children.
-5. **The deadline class and the driver band (section 7c).** Reservations
+4. **Admission (not built).** The utilisation test of section 8 per core,
+   the domain's share, splitting a ceiling among children. The test's
+   arithmetic is written and checked against a simulator (`core/src/admit.rs`,
+   `tests/admit.rs`); no call uses it yet, so a core can still be promised
+   more than it has.
+5. **The deadline class and the driver band (not built).** Reservations
    queued by deadline; the band cut to 16 levels, every band context with a
    budget.
-6. **Donation** (IPC step 10, section 7d): a passive server runs on its
+6. **Donation** (IPC step 10, not built): a passive server runs on its
    caller's context, at its caller's deadline and on its caller's budget
    (section 9). Until then a server runs on its own context and a caller
    waits for it.
@@ -479,40 +487,101 @@ thread can spend one budget at the end of a period and the next at once, so
 in a short stretch the band can take twice its budgets, and the test below
 counts 2B. Out of budget, a band thread waits like a reservation.
 
-**Limits on the numbers.** Every period is at least a floor F, a boot setting
-(proposed default 1 ms), and at most 1 s. Q is at least 10 µs and at most T.
+**Limits on the numbers.** Every period is at least 1 ms and at most 1 s; Q
+is at least 10 µs and at most T (`abi::sched`, as built in 7a).
 
-**Admission, per core.** With U the sum of Q/T over the core's reservations,
-U_b the same over its band contexts, B the sum of the band contexts' budgets,
-and L the longest time the kernel keeps a core from switching (section 7's
-table; a boot setting until it is measured on the machine):
+**Admission, per core** (corrected 2026-12-15 after the check the first
+version asked for; the arithmetic is `core/src/admit.rs`, not yet called by
+the kernel). L is the longest time a core runs without being able to switch
+threads: a kernel hold, and the wait for a lock another core holds, since
+interrupts are off for both (section 7's table; a boot setting until it is
+measured on the machine). Every budget is counted as Q + L. With
 
-    U + U_b + (2B + L) / F  <=  1 - reserve          (reserve = 0.05)
+- U the sum of (Q + L)/T over the core's reservations and band contexts,
+- B the sum of Q + L over its band contexts,
+- F the shortest period of a reservation on the core,
 
-and each band context needs T >= 2B + L. A new or changed context is admitted
-if the test still holds, else refused; a context that goes gives its share
-back. The kernel keeps U, U_b and B per core as integers (parts per million,
-nanoseconds), so the test is a few additions whatever the number of threads.
+a new or changed context is admitted if afterwards
+
+    U + (2B + L) / F  <=  1 - reserve          (reserve = 0.05)
+    2B + L            <=  the shortest period of a band context
+
+(the second term of the first line only if the core has a reservation), else
+refused; a context that goes gives its share back. The kernel keeps U in
+parts per million, rounded up a context, and B in nanoseconds; the shortest
+periods are counts in ten buckets of a factor of two from 1 ms, the floor of
+the lowest bucket in use standing for the shortest period. So the test is a
+few additions whatever the number of contexts, and errs towards refusing.
 
 Why this form. Deadline scheduling of threads whose deadline is their period
 meets every deadline on one core exactly when utilisation is at most 1 [1].
-Here the band and the kernel take time first. In any stretch of length t the
-band takes at most U_b·t + 2B and one kernel hold takes L, so reservations
-are left at least (1 - U_b)·t - 2B - L, and they demand at most U·t. A
-reservation that was ready for its whole period can only miss at the end of
-a busy stretch at least as long as its period, so at least F; the line above
-is the inequality at t = F, with the reserve, and it then holds for every
-longer t. **The derivation is mine, from the usual supply-and-demand
-argument; it must be checked against the literature, or against a simulator,
-before stage 4 is built.** It is safe and not tight: it refuses loads that would have fitted,
-and it charges every reservation for the worst band burst.
+Here three things take time first.
 
-What it costs, with F = 1 ms: a band holding 100 µs of budgets and a kernel
-hold of 100 µs take 30% of the core from admission before any reservation is
-made. So the band must stay small, the long holds of section 7 must go, and
-a core that needs neither drivers nor short periods can be given a larger F.
-The lock-free frame allocator's unbounded retry (section 3) is not covered by
-L; allocation stays out of guaranteed paths until it is.
+- *The band.* In any stretch of length t a band context on a fixed grid
+  overlaps at most t/T + 2 of its periods, so the band takes at most
+  U_b·t + 2B.
+- *Overrun.* A thread whose budget ends while the kernel cannot be
+  interrupted runs on to the end of the hold. As built (7a) what it runs
+  past its budget inside a period is not taken from the next, so it can do
+  so in every period: each context, reservation or band, takes up to Q + L a
+  period, not Q. That is why every budget is counted with L.
+- *Blocking.* When a stretch begins, the core may be in a hold made for a
+  thread that should not run in it (best effort, or a later deadline): L,
+  once.
+
+So in a stretch of length t that ends at a missed deadline, reservations
+with a deadline in it demand at most U_r·t and are left at least
+(1 - U_b)·t - 2B - L. A reservation that was ready for its whole period can
+only miss at the end of such a stretch at least as long as its period, so at
+least F; the first line is that inequality at t = F with the reserve, and it
+then holds for every longer t. The second line is the band's own: a band
+context waits at most 2B + L for the others and the kernel, which must fit
+in its period.
+
+**What the check found.** The first version of this section had
+U + U_b + (2B + L)/F with budgets counted as Q: the hold once for the core.
+That is wrong by the overrun: five reservations of 300 us in 2 ms with
+L = 300 us pass it (0.75 + 0.15 <= 0.95) and do 2.5 ms of work in 2 ms if
+each ends its budget in a hold. `tests/admit.rs` has a simulator of one core
+(band by level on fixed grids, reservations by deadline, holds of up to L
+begun at random or at the worst moment by whatever runs) and shows that set
+missing, and that nothing the corrected test admits misses, at reserve 0, in
+4 000 random sets of up to 8 contexts. Weakened on purpose, the simulator
+catches a band burst counted as B instead of 2B and a budget counted
+without its L. It does not catch the core's own L being left out of the
+burst term: that term rests on the argument above alone. First it used the
+kernel's floor F for every core; the shortest period on the core is as safe
+and refuses far less (with a 1 ms floor one band context of 2 ms was more
+than a core).
+
+Still not covered by the test, and so by no promise:
+
+- Time the kernel spends on a core for others while a reservation runs
+  there (a device interrupt's delivery, another thread's replenishment, the
+  timer's own interrupts) is charged to the thread that was running. "Gets
+  Q" below means Q of charged time. A reservation needs a margin for it,
+  not measured.
+- L is one number for the machine. The holds marked "remains" in section 7
+  (the console's 22 ms, `settle`, a `DESTROY` of what pays for the caller,
+  a domain's end relinking children) are longer than any useful L; a core
+  that must keep promises cannot have them run on it, and nothing enforces
+  that yet. An L that covers lock waits grows with the number of cores that
+  can queue for the world lock.
+- The alternative to counting Q + L is to take an overrun inside a period
+  from the next period's budget. Then the long-run rate is exactly Q/T and
+  L is paid once a context, not once a period. Not built; it changes 7a's
+  account and its model.
+
+It is safe and not tight: it refuses loads that would have fitted, and it
+charges every reservation for the worst band burst.
+
+What it costs: a band holding 100 us of budgets in two contexts and a kernel
+hold of 100 us take (2·300 + 100) us from the shortest reservation period on
+the core: 70% of a 1 ms period, 7% of a 10 ms one. So the band must stay
+small, short periods and band contexts do not go on one core, and the long
+holds of section 7 must go. The lock-free frame allocator's unbounded retry
+(section 3) is not covered by L; allocation stays out of guaranteed paths
+until it is.
 
 **What the guarantee is.** An admitted reservation that is ready from the
 start of a period gets Q by its end. One that sleeps and wakes inside a

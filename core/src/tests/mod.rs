@@ -2,6 +2,7 @@
 //! tests, which run many random cases and shrink a failure to a small one.
 
 mod allocate;
+mod admit;
 mod budget;
 mod budget_time;
 mod cap;
