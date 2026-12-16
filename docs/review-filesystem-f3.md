@@ -60,6 +60,12 @@ under it, and "the client pays" returns when step 9 exists; or (b) build
 step 9 of `docs/ipc.md` before F3. Recommended: (a) for F3, (b) before F4.
 The sentence in 12.3 was corrected in the note with this review.
 
+*Since (2026-12-16).* The kernel's half of (b) is built: ABI 3.6 has the
+unmap notice on `MAP` and the `RECOVER` call, and `user::guarded` the copy
+routines. The `ring` crate does not use them yet (`docs/ipc.md`, decision
+52), so the finding stands for a service inside the ring library, and (a)
+is still what F3 should do.
+
 ### F-2. Thirty-one capability slots a domain, sixteen domains (Blocker)
 
 *Evidence.* `abi::SLOTS` is 32, one of them the budget. `docs/limits.md`

@@ -7,6 +7,44 @@ meaning of an argument, a result or a status bumps the major version; one that
 adds a call or a feature bit bumps the minor version. `call::VERSION` reports
 both. Call numbers are never reused.
 
+## 3.6 (2026-12-16): unmap notices and recoverable faults
+
+Why: a service maps memory its client pays for, and the memory goes when the
+client does. A service thread reading it at that moment took a memory fault,
+which ended the service and every other client's session with it
+(`docs/ipc.md` 4.15 and step 9; `docs/review-filesystem-f3.md`, finding F-1).
+
+Added:
+
+- `MAP` reads two more words, `(memory, address, notification, bits)`. With
+  `bits` zero, which is what every program before 3.6 passes, the third word
+  is not read and nothing changes. Otherwise the kernel sets `bits` in the
+  notification (which needs `rights::SIGNAL`, and a badge that has the bits
+  if it has one) when the mapping has been removed by anything but the
+  mapper's own `DELETE`: a `REVOKE`, a `DESTROY`, the end of a domain. Once,
+  when the last page is out. The kernel holds no reference to the
+  notification; one that has gone is not signalled.
+- `RECOVER` (56) `(start, end, resume)`: the calling domain's one recovery
+  range. A thread of the domain that takes a memory fault reading or writing
+  at an instruction in `start..end` runs on at `resume` with the address in
+  its first argument register (x0, rdi) and every other register unchanged;
+  no handler is told and nothing ends. All three zero removes the range.
+  `INVALID` if `start` is not below `end`; `BAD_ADDRESS` outside program
+  memory.
+- `feature::RECOVERY` (bit 11); `VERSION` answers 3.6 and features `0xfff`.
+- `user`: `map_with_notice`, `recover`, and the module `guarded` (`arm`,
+  `copy`, `copy_in`, `copy_out`, `Lost`): copy routines that are the
+  recovery range, and answer `Err` with the address when the memory is not
+  there.
+
+Unchanged: `MAP_INTO` takes no notice. A fault outside the range, a fault
+fetching an instruction, an illegal instruction and a breakpoint are what
+they were.
+
+Changed in size, not in meaning: a mapping's record is 96 bytes, so a page
+of them holds 42 mappings where it held 50 (`docs/limits.md` 4.2). A domain
+that maps many small objects pays a page of records for every 42.
+
 ## 3.5 (2026-12-16): admission, and a CPU share for domains
 
 Why: a budget limited its thread and promised nothing, since a core could be

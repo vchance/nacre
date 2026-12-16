@@ -1,7 +1,9 @@
 # IPC redesign
 
 Status: proposal (review item #4), partly built. Of section 5, steps 1 to 5,
-7 and 8 are built, step 6 in part (decisions 29 to 37); steps 9 to 11 are not.
+7 and 8 are built, step 6 in part (decisions 29 to 37), and of step 9 the
+kernel's half and the `user` library's (ABI 3.6, decisions 46 to 52; the
+ring library's own accesses are not guarded yet); steps 10 and 11 are not.
 Section 5 lists what changed while building them. It replaces the
 message part of ARCHITECTURE.md section 9 and refines sections 6, 8, 10 and 11
 where they touch communication. Statements about other systems and performance
@@ -236,8 +238,8 @@ names the slot (section 4.4a).** The table shows the arguments as of 2.0;
 | `BIND` | w0 notification or `NONE` | status | `WAIT` | No. Binds it to the calling thread: a blocked `RECEIVE` also returns when it is signalled, with status `OK` and flag `NOTIFIED` and the bits in m0. |
 | `DERIVE` | w0 slot, w1 rights to keep, w2 badge (0: keep the source's), w3 destination | status | any; setting a badge needs an unbadged source | No |
 | `CREATE` | w0 budget, w1 kind (0 endpoint, 1 notification, 2 reply, 3 context), w2 destination | status | `SPEND` | No |
-| `MAP` | w0 memory, w1 address, w2 notification or `NONE`, w3 badge | status | `READ`; `WRITE` for a writable mapping; `SIGNAL` on the notification | No. If the mapping is later removed by anything but the mapper's own `DELETE`, the kernel signals the badge on the notification. |
-| `RECOVER` | w0 start, w1 end, w2 resume address | status | none (own domain) | No. A fault at a PC in [start, end) on a shared mapping resumes at `resume` with the fault address in w0 instead of killing the thread. One range per domain. |
+| `MAP` | w0 memory, w1 address, w2 notification, w3 bits (0: no notice, and w2 is not read) | status | `READ`; `WRITE` for a writable mapping; `SIGNAL` on the notification | No. If the mapping is later removed by anything but the mapper's own `DELETE`, the kernel sets the bits in the notification. (Built, ABI 3.6; decisions 46 to 48.) |
+| `RECOVER` | w0 start, w1 end, w2 resume address (all 0: none) | status | none (own domain) | No. A data fault at a PC in [start, end) resumes at `resume` with the fault address in the first argument register instead of stopping the thread. One range per domain. (Built, ABI 3.6; decisions 49 to 51.) |
 | `CLOCK` | | status, nanoseconds now | none | No. A read-only time page can replace it later. |
 | `CANCEL` (with thread objects) | w0 thread | status | thread capability | No. Its blocked call returns `CANCELLED`. |
 
@@ -765,11 +767,19 @@ no automatic stealing).
    protocol and a cargo-fuzz target playing a hostile peer. `producer` and
    `consumer` move to it; their matrix lines stay. The consumer prints how many
    doorbells it took for 12 messages, which must be below 12.
-9. **Unmap notices and `RECOVER`.** `MAP` gains the notice; the ring library's
+9. **Unmap notices and `RECOVER`.** *(Built but for the ring library, ABI
+   3.6; decisions 46 to 52.)* `MAP` gains the notice; the ring library's
    copies go through guarded routines. The consumer, after revocation, first
    sees a guarded-copy error and its notice bit (new matrix line
    `consumer: access revoked, told`), then does one raw read and is killed as
    now (existing line kept), so both properties stay tested.
+   Built: the notice, the call, the guarded copy routines (`user::guarded`),
+   the consumer's line, and a test in the `threads` program in which a
+   thread copies from memory a split budget paid for while the budget is
+   destroyed (`user/src/recover.rs`). **Not built:** the `ring` crate still
+   reads and writes its region with plain atomics and volatile copies
+   (`ring/src/mem.rs`), so a service that is inside the ring library when
+   its client goes is still ended. See decision 52.
 10. **Threads, scheduling contexts, then donation.** Section 8's work; then
     `DONATING` endpoints, passive threads, home contexts, withdrawal, and
     `CANCEL`. `echo` becomes passive; the matrix checks that a client's
@@ -1092,6 +1102,61 @@ Where this document was silent or ambiguous, the code chose as follows.
     "passive" receiver); a call with a deadline or capabilities takes the general
     path, which is the only one that sets a timer or takes a global lock.
 
+### Decisions made while implementing (step 9)
+
+46. **No notice is asked for with bits of zero.** The table had "w2
+    notification or `NONE`". Every program before 3.6 passes zero in both
+    words, and slot 0 is a slot, so `NONE` in w2 could not be what says "no
+    notice" without breaking them. `MAP` reads w3 first: zero is no notice
+    and w2 is not read; otherwise w2 must hold a notification with `SIGNAL`.
+    The word is **bits**, as for `INTERRUPT_BIND` and `CONTEXT_NOTIFY`, with
+    the same rule: a badge on the capability says which bits it may set.
+    `MAP_INTO` takes no notice: the mapper of a session maps into itself.
+47. **When the notice is given.** Once, in the hold that takes the mapping's
+    last page out of the tables and removes its record: a mapping of many
+    pages goes over several holds, and a thread may fault on its upper pages
+    before the bits are there. The mapper's own `DELETE` gives none, nor a
+    `MAP` that fails or is cut short (its answer says so). Everything else
+    does: `REVOKE`, `DESTROY` of a budget, and the end of a domain, the
+    mapper's own included (whoever else holds the notification sees it).
+    If the mapper's `DELETE` is finished by someone else's step (a `REVOKE`
+    that reaches the capability, its domain's end), that step signals.
+48. **The mapping does not keep the notification.** A record names it by id
+    (place and generation) and holds no reference: a notification can be
+    named by any number of mappings, and destroying it must not walk them.
+    If it has gone when the mapping goes, nothing is signalled; the
+    generation keeps a newer object in its place from being taken for it.
+    The record grew from 80 to 96 bytes (42 a page, from 50).
+49. **`RECOVER` recovers every data fault in the range.** The table had "on
+    a shared mapping". When the fault comes the mapping is gone, and with it
+    everything that said the address was ever shared; keeping that would
+    mean a record of dead mappings somebody pays for. So the kernel looks at
+    the instruction pointer and at what the access was (a read or a write),
+    and not at the address. The routine in the range gets the address and
+    may judge it. It follows that the range must hold nothing but the copy
+    loop: a bug that makes the loop touch the program's own unmapped memory
+    is recovered too.
+50. **What does not recover.** A fault fetching an instruction, an illegal
+    instruction, a breakpoint, and on x86-64 an access to a non-canonical
+    address (a general-protection fault, which carries no address). The
+    first keeps a `resume` that is not mapped from looping for ever.
+51. **Before any handler.** A recovered fault is not delivered to a fault
+    handler and is not counted among the domain's faults delivered, resumed,
+    ended or unhandled. The address arrives in the first *argument* register
+    (x0, rdi), so the resume point can be written as the tail of a function
+    of one argument; every other register is as the fault left it. The range
+    is kept in the domain, under the global lock the fault path takes
+    anyway: no new lock, no new order.
+52. **The ring library.** `user::guarded` has the copy routines (one loop an
+    architecture, in assembly, so that the range is exactly the loop). The
+    `ring` crate was not moved onto them. Its region is read with atomic
+    loads and stores as well as copies, it builds on the host for its loom
+    models and its fuzz target, and a guarded atomic access needs the same
+    memory ordering in assembly on both machines; that is a change to the
+    crate's one unsafe module that wants its own review and matrix runs.
+    Until then the consumer shows the two halves beside the ring, not
+    through it.
+
 ## 6. Open questions
 
 1. **How many data words in registers?** Recommended: four, plus label and
@@ -1109,6 +1174,7 @@ Where this document was silent or ambiguous, the code chose as follows.
 4. **Recoverable faults (`RECOVER`) or keeping dead peers' frames alive?**
    Recommended: `RECOVER`. It is about fifty lines of kernel, keeps "the client
    pays" true, and matches how kernels already copy from user memory.
+   Built as recommended (ABI 3.6, decisions 49 to 51).
 5. **Should notifications allow several waiters?** Recommended: yes, FIFO, all
    masked bits to the first waiter; the fast path assumes one.
 6. **Full derivation tree or revocable proxies (section 17, item 2)?**

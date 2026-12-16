@@ -218,6 +218,15 @@ already has it) and on a list of its domain. So `REVOKE`, `DELETE` and a
 domain's end walk their own lists and search nothing. Overlap needs no search:
 the page tables already answer `Taken`.
 
+Since ABI 3.6 a record may carry an **unmap notice** (`docs/ipc.md` 4.15):
+sixteen bytes in the record itself, a notification's id and the bits to set,
+so a notice costs its mapper nothing beyond the record and there is no table
+of them. The notification is named and not held, so destroying one never
+walks mappings. What is fixed by design, not by an array: a domain has **one
+recovery range** (`RECOVER`), three words in the domain. One is what a copy
+routine needs; a second range would be a second routine, which can live
+beside the first inside the one range.
+
 ### 4.3 Page tables
 
 The array of 128 frames goes; the space keeps a count, and charges as now. A
@@ -525,7 +534,7 @@ what an object costs.
 |---|---|
 | The tree: `PageTree`, levels from the size, `extend`, `free(most)`, the three kept words of a root | `core/src/frames.rs` |
 | Being freed: `release_noting`, `enqueue`, `Owed`, `owed`, `free_step`, a budget's `freeing` word | `core/src/object.rs` |
-| Mapping progress: `Record::{pages, mapped, maker}` (a record is still 80 bytes, 50 a page) | `core/src/records.rs` |
+| Mapping progress: `Record::{pages, mapped, maker}` (a record was 80 bytes, 50 a page; 96 and 42 since the unmap notice, ABI 3.6) | `core/src/records.rs` |
 | `MAP` in steps (`map_begin`, `continue_map`, `Work::Map`), `disown`, unmapping within an `Allowance` of pages, `drain`, `Work::Free` | `core/src/scheduler/mapping.rs` |
 | `ALLOCATE` of any size, a refused one freed in steps, `Work::Reclaim` | `core/src/scheduler/allocate.rs` |
 | `DESTROY`'s step at a list (`Victim::Freeing`), `Work::Reply` | `core/src/scheduler/teardown.rs` |
@@ -636,7 +645,9 @@ The owner decided (`docs/review-2026-12-15.md` 12d) that `DELETE` becomes
 stepped, with a capability that is "being deleted" and refused by other
 calls. Built so:
 
-- **Records.** A mapping is a `Record` of 80 bytes in a kernel page of 50,
+- **Records.** A mapping is a `Record` of 80 bytes in a kernel page of 50
+  (96 bytes and 42 a page since ABI 3.6, when a record gained its unmap
+  notice, `docs/ipc.md` decision 48),
   taken from the budget of the domain mapped into when the domain's pages of
   records are full, and given back when a page empties (`Pool`, in the
   domain). `domain.charged` is page tables plus pages of records. `MAP` and
