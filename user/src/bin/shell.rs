@@ -235,8 +235,10 @@ impl Jobs {
             argument: 0,
             capabilities: &capabilities,
         };
-        // Typed before the program had the console: not for it to act on.
+        // Typed before the program had the console: not for it to act on. The
+        // reset forgets an interrupt key the console kept for the next read.
         let _ = wait_until(self.interrupt, 0, 0);
+        let _ = self.console.reset();
         let (mut console, number, faults) = (self.console, self.number + 1, self.faults);
         let started = spawn_then(&program, budget, &mut |child| {
             let badge = u64::from(number) << 8 | index as u64;
@@ -380,9 +382,18 @@ impl System for Jobs {
         match self.console.stats() {
             Ok([bytes_in, bytes_out, dropped, resets]) => {
                 writeln!(self, "console: {bytes_in} bytes in, {bytes_out} out")?;
-                writeln!(self, "console: {dropped} dropped, {resets} resets")
+                writeln!(self, "console: {dropped} dropped, {resets} resets")?;
             }
-            Err(_) => writeln!(self, "console: no counters"),
+            Err(_) => writeln!(self, "console: no counters")?,
+        }
+        // Where each Ctrl-C went: one that is kept came between a program's
+        // prompt and its read.
+        match self.console.interrupts() {
+            Ok([read, watch, kept]) => writeln!(
+                self,
+                "console: interrupts: {read} to a read, {watch} to a watch, {kept} kept"
+            ),
+            Err(_) => Ok(()),
         }
     }
 }

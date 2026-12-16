@@ -13,6 +13,10 @@ pub const LENT: u64 = 1;
 /// answer has the same label and the words bytes in, bytes out, input dropped
 /// and resets.
 pub const STATS: u32 = 1;
+/// In the first word of that request: the answer's words are instead the
+/// interrupt keys that ended a read, signalled a watch and were kept for the
+/// next read.
+pub const INTERRUPTS: u64 = 1;
 
 /// A protocol message as a message to send, carrying the capability in `cap`.
 pub fn to_message(m: &protocol::Message, cap: Option<u64>) -> Message {
@@ -117,8 +121,19 @@ impl Client {
 
     /// Bytes in, bytes out, input dropped and resets; for the lender.
     pub fn stats(&self) -> Result<[u64; 4], Failed> {
-        let answer =
-            call(self.endpoint, &Message::new(STATS, [0; 4]), 0, NEVER).map_err(Failed::Call)?;
+        self.counters(0)
+    }
+
+    /// Interrupt keys that ended a read, signalled a watch and were kept for
+    /// the next read; for the lender.
+    pub fn interrupts(&self) -> Result<[u64; 3], Failed> {
+        let [read, watch, kept, _] = self.counters(INTERRUPTS)?;
+        Ok([read, watch, kept])
+    }
+
+    fn counters(&self, which: u64) -> Result<[u64; 4], Failed> {
+        let request = Message::new(STATS, [which, 0, 0, 0]);
+        let answer = call(self.endpoint, &request, 0, NEVER).map_err(Failed::Call)?;
         if answer.label == STATS {
             Ok(answer.words)
         } else {

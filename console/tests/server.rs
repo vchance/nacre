@@ -135,6 +135,70 @@ fn the_interrupt_goes_to_the_reader_or_else_the_watch() {
     assert_eq!(t.typed(b"\x03"), [(Some(interrupted), None)]);
 }
 
+/// The key between a program's prompt and its read: the program has written
+/// and not yet asked, and nobody watches. The interrupt is not lost.
+#[test]
+fn an_interrupt_nobody_hears_is_kept_for_the_next_read() {
+    let mut t = Test::new();
+    t.send(writes(b"type a line: ").next().unwrap().encode(), None);
+    assert!(t.typed(b"part\x03").is_empty());
+    let interrupted = Reply::Input {
+        data: Chunk::default(),
+        end: false,
+        interrupted: true,
+    };
+    assert_eq!(t.call(READ).reply, Some(interrupted));
+    assert!(!t.console.is_reading());
+    // Once: the read after it waits for a line.
+    assert_eq!(t.call(READ).reply, None);
+    assert_eq!(t.typed(b"line\n"), [(Some(input(b"line\n")), None)]);
+    let c = t.console.counters();
+    assert_eq!(
+        (c.interrupts_read, c.interrupts_watch, c.interrupts_kept),
+        (0, 0, 1)
+    );
+}
+
+/// Several kept are one, and it comes before the lines entered earlier.
+#[test]
+fn a_kept_interrupt_comes_once_and_first() {
+    let mut t = Test::new();
+    t.typed(b"one\n\x03\x03");
+    let interrupted = Reply::Input {
+        data: Chunk::default(),
+        end: false,
+        interrupted: true,
+    };
+    assert_eq!(t.call(READ).reply, Some(interrupted));
+    assert_eq!(t.call(READ).reply, Some(input(b"one\n")));
+    assert_eq!(t.call(READ).reply, None);
+}
+
+/// A watch that takes the interrupt hears it: nothing is kept. A reset, by
+/// which a lender takes the console back or clears it to lend, forgets one
+/// that was kept, and so does raw mode, which has no interrupt.
+#[test]
+fn a_kept_interrupt_is_for_this_holder_only() {
+    let mut t = Test::new();
+    t.watch(7);
+    assert_eq!(t.typed(b"\x03"), [(None, Some(Signal { to: 7, bits: 1 }))]);
+    assert_eq!(t.call(READ).reply, None);
+    t.call(Request::Reset);
+    t.typed(b"\x03");
+    t.call(Request::Reset);
+    assert_eq!(t.call(READ).reply, None);
+    t.call(Request::Reset);
+    t.typed(b"\x03");
+    t.call(Request::Mode(Mode::RAW));
+    t.call(Request::Mode(Mode::default()));
+    assert_eq!(t.call(READ).reply, None);
+    let c = t.console.counters();
+    assert_eq!(
+        (c.interrupts_read, c.interrupts_watch, c.interrupts_kept),
+        (0, 1, 2)
+    );
+}
+
 #[test]
 fn size_and_its_notification() {
     let mut t = Test::new();

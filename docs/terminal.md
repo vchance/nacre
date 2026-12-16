@@ -118,7 +118,11 @@ Errors: 1 malformed, 2 another read is waiting, 3 cancelled by a reset.
   dropped and counted.
 - The interrupt ends a waiting read (flag 2); with none waiting it signals the
   last watch registered. After taking a console back, a parent registers
-  its watch again.
+  its watch again. With no read waiting and no watch that takes it, the
+  console keeps it (one, however many were pressed) and the next read is
+  answered with it at once, before input entered earlier: a program that
+  prints a prompt and then reads is not yet reading when a quick key arrives,
+  and the key must not be lost. Raw mode and a reset forget it.
 - Reset may be sent by any holder: it only restores defaults. It drops the
   watch and cancels a waiting read, and keeps unread input.
 - Short data only: the bulk rings of section 3 are not built.
@@ -156,11 +160,15 @@ with), which it keeps apart from the console's one watch and across a `Reset`.
 A lent capability is badged, which its holder cannot remove, so it can neither
 register that watch nor replace it. One level of lending has this: a program
 that lends on what it was lent gets no such watch of its own. A program that
-neither reads nor watches is not ended by Ctrl-C.
+neither reads nor watches is not ended by Ctrl-C; its next read, if it makes
+one, is. The shell resets the console before it lends it, so a key pressed
+before a program had the console is not that program's.
 
 **Counters.** `stats` shows the shell's counts (programs started, ended and
 refused, take-backs) and, by a request outside the protocol that only the
-lender may make, the console's (bytes in and out, input dropped, resets).
+lender may make, the console's (bytes in and out, input dropped, resets, and
+the interrupt keys that ended a read, signalled a watch and were kept for the
+next read).
 
 **Room.** Each program gets 512 pages split from the shell's 4096. `end` destroys
 that budget (`docs/teardown.md`), so a program that will not exit is gone and
