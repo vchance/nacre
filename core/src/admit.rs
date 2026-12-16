@@ -10,20 +10,27 @@
 //! The test, for one core. Each context with a budget Q and a period T is a
 //! *reservation* (run earliest deadline first) or a *band* context (fixed
 //! priority, above every reservation). L is the longest time the core runs
-//! without being able to switch (`Limits::hold`). Every budget is counted as
-//! Q + L, because a thread whose budget ends while the kernel cannot be
-//! interrupted runs on for up to L, in every period. With
+//! without being able to switch (`Limits::hold`). A thread whose budget ends
+//! while the kernel cannot be interrupted runs on for up to L; what it ran
+//! too long is taken from its next period (`reserve`), so over any stretch
+//! a context gets its budgets and at most one L more. With
 //!
-//! - U the sum of (Q + L) / T over reservations and band contexts,
-//! - B the sum of Q + L over band contexts,
+//! - U the sum of (Q + L) / T over reservations and of Q / T over band
+//!   contexts,
+//! - B the sum of Q over band contexts and n how many of them there are,
 //! - F the shortest period of a reservation on the core,
 //!
 //! a context is admitted if afterwards
 //!
 //! ```text
-//! U + (2B + L) / F  <=  1 - reserve      (the second term only with a reservation)
-//! 2B + L            <=  the shortest period of a band context
+//! U + (2B + (n + 1) L) / F  <=  1 - reserve    (the second term only with a reservation)
+//! 2B + (n + 1) L            <=  the shortest period of a band context
 //! ```
+//!
+//! A reservation's one L is counted as a rate, L / T, which is the smaller
+//! way to count it: the stretch a reservation can miss in is at least its
+//! period long. A band context's cannot be (the stretch may be shorter than
+//! its period), so it is counted whole.
 //!
 //! Sums are integers: rates in parts per million, rounded up a context, and
 //! nanoseconds. The shortest periods are kept as counts in buckets of a
@@ -65,7 +72,7 @@ pub enum Class {
 pub struct CoreLoad {
     /// The sum of the rates of everything admitted, parts per million.
     rate: u64,
-    /// The sum of Q + L over band contexts, nanoseconds.
+    /// The sum of Q over band contexts, nanoseconds.
     band: u64,
     /// How many reservations and band contexts have a period in each bucket.
     reservations: [u32; BUCKETS],
@@ -89,10 +96,21 @@ impl CoreLoad {
         bands: [0; BUCKETS],
     };
 
-    /// What a context of `budget` every `period` counts for: its budget
-    /// with one hold, over its period, in parts per million, rounded up.
-    pub fn rate_of(budget: u64, period: u64, limits: Limits) -> u64 {
-        ((budget + limits.hold) * WHOLE).div_ceil(period.max(1))
+    /// What a context of `budget` every `period` counts for in the sum of
+    /// rates, in parts per million, rounded up: a reservation's budget with
+    /// one hold over its period, a band context's budget over its period.
+    pub fn rate_of(class: Class, budget: u64, period: u64, limits: Limits) -> u64 {
+        let hold = match class {
+            Class::Reservation => limits.hold,
+            Class::Band => 0,
+        };
+        ((budget + hold) * WHOLE).div_ceil(period.max(1))
+    }
+
+    /// What a context of `budget` every `period` takes of a domain's share,
+    /// whatever its class: its long-run rate, parts per million, rounded up.
+    pub fn share_of(budget: u64, period: u64) -> u64 {
+        (budget * WHOLE).div_ceil(period.max(1))
     }
 
     /// The sum of the rates admitted, parts per million.
@@ -101,7 +119,8 @@ impl CoreLoad {
     }
 
     fn holds(&self, limits: Limits) -> bool {
-        let burst = 2 * self.band + limits.hold;
+        let bands: u64 = self.bands.iter().map(|&n| u64::from(n)).sum();
+        let burst = 2 * self.band + (bands + 1) * limits.hold;
         let whole = WHOLE.saturating_sub(limits.reserve);
         if self.rate > whole {
             return false;
@@ -119,11 +138,11 @@ impl CoreLoad {
     /// `budget` at most that, as `CONTEXT_SET` requires.
     pub fn admit(&mut self, class: Class, budget: u64, period: u64, limits: Limits) -> bool {
         let mut with = *self;
-        with.rate += Self::rate_of(budget, period, limits);
+        with.rate += Self::rate_of(class, budget, period, limits);
         match class {
             Class::Reservation => with.reservations[bucket(period)] += 1,
             Class::Band => {
-                with.band += budget + limits.hold;
+                with.band += budget;
                 with.bands[bucket(period)] += 1;
             }
         }
@@ -137,11 +156,11 @@ impl CoreLoad {
     /// Takes out a context that `admit` counted in, with the same numbers.
     /// What is left still passes the test: every term only falls.
     pub fn remove(&mut self, class: Class, budget: u64, period: u64, limits: Limits) {
-        self.rate -= Self::rate_of(budget, period, limits);
+        self.rate -= Self::rate_of(class, budget, period, limits);
         match class {
             Class::Reservation => self.reservations[bucket(period)] -= 1,
             Class::Band => {
-                self.band -= budget + limits.hold;
+                self.band -= budget;
                 self.bands[bucket(period)] -= 1;
             }
         }

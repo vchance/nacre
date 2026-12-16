@@ -568,6 +568,8 @@ impl<H: Host> Locked<'_, '_, H> {
                 if let Some(thread) = context.bound_thread() {
                     self.unbind(thread, id);
                 }
+                // What its core admitted goes with its last reference
+                // (`release`), which is the caller's next step.
                 None
             }
             Object::Thread { .. } => Some(Reclaimed::Thread),

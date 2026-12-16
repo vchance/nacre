@@ -141,6 +141,13 @@ pub fn kmain() -> ! {
             "budgets: {overruns} overruns, {misses} periods missed, {replenishments} threads put back"
         );
     }
+    let (refused, console) = metrics.admission_totals();
+    if refused + console != 0 {
+        let _ = writeln!(
+            arch::Console,
+            "admission: {refused} refused, {console} console writes on cores that had promised time"
+        );
+    }
     if metrics.deletion_preemptions() != 0 {
         let _ = writeln!(
             arch::Console,

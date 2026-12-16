@@ -90,6 +90,7 @@ pub fn seq_cst_fence() {
 /// 6. `THREAD`: a thread's saved state and wake-up flags.
 /// - `ACCOUNT`: one scheduling context's CPU account, by thread slot: taken
 ///   alone or under the thread's lock, and nothing under it.
+/// - `LOAD`: what one core has admitted of CPU time: taken alone.
 /// 7. `TIMER`: a core's deadline queue.
 /// 8. `RUNQUEUE`: a core's run queue, by core.
 /// 9. `CONSOLE`: the kernel's output, one whole `WRITE` or log line a time.
@@ -115,6 +116,10 @@ pub mod rank {
     /// index, so that it is taken with the thread's lock held and never the
     /// other way round.
     pub const ACCOUNT: u32 = THREAD | 0x8000;
+    /// What one core has admitted (`admit::CoreLoad`): taken alone, by a
+    /// call that holds the world lock exclusively or by a core that counts
+    /// a console write, and nothing under it.
+    pub const LOAD: u32 = THREAD | 0xc000;
     pub const TIMER: u32 = 7 << 16;
     pub const RUNQUEUE: u32 = 8 << 16;
     /// What keeps one core's output whole: taken last, and nothing under it.

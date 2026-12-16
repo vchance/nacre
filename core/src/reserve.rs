@@ -12,6 +12,12 @@
 //! period's end (`deadline`) what was left is lost and the next period
 //! begins with Q. A period that has ended is rolled over when the account is
 //! next looked at, however many have gone by.
+//!
+//! A thread cannot always be stopped the moment its budget ends (the kernel
+//! may be in a hold for it). What it runs past its budget is owed (`owed`)
+//! and taken from the periods that follow, so over any stretch it gets no
+//! more than Q a period and at most one such overrun on top (owner,
+//! 2026-12-16, `docs/review-2026-12-15.md` 12h).
 #![forbid(unsafe_code)]
 
 /// "No event": the time that never comes.
@@ -42,6 +48,8 @@ pub struct Account {
     next: Option<(u64, u64)>,
     /// What is left of Q in this period.
     left: u64,
+    /// What it ran beyond its budget and has not yet paid back.
+    owed: u64,
     /// When this period ends.
     deadline: u64,
     /// Its thread waits for something: it does not want the CPU.
@@ -59,6 +67,7 @@ impl Account {
         period: 0,
         next: None,
         left: 0,
+        owed: 0,
         deadline: 0,
         blocked: true,
         slept: true,
@@ -88,13 +97,22 @@ impl Account {
 
     /// What its context keeps as `resume` when it is unbound at `now`: the
     /// end of this period if any of its budget was used, else 0.
+    ///
+    /// What it owes is kept too, as whole periods: the end is put off by as
+    /// many periods as paying it takes, rounded up.
     pub fn resume(&mut self, now: u64) -> u64 {
         self.roll(now);
         if self.budget != 0 && self.left < self.budget {
-            self.deadline
+            let periods = self.owed.div_ceil(self.budget);
+            self.deadline.saturating_add(self.period.saturating_mul(periods))
         } else {
             0
         }
+    }
+
+    /// What it ran beyond its budget and has yet to pay back.
+    pub fn owed(&self) -> u64 {
+        self.owed
     }
 
     /// Whether it has a budget at all.
@@ -167,18 +185,30 @@ impl Account {
         }
         // Whole periods after it that have ended too: nothing ran in them, or
         // it would have been charged. If the thread wanted the CPU, each is a
-        // miss.
+        // miss, unless what it owed took the whole of that period's budget.
         let gone = (now - self.deadline) / self.period;
+        let paying = (self.owed / self.budget).min(gone);
+        self.owed -= paying * self.budget;
         if !self.blocked {
-            self.totals.misses += gone;
+            self.totals.misses += gone - paying;
         }
         self.deadline = self
             .deadline
             .saturating_add(self.period.saturating_mul(gone + 1));
-        self.left = self.budget;
+        // What is still owed comes out of this period.
+        let pay = self.owed.min(self.budget);
+        self.owed -= pay;
+        self.left = self.budget - pay;
         self.totals.periods += gone + 1;
         self.slept = self.blocked;
         self.throttled = false;
+    }
+
+    /// Takes `ns` of running from what is left; what is not there is owed.
+    fn spend(&mut self, ns: u64) {
+        let paid = ns.min(self.left);
+        self.left -= paid;
+        self.owed = self.owed.saturating_add(ns - paid);
     }
 
     /// Its thread ran for the `ns` that ended at `now`. Answers when its
@@ -190,13 +220,21 @@ impl Account {
         self.totals.used += ns;
         if now >= self.deadline {
             // What ran after the period's end is the next period's.
+            // If it ran through whole periods uncharged (a core that could
+            // not be interrupted for longer than a period, which the model
+            // of `docs/realtime.md` section 8 excludes) their budgets are
+            // lost and all of it is owed by the period it ends in: the
+            // thread is never the better for it. They are not misses.
             let after = (now - self.deadline).min(ns);
-            self.left = self.left.saturating_sub(ns - after);
+            self.spend(ns - after);
+            let blocked = self.blocked;
+            let next = self.next.map_or(self.period, |(_, period)| period);
+            self.blocked |= after >= next && now - self.deadline >= next;
             self.roll(now);
-            let begun = self.deadline.saturating_sub(self.period);
-            self.left = self.left.saturating_sub(after.min(now.saturating_sub(begun)));
+            self.blocked = blocked;
+            self.spend(after);
         } else {
-            self.left = self.left.saturating_sub(ns);
+            self.spend(ns);
         }
         // A thread that is charged runs: it wants the CPU, however it was
         // woken. (One handed its partner's core by a call is not queued, so
@@ -239,7 +277,9 @@ impl Account {
     pub fn replenish(&mut self, now: u64) -> bool {
         if self.throttled && now >= self.deadline {
             self.roll(now);
-            true
+            // Still paying for an overrun: it waits another period.
+            self.throttled = self.left == 0;
+            !self.throttled
         } else {
             false
         }

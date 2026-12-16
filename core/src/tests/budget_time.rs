@@ -140,7 +140,8 @@ fn a_thread_out_of_budget_is_set_aside_until_its_next_period() {
     assert_eq!(rig.world.take_enqueued(), [(t, 1, 5)]);
     assert!(!rig.scheduler.has_throttled());
     assert_eq!(rig.scheduler.next_replenishment(1), None);
-    assert_eq!(info(&mut rig, p, sc), [1, 0, Q + 7, 2, Q, T, Q]);
+    // What it ran beyond its budget came out of the new period.
+    assert_eq!(info(&mut rig, p, sc), [1, 0, Q + 7, 2, Q, T, Q - 7]);
     assert_eq!(rig.scheduler.metrics().budget_totals(), (1, 0, 1));
     rig.check();
 }
@@ -343,7 +344,8 @@ fn what_setting_a_budget_and_a_notification_refuse() {
     ] {
         assert_eq!(set(&mut rig, p, sc, 1, 0, budget, period), failed(status::INVALID), "{budget} {period}");
     }
-    for (budget, period) in [(small, min), (min, min), (max, max), (small, max)] {
+    // What a core can promise (`tests/admission.rs` has what it cannot).
+    for (budget, period) in [(small, min), (min / 4, min), (max / 4, max), (small, max)] {
         assert_eq!(
             set(&mut rig, p, sc, 1, 0, budget, period),
             super::harness::Outcome::Reply([status::OK, 0, 0]),
@@ -408,4 +410,28 @@ fn started_threads_go_to_the_cores_in_turn() {
         cores.push(queued[0].1);
     }
     assert_eq!(cores, [0, 1, 2, 3, 0, 1]);
+}
+
+#[test]
+fn a_thread_that_ran_far_past_its_budget_waits_until_it_has_paid() {
+    let (mut rig, p, _) = one();
+    let (_, t, id, sc, deadline) = running(&mut rig, p);
+    // Its core could not stop it for two budgets and a half beyond its own.
+    run_for(&mut rig, id, Q + 2 * Q + Q / 2);
+    rig.world.take_enqueued();
+    assert_eq!(give_up(&mut rig, id), Yielded::Throttled);
+    // The next two periods' budgets go to the debt: it stays set aside, and
+    // its core is told of the period after each.
+    for k in 0..2 {
+        rig.world.advance(deadline + k * T - rig.world.now());
+        assert!(!rig.scheduler.replenish(1, rig.world.now()));
+        assert!(rig.world.take_enqueued().is_empty());
+        assert_eq!(rig.scheduler.next_replenishment(1), Some(deadline + (k + 1) * T));
+    }
+    rig.world.advance(T);
+    assert!(rig.scheduler.replenish(1, rig.world.now()));
+    assert_eq!(rig.world.take_enqueued(), [(t, 1, 5)]);
+    // Half a budget in the third, and one overrun counted for it all.
+    assert_eq!(info(&mut rig, p, sc), [1, 0, 3 * Q + Q / 2, 4, Q, T, Q / 2]);
+    rig.check();
 }

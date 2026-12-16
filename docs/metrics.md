@@ -89,7 +89,12 @@ are `CoreCounters`, one a core, taken from the kernel pool at boot
 (`Metrics::install`). `CoreMetrics` (idle time, interrupts, kicks, shootdowns)
 is made there too, in `kernel/src/process.rs`.
 
-**Layout, version 8 (`LAYOUT_VERSION`).** Version 8 adds three counts to
+**Layout, version 9 (`LAYOUT_VERSION`).** Version 9 adds two more counts
+to each core's `KernelSlot`, in what was padding: `refused` (budgets and
+shares admission refused, `docs/realtime.md` 7b) and `console_on_reserved`
+(console writes and kernel log lines on the core while it held an admitted
+context: each may have broken a promise). The end-of-run report prints
+their sums when either is not zero. Version 8 adds three counts to
 each core's `KernelSlot`, in what was padding: `overruns` (threads set aside
 out of CPU budget), `misses` (periods that ended with budget left though the
 thread was ready throughout) and `replenishments` (threads put back at their
@@ -112,7 +117,8 @@ per core), and the kernel's (`slow_calls` and so on). Per core, a
 system-call buckets) a thread slot, a 64-byte `DomainSlot` (epoch, `cpu_ns`,
 `runs`, `syscalls`, `ipc_sent`, `ipc_received`, `faults`, `preemptions`) a
 domain slot, a 64-byte `KernelSlot` (`fast_calls`, `fast_replies`,
-`overruns`, `misses`, `replenishments`), and a
+`overruns`, `misses`, `replenishments`, `refused`, `console_on_reserved`),
+and a
 448-byte `LockSlot` for each of 43 kinds of hold of the global lock: the call
 buckets, a fault, a step of teardown or revocation, and the rest. Also a
 64-byte `CoreSlot` a core (`idle_ns`, `interrupts`, `kicks`,

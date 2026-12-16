@@ -3,6 +3,7 @@
 
 mod allocate;
 mod admit;
+mod admission;
 mod budget;
 mod budget_time;
 mod cap;

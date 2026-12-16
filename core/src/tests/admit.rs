@@ -16,7 +16,8 @@
 //! - Best effort runs when nothing else does.
 //! - Whatever runs may begin a hold of up to L ticks, in which the core
 //!   cannot switch: charged to it, and run to its end though its budget is
-//!   spent, which is how a budget is overrun.
+//!   spent, which is how a budget is overrun. What a context ran too long
+//!   is taken from its next period, as `reserve` has it.
 //!
 //! A reservation misses when a period ends with budget left.
 
@@ -66,6 +67,8 @@ fn simulate(tasks: &[Task], hold: u64, ticks: u64, holds: Holds, seed: u64) -> O
     let mut random = Random(seed | 1);
     let n = tasks.len();
     let mut left = vec![0u64; n];
+    // What each ran beyond its budget, to be paid from its next period.
+    let mut owed = vec![0u64; n];
     // When a band context starts wanting the CPU in this period.
     let mut from = vec![0u64; n];
     // Who holds the core, and for how many more ticks. `n` is best effort.
@@ -73,10 +76,13 @@ fn simulate(tasks: &[Task], hold: u64, ticks: u64, holds: Holds, seed: u64) -> O
     for now in 0..ticks {
         for (i, task) in tasks.iter().enumerate() {
             if now >= task.offset && (now - task.offset) % task.period == 0 {
+                // Budget left, and not because the period began in debt.
                 if task.class == Class::Reservation && left[i] > 0 && now > task.offset {
                     return Some((i, now));
                 }
-                left[i] = task.budget;
+                let pay = owed[i].min(task.budget);
+                owed[i] -= pay;
+                left[i] = task.budget - pay;
                 from[i] = now
                     + match holds {
                         Holds::Random => random.below(task.period - task.budget + 1),
@@ -117,7 +123,11 @@ fn simulate(tasks: &[Task], hold: u64, ticks: u64, holds: Holds, seed: u64) -> O
             }
         };
         if running < n {
-            left[running] = left[running].saturating_sub(1);
+            if left[running] > 0 {
+                left[running] -= 1;
+            } else {
+                owed[running] += 1;
+            }
         }
         held = match held {
             Some((who, more)) if more > 1 => Some((who, more - 1)),
@@ -198,14 +208,15 @@ proptest! {
 }
 
 /// The test as `docs/realtime.md` first had it counted the hold once for the
-/// core: U + U_b + (2B + L) / F <= 1 - reserve. Five reservations of 300 us
-/// in 2 ms with a hold of 300 us pass that (0.75 + 0.15), and miss: each
-/// overruns its budget by the rest of a hold in every period, 2.5 ms of work
-/// in 2 ms. The test here counts each budget as Q + L and admits two.
+/// core: U + U_b + (2B + L) / F <= 1 - reserve, budgets as Q. Five
+/// reservations of 300 us in 2 ms and one of 100 us with a hold of 300 us
+/// pass that (0.8 + 0.15), and miss: in one period each of the five can run
+/// its budget and the rest of a hold. The test here counts a reservation as
+/// (Q + L) / T and admits two of them.
 #[test]
 fn a_hold_counted_once_for_the_core_admits_a_set_that_misses() {
     let hold = 3;
-    let five: Vec<Task> = (0..5)
+    let mut six: Vec<Task> = (0..5)
         .map(|_| Task {
             class: Class::Reservation,
             budget: 3,
@@ -213,14 +224,20 @@ fn a_hold_counted_once_for_the_core_admits_a_set_that_misses() {
             offset: 0,
         })
         .collect();
-    let utilisation: u64 = five.iter().map(|task| task.budget * 1_000_000 / task.period).sum();
+    six.push(Task {
+        class: Class::Reservation,
+        budget: 1,
+        period: 20,
+        offset: 0,
+    });
+    let utilisation: u64 = six.iter().map(|task| task.budget * 1_000_000 / task.period).sum();
     assert!(utilisation + hold * 1_000_000 / 20 <= 950_000, "the first form admits them");
-    assert!(simulate(&five, hold, 400, Holds::Worst, 1).is_some(), "and they miss");
+    assert!(simulate(&six, hold, 400, Holds::Worst, 1).is_some(), "and they miss");
     let limits = Limits {
         hold: hold * TICK,
         reserve: 50_000,
     };
-    let (_, tasks) = admitted(&five, limits);
+    let (_, tasks) = admitted(&six[..5], limits);
     assert_eq!(tasks.len(), 2, "0.3 each with the hold, and 0.15 for the core's");
     assert_eq!(simulate(&tasks, hold, 400, Holds::Worst, 1), None);
 }
@@ -233,21 +250,23 @@ fn what_the_test_refuses() {
         reserve: 50_000,
     };
     let mut load = CoreLoad::EMPTY;
-    // A band context alone: its rate, and a period of two budgets and a hold.
-    assert!(!load.admit(Class::Band, ms, 2 * ms, limits), "2 * 1.1 + 0.1 ms in 2 ms");
+    // A band context alone: two budgets and two holds within its period.
+    assert!(!load.admit(Class::Band, ms, 2 * ms, limits), "2 + 0.2 ms in 2 ms");
     assert!(load.admit(Class::Band, 2 * ms, 20 * ms, limits));
-    assert_eq!(load.rate(), 105_000);
+    assert_eq!(load.rate(), 100_000);
     // A reservation of a short period beside it pays for the band's burst:
-    // (2 * 2.1 + 0.1) ms in 4 ms is more than a core.
+    // (2 * 2 + 0.2) ms in 4 ms is more than a core.
     assert!(!load.admit(Class::Reservation, ms, 4 * ms, limits));
-    // In 16 ms it is 0.27 of one, and the rates 0.105 and 0.55.
+    // In 16 ms it is 0.2625 of one, and the rates 0.1 and 0.55.
     assert!(load.admit(Class::Reservation, 8 * ms + 700_000, 16 * ms, limits));
-    assert_eq!(load.rate(), 655_000);
-    // What is left: 0.95 - 0.655 - 0.26875.
-    assert!(!load.admit(Class::Reservation, 3 * ms, 100 * ms, limits));
-    assert!(load.admit(Class::Reservation, 2 * ms, 100 * ms, limits));
+    assert_eq!(load.rate(), 650_000);
+    // What is left: 0.95 - 0.65 - 0.2625 = 0.0375.
+    assert!(!load.admit(Class::Reservation, 4 * ms, 100 * ms, limits));
+    assert!(load.admit(Class::Reservation, 3 * ms, 100 * ms, limits));
     // The reserve is not for sale.
     let mut alone = CoreLoad::EMPTY;
     assert!(!alone.admit(Class::Reservation, 96 * ms, 100 * ms, limits));
     assert!(alone.admit(Class::Reservation, 94 * ms, 100 * ms, limits));
+    // A domain's share is the long-run rate, without the hold.
+    assert_eq!(CoreLoad::share_of(2 * ms, 20 * ms), 100_000);
 }

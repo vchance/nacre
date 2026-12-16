@@ -13,15 +13,16 @@ struct Model {
     period: u64,
     next: Option<(u64, u64)>,
     left: u64,
+    /// Run beyond the budget and not yet paid back.
+    owed: u64,
     deadline: u64,
     blocked: bool,
     slept: bool,
     throttled: bool,
     totals: Totals,
-    /// What ran in the period that is running, and the most any period saw
-    /// beyond its budget.
-    ran: u64,
-    excess: u64,
+    /// The budget of every period begun, less what was lost unused at its
+    /// end or cut by a new budget: what the thread was entitled to run.
+    granted: u64,
 }
 
 impl Model {
@@ -32,17 +33,21 @@ impl Model {
         if !self.slept && self.left > 0 {
             self.totals.misses += 1;
         }
-        self.excess = self.excess.max(self.ran.saturating_sub(self.budget));
-        self.ran = 0;
+        self.granted -= self.left;
         if let Some((budget, period)) = self.next.take() {
             self.budget = budget;
             self.period = period;
         }
         self.deadline += self.period;
-        self.left = self.budget;
+        // What is owed comes out of the new period first.
+        let pay = self.owed.min(self.budget);
+        self.owed -= pay;
+        self.left = self.budget - pay;
+        self.granted += self.budget;
         self.totals.periods += 1;
         self.slept = self.blocked;
-        self.throttled = false;
+        // Still paying: it stays set aside.
+        self.throttled = self.throttled && self.left == 0;
     }
 
     fn set(&mut self, now: u64, budget: u64, period: u64) {
@@ -51,41 +56,49 @@ impl Model {
                 blocked: self.blocked,
                 slept: true,
                 totals: self.totals,
-                excess: self.excess,
                 ..Model::default()
             };
         } else if self.budget == 0 {
             self.budget = budget;
             self.period = period;
             self.left = budget;
+            // Counted from what was used before this budget.
+            self.granted = budget + self.totals.used;
             self.deadline = now + period;
             self.slept = true;
             self.totals.periods += 1;
         } else {
             self.next = ((budget, period) != (self.budget, self.period)).then_some((budget, period));
+            self.granted -= self.left - self.left.min(budget);
             self.left = self.left.min(budget);
         }
     }
 
-    /// The thread runs for the tick that begins at `now`.
-    fn run(&mut self, now: u64) {
+    /// The thread runs for a tick.
+    fn run(&mut self) {
         if self.budget == 0 {
             return;
         }
-        self.left -= 1;
-        self.ran += 1;
         self.totals.used += 1;
-        if self.left == 0 && now + 1 < self.deadline {
-            self.throttled = true;
-            self.totals.overruns += 1;
+        if self.left > 0 {
+            self.left -= 1;
+        } else {
+            self.owed += 1;
         }
+    }
+
+    /// Its core finds it out of budget and sets it aside.
+    fn throttle(&mut self) {
+        self.throttled = true;
+        self.totals.overruns += 1;
     }
 }
 
 #[derive(Clone, Debug)]
 enum Op {
-    /// The thread runs for up to this many ticks, if it may.
-    Run(u64),
+    /// The thread runs for up to this many ticks, if it may, and when its
+    /// budget ends its core is this many ticks late in stopping it.
+    Run(u64, u64),
     /// Time passes with the thread as it is.
     Pass(u64),
     Block,
@@ -96,7 +109,7 @@ enum Op {
 
 fn op() -> impl Strategy<Value = Op> {
     prop_oneof![
-        4 => (1..30u64).prop_map(Op::Run),
+        4 => (1..30u64, prop_oneof![3 => Just(0u64), 1 => 1..25u64]).prop_map(|(t, late)| Op::Run(t, late)),
         3 => (1..30u64).prop_map(Op::Pass),
         1 => Just(Op::Block),
         2 => Just(Op::Wake),
@@ -148,8 +161,7 @@ proptest! {
                     if account.spent() && !account.is_throttled() {
                         // Woken out of budget: set aside, as `enqueue` does.
                         account.throttle();
-                        model.throttled = true;
-                        model.totals.overruns += 1;
+                        model.throttle();
                     }
                 }
                 Op::Pass(ticks) => {
@@ -160,7 +172,7 @@ proptest! {
                     }
                     model.boundary(now);
                 }
-                Op::Run(ticks) => {
+                Op::Run(ticks, late) => {
                     let end = now + ticks;
                     while now < end {
                         model.boundary(now);
@@ -170,25 +182,37 @@ proptest! {
                             account.replenish(now);
                             continue;
                         }
-                        // The core runs it up to its next event, and charges.
+                        // The core takes it up, and learns its next event.
                         let event = account.charge(now, 0);
                         prop_assert!(event >= now);
+                        prop_assert_eq!(account.spent(), model.budget != 0 && model.left == 0);
                         if account.spent() {
+                            // Out before it ran (it still owes): set aside.
                             prop_assert_eq!(event, now);
                             account.throttle();
-                            // The model saw this when the last tick ran.
+                            model.throttle();
                             continue;
                         }
-                        let until = event.min(end);
+                        // It runs to its event, or to the end of the turn,
+                        // and past its budget's end by `late` if that came.
+                        let mut until = event.min(end);
                         prop_assert!(until > now, "an account not spent runs");
+                        let out = model.budget != 0 && until == now + model.left && until < model.deadline;
+                        if out {
+                            // Not through a whole period: see `charge`.
+                            until = (until + late).min(model.deadline + model.next.map_or(model.period, |next| next.1) - 1);
+                        }
                         for tick in now..until {
                             model.boundary(tick);
-                            model.run(tick);
+                            model.run();
                         }
-                        prop_assert_eq!(account.charge(until, until - now).max(until), account.event(until));
+                        account.charge(until, until - now);
                         now = until;
+                        model.boundary(now);
+                        prop_assert_eq!(account.spent(), model.budget != 0 && model.left == 0);
                         if account.spent() {
                             account.throttle();
+                            model.throttle();
                         }
                     }
                     model.boundary(now);
@@ -198,35 +222,55 @@ proptest! {
             prop_assert_eq!(real.has_budget(), model.budget != 0);
             if model.budget != 0 {
                 prop_assert_eq!(real.left(), model.left, "left at {}", now);
+                prop_assert_eq!(real.owed(), model.owed, "owed at {}", now);
+                // Over any stretch: no more than was granted, but for what
+                // is still owed, which is one lateness at most.
+                prop_assert_eq!(model.totals.used + model.left, model.granted + model.owed);
                 prop_assert_eq!(real.deadline(), model.deadline);
                 prop_assert_eq!(real.is_throttled(), model.throttled);
                 prop_assert_eq!(real.parameters(), model.next.unwrap_or((model.budget, model.period)));
             }
             prop_assert_eq!(real.totals(), model.totals);
-            prop_assert_eq!(model.excess, 0, "a period ran more than its budget");
-            prop_assert!(model.ran <= model.budget || model.budget == 0);
         }
     }
 
     /// A charge that comes late (the core could not stop the thread at its
-    /// event) never gives the thread budget back: what is left only falls
-    /// within a period, and the overshoot past a period's end is taken from
-    /// the next.
+    /// event) never gives the thread budget: what it ran beyond its budgets
+    /// is owed, and what is owed is exactly what it ran less what the
+    /// periods begun allowed.
     #[test]
-    fn a_late_charge_is_taken_from_the_next_period(
-        budget in 1..50u64, more in 0..50u64, start in 0..100u64, late in 0..40u64,
+    fn a_late_charge_is_owed(
+        budget in 1..50u64, more in 0..50u64, start in 0..100u64, late in 0..200u64,
     ) {
         let period = budget + more;
+        // Into the second period, not through it.
+        let late = late % period;
         let mut account = Account::NONE;
         account.wake(start);
         account.set(start, budget, period);
         // It runs from the start to `late` past the end of its first period.
         let now = start + period + late;
         account.charge(now, period + late);
-        let begun = (late / period) * period;
-        prop_assert_eq!(account.deadline(), start + period + begun + period);
-        prop_assert_eq!(account.left(), budget.saturating_sub(late - begun));
-        prop_assert_eq!(account.totals().used, period + late);
+        let begun = late / period + 2;
+        prop_assert_eq!(account.deadline(), start + begun * period);
+        prop_assert_eq!(account.totals().periods, begun);
+        prop_assert!(account.left() == 0 || account.owed() == 0);
+        prop_assert_eq!(account.left() + period + late, begun * budget + account.owed());
+        // Set aside, it comes back when its debt is paid and not before:
+        // a period for every budget owed.
+        if account.spent() {
+            account.throttle();
+            let owed = account.owed();
+            let mut waits = 0;
+            let mut at = account.deadline();
+            while !account.replenish(at) {
+                at = account.deadline();
+                waits += 1;
+                prop_assert!(waits <= 300);
+            }
+            prop_assert_eq!(waits, owed / budget);
+            prop_assert_eq!(account.left(), budget - owed % budget);
+        }
     }
 }
 
