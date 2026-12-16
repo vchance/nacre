@@ -83,7 +83,7 @@ use crate::sync::atomic::Ordering::{Acquire, Relaxed, Release};
 use crate::sync::atomic::{AtomicU64, fence};
 
 /// The version of the layout of the structures below.
-pub const LAYOUT_VERSION: u32 = 8;
+pub const LAYOUT_VERSION: u32 = 9;
 
 /// How many cores the tests' and fakes' counters are for.
 #[cfg(any(test, feature = "fake"))]
@@ -276,7 +276,11 @@ pub struct KernelSlot {
     pub overruns: AtomicU64,
     pub misses: AtomicU64,
     pub replenishments: AtomicU64,
-    _pad: [u64; 3],
+    /// Admission (`docs/realtime.md` 7b): budgets and shares refused, and
+    /// console writes on this core while it held an admitted context.
+    pub refused: AtomicU64,
+    pub console_on_reserved: AtomicU64,
+    _pad: [u64; 1],
 }
 
 /// The kernel's counters.
@@ -539,7 +543,9 @@ impl KernelSlot {
                 overruns: AtomicU64::new(0),
                 misses: AtomicU64::new(0),
                 replenishments: AtomicU64::new(0),
-                _pad: [0; 3],
+                refused: AtomicU64::new(0),
+                console_on_reserved: AtomicU64::new(0),
+                _pad: [0; 1],
             }
         }
     }
@@ -1091,6 +1097,23 @@ impl Metrics {
             add(&counters.kernel.misses, misses);
             add(&counters.kernel.replenishments, replenishments);
         }
+    }
+
+    /// `core` refused `refused` budgets or shares, and wrote to the console
+    /// `console` times while it held an admitted context.
+    pub fn admission_events(&self, core: usize, refused: u64, console: u64) {
+        if let Some(counters) = self.cores().get(core) {
+            add(&counters.kernel.refused, refused);
+            add(&counters.kernel.console_on_reserved, console);
+        }
+    }
+
+    /// Budgets and shares refused, and console writes on cores that held
+    /// an admitted context, over all cores.
+    pub fn admission_totals(&self) -> (u64, u64) {
+        self.cores().iter().fold((0, 0), |(r, c), core| {
+            (r + get(&core.kernel.refused), c + get(&core.kernel.console_on_reserved))
+        })
     }
 
     /// A call took the global lock, which the caller holds.

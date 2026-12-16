@@ -1022,6 +1022,8 @@ def check(text, cores, arm=False, machine=None, window=None):
         # CPU budgets (docs/realtime.md 7a): a thread that never waits is set
         # aside when its budget is spent, a lower one runs meanwhile, and the
         # budget comes back at each period. Counters and order, no times.
+        # Admission (7b): refused by the core's test, and by the share.
+        "reserve: a budget its core cannot keep and one beyond the share were refused",
         "reserve: a lower thread ran beside a higher one that never waits",
         "reserve: a budget of 2 ms in 20 ms ran out 3 times and came back",
         "[kernel] root exited",

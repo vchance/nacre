@@ -68,7 +68,21 @@ fn test() -> Result<(), Error> {
         println!("reserve: WRONG, a budget that cannot be was not refused");
     }
     context_set_budget(context, 2, 0, BUDGET_NS, PERIOD_NS)?;
+    // Admission (`docs/realtime.md` 7b). A second budget that the core
+    // cannot keep beside the first is refused, and so is binding one that
+    // is more than this program's share of CPU, a fifth of a core.
+    let greedy = create_context(BUDGET)?;
+    let refused = context_set_budget(greedy, 1, 0, 15 * PERIOD_NS / 20, PERIOD_NS);
     let spending = thread_create(BUDGET)?;
+    // 4.5 ms in 20 ms fits the core, and is 0.225 of one.
+    context_set_budget(greedy, 1, 0, 9 * PERIOD_NS / 40, PERIOD_NS)?;
+    let beyond = context_bind(greedy, spending);
+    delete(greedy)?;
+    if (refused, beyond) == (Err(Error::NotAdmitted), Err(Error::NotAdmitted)) {
+        println!("reserve: a budget its core cannot keep and one beyond the share were refused");
+    } else {
+        println!("reserve: WRONG, admission answered {refused:?} and {beyond:?}");
+    }
     context_bind(context, spending)?;
     context_notify(context, over, 1)?;
     thread_start(spending, spender, STACKS + STACK_PAGES * PAGE, 0)?;

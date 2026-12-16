@@ -243,7 +243,7 @@ impl Driver {
             assert!(self.scheduler.admit(run.id(), 1).is_some());
             return;
         };
-        assert!(result[0] <= status::NOT_READY, "woken with status {}", result[0]);
+        assert!(result[0] <= status::NOT_ADMITTED, "woken with status {}", result[0]);
     }
 
     fn collect(&mut self) {
@@ -463,6 +463,8 @@ impl Driver {
             call::DOMAIN_CEILING => {
                 args[0] = child.unwrap_or(args[0]);
                 args[1] %= abi::sched::LEVELS + 2;
+                // A share: none, some, or more than there is.
+                args[2] = [0, 150_000, 600_000, args[2]][(seed >> 4) as usize % 4];
             }
             call::THREAD_CREATE => {
                 args[0] = BUDGET_SLOT;
@@ -746,7 +748,7 @@ fuzz_target!(|data: &[u8]| {
         }
         if let Some(result) = d.event(p, event) {
             assert!(
-                result[0] <= status::NOT_READY,
+                result[0] <= status::NOT_ADMITTED,
                 "call {number} gave status {}",
                 result[0]
             );

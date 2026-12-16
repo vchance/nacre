@@ -52,6 +52,9 @@ pub enum Error {
     /// random bytes before the generator is seeded, the time on a machine
     /// with no clock.
     NotReady,
+    /// The CPU time asked for cannot be promised: the core has promised too
+    /// much, or the domain's share does not cover it.
+    NotAdmitted,
     Unknown(u64),
 }
 
@@ -132,6 +135,7 @@ pub fn check(status: u64) -> Result<(), Error> {
         status::TIMED_OUT => Err(Error::TimedOut),
         status::REFUSED => Err(Error::Refused),
         status::NOT_READY => Err(Error::NotReady),
+        status::NOT_ADMITTED => Err(Error::NotAdmitted),
         other => Err(Error::Unknown(other)),
     }
 }
@@ -774,8 +778,20 @@ pub fn context_bind(context: u64, thread: u64) -> Result<(), Error> {
 }
 
 /// The highest priority the threads of the domain `domain` names may have.
+/// It is given no share of CPU, or loses the one it had: its threads can be
+/// bound to no context with a budget (`domain_share`).
 pub fn domain_ceiling(domain: u64, priority: u64) -> Result<(), Error> {
-    syscall(call::DOMAIN_CEILING, [domain, priority, 0, 0]).map(drop)
+    domain_share(domain, priority, 0)
+}
+
+/// As `domain_ceiling`, and gives the domain `share` of this program's own
+/// CPU share, in parts per million of one core (`abi::sched::SHARE_WHOLE`):
+/// what contexts with budgets bound to its threads may add up to. It comes
+/// back when the domain ends or the share is lowered. `NotAdmitted` for
+/// more than this program has left, or less than the domain has spent;
+/// `NotPermitted` to change a share another domain gave.
+pub fn domain_share(domain: u64, priority: u64, share: u64) -> Result<(), Error> {
+    syscall(call::DOMAIN_CEILING, [domain, priority, share, 0]).map(drop)
 }
 
 /// A new endpoint, which the program can send and receive on, paid for by the

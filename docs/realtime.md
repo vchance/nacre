@@ -1,17 +1,14 @@
 # Real-time scheduling
 
-Status: stages 1 to 3 (section 5) are built: fixed priorities, bounded
-paths, and budgets and periods on scheduling contexts (7a, ABI 3.3). Stages
-4 to 6 are not: admission, the deadline class with the band of 16 levels,
-and donation. They follow the owner's decision of 2026-12-15
-(docs/review-2026-12-15.md 12a, decision 6; 12b, decisions 4 and 5):
-**deadline-scheduled reservations with a utilisation test, plus a band of 16
-fixed priorities for drivers**, in place of fixed priority with budgets and
-response-time analysis. Sections 8 to 10 are their plan; section 8's
-admission test was checked and corrected on 2026-12-15 and its arithmetic is
-in the tree, unused. Until stage 4 a budget is a limit on its thread and a
-promise to nobody: a core may be given more than it has, and a context with
-a priority and no budget can still keep its core.
+Status: stages 1 to 4 (section 5) are built: fixed priorities, bounded
+paths, budgets and periods on scheduling contexts (7a, ABI 3.3), and
+admission with a split share (7b, ABI 3.4). Stages 5 and 6 follow the
+owner's decision of 2026-12-15 (docs/review-2026-12-15.md 12a, decision 6;
+12b, decisions 4 and 5; 12h): **deadline-scheduled reservations with a
+utilisation test, plus a band of 16 fixed priorities for drivers**, in place
+of fixed priority with budgets and response-time analysis. Each stage's
+section (7a onwards) is written before its code; sections 8 to 10 are the
+plan they follow, and say where a stage changed it.
 
 ## 1. Decisions
 
@@ -131,11 +128,10 @@ behaving as before.
    No stealing. The priorities are still stage 1's 256, and a context with no
    budget is still allowed, so this stage is still trust, but a thread that
    was given a budget no longer owns its core.
-4. **Admission (not built).** The utilisation test of section 8 per core,
-   the domain's share, splitting a ceiling among children. The test's
-   arithmetic is written and checked against a simulator (`core/src/admit.rs`,
-   `tests/admit.rs`); no call uses it yet, so a core can still be promised
-   more than it has.
+4. **Admission (section 7b).** The utilisation test of section 8 per core
+   at `CONTEXT_SET`, refused with `NOT_ADMITTED`; a domain's share of CPU,
+   split among its children by `DOMAIN_CEILING` and charged at
+   `CONTEXT_BIND`.
 5. **The deadline class and the driver band (not built).** Reservations
    queued by deadline; the band cut to 16 levels, every band context with a
    budget.
@@ -355,12 +351,19 @@ fixed grid:
   context that has a budget, bound or not, for that reason.) Taking the
   budget away (both words 0) and giving one again starts a new grid at once:
   that is a new reservation, which stage 4 will have to admit again.
-- A charge that comes late, because the core could not stop the thread at
-  its event (it was in the kernel, or the interrupt was late), is not
-  forgotten: time run past the end of a period is taken from the period it
-  ran into. (Only from that one: a thread that ran through several whole
-  periods without a charge, which takes a core that could not be
-  interrupted for that long, is charged the last of them.)
+- A thread cannot always be stopped the moment its budget ends (it was in
+  the kernel, or the interrupt was late). What it runs beyond its budget is
+  **owed** and taken from the periods that follow, whether it ran on inside
+  the period or past its end (owner, 2026-12-16, review 12h decision 1;
+  as first built only time past the period's end was). So over any stretch
+  a context gets Q a period and at most one lateness more, and its long-run
+  rate is exactly Q/T. A period that begins with nothing left, because all
+  of its budget went to the debt, leaves the thread set aside for another.
+  Unbinding keeps the debt as whole periods the context stays spent for,
+  rounded up. (A thread that ran through whole periods without a charge,
+  which takes a core that could not be interrupted for longer than a
+  period, loses those periods' budgets and owes all of it: never the better
+  for it.)
 
 **Where it is kept.** The account is the context's, but it is charged by a
 core that holds no world lock, so while the context is bound it lives in a
@@ -453,6 +456,89 @@ Counters and order only, no times.
 **Not measured.** The cost of a charge on the IPC paths in the real kernel,
 and the timer writes a second with and without the slice.
 
+## 7b. Stage 4: admission (as built)
+
+ABI 3.4, `feature::ADMISSION`, a new status `NOT_ADMITTED` (12).
+
+**What is admitted, and when.** Every context that has a budget is counted
+on the core it names, bound or not, from the `CONTEXT_SET` that gave it the
+budget until the budget is taken away or the context goes (its last
+capability, or the budget that paid for it). So binding, unbinding and
+moving threads between admitted contexts never changes what a core has
+promised, and two contexts bound in turn cannot take more than was
+admitted. `CONTEXT_SET` that changes the budget, the period or the core
+takes the old numbers out and tests the new; refused, it answers
+`NOT_ADMITTED` and the context is as it was. The test is section 8's, with
+the corrected arithmetic of `core/src/admit.rs`. Until stage 5 every
+context has one of stage 1's priorities, so every one is counted as a band
+context: the rates must fit in the core less the reserve, and two of every
+budget and a hold a context and one more must fit in the shortest period on
+the core. A core's sums are under one lock of its own, taken alone under
+the world lock (`rank::LOAD`); nothing reads them on a fast path.
+
+**L** is `Limits::hold`, set once at boot (`Scheduler::set_hold`; the kernel
+passes `process::HOLD_NS`, 100 us: there is no boot command line yet, so
+"boot setting" is that constant). It does not cover the holds section 7
+marks "remains": the console's 22 ms for a `WRITE` and 9 ms for a kernel log
+line, `settle`, a `DESTROY` of what pays for the caller, the relinking of
+591 children. A core that runs one of those while it holds admitted
+contexts breaks their promise. **Console writes are not kept off such
+cores by the kernel.** Refusing `WRITE` there would take the diagnostics of
+every program that shares the core, and moving the writer is the migration
+the owner ruled out. What is done instead: each `WRITE` and each kernel log
+line on a core that holds an admitted context is counted
+(`console_on_reserved`, a core's count in the metrics pages, printed at the
+end of the run when not zero), and the rule is stated here: until the
+console has a buffer and a transmit interrupt, put reservations on cores
+whose threads do not write, and read that count as "promises that may have
+been broken".
+
+**The share** (owner, 2026-12-16, review 12h decision 3). A domain has a
+share of CPU in parts per million of one core (`sched::SHARE_WHOLE` is one
+core; a domain the kernel starts has one a core of the machine). It is
+spent two ways, and both are refused with `NOT_ADMITTED` beyond what is
+left:
+
+- `CONTEXT_BIND` of a context with a budget to a thread of the domain takes
+  Q/T of it (rounded up), for as long as the binding lasts; `CONTEXT_SET`
+  of a bound context takes or returns the difference.
+- `DOMAIN_CEILING (domain, level, share)` gives the child that much of the
+  caller's own share: a split, taken from the giver while the child lives
+  and returned when the child's domain ends, or when the giver lowers it
+  (which is refused below what the child has spent). Only the domain that
+  gave a child its share may change it; another holder of the capability
+  may change the level and must pass the share as it is.
+
+A new domain's share is 0: it can bind no context with a budget until it is
+given one. If the giver ends first the child keeps what it has, and that
+part is not returned to the giver's own giver (it would be counted twice):
+it is lost until the child ends too, and then for good. The share limits
+what a domain's threads may be promised in total, over all cores; the
+per-core test limits what a core promises. Both must hold.
+
+**Bounds.** `CONTEXT_SET`, `CONTEXT_BIND` and `DOMAIN_CEILING` hold the
+world lock as before; admission adds a constant (ten buckets summed). A
+domain's end adds one pass over the 64 domain slots, to forget it as a
+giver.
+
+**What stage 4 does not give.** The test promises deadlines to the classes
+of section 8, and the kernel still runs stage 1's priorities: a context
+with a budget is throttled and counted, but which of two ready contexts
+runs is by priority, not by deadline, and a context with a priority and no
+budget is still admitted to anything, counted nowhere, and can keep its
+core. Stage 5 closes both.
+
+**Tests.** `tests/admit.rs`: the arithmetic against the one-core simulator
+(section 8). `tests/admission.rs`: what `CONTEXT_SET` admits and refuses on
+a core and that a refusal changes nothing; what goes with a context, a
+budget taken away, a move to another core; the share: given, split, spent
+at bind, refused, returned at a child's end and at an unbind, a giver that
+ends first; and a proptest of random calls against a model that adds every
+core's contexts and every domain's share up from nothing. No new loom
+model: every path here holds the world lock exclusively and nothing reads
+the sums without it. Matrix (`user/src/reserve.rs`): a second budget the
+core cannot keep is refused with `NOT_ADMITTED` and the first goes on.
+
 ## 8. Reservations in detail (proposal)
 
 **State.** A reservation has a remaining budget q and a deadline d.
@@ -493,20 +579,22 @@ counts 2B. Out of budget, a band thread waits like a reservation.
 is at least 10 µs and at most T (`abi::sched`, as built in 7a).
 
 **Admission, per core** (corrected 2026-12-15 after the check the first
-version asked for; the arithmetic is `core/src/admit.rs`, not yet called by
-the kernel). L is the longest time a core runs without being able to switch
-threads: a kernel hold, and the wait for a lock another core holds, since
-interrupts are off for both (section 7's table; a boot setting until it is
-measured on the machine). Every budget is counted as Q + L. With
+version asked for, and again on 2026-12-16 for the owner's decision that an
+overrun is paid back; the arithmetic is `core/src/admit.rs`, used by
+`CONTEXT_SET` since stage 4, section 7b). L is the longest time a core runs
+without being able to switch threads: a kernel hold, and the wait for a lock
+another core holds, since interrupts are off for both (a boot setting,
+100 us unless set; see 7b for what it does not cover). With
 
-- U the sum of (Q + L)/T over the core's reservations and band contexts,
-- B the sum of Q + L over its band contexts,
+- U the sum of (Q + L)/T over the core's reservations and of Q/T over its
+  band contexts,
+- B the sum of Q over its band contexts, and n how many there are,
 - F the shortest period of a reservation on the core,
 
 a new or changed context is admitted if afterwards
 
-    U + (2B + L) / F  <=  1 - reserve          (reserve = 0.05)
-    2B + L            <=  the shortest period of a band context
+    U + (2B + (n + 1)·L) / F  <=  1 - reserve          (reserve = 0.05)
+    2B + (n + 1)·L            <=  the shortest period of a band context
 
 (the second term of the first line only if the core has a reservation), else
 refused; a context that goes gives its share back. The kernel keeps U in
@@ -523,22 +611,31 @@ Here three things take time first.
   overlaps at most t/T + 2 of its periods, so the band takes at most
   U_b·t + 2B.
 - *Overrun.* A thread whose budget ends while the kernel cannot be
-  interrupted runs on to the end of the hold. As built (7a) what it runs
-  past its budget inside a period is not taken from the next, so it can do
-  so in every period: each context, reservation or band, takes up to Q + L a
-  period, not Q. That is why every budget is counted with L.
+  interrupted runs on to the end of the hold, and pays it back from its
+  next period (7a). Over any stretch a context therefore takes its budgets
+  and at most one L more. For a band context that L is counted whole
+  (n·L). For a reservation with a deadline in the stretch, the stretch is at
+  least its period long, so its L is at most L·t/T: it is counted in the
+  rate, as (Q + L)/T, which is the smaller way to count it.
 - *Blocking.* When a stretch begins, the core may be in a hold made for a
   thread that should not run in it (best effort, or a later deadline): L,
   once.
 
 So in a stretch of length t that ends at a missed deadline, reservations
 with a deadline in it demand at most U_r·t and are left at least
-(1 - U_b)·t - 2B - L. A reservation that was ready for its whole period can
-only miss at the end of such a stretch at least as long as its period, so at
-least F; the first line is that inequality at t = F with the reserve, and it
-then holds for every longer t. The second line is the band's own: a band
-context waits at most 2B + L for the others and the kernel, which must fit
-in its period.
+(1 - U_b)·t - 2B - (n + 1)·L. A reservation that was ready for its whole
+period can only miss at the end of such a stretch at least as long as its
+period, so at least F; the first line is that inequality at t = F with the
+reserve, and it then holds for every longer t. The second line is the
+band's own: a band context waits at most 2B + (n + 1)·L for the others and
+the kernel, which must fit in its period.
+
+What paying back changed in the test: nothing for a reservation (the
+shortest stretch it can miss in still holds one budget and one overrun), and
+the band's burst falls from 2·sum(Q + L) to 2B + n·L. What it changed
+outside the test: the long-run rate of every context is exactly Q/T, so
+the reserve is what best effort really gets, and a thread cannot take
+Q + L in every period.
 
 **What the check found.** The first version of this section had
 U + U_b + (2B + L)/F with budgets counted as Q: the hold once for the core.
@@ -548,10 +645,12 @@ each ends its budget in a hold. `tests/admit.rs` has a simulator of one core
 (band by level on fixed grids, reservations by deadline, holds of up to L
 begun at random or at the worst moment by whatever runs) and shows that set
 missing, and that nothing the corrected test admits misses, at reserve 0, in
-4 000 random sets of up to 8 contexts. Weakened on purpose, the simulator
-catches a band burst counted as B instead of 2B and a budget counted
-without its L. It does not catch the core's own L being left out of the
-burst term: that term rests on the argument above alone. First it used the
+6 000 random sets of up to 8 contexts, with the simulator paying overruns
+back as the kernel does. Weakened on purpose: a band burst counted as B
+instead of 2B is caught by the random sets; a reservation counted without
+its L is caught by the set above, not by the random ones; the band's n·L
+and the core's own L left out are not caught at all. Those two terms rest
+on the argument above alone. First it used the
 kernel's floor F for every core; the shortest period on the core is as safe
 and refuses far less (with a 1 ms floor one band context of 2 ms was more
 than a core).
@@ -566,20 +665,16 @@ Still not covered by the test, and so by no promise:
 - L is one number for the machine. The holds marked "remains" in section 7
   (the console's 22 ms, `settle`, a `DESTROY` of what pays for the caller,
   a domain's end relinking children) are longer than any useful L; a core
-  that must keep promises cannot have them run on it, and nothing enforces
-  that yet. An L that covers lock waits grows with the number of cores that
+  that must keep promises cannot have them run on it. Nothing enforces
+  that; console writes on such a core are counted (7b). An L that covers lock waits grows with the number of cores that
   can queue for the world lock.
-- The alternative to counting Q + L is to take an overrun inside a period
-  from the next period's budget. Then the long-run rate is exactly Q/T and
-  L is paid once a context, not once a period. Not built; it changes 7a's
-  account and its model.
 
 It is safe and not tight: it refuses loads that would have fitted, and it
 charges every reservation for the worst band burst.
 
 What it costs: a band holding 100 us of budgets in two contexts and a kernel
-hold of 100 us take (2·300 + 100) us from the shortest reservation period on
-the core: 70% of a 1 ms period, 7% of a 10 ms one. So the band must stay
+hold of 100 us take (2·100 + 3·100) us from the shortest reservation period
+on the core: 50% of a 1 ms period, 5% of a 10 ms one. So the band must stay
 small, short periods and band contexts do not go on one core, and the long
 holds of section 7 must go. The lock-free frame allocator's unbounded retry
 (section 3) is not covered by L; allocation stays out of guaranteed paths

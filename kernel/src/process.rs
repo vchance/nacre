@@ -83,6 +83,13 @@ fn per_core() -> &'static PerCore {
     PER_CORE.get().expect("the cores' queues are not made")
 }
 
+/// L of admission (`docs/realtime.md` section 8 and 7b): the longest time a
+/// core of this machine is taken to run without being able to switch
+/// threads. The boot setting: there is no command line to read one from
+/// yet. It does not cover the holds `docs/realtime.md` section 7 marks
+/// "remains", a console write among them.
+const HOLD_NS: u64 = nacre_core::scheduler::DEFAULT_HOLD_NS;
+
 /// How long a thread runs before the timer takes the CPU from it, if another
 /// thread is queued on its core, in nanoseconds.
 const SLICE: u64 = arch::TIME_SLICE_US * 1_000;
@@ -120,6 +127,7 @@ pub fn init(scheduler: &Scheduler, cores: usize) {
     scheduler.metrics().install(crate::percore::counters(cores));
     scheduler.install_cores(crate::percore::slice(cores, |_| CoreBlock::new()));
     scheduler.install_times(crate::percore::slice(cores, |_| CoreTime::new()));
+    scheduler.set_hold(HOLD_NS);
     scheduler.set_cores(cores);
 }
 

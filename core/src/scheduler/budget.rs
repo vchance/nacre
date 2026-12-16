@@ -46,6 +46,8 @@ pub(super) struct Overrun {
 #[repr(align(64))]
 pub struct CoreTime {
     next: AtomicU64,
+    /// What the core has admitted (`docs/realtime.md` 7b).
+    load: SpinLock<crate::admit::CoreLoad>,
 }
 
 impl CoreTime {
@@ -53,6 +55,7 @@ impl CoreTime {
     pub const fn new() -> CoreTime {
         CoreTime {
             next: AtomicU64::new(NEVER),
+            load: SpinLock::new(crate::admit::CoreLoad::EMPTY),
         }
     }
 
@@ -60,6 +63,7 @@ impl CoreTime {
     pub fn new() -> CoreTime {
         CoreTime {
             next: AtomicU64::new(NEVER),
+            load: SpinLock::new(crate::admit::CoreLoad::EMPTY),
         }
     }
 }
@@ -131,6 +135,32 @@ impl<H: Host> Scheduler<H> {
     /// core. Once, at boot, before any thread has a budget.
     pub fn install_times(&self, cores: &'static [CoreTime]) {
         self.times.installed.set(cores);
+    }
+
+    /// Does `f` to what `core` has admitted, under its lock; `None` for a
+    /// core there is not.
+    pub(super) fn with_load<R>(
+        &self,
+        core: usize,
+        f: impl FnOnce(&mut crate::admit::CoreLoad) -> R,
+    ) -> Option<R> {
+        let time = self.times.all().get(core)?;
+        Some(f(&mut time.load.lock_rank(rank::LOAD)))
+    }
+
+    /// What `core` has admitted.
+    pub fn load_of(&self, core: usize) -> crate::admit::CoreLoad {
+        self.with_load(core, |load| *load).unwrap_or(crate::admit::CoreLoad::EMPTY)
+    }
+
+    /// The calling core writes to the console, which keeps it from
+    /// switching for far longer than admission assumes: counted, if the
+    /// core has admitted anything (`docs/realtime.md` 7b).
+    pub(super) fn console_write(&self) {
+        let core = H::core();
+        if self.load_of(core).rate() != 0 {
+            self.metrics.admission_events(core, 0, 1);
+        }
     }
 
     /// The account of the context bound to thread slot `t`.
