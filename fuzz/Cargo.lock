@@ -76,6 +76,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "iommu"
+version = "0.1.0"
+dependencies = [
+ "pci",
+]
+
+[[package]]
 name = "jobserver"
 version = "0.1.35"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -159,6 +166,7 @@ version = "0.0.0"
 dependencies = [
  "abi",
  "console",
+ "iommu",
  "libfuzzer-sys",
  "loader",
  "nacre-core",

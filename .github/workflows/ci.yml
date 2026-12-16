@@ -47,7 +47,7 @@ jobs:
           echo "placed on $PLACEMENT"
 
   host-tests:
-    name: Host tests (core, ring, loader, console, fdt, pci)
+    name: Host tests (core, ring, loader, console, fdt, pci, iommu)
     needs: placement
     runs-on: ${{ fromJSON(vars[format('RUNS_ON_SMALL__{0}', github.triggering_actor)] || '["unplaced"]') }}
     steps:
@@ -67,6 +67,8 @@ jobs:
         run: cargo test -p fdt
       - name: PCI enumeration tests
         run: cargo test -p pci
+      - name: IOMMU tests (DMAR parser, boot options, VT-d sequences against a model unit)
+        run: cargo test -p iommu
 
   loom:
     name: Loom models
@@ -147,7 +149,7 @@ jobs:
       - name: Unsafe lines under 10% of kernel lines
         run: python3 scripts/unsafe-lines.py --max 10.0
       - name: Host crates
-        run: cargo clippy -p nacre-core -p ring -p abi -p loader -p console -p fdt -p font -p pci --all-targets -- -A clippy::all -D clippy::undocumented_unsafe_blocks
+        run: cargo clippy -p nacre-core -p ring -p abi -p loader -p console -p fdt -p font -p pci -p iommu --all-targets -- -A clippy::all -D clippy::undocumented_unsafe_blocks
       - name: Kernel, both targets
         run: |
           for target in aarch64-unknown-none-softfloat x86_64-unknown-uefi; do

@@ -199,6 +199,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "iommu"
+version = "0.1.0"
+dependencies = [
+ "pci",
+ "proptest",
+]
+
+[[package]]
 name = "kernel"
 version = "0.1.0"
 dependencies = [
