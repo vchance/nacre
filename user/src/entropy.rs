@@ -15,6 +15,8 @@ use abi::{call, status};
 
 use crate::{Error, check, syscall8};
 
+mod fill;
+
 /// What the generator has been fed (`abi::entropy::quality`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Quality(pub u64);
@@ -39,13 +41,8 @@ fn read(entropy: u64, flags: u64) -> Result<([u8; BYTES], Quality), (Error, Qual
 
 fn fill_with(entropy: u64, flags: u64, out: &mut [u8]) -> Result<Quality, Error> {
     // The first call says whether there will be bytes, before any is written.
-    let mut quality = Quality(0);
-    for chunk in out.chunks_mut(BYTES) {
-        let (bytes, now) = read(entropy, flags).map_err(|(error, _)| error)?;
-        chunk.copy_from_slice(&bytes[..chunk.len()]);
-        quality = now;
-    }
-    Ok(quality)
+    fill::fill_from(out, || read(entropy, flags).map(|(bytes, quality)| (bytes, quality.0)).map_err(|(error, _)| error))
+        .map(Quality)
 }
 
 /// Fills `out` with random bytes fit for keys. `NotReady`, with `out`
@@ -54,7 +51,9 @@ pub fn fill(entropy: u64, out: &mut [u8]) -> Result<Quality, Error> {
     fill_with(entropy, 0, out)
 }
 
-/// Fills `out` whether or not the generator is seeded; the answer says which.
+/// Fills `out` whether or not the generator is seeded; the answer says which:
+/// it is seeded only if every byte of `out` came from a seeded generator. If
+/// the generator was seeded part way through, the buffer is weak.
 pub fn fill_weak(entropy: u64, out: &mut [u8]) -> Result<Quality, Error> {
     fill_with(entropy, ALLOW_WEAK, out)
 }

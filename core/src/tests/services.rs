@@ -484,3 +484,43 @@ proptest! {
         prop_assert_eq!(civil(year, month, day, hour, minute, second), Some(want));
     }
 }
+
+/// The loop of `user::entropy::fill` and `fill_weak`, as the library builds
+/// it: the file has no dependency but `abi`.
+#[path = "../../../user/src/entropy/fill.rs"]
+mod fill;
+
+#[test]
+fn a_buffer_filled_across_seeding_is_weak() {
+    // The generator is seeded between the first call and the second.
+    let entropy = Entropy::new();
+    let mut calls = 0;
+    let mut out = [0u8; 80];
+    let word = fill::fill_from(&mut out, || {
+        if calls == 1 {
+            entropy.mix(quality::DRIVER, &[7; 32], 256);
+        }
+        calls += 1;
+        entropy.read(0, 1, true, no_fresh).map_err(|_| ())
+    })
+    .expect("weak output is allowed");
+    assert_eq!(calls, 3);
+    assert!(entropy.seeded());
+    // The last call said seeded; the buffer is not.
+    assert_eq!(word & quality::SEEDED, 0);
+    // Every source any call named is there.
+    assert_ne!(word & quality::DRIVER, 0);
+    assert_ne!(word & quality::TIMING, 0);
+    assert!(out[..32] != out[32..64] && out[64..] != [0; 16]);
+
+    // Seeded throughout: seeded.
+    let word = fill::fill_from(&mut out, || entropy.read(0, 1, false, no_fresh).map_err(|_| ()));
+    assert_ne!(word.expect("seeded") & quality::SEEDED, 0);
+
+    // A refusal ends it with nothing written.
+    let unseeded = Entropy::new();
+    let mut untouched = [0xaa_u8; 40];
+    let refused = fill::fill_from(&mut untouched, || unseeded.read(0, 1, false, no_fresh));
+    assert!(refused.is_err());
+    assert_eq!(untouched, [0xaa; 40]);
+}
