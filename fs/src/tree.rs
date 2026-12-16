@@ -518,6 +518,31 @@ impl Tree {
     }
 
     /// The root's level plus one.
+    /// How many nodes the tree has. Reads its interior nodes, not its
+    /// leaves.
+    pub fn nodes<D: BlockDevice>(&self, st: &mut Store<D>) -> Result<u64, Error> {
+        fn count<D: BlockDevice>(st: &mut Store<D>, kind: u8, link: &Link) -> Result<u64, Error> {
+            let children = |st: &mut Store<D>, node: &Node| -> Result<u64, Error> {
+                let mut total = 1;
+                if let Body::Inner(children) = &node.body {
+                    for (_, child) in children {
+                        total += count(st, kind, child)?;
+                    }
+                }
+                Ok(total)
+            };
+            match link {
+                Link::Mem(node) => children(st, node),
+                Link::Disk(pointer) if pointer.level == 0 => Ok(1),
+                Link::Disk(pointer) => {
+                    let node = st.load(pointer, kind)?;
+                    children(st, &node)
+                }
+            }
+        }
+        count(st, self.kind, &self.root)
+    }
+
     pub fn height(&self) -> u64 {
         1 + u64::from(match &self.root {
             Link::Disk(pointer) => pointer.level,

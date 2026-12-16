@@ -62,10 +62,10 @@ impl Depth {
     const FULL: Depth = Depth {
         subsets: 10,
         singles: usize::MAX,
-        random: 48,
+        random: 32,
         tears: usize::MAX,
-        again: 1,
-        twice: 5,
+        again: 7,
+        twice: 11,
     };
     /// For the second cut: prefixes, with everything pending kept or lost.
     const INNER: Depth = Depth {

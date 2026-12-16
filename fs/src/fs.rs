@@ -730,7 +730,9 @@ impl<D: BlockDevice> Fs<D> {
     }
 
     /// Blocks a transaction may need, at worst, to reach the next root.
-    fn needs(&self, txn: &Txn) -> u64 {
+    /// `nodes` is how many nodes the head's tree has, when the caller went
+    /// to the trouble of counting them.
+    fn needs(&self, txn: &Txn, nodes: Option<u64>) -> u64 {
         let mut data = 0;
         let mut bytes = 0;
         for (k, over) in &txn.over {
@@ -743,7 +745,7 @@ impl<D: BlockDevice> Fs<D> {
         let items = txn.over.len() as u64;
         // Nodes made new: no more than the paths of the items, nor than the
         // nodes the head has, plus splits, plus the dead list's growth.
-        let paths = (items * self.tree.height()).min(self.vol.head_blocks / NODE_BLOCKS + 1);
+        let paths = (items * self.tree.height()).min(nodes.unwrap_or(self.vol.head_blocks / NODE_BLOCKS + 1));
         let nodes = paths + (bytes / (NODE / 2)) as u64 + self.tree.height() + 2;
         data + nodes * NODE_BLOCKS + (items / 128) * NODE_BLOCKS
     }
@@ -766,7 +768,13 @@ impl<D: BlockDevice> Fs<D> {
             return Err(Error::Conflict);
         }
         let waiting = blocks_of(self.dirty_bytes as usize);
-        let needs = self.needs(&txn) + waiting + if txn.grows { self.reserve() } else { 0 };
+        let extra = waiting + if txn.grows { self.reserve() } else { 0 };
+        let mut needs = self.needs(&txn, None) + extra;
+        if self.st.space.free_blocks < needs {
+            // The quick estimate is generous; count before giving history up.
+            let nodes = self.tree.nodes(&mut self.st)?;
+            needs = self.needs(&txn, Some(nodes)) + extra;
+        }
         if self.st.space.free_blocks < needs {
             self.reclaim(needs)?;
             if self.st.space.free_blocks < needs {
