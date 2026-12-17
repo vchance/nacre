@@ -366,6 +366,9 @@ fn transactions() {
     let (synced, _) = rig.ok(a, op::SYNC, [landed[3], landed[2], 0, 0], &[]);
     assert!(synced[2] >= landed[2]);
     assert_eq!(rig.call(a, op::SYNC, [landed[3] + 1, landed[2], 0, 0], &[]).0, status::LOST);
+    // The generation is current and the commit is not in the pool.
+    assert_eq!(rig.call(a, op::SYNC, [landed[3], landed[2].saturating_add(1_000), 0, 0], &[]).0, status::LOST);
+    assert_eq!(rig.ok(a, op::SYNC, [0, 0, 0, 0], &[]).0[3], landed[3]);
 
     // Limits: transactions a session, and what one may hold (F-19).
     let (one, _) = rig.ok(a, op::BEGIN, [0; 4], &[]);
@@ -374,6 +377,9 @@ fn transactions() {
     let chunk = vec![7u8; BUFFER];
     let mut refused = None;
     for n in 0..64u64 {
+        // One burst. Each `call` moves the clock a second, and a request
+        // aborts a transaction that is 30 seconds old.
+        rig.now = rig.now.saturating_sub(SECOND);
         let (status, ..) = rig.call(a, op::WRITE, [file, one[0], n * BUFFER as u64, BUFFER as u64], &chunk);
         if status != status::OK {
             refused = Some((n, status));
@@ -390,8 +396,7 @@ fn transactions() {
     // as when its program ends in the middle.
     rig.ok(a, op::WRITE, [file, two[0], 0, 1], b"Z");
     rig.now += Config::F3.txn_age;
-    let clock = rig.clock();
-    rig.service.tick(&clock);
+    // The request aborts it. The test does not call `tick`.
     assert_eq!(rig.call(a, op::COMMIT, [two[0], 0, 0, 0], &[]).0, status::ABORTED);
     let (open, _) = rig.ok(b, op::BEGIN, [0; 4], &[]);
     rig.ok(b, op::WRITE, [theirs, open[0], 0, 1], b"Q");
@@ -605,8 +610,8 @@ fn checkpoints_by_the_clock() {
     assert!(rig.service.fs().unwrap().unsaved());
     assert!(rig.service.next_deadline(rig.now) <= rig.now + Config::F3.checkpoint_every);
     rig.now += Config::F3.checkpoint_every;
-    let clock = rig.clock();
-    rig.service.tick(&clock);
+    // The next request checkpoints. The test does not call `tick`.
+    rig.ok(s, op::INFO, [0; 4], &[]);
     assert!(!rig.service.fs().unwrap().unsaved());
     assert!(rig.service.fs().unwrap().info().sequence > durable);
     assert!(rig.service.next_deadline(rig.now) > rig.now);

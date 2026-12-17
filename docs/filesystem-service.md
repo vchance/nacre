@@ -1,12 +1,13 @@
 # The file service, stage F3: the protocol
 
 Status: **proposal**, 2026-12-17. Not accepted: by `CONTRIBUTING.md` that
-needs a day and a hostile read by someone who did not write it. The code
-that follows it is a spike until then (the crate `files`, package
-`nacre-files`; `user::files`; the program `user/src/bin/files.rs`). **None of
-it has run on a machine**: the engine runs under `cargo test`, the programs
-build for both architectures, and the matrix test is in the test kernel
-and has not been run (section 12).
+needs a day and a hostile read by someone who did not write it. The hostile
+read is `docs/review-filesystem-service.md` (2026-12-17). It does not accept
+this note. The code that follows it is a spike until then (the crate
+`files`, package `nacre-files`; `user::files`; the program
+`user/src/bin/files.rs`). The engine runs under `cargo test`. The QEMU matrix on the `f3-1` tree
+(`e493254`, run 49991334200) succeeded. Later commits say in section 12
+whether that run still covers them.
 
 This is stage F3 of `docs/filesystem.md` (the "note") in the smaller form the
 owner settled after the hostile read `docs/review-filesystem-f3.md` (the
@@ -123,8 +124,8 @@ holds. Handle 1 of the new session is the grant's folder.
 - **A session ends** when the client calls `CLOSE`; when an answer finds
   nobody waiting (`REPLY` says `GONE`: the client ended or its deadline
   passed while it was served); when its token says the client has ended,
-  which the service asks of every session at each periodic wake-up and
-  before it refuses an `OPEN` for want of a place; and, when every place is
+  which the service asks of every session before it waits for a request
+  and before it refuses an `OPEN` for want of a place; and, when every place is
   taken, when it has not been used for 60 seconds and a newcomer asks (the
   one unused for longest goes). With the session go its handles and its
   open transactions, of which nothing reaches the volume.
@@ -221,12 +222,18 @@ Rules, each of which the engine's tests hold it to:
 - **No history (12p.2).** `CREATE` with mark 1. Only the current content
   exists; through a handle fixed at a commit, `READ` answers `NO_HISTORY`
   (the name and the size it had are still shown), and `OPEN_AT` and
-  `VERSIONS` of an older form answer `NO_HISTORY`. The mark is fixed when
-  the file is made (`docs/filesystem-format.md` 6.1 and 12.16).
+  `VERSIONS` of an older form answer `NO_HISTORY`. The format fixes the
+  mark when the file is made (`docs/filesystem-format.md` 6.1 and 12.16).
+  The owner (12v.4) requires it to be settable on an existing file at any
+  time. F3 does not do that: `CREATE` is the only way. Closing the gap may
+  copy the file until per-file versions exist. That copy is not in this
+  spike.
 - **Never purge (12p.3, 12q).** `CREATE` with mark 2, or `SET_NEVER_PURGE`
   later: setting needs `WRITE`, clearing `ADMIN`. A commit that alone holds
   a version of such a file is not dropped, to make room or by retention;
-  `RETAIN` counts it among "left".
+  `RETAIN` counts it among "left". The owner (12v.3) does not want that
+  pinning: a kept version should hold that file's data only. The change is
+  a format change with F2, and it does not block this spike.
 - **Purgeable by default (12p.1).** Nothing to ask for: a file with neither
   mark can be purged when purging exists. `PURGE` itself needs keys and is
   stage F2 (12k: nothing about keys in F3).
@@ -235,7 +242,9 @@ Rules, each of which the engine's tests hold it to:
   version; with nothing left to drop the write answers `NO_SPACE` and the
   service goes on. No clock is asked.
 - **Retention (12r).** The service runs a pass every 60 seconds and on
-  `RETAIN`. It gives the core the wall clock and whether it is confirmed;
+  `RETAIN`. A request runs the pass when it is due, and so does the wait
+  when no request is waiting, so a busy client cannot postpone it. It gives
+  the core the wall clock and whether it is confirmed;
   the core drops nothing by age otherwise, nor when the clock is behind the
   newest commit's stamp, and at most the share a pass (10 percent by the
   service's own clock; what `RETAIN` names). **"Confirmed" in F3 means the
@@ -258,22 +267,27 @@ Rules, each of which the engine's tests hold it to:
 - A transaction is aborted by the service when its session ends, when it is
   30 seconds old, when the pool is opened again after a failure, when it
   grows past its limit (`FULL`), and when an operation inside it fails in a
-  way that may have left it half done (an error reading the pool). A
+  way that may have left it half done (an error reading the pool). Every
+  request does that aging before the operation, so a client that keeps
+  calling cannot hold a transaction open past the age. A
   refusal (`DENIED`, `NOT_FOUND`, `EXISTS` and the like) leaves it open and
   unchanged.
 - **Every sequence number comes with a generation** (F-18): the count of
   times this service has opened the pool. `SYNC (generation, commit)`
   makes a checkpoint and answers `OK`, or `LOST` if the generation is not
-  the service's: the commit was acknowledged before a reopen and may not
-  have reached the device. A durable `COMMIT` also leaves the first 16
-  bytes of the commit's id in the buffer: the id names the commit for good,
-  the number only within a generation.
+  the service's, or if the commit word is not 0 and that commit is neither
+  in the pool nor the unsaved commit this checkpoint will write. The number
+  was then acknowledged before a reopen, or never, and may not have reached
+  the device. `(0, 0)` means everything so far. A durable `COMMIT`
+  also leaves the first 16 bytes of the commit's id in the buffer: the id
+  names the commit for good, the number only within a generation.
 - **At most one checkpoint in 20 ms.** A request that makes one (anything
   with `DURABLE`, and `SYNC`) is held back until 20 ms have passed since
   the last (F-16, part 2: a client asking for durable changes makes at most
   fifty commits a second, not thousands). The service sleeps for it, so
   every other session waits too; that is the price of one thread, bounded
-  by the gap. Changes that are not durable are made so within 5 seconds.
+  by the gap. Changes that are not durable are made so within 5 seconds,
+  on the next request or when the service waits with nothing queued.
 
 ## 7. Status codes
 
@@ -410,7 +424,9 @@ list of blocks that failed a write) is for F4.
   destroyed in the middle of a transaction; a caller whose deadline passes
   while it is served; nine sessions asked for. `scripts/test-matrix.py`
   owes the test's lines whenever the root task says it started the service.
-  **This has not run.** The test kernel carries the image `files` since
+  Those lines passed on the `f3-1` tree (`e493254`, GitHub Actions run
+  49991334200). A later commit has not been run until its own matrix is.
+  The test kernel carries the image `files` since
   the owner allowed a seventeenth (`abi::boot::MAX_IMAGES`, 2026-12-17).
   The root task then has nine free slots until it gives up the boot seed
   and ten after; its part of this test holds eight at most, and starting
@@ -445,10 +461,10 @@ in for it until a device can lose power.
 | F-15 a handle fixed at a dropped commit | Fixed as (b): `DROPPED`, never `CORRUPT`. The review recommended (a), holding the commit |
 | F-16 a writer can destroy history | Part 1 answered by 12q (no protected window) and 12p.3 (never purge). Part 2 fixed: the 20 ms gap. Part 3 (byte cap) **not fixed** |
 | F-17 a wrong clock erases history | Answered by 12r, built in the core |
-| F-18 a sequence number does not name a commit | Fixed in the protocol: generations, `LOST`, the id on a durable commit. The core's `commit` still answers a number |
+| F-18 a sequence number does not name a commit | Fixed in the protocol: generations, `LOST` (wrong generation, or a commit that is neither in the pool nor the unsaved one), the id on a durable commit. The core's `commit` still answers a number |
 | F-19 a transaction's memory | Bounded: section 8. Range deletion as one entry is **not built** |
 | F-20 one error fails the pool | Rule built: section 10. Parts 2 and 3 **not built** |
-| F-21 what conflicts | Said: section 6. The conflict log's floor is still global: a client that commits 65,536 keys makes every older open transaction of the others conflict. **Not fixed**; the 30-second age bounds how long a transaction can be exposed |
+| F-21 what conflicts | Said: section 6. The conflict log's floor is still global: a client that commits 65,536 keys makes every older open transaction of the others conflict. **Not fixed**; the 30-second age bounds how long a transaction can be exposed, and every request enforces that age |
 | F-22 the core is called | Accepted for F3 and said (sections 1, 6); `READ` is capped at the buffer |
 | F-23 one volume | Said: section 11 |
 | F-24 to F-29 opening, the free table | **Not touched**: the core's opening rules, for the stage that has a disk |
@@ -460,18 +476,19 @@ in for it until a device can lose power.
 1. **The test cannot run until the kernel carries one more program.**
    *Answered (owner, 2026-12-17): 17 images.* `abi::boot::MAX_IMAGES` is 17
    and the test kernel carries `files`.
-2. **Which clock counts as "confirmed".** Recommended: for now only a clock
-   that something set while the machine was running, as built; a machine
-   whose clock nobody sets keeps its versions until the disk fills. To let
-   the hardware clock count when the firmware vouches for it, the kernel
-   must say so in the time call, which is an ABI change for a later stage.
-3. **A never-purge file holds back whole snapshots.** Recommended: accept
-   it for now and use the mark only on files that change rarely. Keeping
-   one file's old version means keeping the snapshot it is in, with every
-   other file's old data that only that snapshot has; and nothing yet can
-   give such a version up. The exact alternative (per-file version lists)
-   is a format change to weigh with F2's purge.
-4. **"No history" can only be chosen when a file is made.** Recommended:
-   accept. Marking an existing file later would need a list on disk of
-   such files so that old snapshots are not taken for damaged; to change
-   the mark a program makes a new file and copies.
+2. **Which clock counts as "confirmed".**
+   *Answered (owner, 2026-12-17, 12v.2): keep what is built.* Only a clock
+   set while the machine was running counts. A machine whose clock nobody
+   sets keeps its versions until the disk fills. A firmware-vouched
+   hardware clock would be an ABI change and is left for a later stage.
+3. **A never-purge version should not pin other files' data.**
+   *Answered (owner, 2026-12-17, 12v.3).* A kept version holds that file's
+   data and nothing else. The code still keeps whole commits, so one
+   never-purge version pins every other file's old data in that commit.
+   The change is a format change with F2, before any real data, and it
+   does not block this spike.
+4. **"No history" can be set at any time.**
+   *Answered (owner, 2026-12-17, 12v.4).* The interface must allow it on an
+   existing file. F3 only allows it at creation. That is a gap, not the
+   rule. Until per-file versions exist the implementation may copy the
+   file. That copy is not in this spike.

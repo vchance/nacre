@@ -4,7 +4,8 @@ Status: **proposal**, second revision, 2026-12-16. Stages F0 and F1 are
 built (section 24.1): the format note and the core crate `fs`, on the host
 only. Stage F3, the file service on a pool in memory, is written in the
 smaller form the owner settled after the hostile read
-(`docs/review-filesystem-f3.md`), and has not run on a machine: its
+(`docs/review-filesystem-f3.md`). Its machine test passed on the `f3-1`
+tree (`e493254`, GitHub Actions run 49991334200). Its
 protocol is `docs/filesystem-service.md`, a proposal of its own, **which
 replaces sections 11, 12.1 to 12.3 and the F3 row of section 24 here for
 that stage**. Where this note and that one differ, that one is what F3

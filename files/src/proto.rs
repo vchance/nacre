@@ -95,7 +95,9 @@ pub mod op {
     /// seconds (`i64::MIN`: unknown), the first bytes of its id.
     pub const COMMITS: u32 = 22;
     /// (generation, commit; or 0, 0 for "everything so far") -> (-, -,
-    /// commit, generation). `LOST` if the generation is not the service's.
+    /// commit, generation). `LOST` if the generation is not the service's,
+    /// or the commit is neither in the pool nor the unsaved one this
+    /// checkpoint writes.
     pub const SYNC: u32 = 23;
     /// (the root folder with `ADMIN`, share in percent) -> (dropped, left,
     /// 1 if the clock was not believed). One retention pass, now.

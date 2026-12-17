@@ -223,14 +223,17 @@ fn serving() -> Result<core::convert::Infallible, Error> {
     let mut private = vec![0u8; BUFFER];
     println!("files: serving a pool of {} KiB in memory, {SESSIONS} sessions at most", POOL_BLOCKS * 4);
     loop {
+        // Before waiting, and so before a request that is already queued.
+        // `request` ticks again with the clock it is given. A client that
+        // keeps calling cannot postpone the age, the checkpoint or the
+        // retention pass, and a client that has ended is reaped while
+        // others are in the queue.
+        service.tick(&now(boot));
+        reap(&mut service, &mut shared);
         // One capability may come with a call: the token, at `OPEN`.
         let incoming = match receive(wiring::SERVICE, answer, 1, service.next_deadline(clock())) {
             Ok(incoming) => incoming,
-            Err(Error::TimedOut) => {
-                service.tick(&now(boot));
-                reap(&mut service, &mut shared);
-                continue;
-            }
+            Err(Error::TimedOut) => continue,
             Err(error) => return Err(error),
         };
         let (label, words) = (incoming.message.label, incoming.message.words);

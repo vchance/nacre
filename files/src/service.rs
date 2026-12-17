@@ -371,7 +371,10 @@ impl<D: BlockDevice + Clone> Service<D> {
     }
 
     /// The periodic work: old transactions are aborted, changes are made
-    /// durable, and a retention pass runs when one is due.
+    /// durable, and a retention pass runs when one is due. [`Self::request`]
+    /// calls this before the operation, so a client that keeps calling
+    /// cannot postpone it. The program also calls it when `RECEIVE` times
+    /// out, which is when nobody is calling.
     pub fn tick(&mut self, clock: &Clock) {
         let now = clock.monotonic;
         for session in self.sessions.iter_mut().flatten() {
@@ -443,6 +446,7 @@ impl<D: BlockDevice + Clone> Service<D> {
         let Some(input) = proto::input_len(label, words) else {
             return fail(status::TOO_LARGE);
         };
+        self.tick(clock);
         if self.sessions.get(slot).is_none_or(Option::is_none) {
             return fail(status::NO_SESSION);
         }
@@ -750,9 +754,19 @@ impl<D: BlockDevice + Clone> Service<D> {
             }
             op::SYNC => {
                 // A sequence number names a commit only within one opening
-                // of the pool (F-18).
+                // of the pool (F-18). (0, 0) is "everything so far". Any
+                // other commit is `LOST` unless the pool still has it, or
+                // it is the unsaved commit this checkpoint will write.
                 if a != 0 && a != generation {
                     return refuse(status::LOST);
+                }
+                let pending = fs.unsaved() && b == fs.info().sequence.saturating_add(1);
+                if b != 0 && !pending {
+                    match fs.commit_info(b) {
+                        Ok(_) => {}
+                        Err(Error::NotFound) => return refuse(status::LOST),
+                        Err(error) => return Err(error.into()),
+                    }
                 }
                 fs.checkpoint()?;
                 Ok(([0, 0, fs.head(), generation], 0))
