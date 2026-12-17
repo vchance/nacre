@@ -58,17 +58,23 @@ pub mod call {
     /// zero, which is what every program before 3.6 passes, the third word
     /// is not read and nothing is different. Otherwise `notification` is a
     /// slot holding a notification capability with `rights::SIGNAL`, and
-    /// the kernel sets `bits` in it when the mapping has been removed by
-    /// anything but the mapper's own `DELETE` of the capability it mapped
-    /// through: a `REVOKE`, the `DESTROY` of the budget that paid for the
-    /// memory or of any other that takes the mapping with it, the end of a
-    /// domain. The notice is given once, when the last page is out of the
-    /// tables; before that a thread that reads the mapping may already
-    /// fault (`RECOVER`). `NO_CAPABILITY` if the slot holds no notification;
+    /// the kernel sets `bits` in it when the mapping has been removed, by
+    /// whatever removed it: a `REVOKE`, the `DESTROY` of the budget that
+    /// paid for the memory or of any other that takes the mapping with it,
+    /// the end of a domain, and the mapper's own `DELETE` of the capability
+    /// it mapped through as well (a removal that another call began and
+    /// the mapper's `DELETE` finished must be told, and the kernel does not
+    /// tell the two apart). The notice is given once, when the last page is
+    /// out of the tables; before that a thread that reads the mapping may
+    /// already fault (`RECOVER`). So when the mapper's `DELETE` has
+    /// answered, the bits are set. `NO_CAPABILITY` if the slot holds no notification;
     /// `NOT_PERMITTED` without the right, or if the capability has a badge
     /// and `bits` has a bit the badge lacks. The kernel remembers the
     /// notification and holds no reference to it: if it is gone when the
-    /// mapping goes, nothing is signalled. A `MAP` that fails, or is cut
+    /// mapping goes, nothing is signalled, so a mapper makes it from a
+    /// budget of its own. The right to signal is asked for when the
+    /// mapping is made, as for `INTERRUPT_BIND` and `CONTEXT_NOTIFY`: a
+    /// mapping keeps its one notice if the capability is revoked later. A `MAP` that fails, or is cut
     /// short and answers `GONE`, gives no notice.
     pub const MAP: u64 = 6;
     /// (slot) -> how many capabilities were deleted. Deletes everything
@@ -494,8 +500,13 @@ pub mod call {
     ///
     /// The kernel does not ask what the address was: a mapping that has
     /// gone has left nothing to ask, so every data fault in the range
-    /// recovers, and the routine in the range must touch only memory whose
-    /// loss it means to survive. A fault fetching an instruction, an
+    /// recovers, a write to a page that is mapped read-only among them, and
+    /// the routine in the range must touch only memory whose loss it means
+    /// to survive. A recovered fault says that a byte could not be reached,
+    /// not that a mapping has gone. A recovered fault reaches no fault
+    /// handler; the kernel counts them for the domain. (Faults of a region
+    /// with a pager, when regions exist, go to the pager first, and recover
+    /// only if the pager fails them: `docs/filesystem.md` 12.4.) A fault fetching an instruction, an
     /// illegal instruction or a breakpoint in the range is a fault as ever.
     ///
     /// A second call replaces the range; all three words zero removes it.

@@ -222,7 +222,8 @@ Since ABI 3.6 a record may carry an **unmap notice** (`docs/ipc.md` 4.15):
 sixteen bytes in the record itself, a notification's id and the bits to set,
 so a notice costs its mapper nothing beyond the record and there is no table
 of them. The notification is named and not held, so destroying one never
-walks mappings. What is fixed by design, not by an array: a domain has **one
+walks mappings. The notice is given whenever the mapping's last page goes,
+whoever took it out. What is fixed by design, not by an array: a domain has **one
 recovery range** (`RECOVER`), three words in the domain. One is what a copy
 routine needs; a second range would be a second routine, which can live
 beside the first inside the one range.

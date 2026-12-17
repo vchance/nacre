@@ -1284,7 +1284,7 @@ name and argument; it may not weaken a bound.
 | `REGION_UNMAP (region, page, count)` | Clears entries | | At most 512 present pages or 2,048 entries read, one shootdown |
 | `REGION_PROTECT (region, page, count)` | Removes write from entries, leaving them readable | | As `REGION_UNMAP` |
 | **Fault routing** | A memory fault at an address inside a region of the thread's domain goes to the region's endpoint, not the thread's fault endpoint. The message is the fault message of `docs/faults.md` 8 with a new kind, the region's badge, the page's offset in the region and the access. No instruction pointer and no register is sent | The thread itself is the queue entry, as now. No allocation | The existing fault hold. Finding the region: at most 64 regions a domain, in one frame, sorted |
-| **The answer** | `REPLY` label 1 resumes and retries the access, as now. A new label **fails** the fault with a cause word: the kernel then raises an ordinary memory fault for the thread, carrying the cause, to the thread's own fault endpoint; a `RECOVER` range (`docs/ipc.md` 4.15; built, ABI 3.6) applies | | The existing reply hold |
+| **The answer** | `REPLY` label 1 resumes and retries the access, as now. A new label **fails** the fault with a cause word: the kernel then raises an ordinary memory fault for the thread, carrying the cause, to the thread's own fault endpoint; a `RECOVER` range (`docs/ipc.md` 4.15; built, ABI 3.6) applies, to the failed fault and not before the pager was asked (owner, 12u.3; `docs/ipc.md` decision 51) | | The existing reply hold |
 | **The deadline** | When a thread stops on a region fault the kernel arms the thread's one timer entry for the region's deadline. If it falls due first, the kernel unbinds the reply object and fails the fault itself, cause `PAGER_TIMEOUT`. The pager's late reply answers `GONE` | The thread's existing timer entry | "Deadlines falling due" is unchanged: one entry a thread |
 | **Teardown** | The region's capability going (client `DELETE`, `REVOKE`, the domain's end): its range is unmapped in the steps that unmap a mapping now, and the pager's capability is dead. A source object going (the pager's budget destroyed): every region on its ring is unmapped in the same steps by the `DESTROY`, and detached. The endpoint going: the region has no pager. In the last two cases a later fault fails with cause `PAGER_GONE` | | 512 pages or 2,048 entries a hold, as `docs/realtime.md` section 7 has for a mapping |
 | **The kernel never waits for a pager** | A call that makes the kernel touch program memory (queue completions, the buffer-filling entropy call and the write-to-user primitive of 12f.3) at a region address with no entry answers as it does for any unmapped address. It is not turned into a fault message | | None added |
@@ -1524,7 +1524,14 @@ Every case ends in one of two defined ways, both bounded in time by
 the region's deadline, and neither is a hang.
 
 - **The fault fails.** The kernel raises an ordinary memory fault with
-  a cause. Inside a `RECOVER` range the thread continues at the range's
+  a cause. Only now does a `RECOVER` range count: a fault in a region
+  goes to the pager first, and a page that is merely not loaded is
+  loaded and the access retried, inside a guarded copy as anywhere
+  (decided, owner, `docs/review-2026-12-15.md` 12u.3). As built in ABI
+  3.6 there are no regions, and the kernel asks the recovery range
+  before a domain's ordinary fault handler; the region test goes before
+  that (`docs/ipc.md`, decision 51). Inside a `RECOVER` range the thread
+  then continues at the range's
   resume address with the fault address and cause; the `user` library's
   accessors for mapped files (`map.read`, `map.write`, `map.slice`
   under a guard) run inside one and return an error. Outside one, the

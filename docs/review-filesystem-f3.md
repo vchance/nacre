@@ -64,7 +64,9 @@ The sentence in 12.3 was corrected in the note with this review.
 unmap notice on `MAP` and the `RECOVER` call, and `user::guarded` the copy
 routines. The `ring` crate does not use them yet (`docs/ipc.md`, decision
 52), so the finding stands for a service inside the ring library, and (a)
-is still what F3 should do.
+is still what F3 should do (owner, `docs/review-2026-12-15.md` 12u.2;
+what the file service must do meanwhile is listed in
+`docs/review-recover-3-6.md`, "Deviation 6").
 
 ### F-2. Thirty-one capability slots a domain, sixteen domains (Blocker)
 

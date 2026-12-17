@@ -89,7 +89,12 @@ are `CoreCounters`, one a core, taken from the kernel pool at boot
 (`Metrics::install`). `CoreMetrics` (idle time, interrupts, kicks, shootdowns)
 is made there too, in `kernel/src/process.rs`.
 
-**Layout, version 9 (`LAYOUT_VERSION`).** Version 9 adds two more counts
+**Layout, version 10 (`LAYOUT_VERSION`).** Version 10 adds to each domain's
+header, in what was padding, `faults_recovered`: data faults the domain's
+recovery range took (`RECOVER`, `docs/ipc.md` decision 51), which reach no
+handler and are none of the four fault counts of version 4. The domain's
+exit line prints it when it is not zero (`, N faults recovered`).
+Version 9 adds two more counts
 to each core's `KernelSlot`, in what was padding: `refused` (budgets and
 shares admission refused, `docs/realtime.md` 7b) and `console_on_reserved`
 (console writes and kernel log lines on the core while it held an admitted

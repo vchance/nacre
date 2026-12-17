@@ -2,8 +2,10 @@
 
 Status: proposal (review item #4), partly built. Of section 5, steps 1 to 5,
 7 and 8 are built, step 6 in part (decisions 29 to 37), and of step 9 the
-kernel's half and the `user` library's (ABI 3.6, decisions 46 to 52; the
-ring library's own accesses are not guarded yet); steps 10 and 11 are not.
+kernel's half and the `user` library's (ABI 3.6, decisions 46 to 53, read
+by another in `docs/review-recover-3-6.md`, the owner's answers in
+`docs/review-2026-12-15.md` 12u; the ring library's own accesses are not
+guarded yet); steps 10 and 11 are not.
 Section 5 lists what changed while building them. It replaces the
 message part of ARCHITECTURE.md section 9 and refines sections 6, 8, 10 and 11
 where they touch communication. Statements about other systems and performance
@@ -238,7 +240,7 @@ names the slot (section 4.4a).** The table shows the arguments as of 2.0;
 | `BIND` | w0 notification or `NONE` | status | `WAIT` | No. Binds it to the calling thread: a blocked `RECEIVE` also returns when it is signalled, with status `OK` and flag `NOTIFIED` and the bits in m0. |
 | `DERIVE` | w0 slot, w1 rights to keep, w2 badge (0: keep the source's), w3 destination | status | any; setting a badge needs an unbadged source | No |
 | `CREATE` | w0 budget, w1 kind (0 endpoint, 1 notification, 2 reply, 3 context), w2 destination | status | `SPEND` | No |
-| `MAP` | w0 memory, w1 address, w2 notification, w3 bits (0: no notice, and w2 is not read) | status | `READ`; `WRITE` for a writable mapping; `SIGNAL` on the notification | No. If the mapping is later removed by anything but the mapper's own `DELETE`, the kernel sets the bits in the notification. (Built, ABI 3.6; decisions 46 to 48.) |
+| `MAP` | w0 memory, w1 address, w2 notification, w3 bits (0: no notice, and w2 is not read) | status | `READ`; `WRITE` for a writable mapping; `SIGNAL` on the notification | No. When the mapping is later removed, by anything, the mapper's own `DELETE` included (decision 47), the kernel sets the bits in the notification. (Built, ABI 3.6; decisions 46 to 48.) |
 | `RECOVER` | w0 start, w1 end, w2 resume address (all 0: none) | status | none (own domain) | No. A data fault at a PC in [start, end) resumes at `resume` with the fault address in the first argument register instead of stopping the thread. One range per domain. (Built, ABI 3.6; decisions 49 to 51.) |
 | `CLOCK` | | status, nanoseconds now | none | No. A read-only time page can replace it later. |
 | `CANCEL` (with thread objects) | w0 thread | status | thread capability | No. Its blocked call returns `CANCELLED`. |
@@ -768,7 +770,7 @@ no automatic stealing).
    `consumer` move to it; their matrix lines stay. The consumer prints how many
    doorbells it took for 12 messages, which must be below 12.
 9. **Unmap notices and `RECOVER`.** *(Built but for the ring library, ABI
-   3.6; decisions 46 to 52.)* `MAP` gains the notice; the ring library's
+   3.6; decisions 46 to 53.)* `MAP` gains the notice; the ring library's
    copies go through guarded routines. The consumer, after revocation, first
    sees a guarded-copy error and its notice bit (new matrix line
    `consumer: access revoked, told`), then does one raw read and is killed as
@@ -1115,12 +1117,19 @@ Where this document was silent or ambiguous, the code chose as follows.
 47. **When the notice is given.** Once, in the hold that takes the mapping's
     last page out of the tables and removes its record: a mapping of many
     pages goes over several holds, and a thread may fault on its upper pages
-    before the bits are there. The mapper's own `DELETE` gives none, nor a
-    `MAP` that fails or is cut short (its answer says so). Everything else
-    does: `REVOKE`, `DESTROY` of a budget, and the end of a domain, the
-    mapper's own included (whoever else holds the notification sees it).
-    If the mapper's `DELETE` is finished by someone else's step (a `REVOKE`
-    that reaches the capability, its domain's end), that step signals.
+    before the bits are there. A `MAP` that fails or is cut short gives
+    none (its answer says so). Every removal of a finished mapping does:
+    `REVOKE`, `DESTROY` of a budget, the end of a domain, the mapper's own
+    included, and **the mapper's own `DELETE`** (owner,
+    `docs/review-2026-12-15.md` 12u.1). The table had the mapper's `DELETE`
+    silent, and it was first built so, by asking who took the last page
+    out. That lost a notice: a `REVOKE` or a `DESTROY` takes a large
+    mapping out over several holds, and if the mapper's `DELETE` took the
+    last of them nobody was told (`docs/review-recover-3-6.md`, R-1). Now
+    nothing is asked. A service gets the bits of sessions it closed itself
+    and ignores them; and when its `DELETE` has answered, the bits are
+    there, which is what lets it take them without waiting before the bit
+    is used again.
 48. **The mapping does not keep the notification.** A record names it by id
     (place and generation) and holds no reference: a notification can be
     named by any number of mappings, and destroying it must not walk them.
@@ -1135,14 +1144,34 @@ Where this document was silent or ambiguous, the code chose as follows.
     and not at the address. The routine in the range gets the address and
     may judge it. It follows that the range must hold nothing but the copy
     loop: a bug that makes the loop touch the program's own unmapped memory
-    is recovered too.
+    is recovered too. It also follows that a recovered fault does **not**
+    say the mapping has gone: a write to memory a client handed over
+    without `WRITE` recovers with the mapping still there, and no notice
+    is on its way. The rule for a service (`user/src/guarded.rs`, R-3 of
+    the review): check that the address is inside the session's mapping
+    (outside, it is the service's own bug: end); close the session by
+    deleting the capability; never block on the notice; after the `DELETE`
+    has answered, take the session's bits without waiting.
 50. **What does not recover.** A fault fetching an instruction, an illegal
     instruction, a breakpoint, and on x86-64 an access to a non-canonical
     address (a general-protection fault, which carries no address). The
     first keeps a `resume` that is not mapped from looping for ever.
-51. **Before any handler.** A recovered fault is not delivered to a fault
-    handler and is not counted among the domain's faults delivered, resumed,
-    ended or unhandled. The address arrives in the first *argument* register
+51. **Before any handler, and after a pager.** A recovered fault is not
+    delivered to a fault handler and is not counted among the domain's
+    faults delivered, resumed, ended or unhandled; it has a count of its
+    own for the domain (`Metrics::domain_faults_recovered`, layout 10),
+    which the domain's exit line prints, so that a program spinning on
+    recovered faults can be seen (owner, 12u.4; a parent's switch to forbid
+    `RECOVER` waits until a supervisor needs it). The order with a *pager*
+    is the other way round (owner, 12u.3): when regions exist
+    (`docs/filesystem.md` 12.4), a fault in a region goes to its pager
+    first, which loads the page and the access is retried, and the
+    recovery range applies only to a fault the pager fails. No region
+    exists yet, so the code has one order; whoever builds regions puts
+    their test before `recovered` in `Scheduler::fault`. A domain's
+    ordinary fault handler stays after `RECOVER`: a program that maps
+    lazily from a handler and also uses guarded copies gets `Lost` for a
+    page its handler would have mapped. The address arrives in the first *argument* register
     (x0, rdi), so the resume point can be written as the tail of a function
     of one argument; every other register is as the fault left it. The range
     is kept in the domain, under the global lock the fault path takes
@@ -1155,7 +1184,22 @@ Where this document was silent or ambiguous, the code chose as follows.
     memory ordering in assembly on both machines; that is a change to the
     crate's one unsafe module that wants its own review and matrix runs.
     Until then the consumer shows the two halves beside the ring, not
-    through it.
+    through it. Decided (owner, 12u.2): 3.6 merges so; the file service
+    pays for session memory from its own budget and touches client-paid
+    memory only through `user::guarded`; the ring crate moves next, before
+    the first disk driver, with one thing settled first: one range has one
+    resume address, so every guarded routine (copies and atomics) lives in
+    `user::guarded`, in one section with one exit, `ring` reaches them
+    through a trait whose host implementation is the plain access, and
+    `user::recover` stops being something a second library can call
+    (R-5).
+53. **Left for later, on record** (`docs/review-recover-3-6.md`): on
+    AArch64 every data abort in the range recovers, alignment faults and
+    external aborts among them (R-7); a mapping keeps its notice after the
+    right to signal is revoked, and a weak name can meet its generation
+    again after 2^32 objects (R-10); the on-target `fuzzer` program's
+    random fourth word stops most of its `MAP` calls at the notification
+    check (R-12).
 
 ## 6. Open questions
 
