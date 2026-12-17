@@ -174,9 +174,11 @@ mod dma {
     /// Where its registers and the page it transfers are mapped.
     const REGISTERS: usize = 0x4000_3000_0000;
     const PAGE_AT: usize = 0x4000_3800_0000;
+    const COPY_AT: usize = PAGE_AT + BYTES;
     /// The window's address in the device's space, and one outside it: both
     /// below the 256 MiB the device can address.
     const WINDOW: u64 = 0x10_0000;
+    const COPY_WINDOW: u64 = WINDOW + BYTES as u64;
     const OUTSIDE: u64 = 0x20_0000;
     /// The device's own buffer, as it addresses it.
     const BUFFER: u64 = 0x4_0000;
@@ -200,24 +202,32 @@ mod dma {
         }
     }
 
-    fn page() -> &'static [core::sync::atomic::AtomicU8; BYTES] {
-        // SAFETY: a page of this program's, mapped at `PAGE_AT` before this
-        // is called and never unmapped; the device may write it meanwhile,
+    fn page_at(at: usize) -> &'static [core::sync::atomic::AtomicU8; BYTES] {
+        // SAFETY: a page of this program's, mapped at `at` before this is
+        // called and never unmapped; the device may write it meanwhile,
         // which atomics allow.
-        unsafe { &*(PAGE_AT as *const [core::sync::atomic::AtomicU8; BYTES]) }
+        unsafe { &*(at as *const [core::sync::atomic::AtomicU8; BYTES]) }
     }
 
-    fn fill(value: impl Fn(usize) -> u8) {
-        for (i, byte) in page().iter().enumerate() {
+    fn fill_at(at: usize, value: impl Fn(usize) -> u8) {
+        for (i, byte) in page_at(at).iter().enumerate() {
             byte.store(value(i), core::sync::atomic::Ordering::Relaxed);
         }
     }
 
-    fn holds(value: impl Fn(usize) -> u8) -> bool {
-        page()
+    fn fill(value: impl Fn(usize) -> u8) {
+        fill_at(PAGE_AT, value);
+    }
+
+    fn holds_at(at: usize, value: impl Fn(usize) -> u8) -> bool {
+        page_at(at)
             .iter()
             .enumerate()
             .all(|(i, byte)| byte.load(core::sync::atomic::Ordering::Relaxed) == value(i))
+    }
+
+    fn holds(value: impl Fn(usize) -> u8) -> bool {
+        holds_at(PAGE_AT, value)
     }
 
     /// One transfer between memory at `address`, as the device addresses it,
@@ -322,6 +332,44 @@ mod dma {
         } else {
             println!("dma: WRONG, the transfer inside the window: {before} faults");
         }
+        // The same page, read-only, and a second page the device may write.
+        // A read of the first is copied onto the second; a write to the first
+        // is refused and the page keeps what the processor stored.
+        let copy = allocate(1)?;
+        map(copy, COPY_AT)?;
+        dma_unmap(space, WINDOW)?;
+        dma_map(space, memory, WINDOW, false)?;
+        dma_map(space, copy, COPY_WINDOW, true)?;
+        fill(pattern);
+        fill_at(COPY_AT, |_| 0);
+        let read = transfer(WINDOW, false);
+        let copied = transfer(COPY_WINDOW, true);
+        let (_, read_faults, windows) = dma_info(device)?;
+        // Read before the processor stores over the source: that store is
+        // what a refused write must leave in place.
+        let source = holds(pattern);
+        let destination = holds_at(COPY_AT, pattern);
+        fill(|_| 0xa5);
+        let write = transfer(WINDOW, true);
+        let (_, wrote, _) = dma_info(device)?;
+        if read
+            && copied
+            && write
+            && source
+            && destination
+            && read_faults == before
+            && wrote > read_faults
+            && holds(|_| 0xa5)
+            && windows == 2
+        {
+            println!("dma: a read-only window was read through, and a write to it was refused");
+        } else {
+            println!(
+                "dma: WRONG, the read-only window: faults {read_faults}, {wrote}; {windows} windows"
+            );
+        }
+        dma_unmap(space, WINDOW)?;
+        dma_unmap(space, COPY_WINDOW)?;
         // Outside the window: the device is refused, and that is counted.
         if !transfer(OUTSIDE, true) {
             println!("dma: WRONG, the refused transfer did not end");
@@ -329,15 +377,14 @@ mod dma {
         let (_, outside, _) = dma_info(device)?;
         // And inside it once it is gone: the page keeps what it has.
         fill(|_| 0x5a);
-        dma_unmap(space, WINDOW)?;
         if !transfer(WINDOW, true) {
             println!("dma: WRONG, the refused transfer did not end");
         }
         let (_, after, windows) = dma_info(device)?;
-        if outside > before && after > outside && holds(|_| 0x5a) && windows == 0 {
+        if outside > wrote && after > outside && holds(|_| 0x5a) && windows == 0 {
             println!("dma: outside its window and after the unmap: refused and counted");
         } else {
-            println!("dma: WRONG, faults {before}, {outside}, {after}; {windows} windows");
+            println!("dma: WRONG, faults {wrote}, {outside}, {after}; {windows} windows");
         }
         delete(device)?;
         delete(space)?;

@@ -920,6 +920,7 @@ def check_dma(text, dma):
             f"[kernel] pci {EDU_ADDRESS}: handed out, confined" + ("" if on else ", WEAKER"),
             confined + ("\n" if on else ", WEAKER: interrupts are not remapped\n"),
             "dma: inside its window: 4096 bytes out and back, no fault",
+            "dma: a read-only window was read through, and a write to it was refused",
             "dma: outside its window and after the unmap: refused and counted",
             "dma: functions handed out: " + ("1 confined, 0" if on else "0 confined, 1") + " confined but WEAKER, 0 TRUSTED",
         ]
@@ -944,9 +945,10 @@ def check_dma(text, dma):
             return ["DMA on a machine with no test device"]
     problems = [f"missing '{line.strip()}'" for line in expected if line not in text]
     if dma in ("confined", "weaker"):
-        # One transfer outside the window and one after the unmap.
-        if not refused or int(refused.group(1)) < 2:
-            problems.append("the kernel did not count the test device's two refused transfers")
+        # A write to the read-only window, one outside the window, and one
+        # after the unmap. A transfer can be counted more than once.
+        if not refused or int(refused.group(1)) < 3:
+            problems.append("the kernel did not count the test device's three refused transfers")
         if text.find("dma: inside its window") > text.find("dma: outside its window"):
             problems.append("the transfers are out of order")
     elif refused or (dma != "trusted" and "dma: functions handed out" in text):
