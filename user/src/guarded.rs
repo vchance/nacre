@@ -1,20 +1,24 @@
-//! Copies that survive losing the memory they touch (`docs/ipc.md` 4.15).
+//! Copies and word accesses that survive losing the memory they touch
+//! (`docs/ipc.md` 4.15, decision 52).
 //!
 //! A service maps memory a client pays for. When the client goes, or takes
 //! its memory back, the mapping goes from under the service: the kernel
 //! signals the mapping's unmap notice (`map_with_notice`), and a thread of the
 //! service that was reading the memory at that moment takes a fault. The
 //! kernel lets a domain name one range of its code in which a data fault is
-//! not the end of anything (`recover`): the thread goes on at an address the
-//! domain chose. The range is the copy loop below, and the address is its
-//! error exit, so a copy answers `Err` in place of ending the program.
+//! not the end of anything (`recover`): the thread goes on at one address the
+//! domain chose. The range is the section below, the copy loop and the word
+//! accesses together, and the address is their one error exit. A copy answers
+//! `Err` in place of ending the program. A word access answers a fault in its
+//! second result, which the ring crate turns into `ring::ProtocolError::Lost`.
 //!
 //! A domain has one such range, and this module's is it: a program that
-//! calls `arm` leaves `recover` alone.
+//! calls `arm` leaves `recover` alone. `recover` is crate-private, so another
+//! library cannot take the range.
 //!
 //! # What `Lost` means, and what to do about it
 //!
-//! The kernel recovers **every** read or write fault in the copy loop. It
+//! The kernel recovers **every** read or write fault in the range. It
 //! does not ask what the address was (`docs/ipc.md`, decision 49). So `Lost`
 //! says that one byte could not be read or written, and not why:
 //!
@@ -46,28 +50,48 @@
 //! change the memory at any moment, and the loop moves a byte at a time.
 //!
 //! The machines differ in what else recovers. On AArch64 every data abort
-//! in the loop does, an alignment fault among them; on x86-64 an access to
+//! in the range does, an alignment fault among them; on x86-64 an access to
 //! a non-canonical address is a general-protection fault and does not.
 //!
-//! The loops copy a byte at a time. They are for descriptors and messages;
-//! a faster one is the same few lines with a wider move.
+//! The copy loops move a byte at a time. They are for descriptors and
+//! messages; a faster one is the same few lines with a wider move. The word
+//! routines are one access each, with the ordering in the instruction. The
+//! ring uses relaxed and acquire loads, relaxed and release stores, a
+//! relaxed swap, volatile lines and bytes, and one sequentially consistent
+//! fence. The fence does not touch the peer's memory and sits outside the
+//! range. A loaded word may be all ones, and a fault address may be zero,
+//! so a word's failure is a nonzero second result, never the value itself.
 
 use core::arch::global_asm;
 
 use crate::Error;
 
-// x0 to, x1 from, x2 length. Answers (bytes left, address) in x0 and x1: both
-// zero when all were copied. The kernel resumes at `nacre_guarded_fault` with
-// the address in x0 and everything else as the faulting load or store left
-// it: x2 still counts the byte that was not copied. Nothing here uses the
-// stack, so the return address in x30 is the caller's on both ways out.
+// x0 to, x1 from, x2 length for the copy. x4 is 0 for that routine and 1 for
+// a word routine, set before any access, and the fault exit branches on it.
+// The kernel resumes at `nacre_guarded_fault` with the address in x0 and
+// every other register as the fault left it.
+//
+// The copy answers (bytes left, address) in x0 and x1, both zero when all
+// were copied. x2 still counts the byte that was not copied.
+//
+// A word routine answers (value, fault) in x0 and x1. The fault word is 0
+// on success. On a fault it is the address, or 1 when that address was 0.
+// x2 is cleared before the access. Ordering is the instruction: `ldr` /
+// `ldar` / `ldar` then `dmb ish`, `str` / `stlr` / `dmb ish` then `stlr`,
+// and `ldxr`/`stxr` (with `ldaxr` and `stlxr` where the ordering needs
+// them). No LSE: this runs on a Cortex-A72. `nacre_guarded_fence` is
+// `dmb ish` and sits outside the range.
+//
+// Nothing uses the stack, so x30 stays the caller's. The range is
+// [nacre_guarded_start, nacre_guarded_end).
 #[cfg(target_arch = "aarch64")]
 global_asm!(
     ".pushsection .text.nacre_guarded,\"ax\",%progbits",
     ".balign 4",
     ".global nacre_guarded_copy",
     "nacre_guarded_copy:",
-    "cbz x2, 2f",
+    "mov x4, #0",
+    "cbz x2, copy_ok",
     ".global nacre_guarded_start",
     "nacre_guarded_start:",
     "1:",
@@ -75,43 +99,243 @@ global_asm!(
     "strb w3, [x0], #1",
     "subs x2, x2, #1",
     "b.ne 1b",
+    "b copy_ok",
+    ".global nacre_guarded_load32_relaxed",
+    "nacre_guarded_load32_relaxed:",
+    "mov x4, #1",
+    "mov x2, #0",
+    "ldr w0, [x0]",
+    "b word_ok",
+    ".global nacre_guarded_load32_acquire",
+    "nacre_guarded_load32_acquire:",
+    "mov x4, #1",
+    "mov x2, #0",
+    "ldar w0, [x0]",
+    "b word_ok",
+    ".global nacre_guarded_load32_seqcst",
+    "nacre_guarded_load32_seqcst:",
+    "mov x4, #1",
+    "mov x2, #0",
+    "ldar w0, [x0]",
+    "dmb ish",
+    "b word_ok",
+    ".global nacre_guarded_store32_relaxed",
+    "nacre_guarded_store32_relaxed:",
+    "mov x4, #1",
+    "mov x2, #0",
+    "str w1, [x0]",
+    "b word_ok",
+    ".global nacre_guarded_store32_release",
+    "nacre_guarded_store32_release:",
+    "mov x4, #1",
+    "mov x2, #0",
+    "stlr w1, [x0]",
+    "b word_ok",
+    ".global nacre_guarded_store32_seqcst",
+    "nacre_guarded_store32_seqcst:",
+    "mov x4, #1",
+    "mov x2, #0",
+    "dmb ish",
+    "stlr w1, [x0]",
+    "b word_ok",
+    ".global nacre_guarded_swap32_relaxed",
+    "nacre_guarded_swap32_relaxed:",
+    "mov x4, #1",
+    "mov x2, #0",
+    "2:",
+    "ldxr w3, [x0]",
+    "stxr w5, w1, [x0]",
+    "cbnz w5, 2b",
+    "mov w0, w3",
+    "b word_ok",
+    ".global nacre_guarded_swap32_acquire",
+    "nacre_guarded_swap32_acquire:",
+    "mov x4, #1",
+    "mov x2, #0",
+    "3:",
+    "ldaxr w3, [x0]",
+    "stxr w5, w1, [x0]",
+    "cbnz w5, 3b",
+    "mov w0, w3",
+    "b word_ok",
+    ".global nacre_guarded_swap32_release",
+    "nacre_guarded_swap32_release:",
+    "mov x4, #1",
+    "mov x2, #0",
+    "4:",
+    "ldxr w3, [x0]",
+    "stlxr w5, w1, [x0]",
+    "cbnz w5, 4b",
+    "mov w0, w3",
+    "b word_ok",
+    ".global nacre_guarded_swap32_acqrel",
+    "nacre_guarded_swap32_acqrel:",
+    "mov x4, #1",
+    "mov x2, #0",
+    "5:",
+    "ldaxr w3, [x0]",
+    "stlxr w5, w1, [x0]",
+    "cbnz w5, 5b",
+    "mov w0, w3",
+    "b word_ok",
+    ".global nacre_guarded_swap32_seqcst",
+    "nacre_guarded_swap32_seqcst:",
+    "mov x4, #1",
+    "mov x2, #0",
+    "6:",
+    "ldaxr w3, [x0]",
+    "stlxr w5, w1, [x0]",
+    "cbnz w5, 6b",
+    "dmb ish",
+    "mov w0, w3",
+    "b word_ok",
+    ".global nacre_guarded_read64",
+    "nacre_guarded_read64:",
+    "mov x4, #1",
+    "mov x2, #0",
+    "ldr x0, [x0]",
+    "b word_ok",
+    ".global nacre_guarded_write64",
+    "nacre_guarded_write64:",
+    "mov x4, #1",
+    "mov x2, #0",
+    "str x1, [x0]",
+    "b word_ok",
     ".global nacre_guarded_end",
     "nacre_guarded_end:",
-    "2:",
+    "copy_ok:",
     "mov x0, #0",
     "mov x1, #0",
     "ret",
+    "word_ok:",
+    "mov x1, #0",
+    "ret",
+    ".global nacre_guarded_fence",
+    "nacre_guarded_fence:",
+    "dmb ish",
+    "ret",
     ".global nacre_guarded_fault",
     "nacre_guarded_fault:",
+    "cbnz x4, 7f",
     "mov x1, x0",
     "mov x0, x2",
+    "ret",
+    "7:",
+    "cmp x0, #0",
+    "csinc x1, x0, xzr, ne",
+    "mov x0, #0",
     "ret",
     ".popsection",
 );
 
-// rdi to, rsi from, rdx length (System V). Answers (bytes left, address) in
-// rax and rdx. A fault leaves the instruction pointer on the `rep movsb`,
-// with rcx the bytes not yet copied; the kernel resumes at
-// `nacre_guarded_fault` with the address in rdi. Nothing here uses the stack.
-// The direction flag is clear, as the call convention has it.
+// rdi to, rsi from, rdx length (System V). r8 is 0 for the copy and 1 for a
+// word routine. The copy answers (bytes left, address) in rax and rdx. A
+// fault leaves rcx as the bytes not yet copied; the kernel resumes at
+// `nacre_guarded_fault` with the address in rdi.
+//
+// A word routine answers (value, fault) in rax and rdx. The fault word is 0
+// on success, else the address, or 1 when that address was 0. rcx is cleared
+// before the access. Relaxed and acquire loads are the same `mov`, and so
+// are relaxed and release stores. A sequentially consistent load is `mov`
+// then `mfence`; a sequentially consistent store, and every swap, is
+// `xchg`, which has no weaker form. `nacre_guarded_fence` is `mfence` and
+// sits outside the range. Nothing else uses the stack. The direction flag
+// is clear, as the call convention has it.
 #[cfg(target_arch = "x86_64")]
 global_asm!(
     ".pushsection .text.nacre_guarded,\"ax\",@progbits",
     ".global nacre_guarded_copy",
     "nacre_guarded_copy:",
+    "xor r8d, r8d",
     "mov rcx, rdx",
     ".global nacre_guarded_start",
     "nacre_guarded_start:",
     "rep movsb",
+    "jmp copy_ok",
+    ".global nacre_guarded_load32_relaxed",
+    ".global nacre_guarded_load32_acquire",
+    "nacre_guarded_load32_relaxed:",
+    "nacre_guarded_load32_acquire:",
+    "mov r8d, 1",
+    "xor ecx, ecx",
+    "mov eax, dword ptr [rdi]",
+    "jmp word_ok",
+    ".global nacre_guarded_load32_seqcst",
+    "nacre_guarded_load32_seqcst:",
+    "mov r8d, 1",
+    "xor ecx, ecx",
+    "mov eax, dword ptr [rdi]",
+    "mfence",
+    "jmp word_ok",
+    ".global nacre_guarded_store32_relaxed",
+    ".global nacre_guarded_store32_release",
+    "nacre_guarded_store32_relaxed:",
+    "nacre_guarded_store32_release:",
+    "mov r8d, 1",
+    "xor ecx, ecx",
+    "mov dword ptr [rdi], esi",
+    "jmp word_ok",
+    ".global nacre_guarded_store32_seqcst",
+    "nacre_guarded_store32_seqcst:",
+    "mov r8d, 1",
+    "xor ecx, ecx",
+    "mov eax, esi",
+    "xchg dword ptr [rdi], eax",
+    "jmp word_ok",
+    ".global nacre_guarded_swap32_relaxed",
+    ".global nacre_guarded_swap32_acquire",
+    ".global nacre_guarded_swap32_release",
+    ".global nacre_guarded_swap32_acqrel",
+    ".global nacre_guarded_swap32_seqcst",
+    "nacre_guarded_swap32_relaxed:",
+    "nacre_guarded_swap32_acquire:",
+    "nacre_guarded_swap32_release:",
+    "nacre_guarded_swap32_acqrel:",
+    "nacre_guarded_swap32_seqcst:",
+    "mov r8d, 1",
+    "xor ecx, ecx",
+    "mov eax, esi",
+    "xchg dword ptr [rdi], eax",
+    "jmp word_ok",
+    ".global nacre_guarded_read64",
+    "nacre_guarded_read64:",
+    "mov r8d, 1",
+    "xor ecx, ecx",
+    "mov rax, qword ptr [rdi]",
+    "jmp word_ok",
+    ".global nacre_guarded_write64",
+    "nacre_guarded_write64:",
+    "mov r8d, 1",
+    "xor ecx, ecx",
+    "mov qword ptr [rdi], rsi",
+    "jmp word_ok",
     ".global nacre_guarded_end",
     "nacre_guarded_end:",
+    "copy_ok:",
     "xor eax, eax",
     "xor edx, edx",
     "ret",
+    "word_ok:",
+    "xor edx, edx",
+    "ret",
+    ".global nacre_guarded_fence",
+    "nacre_guarded_fence:",
+    "mfence",
+    "ret",
     ".global nacre_guarded_fault",
     "nacre_guarded_fault:",
+    "test r8, r8",
+    "jnz 1f",
     "mov rax, rcx",
     "mov rdx, rdi",
+    "ret",
+    "1:",
+    "mov rdx, rdi",
+    "test rdx, rdx",
+    "jnz 2f",
+    "mov edx, 1",
+    "2:",
+    "xor eax, eax",
     "ret",
     ".popsection",
 );
@@ -148,11 +372,10 @@ impl Lost {
     }
 }
 
-/// Makes the copy routines of this module the domain's recovery range. Once
-/// for the program, before the first copy that may fault and before any
-/// other thread is started; until then a copy from memory that has gone
-/// ends the program as any fault does. `Invalid` on a kernel without
-/// `RECOVER`.
+/// Makes this module's routines the domain's recovery range. Once for the
+/// program, before the first copy or ring access that may fault and before
+/// any other thread is started; until then a fault ends the program as any
+/// fault does. `Invalid` on a kernel without `RECOVER`.
 pub fn arm() -> Result<(), Error> {
     if !crate::has_recovery() {
         return Err(Error::Invalid);

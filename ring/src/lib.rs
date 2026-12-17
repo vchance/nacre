@@ -6,10 +6,11 @@
 //! value read from it is copied out once and then checked, and a bad value is
 //! reported as a `ProtocolError`; nothing here panics or reads outside the
 //! regions it was given on account of what the peer wrote. The only `unsafe`
-//! is in `mem`.
+//! is in `access` and `mem`.
 #![no_std]
 #![deny(unsafe_code)]
 
+mod access;
 mod descriptor;
 mod doorbell;
 pub mod mem;
@@ -21,6 +22,9 @@ mod loom_tests;
 #[cfg(test)]
 mod tests;
 
+pub use access::{Access, Plain};
+#[cfg(target_os = "none")]
+pub use access::Guarded;
 pub use descriptor::Descriptor;
 pub use doorbell::{Bell, Stats, Words, publish, wait_until};
 pub use mem::Region;
@@ -41,6 +45,9 @@ pub enum ProtocolError {
     OutputTooSmall,
     /// The memory is misaligned or too small for what was asked of it.
     Region,
+    /// A guarded access faulted: the bytes were not there to read or write.
+    /// The host implementation does not return this.
+    Lost,
 }
 
 /// Either the peer broke the protocol or the doorbell failed.

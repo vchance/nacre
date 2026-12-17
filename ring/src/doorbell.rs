@@ -13,7 +13,9 @@ use core::sync::atomic::Ordering::{Relaxed, Release};
 use crate::Word;
 
 /// The shared words the protocol touches, and the full fence between them.
-/// Real memory implements it with atomics; the loom models with loom's.
+/// Real memory implements it with atomics; the loom models with loom's. On
+/// the machine those atomics are the guarded routines, and a word whose
+/// memory has gone reads as zero.
 pub trait Words {
     fn load(&self, word: Word, order: core::sync::atomic::Ordering) -> u32;
     fn store(&self, word: Word, value: u32, order: core::sync::atomic::Ordering);

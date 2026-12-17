@@ -660,7 +660,9 @@ pub fn map_with_notice(memory: u64, address: usize, notification: u64, bits: u64
 /// `start..end` goes on at `resume`, with the address it could not reach in
 /// its first argument register, in place of ending the program. All three
 /// zero removes the range. Programs use `guarded`, which owns the range.
-pub fn recover(start: usize, end: usize, resume: usize) -> Result<(), Error> {
+/// Crate-private so a second library cannot take that range
+/// (`docs/ipc.md`, decision 52).
+pub(crate) fn recover(start: usize, end: usize, resume: usize) -> Result<(), Error> {
     syscall(call::RECOVER, [start as u64, end as u64, resume as u64, 0]).map(drop)
 }
 

@@ -40,7 +40,7 @@ What is deliberately not here is section 11.
 |---|---|
 | 31 capability slots a domain (F-2) | A stated number of sessions; two slots a session; the heap in one memory object (section 9) |
 | No `BIND`: one thread cannot wait for calls and for doorbells (F-3) | There are no doorbells. Every request is a call, so the one thread waits in `RECEIVE` alone, with a deadline for its periodic work. No receiver thread, no rings |
-| Memory a client pays for goes when the client does; the `ring` crate is not on guarded access (F-1, `docs/ipc.md` decision 52) | The service allocates every session's buffer **from its own budget** and derives the client a capability. It maps no memory that anyone else pays for, and gives no such memory to `ring::Region`: it does not use the `ring` crate at all |
+| Memory a client pays for goes when the client does (F-1). The `ring` crate is on guarded access (`docs/ipc.md` decision 52); this service does not use it | The service allocates every session's buffer **from its own budget** and derives the client a capability. It maps no memory that anyone else pays for, and gives no such memory to `ring::Region`: it does not use the `ring` crate at all |
 | A client can change shared memory at any moment | The service copies a request's bytes out once, with `user::guarded::copy_in`, into memory of its own, and looks only at the copy. The answer's bytes are written with `copy_out`. No reference or slice is ever made to a session's buffer |
 | A service can end under its clients | The client library touches the buffer only through `user::guarded` (it is the service's memory, so for the client it is memory someone else pays for) |
 | No capability says "this program has ended" | Each session carries a *token* (section 4) |
@@ -50,11 +50,11 @@ thread). Rings buy two things: no system call a request under load, and
 requests in flight while the service works. The second needs the core to be
 a state machine, which it is not (F-22): one thread runs one request to its
 end either way. The first is real, and costs here a thread, a mailbox, a
-notification, doorbell slots, and a ring library that must first learn
-guarded access on *both* sides, because the client maps memory the service
-pays for. On a pool in memory a call is cheap beside a checkpoint. Rings
-come back with the block service (F4), when the `ring` crate has moved
-(decision 52) and there is a device worth not waiting for. The request
+notification, doorbell slots, and a ring library on guarded access on
+*both* sides, because the client maps memory the service pays for. On a
+pool in memory a call is cheap beside a checkpoint. Rings come back with
+the block service (F4). The `ring` crate has moved onto guarded access
+(decision 52); what remains is a device worth not waiting for. The request
 format below is words and a buffer, as a ring descriptor is, so that the
 operations need not change then.
 

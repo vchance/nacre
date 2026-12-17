@@ -167,6 +167,23 @@ fn header_is_validated() {
 }
 
 #[test]
+fn swap_returns_the_previous_word() {
+    use core::sync::atomic::Ordering::{Acquire, Release};
+    let mut memory = Memory::new(4096);
+    let region = memory.region();
+    region.store(Word::SubmitHead, 0x11, Relaxed);
+    assert_eq!(region.swap(Word::SubmitHead, 0x22, Relaxed), 0x11);
+    assert_eq!(region.load(Word::SubmitHead, Acquire), 0x22);
+    region.store(Word::SubmitTail, 0x33, Release);
+    assert_eq!(region.load(Word::SubmitTail, Acquire), 0x33);
+    // All ones is a value a descriptor can hold, not a stand-in for a fault.
+    let line = [u64::MAX; 8];
+    region.write_line(256, &line).unwrap();
+    assert_eq!(region.read_line(256).unwrap(), line);
+    assert!(memory.canaries_intact());
+}
+
+#[test]
 fn misaligned_or_overflowing_regions_are_refused() {
     let mut memory = Memory::new(128);
     let base = memory.region();

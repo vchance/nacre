@@ -775,19 +775,19 @@ no automatic stealing).
    protocol and a cargo-fuzz target playing a hostile peer. `producer` and
    `consumer` move to it; their matrix lines stay. The consumer prints how many
    doorbells it took for 12 messages, which must be below 12.
-9. **Unmap notices and `RECOVER`.** *(Built but for the ring library, ABI
-   3.6; decisions 46 to 53.)* `MAP` gains the notice; the ring library's
-   copies go through guarded routines. The consumer, after revocation, first
-   sees a guarded-copy error and its notice bit (new matrix line
-   `consumer: access revoked, told`), then does one raw read and is killed as
-   now (existing line kept), so both properties stay tested.
-   Built: the notice, the call, the guarded copy routines (`user::guarded`),
-   the consumer's line, and a test in the `threads` program in which a
-   thread copies from memory a split budget paid for while the budget is
-   destroyed (`user/src/recover.rs`). **Not built:** the `ring` crate still
-   reads and writes its region with plain atomics and volatile copies
-   (`ring/src/mem.rs`), so a service that is inside the ring library when
-   its client goes is still ended. See decision 52.
+9. **Unmap notices and `RECOVER`.** *(Built, ABI 3.6; decisions 46 to 53.
+   The ring move's matrix runs have not been run.)* `MAP` gains the notice;
+   the ring library's copies go through guarded routines. The consumer, after
+   revocation, first sees a guarded-copy error and its notice bit (new matrix
+   line `consumer: access revoked, told`), then does one raw read and is
+   killed as now (existing line kept), so both properties stay tested.
+   Built: the notice, the call, the guarded routines (`user::guarded`, copies
+   and word accesses in one section), the consumer's line, a test in the
+   `threads` program in which a thread copies from memory a split budget paid
+   for while the budget is destroyed (`user/src/recover.rs`), and the `ring`
+   crate's region accesses through those routines (`ring::Access`: `Plain` on
+   the host, `Guarded` on the machine). A fault in one is `ProtocolError::Lost`.
+   See decision 52.
 10. **Threads, scheduling contexts, then donation.** Section 8's work; then
     `DONATING` endpoints, passive threads, home contexts, withdrawal, and
     `CANCEL`. `echo` becomes passive; the matrix checks that a client's
@@ -1182,23 +1182,21 @@ Where this document was silent or ambiguous, the code chose as follows.
     of one argument; every other register is as the fault left it. The range
     is kept in the domain, under the global lock the fault path takes
     anyway: no new lock, no new order.
-52. **The ring library.** `user::guarded` has the copy routines (one loop an
-    architecture, in assembly, so that the range is exactly the loop). The
-    `ring` crate was not moved onto them. Its region is read with atomic
-    loads and stores as well as copies, it builds on the host for its loom
-    models and its fuzz target, and a guarded atomic access needs the same
-    memory ordering in assembly on both machines; that is a change to the
-    crate's one unsafe module that wants its own review and matrix runs.
-    Until then the consumer shows the two halves beside the ring, not
-    through it. Decided (owner, 12u.2): 3.6 merges so; the file service
-    pays for session memory from its own budget and touches client-paid
-    memory only through `user::guarded`; the ring crate moves next, before
-    the first disk driver, with one thing settled first: one range has one
-    resume address, so every guarded routine (copies and atomics) lives in
-    `user::guarded`, in one section with one exit, `ring` reaches them
-    through a trait whose host implementation is the plain access, and
-    `user::recover` stops being something a second library can call
-    (R-5).
+52. **The ring library.** Decided (owner, 12u.2): 3.6 merges with the file
+    service paying for session memory from its own budget and touching
+    client-paid memory only through `user::guarded`; the ring crate moves
+    next, before the first disk driver. One range has one resume address, so
+    every guarded routine (copies and atomics) lives in `user::guarded`, in
+    one section with one exit, `ring` reaches them through a trait whose host
+    implementation is the plain access, and `user::recover` stops being
+    something a second library can call (R-5). Built: the routines are in
+    `user::guarded`, one section `.text.nacre_guarded`, one resume
+    `nacre_guarded_fault`; `ring::Access` is `Plain` on the host (the atomics
+    and volatile copies the loom models and the fuzz target build against)
+    and `Guarded` on the machine; `recover` is crate-private. A fault in a
+    ring access is `ProtocolError::Lost`. The consumer still arms before it
+    uses the ring, and still ends on one plain read after the guarded copies.
+    This wants its own review and matrix runs; those have not been run.
 53. **Left for later, on record** (`docs/review-recover-3-6.md`): on
     AArch64 every data abort in the range recovers, alignment faults and
     external aborts among them (R-7); a mapping keeps its notice after the

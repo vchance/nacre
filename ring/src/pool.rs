@@ -42,9 +42,12 @@ impl Pool {
     /// Fills the buffer `bytes` at `offset`, for a descriptor to name.
     pub fn write(&self, offset: u64, bytes: &[u8]) -> Result<(), ProtocolError> {
         let offset = usize::try_from(offset).map_err(|_| ProtocolError::Buffer)?;
-        self.region
-            .write_bytes(offset, bytes)
-            .map_err(|_| ProtocolError::Buffer)
+        self.region.write_bytes(offset, bytes).map_err(|error| match error {
+            // A recovered fault is not a descriptor that names the wrong
+            // bytes. A short region, or an offset that does not fit, is.
+            ProtocolError::Lost => ProtocolError::Lost,
+            _ => ProtocolError::Buffer,
+        })
     }
 
     /// Copies the buffer into `out` and returns its length. Use this when the

@@ -8,7 +8,7 @@ use core::fmt::Write;
 use ring::{Client, Descriptor, Pool};
 use user::link::{BUFFER, BUFFERS, COMPLETE, Doorbell, OP_END, OP_MESSAGE, SUBMIT};
 use user::rights::{READ, SIGNAL, WAIT, WRITE};
-use user::{Line, Message, NEVER, RING, derive, link, map, println, revoke};
+use user::{Line, Message, NEVER, RING, derive, guarded, link, map, println, revoke};
 
 // Capability slots the root task fills in; they must match `root.rs`.
 const CHANNEL: u64 = 0;
@@ -61,6 +61,8 @@ fn send(link: &mut Link, pool: &Pool, free: &mut u32, opcode: u32, message: &[u8
 fn main(_: usize) {
     println!("producer: started");
     map(MEMORY, RING).expect("map");
+    // Ring accesses on this machine are guarded. Arm before the first one.
+    guarded::arm().expect("set the recovery range");
     // SAFETY: RING is the zeroed page just mapped, shared only with the consumer.
     let (page, pool) = unsafe { (link::page(), link::pool()) };
     // The header has to be there before the consumer can look at it.
