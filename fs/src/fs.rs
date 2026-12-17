@@ -1088,6 +1088,13 @@ impl<D: BlockDevice> Fs<D> {
         Ok(())
     }
 
+    /// The device failed a request that was not a change to the head. The
+    /// pool is failed, as a failed write is (`docs/filesystem.md` 10.4):
+    /// nothing more is written until it is opened again.
+    pub fn fail(&mut self) {
+        self.failed = true;
+    }
+
     /// Makes everything committed durable (format note, section 7), and
     /// leaves a commit if the volume changed. Answers the sequence number of
     /// the last durable checkpoint: a new one, or the old one if there was

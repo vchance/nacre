@@ -592,6 +592,23 @@ fn a_pool_that_fails() {
     assert_eq!(rig.open(Rights::ALL).map(|_| ()), Ok(()));
 }
 
+/// A device error on a read fails the pool. It is not reported as damage.
+#[test]
+fn a_read_meets_a_failed_device() {
+    let mut rig = Rig::new(FaultDevice::new(1024));
+    let s = rig.open(Rights::ALL).unwrap();
+    let file = rig.create(s, ROOT_HANDLE, "f", kind::FILE);
+    // Larger than an inline file, so the bytes are a chunk the read must
+    // fetch. One read fails and the device then answers, so reopening can.
+    rig.write(s, file, 0, &vec![b'a'; 4096]);
+    assert_eq!(rig.read(s, file, 0, 4).unwrap(), b"aaaa");
+    let generation = rig.service.generation();
+    rig.service.fs().unwrap().device_mut().fail_reads = 1;
+    assert_eq!(rig.call(s, op::READ, [file, 0, 0, 4], &[]).0, status::FAILED);
+    assert!(rig.service.generation() > generation);
+    assert_eq!(rig.read(s, file, 0, 4).unwrap(), b"aaaa");
+}
+
 /// The checkpoint the service makes by itself, and the gap it keeps
 /// between checkpoints that clients ask for (F-16).
 #[test]

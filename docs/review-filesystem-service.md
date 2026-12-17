@@ -1,9 +1,8 @@
 # A hostile read of the file service, stage F3
 
 2026-12-17. Read against `master` at `8fc1ed6`, by a reader who did not write
-`docs/filesystem-service.md` (the "note") or the service. The note is still
-a proposal. This read does not accept it: `CONTRIBUTING.md` also requires a
-calendar day, and the proposal was committed the same day. Where the note
+`docs/filesystem-service.md` (the "note") or the service. The note was a
+proposal at this read. This read does not accept it. Where the note
 and `docs/filesystem.md` differ, the note is what F3 builds.
 
 Read for it: the note whole; `docs/review-2026-12-15.md` 12v; the crate
@@ -20,7 +19,8 @@ throwaway test.
 S-1 and S-4 were fixed in the commit that adds this document. S-2 and S-3
 were corrected in the notes. The operation that sets "no history" on an
 existing file is not built, and per-file versions stay with F2. S-5 is
-unchanged. The note is still a proposal.
+fixed in the commit that accepts the note: a device error fails the pool.
+The note was accepted that day (`docs/filesystem-service.md`).
 
 Findings are **S-1** to **S-5**. Severities are the note's own: high is
 data, secrecy or the service's life once more than one program uses it;
@@ -208,6 +208,10 @@ and the pool goes on, and that a failed device is the section 10 path.
 *Fix.* Map `Error::Device` to `FAILED` and take the section 10 path, or
 say in the note that a failed read of the device is `CORRUPT` and the pool
 continues. The two should be the same sentence.
+
+*Fixed.* A device error fails the pool. The request answers `FAILED` and
+the pool is opened again, as a failed write is. A hash failure stays
+`CORRUPT` and the pool goes on (`a_read_meets_a_failed_device`).
 
 ## Not filed
 

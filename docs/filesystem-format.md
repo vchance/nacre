@@ -365,7 +365,8 @@ nor by retention (5.1), and `drop` of it by name answers `NEVER_PURGE`.
   marked file keeps every other file's blocks that only it reaches. Marking
   a file that changes often pins much of the history; the mark is for data
   that changes rarely. Per-file version lists that would avoid this are a
-  different format.
+  different format. Section 14 proposes that format; it is not accepted, and
+  version 1 is unchanged.
 - Nothing in version 1 drops such a commit. The purge of F2 is where the
   mark gets its second meaning ("survives a purge"), and where an
   administrator's way to give a marked version up belongs.
@@ -681,6 +682,9 @@ Each is also recorded in the note at the place it changes.
 17. **`NEVER_PURGE` keeps whole commits**, because a version exists only
     inside a commit (6.1, "Cost"). 12q's "never-purge files are skipped" is
     built as "a commit that alone holds a version of one is skipped".
+    Section 14 proposes a format where item 16's mark may be set on an
+    existing file and item 17's mark pins only that file's versions; that
+    section is not accepted, and version 1 does not do it.
 18. **Retention asks a confirmed clock and takes a share a pass** (5.1,
     owner's decision 12r); the disk-full rule is oldest first with no
     protected window (section 8, 12q). The note's 6.3 has neither; the F3
@@ -721,3 +725,421 @@ Each is also recorded in the note at the place it changes.
 A reader that refuses says so with an error. It does not guess, repair, or
 fall back to a different interpretation; opening falls back only to an older
 root, and for writing only when told to (section 7).
+
+## 14. Proposal: a version holds only its file (not accepted)
+
+This section is a proposal. It is not accepted. It does not change version 1.
+A version-1 pool is the bytes sections 1 to 13 describe, including a pool
+that has never held a marked file, and including the golden image. The crate
+still writes that. The byte layout below is the proposal. It is not a format
+already built.
+
+The owner asked (`docs/review-2026-12-15.md` 12v.3) for a kept version to
+hold that file's data and nothing else, "more like a git repository", and
+(12v.4) for `NO_HISTORY` to be settable on a file that already exists.
+Version 1 does neither: a commit is the whole volume (6.1), and the mark is
+fixed when the file is made (section 12, item 16). 12v.3 puts the change
+with the F2 work, before any real data. That is not an acceptance of this
+section.
+
+### 14.1 Format version 2
+
+A pool is this format when the format version in its newest root record is
+2. The label stays version 1, both copies, and is not rewritten. Section 2's
+geometry does not change. The label is written once; rewriting it would open
+a second crash window for no new fact. The root governs, which section 2.2
+already says of the feature flags.
+
+This is a new format version, not an `incompat` bit on a version-1 root.
+`FILE_FLAGS` can be a bit because a pool with the bit clear is the old
+bytes, and sections 5 to 9 still describe a pool with the bit set. Here a
+chunk is not kept by section 9's dead list, marked file or not, so a clear
+bit would not mean version 1. One version number must not mean both layouts.
+No new feature bit is defined. `incompat` bit 0 stays `FILE_FLAGS`, with the
+meaning in 2.2, on a version-2 root that holds a marked file. A version-2
+root with the bit clear is still not a version-1 pool.
+
+A version-1 reader refuses a root whose format version is not 1 (section
+13). An unknown version on the newest candidate ends the search, and an
+older root is not opened (section 7). The reader therefore refuses the pool.
+It does not ignore the new version, and it does not mount the
+pre-conversion root and write on it.
+
+A reader that implements this proposal accepts a label of version 1 with a
+root of version 1 or of version 2. A version-1 root is sections 1 to 13;
+offset 208 is reserved and zero, and is not a pointer. A version-2 root is
+this section. Any other label version, any other root version, or an
+`incompat` bit the reader does not know, refuses the pool. That root is not
+skipped so that an older one can be opened. `EXPERIMENTAL` stays set.
+
+The root record is section 2.2's, except the fields below. The hash is still
+over bytes 0..480, so it covers the new pointer.
+
+| Offset | Size | Field |
+|---|---|---|
+| 8 | 4 | format version: 2 |
+| 208 | 88 | pointer to the object tree's root; kind node |
+| 296 | 152 | reserved, zero |
+
+Version 2 has one volume, as version 1 does, which is why the pointer sits
+in the root. This is not a layout for several volumes.
+
+Opening a version-2 root loads that object tree as well as the volume,
+commit, free and waiting tables (section 7). Opening does not convert a
+pool and does not set a mark. The only write an opening makes is still the
+rollback override of section 7.
+
+### 14.2 Two trees
+
+The **object tree**, named by the root's pointer, has tree byte 2. It holds
+files and no directories: the current version of each file, and every past
+version that is still held (14.5). A node it replaces goes to table 6, as a
+pool-tree node does, and not to the dead list. Only the newest root reaches
+the current object tree. An older root in the ring reaches the previous one
+until the reuse delay, like any replaced node (section 8).
+
+The **snapshot tree**, named by the commit record's pointer, has tree byte
+3. The commit record's layout does not change; the pointer no longer names
+a tree of file bytes. The snapshot holds directory records, directory
+attributes, directory entries, and a file stub. It holds no file attribute,
+no inline file and no chunk pointer. Unchanged snapshot nodes are shared
+along the one line of snapshots. Section 9's dead list applies to those
+nodes only. A dead-list item that names a chunk is damage.
+
+A commit's id is still the hash of its record. The id fixes that snapshot:
+the names, the stubs and the version numbers. It does not fix chunk bytes.
+The object tree does. A pin is still a name for a sequence (table 3).
+
+Tree byte 3 is defined only here. A version-1 reader would refuse the node,
+and does not see it, because the root version has already refused the pool.
+
+### 14.3 A file version
+
+A file version is the object id together with the changed-at sequence in its
+object record. That sequence already moves when content, attributes, the
+link count or a mark changes (6.1). A past version's record is not rewritten
+after the checkpoint that stops it being current. While the version is held,
+the stub that names it equals that record.
+
+The object record is still 64 bytes. On a version-2 file the reserved tail
+is used as follows. A directory record, which occurs only in a snapshot
+tree, leaves these bytes zero.
+
+| Offset | Size | Field |
+|---|---|---|
+| 0 | 48 | section 6's fields, through the key id |
+| 48 | 8 | content sequence |
+| 56 | 8 | reserved, zero |
+
+Section 13 refuses non-zero reserved bytes in an object record. That does
+not apply to offset 48 of a version-2 file record. Offset 56 is still zero.
+A directory record is unchanged from section 6, so the whole tail is zero.
+
+The content sequence names the version that stores this version's bytes. It
+is at least `created` and at most this record's changed-at. When the two
+are equal, the items are on this version: the current keys, if it is
+current, otherwise its `06` keys. No other version of the file has a `04`
+or a `05` item. A later change that does not change the bytes (an
+attribute, a link, a mark) writes a new version with no chunk pointer and
+no inline item; the content sequence names the version that has them. Size
+and chunk shift agree. Flags, link count and attributes are read from the
+version that was asked for, not from the content owner. The bytes are read
+from the content owner.
+
+At one durable root, each chunk pointer is stored once in the object tree,
+and not in any snapshot, and not on the dead list. Section 9 forbids copying
+a pointer into a second life, which that rule would then free under the
+head. That ban still holds for every pointer the root reaches.
+Rewriting a leaf writes the pointer into the new leaf and retires the old
+leaf to table 6. That is the usual copy-on-write of a node, not a second
+keeper. A chunk pointer's own birth stays the checkpoint that wrote the
+chunk. It may be older than the leaf that now holds the value, and it is
+not newer than the version that owns it. The "born after the node" refusal
+is about a node's children (section 13), not about this value.
+
+A `NO_HISTORY` file is still never inline. When it has bytes, they are a
+chunk run. An empty one has no chunk.
+
+Keys of file `id` in the object tree. Sequences and offsets are
+big-endian, as other keys are. The current version uses section 6's keys. A
+past version puts the same tail under `06` and its sequence, so versions
+sort in order.
+
+| Key | Value |
+|---|---|
+| id, `01` | current object record |
+| id, `02`, name | a current attribute |
+| id, `04`, offset (8) | chunk pointer, only if the current version stores the bytes |
+| id, `05` | inline bytes, only if the current version stores them |
+| id, `06`, sequence (8), `01` | that version's object record |
+| id, `06`, sequence, `02`, name | that version's attribute |
+| id, `06`, sequence, `04`, offset | that version's chunk pointer, only if it stores the bytes |
+| id, `06`, sequence, `05` | that version's inline bytes, only if it stores them |
+| id, `08` | empty value: `NO_HISTORY` was set on this file after it existed (14.6) |
+
+A directory id is refused here, as is any other kind byte. A `04` or `05`
+on a version that is not the content owner is refused. `INLINE` together
+with `NO_HISTORY` is still refused.
+
+### 14.4 A snapshot names file versions
+
+A snapshot is the commit record and its snapshot tree. It is a named set of
+file versions, plus the directory entries that held them. It is not a second
+copy of the volume tree, and it does not keep file blocks on its own: while
+it is kept, the versions it names are held in the object tree (14.5), and
+when it is dropped those holds go unless something else holds them.
+
+The file stub is one object record, key `id, 01`, and that file has no
+other key in the snapshot. Directory keys are section 6's: `01` the
+record, `02` an attribute, `03` an entry. An entry is still an object id
+and a kind. Listing the snapshot reads its `03` items and no others. A
+folder listed as of that snapshot therefore shows the entries it had then
+(12s): a file moved out later is still listed, and a file moved in later is
+not. The file's versions stay under its object id, including after a move.
+No back-reference is added.
+
+Where the version is held, the stub equals that version's object record,
+and the head snapshot's stub equals the current record. Snapshots are one
+line, as in version 1. Branches stay out for the same reason as in section
+9: a block's keepers would no longer be one interval.
+
+The volume record's layout does not change. On a version-2 root the counter
+at offset 32 counts the blocks the object tree reaches and the blocks the
+head snapshot reaches. Those two sets share no block. Held past versions
+are in that number, because the object tree reaches them. The counter at
+offset 40 counts the dead list, which is snapshot nodes the head does not
+reach, so it shares no block with offset 32 either.
+Neither is the note's split into bytes the head uses, bytes only history
+uses, and bytes only pins hold. This proposal adds no field for that split.
+
+### 14.5 Dropping a snapshot, and what `NEVER_PURGE` pins
+
+Held versions are this set, and no others. If the file exists, its current
+version is in the set, stored as the current keys and not under `06`. A
+file whose current record has `NO_HISTORY`, or that has key `08`, has no
+past version in the set. The three lines below do not put one there.
+Setting that mark removes past versions even when one of their records has
+`NEVER_PURGE` (14.6).
+
+- Every past version a kept snapshot names. The snapshot's sequence lies in
+  `[changed-at, death)`, death being the sequence of the checkpoint that
+  replaced or removed the file.
+- Every past version whose **own** record has `NEVER_PURGE`. Clearing the
+  mark still does not release a version written while the mark was set, and
+  setting it still does not reach back to a version already dropped (6.1).
+  The current record's mark is not the older record's mark.
+- The content owner of any version already in the set, repeating. A content
+  sequence that names the version itself adds nothing. The chain runs only
+  backward, so it ends.
+
+A past version in the set is present under `06`. One that is not is absent.
+The checkpoint that stops holding it removes it, and removes a content
+owner that the set no longer reaches. The chunk runs that owner stored, and
+that no remaining version stores, go to table 6 under that checkpoint's
+sequence. Section 8's delay is unchanged. Inline bytes of a dropped version
+sit in an object-tree leaf; the leaf is rewritten without them and the old
+leaf goes to table 6. Snapshot nodes follow section 9, and only snapshot
+nodes do. A dead-list item is a record of a snapshot node an older snapshot
+still reaches. It is not a second occupant of the block.
+
+Which past versions a snapshot names is pool-tree table `0A`, so finding
+them is a range scan. Tables `07`, `08` and `09` stay reserved (section 5).
+
+| Key | Value |
+|---|---|
+| `0A`, volume (8, BE), death (8, BE), birth (8, BE), object id (8, BE) | chunk blocks that version stores (8) |
+
+Birth is the version's changed-at. The value is little-endian, as other
+table values are: zero when the version does not store the bytes, otherwise
+the number of blocks in its chunk runs. An item is present exactly when the
+version is past and some kept snapshot names it. Dropping snapshot `r`,
+with kept neighbours `p` before it and `n` after it, selects items with
+`p < birth ≤ r` and `r < death ≤ n`, the same bounds as section 9. Those
+versions have lost their last snapshot. A selected version that the set
+above still holds loses the `0A` item and keeps its `06` items. A selected
+version the set does not hold is removed, and the content owner it named is
+removed in that same checkpoint if nothing remaining holds the owner. That
+walk is one file's chain, not a walk of the pool.
+
+Dropping a snapshot, including one that version 1 would have kept only
+because one file is `NEVER_PURGE`, frees every block no remaining file
+version holds: the snapshot nodes section 9 releases, and the chunks of
+versions that leave the set. Another file's chunks are not among them.
+12v.3 is what removes the version-1 answer: `drop` of that snapshot does
+not answer `NEVER_PURGE`, and this proposal puts no new error in its place.
+The version stays.
+
+What the mark pins is that version's object record, its attributes, and,
+by the content sequence, the one version that stores the bytes, with that
+file's chunk or inline blocks only. It does not pin another file, and it
+does not pin the directory nodes of a snapshot that happened to name it. A
+pin still keeps the snapshot it names, and therefore the versions that
+snapshot names. It does not copy blocks.
+
+Age, the confirmed clock, the share of a pass, oldest first, never the
+head and never a pin are unchanged (5.1, section 8, 12q, 12r). The
+version-1 exception (never drop a commit that alone holds a never-purge
+version) is not a rule of version 2. When nothing is left but the head,
+the pins and never-purge versions, the write answers `NO_SPACE` and the
+pool goes on. Nothing here deletes a never-purge version. Purge, and an
+administrator's way to give one up, stay where 6.1 put them.
+
+Both marks together are allowed. With `NO_HISTORY` there is no past version
+for `NEVER_PURGE` to hold. The current bytes are the head, which is never
+dropped.
+
+Section 8's partition, at a version-2 root, is: each data block is in
+exactly one of a free run, a waiting run, a pool-tree node, an object-tree
+node the root reaches, a snapshot node a kept snapshot reaches, or a chunk
+run stored by exactly one version of one file. The checker also requires:
+
+- The root's object-tree pointer leads to tree byte 2. A commit's pointer
+  leads to tree byte 3. No snapshot tree holds a file key `02`, `04` or
+  `05`. No object tree holds a key `03` or a directory record.
+- Every `06` version is held, and every held past version is present. A
+  file whose current record has `NO_HISTORY`, or whose `08` is set, has
+  no `06` items. Table `0A` has an item exactly when a past version is
+  named by a kept snapshot, and the value matches the chunk blocks that
+  version stores.
+- A snapshot node the head does not reach has one dead-list item, with
+  section 9's shape. A chunk has none.
+- A stub whose version is absent is damage, unless the read in 14.6
+  answers `NO_HISTORY`. Where the version is held, the stub equals its
+  record, and the head stub equals the current record. A version and its
+  content owner agree in size and chunk shift. The owner's items are the
+  file's only `04` or `05` items.
+- Inside one snapshot, directory entries, link counts and parent links
+  follow section 6.
+
+### 14.6 `NO_HISTORY` on a file that already exists
+
+The mark may be set on a file the pool already has. Clearing it is not
+defined here. A file created with the mark is still born with it (6.1), and
+every stub that file has ever had carries the flag, so a reader does not
+need key `08` for it.
+
+Setting the mark is one checkpoint. The file gains a new current version
+with the flag set; changed-at moves, as it does for any change of mark. That
+version stores the current bytes. Chunk pointers that held them are stored
+on that version and on no past version. If the bytes were inline, the
+checkpoint writes them as one chunk and clears `INLINE`. Every past version
+of the file, and every `0A` item of it, is removed, including a past version
+whose record has `NEVER_PURGE`. A chunk address that a removed version
+stored, and that the new current version does not, goes to table 6. The
+object tree gains `id, 08` with an empty value. Stubs already written are
+not rewritten, so an older stub may lack the flag.
+
+Key `08` is the on-disk list item 16 says version 1 does not have, which is
+why version 1 could not tell a freed block from a damaged one. The key stays
+for the life of the pool. One key, not the file's blocks. Object ids are not
+reused (section 12, item 13), so a later file cannot inherit it.
+
+A reader of an older name (a directory entry in an older snapshot, or any
+version other than the current one) answers `NO_HISTORY` and follows no
+chunk pointer and no inline item, when the stub has the flag, or the
+current record has it, or `08` is set. The name shown is the snapshot's
+entry. The size shown is the stub's size. Attributes of that dropped
+version answer `NO_HISTORY` too: they were part of the version, and they
+were dropped with it. The answer is not damage, and it is not bytes. The
+current version's own bytes still read as bytes when the flag is set. Only
+the current content exists, as in 6.1.
+
+| The read | Answer |
+|---|---|
+| The current version | its bytes |
+| An older name, and the stub or the current record has `NO_HISTORY`, or `08` is set | `NO_HISTORY`. No content pointer is followed |
+| An older name, none of those, and the version is held | that version's record, attributes and bytes |
+| An older name, none of those, and the version is absent | damage |
+
+### 14.7 What a crash leaves
+
+Converting a pool, and setting the mark, are each one checkpoint (section
+7). The new blocks are written where the previous root says free, then
+flushed, then the root is written. There is one recovery, the one a crash
+already has. This proposal does not add a second.
+
+- The new root is not a candidate. It was not written, or it is torn, which
+  section 7 steps over. The pool opens at the previous root. Conversion has
+  not happened: the pool is version 1, and the new blocks are free in that
+  root's tables. The mark has not been set: the past versions are present,
+  and their blocks are not free.
+- The new root is a candidate and its trees read. The checkpoint happened.
+  After conversion the pool is version 2: each kept chunk pointer is stored
+  once, and the frees are in its tables. After the mark, `08` is set, the
+  past versions are absent, and the freed runs are in table 6.
+- The new root is a candidate and its trees do not read. That is damage to
+  a root that was written, which section 7 already decides: a read-only open
+  may use an older root, a writable open is refused unless the override is
+  set, and the override zeros the newer slots before it returns. The older
+  root may be version 1. No salvage step is added in front of that.
+
+A root the opening will use is therefore not half converted, and it is not
+a mark set with the old content pointers still the ones a reader follows,
+and it is not versions removed with the mark unset.
+
+Conversion, in that checkpoint, when a writer that implements this proposal
+is told to convert a version-1 pool:
+
+- It builds the object tree from the kept commits. It does not rewrite chunk
+  bytes. Each kept chunk pointer is stored on the one version that owns
+  those bytes, and that chunk stays allocated. That includes a chunk the
+  version-1 dead list had recorded because the old head no longer reached
+  it. A `NO_HISTORY` file contributes only the chunk run of its current
+  version; older chunk items in old commits are not entered (6.1 does not
+  follow them). Inline bytes are carried into the owning version's `05`
+  item; the node they came from is not kept.
+- It builds snapshot trees in the shape of the version-1 trees. Directory
+  entries stay. File chunk items, inline items and file attributes do not;
+  a stub replaces the file's object record. A new snapshot node's birth is
+  the birth of the version-1 node it replaces, so section 9's intervals
+  still name the snapshots that reach it, and a child is still born no
+  later than its parent. A node a later checkpoint writes takes its birth
+  from that checkpoint (section 3), which is then also the first snapshot
+  that reaches it.
+- It writes table `0A` for every past version a kept snapshot names, and
+  rebuilds the dead list for the new snapshot nodes only. The version-1
+  dead list is not kept. No chunk address is entered.
+- It points each kept commit record at the new snapshot tree and recomputes
+  parent ids from the new records. The id is the hash of the record, so the
+  old ids do not survive. Sequences do not change. Pins store a sequence
+  and are not rewritten.
+- It puts the old volume-tree nodes on table 6. It does not rewrite the
+  label.
+- Those old nodes cannot be reused until the delay, so the new snapshot
+  nodes and the object tree have to fit in space the previous root already
+  calls free. If they do not fit, the writer does not start. The pool stays
+  version 1.
+
+A new pool in this format is section 7's three formatting steps, then a
+first checkpoint with root version 2, an empty object tree, and one
+snapshot that is an empty root directory. The label still says version 1.
+A writer that has not implemented this proposal does not write that
+checkpoint.
+
+### 14.8 What stays out
+
+Encryption, mirrors, quotas and the salvage tool are not this proposal.
+The request that sets `NO_HISTORY` on an existing file is not defined here.
+It belongs in `docs/filesystem-service.md` after this format is accepted.
+
+### 14.9 What would make this wrong
+
+Cost, stated plainly. The object tree holds every held file version, so the
+current root reaches those blocks and the counter at offset 32 counts them.
+Directory metadata is a second tree, and table `0A` is a second index. A
+content owner that no snapshot names can still be held, its record and its
+attributes included, because a newer version of that same file names its
+bytes and the pointer is not copied out. Key `08` is never removed. A
+commit id does not fix the bytes. Conversion needs a free copy of the
+metadata before the old copy can be reused; a pool with no room for both
+does not convert.
+
+What would push back to whole-commit snapshots is that extra tree, the
+index and the content-owner records costing more than the other files'
+blocks a never-purge commit was pinning. Or the read that matters being the
+whole volume as of one snapshot, so the per-file keys are a second copy of
+structure the snapshot tree already has. Or a drop that cannot trust table
+`0A` and walks every file, which is the scan section 9 exists to avoid,
+while a dead list over whole commits was the smaller machine. Or a snapshot
+id that has to fix every byte with no other tree: the commit hash here does
+not.

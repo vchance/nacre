@@ -4,14 +4,14 @@ Status: **proposal**, second revision, 2026-12-16. Stages F0 and F1 are
 built (section 24.1): the format note and the core crate `fs`, on the host
 only. Stage F3, the file service on a pool in memory, is written in the
 smaller form the owner settled after the hostile read
-(`docs/review-filesystem-f3.md`). Its machine test passed on the `f3-1`
-tree (`e493254`, GitHub Actions run 49991334200). Its
-protocol is `docs/filesystem-service.md`, a proposal of its own, **which
+(`docs/review-filesystem-f3.md`). Its machine test passed on `e493254`
+(GitHub Actions run 49991334200) and on `7e9a64b` (run 50039155469). Its
+protocol is `docs/filesystem-service.md`, accepted 2026-12-17, **which
 replaces sections 11, 12.1 to 12.3 and the F3 row of section 24 here for
 that stage**. Where this note and that one differ, that one is what F3
 builds. Nothing else is built.
-It is not accepted: `CONTRIBUTING.md` requires a calendar day and a hostile
-read by someone who did not write it (section 27).
+It is not accepted: `CONTRIBUTING.md` requires a hostile read by someone
+who did not write it (section 27).
 
 The owner decided the note's five questions on 2026-12-16
 (`docs/review-2026-12-15.md` 12k; section 26.1 here). Three went as
@@ -2217,6 +2217,9 @@ most eight sessions whose buffers the service pays for, requests as calls,
 no rings, no export, no `MAP` and no cache shaped for mapping; the two
 per-file marks and the retention rules of 12p to 12r came with it
 (`docs/filesystem-service.md`). Mapping's first step moves to FM1.
+The format change 12v.3 and 12v.4 ask for is proposed in
+`docs/filesystem-format.md` section 14. It is not accepted and it is not
+built. Version 1 is unchanged.
 
 F1 is the test of the whole idea. If the crash harness cannot be made
 exhaustive and clean on F1, stop and rethink before F2, and before any
@@ -2594,8 +2597,8 @@ sitting by one author. This second revision (2026-12-16) records the
 owner's decisions, redesigns mapped files and rewrites section 23; it
 was written by one author on the day of the decisions and nobody else
 has read it. The owner's answers decide the note's questions. They do
-not accept the note: `CONTRIBUTING.md` requires a calendar day and a
-hostile read by someone who did not write it.
+not accept the note: `CONTRIBUTING.md` requires a hostile read by someone
+who did not write it.
 
 - What is done: the requirements from Nacre's own notes; a survey with
   sources and with what was not read marked; twenty decisions with

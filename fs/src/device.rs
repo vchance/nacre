@@ -247,6 +247,9 @@ pub struct FaultDevice {
     pub fail_flushes_after: Option<u64>,
     /// As `fail_writes_after`, for reads.
     pub fail_reads_after: Option<u64>,
+    /// Reads to fail, one each, after which reads succeed again. Unlike
+    /// `fail_reads_after`, the device recovers.
+    pub fail_reads: u64,
 }
 
 impl FaultDevice {
@@ -269,6 +272,7 @@ impl FaultDevice {
             fail_writes_after: None,
             fail_flushes_after: None,
             fail_reads_after: None,
+            fail_reads: 0,
         }
     }
 
@@ -317,6 +321,10 @@ impl BlockDevice for FaultDevice {
 
     fn read(&mut self, block: u64, buffer: &mut [u8]) -> Result<(), DeviceError> {
         let range = span(self.info.blocks, block, buffer.len())?;
+        if self.fail_reads > 0 {
+            self.fail_reads -= 1;
+            return Err(DeviceError::Gone);
+        }
         Self::spend(&mut self.fail_reads_after)?;
         buffer.copy_from_slice(&self.image[range]);
         self.counts.reads += 1;

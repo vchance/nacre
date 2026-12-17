@@ -118,7 +118,8 @@ fn refuse<T>(status: u32) -> Result<T, Stop> {
 /// The protocol's word for one of the core's errors.
 pub fn status_of(error: Error) -> u32 {
     match error {
-        Error::Device(_) | Error::Corrupt(_) | Error::Mismatch(_) => status::CORRUPT,
+        Error::Corrupt(_) | Error::Mismatch(_) => status::CORRUPT,
+        Error::Device(_) => status::FAILED,
         Error::NotFormatted | Error::Version(_) | Error::Feature(_) | Error::OlderRoot { .. } | Error::Failed => status::FAILED,
         Error::ReadOnly => status::READ_ONLY,
         Error::NoSpace => status::NO_SPACE,
@@ -460,6 +461,13 @@ impl<D: BlockDevice + Clone> Service<D> {
         fs.set_time(clock.stamp);
         let before = fs.info().sequence;
         let result = self.run(slot, label, words, input, buffer, clock);
+        // A read does not go through `mutate`, so a device error there has
+        // not failed the pool yet. It takes the same path as a failed write.
+        if matches!(result, Err(Stop::Fs(Error::Device(_)))) {
+            if let Some(fs) = self.fs.as_mut() {
+                fs.fail();
+            }
+        }
         if self.settle(before, clock.monotonic) {
             // Whatever the request was told, the pool has been opened
             // again and the request's change is not in it.

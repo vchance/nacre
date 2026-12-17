@@ -1,13 +1,14 @@
 # The file service, stage F3: the protocol
 
-Status: **proposal**, 2026-12-17. Not accepted: by `CONTRIBUTING.md` that
-needs a day and a hostile read by someone who did not write it. The hostile
-read is `docs/review-filesystem-service.md` (2026-12-17). It does not accept
-this note. The code that follows it is a spike until then (the crate
-`files`, package `nacre-files`; `user::files`; the program
-`user/src/bin/files.rs`). The engine runs under `cargo test`. The QEMU matrix on the `f3-1` tree
-(`e493254`, run 49991334200) succeeded. Later commits say in section 12
-whether that run still covers them.
+Status: **accepted**, 2026-12-17. The proposal was committed the same day
+(`77b0db5`). The hostile read is `docs/review-filesystem-service.md`, by a
+reader who did not write this note. It found S-1 to S-5. S-1 and S-4 were
+fixed before acceptance. S-5 is fixed in the commit that accepts the note:
+a device error fails the pool (section 10). S-2 and S-3 were records. The
+code is the crate `files` (package `nacre-files`), `user::files`, and the
+program `user/src/bin/files.rs`. The engine runs under `cargo test`. The
+QEMU matrix passed on `e493254` (run 49991334200) and on `7e9a64b` (run
+50039155469). A later commit says in section 12 whether a run covers it.
 
 This is stage F3 of `docs/filesystem.md` (the "note") in the smaller form the
 owner settled after the hostile read `docs/review-filesystem-f3.md` (the
@@ -371,6 +372,7 @@ from the clocks at start. The service holds no entropy capability.
 | Not even that | Every request answers `FAILED` |
 | Opening finds only an older root readable (12o.1) | Read-only, flag `ROLLED_BACK`. The service never passes the override. (Cannot arise in F3, where the pool is made at start; the engine has it for F4) |
 | A read fails its hash | `CORRUPT` for that request; the session and the pool go on |
+| The device fails a read | The pool is failed, as a failed write is. The request answers `FAILED` and the first row follows. It is not `CORRUPT` |
 | A client ends while it is served, or its deadline passes | The answer finds nobody; the session is closed and what it had open is aborted |
 | A client ends between requests | Its token says so at the next wake-up, or when its place is wanted |
 | The service ends | Callers are told `GONE` by the kernel; the client library answers `Gone` for a buffer that went. In F3 the pool goes with the service |
@@ -416,7 +418,7 @@ list of blocks that failed a write) is for F4.
   session that closes with one open; the session limit, a place reused
   under a new badge, the idle rule; grants without a right; the handle
   limit; 30,000 random requests after which the checker and the scrub pass;
-  a device that fails, twice.
+  a device that fails on a write, twice, and on a read.
 - **On a machine** (`user/src/bin/files.rs`, roles 1 and 2; the root task's
   `files`): create, read, write, rename, remove; a transaction, an abort and
   a checkpoint; an older version and a folder as it was; both marks and a
@@ -424,8 +426,10 @@ list of blocks that failed a write) is for F4.
   destroyed in the middle of a transaction; a caller whose deadline passes
   while it is served; nine sessions asked for. `scripts/test-matrix.py`
   owes the test's lines whenever the root task says it started the service.
-  Those lines passed on the `f3-1` tree (`e493254`, GitHub Actions run
-  49991334200). A later commit has not been run until its own matrix is.
+  Those lines passed on `e493254` (GitHub Actions run 49991334200) and on
+  `7e9a64b` (run 50039155469, 67 of 67 as expected; the two machines that
+  failed a timing check are not gating under `--ci`). A commit after
+  `7e9a64b` has not been run until its own matrix is.
   The test kernel carries the image `files` since
   the owner allowed a seventeenth (`abi::boot::MAX_IMAGES`, 2026-12-17).
   The root task then has nine free slots until it gives up the boot seed
