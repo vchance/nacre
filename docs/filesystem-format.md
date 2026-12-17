@@ -114,7 +114,20 @@ and of ring B. Version and feature flags are in the label and in every root
 record; the root record's are the ones that govern (a pool gains a feature at a
 checkpoint).
 
-Feature flags defined in version 1: none. Flags: `EXPERIMENTAL` is set.
+Feature flags defined in version 1:
+
+| Set | Bit | Name | Meaning |
+|---|---|---|---|
+| `incompat` | 0 | `FILE_FLAGS` | Some object record carries `NO_HISTORY` or `NEVER_PURGE` (section 6.1) |
+
+`FILE_FLAGS` is set in the root record from the first checkpoint that holds
+a marked file, and stays set. It must be understood and not ignored: a
+reader that does not know `NO_HISTORY` would take the freed blocks an older
+commit still names for damage, and a writer that does not know
+`NEVER_PURGE` would drop versions it must keep. A pool that has never held
+a marked file has no bit set, and is byte for byte what it was before the
+marks existed (the golden image did not change). Flags: `EXPERIMENTAL` is
+set.
 
 ## 3. The pointer
 
@@ -214,6 +227,25 @@ history*: only the head commit and pins are kept. A commit with no wall-clock
 time is never dropped by age. The default is the note's table: (1 h, 0),
 (2 d, 1 h), (30 d, 1 d), (365 d, 7 d).
 
+When the policy is applied (owner's decisions 12q and 12r of
+`docs/review-2026-12-15.md`; rules of the writer, not of the bytes):
+
+- **Only on a confirmed clock.** The store reads no clock. The caller says
+  either "the wall clock service reports this time as confirmed" or
+  "unconfirmed" (`WallClock`). Unconfirmed: nothing is dropped by age. A
+  confirmed time earlier than the newest wall stamp of any kept commit is
+  treated as unconfirmed: the clock went backwards, or the stamps came from
+  a clock that was ahead.
+- **A share a pass.** One pass (`Fs::apply_retention`) drops at most a set
+  share of the commits that are not the head, rounded up; the share, 1 to
+  100 percent, and how often a pass runs are the caller's settings. A clock
+  that is confirmed and wrong then costs a part of the history each pass and
+  not all of it at once.
+- **Oldest first**, never the head commit, never a pinned commit, never a
+  commit that alone holds a version of a never-purge file (section 6.1).
+- A policy of no tiers ("no history") has no age in it: it asks no clock and
+  has no share.
+
 ### 5.2 The commit record
 
 | Offset | Size | Field |
@@ -254,7 +286,7 @@ The object record:
 |---|---|---|
 | 0 | 1 | kind: 1 file, 2 directory |
 | 1 | 1 | chunk shift, 12..20, for a file; 0 for a directory |
-| 2 | 2 | flags: bit 0 `INLINE` |
+| 2 | 2 | flags: bit 0 `INLINE`, bit 1 `NO_HISTORY`, bit 2 `NEVER_PURGE` (section 6.1) |
 | 4 | 4 | link count: names that hold a file; 1 for a directory |
 | 8 | 8 | size in bytes; 0 for a directory |
 | 16 | 8 | sequence of the commit that created it |
@@ -281,6 +313,64 @@ Rules:
 - A directory's changed-at sequence moves when its attributes change, not when
   an entry is added or removed (so that two transactions adding different
   names do not conflict, note 10.3).
+
+### 6.1 Marked files
+
+A file's record carries two marks (owner's decisions 12p and 12q). They are
+the file's own: every name of the file has them, and a directory has
+neither. A file with neither mark has history like everything else and can
+be purged when purging exists (the note's stage F2); that is the default.
+A pool that holds a marked file has the feature flag `FILE_FLAGS` (2.2).
+
+**`NO_HISTORY`** (a log, a cache, a temporary file): only the file's
+current content exists.
+
+- The mark is given when the file is made and never changes. So every
+  commit that holds the file says so in its record, which is how a reader
+  of an older commit knows.
+- A chunk of such a file that the head replaces or deletes is **freed**
+  while making that checkpoint (table 6, under its sequence number),
+  whatever older commits still name it. It never enters the dead list
+  (section 9).
+- Such a file is **never inline**: content in a tree node would stay in the
+  nodes of older commits. Its smallest stored form is one chunk.
+- An older commit keeps the file's record, attributes and names: a folder
+  listed as it was still shows the file, with the size it had. Its chunk
+  items there name blocks that may hold anything by now. A reader **must
+  not follow them**: reading the file's content through any commit but the
+  head answers `NO_HISTORY`, never damage and never bytes. The checker and
+  the scrub count a `NO_HISTORY` file's chunks for the head alone.
+- What is *not* gone: the file's attributes, size and names in older
+  commits, and for as long as the reuse delay, the bytes on the device.
+  This is a way to spend no space on history, not a way to erase.
+
+**`NEVER_PURGE`** (data that must survive the dropping of history, and
+later a purge of its folder or volume): a commit that **alone holds a
+version** of such a file is never dropped, neither to make room (section 8)
+nor by retention (5.1), and `drop` of it by name answers `NEVER_PURGE`.
+
+- Commit `r`, with `p` the kept commit before it (0 if none) and `n` the
+  kept commit after it, alone holds a version when some file's record in
+  `r` has the mark, has a changed-at sequence greater than `p`, and is not
+  the record `n` has for that file (which includes `n` not having the
+  file). A record's changed-at moves with content, attributes, link count
+  and the mark itself, so this is the file's version in every sense the
+  store has.
+- The mark can be set (with the right to write) and cleared (with `ADMIN`)
+  after the file is made. Either is a change to the file. Versions made
+  before keep, in their commits, the mark they had: clearing the mark does
+  not release the versions made under it, and setting it does not reach
+  back.
+- Cost, stated plainly: a commit is the whole volume. A commit kept for one
+  marked file keeps every other file's blocks that only it reaches. Marking
+  a file that changes often pins much of the history; the mark is for data
+  that changes rarely. Per-file version lists that would avoid this are a
+  different format.
+- Nothing in version 1 drops such a commit. The purge of F2 is where the
+  mark gets its second meaning ("survives a purge"), and where an
+  administrator's way to give a marked version up belongs.
+
+Both marks together are allowed: no history, and exempt from a later purge.
 
 ## 7. A checkpoint
 
@@ -384,8 +474,13 @@ checkpoint `s` and may not be reused yet.
 A reserve of `max(64, data blocks / 64)` blocks is kept from transactions
 that add data, so that removal and retention can always run (note 13). It is
 a rule of the writer, not of the format. When a transaction does not fit, the
-writer drops the oldest commits no pin holds and makes the checkpoints that
-let their blocks be reused, before it answers `NO_SPACE`.
+writer drops commits, **the oldest first**, and makes the checkpoints that
+let their blocks be reused, before it answers `NO_SPACE`. It never drops the
+head commit (the current revision), a pinned commit, or a commit that alone
+holds a version of a never-purge file (6.1). There is no protected recent
+window and no clock in this rule. When nothing that may be dropped is left,
+the write fails with `NO_SPACE` and the pool goes on (owner's decision
+12q).
 
 A chunk and a node are each one run of blocks, so free blocks in pieces
 shorter than a chunk are of no use to it. The writer admits a commit only if
@@ -403,6 +498,8 @@ set of kept commits' sequence numbers. When the volume replaces or deletes a
 block whose pointer has birth `b`, while making checkpoint `k`:
 
 - if no member of `K` lies in `[b, k)`, the block is freed (table 6 under `k`);
+- if the block is a chunk of a file marked `NO_HISTORY` (6.1), it is freed
+  the same way, whatever `K` holds;
 - otherwise the item `04, volume, k, b, address → blocks` is added.
 
 When commit `r` is dropped, with `p` the kept commit before it (0 if none) and
@@ -434,6 +531,12 @@ it:
   after `last`;
 - there is no other dead-list item.
 
+"Reaches" leaves out the chunk items of `NO_HISTORY` files in every commit
+but the head (6.1): those are reached by the head alone, have no dead-list
+item, and the second invariant (no kept commit between birth and first
+reach) is not asked of them, since the commits between are exactly the ones
+that no longer count.
+
 ## 10. What is kept in memory only
 
 Nothing a reader needs. Handles, rights, open transactions and the conflict
@@ -448,7 +551,7 @@ with (`fs/src/model.rs`, a few hundred lines, no disk).
 ```
  Model   = { objects: id → Object, next id, seq, commits: seq → Snapshot,
              pins: name → seq }
- Object  = File { bytes, attributes, links, created, changed }
+ Object  = File { bytes, attributes, links, created, changed, marks }
          | Dir  { entries: name → id, attributes, parent, created, changed }
  Snapshot = the objects map as it was at that checkpoint
 ```
@@ -467,6 +570,12 @@ with (`fs/src/model.rs`, a few hundred lines, no disk).
   newest commit.
 - **History**: `open_at k` reads `commits[k]`; dropping a commit removes it
   from the map; a pin is a name for a member of the map.
+- **Marks** (6.1): in `commits[k]` read as history, a `NO_HISTORY` file has
+  its facts and attributes and no bytes, and a read of it answers
+  `NO_HISTORY`. A commit that alone holds a version of a `NEVER_PURGE` file
+  (`Model::holds_never_purge`, the rule of 6.1 on the snapshots) is never
+  dropped: a `drop` of it answers `NEVER_PURGE`, and the store's own drops
+  to make room are checked against it.
 
 The oracles:
 
@@ -494,7 +603,9 @@ request log of each scenario, with the pending writes all kept, all lost,
 each lost alone, each kept alone, every subset when few and random subsets
 otherwise, and the write in flight torn at sector boundaries from either end
 or turned partly to noise, with and without `FUA`, and with a second power
-cut during the writes that follow recovery; 4 in `corrupt.rs` and in the fuzz
+cut during the writes that follow recovery (the scenario `marked_files`
+rewrites, removes and remakes a `NO_HISTORY` file and holds commits with a
+`NEVER_PURGE` one, with freed blocks written again); 4 in `corrupt.rs` and in the fuzz
 target `fuzz/fuzz_targets/fs.rs`, which can also tell the store not to
 compare hashes (`cfg(fuzzing)` only) so that changed nodes reach the code
 that reads them. `tests/data/golden-v1.txt` is the byte-exact image of a
@@ -554,6 +665,31 @@ Each is also recorded in the note at the place it changes.
     a writable open stepped back and wrote on, and left the newer root
     records in the rings.
 
+15. **Two per-file marks, `NO_HISTORY` and `NEVER_PURGE`** (6.1), which the
+    note does not have: it has history per volume only (5.3, 6.3). Decided
+    by the owner (12p). They are bits of the object record, not attribute
+    items, so that every reader of a record has them without a second
+    lookup; "the file's attributes" in 12p is read as "what the file's
+    record says of it". They come with the `incompat` feature flag
+    `FILE_FLAGS` and no change of format version: a pool without marked
+    files is unchanged.
+16. **`NO_HISTORY` is fixed when the file is made.** 12p says a file "can
+    be marked"; marking an existing file later would leave older commits
+    whose records lack the mark naming blocks that are then freed, and a
+    reader of those commits could not tell freed from damaged without a
+    list of such objects on disk. To change the mark, make a new file.
+17. **`NEVER_PURGE` keeps whole commits**, because a version exists only
+    inside a commit (6.1, "Cost"). 12q's "never-purge files are skipped" is
+    built as "a commit that alone holds a version of one is skipped".
+18. **Retention asks a confirmed clock and takes a share a pass** (5.1,
+    owner's decision 12r); the disk-full rule is oldest first with no
+    protected window (section 8, 12q). The note's 6.3 has neither; the F3
+    review's F-16 (a floor of recent commits) and F-17 (age counted on time
+    in use) are answered by these two decisions instead.
+19. **`rename` across two directory handles needs the source handle's
+    rights to include the target's**, as `link` does (item 9; F3 review
+    F-9).
+
 ## 13. What a reader must refuse
 
 - A label or root record whose magic, hash or length is wrong; a format
@@ -561,7 +697,8 @@ Each is also recorded in the note at the place it changes.
   label's.
 - Any `incompat` bit it does not know: refuse. Any `ro_compat` bit it does
   not know: open read-only or refuse. Unknown `compat` bits are ignored.
-  Version 1 knows no bits, so every set bit is unknown.
+  Version 1 knows one bit, `incompat` 0 (`FILE_FLAGS`, 2.2); every other
+  set bit is unknown.
 - A device smaller than the label says, or a label whose geometry is not
   section 2's.
 - A pointer with an unknown hash algorithm, compression, kind or encryption;
@@ -574,7 +711,10 @@ Each is also recorded in the note at the place it changes.
   pointers are not of the level below or are born after the node.
 - A record (volume, commit, object, entry) of the wrong length or with
   non-zero reserved bytes, an unknown object kind, a chunk shift outside
-  12..20.
+  12..20; an object record with a flag bit above 2, with any flag on a
+  directory, or with `INLINE` and `NO_HISTORY` together.
+- The content of a `NO_HISTORY` file through any commit but the head: the
+  answer is `NO_HISTORY`, and the chunk items are not followed (6.1).
 - Free or waiting runs that overlap, touch a neighbour of the same table
   (free runs only), or leave the data area.
 

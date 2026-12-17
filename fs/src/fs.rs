@@ -7,7 +7,7 @@ use alloc::vec::Vec;
 use crate::Error;
 use crate::device::{BLOCK, BlockDevice};
 use crate::format::{
-    self, CommitRecord, FLAG_EXPERIMENTAL, Geometry, Hash, KIND_CHUNK, KNOWN_INCOMPAT, KNOWN_RO_COMPAT, Kind, Label,
+    self, CommitRecord, FEATURE_FILE_FLAGS, FLAG_EXPERIMENTAL, Geometry, Hash, KIND_CHUNK, KNOWN_INCOMPAT, KNOWN_RO_COMPAT, Kind, Label,
     NAME_MAX, NODE, NODE_BLOCKS, ObjectRecord, Pointer, REUSE_DELAY, Retention, RootRecord, SLOTS, Stamp, TREE_POOL,
     TREE_VOLUME, VERSION, VolumeRecord, item, key, key_numbers, object_key, table,
 };
@@ -131,6 +131,9 @@ pub struct Txn {
     /// created them: the stamps are set again at commit, to the checkpoint
     /// the transaction really lands in.
     pub(crate) stamps: BTreeMap<u64, bool>,
+    /// Whether it gave a file a mark (`FileFlags`): the pool then carries
+    /// the feature flag from the checkpoint this lands in.
+    pub(crate) flagged: bool,
 }
 
 impl Txn {
@@ -153,6 +156,23 @@ impl Txn {
     /// Whether the transaction changed anything.
     pub fn is_empty(&self) -> bool {
         self.over.is_empty()
+    }
+    /// How much the transaction holds in memory: the items it changed, and
+    /// the bytes of their keys, values and content. For a caller that
+    /// bounds what one client may make it keep (review of F3, F-19).
+    pub fn size(&self) -> (usize, u64) {
+        let bytes = self
+            .over
+            .iter()
+            .map(|(k, over)| {
+                k.len() as u64
+                    + match over {
+                        Over::Put(v) | Over::Data(v) => v.len() as u64,
+                        Over::Gone => 0,
+                    }
+            })
+            .sum();
+        (self.over.len(), bytes)
     }
 }
 
@@ -774,6 +794,7 @@ impl<D: BlockDevice> Fs<D> {
             ranges: Vec::new(),
             grows: false,
             stamps: BTreeMap::new(),
+            flagged: false,
         }
     }
 
@@ -894,7 +915,37 @@ impl<D: BlockDevice> Fs<D> {
             }
         }
         let created = txn.stamps.iter().filter(|(_, created)| **created).map(|(&object, _)| object + 1).max();
+        // Which of the files whose chunks change keep no history: asked
+        // before anything is applied, because a removal takes the record
+        // away before the chunks. The mark is fixed when a file is made, so
+        // the head's record and the transaction's cannot disagree.
+        let mut plain: BTreeSet<u64> = BTreeSet::new();
+        let mut asked = 0;
+        for k in txn.over.keys() {
+            let (object, kind, _) = format::object_key_parts(k)?;
+            if kind != item::CHUNK || object == asked {
+                continue;
+            }
+            asked = object;
+            let at = object_key(object, item::RECORD, &[]);
+            let record = match self.tree.get(&mut self.st, &at)? {
+                Some(bytes) => Some(bytes),
+                None => match txn.over.get(&at) {
+                    Some(Over::Put(bytes)) => Some(bytes.clone()),
+                    _ => None,
+                },
+            };
+            if let Some(bytes) = record {
+                if ObjectRecord::decode(&bytes)?.no_history() {
+                    plain.insert(object);
+                }
+            }
+        }
+        let flagged = txn.flagged;
         self.mutate(|fs| {
+            if flagged {
+                fs.features[2] |= FEATURE_FILE_FLAGS;
+            }
             fs.vol.next_object = fs.vol.next_object.max(created.unwrap_or(0));
             let mut keys = Vec::with_capacity(txn.over.len());
             for (k, over) in txn.over {
@@ -920,7 +971,7 @@ impl<D: BlockDevice> Fs<D> {
                         }
                         _ => {
                             if let Some(old) = fs.tree.delete(&mut fs.st, &k)? {
-                                fs.kill(Pointer::decode(&old)?)?;
+                                fs.kill(Pointer::decode(&old)?, !plain.contains(&object))?;
                             }
                         }
                     }
@@ -961,8 +1012,10 @@ impl<D: BlockDevice> Fs<D> {
     // ---- freeing ----
 
     /// The volume no longer uses the blocks `pointer` names: the dead-list
-    /// rule (format note, section 9).
-    pub(crate) fn kill(&mut self, pointer: Pointer) -> Result<(), Error> {
+    /// rule (format note, section 9). With `history` false they are a chunk
+    /// of a file that keeps none, and are freed whatever older commits name
+    /// them (format note, section 6.1).
+    pub(crate) fn kill(&mut self, pointer: Pointer, history: bool) -> Result<(), Error> {
         let k = self.next();
         let count = pointer.blocks();
         if pointer.birth > k {
@@ -973,7 +1026,7 @@ impl<D: BlockDevice> Fs<D> {
             .head_blocks
             .checked_sub(count)
             .ok_or(Error::Corrupt("the head's block count"))?;
-        if self.commits.range(pointer.birth..k).next().is_some() {
+        if history && self.commits.range(pointer.birth..k).next().is_some() {
             let dead = key(table::DEAD, &[VOLUME, k, pointer.birth, pointer.address], &[]);
             if self.pool.put(&mut self.st, &dead, (count as u32).to_le_bytes().to_vec())?.is_some() {
                 return Err(Error::Corrupt("a block died twice"));
@@ -988,7 +1041,7 @@ impl<D: BlockDevice> Fs<D> {
     /// Applies the rule to every node the head's tree has replaced.
     pub(crate) fn dispose(&mut self) -> Result<(), Error> {
         for pointer in core::mem::take(&mut self.tree.freed) {
-            self.kill(pointer)?;
+            self.kill(pointer, true)?;
         }
         Ok(())
     }
@@ -997,6 +1050,9 @@ impl<D: BlockDevice> Fs<D> {
 
     fn write_chunks(&mut self) -> Result<(), Error> {
         let k = self.next();
+        // The file whose chunks are being written, and whether it keeps
+        // history: the dirty chunks come in object order.
+        let mut owner = (0, true);
         for ((object, offset), bytes) in core::mem::take(&mut self.dirty) {
             let blocks = blocks_of(bytes.len());
             let address = self.st.alloc(blocks)?;
@@ -1013,7 +1069,14 @@ impl<D: BlockDevice> Fs<D> {
                 .tree
                 .put(&mut self.st, &format::chunk_key(object, offset), pointer.encode().to_vec())?;
             if let Some(old) = old {
-                self.kill(Pointer::decode(&old)?)?;
+                if owner.0 != object {
+                    let record = self
+                        .tree
+                        .get(&mut self.st, &object_key(object, item::RECORD, &[]))?
+                        .ok_or(Error::Corrupt("a chunk of no object"))?;
+                    owner = (object, !ObjectRecord::decode(&record)?.no_history());
+                }
+                self.kill(Pointer::decode(&old)?, owner.1)?;
             }
             self.vol.head_blocks += blocks;
             self.st.written.data_bytes += blocks * BLOCK as u64;
@@ -1145,11 +1208,17 @@ impl<D: BlockDevice> Fs<D> {
     }
 
     /// Finds space for a transaction that needs `needs` free blocks: drops
-    /// the oldest commits that no pin holds, then makes the checkpoints that
-    /// let their blocks be reused. History never makes a write fail while
-    /// history that could be dropped remains (`docs/filesystem.md` 6.3).
+    /// commits, the oldest first, then makes the checkpoints that let their
+    /// blocks be reused. Never the head; never a pinned commit; never one
+    /// that alone holds a version of a never-purge file. No clock is asked.
+    /// History never makes a write fail while history that could be dropped
+    /// remains; when none does, the caller answers `NoSpace`
+    /// (`docs/review-2026-12-15.md` 12q).
     fn reclaim(&mut self, needs: &Needs, extra: u64) -> Result<(), Error> {
         let pinned = self.pinned()?;
+        // Commits found to hold a never-purge version. Once true it stays
+        // true while the commit is kept: versions do not come back.
+        let mut held: BTreeSet<u64> = BTreeSet::new();
         // It aims for room to spare, in blocks and in runs, so that a pool
         // that lives at its limit does not come back here at every commit.
         let spare = self.st.geo.data_blocks() / 16;
@@ -1169,11 +1238,18 @@ impl<D: BlockDevice> Fs<D> {
             }
             let mut dropped = 0;
             while dropped < batch || self.st.space.free_blocks + self.st.space.waiting_blocks < blocks {
-                let oldest = self
-                    .commits
-                    .iter()
-                    .copied()
-                    .find(|c| *c != self.vol.head && !pinned.contains(c));
+                let mut oldest = None;
+                for c in self.commits.clone() {
+                    if c == self.vol.head || pinned.contains(&c) || held.contains(&c) {
+                        continue;
+                    }
+                    if self.holds_never_purge(c)? {
+                        held.insert(c);
+                        continue;
+                    }
+                    oldest = Some(c);
+                    break;
+                }
                 let Some(oldest) = oldest else { break };
                 self.drop_commit(oldest)?;
                 dropped += 1;

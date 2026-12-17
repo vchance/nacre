@@ -10,6 +10,8 @@ console = { path = "../console" }
 fdt = { path = "../fdt" }
 font = { path = "../font" }
 loader = { path = "../loader" }
+nacre-files = { path = "../files" }
+nacre-fs = { path = "../fs", default-features = false }
 ring = { path = "../ring" }
 
 [lib]
@@ -129,5 +131,10 @@ bench = false
 
 [[bin]]
 name = "random"
+test = false
+bench = false
+
+[[bin]]
+name = "files"
 test = false
 bench = false

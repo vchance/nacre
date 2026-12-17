@@ -35,8 +35,8 @@ pub use check::{CheckReport, ExportCounts, ExportSink, LiveRun, ScrubError, Scru
 pub use device::{BlockDevice, DeviceError, DeviceInfo, FaultDevice, MemDevice};
 pub use format::{Kind, Retention, Stamp, Tier};
 pub use fs::{Durability, FormatOptions, Fs, OpenOptions, PoolInfo, Txn};
-pub use history::{Change, CommitInfo, Usage, Version, retention_drops};
-pub use ops::{DirEntry, Handle, READ_MAX, Rights, Stat};
+pub use history::{Change, CommitInfo, RetentionPass, Usage, Version, WallClock, retention_drops};
+pub use ops::{DirEntry, FileFlags, Handle, READ_MAX, Rights, Stat};
 pub use store::Written;
 
 /// Why an operation was refused or failed.
@@ -95,6 +95,10 @@ pub enum Error {
     Conflict,
     /// The commit is pinned, or is the head.
     Pinned,
+    /// The commit alone holds a version of a file marked never-purge.
+    NeverPurge,
+    /// The file keeps no history: only its current content can be read.
+    NoHistory,
     /// There are changes not yet in a checkpoint.
     Busy,
 }

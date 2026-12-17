@@ -179,6 +179,12 @@ numbers cores by affinity level 0), and it starts cores with PSCI through
                            a block-device trait; builds on the host, where its
                            tests cut the power at every write; `nacre-fs` is
                            the host tool (mkfs, check, scrub, export)
+    files/                 the file service's protocol and engine
+                           (docs/filesystem-service.md, stage F3): sessions,
+                           handles and requests over `fs`; no `unsafe`, no
+                           system calls, so all of it runs on the host. The
+                           program around it is user/src/bin/files.rs, which
+                           has not run on a machine yet
     loader/                the user-space program loader (docs/domains.md):
                            parses an image, plans the child, performs the plan
     fuzz/                  cargo-fuzz targets (both ELF loaders, hostile ring
@@ -364,7 +370,7 @@ program's saved registers) through `scheduler::Host`; `Fake` implements that
 too and records what it was asked, so the system-call tests drive a
 `Scheduler` directly with fake processes.
 
-    cargo host-test                                  # unit and property tests (core and fs)
+    cargo host-test                                  # unit and property tests (core, fs and files)
     NACRE_FS_CRASH=full cargo test -p nacre-fs --test crash
                                                      # the file system's power-cut tests
                                                      # without their bounds: tens of minutes

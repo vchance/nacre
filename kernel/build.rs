@@ -2,10 +2,10 @@ use std::env;
 use std::path::PathBuf;
 use std::process::Command;
 
-const PROGRAMS: [&str; 23] = [
+const PROGRAMS: [&str; 24] = [
     "root", "lodger", "producer", "consumer", "spinner", "intruder", "heap", "fuzzer", "clock",
     "echo", "client", "threads", "serial", "console", "shell", "demo", "hog", "crash", "lazy",
-    "stubborn", "scale", "random", "large",
+    "stubborn", "scale", "random", "large", "files",
 ];
 
 fn main() {
@@ -75,7 +75,7 @@ fn build_programs(arch: &str, dir: &std::path::Path) {
     }
     println!("cargo:rerun-if-changed={}", root.join("user").display());
     // The programs use these libraries too.
-    for library in ["abi", "console", "fdt", "font", "loader", "ring"] {
+    for library in ["abi", "console", "fdt", "font", "loader", "ring", "fs", "files"] {
         println!("cargo:rerun-if-changed={}", root.join(library).display());
     }
 }

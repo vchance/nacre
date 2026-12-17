@@ -641,6 +641,98 @@ fn interactive(boot: &Boot) -> Result<(), &'static str> {
     Ok(())
 }
 
+/// Pages of the file service: its pool (4 MiB), eight sessions' buffers, a
+/// heap of 12 MiB in one piece, and their tables.
+const FILES_PAGES: usize = 6144;
+/// How long the file service's test may take, on an emulator.
+const FILES_PATIENCE: u64 = 120_000_000_000;
+/// The grant of the test's clients: every right over the root folder
+/// (`nacre_fs::Rights`), and a number above them to tell clients apart.
+const FILES_GRANT: u64 = 0x1_0000 | 0x7ff;
+
+/// Starts `name` from the image `image` on a budget of its own, which is
+/// kept so that it can be destroyed: the child and the budget.
+fn start_kept(boot: &Boot, name: &str, image: &str, argument: u64, capabilities: &[Give], pages: usize) -> Result<(u64, u64), &'static str> {
+    let budget = split(BUDGET, pages).map_err(|_| "no budget")?;
+    let mut gives = [give(budget, abi::BUDGET_SLOT as u64, SPEND, 0); 4];
+    gives[..capabilities.len()].copy_from_slice(capabilities);
+    let program = Program {
+        name,
+        image: boot.image(image),
+        argument,
+        capabilities: &gives[..capabilities.len() + 1],
+    };
+    let spawned = spawn_then(&program, budget, &mut |_| {}).map_err(|_| "could not start it")?;
+    let _ = delete(spawned.thread);
+    Ok((spawned.child, budget))
+}
+
+/// The file service on a pool in memory (`docs/filesystem-service.md`), and
+/// its test. A client is ended in the middle of a transaction first, by the
+/// destruction of its budget; the test then finds the service there, with
+/// what that client committed and nothing of what it had open. Alone, as
+/// the checks before it are: three domains, which then go.
+fn files(boot: &Boot) -> Result<(), &'static str> {
+    use user::files::wiring;
+    let endpoint = create_endpoint(BUDGET).map_err(|_| "no endpoint")?;
+    // What the clients are given is derived from this one, which cannot
+    // receive: when the service ends, nothing else holds the endpoint open,
+    // and a client that calls is told so.
+    let grants = derive(endpoint, SEND | GRANT, 0).map_err(|_| "no capability for grants")?;
+    let report = create_endpoint(BUDGET).map_err(|_| "no endpoint")?;
+    let answer = create_reply(BUDGET).map_err(|_| "no reply object")?;
+    let service = [give(endpoint, wiring::SERVICE, ALL, 0), give(CLOCK_SLOT as u64, wiring::CLOCK, READ, 0)];
+    let (served, service_budget) =
+        start_kept(boot, "files", "files", wiring::ROLE_SERVICE as u64, &service, FILES_PAGES)?;
+    // This program has few slots left beside the images': nothing is kept
+    // that is not needed again. The service's budget is what ends it.
+    for slot in [endpoint, served] {
+        delete(slot).map_err(|_| "could not delete")?;
+    }
+
+    let client = [give(grants, wiring::SERVICE, SEND | GRANT, FILES_GRANT), give(report, wiring::REPORT, SEND, 0)];
+    let (victim, victim_budget) = start_kept(boot, "fileclient", "files", wiring::ROLE_VICTIM as u64, &client, PAGES)?;
+    let got = receive(report, answer, 0, clock() + FILES_PATIENCE);
+    if !matches!(got, Ok(ref got) if got.message.label == wiring::READY) {
+        return Err("the file service's client did not say it was ready");
+    }
+    reply(answer, &Message::new(wiring::READY, [0; 4])).map_err(|_| "could not answer")?;
+    // It writes without pause now. A few milliseconds on, it is gone.
+    let until = clock() + 5_000_000;
+    while clock() < until {}
+    destroy(victim_budget).map_err(|_| "could not destroy the client's budget")?;
+    if domain_info(victim) != Err(Error::Gone) {
+        return Err("something of the client is left");
+    }
+    for slot in [victim, victim_budget, report, answer] {
+        delete(slot).map_err(|_| "could not delete")?;
+    }
+    println!("root: ended a client of the file service in the middle of a transaction");
+
+    let (test, test_budget) = start_kept(boot, "filetest", "files", wiring::ROLE_TEST as u64, &client[..1], PAGES)?;
+    let give_up = clock() + FILES_PATIENCE;
+    loop {
+        let info = domain_info(test).map_err(|_| "no information")?;
+        if info.state == abi::domain::state::ENDED {
+            break;
+        }
+        if clock() > give_up {
+            let _ = destroy(test_budget);
+            let _ = destroy(service_budget);
+            return Err("the file service's test did not end");
+        }
+    }
+    destroy(test_budget).map_err(|_| "could not destroy the test's budget")?;
+    // Had the service stopped by itself it would have said so, and the
+    // matrix looks for that line.
+    destroy(service_budget).map_err(|_| "could not destroy the file service's budget")?;
+    for slot in [service_budget, test, test_budget, grants] {
+        delete(slot).map_err(|_| "could not delete")?;
+    }
+    println!("root: the file service ran its test and went with its budget");
+    Ok(())
+}
+
 /// What the programs are wired with: the slots of this program's objects.
 struct Wires {
     channel: u64,
@@ -709,6 +801,14 @@ fn main(_: usize) {
     }
     if let Err(what) = entropy_and_time(&boot) {
         println!("root: WRONG, {what}");
+    }
+    // A kernel that carries the file service's image runs its test, after
+    // the clock has been set: the service then sees a time somebody set.
+    if !boot.image("files").is_empty() {
+        println!("root: starting the file service");
+        if let Err(what) = files(&boot) {
+            println!("root: WRONG, files: {what}");
+        }
     }
     let w = match wires() {
         Ok(wires) => wires,

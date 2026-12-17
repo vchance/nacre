@@ -1,0 +1,15 @@
+[package]
+name = "nacre-files"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+description = "The file service's protocol and its engine (docs/filesystem-service.md, stage F3): sessions, handles and requests over nacre-fs. No unsafe, no system calls, no_std with alloc, so that all of it runs under cargo test."
+
+[lib]
+bench = false
+
+[dependencies]
+nacre-fs = { path = "../fs", default-features = false }
+
+[dev-dependencies]
+nacre-fs = { path = "../fs" }

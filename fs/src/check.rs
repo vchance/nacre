@@ -16,14 +16,14 @@ use alloc::vec::Vec;
 use crate::Error;
 use crate::device::{BLOCK, BlockDevice};
 use crate::format::{
-    ATTR_MAX, CommitRecord, INLINE_MAX, KIND_CHUNK, Kind, NODE, ObjectRecord, Pointer, REUSE_DELAY, RootRecord, SLOTS,
+    ATTR_MAX, CommitRecord, FEATURE_FILE_FLAGS, INLINE_MAX, KIND_CHUNK, Kind, NODE, ObjectRecord, Pointer, REUSE_DELAY, RootRecord, SLOTS,
     TREE_POOL, TREE_VOLUME, VolumeRecord, chunk_offset, entry_decode, item, key_numbers, name_ok, object_key_parts,
     table,
 };
 use crate::fs::{Fs, ROOT, VOLUME};
 use crate::ops::{Handle, Rights};
 use crate::store::Store;
-use crate::tree::{Body, Link};
+use crate::tree::{Body, Link, Tree};
 
 /// What `check` found.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -200,6 +200,8 @@ struct Run {
     first: usize,
     last: usize,
     count: usize,
+    /// A chunk of a file that keeps no history: only the head reaches it.
+    plain: bool,
 }
 
 /// What one commit's tree holds, for the object rules of the format note's
@@ -458,6 +460,7 @@ impl<D: BlockDevice> Fs<D> {
 
         // Every kept commit.
         let mut runs: BTreeMap<u64, Run> = BTreeMap::new();
+        let newest = commits.len().saturating_sub(1);
         for (index, commit) in commits.iter().enumerate() {
             report.commits += 1;
             let mut objects = Objects::default();
@@ -466,7 +469,7 @@ impl<D: BlockDevice> Fs<D> {
             {
                 let report = &mut report;
                 let runs = &mut runs;
-                let mut reach = |report: &mut CheckReport, pointer: &Pointer, what: &str| {
+                let mut reach = |report: &mut CheckReport, pointer: &Pointer, what: &str, plain: bool| {
                     if pointer.birth > at {
                         report.fault(format!("commit {at}: {what} at {} is born at {}", pointer.address, pointer.birth));
                     }
@@ -476,6 +479,7 @@ impl<D: BlockDevice> Fs<D> {
                         first: index,
                         last: index,
                         count: 0,
+                        plain,
                     });
                     if run.blocks != pointer.blocks() || run.birth != pointer.birth {
                         report.fault(format!("commit {at}: {what} at {} differs from an older commit's", pointer.address));
@@ -502,7 +506,7 @@ impl<D: BlockDevice> Fs<D> {
                     Seen::Item(k, v) => items.push((k.to_vec(), v.to_vec())),
                 });
                 for pointer in &nodes {
-                    reach(report, pointer, "a node");
+                    reach(report, pointer, "a node", false);
                 }
                 for (k, v) in &items {
                     if last.as_deref().is_some_and(|last| last >= k.as_slice()) {
@@ -517,7 +521,11 @@ impl<D: BlockDevice> Fs<D> {
                         }
                         match kind {
                             item::RECORD if rest.is_empty() => {
-                                objects.records.insert(id, ObjectRecord::decode(v)?);
+                                let record = ObjectRecord::decode(v)?;
+                                if (record.no_history() || record.never_purge()) && root.features[2] & FEATURE_FILE_FLAGS == 0 {
+                                    report.fault(format!("commit {at}: object {id} is marked and the root lacks the feature flag"));
+                                }
+                                objects.records.insert(id, record);
                             }
                             item::ATTR => {
                                 let name = core::str::from_utf8(rest).map_err(|_| bad)?;
@@ -540,7 +548,13 @@ impl<D: BlockDevice> Fs<D> {
                                 if pointer.kind != KIND_CHUNK {
                                     return Err(bad);
                                 }
-                                reach(report, &pointer, "a chunk");
+                                // A file that keeps no history: its chunks
+                                // are the head's alone. What an older commit
+                                // names was freed and may be anything now.
+                                let plain = objects.records.get(&id).is_some_and(|record| record.no_history());
+                                if !plain || index == newest {
+                                    reach(report, &pointer, "a chunk", plain);
+                                }
                                 objects.chunks.push((id, offset, pointer.length));
                             }
                             item::INLINE if rest.is_empty() && v.len() <= INLINE_MAX => {
@@ -569,7 +583,7 @@ impl<D: BlockDevice> Fs<D> {
                 report.fault(format!("the run at {address} is not reached by every commit between its first and last"));
             }
             let first = commits[run.first].sequence;
-            if run.birth > first || (run.first > 0 && commits[run.first - 1].sequence >= run.birth) {
+            if run.birth > first || (!run.plain && run.first > 0 && commits[run.first - 1].sequence >= run.birth) {
                 report.fault(format!(
                     "the run at {address}, born at {}, is first reached by commit {first}",
                     run.birth
@@ -729,9 +743,11 @@ impl<D: BlockDevice> Fs<D> {
                 }),
             }
         }
+        let flagged = self.features[2] & FEATURE_FILE_FLAGS != 0;
+        let head = trees.last().filter(|tree| tree.1 == TREE_VOLUME).map(|tree| (tree.0, tree.2));
         for (commit, kind, root) in trees {
             let what = if kind == TREE_POOL { "pool node" } else { "volume node" };
-            let mut chunks: Vec<(u64, Pointer)> = Vec::new();
+            let mut chunks: Vec<(u64, Pointer, Vec<u8>, Vec<u8>)> = Vec::new();
             {
                 let report = &mut report;
                 let done = &mut done;
@@ -770,7 +786,7 @@ impl<D: BlockDevice> Fs<D> {
                             if kind == TREE_VOLUME {
                                 if let Ok((object, item::CHUNK, _)) = object_key_parts(k) {
                                     if let Ok(pointer) = Pointer::decode(v) {
-                                        chunks.push((object, pointer));
+                                        chunks.push((object, pointer, k.to_vec(), v.to_vec()));
                                     }
                                 }
                             }
@@ -779,10 +795,31 @@ impl<D: BlockDevice> Fs<D> {
                 );
                 done.extend(fresh);
             }
-            for (object, pointer) in chunks {
-                if !done.insert(pointer.address) {
+            // An older commit's chunks of a file that keeps no history are
+            // kept only where the head still has the same ones.
+            let stale = flagged && Some(commit) != head.map(|(sequence, _)| sequence);
+            let mut owner = (0, false);
+            for (object, pointer, k, v) in chunks {
+                if done.contains(&pointer.address) {
                     continue;
                 }
+                if stale {
+                    if owner.0 != object {
+                        let record = Tree::open(root, TREE_VOLUME)
+                            .get(&mut self.st, &crate::format::object_key(object, item::RECORD, &[]))
+                            .ok()
+                            .flatten()
+                            .and_then(|bytes| ObjectRecord::decode(&bytes).ok());
+                        owner = (object, record.is_some_and(|record| record.no_history()));
+                    }
+                    if owner.1 {
+                        let now = head.and_then(|(_, tree)| Tree::open(tree, TREE_VOLUME).get(&mut self.st, &k).ok().flatten());
+                        if now.as_deref() != Some(&v[..]) {
+                            continue;
+                        }
+                    }
+                }
+                done.insert(pointer.address);
                 each(LiveRun {
                     address: pointer.address,
                     blocks: pointer.blocks(),

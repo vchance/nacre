@@ -14,7 +14,7 @@ use crate::Error;
 use crate::device::BlockDevice;
 use crate::format::{
     ATTR_MAX, CHUNK_SHIFT_DEFAULT, CHUNK_SHIFT_MAX, CHUNK_SHIFT_MIN, FILE_MAX, INLINE_MAX, Kind, OBJECT_INLINE,
-    ObjectRecord, chunk_key, entry_decode, entry_encode, item, name_ok, object_key, object_key_parts,
+    OBJECT_NEVER_PURGE, OBJECT_NO_HISTORY, ObjectRecord, chunk_key, entry_decode, entry_encode, item, name_ok, object_key, object_key_parts,
 };
 use crate::fs::{Fs, ROOT, Src, Txn};
 
@@ -65,6 +65,55 @@ impl Rights {
     /// These rights without `other`'s.
     pub const fn without(self, other: Self) -> Self {
         Self(self.0 & !other.0)
+    }
+}
+
+/// What a file is marked as (`docs/filesystem-format.md` 6.1; the owner's
+/// decisions 12p and 12q of `docs/review-2026-12-15.md`). A file with
+/// neither mark has history and can be purged.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FileFlags(pub u8);
+
+impl FileFlags {
+    /// Neither mark.
+    pub const NONE: Self = Self(0);
+    /// Keep no history: only the current content exists. What is written
+    /// over or removed is freed at the next checkpoint, and no older commit
+    /// can read the file. Chosen when the file is made and never changed.
+    pub const NO_HISTORY: Self = Self(1 << 0);
+    /// Never purge: a commit that alone holds a version of the file is not
+    /// dropped, neither to make room nor by retention.
+    pub const NEVER_PURGE: Self = Self(1 << 1);
+    /// Both marks.
+    pub const ALL: Self = Self(3);
+
+    /// Both sets.
+    pub const fn with(self, other: Self) -> Self {
+        Self(self.0 | other.0)
+    }
+    /// Whether every mark of `other` is here.
+    pub const fn has(self, other: Self) -> bool {
+        self.0 & other.0 == other.0
+    }
+    pub(crate) fn of(record: &ObjectRecord) -> Self {
+        let mut out = 0;
+        if record.no_history() {
+            out |= Self::NO_HISTORY.0;
+        }
+        if record.never_purge() {
+            out |= Self::NEVER_PURGE.0;
+        }
+        Self(out)
+    }
+    fn bits(self) -> u16 {
+        let mut out = 0;
+        if self.has(Self::NO_HISTORY) {
+            out |= OBJECT_NO_HISTORY;
+        }
+        if self.has(Self::NEVER_PURGE) {
+            out |= OBJECT_NEVER_PURGE;
+        }
+        out
     }
 }
 
@@ -130,6 +179,8 @@ pub struct Stat {
     pub changed: u64,
     /// A file's chunk size in bytes; 0 for a directory.
     pub chunk_size: u64,
+    /// A file's marks.
+    pub flags: FileFlags,
 }
 
 /// One name in a directory.
@@ -223,10 +274,13 @@ impl<D: BlockDevice> Fs<D> {
         Ok(at)
     }
 
-    fn create(&mut self, txn: &mut Txn, dir: &Handle, name: &str, kind: Kind, chunk_shift: u8) -> Result<Handle, Error> {
+    fn create(&mut self, txn: &mut Txn, dir: &Handle, name: &str, kind: Kind, chunk_shift: u8, flags: FileFlags) -> Result<Handle, Error> {
         self.writable()?;
         dir.need(Rights::CREATE)?;
         dir.dir()?;
+        if flags.0 & !FileFlags::ALL.0 != 0 {
+            return Err(Error::InvalidArgument);
+        }
         if !name_ok(name) {
             return Err(Error::InvalidName);
         }
@@ -240,7 +294,7 @@ impl<D: BlockDevice> Fs<D> {
         let record = ObjectRecord {
             kind,
             chunk_shift,
-            flags: 0,
+            flags: flags.bits(),
             links: 1,
             size: 0,
             created: self.next(),
@@ -248,6 +302,7 @@ impl<D: BlockDevice> Fs<D> {
             parent: if kind == Kind::Dir { dir.object } else { 0 },
         };
         let txn = src.txn()?;
+        txn.flagged |= flags != FileFlags::NONE;
         txn.stamps.insert(object, true);
         txn.put(object_key(object, item::RECORD, &[]), record.encode());
         txn.put(object_key(dir.object, item::ENTRY, name.as_bytes()), entry_encode(object, kind));
@@ -257,7 +312,7 @@ impl<D: BlockDevice> Fs<D> {
     /// Creates an empty file named `name` in `dir`, with the default chunk
     /// size (128 KiB).
     pub fn create_file(&mut self, txn: &mut Txn, dir: &Handle, name: &str) -> Result<Handle, Error> {
-        self.create(txn, dir, name, Kind::File, CHUNK_SHIFT_DEFAULT)
+        self.create(txn, dir, name, Kind::File, CHUNK_SHIFT_DEFAULT, FileFlags::NONE)
     }
 
     /// Creates an empty file whose chunks are `1 << chunk_shift` bytes, 4 KiB
@@ -266,12 +321,42 @@ impl<D: BlockDevice> Fs<D> {
         if !(CHUNK_SHIFT_MIN..=CHUNK_SHIFT_MAX).contains(&chunk_shift) {
             return Err(Error::InvalidArgument);
         }
-        self.create(txn, dir, name, Kind::File, chunk_shift)
+        self.create(txn, dir, name, Kind::File, chunk_shift, FileFlags::NONE)
+    }
+
+    /// Creates an empty file with marks: [`FileFlags::NO_HISTORY`] for a
+    /// log, a cache or a temporary file, [`FileFlags::NEVER_PURGE`] for data
+    /// whose versions must outlive the dropping of history. `NO_HISTORY` can
+    /// be chosen only here: every commit that holds the file then says so,
+    /// which is how a read of an older commit knows its content is gone.
+    pub fn create_file_flagged(&mut self, txn: &mut Txn, dir: &Handle, name: &str, chunk_shift: u8, flags: FileFlags) -> Result<Handle, Error> {
+        if !(CHUNK_SHIFT_MIN..=CHUNK_SHIFT_MAX).contains(&chunk_shift) {
+            return Err(Error::InvalidArgument);
+        }
+        self.create(txn, dir, name, Kind::File, chunk_shift, flags)
+    }
+
+    /// Sets or clears a file's [`FileFlags::NEVER_PURGE`] mark. Setting
+    /// needs `WRITE`; clearing gives up the protection of every version and
+    /// needs `ADMIN`. It is a change to the file: the versions from here on
+    /// carry the new mark, the ones before keep the one they had.
+    pub fn set_never_purge(&mut self, txn: &mut Txn, file: &Handle, on: bool) -> Result<(), Error> {
+        self.writable()?;
+        file.file()?;
+        file.need(if on { Rights::WRITE } else { Rights::ADMIN })?;
+        let mut src = self.src(Some(txn), file)?;
+        let mut record = self.held(&mut src, file)?;
+        if record.never_purge() == on {
+            return Ok(());
+        }
+        record.flags ^= OBJECT_NEVER_PURGE;
+        src.txn()?.flagged |= on;
+        self.touch(&mut src, file.object, &mut record)
     }
 
     /// Creates an empty directory named `name` in `dir`.
     pub fn create_dir(&mut self, txn: &mut Txn, dir: &Handle, name: &str) -> Result<Handle, Error> {
-        self.create(txn, dir, name, Kind::Dir, 0)
+        self.create(txn, dir, name, Kind::Dir, 0, FileFlags::NONE)
     }
 
     /// Deletes every item of an object but its record.
@@ -342,6 +427,12 @@ impl<D: BlockDevice> Fs<D> {
             return Err(Error::InvalidName);
         }
         if from.at.is_some() || to.at.is_some() {
+            return Err(Error::Denied);
+        }
+        // A name is a way to reach the object with its directory's rights,
+        // and moving it must not add any (as for `link`; review of F3,
+        // F-9). Within one directory nothing is added.
+        if from.object != to.object && !from.rights.has(to.rights) {
             return Err(Error::Denied);
         }
         let mut src = Src::Txn(txn);
@@ -436,7 +527,9 @@ impl<D: BlockDevice> Fs<D> {
             return Ok(());
         }
         let size = record.size.max(end);
-        if (record.inline() || record.size == 0) && size <= INLINE_MAX as u64 {
+        // A file without history is never inline: its content would stay in
+        // the tree nodes of older commits.
+        if (record.inline() || record.size == 0) && size <= INLINE_MAX as u64 && !record.no_history() {
             let mut content = if record.inline() {
                 self.inline_content(src, object, record)?
             } else {
@@ -549,7 +642,7 @@ impl<D: BlockDevice> Fs<D> {
                     }
                 }
             }
-        } else if record.size == 0 && size <= INLINE_MAX as u64 {
+        } else if record.size == 0 && size <= INLINE_MAX as u64 && !record.no_history() {
             src.txn()?.put(object_key(object, item::INLINE, &[]), alloc::vec![0; size as usize]);
             record.flags |= OBJECT_INLINE;
         }
@@ -565,6 +658,11 @@ impl<D: BlockDevice> Fs<D> {
         file.need(Rights::READ)?;
         let mut src = self.src(txn, file)?;
         let record = self.held(&mut src, file)?;
+        if record.no_history() && file.at.is_some() {
+            // The blocks this commit names were freed when the head let go
+            // of them, and may hold something else by now.
+            return Err(Error::NoHistory);
+        }
         if offset >= record.size {
             return Ok(Vec::new());
         }
@@ -604,6 +702,7 @@ impl<D: BlockDevice> Fs<D> {
             created: record.created,
             changed: record.changed,
             chunk_size: if record.kind == Kind::File { record.chunk_size() } else { 0 },
+            flags: FileFlags::of(&record),
         })
     }
 
@@ -688,7 +787,8 @@ impl<D: BlockDevice> Fs<D> {
 
     /// The same object as it was at the kept commit `sequence`: a handle
     /// that reads that commit and can change nothing. Needs `HISTORY`.
-    /// `NotFound` if the commit is not kept or the object was not there.
+    /// `NotFound` if the commit is not kept or the object was not there;
+    /// `NoHistory` for a file that keeps none.
     pub fn open_at(&mut self, handle: &Handle, sequence: u64) -> Result<Handle, Error> {
         handle.need(Rights::HISTORY)?;
         let fixed = Handle {
@@ -700,6 +800,9 @@ impl<D: BlockDevice> Fs<D> {
         let record = self.record(&mut src, fixed.object)?;
         if record.kind != fixed.kind {
             return Err(Error::Corrupt("an object changed kind"));
+        }
+        if record.no_history() {
+            return Err(Error::NoHistory);
         }
         Ok(fixed)
     }

@@ -1,0 +1,477 @@
+# The file service, stage F3: the protocol
+
+Status: **proposal**, 2026-12-17. Not accepted: by `CONTRIBUTING.md` that
+needs a day and a hostile read by someone who did not write it. The code
+that follows it is a spike until then (the crate `files`, package
+`nacre-files`; `user::files`; the program `user/src/bin/files.rs`). **None of
+it has run on a machine**: the engine runs under `cargo test`, the programs
+build for both architectures, and the matrix test is in the test kernel
+and has not been run (section 12).
+
+This is stage F3 of `docs/filesystem.md` (the "note") in the smaller form the
+owner settled after the hostile read `docs/review-filesystem-f3.md` (the
+"review", findings F-1 to F-31): the file service as a program, on a pool in
+memory, for a few clients. It replaces the note's sections 11, 12.1 to 12.3
+and the F3 row of its build plan for this stage. `nacre_files::proto` is
+this document as code, and the two must not differ.
+
+Decisions it builds, all in `docs/review-2026-12-15.md`: 12k (history on by
+default; nothing about keys), 12l and the review's F-5 (no mapping in F3),
+12o, 12p (two marks on a file), 12q (versions go oldest first), 12r (age
+only on a confirmed clock), 12s (history follows the file; a folder shows
+what it held), 12t (a removed file answers "removed"), 12u (the service pays
+for session memory; `user::guarded`).
+
+## 1. What it is
+
+One program, one thread, one pool. The pool is `nacre-fs` on a block device
+that is 4 MiB of the service's own memory (1024 blocks), formatted at every
+start: nothing outlives the service in F3, and the device proves the
+protocol, not durability. Up to **eight sessions**. A request is one `CALL`
+and is run to its end before the next is received.
+
+What is deliberately not here is section 11.
+
+## 2. The kernel as it is, and what the service does about it
+
+| The kernel (ABI 3.6) | What F3 does |
+|---|---|
+| 31 capability slots a domain (F-2) | A stated number of sessions; two slots a session; the heap in one memory object (section 9) |
+| No `BIND`: one thread cannot wait for calls and for doorbells (F-3) | There are no doorbells. Every request is a call, so the one thread waits in `RECEIVE` alone, with a deadline for its periodic work. No receiver thread, no rings |
+| Memory a client pays for goes when the client does; the `ring` crate is not on guarded access (F-1, `docs/ipc.md` decision 52) | The service allocates every session's buffer **from its own budget** and derives the client a capability. It maps no memory that anyone else pays for, and gives no such memory to `ring::Region`: it does not use the `ring` crate at all |
+| A client can change shared memory at any moment | The service copies a request's bytes out once, with `user::guarded::copy_in`, into memory of its own, and looks only at the copy. The answer's bytes are written with `copy_out`. No reference or slice is ever made to a session's buffer |
+| A service can end under its clients | The client library touches the buffer only through `user::guarded` (it is the service's memory, so for the client it is memory someone else pays for) |
+| No capability says "this program has ended" | Each session carries a *token* (section 4) |
+
+**Why calls and not rings** (the review's section 6 had rings and a receiver
+thread). Rings buy two things: no system call a request under load, and
+requests in flight while the service works. The second needs the core to be
+a state machine, which it is not (F-22): one thread runs one request to its
+end either way. The first is real, and costs here a thread, a mailbox, a
+notification, doorbell slots, and a ring library that must first learn
+guarded access on *both* sides, because the client maps memory the service
+pays for. On a pool in memory a call is cheap beside a checkpoint. Rings
+come back with the block service (F4), when the `ring` crate has moved
+(decision 52) and there is a device worth not waiting for. The request
+format below is words and a buffer, as a ring descriptor is, so that the
+operations need not change then.
+
+**`user::guarded`.** The service calls `guarded::arm()` once, before it
+serves, and nothing else in it calls `recover`. Its guarded copies are all
+on its own memory, so a `Lost` there is its own bug: by the rule of
+`user/src/guarded.rs` it ends (it panics with the address). It waits on no
+unmap notice and makes no notification for one, because it maps nothing
+that can be taken from it. The **client** follows the same rule from the
+other side: `user::files` arms once, and on `Lost` inside the session's
+buffer it deletes the buffer's capability, forgets the session and answers
+`Gone`; outside the buffer it ends. It never waits for a notice.
+
+## 3. Capabilities and grants
+
+The root task (later the storage manager) makes the service's endpoint `E`,
+gives the service all of it, and deletes its own capability, keeping only
+one with `SEND` and `GRANT` to derive clients' capabilities from: so that
+when the service ends nothing holds `E` open, and a caller is told `GONE`
+(`docs/ipc.md` 4.16) instead of waiting for ever.
+
+A client is started with a capability to `E` with `SEND` and `GRANT`,
+**badged with its grant**. In F3 the grant is: the low 11 bits are the
+rights (`nacre_fs::Rights`: read, write, append, look up, list, create,
+remove, history, map, grant, admin) the client has over **the volume's root
+folder**; the bits above tell clients apart in a log; bit 63 is clear. A
+capability with no badge opens nothing. A client cannot change a badge
+(`docs/ipc.md` 4.4). A grant on a folder below the root, by a table from
+badge to folder, waits for the manifest and the storage manager; nothing in
+the protocol changes for it, since everything a session does starts from
+handle 1.
+
+Rights only shrink: a handle looked up through a folder has the folder
+handle's rights, and nothing gives a handle a right its source lacked. Two
+rules of the core that matter to a client: `LINK`-like additions of a name
+never add rights, and since this stage **`RENAME` across two folder handles
+needs the source handle's rights to include the target's** (F-9, fixed in
+the core). History is a right like the others (`HISTORY`): a grant without
+it gets no version list, no older version and no folder as it was (12s.4).
+
+## 4. Sessions
+
+`CALL E: OPEN (version)`, on the grant's capability, moving one capability:
+the **token**. The answer moves two: the session's endpoint (`E` again,
+with `SEND` only, badged for the session) and the session's buffer (read and
+write). Its words: the buffer's size, flags (`EXPERIMENTAL`, `READ_ONLY`,
+`ROLLED_BACK`), the service's generation, and how many handles a session
+holds. Handle 1 of the new session is the grant's folder.
+
+- **The session's badge** is bit 63, a number that counts up and is never
+  used again, and the place (0 to 7). A request through a badge that is not
+  an open session's answers `NO_SESSION`: no kernel `REVOKE` of the endpoint
+  capability is needed, and none is kept in a slot (F-7's rule, used here
+  for sessions).
+- **The buffer** is 64 KiB of the service's memory, one memory object a
+  place, allocated and mapped at start. Before a place is given to a new
+  session the service `REVOKE`s every capability derived from its own (the
+  last client's mapping goes with it) and clears the bytes.
+- **The token** is the right to send to an endpoint of the client's on
+  which nobody receives; `user::files` makes one a program. The service
+  never delivers anything through it: it tries a `SEND` with a deadline
+  that has passed. A client that is there answers `TIMED_OUT`. When the
+  client's domain ends, however it ends, its capabilities go, the endpoint
+  has no receiver left, and the same try answers `GONE`. An `OPEN` whose
+  token does not answer `TIMED_OUT` is refused (`INVALID`). A client that
+  hands in a token it does not hold the receiving end of hides only its
+  own death, and the idle rule below still finds it.
+- **A session ends** when the client calls `CLOSE`; when an answer finds
+  nobody waiting (`REPLY` says `GONE`: the client ended or its deadline
+  passed while it was served); when its token says the client has ended,
+  which the service asks of every session at each periodic wake-up and
+  before it refuses an `OPEN` for want of a place; and, when every place is
+  taken, when it has not been used for 60 seconds and a newcomer asks (the
+  one unused for longest goes). With the session go its handles and its
+  open transactions, of which nothing reaches the volume.
+- More sessions than places, and none to take back: `FULL`.
+
+Nothing of a session lives in memory the client pays for (F-4): handles,
+transactions and their changes are the service's, counted against the
+limits of section 8, and the service's budget is sized for eight times
+those.
+
+## 5. Requests
+
+A request is a `CALL` on the session's endpoint. The label is the operation,
+with `DURABLE` (bit 8) where it applies; four words `a b c d`; names and
+data in the buffer, from its first byte. The answer's label is a status
+(section 7), with four words; what it returns in bytes is in the buffer,
+from its first byte. "txn" is a transaction of the session, or 0 for "this
+request alone".
+
+| # | Operation | Words in | Buffer in | Words out | Buffer out |
+|---|---|---|---|---|---|
+| 1 | `OPEN` (on the grant) | version | | buffer bytes, flags, generation, handles | |
+| 2 | `CLOSE` | | | | |
+| 3 | `INFO` | | | generation, head commit, free blocks, flags | |
+| 4 | `LOOKUP` | folder, txn, path bytes | path | handle, kind | |
+| 5 | `CREATE` | folder, txn, name bytes, kind \| marks ≪ 8 \| chunk shift ≪ 16 | name | handle, –, commit, generation | |
+| 6 | `REMOVE` | folder, txn, name bytes | name | –, –, commit, generation | |
+| 7 | `RENAME` | folder, txn, folder to, name bytes \| new name bytes ≪ 32 | both names | –, –, commit, generation | |
+| 8 | `LIST` | folder, txn, bytes of the name to start after | that name | entries, bytes, more | kind (1), length (1), name, for each |
+| 9 | `STAT` | handle, txn | | size, kind \| marks ≪ 8 \| links ≪ 32, changed, created | |
+| 10 | `READ` | file, txn, offset, bytes | | bytes read | the data |
+| 11 | `WRITE` | file, txn, offset, bytes | the data | –, –, commit, generation | |
+| 12 | `APPEND` | file, txn, –, bytes | the data | offset it went to, –, commit, generation | |
+| 13 | `TRUNCATE` | file, txn, size | | –, –, commit, generation | |
+| 14 | `SET_NEVER_PURGE` | file, txn, 1 or 0 | | –, –, commit, generation | |
+| 15 | `BEGIN` | | | txn | |
+| 16 | `COMMIT` | txn | | –, –, commit, generation | with `DURABLE`: 16 bytes of the commit's id |
+| 17 | `ABORT` | txn | | | |
+| 18 | `RELEASE` | handle | | | |
+| 19 | `OPEN_AT` | handle, commit | | handle, kind | |
+| 20 | `VERSIONS` | handle | | entries | changed, commit (0: in none yet), size: 8 bytes each |
+| 21 | `AT_TIME` | handle, wall seconds | | commit, or 0 | |
+| 22 | `COMMITS` | root folder | | entries | commit (8), wall seconds (8), id (16), for each |
+| 23 | `SYNC` | generation, commit (or 0, 0) | | –, –, head commit, generation | |
+| 24 | `RETAIN` | root folder, share in percent | | dropped, left, clock refused | |
+
+Kinds: 1 a file, 2 a folder. Marks: 1 `NO_HISTORY`, 2 `NEVER_PURGE`. A chunk
+shift of 0 is the default (128 KiB). A path is names joined by `/`, walked
+downward from the handle; there is no `..`, no leading `/` and no way up.
+
+Rules, each of which the engine's tests hold it to:
+
+1. The service copies the request's bytes out of the buffer once, into its
+   own memory, and validates only its copy. How many bytes a request brings
+   follows from its label and words alone (`proto::input_len`); a request
+   that says more than the buffer holds answers `TOO_LARGE` and nothing is
+   read.
+2. Every request names handles of its own session; the right is checked on
+   the handle before the core is asked.
+3. Requests on the whole volume (`COMMITS`, `RETAIN`) need a handle that is
+   the volume's root folder, not fixed at a commit, with `ADMIN` (F-12). A
+   grant with `ADMIN` on anything else gets `DENIED` for them.
+4. Past a limit of section 8: `FULL`, and nothing is done; except that a
+   transaction grown past its limit is aborted, since it cannot be shrunk.
+5. An operation the service does not know: `UNSUPPORTED`. A malformed one:
+   `INVALID`, `BAD_NAME`, `BAD_HANDLE` or `TOO_LARGE`. None ends the session
+   or the service.
+6. A message that is not a call, or that brings a capability nobody asked
+   for, changes nothing; the capability is deleted.
+
+### 5.1 The owner's rules, as a client sees them
+
+- **A file removed while another program has it open (12t).** Every request
+  on a handle first asks whether the handle's object is still there, in the
+  view the request has. If it is not, the answer is `REMOVED`: for a read,
+  a write, an append, a truncation, `STAT`, and for a folder a listing or a
+  name made in it. A new file of the same name is another object, and the
+  old handle stays `REMOVED`. History keeps the old version: `VERSIONS` on
+  the handle lists it and `OPEN_AT` opens it, for a holder with `HISTORY`.
+  (This closes F-14 the way the owner chose: the core is unchanged; the
+  note's section 7 promise is withdrawn.)
+- **History follows the file (12s.1).** `VERSIONS` and `OPEN_AT` go by the
+  object, wherever it was named when each version was made. F-10 is
+  therefore the rule and not a leak; what limits it is the `HISTORY` right.
+- **A folder shows what it held (12s.2).** `OPEN_AT` on a folder handle
+  gives a handle fixed at that commit; `LIST` and `LOOKUP` through it see
+  the names it had then. A file moved out later is still listed there, one
+  moved in later is not. `AT_TIME` turns a wall-clock time into the newest
+  commit made at or before it (commits with no wall time are not counted).
+  A handle fixed at a commit changes nothing: it has no changing right.
+- **A commit that is gone.** A handle fixed at a commit that has since been
+  dropped answers `DROPPED`, never `CORRUPT` (F-15, alternative (b): the
+  service does not hold commits for open handles in F3).
+- **No history (12p.2).** `CREATE` with mark 1. Only the current content
+  exists; through a handle fixed at a commit, `READ` answers `NO_HISTORY`
+  (the name and the size it had are still shown), and `OPEN_AT` and
+  `VERSIONS` of an older form answer `NO_HISTORY`. The mark is fixed when
+  the file is made (`docs/filesystem-format.md` 6.1 and 12.16).
+- **Never purge (12p.3, 12q).** `CREATE` with mark 2, or `SET_NEVER_PURGE`
+  later: setting needs `WRITE`, clearing `ADMIN`. A commit that alone holds
+  a version of such a file is not dropped, to make room or by retention;
+  `RETAIN` counts it among "left".
+- **Purgeable by default (12p.1).** Nothing to ask for: a file with neither
+  mark can be purged when purging exists. `PURGE` itself needs keys and is
+  stage F2 (12k: nothing about keys in F3).
+- **When the pool is full (12q).** The core drops commits, oldest first,
+  never the newest, never a pinned one, never one that holds a never-purge
+  version; with nothing left to drop the write answers `NO_SPACE` and the
+  service goes on. No clock is asked.
+- **Retention (12r).** The service runs a pass every 60 seconds and on
+  `RETAIN`. It gives the core the wall clock and whether it is confirmed;
+  the core drops nothing by age otherwise, nor when the clock is behind the
+  newest commit's stamp, and at most the share a pass (10 percent by the
+  service's own clock; what `RETAIN` names). **"Confirmed" in F3 means the
+  clock was set** (`TIME_SET`, source `SET`): the ABI does not carry the
+  boot log's "confirmed as UTC" for a hardware clock, so a clock nobody set
+  counts as unconfirmed. That errs toward keeping. See the questions.
+
+## 6. Transactions and durability
+
+- Transaction 0 in a request means "this request alone": it begins and
+  commits inside the request, so it cannot conflict (F-21). Without
+  `DURABLE` the change is all-or-nothing and durable at the next
+  checkpoint; with it, the answer comes after the checkpoint.
+- `BEGIN` answers a number of the session's, never used again in it.
+  Changes made with that number are seen by requests that carry it and by
+  nobody else until `COMMIT (txn)`, which answers `CONFLICT` if another
+  commit changed what the transaction read or wrote (two transactions that
+  write one file conflict, whatever bytes: format note 12.8). A number that
+  names no open transaction answers `ABORTED`.
+- A transaction is aborted by the service when its session ends, when it is
+  30 seconds old, when the pool is opened again after a failure, when it
+  grows past its limit (`FULL`), and when an operation inside it fails in a
+  way that may have left it half done (an error reading the pool). A
+  refusal (`DENIED`, `NOT_FOUND`, `EXISTS` and the like) leaves it open and
+  unchanged.
+- **Every sequence number comes with a generation** (F-18): the count of
+  times this service has opened the pool. `SYNC (generation, commit)`
+  makes a checkpoint and answers `OK`, or `LOST` if the generation is not
+  the service's: the commit was acknowledged before a reopen and may not
+  have reached the device. A durable `COMMIT` also leaves the first 16
+  bytes of the commit's id in the buffer: the id names the commit for good,
+  the number only within a generation.
+- **At most one checkpoint in 20 ms.** A request that makes one (anything
+  with `DURABLE`, and `SYNC`) is held back until 20 ms have passed since
+  the last (F-16, part 2: a client asking for durable changes makes at most
+  fifty commits a second, not thousands). The service sleeps for it, so
+  every other session waits too; that is the price of one thread, bounded
+  by the gap. Changes that are not durable are made so within 5 seconds.
+
+## 7. Status codes
+
+| # | Name | Meaning |
+|---|---|---|
+| 0 | `OK` | |
+| 1 | `INVALID` | Malformed; nothing was done |
+| 2 | `UNSUPPORTED` | The service does not know the operation |
+| 3 | `DENIED` | The handle lacks the right |
+| 4 | `NOT_FOUND` | No such name, or commit |
+| 5 | `EXISTS` | The name is taken |
+| 6 | `NOT_DIR` | |
+| 7 | `IS_DIR` | |
+| 8 | `NOT_EMPTY` | |
+| 9 | `BAD_NAME` | Not a valid name or path, or not UTF-8 |
+| 10 | `TOO_LARGE` | For a file, or for the buffer |
+| 11 | `NO_SPACE` | The pool is full and nothing more may be dropped |
+| 12 | `CONFLICT` | |
+| 13 | `FULL` | A limit: sessions, handles, transactions, a transaction's size |
+| 14 | `REMOVED` | The handle's object was removed |
+| 15 | `NO_HISTORY` | The file keeps none |
+| 16 | `DROPPED` | The handle's commit was dropped |
+| 17 | `PINNED` | |
+| 18 | `NEVER_PURGE` | |
+| 19 | `READ_ONLY` | The pool takes no writes |
+| 20 | `CORRUPT` | What was read failed its hash; this request alone |
+| 21 | `FAILED` | The pool failed; see section 10 |
+| 22 | `NO_SESSION` | Closed, or taken back |
+| 23 | `ABORTED` | The transaction was aborted, or never was |
+| 24 | `LOST` | Acknowledged before a reopen |
+| 25 | `BAD_HANDLE` | |
+| 26 | `VERSION` | The client's protocol version is not the service's |
+
+The client library adds what the kernel says of the call itself
+(`TimedOut`, `Gone`) and `Gone` for a buffer that is no longer there.
+
+## 8. Limits
+
+| What | Limit | Past it |
+|---|---|---|
+| Sessions | 8 | `FULL` at `OPEN` |
+| A session's buffer, and so one `READ` or `WRITE` | 64 KiB | `TOO_LARGE`; a read is cut to it |
+| Handles a session | 32, the grant's among them | `FULL` |
+| Open transactions a session | 2 | `FULL` |
+| Items a transaction changes | 4096 | `FULL`, and it is aborted |
+| Bytes a transaction holds | 2 MiB | the same |
+| A path | 1024 bytes | `TOO_LARGE` |
+| A transaction's age | 30 s | aborted |
+| Checkpoints | one in 20 ms | the request waits |
+
+The byte and item counts are `Txn::size` in the core (F-19, the part F3
+needs: a transaction's memory is bounded; removal of a large file is one
+item a chunk and so bounded by the pool's 4 MiB here, not yet for a real
+disk). What is committed and not yet written is bounded by the pool's free
+space.
+
+## 9. Slots and memory
+
+Of 31 slots: the budget; `E`; the wall clock; one reply object; one
+notification that is never signalled (waiting on it with a deadline is the
+service's sleep); the pool's memory; eight buffers; eight tokens: 22. Two
+more while an `OPEN` is answered, one for the window a token arrives in.
+That leaves about six, and the heap would take more than that if it grew
+an object at a time, so the service maps its heap as one object of 12 MiB
+at start (`user::heap::reserve`, new with this stage). Its budget is 6144
+pages: the pool, the buffers, the heap and their tables.
+
+The service runs in the best-effort class with no CPU budget (F-8): a
+budget and period would stop it in the middle of a checkpoint with every
+session waiting.
+
+Identifiers (F-8): the pool's and the boot's are not secrets, and are made
+from the clocks at start. The service holds no entropy capability.
+
+## 10. When things go wrong (F-20)
+
+| Event | What the service does |
+|---|---|
+| The core fails the pool (a write or a flush failed, or damage was met while a change was applied) | The request answers `FAILED`. The pool is opened again **in place, once**: the generation goes up; every open transaction is aborted; sessions and handles stay (an object's id does not change); what was acknowledged and not durable is lost, and `SYNC` of it says `LOST` |
+| That open is refused, or the pool fails again before any checkpoint has succeeded since | The pool is opened read-only: reads go on, changes answer `READ_ONLY`, `INFO` and `OPEN` carry the flag, until the service is started again |
+| Not even that | Every request answers `FAILED` |
+| Opening finds only an older root readable (12o.1) | Read-only, flag `ROLLED_BACK`. The service never passes the override. (Cannot arise in F3, where the pool is made at start; the engine has it for F4) |
+| A read fails its hash | `CORRUPT` for that request; the session and the pool go on |
+| A client ends while it is served, or its deadline passes | The answer finds nobody; the session is closed and what it had open is aborted |
+| A client ends between requests | Its token says so at the next wake-up, or when its place is wanted |
+| The service ends | Callers are told `GONE` by the kernel; the client library answers `Gone` for a buffer that went. In F3 the pool goes with the service |
+| The service itself is wrong about its own memory | It ends (a guarded copy on its own memory that fails is a bug, not an event) |
+
+Part (2) of F-20's fix (a change that meets damage fails alone, with the
+head as it was) is not built: any error while a commit is applied still
+fails the pool, and the rule above is what bounds the harm. Part (3) (a
+list of blocks that failed a write) is for F4.
+
+## 11. Not in F3
+
+- **`MAP`** and everything of the note's 12.4 (owner, 12l; F-5). Programs
+  are loaded by reading, as now. Mapping comes with the pager work.
+- **`DIFF` and `WATCH`**, scoped to a folder or not (owner, 12s.3; F-11).
+- **Passing a grant to another program** (`EXPORT`, `TAKE`, `ATTACH`,
+  `ACCEPT`, `REVOKE`, `DERIVE`; the review's 6.3). The design there stands
+  and nothing here is in its way, but it is its own piece with its own
+  tests and no client needs it yet. Until it exists a program's files are
+  what its starter granted it. **F-7 is not fixed.**
+- **Keys, encryption, `PURGE`** (12k: F2). **Quotas and the grant's byte
+  cap** (F-13, F-16 part 3): with them missing, any client with `WRITE` can
+  fill the pool, and 12q then drops other clients' old versions. Accepted
+  for a demonstration with a few clients; not for real data.
+- `LINK`, attributes, pins as requests, `USAGE`, setting the retention
+  policy: the core has them, the protocol does not yet. Small, and left out
+  only to keep this stage small.
+- `SCRUB`, `CHECK` (minutes long; F-22 keeps them off the service's
+  thread), locking, punching holes, `restore`.
+- Rings, doorbells, more than eight sessions, more than one volume (F-23:
+  the pool's one retention policy is the default tiers).
+- A pool that outlives the service (F-6 is for F4).
+
+## 12. How it is tested, and what is not proven
+
+- **The core** (`fs`): the marks, the order of dropping, the clock rule and
+  the share are in the reference model, the property tests, the checker,
+  the scrub, and a power-cut scenario (`docs/filesystem-format.md` 11).
+- **The engine** (`files/tests/service.rs`, on a device in memory): every
+  operation; history by object and a folder as it was; a file removed
+  under an open handle; the marks and a retention pass with a confirmed, a
+  wrong and an unconfirmed clock; transactions, conflicts, aging and a
+  session that closes with one open; the session limit, a place reused
+  under a new badge, the idle rule; grants without a right; the handle
+  limit; 30,000 random requests after which the checker and the scrub pass;
+  a device that fails, twice.
+- **On a machine** (`user/src/bin/files.rs`, roles 1 and 2; the root task's
+  `files`): create, read, write, rename, remove; a transaction, an abort and
+  a checkpoint; an older version and a folder as it was; both marks and a
+  retention pass; a file removed while open; a client whose budget is
+  destroyed in the middle of a transaction; a caller whose deadline passes
+  while it is served; nine sessions asked for. `scripts/test-matrix.py`
+  owes the test's lines whenever the root task says it started the service.
+  **This has not run.** The test kernel carries the image `files` since
+  the owner allowed a seventeenth (`abi::boot::MAX_IMAGES`, 2026-12-17).
+  The root task then has nine free slots until it gives up the boot seed
+  and ten after; its part of this test holds eight at most, and starting
+  the other programs nine.
+
+Not proven by anything: that the token answers `TIMED_OUT` and `GONE` as
+section 4 reads `docs/ipc.md` 4.4 and 4.16 (the kernel's code agrees: a
+closed endpoint is checked before the deadline; no test of this note has
+run it); that 12 MiB of heap is enough; timing of the 20 ms gap on a slow
+emulator. F-31 (the power-cut model extended with what each session was
+told) is not done: the pool is memory, and the engine's failure test stands
+in for it until a device can lose power.
+
+## 13. The review's findings: where each stands
+
+| Finding | State |
+|---|---|
+| F-1 a client that goes takes the service with it | Fixed by design: section 2 (service-paid buffers; guarded copies on both sides) |
+| F-2 slots | Fixed for F3: section 9 |
+| F-3 calls and doorbells on one thread | Avoided: no doorbells (section 2) |
+| F-4 per-session state in client-paid memory | Fixed: section 4 |
+| F-5 `MAP` in F3 | Taken out (owner) |
+| F-6 the block service ends with the file service | Not F3 |
+| F-7 export and attach | **Not fixed**: left out of F3 (section 11) |
+| F-8 identifiers, the service's CPU, the ABI the note was checked at | Fixed: section 9; this note is written against ABI 3.6 |
+| F-9 `rename` adds rights | Fixed in the core, with a test |
+| F-10 a handle reaches its object's past | The rule, by 12s.1; `HISTORY` can be withheld |
+| F-11 `DIFF`, `WATCH` | Out of F3 (owner); the back-reference is not needed for 12s |
+| F-12 `ADMIN` acts on the volume | Fixed: rule 3 of section 5 |
+| F-13 rights are inherited whole; `EXECUTE`; byte cap | **Not fixed.** A created file's handle has the folder handle's rights; no byte cap |
+| F-14 removed with a handle open | Decided (12t) and built: `REMOVED` |
+| F-15 a handle fixed at a dropped commit | Fixed as (b): `DROPPED`, never `CORRUPT`. The review recommended (a), holding the commit |
+| F-16 a writer can destroy history | Part 1 answered by 12q (no protected window) and 12p.3 (never purge). Part 2 fixed: the 20 ms gap. Part 3 (byte cap) **not fixed** |
+| F-17 a wrong clock erases history | Answered by 12r, built in the core |
+| F-18 a sequence number does not name a commit | Fixed in the protocol: generations, `LOST`, the id on a durable commit. The core's `commit` still answers a number |
+| F-19 a transaction's memory | Bounded: section 8. Range deletion as one entry is **not built** |
+| F-20 one error fails the pool | Rule built: section 10. Parts 2 and 3 **not built** |
+| F-21 what conflicts | Said: section 6. The conflict log's floor is still global: a client that commits 65,536 keys makes every older open transaction of the others conflict. **Not fixed**; the 30-second age bounds how long a transaction can be exposed |
+| F-22 the core is called | Accepted for F3 and said (sections 1, 6); `READ` is capped at the buffer |
+| F-23 one volume | Said: section 11 |
+| F-24 to F-29 opening, the free table | **Not touched**: the core's opening rules, for the stage that has a disk |
+| F-30 departures the format note lacked | The ones this stage touches are in the format note's section 12 (15 to 19). The rest **not done** |
+| F-31 power-cut tests of the service's states | **Not done**: section 12 |
+
+## 14. Questions for the owner
+
+1. **The test cannot run until the kernel carries one more program.**
+   *Answered (owner, 2026-12-17): 17 images.* `abi::boot::MAX_IMAGES` is 17
+   and the test kernel carries `files`.
+2. **Which clock counts as "confirmed".** Recommended: for now only a clock
+   that something set while the machine was running, as built; a machine
+   whose clock nobody sets keeps its versions until the disk fills. To let
+   the hardware clock count when the firmware vouches for it, the kernel
+   must say so in the time call, which is an ABI change for a later stage.
+3. **A never-purge file holds back whole snapshots.** Recommended: accept
+   it for now and use the mark only on files that change rarely. Keeping
+   one file's old version means keeping the snapshot it is in, with every
+   other file's old data that only that snapshot has; and nothing yet can
+   give such a version up. The exact alternative (per-file version lists)
+   is a format change to weigh with F2's purge.
+4. **"No history" can only be chosen when a file is made.** Recommended:
+   accept. Marking an existing file later would need a list on disk of
+   such files so that old snapshots are not taken for damaged; to change
+   the mark a program makes a new file and copies.

@@ -8,7 +8,7 @@ use std::collections::BTreeSet;
 
 use common::{fresh, options, pattern, sound, stamp, with};
 use nacre_fs::device::BLOCK;
-use nacre_fs::format::{Geometry, Label, RootRecord, SLOTS};
+use nacre_fs::format::{self, Geometry, Label, RootRecord, SLOTS};
 use nacre_fs::*;
 
 fn file<D: BlockDevice>(fs: &mut Fs<D>, name: &str, bytes: &[u8]) -> Result<Handle, Error> {
@@ -180,17 +180,300 @@ fn retention_thins_by_tier() {
         file(&mut fs, "f", &pattern(n, 5000)).unwrap();
     }
     let before = fs.commits().unwrap().len();
-    let dropped = fs.apply_retention(30 * 1200).unwrap();
+    let dropped = fs.apply_retention(WallClock::Confirmed(30 * 1200), 100).unwrap().dropped;
     assert!(!dropped.is_empty());
     assert_eq!(fs.commits().unwrap().len(), before - dropped.len());
     fs.checkpoint().unwrap();
     sound(&mut fs).unwrap();
     fs.set_retention(Retention::NONE).unwrap();
-    fs.apply_retention(30 * 1200).unwrap();
+    // A policy of no history asks no clock and has no share.
+    fs.apply_retention(WallClock::Unconfirmed, 1).unwrap();
     fs.checkpoint().unwrap();
     assert_eq!(fs.commits().unwrap().len(), 1);
     let mut fs = Fs::open(fs.into_device(), OpenOptions::default()).unwrap();
     assert_eq!(fs.retention(), Retention::NONE);
+    sound(&mut fs).unwrap();
+}
+
+/// The owner's rule 12r: age drops history only on a confirmed clock that
+/// is not behind the newest commit, and a pass takes a share, oldest first.
+#[test]
+fn retention_needs_a_confirmed_clock_and_takes_a_share() {
+    let mut fs = fresh(1024);
+    // One commit every twenty minutes for ten hours: the default policy
+    // keeps the last hour whole and one an hour before that.
+    for n in 0..30u64 {
+        fs.set_time(stamp(1 + n * 1200));
+        file(&mut fs, "f", &pattern(n, 5000)).unwrap();
+    }
+    let newest = 1 + 29 * 1200;
+    let before: Vec<u64> = fs.commits().unwrap().iter().map(|c| c.sequence).collect();
+
+    // Nobody vouches for the time: nothing goes, however late it claims to be.
+    let pass = fs.apply_retention(WallClock::Unconfirmed, 100).unwrap();
+    assert!(pass.clock_refused && pass.dropped.is_empty());
+    // A confirmed clock that is behind the newest commit is not believed.
+    let pass = fs.apply_retention(WallClock::Confirmed(newest - 1), 100).unwrap();
+    assert!(pass.clock_refused && pass.dropped.is_empty());
+    assert_eq!(fs.commits().unwrap().len(), before.len());
+    assert_eq!(fs.apply_retention(WallClock::Confirmed(newest), 0), Err(Error::InvalidArgument));
+    assert_eq!(fs.apply_retention(WallClock::Confirmed(newest), 101), Err(Error::InvalidArgument));
+
+    // A confirmed clock a thousand years on (confirmed, and wrong): one
+    // pass takes a tenth of the history, the oldest commits, and no more.
+    let wrong = newest + 1000 * 365 * 86400;
+    let pass = fs.apply_retention(WallClock::Confirmed(wrong), 10).unwrap();
+    let most = (before.len() - 1).div_ceil(10);
+    assert_eq!(pass.dropped, before[..most]);
+    assert_eq!(pass.left, before.len() - 1 - most);
+    assert!(!pass.clock_refused);
+    fs.checkpoint().unwrap();
+    sound(&mut fs).unwrap();
+
+    // The right time: passes go on, oldest first, until the policy is met,
+    // and then drop nothing. The head is never among them.
+    let mut all = Vec::new();
+    loop {
+        let pass = fs.apply_retention(WallClock::Confirmed(newest), 25).unwrap();
+        let kept = fs.commits().unwrap().len() + pass.dropped.len();
+        assert!(pass.dropped.len() <= (kept - 1).div_ceil(4));
+        if pass.dropped.is_empty() {
+            assert_eq!(pass.left, 0);
+            break;
+        }
+        all.extend(pass.dropped);
+    }
+    assert!(all.windows(2).all(|pair| pair[0] < pair[1]));
+    assert!(!all.contains(&fs.head()));
+    fs.checkpoint().unwrap();
+    sound(&mut fs).unwrap();
+    let mut fs = Fs::open(fs.into_device(), OpenOptions::default()).unwrap();
+    sound(&mut fs).unwrap();
+}
+
+/// The owner's rule 12p.2: a file marked "no history" has its current
+/// content and nothing else.
+#[test]
+fn a_file_without_history_keeps_only_what_it_holds_now() {
+    let mut fs = fresh(1024);
+    let root = fs.root();
+    let features = |fs: &Fs<MemDevice>| {
+        let image = fs.device().image();
+        let geo = Geometry::new(1024).unwrap();
+        (0..SLOTS)
+            .filter_map(|slot| RootRecord::decode(&image[geo.slot(0, slot) as usize * BLOCK..][..BLOCK], true).ok().flatten())
+            .max_by_key(|r| r.sequence)
+            .unwrap()
+            .features
+    };
+    assert_eq!(features(&fs), [0, 0, 0]);
+    let (log, kept) = with(&mut fs, Durability::Durable, |fs, t| {
+        let log = fs.create_file_flagged(t, &root, "log", 12, FileFlags::NO_HISTORY)?;
+        let kept = fs.create_file_with(t, &root, "kept", 12)?;
+        // Small enough to be inline in an ordinary file: here it is not, or
+        // older commits' tree nodes would keep it.
+        fs.write(t, &log, 0, b"first line")?;
+        fs.write(t, &kept, 0, b"first line")?;
+        Ok((log, kept))
+    })
+    .unwrap();
+    let first = fs.head();
+    // The pool says it has marked files from the checkpoint that holds one.
+    assert_eq!(features(&fs), [0, 0, format::FEATURE_FILE_FLAGS]);
+    assert_eq!(fs.stat(None, &log).unwrap().flags, FileFlags::NO_HISTORY);
+    assert_eq!(fs.stat(None, &kept).unwrap().flags, FileFlags::NONE);
+    assert_eq!(fs.read(None, &log, 0, 100).unwrap(), b"first line");
+    // The flags are fixed: an unknown one is refused.
+    let mut t = fs.begin();
+    assert_eq!(fs.create_file_flagged(&mut t, &root, "x", 12, FileFlags(4)).err(), Some(Error::InvalidArgument));
+    fs.abort(t);
+
+    // Rewriting the plain file holds nothing back; rewriting the other one
+    // fills the dead list.
+    let history = |fs: &mut Fs<MemDevice>| fs.usage().unwrap().history_blocks;
+    let quiet = history(&mut fs);
+    for n in 0..6u64 {
+        with(&mut fs, Durability::Durable, |fs, t| fs.write(t, &log, 0, &pattern(n, 60_000))).unwrap();
+        sound(&mut fs).unwrap();
+    }
+    let after_log = history(&mut fs);
+    for n in 0..6u64 {
+        with(&mut fs, Durability::Durable, |fs, t| fs.write(t, &kept, 0, &pattern(n, 60_000))).unwrap();
+    }
+    let after_kept = history(&mut fs);
+    // Tree nodes are still history; sixty thousand bytes of content six
+    // times over are not.
+    assert!(after_log - quiet < 6 * 15, "{quiet} {after_log}");
+    assert!(after_kept - after_log >= 5 * 15, "{after_log} {after_kept}");
+    assert_eq!(fs.read(None, &log, 0, 60_000).unwrap(), pattern(5, 60_000));
+
+    // The past: the folder still lists the file as it was, the record still
+    // says how long it was, and its content is gone and says so. It is never
+    // read as damage, though the blocks hold other data by now.
+    let old = fs.open_at(&root, first).unwrap();
+    let names: Vec<String> = fs.list(None, &old, None, 9).unwrap().into_iter().map(|e| e.name).collect();
+    assert_eq!(names, ["kept", "log"]);
+    let old_log = fs.lookup(None, &old, "log").unwrap();
+    assert_eq!(fs.stat(None, &old_log).unwrap().size, 10);
+    assert_eq!(fs.read(None, &old_log, 0, 10), Err(Error::NoHistory));
+    assert_eq!(fs.open_at(&log, first).err(), Some(Error::NoHistory));
+    assert_eq!(fs.versions(&old_log), Err(Error::NoHistory));
+    let versions = fs.versions(&log).unwrap();
+    assert_eq!(versions.len(), 1);
+    assert_eq!(versions[0].size, 60_000);
+    let old_kept = fs.lookup(None, &old, "kept").unwrap();
+    assert_eq!(fs.read(None, &old_kept, 0, 100).unwrap(), b"first line");
+    assert!(fs.versions(&kept).unwrap().len() >= 7);
+    assert!(fs.scrub().unwrap().errors.is_empty());
+
+    // Removed: freed, not kept for the commits that had it.
+    let before = history(&mut fs);
+    with(&mut fs, Durability::Durable, |fs, t| fs.remove(t, &root, "log")).unwrap();
+    assert!(history(&mut fs) - before < 15);
+    assert_eq!(fs.read(None, &log, 0, 10), Err(Error::NotFound));
+    sound(&mut fs).unwrap();
+    assert!(fs.scrub().unwrap().errors.is_empty());
+    // Dropping commits that named its old blocks frees nothing twice.
+    for sequence in fs.commits().unwrap().iter().map(|c| c.sequence).collect::<Vec<_>>() {
+        let _ = fs.drop_commit(sequence);
+        fs.checkpoint().unwrap();
+        sound(&mut fs).unwrap();
+    }
+    let mut fs = Fs::open(fs.into_device(), OpenOptions::default()).unwrap();
+    sound(&mut fs).unwrap();
+    assert!(fs.scrub().unwrap().errors.is_empty());
+}
+
+/// The owner's rules 12p.3 and 12q: versions go oldest first, never the
+/// current one, never a pinned commit, never a version of a never-purge
+/// file; and when nothing is left to drop the write fails.
+#[test]
+fn never_purge_versions_outlive_a_full_pool() {
+    let mut fs = fresh(1200);
+    let root = fs.root();
+    let data = fs.info().data_blocks;
+    let precious = with(&mut fs, Durability::Durable, |fs, t| {
+        let f = fs.create_file_flagged(t, &root, "precious", 12, FileFlags::NEVER_PURGE)?;
+        fs.write(t, &f, 0, &pattern(1, 9000))?;
+        Ok(f)
+    })
+    .unwrap();
+    let first = fs.head();
+    with(&mut fs, Durability::Durable, |fs, t| fs.write(t, &precious, 0, &pattern(2, 9000))).unwrap();
+    let second = fs.head();
+    // A commit in which the file did not change holds no version of its own.
+    file(&mut fs, "other", b"x").unwrap();
+    let third = fs.head();
+    file(&mut fs, "other", b"y").unwrap();
+    assert_eq!(fs.drop_commit(first), Err(Error::NeverPurge));
+    assert_eq!(fs.would_free(first), Err(Error::NeverPurge));
+    // The second commit's version is the head's too.
+    fs.drop_commit(second).unwrap();
+    fs.drop_commit(third).unwrap();
+    fs.checkpoint().unwrap();
+    sound(&mut fs).unwrap();
+
+    // Fill the pool with versions of an ordinary file: they go, oldest
+    // first, and the commit that holds the first version of the marked file
+    // stays, with a pinned one.
+    let size = (data / 6) as usize * BLOCK;
+    file(&mut fs, "f", &pattern(10, size)).unwrap();
+    fs.pin("keep", fs.head()).unwrap();
+    let pinned = fs.head();
+    let mut seen: Vec<u64> = Vec::new();
+    for n in 0..12u64 {
+        let before: Vec<u64> = fs.commits().unwrap().iter().map(|c| c.sequence).collect();
+        match file(&mut fs, "g", &pattern(20 + n, size)) {
+            Ok(_) => {}
+            Err(Error::NoSpace) => break,
+            Err(error) => panic!("round {n}: {error:?}"),
+        }
+        let after: Vec<u64> = fs.commits().unwrap().iter().map(|c| c.sequence).collect();
+        // What went was older than everything droppable that stayed.
+        let gone: Vec<u64> = before.iter().copied().filter(|s| !after.contains(s)).collect();
+        for &dropped in &gone {
+            assert!(dropped != first && dropped != pinned, "commit {dropped} was dropped");
+            assert!(after.iter().all(|&s| s > dropped || s == first || s == pinned), "{dropped} went before an older one: {after:?}");
+        }
+        seen.extend(gone);
+        sound(&mut fs).unwrap();
+    }
+    assert!(!seen.is_empty());
+    let kept: Vec<u64> = fs.commits().unwrap().iter().map(|c| c.sequence).collect();
+    assert!(kept.contains(&first) && kept.contains(&pinned) && kept.contains(&fs.head()));
+    let old = fs.open_at(&precious, first).unwrap();
+    assert_eq!(fs.read(None, &old, 0, 9000).unwrap(), pattern(1, 9000));
+    assert_eq!(fs.read(None, &precious, 0, 9000).unwrap(), pattern(2, 9000));
+
+    // With every version held by a pin or the mark, a write that does not
+    // fit fails, the pool does not, and nothing is lost.
+    let mut refused = false;
+    for n in 0..8u64 {
+        match with(&mut fs, Durability::Durable, |fs, t| fs.write(t, &precious, 0, &pattern(50 + n, size))) {
+            Ok(()) => {}
+            Err(Error::NoSpace) => {
+                refused = true;
+                break;
+            }
+            Err(error) => panic!("{error:?}"),
+        }
+    }
+    assert!(refused);
+    assert!(!fs.info().failed);
+    sound(&mut fs).unwrap();
+    let old = fs.open_at(&precious, first).unwrap();
+    assert_eq!(fs.read(None, &old, 0, 9000).unwrap(), pattern(1, 9000));
+
+    // Retention skips it as well, whatever the clock says.
+    fs.set_retention(Retention::NONE).unwrap();
+    let pass = fs.apply_retention(WallClock::Unconfirmed, 100).unwrap();
+    assert!(!pass.dropped.contains(&first) && pass.left >= 1);
+    assert!(fs.commits().unwrap().iter().any(|c| c.sequence == first));
+
+    // Setting the mark needs WRITE and clearing it ADMIN; either is a change
+    // to the file, and the versions made before keep the mark they had.
+    let mut t = fs.begin();
+    let writer = precious.derive(Rights::READ.with(Rights::WRITE));
+    assert_eq!(fs.set_never_purge(&mut t, &writer, false), Err(Error::Denied));
+    assert_eq!(fs.set_never_purge(&mut t, &precious.derive(Rights::READ), true), Err(Error::Denied));
+    fs.set_never_purge(&mut t, &writer, true).unwrap();
+    assert!(t.is_empty());
+    fs.set_never_purge(&mut t, &precious, false).unwrap();
+    assert_eq!(t.size().0, 1);
+    fs.commit(t, Durability::Durable).unwrap();
+    assert_eq!(fs.stat(None, &precious).unwrap().flags, FileFlags::NONE);
+    assert_eq!(fs.drop_commit(first), Err(Error::NeverPurge));
+    sound(&mut fs).unwrap();
+    let mut fs = Fs::open(fs.into_device(), OpenOptions::default()).unwrap();
+    sound(&mut fs).unwrap();
+}
+
+/// Review of F3, F-9: moving a name must not add rights.
+#[test]
+fn rename_adds_no_rights() {
+    let mut fs = fresh(512);
+    let root = fs.root();
+    file(&mut fs, "placeholder", b"x").unwrap();
+    with(&mut fs, Durability::Durable, |fs, t| {
+        let a = fs.create_dir(t, &root, "a")?;
+        fs.create_dir(t, &root, "b")?;
+        let secret = fs.create_file(t, &a, "secret")?;
+        fs.write(t, &secret, 0, b"private")
+    })
+    .unwrap();
+    let a = fs.lookup(None, &root, "a").unwrap().derive(Rights::REMOVE);
+    let b = fs.lookup(None, &root, "b").unwrap().derive(Rights::CREATE.with(Rights::LOOKUP).with(Rights::READ));
+    let mut t = fs.begin();
+    // The holder of `a` with REMOVE alone cannot read anything there, and
+    // must not gain `b`'s rights over it by moving it.
+    assert_eq!(fs.rename(&mut t, &a, "secret", &b, "mine"), Err(Error::Denied));
+    // Within one directory nothing is added.
+    let both = fs.lookup(None, &root, "a").unwrap().derive(Rights::REMOVE.with(Rights::CREATE));
+    fs.rename(&mut t, &both, "secret", &both, "renamed").unwrap();
+    // Across directories with the rights to match.
+    let wide = fs.lookup(None, &root, "a").unwrap();
+    fs.rename(&mut t, &wide, "renamed", &b, "moved").unwrap();
+    fs.commit(t, Durability::Durable).unwrap();
     sound(&mut fs).unwrap();
 }
 

@@ -1,0 +1,570 @@
+//! The file service of stage F3, on a pool in memory, and the programs that
+//! test it (`docs/filesystem-service.md`). One image for the three, because
+//! every image is a slot of the root task's and it has few to spare
+//! (`abi::boot::MAX_IMAGES`); the argument says which:
+//!
+//! * 0, the service: makes a pool on memory of its own, and answers calls
+//!   on the endpoint in slot 0. The logic is the crate `nacre-files`, which
+//!   runs under `cargo test`; this is the part that cannot: the calls, the
+//!   sessions' buffers and the clock.
+//! * 1, the test: every request a client can make, the owner's rules as a
+//!   client sees them, and the limits.
+//! * 2, a client that is ended in the middle of a transaction.
+#![no_std]
+#![no_main]
+
+extern crate alloc;
+
+use alloc::vec;
+
+use nacre_files::proto::{self, BUFFER, SESSIONS, kind, mark, op, status};
+use nacre_files::service::{Clock, Config, Service};
+use nacre_fs::device::{BLOCK, BlockDevice, DeviceError, DeviceInfo};
+use nacre_fs::{FormatOptions, Fs, Retention, Stamp, WallClock};
+use user::files::{Error as Refused, Session, wiring};
+use user::rights::{READ, SEND, WRITE};
+use user::{
+    BUDGET, Error, Message, NEVER, allocate, call, clock, create_notification, create_reply, delete, derive, guarded, map,
+    println, receive, reply, revoke, send, slots, time, wait_until,
+};
+
+user::program!(main);
+
+fn main(argument: usize) {
+    // What the root task put in the table, before the library hands the
+    // slots to anything else.
+    slots::reserve(wiring::SERVICE);
+    slots::reserve(wiring::CLOCK);
+    match argument {
+        wiring::ROLE_SERVICE => {
+            let error = serve();
+            println!("files: WRONG, the service stopped: {error:?}");
+        }
+        wiring::ROLE_TEST => match test() {
+            Ok(()) => println!("filetest: done"),
+            Err(error) => println!("filetest: WRONG, a request failed: {error:?}"),
+        },
+        _ => {
+            let error = victim();
+            println!("filetest: WRONG, the client to be ended went on: {error:?}");
+        }
+    }
+}
+
+// ---- the service ----
+
+/// Blocks of the pool: 4 MiB.
+const POOL_BLOCKS: u64 = 1024;
+/// Where the pool's memory is mapped, and the sessions' buffers after it,
+/// a megabyte of addresses each.
+const POOL_AT: usize = 0x4000_d000_0000;
+const BUFFERS_AT: usize = 0x4000_e000_0000;
+const BUFFER_SPAN: usize = 1 << 20;
+const PAGE: usize = 4096;
+/// What the service's heap is given at the start: the pool's nodes in
+/// memory, what is committed and not yet written, and the sessions' state.
+const HEAP_BYTES: usize = 12 << 20;
+
+static ZEROS: [u8; BUFFER] = [0; BUFFER];
+
+/// The pool's device: memory this program allocated and mapped, which
+/// nothing else has a capability to. A copy names the same memory.
+#[derive(Clone, Copy)]
+struct RamDevice {
+    base: usize,
+    blocks: u64,
+}
+
+impl RamDevice {
+    fn at(&self, block: u64, length: usize) -> Result<usize, DeviceError> {
+        let whole = length % BLOCK == 0;
+        let end = block.checked_add((length / BLOCK) as u64);
+        match end {
+            Some(end) if whole && end <= self.blocks => Ok(self.base + block as usize * BLOCK),
+            _ => Err(DeviceError::Range),
+        }
+    }
+}
+
+impl BlockDevice for RamDevice {
+    fn info(&self) -> DeviceInfo {
+        DeviceInfo {
+            blocks: self.blocks,
+            atomic_bytes: BLOCK as u32,
+            volatile_cache: false,
+            flush: true,
+            fua: true,
+            read_only: false,
+        }
+    }
+
+    fn read(&mut self, block: u64, buffer: &mut [u8]) -> Result<(), DeviceError> {
+        let from = self.at(block, buffer.len())?;
+        // SAFETY: `at` keeps the range inside the pool's memory, which is
+        // mapped for as long as the program runs and is reached only here.
+        unsafe { core::ptr::copy_nonoverlapping(from as *const u8, buffer.as_mut_ptr(), buffer.len()) };
+        Ok(())
+    }
+
+    fn write(&mut self, block: u64, data: &[u8], _fua: bool) -> Result<(), DeviceError> {
+        let to = self.at(block, data.len())?;
+        // SAFETY: as in `read`.
+        unsafe { core::ptr::copy_nonoverlapping(data.as_ptr(), to as *mut u8, data.len()) };
+        Ok(())
+    }
+
+    fn flush(&mut self) -> Result<(), DeviceError> {
+        Ok(())
+    }
+}
+
+/// The time as the engine wants it. The wall clock counts as confirmed only
+/// when something set it (`TIME_SET`, which a time service holds the right
+/// to): what the machine's own clock said at boot is nobody's word.
+fn now(boot: [u8; 16]) -> Clock {
+    let monotonic = clock();
+    let (wall, seconds) = match time::now(wiring::CLOCK) {
+        Ok(read) => {
+            let seconds = read.seconds() as i64;
+            let confirmed = read.source == time::source::SET;
+            (if confirmed { WallClock::Confirmed(seconds) } else { WallClock::Unconfirmed }, Some(seconds))
+        }
+        Err(_) => (WallClock::Unconfirmed, None),
+    };
+    Clock {
+        monotonic,
+        wall,
+        stamp: Stamp { boot, monotonic, wall: seconds },
+    }
+}
+
+/// A session's buffer as the service holds it, and the client's token.
+#[derive(Clone, Copy)]
+struct Shared {
+    /// The capability the memory is mapped through, and that each client's
+    /// is derived from.
+    memory: u64,
+    at: usize,
+    /// The right to send to an endpoint of the client's that nobody
+    /// receives on: `GONE` once the client has ended (`user::files`).
+    token: Option<u64>,
+}
+
+/// Whether the client behind `token` has ended. A client that is there
+/// answers `TimedOut`: nothing waits on its token, and nothing is delivered.
+fn ended(token: u64) -> bool {
+    send(token, &Message::new(0, [0; 4]), 0) != Err(Error::TimedOut)
+}
+
+impl Shared {
+    /// Takes the buffer back from whoever had it, and clears it.
+    fn reclaim(&mut self) {
+        if let Some(token) = self.token.take() {
+            let _ = delete(token);
+        }
+        // Every capability derived from the service's goes, and with each
+        // the mapping made through it.
+        let _ = revoke(self.memory);
+        // SAFETY: the buffer is this program's own memory, mapped writable
+        // for as long as it runs. The copy is guarded all the same: it is
+        // the one way this program touches memory another may be writing.
+        if let Err(lost) = unsafe { guarded::copy_out(&ZEROS, self.at as *mut u8) } {
+            panic!("the service lost its own memory at {:#x}", lost.address);
+        }
+    }
+}
+
+fn serve() -> Error {
+    match serving() {
+        Ok(never) => match never {},
+        Err(error) => error,
+    }
+}
+
+fn serving() -> Result<core::convert::Infallible, Error> {
+    // Before any thread but this one, and nothing else calls `recover`.
+    guarded::arm()?;
+    let answer = create_reply(BUDGET)?;
+    // Never signalled: waiting on it with a deadline is how the service
+    // holds a request back.
+    let sleep = create_notification(BUDGET)?;
+    let memory = allocate(POOL_BLOCKS as usize)?;
+    map(memory, POOL_AT)?;
+    let mut shared = [Shared { memory: 0, at: 0, token: None }; SESSIONS];
+    for (n, place) in shared.iter_mut().enumerate() {
+        *place = Shared { memory: allocate(BUFFER / PAGE)?, at: BUFFERS_AT + n * BUFFER_SPAN, token: None };
+        map(place.memory, place.at)?;
+    }
+    // The heap in one object: this program has few slots, and they are the
+    // sessions' (`docs/filesystem-service.md`, "Slots").
+    if !user::heap::reserve(HEAP_BYTES) {
+        println!("files: the budget does not pay for a heap of {} KiB in one piece", HEAP_BYTES / 1024);
+    }
+    // Neither identifier is a secret: the times of this start will do.
+    let started = now([0; 16]);
+    let mut boot = [0u8; 16];
+    boot[..8].copy_from_slice(&started.monotonic.to_le_bytes());
+    boot[8..].copy_from_slice(&started.stamp.wall.unwrap_or(0).to_le_bytes());
+    let options = FormatOptions {
+        pool: boot,
+        name: "ram".into(),
+        retention: Retention::DEFAULT,
+        stamp: now(boot).stamp,
+    };
+    let device = RamDevice { base: POOL_AT, blocks: POOL_BLOCKS };
+    let fs = match Fs::format(device, options) {
+        Ok(fs) => fs,
+        Err(error) => {
+            println!("files: WRONG, could not make the pool: {error:?}");
+            return Err(Error::Invalid);
+        }
+    };
+    let mut service = Service::new(fs, Config::F3);
+    let mut private = vec![0u8; BUFFER];
+    println!("files: serving a pool of {} KiB in memory, {SESSIONS} sessions at most", POOL_BLOCKS * 4);
+    loop {
+        // One capability may come with a call: the token, at `OPEN`.
+        let incoming = match receive(wiring::SERVICE, answer, 1, service.next_deadline(clock())) {
+            Ok(incoming) => incoming,
+            Err(Error::TimedOut) => {
+                service.tick(&now(boot));
+                reap(&mut service, &mut shared);
+                continue;
+            }
+            Err(error) => return Err(error),
+        };
+        let (label, words) = (incoming.message.label, incoming.message.words);
+        let came = Some(u64::from(incoming.message.slots[0])).filter(|&slot| slot != u64::from(user::NO_SLOT));
+        let opening = incoming.badge & proto::SESSION_BADGE == 0 && label == op::OPEN;
+        if !incoming.message.called() || !opening {
+            // A capability nobody asked for.
+            if let Some(slot) = came {
+                let _ = delete(slot);
+            }
+        }
+        if !incoming.message.called() {
+            // Nobody waits for an answer: nothing is done.
+            continue;
+        }
+        let plain = |status: u32, words: [u64; 4]| Message::new(status, words);
+        // A grant's capability opens a session and does nothing else.
+        if incoming.badge & proto::SESSION_BADGE == 0 {
+            if label != op::OPEN {
+                let _ = reply(answer, &plain(status::NO_SESSION, [0; 4]));
+                continue;
+            }
+            // A session needs a token, and one that says its client is there.
+            let Some(token) = came.filter(|&token| !ended(token)) else {
+                if let Some(slot) = came {
+                    let _ = delete(slot);
+                }
+                let _ = reply(answer, &plain(status::INVALID, [0; 4]));
+                continue;
+            };
+            // Before a newcomer is refused, the places of clients that have
+            // ended are taken back.
+            if service.sessions() == SESSIONS {
+                reap(&mut service, &mut shared);
+            }
+            let opened = match service.open(incoming.badge, words[0], clock()) {
+                Ok(opened) => opened,
+                Err(status) => {
+                    let _ = delete(token);
+                    let _ = reply(answer, &plain(status, [0; 4]));
+                    continue;
+                }
+            };
+            let place = &mut shared[opened.slot];
+            place.reclaim();
+            place.token = Some(token);
+            let given = derive(wiring::SERVICE, SEND, opened.badge)
+                .and_then(|endpoint| derive(place.memory, READ | WRITE, 0).map(|memory| (endpoint, memory)));
+            let sent = match given {
+                Ok((endpoint, memory)) => {
+                    let message = plain(status::OK, opened.words).with_capabilities(&[endpoint as u16, memory as u16], true);
+                    let sent = reply(answer, &message);
+                    if sent.is_err() {
+                        let _ = delete(endpoint);
+                        let _ = delete(memory);
+                    }
+                    sent
+                }
+                Err(error) => Err(error),
+            };
+            if let Err(error) = sent {
+                // The caller went, or did not take the capabilities (it then
+                // still waits: it is told), or this program ran out of slots.
+                service.close(opened.slot);
+                place.reclaim();
+                if error != Error::Gone {
+                    let _ = reply(answer, &plain(status::FULL, [0; 4]));
+                }
+            }
+            continue;
+        }
+        let Some(slot) = service.session_of(incoming.badge) else {
+            let _ = reply(answer, &plain(status::NO_SESSION, [0; 4]));
+            continue;
+        };
+        let place = &mut shared[slot];
+        let outcome = match proto::input_len(label, words) {
+            None => plain(status::TOO_LARGE, [0; 4]),
+            Some(input) => {
+                // The request's bytes are copied out once, and only the copy
+                // is looked at: the client can change its buffer at any time.
+                // SAFETY: the buffer is the service's own memory, `BUFFER`
+                // bytes mapped at `place.at`; `private` is as long.
+                let copied = unsafe { guarded::copy_in(place.at as *const u8, &mut private[..input]) };
+                if let Err(lost) = copied {
+                    panic!("the service lost its own memory at {:#x}", lost.address);
+                }
+                let wait = service.delay(label, clock());
+                if wait != 0 {
+                    let _ = wait_until(sleep, 0, clock() + wait);
+                }
+                let done = service.request(slot, label, words, &mut private, &now(boot));
+                // SAFETY: as above, written this time.
+                if let Err(lost) = unsafe { guarded::copy_out(&private[..done.out], place.at as *mut u8) } {
+                    panic!("the service lost its own memory at {:#x}", lost.address);
+                }
+                plain(done.status, done.words)
+            }
+        };
+        let closed = label & proto::OP_MASK == op::CLOSE;
+        if closed {
+            place.reclaim();
+        }
+        if reply(answer, &outcome) == Err(Error::Gone) && !closed {
+            // The client went while it was being served: its session goes
+            // with it, and what it had open is aborted.
+            service.close(slot);
+            place.reclaim();
+        }
+    }
+}
+
+/// Closes the sessions of clients that have ended.
+fn reap(service: &mut Service<RamDevice>, shared: &mut [Shared; SESSIONS]) {
+    for (slot, place) in shared.iter_mut().enumerate() {
+        if service.is_open(slot) && place.token.is_none_or(ended) {
+            service.close(slot);
+            place.reclaim();
+        }
+    }
+}
+
+// ---- the test ----
+
+fn expect(what: &str, got: Result<(), Refused>, status: u32) -> bool {
+    if got == Err(Refused::Status(status)) {
+        return true;
+    }
+    println!("filetest: WRONG, {what}: {got:?}");
+    false
+}
+
+fn same(what: &str, got: &[u8], want: &[u8]) -> bool {
+    if got == want {
+        return true;
+    }
+    println!("filetest: WRONG, {what}: read {} bytes that are not the {} written", got.len(), want.len());
+    false
+}
+
+const ROOT: u64 = proto::ROOT_HANDLE;
+
+fn test() -> Result<(), Refused> {
+    let grant = wiring::SERVICE;
+    let mut a = Session::open(grant)?;
+    let mut buffer = [0u8; 256];
+
+    // Files and folders.
+    let docs = a.create(ROOT, 0, "docs", kind::DIR, 0, false)?;
+    let note = a.create(docs, 0, "note", kind::FILE, 0, false)?;
+    a.write(note, 0, 0, b"first words", true)?;
+    let got = a.read(note, 0, 0, &mut buffer)?;
+    let mut fine = same("a read", &buffer[..got], b"first words");
+    a.rename(docs, "note", ROOT, "moved", 0, false)?;
+    let found = a.lookup(ROOT, 0, "moved")?;
+    let got = a.read(found, 0, 6, &mut buffer)?;
+    fine &= same("a read after a rename", &buffer[..got], b"words");
+    fine &= a.stat(found, 0)?.size == 11;
+    let (entries, _) = a.list(ROOT, 0, &mut buffer)?;
+    a.remove(ROOT, 0, "moved", true)?;
+    fine &= expect("a removed name", a.lookup(ROOT, 0, "moved").map(drop), status::NOT_FOUND);
+    // The folder, the file, and what the client that was ended left.
+    if fine && entries == 3 {
+        println!("filetest: created, wrote, read, renamed and removed files");
+    } else {
+        println!("filetest: WRONG, files and folders ({entries} names)");
+    }
+
+    // Transactions, and a checkpoint.
+    let ledger = a.create(ROOT, 0, "ledger", kind::FILE, 0, false)?;
+    a.write(ledger, 0, 0, b"balance 10", false)?;
+    let t = a.begin()?;
+    a.write(ledger, t, 8, b"25", false)?;
+    a.create(ROOT, t, "audit", kind::FILE, 0, false)?;
+    let mut b = Session::open(grant)?;
+    let theirs = b.lookup(ROOT, 0, "ledger")?;
+    let got = b.read(theirs, 0, 0, &mut buffer)?;
+    let mut fine = same("a read beside an open transaction", &buffer[..got], b"balance 10");
+    let landed = a.commit(t, false)?;
+    let got = b.read(theirs, 0, 0, &mut buffer)?;
+    fine &= same("a read after the commit", &buffer[..got], b"balance 25");
+    let durable = a.sync_to(landed)?;
+    fine &= durable.commit >= landed.commit && durable.generation == landed.generation;
+    let t = a.begin()?;
+    a.create(ROOT, t, "ghost", kind::FILE, 0, false)?;
+    a.abort(t)?;
+    fine &= expect("a name made in an aborted transaction", a.lookup(ROOT, 0, "ghost").map(drop), status::NOT_FOUND);
+    fine &= expect("a transaction used after its end", a.commit(t, false).map(drop), status::ABORTED);
+    if fine {
+        println!("filetest: a transaction landed whole, an aborted one left nothing, and a checkpoint made it durable");
+    }
+
+    // History: an older version of a file, and a folder as it was.
+    let first = a.write(ledger, 0, 0, b"version one", true)?;
+    a.write(ledger, 0, 0, b"version two", true)?;
+    a.rename(ROOT, "ledger", docs, "ledger", 0, true)?;
+    let then = a.open_at(ledger, first.commit)?;
+    let got = a.read(then, 0, 0, &mut buffer)?;
+    let mut fine = same("an older version", &buffer[..got], b"version one");
+    fine &= expect("a write to the past", a.write(then, 0, 0, b"x", false).map(drop), status::DENIED);
+    let mut versions = [[0u64; 3]; 8];
+    fine &= a.versions(ledger, &mut versions)? >= 2;
+    let docs_then = a.open_at(docs, first.commit)?;
+    let (before, _) = a.list(docs_then, 0, &mut buffer)?;
+    let (after, _) = a.list(docs, 0, &mut buffer)?;
+    if fine && (before, after) == (0, 1) {
+        println!("filetest: read an older version of a file that had moved, and a folder as it was");
+    } else {
+        println!("filetest: WRONG, history ({before} names then, {after} now)");
+    }
+
+    // The two marks.
+    let log = a.create(ROOT, 0, "log", kind::FILE, mark::NO_HISTORY, false)?;
+    let deed = a.create(ROOT, 0, "deed", kind::FILE, mark::NEVER_PURGE, false)?;
+    let old = a.write(log, 0, 0, b"line one", true)?;
+    a.write(deed, 0, 0, b"the deed", true)?;
+    a.write(log, 0, 0, b"line two", true)?;
+    let root_then = a.open_at(ROOT, old.commit)?;
+    let log_then = a.lookup(root_then, 0, "log")?;
+    let mut fine = expect("the past of a file without history", a.read(log_then, 0, 0, &mut buffer).map(drop), status::NO_HISTORY);
+    fine &= a.stat(log_then, 0)?.size == 8;
+    let got = a.read(log, 0, 0, &mut buffer)?;
+    fine &= same("a file without history", &buffer[..got], b"line two");
+    fine &= a.versions(log, &mut versions)? == 1;
+    fine &= a.stat(deed, 0)?.marks == mark::NEVER_PURGE && a.stat(log, 0)?.marks == mark::NO_HISTORY;
+    a.set_never_purge(deed, 0, false, false)?;
+    fine &= a.stat(deed, 0)?.marks == 0;
+    let kept = a.commits(ROOT)?;
+    let (dropped, _, _) = a.retain(ROOT, 10)?;
+    fine &= a.commits(ROOT)? == kept - dropped;
+    if fine {
+        println!("filetest: a file without history kept only what it holds now; the never-purge mark was set and cleared; a retention pass ran");
+    }
+    for handle in [then, docs_then, root_then, log_then] {
+        a.release(handle)?;
+    }
+
+    // A file removed while another program has it open.
+    let report = a.create(ROOT, 0, "report", kind::FILE, 0, false)?;
+    let said = a.write(report, 0, 0, b"what it said", true)?;
+    b.remove(ROOT, 0, "report", true)?;
+    let mut fine = expect("a read of a removed file", a.read(report, 0, 0, &mut buffer).map(drop), status::REMOVED);
+    fine &= expect("a write to a removed file", a.write(report, 0, 0, b"x", false).map(drop), status::REMOVED);
+    let then = a.open_at(report, said.commit)?;
+    let got = a.read(then, 0, 0, &mut buffer)?;
+    fine &= same("the history of a removed file", &buffer[..got], b"what it said");
+    if fine {
+        println!("filetest: a file removed under an open handle answered REMOVED, and its history still read");
+    }
+
+    // The client the root task ended: what it had committed is here, what
+    // it had open is not, and the service answers.
+    let kept = a.lookup(ROOT, 0, "victim-kept")?;
+    let got = a.read(kept, 0, 0, &mut buffer)?;
+    let mut fine = same("what the ended client committed", &buffer[..got], b"committed before the end");
+    fine &= expect("what the ended client had open", a.lookup(ROOT, 0, "victim-lost").map(drop), status::NOT_FOUND);
+    if fine {
+        println!("filetest: the service outlived a client ended in a transaction, and nothing of that transaction landed");
+    }
+
+    // A caller that gives up while it is served: the answer finds nobody,
+    // and the service closes the session and goes on.
+    let mut gone = false;
+    for _ in 0..20 {
+        // The create makes a checkpoint, so the write that follows is held
+        // back for the gap between checkpoints: longer than its deadline.
+        let scratch = b.create(ROOT, 0, "scratch", kind::FILE, 0, true)?;
+        b.deadline = clock() + 2_000_000;
+        let hurried = b.write(scratch, 0, 0, b"x", true);
+        b.deadline = NEVER;
+        if hurried == Err(Refused::Call(Error::TimedOut)) {
+            // Unless the call was late before it was made, the service was
+            // serving it, and its answer found nobody.
+            gone = matches!(b.info(), Err(Refused::Status(status::NO_SESSION) | Refused::Gone));
+            if gone {
+                break;
+            }
+        }
+        b.remove(ROOT, 0, "scratch", false)?;
+    }
+    if gone && a.info().is_ok() {
+        println!("filetest: a caller that gave up while it was served lost its session, and the service went on");
+    } else if !gone {
+        println!("filetest: WRONG, no call timed out while it was served");
+    }
+    let _ = b.close();
+
+    // Sessions are counted.
+    let mut more = [const { None }; SESSIONS];
+    let mut open = 1;
+    let mut refused = None;
+    for place in more.iter_mut() {
+        match Session::open(grant) {
+            Ok(session) => {
+                *place = Some(session);
+                open += 1;
+            }
+            Err(error) => {
+                refused = Some(error);
+                break;
+            }
+        }
+    }
+    let still = more.iter_mut().flatten().all(|session| session.info().is_ok()) && a.info().is_ok();
+    if open == SESSIONS && refused == Some(Refused::Status(status::FULL)) && still {
+        println!("filetest: {open} sessions open, and one more was refused");
+    } else {
+        println!("filetest: WRONG, {open} sessions open and then {refused:?}");
+    }
+    for session in more.into_iter().flatten() {
+        session.close()?;
+    }
+    // A place given up can be taken again.
+    Session::open(grant)?.close()?;
+    a.close()
+}
+
+/// Opens a session, commits one file, leaves a transaction open with
+/// another, says so, and then writes without end: the root task ends it.
+fn victim() -> Refused {
+    let run = || -> Result<core::convert::Infallible, Refused> {
+        let mut session = Session::open(wiring::SERVICE)?;
+        let kept = session.create(ROOT, 0, "victim-kept", kind::FILE, 0, false)?;
+        session.write(kept, 0, 0, b"committed before the end", true)?;
+        let t = session.begin()?;
+        let lost = session.create(ROOT, t, "victim-lost", kind::FILE, 0, false)?;
+        session.write(lost, t, 0, b"never committed", false)?;
+        call(wiring::REPORT, &Message::new(wiring::READY, [0; 4]), 0, NEVER).map_err(Refused::Call)?;
+        loop {
+            session.write(lost, t, 0, b"never committed", false)?;
+        }
+    };
+    match run() {
+        Ok(never) => match never {},
+        Err(error) => error,
+    }
+}

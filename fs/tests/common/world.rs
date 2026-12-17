@@ -57,6 +57,8 @@ fn offset() -> impl Strategy<Value = u64> {
 fn op() -> impl Strategy<Value = Op> {
     prop_oneof![
         6 => (path(), name(), prop::sample::select(vec![12u8, 13, 17])).prop_map(|(dir, name, shift)| Op::CreateFile { dir, name, shift }),
+        2 => (path(), name(), prop::sample::select(vec![12u8, 13]), 0u8..5).prop_map(|(dir, name, shift, flags)| Op::CreateFlagged { dir, name, shift, flags: FileFlags(flags) }),
+        1 => (path(), any::<bool>()).prop_map(|(path, on)| Op::SetNeverPurge { path, on }),
         4 => (path(), name()).prop_map(|(dir, name)| Op::Mkdir { dir, name }),
         3 => (path(), name()).prop_map(|(dir, name)| Op::Remove { dir, name }),
         3 => (path(), name(), path(), name()).prop_map(|(from, name, to, to_name)| Op::Rename { from, name, to, to_name }),
@@ -101,7 +103,14 @@ pub fn guided(view: &Model, (kind, a, b, size, seed): Guided) -> Op {
         _ => size as usize % 400_000,
     };
     match (kind % 16, file) {
+        (0 | 1, _) | (_, None) if (seed >> 8) % 3 == 0 => Op::CreateFlagged {
+            dir,
+            name: format!("f{}", b % 12),
+            shift: [12, 13, 17][seed as usize % 3],
+            flags: FileFlags(1 + (seed >> 12) as u8 % 3),
+        },
         (0 | 1, _) | (_, None) => Op::CreateFile { dir, name: format!("f{}", b % 12), shift: [12, 13, 17][seed as usize % 3] },
+        (3, Some(path)) if seed % 4 == 0 => Op::SetNeverPurge { path, on: seed & 16 != 0 },
         (2, _) if dir.matches('/').count() < 2 => Op::Mkdir { dir, name: format!("d{}", b % 3) },
         (3, Some(path)) => Op::SetAttr { path, name: format!("big.{}", a % 5), value: Some(pattern(seed, 2000 + size as usize % 2097)) },
         (2..=7, Some(path)) => Op::Write { path, offset: (seed % 300_000) & !(seed >> 60 & 0xfff), data: pattern(seed, length) },
@@ -233,6 +242,7 @@ impl<D: Probe> World<D> {
         let newest = self.model.commits.keys().next_back().copied();
         for gone in self.model.commits.keys().copied().filter(|s| !kept.contains(s)).collect::<Vec<_>>() {
             prop_assert!(!pinned.contains(&gone) && Some(gone) != newest, "commit {} was dropped", gone);
+            prop_assert!(!self.model.holds_never_purge(gone), "commit {} held a never-purge version and was dropped", gone);
             self.model.commits.remove(&gone);
         }
         // A transaction that changed nothing has nothing to replay: it read
@@ -374,6 +384,9 @@ impl<D: Probe> World<D> {
                 if held {
                     prop_assert_eq!(result, Err(Error::Pinned));
                     prop_assert_eq!(promised, Err(Error::Pinned));
+                } else if self.model.holds_never_purge(sequence) {
+                    prop_assert_eq!(result, Err(Error::NeverPurge));
+                    prop_assert_eq!(promised, Err(Error::NeverPurge));
                 } else {
                     let freed = result.map_err(|e| fail(format!("drop: {e:?}")))?;
                     prop_assert_eq!(promised, Ok(freed));
@@ -421,6 +434,13 @@ impl<D: Probe> World<D> {
                 let at = self.fs().open_at(&root, new).unwrap();
                 for entry in self.fs().list(None, &at, None, 8).unwrap() {
                     let handle = self.fs().lookup(None, &at, &entry.name).unwrap();
+                    if self.fs().stat(None, &handle).unwrap().flags.has(FileFlags::NO_HISTORY) {
+                        // No history to list from an older commit, and none
+                        // to open.
+                        prop_assert_eq!(self.fs().versions(&handle), Err(Error::NoHistory));
+                        prop_assert_eq!(self.fs().open_at(&handle, new).err(), Some(Error::NoHistory));
+                        continue;
+                    }
                     let versions = self.fs().versions(&handle).map_err(|e| fail(format!("versions: {e:?}")))?;
                     prop_assert!(!versions.is_empty());
                     prop_assert_eq!(versions[0].commit, Some(new));
@@ -468,6 +488,7 @@ fn by_id<D: BlockDevice>(fs: &mut Fs<D>, sequence: u64) -> BTreeMap<u64, (model:
                         links: stat.links,
                         created: stat.created,
                         changed: stat.changed,
+                        flags: stat.flags,
                     },
                     bytes: Vec::new(),
                     attrs: fs.attrs(None, &handle).unwrap().into_iter().collect(),

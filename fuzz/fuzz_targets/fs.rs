@@ -13,7 +13,7 @@ use libfuzzer_sys::fuzz_target;
 use nacre_fs::device::BLOCK;
 use nacre_fs::format::{self, CommitRecord, DATA_FIRST, Geometry, Label, NodeImage, ObjectRecord, Pointer, RootRecord, SLOTS, VolumeRecord};
 use nacre_fs::model::observe;
-use nacre_fs::{Durability, Error, ExportSink, FormatOptions, Fs, LiveRun, MemDevice, OpenOptions, Retention, Stamp};
+use nacre_fs::{Durability, Error, ExportSink, FormatOptions, Fs, LiveRun, MemDevice, OpenOptions, Retention, Stamp, WallClock};
 
 struct Base {
     image: Vec<u8>,
@@ -127,7 +127,7 @@ fn exercise(image: Vec<u8>, verify: bool, write: bool, patched: bool) {
     let _ = fs.commit(t, Durability::Durable);
     let _ = fs.unpin("pin");
     let _ = fs.drop_commit(3);
-    let _ = fs.apply_retention(1 << 40);
+    let _ = fs.apply_retention(WallClock::Confirmed(1 << 40), 50);
     let _ = fs.checkpoint();
     let _ = fs.check();
     let _ = Fs::open(fs.into_device(), options).map(|mut fs| fs.check());

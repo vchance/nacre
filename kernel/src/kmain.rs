@@ -35,7 +35,7 @@ mod programs {
     pub const IMAGES: [(&str, &[u8]); 1] = [("scale", program!("scale"))];
     /// The tests' programs.
     #[cfg(not(any(feature = "shell", feature = "scale")))]
-    pub const IMAGES: [(&str, &[u8]); 16] = [
+    pub const IMAGES: [(&str, &[u8]); 17] = [
         ("producer", program!("producer")),
         ("consumer", program!("consumer")),
         ("spinner", program!("spinner")),
@@ -52,6 +52,9 @@ mod programs {
         ("stubborn", program!("stubborn")),
         ("random", program!("random")),
         ("large", program!("large")),
+        // The file service, its test and the client the test ends, by
+        // their argument (docs/filesystem-service.md).
+        ("files", program!("files")),
     ];
     /// The console, the shell and what it can run (docs/terminal.md). The
     /// root task starts the shell when there is one.

@@ -7,6 +7,16 @@ meaning of an argument, a result or a status bumps the major version; one that
 adds a call or a feature bit bumps the minor version. `call::VERSION` reports
 both. Call numbers are never reused.
 
+## 3.6, a note (2026-12-17): seventeen images
+
+`boot::MAX_IMAGES` is 17, from 16 (owner, 2026-12-17): the test kernel
+carries the file service's image, `files` (`docs/filesystem-service.md`).
+Nothing a call takes or answers changes, so the version does not: the boot
+information lists as many images as the kernel has, as before, and a root
+task built for 16 reads a kernel that has 16 or fewer. A root task has one
+slot fewer for what it makes when the kernel has 17: the test kernel's
+needs nine at most and has ten once it has given up the boot seed.
+
 ## 3.6 (2026-12-16): unmap notices and recoverable faults
 
 Why: a service maps memory its client pays for, and the memory goes when the

@@ -252,7 +252,7 @@ The kernel starts one program, `root` (`user/src/bin/root.rs`), with
 
 The information is little-endian words: `MAGIC`; the address of a kernel
 function, for the intruder test; the number of images; then for each, its name
-(two words), its length in bytes and its slot. At most 16 images, each of any
+(two words), its length in bytes and its slot. At most 17 images, each of any
 size (one memory object; `user::boot` keeps 1 GiB of addresses for each).
 Root has no console capability: `WRITE` needs none.
 Endpoints, notifications, reply objects and memory it makes from its budget.

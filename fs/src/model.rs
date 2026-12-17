@@ -20,7 +20,7 @@ use crate::Error;
 use crate::device::BlockDevice;
 use crate::format::{ATTR_MAX, FILE_MAX, Kind, name_ok};
 use crate::fs::{Fs, Txn};
-use crate::ops::{Handle, READ_MAX};
+use crate::ops::{FileFlags, Handle, READ_MAX};
 
 /// An object of the model.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -37,6 +37,8 @@ pub enum Object {
         created: u64,
         /// The commit that last changed it.
         changed: u64,
+        /// Its marks.
+        flags: FileFlags,
     },
     /// A directory.
     Dir {
@@ -64,6 +66,24 @@ pub enum Op {
         name: String,
         /// The chunk shift.
         shift: u8,
+    },
+    /// Create a file with marks.
+    CreateFlagged {
+        /// The directory.
+        dir: String,
+        /// The new name.
+        name: String,
+        /// The chunk shift.
+        shift: u8,
+        /// The marks.
+        flags: FileFlags,
+    },
+    /// Set or clear a file's never-purge mark.
+    SetNeverPurge {
+        /// The file.
+        path: String,
+        /// Whether it is marked.
+        on: bool,
     },
     /// Create a directory.
     Mkdir {
@@ -179,6 +199,8 @@ pub struct Facts {
     pub created: u64,
     /// The commit that last changed it.
     pub changed: u64,
+    /// A file's marks.
+    pub flags: FileFlags,
 }
 
 /// What an operation answers.
@@ -258,6 +280,7 @@ fn facts(object: &Object) -> Facts {
             links,
             created,
             changed,
+            flags,
             ..
         } => Facts {
             kind: Kind::File,
@@ -265,6 +288,7 @@ fn facts(object: &Object) -> Facts {
             links: *links,
             created: *created,
             changed: *changed,
+            flags: *flags,
         },
         Object::Dir { created, changed, .. } => Facts {
             kind: Kind::Dir,
@@ -272,6 +296,7 @@ fn facts(object: &Object) -> Facts {
             links: 1,
             created: *created,
             changed: *changed,
+            flags: FileFlags::NONE,
         },
     }
 }
@@ -304,7 +329,39 @@ pub fn tree_of(objects: &Objects) -> BTreeMap<String, Entry> {
     out
 }
 
+/// The tree of a kept commit that is read as history, by path: as
+/// [`tree_of`], but a file that keeps no history has no content there (a
+/// read of it answers `NoHistory`). Its name, size and attributes are still
+/// what they were.
+pub fn history_tree_of(objects: &Objects) -> BTreeMap<String, Entry> {
+    let mut tree = tree_of(objects);
+    for entry in tree.values_mut() {
+        if entry.facts.flags.has(FileFlags::NO_HISTORY) {
+            entry.bytes = Vec::new();
+        }
+    }
+    tree
+}
+
 impl Model {
+    /// Whether the kept commit `sequence` alone holds a version of a
+    /// never-purge file: one newer than the kept commit before it, that the
+    /// kept commit after it (or the head, if none is) does not have. Such a
+    /// commit is never dropped.
+    pub fn holds_never_purge(&self, sequence: u64) -> bool {
+        let Some(mine) = self.commits.get(&sequence) else {
+            return false;
+        };
+        let before = self.commits.range(..sequence).next_back().map_or(0, |(&s, _)| s);
+        let after = self.commits.range(sequence + 1..).next().map_or(&self.objects, |(_, objects)| objects);
+        mine.iter().any(|(id, object)| match object {
+            Object::File { flags, changed, .. } if flags.has(FileFlags::NEVER_PURGE) && *changed > before => {
+                !matches!(after.get(id), Some(Object::File { changed: then, .. }) if then == changed)
+            }
+            _ => false,
+        })
+    }
+
     /// A new volume as `Fs::format` leaves it: an empty root directory, one
     /// commit, sequence 1.
     pub fn new() -> Self {
@@ -413,7 +470,33 @@ impl Model {
                 links: 1,
                 created: stamp,
                 changed: stamp,
+                flags: FileFlags::NONE,
             }),
+            Op::CreateFlagged { dir, name, flags, .. } => {
+                self.dir(dir)?;
+                if flags.0 & !FileFlags::ALL.0 != 0 {
+                    return Err(Error::InvalidArgument);
+                }
+                self.create(dir, name, |_, stamp| Object::File {
+                    bytes: Vec::new(),
+                    attrs: BTreeMap::new(),
+                    links: 1,
+                    created: stamp,
+                    changed: stamp,
+                    flags: *flags,
+                })
+            }
+            Op::SetNeverPurge { path, on } => {
+                let id = resolve(&self.objects, path)?;
+                let Some(Object::File { flags, changed, .. }) = self.objects.get_mut(&id) else {
+                    return Err(Error::IsDir);
+                };
+                if flags.has(FileFlags::NEVER_PURGE) != *on {
+                    flags.0 ^= FileFlags::NEVER_PURGE.0;
+                    *changed = stamp;
+                }
+                Ok(Answer::Done)
+            }
             Op::Mkdir { dir, name } => self.create(dir, name, |parent, stamp| Object::Dir {
                 entries: BTreeMap::new(),
                 attrs: BTreeMap::new(),
@@ -594,6 +677,14 @@ impl Op {
                 let dir = at(fs, txn, root, dir)?;
                 fs.create_file_with(txn, &dir, name, *shift).map(|_| Answer::Done)
             }
+            Op::CreateFlagged { dir, name, shift, flags } => {
+                let dir = at(fs, txn, root, dir)?;
+                fs.create_file_flagged(txn, &dir, name, *shift, *flags).map(|_| Answer::Done)
+            }
+            Op::SetNeverPurge { path, on } => {
+                let file = at(fs, txn, root, path)?;
+                fs.set_never_purge(txn, &file, *on).map(|_| Answer::Done)
+            }
             Op::Mkdir { dir, name } => {
                 let dir = at(fs, txn, root, dir)?;
                 fs.create_dir(txn, &dir, name).map(|_| Answer::Done)
@@ -646,6 +737,7 @@ impl Op {
                     links: stat.links,
                     created: stat.created,
                     changed: stat.changed,
+                    flags: stat.flags,
                 }))
             }
             Op::GetAttr { path, name } => {
@@ -664,7 +756,14 @@ pub fn observe<D: BlockDevice>(fs: &mut Fs<D>, root: &Handle) -> Result<BTreeMap
     while let Some((handle, path)) = stack.pop() {
         let stat = fs.stat(None, &handle)?;
         let mut bytes = Vec::new();
-        if stat.kind == Kind::File {
+        if stat.kind == Kind::File && stat.flags.has(FileFlags::NO_HISTORY) && handle.commit().is_some() {
+            // Only the current content exists: an older commit must say so.
+            match fs.read(None, &handle, 0, 1) {
+                Err(Error::NoHistory) => {}
+                Ok(_) => return Err(Error::Corrupt("a file without history was read from an older commit")),
+                Err(error) => return Err(error),
+            }
+        } else if stat.kind == Kind::File {
             while (bytes.len() as u64) < stat.size {
                 let more = fs.read(None, &handle, bytes.len() as u64, READ_MAX)?;
                 if more.is_empty() {
@@ -694,6 +793,7 @@ pub fn observe<D: BlockDevice>(fs: &mut Fs<D>, root: &Handle) -> Result<BTreeMap
                     links: stat.links,
                     created: stat.created,
                     changed: stat.changed,
+                    flags: stat.flags,
                 },
                 bytes,
                 attrs: fs.attrs(None, &handle)?.into_iter().collect(),
