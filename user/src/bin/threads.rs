@@ -7,8 +7,9 @@
 //! exits with it still running: the program, and with it that thread, must be
 //! ended, and its memory freed only once the thread has stopped.
 //!
-//! In between it runs the tests of priorities (`user::priority`) and of CPU
-//! budgets (`user::reserve`).
+//! In between it runs the tests of priorities (`user::priority`), of CPU
+//! budgets (`user::reserve`) and of unmap notices and recoverable faults
+//! (`user::recover`).
 //!
 //! It does not use the heap, whose lock a thread preempted inside would keep
 //! the others waiting for.
@@ -175,6 +176,7 @@ fn main(_: usize) {
     user::priority::run();
     user::reserve::run();
     user::latency::run();
+    user::recover::run();
 
     let Ok(never) = create_notification(BUDGET) else {
         println!("threads: WRONG, could not make a notification");

@@ -689,6 +689,16 @@ impl<A: Arch> Objects<A> {
     }
 
     /// A generation no object of any place has had lately, never 0.
+    ///
+    /// "Lately" is 2^32 objects. A capability's id is checked while the
+    /// capability holds its object, so the wrap never mattered to one. An
+    /// unmap notice names its notification weakly for as long as the
+    /// mapping lives (`records::Record::notice`): after 2^32 more objects
+    /// have been made, a notification in the same place could have the
+    /// generation again and be signalled in the old one's stead, one bit
+    /// for hours of work (`docs/review-recover-3-6.md`, R-10). Nothing is
+    /// done about it; a wider generation in the record is the fix if it
+    /// comes to matter.
     fn new_generation(&self) -> u32 {
         loop {
             let generation = self.next_generation.fetch_add(1, Relaxed);

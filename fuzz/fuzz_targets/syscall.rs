@@ -8,7 +8,9 @@
 //! (the random number generator and the wall clock), so calls get past the first
 //! checks; device interrupts arrive between calls, and programs fault. Some
 //! have fault handlers, whose faults queue, are received and are answered,
-//! well or badly. Budgets
+//! well or badly; some set a recovery range (`RECOVER`) around where they
+//! fault, and run on. Mappings are made with unmap notices, which whatever
+//! removes them signals. Budgets
 //! are split and destroyed, a step at a time, with other calls between. A
 //! process
 //! that blocks is skipped until a call by another wakes it, or the clock
@@ -23,7 +25,7 @@
 //! Run with `cargo +nightly fuzz run syscall` from the repository root.
 #![no_main]
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use libfuzzer_sys::arbitrary::Unstructured;
@@ -102,6 +104,12 @@ struct Driver {
     processes: Vec<usize>,
     /// The one whose call is being made.
     caller: Rc<Cell<usize>>,
+    /// The finished mappings with an unmap notice at the last check: the
+    /// domain, the address, the notification and the bits.
+    notices: RefCell<Vec<(usize, usize, ObjectId, u64)>>,
+    /// The second result word of every thread woken since the last check:
+    /// the bits a waiter was handed are among them.
+    woken_words: Cell<u64>,
 }
 
 impl Driver {
@@ -125,6 +133,8 @@ impl Driver {
             kernel_frames: 0,
             processes: Vec::new(),
             caller: Rc::new(Cell::new(0)),
+            notices: RefCell::new(Vec::new()),
+            woken_words: Cell::new(0),
         };
         // Few mapping records a page, so that pages of them come and go and
         // a full one is common. Set before the first record is made.
@@ -198,6 +208,7 @@ impl Driver {
             } => Some(args[2]),
             _ => None,
         };
+        let faulted = matches!(event, Event::Fault(_));
         let mut answer = None;
         // The registers a fault is taken with.
         let context = FakeContext {
@@ -209,6 +220,8 @@ impl Driver {
         let id = self.scheduler.id(p);
         self.caller.set(p);
         match self.scheduler.finish(id, context, event, 0) {
+            // A fault its domain recovers from is answered nothing.
+            After::Continue(context) if faulted => answer = context.result,
             After::Continue(context) => answer = Some(context.result.expect("answered")),
             After::Switch(run) => {
                 assert!(self.scheduler.park(self.scheduler.id(p)).is_none());
@@ -244,6 +257,9 @@ impl Driver {
             return;
         };
         assert!(result[0] <= status::NOT_ADMITTED, "woken with status {}", result[0]);
+        if result[0] == status::OK {
+            self.woken_words.set(self.woken_words.get() | result[1]);
+        }
     }
 
     fn collect(&mut self) {
@@ -557,17 +573,67 @@ impl Driver {
             call::INTERRUPT_ACK => {
                 args[0] = self.held(p, Kind::Interrupt, seed).unwrap_or(args[0]);
             }
-            call::MAP if seed & 1 == 0 => {
-                args[0] = self.held(p, Kind::DeviceMemory, seed >> 8).unwrap_or(args[0]);
-                args[1] = USER_BASE as u64 + (args[1] % 64) * 4096;
+            call::MAP => {
+                if seed & 1 == 0 {
+                    args[0] = self.held(p, Kind::DeviceMemory, seed >> 8).unwrap_or(args[0]);
+                    args[1] = USER_BASE as u64 + (args[1] % 64) * 4096;
+                }
+                // An unmap notice: a notification it holds, mostly, and a
+                // few bits, a badge's or not.
+                if seed & 6 != 0 {
+                    args[2] = self.held(p, Kind::Notification, seed >> 16).unwrap_or(args[2]);
+                    args[3] = [1, 4, 1 << 63, args[3]][(seed >> 24) as usize % 4];
+                }
+            }
+            // A range around where the faults of `event` are taken, or
+            // beside it, a place to go on at, and now and then none.
+            call::RECOVER => {
+                let base = USER_BASE as u64;
+                args[0] = base + [0, 0x40, 0x41, 0x80][seed as usize % 4];
+                args[1] = args[0] + [1, 0x40, 0x1000, 0][(seed >> 8) as usize % 4];
+                args[2] = [base + 0x80, base, args[2]][(seed >> 16) as usize % 3];
+                if seed & 7 << 24 == 0 {
+                    args[..3].fill(0);
+                }
             }
             _ => {}
         }
     }
 
+    /// The oracle for unmap notices (`docs/ipc.md` 4.15): a finished mapping
+    /// with a notice that was there at the last check and is not now has
+    /// been removed, by whatever it was, and its bits were given: they are
+    /// pending in its notification, or a waiter was woken with them. A
+    /// notification that has itself gone is owed nothing. (No `WAIT` runs
+    /// between two checks beside a removal: a wait is a whole operation,
+    /// and is not among the calls made in an `ALLOCATE` window.)
+    fn check_notices(&self) {
+        let mut now = Vec::new();
+        for d in 0..MAX_DOMAINS {
+            for (address, notice, bits) in self.scheduler.notices(d) {
+                now.push((d, address, notice, bits));
+            }
+        }
+        let woken = self.woken_words.replace(0);
+        for gone in self.notices.borrow().iter().filter(|was| !now.contains(was)) {
+            let &(d, address, notice, bits) = gone;
+            if self.scheduler.global().objects.get(notice).is_none() {
+                continue;
+            }
+            let pending = self.scheduler.notification_bits(notice);
+            assert!(
+                bits & !(pending | woken) == 0,
+                "the mapping at {address:#x} of domain {d} went without its notice: \
+                 bits {bits:#x}, pending {pending:#x}, woken with {woken:#x}"
+            );
+        }
+        *self.notices.borrow_mut() = now;
+    }
+
     /// What `Rig::check` of the unit tests checks.
     fn check(&self) {
         self.scheduler.check_waits();
+        self.check_notices();
         // Charged for an `ALLOCATE` in progress, not yet taken.
         let ahead = self.scheduler.charged_ahead();
         let global = self.scheduler.global();
@@ -704,7 +770,9 @@ fuzz_target!(|data: &[u8]| {
             201..=220 => 39 + (number as u64 - 201) % 4,
             // The two calls on a context's budget (43 and 44), likewise.
             221..=228 => 43 + (number as u64 - 221) % 2,
-            229..=249 => 1000 + number as u64,
+            // `RECOVER` (56), likewise.
+            229..=232 => call::RECOVER,
+            233..=249 => 1000 + number as u64,
             _ => u64::MAX,
         };
         // The calls on domains get nowhere with random slots: often name a

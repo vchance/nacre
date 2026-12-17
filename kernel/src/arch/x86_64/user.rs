@@ -80,6 +80,11 @@ impl Context {
         }
     }
 
+    /// Sets the first argument register, rdi, and nothing else.
+    pub fn set_argument(&mut self, value: u64) {
+        self.frame.registers[Frame::RDI] = value;
+    }
+
     pub fn instruction_pointer(&self) -> u64 {
         self.frame.rip
     }

@@ -10,10 +10,12 @@ use core::fmt;
 
 pub mod boot;
 pub mod entropy;
+pub mod guarded;
 pub mod heap;
 pub mod link;
 pub mod latency;
 pub mod priority;
+pub mod recover;
 pub mod reserve;
 pub mod slots;
 pub mod spawn;
@@ -611,6 +613,54 @@ pub fn check_version() {
 /// Maps a memory object at `address`, writable if the capability allows it.
 pub fn map(memory: u64, address: usize) -> Result<(), Error> {
     syscall(call::MAP, [memory, address as u64, 0, 0]).map(drop)
+}
+
+/// Whether the kernel has unmap notices and `RECOVER` (`feature::RECOVERY`),
+/// asked once. A kernel without them would take the two words of
+/// `map_with_notice` for nothing, map, and never tell.
+pub fn has_recovery() -> bool {
+    use core::sync::atomic::{AtomicU8, Ordering::Relaxed};
+    static KNOWN: AtomicU8 = AtomicU8::new(0);
+    match KNOWN.load(Relaxed) {
+        0 => {
+            let has = version().features & abi::feature::RECOVERY != 0;
+            KNOWN.store(if has { 1 } else { 2 }, Relaxed);
+            has
+        }
+        known => known == 1,
+    }
+}
+
+/// As `map`, with an unmap notice (`docs/ipc.md` 4.15): the kernel sets
+/// `bits`, which must not be zero, in `notification` when the mapping has
+/// been removed, whoever removed it: a `revoke` by whoever the memory came
+/// from, the end of the budget that paid for it, and this program's own
+/// `delete` of `memory` too. So after `delete(memory)` has returned the bits
+/// are there, whatever else was going on, and a program takes them without
+/// waiting before it uses them for another mapping. A thread that reads the
+/// mapping as it goes faults before the notice is there: see `guarded`.
+///
+/// The capability to the notification needs the right to signal those
+/// bits, when this is called; a mapping keeps its one notice if the right
+/// is taken away later. Make the notification from this program's own
+/// budget: the kernel names it without holding it, and one that went first,
+/// with a client's budget for instance, is not signalled.
+///
+/// `Invalid` with no bits, and on a kernel that has no notices.
+pub fn map_with_notice(memory: u64, address: usize, notification: u64, bits: u64) -> Result<(), Error> {
+    if bits == 0 || !has_recovery() {
+        return Err(Error::Invalid);
+    }
+    syscall(call::MAP, [memory, address as u64, notification, bits]).map(drop)
+}
+
+/// Sets this program's recovery range, of which it has one: a thread that
+/// takes a fault reading or writing memory while it runs code in
+/// `start..end` goes on at `resume`, with the address it could not reach in
+/// its first argument register, in place of ending the program. All three
+/// zero removes the range. Programs use `guarded`, which owns the range.
+pub fn recover(start: usize, end: usize, resume: usize) -> Result<(), Error> {
+    syscall(call::RECOVER, [start as u64, end as u64, resume as u64, 0]).map(drop)
 }
 
 /// Deletes every capability derived from the one in `slot`, and returns how

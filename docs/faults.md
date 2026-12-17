@@ -46,6 +46,18 @@ A handler may also just keep the thread stopped, and end it later with
 `THREAD_STOP` or `DOMAIN_END`. If the reply object is deleted unanswered, the
 thread ends.
 
+**A recovered fault never reaches a handler (ABI 3.6).** A domain may name
+one range of its code (`RECOVER`, `docs/ipc.md` 4.15 and decisions 49 to
+51). A fault reading or writing memory, taken at an instruction in that
+range, is not delivered: the thread runs on at the address the domain gave,
+with the address it could not reach. The test is made before the thread's
+handler or its domain's is looked for, so a supervisor that set a handler
+to see a child's faults, or to map its pages lazily, is not asked about
+these. The child gains no authority by it. What the supervisor can see is
+the count: recovered faults are counted for the domain, apart from the
+four below, and printed in its exit line. A fault fetching an instruction,
+an illegal instruction and a breakpoint in the range are delivered as ever.
+
 ## 4. Failures
 
 - The handler's endpoint closes (its receiver dies) or is revoked: treated as
@@ -71,7 +83,8 @@ thread ends.
 ## 6. Metrics
 
 Faults delivered, resumed, ended and unhandled, per domain; time from fault to
-answer (histogram).
+answer (histogram). Since ABI 3.6 also faults recovered, per domain: those a
+recovery range took, which are none of the four.
 
 ## 7. Tests
 

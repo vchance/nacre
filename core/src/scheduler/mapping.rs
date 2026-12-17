@@ -121,6 +121,14 @@ pub(super) enum Bond {
     Nothing,
 }
 
+/// What the removal of a mapping signals (`abi::call::MAP`): `bits`, never
+/// zero, in the notification `object`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Notice {
+    pub(super) object: ObjectId,
+    pub(super) bits: u64,
+}
+
 /// Where a thread's `MAP` or `MAP_INTO` is between two holds: the record it
 /// is making (which names this thread as its `maker` for as long as this
 /// does: whoever else touches the record takes this away first, `disown`),
@@ -176,7 +184,14 @@ impl<H: Host> Locked<'_, '_, H> {
     /// its three rings, holding a reference to the object. The record comes
     /// out of the budget of `e`. The caller maps at least a page in the same
     /// hold, or removes the record again.
-    fn map_record(&mut self, e: usize, id: ObjectId, address: usize, bond: Bond) -> Result<RecordId, u64> {
+    fn map_record(
+        &mut self,
+        e: usize,
+        id: ObjectId,
+        address: usize,
+        bond: Bond,
+        notice: Option<Notice>,
+    ) -> Result<RecordId, u64> {
         let g = &mut *self.g;
         let pages = g.objects.get(id).ok_or(status::NO_CAPABILITY)?.page_count();
         let domain = g.domains[e].as_mut().expect("no such domain");
@@ -191,6 +206,10 @@ impl<H: Host> Locked<'_, '_, H> {
             return Err(status::NO_MEMORY);
         };
         domain.charged += usize::from(page);
+        if let Some(notice) = notice {
+            let made = g.records.get_mut(record);
+            (made.notice, made.bits) = (notice.object, notice.bits);
+        }
         g.records.link(records::DOMAIN, &mut domain.records.first, record);
         let first = g.objects.get_mut(id).and_then(Object::mapped_mut);
         g.records.link(records::OBJECT, first.expect("memory is mapped"), record);
@@ -258,7 +277,7 @@ impl<H: Host> Locked<'_, '_, H> {
     /// Nothing is left mapped or recorded on failure; tables made on the way
     /// stay, charged.
     pub(super) fn map_whole(&mut self, e: usize, id: ObjectId, address: usize, kind: Access) -> Result<(), u64> {
-        let record = self.map_record(e, id, address, Bond::Nothing)?;
+        let record = self.map_record(e, id, address, Bond::Nothing, None)?;
         match self.map_pages(record, kind, usize::MAX) {
             Ok(_) => Ok(()),
             Err(status) => {
@@ -272,7 +291,8 @@ impl<H: Host> Locked<'_, '_, H> {
     /// the capability `capability` in `slot` of the caller's table names,
     /// into domain `e` at `address`, which the caller has checked. The first
     /// `Global::map_step` pages in this hold; if there are more, the thread
-    /// goes on by steps (`Err`), preemptible between them.
+    /// goes on by steps (`Err`), preemptible between them. `notice` is what
+    /// its removal signals, if anything.
     pub(super) fn map_begin(
         &mut self,
         t: usize,
@@ -281,9 +301,10 @@ impl<H: Host> Locked<'_, '_, H> {
         address: usize,
         kind: Access,
         bond: Bond,
-        into: bool,
+        notice: Option<Notice>,
     ) -> Result<Reply, Flow> {
-        let record = match self.map_record(e, capability.object, address, bond) {
+        let into = matches!(bond, Bond::Derived(_));
+        let record = match self.map_record(e, capability.object, address, bond, notice) {
             Ok(record) => record,
             Err(status) => return Ok(Err(status)),
         };
@@ -311,6 +332,9 @@ impl<H: Host> Locked<'_, '_, H> {
             // leaves nothing. The capability holds the object, so nothing
             // is freed.
             Err(status) => {
+                // The answer says it all: a mapping that never was gives
+                // no notice.
+                self.g.records.get_mut(record).bits = 0;
                 self.unmap_some(record, &mut Allowance::unbounded());
                 Ok(Err(status))
             }
@@ -348,6 +372,8 @@ impl<H: Host> Locked<'_, '_, H> {
                 Err(status) => {
                     mapping.failed = status;
                     self.s.thread(t).work = Some(Work::Map(mapping));
+                    // The answer says it all: no notice besides.
+                    self.g.records.get_mut(mapping.record).bits = 0;
                 }
             }
         }
@@ -413,6 +439,8 @@ impl<H: Host> Locked<'_, '_, H> {
         if maker == 0 {
             return;
         }
+        // The call that was making it answers for it: no notice besides.
+        self.g.records.get_mut(id).bits = 0;
         let mut thread = self.s.thread(usize::from(maker) - 1);
         if let Some(Work::Map(mapping)) = thread.work {
             let status = if mapping.failed == status::OK { status::GONE } else { mapping.failed };
@@ -471,8 +499,33 @@ impl<H: Host> Locked<'_, '_, H> {
             domain.charged -= 1;
             g.objects.refund(budget, 1);
         }
+        // Whoever took the last page out, the mapper's own `DELETE`
+        // included (owner, `docs/review-2026-12-15.md` 12u): a removal that
+        // another began and the mapper finished is told like any other.
+        if record.bits != 0 {
+            self.notify_unmapped(record.notice, record.bits);
+        }
         self.release(record.object);
         true
+    }
+
+    /// A mapping with an unmap notice has gone: sets `bits` in the
+    /// notification `notice` named when it was mapped, if that is still
+    /// there, and serves its waiters as `SIGNAL` does. The name is weak
+    /// (`Record::notice`): an id whose object has gone names nothing, and
+    /// one that names something else by now cannot be, since ids carry
+    /// generations. No lock of an IPC object is held by any caller: the
+    /// notification's ranks above all that is.
+    fn notify_unmapped(&mut self, notice: ObjectId, bits: u64) {
+        let Some(&Object::Notification(slot)) = self.g.objects.get(notice) else {
+            return;
+        };
+        let s = self.s;
+        let mut notification = s.notification(slot);
+        notification.signal(bits);
+        while let Some((waiter, bits)) = notification.next_waiter(&s.threads) {
+            s.wake(waiter, short([status::OK, bits, 0, 0]));
+        }
     }
 
     /// Hands what was mapped from the capability at `place` into other
@@ -745,6 +798,18 @@ impl<H: Host> Locked<'_, '_, H> {
                     tie,
                 }
             })
+            .collect()
+    }
+
+    /// The finished mappings of domain `d` that have an unmap notice: the
+    /// address, the notification named and the bits.
+    pub(super) fn notices(&self, d: usize) -> Vec<(usize, ObjectId, u64)> {
+        let first = self.g.domains[d].as_ref().and_then(|domain| domain.records.first);
+        self.ring(records::DOMAIN, first)
+            .into_iter()
+            .map(|id| *self.g.records.get(id))
+            .filter(|record| record.bits != 0 && record.maker == 0)
+            .map(|record| (record.address, record.notice, record.bits))
             .collect()
     }
 

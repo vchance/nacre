@@ -7,6 +7,58 @@ meaning of an argument, a result or a status bumps the major version; one that
 adds a call or a feature bit bumps the minor version. `call::VERSION` reports
 both. Call numbers are never reused.
 
+## 3.6 (2026-12-16): unmap notices and recoverable faults
+
+Why: a service maps memory its client pays for, and the memory goes when the
+client does. A service thread reading it at that moment took a memory fault,
+which ended the service and every other client's session with it
+(`docs/ipc.md` 4.15 and step 9; `docs/review-filesystem-f3.md`, finding F-1).
+
+Added:
+
+- `MAP` reads two more words, `(memory, address, notification, bits)`. With
+  `bits` zero, which is what every program before 3.6 passes, the third word
+  is not read and nothing changes. Otherwise the kernel sets `bits` in the
+  notification (which needs `rights::SIGNAL`, and a badge that has the bits
+  if it has one) when the mapping has been removed, whoever removed it: a
+  `REVOKE`, a `DESTROY`, the end of a domain, and the mapper's own `DELETE`
+  too (owner, `docs/review-2026-12-15.md` 12u; as first written the
+  mapper's `DELETE` was silent, and a removal that a `REVOKE` began and the
+  mapper's `DELETE` finished told nobody, `docs/review-recover-3-6.md` R-1).
+  Once, when the last page is out. A `MAP` that fails gives none. The kernel holds no reference to the
+  notification; one that has gone is not signalled.
+- `RECOVER` (56) `(start, end, resume)`: the calling domain's one recovery
+  range. A thread of the domain that takes a memory fault reading or writing
+  at an instruction in `start..end` runs on at `resume` with the address in
+  its first argument register (x0, rdi) and every other register unchanged;
+  no handler is told and nothing ends. Every data fault in the range
+  recovers, whatever the address and whatever the cause (a write to a
+  read-only page too): `user::guarded` says what a program does about
+  that. The kernel counts recovered faults for each domain, and its exit
+  line says how many. All three zero removes the range.
+  `INVALID` if `start` is not below `end`; `BAD_ADDRESS` outside program
+  memory.
+- `feature::RECOVERY` (bit 11); `VERSION` answers 3.6 and features `0xfff`.
+- `user`: `map_with_notice`, `recover`, `has_recovery`, and the module
+  `guarded` (`arm`, `copy`, `copy_in`, `copy_out`, `Lost`, `Lost::within`):
+  copy routines that are the recovery range, and answer `Err` with the
+  address when a byte could not be reached. `map_with_notice` and `arm`
+  answer `Invalid` on a kernel without `feature::RECOVERY`. The rule for
+  `Lost` is in the module: check the address, close the session by
+  deleting its capability, take the notice without waiting.
+
+Not in 3.6: the `ring` crate's own accesses to its region are not guarded
+(owner, 12u.2: it moves next, before the first disk driver). A service is
+safe from a client's end outside the ring library only.
+
+Unchanged: `MAP_INTO` takes no notice. A fault outside the range, a fault
+fetching an instruction, an illegal instruction and a breakpoint are what
+they were.
+
+Changed in size, not in meaning: a mapping's record is 96 bytes, so a page
+of them holds 42 mappings where it held 50 (`docs/limits.md` 4.2). A domain
+that maps many small objects pays a page of records for every 42.
+
 ## 3.5 (2026-12-16): admission, and a CPU share for domains
 
 Why: a budget limited its thread and promised nothing, since a core could be

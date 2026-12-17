@@ -92,6 +92,13 @@ pub struct Record {
     /// whoever else changes the record tells that thread first, which then
     /// does not name the record again.
     pub maker: u16,
+    /// The unmap notice (`docs/ipc.md` 4.15): the bits the kernel sets in
+    /// the notification `notice` when the mapping has been removed, by
+    /// whatever removes it; zero for none, and then
+    /// `notice` says nothing. A weak name: no reference is held, and a
+    /// notification that has gone by then is not signalled.
+    pub bits: u64,
+    pub notice: ObjectId,
     /// The tag of the head whose ring this is the first of, or `NO_TAG`.
     tag: u32,
     /// The next and the previous record of each ring; itself, when alone or
@@ -125,7 +132,7 @@ pub const MOST: usize = {
     if fit < 64 { fit } else { 64 }
 };
 const _: () = assert!(size_of::<Page>() <= PAGE && align_of::<Page>() <= PAGE && MOST >= 32);
-const _: () = assert!(size_of::<Record>() == 80, "a record grew: fewer fit a page");
+const _: () = assert!(size_of::<Record>() == 96, "a record grew: fewer fit a page");
 
 /// A domain's mapping records and the pages they are in. It names the first
 /// record (of the `DOMAIN` ring, which holds them all) and the pages with
@@ -299,6 +306,8 @@ impl<A: Arch> Records<A> {
             object,
             domain: domain as u16,
             maker: 0,
+            bits: 0,
+            notice: object,
             tag: NO_TAG,
             links: [[id; 2]; 3],
         };

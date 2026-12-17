@@ -979,6 +979,9 @@ def check(text, cores, arm=False, machine=None, window=None):
          else "given back; its translation counted, and forgotten by a core that catches up"),
         "consumer: received 12 messages through the ring",
         "producer: all 12 delivered",
+        # Its guarded copy fails first and it is told why (docs/ipc.md 4.15);
+        # the plain read after that ends it, as it always did.
+        "consumer: access revoked, told",
         "[kernel] consumer killed: Memory { address: 400010000000",
         "[kernel] intruder killed",
         "[kernel] spinner exited",
@@ -999,7 +1002,7 @@ def check(text, cores, arm=False, machine=None, window=None):
         "fuzzer: survived",
         "allocating after: answered",
         "fuzzer: a call that does not exist is invalid",
-        "version: 3.5 features 0x7ff",
+        "version: 3.6 features 0xfff",
         # A fault handler maps the missing page and resumes, then ends it.
         "root: lazy: mapped the page it wrote to and resumed it",
         "lazy: the page is here, and holds 42",
@@ -1047,6 +1050,15 @@ def check(text, cores, arm=False, machine=None, window=None):
         "reserve: a lower thread ran beside a higher one that never waits",
         "reserve: unbound, its thread ran on and ended",
         "reserve: a budget of 2 ms in 20 ms ran out 3 times and came back",
+        # Unmap notices and recoverable faults (docs/ipc.md 4.15): a service
+        # reads memory a client paid for while the client's budget is
+        # destroyed, and lives: its copy fails and the notice says why.
+        "recover: a copy from revoked memory failed at its address, and the notice was there",
+        "recover: a service thread reading a client's memory outlived the client",
+        "recover: its copy failed, it closed the session and found the notice, after ",
+        # A hostile handover: the mapping is there and may not be written.
+        # The copy fails, no notice comes, and the service does not wait.
+        "recover: a write to memory handed over read-only failed; closing the session brought the notice",
         "[kernel] root exited",
         "all programs done, kernel still running",
     ]
@@ -1093,6 +1105,13 @@ def check(text, cores, arm=False, machine=None, window=None):
         problems.append("the priority program saw something wrong")
     if "reserve: WRONG" in text:
         problems.append("the test of CPU budgets saw something wrong")
+    if "recover: WRONG" in text or "consumer: WRONG" in text:
+        problems.append("the test of unmap notices and recoverable faults saw something wrong")
+    # The kernel counts the faults a recovery range took, in the exit line:
+    # two copies alone and one by the thread, at least.
+    recovered = re.search(r"\[kernel\] threads exited, .*?, (\d+) faults recovered", text)
+    if not recovered or int(recovered.group(1)) < 3:
+        problems.append("the threads program's recovered faults were not counted")
     # Across cores it is the interrupt that makes it prompt: without it most
     # wake-ups would wait out the lower thread's 10 ms slice.
     prompt = re.search(r"priority: (\d+) of 20 wake-ups ran within 2 ms", text)
