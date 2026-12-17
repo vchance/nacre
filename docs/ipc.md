@@ -246,7 +246,7 @@ names the slot (section 4.4a).** The table shows the arguments as of 2.0;
 | `BIND` | w0 notification or `NONE` | status | `WAIT` | No. Binds it to the calling thread: a blocked `RECEIVE` also returns when it is signalled, with status `OK` and flag `NOTIFIED` and the bits in m0. |
 | `DERIVE` | w0 slot, w1 rights to keep, w2 badge (0: keep the source's), w3 destination | status | any; setting a badge needs an unbadged source | No |
 | `CREATE` | w0 budget, w1 kind (0 endpoint, 1 notification, 2 reply, 3 context), w2 destination | status | `SPEND` | No |
-| `MAP` | w0 memory, w1 address, w2 notification, w3 bits (0: no notice, and w2 is not read) | status | `READ`; `WRITE` for a writable mapping; `SIGNAL` on the notification | No. When the mapping is later removed, by anything, the mapper's own `DELETE` included (decision 47), the kernel sets the bits in the notification. (Built, ABI 3.6; decisions 46 to 48.) |
+| `MAP` | w0 memory, w1 address, w2 notification, w3 bits (0: no notice, and w2 is not read) | status | `READ`; `WRITE` for a writable mapping; `SIGNAL` on the notification | No. When the mapping is later removed, by anything, the mapper's own `DELETE` included (decision 47), the kernel sets the bits in the notification. `SIGNAL` is checked only when the mapping is made; revoking it later leaves that notice, as an interrupt binding does (R-10). (Built, ABI 3.6; decisions 46 to 48.) |
 | `RECOVER` | w0 start, w1 end, w2 resume address (all 0: none) | status | none (own domain) | No. A data fault at a PC in [start, end) resumes at `resume` with the fault address in the first argument register instead of stopping the thread. One range per domain. (Built, ABI 3.6; decisions 49 to 51.) |
 | `CLOCK` | | status, nanoseconds now | none | No. A read-only time page can replace it later. |
 | `CANCEL` (with thread objects) | w0 thread | status | thread capability | No. Its blocked call returns `CANCELLED`. |
@@ -1199,9 +1199,12 @@ Where this document was silent or ambiguous, the code chose as follows.
     This wants its own review and matrix runs; those have not been run.
 53. **Left for later, on record** (`docs/review-recover-3-6.md`): on
     AArch64 every data abort in the range recovers, alignment faults and
-    external aborts among them (R-7); a mapping keeps its notice after the
-    right to signal is revoked, and a weak name can meet its generation
-    again after 2^32 objects (R-10). The on-target `fuzzer` program passes
+    external aborts among them (R-7). A mapping keeps its notice after the
+    right to signal is revoked: `SIGNAL` is checked only when the mapping
+    is made, the same house rule as an interrupt binding, and that is
+    written on `MAP` above. A weak name can meet its generation again
+    after 2^32 objects; that is noted where the counter lives, and nothing
+    is done about it (R-10). The on-target `fuzzer` program passes
     zero in `MAP`'s fourth word three calls in four, and otherwise names a
     notification it still holds and sets one bit, so a random fourth word
     no longer stops most of those calls at the notification check (R-12).
