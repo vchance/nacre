@@ -5,7 +5,7 @@ x86 = "run -p kernel --target x86_64-unknown-uefi"
 # Ctrl-A then X.
 arm-shell = "run -p kernel --features shell --target aarch64-unknown-none-softfloat"
 x86-shell = "run -p kernel --features shell --target x86_64-unknown-uefi"
-host-test = "test -p nacre-core -p nacre-fs"
+host-test = "test -p nacre-core -p nacre-fs -p nacre-files"
 ring-test = "test -p ring"
 
 [target.aarch64-unknown-none-softfloat]

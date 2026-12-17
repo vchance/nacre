@@ -494,17 +494,19 @@ fn test() -> Result<(), Refused> {
     // and the service closes the session and goes on.
     let mut gone = false;
     for _ in 0..20 {
+        // The create makes a checkpoint, so the write that follows is held
+        // back for the gap between checkpoints: longer than its deadline.
         let scratch = b.create(ROOT, 0, "scratch", kind::FILE, 0, true)?;
-        b.deadline = clock() + 200_000;
+        b.deadline = clock() + 2_000_000;
         let hurried = b.write(scratch, 0, 0, b"x", true);
         b.deadline = NEVER;
         if hurried == Err(Refused::Call(Error::TimedOut)) {
-            let after = b.info();
-            gone = matches!(after, Err(Refused::Status(status::NO_SESSION) | Refused::Gone));
-            if !gone {
-                println!("filetest: WRONG, the session of a caller that gave up answered {after:?}");
+            // Unless the call was late before it was made, the service was
+            // serving it, and its answer found nobody.
+            gone = matches!(b.info(), Err(Refused::Status(status::NO_SESSION) | Refused::Gone));
+            if gone {
+                break;
             }
-            break;
         }
         b.remove(ROOT, 0, "scratch", false)?;
     }

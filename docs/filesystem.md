@@ -2,7 +2,13 @@
 
 Status: **proposal**, second revision, 2026-12-16. Stages F0 and F1 are
 built (section 24.1): the format note and the core crate `fs`, on the host
-only. Nothing else is.
+only. Stage F3, the file service on a pool in memory, is written in the
+smaller form the owner settled after the hostile read
+(`docs/review-filesystem-f3.md`), and has not run on a machine: its
+protocol is `docs/filesystem-service.md`, a proposal of its own, **which
+replaces sections 11, 12.1 to 12.3 and the F3 row of section 24 here for
+that stage**. Where this note and that one differ, that one is what F3
+builds. Nothing else is built.
 It is not accepted: `CONTRIBUTING.md` requires a calendar day and a hostile
 read by someone who did not write it (section 27).
 
@@ -675,6 +681,17 @@ change):
 - **History never causes a write to fail while unpinned history could be
   dropped.** When a volume nears its quota, the oldest unpinned commits go
   first. Only the head plus pinned commits can fill a volume.
+  *Decided since (owner, `docs/review-2026-12-15.md` 12p to 12r), and built
+  in the core:* versions go oldest first with no protected recent window,
+  never the current one, never a pinned commit and never one that alone
+  holds a version of a file marked "never purge"; when nothing may be
+  dropped the write fails. Dropping by age happens only while the wall
+  clock is reported as confirmed and is not behind the newest commit's
+  stamp, and one pass takes at most a set share of the history. A file can
+  also be marked "no history" by itself, without a volume of its own. The
+  exact rules are `docs/filesystem-format.md` 5.1, 6.1 and 8. The "at most
+  one every 5 seconds" of the table is not a rule of the core; the file
+  service keeps a gap between checkpoints (`docs/filesystem-service.md` 6).
 - A volume reports three numbers: bytes the head uses, bytes only history
   uses, bytes only pins hold. A program can ask what dropping a given
   commit would free.
@@ -728,7 +745,7 @@ operation does and does not do:
 
 | Operation | Does | Does not |
 |---|---|---|
-| `remove` (a name) | Removes the entry from the head. The object goes when no entry and no open handle is left | Free space now, or make the data unreadable: every kept commit still holds it, readable by a holder of `HISTORY` |
+| `remove` (a name) | Removes the entry from the head. The object goes with its last name. A program that still has it open is told so: its next read or write answers "removed", and history keeps the old version (owner, 12t; this row first said the object lived until the last open handle was closed, which the core never did: review F-14) | Free space now, or make the data unreadable: every kept commit still holds it, readable by a holder of `HISTORY` |
 | Retention dropping a commit | Frees the blocks only that commit held, and discards them (TRIM) | Promise the flash has erased them |
 | `purge` (an object; needs `ADMIN`) | Destroys the object's key (section 9). Every version of its content, in every kept commit, becomes unreadable at once, in constant time. Its blocks are freed as commits expire | Remove its **name, size and attributes** from old commits; they stay until those commits are dropped. `purge` can also drop the commits, at the price of the rest of their history |
 | Destroying a volume | Destroys the volume key and frees everything | |
@@ -977,6 +994,12 @@ one recovery path.
 
 ## 11. Naming and access control
 
+*For stage F3 this section is replaced by `docs/filesystem-service.md`
+(sections 3 to 5): grants are rights on the root folder carried in a badge,
+passing a grant to another program is left out, and the owner's decisions
+12s and 12t say what a handle shows of the past and what a removed file
+answers. What follows is the design those stages grow into.*
+
 ### 11.1 Handles and grants
 
 - A client talks to the file service through a **session**: rings and
@@ -1072,6 +1095,10 @@ expects absolute paths, `..` and symbolic links needs the layer of
 section 16. *Would change it:* nothing; this is `ARCHITECTURE.md` goal 1.
 
 ## 12. The interface
+
+*For stage F3, 12.1 to 12.3 are replaced by `docs/filesystem-service.md`:
+every request is a call, there are no rings or doorbells, the service pays
+for each session's buffer, and there is no `MAP`, `DIFF` or `WATCH`.*
 
 ### 12.1 Shape
 
@@ -2183,6 +2210,12 @@ driver and no QEMU. Stage F3 needs none either. The mapping stages
 | **FM2** | Shared writable maps, coherent with `READ` and `WRITE`; `MSYNC` | 1,500 to 2,500 | FM1; kernel **M2** (300 to 400 and 400 to 500) |
 | **FM3** | By measurement: `HOLD`, `LOCK`, victim choice | open | FM2; kernel **M3** |
 | **F6** | By measurement only: threads, an intent log, compression, discard tuning, an NVMe block service, removable media, the POSIX layer | open | Numbers from F4 |
+
+The F3 row is not what was built. As settled after the hostile read: at
+most eight sessions whose buffers the service pays for, requests as calls,
+no rings, no export, no `MAP` and no cache shaped for mapping; the two
+per-file marks and the retention rules of 12p to 12r came with it
+(`docs/filesystem-service.md`). Mapping's first step moves to FM1.
 
 F1 is the test of the whole idea. If the crash harness cannot be made
 exhaustive and clean on F1, stop and rethink before F2, and before any
