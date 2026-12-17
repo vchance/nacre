@@ -33,10 +33,12 @@ pub mod wiring {
     pub const REPORT: u64 = 1;
     /// What it says.
     pub const READY: u32 = 0x4649_4c45;
-    /// The program's argument: which of the three it is.
+    /// The program's argument: which of the four it is.
     pub const ROLE_SERVICE: usize = 0;
     pub const ROLE_TEST: usize = 1;
     pub const ROLE_VICTIM: usize = 2;
+    /// Fills every session, then returns, so the domain ends between requests.
+    pub const ROLE_BETWEEN: usize = 3;
 }
 
 /// Where sessions' buffers are mapped: one megabyte of addresses each.

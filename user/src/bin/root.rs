@@ -669,9 +669,11 @@ fn start_kept(boot: &Boot, name: &str, image: &str, argument: u64, capabilities:
 
 /// The file service on a pool in memory (`docs/filesystem-service.md`), and
 /// its test. A client is ended in the middle of a transaction first, by the
-/// destruction of its budget; the test then finds the service there, with
-/// what that client committed and nothing of what it had open. Alone, as
-/// the checks before it are: three domains, which then go.
+/// destruction of its budget. A second client then fills every session and
+/// exits on its own, between requests. The test finds the service there,
+/// with what each client committed and nothing of what either had open.
+/// Alone, as the checks before it are: the clients run one after another,
+/// and each is gone before the next starts.
 fn files(boot: &Boot) -> Result<(), &'static str> {
     use user::files::wiring;
     let endpoint = create_endpoint(BUDGET).map_err(|_| "no endpoint")?;
@@ -708,6 +710,35 @@ fn files(boot: &Boot) -> Result<(), &'static str> {
         delete(slot).map_err(|_| "could not delete")?;
     }
     println!("root: ended a client of the file service in the middle of a transaction");
+
+    // Every place, then the domain ends while the service is waiting. The
+    // budget is destroyed only after the domain has ended: that is cleanup,
+    // and the idle rule (60 seconds) has no time to free a place instead.
+    let report = create_endpoint(BUDGET).map_err(|_| "no endpoint")?;
+    let answer = create_reply(BUDGET).map_err(|_| "no reply object")?;
+    let between_client = [give(grants, wiring::SERVICE, SEND | GRANT, FILES_GRANT), give(report, wiring::REPORT, SEND, 0)];
+    let (between, between_budget) =
+        start_kept(boot, "filebetween", "files", wiring::ROLE_BETWEEN as u64, &between_client, PAGES)?;
+    let got = receive(report, answer, 0, clock() + FILES_PATIENCE);
+    if !matches!(got, Ok(ref got) if got.message.label == wiring::READY) {
+        return Err("the client that should exit between requests did not say it was ready");
+    }
+    reply(answer, &Message::new(wiring::READY, [0; 4])).map_err(|_| "could not answer")?;
+    let give_up = clock() + 2_000_000_000;
+    loop {
+        let info = domain_info(between).map_err(|_| "no information")?;
+        if info.state == abi::domain::state::ENDED {
+            break;
+        }
+        if clock() > give_up {
+            return Err("the client that should have exited between requests did not");
+        }
+    }
+    destroy(between_budget).map_err(|_| "could not destroy the exited client's budget")?;
+    for slot in [between, between_budget, report, answer] {
+        delete(slot).map_err(|_| "could not delete")?;
+    }
+    println!("root: a client of the file service exited between requests");
 
     let (test, test_budget) = start_kept(boot, "filetest", "files", wiring::ROLE_TEST as u64, &client[..1], PAGES)?;
     let give_up = clock() + FILES_PATIENCE;

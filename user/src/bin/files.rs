@@ -10,6 +10,7 @@
 //! * 1, the test: every request a client can make, the owner's rules as a
 //!   client sees them, and the limits.
 //! * 2, a client that is ended in the middle of a transaction.
+//! * 3, a client that fills every session and exits between requests.
 #![no_std]
 #![no_main]
 
@@ -24,8 +25,8 @@ use nacre_fs::{FormatOptions, Fs, Retention, Stamp, WallClock};
 use user::files::{Error as Refused, Session, wiring};
 use user::rights::{READ, SEND, WRITE};
 use user::{
-    BUDGET, Error, Message, NEVER, allocate, call, clock, create_notification, create_reply, delete, derive, guarded, map,
-    println, receive, reply, revoke, send, slots, time, wait_until,
+    BUDGET, Error, Message, NEVER, allocate, call, clock, create_endpoint, create_notification, create_reply, delete,
+    derive, guarded, map, println, receive, reply, revoke, send, slots, time, wait_until,
 };
 
 user::program!(main);
@@ -43,6 +44,10 @@ fn main(argument: usize) {
         wiring::ROLE_TEST => match test() {
             Ok(()) => println!("filetest: done"),
             Err(error) => println!("filetest: WRONG, a request failed: {error:?}"),
+        },
+        wiring::ROLE_BETWEEN => match between() {
+            Ok(()) => println!("filetest: filled every session and ended between requests"),
+            Err(error) => println!("filetest: WRONG, the client that exits between requests failed: {error:?}"),
         },
         _ => {
             let error = victim();
@@ -377,8 +382,35 @@ fn same(what: &str, got: &[u8], want: &[u8]) -> bool {
 
 const ROOT: u64 = proto::ROOT_HANDLE;
 
+/// An `OPEN` whose token does not answer `TimedOut` (`docs/filesystem-service.md` section 4).
+fn open_refused(what: &str, message: &Message) -> bool {
+    match call(wiring::SERVICE, message, 0, NEVER) {
+        Ok(answer) if answer.label == status::INVALID => true,
+        other => {
+            println!("filetest: WRONG, {what}: {other:?}");
+            false
+        }
+    }
+}
+
 fn test() -> Result<(), Refused> {
     let grant = wiring::SERVICE;
+    // Before any session is taken back. A token that is not there is refused
+    // on its own, and these calls do not free a place.
+    let mut fine = open_refused("an OPEN with no token", &Message::new(op::OPEN, [proto::VERSION, 0, 0, 0]));
+    let endpoint = create_endpoint(BUDGET).map_err(Refused::Call)?;
+    let token = derive(endpoint, SEND, 0).map_err(Refused::Call)?;
+    delete(endpoint).map_err(Refused::Call)?;
+    let dead = Message::new(op::OPEN, [proto::VERSION, 0, 0, 0]).with_capabilities(&[token as u16], true);
+    fine &= open_refused("an OPEN whose token has no receiver", &dead);
+    // Delivered or not, a refusal leaves this program nothing it must keep.
+    // A call that did not reach the service still holds the capability.
+    let _ = delete(token);
+    if fine {
+        println!("filetest: an OPEN with no token, or a token that has ended, was refused");
+    }
+    // Eight places are held by a client that has already ended. This open is
+    // the one that must take them back; `FULL` would mean it did not ask the tokens.
     let mut a = Session::open(grant)?;
     let mut buffer = [0u8; 256];
 
@@ -396,8 +428,8 @@ fn test() -> Result<(), Refused> {
     let (entries, _) = a.list(ROOT, 0, &mut buffer)?;
     a.remove(ROOT, 0, "moved", true)?;
     fine &= expect("a removed name", a.lookup(ROOT, 0, "moved").map(drop), status::NOT_FOUND);
-    // The folder, the file, and what the client that was ended left.
-    if fine && entries == 3 {
+    // The folder, the renamed file, and the two files the earlier clients committed.
+    if fine && entries == 4 {
         println!("filetest: created, wrote, read, renamed and removed files");
     } else {
         println!("filetest: WRONG, files and folders ({entries} names)");
@@ -495,6 +527,15 @@ fn test() -> Result<(), Refused> {
         println!("filetest: the service outlived a client ended in a transaction, and nothing of that transaction landed");
     }
 
+    // The client that filled every place and exited between requests.
+    let kept = a.lookup(ROOT, 0, "between-kept")?;
+    let got = a.read(kept, 0, 0, &mut buffer)?;
+    let mut fine = same("what the exited client committed", &buffer[..got], b"committed between requests");
+    fine &= expect("what the exited client had open", a.lookup(ROOT, 0, "between-lost").map(drop), status::NOT_FOUND);
+    if fine {
+        println!("filetest: a client that exited between requests was reaped, and nothing it left open landed");
+    }
+
     // A caller that gives up while it is served: the answer finds nobody,
     // and the service closes the session and goes on.
     let mut gone = false;
@@ -550,6 +591,25 @@ fn test() -> Result<(), Refused> {
     // A place given up can be taken again.
     Session::open(grant)?.close()?;
     a.close()
+}
+
+/// Opens every session, commits one file, leaves a transaction open with
+/// another, says so, and returns. Returning ends the domain between
+/// requests: nothing here calls `CLOSE`. Dropping the sessions deletes only
+/// this program's capabilities.
+fn between() -> Result<(), Refused> {
+    let mut sessions = [const { None }; SESSIONS];
+    for place in &mut sessions {
+        *place = Some(Session::open(wiring::SERVICE)?);
+    }
+    let session = sessions[0].as_mut().unwrap();
+    let kept = session.create(ROOT, 0, "between-kept", kind::FILE, 0, false)?;
+    session.write(kept, 0, 0, b"committed between requests", true)?;
+    let t = session.begin()?;
+    let lost = session.create(ROOT, t, "between-lost", kind::FILE, 0, false)?;
+    session.write(lost, t, 0, b"never committed", false)?;
+    call(wiring::REPORT, &Message::new(wiring::READY, [0; 4]), 0, NEVER).map_err(Refused::Call)?;
+    Ok(())
 }
 
 /// Opens a session, commits one file, leaves a transaction open with

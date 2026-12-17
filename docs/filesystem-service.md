@@ -419,11 +419,15 @@ list of blocks that failed a write) is for F4.
   under a new badge, the idle rule; grants without a right; the handle
   limit; 30,000 random requests after which the checker and the scrub pass;
   a device that fails on a write, twice, and on a read.
-- **On a machine** (`user/src/bin/files.rs`, roles 1 and 2; the root task's
+- **On a machine** (`user/src/bin/files.rs`, roles 1, 2 and 3; the root task's
   `files`): create, read, write, rename, remove; a transaction, an abort and
   a checkpoint; an older version and a folder as it was; both marks and a
   retention pass; a file removed while open; a client whose budget is
-  destroyed in the middle of a transaction; a caller whose deadline passes
+  destroyed in the middle of a transaction; a client that opens all eight
+  sessions, commits one file, leaves another uncommitted, and exits between
+  requests, so the test's next `OPEN` is what takes the places back; an
+  `OPEN` with no token and an `OPEN` whose token's receive end is gone,
+  both answered `INVALID`; a caller whose deadline passes
   while it is served; nine sessions asked for. `scripts/test-matrix.py`
   owes the test's lines whenever the root task says it started the service.
   Those lines passed on `e493254` (GitHub Actions run 49991334200) and on
@@ -436,13 +440,16 @@ list of blocks that failed a write) is for F4.
   and ten after; its part of this test holds eight at most, and starting
   the other programs nine.
 
-Not proven by anything: that the token answers `TIMED_OUT` and `GONE` as
-section 4 reads `docs/ipc.md` 4.4 and 4.16 (the kernel's code agrees: a
-closed endpoint is checked before the deadline; no test of this note has
-run it); that 12 MiB of heap is enough; timing of the 20 ms gap on a slow
-emulator. F-31 (the power-cut model extended with what each session was
-told) is not done: the pool is memory, and the engine's failure test stands
-in for it until a device can lose power.
+The program now contains the token cases of section 4. A client exits
+between requests with every place taken, and the test's next `OPEN` is
+what must take those places back, without waiting out the 60-second idle
+rule. An `OPEN` with no token, and an `OPEN` whose token's receive end is
+gone, must answer `INVALID`. No matrix run covers this commit. The last
+green runs are the ones named above. Still not proven: that 12 MiB of heap
+is enough; timing of the 20 ms gap on a slow emulator. F-31 (the power-cut
+model extended with what each session was told) is not done: the pool is
+memory, and the engine's failure test stands in for it until a device can
+lose power.
 
 ## 13. The review's findings: where each stands
 
