@@ -6,6 +6,12 @@ kernel's half and the `user` library's (ABI 3.6, decisions 46 to 53, read
 by another in `docs/review-recover-3-6.md`, the owner's answers in
 `docs/review-2026-12-15.md` 12u; the ring library's own accesses are not
 guarded yet); steps 10 and 11 are not.
+**Decisions 46 to 53 are accepted (2026-12-16)** for the protocol as built in
+ABI 3.6: the proposal was committed the same day; the owner waived the one
+calendar day CONTRIBUTING asks for ("do whatever is necessary to merge 3.6");
+the hostile read is `docs/review-recover-3-6.md` (0 blockers, 1 high, 5 medium,
+8 low; the fixes are in), and the hosted matrix on both architectures was green
+on the merged branch (run 49975686010).
 Section 5 lists what changed while building them. It replaces the
 message part of ARCHITECTURE.md section 9 and refines sections 6, 8, 10 and 11
 where they touch communication. Statements about other systems and performance
