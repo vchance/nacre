@@ -152,6 +152,7 @@ fn root_record_bytes_and_refusals() {
             monotonic: 99,
             wall: Some(-5),
         },
+        object_tree: None,
     };
     let block = record.encode();
     assert_eq!(block.len(), BLOCK);
@@ -213,6 +214,7 @@ fn object_record_bytes_and_refusals() {
         created: 4,
         changed: 6,
         parent: 0,
+        content: 0,
     };
     let bytes = file.encode();
     assert_eq!(bytes.len(), 64);
@@ -230,6 +232,7 @@ fn object_record_bytes_and_refusals() {
         created: 1,
         changed: 1,
         parent: 1,
+        content: 0,
     };
     assert_eq!(ObjectRecord::decode(&dir.encode()), Ok(dir));
     let bad = |record: ObjectRecord| assert!(ObjectRecord::decode(&record.encode()).is_err());
@@ -461,7 +464,7 @@ proptest! {
     #[test]
     fn root_records_round_trip(tree in node_pointer(), sequence in 1u64.., epoch: u64, free: u64, waiting: u64,
                                pool: [u8; 16], stamp in stamp(), features: [u64; 3]) {
-        let record = RootRecord { version: VERSION, flags: FLAG_EXPERIMENTAL, features, pool, sequence, epoch, tree, free, waiting, stamp };
+        let record = RootRecord { version: VERSION, flags: FLAG_EXPERIMENTAL, features, pool, sequence, epoch, tree, free, waiting, stamp, object_tree: None };
         prop_assert_eq!(RootRecord::decode(&record.encode(), true), Ok(Some(record)));
     }
 

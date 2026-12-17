@@ -1,6 +1,8 @@
-//! The on-disk format, version 1: `docs/filesystem-format.md` as code.
+//! The on-disk format: `docs/filesystem-format.md` as code.
 //!
-//! Every decoder here takes bytes that may be anything. None panics, none
+//! Version 1 is unchanged. Version 2 (`section 14`) adds an object tree and
+//! a content sequence on a file record; a version-1 decoder still refuses
+//! both. Every decoder takes bytes that may be anything. None panics, none
 //! reads outside its input, and each refuses what the format note's section
 //! 13 says a reader must refuse.
 
@@ -12,8 +14,11 @@ use crate::Error;
 use crate::blake3;
 pub use crate::device::{BLOCK, SECTOR};
 
-/// The format version this code reads and writes.
+/// The format version this code reads and writes. A new pool is this unless
+/// [`crate::FormatOptions::version`] says otherwise.
 pub const VERSION: u32 = 1;
+/// Per-file versions (format note, section 14). The label stays version 1.
+pub const VERSION_2: u32 = 2;
 /// Bytes in a tree node.
 pub const NODE: usize = 16384;
 /// Blocks in a tree node.
@@ -28,8 +33,10 @@ pub const INLINE_MAX: usize = 2048;
 pub const NAME_MAX: usize = 255;
 /// The largest attribute value.
 pub const ATTR_MAX: usize = 4096;
-/// The longest key.
+/// The longest key of a version-1 tree.
 pub const KEY_MAX: usize = 264;
+/// The longest key of a version-2 object tree: a past attribute, 273 bytes.
+pub const KEY_MAX_V2: usize = 273;
 /// The largest value of a leaf item.
 pub const VALUE_MAX: usize = 4096;
 /// The highest level a root may have.
@@ -70,8 +77,10 @@ pub const KIND_NODE: u8 = 1;
 pub const KIND_CHUNK: u8 = 2;
 /// Node header's tree byte: the pool tree.
 pub const TREE_POOL: u8 = 1;
-/// Node header's tree byte: a volume tree.
+/// Node header's tree byte: a volume tree, and in version 2 the object tree.
 pub const TREE_VOLUME: u8 = 2;
+/// Node header's tree byte: a version-2 snapshot tree.
+pub const TREE_SNAPSHOT: u8 = 3;
 
 const LABEL_MAGIC: [u8; 8] = *b"NacreFS\0";
 const ROOT_MAGIC: [u8; 8] = *b"NacreRT\0";
@@ -387,6 +396,9 @@ pub struct RootRecord {
     pub waiting: u64,
     /// When it was written.
     pub stamp: Stamp,
+    /// The object tree, version 2. `None` in version 1, which encodes as
+    /// zeros and is what a version-1 reader requires.
+    pub object_tree: Option<Pointer>,
 }
 
 impl RootRecord {
@@ -408,6 +420,9 @@ impl RootRecord {
         out[176..192].copy_from_slice(&self.stamp.boot);
         out[192..200].copy_from_slice(&self.stamp.monotonic.to_le_bytes());
         out[200..208].copy_from_slice(&wall_encode(self.stamp.wall));
+        if let Some(tree) = &self.object_tree {
+            out[208..296].copy_from_slice(&tree.encode());
+        }
         let hash = blake3::hash(&out[..480]);
         out[480..512].copy_from_slice(&hash);
         out
@@ -428,7 +443,7 @@ impl RootRecord {
         }
         let mut r = Reader::new(&bytes[8..480], "root record");
         let version = r.u32()?;
-        if version != VERSION {
+        if version != VERSION && version != VERSION_2 {
             return Err(Error::Version(version));
         }
         let flags = r.u32()?;
@@ -442,8 +457,19 @@ impl RootRecord {
         let boot = r.array()?;
         let monotonic = r.u64()?;
         let wall = wall_decode(r.u64()?);
-        r.zeros(240)?;
-        r.zeros(32)?;
+        let object_tree = if version == VERSION {
+            r.zeros(240)?;
+            r.zeros(32)?;
+            None
+        } else {
+            let object_tree = Pointer::decode(r.take(POINTER_LEN)?)?;
+            r.zeros(152)?;
+            r.zeros(32)?;
+            if object_tree.kind != KIND_NODE {
+                return corrupt("root record");
+            }
+            Some(object_tree)
+        };
         if flags & !FLAG_EXPERIMENTAL != 0 || sequence == 0 || tree.kind != KIND_NODE {
             return corrupt("root record");
         }
@@ -458,6 +484,7 @@ impl RootRecord {
             free,
             waiting,
             stamp: Stamp { boot, monotonic, wall },
+            object_tree,
         }))
     }
 }
@@ -693,6 +720,10 @@ pub struct ObjectRecord {
     pub changed: u64,
     /// A directory's parent.
     pub parent: u64,
+    /// The changed-at of the version that stores this version's bytes.
+    /// Zero in a version-1 record and in every directory record, so a
+    /// version-1 encoding is unchanged.
+    pub content: u64,
 }
 
 impl ObjectRecord {
@@ -707,6 +738,7 @@ impl ObjectRecord {
         out[16..24].copy_from_slice(&self.created.to_le_bytes());
         out[24..32].copy_from_slice(&self.changed.to_le_bytes());
         out[32..40].copy_from_slice(&self.parent.to_le_bytes());
+        out[48..56].copy_from_slice(&self.content.to_le_bytes());
         out
     }
 
@@ -747,6 +779,50 @@ impl ObjectRecord {
             created,
             changed,
             parent,
+            content: 0,
+        })
+    }
+
+    /// A version-2 file record. Offset 48 is the content sequence; offset 56
+    /// stays zero. A directory, a zero tail that is not zero, or a content
+    /// sequence outside `created..=changed` is refused. Version 1 uses
+    /// [`decode`](Self::decode), which still requires the zero tail.
+    pub fn decode_file(bytes: &[u8]) -> Result<Self, Error> {
+        let mut r = Reader::new(bytes, "object record");
+        let kind = Kind::from(r.u8()?)?;
+        let chunk_shift = r.u8()?;
+        let flags = r.u16()?;
+        let links = r.u32()?;
+        let size = r.u64()?;
+        let created = r.u64()?;
+        let changed = r.u64()?;
+        let parent = r.u64()?;
+        r.zeros(8)?;
+        let content = r.u64()?;
+        r.zeros(8)?;
+        r.end()?;
+        let right = kind == Kind::File
+            && (CHUNK_SHIFT_MIN..=CHUNK_SHIFT_MAX).contains(&chunk_shift)
+            && parent == 0
+            && size <= FILE_MAX
+            && flags & !OBJECT_FLAGS == 0
+            && (flags & OBJECT_INLINE == 0 || size <= INLINE_MAX as u64)
+            && flags & (OBJECT_INLINE | OBJECT_NO_HISTORY) != (OBJECT_INLINE | OBJECT_NO_HISTORY)
+            && content >= created
+            && content <= changed;
+        if !right {
+            return corrupt("object record");
+        }
+        Ok(Self {
+            kind,
+            chunk_shift,
+            flags,
+            links,
+            size,
+            created,
+            changed,
+            parent,
+            content,
         })
     }
 
@@ -768,6 +844,17 @@ impl ObjectRecord {
     /// The chunk size in bytes.
     pub fn chunk_size(&self) -> u64 {
         1 << self.chunk_shift
+    }
+}
+
+/// Decodes an object record. A version-2 file uses [`ObjectRecord::decode_file`];
+/// everything else, including a version-1 file and every directory, uses
+/// [`ObjectRecord::decode`].
+pub(crate) fn decode_object(version: u32, bytes: &[u8]) -> Result<ObjectRecord, Error> {
+    if version == VERSION_2 && bytes.first() == Some(&(Kind::File as u8)) {
+        ObjectRecord::decode_file(bytes)
+    } else {
+        ObjectRecord::decode(bytes)
     }
 }
 
@@ -809,6 +896,10 @@ pub mod table {
     pub const FREE: u8 = 5;
     /// Blocks waiting for reuse.
     pub const WAITING: u8 = 6;
+    /// Version 2: a past file version a kept snapshot names, and how many
+    /// chunk blocks that version stores (format note, 14.4). Tables `07` to
+    /// `09` stay reserved.
+    pub const HELD: u8 = 0x0A;
 }
 
 /// Kinds of item in a volume tree.
@@ -823,6 +914,37 @@ pub mod item {
     pub const CHUNK: u8 = 4;
     /// Inline content.
     pub const INLINE: u8 = 5;
+    /// A past version of a file: `id, 06, sequence, kind, rest`.
+    pub const PAST: u8 = 6;
+    /// `NO_HISTORY` was set after the file existed. Empty value. Never removed.
+    pub const FORGOT: u8 = 8;
+}
+
+/// The key of a past version's item: object, `PAST`, the version's
+/// changed-at, then the item kind and the rest.
+pub fn past_key(object: u64, sequence: u64, kind: u8, rest: &[u8]) -> Vec<u8> {
+    let mut tail = Vec::with_capacity(9 + rest.len());
+    tail.extend_from_slice(&sequence.to_be_bytes());
+    tail.push(kind);
+    tail.extend_from_slice(rest);
+    object_key(object, item::PAST, &tail)
+}
+
+/// The key that records `NO_HISTORY` set on an existing file.
+pub fn forgotten_key(object: u64) -> Vec<u8> {
+    object_key(object, item::FORGOT, &[])
+}
+
+/// Splits a past-version key into object, sequence, item kind and the rest.
+pub fn past_parts(key: &[u8]) -> Result<(u64, u64, u8, &[u8]), Error> {
+    let (object, marker, rest) = object_key_parts(key)?;
+    if marker != item::PAST {
+        return corrupt("key");
+    }
+    let mut r = Reader::new(rest, "key");
+    let sequence = r.be64()?;
+    let kind = r.u8()?;
+    Ok((object, sequence, kind, r.rest()))
 }
 
 /// A key made of a first byte, big-endian numbers and a tail.
@@ -910,9 +1032,15 @@ pub fn inner_item_size(key: &[u8]) -> usize {
 }
 
 impl NodeImage {
-    /// The node's 16384 bytes. `None` if the items do not fit or break a
-    /// limit: the writer never lets that happen.
+    /// The node's 16384 bytes, with version-1 key limits. `None` if the items
+    /// do not fit or break a limit: the writer never lets that happen.
     pub fn encode(&self) -> Option<Vec<u8>> {
+        self.encode_for(KEY_MAX)
+    }
+
+    /// [`encode`](Self::encode) with a key limit. Version 2's object tree
+    /// passes [`KEY_MAX_V2`]; everything else passes [`KEY_MAX`].
+    pub fn encode_for(&self, key_max: usize) -> Option<Vec<u8>> {
         let mut out = Vec::with_capacity(NODE);
         out.extend_from_slice(&NODE_MAGIC);
         out.push(self.level);
@@ -928,7 +1056,7 @@ impl NodeImage {
         match &self.items {
             Items::Leaf(items) => {
                 for (key, value) in items {
-                    if key.is_empty() || key.len() > KEY_MAX || value.len() > VALUE_MAX {
+                    if key.is_empty() || key.len() > key_max || value.len() > VALUE_MAX {
                         return None;
                     }
                     out.extend_from_slice(&(key.len() as u16).to_le_bytes());
@@ -939,7 +1067,7 @@ impl NodeImage {
             }
             Items::Inner(items) => {
                 for (key, pointer) in items {
-                    if key.is_empty() || key.len() > KEY_MAX {
+                    if key.is_empty() || key.len() > key_max {
                         return None;
                     }
                     out.extend_from_slice(&(key.len() as u16).to_le_bytes());
@@ -957,20 +1085,33 @@ impl NodeImage {
         Some(out)
     }
 
-    /// Reads a node.
+    /// Reads a node. The tree byte must be the pool or a volume, and a key
+    /// must fit in [`KEY_MAX`]. A snapshot node and a version-2 object-tree
+    /// key are refused here; [`decode_for`](Self::decode_for) takes them.
     pub fn decode(bytes: &[u8]) -> Result<Self, Error> {
+        Self::decode_for(bytes, KEY_MAX, None)
+    }
+
+    /// [`decode`](Self::decode) with a key limit. `tree` of `None` allows the
+    /// pool and a volume tree; `Some` requires that tree byte, which is how a
+    /// snapshot node is read without letting [`decode`](Self::decode) take one.
+    pub fn decode_for(bytes: &[u8], key_max: usize, tree: Option<u8>) -> Result<Self, Error> {
         if bytes.len() != NODE || bytes[0..4] != NODE_MAGIC {
             return corrupt("node");
         }
         let mut r = Reader::new(&bytes[4..NODE_HEADER], "node");
         let level = r.u8()?;
-        let tree = r.u8()?;
+        let found = r.u8()?;
         let count = r.u16()? as usize;
         let used = r.u32()? as usize;
         r.zeros(4)?;
         let birth = r.u64()?;
         r.zeros(8)?;
-        if level > LEVEL_MAX || !(tree == TREE_POOL || tree == TREE_VOLUME) || !(NODE_HEADER..=NODE).contains(&used) {
+        let tree_ok = match tree {
+            Some(want) => found == want,
+            None => found == TREE_POOL || found == TREE_VOLUME,
+        };
+        if level > LEVEL_MAX || !tree_ok || !(NODE_HEADER..=NODE).contains(&used) {
             return corrupt("node");
         }
         if bytes[used..].iter().any(|&b| b != 0) {
@@ -978,7 +1119,7 @@ impl NodeImage {
         }
         let mut r = Reader::new(&bytes[NODE_HEADER..used], "node");
         let key_of = |r: &mut Reader<'_>, length: usize, last: Option<&[u8]>| -> Result<Vec<u8>, Error> {
-            if length == 0 || length > KEY_MAX {
+            if length == 0 || length > key_max {
                 return corrupt("node");
             }
             let key = r.take(length)?;
@@ -1018,7 +1159,7 @@ impl NodeImage {
         r.end()?;
         Ok(Self {
             level,
-            tree,
+            tree: found,
             birth,
             items,
         })

@@ -36,6 +36,7 @@ fn base() -> &'static Base {
             name: "fuzz".into(),
             retention: Retention::DEFAULT,
             stamp: Stamp { boot: [1; 16], monotonic: 1, wall: Some(1) },
+            version: 1,
         };
         let mut fs = Fs::format(MemDevice::new(512), options).unwrap();
         let root = fs.root();

@@ -16,9 +16,9 @@ use alloc::vec::Vec;
 use crate::Error;
 use crate::device::{BLOCK, BlockDevice};
 use crate::format::{
-    ATTR_MAX, CommitRecord, FEATURE_FILE_FLAGS, INLINE_MAX, KIND_CHUNK, Kind, NODE, ObjectRecord, Pointer, REUSE_DELAY, RootRecord, SLOTS,
-    TREE_POOL, TREE_VOLUME, VolumeRecord, chunk_offset, entry_decode, item, key_numbers, name_ok, object_key_parts,
-    table,
+    ATTR_MAX, CommitRecord, FEATURE_FILE_FLAGS, INLINE_MAX, KEY_MAX, KEY_MAX_V2, KIND_CHUNK, Kind, NODE, ObjectRecord, Pointer, REUSE_DELAY,
+    RootRecord, SLOTS, TREE_POOL, TREE_SNAPSHOT, TREE_VOLUME, VERSION_2, VolumeRecord, chunk_offset, entry_decode, item, key_numbers,
+    name_ok, object_key_parts, past_parts, table,
 };
 use crate::fs::{Fs, ROOT, VOLUME};
 use crate::ops::{Handle, Rights};
@@ -147,17 +147,36 @@ enum Seen<'a> {
     Bad(&'a Pointer, Error),
 }
 
+fn claim(owner: &mut [u8], report: &mut CheckReport, start: u64, count: u64, who: u8, what: &str) {
+    let total = owner.len() as u64;
+    match start.checked_add(count) {
+        Some(end) if end <= total && count > 0 => {
+            for block in start..end {
+                let slot = &mut owner[block as usize];
+                if *slot != 0 {
+                    report.fault(format!("block {block} has two owners: {what} and owner {slot}"));
+                    break;
+                }
+                *slot = who;
+            }
+        }
+        _ => report.fault(format!("{what} at {start}+{count} leaves the data area")),
+    }
+}
+
 /// Visits every node and item below `pointer`, going on past what cannot be
 /// read. `skip` is asked about each node before it is read.
 fn walk<D: BlockDevice>(
     st: &mut Store<D>,
     kind: u8,
+    key_max: usize,
     pointer: &Pointer,
     low: Option<&[u8]>,
     high: Option<&[u8]>,
     skip: &mut dyn FnMut(&Pointer) -> bool,
     visit: &mut dyn FnMut(Seen<'_>),
 ) {
+    st.key_max = key_max;
     if skip(pointer) {
         return;
     }
@@ -187,7 +206,7 @@ fn walk<D: BlockDevice>(
                 // The first child also takes keys below its own.
                 let below = if i == 0 { low } else { Some(k.as_slice()) };
                 let above = children.get(i + 1).map(|next| next.0.as_slice()).or(high);
-                walk(st, kind, child, below, above, skip, visit);
+                walk(st, kind, key_max, child, below, above, skip, visit);
             }
         }
     }
@@ -227,21 +246,6 @@ impl<D: BlockDevice> Fs<D> {
         let total = self.st.geo.data_blocks();
         // Who owns each block of the data area: 0 nobody yet.
         let mut owner = alloc::vec![0u8; total as usize];
-        let mut claim = |report: &mut CheckReport, start: u64, count: u64, who: u8, what: &str| {
-            match start.checked_add(count) {
-                Some(end) if end <= total && count > 0 => {
-                    for block in start..end {
-                        let slot = &mut owner[block as usize];
-                        if *slot != 0 {
-                            report.fault(format!("block {block} has two owners: {what} and owner {slot}"));
-                            break;
-                        }
-                        *slot = who;
-                    }
-                }
-                _ => report.fault(format!("{what} at {start}+{count} leaves the data area")),
-            }
-        };
 
         // The root in use, and the rings.
         let mut slots = alloc::vec![0u8; SLOTS as usize * BLOCK];
@@ -298,10 +302,11 @@ impl<D: BlockDevice> Fs<D> {
         let mut free: Vec<(u64, u64)> = Vec::new();
         let mut waiting: Vec<(u64, u64, u64)> = Vec::new();
         let mut pool_nodes: Vec<Pointer> = Vec::new();
+        let mut held: Vec<(u64, u64, u64, u64)> = Vec::new();
         let seq = self.seq;
         {
             let report = &mut report;
-            walk(&mut self.st, TREE_POOL, &root.tree, None, None, &mut |_| false, &mut |seen| match seen {
+            walk(&mut self.st, TREE_POOL, KEY_MAX, &root.tree, None, None, &mut |_| false, &mut |seen| match seen {
                 Seen::Node(pointer) => {
                     if pointer.birth > seq {
                         report.fault(format!("pool node at {} is born after the root", pointer.address));
@@ -364,6 +369,14 @@ impl<D: BlockDevice> Fs<D> {
                                 }
                                 waiting.push((sequence, start, count));
                             }
+                            table::HELD if root.version == VERSION_2 => {
+                                let ([id, death, birth, object], rest) = key_numbers::<4>(k)?;
+                                let blocks = u64::from_le_bytes(<[u8; 8]>::try_from(v).map_err(|_| bad)?);
+                                if id != VOLUME || !rest.is_empty() || death <= birth {
+                                    return Err(bad);
+                                }
+                                held.push((object, death, birth, blocks));
+                            }
                             _ => return Err(bad),
                         }
                         Ok(())
@@ -375,7 +388,7 @@ impl<D: BlockDevice> Fs<D> {
             });
         }
         for pointer in &pool_nodes {
-            claim(&mut report, pointer.address, pointer.blocks(), 3, "a pool tree node");
+            claim(&mut owner, &mut report, pointer.address, pointer.blocks(), 3, "a pool tree node");
             report.pool_blocks += pointer.blocks();
             report.nodes += 1;
         }
@@ -385,7 +398,7 @@ impl<D: BlockDevice> Fs<D> {
                 report.fault(format!("free runs touch or overlap at {start}"));
             }
             end_of_last = start.checked_add(count);
-            claim(&mut report, start, count, 1, "a free run");
+            claim(&mut owner, &mut report, start, count, 1, "a free run");
             report.free_blocks += count;
         }
         for &(sequence, start, count) in &waiting {
@@ -395,7 +408,7 @@ impl<D: BlockDevice> Fs<D> {
             if sequence.checked_add(REUSE_DELAY).is_some_and(|until| until < seq) {
                 report.fault(format!("a run freed at {sequence} is still waiting at {seq}"));
             }
-            claim(&mut report, start, count, 2, "a waiting run");
+            claim(&mut owner, &mut report, start, count, 2, "a waiting run");
             report.waiting_blocks += count;
         }
         if report.free_blocks != root.free || report.waiting_blocks != root.waiting {
@@ -458,6 +471,11 @@ impl<D: BlockDevice> Fs<D> {
             }
         }
 
+        if root.version == VERSION_2 {
+            self.check_version2(&mut report, &root, &volume, &commits, &mut owner, &held, &mut dead);
+            return Ok(report);
+        }
+
         // Every kept commit.
         let mut runs: BTreeMap<u64, Run> = BTreeMap::new();
         let newest = commits.len().saturating_sub(1);
@@ -500,7 +518,7 @@ impl<D: BlockDevice> Fs<D> {
                 };
                 let mut nodes: Vec<Pointer> = Vec::new();
                 let mut items: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
-                walk(&mut self.st, TREE_VOLUME, &commit.tree, None, None, &mut |_| false, &mut |seen| match seen {
+                walk(&mut self.st, TREE_VOLUME, KEY_MAX, &commit.tree, None, None, &mut |_| false, &mut |seen| match seen {
                     Seen::Node(pointer) => nodes.push(*pointer),
                     Seen::Bad(pointer, error) => report.fault(format!("commit {at}: node at {}: {error}", pointer.address)),
                     Seen::Item(k, v) => items.push((k.to_vec(), v.to_vec())),
@@ -569,7 +587,7 @@ impl<D: BlockDevice> Fs<D> {
                     }
                 }
             }
-            Self::check_objects(&mut report, commit, &objects);
+            Self::check_objects(&mut report, commit, &objects, false);
         }
 
         // The dead list against what the commits reach.
@@ -578,7 +596,7 @@ impl<D: BlockDevice> Fs<D> {
         let mut dead_blocks = 0;
         for (&address, run) in &runs {
             report.volume_blocks += run.blocks;
-            claim(&mut report, address, run.blocks, 4, "a block a commit reaches");
+            claim(&mut owner, &mut report, address, run.blocks, 4, "a block a commit reaches");
             if run.count != run.last - run.first + 1 {
                 report.fault(format!("the run at {address} is not reached by every commit between its first and last"));
             }
@@ -634,7 +652,496 @@ impl<D: BlockDevice> Fs<D> {
         Ok(report)
     }
 
-    fn check_objects(report: &mut CheckReport, commit: &CommitRecord, objects: &Objects) {
+    /// Section 14.5 at a version-2 root. Pool, free and waiting blocks are
+    /// already claimed. Object-tree nodes, snapshot nodes and chunk runs are
+    /// claimed here.
+    fn check_version2(
+        &mut self,
+        report: &mut CheckReport,
+        root: &RootRecord,
+        volume: &VolumeRecord,
+        commits: &[CommitRecord],
+        owner: &mut [u8],
+        held: &[(u64, u64, u64, u64)],
+        dead: &mut BTreeMap<u64, (u64, u64, u64)>,
+    ) {
+        struct VerSeen {
+            record: Option<ObjectRecord>,
+            chunks: Vec<(u64, Pointer)>,
+            inline: Option<usize>,
+        }
+        struct FileSeen {
+            current: Option<VerSeen>,
+            past: BTreeMap<u64, VerSeen>,
+            forgot: bool,
+        }
+        struct Stub {
+            sequence: u64,
+            object: u64,
+            record: ObjectRecord,
+        }
+        fn slot<'a>(file: &'a mut FileSeen, seq: Option<u64>) -> &'a mut VerSeen {
+            if let Some(seq) = seq {
+                return file.past.entry(seq).or_insert(VerSeen { record: None, chunks: Vec::new(), inline: None });
+            }
+            file.current.get_or_insert(VerSeen { record: None, chunks: Vec::new(), inline: None })
+        }
+        fn find<'a>(file: &'a FileSeen, changed: u64) -> Option<&'a VerSeen> {
+            if file.current.as_ref().is_some_and(|ver| ver.record.is_some_and(|r| r.changed == changed)) {
+                file.current.as_ref()
+            } else {
+                file.past.get(&changed)
+            }
+        }
+        fn withheld(file: &FileSeen) -> bool {
+            if file.forgot || file.current.as_ref().is_some_and(|ver| ver.record.is_some_and(|r| r.no_history())) {
+                return true;
+            }
+            file.current.is_none() && !file.past.is_empty() && file.past.values().all(|ver| ver.record.is_some_and(|r| r.no_history()))
+        }
+        fn versions_death(file: &FileSeen, changed: u64, stubs: &[Stub], id: u64, commits: &[CommitRecord]) -> u64 {
+            let mut later = None;
+            if let Some(cur) = file.current.as_ref().and_then(|ver| ver.record) {
+                if cur.changed > changed {
+                    later = Some(cur.changed);
+                }
+            }
+            for seq in file.past.keys() {
+                if *seq > changed {
+                    later = Some(later.map_or(*seq, |got: u64| got.min(*seq)));
+                }
+            }
+            if let Some(death) = later {
+                return death;
+            }
+            let last = stubs.iter().filter(|stub| stub.object == id && stub.record.changed == changed).map(|stub| stub.sequence).max();
+            match last {
+                Some(named) => commits.iter().map(|commit| commit.sequence).find(|seq| *seq > named).unwrap_or(0),
+                None => 0,
+            }
+        }
+
+        let Some(object_root) = root.object_tree else {
+            report.fault("a version-2 root has no object tree".into());
+            return;
+        };
+        let (nodes, items) = self.collect(TREE_VOLUME, KEY_MAX_V2, &object_root, report, "object node");
+        let mut files: BTreeMap<u64, FileSeen> = BTreeMap::new();
+        let mut last: Option<Vec<u8>> = None;
+        let mut head_blocks = 0u64;
+        for pointer in &nodes {
+            if pointer.birth > root.sequence {
+                report.fault(format!("object node at {} is born after the root", pointer.address));
+            }
+            if dead.contains_key(&pointer.address) {
+                report.fault(format!("the dead list names object node {}", pointer.address));
+                dead.remove(&pointer.address);
+            }
+            claim(owner, report, pointer.address, pointer.blocks(), 5, "an object-tree node");
+            report.nodes += 1;
+            report.volume_blocks += pointer.blocks();
+            head_blocks += pointer.blocks();
+        }
+        for (k, v) in &items {
+            if last.as_deref().is_some_and(|last| last >= k.as_slice()) {
+                report.fault(format!("object tree keys out of order at {k:02x?}"));
+            }
+            last = Some(k.clone());
+            let Ok((id, kind, rest)) = object_key_parts(k) else {
+                report.fault(format!("object tree key {k:02x?}"));
+                continue;
+            };
+            if id == 0 {
+                report.fault(format!("object tree key {k:02x?} names object 0"));
+                continue;
+            }
+            let file = files.entry(id).or_insert(FileSeen { current: None, past: BTreeMap::new(), forgot: false });
+            let marked = |record: &ObjectRecord, report: &mut CheckReport| {
+                if (record.no_history() || record.never_purge()) && root.features[2] & FEATURE_FILE_FLAGS == 0 {
+                    report.fault(format!("object {id} is marked and the root lacks the feature flag"));
+                }
+            };
+            match kind {
+                item::RECORD if rest.is_empty() => {
+                    match crate::format::decode_object(VERSION_2, v) {
+                        Ok(record) if record.kind == Kind::File => {
+                            marked(&record, report);
+                            let ver = slot(file, None);
+                            if ver.record.is_some() {
+                                report.fault(format!("object {id} has two current records"));
+                            }
+                            ver.record = Some(record);
+                        }
+                        Ok(_) => report.fault(format!("object {id} is a directory in the object tree")),
+                        Err(error) => report.fault(format!("object {id}: {error}")),
+                    }
+                }
+                item::ATTR => {
+                    let Ok(name) = core::str::from_utf8(rest) else {
+                        report.fault(format!("object {id} has an attribute name that is not UTF-8"));
+                        continue;
+                    };
+                    if !name_ok(name) || v.len() > ATTR_MAX {
+                        report.fault(format!("object {id} has attribute {name:?}"));
+                    }
+                    slot(file, None);
+                }
+                item::CHUNK => match (chunk_offset(rest), Pointer::decode(v)) {
+                    (Ok(offset), Ok(pointer)) if pointer.kind == KIND_CHUNK => slot(file, None).chunks.push((offset, pointer)),
+                    _ => report.fault(format!("object {id} has a bad chunk key")),
+                },
+                item::INLINE if rest.is_empty() && v.len() <= INLINE_MAX => {
+                    slot(file, None).inline = Some(v.len());
+                }
+                item::PAST => match past_parts(k) {
+                    Ok((_, seq, inner, tail)) => {
+                        let ver = slot(file, Some(seq));
+                        match inner {
+                            item::RECORD if tail.is_empty() => match crate::format::decode_object(VERSION_2, v) {
+                                Ok(record) if record.kind == Kind::File && record.changed == seq => {
+                                    marked(&record, report);
+                                    if ver.record.is_some() {
+                                        report.fault(format!("object {id} version {seq} has two records"));
+                                    }
+                                    ver.record = Some(record);
+                                }
+                                Ok(_) => report.fault(format!("object {id} version {seq} is not that file version")),
+                                Err(error) => report.fault(format!("object {id} version {seq}: {error}")),
+                            },
+                            item::ATTR => {
+                                let Ok(name) = core::str::from_utf8(tail) else {
+                                    report.fault(format!("object {id} version {seq} has an attribute name that is not UTF-8"));
+                                    continue;
+                                };
+                                if !name_ok(name) || v.len() > ATTR_MAX {
+                                    report.fault(format!("object {id} version {seq} has attribute {name:?}"));
+                                }
+                            }
+                            item::CHUNK => match (chunk_offset(tail), Pointer::decode(v)) {
+                                (Ok(offset), Ok(pointer)) if pointer.kind == KIND_CHUNK => ver.chunks.push((offset, pointer)),
+                                _ => report.fault(format!("object {id} version {seq} has a bad chunk")),
+                            },
+                            item::INLINE if tail.is_empty() && v.len() <= INLINE_MAX => ver.inline = Some(v.len()),
+                            _ => report.fault(format!("object {id} version {seq} has kind {inner}")),
+                        }
+                    }
+                    Err(error) => report.fault(format!("object tree key {k:02x?}: {error}")),
+                },
+                item::FORGOT if rest.is_empty() && v.is_empty() => file.forgot = true,
+                item::ENTRY => report.fault(format!("object {id} has a directory entry in the object tree")),
+                _ => report.fault(format!("object tree key {k:02x?}")),
+            }
+        }
+
+        let mut chunk_of: BTreeMap<u64, (u64, u64)> = BTreeMap::new();
+        for (&id, file) in &files {
+            if let Some(cur) = &file.current {
+                if cur.record.is_none() {
+                    report.fault(format!("object {id} has items and no record"));
+                }
+                if file.past.contains_key(&cur.record.map(|r| r.changed).unwrap_or(0)) && cur.record.is_some() {
+                    report.fault(format!("object {id} stores its current version under 06 as well"));
+                }
+            }
+            let past_flag = file.past.values().any(|ver| ver.record.is_some_and(|r| r.no_history()));
+            let current_flag = file.current.as_ref().is_some_and(|ver| ver.record.is_some_and(|r| r.no_history()));
+            if past_flag && !current_flag && !file.forgot && file.current.is_some() {
+                report.fault(format!("object {id} has NO_HISTORY on a past version only"));
+            }
+            let gone = withheld(file);
+            let mut versions: Vec<&VerSeen> = file.past.values().collect();
+            if let Some(cur) = &file.current {
+                versions.push(cur);
+            }
+            for ver in &versions {
+                let Some(record) = ver.record else {
+                    report.fault(format!("object {id} has items and no record"));
+                    continue;
+                };
+                let Some(owner_ver) = find(file, record.content) else {
+                    report.fault(format!("object {id} version {} names a missing content owner {}", record.changed, record.content));
+                    continue;
+                };
+                let Some(owned) = owner_ver.record else {
+                    report.fault(format!("object {id} content {} has no record", record.content));
+                    continue;
+                };
+                if owned.size != record.size || owned.chunk_shift != record.chunk_shift || owned.inline() != record.inline() {
+                    report.fault(format!("object {id} version {} does not agree with content {}", record.changed, record.content));
+                }
+                let stores = record.content == record.changed;
+                let is_current = file.current.as_ref().and_then(|ver| ver.record).is_some_and(|cur| cur.changed == record.changed);
+                // Setting NO_HISTORY removes past 04/05 items and leaves the
+                // record, including an INLINE flag whose bytes are gone.
+                if gone && !is_current {
+                    if !ver.chunks.is_empty() || ver.inline.is_some() {
+                        report.fault(format!("object {id} keeps past content after NO_HISTORY"));
+                    }
+                } else if !stores && (!ver.chunks.is_empty() || ver.inline.is_some()) {
+                    report.fault(format!("object {id} version {} stores bytes it does not own", record.changed));
+                } else if stores && record.inline() {
+                    if ver.inline != Some(record.size as usize) {
+                        report.fault(format!("object {id} version {} inline content does not match its size", record.changed));
+                    }
+                } else if ver.inline.is_some() {
+                    report.fault(format!("object {id} version {} has inline content and is not the inline owner", record.changed));
+                }
+                if !stores {
+                    continue;
+                }
+                for &(offset, pointer) in &ver.chunks {
+                    let fits = record.kind == Kind::File
+                        && !record.inline()
+                        && offset % record.chunk_size() == 0
+                        && offset < record.size
+                        && u64::from(pointer.length) <= record.chunk_size().min(record.size - offset)
+                        && pointer.birth <= record.changed
+                        && pointer.birth <= root.sequence;
+                    if !fits {
+                        report.fault(format!("object {id} version {}: chunk at {offset} does not fit", record.changed));
+                    }
+                    if dead.contains_key(&pointer.address) {
+                        report.fault(format!("the dead list names chunk {}", pointer.address));
+                        dead.remove(&pointer.address);
+                    }
+                    match chunk_of.get(&pointer.address) {
+                        Some(&(other, blocks)) if other != id || blocks != pointer.blocks() => {
+                            report.fault(format!("chunk at {} is stored by files {other} and {id}", pointer.address));
+                        }
+                        Some(_) => {}
+                        None => {
+                            chunk_of.insert(pointer.address, (id, pointer.blocks()));
+                            claim(owner, report, pointer.address, pointer.blocks(), 8, "a chunk");
+                            report.chunks += 1;
+                            report.volume_blocks += pointer.blocks();
+                        }
+                    }
+                }
+            }
+        }
+
+        if commits.is_empty() {
+            report.fault("no commits".into());
+        }
+        let newest = commits.len().saturating_sub(1);
+        let mut runs: BTreeMap<u64, (u64, u64, usize, usize, usize)> = BTreeMap::new();
+        let mut stubs: Vec<Stub> = Vec::new();
+        for (index, commit) in commits.iter().enumerate() {
+            report.commits += 1;
+            let (nodes, items) = self.collect(TREE_SNAPSHOT, KEY_MAX, &commit.tree, report, "snapshot node");
+            for pointer in &nodes {
+                if pointer.birth > commit.sequence {
+                    report.fault(format!("commit {}: snapshot node at {} is born at {}", commit.sequence, pointer.address, pointer.birth));
+                }
+                let run = runs.entry(pointer.address).or_insert((pointer.blocks(), pointer.birth, index, index, 0));
+                if run.0 != pointer.blocks() || run.1 != pointer.birth {
+                    report.fault(format!("commit {}: snapshot node at {} differs from an older snapshot", commit.sequence, pointer.address));
+                }
+                if run.4 == 0 {
+                    report.nodes += 1;
+                }
+                if run.3 != index || run.4 == 0 {
+                    run.3 = index;
+                    run.4 += 1;
+                } else {
+                    report.fault(format!("commit {}: snapshot node at {} is reached twice", commit.sequence, pointer.address));
+                }
+            }
+            let mut objects = Objects::default();
+            let mut last: Option<Vec<u8>> = None;
+            for (k, v) in &items {
+                if last.as_deref().is_some_and(|last| last >= k.as_slice()) {
+                    report.fault(format!("commit {}: keys out of order at {k:02x?}", commit.sequence));
+                }
+                last = Some(k.clone());
+                let Ok((id, kind, rest)) = object_key_parts(k) else {
+                    report.fault(format!("commit {}: key {k:02x?}", commit.sequence));
+                    continue;
+                };
+                match kind {
+                    item::RECORD if rest.is_empty() => match crate::format::decode_object(VERSION_2, v) {
+                        Ok(record) => {
+                            if record.kind == Kind::File {
+                                if !rest.is_empty() {
+                                    report.fault(format!("commit {}: file {id} has another key", commit.sequence));
+                                }
+                                stubs.push(Stub { sequence: commit.sequence, object: id, record });
+                            } else if kind == item::RECORD {
+                                // directory
+                            }
+                            if (record.no_history() || record.never_purge()) && root.features[2] & FEATURE_FILE_FLAGS == 0 {
+                                report.fault(format!("commit {}: object {id} is marked and the root lacks the feature flag", commit.sequence));
+                            }
+                            objects.records.insert(id, record);
+                        }
+                        Err(error) => report.fault(format!("commit {}: object {id}: {error}", commit.sequence)),
+                    },
+                    item::ATTR | item::CHUNK | item::INLINE => {
+                        let file = objects.records.get(&id).is_some_and(|r| r.kind == Kind::File)
+                            || stubs.iter().any(|s| s.sequence == commit.sequence && s.object == id);
+                        if file || kind != item::ATTR {
+                            report.fault(format!("commit {}: snapshot holds a file key {kind} for {id}", commit.sequence));
+                        } else {
+                            let Ok(name) = core::str::from_utf8(rest) else {
+                                report.fault(format!("commit {}: attribute name", commit.sequence));
+                                continue;
+                            };
+                            if !name_ok(name) || v.len() > ATTR_MAX {
+                                report.fault(format!("commit {}: attribute {name:?}", commit.sequence));
+                            }
+                            objects.attrs.push(id);
+                        }
+                    }
+                    item::ENTRY => {
+                        let Ok(name) = core::str::from_utf8(rest) else {
+                            report.fault(format!("commit {}: entry name", commit.sequence));
+                            continue;
+                        };
+                        match entry_decode(v) {
+                            Ok((object, ekind)) if name_ok(name) => objects.entries.push((id, name.into(), object, ekind)),
+                            _ => report.fault(format!("commit {}: entry {name:?}", commit.sequence)),
+                        }
+                    }
+                    _ => report.fault(format!("commit {}: key {k:02x?}", commit.sequence)),
+                }
+            }
+            Self::check_objects(report, commit, &objects, true);
+        }
+
+        for (&id, file) in &files {
+            let gone = withheld(file);
+            if let (Some(cur), Some(record)) = (&file.current, file.current.as_ref().and_then(|v| v.record)) {
+                let _ = cur;
+                let head = commits.get(newest);
+                let stub = head.and_then(|commit| {
+                    stubs.iter().find(|s| s.sequence == commit.sequence && s.object == id)
+                });
+                match stub {
+                    Some(stub) if stub.record == record => {}
+                    Some(_) => report.fault(format!("object {id}: the head stub is not the current record")),
+                    None => report.fault(format!("object {id}: the head snapshot has no stub")),
+                }
+            }
+            for stub in stubs.iter().filter(|s| s.object == id) {
+                if let Some(ver) = find(file, stub.record.changed) {
+                    if ver.record != Some(stub.record) {
+                        report.fault(format!("commit {}: file {id} stub is not the held record", stub.sequence));
+                    }
+                } else if !(gone || stub.record.no_history()) {
+                    report.fault(format!("commit {}: file {id} names version {}, which is absent", stub.sequence, stub.record.changed));
+                }
+            }
+            if gone {
+                if held.iter().any(|row| row.0 == id) {
+                    report.fault(format!("object {id} has a held-table item after NO_HISTORY"));
+                }
+                continue;
+            }
+            for (changed, ver) in &file.past {
+                let Some(record) = ver.record else { continue };
+                let named = stubs.iter().any(|s| s.object == id && s.record.changed == *changed);
+                if !named {
+                    continue;
+                }
+                let death = versions_death(file, *changed, &stubs, id, commits);
+                let blocks: u64 = if record.content == record.changed {
+                    ver.chunks.iter().map(|(_, p)| p.blocks()).sum()
+                } else {
+                    0
+                };
+                let rows: Vec<_> = held.iter().filter(|row| row.0 == id && row.2 == *changed).copied().collect();
+                match rows.as_slice() {
+                    [( _, death_got, _, blocks_got)] if *death_got == death && *blocks_got == blocks => {}
+                    [] => report.fault(format!("object {id} version {changed} is named by a snapshot and has no held-table item")),
+                    _ => report.fault(format!("object {id} version {changed} held-table item does not match death {death} and {blocks} blocks")),
+                }
+            }
+        }
+        for &(object, death, birth, _) in held {
+            let Some(file) = files.get(&object) else {
+                report.fault(format!("held-table item for object {object}, which has no file"));
+                continue;
+            };
+            if withheld(file) {
+                continue;
+            }
+            let named = file.past.get(&birth).is_some_and(|ver| ver.record.is_some())
+                && stubs.iter().any(|s| s.object == object && s.record.changed == birth);
+            if !named {
+                report.fault(format!("held-table item for object {object} version {birth} (death {death}), which no snapshot names"));
+            }
+        }
+
+        let mut dead_blocks = 0u64;
+        for (&address, &(blocks, birth, first, last, count)) in &runs {
+            report.volume_blocks += blocks;
+            let head = last == newest && !commits.is_empty();
+            claim(owner, report, address, blocks, if head { 6 } else { 7 }, "a snapshot node");
+            if count != last - first + 1 {
+                report.fault(format!("snapshot node {address} is not reached by every snapshot between its first and last"));
+            }
+            if commits.is_empty() {
+                continue;
+            }
+            let first_seq = commits[first].sequence;
+            if birth > first_seq || (first > 0 && commits[first - 1].sequence >= birth) {
+                report.fault(format!("snapshot node {address}, born at {birth}, is first reached by commit {first_seq}"));
+            }
+            let listed = dead.remove(&address);
+            if head {
+                head_blocks += blocks;
+                if listed.is_some() {
+                    report.fault(format!("snapshot node {address} is in the dead list and the head reaches it"));
+                }
+            } else {
+                dead_blocks += blocks;
+                let last_seq = commits[last].sequence;
+                let next = commits.get(last + 1).map(|c| c.sequence);
+                match (listed, next) {
+                    (Some((death, dbirth, dblocks)), Some(next))
+                        if dbirth == birth && dblocks == blocks && last_seq < death && death <= next => {}
+                    (Some((death, dbirth, dblocks)), _) => report.fault(format!(
+                        "the dead-list item for {address} says born {dbirth}, died {death}, {dblocks} blocks; the snapshots say born {birth}, last reached by {last_seq}"
+                    )),
+                    (None, _) => report.fault(format!("snapshot node {address}, last reached by commit {last_seq}, is not in the dead list")),
+                }
+            }
+        }
+        for (address, (death, birth, _)) in dead.iter() {
+            report.fault(format!("the dead list holds {address} (born {birth}, died {death}), which no kept snapshot reaches"));
+        }
+        if head_blocks != volume.head_blocks || dead_blocks != volume.dead_blocks {
+            report.fault(format!(
+                "the volume record says {} head and {} dead blocks; the trees reach {} and {}",
+                volume.head_blocks, volume.dead_blocks, head_blocks, dead_blocks
+            ));
+        }
+        let unowned = owner.iter().filter(|&&who| who == 0).count();
+        if unowned != 0 {
+            let first = owner.iter().position(|&who| who == 0).unwrap_or(0);
+            report.fault(format!("{unowned} blocks have no owner, the first at {first}"));
+        }
+    }
+
+    fn collect(
+        &mut self,
+        kind: u8,
+        key_max: usize,
+        pointer: &Pointer,
+        report: &mut CheckReport,
+        what: &str,
+    ) -> (Vec<Pointer>, Vec<(Vec<u8>, Vec<u8>)>) {
+        let mut nodes = Vec::new();
+        let mut items = Vec::new();
+        walk(&mut self.st, kind, key_max, pointer, None, None, &mut |_| false, &mut |seen| match seen {
+            Seen::Node(pointer) => nodes.push(*pointer),
+            Seen::Bad(pointer, error) => report.fault(format!("{what} at {}: {error}", pointer.address)),
+            Seen::Item(k, v) => items.push((k.to_vec(), v.to_vec())),
+        });
+        (nodes, items)
+    }
+
+    fn check_objects(report: &mut CheckReport, commit: &CommitRecord, objects: &Objects, snapshot: bool) {
         let at = commit.sequence;
         let mut named: BTreeMap<u64, u32> = BTreeMap::new();
         let mut below: BTreeMap<u64, Vec<u64>> = BTreeMap::new();
@@ -670,6 +1177,9 @@ impl<D: BlockDevice> Fs<D> {
             match (record.inline(), objects.inline.get(&id)) {
                 (true, Some(&length)) if length as u64 == record.size => {}
                 (false, None) => {}
+                // A snapshot stub names the version. The inline bytes live in
+                // the object tree, on the content owner.
+                (true, None) if snapshot && record.kind == Kind::File => {}
                 _ => report.fault(format!("commit {at}: object {id}'s inline content does not match its record")),
             }
         }
@@ -723,6 +1233,9 @@ impl<D: BlockDevice> Fs<D> {
     }
 
     fn sweep(&mut self, read_chunks: bool, each: &mut dyn FnMut(LiveRun)) -> Result<ScrubReport, Error> {
+        if self.version == VERSION_2 {
+            return self.sweep_v2(read_chunks, each);
+        }
         let mut report = ScrubReport::default();
         let mut done: BTreeSet<u64> = BTreeSet::new();
         let mut trees: Vec<(u64, u8, Pointer)> = Vec::new();
@@ -756,6 +1269,7 @@ impl<D: BlockDevice> Fs<D> {
                 walk(
                     &mut self.st,
                     kind,
+                    KEY_MAX,
                     &root,
                     None,
                     None,
@@ -845,6 +1359,128 @@ impl<D: BlockDevice> Fs<D> {
                         error,
                     }),
                 }
+            }
+        }
+        Ok(report)
+    }
+
+    fn sweep_v2(&mut self, read_chunks: bool, each: &mut dyn FnMut(LiveRun)) -> Result<ScrubReport, Error> {
+        let mut report = ScrubReport::default();
+        let mut done: BTreeSet<u64> = BTreeSet::new();
+        let mut trees: Vec<(u64, u8, Pointer, usize)> = Vec::new();
+        match &self.pool.root {
+            Link::Disk(pointer) => trees.push((0, TREE_POOL, *pointer, KEY_MAX)),
+            Link::Mem(_) => return Err(Error::Busy),
+        }
+        for sequence in self.commits.clone() {
+            match self.commit_record(sequence) {
+                Ok(record) => trees.push((sequence, TREE_SNAPSHOT, record.tree, KEY_MAX)),
+                Err(error) => report.errors.push(ScrubError {
+                    address: 0,
+                    blocks: 0,
+                    what: "pool node",
+                    commit: sequence,
+                    object: 0,
+                    error,
+                }),
+            }
+        }
+        match self.objects.as_ref().map(|tree| &tree.root) {
+            Some(Link::Disk(pointer)) => trees.push((0, TREE_VOLUME, *pointer, KEY_MAX_V2)),
+            Some(Link::Mem(_)) => return Err(Error::Busy),
+            None => report.errors.push(ScrubError {
+                address: 0,
+                blocks: 0,
+                what: "volume node",
+                commit: 0,
+                object: 0,
+                error: Error::Corrupt("no object tree"),
+            }),
+        }
+        let mut chunks: Vec<(u64, Pointer)> = Vec::new();
+        for (commit, kind, root, key_max) in trees {
+            let what = if kind == TREE_POOL { "pool node" } else { "volume node" };
+            let mut fresh: Vec<u64> = Vec::new();
+            walk(
+                &mut self.st,
+                kind,
+                key_max,
+                &root,
+                None,
+                None,
+                &mut |pointer| done.contains(&pointer.address),
+                &mut |seen| match seen {
+                    Seen::Node(pointer) => {
+                        report.nodes += 1;
+                        report.bytes += NODE as u64;
+                        fresh.push(pointer.address);
+                        each(LiveRun {
+                            address: pointer.address,
+                            blocks: pointer.blocks(),
+                            bytes: NODE as u64,
+                            what,
+                            level: pointer.level,
+                            commit,
+                        });
+                    }
+                    Seen::Bad(pointer, error) => report.errors.push(ScrubError {
+                        address: pointer.address,
+                        blocks: pointer.blocks(),
+                        what,
+                        commit,
+                        object: 0,
+                        error,
+                    }),
+                    Seen::Item(k, v) => {
+                        if kind != TREE_VOLUME {
+                            return;
+                        }
+                        let chunk = match object_key_parts(k) {
+                            Ok((object, item::CHUNK, _)) => Some((object, v)),
+                            Ok((object, item::PAST, _)) => match past_parts(k) {
+                                Ok((_, _, item::CHUNK, _)) => Some((object, v)),
+                                _ => None,
+                            },
+                            _ => None,
+                        };
+                        if let Some((object, value)) = chunk {
+                            if let Ok(pointer) = Pointer::decode(value) {
+                                chunks.push((object, pointer));
+                            }
+                        }
+                    }
+                },
+            );
+            done.extend(fresh);
+        }
+        for (object, pointer) in chunks {
+            if !done.insert(pointer.address) {
+                continue;
+            }
+            each(LiveRun {
+                address: pointer.address,
+                blocks: pointer.blocks(),
+                bytes: u64::from(pointer.length),
+                what: "chunk",
+                level: 0,
+                commit: 0,
+            });
+            if !read_chunks {
+                continue;
+            }
+            match self.st.read_run(&pointer) {
+                Ok(bytes) => {
+                    report.chunks += 1;
+                    report.bytes += bytes.len() as u64;
+                }
+                Err(error) => report.errors.push(ScrubError {
+                    address: pointer.address,
+                    blocks: pointer.blocks(),
+                    what: "chunk",
+                    commit: 0,
+                    object,
+                    error,
+                }),
             }
         }
         Ok(report)

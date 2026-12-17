@@ -247,6 +247,7 @@ fn run(arguments: &[String]) -> Result<bool, String> {
                 name: plain.get(1).map_or_else(|| "nacre".to_string(), |s| s.to_string()),
                 retention: Retention::DEFAULT,
                 stamp,
+                version: 1,
             };
             let fs = Fs::format(device, options).map_err(|e| format!("{image}: {e}"))?;
             let info = fs.info();

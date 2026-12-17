@@ -115,6 +115,7 @@ pub fn options() -> FormatOptions {
         name: "test".into(),
         retention: Retention::DEFAULT,
         stamp: stamp(1),
+        version: 1,
     }
 }
 

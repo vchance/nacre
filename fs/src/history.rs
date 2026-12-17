@@ -9,7 +9,8 @@ use alloc::vec::Vec;
 use crate::Error;
 use crate::device::BlockDevice;
 use crate::format::{
-    CommitRecord, Hash, Retention, Stamp, TREE_VOLUME, item, key, key_numbers, name_ok, object_key_parts, table,
+    CommitRecord, Hash, Retention, Stamp, TREE_SNAPSHOT, TREE_VOLUME, VERSION_2, item, key, key_numbers, name_ok, object_key_parts,
+    table,
 };
 use crate::fs::{Fs, Src, VOLUME};
 use crate::ops::{Handle, Rights};
@@ -294,6 +295,10 @@ impl<D: BlockDevice> Fs<D> {
     /// Such a commit is not dropped (`docs/review-2026-12-15.md` 12q). The
     /// cost is that of the difference between it and the commit after it.
     pub(crate) fn holds_never_purge(&mut self, sequence: u64) -> Result<bool, Error> {
+        // Version 2 keeps the file's version, not the snapshot that named it.
+        if self.version == VERSION_2 {
+            return Ok(false);
+        }
         if self.features[2] & crate::format::FEATURE_FILE_FLAGS == 0 {
             return Ok(false);
         }
@@ -331,6 +336,9 @@ impl<D: BlockDevice> Fs<D> {
     /// freed; they can be written again after the reuse delay. Durable at the
     /// next checkpoint.
     pub fn drop_commit(&mut self, sequence: u64) -> Result<u64, Error> {
+        if self.version == VERSION_2 {
+            return self.drop_commit_v2(sequence);
+        }
         self.writable()?;
         self.droppable(sequence)?;
         let dead = self.only_held_by(sequence)?;
@@ -472,7 +480,16 @@ impl<D: BlockDevice> Fs<D> {
                 Some(sequence) => Some(sequence),
                 None => (record.changed <= self.head()).then_some(self.head()),
             };
-            if record.no_history() {
+            let withheld = if at.is_some() {
+                if self.version == VERSION_2 {
+                    self.content_withheld(handle.id(), &record)?
+                } else {
+                    record.no_history()
+                }
+            } else {
+                record.no_history()
+            };
+            if withheld {
                 // Only the current content exists.
                 if at.is_some() {
                     return Err(Error::NoHistory);
@@ -502,7 +519,10 @@ impl<D: BlockDevice> Fs<D> {
         let b = self.commit_record(new)?.tree;
         let mut changes: BTreeMap<u64, Change> = BTreeMap::new();
         let mut bad = false;
-        tree::diff(&mut self.st, TREE_VOLUME, a, b, &mut |k, before, after| {
+        // Version 2 diffs snapshot trees. File bytes live in the object tree;
+        // a content change still shows up as a changed stub.
+        let kind = if self.version == VERSION_2 { TREE_SNAPSHOT } else { TREE_VOLUME };
+        tree::diff(&mut self.st, kind, a, b, &mut |k, before, after| {
             let Ok((id, kind, rest)) = object_key_parts(k) else {
                 bad = true;
                 return;

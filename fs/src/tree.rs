@@ -100,6 +100,9 @@ pub(crate) struct Tree {
     /// While set, deleting does not remove or merge nodes (format note,
     /// section 8).
     pub frozen: bool,
+    /// The longest key this tree stores. [`KEY_MAX`] except for a version-2
+    /// object tree, which uses [`crate::format::KEY_MAX_V2`].
+    pub key_max: usize,
 }
 
 type Split = Option<(Vec<u8>, Box<Node>)>;
@@ -112,6 +115,7 @@ impl Tree {
             kind,
             freed: Vec::new(),
             frozen: false,
+            key_max: KEY_MAX,
         }
     }
 
@@ -128,11 +132,17 @@ impl Tree {
             kind,
             freed: Vec::new(),
             frozen: false,
+            key_max: KEY_MAX,
         })
+    }
+
+    fn use_limit<D: BlockDevice>(&self, st: &mut Store<D>) {
+        st.key_max = self.key_max;
     }
 
     /// The value of `key`.
     pub fn get<D: BlockDevice>(&self, st: &mut Store<D>, key: &[u8]) -> Result<Option<Vec<u8>>, Error> {
+        self.use_limit(st);
         fn find<D: BlockDevice>(link: &Link, st: &mut Store<D>, kind: u8, key: &[u8]) -> Result<Option<Vec<u8>>, Error> {
             let held: Arc<Node>;
             let node: &Node = match link {
@@ -163,6 +173,7 @@ impl Tree {
         high: Option<&[u8]>,
         visit: &mut dyn FnMut(&[u8], &[u8]) -> bool,
     ) -> Result<(), Error> {
+        self.use_limit(st);
         fn walk<D: BlockDevice>(
             link: &Link,
             st: &mut Store<D>,
@@ -315,7 +326,8 @@ impl Tree {
 
     /// Sets `key` to `value`. Answers the value it had.
     pub fn put<D: BlockDevice>(&mut self, st: &mut Store<D>, key: &[u8], value: Vec<u8>) -> Result<Option<Vec<u8>>, Error> {
-        if key.is_empty() || key.len() > KEY_MAX || value.len() > VALUE_MAX {
+        self.use_limit(st);
+        if key.is_empty() || key.len() > self.key_max || value.len() > VALUE_MAX {
             return Err(Error::TooLarge);
         }
         let mut old = None;
@@ -423,6 +435,7 @@ impl Tree {
 
     /// Removes `key`. Answers the value it had.
     pub fn delete<D: BlockDevice>(&mut self, st: &mut Store<D>, key: &[u8]) -> Result<Option<Vec<u8>>, Error> {
+        self.use_limit(st);
         // Nothing is made dirty for a key that is not there.
         if self.get(st, key)?.is_none() {
             return Ok(None);
@@ -461,7 +474,9 @@ impl Tree {
     /// Writes every node in memory, children first, as born at `birth`.
     /// Answers the root's pointer and how many nodes were written.
     pub fn flush<D: BlockDevice>(&mut self, st: &mut Store<D>, birth: u64) -> Result<(Pointer, u64), Error> {
-        fn write<D: BlockDevice>(link: &mut Link, st: &mut Store<D>, kind: u8, birth: u64, count: &mut u64) -> Result<Pointer, Error> {
+        self.use_limit(st);
+        let key_max = self.key_max;
+        fn write<D: BlockDevice>(link: &mut Link, st: &mut Store<D>, kind: u8, birth: u64, key_max: usize, count: &mut u64) -> Result<Pointer, Error> {
             let node = match link {
                 Link::Disk(pointer) => return Ok(*pointer),
                 Link::Mem(node) => node,
@@ -471,7 +486,7 @@ impl Tree {
                 Body::Inner(children) => {
                     let mut out = Vec::with_capacity(children.len());
                     for (key, child) in children.iter_mut() {
-                        out.push((key.clone(), write(child, st, kind, birth, count)?));
+                        out.push((key.clone(), write(child, st, kind, birth, key_max, count)?));
                     }
                     Items::Inner(out)
                 }
@@ -482,7 +497,7 @@ impl Tree {
                 birth,
                 items,
             };
-            let bytes = image.encode().ok_or(Error::Corrupt("a node does not fit"))?;
+            let bytes = image.encode_for(key_max).ok_or(Error::Corrupt("a node does not fit"))?;
             let hash = st.write_run(node.address, &bytes)?;
             let pointer = Pointer {
                 address: node.address,
@@ -498,7 +513,7 @@ impl Tree {
             Ok(pointer)
         }
         let mut count = 0;
-        let pointer = write(&mut self.root, st, self.kind, birth, &mut count)?;
+        let pointer = write(&mut self.root, st, self.kind, birth, key_max, &mut count)?;
         Ok((pointer, count))
     }
 
@@ -521,6 +536,7 @@ impl Tree {
     /// How many nodes the tree has. Reads its interior nodes, not its
     /// leaves.
     pub fn nodes<D: BlockDevice>(&self, st: &mut Store<D>) -> Result<u64, Error> {
+        self.use_limit(st);
         fn count<D: BlockDevice>(st: &mut Store<D>, kind: u8, link: &Link) -> Result<u64, Error> {
             let children = |st: &mut Store<D>, node: &Node| -> Result<u64, Error> {
                 let mut total = 1;
@@ -628,6 +644,7 @@ pub(crate) fn diff<D: BlockDevice>(
     new: Pointer,
     emit: &mut dyn FnMut(&[u8], Option<&[u8]>, Option<&[u8]>),
 ) -> Result<(), Error> {
+    st.key_max = KEY_MAX;
     let mut a = Cursor {
         root: Some(old),
         stack: Vec::new(),

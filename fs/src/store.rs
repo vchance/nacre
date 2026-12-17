@@ -9,7 +9,7 @@ use alloc::vec::Vec;
 use crate::Error;
 use crate::blake3;
 use crate::device::{BLOCK, BlockDevice};
-use crate::format::{Geometry, Hash, KIND_NODE, NODE, NodeImage, Pointer};
+use crate::format::{Geometry, Hash, KEY_MAX, KIND_NODE, NODE, NodeImage, Pointer};
 use crate::tree::Node;
 
 /// Free space and blocks waiting for reuse (format note, section 8), with a
@@ -60,6 +60,17 @@ impl Space {
         self.cursor = start + count;
         self.free_blocks -= count;
         Some(start)
+    }
+
+    /// Whether `start` is already free or waiting. Conversion must not defer
+    /// such a block again.
+    pub(crate) fn is_available(&self, start: u64) -> bool {
+        let free = self
+            .free
+            .range(..=start)
+            .next_back()
+            .is_some_and(|(&s, &len)| start < s.saturating_add(len));
+        free || self.waiting.iter().any(|(&(_, s), &len)| s <= start && start < s.saturating_add(len))
     }
 
     /// Whether `want` runs of `size` blocks can be cut from the free runs.
@@ -206,6 +217,9 @@ pub(crate) struct Store<D> {
     pub written: Written,
     /// False only under the fuzzer, to reach the code behind the hashes.
     pub verify: bool,
+    /// Key limit used by the next [`Store::load`]. A caller sets it to the
+    /// tree it is about to read. The default is [`KEY_MAX`].
+    pub key_max: usize,
 }
 
 impl<D: BlockDevice> Store<D> {
@@ -217,6 +231,7 @@ impl<D: BlockDevice> Store<D> {
             cache: BTreeMap::new(),
             written: Written::default(),
             verify: true,
+            key_max: KEY_MAX,
         }
     }
 
@@ -250,7 +265,7 @@ impl<D: BlockDevice> Store<D> {
             }
         }
         let bytes = self.read_run(pointer)?;
-        let image = NodeImage::decode(&bytes)?;
+        let image = NodeImage::decode_for(&bytes, self.key_max, Some(tree))?;
         if image.level != pointer.level || image.birth != pointer.birth || image.tree != tree {
             return Err(Error::Corrupt("node is not what its pointer says"));
         }

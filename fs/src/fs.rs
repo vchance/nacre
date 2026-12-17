@@ -7,9 +7,9 @@ use alloc::vec::Vec;
 use crate::Error;
 use crate::device::{BLOCK, BlockDevice};
 use crate::format::{
-    self, CommitRecord, FEATURE_FILE_FLAGS, FLAG_EXPERIMENTAL, Geometry, Hash, KIND_CHUNK, KNOWN_INCOMPAT, KNOWN_RO_COMPAT, Kind, Label,
-    NAME_MAX, NODE, NODE_BLOCKS, ObjectRecord, Pointer, REUSE_DELAY, Retention, RootRecord, SLOTS, Stamp, TREE_POOL,
-    TREE_VOLUME, VERSION, VolumeRecord, item, key, key_numbers, object_key, table,
+    self, CommitRecord, FEATURE_FILE_FLAGS, FLAG_EXPERIMENTAL, Geometry, Hash, KEY_MAX, KEY_MAX_V2, KIND_CHUNK, KNOWN_INCOMPAT,
+    KNOWN_RO_COMPAT, Kind, Label, NAME_MAX, NODE, NODE_BLOCKS, ObjectRecord, Pointer, REUSE_DELAY, Retention, RootRecord, SLOTS,
+    Stamp, TREE_POOL, TREE_SNAPSHOT, TREE_VOLUME, VERSION, VERSION_2, VolumeRecord, item, key, key_numbers, object_key, table,
 };
 use crate::store::{Store, Written};
 use crate::tree::Tree;
@@ -35,6 +35,8 @@ pub struct FormatOptions {
     pub retention: Retention,
     /// The time of making.
     pub stamp: Stamp,
+    /// `1` or `2`. The label is always version 1. Anything else is refused.
+    pub version: u32,
 }
 
 impl Default for FormatOptions {
@@ -44,6 +46,7 @@ impl Default for FormatOptions {
             name: String::new(),
             retention: Retention::DEFAULT,
             stamp: Stamp::default(),
+            version: VERSION,
         }
     }
 }
@@ -134,6 +137,9 @@ pub struct Txn {
     /// Whether it gave a file a mark (`FileFlags`): the pool then carries
     /// the feature flag from the checkpoint this lands in.
     pub(crate) flagged: bool,
+    /// Files whose history content this transaction drops (`NO_HISTORY` set
+    /// on a file that already had versions). Version 2 only.
+    pub(crate) forget: BTreeSet<u64>,
 }
 
 impl Txn {
@@ -196,6 +202,16 @@ pub(crate) enum Src<'a> {
     At(Pointer),
 }
 
+struct Loaded {
+    pool: Tree,
+    vol: VolumeRecord,
+    tree: Tree,
+    commits: BTreeSet<u64>,
+    head_id: Hash,
+    version: u32,
+    objects: Option<Tree>,
+}
+
 /// A pool on a device, holding one volume.
 pub struct Fs<D: BlockDevice> {
     pub(crate) st: Store<D>,
@@ -236,6 +252,10 @@ pub struct Fs<D: BlockDevice> {
     log: VecDeque<(u64, Vec<Vec<u8>>)>,
     log_keys: usize,
     log_floor: u64,
+    /// Format version of the root in use.
+    pub(crate) version: u32,
+    /// The object tree, when [`version`](Self::version) is 2.
+    pub(crate) objects: Option<Tree>,
 }
 
 /// What a transaction may take from the free space, at worst, before the
@@ -265,6 +285,9 @@ impl<D: BlockDevice> Fs<D> {
         }
         if options.name.len() > NAME_MAX {
             return Err(Error::InvalidName);
+        }
+        if options.version != VERSION && options.version != VERSION_2 {
+            return Err(Error::Version(options.version));
         }
         let geo = Geometry::new(info.blocks).ok_or(Error::NoSpace)?;
         // In three steps, each flushed before the next, so that a power cut
@@ -296,7 +319,15 @@ impl<D: BlockDevice> Fs<D> {
         let mut st = Store::new(dev, geo);
         st.space.release(0, geo.data_blocks())?;
         let pool = Tree::empty(&mut st, TREE_POOL)?;
-        let tree = Tree::empty(&mut st, TREE_VOLUME)?;
+        let tree_kind = if options.version == VERSION_2 { TREE_SNAPSHOT } else { TREE_VOLUME };
+        let tree = Tree::empty(&mut st, tree_kind)?;
+        let objects = if options.version == VERSION_2 {
+            let mut objects = Tree::empty(&mut st, TREE_VOLUME)?;
+            objects.key_max = KEY_MAX_V2;
+            Some(objects)
+        } else {
+            None
+        };
         let mut fs = Self {
             st,
             label,
@@ -334,6 +365,8 @@ impl<D: BlockDevice> Fs<D> {
             log: VecDeque::new(),
             log_keys: 0,
             log_floor: 0,
+            version: options.version,
+            objects,
         };
         let root = ObjectRecord {
             kind: Kind::Dir,
@@ -344,6 +377,7 @@ impl<D: BlockDevice> Fs<D> {
             created: 1,
             changed: 1,
             parent: 0,
+            content: 0,
         };
         fs.tree.put(&mut fs.st, &object_key(ROOT, item::RECORD, &[]), root.encode())?;
         fs.checkpoint()?;
@@ -429,7 +463,8 @@ impl<D: BlockDevice> Fs<D> {
         for record in &candidates {
             st.space = crate::store::Space::new(geo.data_blocks());
             match Self::load(&mut st, record) {
-                Ok((pool, vol, tree, commits, head_id)) => {
+                Ok(loaded) => {
+                    let Loaded { pool, vol, tree, commits, head_id, version, objects } = loaded;
                     if let Some(upto) = record.sequence.checked_sub(REUSE_DELAY) {
                         st.space.mature(upto)?;
                     }
@@ -481,6 +516,8 @@ impl<D: BlockDevice> Fs<D> {
                         log: VecDeque::new(),
                         log_keys: 0,
                         log_floor: 0,
+                        version,
+                        objects,
                     });
                 }
                 Err(error) => {
@@ -491,8 +528,7 @@ impl<D: BlockDevice> Fs<D> {
         Err(first_error.unwrap_or(Error::NotFormatted))
     }
 
-    #[allow(clippy::type_complexity)]
-    fn load(st: &mut Store<D>, record: &RootRecord) -> Result<(Tree, VolumeRecord, Tree, BTreeSet<u64>, Hash), Error> {
+    fn load(st: &mut Store<D>, record: &RootRecord) -> Result<Loaded, Error> {
         let pool = Tree::open(record.tree, TREE_POOL);
         st.load(&record.tree, TREE_POOL)?;
         let bytes = pool.get(st, &key(table::VOLUME, &[VOLUME], &[]))?.ok_or(Error::Corrupt("no volume"))?;
@@ -524,8 +560,20 @@ impl<D: BlockDevice> Fs<D> {
         if head.sequence != vol.head || head.tree.birth > head.sequence {
             return Err(Error::Corrupt("head commit"));
         }
-        st.load(&head.tree, TREE_VOLUME)?;
-        let tree = Tree::open(head.tree, TREE_VOLUME);
+        let (tree, objects) = if record.version == VERSION_2 {
+            let pointer = record.object_tree.ok_or(Error::Corrupt("no object tree"))?;
+            st.key_max = KEY_MAX_V2;
+            st.load(&pointer, TREE_VOLUME)?;
+            let mut objects = Tree::open(pointer, TREE_VOLUME);
+            objects.key_max = KEY_MAX_V2;
+            st.key_max = KEY_MAX;
+            st.load(&head.tree, TREE_SNAPSHOT)?;
+            (Tree::open(head.tree, TREE_SNAPSHOT), Some(objects))
+        } else {
+            st.key_max = KEY_MAX;
+            st.load(&head.tree, TREE_VOLUME)?;
+            (Tree::open(head.tree, TREE_VOLUME), None)
+        };
 
         let mut runs: Vec<(u8, [u64; 2], u64)> = Vec::new();
         pool.scan(st, &[table::FREE], Some(&[table::WAITING + 1]), &mut |k, v| {
@@ -556,7 +604,15 @@ impl<D: BlockDevice> Fs<D> {
         if st.space.free_blocks != record.free || st.space.waiting_blocks != record.waiting {
             return Err(Error::Corrupt("free space does not add up"));
         }
-        Ok((pool, vol, tree, commits, head.id()))
+        Ok(Loaded {
+            pool,
+            vol,
+            tree,
+            commits,
+            head_id: head.id(),
+            version: record.version,
+            objects,
+        })
     }
 
     /// Gives the device back. Changes not in a checkpoint are lost, as in a
@@ -663,6 +719,9 @@ impl<D: BlockDevice> Fs<D> {
     }
 
     pub(crate) fn item(&mut self, src: &mut Src<'_>, key: &[u8]) -> Result<Option<Vec<u8>>, Error> {
+        if self.version == VERSION_2 {
+            return self.item_v2(src, key);
+        }
         match src {
             Src::Head => self.tree.get(&mut self.st, key),
             Src::At(root) => Tree::open(*root, TREE_VOLUME).get(&mut self.st, key),
@@ -682,6 +741,9 @@ impl<D: BlockDevice> Fs<D> {
     /// choice of range.
     #[allow(clippy::type_complexity)]
     pub(crate) fn items(&mut self, src: &mut Src<'_>, low: &[u8], high: &[u8]) -> Result<Vec<(Vec<u8>, Vec<u8>)>, Error> {
+        if self.version == VERSION_2 {
+            return self.items_v2(src, low, high);
+        }
         match src {
             Src::Head => self.tree.range(&mut self.st, low, Some(high)),
             Src::At(root) => Tree::open(*root, TREE_VOLUME).range(&mut self.st, low, Some(high)),
@@ -721,6 +783,9 @@ impl<D: BlockDevice> Fs<D> {
 
     /// The stored bytes of the chunk of `object` at `offset`.
     pub(crate) fn chunk(&mut self, src: &mut Src<'_>, object: u64, offset: u64) -> Result<Option<Vec<u8>>, Error> {
+        if self.version == VERSION_2 {
+            return self.chunk_v2(src, object, offset);
+        }
         let k = format::chunk_key(object, offset);
         if let Src::At(root) = src {
             let tree = Tree::open(*root, TREE_VOLUME);
@@ -743,6 +808,9 @@ impl<D: BlockDevice> Fs<D> {
 
     /// The offsets, from `from` up, at which `object` has a chunk.
     pub(crate) fn chunk_offsets(&mut self, src: &mut Src<'_>, object: u64, from: u64) -> Result<Vec<u64>, Error> {
+        if self.version == VERSION_2 {
+            return self.chunk_offsets_v2(src, object, from);
+        }
         let low = format::chunk_key(object, from);
         let high = object_key(object, item::CHUNK + 1, &[]);
         let mut offsets = BTreeSet::new();
@@ -795,6 +863,7 @@ impl<D: BlockDevice> Fs<D> {
             grows: false,
             stamps: BTreeMap::new(),
             flagged: false,
+            forget: BTreeSet::new(),
         }
     }
 
@@ -844,8 +913,12 @@ impl<D: BlockDevice> Fs<D> {
         // Nodes made new: no more than the paths of the items, nor than the
         // nodes the head has, plus splits, plus the dead list's growth.
         let paths = (items * self.tree.height()).min(nodes.unwrap_or(self.vol.head_blocks / NODE_BLOCKS + 1));
-        let nodes = paths + (bytes / (NODE / 2)) as u64 + self.tree.height() + 2;
-        let nodes = nodes + items / 128;
+        let mut nodes = paths + (bytes / (NODE / 2)) as u64 + self.tree.height() + 2;
+        nodes += items / 128;
+        // Archiving a version copies its items onto the object tree.
+        if self.version == VERSION_2 {
+            nodes += nodes + 4;
+        }
         Needs {
             blocks: data + nodes * NODE_BLOCKS,
             long,
@@ -906,10 +979,16 @@ impl<D: BlockDevice> Fs<D> {
         let next = self.next();
         for (&object, &created) in &txn.stamps {
             if let Some(Over::Put(value)) = txn.over.get_mut(&object_key(object, item::RECORD, &[])) {
-                let mut record = ObjectRecord::decode(value)?;
+                let mut record = format::decode_object(self.version, value)?;
+                // A version that stores its own bytes keeps that sequence when
+                // the checkpoint lands later than the transaction assumed.
+                let owns = self.version == VERSION_2 && record.content == record.changed;
                 record.changed = next;
                 if created {
                     record.created = next;
+                }
+                if owns {
+                    record.content = next;
                 }
                 *value = record.encode();
             }
@@ -921,6 +1000,7 @@ impl<D: BlockDevice> Fs<D> {
         // the head's record and the transaction's cannot disagree.
         let mut plain: BTreeSet<u64> = BTreeSet::new();
         let mut asked = 0;
+        if self.version != VERSION_2 {
         for k in txn.over.keys() {
             let (object, kind, _) = format::object_key_parts(k)?;
             if kind != item::CHUNK || object == asked {
@@ -941,14 +1021,24 @@ impl<D: BlockDevice> Fs<D> {
                 }
             }
         }
+        }
         let flagged = txn.flagged;
         self.mutate(|fs| {
             if flagged {
                 fs.features[2] |= FEATURE_FILE_FLAGS;
             }
             fs.vol.next_object = fs.vol.next_object.max(created.unwrap_or(0));
+            let files = if fs.version == VERSION_2 { fs.file_ids(&txn)? } else { BTreeSet::new() };
+            if fs.version == VERSION_2 {
+                fs.archive_versions(&txn)?;
+            }
             let mut keys = Vec::with_capacity(txn.over.len());
             for (k, over) in txn.over {
+                if fs.version == VERSION_2 {
+                    fs.apply_v2(&k, over, &files)?;
+                    keys.push(k);
+                    continue;
+                }
                 let (object, kind, rest) = format::object_key_parts(&k)?;
                 if kind == item::CHUNK {
                     let offset = format::chunk_offset(rest)?;
@@ -1043,12 +1133,28 @@ impl<D: BlockDevice> Fs<D> {
         for pointer in core::mem::take(&mut self.tree.freed) {
             self.kill(pointer, true)?;
         }
+        if self.version == VERSION_2 {
+            let freed = self.objects.as_mut().map(|tree| core::mem::take(&mut tree.freed)).unwrap_or_default();
+            let k = self.next();
+            for pointer in freed {
+                let count = pointer.blocks();
+                self.vol.head_blocks = self
+                    .vol
+                    .head_blocks
+                    .checked_sub(count)
+                    .ok_or(Error::Corrupt("the head's block count"))?;
+                self.st.space.defer(k, pointer.address, count)?;
+            }
+        }
         Ok(())
     }
 
     // ---- the checkpoint ----
 
     fn write_chunks(&mut self) -> Result<(), Error> {
+        if self.version == VERSION_2 {
+            return self.write_chunks_v2();
+        }
         let k = self.next();
         // The file whose chunks are being written, and whether it keeps
         // history: the dirty chunks come in object order.
@@ -1132,6 +1238,14 @@ impl<D: BlockDevice> Fs<D> {
                 .put(&mut self.st, &key(table::COMMIT, &[VOLUME, k], &[]), record.encode())?;
             self.vol.head = k;
         }
+        let mut object_tree = None;
+        if self.version == VERSION_2 {
+            let objects = self.objects.as_mut().ok_or(Error::Corrupt("no object tree"))?;
+            let (root, nodes) = objects.flush(&mut self.st, k)?;
+            self.vol.head_blocks += nodes * NODE_BLOCKS;
+            self.st.written.volume_node_bytes += nodes * NODE as u64;
+            object_tree = Some(root);
+        }
         self.pool
             .put(&mut self.st, &key(table::VOLUME, &[VOLUME], &[]), self.vol.encode())?;
 
@@ -1177,7 +1291,7 @@ impl<D: BlockDevice> Fs<D> {
             self.epoch_counted = true;
         }
         let record = RootRecord {
-            version: VERSION,
+            version: self.version,
             flags: self.label.flags,
             features: self.features,
             pool: self.label.pool,
@@ -1187,6 +1301,7 @@ impl<D: BlockDevice> Fs<D> {
             free: self.st.space.free_blocks,
             waiting: self.st.space.waiting_blocks,
             stamp: self.stamp,
+            object_tree,
         }
         .encode();
         let fua = self.st.dev.info().fua;
@@ -1213,7 +1328,12 @@ impl<D: BlockDevice> Fs<D> {
         }
         Ok(k)
     }
+}
 
+#[path = "version2.rs"]
+mod version2;
+
+impl<D: BlockDevice> Fs<D> {
     /// Finds space for a transaction that needs `needs` free blocks: drops
     /// commits, the oldest first, then makes the checkpoints that let their
     /// blocks be reused. Never the head; never a pinned commit; never one

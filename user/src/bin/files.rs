@@ -210,6 +210,7 @@ fn serving() -> Result<core::convert::Infallible, Error> {
         name: "ram".into(),
         retention: Retention::DEFAULT,
         stamp: now(boot).stamp,
+        version: 1,
     };
     let device = RamDevice { base: POOL_AT, blocks: POOL_BLOCKS };
     let fs = match Fs::format(device, options) {

@@ -79,10 +79,13 @@ impl FileFlags {
     pub const NONE: Self = Self(0);
     /// Keep no history: only the current content exists. What is written
     /// over or removed is freed at the next checkpoint, and no older commit
-    /// can read the file. Chosen when the file is made and never changed.
+    /// can read the file. On version 1 the mark is chosen when the file is
+    /// made. On version 2 [`Fs::set_no_history`] can set it later.
     pub const NO_HISTORY: Self = Self(1 << 0);
-    /// Never purge: a commit that alone holds a version of the file is not
-    /// dropped, neither to make room nor by retention.
+    /// Never purge. On version 1 a commit that alone holds a version of the
+    /// file is not dropped, neither to make room nor by retention. On version
+    /// 2 the mark keeps that version of the file; dropping a snapshot does
+    /// not answer [`Error::NeverPurge`].
     pub const NEVER_PURGE: Self = Self(1 << 1);
     /// Both marks.
     pub const ALL: Self = Self(3);
@@ -224,7 +227,7 @@ impl<D: BlockDevice> Fs<D> {
 
     pub(crate) fn record(&mut self, src: &mut Src<'_>, object: u64) -> Result<ObjectRecord, Error> {
         let bytes = self.item(src, &object_key(object, item::RECORD, &[]))?.ok_or(Error::NotFound)?;
-        ObjectRecord::decode(&bytes)
+        crate::format::decode_object(self.version, &bytes)
     }
 
     /// The record of the object a handle names, which must still be what the
@@ -300,6 +303,7 @@ impl<D: BlockDevice> Fs<D> {
             created: self.next(),
             changed: self.next(),
             parent: if kind == Kind::Dir { dir.object } else { 0 },
+            content: if self.version == crate::format::VERSION_2 && kind == Kind::File { self.next() } else { 0 },
         };
         let txn = src.txn()?;
         txn.flagged |= flags != FileFlags::NONE;
@@ -326,9 +330,9 @@ impl<D: BlockDevice> Fs<D> {
 
     /// Creates an empty file with marks: [`FileFlags::NO_HISTORY`] for a
     /// log, a cache or a temporary file, [`FileFlags::NEVER_PURGE`] for data
-    /// whose versions must outlive the dropping of history. `NO_HISTORY` can
-    /// be chosen only here: every commit that holds the file then says so,
-    /// which is how a read of an older commit knows its content is gone.
+    /// whose versions must outlive the dropping of history. On version 1
+    /// `NO_HISTORY` can be chosen only here: every commit that holds the file
+    /// then says so. On version 2 [`Fs::set_no_history`] can set it later.
     pub fn create_file_flagged(&mut self, txn: &mut Txn, dir: &Handle, name: &str, chunk_shift: u8, flags: FileFlags) -> Result<Handle, Error> {
         if !(CHUNK_SHIFT_MIN..=CHUNK_SHIFT_MAX).contains(&chunk_shift) {
             return Err(Error::InvalidArgument);
@@ -351,6 +355,33 @@ impl<D: BlockDevice> Fs<D> {
         }
         record.flags ^= OBJECT_NEVER_PURGE;
         src.txn()?.flagged |= on;
+        self.touch(&mut src, file.object, &mut record)
+    }
+
+    /// Sets [`FileFlags::NO_HISTORY`] on a file that already exists. One
+    /// checkpoint: the current version keeps its bytes, past content is
+    /// dropped, and an older name answers [`Error::NoHistory`]. Version 2
+    /// only. Already set is a no-op.
+    pub fn set_no_history(&mut self, txn: &mut Txn, file: &Handle) -> Result<(), Error> {
+        if self.version != crate::format::VERSION_2 {
+            return Err(Error::InvalidArgument);
+        }
+        self.writable()?;
+        file.file()?;
+        file.need(Rights::WRITE)?;
+        let mut src = self.src(Some(txn), file)?;
+        let mut record = self.held(&mut src, file)?;
+        if record.no_history() {
+            return Ok(());
+        }
+        if record.inline() {
+            self.spill(&mut src, file.object, &mut record)?;
+        }
+        record.flags |= OBJECT_NO_HISTORY;
+        record.flags &= !OBJECT_INLINE;
+        record.content = self.next();
+        src.txn()?.forget.insert(file.object);
+        src.txn()?.flagged = true;
         self.touch(&mut src, file.object, &mut record)
     }
 
@@ -569,6 +600,9 @@ impl<D: BlockDevice> Fs<D> {
             }
         }
         record.size = size;
+        if self.version == crate::format::VERSION_2 {
+            record.content = self.next();
+        }
         self.touch(src, object, record)
     }
 
@@ -647,6 +681,9 @@ impl<D: BlockDevice> Fs<D> {
             record.flags |= OBJECT_INLINE;
         }
         record.size = size;
+        if self.version == crate::format::VERSION_2 {
+            record.content = self.next();
+        }
         self.touch(&mut src, object, &mut record)
     }
 
@@ -658,9 +695,18 @@ impl<D: BlockDevice> Fs<D> {
         file.need(Rights::READ)?;
         let mut src = self.src(txn, file)?;
         let record = self.held(&mut src, file)?;
-        if record.no_history() && file.at.is_some() {
-            // The blocks this commit names were freed when the head let go
-            // of them, and may hold something else by now.
+        let gone = if file.at.is_some() {
+            if self.version == crate::format::VERSION_2 {
+                // The stub may predate the mark. The current record and key
+                // `08` still withhold the bytes.
+                self.content_withheld(file.object, &record)?
+            } else {
+                record.no_history()
+            }
+        } else {
+            false
+        };
+        if gone {
             return Err(Error::NoHistory);
         }
         if offset >= record.size {
@@ -787,8 +833,10 @@ impl<D: BlockDevice> Fs<D> {
 
     /// The same object as it was at the kept commit `sequence`: a handle
     /// that reads that commit and can change nothing. Needs `HISTORY`.
-    /// `NotFound` if the commit is not kept or the object was not there;
-    /// `NoHistory` for a file that keeps none.
+    /// `NotFound` if the commit is not kept or the object was not there.
+    /// `NoHistory` when that commit's record already has the mark. A mark
+    /// set later leaves the old stub in place, so this succeeds and
+    /// [`Fs::read`] answers `NoHistory`.
     pub fn open_at(&mut self, handle: &Handle, sequence: u64) -> Result<Handle, Error> {
         handle.need(Rights::HISTORY)?;
         let fixed = Handle {
