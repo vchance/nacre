@@ -25,7 +25,7 @@
 //! Run with `cargo +nightly fuzz run syscall` from the repository root.
 #![no_main]
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use libfuzzer_sys::arbitrary::Unstructured;
@@ -104,6 +104,12 @@ struct Driver {
     processes: Vec<usize>,
     /// The one whose call is being made.
     caller: Rc<Cell<usize>>,
+    /// The finished mappings with an unmap notice at the last check: the
+    /// domain, the address, the notification and the bits.
+    notices: RefCell<Vec<(usize, usize, ObjectId, u64)>>,
+    /// The second result word of every thread woken since the last check:
+    /// the bits a waiter was handed are among them.
+    woken_words: Cell<u64>,
 }
 
 impl Driver {
@@ -127,6 +133,8 @@ impl Driver {
             kernel_frames: 0,
             processes: Vec::new(),
             caller: Rc::new(Cell::new(0)),
+            notices: RefCell::new(Vec::new()),
+            woken_words: Cell::new(0),
         };
         // Few mapping records a page, so that pages of them come and go and
         // a full one is common. Set before the first record is made.
@@ -249,6 +257,9 @@ impl Driver {
             return;
         };
         assert!(result[0] <= status::NOT_ADMITTED, "woken with status {}", result[0]);
+        if result[0] == status::OK {
+            self.woken_words.set(self.woken_words.get() | result[1]);
+        }
     }
 
     fn collect(&mut self) {
@@ -589,9 +600,40 @@ impl Driver {
         }
     }
 
+    /// The oracle for unmap notices (`docs/ipc.md` 4.15): a finished mapping
+    /// with a notice that was there at the last check and is not now has
+    /// been removed, by whatever it was, and its bits were given: they are
+    /// pending in its notification, or a waiter was woken with them. A
+    /// notification that has itself gone is owed nothing. (No `WAIT` runs
+    /// between two checks beside a removal: a wait is a whole operation,
+    /// and is not among the calls made in an `ALLOCATE` window.)
+    fn check_notices(&self) {
+        let mut now = Vec::new();
+        for d in 0..MAX_DOMAINS {
+            for (address, notice, bits) in self.scheduler.notices(d) {
+                now.push((d, address, notice, bits));
+            }
+        }
+        let woken = self.woken_words.replace(0);
+        for gone in self.notices.borrow().iter().filter(|was| !now.contains(was)) {
+            let &(d, address, notice, bits) = gone;
+            if self.scheduler.global().objects.get(notice).is_none() {
+                continue;
+            }
+            let pending = self.scheduler.notification_bits(notice);
+            assert!(
+                bits & !(pending | woken) == 0,
+                "the mapping at {address:#x} of domain {d} went without its notice: \
+                 bits {bits:#x}, pending {pending:#x}, woken with {woken:#x}"
+            );
+        }
+        *self.notices.borrow_mut() = now;
+    }
+
     /// What `Rig::check` of the unit tests checks.
     fn check(&self) {
         self.scheduler.check_waits();
+        self.check_notices();
         // Charged for an `ALLOCATE` in progress, not yet taken.
         let ahead = self.scheduler.charged_ahead();
         let global = self.scheduler.global();
