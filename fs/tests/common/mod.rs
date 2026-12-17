@@ -6,7 +6,7 @@ pub mod world;
 
 use std::collections::BTreeMap;
 
-use nacre_fs::model::{Entry, Model, observe, tree_of};
+use nacre_fs::model::{Entry, Model, history_tree_of, observe};
 use nacre_fs::*;
 
 /// A stamp for test time `n`: a fixed boot, `n` seconds on both clocks.
@@ -82,7 +82,7 @@ pub fn same<D: BlockDevice>(fs: &mut Fs<D>, model: &Model) -> Result<(), String>
     for (&sequence, objects) in &model.commits {
         let old = fs.open_at(&root, sequence).map_err(|e| format!("commit {sequence}: {e:?}"))?;
         let got = observe(fs, &old).map_err(|e| format!("reading commit {sequence}: {e:?}"))?;
-        let want = tree_of(objects);
+        let want = history_tree_of(objects);
         if got != want {
             return Err(format!("commit {sequence}: {}", difference(&got, &want)));
         }

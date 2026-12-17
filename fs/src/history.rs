@@ -80,6 +80,30 @@ pub struct Change {
     pub chunks: Vec<u64>,
 }
 
+/// What the caller knows of the time of day. The core has no clock
+/// (`docs/review-2026-12-15.md` 12r): whoever calls says whether the wall
+/// clock service reports its time as confirmed, and what it is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WallClock {
+    /// Nobody vouches for the time. Nothing is dropped by age.
+    Unconfirmed,
+    /// The wall clock service reports this time, in seconds, as confirmed.
+    Confirmed(i64),
+}
+
+/// What one retention pass did.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RetentionPass {
+    /// The commits dropped, oldest first.
+    pub dropped: Vec<u64>,
+    /// The policy would have dropped this many more: the pass stopped at
+    /// its share of the history, or they hold a never-purge version.
+    pub left: usize,
+    /// Nothing was dropped by age because the clock is not confirmed, or is
+    /// earlier than the newest commit's stamp.
+    pub clock_refused: bool,
+}
+
 /// The commits a retention policy drops, of `commits` (sequence and wall
 /// time, any order): never `head`, never a member of `pinned`. Format note,
 /// section 5.1.
@@ -258,7 +282,41 @@ impl<D: BlockDevice> Fs<D> {
         if sequence == self.vol.head || self.pinned()?.contains(&sequence) {
             return Err(Error::Pinned);
         }
+        if self.holds_never_purge(sequence)? {
+            return Err(Error::NeverPurge);
+        }
         Ok(())
+    }
+
+    /// Whether the kept commit `sequence` holds a version of a never-purge
+    /// file that no other kept commit holds: one that came after the kept
+    /// commit before it and is not the one in the kept commit after it.
+    /// Such a commit is not dropped (`docs/review-2026-12-15.md` 12q). The
+    /// cost is that of the difference between it and the commit after it.
+    pub(crate) fn holds_never_purge(&mut self, sequence: u64) -> Result<bool, Error> {
+        if self.features[2] & crate::format::FEATURE_FILE_FLAGS == 0 {
+            return Ok(false);
+        }
+        let Some(&after) = self.commits.range(sequence + 1..).next() else {
+            return Ok(false);
+        };
+        let before = self.commits.range(..sequence).next_back().copied().unwrap_or(0);
+        let mine = self.commit_record(sequence)?.tree;
+        let next = self.commit_record(after)?.tree;
+        // The records of this commit that the next one lacks or has changed.
+        let mut changed: Vec<Vec<u8>> = Vec::new();
+        tree::diff(&mut self.st, TREE_VOLUME, mine, next, &mut |k, old, _| {
+            if let (Some(old), Ok((_, item::RECORD, _))) = (old, object_key_parts(k)) {
+                changed.push(old.to_vec());
+            }
+        })?;
+        for bytes in changed {
+            let record = crate::format::ObjectRecord::decode(&bytes)?;
+            if record.never_purge() && record.changed > before {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// The blocks that dropping the commit `sequence` would free.
@@ -268,7 +326,8 @@ impl<D: BlockDevice> Fs<D> {
     }
 
     /// Drops the kept commit `sequence` and frees the blocks only it held.
-    /// `Pinned` for the head commit and for a pinned one. Answers the blocks
+    /// `Pinned` for the head commit and for a pinned one; `NeverPurge` for
+    /// one that alone holds a version of a never-purge file. Answers the blocks
     /// freed; they can be written again after the reuse delay. Durable at the
     /// next checkpoint.
     pub fn drop_commit(&mut self, sequence: u64) -> Result<u64, Error> {
@@ -308,20 +367,59 @@ impl<D: BlockDevice> Fs<D> {
         Ok(())
     }
 
-    /// Drops the commits the policy no longer keeps at wall-clock time
-    /// `now`. Answers the ones dropped.
-    pub fn apply_retention(&mut self, now: i64) -> Result<Vec<u64>, Error> {
+    /// One retention pass: drops commits the policy no longer keeps, the
+    /// oldest first (`docs/review-2026-12-15.md` 12q, 12r).
+    ///
+    /// - Age is judged only on a confirmed clock. With
+    ///   [`WallClock::Unconfirmed`], or a confirmed time earlier than the
+    ///   newest stamp any kept commit carries, nothing is dropped by age.
+    /// - One pass drops at most `share` percent (1 to 100) of the commits
+    ///   that are not the head, rounded up, so that a clock that is
+    ///   confirmed and wrong costs a part of the history and not all of it.
+    ///   The caller chooses the share and how often it asks.
+    /// - Never the head, a pinned commit, or one that alone holds a version
+    ///   of a never-purge file.
+    ///
+    /// A policy of no tiers at all ("no history") asks no clock and has no
+    /// share: everything but the head and the pins goes.
+    pub fn apply_retention(&mut self, clock: WallClock, share: u8) -> Result<RetentionPass, Error> {
         self.writable()?;
-        let mut commits = Vec::with_capacity(self.commits.len());
-        for sequence in self.commits.clone() {
-            commits.push((sequence, self.commit_record(sequence)?.stamp.wall));
+        if share == 0 || share > 100 {
+            return Err(Error::InvalidArgument);
         }
+        let mut commits = Vec::with_capacity(self.commits.len());
+        let mut newest = None;
+        for sequence in self.commits.clone() {
+            let wall = self.commit_record(sequence)?.stamp.wall;
+            newest = newest.max(wall);
+            commits.push((sequence, wall));
+        }
+        let aged = self.vol.retention.0.iter().any(|tier| tier.age != 0);
+        let mut pass = RetentionPass::default();
+        let now = match clock {
+            WallClock::Confirmed(now) if newest.is_none_or(|newest| now >= newest) => now,
+            _ if !aged => 0,
+            _ => {
+                pass.clock_refused = true;
+                return Ok(pass);
+            }
+        };
         let pinned = self.pinned()?;
         let drops = retention_drops(&self.vol.retention, &commits, self.vol.head, &pinned, now);
+        let most = if aged {
+            ((commits.len() - 1) * usize::from(share)).div_ceil(100)
+        } else {
+            usize::MAX
+        };
         for &sequence in &drops {
+            if pass.dropped.len() >= most || self.holds_never_purge(sequence)? {
+                pass.left += 1;
+                continue;
+            }
             self.drop_commit(sequence)?;
+            pass.dropped.push(sequence);
         }
-        Ok(drops)
+        Ok(pass)
     }
 
     /// What the volume holds.
@@ -374,6 +472,14 @@ impl<D: BlockDevice> Fs<D> {
                 Some(sequence) => Some(sequence),
                 None => (record.changed <= self.head()).then_some(self.head()),
             };
+            if record.no_history() {
+                // Only the current content exists.
+                if at.is_some() {
+                    return Err(Error::NoHistory);
+                }
+                out.push(Version { changed: record.changed, commit, size: record.size });
+                break;
+            }
             out.push(Version {
                 changed: record.changed,
                 commit,

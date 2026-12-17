@@ -56,7 +56,11 @@ pub const KNOWN_COMPAT: u64 = 0;
 /// See `KNOWN_COMPAT`.
 pub const KNOWN_RO_COMPAT: u64 = 0;
 /// See `KNOWN_COMPAT`.
-pub const KNOWN_INCOMPAT: u64 = 0;
+pub const KNOWN_INCOMPAT: u64 = FEATURE_FILE_FLAGS;
+/// The `incompat` feature "file flags": some object record carries
+/// `OBJECT_NO_HISTORY` or `OBJECT_NEVER_PURGE` (format note, section 6.1).
+/// Set in the root record from the first checkpoint that holds such a file.
+pub const FEATURE_FILE_FLAGS: u64 = 1;
 
 /// The hash algorithm id of BLAKE3-256.
 pub const HASH_BLAKE3: u8 = 1;
@@ -660,6 +664,15 @@ impl Kind {
 
 /// The object record's `INLINE` flag.
 pub const OBJECT_INLINE: u16 = 1;
+/// The object record's `NO_HISTORY` flag: only the file's current content
+/// exists (format note, section 6.1). Set when the file is made and never
+/// changed; such a file is never inline.
+pub const OBJECT_NO_HISTORY: u16 = 1 << 1;
+/// The object record's `NEVER_PURGE` flag: a commit that alone holds a
+/// version of this file is not dropped to make room or by retention.
+pub const OBJECT_NEVER_PURGE: u16 = 1 << 2;
+/// Every flag a file's record may carry.
+pub const OBJECT_FLAGS: u16 = OBJECT_INLINE | OBJECT_NO_HISTORY | OBJECT_NEVER_PURGE;
 
 /// The object record (format note, section 6).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -668,7 +681,7 @@ pub struct ObjectRecord {
     pub kind: Kind,
     /// A file's chunk size, as a shift.
     pub chunk_shift: u8,
-    /// `OBJECT_INLINE`.
+    /// `OBJECT_INLINE`, `OBJECT_NO_HISTORY`, `OBJECT_NEVER_PURGE`.
     pub flags: u16,
     /// Names that hold it.
     pub links: u32,
@@ -716,8 +729,9 @@ impl ObjectRecord {
                 (CHUNK_SHIFT_MIN..=CHUNK_SHIFT_MAX).contains(&chunk_shift)
                     && parent == 0
                     && size <= FILE_MAX
-                    && flags & !OBJECT_INLINE == 0
+                    && flags & !OBJECT_FLAGS == 0
                     && (flags & OBJECT_INLINE == 0 || size <= INLINE_MAX as u64)
+                    && flags & (OBJECT_INLINE | OBJECT_NO_HISTORY) != (OBJECT_INLINE | OBJECT_NO_HISTORY)
             }
             Kind::Dir => chunk_shift == 0 && size == 0 && flags == 0 && links == 1,
         };
@@ -739,6 +753,16 @@ impl ObjectRecord {
     /// Whether the content is in the tree.
     pub fn inline(&self) -> bool {
         self.flags & OBJECT_INLINE != 0
+    }
+
+    /// Whether only the current content is kept.
+    pub fn no_history(&self) -> bool {
+        self.flags & OBJECT_NO_HISTORY != 0
+    }
+
+    /// Whether a commit that alone holds a version of it is never dropped.
+    pub fn never_purge(&self) -> bool {
+        self.flags & OBJECT_NEVER_PURGE != 0
     }
 
     /// The chunk size in bytes.

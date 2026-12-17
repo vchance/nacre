@@ -453,6 +453,39 @@ fn many_files() -> Vec<Step> {
     steps
 }
 
+/// Marked files (`docs/filesystem-format.md` 6.1): one that keeps no
+/// history is rewritten, removed and made again, so that its blocks are freed
+/// under commits that still name them and are written again; one that is
+/// never purged holds its commits against the drops.
+fn marked() -> Vec<Step> {
+    let flagged = |name: &str, flags| Op::CreateFlagged { dir: String::new(), name: name.into(), shift: 12, flags };
+    let mut steps = vec![txn(vec![
+        flagged("log", FileFlags::NO_HISTORY),
+        write("log", 0, 1, 30_000),
+        flagged("deed", FileFlags::NEVER_PURGE),
+        write("deed", 0, 2, 9000),
+        create("plain"),
+        write("plain", 0, 3, 9000),
+    ])];
+    for round in 0..12u64 {
+        steps.push(txn(vec![write("log", 0, 10 + round, 80_000), write("plain", 100, 30 + round, 6000)]));
+        match round {
+            1 => steps.push(txn(vec![write("deed", 0, 50, 9000)])),
+            3 => steps.push(quiet(vec![Op::SetNeverPurge { path: "deed".into(), on: false }])),
+            5 => steps.push(txn(vec![remove("log")])),
+            6 => steps.push(txn(vec![flagged("log", FileFlags::ALL), write("log", 0, 60, 2000)])),
+            8 => steps.push(txn(vec![Op::Truncate { path: "log".into(), size: 500 }, Op::SetNeverPurge { path: "deed".into(), on: true }])),
+            _ => {}
+        }
+        // The oldest commits, where nothing holds them.
+        steps.push(Step::Drop(0));
+        steps.push(Step::Drop(1));
+        steps.push(Step::Drop(2));
+    }
+    steps.push(Step::Checkpoint);
+    steps
+}
+
 /// Whether a scenario writes some block of the data area a second time.
 fn reuses(blocks: u64, steps: &[Step]) -> bool {
     let run = continued("reuse".into(), formatted(blocks), true, &Model::new(), steps).unwrap();
@@ -483,6 +516,14 @@ fn history_and_reuse() {
     assert!(reuses(512, &history()), "the scenario must write freed blocks again");
     let mut stats = Stats::default();
     scenario("history", 512, &history(), &Depth::chosen(), &mut stats);
+    println!("{stats:?}");
+}
+
+#[test]
+fn marked_files() {
+    assert!(reuses(512, &marked()), "the scenario must write freed blocks again");
+    let mut stats = Stats::default();
+    scenario("marked", 512, &marked(), &Depth::chosen(), &mut stats);
     println!("{stats:?}");
 }
 
