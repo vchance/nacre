@@ -288,6 +288,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "nacre-files"
+version = "0.1.0"
+dependencies = [
+ "nacre-fs",
+]
+
+[[package]]
 name = "nacre-fs"
 version = "0.1.0"
 dependencies = [

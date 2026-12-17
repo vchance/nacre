@@ -1,0 +1,203 @@
+//! The protocol's numbers: `docs/filesystem-service.md` is this file in
+//! words, and the two must not differ.
+//!
+//! A request is one `CALL`: the label is an operation of [`op`], with
+//! [`DURABLE`] added where it applies, and four words. Names and data go
+//! and come in the session's buffer, from its first byte. The answer's
+//! label is a [`status`], with four words.
+
+/// The protocol version a client names at `OPEN`.
+pub const VERSION: u64 = 1;
+/// Sessions the service keeps at once.
+pub const SESSIONS: usize = 8;
+/// Bytes of a session's buffer: the most one request carries either way.
+pub const BUFFER: usize = 64 * 1024;
+/// Handles a session holds at once, the root grant's among them.
+pub const HANDLES: usize = 32;
+/// Transactions a session has open at once.
+pub const TXNS: usize = 2;
+/// Items a transaction may change before it is refused.
+pub const TXN_ITEMS: usize = 4096;
+/// Bytes a transaction may hold in the service's memory.
+pub const TXN_BYTES: u64 = 2 << 20;
+/// The longest path of a `LOOKUP`, in bytes.
+pub const PATH_MAX: usize = 1024;
+/// The handle every session starts with: the folder of its grant.
+pub const ROOT_HANDLE: u64 = 1;
+/// In a request's label: the change must be on the device before the
+/// answer. Without it a change is all-or-nothing and durable at the next
+/// checkpoint.
+pub const DURABLE: u32 = 1 << 8;
+/// The part of a label that is the operation.
+pub const OP_MASK: u32 = 0xff;
+/// Set in the badge of a session's endpoint capability, and never in a
+/// grant's.
+pub const SESSION_BADGE: u64 = 1 << 63;
+/// Bytes of a commit's id that an answer carries.
+pub const ID_BYTES: usize = 16;
+/// Bytes of one entry of `VERSIONS` and of `COMMITS`.
+pub const VERSION_BYTES: usize = 24;
+/// See `VERSION_BYTES`.
+pub const COMMIT_BYTES: usize = 32;
+
+/// Operations. `OPEN` is called on the grant's capability; every other on
+/// the session's.
+pub mod op {
+    /// (version) -> (buffer bytes, flags, generation, handles); the answer
+    /// moves the session's endpoint and its buffer.
+    pub const OPEN: u32 = 1;
+    /// () -> (). The session and everything it held are gone.
+    pub const CLOSE: u32 = 2;
+    /// () -> (generation, head commit, free blocks, flags).
+    pub const INFO: u32 = 3;
+    /// (folder, txn, path bytes) -> (handle, kind). The path is in the buffer.
+    pub const LOOKUP: u32 = 4;
+    /// (folder, txn, name bytes, kind | marks << 8 | chunk shift << 16) ->
+    /// (handle).
+    pub const CREATE: u32 = 5;
+    /// (folder, txn, name bytes) -> ().
+    pub const REMOVE: u32 = 6;
+    /// (folder, txn, folder to, name bytes | new name bytes << 32) -> ().
+    /// The two names are in the buffer, one after the other.
+    pub const RENAME: u32 = 7;
+    /// (folder, txn, bytes of the name to start after) -> (entries, bytes,
+    /// more). Each entry: kind (1), name length (1), name.
+    pub const LIST: u32 = 8;
+    /// (handle, txn) -> (size, kind | marks << 8 | links << 32, changed,
+    /// created).
+    pub const STAT: u32 = 9;
+    /// (file, txn, offset, bytes) -> (bytes read). The data is in the buffer.
+    pub const READ: u32 = 10;
+    /// (file, txn, offset, bytes) -> ().
+    pub const WRITE: u32 = 11;
+    /// (file, txn, -, bytes) -> (the offset it went to).
+    pub const APPEND: u32 = 12;
+    /// (file, txn, size) -> ().
+    pub const TRUNCATE: u32 = 13;
+    /// (file, txn, 1 to set or 0 to clear) -> ().
+    pub const SET_NEVER_PURGE: u32 = 14;
+    /// () -> (txn).
+    pub const BEGIN: u32 = 15;
+    /// (txn) -> (-, -, commit, generation); with `DURABLE`, the first bytes
+    /// of the commit's id are in the buffer.
+    pub const COMMIT: u32 = 16;
+    /// (txn) -> ().
+    pub const ABORT: u32 = 17;
+    /// (handle) -> (). The handle's number may be given out again.
+    pub const RELEASE: u32 = 18;
+    /// (handle, commit) -> (handle). The same object as it was then.
+    pub const OPEN_AT: u32 = 19;
+    /// (handle) -> (entries). Each: changed, commit (0: in none yet), size.
+    pub const VERSIONS: u32 = 20;
+    /// (handle, wall seconds) -> (commit, or 0 if none is that old).
+    pub const AT_TIME: u32 = 21;
+    /// (the root folder with `ADMIN`) -> (entries). Each: commit, wall
+    /// seconds (`i64::MIN`: unknown), the first bytes of its id.
+    pub const COMMITS: u32 = 22;
+    /// (generation, commit; or 0, 0 for "everything so far") -> (-, -,
+    /// commit, generation). `LOST` if the generation is not the service's.
+    pub const SYNC: u32 = 23;
+    /// (the root folder with `ADMIN`, share in percent) -> (dropped, left,
+    /// 1 if the clock was not believed). One retention pass, now.
+    pub const RETAIN: u32 = 24;
+}
+
+/// What an answer says.
+pub mod status {
+    /// Done.
+    pub const OK: u32 = 0;
+    /// The request is malformed. Nothing was done.
+    pub const INVALID: u32 = 1;
+    /// The service does not know the operation.
+    pub const UNSUPPORTED: u32 = 2;
+    /// The handle does not carry the right.
+    pub const DENIED: u32 = 3;
+    /// No such name, commit or transaction.
+    pub const NOT_FOUND: u32 = 4;
+    /// The name is taken.
+    pub const EXISTS: u32 = 5;
+    /// Not a folder.
+    pub const NOT_DIR: u32 = 6;
+    /// A folder.
+    pub const IS_DIR: u32 = 7;
+    /// The folder is not empty.
+    pub const NOT_EMPTY: u32 = 8;
+    /// Not a valid name or path.
+    pub const BAD_NAME: u32 = 9;
+    /// Too large for a file or for the buffer.
+    pub const TOO_LARGE: u32 = 10;
+    /// The pool is full and nothing more may be dropped.
+    pub const NO_SPACE: u32 = 11;
+    /// Another transaction changed what this one read or wrote.
+    pub const CONFLICT: u32 = 12;
+    /// A limit of the session: sessions, handles, transactions, or what a
+    /// transaction may hold (which is then aborted).
+    pub const FULL: u32 = 13;
+    /// The object the handle names was removed. History keeps what it was.
+    pub const REMOVED: u32 = 14;
+    /// The file keeps no history.
+    pub const NO_HISTORY: u32 = 15;
+    /// The commit the handle is fixed at was dropped.
+    pub const DROPPED: u32 = 16;
+    /// The commit is pinned or is the newest.
+    pub const PINNED: u32 = 17;
+    /// The commit holds a version of a never-purge file.
+    pub const NEVER_PURGE: u32 = 18;
+    /// The pool takes no writes.
+    pub const READ_ONLY: u32 = 19;
+    /// What was read failed its hash, for this request alone.
+    pub const CORRUPT: u32 = 20;
+    /// The pool failed and could not be opened again.
+    pub const FAILED: u32 = 21;
+    /// No such session: closed, or taken back.
+    pub const NO_SESSION: u32 = 22;
+    /// The transaction was aborted by the service.
+    pub const ABORTED: u32 = 23;
+    /// The commit was acknowledged before the pool was opened again, and
+    /// may not have reached the device.
+    pub const LOST: u32 = 24;
+    /// No such handle.
+    pub const BAD_HANDLE: u32 = 25;
+    /// The client speaks a version the service does not.
+    pub const VERSION: u32 = 26;
+}
+
+/// Flags of `OPEN` and `INFO`.
+pub mod flag {
+    /// The format may still change and may lose data.
+    pub const EXPERIMENTAL: u64 = 1;
+    /// The pool takes no writes.
+    pub const READ_ONLY: u64 = 2;
+    /// The pool was opened at an older root: a person must decide.
+    pub const ROLLED_BACK: u64 = 4;
+}
+
+/// Kinds, in `CREATE`, `LOOKUP`, `STAT` and `LIST`.
+pub mod kind {
+    /// A file.
+    pub const FILE: u64 = 1;
+    /// A folder.
+    pub const DIR: u64 = 2;
+}
+
+/// A file's marks, in `CREATE` and `STAT`: `nacre_fs::FileFlags`.
+pub mod mark {
+    /// Only the current content exists.
+    pub const NO_HISTORY: u64 = 1;
+    /// Its versions are not dropped.
+    pub const NEVER_PURGE: u64 = 2;
+}
+
+/// How many bytes of the buffer a request brings, which the service copies
+/// out before it looks at them. `None` for a request that says more than
+/// the buffer holds.
+pub fn input_len(label: u32, words: [u64; 4]) -> Option<usize> {
+    let [_, _, c, d] = words;
+    let bytes = match label & OP_MASK {
+        op::LOOKUP | op::CREATE | op::REMOVE | op::LIST => c,
+        op::RENAME => (d & 0xffff_ffff).checked_add(d >> 32)?,
+        op::WRITE | op::APPEND => d,
+        _ => 0,
+    };
+    usize::try_from(bytes).ok().filter(|&bytes| bytes <= BUFFER)
+}

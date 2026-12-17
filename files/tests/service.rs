@@ -1,0 +1,613 @@
+//! The file service's engine against a device in memory: every request of
+//! `docs/filesystem-service.md`, the owner's rules 12p to 12t as a client
+//! sees them, the limits, and what a failed pool does.
+
+use nacre_fs::{FaultDevice, FormatOptions, Fs, MemDevice, Retention, Rights, Stamp, WallClock};
+use nacre_files::proto::{self, BUFFER, DURABLE, HANDLES, ROOT_HANDLE, SESSIONS, kind, mark, op, status};
+use nacre_files::service::{Clock, Config, Service};
+
+const SECOND: u64 = 1_000_000_000;
+/// Wall seconds when the monotonic clock reads 0.
+const EPOCH: i64 = 1_800_000_000;
+
+struct Rig<D: nacre_fs::BlockDevice + Clone> {
+    service: Service<D>,
+    buffer: Vec<u8>,
+    now: u64,
+    confirmed: bool,
+}
+
+type Answer = (u32, [u64; 4], Vec<u8>);
+
+impl<D: nacre_fs::BlockDevice + Clone> Rig<D> {
+    fn new(device: D) -> Self {
+        let options = FormatOptions { pool: *b"file service pl!", retention: Retention::DEFAULT, ..FormatOptions::default() };
+        let fs = Fs::format(device, options).unwrap();
+        Self { service: Service::new(fs, Config::F3), buffer: vec![0; BUFFER], now: SECOND, confirmed: true }
+    }
+
+    fn clock(&self) -> Clock {
+        let wall = EPOCH + (self.now / SECOND) as i64;
+        Clock {
+            monotonic: self.now,
+            wall: if self.confirmed { WallClock::Confirmed(wall) } else { WallClock::Unconfirmed },
+            stamp: Stamp { boot: [7; 16], monotonic: self.now, wall: Some(wall) },
+        }
+    }
+
+    fn open(&mut self, rights: Rights) -> Result<usize, u32> {
+        self.service.open(0x1_0000 | u64::from(rights.0), proto::VERSION, self.now).map(|opened| opened.slot)
+    }
+
+    /// One request, as the program makes it: the bytes in, the answer's
+    /// bytes out. Time moves a second.
+    fn call(&mut self, slot: usize, label: u32, words: [u64; 4], input: &[u8]) -> Answer {
+        self.now += SECOND;
+        self.buffer.fill(0xee);
+        self.buffer[..input.len()].copy_from_slice(input);
+        let clock = self.clock();
+        let reply = self.service.request(slot, label, words, &mut self.buffer, &clock);
+        (reply.status, reply.words, self.buffer[..reply.out].to_vec())
+    }
+
+    fn ok(&mut self, slot: usize, label: u32, words: [u64; 4], input: &[u8]) -> ([u64; 4], Vec<u8>) {
+        let (status, words, out) = self.call(slot, label, words, input);
+        assert_eq!(status, status::OK, "operation {label:#x}");
+        (words, out)
+    }
+
+    fn create(&mut self, slot: usize, dir: u64, name: &str, what: u64) -> u64 {
+        self.ok(slot, op::CREATE | DURABLE, [dir, 0, name.len() as u64, what], name.as_bytes()).0[0]
+    }
+
+    fn lookup(&mut self, slot: usize, dir: u64, path: &str) -> Result<u64, u32> {
+        match self.call(slot, op::LOOKUP, [dir, 0, path.len() as u64, 0], path.as_bytes()) {
+            (status::OK, words, _) => Ok(words[0]),
+            (status, ..) => Err(status),
+        }
+    }
+
+    fn write(&mut self, slot: usize, file: u64, offset: u64, data: &[u8]) -> [u64; 4] {
+        self.ok(slot, op::WRITE | DURABLE, [file, 0, offset, data.len() as u64], data).0
+    }
+
+    fn read(&mut self, slot: usize, file: u64, offset: u64, length: u64) -> Result<Vec<u8>, u32> {
+        match self.call(slot, op::READ, [file, 0, offset, length], &[]) {
+            (status::OK, _, out) => Ok(out),
+            (status, ..) => Err(status),
+        }
+    }
+
+    fn names(&mut self, slot: usize, dir: u64) -> Vec<(u64, String)> {
+        let (words, out) = self.ok(slot, op::LIST, [dir, 0, 0, 0], &[]);
+        let mut names = Vec::new();
+        let mut at = 0;
+        while at < out.len() {
+            let length = out[at + 1] as usize;
+            names.push((u64::from(out[at]), String::from_utf8(out[at + 2..at + 2 + length].to_vec()).unwrap()));
+            at += 2 + length;
+        }
+        assert_eq!(words[0] as usize, names.len());
+        names
+    }
+
+    fn sound(&mut self) {
+        let fs = self.service.fs().unwrap();
+        fs.checkpoint().unwrap();
+        let report = fs.check().unwrap();
+        assert!(report.ok(), "{:#?}", report.errors);
+    }
+}
+
+fn rig() -> Rig<MemDevice> {
+    Rig::new(MemDevice::new(1024))
+}
+
+#[test]
+fn files_and_folders() {
+    let mut rig = rig();
+    let s = rig.open(Rights::ALL).unwrap();
+    let (words, _) = rig.ok(s, op::INFO, [0; 4], &[]);
+    assert_eq!((words[0], words[3] & proto::flag::EXPERIMENTAL), (1, proto::flag::EXPERIMENTAL));
+
+    let docs = rig.create(s, ROOT_HANDLE, "docs", kind::DIR);
+    let note = rig.create(s, docs, "note", kind::FILE);
+    let landed = rig.write(s, note, 0, b"hello, file service");
+    assert_eq!(landed[3], 1, "the generation goes with the commit");
+    assert_eq!(rig.read(s, note, 7, 100).unwrap(), b"file service");
+    let (words, _) = rig.ok(s, op::APPEND, [note, 0, 0, 1], b"!");
+    assert_eq!(words[0], 19);
+    let (words, _) = rig.ok(s, op::STAT, [note, 0, 0, 0], &[]);
+    assert_eq!((words[0], words[1] & 0xff, words[1] >> 32), (20, kind::FILE, 1));
+    rig.ok(s, op::TRUNCATE, [note, 0, 5, 0], &[]);
+    assert_eq!(rig.read(s, note, 0, 100).unwrap(), b"hello");
+
+    // A path is walked downward from a handle, and nowhere else.
+    let found = rig.lookup(s, ROOT_HANDLE, "docs/note").unwrap();
+    assert_eq!(rig.read(s, found, 0, 5).unwrap(), b"hello");
+    assert_eq!(rig.lookup(s, docs, "../docs"), Err(status::BAD_NAME));
+    assert_eq!(rig.lookup(s, ROOT_HANDLE, "docs/none"), Err(status::NOT_FOUND));
+    assert_eq!(rig.lookup(s, note, "x"), Err(status::NOT_DIR));
+
+    // Rename within a folder and across two; the handle follows the file.
+    rig.ok(s, op::RENAME, [docs, 0, docs, 4 | 5 << 32], b"notefinal");
+    rig.ok(s, op::RENAME | DURABLE, [docs, 0, ROOT_HANDLE, 5 | 3 << 32], b"finaltop");
+    assert_eq!(rig.names(s, ROOT_HANDLE), [(kind::DIR, "docs".into()), (kind::FILE, "top".into())]);
+    assert!(rig.names(s, docs).is_empty());
+    assert_eq!(rig.read(s, note, 0, 5).unwrap(), b"hello");
+    let (status, ..) = rig.call(s, op::RENAME, [ROOT_HANDLE, 0, docs, 3 | 4 << 32], b"nonenope");
+    assert_eq!(status, status::NOT_FOUND);
+
+    // A listing goes on from a name.
+    for n in 0..5 {
+        rig.create(s, docs, &format!("f{n}"), kind::FILE);
+        let again = rig.lookup(s, docs, &format!("f{n}")).unwrap();
+        rig.ok(s, op::RELEASE, [again, 0, 0, 0], &[]);
+    }
+    let (words, out) = rig.ok(s, op::LIST, [docs, 0, 2, 0], b"f2");
+    assert_eq!((words[0], &out[2..4]), (2, &b"f3"[..]));
+
+    // Remove: a folder must be empty.
+    let (status, ..) = rig.call(s, op::REMOVE, [ROOT_HANDLE, 0, 4, 0], b"docs");
+    assert_eq!(status, status::NOT_EMPTY);
+    rig.ok(s, op::REMOVE | DURABLE, [ROOT_HANDLE, 0, 3, 0], b"top");
+    assert_eq!(rig.lookup(s, ROOT_HANDLE, "top"), Err(status::NOT_FOUND));
+    rig.sound();
+}
+
+#[test]
+fn history_follows_the_file_and_a_folder_shows_what_it_held() {
+    let mut rig = rig();
+    let s = rig.open(Rights::ALL).unwrap();
+    let private = rig.create(s, ROOT_HANDLE, "private", kind::DIR);
+    let shared = rig.create(s, ROOT_HANDLE, "shared", kind::DIR);
+    let draft = rig.create(s, private, "draft", kind::FILE);
+    let first = rig.write(s, draft, 0, b"first words")[2];
+    let between = EPOCH + (rig.now / SECOND) as i64;
+    rig.now += 10 * SECOND;
+    let second = rig.write(s, draft, 0, b"second text")[2];
+    assert!(second > first);
+    rig.ok(s, op::RENAME | DURABLE, [private, 0, shared, 5 | 5 << 32], b"draftfinal");
+
+    // 12s.1: the file's handle shows all of its versions, wherever it was.
+    let found = rig.lookup(s, shared, "final").unwrap();
+    let (words, out) = rig.ok(s, op::VERSIONS, [found, 0, 0, 0], &[]);
+    assert!(words[0] >= 2);
+    let commits: Vec<u64> = out.chunks(proto::VERSION_BYTES).map(|v| u64::from_le_bytes(v[8..16].try_into().unwrap())).collect();
+    assert!(commits.windows(2).all(|pair| pair[0] > pair[1]));
+    let (words, _) = rig.ok(s, op::OPEN_AT, [found, first, 0, 0], &[]);
+    assert_eq!(rig.read(s, words[0], 0, 100).unwrap(), b"first words");
+    // The past cannot be written.
+    let (status, ..) = rig.call(s, op::WRITE, [words[0], 0, 0, 1], b"x");
+    assert_eq!(status, status::DENIED);
+
+    // 12s.2: a folder as of a commit lists what it had then.
+    let (words, _) = rig.ok(s, op::OPEN_AT, [shared, first, 0, 0], &[]);
+    assert!(rig.names(s, words[0]).is_empty());
+    let (words, _) = rig.ok(s, op::OPEN_AT, [private, first, 0, 0], &[]);
+    assert_eq!(rig.names(s, words[0]), [(kind::FILE, "draft".into())]);
+    assert!(rig.names(s, private).is_empty());
+    // By time: the newest commit made at or before it.
+    let (words, _) = rig.ok(s, op::AT_TIME, [ROOT_HANDLE, between as u64, 0, 0], &[]);
+    assert_eq!(words[0], first);
+    let (words, _) = rig.ok(s, op::AT_TIME, [ROOT_HANDLE, 5, 0, 0], &[]);
+    assert_eq!(words[0], 0);
+
+    // The right to history can be withheld from a grant, and then none of
+    // this answers.
+    let plain = rig.open(Rights::ALL.without(Rights::HISTORY)).unwrap();
+    let theirs = rig.lookup(plain, ROOT_HANDLE, "shared/final").unwrap();
+    assert_eq!(rig.read(plain, theirs, 0, 6).unwrap(), b"second");
+    for (label, words) in [(op::VERSIONS, [theirs, 0, 0, 0]), (op::OPEN_AT, [theirs, first, 0, 0]), (op::AT_TIME, [theirs, 0, 0, 0])] {
+        assert_eq!(rig.call(plain, label, words, &[]).0, status::DENIED);
+    }
+    // A commit that is not kept.
+    assert_eq!(rig.call(s, op::OPEN_AT, [found, 9999, 0, 0], &[]).0, status::NOT_FOUND);
+    rig.sound();
+}
+
+#[test]
+fn a_file_removed_while_another_program_has_it_open() {
+    let mut rig = rig();
+    let (a, b) = (rig.open(Rights::ALL).unwrap(), rig.open(Rights::ALL).unwrap());
+    let file = rig.create(a, ROOT_HANDLE, "report", kind::FILE);
+    let kept = rig.write(a, file, 0, b"what it said")[2];
+    let theirs = rig.lookup(b, ROOT_HANDLE, "report").unwrap();
+    rig.ok(b, op::REMOVE | DURABLE, [ROOT_HANDLE, 0, 6, 0], b"report");
+
+    // 12t: the next read or write says so.
+    assert_eq!(rig.read(a, file, 0, 10), Err(status::REMOVED));
+    for (label, words, input) in [
+        (op::WRITE, [file, 0, 0, 1], &b"x"[..]),
+        (op::APPEND, [file, 0, 0, 1], b"x"),
+        (op::TRUNCATE, [file, 0, 0, 0], b""),
+        (op::STAT, [file, 0, 0, 0], b""),
+        (op::SET_NEVER_PURGE, [file, 0, 1, 0], b""),
+    ] {
+        assert_eq!(rig.call(a, label, words, input).0, status::REMOVED, "operation {label}");
+    }
+    assert_eq!(rig.read(b, theirs, 0, 10), Err(status::REMOVED));
+    // History keeps the old version, for the holder of the handle.
+    let (words, _) = rig.ok(a, op::VERSIONS, [file, 0, 0, 0], &[]);
+    assert!(words[0] >= 1);
+    let (words, _) = rig.ok(a, op::OPEN_AT, [file, kept, 0, 0], &[]);
+    assert_eq!(rig.read(a, words[0], 0, 100).unwrap(), b"what it said");
+    // A folder removed under a handle, and a name made in it.
+    let dir = rig.create(a, ROOT_HANDLE, "d", kind::DIR);
+    rig.ok(b, op::REMOVE, [ROOT_HANDLE, 0, 1, 0], b"d");
+    assert_eq!(rig.call(a, op::CREATE, [dir, 0, 1, kind::FILE], b"x").0, status::REMOVED);
+    assert_eq!(rig.call(a, op::LIST, [dir, 0, 0, 0], &[]).0, status::REMOVED);
+    // A new file of the same name is another file.
+    rig.create(b, ROOT_HANDLE, "report", kind::FILE);
+    assert_eq!(rig.read(a, file, 0, 10), Err(status::REMOVED));
+    rig.sound();
+}
+
+#[test]
+fn marked_files() {
+    let mut rig = rig();
+    let s = rig.open(Rights::ALL).unwrap();
+    let log = rig.create(s, ROOT_HANDLE, "log", kind::FILE | mark::NO_HISTORY << 8 | 12 << 16);
+    let deed = rig.create(s, ROOT_HANDLE, "deed", kind::FILE | mark::NEVER_PURGE << 8);
+    let first = rig.write(s, log, 0, b"line one")[2];
+    rig.write(s, deed, 0, b"the first deed");
+    rig.write(s, log, 0, b"line two");
+    rig.write(s, deed, 0, b"the later deed");
+    // The newest commit that holds the deed's first version: the one made
+    // for the log, in which the deed did not change.
+    let (_, versions) = rig.ok(s, op::VERSIONS, [deed, 0, 0, 0], &[]);
+    let deeded = u64::from_le_bytes(versions[proto::VERSION_BYTES + 8..proto::VERSION_BYTES + 16].try_into().unwrap());
+    let (words, _) = rig.ok(s, op::STAT, [log, 0, 0, 0], &[]);
+    assert_eq!((words[1] >> 8) & 0xff, mark::NO_HISTORY);
+
+    // No history: the folder of then still names it; its content says why
+    // it cannot be read, and is never taken for damage.
+    let (then, _) = rig.ok(s, op::OPEN_AT, [ROOT_HANDLE, first, 0, 0], &[]);
+    assert!(rig.names(s, then[0]).contains(&(kind::FILE, "log".into())));
+    let old = rig.lookup(s, then[0], "log").unwrap();
+    assert_eq!(rig.read(s, old, 0, 8), Err(status::NO_HISTORY));
+    assert_eq!(rig.call(s, op::OPEN_AT, [log, first, 0, 0], &[]).0, status::NO_HISTORY);
+    let (words, _) = rig.ok(s, op::VERSIONS, [log, 0, 0, 0], &[]);
+    assert_eq!(words[0], 1);
+    assert_eq!(rig.read(s, log, 0, 8).unwrap(), b"line two");
+
+    // Never purge: its commit is not given up, by name or by retention with
+    // a clock a hundred years on; and the old version reads.
+    let (words, out) = rig.ok(s, op::COMMITS, [ROOT_HANDLE, 0, 0, 0], &[]);
+    assert_eq!(out.len(), words[0] as usize * proto::COMMIT_BYTES);
+    let before = words[0];
+    rig.now += 100 * 365 * 86400 * SECOND;
+    let mut dropped = 0;
+    for _ in 0..40 {
+        let (words, _) = rig.ok(s, op::RETAIN, [ROOT_HANDLE, 50, 0, 0], &[]);
+        assert_eq!(words[2], 0);
+        dropped += words[0];
+        if words[0] == 0 {
+            assert!(words[1] >= 1, "the deed's commit is left, and said to be");
+            break;
+        }
+    }
+    assert!(dropped > 0 && dropped < before);
+    let (words, _) = rig.ok(s, op::OPEN_AT, [deed, deeded, 0, 0], &[]);
+    assert_eq!(rig.read(s, words[0], 0, 100).unwrap(), b"the first deed");
+    assert_eq!(rig.service.fs().unwrap().drop_commit(deeded), Err(nacre_fs::Error::NeverPurge));
+
+    // 12r: nobody vouches for the clock, nothing goes by age.
+    rig.confirmed = false;
+    let more = rig.write(s, deed, 20, b"x")[2];
+    rig.write(s, log, 0, b"line 3");
+    rig.now += 100 * 365 * 86400 * SECOND;
+    let (words, _) = rig.ok(s, op::RETAIN, [ROOT_HANDLE, 100, 0, 0], &[]);
+    assert_eq!((words[0], words[2]), (0, 1));
+    assert!(rig.service.fs().unwrap().commit_info(more).is_ok());
+    // The mark is set with WRITE and cleared with ADMIN only.
+    let writer = rig.open(Rights::ALL.without(Rights::ADMIN)).unwrap();
+    let theirs = rig.lookup(writer, ROOT_HANDLE, "deed").unwrap();
+    assert_eq!(rig.call(writer, op::SET_NEVER_PURGE, [theirs, 0, 0, 0], &[]).0, status::DENIED);
+    rig.ok(s, op::SET_NEVER_PURGE, [deed, 0, 0, 0], &[]);
+    // Volume-wide requests need the root folder with ADMIN (F-12).
+    assert_eq!(rig.call(writer, op::COMMITS, [ROOT_HANDLE, 0, 0, 0], &[]).0, status::DENIED);
+    assert_eq!(rig.call(writer, op::RETAIN, [ROOT_HANDLE, 10, 0, 0], &[]).0, status::DENIED);
+    let sub = rig.create(s, ROOT_HANDLE, "sub", kind::DIR);
+    assert_eq!(rig.call(s, op::COMMITS, [sub, 0, 0, 0], &[]).0, status::DENIED);
+    assert_eq!(rig.call(s, op::RETAIN, [ROOT_HANDLE, 0, 0, 0], &[]).0, status::INVALID);
+    rig.sound();
+}
+
+#[test]
+fn transactions() {
+    let mut rig = rig();
+    let (a, b) = (rig.open(Rights::ALL).unwrap(), rig.open(Rights::ALL).unwrap());
+    let file = rig.create(a, ROOT_HANDLE, "ledger", kind::FILE);
+    rig.write(a, file, 0, b"balance 10");
+    let theirs = rig.lookup(b, ROOT_HANDLE, "ledger").unwrap();
+
+    // All or nothing, and unseen until the commit.
+    let (words, _) = rig.ok(a, op::BEGIN, [0; 4], &[]);
+    let t = words[0];
+    rig.ok(a, op::WRITE, [file, t, 8, 2], b"25");
+    let (made, _) = rig.ok(a, op::CREATE, [ROOT_HANDLE, t, 5, kind::FILE], b"audit");
+    assert_eq!(rig.read(b, theirs, 0, 100).unwrap(), b"balance 10");
+    assert_eq!(rig.lookup(b, ROOT_HANDLE, "audit"), Err(status::NOT_FOUND));
+    let (status, _, seen) = rig.call(a, op::READ, [file, t, 0, 100], &[]);
+    assert_eq!((status, &seen[..]), (status::OK, &b"balance 25"[..]));
+    let (words, id) = rig.ok(a, op::COMMIT | DURABLE, [t, 0, 0, 0], &[]);
+    assert_eq!((id.len(), words[3]), (proto::ID_BYTES, 1));
+    let commit = rig.service.fs().unwrap().commit_info(words[2]).unwrap();
+    assert_eq!(id, commit.id[..proto::ID_BYTES]);
+    assert_eq!(rig.read(b, theirs, 0, 100).unwrap(), b"balance 25");
+    assert!(rig.lookup(b, ROOT_HANDLE, "audit").is_ok());
+    assert_eq!(rig.call(a, op::STAT, [made[0], 0, 0, 0], &[]).0, status::OK);
+    // A transaction's number is not used again.
+    assert_eq!(rig.call(a, op::COMMIT, [t, 0, 0, 0], &[]).0, status::ABORTED);
+    assert_eq!(rig.call(a, op::WRITE, [file, t, 0, 1], b"x").0, status::ABORTED);
+
+    // Aborted: nothing of it is there, and a handle made in it names nothing.
+    let (words, _) = rig.ok(a, op::BEGIN, [0; 4], &[]);
+    let t = words[0];
+    let (ghost, _) = rig.ok(a, op::CREATE, [ROOT_HANDLE, t, 5, kind::FILE], b"ghost");
+    rig.ok(a, op::ABORT, [t, 0, 0, 0], &[]);
+    assert_eq!(rig.lookup(a, ROOT_HANDLE, "ghost"), Err(status::NOT_FOUND));
+    assert_eq!(rig.read(a, ghost[0], 0, 1), Err(status::REMOVED));
+
+    // Two transactions on one file: the second to commit is refused. A
+    // request outside a transaction never is (F-21).
+    let (first, _) = rig.ok(a, op::BEGIN, [0; 4], &[]);
+    let (second, _) = rig.ok(b, op::BEGIN, [0; 4], &[]);
+    rig.ok(a, op::APPEND, [file, first[0], 0, 1], b"a");
+    rig.ok(b, op::APPEND, [theirs, second[0], 0, 1], b"b");
+    rig.ok(a, op::COMMIT, [first[0], 0, 0, 0], &[]);
+    assert_eq!(rig.call(b, op::COMMIT, [second[0], 0, 0, 0], &[]).0, status::CONFLICT);
+    rig.ok(b, op::APPEND, [theirs, 0, 0, 1], b"b");
+    assert_eq!(rig.read(a, file, 0, 100).unwrap(), b"balance 25ab");
+
+    // An atomic commit is durable once SYNC says so.
+    let landed = rig.ok(a, op::WRITE, [file, 0, 0, 1], b"B").0;
+    let (synced, _) = rig.ok(a, op::SYNC, [landed[3], landed[2], 0, 0], &[]);
+    assert!(synced[2] >= landed[2]);
+    assert_eq!(rig.call(a, op::SYNC, [landed[3] + 1, landed[2], 0, 0], &[]).0, status::LOST);
+
+    // Limits: transactions a session, and what one may hold (F-19).
+    let (one, _) = rig.ok(a, op::BEGIN, [0; 4], &[]);
+    let (two, _) = rig.ok(a, op::BEGIN, [0; 4], &[]);
+    assert_eq!(rig.call(a, op::BEGIN, [0; 4], &[]).0, status::FULL);
+    let chunk = vec![7u8; BUFFER];
+    let mut refused = None;
+    for n in 0..64u64 {
+        let (status, ..) = rig.call(a, op::WRITE, [file, one[0], n * BUFFER as u64, BUFFER as u64], &chunk);
+        if status != status::OK {
+            refused = Some((n, status));
+            break;
+        }
+    }
+    let (n, status) = refused.expect("a transaction without end was let grow");
+    assert_eq!(status, status::FULL);
+    assert!(n * BUFFER as u64 <= proto::TXN_BYTES);
+    assert_eq!(rig.call(a, op::COMMIT, [one[0], 0, 0, 0], &[]).0, status::ABORTED);
+    assert_eq!(rig.read(a, file, 0, 100).unwrap(), b"Balance 25ab");
+
+    // One left open too long is aborted; so is one whose session closes,
+    // as when its program ends in the middle.
+    rig.ok(a, op::WRITE, [file, two[0], 0, 1], b"Z");
+    rig.now += Config::F3.txn_age;
+    let clock = rig.clock();
+    rig.service.tick(&clock);
+    assert_eq!(rig.call(a, op::COMMIT, [two[0], 0, 0, 0], &[]).0, status::ABORTED);
+    let (open, _) = rig.ok(b, op::BEGIN, [0; 4], &[]);
+    rig.ok(b, op::WRITE, [theirs, open[0], 0, 1], b"Q");
+    rig.service.close(b);
+    assert_eq!(rig.read(a, file, 0, 100).unwrap(), b"Balance 25ab");
+    assert_eq!(rig.call(b, op::INFO, [0; 4], &[]).0, status::NO_SESSION);
+    rig.sound();
+}
+
+#[test]
+fn sessions_and_grants() {
+    let mut rig = rig();
+    // No grant, a session's own badge, a version from the future.
+    assert_eq!(rig.service.open(0, proto::VERSION, 0).err(), Some(status::DENIED));
+    assert_eq!(rig.service.open(proto::SESSION_BADGE | 5, proto::VERSION, 0).err(), Some(status::DENIED));
+    assert_eq!(rig.service.open(0x7ff, proto::VERSION + 1, 0).err(), Some(status::VERSION));
+
+    let mut badges = Vec::new();
+    for n in 0..SESSIONS {
+        let opened = rig.service.open(0x7ff, proto::VERSION, rig.now).unwrap();
+        assert_eq!((opened.slot, opened.words[0], opened.words[3]), (n, BUFFER as u64, HANDLES as u64));
+        assert_eq!(rig.service.session_of(opened.badge), Some(n));
+        badges.push(opened.badge);
+    }
+    // Every place taken, and nobody idle: refused, and nothing is lost.
+    assert_eq!(rig.open(Rights::ALL).err(), Some(status::FULL));
+    assert_eq!(rig.service.sessions(), SESSIONS);
+    // A place given up is taken again, under a badge never used before.
+    assert_eq!(rig.call(3, op::CLOSE, [0; 4], &[]).0, status::OK);
+    assert_eq!(rig.service.session_of(badges[3]), None);
+    let again = rig.service.open(0x7ff, proto::VERSION, rig.now).unwrap();
+    assert_eq!(again.slot, 3);
+    assert!(!badges.contains(&again.badge));
+    assert_eq!(rig.service.session_of(badges[3]), None);
+    assert_eq!(rig.service.session_of(badges[3] & !proto::SESSION_BADGE), None);
+    // Full again. A session unused for the idle time gives up its place to
+    // a newcomer, the one unused for longest; one in use does not.
+    for slot in 0..SESSIONS {
+        if slot != 5 {
+            rig.now = 40 * SECOND + Config::F3.idle;
+            let clock = rig.clock();
+            let mut buffer = vec![0; BUFFER];
+            assert_eq!(rig.service.request(slot, op::INFO, [0; 4], &mut buffer, &clock).status, status::OK);
+        }
+    }
+    rig.now += SECOND;
+    assert_eq!(rig.open(Rights::ALL), Ok(5));
+    assert_eq!(rig.service.session_of(badges[5]), None);
+    assert_eq!(rig.open(Rights::ALL).err(), Some(status::FULL));
+
+    // What a grant lacks no request gets back.
+    rig.service.close(0);
+    let reader = rig.open(Rights::READ.with(Rights::LOOKUP).with(Rights::LIST)).unwrap();
+    assert_eq!(rig.call(reader, op::CREATE, [ROOT_HANDLE, 0, 1, kind::FILE], b"x").0, status::DENIED);
+    assert_eq!(rig.call(reader, op::REMOVE, [ROOT_HANDLE, 0, 1, 0], b"x").0, status::DENIED);
+    assert!(rig.names(reader, ROOT_HANDLE).is_empty());
+
+    // Handles are counted; the root's cannot be given up.
+    let s = 1;
+    rig.create(s, ROOT_HANDLE, "f", kind::FILE);
+    let mut held = 2;
+    loop {
+        match rig.lookup(s, ROOT_HANDLE, "f") {
+            Ok(_) => held += 1,
+            Err(status) => {
+                assert_eq!(status, status::FULL);
+                break;
+            }
+        }
+    }
+    assert_eq!(held, HANDLES);
+    assert_eq!(rig.call(s, op::CREATE, [ROOT_HANDLE, 0, 1, kind::FILE], b"g").0, status::FULL);
+    assert_eq!(rig.call(s, op::RELEASE, [ROOT_HANDLE, 0, 0, 0], &[]).0, status::INVALID);
+    rig.ok(s, op::RELEASE, [5, 0, 0, 0], &[]);
+    assert_eq!(rig.call(s, op::RELEASE, [5, 0, 0, 0], &[]).0, status::BAD_HANDLE);
+    // The create that was refused for want of a handle made nothing.
+    assert_eq!(rig.lookup(s, ROOT_HANDLE, "g"), Err(status::NOT_FOUND));
+    for handle in [0, 5, 99, u64::MAX] {
+        assert_eq!(rig.read(s, handle, 0, 1), Err(status::BAD_HANDLE));
+    }
+    rig.sound();
+}
+
+/// Requests nobody would write: none ends the service, changes another
+/// session's view of its own handles, or leaves the pool unsound.
+#[test]
+fn malformed_requests() {
+    let mut rig = rig();
+    let (s, other) = (rig.open(Rights::ALL).unwrap(), rig.open(Rights::ALL).unwrap());
+    let dir = rig.create(s, ROOT_HANDLE, "d", kind::DIR);
+    let file = rig.create(s, dir, "f", kind::FILE);
+    rig.write(s, file, 0, &vec![3u8; 9000]);
+    let safe = rig.create(other, ROOT_HANDLE, "safe", kind::FILE);
+    rig.write(other, safe, 0, b"untouched by the other session's handles");
+
+    assert_eq!(rig.call(s, 200, [0; 4], &[]).0, status::UNSUPPORTED);
+    assert_eq!(rig.call(s, op::OPEN, [1, 0, 0, 0], &[]).0, status::UNSUPPORTED);
+    assert_eq!(rig.call(s, op::WRITE, [file, 0, 0, BUFFER as u64 + 1], &[]).0, status::TOO_LARGE);
+    assert_eq!(rig.call(s, op::RENAME, [dir, 0, dir, u64::MAX], &[]).0, status::TOO_LARGE);
+    assert_eq!(rig.call(s, op::LOOKUP, [dir, 0, 2, 0], &[0xff, 0xfe]).0, status::BAD_NAME);
+    assert_eq!(rig.call(s, op::CREATE, [dir, 0, 1, 9], b"x").0, status::INVALID);
+    assert_eq!(rig.call(s, op::CREATE, [dir, 0, 1, kind::FILE | 4 << 8], b"x").0, status::INVALID);
+    assert_eq!(rig.call(s, op::CREATE, [dir, 0, 1, kind::FILE | 40 << 16], b"x").0, status::INVALID);
+    assert_eq!(rig.call(s, op::CREATE, [dir, 0, 1, kind::DIR | mark::NO_HISTORY << 8], b"x").0, status::INVALID);
+    assert_eq!(rig.call(s, op::WRITE, [file, 0, u64::MAX, 1], b"x").0, status::TOO_LARGE);
+    assert_eq!(rig.call(s, op::READ, [file, 0, u64::MAX, u64::MAX], &[]), (status::OK, [0; 4], vec![]));
+    assert_eq!(rig.read(s, file, 0, u64::MAX).unwrap().len(), 9000);
+    let mut short = vec![0u8; 10];
+    let clock = rig.clock();
+    assert_eq!(rig.service.request(s, op::INFO, [0; 4], &mut short, &clock).status, status::INVALID);
+    assert_eq!(rig.service.request(99, op::INFO, [0; 4], &mut rig.buffer, &clock).status, status::NO_SESSION);
+
+    // Random words, labels and bytes.
+    let mut state = 0x9e37_79b9_7f4a_7c15u64;
+    let mut next = move || {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state
+    };
+    let mut answered = [0u32; 32];
+    for round in 0..30_000 {
+        let label = (next() % 28) as u32 | if next() % 4 == 0 { DURABLE } else { 0 };
+        let small = |n: u64| match n % 8 {
+            0 => n >> 8,
+            1..=4 => (n >> 8) % 8,
+            5 => (n >> 8) % 70_000,
+            _ => (n >> 8) % 300,
+        };
+        let words = [small(next()), small(next()) % 4, small(next()), small(next())];
+        let names: [&[u8]; 6] = [b"d", b"f", b"dx", b"safe", b"d/f", b"new"];
+        let name = names[(next() % 6) as usize];
+        let mut input = vec![0u8; 64];
+        input[..name.len()].copy_from_slice(name);
+        if label & proto::OP_MASK == op::CLOSE {
+            continue;
+        }
+        // Time stands still: every place and transaction stays as it is.
+        rig.now -= SECOND;
+        let (status, ..) = rig.call(s, label, words, &input);
+        answered[status as usize] += 1;
+        if round % 5000 == 0 {
+            rig.sound();
+        }
+    }
+    assert!(answered[status::OK as usize] > 1000 && answered[status::BAD_HANDLE as usize] > 100, "{answered:?}");
+    assert_eq!(rig.call(s, op::INFO, [0; 4], &[]).0, status::OK);
+    // The other session is served as before (its file may be gone: the
+    // first session's grant reaches every name).
+    assert_eq!(rig.call(other, op::INFO, [0; 4], &[]).0, status::OK);
+    assert!(matches!(rig.read(other, safe, 0, 100), Ok(_) | Err(status::REMOVED)));
+    rig.sound();
+    let scrub = rig.service.fs().unwrap().scrub().unwrap();
+    assert!(scrub.errors.is_empty(), "{:?}", scrub.errors);
+}
+
+/// F-20: a pool that fails is opened again in place, once; then read-only.
+#[test]
+fn a_pool_that_fails() {
+    let mut rig = Rig::new(FaultDevice::new(1024));
+    let (s, other) = (rig.open(Rights::ALL).unwrap(), rig.open(Rights::ALL).unwrap());
+    let file = rig.create(s, ROOT_HANDLE, "f", kind::FILE);
+    rig.write(s, file, 0, b"durable");
+    let (open, _) = rig.ok(other, op::BEGIN, [0; 4], &[]);
+    // Acknowledged, and not yet on the device.
+    let pending = rig.ok(s, op::WRITE, [file, 0, 0, 7], b"pending").0;
+    assert_eq!(rig.read(s, file, 0, 7).unwrap(), b"pending");
+
+    rig.service.fs().unwrap().device_mut().fail_writes_after = Some(0);
+    assert_eq!(rig.call(s, op::APPEND | DURABLE, [file, 0, 0, 1], b"!").0, status::FAILED);
+    rig.service.fs().unwrap().device_mut().fail_writes_after = None;
+    // Opened again: a new generation, sessions and handles as they were,
+    // open transactions aborted, the last durable state, and SYNC of the
+    // lost commit says it is lost.
+    let (words, _) = rig.ok(s, op::INFO, [0; 4], &[]);
+    assert_eq!(words[0], 2);
+    assert_eq!(rig.read(s, file, 0, 100).unwrap(), b"durable");
+    assert_eq!(rig.call(s, op::SYNC, [pending[3], pending[2], 0, 0], &[]).0, status::LOST);
+    assert_eq!(rig.call(other, op::COMMIT, [open[0], 0, 0, 0], &[]).0, status::ABORTED);
+    // It takes writes, and a checkpoint that succeeds proves it.
+    assert_eq!(rig.write(s, file, 0, b"written")[3], 2);
+
+    // A second failure with no checkpoint between the two reopenings:
+    // read-only until the service is started again.
+    rig.service.fs().unwrap().device_mut().fail_writes_after = Some(0);
+    assert_eq!(rig.call(s, op::APPEND | DURABLE, [file, 0, 0, 1], b"!").0, status::FAILED);
+    assert_eq!(rig.call(s, op::APPEND | DURABLE, [file, 0, 0, 1], b"!").0, status::FAILED);
+    rig.service.fs().unwrap().device_mut().fail_writes_after = None;
+    let (words, _) = rig.ok(s, op::INFO, [0; 4], &[]);
+    assert_eq!((words[0], words[3] & proto::flag::READ_ONLY), (4, proto::flag::READ_ONLY));
+    assert_eq!(rig.read(s, file, 0, 100).unwrap(), b"written");
+    assert_eq!(rig.call(s, op::WRITE, [file, 0, 0, 1], b"x").0, status::READ_ONLY);
+    assert_eq!(rig.open(Rights::ALL).map(|_| ()), Ok(()));
+}
+
+/// The checkpoint the service makes by itself, and the gap it keeps
+/// between checkpoints that clients ask for (F-16).
+#[test]
+fn checkpoints_by_the_clock() {
+    let mut rig = rig();
+    let s = rig.open(Rights::ALL).unwrap();
+    let file = rig.create(s, ROOT_HANDLE, "f", kind::FILE);
+    let durable = rig.service.fs().unwrap().info().sequence;
+    // Just after a checkpoint, the next one asked for waits out the gap.
+    let waits = rig.service.delay(op::WRITE | DURABLE, rig.now + 1);
+    assert!(waits > 0 && waits <= Config::F3.checkpoint_gap);
+    assert_eq!(rig.service.delay(op::SYNC, rig.now + Config::F3.checkpoint_gap), 0);
+    assert_eq!(rig.service.delay(op::WRITE, rig.now + 1), 0);
+    // An atomic change is durable within `checkpoint_every`, unasked.
+    rig.ok(s, op::WRITE, [file, 0, 0, 1], b"x");
+    assert!(rig.service.fs().unwrap().unsaved());
+    assert!(rig.service.next_deadline(rig.now) <= rig.now + Config::F3.checkpoint_every);
+    rig.now += Config::F3.checkpoint_every;
+    let clock = rig.clock();
+    rig.service.tick(&clock);
+    assert!(!rig.service.fs().unwrap().unsaved());
+    assert!(rig.service.fs().unwrap().info().sequence > durable);
+    assert!(rig.service.next_deadline(rig.now) > rig.now);
+}
