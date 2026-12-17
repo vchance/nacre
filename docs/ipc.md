@@ -1201,9 +1201,10 @@ Where this document was silent or ambiguous, the code chose as follows.
     AArch64 every data abort in the range recovers, alignment faults and
     external aborts among them (R-7); a mapping keeps its notice after the
     right to signal is revoked, and a weak name can meet its generation
-    again after 2^32 objects (R-10); the on-target `fuzzer` program's
-    random fourth word stops most of its `MAP` calls at the notification
-    check (R-12).
+    again after 2^32 objects (R-10). The on-target `fuzzer` program passes
+    zero in `MAP`'s fourth word three calls in four, and otherwise names a
+    notification it still holds and sets one bit, so a random fourth word
+    no longer stops most of those calls at the notification check (R-12).
 
 ## 6. Open questions
 

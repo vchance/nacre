@@ -43,6 +43,7 @@ const NUMBERS: [u64; 45] = [
     27, 28, 29, 30, 31, 32, 33, 34, 35, 36,
     37, 38, 39, 40, 41, 42, 43, 44, 45, 56,
 ];
+const MAP: u64 = abi::call::MAP;
 const DOMAIN_CREATE: u64 = abi::call::DOMAIN_CREATE;
 const DOMAIN_GIVE: u64 = abi::call::DOMAIN_GIVE;
 const MAP_INTO: u64 = abi::call::MAP_INTO;
@@ -209,6 +210,8 @@ fn main(seed: usize) {
     // there would wait for ever: its own mistake, which the kernel reports,
     // but not a test.
     let mut own = 0u32;
+    // Notifications among `own`. `MAP`'s notice has to be one of these.
+    let mut notes = 0u32;
     // Calls that returned something in a result word no call gives.
     let mut stray = 0u32;
     // Threads made, and started. A thread it starts must run something that
@@ -296,6 +299,16 @@ fn main(seed: usize) {
                 _ => clock() + 50_000,
             };
         }
+        // Zero is no notice (`docs/ipc.md` decision 46). A random fourth word
+        // stopped most `MAP` calls at that check. Three calls in four ask for
+        // none; the fourth names a notification this program still holds.
+        if number == MAP {
+            args[3] = 0;
+            if random.next() % 4 == 0 && notes != 0 {
+                args[2] = u64::from(notes.trailing_zeros());
+                args[3] = 1;
+            }
+        }
         // A call that makes a capability is told where, from the library's free
         // slots, most of the time; the rest keep their random destination,
         // which the kernel must refuse without a trace (out of range) or
@@ -332,10 +345,25 @@ fn main(seed: usize) {
             (THREAD_CREATE, Ok(())) => made += 1,
             (THREAD_START, Ok(())) => started += 1,
             (DOMAIN_CREATE, Ok(())) => kid = Some(args[3]),
-            (10, Ok(())) => own |= 1u32.checked_shl(args[2] as u32).unwrap_or(0),
-            (11, Ok(_)) => own &= !slot,
+            (10, Ok(())) => {
+                let made = 1u32.checked_shl(args[2] as u32).unwrap_or(0);
+                own |= made;
+                if args[1] == abi::kind::NOTIFICATION {
+                    notes |= made;
+                }
+            }
+            (11, Ok(_)) => {
+                own &= !slot;
+                notes &= !slot;
+            }
             // Whatever is derived from an object of its own is as unreachable.
-            (12, Ok(())) if own & slot != 0 => own |= 1u32.checked_shl(args[3] as u32).unwrap_or(0),
+            (12, Ok(())) if own & slot != 0 => {
+                let made = 1u32.checked_shl(args[3] as u32).unwrap_or(0);
+                own |= made;
+                if notes & slot != 0 {
+                    notes |= made;
+                }
+            }
             _ => {}
         }
         let status = match result {
