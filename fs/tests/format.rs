@@ -236,7 +236,16 @@ fn object_record_bytes_and_refusals() {
     bad(ObjectRecord { chunk_shift: 11, ..file });
     bad(ObjectRecord { chunk_shift: 21, ..file });
     bad(ObjectRecord { size: 2049, ..file }); // inline and too large
-    bad(ObjectRecord { flags: 2, ..file });
+    // The marks (format note 6.1): a flag nobody defined, and a file that
+    // keeps no history stored inline, are refused; the marks alone are not.
+    bad(ObjectRecord { flags: 8, ..file });
+    bad(ObjectRecord { flags: OBJECT_INLINE | OBJECT_NO_HISTORY, ..file });
+    bad(ObjectRecord { flags: OBJECT_NEVER_PURGE, ..dir });
+    let marked = ObjectRecord { flags: OBJECT_NO_HISTORY | OBJECT_NEVER_PURGE, ..file };
+    assert_eq!(marked.encode()[2..4], [6, 0]);
+    assert_eq!(ObjectRecord::decode(&marked.encode()), Ok(marked));
+    assert!(marked.no_history() && marked.never_purge() && !marked.inline());
+    assert_eq!(ObjectRecord::decode(&ObjectRecord { flags: OBJECT_INLINE | OBJECT_NEVER_PURGE, ..file }.encode()).map(|r| r.inline()), Ok(true));
     bad(ObjectRecord { parent: 1, ..file });
     bad(ObjectRecord {
         size: FILE_MAX + 1,
