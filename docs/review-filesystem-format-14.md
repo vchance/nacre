@@ -1,9 +1,12 @@
 # A hostile read of format proposal 14
 
 2026-12-17. Read against `master` at `90dc443`, by a reader who did not write
-`docs/filesystem-format.md`. Section 14 is a proposal. This read does not
-accept it. Version 1 is sections 1 to 13 of that file. The owner's decision
-is `docs/review-2026-12-15.md` 12v.3 and 12v.4 only.
+`docs/filesystem-format.md`. Section 14 was a proposal at this read. This
+read does not accept it. Version 1 is sections 1 to 13 of that file. The
+owner's decision is `docs/review-2026-12-15.md` 12v.3 and 12v.4 only.
+
+P-1 to P-8 are fixed in the commit that accepts section 14. The sentences
+this read asked for are the ones now in that section.
 
 Read for it: section 14; the version-1 rules it says it keeps (2.2, 5, 6,
 6.1, 7, 8, 9, section 12 items 13 and 15 to 17, and 13);
@@ -65,6 +68,12 @@ version stores that address. 14.5 already says that, and the checker and
 the partition must say it too. Conversion stores every held version's
 pointers, shared runs included, and does not drop either content.
 
+*Fixed.* A file may have several content sequences. Each sequence's items
+sit on one version. A chunk run may be named by more than one version of
+that one file, and by no other. A run is freed only when no remaining
+version stores its address. Conversion stores every held content, a shared
+run included.
+
 ## P-2. A converted snapshot node cannot have a birth sections 3, 4, 7, 9, and 13 all allow (Medium)
 
 *Evidence.* 14.7 sets a new snapshot node's birth to the birth of the
@@ -109,6 +118,11 @@ Every node that is not that copy, including the whole object tree, still
 has birth `k`. Do not "fix" this by giving the copied nodes birth `k`
 without changing section 9. At birth `k` the rule frees them.
 
+*Fixed.* A snapshot node copied from version 1 carries the replaced node's
+birth in the pointer and in the node. Section 3 and section 7's birth `k`
+do not apply to that copy. Every other node, including the object tree, has
+birth `k`.
+
 ## P-3. A past attribute whose name is legal in section 6 does not fit in a key (Medium)
 
 *Evidence.* Section 4: a key is at most 264 bytes. Section 6: an attribute
@@ -131,6 +145,9 @@ becomes a past one.
 and that section 4's 264 does not refuse those keys. Do not raise the
 version-1 maximum. The leaf can hold the item: the node is 16384 bytes,
 and the value is at most 4096.
+
+*Fixed.* A version-2 object-tree key may be 273 bytes. Section 4's 264 does
+not refuse those keys. The version-1 maximum is not raised.
 
 ## P-4. Conversion removes a file's attributes and never writes them anywhere else (Medium)
 
@@ -155,6 +172,9 @@ pool.
 that version's `02` keys, current or under `06`, in the same checkpoint
 that drops them from the snapshot. The old node is retired only after that
 copy is in the object tree.
+
+*Fixed.* Conversion copies each held version's attributes to its `02` keys
+before the node they came from is retired.
 
 ## P-5. `NO_HISTORY` on an existing file contradicts 14.5, the 14.5 checker, and 6.1 (Medium)
 
@@ -203,6 +223,13 @@ of content is `NO_HISTORY`. Delete "as in 6.1" from the sentence that
 drops attributes, or stop dropping them. In the checker, a `NO_HISTORY`
 file has no `04`, no `05`, and no `0A` item. A stub that 14.6 did not
 rewrite is not damage and does not require `0A`. Say section 11's
+`NEVER_PURGE` answer is version 1 only.
+
+*Fixed.* Nothing deletes a never-purge version except 14.6 setting
+`NO_HISTORY` on that same file. That drop removes `04`, `05` and `0A` and
+keeps the past record and the attributes. A content read of an older name
+is `NO_HISTORY`. The checker requires no `04`, no `05` and no `0A` for that
+file, and a stub 14.6 did not rewrite is not damage. Section 11's
 `NEVER_PURGE` answer is version 1 only.
 
 ## P-6. The free-space rule does not name the blocks conversion allocates, or the reserve (Medium)
@@ -255,6 +282,12 @@ reserve stays free. If what remains is not enough, the writer does not
 start and writes no root. Say that a chunk history is not copied, and
 that an inline history is. Neither is deleted when conversion refuses.
 
+*Fixed.* What must fit, in runs of at least 4 blocks, is the new snapshot
+nodes, the object tree and the new pool-tree nodes, including the section 8
+fixed point. The reserve stays free. Otherwise the writer does not start
+and writes no root. A chunk history is not copied. An inline history is.
+Neither is deleted when conversion refuses.
+
 ## P-7. `INLINE` is a flag of the asked version, and the bytes are not (Low)
 
 *Evidence.* 14.3: a change that does not change the bytes writes a new
@@ -275,6 +308,12 @@ describes. The proposal does not say which record is written.
 content sequence. A reader chooses chunks or inline from the owner's
 items only. The flags taken from the asked version are the two marks.
 
+*Fixed.* The `INLINE` flag is the content owner's and is copied onto every
+version that shares that content sequence. A reader chooses chunks or
+inline from the owner's items. The two marks are read from the asked
+version. The checker requires the version and its owner to agree on
+`INLINE`.
+
 ## P-8. Section 11 still rejects the drop 14.5 requires (Low)
 
 *Evidence.* Section 11: a commit that alone holds a never-purge version is
@@ -291,6 +330,10 @@ does what 14.5 says. A store that passes the oracle does not do 12v.3.
 *Fix.* Say section 11's `NEVER_PURGE` line is version 1 only. State the
 version-2 check: the drop succeeds, that file's own blocks stay, and
 blocks no remaining version holds are freed.
+
+*Fixed.* Section 11's `NEVER_PURGE` line is version 1 only. The version-2
+check is that the drop succeeds, that file's own blocks stay, and blocks no
+remaining version holds are freed.
 
 ## Checked, and not a finding
 
@@ -338,17 +381,14 @@ blocks no remaining version holds are freed.
   older name following a freed chunk, and it does free an address the new
   version does not store. The break is P-5, not that sentence.
 
-## What must change before this can be accepted
+## What had to change before this could be accepted
 
-P-1 has to be fixed first. Until two kept contents of one file can both be
-stored, including a chunk run they share, the proposal does not do 12v.3,
-and conversion drops bytes version 1 still has. P-2 has to name one birth
-for a copied snapshot pointer and the node, and waive section 3 and section
-7 only for that copy. P-3 has to admit the past attribute key. P-4 has to
-copy attributes into the object tree before the old node is retired. P-5
-has to make 14.5, 14.6, the checker, and 6.1 the same rule: setting the
-mark on an existing file is allowed, never-purge content of that file is
-dropped, attributes are not, and `0A` does not outlive that drop. P-6 has
+P-1 had to be fixed first, so two kept contents of one file can both be
+stored, including a chunk run they share. P-2 had to name one birth for a
+copied snapshot pointer and the node. P-3 had to admit the past attribute
+key. P-4 had to copy attributes into the object tree before the old node is
+retired. P-5 had to make 14.5, 14.6 and the checker the same rule. P-6 had
 to count every block the checkpoint allocates, leave the reserve, and
 refuse to start when the runs are short, without writing a root. P-7 and
-P-8 go in the same pass. This read does not accept the proposal.
+P-8 went in the same pass. Those sentences are in the commit that accepts
+section 14. This read did not itself accept the proposal.
