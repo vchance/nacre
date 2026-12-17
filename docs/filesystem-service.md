@@ -5,8 +5,8 @@ needs a day and a hostile read by someone who did not write it. The code
 that follows it is a spike until then (the crate `files`, package
 `nacre-files`; `user::files`; the program `user/src/bin/files.rs`). **None of
 it has run on a machine**: the engine runs under `cargo test`, the programs
-build for both architectures, and the matrix test waits for a kernel that
-carries the image (section 12).
+build for both architectures, and the matrix test is in the test kernel
+and has not been run (section 12).
 
 This is stage F3 of `docs/filesystem.md` (the "note") in the smaller form the
 owner settled after the hostile read `docs/review-filesystem-f3.md` (the
@@ -410,10 +410,11 @@ list of blocks that failed a write) is for F4.
   destroyed in the middle of a transaction; a caller whose deadline passes
   while it is served; nine sessions asked for. `scripts/test-matrix.py`
   owes the test's lines whenever the root task says it started the service.
-  **This has not run.** The test kernel embeds 16 images and
-  `abi::boot::MAX_IMAGES` is 16, so no kernel carries the image `files`
-  yet: adding it is a change to the kernel's list and to a constant of the
-  boot contract, which this stage was told not to make by itself.
+  **This has not run.** The test kernel carries the image `files` since
+  the owner allowed a seventeenth (`abi::boot::MAX_IMAGES`, 2026-12-17).
+  The root task then has nine free slots until it gives up the boot seed
+  and ten after; its part of this test holds eight at most, and starting
+  the other programs nine.
 
 Not proven by anything: that the token answers `TIMED_OUT` and `GONE` as
 section 4 reads `docs/ipc.md` 4.4 and 4.16 (the kernel's code agrees: a
@@ -457,11 +458,8 @@ in for it until a device can lose power.
 ## 14. Questions for the owner
 
 1. **The test cannot run until the kernel carries one more program.**
-   Recommended: allow 17 test images (`abi::boot::MAX_IMAGES` 16 → 17, the
-   image `files` added to the kernel's list), which leaves the root task 9
-   free slots where it has 10; the root task's part of the test was written
-   to need 8. The other way, with no change to the constant: fold two of
-   the smallest test programs into one image to make room.
+   *Answered (owner, 2026-12-17): 17 images.* `abi::boot::MAX_IMAGES` is 17
+   and the test kernel carries `files`.
 2. **Which clock counts as "confirmed".** Recommended: for now only a clock
    that something set while the machine was running, as built; a machine
    whose clock nobody sets keeps its versions until the disk fills. To let

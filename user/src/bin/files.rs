@@ -1,6 +1,7 @@
 //! The file service of stage F3, on a pool in memory, and the programs that
 //! test it (`docs/filesystem-service.md`). One image for the three, because
-//! the kernel's table of images is full; the argument says which:
+//! every image is a slot of the root task's and it has few to spare
+//! (`abi::boot::MAX_IMAGES`); the argument says which:
 //!
 //! * 0, the service: makes a pool on memory of its own, and answers calls
 //!   on the endpoint in slot 0. The logic is the crate `nacre-files`, which

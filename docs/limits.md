@@ -41,7 +41,7 @@ by capabilities (about 1 GiB), and 16 x 16 x 2 MiB more by such mappings
 | 16 domains | `MAX_DOMAINS` | arrays; every table locked together; TLB tag is domain + 1; shootdown sets, port bitmaps, metrics | a record in pages (6) |
 | 64 threads | `MAX_THREADS` | arrays; `u64` masks (`awaited_by`, `handled`, `faulted`); run and timer queues of 64 a core | a record in a page, linked lists (6) |
 | 1 024 endpoints, notifications, replies, shared by all budgets | `ENDPOINTS` etc. | static arrays of locks | state inside the object (6) |
-| 16 images, one page of boot information | `abi::boot` | one capability each in 32 slots | gone with the slots and 4.1 |
+| 17 images, one page of boot information | `abi::boot` | one capability each in 32 slots | gone with the slots and 4.1 |
 | 32 device claims, 64 MiB a device memory object | `DEVICE_SLOTS`, `port_masks`, `device::MAX_PAGES` | an array; one unpreemptible `MAP` | claim records; stepped `MAP` |
 | Heap and stack within 1 GiB | `user` library | user space's choice | the whole of program memory. The heap: **gone**, L2 step 4 (128 GiB of addresses from 256 GiB up, one object a growth). The first stack is still four pages below 1 GiB, the caller's choice in `loader::Stack` |
 

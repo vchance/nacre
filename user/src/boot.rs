@@ -8,8 +8,8 @@ use crate::{Error, map};
 /// Where the boot information is mapped, and where the images are: 448 GiB
 /// into program memory, each in a region of its own of 1 GiB. An image is one
 /// memory object of whatever size (it was at most 2 MiB while an object was);
-/// the region is addresses set aside, 16 GiB for the 16 images the
-/// information lists.
+/// the region is addresses set aside, 17 GiB for the 17 images the
+/// information lists at most.
 const INFO: usize = 0x4000_9000_0000;
 const IMAGES: usize = 0x4070_0000_0000;
 const REGION: usize = 1 << 30;
