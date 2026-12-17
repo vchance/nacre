@@ -270,6 +270,11 @@ impl<D: BlockDevice + Clone> Service<D> {
         self.sessions.iter().flatten().count()
     }
 
+    /// Whether the place `slot` holds a session.
+    pub fn is_open(&self, slot: usize) -> bool {
+        self.sessions.get(slot).is_some_and(Option::is_some)
+    }
+
     fn flags(&self) -> u64 {
         self.fs.as_ref().map_or(flag::READ_ONLY, |fs| {
             let info = fs.info();

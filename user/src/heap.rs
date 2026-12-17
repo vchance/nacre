@@ -70,6 +70,15 @@ pub fn mapped() -> usize {
     HEAP.with(|state| state.end - BASE)
 }
 
+/// Maps at least `bytes` more of heap now, as one memory object, whatever
+/// has been asked for so far: for a program that knows what it will need
+/// and has few capability slots to spend on it (the heap otherwise grows by
+/// an object at a time, each twice the last). `false` if the budget does
+/// not pay for it; the heap then grows as it always does.
+pub fn reserve(bytes: usize) -> bool {
+    HEAP.with(|state| state.grow(bytes))
+}
+
 impl Heap {
     fn with<T>(&self, f: impl FnOnce(&mut State) -> T) -> T {
         while self

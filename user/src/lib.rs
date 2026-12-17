@@ -10,6 +10,7 @@ use core::fmt;
 
 pub mod boot;
 pub mod entropy;
+pub mod files;
 pub mod guarded;
 pub mod heap;
 pub mod link;

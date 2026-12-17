@@ -1062,6 +1062,29 @@ def check(text, cores, arm=False, machine=None, window=None):
         "[kernel] root exited",
         "all programs done, kernel still running",
     ]
+    # The file service on a pool in memory (docs/filesystem-service.md),
+    # in a kernel that carries its image: the root task says so, and then
+    # every line of the test is owed.
+    if "root: starting the file service" in text:
+        expected += [
+            "files: serving a pool of 4096 KiB in memory, 8 sessions at most",
+            "root: ended a client of the file service in the middle of a transaction",
+            "[kernel] fileclient destroyed with its budget",
+            "filetest: created, wrote, read, renamed and removed files",
+            "filetest: a transaction landed whole, an aborted one left nothing, and a checkpoint made it durable",
+            "filetest: read an older version of a file that had moved, and a folder as it was",
+            "filetest: a file without history kept only what it holds now; the never-purge mark was set and cleared; a retention pass ran",
+            "filetest: a file removed under an open handle answered REMOVED, and its history still read",
+            "filetest: the service outlived a client ended in a transaction, and nothing of that transaction landed",
+            "filetest: a caller that gave up while it was served lost its session, and the service went on",
+            "filetest: 8 sessions open, and one more was refused",
+            "filetest: done",
+            "[kernel] filetest exited",
+            "[kernel] files destroyed with its budget",
+            "root: the file service ran its test and went with its budget",
+        ]
+    if "filetest: WRONG" in text or "files: WRONG" in text:
+        problems.append("the file service or its test reported an error")
     if "(x86_64)" in text:
         expected += [
             "spinner: SIMD registers intact across preemption",

@@ -1,0 +1,408 @@
+//! The file service's client side (`docs/filesystem-service.md`, stage F3).
+//!
+//! A program is started with a capability to the service's endpoint that
+//! carries its grant. [`Session::open`] calls it and is answered with two
+//! capabilities: an endpoint for the session's requests, and the session's
+//! buffer, which the service pays for and this program maps. A request is
+//! one `CALL`: names and data go and come in the buffer.
+//!
+//! The buffer is the service's memory. If the service ends, or takes the
+//! session back, the mapping goes from under this program, so the buffer is
+//! only ever touched through `user::guarded`, which this module arms the
+//! first time a session is opened: a program that uses it leaves `recover`
+//! alone. A copy that fails closes the session ([`Error::Gone`]), by the
+//! rule of `guarded`: the capability is deleted and nothing is waited for.
+
+use core::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
+
+pub use nacre_files::proto;
+use proto::{BUFFER, DURABLE, op, status};
+
+use crate::rights::SEND;
+use crate::{BUDGET, Message, NEVER, call, create_endpoint, delete, derive, guarded, map};
+
+/// Where the root task puts things in the table of the file service and of
+/// its test (`user/src/bin/root.rs`, `user/src/bin/files.rs`).
+pub mod wiring {
+    /// The service's endpoint: all of it for the service, and for a client
+    /// the right to send and to give, badged with the client's grant.
+    pub const SERVICE: u64 = 0;
+    /// The service's: the wall clock, to read.
+    pub const CLOCK: u64 = 1;
+    /// The client that is to be ended: where it says it is ready.
+    pub const REPORT: u64 = 1;
+    /// What it says.
+    pub const READY: u32 = 0x4649_4c45;
+    /// The program's argument: which of the three it is.
+    pub const ROLE_SERVICE: usize = 0;
+    pub const ROLE_TEST: usize = 1;
+    pub const ROLE_VICTIM: usize = 2;
+}
+
+/// Where sessions' buffers are mapped: one megabyte of addresses each.
+const AT: usize = 0x4000_c000_0000;
+const SPAN: usize = 1 << 20;
+/// The places at `AT` that are taken: a bit each.
+static PLACES: AtomicU32 = AtomicU32::new(0);
+static ARMED: AtomicBool = AtomicBool::new(false);
+/// The slot of this program's token, plus one; 0 before there is one.
+static TOKEN: AtomicU32 = AtomicU32::new(0);
+
+/// The token: an endpoint of this program's that nobody receives on. Each
+/// session gives the service the right to send to it, and nothing is ever
+/// sent that arrives. When this program ends, however it ends, the kernel
+/// closes the endpoint, and the service's next try answers `GONE`: that is
+/// how it learns that a client it was not serving at the time has gone.
+fn token() -> Result<u64, crate::Error> {
+    match TOKEN.load(Relaxed) {
+        0 => {
+            let made = create_endpoint(BUDGET)?;
+            match TOKEN.compare_exchange(0, made as u32 + 1, Relaxed, Relaxed) {
+                Ok(_) => Ok(made),
+                Err(other) => {
+                    // Another thread made one first.
+                    let _ = delete(made);
+                    Ok(u64::from(other) - 1)
+                }
+            }
+        }
+        slot => Ok(u64::from(slot) - 1),
+    }
+}
+
+/// Why a request did not do what was asked.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Error {
+    /// The service's answer: one of `proto::status`.
+    Status(u32),
+    /// The call itself failed: `TimedOut` at a deadline, `Gone` when the
+    /// service has ended.
+    Call(crate::Error),
+    /// The session's buffer is no longer there: the service ended or took
+    /// the session back. The session is closed.
+    Gone,
+    /// More bytes than a request carries.
+    TooLarge,
+}
+
+/// What `stat` answers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Stat {
+    /// Bytes in a file.
+    pub size: u64,
+    /// `proto::kind`.
+    pub kind: u64,
+    /// `proto::mark` bits.
+    pub marks: u64,
+    /// Names that hold a file.
+    pub links: u64,
+    /// The commit that last changed it.
+    pub changed: u64,
+}
+
+/// Where a change landed: the commit it is in, or will be in, and the
+/// generation that number belongs to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Landed {
+    pub commit: u64,
+    pub generation: u64,
+}
+
+/// An open session.
+pub struct Session {
+    endpoint: u64,
+    memory: u64,
+    place: usize,
+    open: bool,
+    /// The flags the service gave at `OPEN` (`proto::flag`).
+    pub flags: u64,
+    /// The service's generation at `OPEN`.
+    pub generation: u64,
+    /// The deadline of every call this session makes: `NEVER` unless set.
+    pub deadline: u64,
+}
+
+fn take_place() -> Option<usize> {
+    let mut taken = PLACES.load(Relaxed);
+    loop {
+        let place = (!taken).trailing_zeros() as usize;
+        if place >= 32 {
+            return None;
+        }
+        match PLACES.compare_exchange(taken, taken | 1 << place, Relaxed, Relaxed) {
+            Ok(_) => return Some(place),
+            Err(now) => taken = now,
+        }
+    }
+}
+
+impl Session {
+    /// Opens a session through the capability in `grant`.
+    pub fn open(grant: u64) -> Result<Session, Error> {
+        if !ARMED.swap(true, Relaxed) {
+            guarded::arm().map_err(Error::Call)?;
+        }
+        let alive = token().and_then(|token| derive(token, SEND, 0)).map_err(Error::Call)?;
+        let asked = Message::new(op::OPEN, [proto::VERSION, 0, 0, 0]).with_capabilities(&[alive as u16], true);
+        let answer = match call(grant, &asked, 2, NEVER) {
+            Ok(answer) => answer,
+            Err(error) => {
+                // It was not sent, and is still here.
+                let _ = delete(alive);
+                return Err(Error::Call(error));
+            }
+        };
+        let [endpoint, memory, ..] = answer.slots.map(u64::from);
+        if answer.label != status::OK {
+            return Err(Error::Status(answer.label));
+        }
+        let give_back = |error| {
+            let _ = delete(endpoint);
+            let _ = delete(memory);
+            error
+        };
+        let place = take_place().ok_or_else(|| give_back(Error::Status(status::FULL)))?;
+        if let Err(error) = map(memory as u64, AT + place * SPAN) {
+            PLACES.fetch_and(!(1 << place), Relaxed);
+            return Err(give_back(Error::Call(error)));
+        }
+        Ok(Session {
+            endpoint,
+            memory,
+            place,
+            open: true,
+            flags: answer.words[1],
+            generation: answer.words[2],
+            deadline: NEVER,
+        })
+    }
+
+    fn base(&self) -> usize {
+        AT + self.place * SPAN
+    }
+
+    /// Gives up this program's side of the session.
+    fn drop_side(&mut self) {
+        if self.open {
+            self.open = false;
+            // Deleting the capability removes the mapping, if it is there.
+            let _ = delete(self.memory);
+            let _ = delete(self.endpoint);
+            PLACES.fetch_and(!(1 << self.place), Relaxed);
+        }
+    }
+
+    /// A copy to or from the buffer failed (`guarded`, the rule for `Lost`).
+    fn lost(&mut self, lost: guarded::Lost) -> Error {
+        if !lost.within(self.base(), BUFFER) {
+            // Not the buffer: this program's own fault, which a fault
+            // would have ended it for.
+            panic!("files: a copy went outside the session's buffer, at {:#x}", lost.address);
+        }
+        self.drop_side();
+        Error::Gone
+    }
+
+    /// One request: `input` goes in the buffer, the answer's words come
+    /// back. What the answer left in the buffer is read with `fetch`.
+    pub fn request(&mut self, label: u32, words: [u64; 4], input: &[u8]) -> Result<[u64; 4], Error> {
+        if !self.open {
+            return Err(Error::Gone);
+        }
+        if input.len() > BUFFER {
+            return Err(Error::TooLarge);
+        }
+        // SAFETY: the buffer is `BUFFER` bytes mapped writable at `base`,
+        // or gone, which the copy answers; `input` is this program's own.
+        if let Err(lost) = unsafe { guarded::copy_out(input, self.base() as *mut u8) } {
+            return Err(self.lost(lost));
+        }
+        let answer = call(self.endpoint, &Message::new(label, words), 0, self.deadline).map_err(Error::Call)?;
+        if answer.label != status::OK {
+            if answer.label == status::NO_SESSION {
+                self.drop_side();
+            }
+            return Err(Error::Status(answer.label));
+        }
+        Ok(answer.words)
+    }
+
+    /// Copies the first bytes of the buffer, as the last answer left them.
+    pub fn fetch(&mut self, into: &mut [u8]) -> Result<(), Error> {
+        if !self.open {
+            return Err(Error::Gone);
+        }
+        if into.len() > BUFFER {
+            return Err(Error::TooLarge);
+        }
+        // SAFETY: as in `request`, read this time.
+        match unsafe { guarded::copy_in(self.base() as *const u8, into) } {
+            Ok(()) => Ok(()),
+            Err(lost) => Err(self.lost(lost)),
+        }
+    }
+
+    fn label(operation: u32, durable: bool) -> u32 {
+        if durable { operation | DURABLE } else { operation }
+    }
+
+    fn landed(words: [u64; 4]) -> Landed {
+        Landed { commit: words[2], generation: words[3] }
+    }
+
+    /// (generation, head commit, free blocks, flags).
+    pub fn info(&mut self) -> Result<[u64; 4], Error> {
+        self.request(op::INFO, [0; 4], &[])
+    }
+
+    /// The handle of `path` below the folder `dir`.
+    pub fn lookup(&mut self, dir: u64, txn: u64, path: &str) -> Result<u64, Error> {
+        let words = self.request(op::LOOKUP, [dir, txn, path.len() as u64, 0], path.as_bytes())?;
+        Ok(words[0])
+    }
+
+    /// Makes a file (`proto::kind::FILE`, with `marks`) or a folder named
+    /// `name` in `dir`, and answers its handle.
+    pub fn create(&mut self, dir: u64, txn: u64, name: &str, kind: u64, marks: u64, durable: bool) -> Result<u64, Error> {
+        let what = kind | marks << 8;
+        let words = self.request(Self::label(op::CREATE, durable), [dir, txn, name.len() as u64, what], name.as_bytes())?;
+        Ok(words[0])
+    }
+
+    pub fn remove(&mut self, dir: u64, txn: u64, name: &str, durable: bool) -> Result<Landed, Error> {
+        self.request(Self::label(op::REMOVE, durable), [dir, txn, name.len() as u64, 0], name.as_bytes()).map(Self::landed)
+    }
+
+    pub fn rename(&mut self, from: u64, name: &str, to: u64, new_name: &str, txn: u64, durable: bool) -> Result<Landed, Error> {
+        let mut names = [0u8; 510];
+        let total = name.len() + new_name.len();
+        if total > names.len() {
+            return Err(Error::TooLarge);
+        }
+        names[..name.len()].copy_from_slice(name.as_bytes());
+        names[name.len()..total].copy_from_slice(new_name.as_bytes());
+        let lengths = name.len() as u64 | (new_name.len() as u64) << 32;
+        self.request(Self::label(op::RENAME, durable), [from, txn, to, lengths], &names[..total]).map(Self::landed)
+    }
+
+    /// Lists `dir` from its first name: the entries are left in `into`,
+    /// each a kind byte, a length byte and the name. Answers how many and
+    /// how many bytes they take.
+    pub fn list(&mut self, dir: u64, txn: u64, into: &mut [u8]) -> Result<(usize, usize), Error> {
+        let words = self.request(op::LIST, [dir, txn, 0, 0], &[])?;
+        let bytes = (words[1] as usize).min(into.len());
+        self.fetch(&mut into[..bytes])?;
+        Ok((words[0] as usize, bytes))
+    }
+
+    pub fn stat(&mut self, handle: u64, txn: u64) -> Result<Stat, Error> {
+        let [size, what, changed, _] = self.request(op::STAT, [handle, txn, 0, 0], &[])?;
+        Ok(Stat { size, kind: what & 0xff, marks: (what >> 8) & 0xff, links: what >> 32, changed })
+    }
+
+    /// Reads up to `into.len()` bytes at `offset`; answers how many.
+    pub fn read(&mut self, file: u64, txn: u64, offset: u64, into: &mut [u8]) -> Result<usize, Error> {
+        let asked = into.len().min(BUFFER);
+        let words = self.request(op::READ, [file, txn, offset, asked as u64], &[])?;
+        let got = (words[0] as usize).min(asked);
+        self.fetch(&mut into[..got])?;
+        Ok(got)
+    }
+
+    pub fn write(&mut self, file: u64, txn: u64, offset: u64, data: &[u8], durable: bool) -> Result<Landed, Error> {
+        self.request(Self::label(op::WRITE, durable), [file, txn, offset, data.len() as u64], data).map(Self::landed)
+    }
+
+    /// Adds `data` at the end; answers the offset it went to.
+    pub fn append(&mut self, file: u64, txn: u64, data: &[u8], durable: bool) -> Result<u64, Error> {
+        let words = self.request(Self::label(op::APPEND, durable), [file, txn, 0, data.len() as u64], data)?;
+        Ok(words[0])
+    }
+
+    pub fn truncate(&mut self, file: u64, txn: u64, size: u64, durable: bool) -> Result<Landed, Error> {
+        self.request(Self::label(op::TRUNCATE, durable), [file, txn, size, 0], &[]).map(Self::landed)
+    }
+
+    pub fn set_never_purge(&mut self, file: u64, txn: u64, on: bool, durable: bool) -> Result<Landed, Error> {
+        self.request(Self::label(op::SET_NEVER_PURGE, durable), [file, txn, u64::from(on), 0], &[]).map(Self::landed)
+    }
+
+    /// Starts a transaction and answers its number.
+    pub fn begin(&mut self) -> Result<u64, Error> {
+        Ok(self.request(op::BEGIN, [0; 4], &[])?[0])
+    }
+
+    pub fn commit(&mut self, txn: u64, durable: bool) -> Result<Landed, Error> {
+        self.request(Self::label(op::COMMIT, durable), [txn, 0, 0, 0], &[]).map(Self::landed)
+    }
+
+    pub fn abort(&mut self, txn: u64) -> Result<(), Error> {
+        self.request(op::ABORT, [txn, 0, 0, 0], &[]).map(drop)
+    }
+
+    /// Gives a handle up.
+    pub fn release(&mut self, handle: u64) -> Result<(), Error> {
+        self.request(op::RELEASE, [handle, 0, 0, 0], &[]).map(drop)
+    }
+
+    /// A handle to the same object as it was at `commit`.
+    pub fn open_at(&mut self, handle: u64, commit: u64) -> Result<u64, Error> {
+        Ok(self.request(op::OPEN_AT, [handle, commit, 0, 0], &[])?[0])
+    }
+
+    /// The object's versions, newest first, as (changed, commit, size):
+    /// fills `into` and answers how many there are in it.
+    pub fn versions(&mut self, handle: u64, into: &mut [[u64; 3]]) -> Result<usize, Error> {
+        let words = self.request(op::VERSIONS, [handle, 0, 0, 0], &[])?;
+        let count = (words[0] as usize).min(into.len());
+        let mut raw = [0u8; proto::VERSION_BYTES];
+        // One copy for all of them would be faster; these are few.
+        let mut all = [0u8; 16 * proto::VERSION_BYTES];
+        let count = count.min(16);
+        self.fetch(&mut all[..count * proto::VERSION_BYTES])?;
+        for (n, version) in into.iter_mut().take(count).enumerate() {
+            raw.copy_from_slice(&all[n * proto::VERSION_BYTES..(n + 1) * proto::VERSION_BYTES]);
+            *version = core::array::from_fn(|w| u64::from_le_bytes(core::array::from_fn(|b| raw[w * 8 + b])));
+        }
+        Ok(count)
+    }
+
+    /// The newest commit made at or before `wall` seconds; `None` if none.
+    pub fn at_time(&mut self, handle: u64, wall: i64) -> Result<Option<u64>, Error> {
+        let words = self.request(op::AT_TIME, [handle, wall as u64, 0, 0], &[])?;
+        Ok((words[0] != 0).then_some(words[0]))
+    }
+
+    /// How many commits the volume keeps. Needs the root folder with `ADMIN`.
+    pub fn commits(&mut self, root: u64) -> Result<u64, Error> {
+        Ok(self.request(op::COMMITS, [root, 0, 0, 0], &[])?[0])
+    }
+
+    /// Waits until everything this session was told is durable.
+    pub fn sync(&mut self) -> Result<Landed, Error> {
+        self.request(op::SYNC, [0; 4], &[]).map(Self::landed)
+    }
+
+    /// Whether the commit `landed` names is durable: `Status(LOST)` if the
+    /// pool was opened again since it was acknowledged.
+    pub fn sync_to(&mut self, landed: Landed) -> Result<Landed, Error> {
+        self.request(op::SYNC, [landed.generation, landed.commit, 0, 0], &[]).map(Self::landed)
+    }
+
+    /// One retention pass: (dropped, left, whether the clock was refused).
+    pub fn retain(&mut self, root: u64, share: u64) -> Result<(u64, u64, bool), Error> {
+        let words = self.request(op::RETAIN, [root, share, 0, 0], &[])?;
+        Ok((words[0], words[1], words[2] != 0))
+    }
+
+    /// Closes the session.
+    pub fn close(mut self) -> Result<(), Error> {
+        let result = if self.open {
+            call(self.endpoint, &Message::new(op::CLOSE, [0; 4]), 0, self.deadline).map(drop).map_err(Error::Call)
+        } else {
+            Ok(())
+        };
+        self.drop_side();
+        result
+    }
+}
