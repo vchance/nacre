@@ -12,6 +12,43 @@
 //! A domain has one such range, and this module's is it: a program that
 //! calls `arm` leaves `recover` alone.
 //!
+//! # What `Lost` means, and what to do about it
+//!
+//! The kernel recovers **every** read or write fault in the copy loop. It
+//! does not ask what the address was (`docs/ipc.md`, decision 49). So `Lost`
+//! says that one byte could not be read or written, and not why:
+//!
+//! * the mapping has gone, or is going (its upper pages go first);
+//! * the mapping is there, and does not allow the access: a client handed
+//!   over memory without the right to write, and the copy wrote;
+//! * the address was never the mapping's: a bug of this program.
+//!
+//! The rule, which the two programs that use this module follow
+//! (`user/src/recover.rs`, `user/src/bin/consumer.rs`):
+//!
+//! 1. Check the address with `Lost::within`, against the mapping the copy
+//!    was for. Outside it, the program is wrong: end, as a fault would have.
+//! 2. Inside it, **close the session by deleting the capability the memory
+//!    was mapped through.** That removes the mapping if it is still there,
+//!    and is harmless if it is not.
+//! 3. **Never wait for the unmap notice.** In the second case above none is
+//!    on its way, and a thread that waits serves nobody again. The notice
+//!    is given whenever the mapping's last page goes, the program's own
+//!    `delete` included, so once `delete` has returned the bits are there:
+//!    take them without waiting (`wait_until` with a deadline of 0) before
+//!    the bits are used for another session.
+//!
+//! The thread that waits on the notification to reap sessions nobody was
+//! copying from does block, on the notification alone; it is told of every
+//! mapping that goes, and ignores the bits of sessions already closed.
+//!
+//! What is copied in is checked after the copy, never before: the peer can
+//! change the memory at any moment, and the loop moves a byte at a time.
+//!
+//! The machines differ in what else recovers. On AArch64 every data abort
+//! in the loop does, an alignment fault among them; on x86-64 an access to
+//! a non-canonical address is a general-protection fault and does not.
+//!
 //! The loops copy a byte at a time. They are for descriptors and messages;
 //! a faster one is the same few lines with a wider move.
 
@@ -102,10 +139,24 @@ pub struct Lost {
     pub left: usize,
 }
 
+impl Lost {
+    /// Whether the address is among the `length` bytes at `base`: the
+    /// mapping the copy was for. If not, the fault was the program's own
+    /// (the module comment, rule 1).
+    pub fn within(&self, base: usize, length: usize) -> bool {
+        self.address >= base && self.address - base < length
+    }
+}
+
 /// Makes the copy routines of this module the domain's recovery range. Once
-/// for the program, before the first copy that may fault; until then a copy
-/// from memory that has gone ends the program as any fault does.
+/// for the program, before the first copy that may fault and before any
+/// other thread is started; until then a copy from memory that has gone
+/// ends the program as any fault does. `Invalid` on a kernel without
+/// `RECOVER`.
 pub fn arm() -> Result<(), Error> {
+    if !crate::has_recovery() {
+        return Err(Error::Invalid);
+    }
     let [start, end, resume] = [
         &raw const nacre_guarded_start,
         &raw const nacre_guarded_end,

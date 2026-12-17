@@ -1055,7 +1055,10 @@ def check(text, cores, arm=False, machine=None, window=None):
         # destroyed, and lives: its copy fails and the notice says why.
         "recover: a copy from revoked memory failed at its address, and the notice was there",
         "recover: a service thread reading a client's memory outlived the client",
-        "recover: its copy failed and the notice came, after ",
+        "recover: its copy failed, it closed the session and found the notice, after ",
+        # A hostile handover: the mapping is there and may not be written.
+        # The copy fails, no notice comes, and the service does not wait.
+        "recover: a write to memory handed over read-only failed; closing the session brought the notice",
         "[kernel] root exited",
         "all programs done, kernel still running",
     ]
@@ -1104,6 +1107,11 @@ def check(text, cores, arm=False, machine=None, window=None):
         problems.append("the test of CPU budgets saw something wrong")
     if "recover: WRONG" in text or "consumer: WRONG" in text:
         problems.append("the test of unmap notices and recoverable faults saw something wrong")
+    # The kernel counts the faults a recovery range took, in the exit line:
+    # two copies alone and one by the thread, at least.
+    recovered = re.search(r"\[kernel\] threads exited, .*?, (\d+) faults recovered", text)
+    if not recovered or int(recovered.group(1)) < 3:
+        problems.append("the threads program's recovered faults were not counted")
     # Across cores it is the interrupt that makes it prompt: without it most
     # wake-ups would wait out the lower thread's 10 ms slice.
     prompt = re.search(r"priority: (\d+) of 20 wake-ups ran within 2 ms", text)

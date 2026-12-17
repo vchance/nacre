@@ -8,9 +8,11 @@
 use ring::{Descriptor, Server};
 use user::link::{self, Doorbell, MESSAGE, OP_END, OP_MESSAGE};
 use user::{
-    BUDGET, NEVER, RING, create_notification, create_reply, guarded, map_with_notice, println,
-    receive, signal, wait,
+    BUDGET, NEVER, RING, create_notification, create_reply, delete, guarded, map_with_notice,
+    println, receive, signal, wait_until,
 };
+
+const PAGE: usize = 4096;
 
 // The one capability slot the root task fills in; it must match `root.rs`.
 const CHANNEL: u64 = 0;
@@ -84,9 +86,22 @@ fn main(_: usize) {
     // revokes access: the kernel has to stop this core too.
     println!("consumer: polling the shared page until access is revoked");
     let mut word = [0u8; 4];
-    // SAFETY: the shared page while it is mapped, and nothing after.
-    while unsafe { guarded::copy_in(RING as *const u8, &mut word) }.is_ok() {}
-    match wait(gone) {
+    let lost = loop {
+        // SAFETY: the shared page while it is mapped, and nothing after.
+        if let Err(lost) = unsafe { guarded::copy_in(RING as *const u8, &mut word) } {
+            break lost;
+        }
+    };
+    // The rule of `user::guarded`: a failed copy says a byte was not there,
+    // not why. Inside the mapping, the session is closed by deleting the
+    // capability, and only then is the notice looked for, without waiting:
+    // a mapping that was still there would never have sent one otherwise.
+    if !lost.within(RING, PAGE) {
+        println!("consumer: WRONG, a copy failed at {:#x}, outside the page", lost.address);
+        return;
+    }
+    let _ = delete(memory);
+    match wait_until(gone, 0, 0) {
         Ok(1) => println!("consumer: access revoked, told"),
         told => println!("consumer: WRONG, the unmap notice gave {told:?}"),
     }
