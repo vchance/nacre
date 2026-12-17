@@ -93,8 +93,8 @@ pub struct Record {
     /// does not name the record again.
     pub maker: u16,
     /// The unmap notice (`docs/ipc.md` 4.15): the bits the kernel sets in
-    /// the notification `notice` when the mapping has been removed by
-    /// anything but its mapper's own `DELETE`; zero for none, and then
+    /// the notification `notice` when the mapping has been removed, by
+    /// whatever removes it; zero for none, and then
     /// `notice` says nothing. A weak name: no reference is held, and a
     /// notification that has gone by then is not signalled.
     pub bits: u64,

@@ -83,7 +83,7 @@ use crate::sync::atomic::Ordering::{Acquire, Relaxed, Release};
 use crate::sync::atomic::{AtomicU64, fence};
 
 /// The version of the layout of the structures below.
-pub const LAYOUT_VERSION: u32 = 9;
+pub const LAYOUT_VERSION: u32 = 10;
 
 /// How many cores the tests' and fakes' counters are for.
 #[cfg(any(test, feature = "fake"))]
@@ -260,6 +260,10 @@ pub struct DomainCounters {
     pub faults_resumed: AtomicU64,
     pub faults_ended: AtomicU64,
     pub faults_unhandled: AtomicU64,
+    /// Data faults its recovery range took (`RECOVER`, `docs/ipc.md`
+    /// 4.15): the thread ran on and no handler was asked. Not among the
+    /// four above. Written as they are.
+    pub faults_recovered: AtomicU64,
 }
 
 /// What a core counts for the kernel as a whole.
@@ -741,6 +745,7 @@ impl Metrics {
                         faults_resumed: AtomicU64::new(0),
                         faults_ended: AtomicU64::new(0),
                         faults_unhandled: AtomicU64::new(0),
+                        faults_recovered: AtomicU64::new(0),
                     }
                 ),
                 kernel: KernelCounters {
@@ -870,6 +875,7 @@ impl Metrics {
             &counters.faults_resumed,
             &counters.faults_ended,
             &counters.faults_unhandled,
+            &counters.faults_recovered,
         ] {
             word.store(0, Relaxed);
         }
@@ -944,6 +950,18 @@ impl Metrics {
 
     pub fn fault_unhandled(&self, domain: usize) {
         add(&self.domains[domain].faults_unhandled, 1);
+    }
+
+    /// A data fault of a thread of domain slot `domain` was inside its
+    /// recovery range, and the thread ran on. Called with the global lock
+    /// held.
+    pub fn fault_recovered(&self, domain: usize) {
+        add(&self.domains[domain].faults_recovered, 1);
+    }
+
+    /// Faults the recovery range of the domain in slot `domain` took.
+    pub fn domain_faults_recovered(&self, domain: usize) -> u64 {
+        get(&self.domains[domain].faults_recovered)
     }
 
     /// (delivered, resumed, ended, unhandled) for the domain in slot `domain`

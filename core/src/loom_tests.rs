@@ -2436,6 +2436,45 @@ fn loom_an_unmap_notice_racing_a_wait_for_it() {
     });
 }
 
+/// Finding R-1 of `docs/review-recover-3-6.md`. Two mappings with unmap
+/// notices, made through one capability, go by the mapper's `DELETE` in
+/// steps on core 0 and by a `REVOKE` of the capability's parent from
+/// another thread on core 1, a mapping a hold each. Whoever takes a
+/// mapping's last page out, its notice is given, once: both bits are
+/// pending at the end, whichever call removed which.
+#[test]
+fn loom_unmap_notices_when_a_delete_and_a_revoke_share_the_removal() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    check_big(|| {
+        let (s, budget, _) = world();
+        let notification = s.create_unowned(Object::notification());
+        // The notification is in slot 0 of their domain.
+        let (m, t, _) = two_threads(&s, budget, notification);
+        let b = crate::scheduler::BUDGET_SLOT as u64;
+        let d = s.domain_of(m);
+        let memory = made(&s, m, call::ALLOCATE, [b, 1, 0, 0]);
+        let through = made(&s, m, call::DERIVE, [memory, rights::ALL, 0, 0]);
+        let at = crate::space::USER_BASE as u64 + 0x10_0000;
+        for k in 0..2 {
+            made(&s, m, call::MAP, [through, at + k * 4096, 0, 1 << k]);
+        }
+        let revoking = {
+            let s = s.clone();
+            spawn_big(move || syscall(&s, t, 1, call::REVOKE, args([memory, 0, 0, 0])))
+        };
+        let deleted = syscall(&s, m, 0, call::DELETE, args([through, 0, 0, 0]));
+        assert!(
+            matches!(deleted, Done::Ran([status::OK | status::NO_CAPABILITY, ..])),
+            "{deleted:?}"
+        );
+        let revoked = revoking.join().unwrap();
+        assert!(matches!(revoked, Done::Ran([status::OK, ..])), "{revoked:?}");
+        s.check_waits();
+        assert!(s.mappings(d).is_empty(), "{:?}", s.mappings(d));
+        assert_eq!(s.notification_bits(notification), 0b11, "each notice, whoever removed it");
+    });
+}
+
 /// A `MAP` through a capability while it is being deleted: it comes wholly
 /// before, and what it mapped goes with the rest, or it is refused, `GONE`
 /// while the capability is being deleted and `NO_CAPABILITY` once it is not

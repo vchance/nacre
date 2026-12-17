@@ -81,16 +81,99 @@ fn a_revoked_mapping_signals_its_notice() {
     rig.check();
 }
 
-/// The mapper's own `DELETE` of the capability it mapped through is no
-/// news to it.
+/// The mapper's own `DELETE` is told like any other removal (owner,
+/// `docs/review-2026-12-15.md` 12u): a service takes the bit of a session
+/// it closed itself and thinks nothing of it.
 #[test]
-fn the_mappers_own_delete_signals_nothing() {
+fn the_mappers_own_delete_signals_too() {
     let (mut rig, p, n) = service(900);
     let memory = rig.ok(p, call::ALLOCATE, [B, 1, 0, 0])[1];
     rig.ok(p, call::MAP, [memory, AT, n, BITS]);
     rig.ok(p, call::DELETE, [memory, 0, 0, 0]);
     assert!(!mapped(&rig, p, AT));
-    assert_eq!(taken(&mut rig, p, n), 0);
+    assert_eq!(taken(&mut rig, p, n), BITS);
+    rig.check();
+}
+
+/// A second thread of `p`'s domain, which the core holds: its slot.
+fn second_thread(rig: &mut Rig, p: usize) -> usize {
+    let slot = rig.ok(p, call::THREAD_CREATE, [B, crate::scheduler::NO_SLOT, 0, 0])[1];
+    rig.ok(p, call::THREAD_START, [slot, START, STACK, 0]);
+    let object = rig.object_in(p, slot).unwrap();
+    let t = match rig.scheduler.global().objects.get(object) {
+        Some(&crate::object::Object::Thread { slot, .. }) => slot,
+        _ => panic!("not a thread"),
+    };
+    let run = rig.world.take_run(rig.scheduler.id(t)).expect("queued by the start");
+    assert!(rig.scheduler.admit(run.id(), rig.core).is_some());
+    t
+}
+
+/// Steps `t`'s call to its end.
+fn finish(rig: &mut Rig, t: usize, mut outcome: Outcome) -> Outcome {
+    while outcome == Outcome::Blocked {
+        outcome = rig.step(t);
+    }
+    outcome
+}
+
+/// Finding R-1 of `docs/review-recover-3-6.md`: a `REVOKE` takes the upper
+/// pages of a session's mapping out and is preempted; a worker thread of
+/// the service, which has seen its copy fail, deletes the capability and
+/// so takes the last page out itself. The thread that waits for notices
+/// must still be told.
+#[test]
+fn a_removal_a_revoke_began_and_the_mappers_delete_finished_is_told() {
+    let (mut rig, p, n) = service(4000);
+    let pages = 2 * UNMAP_PAGES as u64 + 3;
+    let memory = rig.ok(p, call::ALLOCATE, [B, pages, 0, 0])[1];
+    let through = rig.ok(p, call::DERIVE, [memory, rights::ALL, 0, 0])[1];
+    rig.ok(p, call::MAP, [through, AT, n, BITS]);
+    let notification = rig.object_in(p, n).unwrap();
+    let worker = second_thread(&mut rig, p);
+    rig.paused = true;
+    assert_eq!(rig.call(p, call::REVOKE, [memory, 0, 0, 0]), Outcome::Blocked);
+    assert!(mapped(&rig, p, AT), "a part of it is left");
+    assert!(!rig.can_read(p, (AT + (pages - 1) * PAGE) as usize), "and its end is out");
+    assert_eq!(rig.scheduler.notification_bits(notification), 0);
+    let deleted = rig.call(worker, call::DELETE, [through, 0, 0, 0]);
+    assert_eq!(finish(&mut rig, worker, deleted), Outcome::Reply(OK));
+    assert!(!mapped(&rig, p, AT));
+    assert_eq!(rig.scheduler.notification_bits(notification), BITS, "told, though its own delete ended it");
+    let revoked = rig.step(p);
+    assert!(matches!(finish(&mut rig, p, revoked), Outcome::Reply([status::OK, ..])));
+    rig.paused = false;
+    assert_eq!(taken(&mut rig, p, n), BITS);
+    assert_eq!(taken(&mut rig, p, n), 0, "once");
+    rig.check();
+}
+
+/// The same with the client's budget destroyed under the mapping.
+#[test]
+fn a_removal_a_destroy_began_and_the_mappers_delete_finished_is_told() {
+    let (mut rig, p, n) = service(6000);
+    let pages = 2 * UNMAP_PAGES as u64 + 3;
+    let client = rig.ok(p, call::SPLIT, [B, 2 * pages, 0, 0])[1];
+    let memory = rig.ok(p, call::ALLOCATE, [client, pages, 0, 0])[1];
+    rig.ok(p, call::MAP, [memory, AT, n, BITS]);
+    let notification = rig.object_in(p, n).unwrap();
+    let worker = second_thread(&mut rig, p);
+    rig.paused = true;
+    assert_eq!(rig.call(p, call::DESTROY, [client, 0, 0, 0]), Outcome::Blocked);
+    // Up to the hold that takes pages out of the mapping, and no further.
+    while rig.can_read(p, (AT + (pages - 1) * PAGE) as usize) {
+        assert_eq!(rig.step(p), Outcome::Blocked);
+    }
+    assert!(mapped(&rig, p, AT), "a part of it is left");
+    assert_eq!(rig.scheduler.notification_bits(notification), 0);
+    let deleted = rig.call(worker, call::DELETE, [memory, 0, 0, 0]);
+    assert_eq!(finish(&mut rig, worker, deleted), Outcome::Reply(OK));
+    assert!(!mapped(&rig, p, AT));
+    assert_eq!(rig.scheduler.notification_bits(notification), BITS);
+    let destroyed = rig.step(p);
+    assert_eq!(finish(&mut rig, p, destroyed), Outcome::Reply(OK));
+    rig.paused = false;
+    assert_eq!(taken(&mut rig, p, n), BITS);
     rig.check();
 }
 
@@ -174,13 +257,15 @@ fn the_end_of_the_mapping_domain_signals_the_notice() {
 fn map_checks_the_notification_only_when_bits_are_given() {
     let (mut rig, p, n) = service(900);
     let memory = rig.ok(p, call::ALLOCATE, [B, 1, 0, 0])[1];
-    // No bits: the third word is not read, whatever it is.
-    for junk in [0, memory, 20, NONE, abi::access::READ_WRITE] {
+    // No bits: the third word is not read, whatever it is, and the
+    // mapping's end says nothing.
+    for junk in [0, n, memory, 20, NONE, abi::access::READ_WRITE] {
         rig.ok(p, call::MAP, [memory, AT, junk, 0]);
         rig.ok(p, call::DELETE, [memory, 0, 0, 0]);
         let again = rig.ok(p, call::ALLOCATE, [B, 1, 0, 0])[1];
         assert_eq!(again, memory);
     }
+    assert_eq!(taken(&mut rig, p, n), 0);
     // Bits: a notification, with the right to signal, and those bits.
     assert_eq!(rig.call(p, call::MAP, [memory, AT, memory, BITS]), failed(status::NO_CAPABILITY));
     assert_eq!(rig.call(p, call::MAP, [memory, AT, 20, BITS]), failed(status::NO_CAPABILITY));
@@ -279,8 +364,10 @@ fn a_data_fault_in_the_range_resumes_with_the_address() {
         assert!(rig.scheduler.alive(p));
     }
     // Recovered faults are not faults for a handler: none was delivered,
-    // resumed, ended or left unhandled.
-    assert_eq!(rig.scheduler.metrics().domain_faults(rig.domain(p)), [0; 4]);
+    // resumed, ended or left unhandled. They are counted on their own.
+    let d = rig.domain(p);
+    assert_eq!(rig.scheduler.metrics().domain_faults(d), [0; 4]);
+    assert_eq!(rig.scheduler.metrics().domain_faults_recovered(d), 3);
     assert!(fault(&mut rig, p, "read", END, AT).is_none(), "the end is not in the range");
     assert!(!rig.scheduler.alive(p));
     rig.check();
@@ -318,11 +405,18 @@ fn the_range_belongs_to_one_domain() {
     assert!(!rig.scheduler.alive(q));
     assert!(fault(&mut rig, p, "read", START, AT).is_some());
     let d = rig.domain(p);
+    assert_eq!(rig.scheduler.metrics().domain_faults_recovered(d), 1);
     assert_eq!(rig.call(p, call::EXIT, [0; 4]), Outcome::Ended);
+    assert!(
+        rig.world.log().iter().any(|line| line.ends_with(", 1 faults recovered")),
+        "the exit line says how many: {:?}",
+        rig.world.log()
+    );
     let budget = rig.budget(300);
     let next = rig.spawn(&[], budget);
     if rig.domain(next) == d {
         assert_eq!(rig.scheduler.global().domains[d].as_ref().unwrap().recovery, None);
+        assert_eq!(rig.scheduler.metrics().domain_faults_recovered(d), 0, "a new domain counts anew");
     }
     assert!(fault(&mut rig, next, "read", START, AT).is_none());
 }

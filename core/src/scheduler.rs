@@ -307,6 +307,11 @@ impl fmt::Display for ExitDetail<'_> {
         if self.2 != 0 {
             write!(f, ", {} direct switches", self.2)?;
         }
+        // Faults its recovery range took (`RECOVER`): no handler saw them.
+        let recovered = self.0.domain_faults_recovered(self.1);
+        if recovered != 0 {
+            write!(f, ", {recovered} faults recovered")?;
+        }
         Ok(())
     }
 }
@@ -1860,6 +1865,14 @@ impl<H: Host> Scheduler<H> {
             _ => return None,
         };
         Some(self.reply_object(slot).state())
+    }
+
+    /// The finished mappings of domain `d` that have an unmap notice: the
+    /// address, the notification and the bits. For tests and the fuzzer.
+    #[cfg(any(test, feature = "fake"))]
+    pub fn notices(&self, d: usize) -> Vec<(usize, ObjectId, u64)> {
+        let mut slow = self.lock_slow(None);
+        slow.view().notices(d)
     }
 
     /// The bits pending in the notification `id`, left there; for tests.
@@ -4051,8 +4064,8 @@ impl<H: Host> Locked<'_, '_, H> {
     /// the thread if one hold did not map it all (`mapping`).
     ///
     /// With `bits` not zero the mapping has an unmap notice: those bits of
-    /// the notification in slot `notification`, set when it is removed by
-    /// anything but the caller's own `DELETE` (`mapping`).
+    /// the notification in slot `notification`, set when it is removed
+    /// (`mapping`).
     fn map(
         &mut self,
         t: usize,
@@ -4121,6 +4134,7 @@ impl<H: Host> Locked<'_, '_, H> {
             Some(range) if data && (range.start..range.end).contains(&report.ip) => {
                 let context = thread.context.as_mut().expect("its context is here");
                 H::recover_at(context, range.resume as usize, report.address);
+                self.s.metrics.fault_recovered(thread.domain);
                 true
             }
             _ => false,
