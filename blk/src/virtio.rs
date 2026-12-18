@@ -84,6 +84,17 @@ pub fn header(kind: u32, sector: u64) -> [u8; HEADER_BYTES] {
     bytes
 }
 
+/// Logical blocks in `sectors` of 512 bytes. `None` if `logical` is not
+/// 512 or 4096. A remainder is not a whole logical block and is left out.
+pub fn blocks_of(sectors: u64, logical: u32) -> Option<u64> {
+    let per = match logical {
+        LOGICAL_512 => 1,
+        LOGICAL_4K => 8,
+        _ => return None,
+    };
+    Some(sectors / per)
+}
+
 /// The 512-byte sector a logical `block` names. `None` if `logical` is not
 /// 512 or 4096, or the product does not fit.
 pub fn sector_of(block: u64, logical: u32) -> Option<u64> {
@@ -157,6 +168,71 @@ pub struct ReadChain {
     pub descriptors: [u8; 48],
     /// The header for `T_IN` at `sector`.
     pub header: [u8; HEADER_BYTES],
+}
+
+/// Header and status offsets in the queue object, just after the rings.
+/// The header is 16-byte aligned. `None` if the offsets overflow.
+pub fn queue_parts(rings: Virtqueue) -> Option<(usize, usize)> {
+    let header_at = (rings.bytes + 15) & !15;
+    let status_at = header_at.checked_add(HEADER_BYTES)?;
+    Some((header_at, status_at))
+}
+
+/// One request whose payload, if it has one, lives at a separate device
+/// address. The header and the status byte sit in the queue object.
+///
+/// `data` is that address and its length. `None` is a flush: header then
+/// status. `device_writes` is set for a read and for `GET_ID`. `None` when
+/// an address overflows, or a transfer has no bytes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Chain {
+    /// Offset of the header in the queue object.
+    pub header_at: usize,
+    /// Offset of the status byte in the queue object.
+    pub status_at: usize,
+    /// The descriptors, little-endian. [`Chain::descriptor_bytes`] of them are live.
+    pub descriptors: [u8; 48],
+    /// 32 for a flush, 48 when there is a payload.
+    pub descriptor_bytes: usize,
+    /// The request header.
+    pub header: [u8; HEADER_BYTES],
+}
+
+/// The descriptors for one request. Addresses in them are device addresses.
+pub fn request_chain(
+    rings: Virtqueue,
+    queue_iova: u64,
+    kind: u32,
+    sector: u64,
+    data: Option<(u64, u32)>,
+    device_writes: bool,
+) -> Option<Chain> {
+    let (header_at, status_at) = queue_parts(rings)?;
+    let header_addr = queue_iova.checked_add(header_at as u64)?;
+    let status_addr = queue_iova.checked_add(status_at as u64)?;
+    let header = header(kind, sector);
+    let mut descriptors = [0u8; 48];
+    let descriptor_bytes = if let Some((addr, len)) = data {
+        if len == 0 {
+            return None;
+        }
+        let flags = DESC_NEXT | if device_writes { DESC_WRITE } else { 0 };
+        descriptors[..16].copy_from_slice(&descriptor(header_addr, HEADER_BYTES as u32, DESC_NEXT, 1));
+        descriptors[16..32].copy_from_slice(&descriptor(addr, len, flags, 2));
+        descriptors[32..48].copy_from_slice(&descriptor(status_addr, 1, DESC_WRITE, 0));
+        48
+    } else {
+        descriptors[..16].copy_from_slice(&descriptor(header_addr, HEADER_BYTES as u32, DESC_NEXT, 1));
+        descriptors[16..32].copy_from_slice(&descriptor(status_addr, 1, DESC_WRITE, 0));
+        32
+    };
+    Some(Chain {
+        header_at,
+        status_at,
+        descriptors,
+        descriptor_bytes,
+        header,
+    })
 }
 
 /// Where a one-block read sits, and the bytes that name it.

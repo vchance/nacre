@@ -3,8 +3,9 @@
 Status: **accepted**, 2026-12-18. The owner withdrew the hostile-read
 requirement the same day (`docs/review-2026-12-15.md` 12x). No separate
 reader. The proposal was committed in `c59e649`. The program `block`
-claims one function, brings up queue 0, and posts one read of sector 0.
-It is built and not embedded, so this note adds no machine. Its one
+claims one function, brings up queue 0, and serves one session: `INFO`,
+`READ`, `WRITE` and `FLUSH`, one call each. It is built and not embedded,
+so this note adds no machine. Its one
 kernel change is that `PCI_INFO` reports where a virtio capability sits
 in a BAR. It does not change the PCI crate's parser, the IOMMU, or
 `boot::MAX_IMAGES`.
@@ -191,10 +192,32 @@ The words of that call are the words a ring descriptor would carry, so a
 later session that is a ring is not a second protocol. This note does
 not switch the first program onto the ring.
 
+| Label | Words | What comes with the call |
+|---|---|---|
+| `OPEN` 1 | the buffer's page count | the memory capability. At most 512 pages |
+| `INFO` 2 | none | the answer's four words always. The 58-byte record is written at the start of the buffer once a session is open |
+| `READ` 3 | block, count | the device writes `count` logical blocks at the start of the buffer |
+| `WRITE` 4 | block, count, 1 to ask for `FUA` | the device reads them from there |
+| `FLUSH` 5 | none | none |
+| `DISCARD` 6 | none | `UNSUPPORTED` |
+
+An answer's label is `OK` 0, `INVALID` 1, `UNSUPPORTED` 2, `FULL` 3,
+`READ_ONLY` 4, `MEDIUM` 5 (word 0 is the logical block), `GONE` 6 or
+`TIMEOUT` 7. `INFO`'s words are the logical and physical sizes, the
+capacity in logical blocks, the largest transfer, then the queue depth
+in the low 16 bits and the flags above them. The record adds the
+identity. Discard, zones and a power-fail atomic size are zero in it.
+
+The kernel does not report a memory object's size, so `OPEN`'s first
+word is the page count the client allocated. The driver admits a
+transfer that fits in that many pages. A count larger than the object
+walks off the DMA window.
+
 One session is enough for the first program. More than one is the
 storage manager's problem: two file services on one controller, or a
 file service and a GPT reader. This driver may refuse a second session
-with `FULL`.
+with `FULL`. A timeout answers `TIMEOUT` and retires the device: later
+calls answer `GONE`.
 
 ## 6. Failure
 

@@ -1,10 +1,11 @@
 //! Host tests from `docs/virtio-blk.md` section 7. The device is not QEMU.
 
 use nacre_blk::{
-    bring_up, decide, descriptor, device_config, fail, features_of, header, max_queue, notify_at,
-    notify_off, offered_features, queue_size, read_chain, sector_of, virtqueue, Bar, BeforeClaim,
-    Mark, Offer, Queue, Refuse, Regs, Service, DESC_NEXT, DESC_WRITE, T_IN,
-    Status, ACCESS_PLATFORM, BLK_SIZE, CONFIG_WCE, FLUSH, LOGICAL_4K, LOGICAL_512, RO, VERSION_1,
+    answer, blocks_of, bring_up, decide, descriptor, device_config, fail, features_of, header,
+    info_flag, max_queue, notify_at, notify_off, offered_features, op, queue_parts, queue_size,
+    read_chain, request_chain, sector_of, virtqueue, Bar, BeforeClaim, Mark, Offer, Queue, Refuse,
+    Regs, Service, Status, ACCESS_PLATFORM, BLK_SIZE, CONFIG_WCE, DESC_NEXT, DESC_WRITE, FLUSH,
+    INFO_BYTES, LOGICAL_4K, LOGICAL_512, MAX_TRANSFER, RO, T_FLUSH, T_IN, T_OUT, VERSION_1,
 };
 
 fn offer(features: u64, logical: u32, writeback: u8) -> Offer {
@@ -235,6 +236,104 @@ fn a_queue_layout_matches_the_split_virtqueue_and_the_config_fields() {
     let wide = read_chain(layout, iova, LOGICAL_4K, 8).unwrap();
     assert_eq!(wide.data_at + 4096, wide.status_at);
     assert_eq!(wide.header, header(T_IN, 8));
+}
+
+#[test]
+fn a_caller_can_info_read_write_and_flush() {
+    for logical in [LOGICAL_512, LOGICAL_4K] {
+        let mut svc = service(logical, 4, modern(), 0);
+        let mut buf = vec![0u8; logical as usize * 2];
+        let (label, words) = svc.call(op::INFO, [0; 4], &mut buf);
+        assert_eq!(label, answer::OK);
+        assert_eq!(words[0], u64::from(logical) | u64::from(logical) << 32);
+        assert_eq!(words[1], 4);
+        assert_eq!(words[2], MAX_TRANSFER);
+        assert_eq!(words[3] & 0xffff, 8);
+        assert_eq!(words[3] & info_flag::FLUSH, info_flag::FLUSH);
+        assert_eq!(words[3] & info_flag::VOLATILE, 0);
+        assert_eq!(buf[32..46], *b"nacre-fake-blk");
+        assert_eq!(&buf[52..INFO_BYTES], &[0; INFO_BYTES - 52]);
+
+        let (label, _) = svc.call(op::READ, [0, 1, 0, 0], &mut buf[..logical as usize]);
+        assert_eq!(label, answer::INVALID);
+        let (label, _) = svc.call(op::OPEN, [0, 0, 0, 0], &mut buf);
+        assert_eq!(label, answer::INVALID);
+        let (label, _) = svc.call(op::OPEN, [513, 0, 0, 0], &mut buf);
+        assert_eq!(label, answer::INVALID);
+        let (label, _) = svc.call(op::OPEN, [1, 0, 0, 0], &mut buf);
+        assert_eq!(label, answer::OK);
+        let (label, _) = svc.call(op::OPEN, [1, 0, 0, 0], &mut buf);
+        assert_eq!(label, answer::FULL);
+
+        let one = logical as usize;
+        buf[..one].fill(0x5a);
+        let (label, _) = svc.call(op::WRITE, [1, 1, 1, 0], &mut buf[..one]);
+        assert_eq!(label, answer::UNSUPPORTED);
+        let (label, _) = svc.call(op::WRITE, [1, 1, 0, 0], &mut buf[..one]);
+        assert_eq!(label, answer::OK);
+        buf[..one].fill(0);
+        let (label, _) = svc.call(op::READ, [1, 1, 0, 0], &mut buf[..one]);
+        assert_eq!(label, answer::OK);
+        assert!(buf[..one].iter().all(|byte| *byte == 0x5a));
+        let (label, _) = svc.call(op::FLUSH, [0; 4], &mut []);
+        assert_eq!(label, answer::OK);
+        assert_eq!(svc.durable(), &[1]);
+        let (label, _) = svc.call(op::DISCARD, [0; 4], &mut []);
+        assert_eq!(label, answer::UNSUPPORTED);
+        let (label, words) = svc.call(op::READ, [9, 1, 0, 0], &mut buf[..one]);
+        assert_eq!(label, answer::INVALID);
+        assert_eq!(words[0], 0);
+    }
+
+    let mut wide = service(LOGICAL_4K, 2, modern(), 0);
+    let mut buf = vec![0u8; 4096];
+    wide.call(op::OPEN, [1, 0, 0, 0], &mut buf);
+    wide.fail_at(1);
+    let (label, words) = wide.call(op::WRITE, [1, 1, 0, 0], &mut buf);
+    assert_eq!(label, answer::MEDIUM);
+    assert_eq!(words[0], 1);
+    wide.retire();
+    let (label, _) = wide.call(op::INFO, [0; 4], &mut buf);
+    assert_eq!(label, answer::GONE);
+
+    let features = VERSION_1 | ACCESS_PLATFORM | CONFIG_WCE;
+    let mut cached = service(LOGICAL_512, 2, features, 1);
+    let mut buf = vec![0u8; 512];
+    cached.call(op::OPEN, [1, 0, 0, 0], &mut buf);
+    let (label, _) = cached.call(op::WRITE, [0, 1, 0, 0], &mut buf);
+    assert_eq!(label, answer::READ_ONLY);
+    let (label, _) = cached.call(op::FLUSH, [0; 4], &mut []);
+    assert_eq!(label, answer::READ_ONLY);
+    let (label, _) = cached.call(op::READ, [0, 1, 0, 0], &mut buf);
+    assert_eq!(label, answer::OK);
+}
+
+#[test]
+fn a_request_names_the_client_buffer_and_a_flush_has_none() {
+    let layout = virtqueue(8).unwrap();
+    let (header_at, status_at) = queue_parts(layout).unwrap();
+    assert_eq!(header_at, 224);
+    assert_eq!(status_at, 240);
+    let queue = 0x1000_0000u64;
+    let client = 0x2000_0000u64;
+    let read = request_chain(layout, queue, T_IN, 0, Some((client, 512)), true).unwrap();
+    assert_eq!(read.descriptor_bytes, 48);
+    assert_eq!(read.header, header(T_IN, 0));
+    assert_eq!(read.descriptors[..16], descriptor(queue + 224, 16, DESC_NEXT, 1));
+    assert_eq!(read.descriptors[16..32], descriptor(client, 512, DESC_NEXT | DESC_WRITE, 2));
+    assert_eq!(read.descriptors[32..48], descriptor(queue + 240, 1, DESC_WRITE, 0));
+    let write = request_chain(layout, queue, T_OUT, 8, Some((client, 4096)), false).unwrap();
+    assert_eq!(write.header, header(T_OUT, 8));
+    assert_eq!(write.descriptors[16..32], descriptor(client, 4096, DESC_NEXT, 2));
+    let flush = request_chain(layout, queue, T_FLUSH, 0, None, false).unwrap();
+    assert_eq!(flush.descriptor_bytes, 32);
+    assert_eq!(flush.descriptors[..16], descriptor(queue + 224, 16, DESC_NEXT, 1));
+    assert_eq!(flush.descriptors[16..32], descriptor(queue + 240, 1, DESC_WRITE, 0));
+    assert!(request_chain(layout, queue, T_IN, 0, Some((client, 0)), true).is_none());
+    assert_eq!(blocks_of(16, LOGICAL_512), Some(16));
+    assert_eq!(blocks_of(16, LOGICAL_4K), Some(2));
+    assert_eq!(blocks_of(7, LOGICAL_4K), Some(0));
+    assert_eq!(blocks_of(16, 8192), None);
 }
 
 #[test]

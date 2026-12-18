@@ -6,33 +6,43 @@
 //! Regions `PCI_INFO` can name are checked before `PCI_CLAIM`. A missing
 //! common, notify or device region is refused without spending the function.
 //! The claim then maps the common and device BARs, reads the device
-//! configuration, brings up queue 0, posts one read of sector 0, and kicks
-//! it. It waits two seconds. It does not bind an interrupt: the kernel has
-//! no message interrupt for a driver yet (`docs/iommu.md`).
+//! configuration, and brings up queue 0. It serves one session on the
+//! endpoint in slot 1: `INFO`, `READ`, `WRITE` and `FLUSH`, one call each.
+//! A request that is not done in two seconds retires the device. It does
+//! not bind an interrupt: the kernel has no message interrupt for a driver
+//! yet (`docs/iommu.md`).
 #![no_std]
 #![no_main]
 
 use nacre_blk::{
-    bring_up, decide, device_config, fail, max_queue, notify_at, notify_off, offered_features,
-    queue_size, read_chain, virtqueue, AVAIL_IDX, AVAIL_RING, LOGICAL_4K, LOGICAL_512, USED_IDX,
-    BeforeClaim, Mark, Offer, Queue, Refuse, Regs, BAR_BYTES, BLK_SIZE, BLK_SIZE_AT, CONFIG_WCE,
-    WRITEBACK_AT,
+    admit, answer, blocks_of, bring_up, decide, device_config, fail, features_of, info_record,
+    info_words, max_queue, notify_at, notify_off, offered_features, queue_parts, queue_size,
+    reply_of, request_chain, virtqueue, Action, Info, Limits, Mark, Offer, Queue, Refuse, Regs,
+    Status, AVAIL_IDX, AVAIL_RING, BAR_BYTES, BLK_SIZE, BLK_SIZE_AT, CONFIG_WCE, ID_BYTES,
+    MAX_TRANSFER, S_IOERR, S_OK, S_UNSUPP, T_FLUSH, T_GET_ID, T_IN, T_OUT, USED_IDX, WRITEBACK_AT,
+    BeforeClaim,
 };
 use user::{
-    allocate, clock, device_memory, dma_attach, dma_create, dma_map, map, pci_claim, pci_info,
-    pci_virtio, println, BUDGET,
+    allocate, clock, create_reply, delete, device_memory, dma_attach, dma_create, dma_map, guarded,
+    map, pci_claim, pci_info, pci_virtio, println, receive, reply, slots, BUDGET, Message, NEVER,
+    NO_SLOT,
 };
 
 user::program!(main);
 
 /// The device control, the slot root lends.
 const CONTROL: u64 = 0;
+/// The endpoint a client calls. Root lends it.
+const CLIENTS: u64 = 1;
 /// One BAR is mapped here. The next BAR is 256 MiB on, so two do not meet.
 const BARS: usize = 0x4000_5000_0000;
 const BAR_STRIDE: usize = 256 << 20;
 /// The queue, in this program and in the device's DMA space.
 const QUEUE_AT: usize = 0x4000_5800_0000;
 const QUEUE_IOVA: u64 = 0x1000_0000;
+/// The client's buffer, past every BAR stride.
+const CLIENT_AT: usize = 0x4000_c000_0000;
+const CLIENT_IOVA: u64 = 0x2000_0000;
 const PAGE: usize = 4096;
 /// How long one read may take. The note leaves the number to the driver.
 const PATIENCE_NS: u64 = 2_000_000_000;
@@ -42,13 +52,15 @@ fn main(_argument: usize) {
     const _: () = assert!(abi::dma::quality::CONFINED == 1);
     const _: () = assert!(abi::dma::quality::WEAKER == 2);
     const _: () = assert!(abi::dma::quality::TRUSTED == 4);
+    slots::reserve(CONTROL);
+    slots::reserve(CLIENTS);
     match scan() {
-        Ok(what) => println!("block: {what}"),
+        Ok(()) => println!("block: stopped"),
         Err(what) => println!("block: {what}"),
     }
 }
 
-fn scan() -> Result<&'static str, &'static str> {
+fn scan() -> Result<(), &'static str> {
     let mut index = 0;
     loop {
         let Some(function) = pci_info(CONTROL, index, 0).map_err(|_| "no device control")? else {
@@ -62,7 +74,7 @@ fn scan() -> Result<&'static str, &'static str> {
     }
 }
 
-fn bring(index: usize, address: u32, mark: Mark) -> Result<&'static str, &'static str> {
+fn bring(index: usize, address: u32, mark: Mark) -> Result<(), &'static str> {
     let common = region(index, 1)?;
     let notify = region(index, 2)?;
     let device = region(index, 4)?;
@@ -134,21 +146,23 @@ fn bring(index: usize, address: u32, mark: Mark) -> Result<&'static str, &'stati
         fail(&mut regs);
         return Err("virtio-blk queue is not a size this driver can use");
     };
-    // `0` from the device configuration means the block-size feature is
-    // absent, which this driver reads as 512. A size `bring_up` will refuse
-    // still allocates a 512-byte buffer and then stops before the kick.
-    let data_len = if logical == LOGICAL_4K { LOGICAL_4K } else { LOGICAL_512 };
-    let Some(chain) = read_chain(layout, QUEUE_IOVA, data_len, 0) else {
+    let Some((_, status_at)) = queue_parts(layout) else {
         fail(&mut regs);
         return Err("virtio-blk queue is not a size this driver can use");
     };
-    let pages = chain.bytes.div_ceil(PAGE);
-    let memory = allocate(pages).map_err(|_| "virtio-blk could not allocate its queue")?;
+    // The identity sits after the status byte. Both are in this one page.
+    let id_at = status_at + 1;
+    if device.length < 8 {
+        fail(&mut regs);
+        return Err("virtio-blk device configuration does not cover its capacity");
+    }
+    if id_at + ID_BYTES > PAGE {
+        fail(&mut regs);
+        return Err("virtio-blk queue is not a size this driver can use");
+    }
+    let memory = allocate(1).map_err(|_| "virtio-blk could not allocate its queue")?;
     map(memory, QUEUE_AT).map_err(|_| "virtio-blk could not map its queue")?;
-    zero(QUEUE_AT, pages * PAGE);
-    write_at(QUEUE_AT + chain.header_at, &chain.header);
-    write_at(QUEUE_AT, &chain.descriptors);
-    write8(QUEUE_AT + chain.status_at, 0xff);
+    zero(QUEUE_AT, PAGE);
     let space = dma_create(BUDGET).map_err(|_| "virtio-blk could not make a DMA space")?;
     dma_attach(space, function).map_err(|_| "virtio-blk could not attach its DMA space")?;
     dma_map(space, memory, QUEUE_IOVA, true).map_err(|_| "virtio-blk could not map its queue for the device")?;
@@ -187,32 +201,309 @@ fn bring(index: usize, address: u32, mark: Mark) -> Result<&'static str, &'stati
         fail(&mut regs);
         return Err("virtio-blk notify region does not cover queue 0");
     };
-    let avail = QUEUE_AT + layout.driver as usize;
-    write16_ram(avail + AVAIL_RING, 0);
-    core::sync::atomic::fence(core::sync::atomic::Ordering::Release);
-    write16_ram(avail + AVAIL_IDX, 1);
-    // Queue index 0. The available ring already names the one read.
-    write16(notify_regs, 0);
+    let Some(high) = device_regs.checked_add(4) else {
+        fail(&mut regs);
+        return Err("virtio-blk device configuration does not cover its capacity");
+    };
+    let sectors = u64::from(read32(device_regs)) | u64::from(read32(high)) << 32;
+    let negotiated = match features_of(
+        mark,
+        Offer { features: offered_features(&mut regs), logical, writeback },
+    ) {
+        Ok(negotiated) => negotiated,
+        Err(_) => {
+            fail(&mut regs);
+            return Err("virtio-blk was refused after it was claimed");
+        }
+    };
+    let Some(blocks) = blocks_of(sectors, negotiated.logical) else {
+        fail(&mut regs);
+        return Err("virtio-blk logical block is not one this driver can use");
+    };
+    let mut posted = 0u16;
+    let id_addr = QUEUE_IOVA + id_at as u64;
+    let mut identity = [0u8; ID_BYTES];
+    match kick(
+        &mut regs,
+        notify_regs,
+        layout,
+        size,
+        &mut posted,
+        T_GET_ID,
+        0,
+        Some((id_addr, ID_BYTES as u32)),
+        true,
+    ) {
+        Ok(S_OK) => {
+            for (i, byte) in identity.iter_mut().enumerate() {
+                *byte = read8(QUEUE_AT + id_at + i);
+            }
+        }
+        Ok(_) => {}
+        Err(()) => return Err("virtio-blk request timed out"),
+    }
+    let info = Info {
+        logical: negotiated.logical,
+        physical: negotiated.physical,
+        blocks,
+        max_transfer: MAX_TRANSFER,
+        depth: size,
+        volatile_cache: negotiated.volatile_cache,
+        flush: negotiated.flush,
+        fua: negotiated.fua,
+        read_only: negotiated.read_only,
+        writes_refused: negotiated.writes_refused(),
+        mark: negotiated.mark,
+        identity,
+    };
+    // A fault in the client's buffer is recovered. Without that, `INFO`
+    // still answers in the four words and does not write the record.
+    let guarded_copy = guarded::arm().is_ok();
+    println!("block: serving");
+    serve(regs, notify_regs, layout, size, space, info, posted, guarded_copy)
+}
 
+/// The one session's buffer.
+struct Session {
+    bytes: u64,
+    at: usize,
+}
+
+fn serve(
+    mut regs: Mmio,
+    notify: usize,
+    layout: nacre_blk::Virtqueue,
+    size: u16,
+    space: u64,
+    info: Info,
+    mut posted: u16,
+    guarded_copy: bool,
+) -> Result<(), &'static str> {
+    let answer_slot = create_reply(BUDGET).map_err(|_| "virtio-blk could not make a reply")?;
+    let mut session: Option<Session> = None;
+    let mut gone = false;
+    loop {
+        let incoming = match receive(CLIENTS, answer_slot, 1, NEVER) {
+            Ok(incoming) => incoming,
+            Err(_) => return Err("virtio-blk client endpoint is gone"),
+        };
+        let brought = incoming.message.slots[0];
+        if !incoming.message.called() {
+            drop_slot(brought);
+            continue;
+        }
+        let limits = Limits {
+            logical: info.logical,
+            blocks: info.blocks,
+            window: session.as_ref().map(|s| s.bytes).unwrap_or(0),
+            writes_refused: info.writes_refused,
+            flush: info.flush,
+            open: session.is_some(),
+            gone,
+        };
+        let (label, words) = match admit(&limits, incoming.message.label, incoming.message.words) {
+            Err(status) => {
+                drop_slot(brought);
+                reply_of(status)
+            }
+            Ok(Action::Open { bytes }) => open_session(
+                space,
+                &mut session,
+                brought,
+                incoming.message.slots[1],
+                bytes,
+            ),
+            Ok(Action::Info) => {
+                drop_slot(brought);
+                info_answer(&mut gone, &session, &info, guarded_copy)
+            }
+            Ok(Action::Read { block, sector, bytes }) => {
+                drop_slot(brought);
+                transfer(
+                    &mut regs,
+                    notify,
+                    layout,
+                    size,
+                    &mut posted,
+                    &mut gone,
+                    &session,
+                    T_IN,
+                    sector,
+                    bytes,
+                    true,
+                    block,
+                )
+            }
+            Ok(Action::Write { block, sector, bytes }) => {
+                drop_slot(brought);
+                transfer(
+                    &mut regs,
+                    notify,
+                    layout,
+                    size,
+                    &mut posted,
+                    &mut gone,
+                    &session,
+                    T_OUT,
+                    sector,
+                    bytes,
+                    false,
+                    block,
+                )
+            }
+            Ok(Action::Flush) => {
+                drop_slot(brought);
+                transfer(
+                    &mut regs,
+                    notify,
+                    layout,
+                    size,
+                    &mut posted,
+                    &mut gone,
+                    &session,
+                    T_FLUSH,
+                    0,
+                    0,
+                    false,
+                    0,
+                )
+            }
+        };
+        let _ = reply(answer_slot, &Message::new(label, words));
+    }
+}
+
+fn open_session(
+    space: u64,
+    session: &mut Option<Session>,
+    brought: u16,
+    extra: u16,
+    bytes: u64,
+) -> (u32, [u64; 4]) {
+    let slot = u64::from(brought);
+    if brought == NO_SLOT || extra != NO_SLOT {
+        drop_slot(brought);
+        return reply_of(Status::Invalid);
+    }
+    if map(slot, CLIENT_AT).is_err() || dma_map(space, slot, CLIENT_IOVA, true).is_err() {
+        let _ = delete(slot);
+        return reply_of(Status::Invalid);
+    }
+    *session = Some(Session { bytes, at: CLIENT_AT });
+    reply_of(Status::Ok)
+}
+
+fn info_answer(
+    gone: &mut bool,
+    session: &Option<Session>,
+    info: &Info,
+    guarded_copy: bool,
+) -> (u32, [u64; 4]) {
+    let Some(session) = session else {
+        return (answer::OK, info_words(info));
+    };
+    if !guarded_copy {
+        return (answer::OK, info_words(info));
+    }
+    let record = info_record(info);
+    // SAFETY: `session.at` is the client's buffer, mapped writable for this
+    // session, and the record is its first bytes. The client may write those
+    // bytes too. The copy is the guarded one, so a deleted buffer faults
+    // here instead of ending the program.
+    if unsafe { guarded::copy_out(&record, session.at as *mut u8) }.is_err() {
+        *gone = true;
+        return (answer::GONE, [0; 4]);
+    }
+    (answer::OK, info_words(info))
+}
+
+fn transfer(
+    regs: &mut Mmio,
+    notify: usize,
+    layout: nacre_blk::Virtqueue,
+    size: u16,
+    posted: &mut u16,
+    gone: &mut bool,
+    session: &Option<Session>,
+    kind: u32,
+    sector: u64,
+    bytes: u32,
+    device_writes: bool,
+    block: u64,
+) -> (u32, [u64; 4]) {
+    if *gone {
+        return reply_of(Status::Gone);
+    }
+    let Some(session) = session else {
+        return reply_of(Status::Invalid);
+    };
+    if bytes as u64 > session.bytes {
+        return reply_of(Status::Invalid);
+    }
+    let data = if bytes == 0 { None } else { Some((CLIENT_IOVA, bytes)) };
+    match kick(regs, notify, layout, size, posted, kind, sector, data, device_writes) {
+        Ok(S_OK) => reply_of(Status::Ok),
+        Ok(S_IOERR) => reply_of(Status::Medium(block)),
+        Ok(S_UNSUPP) => reply_of(Status::Unsupported),
+        Ok(_) => reply_of(Status::Invalid),
+        Err(()) => {
+            *gone = true;
+            (answer::TIMEOUT, [0; 4])
+        }
+    }
+}
+
+fn kick(
+    regs: &mut Mmio,
+    notify: usize,
+    layout: nacre_blk::Virtqueue,
+    size: u16,
+    posted: &mut u16,
+    kind: u32,
+    sector: u64,
+    data: Option<(u64, u32)>,
+    device_writes: bool,
+) -> Result<u8, ()> {
+    let Some(chain) = request_chain(layout, QUEUE_IOVA, kind, sector, data, device_writes) else {
+        fail(regs);
+        return Err(());
+    };
+    write_at(QUEUE_AT, &chain.descriptors[..chain.descriptor_bytes]);
+    write_at(QUEUE_AT + chain.header_at, &chain.header);
+    write8(QUEUE_AT + chain.status_at, 0xff);
+    let avail = QUEUE_AT + layout.driver as usize;
+    let index = usize::from(*posted % size);
+    write16_ram(avail + AVAIL_RING + index * 2, 0);
+    core::sync::atomic::fence(core::sync::atomic::Ordering::Release);
+    *posted = posted.wrapping_add(1);
+    write16_ram(avail + AVAIL_IDX, *posted);
+    write16(notify, 0);
+    let used = QUEUE_AT + layout.device as usize + USED_IDX;
+    if !wait_used(used, *posted) {
+        fail(regs);
+        return Err(());
+    }
+    Ok(read8(QUEUE_AT + chain.status_at))
+}
+
+fn wait_used(at: usize, want: u16) -> bool {
     let start = clock();
     let deadline = start.saturating_add(PATIENCE_NS);
-    let used = QUEUE_AT + layout.device as usize + USED_IDX;
     loop {
-        if read16_ram(used) != 0 {
+        if read16_ram(at) == want {
             core::sync::atomic::fence(core::sync::atomic::Ordering::Acquire);
-            break;
+            return true;
         }
         let now = clock();
         if now >= deadline || now < start {
-            fail(&mut regs);
-            return Err("virtio-blk read timed out");
+            return false;
         }
     }
-    match read8(QUEUE_AT + chain.status_at) {
-        0 => Ok("virtio-blk read sector 0"),
-        1 => Err("virtio-blk read failed"),
-        2 => Err("virtio-blk read is unsupported"),
-        _ => Err("virtio-blk read status is not a virtio status"),
+}
+
+fn drop_slot(slot: u16) {
+    if slot != NO_SLOT {
+        let _ = delete(u64::from(slot));
     }
 }
 

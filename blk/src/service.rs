@@ -5,6 +5,7 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use crate::admit::{features_of, Mark, Negotiated, Offer};
+use crate::call::{self, admit, info_record, info_words, reply_of, Action, Limits, INFO_BYTES};
 use crate::virtio::{
     header, read_header, sector_of, descriptor, DESC_NEXT, DESC_WRITE, HEADER_BYTES, ID_BYTES,
     MAX_TRANSFER, S_IOERR, S_OK, S_UNSUPP, T_DISCARD, T_FLUSH, T_GET_ID, T_IN, T_OUT,
@@ -259,6 +260,9 @@ fn chain_of(memory: &[u8], chain: usize) -> Option<Chain> {
 pub struct Service {
     disk: Disk,
     open: bool,
+    /// Bytes `OPEN` named. `None` for a session opened by [`Service::open`],
+    /// whose buffer is whatever slice the call passes.
+    window: Option<u64>,
 }
 
 impl Service {
@@ -273,7 +277,57 @@ impl Service {
         Ok(Self {
             disk: Disk::new(mark, offer, storage, identity, depth)?,
             open: false,
+            window: None,
         })
+    }
+
+    fn limits(&self) -> Limits {
+        Limits {
+            logical: self.disk.logical,
+            blocks: self.disk.blocks(),
+            window: self.window.unwrap_or(MAX_TRANSFER),
+            writes_refused: self.disk.negotiated.writes_refused(),
+            flush: self.disk.negotiated.flush,
+            open: self.open,
+            gone: self.disk.gone,
+        }
+    }
+
+    /// One call. `buf` is the payload of a read or a write, and receives
+    /// the `INFO` record when it is long enough. A session opened here
+    /// admits a transfer only up to the pages named in `OPEN`.
+    pub fn call(&mut self, label: u32, words: [u64; 4], buf: &mut [u8]) -> (u32, [u64; 4]) {
+        let action = match admit(&self.limits(), label, words) {
+            Ok(action) => action,
+            Err(status) => return reply_of(status),
+        };
+        match action {
+            Action::Open { bytes } => {
+                self.open = true;
+                self.window = Some(bytes);
+                reply_of(Status::Ok)
+            }
+            Action::Info => {
+                let info = self.info();
+                if buf.len() >= INFO_BYTES {
+                    buf[..INFO_BYTES].copy_from_slice(&info_record(&info));
+                }
+                (call::answer::OK, info_words(&info))
+            }
+            Action::Read { block, bytes, .. } => {
+                if buf.len() != bytes as usize {
+                    return reply_of(Status::Invalid);
+                }
+                reply_of(self.read(block, words[1], buf).err().unwrap_or(Status::Ok))
+            }
+            Action::Write { block, bytes, .. } => {
+                if buf.len() != bytes as usize {
+                    return reply_of(Status::Invalid);
+                }
+                reply_of(self.write(block, words[1], buf, false).err().unwrap_or(Status::Ok))
+            }
+            Action::Flush => reply_of(self.flush().err().unwrap_or(Status::Ok)),
+        }
     }
 
     /// Opens the one session.
