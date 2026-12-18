@@ -1,0 +1,173 @@
+//! Host tests from `docs/virtio-blk.md` section 7. The device is not QEMU.
+
+use nacre_blk::{
+    bring_up, decide, features_of, header, sector_of, Bar, BeforeClaim, Mark, Offer, Queue, Refuse,
+    Service, Status, ACCESS_PLATFORM, BLK_SIZE, CONFIG_WCE, FLUSH, LOGICAL_4K, LOGICAL_512, RO,
+    VERSION_1,
+};
+
+fn offer(features: u64, logical: u32, writeback: u8) -> Offer {
+    Offer { features, logical, writeback }
+}
+
+fn modern() -> u64 {
+    VERSION_1 | ACCESS_PLATFORM | BLK_SIZE | FLUSH
+}
+
+fn identity() -> [u8; 20] {
+    let mut id = [0; 20];
+    id[..14].copy_from_slice(b"nacre-fake-blk");
+    id
+}
+
+fn service(logical: u32, blocks: u64, features: u64, writeback: u8) -> Service {
+    let bytes = vec![0u8; logical as usize * blocks as usize];
+    Service::start(Mark::Confined, offer(features, logical, writeback), bytes, identity(), 8).unwrap()
+}
+
+#[test]
+fn reads_and_writes_both_block_sizes() {
+    for logical in [LOGICAL_512, LOGICAL_4K] {
+        let mut svc = service(logical, 4, modern(), 0);
+        svc.open().unwrap();
+        let mut data = vec![0u8; logical as usize];
+        for (i, byte) in data.iter_mut().enumerate() {
+            *byte = i as u8;
+        }
+        svc.write(1, 1, &mut data, false).unwrap();
+        let mut got = vec![0u8; logical as usize];
+        svc.read(1, 1, &mut got).unwrap();
+        assert_eq!(got, data);
+        let sector = sector_of(1, logical).unwrap();
+        assert_eq!(sector, u64::from(logical) / 512);
+        assert_eq!(&header(0, sector)[8..16], &sector.to_le_bytes());
+    }
+}
+
+#[test]
+fn flush_covers_only_writes_that_completed_before_it() {
+    let mut svc = service(LOGICAL_512, 8, modern(), 0);
+    svc.open().unwrap();
+    let mut a = vec![1u8; 512];
+    let mut b = vec![2u8; 512];
+    svc.write(0, 1, &mut a, false).unwrap();
+    svc.write(3, 1, &mut b, false).unwrap();
+    svc.flush().unwrap();
+    assert_eq!(svc.durable(), &[0, 3]);
+    let mut c = vec![3u8; 512];
+    svc.write(4, 1, &mut c, false).unwrap();
+    assert_eq!(svc.durable(), &[0, 3]);
+    svc.flush().unwrap();
+    assert_eq!(svc.durable(), &[0, 3, 4]);
+}
+
+#[test]
+fn refuses_a_confined_device_without_access_platform() {
+    let err = features_of(Mark::Confined, offer(VERSION_1 | BLK_SIZE, LOGICAL_512, 0));
+    assert_eq!(err, Err(Refuse::NoPlatform));
+    let err = features_of(Mark::Weaker, offer(VERSION_1, 0, 0));
+    assert_eq!(err, Err(Refuse::NoPlatform));
+}
+
+#[test]
+fn refuses_a_legacy_device_and_a_trusted_one_and_an_8192_block() {
+    assert_eq!(
+        features_of(Mark::Confined, offer(ACCESS_PLATFORM, 0, 0)),
+        Err(Refuse::Legacy)
+    );
+    assert_eq!(
+        features_of(Mark::Trusted, offer(modern(), LOGICAL_512, 0)),
+        Err(Refuse::Trusted)
+    );
+    assert_eq!(
+        features_of(Mark::Confined, offer(modern(), 8192, 0)),
+        Err(Refuse::BlockSize)
+    );
+    assert_eq!(
+        decide(0x1af4, 0x1042, 4),
+        BeforeClaim::Refuse(Refuse::Trusted)
+    );
+    assert_eq!(decide(0x1af4, 0x1001, 1), BeforeClaim::Proceed(Mark::Confined));
+    assert_eq!(decide(0x1af4, 0x1042, 1 | 2), BeforeClaim::Proceed(Mark::Weaker));
+    assert_eq!(decide(0x8086, 0x1042, 1), BeforeClaim::Refuse(Refuse::NotBlock));
+}
+
+#[test]
+fn discard_is_unsupported_and_a_second_session_is_full() {
+    let mut svc = service(LOGICAL_512, 2, modern(), 0);
+    svc.open().unwrap();
+    assert_eq!(svc.open(), Err(Status::Full));
+    assert_eq!(svc.discard(), Err(Status::Unsupported));
+    let mut data = vec![9u8; 512];
+    assert_eq!(svc.write(0, 1, &mut data, true), Err(Status::Unsupported));
+    let mut got = vec![0u8; 512];
+    svc.read(0, 1, &mut got).unwrap();
+    assert_eq!(got, vec![0u8; 512]);
+    let info = svc.info();
+    assert!(!info.fua);
+    assert!(info.flush);
+    assert!(!info.volatile_cache);
+    assert_eq!(info.identity[..14], *b"nacre-fake-blk");
+}
+
+#[test]
+fn a_volatile_cache_without_flush_serves_reads_only() {
+    let features = VERSION_1 | ACCESS_PLATFORM | CONFIG_WCE;
+    let mut svc = service(LOGICAL_512, 2, features, 1);
+    svc.open().unwrap();
+    let info = svc.info();
+    assert!(info.volatile_cache);
+    assert!(!info.flush);
+    assert!(info.writes_refused);
+    let mut data = vec![1u8; 512];
+    assert_eq!(svc.write(0, 1, &mut data, false), Err(Status::ReadOnly));
+    assert_eq!(svc.flush(), Err(Status::ReadOnly));
+    let mut got = vec![0u8; 512];
+    svc.read(0, 1, &mut got).unwrap();
+}
+
+#[test]
+fn a_medium_error_names_the_block_and_a_retired_device_is_gone() {
+    let mut svc = service(LOGICAL_4K, 2, modern(), 0);
+    svc.open().unwrap();
+    svc.fail_at(1);
+    let mut data = vec![0u8; 4096];
+    assert_eq!(svc.write(1, 1, &mut data, false), Err(Status::Medium(1)));
+    svc.retire();
+    assert_eq!(svc.read(0, 1, &mut data), Err(Status::Gone));
+}
+
+#[test]
+fn the_queue_becomes_ready_or_the_device_is_refused() {
+    let features = modern();
+    let mut bar = Bar::new(features, 16);
+    let queue = Queue { desc: 0x1000, driver: 0x2000, device: 0x3000, size: 8 };
+    bring_up(&mut bar, Mark::Confined, offer(0, LOGICAL_512, 0), queue).unwrap();
+    assert!(bar.queue_enabled());
+    assert_eq!(bar.status() & 4, 4);
+
+    let mut legacy = Bar::new(ACCESS_PLATFORM, 16);
+    let err = bring_up(&mut legacy, Mark::Confined, offer(0, LOGICAL_512, 0), queue);
+    assert_eq!(err, Err(Refuse::Legacy));
+    assert!(!legacy.queue_enabled());
+    assert_eq!(legacy.status(), 128);
+
+    let mut bare = Bar::new(VERSION_1, 16);
+    let err = bring_up(&mut bare, Mark::Confined, offer(0, LOGICAL_512, 0), queue);
+    assert_eq!(err, Err(Refuse::NoPlatform));
+    assert!(!bare.queue_enabled());
+
+    let mut big = Bar::new(features, 16);
+    let err = bring_up(&mut big, Mark::Confined, offer(0, 8192, 0), queue);
+    assert_eq!(err, Err(Refuse::BlockSize));
+    assert!(!big.queue_enabled());
+}
+
+#[test]
+fn read_only_feature_refuses_a_write() {
+    let mut svc = service(LOGICAL_512, 1, modern() | RO, 0);
+    svc.open().unwrap();
+    assert!(svc.info().read_only);
+    let mut data = vec![1u8; 512];
+    assert_eq!(svc.write(0, 1, &mut data, false), Err(Status::ReadOnly));
+}

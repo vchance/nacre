@@ -11,6 +11,7 @@ fdt = { path = "../fdt" }
 font = { path = "../font" }
 loader = { path = "../loader" }
 nacre-files = { path = "../files" }
+nacre-blk = { path = "../blk" }
 nacre-fs = { path = "../fs", default-features = false }
 ring = { path = "../ring" }
 
