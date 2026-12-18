@@ -18,6 +18,7 @@ const DEVICE_STATUS: usize = 0x14;
 const QUEUE_SELECT: usize = 0x16;
 const QUEUE_SIZE: usize = 0x18;
 const QUEUE_ENABLE: usize = 0x1c;
+const QUEUE_NOTIFY_OFF: usize = 0x1e;
 const QUEUE_DESC: usize = 0x20;
 const QUEUE_DRIVER: usize = 0x28;
 const QUEUE_DEVICE: usize = 0x30;
@@ -114,6 +115,13 @@ pub fn offered_features(bar: &mut impl Regs) -> u64 {
 pub fn max_queue(bar: &mut impl Regs) -> u16 {
     bar.write16(QUEUE_SELECT, 0);
     bar.read16(QUEUE_SIZE)
+}
+
+/// `queue_notify_off` for queue 0. Not a byte offset: the notify address is
+/// this times the capability's multiplier (virtio 1.2, section 4.1.4.4).
+pub fn notify_off(bar: &mut impl Regs) -> u16 {
+    bar.write16(QUEUE_SELECT, 0);
+    bar.read16(QUEUE_NOTIFY_OFF)
 }
 
 /// The driver gives up. The status becomes `FAILED` and nothing else is written.

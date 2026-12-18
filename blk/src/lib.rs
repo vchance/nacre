@@ -18,10 +18,13 @@ mod service;
 mod virtio;
 
 pub use admit::{decide, features_of, BeforeClaim, Mark, Offer, Refuse};
-pub use regs::{bring_up, fail, max_queue, offered_features, Bar, Queue, Regs, BAR_BYTES};
+pub use regs::{
+    bring_up, fail, max_queue, notify_off, offered_features, Bar, Queue, Regs, BAR_BYTES,
+};
 pub use service::{Disk, Info, Service, Status};
 pub use virtio::{
-    device_config, header, queue_size, sector_of, virtqueue, Virtqueue, ACCESS_PLATFORM, BLK_SIZE,
-    BLK_SIZE_AT, CONFIG_WCE, FLUSH, LOGICAL_4K, LOGICAL_512, QUEUE_WANT, RO, SECTOR, VERSION_1,
+    device_config, header, notify_at, queue_size, sector_of, virtqueue, Virtqueue, ACCESS_PLATFORM,
+    BLK_SIZE, BLK_SIZE_AT, CONFIG_WCE, FLUSH, LOGICAL_4K, LOGICAL_512, QUEUE_WANT, RO, SECTOR,
+    VERSION_1,
     WRITEBACK_AT,
 };

@@ -128,6 +128,22 @@ pub fn queue_size(max: u16) -> Option<u16> {
     }
 }
 
+/// Byte offset of queue 0's notify register inside the notify region.
+///
+/// `notify_off` is `queue_notify_off`, not a byte offset. A multiplier of
+/// zero is a real multiplier: every queue shares the start of the region
+/// (virtio 1.2, section 4.1.4.4). The register is two bytes. `None` when
+/// that pair does not fit in `length`, or the address is not 2-byte aligned.
+pub fn notify_at(notify_off: u16, multiplier: u64, length: u64) -> Option<u64> {
+    let at = u64::from(notify_off).checked_mul(multiplier)?;
+    let end = at.checked_add(2)?;
+    if end > length || at % 2 != 0 {
+        None
+    } else {
+        Some(at)
+    }
+}
+
 /// Offsets of one split virtqueue. `None` when `size` is zero or not a
 /// power of two.
 pub fn virtqueue(size: u16) -> Option<Virtqueue> {

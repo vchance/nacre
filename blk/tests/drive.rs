@@ -1,8 +1,9 @@
 //! Host tests from `docs/virtio-blk.md` section 7. The device is not QEMU.
 
 use nacre_blk::{
-    bring_up, decide, device_config, fail, features_of, header, max_queue, offered_features,
-    queue_size, sector_of, virtqueue, Bar, BeforeClaim, Mark, Offer, Queue, Refuse, Service,
+    bring_up, decide, device_config, fail, features_of, header, max_queue, notify_at, notify_off,
+    offered_features, queue_size, sector_of, virtqueue, Bar, BeforeClaim, Mark, Offer, Queue, Refuse,
+    Regs, Service,
     Status, ACCESS_PLATFORM, BLK_SIZE, CONFIG_WCE, FLUSH, LOGICAL_4K, LOGICAL_512, RO, VERSION_1,
 };
 
@@ -201,6 +202,15 @@ fn a_queue_layout_matches_the_split_virtqueue_and_the_config_fields() {
     fail(&mut bar);
     assert_eq!(bar.status(), 128);
     assert!(!bar.queue_enabled());
+
+    // `queue_notify_off` is the halfword at 0x1e, not a byte offset.
+    bar.write16(0x1e, 5);
+    assert_eq!(notify_off(&mut bar), 5);
+    assert_eq!(notify_at(0, 0, 2), Some(0));
+    assert_eq!(notify_at(1, 0, 2), Some(0));
+    assert_eq!(notify_at(1, 4, 6), Some(4));
+    assert_eq!(notify_at(1, 4, 5), None);
+    assert_eq!(notify_at(1, 1, 4), None);
 }
 
 #[test]

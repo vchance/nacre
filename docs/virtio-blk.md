@@ -55,9 +55,10 @@ is 3.7 where the report exists. Callers that pass zero do not change,
 and the major version does not. The note is still a proposal. The
 program asks for the common, notify and device regions before it claims.
 A missing region, or one that is not 4-byte aligned, is refused without
-spending the function. The claim then maps the common and device BARs
-and brings up queue 0. It does not bind an interrupt, and it does not
-kick the queue.
+spending the function. A notify region shorter than two bytes, or not
+2-byte aligned, is refused the same way. The claim then maps the BARs,
+brings up queue 0, and kicks it. No request is on the queue. It does not
+bind an interrupt.
 
 `docs/iommu.md` section 6 says the kernel hands out a virtio function
 only if the device offers `VIRTIO_F_ACCESS_PLATFORM`. That check is not

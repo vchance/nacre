@@ -6,13 +6,15 @@
 //! Regions `PCI_INFO` can name are checked before `PCI_CLAIM`. A missing
 //! common, notify or device region is refused without spending the function.
 //! The claim then maps the common and device BARs, reads the device
-//! configuration, and brings up queue 0. It does not bind an interrupt: the
-//! kernel has no message interrupt for a driver yet (`docs/iommu.md`).
+//! configuration, brings up queue 0, and kicks it. No request is submitted.
+//! It does not bind an interrupt: the kernel has no message interrupt for a
+//! driver yet (`docs/iommu.md`).
 #![no_std]
 #![no_main]
 
 use nacre_blk::{
-    bring_up, decide, device_config, fail, max_queue, offered_features, queue_size, virtqueue,
+    bring_up, decide, device_config, fail, max_queue, notify_at, notify_off, offered_features,
+    queue_size, virtqueue,
     BeforeClaim, Mark, Offer, Queue, Refuse, Regs, BAR_BYTES, BLK_SIZE, BLK_SIZE_AT, CONFIG_WCE,
     WRITEBACK_AT,
 };
@@ -65,7 +67,7 @@ fn bring(index: usize, address: u32, mark: Mark) -> Result<&'static str, &'stati
     if common.length < BAR_BYTES as u64 || common.offset % 4 != 0 {
         return Err("virtio-blk has no common configuration in a BAR");
     }
-    if notify.length == 0 {
+    if notify.length < 2 || notify.offset % 2 != 0 {
         return Err("virtio-blk has no notify region in a BAR");
     }
     if device.length == 0 || device.offset % 4 != 0 {
@@ -150,7 +152,32 @@ fn bring(index: usize, address: u32, mark: Mark) -> Result<&'static str, &'stati
         queue,
     )
     .map_err(|_| "virtio-blk was refused after it was claimed")?;
-    Ok("virtio-blk queue 0 is ready")
+    let Some(slot) = notify_at(notify_off(&mut regs), notify.multiplier, notify.length) else {
+        fail(&mut regs);
+        return Err("virtio-blk notify region does not cover queue 0");
+    };
+    let notify_at_bar = if notify.bar == common.bar {
+        common_at
+    } else if notify.bar == device.bar {
+        device_at
+    } else {
+        match map_bar(index, notify.bar) {
+            Ok(at) => at,
+            Err(what) => {
+                fail(&mut regs);
+                return Err(what);
+            }
+        }
+    };
+    let Some(notify_regs) = add(notify_at_bar, notify.offset).and_then(|base| base.checked_add(slot as usize))
+    else {
+        fail(&mut regs);
+        return Err("virtio-blk notify region does not cover queue 0");
+    };
+    // An empty kick. The queue has no request yet. Virtio allows a
+    // gratuitous available-buffer notification.
+    write16(notify_regs, 0);
+    Ok("virtio-blk queue 0 is ready and was kicked")
 }
 
 fn region(index: usize, which: u64) -> Result<user::VirtioRegion, &'static str> {
@@ -261,6 +288,12 @@ fn read32(at: usize) -> u32 {
     // SAFETY: a 4-byte field of the device configuration, mapped uncached
     // at `at`, which is 4-byte aligned.
     unsafe { (at as *const u32).read_volatile() }
+}
+
+fn write16(at: usize, value: u16) {
+    // SAFETY: a 2-byte notify register, mapped uncached at `at`, which is
+    // 2-byte aligned.
+    unsafe { (at as *mut u16).write_volatile(value) }
 }
 
 fn read8(at: usize) -> u8 {
