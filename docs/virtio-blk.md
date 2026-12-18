@@ -2,8 +2,9 @@
 
 Status: **proposal**. Not accepted. `CONTRIBUTING.md` requires a hostile
 read by someone who did not write it before this driver merges as the
-protocol. The program `block` claims one function and brings up queue 0.
-It is built and not embedded, so this note adds no machine. Its one
+protocol. The program `block` claims one function, brings up queue 0,
+and posts one read of sector 0. It is built and not embedded, so this
+note adds no machine. Its one
 kernel change is that `PCI_INFO` reports where a virtio capability sits
 in a BAR. It does not change the PCI crate's parser, the IOMMU, or
 `boot::MAX_IMAGES`.
@@ -57,8 +58,8 @@ program asks for the common, notify and device regions before it claims.
 A missing region, or one that is not 4-byte aligned, is refused without
 spending the function. A notify region shorter than two bytes, or not
 2-byte aligned, is refused the same way. The claim then maps the BARs,
-brings up queue 0, and kicks it. No request is on the queue. It does not
-bind an interrupt.
+brings up queue 0, posts one read of sector 0, and kicks it. The spike
+waits two seconds and then writes `FAILED`. It does not bind an interrupt.
 
 `docs/iommu.md` section 6 says the kernel hands out a virtio function
 only if the device offers `VIRTIO_F_ACCESS_PLATFORM`. That check is not

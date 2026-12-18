@@ -1,9 +1,9 @@
 //! Host tests from `docs/virtio-blk.md` section 7. The device is not QEMU.
 
 use nacre_blk::{
-    bring_up, decide, device_config, fail, features_of, header, max_queue, notify_at, notify_off,
-    offered_features, queue_size, sector_of, virtqueue, Bar, BeforeClaim, Mark, Offer, Queue, Refuse,
-    Regs, Service,
+    bring_up, decide, descriptor, device_config, fail, features_of, header, max_queue, notify_at,
+    notify_off, offered_features, queue_size, read_chain, sector_of, virtqueue, Bar, BeforeClaim,
+    Mark, Offer, Queue, Refuse, Regs, Service, DESC_NEXT, DESC_WRITE, T_IN,
     Status, ACCESS_PLATFORM, BLK_SIZE, CONFIG_WCE, FLUSH, LOGICAL_4K, LOGICAL_512, RO, VERSION_1,
 };
 
@@ -211,6 +211,30 @@ fn a_queue_layout_matches_the_split_virtqueue_and_the_config_fields() {
     assert_eq!(notify_at(1, 4, 6), Some(4));
     assert_eq!(notify_at(1, 4, 5), None);
     assert_eq!(notify_at(1, 1, 4), None);
+
+    let iova = 0x1000_0000u64;
+    let chain = read_chain(layout, iova, LOGICAL_512, 0).unwrap();
+    assert_eq!(chain.header_at, 224);
+    assert_eq!(chain.data_at, 240);
+    assert_eq!(chain.status_at, 240 + 512);
+    assert_eq!(chain.bytes, chain.status_at + 1);
+    assert_eq!(chain.header, header(T_IN, 0));
+    assert_eq!(
+        chain.descriptors[..16],
+        descriptor(iova + 224, 16, DESC_NEXT, 1)
+    );
+    assert_eq!(
+        chain.descriptors[16..32],
+        descriptor(iova + 240, 512, DESC_NEXT | DESC_WRITE, 2)
+    );
+    assert_eq!(
+        chain.descriptors[32..],
+        descriptor(iova + 752, 1, DESC_WRITE, 0)
+    );
+    assert!(read_chain(layout, iova, 8192, 0).is_none());
+    let wide = read_chain(layout, iova, LOGICAL_4K, 8).unwrap();
+    assert_eq!(wide.data_at + 4096, wide.status_at);
+    assert_eq!(wide.header, header(T_IN, 8));
 }
 
 #[test]

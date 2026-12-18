@@ -63,8 +63,10 @@ pub(crate) const DRIVER_OK: u8 = 4;
 pub(crate) const FEATURES_OK: u8 = 8;
 pub(crate) const FAILED: u8 = 128;
 
-pub(crate) const DESC_NEXT: u16 = 1;
-pub(crate) const DESC_WRITE: u16 = 2;
+/// The next descriptor is chained.
+pub const DESC_NEXT: u16 = 1;
+/// The device writes this buffer.
+pub const DESC_WRITE: u16 = 2;
 
 /// The most bytes one request may move. A DMA window is at most this.
 pub const MAX_TRANSFER: u64 = 2 << 20;
@@ -126,6 +128,66 @@ pub fn queue_size(max: u16) -> Option<u16> {
     } else {
         Some(size)
     }
+}
+
+/// `idx` of a split available ring, in bytes from the ring's start.
+pub const AVAIL_IDX: usize = 2;
+/// First entry of a split available ring.
+pub const AVAIL_RING: usize = 4;
+/// `idx` of a split used ring, in bytes from the ring's start.
+pub const USED_IDX: usize = 2;
+
+/// One read posted behind the rings of `rings`.
+///
+/// The descriptor table is three entries: the 16-byte header, `logical`
+/// bytes of device-written data, and a status byte. Addresses in the
+/// descriptors are `iova` plus the offset of each part. `logical` is 512
+/// or 4096. `None` for any other size, or if an address overflows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ReadChain {
+    /// Bytes from the start of the queue object through the status byte.
+    pub bytes: usize,
+    /// Offset of the header.
+    pub header_at: usize,
+    /// Offset of the data.
+    pub data_at: usize,
+    /// Offset of the status byte.
+    pub status_at: usize,
+    /// The three descriptors, 48 bytes, already little-endian.
+    pub descriptors: [u8; 48],
+    /// The header for `T_IN` at `sector`.
+    pub header: [u8; HEADER_BYTES],
+}
+
+/// Where a one-block read sits, and the bytes that name it.
+pub fn read_chain(rings: Virtqueue, iova: u64, logical: u32, sector: u64) -> Option<ReadChain> {
+    if logical != LOGICAL_512 && logical != LOGICAL_4K {
+        return None;
+    }
+    let header_at = (rings.bytes + 15) & !15;
+    let data_at = header_at + HEADER_BYTES;
+    let status_at = data_at + logical as usize;
+    let bytes = status_at + 1;
+    let header_addr = iova.checked_add(header_at as u64)?;
+    let data_addr = iova.checked_add(data_at as u64)?;
+    let status_addr = iova.checked_add(status_at as u64)?;
+    let mut descriptors = [0u8; 48];
+    descriptors[..16].copy_from_slice(&descriptor(header_addr, HEADER_BYTES as u32, DESC_NEXT, 1));
+    descriptors[16..32].copy_from_slice(&descriptor(
+        data_addr,
+        logical,
+        DESC_NEXT | DESC_WRITE,
+        2,
+    ));
+    descriptors[32..].copy_from_slice(&descriptor(status_addr, 1, DESC_WRITE, 0));
+    Some(ReadChain {
+        bytes,
+        header_at,
+        data_at,
+        status_at,
+        descriptors,
+        header: header(T_IN, sector),
+    })
 }
 
 /// Byte offset of queue 0's notify register inside the notify region.

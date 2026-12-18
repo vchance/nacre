@@ -23,8 +23,8 @@ pub use regs::{
 };
 pub use service::{Disk, Info, Service, Status};
 pub use virtio::{
-    device_config, header, notify_at, queue_size, sector_of, virtqueue, Virtqueue, ACCESS_PLATFORM,
-    BLK_SIZE, BLK_SIZE_AT, CONFIG_WCE, FLUSH, LOGICAL_4K, LOGICAL_512, QUEUE_WANT, RO, SECTOR,
-    VERSION_1,
-    WRITEBACK_AT,
+    descriptor, device_config, header, notify_at, queue_size, read_chain, sector_of, virtqueue,
+    ReadChain, Virtqueue, ACCESS_PLATFORM, AVAIL_IDX, AVAIL_RING, BLK_SIZE, BLK_SIZE_AT,
+    CONFIG_WCE, DESC_NEXT, DESC_WRITE, FLUSH, LOGICAL_4K, LOGICAL_512, QUEUE_WANT, RO, SECTOR,
+    T_IN, USED_IDX, VERSION_1, WRITEBACK_AT,
 };

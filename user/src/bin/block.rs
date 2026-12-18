@@ -6,21 +6,21 @@
 //! Regions `PCI_INFO` can name are checked before `PCI_CLAIM`. A missing
 //! common, notify or device region is refused without spending the function.
 //! The claim then maps the common and device BARs, reads the device
-//! configuration, brings up queue 0, and kicks it. No request is submitted.
-//! It does not bind an interrupt: the kernel has no message interrupt for a
-//! driver yet (`docs/iommu.md`).
+//! configuration, brings up queue 0, posts one read of sector 0, and kicks
+//! it. It waits two seconds. It does not bind an interrupt: the kernel has
+//! no message interrupt for a driver yet (`docs/iommu.md`).
 #![no_std]
 #![no_main]
 
 use nacre_blk::{
     bring_up, decide, device_config, fail, max_queue, notify_at, notify_off, offered_features,
-    queue_size, virtqueue,
+    queue_size, read_chain, virtqueue, AVAIL_IDX, AVAIL_RING, LOGICAL_4K, LOGICAL_512, USED_IDX,
     BeforeClaim, Mark, Offer, Queue, Refuse, Regs, BAR_BYTES, BLK_SIZE, BLK_SIZE_AT, CONFIG_WCE,
     WRITEBACK_AT,
 };
 use user::{
-    allocate, device_memory, dma_attach, dma_create, dma_map, map, pci_claim, pci_info, pci_virtio,
-    println, BUDGET,
+    allocate, clock, device_memory, dma_attach, dma_create, dma_map, map, pci_claim, pci_info,
+    pci_virtio, println, BUDGET,
 };
 
 user::program!(main);
@@ -34,6 +34,8 @@ const BAR_STRIDE: usize = 256 << 20;
 const QUEUE_AT: usize = 0x4000_5800_0000;
 const QUEUE_IOVA: u64 = 0x1000_0000;
 const PAGE: usize = 4096;
+/// How long one read may take. The note leaves the number to the driver.
+const PATIENCE_NS: u64 = 2_000_000_000;
 
 fn main(_argument: usize) {
     // The mark bits `decide` uses are `abi::dma::quality`.
@@ -132,10 +134,21 @@ fn bring(index: usize, address: u32, mark: Mark) -> Result<&'static str, &'stati
         fail(&mut regs);
         return Err("virtio-blk queue is not a size this driver can use");
     };
-    let pages = layout.bytes.div_ceil(PAGE);
+    // `0` from the device configuration means the block-size feature is
+    // absent, which this driver reads as 512. A size `bring_up` will refuse
+    // still allocates a 512-byte buffer and then stops before the kick.
+    let data_len = if logical == LOGICAL_4K { LOGICAL_4K } else { LOGICAL_512 };
+    let Some(chain) = read_chain(layout, QUEUE_IOVA, data_len, 0) else {
+        fail(&mut regs);
+        return Err("virtio-blk queue is not a size this driver can use");
+    };
+    let pages = chain.bytes.div_ceil(PAGE);
     let memory = allocate(pages).map_err(|_| "virtio-blk could not allocate its queue")?;
     map(memory, QUEUE_AT).map_err(|_| "virtio-blk could not map its queue")?;
     zero(QUEUE_AT, pages * PAGE);
+    write_at(QUEUE_AT + chain.header_at, &chain.header);
+    write_at(QUEUE_AT, &chain.descriptors);
+    write8(QUEUE_AT + chain.status_at, 0xff);
     let space = dma_create(BUDGET).map_err(|_| "virtio-blk could not make a DMA space")?;
     dma_attach(space, function).map_err(|_| "virtio-blk could not attach its DMA space")?;
     dma_map(space, memory, QUEUE_IOVA, true).map_err(|_| "virtio-blk could not map its queue for the device")?;
@@ -174,10 +187,33 @@ fn bring(index: usize, address: u32, mark: Mark) -> Result<&'static str, &'stati
         fail(&mut regs);
         return Err("virtio-blk notify region does not cover queue 0");
     };
-    // An empty kick. The queue has no request yet. Virtio allows a
-    // gratuitous available-buffer notification.
+    let avail = QUEUE_AT + layout.driver as usize;
+    write16_ram(avail + AVAIL_RING, 0);
+    core::sync::atomic::fence(core::sync::atomic::Ordering::Release);
+    write16_ram(avail + AVAIL_IDX, 1);
+    // Queue index 0. The available ring already names the one read.
     write16(notify_regs, 0);
-    Ok("virtio-blk queue 0 is ready and was kicked")
+
+    let start = clock();
+    let deadline = start.saturating_add(PATIENCE_NS);
+    let used = QUEUE_AT + layout.device as usize + USED_IDX;
+    loop {
+        if read16_ram(used) != 0 {
+            core::sync::atomic::fence(core::sync::atomic::Ordering::Acquire);
+            break;
+        }
+        let now = clock();
+        if now >= deadline || now < start {
+            fail(&mut regs);
+            return Err("virtio-blk read timed out");
+        }
+    }
+    match read8(QUEUE_AT + chain.status_at) {
+        0 => Ok("virtio-blk read sector 0"),
+        1 => Err("virtio-blk read failed"),
+        2 => Err("virtio-blk read is unsupported"),
+        _ => Err("virtio-blk read status is not a virtio status"),
+    }
 }
 
 fn region(index: usize, which: u64) -> Result<user::VirtioRegion, &'static str> {
@@ -288,6 +324,31 @@ fn read32(at: usize) -> u32 {
     // SAFETY: a 4-byte field of the device configuration, mapped uncached
     // at `at`, which is 4-byte aligned.
     unsafe { (at as *const u32).read_volatile() }
+}
+
+fn write_at(at: usize, bytes: &[u8]) {
+    // SAFETY: `bytes` are copied into this program's queue, mapped at `at`,
+    // before the device is told the buffer is available.
+    unsafe { core::ptr::copy_nonoverlapping(bytes.as_ptr(), at as *mut u8, bytes.len()) }
+}
+
+fn write8(at: usize, value: u8) {
+    // SAFETY: one byte of this program's queue, mapped at `at`, before the
+    // device is told the buffer is available.
+    unsafe { (at as *mut u8).write_volatile(value) }
+}
+
+fn write16_ram(at: usize, value: u16) {
+    // SAFETY: a 2-byte field of the queue rings, mapped at `at`. The device
+    // reads the available ring after the release fence that follows the
+    // descriptor writes.
+    unsafe { (at as *mut u16).write_volatile(value) }
+}
+
+fn read16_ram(at: usize) -> u16 {
+    // SAFETY: the used ring's `idx`, mapped at `at`. The device writes it
+    // when it finishes the request.
+    unsafe { (at as *const u16).read_volatile() }
 }
 
 fn write16(at: usize, value: u16) {
