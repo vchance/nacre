@@ -629,10 +629,10 @@ a property test against a model; the system-call fuzzer makes the new calls
 against the fake IOMMU, which panics if a frame is released while the model
 unit could still translate to it); builds, clippy and the unsafe count.
 
-**Not run by the author: anything under QEMU.** The kernel's x86 part
-(`iommu.rs`, the options file, the remapped I/O APIC entries) was compiled
-and read, not executed: the matrix runs on the hosted runners only. The
-machines added to `scripts/test-matrix.py`:
+Run under QEMU on the hosted runners: GitHub Actions run 50227983895, on
+`62d272c`, 67 of 67 as expected. Five machines failed a timing retry and
+did not gate (`--ci`). The kernel's x86 part has not been run on hardware.
+The machines in `scripts/test-matrix.py`:
 
 | machine | checks |
 |---|---|
@@ -645,7 +645,7 @@ machines added to `scripts/test-matrix.py`:
 
 The test is part of the driver test program (`user/src/bin/serial.rs`,
 `mod dma`), which already holds the device control; the kernel's image table
-is full (16). `edu` raises no interrupt in it: the program polls.
+is full (17). `edu` raises no interrupt in it: the program polls.
 
 What QEMU cannot show: its unit passes compatibility-format interrupts even
 with remapping on, so a forged interrupt being *blocked* is not tested; it

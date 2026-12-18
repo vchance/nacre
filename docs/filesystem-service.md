@@ -432,8 +432,9 @@ list of blocks that failed a write) is for F4.
   owes the test's lines whenever the root task says it started the service.
   Those lines passed on `e493254` (GitHub Actions run 49991334200) and on
   `7e9a64b` (run 50039155469, 67 of 67 as expected; the two machines that
-  failed a timing check are not gating under `--ci`). A commit after
-  `7e9a64b` has not been run until its own matrix is.
+  failed a timing check are not gating under `--ci`). The same lines,
+  including a client that exits between requests, passed on `62d272c`
+  (run 50227983895, 67 of 67 as expected; five timing retries did not gate).
   The test kernel carries the image `files` since
   the owner allowed a seventeenth (`abi::boot::MAX_IMAGES`, 2026-12-17).
   The root task then has nine free slots until it gives up the boot seed
@@ -444,8 +445,8 @@ The program now contains the token cases of section 4. A client exits
 between requests with every place taken, and the test's next `OPEN` is
 what must take those places back, without waiting out the 60-second idle
 rule. An `OPEN` with no token, and an `OPEN` whose token's receive end is
-gone, must answer `INVALID`. No matrix run covers this commit. The last
-green runs are the ones named above. Still not proven: that 12 MiB of heap
+gone, must answer `INVALID`. Those lines are in run 50227983895, named
+above. Still not proven: that 12 MiB of heap
 is enough; timing of the 20 ms gap on a slow emulator. F-31 (the power-cut
 model extended with what each session was told) is not done: the pool is
 memory, and the engine's failure test stands in for it until a device can
