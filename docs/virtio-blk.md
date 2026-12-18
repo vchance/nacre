@@ -174,9 +174,10 @@ inside it.
 
 A block capability names a range of the whole device and a right.
 `derive` narrows the range or drops write. The driver checks the range.
-The first client is given the whole device. Partition ranges wait for
-the storage manager, which is the program that will run the GPT reader.
-This driver does not parse a partition table.
+The first client is given the whole device. Partition ranges are the
+storage manager (`docs/storage.md`, a proposal): one range per
+partition, derived from the whole device. This driver does not parse a
+partition table.
 
 ## 5. Sessions
 

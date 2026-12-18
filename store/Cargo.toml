@@ -1,0 +1,12 @@
+[package]
+name = "nacre-store"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+description = "One block range per GPT partition (docs/storage.md). No unsafe, no system calls, no_std with alloc."
+
+[dependencies]
+nacre-gpt = { path = "../gpt" }
+
+[lib]
+bench = false

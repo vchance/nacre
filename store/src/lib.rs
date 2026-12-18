@@ -1,0 +1,114 @@
+//! One range of a whole device per partition (`docs/storage.md`).
+//!
+//! The note is a proposal. This crate reads the table with [`nacre_gpt`] and
+//! does not call a device. The block driver still serves the whole device
+//! and does not parse a partition table.
+#![no_std]
+#![forbid(unsafe_code)]
+#![warn(missing_docs)]
+
+extern crate alloc;
+
+use alloc::string::String;
+use alloc::vec::Vec;
+
+/// Firmware does not expose this partition as a block device.
+const NO_BLOCK_IO: u64 = 1 << 1;
+/// The platform is asked not to write it.
+const READ_ONLY: u64 = 1 << 60;
+
+/// Why a range was not handed out or a transfer was not admitted.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Error {
+    /// The partition table was refused.
+    Table(nacre_gpt::Error),
+    /// The range is empty, or it does not fit in `u64`.
+    Empty,
+    /// A transfer, or a derived range, leaves its parent.
+    Outside,
+    /// A derived range asks to write when its parent cannot.
+    ReadOnly,
+}
+
+/// A contiguous run of logical blocks, and whether it may be written.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Range {
+    /// First logical block.
+    pub start: u64,
+    /// How many logical blocks.
+    pub blocks: u64,
+    /// Writes are admitted.
+    pub write: bool,
+}
+
+/// A partition the storage manager can hand out.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Partition {
+    /// Where it sits on the whole device.
+    pub range: Range,
+    /// The type, in on-disk GUID order.
+    pub type_guid: [u8; 16],
+    /// The name from the table.
+    pub name: String,
+}
+
+/// The partitions of `disk` that are block devices.
+///
+/// A partition with the no-block-IO attribute is left out. One with the
+/// read-only attribute is handed out with [`Range::write`] clear.
+pub fn partitions(disk: &[u8], block: usize) -> Result<Vec<Partition>, Error> {
+    let found = nacre_gpt::partitions(disk, block).map_err(Error::Table)?;
+    let mut out = Vec::new();
+    for part in found {
+        if part.attributes & NO_BLOCK_IO != 0 {
+            continue;
+        }
+        let Some(blocks) = part.blocks() else {
+            return Err(Error::Empty);
+        };
+        if blocks == 0 {
+            return Err(Error::Empty);
+        }
+        out.push(Partition {
+            range: Range { start: part.start, blocks, write: part.attributes & READ_ONLY == 0 },
+            type_guid: part.type_guid,
+            name: part.name,
+        });
+    }
+    Ok(out)
+}
+
+/// A narrower range, or the same range without write.
+///
+/// `start` and `blocks` are on the whole device, as [`Range::start`] is.
+/// `write` can only clear the parent's write.
+pub fn derive(parent: Range, start: u64, blocks: u64, write: bool) -> Result<Range, Error> {
+    if blocks == 0 {
+        return Err(Error::Empty);
+    }
+    let end = start.checked_add(blocks).ok_or(Error::Empty)?;
+    let parent_end = parent.start.checked_add(parent.blocks).ok_or(Error::Empty)?;
+    if start < parent.start || end > parent_end {
+        return Err(Error::Outside);
+    }
+    if write && !parent.write {
+        return Err(Error::ReadOnly);
+    }
+    Ok(Range { start, blocks, write })
+}
+
+/// Whether `count` logical blocks at `at` may proceed.
+pub fn admit(range: Range, at: u64, count: u64, write: bool) -> Result<(), Error> {
+    if count == 0 {
+        return Err(Error::Empty);
+    }
+    if write && !range.write {
+        return Err(Error::ReadOnly);
+    }
+    let end = at.checked_add(count).ok_or(Error::Empty)?;
+    let range_end = range.start.checked_add(range.blocks).ok_or(Error::Empty)?;
+    if at < range.start || end > range_end {
+        return Err(Error::Outside);
+    }
+    Ok(())
+}
