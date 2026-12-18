@@ -617,8 +617,9 @@ Everything in 11.8, and: units with `RMRR` devices (above); the wait as a
 step that comes back (11.7); no driver uses any of this yet (virtio is
 next, section 8); AArch64 has the calls and no functions. The read-only
 window is built and host-tested. The QEMU `edu` test reads through one onto
-a second page and counts a write to the first; that case has not been run
-under QEMU.
+a second page and counts a write to the first. QEMU 11 does not record a
+fault when that write hits an IOTLB entry the read filled, so the test maps
+the window again before the write.
 
 ### 12.5 Tests, and what has not been run
 
@@ -635,7 +636,7 @@ machines added to `scripts/test-matrix.py`:
 
 | machine | checks |
 |---|---|
-| `x86-usb-q35-4-iommu`, `x86-usb-q35-1-iommu` (`intel-iommu,intremap=on`, `edu`) | unit driven, remapping on, the device confined; a transfer out and back through the window; a read through a read-only window onto a second page, and a write to that window refused with the page unchanged; one outside it and one after the unmap refused, the page unchanged, at least 3 faults counted for the device; every other check of the matrix, with all interrupts through the interrupt table. The read-only case has not been run under QEMU |
+| `x86-usb-q35-4-iommu`, `x86-usb-q35-1-iommu` (`intel-iommu,intremap=on`, `edu`) | unit driven, remapping on, the device confined; a transfer out and back through the window; a read through a read-only window onto a second page, and a write to that window refused with the page unchanged; one outside it and one after the unmap refused, the page unchanged, at least 3 faults counted for the device; every other check of the matrix, with all interrupts through the interrupt table. The write is issued after the window is mapped again, because QEMU does not record a fault for a write that hits an IOTLB entry a read filled |
 | `...-iommu-weaker` (`intremap=off`) | the same, marked `WEAKER` |
 | `...-iommu-caching` (`caching-mode=on`) | the same, with an invalidation after every map |
 | `x86-usb-q35-4-edu` | no IOMMU, no option: the device is not handed out |

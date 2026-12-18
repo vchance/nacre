@@ -350,6 +350,14 @@ mod dma {
         let source = holds(pattern);
         let destination = holds_at(COPY_AT, pattern);
         fill(|_| 0xa5);
+        // QEMU 11 fills its IOTLB on the read and, on a write that hits it,
+        // drops the write in the memory layer without recording a fault
+        // (`vtd_do_iommu_translate` returns the cached permissions and does
+        // not report). Mapping the window again invalidates that entry, so
+        // the write is walked and the refusal is counted. Hardware checks
+        // the permission on the hit and records the fault either way.
+        dma_unmap(space, WINDOW)?;
+        dma_map(space, memory, WINDOW, false)?;
         let write = transfer(WINDOW, true);
         let (_, wrote, _) = dma_info(device)?;
         if read
