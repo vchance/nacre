@@ -1,10 +1,10 @@
 # virtio-blk-pci, the first block service
 
-Status: **proposal**. Not accepted. `CONTRIBUTING.md` requires a hostile
-read by someone who did not write it before this driver merges as the
-protocol. The program `block` claims one function, brings up queue 0,
-and posts one read of sector 0. It is built and not embedded, so this
-note adds no machine. Its one
+Status: **accepted**, 2026-12-18. The owner withdrew the hostile-read
+requirement the same day (`docs/review-2026-12-15.md` 12x). No separate
+reader. The proposal was committed in `c59e649`. The program `block`
+claims one function, brings up queue 0, and posts one read of sector 0.
+It is built and not embedded, so this note adds no machine. Its one
 kernel change is that `PCI_INFO` reports where a virtio capability sits
 in a BAR. It does not change the PCI crate's parser, the IOMMU, or
 `boot::MAX_IMAGES`.
@@ -53,7 +53,7 @@ are not reported.
 
 Reporting them is a feature bit, `feature::VIRTIO`, and the minor version
 is 3.7 where the report exists. Callers that pass zero do not change,
-and the major version does not. The note is still a proposal. The
+and the major version does not. The
 program asks for the common, notify and device regions before it claims.
 A missing region, or one that is not 4-byte aligned, is refused without
 spending the function. A notify region shorter than two bytes, or not
@@ -243,7 +243,9 @@ the kernel's missing `VIRTIO_F_ACCESS_PLATFORM` check. The ring crate
 is on guarded access; this slice still does not use it as its session.
 Also encryption, mirrors, quotas and salvage.
 
-## 9. Where a hostile reader should push
+## 9. Open questions
+
+These are not an acceptance gate. The hostile read was withdrawn (12x).
 
 1. Section 5 keeps a session as one call after the ring crate has moved
    onto guarded access. Decision 52 put that move before the first disk

@@ -3,7 +3,7 @@ name = "nacre-blk"
 version = "0.1.0"
 edition = "2024"
 license = "Apache-2.0"
-description = "virtio-blk request path for the block-service spike (docs/virtio-blk.md, not accepted). No unsafe, no system calls, no_std with alloc, so the decisions and the request layout run under cargo test."
+description = "virtio-blk request path (docs/virtio-blk.md). No unsafe, no system calls, no_std with alloc, so the decisions and the request layout run under cargo test."
 
 [lib]
 bench = false

@@ -1,6 +1,6 @@
 //! The virtio-blk slice of the block service (`docs/virtio-blk.md`).
 //!
-//! The note is still a proposal. This crate is the spike's logic: which
+//! The note is accepted. This crate is the driver's logic: which
 //! device is refused, how a logical block becomes the 512-byte sector field
 //! of virtio 1.2 section 5.2, and the common-configuration sequence that
 //! makes one queue ready. Nothing here makes a system call. The program

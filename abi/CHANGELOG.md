@@ -9,7 +9,7 @@ both. Call numbers are never reused.
 
 ## 3.7 (2026-12-18): where a virtio structure sits
 
-`docs/virtio-blk.md` is still a proposal. This is the one kernel change it
+`docs/virtio-blk.md` is accepted (12x, 2026-12-18). This is the one kernel change it
 names, recorded so a program can find the registers before it claims the
 function. Callers that pass zero are unchanged, and the major version is not.
 

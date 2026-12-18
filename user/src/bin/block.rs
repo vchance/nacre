@@ -1,5 +1,5 @@
-//! One virtio-blk function (`docs/virtio-blk.md`). The note is a proposal,
-//! and this program is not embedded: `boot::MAX_IMAGES` is 17, and once the
+//! One virtio-blk function (`docs/virtio-blk.md`). This program is not
+//! embedded: `boot::MAX_IMAGES` is 17, and once the
 //! root task has given up the boot seed it has ten slots for the nine it
 //! needs (`abi/CHANGELOG.md`).
 //!

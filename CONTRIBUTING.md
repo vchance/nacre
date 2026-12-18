@@ -1,21 +1,18 @@
 # Contributing
 
-## A design note is accepted after a hostile read
+## A design note is a proposal until the owner accepts it
 
 A note that fixes an ABI, a lock protocol, a capability rule or a limit is
-written as a **proposal**. It may be marked **accepted** only after a reader
-who did not write it has tried to break it (a hostile read), and what they
-found, or that they found nothing, is written in the note or in the commit
-that accepts it.
+written as a **proposal**. The owner marks it **accepted**. The commit that
+does says when the proposal was committed.
 
-The commit that marks a note accepted says who read it and when the proposal
-was committed. Code for a protocol may be written as a spike before then, but
-it does not merge as the protocol until the note is accepted.
+Code for a protocol may be written before that commit. It is the protocol
+when the note is accepted.
 
-There is no wait between the proposal and that commit. The one-day wait
-(review of 2026-12-15, section 10 and decision 9) is withdrawn (owner,
-2026-12-17, `docs/review-2026-12-15.md` 12w). It may come back when the OS
-is more mature. The hostile read stays.
+There is no wait, and no hostile read. The one-day wait (review of
+2026-12-15, section 10 and decision 9) was withdrawn on 2026-12-17
+(`docs/review-2026-12-15.md` 12w). The hostile read was withdrawn on
+2026-12-18 (12x). Either may come back when the OS is more mature.
 
 ## What runs where
 

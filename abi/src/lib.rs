@@ -752,8 +752,8 @@ pub mod feature {
     /// Unmap notices and recoverable faults: the notification and bits of
     /// `MAP`, and `RECOVER` (call 56).
     pub const RECOVERY: u64 = 2048;
-    /// `PCI_INFO`'s fourth word names a virtio structure (`docs/virtio-blk.md`,
-    /// still a proposal). Callers that pass zero are unchanged.
+    /// `PCI_INFO`'s fourth word names a virtio structure (`docs/virtio-blk.md`).
+    /// Callers that pass zero are unchanged.
     pub const VIRTIO: u64 = 4096;
     /// Every feature this kernel has.
     pub const ALL: u64 = THREADS
