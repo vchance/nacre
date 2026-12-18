@@ -1,7 +1,6 @@
-//! One virtio-blk function (`docs/virtio-blk.md`). This program is not
-//! embedded: `boot::MAX_IMAGES` is 17, and once the
-//! root task has given up the boot seed it has ten slots for the nine it
-//! needs (`abi/CHANGELOG.md`).
+//! One virtio-blk function (`docs/virtio-blk.md`). The test kernel's image
+//! table is full at `boot::MAX_IMAGES`, 17. The kernel built with the
+//! `block` feature carries this program alone, and the root task starts it.
 //!
 //! Regions `PCI_INFO` can name are checked before `PCI_CLAIM`. A missing
 //! common, notify or device region is refused without spending the function.

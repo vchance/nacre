@@ -4,8 +4,9 @@ Status: **accepted**, 2026-12-18. The owner withdrew the hostile-read
 requirement the same day (`docs/review-2026-12-15.md` 12x). No separate
 reader. The proposal was committed in `c59e649`. The program `block`
 claims one function, brings up queue 0, and serves one session: `INFO`,
-`READ`, `WRITE` and `FLUSH`, one call each. It is built and not embedded,
-so this note adds no machine. Its one
+`READ`, `WRITE` and `FLUSH`, one call each. The test kernel's image
+table stays full at 17, so this program is embedded only in the kernel
+built with the `block` feature, which carries it alone. Its one
 kernel change is that `PCI_INFO` reports where a virtio capability sits
 in a BAR. It does not change the PCI crate's parser, the IOMMU, or
 `boot::MAX_IMAGES`.
@@ -235,7 +236,8 @@ ciphertext, and this note does not add encryption.
 
 ## 7. Tests, when a program exists
 
-The program is built and not embedded. The matrix line below is not run.
+The program is embedded in the kernel built with the `block` feature.
+`boot::MAX_IMAGES` stays 17, and the test kernel's image table is unchanged.
 
 - Host tests against a fake device in memory: a read and a write of
   512 and of 4096; a flush that is ordered after the writes it covers; a
@@ -247,13 +249,11 @@ The program is built and not embedded. The matrix line below is not run.
   programming. A separate host test programs the common-config registers
   against a fake BAR and checks the queue becomes ready, or the device
   is refused, without a machine.
-- One matrix line, after those pass: `q35`, `intel-iommu,intremap=on`,
-  `virtio-blk-pci` with `iommu_platform=on,disable-legacy=on`, the
-  driver started by the root task, a read and a write of a pattern the
-  test checks. That line is not added by this note. The test kernel's
-  image table already holds 17 programs, which is `boot::MAX_IMAGES`.
-  Embedding this program is an eighteenth image, and this note does not
-  raise the limit.
+- One matrix line: `q35`, `intel-iommu,intremap=on`, `virtio-blk-pci`
+  with `iommu_platform=on,disable-legacy=on`, the kernel built with the
+  `block` feature, the driver started by the root task, a read and a
+  write of a pattern the test checks. The test kernel's image table
+  stays at 17, which is `boot::MAX_IMAGES`. This line does not raise it.
 - The `edu` DMA tests stay the negative tests for the IOMMU. This driver
   is not a substitute for them.
 

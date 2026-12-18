@@ -92,6 +92,28 @@ def scale_file(path):
 def in_scale_target(kernel):
     return os.path.join(SCALE_TARGET, os.path.relpath(kernel, os.path.join(ROOT, "target")))
 
+# The kernel that embeds `block` alone (docs/virtio-blk.md). The test kernel
+# stays at 17 images.
+BLOCK_TARGET = os.path.join(ROOT, "target", "block")
+DISK = os.path.join(OUT, "virtio-disk.img")
+
+
+def block_file(path):
+    """The file a machine boots, as made for the kernel that embeds `block`."""
+    name, extension = os.path.splitext(os.path.basename(path))
+    return os.path.join(OUT, f"{name}-block{extension}")
+
+
+def in_block_target(kernel):
+    return os.path.join(BLOCK_TARGET, os.path.relpath(kernel, os.path.join(ROOT, "target")))
+
+
+def make_virtio_disk():
+    """Eight mebibytes of zeros. QEMU keeps the test's writes in a snapshot."""
+    os.makedirs(OUT, exist_ok=True)
+    with open(DISK, "wb") as disk:
+        disk.truncate(8 << 20)
+
 
 ESP_TYPE = uuid.UUID("c12a7328-f81f-11d2-ba4b-00a0c93ec93b")
 
@@ -150,6 +172,8 @@ def build():
     for target in (ARM_TARGET, X86_TARGET):
         subprocess.run(["cargo", "build", "-q", "-p", "kernel", "--target", target,
                         "--features", "scale", "--target-dir", SCALE_TARGET], cwd=ROOT, check=True)
+    subprocess.run(["cargo", "build", "-q", "-p", "kernel", "--target", X86_TARGET,
+                    "--features", "block", "--target-dir", BLOCK_TARGET], cwd=ROOT, check=True)
 
 
 def in_shell_target(kernel):
@@ -435,6 +459,45 @@ def scale_machine(machine):
         command = [a.replace(path, scale_file(path)) for a in command]
     return dict(machine, name=machine["name"] + "-scale", command=command, scale=True,
                 note="operations a second on 1 to 8 cores")
+
+
+def block_machine():
+    """`q35` with VT-d and one modern virtio-blk disk. The kernel embeds `block` alone."""
+    machine = x86(
+        "x86-virtio-blk-q35",
+        1,
+        devices=(
+            "intel-iommu,intremap=on",
+            "virtio-blk-pci,drive=disk,addr=0x11,disable-legacy=on,iommu_platform=on",
+        ),
+        note="one virtio-blk-pci disk, confined",
+    )
+    command = []
+    args = machine["command"]
+    for i, arg in enumerate(args):
+        if arg == f"if=none,id=stick,format=raw,snapshot=on,file={STICK}":
+            arg = f"if=none,id=stick,format=raw,snapshot=on,file={block_file(STICK)}"
+        if arg == "-device" and args[i + 1].startswith("virtio-blk-pci"):
+            command += ["-drive", f"if=none,id=disk,format=raw,snapshot=on,file={DISK}"]
+        command.append(arg)
+    return dict(machine, command=command, variants=False, block=True)
+
+
+def check_block(text):
+    problems = []
+    if PANIC.search(text):
+        problems.append(f"saw '{PANIC.search(text).group(0)}'")
+    for line in (
+        "block: serving",
+        "root: virtio-blk wrote a pattern and read it back",
+        "[kernel] root exited",
+        "all programs done, kernel still running",
+    ):
+        if line not in text:
+            problems.append(f"missing '{line}'")
+    if "WRONG" in text:
+        problems.append("saw 'WRONG'")
+    return problems
 
 
 def scale_machines():
@@ -1254,6 +1317,8 @@ def run(machine, attempt, timeout):
         problems = check_shell(text, problem, machine)
     elif machine.get("scale"):
         problems = check_scale(text, machine["cores"])
+    elif machine.get("block"):
+        problems = check_block(text)
     else:
         problems = check(text, machine["cores"], "qemu-system-aarch64" in machine["command"],
                          machine, (began, time.time()))
@@ -1293,7 +1358,7 @@ def main():
         make_files()
     everything = machines()
     shells = [shell_machine(m) for m in everything if m["supported"] and m.get("variants", True)]
-    everything += shells + keyboard_machines(shells) + scale_machines()
+    everything += shells + keyboard_machines(shells) + scale_machines() + [block_machine()]
     # Apple's hypervisor exists only on a Mac: those machines are macOS-only.
     everything = [m for m in everything if sys.platform == "darwin" or "hvf" not in m["command"]]
     for m in everything:
@@ -1313,6 +1378,8 @@ def make_files():
     for kernel, stick in ((X86_KERNEL, STICK), (X86_KERNEL_RELEASE, STICK_RELEASE)):
         make_stick(in_shell_target(kernel), shell_file(stick))
     make_stick(in_scale_target(X86_KERNEL), scale_file(STICK))
+    make_stick(in_block_target(X86_KERNEL), block_file(STICK))
+    make_virtio_disk()
     make_arm_files()
 
 

@@ -19,10 +19,10 @@ use user::rights::{ALL, CONTROL, GRANT, READ, RECEIVE, SEND, SPEND};
 use user::spawn::{Give, Program, spawn_then};
 use user::{
     context_bind, context_set, create_context, wait_until,
-    BUDGET, Error, Fault, Message, allocate, clock, create_endpoint, create_notification,
+    BUDGET, Error, Fault, Message, allocate, call, clock, create_endpoint, create_notification,
     create_reply, delete, derive, destroy, domain_ceiling, domain_create, domain_end, domain_give, domain_info, end_faulted_program,
     fault_handler,
-    interrupt_create, map_into, println, receive, reply, resume, revoke, signal, split,
+    interrupt_create, map, map_into, println, receive, reply, resume, revoke, signal, split,
 };
 
 /// Pages each program may have the kernel use for it: 4 MiB.
@@ -783,6 +783,96 @@ fn wires() -> Result<Wires, Error> {
     })
 }
 
+/// Where the virtio test's buffer is mapped. One page.
+const VIRTIO_AT: usize = 0x4000_b000_0000;
+/// How long one call to the driver may take. The driver itself gives up
+/// after two seconds and answers `TIMEOUT`.
+const VIRTIO_PATIENCE: u64 = 15_000_000_000;
+
+/// Starts `block`, writes a pattern to one logical block, and reads it back
+/// (`docs/virtio-blk.md` section 7).
+fn virtio(boot: &Boot) -> Result<(), &'static str> {
+    let memory = allocate(1).map_err(|_| "virtio-blk could not allocate its buffer")?;
+    let slot = u16::try_from(memory).map_err(|_| "virtio-blk could not allocate its buffer")?;
+    map(memory, VIRTIO_AT).map_err(|_| "virtio-blk could not map its buffer")?;
+    let endpoint = create_endpoint(BUDGET).map_err(|_| "virtio-blk could not make an endpoint")?;
+    let capabilities = [
+        give(CONTROL_SLOT as u64, 0, CONTROL, 0),
+        give(endpoint, 1, RECEIVE, 0),
+    ];
+    let child = start(boot, "block", 0, &capabilities, PAGES).ok_or("virtio-blk did not start")?;
+    let info = virtio_call(endpoint, &Message::new(nacre_blk::op::INFO, [0; 4]), "virtio-blk info failed")?;
+    let logical = info.words[0] as u32;
+    if logical != 512 && logical != 4096 {
+        return Err("virtio-blk logical block is not 512 or 4096");
+    }
+    let bytes = logical as usize;
+    let open = Message::new(nacre_blk::op::OPEN, [1, 0, 0, 0]).with_capabilities(&[slot], false);
+    virtio_call(endpoint, &open, "virtio-blk open failed")?;
+    virtio_pattern(VIRTIO_AT, bytes);
+    core::sync::atomic::fence(core::sync::atomic::Ordering::Release);
+    virtio_call(endpoint, &Message::new(nacre_blk::op::WRITE, [1, 1, 0, 0]), "virtio-blk write failed")?;
+    virtio_call(endpoint, &Message::new(nacre_blk::op::FLUSH, [0; 4]), "virtio-blk flush failed")?;
+    virtio_zero(VIRTIO_AT, bytes);
+    virtio_call(endpoint, &Message::new(nacre_blk::op::READ, [1, 1, 0, 0]), "virtio-blk read failed")?;
+    core::sync::atomic::fence(core::sync::atomic::Ordering::Acquire);
+    if !virtio_matches(VIRTIO_AT, bytes) {
+        return Err("virtio-blk read back different bytes");
+    }
+    println!("root: virtio-blk wrote a pattern and read it back");
+    domain_end(child).map_err(|_| "virtio-blk did not end")?;
+    let give_up = clock().saturating_add(VIRTIO_PATIENCE);
+    loop {
+        let info = domain_info(child).map_err(|_| "virtio-blk did not end")?;
+        if info.state == abi::domain::state::ENDED {
+            break;
+        }
+        if clock() > give_up {
+            return Err("virtio-blk did not end");
+        }
+    }
+    for held in [child, endpoint, memory] {
+        delete(held).map_err(|_| "virtio-blk could not delete")?;
+    }
+    Ok(())
+}
+
+fn virtio_call(endpoint: u64, message: &Message, what: &'static str) -> Result<Message, &'static str> {
+    let deadline = clock().saturating_add(VIRTIO_PATIENCE);
+    match call(endpoint, message, 0, deadline) {
+        Ok(answer) if answer.label == nacre_blk::answer::OK => Ok(answer),
+        Ok(answer) if answer.label == nacre_blk::answer::TIMEOUT => Err("virtio-blk timed out"),
+        Ok(answer) if answer.label == nacre_blk::answer::READ_ONLY => Err("virtio-blk refused a write"),
+        Ok(_) => Err(what),
+        Err(_) => Err(what),
+    }
+}
+
+fn virtio_byte(index: usize) -> u8 {
+    (index as u8).wrapping_mul(3).wrapping_add(1)
+}
+
+fn virtio_pattern(at: usize, bytes: usize) {
+    for i in 0..bytes {
+        // SAFETY: `bytes` is 512 or 4096, inside the one page mapped at `at`.
+        unsafe { ((at + i) as *mut u8).write_volatile(virtio_byte(i)) }
+    }
+}
+
+fn virtio_zero(at: usize, bytes: usize) {
+    for i in 0..bytes {
+        // SAFETY: the same page as `virtio_pattern`.
+        unsafe { ((at + i) as *mut u8).write_volatile(0) }
+    }
+}
+
+fn virtio_matches(at: usize, bytes: usize) -> bool {
+    (0..bytes).all(|i| {
+        // SAFETY: the same page as `virtio_pattern`. The device wrote it.
+        unsafe { ((at + i) as *const u8).read_volatile() == virtio_byte(i) }
+    })
+}
+
 fn main(_: usize) {
     let boot = match Boot::read() {
         Ok(boot) => boot,
@@ -806,6 +896,13 @@ fn main(_: usize) {
     if !boot.image("scale").is_empty() {
         if let Err(what) = scale(&boot) {
             println!("root: WRONG, scale: {what}");
+        }
+        return;
+    }
+    // A kernel built with the `block` feature carries that image alone.
+    if !boot.image("block").is_empty() {
+        if let Err(what) = virtio(&boot) {
+            println!("root: WRONG, {what}");
         }
         return;
     }
