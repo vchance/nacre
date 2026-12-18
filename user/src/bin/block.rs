@@ -1,6 +1,6 @@
 //! One virtio-blk function (`docs/virtio-blk.md`). The test kernel's image
 //! table is full at `boot::MAX_IMAGES`, 17. The kernel built with the
-//! `block` feature carries this program alone, and the root task starts it.
+//! `block` feature carries this program and `store`, and the root task starts them.
 //!
 //! Regions `PCI_INFO` can name are checked before `PCI_CLAIM`. A missing
 //! common, notify or device region is refused without spending the function.
@@ -281,6 +281,9 @@ fn serve(
     let answer_slot = create_reply(BUDGET).map_err(|_| "virtio-blk could not make a reply")?;
     let mut session: Option<Session> = None;
     let mut gone = false;
+    let mut range_start = 0u64;
+    let mut range_blocks = info.blocks;
+    let mut range_write = !info.writes_refused;
     loop {
         let incoming = match receive(CLIENTS, answer_slot, 1, NEVER) {
             Ok(incoming) => incoming,
@@ -299,6 +302,9 @@ fn serve(
             flush: info.flush,
             open: session.is_some(),
             gone,
+            range_start,
+            range_blocks,
+            range_write,
         };
         let (label, words) = match admit(&limits, incoming.message.label, incoming.message.words) {
             Err(status) => {
@@ -349,6 +355,13 @@ fn serve(
                     false,
                     block,
                 )
+            }
+            Ok(Action::Narrow { start, blocks, write }) => {
+                drop_slot(brought);
+                range_start = start;
+                range_blocks = blocks;
+                range_write = write;
+                reply_of(Status::Ok)
             }
             Ok(Action::Flush) => {
                 drop_slot(brought);

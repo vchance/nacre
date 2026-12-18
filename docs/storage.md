@@ -25,8 +25,14 @@ read-only. Every other partition is writable. The type and the name are
 carried through and not interpreted. The EFI system partition is a
 range like any other.
 
+The program `store` is that client. The kernel built with the `block`
+feature carries it beside the driver. The test kernel's 17 images are
+unchanged. `store` reads the disk through the driver, narrows the
+session with `DERIVE`, checks a write inside the partition, and checks
+that a transfer outside it is refused. There is still no kernel object
+for a range: the driver keeps the range for its one session.
+
 ## What this note leaves out
 
-A program that calls the block service, deriving a kernel capability,
-the FAT library for that partition, and writing or repairing a table.
-The block driver still serves the whole device.
+A second client holding a different range at the same time, the FAT
+library for the EFI system partition, and writing or repairing a table.

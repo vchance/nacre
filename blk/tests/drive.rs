@@ -337,6 +337,21 @@ fn a_request_names_the_client_buffer_and_a_flush_has_none() {
 }
 
 #[test]
+fn a_derived_range_refuses_a_transfer_outside_it() {
+    let mut svc = service(LOGICAL_512, 8, modern(), 0);
+    let mut buf = vec![0u8; 512];
+    assert_eq!(svc.call(op::OPEN, [1, 0, 0, 0], &mut buf).0, answer::OK);
+    assert_eq!(svc.call(op::DERIVE, [2, 2, 1, 0], &mut buf).0, answer::OK);
+    buf.fill(0x11);
+    assert_eq!(svc.call(op::WRITE, [2, 1, 0, 0], &mut buf).0, answer::OK);
+    assert_eq!(svc.call(op::WRITE, [1, 1, 0, 0], &mut buf).0, answer::INVALID);
+    assert_eq!(svc.call(op::READ, [4, 1, 0, 0], &mut buf).0, answer::INVALID);
+    assert_eq!(svc.call(op::DERIVE, [2, 3, 1, 0], &mut buf).0, answer::INVALID);
+    assert_eq!(svc.call(op::DERIVE, [3, 1, 0, 0], &mut buf).0, answer::OK);
+    assert_eq!(svc.call(op::WRITE, [3, 1, 0, 0], &mut buf).0, answer::READ_ONLY);
+}
+
+#[test]
 fn read_only_feature_refuses_a_write() {
     let mut svc = service(LOGICAL_512, 1, modern() | RO, 0);
     svc.open().unwrap();

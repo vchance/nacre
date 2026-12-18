@@ -263,6 +263,9 @@ pub struct Service {
     /// Bytes `OPEN` named. `None` for a session opened by [`Service::open`],
     /// whose buffer is whatever slice the call passes.
     window: Option<u64>,
+    range_start: u64,
+    range_blocks: u64,
+    range_write: bool,
 }
 
 impl Service {
@@ -274,10 +277,15 @@ impl Service {
         identity: [u8; ID_BYTES],
         depth: u16,
     ) -> Result<Self, crate::admit::Refuse> {
+        let disk = Disk::new(mark, offer, storage, identity, depth)?;
+        let range_blocks = disk.blocks();
         Ok(Self {
-            disk: Disk::new(mark, offer, storage, identity, depth)?,
+            disk,
             open: false,
             window: None,
+            range_start: 0,
+            range_blocks,
+            range_write: true,
         })
     }
 
@@ -290,6 +298,9 @@ impl Service {
             flush: self.disk.negotiated.flush,
             open: self.open,
             gone: self.disk.gone,
+            range_start: self.range_start,
+            range_blocks: self.range_blocks,
+            range_write: self.range_write && !self.disk.negotiated.writes_refused(),
         }
     }
 
@@ -327,6 +338,12 @@ impl Service {
                 reply_of(self.write(block, words[1], buf, false).err().unwrap_or(Status::Ok))
             }
             Action::Flush => reply_of(self.flush().err().unwrap_or(Status::Ok)),
+            Action::Narrow { start, blocks, write } => {
+                self.range_start = start;
+                self.range_blocks = blocks;
+                self.range_write = write;
+                reply_of(Status::Ok)
+            }
         }
     }
 

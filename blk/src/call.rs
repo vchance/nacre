@@ -28,6 +28,8 @@ pub mod op {
     pub const FLUSH: u32 = 5;
     /// Not negotiated.
     pub const DISCARD: u32 = 6;
+    /// (start, count, 1 to keep write). Narrows the session's range.
+    pub const DERIVE: u32 = 7;
 }
 
 /// What an answer's label says. A medium error also names the block in word 0.
@@ -83,6 +85,12 @@ pub struct Limits {
     pub open: bool,
     /// A timeout or a lost device. Later requests answer [`Status::Gone`].
     pub gone: bool,
+    /// First logical block of the session's range. The whole device at first.
+    pub range_start: u64,
+    /// Logical blocks in the session's range.
+    pub range_blocks: u64,
+    /// Writes inside the range are admitted.
+    pub range_write: bool,
 }
 
 /// A request the device should perform. `Open` has not been applied yet.
@@ -115,6 +123,15 @@ pub enum Action {
     },
     /// A flush with no payload.
     Flush,
+    /// The session's range is now this.
+    Narrow {
+        /// First logical block.
+        start: u64,
+        /// How many.
+        blocks: u64,
+        /// Writes stay admitted.
+        write: bool,
+    },
 }
 
 /// The label and the four words of an answer.
@@ -163,7 +180,7 @@ pub fn admit(limits: &Limits, label: u32, words: [u64; 4]) -> Result<Action, Sta
             if words[2] != 0 {
                 return Err(Status::Unsupported);
             }
-            if limits.writes_refused {
+            if limits.writes_refused || !limits.range_write {
                 return Err(Status::ReadOnly);
             }
             let (sector, bytes) = transfer(limits, words[0], words[1])?;
@@ -173,7 +190,7 @@ pub fn admit(limits: &Limits, label: u32, words: [u64; 4]) -> Result<Action, Sta
             if !limits.open {
                 return Err(Status::Invalid);
             }
-            if limits.writes_refused {
+            if limits.writes_refused || !limits.range_write {
                 return Err(Status::ReadOnly);
             }
             if !limits.flush {
@@ -182,6 +199,27 @@ pub fn admit(limits: &Limits, label: u32, words: [u64; 4]) -> Result<Action, Sta
             Ok(Action::Flush)
         }
         op::DISCARD => Err(Status::Unsupported),
+        op::DERIVE => {
+            let start = words[0];
+            let count = words[1];
+            let write = words[2] != 0;
+            if count == 0 {
+                return Err(Status::Invalid);
+            }
+            if write && !limits.range_write {
+                return Err(Status::ReadOnly);
+            }
+            let Some(end) = start.checked_add(count) else {
+                return Err(Status::Invalid);
+            };
+            let Some(parent) = limits.range_start.checked_add(limits.range_blocks) else {
+                return Err(Status::Invalid);
+            };
+            if start < limits.range_start || end > parent {
+                return Err(Status::Invalid);
+            }
+            Ok(Action::Narrow { start, blocks: count, write })
+        }
         _ => Err(Status::Unsupported),
     }
 }
@@ -197,7 +235,10 @@ fn transfer(limits: &Limits, block: u64, count: u64) -> Result<(u64, u32), Statu
     if count == 0 || bytes > limits.window || bytes > MAX_TRANSFER {
         return Err(Status::Invalid);
     }
-    if block.checked_add(count).is_none_or(|end| end > limits.blocks) {
+    let Some(parent) = limits.range_start.checked_add(limits.range_blocks) else {
+        return Err(Status::Invalid);
+    };
+    if block < limits.range_start || block.checked_add(count).is_none_or(|end| end > parent) {
         return Err(Status::Invalid);
     }
     let Some(sector) = sector_of(block, limits.logical) else {

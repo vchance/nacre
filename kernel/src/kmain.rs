@@ -33,10 +33,13 @@ mod programs {
     /// root task runs it alone.
     #[cfg(feature = "scale")]
     pub const IMAGES: [(&str, &[u8]); 1] = [("scale", program!("scale"))];
-    /// The virtio-blk driver, alone (docs/virtio-blk.md). The test kernel's
-    /// seventeen images stay as they are.
+    /// The virtio-blk driver and the storage manager (docs/storage.md). The
+    /// test kernel's seventeen images stay as they are.
     #[cfg(all(feature = "block", not(any(feature = "shell", feature = "scale"))))]
-    pub const IMAGES: [(&str, &[u8]); 1] = [("block", program!("block"))];
+    pub const IMAGES: [(&str, &[u8]); 2] = [
+        ("block", program!("block")),
+        ("store", program!("store")),
+    ];
     /// The tests' programs.
     #[cfg(not(any(feature = "shell", feature = "scale", feature = "block")))]
     pub const IMAGES: [(&str, &[u8]); 17] = [

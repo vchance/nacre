@@ -12,6 +12,7 @@ font = { path = "../font" }
 loader = { path = "../loader" }
 nacre-files = { path = "../files" }
 nacre-blk = { path = "../blk" }
+nacre-store = { path = "../store" }
 nacre-fs = { path = "../fs", default-features = false }
 ring = { path = "../ring" }
 
@@ -142,5 +143,10 @@ bench = false
 
 [[bin]]
 name = "block"
+test = false
+bench = false
+
+[[bin]]
+name = "store"
 test = false
 bench = false

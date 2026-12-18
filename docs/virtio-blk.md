@@ -202,6 +202,7 @@ not switch the first program onto the ring.
 | `WRITE` 4 | block, count, 1 to ask for `FUA` | the device reads them from there |
 | `FLUSH` 5 | none | none |
 | `DISCARD` 6 | none | `UNSUPPORTED` |
+| `DERIVE` 7 | start, count, 1 to keep write | narrows the session's range. A transfer outside it is `INVALID` |
 
 An answer's label is `OK` 0, `INVALID` 1, `UNSUPPORTED` 2, `FULL` 3,
 `READ_ONLY` 4, `MEDIUM` 5 (word 0 is the logical block), `GONE` 6 or

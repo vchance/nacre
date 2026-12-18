@@ -681,6 +681,7 @@ dependencies = [
  "nacre-blk",
  "nacre-files",
  "nacre-fs",
+ "nacre-store",
  "ring",
 ]
 

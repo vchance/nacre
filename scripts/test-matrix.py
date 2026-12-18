@@ -109,10 +109,52 @@ def in_block_target(kernel):
 
 
 def make_virtio_disk():
-    """Eight mebibytes of zeros. QEMU keeps the test's writes in a snapshot."""
+    """A small GPT disk. QEMU keeps the test's writes in a snapshot."""
     os.makedirs(OUT, exist_ok=True)
     with open(DISK, "wb") as disk:
-        disk.truncate(8 << 20)
+        disk.write(virtio_gpt())
+
+
+def virtio_gpt():
+    """Eighty 512-byte sectors, one writable partition at LBA 34."""
+    block = 512
+    sectors = 80
+    entries = 128
+    table = bytearray(entries * 128)
+    struct.pack_into("<16s16sQQQ", table, 0, ESP_TYPE.bytes_le, bytes([0x22]) * 16, 34, 45, 0)
+    name = "partition".encode("utf-16-le")
+    table[56:56 + len(name)] = name
+    disk = bytearray(block * sectors)
+    disk[446 + 4] = 0xEE
+    disk[510:512] = b"\x55\xaa"
+    array_crc = binascii.crc32(table) & 0xFFFFFFFF
+    span = len(table) // block
+    backup = sectors - 1 - span
+    for mine, other, at in ((1, sectors - 1, 2), (sectors - 1, 1, backup)):
+        header = bytearray(92)
+        struct.pack_into(
+            "<8sIIIIQQQQ16sQIII",
+            header,
+            0,
+            b"EFI PART",
+            0x00010000,
+            92,
+            0,
+            0,
+            mine,
+            other,
+            34,
+            sectors - 34,
+            bytes([0x11]) * 16,
+            at,
+            entries,
+            128,
+            array_crc,
+        )
+        struct.pack_into("<I", header, 16, binascii.crc32(header) & 0xFFFFFFFF)
+        disk[mine * block:mine * block + 92] = header
+        disk[at * block:at * block + len(table)] = table
+    return disk
 
 
 ESP_TYPE = uuid.UUID("c12a7328-f81f-11d2-ba4b-00a0c93ec93b")
@@ -489,7 +531,8 @@ def check_block(text):
         problems.append(f"saw '{PANIC.search(text).group(0)}'")
     for line in (
         "block: serving",
-        "root: virtio-blk wrote a pattern and read it back",
+        "store: wrote a pattern inside the partition and read it back",
+        "store: a transfer outside the partition was refused",
         "[kernel] root exited",
         "all programs done, kernel still running",
     ):
