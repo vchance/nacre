@@ -47,8 +47,16 @@ static STOP: AtomicU64 = AtomicU64::new(0);
 static TIMER: AtomicU64 = AtomicU64::new(0);
 static COPIED: AtomicU64 = AtomicU64::new(0);
 static DONE: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+/// The lower thread blocks here so it can be created, then released. It
+/// signals `IN_WORK` after one round. The higher thread waits for that, so
+/// its samples cannot finish before any work exists. A higher thread whose
+/// sleeps return at once otherwise exits inside `thread_start`, and the
+/// lower thread then sees `STOP` (`arm-virt-4-2G`, run 50300823461).
+static GO: AtomicU64 = AtomicU64::new(0);
+static IN_WORK: AtomicU64 = AtomicU64::new(0);
 
 extern "C" fn sleeper(_: usize) -> ! {
+    let _ = crate::wait(IN_WORK.load(SeqCst));
     let timer = TIMER.load(SeqCst);
     for (k, late) in LATE.iter().enumerate() {
         let due = clock() + PERIOD_NS + STEP_NS * k as u64;
@@ -107,11 +115,16 @@ fn teardown() -> Result<(), Error> {
 }
 
 extern "C" fn worker(_: usize) -> ! {
+    let _ = crate::wait(GO.load(SeqCst));
     let give_up = clock() + PATIENCE_NS;
     while STOP.load(SeqCst) == 0 && clock() < give_up {
         note("large", large());
         note("copies", copies());
-        if ROUNDS.fetch_add(1, SeqCst) % 64 == 0 {
+        let n = ROUNDS.fetch_add(1, SeqCst);
+        if n == 0 {
+            let _ = crate::signal(IN_WORK.load(SeqCst));
+        }
+        if n % 64 == 0 {
             note("teardown", teardown());
         }
     }
@@ -140,9 +153,15 @@ fn test() -> Result<(), Error> {
     for (slot, done) in DONE.iter().zip(done) {
         slot.store(done, SeqCst);
     }
-    // The higher one first: it preempts this thread and goes to sleep.
+    let go = create_notification(BUDGET)?;
+    let in_work = create_notification(BUDGET)?;
+    GO.store(go, SeqCst);
+    IN_WORK.store(in_work, SeqCst);
+    // The higher thread blocks until the first round has happened. Releasing
+    // the lower one runs that round, which wakes the higher one.
     let high = start(0, 5, sleeper)?;
     let low = start(1, 1, worker)?;
+    crate::signal(go)?;
     for done in done {
         // Signalled through the capability that has every right.
         wait(done)?;
@@ -150,7 +169,7 @@ fn test() -> Result<(), Error> {
     // Not the stacks: a thread that has signalled it is done is still on
     // its stack until `thread_exit` (see `reserve`).
     let _ = stacks;
-    for slot in [high, low, timer, copied, done[0], done[1]] {
+    for slot in [high, low, timer, copied, done[0], done[1], go, in_work] {
         delete(slot)?;
     }
     Ok(())
