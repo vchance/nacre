@@ -72,28 +72,44 @@ impl<H: Host> Locked<'_, '_, H> {
 
     /// `PCI_INFO`: what the machine found at boot, a function a call, and for
     /// each what the rule says of it.
-    pub(super) fn pci_info(&mut self, d: usize, control: u64, index: u64, bar: u64) -> Reply {
+    pub(super) fn pci_info(
+        &mut self,
+        d: usize,
+        control: u64,
+        index: u64,
+        bar: u64,
+        which: u64,
+    ) -> Reply {
         self.device_control(d, control)?;
         let function = usize::try_from(index)
             .ok()
             .and_then(H::pci_function)
             .ok_or(status::INVALID)?;
-        let &(base, pages) = usize::try_from(bar)
-            .ok()
-            .and_then(|bar| function.bars.get(bar))
-            .ok_or(status::INVALID)?;
         let held = self.g.dma.held.iter().flatten().any(|h| h.address == function.address);
         let state = function.state | if held { quality::CLAIMED } else { 0 };
-        let (faults, _) = H::dma_faults(function.address);
+        let (bar, offset, length, last) = if which == 0 {
+            let &(base, pages) = usize::try_from(bar)
+                .ok()
+                .and_then(|bar| function.bars.get(bar))
+                .ok_or(status::INVALID)?;
+            let (faults, _) = H::dma_faults(function.address);
+            (base, pages, faults, 0)
+        } else if matches!(which, 1..=4) {
+            // A length of zero is "none", including a multiplier of zero on a
+            // notify region that does exist: that one comes back with a length.
+            H::pci_virtio(function.address, which).unwrap_or((0, 0, 0, 0))
+        } else {
+            return Err(status::INVALID);
+        };
         Ok(Some([
             status::OK,
             u64::from(function.address),
             function.ids,
             state,
-            base,
-            pages,
-            faults,
-            0,
+            bar,
+            offset,
+            length,
+            last,
         ]))
     }
 

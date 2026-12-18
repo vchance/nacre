@@ -3631,7 +3631,7 @@ impl<H: Host> Locked<'_, '_, H> {
             call::INTERRUPT_CREATE => self.interrupt_create(d, a, b, c),
             call::PORTS_CREATE => self.ports_create(d, a, b, c, args[3]),
             call::INTERRUPT_BIND => self.interrupt_bind(t, d, a, b, c),
-            call::PCI_INFO => self.pci_info(d, a, b, c),
+            call::PCI_INFO => self.pci_info(d, a, b, c, args[3]),
             call::PCI_CLAIM => self.pci_claim(d, a, b, c),
             call::DMA_CREATE => self.dma_create(d, a, b),
             call::DMA_ATTACH => self.dma_attach(d, a, b),

@@ -539,6 +539,7 @@ impl Driver {
                 args[0] = CONTROL;
                 args[1] %= 6;
                 args[2] %= 7;
+                args[3] %= 5;
             }
             call::PCI_CLAIM => {
                 args[0] = CONTROL;

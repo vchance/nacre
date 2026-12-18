@@ -286,3 +286,45 @@ pub fn virtio(
         length: size,
     })
 }
+
+fn is_which(kind: VirtioKind, which: u8) -> bool {
+    matches!(
+        (which, kind),
+        (1, VirtioKind::Common)
+            | (2, VirtioKind::Notify { .. })
+            | (3, VirtioKind::Isr)
+            | (4, VirtioKind::Device)
+    )
+}
+
+/// The first virtio structure `which` names: 1 common, 2 notify, 3 ISR,
+/// 4 device. `bars` is the byte length of each BAR, 0 when that BAR's size
+/// is not known. There is no result when the device has none of that kind,
+/// or when the first one does not fit in its BAR. A later one is not reported
+/// in its place.
+pub fn virtio_of(
+    config: &impl ConfigRead,
+    function: &Function,
+    bars: [u64; 6],
+    which: u8,
+) -> Option<VirtioCapability> {
+    if !matches!(which, 1..=4) {
+        return None;
+    }
+    for cap in capabilities(config, function) {
+        let Some(region) = virtio(config, function, cap) else {
+            continue;
+        };
+        if !is_which(region.kind, which) {
+            continue;
+        }
+        let Some(end) = region.offset.checked_add(region.length) else {
+            return None;
+        };
+        let fits = region.length > 0
+            && usize::from(region.bar) < bars.len()
+            && bars[usize::from(region.bar)] >= end;
+        return fits.then_some(region);
+    }
+    None
+}

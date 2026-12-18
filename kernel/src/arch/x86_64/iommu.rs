@@ -173,6 +173,11 @@ struct Found {
     alone: bool,
     /// Memory BARs: physical base and pages, measured when it is handed out.
     bars: [(u64, u64); 6],
+    /// The same measurement, taken before the claim so a virtio region can
+    /// be refused without spending the function. `bars` stays zero until
+    /// the claim, which is what `PCI_INFO` with `which` zero reports.
+    probed: bool,
+    probe: [(u64, u64); 6],
     claimed: bool,
     spent: bool,
     faults: u64,
@@ -456,6 +461,8 @@ pub fn init() {
                         function,
                         alone: false,
                         bars: [(0, 0); 6],
+                        probed: false,
+                        probe: [(0, 0); 6],
                         claimed: false,
                         spent: false,
                         faults: 0,
@@ -786,6 +793,34 @@ pub fn report(counts: Counts) {
     }
 }
 
+/// Memory BARs as `(base, pages)`. The screen's are left unmeasured: sizing
+/// writes the BAR registers (`pci::size_bars`).
+fn measure_bars(state: &mut State, found: &Found) -> [(u64, u64); 6] {
+    let mut bars = [(0, 0); 6];
+    let Some(mut space) = state.ecam else {
+        return bars;
+    };
+    let shown = screen::extent().map(|(start, _)| start as u64);
+    let unmeasured = pci::read_bars(&space, &found.function);
+    let screen = unmeasured.iter().flatten().any(|bar| {
+        shown.is_some_and(|shown| shown >= bar.address && shown - bar.address < 1 << 28)
+    });
+    let measured = if screen {
+        unmeasured
+    } else {
+        pci::size_bars(&mut space, &found.function)
+    };
+    for (slot, bar) in bars.iter_mut().zip(measured) {
+        let Some(bar) = bar else { continue };
+        let memory = !matches!(bar.kind, pci::BarKind::Io);
+        let size = bar.size.unwrap_or(0);
+        if memory && bar.address != 0 && bar.address % 4096 == 0 && size % 4096 == 0 {
+            *slot = (bar.address, size / 4096);
+        }
+    }
+    bars
+}
+
 impl DmaHost for Hw {
     fn pci_function(index: usize) -> Option<Function> {
         let state = STATE.lock();
@@ -800,6 +835,37 @@ impl DmaHost for Hw {
             state: state.mark(found),
             bars: found.bars,
         })
+    }
+
+    fn pci_virtio(address: u32, which: u64) -> Option<(u64, u64, u64, u64)> {
+        let which = u8::try_from(which).ok()?;
+        let mut state = STATE.lock();
+        let index = state.index(address)?;
+        let found = state.functions[index]?;
+        let bars = if found.claimed {
+            found.bars
+        } else if found.probed {
+            found.probe
+        } else {
+            let bars = measure_bars(&mut state, &found);
+            if let Some(slot) = state.functions[index].as_mut() {
+                slot.probed = true;
+                slot.probe = bars;
+            }
+            bars
+        };
+        let found = state.functions[index]?;
+        let space = state.ecam?;
+        let mut bytes = [0; 6];
+        for (slot, (_, pages)) in bytes.iter_mut().zip(bars) {
+            *slot = pages.saturating_mul(4096);
+        }
+        let region = pci::virtio_of(&space, &found.function, bytes, which)?;
+        let multiplier = match region.kind {
+            pci::VirtioKind::Notify { multiplier } => u64::from(multiplier),
+            _ => 0,
+        };
+        Some((u64::from(region.bar), region.offset, region.length, multiplier))
     }
 
     fn pci_quality(address: u32) -> Result<u64, u64> {
@@ -823,30 +889,7 @@ impl DmaHost for Hw {
         let trusted = matches!(state.verdict(&found), Verdict::Trusted);
         // A confined function masters the bus only once it is attached.
         state.set_command(at, 0, 4);
-        let mut bars = [(0, 0); 6];
-        if let Some(mut space) = state.ecam {
-            // Its BARs are measured now, when nothing else uses it: never
-            // those of the screen the kernel may be printing to, which are
-            // then reported without a size and cannot be asked for.
-            let shown = screen::extent().map(|(start, _)| start as u64);
-            let unmeasured = pci::read_bars(&space, &found.function);
-            let screen = unmeasured.iter().flatten().any(|bar| {
-                shown.is_some_and(|shown| shown >= bar.address && shown - bar.address < 1 << 28)
-            });
-            let measured = if screen {
-                unmeasured
-            } else {
-                pci::size_bars(&mut space, &found.function)
-            };
-            for (slot, bar) in bars.iter_mut().zip(measured) {
-                let Some(bar) = bar else { continue };
-                let memory = !matches!(bar.kind, pci::BarKind::Io);
-                let size = bar.size.unwrap_or(0);
-                if memory && bar.address != 0 && bar.address % 4096 == 0 && size % 4096 == 0 {
-                    *slot = (bar.address, size / 4096);
-                }
-            }
-        }
+        let bars = measure_bars(&mut state, &found);
         // Its registers answer from here on; a trusted function may master
         // the bus at once, since nothing would stop it anyway.
         state.set_command(at, if trusted { 2 | 4 } else { 2 }, 0);

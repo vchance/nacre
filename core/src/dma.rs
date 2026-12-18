@@ -79,6 +79,14 @@ pub trait DmaHost: Arch {
     /// No program holds the function any more: it may not master the bus,
     /// and its BARs are given out no longer.
     fn pci_released(_address: u32) {}
+    /// The virtio structure `which` names on the function at `address`:
+    /// 1 common, 2 notify, 3 ISR, 4 device. The words are its BAR number,
+    /// its offset, its length, and the notify multiplier (zero otherwise).
+    /// `None` when it has none, or the first of that kind does not fit its
+    /// BAR. The default is a machine with no virtio device.
+    fn pci_virtio(_address: u32, _which: u64) -> Option<(u64, u64, u64, u64)> {
+        None
+    }
 
     /// How many levels the tables the IOMMU walks have: 3 or 4.
     fn dma_levels() -> usize {

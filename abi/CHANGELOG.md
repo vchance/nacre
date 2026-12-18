@@ -7,6 +7,20 @@ meaning of an argument, a result or a status bumps the major version; one that
 adds a call or a feature bit bumps the minor version. `call::VERSION` reports
 both. Call numbers are never reused.
 
+## 3.7 (2026-12-18): where a virtio structure sits
+
+`docs/virtio-blk.md` is still a proposal. This is the one kernel change it
+names, recorded so a program can find the registers before it claims the
+function. Callers that pass zero are unchanged, and the major version is not.
+
+- `PCI_INFO` reads a fourth word, `which`. Zero is the BAR answer of 3.6.
+  1, 2, 3 and 4 ask for the virtio common, notify, ISR and device structure.
+  The last four result words are then the BAR number, the offset, the length,
+  and the notify multiplier (zero for the other three). A length of zero means
+  there is none, or the first of that kind does not fit its BAR. Anything
+  else in `which` is `INVALID`. The call does not require the claim.
+- `feature::VIRTIO` (bit 12). `VERSION` answers 3.7 and features `0x1fff`.
+
 ## 3.6, a note (2026-12-17): seventeen images
 
 `boot::MAX_IMAGES` is 17, from 16 (owner, 2026-12-17): the test kernel

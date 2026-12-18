@@ -49,10 +49,10 @@ or whose region does not fit the BAR the capability names, answers
 reports the first. PCI-config, shared-memory and vendor capabilities
 are not reported.
 
-Reporting them is a feature bit, so the minor version becomes 3.7 when
-it is built. Callers that pass zero do not change, and the major
-version does not. The bit is unset until the report exists. The local
-spike passes zero.
+Reporting them is a feature bit, `feature::VIRTIO`, and the minor version
+is 3.7 where the report exists. Callers that pass zero do not change,
+and the major version does not. The note is still a proposal. The
+program asks for the common region and does not claim the function.
 
 `docs/iommu.md` section 6 says the kernel hands out a virtio function
 only if the device offers `VIRTIO_F_ACCESS_PLATFORM`. That check is not
@@ -205,7 +205,7 @@ ciphertext, and this note does not add encryption.
 
 ## 7. Tests, when a program exists
 
-Not run, because there is no program.
+The program is built and not embedded. The matrix line below is not run.
 
 - Host tests against a fake device in memory: a read and a write of
   512 and of 4096; a flush that is ordered after the writes it covers; a

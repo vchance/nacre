@@ -53,6 +53,8 @@ pub struct Iommu {
     /// (`needs_sync`): it reads such a table as it was.
     pub needs_sync: bool,
     pub synced: usize,
+    /// `(address, which, bar, offset, length, multiplier)` a test installed.
+    pub regions: Vec<(u32, u64, u64, u64, u64, u64)>,
 }
 
 impl Iommu {
@@ -69,6 +71,7 @@ impl Iommu {
             spent: BTreeSet::new(),
             needs_sync: false,
             synced: 0,
+            regions: Vec::new(),
         }
     }
 }
@@ -80,6 +83,11 @@ thread_local! {
 /// A new machine: no functions, a working IOMMU of three levels.
 pub fn reset() {
     IOMMU.with(|iommu| *iommu.borrow_mut() = Iommu::new());
+}
+
+/// The function at `address` answers `PCI_INFO` for virtio structure `which`.
+pub fn set_virtio(address: u32, which: u64, bar: u64, offset: u64, length: u64, multiplier: u64) {
+    with(|iommu| iommu.regions.push((address, which, bar, offset, length, multiplier)));
 }
 
 /// Looks at or changes the machine's IOMMU.
@@ -200,6 +208,16 @@ impl DmaHost for Fake {
                 iommu.mastering.insert(address);
             }
         });
+    }
+
+    fn pci_virtio(address: u32, which: u64) -> Option<(u64, u64, u64, u64)> {
+        with(|iommu| {
+            iommu
+                .regions
+                .iter()
+                .find(|region| region.0 == address && region.1 == which)
+                .map(|region| (region.2, region.3, region.4, region.5))
+        })
     }
 
     fn pci_released(address: u32) {

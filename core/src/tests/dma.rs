@@ -141,6 +141,25 @@ fn functions_are_listed_with_what_the_rule_says_of_them() {
 }
 
 #[test]
+fn pci_info_names_a_virtio_region_without_a_claim() {
+    let mut w = world();
+    fake_dma::set_virtio(EDU, 2, 4, 0x3000, 0x1000, 4);
+    w.rig.call8(w.p, call::PCI_INFO, [CONTROL, 0, 9, 2, 0, 0, 0, 0]);
+    let notify = w.rig.answer(w.p);
+    assert_eq!(notify[0], status::OK);
+    assert_eq!(notify[1], u64::from(EDU));
+    assert_eq!(notify[3] & quality::CLAIMED, 0);
+    assert_eq!(notify[4..], [4, 0x3000, 0x1000, 4]);
+    // No common structure was installed. A multiplier of zero is not how
+    // that is said: the length is zero.
+    w.rig.call8(w.p, call::PCI_INFO, [CONTROL, 0, 0, 1, 0, 0, 0, 0]);
+    assert_eq!(w.rig.answer(w.p)[4..], [0, 0, 0, 0]);
+    w.refused(call::PCI_INFO, [CONTROL, 0, 0, 5], status::INVALID);
+    // `which` zero still rejects a BAR number.
+    w.refused(call::PCI_INFO, [CONTROL, 0, 6, 0], status::INVALID);
+}
+
+#[test]
 fn a_function_is_handed_out_as_the_rule_says_marked_and_once() {
     let mut w = world();
     let slot = w.free_slot();

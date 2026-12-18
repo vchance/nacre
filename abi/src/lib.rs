@@ -426,9 +426,20 @@ pub mod call {
     // `super::dma`), version 3.3. The numbers begin at 48: 43 to 47 were
     // left for calls added at the same time (43 and 44, above).
 
-    /// (control, index, bar) -> address, ids, state, base, pages, faults:
-    /// the `index`-th PCI function the kernel found at boot (`INVALID` past
-    /// the last), for the holder of the device control capability. `address`
+    /// (control, index, bar, which) -> address, ids, state, and then either a
+    /// BAR or a virtio region. `which` zero is the answer every caller passed
+    /// before version 3.7, and it is unchanged: address, ids, state, base,
+    /// pages, faults. `which` 1, 2, 3 or 4 asks for the virtio common, notify,
+    /// ISR or device structure. Those four result words are then its BAR
+    /// number, its offset, its length, and (for notify) the multiplier
+    /// `queue_notify_off` is multiplied by; the other three leave that word
+    /// zero. A length of zero means the function has no structure of that
+    /// kind, or the first one does not fit in the BAR it names. The region
+    /// does not require the claim. A `which` outside 0 to 4 is `INVALID`.
+    ///
+    /// With `which` zero: the `index`-th PCI function the kernel found at boot
+    /// (`INVALID` past the last), for the holder of the device control
+    /// capability. `address`
     /// is `segment << 16 | bus << 8 | device << 3 | function`; `ids` is the
     /// vendor (16 bits), the device (16), the class code (24) and the
     /// revision (8), from the low bits up; `state` is `dma::quality` bits and,
@@ -678,7 +689,7 @@ pub mod sched {
 /// The ABI version this interface describes. The kernel reports it with
 /// `call::VERSION`.
 pub const VERSION_MAJOR: u64 = 3;
-pub const VERSION_MINOR: u64 = 6;
+pub const VERSION_MINOR: u64 = 7;
 
 /// The most pages one memory object has (`call::ALLOCATE`): 509 GiB, what a
 /// tree of three levels of page lists holds. More than any machine's budget
@@ -741,6 +752,9 @@ pub mod feature {
     /// Unmap notices and recoverable faults: the notification and bits of
     /// `MAP`, and `RECOVER` (call 56).
     pub const RECOVERY: u64 = 2048;
+    /// `PCI_INFO`'s fourth word names a virtio structure (`docs/virtio-blk.md`,
+    /// still a proposal). Callers that pass zero are unchanged.
+    pub const VIRTIO: u64 = 4096;
     /// Every feature this kernel has.
     pub const ALL: u64 = THREADS
         | DOMAINS
@@ -753,7 +767,8 @@ pub mod feature {
         | DMA
         | BUDGETS
         | ADMISSION
-        | RECOVERY;
+        | RECOVERY
+        | VIRTIO;
 }
 
 /// What `CREATE` makes. Threads and domains are not here: they are made by

@@ -1006,6 +1006,37 @@ pub fn pci_info(control: u64, index: usize, bar: usize) -> Result<Option<PciFunc
     }))
 }
 
+/// Where a virtio structure sits in a BAR. `which` is 1 common, 2 notify,
+/// 3 ISR or 4 device. `None` past the last function. A length of zero means
+/// the function has no such structure. This does not claim the function.
+pub struct VirtioRegion {
+    /// The BAR number the capability names.
+    pub bar: u8,
+    /// Byte offset of the structure in that BAR.
+    pub offset: u64,
+    /// Byte length. Zero means there is no usable structure of this kind.
+    pub length: u64,
+    /// The notify multiplier, or zero when `which` is not notify.
+    pub multiplier: u64,
+}
+
+/// The virtio structure `which` names on the `index`-th function, asked with
+/// the device control in `control`.
+pub fn pci_virtio(control: u64, index: usize, which: u64) -> Result<Option<VirtioRegion>, Error> {
+    let [status, _, _, _, bar, offset, length, multiplier] =
+        syscall8(call::PCI_INFO, [control, index as u64, 0, which, 0, 0, 0, 0]);
+    if status == abi::status::INVALID {
+        return Ok(None);
+    }
+    check(status)?;
+    Ok(Some(VirtioRegion {
+        bar: bar as u8,
+        offset,
+        length,
+        multiplier,
+    }))
+}
+
 /// Takes the PCI function at `address`: returns the slot of its capability
 /// and the mark on it (`abi::dma::quality`). **Read the mark**: `TRUSTED`
 /// means nothing confines the device, and `WEAKER` that nothing confines the

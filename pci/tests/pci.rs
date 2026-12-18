@@ -462,6 +462,37 @@ fn virtio_capabilities() {
     assert_eq!(virtio(&f, &other, cap_at(9, 0x60)), None);
 }
 
+#[test]
+fn virtio_of_reports_the_first_region_and_stops_when_it_does_not_fit() {
+    let mut f = Fake::default();
+    let a = at(0, 0, 0);
+    f.endpoint(a);
+    f.list(a, &[(0x40, 9), (0x60, 9)]);
+    f.or(a, 0x40, 0x0214_0000);
+    f.set(a, 0x44, 4);
+    f.set(a, 0x48, 0x3000);
+    f.set(a, 0x4c, 0x1000);
+    f.set(a, 0x50, 4);
+    f.or(a, 0x60, 0x0110_0000);
+    f.set(a, 0x64, 0);
+    f.set(a, 0x68, 0x20);
+    f.set(a, 0x6c, 0x38);
+    let function = one(&f, a);
+    let bars = [0x1000, 0, 0, 0, 0x4000, 0];
+    let notify = virtio_of(&f, &function, bars, 2).unwrap();
+    assert_eq!(
+        (notify.bar, notify.offset, notify.length),
+        (4, 0x3000, 0x1000)
+    );
+    assert!(matches!(notify.kind, VirtioKind::Notify { multiplier: 4 }));
+    let common = virtio_of(&f, &function, bars, 1).unwrap();
+    assert_eq!((common.bar, common.offset, common.length), (0, 0x20, 0x38));
+    assert!(virtio_of(&f, &function, bars, 3).is_none());
+    // The first notify no longer fits. The common region is not offered
+    // in its place, and a second notify is not consulted.
+    assert!(virtio_of(&f, &function, [0; 6], 2).is_none());
+}
+
 /// A flattened device tree from a list of nodes.
 #[derive(Default)]
 struct Tree {

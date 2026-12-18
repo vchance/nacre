@@ -4,14 +4,14 @@
 //! needs (`abi/CHANGELOG.md`).
 //!
 //! What `PCI_INFO` can answer is decided here, before `PCI_CLAIM`. The
-//! common configuration lives in a BAR, and the kernel measures BAR
-//! addresses only as it hands the function out, so the feature bits are
-//! not visible until then.
+//! common configuration is located and the function is not claimed: the
+//! feature bits live in that configuration, which this program does not
+//! program.
 #![no_std]
 #![no_main]
 
 use nacre_blk::{decide, BeforeClaim, Refuse};
-use user::{pci_info, println};
+use user::{pci_info, pci_virtio, println};
 
 user::program!(main);
 
@@ -39,9 +39,14 @@ fn scan() -> Result<&'static str, &'static str> {
             BeforeClaim::Refuse(Refuse::NotBlock) => index += 1,
             BeforeClaim::Refuse(_) => return Err("virtio-blk was refused before it was claimed"),
             BeforeClaim::Proceed(_) => {
-                return Ok(
-                    "virtio-blk may be claimed; its registers are in a BAR the kernel does not locate",
-                );
+                let Some(region) = pci_virtio(CONTROL, index, 1).map_err(|_| "no device control")?
+                else {
+                    return Err("virtio-blk was refused before it was claimed");
+                };
+                if region.length == 0 {
+                    return Err("virtio-blk has no common configuration in a BAR");
+                }
+                return Ok("virtio-blk may be claimed; its common configuration is located");
             }
         }
     }
