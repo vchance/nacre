@@ -2,10 +2,11 @@
 
 Status: **proposal**. Not accepted. `CONTRIBUTING.md` requires a hostile
 read by someone who did not write it before this driver merges as the
-protocol. No program in this tree claims a virtio function. This note
-does not add one. Its one kernel change is that `PCI_INFO` reports
-where a virtio capability sits in a BAR. It does not change the PCI
-crate's parser, the IOMMU, or `boot::MAX_IMAGES`.
+protocol. The program `block` claims one function and brings up queue 0.
+It is built and not embedded, so this note adds no machine. Its one
+kernel change is that `PCI_INFO` reports where a virtio capability sits
+in a BAR. It does not change the PCI crate's parser, the IOMMU, or
+`boot::MAX_IMAGES`.
 
 This is the first slice of stage F4 in `docs/filesystem.md`: the block
 service for one `virtio-blk-pci` function, speaking the contract in that
@@ -52,7 +53,11 @@ are not reported.
 Reporting them is a feature bit, `feature::VIRTIO`, and the minor version
 is 3.7 where the report exists. Callers that pass zero do not change,
 and the major version does not. The note is still a proposal. The
-program asks for the common region and does not claim the function.
+program asks for the common, notify and device regions before it claims.
+A missing region, or one that is not 4-byte aligned, is refused without
+spending the function. The claim then maps the common and device BARs
+and brings up queue 0. It does not bind an interrupt, and it does not
+kick the queue.
 
 `docs/iommu.md` section 6 says the kernel hands out a virtio function
 only if the device offers `VIRTIO_F_ACCESS_PLATFORM`. That check is not

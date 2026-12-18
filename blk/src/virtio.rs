@@ -93,6 +93,81 @@ pub fn sector_of(block: u64, logical: u32) -> Option<u64> {
     block.checked_mul(per)
 }
 
+/// Byte offset of `blk_size` in `virtio_blk_config` (virtio 1.2, section 5.2).
+pub const BLK_SIZE_AT: usize = 20;
+/// Byte offset of `writeback` in `virtio_blk_config`.
+pub const WRITEBACK_AT: usize = 32;
+
+/// Entries this driver asks for when the device offers at least this many.
+pub const QUEUE_WANT: u16 = 8;
+
+/// One split virtqueue (virtio 1.2, section 2.7). The addresses are byte
+/// offsets from a 16-byte-aligned base. The used ring is padded to 4 bytes.
+/// The sizes are the specification's: available is `6 + 2 * size` (it
+/// includes the used-event field) and used is `6 + 8 * size`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Virtqueue {
+    /// Bytes the three parts occupy, including the pad before the used ring.
+    pub bytes: usize,
+    /// Descriptor table.
+    pub desc: u64,
+    /// Available ring (the driver area).
+    pub driver: u64,
+    /// Used ring (the device area).
+    pub device: u64,
+}
+
+/// The queue size to ask for: `min(max, 8)`, when that is a non-zero power
+/// of two. `None` when the device offers nothing this driver can program.
+pub fn queue_size(max: u16) -> Option<u16> {
+    let size = max.min(QUEUE_WANT);
+    if size == 0 || !size.is_power_of_two() {
+        None
+    } else {
+        Some(size)
+    }
+}
+
+/// Offsets of one split virtqueue. `None` when `size` is zero or not a
+/// power of two.
+pub fn virtqueue(size: u16) -> Option<Virtqueue> {
+    if size == 0 || !size.is_power_of_two() {
+        return None;
+    }
+    let n = usize::from(size);
+    let driver = 16 * n;
+    let avail = 6 + 2 * n;
+    let device = (driver + avail + 3) & !3;
+    let used = 6 + 8 * n;
+    Some(Virtqueue {
+        bytes: device + used,
+        desc: 0,
+        driver: driver as u64,
+        device: device as u64,
+    })
+}
+
+/// Logical block and writeback byte from the device configuration.
+///
+/// `features` are what the device offered. A field it did not offer is not
+/// read: the logical size is then 0, which [`crate::features_of`] reads as
+/// 512, and the writeback byte is 0. `None` when an offered field does not
+/// fit in `config`.
+pub fn device_config(features: u64, config: &[u8]) -> Option<(u32, u8)> {
+    let logical = if features & BLK_SIZE == 0 {
+        0
+    } else {
+        let at = config.get(BLK_SIZE_AT..BLK_SIZE_AT + 4)?;
+        u32::from_le_bytes([at[0], at[1], at[2], at[3]])
+    };
+    let writeback = if features & CONFIG_WCE == 0 {
+        0
+    } else {
+        *config.get(WRITEBACK_AT)?
+    };
+    Some((logical, writeback))
+}
+
 /// One split-queue descriptor, 16 bytes, little-endian.
 pub fn descriptor(addr: u64, len: u32, flags: u16, next: u16) -> [u8; 16] {
     let mut bytes = [0; 16];

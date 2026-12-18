@@ -1,9 +1,9 @@
 //! Host tests from `docs/virtio-blk.md` section 7. The device is not QEMU.
 
 use nacre_blk::{
-    bring_up, decide, features_of, header, sector_of, Bar, BeforeClaim, Mark, Offer, Queue, Refuse,
-    Service, Status, ACCESS_PLATFORM, BLK_SIZE, CONFIG_WCE, FLUSH, LOGICAL_4K, LOGICAL_512, RO,
-    VERSION_1,
+    bring_up, decide, device_config, fail, features_of, header, max_queue, offered_features,
+    queue_size, sector_of, virtqueue, Bar, BeforeClaim, Mark, Offer, Queue, Refuse, Service,
+    Status, ACCESS_PLATFORM, BLK_SIZE, CONFIG_WCE, FLUSH, LOGICAL_4K, LOGICAL_512, RO, VERSION_1,
 };
 
 fn offer(features: u64, logical: u32, writeback: u8) -> Offer {
@@ -161,6 +161,46 @@ fn the_queue_becomes_ready_or_the_device_is_refused() {
     let err = bring_up(&mut big, Mark::Confined, offer(0, 8192, 0), queue);
     assert_eq!(err, Err(Refuse::BlockSize));
     assert!(!big.queue_enabled());
+}
+
+#[test]
+fn a_queue_layout_matches_the_split_virtqueue_and_the_config_fields() {
+    let size = 8u16;
+    let layout = virtqueue(size).unwrap();
+    assert_eq!(layout.desc, 0);
+    assert_eq!(layout.driver, 128);
+    assert_eq!((layout.driver as usize) + (6 + 2 * usize::from(size)), 150);
+    assert_eq!(layout.device, 152);
+    assert_eq!(layout.bytes, 152 + 6 + 8 * usize::from(size));
+    let base = 0x1000u64;
+    assert_eq!((base + layout.desc) % 16, 0);
+    assert_eq!((base + layout.driver) % 2, 0);
+    assert_eq!((base + layout.device) % 4, 0);
+    assert!(virtqueue(0).is_none());
+    assert!(virtqueue(3).is_none());
+    assert!(virtqueue(1).is_some());
+    assert_eq!(queue_size(64), Some(8));
+    assert_eq!(queue_size(4), Some(4));
+    assert_eq!(queue_size(1), Some(1));
+    assert_eq!(queue_size(6), None);
+    assert_eq!(queue_size(0), None);
+
+    let mut config = [0u8; 33];
+    config[20..24].copy_from_slice(&4096u32.to_le_bytes());
+    config[32] = 1;
+    assert_eq!(device_config(0, &[]), Some((0, 0)));
+    assert_eq!(device_config(BLK_SIZE, &config[..23]), None);
+    assert_eq!(device_config(BLK_SIZE, &config[..24]), Some((4096, 0)));
+    assert_eq!(device_config(BLK_SIZE | CONFIG_WCE, &config), Some((4096, 1)));
+    assert_eq!(device_config(CONFIG_WCE, &config[..32]), None);
+
+    let features = VERSION_1 | ACCESS_PLATFORM | BLK_SIZE;
+    let mut bar = Bar::new(features, 16);
+    assert_eq!(offered_features(&mut bar), features);
+    assert_eq!(max_queue(&mut bar), 16);
+    fail(&mut bar);
+    assert_eq!(bar.status(), 128);
+    assert!(!bar.queue_enabled());
 }
 
 #[test]

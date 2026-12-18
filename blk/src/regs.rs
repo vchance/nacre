@@ -105,6 +105,22 @@ fn read_features(bar: &mut impl Regs) -> u64 {
     u64::from(low) | u64::from(high) << 32
 }
 
+/// Both halves of the device feature bits. Does not change the status.
+pub fn offered_features(bar: &mut impl Regs) -> u64 {
+    read_features(bar)
+}
+
+/// The largest queue 0 the device offers, before the driver writes a size.
+pub fn max_queue(bar: &mut impl Regs) -> u16 {
+    bar.write16(QUEUE_SELECT, 0);
+    bar.read16(QUEUE_SIZE)
+}
+
+/// The driver gives up. The status becomes `FAILED` and nothing else is written.
+pub fn fail(bar: &mut impl Regs) {
+    bar.write8(DEVICE_STATUS, FAILED);
+}
+
 /// A common-configuration region that behaves as a device: feature reads
 /// follow the select, `FEATURES_OK` sticks only for a subset, and the queue
 /// enables only after its size and three addresses are written.
