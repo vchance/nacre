@@ -50,6 +50,10 @@ fn main(argument: usize) {
             Ok(()) => {}
             Err(error) => println!("files: WRONG, the data partition client failed: {error:?}"),
         },
+        wiring::ROLE_REREAD => match reread() {
+            Ok(()) => {}
+            Err(error) => println!("files: WRONG, the second start failed: {error:?}"),
+        },
         wiring::ROLE_TEST => match test() {
             Ok(()) => println!("filetest: done"),
             Err(error) => println!("filetest: WRONG, a request failed: {error:?}"),
@@ -320,7 +324,7 @@ fn serve_disk() -> Error {
         Err(error) => return error,
     };
     let blocks = device.fs_blocks;
-    match run_service(device, blocks, "on the data partition") {
+    match run_service_again(device, blocks, "on the data partition", true) {
         Ok(never) => match never {},
         Err(error) => error,
     }
@@ -336,6 +340,17 @@ fn run_service<D: BlockDevice + Clone>(
     device: D,
     blocks: u64,
     place: &str,
+) -> Result<core::convert::Infallible, Error> {
+    run_service_again(device, blocks, place, false)
+}
+
+/// As [`run_service`], but when `reuse` is set, opens a pool that is already
+/// on the device and formats only when there is none.
+fn run_service_again<D: BlockDevice + Clone>(
+    device: D,
+    blocks: u64,
+    place: &str,
+    reuse: bool,
 ) -> Result<core::convert::Infallible, Error> {
     // Before any thread but this one, and nothing else calls `recover`.
     guarded::arm()?;
@@ -365,7 +380,20 @@ fn run_service<D: BlockDevice + Clone>(
         stamp: now(boot).stamp,
         version: 1,
     };
-    let fs = match Fs::format(device, options) {
+    let opened = reuse && match Fs::open(device.clone(), nacre_fs::OpenOptions::default()) {
+        Ok(_) => true,
+        Err(nacre_fs::Error::NotFormatted) => false,
+        Err(error) => {
+            println!("files: WRONG, could not open the pool: {error:?}");
+            return Err(Error::Invalid);
+        }
+    };
+    let fs = if opened {
+        Fs::open(device, nacre_fs::OpenOptions::default())
+    } else {
+        Fs::format(device, options)
+    };
+    let fs = match fs {
         Ok(fs) => fs,
         Err(error) => {
             println!("files: WRONG, could not make the pool: {error:?}");
@@ -374,7 +402,8 @@ fn run_service<D: BlockDevice + Clone>(
     };
     let mut service = Service::new(fs, Config::F3);
     let mut private = vec![0u8; BUFFER];
-    println!("files: serving a pool of {} KiB {place}, {SESSIONS} sessions at most", blocks * 4);
+    let verb = if opened { "opened" } else { "serving" };
+    println!("files: {verb} a pool of {} KiB {place}, {SESSIONS} sessions at most", blocks * 4);
     loop {
         // Before waiting, and so before a request that is already queued.
         // `request` ticks again with the clock it is given. A client that
@@ -518,6 +547,14 @@ fn note() -> Result<(), &'static str> {
     let file = session.create(proto::ROOT_HANDLE, txn, "note", kind::FILE, 0, false).map_err(|_| "could not create")?;
     session.write(file, txn, 0, b"nacre", true).map_err(|_| "could not write")?;
     session.commit(txn, true).map_err(|_| "could not commit")?;
+    println!("files: wrote nacre on the data partition");
+    Ok(())
+}
+
+fn reread() -> Result<(), &'static str> {
+    use user::files::Session;
+    let mut session = Session::open(wiring::SERVICE).map_err(|_| "could not open a session")?;
+    let file = session.lookup(proto::ROOT_HANDLE, 0, "note").map_err(|_| "note is not on the partition")?;
     let mut buf = [0u8; 8];
     let n = session.read(file, 0, 0, &mut buf).map_err(|_| "could not read")?;
     if &buf[..n] != b"nacre" {

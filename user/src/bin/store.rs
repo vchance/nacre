@@ -91,6 +91,8 @@ fn run() -> Result<(), &'static str> {
 struct Session {
     at: usize,
     range: Range,
+    /// The buffer capability. A later open of this partition drops it.
+    slot: u64,
 }
 
 fn serve(ranges: &[Range], logical: usize) -> Result<(), &'static str> {
@@ -149,21 +151,20 @@ fn open_client(
     pages: u64,
     index: usize,
 ) -> (u32, [u64; 4]) {
-    if session.is_some() {
-        drop_slot(brought);
-        return (answer::FULL, [0; 4]);
-    }
     let slot = u64::from(brought);
     if brought == NO_SLOT || extra != NO_SLOT || pages != 1 {
         drop_slot(brought);
         return (answer::INVALID, [0; 4]);
+    }
+    if let Some(old) = session.take() {
+        let _ = delete(old.slot);
     }
     let at = 0x4000_e000_0000 + index * 0x20_0000;
     if map(slot, at).is_err() {
         let _ = delete(slot);
         return (answer::INVALID, [0; 4]);
     }
-    *session = Some(Session { at, range });
+    *session = Some(Session { at, range, slot });
     (answer::OK, [0; 4])
 }
 

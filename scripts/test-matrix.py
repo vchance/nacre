@@ -608,6 +608,8 @@ def check_block(text):
         "store: serving 2 partitions",
         "esp: the boot file is unchanged and the other copy is installed",
         "files: serving a pool of 1024 KiB on the data partition",
+        "files: wrote nacre on the data partition",
+        "files: opened a pool of 1024 KiB on the data partition",
         "files: read nacre back from the data partition",
         "[kernel] root exited",
         "all programs done, kernel still running",

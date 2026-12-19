@@ -823,10 +823,23 @@ fn virtio(boot: &Boot) -> Result<(), &'static str> {
     wait_ended(esp, "the EFI updater did not end")?;
     wait_ended(note, "the data partition client did not end")?;
     domain_end(files).map_err(|_| "the file service did not end")?;
+    wait_ended(files, "the file service did not end")?;
+    let files = start(boot, "files", wiring::ROLE_DISK_SERVICE as u64, &service, FILES_PAGES)
+        .ok_or("the file service did not start again")?;
+    let reread = start(
+        boot,
+        "files",
+        wiring::ROLE_REREAD as u64,
+        &[give(grants, wiring::SERVICE, SEND | GRANT, FILES_GRANT)],
+        PAGES,
+    )
+    .ok_or("the second reader did not start")?;
+    wait_ended(reread, "the second reader did not end")?;
+    domain_end(files).map_err(|_| "the file service did not end")?;
     domain_end(store).map_err(|_| "storage manager did not end")?;
     domain_end(block).map_err(|_| "virtio-blk did not end")?;
     wait_ended(block, "virtio-blk did not end")?;
-    for held in [esp, note, files, store, block, driver_ep, client_ep, files_ep, esp_cap, data_cap, grants] {
+    for held in [esp, note, reread, files, store, block, driver_ep, client_ep, files_ep, esp_cap, data_cap, grants] {
         delete(held).map_err(|_| "virtio-blk could not delete")?;
     }
     Ok(())

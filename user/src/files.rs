@@ -43,6 +43,8 @@ pub mod wiring {
     pub const ROLE_NOTE: usize = 4;
     /// The service, on the data partition instead of a pool in memory.
     pub const ROLE_DISK_SERVICE: usize = 5;
+    /// Reads `note` and does not write. The pool must already be there.
+    pub const ROLE_REREAD: usize = 6;
 }
 
 /// Where sessions' buffers are mapped: one megabyte of addresses each.
