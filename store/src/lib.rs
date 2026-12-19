@@ -97,6 +97,13 @@ pub fn derive(parent: Range, start: u64, blocks: u64, write: bool) -> Result<Ran
     Ok(Range { start, blocks, write })
 }
 
+/// `relative` is a block within `range`. Returns that block on the whole device.
+pub fn place(range: Range, relative: u64, count: u64, write: bool) -> Result<u64, Error> {
+    let at = range.start.checked_add(relative).ok_or(Error::Empty)?;
+    admit(range, at, count, write)?;
+    Ok(at)
+}
+
 /// Whether `count` logical blocks at `at` may proceed.
 pub fn admit(range: Range, at: u64, count: u64, write: bool) -> Result<(), Error> {
     if count == 0 {

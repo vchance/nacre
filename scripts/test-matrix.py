@@ -116,14 +116,25 @@ def make_virtio_disk():
 
 
 def virtio_gpt():
-    """Eighty 512-byte sectors, one writable partition at LBA 34."""
+    """Eighty 512-byte sectors and two writable partitions, at LBA 34 and 40."""
     block = 512
     sectors = 80
     entries = 128
     table = bytearray(entries * 128)
-    struct.pack_into("<16s16sQQQ", table, 0, ESP_TYPE.bytes_le, bytes([0x22]) * 16, 34, 45, 0)
-    name = "partition".encode("utf-16-le")
-    table[56:56 + len(name)] = name
+    for index, (start, end, name) in enumerate(((34, 39, "efi"), (40, 45, "data"))):
+        entry = index * 128
+        struct.pack_into(
+            "<16s16sQQQ",
+            table,
+            entry,
+            ESP_TYPE.bytes_le,
+            bytes([0x22 + index]) * 16,
+            start,
+            end,
+            0,
+        )
+        encoded = name.encode("utf-16-le")
+        table[entry + 56:entry + 56 + len(encoded)] = encoded
     disk = bytearray(block * sectors)
     disk[446 + 4] = 0xEE
     disk[510:512] = b"\x55\xaa"
@@ -531,8 +542,11 @@ def check_block(text):
         problems.append(f"saw '{PANIC.search(text).group(0)}'")
     for line in (
         "block: serving",
-        "store: wrote a pattern inside the partition and read it back",
-        "store: a transfer outside the partition was refused",
+        "store: serving 2 partitions",
+        "part: wrote a pattern in partition 0 and read it back",
+        "part: wrote a pattern in partition 1 and read it back",
+        "part: a transfer outside partition 0 was refused",
+        "part: a transfer outside partition 1 was refused",
         "[kernel] root exited",
         "all programs done, kernel still running",
     ):

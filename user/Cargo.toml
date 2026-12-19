@@ -150,3 +150,8 @@ bench = false
 name = "store"
 test = false
 bench = false
+
+[[bin]]
+name = "part"
+test = false
+bench = false

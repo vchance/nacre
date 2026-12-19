@@ -1,7 +1,7 @@
 //! Ranges from a table built the same way as `gpt/tests/read.rs`.
 
 use nacre_gpt::{crc32, ESP};
-use nacre_store::{admit, derive, partitions, Error, Range};
+use nacre_store::{admit, derive, partitions, place, Error, Range};
 
 #[test]
 fn a_table_hands_out_one_writable_range_and_skips_a_hidden_one() {
@@ -37,6 +37,8 @@ fn derive_narrows_and_admit_stays_inside() {
     assert_eq!(derive(whole, 10, 21, false), Err(Error::Outside));
     assert_eq!(derive(whole, 10, 0, false), Err(Error::Empty));
     assert_eq!(admit(whole, 10, 0, false), Err(Error::Empty));
+    assert_eq!(place(child, 1, 1, true), Ok(13));
+    assert_eq!(place(child, 4, 1, false), Err(Error::Outside));
 }
 
 fn image(parts: &[(u64, u64, u64)]) -> Vec<u8> {

@@ -786,23 +786,32 @@ fn wires() -> Result<Wires, Error> {
 /// How long the storage manager may take, including the driver's own waits.
 const VIRTIO_PATIENCE: u64 = 15_000_000_000;
 
-/// Starts the block driver and the storage manager (`docs/storage.md`).
-/// The manager is the one client. It reads the partition table and checks
-/// a write inside the partition.
+/// Starts the driver, the storage manager, and one client for each of the
+/// two partitions (`docs/storage.md`).
 fn virtio(boot: &Boot) -> Result<(), &'static str> {
-    let endpoint = create_endpoint(BUDGET).map_err(|_| "virtio-blk could not make an endpoint")?;
+    let driver_ep = create_endpoint(BUDGET).map_err(|_| "virtio-blk could not make an endpoint")?;
+    let client_ep = create_endpoint(BUDGET).map_err(|_| "could not make a client endpoint")?;
     let driver = [
         give(CONTROL_SLOT as u64, 0, CONTROL, 0),
-        give(endpoint, 1, RECEIVE, 0),
+        give(driver_ep, 1, RECEIVE, 0),
     ];
     let block = start(boot, "block", 0, &driver, PAGES).ok_or("virtio-blk did not start")?;
-    // GRANT: the manager sends its buffer with OPEN.
-    let manager = [give(endpoint, 0, SEND | GRANT, 0)];
+    // GRANT: the manager sends its buffer with OPEN, and receives the clients.
+    let manager = [
+        give(driver_ep, 0, SEND | GRANT, 0),
+        give(client_ep, 1, RECEIVE, 0),
+    ];
     let store = start(boot, "store", 0, &manager, PAGES).ok_or("storage manager did not start")?;
-    wait_ended(store, "storage manager did not end")?;
+    let first = derive(client_ep, SEND | GRANT, 1).map_err(|_| "could not badge partition 0")?;
+    let second = derive(client_ep, SEND | GRANT, 2).map_err(|_| "could not badge partition 1")?;
+    let part0 = start(boot, "part", 0, &[give(first, 0, SEND | GRANT, 0)], PAGES).ok_or("partition 0 did not start")?;
+    let part1 = start(boot, "part", 1, &[give(second, 0, SEND | GRANT, 0)], PAGES).ok_or("partition 1 did not start")?;
+    wait_ended(part0, "partition 0 did not end")?;
+    wait_ended(part1, "partition 1 did not end")?;
+    domain_end(store).map_err(|_| "storage manager did not end")?;
     domain_end(block).map_err(|_| "virtio-blk did not end")?;
     wait_ended(block, "virtio-blk did not end")?;
-    for held in [store, block, endpoint] {
+    for held in [part0, part1, store, block, driver_ep, client_ep, first, second] {
         delete(held).map_err(|_| "virtio-blk could not delete")?;
     }
     Ok(())

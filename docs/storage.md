@@ -25,14 +25,15 @@ read-only. Every other partition is writable. The type and the name are
 carried through and not interpreted. The EFI system partition is a
 range like any other.
 
-The program `store` is that client. The kernel built with the `block`
-feature carries it beside the driver. The test kernel's 17 images are
-unchanged. `store` reads the disk through the driver, narrows the
-session with `DERIVE`, checks a write inside the partition, and checks
-that a transfer outside it is refused. There is still no kernel object
-for a range: the driver keeps the range for its one session.
+The program `store` is the driver's one client. The kernel built with
+the `block` feature also carries `part`, started once for each of two
+partitions. The test kernel's 17 images are unchanged. `store` keeps the
+driver session on the whole device. A client's endpoint is badged with
+its partition. `READ` and `WRITE` name blocks from the start of that
+partition. A transfer that [`nacre_store::place`] refuses is not sent to
+the driver. There is still no kernel object for a range.
 
 ## What this note leaves out
 
-A second client holding a different range at the same time, the FAT
-library for the EFI system partition, and writing or repairing a table.
+The FAT library for the EFI system partition, and writing or repairing
+a table.

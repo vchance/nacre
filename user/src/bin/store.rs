@@ -1,9 +1,10 @@
 //! The storage manager for the one virtio disk (`docs/storage.md`).
 //!
-//! Slot 0 is the endpoint the block driver receives on. This program reads
-//! the partition table, narrows the session to the first writable partition,
-//! and checks a write and a read inside it. The driver refuses a transfer
-//! outside that range.
+//! Slot 0 is the endpoint the block driver receives on. Slot 1 is the
+//! endpoint clients call. This program reads the partition table and keeps
+//! the driver session on the whole device. Each client is badged with a
+//! partition. A transfer outside that partition is refused here and is not
+//! sent to the driver.
 
 #![no_std]
 #![no_main]
@@ -11,13 +12,19 @@
 extern crate alloc;
 
 use alloc::vec;
+use alloc::vec::Vec;
 
 use nacre_blk::{answer, op};
-use nacre_store::partitions;
-use user::{allocate, call, clock, map, println, Message};
+use nacre_store::{partitions, Range};
+use user::{
+    allocate, call, clock, create_reply, delete, guarded, map, println, receive, reply, Message,
+    BUDGET, NEVER, NO_SLOT,
+};
 
-/// The endpoint, the slot root lends.
-const ENDPOINT: u64 = 0;
+/// The driver endpoint, the slot root lends.
+const DRIVER: u64 = 0;
+/// The endpoint clients call.
+const CLIENTS: u64 = 1;
 /// The buffer the device writes and reads. One page.
 const BUFFER_AT: usize = 0x4000_b000_0000;
 /// How long one call may take. The driver gives up after two seconds.
@@ -29,7 +36,8 @@ const BLOCKS_MAX: u64 = 256;
 user::program!(main);
 
 fn main(_argument: usize) {
-    user::slots::reserve(ENDPOINT);
+    user::slots::reserve(DRIVER);
+    user::slots::reserve(CLIENTS);
     if let Err(what) = run() {
         println!("store: WRONG, {what}");
     }
@@ -71,41 +79,156 @@ fn run() -> Result<(), &'static str> {
     }
 
     let found = partitions(&disk, logical_usize).map_err(|_| "the partition table was refused")?;
-    let Some(part) = found.into_iter().find(|part| part.range.write) else {
-        return Err("the disk has no writable partition");
+    let ranges: Vec<Range> = found.into_iter().filter(|part| part.range.write).map(|part| part.range).collect();
+    if ranges.len() < 2 {
+        return Err("the disk has fewer than two writable partitions");
+    }
+    println!("store: serving {} partitions", ranges.len());
+    serve(&ranges, logical_usize)
+}
+
+/// One client's buffer, and the partition its badge names.
+struct Session {
+    at: usize,
+    range: Range,
+}
+
+fn serve(ranges: &[Range], logical: usize) -> Result<(), &'static str> {
+    guarded::arm().map_err(|_| "no recovery")?;
+    let answer_slot = create_reply(BUDGET).map_err(|_| "could not make a reply")?;
+    let mut sessions: [Option<Session>; 2] = [None, None];
+    loop {
+        let incoming = match receive(CLIENTS, answer_slot, 1, NEVER) {
+            Ok(incoming) => incoming,
+            Err(_) => return Ok(()),
+        };
+        let brought = incoming.message.slots[0];
+        let index = incoming.badge.wrapping_sub(1) as usize;
+        let (label, words) = if !incoming.message.called() || index >= ranges.len() || index >= sessions.len() {
+            drop_slot(brought);
+            (answer::INVALID, [0; 4])
+        } else {
+            match incoming.message.label {
+                op::OPEN => open_client(&mut sessions[index], ranges[index], brought, incoming.message.slots[1], incoming.message.words[0], index),
+                op::READ => {
+                    drop_slot(brought);
+                    transfer(&sessions[index], logical, incoming.message.words[0], incoming.message.words[1], false)
+                }
+                op::WRITE => {
+                    drop_slot(brought);
+                    if incoming.message.words[2] != 0 {
+                        (answer::UNSUPPORTED, [0; 4])
+                    } else {
+                        transfer(&sessions[index], logical, incoming.message.words[0], incoming.message.words[1], true)
+                    }
+                }
+                op::FLUSH => {
+                    drop_slot(brought);
+                    flush(&sessions[index])
+                }
+                _ => {
+                    drop_slot(brought);
+                    (answer::UNSUPPORTED, [0; 4])
+                }
+            }
+        };
+        let _ = reply(answer_slot, &Message::new(label, words));
+    }
+}
+
+fn open_client(
+    session: &mut Option<Session>,
+    range: Range,
+    brought: u16,
+    extra: u16,
+    pages: u64,
+    index: usize,
+) -> (u32, [u64; 4]) {
+    if session.is_some() {
+        drop_slot(brought);
+        return (answer::FULL, [0; 4]);
+    }
+    let slot = u64::from(brought);
+    if brought == NO_SLOT || extra != NO_SLOT || pages != 1 {
+        drop_slot(brought);
+        return (answer::INVALID, [0; 4]);
+    }
+    let at = 0x4000_e000_0000 + index * 0x20_0000;
+    if map(slot, at).is_err() {
+        let _ = delete(slot);
+        return (answer::INVALID, [0; 4]);
+    }
+    *session = Some(Session { at, range });
+    (answer::OK, [0; 4])
+}
+
+fn transfer(session: &Option<Session>, logical: usize, relative: u64, count: u64, write: bool) -> (u32, [u64; 4]) {
+    let Some(session) = session else {
+        return (answer::INVALID, [0; 4]);
     };
-    let range = part.range;
-    call_ok(
-        &Message::new(op::DERIVE, [range.start, range.blocks, 1, 0]),
-        "virtio-blk derive failed",
-    )?;
-    write_pattern(BUFFER_AT, logical_usize);
-    core::sync::atomic::fence(core::sync::atomic::Ordering::Release);
-    call_ok(
-        &Message::new(op::WRITE, [range.start, 1, 0, 0]),
-        "virtio-blk write failed",
-    )?;
-    call_ok(&Message::new(op::FLUSH, [0; 4]), "virtio-blk flush failed")?;
-    for i in 0..logical_usize {
-        write_byte(BUFFER_AT + i, 0);
+    let absolute = match nacre_store::place(session.range, relative, count, write) {
+        Ok(absolute) => absolute,
+        Err(nacre_store::Error::ReadOnly) => return (answer::READ_ONLY, [0; 4]),
+        Err(_) => return (answer::INVALID, [0; 4]),
+    };
+    let Some(bytes) = (count as usize).checked_mul(logical) else {
+        return (answer::INVALID, [0; 4]);
+    };
+    if bytes == 0 || bytes > PAGE {
+        return (answer::INVALID, [0; 4]);
     }
-    call_ok(&Message::new(op::READ, [range.start, 1, 0, 0]), "virtio-blk read failed")?;
-    core::sync::atomic::fence(core::sync::atomic::Ordering::Acquire);
-    if !(0..logical_usize).all(|i| read_byte(BUFFER_AT + i) == pattern(i)) {
-        return Err("the partition read back different bytes");
+    if write {
+        let mut local = vec![0u8; bytes];
+        // SAFETY: `session.at` is this client's buffer, mapped for the session.
+        // The copy is the guarded one, so a deleted buffer faults here.
+        if unsafe { guarded::copy_in(session.at as *const u8, &mut local) }.is_err() {
+            return (answer::GONE, [0; 4]);
+        }
+        for (i, byte) in local.iter().enumerate() {
+            write_byte(BUFFER_AT + i, *byte);
+        }
+        core::sync::atomic::fence(core::sync::atomic::Ordering::Release);
+        if call_ok(&Message::new(op::WRITE, [absolute, count, 0, 0]), "virtio-blk write failed").is_err() {
+            return (answer::INVALID, [0; 4]);
+        }
+    } else {
+        if call_ok(&Message::new(op::READ, [absolute, count, 0, 0]), "virtio-blk read failed").is_err() {
+            return (answer::INVALID, [0; 4]);
+        }
+        core::sync::atomic::fence(core::sync::atomic::Ordering::Acquire);
+        let mut local = vec![0u8; bytes];
+        for i in 0..bytes {
+            local[i] = read_byte(BUFFER_AT + i);
+        }
+        // SAFETY: the same client buffer as the write path.
+        if unsafe { guarded::copy_out(&local, session.at as *mut u8) }.is_err() {
+            return (answer::GONE, [0; 4]);
+        }
     }
-    println!("store: wrote a pattern inside the partition and read it back");
-    let outside = if range.start == 0 { range.start + range.blocks } else { 0 };
-    match call(ENDPOINT, &Message::new(op::READ, [outside, 1, 0, 0]), 0, deadline()) {
-        Ok(answer) if answer.label == answer::INVALID => {}
-        _ => return Err("a transfer outside the partition was not refused"),
+    (answer::OK, [0; 4])
+}
+
+fn flush(session: &Option<Session>) -> (u32, [u64; 4]) {
+    let Some(session) = session else {
+        return (answer::INVALID, [0; 4]);
+    };
+    if !session.range.write {
+        return (answer::READ_ONLY, [0; 4]);
     }
-    println!("store: a transfer outside the partition was refused");
-    Ok(())
+    match call_ok(&Message::new(op::FLUSH, [0; 4]), "virtio-blk flush failed") {
+        Ok(_) => (answer::OK, [0; 4]),
+        Err(_) => (answer::INVALID, [0; 4]),
+    }
+}
+
+fn drop_slot(slot: u16) {
+    if slot != NO_SLOT {
+        let _ = delete(u64::from(slot));
+    }
 }
 
 fn call_ok(message: &Message, what: &'static str) -> Result<Message, &'static str> {
-    match call(ENDPOINT, message, 0, deadline()) {
+    match call(DRIVER, message, 0, deadline()) {
         Ok(answer) if answer.label == answer::OK => Ok(answer),
         Ok(answer) if answer.label == answer::TIMEOUT => Err("virtio-blk timed out"),
         Ok(answer) if answer.label == answer::READ_ONLY => Err("virtio-blk refused a write"),
@@ -118,10 +241,6 @@ fn deadline() -> u64 {
     clock().saturating_add(PATIENCE_NS)
 }
 
-fn pattern(index: usize) -> u8 {
-    (index as u8).wrapping_mul(3).wrapping_add(1)
-}
-
 fn read_byte(at: usize) -> u8 {
     // SAFETY: `at` is inside the page mapped at `BUFFER_AT` for this read.
     unsafe { (at as *const u8).read_volatile() }
@@ -132,8 +251,4 @@ fn write_byte(at: usize, value: u8) {
     unsafe { (at as *mut u8).write_volatile(value) }
 }
 
-fn write_pattern(at: usize, bytes: usize) {
-    for i in 0..bytes {
-        write_byte(at + i, pattern(i));
-    }
-}
+
