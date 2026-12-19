@@ -182,6 +182,7 @@ fn history_follows_the_file_and_a_folder_shows_what_it_held() {
     assert_eq!(snapshot, b"words");
     for (request, error) in [
         ([found, 0, 0, 1], status::INVALID),
+        ([historical, 0, 0, 0], status::INVALID),
         ([historical, 1, 0, 1], status::INVALID),
         ([historical, 0, u64::MAX, 1], status::INVALID),
         ([historical, 0, 0, proto::BUFFER as u64 + 1], status::TOO_LARGE),
@@ -203,6 +204,14 @@ fn history_follows_the_file_and_a_folder_shows_what_it_held() {
     assert_eq!(words[0], first);
     let (words, _) = rig.ok(s, op::AT_TIME, [ROOT_HANDLE, 5, 0, 0], &[]);
     assert_eq!(words[0], 0);
+
+    let mapper = rig.open(Rights::ALL.without(Rights::READ)).unwrap();
+    let file = rig.lookup(mapper, ROOT_HANDLE, "shared/final").unwrap();
+    let (old, _) = rig.ok(mapper, op::OPEN_AT, [file, first, 0, 0], &[]);
+    assert_eq!(rig.read(mapper, old[0], 0, 5), Err(status::DENIED));
+    let (_, bytes) = rig.ok(mapper, op::MAP_VERSION, [old[0], 0, 6, proto::BUFFER as u64], &[]);
+    assert_eq!(bytes, b"words");
+    assert!(rig.ok(mapper, op::MAP_VERSION, [old[0], 0, 11, 1], &[]).1.is_empty());
 
     let read_only = rig.open(Rights::ALL.without(Rights::MAP)).unwrap();
     let file = rig.lookup(read_only, ROOT_HANDLE, "shared/final").unwrap();
@@ -283,6 +292,7 @@ fn marked_files() {
     assert!(rig.names(s, then[0]).contains(&(kind::FILE, "log".into())));
     let old = rig.lookup(s, then[0], "log").unwrap();
     assert_eq!(rig.read(s, old, 0, 8), Err(status::NO_HISTORY));
+    assert_eq!(rig.call(s, op::MAP_VERSION, [old, 0, 0, 8], &[]).0, status::NO_HISTORY);
     assert_eq!(rig.call(s, op::OPEN_AT, [log, first, 0, 0], &[]).0, status::NO_HISTORY);
     let (words, _) = rig.ok(s, op::VERSIONS, [log, 0, 0, 0], &[]);
     assert_eq!(words[0], 1);

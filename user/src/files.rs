@@ -147,7 +147,90 @@ fn take_place() -> Option<usize> {
     }
 }
 
+/// A read-only eager snapshot. The exclusive borrow keeps UNMAP_VERSION
+/// paired with this snapshot. Drop attempts release using the session deadline.
+#[must_use]
+pub struct VersionMapping<'a> {
+    session: &'a mut Session,
+    slot: Option<u64>,
+    len: usize,
+}
+
+impl VersionMapping<'_> {
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    /// The service can revoke the pages at any time. Use guarded access.
+    pub fn address(&self) -> usize {
+        self.session.base() + BUFFER
+    }
+
+    /// Copy the valid prefix that fits in the destination.
+    pub fn read(&mut self, into: &mut [u8]) -> Result<usize, Error> {
+        let slot = self.slot.ok_or(Error::Gone)?;
+        let count = self.len.min(into.len());
+        let at = self.address();
+        // SAFETY: the validated prefix is mapped read-only or revoked.
+        if let Err(lost) = unsafe { guarded::copy_in(at as *const u8, &mut into[..count]) } {
+            assert!(lost.within(at, count));
+            // Lost requires immediate local teardown without another call.
+            self.slot = None;
+            let _ = delete(slot);
+            self.session.drop_side();
+            return Err(Error::Gone);
+        }
+        Ok(count)
+    }
+
+    /// Report the service result and return the local slot even on failure.
+    pub fn release(mut self) -> Result<(), Error> {
+        self.finish(false)
+    }
+
+    /// Close the session with the snapshot outstanding. CLOSE revokes it.
+    pub fn close(mut self) -> Result<(), Error> {
+        self.finish(true)
+    }
+
+    fn finish(&mut self, close: bool) -> Result<(), Error> {
+        let Some(slot) = self.slot.take() else { return Ok(()) };
+        let result = if close { self.session.close_inner() } else { self.session.unmap_version() };
+        // Revocation empties the kernel slot but delete also returns it
+        // to the local allocator.
+        let cleanup = match delete(slot) {
+            Ok(()) | Err(crate::Error::Gone | crate::Error::NoCapability) => Ok(()),
+            Err(error) => Err(Error::Call(error)),
+        };
+        result.and(cleanup)
+    }
+}
+
+impl Drop for VersionMapping<'_> {
+    fn drop(&mut self) {
+        let _ = self.finish(false);
+    }
+}
+
 impl Session {
+    /// Map a snapshot in the unused part of this session's address span.
+    pub fn version_mapping(&mut self, file: u64, offset: u64, length: usize) -> Result<VersionMapping<'_>, Error> {
+        let (slot, len) = self.map_version(file, offset, length)?;
+        let mapping = VersionMapping { session: self, slot: Some(slot), len };
+        if len == 0 || len > length.min(BUFFER) {
+            return Err(Error::Status(status::INVALID));
+        }
+        map(slot, mapping.address()).map_err(Error::Call)?;
+        Ok(mapping)
+    }
+
+    /// Low-level interface. The caller must delete the returned slot even
+    /// after revocation. Prefer [`Session::version_mapping`].
+    ///
     /// Obtain a read-only snapshot of up to BUFFER bytes from an OPEN_AT
     /// handle. Returns the memory slot and valid length. Map at a free page
     /// boundary. UNMAP_VERSION or session close revokes all copies.
@@ -431,6 +514,10 @@ impl Session {
 
     /// Closes the session.
     pub fn close(mut self) -> Result<(), Error> {
+        self.close_inner()
+    }
+
+    fn close_inner(&mut self) -> Result<(), Error> {
         let result = if self.open {
             call(self.endpoint, &Message::new(op::CLOSE, [0; 4]), 0, self.deadline).map(drop).map_err(Error::Call)
         } else {

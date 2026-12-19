@@ -693,6 +693,26 @@ impl<D: BlockDevice> Fs<D> {
     pub fn read(&mut self, txn: Option<&mut Txn>, file: &Handle, offset: u64, length: usize) -> Result<Vec<u8>, Error> {
         file.file()?;
         file.need(Rights::READ)?;
+        self.read_content(txn, file, offset, length)
+    }
+
+    /// Supplies bytes for an eager read-only mapping of a fixed version.
+    pub fn map_version(&mut self, file: &Handle, offset: u64, length: usize) -> Result<Vec<u8>, Error> {
+        file.file()?;
+        file.need(Rights::MAP)?;
+        if file.at.is_none() || length == 0 || length > READ_MAX || offset.checked_add(length as u64).is_none() {
+            return Err(Error::InvalidArgument);
+        }
+        self.read_content(None, file, offset, length)
+    }
+
+    fn read_content(
+        &mut self,
+        txn: Option<&mut Txn>,
+        file: &Handle,
+        offset: u64,
+        length: usize,
+    ) -> Result<Vec<u8>, Error> {
         let mut src = self.src(txn, file)?;
         let record = self.held(&mut src, file)?;
         let gone = if file.at.is_some() {

@@ -613,8 +613,9 @@ impl<D: BlockDevice + Clone> Service<D> {
                 Ok(([0; 4], 0))
             }
             op::READ | op::MAP_VERSION => {
-                if label & OP_MASK == op::MAP_VERSION {
-                    let file = session.handle(a)?;
+                let file = session.handle(a)?;
+                let mapping = label & OP_MASK == op::MAP_VERSION;
+                if mapping {
                     if !file.rights().has(Rights::MAP) {
                         return refuse(status::DENIED);
                     }
@@ -625,11 +626,14 @@ impl<D: BlockDevice + Clone> Service<D> {
                         return refuse(status::TOO_LARGE);
                     }
                 }
-                let file = session.handle(a)?;
                 let mut view = session.txn(b)?;
                 alive(fs, view.as_deref_mut(), &file)?;
                 let length = usize::try_from(d).unwrap_or(BUFFER).min(BUFFER);
-                let bytes = fs.read(view, &file, c, length)?;
+                let bytes = if mapping {
+                    fs.map_version(&file, c, length)?
+                } else {
+                    fs.read(view, &file, c, length)?
+                };
                 buffer[..bytes.len()].copy_from_slice(&bytes);
                 Ok(([bytes.len() as u64, 0, 0, 0], bytes.len()))
             }

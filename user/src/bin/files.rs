@@ -779,27 +779,45 @@ fn test() -> Result<(), Refused> {
     let then = a.open_at(ledger, first.commit)?;
     let got = a.read(then, 0, 0, &mut buffer)?;
     let mut fine = same("an older version", &buffer[..got], b"version one");
-    let (memory, len) = a.map_version(then, 0, 64)?;
-    let at = 0x4000_f000_0000usize;
-    map(memory, at).map_err(Refused::Call)?;
+    let free = slots::free();
+    let mut snapshot = a.version_mapping(then, 0, 64)?;
+    let at = snapshot.address();
     let mut page = [0u8; 64];
+    fine &= slots::free() + 1 == free && snapshot.len() == 11;
+    fine &= snapshot.read(&mut page)? == 11 && &page[..11] == b"version one";
     // SAFETY: the successful mapping covers a page. Recovery handles revocation.
     unsafe { guarded::copy_in(at as *const u8, &mut page) }.expect("snapshot present");
-    fine &= len == 11 && &page[..11] == b"version one" && page[11..].iter().all(|&b| b == 0);
-    fine &= expect("a second eager mapping", a.map_version(then, 0, 1).map(drop), status::FULL);
-    a.unmap_version()?;
-    let _ = delete(memory);
+    fine &= page[11..].iter().all(|&b| b == 0);
+    snapshot.release()?;
+    fine &= slots::free() == free;
     // SAFETY: guarded access recovers from the expected revoked mapping.
     fine &= unsafe { guarded::copy_in(at as *const u8, &mut page) }.is_err();
+    {
+        let mut next = a.version_mapping(then, 8, 3)?;
+        fine &= next.read(&mut page)? == 3 && &page[..3] == b"one";
+    }
+    fine &= slots::free() == free;
+    a.version_mapping(then, 0, 1)?.release()?;
+
+    // Exercise the raw protocol too: observe CLOSE revocation before
+    // deleting the local slot, which would itself remove the mapping.
     let mut reader = Session::open(grant)?;
     let live = reader.lookup(ROOT, 0, "docs/ledger")?;
     let version = reader.open_at(live, first.commit)?;
     let (second, _) = reader.map_version(version, 0, 1)?;
+    fine &= expect("a second eager mapping", reader.map_version(version, 0, 1).map(drop), status::FULL);
     map(second, at).map_err(Refused::Call)?;
     reader.close()?;
     // SAFETY: recovery is armed for this previously mapped page.
     fine &= unsafe { guarded::copy_in(at as *const u8, &mut page) }.is_err();
     let _ = delete(second);
+    fine &= slots::free() == free;
+
+    let mut reader = Session::open(grant)?;
+    let live = reader.lookup(ROOT, 0, "docs/ledger")?;
+    let version = reader.open_at(live, first.commit)?;
+    reader.version_mapping(version, 0, 1)?.close()?;
+    fine &= slots::free() == free;
     if fine {
         println!("filetest: mapped a read-only version and revoked it");
     } else {

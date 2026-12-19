@@ -511,7 +511,8 @@ After the original F3 scope decision, the service gained two optional
 operations. A client can use READ when an older server returns UNSUPPORTED.
 
 * MAP_VERSION (25) takes an OPEN_AT file handle, zero, a byte offset and
-  a length from 1 through 65536. READ and MAP are both required. The
+  a length from 1 through 65536. Mapping requires MAP. Ordinary
+  reads require READ independently. The
   service reads up to EOF into private storage, copies those bytes to fresh
   zeroed pages and moves a read-only capability into the caller's one-slot
   receive window. The first two answer words give the byte and page counts.
@@ -523,6 +524,11 @@ operations. A client can use READ when an older server returns UNSUPPORTED.
   A second simultaneous snapshot returns FULL. A snapshot uses one extra
   service slot until release and one during transfer. The service reserves
   enough slots for remaining session tokens and OPEN replies.
+
+The client library's `Session::version_mapping` returns a guard borrowing
+the session. It copies data with recovery armed. Explicit release reports
+errors, and dropping the guard makes a best-effort release. Closing through
+the guard also closes the session. All three paths release the local slot.
 
 This bounded copy does not implement the shared chunk cache or on-demand
 faults. The file test checks the contents and padding, the one-map limit,
