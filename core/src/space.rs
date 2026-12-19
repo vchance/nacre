@@ -32,6 +32,22 @@ pub enum MapError {
     NoMemory,
 }
 
+/// One hold of REGION_UNMAP (docs/pager.md section 3).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RegionUnmap {
+    /// First unprocessed address, equal to the exclusive end when done.
+    pub next: usize,
+    /// Present pages cleared in this hold.
+    pub pages: usize,
+}
+
+impl RegionUnmap {
+    /// The caller owes one shootdown if any translation was removed.
+    pub fn needs_shootdown(&self) -> bool {
+        self.pages != 0
+    }
+}
+
 /// A program's page tables. It owns its tables and nothing else: the pages
 /// mapped are memory objects', which outlive it or not as their references
 /// say. The tables are **counted, not listed** (`docs/limits.md` 4.3): how many
@@ -277,6 +293,175 @@ impl<A: Arch> AddressSpace<A> {
         unsafe { table::<A>(current)[index(address, 3)] = 0 };
     }
 
+    /// Map a run of pages. Stage at most three table links and inspect
+    /// both leaf spans before publishing any link. No rollback can race
+    /// a hardware walker because the staged tables are still private.
+    pub(crate) fn map_region(
+        &mut self,
+        start: usize,
+        count: usize,
+        kind: Kind,
+        frame: impl Fn(usize) -> usize,
+        shootdown: impl FnOnce(),
+    ) -> Result<usize, crate::pager::Refusal> {
+        use crate::pager::Refusal;
+        if !(1..=512).contains(&count) || start < USER_BASE || start % PAGE != 0
+            || start > USER_END - count * PAGE {
+            return Err(Refusal::Invalid);
+        }
+        let mut links = [(0usize, 0usize, 0usize); 3];
+        let mut used = 0;
+        let mut leaves = [(0usize, 0usize, 0usize); 2];
+        let mut replaced = 0;
+        // Compare only the architecture's access bits. Hardware may
+        // update accessed and dirty flags independently of this lock.
+        let ro = A::user_leaf_entry(0, Kind::ReadOnly);
+        let rw = A::user_leaf_entry(0, Kind::Data);
+        let rx = A::user_leaf_entry(0, Kind::Code);
+        let access_bits = (ro ^ rw) | (ro ^ rx);
+        let wanted = A::user_leaf_entry(0, kind);
+        let prepare = (|| {
+            let mut remaining = count;
+            for leaf in &mut leaves {
+                if remaining == 0 {
+                    break;
+                }
+                let address = start + (count - remaining) * PAGE;
+                let mut current = self.root;
+                for depth in 0..3 {
+                    let slot = index(address, depth);
+                    // SAFETY: current belongs to this space or was just
+                    // allocated for it. No borrow spans an allocation.
+                    let entry = unsafe { table::<A>(current)[slot] };
+                    if entry != 0 {
+                        current = A::table_address(entry);
+                    } else if let Some(&(_, _, next)) = links[..used].iter()
+                        .find(|&&(parent, at, _)| parent == current && at == slot) {
+                        current = next;
+                    } else {
+                        if used == links.len() {
+                            return Err(Refusal::SplitAt(count - remaining));
+                        }
+                        let next = self.allocate_table().ok_or(Refusal::NoMemory)?;
+                        links[used] = (current, slot, next);
+                        used += 1;
+                        current = next;
+                    }
+                }
+                let slot = index(address, 3);
+                let take = remaining.min(512 - slot);
+                // SAFETY: the walk reached an existing or staged leaf.
+                let entries = unsafe { table::<A>(current) };
+                for &entry in &entries[slot..slot + take] {
+                    if entry == 0 {
+                        continue;
+                    }
+                    if A::user_frame(entry).is_none()
+                        || (kind != Kind::ReadOnly && ((entry ^ wanted) & access_bits != 0 || access_bits == 0))
+                    {
+                        return Err(Refusal::NotPermitted);
+                    }
+                    replaced += 1;
+                }
+                *leaf = (current, slot, take);
+                remaining -= take;
+            }
+            Ok(())
+        })();
+        if let Err(error) = prepare {
+            for &(_, _, address) in &links[..used] {
+                self.free_table(address);
+            }
+            return Err(error);
+        }
+        // Break before make on both architectures. A failed preflight
+        // above never clears a translation or charges a table.
+        if replaced != 0 {
+            for (leaf, slot, take) in leaves {
+                if take != 0 {
+                    // SAFETY: the validated leaf run is exclusive under the mapping lock.
+                    unsafe { table::<A>(leaf)[slot..slot + take].fill(0) };
+                }
+            }
+            self.publish();
+            shootdown();
+        }
+        let mut page = 0;
+        for (leaf, slot, take) in leaves {
+            for i in slot..slot + take {
+                let physical = frame(page);
+                if kind == Kind::Code {
+                    A::with_window(0, physical, |p| A::sync_code(p as usize, PAGE));
+                }
+                // SAFETY: these slots were empty or cleared above and
+                // the caller holds the domain's mapping lock.
+                unsafe { table::<A>(leaf)[i] = A::user_leaf_entry(physical, kind) };
+                page += 1;
+            }
+        }
+        // Child before parent, including for a path shared by both leaves.
+        for &(parent, slot, child) in links[..used].iter().rev() {
+            A::publish_tables();
+            // SAFETY: the staged link still names a vacant parent slot.
+            unsafe { table::<A>(parent)[slot] = A::user_table_entry(child) };
+        }
+        self.publish();
+        Ok(count - replaced)
+    }
+
+    /// Clear part of [start, end) under the address-space lock. Resume at
+    /// `next` with the same end. Retain empty tables and publish all clears
+    /// before returning. Invalid ranges leave the space untouched.
+    #[must_use]
+    pub fn region_unmap_step(&mut self, start: usize, end: usize) -> Option<RegionUnmap> {
+        if start < USER_BASE || start >= end || end > USER_END || (start | end) % PAGE != 0 {
+            return None;
+        }
+        let mut left = 2048;
+        let mut next = start;
+        let mut pages = 0;
+        'walk: while next < end && pages < 512 && left > 0 {
+            let mut current = self.root;
+            for depth in 0..3 {
+                let span = PAGE << (9 * (3 - depth));
+                // Scan adjacent holes without rereading their parents.
+                loop {
+                    left -= 1;
+                    // SAFETY: the root and each linked table belong to this space.
+                    let entry = unsafe { table::<A>(current)[index(next, depth)] };
+                    if entry != 0 {
+                        if left == 0 {
+                            break 'walk;
+                        }
+                        current = A::table_address(entry);
+                        break;
+                    }
+                    next = end.min((next | (span - 1)) + 1);
+                    if next == end || left == 0 || index(next, depth) == 0 {
+                        continue 'walk;
+                    }
+                }
+            }
+            // SAFETY: the last link names our leaf table, borrowed only here.
+            let leaf = unsafe { table::<A>(current) };
+            for entry in &mut leaf[index(next, 3)..] {
+                if next == end || pages == 512 || left == 0 {
+                    break 'walk;
+                }
+                left -= 1;
+                if *entry != 0 {
+                    *entry = 0;
+                    pages += 1;
+                }
+                next += PAGE;
+            }
+        }
+        if pages != 0 {
+            self.publish();
+        }
+        Some(RegionUnmap { next, pages })
+    }
+
     /// Check a proposed pager region under the address-space lock. Skip
     /// absent subtrees. Even an empty leaf table can cost 512 reads, so
     /// exhaust the read allowance before doing any more table accesses.
@@ -391,5 +576,99 @@ impl<A: Arch> AddressSpace<A> {
 impl<A: Arch> Drop for AddressSpace<A> {
     fn drop(&mut self) {
         while !self.free_step(usize::MAX, usize::MAX).1 {}
+    }
+}
+
+#[cfg(all(test, not(loom)))]
+mod tests {
+    use super::*;
+    use crate::fake::{Fake, World};
+
+    #[test]
+    fn region_unmap_present_limit_and_edges() {
+        let _world = World::new(64);
+        let mut space = AddressSpace::<Fake>::new().unwrap();
+        for n in 0..515 {
+            space
+                .map_shared(USER_BASE + n * PAGE, PAGE, Kind::Data)
+                .unwrap();
+        }
+        let start = USER_BASE + PAGE;
+        let end = start + 513 * PAGE;
+        for (a, b) in [
+            (start, start),
+            (start + 1, end),
+            (start, USER_END + PAGE),
+            (0, end),
+        ] {
+            assert_eq!(space.region_unmap_step(a, b), None);
+        }
+        let first = space.region_unmap_step(start, end).unwrap();
+        assert_eq!(first.pages, 512);
+        assert!(first.needs_shootdown());
+        assert_eq!(first.next, end - PAGE);
+        assert_eq!(space.lookup(first.next - PAGE), None);
+        assert!(space.lookup(first.next).is_some());
+        let last = space.region_unmap_step(first.next, end).unwrap();
+        assert_eq!(
+            last,
+            RegionUnmap {
+                next: end,
+                pages: 1
+            }
+        );
+        assert!(space.lookup(USER_BASE).is_some());
+        assert!(space.lookup(end).is_some());
+    }
+
+    #[test]
+    fn region_unmap_read_limit_counts_links() {
+        let _world = World::new(64);
+        let mut space = AddressSpace::<Fake>::new().unwrap();
+        // Four descents cost twelve reads. The next entry must survive.
+        let stop = USER_BASE + (2048 - 12) * PAGE;
+        for n in 0..3 {
+            let at = USER_BASE + n * LEAF_SPAN;
+            space.map_shared(at, PAGE, Kind::Data).unwrap();
+            space.unmap(at);
+        }
+        space.map_shared(stop, PAGE, Kind::Data).unwrap();
+        let tables = space.table_count();
+        let end = stop + PAGE;
+        let first = space.region_unmap_step(USER_BASE, end).unwrap();
+        assert_eq!(first.next, stop);
+        assert!(!first.needs_shootdown());
+        assert!(space.lookup(stop).is_some());
+        assert!(
+            space
+                .region_unmap_step(stop, end)
+                .unwrap()
+                .needs_shootdown()
+        );
+        assert_eq!(space.lookup(stop), None);
+        assert_eq!(space.table_count(), tables);
+    }
+
+    #[test]
+    fn region_unmap_skips_sparse_holes() {
+        let _world = World::new(64);
+        let mut space = AddressSpace::<Fake>::new().unwrap();
+        let start = USER_BASE + PAGE;
+        let end = USER_END - PAGE;
+        let empty = RegionUnmap {
+            next: end,
+            pages: 0,
+        };
+        assert_eq!(space.region_unmap_step(start, end), Some(empty));
+        space.map_shared(end - PAGE, PAGE, Kind::Data).unwrap();
+        let step = space.region_unmap_step(start, end).unwrap();
+        assert_eq!(
+            step,
+            RegionUnmap {
+                next: end,
+                pages: 1
+            }
+        );
+        assert_eq!(space.region_unmap_step(start, end), Some(empty));
     }
 }

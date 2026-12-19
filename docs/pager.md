@@ -1,12 +1,15 @@
 # Regions
 
-Status: **accepted**, 2026-12-18. The portable region index, bounded empty-range
-check, map argument validation and fault reply policy are in
-`core/src/pager.rs` and `core/src/space.rs`. They have host tests and a
-Loom model of the reply, deadline and teardown race. The scheduler does
-not route region faults yet. No region calls are exposed. This
-note assigns no call number, no right bit and no ABI version. ABI 3.6 is
-unchanged.
+Status: **accepted**, 2026-12-18. The portable implementation covers the
+region index, attachment and fault delivery policy, reply validation,
+page-table updates and bounded teardown. See `core/src/pager.rs`,
+`core/src/pager/binding.rs` and `core/src/space.rs`. Host tests exercise
+these operations. Loom models the reply, deadline and teardown race.
+
+The scheduler still needs to link region objects into the domain and
+source rings, charge the budget, route faults, and drive shootdowns and
+timers. The internal operations rely on the caller holding the mapping
+lock. No region calls are exposed and the ABI is unchanged.
 
 This is the kernel design behind `docs/filesystem.md` section 12.4.4.
 That section is the requirement. A name or an argument here may change.
@@ -15,13 +18,9 @@ most three new page-table frames, at most 64 regions in one frame, no
 allocation on the fault path, and no hold longer than `docs/realtime.md`
 section 7.
 
-`docs/filesystem.md` 12.4.13 says to write this note after F3 is serving
-eager maps, against a cache that exists. Eager `MAP` is not in the
-accepted file service (`docs/filesystem-service.md` section 11). This
-note is written against section 12.4 and the kernel as built. It is not
-written against a measured cache. Kernel stage M1 still waits for this
-note to be accepted, and for F1's crash harness to be clean, as 12.4.13
-says. The file service remains the only pager that is allowed to use
+The eager mapping extension in `docs/filesystem-service.md` copies a
+fixed version into a bounded memory object. The shared chunk cache
+described in section 12.4 remains future work. The file service remains the only pager that is allowed to use
 the mechanism once it exists (12.4.2, item 7).
 
 ## 1. What a region is
@@ -107,9 +106,11 @@ The endpoint needs `SEND`. The kernel derives a capability from it and
 keeps that child in the region, in no table. A second attach replaces
 the sources and the endpoint: the old derived capability is deleted,
 and the region is unlinked from the old objects' rings and linked onto
-the new ones. Replacing is constant. It does not unmap pages already
-entered. Those entries keep naming the old frames until `REGION_UNMAP`
-or teardown. A caller that attaches a different object unmaps first.
+the new ones. The binding refuses a change of source or source rights
+while translations remain. Otherwise a surviving translation could name
+a frame whose object no longer knows to unmap it. Unmap first and wait
+for the last shootdown. An endpoint-only change can preserve mappings.
+During an unmap or source teardown the binding refuses all reattachment.
 The badge is the caller's word and is not interpreted.
 
 `REGION_MAP (region, page, source, object page, count, access)`. Needs
@@ -127,6 +128,13 @@ frames it took and the entries it wrote are released before it
 answers, as a `MAP` that cannot finish unmaps what it mapped. A
 shootdown happens only when an entry was replaced. Filling a hole has
 none.
+
+A run crossing a leaf-table boundary on a fresh address space may
+require four or five new table frames. The internal map operation then
+returns `SplitAt(n)` with no changes, where n is the number of pages up
+to the boundary. The caller can request the two parts separately. The
+split is not an ABI status. A replacement clears the old entries, publishes
+the clears, performs one synchronous shootdown and installs the new entries.
 
 `REGION_UNMAP (region, page, count)`. Needs `PAGE`. Clears entries. One
 hold clears at most **512** present pages or reads at most **2 048**

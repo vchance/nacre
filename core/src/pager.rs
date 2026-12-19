@@ -1,5 +1,6 @@
 //! Region fault policy (docs/pager.md sections 4–6). Kept separate from
 //! supervisor replies, which can redirect or terminate the faulting task.
+pub mod binding;
 use crate::ipc::Parcel;
 use abi::fault::{access, reply};
 
@@ -98,6 +99,10 @@ pub enum Refusal {
     Occupied,
     Full,
     NotPermitted,
+    /// No changes made. Retry this many pages, then the remainder.
+    SplitAt(usize),
+    NoMemory,
+    Gone,
 }
 
 /// The index fits in one budgeted page and needs no fault-time allocation.
