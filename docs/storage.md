@@ -35,5 +35,5 @@ the driver. There is still no kernel object for a range.
 
 ## What this note leaves out
 
-The FAT library for the EFI system partition, and writing or repairing
-a table.
+Writing or repairing a partition table. The FAT library for the EFI
+system partition is `docs/fat.md`.

@@ -37,8 +37,8 @@ a block device. The storage manager decides what to do with either.
 
 ## What this note leaves out
 
-The storage manager's program, the FAT library for the ESP, and writing
-or repairing a table. Deriving a range from a partition is
+The FAT library for the ESP is `docs/fat.md`. Writing or repairing a
+partition table stays out. Deriving a range from a partition is
 `docs/storage.md`. A disk with only one good header is
 refused: firmware may boot from the survivor, and this library will not
 hand out ranges from a table whose copy is already wrong.
