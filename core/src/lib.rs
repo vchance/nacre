@@ -17,6 +17,7 @@ pub mod metrics;
 pub mod mm;
 pub mod name;
 pub mod object;
+pub mod pager;
 pub mod queue;
 pub mod records;
 pub mod admit;

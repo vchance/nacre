@@ -277,6 +277,36 @@ impl<A: Arch> AddressSpace<A> {
         unsafe { table::<A>(current)[index(address, 3)] = 0 };
     }
 
+    /// Check a proposed pager region under the address-space lock. Skip
+    /// absent subtrees. Even an empty leaf table can cost 512 reads, so
+    /// exhaust the read allowance before doing any more table accesses.
+    pub fn region_empty(&self, start: usize, end: usize) -> Option<bool> {
+        if start < USER_BASE || start >= end || end > USER_END || (start | end) % PAGE != 0 {
+            return None;
+        }
+        let mut left = 2048usize;
+        let mut at = start;
+        while at < end {
+            let mut current = self.root;
+            for depth in 0..4 {
+                left = left.checked_sub(1)?;
+                // SAFETY: the root belongs to this space, and each nonzero
+                // intermediate entry points at one of its lower tables.
+                let entry = unsafe { table::<A>(current)[index(at, depth)] };
+                if entry == 0 {
+                    let span = PAGE << (9 * (3 - depth));
+                    at = (at | (span - 1)) + 1;
+                    break;
+                }
+                if depth == 3 {
+                    return Some(false);
+                }
+                current = A::table_address(entry);
+            }
+        }
+        Some(true)
+    }
+
     /// The frame behind the program page at `address`, if the program can read it.
     fn lookup(&self, address: usize) -> Option<usize> {
         if !(USER_BASE..USER_END).contains(&address) {

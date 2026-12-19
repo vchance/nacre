@@ -3986,3 +3986,55 @@ mod frames {
         got
     }
 }
+
+/// A pager reply competes with both the timer and teardown. Once any
+/// path releases the hold, neither a late timer nor a stale reply may
+/// change the outcome. The reply slot must be reusable on every path.
+#[test]
+fn loom_pager_reply_deadline_and_teardown() {
+    use crate::pager::{self, Outcome};
+    use abi::fault::{access, reply};
+    check(|| {
+        let (calling, epoch) = Calling::new();
+        let state = blocking_locks(|| Arc::new(SpinLock::new((calling, None))));
+        let server = {
+            let state = state.clone();
+            thread::spawn(move || {
+                let mut p = crate::ipc::Parcel::EMPTY;
+                p.info = reply::RESUME.into();
+                let mut guard = state.lock();
+                if guard.0.answer() {
+                    assert!(guard.1.replace(pager::answer(&p, access::READ, true)).is_none());
+                }
+            })
+        };
+        let deadline = {
+            let state = state.clone();
+            thread::spawn(move || {
+                let mut guard = state.lock();
+                if guard.0.threads.is_waiting(0, epoch) {
+                    guard.0.timeout(0, epoch);
+                    assert!(guard.1.replace(pager::failed(pager::TIMEOUT, access::READ, true)).is_none());
+                }
+            })
+        };
+        {
+            let mut guard = state.lock();
+            if guard.0.threads.is_waiting(0, epoch) {
+                guard.0.threads.release_hold(0);
+                guard.0.reply.clear();
+                assert!(guard.1.replace(pager::failed(pager::GONE, access::READ, true)).is_none());
+            }
+        }
+        server.join().unwrap();
+        deadline.join().unwrap();
+        let guard = state.lock();
+        assert_eq!(guard.0.reply.state(), ReplyState::Idle);
+        assert!(!guard.0.threads.is_waiting(0, epoch));
+        match guard.1.unwrap() {
+            Outcome::Retry => assert_eq!(guard.0.answered, 1),
+            Outcome::Recover(pager::TIMEOUT | pager::GONE) => assert_eq!(guard.0.lost, 1),
+            other => panic!("unexpected pager result {other:?}"),
+        }
+    });
+}

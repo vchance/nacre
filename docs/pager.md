@@ -1,6 +1,10 @@
 # Regions
 
-Status: **accepted**, 2026-12-18. Nothing here is implemented. This
+Status: **accepted**, 2026-12-18. The portable region index, bounded empty-range
+check, map argument validation and fault reply policy are in
+`core/src/pager.rs` and `core/src/space.rs`. They have host tests and a
+Loom model of the reply, deadline and teardown race. The scheduler does
+not route region faults yet. No region calls are exposed. This
 note assigns no call number, no right bit and no ABI version. ABI 3.6 is
 unchanged.
 
