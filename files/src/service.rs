@@ -609,7 +609,22 @@ impl<D: BlockDevice + Clone> Service<D> {
                 let what = kind_word(stat.kind) | u64::from(stat.flags.0) << 8 | u64::from(stat.links) << 32;
                 Ok(([stat.size, what, stat.changed, stat.created], 0))
             }
-            op::READ => {
+            op::UNMAP_VERSION if label == op::UNMAP_VERSION && words == [0; 4] => {
+                Ok(([0; 4], 0))
+            }
+            op::READ | op::MAP_VERSION => {
+                if label & OP_MASK == op::MAP_VERSION {
+                    let file = session.handle(a)?;
+                    if !file.rights().has(Rights::MAP) {
+                        return refuse(status::DENIED);
+                    }
+                    if label != op::MAP_VERSION || file.commit().is_none() || b != 0 || d == 0 || c.checked_add(d).is_none() {
+                        return refuse(status::INVALID);
+                    }
+                    if d > BUFFER as u64 {
+                        return refuse(status::TOO_LARGE);
+                    }
+                }
                 let file = session.handle(a)?;
                 let mut view = session.txn(b)?;
                 alive(fs, view.as_deref_mut(), &file)?;

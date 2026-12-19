@@ -316,6 +316,7 @@ fn now(boot: [u8; 16]) -> Clock {
 /// A session's buffer as the service holds it, and the client's token.
 #[derive(Clone, Copy)]
 struct Shared {
+    snapshot: Option<u64>,
     /// The capability the memory is mapped through, and that each client's
     /// is derived from.
     memory: u64,
@@ -332,8 +333,40 @@ fn ended(token: u64) -> bool {
 }
 
 impl Shared {
+    fn unmap_version(&mut self) {
+        if let Some(memory) = self.snapshot.take() {
+            revoke(memory).expect("revoke version");
+            delete(memory).expect("release version");
+        }
+    }
+
+    fn snapshot(&mut self, bytes: &[u8]) -> Result<Message, Error> {
+        let pages = bytes.len().div_ceil(PAGE);
+        let memory = allocate(pages)?;
+        // The session buffer occupies only the first BUFFER bytes of its span.
+        let at = self.at + BUFFER;
+        let result = map(memory, at).and_then(|()| {
+            // SAFETY: fresh zeroed pages mapped exclusively by the service.
+            // No capability leaves until the copy is complete.
+            unsafe { core::ptr::copy_nonoverlapping(bytes.as_ptr(), at as *mut u8, bytes.len()) };
+            derive(memory, READ, 0)
+        });
+        match result {
+            Ok(child) => {
+                self.snapshot = Some(memory);
+                Ok(Message::new(status::OK, [bytes.len() as u64, pages as u64, 0, 0])
+                    .with_capabilities(&[child as u16], true))
+            }
+            Err(error) => {
+                let _ = delete(memory);
+                Err(error)
+            }
+        }
+    }
+
     /// Takes the buffer back from whoever had it, and clears it.
     fn reclaim(&mut self) {
+        self.unmap_version();
         if let Some(token) = self.token.take() {
             let _ = delete(token);
         }
@@ -412,9 +445,9 @@ fn run_service_again<D: BlockDevice + Clone>(
     // Never signalled: waiting on it with a deadline is how the service
     // holds a request back.
     let sleep = create_notification(BUDGET)?;
-    let mut shared = [Shared { memory: 0, at: 0, token: None }; SESSIONS];
+    let mut shared = [Shared { snapshot: None, memory: 0, at: 0, token: None }; SESSIONS];
     for (n, slot) in shared.iter_mut().enumerate() {
-        *slot = Shared { memory: allocate(BUFFER / PAGE)?, at: BUFFERS_AT + n * BUFFER_SPAN, token: None };
+        *slot = Shared { snapshot: None, memory: allocate(BUFFER / PAGE)?, at: BUFFERS_AT + n * BUFFER_SPAN, token: None };
         map(slot.memory, slot.at)?;
     }
     // The heap in one object: this program has few slots, and they are the
@@ -545,6 +578,9 @@ fn run_service_again<D: BlockDevice + Clone>(
             let _ = reply(answer, &plain(status::NO_SESSION, [0; 4]));
             continue;
         };
+        // Leave room for every remaining token, OPEN's two outgoing
+        // capabilities and the next receive window.
+        let spare = shared.iter().filter(|entry| entry.token.is_none()).count() + 3;
         let place = &mut shared[slot];
         let outcome = match proto::input_len(label, words) {
             None => plain(status::TOO_LARGE, [0; 4]),
@@ -562,18 +598,39 @@ fn run_service_again<D: BlockDevice + Clone>(
                     let _ = wait_until(sleep, 0, clock() + wait);
                 }
                 let done = service.request(slot, label, words, &mut private, &now(boot));
-                // SAFETY: as above, written this time.
-                if let Err(lost) = unsafe { guarded::copy_out(&private[..done.out], place.at as *mut u8) } {
-                    panic!("the service lost its own memory at {:#x}", lost.address);
+                if label == op::UNMAP_VERSION && done.status == status::OK {
+                    place.unmap_version();
                 }
-                plain(done.status, done.words)
+                if label == op::MAP_VERSION && done.status == status::OK {
+                    if place.snapshot.is_some() || slots::free() <= spare {
+                        plain(status::FULL, [0; 4])
+                    } else if done.out == 0 {
+                        plain(status::INVALID, [0; 4])
+                    } else {
+                        place.snapshot(&private[..done.out]).unwrap_or_else(|_| plain(status::FULL, [0; 4]))
+                    }
+                } else {
+                    // SAFETY: as above, written this time.
+                    if let Err(lost) = unsafe { guarded::copy_out(&private[..done.out], place.at as *mut u8) } {
+                        panic!("the service lost its own memory at {:#x}", lost.address);
+                    }
+                    plain(done.status, done.words)
+                }
             }
         };
         let closed = label & proto::OP_MASK == op::CLOSE;
         if closed {
             place.reclaim();
         }
-        if reply(answer, &outcome) == Err(Error::Gone) && !closed {
+        let mut sent = reply(answer, &outcome);
+        if sent.is_err() && outcome.slots[0] != user::NO_SLOT {
+            let _ = delete(u64::from(outcome.slots[0]));
+            place.unmap_version();
+            if sent != Err(Error::Gone) {
+                sent = reply(answer, &plain(status::FULL, [0; 4]));
+            }
+        }
+        if sent == Err(Error::Gone) && !closed {
             // The client went while it was being served: its session goes
             // with it, and what it had open is aborted.
             service.close(slot);
@@ -722,6 +779,32 @@ fn test() -> Result<(), Refused> {
     let then = a.open_at(ledger, first.commit)?;
     let got = a.read(then, 0, 0, &mut buffer)?;
     let mut fine = same("an older version", &buffer[..got], b"version one");
+    let (memory, len) = a.map_version(then, 0, 64)?;
+    let at = 0x4000_f000_0000usize;
+    map(memory, at).map_err(Refused::Call)?;
+    let mut page = [0u8; 64];
+    // SAFETY: the successful mapping covers a page. Recovery handles revocation.
+    unsafe { guarded::copy_in(at as *const u8, &mut page) }.expect("snapshot present");
+    fine &= len == 11 && &page[..11] == b"version one" && page[11..].iter().all(|&b| b == 0);
+    fine &= expect("a second eager mapping", a.map_version(then, 0, 1).map(drop), status::FULL);
+    a.unmap_version()?;
+    let _ = delete(memory);
+    // SAFETY: guarded access recovers from the expected revoked mapping.
+    fine &= unsafe { guarded::copy_in(at as *const u8, &mut page) }.is_err();
+    let mut reader = Session::open(grant)?;
+    let live = reader.lookup(ROOT, 0, "docs/ledger")?;
+    let version = reader.open_at(live, first.commit)?;
+    let (second, _) = reader.map_version(version, 0, 1)?;
+    map(second, at).map_err(Refused::Call)?;
+    reader.close()?;
+    // SAFETY: recovery is armed for this previously mapped page.
+    fine &= unsafe { guarded::copy_in(at as *const u8, &mut page) }.is_err();
+    let _ = delete(second);
+    if fine {
+        println!("filetest: mapped a read-only version and revoked it");
+    } else {
+        println!("filetest: WRONG eager version");
+    }
     fine &= expect("a write to the past", a.write(then, 0, 0, b"x", false).map(drop), status::DENIED);
     let mut versions = [[0u64; 3]; 8];
     fine &= a.versions(ledger, &mut versions)? >= 2;

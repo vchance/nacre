@@ -102,6 +102,11 @@ pub mod op {
     /// (the root folder with `ADMIN`, share in percent) -> (dropped, left,
     /// 1 if the clock was not believed). One retention pass, now.
     pub const RETAIN: u32 = 24;
+    /// [historical handle, 0, byte offset, length]. The transport gives
+    /// one read-only memory capability and reports bytes and pages.
+    pub const MAP_VERSION: u32 = 25;
+    /// Revoke the session's eager mapping.
+    pub const UNMAP_VERSION: u32 = 26;
 }
 
 /// What an answer says.

@@ -148,6 +148,29 @@ fn take_place() -> Option<usize> {
 }
 
 impl Session {
+    /// Obtain a read-only snapshot of up to BUFFER bytes from an OPEN_AT
+    /// handle. Returns the memory slot and valid length. Map at a free page
+    /// boundary. UNMAP_VERSION or session close revokes all copies.
+    pub fn map_version(&mut self, file: u64, offset: u64, length: usize) -> Result<(u64, usize), Error> {
+        if !self.open {
+            return Err(Error::Gone);
+        }
+        let request = Message::new(op::MAP_VERSION, [file, 0, offset, length as u64]);
+        let answer = call(self.endpoint, &request, 1, self.deadline).map_err(Error::Call)?;
+        if answer.label != status::OK {
+            return Err(Error::Status(answer.label));
+        }
+        if answer.slots[0] == crate::NO_SLOT {
+            return Err(Error::Status(status::INVALID));
+        }
+        Ok((u64::from(answer.slots[0]), answer.words[0] as usize))
+    }
+
+    /// Release the one outstanding eager mapping.
+    pub fn unmap_version(&mut self) -> Result<(), Error> {
+        self.request(op::UNMAP_VERSION, [0; 4], &[]).map(drop)
+    }
+
     /// Opens a session through the capability in `grant`.
     pub fn open(grant: u64) -> Result<Session, Error> {
         if !ARMED.swap(true, Relaxed) {

@@ -504,3 +504,26 @@ lose power.
    existing file. F3 only allows it at creation. That is a gap, not the
    rule. Until per-file versions exist the implementation may copy the
    file. That copy is not in this spike.
+
+## Eager version mapping extension
+
+After the original F3 scope decision, the service gained two optional
+operations. A client can use READ when an older server returns UNSUPPORTED.
+
+* MAP_VERSION (25) takes an OPEN_AT file handle, zero, a byte offset and
+  a length from 1 through 65536. READ and MAP are both required. The
+  service reads up to EOF into private storage, copies those bytes to fresh
+  zeroed pages and moves a read-only capability into the caller's one-slot
+  receive window. The first two answer words give the byte and page counts.
+  A range with no bytes returns INVALID. No bytes go through the writable
+  session buffer. The mapping is an independent copy of the historical data.
+* UNMAP_VERSION (26) takes four zeros. It revokes the session's snapshot
+  and all derived mappings. Closing or reaping the session does the same.
+  A client must release its local slot with delete even after revocation.
+  A second simultaneous snapshot returns FULL. A snapshot uses one extra
+  service slot until release and one during transfer. The service reserves
+  enough slots for remaining session tokens and OPEN replies.
+
+This bounded copy does not implement the shared chunk cache or on-demand
+faults. The file test checks the contents and padding, the one-map limit,
+explicit revocation and close with a mapping outstanding.

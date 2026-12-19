@@ -177,6 +177,17 @@ fn history_follows_the_file_and_a_folder_shows_what_it_held() {
     assert!(commits.windows(2).all(|pair| pair[0] > pair[1]));
     let (words, _) = rig.ok(s, op::OPEN_AT, [found, first, 0, 0], &[]);
     assert_eq!(rig.read(s, words[0], 0, 100).unwrap(), b"first words");
+    let historical = words[0];
+    let (_, snapshot) = rig.ok(s, op::MAP_VERSION, [historical, 0, 6, 64], &[]);
+    assert_eq!(snapshot, b"words");
+    for (request, error) in [
+        ([found, 0, 0, 1], status::INVALID),
+        ([historical, 1, 0, 1], status::INVALID),
+        ([historical, 0, u64::MAX, 1], status::INVALID),
+        ([historical, 0, 0, proto::BUFFER as u64 + 1], status::TOO_LARGE),
+    ] {
+        assert_eq!(rig.call(s, op::MAP_VERSION, request, &[]).0, error);
+    }
     // The past cannot be written.
     let (status, ..) = rig.call(s, op::WRITE, [words[0], 0, 0, 1], b"x");
     assert_eq!(status, status::DENIED);
@@ -192,6 +203,12 @@ fn history_follows_the_file_and_a_folder_shows_what_it_held() {
     assert_eq!(words[0], first);
     let (words, _) = rig.ok(s, op::AT_TIME, [ROOT_HANDLE, 5, 0, 0], &[]);
     assert_eq!(words[0], 0);
+
+    let read_only = rig.open(Rights::ALL.without(Rights::MAP)).unwrap();
+    let file = rig.lookup(read_only, ROOT_HANDLE, "shared/final").unwrap();
+    let (old, _) = rig.ok(read_only, op::OPEN_AT, [file, first, 0, 0], &[]);
+    assert_eq!(rig.read(read_only, old[0], 0, 5).unwrap(), b"first");
+    assert_eq!(rig.call(read_only, op::MAP_VERSION, [old[0], 0, 0, 5], &[]).0, status::DENIED);
 
     // The right to history can be withheld from a grant, and then none of
     // this answers.

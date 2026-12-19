@@ -1265,6 +1265,7 @@ def check(text, cores, arm=False, machine=None, window=None):
             "filetest: an OPEN with no token, or a token that has ended, was refused",
             "filetest: created, wrote, read, renamed and removed files",
             "filetest: a transaction landed whole, an aborted one left nothing, and a checkpoint made it durable",
+            "filetest: mapped a read-only version and revoked it",
             "filetest: read an older version of a file that had moved, and a folder as it was",
             "filetest: a file without history kept only what it holds now; the never-purge mark was set and cleared; a retention pass ran",
             "filetest: a file removed under an open handle answered REMOVED, and its history still read",
