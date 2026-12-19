@@ -24,7 +24,7 @@ pub use call::{
     admit, info_record, info_words, reply_of, Action, Limits, INFO_BYTES, answer, info_flag, op,
 };
 pub use regs::{
-    bring_up, fail, max_queue, notify_off, offered_features, Bar, Queue, Regs, BAR_BYTES,
+    bring_up, fail, max_queue, notify_off, offered_features, queue_vector, Bar, Queue, Regs, BAR_BYTES,
 };
 pub use service::{Disk, Info, Service, Status};
 pub use virtio::{

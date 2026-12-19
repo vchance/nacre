@@ -2,7 +2,7 @@
 //! extended one above. Both are linked lists the device writes, so each
 //! offset is followed once.
 
-use crate::{ConfigRead, Function, Header, reg};
+use crate::{ConfigRead, ConfigWrite, Function, Header, reg};
 
 /// An entry of the classic list.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -113,6 +113,78 @@ pub struct Msi {
     pub vectors: u8,
     pub address_64: bool,
     pub masking: bool,
+}
+
+/// Where a message the kernel programs is written.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MessagePlace {
+    /// The MSI capability in configuration space. [`arm_message`] wrote it.
+    Config,
+    /// Vector 0 of the MSI-X table: 16 bytes at `offset` in BAR `bar`.
+    /// The caller writes the address, a zero high half, the data and a zero
+    /// control word, then [`enable_msix`].
+    Table { bar: u8, offset: u32 },
+}
+
+/// Turns MSI and MSI-X off. A function with neither is unchanged.
+pub fn disarm_messages(config: &mut impl ConfigWrite, function: &Function) {
+    let at = function.address;
+    if let Some(cap) = find_capability(config, function, MSI) {
+        let base = u16::from(cap.offset);
+        let word = config.read(at, base);
+        config.write(at, base, word & !(1 << 16));
+    }
+    if let Some(cap) = find_capability(config, function, MSIX) {
+        let base = u16::from(cap.offset);
+        let word = config.read(at, base);
+        config.write(at, base, word & !(1 << 31));
+    }
+}
+
+/// Programs one message. MSI is enabled here. MSI-X, when that is all the
+/// function has, is left disabled until the table entry is written.
+pub fn arm_message(
+    config: &mut impl ConfigWrite,
+    function: &Function,
+    address: u32,
+    data: u32,
+) -> Option<MessagePlace> {
+    disarm_messages(config, function);
+    // MSI-X first. A virtio function notifies through it, and falls back to
+    // its pin when MSI-X is off, not through MSI.
+    if let Some(cap) = find_capability(config, function, MSIX) {
+        let info = msix(config, function, cap)?;
+        return Some(MessagePlace::Table { bar: info.table.0, offset: info.table.1 });
+    }
+    let cap = find_capability(config, function, MSI)?;
+    let info = msi(config, function, cap)?;
+    let at = function.address;
+    let base = u16::from(cap.offset);
+    config.write(at, base + 4, address);
+    if info.address_64 {
+        config.write(at, base + 8, 0);
+        let old = config.read(at, base + 12);
+        config.write(at, base + 12, (old & !0xffff) | (data & 0xffff));
+    } else {
+        let old = config.read(at, base + 8);
+        config.write(at, base + 8, (old & !0xffff) | (data & 0xffff));
+    }
+    let word = config.read(at, base);
+    // One vector, enabled. The multiple-message field is bits 22:20.
+    config.write(at, base, (word & !(0b111 << 20)) | (1 << 16));
+    Some(MessagePlace::Config)
+}
+
+/// Enables MSI-X with the function mask clear. The table entry is the caller's.
+pub fn enable_msix(config: &mut impl ConfigWrite, function: &Function) -> bool {
+    let Some(cap) = find_capability(config, function, MSIX) else {
+        return false;
+    };
+    let at = function.address;
+    let base = u16::from(cap.offset);
+    let word = config.read(at, base);
+    config.write(at, base, (word & !(1 << 30)) | (1 << 31));
+    true
 }
 
 /// `cap` as MSI, if it is one and makes sense.

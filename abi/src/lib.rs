@@ -546,6 +546,15 @@ pub mod call {
     /// the root this range was derived from, or this object's own packed id
     /// when it is a root. Needs `rights::READ`.
     pub const RANGE_INFO: u64 = 59;
+    /// (function, destination): an interrupt the function raises by a
+    /// message, in slot `destination` (version 3.9, `feature::MESSAGE`).
+    /// The kernel writes one interrupt-table entry that accepts only that
+    /// function's requester ID, and programs the function's MSI or MSI-X
+    /// capability. `INTERRUPT_BIND` and `INTERRUPT_ACK` are the same as for
+    /// a line. `NOT_PERMITTED` when the machine does not remap interrupts,
+    /// or the function has no message capability. Needs `rights::CONTROL`
+    /// on the function.
+    pub const MESSAGE: u64 = 60;
 }
 
 /// PCI functions and DMA: `call::PCI_INFO` to `call::DMA_PHYSICAL`
@@ -682,7 +691,7 @@ pub const fn destination_word(number: u64) -> Option<usize> {
         | call::INTERRUPT_CREATE
         | call::PCI_CLAIM => Some(2),
         call::DERIVE | call::DOMAIN_CREATE | call::DEVICE_MEMORY | call::PORTS_CREATE => Some(3),
-        call::DMA_CREATE => Some(1),
+        call::DMA_CREATE | call::MESSAGE => Some(1),
         call::RANGE_CREATE | call::RANGE_DERIVE => Some(4),
         _ => None,
     }
@@ -712,7 +721,7 @@ pub mod sched {
 /// The ABI version this interface describes. The kernel reports it with
 /// `call::VERSION`.
 pub const VERSION_MAJOR: u64 = 3;
-pub const VERSION_MINOR: u64 = 8;
+pub const VERSION_MINOR: u64 = 9;
 
 /// The most pages one memory object has (`call::ALLOCATE`): 509 GiB, what a
 /// tree of three levels of page lists holds. More than any machine's budget
@@ -782,6 +791,9 @@ pub mod feature {
     /// (calls 57 to 59). A derived range cannot leave its parent. The kernel
     /// does not know which device a root names.
     pub const RANGE: u64 = 8192;
+    /// One message interrupt of a claimed PCI function: `MESSAGE` (call 60).
+    /// The kernel writes the remapping entry and programs the message.
+    pub const MESSAGE: u64 = 16384;
     /// Every feature this kernel has.
     pub const ALL: u64 = THREADS
         | DOMAINS
@@ -796,7 +808,8 @@ pub mod feature {
         | ADMISSION
         | RECOVERY
         | VIRTIO
-        | RANGE;
+        | RANGE
+        | MESSAGE;
 }
 
 /// What `CREATE` makes. Threads and domains are not here: they are made by

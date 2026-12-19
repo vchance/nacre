@@ -7,6 +7,17 @@ meaning of an argument, a result or a status bumps the major version; one that
 adds a call or a feature bit bumps the minor version. `call::VERSION` reports
 both. Call numbers are never reused.
 
+## 3.9 (2026-12-19): a message interrupt
+
+A claimed PCI function can be given one interrupt that it raises by a
+message. The kernel writes the remapping entry for that function's
+requester ID and programs MSI, or names the MSI-X table entry the caller
+fills. `INTERRUPT_BIND` and `INTERRUPT_ACK` are unchanged. A machine that
+does not remap interrupts refuses the call, so a driver keeps polling.
+
+- `MESSAGE` (60) `(function, destination)`.
+- `feature::MESSAGE` (bit 14). `VERSION` answers 3.9 and features `0x7fff`.
+
 ## 3.8 (2026-12-19): a range of blocks
 
 A caller can be kept inside a range after the program that handed the range

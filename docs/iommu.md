@@ -371,10 +371,9 @@ sequences against a model of the hardware):
    programs become remappable-format entries ([19] 5.1.5.1) whose table
    entry requires the I/O APIC's own source ID (`SVT` = 01, [19] 9.9), so a
    device cannot raise the keyboard's or the serial port's interrupt. No
-   message interrupts for drivers yet (section 8 step 3): no table entry
-   exists for any device, so **with remapping on a device can raise no
-   interrupt at all**; without it, it can forge any, which is the mark
-   `WEAKER`.
+   `MESSAGE` gives a claimed function one entry that accepts only its
+   requester ID. Without that call a device can raise no interrupt; without
+   remapping it can forge any, which is the mark `WEAKER`.
 
 Second-stage tables are four levels when the unit has the 48-bit width and
 three otherwise; the kernel uses 39 bits of device address either way, so the

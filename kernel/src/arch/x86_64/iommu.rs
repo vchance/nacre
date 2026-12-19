@@ -226,7 +226,33 @@ struct State {
     /// Refused requests of sources that are no function found.
     unattributed: u64,
     flooded: bool,
+    /// Message interrupts handed out: lines 128 through 190.
+    messages: [Option<ArmedMessage>; MESSAGE_LINES],
+    /// What the last `arm_message` programmed, for the boot log.
+    trace: Option<MessageTrace>,
 }
+
+struct MessageTrace {
+    offset: u32,
+    base: u64,
+}
+
+/// One message a function was given. The line is also its interrupt-table index.
+#[derive(Clone, Copy)]
+struct ArmedMessage {
+    line: u32,
+    address: u32,
+    source: u16,
+    unit: usize,
+    /// Where the MSI-X vector-control word is. `base` 0 is an MSI capability.
+    msix_base: u64,
+    msix_offset: u32,
+}
+
+/// Lines that have an IDT stub and are above every I/O APIC this kernel
+/// routes, and below the IOMMU fault line.
+const MESSAGE_FIRST: u32 = 128;
+const MESSAGE_LINES: usize = 63;
 
 static STATE: SpinLock<State> = SpinLock::new(State {
     functions: [None; FUNCTIONS],
@@ -241,6 +267,8 @@ static STATE: SpinLock<State> = SpinLock::new(State {
     domains: [None; SPACES + 1],
     unattributed: 0,
     flooded: false,
+    messages: [None; MESSAGE_LINES],
+    trace: None,
 });
 
 fn encode(at: Address) -> u32 {
@@ -698,6 +726,195 @@ pub fn init() {
     }
 }
 
+/// Masks or unmasks the message on `line`. A line that is not a message is
+/// unchanged. The vector stays masked until `INTERRUPT_ACK`, or the device
+/// sends it again the moment the processor accepts it.
+pub fn mask_message(line: u32, mask: bool) {
+    let state = STATE.lock();
+    let Some(armed) = state.messages.iter().flatten().find(|armed| armed.line == line).copied() else {
+        return;
+    };
+    drop(state);
+    if armed.msix_base == 0 {
+        return;
+    }
+    let at = DIRECT + armed.msix_base as usize + armed.msix_offset as usize + 12;
+    // SAFETY: `msix_base` is the MSI-X BAR programmed for this message, below
+    // 4 GiB, mapped at `DIRECT`. The word is vector 0's control: bit 0 masks it.
+    unsafe { (at as *mut u32).write_volatile(u32::from(mask)) };
+}
+
+/// The message on `line` goes to the processor with APIC ID `apic`. A line
+/// that is not a message is unchanged.
+pub fn route_message(line: u32, apic: u32) {
+    let mut state = STATE.lock();
+    let Some(armed) = state.messages.iter().flatten().find(|armed| armed.line == line).copied() else {
+        return;
+    };
+    let vector = (ioapic::VECTOR as u32 + line) as u8;
+    let entry = Interrupt {
+        vector,
+        destination: apic,
+        level: false,
+        source: Some(armed.source),
+    };
+    let Some(driven) = state.units[armed.unit].as_mut() else {
+        return;
+    };
+    let _ = driven.unit.interrupt(
+        &Mmio(driven.registers),
+        &Frames,
+        driven.table,
+        line as usize,
+        Some(entry),
+    );
+}
+
+impl State {
+    /// One message for the claimed function `address`. The line it raises.
+    fn arm_message(&mut self, address: u32) -> Option<u32> {
+        if !self.remapping {
+            return None;
+        }
+        let index = self.index(address)?;
+        let found = self.functions[index]?;
+        if !found.claimed {
+            return None;
+        }
+        let dmar = self.dmar.as_ref()?;
+        let at = found.function.address;
+        let cover = dmar.cover(at, &|bridge| bridge_of(&self.functions, bridge));
+        let Cover::Unit(unit) = cover else {
+            return None;
+        };
+        let slot = (0..MESSAGE_LINES).find(|&slot| {
+            self.messages[slot].is_none() && !ioapic::exists(MESSAGE_FIRST + slot as u32)
+        })?;
+        let line = MESSAGE_FIRST + slot as u32;
+        let source = at.requester_id();
+        let vector = (ioapic::VECTOR as u32 + line) as u8;
+        let entry = Interrupt {
+            vector,
+            destination: timer::apic_id_of(0),
+            level: false,
+            source: Some(source),
+        };
+        let table = self.units[unit].as_ref()?.table;
+        if table == 0 {
+            return None;
+        }
+        let registers = self.units[unit].as_ref()?.registers;
+        if self.units[unit].as_mut()?.unit.interrupt(
+            &Mmio(registers),
+            &Frames,
+            table,
+            line as usize,
+            Some(entry),
+        ).is_err() {
+            return None;
+        }
+        if !program_message(self, index, line) {
+            let _ = self.units[unit].as_mut()?.unit.interrupt(
+                &Mmio(registers),
+                &Frames,
+                table,
+                line as usize,
+                None,
+            );
+            return None;
+        }
+        let (msix_base, msix_offset) = self.trace.as_ref().map(|trace| (trace.base, trace.offset)).unwrap_or((0, 0));
+        self.messages[slot] = Some(ArmedMessage {
+            line,
+            address,
+            source,
+            unit,
+            msix_base,
+            msix_offset,
+        });
+        Some(line)
+    }
+
+    fn drop_line(&mut self, line: u32) {
+        let Some(slot) = self.messages.iter().position(|armed| armed.is_some_and(|armed| armed.line == line)) else {
+            return;
+        };
+        let armed = self.messages[slot].take().expect("present");
+        self.clear_message(armed);
+    }
+
+    fn drop_address(&mut self, address: u32) {
+        let Some(slot) = self.messages.iter().position(|armed| armed.is_some_and(|armed| armed.address == address)) else {
+            return;
+        };
+        let armed = self.messages[slot].take().expect("present");
+        self.clear_message(armed);
+    }
+
+    fn clear_message(&mut self, armed: ArmedMessage) {
+        if let Some(space) = self.ecam.as_mut()
+            && let Some(found) = self.functions.iter().flatten().find(|found| encode(found.function.address) == armed.address)
+        {
+            pci::disarm_messages(space, &found.function);
+        }
+        if let Some(driven) = self.units[armed.unit].as_mut() {
+            let _ = driven.unit.interrupt(
+                &Mmio(driven.registers),
+                &Frames,
+                driven.table,
+                armed.line as usize,
+                None,
+            );
+        }
+    }
+}
+
+/// Writes the message address into the function's MSI or MSI-X capability.
+fn program_message(state: &mut State, index: usize, line: u32) -> bool {
+    let Some(found) = state.functions[index] else {
+        return false;
+    };
+    let programmed = vtd::message_address(line as u16);
+    let Some(space) = state.ecam.as_mut() else {
+        return false;
+    };
+    let place = pci::arm_message(space, &found.function, programmed, 0);
+    let (trace, enabled) = match place {
+        Some(pci::MessagePlace::Config) => (Some(MessageTrace { offset: 0, base: 0 }), true),
+        Some(pci::MessagePlace::Table { bar, offset }) => {
+            let Some(&(base, pages)) = found.bars.get(usize::from(bar)) else {
+                return false;
+            };
+            let (readback, _) = write_msix(base, pages, offset, programmed);
+            let enabled = readback == programmed && pci::enable_msix(space, &found.function);
+            (Some(MessageTrace { offset, base }), enabled)
+        }
+        None => (None, false),
+    };
+    state.trace = trace;
+    enabled
+}
+
+/// Vector 0 of an MSI-X table in a memory BAR below 4 GiB.
+fn write_msix(base: u64, pages: u64, offset: u32, address: u32) -> (u32, u32) {
+    let bytes = pages.saturating_mul(4096);
+    if pages == 0 || u64::from(offset).saturating_add(16) > bytes || base >= 1 << 32 || offset % 4 != 0 {
+        return (0, 0);
+    }
+    let at = DIRECT + base as usize + offset as usize;
+    // SAFETY: `base` is a memory BAR of a claimed function, below 4 GiB, and
+    // the kernel maps that window at `DIRECT`. These 16 bytes are MSI-X
+    // vector 0: the address, a zero high half, zero data, and an unmasked
+    // control word. The reads say whether the writes reached the device.
+    unsafe {
+        (at as *mut u32).write_volatile(address);
+        ((at + 4) as *mut u32).write_volatile(0);
+        ((at + 8) as *mut u32).write_volatile(0);
+        ((at + 12) as *mut u32).write_volatile(0);
+        ((at as *const u32).read_volatile(), ((at + 12) as *const u32).read_volatile())
+    }
+}
+
 /// The I/O APIC line `line` goes to the processor with APIC ID `apic` from
 /// now on: its interrupt table entry says so.
 pub fn route(line: u32, apic: u32) {
@@ -899,8 +1116,18 @@ impl DmaHost for Hw {
         }
     }
 
+    fn pci_message(address: u32) -> Option<u32> {
+        let mut state = STATE.lock();
+        state.arm_message(address)
+    }
+
+    fn pci_message_drop(line: u32) {
+        STATE.lock().drop_line(line);
+    }
+
     fn pci_released(address: u32) {
         let mut state = STATE.lock();
+        state.drop_address(address);
         let Some(index) = state.index(address) else {
             return;
         };

@@ -605,6 +605,7 @@ def check_block(text):
         problems.append(f"saw '{PANIC.search(text).group(0)}'")
     for line in (
         "block: serving",
+        "block: the queue interrupt is the device's message",
         "store: serving 2 partitions",
         "esp: the boot file is unchanged and the other copy is installed",
         "files: serving a pool of 1024 KiB on the data partition",
@@ -1190,7 +1191,7 @@ def check(text, cores, arm=False, machine=None, window=None):
         "fuzzer: survived",
         "allocating after: answered",
         "fuzzer: a call that does not exist is invalid",
-        "version: 3.8 features 0x3fff",
+        "version: 3.9 features 0x7fff",
         # A fault handler maps the missing page and resumes, then ends it.
         "root: lazy: mapped the page it wrote to and resumed it",
         "lazy: the page is here, and holds 42",

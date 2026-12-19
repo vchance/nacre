@@ -87,6 +87,15 @@ pub trait DmaHost: Arch {
     fn pci_virtio(_address: u32, _which: u64) -> Option<(u64, u64, u64, u64)> {
         None
     }
+    /// Arms one message interrupt of the claimed function at `address` and
+    /// returns the line it raises. `None` when the machine does not remap
+    /// interrupts or the function has no message capability.
+    fn pci_message(_address: u32) -> Option<u32> {
+        None
+    }
+    /// The message on `line` is gone: the table entry is cleared and the
+    /// function stops raising it. A line that is not a message is unchanged.
+    fn pci_message_drop(_line: u32) {}
 
     /// How many levels the tables the IOMMU walks have: 3 or 4.
     fn dma_levels() -> usize {

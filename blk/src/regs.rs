@@ -124,6 +124,15 @@ pub fn notify_off(bar: &mut impl Regs) -> u16 {
     bar.read16(QUEUE_NOTIFY_OFF)
 }
 
+/// Points queue 0 at MSI-X vector `vector` (`0xffff` is none). The value the
+/// device kept.
+pub fn queue_vector(bar: &mut impl Regs, vector: u16) -> u16 {
+    bar.write16(QUEUE_SELECT, 0);
+    // queue_msix_vector, virtio 1.2 section 4.1.4.3. `0xffff` means none.
+    bar.write16(0x1a, vector);
+    bar.read16(0x1a)
+}
+
 /// The driver gives up. The status becomes `FAILED` and nothing else is written.
 pub fn fail(bar: &mut impl Regs) {
     bar.write8(DEVICE_STATUS, FAILED);

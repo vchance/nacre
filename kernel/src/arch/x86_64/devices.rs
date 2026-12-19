@@ -17,7 +17,7 @@ use nacre_core::scheduler::MAX_DOMAINS;
 use crate::mm::PAGE;
 
 use super::local;
-use super::{exception, ioapic, screen};
+use super::{exception, ioapic, screen, timer};
 
 /// The four serial ports, as (first port, count). COM1 is also the kernel's
 /// console: the serial driver shares its output with the kernel, which only
@@ -114,14 +114,17 @@ pub fn load_ports(core: usize, domain: usize) {
 
 pub fn mask_line(line: u32) {
     ioapic::mask(line);
+    super::iommu::mask_message(line, true);
 }
 
 pub fn unmask_line(line: u32) {
     ioapic::unmask(line);
+    super::iommu::mask_message(line, false);
 }
 
 pub fn route_line(line: u32, core: usize) {
     if core < local::count() {
         ioapic::route(line, core);
+        super::iommu::route_message(line, timer::apic_id_of(core));
     }
 }

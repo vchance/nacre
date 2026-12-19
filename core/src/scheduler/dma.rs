@@ -159,6 +159,21 @@ impl<H: Host> Locked<'_, '_, H> {
         Ok(Some(short([status::OK, mark, 0, 0])))
     }
 
+    /// `MESSAGE`: one interrupt the function in `function` raises by a message.
+    pub(super) fn message(&mut self, d: usize, function: u64, destination: u64) -> Reply {
+        let (_, held) = self.function_named(d, function)?;
+        let line = H::pci_message(held.address).ok_or(status::NOT_PERMITTED)?;
+        match self.claim(d, Claim::Line(line), rights::CONTROL, destination, |slot| {
+            Object::Interrupt { line, slot }
+        }) {
+            Ok(made) => Ok(made),
+            Err(status) => {
+                H::pci_message_drop(line);
+                Err(status)
+            }
+        }
+    }
+
     /// A function object has gone: it is detached and may master the bus no
     /// longer.
     pub(super) fn free_function(&mut self, slot: Slot) {

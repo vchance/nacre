@@ -23,7 +23,8 @@ mod scan;
 pub use bar::{Bar, BarKind, Bars, read_bars, size_bars};
 pub use cap::{
     Capability, Express, ExtendedCapability, Msi, MsiX, PortType, VirtioCapability, VirtioKind,
-    capabilities, express, extended_capabilities, find_capability, msi, msix, virtio, virtio_of,
+    arm_message, capabilities, disarm_messages, enable_msix, express, extended_capabilities,
+    find_capability, msi, msix, virtio, virtio_of, MessagePlace,
 };
 pub use dt::{Host, Space, WINDOWS, Window, device_tree_hosts};
 pub use ecam::{Ecam, mcfg};

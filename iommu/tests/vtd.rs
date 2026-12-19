@@ -4,7 +4,8 @@ mod common;
 
 use common::{Event, Model, Options};
 use iommu::vtd::{
-    Caps, Failure, Fault, Interrupt, Memory, Refusal, Registers, Unit, entry, entry_address, table_entry,
+    Caps, Failure, Fault, Interrupt, Memory, Refusal, Registers, Unit, entry, entry_address,
+    message_address, table_entry,
 };
 use proptest::prelude::*;
 
@@ -383,6 +384,16 @@ fn interrupts_are_remapped_only_as_the_table_says() {
     assert_eq!(rig.model.interrupt(0xff00, 4), Some((0x34, 3)));
     rig.unit.interrupt(&rig.model, &rig.model, table, 4, None).unwrap();
     assert_eq!(rig.model.interrupt(0xff00, 4), None);
+}
+
+#[test]
+fn a_message_address_names_its_table_entry() {
+    let address = message_address(24);
+    assert_eq!(address >> 20, 0xFEE);
+    assert_eq!(address >> 4 & 1, 1, "remappable format");
+    assert_eq!(address >> 3 & 1, 0, "no subhandle");
+    let index = ((address >> 2 & 1) << 15) | (address >> 5 & 0x7fff);
+    assert_eq!(index, 24);
 }
 
 #[test]

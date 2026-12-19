@@ -279,6 +279,13 @@ pub struct Fault {
     pub read: bool,
 }
 
+/// The MSI address that names interrupt-table entry `index` (VT-d 5.1.6).
+/// The format bit is set and the subhandle is not, so the data register stays
+/// zero and the index is the handle in the address.
+pub fn message_address(index: u16) -> u32 {
+    0xFEE0_0000 | (u32::from(index & 0x7fff) << 5) | (u32::from(index >> 15) << 2) | (1 << 4)
+}
+
 /// An interrupt remapping table entry for a remapped interrupt (9.9).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Interrupt {

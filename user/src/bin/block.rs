@@ -7,24 +7,29 @@
 //! The claim then maps the common and device BARs, reads the device
 //! configuration, and brings up queue 0. It serves one session on the
 //! endpoint in slot 1: `INFO`, `READ`, `WRITE` and `FLUSH`, one call each.
-//! A request that is not done in two seconds retires the device. It does
-//! not bind an interrupt: the kernel has no message interrupt for a driver
-//! yet (`docs/iommu.md`).
+//! Where the machine remaps interrupts, queue 0 raises one message and the
+//! driver waits for it. A request that is not done in two seconds still
+//! retires the device.
 #![no_std]
 #![no_main]
+
+use core::sync::atomic::AtomicU64;
+use core::sync::atomic::Ordering::Relaxed;
 
 use nacre_blk::{
     admit, answer, blocks_of, bring_up, decide, device_config, fail, features_of, info_record,
     info_words, max_queue, notify_at, notify_off, offered_features, queue_parts, queue_size,
+    queue_vector,
     op, reply_of, request_chain, sector_of, virtqueue, Action, Info, Limits, Mark, Offer, Queue, Refuse, Regs,
     Status, AVAIL_IDX, AVAIL_RING, BAR_BYTES, BLK_SIZE, BLK_SIZE_AT, CONFIG_WCE, ID_BYTES,
     MAX_TRANSFER, S_IOERR, S_OK, S_UNSUPP, T_FLUSH, T_GET_ID, T_IN, T_OUT, USED_IDX, WRITEBACK_AT,
     BeforeClaim,
 };
 use user::{
-    allocate, clock, create_reply, delete, device_memory, dma_attach, dma_create, dma_map, dma_unmap,
-    guarded, map, pci_claim, pci_info, pci_virtio, println, range_create, range_derive, range_info,
-    receive, reply, slots, BUDGET, Error, Message, NEVER, NO_SLOT,
+    allocate, clock, create_notification, create_reply, delete, device_memory, dma_attach, dma_create,
+    dma_map, dma_unmap, guarded, interrupt_ack, interrupt_bind, map, message, pci_claim, pci_info,
+    pci_virtio, println, range_create, range_derive, range_info, receive, reply, slots, wait_until,
+    BUDGET, Error, Message, NEVER, NO_SLOT,
 };
 
 user::program!(main);
@@ -219,6 +224,13 @@ fn bring(index: usize, address: u32, mark: Mark) -> Result<(), &'static str> {
         fail(&mut regs);
         return Err("virtio-blk logical block is not one this driver can use");
     };
+    if let Ok(isr) = region(index, 3)
+        && let Ok(bar) = map_bar(index, isr.bar)
+        && let Some(at) = add(bar, isr.offset)
+    {
+        ISR.store(at as u64 + 1, Relaxed);
+    }
+    arm_queue(&mut regs, function);
     let mut posted = 0u16;
     let id_addr = QUEUE_IOVA + id_at as u64;
     let mut identity = [0u8; ID_BYTES];
@@ -600,23 +612,92 @@ fn kick(
     write16_ram(avail + AVAIL_IDX, *posted);
     write16(notify, 0);
     let used = QUEUE_AT + layout.device as usize + USED_IDX;
-    if !wait_used(used, *posted) {
+    if !wait_used(regs, used, *posted) {
         fail(regs);
         return Err(());
     }
     Ok(read8(QUEUE_AT + chain.status_at))
 }
 
-fn wait_used(at: usize, want: u16) -> bool {
+/// The message interrupt and the notification it signals, plus one. Zero
+/// when the driver is polling.
+static INTERRUPT: AtomicU64 = AtomicU64::new(0);
+static NOTIFY: AtomicU64 = AtomicU64::new(0);
+/// The ISR byte plus one, so zero means there is none.
+static ISR: AtomicU64 = AtomicU64::new(0);
+
+/// Reads the ISR, which drops the device's pending status, and unmasks the
+/// message. A message that arrived after the previous read stays masked
+/// until this runs.
+fn quiet() {
+    let isr = ISR.load(Relaxed);
+    if isr != 0 {
+        let _ = read8((isr - 1) as usize);
+    }
+    let interrupt = INTERRUPT.load(Relaxed);
+    if interrupt != 0 {
+        let _ = interrupt_ack(interrupt - 1);
+    }
+}
+
+/// Binds queue 0's message when the kernel can program one.
+fn arm_queue(regs: &mut Mmio, function: u64) {
+    let Ok(interrupt) = message(function) else {
+        return;
+    };
+    let Ok(note) = create_notification(BUDGET) else {
+        return;
+    };
+    if interrupt_bind(interrupt, note, 1).is_err() {
+        return;
+    }
+    // A device with MSI-X sends nothing until the queue names a vector.
+    // One that kept `0xffff` is left to the poll.
+    // No vector until a request is actually waiting. Otherwise every completion
+    // interrupts the copy that follows it.
+    if queue_vector(regs, 0xffff) != 0xffff {
+        return;
+    }
+    INTERRUPT.store(interrupt + 1, Relaxed);
+    NOTIFY.store(note + 1, Relaxed);
+    println!("block: the queue interrupt is the device's message");
+}
+
+fn wait_used(regs: &mut Mmio, at: usize, want: u16) -> bool {
     let start = clock();
     let deadline = start.saturating_add(PATIENCE_NS);
+    let note = NOTIFY.load(Relaxed);
+    if read16_ram(at) == want {
+        core::sync::atomic::fence(core::sync::atomic::Ordering::Acquire);
+        return true;
+    }
+    if note == 0 {
+        loop {
+            if read16_ram(at) == want {
+                core::sync::atomic::fence(core::sync::atomic::Ordering::Acquire);
+                return true;
+            }
+            let now = clock();
+            if now >= deadline || now < start {
+                return false;
+            }
+        }
+    }
+    // Ask for one message, wait for it, then stop them again.
+    if queue_vector(regs, 0) != 0 {
+        return false;
+    }
+    let _ = wait_until(note - 1, 0, deadline);
+    let _ = queue_vector(regs, 0xffff);
+    quiet();
+    let grace = clock().saturating_add(1_000_000);
     loop {
         if read16_ram(at) == want {
             core::sync::atomic::fence(core::sync::atomic::Ordering::Acquire);
             return true;
         }
         let now = clock();
-        if now >= deadline || now < start {
+        if now >= grace || now < start {
             return false;
         }
     }

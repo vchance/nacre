@@ -562,6 +562,7 @@ impl<H: Host> Locked<'_, '_, H> {
                 let bound = {
                     let mut state = s.line(usize::from(slot));
                     H::mask_line(state.number);
+                    H::pci_message_drop(state.number);
                     state.masked = true;
                     state.bound.take()
                 };

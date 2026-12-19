@@ -992,6 +992,13 @@ pub fn interrupt_create(control: u64, line: u64) -> Result<u64, Error> {
     slots::placed(|slot| syscall(call::INTERRUPT_CREATE, [control, line, slot, 0]).map(drop))
 }
 
+/// One message interrupt of the PCI function in `function`: returns its slot.
+/// The kernel programs the message. `NOT_PERMITTED` when the machine does
+/// not remap interrupts.
+pub fn message(function: u64) -> Result<u64, Error> {
+    slots::placed(|slot| syscall(call::MESSAGE, [function, slot, 0, 0]).map(drop))
+}
+
 /// The `count` I/O ports from `first` (x86-64): returns the slot of the
 /// capability, which lets this program use them as long as it holds it.
 pub fn ports_create(control: u64, first: u16, count: u16) -> Result<u64, Error> {
