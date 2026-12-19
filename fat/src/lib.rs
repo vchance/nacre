@@ -1,6 +1,6 @@
 //! FAT32 for the EFI system partition (`docs/fat.md`).
 //!
-//! The note is a proposal. This crate reads and writes the bytes it is
+//! The note is accepted. This crate reads and writes the bytes it is
 //! given. It does not call a device. The layout is the one the boot stick
 //! uses (`scripts/test-matrix.py`): 512-byte sectors, short names, two FAT
 //! copies. An update writes a second file and does not change the bytes of

@@ -1,8 +1,7 @@
 # The GUID partition table
 
-Status: **proposal**, not accepted. The hostile-read requirement is
-withdrawn (12x, 2026-12-18). Nothing is built into a program until the
-owner accepts this note.
+Status: **accepted**, 2026-12-18. The library `nacre-gpt` is this note.
+The driver does not parse a partition table.
 
 `docs/filesystem.md` 4.3: the block service exposes a whole device. A
 GPT reader is a library with no system calls. The storage manager, which

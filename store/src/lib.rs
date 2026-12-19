@@ -1,6 +1,6 @@
 //! One range of a whole device per partition (`docs/storage.md`).
 //!
-//! The note is a proposal. This crate reads the table with [`nacre_gpt`] and
+//! The note is accepted. This crate reads the table with [`nacre_gpt`] and
 //! does not call a device. The block driver still serves the whole device
 //! and does not parse a partition table.
 #![no_std]

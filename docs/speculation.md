@@ -1,10 +1,11 @@
 # Speculation and microarchitectural attacks: the policy
 
-Status: proposal, written 2026-12-15 because the owner decided the policy is
-written now (docs/review-2026-12-15.md 12a, decision 7). **Nothing here is
-built except the Meltdown refusal** (section 2). The owner has decided that
-there is a table per attack class, that trust groups are a domain attribute and
-that there is an SMT policy; the contents below are proposed, not decided.
+Status: **accepted** by the owner, 2026-12-18. Written 2026-12-15 because
+the owner decided the policy is written now (docs/review-2026-12-15.md 12a,
+decision 7). **Nothing here is built except the Meltdown refusal** (section
+2). The owner has decided that there is a table per attack class, that trust
+groups are a domain attribute and that there is an SMT policy, and on
+2026-12-18 accepted the text below. Unverified claims stay marked.
 
 Hardware facts carry a source ([n], section 11). What I could not check
 against vendor or Linux documentation is marked **(unverified)** and collected

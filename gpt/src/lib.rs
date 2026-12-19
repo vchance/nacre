@@ -1,6 +1,6 @@
 //! A GUID partition table, read and checked (`docs/gpt.md`).
 //!
-//! The note is a proposal. Nothing here makes a system call. The storage
+//! The note is accepted. Nothing here makes a system call. The storage
 //! manager, which would hand out one range per partition, is not in this crate.
 #![no_std]
 #![forbid(unsafe_code)]

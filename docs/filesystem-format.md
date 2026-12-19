@@ -1,7 +1,8 @@
 # The file system's on-disk format, version 1
 
-Status: **proposal**, 2026-12-16, the companion of `docs/filesystem.md` (the
-"note" below). It is stage F0 of the note's plan (section 24) and item 1 of its
+Status: **accepted**, 2026-12-18, the companion of `docs/filesystem.md` (the
+"note" below). The `EXPERIMENTAL` flag stays until a version is declared
+stable. It is stage F0 of the note's plan (section 24) and item 1 of its
 hardening checklist (23.3): the exact bytes that stage F1, the crate `fs`
 (package `nacre-fs`), reads and writes. The crate's module `format` is this
 document as code, and the two must not differ. The format carries the

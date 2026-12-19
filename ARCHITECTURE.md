@@ -188,7 +188,7 @@ Order: an entropy source and wall-clock time as capabilities first (built, docs/
 
 - A block driver domain owns the disk and hands out extent capabilities.
 - System images live in a read-only, content-addressed store, verified by hash on read.
-- A persistent, crash-safe file system that several programs share is required for a general OS and is not designed. It is a large project of its own. A proposal, not accepted: docs/filesystem.md. Its core (the crate `fs`) is built on the host, and a first file service on a pool in memory is written and has not run on a machine: docs/filesystem-service.md, also a proposal.
+- A persistent, crash-safe file system that several programs share is `docs/filesystem.md`, accepted 2026-12-18. Its core (the crate `fs`) is built on the host. The file service (`docs/filesystem-service.md`, accepted 2026-12-17) runs on a pool in memory in the test kernel, and on the data partition of the virtio disk in the kernel built with the `block` feature.
 
 ## 11. Processors and accelerators
 

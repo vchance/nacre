@@ -1,6 +1,6 @@
 # The file system: a versioned, verified, capability-named store
 
-Status: **proposal**, second revision, 2026-12-16. Stages F0 and F1 are
+Status: **accepted**, 2026-12-18. Second revision, 2026-12-16. Stages F0 and F1 are
 built (section 24.1): the format note and the core crate `fs`, on the host
 only. Stage F3, the file service on a pool in memory, is written in the
 smaller form the owner settled after the hostile read
@@ -10,8 +10,8 @@ protocol is `docs/filesystem-service.md`, accepted 2026-12-17, **which
 replaces sections 11, 12.1 to 12.3 and the F3 row of section 24 here for
 that stage**. Where this note and that one differ, that one is what F3
 builds. Nothing else is built.
-It is not accepted: `CONTRIBUTING.md` requires a hostile read by someone
-who did not write it (section 27).
+The owner accepted this note on 2026-12-18 (section 27). The hostile-read
+requirement is withdrawn (12x, 2026-12-18).
 
 The owner decided the note's five questions on 2026-12-16
 (`docs/review-2026-12-15.md` 12k; section 26.1 here). Three went as
@@ -138,7 +138,7 @@ system does.
 | The client pays for a session's memory | `docs/ipc.md` 4.9, 4.14 | Buffer pools and the private pages of a private mapping come from the client's budget. Shared mapped pages are the service's cache (12.4.11) |
 | Every page is paid for by one budget; no overcommit, no swap, no demand paging by the kernel; mapping is eager | `ARCHITECTURE.md` 2, 7, `docs/limits.md` 3 | Caches have fixed budgets. Mapped files are served from the file service's own memory, so the first three hold; "mapping is eager" needs an exception (section 12.4) |
 | A page fault is delivered to a fault endpoint, not served by the kernel; the handler may map the page and resume the thread | `ARCHITECTURE.md` 7, `docs/faults.md` 3 | Paging a file in on demand needs a user-level pager: the file service. The endpoint is per thread and set by the thread's maker, so the service needs a way to be the handler for one address range only (12.4.4) |
-| The kernel queue batches kernel operations; it carries no payload. One queue a thread, entered only by its maker (12c.4). A proposal, re-read, not yet accepted or built | `docs/queue.md` 1, 6.2, 11, 20, 29 | Both services use it to batch `SIGNAL` and `INTERRUPT_ACK` in one `ENTER` (in line, stage Q1) and a watchdog `TIMEOUT` (parked, stage Q3). A block service still blocks in the synchronous `WAIT` on the notification its interrupt signals: a queue may not park a request there (rule P8, decision 12i.3). Data stays on rings |
+| The kernel queue batches kernel operations; it carries no payload. One queue a thread, entered only by its maker (12c.4). Accepted 2026-12-18, not built | `docs/queue.md` 1, 6.2, 11, 20, 29 | Both services use it to batch `SIGNAL` and `INTERRUPT_ACK` in one `ENTER` (in line, stage Q1) and a watchdog `TIMEOUT` (parked, stage Q3). A block service still blocks in the synchronous `WAIT` on the notification its interrupt signals: a queue may not park a request there (rule P8, decision 12i.3). Data stays on rings |
 | The generator refuses when unseeded; the wall clock may be absent, may step, and "confirmed" is weak | `docs/entropy-and-time.md` 6, 7; 12f, 12g.5 | No key or nonce from weak bytes. Ordering never uses the wall clock |
 | Trust groups; caches and timing between groups are not promised closed | `docs/speculation.md`, `ARCHITECTURE.md` 3 | A shared file cache is a timing channel between clients. Stated, not solved (section 18) |
 | CPU time is a reservation; a shared server needs budgets and donation before it takes untrusted callers | 12a.6, `docs/realtime.md` | File I/O carries no real-time promise. Per-session throttling is the service's job |
@@ -1143,11 +1143,11 @@ request beyond them answers `FULL`. A client dying removes its session's
 memory under the service. The ring library's guarded copies are to handle
 that (`docs/ipc.md` 4.15), and **they are built in part**: ABI 3.6 has
 unmap notices and `RECOVER`, and the `user` library has guarded copy
-routines (`user::guarded`), but the `ring` crate's own accesses to its
-region do not go through them yet (`docs/ipc.md` decision 52). Until they
-do, a service that is inside the ring library when a client's session
-memory goes is ended by the fault (corrected 2026-12-16;
-`docs/review-filesystem-f3.md`, finding F-1).
+routines (`user::guarded`), and the `ring` crate's own accesses to its
+region go through them (`docs/ipc.md` decision 52). A fault in one is
+`ProtocolError::Lost`. The file service still does not use the ring
+(corrected 2026-12-16; `docs/review-filesystem-f3.md`, finding F-1, and
+`docs/filesystem-service.md`).
 
 ### 12.4 Memory-mapped files: the full semantics, and what they cost
 
@@ -1163,8 +1163,7 @@ the choice is looked at again.
 Nothing in this section is needed before stage F3, and stages F1 and F2
 do not change (12.4.13). The kernel work is specified here as
 *requirements*; its design belongs in a kernel note of its own
-(`docs/pager.md`, not written), accepted under `CONTRIBUTING.md` before
-any of it is built.
+(`docs/pager.md`, accepted 2026-12-18). None of that kernel work is built.
 
 #### 12.4.1 What a mapped file is elsewhere
 
@@ -1709,7 +1708,7 @@ F2.
 
 | Kernel stage | What | Size (*estimates*: kernel and `core`, then tests) |
 |---|---|---|
-| **The pager note** | `docs/pager.md`: the design behind 12.4.4, with the lock order, the teardown steps, and the loom models owed; read by someone who did not write it | A note |
+| **The pager note** | `docs/pager.md`, accepted 2026-12-18: the design behind 12.4.4, with the lock order, the teardown steps, and the loom models owed. Not built | A note |
 | **M1** | The region object and its record; `REGION_CREATE`, `REGION_ATTACH`, `REGION_MAP`, `REGION_UNMAP`; fault routing, the fail answer with a cause, the deadline; teardown from all four directions; `abi` and `user` | 1,100 to 1,300 + 1,500 to 1,800; `abi` 100; `user` 250 |
 | **M2** | `REGION_PROTECT`; raising an entry's access on both architectures; the three operations in the queue | 300 to 400 + 400 to 500 |
 | **M3** | By measurement: `REGION_AGE`; freeing emptied tables; taking the fault path off the world lock | Open, and the last is not small |
@@ -2201,7 +2200,7 @@ driver and no QEMU. Stage F3 needs none either. The mapping stages
 
 | Stage | What | Size | Needs |
 |---|---|---|---|
-| **F0** | This note accepted. The format note. The reference model | 500 | A hostile reader |
+| **F0** | This note accepted. The format note. The reference model | 500 | The owner |
 | **F1** | Crate `fs`: one device, one clear volume, files and directories, attributes, transactions, the checkpoint protocol, history, retention, pins, `open_at`, `diff`, hash verification. **The format version, the feature flags and the `EXPERIMENTAL` flag in the root record; opening read-only** (23.2). An in-memory block device with crash and fault injection; a file-backed one. A host tool to make, inspect, check and `export` images. The crash harness, the oracles, the fuzzers | 6,000 to 9,000 | Nothing but the host |
 | **F2** | Two metadata copies, mirrors, scrub and repair, segment moves. Encryption, the key table, `purge` (decision 12k.2), locking. Branches. Quotas and the reserve. **The salvage tool** (23.2) | 5,000 to 7,000 | The cryptography review before its keys matter |
 | **F3** | The file service on the real kernel: sessions on rings, handles, grants, export and revoke; the caches, **in the shape mapping needs** (memory objects, chunk units, clean chunks named by pointer; 12.4.13); `MAP` of a fixed version, eager, as a read-only memory object; the read-only mount and the first-mount warning (23.2); the `user` library's file interface. Runs against a **RAM block service** (a memory object), so it needs no driver and no IOMMU | 3,500 to 5,500 | Rings and sessions as `docs/ipc.md` specifies. The kernel queue helps (stage Q1 is enough), and is not required |
@@ -2570,7 +2569,7 @@ Three, each with a recommendation. None blocks stages F1 to F3.
 2. **Where does the kernel work for mapping go in the kernel's order?**
    (a) Now, beside the queue and the drivers.
    (b) After F3 runs with eager maps: then the pager note
-   (`docs/pager.md`), a hostile read of it, kernel M1, and FM1. M2 and
+   (`docs/pager.md`), its acceptance, kernel M1, and FM1. M2 and
    FM2 follow only when M1 has been measured on a real machine.
    (c) Not until locking resumes (12a.5), because of the three
    exclusive holds a fault (12.4.12).
@@ -2590,15 +2589,21 @@ Three, each with a recommendation. None blocks stages F1 to F3.
    the design gives every other request; the cost is that a program on
    a very slow device may be failed while the device is only slow.
 
-## 27. Ready for acceptance?
+## 27. Acceptance
 
-**No. It is still a proposal.** The first revision was written in one
+**Accepted by the owner, 2026-12-18.** The whole note, including the
+encryption sections and section 12.4. `docs/pager.md` is accepted the
+same day. This commit does not build them.
+
+The readiness review below is what the text said before that. The
+hostile-read requirement it mentions is withdrawn (12x, 2026-12-18).
+
+The first revision was written in one
 sitting by one author. This second revision (2026-12-16) records the
 owner's decisions, redesigns mapped files and rewrites section 23; it
 was written by one author on the day of the decisions and nobody else
 has read it. The owner's answers decide the note's questions. They do
-not accept the note: `CONTRIBUTING.md` requires a hostile read by someone
-who did not write it.
+not by themselves accept the note.
 
 - What is done: the requirements from Nacre's own notes; a survey with
   sources and with what was not read marked; twenty decisions with
@@ -2609,7 +2614,7 @@ who did not write it.
   statement 6 of 10.2; section 13's table; section 23; the corrections
   to 4.2 and 17.4 for `docs/iommu.md` as built and to section 2 for
   `docs/queue.md` as revised.
-- Where a hostile reader should push first:
+- Where to push first:
   1. Section 6.4, the dead-list rule, with branches and with retention
      dropping several commits at once. It is stated, not proven.
   2. Section 9.1: the nonce construction, and whether a hash tree under a
@@ -2640,8 +2645,9 @@ who did not write it.
      (`docs/realtime.md` 8) survives tens of thousands of exclusive
      holds a second from one program's faults.
 - Written since: the format note (`docs/filesystem-format.md`, stage
-  F0). Not yet written: the pager note (`docs/pager.md`), needed before
-  kernel stage M1.
+  F0), accepted with this note on 2026-12-18. The pager note is
+  `docs/pager.md`, accepted the same day. Kernel stage M1 is not started
+  by that acceptance.
 - Read hostilely on 2026-12-16, before stage F3:
   `docs/review-filesystem-f3.md`. Its findings are not yet worked into
   this note.
@@ -2649,8 +2655,9 @@ who did not write it.
   or memory (section 25). None of them carries a decision alone, but a
   reader who knows ZFS's dead lists, Btrfs's chunk layer or Zircon's
   pager well should check that they are described fairly.
-- Recommendation: have the note read hostilely; then accept sections
+- Recommendation, as it stood: the hostile-read requirement is withdrawn (12x). Accept sections
   4, 5, 6, 8, 10 and 22 with stage F1. Hold the encryption sections
   (7, 9) until someone qualified has read them (12k.3), and hold
   section 12.4 until the pager note exists: F1 to F3 do not wait for
-  either.
+  either. The owner accepted the whole note on 2026-12-18, including
+  the sections this recommendation held.

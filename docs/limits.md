@@ -837,8 +837,8 @@ No global table of anything.
 | Shootdown sets, port bitmap, metric counters in arrays | in the domain and thread records; the metrics page layout changes, so do this before docs/metrics.md step 2 | |
 
 **Waiters and timer entries are of two kinds** (added 2026-12-16, for
-`docs/queue.md` sections 11 and 19; that note is a proposal, and this
-paragraph binds L4 only if it is accepted). Stage Q3 of the queue parks
+`docs/queue.md` sections 11 and 19; that note is accepted, 2026-12-18, and this
+paragraph binds L4 when stage Q3 is built). Stage Q3 of the queue parks
 requests, so L4's lists must not be written for threads alone:
 
 - A notification has two waiter lists, thread records and queue records,

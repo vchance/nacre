@@ -1,12 +1,12 @@
 # The kernel queue: batched, completion-based kernel operations
 
-Status: **proposal, second revision**, 2026-12-16. Nothing here is built. First
+Status: **accepted**, 2026-12-18. Second revision, 2026-12-16. Nothing here is built. First
 committed 2026-12-15 (`70d6993`). This revision answers the independent review
 (`docs/review-entropy-and-queue.md` part 2, items Q1 to Q12) under the owner's
 decisions in `docs/review-2026-12-15.md` sections 12a (item 3), 12c, 12g and
 12i.
-It is not accepted: `CONTRIBUTING.md` leaves that to the owner, after a reader
-who did not write this revision has read it. That read was made on 2026-12-16
+The owner accepted this note on 2026-12-18. Nothing here is built by that
+acceptance. A reader who did not write this revision read it on 2026-12-16
 and changed sections 4, 5, 7 to 9, 11, 13, 15, 16, 18 and 19; what it found is
 in section 27, its questions in section 28 and its verdict in section 29.
 The owner decided those questions (12j) and asked for one more read, of the
@@ -1798,7 +1798,7 @@ starts until this note is accepted.
 | Q0 | What is left of it: `status::CANCELLED`; the index-clamp helper of `docs/speculation.md`. (Caller-chosen slots, ABI 2.0, and owning handles are **built**.) | nothing | 80 + 120 |
 | Q1 | **The in-line queue.** `core/src/batch.rs`; the object and its use record; `QUEUE_CREATE` (only `f` = 0); `ENTER` with sections and window slot 1 (5.2); copy-then-validate; every operation of the first three rows of 6.2, the long ones in line, in steps, through `Thread::work`; `LINK` (no chain can wait yet), `QUIET`; death by every cause, with no records to end; `abi::batch`; the `user` batch builder; `spawn` through it; the measurements | Q0 | 900 + 1 000; `abi` 120; `user` 350 |
 | Q2 | **Records and stepped requests.** The record type, measured (section 9); `Work` and `Making` moved into it, for threads and queues alike; the budget's two lists in place of the scans of threads; `ALLOCATE`, `DESTROY`, `REVOKE`, `MAP`, `MAP_INTO`, `DELETE` and the freeing steps interleaved; the waiting chain; `CANCEL` and `CANCEL_ALL`; request deadlines checked at steps; ending records in steps (13) | Q1. No longer waits for limits L2, which is built: the stepped calls exist in the thread form, and moving them is this stage's largest part | 1 400 + 1 300 |
-| QB | `BIND`, as `docs/ipc.md` 4.4, after its lock protocol is written into `docs/ipc.md` 4.13 (a proposal and what it lacks: section 18.1) | independent of Q1 and Q2 | 250 + 350 |
+| QB | `BIND`, as `docs/ipc.md` 4.4, after its lock protocol is written into `docs/ipc.md` 4.13 (accepted 2026-12-18; what 4.13 still lacks: section 18.1) | independent of Q1 and Q2 | 250 + 350 |
 | Q3 | **Parked requests.** First the loom models M1 to M5 of section 11 ("the models that are owed"), passing and failing where it says; then the second waiter list of a notification and the signal's steps 2 and 3; rules P1 to P5, P8 and P9; the queue's timer entry, by thread slot, and the flag for `has_deadlines`; blocking in `ENTER`; `WAIT`, `MULTI`, `TIMEOUT` | Q2; limits L4 with the paragraph added to `docs/limits.md` section 6 by this revision (waiter and timer entries of two kinds); QB for servers that block in `RECEIVE` | 700 + 900 |
 | Q4 | `WIDE` entries; queued `SEND` (deadline 0) and `REPLY` with capabilities; a domain's stepped end | Q3; limits L6 | 400 + 400 |
 | Q5 | Measure on real machines. Only then decide: completions from any core, steps while blocked, several requests a stretch, whether synchronous `ALLOCATE`, `DESTROY` and `REVOKE` go | Q3 | none planned |

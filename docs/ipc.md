@@ -1,6 +1,6 @@
 # IPC redesign
 
-Status: proposal (review item #4), partly built. Of section 5, steps 1 to 5,
+Status: **accepted** by the owner, 2026-12-18. Partly built. Of section 5, steps 1 to 5,
 7 and 8 are built, step 6 in part (decisions 29 to 37), and of step 9 the
 kernel's half and the `user` library's (ABI 3.6, decisions 46 to 53, read
 by another in `docs/review-recover-3-6.md`, the owner's answers in

@@ -1,7 +1,8 @@
 # The storage manager
 
-Status: **proposal**, not accepted. The hostile-read requirement is
-withdrawn (12x, 2026-12-18). Nothing here is a program yet.
+Status: **accepted**, 2026-12-18. `nacre-store` is the library and
+`store` is the program, embedded only in the kernel built with the
+`block` feature.
 
 `docs/virtio-blk.md` gives the first client the whole device. This note
 is the program that will run the GPT reader and hand out one range per
