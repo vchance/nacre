@@ -50,6 +50,9 @@ const CLIENT_IOVA: u64 = 0x2000_0000;
 const PAGE: usize = 4096;
 /// How long one read may take. The note leaves the number to the driver.
 const PATIENCE_NS: u64 = 2_000_000_000;
+// A device may sample the old vector before publishing the used entry.
+// Bound the delay of a missing notification independently of device failure.
+const RECHECK_NS: u64 = 1_000_000;
 
 fn main(_argument: usize) {
     // The mark bits `decide` uses are `abi::dma::quality`.
@@ -684,9 +687,12 @@ fn wait_used(regs: &mut Mmio, at: usize, want: u16) -> bool {
             if !armed {
                 return false;
             }
-            let woke = wait_until(note - 1, 0, deadline).is_ok();
-            quiet();
-            woke
+            let check = deadline.min(clock().saturating_add(RECHECK_NS));
+            let wake = wait_until(note - 1, 0, check);
+            if wake.is_ok() {
+                quiet();
+            }
+            matches!(wake, Ok(_) | Err(Error::TimedOut))
         },
     );
     if armed {

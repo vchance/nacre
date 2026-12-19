@@ -798,11 +798,18 @@ fn virtio(boot: &Boot) -> Result<(), &'static str> {
         give(driver_ep, 1, RECEIVE, 0),
     ];
     let block = start(boot, "block", 0, &driver, PAGES).ok_or("virtio-blk did not start")?;
+    // Reading the disk and validating GPT can outlast a client's first
+    // request deadline. Start those clocks only when store can receive.
+    let partitions = create_notification(BUDGET).map_err(|_| "no storage readiness notification")?;
     let manager = [
+        give(partitions, 2, SIGNAL, 0),
         give(driver_ep, 0, SEND | GRANT, 0),
         give(client_ep, 1, RECEIVE, 0),
     ];
     let store = start(boot, "store", 0, &manager, 2048).ok_or("storage manager did not start")?;
+    wait_until(partitions, 0, clock().saturating_add(VIRTIO_PATIENCE))
+        .map_err(|_| "storage manager did not finish partition discovery")?;
+    delete(partitions).map_err(|_| "could not release storage readiness notification")?;
     let esp_cap = derive(client_ep, SEND | GRANT, 1).map_err(|_| "could not badge the EFI partition")?;
     let data_cap = derive(client_ep, SEND | GRANT, 2).map_err(|_| "could not badge the data partition")?;
     let esp = start(boot, "esp", 0, &[give(esp_cap, 0, SEND | GRANT, 0)], PAGES).ok_or("the EFI updater did not start")?;

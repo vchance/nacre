@@ -26,6 +26,8 @@ use user::{
 const DRIVER: u64 = 0;
 /// The endpoint clients call.
 const CLIENTS: u64 = 1;
+/// Root starts the partition clients after this signal.
+const READY: u64 = 2;
 /// The buffer the device writes and reads. One page.
 const BUFFER_AT: usize = 0x4000_b000_0000;
 /// How long one call may take. The driver gives up after two seconds.
@@ -39,6 +41,7 @@ user::program!(main);
 fn main(_argument: usize) {
     user::slots::reserve(DRIVER);
     user::slots::reserve(CLIENTS);
+    user::slots::reserve(READY);
     if let Err(what) = run() {
         println!("store: WRONG, {what}");
     }
@@ -84,7 +87,6 @@ fn run() -> Result<(), &'static str> {
     if ranges.len() < 2 {
         return Err("the disk has fewer than two writable partitions");
     }
-    println!("store: serving {} partitions", ranges.len());
     serve(&ranges, logical_usize)
 }
 
@@ -100,6 +102,9 @@ fn serve(ranges: &[Range], logical: usize) -> Result<(), &'static str> {
     guarded::arm().map_err(|_| "no recovery")?;
     let answer_slot = create_reply(BUDGET).map_err(|_| "could not make a reply")?;
     let mut sessions: [Option<Session>; 2] = [None, None];
+    println!("store: serving {} partitions", ranges.len());
+    user::signal(READY).map_err(|_| "could not signal partition readiness")?;
+    let _ = delete(READY);
     loop {
         let incoming = match receive(CLIENTS, answer_slot, 1, NEVER) {
             Ok(incoming) => incoming,
