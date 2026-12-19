@@ -30,6 +30,13 @@ pub mod op {
     pub const DISCARD: u32 = 6;
     /// (start, count, 1 to keep write). Narrows the session's range.
     pub const DERIVE: u32 = 7;
+    /// (start, count, 1 to keep write). The program derives a kernel range
+    /// inside the device and moves that capability to the caller. The
+    /// in-memory service does not: this needs the kernel.
+    pub const RANGE: u32 = 8;
+    /// (). The storage manager moves the caller's partition range to the
+    /// caller. The driver answers [`super::answer::UNSUPPORTED`].
+    pub const HANDOFF: u32 = 9;
 }
 
 /// What an answer's label says. A medium error also names the block in word 0.

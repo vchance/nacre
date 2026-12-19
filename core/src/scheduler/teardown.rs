@@ -608,6 +608,7 @@ impl<H: Host> Locked<'_, '_, H> {
                 s.metrics.budget_destroyed();
                 None
             }
+            Object::Range { .. } => None,
             Object::DeviceControl | Object::Service(_) => unreachable!("the kernel's own"),
         };
         self.make_dead(id);

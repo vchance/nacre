@@ -9,7 +9,8 @@
 //!
 //! **Destination slots.** Every call that puts a new capability in the
 //! caller's table (`ALLOCATE`, `SPLIT`, `CREATE`, `DERIVE`, `THREAD_CREATE`,
-//! `DOMAIN_CREATE`, `DEVICE_MEMORY`, `INTERRUPT_CREATE`, `PORTS_CREATE`) takes
+//! `DOMAIN_CREATE`, `DEVICE_MEMORY`, `INTERRUPT_CREATE`, `PORTS_CREATE`,
+//! `RANGE_CREATE`, `RANGE_DERIVE`) takes
 //! the slot to put it in from the caller, as its last argument, and a message
 //! received with capabilities puts them in the window of slots the receiver
 //! named (`RECEIVE_BASE_SHIFT`). The kernel never chooses a slot, and there is
@@ -524,6 +525,27 @@ pub mod call {
     /// `INVALID` if `start` is not below `end`; `BAD_ADDRESS` if the range
     /// or `resume` is not in program memory. Needs no capability.
     pub const RECOVER: u64 = 56;
+    /// (budget, start, blocks, write, destination): a new range, a root, in
+    /// slot `destination` (version 3.8, `feature::RANGE`). `write` is 0 or 1.
+    /// `blocks` is not zero, and `start + blocks` does not wrap: otherwise
+    /// `INVALID`. It costs no pages of its own, only its share of a chunk,
+    /// paid by the budget (`rights::SPEND`). The capability has `rights::READ`.
+    /// `RANGE_INFO` of a root answers that object's own id, packed with the
+    /// generation in the high 32 bits and the index in the low 32. That word
+    /// is never zero. The kernel does not know which device a root names.
+    pub const RANGE_CREATE: u64 = 57;
+    /// (range, start, blocks, write, destination): a new range inside the one
+    /// in `range`, in slot `destination`. It may not leave the parent. A
+    /// writable child of a read-only parent is `NOT_PERMITTED`. `blocks` of
+    /// zero, a `write` other than 0 or 1, or a range that wraps or leaves the
+    /// parent is `INVALID`. The child names the parent's origin: a root's own
+    /// packed id, or the origin the parent already names. Needs `rights::READ`.
+    /// Paid for by the budget that paid for the parent.
+    pub const RANGE_DERIVE: u64 = 58;
+    /// (range) -> (start, blocks, write, origin). `origin` is the packed id of
+    /// the root this range was derived from, or this object's own packed id
+    /// when it is a root. Needs `rights::READ`.
+    pub const RANGE_INFO: u64 = 59;
 }
 
 /// PCI functions and DMA: `call::PCI_INFO` to `call::DMA_PHYSICAL`
@@ -661,6 +683,7 @@ pub const fn destination_word(number: u64) -> Option<usize> {
         | call::PCI_CLAIM => Some(2),
         call::DERIVE | call::DOMAIN_CREATE | call::DEVICE_MEMORY | call::PORTS_CREATE => Some(3),
         call::DMA_CREATE => Some(1),
+        call::RANGE_CREATE | call::RANGE_DERIVE => Some(4),
         _ => None,
     }
 }
@@ -689,7 +712,7 @@ pub mod sched {
 /// The ABI version this interface describes. The kernel reports it with
 /// `call::VERSION`.
 pub const VERSION_MAJOR: u64 = 3;
-pub const VERSION_MINOR: u64 = 7;
+pub const VERSION_MINOR: u64 = 8;
 
 /// The most pages one memory object has (`call::ALLOCATE`): 509 GiB, what a
 /// tree of three levels of page lists holds. More than any machine's budget
@@ -755,6 +778,10 @@ pub mod feature {
     /// `PCI_INFO`'s fourth word names a virtio structure (`docs/virtio-blk.md`).
     /// Callers that pass zero are unchanged.
     pub const VIRTIO: u64 = 4096;
+    /// A range of blocks: `RANGE_CREATE`, `RANGE_DERIVE` and `RANGE_INFO`
+    /// (calls 57 to 59). A derived range cannot leave its parent. The kernel
+    /// does not know which device a root names.
+    pub const RANGE: u64 = 8192;
     /// Every feature this kernel has.
     pub const ALL: u64 = THREADS
         | DOMAINS
@@ -768,7 +795,8 @@ pub mod feature {
         | BUDGETS
         | ADMISSION
         | RECOVERY
-        | VIRTIO;
+        | VIRTIO
+        | RANGE;
 }
 
 /// What `CREATE` makes. Threads and domains are not here: they are made by

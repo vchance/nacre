@@ -27,12 +27,16 @@ carried through and not interpreted. The EFI system partition is a
 range like any other.
 
 The program `store` is the driver's one client. The kernel built with
-the `block` feature also carries `part`, started once for each of two
-partitions. The test kernel's 17 images are unchanged. `store` keeps the
-driver session on the whole device. A client's endpoint is badged with
-its partition. `READ` and `WRITE` name blocks from the start of that
-partition. A transfer that [`nacre_store::place`] refuses is not sent to
-the driver. There is still no kernel object for a range.
+the `block` feature also carries `esp`, `files` and `bound`. The test
+kernel's 17 images are unchanged. `store` keeps the driver session on
+the whole device. A client's endpoint is badged with its partition.
+`READ` and `WRITE` name blocks from the start of that partition. A
+transfer that [`nacre_store::place`] refuses is not sent to the driver.
+`HANDOFF` asks the driver for a kernel range of that partition
+(`call::RANGE_DERIVE` of the driver's root) and moves the capability to
+the client. The driver then refuses a transfer that presents the range
+and leaves it, and a range whose origin is not that root, after `store`
+is gone.
 
 ## What this note leaves out
 

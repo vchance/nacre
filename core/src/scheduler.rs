@@ -1905,6 +1905,9 @@ impl<H: Host> Scheduler<H> {
             call::TIME_SET => self.time_set(i, args[0], args[1]),
             call::ALLOCATE => self.allocate(i, args[0], args[1], args[2]),
             call::CREATE => self.create_call(i, args[0], args[1], args[2]),
+            call::RANGE_CREATE => self.range_create_call(i, args),
+            call::RANGE_DERIVE => self.range_derive_call(i, args),
+            call::RANGE_INFO => self.range_info_call(i, args),
             call::SPLIT => self.split_call(i, args[0], args[1], args[2]),
             call::WRITE => {
                 let reply = self.write(i, args[0], args[1]);

@@ -16,15 +16,15 @@
 use nacre_blk::{
     admit, answer, blocks_of, bring_up, decide, device_config, fail, features_of, info_record,
     info_words, max_queue, notify_at, notify_off, offered_features, queue_parts, queue_size,
-    reply_of, request_chain, virtqueue, Action, Info, Limits, Mark, Offer, Queue, Refuse, Regs,
+    op, reply_of, request_chain, sector_of, virtqueue, Action, Info, Limits, Mark, Offer, Queue, Refuse, Regs,
     Status, AVAIL_IDX, AVAIL_RING, BAR_BYTES, BLK_SIZE, BLK_SIZE_AT, CONFIG_WCE, ID_BYTES,
     MAX_TRANSFER, S_IOERR, S_OK, S_UNSUPP, T_FLUSH, T_GET_ID, T_IN, T_OUT, USED_IDX, WRITEBACK_AT,
     BeforeClaim,
 };
 use user::{
-    allocate, clock, create_reply, delete, device_memory, dma_attach, dma_create, dma_map, guarded,
-    map, pci_claim, pci_info, pci_virtio, println, receive, reply, slots, BUDGET, Message, NEVER,
-    NO_SLOT,
+    allocate, clock, create_reply, delete, device_memory, dma_attach, dma_create, dma_map, dma_unmap,
+    guarded, map, pci_claim, pci_info, pci_virtio, println, range_create, range_derive, range_info,
+    receive, reply, slots, BUDGET, Error, Message, NEVER, NO_SLOT,
 };
 
 user::program!(main);
@@ -258,14 +258,19 @@ fn bring(index: usize, address: u32, mark: Mark) -> Result<(), &'static str> {
     // A fault in the client's buffer is recovered. Without that, `INFO`
     // still answers in the four words and does not write the record.
     let guarded_copy = guarded::arm().is_ok();
+    let root = range_create(BUDGET, 0, info.blocks, u64::from(!info.writes_refused))
+        .map_err(|_| "virtio-blk could not name its range")?;
+    let origin = range_info(root).map_err(|_| "virtio-blk could not read its range")?.origin;
     println!("block: serving");
-    serve(regs, notify_regs, layout, size, space, info, posted, guarded_copy)
+    serve(regs, notify_regs, layout, size, space, info, posted, guarded_copy, root, origin)
 }
 
 /// The one session's buffer.
 struct Session {
     bytes: u64,
     at: usize,
+    /// The buffer capability. A later open drops it.
+    slot: u64,
 }
 
 fn serve(
@@ -277,6 +282,8 @@ fn serve(
     info: Info,
     mut posted: u16,
     guarded_copy: bool,
+    root: u64,
+    origin: u64,
 ) -> Result<(), &'static str> {
     let answer_slot = create_reply(BUDGET).map_err(|_| "virtio-blk could not make a reply")?;
     let mut session: Option<Session> = None;
@@ -294,7 +301,34 @@ fn serve(
             drop_slot(brought);
             continue;
         }
-        let limits = Limits {
+        let asked = incoming.message.label;
+        // A new client replaces the session, so the device can be used after
+        // the program that opened it is gone.
+        if asked == op::OPEN && session.is_some() {
+            close_session(space, &mut session);
+        }
+        if asked == op::RANGE {
+            drop_slot(brought);
+            let (label, words, grant) = grant_range(root, incoming.message.words);
+            finish(answer_slot, label, words, grant);
+            continue;
+        }
+        let dropped = matches!(asked, op::READ | op::WRITE | op::FLUSH);
+        let shift = if dropped {
+            let found = presented(brought, origin);
+            drop_slot(brought);
+            match found {
+                Ok(shift) => shift,
+                Err(status) => {
+                    let (label, words) = reply_of(status);
+                    finish(answer_slot, label, words, None);
+                    continue;
+                }
+            }
+        } else {
+            None
+        };
+        let mut limits = Limits {
             logical: info.logical,
             blocks: info.blocks,
             window: session.as_ref().map(|s| s.bytes).unwrap_or(0),
@@ -306,9 +340,17 @@ fn serve(
             range_blocks,
             range_write,
         };
-        let (label, words) = match admit(&limits, incoming.message.label, incoming.message.words) {
+        if let Some(view) = &shift {
+            // The call's block is relative to the presented range.
+            limits.range_start = 0;
+            limits.range_blocks = view.blocks;
+            limits.range_write = view.write;
+        }
+        let (label, words) = match admit(&limits, asked, incoming.message.words) {
             Err(status) => {
-                drop_slot(brought);
+                if !dropped {
+                    drop_slot(brought);
+                }
                 reply_of(status)
             }
             Ok(Action::Open { bytes }) => open_session(
@@ -323,7 +365,10 @@ fn serve(
                 info_answer(&mut gone, &session, &info, guarded_copy)
             }
             Ok(Action::Read { block, sector, bytes }) => {
-                drop_slot(brought);
+                let Some((sector, block)) = placed(&shift, block, sector, info.logical) else {
+                    finish(answer_slot, answer::INVALID, [0; 4], None);
+                    continue;
+                };
                 transfer(
                     &mut regs,
                     notify,
@@ -340,7 +385,10 @@ fn serve(
                 )
             }
             Ok(Action::Write { block, sector, bytes }) => {
-                drop_slot(brought);
+                let Some((sector, block)) = placed(&shift, block, sector, info.logical) else {
+                    finish(answer_slot, answer::INVALID, [0; 4], None);
+                    continue;
+                };
                 transfer(
                     &mut regs,
                     notify,
@@ -364,7 +412,6 @@ fn serve(
                 reply_of(Status::Ok)
             }
             Ok(Action::Flush) => {
-                drop_slot(brought);
                 transfer(
                     &mut regs,
                     notify,
@@ -381,8 +428,70 @@ fn serve(
                 )
             }
         };
-        let _ = reply(answer_slot, &Message::new(label, words));
+        finish(answer_slot, label, words, None);
     }
+}
+
+/// A range the caller presented. Block numbers in the call are relative to `start`.
+struct Presented {
+    start: u64,
+    blocks: u64,
+    write: bool,
+}
+
+/// `Some` when the caller presented a range whose origin is `origin`.
+fn presented(slot: u16, origin: u64) -> Result<Option<Presented>, Status> {
+    if slot == NO_SLOT {
+        return Ok(None);
+    }
+    match range_info(u64::from(slot)) {
+        Ok(info) if info.origin == origin => Ok(Some(Presented {
+            start: info.start,
+            blocks: info.blocks,
+            write: info.write,
+        })),
+        _ => Err(Status::Invalid),
+    }
+}
+
+/// The sector to post, and the block a medium error names. A presented range
+/// makes the caller's block relative.
+fn placed(shift: &Option<Presented>, block: u64, sector: u64, logical: u32) -> Option<(u64, u64)> {
+    match shift {
+        Some(view) => {
+            let absolute = view.start.checked_add(block)?;
+            Some((sector_of(absolute, logical)?, block))
+        }
+        None => Some((sector, block)),
+    }
+}
+
+fn grant_range(root: u64, words: [u64; 4]) -> (u32, [u64; 4], Option<u16>) {
+    match range_derive(root, words[0], words[1], words[2]) {
+        Ok(slot) => (answer::OK, [0; 4], Some(slot as u16)),
+        Err(Error::NotPermitted) => (answer::READ_ONLY, [0; 4], None),
+        Err(_) => (answer::INVALID, [0; 4], None),
+    }
+}
+
+fn finish(answer_slot: u64, label: u32, words: [u64; 4], grant: Option<u16>) {
+    let mut message = Message::new(label, words);
+    if let Some(slot) = grant {
+        message = message.with_capabilities(&[slot], true);
+    }
+    if reply(answer_slot, &message).is_err() {
+        if let Some(slot) = grant {
+            let _ = delete(u64::from(slot));
+        }
+    }
+}
+
+fn close_session(space: u64, session: &mut Option<Session>) {
+    let Some(old) = session.take() else {
+        return;
+    };
+    let _ = dma_unmap(space, CLIENT_IOVA);
+    let _ = delete(old.slot);
 }
 
 fn open_session(
@@ -401,7 +510,7 @@ fn open_session(
         let _ = delete(slot);
         return reply_of(Status::Invalid);
     }
-    *session = Some(Session { bytes, at: CLIENT_AT });
+    *session = Some(Session { bytes, at: CLIENT_AT, slot });
     reply_of(Status::Ok)
 }
 

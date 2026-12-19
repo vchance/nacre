@@ -156,3 +156,8 @@ bench = false
 name = "esp"
 test = false
 bench = false
+
+[[bin]]
+name = "bound"
+test = false
+bench = false

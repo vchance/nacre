@@ -918,13 +918,71 @@ fn version_tells_the_abi_version_and_features() {
     );
     assert_eq!(
         rig.answer(p),
-        [status::OK, 3, 7, abi::feature::ALL, 0, 0, 0, 0]
+        [status::OK, 3, 8, abi::feature::ALL, 0, 0, 0, 0]
     );
     // The next number after the last does not exist.
     assert_eq!(
         rig.call(p, call::CONTEXT_INFO + 1, [0; 4]),
         Outcome::Reply([status::INVALID, 0, 0])
     );
+}
+
+#[test]
+fn a_range_names_its_origin_and_cannot_leave_its_parent() {
+    let (mut rig, p, _) = one(&[]);
+    let budget = BUDGET_SLOT as u64;
+    assert_eq!(
+        rig.call8(p, call::RANGE_CREATE, [budget, 0, 0, 1, 0, 0, 0, 0]),
+        failed(status::INVALID)
+    );
+    assert_eq!(
+        rig.call8(p, call::RANGE_CREATE, [budget, 10, 4, 2, 0, 0, 0, 0]),
+        failed(status::INVALID)
+    );
+    let Outcome::Reply([status::OK, root, 0]) =
+        rig.call8(p, call::RANGE_CREATE, [budget, 100, 50, 1, 0, 0, 0, 0])
+    else {
+        panic!("range was not created");
+    };
+    assert_eq!(
+        rig.call(p, call::RANGE_INFO, [root, 0, 0, 0]),
+        Outcome::Reply([status::OK, 100, 50])
+    );
+    let info = rig.answer(p);
+    assert_eq!(info[3], 1);
+    let id = rig.object_in(p, root).expect("the range");
+    let packed = (u64::from(id.generation()) << 32) | id.index() as u64;
+    assert_eq!(info[4], packed);
+    assert_ne!(packed, 0);
+
+    let Outcome::Reply([status::OK, child, 0]) =
+        rig.call8(p, call::RANGE_DERIVE, [root, 110, 20, 0, 0, 0, 0, 0])
+    else {
+        panic!("range was not derived");
+    };
+    assert_eq!(
+        rig.call(p, call::RANGE_INFO, [child, 0, 0, 0]),
+        Outcome::Reply([status::OK, 110, 20])
+    );
+    assert_eq!(rig.answer(p)[3], 0);
+    assert_eq!(rig.answer(p)[4], packed);
+    assert_eq!(
+        rig.call8(p, call::RANGE_DERIVE, [root, 140, 20, 1, 0, 0, 0, 0]),
+        failed(status::INVALID)
+    );
+    assert_eq!(
+        rig.call8(p, call::RANGE_DERIVE, [child, 110, 10, 1, 0, 0, 0, 0]),
+        failed(status::NOT_PERMITTED)
+    );
+    assert_eq!(
+        rig.call8(p, call::RANGE_DERIVE, [root, 100, 0, 1, 0, 0, 0, 0]),
+        failed(status::INVALID)
+    );
+    assert_eq!(
+        rig.call(p, call::RANGE_INFO, [budget, 0, 0, 0]),
+        failed(status::NO_CAPABILITY)
+    );
+    rig.check();
 }
 
 #[test]

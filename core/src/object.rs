@@ -275,6 +275,17 @@ pub enum Object<A: Arch> {
         /// its lock.
         freeing: Count,
     },
+    /// A range of blocks (`abi::call::RANGE_CREATE`). `origin` is 0 when this
+    /// object is a root: `RANGE_INFO` then answers this object's own packed
+    /// id. A derived range stores the root's packed id, so a driver can tell
+    /// a range it handed out from one a caller made for itself. The fields do
+    /// not change. The kernel does not know which device a root names.
+    Range {
+        start: u64,
+        blocks: u64,
+        write: bool,
+        origin: u64,
+    },
 }
 
 /// What a budget holds, as read at one moment.

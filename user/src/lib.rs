@@ -755,6 +755,46 @@ pub fn create_at(budget: u64, made: u64, slot: u64) -> Result<(), Error> {
     syscall(call::CREATE, [budget, made, slot, 0]).map(drop)
 }
 
+/// What `range_info` reports (`abi::call::RANGE_INFO`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RangeInfo {
+    pub start: u64,
+    pub blocks: u64,
+    pub write: bool,
+    /// The packed id of the root, or of this object when it is a root.
+    pub origin: u64,
+}
+
+/// A new root range (`abi::call::RANGE_CREATE`), paid for by `budget`.
+/// `write` is 0 or 1. Returns its slot.
+pub fn range_create(budget: u64, start: u64, blocks: u64, write: u64) -> Result<u64, Error> {
+    slots::placed(|destination| {
+        let [status, ..] = syscall8(call::RANGE_CREATE, [budget, start, blocks, write, destination, 0, 0, 0]);
+        check(status)
+    })
+}
+
+/// A new range inside `parent` (`abi::call::RANGE_DERIVE`). `write` is 0 or 1.
+/// Returns its slot.
+pub fn range_derive(parent: u64, start: u64, blocks: u64, write: u64) -> Result<u64, Error> {
+    slots::placed(|destination| {
+        let [status, ..] = syscall8(call::RANGE_DERIVE, [parent, start, blocks, write, destination, 0, 0, 0]);
+        check(status)
+    })
+}
+
+/// The bounds and origin of the range in `slot`.
+pub fn range_info(slot: u64) -> Result<RangeInfo, Error> {
+    let [status, start, blocks, write, origin, ..] = syscall8(call::RANGE_INFO, [slot, 0, 0, 0, 0, 0, 0, 0]);
+    check(status)?;
+    Ok(RangeInfo {
+        start,
+        blocks,
+        write: write != 0,
+        origin,
+    })
+}
+
 /// Sets the context's priority (higher runs first, 1 to `abi::sched::LEVELS`)
 /// and core (`abi::NONE`: this one). `Invalid` for a core there is not.
 pub fn context_set(context: u64, priority: u64, core: u64) -> Result<(), Error> {

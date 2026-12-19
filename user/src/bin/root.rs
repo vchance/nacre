@@ -15,7 +15,7 @@ use user::link::lodger::{HELLO, LOAN, REPORT, TAKEN};
 use user::link::{large, stubborn};
 #[cfg(target_arch = "x86_64")]
 use user::ports_create;
-use user::rights::{ALL, CONTROL, GRANT, READ, RECEIVE, SEND, SPEND};
+use user::rights::{ALL, CONTROL, GRANT, READ, RECEIVE, SEND, SIGNAL, SPEND, WAIT};
 use user::spawn::{Give, Program, spawn_then};
 use user::{
     context_bind, context_set, create_context, wait_until,
@@ -836,10 +836,30 @@ fn virtio(boot: &Boot) -> Result<(), &'static str> {
     .ok_or("the second reader did not start")?;
     wait_ended(reread, "the second reader did not end")?;
     domain_end(files).map_err(|_| "the file service did not end")?;
+    let ready = create_notification(BUDGET).map_err(|_| "could not make a notification")?;
+    let go = create_notification(BUDGET).map_err(|_| "could not make a notification")?;
+    let bound_cap = derive(client_ep, SEND | GRANT, 1).map_err(|_| "could not badge the EFI partition")?;
+    let bound = start(
+        boot,
+        "bound",
+        0,
+        &[
+            give(bound_cap, 0, SEND | GRANT, 0),
+            give(driver_ep, 1, SEND | GRANT, 0),
+            give(ready, 2, SIGNAL, 0),
+            give(go, 3, WAIT, 0),
+        ],
+        PAGES,
+    )
+    .ok_or("the range client did not start")?;
+    let give_up = clock().saturating_add(VIRTIO_PATIENCE);
+    wait_until(ready, 0, give_up).map_err(|_| "the range client did not take its range")?;
     domain_end(store).map_err(|_| "storage manager did not end")?;
+    signal(go).map_err(|_| "could not release the range client")?;
+    wait_ended(bound, "the range client did not end")?;
     domain_end(block).map_err(|_| "virtio-blk did not end")?;
     wait_ended(block, "virtio-blk did not end")?;
-    for held in [esp, note, reread, files, store, block, driver_ep, client_ep, files_ep, esp_cap, data_cap, grants] {
+    for held in [esp, note, reread, files, store, block, bound, driver_ep, client_ep, files_ep, esp_cap, data_cap, grants, bound_cap, ready, go] {
         delete(held).map_err(|_| "virtio-blk could not delete")?;
     }
     Ok(())

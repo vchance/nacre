@@ -611,6 +611,7 @@ def check_block(text):
         "files: wrote nacre on the data partition",
         "files: opened a pool of 1024 KiB on the data partition",
         "files: read nacre back from the data partition",
+        "bound: read the EFI boot sector after store was gone; a block past the partition was refused, and so was a range from elsewhere",
         "[kernel] root exited",
         "all programs done, kernel still running",
     ):
@@ -1188,7 +1189,7 @@ def check(text, cores, arm=False, machine=None, window=None):
         "fuzzer: survived",
         "allocating after: answered",
         "fuzzer: a call that does not exist is invalid",
-        "version: 3.7 features 0x1fff",
+        "version: 3.8 features 0x3fff",
         # A fault handler maps the missing page and resumes, then ends it.
         "root: lazy: mapped the page it wrote to and resumed it",
         "lazy: the page is here, and holds 42",

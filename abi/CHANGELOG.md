@@ -7,6 +7,24 @@ meaning of an argument, a result or a status bumps the major version; one that
 adds a call or a feature bit bumps the minor version. `call::VERSION` reports
 both. Call numbers are never reused.
 
+## 3.8 (2026-12-19): a range of blocks
+
+A caller can be kept inside a range after the program that handed the range
+out is gone. The kernel checks the bounds. It does not know which device a
+root names: the driver that creates the root remembers the origin
+`RANGE_INFO` reports, and refuses a range that names a different one.
+
+- `RANGE_CREATE` (57) `(budget, start, blocks, write, destination)`. `write`
+  is 0 or 1. `blocks` is not zero, and `start + blocks` does not wrap.
+  The capability has `rights::READ`. It costs a share of an object chunk.
+- `RANGE_DERIVE` (58) `(range, start, blocks, write, destination)`. The child
+  stays inside the parent. A writable child of a read-only parent is
+  `NOT_PERMITTED`. The child stores the parent's origin: a root's own packed
+  id (generation in the high 32 bits, index in the low 32, never zero), or
+  the origin the parent already stores.
+- `RANGE_INFO` (59) `(range)` answers `(start, blocks, write, origin)`.
+- `feature::RANGE` (bit 13). `VERSION` answers 3.8 and features `0x3fff`.
+
 ## 3.7 (2026-12-18): where a virtio structure sits
 
 `docs/virtio-blk.md` is accepted (12x, 2026-12-18). This is the one kernel change it

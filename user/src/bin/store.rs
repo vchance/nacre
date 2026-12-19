@@ -4,7 +4,8 @@
 //! endpoint clients call. This program reads the partition table and keeps
 //! the driver session on the whole device. Each client is badged with a
 //! partition. A transfer outside that partition is refused here and is not
-//! sent to the driver.
+//! sent to the driver. `HANDOFF` asks the driver for a kernel range of that
+//! partition and moves the capability to the client.
 
 #![no_std]
 #![no_main]
@@ -106,40 +107,74 @@ fn serve(ranges: &[Range], logical: usize) -> Result<(), &'static str> {
         };
         let brought = incoming.message.slots[0];
         let index = incoming.badge.wrapping_sub(1) as usize;
-        let (label, words) = if !incoming.message.called() || index >= ranges.len() || index >= sessions.len() {
+        let (label, words, grant) = if !incoming.message.called() || index >= ranges.len() || index >= sessions.len() {
             drop_slot(brought);
-            (answer::INVALID, [0; 4])
+            (answer::INVALID, [0; 4], None)
         } else {
             match incoming.message.label {
                 op::INFO => {
                     drop_slot(brought);
                     let range = ranges[index];
-                    (answer::OK, [range.blocks, logical as u64, range.start, u64::from(range.write)])
+                    (answer::OK, [range.blocks, logical as u64, range.start, u64::from(range.write)], None)
                 }
-                op::OPEN => open_client(&mut sessions[index], ranges[index], brought, incoming.message.slots[1], incoming.message.words[0], index),
+                op::OPEN => {
+                    let (label, words) = open_client(&mut sessions[index], ranges[index], brought, incoming.message.slots[1], incoming.message.words[0], index);
+                    (label, words, None)
+                }
                 op::READ => {
                     drop_slot(brought);
-                    transfer(&sessions[index], logical, incoming.message.words[0], incoming.message.words[1], false)
+                    let (label, words) = transfer(&sessions[index], logical, incoming.message.words[0], incoming.message.words[1], false);
+                    (label, words, None)
                 }
                 op::WRITE => {
                     drop_slot(brought);
-                    if incoming.message.words[2] != 0 {
+                    let (label, words) = if incoming.message.words[2] != 0 {
                         (answer::UNSUPPORTED, [0; 4])
                     } else {
                         transfer(&sessions[index], logical, incoming.message.words[0], incoming.message.words[1], true)
-                    }
+                    };
+                    (label, words, None)
                 }
                 op::FLUSH => {
                     drop_slot(brought);
-                    flush(&sessions[index])
+                    let (label, words) = flush(&sessions[index]);
+                    (label, words, None)
+                }
+                op::HANDOFF => {
+                    drop_slot(brought);
+                    handoff(ranges[index])
                 }
                 _ => {
                     drop_slot(brought);
-                    (answer::UNSUPPORTED, [0; 4])
+                    (answer::UNSUPPORTED, [0; 4], None)
                 }
             }
         };
-        let _ = reply(answer_slot, &Message::new(label, words));
+        let mut message = Message::new(label, words);
+        if let Some(slot) = grant {
+            message = message.with_capabilities(&[slot as u16], true);
+        }
+        if reply(answer_slot, &message).is_err() {
+            if let Some(slot) = grant {
+                let _ = delete(slot);
+            }
+        }
+    }
+}
+
+/// Asks the driver for this partition's range and moves that capability on.
+fn handoff(range: Range) -> (u32, [u64; 4], Option<u64>) {
+    match driver_range(range.start, range.blocks, u64::from(range.write)) {
+        Ok(slot) => (answer::OK, [0; 4], Some(slot)),
+        Err(_) => (answer::INVALID, [0; 4], None),
+    }
+}
+
+fn driver_range(start: u64, count: u64, write: u64) -> Result<u64, &'static str> {
+    let message = Message::new(op::RANGE, [start, count, write, 0]);
+    match call(DRIVER, &message, 1, deadline()) {
+        Ok(answer) if answer.label == answer::OK && answer.slots[0] != NO_SLOT => Ok(u64::from(answer.slots[0])),
+        _ => Err("virtio-blk range failed"),
     }
 }
 

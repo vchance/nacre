@@ -1,5 +1,5 @@
 //! The calls that hold the world lock only shared (`docs/locking.md`, stage 3):
-//! `ALLOCATE` (`allocate`), `CREATE` and `SPLIT`.
+//! `ALLOCATE` (`allocate`), `CREATE`, `SPLIT`, and the range calls.
 //!
 //! # What a shared call touches, and why that is safe
 //!
@@ -362,4 +362,136 @@ impl<H: Host> Scheduler<H> {
         self.install_root(g, table, d, destination, capability)?;
         DONE
     }
+
+    /// `RANGE_CREATE` by thread `t`.
+    pub(super) fn range_create_call(&self, t: usize, args: [u64; WORDS]) -> Flow {
+        let id = self.id(t);
+        let d = self.domain_of(t);
+        let mut hold = self.hold(t, d, metrics::bucket(call::RANGE_CREATE));
+        let meter = hold.meter();
+        let (g, table) = hold.parts(d);
+        let reply = self.make_range(g, table, meter, d, None, args);
+        if self.settled(&mut hold, id) {
+            return Flow::Ended;
+        }
+        drop(hold);
+        self.complete(t, reply)
+    }
+
+    /// `RANGE_DERIVE` by thread `t`.
+    pub(super) fn range_derive_call(&self, t: usize, args: [u64; WORDS]) -> Flow {
+        let id = self.id(t);
+        let d = self.domain_of(t);
+        let mut hold = self.hold(t, d, metrics::bucket(call::RANGE_DERIVE));
+        let meter = hold.meter();
+        let (g, table) = hold.parts(d);
+        let reply = self.make_range(g, table, meter, d, Some(args[0]), args);
+        if self.settled(&mut hold, id) {
+            return Flow::Ended;
+        }
+        drop(hold);
+        self.complete(t, reply)
+    }
+
+    /// `RANGE_INFO` by thread `t`.
+    pub(super) fn range_info_call(&self, t: usize, args: [u64; WORDS]) -> Flow {
+        let id = self.id(t);
+        let d = self.domain_of(t);
+        let mut hold = self.hold(t, d, metrics::bucket(call::RANGE_INFO));
+        let (g, table) = hold.parts(d);
+        let reply = range_info(g, table, args[0]);
+        if self.settled(&mut hold, id) {
+            return Flow::Ended;
+        }
+        drop(hold);
+        self.complete(t, reply)
+    }
+
+    /// Makes a root when `parent` is none, or a child inside that capability.
+    fn make_range(
+        &self,
+        g: &Global<H>,
+        table: &mut cap::Table,
+        meter: Option<Meter<'_>>,
+        d: usize,
+        parent: Option<u64>,
+        args: [u64; WORDS],
+    ) -> Reply {
+        let (start, blocks, write, destination) = (args[1], args[2], args[3], args[4]);
+        let write = match write {
+            0 => false,
+            1 => true,
+            _ => return Err(status::INVALID),
+        };
+        if !range_fits(start, blocks) {
+            return Err(status::INVALID);
+        }
+        let (budget, origin) = match parent {
+            None => {
+                let budget = checked_capability(table, g, args[0], rights::SPEND, is_budget::<H>)?.object;
+                (budget, 0)
+            }
+            Some(slot) => {
+                let capability = checked_capability(table, g, slot, rights::READ, is_range::<H>)?;
+                let id = capability.object;
+                let (parent_start, parent_blocks, parent_write, parent_origin) = match g.objects.get(id) {
+                    Some(&Object::Range { start, blocks, write, origin }) => (start, blocks, write, origin),
+                    _ => return Err(status::NO_CAPABILITY),
+                };
+                if write && !parent_write {
+                    return Err(status::NOT_PERMITTED);
+                }
+                if !range_covers(parent_start, parent_blocks, start, blocks) {
+                    return Err(status::INVALID);
+                }
+                let budget = g.objects.owner(id).ok_or(status::NO_MEMORY)?;
+                let origin = if parent_origin == 0 { pack_origin(id) } else { parent_origin };
+                (budget, origin)
+            }
+        };
+        let destination = table.check_free(destination).map_err(status_of)?;
+        let object = Object::Range { start, blocks, write, origin };
+        let object = g
+            .objects
+            .create_charged_with(meter, budget, 0, |_| Some(object))
+            .map_err(|ChargeError::NoMemory| status::NO_MEMORY)?;
+        let capability = self.new_capability(g, object, rights::READ);
+        g.note_received(&capability);
+        self.install_root(g, table, d, destination, capability)?;
+        DONE
+    }
+}
+
+fn is_range<H: Host>(object: &Object<H>) -> bool {
+    matches!(object, Object::Range { .. })
+}
+
+/// `start + blocks` does not wrap, and `blocks` is not zero.
+fn range_fits(start: u64, blocks: u64) -> bool {
+    blocks != 0 && start.checked_add(blocks).is_some()
+}
+
+/// `start` and `blocks` name a non-empty range inside the parent.
+fn range_covers(parent_start: u64, parent_blocks: u64, start: u64, blocks: u64) -> bool {
+    let Some(end) = start.checked_add(blocks) else {
+        return false;
+    };
+    let Some(parent_end) = parent_start.checked_add(parent_blocks) else {
+        return false;
+    };
+    blocks != 0 && start >= parent_start && end <= parent_end
+}
+
+fn pack_origin(id: ObjectId) -> u64 {
+    (u64::from(id.generation()) << 32) | id.index() as u64
+}
+
+fn range_info<H: Host>(g: &Global<H>, table: &cap::Table, slot: u64) -> Reply {
+    let capability = checked_capability(table, g, slot, rights::READ, is_range::<H>)?;
+    let id = capability.object;
+    let Some(&Object::Range { start, blocks, write, origin }) = g.objects.get(id) else {
+        return Err(status::NO_CAPABILITY);
+    };
+    let origin = if origin == 0 { pack_origin(id) } else { origin };
+    Ok(Some([status::OK, start, blocks, u64::from(write), origin, 0, 0, 0]))
 }
