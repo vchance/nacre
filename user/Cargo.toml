@@ -12,6 +12,7 @@ font = { path = "../font" }
 loader = { path = "../loader" }
 nacre-files = { path = "../files" }
 nacre-blk = { path = "../blk" }
+nacre-fat = { path = "../fat" }
 nacre-store = { path = "../store" }
 nacre-fs = { path = "../fs", default-features = false }
 ring = { path = "../ring" }
@@ -152,6 +153,6 @@ test = false
 bench = false
 
 [[bin]]
-name = "part"
+name = "esp"
 test = false
 bench = false

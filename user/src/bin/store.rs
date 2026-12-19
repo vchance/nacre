@@ -31,7 +31,7 @@ const BUFFER_AT: usize = 0x4000_b000_0000;
 const PATIENCE_NS: u64 = 15_000_000_000;
 const PAGE: usize = 4096;
 /// A disk larger than this is not what this program reads whole.
-const BLOCKS_MAX: u64 = 256;
+const BLOCKS_MAX: u64 = 8192;
 
 user::program!(main);
 
@@ -109,6 +109,11 @@ fn serve(ranges: &[Range], logical: usize) -> Result<(), &'static str> {
             (answer::INVALID, [0; 4])
         } else {
             match incoming.message.label {
+                op::INFO => {
+                    drop_slot(brought);
+                    let range = ranges[index];
+                    (answer::OK, [range.blocks, logical as u64, range.start, u64::from(range.write)])
+                }
                 op::OPEN => open_client(&mut sessions[index], ranges[index], brought, incoming.message.slots[1], incoming.message.words[0], index),
                 op::READ => {
                     drop_slot(brought);

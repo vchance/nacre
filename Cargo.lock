@@ -683,6 +683,7 @@ dependencies = [
  "font",
  "loader",
  "nacre-blk",
+ "nacre-fat",
  "nacre-files",
  "nacre-fs",
  "nacre-store",

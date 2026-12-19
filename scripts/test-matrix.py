@@ -116,12 +116,14 @@ def make_virtio_disk():
 
 
 def virtio_gpt():
-    """Eighty 512-byte sectors and two writable partitions, at LBA 34 and 40."""
+    """A 2 MiB GPT disk. The EFI partition is a small FAT32 volume. The data
+    partition is 256 blocks of 4096 bytes, which is a pool's minimum."""
     block = 512
-    sectors = 80
+    sectors = 4096
     entries = 128
     table = bytearray(entries * 128)
-    for index, (start, end, name) in enumerate(((34, 39, "efi"), (40, 45, "data"))):
+    parts = ((34, 161, "efi"), (162, 2209, "data"))
+    for index, (start, end, name) in enumerate(parts):
         entry = index * 128
         struct.pack_into(
             "<16s16sQQQ",
@@ -136,6 +138,7 @@ def virtio_gpt():
         encoded = name.encode("utf-16-le")
         table[entry + 56:entry + 56 + len(encoded)] = encoded
     disk = bytearray(block * sectors)
+    disk[34 * block:34 * block + 128 * block] = fat_esp(b"boot-a")
     disk[446 + 4] = 0xEE
     disk[510:512] = b"\x55\xaa"
     array_crc = binascii.crc32(table) & 0xFFFFFFFF
@@ -166,6 +169,66 @@ def virtio_gpt():
         disk[mine * block:mine * block + 92] = header
         disk[at * block:at * block + len(table)] = table
     return disk
+
+
+def fat_esp(payload):
+    """128 sectors of FAT32, the shape `nacre-fat`'s tests use, holding
+    EFI/BOOT/BOOTX64.EFI."""
+    sectors = 128
+    bps = 512
+    volume = bytearray(sectors * bps)
+    volume[0:3] = bytes([0xEB, 0x58, 0x90])
+    volume[3:11] = b"NACRE   "
+    struct.pack_into("<H", volume, 11, 512)
+    volume[13] = 1
+    struct.pack_into("<H", volume, 14, 32)
+    volume[16] = 2
+    volume[21] = 0xF8
+    struct.pack_into("<I", volume, 32, sectors)
+    struct.pack_into("<I", volume, 36, 1)
+    struct.pack_into("<I", volume, 44, 2)
+    volume[82:90] = b"FAT32   "
+    volume[510:512] = b"\x55\xaa"
+    fat = [0] * (bps // 4)
+    fat[0] = 0x0FFFFFF8
+    fat[1] = 0x0FFFFFFF
+    for cluster in (2, 3, 4, 5):
+        fat[cluster] = 0x0FFFFFFF
+    for copy in range(2):
+        at = (32 + copy) * bps
+        for i, value in enumerate(fat):
+            struct.pack_into("<I", volume, at + i * 4, value)
+    data = (32 + 2) * bps
+
+    def put(cluster, blob):
+        at = data + (cluster - 2) * bps
+        volume[at:at + len(blob)] = blob
+
+    put(2, fat_dir([(b"EFI        ", 0x10, 3, 0)]))
+    put(3, fat_dir([
+        (b".          ", 0x10, 3, 0),
+        (b"..         ", 0x10, 0, 0),
+        (b"BOOT       ", 0x10, 4, 0),
+    ]))
+    put(4, fat_dir([
+        (b".          ", 0x10, 4, 0),
+        (b"..         ", 0x10, 3, 0),
+        (b"BOOTX64 EFI", 0x20, 5, len(payload)),
+    ]))
+    put(5, payload)
+    return bytes(volume)
+
+
+def fat_dir(entries):
+    out = bytearray(512)
+    for i, (name, attr, cluster, size) in enumerate(entries):
+        at = i * 32
+        out[at:at + 11] = name
+        out[at + 11] = attr
+        struct.pack_into("<H", out, at + 20, cluster >> 16)
+        struct.pack_into("<H", out, at + 26, cluster & 0xFFFF)
+        struct.pack_into("<I", out, at + 28, size)
+    return out
 
 
 ESP_TYPE = uuid.UUID("c12a7328-f81f-11d2-ba4b-00a0c93ec93b")
@@ -543,10 +606,9 @@ def check_block(text):
     for line in (
         "block: serving",
         "store: serving 2 partitions",
-        "part: wrote a pattern in partition 0 and read it back",
-        "part: wrote a pattern in partition 1 and read it back",
-        "part: a transfer outside partition 0 was refused",
-        "part: a transfer outside partition 1 was refused",
+        "esp: the boot file is unchanged and the other copy is installed",
+        "files: serving a pool of 1024 KiB on the data partition",
+        "files: read nacre back from the data partition",
         "[kernel] root exited",
         "all programs done, kernel still running",
     ):

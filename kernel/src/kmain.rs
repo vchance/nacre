@@ -36,10 +36,11 @@ mod programs {
     /// The virtio-blk driver and the storage manager (docs/storage.md). The
     /// test kernel's seventeen images stay as they are.
     #[cfg(all(feature = "block", not(any(feature = "shell", feature = "scale"))))]
-    pub const IMAGES: [(&str, &[u8]); 3] = [
+    pub const IMAGES: [(&str, &[u8]); 4] = [
         ("block", program!("block")),
         ("store", program!("store")),
-        ("part", program!("part")),
+        ("esp", program!("esp")),
+        ("files", program!("files")),
     ];
     /// The tests' programs.
     #[cfg(not(any(feature = "shell", feature = "scale", feature = "block")))]

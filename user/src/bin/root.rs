@@ -784,34 +784,49 @@ fn wires() -> Result<Wires, Error> {
 }
 
 /// How long the storage manager may take, including the driver's own waits.
-const VIRTIO_PATIENCE: u64 = 15_000_000_000;
+const VIRTIO_PATIENCE: u64 = 60_000_000_000;
 
-/// Starts the driver, the storage manager, and one client for each of the
-/// two partitions (`docs/storage.md`).
+/// Starts the driver, the storage manager, the EFI updater, and the file
+/// service on the data partition.
 fn virtio(boot: &Boot) -> Result<(), &'static str> {
+    use user::files::wiring;
     let driver_ep = create_endpoint(BUDGET).map_err(|_| "virtio-blk could not make an endpoint")?;
     let client_ep = create_endpoint(BUDGET).map_err(|_| "could not make a client endpoint")?;
+    let files_ep = create_endpoint(BUDGET).map_err(|_| "could not make a files endpoint")?;
     let driver = [
         give(CONTROL_SLOT as u64, 0, CONTROL, 0),
         give(driver_ep, 1, RECEIVE, 0),
     ];
     let block = start(boot, "block", 0, &driver, PAGES).ok_or("virtio-blk did not start")?;
-    // GRANT: the manager sends its buffer with OPEN, and receives the clients.
     let manager = [
         give(driver_ep, 0, SEND | GRANT, 0),
         give(client_ep, 1, RECEIVE, 0),
     ];
-    let store = start(boot, "store", 0, &manager, PAGES).ok_or("storage manager did not start")?;
-    let first = derive(client_ep, SEND | GRANT, 1).map_err(|_| "could not badge partition 0")?;
-    let second = derive(client_ep, SEND | GRANT, 2).map_err(|_| "could not badge partition 1")?;
-    let part0 = start(boot, "part", 0, &[give(first, 0, SEND | GRANT, 0)], PAGES).ok_or("partition 0 did not start")?;
-    let part1 = start(boot, "part", 1, &[give(second, 0, SEND | GRANT, 0)], PAGES).ok_or("partition 1 did not start")?;
-    wait_ended(part0, "partition 0 did not end")?;
-    wait_ended(part1, "partition 1 did not end")?;
+    let store = start(boot, "store", 0, &manager, 2048).ok_or("storage manager did not start")?;
+    let esp_cap = derive(client_ep, SEND | GRANT, 1).map_err(|_| "could not badge the EFI partition")?;
+    let data_cap = derive(client_ep, SEND | GRANT, 2).map_err(|_| "could not badge the data partition")?;
+    let esp = start(boot, "esp", 0, &[give(esp_cap, 0, SEND | GRANT, 0)], PAGES).ok_or("the EFI updater did not start")?;
+    let grants = derive(files_ep, SEND | GRANT, 0).map_err(|_| "no capability for grants")?;
+    let service = [
+        give(files_ep, wiring::SERVICE, ALL, 0),
+        give(data_cap, 2, SEND | GRANT, 0),
+    ];
+    let files = start(boot, "files", wiring::ROLE_DISK_SERVICE as u64, &service, FILES_PAGES).ok_or("the file service did not start")?;
+    let note = start(
+        boot,
+        "files",
+        wiring::ROLE_NOTE as u64,
+        &[give(grants, wiring::SERVICE, SEND | GRANT, FILES_GRANT)],
+        PAGES,
+    )
+    .ok_or("the data partition client did not start")?;
+    wait_ended(esp, "the EFI updater did not end")?;
+    wait_ended(note, "the data partition client did not end")?;
+    domain_end(files).map_err(|_| "the file service did not end")?;
     domain_end(store).map_err(|_| "storage manager did not end")?;
     domain_end(block).map_err(|_| "virtio-blk did not end")?;
     wait_ended(block, "virtio-blk did not end")?;
-    for held in [part0, part1, store, block, driver_ep, client_ep, first, second] {
+    for held in [esp, note, files, store, block, driver_ep, client_ep, files_ep, esp_cap, data_cap, grants] {
         delete(held).map_err(|_| "virtio-blk could not delete")?;
     }
     Ok(())

@@ -41,6 +41,15 @@ fn main(argument: usize) {
             let error = serve();
             println!("files: WRONG, the service stopped: {error:?}");
         }
+        wiring::ROLE_DISK_SERVICE => {
+            slots::reserve(DISK);
+            let error = serve_disk();
+            println!("files: WRONG, the service stopped: {error:?}");
+        }
+        wiring::ROLE_NOTE => match note() {
+            Ok(()) => {}
+            Err(error) => println!("files: WRONG, the data partition client failed: {error:?}"),
+        },
         wiring::ROLE_TEST => match test() {
             Ok(()) => println!("filetest: done"),
             Err(error) => println!("filetest: WRONG, a request failed: {error:?}"),
@@ -123,6 +132,121 @@ impl BlockDevice for RamDevice {
     }
 }
 
+/// The data partition, through the storage manager. One filesystem block is
+/// eight 512-byte sectors. Slot [`DISK`] is the endpoint, badged for that
+/// partition.
+const DISK: u64 = 2;
+const DISK_AT: usize = 0x4000_b000_0000;
+const DISK_WAIT: u64 = 15_000_000_000;
+
+#[derive(Clone, Copy)]
+struct DiskDevice {
+    factor: u64,
+    fs_blocks: u64,
+}
+
+impl DiskDevice {
+    fn open() -> Result<Self, Error> {
+        let info = disk_call(&Message::new(nacre_blk::op::INFO, [0; 4]))?;
+        let logical = info.words[1];
+        if logical == 0 || (BLOCK as u64) % logical != 0 {
+            return Err(Error::Invalid);
+        }
+        let factor = (BLOCK as u64) / logical;
+        let fs_blocks = info.words[0] / factor;
+        let buffer = allocate(1)?;
+        let slot = u16::try_from(buffer).map_err(|_| Error::Invalid)?;
+        map(buffer, DISK_AT)?;
+        let open = Message::new(nacre_blk::op::OPEN, [1, 0, 0, 0]).with_capabilities(&[slot], false);
+        disk_call(&open)?;
+        Ok(Self { factor, fs_blocks })
+    }
+
+    fn exchange(&mut self, relative: u64, count: u64, write: bool) -> Result<(), DeviceError> {
+        let label = if write { nacre_blk::op::WRITE } else { nacre_blk::op::READ };
+        match disk_call(&Message::new(label, [relative, count, 0, 0])) {
+            Ok(_) => Ok(()),
+            Err(Error::TimedOut) => Err(DeviceError::Timeout),
+            Err(_) => Err(DeviceError::Gone),
+        }
+    }
+}
+
+fn disk_call(message: &Message) -> Result<Message, Error> {
+    match call(DISK, message, 0, clock().saturating_add(DISK_WAIT)) {
+        Ok(answer) if answer.label == nacre_blk::answer::OK => Ok(answer),
+        Ok(answer) if answer.label == nacre_blk::answer::INVALID => Err(Error::Invalid),
+        Ok(answer) if answer.label == nacre_blk::answer::TIMEOUT => Err(Error::TimedOut),
+        Ok(_) => Err(Error::Invalid),
+        Err(error) => Err(error),
+    }
+}
+
+impl BlockDevice for DiskDevice {
+    fn info(&self) -> DeviceInfo {
+        DeviceInfo {
+            blocks: self.fs_blocks,
+            atomic_bytes: BLOCK as u32,
+            volatile_cache: false,
+            flush: true,
+            fua: false,
+            read_only: false,
+        }
+    }
+
+    fn read(&mut self, block: u64, buffer: &mut [u8]) -> Result<(), DeviceError> {
+        let whole = self.whole(block, buffer.len())?;
+        for index in 0..whole {
+            let relative = (block + index) * self.factor;
+            self.exchange(relative, self.factor, false)?;
+            core::sync::atomic::fence(core::sync::atomic::Ordering::Acquire);
+            let from = index as usize * BLOCK;
+            // SAFETY: `DISK_AT` is the page just read. `buffer` is the caller's.
+            unsafe {
+                core::ptr::copy_nonoverlapping(DISK_AT as *const u8, buffer.as_mut_ptr().add(from), BLOCK);
+            }
+        }
+        Ok(())
+    }
+
+    fn write(&mut self, block: u64, data: &[u8], _fua: bool) -> Result<(), DeviceError> {
+        let whole = self.whole(block, data.len())?;
+        for index in 0..whole {
+            let relative = (block + index) * self.factor;
+            let from = index as usize * BLOCK;
+            for (i, byte) in data[from..from + BLOCK].iter().enumerate() {
+                // SAFETY: `DISK_AT` is the one page mapped for this device.
+                unsafe { ((DISK_AT + i) as *mut u8).write_volatile(*byte) };
+            }
+            core::sync::atomic::fence(core::sync::atomic::Ordering::Release);
+            self.exchange(relative, self.factor, true)?;
+        }
+        Ok(())
+    }
+
+    fn flush(&mut self) -> Result<(), DeviceError> {
+        match disk_call(&Message::new(nacre_blk::op::FLUSH, [0; 4])) {
+            Ok(_) => Ok(()),
+            Err(Error::TimedOut) => Err(DeviceError::Timeout),
+            Err(_) => Err(DeviceError::Gone),
+        }
+    }
+}
+
+impl DiskDevice {
+    fn whole(&self, block: u64, length: usize) -> Result<u64, DeviceError> {
+        if length % BLOCK != 0 {
+            return Err(DeviceError::Range);
+        }
+        let whole = (length / BLOCK) as u64;
+        let end = block.checked_add(whole).ok_or(DeviceError::Range)?;
+        if end > self.fs_blocks {
+            return Err(DeviceError::Range);
+        }
+        Ok(whole)
+    }
+}
+
 /// The time as the engine wants it. The wall clock counts as confirmed only
 /// when something set it (`TIME_SET`, which a time service holds the right
 /// to): what the machine's own clock said at boot is nobody's word.
@@ -180,25 +304,49 @@ impl Shared {
 }
 
 fn serve() -> Error {
-    match serving() {
+    let device = match ram_device() {
+        Ok(device) => device,
+        Err(error) => return error,
+    };
+    match run_service(device, POOL_BLOCKS, "in memory") {
         Ok(never) => match never {},
         Err(error) => error,
     }
 }
 
-fn serving() -> Result<core::convert::Infallible, Error> {
+fn serve_disk() -> Error {
+    let device = match DiskDevice::open() {
+        Ok(device) => device,
+        Err(error) => return error,
+    };
+    let blocks = device.fs_blocks;
+    match run_service(device, blocks, "on the data partition") {
+        Ok(never) => match never {},
+        Err(error) => error,
+    }
+}
+
+fn ram_device() -> Result<RamDevice, Error> {
+    let memory = allocate(POOL_BLOCKS as usize)?;
+    map(memory, POOL_AT)?;
+    Ok(RamDevice { base: POOL_AT, blocks: POOL_BLOCKS })
+}
+
+fn run_service<D: BlockDevice + Clone>(
+    device: D,
+    blocks: u64,
+    place: &str,
+) -> Result<core::convert::Infallible, Error> {
     // Before any thread but this one, and nothing else calls `recover`.
     guarded::arm()?;
     let answer = create_reply(BUDGET)?;
     // Never signalled: waiting on it with a deadline is how the service
     // holds a request back.
     let sleep = create_notification(BUDGET)?;
-    let memory = allocate(POOL_BLOCKS as usize)?;
-    map(memory, POOL_AT)?;
     let mut shared = [Shared { memory: 0, at: 0, token: None }; SESSIONS];
-    for (n, place) in shared.iter_mut().enumerate() {
-        *place = Shared { memory: allocate(BUFFER / PAGE)?, at: BUFFERS_AT + n * BUFFER_SPAN, token: None };
-        map(place.memory, place.at)?;
+    for (n, slot) in shared.iter_mut().enumerate() {
+        *slot = Shared { memory: allocate(BUFFER / PAGE)?, at: BUFFERS_AT + n * BUFFER_SPAN, token: None };
+        map(slot.memory, slot.at)?;
     }
     // The heap in one object: this program has few slots, and they are the
     // sessions' (`docs/filesystem-service.md`, "Slots").
@@ -217,7 +365,6 @@ fn serving() -> Result<core::convert::Infallible, Error> {
         stamp: now(boot).stamp,
         version: 1,
     };
-    let device = RamDevice { base: POOL_AT, blocks: POOL_BLOCKS };
     let fs = match Fs::format(device, options) {
         Ok(fs) => fs,
         Err(error) => {
@@ -227,7 +374,7 @@ fn serving() -> Result<core::convert::Infallible, Error> {
     };
     let mut service = Service::new(fs, Config::F3);
     let mut private = vec![0u8; BUFFER];
-    println!("files: serving a pool of {} KiB in memory, {SESSIONS} sessions at most", POOL_BLOCKS * 4);
+    println!("files: serving a pool of {} KiB {place}, {SESSIONS} sessions at most", blocks * 4);
     loop {
         // Before waiting, and so before a request that is already queued.
         // `request` ticks again with the clock it is given. A client that
@@ -353,13 +500,31 @@ fn serving() -> Result<core::convert::Infallible, Error> {
 }
 
 /// Closes the sessions of clients that have ended.
-fn reap(service: &mut Service<RamDevice>, shared: &mut [Shared; SESSIONS]) {
+fn reap<D: BlockDevice + Clone>(service: &mut Service<D>, shared: &mut [Shared; SESSIONS]) {
     for (slot, place) in shared.iter_mut().enumerate() {
         if service.is_open(slot) && place.token.is_none_or(ended) {
             service.close(slot);
             place.reclaim();
         }
     }
+}
+
+// ---- the data partition ----
+
+fn note() -> Result<(), &'static str> {
+    use user::files::Session;
+    let mut session = Session::open(wiring::SERVICE).map_err(|_| "could not open a session")?;
+    let txn = session.begin().map_err(|_| "could not begin")?;
+    let file = session.create(proto::ROOT_HANDLE, txn, "note", kind::FILE, 0, false).map_err(|_| "could not create")?;
+    session.write(file, txn, 0, b"nacre", true).map_err(|_| "could not write")?;
+    session.commit(txn, true).map_err(|_| "could not commit")?;
+    let mut buf = [0u8; 8];
+    let n = session.read(file, 0, 0, &mut buf).map_err(|_| "could not read")?;
+    if &buf[..n] != b"nacre" {
+        return Err("read back different bytes");
+    }
+    println!("files: read nacre back from the data partition");
+    Ok(())
 }
 
 // ---- the test ----
