@@ -19,7 +19,7 @@ use user::rights::{ALL, CONTROL, GRANT, READ, RECEIVE, SEND, SIGNAL, SPEND, WAIT
 use user::spawn::{Give, Program, spawn_then};
 use user::{
     context_bind, context_set, create_context, wait_until,
-    BUDGET, Error, Fault, Message, allocate, clock, create_endpoint, create_notification,
+    BUDGET, Error, Fault, Message, allocate, call, clock, create_endpoint, create_notification,
     create_reply, delete, derive, destroy, domain_ceiling, domain_create, domain_end, domain_give, domain_info, end_faulted_program,
     fault_handler,
     interrupt_create, map_into, println, receive, reply, resume, revoke, signal, split,
@@ -824,18 +824,8 @@ fn virtio(boot: &Boot) -> Result<(), &'static str> {
     wait_ended(note, "the data partition client did not end")?;
     domain_end(files).map_err(|_| "the file service did not end")?;
     wait_ended(files, "the file service did not end")?;
-    let files = start(boot, "files", wiring::ROLE_DISK_SERVICE as u64, &service, FILES_PAGES)
-        .ok_or("the file service did not start again")?;
-    let reread = start(
-        boot,
-        "files",
-        wiring::ROLE_REREAD as u64,
-        &[give(grants, wiring::SERVICE, SEND | GRANT, FILES_GRANT)],
-        PAGES,
-    )
-    .ok_or("the second reader did not start")?;
-    wait_ended(reread, "the second reader did not end")?;
-    domain_end(files).map_err(|_| "the file service did not end")?;
+    // Both ranges, while the storage manager is still the driver's client.
+    let range = take_range(data_cap)?;
     let ready = create_notification(BUDGET).map_err(|_| "could not make a notification")?;
     let go = create_notification(BUDGET).map_err(|_| "could not make a notification")?;
     let bound_cap = derive(client_ep, SEND | GRANT, 1).map_err(|_| "could not badge the EFI partition")?;
@@ -857,12 +847,41 @@ fn virtio(boot: &Boot) -> Result<(), &'static str> {
     domain_end(store).map_err(|_| "storage manager did not end")?;
     signal(go).map_err(|_| "could not release the range client")?;
     wait_ended(bound, "the range client did not end")?;
+    // The pool is already on the partition. This start calls the driver.
+    let direct = [
+        give(files_ep, wiring::SERVICE, ALL, 0),
+        give(driver_ep, 2, SEND | GRANT, 0),
+        give(range, 3, READ, 0),
+    ];
+    let files = start(boot, "files", wiring::ROLE_DISK_RANGE as u64, &direct, FILES_PAGES)
+        .ok_or("the file service did not start again")?;
+    let reread = start(
+        boot,
+        "files",
+        wiring::ROLE_REREAD as u64,
+        &[give(grants, wiring::SERVICE, SEND | GRANT, FILES_GRANT)],
+        PAGES,
+    )
+    .ok_or("the second reader did not start")?;
+    wait_ended(reread, "the second reader did not end")?;
+    domain_end(files).map_err(|_| "the file service did not end")?;
     domain_end(block).map_err(|_| "virtio-blk did not end")?;
     wait_ended(block, "virtio-blk did not end")?;
-    for held in [esp, note, reread, files, store, block, bound, driver_ep, client_ep, files_ep, esp_cap, data_cap, grants, bound_cap, ready, go] {
+    for held in [esp, note, reread, files, store, block, bound, driver_ep, client_ep, files_ep, esp_cap, data_cap, grants, bound_cap, ready, go, range] {
         delete(held).map_err(|_| "virtio-blk could not delete")?;
     }
     Ok(())
+}
+
+/// `HANDOFF` on a badged storage-manager endpoint. The range capability.
+fn take_range(endpoint: u64) -> Result<u64, &'static str> {
+    let message = Message::new(nacre_blk::op::HANDOFF, [0; 4]);
+    match call(endpoint, &message, 1, clock().saturating_add(VIRTIO_PATIENCE)) {
+        Ok(answer) if answer.label == nacre_blk::answer::OK && answer.slots[0] != user::NO_SLOT => {
+            Ok(u64::from(answer.slots[0]))
+        }
+        _ => Err("the storage manager gave no range"),
+    }
 }
 
 fn wait_ended(domain: u64, what: &'static str) -> Result<(), &'static str> {

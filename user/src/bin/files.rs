@@ -46,6 +46,12 @@ fn main(argument: usize) {
             let error = serve_disk();
             println!("files: WRONG, the service stopped: {error:?}");
         }
+        wiring::ROLE_DISK_RANGE => {
+            slots::reserve(DISK);
+            slots::reserve(RANGE);
+            let error = serve_disk_range();
+            println!("files: WRONG, the service stopped: {error:?}");
+        }
         wiring::ROLE_NOTE => match note() {
             Ok(()) => {}
             Err(error) => println!("files: WRONG, the data partition client failed: {error:?}"),
@@ -136,10 +142,13 @@ impl BlockDevice for RamDevice {
     }
 }
 
-/// The data partition, through the storage manager. One filesystem block is
-/// eight 512-byte sectors. Slot [`DISK`] is the endpoint, badged for that
-/// partition.
+/// The data partition. One filesystem block is eight 512-byte sectors.
+/// Slot [`DISK`] is the storage manager, badged for that partition, or the
+/// driver once the storage manager has ended. Slot [`RANGE`] is the kernel
+/// range in that second case, and every transfer presents it.
 const DISK: u64 = 2;
+/// The data partition's range, when the driver is enforcing it.
+const RANGE: u64 = 3;
 const DISK_AT: usize = 0x4000_b000_0000;
 const DISK_WAIT: u64 = 15_000_000_000;
 
@@ -147,28 +156,57 @@ const DISK_WAIT: u64 = 15_000_000_000;
 struct DiskDevice {
     factor: u64,
     fs_blocks: u64,
+    /// Copied into each transfer. None while the storage manager checks the bounds.
+    range: Option<u64>,
 }
 
 impl DiskDevice {
     fn open() -> Result<Self, Error> {
-        let info = disk_call(&Message::new(nacre_blk::op::INFO, [0; 4]))?;
+        let info = disk_call(&Message::new(nacre_blk::op::INFO, [0; 4]), None)?;
         let logical = info.words[1];
-        if logical == 0 || (BLOCK as u64) % logical != 0 {
+        let blocks = info.words[0];
+        Self::opened(logical, blocks, None)
+    }
+
+    /// The storage manager has ended. The driver serves this partition's range.
+    fn open_range() -> Result<Self, Error> {
+        let view = user::range_info(RANGE)?;
+        if !view.write || view.blocks == 0 {
+            return Err(Error::Invalid);
+        }
+        let info = disk_call(&Message::new(nacre_blk::op::INFO, [0; 4]), None)?;
+        let logical = info.words[0] & 0xffff_ffff;
+        let device = Self::opened(logical, view.blocks, Some(RANGE))?;
+        // The first block the range does not cover. The driver refuses it.
+        match disk_call(&Message::new(nacre_blk::op::READ, [view.blocks, 1, 0, 0]), Some(RANGE)) {
+            Err(Error::Invalid) => {}
+            _ => {
+                println!("files: WRONG, a block past the data partition was served");
+                return Err(Error::Invalid);
+            }
+        }
+        println!("files: a block past the data partition was refused");
+        Ok(device)
+    }
+
+    fn opened(logical: u64, blocks: u64, range: Option<u64>) -> Result<Self, Error> {
+        if logical == 0 || (BLOCK as u64) % logical != 0 || blocks == 0 || blocks % ((BLOCK as u64) / logical) != 0 {
             return Err(Error::Invalid);
         }
         let factor = (BLOCK as u64) / logical;
-        let fs_blocks = info.words[0] / factor;
+        let fs_blocks = blocks / factor;
         let buffer = allocate(1)?;
         let slot = u16::try_from(buffer).map_err(|_| Error::Invalid)?;
         map(buffer, DISK_AT)?;
         let open = Message::new(nacre_blk::op::OPEN, [1, 0, 0, 0]).with_capabilities(&[slot], false);
-        disk_call(&open)?;
-        Ok(Self { factor, fs_blocks })
+        // The buffer is the one capability. The range rides on the transfers.
+        disk_call(&open, None)?;
+        Ok(Self { factor, fs_blocks, range })
     }
 
     fn exchange(&mut self, relative: u64, count: u64, write: bool) -> Result<(), DeviceError> {
         let label = if write { nacre_blk::op::WRITE } else { nacre_blk::op::READ };
-        match disk_call(&Message::new(label, [relative, count, 0, 0])) {
+        match disk_call(&Message::new(label, [relative, count, 0, 0]), self.range) {
             Ok(_) => Ok(()),
             Err(Error::TimedOut) => Err(DeviceError::Timeout),
             Err(_) => Err(DeviceError::Gone),
@@ -176,8 +214,12 @@ impl DiskDevice {
     }
 }
 
-fn disk_call(message: &Message) -> Result<Message, Error> {
-    match call(DISK, message, 0, clock().saturating_add(DISK_WAIT)) {
+fn disk_call(message: &Message, range: Option<u64>) -> Result<Message, Error> {
+    let message = match range {
+        Some(range) => message.with_capabilities(&[range as u16], false),
+        None => *message,
+    };
+    match call(DISK, &message, 0, clock().saturating_add(DISK_WAIT)) {
         Ok(answer) if answer.label == nacre_blk::answer::OK => Ok(answer),
         Ok(answer) if answer.label == nacre_blk::answer::INVALID => Err(Error::Invalid),
         Ok(answer) if answer.label == nacre_blk::answer::TIMEOUT => Err(Error::TimedOut),
@@ -229,7 +271,7 @@ impl BlockDevice for DiskDevice {
     }
 
     fn flush(&mut self) -> Result<(), DeviceError> {
-        match disk_call(&Message::new(nacre_blk::op::FLUSH, [0; 4])) {
+        match disk_call(&Message::new(nacre_blk::op::FLUSH, [0; 4]), self.range) {
             Ok(_) => Ok(()),
             Err(Error::TimedOut) => Err(DeviceError::Timeout),
             Err(_) => Err(DeviceError::Gone),
@@ -325,6 +367,18 @@ fn serve_disk() -> Error {
     };
     let blocks = device.fs_blocks;
     match run_service_again(device, blocks, "on the data partition", true) {
+        Ok(never) => match never {},
+        Err(error) => error,
+    }
+}
+
+fn serve_disk_range() -> Error {
+    let device = match DiskDevice::open_range() {
+        Ok(device) => device,
+        Err(error) => return error,
+    };
+    let blocks = device.fs_blocks;
+    match run_service_again(device, blocks, "on the data partition through the driver", true) {
         Ok(never) => match never {},
         Err(error) => error,
     }

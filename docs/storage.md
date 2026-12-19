@@ -36,7 +36,8 @@ transfer that [`nacre_store::place`] refuses is not sent to the driver.
 (`call::RANGE_DERIVE` of the driver's root) and moves the capability to
 the client. The driver then refuses a transfer that presents the range
 and leaves it, and a range whose origin is not that root, after `store`
-is gone.
+is gone. The file service's second start is one such client: it opens
+the pool through the driver and reads it back with `store` ended.
 
 ## What this note leaves out
 

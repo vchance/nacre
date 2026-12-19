@@ -45,6 +45,9 @@ pub mod wiring {
     pub const ROLE_DISK_SERVICE: usize = 5;
     /// Reads `note` and does not write. The pool must already be there.
     pub const ROLE_REREAD: usize = 6;
+    /// The service again, after the storage manager has ended: slot 2 is the
+    /// driver and slot 3 is the data partition's range.
+    pub const ROLE_DISK_RANGE: usize = 7;
 }
 
 /// Where sessions' buffers are mapped: one megabyte of addresses each.
