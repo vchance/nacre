@@ -34,3 +34,57 @@ pub use virtio::{
     LOGICAL_4K, LOGICAL_512, MAX_TRANSFER, QUEUE_WANT, RO, S_IOERR, S_OK, S_UNSUPP, SECTOR, T_FLUSH,
     T_GET_ID, T_IN, T_OUT, USED_IDX, VERSION_1, WRITEBACK_AT,
 };
+
+/// Wait for the used index after selecting a queue vector. A completion
+/// before selection sends no message. A stale notification proves nothing.
+/// On a failed wait fall back to polling until the original deadline.
+pub fn wait_for_used(
+    mut ready: impl FnMut() -> bool,
+    mut expired: impl FnMut() -> bool,
+    mut sleep: impl FnMut() -> bool,
+) -> bool {
+    let mut interrupt = true;
+    while !ready() {
+        if expired() {
+            return ready();
+        }
+        if interrupt {
+            interrupt = sleep();
+        }
+    }
+    true
+}
+
+#[cfg(test)]
+mod completion_tests {
+    use super::wait_for_used;
+    use core::cell::Cell;
+
+    #[test]
+    fn completed_while_selecting_vector() {
+        assert!(wait_for_used(|| true, || panic!(), || panic!()));
+    }
+
+    #[test]
+    fn stale_wake_is_not_completion() {
+        let wakes = Cell::new(0);
+        assert!(wait_for_used(|| wakes.get() == 2, || false, || {
+            wakes.set(wakes.get() + 1);
+            true
+        }));
+    }
+
+    #[test]
+    fn failed_wait_polls_until_deadline() {
+        let mut polls = 0;
+        let mut waits = 0;
+        assert!(!wait_for_used(|| false, || {
+            polls += 1;
+            polls == 4
+        }, || {
+            waits += 1;
+            false
+        }));
+        assert_eq!(waits, 1);
+    }
+}

@@ -671,36 +671,32 @@ fn wait_used(regs: &mut Mmio, at: usize, want: u16) -> bool {
         core::sync::atomic::fence(core::sync::atomic::Ordering::Acquire);
         return true;
     }
-    if note == 0 {
-        loop {
-            if read16_ram(at) == want {
-                core::sync::atomic::fence(core::sync::atomic::Ordering::Acquire);
-                return true;
-            }
+    // Recheck the index after the vector write has been read back. The
+    // device may have completed between the fast path and that write.
+    let armed = note != 0 && queue_vector(regs, 0) == 0;
+    let done = nacre_blk::wait_for_used(
+        || read16_ram(at) == want,
+        || {
             let now = clock();
-            if now >= deadline || now < start {
+            now >= deadline || now < start
+        },
+        || {
+            if !armed {
                 return false;
             }
-        }
+            let woke = wait_until(note - 1, 0, deadline).is_ok();
+            quiet();
+            woke
+        },
+    );
+    if armed {
+        let _ = queue_vector(regs, 0xffff);
+        quiet();
     }
-    // Ask for one message, wait for it, then stop them again.
-    if queue_vector(regs, 0) != 0 {
-        return false;
+    if done {
+        core::sync::atomic::fence(core::sync::atomic::Ordering::Acquire);
     }
-    let _ = wait_until(note - 1, 0, deadline);
-    let _ = queue_vector(regs, 0xffff);
-    quiet();
-    let grace = clock().saturating_add(1_000_000);
-    loop {
-        if read16_ram(at) == want {
-            core::sync::atomic::fence(core::sync::atomic::Ordering::Acquire);
-            return true;
-        }
-        let now = clock();
-        if now >= grace || now < start {
-            return false;
-        }
-    }
+    done
 }
 
 fn drop_slot(slot: u16) {
