@@ -75,6 +75,10 @@ STICK_TRUSTED = os.path.join(OUT, "stick-trusted.img")
 # Where the machines that have QEMU's `edu` device put it, and the options.
 EDU = "edu,addr=0x10"
 EDU_ADDRESS = "0000:00:10.0"
+# The same device behind a PCI Express root port (docs/design-nvme.md K1, K2),
+# on the bus the firmware numbers first.
+EDU_BEHIND_PORT = ("pcie-root-port,id=rp,chassis=1,addr=0x1c.0", "edu,bus=rp")
+EDU_BEHIND_PORT_ADDRESS = "0000:01:00.0"
 TRUSTED_OPTIONS = f"# the test device, on a machine with no IOMMU\ntrusted-dma={EDU_ADDRESS}\n".encode()
 # The kernels built with the shell, in a target directory of their own, and
 # what is made from them.
@@ -612,6 +616,9 @@ def machines():
             dma="confined", note="VT-d that caches entries that are not present"),
         x86("x86-usb-q35-1-iommu", 1, devices=("intel-iommu,intremap=on", EDU), dma="confined",
             note="VT-d, one core"),
+        dict(x86("x86-usb-q35-4-iommu-rootport", 4, devices=("intel-iommu,intremap=on",) + EDU_BEHIND_PORT,
+                 dma="confined", note="VT-d: the test device behind a root port is confined"),
+             edu=EDU_BEHIND_PORT_ADDRESS),
         x86("x86-usb-q35-4-edu", 4, devices=(EDU,), dma="refused",
             note="no IOMMU and no boot option: the test device is not handed out"),
         x86("x86-usb-q35-4-edu-trusted", 4, devices=(EDU,), dma="trusted",
@@ -690,13 +697,15 @@ def crash_machine():
                 note="SIGKILL among durable commits")
 
 
-def nvme_machine(name, note, write=True, serial=NVME_SERIAL, low=True, **kind):
-    """`q35` with VT-d and one NVMe drive on the root bus. The kernel is the
-    read-only build, or the one with the matrix's write gate."""
+def nvme_machine(name, note, write=True, serial=NVME_SERIAL, low=True, behind=(), **kind):
+    """`q35` with VT-d and one NVMe drive on the root bus, or as `behind` puts
+    it. The kernel is the read-only build, or the one with the matrix's write
+    gate."""
+    drive = f"nvme,serial={serial},drive=disk,addr=0x11"
     machine = x86(
         name,
         1,
-        devices=("intel-iommu,intremap=on", f"nvme,serial={serial},drive=disk,addr=0x11"),
+        devices=("intel-iommu,intremap=on",) + (behind or (drive,)),
         note=note,
     )
     stick = nvme_file(STICK) if write else block_file(STICK)
@@ -726,7 +735,35 @@ def nvme_machines():
         nvme_machine("x86-nvme-persist", "one NVMe disk over several boots", persist=True),
         nvme_machine("x86-nvme-crash", "SIGKILL among durable commits, NVMe, polled", low=False,
                      crash=True),
+        # docs/design-nvme.md K1, K2: the drive behind a root port, as on a
+        # PC, which OVMF gives a BAR below 4 GiB; beside it, endpoints whose
+        # group the rule cannot prove theirs alone.
+        nvme_machine("x86-nvme-rootport", "NVMe behind a root port, confined; shared groups refused",
+                     low=False, behind=NVME_ROOTPORT, expect=NVME_ROOTPORT_LINES),
     ]
+
+
+# Bus 1: two functions of one device behind a root port alone in its device.
+# Buses 2 and 3: a root port that is one of two functions of its device. Bus 4:
+# the drive, behind a root port alone in its device. Firmware numbers the
+# buses in the order of the ports' addresses.
+NVME_ROOTPORT = (
+    "pcie-root-port,id=rp1,chassis=1,addr=0x1b.0",
+    "edu,bus=rp1,addr=0x0.0,multifunction=on",
+    "edu,bus=rp1,addr=0x0.1",
+    "pcie-root-port,id=rp2,chassis=2,addr=0x1c.0,multifunction=on",
+    "pcie-root-port,id=rp3,chassis=3,addr=0x1c.1",
+    "edu,bus=rp3",
+    "pcie-root-port,id=rp4,chassis=4,addr=0x1d.0",
+    f"nvme,serial={NVME_SERIAL},drive=disk,bus=rp4",
+)
+NVME_ROOTPORT_LINES = (
+    "pci 0000:01:00.0: behind a bridge: not handed out (reason 10)",
+    "pci 0000:01:00.1: behind a bridge: not handed out (reason 10)",
+    "pci 0000:03:00.0: behind a bridge: not handed out (reason 9)",
+    "pci 0000:04:00.0: behind a bridge: may be handed out",
+    "[kernel] pci 0000:04:00.0: handed out, confined",
+)
 
 
 def outside_gate(disk):
@@ -1508,23 +1545,26 @@ def check_large(text, cores, ram):
     return problems
 
 
-def check_dma(text, dma):
+def check_dma(text, dma, edu=EDU_ADDRESS):
     """What the kernel and the driver test program say of DMA
-    (docs/iommu.md): counts and order, nothing timed."""
+    (docs/iommu.md): counts and order, nothing timed. `edu` is where the
+    test device is."""
     confined = "dma: test device handed out confined"
-    refused = re.search(rf"dma: {EDU_ADDRESS}: (\d+) requests refused by the IOMMU", text)
+    refused = re.search(rf"dma: {edu}: (\d+) requests refused by the IOMMU", text)
     if dma in ("confined", "weaker"):
         on = dma == "confined"
         expected = [
             "iommu: unit 0 at 0xfed90000 driven",
             "iommu: 1 of 1 units driven; interrupt remapping " + ("on" if on else "OFF"),
-            f"[kernel] pci {EDU_ADDRESS}: handed out, confined" + ("" if on else ", WEAKER"),
+            f"[kernel] pci {edu}: handed out, confined" + ("" if on else ", WEAKER"),
             confined + ("\n" if on else ", WEAKER: interrupts are not remapped\n"),
             "dma: inside its window: 4096 bytes out and back, no fault",
             "dma: a read-only window was read through, and a write to it was refused",
             "dma: outside its window and after the unmap: refused and counted",
             "dma: functions handed out: " + ("1 confined, 0" if on else "0 confined, 1") + " confined but WEAKER, 0 TRUSTED",
         ]
+        if edu != EDU_ADDRESS:
+            expected.append(f"pci {edu}: behind a bridge: may be handed out")
     elif dma == "refused":
         expected = [
             "iommu: none (no DMAR table)",
@@ -1563,7 +1603,7 @@ def check(text, cores, arm=False, machine=None, window=None):
     """Returns a list of problems; empty means it passed."""
     problems = []
     if machine:
-        problems += check_dma(text, machine.get("dma"))
+        problems += check_dma(text, machine.get("dma"), machine.get("edu", EDU_ADDRESS))
         problems += check_services(text, machine, window)
         problems += check_large(text, cores, machine["ram"])
     if PANIC.search(text):
@@ -1605,7 +1645,7 @@ def check(text, cores, arm=False, machine=None, window=None):
         "fuzzer: survived",
         "allocating after: answered",
         "fuzzer: a call that does not exist is invalid",
-        "version: 4.0 features 0xffff",
+        "version: 4.1 features 0xffff",
         # A fault handler maps the missing page and resumes, then ends it.
         "root: lazy: mapped the page it wrote to and resumed it",
         "lazy: the page is here, and holds 42",
@@ -1896,6 +1936,7 @@ def run(machine, attempt, timeout):
         problems = check_scale(text, machine["cores"])
     elif machine.get("block"):
         problems = check_block(text, 1, machine.get("nvme", False))
+        problems += expect_lines(text, machine.get("expect", ()))
     else:
         problems = check(text, machine["cores"], "qemu-system-aarch64" in machine["command"],
                          machine, (began, time.time()))

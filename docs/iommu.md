@@ -394,7 +394,9 @@ The model of section 4, with these choices:
   function**, and not a host bridge. Then its group is itself: its requester
   ID is its own, and nothing reaches it or is reached by it except through
   the root complex, which remaps. Anything behind a bridge, and any
-  multi-function device, waits for ACS support. ATS stays off (context
+  multi-function device, waits for ACS support. (Since ABI 4.1 an endpoint
+  alone behind a root port alone in its device is handed out too:
+  `docs/design-nvme.md` section 12.) ATS stays off (context
   entries have translation type 00, which blocks translated requests, [19]
   9.3).
 - **The IOMMU path, the rule**: the function is under exactly one unit the
@@ -561,9 +563,10 @@ PCI on AArch64; the asynchronous wait.
   did not find) holds back every unit of its segment. Driving such a unit
   with the reserved regions mapped for their devices is stage 2 (owner
   question, section 12.7).
-- **Only bus 0 has a context table.** Functions behind a bridge are never
-  handed out (the rule, 11.4), so the other buses have no root entry: their
-  requests are refused. Three frames a unit (root, context, interrupt
+- **Only bus 0 has a context table**, and since ABI 4.1 also each bus behind
+  a root port whose endpoint the rule may hand out (`docs/design-nvme.md`
+  section 12, K2). The other buses have no root entry: their requests are
+  refused. Three frames a unit (root, context, interrupt
   table) and two for its queue, taken at boot and never freed, charged to
   nobody.
 - **One interrupt table a unit**, not one shared: 256 entries, the index the
