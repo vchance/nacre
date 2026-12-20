@@ -498,6 +498,10 @@ struct Entry<A: Arch> {
     /// before the entry is seen (the `occupied` bit), never changed.
     generation: u32,
     references: AtomicUsize,
+    /// Capabilities to it in tables that are neither being deleted nor dead,
+    /// in the low half, and those of them with `CONTROL` in the high one
+    /// (`count_capability`).
+    held: AtomicU32,
     /// For a budget: a chunk it paid for that may have room, or `NO_CHUNK`.
     /// Under its lock.
     room: AtomicU32,
@@ -859,6 +863,38 @@ impl<A: Arch> Objects<A> {
     /// gone, or `id` is stale.
     pub fn references(&self, id: ObjectId) -> usize {
         self.entry(id).map_or(0, |e| e.references.load(Acquire))
+    }
+
+    /// A capability to `id` can now be used from a table: it was put there.
+    /// Atomic, as a call that holds the world lock shared makes capabilities.
+    /// Nothing for a dead one.
+    pub fn count_capability(&self, id: ObjectId, control: bool) {
+        if let Some(entry) = self.entry(id) {
+            let before = entry.held.fetch_add(Self::one_held(control), Relaxed);
+            // `cap::SLOTS` a domain: far from the sixteen bits.
+            debug_assert!(before & 0xffff < 0xffff, "too many capabilities to count");
+        }
+    }
+
+    /// One counted by `count_capability` can no longer be used: it left its
+    /// table, is being deleted, or is made dead.
+    pub fn uncount_capability(&self, id: ObjectId, control: bool) {
+        if let Some(entry) = self.entry(id) {
+            let before = entry.held.fetch_sub(Self::one_held(control), Relaxed);
+            debug_assert!(before & 0xffff > 0, "a capability was counted");
+            debug_assert!(!control || before >> 16 > 0, "one with CONTROL was counted");
+        }
+    }
+
+    fn one_held(control: bool) -> u32 {
+        1 | u32::from(control) << 16
+    }
+
+    /// How many capabilities that can be used name `id`, and how many of
+    /// them have `CONTROL`.
+    pub fn held(&self, id: ObjectId) -> (u32, u32) {
+        let held = self.entry(id).map_or(0, |e| e.held.load(Relaxed));
+        (held & 0xffff, held >> 16)
     }
 
     /// `retain`, for a holder that stores the id: counts a reference for it and
@@ -1448,6 +1484,7 @@ impl<A: Arch> Objects<A> {
             generation,
             // The one `Handle` the caller is given counts for it.
             references: AtomicUsize::new(1),
+            held: AtomicU32::new(0),
             room: AtomicU32::new(NO_CHUNK),
             chunks: AtomicU32::new(NO_CHUNK),
             lock: SpinLock::new(()),

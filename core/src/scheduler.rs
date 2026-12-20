@@ -839,6 +839,18 @@ pub struct Global<H: Host> {
 type Derivations = Tree<PLACES, { PLACES.div_ceil(64) }>;
 
 impl<H: Host> Global<H> {
+    /// Counts `capability`, just put in a table, against its object.
+    fn count_capability(&self, capability: &Capability) {
+        self.objects
+            .count_capability(capability.object, capability.rights & rights::CONTROL != 0);
+    }
+
+    /// `capability`, counted by `count_capability`, can no longer be used.
+    fn uncount_capability(&self, capability: &Capability) {
+        self.objects
+            .uncount_capability(capability.object, capability.rights & rights::CONTROL != 0);
+    }
+
     /// Counts `capability`, about to be put in a table, if it lets its holder
     /// receive from an endpoint. See `Locked::note_received`.
     fn note_received(&self, capability: &Capability) {
@@ -2562,6 +2574,7 @@ impl<H: Host> Scheduler<H> {
         let mut slow = self.lock_slow(None);
         let locked = slow.view();
         locked.check_tree();
+        locked.check_held();
         #[cfg(any(test, feature = "fake"))]
         locked.check_mappings();
         #[cfg(any(test, feature = "fake"))]
@@ -2883,6 +2896,27 @@ impl<H: Host> Locked<'_, '_, H> {
         }
     }
 
+    /// Panics unless every object's counts of capabilities are what a sweep
+    /// of the tables finds. For tests.
+    fn check_held(&self) {
+        let counted = |id: ObjectId| {
+            let swept = self.tables.iter().flat_map(|table| table.iter());
+            let (mut held, mut controls) = (0, 0);
+            for (_, c) in swept.filter(|(_, c)| c.object == id) {
+                held += 1;
+                controls += u32::from(c.rights & rights::CONTROL != 0);
+            }
+            assert_eq!(self.g.objects.held(id), (held, controls), "{id:?}");
+        };
+        // Every object something names, in a table or not.
+        for place in 0..PLACES {
+            let named = self.capability_at(place).filter(|c| c.object != cap::DEAD);
+            if let Some(capability) = named {
+                counted(capability.object);
+            }
+        }
+    }
+
     fn domain(&mut self, d: usize) -> &mut DomainState<H> {
         self.g.domains[d].as_mut().expect("no such domain")
     }
@@ -2917,6 +2951,7 @@ impl<H: Host> Locked<'_, '_, H> {
         parent: Option<usize>,
     ) -> Result<(), u64> {
         self.tables[d].insert_at(slot, capability).map_err(status_of)?;
+        self.g.count_capability(&capability);
         self.g.tree.insert(slot_place(d, slot), parent);
         Ok(())
     }
@@ -3301,7 +3336,7 @@ impl<H: Host> Locked<'_, '_, H> {
         // to hold: its pages are freed by those steps, not by this hold.
         for slot in 0..cap::SLOTS {
             if let Some(capability) = self.tables[d].peek(slot) {
-                self.tables[d].set_deleting(slot);
+                self.set_deleting(d, slot);
                 let large = matches!(
                     self.g.objects.get(capability.object),
                     Some(Object::Memory { pages, .. }) if pages.is_large()
@@ -4092,6 +4127,10 @@ impl<H: Host> Locked<'_, '_, H> {
             self.tables[to]
                 .insert_at(slot, capability)
                 .expect("checked by can_take");
+            // A moved one stayed counted.
+            if !moving {
+                self.g.count_capability(&capability);
+            }
             if moving {
                 self.g.tree.relocate(here, slot_place(to, slot));
             } else {

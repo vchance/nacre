@@ -5,3 +5,4 @@
 # It is recommended to check this file in to source control so that
 # everyone who runs the test benefits from these saved cases.
 cc 1991af06d6b2daacadd0ae20fcce9a2b05e24f20a8a764efc73bf49a5ddfcfe2 # shrinks to ops = []
+cc 9597f7c869682542486d2388959cd74f8a1a84a588bb9783e5e56c4c163af03a # shrinks to ops = [Child(1), Destroy(1)]

@@ -604,22 +604,37 @@ impl<H: Host> Locked<'_, '_, H> {
     }
 
     /// Whether a capability that can be used, other than the one in `slot` of
-    /// domain `d`, names `object`. A sweep of the tables.
+    /// domain `d`, names `object`. From the object's count, which includes
+    /// that one unless it is being deleted.
     pub(super) fn held_elsewhere(&self, d: usize, slot: usize, object: ObjectId) -> bool {
-        self.tables.iter().enumerate().any(|(e, table)| {
-            table
-                .iter()
-                .any(|(s, c)| c.object == object && (e, s) != (d, slot))
-        })
+        let own = self.counted(d, slot, object).is_some();
+        self.g.objects.held(object).0 > u32::from(own)
     }
 
     /// As `held_elsewhere`, counting only capabilities with `CONTROL`.
     fn controlled_elsewhere(&self, d: usize, slot: usize, object: ObjectId) -> bool {
-        self.tables.iter().enumerate().any(|(e, table)| {
-            table.iter().any(|(s, c)| {
-                c.object == object && c.rights & rights::CONTROL != 0 && (e, s) != (d, slot)
-            })
-        })
+        let own = self
+            .counted(d, slot, object)
+            .is_some_and(|c| c.rights & rights::CONTROL != 0);
+        self.g.objects.held(object).1 > u32::from(own)
+    }
+
+    /// The capability in `slot` of domain `d`, if the count of `object`
+    /// includes it.
+    fn counted(&self, d: usize, slot: usize, object: ObjectId) -> Option<Capability> {
+        self.tables[d]
+            .get(slot as u64)
+            .ok()
+            .filter(|c| c.object == object)
+    }
+
+    /// Marks the capability in `slot` of domain `d` as being deleted: from
+    /// now on it is of no use, and is not counted.
+    pub(super) fn set_deleting(&mut self, d: usize, slot: usize) {
+        if let Ok(capability) = self.tables[d].get(slot as u64) {
+            self.g.uncount_capability(&capability);
+        }
+        self.tables[d].set_deleting(slot);
     }
 
     /// A mapping that must go before the capability in `slot` of domain `d`
@@ -657,7 +672,7 @@ impl<H: Host> Locked<'_, '_, H> {
         if self.tables[d].peek(slot).is_none() {
             return true;
         }
-        self.tables[d].set_deleting(slot);
+        self.set_deleting(d, slot);
         while let Some(record) = self.blocking(d, slot) {
             if allowance.spent() {
                 return false;
@@ -737,7 +752,11 @@ impl<H: Host> Locked<'_, '_, H> {
         let node = self.g.tree.node(place).expect("a capability has a node");
         debug_assert!(self.g.heads[usize::from(node)][OWN].is_none(), "still mapped through");
         self.hand_up(node, self.g.tree.parent(node));
+        let counted = !self.tables[d].is_deleting(slot);
         let capability = self.tables[d].remove(slot).expect("a capability to delete");
+        if counted {
+            self.g.uncount_capability(&capability);
+        }
         self.g.tree.remove(place);
         match capability.kind {
             Kind::Interrupt => self.unbind_through(capability.slot, capability.id),

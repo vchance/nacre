@@ -5,3 +5,4 @@
 # It is recommended to check this file in to source control so that
 # everyone who runs the test benefits from these saved cases.
 cc 1408abc63ed58ebac7da2fcdc6b1d2187611d085e22f31fafe98e516bb5698e1 # shrinks to ops = [Split(0, 0)]
+cc d3c474e21bb14c510e1ef55c904d0b119272618b42a3cc5b84962e2671802646 # shrinks to ops = [Allocate(7, 1), Split(7, 0), Destroy(1)]
