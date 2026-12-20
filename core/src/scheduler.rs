@@ -423,7 +423,7 @@ pub struct DomainState<H: Host> {
     /// into), and the pages their records are in, which its budget pays for.
     pub records: Pool<H>,
     /// One budgeted frame while any pager ranges are reserved.
-    pub(crate) regions: Option<crate::frames::FrameBox<H, crate::pager::Regions>>,
+    pub(crate) regions: crate::pager::Regions<H>,
     /// It has been ended, but a thread of it still runs on some core, so its
     /// address space stays until the last of them has stopped (see
     /// `Locked::end`). Its capabilities are gone and no new thread is made.
@@ -498,7 +498,12 @@ struct Armed {
 /// handler, then each thread's own.
 const TABLE_PLACES: usize = MAX_DOMAINS * cap::SLOTS;
 const PAGER_BASE: usize = TABLE_PLACES + MAX_DOMAINS + MAX_THREADS;
-pub const PLACES: usize = PAGER_BASE + MAX_DOMAINS * 64;
+/// How many regions can have a pager attached at once, whichever domains they
+/// are in: each takes a place in the derivation tree, which is one static
+/// table. Regions themselves are bounded by budgets only. Until places move
+/// into what holds them (`docs/limits.md` L6).
+pub const PAGER_PLACES: usize = MAX_DOMAINS * 64;
+pub const PLACES: usize = PAGER_BASE + PAGER_PLACES;
 
 fn slot_place(d: usize, slot: usize) -> usize {
     d * cap::SLOTS + slot
@@ -811,6 +816,8 @@ pub struct Global<H: Host> {
     port_masks: [u64; MAX_DOMAINS],
     /// DMA spaces and the PCI functions handed out (`scheduler::dma`).
     pub dma: crate::dma::Dma<H>,
+    /// Which region has the pager place `PAGER_BASE + n`.
+    pager_places: [Option<ObjectId>; PAGER_PLACES],
     /// Per endpoint slot: the first place of each of its two rings, of the
     /// capabilities the kernel holds to it as a domain's or a thread's fault
     /// handler (`HANDLERS`) and as a region's pager (`PAGERS`).
@@ -1031,6 +1038,7 @@ macro_rules! scheduler_body {
                 device_objects: [None; DEVICE_SLOTS],
                 port_masks: [0; MAX_DOMAINS],
                 dma: crate::dma::Dma::new(),
+                pager_places: [None; PAGER_PLACES],
                 rings: [[NO_PLACE; 2]; ENDPOINTS],
                 ring_links: [[NO_PLACE; 2]; PLACES - TABLE_PLACES],
                 faulted: 0,
@@ -1294,6 +1302,7 @@ impl<H: Host> Scheduler<H> {
         self.working.store(0, Relaxed);
         locked.g.port_masks.fill(0);
         locked.g.dma = crate::dma::Dma::new();
+        locked.g.pager_places.fill(None);
         locked.g.rings.fill([NO_PLACE; 2]);
         locked.g.ring_links.fill([NO_PLACE; 2]);
         locked.g.faulted = 0;
@@ -3329,7 +3338,7 @@ impl<H: Host> Locked<'_, '_, H> {
             charged,
             space,
             records: Pool::new(),
-            regions: None,
+            regions: crate::pager::Regions::new(),
             ending: false,
             finish: None,
             owed: None,
@@ -3594,7 +3603,7 @@ impl<H: Host> Locked<'_, '_, H> {
         }
         let (look, most) = self.g.table_step;
         let domain = self.domain(d);
-        debug_assert!(domain.regions.is_none(), "region survived its domain ring");
+        debug_assert!(domain.regions.is_empty(), "region survived its domain ring");
         let (freed, done) = domain.space.free_step(look, most);
         domain.charged -= freed;
         let budget = domain.budget;

@@ -259,9 +259,9 @@ impl<H: Host> Locked<'_, '_, H> {
         let mut end = end;
         // A reservation may have appeared since the previous batch: the batch
         // stops short of the first.
-        let reserved = domain.regions.as_ref().and_then(|r| {
-            r.first_in(record.address + at * PAGE, record.address + end * PAGE)
-        });
+        let reserved = domain
+            .regions
+            .first_in(record.address + at * PAGE, record.address + end * PAGE);
         if let Some(address) = reserved {
             end = (address - record.address) / PAGE;
             failed = Some(status::BAD_ADDRESS);
@@ -504,8 +504,10 @@ impl<H: Host> Locked<'_, '_, H> {
                 return false;
             }
             let g = &mut *self.g;
-            let region = g.domains[d].as_ref().and_then(|domain| domain.regions.as_ref())
-                .and_then(|index| index.find(record.address)).expect("linked region");
+            let region = g.domains[d]
+                .as_ref()
+                .and_then(|domain| domain.regions.find(record.address))
+                .expect("linked region");
             assert_eq!(region.object, record.object);
             assert!(g.release_region(d, region));
             allowance.took(0);
@@ -953,7 +955,7 @@ impl<H: Host> Locked<'_, '_, H> {
             assert_eq!(ring.len(), domain.records.len(), "domain {d}'s ring and its pool");
             assert_eq!(
                 domain.charged,
-                domain.space.table_count() + domain.records.pages() + domain.regions.as_deref().map_or(0, crate::pager::Regions::frames),
+                domain.space.table_count() + domain.records.pages() + domain.regions.frames(),
                 "domain {d} is charged for its tables and records"
             );
             for id in ring {
@@ -968,7 +970,7 @@ impl<H: Host> Locked<'_, '_, H> {
                     continue;
                 }
                 if let Object::Region { mapped, .. } = object {
-                    let region = domain.regions.as_ref().unwrap().find(record.address).unwrap();
+                    let region = domain.regions.find(record.address).unwrap();
                     assert_eq!(region.object, record.object);
                     assert_eq!(region.pages, record.pages as usize);
                     assert_eq!(*mapped, Some(id));
