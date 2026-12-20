@@ -108,6 +108,8 @@ start: there is no interrupt controller to route a device's line with.
 No battery, fan, lid or power-button handling: it runs as the firmware left it,
 so watch heat and charge. The screen is only the mode the firmware set.
 
+To measure the kernel on such a machine, see `docs/laptop-measurements.md`.
+
 ## What to report
 
 The last lines on screen or serial, the machine's model, and how much RAM it

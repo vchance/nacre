@@ -169,18 +169,20 @@ pub fn write(out: &mut Lines, block: &[u32]) {
 
     let _ = writeln!(
         out,
-        "\n{:<15} c {:>8} {:>8} {:>9} {:>9} {:>4} {:>9} {:>5}",
-        "case", "shoots", "ns each", "excl us", "paging us", "pg%", "shared us", "MHz"
+        "\n{:<15} c {:>8} {:>8} {:>5} {:>9} {:>9} {:>4} {:>9} {:>5}",
+        "case", "shoots", "ns each", "wait%", "excl us", "paging us", "pg%", "shared us", "MHz"
     );
     each(records, |id| {
         let (shoots, waited) = (median(records, id, 5), median(records, id, 6));
         let (excl, paging) = (median(records, id, 7), median(records, id, 8));
         let _ = writeln!(
             out,
-            "{:<15} {} {shoots:>8} {:>8} {excl:>9} {paging:>9} {:>4} {:>9} {:>5}",
+            "{:<15} {} {shoots:>8} {:>8} {:>5} {excl:>9} {paging:>9} {:>4} {:>9} {:>5}",
             name(id),
             id >> 8,
             (waited * 1000).checked_div(shoots).unwrap_or(0),
+            // The wait for other cores, as a share of exclusive hold time (M3).
+            (waited * 100).checked_div(excl).unwrap_or(0),
             (paging * 100).checked_div(excl).unwrap_or(0),
             median(records, id, 9),
             median(records, id, 10)

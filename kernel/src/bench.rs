@@ -51,9 +51,14 @@ impl core::fmt::Display for List<'_> {
 /// The totals so far, raw, so that a reader takes differences.
 fn mark(scheduler: &Scheduler) {
     let metrics = scheduler.metrics();
+    // On a PC the report says what was marked, and nothing is printed: with no
+    // one to read them the lines would only lengthen the hold they are in.
     #[cfg(target_arch = "x86_64")]
     arch::laptop::snapshot(metrics, core_metrics());
-    let mut console = marks();
+    if cfg!(target_arch = "x86_64") {
+        return;
+    }
+    let mut console = arch::Console;
     let mut line = |mode: &str, kind: usize, t: LockTotals| {
         if t.acquisitions != 0 {
             let _ = writeln!(
@@ -73,7 +78,7 @@ fn mark(scheduler: &Scheduler) {
     }
     let shoot = core_metrics().shootdown_totals();
     let _ = writeln!(
-        marks(),
+        arch::Console,
         "mark shoot sent={} wait_ns={} wait={} cores={} pages={}",
         core_metrics().total().shootdowns_sent,
         shoot.wait_ns,
@@ -81,19 +86,7 @@ fn mark(scheduler: &Scheduler) {
         List(&shoot.cores),
         List(&shoot.pages)
     );
-    let _ = writeln!(marks(), "mark end");
-}
-
-/// Where the marks' lines go. On a PC, to the serial port alone: drawing them
-/// would take longer than what they bracket, and the report says what they do.
-#[cfg(target_arch = "x86_64")]
-fn marks() -> arch::SerialOnly {
-    arch::SerialOnly
-}
-
-#[cfg(not(target_arch = "x86_64"))]
-fn marks() -> arch::Console {
-    arch::Console
+    let _ = writeln!(arch::Console, "mark end");
 }
 
 /// A kind's name as one word.

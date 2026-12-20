@@ -4,6 +4,7 @@ checks the whole way out: the report is saved in the firmware's variables, the
 machine restarts, the second boot writes it to the stick, and the file parses.
 
 Usage: test-laptop-stick.py IMAGE [--cores N] [--threads T] [--not-usb]
+                            [--screendump FILE]
 
 --not-usb boots the image from a SATA disk, where it must write no file.
 The guest has N*T processors, never more than the host has. Under emulation
@@ -153,12 +154,12 @@ class Machine:
             time.sleep(0.5)
         raise RuntimeError(f"no {wanted!r}; the log ends:\n" + self.text()[-3000:])
 
-    def key(self, name):
+    def command(self, line):
         with socket.socket(socket.AF_UNIX) as s:
             s.connect(self.monitor)
             s.recv(1000)
-            s.sendall(f"sendkey {name}\n".encode())
-            time.sleep(0.5)
+            s.sendall((line + "\n").encode())
+            time.sleep(1)
 
     def stop(self):
         self.process.terminate()
@@ -171,6 +172,7 @@ def main():
     parser.add_argument("--cores", type=int, default=4)
     parser.add_argument("--threads", type=int, default=2)
     parser.add_argument("--not-usb", action="store_true")
+    parser.add_argument("--screendump", help="keep a picture of the first page of the report")
     parser.add_argument("--timeout", type=int, default=900)
     args = parser.parse_args()
     if args.cores * args.threads > os.cpu_count():
@@ -183,7 +185,10 @@ def main():
         machine.wait("SAVED in firmware memory|NOT SAVED", args.timeout)
         if "NOT SAVED" in machine.text():
             raise RuntimeError("not saved:\n" + machine.text()[-2000:])
-        machine.key("ret")
+        if args.screendump:
+            time.sleep(2)
+            machine.command(f"screendump {os.path.abspath(args.screendump)} -f png")
+        machine.command("sendkey ret")
         if args.not_usb:
             machine.wait("NOT written: this was not loaded from a USB device", 120)
         else:

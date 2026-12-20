@@ -60,18 +60,6 @@ impl fmt::Write for Console {
     }
 }
 
-/// The serial port alone, for what should not be drawn.
-#[cfg(feature = "bench")]
-pub struct SerialOnly;
-
-#[cfg(feature = "bench")]
-impl fmt::Write for SerialOnly {
-    fn write_str(&mut self, s: &str) -> fmt::Result {
-        s.bytes().for_each(serial::put);
-        Ok(())
-    }
-}
-
 /// Faults on purpose: one breakpoint that returns, then a fatal bad read.
 #[cfg(feature = "fault-test")]
 pub fn test_faults() {
