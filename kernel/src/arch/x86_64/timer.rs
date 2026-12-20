@@ -405,7 +405,8 @@ pub fn kick_write(group: u64, bits: u64) {
     } else if X2APIC.load(Relaxed) {
         send((group as u32) << 16 | bits as u32, KICK as u32 | LOGICAL);
     } else {
-        send((bits as u32) << 24, KICK as u32 | LOGICAL);
+        // The flat model's 8 bits, which `send` puts in the top byte.
+        send(bits as u32, KICK as u32 | LOGICAL);
     }
 }
 
