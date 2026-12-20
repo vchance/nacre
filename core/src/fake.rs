@@ -57,6 +57,16 @@ thread_local! {
     static CORE: Cell<usize> = const { Cell::new(0) };
     /// What happens in the next `ALLOCATE` window (`Host::allocation_filled`).
     static IN_WINDOW: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
+    /// What happens on this thread each time pages are unmapped from a
+    /// domain (`Host::unmapped`): a shootdown, for tests of several cores.
+    static ON_UNMAPPED: RefCell<Option<Box<dyn FnMut(usize)>>> = const { RefCell::new(None) };
+}
+
+/// From now on, on this thread, `f` is called with the domain each time pages
+/// are unmapped from one, where the kernel shoots down, with the locks the
+/// call holds there.
+pub fn on_unmapped(f: impl FnMut(usize) + 'static) {
+    ON_UNMAPPED.with(|hook| *hook.borrow_mut() = Some(Box::new(f)));
 }
 
 /// Where physical address 0 is, the sandbox allocator, the kernel pool's, and
@@ -710,6 +720,11 @@ impl Host for Fake {
             host.unmapped.push((domain, current));
             host.unmapped_free.push(free);
         });
+        let hook = ON_UNMAPPED.with(|hook| hook.borrow_mut().take());
+        if let Some(mut hook) = hook {
+            hook(domain);
+            ON_UNMAPPED.with(|slot| *slot.borrow_mut() = Some(hook));
+        }
     }
 
     fn started(domain: usize) {
