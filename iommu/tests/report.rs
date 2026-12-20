@@ -118,7 +118,7 @@ fn a_drive_behind_a_root_port_under_a_unit_with_a_reserved_region() {
         "other functions on its bus: 0; functions of the port's device: 1",
         "unit 0: NOT driven: firmware reserved memory for a device under it (RMRR)",
         "BAR0 at 0x6a000000, below 4 GiB",
-        "today: not handed out (BehindBridge)",
+        "today: not handed out (NotDriven)",
         "region 0: 0x60000000 to 0x600fffff",
         "for Endpoint id 0 bus 00 path 14.0 = 00:14.0",
         "under unit 0",

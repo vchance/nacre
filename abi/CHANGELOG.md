@@ -7,6 +7,20 @@ meaning of an argument, a result or a status bumps the major version; one that
 adds a call or a feature bit bumps the minor version. `call::VERSION` reports
 both. Call numbers are never reused.
 
+## 4.1 (2026-12-20): an endpoint behind a root port
+
+`PCI_INFO` and `PCI_CLAIM` may now hand out an endpoint behind a PCIe root
+port, which they refused before (`docs/design-nvme.md`, K1): the port must be
+on a root bus, alone in its device, with one bus below it, and the endpoint
+the only function on that bus. Before the claim the kernel turns on the port's
+ACS isolation (Source Validation, Request and Completion Redirect, Upstream
+Forwarding, those it has) and its memory and bus-master forwarding; a port
+that does not take them refuses the claim.
+
+- `dma::reason::SHARED_PORT` (9), `SHARED_GROUP` (10), `PORT_REFUSED` (11).
+  `BEHIND_BRIDGE` (3) now means a bridge other than such a root port.
+- `VERSION` reports 4.1. No call changes.
+
 ## 4.0 (2026-12-19) Demand-paged regions
 
 - Rebuild programs against ABI 4.0. `RECOVER` now writes the failure

@@ -2,7 +2,7 @@
 
 use iommu::config::Config;
 use iommu::dmar::{Cover, Dmar, Error, PATH, REGIONS, SCOPES, ScopeKind, UNITS};
-use iommu::rule::{Machine, Reason, Verdict, verdict};
+use iommu::rule::{Machine, Port, Reason, Tree, Verdict, verdict};
 use pci::{Address, Below, Function, Header};
 use proptest::prelude::*;
 
@@ -361,12 +361,29 @@ const ENDPOINT: Header = Header::Endpoint {
     subsystem: 0,
 };
 
+/// The function alone, or with a second function of its device.
+struct Alone(Function, bool);
+
+impl Tree for Alone {
+    fn functions(&self) -> impl Iterator<Item = Function> + '_ {
+        let mut other = self.0;
+        other.address = Address::new(0, other.address.bus(), other.address.device(), 7).unwrap();
+        std::iter::once(self.0).chain((!self.1).then_some(other))
+    }
+    fn complete(&self) -> bool {
+        true
+    }
+    fn port(&self, _: Address) -> Port {
+        Port::default()
+    }
+}
+
 #[test]
 fn the_rule_for_handing_out_a_function() {
     let edu = function(at(0, 3, 0), 0x00ff00, ENDPOINT, None);
     let named = Config::parse(b"trusted-dma=00:03.0");
     let unnamed = Config::NONE;
-    let rule = |f: &Function, alone, machine, config: &Config| verdict(f, alone, machine, config, &no_bridges);
+    let rule = |f: &Function, alone, machine, config: &Config| verdict(f, machine, config, &Alone(*f, alone));
 
     // No IOMMU: only what the boot option names, trusted.
     assert_eq!(rule(&edu, true, Machine::None, &unnamed), Verdict::Refused(Reason::NotTrusted));

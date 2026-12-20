@@ -243,7 +243,7 @@ def hardware_report(work, image, args):
         "VMD/RST: no such function seen",
         "NVMe: 01:00.0 1b36:0010",
         "Some(RootPort)",
-        "today: not handed out (BehindBridge)",
+        "today: Confined { unit: 0, weaker: false }",
         "the kernel would drive it",
         "== DMAR ==",
         "report: end",

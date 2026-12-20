@@ -631,8 +631,9 @@ pub mod dma {
         /// A bridge, or a header the kernel does not know.
         pub const NOT_ENDPOINT: u64 = 1;
         pub const HOST_BRIDGE: u64 = 2;
-        /// Behind a bridge: what else shares its requester ID is not worked
-        /// out yet.
+        /// Behind a bridge that is not a root port on a root bus with one
+        /// bus below it (a switch, a PCI bridge, a deeper tree): its
+        /// isolation group is not known.
         pub const BEHIND_BRIDGE: u64 = 3;
         /// One function of several in a device: they may reach each other.
         pub const MULTI_FUNCTION: u64 = 4;
@@ -644,6 +645,14 @@ pub mod dma {
         pub const NOT_DRIVEN: u64 = 7;
         /// The firmware's tables contradict themselves about it.
         pub const CONFLICT: u64 = 8;
+        /// Its root port is one function of several: what is behind the
+        /// others shares its isolation group. Since 4.1.
+        pub const SHARED_PORT: u64 = 9;
+        /// Something else is, or may be, behind its root port. Since 4.1.
+        pub const SHARED_GROUP: u64 = 10;
+        /// Its root port did not take the settings that isolate it (ACS) and
+        /// forward its requests. Since 4.1.
+        pub const PORT_REFUSED: u64 = 11;
     }
     /// What a device may do with a window.
     pub mod access {
@@ -766,7 +775,7 @@ pub mod sched {
 /// The ABI version this interface describes. The kernel reports it with
 /// `call::VERSION`.
 pub const VERSION_MAJOR: u64 = 4;
-pub const VERSION_MINOR: u64 = 0;
+pub const VERSION_MINOR: u64 = 1;
 
 /// The most pages one memory object has (`call::ALLOCATE`): 509 GiB, what a
 /// tree of three levels of page lists holds. More than any machine's budget

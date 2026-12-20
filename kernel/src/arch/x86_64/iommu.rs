@@ -39,7 +39,7 @@ use core::sync::atomic::{AtomicBool, AtomicU8};
 
 use iommu::config::Config;
 use iommu::dmar::{Cover, Dmar, UNITS};
-use iommu::rule::{self, Machine, Verdict};
+use iommu::rule::{self, Machine, Port, Tree, Verdict};
 use iommu::vtd::{self, Caps, Interrupt, Memory, Registers};
 use nacre_core::arch::Arch;
 use nacre_core::dma::{Counts, DmaHost, Function, SPACES, quality};
@@ -159,7 +159,8 @@ impl ConfigWrite for Space {
     fn write(&mut self, at: Address, offset: u16, value: u32) {
         if let Some(register) = self.register(at, offset) {
             // SAFETY: as in `read`. Only a function being handed out or
-            // taken back is written (`claimed`, `set_command`).
+            // taken back, and the root port above one being handed out, are
+            // written (`claimed`, `set_command`, `prepare_port`).
             unsafe { (register as *mut u32).write_volatile(value) };
         }
     }
@@ -169,8 +170,11 @@ impl ConfigWrite for Space {
 #[derive(Clone, Copy)]
 struct Found {
     function: pci::Function,
-    /// Its device has no other function.
-    alone: bool,
+    /// For a bridge: whether it is a root port, and whether it refused the
+    /// settings `prepare_port` wrote.
+    port: Port,
+    /// `prepare_port` set it up, and it took the settings.
+    prepared: bool,
     /// Memory BARs: physical base and pages, measured when it is handed out.
     bars: [(u64, u64); 6],
     /// The same measurement, taken before the claim so a virtio region can
@@ -286,6 +290,22 @@ fn bridge_of(functions: &[Option<Found>; FUNCTIONS], at: Address) -> Option<(u8,
     })
 }
 
+impl Tree for State {
+    fn functions(&self) -> impl Iterator<Item = pci::Function> + '_ {
+        self.functions.iter().flatten().map(|found| found.function)
+    }
+    fn complete(&self) -> bool {
+        self.more == 0
+    }
+    fn port(&self, at: Address) -> Port {
+        self.functions
+            .iter()
+            .flatten()
+            .find(|found| found.function.address == at)
+            .map_or(Port::default(), |found| found.port)
+    }
+}
+
 impl State {
     fn index(&self, address: u32) -> Option<usize> {
         self.functions
@@ -307,8 +327,39 @@ impl State {
             None if self.unreadable => Machine::Unreadable,
             None => Machine::None,
         };
-        let bridge = |at| bridge_of(&self.functions, at);
-        rule::verdict(&found.function, found.alone, machine, &self.config, &bridge)
+        match rule::verdict(&found.function, machine, &self.config, self) {
+            // Only bus 0 has a context table: a function on another bus
+            // would be refused whatever is attached, so it is not handed out.
+            Verdict::Confined { .. } if found.function.address.bus() != 0 => {
+                Verdict::Refused(rule::Reason::NotDriven)
+            }
+            verdict => verdict,
+        }
+    }
+    /// Before an endpoint behind the root port at `port` is handed out: ACS
+    /// isolation and forwarding on in the port (`rule::isolate`). A port that
+    /// does not take them is marked, and nothing behind it is handed out this
+    /// boot.
+    fn prepare_port(&mut self, port: Address) -> bool {
+        let Some(index) = self.functions.iter().position(|f| f.is_some_and(|f| f.function.address == port)) else {
+            return false;
+        };
+        let found = self.functions[index].expect("found");
+        if found.prepared {
+            return true;
+        }
+        if found.port.refused {
+            return false;
+        }
+        let Some(mut space) = self.ecam else {
+            return false;
+        };
+        let took = rule::isolate(&mut space, &found.function);
+        if let Some(found) = self.functions[index].as_mut() {
+            found.prepared = took;
+            found.port.refused = !took;
+        }
+        took
     }
 
     /// The `quality` bits of a function, with why it is not handed out.
@@ -485,9 +536,11 @@ pub fn init() {
         if let Some(space) = ecam {
             pci::enumerate(&space, &space.0, |function| {
                 if count < FUNCTIONS {
+                    let port = rule::port(&space, &function);
                     state.functions[count] = Some(Found {
                         function,
-                        alone: false,
+                        port,
+                        prepared: false,
                         bars: [(0, 0); 6],
                         probed: false,
                         probe: [(0, 0); 6],
@@ -503,17 +556,6 @@ pub fn init() {
             });
         }
         state.more = more;
-        for i in 0..count {
-            let at = state.functions[i].expect("counted").function.address;
-            let others = state.functions.iter().flatten().filter(|other| {
-                let other = other.function.address;
-                (other.segment(), other.bus(), other.device()) == (at.segment(), at.bus(), at.device())
-            });
-            let alone = at.function() == 0 && others.count() == 1;
-            if let Some(found) = state.functions[i].as_mut() {
-                found.alone = alone;
-            }
-        }
         let found = state.functions.iter().flatten().filter_map(|found| match found.function.header {
             Header::Bridge { secondary, subordinate } => {
                 Some((found.function.address, secondary, subordinate))
@@ -686,19 +728,36 @@ pub fn init() {
     state.remapping = remapping;
     state.apics = apics;
     // What the rule says of each function, for the log, without the lock.
-    let mut marks = [(0u32, 0u64); FUNCTIONS];
+    let mut marks = [(0u32, 0u64, false); FUNCTIONS];
     for (mark, found) in marks.iter_mut().zip(state.functions.iter().flatten()) {
-        *mark = (encode(found.function.address), state.mark(found));
+        let endpoint = matches!(found.function.header, Header::Endpoint { .. });
+        *mark = (encode(found.function.address), state.mark(found), endpoint && found.function.parent.is_some());
     }
     drop(state);
     let handed = |mark: u64| mark & (quality::CONFINED | quality::TRUSTED) != 0;
     let _ = writeln!(
         Console,
         "pci: {count} functions, {} may be handed out{}",
-        marks[..count].iter().filter(|(_, mark)| handed(*mark)).count(),
+        marks[..count].iter().filter(|(_, mark, _)| handed(*mark)).count(),
         if more != 0 { " (more were found than are kept)" } else { "" }
     );
-    for &(address, _) in marks[..count].iter().filter(|(_, mark)| mark & quality::TRUSTED != 0) {
+    // What becomes of each endpoint behind a bridge (docs/design-nvme.md K1).
+    for &(address, mark, _) in marks[..count].iter().filter(|(_, _, behind)| *behind) {
+        let _ = write!(
+            Console,
+            "pci {:04x}:{:02x}:{:02x}.{}: behind a bridge: ",
+            address >> 16,
+            address >> 8 & 0xff,
+            address >> 3 & 0x1f,
+            address & 7
+        );
+        let _ = if handed(mark) {
+            writeln!(Console, "may be handed out")
+        } else {
+            writeln!(Console, "not handed out (reason {})", mark >> quality::REASON_SHIFT)
+        };
+    }
+    for &(address, ..) in marks[..count].iter().filter(|(_, mark, _)| mark & quality::TRUSTED != 0) {
         let _ = writeln!(
             Console,
             "pci {:04x}:{:02x}:{:02x}.{}: TRUSTED by the boot option: no IOMMU confines it",
@@ -1070,11 +1129,18 @@ impl DmaHost for Hw {
     }
 
     fn pci_quality(address: u32) -> Result<u64, u64> {
-        let state = STATE.lock();
+        let mut state = STATE.lock();
         let index = state.index(address).ok_or(abi::status::INVALID)?;
-        let found = state.functions[index].as_ref().expect("found");
-        let mark = state.mark(found);
+        let found = state.functions[index].expect("found");
+        let mark = state.mark(&found);
         if found.spent || mark & (quality::CONFINED | quality::TRUSTED) == 0 {
+            return Err(abi::status::NOT_PERMITTED);
+        }
+        // The rule let it out from behind a root port: the port isolates it
+        // and forwards for it before it is handed out, or it is not.
+        if let Some(port) = found.function.parent
+            && !state.prepare_port(port)
+        {
             return Err(abi::status::NOT_PERMITTED);
         }
         Ok(mark & (quality::CONFINED | quality::WEAKER | quality::TRUSTED))

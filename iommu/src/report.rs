@@ -15,7 +15,7 @@ use pci::{
 
 use crate::config::Config;
 use crate::dmar::{Cover, Dmar, Scope, ScopeKind, UNITS};
-use crate::rule::{self, Machine, Verdict};
+use crate::rule::{self, Machine, Port, Tree, Verdict};
 use crate::vtd::{Caps, Refusal};
 
 /// The most functions listed.
@@ -49,7 +49,30 @@ pub struct Input<'a, C> {
 #[derive(Clone, Copy)]
 struct Found {
     function: Function,
-    alone: bool,
+}
+
+/// The functions found, as the rule sees them: the kernel's view, with its
+/// limit on the functions it keeps.
+struct Seen<'a, C> {
+    found: &'a [Option<Found>],
+    config: &'a C,
+    complete: bool,
+}
+
+impl<C: ConfigRead> Tree for Seen<'_, C> {
+    fn functions(&self) -> impl Iterator<Item = Function> + '_ {
+        self.found.iter().flatten().map(|f| f.function)
+    }
+    fn complete(&self) -> bool {
+        self.complete
+    }
+    fn port(&self, at: Address) -> Port {
+        self.found
+            .iter()
+            .flatten()
+            .find(|f| f.function.address == at)
+            .map_or(Port::default(), |f| rule::port(self.config, &f.function))
+    }
 }
 
 /// Why the kernel would not drive a unit.
@@ -122,26 +145,12 @@ pub fn write<C: ConfigRead>(out: &mut impl Write, input: &Input<C>) -> fmt::Resu
     if let Some(ecam) = input.ecam {
         pci::enumerate(input.config, ecam, |function| {
             if count < FUNCTIONS {
-                found[count] = Some(Found { function, alone: false });
+                found[count] = Some(Found { function });
                 count += 1;
             } else {
                 more += 1;
             }
         });
-    }
-    for i in 0..count {
-        let Some(at) = found[i].map(|f| f.function.address) else { continue };
-        let others = found
-            .iter()
-            .flatten()
-            .filter(|o| {
-                let o = o.function.address;
-                (o.bus(), o.device()) == (at.bus(), at.device())
-            })
-            .count();
-        if let Some(f) = found[i].as_mut() {
-            f.alone = at.function() == 0 && others == 1;
-        }
     }
     let bridge = |at: Address| {
         found.iter().flatten().find_map(|f| match f.function.header {
@@ -187,7 +196,12 @@ pub fn write<C: ConfigRead>(out: &mut impl Write, input: &Input<C>) -> fmt::Resu
         Err(true) => Machine::Unreadable,
         Err(false) => Machine::None,
     };
-    let verdict = |f: &Found| rule::verdict(&f.function, f.alone, machine(), &Config::NONE, &bridge);
+    let seen = Seen {
+        found: &found[..],
+        config: input.config,
+        complete: count + more <= input.functions_kept,
+    };
+    let verdict = |f: &Found| rule::verdict(&f.function, machine(), &Config::NONE, &seen);
 
     summary(out, input, &found, &driven, &left, &verdict, &bridge)?;
 
