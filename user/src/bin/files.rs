@@ -703,7 +703,59 @@ fn note() -> Result<(), &'static str> {
     session.write(file, txn, 0, &now.to_le_bytes(), false).map_err(|_| "could not write")?;
     session.commit(txn, true).map_err(|_| "could not commit")?;
     println!("files: boot {now} of this pool");
+    churn(&mut session)
+}
+
+/// Durable commits, one after another, for a machine to be killed among
+/// (`docs/design-files-on-disk.md` section 6.1). `/churn` holds a number and
+/// its hash; `files: durable k` is printed only once the commit that wrote `k`
+/// has been answered.
+const CHURN: u64 = 200;
+
+fn churn(session: &mut Session) -> Result<(), &'static str> {
+    let (mut file, found) = match session.lookup(proto::ROOT_HANDLE, 0, "churn") {
+        Ok(file) => (Some(file), read_churn(session, file)?),
+        Err(Refused::Status(status::NOT_FOUND)) => (None, 0),
+        Err(_) => return Err("could not look for the churn file"),
+    };
+    match file {
+        Some(_) => println!("files: churn found {found}"),
+        None => println!("files: churn found none"),
+    }
+    for k in found + 1..=found + CHURN {
+        let txn = session.begin().map_err(|_| "could not begin")?;
+        let handle = match file {
+            Some(file) => file,
+            None => session
+                .create(proto::ROOT_HANDLE, txn, "churn", kind::FILE, 0, false)
+                .map_err(|_| "could not create")?,
+        };
+        session.write(handle, txn, 0, &churn_record(k), false).map_err(|_| "could not write")?;
+        session.commit(txn, true).map_err(|_| "could not commit")?;
+        println!("files: durable {k}");
+        // The handle a create answers is good after its commit.
+        file = Some(handle);
+    }
     Ok(())
+}
+
+fn churn_record(k: u64) -> [u8; 40] {
+    let mut record = [0; 40];
+    record[..8].copy_from_slice(&k.to_le_bytes());
+    record[8..].copy_from_slice(&nacre_fs::blake3::hash(&k.to_le_bytes()));
+    record
+}
+
+fn read_churn(session: &mut Session, file: u64) -> Result<u64, &'static str> {
+    let mut record = [0u8; 40];
+    if !matches!(session.read(file, 0, 0, &mut record), Ok(40)) {
+        return Err("could not read the churn file");
+    }
+    let k = u64::from_le_bytes(record[..8].try_into().map_err(|_| "could not read the churn file")?);
+    if record != churn_record(k) {
+        return Err("the churn file does not hold its own hash");
+    }
+    Ok(k)
 }
 
 fn reread() -> Result<(), &'static str> {

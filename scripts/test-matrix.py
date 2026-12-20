@@ -2,6 +2,7 @@
 """Boots the kernel in a matrix of simulated machines and checks what it prints.
 
 Usage: scripts/test-matrix.py [--repeat N] [--jobs N] [--only SUBSTRING] [--no-build]
+       [--kills N] [--seed N]
 
 x86 boots the way a PC boots a USB stick: UEFI firmware, a USB controller, and
 a GPT disk image whose EFI system partition holds EFI/BOOT/BOOTX64.EFI. Logs go
@@ -102,6 +103,8 @@ def in_scale_target(kernel):
 # stays at 17 images.
 BLOCK_TARGET = os.path.join(ROOT, "target", "block")
 DISK = os.path.join(OUT, "virtio-disk.img")
+# The durable commits the client makes each boot (`CHURN` in `files`).
+CHURN = 200
 # The host tool, which checks a pool a boot has written.
 NACRE_FS = os.path.join(ROOT, "target", "debug", "nacre-fs")
 
@@ -631,6 +634,13 @@ def persist_machine():
                 note="one disk over several boots")
 
 
+def crash_machine():
+    """`block_machine` on a disk of its own, killed among durable writes and
+    booted again (docs/design-files-on-disk.md section 6.1)."""
+    return dict(block_machine(), name="x86-virtio-blk-crash", crash=True,
+                note="SIGKILL among durable commits")
+
+
 def check_block(text, boot=1):
     """One boot of the machine with a disk, the `boot`th of its pool."""
     opened = "serving" if boot == 1 else "opened"
@@ -642,6 +652,8 @@ def check_block(text, boot=1):
         "esp: the boot file is unchanged and the other copy is installed",
         f"files: {opened} a pool of {size} KiB on the data partition,",
         f"files: boot {boot} of this pool",
+        "files: churn found " + ("none" if boot == 1 else f"{(boot - 1) * CHURN}"),
+        f"files: durable {boot * CHURN}",
         "files: a block past the data partition was refused",
         f"files: opened a pool of {size} KiB on the data partition through the driver",
         f"files: read boot {boot} back from the data partition",
@@ -652,6 +664,88 @@ def check_block(text, boot=1):
     if ("files: formatted a blank partition" in text) != (boot == 1):
         problems.append("formatted a pool that was there" if boot > 1 else "did not format the blank partition")
     return problems
+
+
+def durable(text):
+    """The highest commit the client was answered for, as far as the log has
+    whole lines; 0 for none."""
+    return max((int(k) for k in re.findall(r"^files: durable (\d+)\n", text, re.MULTILINE)), default=0)
+
+
+def run_crash(machine, name, log, timeout):
+    """Boots `crash_machine`'s disk, kills QEMU once the client has been
+    answered for a commit drawn from the seed, and boots it again: everything
+    answered for must be there, and the pool must check clean on the host, both
+    as the kill left it and after. `machine["kills"]` times."""
+    disk = os.path.join(OUT, name + "-disk.img")
+    command = on_disk(machine, disk)
+    rng = random.Random(machine["seed"])
+    texts, problems = [], []
+    with open(disk, "wb") as f:
+        f.write(virtio_gpt())
+    answered = 0
+    for n in range(1, machine["kills"] + 2):
+        last = n > machine["kills"]
+        step = f"boot {n}"
+        found = None
+        if last:
+            text = boot_once(command, log, timeout)
+        else:
+            text, found = boot_and_kill(command, log, timeout, rng)
+        texts.append(f"===== {step}, seed {machine['seed']} =====\n{text}")
+        wrong = expect_lines(text, [f"files: boot {n} of this pool"])
+        line = re.search(r"^files: churn found (\d+|none)$", text, re.MULTILINE)
+        if not line:
+            wrong.append("missing 'files: churn found'")
+        else:
+            held = 0 if line.group(1) == "none" else int(line.group(1))
+            if held < answered:
+                wrong.append(f"LOST: the pool holds commit {held} and the client was answered for {answered}")
+            answered = max(durable(text), held)
+            if not last and answered >= held + CHURN:
+                wrong.append("the churn had ended: the kill was not among the writes")
+        if found:
+            wrong.append(found)
+        if last:
+            wrong += check_memory(text, machine["ram"]) + expect_lines(text, ["all programs done"])
+        wrong += host_check(disk, n)
+        problems.extend(f"{step}: {p}" for p in wrong)
+        if wrong:
+            break
+    else:
+        os.remove(disk)
+    return "".join(texts), problems
+
+
+def boot_and_kill(command, log, timeout, rng):
+    """Boots `command`, waits for a number of durable commits drawn from `rng`,
+    waits a few milliseconds more and sends SIGKILL."""
+    wait = rng.randrange(1, CHURN * 3 // 4)
+    pause = rng.random() / 50
+    start = time.monotonic()
+    problem = None
+    with open(log, "wb") as out:
+        process = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.STDOUT)
+        try:
+            first = None
+            while True:
+                time.sleep(0.005)
+                text = log_text(log)
+                if first is None:
+                    line = re.search(r"^files: churn found (\d+|none)\n", text, re.MULTILINE)
+                    if line:
+                        first = 0 if line.group(1) == "none" else int(line.group(1))
+                if first is not None and durable(text) >= first + wait:
+                    time.sleep(pause)
+                    break
+                if time.monotonic() - start >= timeout or process.poll() is not None \
+                        or "all programs done" in text or PANIC.search(text):
+                    problem = "never reached the commit to be killed at"
+                    break
+        finally:
+            process.kill()
+            process.wait()
+    return log_text(log), problem
 
 
 def check_refused(text, why):
@@ -1576,8 +1670,9 @@ def run(machine, attempt, timeout):
     shell = machine.get("shell", False)
     problem = None
     driven = machine.get("monitor", False)
-    if machine.get("persist"):
-        text, problems = run_persist(machine, name, log, timeout)
+    if machine.get("persist") or machine.get("crash"):
+        many = run_persist if machine.get("persist") else run_crash
+        text, problems = many(machine, name, log, timeout)
         with open(log, "w") as f:
             f.write(text)
         return dict(name=name, machine=machine, problems=problems, seconds=time.monotonic() - start, log=log)
@@ -1638,6 +1733,8 @@ def main():
     parser.add_argument("--min-cores", type=int, default=0, help="only machines with at least this many cores")
     parser.add_argument("--max-cores", type=int, help="only machines with at most this many cores")
     parser.add_argument("--no-build", action="store_true")
+    parser.add_argument("--kills", type=int, default=3, help="times x86-virtio-blk-crash kills QEMU")
+    parser.add_argument("--seed", type=int, help="what x86-virtio-blk-crash draws its kills from")
     parser.add_argument("--ci", action="store_true",
                         help="a CI runner: machines the host cannot run faithfully under TCG "
                              "(more emulated cores than the host has, or 6 GiB or more of RAM) run and are reported, "
@@ -1650,9 +1747,13 @@ def main():
 
     everything = machines()
     shells = [shell_machine(m) for m in everything if m["supported"] and m.get("variants", True)]
-    everything += shells + keyboard_machines(shells) + scale_machines() + [block_machine(), persist_machine()]
+    everything += shells + keyboard_machines(shells) + scale_machines() + [block_machine(), persist_machine(), crash_machine()]
     # Apple's hypervisor exists only on a Mac: those machines are macOS-only.
     everything = [m for m in everything if sys.platform == "darwin" or "hvf" not in m["command"]]
+    seed = random.randrange(1 << 32) if args.seed is None else args.seed
+    for m in everything:
+        if m.get("crash"):
+            m.update(kills=args.kills, seed=seed, note=f"{args.kills} kills, --seed {seed}")
     for m in everything:
         m["gating"] = not (args.ci and (m["cores"] > host_cores() or m["ram"] >= 6144))
     chosen = [m for m in everything if (not args.only or args.only in m["name"])

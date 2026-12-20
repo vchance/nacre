@@ -9,7 +9,10 @@
 //! pages, a page for every 512 of them for the object's tree, and the page
 //! tables. Small blocks,
 //! up to 2 KiB, come in power-of-two size classes with a free list each.
-//! Larger ones are whole pages, reused first fit. Free blocks are not merged.
+//! Larger ones are whole pages, reused first fit from a list in address order;
+//! free neighbours in it are merged, so that a program that runs for long does
+//! not cut its free pages into pieces too small to use again. Small blocks are
+//! not merged.
 
 use core::alloc::{GlobalAlloc, Layout};
 use core::ptr::null_mut;
@@ -169,16 +172,18 @@ impl State {
             while !(*link).is_null() {
                 let block = *link;
                 if (*block).pages >= pages && (block as usize) % layout.align() == 0 {
-                    *link = (*block).next;
                     let rest = (*block).pages - pages;
-                    if rest > 0 {
+                    // What is left over takes the block's place in the list.
+                    *link = if rest > 0 {
                         let tail = (block as usize + pages * PAGE) as *mut Large;
                         tail.write(Large {
-                            next: self.large,
+                            next: (*block).next,
                             pages: rest,
                         });
-                        self.large = tail;
-                    }
+                        tail
+                    } else {
+                        (*block).next
+                    };
                     return block as *mut u8;
                 }
                 link = &raw mut (*block).next;
@@ -194,14 +199,30 @@ impl State {
             self.small[class] = block as *mut usize;
         } else {
             let block = block as *mut Large;
-            // SAFETY: the block is whole pages and ours again.
+            let mut pages = pages(layout);
+            // SAFETY: the block is whole pages and ours again, and every free
+            // large block holds a `Large`, linked in address order from
+            // `self.large`.
             unsafe {
-                block.write(Large {
-                    next: self.large,
-                    pages: pages(layout),
-                })
-            };
-            self.large = block;
+                let mut link: *mut *mut Large = &mut self.large;
+                let mut before: *mut Large = null_mut();
+                while !(*link).is_null() && *link < block {
+                    before = *link;
+                    link = &raw mut (*before).next;
+                }
+                let mut next = *link;
+                if !next.is_null() && block as usize + pages * PAGE == next as usize {
+                    pages += (*next).pages;
+                    next = (*next).next;
+                }
+                if !before.is_null() && before as usize + (*before).pages * PAGE == block as usize {
+                    (*before).pages += pages;
+                    (*before).next = next;
+                } else {
+                    block.write(Large { next, pages });
+                    *link = block;
+                }
+            }
         }
     }
 }
