@@ -1,0 +1,15 @@
+[package]
+name = "nacre-nvme"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+description = "NVMe request path and the command gate (docs/design-nvme.md). No unsafe, no system calls, no_std, so both run under cargo test."
+
+[features]
+# The write build: the I/O Write command exists, and the gate admits it inside
+# the window named by NACRE_NVME_SERIAL, _NSID, _BLOCK, _FIRST and _COUNT at
+# build time. Off by default.
+write = []
+
+[lib]
+bench = false

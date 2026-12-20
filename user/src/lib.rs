@@ -8,6 +8,7 @@ extern crate alloc;
 use core::arch::asm;
 use core::fmt;
 
+pub mod blockserve;
 pub mod boot;
 pub mod entropy;
 pub mod files;

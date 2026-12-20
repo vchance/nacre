@@ -1,7 +1,14 @@
 # An NVMe block service
 
-Status: **proposal**, 2026-12-20, written against `e8aa0fe`
-(`files-on-disk`). Nothing here is built. The owner asked: "do the nvme
+Status: **accepted** by the owner on 2026-12-20, with the recommendations of
+section 9: check the hardware before kernel work for the laptop; allow root
+ports without ACS as one group, one hand-out a boot; real writes first on a
+second SSD with the internal disk read-only; Nacre zeroes a new partition once,
+inside the gate; the write gate is a build-time constant. Stages N1 and N2 are
+built (section 11); K1 to K3 are not, so nothing hands out the laptop's drive.
+
+Written 2026-12-20 against `e8aa0fe`
+(`files-on-disk`). The owner asked: "do the nvme
 driver". Targets: QEMU's `nvme` device first, then the owner's laptop
 (Lenovo 21A9, i9-11950H, Tiger Lake-H), whose internal NVMe disk holds
 Windows under BitLocker and **must never be damaged**.
@@ -359,3 +366,32 @@ has a second M.2 slot. That QEMU's `nvme` model goes through the emulated
 IOMMU, and whether QEMU's `pcie-root-port` reports ACS and how its `DMAR`
 scopes a root port's subtree. Windows' handling of an online shrink of a
 BitLocker volume. Every line count.
+
+## 11. As built (N1, N2)
+
+**N2.** `nacre-nvme` (crate `nvme/`), the program `user/src/bin/nvme.rs`, the
+session loop in `user/src/blockserve.rs`. Run by `scripts/test-matrix.py`
+(`x86-nvme-*`). Differences from the text above:
+
+- The session loop is in the `user` library, not `nacre-blk`: it is nearly all
+  system calls, and one copy serves both drivers either way.
+- The gate is stricter than 5.2: Get Log Page, Get Features, Abort and Delete
+  I/O queue are refused, because nothing sends them; every field the driver
+  does not set must be zero; and the gate also names the logical block size,
+  so a reformatted drive does not match. A window may not cover LBA 0 to 33.
+- The write build is the kernel feature `nvme-write`, with
+  `NACRE_NVME_SERIAL`, `_NSID`, `_BLOCK`, `_FIRST` and `_COUNT` in the
+  environment of the build. With none of them it is read-only; with some, the
+  build fails.
+- A transfer longer than `MDTS` is split into several commands. A timeout or a
+  fatal status disables the controller.
+- `store` clears write on its ranges when the disk takes none, so that a
+  partition of a read-only disk can still be handed over.
+- On QEMU's root bus OVMF puts the BAR above 4 GiB, where the kernel programs
+  no message: the matrix asks OVMF for none above 4 GiB
+  (`X-PciMmio64Mb=0`), and the crash line runs without that, polling.
+- `x86-nvme-rootport` waits for K1. No fuzz target yet: Identify parsing has a
+  pseudo-random host test.
+
+What section 6 left unverified: QEMU 11.2's `nvme` does go through the
+emulated VT-d (its queues are at device addresses above the machine's RAM).

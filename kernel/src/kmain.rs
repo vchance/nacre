@@ -37,11 +37,12 @@ mod programs {
     /// measure.
     #[cfg(feature = "bench")]
     pub const IMAGES: [(&str, &[u8]); 2] = [("scale", program!("scale")), ("bench", b"1")];
-    /// The virtio-blk driver and the storage manager (docs/storage.md). The
+    /// The virtio-blk and NVMe drivers and the storage manager (docs/storage.md). The
     /// test kernel's seventeen images stay as they are.
     #[cfg(all(feature = "block", not(any(feature = "shell", feature = "scale"))))]
-    pub const IMAGES: [(&str, &[u8]); 5] = [
+    pub const IMAGES: [(&str, &[u8]); 6] = [
         ("block", program!("block")),
+        ("nvme", program!("nvme")),
         ("store", program!("store")),
         ("esp", program!("esp")),
         ("files", program!("files")),

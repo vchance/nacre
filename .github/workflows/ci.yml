@@ -75,6 +75,10 @@ jobs:
         run: cargo build -p nacre-fs --lib --no-default-features
       - name: nacre-files builds without std
         run: cargo build -p nacre-files --lib
+      # docs/design-nvme.md section 5.2: the command gate is tested in both
+      # builds; the line above has the read-only one.
+      - name: NVMe command gate, write build
+        run: cargo test -p nacre-nvme --features write
       - name: ring unit and property tests
         run: cargo ring-test
       - name: loader tests (builds the programs for both targets)
@@ -178,7 +182,7 @@ jobs:
       - name: Unsafe lines under 10% of kernel lines
         run: python3 scripts/unsafe-lines.py --max 10.0
       - name: Host crates
-        run: cargo clippy -p nacre-core -p ring -p abi -p loader -p console -p fdt -p font -p pci -p iommu -p nacre-fs -p nacre-files -p nacre-blk -p nacre-gpt -p nacre-store -p nacre-fat --all-targets -- -A clippy::all -D clippy::undocumented_unsafe_blocks
+        run: cargo clippy -p nacre-core -p ring -p abi -p loader -p console -p fdt -p font -p pci -p iommu -p nacre-fs -p nacre-files -p nacre-blk -p nacre-nvme -p nacre-gpt -p nacre-store -p nacre-fat --all-targets -- -A clippy::all -D clippy::undocumented_unsafe_blocks
       - name: Kernel, both targets
         run: |
           for target in aarch64-unknown-none-softfloat x86_64-unknown-uefi; do
@@ -189,6 +193,7 @@ jobs:
         run: |
           for target in aarch64-unknown-none x86_64-unknown-none; do
             cargo clippy -p user --bins --target "$target" -- -A clippy::all -D clippy::undocumented_unsafe_blocks
+            cargo clippy -p user --bins --features nvme-write --target "$target" -- -A clippy::all -D clippy::undocumented_unsafe_blocks
           done
 
   # Miri runs nightly, not here: see nightly.yml and scripts/miri.sh.
@@ -340,6 +345,10 @@ jobs:
           qemu-system-x86_64 --version | head -1
       - name: boot, write, kill, boot again
         run: python3 scripts/test-matrix.py --only x86-virtio-blk --kills 3 --timeout 600
+      # docs/design-nvme.md section 6: the same on an NVMe drive, and a
+      # read-only driver on a Windows-like disk that must not change.
+      - name: NVMe
+        run: python3 scripts/test-matrix.py --only x86-nvme --kills 3 --timeout 600
       - name: Logs
         if: ${{ !cancelled() }}
         uses: actions/upload-artifact@v4

@@ -1,4 +1,4 @@
-//! The storage manager for the one virtio disk (`docs/storage.md`).
+//! The storage manager for the one disk (`docs/storage.md`).
 //!
 //! Slot 0 is the endpoint the block driver receives on. Slot 1 is the
 //! endpoint clients call. This program reads the partition table and keeps
@@ -6,6 +6,9 @@
 //! partition. A transfer outside that partition is refused here and is not
 //! sent to the driver. `HANDOFF` asks the driver for a kernel range of that
 //! partition and moves the capability to the client.
+//!
+//! Started with argument 1 (the NVMe path, `docs/design-nvme.md` section 5.2),
+//! the EFI partition is another system's: it is handed out read-only.
 
 #![no_std]
 #![no_main]
@@ -43,16 +46,16 @@ const FLAGS_PASSED: u64 = info_flag::VOLATILE
 
 user::program!(main);
 
-fn main(_argument: usize) {
+fn main(argument: usize) {
     user::slots::reserve(DRIVER);
     user::slots::reserve(CLIENTS);
     user::slots::reserve(READY);
-    if let Err(what) = run() {
+    if let Err(what) = run(argument == 1) {
         println!("store: WRONG, {what}");
     }
 }
 
-fn run() -> Result<(), &'static str> {
+fn run(foreign_esp: bool) -> Result<(), &'static str> {
     let info = call_ok(&Message::new(op::INFO, [0; 4]), "virtio-blk info failed")?;
     let logical = info.words[0] as u32;
     let blocks = info.words[1];
@@ -86,12 +89,26 @@ fn run() -> Result<(), &'static str> {
         Ok(())
     })
     .map_err(|_| "the partition table was refused")?;
-    let chosen = choose(&found);
+    for (n, part) in found.iter().enumerate() {
+        println!("store: partition {}: LBA {} to {}, {}", n + 1, part.range.start, part.range.start + part.range.blocks - 1, part.name);
+    }
+    let mut chosen = choose(&found);
     if chosen.esp.is_none() {
         return Err("the disk has no writable EFI system partition");
     }
     if chosen.pool.is_none() {
         println!("store: the disk has no partition of the Nacre pool type");
+    }
+    if foreign_esp && let Some(esp) = chosen.esp.as_mut() {
+        esp.write = false;
+        println!("store: the EFI partition is handed out read-only");
+    }
+    // A range of a disk that takes no writes does not either: the driver
+    // would refuse to derive a writable one.
+    if flags & (info_flag::READ_ONLY | info_flag::WRITES_REFUSED) != 0 {
+        for range in [chosen.esp.as_mut(), chosen.pool.as_mut()].into_iter().flatten() {
+            range.write = false;
+        }
     }
     // Badge 1 is the EFI partition and badge 2 the pool.
     serve(&[chosen.esp, chosen.pool], logical_usize, flags)
