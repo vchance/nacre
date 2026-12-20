@@ -748,6 +748,10 @@ impl Op {
     }
 }
 
+/// The longest file `observe` holds. A damaged record can give a file any size,
+/// and a file with holes reads for that long.
+const OBSERVED: u64 = 1 << 24;
+
 /// Reads everything below `root` out of a store, by path, in the form
 /// [`Model::tree`] gives: every name, every byte, every attribute.
 pub fn observe<D: BlockDevice>(fs: &mut Fs<D>, root: &Handle) -> Result<BTreeMap<String, Entry>, Error> {
@@ -764,6 +768,9 @@ pub fn observe<D: BlockDevice>(fs: &mut Fs<D>, root: &Handle) -> Result<BTreeMap
                 Err(error) => return Err(error),
             }
         } else if stat.kind == Kind::File {
+            if stat.size > OBSERVED {
+                return Err(Error::Corrupt("a file longer than is observed"));
+            }
             while (bytes.len() as u64) < stat.size {
                 let more = fs.read(None, &handle, bytes.len() as u64, READ_MAX)?;
                 if more.is_empty() {

@@ -83,6 +83,13 @@ jobs:
         target: [console, dmar, elf, fs, loader, pci, ring, syscall]
     env:
       FUZZ_SECONDS: ${{ github.event.inputs.fuzz_seconds || '300' }}
+      # These three run on nacre-core's fake machine, which leaks each
+      # machine it makes, on purpose: the leak checker reports the fake. The
+      # kernel's code allocates nothing from a heap, and the targets count the
+      # frames they give back themselves.
+      # Through the sanitizer, not libFuzzer's flag, which leaves the check
+      # made as the process ends.
+      ASAN_OPTIONS: ${{ contains(fromJSON('["elf", "loader", "syscall"]'), matrix.target) && 'detect_leaks=0' || '' }}
     steps:
       - uses: actions/checkout@v4
       - uses: Swatinem/rust-cache@v2

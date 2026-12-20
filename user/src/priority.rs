@@ -7,7 +7,10 @@
 //! must have been handled by the time `signal` returns to the lower one. Then,
 //! if there is a second core, a thread there waits, a lower one spins beside
 //! it, and the signals come from the first core: the higher thread must run at
-//! once, not when the spinner's slice ends.
+//! once, not when the spinner's slice ends. The best-effort spinners of the
+//! first test have ended by then: the second measures the wake-up across
+//! cores, and spinners on cores it does not use, each a core of its own on a
+//! large machine, only load an emulator with what the test does not mean.
 use core::sync::atomic::AtomicU64;
 use core::sync::atomic::Ordering::SeqCst;
 
@@ -35,10 +38,13 @@ const PAGE: usize = 4096;
 static SEEN: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 /// The notification each higher thread waits on.
 static GO: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
-/// Tells the spinners to end.
-static STOP: AtomicU64 = AtomicU64::new(0);
-/// Turns of the spinners, so that one is known to run.
-static TURNS: AtomicU64 = AtomicU64::new(0);
+/// Tells the spinners to end: the best-effort ones, and the one beside the
+/// higher thread of the second test.
+static STOP: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+/// Turns of the spinners of each kind, so that one is known to run.
+static TURNS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+/// How many best-effort spinners have ended.
+static ENDED: AtomicU64 = AtomicU64::new(0);
 /// The notification the main thread waits on.
 static DONE: AtomicU64 = AtomicU64::new(0);
 /// The thread the signaller of the second test starts, and its stack.
@@ -67,11 +73,15 @@ extern "C" fn waiter(n: usize) -> ! {
     }
 }
 
-/// Spins until told to stop, or for too long.
-extern "C" fn spinner(_: usize) -> ! {
+/// Spins until told to stop, or for too long: a best-effort spinner (0) or
+/// the one beside the higher thread of the second test (1).
+extern "C" fn spinner(kind: usize) -> ! {
     let give_up = clock() + PATIENCE_NS;
-    while STOP.load(SeqCst) == 0 && clock() < give_up {
-        TURNS.fetch_add(1, SeqCst);
+    while STOP[kind].load(SeqCst) == 0 && clock() < give_up {
+        TURNS[kind].fetch_add(1, SeqCst);
+    }
+    if kind == 0 {
+        ENDED.fetch_add(1, SeqCst);
     }
     thread_exit()
 }
@@ -100,14 +110,14 @@ extern "C" fn signaller(_: usize) -> ! {
     // The spinner, on the other thread's core, started from here: started by
     // the main thread on that core it would keep the main thread off it.
     let stack = LATER[1].load(SeqCst) as usize;
-    if thread_start(LATER[0].load(SeqCst), spinner, stack, 0).is_err() {
+    if thread_start(LATER[0].load(SeqCst), spinner, stack, 1).is_err() {
         println!("priority: WRONG, could not start the spinner");
         finish(1)
     }
-    let turns = TURNS.load(SeqCst);
+    let turns = TURNS[1].load(SeqCst);
     let give_up = clock() + PATIENCE_NS / 4;
     // On one core it cannot run while this does, and need not.
-    while TURNS.load(SeqCst) == turns && clock() < give_up {}
+    while TURNS[1].load(SeqCst) == turns && clock() < give_up {}
     let (mut prompt, mut worst) = (0, 0);
     for k in 0..CROSS {
         let from = clock();
@@ -127,7 +137,7 @@ extern "C" fn signaller(_: usize) -> ! {
         "priority: {prompt} of {CROSS} wake-ups ran within 2 ms, the slowest in {} us",
         worst / 1000
     );
-    STOP.store(1, SeqCst);
+    STOP[1].store(1, SeqCst);
     finish(1)
 }
 
@@ -194,6 +204,13 @@ fn test() -> Result<(), Error> {
     while seen & 1 == 0 {
         seen |= wait(done)?;
     }
+    // The best-effort spinners end before the second test.
+    STOP[0].store(1, SeqCst);
+    let give_up = clock() + PATIENCE_NS;
+    while ENDED.load(SeqCst) < SPINNERS as u64 && clock() < give_up {}
+    if ENDED.load(SeqCst) < SPINNERS as u64 {
+        println!("priority: WRONG, the best-effort spinners did not end");
+    }
 
     let (high, stack) = bound(SPINNERS + 2, 3, second)?;
     start(high, waiter, stack, 1)?;
@@ -214,7 +231,9 @@ pub fn run() {
     if let Err(error) = test() {
         println!("priority: WRONG, {error:?}");
     }
-    STOP.store(1, SeqCst);
+    for stop in &STOP {
+        stop.store(1, SeqCst);
+    }
     let slots = HELD.load(SeqCst);
     for slot in (0..64).filter(|slot| slots & 1 << slot != 0) {
         let _ = delete(slot);
