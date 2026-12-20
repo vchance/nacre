@@ -853,6 +853,13 @@ pub mod kind {
     pub const CONTEXT: u64 = 3;
 }
 
+/// Limits of demand-paged regions.
+pub mod region {
+    /// How many regions of one domain can have a pager attached at once:
+    /// `REGION_ATTACH` of one more answers `status::FULL`.
+    pub const MAX_ATTACHED: usize = 128;
+}
+
 /// Limits of budgets.
 pub mod budget {
     /// How many times a budget can be split off a split: `SPLIT` of a budget

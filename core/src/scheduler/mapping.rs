@@ -952,9 +952,20 @@ impl<H: Host> Locked<'_, '_, H> {
     pub(super) fn check_mappings(&self) {
         let mut all = std::collections::HashSet::new();
         let mut by_object = std::collections::HashMap::<ObjectId, usize>::new();
+        let mut places = 0;
         for (d, domain) in self.g.domains.iter().enumerate() {
             let Some(domain) = domain else { continue };
             let ring = self.ring(records::DOMAIN, domain.records.first);
+            let attached = ring
+                .iter()
+                .filter(|&&id| {
+                    let record = self.g.records.get(id);
+                    record.source_region().is_none() && self.g.attachment(record.object).is_some()
+                })
+                .count();
+            assert_eq!(domain.regions.attached, attached, "domain {d}'s attached regions");
+            assert!(attached <= abi::region::MAX_ATTACHED, "domain {d} is over its ceiling");
+            places += attached;
             assert_eq!(ring.len(), domain.records.len(), "domain {d}'s ring and its pool");
             assert_eq!(
                 domain.charged,
@@ -1035,6 +1046,8 @@ impl<H: Host> Locked<'_, '_, H> {
         for (node, heads) in self.g.heads.iter().enumerate() {
             assert!(used[node] || heads.iter().all(Option::is_none), "a free node has mappings");
         }
+        let taken = self.g.pager_places.iter().flatten().count();
+        assert_eq!(taken, places, "a pager place without its attached region");
         // A record that goes with no capability carries no tag.
         for &id in &all {
             assert!(ties.contains_key(&id) || self.g.records.tag(id).is_none());

@@ -25,6 +25,7 @@ both. Call numbers are never reused.
   refunds the leaf tables it empties.
 - A domain has as many regions as its budget pays for: `REGION_CREATE` no
   longer answers `FULL` for a 65th. `REGION_ATTACH` answers `FULL` when the
+  region's domain has 128 attached regions (`region::MAX_ATTACHED`) or the
   1 024 pager places, one pool for all domains, are taken.
 
 ## 3.9 (2026-12-19): a message interrupt

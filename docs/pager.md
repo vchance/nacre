@@ -67,9 +67,14 @@ space than the original single-record estimate. Failed attachment
 returns any new records and leaves a previous attachment intact.
 An attached region also takes a place in the kernel's derivation tree, for
 the endpoint capability it holds. There are 1 024 such places for all
-domains together: `REGION_ATTACH` of an unattached region answers `FULL`
-when they are taken. This is the one fixed bound left here, until places
-move into what holds them (`docs/limits.md` L6).
+domains together, and one domain has at most 128 attached regions
+(`abi::region::MAX_ATTACHED`, owner 2026-12-19), so that it cannot take them
+all alone. `REGION_ATTACH` of an unattached region answers `FULL` at either
+bound. Attaching an attached region again takes no new place. A region stays
+attached, and counted, until it or one of its sources ends: the end of its
+endpoint does not detach it. Unattached regions are bounded by budgets only.
+These are the fixed bounds left here, until places move into what holds them
+(`docs/limits.md` L6).
 
 The record holds:
 

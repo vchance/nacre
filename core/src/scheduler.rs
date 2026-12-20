@@ -501,7 +501,8 @@ const TABLE_PLACES: usize = MAX_DOMAINS * cap::SLOTS;
 const PAGER_BASE: usize = TABLE_PLACES + MAX_DOMAINS + MAX_THREADS;
 /// How many regions can have a pager attached at once, whichever domains they
 /// are in: each takes a place in the derivation tree, which is one static
-/// table. Regions themselves are bounded by budgets only. Until places move
+/// table. One domain holds at most `abi::region::MAX_ATTACHED` of them.
+/// Regions themselves are bounded by budgets only. Until places move
 /// into what holds them (`docs/limits.md` L6).
 pub const PAGER_PLACES: usize = MAX_DOMAINS * 64;
 pub const PLACES: usize = PAGER_BASE + PAGER_PLACES;

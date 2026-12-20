@@ -14,7 +14,8 @@ the rings' heads and links are tables in `Global`, by endpoint slot and by
 place, not fields of the object and of what holds the capability; there is a
 ring for handlers and one for pagers; an attachment's list is headed in
 `Object::Region`; the count of `CONTROL` capabilities is in the object's
-entry with the other; and pager places are one pool of 1 024.
+entry with the other; and pager places are one pool of 1 024, of which one
+domain may hold 128 (`abi::region::MAX_ATTACHED`, owner 2026-12-19).
 
 ## 1. limits.md against the code
 

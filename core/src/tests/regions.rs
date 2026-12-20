@@ -643,3 +643,105 @@ proptest::proptest! {
         }
     }
 }
+
+/// A region and a process that holds its capability.
+type Held = (usize, u64);
+
+/// `count` regions of one page each in `child`, whose capabilities are in the
+/// tables of as many processes as it takes: a table has few slots. Each
+/// holder has the endpoint in slot `EP` and the two sources after the domain.
+fn holders(c: &mut Client, sources: [u64; 2], count: usize) -> Vec<Held> {
+    let named = |c: &Client, slot| {
+        let object = c.rig.object_in(c.p, slot).unwrap();
+        (object, c.rig.rights_in(c.p, slot).unwrap())
+    };
+    let given = [EP, c.child, sources[0], sources[1]].map(|slot| named(c, slot));
+    let mut made = Vec::new();
+    let mut holder = None;
+    for i in 0..count {
+        if i % 24 == 0 {
+            let budget = c.rig.budget(64);
+            holder = Some(c.rig.spawn(&given, budget));
+        }
+        let p = holder.unwrap();
+        let at = BASE + (1 << 30) + (i * PAGE) as u64;
+        let args = [1, at, 1, READ_WRITE, NEVER, 0, 0, 0];
+        match c.rig.call8(p, call::REGION_CREATE, args) {
+            Outcome::Reply([status::OK, region, _]) => made.push((p, region)),
+            other => panic!("create: {other:?}"),
+        }
+    }
+    made
+}
+
+fn attach_from(c: &mut Client, (p, region): Held, source: u64) -> Outcome {
+    let args = [region, source, abi::NO_SLOT, EP, 1, 0, 0, 0];
+    c.rig.call8(p, call::REGION_ATTACH, args)
+}
+
+#[test]
+#[cfg_attr(miri, ignore = "attaches hundreds of regions")]
+fn pager_attached_regions_have_a_ceiling_a_domain() {
+    const MAX: usize = abi::region::MAX_ATTACHED;
+    // The slots of the two sources in a holder's table.
+    const A: u64 = 2;
+    const OTHER: u64 = 3;
+    let mut c = Client::new();
+    // A source whose memory can be ended under every holder of it.
+    let paid = c.rig.ok(c.p, call::SPLIT, [B, 8, 0, 0])[1];
+    let a = c.rig.ok(c.p, call::ALLOCATE, [paid, 2, 0, 0])[1];
+    let b = c.b;
+    let regions = holders(&mut c, [a, b], MAX + 1);
+    // Another domain, with a budget of its own.
+    let budget = c.rig.ok(c.p, call::SPLIT, [B, 64, 0, 0])[1];
+    let other = c.rig.ok(c.p, call::DOMAIN_CREATE, [budget, 0, 0, 0])[1];
+    let args = [other, BASE, 1, READ_WRITE, NEVER, 0, 0, 0];
+    let theirs = match c.rig.call8(c.p, call::REGION_CREATE, args) {
+        Outcome::Reply([status::OK, region, _]) => (c.p, region),
+        made => panic!("create: {made:?}"),
+    };
+
+    // A failed attach takes no place: no memory for it, then a bad endpoint.
+    // All that is left of the budget, split off.
+    let id = c.rig.object_in(c.p, budget).unwrap();
+    let left = c.rig.scheduler.global().objects.left(id) as u64;
+    let rest = c.rig.ok(c.p, call::SPLIT, [budget, left, 0, 0])[1];
+    assert_eq!(c.rig.scheduler.global().objects.left(id), 0);
+    assert_eq!(attach_from(&mut c, theirs, b), failed(status::NO_MEMORY));
+    c.rig.check();
+    c.rig.ok(c.p, call::DESTROY, [rest, 0, 0, 0]);
+    for &region in &regions[..MAX - 1] {
+        assert_eq!(attach_from(&mut c, region, A), Outcome::Reply(OK));
+    }
+    let (p, last) = regions[MAX - 1];
+    let args = [last, A, abi::NO_SLOT, A, 1, 0, 0, 0];
+    let refused = c.rig.call8(p, call::REGION_ATTACH, args);
+    assert!(matches!(refused, Outcome::Reply([s, ..]) if s != status::OK));
+    assert_eq!(attach_from(&mut c, regions[MAX - 1], A), Outcome::Reply(OK));
+    c.rig.check();
+
+    // At the ceiling. One already attached may still be attached again, and
+    // another domain has its own count.
+    assert_eq!(attach_from(&mut c, regions[MAX], A), failed(status::FULL));
+    assert_eq!(attach_from(&mut c, regions[0], A), Outcome::Reply(OK));
+    assert_eq!(attach_from(&mut c, theirs, b), Outcome::Reply(OK));
+    c.rig.check();
+
+    // The end of a region gives its place back, to one and no more.
+    let (p, first) = regions[0];
+    c.rig.ok(p, call::DELETE, [first, 0, 0, 0]);
+    assert_eq!(attach_from(&mut c, regions[MAX], A), Outcome::Reply(OK));
+    c.rig.check();
+
+    // So does the end of the source, which detaches all that use it.
+    c.rig.ok(c.p, call::DESTROY, [paid, 0, 0, 0]);
+    c.rig.check();
+    for &region in &regions[1..] {
+        assert_eq!(attach_from(&mut c, region, OTHER), Outcome::Reply(OK));
+    }
+    c.rig.check();
+
+    // And the end of the domain.
+    c.rig.ok(c.p, call::DOMAIN_END, [c.child, 0, 0, 0]);
+    c.rig.check();
+}

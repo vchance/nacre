@@ -338,7 +338,8 @@ impl<H: Host> Locked<'_, '_, H> {
     }
 
     /// The attachment of region `id`, of domain `target`, which pays a frame
-    /// for it, at a free pager place. `FULL` if there is none.
+    /// for it, at a free pager place. `FULL` if there is none, or the domain
+    /// has `abi::region::MAX_ATTACHED` already.
     fn new_attachment(
         &mut self,
         target: usize,
@@ -346,6 +347,10 @@ impl<H: Host> Locked<'_, '_, H> {
         binding: Binding,
         links: [Option<crate::records::RecordId>; 2],
     ) -> Result<usize, u64> {
+        // Counts up here and down in `detach_step`, the only end of one.
+        if self.domain(target).regions.attached >= abi::region::MAX_ATTACHED {
+            return Err(status::FULL);
+        }
         let index = self
             .g
             .pager_places
