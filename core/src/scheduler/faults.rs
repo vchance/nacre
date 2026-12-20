@@ -31,6 +31,7 @@
 //! whenever something is taken away.
 
 use super::*;
+use crate::metrics::RegionFallback;
 use crate::pager;
 
 /// What a fault handler is told: `abi::fault` says what the fields mean.
@@ -121,10 +122,14 @@ impl<H: Host> Scheduler<H> {
             let context = thread.context.as_ref().expect("its context is here");
             H::report_fault(&fault, context)
         };
+        let mapping = H::mapping_fault(&fault);
+        if let Some(flow) = self.shared_region_fault(id, report, mapping) {
+            return flow;
+        }
         let mut slow = self.lock_slow_for(Some(t), metrics::LOCK_FAULT);
         let mut locked = slow.view();
         self.thread(t).fault_cause = 0;
-        match locked.route_pager(t, report, H::mapping_fault(&fault)) {
+        match locked.route_pager(t, report, mapping) {
             Route::Retry => return Flow::Ran,
             Route::Pager => {}
             Route::Ordinary => {
@@ -145,6 +150,143 @@ impl<H: Host> Scheduler<H> {
 }
 
 impl<H: Host> Scheduler<H> {
+    /// A region fault with the world lock held shared, when it can be seen
+    /// here that it succeeds and leaves no other fault without an answerer
+    /// (`docs/design-fault-locking.md` section 3.2). `None`, with nothing
+    /// changed, sends it the exclusive way, which decides it again.
+    fn shared_region_fault(
+        &self,
+        id: ThreadId,
+        report: FaultReport,
+        mapping: bool,
+    ) -> Option<Flow> {
+        if report.kind != abi::fault::kind::MEMORY || !self.shared_calls.load(Relaxed) {
+            return None;
+        }
+        let t = id.slot;
+        let d = self.domain_of(t);
+        let mut hold = self.hold(t, d, metrics::LOCK_FAULT);
+        let (g, table) = hold.parts(d);
+        let domain = g.domains[d].as_ref()?;
+        // Held until the fault is delivered, so that what is checked here
+        // still holds then, and so that of two sibling threads the second
+        // sees the first's `faulted` bit.
+        let guard = self.memory(d);
+        let memory = guard.get(&domain.memory);
+        let address = report.address as usize;
+        let region = memory.regions.find(address)?;
+        let fall_back = |why| {
+            self.metrics.region_fallback(H::core(), why);
+            None
+        };
+        {
+            let thread = self.thread(t);
+            if !thread.is(id) || thread.dying || domain.ending {
+                return fall_back(RegionFallback::Ending);
+            }
+        }
+        if !region.permits(report.access) {
+            return fall_back(RegionFallback::Refused);
+        }
+        // Another thread's fault may have had the page mapped meanwhile.
+        if mapping && memory.space.allows(address, report.access) {
+            return Some(Flow::Ran);
+        }
+        let Some(delivery) = g.pager_delivery(&guard, region, address, report.access, H::now())
+        else {
+            return fall_back(RegionFallback::Refused);
+        };
+        // A domain counts as able to answer while one of its threads waits for
+        // no handler, so only its last such thread can take that from others.
+        // Sibling threads are faulted under this domain's memory lock, or with
+        // the world held exclusively.
+        let faulted = self.faulted.load(Relaxed);
+        let last = !threads_of(self, d)
+            .any(|o| o != t && faulted & 1 << o == 0 && !self.thread(o).dying);
+        if last
+            && table.iter().any(|(_, c)| {
+                c.kind == Kind::Reply
+                    || c.kind == Kind::Endpoint && c.rights & rights::RECEIVE != 0
+            })
+        {
+            return fall_back(RegionFallback::LastThread);
+        }
+        let attachment = g.attachment(region.object).expect("it delivers");
+        let endpoint = self.endpoint(delivery.endpoint.slot);
+        // Only exclusive holders close one.
+        if endpoint.is_closed() {
+            return fall_back(RegionFallback::Closed);
+        }
+        let Some(receiver) = endpoint.receiver(&self.threads) else {
+            return fall_back(RegionFallback::NoReceiver);
+        };
+        let deadline = delivery.deadline.unwrap_or(NEVER);
+        {
+            let mut thread = self.thread(t);
+            thread.fault_cause = 0;
+            thread.fault = Some(report);
+            thread.pager = Some(region.object);
+            thread.pager_deadline = deadline;
+        }
+        self.faulted.fetch_or(1 << t, Relaxed);
+        self.link_waiter(t, attachment.place);
+        self.hand_fault(
+            endpoint,
+            receiver,
+            t,
+            delivery.endpoint,
+            delivery.words,
+            abi::fault::kind::REGION,
+            deadline,
+        );
+        Some(Flow::Blocked)
+    }
+
+    /// Hands thread `t`'s fault to `receiver`, which waits on `endpoint`, and
+    /// wakes it. `deadline` is armed first, with the epoch of the wait this
+    /// starts.
+    #[allow(clippy::too_many_arguments)]
+    fn hand_fault(
+        &self,
+        mut endpoint: Guard<'_, Endpoint>,
+        receiver: usize,
+        t: usize,
+        handler: Capability,
+        words: [u64; 4],
+        label: u64,
+        deadline: u64,
+    ) {
+        let armed = self
+            .thread(receiver)
+            .armed
+            .expect("a waiting receiver is armed");
+        let mut reply = self.reply_object(armed.slot);
+        endpoint.take_receiver(&self.threads);
+        let flags = {
+            let mut thread = self.thread(receiver);
+            thread.armed = None;
+            core::mem::take(&mut thread.flags)
+        };
+        reply.bind(t, Window::NONE);
+        let epoch = self.threads.begin_hold(t, armed.slot);
+        self.thread(t).state = State::Calling(armed.object);
+        self.set_deadline(t, epoch, deadline);
+        let [w0, w1, w2, w3] = words;
+        self.wake(
+            receiver,
+            [
+                status::OK,
+                info::FAULT | info::CALLED | flags | label,
+                NO_SLOTS,
+                handler.badge,
+                w0,
+                w1,
+                w2,
+                w3,
+            ],
+        );
+    }
+
     /// The lock and head of the list of waiters of pager place `place`.
     fn waiters(&self, place: usize) -> Guard<'_, Option<u16>> {
         self.waiters[place - PAGER_BASE].lock_rank(rank::WAITERS)
@@ -429,35 +571,7 @@ impl<H: Host> Locked<'_, '_, H> {
         }
         let mut endpoint = s.endpoint(handler.slot);
         if let Some(receiver) = endpoint.receiver(&s.threads) {
-            let armed = s
-                .thread(receiver)
-                .armed
-                .expect("a waiting receiver is armed");
-            let mut reply = s.reply_object(armed.slot);
-            endpoint.take_receiver(&s.threads);
-            let flags = {
-                let mut thread = s.thread(receiver);
-                thread.armed = None;
-                core::mem::take(&mut thread.flags)
-            };
-            reply.bind(t, Window::NONE);
-            let epoch = s.threads.begin_hold(t, armed.slot);
-            s.thread(t).state = State::Calling(armed.object);
-            s.set_deadline(t, epoch, deadline);
-            let [w0, w1, w2, w3] = words;
-            s.wake(
-                receiver,
-                [
-                    status::OK,
-                    info::FAULT | info::CALLED | flags | label,
-                    NO_SLOTS,
-                    handler.badge,
-                    w0,
-                    w1,
-                    w2,
-                    w3,
-                ],
-            );
+            s.hand_fault(endpoint, receiver, t, handler, words, label, deadline);
         } else {
             let parcel = Parcel {
                 info: info::FAULT | label,

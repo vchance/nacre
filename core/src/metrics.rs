@@ -83,7 +83,28 @@ use crate::sync::atomic::Ordering::{Acquire, Relaxed, Release};
 use crate::sync::atomic::{AtomicU64, fence};
 
 /// The version of the layout of the structures below.
-pub const LAYOUT_VERSION: u32 = 11;
+pub const LAYOUT_VERSION: u32 = 12;
+
+/// Why a region fault took the exclusive path instead of the shared one
+/// (`docs/design-fault-locking.md` section 3.2). Indexes
+/// `CoreCounters::region_fallbacks`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RegionFallback {
+    /// The thread or its domain is ending.
+    Ending,
+    /// It fails: above the region's ceiling, past its pager's end, or the
+    /// pager is missing or going.
+    Refused,
+    /// The thread is its domain's last that waits for no handler, and the
+    /// domain could answer one.
+    LastThread,
+    /// The pager's endpoint is closed.
+    Closed,
+    /// No receiver waits on the pager's endpoint.
+    NoReceiver,
+}
+
+pub const REGION_FALLBACKS: usize = RegionFallback::NoReceiver as usize + 1;
 
 /// How many cores the tests' and fakes' counters are for.
 #[cfg(any(test, feature = "fake"))]
@@ -373,6 +394,9 @@ pub struct CoreCounters {
     /// Budget locks taken by calls in shared sections (a call in the
     /// exclusive form takes them uncontended, so they are not counted).
     pub budget_lock: LockSlot,
+    /// Region faults that fell back to the exclusive path, by
+    /// `RegionFallback`. None in the exclusive form.
+    pub region_fallbacks: [AtomicU64; REGION_FALLBACKS],
 }
 
 /// What a core counts about itself.
@@ -658,6 +682,7 @@ impl CoreCounters {
             global_lock: array_of!(LOCK_KINDS, LockSlot::new()),
             shared_lock: array_of!(LOCK_KINDS, LockSlot::new()),
             budget_lock: LockSlot::new(),
+            region_fallbacks: array_of!(REGION_FALLBACKS, AtomicU64::new(0)),
         }
     }
 }
@@ -864,6 +889,16 @@ impl Metrics {
         }
     }
 
+    /// A region fault on `core` took the exclusive path.
+    pub fn region_fallback(&self, core: usize, why: RegionFallback) {
+        if cfg!(feature = "no-metrics") {
+            return;
+        }
+        if let Some(counters) = self.cores().get(core) {
+            add(&counters.region_fallbacks[why as usize], 1);
+        }
+    }
+
     /// What all cores counted of the global lock for `kind`.
     pub fn global_lock_totals(&self, kind: usize) -> LockTotals {
         self.lock_totals(|counters| &counters.global_lock[kind])
@@ -877,6 +912,14 @@ impl Metrics {
     /// What all cores counted of budget locks.
     pub fn budget_lock_totals(&self) -> LockTotals {
         self.lock_totals(|counters| &counters.budget_lock)
+    }
+
+    /// How many region faults all cores sent the exclusive way for `why`.
+    pub fn region_fallbacks(&self, why: RegionFallback) -> u64 {
+        self.cores()
+            .iter()
+            .map(|counters| get(&counters.region_fallbacks[why as usize]))
+            .sum()
     }
 
     fn lock_totals(&self, slot: impl Fn(&CoreCounters) -> &LockSlot) -> LockTotals {

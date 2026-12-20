@@ -4158,6 +4158,8 @@ struct Paged {
     /// The manager's capability to the region, and the memory it is mapped from.
     region: u64,
     budget: ObjectId,
+    /// The manager's capability to the pager's endpoint.
+    endpoint: u64,
 }
 
 const REGION_AT: u64 = crate::space::USER_BASE as u64 + (1 << 24);
@@ -4167,7 +4169,9 @@ impl Paged {
     fn new(deadline: u64) -> Paged {
         let (s, budget, _) = world();
         let reply = s.create_unowned(Object::reply());
-        let m = s.spawn_bare("m", &[], budget).unwrap();
+        // The manager can be a second receiver, for the models that need one.
+        let second = s.create_unowned(Object::reply());
+        let m = s.spawn_bare("m", &[(second, 0)], budget).unwrap();
         let srv = s.spawn_bare("s", &[(reply, 0)], budget).unwrap();
         RUNS.lock().unwrap().clear();
         let b = crate::scheduler::BUDGET_SLOT as u64;
@@ -4189,23 +4193,49 @@ impl Paged {
         let attach = [region, source, crate::scheduler::NO_SLOT, endpoint, 1, 0, 0, 0];
         let done = syscall(&s, m, 0, call::REGION_ATTACH, attach);
         assert!(matches!(done, Done::Ran([status::OK, ..])), "{done:?}");
-        Paged { s, m, srv, t, child, region, budget }
+        Paged { s, m, srv, t, child, region, budget, endpoint }
     }
 
     /// Thread `t` faults writing page `page` of the region, on core 1, and is
     /// stopped as the run loop does it.
     fn fault(s: &Sched, t: usize, page: u64) {
+        Paged::fault_on(s, t, page, 1);
+    }
+
+    /// As `fault`, on core `core`, which holds it. True if `core` still holds
+    /// it after: it runs on, as it found the page mapped or was woken before
+    /// the core let it go.
+    fn fault_on(s: &Sched, t: usize, page: u64, core: usize) -> bool {
         let context = FakeContext {
             argument: (REGION_AT + page * crate::mm::PAGE as u64) as usize,
             ..FakeContext::default()
         };
-        CORE.with(|c| c.set(1));
-        match s.finish(s.id(t), context, Event::Fault("write"), 1) {
-            After::Stop if s.alive(t) => assert!(s.park(s.id(t)).is_none() || !s.alive(t)),
-            After::Stop => {}
-            After::Continue(_) => {}
+        CORE.with(|c| c.set(core));
+        match s.finish(s.id(t), context, Event::Fault("write"), core) {
+            // A retry may have queued it again already.
+            After::Stop => s.park(s.id(t)).is_some(),
+            After::Continue(_) => true,
             other => panic!("{}", matches!(other, After::Work(..))),
         }
+    }
+
+    /// A second thread of the client, held by core 0.
+    fn thread(&self) -> usize {
+        let b = crate::scheduler::BUDGET_SLOT as u64;
+        let base = crate::space::USER_BASE as u64;
+        let thread = made(&self.s, self.m, call::THREAD_CREATE, [b, self.child, 0, 0]);
+        let start = args([thread, base + 0x40, base + 0x1000, 0]);
+        let started = syscall(&self.s, self.m, 0, call::THREAD_START, start);
+        assert!(matches!(started, Done::Ran([status::OK, ..])), "{started:?}");
+        let t = RUNS.lock().unwrap().pop().expect("queued by the start").1;
+        assert!(self.s.admit(self.s.id(t), 0).is_some());
+        t
+    }
+
+    /// The pager waits for a message.
+    fn wait(&self) {
+        let got = syscall(&self.s, self.srv, 3, call::RECEIVE, receive(1, 0, NEVER));
+        assert!(matches!(got, Done::Blocked), "{got:?}");
     }
 
     fn receive(&self) {
@@ -4383,4 +4413,140 @@ fn loom_two_region_maps_into_one_domain() {
         assert_eq!(after.1 - before.1, 3, "three levels, once");
         p.s.check_waits();
     });
+}
+
+/// Two threads of a client that could answer for its own pager's endpoint fault
+/// at once, with a receiver waiting for each: the last of them to wait for no
+/// handler must not fault with the world shared, so that the search for stuck
+/// faults runs.
+#[test]
+fn loom_two_sibling_faults_in_a_domain_that_receives() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    check_big(|| {
+        let p = Paged::new(NEVER);
+        let other = p.thread();
+        let dm = p.s.domain_of(p.m);
+        p.s.give(dm, p.endpoint, p.s.domain_of(p.t), rights::RECEIVE);
+        p.wait();
+        // Slot 0 of the manager is its reply object.
+        let got = syscall(&p.s, p.m, 2, call::RECEIVE, receive(p.endpoint, 0, NEVER));
+        assert!(matches!(got, Done::Blocked), "{got:?}");
+        let faulted = {
+            let (s, t) = (p.s.clone(), other);
+            spawn_big(move || Paged::fault_on(&s, t, 1, 0))
+        };
+        Paged::fault(&p.s, p.t, 0);
+        faulted.join().unwrap();
+        let why = crate::metrics::RegionFallback::LastThread;
+        assert_eq!(p.s.metrics().region_fallbacks(why), 1);
+        assert!(p.s.alive(p.t) && p.s.alive(other), "both are answerable");
+        p.s.check_waits();
+    });
+}
+
+/// A region fault against its pager's manager mapping the page, both with the
+/// world shared: the thread runs on, or the pager is told and its retry resumes
+/// it.
+#[test]
+fn loom_a_region_fault_racing_the_map_of_its_page() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    check_big(|| {
+        let p = Paged::new(NEVER);
+        p.wait();
+        let faulted = {
+            let (s, t) = (p.s.clone(), p.t);
+            spawn_big(move || Paged::fault(&s, t, 0))
+        };
+        let map = [p.region, 0, 0, 0, 1, abi::access::READ_WRITE, 0, 0];
+        let mapped = syscall(&p.s, p.m, 2, call::REGION_MAP, map);
+        assert!(matches!(mapped, Done::Ran([status::OK, ..])), "{mapped:?}");
+        faulted.join().unwrap();
+        if matches!(p.s.state(p.t), State::Calling(_)) {
+            let done = Paged::resume(&p.s, p.srv);
+            assert!(matches!(done, Done::Ran([status::OK, ..])), "{done:?}");
+        }
+        assert!(matches!(p.s.state(p.t), State::Ready), "{:?}", p.s.state(p.t));
+        p.s.check_waits();
+    });
+}
+
+/// A region fault delivered with the world shared, against the pager's retry on
+/// another core: the deadline is armed with the wait, so nothing of it is left
+/// to end the thread's next one.
+#[test]
+fn loom_a_shared_delivery_racing_the_pager_retry() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    check_big(|| {
+        let p = Paged::new(100);
+        p.wait();
+        let answer = {
+            let (s, srv) = (p.s.clone(), p.srv);
+            spawn_big(move || {
+                // Until the fault is handed to it, bound to its reply object.
+                while s.state(srv) != State::Ready {
+                    thread::yield_now();
+                }
+                let done = Paged::resume(&s, srv);
+                assert!(matches!(done, Done::Ran([status::OK, ..])), "{done:?}");
+            })
+        };
+        let held = Paged::fault_on(&p.s, p.t, 0, 1);
+        answer.join().unwrap();
+        let (t, epoch) = Paged::armed();
+        assert_eq!(t, p.t);
+        assert_eq!(p.s.state(p.t), State::Ready);
+        assert!(!p.s.has_deadlines(), "no timer left on a running thread");
+        p.s.check_waits();
+        assert!(held || p.s.admit(p.s.id(p.t), 1).is_some());
+        p.reply_is_reusable();
+        Paged::fault(&p.s, p.t, 1);
+        machine::advance(200);
+        p.s.timeout(p.s.id(p.t), epoch);
+        assert!(p.s.alive(p.t), "a stale timer");
+        p.s.check_waits();
+    });
+}
+
+/// A region fault, with the world shared, against the exclusive removal of its
+/// region or of its pager's endpoint: the fault is delivered and then
+/// cancelled, or finds nothing to deliver to. Either way the thread ends, on no
+/// list, and nothing waits.
+fn region_fault_against_removal(close: bool) {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    check_big(move || {
+        let p = Paged::new(NEVER);
+        p.wait();
+        let faulted = {
+            let (s, t) = (p.s.clone(), p.t);
+            spawn_big(move || Paged::fault(&s, t, 0))
+        };
+        let removed = |number, slot| {
+            let done = syscall(&p.s, p.m, 2, number, args([slot, 0, 0, 0]));
+            assert!(matches!(done, Done::Ran([status::OK, ..])), "{done:?}");
+        };
+        if close {
+            removed(call::REVOKE, p.endpoint);
+            removed(call::DELETE, p.endpoint);
+        } else {
+            removed(call::DELETE, p.region);
+        }
+        faulted.join().unwrap();
+        free_endings(&p.s, 0);
+        assert!(!p.s.alive(p.t), "nobody handles its fault");
+        // Delivered and cancelled, the pager's wait is over; else it goes on.
+        if !close && p.s.state(p.srv) == State::Ready {
+            p.reply_is_reusable();
+        }
+        p.s.check_waits();
+    });
+}
+
+#[test]
+fn loom_a_region_fault_racing_the_close_of_its_endpoint() {
+    region_fault_against_removal(true);
+}
+
+#[test]
+fn loom_a_region_fault_racing_the_removal_of_its_region() {
+    region_fault_against_removal(false);
 }

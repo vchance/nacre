@@ -296,9 +296,14 @@ impl Rig {
         );
         self.woken[p] = None;
         let id = self.scheduler.id(p);
+        let faulted = matches!(event, Event::Fault(_));
         let outcome = match self.scheduler.finish(id, context, event, self.core) {
             After::Continue(context) => {
-                let result = context.result.expect("answered");
+                // A fault that needs no handler is answered with nothing.
+                let result = context.result.unwrap_or_else(|| {
+                    assert!(faulted, "answered");
+                    [u64::MAX; WORDS]
+                });
                 self.answers[p] = result;
                 Outcome::Reply(first_three(result))
             }
