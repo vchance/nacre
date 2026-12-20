@@ -296,9 +296,16 @@ impl Rig {
         );
         self.woken[p] = None;
         let id = self.scheduler.id(p);
+        let faulted = matches!(event, Event::Fault(_));
+        // The core the call is made on is the one its code runs on.
+        self.world.set_core(self.core);
         let outcome = match self.scheduler.finish(id, context, event, self.core) {
             After::Continue(context) => {
-                let result = context.result.expect("answered");
+                // A fault that needs no handler is answered with nothing.
+                let result = context.result.unwrap_or_else(|| {
+                    assert!(faulted, "answered");
+                    [u64::MAX; WORDS]
+                });
                 self.answers[p] = result;
                 Outcome::Reply(first_three(result))
             }
@@ -479,9 +486,8 @@ impl Rig {
 
     /// Whether `p` can read memory at `address`.
     pub fn can_read(&self, p: usize, address: usize) -> bool {
-        let global = self.scheduler.global();
-        let domain = global.domains[self.domain(p)].as_ref().expect("alive");
-        domain.space.read(address, &mut [0u8; 1])
+        let read = self.scheduler.inspect(self.domain(p), |m| m.space.read(address, &mut [0u8; 1]));
+        read.expect("alive")
     }
 
     /// Frames in use: taken from the machine since the rig was made.
@@ -515,8 +521,12 @@ impl Rig {
         // Charged for an `ALLOCATE` in progress, not yet taken.
         let ahead = self.scheduler.charged_ahead();
         let global = self.scheduler.global();
-        for domain in global.domains.iter().flatten() {
-            assert_eq!(domain.charged, domain.space.table_count() + domain.records.pages() + domain.regions.as_deref().map_or(0, crate::pager::Regions::frames));
+        for (d, domain) in global.domains.iter().enumerate() {
+            let Some(domain) = domain else { continue };
+            let guard = self.scheduler.memory(d);
+            let memory = guard.get(&domain.memory);
+            let owed = memory.space.table_count() + domain.records.pages() + memory.regions.frames();
+            assert_eq!(memory.charged, owed);
         }
         let mut paid = -(ahead as isize);
         let mut chunks = 0usize;

@@ -48,6 +48,21 @@ impl RegionUnmap {
     }
 }
 
+/// The empty tables a scan found, each as (table above, slot, table). Each
+/// cost 512 of the scan's reads, so there are no more than four.
+#[derive(Default)]
+struct EmptyTables {
+    tables: [(usize, usize, usize); 4],
+    len: usize,
+}
+
+impl EmptyTables {
+    fn push(&mut self, table: (usize, usize, usize)) {
+        self.tables[self.len] = table;
+        self.len += 1;
+    }
+}
+
 /// A program's page tables. It owns its tables and nothing else: the pages
 /// mapped are memory objects', which outlive it or not as their references
 /// say. The tables are **counted, not listed** (`docs/limits.md` 4.3): how many
@@ -305,7 +320,7 @@ impl<A: Arch> AddressSpace<A> {
         count: usize,
         kind: Kind,
         frame: impl Fn(usize) -> usize,
-        shootdown: impl FnOnce(),
+        shootdown: impl FnOnce(usize),
     ) -> Result<usize, crate::pager::Refusal> {
         use crate::pager::Refusal;
         if !(1..=512).contains(&count) || start < USER_BASE || start % PAGE != 0
@@ -387,7 +402,7 @@ impl<A: Arch> AddressSpace<A> {
                 }
             }
             self.publish();
-            shootdown();
+            shootdown(replaced);
         }
         // All cleaned and one invalidation, before any entry can be run.
         if kind == Kind::Code {
@@ -416,21 +431,14 @@ impl<A: Arch> AddressSpace<A> {
         Ok(count - replaced)
     }
 
-    /// Link up to three of the tables a region run of `count` pages at `start`
-    /// still lacks, empty. For a run that lacks more than `map_region` may
-    /// link in one hold: what is left the next hold can. Nothing is linked if
-    /// the limit cannot pay for all of them.
-    pub(crate) fn link_region_tables(
-        &mut self,
-        start: usize,
-        count: usize,
-    ) -> Result<(), crate::pager::Refusal> {
-        use crate::pager::Refusal;
+    /// How many tables a run of 1 to 512 pages of program memory from `start`
+    /// still lacks: at most six.
+    pub(crate) fn lacking_tables(&self, start: usize, count: usize) -> usize {
+        debug_assert!((1..=512).contains(&count));
         let last = start + (count - 1) * PAGE;
         // The two ends: a run of at most one leaf span has no table between.
-        let ends = [start, last];
         let mut missing = 0;
-        for (n, address) in ends.into_iter().enumerate() {
+        for (n, address) in [start, last].into_iter().enumerate() {
             let mut current = Some(self.root);
             for depth in 0..3 {
                 current = current.and_then(|at| {
@@ -444,6 +452,21 @@ impl<A: Arch> AddressSpace<A> {
                 }
             }
         }
+        missing
+    }
+
+    /// Link up to three of the tables a region run of `count` pages at `start`
+    /// still lacks, empty. For a run that lacks more than `map_region` may
+    /// link in one hold: what is left the next hold can. Nothing is linked if
+    /// the limit cannot pay for all of them.
+    pub(crate) fn link_region_tables(
+        &mut self,
+        start: usize,
+        count: usize,
+    ) -> Result<(), crate::pager::Refusal> {
+        use crate::pager::Refusal;
+        let ends = [start, start + (count - 1) * PAGE];
+        let missing = self.lacking_tables(start, count);
         if missing > self.limit.saturating_sub(self.tables) {
             return Err(Refusal::NoMemory);
         }
@@ -485,7 +508,7 @@ impl<A: Arch> AddressSpace<A> {
         &mut self,
         start: usize,
         end: usize,
-        shootdown: impl FnOnce(),
+        shootdown: impl FnOnce(usize),
     ) -> Option<RegionUnmap> {
         self.region_unmap_within(start, end, 512, shootdown)
     }
@@ -495,7 +518,7 @@ impl<A: Arch> AddressSpace<A> {
         start: usize,
         end: usize,
         limit: usize,
-        shootdown: impl FnOnce(),
+        shootdown: impl FnOnce(usize),
     ) -> Option<RegionUnmap> {
         let limit = limit.min(512);
         if start < USER_BASE || start >= end || end > USER_END || (start | end) % PAGE != 0 {
@@ -568,7 +591,7 @@ impl<A: Arch> AddressSpace<A> {
         }
         if pages != 0 {
             self.publish();
-            shootdown();
+            shootdown(pages);
         }
         // No core can reach them now.
         for &(_, _, address) in &emptied[..empties] {
@@ -580,8 +603,44 @@ impl<A: Arch> AddressSpace<A> {
     /// Check a proposed pager region under the address-space lock. Scans each
     /// table in place, one read an entry, skipping absent subtrees, and gives
     /// up (`None`) rather than read more than 2 048: an empty leaf table can
-    /// cost 512 of them.
+    /// cost 512 of them (`free_empty_tables`).
     pub fn region_empty(&self, start: usize, end: usize) -> Option<bool> {
+        self.scan_region(start, end, &mut EmptyTables::default())
+    }
+
+    /// For a range `region_empty` gave up on: frees the tables that scan read
+    /// from end to end and found empty, at most four, so that the next scan
+    /// reads one entry for each. `shootdown` is called once, as for
+    /// `region_unmap_step`. Returns how many were freed; the caller refunds
+    /// them. None means the range is too long for the bound as it is.
+    #[must_use]
+    pub(crate) fn free_empty_tables(
+        &mut self,
+        start: usize,
+        end: usize,
+        shootdown: impl FnOnce(),
+    ) -> usize {
+        let mut empty = EmptyTables::default();
+        if self.scan_region(start, end, &mut empty).is_some() || empty.len == 0 {
+            return 0;
+        }
+        let found = &empty.tables[..empty.len];
+        for &(parent, slot, _) in found {
+            // SAFETY: a table of this space; nothing else borrows it now.
+            unsafe { table::<A>(parent)[slot] = 0 };
+        }
+        self.publish();
+        shootdown();
+        // No core can reach them now.
+        for &(_, _, address) in found {
+            self.free_table(address);
+        }
+        found.len()
+    }
+
+    /// The walk of `region_empty`. A table below the root whose 512 entries
+    /// it has all read as zero goes into `empty`.
+    fn scan_region(&self, start: usize, end: usize, empty: &mut EmptyTables) -> Option<bool> {
         if start < USER_BASE || start >= end || end > USER_END || (start | end) % PAGE != 0 {
             return None;
         }
@@ -589,26 +648,37 @@ impl<A: Arch> AddressSpace<A> {
         let mut at = start;
         'walk: while at < end {
             let mut current = self.root;
+            // Where the link to `current` is.
+            let mut above = (0, 0);
             for depth in 0..3 {
                 let span = PAGE << (9 * (3 - depth));
+                let first = index(at, depth);
                 loop {
                     left = left.checked_sub(1)?;
                     // SAFETY: the root belongs to this space, and each nonzero
                     // intermediate entry points at one of its lower tables.
                     let entry = unsafe { table::<A>(current)[index(at, depth)] };
                     if entry != 0 {
+                        above = (current, index(at, depth));
                         current = A::table_address(entry);
                         break;
                     }
                     at = (at | (span - 1)) + 1;
-                    if at >= end || index(at, depth) == 0 {
+                    if index(at, depth) == 0 {
+                        if first == 0 && depth != 0 {
+                            empty.push((above.0, above.1, current));
+                        }
+                        continue 'walk;
+                    }
+                    if at >= end {
                         continue 'walk;
                     }
                 }
             }
             // SAFETY: a leaf table of this space, read only.
             let leaf = unsafe { table::<A>(current) };
-            for &entry in &leaf[index(at, 3)..] {
+            let first = index(at, 3);
+            for &entry in &leaf[first..] {
                 if at == end {
                     break;
                 }
@@ -617,6 +687,9 @@ impl<A: Arch> AddressSpace<A> {
                     return Some(false);
                 }
                 at += PAGE;
+            }
+            if first == 0 && index(at, 3) == 0 {
+                empty.push((above.0, above.1, current));
             }
         }
         Some(true)
@@ -765,15 +838,15 @@ mod tests {
             (start, USER_END + PAGE),
             (0, end),
         ] {
-            assert_eq!(space.region_unmap_step(a, b, || {}), None);
+            assert_eq!(space.region_unmap_step(a, b, |_| {}), None);
         }
-        let first = space.region_unmap_step(start, end, || {}).unwrap();
+        let first = space.region_unmap_step(start, end, |_| {}).unwrap();
         assert_eq!(first.pages, 512);
         assert!(first.needs_shootdown());
         assert_eq!(first.next, end - PAGE);
         assert_eq!(space.lookup(first.next - PAGE), None);
         assert!(space.lookup(first.next).is_some());
-        let last = space.region_unmap_step(first.next, end, || {}).unwrap();
+        let last = space.region_unmap_step(first.next, end, |_| {}).unwrap();
         assert_eq!(
             last,
             RegionUnmap {
@@ -799,13 +872,13 @@ mod tests {
         space.map_shared(stop, PAGE, Kind::Data).unwrap();
         let tables = space.table_count();
         let end = stop + PAGE;
-        let first = space.region_unmap_step(USER_BASE, end, || {}).unwrap();
+        let first = space.region_unmap_step(USER_BASE, end, |_| {}).unwrap();
         assert_eq!(first.next, stop);
         assert!(!first.needs_shootdown());
         assert!(space.lookup(stop).is_some());
         assert!(
             space
-                .region_unmap_step(stop, end, || {})
+                .region_unmap_step(stop, end, |_| {})
                 .unwrap()
                 .needs_shootdown()
         );
@@ -830,7 +903,7 @@ mod tests {
         let mut shoots = 0;
         while next < end {
             next = space
-                .region_unmap_within(next, end, 5, || shoots += 1)
+                .region_unmap_within(next, end, 5, |_| shoots += 1)
                 .unwrap()
                 .next;
         }
@@ -838,7 +911,7 @@ mod tests {
         assert_eq!(shoots, 104);
         assert!(space.entry(USER_BASE + 600 * PAGE).is_some());
         let last = USER_BASE + 600 * PAGE;
-        let _ = space.region_unmap_step(last, last + PAGE, || {});
+        let _ = space.region_unmap_step(last, last + PAGE, |_| {});
         assert_eq!(space.table_count(), 3);
         assert_eq!(space.region_empty(USER_BASE, USER_BASE + 4096 * PAGE), Some(true));
     }
@@ -857,6 +930,64 @@ mod tests {
     }
 
     #[test]
+    fn free_empty_tables_makes_a_long_scan_finish() {
+        let _world = World::new(64);
+        let mut space = AddressSpace::<Fake>::new().unwrap();
+        // Ten empty leaf tables, and one with a page past the range.
+        for n in 0..11 {
+            space
+                .map_shared(USER_BASE + n * LEAF_SPAN, PAGE, Kind::Data)
+                .unwrap();
+        }
+        for n in 0..10 {
+            space.unmap(USER_BASE + n * LEAF_SPAN);
+        }
+        let end = USER_BASE + 10 * LEAF_SPAN;
+        let tables = space.table_count();
+        let (mut freed, mut shoots) = (0, 0);
+        while space.region_empty(USER_BASE, end).is_none() {
+            let now = space.free_empty_tables(USER_BASE, end, || shoots += 1);
+            assert!((1..=4).contains(&now));
+            freed += now;
+        }
+        assert_eq!(space.region_empty(USER_BASE, end), Some(true));
+        assert!(shoots > 1);
+        assert_eq!(space.table_count(), tables - freed);
+        assert!(space.entry(end).is_some());
+    }
+
+    #[test]
+    fn free_empty_tables_frees_emptied_middle_tables_too() {
+        let _world = World::new(64);
+        let mut space = AddressSpace::<Fake>::new().unwrap();
+        // Six middle tables with nothing under them.
+        let span = 512 * LEAF_SPAN;
+        for n in 0..6 {
+            let at = USER_BASE + n * span;
+            space.map_shared(at, PAGE, Kind::Data).unwrap();
+            space.unmap(at);
+        }
+        let end = USER_BASE + 6 * span;
+        while space.region_empty(USER_BASE, end).is_none() {
+            assert!(space.free_empty_tables(USER_BASE, end, || {}) != 0);
+        }
+        assert_eq!(space.region_empty(USER_BASE, end), Some(true));
+    }
+
+    #[test]
+    fn free_empty_tables_gives_up_when_there_are_none() {
+        let _world = World::new(64);
+        let mut space = AddressSpace::<Fake>::new().unwrap();
+        // Holes alone cost more than the bound at this alignment.
+        let (start, end) = (USER_BASE + PAGE, USER_END - PAGE);
+        space.map_shared(end, PAGE, Kind::Data).unwrap();
+        space.unmap(end);
+        if space.region_empty(start, end).is_none() {
+            assert_eq!(space.free_empty_tables(start, end, || panic!()), 0);
+        }
+    }
+
+    #[test]
     fn region_unmap_skips_sparse_holes() {
         let _world = World::new(64);
         let mut space = AddressSpace::<Fake>::new().unwrap();
@@ -866,9 +997,9 @@ mod tests {
             next: end,
             pages: 0,
         };
-        assert_eq!(space.region_unmap_step(start, end, || {}), Some(empty));
+        assert_eq!(space.region_unmap_step(start, end, |_| {}), Some(empty));
         space.map_shared(end - PAGE, PAGE, Kind::Data).unwrap();
-        let step = space.region_unmap_step(start, end, || {}).unwrap();
+        let step = space.region_unmap_step(start, end, |_| {}).unwrap();
         assert_eq!(
             step,
             RegionUnmap {
@@ -876,6 +1007,6 @@ mod tests {
                 pages: 1
             }
         );
-        assert_eq!(space.region_unmap_step(start, end, || {}), Some(empty));
+        assert_eq!(space.region_unmap_step(start, end, |_| {}), Some(empty));
     }
 }

@@ -40,7 +40,7 @@ syscall_entry:
     push rcx
     swapgs
     push 0
-    push 128
+    push 256
     jmp save_and_handle
 
 .global timer_stub

@@ -25,7 +25,9 @@ pub fn create(
 }
 
 /// Attach up to two memory slots and a SEND endpoint. The badge is
-/// delivered in the first word of the region fault.
+/// delivered in the first word of the region fault. `FULL` if the region's
+/// domain has `abi::region::MAX_ATTACHED` attached regions already, or all
+/// domains together have no pager place left.
 pub fn attach(
     region: u64,
     sources: [Option<u64>; 2],

@@ -638,8 +638,11 @@ impl Driver {
         // Charged for an `ALLOCATE` in progress, not yet taken.
         let ahead = self.scheduler.charged_ahead();
         let global = self.scheduler.global();
-        for domain in global.domains.iter().flatten() {
-            assert_eq!(domain.charged, domain.space.table_count() + domain.records.pages());
+        for (d, domain) in global.domains.iter().enumerate() {
+            let Some(domain) = domain else { continue };
+            let guard = self.scheduler.memory(d);
+            let memory = guard.get(&domain.memory);
+            assert_eq!(memory.charged, memory.space.table_count() + domain.records.pages());
         }
         let mut paid = -(ahead as isize);
         let mut chunks = 0usize;

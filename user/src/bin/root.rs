@@ -15,7 +15,7 @@ use user::link::lodger::{HELLO, LOAN, REPORT, TAKEN};
 use user::link::{large, stubborn};
 #[cfg(target_arch = "x86_64")]
 use user::ports_create;
-use user::rights::{ALL, CONTROL, GRANT, READ, RECEIVE, SEND, SIGNAL, SPEND, WAIT};
+use user::rights::{ALL, CONTROL, EXECUTE, GRANT, READ, RECEIVE, SEND, SIGNAL, SPEND, WAIT};
 use user::spawn::{Give, Program, spawn_then};
 use user::{
     context_bind, context_set, create_context, wait_until,
@@ -483,6 +483,133 @@ fn lazy(boot: &Boot) -> Result<(), &'static str> {
     Ok(())
 }
 
+/// The priority `lazy` runs code at, which keeps `root` off its core.
+const CODE_PRIORITY: u64 = 4;
+/// Where `root` writes the code: the frame mapped with `MAP_INTO`, the frame
+/// mapped by `REGION_MAP`, and the mailbox.
+const WRITE_CODE_AT: usize = 0x4000_c000_0000;
+const WRITE_MAILBOX_AT: usize = WRITE_CODE_AT + 2 * 4096;
+
+/// Writes at `at` a function that returns `value`.
+fn write_code(at: usize, value: u16) {
+    #[cfg(target_arch = "aarch64")]
+    let words: [u32; 2] = [0x5280_0000 | u32::from(value) << 5, 0xd65f_03c0];
+    // `mov eax, value; ret`, and `int3` to the end.
+    #[cfg(target_arch = "x86_64")]
+    let words: [u32; 2] = {
+        let [a, b] = value.to_le_bytes();
+        [u32::from_le_bytes([0xb8, a, b, 0]), u32::from_le_bytes([0, 0xc3, 0xcc, 0xcc])]
+    };
+    for (n, word) in words.into_iter().enumerate() {
+        // SAFETY: `at` is the start of a page of this program's, mapped
+        // writable, that nothing runs while it is written.
+        unsafe { core::ptr::write_volatile((at as *mut u32).add(n), word) };
+    }
+}
+
+/// A frame one core has run is unmapped, written anew and mapped as code by
+/// another, with `MAP_INTO` and with `REGION_MAP`; the first core runs it
+/// again and must see the new code (docs/review-2026-12-19.md, D1). `lazy`
+/// does the running, on core 1 where there is one, spinning between turns, so
+/// that this program maps from another core.
+fn code(boot: &Boot) -> Result<(), &'static str> {
+    use core::sync::atomic::{AtomicU64, Ordering::{Acquire, Relaxed, Release}};
+    use user::link::lazy::{AT, CODE_AT, CODE_REGION_AT, DONE, GO, MAILBOX, RUN_CODE, STOP};
+
+    let mail_memory = allocate(1).map_err(|_| "code: no mailbox")?;
+    user::map(mail_memory, WRITE_MAILBOX_AT).map_err(|_| "code: no mailbox")?;
+    let frames = [
+        allocate(1).map_err(|_| "code: no frame")?,
+        allocate(1).map_err(|_| "code: no frame")?,
+    ];
+    for (n, &frame) in frames.iter().enumerate() {
+        user::map(frame, WRITE_CODE_AT + n * 4096).map_err(|_| "code: could not map the frame")?;
+    }
+    let budget = split(BUDGET, LODGER_PAGES).map_err(|_| "code: no budget")?;
+    let program = Program {
+        name: "lazy",
+        image: boot.image("lazy"),
+        argument: RUN_CODE,
+        capabilities: &[give(budget, abi::BUDGET_SLOT as u64, SPEND, 0)],
+    };
+    let mut ready = Ok(());
+    let started = spawn_then(&program, budget, &mut |child| {
+        ready = domain_ceiling(child, CODE_PRIORITY)
+            .and_then(|()| map_into(child, mail_memory, MAILBOX as u64, abi::access::READ_WRITE));
+    })
+    .map_err(|_| "code: could not start lazy")?;
+    ready.map_err(|_| "code: could not set lazy up")?;
+    let child = started.child;
+    // Pinned to core 1 above everything, where there is a core 1.
+    let context = create_context(BUDGET).map_err(|_| "code: no context")?;
+    let pinned = context_set(context, CODE_PRIORITY, 1).is_ok();
+    if pinned {
+        context_bind(context, started.thread).map_err(|_| "code: not bound")?;
+    }
+    let endpoint = create_endpoint(BUDGET).map_err(|_| "code: no endpoint")?;
+    let region = user::pager::create(child, CODE_REGION_AT as u64, 1, abi::access::READ_EXECUTE, PATIENCE)
+        .map_err(|_| "code: could not reserve a region")?;
+    user::pager::attach(region, [Some(frames[1]), None], endpoint, 1).map_err(|_| "code: could not attach")?;
+
+    // SAFETY: the mailbox is mapped there, and used only atomically.
+    let mail = unsafe { &*(WRITE_MAILBOX_AT as *const [AtomicU64; 3]) };
+    // One core takes turns by time slices: fewer of them there.
+    let rounds: u16 = if pinned { 200 } else { 8 };
+    let (mut turn, mut stale) = (0u64, [0u32; 2]);
+    for round in 0..rounds {
+        for (way, at) in [CODE_AT, CODE_REGION_AT].into_iter().enumerate() {
+            turn += 1;
+            let value = round * 2 + way as u16 + 1;
+            write_code(WRITE_CODE_AT + way * 4096, value);
+            let through = if way == 0 {
+                let through = derive(frames[0], READ | EXECUTE, 0).map_err(|_| "code: could not derive")?;
+                map_into(child, through, CODE_AT as u64, abi::access::READ_EXECUTE)
+                    .map_err(|_| "code: could not map the code")?;
+                Some(through)
+            } else {
+                user::pager::map(region, 0, 0, 0, 1, abi::access::READ_EXECUTE)
+                    .map_err(|_| "code: REGION_MAP failed")?;
+                None
+            };
+            mail[AT].store(at as u64, Relaxed);
+            mail[GO].store(turn, Release);
+            let give_up = clock() + PATIENCE;
+            let answer = loop {
+                let done = mail[DONE].load(Acquire);
+                if done >> 32 == turn {
+                    break done as u32;
+                }
+                if clock() > give_up {
+                    return Err("code: lazy did not run it");
+                }
+                core::hint::spin_loop();
+            };
+            stale[way] += u32::from(answer != u32::from(value));
+            if let Some(through) = through {
+                revoke(through).map_err(|_| "code: could not unmap")?;
+                delete(through).map_err(|_| "code: could not delete")?;
+            } else {
+                while !user::pager::unmap_step(region, 0, 1).map_err(|_| "code: could not unmap")? {}
+            }
+        }
+    }
+    mail[GO].store(STOP, Release);
+    // It ends on its own at `STOP`, and may have already.
+    let _ = domain_end(child);
+    if stale != [0, 0] {
+        println!("root: WRONG, code: old code ran {} times after MAP_INTO, {} after REGION_MAP", stale[0], stale[1]);
+    } else if pinned {
+        println!("root: code: a frame remapped as code from another core ran the new code, {rounds} times each way");
+    } else {
+        println!("root: code: a frame remapped as code ran the new code, {rounds} times each way, on one core");
+    }
+    // Deleting a memory capability unmaps what was mapped through it.
+    for slot in [region, endpoint, context, started.thread, child, budget, frames[0], frames[1], mail_memory] {
+        delete(slot).map_err(|_| "code: could not delete")?;
+    }
+    Ok(())
+}
+
 /// Pages of the `scale` program, which measures with them: it needs a machine
 /// of 512 MiB.
 const SCALE_PAGES: usize = 20_000;
@@ -504,7 +631,8 @@ fn scale(boot: &Boot) -> Result<(), &'static str> {
         name: "scale",
         image: bytes,
         // As `scale`'s argument: the parent, with the image's length.
-        argument: (bytes.len() << 24) as u64,
+        // Its case field asks for the measurement cases.
+        argument: (bytes.len() << 24 | usize::from(!boot.image("bench").is_empty()) << 4) as u64,
         capabilities: &capabilities,
     };
     let mut ceiling = Ok(());
@@ -983,6 +1111,9 @@ fn main(_: usize) {
         println!("root: WRONG, {what}");
     }
     if let Err(what) = lazy(&boot) {
+        println!("root: WRONG, {what}");
+    }
+    if let Err(what) = code(&boot) {
         println!("root: WRONG, {what}");
     }
     if let Err(what) = entropy_and_time(&boot) {

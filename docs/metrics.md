@@ -89,7 +89,15 @@ are `CoreCounters`, one a core, taken from the kernel pool at boot
 (`Metrics::install`). `CoreMetrics` (idle time, interrupts, kicks, shootdowns)
 is made there too, in `kernel/src/process.rs`.
 
-**Layout, version 10 (`LAYOUT_VERSION`).** Version 10 adds to each domain's
+**Layout, version 12 (`LAYOUT_VERSION`).** Version 12 adds at the end of each
+core's `CoreCounters` five counts, `region_fallbacks`: region faults that took
+the exclusive path, by reason (`RegionFallback`; `docs/design-fault-locking.md`).
+Version 11 adds system-call
+buckets for `RECOVER` and the four region calls (45 buckets, a `ThreadSlot` of
+448 bytes); a lock kind for a reply that answers a region fault; and to each
+core's `CoreSlot` (now 448 bytes) the time its shootdowns took and histograms
+of that time, of the cores each interrupted and of the pages each was for.
+Version 10 adds to each domain's
 header, in what was padding, `faults_recovered`: data faults the domain's
 recovery range took (`RECOVER`, `docs/ipc.md` decision 51), which reach no
 handler and are none of the four fault counts of version 4. The domain's
@@ -107,7 +115,7 @@ next period), `docs/realtime.md` 7a; and system-call buckets for
 `CONTEXT_NOTIFY` and `CONTEXT_INFO`. The end-of-run report prints their sums
 when any is not zero. What one context used is not in the pages: it is
 `CONTEXT_INFO`'s answer. Version 7 adds to each core's
-counters a `LockSlot` for each of the 43 kinds of shared entry to the world
+counters a `LockSlot` for each of the 49 kinds of shared entry to the world
 lock and one for budget locks (docs/locking.md 3.9; about 20 KiB more a core).
 Version 6 put everything a core
 counts in one `CoreCounters`, so there is no fixed number of cores, and added
@@ -117,17 +125,17 @@ section 8). Plain `#[repr(C)]`, every slot
 aligned to 64 bytes, sizes checked at compile time. Shared: per thread slot
 and domain slot a header (the generation, and the domain's counts that are not
 per core), and the kernel's (`slow_calls` and so on). Per core, a
-`CoreCounters`: a `ThreadSlot` (384 bytes: epoch, `cpu_ns`, `runs`,
-`ipc_sent`, `ipc_received`, `faults`, `preemptions`, `migrations`, then 40
+`CoreCounters`: a `ThreadSlot` (448 bytes: epoch, `cpu_ns`, `runs`,
+`ipc_sent`, `ipc_received`, `faults`, `preemptions`, `migrations`, then 45
 system-call buckets) a thread slot, a 64-byte `DomainSlot` (epoch, `cpu_ns`,
 `runs`, `syscalls`, `ipc_sent`, `ipc_received`, `faults`, `preemptions`) a
 domain slot, a 64-byte `KernelSlot` (`fast_calls`, `fast_replies`,
 `overruns`, `misses`, `replenishments`, `refused`, `console_on_reserved`),
 and a
-448-byte `LockSlot` for each of 43 kinds of hold of the global lock: the call
+448-byte `LockSlot` for each of 49 kinds of hold of the global lock: the call
 buckets, a fault, a step of teardown or revocation, and the rest. Also a
-64-byte `CoreSlot` a core (`idle_ns`, `interrupts`, `kicks`,
-`shootdowns_sent`, `shootdowns_received`). About 45 KiB a core. Not charged to
+448-byte `CoreSlot` a core (`idle_ns`, `interrupts`, `kicks`,
+`shootdowns_sent`, `shootdowns_received`). About 75 KiB a core. Not charged to
 any budget (budget charging comes with the metrics pages and budgets as
 capabilities) and not mapped anywhere.
 

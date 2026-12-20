@@ -9,9 +9,16 @@
 //! a time, and notes how late it wakes and how long a round trip to a thread of
 //! its own takes.
 //!
+//! With its parent's case 1 (a kernel built with the `bench` feature) it runs
+//! the measurement cases instead (`bench.rs` beside this,
+//! `docs/measurements-2026-12-19.md`).
+//!
 //! The same program is every part: its argument says which.
 #![no_std]
 #![no_main]
+
+#[path = "scale/bench.rs"]
+mod bench;
 
 use user::rights::{ALL, READ, SEND};
 use user::spawn::{Give, Program, spawn_then};
@@ -32,6 +39,10 @@ const PARENT: usize = 0;
 const WORKER: usize = 1;
 const OBSERVER: usize = 2;
 const LEAF: usize = 3;
+/// Of the measurement cases: a paging client, and a domain to be unmapped
+/// from while its threads run.
+const CLIENT: usize = 4;
+const SPINNER: usize = 5;
 
 const fn argument(role: usize, case: usize, threads: usize, core: usize, length: usize) -> usize {
     role | case << 4 | threads << 8 | core << 16 | length << 24
@@ -44,6 +55,17 @@ const MAP: usize = 2;
 const CHURN: usize = 3;
 const SESSIONS: usize = 4;
 const IPC: usize = 5;
+/// The measurement cases.
+const SPIN: usize = 6;
+const NULL: usize = 7;
+const PAGEIN: usize = 8;
+const UNMAP: usize = 9;
+const DELETE: usize = 10;
+
+/// Loops of a `SPIN` step and calls of a `NULL` one: large enough that the
+/// reading of the clock after each step is small beside them.
+const SPINS: usize = 1000;
+const NULLS: u64 = 256;
 
 /// Messages between a child and the parent.
 const READY: u32 = 1;
@@ -52,6 +74,8 @@ const DONE: u32 = 3;
 
 /// The parent's is over both (`root.rs`), so that it lets every worker go
 /// before any runs.
+const WORKER_BADGE: u64 = 1;
+const OBSERVER_BADGE: u64 = 2;
 const WORKER_PRIORITY: u64 = 2;
 const OBSERVER_PRIORITY: u64 = 5;
 const CEILING: u64 = 10;
@@ -85,7 +109,10 @@ fn main(argument: usize) {
     // The root task gives the parent the length alone.
     let length = argument >> 24;
     let done = match role {
-        PARENT => parent(length),
+        PARENT if case == 0 => parent(length),
+        PARENT => bench::parent(length),
+        CLIENT => bench::client(),
+        SPINNER => bench::spinner(threads),
         WORKER => worker(case, threads, core, length),
         OBSERVER => observer(),
         _ => return,
@@ -224,6 +251,18 @@ impl Task {
         match self.case {
             ALLOCATE_16 => delete(allocate(16)?),
             ALLOCATE_512 => delete(allocate(512)?),
+            SPIN => {
+                for n in 0..SPINS {
+                    core::hint::black_box(n);
+                }
+                Ok(())
+            }
+            NULL => {
+                for _ in 0..NULLS {
+                    core::hint::black_box(user::version());
+                }
+                Ok(())
+            }
             MAP => {
                 // Mapped through a capability of its own, whose deletion
                 // unmaps it.
@@ -268,9 +307,10 @@ impl Task {
         let stop = ready()?;
         let from = clock();
         let mut steps = 0;
+        let each = if self.case == NULL { NULLS } else { 1 };
         loop {
             self.step()?;
-            steps += 1;
+            steps += each;
             let now = clock();
             if now >= stop {
                 return report([steps, now - from, 0, 0]);
@@ -303,6 +343,14 @@ fn failed(case: usize, n: usize, error: Error) {
 const FAILED: u64 = 1;
 
 fn worker(case: usize, threads: usize, core: usize, length: usize) -> Result<(), Error> {
+    // For these `core` is not where the worker runs, which is core 0 or, for
+    // page-ins, its own: `bench` says what they are given.
+    match case {
+        PAGEIN => return bench::pager(core, length),
+        UNMAP => return bench::unmapper(threads, core, length),
+        DELETE => return bench::deleter(threads),
+        _ => {}
+    }
     let image = if case == CHURN { image(length)? } else { &[] };
     let mapped = if case == MAP { allocate(1)? } else { 0 };
     // One stack for a server, then one for each thread but this.
@@ -373,15 +421,22 @@ struct Parent {
 
 impl Parent {
     /// Starts a part of this program with `pages` of `run`'s budget, on the
-    /// context `context`.
-    fn start(&self, run: u64, pages: usize, what: usize, context: u64) -> Result<(), Error> {
+    /// context `context`, calling this one with `badge`.
+    fn start(
+        &self,
+        run: u64,
+        pages: usize,
+        what: usize,
+        context: u64,
+        badge: u64,
+    ) -> Result<(), Error> {
         let budget = split(run, pages)?;
         let capabilities = [
             Give {
                 from: self.control,
                 to: CONTROL,
                 rights: SEND,
-                badge: 1,
+                badge,
             },
             Give {
                 from: IMAGE,
@@ -420,14 +475,14 @@ impl Parent {
         let run = split(BUDGET, RUN_PAGES)?;
         let length = self.image.len();
         let observer = argument(OBSERVER, 0, 0, 0, length);
-        self.start(run, OBSERVER_PAGES, observer, self.observer)?;
+        self.start(run, OBSERVER_PAGES, observer, self.observer, OBSERVER_BADGE)?;
         if shared {
             let what = argument(WORKER, case, cores, 0, length);
-            self.start(run, SHARED_PAGES, what, self.workers[0])?;
+            self.start(run, SHARED_PAGES, what, self.workers[0], WORKER_BADGE)?;
         } else {
             for core in 0..cores {
                 let what = argument(WORKER, case, 1, core, length);
-                self.start(run, WORKER_PAGES, what, self.workers[core])?;
+                self.start(run, WORKER_PAGES, what, self.workers[core], WORKER_BADGE)?;
             }
         }
         let threads = cores + 1;
@@ -452,12 +507,10 @@ impl Parent {
         for _ in 0..threads {
             let got = receive(self.control, self.answers[0], 0, NEVER)?;
             let [a, b, c, _] = got.message.words;
-            if got.message.words[3] == 0 && c == FAILED {
+            if got.badge != OBSERVER_BADGE && c == FAILED {
                 return Err(Error::Invalid);
             }
-            // The observer's four words end with its count of samples; a
-            // worker's with zero.
-            if got.message.words[3] != 0 {
+            if got.badge == OBSERVER_BADGE {
                 (measured.late, measured.worst, measured.trip) = (a, b, c);
             } else {
                 measured.rate += a * 1_000_000_000 / b.max(1);
@@ -474,7 +527,8 @@ impl Parent {
     }
 }
 
-fn parent(length: usize) -> Result<(), Error> {
+/// What the parent measures with, on a machine of the returned cores.
+fn prepare(length: usize) -> Result<(Parent, usize), Error> {
     let image = image(length)?;
     let cores = cores()?;
     let mut workers = [0; MOST];
@@ -492,6 +546,11 @@ fn parent(length: usize) -> Result<(), Error> {
         workers,
         observer: context(OBSERVER_PRIORITY, 0)?,
     };
+    Ok((parent, cores))
+}
+
+fn parent(length: usize) -> Result<(), Error> {
+    let (parent, cores) = prepare(length)?;
     println!("scale: {cores} cores measured, {} ms a run", DURATION / 1_000_000);
     let cases = [
         (ALLOCATE_16, "allocate 16 pages, own domain", false),

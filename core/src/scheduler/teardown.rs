@@ -27,7 +27,8 @@
 //! is memory or a device's; destroying an object looks at every table's every
 //! slot and every thread, and frees at most 513 frames (a memory object of
 //! more than 512 pages is left being freed, and later steps free it
-//! `UNMAP_PAGES` pages each). Finding
+//! `UNMAP_PAGES` pages each). An endpoint's fault handlers and pagers are on
+//! rings of its own, and a step closes `HANDLER_BATCH` of them. Finding
 //! the next object follows budgets down at most `abi::budget::MAX_DEPTH` levels,
 //! taking the first object in the first chunk, and skips only what a domain or
 //! thread still being ended holds, of which there are at most `MAX_DOMAINS`
@@ -54,7 +55,7 @@
 use super::*;
 use crate::metrics::Reclaimed;
 use allocate::Reclaim;
-use mapping::{Freeing, MapWork, RegionMapWork};
+use mapping::{Freeing, MapWork, RegionWork};
 
 /// What a thread doing a `DESTROY` has left to do. It holds a reference to the
 /// budget, so that the number stays the budget's while the thread has it.
@@ -73,9 +74,9 @@ pub(super) enum Work {
     End(End),
     /// A `MAP` or `MAP_INTO` of more pages than one hold maps (`mapping`).
     Map(MapWork),
-    /// A `REGION_MAP` that lacked more page tables than one hold links, which
-    /// holds nothing: it is made again from its arguments (`mapping`).
-    RegionMap(RegionMapWork),
+    /// A `REGION_MAP` or `REGION_CREATE` that one hold could not finish,
+    /// which holds nothing: it is made again from its arguments (`mapping`).
+    Region(RegionWork),
     /// Freeing memory the thread's call dropped the last reference to,
     /// before the call is answered (`mapping`).
     Free(Freeing),
@@ -156,7 +157,17 @@ impl<H: Host> Scheduler<H> {
             }
             return self.allocate_again(t, reclaim);
         }
-        let mut slow = self.lock_slow_for(Some(t), metrics::LOCK_WORK);
+        if let (Some(Work::Region(work)), false) = (work, dying) {
+            if work.number == call::REGION_MAP && self.shared_calls.load(Relaxed) {
+                return self.continue_region_shared(t, work);
+            }
+        }
+        // A later hold of a region call is counted with its first.
+        let kind = match work {
+            Some(Work::Region(work)) => metrics::bucket(work.number),
+            _ => metrics::LOCK_WORK,
+        };
+        let mut slow = self.lock_slow_for(Some(t), kind);
         let mut locked = slow.view();
         let flow = locked.advance(t);
         locked.settle();
@@ -210,7 +221,7 @@ impl<H: Host> Locked<'_, '_, H> {
             Some(Work::Reclaim(_)) => return Flow::Working(false),
             Some(Work::End(end)) => return self.continue_end(t, end),
             Some(Work::Map(mapping)) => return self.continue_map(t, mapping),
-            Some(Work::RegionMap(mapping)) => return self.continue_region_map(t, mapping),
+            Some(Work::Region(work)) => return self.continue_region(t, work),
             Some(Work::Free(freeing)) => return self.continue_free(t, freeing),
             Some(Work::Reply(status)) => {
                 self.clear_work(t);
@@ -531,7 +542,9 @@ impl<H: Host> Locked<'_, '_, H> {
                 Some(kind)
             }
             &Object::Endpoint(slot) => {
-                self.close_endpoint(id, slot);
+                if !self.close_endpoint(id, slot) {
+                    return;
+                }
                 Some(Reclaimed::Endpoint)
             }
             &Object::Notification(slot) => {
@@ -655,6 +668,9 @@ impl<H: Host> Locked<'_, '_, H> {
                     slot: 0,
                     ..capability
                 };
+                if !self.tables[d].is_deleting(slot) {
+                    self.g.uncount_capability(&capability);
+                }
                 self.tables[d].replace(slot, dead);
                 self.release(id);
             }
@@ -665,13 +681,14 @@ impl<H: Host> Locked<'_, '_, H> {
     }
 
     /// Closes endpoint `id` in slot `slot`: whoever waits at it is told it is
-    /// gone, faults queued there find another handler, and the handlers that
-    /// named it are no more.
-    fn close_endpoint(&mut self, id: ObjectId, slot: Slot) {
+    /// gone, faults queued there find another handler, and the handlers and
+    /// pagers that named it are no more, at most `HANDLER_BATCH` of those a
+    /// hold. False if some are left: the object stays, closed, and the next
+    /// step comes back to it.
+    fn close_endpoint(&mut self, id: ObjectId, slot: Slot) -> bool {
         let s = self.s;
         self.g.closed[usize::from(slot)].store(true, Relaxed);
         s.endpoint(slot).close();
-        self.close_endpoint_pagers(id);
         for t in 0..MAX_THREADS {
             let Some(wait) = s.threads.wait(t) else {
                 continue;
@@ -686,20 +703,24 @@ impl<H: Host> Locked<'_, '_, H> {
                 s.cancel(t, None, Filter::Any, &How::Wake(short([status::GONE, 0, 0, 0])));
             }
         }
-        for d in 0..MAX_DOMAINS {
-            let handler = self.g.domains[d]
-                .as_mut()
-                .and_then(|domain| domain.handler.take_if(|h| h.object == id));
-            if let Some(handler) = handler {
-                self.drop_handler(domain_handler_place(d), handler);
+        for _ in 0..HANDLER_BATCH {
+            let ring = |which| self.g.ring_head(slot, which);
+            let Some(place) = ring(PAGERS).or_else(|| ring(HANDLERS)) else {
+                break;
+            };
+            if place >= PAGER_BASE {
+                self.close_pager(place);
+                continue;
             }
+            let handler = if place < TABLE_PLACES + MAX_DOMAINS {
+                self.domain(place - TABLE_PLACES).handler.take()
+            } else {
+                s.thread(place - TABLE_PLACES - MAX_DOMAINS).handler.take()
+            };
+            let handler = handler.expect("a ring names a handler");
+            debug_assert_eq!(handler.object, id);
+            self.drop_handler(place, handler);
         }
-        for t in bits(self.g.handled) {
-            let handler = s.thread(t).handler.take_if(|h| h.object == id);
-            if let Some(handler) = handler {
-                self.g.handled &= !(1 << t);
-                self.drop_handler(thread_handler_place(t), handler);
-            }
-        }
+        [PAGERS, HANDLERS].iter().all(|&which| self.g.ring_head(slot, which).is_none())
     }
 }

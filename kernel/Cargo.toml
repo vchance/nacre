@@ -21,6 +21,10 @@ pan-test = []
 # Run the `scale` program alone, which measures the kernel on several cores
 # (docs/locking.md).
 scale = []
+# `scale` runs its measurement cases instead, and the kernel answers
+# `abi::bench` (docs/measurements-2026-12-19.md). Never in a normal build: it
+# lets a program switch off the accounting that makes unmapping safe.
+bench = ["scale"]
 # Embed `block` alone and let the root task test one virtio-blk disk
 # (docs/virtio-blk.md). Not combined with `shell` or `scale`.
 block = []

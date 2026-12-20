@@ -126,6 +126,21 @@ pub mod lazy {
     /// Where nothing is ever mapped.
     pub const REGION_AT: usize = PAGE_AT + 4096;
     pub const NOWHERE: usize = 0x4000_bad0_0000;
+
+    /// `lazy`'s argument when it runs code `root` maps for it instead.
+    pub const RUN_CODE: u64 = 1;
+    /// The page they tell each other what to do through: three words of
+    /// `AtomicU64`. `GO` is the number of the turn, or `STOP`; `AT` the
+    /// address to call; `DONE` the last turn taken, shifted up by 32, with
+    /// what the call returned below.
+    pub const MAILBOX: usize = 0x4000_d000_0000;
+    pub const GO: usize = 0;
+    pub const AT: usize = 1;
+    pub const DONE: usize = 2;
+    pub const STOP: u64 = u64::MAX;
+    /// Where the code is: mapped with `MAP_INTO`, and by `REGION_MAP`.
+    pub const CODE_AT: usize = 0x4000_d100_0000;
+    pub const CODE_REGION_AT: usize = 0x4000_d200_0000;
 }
 
 /// The slots of the console server's table, as `root` fills it: the serial

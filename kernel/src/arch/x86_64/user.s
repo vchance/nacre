@@ -12,10 +12,10 @@ enter_user:
     push r14
     push r15
     mov [rsi], rsp
-    // A program that trapped with SYSCALL (vector 128) goes back with SYSRET,
+    // A program that trapped with SYSCALL (vector 256) goes back with SYSRET,
     // which is faster, unless its return address is not in the lower half:
     // SYSRET to a non-canonical one faults in ring 0 on the program's stack.
-    cmp qword ptr [rdi + 120], 128
+    cmp qword ptr [rdi + 120], 256
     jne 1f
     mov rax, [rdi + 136]
     shr rax, 47

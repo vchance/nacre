@@ -22,9 +22,11 @@ const CODE_SELECTOR: u16 = 0x08;
 pub const USER_DATA_SELECTOR: u16 = 0x18 | 3;
 pub const USER_CODE_SELECTOR: u16 = 0x20 | 3;
 
-/// The vector `Frame` records for a trap taken by SYSCALL, which has no real
-/// vector: it is the one `int 0x80` used.
-pub const SYSTEM_CALL: u64 = 0x80;
+/// What a `SYSCALL` leaves in `Frame::vector`, which marks it as one.
+pub const SYSTEM_CALL: u64 = 0x100;
+// Past every vector: one in the devices' range would be taken for a line's
+// interrupt at each call.
+const _: () = assert!(SYSTEM_CALL > 0xff);
 
 /// Null, kernel code and data, user data and code, two slots for the task
 /// state segment, and one whose limit is the core's number. The GDT every core
@@ -108,7 +110,10 @@ unsafe fn enable_system_calls(tables: *mut Tables) {
         wrmsr(EFER, u64::from(high) << 32 | u64::from(low) | 1);
         // SYSCALL loads CS from bits 32-47 (SS is the next slot); SYSRET
         // loads SS from bits 48-63 plus 8 and CS plus 16.
-        wrmsr(STAR, 0x10 << 48 | u64::from(CODE_SELECTOR) << 32);
+        // SYSRET takes SS from this plus 8 and CS from this plus 16. Intel
+        // sets both selectors' privilege to 3 itself; AMD leaves SS's as
+        // given, and IRETQ later refuses the SS an interrupt then saves.
+        wrmsr(STAR, 0x13 << 48 | u64::from(CODE_SELECTOR) << 32);
         wrmsr(LSTAR, syscall_entry as *const () as u64);
         wrmsr(FMASK, SYSCALL_MASK);
         wrmsr(KERNEL_GS_BASE, (&raw const (*tables).syscall) as u64);

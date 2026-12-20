@@ -6,12 +6,61 @@
 #![no_std]
 #![no_main]
 
-use user::link::lazy::{NOWHERE, PAGE_AT};
-use user::println;
+use core::sync::atomic::{AtomicU64, Ordering::{Acquire, Relaxed, Release}};
+
+use user::link::lazy::{AT, DONE, GO, MAILBOX, NOWHERE, PAGE_AT, RUN_CODE, STOP};
+use user::{clock, println};
 
 user::program!(main);
 
-fn main(_: usize) {
+/// Longer than any turn takes: then `root` is not coming.
+const PATIENCE_NS: u64 = 10_000_000_000;
+
+/// Calls what `root` says, turn after turn, without giving up the core
+/// between them: what its instruction cache holds is what it last ran.
+fn run_code() {
+    // SAFETY: `root` maps the mailbox before this program starts, and both
+    // use it only atomically.
+    let mail = unsafe { &*(MAILBOX as *const [AtomicU64; 3]) };
+    let mut taken = 0;
+    let mut since = clock();
+    let mut spins = 0u32;
+    loop {
+        let turn = mail[GO].load(Acquire);
+        if turn == STOP {
+            return;
+        }
+        if turn == taken {
+            spins += 1;
+            if spins % 4096 == 0 && clock() > since + PATIENCE_NS {
+                return;
+            }
+            core::hint::spin_loop();
+            continue;
+        }
+        taken = turn;
+        // What was mapped for this turn is fetched afresh. On x86 the
+        // interrupt that unmapped the last one serialized the core.
+        #[cfg(target_arch = "aarch64")]
+        // SAFETY: a barrier.
+        unsafe {
+            core::arch::asm!("isb", options(nostack));
+        }
+        // SAFETY: before this turn `root` mapped there, as code, a function
+        // of no arguments that returns a number, and it leaves it until
+        // `DONE` says the turn is over.
+        let code = unsafe {
+            core::mem::transmute::<usize, extern "C" fn() -> u32>(mail[AT].load(Relaxed) as usize)
+        };
+        mail[DONE].store(turn << 32 | u64::from(code()), Release);
+        since = clock();
+    }
+}
+
+fn main(argument: usize) {
+    if argument as u64 == RUN_CODE {
+        return run_code();
+    }
     let page = PAGE_AT as *mut u64;
     // SAFETY: nothing of this program's is mapped there: the write faults, and
     // runs again only when its parent has mapped writable memory there, which

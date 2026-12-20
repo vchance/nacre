@@ -3,6 +3,8 @@
 #![deny(unsafe_op_in_unsafe_fn)]
 
 mod arch;
+#[cfg(feature = "bench")]
+mod bench;
 mod fault;
 mod frames;
 mod irq;

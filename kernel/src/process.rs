@@ -146,6 +146,23 @@ fn nudge_core(core: usize) {
     }
 }
 
+/// Makes every other core running `domain` forget its translations, and counts
+/// it: `pages` is how many were unmapped, none for a change of I/O ports.
+fn shootdown(domain: usize, pages: usize) {
+    let core = arch::core_id();
+    per_core().metrics.shootdown_sent(core);
+    let from = arch::now_ns();
+    let interrupted = per_core().shootdown.shootdown(domain, core, kick_core);
+    let spent = arch::now_ns().saturating_sub(from);
+    per_core().metrics.shootdown_waited(core, interrupted, pages, spent);
+}
+
+/// The cores' counters, for the dumps of a kernel built to measure.
+#[cfg(feature = "bench")]
+pub fn core_metrics() -> &'static CoreMetrics<'static> {
+    &per_core().metrics
+}
+
 /// Queues thread `id` at `priority` on `core`, which alone runs it.
 fn push(core: usize, priority: u16, id: ThreadId) {
     per_core().queues.push_at(core, priority, id);
@@ -440,7 +457,16 @@ impl Cpu {
             arch::paging::deactivate();
             self.loaded = None;
         }
-        let stale = !bare && per_core().shootdown.enter(core, domain);
+        // Only in a kernel built to measure, and only while it asks: what an
+        // entry costs without its shootdown accounting. A return to the domain
+        // already loaded then records nothing, which is unsafe if anything is
+        // unmapped meanwhile.
+        #[cfg(feature = "bench")]
+        let skip = crate::bench::enter_off() && self.loaded == Some(domain);
+        #[cfg(not(feature = "bench"))]
+        let skip = false;
+        let entered = !bare && !skip;
+        let stale = entered && per_core().shootdown.enter(core, domain);
         if stale {
             per_core().metrics.shootdown_received(core);
         }
@@ -461,8 +487,20 @@ impl Cpu {
         // The caller of a direct switch has now been left: its tables are no
         // longer active, so it may be run elsewhere once parked. If it was
         // woken meanwhile, this core still holds it: queue it here.
+        // If it is ending, ending it takes the world lock, which this core
+        // waits for out of the program it entered (`let_go_switched`): it
+        // forgets the domain's translations again if a shootdown came.
         if let Some(from) = self.switched_from.take() {
-            park_switched(scheduler, core, from);
+            let entered = entered.then_some((&per_core().shootdown, domain));
+            let switched = scheduler.let_go_switched(from, core, entered);
+            if let Some((core, priority, id)) = switched.queue {
+                push(core, priority, id);
+            }
+            if switched.stale {
+                per_core().metrics.shootdown_received(core);
+                arch::paging::activate(root, tag(domain), true);
+                arch::load_ports(core, domain);
+            }
         }
         // Interrupt at the earliest of: the end of the thread's budget or
         // period; the first deadline; the first replenishment; and the end of
@@ -497,7 +535,12 @@ impl Cpu {
                 .then_some(Trap::Interrupt)
         } else {
             let run = self.current.as_mut().expect("a thread to run");
-            Some(arch::run(&mut run.context))
+            #[cfg(all(feature = "bench", target_arch = "x86_64"))]
+            arch::laptop::entering_program();
+            let trap = arch::run(&mut run.context);
+            #[cfg(all(feature = "bench", target_arch = "x86_64"))]
+            arch::laptop::left_program();
+            Some(trap)
         };
         per_core().shootdown.leave(core);
         // And here, as the core comes from the program: before any kernel
@@ -572,7 +615,11 @@ impl Cpu {
         let event = match trap {
             Some(Trap::Interrupt) => unreachable!("preemption is handled without the lock"),
             Some(Trap::Fault(fault)) => Event::Fault(fault),
-            Some(Trap::Syscall { number, args }) => Event::Syscall { number, args },
+            Some(Trap::Syscall { number, args }) => {
+                #[cfg(feature = "bench")]
+                let (number, args) = crate::bench::call(scheduler, number, args);
+                Event::Syscall { number, args }
+            }
             None => Event::Work,
         };
         Handled {
@@ -640,19 +687,6 @@ impl Cpu {
                     per_core().queues.done();
                 }
             }
-        }
-    }
-}
-
-/// Parks the caller of a direct switch; if it was woken meanwhile, this core
-/// still holds it, and queues it here.
-fn park_switched(scheduler: &Scheduler, core: usize, from: ThreadId) {
-    if let Some(run) = scheduler.park(from) {
-        let id = run.id();
-        if scheduler.let_go(run)
-            && let Yielded::Queue { core, priority } = scheduler.yielded(id, core)
-        {
-            push(core, priority, id);
         }
     }
 }
@@ -807,10 +841,8 @@ impl Host for Hw {
         arch::paging::deactivate();
     }
 
-    fn unmapped(domain: usize, _current: Option<usize>) {
-        let core = arch::core_id();
-        per_core().metrics.shootdown_sent(core);
-        per_core().shootdown.shootdown(domain, core, kick_core);
+    fn unmapped(domain: usize, _current: Option<usize>, pages: usize) {
+        shootdown(domain, pages);
     }
 
     fn started(domain: usize) {
@@ -874,12 +906,12 @@ impl Host for Hw {
         arch::set_ports(domain, ranges);
         // As for pages: every core running the domain leaves it, and loads its
         // ports again before it goes back (it sees the flush this asks for).
-        let core = arch::core_id();
-        per_core().metrics.shootdown_sent(core);
-        per_core().shootdown.shootdown(domain, core, kick_core);
+        shootdown(domain, 0);
     }
 
     fn deadline(core: usize, thread: ThreadId, epoch: u64, deadline: u64) {
+        // Only a core adds to its own queue (`Timers::insert`).
+        debug_assert_eq!(core, arch::core_id());
         per_core().timers.insert(
             core,
             Entry {

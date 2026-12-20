@@ -1,0 +1,257 @@
+#!/usr/bin/env python3
+"""Boots a measuring stick (scripts/laptop-stick.py) under QEMU with OVMF and
+checks the whole way out: the report is saved in the firmware's variables, the
+machine restarts, the second boot writes it to the stick, and the file parses.
+
+Usage: test-laptop-stick.py IMAGE [--cores N] [--threads T] [--not-usb]
+                            [--memory SIZE] [--screendump FILE]
+                            [--kvm] [--max-call-cycles N]
+
+--not-usb boots the image from a SATA disk, where it must write no file.
+The guest has N*T processors, never more than the host has. In a guest the
+figures are not results and nothing here keeps them.
+
+--kvm runs the guest on the host's x86 processor, which finds what emulation
+hides; --max-call-cycles then fails a run whose system call costs more than N
+cycles of the time stamp counter.
+"""
+import argparse
+import importlib.util
+import os
+import re
+import shutil
+import socket
+import struct
+import subprocess
+import sys
+import tempfile
+import time
+import uuid
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+
+def load(name, file):
+    spec = importlib.util.spec_from_file_location(name, os.path.join(ROOT, "scripts", file))
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def empty_variables():
+    """An empty variable store for OVMF's 4 MiB build, which QEMU does not
+    always ship: the firmware volume and store headers, erased flash after."""
+    size, block = 0x84000, 0x1000
+    header = bytearray(16) + uuid.UUID("fff12b8d-7696-4c8b-a985-2747075b4f50").bytes_le
+    header += struct.pack("<Q4sIHHHBBIIII", size, b"_FVH", 0x0004FEFF, 0x48, 0, 0, 0, 2,
+                          size // block, block, 0, 0)
+    total = sum(struct.unpack(f"<{len(header) // 2}H", header)) & 0xFFFF
+    struct.pack_into("<H", header, 50, -total & 0xFFFF)
+    store = uuid.UUID("aaf32c78-947b-439a-a180-2e144ec37792").bytes_le
+    store += struct.pack("<IBBHI", 0x40000 - 0x48, 0x5A, 0xFE, 0, 0)
+    return bytes(header + store).ljust(size, b"\xff")
+
+
+def files_in_root(image):
+    """{name: contents} of the root directory of the image's FAT32 partition."""
+    with open(image, "rb") as f:
+        disk = f.read()
+    volume = disk[2048 * 512:]
+    sector, per_cluster, reserved, fats = struct.unpack_from("<HBHB", volume, 11)
+    fat_sectors, = struct.unpack_from("<I", volume, 36)
+    root, = struct.unpack_from("<I", volume, 44)
+    data = (reserved + fats * fat_sectors) * sector
+
+    def chain(cluster):
+        out = b""
+        while 2 <= cluster < 0x0FFFFFF8:
+            at = data + (cluster - 2) * per_cluster * sector
+            out += volume[at:at + per_cluster * sector]
+            cluster = struct.unpack_from("<I", volume, reserved * sector + 4 * cluster)[0] & 0x0FFFFFFF
+        return out
+
+    found, long = {}, {}
+    directory = chain(root)
+    for at in range(0, len(directory), 32):
+        entry = directory[at:at + 32]
+        if entry[0] == 0:
+            break
+        if entry[0] == 0xE5:
+            long = {}
+        elif entry[11] == 0x0F:
+            long[entry[0] & 0x1F] = (entry[1:11] + entry[14:26] + entry[28:32]).decode("utf-16-le")
+        else:
+            short = entry[:8].decode("latin-1").rstrip() + "." + entry[8:11].decode("latin-1").rstrip()
+            name = "".join(long[n] for n in sorted(long)).split("\0")[0] or short
+            high, low, size = struct.unpack_from("<H", entry, 20)[0], *struct.unpack_from("<HI", entry, 26)
+            if not entry[11] & 0x18:
+                found[name] = chain(high << 16 | low)[:size]
+            long = {}
+    return found
+
+
+def check_report(text, cores, threads):
+    """What is wrong with a report's text."""
+    problems = []
+    if "report: begin" not in text or "report: end" not in text:
+        return ["the report is cut off"]
+    if f"cores used {cores} of {cores * threads} logical processors ({threads} threads" not in text:
+        problems.append("wrong core count")
+    if "; complete." not in text:
+        problems.append("not complete")
+    if "THESE FIGURES ARE NOT RESULTS" not in text:
+        problems.append("an emulator was not recognised")
+    raw = re.findall(r"^raw: (\d+) (\S+) (\d+) ([\d ]+)\r?$", text, re.MULTILINE)
+    rounds = {int(r[0]) for r in raw}
+    cases = {(r[1], int(r[2])) for r in raw}
+    counts = [c for c in (1, 2, 4, 8) if c <= cores]
+    expected = {(name, c) for c in counts for name in
+                ("spin-own", "null-own", "null-shared", "null-own-off", "null-shared-off",
+                 "unmap-1", "unmap-16", "unmap-512", "delete-16")}
+    expected |= {("pagein", c) for c in (1, 2, 4, 6) if c <= cores}
+    if rounds != set(range(5)) or cases != expected or len(raw) != 5 * len(expected):
+        problems.append(f"raw lines: {len(raw)}, rounds {sorted(rounds)}, "
+                        f"missing {expected - cases}, extra {cases - expected}")
+    if any(len(r[3].split()) != 10 or r[3].split()[0] == "0" for r in raw):
+        problems.append("a raw line with a rate of zero or a field missing")
+    for name, c in expected:
+        if not re.search(rf"^{name} +{c} +\d+ +\d+\.\.\d+ ", text, re.MULTILINE):
+            problems.append(f"no summary of {name} x{c}")
+    if not re.search(r"^invlpg 64 +\d+ \+ +\d+ = ", text, re.MULTILINE) or "CR3 reload" not in text:
+        problems.append("no M4 table")
+    return problems
+
+
+class NotLoaded(Exception):
+    """The firmware did not load the image, so nothing of it ran."""
+
+
+class Machine:
+    def __init__(self, work, image, args):
+        self.log = os.path.join(work, "serial.log")
+        variables = os.path.join(work, "vars.fd")
+        with open(variables, "wb") as f:
+            f.write(empty_variables())
+        matrix = load("matrix", "test-matrix.py")
+        monitor = os.path.join(work, "monitor")
+        disk = ["-device", "ide-hd,drive=stick"] if args.not_usb else \
+            ["-device", "qemu-xhci", "-device", "usb-storage,drive=stick,removable=on"]
+        smp = f"{args.cores * args.threads},sockets=1,cores={args.cores},threads={args.threads}"
+        self.process = subprocess.Popen(
+            ["qemu-system-x86_64", "-machine", "q35", *(["-enable-kvm", "-cpu", "host"] if args.kvm else []), "-smp", smp, "-m", args.memory, "-display", "none",
+             "-net", "none", "-serial", "file:" + self.log, "-monitor", f"unix:{monitor},server,nowait",
+             "-drive", f"if=pflash,format=raw,readonly=on,file={matrix.firmware()}",
+             "-drive", f"if=pflash,format=raw,file={variables}",
+             "-drive", f"if=none,id=stick,format=raw,file={image}", *disk])
+        self.monitor = monitor
+
+    def text(self):
+        try:
+            with open(self.log, encoding="utf-8", errors="replace") as f:
+                return f.read()
+        except FileNotFoundError:
+            return ""
+
+    def wait(self, wanted, seconds):
+        until = time.monotonic() + seconds
+        while time.monotonic() < until:
+            text = self.text()
+            if re.search(wanted, text):
+                return
+            if "BdsDxe: failed to load" in text:
+                raise NotLoaded
+            if "kernel panic" in text or "fault:" in text or self.process.poll() is not None:
+                break
+            time.sleep(0.5)
+        raise RuntimeError(f"no {wanted!r}; the log ends:\n" + self.text()[-3000:])
+
+    def command(self, line):
+        with socket.socket(socket.AF_UNIX) as s:
+            s.connect(self.monitor)
+            s.recv(1000)
+            s.sendall((line + "\n").encode())
+            time.sleep(1)
+
+    def stop(self):
+        self.process.terminate()
+        self.process.wait(10)
+
+
+def boot(work, image, args):
+    """Boots the stick, saves the report, and boots it again."""
+    machine = Machine(work, image, args)
+    try:
+        machine.wait("SAVED in firmware memory|NOT SAVED", args.timeout)
+        if "NOT SAVED" in machine.text():
+            raise RuntimeError("not saved:\n" + machine.text()[-2000:])
+        if args.screendump:
+            time.sleep(2)
+            machine.command(f"screendump {os.path.abspath(args.screendump)} -f png")
+        machine.command("sendkey ret")
+        if args.not_usb:
+            machine.wait("NOT written: this was not loaded from a USB device", 120)
+        else:
+            machine.wait("removed from firmware memory", 180)
+    finally:
+        machine.stop()
+        print(f"log: {machine.log}")
+    return machine.log
+
+
+def check_cost(text, ceiling):
+    found = re.search(r"^program: cycles of a VERSION call +(\d+) ", text, re.MULTILINE)
+    if not found:
+        return ["the report says nothing of what a system call costs"]
+    print(f"a system call: {found[1]} cycles, at most {ceiling} allowed")
+    return [] if int(found[1]) <= ceiling else [f"a system call costs {found[1]} cycles"]
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("image")
+    parser.add_argument("--cores", type=int, default=4)
+    parser.add_argument("--threads", type=int, default=2)
+    parser.add_argument("--not-usb", action="store_true")
+    # More than 4 GiB, so that the kernel is loaded above it, as on a laptop.
+    parser.add_argument("--memory", default="6G")
+    parser.add_argument("--screendump", help="keep a picture of the first page of the report")
+    parser.add_argument("--timeout", type=int, default=900)
+    parser.add_argument("--kvm", action="store_true")
+    parser.add_argument("--max-call-cycles", type=int)
+    args = parser.parse_args()
+    if args.cores * args.threads > os.cpu_count():
+        sys.exit("more guest processors than the host has")
+    work = tempfile.mkdtemp(prefix="nacre-stick-")
+    image = os.path.join(work, "stick.img")
+    # The firmware of some hosts now and then fails to load the image.
+    for attempt in range(3):
+        shutil.copy(args.image, image)
+        try:
+            log = boot(work, image, args)
+            break
+        except NotLoaded:
+            if attempt == 2:
+                raise RuntimeError("the firmware did not load the image, three times")
+            print("the firmware did not load the image: again")
+    files = {n: c for n, c in files_in_root(image).items() if n.startswith("BENCH-")}
+    if args.not_usb:
+        problems = [f"files written: {list(files)}"] if files else []
+    else:
+        problems = [] if len(files) == 1 else [f"expected one report on the stick, found {list(files)}"]
+        for name, content in files.items():
+            print(f"on the stick: {name}, {len(content)} bytes")
+            problems += check_report(content.decode("ascii"), args.cores, args.threads)
+            if args.max_call_cycles:
+                problems += check_cost(content.decode("ascii"), args.max_call_cycles)
+        # The serial port's copy is the same, and the runner for Arm reads it.
+        runner = load("runner", "bench-kernel.py")
+        if ("delete-16", 1) not in runner.parse(log):
+            problems.append("bench-kernel.py does not read the serial log")
+    for problem in problems:
+        print("WRONG:", problem)
+    print("ok" if not problems else "failed", "(emulated: no figure from this run is a result)")
+    return 1 if problems else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -83,7 +83,28 @@ use crate::sync::atomic::Ordering::{Acquire, Relaxed, Release};
 use crate::sync::atomic::{AtomicU64, fence};
 
 /// The version of the layout of the structures below.
-pub const LAYOUT_VERSION: u32 = 10;
+pub const LAYOUT_VERSION: u32 = 12;
+
+/// Why a region fault took the exclusive path instead of the shared one
+/// (`docs/design-fault-locking.md` section 3.2). Indexes
+/// `CoreCounters::region_fallbacks`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RegionFallback {
+    /// The thread or its domain is ending.
+    Ending,
+    /// It fails: above the region's ceiling, past its pager's end, or the
+    /// pager is missing or going.
+    Refused,
+    /// The thread is its domain's last that waits for no handler, and the
+    /// domain could answer one.
+    LastThread,
+    /// The pager's endpoint is closed.
+    Closed,
+    /// No receiver waits on the pager's endpoint.
+    NoReceiver,
+}
+
+pub const REGION_FALLBACKS: usize = RegionFallback::NoReceiver as usize + 1;
 
 /// How many cores the tests' and fakes' counters are for.
 #[cfg(any(test, feature = "fake"))]
@@ -93,17 +114,21 @@ pub const FAKE_CORES: usize = if cfg!(loom) { 4 } else { 8 };
 /// one each (the last used is `abi::call::DOMAIN_CEILING`, 38, and the rest
 /// are room for more), and any other number is counted in `UNKNOWN_CALL`. Adding
 /// a call above the last bucket means raising this and `LAYOUT_VERSION`.
-pub const CALLS: usize = 40;
+pub const CALLS: usize = 45;
 /// The bucket of a number that is not a system call.
 pub const UNKNOWN_CALL: usize = CALLS - 1;
 const _: () = assert!((abi::call::DOMAIN_CEILING as usize) < UNKNOWN_CALL);
 
 /// The bucket system call `number` is counted in.
 pub fn bucket(number: u64) -> usize {
-    if number <= abi::call::DOMAIN_CEILING {
-        number as usize
-    } else {
-        UNKNOWN_CALL
+    use abi::call::{DOMAIN_CEILING, RECOVER, REGION_CREATE, REGION_UNMAP};
+    match number {
+        0..=DOMAIN_CEILING => number as usize,
+        RECOVER => DOMAIN_CEILING as usize + 1,
+        REGION_CREATE..=REGION_UNMAP => {
+            DOMAIN_CEILING as usize + 2 + (number - REGION_CREATE) as usize
+        }
+        _ => UNKNOWN_CALL,
     }
 }
 
@@ -131,7 +156,10 @@ pub const RECLAIMED: usize = 7;
 pub const LOCK_FAULT: usize = CALLS;
 pub const LOCK_WORK: usize = CALLS + 1;
 pub const LOCK_OTHER: usize = CALLS + 2;
-pub const LOCK_KINDS: usize = CALLS + 3;
+/// A hold that began as a `REPLY` or `REPLY_RECEIVE` which answered a region
+/// fault: counted here and not in the call's bucket.
+pub const LOCK_PAGER_REPLY: usize = CALLS + 3;
+pub const LOCK_KINDS: usize = CALLS + 4;
 /// What a lock kind is called.
 pub fn lock_kind_name(kind: usize) -> &'static str {
     const CALL_NAMES: [&str; CALLS] = [
@@ -140,11 +168,13 @@ pub fn lock_kind_name(kind: usize) -> &'static str {
         "reply_receive", "version", "thread_create", "thread_start", "thread_exit",
         "thread_stop", "domain_create", "domain_give", "map_into", "domain_end", "domain_info",
         "device_memory", "interrupt_create", "ports_create", "interrupt_bind", "interrupt_ack",
-        "fault_handler", "destroy", "context_set", "context_bind", "domain_ceiling", "unknown",
+        "fault_handler", "destroy", "context_set", "context_bind", "domain_ceiling", "recover",
+        "region_create", "region_attach", "region_map", "region_unmap", "unknown",
     ];
     match kind {
         LOCK_FAULT => "fault",
         LOCK_WORK => "teardown work",
+        LOCK_PAGER_REPLY => "pager reply",
         LOCK_OTHER => "other",
         _ => CALL_NAMES[kind],
     }
@@ -364,6 +394,9 @@ pub struct CoreCounters {
     /// Budget locks taken by calls in shared sections (a call in the
     /// exclusive form takes them uncontended, so they are not counted).
     pub budget_lock: LockSlot,
+    /// Region faults that fell back to the exclusive path, by
+    /// `RegionFallback`. None in the exclusive form.
+    pub region_fallbacks: [AtomicU64; REGION_FALLBACKS],
 }
 
 /// What a core counts about itself.
@@ -381,16 +414,43 @@ pub struct CoreSlot {
     /// domain, because pages were unmapped from it (`Shootdown`), or it is the
     /// first run since the domain's slot was reused.
     pub shootdowns_received: AtomicU64,
+    /// Nanoseconds this core spent in shootdowns it sent, and their histogram
+    /// by `time_bucket`.
+    pub shootdown_wait_ns: AtomicU64,
+    pub shootdown_wait: [AtomicU64; BUCKETS],
+    /// Shootdowns by how many cores they interrupted (`count_bucket`).
+    pub shootdown_cores: [AtomicU64; CORE_BUCKETS],
+    /// Shootdowns by how many pages they were for (`count_bucket`); those for
+    /// no pages (I/O ports) are in the first.
+    pub shootdown_pages: [AtomicU64; PAGE_BUCKETS],
     _pad: [u64; 3],
+}
+
+/// Buckets of counts: 0, 1, 2-3, 4-7 and so on; the last takes all above.
+pub const CORE_BUCKETS: usize = 8;
+pub const PAGE_BUCKETS: usize = 12;
+
+/// The bucket of count `n` in a histogram of `buckets`.
+pub fn count_bucket(n: usize, buckets: usize) -> usize {
+    ((usize::BITS - n.leading_zeros()) as usize).min(buckets - 1)
+}
+
+/// What all cores counted of the shootdowns they sent.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ShootdownTotals {
+    pub wait_ns: u64,
+    pub wait: [u64; BUCKETS],
+    pub cores: [u64; CORE_BUCKETS],
+    pub pages: [u64; PAGE_BUCKETS],
 }
 
 #[cfg(not(loom))]
 const _: () = {
     // The layout a reader relies on, version 1.
-    assert!(core::mem::size_of::<ThreadSlot>() == 384);
+    assert!(core::mem::size_of::<ThreadSlot>() == 448);
     assert!(core::mem::size_of::<DomainSlot>() == 64);
     assert!(core::mem::size_of::<KernelSlot>() == 64);
-    assert!(core::mem::size_of::<CoreSlot>() == 64);
+    assert!(core::mem::size_of::<CoreSlot>() == 448);
     assert!(core::mem::size_of::<ThreadCounters>() == 64);
     assert!(core::mem::size_of::<DomainCounters>() == 64);
     assert!(core::mem::size_of::<LockSlot>() == 448);
@@ -565,6 +625,10 @@ impl CoreSlot {
                 kicks: AtomicU64::new(0),
                 shootdowns_sent: AtomicU64::new(0),
                 shootdowns_received: AtomicU64::new(0),
+                shootdown_wait_ns: AtomicU64::new(0),
+                shootdown_wait: array_of!(BUCKETS, AtomicU64::new(0)),
+                shootdown_cores: array_of!(CORE_BUCKETS, AtomicU64::new(0)),
+                shootdown_pages: array_of!(PAGE_BUCKETS, AtomicU64::new(0)),
                 _pad: [0; 3],
             }
         }
@@ -618,6 +682,7 @@ impl CoreCounters {
             global_lock: array_of!(LOCK_KINDS, LockSlot::new()),
             shared_lock: array_of!(LOCK_KINDS, LockSlot::new()),
             budget_lock: LockSlot::new(),
+            region_fallbacks: array_of!(REGION_FALLBACKS, AtomicU64::new(0)),
         }
     }
 }
@@ -824,6 +889,16 @@ impl Metrics {
         }
     }
 
+    /// A region fault on `core` took the exclusive path.
+    pub fn region_fallback(&self, core: usize, why: RegionFallback) {
+        if cfg!(feature = "no-metrics") {
+            return;
+        }
+        if let Some(counters) = self.cores().get(core) {
+            add(&counters.region_fallbacks[why as usize], 1);
+        }
+    }
+
     /// What all cores counted of the global lock for `kind`.
     pub fn global_lock_totals(&self, kind: usize) -> LockTotals {
         self.lock_totals(|counters| &counters.global_lock[kind])
@@ -837,6 +912,14 @@ impl Metrics {
     /// What all cores counted of budget locks.
     pub fn budget_lock_totals(&self) -> LockTotals {
         self.lock_totals(|counters| &counters.budget_lock)
+    }
+
+    /// How many region faults all cores sent the exclusive way for `why`.
+    pub fn region_fallbacks(&self, why: RegionFallback) -> u64 {
+        self.cores()
+            .iter()
+            .map(|counters| get(&counters.region_fallbacks[why as usize]))
+            .sum()
     }
 
     fn lock_totals(&self, slot: impl Fn(&CoreCounters) -> &LockSlot) -> LockTotals {
@@ -1313,6 +1396,33 @@ impl<'a> CoreMetrics<'a> {
     /// `core` flushed its translations because of another's shootdown.
     pub fn shootdown_received(&self, core: usize) {
         add(&self.cores[core].shootdowns_received, 1);
+    }
+
+    /// A shootdown `core` sent, for `pages` pages, interrupted `interrupted`
+    /// cores and took `wait_ns` nanoseconds.
+    pub fn shootdown_waited(&self, core: usize, interrupted: usize, pages: usize, wait_ns: u64) {
+        let slot = &self.cores[core];
+        add(&slot.shootdown_wait_ns, wait_ns);
+        add(&slot.shootdown_wait[time_bucket(wait_ns)], 1);
+        add(&slot.shootdown_cores[count_bucket(interrupted, CORE_BUCKETS)], 1);
+        add(&slot.shootdown_pages[count_bucket(pages, PAGE_BUCKETS)], 1);
+    }
+
+    pub fn shootdown_totals(&self) -> ShootdownTotals {
+        let mut sum = ShootdownTotals::default();
+        for slot in self.cores {
+            sum.wait_ns += get(&slot.shootdown_wait_ns);
+            for (to, from) in sum.wait.iter_mut().zip(&slot.shootdown_wait) {
+                *to += get(from);
+            }
+            for (to, from) in sum.cores.iter_mut().zip(&slot.shootdown_cores) {
+                *to += get(from);
+            }
+            for (to, from) in sum.pages.iter_mut().zip(&slot.shootdown_pages) {
+                *to += get(from);
+            }
+        }
+        sum
     }
 
     /// What `core` has counted.

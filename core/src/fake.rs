@@ -57,6 +57,16 @@ thread_local! {
     static CORE: Cell<usize> = const { Cell::new(0) };
     /// What happens in the next `ALLOCATE` window (`Host::allocation_filled`).
     static IN_WINDOW: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
+    /// What happens on this thread each time pages are unmapped from a
+    /// domain (`Host::unmapped`): a shootdown, for tests of several cores.
+    static ON_UNMAPPED: RefCell<Option<Box<dyn FnMut(usize)>>> = const { RefCell::new(None) };
+}
+
+/// From now on, on this thread, `f` is called with the domain each time pages
+/// are unmapped from one, where the kernel shoots down, with the locks the
+/// call holds there.
+pub fn on_unmapped(f: impl FnMut(usize) + 'static) {
+    ON_UNMAPPED.with(|hook| *hook.borrow_mut() = Some(Box::new(f)));
 }
 
 /// Where physical address 0 is, the sandbox allocator, the kernel pool's, and
@@ -102,6 +112,8 @@ struct HostLog {
     output: Vec<u8>,
     log: Vec<String>,
     unmapped: Vec<(usize, Option<usize>)>,
+    /// The sandbox frames free at each of those requests.
+    unmapped_free: Vec<usize>,
     started: Vec<usize>,
     deactivations: usize,
     /// What the scheduler asked to be woken for: (core, thread, epoch, time).
@@ -127,6 +139,7 @@ impl HostLog {
             output: Vec::new(),
             log: Vec::new(),
             unmapped: Vec::new(),
+            unmapped_free: Vec::new(),
             started: Vec::new(),
             deactivations: 0,
             deadlines: Vec::new(),
@@ -343,6 +356,11 @@ impl World {
     /// (domain, domain whose thread's system call was being handled).
     pub fn unmapped(&self) -> Vec<(usize, Option<usize>)> {
         HOST.with(|host| host.borrow().unmapped.clone())
+    }
+
+    /// The sandbox frames that were free at each request of `unmapped`.
+    pub fn free_at_unmaps(&self) -> Vec<usize> {
+        HOST.with(|host| host.borrow().unmapped_free.clone())
     }
 
     /// The domain indexes new domains started at.
@@ -695,8 +713,18 @@ impl Host for Fake {
         HOST.with(|host| host.borrow_mut().deactivations += 1);
     }
 
-    fn unmapped(domain: usize, current: Option<usize>) {
-        HOST.with(|host| host.borrow_mut().unmapped.push((domain, current)));
+    fn unmapped(domain: usize, current: Option<usize>, _pages: usize) {
+        let free = <Self as Arch>::frames().free_count();
+        HOST.with(|host| {
+            let mut host = host.borrow_mut();
+            host.unmapped.push((domain, current));
+            host.unmapped_free.push(free);
+        });
+        let hook = ON_UNMAPPED.with(|hook| hook.borrow_mut().take());
+        if let Some(mut hook) = hook {
+            hook(domain);
+            ON_UNMAPPED.with(|slot| *slot.borrow_mut() = Some(hook));
+        }
     }
 
     fn started(domain: usize) {

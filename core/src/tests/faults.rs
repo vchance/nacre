@@ -916,3 +916,179 @@ fn pager_reattach_delivers_waiting_faults_again_with_their_deadline() {
         }
     }
 }
+
+/// A fault waits on core 1; its pager is attached again by a call on core 0,
+/// which delivers the fault again with what is left of its deadline. The
+/// deadline goes on core 0's queue: only a core itself adds to its queue
+/// (`Timers::insert`), as it reads its earliest deadline only on its way back
+/// to a program or to sleep, and would miss one another core added.
+#[test]
+fn pager_reattach_arms_the_deadline_on_the_core_that_redelivers() {
+    let (mut s, thread, region, source, _) = pager_parts(100);
+    s.rig.core = 1;
+    assert_eq!(s.write_fault(thread.t, CLIENT_ADDRESS), Outcome::Blocked);
+    s.rig.core = 0;
+    let asked = s.rig.world.deadlines().len();
+    let endpoint = s.rig.ok(s.s, call::CREATE, [B, abi::kind::ENDPOINT, 0, 0])[1];
+    let args = [region, source, NO_SLOT, endpoint, 456, 0, 0, 0];
+    assert_eq!(s.rig.call8(s.s, call::REGION_ATTACH, args), Outcome::Reply(OK));
+    let deadlines = s.rig.world.deadlines();
+    let armed: Vec<_> = deadlines[asked..]
+        .iter()
+        .filter(|entry| entry.1.slot == thread.t)
+        .map(|entry| entry.0)
+        .collect();
+    assert_eq!(armed, [0], "armed once, on the core that made the call");
+    s.rig.check();
+}
+
+#[test]
+fn pager_every_fault_in_flight_moves_with_the_pager_and_fails_with_it() {
+    let (mut s, first, region, source, child) = pager_parts(NEVER);
+    let mut threads = vec![first];
+    threads.extend((0..2).map(|_| s.thread(child)));
+    for thread in &threads {
+        assert_eq!(s.write_fault(thread.t, CLIENT_ADDRESS), Outcome::Blocked);
+    }
+    s.rig.check();
+    // One is bound to the reply object, two queue at the endpoint.
+    assert!(matches!(s.receive(), Outcome::Reply(_)));
+    let endpoint = s.rig.ok(s.s, call::CREATE, [B, abi::kind::ENDPOINT, 0, 0])[1];
+    let args = [region, source, NO_SLOT, endpoint, 456, 0, 0, 0];
+    assert_eq!(s.rig.call8(s.s, call::REGION_ATTACH, args), Outcome::Reply(OK));
+    s.rig.check();
+    let receive = [endpoint | REPLY << 16, 0, NONE, NEVER];
+    for _ in &threads {
+        assert!(matches!(s.rig.call(s.s, call::RECEIVE, receive), Outcome::Reply(_)));
+        assert_eq!(s.got().2, [456, 1, access::WRITE, 0]);
+        assert_eq!(s.answer(RESUME, 0), Outcome::Reply(OK));
+    }
+    for thread in &threads {
+        assert_eq!(s.resumed(thread.t), Some(CODE + 8));
+    }
+    for thread in &threads {
+        s.rig.ok(thread.t, call::RECOVER, [CODE, CODE + 32, CODE + 128, 0]);
+        assert_eq!(s.write_fault(thread.t, CLIENT_ADDRESS), Outcome::Blocked);
+    }
+    s.rig.ok(s.s, call::DELETE, [region, 0, 0, 0]);
+    for thread in &threads {
+        assert_eq!(s.resumed(thread.t), Some(CODE + 128));
+    }
+    s.rig.check();
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Paging {
+    /// The client writes, reads or executes a page of the region or past it.
+    Fault(u64, usize),
+    Receive,
+    Answer(u32, u64),
+    Map(u64, u64),
+    Unmap(u64),
+    Advance(u64),
+}
+
+/// What `steps` did to a client of a pager, with a region fault's shared form
+/// or without it.
+fn paged(steps: &[Paging], shared: bool) -> Vec<String> {
+    let (mut s, thread, region, ..) = pager_parts(100);
+    s.rig.scheduler.set_shared_calls(shared);
+    let t = thread.t;
+    let mut waiting = false;
+    let mut running = true;
+    let mut seen = Vec::new();
+    for &step in steps {
+        match step {
+            Paging::Fault(page, kind) if running => {
+                let address = REGION_BASE + page * crate::mm::PAGE as u64 + 3;
+                let context = registers(CODE + 8, STACK_TOP - 24, address);
+                let done = s.rig.fault_as(t, ["read", "write", "execute"][kind], context);
+                running = s.rig.alive(t) && s.rig.state(t) == State::Ready;
+                seen.push(format!("fault {done:?}"));
+            }
+            Paging::Receive if !waiting => {
+                let done = s.receive();
+                waiting = done == Outcome::Blocked;
+                if matches!(done, Outcome::Reply([status::OK, ..])) {
+                    seen.push(format!("received {:?}", s.got()));
+                } else {
+                    seen.push(format!("receive {done:?}"));
+                }
+            }
+            Paging::Answer(label, word) if !waiting => {
+                seen.push(format!("answered {:?}", s.answer(label, word)));
+            }
+            Paging::Map(page, mode) if !waiting => {
+                let args = [region, page, 0, page, 1, mode, 0, 0];
+                seen.push(format!("map {:?}", s.rig.call8(s.s, call::REGION_MAP, args)));
+            }
+            Paging::Unmap(page) if !waiting => {
+                let args = [region, page, 1, 0];
+                seen.push(format!("unmap {:?}", s.rig.call(s.s, call::REGION_UNMAP, args)));
+            }
+            Paging::Advance(by) => s.rig.advance(by),
+            _ => continue,
+        }
+        if waiting && s.rig.is_woken(s.s) {
+            waiting = false;
+            let words = s.rig.answer(s.s);
+            seen.push(format!("woken with {words:?}"));
+        }
+        if !s.rig.alive(t) {
+            seen.push("the client ended".into());
+            break;
+        }
+        if !running && s.rig.state(t) == State::Ready {
+            seen.push(format!("resumed at {:?}", s.resumed(t)));
+            running = true;
+        }
+        seen.push(format!("{:?} {}", s.rig.state(t), s.rig.scheduler.has_deadlines()));
+        s.rig.check();
+    }
+    seen
+}
+
+fn paging() -> impl proptest::strategy::Strategy<Value = Vec<Paging>> {
+    use proptest::prelude::*;
+    let step = prop_oneof![
+        5 => (0..3u64, 0..3usize).prop_map(|(p, k)| Paging::Fault(p, k)),
+        5 => Just(Paging::Receive),
+        4 => Just(Paging::Answer(RESUME, 0)),
+        1 => Just(Paging::Answer(crate::pager::FAIL, 17)),
+        3 => (0..2u64, prop_oneof![Just(abi::access::READ_ONLY), Just(abi::access::READ_WRITE)])
+            .prop_map(|(p, m)| Paging::Map(p, m)),
+        1 => (0..2u64).prop_map(Paging::Unmap),
+        1 => (1..80u64).prop_map(Paging::Advance),
+    ];
+    prop::collection::vec(step, 1..24)
+}
+
+proptest::proptest! {
+    #![proptest_config(proptest::prelude::ProptestConfig::with_cases(
+        if cfg!(miri) { 2 } else { 128 }
+    ))]
+
+    #[test]
+    fn pager_shared_faults_do_what_exclusive_ones_do(steps in paging()) {
+        proptest::prop_assert_eq!(paged(&steps, true), paged(&steps, false));
+    }
+}
+
+#[test]
+fn pager_a_fault_with_a_waiting_pager_takes_no_exclusive_hold() {
+    let (mut s, thread) = pager_client(100);
+    assert_eq!(s.receive(), Outcome::Blocked);
+    let kind = crate::metrics::LOCK_FAULT;
+    let before = s.rig.scheduler.metrics().global_lock_totals(kind).acquisitions;
+    assert_eq!(s.write_fault(thread.t, CLIENT_ADDRESS), Outcome::Blocked);
+    let after = s.rig.scheduler.metrics().global_lock_totals(kind).acquisitions;
+    assert_eq!(after, before);
+    assert_eq!(s.got().2, [123, 1, access::WRITE, 0]);
+    assert_eq!(s.answer(RESUME, 0), Outcome::Reply(OK));
+    assert_eq!(s.resumed(thread.t), Some(CODE + 8));
+    // Nobody waits now.
+    let why = crate::metrics::RegionFallback::NoReceiver;
+    assert_eq!(s.write_fault(thread.t, CLIENT_ADDRESS), Outcome::Blocked);
+    assert_eq!(s.rig.scheduler.metrics().region_fallbacks(why), 1);
+    s.rig.check();
+}

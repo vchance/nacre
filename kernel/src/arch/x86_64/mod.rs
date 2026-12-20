@@ -9,6 +9,8 @@ mod firmware;
 mod fpu;
 mod ioapic;
 mod iommu;
+#[cfg(feature = "bench")]
+pub mod laptop;
 mod local;
 mod options;
 pub mod paging;

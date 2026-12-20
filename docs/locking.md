@@ -208,6 +208,21 @@ cannot deadlock. The wait is one interrupt a core. Two changes:
   flushes the same way **(unverified, from memory)**.
 - The masks of cores become sets sized at boot (section 9).
 
+The other side of that argument is a rule (review 2026-12-19, item 1): **a core
+marked as in a program waits for no lock a shooter may hold across its
+shootdown**: the world lock, in either way, or a domain's memory lock. From
+`Shootdown::enter` to `leave` the core is in the program as far as a shootdown
+is concerned, even while it is still in the kernel, and interrupts are masked
+there, so a shooter that waits for it and holds a lock it spins on never
+returns. The one place the run loop did this was the caller of a direct switch:
+the core enters the partner's domain, then parks the caller, and a caller found
+ending was ended there, which takes the world lock exclusively.
+`Scheduler::let_go_switched` now leaves the program around that end and enters
+again, flushing if a shootdown came meanwhile; the host test
+`a_core_that_ends_its_switched_caller_does_not_wait_for_a_shootdown_that_waits_for_it`
+deadlocks without it. Everything else between `enter` and `leave` takes a
+thread's or an account's lock at most, which no shooter holds while it waits.
+
 ### 3.7 What two cores allocating at once still share
 
 | Shared | When | Cost |
@@ -550,6 +565,12 @@ Outermost first. "One" means never two of the class at once.
 | 3 | Domain | address space, mappings, lifecycle, default fault handler, ceiling | one |
 | 4 | Budget (built: rank 11, above every other, no index) | section 3.2 | one; nothing under it |
 | 5–11 | Endpoint or notification, reply, link, thread, timer, run queue, console | as now (docs/ipc.md 4.13) | as now |
+
+Of row 3, the memory half is built: each domain's address space, regions and
+charge have their own lock, rank `DOMAIN`, which `REGION_MAP`, `REGION_UNMAP`
+and most region faults take with the world shared
+(`docs/design-fault-locking.md`). The list of threads waiting for a region's
+pager has a lock of rank `WAITERS`, after a link and before a thread.
 
 Most held at once by a shared call: two tables, holders, domain, budget (5); on
 the IPC path with capabilities, two tables, then object, reply, link, thread,
@@ -1156,3 +1177,33 @@ measurement is in `docs/limits.md` section 3 ("Measured at L1"): the host IPC
 bench 230.2 against 231.4 ns a round trip (medians of 5, alternating), and
 `scale` runs on a busy host too noisy to show any difference (every case,
 IPC included, moved the same way at one core).
+
+## 17. Open items
+
+### 17.1 An emptied leaf table is freed while other cores may still have the domain's root loaded (review 2026-12-19, item 3; recorded, not fixed)
+
+`AddressSpace` frees a leaf table that an unmap emptied (`space.rs`, the
+region unmap of `REGION_UNMAP` through `regions.rs` 664-670, and
+`free_empty_tables`) once its parent entry is cleared and the domain has been
+shot down: "no core can reach them now". The shootdown waits only for cores
+**in a program** of the domain (`Shootdown::shootdown`). A core that came into
+the kernel from that domain keeps its root loaded (`Core::loaded`) until it
+runs another domain or sleeps, and forgets the domain's translations only at
+its next `enter` (the flush bit). Only the core making the call drops the root
+it is freeing under (`H::deactivate_paging` when `current == Some(target)`).
+
+So while such a core is in the kernel, its walk caches may still hold the
+cleared parent entry, and a speculative walk of a user address through them
+can read the freed frame, which may already be someone else's table or data.
+What that costs: at least translations formed from another object's bytes,
+used only speculatively, and flushed before the core returns to the program
+(an exposure for `docs/speculation.md`). Whether a walk may also set an
+accessed bit in what it takes for an entry, a write to the reused frame, is
+**unverified** for both architectures and is the question to settle first.
+
+Ways out, none chosen: wait in the shootdown also for cores in the kernel
+with the domain loaded (`running_set` already says which; they would have to
+leave the root at a point where they hold nothing a shooter can hold, as in
+3.6); or defer freeing an emptied table until every core in the domain's
+running set has passed an `enter` or a switch of root (an epoch, as the
+kernel's own unmaps keep with `KernelUnmaps`).

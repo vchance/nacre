@@ -72,9 +72,13 @@ impl Client {
     }
 
     fn page(&self, page: usize) -> Option<Decoded> {
-        let global = self.rig.scheduler.global();
-        let space = &global.domains[self.domain].as_ref()?.space;
-        space.entry(BASE as usize + page * PAGE).map(decode)
+        let at = BASE as usize + page * PAGE;
+        self.rig.scheduler.inspect(self.domain, |m| m.space.entry(at).map(decode))?
+    }
+
+    fn mapped(&self, address: u64) -> bool {
+        let found = self.rig.scheduler.inspect(self.domain, |m| m.space.entry(address as usize).is_some());
+        found.expect("alive")
     }
 
     fn create(&mut self, address: u64, pages: u64) -> Outcome {
@@ -83,12 +87,8 @@ impl Client {
     }
 
     fn tables(&self) -> usize {
-        let global = self.rig.scheduler.global();
-        global.domains[self.domain]
-            .as_ref()
-            .unwrap()
-            .space
-            .table_count()
+        let tables = self.rig.scheduler.inspect(self.domain, |m| m.space.table_count());
+        tables.expect("alive")
     }
 
     fn delete(&mut self, slot: u64) {
@@ -312,6 +312,42 @@ fn pager_a_used_range_can_be_reserved_again_and_gives_its_tables_back() {
     }
 }
 
+/// Leaves `count` empty leaf tables, 2 MiB apart from `address`, in the
+/// child, by ordinary mappings that are then removed.
+fn empty_tables(c: &mut Client, address: u64, count: u64) {
+    for n in 0..count {
+        let memory = c.rig.ok(c.p, call::ALLOCATE, [B, 1, 0, 0])[1];
+        let at = address + n * (512 * PAGE) as u64;
+        c.rig.ok(c.p, call::MAP_INTO, [c.child, memory, at, READ_WRITE]);
+        c.rig.ok(c.p, call::REVOKE, [memory, 0, 0, 0]);
+        c.delete(memory);
+    }
+}
+
+#[test]
+fn pager_empty_tables_from_ordinary_mappings_do_not_refuse_a_region() {
+    let address = USER_BASE as u64 + (1 << 30);
+    let mut c = Client::new();
+    empty_tables(&mut c, address, 12);
+    let before = c.tables();
+    let left = c.rig.left(c.budget);
+    let shots = c.rig.world.unmapped().len();
+    let args = [c.child, address, 12 * 512, READ_WRITE, NEVER, 0, 0, 0];
+    // It takes more than one hold, and frees tables between them.
+    c.rig.paused = true;
+    assert_eq!(c.rig.call8(c.p, call::REGION_CREATE, args), Outcome::Blocked);
+    let freed = before - c.tables();
+    assert!((1..=4).contains(&freed), "{freed}");
+    assert_eq!(c.rig.world.unmapped().len(), shots + 1);
+    c.rig.check();
+    c.rig.paused = false;
+    let made = c.rig.finish_work(c.p);
+    assert!(matches!(made, Outcome::Reply([status::OK, ..])), "{made:?}");
+    assert!(c.tables() < before - freed);
+    assert!(c.rig.left(c.budget) > left, "the tables are refunded");
+    c.rig.check();
+}
+
 #[test]
 fn pager_only_the_last_control_capability_takes_the_region() {
     let mut c = Client::new();
@@ -350,22 +386,11 @@ fn pager_one_call_maps_across_more_tables_than_one_hold_links() {
     c.rig.paused = true;
     assert_eq!(c.rig.call8(c.p, call::REGION_MAP, args), Outcome::Blocked);
     assert_eq!(c.tables(), before + 3, "one hold links three");
-    assert!(
-        c.rig.scheduler.global().domains[c.domain]
-            .as_ref()
-            .unwrap()
-            .space
-            .entry(across as usize)
-            .is_none()
-    );
+    assert!(!c.mapped(across));
     c.rig.check();
     c.rig.paused = false;
     assert_eq!(c.rig.step(c.p), Outcome::Reply(OK));
-    let global = c.rig.scheduler.global();
-    let space = &global.domains[c.domain].as_ref().unwrap().space;
-    assert!(space.entry(across as usize).is_some());
-    assert!(space.entry(across as usize + PAGE).is_some());
-    drop(global);
+    assert!(c.mapped(across) && c.mapped(across + PAGE as u64));
     c.rig.check();
 }
 
@@ -389,4 +414,401 @@ fn pager_a_run_the_budget_cannot_pay_for_leaves_nothing() {
     );
     assert_eq!(c.tables(), before);
     c.rig.check();
+}
+
+#[test]
+fn pager_a_domain_has_as_many_regions_as_its_budget_pays_for() {
+    let mut c = Client::new();
+    let at = |n: usize| USER_BASE + (1 << 30) + n * 2 * PAGE;
+    let mut made = Vec::new();
+    for n in 0..400 {
+        let kind = crate::mm::Kind::Data;
+        let region = c.rig.scheduler.create_region(c.domain, at(n), 1, kind, NEVER);
+        made.push(region.unwrap().object);
+    }
+    c.rig.check();
+    // With nothing left, the insertion that needs a frame says so and changes
+    // nothing.
+    while c.rig.left(c.budget) > 8 {
+        let pages = (c.rig.left(c.budget) - 8).div_ceil(2).min(512) as u64;
+        c.rig.ok(c.p, call::ALLOCATE, [B, pages, 0, 0]);
+    }
+    let refused = (400..1000).find_map(|n| {
+        let kind = crate::mm::Kind::Data;
+        match c.rig.scheduler.create_region(c.domain, at(n), 1, kind, NEVER) {
+            Ok(region) => {
+                made.push(region.object);
+                None
+            }
+            Err(refusal) => Some(refusal),
+        }
+    });
+    assert_eq!(refused, Some(crate::pager::Refusal::NoMemory));
+    c.rig.check();
+    for region in made {
+        assert!(c.rig.scheduler.remove_region(region));
+    }
+    c.rig.check();
+}
+
+/// `n` more regions, each attached to the endpoint in `slot`.
+fn attached(c: &mut Client, slot: u64, n: u64) -> Vec<u64> {
+    (0..n)
+        .map(|k| {
+            let at = BASE + (1 << 30) + k * PAGE as u64;
+            let Outcome::Reply([status::OK, region, _]) = c.create(at, 1) else {
+                panic!("create {k}");
+            };
+            let args = [region, c.a, abi::NO_SLOT, slot, k, 0, 0, 0];
+            assert_eq!(
+                c.rig.call8(c.p, call::REGION_ATTACH, args),
+                Outcome::Reply(OK)
+            );
+            region
+        })
+        .collect()
+}
+
+#[test]
+fn pager_deleting_the_last_receive_closes_the_pagers_a_batch_a_hold() {
+    let mut c = Client::new();
+    let endpoint = c.rig.object_in(c.p, EP).unwrap();
+    let refs = c.rig.scheduler.global().objects.references(endpoint);
+    let pagers = crate::scheduler::HANDLER_BATCH as u64 + 4;
+    let regions = attached(&mut c, EP, pagers);
+    c.rig.paused = true;
+    assert_eq!(c.rig.call(c.p, call::DELETE, [EP, 0, 0, 0]), Outcome::Blocked);
+    c.rig.check();
+    assert_eq!(
+        c.rig.scheduler.global().objects.references(endpoint),
+        refs + 4,
+        "one hold closes a batch"
+    );
+    // Closed already: nothing is attached to it meanwhile.
+    c.rig.paused = false;
+    assert_eq!(c.rig.step(c.p), Outcome::Reply(OK));
+    c.rig.check();
+    for region in regions {
+        c.delete(region);
+    }
+}
+
+#[test]
+fn pager_destroying_an_endpoint_takes_a_step_for_each_batch_of_pagers() {
+    let mut c = Client::new();
+    let budget = c.rig.ok(c.p, call::SPLIT, [B, 8, 0, 0])[1];
+    let endpoint = c
+        .rig
+        .ok(c.p, call::CREATE, [budget, abi::kind::ENDPOINT, 0, 0])[1];
+    let object = c.rig.object_in(c.p, endpoint).unwrap();
+    let batch = crate::scheduler::HANDLER_BATCH as u64;
+    let regions = attached(&mut c, endpoint, batch + 4);
+    c.rig.paused = true;
+    assert_eq!(
+        c.rig.call(c.p, call::DESTROY, [budget, 0, 0, 0]),
+        Outcome::Blocked
+    );
+    c.rig.check();
+    assert!(c.rig.exists(object), "pagers are left for the next step");
+    for _ in 0..8 {
+        if c.rig.step(c.p) != Outcome::Blocked {
+            break;
+        }
+        c.rig.check();
+    }
+    c.rig.paused = false;
+    assert!(!c.rig.exists(object));
+    c.rig.check();
+    for region in regions {
+        c.delete(region);
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Step {
+    Attach(usize, usize),
+    Handle(Option<usize>),
+    DeleteReceive(usize),
+    Destroy(usize),
+    Recreate(usize),
+}
+
+fn steps() -> impl proptest::strategy::Strategy<Value = Vec<Step>> {
+    use proptest::prelude::*;
+    let step = prop_oneof![
+        (0..3usize, 0..2usize).prop_map(|(r, e)| Step::Attach(r, e)),
+        prop::option::of(0..2usize).prop_map(Step::Handle),
+        (0..2usize).prop_map(Step::DeleteReceive),
+        (0..2usize).prop_map(Step::Destroy),
+        (0..3usize).prop_map(Step::Recreate),
+    ];
+    prop::collection::vec(step, 1..24)
+}
+
+proptest::proptest! {
+    #![proptest_config(proptest::prelude::ProptestConfig::with_cases(
+        if cfg!(miri) { 2 } else { 48 }
+    ))]
+
+    /// Handlers set, pagers attached and reattached, endpoints closed both
+    /// ways and regions replaced, against a model of who names what; the
+    /// kernel's counts, lists and rings are checked after every step.
+    #[test]
+    fn pager_handlers_and_pagers_agree_with_a_model(steps in steps()) {
+        let mut c = Client::new();
+        // Per endpoint: its budget, its slot and its object, while it is there.
+        let fresh = |c: &mut Client| {
+            let budget = c.rig.ok(c.p, call::SPLIT, [B, 8, 0, 0])[1];
+            let slot = c.rig.ok(c.p, call::CREATE, [budget, abi::kind::ENDPOINT, 0, 0])[1];
+            let object = c.rig.object_in(c.p, slot).unwrap();
+            (budget, slot, object)
+        };
+        let mut endpoints = [fresh(&mut c), fresh(&mut c)];
+        let region = |c: &mut Client, r: usize| {
+            let at = BASE + (1 << 30) + r as u64 * PAGE as u64;
+            let Outcome::Reply([status::OK, region, _]) = c.create(at, 1) else {
+                panic!("create");
+            };
+            region
+        };
+        let mut regions = [region(&mut c, 0), region(&mut c, 1), region(&mut c, 2)];
+        let mut pagers = [None::<usize>; 3];
+        let mut handler = None::<usize>;
+        for step in steps {
+            let mut replace = None;
+            match step {
+                Step::Attach(r, e) => {
+                    let args = [regions[r], c.a, abi::NO_SLOT, endpoints[e].1, 5, 0, 0, 0];
+                    let done = c.rig.call8(c.p, call::REGION_ATTACH, args);
+                    proptest::prop_assert_eq!(done, Outcome::Reply(OK));
+                    pagers[r] = Some(e);
+                }
+                Step::Handle(e) => {
+                    let slot = e.map_or(abi::NO_SLOT, |e| endpoints[e].1);
+                    c.rig.ok(c.p, call::FAULT_HANDLER, [c.child, slot, 0, 0]);
+                    handler = e;
+                }
+                // The capability is the only one that receives: pagers go,
+                // the handler stays, naming a closed endpoint.
+                Step::DeleteReceive(e) => {
+                    c.delete(endpoints[e].1);
+                    let kept = usize::from(handler == Some(e));
+                    let left = c.rig.scheduler.global().objects.references(endpoints[e].2);
+                    proptest::prop_assert_eq!(left, kept);
+                    c.rig.ok(c.p, call::DESTROY, [endpoints[e].0, 0, 0, 0]);
+                    replace = Some(e);
+                }
+                Step::Destroy(e) => {
+                    c.rig.ok(c.p, call::DESTROY, [endpoints[e].0, 0, 0, 0]);
+                    proptest::prop_assert!(!c.rig.exists(endpoints[e].2));
+                    c.delete(endpoints[e].1);
+                    replace = Some(e);
+                }
+                Step::Recreate(r) => {
+                    c.delete(regions[r]);
+                    regions[r] = region(&mut c, r);
+                    pagers[r] = None;
+                }
+            }
+            if let Some(e) = replace {
+                c.delete(endpoints[e].0);
+                endpoints[e] = fresh(&mut c);
+                pagers.iter_mut().for_each(|p| *p = p.filter(|&p| p != e));
+                handler = handler.filter(|&h| h != e);
+            }
+            for (e, &(_, _, object)) in endpoints.iter().enumerate() {
+                let named = pagers.iter().filter(|&&p| p == Some(e)).count()
+                    + usize::from(handler == Some(e));
+                let references = c.rig.scheduler.global().objects.references(object);
+                proptest::prop_assert_eq!(references, 1 + named, "endpoint {}", e);
+            }
+            c.rig.check();
+        }
+        c.rig.ok(c.p, call::DOMAIN_END, [c.child, 0, 0, 0]);
+        c.rig.check();
+        for (_, _, object) in endpoints {
+            let references = c.rig.scheduler.global().objects.references(object);
+            proptest::prop_assert_eq!(references, 1);
+        }
+    }
+}
+
+/// A region and a process that holds its capability.
+type Held = (usize, u64);
+
+/// `count` regions of one page each in `child`, whose capabilities are in the
+/// tables of as many processes as it takes: a table has few slots. Each
+/// holder has the endpoint in slot `EP` and the two sources after the domain.
+fn holders(c: &mut Client, sources: [u64; 2], count: usize) -> Vec<Held> {
+    let named = |c: &Client, slot| {
+        let object = c.rig.object_in(c.p, slot).unwrap();
+        (object, c.rig.rights_in(c.p, slot).unwrap())
+    };
+    let given = [EP, c.child, sources[0], sources[1]].map(|slot| named(c, slot));
+    let mut made = Vec::new();
+    let mut holder = None;
+    for i in 0..count {
+        if i % 24 == 0 {
+            let budget = c.rig.budget(64);
+            holder = Some(c.rig.spawn(&given, budget));
+        }
+        let p = holder.unwrap();
+        let at = BASE + (1 << 30) + (i * PAGE) as u64;
+        let args = [1, at, 1, READ_WRITE, NEVER, 0, 0, 0];
+        match c.rig.call8(p, call::REGION_CREATE, args) {
+            Outcome::Reply([status::OK, region, _]) => made.push((p, region)),
+            other => panic!("create: {other:?}"),
+        }
+    }
+    made
+}
+
+fn attach_from(c: &mut Client, (p, region): Held, source: u64) -> Outcome {
+    let args = [region, source, abi::NO_SLOT, EP, 1, 0, 0, 0];
+    c.rig.call8(p, call::REGION_ATTACH, args)
+}
+
+#[test]
+#[cfg_attr(miri, ignore = "attaches hundreds of regions")]
+fn pager_attached_regions_have_a_ceiling_a_domain() {
+    const MAX: usize = abi::region::MAX_ATTACHED;
+    // The slots of the two sources in a holder's table.
+    const A: u64 = 2;
+    const OTHER: u64 = 3;
+    let mut c = Client::new();
+    // A source whose memory can be ended under every holder of it.
+    let paid = c.rig.ok(c.p, call::SPLIT, [B, 8, 0, 0])[1];
+    let a = c.rig.ok(c.p, call::ALLOCATE, [paid, 2, 0, 0])[1];
+    let b = c.b;
+    let regions = holders(&mut c, [a, b], MAX + 1);
+    // Another domain, with a budget of its own.
+    let budget = c.rig.ok(c.p, call::SPLIT, [B, 64, 0, 0])[1];
+    let other = c.rig.ok(c.p, call::DOMAIN_CREATE, [budget, 0, 0, 0])[1];
+    let args = [other, BASE, 1, READ_WRITE, NEVER, 0, 0, 0];
+    let theirs = match c.rig.call8(c.p, call::REGION_CREATE, args) {
+        Outcome::Reply([status::OK, region, _]) => (c.p, region),
+        made => panic!("create: {made:?}"),
+    };
+
+    // A failed attach takes no place: no memory for it, then a bad endpoint.
+    // All that is left of the budget, split off.
+    let id = c.rig.object_in(c.p, budget).unwrap();
+    let left = c.rig.scheduler.global().objects.left(id) as u64;
+    let rest = c.rig.ok(c.p, call::SPLIT, [budget, left, 0, 0])[1];
+    assert_eq!(c.rig.scheduler.global().objects.left(id), 0);
+    assert_eq!(attach_from(&mut c, theirs, b), failed(status::NO_MEMORY));
+    c.rig.check();
+    c.rig.ok(c.p, call::DESTROY, [rest, 0, 0, 0]);
+    for &region in &regions[..MAX - 1] {
+        assert_eq!(attach_from(&mut c, region, A), Outcome::Reply(OK));
+    }
+    let (p, last) = regions[MAX - 1];
+    let args = [last, A, abi::NO_SLOT, A, 1, 0, 0, 0];
+    let refused = c.rig.call8(p, call::REGION_ATTACH, args);
+    assert!(matches!(refused, Outcome::Reply([s, ..]) if s != status::OK));
+    assert_eq!(attach_from(&mut c, regions[MAX - 1], A), Outcome::Reply(OK));
+    c.rig.check();
+
+    // At the ceiling. One already attached may still be attached again, and
+    // another domain has its own count.
+    assert_eq!(attach_from(&mut c, regions[MAX], A), failed(status::FULL));
+    assert_eq!(attach_from(&mut c, regions[0], A), Outcome::Reply(OK));
+    assert_eq!(attach_from(&mut c, theirs, b), Outcome::Reply(OK));
+    c.rig.check();
+
+    // The end of a region gives its place back, to one and no more.
+    let (p, first) = regions[0];
+    c.rig.ok(p, call::DELETE, [first, 0, 0, 0]);
+    assert_eq!(attach_from(&mut c, regions[MAX], A), Outcome::Reply(OK));
+    c.rig.check();
+
+    // So does the end of the source, which detaches all that use it.
+    c.rig.ok(c.p, call::DESTROY, [paid, 0, 0, 0]);
+    c.rig.check();
+    for &region in &regions[1..] {
+        assert_eq!(attach_from(&mut c, region, OTHER), Outcome::Reply(OK));
+    }
+    c.rig.check();
+
+    // And the end of the domain.
+    c.rig.ok(c.p, call::DOMAIN_END, [c.child, 0, 0, 0]);
+    c.rig.check();
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Change {
+    Map(u64, u64, u64, u64),
+    Unmap(u64, u64),
+    DeleteSource(bool),
+    Reattach,
+}
+
+fn changes() -> impl proptest::strategy::Strategy<Value = Vec<Change>> {
+    use proptest::prelude::*;
+    // Pages at both ends of the region and of its leaf tables.
+    let page = prop_oneof![0..4u64, 510..514u64, 1020..1025u64];
+    let count = prop_oneof![0..4u64, 511..514u64, Just(1024u64)];
+    let change = prop_oneof![
+        6 => (page.clone(), 0..3u64, count.clone(), prop_oneof![Just(READ_ONLY), Just(READ_WRITE), Just(99u64)])
+            .prop_map(|(p, s, n, m)| Change::Map(p, s, n, m)),
+        4 => (page, count).prop_map(|(p, n)| Change::Unmap(p, n)),
+        1 => any::<bool>().prop_map(Change::DeleteSource),
+        2 => Just(Change::Reattach),
+    ];
+    prop::collection::vec(change, 1..16)
+}
+
+/// What the region calls in `changes` answered and left, with their shared form
+/// or their exclusive one.
+fn changed(changes: &[Change], shared: bool) -> (Vec<Outcome>, Vec<usize>, Vec<Option<Decoded>>) {
+    let mut c = Client::new();
+    c.rig.scheduler.set_shared_calls(shared);
+    c.a = c.rig.ok(c.p, call::ALLOCATE, [B, 512, 0, 0])[1];
+    c.attach();
+    let mut answers = Vec::new();
+    let mut counts = Vec::new();
+    let mut pages = Vec::new();
+    for change in changes {
+        let (number, args) = match *change {
+            Change::Map(page, source, count, mode) => (
+                call::REGION_MAP,
+                [c.region, page, source, 0, count, mode, 0, 0],
+            ),
+            Change::Unmap(page, count) => {
+                (call::REGION_UNMAP, [c.region, page, count, 0, 0, 0, 0, 0])
+            }
+            Change::DeleteSource(first) => (
+                call::DELETE,
+                [if first { c.a } else { c.b }, 0, 0, 0, 0, 0, 0, 0],
+            ),
+            Change::Reattach => (call::REGION_ATTACH, [c.region, c.a, c.b, EP, 1, 0, 0, 0]),
+        };
+        let mut outcome = c.rig.call8(c.p, number, args);
+        while outcome == Outcome::Blocked {
+            outcome = c.rig.step(c.p);
+        }
+        answers.push(outcome);
+        c.rig.check();
+        counts.extend([
+            c.tables(),
+            c.rig.left(c.budget),
+            c.rig.frames_used(),
+            c.rig.pool_used(),
+        ]);
+        pages.extend([0, 1, 511, 512, 513, 1023].map(|page| c.page(page)));
+    }
+    (answers, counts, pages)
+}
+
+proptest::proptest! {
+    #![proptest_config(proptest::prelude::ProptestConfig::with_cases(
+        if cfg!(miri) { 2 } else { 64 }
+    ))]
+
+    /// `REGION_MAP` and `REGION_UNMAP` with the world shared do what they do
+    /// with it exclusive.
+    #[test]
+    fn pager_shared_region_calls_do_what_exclusive_ones_do(changes in changes()) {
+        proptest::prop_assert_eq!(changed(&changes, true), changed(&changes, false));
+    }
 }

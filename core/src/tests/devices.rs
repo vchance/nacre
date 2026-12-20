@@ -111,9 +111,9 @@ impl World {
     }
 
     fn entry(&self, p: usize, address: u64) -> Option<crate::fake::Decoded> {
-        let global = self.rig.scheduler.global();
-        let domain = global.domains[self.rig.domain(p)].as_ref().expect("alive");
-        domain.space.entry(address as usize).map(decode)
+        let d = self.rig.domain(p);
+        let entry = self.rig.scheduler.inspect(d, |m| m.space.entry(address as usize).map(decode));
+        entry.expect("alive")
     }
 }
 
@@ -434,7 +434,7 @@ fn the_last_capability_to_device_memory_with_many_mappings_goes_in_steps() {
         holds += 1;
         let gone = left - used(&w);
         assert!(gone <= UNMAP_BATCH, "a hold removed {gone} mappings");
-        assert_eq!(w.rig.world.unmapped().len() - shot, gone);
+        assert_eq!(w.rig.world.unmapped().len() - shot, usize::from(gone != 0));
         if outcome != Outcome::Blocked {
             assert_eq!(outcome, Outcome::Reply(OK));
             break;

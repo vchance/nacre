@@ -8,6 +8,15 @@ specifies the next stage. Nothing here has been measured. Fault-path locking is
 being designed separately (`docs/design-fault-locking.md`); where this note
 depends on it, it says so and does not choose locks.
 
+Built 2026-12-19: 3.1, 3.2, 3.4 and section 5's region index. 3.3 waits for
+the fault-locking design (owner). Where the code differs from the text below:
+the rings' heads and links are tables in `Global`, by endpoint slot and by
+place, not fields of the object and of what holds the capability; there is a
+ring for handlers and one for pagers; an attachment's list is headed in
+`Object::Region`; the count of `CONTROL` capabilities is in the object's
+entry with the other; and pager places are one pool of 1 024, of which one
+domain may hold 128 (`abi::region::MAX_ATTACHED`, owner 2026-12-19).
+
 ## 1. limits.md against the code
 
 | Stage | limits.md says | Code says |

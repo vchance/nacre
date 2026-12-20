@@ -17,6 +17,8 @@
 //! | a new endpoint, notification or reply's slot, and its count of receivers | an atomic bitmap claims the slot; the slot is nobody's until the capability is in the table | the IPC path, which reaches a slot through a capability; exclusive `DELETE`s, which are kept out |
 //! | the thread's `making` | its own lock | the thread's core, and exclusive cancellations |
 //! | the thread's `work` and the `working` bit | the thread's lock; an atomic | read by the core of the thread |
+//! | a domain's address space, regions, charge and its attachments' bindings (`REGION_MAP`, `REGION_UNMAP`, a region fault) | the domain's memory lock (`memory`) | other shared holders; exclusive ones take it too |
+//! | the thread's wait for a pager, the list it is on, its `faulted` bit (a region fault) | the thread's, the list's (`waiters`) and the IPC objects' locks; an atomic | a retry on the IPC path, which takes the replier's table and never the world |
 //! | capability ids | the core's own counter | nobody |
 //!
 //! None of these is read by the IPC path without capabilities, which holds
@@ -91,9 +93,11 @@ impl<'a, H: Host> Hold<'a, H> {
 }
 
 impl<H: Host> Scheduler<H> {
-    /// Turns the shared form of `ALLOCATE`, `CREATE` and `SPLIT` off, so that
-    /// they run under the world lock exclusively and every table, as before
-    /// stage 3, or on again. For tests that run both and compare.
+    /// Turns the shared form of `ALLOCATE`, `CREATE`, `SPLIT`, the range
+    /// calls, `REGION_MAP`, `REGION_UNMAP`, a region fault and a pager's
+    /// retry off, so that they run under the world lock exclusively and every
+    /// table, as they once did, or on again. For tests that run both and
+    /// compare.
     pub fn set_shared_calls(&self, enabled: bool) {
         self.shared_calls.store(enabled, Relaxed);
     }
@@ -165,6 +169,7 @@ impl<H: Host> Scheduler<H> {
         capability: Capability,
     ) -> Result<(), u64> {
         table.insert_at(slot, capability).map_err(status_of)?;
+        g.count_capability(&capability);
         g.tree.insert_root(slot_place(d, slot));
         Ok(())
     }

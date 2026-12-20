@@ -569,6 +569,38 @@ pub mod call {
     pub const REGION_UNMAP: u64 = 64;
 }
 
+/// Not part of the ABI: the one call that only a kernel built to measure (its
+/// `bench` feature) answers. Its first argument says what is asked.
+pub mod bench {
+    pub const CALL: u64 = 0xbe4c_0000;
+    /// Print the lock and shootdown totals so far.
+    pub const MARK: u64 = 0;
+    /// (on): switch off the shootdown accounting on returns to a loaded domain.
+    pub const ENTER_OFF: u64 = 1;
+    /// (pages): time TLB invalidations of that many pages (AArch64).
+    pub const TLBI: u64 = 2;
+    /// (case | cores << 8 | round << 16, rate, p50, p99, late, worst, trip):
+    /// keep what a run measured, for the report a PC shows and saves.
+    pub const RECORD: u64 = 3;
+    /// Every case ran.
+    pub const DONE: u64 = 4;
+    /// (index, value): a figure of the PC's probe, core 0's.
+    pub const PROBE: u64 = 5;
+    /// The cases' names, by the number `RECORD` gives.
+    pub const CASES: [&str; 10] = [
+        "spin-own",
+        "null-own",
+        "null-shared",
+        "null-own-off",
+        "null-shared-off",
+        "pagein",
+        "unmap-1",
+        "unmap-16",
+        "unmap-512",
+        "delete-16",
+    ];
+}
+
 /// PCI functions and DMA: `call::PCI_INFO` to `call::DMA_PHYSICAL`
 /// (`docs/iommu.md`).
 pub mod dma {
@@ -839,6 +871,13 @@ pub mod kind {
     pub const REPLY: u64 = 2;
     /// A scheduling context (`call::CONTEXT_SET`), with `rights::CONTROL`.
     pub const CONTEXT: u64 = 3;
+}
+
+/// Limits of demand-paged regions.
+pub mod region {
+    /// How many regions of one domain can have a pager attached at once:
+    /// `REGION_ATTACH` of one more answers `status::FULL`.
+    pub const MAX_ATTACHED: usize = 128;
 }
 
 /// Limits of budgets.

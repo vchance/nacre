@@ -1181,7 +1181,7 @@ impl Host for LoomHost {
         fn output(_: &[u8]) {}
         fn log(_: core::fmt::Arguments) {}
         fn deactivate_paging() {}
-        fn unmapped(_: usize, _: Option<usize>) {}
+        fn unmapped(_: usize, _: Option<usize>, _: usize) {}
         fn started(_: usize) {}
         fn now() -> u64 {
             now()
@@ -2589,7 +2589,7 @@ fn loom_the_steps_of_a_delete_racing_a_destroy_of_the_memorys_budget() {
         for k in 0..2 {
             made(&s, m, call::MAP, [memory, at + k * 4096, 0, 0]);
         }
-        let tables = s.global().domains[d].as_ref().unwrap().charged;
+        let tables = s.inspect(d, |m| m.charged).unwrap();
         let deleter = {
             let s = s.clone();
             spawn_big(move || syscall(&s, t, 1, call::DELETE, args([memory, 0, 0, 0])))
@@ -2605,7 +2605,7 @@ fn loom_the_steps_of_a_delete_racing_a_destroy_of_the_memorys_budget() {
         // The budget has all of it back but the tables the mappings needed,
         // which stay the domain's, and the dead capability to the sub-budget
         // costs nothing.
-        let kept = s.global().domains[d].as_ref().unwrap().charged;
+        let kept = s.inspect(d, |m| m.charged).unwrap();
         assert!(kept <= tables);
         assert_eq!(s.global().objects.left(budget), left - (kept - 1));
     });
@@ -2866,7 +2866,7 @@ fn map_in_steps_against(into_child: bool, against: Against) {
         assert!(s.mappings(d).is_empty());
         assert_eq!(s.global().domains.iter().flatten().count(), 1);
         assert_eq!(s.freeing_frames(Some(budget)), 0);
-        let tables = s.global().domains[d].as_ref().unwrap().charged;
+        let tables = s.inspect(d, |m| m.charged).unwrap();
         let spent = left - s.global().objects.left(budget);
         assert!(spent <= tables + 1, "{spent} pages not back, {tables} of them tables");
     });
@@ -2946,7 +2946,7 @@ fn loom_the_steps_that_free_an_object_racing_a_map_into_of_it() {
         assert!(s.global().objects.get(object).is_none());
         assert_eq!(s.global().domains.iter().flatten().count(), 1);
         assert_eq!(s.freeing_frames(Some(budget)), 0);
-        let tables = s.global().domains[d].as_ref().unwrap().charged;
+        let tables = s.inspect(d, |m| m.charged).unwrap();
         let spent = left - s.global().objects.left(budget);
         assert!(spent <= tables + 1, "{spent} pages not back, {tables} of them tables");
     });
@@ -3260,6 +3260,81 @@ fn answer_against_domain_end(label: u32) {
         assert!(!s.alive(t));
         assert!(queued(t).len() <= 1);
         assert_eq!(s.global().domains.iter().flatten().count(), 2);
+        s.check_waits();
+    });
+}
+
+/// The budget that paid for a pager's endpoint is destroyed while the pager
+/// answers a region fault. Two regions name the endpoint and a step closes one
+/// (`HANDLER_BATCH` is 1 under loom), so the answer can come before, between
+/// or after them: it resumes the thread, or finds the wait gone, the fault
+/// fails, and the domain, which has no handler, ends. Either way no handler or
+/// pager is left naming the endpoint, and nothing waits.
+#[test]
+fn loom_the_end_of_an_endpoint_racing_the_answer_to_a_region_fault() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    check_big(move || {
+        assert_eq!(crate::scheduler::HANDLER_BATCH, 1, "the walk is cut");
+        let (s, budget, _) = world();
+        let reply = s.create_unowned(Object::reply());
+        let m = s.spawn_bare("m", &[], budget).unwrap();
+        let srv = s.spawn_bare("s", &[(reply, 0)], budget).unwrap();
+        RUNS.lock().unwrap().clear();
+        let b = crate::scheduler::BUDGET_SLOT as u64;
+        let base = crate::space::USER_BASE as u64;
+        let sub = made(&s, m, call::SPLIT, [b, 8, 0, 0]);
+        let endpoint = made(&s, m, call::CREATE, [sub, abi::kind::ENDPOINT, 0, 0]);
+        let dm = s.domain_of(m);
+        assert_eq!(s.give(dm, endpoint, s.domain_of(srv), rights::RECEIVE), 1);
+        let child = made(&s, m, call::DOMAIN_CREATE, [b, 0, 0, 0]);
+        let thread = made(&s, m, call::THREAD_CREATE, [b, child, 0, 0]);
+        let start = [thread, base + 0x40, base + 0x1000, 0];
+        assert!(matches!(syscall(&s, m, 0, call::THREAD_START, args(start)), Done::Ran([status::OK, ..])));
+        let t = RUNS.lock().unwrap().pop().expect("queued by the start").1;
+        assert!(s.admit(s.id(t), 1).is_some());
+        let source = made(&s, m, call::ALLOCATE, [b, 1, 0, 0]);
+        let at = base + (1 << 24);
+        for k in 0..2 {
+            let address = at + k * crate::mm::PAGE as u64;
+            let region = [child, address, 1, abi::access::READ_WRITE, NEVER, 0, 0, 0];
+            let Done::Ran([status::OK, region, ..]) = syscall(&s, m, 2, call::REGION_CREATE, region) else {
+                panic!("region create")
+            };
+            let attach = [region, source, crate::scheduler::NO_SLOT, endpoint, 1, 0, 0, 0];
+            let done = syscall(&s, m, 0, call::REGION_ATTACH, attach);
+            assert!(matches!(done, Done::Ran([status::OK, ..])), "{done:?}");
+        }
+        let context = FakeContext {
+            argument: at as usize,
+            ..FakeContext::default()
+        };
+        assert!(matches!(s.finish(s.id(t), context, Event::Fault("write"), 1), After::Stop));
+        assert!(s.park(s.id(t)).is_none());
+        let got = syscall(&s, srv, 1, call::RECEIVE, receive(1, 0, NEVER));
+        assert!(matches!(got, Done::Ran([status::OK, ..])), "{got:?}");
+        RUNS.lock().unwrap().clear();
+        let answer = {
+            let s = s.clone();
+            let resume = u64::from(abi::fault::reply::RESUME);
+            spawn_big(move || syscall(&s, srv, 1, call::REPLY, args([0, resume, NONE, 0])))
+        };
+        let destroyed = syscall(&s, m, 0, call::DESTROY, args([sub, 0, 0, 0]));
+        assert!(matches!(destroyed, Done::Ran([status::OK, ..])), "{destroyed:?}");
+        let answered = answer.join().unwrap();
+        free_endings(&s, 0);
+        match answered {
+            Done::Ran([status::OK, ..]) => assert!(s.alive(t), "resumed"),
+            Done::Ran([status::GONE, ..]) => {
+                // A core that still had the thread is interrupted, and finds
+                // it ended.
+                if s.alive(t) {
+                    assert!(!s.interrupted(s.id(t)));
+                }
+                assert!(!s.alive(t), "nobody handles its fault");
+            }
+            other => panic!("{other:?}"),
+        }
+        free_endings(&s, 0);
         s.check_waits();
     });
 }
@@ -4069,4 +4144,409 @@ fn pager_race(p: crate::ipc::Parcel, expected: crate::pager::Outcome) {
         };
         assert_eq!(guard.1, Some(winner));
     });
+}
+
+/// A client domain with one thread `t`, held by core 1, and a region of
+/// `REGION_PAGES` pages that the pager `srv` serves. The pager's slot 0 is its
+/// reply object, slot 1 the endpoint.
+struct Paged {
+    s: Arc<Sched>,
+    m: usize,
+    srv: usize,
+    t: usize,
+    child: u64,
+    /// The manager's capability to the region, and the memory it is mapped from.
+    region: u64,
+    budget: ObjectId,
+    /// The manager's capability to the pager's endpoint.
+    endpoint: u64,
+}
+
+const REGION_AT: u64 = crate::space::USER_BASE as u64 + (1 << 24);
+const REGION_PAGES: u64 = 2;
+
+impl Paged {
+    fn new(deadline: u64) -> Paged {
+        let (s, budget, _) = world();
+        let reply = s.create_unowned(Object::reply());
+        // The manager can be a second receiver, for the models that need one.
+        let second = s.create_unowned(Object::reply());
+        let m = s.spawn_bare("m", &[(second, 0)], budget).unwrap();
+        let srv = s.spawn_bare("s", &[(reply, 0)], budget).unwrap();
+        RUNS.lock().unwrap().clear();
+        let b = crate::scheduler::BUDGET_SLOT as u64;
+        let base = crate::space::USER_BASE as u64;
+        let endpoint = made(&s, m, call::CREATE, [b, abi::kind::ENDPOINT, 0, 0]);
+        let dm = s.domain_of(m);
+        assert_eq!(s.give(dm, endpoint, s.domain_of(srv), rights::RECEIVE), 1);
+        let child = made(&s, m, call::DOMAIN_CREATE, [b, 0, 0, 0]);
+        let thread = made(&s, m, call::THREAD_CREATE, [b, child, 0, 0]);
+        let start = [thread, base + 0x40, base + 0x1000, 0];
+        assert!(matches!(syscall(&s, m, 0, call::THREAD_START, args(start)), Done::Ran([status::OK, ..])));
+        let t = RUNS.lock().unwrap().pop().expect("queued by the start").1;
+        assert!(s.admit(s.id(t), 1).is_some());
+        let source = made(&s, m, call::ALLOCATE, [b, 1, 0, 0]);
+        let region = [child, REGION_AT, REGION_PAGES, abi::access::READ_WRITE, deadline, 0, 0, 0];
+        let Done::Ran([status::OK, region, ..]) = syscall(&s, m, 2, call::REGION_CREATE, region) else {
+            panic!("region create")
+        };
+        let attach = [region, source, crate::scheduler::NO_SLOT, endpoint, 1, 0, 0, 0];
+        let done = syscall(&s, m, 0, call::REGION_ATTACH, attach);
+        assert!(matches!(done, Done::Ran([status::OK, ..])), "{done:?}");
+        Paged { s, m, srv, t, child, region, budget, endpoint }
+    }
+
+    /// Thread `t` faults writing page `page` of the region, on core 1, and is
+    /// stopped as the run loop does it.
+    fn fault(s: &Sched, t: usize, page: u64) {
+        Paged::fault_on(s, t, page, 1);
+    }
+
+    /// As `fault`, on core `core`, which holds it. True if `core` still holds
+    /// it after: it runs on, as it found the page mapped or was woken before
+    /// the core let it go.
+    fn fault_on(s: &Sched, t: usize, page: u64, core: usize) -> bool {
+        let context = FakeContext {
+            argument: (REGION_AT + page * crate::mm::PAGE as u64) as usize,
+            ..FakeContext::default()
+        };
+        CORE.with(|c| c.set(core));
+        match s.finish(s.id(t), context, Event::Fault("write"), core) {
+            // A retry may have queued it again already.
+            After::Stop => s.park(s.id(t)).is_some(),
+            After::Continue(_) => true,
+            other => panic!("{}", matches!(other, After::Work(..))),
+        }
+    }
+
+    /// A second thread of the client, held by core 0.
+    fn thread(&self) -> usize {
+        let b = crate::scheduler::BUDGET_SLOT as u64;
+        let base = crate::space::USER_BASE as u64;
+        let thread = made(&self.s, self.m, call::THREAD_CREATE, [b, self.child, 0, 0]);
+        let start = args([thread, base + 0x40, base + 0x1000, 0]);
+        let started = syscall(&self.s, self.m, 0, call::THREAD_START, start);
+        assert!(matches!(started, Done::Ran([status::OK, ..])), "{started:?}");
+        let t = RUNS.lock().unwrap().pop().expect("queued by the start").1;
+        assert!(self.s.admit(self.s.id(t), 0).is_some());
+        t
+    }
+
+    /// The pager waits for a message.
+    fn wait(&self) {
+        let got = syscall(&self.s, self.srv, 3, call::RECEIVE, receive(1, 0, NEVER));
+        assert!(matches!(got, Done::Blocked), "{got:?}");
+    }
+
+    fn receive(&self) {
+        let got = syscall(&self.s, self.srv, 3, call::RECEIVE, receive(1, 0, NEVER));
+        assert!(matches!(got, Done::Ran([status::OK, ..])), "{got:?}");
+    }
+
+    fn resume(s: &Sched, srv: usize) -> Done {
+        let resume = u64::from(abi::fault::reply::RESUME);
+        syscall(s, srv, 2, call::REPLY, args([0, resume, NONE, 0]))
+    }
+
+    /// The deadline the last fault armed, as the timer holds it.
+    fn armed() -> (usize, u64) {
+        let (_, t, epoch, _) = *DEADLINES.lock().unwrap().last().expect("armed");
+        (t, epoch)
+    }
+
+    /// The reply object serves again: nothing is bound to it, and the pager can
+    /// wait with it.
+    fn reply_is_reusable(&self) {
+        let done = syscall(&self.s, self.srv, 3, call::RECEIVE, receive(1, 0, NEVER));
+        assert!(matches!(done, Done::Blocked), "{done:?}");
+        self.s.check_waits();
+    }
+}
+
+/// A pager's retry, on the IPC path, against its deadline: exactly one of them
+/// ends the wait. The retry resumes the thread once and leaves no timer that
+/// could end its next wait; the deadline fails the fault, which ends the
+/// domain, and the retry finds nobody.
+#[test]
+fn loom_a_pager_retry_racing_its_deadline() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    check_big(|| {
+        let p = Paged::new(100);
+        Paged::fault(&p.s, p.t, 0);
+        p.receive();
+        let (t, epoch) = Paged::armed();
+        assert_eq!(t, p.t);
+        let id = p.s.id(p.t);
+        RUNS.lock().unwrap().clear();
+        let answer = {
+            let (s, srv) = (p.s.clone(), p.srv);
+            spawn_big(move || Paged::resume(&s, srv))
+        };
+        machine::advance(200);
+        CORE.with(|c| c.set(0));
+        p.s.timeout(id, epoch);
+        let answered = answer.join().unwrap();
+        free_endings(&p.s, 0);
+        match answered {
+            Done::Ran([status::OK, ..]) => {
+                assert!(p.s.alive(p.t), "resumed");
+                assert_eq!(p.s.state(p.t), State::Ready);
+                assert_eq!(queued(p.t).len(), 1, "resumed once");
+                p.s.check_waits();
+                // It faults again; the old timer does nothing to the new wait.
+                p.reply_is_reusable();
+                assert!(p.s.admit(p.s.id(p.t), 1).is_some());
+                Paged::fault(&p.s, p.t, 1);
+                p.s.timeout(id, epoch);
+                assert!(p.s.alive(p.t), "a stale timer");
+                assert!(matches!(p.s.state(p.t), State::Calling(_)), "{:?}", p.s.state(p.t));
+                p.s.check_waits();
+            }
+            Done::Ran([status::GONE, ..]) => {
+                assert!(!p.s.alive(p.t), "no handler for a failed page");
+                p.reply_is_reusable();
+            }
+            other => panic!("{other:?}"),
+        }
+    });
+}
+
+/// A pager's retry, on the IPC path, against the exclusive end of the client's
+/// domain: the thread ends either way, is queued at most once, and the reply
+/// object serves again.
+#[test]
+fn loom_a_pager_retry_racing_the_end_of_the_client() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    check_big(|| {
+        let p = Paged::new(NEVER);
+        Paged::fault(&p.s, p.t, 0);
+        p.receive();
+        RUNS.lock().unwrap().clear();
+        let answer = {
+            let (s, srv) = (p.s.clone(), p.srv);
+            spawn_big(move || Paged::resume(&s, srv))
+        };
+        let ended = syscall(&p.s, p.m, 0, call::DOMAIN_END, args([p.child, 0, 0, 0]));
+        assert!(matches!(ended, Done::Ran([status::OK, ..])), "{ended:?}");
+        let answered = answer.join().unwrap();
+        assert!(matches!(answered, Done::Ran([status::OK | status::GONE, ..])), "{answered:?}");
+        if p.s.alive(p.t) {
+            assert!(!p.s.interrupted(p.s.id(p.t)));
+        }
+        assert!(!p.s.alive(p.t));
+        assert!(queued(p.t).len() <= 1);
+        free_endings(&p.s, 0);
+        p.reply_is_reusable();
+    });
+}
+
+/// `REGION_MAP` into a client by its pager's manager and `ALLOCATE` by the
+/// pager, both holding the world shared and charging one budget: each page is
+/// charged once, to the frames taken.
+#[test]
+fn loom_a_region_map_racing_an_allocation_on_one_budget() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    check_big(|| {
+        let p = Paged::new(NEVER);
+        let left = |s: &Sched| {
+            s.global()
+                .objects
+                .get(p.budget)
+                .and_then(Object::account)
+                .unwrap()
+                .left
+        };
+        let dc = p.s.domain_of(p.t);
+        let charged = |s: &Sched| s.inspect(dc, |m| m.charged).unwrap();
+        let before = (left(&p.s), charged(&p.s));
+        let allocate = {
+            let (s, srv) = (p.s.clone(), p.srv);
+            let b = crate::scheduler::BUDGET_SLOT as u64;
+            spawn_big(move || syscall(&s, srv, 1, call::ALLOCATE, args([b, 1, 0, 0])))
+        };
+        let map = [p.region, 0, 0, 0, 1, abi::access::READ_ONLY, 0, 0];
+        let mapped = syscall(&p.s, p.m, 2, call::REGION_MAP, map);
+        assert!(matches!(mapped, Done::Ran([status::OK, ..])), "{mapped:?}");
+        let allocated = allocate.join().unwrap();
+        assert!(
+            matches!(allocated, Done::Ran([status::OK, ..])),
+            "{allocated:?}"
+        );
+        let tables = charged(&p.s) - before.1;
+        // The tables, the page, and the frame the pager's table grows by for
+        // the capability to it.
+        assert_eq!((tables, before.0 - left(&p.s)), (3, tables + 2));
+        p.s.check_waits();
+    });
+}
+
+/// Two `REGION_MAP`s into one domain, of neighbouring pages, both holding the
+/// world shared: the domain's memory lock takes them one at a time, and the
+/// tables they share are linked and charged once.
+#[test]
+fn loom_two_region_maps_into_one_domain() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    check_big(|| {
+        let p = Paged::new(NEVER);
+        let dm = p.s.domain_of(p.m);
+        let slot = p.s.give(dm, p.region, p.s.domain_of(p.srv), rights::ALL);
+        // The pager needs a source of its own: it maps the manager's.
+        let map = move |s: &Sched, who: usize, core: usize, region: u64, page: u64| {
+            let map = [region, page, 0, 0, 1, abi::access::READ_ONLY, 0, 0];
+            let done = syscall(s, who, core, call::REGION_MAP, map);
+            assert!(matches!(done, Done::Ran([status::OK, ..])), "{done:?}");
+        };
+        let dc = p.s.domain_of(p.t);
+        let charged = |s: &Sched| {
+            s.inspect(dc, |m| (m.charged, m.space.table_count()))
+                .unwrap()
+        };
+        let before = charged(&p.s);
+        let other = {
+            let (s, srv) = (p.s.clone(), p.srv);
+            spawn_big(move || map(&s, srv, 1, slot, 1))
+        };
+        map(&p.s, p.m, 2, p.region, 0);
+        other.join().unwrap();
+        let after = charged(&p.s);
+        assert_eq!(after.0 - before.0, after.1 - before.1);
+        assert_eq!(after.1 - before.1, 3, "three levels, once");
+        p.s.check_waits();
+    });
+}
+
+/// Two threads of a client that could answer for its own pager's endpoint fault
+/// at once, with a receiver waiting for each: the last of them to wait for no
+/// handler must not fault with the world shared, so that the search for stuck
+/// faults runs.
+#[test]
+fn loom_two_sibling_faults_in_a_domain_that_receives() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    check_big(|| {
+        let p = Paged::new(NEVER);
+        let other = p.thread();
+        let dm = p.s.domain_of(p.m);
+        p.s.give(dm, p.endpoint, p.s.domain_of(p.t), rights::RECEIVE);
+        p.wait();
+        // Slot 0 of the manager is its reply object.
+        let got = syscall(&p.s, p.m, 2, call::RECEIVE, receive(p.endpoint, 0, NEVER));
+        assert!(matches!(got, Done::Blocked), "{got:?}");
+        let faulted = {
+            let (s, t) = (p.s.clone(), other);
+            spawn_big(move || Paged::fault_on(&s, t, 1, 0))
+        };
+        Paged::fault(&p.s, p.t, 0);
+        faulted.join().unwrap();
+        let why = crate::metrics::RegionFallback::LastThread;
+        assert_eq!(p.s.metrics().region_fallbacks(why), 1);
+        assert!(p.s.alive(p.t) && p.s.alive(other), "both are answerable");
+        p.s.check_waits();
+    });
+}
+
+/// A region fault against its pager's manager mapping the page, both with the
+/// world shared: the thread runs on, or the pager is told and its retry resumes
+/// it.
+#[test]
+fn loom_a_region_fault_racing_the_map_of_its_page() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    check_big(|| {
+        let p = Paged::new(NEVER);
+        p.wait();
+        let faulted = {
+            let (s, t) = (p.s.clone(), p.t);
+            spawn_big(move || Paged::fault(&s, t, 0))
+        };
+        let map = [p.region, 0, 0, 0, 1, abi::access::READ_WRITE, 0, 0];
+        let mapped = syscall(&p.s, p.m, 2, call::REGION_MAP, map);
+        assert!(matches!(mapped, Done::Ran([status::OK, ..])), "{mapped:?}");
+        faulted.join().unwrap();
+        if matches!(p.s.state(p.t), State::Calling(_)) {
+            let done = Paged::resume(&p.s, p.srv);
+            assert!(matches!(done, Done::Ran([status::OK, ..])), "{done:?}");
+        }
+        assert!(matches!(p.s.state(p.t), State::Ready), "{:?}", p.s.state(p.t));
+        p.s.check_waits();
+    });
+}
+
+/// A region fault delivered with the world shared, against the pager's retry on
+/// another core: the deadline is armed with the wait, so nothing of it is left
+/// to end the thread's next one.
+#[test]
+fn loom_a_shared_delivery_racing_the_pager_retry() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    check_big(|| {
+        let p = Paged::new(100);
+        p.wait();
+        let answer = {
+            let (s, srv) = (p.s.clone(), p.srv);
+            spawn_big(move || {
+                // Until the fault is handed to it, bound to its reply object.
+                while s.state(srv) != State::Ready {
+                    thread::yield_now();
+                }
+                let done = Paged::resume(&s, srv);
+                assert!(matches!(done, Done::Ran([status::OK, ..])), "{done:?}");
+            })
+        };
+        let held = Paged::fault_on(&p.s, p.t, 0, 1);
+        answer.join().unwrap();
+        let (t, epoch) = Paged::armed();
+        assert_eq!(t, p.t);
+        assert_eq!(p.s.state(p.t), State::Ready);
+        assert!(!p.s.has_deadlines(), "no timer left on a running thread");
+        p.s.check_waits();
+        assert!(held || p.s.admit(p.s.id(p.t), 1).is_some());
+        p.reply_is_reusable();
+        Paged::fault(&p.s, p.t, 1);
+        machine::advance(200);
+        p.s.timeout(p.s.id(p.t), epoch);
+        assert!(p.s.alive(p.t), "a stale timer");
+        p.s.check_waits();
+    });
+}
+
+/// A region fault, with the world shared, against the exclusive removal of its
+/// region or of its pager's endpoint: the fault is delivered and then
+/// cancelled, or finds nothing to deliver to. Either way the thread ends, on no
+/// list, and nothing waits.
+fn region_fault_against_removal(close: bool) {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    check_big(move || {
+        let p = Paged::new(NEVER);
+        p.wait();
+        let faulted = {
+            let (s, t) = (p.s.clone(), p.t);
+            spawn_big(move || Paged::fault(&s, t, 0))
+        };
+        let removed = |number, slot| {
+            let done = syscall(&p.s, p.m, 2, number, args([slot, 0, 0, 0]));
+            assert!(matches!(done, Done::Ran([status::OK, ..])), "{done:?}");
+        };
+        if close {
+            removed(call::REVOKE, p.endpoint);
+            removed(call::DELETE, p.endpoint);
+        } else {
+            removed(call::DELETE, p.region);
+        }
+        faulted.join().unwrap();
+        free_endings(&p.s, 0);
+        assert!(!p.s.alive(p.t), "nobody handles its fault");
+        // Delivered and cancelled, the pager's wait is over; else it goes on.
+        if !close && p.s.state(p.srv) == State::Ready {
+            p.reply_is_reusable();
+        }
+        p.s.check_waits();
+    });
+}
+
+#[test]
+fn loom_a_region_fault_racing_the_close_of_its_endpoint() {
+    region_fault_against_removal(true);
+}
+
+#[test]
+fn loom_a_region_fault_racing_the_removal_of_its_region() {
+    region_fault_against_removal(false);
 }

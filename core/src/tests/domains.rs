@@ -107,8 +107,7 @@ impl Parent {
 
     /// The leaf entry at `address` in the domain in slot `e`.
     fn page(&self, e: usize, address: u64) -> Option<Decoded> {
-        let global = self.rig.scheduler.global();
-        let mut table = global.domains[e].as_ref()?.space.root();
+        let mut table = self.rig.scheduler.inspect(e, |m| m.space.root())?;
         let mut entry = 0;
         for depth in 0..4 {
             // SAFETY: a page table of a live domain's space, in the fake
@@ -142,10 +141,8 @@ impl Parent {
     }
 
     fn read(&self, e: usize, address: u64, out: &mut [u8]) -> bool {
-        let global = self.rig.scheduler.global();
-        global.domains[e]
-            .as_ref()
-            .is_some_and(|state| state.space.read(address as usize, out))
+        let read = self.rig.scheduler.inspect(e, |m| m.space.read(address as usize, out));
+        read.unwrap_or(false)
     }
 }
 
@@ -459,6 +456,26 @@ fn a_child_keeps_its_memory_when_its_parent_exits() {
     let mut out = [0; 4];
     assert!(t.read(e, DATA, &mut out));
     assert_eq!(&out, b"stay");
+}
+
+/// However many mappings a hold removes from a domain, it makes one
+/// shootdown, and makes it before it frees what they mapped.
+#[test]
+fn a_hold_shoots_a_domain_down_once_and_before_it_frees() {
+    let mut t = parent();
+    let p = t.p;
+    let memory = t.allocate(1);
+    for n in 0..3 {
+        t.rig.ok(p, call::MAP, [memory, DATA + n * 4096, 0, 0]);
+    }
+    let shots = t.rig.world.unmapped().len();
+    let free = t.rig.world.free_count();
+    // The only capability: the mappings go, and then the memory.
+    t.rig.ok(p, call::DELETE, [memory, 0, 0, 0]);
+    assert_eq!(t.rig.world.unmapped().len(), shots + 1);
+    assert_eq!(t.rig.world.free_count(), free + 1);
+    assert_eq!(t.rig.world.free_at_unmaps().last(), Some(&free), "freed before the shootdown");
+    t.rig.check();
 }
 
 /// There is no unmap call: the loader copies through a derived capability and

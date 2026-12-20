@@ -31,8 +31,12 @@ mod programs {
     pub const ROOT: &[u8] = program!("root");
     /// The one program of a kernel built to measure (docs/locking.md): the
     /// root task runs it alone.
-    #[cfg(feature = "scale")]
+    #[cfg(all(feature = "scale", not(feature = "bench")))]
     pub const IMAGES: [(&str, &[u8]); 1] = [("scale", program!("scale"))];
+    /// The second entry is no program: it tells the root task to have `scale`
+    /// measure.
+    #[cfg(feature = "bench")]
+    pub const IMAGES: [(&str, &[u8]); 2] = [("scale", program!("scale")), ("bench", b"1")];
     /// The virtio-blk driver and the storage manager (docs/storage.md). The
     /// test kernel's seventeen images stay as they are.
     #[cfg(all(feature = "block", not(any(feature = "shell", feature = "scale"))))]
@@ -120,6 +124,8 @@ pub fn kmain() -> ! {
     // Each core takes frames from a part of memory of its own.
     frames::set_cursors(cores);
 
+    #[cfg(all(feature = "bench", target_arch = "x86_64"))]
+    arch::laptop::before(cores);
     let before = frames::free_count();
     let kernel_before = frames::KERNEL.free_count();
     start_root(&SCHEDULER);
@@ -128,6 +134,9 @@ pub fn kmain() -> ! {
     while FINISHED.load(Acquire) < cores - 1 {
         core::hint::spin_loop();
     }
+    // Saves the report and shows it, and restarts when asked to.
+    #[cfg(all(feature = "bench", target_arch = "x86_64"))]
+    arch::laptop::finish();
     let metrics = SCHEDULER.metrics();
     if metrics.budgets_destroyed() != 0 {
         use nacre_core::metrics::Reclaimed::*;
@@ -238,6 +247,16 @@ fn report_lock(metrics: &Metrics) {
     let totals = metrics.budget_lock_totals();
     if totals.acquisitions != 0 {
         line("budget locks", "", &totals);
+    }
+    use nacre_core::metrics::RegionFallback::*;
+    for why in [Ending, Refused, LastThread, Closed, NoReceiver] {
+        let faults = metrics.region_fallbacks(why);
+        if faults != 0 {
+            let _ = writeln!(
+                arch::Console,
+                "region faults sent the exclusive way, {why:?}: {faults}"
+            );
+        }
     }
 }
 

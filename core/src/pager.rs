@@ -1,6 +1,7 @@
 //! Region fault policy (docs/pager.md sections 4–6). Kept separate from
 //! supervisor replies, which can redirect or terminate the faulting task.
 pub mod binding;
+pub mod index;
 use crate::ipc::Parcel;
 use abi::fault::{access, reply};
 
@@ -85,8 +86,9 @@ mod tests {
 
 use crate::arch::Arch;
 use crate::cap::{ObjectId, Rights, rights};
+use crate::memory::DomainCell;
 use crate::mm::{Kind, PAGE};
-use crate::space::AddressSpace;
+use crate::space::{AddressSpace, USER_BASE, USER_END};
 
 /// Per-domain index. Keep the generational region object ID stable as
 /// entries move. The object owns its mapping record and ring links.
@@ -107,50 +109,48 @@ pub enum Refusal {
     NotPermitted,
     /// No changes made. Retry this many pages, then the remainder.
     SplitAt(usize),
+    /// The range takes more reads to check than one hold makes
+    /// (`AddressSpace::region_empty`).
+    Long,
     NoMemory,
     Gone,
 }
 
-/// The index fits in one budgeted page and needs no fault-time allocation.
-pub struct Regions {
-    entries: [Option<Region>; 64],
-    /// Stable endpoint derivation slots, independent of sorted address order.
-    pub(crate) places: [Option<ObjectId>; 64],
-    len: usize,
+/// A domain's regions: the index by address (`index`), and how many of them
+/// have a pager attached, each a frame of the domain's too.
+pub struct Regions<A: Arch> {
+    index: index::Tree<A>,
+    pub(crate) attached: usize,
 }
 
-const _: () = assert!(core::mem::size_of::<Regions>() <= PAGE);
-
-impl crate::frames::Blank for Regions {
-    const BLANK: Self = Self {
-        entries: [None; 64],
-        places: [None; 64],
-        len: 0,
-    };
-}
-
-impl Default for Regions {
+impl<A: Arch> Default for Regions<A> {
     fn default() -> Self {
-        <Self as crate::frames::Blank>::BLANK
+        Self::new()
     }
 }
 
-impl Regions {
+impl<A: Arch> Regions<A> {
+    pub const fn new() -> Self {
+        Regions {
+            index: index::Tree::new(),
+            attached: 0,
+        }
+    }
+
+    /// What the domain is charged for its regions, in frames.
     #[cfg(any(test, feature = "fake"))]
     pub(crate) fn frames(&self) -> usize {
-        1 + self.places.iter().flatten().count()
+        self.index.frames() + self.attached
     }
 
     pub fn is_empty(&self) -> bool {
-        self.len == 0
+        self.index.is_empty()
     }
 
-    fn before(&self, address: usize) -> usize {
-        self.entries[..self.len].partition_point(|r| r.unwrap().start <= address)
-    }
-
+    /// The region of `address`. Reads at most `index::HEIGHT` frames of the
+    /// index and allocates nothing.
     pub fn find(&self, address: usize) -> Option<Region> {
-        let r = self.entries[self.before(address).checked_sub(1)?]?;
+        let r = self.index.floor(address)?;
         ((address - r.start) / PAGE < r.pages).then_some(r)
     }
 
@@ -162,42 +162,41 @@ impl Regions {
         if self.find(start).is_some() {
             return Some(start);
         }
-        let next = self.entries.get(self.before(start)).copied().flatten()?;
-        (next.start < end).then_some(next.start)
+        self.index.above(start).filter(|&next| next < end)
     }
 
-    pub fn insert<A: Arch>(&mut self, space: &AddressSpace<A>, r: Region) -> Result<(), Refusal> {
+    /// Whether `r` may be inserted, and how many new frames that takes.
+    pub fn check(&self, space: &AddressSpace<A>, r: &Region) -> Result<usize, Refusal> {
         let end = r
             .pages
             .checked_mul(PAGE)
             .and_then(|n| r.start.checked_add(n))
             .ok_or(Refusal::Invalid)?;
+        if r.pages == 0 || r.start % PAGE != 0 || r.start < USER_BASE || end > USER_END {
+            return Err(Refusal::Invalid);
+        }
         if !matches!(r.ceiling, Kind::Data | Kind::ReadOnly | Kind::Code) {
             return Err(Refusal::Invalid);
         }
-        if self.len == self.entries.len() {
-            return Err(Refusal::Full);
-        }
-        let pos = self.before(r.start);
         if self.find(r.start).is_some()
-            || self.entries[pos].is_some_and(|next| next.start < end)
-            || !space.region_empty(r.start, end).ok_or(Refusal::Invalid)?
+            || self.index.above(r.start).is_some_and(|next| next < end)
+            || !space.region_empty(r.start, end).ok_or(Refusal::Long)?
         {
             return Err(Refusal::Occupied);
         }
-        self.entries.copy_within(pos..self.len, pos + 1);
-        self.entries[pos] = Some(r);
-        self.len += 1;
-        Ok(())
+        self.index.needs(r.start)
     }
 
-    pub fn remove(&mut self, start: usize) -> Option<Region> {
-        let pos = self.before(start).checked_sub(1)?;
-        let region = self.entries[pos].filter(|r| r.start == start)?;
-        self.entries.copy_within(pos + 1..self.len, pos);
-        self.len -= 1;
-        self.entries[self.len] = None;
-        Some(region)
+    /// Puts in a region that passed `check`. `NoMemory`, with nothing changed,
+    /// if the frames for it cannot be had.
+    pub fn insert(&mut self, r: Region) -> Result<(), Refusal> {
+        self.index.insert(r)
+    }
+
+    /// Takes out the region that starts at `start`, and says how many frames
+    /// of the index that let go of.
+    pub fn remove(&mut self, start: usize) -> Option<(Region, usize)> {
+        self.index.remove(start)
     }
 }
 
@@ -208,7 +207,11 @@ fn pager_regions_boundaries() {
     use crate::space::{USER_BASE, USER_END};
     let _world = World::new(64);
     let mut space = AddressSpace::<Fake>::new().unwrap();
-    let mut table = Regions::default();
+    let mut table = Regions::<Fake>::new();
+    let put = |table: &mut Regions<Fake>, space: &AddressSpace<Fake>, r: Region| {
+        table.check(space, &r)?;
+        table.insert(r)
+    };
     let first = Region {
         start: USER_BASE,
         pages: 2,
@@ -222,17 +225,12 @@ fn pager_regions_boundaries() {
         (USER_END, 1),
         (USER_BASE, usize::MAX),
     ] {
-        assert_eq!(
-            table.insert(
-                &space,
-                Region {
-                    start,
-                    pages,
-                    ..first
-                }
-            ),
-            Err(Refusal::Invalid)
-        );
+        let r = Region {
+            start,
+            pages,
+            ..first
+        };
+        assert_eq!(put(&mut table, &space, r), Err(Refusal::Invalid));
     }
     assert_eq!(
         space.region_empty(USER_BASE, USER_BASE + (64 << 30)),
@@ -241,7 +239,7 @@ fn pager_regions_boundaries() {
     space
         .map_shared(USER_BASE + PAGE, PAGE, Kind::Data)
         .unwrap();
-    assert_eq!(table.insert(&space, first), Err(Refusal::Occupied));
+    assert_eq!(put(&mut table, &space, first), Err(Refusal::Occupied));
     space.unmap(USER_BASE + PAGE);
     // Four retained but empty leaf tables cost more than the read limit.
     for n in 1..4 {
@@ -250,33 +248,28 @@ fn pager_regions_boundaries() {
         space.unmap(at);
     }
     assert_eq!(space.region_empty(USER_BASE, USER_BASE + 2048 * PAGE), None);
-    table.insert(&space, first).unwrap();
-    assert_eq!(
-        table.insert(
-            &space,
-            Region {
-                start: USER_BASE + PAGE,
-                ..first
-            }
-        ),
-        Err(Refusal::Occupied)
-    );
+    put(&mut table, &space, first).unwrap();
+    let inside = Region {
+        start: USER_BASE + PAGE,
+        ..first
+    };
+    assert_eq!(put(&mut table, &space, inside), Err(Refusal::Occupied));
     assert_eq!(table.find(USER_BASE + PAGE * 2 - 1), Some(first));
     assert_eq!(table.find(USER_BASE + PAGE * 2), None);
-    for n in (1..64).rev() {
-        table
-            .insert(
-                &space,
-                Region {
-                    start: USER_BASE + n * 2 * PAGE,
-                    object: ObjectId::new(n, 1),
-                    ..first
-                },
-            )
-            .unwrap();
+    // Past one frame of the index, and past the 64 there once were.
+    for n in (1..300).rev() {
+        let r = Region {
+            start: USER_BASE + n * 2 * PAGE,
+            object: ObjectId::new(n, 1),
+            ..first
+        };
+        put(&mut table, &space, r).unwrap();
     }
-    assert_eq!(table.insert(&space, first), Err(Refusal::Full));
-    assert_eq!(table.remove(USER_BASE), Some(first));
+    assert_eq!(table.remove(USER_BASE).map(|(r, _)| r), Some(first));
+    assert_eq!(
+        table.first_in(USER_BASE, USER_END),
+        Some(USER_BASE + 2 * PAGE)
+    );
     assert_eq!(table.find(USER_BASE), None);
     assert_eq!(
         table.find(USER_BASE + 2 * PAGE).unwrap().object,
@@ -302,6 +295,20 @@ impl Region {
             access::EXECUTE => self.ceiling == Kind::Code,
             _ => false,
         }
+    }
+
+    /// How many page tables a run of `count` pages from page `page` of the
+    /// region lacks; none for a run that `map_start` refuses.
+    pub(crate) fn lacking_tables<A: Arch>(
+        &self,
+        space: &AddressSpace<A>,
+        page: usize,
+        count: usize,
+    ) -> usize {
+        if count == 0 || count > 512 || page.checked_add(count).is_none_or(|end| end > self.pages) {
+            return 0;
+        }
+        space.lacking_tables(self.start + page * PAGE, count)
     }
 
     /// Validate both ranges before touching any page table. The caller
@@ -387,8 +394,14 @@ fn pager_both_bounds_and_both_permissions_apply() {
 }
 
 pub struct Attachment {
-    pub(crate) binding: binding::Binding,
+    /// The part that changes, under the memory lock of the region's domain.
+    pub(crate) state: DomainCell<AttachmentState>,
     pub(crate) links: [Option<crate::records::RecordId>; 2],
     pub(crate) place: usize,
+}
+
+pub struct AttachmentState {
+    pub(crate) binding: binding::Binding,
+    /// The range a `REGION_UNMAP` is part way through.
     pub(crate) unmap: Option<(usize, usize)>,
 }
