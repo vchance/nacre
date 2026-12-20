@@ -38,12 +38,17 @@ per-core rate against one core's (1.00 is perfect). One run of each image.
 
 - **Page-ins on several cores gained the most**: +30% at 4 cores and +69% at 6
   (106k to 179k a second). The shared fault path is what F1 to F5 were for.
-- **Unmapping and deleting did not change** beyond a few per cent, and do not
-  scale: one-page unmap reaches 0.20 of perfect scaling on 4 cores and 0.08 on
-  8; a delete 0.23 and 0.11. Each takes the exclusive hold and a shootdown, so
-  the locking stages could not help. This is the case for stage 5 (shootdown,
-  `review-2026-12-19.md`): the time per unmap at 8 cores is about 5.3 µs
-  against 2.8 µs on one.
+- **Unmapping and deleting did not change** beyond a few per cent. These
+  cases are not scaling tests: `unmap-N` and `delete-16` run one worker on core
+  0 while the other cores spin in threads of the target domain, so the
+  `Scaling` column (one core's rate divided by the core count) says nothing
+  about them. An earlier version of this note read it as "does not scale" and
+  called stage 5 justified on that ground; that reading was wrong. What the
+  rows do show is that each unmap waits for the other cores to acknowledge its
+  shootdown: the median rises by 0.96, 1.47 and 2.49 µs at 2, 4 and 8 cores,
+  and the wait measured in the same report grows by the same amount (about 260
+  ns for each core interrupted). The cost is the send and the wait, which stage
+  5 can reduce (`design-shootdown-send.md`, if built).
 - **Null system calls are unexplained.** On one core they went from 779k to
   1.04M a second (+34%), on 4 and 8 cores down 13 to 14% (7.9M to 6.9M).
   A null call takes no lock the fault work changed, and the pure spin case, which
