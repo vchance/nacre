@@ -1,10 +1,43 @@
 # Region faults and region calls off the exclusive world lock
 
-Status: **proposal**, 2026-12-19. Design only; nothing here is built. Answers
-the first point of phase 3 of `docs/review-2026-12-19.md`. It is a slice of
-stages 4 and 6 of `docs/locking.md` (section 13), taken in a different order;
-the owner decides whether to take it (section 9). Nothing below has been
-measured. Section 8 says which benefit is assumed.
+Status: **F0 to F5 built**, 2026-12-19; F6 not built. Sections 1 to 9 below are
+the design as proposed, before the code. It is a slice of stages 4 and 6 of
+`docs/locking.md` (section 13), taken in a different order. What it gains has
+not been measured after F4 and F5 (section 6).
+
+## 0. As built, where it differs
+
+The code had moved since the design (region waiter lists, endpoint rings, a
+B+tree region index, second holds in `REGION_CREATE` and `REGION_MAP`, batched
+shootdowns).
+
+- **The domain's memory is not moved out of `Global`.** It stays in
+  `DomainState`, in a `DomainCell` that opens only with a guard of
+  `Scheduler::memory_locks` (`core/src/memory.rs`, rank `DOMAIN`). The binding
+  and unmap cursor of an attachment are in another. There is no copy of
+  `ending`: it changes only with the world held exclusively.
+- **Waiter lists** (not in the design). A retry takes its thread off its
+  region's list, which was in the region object and `Global`. The heads are now
+  `Scheduler::waiters`, one lock a pager place (rank `WAITERS`, after a link and
+  before a thread), and the thread records its place.
+- **The retry** releases the reply object's hold on the caller before it clears
+  `pager`, so an expiry meanwhile cannot take the thread for an ordinary caller.
+- **`REGION_MAP` charges exactly the tables the run lacks**
+  (`Region::lacking_tables`), not 3 or 6, and refunds what a split run did not
+  use. Its later holds are shared too.
+- **F1's R1, R2 and N2** were already in the code. No fault counter is kept on
+  the pager-fault path, so there was nothing to make atomic there.
+- **Arming inside `deliver`** is also covered by the reply object's lock, which
+  is held across the wake: the model fails only if the deadline is armed after
+  that lock is let go.
+- **Fallbacks** are counted for faults in a region only:
+  `CoreCounters::region_fallbacks`, metrics layout 12.
+- **Not built:** the `DOMAIN` lock's per-class counters (section 6), the fuzzer
+  window of F4, and F6.
+- **Loom** (section 5): models 1 to 6 are in `core/src/loom_tests.rs`. A budget's
+  counts are plain atomics that loom does not interleave, so model 5 checks the
+  accounting, not the budget lock. Model 1 races the retry with the deadline and,
+  in a second model, with the end of the client.
 
 ## 1. The problem
 
