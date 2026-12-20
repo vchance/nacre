@@ -31,6 +31,9 @@ pub mod wiring {
     pub const CLOCK: u64 = 1;
     /// The client that is to be ended: where it says it is ready.
     pub const REPORT: u64 = 1;
+    /// In the test client only, a PAGE-only capability for a single file page.
+    pub const REGION: u64 = 1;
+    pub const REGION_AT: usize = 0x4000_a400_0000;
     /// What it says.
     pub const READY: u32 = 0x4649_4c45;
     /// The program's argument: which of the four it is.
@@ -525,5 +528,107 @@ impl Session {
         };
         self.drop_side();
         result
+    }
+}
+
+/// A session-owned demand map. Private edits reach the file only via
+/// explicit write-back. Dropping the map discards remaining private changes.
+pub struct DemandMapping<'a> {
+    session: &'a mut Session,
+    id: Option<u64>,
+    length: u64,
+    private: bool,
+}
+
+impl Session {
+    /// Reserve a file range without fetching its bytes. Use a live file
+    /// for private maps and a fixed handle from `open_at` otherwise.
+    pub fn demand_mapping(&mut self, file: u64, offset: u64, length: u64, private: bool)
+        -> Result<DemandMapping<'_>, Error>
+    {
+        if length == 0 || length % 4096 != 0 || offset % 4096 != 0 || offset.checked_add(length).is_none() {
+            return Err(Error::Status(status::INVALID));
+        }
+        let id = self.request(op::MAP, [file, u64::from(private), offset, length], &[])?[0];
+        Ok(DemandMapping { session: self, id: Some(id), length, private })
+    }
+}
+
+impl DemandMapping<'_> {
+    /// Read one map-relative page. Bytes beyond EOF in a partial page are zero.
+    pub fn page(&mut self, page: u64, into: &mut [u8; 4096]) -> Result<(), Error> {
+        if page >= self.length / 4096 {
+            return Err(Error::Status(status::INVALID));
+        }
+        let answer = self.session.request(op::MAP_PAGE, [self.id.unwrap(), 0, page * 4096, 0], &[])?;
+        if answer[0] != 4096 {
+            return Err(Error::Status(status::INVALID));
+        }
+        self.session.fetch(into)
+    }
+
+    /// Service a fixed-version read fault for a map occupying the region
+    /// from page zero. The caller sends the returned reply on success and
+    /// chooses a fault cause on error. Use a dedicated pager endpoint and
+    /// a distinct badge per live region.
+    ///
+    /// # Safety
+    /// `frame` must be an exclusive, writable view of page `source_page`
+    /// in the region's first source. The caller must leave that frame
+    /// immutable and allocated until the region entry has been unmapped
+    /// and its shootdown completed. Removing this file map does not revoke
+    /// pages already copied into the caller's own source.
+    pub unsafe fn serve_read(&mut self, message: &Message, badge: u64, region: u64,
+        source_page: u64, frame: &mut [u8; 4096]) -> Result<Message, Error>
+    {
+        let fault = crate::pager::Request::of(message).ok_or(Error::Status(status::INVALID))?;
+        if self.private || fault.badge != badge || fault.access != abi::fault::access::READ {
+            return Err(Error::Status(status::DENIED));
+        }
+        self.page(fault.page, frame)?;
+        crate::pager::map(region, fault.page, 0, source_page, 1, abi::access::READ_ONLY)
+            .map_err(Error::Call)?;
+        Ok(crate::pager::retry())
+    }
+
+    /// Change bytes within one private page. The offset is relative to the map.
+    pub fn store(&mut self, offset: u64, bytes: &[u8]) -> Result<(), Error> {
+        self.session.request(op::MAP_STORE, [self.id.unwrap(), 0, offset, bytes.len() as u64], bytes)?;
+        Ok(())
+    }
+
+    /// Commit dirty bytes in this map-relative range in one transaction.
+    /// Returns the byte count and the commit, if anything changed.
+    pub fn write_back(&mut self, offset: u64, length: u64, durable: bool)
+        -> Result<(u64, Option<Landed>), Error>
+    {
+        let words = self.session.request(Session::label(op::WRITE_BACK, durable),
+            [self.id.unwrap(), 0, offset, length], &[])?;
+        Ok((words[0], (words[0] != 0).then(|| Session::landed(words))))
+    }
+
+    /// Resident, dirty and locked page counts.
+    pub fn counts(&mut self) -> Result<[u64; 3], Error> {
+        let [resident, dirty, locked, _] =
+            self.session.request(op::MAP_STAT, [self.id.unwrap(), 0, 0, 0], &[])?;
+        Ok([resident, dirty, locked])
+    }
+
+    /// Release the service's copy and report errors to the caller.
+    pub fn release(mut self) -> Result<(), Error> {
+        self.finish()
+    }
+
+    fn finish(&mut self) -> Result<(), Error> {
+        if let Some(id) = self.id.take() {
+            self.session.request(op::UNMAP, [id, 0, 0, 0], &[])?;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for DemandMapping<'_> {
+    fn drop(&mut self) {
+        let _ = self.finish();
     }
 }

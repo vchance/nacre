@@ -124,6 +124,7 @@ pub mod lazy {
     /// Where it finds nothing at first, and root maps a page.
     pub const PAGE_AT: usize = 0x4000_a000_0000;
     /// Where nothing is ever mapped.
+    pub const REGION_AT: usize = PAGE_AT + 4096;
     pub const NOWHERE: usize = 0x4000_bad0_0000;
 }
 

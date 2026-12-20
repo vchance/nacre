@@ -706,6 +706,18 @@ impl<D: BlockDevice> Fs<D> {
         self.read_content(None, file, offset, length)
     }
 
+    /// Verified bytes for a pager fault. The pager must not expose this as
+    /// ordinary READ. Live handles supply private first-touch copies and
+    /// fixed handles follow the same withholding rules as eager mappings.
+    pub fn map_chunk(&mut self, file: &Handle, offset: u64, length: usize) -> Result<Vec<u8>, Error> {
+        file.file()?;
+        file.need(Rights::MAP)?;
+        if length > READ_MAX || offset.checked_add(length as u64).is_none() {
+            return Err(Error::InvalidArgument);
+        }
+        self.read_content(None, file, offset, length)
+    }
+
     fn read_content(
         &mut self,
         txn: Option<&mut Txn>,

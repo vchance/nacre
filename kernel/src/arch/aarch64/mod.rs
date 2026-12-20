@@ -173,7 +173,7 @@ pub use timer::{
     arm_timer, disarm_timer, idle, interrupt_core, now_ns, poll_interrupts,
     start as start_timer, ticks,
 };
-pub use user::{Context, run, sync_code};
+pub use user::{Context, clean_code, invalidate_code, run};
 
 /// The number of the core this runs on, from 0. Only after `start_cores`.
 pub fn core_id() -> usize {

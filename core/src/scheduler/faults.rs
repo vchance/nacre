@@ -31,6 +31,7 @@
 //! whenever something is taken away.
 
 use super::*;
+use crate::pager;
 
 /// What a fault handler is told: `abi::fault` says what the fields mean.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -66,10 +67,21 @@ impl fmt::Display for FaultReport {
 pub(super) enum Pending {
     /// Its handler, or the means to answer through it, went: deliver again.
     Redeliver,
+    PagerFailed(u64),
     /// End it.
     EndThread,
     /// End its domain.
     EndDomain,
+}
+
+/// Where a region fault goes.
+enum Route {
+    /// The entry already allows it: run the instruction again.
+    Retry,
+    /// To the region's pager, or failed as it would fail.
+    Pager,
+    /// The fault path any address takes.
+    Ordinary,
 }
 
 /// What an answer to a fault says.
@@ -111,11 +123,17 @@ impl<H: Host> Scheduler<H> {
         };
         let mut slow = self.lock_slow_for(Some(t), metrics::LOCK_FAULT);
         let mut locked = slow.view();
-        // A fault its domain said it recovers from is nobody else's affair.
-        if locked.recovered(t, &report) {
-            return Flow::Ran;
+        self.thread(t).fault_cause = 0;
+        match locked.route_pager(t, report, H::mapping_fault(&fault)) {
+            Route::Retry => return Flow::Ran,
+            Route::Pager => {}
+            Route::Ordinary => {
+                if locked.recovered(t, &report) {
+                    return Flow::Ran;
+                }
+                locked.raise(t, report, Some(&fault));
+            }
         }
-        locked.raise(t, report, Some(&fault));
         locked.settle();
         let thread = self.thread(t);
         if thread.is(id) && !thread.dying {
@@ -127,6 +145,122 @@ impl<H: Host> Scheduler<H> {
 }
 
 impl<H: Host> Locked<'_, '_, H> {
+    /// Only user memory faults take this path. The original report stays
+    /// with the client until a retry or a second, ordinary fault. `mapping`
+    /// says that an entry allowing the access would satisfy it.
+    fn route_pager(&mut self, t: usize, report: FaultReport, mapping: bool) -> Route {
+        if report.kind != abi::fault::kind::MEMORY {
+            return Route::Ordinary;
+        }
+        let s = self.s;
+        let d = s.thread(t).domain;
+        let address = report.address as usize;
+        let Some(region) = self.g.pager_region(d, address) else {
+            return Route::Ordinary;
+        };
+        // Above the ceiling no pager could ever satisfy it.
+        if !region.permits(report.access) {
+            return Route::Ordinary;
+        }
+        // Another thread's fault may have had the page mapped meanwhile.
+        if mapping && self.domain(d).space.allows(address, report.access) {
+            return Route::Retry;
+        }
+        let Some(delivery) = self.g.pager_delivery(d, address, report.access, H::now()) else {
+            s.thread(t).fault_cause = pager::GONE;
+            return Route::Ordinary;
+        };
+        {
+            let mut thread = s.thread(t);
+            thread.fault = Some(report);
+            thread.pager = Some(region.object);
+            thread.pager_deadline = delivery.deadline.unwrap_or(NEVER);
+        }
+        self.g.faulted |= 1 << t;
+        self.deliver_pager(t, delivery.endpoint, delivery.words);
+        Route::Pager
+    }
+
+    /// Sends thread `t`'s region fault to `endpoint` and arms what is left of
+    /// its deadline.
+    fn deliver_pager(&mut self, t: usize, endpoint: Capability, words: [u64; 4]) {
+        let s = self.s;
+        if self.deliver(t, endpoint, words, abi::fault::kind::REGION) {
+            let deadline = s.thread(t).pager_deadline;
+            s.set_deadline(t, s.threads.epoch(t), deadline);
+        } else {
+            self.g.pending[t] = Some(Pending::PagerFailed(pager::GONE));
+        }
+    }
+
+    /// The pager of `region` is now `endpoint` with `badge`: every fault that
+    /// waits on the one before is taken back and delivered to it, with the
+    /// deadline it had. The old reply object is unbound, so an answer through
+    /// it does nothing.
+    pub(super) fn redeliver_pager_waits(
+        &mut self,
+        region: pager::Region,
+        endpoint: Capability,
+        badge: u64,
+    ) {
+        for t in bits(self.g.faulted) {
+            let (waits, report) = {
+                let thread = self.s.thread(t);
+                (thread.pager == Some(region.object), thread.fault)
+            };
+            if waits && self.s.cancel(t, None, Filter::Any, &How::Quiet) {
+                let report = report.expect("pager wait retains the original report");
+                let page = (report.address as usize - region.start) / PAGE;
+                self.deliver_pager(t, endpoint, [badge, page as u64, report.access, 0]);
+            }
+        }
+    }
+
+    /// The world lock serializes this with both expiry and fault replies.
+    /// Settle after dropping the endpoint and reply locks.
+    pub(super) fn cancel_pager_waits(&mut self, object: ObjectId) {
+        for t in bits(self.g.faulted) {
+            let pager = self.s.thread(t).pager;
+            if pager == Some(object) && self.s.cancel(t, None, Filter::Any, &How::Quiet) {
+                self.g.pending[t] = Some(Pending::PagerFailed(pager::GONE));
+            }
+        }
+    }
+
+    /// Both the last RECEIVE and budget destruction close all derived
+    /// pager children. A fault may already have left the sender queue.
+    pub(super) fn close_endpoint_pagers(&mut self, endpoint: ObjectId) {
+        for d in 0..MAX_DOMAINS {
+            if self.g.domains[d].as_ref().is_none_or(|domain| domain.regions.is_none()) {
+                continue;
+            }
+            let start = PAGER_BASE + 64 * d;
+            for place in start..start + 64 {
+                if self.g.pager_child(place).is_some_and(|(_, child)| child.object == endpoint) {
+                    self.close_pager(place);
+                }
+            }
+        }
+    }
+
+    fn failed_pager(&mut self, t: usize, report: FaultReport, cause: u64) {
+        let s = self.s;
+        {
+            let mut thread = s.thread(t);
+            thread.pager = None;
+            thread.fault_cause = cause;
+            thread.timed = false;
+        }
+        if self.recovered(t, &report) {
+            self.g.faulted &= !(1 << t);
+            let mut thread = s.thread(t);
+            thread.fault = None;
+            s.run_again(t, &mut thread);
+        } else {
+            self.raise(t, report, None);
+        }
+    }
+
     /// Delivers thread `t`'s fault to its handler, its own if it has one that
     /// can answer, else its domain's; with none, ends the domain. `fault` is
     /// given the first time, and not when the fault is delivered again after
@@ -143,8 +277,9 @@ impl<H: Host> Locked<'_, '_, H> {
         let default = self.g.domains[d].as_ref().and_then(|d| d.handler);
         s.thread(t).fault = Some(report);
         self.g.faulted |= 1 << t;
+        let cause = s.thread(t).fault_cause;
         for handler in [own, default].into_iter().flatten() {
-            if self.deliver(t, handler, report) {
+            if self.deliver(t, handler, report.words(), cause) {
                 if fault.is_some() {
                     s.metrics.fault_delivered(d);
                 }
@@ -168,7 +303,7 @@ impl<H: Host> Locked<'_, '_, H> {
     /// Sends thread `t`'s fault through `handler`, to a receiver that waits or
     /// onto the endpoint's queue. False if it counts as no handler: the
     /// endpoint is closed, or nothing could ever answer.
-    fn deliver(&mut self, t: usize, handler: Capability, report: FaultReport) -> bool {
+    fn deliver(&mut self, t: usize, handler: Capability, words: [u64; 4], label: u64) -> bool {
         let s = self.s;
         {
             let endpoint = s.endpoint(handler.slot);
@@ -178,14 +313,17 @@ impl<H: Host> Locked<'_, '_, H> {
             // A receiver that waits is one that can answer.
             if endpoint.receiver(&s.threads).is_none() {
                 drop(endpoint);
-                let good = self.hopeful();
-                if !self.answerable(handler.slot, Kind::Endpoint, good) {
-                    return false;
+                // More hopeful threads only make more answerable, so a yes
+                // with none is final, and the fixpoint is not run.
+                if !self.answerable(handler.slot, Kind::Endpoint, 0) {
+                    let good = self.hopeful();
+                    if !self.answerable(handler.slot, Kind::Endpoint, good) {
+                        return false;
+                    }
                 }
             }
         }
         let mut endpoint = s.endpoint(handler.slot);
-        let words = report.words();
         if let Some(receiver) = endpoint.receiver(&s.threads) {
             let armed = s
                 .thread(receiver)
@@ -204,7 +342,7 @@ impl<H: Host> Locked<'_, '_, H> {
                 receiver,
                 [
                     status::OK,
-                    info::FAULT | info::CALLED | flags,
+                    info::FAULT | info::CALLED | flags | label,
                     NO_SLOTS,
                     handler.badge,
                     w0,
@@ -217,7 +355,7 @@ impl<H: Host> Locked<'_, '_, H> {
             s.thread(t).state = State::Calling(armed.object);
         } else {
             let parcel = Parcel {
-                info: info::FAULT,
+                info: info::FAULT | label,
                 words,
                 badge: handler.badge,
                 via: handler.id,
@@ -304,7 +442,16 @@ impl<H: Host> Locked<'_, '_, H> {
                         _ => continue,
                     }
                 };
+                if s.thread(t).pager.is_some() {
+                    let cause = match pending {
+                        Pending::PagerFailed(cause) => cause,
+                        _ => pager::GONE,
+                    };
+                    self.failed_pager(t, report, cause);
+                    continue;
+                }
                 match pending {
+                    Pending::PagerFailed(_) => unreachable!("pager wait already ended"),
                     Pending::Redeliver => self.raise(t, report, None),
                     Pending::EndThread => {
                         s.metrics.fault_ended(d);
@@ -321,16 +468,22 @@ impl<H: Host> Locked<'_, '_, H> {
                 }
                 continue;
             }
-            if self.g.faulted == 0 {
+            // As in `deliver`: the fixpoint only if some queued fault is
+            // not answerable without it.
+            let queued = |t: usize| {
+                if s.thread(t).dying {
+                    return None;
+                }
+                s.threads.wait(t).filter(|wait| wait.on == Queued::Senders)
+            };
+            let doubtful = bits(self.g.faulted).any(|t| {
+                queued(t).is_some_and(|wait| !self.answerable(wait.slot, Kind::Endpoint, 0))
+            });
+            if !doubtful {
                 return;
             }
             let good = self.hopeful();
-            let lost = bits(self.g.faulted & !good).find(|&t| {
-                !s.thread(t).dying
-                    && s.threads
-                        .wait(t)
-                        .is_some_and(|wait| wait.on == Queued::Senders)
-            });
+            let lost = bits(self.g.faulted & !good).find(|&t| queued(t).is_some());
             let Some(t) = lost else {
                 return;
             };
@@ -371,6 +524,22 @@ impl<H: Host> Locked<'_, '_, H> {
     /// already unbound. Ending is left to `settle`.
     pub(super) fn answer_fault(&mut self, t: usize, answer: &Parcel) {
         let s = self.s;
+        if s.thread(t).pager.is_some() {
+            let mut thread = s.thread(t);
+            let report = thread.fault.expect("pager wait retains the original report");
+            match pager::answer(answer, report.access, false) {
+                pager::Outcome::Retry => {
+                    thread.pager = None;
+                    thread.fault = None;
+                    self.g.faulted &= !(1 << t);
+                    s.run_again(t, &mut thread);
+                }
+                pager::Outcome::Deliver(cause) | pager::Outcome::Recover(cause) => {
+                    self.g.pending[t] = Some(Pending::PagerFailed(cause));
+                }
+            }
+            return;
+        }
         match Verdict::of(answer) {
             Verdict::Resume(address) => {
                 let mut thread = s.thread(t);

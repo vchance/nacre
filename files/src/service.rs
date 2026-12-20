@@ -91,7 +91,10 @@ struct Open {
     born: u64,
 }
 
+mod demand;
+
 struct Session {
+    maps: demand::Maps,
     badge: u64,
     used: u64,
     handles: Vec<Option<Handle>>,
@@ -320,6 +323,7 @@ impl<D: BlockDevice + Clone> Service<D> {
         self.nonce += 1;
         let badge = SESSION_BADGE | self.nonce << 3 | slot as u64;
         self.sessions[slot] = Some(Session {
+            maps: demand::Maps::default(),
             badge,
             used: now,
             handles,
@@ -425,6 +429,7 @@ impl<D: BlockDevice + Clone> Service<D> {
         self.generation += 1;
         for session in self.sessions.iter_mut().flatten() {
             session.txns.clear();
+            session.maps.clear();
         }
         self.unproven = true;
         let only_reading = OpenOptions { read_only: true, ..OpenOptions::default() };
@@ -525,6 +530,10 @@ impl<D: BlockDevice + Clone> Service<D> {
         }
         let done = |first: u64, sequence: u64| Ok(([first, 0, sequence, generation], 0));
         match label & OP_MASK {
+            op::MAP..=op::UNMAP => {
+                let (result, output) = session.demand(fs, label, words, buffer)?;
+                Ok(([result[0], result[1], result[2], generation], output))
+            }
             op::INFO => Ok(([generation, fs.head(), fs.info().free_blocks, flags], 0)),
             op::LOOKUP => {
                 if input > PATH_MAX {

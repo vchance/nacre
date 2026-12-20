@@ -1,0 +1,392 @@
+//! Pager operations through the syscall dispatcher, from outside the mapped domain.
+use super::harness::{OK, Outcome, Rig, failed};
+use crate::fake::{Decoded, decode};
+use crate::mm::PAGE;
+use crate::object::Object;
+use crate::space::USER_BASE;
+use abi::access::{READ_ONLY, READ_WRITE};
+use abi::{BUDGET_SLOT, NEVER, call, rights, status};
+
+const B: u64 = BUDGET_SLOT as u64;
+const BASE: u64 = USER_BASE as u64 + (1 << 24);
+const EP: u64 = 0;
+
+struct Client {
+    rig: Rig,
+    p: usize,
+    child: u64,
+    domain: usize,
+    budget: crate::cap::ObjectId,
+    region: u64,
+    a: u64,
+    b: u64,
+}
+
+impl Client {
+    fn new() -> Self {
+        let mut rig = Rig::new(4096);
+        let endpoint = rig.endpoint();
+        let budget = rig.budget(2048);
+        let p = rig.spawn(&[(endpoint, rights::SEND | rights::RECEIVE)], budget);
+        let child = rig.ok(p, call::DOMAIN_CREATE, [B, 0, 0, 0])[1];
+        let object = rig.object_in(p, child).unwrap();
+        let domain = match rig.scheduler.global().objects.get(object) {
+            Some(&Object::Domain { slot, .. }) => slot,
+            _ => panic!("not a domain"),
+        };
+        let a = rig.ok(p, call::ALLOCATE, [B, 2, 0, 0])[1];
+        let b = rig.ok(p, call::ALLOCATE, [B, 2, 0, 0])[1];
+        let args = [child, BASE, 1024, READ_WRITE, NEVER, 0, 0, 0];
+        let made = rig.call8(p, call::REGION_CREATE, args);
+        let Outcome::Reply([status::OK, region, _]) = made else {
+            panic!("create: {made:?}")
+        };
+        Self {
+            rig,
+            p,
+            child,
+            domain,
+            budget,
+            region,
+            a,
+            b,
+        }
+    }
+
+    fn attach(&mut self) {
+        let args = [self.region, self.a, self.b, EP, 123, 0, 0, 0];
+        assert_eq!(
+            self.rig.call8(self.p, call::REGION_ATTACH, args),
+            Outcome::Reply(OK)
+        );
+    }
+
+    fn attach_region(&mut self, region: u64) {
+        self.region = region;
+        self.attach();
+    }
+
+    fn map(&mut self, page: u64, source: u64, access: u64) -> Outcome {
+        let args = [self.region, page, source, 1, 1, access, 0, 0];
+        self.rig.call8(self.p, call::REGION_MAP, args)
+    }
+
+    fn page(&self, page: usize) -> Option<Decoded> {
+        let global = self.rig.scheduler.global();
+        let space = &global.domains[self.domain].as_ref()?.space;
+        space.entry(BASE as usize + page * PAGE).map(decode)
+    }
+
+    fn create(&mut self, address: u64, pages: u64) -> Outcome {
+        let args = [self.child, address, pages, READ_WRITE, NEVER, 0, 0, 0];
+        self.rig.call8(self.p, call::REGION_CREATE, args)
+    }
+
+    fn tables(&self) -> usize {
+        let global = self.rig.scheduler.global();
+        global.domains[self.domain]
+            .as_ref()
+            .unwrap()
+            .space
+            .table_count()
+    }
+
+    fn delete(&mut self, slot: u64) {
+        self.rig.ok(self.p, call::DELETE, [slot, 0, 0, 0]);
+        self.rig.check();
+    }
+}
+
+#[test]
+fn pager_replace_shoots_down_and_unmap_preserves_the_reservation() {
+    let mut c = Client::new();
+    c.attach();
+    let shots = c.rig.world.unmapped().len();
+    assert_eq!(c.map(7, 0, READ_WRITE), Outcome::Reply(OK));
+    let first = c.page(7).unwrap();
+    assert!(first.writable);
+    assert_eq!(c.rig.world.unmapped().len(), shots);
+    assert_eq!(c.map(7, 1, READ_ONLY), Outcome::Reply(OK));
+    let second = c.page(7).unwrap();
+    assert_ne!(first.address, second.address);
+    assert!(!second.writable);
+    assert_eq!(c.rig.world.unmapped().len(), shots + 1);
+    assert_eq!(c.map(7, 1, READ_WRITE), failed(status::INVALID));
+    assert!(!c.page(7).unwrap().writable);
+    assert_eq!(c.map(1024, 0, READ_ONLY), failed(status::INVALID));
+    let done = c.rig.ok(c.p, call::REGION_UNMAP, [c.region, 7, 1, 0]);
+    assert_eq!(done[1], 1);
+    assert!(c.page(7).is_none());
+    assert_eq!(c.rig.world.unmapped().len(), shots + 2);
+    let into = [c.child, c.a, BASE, READ_ONLY];
+    assert_eq!(
+        c.rig.call(c.p, call::MAP_INTO, into),
+        failed(status::BAD_ADDRESS)
+    );
+    c.delete(c.region);
+    c.rig.ok(c.p, call::MAP_INTO, into);
+    c.rig.check();
+}
+
+#[test]
+fn pager_losing_either_source_unmaps_both_and_detaches_the_survivor() {
+    for first in [true, false] {
+        let mut c = Client::new();
+        c.attach();
+        assert_eq!(c.map(0, 0, READ_WRITE), Outcome::Reply(OK));
+        assert_eq!(c.map(1023, 1, READ_ONLY), Outcome::Reply(OK));
+        c.rig.check();
+        c.delete(if first { c.a } else { c.b });
+        assert!(c.page(0).is_none() && c.page(1023).is_none());
+        assert_eq!(c.map(0, u64::from(first), READ_ONLY), failed(status::GONE));
+        c.delete(if first { c.b } else { c.a });
+        c.delete(c.region);
+    }
+}
+
+#[test]
+fn pager_endpoint_revocation_drops_the_child_but_keeps_present_pages() {
+    let mut c = Client::new();
+    let endpoint = c.rig.object_in(c.p, EP).unwrap();
+    let refs = c.rig.scheduler.global().objects.references(endpoint);
+    c.attach();
+    assert_eq!(
+        c.rig.scheduler.global().objects.references(endpoint),
+        refs + 1
+    );
+    assert_eq!(c.map(0, 0, READ_ONLY), Outcome::Reply(OK));
+    c.rig.ok(c.p, call::REVOKE, [EP, 0, 0, 0]);
+    assert_eq!(c.rig.scheduler.global().objects.references(endpoint), refs);
+    assert!(c.page(0).is_some());
+    c.attach();
+    c.delete(c.region);
+    assert!(c.page(0).is_none());
+    assert_eq!(c.rig.scheduler.global().objects.references(endpoint), refs);
+}
+
+#[test]
+fn pager_unmap_needs_two_steps_for_two_full_leaf_tables() {
+    let mut c = Client::new();
+    c.a = c.rig.ok(c.p, call::ALLOCATE, [B, 512, 0, 0])[1];
+    c.attach();
+    for start in [0, 512] {
+        let args = [c.region, start, 0, 0, 512, READ_ONLY, 0, 0];
+        assert_eq!(c.rig.call8(c.p, call::REGION_MAP, args), Outcome::Reply(OK));
+    }
+    let args = [c.region, 0, 1024, 0];
+    assert_eq!(c.rig.ok(c.p, call::REGION_UNMAP, args)[1], 0);
+    assert!(c.page(511).is_none());
+    assert!(c.page(512).is_some());
+    assert_eq!(c.map(0, 0, READ_ONLY), failed(status::OCCUPIED));
+    assert_eq!(c.rig.ok(c.p, call::REGION_UNMAP, args)[1], 1);
+    assert!(c.page(1023).is_none());
+    c.rig.check();
+}
+
+#[test]
+fn pager_deleting_a_page_only_child_keeps_the_reservation() {
+    let mut c = Client::new();
+    let owner = c.region;
+    c.region = c.rig.ok(c.p, call::DERIVE, [owner, rights::PAGE, 0, 0])[1];
+    c.attach();
+    assert_eq!(c.map(0, 0, READ_ONLY), Outcome::Reply(OK));
+    c.delete(c.region);
+    assert!(c.page(0).is_some());
+    c.region = c.rig.ok(c.p, call::DERIVE, [owner, 0, 0, 0])[1];
+    assert_eq!(c.map(1, 1, READ_ONLY), failed(status::NOT_PERMITTED));
+    assert!(c.page(1).is_none());
+    c.delete(owner);
+    assert!(c.page(0).is_none());
+}
+
+#[test]
+fn pager_read_only_source_cannot_supply_writable_pages() {
+    let mut c = Client::new();
+    c.a = c.rig.ok(c.p, call::DERIVE, [c.a, rights::READ, 0, 0])[1];
+    c.attach();
+    assert_eq!(c.map(1, 0, READ_WRITE), failed(status::NOT_PERMITTED));
+    assert!(c.page(1).is_none());
+    assert_eq!(c.map(1, 0, READ_ONLY), Outcome::Reply(OK));
+    assert!(!c.page(1).unwrap().writable);
+    c.rig.check();
+}
+
+#[test]
+fn pager_source_loss_respects_remaining_delete_allowance() {
+    let mut c = Client::new();
+    c.attach();
+    assert_eq!(c.map(0, 0, READ_ONLY), Outcome::Reply(OK));
+    assert_eq!(c.map(1, 1, READ_ONLY), Outcome::Reply(OK));
+    c.rig.scheduler.global().unmap_step = (4, 1);
+    c.rig.paused = true;
+    assert_eq!(
+        c.rig.call(c.p, call::DELETE, [c.a, 0, 0, 0]),
+        Outcome::Blocked
+    );
+    assert!(c.page(0).is_none());
+    assert!(c.page(1).is_some());
+    c.rig.check();
+    c.rig.paused = false;
+    assert_eq!(c.rig.step(c.p), Outcome::Reply(OK));
+    assert!(c.page(1).is_none());
+    assert_eq!(c.map(1, 1, READ_ONLY), failed(status::GONE));
+    c.rig.check();
+}
+
+#[test]
+fn pager_reattach_is_atomic_and_moves_both_source_links() {
+    let mut c = Client::new();
+    c.attach();
+    assert_eq!(c.map(0, 0, READ_ONLY), Outcome::Reply(OK));
+    let replacement = c.rig.ok(c.p, call::ALLOCATE, [B, 2, 0, 0])[1];
+    let args = [c.region, replacement, abi::NO_SLOT, EP, 987, 0, 0, 0];
+    assert_eq!(
+        c.rig.call8(c.p, call::REGION_ATTACH, args),
+        failed(status::OCCUPIED)
+    );
+    assert!(c.page(0).is_some());
+    assert_eq!(c.rig.ok(c.p, call::REGION_UNMAP, [c.region, 0, 1, 0])[1], 1);
+    assert_eq!(
+        c.rig.call8(c.p, call::REGION_ATTACH, args),
+        Outcome::Reply(OK)
+    );
+    assert_eq!(c.map(0, 0, READ_ONLY), Outcome::Reply(OK));
+    c.delete(c.a);
+    c.delete(c.b);
+    assert!(c.page(0).is_some());
+    c.rig.ok(c.p, call::REVOKE, [replacement, 0, 0, 0]);
+    assert!(c.page(0).is_none());
+    c.rig.check();
+}
+
+#[test]
+fn pager_source_budget_destruction_detaches_both_sources() {
+    let mut c = Client::new();
+    let budget = c.rig.ok(c.p, call::SPLIT, [B, 64, 0, 0])[1];
+    c.b = c.rig.ok(c.p, call::ALLOCATE, [budget, 2, 0, 0])[1];
+    c.attach();
+    assert_eq!(c.map(0, 0, READ_ONLY), Outcome::Reply(OK));
+    assert_eq!(c.map(1, 1, READ_ONLY), Outcome::Reply(OK));
+    c.rig.ok(c.p, call::DESTROY, [budget, 0, 0, 0]);
+    assert!(c.page(0).is_none() && c.page(1).is_none());
+    assert_eq!(c.map(1, 0, READ_ONLY), failed(status::GONE));
+    c.rig.check();
+}
+
+/// Creates, attaches and fills one page in every leaf span of a region of
+/// `pages` pages, then returns its slot.
+fn filled(c: &mut Client, address: u64, pages: u64) -> u64 {
+    let Outcome::Reply([status::OK, region, _]) = c.create(address, pages) else {
+        panic!("create of {pages} pages");
+    };
+    c.region = region;
+    c.attach();
+    for page in (0..pages).step_by(512).chain([pages - 1]) {
+        assert_eq!(c.map(page, 0, READ_ONLY), Outcome::Reply(OK));
+    }
+    region
+}
+
+#[test]
+fn pager_a_used_range_can_be_reserved_again_and_gives_its_tables_back() {
+    for pages in [513, 4096] {
+        let mut c = Client::new();
+        let address = USER_BASE as u64 + (1 << 28);
+        // By `REGION_UNMAP` and then by deleting with the pages still there.
+        for unmap in [true, false] {
+            let region = filled(&mut c, address, pages);
+            if unmap {
+                while c.rig.ok(c.p, call::REGION_UNMAP, [region, 0, pages, 0])[1] == 0 {}
+                // Only the tables above the last level stay.
+                assert_eq!(c.tables(), 3, "{pages}");
+                c.rig.check();
+            }
+            c.delete(region);
+            assert_eq!(c.tables(), 3, "{pages}");
+        }
+        assert!(matches!(
+            c.create(address, pages),
+            Outcome::Reply([status::OK, ..])
+        ));
+        c.rig.check();
+    }
+}
+
+#[test]
+fn pager_only_the_last_control_capability_takes_the_region() {
+    let mut c = Client::new();
+    c.attach();
+    assert_eq!(c.map(0, 0, READ_ONLY), Outcome::Reply(OK));
+    let owner = c.region;
+    let both = rights::PAGE | rights::CONTROL;
+    let copy = c.rig.ok(c.p, call::DERIVE, [owner, both, 0, 0])[1];
+    c.delete(copy);
+    assert!(c.page(0).is_some());
+    let copy = c.rig.ok(c.p, call::DERIVE, [owner, both, 0, 0])[1];
+    c.delete(owner);
+    assert!(c.page(0).is_some());
+    c.region = copy;
+    assert_eq!(c.map(1, 1, READ_ONLY), Outcome::Reply(OK));
+    // A capability without `CONTROL` does not keep it.
+    let page_only = c.rig.ok(c.p, call::DERIVE, [copy, rights::PAGE, 0, 0])[1];
+    c.delete(copy);
+    assert!(c.page(0).is_none() && c.page(1).is_none());
+    c.region = page_only;
+    assert_eq!(c.map(0, 0, READ_ONLY), failed(status::GONE));
+}
+
+#[test]
+fn pager_one_call_maps_across_more_tables_than_one_hold_links() {
+    // A fresh domain and a run over a 1 GiB boundary: five tables.
+    let across = USER_BASE as u64 + (1 << 30) - PAGE as u64;
+    let mut c = Client::new();
+    let Outcome::Reply([status::OK, region, _]) = c.create(across, 2) else {
+        panic!("create");
+    };
+    c.region = region;
+    c.attach();
+    let args = [region, 0, 0, 0, 2, READ_ONLY, 0, 0];
+    let before = c.tables();
+    c.rig.paused = true;
+    assert_eq!(c.rig.call8(c.p, call::REGION_MAP, args), Outcome::Blocked);
+    assert_eq!(c.tables(), before + 3, "one hold links three");
+    assert!(
+        c.rig.scheduler.global().domains[c.domain]
+            .as_ref()
+            .unwrap()
+            .space
+            .entry(across as usize)
+            .is_none()
+    );
+    c.rig.check();
+    c.rig.paused = false;
+    assert_eq!(c.rig.step(c.p), Outcome::Reply(OK));
+    let global = c.rig.scheduler.global();
+    let space = &global.domains[c.domain].as_ref().unwrap().space;
+    assert!(space.entry(across as usize).is_some());
+    assert!(space.entry(across as usize + PAGE).is_some());
+    drop(global);
+    c.rig.check();
+}
+
+#[test]
+fn pager_a_run_the_budget_cannot_pay_for_leaves_nothing() {
+    let across = USER_BASE as u64 + (1 << 30) - PAGE as u64;
+    let mut c = Client::new();
+    let Outcome::Reply([status::OK, region, _]) = c.create(across, 2) else {
+        panic!("create");
+    };
+    c.attach_region(region);
+    while c.rig.left(c.budget) > 4 {
+        let pages = (c.rig.left(c.budget) - 4).div_ceil(2).min(512) as u64;
+        c.rig.ok(c.p, call::ALLOCATE, [B, pages, 0, 0]);
+    }
+    let before = c.tables();
+    let args = [region, 0, 0, 0, 2, READ_ONLY, 0, 0];
+    assert_eq!(
+        c.rig.call8(c.p, call::REGION_MAP, args),
+        failed(status::NO_MEMORY)
+    );
+    assert_eq!(c.tables(), before);
+    c.rig.check();
+}

@@ -699,3 +699,220 @@ fn a_handler_is_not_in_the_programs_table_and_is_let_go_with_it() {
     assert_eq!(s.rig.scheduler.global().objects.references(s.endpoint), before);
     s.rig.check();
 }
+
+#[test]
+fn pager_unattached_region_delivers_gone_to_supervisor() {
+    let mut s = sup();
+    let (_, thread) = s.handled();
+    let start = CODE + (1 << 24);
+    let d = s.rig.domain(thread.t);
+    s.rig.scheduler.create_region(d, start as usize, 2, crate::mm::Kind::Data, NEVER).unwrap();
+    assert_eq!(s.write_fault(thread.t, start + 23), Outcome::Blocked);
+    assert!(matches!(s.receive(), Outcome::Reply(_)));
+    let (flags, badge, words) = s.got();
+    assert_eq!(flags, info::FAULT | info::CALLED | crate::pager::GONE);
+    assert_eq!(badge, BADGE);
+    assert_eq!(words[..3], [kind::MEMORY, start + 23, CODE + 8]);
+    assert_eq!(s.answer(RESUME, 0), Outcome::Reply(OK));
+    assert_eq!(s.resumed(thread.t), Some(CODE + 8));
+    s.rig.check();
+}
+
+const REGION_BASE: u64 = CODE + (1 << 24);
+const CLIENT_ADDRESS: u64 = REGION_BASE + crate::mm::PAGE as u64 + 11;
+
+fn pager_client(deadline: u64) -> (Sup, Thread) {
+    let (s, thread, ..) = pager_parts(deadline);
+    (s, thread)
+}
+
+/// `pager_client` with the region's and the source's slots.
+fn pager_parts(deadline: u64) -> (Sup, Thread, u64, u64, u64) {
+    let mut s = sup();
+    let (child, thread) = s.handled();
+    let source = s.rig.ok(s.s, call::ALLOCATE, [B, 2, 0, 0])[1];
+    let made = s.rig.call8(s.s, call::REGION_CREATE,
+        [child, REGION_BASE, 2, abi::access::READ_WRITE, deadline, 0, 0, 0]);
+    let Outcome::Reply([status::OK, region, _]) = made else { panic!("region create: {made:?}") };
+    assert_eq!(s.rig.call8(s.s, call::REGION_ATTACH, [region, source, NO_SLOT, EP, 123, 0, 0, 0]), Outcome::Reply(OK));
+    (s, thread, region, source, child)
+}
+
+#[test]
+fn pager_only_sees_page_and_access_and_cannot_end_client() {
+    let (mut s, thread) = pager_client(100);
+    assert_eq!(s.write_fault(thread.t, CLIENT_ADDRESS), Outcome::Blocked);
+    assert!(matches!(s.receive(), Outcome::Reply(_)));
+    let (flags, _, words) = s.got();
+    assert_eq!(flags, info::FAULT | info::CALLED | kind::REGION);
+    assert_eq!(words, [123, 1, access::WRITE, 0]);
+    assert_eq!(s.answer(RESUME, 0), Outcome::Reply(OK));
+    assert_eq!(s.resumed(thread.t), Some(CODE + 8));
+    s.rig.advance(100);
+    assert_eq!(s.receive(), Outcome::Blocked);
+    assert_eq!(s.write_fault(thread.t, CLIENT_ADDRESS), Outcome::Blocked);
+    assert!(s.rig.woken(s.s).is_some());
+    assert_eq!(s.got().2, [123, 1, access::WRITE, 0]);
+    assert_eq!(s.answer(END_DOMAIN, 0), Outcome::Reply(OK));
+    // The deadline belongs to the pager wait, not the new supervisor wait.
+    s.rig.advance(100);
+    assert!(matches!(s.receive(), Outcome::Reply(_)));
+    let (flags, badge, words) = s.got();
+    assert_eq!(flags, info::FAULT | info::CALLED | crate::pager::GONE);
+    assert_eq!(badge, BADGE);
+    assert_eq!(words[..3], [kind::MEMORY, CLIENT_ADDRESS, CODE + 8]);
+    assert_eq!(s.answer(RESUME, 0), Outcome::Reply(OK));
+    assert_eq!(s.resumed(thread.t), Some(CODE + 8));
+    s.rig.check();
+}
+
+#[test]
+fn pager_timeout_covers_queue_and_bound_reply_without_extension() {
+    for received in [false, true] {
+        let (mut s, thread) = pager_client(100);
+        assert_eq!(s.write_fault(thread.t, CLIENT_ADDRESS), Outcome::Blocked);
+        s.rig.advance(95);
+        if received {
+            assert!(matches!(s.receive(), Outcome::Reply(_)));
+            assert_eq!(s.got().2, [123, 1, access::WRITE, 0]);
+        }
+        s.rig.advance(5);
+        assert_eq!(s.answer(RESUME, 0), failed(status::GONE));
+        assert!(matches!(s.receive(), Outcome::Reply(_)));
+        let (flags, badge, _) = s.got();
+        assert_eq!(flags, info::FAULT | info::CALLED | crate::pager::TIMEOUT);
+        assert_eq!(badge, BADGE);
+        assert_eq!(s.answer(RESUME, 0), Outcome::Reply(OK));
+        assert_eq!(s.resumed(thread.t), Some(CODE + 8));
+        s.rig.check();
+    }
+}
+
+#[test]
+fn pager_precedes_recovery_and_fetch_failure_goes_to_supervisor() {
+    let (mut s, thread, region, source, child) = pager_parts(NEVER);
+    s.rig.ok(thread.t, call::RECOVER, [CODE, CODE + 32, CODE + 128, 0]);
+    assert_eq!(s.write_fault(thread.t, CLIENT_ADDRESS), Outcome::Blocked);
+    assert!(matches!(s.receive(), Outcome::Reply(_)));
+    assert_eq!(s.got().2, [123, 1, access::WRITE, 0]);
+    assert_eq!(s.answer(crate::pager::FAIL, 17), Outcome::Reply(OK));
+    assert_eq!(s.resumed(thread.t), Some(CODE + 128));
+    // Only a region whose ceiling is executable sends a fetch to its pager:
+    // the same range again, as code.
+    s.rig.ok(s.s, call::DELETE, [region, 0, 0, 0]);
+    let ceiling = abi::access::READ_EXECUTE;
+    let args = [child, REGION_BASE, 2, ceiling, NEVER, 0, 0, 0];
+    let made = s.rig.call8(s.s, call::REGION_CREATE, args);
+    let Outcome::Reply([status::OK, code, _]) = made else { panic!("region create: {made:?}") };
+    let args = [code, source, NO_SLOT, EP, 123, 0, 0, 0];
+    assert_eq!(s.rig.call8(s.s, call::REGION_ATTACH, args), Outcome::Reply(OK));
+    let context = registers(CODE + 8, STACK_TOP - 24, CLIENT_ADDRESS);
+    assert_eq!(s.rig.fault_as(thread.t, "execute", context), Outcome::Blocked);
+    assert!(matches!(s.receive(), Outcome::Reply(_)));
+    assert_eq!(s.got().2, [123, 1, access::EXECUTE, 0]);
+    assert_eq!(s.answer(crate::pager::FAIL, 17), Outcome::Reply(OK));
+    assert!(matches!(s.receive(), Outcome::Reply(_)));
+    let (flags, badge, words) = s.got();
+    assert_eq!(flags, info::FAULT | info::CALLED | 17);
+    assert_eq!(badge, BADGE);
+    assert_eq!(words[..3], [kind::MEMORY, CLIENT_ADDRESS, CODE + 8]);
+    assert_eq!(s.answer(RESUME, 0), Outcome::Reply(OK));
+    assert_eq!(s.resumed(thread.t), Some(CODE + 8));
+    s.rig.check();
+}
+
+#[test]
+fn pager_losing_receive_after_accepting_cannot_hold_client_forever() {
+    let (mut s, thread) = pager_client(NEVER);
+    s.rig.ok(thread.t, call::RECOVER, [CODE, CODE + 32, CODE + 128, 0]);
+    assert_eq!(s.write_fault(thread.t, CLIENT_ADDRESS), Outcome::Blocked);
+    assert!(matches!(s.receive(), Outcome::Reply(_)));
+    assert_eq!(s.got().2, [123, 1, access::WRITE, 0]);
+    s.rig.ok(s.s, call::DELETE, [EP, 0, 0, 0]);
+    assert_eq!(s.answer(RESUME, 0), failed(status::GONE));
+    assert_eq!(s.resumed(thread.t), Some(CODE + 128));
+    s.rig.check();
+}
+
+#[test]
+fn pager_is_not_asked_for_what_the_tables_already_allow() {
+    let (mut s, thread, region, ..) = pager_parts(NEVER);
+    let map = |s: &mut Sup, access| {
+        let args = [region, 1, 0, 0, 1, access, 0, 0];
+        assert_eq!(s.rig.call8(s.s, call::REGION_MAP, args), Outcome::Reply(OK));
+    };
+    map(&mut s, abi::access::READ_ONLY);
+    // A read the entry allows runs on; a write it does not goes to the pager.
+    // The harness reads an answer off a thread that runs on. One that stops
+    // must have none, or it looks answered when it runs again.
+    let at = |s: &mut Sup, what, runs: bool| {
+        let mut context = registers(CODE + 8, STACK_TOP - 24, CLIENT_ADDRESS);
+        context.result = runs.then_some([0; crate::scheduler::WORDS]);
+        s.rig.fault_as(thread.t, what, context)
+    };
+    let ran = Outcome::Reply(OK);
+    assert_eq!(at(&mut s, "read", true), ran);
+    assert_eq!(at(&mut s, "write", false), Outcome::Blocked);
+    assert!(matches!(s.receive(), Outcome::Reply(_)));
+    assert_eq!(s.got().2, [123, 1, access::WRITE, 0]);
+    let unmap = [region, 1, 1, 0];
+    assert_eq!(s.rig.ok(s.s, call::REGION_UNMAP, unmap)[1], 1);
+    map(&mut s, abi::access::READ_WRITE);
+    assert_eq!(s.answer(RESUME, 0), Outcome::Reply(OK));
+    assert_eq!(s.resumed(thread.t), Some(CODE + 8));
+    assert_eq!(at(&mut s, "write", true), ran);
+    assert_eq!(at(&mut s, "read", true), ran);
+    assert_eq!(s.receive(), Outcome::Blocked);
+    // A fault the entry's permissions do not explain is still delivered.
+    assert_eq!(at(&mut s, "align", false), Outcome::Blocked);
+    assert!(s.rig.woken(s.s).is_some());
+    assert_eq!(s.got().2, [123, 1, access::WRITE, 0]);
+    s.rig.check();
+}
+
+#[test]
+fn pager_is_not_asked_for_what_is_above_the_ceiling() {
+    let (mut s, thread) = pager_client(NEVER);
+    let context = registers(CODE + 8, STACK_TOP - 24, CLIENT_ADDRESS);
+    assert_eq!(s.rig.fault_as(thread.t, "execute", context), Outcome::Blocked);
+    assert!(matches!(s.receive(), Outcome::Reply(_)));
+    let (flags, badge, words) = s.got();
+    assert_eq!(flags, info::FAULT | info::CALLED);
+    assert_eq!(badge, BADGE);
+    assert_eq!(words[..2], [kind::MEMORY, CLIENT_ADDRESS]);
+    s.rig.check();
+}
+
+#[test]
+fn pager_reattach_delivers_waiting_faults_again_with_their_deadline() {
+    for received in [false, true] {
+        for new_endpoint in [false, true] {
+            let (mut s, thread, region, source, _) = pager_parts(100);
+            assert_eq!(s.write_fault(thread.t, CLIENT_ADDRESS), Outcome::Blocked);
+            if received {
+                assert!(matches!(s.receive(), Outcome::Reply(_)));
+            }
+            s.rig.advance(60);
+            let endpoint = if new_endpoint {
+                s.rig.ok(s.s, call::CREATE, [B, abi::kind::ENDPOINT, 0, 0])[1]
+            } else {
+                EP
+            };
+            let args = [region, source, NO_SLOT, endpoint, 456, 0, 0, 0];
+            assert_eq!(s.rig.call8(s.s, call::REGION_ATTACH, args), Outcome::Reply(OK));
+            if received {
+                assert_eq!(s.answer(RESUME, 0), failed(status::GONE));
+            }
+            let receive = [endpoint | REPLY << 16, 0, NONE, NEVER];
+            assert!(matches!(s.rig.call(s.s, call::RECEIVE, receive), Outcome::Reply(_)));
+            assert_eq!(s.got().2, [456, 1, access::WRITE, 0]);
+            // Forty are left of the first hundred.
+            s.rig.advance(40);
+            assert_eq!(s.answer(RESUME, 0), failed(status::GONE));
+            assert!(matches!(s.receive(), Outcome::Reply(_)));
+            let (flags, ..) = s.got();
+            assert_eq!(flags, info::FAULT | info::CALLED | crate::pager::TIMEOUT);
+            s.rig.check();
+        }
+    }
+}

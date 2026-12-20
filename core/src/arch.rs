@@ -62,8 +62,14 @@ pub trait Arch: 'static + Send + Sync {
     /// neither do the host fakes, which have no walkers.
     fn publish_tables() {}
 
-    /// Makes instructions just written at `address` runnable.
-    fn sync_code(address: usize, length: usize);
+    /// Cleans instructions just written at `address` out of the data side.
+    /// Nothing may run them until `invalidate_code` has followed.
+    fn clean_code(address: usize, length: usize);
+
+    /// After `clean_code` of every page of a batch and before any entry that
+    /// lets one be run is written: every core forgets what it had fetched.
+    /// Once a batch, not once a page.
+    fn invalidate_code() {}
 
     /// An entry pointing at the table at physical `address`.
     fn table_entry(address: usize) -> u64;

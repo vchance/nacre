@@ -13,7 +13,7 @@ pub struct Delivery {
     pub deadline: Option<u64>,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct Binding {
     region: Region,
     sources: [Option<Source>; 2],
@@ -176,6 +176,15 @@ impl Binding {
         space: &mut crate::space::AddressSpace<A>,
         shootdown: impl FnOnce(),
     ) -> Result<bool, Refusal> {
+        self.unmap_within(space, 512, shootdown)
+    }
+
+    pub(crate) fn unmap_within<A: crate::arch::Arch>(
+        &mut self,
+        space: &mut crate::space::AddressSpace<A>,
+        limit: usize,
+        shootdown: impl FnOnce(),
+    ) -> Result<bool, Refusal> {
         let (page, end) = self.cursor.ok_or(Refusal::Invalid)?;
         let address = |n: usize| {
             n.checked_mul(PAGE)
@@ -184,16 +193,16 @@ impl Binding {
         };
         let stop = address(end)?;
         let step = space
-            .region_unmap_step(address(page)?, stop)
+            .region_unmap_within(address(page)?, stop, limit, shootdown)
             .ok_or(Refusal::Invalid)?;
         if step.needs_shootdown() {
-            shootdown();
             self.present = self
                 .present
                 .checked_sub(step.pages)
                 .expect("unmapped more than was present");
         }
-        self.cursor = (step.next < stop).then_some(((step.next - self.region.start) / PAGE, end));
+        self.cursor = (self.present != 0 && step.next < stop)
+            .then_some(((step.next - self.region.start) / PAGE, end));
         Ok(self.cursor.is_none())
     }
 
@@ -431,7 +440,7 @@ mod tests {
             b.map_pages(&mut space, &objects, 0, 510, 0, 2, Access::Data, || panic!(
                 "refused"
             )),
-            Err(Refusal::NotPermitted)
+            Err(Refusal::Invalid)
         );
         assert!(space.entry(USER_BASE + 510 * PAGE).is_none());
         assert_eq!(old, space.entry(USER_BASE + 511 * PAGE));
@@ -459,5 +468,23 @@ mod tests {
             ),
             Err(Refusal::Gone)
         );
+    }
+}
+
+impl Binding {
+    pub(crate) fn endpoint(&self) -> Option<Capability> {
+        self.endpoint
+    }
+    pub(crate) fn sources(&self) -> [Option<Source>; 2] {
+        self.sources
+    }
+    pub(crate) fn badge(&self) -> u64 {
+        self.badge
+    }
+    pub(crate) fn pending(&self) -> bool {
+        self.cursor.is_some()
+    }
+    pub(crate) fn draining(&self) -> bool {
+        self.draining
     }
 }

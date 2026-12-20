@@ -175,6 +175,8 @@ pub enum Service {
 }
 
 pub enum Object<A: Arch> {
+    /// The domain ring owns a reference until the reservation is removed.
+    Region { mapped: Option<RecordId>, attachment: Option<crate::frames::FrameBox<A, crate::pager::Attachment>> },
     /// A meeting point: a sender waits for a receiver, or the other way round.
     Endpoint(Slot),
     /// Bits that holders with the signal right set and a holder with the wait
@@ -248,6 +250,7 @@ pub enum Object<A: Arch> {
     /// were charged to, if any.
     Memory {
         pages: PageTree<A>,
+        regions: Option<RecordId>,
         budget: Option<ObjectId>,
         /// The first of its mappings (`records`, the `OBJECT` ring). Each
         /// holds a reference, so there is none when the object goes.
@@ -373,6 +376,7 @@ impl<A: Arch> Object<A> {
     /// `memory_cost(count)` and acquires it.
     pub fn memory(count: usize, budget: Option<ObjectId>) -> Option<Self> {
         Some(Object::Memory {
+            regions: None,
             pages: PageTree::<A>::allocate(count)?,
             budget,
             mapped: None,
@@ -390,6 +394,7 @@ impl<A: Arch> Object<A> {
         let mut pages = PageTree::<A>::allocate(count)?;
         pages.fill(bytes);
         Some(Object::Memory {
+            regions: None,
             pages,
             budget: None,
             mapped: None,
@@ -457,10 +462,10 @@ impl<A: Arch> Object<A> {
         }
     }
 
-    /// The first of a memory object's mappings; `None` for anything else.
+    /// The first of a memory or region object's mappings; `None` for anything else.
     pub fn mapped(&self) -> Option<RecordId> {
         match self {
-            Object::Memory { mapped, .. } | Object::DeviceMemory { mapped, .. } => *mapped,
+            Object::Region { mapped, .. } | Object::Memory { mapped, .. } | Object::DeviceMemory { mapped, .. } => *mapped,
             _ => None,
         }
     }
@@ -468,7 +473,7 @@ impl<A: Arch> Object<A> {
     /// Where a memory object names the first of its mappings.
     pub fn mapped_mut(&mut self) -> Option<&mut Option<RecordId>> {
         match self {
-            Object::Memory { mapped, .. } | Object::DeviceMemory { mapped, .. } => Some(mapped),
+            Object::Region { mapped, .. } | Object::Memory { mapped, .. } | Object::DeviceMemory { mapped, .. } => Some(mapped),
             _ => None,
         }
     }

@@ -693,3 +693,67 @@ proptest! {
         run_model(&ops, per_page);
     }
 }
+
+#[test]
+fn pager_reservations_exclude_maps_and_share_one_charge() {
+    use crate::mm::Kind;
+    use crate::pager::Refusal;
+    let (mut rig, p, budget) = one(100);
+    let d = rig.domain(p);
+    let memory = rig.ok(p, call::ALLOCATE, [B, 2, 0, 0])[1];
+    let first = (AT + PAGE) as usize;
+    let second = (AT + 2 * PAGE) as usize;
+    rig.scheduler.global().map_step = 1;
+    rig.paused = true;
+    assert_eq!(rig.call(p, call::MAP, [memory, AT, 0, 0]), Outcome::Blocked);
+    assert!(rig.can_read(p, AT as usize));
+    let left = rig.left(budget);
+    let a = rig.scheduler.create_region(d, first, 1, Kind::Data, 500).unwrap();
+    let b = rig.scheduler.create_region(d, second, 1, Kind::Data, 500).unwrap();
+    assert_eq!(rig.left(budget), left - 1);
+    rig.paused = false;
+    assert_eq!(rig.step(p), failed(status::BAD_ADDRESS));
+    assert!(!rig.can_read(p, AT as usize));
+    assert_eq!(made(&rig, d).len(), 2);
+    rig.check();
+    assert!(rig.scheduler.remove_region(a.object));
+    let before = rig.left(budget);
+    assert!(rig.scheduler.remove_region(b.object));
+    assert_eq!(rig.left(budget), before + 1);
+    rig.ok(p, call::MAP, [memory, AT, 0, 0]);
+    let before = rig.left(budget);
+    assert_eq!(rig.scheduler.create_region(d, first, 1, Kind::Data, 500), Err(Refusal::Occupied));
+    assert_eq!(rig.left(budget), before);
+    rig.scheduler.create_region(d, second, 1, Kind::Data, 500).unwrap();
+    assert!(!rig.scheduler.remove_region(b.object));
+    rig.check();
+    assert_eq!(rig.call(p, call::EXIT, [0; 4]), Outcome::Ended);
+    assert_eq!(rig.left(budget), 100);
+}
+
+#[test]
+fn pager_record_shortfall_refunds_the_new_index() {
+    use crate::mm::Kind;
+    use crate::pager::Refusal;
+    let (mut rig, p, budget) = one(100);
+    let d = rig.domain(p);
+    let memory = rig.ok(p, call::ALLOCATE, [B, 1, 0, 0])[1];
+    let n = MOST - rig.scheduler.mappings(d).len();
+    for k in 0..n as u64 {
+        rig.ok(p, call::MAP, [memory, AT + k * PAGE, 0, 0]);
+    }
+    let start = (AT + n as u64 * PAGE) as usize;
+    let spare = rig.left(budget) as u64 - 1;
+    let rest = rig.ok(p, call::SPLIT, [B, spare, 0, 0])[1];
+    let used = rig.frames_used();
+    assert_eq!(rig.scheduler.create_region(d, start, 1, Kind::Data, NEVER), Err(Refusal::NoMemory));
+    assert_eq!((rig.left(budget), rig.frames_used()), (1, used));
+    rig.check();
+    rig.ok(p, call::DELETE, [rest, 0, 0, 0]);
+    let before = rig.left(budget);
+    let region = rig.scheduler.create_region(d, start, 1, Kind::Data, NEVER).unwrap();
+    assert_eq!(rig.left(budget), before - 2);
+    assert!(rig.scheduler.remove_region(region.object));
+    assert_eq!(rig.left(budget), before);
+    rig.check();
+}

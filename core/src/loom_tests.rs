@@ -1118,7 +1118,7 @@ mod machine {
         fn kernel_frames() -> &'static FrameAllocator {
             KERNEL.lock().unwrap().expect("no machine")
         }
-        fn sync_code(_: usize, _: usize) {}
+        fn clean_code(_: usize, _: usize) {}
         fn core() -> usize {
             CORE.with(|core| core.get())
         }
@@ -1157,11 +1157,15 @@ impl Host for LoomHost {
         fn report_fault(fault: &&'static str, context: &FakeContext) -> FaultReport {
             Fake::report_fault(fault, context)
         }
-        fn resume_at(context: &mut FakeContext, address: usize) {
+        fn mapping_fault(_: &Self::Fault) -> bool {
+        true
+    }
+
+    fn resume_at(context: &mut FakeContext, address: usize) {
             Fake::resume_at(context, address)
         }
-        fn recover_at(context: &mut FakeContext, address: usize, unreached: u64) {
-            Fake::recover_at(context, address, unreached)
+        fn recover_at(context: &mut FakeContext, address: usize, unreached: u64, cause: u64) {
+            Fake::recover_at(context, address, unreached, cause)
         }
 
         fn new_context(entry: usize, stack: usize, argument: usize) -> FakeContext {
@@ -3992,16 +3996,42 @@ mod frames {
 /// change the outcome. The reply slot must be reusable on every path.
 #[test]
 fn loom_pager_reply_deadline_and_teardown() {
+    let mut p = crate::ipc::Parcel::EMPTY;
+    p.info = abi::fault::reply::RESUME.into();
+    pager_race(p, crate::pager::Outcome::Retry);
+}
+
+#[test]
+fn loom_pager_bad_reply_deadline_and_teardown() {
+    use crate::pager;
+    use abi::fault::reply;
+    let gone = pager::Outcome::Recover(pager::GONE);
+    for label in [reply::END_THREAD, reply::END_DOMAIN] {
+        let mut p = crate::ipc::Parcel::EMPTY;
+        p.info = label.into();
+        pager_race(p, gone);
+    }
+    for cause in [0, pager::TIMEOUT] {
+        let mut p = crate::ipc::Parcel::EMPTY;
+        p.info = pager::FAIL.into();
+        p.words[0] = cause;
+        pager_race(p, gone);
+    }
+    let mut p = crate::ipc::Parcel::EMPTY;
+    p.info = reply::RESUME.into();
+    p.transfers[0] = Some(crate::ipc::Transfer { slot: 1, id: 1, rights: 0 });
+    pager_race(p, gone);
+}
+
+fn pager_race(p: crate::ipc::Parcel, expected: crate::pager::Outcome) {
     use crate::pager::{self, Outcome};
-    use abi::fault::{access, reply};
-    check(|| {
+    use abi::fault::access;
+    check(move || {
         let (calling, epoch) = Calling::new();
         let state = blocking_locks(|| Arc::new(SpinLock::new((calling, None))));
         let server = {
             let state = state.clone();
             thread::spawn(move || {
-                let mut p = crate::ipc::Parcel::EMPTY;
-                p.info = reply::RESUME.into();
                 let mut guard = state.lock();
                 if guard.0.answer() {
                     assert!(guard.1.replace(pager::answer(&p, access::READ, true)).is_none());
@@ -4031,10 +4061,12 @@ fn loom_pager_reply_deadline_and_teardown() {
         let guard = state.lock();
         assert_eq!(guard.0.reply.state(), ReplyState::Idle);
         assert!(!guard.0.threads.is_waiting(0, epoch));
-        match guard.1.unwrap() {
-            Outcome::Retry => assert_eq!(guard.0.answered, 1),
-            Outcome::Recover(pager::TIMEOUT | pager::GONE) => assert_eq!(guard.0.lost, 1),
-            other => panic!("unexpected pager result {other:?}"),
-        }
+        let winner = match (guard.0.answered, guard.0.timed_out, guard.0.lost) {
+            (1, 0, 0) => expected,
+            (0, 1, 1) => Outcome::Recover(pager::TIMEOUT),
+            (0, 0, 1) => Outcome::Recover(pager::GONE),
+            counts => panic!("unexpected pager counts {counts:?}"),
+        };
+        assert_eq!(guard.1, Some(winner));
     });
 }

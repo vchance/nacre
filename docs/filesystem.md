@@ -1163,7 +1163,11 @@ the choice is looked at again.
 Nothing in this section is needed before stage F3, and stages F1 and F2
 do not change (12.4.13). The kernel work is specified here as
 *requirements*; its design belongs in a kernel note of its own
-(`docs/pager.md`, accepted 2026-12-18). None of that kernel work is built.
+(`docs/pager.md`, accepted 2026-12-18). The first stage (M1) is built as ABI 4.0; M2 and M3 are not.
+As built, the pager is not in the file service: the test client runs its
+own, filling a page it got from the service's session buffer
+(`docs/filesystem-service.md`, "Demand mapping over the session buffer").
+The one cache and the service-side pager of 12.4.2 remain the design.
 
 #### 12.4.1 What a mapped file is elsewhere
 
@@ -1626,7 +1630,7 @@ exception:
 |---|---|---|
 | Pages of `VERSION` and `SHARED` maps | The file service: they are its data cache (D16) | The cache's fixed size. A page is in the cache once however many clients map it |
 | Private pages of a `PRIVATE` map | The client: source 1 is allocated from the budget it moved at open | Its size, agreed at open; past it a write fault fails `NO_MEMORY` |
-| The region's record; the page tables under the region | The client's domain (`docs/limits.md` 4.2, 4.3) | Counted with its other tables. Tables emptied by an unmap are freed only with the region, until the pager note says otherwise: a client's charge grows with the range it has ever touched |
+| The region's record; the page tables under the region | The client's domain (`docs/limits.md` 4.2, 4.3) | Counted with its other tables. A last-level table that a region's unmap empties is freed and refunded (`docs/pager.md` 3.1); the tables above stay until the address space goes |
 | The service's own record of a map (range, kind, counts) | The session's budget | A number of maps agreed at open; `FULL` past it |
 | `LOCK`ed chunks, `HOLD` dirty chunks | Still the service's pages. **Reserved** against a per-session allowance the manifest gives, taken from the cache as a volume's quota is taken from the pool: reservations never sum to more than the cache less a floor for everyone else | Refused at `MAP`, never at a fault |
 

@@ -741,7 +741,9 @@ impl Host for Hw {
         use crate::fault::{Access, Fault};
         use abi::fault::{access, kind};
         let (kind, address, access) = match *fault {
-            Fault::Memory { address, access } => {
+            Fault::Memory {
+                address, access, ..
+            } => {
                 let access = match access {
                     Access::Read => access::READ,
                     Access::Write => access::WRITE,
@@ -762,13 +764,24 @@ impl Host for Hw {
         }
     }
 
+    fn mapping_fault(fault: &crate::fault::Fault) -> bool {
+        matches!(
+            fault,
+            crate::fault::Fault::Memory {
+                translation: true,
+                ..
+            }
+        )
+    }
+
     fn resume_at(context: &mut Context, address: usize) {
         context.set_instruction_pointer(address as u64);
     }
 
-    fn recover_at(context: &mut Context, address: usize, unreached: u64) {
+    fn recover_at(context: &mut Context, address: usize, unreached: u64, cause: u64) {
         context.set_instruction_pointer(address as u64);
         context.set_argument(unreached);
+        context.set_fault_cause(cause);
     }
 
     fn enqueue(core: usize, priority: u16, run: Run<&Context>) {

@@ -167,6 +167,10 @@ impl<H: Host> Locked<'_, '_, H> {
     /// Takes the fault handler at `place`, which the walk has reached, from
     /// its domain or thread.
     fn delete_handler(&mut self, place: usize) {
+        if place >= PAGER_BASE {
+            self.close_pager(place);
+            return;
+        }
         let handler = if place < TABLE_PLACES + MAX_DOMAINS {
             self.domain(place - TABLE_PLACES).handler.take()
         } else {

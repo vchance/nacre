@@ -706,6 +706,55 @@ fn open_refused(what: &str, message: &Message) -> bool {
     }
 }
 
+// A reader takes a real hardware fault. The original thread can still
+// make file-service calls while that reader is stopped in the kernel.
+extern "C" fn read_version(done: usize) -> ! {
+    let address = wiring::REGION_AT as *const u8;
+    // SAFETY: the parent reserved one page here. The pager publishes a
+    // read-only frame before retrying the load and waits for our signal.
+    let valid = unsafe {
+        b"version one".iter().enumerate().all(|(i, &byte)| address.add(i).read_volatile() == byte)
+            && address.add(PAGE - 1).read_volatile() == 0
+    };
+    if !valid { println!("filetest: WRONG demand page"); }
+    let _ = user::signal(done as u64);
+    user::thread_exit()
+}
+
+fn demand_version(session: &mut Session, version: u64) -> Result<(), Refused> {
+    const FRAME: usize = 0x4000_a500_0000;
+    const STACK: usize = 0x4000_a600_0000;
+    const BADGE: u64 = 73;
+    let mut file = session.demand_mapping(version, 0, PAGE as u64, false)?;
+    let source = allocate(1).map_err(Refused::Call)?;
+    map(source, FRAME).map_err(Refused::Call)?;
+    let endpoint = create_endpoint(BUDGET).map_err(Refused::Call)?;
+    let answer = create_reply(BUDGET).map_err(Refused::Call)?;
+    let done = create_notification(BUDGET).map_err(Refused::Call)?;
+    user::pager::attach(wiring::REGION, [Some(source), None], endpoint, BADGE).map_err(Refused::Call)?;
+    let stack = allocate(8).map_err(Refused::Call)?;
+    map(stack, STACK).map_err(Refused::Call)?;
+    let thread = user::thread_create(BUDGET).map_err(Refused::Call)?;
+    user::thread_start(thread, read_version, STACK + 8 * PAGE, done as usize).map_err(Refused::Call)?;
+    let deadline = clock() + 10_000_000_000;
+    let got = receive(endpoint, answer, 0, deadline).map_err(Refused::Call)?;
+    // SAFETY: FRAME maps the sole fresh source page. Only the waiting
+    // reader will see it after publication. We never write it again.
+    let retry = unsafe {
+        file.serve_read(&got.message, BADGE, wiring::REGION, 0, &mut *(FRAME as *mut [u8; PAGE]))?
+    };
+    reply(answer, &retry).map_err(Refused::Call)?;
+    wait_until(done, 0, deadline).map_err(Refused::Call)?;
+    file.release()?;
+    // The worker can still be returning from SIGNAL. Keep its stack
+    // mapped until domain exit.
+    for slot in [thread, source, endpoint, answer, done] {
+        delete(slot).map_err(Refused::Call)?;
+    }
+    println!("filetest: faulted in an older version and read its zero tail");
+    Ok(())
+}
+
 fn test() -> Result<(), Refused> {
     let grant = wiring::SERVICE;
     // Before any session is taken back. A token that is not there is refused
@@ -779,6 +828,7 @@ fn test() -> Result<(), Refused> {
     let then = a.open_at(ledger, first.commit)?;
     let got = a.read(then, 0, 0, &mut buffer)?;
     let mut fine = same("an older version", &buffer[..got], b"version one");
+    demand_version(&mut a, then)?;
     let free = slots::free();
     let mut snapshot = a.version_mapping(then, 0, 64)?;
     let at = snapshot.address();
@@ -833,6 +883,26 @@ fn test() -> Result<(), Refused> {
         println!("filetest: read an older version of a file that had moved, and a folder as it was");
     } else {
         println!("filetest: WRONG, history ({before} names then, {after} now)");
+    }
+
+    // A second session sees the original bytes until the private map
+    // commits the dirty range. Its historical handle stays fixed.
+    let mut private = a.demand_mapping(ledger, 0, PAGE as u64, true)?;
+    private.store(8, b"new")?;
+    let got = b.read(theirs, 0, 0, &mut buffer)?;
+    let mut fine = same("before write-back", &buffer[..got], b"version two");
+    fine &= private.counts()?[1] == 1;
+    let (written, commit) = private.write_back(8, 3, true)?;
+    fine &= written == 3 && commit.is_some() && private.counts()?[1] == 0;
+    private.release()?;
+    let got = b.read(theirs, 0, 0, &mut buffer)?;
+    fine &= same("after write-back", &buffer[..got], b"version new");
+    let got = a.read(then, 0, 0, &mut buffer)?;
+    fine &= same("history after write-back", &buffer[..got], b"version one");
+    if fine {
+        println!("filetest: private changes became visible at write-back");
+    } else {
+        println!("filetest: WRONG private write-back");
     }
 
     // The two marks.

@@ -230,9 +230,12 @@ impl<A: Arch> AddressSpace<A> {
             // will own, mapped by the window at `bytes` for `PAGE` bytes.
             fill(unsafe { core::slice::from_raw_parts_mut(bytes, PAGE) });
             if matches!(kind, Kind::Code) {
-                A::sync_code(bytes as usize, PAGE);
+                A::clean_code(bytes as usize, PAGE);
             }
         });
+        if matches!(kind, Kind::Code) {
+            A::invalidate_code();
+        }
         // SAFETY: a table of this space.
         unsafe { table::<A>(leaf)[slot] = A::user_leaf_entry(page, kind) };
         A::publish_tables();
@@ -359,7 +362,7 @@ impl<A: Arch> AddressSpace<A> {
                     if A::user_frame(entry).is_none()
                         || (kind != Kind::ReadOnly && ((entry ^ wanted) & access_bits != 0 || access_bits == 0))
                     {
-                        return Err(Refusal::NotPermitted);
+                        return Err(Refusal::Invalid);
                     }
                     replaced += 1;
                 }
@@ -386,13 +389,17 @@ impl<A: Arch> AddressSpace<A> {
             self.publish();
             shootdown();
         }
+        // All cleaned and one invalidation, before any entry can be run.
+        if kind == Kind::Code {
+            for page in 0..count {
+                A::with_window(0, frame(page), |p| A::clean_code(p as usize, PAGE));
+            }
+            A::invalidate_code();
+        }
         let mut page = 0;
         for (leaf, slot, take) in leaves {
             for i in slot..slot + take {
                 let physical = frame(page);
-                if kind == Kind::Code {
-                    A::with_window(0, physical, |p| A::sync_code(p as usize, PAGE));
-                }
                 // SAFETY: these slots were empty or cleared above and
                 // the caller holds the domain's mapping lock.
                 unsafe { table::<A>(leaf)[i] = A::user_leaf_entry(physical, kind) };
@@ -409,19 +416,100 @@ impl<A: Arch> AddressSpace<A> {
         Ok(count - replaced)
     }
 
+    /// Link up to three of the tables a region run of `count` pages at `start`
+    /// still lacks, empty. For a run that lacks more than `map_region` may
+    /// link in one hold: what is left the next hold can. Nothing is linked if
+    /// the limit cannot pay for all of them.
+    pub(crate) fn link_region_tables(
+        &mut self,
+        start: usize,
+        count: usize,
+    ) -> Result<(), crate::pager::Refusal> {
+        use crate::pager::Refusal;
+        let last = start + (count - 1) * PAGE;
+        // The two ends: a run of at most one leaf span has no table between.
+        let ends = [start, last];
+        let mut missing = 0;
+        for (n, address) in ends.into_iter().enumerate() {
+            let mut current = Some(self.root);
+            for depth in 0..3 {
+                current = current.and_then(|at| {
+                    // SAFETY: a table of this space, read only.
+                    let entry = unsafe { table::<A>(at)[index(address, depth)] };
+                    (entry != 0).then(|| A::table_address(entry))
+                });
+                let span = PAGE << (9 * (3 - depth));
+                if current.is_none() && (n == 0 || start / span != last / span) {
+                    missing += 1;
+                }
+            }
+        }
+        if missing > self.limit.saturating_sub(self.tables) {
+            return Err(Refusal::NoMemory);
+        }
+        let mut made = 0;
+        for address in ends {
+            let mut current = self.root;
+            for depth in 0..3 {
+                let slot = index(address, depth);
+                // SAFETY: a table of this space, borrowed only here.
+                let entry = unsafe { table::<A>(current)[slot] };
+                current = if entry != 0 {
+                    A::table_address(entry)
+                } else if made == 3 {
+                    break;
+                } else {
+                    let next = self.allocate_table().ok_or(Refusal::NoMemory)?;
+                    // A walker that finds the link must find the table zeroed.
+                    A::publish_tables();
+                    // SAFETY: as above.
+                    unsafe { table::<A>(current)[slot] = A::user_table_entry(next) };
+                    made += 1;
+                    next
+                };
+            }
+        }
+        self.publish();
+        Ok(())
+    }
+
     /// Clear part of [start, end) under the address-space lock. Resume at
-    /// `next` with the same end. Retain empty tables and publish all clears
-    /// before returning. Invalid ranges leave the space untouched.
+    /// `next` with the same end. A last-level table this leaves empty is
+    /// unlinked and freed: the caller refunds what `table_count` dropped by.
+    /// If any translation was removed, `shootdown` is called once, after the
+    /// clears are published and before any table is freed; it must leave no
+    /// core able to walk these tables with what it had cached. Invalid ranges
+    /// leave the space untouched.
     #[must_use]
-    pub fn region_unmap_step(&mut self, start: usize, end: usize) -> Option<RegionUnmap> {
+    pub fn region_unmap_step(
+        &mut self,
+        start: usize,
+        end: usize,
+        shootdown: impl FnOnce(),
+    ) -> Option<RegionUnmap> {
+        self.region_unmap_within(start, end, 512, shootdown)
+    }
+
+    pub(crate) fn region_unmap_within(
+        &mut self,
+        start: usize,
+        end: usize,
+        limit: usize,
+        shootdown: impl FnOnce(),
+    ) -> Option<RegionUnmap> {
+        let limit = limit.min(512);
         if start < USER_BASE || start >= end || end > USER_END || (start | end) % PAGE != 0 {
             return None;
         }
         let mut left = 2048;
         let mut next = start;
         let mut pages = 0;
-        'walk: while next < end && pages < 512 && left > 0 {
+        // (table above, slot, table) of each emptied: each costs 512 reads.
+        let mut emptied = [(0usize, 0usize, 0usize); 4];
+        let mut empties = 0;
+        'walk: while next < end && pages < limit && left > 0 {
             let mut current = self.root;
+            let mut above = (0, 0);
             for depth in 0..3 {
                 let span = PAGE << (9 * (3 - depth));
                 // Scan adjacent holes without rereading their parents.
@@ -433,6 +521,7 @@ impl<A: Arch> AddressSpace<A> {
                         if left == 0 {
                             break 'walk;
                         }
+                        above = (current, index(next, depth));
                         current = A::table_address(entry);
                         break;
                     }
@@ -444,52 +533,127 @@ impl<A: Arch> AddressSpace<A> {
             }
             // SAFETY: the last link names our leaf table, borrowed only here.
             let leaf = unsafe { table::<A>(current) };
-            for entry in &mut leaf[index(next, 3)..] {
-                if next == end || pages == 512 || left == 0 {
-                    break 'walk;
-                }
-                left -= 1;
-                if *entry != 0 {
-                    *entry = 0;
+            let first = index(next, 3);
+            let mut at = first;
+            let before = pages;
+            while at < 512 && next != end && pages != limit && left != 0 {
+                if leaf[at] != 0 {
+                    // Once an entry goes, the whole table must be looked at:
+                    // keep the reads for that, or leave it for the next hold.
+                    if pages == before && left < 512 - (at - first) {
+                        break 'walk;
+                    }
+                    leaf[at] = 0;
                     pages += 1;
                 }
+                left -= 1;
+                at += 1;
                 next += PAGE;
             }
+            if pages != before {
+                // Entries `first..at` are clear; the rest must be read.
+                let empty = leaf[at..].iter().chain(&leaf[..first]).all(|&entry| {
+                    left -= 1;
+                    entry == 0
+                });
+                if empty {
+                    emptied[empties] = (above.0, above.1, current);
+                    empties += 1;
+                }
+            }
+        }
+        for &(parent, slot, _) in &emptied[..empties] {
+            // SAFETY: a table of this space; nothing else borrows it now.
+            unsafe { table::<A>(parent)[slot] = 0 };
         }
         if pages != 0 {
             self.publish();
+            shootdown();
+        }
+        // No core can reach them now.
+        for &(_, _, address) in &emptied[..empties] {
+            self.free_table(address);
         }
         Some(RegionUnmap { next, pages })
     }
 
-    /// Check a proposed pager region under the address-space lock. Skip
-    /// absent subtrees. Even an empty leaf table can cost 512 reads, so
-    /// exhaust the read allowance before doing any more table accesses.
+    /// Check a proposed pager region under the address-space lock. Scans each
+    /// table in place, one read an entry, skipping absent subtrees, and gives
+    /// up (`None`) rather than read more than 2 048: an empty leaf table can
+    /// cost 512 of them.
     pub fn region_empty(&self, start: usize, end: usize) -> Option<bool> {
         if start < USER_BASE || start >= end || end > USER_END || (start | end) % PAGE != 0 {
             return None;
         }
         let mut left = 2048usize;
         let mut at = start;
-        while at < end {
+        'walk: while at < end {
             let mut current = self.root;
-            for depth in 0..4 {
-                left = left.checked_sub(1)?;
-                // SAFETY: the root belongs to this space, and each nonzero
-                // intermediate entry points at one of its lower tables.
-                let entry = unsafe { table::<A>(current)[index(at, depth)] };
-                if entry == 0 {
-                    let span = PAGE << (9 * (3 - depth));
+            for depth in 0..3 {
+                let span = PAGE << (9 * (3 - depth));
+                loop {
+                    left = left.checked_sub(1)?;
+                    // SAFETY: the root belongs to this space, and each nonzero
+                    // intermediate entry points at one of its lower tables.
+                    let entry = unsafe { table::<A>(current)[index(at, depth)] };
+                    if entry != 0 {
+                        current = A::table_address(entry);
+                        break;
+                    }
                     at = (at | (span - 1)) + 1;
+                    if at >= end || index(at, depth) == 0 {
+                        continue 'walk;
+                    }
+                }
+            }
+            // SAFETY: a leaf table of this space, read only.
+            let leaf = unsafe { table::<A>(current) };
+            for &entry in &leaf[index(at, 3)..] {
+                if at == end {
                     break;
                 }
-                if depth == 3 {
+                left = left.checked_sub(1)?;
+                if entry != 0 {
                     return Some(false);
                 }
-                current = A::table_address(entry);
+                at += PAGE;
             }
         }
         Some(true)
+    }
+
+    /// Whether the entry for the page of `address` already lets the program do
+    /// `access` (`abi::fault::access`) there: what a retry would find.
+    pub(crate) fn allows(&self, address: usize, access: u64) -> bool {
+        use abi::fault::access as mode;
+        if !(USER_BASE..USER_END).contains(&address) {
+            return false;
+        }
+        let mut current = self.root;
+        for depth in 0..3 {
+            // SAFETY: tables of this space, read only.
+            let entry = unsafe { table::<A>(current)[index(address, depth)] };
+            if entry == 0 {
+                return false;
+            }
+            current = A::table_address(entry);
+        }
+        // SAFETY: as above.
+        let entry = unsafe { table::<A>(current)[index(address, 3)] };
+        if A::user_frame(entry).is_none() {
+            return false;
+        }
+        // Only the access bits: hardware may set others (accessed, dirty).
+        let ro = A::user_leaf_entry(0, Kind::ReadOnly);
+        let rw = A::user_leaf_entry(0, Kind::Data);
+        let rx = A::user_leaf_entry(0, Kind::Code);
+        let bits = (ro ^ rw) | (ro ^ rx);
+        match access {
+            mode::READ => true,
+            mode::WRITE => (entry ^ rw) & bits == 0,
+            mode::EXECUTE => (entry ^ rx) & bits == 0,
+            _ => false,
+        }
     }
 
     /// The frame behind the program page at `address`, if the program can read it.
@@ -601,15 +765,15 @@ mod tests {
             (start, USER_END + PAGE),
             (0, end),
         ] {
-            assert_eq!(space.region_unmap_step(a, b), None);
+            assert_eq!(space.region_unmap_step(a, b, || {}), None);
         }
-        let first = space.region_unmap_step(start, end).unwrap();
+        let first = space.region_unmap_step(start, end, || {}).unwrap();
         assert_eq!(first.pages, 512);
         assert!(first.needs_shootdown());
         assert_eq!(first.next, end - PAGE);
         assert_eq!(space.lookup(first.next - PAGE), None);
         assert!(space.lookup(first.next).is_some());
-        let last = space.region_unmap_step(first.next, end).unwrap();
+        let last = space.region_unmap_step(first.next, end, || {}).unwrap();
         assert_eq!(
             last,
             RegionUnmap {
@@ -635,18 +799,61 @@ mod tests {
         space.map_shared(stop, PAGE, Kind::Data).unwrap();
         let tables = space.table_count();
         let end = stop + PAGE;
-        let first = space.region_unmap_step(USER_BASE, end).unwrap();
+        let first = space.region_unmap_step(USER_BASE, end, || {}).unwrap();
         assert_eq!(first.next, stop);
         assert!(!first.needs_shootdown());
         assert!(space.lookup(stop).is_some());
         assert!(
             space
-                .region_unmap_step(stop, end)
+                .region_unmap_step(stop, end, || {})
                 .unwrap()
                 .needs_shootdown()
         );
         assert_eq!(space.lookup(stop), None);
-        assert_eq!(space.table_count(), tables);
+        // The leaf table that lost its last translation is gone; the three
+        // that were empty already stay.
+        assert_eq!(space.table_count(), tables - 1);
+    }
+
+    #[test]
+    fn region_unmap_frees_only_the_leaf_tables_it_empties() {
+        let _world = World::new(64);
+        let mut space = AddressSpace::<Fake>::new().unwrap();
+        // Two spans of pages, and one more page past the range in the second.
+        for n in (0..520).chain([600]) {
+            space
+                .map_shared(USER_BASE + n * PAGE, PAGE, Kind::Data)
+                .unwrap();
+        }
+        assert_eq!(space.table_count(), 5);
+        let (mut next, end) = (USER_BASE, USER_BASE + 520 * PAGE);
+        let mut shoots = 0;
+        while next < end {
+            next = space
+                .region_unmap_within(next, end, 5, || shoots += 1)
+                .unwrap()
+                .next;
+        }
+        assert_eq!(space.table_count(), 4, "the first leaf only");
+        assert_eq!(shoots, 104);
+        assert!(space.entry(USER_BASE + 600 * PAGE).is_some());
+        let last = USER_BASE + 600 * PAGE;
+        let _ = space.region_unmap_step(last, last + PAGE, || {});
+        assert_eq!(space.table_count(), 3);
+        assert_eq!(space.region_empty(USER_BASE, USER_BASE + 4096 * PAGE), Some(true));
+    }
+
+    #[test]
+    fn region_empty_reads_each_entry_once() {
+        let _world = World::new(64);
+        let mut space = AddressSpace::<Fake>::new().unwrap();
+        // One empty leaf table, as `MAP` and `UNMAP` leave.
+        space.map_shared(USER_BASE, PAGE, Kind::Data).unwrap();
+        space.unmap(USER_BASE);
+        for pages in [512, 513, 1536] {
+            let end = USER_BASE + pages * PAGE;
+            assert_eq!(space.region_empty(USER_BASE, end), Some(true), "{pages}");
+        }
     }
 
     #[test]
@@ -659,9 +866,9 @@ mod tests {
             next: end,
             pages: 0,
         };
-        assert_eq!(space.region_unmap_step(start, end), Some(empty));
+        assert_eq!(space.region_unmap_step(start, end, || {}), Some(empty));
         space.map_shared(end - PAGE, PAGE, Kind::Data).unwrap();
-        let step = space.region_unmap_step(start, end).unwrap();
+        let step = space.region_unmap_step(start, end, || {}).unwrap();
         assert_eq!(
             step,
             RegionUnmap {
@@ -669,6 +876,6 @@ mod tests {
                 pages: 1
             }
         );
-        assert_eq!(space.region_unmap_step(start, end), Some(empty));
+        assert_eq!(space.region_unmap_step(start, end, || {}), Some(empty));
     }
 }

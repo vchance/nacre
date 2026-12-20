@@ -167,6 +167,9 @@ pub(super) struct Deletion {
     id: u64,
 }
 
+mod regions;
+pub(super) use regions::RegionMapWork;
+
 impl<H: Host> Locked<'_, '_, H> {
     /// The tag of ring `which` of the capability whose node is `node`.
     fn tag(node: u16, which: usize) -> u32 {
@@ -181,9 +184,9 @@ impl<H: Host> Locked<'_, '_, H> {
 
     /// Records a mapping of the memory object `id` into domain `e` at
     /// `address`, which the caller has checked, with no page mapped yet: on
-    /// its three rings, holding a reference to the object. The record comes
+    /// its rings, holding a reference to the object. The record comes
     /// out of the budget of `e`. The caller maps at least a page in the same
-    /// hold, or removes the record again.
+    /// hold, removes the record, or links a pager reservation or source.
     fn map_record(
         &mut self,
         e: usize,
@@ -193,7 +196,10 @@ impl<H: Host> Locked<'_, '_, H> {
         notice: Option<Notice>,
     ) -> Result<RecordId, u64> {
         let g = &mut *self.g;
-        let pages = g.objects.get(id).ok_or(status::NO_CAPABILITY)?.page_count();
+        let pages = match g.objects.get(id).ok_or(status::NO_CAPABILITY)? {
+            Object::Region { .. } => g.pager_region(e, address).expect("reserved before linking").pages,
+            object => object.page_count(),
+        };
         let domain = g.domains[e].as_mut().expect("no such domain");
         let budget = domain.budget;
         // In a page of the domain's budget's.
@@ -245,13 +251,27 @@ impl<H: Host> Locked<'_, '_, H> {
         let (pages, mut at) = (record.pages as usize, record.mapped as usize);
         let end = pages.min(at.saturating_add(most));
         let mut failed = None;
+        let mut end = end;
+        // A reservation may have appeared since the previous batch: the batch
+        // stops short of the first.
+        let reserved = domain.regions.as_ref().and_then(|r| {
+            r.first_in(record.address + at * PAGE, record.address + end * PAGE)
+        });
+        if let Some(address) = reserved {
+            end = (address - record.address) / PAGE;
+            failed = Some(status::BAD_ADDRESS);
+        }
+        if matches!(kind, Access::Code) {
+            // The memory was written as data: the instruction side must see
+            // that before anything can run it.
+            for page in at..end {
+                let frame = object.page_address(page);
+                H::with_window(0, frame, |p| H::clean_code(p as usize, PAGE));
+            }
+            H::invalidate_code();
+        }
         while at < end {
             let frame = object.page_address(at);
-            if matches!(kind, Access::Code) {
-                // The memory was written as data: the instruction side must
-                // see that before anything can run it.
-                H::with_window(0, frame, |page| H::sync_code(page as usize, PAGE));
-            }
             if let Err(error) = domain.space.write_shared(record.address + at * PAGE, frame, kind) {
                 failed = Some(match error {
                     MapError::NoMemory => status::NO_MEMORY,
@@ -471,6 +491,21 @@ impl<H: Host> Locked<'_, '_, H> {
         let g = &mut *self.g;
         let record = *g.records.get(id);
         let d = usize::from(record.domain);
+        if let Some(region) = record.source_region() {
+            return self.detach_step(d, region, allowance);
+        }
+        if matches!(g.objects.get(record.object), Some(Object::Region { .. })) {
+            if !self.detach_step(d, record.object, allowance) {
+                return false;
+            }
+            let g = &mut *self.g;
+            let region = g.domains[d].as_ref().and_then(|domain| domain.regions.as_ref())
+                .and_then(|index| index.find(record.address)).expect("linked region");
+            assert_eq!(region.object, record.object);
+            assert!(g.release_region(d, region));
+            allowance.took(0);
+        }
+        let g = &mut *self.g;
         let mapped = record.mapped as usize;
         let take = mapped.min(allowance.left());
         if take != 0 {
@@ -485,11 +520,21 @@ impl<H: Host> Locked<'_, '_, H> {
         if take < mapped {
             return false;
         }
+        self.unlink_record(id);
+        true
+    }
+
+    fn unlink_record(&mut self, id: RecordId) {
+        let record = *self.g.records.get(id);
+        let d = usize::from(record.domain);
         let g = &mut *self.g;
         let domain = g.domains[d].as_mut().expect("a mapping's domain is there");
         g.records.unlink(records::DOMAIN, &mut domain.records.first, id);
-        let first = g.objects.get_mut(record.object).and_then(Object::mapped_mut);
-        g.records.unlink(records::OBJECT, first.expect("a mapping's object is memory"), id);
+        let first = match g.objects.get_mut(record.object) {
+            Some(Object::Memory { regions, .. }) if record.source_region().is_some() => Some(regions),
+            object => object.and_then(Object::mapped_mut),
+        };
+        g.records.unlink(records::OBJECT, first.expect("a linked mapping object"), id);
         if let Some((tag, first)) = g.records.untie(id) {
             g.heads[(tag / 2) as usize][(tag % 2) as usize] = first;
         }
@@ -506,7 +551,6 @@ impl<H: Host> Locked<'_, '_, H> {
             self.notify_unmapped(record.notice, record.bits);
         }
         self.release(record.object);
-        true
     }
 
     /// A mapping with an unmap notice has gone: sets `bits` in the
@@ -569,6 +613,15 @@ impl<H: Host> Locked<'_, '_, H> {
         })
     }
 
+    /// As `held_elsewhere`, counting only capabilities with `CONTROL`.
+    fn controlled_elsewhere(&self, d: usize, slot: usize, object: ObjectId) -> bool {
+        self.tables.iter().enumerate().any(|(e, table)| {
+            table.iter().any(|(s, c)| {
+                c.object == object && c.rights & rights::CONTROL != 0 && (e, s) != (d, slot)
+            })
+        })
+    }
+
     /// A mapping that must go before the capability in `slot` of domain `d`
     /// can: one made through it, or, if it is the last capability that can be
     /// used to device memory, any mapping of that memory (`MAP_INTO`'s in
@@ -577,6 +630,17 @@ impl<H: Host> Locked<'_, '_, H> {
         let capability = self.tables[d].peek(slot)?;
         if let Some(own) = self.first_mapped(slot_place(d, slot), OWN) {
             return Some(own);
+        }
+        match self.g.objects.get(capability.object) {
+            // The region goes with the last capability that controls it.
+            Some(Object::Region { mapped, .. })
+                if capability.rights & rights::CONTROL != 0
+                    && !self.controlled_elsewhere(d, slot, capability.object) =>
+            {
+                return *mapped;
+            }
+            Some(Object::Memory { regions: Some(record), .. }) if !self.held_elsewhere(d, slot, capability.object) => return Some(*record),
+            _ => {}
         }
         if capability.kind != Kind::DeviceMemory {
             return None;
@@ -858,13 +922,30 @@ impl<H: Host> Locked<'_, '_, H> {
             assert_eq!(ring.len(), domain.records.len(), "domain {d}'s ring and its pool");
             assert_eq!(
                 domain.charged,
-                domain.space.table_count() + domain.records.pages(),
+                domain.space.table_count() + domain.records.pages() + domain.regions.as_deref().map_or(0, crate::pager::Regions::frames),
                 "domain {d} is charged for its tables and records"
             );
             for id in ring {
                 let record = self.g.records.get(id);
                 assert_eq!(usize::from(record.domain), d);
                 let object = self.g.objects.get(record.object).expect("a mapping keeps its object");
+                if let Some(region) = record.source_region() {
+                    let Object::Memory { regions, .. } = object else { panic!("region source") };
+                    assert!(self.ring(records::OBJECT, *regions).contains(&id));
+                    assert!(self.g.attachment(region).unwrap().links.contains(&Some(id)));
+                    assert!(all.insert(id));
+                    continue;
+                }
+                if let Object::Region { mapped, .. } = object {
+                    let region = domain.regions.as_ref().unwrap().find(record.address).unwrap();
+                    assert_eq!(region.object, record.object);
+                    assert_eq!(region.pages, record.pages as usize);
+                    assert_eq!(*mapped, Some(id));
+                    assert_eq!(record.mapped, 0);
+                    assert!(all.insert(id));
+                    *by_object.entry(record.object).or_default() += 1;
+                    continue;
+                }
                 assert_eq!(object.page_count(), record.pages as usize);
                 assert!((1..=record.pages).contains(&record.mapped), "a mapping of no page, or of too many");
                 let making = record.maker != 0;

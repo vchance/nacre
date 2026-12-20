@@ -516,7 +516,7 @@ impl Rig {
         let ahead = self.scheduler.charged_ahead();
         let global = self.scheduler.global();
         for domain in global.domains.iter().flatten() {
-            assert_eq!(domain.charged, domain.space.table_count() + domain.records.pages());
+            assert_eq!(domain.charged, domain.space.table_count() + domain.records.pages() + domain.regions.as_deref().map_or(0, crate::pager::Regions::frames));
         }
         let mut paid = -(ahead as isize);
         let mut chunks = 0usize;

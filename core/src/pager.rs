@@ -4,10 +4,8 @@ pub mod binding;
 use crate::ipc::Parcel;
 use abi::fault::{access, reply};
 
-/// Internal cause encodings until the region ABI is published.
-pub const TIMEOUT: u64 = u64::MAX;
-pub const GONE: u64 = u64::MAX - 1;
-pub const FAIL: u32 = 4;
+pub use abi::fault::cause::{PAGER_GONE as GONE, PAGER_TIMEOUT as TIMEOUT};
+pub use abi::fault::reply::FAIL;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Outcome {
@@ -33,7 +31,9 @@ pub fn answer(parcel: &Parcel, access: u64, in_recovery: bool) -> Outcome {
     if !parcel.has_transfers() && b | c | d == 0 {
         match (parcel.info & abi::info::LABEL) as u32 {
             reply::RESUME if cause == 0 => return Outcome::Retry,
-            FAIL if !matches!(cause, 0 | TIMEOUT | GONE) => {
+            FAIL if cause <= abi::info::LABEL
+                && !matches!(cause, 0 | TIMEOUT | GONE | abi::fault::kind::REGION) =>
+            {
                 return failed(cause, access, in_recovery);
             }
             _ => {}
@@ -61,7 +61,13 @@ mod tests {
             p.words[i] = 0;
         }
         p.info = FAIL.into();
-        for cause in [0, GONE, TIMEOUT] {
+        for cause in [
+            0,
+            GONE,
+            TIMEOUT,
+            abi::fault::kind::REGION,
+            abi::info::LABEL + 1,
+        ] {
             p.words[0] = cause;
             assert_eq!(answer(&p, access::READ, true), Outcome::Recover(GONE));
         }
@@ -108,21 +114,37 @@ pub enum Refusal {
 /// The index fits in one budgeted page and needs no fault-time allocation.
 pub struct Regions {
     entries: [Option<Region>; 64],
+    /// Stable endpoint derivation slots, independent of sorted address order.
+    pub(crate) places: [Option<ObjectId>; 64],
     len: usize,
 }
 
 const _: () = assert!(core::mem::size_of::<Regions>() <= PAGE);
 
+impl crate::frames::Blank for Regions {
+    const BLANK: Self = Self {
+        entries: [None; 64],
+        places: [None; 64],
+        len: 0,
+    };
+}
+
 impl Default for Regions {
     fn default() -> Self {
-        Self {
-            entries: [None; 64],
-            len: 0,
-        }
+        <Self as crate::frames::Blank>::BLANK
     }
 }
 
 impl Regions {
+    #[cfg(any(test, feature = "fake"))]
+    pub(crate) fn frames(&self) -> usize {
+        1 + self.places.iter().flatten().count()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
     fn before(&self, address: usize) -> usize {
         self.entries[..self.len].partition_point(|r| r.unwrap().start <= address)
     }
@@ -130,6 +152,18 @@ impl Regions {
     pub fn find(&self, address: usize) -> Option<Region> {
         let r = self.entries[self.before(address).checked_sub(1)?]?;
         ((address - r.start) / PAGE < r.pages).then_some(r)
+    }
+
+    /// The lowest reserved address in `start..end`.
+    pub fn first_in(&self, start: usize, end: usize) -> Option<usize> {
+        if start >= end {
+            return None;
+        }
+        if self.find(start).is_some() {
+            return Some(start);
+        }
+        let next = self.entries.get(self.before(start)).copied().flatten()?;
+        (next.start < end).then_some(next.start)
     }
 
     pub fn insert<A: Arch>(&mut self, space: &AddressSpace<A>, r: Region) -> Result<(), Refusal> {
@@ -260,6 +294,16 @@ pub struct Source {
 }
 
 impl Region {
+    /// Whether the ceiling ever allows `mode` (`abi::fault::access`).
+    pub fn permits(&self, mode: u64) -> bool {
+        match mode {
+            access::READ => true,
+            access::WRITE => self.ceiling == Kind::Data,
+            access::EXECUTE => self.ceiling == Kind::Code,
+            _ => false,
+        }
+    }
+
     /// Validate both ranges before touching any page table. The caller
     /// checks the old entry permissions separately on replacement.
     pub fn map_start(
@@ -340,4 +384,11 @@ fn pager_both_bounds_and_both_permissions_apply() {
         Err(Refusal::NotPermitted)
     );
     assert_eq!(region.map_start(all, 0, 0, 1, Kind::Data), Ok(region.start));
+}
+
+pub struct Attachment {
+    pub(crate) binding: binding::Binding,
+    pub(crate) links: [Option<crate::records::RecordId>; 2],
+    pub(crate) place: usize,
+    pub(crate) unmap: Option<(usize, usize)>,
 }

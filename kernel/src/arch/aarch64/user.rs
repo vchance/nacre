@@ -65,6 +65,11 @@ impl Context {
         self.frame.x[0] = value;
     }
 
+    /// Second argument to a recovery entry.
+    pub fn set_fault_cause(&mut self, cause: u64) {
+        self.frame.x[1] = cause;
+    }
+
     pub fn instruction_pointer(&self) -> u64 {
         self.frame.elr
     }
@@ -155,13 +160,29 @@ pub fn trapped(frame: &Frame, interrupted: bool) -> ! {
     }
 }
 
-/// Call after writing instructions, before running them.
-pub fn sync_code(address: usize, length: usize) {
+/// Call after writing instructions, before `invalidate_code`: cleans them to
+/// the point of unification.
+pub fn clean_code(address: usize, length: usize) {
+    let kind: u64;
+    // SAFETY: reads the cache type register; no memory.
+    unsafe { asm!("mrs {}, ctr_el0", out(reg) kind, options(nomem, nostack)) };
+    // `DminLine`: the smallest data line, as a power of two of words.
+    let line = 4usize << ((kind >> 16) & 0xf);
     // SAFETY: cache maintenance only; the range is the caller's mapped memory.
     unsafe {
-        for line in (address & !63..address + length).step_by(64) {
-            asm!("dc cvau, {}", in(reg) line, options(nostack));
+        for at in (address & !(line - 1)..address + length).step_by(line) {
+            asm!("dc cvau, {}", in(reg) at, options(nostack));
         }
-        asm!("dsb ish", "ic iallu", "dsb ish", "isb", options(nostack));
+        // Complete while the address still translates: the caller may remap
+        // its window next.
+        asm!("dsb ish", options(nostack));
     }
+}
+
+/// After `clean_code`, before any core can run what was cleaned: invalidates
+/// the instruction cache of every core. By address through a window would not
+/// reach the program's lines in a VIPT cache, so all of it goes.
+pub fn invalidate_code() {
+    // SAFETY: cache maintenance only.
+    unsafe { asm!("ic ialluis", "dsb ish", "isb", options(nostack)) };
 }

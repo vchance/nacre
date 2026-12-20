@@ -6,10 +6,18 @@ page-table updates and bounded teardown. See `core/src/pager.rs`,
 `core/src/pager/binding.rs` and `core/src/space.rs`. Host tests exercise
 these operations. Loom models the reply, deadline and teardown race.
 
-The scheduler still needs to link region objects into the domain and
-source rings, charge the budget, route faults, and drive shootdowns and
-timers. The internal operations rely on the caller holding the mapping
-lock. No region calls are exposed and the ABI is unchanged.
+ABI 4.0 exposes the four M1 calls through `user::pager`. The scheduler
+serializes reservations, attachment, page-table updates and teardown
+under the world lock. See `core/src/scheduler/mapping/regions.rs` and
+`core/src/scheduler/faults.rs`. Ordinary mappings check reservations
+even when resuming a partially completed map.
+
+The matrix runs two guest checks. In `lazy`, the parent fills a page
+on a write fault and retries the instruction. In `filetest`, one thread
+faults on a historical file page and a second thread fetches it over a
+file session, maps the frame read-only and replies. The reader checks
+the saved bytes and zero tail. A separate test checks visibility before
+and after explicit private write-back.
 
 This is the kernel design behind `docs/filesystem.md` section 12.4.4.
 That section is the requirement. A name or an argument here may change.
@@ -18,10 +26,10 @@ most three new page-table frames, at most 64 regions in one frame, no
 allocation on the fault path, and no hold longer than `docs/realtime.md`
 section 7.
 
-The eager mapping extension in `docs/filesystem-service.md` copies a
-fixed version into a bounded memory object. The shared chunk cache
-described in section 12.4 remains future work. The file service remains the only pager that is allowed to use
-the mechanism once it exists (12.4.2, item 7).
+The file-service protocol in `docs/filesystem-service.md` also supports
+eager snapshots, private edits and explicit write-back. The test pager
+runs in the client and copies a page from a session buffer. Cross-client
+cache sharing and a pager loop inside the file service remain future work.
 
 ## 1. What a region is
 
@@ -34,22 +42,21 @@ victim. Those stay in the file service (12.4.2).
 
 The client, or the task that made the client, creates the region. The
 pager does not. The client keeps a capability that can delete the
-region and derives one with `PAGE` only. `PAGE` is a new right. Its bit
-is chosen when this note is accepted. It is not `DESTROY`, not
-`CONTROL`, and not a right that ends a domain. A holder of `PAGE` alone
-cannot delete the region, raise its ceiling, change its deadline, or
-map outside it.
-
-`PAGE` does not exist in ABI 3.6. `rights::ALL` stays the bits that
-exist today.
+region and derives one with `PAGE` only. The original carries `CONTROL`
+and `PAGE` (bit 11). Deleting a `PAGE`-only child leaves the region
+intact. Its holder cannot raise the ceiling, change the deadline or
+map outside the region. Deleting a capability that has `CONTROL` removes
+the region only if no other capability with `CONTROL` names it.
 
 ## 2. The record
 
-One region is one record, paid by the creating domain's budget, the
-same charge as one mapping record (`docs/limits.md` 4.2). A domain has
-at most **64** regions, stored in address order in one frame that
-record's budget pays for. Creating a 65th answers `FULL`. The frame is
-freed with the last region.
+Each reservation uses a budgeted region object and one mapping record.
+The target domain pays for one sorted index frame for up to **64** regions.
+Creating a 65th answers `FULL`. The last removal returns the frame.
+Attaching a pager currently costs one additional frame per attached
+region for binding state and one pooled record per source. This is more
+space than the original single-record estimate. Failed attachment
+returns any new records and leaves a previous attachment intact.
 
 The record holds:
 
@@ -67,18 +74,18 @@ on each source object's mapping ring. `REVOKE`, `DELETE` and a domain's
 end walk their own rings (`docs/limits.md` 4.2). Destroying either
 source finds the region without a search.
 
-The region holds no reference that keeps the source's frames alive, and
-it does not move their charge. The source's own capability does that.
-When the source object ends, its regions are unmapped first, which is
-the rule mappings have now (12.4.4).
+Each source link keeps its memory object alive until the final shootdown.
+The frames stay charged to their original budget. Losing the last source
+capability, revoking the derivation or destroying the source budget
+drains both links before those frames can be reused.
 
 ## 3. Calls
 
-Numbers are not assigned. They will be the next free calls after
-`RECOVER` (56) when this note is accepted. Each call follows the slot
-convention of `MAP_INTO`: capabilities in the caller's table, the
-answer in the registers, a badly formed argument `INVALID` and nothing
-changed.
+Calls 61 to 64 are `REGION_CREATE`, `REGION_ATTACH`, `REGION_MAP`
+and `REGION_UNMAP`, respectively. The caller supplies capability slots
+from its own table. Creation takes the destination slot as argument six.
+A successful unmap returns 1 in the second result register when complete
+or 0 to repeat with the same arguments.
 
 `REGION_MAP`, `REGION_UNMAP` and `REGION_PROTECT` are operations of the
 same kind as `MAP` (`docs/queue.md` 6.2). They need the queue's stage
@@ -87,7 +94,7 @@ queued operations: `RECEIVE` stays a call.
 
 ### 3.1 M1
 
-`REGION_CREATE (domain, address, pages, ceiling, deadline)` → a region
+`REGION_CREATE (domain, address, pages, ceiling, deadline, destination)` → a region
 capability. Needs `CONTROL` on the domain. The domain's budget pays the
 record and, if this is the domain's first region, the frame of 64.
 `NO_MEMORY` if it cannot. `GONE` if the domain is ending. The overlap
@@ -98,6 +105,15 @@ whose alignment would make the read longer is `INVALID`, not stepped.
 A 64 GiB span meets the bound when it is aligned to entries above the
 leaves, which is what 12.4.5 asks the library to reserve. The hold
 stays inside the bound by that alignment, not by splitting the span.
+Each table is scanned in place, one read an entry. A leaf table left
+empty by an ordinary `UNMAP` stays and costs 512 reads, so a range over
+more than about three of them is still refused; `REGION_UNMAP` frees
+the ones it empties (below).
+
+The test sees page-table entries and reservations only. The unmapped
+tail of a `MAP` still being made is not seen: the region is made over it,
+and that `MAP` answers `BAD_ADDRESS` when its next step reaches it,
+undoing what it mapped.
 
 `REGION_ATTACH (region, source0, source1, endpoint, badge)`. Needs
 `PAGE` on the region. `source0` is a memory capability the caller holds,
@@ -112,6 +128,11 @@ a frame whose object no longer knows to unmap it. Unmap first and wait
 for the last shootdown. An endpoint-only change can preserve mappings.
 During an unmap or source teardown the binding refuses all reattachment.
 The badge is the caller's word and is not interpreted.
+
+A fault waiting on the old pager when the endpoint or the badge changes
+is delivered again to the new one, keeping the deadline it had. An answer
+through the old reply object is `GONE`. With the same endpoint and badge
+the fault is left where it is, and the pager that has it may answer it.
 
 `REGION_MAP (region, page, source, object page, count, access)`. Needs
 `PAGE`. `source` is 0 or 1 and must be one `REGION_ATTACH` named.
@@ -129,17 +150,24 @@ answers, as a `MAP` that cannot finish unmaps what it mapped. A
 shootdown happens only when an entry was replaced. Filling a hole has
 none.
 
-A run crossing a leaf-table boundary on a fresh address space may
-require four or five new table frames. The internal map operation then
-returns `SplitAt(n)` with no changes, where n is the number of pages up
-to the boundary. The caller can request the two parts separately. The
-split is not an ABI status. A replacement clears the old entries, publishes
+A run across a 1 GiB boundary of a fresh address space can need four or
+five new table frames. The kernel then takes the call in two holds: the
+first links three of the tables, empty, and writes no entry; the second,
+after the caller has been preemptible, checks everything again and maps
+the whole run. The caller sees one call that maps everything or nothing.
+If the budget cannot pay for all the tables the first hold answers
+`NO_MEMORY` and links none. If the second fails after all (the budget was
+spent in between, or the region or source went), the empty tables stay,
+charged to the region's domain, like other empty tables. A replacement clears the old entries, publishes
 the clears, performs one synchronous shootdown and installs the new entries.
 
 `REGION_UNMAP (region, page, count)`. Needs `PAGE`. Clears entries. One
 hold clears at most **512** present pages or reads at most **2 048**
 entries, whichever comes first, and does one shootdown if it cleared a
-present page. The record remembers how far it got. The caller repeats
+present page. A last-level table from which it cleared the last entry is
+unlinked before the shootdown, freed after it and refunded to the
+domain; the reads that find it empty are among the 2 048. Teardown
+(section 8) does the same. The record remembers how far it got. The caller repeats
 the call until it answers done. Between holds the caller is
 preemptible. A `REVOKE` or a domain end that meets a half-finished
 unmap continues it, as a half-made mapping is continued today.
@@ -166,6 +194,14 @@ to the thread's fault endpoint, and it is not recovered. The test is
 the first thing `Scheduler::fault` does, before `recovered`
 (`docs/ipc.md` decision 51). An address in no region takes today's
 path.
+
+Two faults in a region take another path. An access the ceiling never
+allows (a write to a read-only region, a fetch from a region without
+execute) is an ordinary fault, with no cause. And if the page's entry
+already allows the access, because the pager mapped it for another
+thread's fault meanwhile, the thread runs the instruction again and
+nothing is delivered. That is done only for a translation or permission
+fault: a misaligned access or a bus abort is delivered as below.
 
 The kernel stops the thread, arms the deadline (section 6), and queues
 a message as if the thread had called. The queue entry is the thread.
@@ -223,20 +259,11 @@ whose instruction is in the domain's `RECOVER` range is recovered; an
 instruction fetch is delivered, as decision 50; otherwise the thread's
 fault endpoint, then the domain's, then the domain ends.
 
-The cause has to reach `RECOVER`, which today puts only the fault
-address in the first argument register and leaves every other register
-as the fault left it. This note changes that **when M1 is built**, and
-not before:
-
-- The first argument register is still the fault address.
-- The second argument register is the cause, or 0 when the fault was
-  not a failed region fault.
-- Every other register is as the fault left it.
-
-A recovered fault that is not a failed region fault therefore has 0 in
-the second argument register. That is the ABI change. Programs built
-for ABI 3.6 do not read that register. The version bump is M1's, in
-the commit that builds it.
+ABI 4.0 changes the recovery convention. The first argument register
+holds the fault address. The second (x1 on AArch64, rsi on x86-64)
+holds the failure cause, or zero for an ordinary recovery. Every other
+register is as the fault left it. Rebuild programs that check the ABI
+major version and review any custom recovery code.
 
 A fault delivered to a handler carries the cause in the message label.
 Label 0 is today's fault. A nonzero label on a message that also has
@@ -260,15 +287,11 @@ Causes named by 12.4.8, as numbers chosen at acceptance:
 | `PAGER_TIMEOUT` | the kernel only | the deadline fell due |
 | `PAGER_GONE` | the kernel only | no pager, a dead endpoint, a source that has gone, or a badly formed reply |
 
-A fail reply whose cause is 0, `PAGER_TIMEOUT` or `PAGER_GONE` is badly
-formed and is treated as section 4 treats a bad reply: the kernel fails
-the fault with `PAGER_GONE`. The pager does not get to speak with the
-kernel's voice.
-
-The kernel does not check that a pager's cause is one of the rows
-above. Any other nonzero word is delivered as given. The file service
-uses the rows; another pager, if one is ever allowed, can misuse a
-cause word and cannot do more than fail the fault.
+The implementation carries a cause in the 32-bit message label. The
+pager may supply any nonzero value that fits that label except the
+reserved labels `REGION`, `PAGER_TIMEOUT` and `PAGER_GONE`. An invalid
+value fails the fault with `PAGER_GONE`. Checking the full word before
+encoding the label prevents a wider cause from setting IPC flags.
 
 ## 6. The deadline
 
@@ -315,7 +338,7 @@ between holds. No step waits for the pager.
 
 | What goes | What the kernel does | A later fault |
 |---|---|---|
-| The region's capability (`DELETE`, `REVOKE`, the domain's end) | The range is unmapped by those steps. The derived endpoint capability is deleted. The record leaves both source rings and the domain's ring, then the record is freed. A domain's end does this for every region on its ring before it frees the frame | There is no region. The access takes today's fault path |
+| The last `CONTROL` capability of the region (`DELETE`, `REVOKE`, the domain's end) | The range is unmapped by those steps. The derived endpoint capability is deleted. The record leaves both source rings and the domain's ring, then the record is freed. A domain's end does this for every region on its ring before it frees the frame | There is no region. The access takes today's fault path |
 | A source object (the pager drops its last capability, or the pager's budget is destroyed) | Every region on that object's ring is unmapped by the same steps and detached from **both** sources. A region is not left attached to one of them. This is inside the `DESTROY` or the capability deletion that already unmaps mappings of that object | `PAGER_GONE` |
 | The endpoint (closed, revoked, or the derived capability removed) | The region stays. Its endpoint capability is gone. Pages already mapped stay until something unmaps them | `PAGER_GONE` |
 | A thread of the domain, while it is stopped on a fault in the region | Ended like any waiting thread. If it was the last started thread, the domain ends, which is the first row | — |
@@ -355,18 +378,22 @@ then replies, as a separate call each.
 
 | Memory | Payer |
 |---|---|
-| The region record, and the frame that holds the domain's regions | The creating domain |
-| Page tables under the region | The domain, counted as 4.3 counts them now. Tables emptied by an unmap are freed only with the region, until a later note says otherwise (12.4.11) |
+| Region object, mapping records, index and attachment state | The target domain |
+| Page tables under the region | The domain, counted as 4.3 counts them now. A leaf table that a region's unmap empties is freed and refunded; other empty tables remain charged until address-space teardown |
 | Frames of a source object | Whoever already paid for that object. A `VERSION` or `SHARED` cache page is the file service's. A private page is the client's, allocated by the service from the budget the client moved |
 | The thread, its queue link, its timer entry | The thread's domain, inside the thread object, as every fault is now |
 
 No page is paid for by nobody. The kernel does not grow a cache.
 
-## 11. Loom models owed
+## 11. Validation
 
-These are part of accepting M1, not part of accepting this note. The
-note is not built until they have somewhere to live. Each is a host
-model under loom, beside the fault and mapping models that exist.
+`loom_pager_reply_deadline_and_teardown` models the first race.
+`loom_pager_bad_reply_deadline_and_teardown` exercises the malformed
+replies in scenario 3 under the same race. It checks the reply slot
+and recovery outcome. Domain liveness is outside this model. Host
+tests in `core/src/tests/regions.rs`, `faults.rs` and `mapping.rs` cover
+the scheduler paths. The other scenarios below still need dedicated
+Loom models.
 
 1. **One winner.** A fault is queued, the deadline is due, and a reply
    is in flight. Exactly one of resume, `PAGER_TIMEOUT`, and `GONE` on
@@ -395,15 +422,10 @@ model under loom, beside the fault and mapping models that exist.
 
 ## 12. What this note leaves in user space
 
-The cache, the reverse map from file range to regions, clean and dirty
-state, the victim, write-back, reservations, and every cause in section
-5 except the two the kernel sets. Also the file-service requests `MAP`,
-`UNMAP`, `MSYNC`, `WRITE_BACK`, `ADVISE` and `MAP_STAT`. Those stay in
-`docs/filesystem.md` 12.4.10. This note does not add them to
-`docs/filesystem-service.md`.
-
-Eager `MAP` of a fixed version, as F3's proposal described it, needs no
-region and is not designed again here.
+The file service owns cache policy and write-back. Its session-level
+`MAP`, `MAP_PAGE`, `MAP_STORE`, `WRITE_BACK`, `MAP_STAT` and `UNMAP`
+are documented in `docs/filesystem-service.md`. Shared writable mappings,
+`MSYNC` and `ADVISE` remain outside this implementation.
 
 `BIND` is still stage QB. Its lock protocol is `docs/queue.md` 18.1 and
 is not settled. Without it a file service that waits for calls and for
