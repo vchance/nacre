@@ -162,6 +162,10 @@ struct DiskDevice {
     /// The storage manager said this partition has the Nacre pool type. Never
     /// set on the way through the driver, which never formats.
     nacre: bool,
+    /// What the driver said of the disk, and the range of the partition.
+    volatile_cache: bool,
+    flush: bool,
+    read_only: bool,
 }
 
 impl DiskDevice {
@@ -169,7 +173,7 @@ impl DiskDevice {
         let info = disk_call(&Message::new(nacre_blk::op::INFO, [0; 4]), None)?;
         let logical = info.words[1];
         let blocks = info.words[0];
-        let mut device = Self::opened(logical, blocks, None)?;
+        let mut device = Self::opened(logical, blocks, None, info.words[3])?;
         device.nacre = info.words[3] & nacre_store::INFO_NACRE != 0;
         Ok(device)
     }
@@ -177,12 +181,13 @@ impl DiskDevice {
     /// The storage manager has ended. The driver serves this partition's range.
     fn open_range() -> Result<Self, Error> {
         let view = user::range_info(RANGE)?;
-        if !view.write || view.blocks == 0 {
+        if view.blocks == 0 {
             return Err(Error::Invalid);
         }
         let info = disk_call(&Message::new(nacre_blk::op::INFO, [0; 4]), None)?;
         let logical = info.words[0] & 0xffff_ffff;
-        let device = Self::opened(logical, view.blocks, Some(RANGE))?;
+        let mut device = Self::opened(logical, view.blocks, Some(RANGE), info.words[3])?;
+        device.read_only |= !view.write;
         // The first block the range does not cover. The driver refuses it.
         match disk_call(&Message::new(nacre_blk::op::READ, [view.blocks, 1, 0, 0]), Some(RANGE)) {
             Err(Error::Invalid) => {}
@@ -195,7 +200,8 @@ impl DiskDevice {
         Ok(device)
     }
 
-    fn opened(logical: u64, blocks: u64, range: Option<u64>) -> Result<Self, Error> {
+    /// `flags` is word 3 of the `INFO` answer (`nacre_blk::info_flag`).
+    fn opened(logical: u64, blocks: u64, range: Option<u64>, flags: u64) -> Result<Self, Error> {
         if logical == 0 || (BLOCK as u64) % logical != 0 || blocks == 0 || blocks % ((BLOCK as u64) / logical) != 0 {
             return Err(Error::Invalid);
         }
@@ -207,7 +213,16 @@ impl DiskDevice {
         let open = Message::new(nacre_blk::op::OPEN, [1, 0, 0, 0]).with_capabilities(&[slot], false);
         // The buffer is the one capability. The range rides on the transfers.
         disk_call(&open, None)?;
-        Ok(Self { factor, fs_blocks, range, nacre: false })
+        use nacre_blk::info_flag;
+        Ok(Self {
+            factor,
+            fs_blocks,
+            range,
+            nacre: false,
+            volatile_cache: flags & info_flag::VOLATILE != 0,
+            flush: flags & info_flag::FLUSH != 0,
+            read_only: flags & (info_flag::READ_ONLY | info_flag::WRITES_REFUSED) != 0,
+        })
     }
 
     fn exchange(&mut self, relative: u64, count: u64, write: bool) -> Result<(), DeviceError> {
@@ -236,14 +251,7 @@ fn disk_call(message: &Message, range: Option<u64>) -> Result<Message, Error> {
 
 impl BlockDevice for DiskDevice {
     fn info(&self) -> DeviceInfo {
-        DeviceInfo {
-            blocks: self.fs_blocks,
-            atomic_bytes: BLOCK as u32,
-            volatile_cache: false,
-            flush: true,
-            fua: false,
-            read_only: false,
-        }
+        open::partition_info(self.fs_blocks, self.volatile_cache, self.flush, self.read_only)
     }
 
     fn read(&mut self, block: u64, buffer: &mut [u8]) -> Result<(), DeviceError> {
@@ -277,6 +285,10 @@ impl BlockDevice for DiskDevice {
     }
 
     fn flush(&mut self) -> Result<(), DeviceError> {
+        // A device that takes none is not asked: the driver would refuse.
+        if !self.flush {
+            return Ok(());
+        }
         match disk_call(&Message::new(nacre_blk::op::FLUSH, [0; 4]), self.range) {
             Ok(_) => Ok(()),
             Err(Error::TimedOut) => Err(DeviceError::Timeout),

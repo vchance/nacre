@@ -5,7 +5,7 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use nacre_files::open::{Opened, Refusal, may_format, open_pool};
+use nacre_files::open::{Opened, Refusal, may_format, open_pool, partition_info};
 use nacre_fs::device::{BLOCK, BlockDevice, DeviceError, DeviceInfo, MemDevice};
 use nacre_fs::format::{Geometry, Label};
 use nacre_fs::{Durability, Error, FormatOptions, Fs, OpenOptions};
@@ -207,4 +207,15 @@ fn a_pool_whose_newest_root_does_not_read_opens_read_only_and_is_not_written() {
     assert!(fs.info().read_only);
     drop(fs);
     assert!(disk.image() == image, "a read-only open wrote");
+}
+
+#[test]
+fn the_cache_and_flush_of_the_device_decide_what_may_be_written() {
+    // Write-through with no flush: durable as it is.
+    let info = partition_info(BLOCKS, false, false, false);
+    assert!(info.flush && !info.volatile_cache && !info.read_only);
+    // A volatile cache: the flush is needed, and without it nothing is safe.
+    assert!(partition_info(BLOCKS, true, true, false).flush);
+    assert!(!partition_info(BLOCKS, true, false, false).flush);
+    assert!(partition_info(BLOCKS, false, true, true).read_only);
 }

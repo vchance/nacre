@@ -14,6 +14,7 @@ nacre-files = { path = "../files" }
 nacre-blk = { path = "../blk" }
 nacre-fat = { path = "../fat" }
 nacre-store = { path = "../store" }
+nacre-gpt = { path = "../gpt" }
 nacre-fs = { path = "../fs", default-features = false }
 ring = { path = "../ring" }
 

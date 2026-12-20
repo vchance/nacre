@@ -117,7 +117,7 @@ def in_block_target(kernel):
 
 
 # Where `virtio_gpt` puts the pool's partition, in sectors.
-POOL_FIRST, POOL_SECTORS = 162, 2048
+POOL_FIRST, POOL_SECTORS = 2048, 32 * 1024 * 1024 // 512
 
 
 def make_virtio_disk():
@@ -128,10 +128,10 @@ def make_virtio_disk():
 
 
 def virtio_gpt(pool_type=None):
-    """A 2 MiB GPT disk. The EFI partition is a small FAT32 volume. The data
-    partition is 256 blocks of 4096 bytes, which is a pool's minimum."""
+    """A GPT disk of 34 MiB. The EFI partition is a small FAT32 volume. The data
+    partition is 32 MiB."""
     block = 512
-    sectors = 4096
+    sectors = POOL_FIRST + POOL_SECTORS + 2048
     entries = 128
     table = bytearray(entries * 128)
     parts = ((34, 161, "efi"), (POOL_FIRST, POOL_FIRST + POOL_SECTORS - 1, "data"))

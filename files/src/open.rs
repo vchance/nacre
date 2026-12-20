@@ -7,7 +7,7 @@
 
 use alloc::vec;
 
-use nacre_fs::device::{BLOCK, BlockDevice, DeviceError};
+use nacre_fs::device::{BLOCK, BlockDevice, DeviceError, DeviceInfo};
 use nacre_fs::format::{Geometry, Label, SLOTS};
 use nacre_fs::{Error, FormatOptions, Fs, OpenOptions};
 
@@ -37,7 +37,7 @@ pub enum Refusal {
 impl core::fmt::Display for Refusal {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
-            Self::NotOurs => f.write_str("it was not handed out to be formatted as a Nacre pool"),
+            Self::NotOurs => f.write_str("it holds no pool, and it is not to be formatted this way"),
             Self::ReadOnly => f.write_str("it takes no writes, and holds no pool"),
             Self::TooSmall => f.write_str("it is too small to be a pool"),
             Self::Foreign => f.write_str("a label block holds something that is not a Nacre label of this partition"),
@@ -58,6 +58,24 @@ pub enum Opened {
     OlderRoot,
     /// There was none, and the partition was blank.
     Formatted,
+}
+
+/// What a partition of a device says of itself, from the device's own flags:
+/// whether it has a volatile write cache, whether it takes a flush, and whether
+/// writes to it are refused.
+///
+/// A write-through device with no flush is durable as it is, so a flush of it
+/// does nothing and the pool is written. A volatile cache with no flush is not,
+/// and the pool is opened read-only (`nacre_fs::Fs::open`).
+pub fn partition_info(blocks: u64, volatile_cache: bool, flush: bool, read_only: bool) -> DeviceInfo {
+    DeviceInfo {
+        blocks,
+        atomic_bytes: BLOCK as u32,
+        volatile_cache,
+        flush: flush || !volatile_cache,
+        fua: false,
+        read_only,
+    }
 }
 
 /// Blocks read at a time.

@@ -86,7 +86,20 @@ pub struct Partition {
 /// A partition with the no-block-IO attribute is left out. One with the
 /// read-only attribute is handed out with [`Range::write`] clear.
 pub fn partitions(disk: &[u8], block: usize) -> Result<Vec<Partition>, Error> {
-    let found = nacre_gpt::partitions(disk, block).map_err(Error::Table)?;
+    handed_out(nacre_gpt::partitions(disk, block).map_err(Error::Table)?)
+}
+
+/// [`partitions`] of a disk of `blocks` logical blocks, of which only the
+/// table is read (`nacre_gpt::partitions_from`).
+pub fn partitions_from(
+    blocks: u64,
+    block: usize,
+    read: &mut nacre_gpt::Reader<'_>,
+) -> Result<Vec<Partition>, Error> {
+    handed_out(nacre_gpt::partitions_from(blocks, block, read).map_err(Error::Table)?)
+}
+
+fn handed_out(found: Vec<nacre_gpt::Partition>) -> Result<Vec<Partition>, Error> {
     let mut out = Vec::new();
     for part in found {
         if part.attributes & NO_BLOCK_IO != 0 {

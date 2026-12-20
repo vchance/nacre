@@ -15,8 +15,8 @@ extern crate alloc;
 use alloc::vec;
 use alloc::vec::Vec;
 
-use nacre_blk::{answer, op};
-use nacre_store::{choose, partitions, Range, INFO_NACRE};
+use nacre_blk::{answer, info_flag, op};
+use nacre_store::{choose, partitions_from, Range, INFO_NACRE};
 use user::{
     allocate, call, clock, create_reply, delete, guarded, map, println, receive, reply, Message,
     BUDGET, NEVER, NO_SLOT,
@@ -33,8 +33,12 @@ const BUFFER_AT: usize = 0x4000_b000_0000;
 /// How long one call may take. The driver gives up after two seconds.
 const PATIENCE_NS: u64 = 15_000_000_000;
 const PAGE: usize = 4096;
-/// A disk larger than this is not what this program reads whole.
-const BLOCKS_MAX: u64 = 8192;
+/// What of the driver's `INFO` flags a partition's client is told.
+const FLAGS_PASSED: u64 = info_flag::VOLATILE
+    | info_flag::FLUSH
+    | info_flag::FUA
+    | info_flag::READ_ONLY
+    | info_flag::WRITES_REFUSED;
 
 user::program!(main);
 
@@ -54,35 +58,33 @@ fn run() -> Result<(), &'static str> {
     if logical != 512 && logical != 4096 {
         return Err("virtio-blk logical block is not 512 or 4096");
     }
-    if blocks == 0 || blocks > BLOCKS_MAX {
-        return Err("the disk is not a size this program reads whole");
+    if blocks == 0 {
+        return Err("the disk has no blocks");
     }
     let logical_usize = logical as usize;
-    let bytes = (blocks as usize)
-        .checked_mul(logical_usize)
-        .ok_or("the disk is not a size this program reads whole")?;
+    let flags = info.words[3] & FLAGS_PASSED;
     let buffer = allocate(1).map_err(|_| "could not allocate the buffer")?;
     let slot = u16::try_from(buffer).map_err(|_| "could not allocate the buffer")?;
     map(buffer, BUFFER_AT).map_err(|_| "could not map the buffer")?;
     let open = Message::new(op::OPEN, [1, 0, 0, 0]).with_capabilities(&[slot], false);
     call_ok(&open, "virtio-blk open failed")?;
 
+    // Only what the table is in, a page at most at a time.
     let per = (PAGE / logical_usize) as u64;
-    let mut disk = vec![0u8; bytes];
-    let mut at = 0u64;
-    while at < blocks {
-        let count = (blocks - at).min(per);
-        call_ok(&Message::new(op::READ, [at, count, 0, 0]), "virtio-blk read failed")?;
-        core::sync::atomic::fence(core::sync::atomic::Ordering::Acquire);
-        let offset = at as usize * logical_usize;
-        let len = count as usize * logical_usize;
-        for i in 0..len {
-            disk[offset + i] = read_byte(BUFFER_AT + i);
+    let found = partitions_from(blocks, logical_usize, &mut |lba, into| {
+        for (n, page) in into.chunks_mut(PAGE).enumerate() {
+            let at = lba + n as u64 * per;
+            let count = (page.len() / logical_usize) as u64;
+            call_ok(&Message::new(op::READ, [at, count, 0, 0]), "virtio-blk read failed")
+                .map_err(|_| nacre_gpt::Error::Read)?;
+            core::sync::atomic::fence(core::sync::atomic::Ordering::Acquire);
+            for (i, byte) in page.iter_mut().enumerate() {
+                *byte = read_byte(BUFFER_AT + i);
+            }
         }
-        at += count;
-    }
-
-    let found = partitions(&disk, logical_usize).map_err(|_| "the partition table was refused")?;
+        Ok(())
+    })
+    .map_err(|_| "the partition table was refused")?;
     let chosen = choose(&found);
     if chosen.esp.is_none() {
         return Err("the disk has no writable EFI system partition");
@@ -91,7 +93,7 @@ fn run() -> Result<(), &'static str> {
         println!("store: the disk has no partition of the Nacre pool type");
     }
     // Badge 1 is the EFI partition and badge 2 the pool.
-    serve(&[chosen.esp, chosen.pool], logical_usize)
+    serve(&[chosen.esp, chosen.pool], logical_usize, flags)
 }
 
 /// One client's buffer, and the partition its badge names.
@@ -102,7 +104,7 @@ struct Session {
     slot: u64,
 }
 
-fn serve(ranges: &[Option<Range>; 2], logical: usize) -> Result<(), &'static str> {
+fn serve(ranges: &[Option<Range>; 2], logical: usize, device: u64) -> Result<(), &'static str> {
     guarded::arm().map_err(|_| "no recovery")?;
     let answer_slot = create_reply(BUDGET).map_err(|_| "could not make a reply")?;
     let mut sessions: [Option<Session>; 2] = [None, None];
@@ -122,7 +124,8 @@ fn serve(ranges: &[Option<Range>; 2], logical: usize) -> Result<(), &'static str
                 op::INFO => {
                     drop_slot(brought);
                     let pool = if index == 1 { INFO_NACRE } else { 0 };
-                    let flags = u64::from(named.write) | pool;
+                    let read_only = if named.write { 0 } else { info_flag::READ_ONLY };
+                    let flags = device | read_only | pool;
                     (answer::OK, [named.blocks, logical as u64, named.start, flags], None)
                 }
                 op::OPEN => {
