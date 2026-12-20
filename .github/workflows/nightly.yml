@@ -83,6 +83,11 @@ jobs:
         target: [console, dmar, elf, fs, loader, pci, ring, syscall]
     env:
       FUZZ_SECONDS: ${{ github.event.inputs.fuzz_seconds || '300' }}
+      # These three run on nacre-core's fake machine, which leaks each
+      # machine it makes, on purpose: the leak checker reports the fake. The
+      # kernel's code allocates nothing from a heap, and the targets count the
+      # frames they give back themselves.
+      LEAKS: ${{ contains(fromJSON('["elf", "loader", "syscall"]'), matrix.target) && '-detect_leaks=0' || '' }}
     steps:
       - uses: actions/checkout@v4
       - uses: Swatinem/rust-cache@v2
@@ -110,7 +115,7 @@ jobs:
       - name: Fuzz
         run: |
           mkdir -p fuzz/corpus/${{ matrix.target }}
-          PATH=$HOME/fuzz-tool/bin:$PATH cargo +nightly fuzz run ${{ matrix.target }} -- -max_total_time=$FUZZ_SECONDS
+          PATH=$HOME/fuzz-tool/bin:$PATH cargo +nightly fuzz run ${{ matrix.target }} -- -max_total_time=$FUZZ_SECONDS $LEAKS
       - name: A crash
         if: ${{ failure() }}
         uses: actions/upload-artifact@v4
