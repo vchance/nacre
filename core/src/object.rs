@@ -176,7 +176,13 @@ pub enum Service {
 
 pub enum Object<A: Arch> {
     /// The domain ring owns a reference until the reservation is removed.
-    Region { mapped: Option<RecordId>, attachment: Option<crate::frames::FrameBox<A, crate::pager::Attachment>> },
+    Region {
+        mapped: Option<RecordId>,
+        attachment: Option<crate::frames::FrameBox<A, crate::pager::Attachment>>,
+        /// The first of the threads whose faults are in flight on it, a list
+        /// through their records.
+        waiters: Option<u16>,
+    },
     /// A meeting point: a sender waits for a receiver, or the other way round.
     Endpoint(Slot),
     /// Bits that holders with the signal right set and a holder with the wait

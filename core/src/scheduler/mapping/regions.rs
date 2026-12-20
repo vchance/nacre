@@ -429,6 +429,7 @@ impl<H: Host> Locked<'_, '_, H> {
                 Some(Object::Region {
                     mapped: None,
                     attachment: None,
+                    waiters: None,
                 })
             })
             .map_err(|_| Refusal::NoMemory)?;

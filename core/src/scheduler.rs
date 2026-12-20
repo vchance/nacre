@@ -572,6 +572,11 @@ struct Thread<C> {
     fault: Option<FaultReport>,
     /// While the original register report is withheld from a pager.
     pager: Option<ObjectId>,
+    /// Whether it is on its region's list of waiters, and its neighbours
+    /// there. Changed under the exclusive world lock only.
+    pager_linked: bool,
+    pager_next: Option<u16>,
+    pager_prev: Option<u16>,
     /// The absolute time its pager wait ends, or `NEVER`: kept so that a
     /// fault delivered again to a new pager keeps it.
     pager_deadline: u64,
@@ -612,6 +617,9 @@ impl<C> Thread<C> {
             handler: None,
             fault: None,
             pager: None,
+            pager_linked: false,
+            pager_next: None,
+            pager_prev: None,
             pager_deadline: NEVER,
             fault_cause: 0,
             budget: None,
@@ -2575,6 +2583,7 @@ impl<H: Host> Scheduler<H> {
         let locked = slow.view();
         locked.check_tree();
         locked.check_held();
+        locked.check_waiters();
         #[cfg(any(test, feature = "fake"))]
         locked.check_mappings();
         #[cfg(any(test, feature = "fake"))]
@@ -2914,6 +2923,41 @@ impl<H: Host> Locked<'_, '_, H> {
             if let Some(capability) = named {
                 counted(capability.object);
             }
+        }
+    }
+
+    /// Panics unless each region's list of waiters holds exactly the threads
+    /// a sweep of `pager` finds. For tests.
+    fn check_waiters(&self) {
+        let mut listed = 0u64;
+        for t in 0..MAX_THREADS {
+            let (alive, dying, pager, linked, prev) = {
+                let th = self.s.thread(t);
+                (th.alive, th.dying, th.pager, th.pager_linked, th.pager_prev)
+            };
+            if !linked {
+                assert!(!alive || dying || pager.is_none(), "thread {t} is not on a list");
+                continue;
+            }
+            assert!(alive && pager.is_some(), "thread {t}");
+            if prev.is_some() {
+                continue;
+            }
+            let region = pager.expect("checked");
+            let mut at = self.first_waiter(region);
+            assert_eq!(at, Some(t), "a list has one head");
+            let mut before = None;
+            while let Some(w) = at {
+                let th = self.s.thread(w);
+                assert_eq!((th.pager, th.pager_linked), (Some(region), true), "thread {w}");
+                assert_eq!(th.pager_prev.map(usize::from), before, "thread {w}");
+                assert_eq!(listed & 1 << w, 0, "thread {w} is listed twice");
+                listed |= 1 << w;
+                (before, at) = (at, th.pager_next.map(usize::from));
+            }
+        }
+        for t in 0..MAX_THREADS {
+            assert_eq!(listed & 1 << t != 0, self.s.thread(t).pager_linked, "thread {t}");
         }
     }
 
@@ -3611,6 +3655,7 @@ impl<H: Host> Locked<'_, '_, H> {
         H::dequeue(id);
         self.cancel_allocation(t);
         self.forget_context(t);
+        self.unlink_waiter(t);
         let (waiters, handler, paid, work) = {
             let mut thread = s.thread(t);
             let waiters = thread.awaited_by;
