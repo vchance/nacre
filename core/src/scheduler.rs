@@ -176,10 +176,13 @@ pub trait Host: Arch + crate::dma::DmaHost {
     /// The monotonic clock, in nanoseconds. It never goes back, and every core
     /// sees the same one.
     fn now() -> u64;
-    /// Thread `thread`, which blocked on `core` in the wait numbered `epoch`,
-    /// is to be woken at `deadline` if nothing has by then: the host calls
-    /// `Scheduler::timeout` with the same `thread` and `epoch` once the time
-    /// has come, on any core, and need not take the entry back.
+    /// Thread `thread`, in the wait numbered `epoch`, is to be woken at
+    /// `deadline` if nothing has by then: the host calls `Scheduler::timeout`
+    /// with the same `thread` and `epoch` once the time has come, on any core,
+    /// and need not take the entry back. `core` is the caller's own, which
+    /// may not be where the thread blocked: a core reads its own earliest
+    /// deadline only on its way back to a program or to sleep, so only it
+    /// adds to its queue.
     ///
     /// The entry carries the thread's generation as well as its epoch. The
     /// epoch alone already makes a stale entry harmless, since epochs are never
@@ -1887,14 +1890,18 @@ impl<H: Host> Scheduler<H> {
         slow.view().retire(t);
     }
 
-    /// Wakes `i` at `deadline`, if it is one: `epoch` is the wait it ends. On
-    /// the core that is handling the call, which is where the thread blocked.
+    /// Wakes `i` at `deadline`, if it is one: `epoch` is the wait it ends.
+    /// On the queue of the core that is handling the call, which only that
+    /// core adds to (`Host::deadline`). That is usually where `i` blocked, but
+    /// not when another core's call hands a waiting fault to a new pager
+    /// (`redeliver_pager_waits`); a deadline goes off on any core.
     fn set_deadline(&self, i: usize, epoch: u64, deadline: u64) {
         if deadline != NEVER {
-            let (core, generation) = {
+            let core = H::core();
+            let generation = {
                 let mut thread = self.thread(i);
                 thread.timed = true;
-                (thread.last_core, thread.generation)
+                thread.generation
             };
             H::deadline(
                 core,

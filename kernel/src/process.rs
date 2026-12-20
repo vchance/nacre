@@ -910,6 +910,8 @@ impl Host for Hw {
     }
 
     fn deadline(core: usize, thread: ThreadId, epoch: u64, deadline: u64) {
+        // Only a core adds to its own queue (`Timers::insert`).
+        debug_assert_eq!(core, arch::core_id());
         per_core().timers.insert(
             core,
             Entry {
