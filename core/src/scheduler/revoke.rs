@@ -146,15 +146,9 @@ impl<H: Host> Locked<'_, '_, H> {
                 self.dma_unblock(place / cap::SLOTS, place % cap::SLOTS, &mut allowance);
                 continue;
             }
-            // And the pagers of an endpoint it is the last to receive from.
-            if own && let Some(endpoint) = self.pagers_block(place / cap::SLOTS, place % cap::SLOTS) {
-                if allowance.spent() {
-                    return None;
-                }
-                self.close_blocking_pager(place / cap::SLOTS, place % cap::SLOTS, endpoint);
-                allowance.took(0);
-                continue;
-            }
+            // No pagers to close first (`pagers_block`): a capability below the
+            // root has `RECEIVE` only if the root has it, so none deleted here
+            // is the last that receives.
             if leaf == root {
                 return Some(Ok(Some(short([status::OK, revocation.deleted, 0, 0]))));
             }

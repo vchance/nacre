@@ -3264,6 +3264,81 @@ fn answer_against_domain_end(label: u32) {
     });
 }
 
+/// The budget that paid for a pager's endpoint is destroyed while the pager
+/// answers a region fault. Two regions name the endpoint and a step closes one
+/// (`HANDLER_BATCH` is 1 under loom), so the answer can come before, between
+/// or after them: it resumes the thread, or finds the wait gone, the fault
+/// fails, and the domain, which has no handler, ends. Either way no handler or
+/// pager is left naming the endpoint, and nothing waits.
+#[test]
+fn loom_the_end_of_an_endpoint_racing_the_answer_to_a_region_fault() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    check_big(move || {
+        assert_eq!(crate::scheduler::HANDLER_BATCH, 1, "the walk is cut");
+        let (s, budget, _) = world();
+        let reply = s.create_unowned(Object::reply());
+        let m = s.spawn_bare("m", &[], budget).unwrap();
+        let srv = s.spawn_bare("s", &[(reply, 0)], budget).unwrap();
+        RUNS.lock().unwrap().clear();
+        let b = crate::scheduler::BUDGET_SLOT as u64;
+        let base = crate::space::USER_BASE as u64;
+        let sub = made(&s, m, call::SPLIT, [b, 8, 0, 0]);
+        let endpoint = made(&s, m, call::CREATE, [sub, abi::kind::ENDPOINT, 0, 0]);
+        let dm = s.domain_of(m);
+        assert_eq!(s.give(dm, endpoint, s.domain_of(srv), rights::RECEIVE), 1);
+        let child = made(&s, m, call::DOMAIN_CREATE, [b, 0, 0, 0]);
+        let thread = made(&s, m, call::THREAD_CREATE, [b, child, 0, 0]);
+        let start = [thread, base + 0x40, base + 0x1000, 0];
+        assert!(matches!(syscall(&s, m, 0, call::THREAD_START, args(start)), Done::Ran([status::OK, ..])));
+        let t = RUNS.lock().unwrap().pop().expect("queued by the start").1;
+        assert!(s.admit(s.id(t), 1).is_some());
+        let source = made(&s, m, call::ALLOCATE, [b, 1, 0, 0]);
+        let at = base + (1 << 24);
+        for k in 0..2 {
+            let address = at + k * crate::mm::PAGE as u64;
+            let region = [child, address, 1, abi::access::READ_WRITE, NEVER, 0, 0, 0];
+            let Done::Ran([status::OK, region, ..]) = syscall(&s, m, 2, call::REGION_CREATE, region) else {
+                panic!("region create")
+            };
+            let attach = [region, source, crate::scheduler::NO_SLOT, endpoint, 1, 0, 0, 0];
+            let done = syscall(&s, m, 0, call::REGION_ATTACH, attach);
+            assert!(matches!(done, Done::Ran([status::OK, ..])), "{done:?}");
+        }
+        let context = FakeContext {
+            argument: at as usize,
+            ..FakeContext::default()
+        };
+        assert!(matches!(s.finish(s.id(t), context, Event::Fault("write"), 1), After::Stop));
+        assert!(s.park(s.id(t)).is_none());
+        let got = syscall(&s, srv, 1, call::RECEIVE, receive(1, 0, NEVER));
+        assert!(matches!(got, Done::Ran([status::OK, ..])), "{got:?}");
+        RUNS.lock().unwrap().clear();
+        let answer = {
+            let s = s.clone();
+            let resume = u64::from(abi::fault::reply::RESUME);
+            spawn_big(move || syscall(&s, srv, 1, call::REPLY, args([0, resume, NONE, 0])))
+        };
+        let destroyed = syscall(&s, m, 0, call::DESTROY, args([sub, 0, 0, 0]));
+        assert!(matches!(destroyed, Done::Ran([status::OK, ..])), "{destroyed:?}");
+        let answered = answer.join().unwrap();
+        free_endings(&s, 0);
+        match answered {
+            Done::Ran([status::OK, ..]) => assert!(s.alive(t), "resumed"),
+            Done::Ran([status::GONE, ..]) => {
+                // A core that still had the thread is interrupted, and finds
+                // it ended.
+                if s.alive(t) {
+                    assert!(!s.interrupted(s.id(t)));
+                }
+                assert!(!s.alive(t), "nobody handles its fault");
+            }
+            other => panic!("{other:?}"),
+        }
+        free_endings(&s, 0);
+        s.check_waits();
+    });
+}
+
 #[test]
 fn loom_a_resume_racing_the_end_of_the_domain() {
     answer_against_domain_end(abi::fault::reply::RESUME);
