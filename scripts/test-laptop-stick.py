@@ -4,7 +4,7 @@ checks the whole way out: the report is saved in the firmware's variables, the
 machine restarts, the second boot writes it to the stick, and the file parses.
 
 Usage: test-laptop-stick.py IMAGE [--cores N] [--threads T] [--not-usb]
-                            [--screendump FILE]
+                            [--memory SIZE] [--screendump FILE]
 
 --not-usb boots the image from a SATA disk, where it must write no file.
 The guest has N*T processors, never more than the host has. Under emulation
@@ -129,7 +129,7 @@ class Machine:
             ["-device", "qemu-xhci", "-device", "usb-storage,drive=stick,removable=on"]
         smp = f"{args.cores * args.threads},sockets=1,cores={args.cores},threads={args.threads}"
         self.process = subprocess.Popen(
-            ["qemu-system-x86_64", "-machine", "q35", "-smp", smp, "-m", "1G", "-display", "none",
+            ["qemu-system-x86_64", "-machine", "q35", "-smp", smp, "-m", args.memory, "-display", "none",
              "-net", "none", "-serial", "file:" + self.log, "-monitor", f"unix:{monitor},server,nowait",
              "-drive", f"if=pflash,format=raw,readonly=on,file={matrix.firmware()}",
              "-drive", f"if=pflash,format=raw,file={variables}",
@@ -172,6 +172,8 @@ def main():
     parser.add_argument("--cores", type=int, default=4)
     parser.add_argument("--threads", type=int, default=2)
     parser.add_argument("--not-usb", action="store_true")
+    # More than 4 GiB, so that the kernel is loaded above it, as on a laptop.
+    parser.add_argument("--memory", default="6G")
     parser.add_argument("--screendump", help="keep a picture of the first page of the report")
     parser.add_argument("--timeout", type=int, default=900)
     args = parser.parse_args()

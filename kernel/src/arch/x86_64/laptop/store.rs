@@ -14,8 +14,9 @@
 //! kernel put on one.
 //!
 //! The runtime services are used by their physical addresses, under tables
-//! that map the low 4 GiB where it is beside the kernel's upper half;
-//! `SetVirtualAddressMap` is never called.
+//! that map, beside the kernel's upper half, the low 4 GiB and whatever holds
+//! the buffers they are handed, which on a machine with more memory than that
+//! is above it. `SetVirtualAddressMap` is never called.
 
 use core::arch::asm;
 use core::ffi::c_void;
@@ -87,8 +88,9 @@ static LOADED: RawCell<[u32; SIZE]> = RawCell::new([0; SIZE]);
 #[repr(C, align(4096))]
 struct Table([u64; 512]);
 
-/// A root, a level below it, and 2 MiB pages for the low 4 GiB.
-static IDENTITY: RawCell<[Table; 6]> = RawCell::new([const { Table([0; 512]) }; 6]);
+/// A root, a level below it, and 2 MiB pages for the low 4 GiB, then for the
+/// one or two gigabytes `SCRATCH` is in.
+static IDENTITY: RawCell<[Table; 8]> = RawCell::new([const { Table([0; 512]) }; 8]);
 
 /// The physical address of something in the image, before or after the kernel
 /// has moved up.
@@ -110,17 +112,24 @@ fn runtime<R>(f: impl FnOnce(*const Runtime) -> R) -> R {
     }
     // SAFETY: one core uses these (`finish`), and they are not loaded here.
     let tables = unsafe { &mut *IDENTITY.get() };
-    let at: [usize; 6] = core::array::from_fn(|n| physical(&tables[n]));
+    let at: [usize; 8] = core::array::from_fn(|n| physical(&tables[n]));
     // SAFETY: the kernel's root, a page the linear layout maps.
     let kernel = unsafe { &*((DIRECT + paging::kernel_root()) as *const [u64; 512]) };
     tables[0].0[256..].copy_from_slice(&kernel[256..]);
     tables[0].0[0] = at[1] as u64 | 0b11;
-    for gib in 0..4 {
-        tables[1].0[gib] = at[2 + gib] as u64 | 0b11;
-        for (n, entry) in tables[2 + gib].0.iter_mut().enumerate() {
+    // Everything the firmware is given a pointer to is in `SCRATCH`, and the
+    // image may have been loaded anywhere.
+    let scratch = physical(SCRATCH.get());
+    let ends = [scratch, scratch + size_of::<Scratch>() - 1].map(|at| at >> 30);
+    for (n, gib) in (0..4).chain(ends).enumerate() {
+        // One level below the root reaches 512 GiB.
+        assert!(gib < 512, "the image is above 512 GiB");
+        tables[1].0[gib] = at[2 + n] as u64 | 0b11;
+        for (m, entry) in tables[2 + n].0.iter_mut().enumerate() {
             // Present, writable, 2 MiB; the memory type registers keep
-            // devices and flash uncached.
-            *entry = ((gib << 30) + (n << 21)) as u64 | 0x83;
+            // devices and flash uncached. A gigabyte named twice gets the
+            // same pages from either table.
+            *entry = ((gib << 30) + (m << 21)) as u64 | 0x83;
         }
     }
     let old: usize;
