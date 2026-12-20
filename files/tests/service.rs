@@ -741,3 +741,42 @@ fn demand_evicts_versions_but_keeps_private_changes_on_failure() {
     assert_eq!(rig.read(s, file, 0, 3).unwrap(), b"xb");
     rig.sound();
 }
+
+/// The documented limit: private chunks stay until UNMAP, so that what the
+/// mapper sees never changes, and one too many answers FULL.
+#[test]
+fn a_full_private_cache_answers_full_and_keeps_what_it_holds() {
+    // The default chunk size; the cache holds three private chunks of it.
+    const CHUNK: u64 = 128 * 1024;
+    let mut rig = rig();
+    let s = rig.open(Rights::ALL).unwrap();
+    let file = rig.create(s, ROOT_HANDLE, "big", kind::FILE);
+    let sequence = rig.ok(s, op::TRUNCATE | DURABLE, [file, 0, 4 * CHUNK, 0], &[]).0[2];
+    let fixed = rig.ok(s, op::OPEN_AT, [file, sequence, 0, 0], &[]).0[0];
+    let map = rig.ok(s, op::MAP, [file, 1, 0, 4 * CHUNK], &[]).0[0];
+    // One chunk stays clean, one is written back, one stays dirty.
+    let clean = rig.ok(s, op::MAP_PAGE, [map, 0, 0, 0], &[]).1;
+    rig.ok(s, op::MAP_STORE, [map, 0, CHUNK, 1], b"w");
+    rig.ok(s, op::WRITE_BACK, [map, 0, CHUNK, 1], &[]);
+    rig.ok(s, op::MAP_STORE, [map, 0, 2 * CHUNK, 1], b"d");
+
+    assert_eq!(rig.call(s, op::MAP_PAGE, [map, 0, 3 * CHUNK, 0], &[]).0, status::FULL);
+    assert_eq!(rig.call(s, op::MAP_STORE, [map, 0, 3 * CHUNK, 1], b"x").0, status::FULL);
+    let version = rig.ok(s, op::MAP, [fixed, 0, 0, 4096], &[]).0[0];
+    assert_eq!(rig.call(s, op::MAP_PAGE, [version, 0, 0, 0], &[]).0, status::FULL);
+    assert_eq!(rig.ok(s, op::MAP_STAT, [map, 0, 0, 0], &[]).0[..3], [3 * CHUNK / 4096, 1, 0]);
+
+    // Another writer moves the head; the held chunks do not follow it.
+    for chunk in 0..3 {
+        rig.write(s, file, chunk * CHUNK, b"other");
+    }
+    assert_eq!(rig.ok(s, op::MAP_PAGE, [map, 0, 0, 0], &[]).1, clean);
+    for (chunk, byte) in [(1, b'w'), (2, b'd')] {
+        let page = rig.ok(s, op::MAP_PAGE, [map, 0, chunk * CHUNK, 0], &[]).1;
+        assert_eq!(&page[..2], &[byte, 0]);
+    }
+
+    rig.ok(s, op::UNMAP, [map, 0, 0, 0], &[]);
+    rig.ok(s, op::MAP_PAGE, [version, 0, 0, 0], &[]);
+    rig.sound();
+}
