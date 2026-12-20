@@ -14,7 +14,7 @@ use crate::raw_cell::RawCell;
 use super::report::Lines;
 use super::{msr, word};
 
-const NAMES: [&str; 20] = [
+const NAMES: [&str; 19] = [
     "CR0",
     "PAT low",
     "MTRR default",
@@ -27,7 +27,6 @@ const NAMES: [&str; 20] = [
     "SMIs after the cases",
     "kernel: cycles of 1000 additions",
     "kernel: cycles a line, image, 64 KiB",
-    "kernel: cycles a line, frame, 4 KiB",
     "program: cycles of 1000 additions",
     "program: cycles of a VERSION call",
     "program: cycles of a CLOCK call",
@@ -38,9 +37,9 @@ const NAMES: [&str; 20] = [
 ];
 pub const WORDS: usize = NAMES.len();
 /// Where the program's figures go, by `abi::bench::PROBE`'s index.
-const PROGRAM: usize = 13;
+const PROGRAM: usize = 12;
 const SMI_AFTER: usize = 9;
-const CALLS: usize = 17;
+const CALLS: usize = 16;
 const LINES: usize = 1024;
 
 static MEMORY: RawCell<[[u64; 8]; LINES]> = RawCell::new([[0; 8]; LINES]);
@@ -123,7 +122,6 @@ pub fn run(out: &mut [u32]) {
     out[10] = word(additions());
     // SAFETY: core 0 alone; `MEMORY` is this function's.
     out[11] = word(lines(image as *mut u64, LINES));
-    out[12] = word(lines((DIRECT + frame.address()) as *mut u64, 64));
     frames::ALLOCATOR.free(frame);
 }
 
