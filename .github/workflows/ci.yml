@@ -204,7 +204,9 @@ jobs:
     # Manual only until the runner has QEMU, edk2 and dtc (CONTRIBUTING.md).
     if: github.event_name == 'workflow_dispatch'
     needs: placement
-    runs-on: ${{ fromJSON(vars[format('RUNS_ON_SMALL__{0}', github.triggering_actor)] || '["unplaced"]') }}
+    # Its guests need more cores than the other jobs: RUNS_ON_LARGE__<login>,
+    # if set, places it (for example ["ubicloud-standard-30-arm"]).
+    runs-on: ${{ fromJSON(vars[format('RUNS_ON_LARGE__{0}', github.triggering_actor)] || vars[format('RUNS_ON_SMALL__{0}', github.triggering_actor)] || '["unplaced"]') }}
     timeout-minutes: 120
     steps:
       - uses: actions/checkout@v4
@@ -233,7 +235,7 @@ jobs:
         run: |
           extra=()
           if [ -n "$ONLY" ]; then extra+=(--only "$ONLY"); fi
-          python3 scripts/test-matrix.py --ci --jobs 3 --timeout 300 --repeat "${REPEAT:-1}" "${extra[@]}"
+          python3 scripts/test-matrix.py --ci --jobs 8 --timeout 300 --repeat "${REPEAT:-1}" "${extra[@]}"
       - name: Logs
         if: ${{ !cancelled() }}
         uses: actions/upload-artifact@v4

@@ -20,18 +20,22 @@ so no disk tool is needed. Machines that use Apple's hypervisor (hvf) run only
 on macOS; everything else runs under TCG. Needs qemu-system-x86_64,
 qemu-system-aarch64, dtc, and the edk2 firmware (see `firmware`).
 
---ci marks the machines the runner cannot host faithfully non-gating: those
-with more emulated cores than the runner has real ones (os.cpu_count(), 4 on
-a GitHub-hosted runner), or 6 GiB of RAM or more. They run and are reported,
-but a failure does not fail the run, because QEMU's cores are host threads and
-an oversubscribed runner pauses them for milliseconds, so the timing checks
-fail without the kernel being wrong (owner decision, 2026-12-16). A
-machine that fails only a timing check is booted again alone, once.
+The guests running at once never have more cores between them than the host
+has (os.cpu_count()): QEMU's cores are host threads, and an oversubscribed host
+pauses them for milliseconds, so timing checks fail without the kernel being
+wrong. A machine with more cores than the whole host is left out.
+
+--ci, for a CI runner, runs those too, one alone, because they are the only test
+of large core counts. It marks them, and machines of 6 GiB of RAM or more,
+non-gating: they are reported but do not fail the run (owner decision,
+2026-12-16). A machine that fails only a timing check is booted again alone,
+once.
 """
 
 import argparse
 import binascii
 import concurrent.futures
+import contextlib
 import os
 import re
 import shutil
@@ -40,6 +44,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import uuid
 
@@ -1493,8 +1498,13 @@ def main():
     # Apple's hypervisor exists only on a Mac: those machines are macOS-only.
     everything = [m for m in everything if sys.platform == "darwin" or "hvf" not in m["command"]]
     for m in everything:
-        m["gating"] = not (args.ci and (m["cores"] > (os.cpu_count() or 4) or m["ram"] >= 6144))
+        m["gating"] = not (args.ci and (m["cores"] > host_cores() or m["ram"] >= 6144))
     chosen = [m for m in everything if not args.only or args.only in m["name"]]
+    if not args.ci:
+        over = [m["name"] for m in chosen if m["cores"] > host_cores()]
+        if over:
+            print(f"left out, more cores than the host's {host_cores()}: {' '.join(over)}")
+        chosen = [m for m in chosen if m["cores"] <= host_cores()]
     if args.list:
         for m in chosen:
             print(m["name"], "" if m["gating"] else "(not gating)")
@@ -1514,12 +1524,43 @@ def make_files():
     make_arm_files()
 
 
+def host_cores():
+    return os.cpu_count() or 4
+
+
+class Cores:
+    """The host's cores, taken by each machine for as long as it runs."""
+
+    def __init__(self, count):
+        self.count = self.free = count
+        self.changed = threading.Condition()
+
+    @contextlib.contextmanager
+    def take(self, wanted):
+        wanted = min(wanted, self.count)
+        with self.changed:
+            self.changed.wait_for(lambda: self.free >= wanted)
+            self.free -= wanted
+        try:
+            yield
+        finally:
+            with self.changed:
+                self.free += wanted
+                self.changed.notify_all()
+
+
 def run_all(chosen, args):
+    cores = Cores(host_cores())
+
+    def booted(w):
+        machine, attempt = w
+        with cores.take(machine["cores"]):
+            return run(machine, attempt, args.timeout if machine["supported"] else 20)
+
     work = [(m, a if args.repeat > 1 else 0) for m in chosen for a in range(1, args.repeat + 1)]
     with concurrent.futures.ThreadPoolExecutor(args.jobs) as pool:
         # A machine expected to fail is not worth waiting long for.
-        results = list(pool.map(
-            lambda w: run(w[0], w[1], args.timeout if w[0]["supported"] else 20), work))
+        results = list(pool.map(booted, work))
     # A machine that failed only a timing check, on a host running `jobs`
     # machines at once, is booted again alone.
     for i, r in enumerate(results):
