@@ -99,7 +99,9 @@ pub(super) struct BootServices {
         unsafe extern "efiapi" fn(*mut c_void, *const Guid, *mut *mut c_void) -> Status,
     unused1b: [usize; 9],
     exit_boot_services: unsafe extern "efiapi" fn(*mut c_void, usize) -> Status,
-    unused2: [usize; 2],
+    unused2: [usize; 1],
+    /// (microseconds).
+    pub(super) stall: unsafe extern "efiapi" fn(usize) -> Status,
     set_watchdog_timer: unsafe extern "efiapi" fn(usize, u64, usize, *const u16) -> Status,
     unused3: [usize; 7],
     pub(super) locate_protocol:
@@ -217,6 +219,15 @@ pub fn free_ram(mut f: impl FnMut(usize, usize)) {
     }
 }
 
+/// Whether every range the firmware's runtime services use lies below `limit`.
+#[cfg(feature = "bench")]
+pub fn runtime_below(limit: u64) -> bool {
+    const RUNTIME: u64 = 1 << 63;
+    map_entries()
+        .filter(|entry| entry[4] & RUNTIME != 0)
+        .all(|entry| entry[1].saturating_add(entry[3].saturating_mul(4096)) <= limit)
+}
+
 /// Passes free RAM to `add`, leaving out the kernel pool and bitmaps and the
 /// low pages kept for starting other cores.
 pub fn free_memory(add: fn(usize, usize)) {
@@ -301,6 +312,9 @@ extern "efiapi" fn efi_main(image: *mut c_void, table: *mut SystemTable) -> Stat
         super::firmware::collect(services, (*table).runtime_services.cast());
         // The boot options, which only the firmware's file system gives.
         super::options::collect(image, services);
+        // A report the last boot left for this one to put on the stick.
+        #[cfg(feature = "bench")]
+        super::laptop::at_boot(image, services, (*table).runtime_services);
         exit_boot_services(image, services);
     }
     // SAFETY: the firmware no longer runs the machine. Interrupts stay off, and

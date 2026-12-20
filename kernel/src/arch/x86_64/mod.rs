@@ -9,6 +9,8 @@ mod firmware;
 mod fpu;
 mod ioapic;
 mod iommu;
+#[cfg(feature = "bench")]
+pub mod laptop;
 mod local;
 mod options;
 pub mod paging;
@@ -54,6 +56,18 @@ impl fmt::Write for Console {
             serial::put(byte);
             screen::put(byte);
         }
+        Ok(())
+    }
+}
+
+/// The serial port alone, for what should not be drawn.
+#[cfg(feature = "bench")]
+pub struct SerialOnly;
+
+#[cfg(feature = "bench")]
+impl fmt::Write for SerialOnly {
+    fn write_str(&mut self, s: &str) -> fmt::Result {
+        s.bytes().for_each(serial::put);
         Ok(())
     }
 }

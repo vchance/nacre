@@ -124,6 +124,8 @@ pub fn kmain() -> ! {
     // Each core takes frames from a part of memory of its own.
     frames::set_cursors(cores);
 
+    #[cfg(all(feature = "bench", target_arch = "x86_64"))]
+    arch::laptop::before(cores);
     let before = frames::free_count();
     let kernel_before = frames::KERNEL.free_count();
     start_root(&SCHEDULER);
@@ -132,6 +134,9 @@ pub fn kmain() -> ! {
     while FINISHED.load(Acquire) < cores - 1 {
         core::hint::spin_loop();
     }
+    // Saves the report and shows it, and restarts when asked to.
+    #[cfg(all(feature = "bench", target_arch = "x86_64"))]
+    arch::laptop::finish();
     let metrics = SCHEDULER.metrics();
     if metrics.budgets_destroyed() != 0 {
         use nacre_core::metrics::Reclaimed::*;

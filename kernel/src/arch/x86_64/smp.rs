@@ -119,6 +119,8 @@ pub fn start_cores() -> usize {
     if page == 0 {
         return 1;
     }
+    #[cfg(feature = "bench")]
+    let mut parked: &[u32] = &[];
     let arrived = match super::acpi::other_processors(timer::boot_apic_id(), &mut []) {
         // With duplicates, which the second look drops, this is too many.
         Some(0) => 0,
@@ -134,6 +136,16 @@ pub fn start_cores() -> usize {
                 .unwrap_or(0)
                 .min(listed);
             let ids = &ids[..wanted];
+            // A kernel built to measure runs on one thread of each physical
+            // core; the others are started afterwards, and park.
+            #[cfg(feature = "bench")]
+            let (ids, siblings) = super::laptop::one_thread_a_core(ids, timer::boot_apic_id());
+            #[cfg(feature = "bench")]
+            let wanted = ids.len();
+            #[cfg(feature = "bench")]
+            {
+                parked = siblings;
+            }
             // An APIC ID that does not fit 8 bits can only be sent to in
             // x2APIC mode.
             if ids.iter().any(|&id| id >= 0xff) {
@@ -155,6 +167,22 @@ pub fn start_cores() -> usize {
     let cores = 1 + arrived;
     if cores > 1 {
         admit(cores);
+    }
+    // Started only now, each takes a number of `cores` or more and halts in
+    // the kernel (`smp.s`), where it leaves its core to its other thread and
+    // still answers a system management interrupt.
+    #[cfg(feature = "bench")]
+    if !parked.is_empty() {
+        if cores == 1 {
+            GO.store(1, Release);
+        }
+        timer::wake(parked, page);
+        for _ in 0..1000 {
+            if COUNT.load(Acquire) as usize >= arrived + parked.len() {
+                break;
+            }
+            timer::delay_us(1_000);
+        }
     }
     timer::report_tsc();
     cores

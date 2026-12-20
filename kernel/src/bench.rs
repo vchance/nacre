@@ -28,6 +28,10 @@ pub fn call(scheduler: &Scheduler, number: u64, args: [u64; WORDS]) -> (u64, [u6
         abi::bench::MARK => mark(scheduler),
         abi::bench::ENTER_OFF => ENTER_OFF.store(args[1] != 0, Release),
         abi::bench::TLBI => tlbi(args[1].clamp(1, 64)),
+        #[cfg(target_arch = "x86_64")]
+        abi::bench::RECORD => arch::laptop::record(args),
+        #[cfg(target_arch = "x86_64")]
+        abi::bench::DONE => arch::laptop::done(),
         _ => {}
     }
     (abi::call::CLOCK, args)
@@ -47,7 +51,9 @@ impl core::fmt::Display for List<'_> {
 /// The totals so far, raw, so that a reader takes differences.
 fn mark(scheduler: &Scheduler) {
     let metrics = scheduler.metrics();
-    let mut console = arch::Console;
+    #[cfg(target_arch = "x86_64")]
+    arch::laptop::snapshot(metrics, core_metrics());
+    let mut console = marks();
     let mut line = |mode: &str, kind: usize, t: LockTotals| {
         if t.acquisitions != 0 {
             let _ = writeln!(
@@ -67,7 +73,7 @@ fn mark(scheduler: &Scheduler) {
     }
     let shoot = core_metrics().shootdown_totals();
     let _ = writeln!(
-        arch::Console,
+        marks(),
         "mark shoot sent={} wait_ns={} wait={} cores={} pages={}",
         core_metrics().total().shootdowns_sent,
         shoot.wait_ns,
@@ -75,7 +81,19 @@ fn mark(scheduler: &Scheduler) {
         List(&shoot.cores),
         List(&shoot.pages)
     );
-    let _ = writeln!(arch::Console, "mark end");
+    let _ = writeln!(marks(), "mark end");
+}
+
+/// Where the marks' lines go. On a PC, to the serial port alone: drawing them
+/// would take longer than what they bracket, and the report says what they do.
+#[cfg(target_arch = "x86_64")]
+fn marks() -> arch::SerialOnly {
+    arch::SerialOnly
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+fn marks() -> arch::Console {
+    arch::Console
 }
 
 /// A kind's name as one word.
