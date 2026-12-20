@@ -22,9 +22,11 @@ const CODE_SELECTOR: u16 = 0x08;
 pub const USER_DATA_SELECTOR: u16 = 0x18 | 3;
 pub const USER_CODE_SELECTOR: u16 = 0x20 | 3;
 
-/// The vector `Frame` records for a trap taken by SYSCALL, which has no real
-/// vector: it is the one `int 0x80` used.
-pub const SYSTEM_CALL: u64 = 0x80;
+/// What a `SYSCALL` leaves in `Frame::vector`, which marks it as one.
+pub const SYSTEM_CALL: u64 = 0x100;
+// Past every vector: one in the devices' range would be taken for a line's
+// interrupt at each call.
+const _: () = assert!(SYSTEM_CALL > 0xff);
 
 /// Null, kernel code and data, user data and code, two slots for the task
 /// state segment, and one whose limit is the core's number. The GDT every core
