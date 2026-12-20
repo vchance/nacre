@@ -217,6 +217,15 @@ fn new_line() {
     fill(0, row * cell_height(), usize::MAX, cell_height(), 0);
 }
 
+/// The screen's size in characters.
+#[cfg(feature = "bench")]
+pub fn cells() -> (usize, usize) {
+    (
+        WIDTH.load(Relaxed) / cell_width(),
+        HEIGHT.load(Relaxed) / cell_height(),
+    )
+}
+
 pub fn put(byte: u8) {
     if BASE.load(Relaxed).is_null() {
         return;

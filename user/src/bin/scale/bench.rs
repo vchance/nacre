@@ -18,6 +18,9 @@ const REGION_PAGES: u64 = 512;
 const SIZES: [u64; 3] = [1, 16, 512];
 /// Mappings a `DELETE` removes at once: one hold's (`UNMAP_BATCH`).
 const MAPPINGS: usize = 16;
+/// Times the whole suite runs, the cases in turn, so that drift in the machine
+/// falls on all alike. Under a hypervisor the runner alternates whole boots.
+const ROUNDS: usize = if cfg!(target_arch = "x86_64") { 5 } else { 1 };
 /// The pager's deadline for a fault, so that one is armed as in use.
 const DEADLINE: u64 = 1_000_000_000;
 /// What a client's plain calls ask.
@@ -388,6 +391,16 @@ pub fn parent(length: usize) -> Result<(), Error> {
         kernel.major,
         kernel.minor
     );
+    for round in 0..ROUNDS {
+        println!("bench: round {} of {ROUNDS}", round + 1);
+        suite(&parent, cores, round)?;
+    }
+    let _ = syscall(abi::bench::CALL, [abi::bench::DONE, 0, 0, 0]);
+    println!("scale: done");
+    Ok(())
+}
+
+fn suite(parent: &Parent, cores: usize, round: usize) -> Result<(), Error> {
     let one = |name: &str, case, count: usize, shape, off| -> Result<(), Error> {
         println!("bench: begin {name} {count}");
         let m = parent.measure(case, count, shape, off)?;
@@ -395,6 +408,13 @@ pub fn parent(length: usize) -> Result<(), Error> {
             "bench: end {name} {count} rate={} p50={} p99={} late={} worst={} trip={}",
             m.rate, m.median, m.high, m.late, m.worst, m.trip
         );
+        if let Some(number) = abi::bench::CASES.iter().position(|&n| n == name) {
+            let id = (number | count << 8 | round << 16) as u64;
+            user::syscall8(
+                abi::bench::CALL,
+                [abi::bench::RECORD, id, m.rate, m.median, m.high, m.late, m.worst, m.trip],
+            );
+        }
         Ok(())
     };
     for count in [1, 2, 4, 8] {
@@ -422,6 +442,5 @@ pub fn parent(length: usize) -> Result<(), Error> {
         }
         one("delete-16", DELETE, count, Shape::Single(0), false)?;
     }
-    println!("scale: done");
     Ok(())
 }

@@ -579,6 +579,24 @@ pub mod bench {
     pub const ENTER_OFF: u64 = 1;
     /// (pages): time TLB invalidations of that many pages (AArch64).
     pub const TLBI: u64 = 2;
+    /// (case | cores << 8 | round << 16, rate, p50, p99, late, worst, trip):
+    /// keep what a run measured, for the report a PC shows and saves.
+    pub const RECORD: u64 = 3;
+    /// Every case ran.
+    pub const DONE: u64 = 4;
+    /// The cases' names, by the number `RECORD` gives.
+    pub const CASES: [&str; 10] = [
+        "spin-own",
+        "null-own",
+        "null-shared",
+        "null-own-off",
+        "null-shared-off",
+        "pagein",
+        "unmap-1",
+        "unmap-16",
+        "unmap-512",
+        "delete-16",
+    ];
 }
 
 /// PCI functions and DMA: `call::PCI_INFO` to `call::DMA_PHYSICAL`

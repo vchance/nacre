@@ -28,6 +28,10 @@ pub fn call(scheduler: &Scheduler, number: u64, args: [u64; WORDS]) -> (u64, [u6
         abi::bench::MARK => mark(scheduler),
         abi::bench::ENTER_OFF => ENTER_OFF.store(args[1] != 0, Release),
         abi::bench::TLBI => tlbi(args[1].clamp(1, 64)),
+        #[cfg(target_arch = "x86_64")]
+        abi::bench::RECORD => arch::laptop::record(args),
+        #[cfg(target_arch = "x86_64")]
+        abi::bench::DONE => arch::laptop::done(),
         _ => {}
     }
     (abi::call::CLOCK, args)
@@ -47,6 +51,13 @@ impl core::fmt::Display for List<'_> {
 /// The totals so far, raw, so that a reader takes differences.
 fn mark(scheduler: &Scheduler) {
     let metrics = scheduler.metrics();
+    // On a PC the report says what was marked, and nothing is printed: with no
+    // one to read them the lines would only lengthen the hold they are in.
+    #[cfg(target_arch = "x86_64")]
+    arch::laptop::snapshot(metrics, core_metrics());
+    if cfg!(target_arch = "x86_64") {
+        return;
+    }
     let mut console = arch::Console;
     let mut line = |mode: &str, kind: usize, t: LockTotals| {
         if t.acquisitions != 0 {
