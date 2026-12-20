@@ -559,11 +559,48 @@ The session allows 512 KiB of chunk data and dirty tracking (a bit a
 byte) combined.
 When full it evicts the oldest fixed-version chunks first and answers
 FULL if private chunks prevent the allocation. At the default chunk size
-this holds four version chunks or three private chunks. A clean private
-chunk is not evicted: reloading it could change what the mapper sees. There is no cache
+this holds four version chunks or three private chunks. There is no cache
 sharing across maps yet. A failed write-back leaves changes available
 for retry unless the pool itself had to be recovered. WRITE_BACK never
 extends a truncated file.
+
+### The private cache limit
+
+This is intended behaviour. A private chunk, clean or dirty, is kept until
+UNMAP or the end of the session, so private maps of one session can touch
+only as much as the cache holds. MAP_PAGE or MAP_STORE that needs one more
+chunk answers FULL; on these two requests FULL means only this. A fixed
+version map gets the same answer when private chunks leave no room for its
+chunk. The refused request changes no map and no file. Chunks already held
+still serve reads and stores, and WRITE_BACK still works. WRITE_BACK frees
+nothing: UNMAP of a private map frees its chunks, and discards changes not
+written back. MAP itself succeeds on a range larger than the cache.
+
+A clean private chunk is not evicted because nothing can promise to give the
+same bytes again (`docs/filesystem.md` 12.4.3: from first touch the chunk is
+the mapper's own):
+
+* The head moves with any writer, and after the mapper's own WRITE_BACK the
+  chunk need not equal any commit.
+* The commit of the first touch does not last: a full pool drops old commits
+  (12q), a `NO_HISTORY` file has none, the mark can be set later, and
+  `ADMIN` can clear `NEVER_PURGE`.
+* Comparing a version or a digest at reload finds a change but cannot undo it.
+* The client's copy of a page is not an authority. The service cannot read
+  it back, and MAP_PAGE must answer the same bytes if asked again.
+
+One of these owner decisions would change this:
+
+1. The private pages live in memory the client pays for, as 12.4.3 and
+   12.4.11 design it, and the service stops holding them. No guarantee
+   changes. It needs a transport where the client keeps the pages (the
+   region and pager work), not copies over the session buffer.
+2. A clean private page may be read again from the head. This weakens
+   12.4.3: a touched page could then change until it is first written.
+3. The core pins a chunk's blocks for as long as a map holds it, against
+   `NO_HISTORY` and purging. This changes 12p and 12q and costs pool space.
+
+Raising the 512 KiB only moves the limit.
 
 The user library exposes these requests through
 `Session::demand_mapping`. Its `serve_read` helper accepts a kernel fault

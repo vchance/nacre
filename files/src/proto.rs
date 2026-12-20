@@ -109,9 +109,11 @@ pub mod op {
     pub const UNMAP_VERSION: u32 = 26;
     /// [handle, 0 for fixed version or 1 for private, offset, bytes] -> map.
     pub const MAP: u32 = 27;
-    /// [map, 0, page byte offset, 0] -> one zero-padded page.
+    /// [map, 0, page byte offset, 0] -> one zero-padded page. FULL: the
+    /// session's cache has no room for another chunk; UNMAP makes room.
     pub const MAP_PAGE: u32 = 28;
     /// [map, 0, byte offset, length] and private bytes within one page.
+    /// FULL as for MAP_PAGE.
     pub const MAP_STORE: u32 = 29;
     /// [map, 0, byte offset, length] -> changed bytes, 0, commit, generation.
     pub const WRITE_BACK: u32 = 30;
@@ -150,7 +152,8 @@ pub mod status {
     /// Another transaction changed what this one read or wrote.
     pub const CONFLICT: u32 = 12;
     /// A limit of the session: sessions, handles, transactions, or what a
-    /// transaction may hold (which is then aborted).
+    /// transaction may hold (which is then aborted). From MAP_PAGE and
+    /// MAP_STORE, only the demand cache, which private maps hold until UNMAP.
     pub const FULL: u32 = 13;
     /// The object the handle names was removed. History keeps what it was.
     pub const REMOVED: u32 = 14;

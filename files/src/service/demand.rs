@@ -1,5 +1,7 @@
 //! Session-owned fault cache. The transport copies pages, so evicting a
-//! clean version needs no shootdown. Private first touches stay until UNMAP.
+//! clean version needs no shootdown. Private first touches stay until UNMAP:
+//! no reload is sure to give the same bytes, so a full cache answers FULL
+//! (docs/filesystem-service.md, "The private cache limit").
 use super::*;
 use core::ops::Range;
 
