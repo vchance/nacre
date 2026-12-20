@@ -283,20 +283,26 @@ impl<H: Host> Locked<'_, '_, H> {
         }
     }
 
-    /// Both the last RECEIVE and budget destruction close all derived
-    /// pager children. A fault may already have left the sender queue.
-    pub(super) fn close_endpoint_pagers(&mut self, endpoint: ObjectId) {
-        for d in 0..MAX_DOMAINS {
-            if self.g.domains[d].as_ref().is_none_or(|domain| domain.regions.is_none()) {
-                continue;
-            }
-            let start = PAGER_BASE + 64 * d;
-            for place in start..start + 64 {
-                if self.g.pager_child(place).is_some_and(|(_, child)| child.object == endpoint) {
-                    self.close_pager(place);
-                }
-            }
+    /// The endpoint in `slot`, if the capability in `slot_of` of domain `d`
+    /// is the last that receives from it and pagers still name it: their
+    /// children are closed, a few a hold, before it goes.
+    pub(super) fn pagers_block(&self, d: usize, slot_of: usize) -> Option<Slot> {
+        let c = self.tables[d].peek(slot_of)?;
+        let last = c.kind == Kind::Endpoint
+            && c.rights & rights::RECEIVE != 0
+            && self.g.receivers[usize::from(c.slot)].load(Relaxed) == 1;
+        (last && self.g.ring_head(c.slot, PAGERS).is_some()).then_some(c.slot)
+    }
+
+    /// Closes one of those (`pagers_block`). A capability that is being
+    /// deleted gives nobody else `RECEIVE`, so the endpoint is as good as
+    /// closed, and no more pagers are attached to it meanwhile.
+    pub(super) fn close_blocking_pager(&mut self, d: usize, slot_of: usize, endpoint: Slot) {
+        if self.tables[d].is_deleting(slot_of) {
+            self.g.closed[usize::from(endpoint)].store(true, Relaxed);
         }
+        let place = self.g.ring_head(endpoint, PAGERS).expect("it blocks");
+        self.close_pager(place);
     }
 
     fn failed_pager(&mut self, t: usize, report: FaultReport, cause: u64) {
@@ -656,14 +662,7 @@ impl<H: Host> Locked<'_, '_, H> {
             Some(new)
         };
         let old = match thread {
-            Some(t) => {
-                if new.is_some() {
-                    self.g.handled |= 1 << t;
-                } else {
-                    self.g.handled &= !(1 << t);
-                }
-                core::mem::replace(&mut s.thread(t).handler, new)
-            }
+            Some(t) => core::mem::replace(&mut s.thread(t).handler, new),
             None => core::mem::replace(&mut self.domain(domain).handler, new),
         };
         let place = match thread {
@@ -673,9 +672,10 @@ impl<H: Host> Locked<'_, '_, H> {
         if let Some(old) = old {
             self.drop_handler(place, old);
         }
-        if new.is_some() {
+        if let Some(new) = new {
             // `derived` found `endpoint` in the table.
             self.g.tree.insert(place, Some(slot_place(d, endpoint as usize)));
+            self.g.link_handler(place, new.slot);
         }
         DONE
     }
@@ -685,6 +685,7 @@ impl<H: Host> Locked<'_, '_, H> {
     pub(super) fn drop_handler(&mut self, place: usize, handler: Capability) {
         let s = self.s;
         self.g.tree.remove(place);
+        self.g.unlink_handler(place, handler.slot);
         for t in bits(self.g.faulted) {
             let queued = s
                 .threads

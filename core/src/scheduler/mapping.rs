@@ -55,6 +55,11 @@ pub(super) const DERIVED: usize = 1;
 /// under loom, so that the models interleave calls between them.
 pub const UNMAP_BATCH: usize = if cfg!(loom) { 1 } else { 16 };
 
+/// How many handlers and pagers one hold of an endpoint's end closes. As
+/// `UNMAP_BATCH`, which is what bounds it where they are closed by `DELETE`
+/// and `REVOKE`.
+pub const HANDLER_BATCH: usize = UNMAP_BATCH;
+
 /// How many pages one hold unmaps, and how many it frees, at most.
 pub const UNMAP_PAGES: usize = PAGE / 8;
 
@@ -684,6 +689,13 @@ impl<H: Host> Locked<'_, '_, H> {
                 return false;
             }
             self.dma_unblock(d, slot, allowance);
+        }
+        while let Some(endpoint) = self.pagers_block(d, slot) {
+            if allowance.spent() {
+                return false;
+            }
+            self.close_blocking_pager(d, slot, endpoint);
+            allowance.took(0);
         }
         self.delete_finish(d, slot);
         true

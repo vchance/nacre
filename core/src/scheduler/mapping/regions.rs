@@ -54,6 +54,7 @@ impl<H: Host> Locked<'_, '_, H> {
         self.g.state(id).as_mut().unwrap().binding.close(child.id);
         self.cancel_pager_waits(id);
         self.g.tree.remove(place);
+        self.g.unlink_handler(place, child.slot);
         self.release(child.object);
     }
 
@@ -330,12 +331,14 @@ impl<H: Host> Locked<'_, '_, H> {
         };
         self.g.objects.hold(child.object);
         if let Some(old) = old {
+            self.g.unlink_handler(place, old.slot);
             self.g.tree.remove(place);
             self.release(old.object);
         }
         self.g
             .tree
             .insert(place, Some(slot_place(d, endpoint as usize)));
+        self.g.link_handler(place, child.slot);
         // A new endpoint or badge: what waits on the old is delivered again.
         // With neither changed, the pager that has a fault may still answer it.
         if old.is_some_and(|old| old.object != child.object || badged != Some(badge)) {
@@ -392,6 +395,7 @@ impl<H: Host> Locked<'_, '_, H> {
         }
         if let Some(child) = state.binding.finish_detach().unwrap() {
             self.g.tree.remove(state.place);
+            self.g.unlink_handler(state.place, child.slot);
             self.release(child.object);
         }
         for link in state.links.into_iter().flatten() {

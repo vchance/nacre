@@ -146,6 +146,15 @@ impl<H: Host> Locked<'_, '_, H> {
                 self.dma_unblock(place / cap::SLOTS, place % cap::SLOTS, &mut allowance);
                 continue;
             }
+            // And the pagers of an endpoint it is the last to receive from.
+            if own && let Some(endpoint) = self.pagers_block(place / cap::SLOTS, place % cap::SLOTS) {
+                if allowance.spent() {
+                    return None;
+                }
+                self.close_blocking_pager(place / cap::SLOTS, place % cap::SLOTS, endpoint);
+                allowance.took(0);
+                continue;
+            }
             if leaf == root {
                 return Some(Ok(Some(short([status::OK, revocation.deleted, 0, 0]))));
             }
@@ -175,7 +184,6 @@ impl<H: Host> Locked<'_, '_, H> {
             self.domain(place - TABLE_PLACES).handler.take()
         } else {
             let t = place - TABLE_PLACES - MAX_DOMAINS;
-            self.g.handled &= !(1 << t);
             self.s.thread(t).handler.take()
         };
         self.drop_handler(place, handler.expect("a node has a capability"));

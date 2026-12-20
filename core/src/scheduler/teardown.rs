@@ -531,7 +531,9 @@ impl<H: Host> Locked<'_, '_, H> {
                 Some(kind)
             }
             &Object::Endpoint(slot) => {
-                self.close_endpoint(id, slot);
+                if !self.close_endpoint(id, slot) {
+                    return;
+                }
                 Some(Reclaimed::Endpoint)
             }
             &Object::Notification(slot) => {
@@ -668,13 +670,14 @@ impl<H: Host> Locked<'_, '_, H> {
     }
 
     /// Closes endpoint `id` in slot `slot`: whoever waits at it is told it is
-    /// gone, faults queued there find another handler, and the handlers that
-    /// named it are no more.
-    fn close_endpoint(&mut self, id: ObjectId, slot: Slot) {
+    /// gone, faults queued there find another handler, and the handlers and
+    /// pagers that named it are no more, at most `HANDLER_BATCH` of those a
+    /// hold. False if some are left: the object stays, closed, and the next
+    /// step comes back to it.
+    fn close_endpoint(&mut self, id: ObjectId, slot: Slot) -> bool {
         let s = self.s;
         self.g.closed[usize::from(slot)].store(true, Relaxed);
         s.endpoint(slot).close();
-        self.close_endpoint_pagers(id);
         for t in 0..MAX_THREADS {
             let Some(wait) = s.threads.wait(t) else {
                 continue;
@@ -689,20 +692,24 @@ impl<H: Host> Locked<'_, '_, H> {
                 s.cancel(t, None, Filter::Any, &How::Wake(short([status::GONE, 0, 0, 0])));
             }
         }
-        for d in 0..MAX_DOMAINS {
-            let handler = self.g.domains[d]
-                .as_mut()
-                .and_then(|domain| domain.handler.take_if(|h| h.object == id));
-            if let Some(handler) = handler {
-                self.drop_handler(domain_handler_place(d), handler);
+        for _ in 0..HANDLER_BATCH {
+            let ring = |which| self.g.ring_head(slot, which);
+            let Some(place) = ring(PAGERS).or_else(|| ring(HANDLERS)) else {
+                break;
+            };
+            if place >= PAGER_BASE {
+                self.close_pager(place);
+                continue;
             }
+            let handler = if place < TABLE_PLACES + MAX_DOMAINS {
+                self.domain(place - TABLE_PLACES).handler.take()
+            } else {
+                s.thread(place - TABLE_PLACES - MAX_DOMAINS).handler.take()
+            };
+            let handler = handler.expect("a ring names a handler");
+            debug_assert_eq!(handler.object, id);
+            self.drop_handler(place, handler);
         }
-        for t in bits(self.g.handled) {
-            let handler = s.thread(t).handler.take_if(|h| h.object == id);
-            if let Some(handler) = handler {
-                self.g.handled &= !(1 << t);
-                self.drop_handler(thread_handler_place(t), handler);
-            }
-        }
+        [PAGERS, HANDLERS].iter().all(|&which| self.g.ring_head(slot, which).is_none())
     }
 }
