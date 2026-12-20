@@ -144,6 +144,74 @@ impl<H: Host> Scheduler<H> {
     }
 }
 
+impl<H: Host> Scheduler<H> {
+    /// The lock and head of the list of waiters of pager place `place`.
+    fn waiters(&self, place: usize) -> Guard<'_, Option<u16>> {
+        self.waiters[place - PAGER_BASE].lock_rank(rank::WAITERS)
+    }
+
+    pub(super) fn first_waiter(&self, place: usize) -> Option<usize> {
+        self.waiters(place).map(usize::from)
+    }
+
+    /// Puts thread `t`, whose region has the pager place `place`, on the list
+    /// of waiters there.
+    fn link_waiter(&self, t: usize, place: usize) {
+        let mut head = self.waiters(place);
+        let first = *head;
+        {
+            let mut thread = self.thread(t);
+            debug_assert!(!thread.pager_linked, "one wait at a time");
+            thread.pager_linked = true;
+            thread.pager_place = place as u16;
+            thread.pager_next = first;
+            thread.pager_prev = None;
+        }
+        if let Some(first) = first {
+            self.thread(usize::from(first)).pager_prev = Some(t as u16);
+        }
+        *head = Some(t as u16);
+    }
+
+    /// Takes thread `t` off its region's list, if it is on one.
+    pub(super) fn unlink_waiter(&self, t: usize) {
+        let place = {
+            let thread = self.thread(t);
+            if !thread.pager_linked {
+                return;
+            }
+            usize::from(thread.pager_place)
+        };
+        let mut head = self.waiters(place);
+        let (next, prev) = {
+            let mut thread = self.thread(t);
+            // Only who ends the thread's wait takes it off, one at a time.
+            assert!(core::mem::take(&mut thread.pager_linked), "one unlinker");
+            (thread.pager_next.take(), thread.pager_prev.take())
+        };
+        if let Some(next) = next {
+            self.thread(usize::from(next)).pager_prev = prev;
+        }
+        match prev {
+            Some(prev) => self.thread(usize::from(prev)).pager_next = next,
+            None => *head = next,
+        }
+    }
+
+    /// Ends thread `t`'s wait for its region's pager: it runs the instruction
+    /// again. The caller has ended its wait on the reply object, under that
+    /// object's lock and with a capability table held, which keeps every
+    /// exclusive holder out.
+    pub(super) fn resume_pager_wait(&self, t: usize) {
+        self.unlink_waiter(t);
+        let mut thread = self.thread(t);
+        thread.pager = None;
+        thread.fault = None;
+        self.faulted.fetch_and(!(1 << t), Relaxed);
+        self.run_again(t, &mut thread);
+    }
+}
+
 impl<H: Host> Locked<'_, '_, H> {
     /// Only user memory faults take this path. The original report stays
     /// with the client until a retry or a second, ordinary fault. `mapping`
@@ -186,7 +254,8 @@ impl<H: Host> Locked<'_, '_, H> {
             thread.pager_deadline = delivery.deadline.unwrap_or(NEVER);
         }
         s.faulted.fetch_or(1 << t, Relaxed);
-        self.link_waiter(t, region.object);
+        let attachment = self.g.attachment(region.object).expect("it delivers");
+        s.link_waiter(t, attachment.place);
         self.deliver_pager(t, delivery.endpoint, delivery.words);
         Route::Pager
     }
@@ -211,7 +280,10 @@ impl<H: Host> Locked<'_, '_, H> {
         endpoint: Capability,
         badge: u64,
     ) {
-        let mut next = self.first_waiter(region.object);
+        let place = self.g.attachment(region.object).expect("it has a pager").place;
+        // Nothing else changes the list meanwhile: the world is held
+        // exclusively.
+        let mut next = self.s.first_waiter(place);
         while let Some(t) = next {
             let (after, report) = {
                 let thread = self.s.thread(t);
@@ -226,67 +298,17 @@ impl<H: Host> Locked<'_, '_, H> {
         }
     }
 
-    /// The world lock serializes this with both expiry and fault replies.
-    /// Settle after dropping the endpoint and reply locks. Takes every waiter
-    /// off the region's list, as the attachment may go with this hold; the
-    /// ones it cancels keep `pager` for `settle` to fail.
-    pub(super) fn cancel_pager_waits(&mut self, object: ObjectId) {
-        while let Some(t) = self.first_waiter(object) {
-            self.unlink_waiter(t);
+    /// The world lock serializes this with expiry, and the tables held with
+    /// every fault reply. Settle after dropping the endpoint and reply locks.
+    /// Takes every waiter off the list of pager place `place`, as the
+    /// attachment there may go with this hold; the ones it cancels keep
+    /// `pager` for `settle` to fail.
+    pub(super) fn cancel_pager_waits(&mut self, place: usize) {
+        while let Some(t) = self.s.first_waiter(place) {
+            self.s.unlink_waiter(t);
             if self.s.cancel(t, None, Filter::Any, &How::Quiet) {
                 self.g.pending[t] = Some(Pending::PagerFailed(pager::GONE));
             }
-        }
-    }
-
-    pub(super) fn first_waiter(&self, region: ObjectId) -> Option<usize> {
-        match self.g.objects.get(region) {
-            Some(&Object::Region { waiters, .. }) => waiters.map(usize::from),
-            _ => None,
-        }
-    }
-
-    fn set_first_waiter(&mut self, region: ObjectId, first: Option<u16>) {
-        let Some(Object::Region { waiters, .. }) = self.g.objects.get_mut(region) else {
-            unreachable!("a region with waiters is there")
-        };
-        *waiters = first;
-    }
-
-    /// Puts thread `t`, whose `pager` is `region`, on its list of waiters.
-    fn link_waiter(&mut self, t: usize, region: ObjectId) {
-        let s = self.s;
-        let first = self.first_waiter(region);
-        {
-            let mut thread = s.thread(t);
-            debug_assert!(!thread.pager_linked, "one wait at a time");
-            thread.pager_linked = true;
-            thread.pager_next = first.map(|t| t as u16);
-            thread.pager_prev = None;
-        }
-        if let Some(first) = first {
-            s.thread(first).pager_prev = Some(t as u16);
-        }
-        self.set_first_waiter(region, Some(t as u16));
-    }
-
-    /// Takes thread `t` off its region's list, if it is on one.
-    pub(super) fn unlink_waiter(&mut self, t: usize) {
-        let s = self.s;
-        let (region, next, prev) = {
-            let mut thread = s.thread(t);
-            if !core::mem::take(&mut thread.pager_linked) {
-                return;
-            }
-            let region = thread.pager.expect("a waiter names its region");
-            (region, thread.pager_next.take(), thread.pager_prev.take())
-        };
-        if let Some(next) = next {
-            s.thread(usize::from(next)).pager_prev = prev;
-        }
-        match prev {
-            Some(prev) => s.thread(usize::from(prev)).pager_next = next,
-            None => self.set_first_waiter(region, next),
         }
     }
 
@@ -314,7 +336,7 @@ impl<H: Host> Locked<'_, '_, H> {
 
     fn failed_pager(&mut self, t: usize, report: FaultReport, cause: u64) {
         let s = self.s;
-        self.unlink_waiter(t);
+        s.unlink_waiter(t);
         {
             let mut thread = s.thread(t);
             thread.pager = None;
@@ -610,18 +632,8 @@ impl<H: Host> Locked<'_, '_, H> {
         let s = self.s;
         if s.thread(t).pager.is_some() {
             let report = s.thread(t).fault.expect("pager wait retains the original report");
-            let outcome = pager::answer(answer, report.access, false);
-            if matches!(outcome, pager::Outcome::Retry) {
-                self.unlink_waiter(t);
-            }
-            let mut thread = s.thread(t);
-            match outcome {
-                pager::Outcome::Retry => {
-                    thread.pager = None;
-                    thread.fault = None;
-                    s.faulted.fetch_and(!(1 << t), Relaxed);
-                    s.run_again(t, &mut thread);
-                }
+            match pager::answer(answer, report.access, false) {
+                pager::Outcome::Retry => s.resume_pager_wait(t),
                 pager::Outcome::Deliver(cause) | pager::Outcome::Recover(cause) => {
                     self.g.pending[t] = Some(Pending::PagerFailed(cause));
                 }

@@ -183,9 +183,6 @@ pub enum Object<A: Arch> {
         domain: u8,
         start: usize,
         attachment: Option<crate::frames::FrameBox<A, crate::pager::Attachment>>,
-        /// The first of the threads whose faults are in flight on it, a list
-        /// through their records.
-        waiters: Option<u16>,
     },
     /// A meeting point: a sender waits for a receiver, or the other way round.
     Endpoint(Slot),

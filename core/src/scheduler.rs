@@ -511,7 +511,7 @@ const PAGER_BASE: usize = TABLE_PLACES + MAX_DOMAINS + MAX_THREADS;
 /// are in: each takes a place in the derivation tree, which is one static
 /// table. Regions themselves are bounded by budgets only. Until places move
 /// into what holds them (`docs/limits.md` L6).
-pub const PAGER_PLACES: usize = MAX_DOMAINS * 64;
+pub const PAGER_PLACES: usize = MAX_DOMAINS * if cfg!(loom) { 2 } else { 64 };
 pub const PLACES: usize = PAGER_BASE + PAGER_PLACES;
 
 fn slot_place(d: usize, slot: usize) -> usize {
@@ -587,8 +587,11 @@ struct Thread<C> {
     /// While the original register report is withheld from a pager.
     pager: Option<ObjectId>,
     /// Whether it is on its region's list of waiters, and its neighbours
-    /// there. Changed under the exclusive world lock only.
+    /// there. Changed under that list's lock (`Scheduler::waiters`).
     pager_linked: bool,
+    /// The pager place (in the derivation tree) whose list it is on, while
+    /// `pager_linked`.
+    pager_place: u16,
     pager_next: Option<u16>,
     pager_prev: Option<u16>,
     /// The absolute time its pager wait ends, or `NEVER`: kept so that a
@@ -632,6 +635,7 @@ impl<C> Thread<C> {
             fault: None,
             pager: None,
             pager_linked: false,
+            pager_place: 0,
             pager_next: None,
             pager_prev: None,
             pager_deadline: NEVER,
@@ -1014,6 +1018,11 @@ pub struct Scheduler<H: Host> {
     /// that two threads of one domain cannot both pass the last-thread test of
     /// a shared fault); a pager's retry clears it on the IPC path.
     faulted: AtomicU64,
+    /// Per pager place: the first of the threads whose faults are in flight on
+    /// the region there, a list through their records. Its lock guards the
+    /// links of the list; a pager's retry takes it on the IPC path, so the
+    /// list is not in the region's object.
+    waiters: [SpinLock<Option<u16>>; PAGER_PLACES],
     /// What is counted about threads, domains and calls: see `metrics`. The
     /// calls that took the global lock, and the `CALL`s and `REPLY_RECEIVE`s
     /// handed straight to a partner on the same core (section 4.11), are
@@ -1094,6 +1103,7 @@ macro_rules! scheduler_body {
             working: AtomicU64::new(0),
             faulted: AtomicU64::new(0),
             memory_locks: MemoryLocks::new(),
+            waiters: array_of!(PAGER_PLACES, SpinLock::new(None)),
             metrics: Metrics::new(),
             entropy: crate::entropy::Entropy::new(),
             wall_clock: crate::wallclock::WallClock::new(),
@@ -1341,6 +1351,9 @@ impl<H: Host> Scheduler<H> {
         locked.g.rings.fill([NO_PLACE; 2]);
         locked.g.ring_links.fill([NO_PLACE; 2]);
         self.faulted.store(0, Relaxed);
+        for head in &self.waiters {
+            *head.lock() = None;
+        }
         locked.g.pending.fill(None);
         locked.g.orphans = false;
         // Frees the frames of what was being made.
@@ -2601,11 +2614,30 @@ impl<H: Host> Scheduler<H> {
         let ReplyState::Bound(caller) = reply.state() else {
             return Ok(false);
         };
-        if self.thread(caller).fault.is_some() {
-            // An answer to a fault: it ends a thread or a domain, so it takes
-            // the global lock, and is not given to the thread, so nothing it
-            // carries moves.
-            if self.thread(caller).pager.is_some() {
+        let (fault, pager) = {
+            let thread = self.thread(caller);
+            (thread.fault, thread.pager)
+        };
+        if let Some(report) = fault {
+            // A pager's retry changes nothing but the client's wait, and is
+            // made where any reply is (`docs/design-fault-locking.md` F3).
+            // Badly formed answers and failures are not a retry.
+            if pager.is_some()
+                && self.shared_calls.load(Relaxed)
+                && matches!(
+                    crate::pager::answer(answer, report.access, false),
+                    crate::pager::Outcome::Retry
+                )
+            {
+                self.threads.release_hold(caller);
+                reply.clear();
+                self.resume_pager_wait(caller);
+                return Ok(true);
+            }
+            // Any other answer to a fault ends a thread or a domain, so it
+            // takes the global lock, and is not given to the thread, so
+            // nothing it carries moves.
+            if pager.is_some() {
                 held.tag(metrics::LOCK_PAGER_REPLY);
             }
             let mut locked = held.slow()?;
@@ -3066,7 +3098,9 @@ impl<H: Host> Locked<'_, '_, H> {
                 continue;
             }
             let region = pager.expect("checked");
-            let mut at = self.first_waiter(region);
+            let attachment = self.g.attachment(region).expect("a wait has an attachment");
+            assert_eq!(usize::from(self.s.thread(t).pager_place), attachment.place);
+            let mut at = self.s.first_waiter(attachment.place);
             assert_eq!(at, Some(t), "a list has one head");
             let mut before = None;
             while let Some(w) = at {
@@ -3834,7 +3868,7 @@ impl<H: Host> Locked<'_, '_, H> {
         H::dequeue(id);
         self.cancel_allocation(t);
         self.forget_context(t);
-        self.unlink_waiter(t);
+        s.unlink_waiter(t);
         let (waiters, handler, paid, work) = {
             let mut thread = s.thread(t);
             let waiters = thread.awaited_by;

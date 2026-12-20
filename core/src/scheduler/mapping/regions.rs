@@ -63,7 +63,7 @@ impl<H: Host> Locked<'_, '_, H> {
         let (id, child) = pager.expect("live pager child");
         let state = &self.g.attachment(id).expect("it has a pager").state;
         s.memory(state.domain()).get_mut(state).binding.close(child.id);
-        self.cancel_pager_waits(id);
+        self.cancel_pager_waits(place);
         self.g.tree.remove(place);
         self.g.unlink_handler(place, child.slot);
         self.release(child.object);
@@ -332,7 +332,7 @@ impl<H: Host> Locked<'_, '_, H> {
         let s = self.s;
         let draining = s.memory(d).get(&state.state).binding.draining();
         if !draining {
-            self.cancel_pager_waits(id);
+            self.cancel_pager_waits(state.place);
             let mut guard = s.memory(d);
             let binding = &mut guard.get_mut(&state.state).binding;
             let source = binding.sources().into_iter().flatten().next().unwrap();
@@ -415,7 +415,6 @@ impl<H: Host> Locked<'_, '_, H> {
                     domain: d as u8,
                     start,
                     attachment: None,
-                    waiters: None,
                 })
             })
             .map_err(|_| Refusal::NoMemory)?;
@@ -527,7 +526,7 @@ impl<H: Host> Global<H> {
 }
 
 impl<H: Host> Global<H> {
-    pub(super) fn attachment(&self, id: ObjectId) -> Option<&crate::pager::Attachment> {
+    pub(in crate::scheduler) fn attachment(&self, id: ObjectId) -> Option<&crate::pager::Attachment> {
         match self.objects.get(id)? {
             Object::Region { attachment, .. } => attachment.as_deref(),
             _ => None,
