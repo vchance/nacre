@@ -68,10 +68,12 @@ const TOTALS: usize = 7;
 static MARKS: [[AtomicU64; TOTALS]; 2] = [const { [const { AtomicU64::new(0) }; TOTALS] }; 2];
 static THREADS_A_CORE: AtomicU32 = AtomicU32::new(1);
 
-fn block() -> &'static mut [u32; SIZE] {
-    // SAFETY: see `BLOCK`: one writer at a time, and no reference is kept
-    // across a call that takes another.
-    unsafe { &mut *BLOCK.get() }
+/// Gives `f` the block. The borrow ends with `f`; no caller of this calls it
+/// again from inside one.
+fn with_block<R>(f: impl FnOnce(&mut [u32; SIZE]) -> R) -> R {
+    // SAFETY: see `BLOCK`: one writer at a time, and the reference cannot
+    // outlive `f`.
+    f(unsafe { &mut *BLOCK.get() })
 }
 
 /// Bits of an APIC ID that number the threads of one physical core, by CPUID
@@ -142,7 +144,10 @@ fn bytes_into(words: &mut [u32], bytes: &[u8]) {
 /// Core 0, once, before any program runs: says what the machine is, and runs
 /// the microbenchmark.
 pub fn before(cores: usize) {
-    let block = block();
+    with_block(|block| describe(block, cores));
+}
+
+fn describe(block: &mut [u32; SIZE], cores: usize) {
     block[0] = MAGIC;
     block[FLAGS] = if __cpuid(1).ecx & 1 << 31 != 0 { HYPERVISOR } else { 0 };
     block[SIGNATURE] = __cpuid(1).eax;
@@ -200,7 +205,10 @@ fn word(value: u64) -> u32 {
 
 /// Keeps what one run measured (`abi::bench::RECORD`).
 pub fn record(args: [u64; WORDS]) {
-    let block = block();
+    with_block(|block| append(block, args));
+}
+
+fn append(block: &mut [u32; SIZE], args: [u64; WORDS]) {
     let made = block[RECORDS_MADE] as usize;
     if made >= MOST_RECORDS {
         block[FLAGS] |= FULL;
@@ -234,14 +242,17 @@ pub fn record(args: [u64; WORDS]) {
 
 /// Every case ran (`abi::bench::DONE`).
 pub fn done() {
-    block()[FLAGS] |= COMPLETE;
+    with_block(|block| block[FLAGS] |= COMPLETE);
 }
 
 /// Once every program has ended and every other core has halted: saves the
 /// report in the firmware's variables, shows it until the person asks for a
 /// restart, and restarts.
 pub fn finish() {
-    let block = block();
+    with_block(|block| report_and_restart(block));
+}
+
+fn report_and_restart(block: &mut [u32; SIZE]) {
     let length = (block[LENGTH] as usize).min(SIZE);
     let report = &block[..length];
     let saved = store::save(report);
