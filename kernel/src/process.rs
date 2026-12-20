@@ -522,7 +522,12 @@ impl Cpu {
                 .then_some(Trap::Interrupt)
         } else {
             let run = self.current.as_mut().expect("a thread to run");
-            Some(arch::run(&mut run.context))
+            #[cfg(all(feature = "bench", target_arch = "x86_64"))]
+            arch::laptop::entering_program();
+            let trap = arch::run(&mut run.context);
+            #[cfg(all(feature = "bench", target_arch = "x86_64"))]
+            arch::laptop::left_program();
+            Some(trap)
         };
         per_core().shootdown.leave(core);
         // And here, as the core comes from the program: before any kernel

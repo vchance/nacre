@@ -584,6 +584,8 @@ pub mod bench {
     pub const RECORD: u64 = 3;
     /// Every case ran.
     pub const DONE: u64 = 4;
+    /// (index, value): a figure of the PC's probe, core 0's.
+    pub const PROBE: u64 = 5;
     /// The cases' names, by the number `RECORD` gives.
     pub const CASES: [&str; 10] = [
         "spin-own",

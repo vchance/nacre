@@ -188,7 +188,8 @@ pub fn write(out: &mut Lines, block: &[u32]) {
             median(records, id, 10)
         );
     });
-    m4::write(out, &block[M4..RECORDS]);
+    m4::write(out, &block[M4..PROBE]);
+    probe::write(out, &block[PROBE..RECORDS]);
     if out.raw {
         let _ = writeln!(out, "\nraw: round case cores rate p50 p99 worst shoots wait_us excl_us paging_us shared_us mhz");
         for record in records.chunks_exact(RECORD) {

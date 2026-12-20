@@ -10,6 +10,7 @@
 //! if that volume is reached over USB (`store`).
 
 mod m4;
+mod probe;
 mod report;
 mod store;
 
@@ -23,6 +24,7 @@ use nacre_core::scheduler::WORDS;
 use super::{acpi, screen, serial, timer};
 use crate::raw_cell::RawCell;
 
+pub use probe::{entering_program, left_program};
 pub(super) use store::at_boot;
 
 /// The revision measured, as the build script names it.
@@ -47,7 +49,8 @@ pub const RECORDS_MADE: usize = 9;
 pub const BRAND: usize = 10;
 pub const REVISION: usize = 22;
 pub const M4: usize = 26;
-pub const RECORDS: usize = M4 + m4::WORDS;
+pub const PROBE: usize = M4 + m4::WORDS;
+pub const RECORDS: usize = PROBE + probe::WORDS;
 pub const RECORD: usize = 11;
 pub const MOST_RECORDS: usize = 256;
 pub const SIZE: usize = RECORDS + MOST_RECORDS * RECORD;
@@ -166,7 +169,8 @@ fn describe(block: &mut [u32; SIZE], cores: usize) {
     }
     bytes_into(&mut block[REVISION..M4], REV.as_bytes());
     block[LENGTH] = RECORDS as u32;
-    m4::run(&mut block[M4..RECORDS]);
+    m4::run(&mut block[M4..PROBE]);
+    probe::run(&mut block[PROBE..RECORDS]);
 }
 
 /// The totals at a mark (`bench::mark`), kept so that `record` can take the
@@ -242,7 +246,15 @@ fn append(block: &mut [u32; SIZE], args: [u64; WORDS]) {
 
 /// Every case ran (`abi::bench::DONE`).
 pub fn done() {
-    with_block(|block| block[FLAGS] |= COMPLETE);
+    with_block(|block| {
+        block[FLAGS] |= COMPLETE;
+        probe::done(&mut block[PROBE..RECORDS]);
+    });
+}
+
+/// A figure the measuring program probed (`abi::bench::PROBE`).
+pub fn probed(args: [u64; WORDS]) {
+    with_block(|block| probe::given(&mut block[PROBE..RECORDS], args[1] as usize, args[2]));
 }
 
 /// Once every program has ended and every other core has halted: saves the

@@ -391,12 +391,63 @@ pub fn parent(length: usize) -> Result<(), Error> {
         kernel.major,
         kernel.minor
     );
+    #[cfg(target_arch = "x86_64")]
+    probe()?;
     for round in 0..ROUNDS {
         println!("bench: round {} of {ROUNDS}", round + 1);
         suite(&parent, cores, round)?;
     }
     let _ = syscall(abi::bench::CALL, [abi::bench::DONE, 0, 0, 0]);
     println!("scale: done");
+    Ok(())
+}
+
+/// What this core does without the kernel, and what a call costs it, in
+/// cycles of the time stamp counter, for the report a PC saves.
+#[cfg(target_arch = "x86_64")]
+fn probe() -> Result<(), Error> {
+    fn cycles() -> u64 {
+        // SAFETY: reads the time stamp counter, which programs may.
+        unsafe { core::arch::x86_64::_rdtsc() }
+    }
+    fn median(mut each: impl FnMut()) -> u64 {
+        let mut times = [0u64; 101];
+        for time in &mut times {
+            let from = cycles();
+            each();
+            *time = cycles() - from;
+        }
+        times.sort_unstable();
+        times[50]
+    }
+    let give = |index: u64, value: u64| {
+        user::syscall8(abi::bench::CALL, [abi::bench::PROBE, index, value, 0, 0, 0, 0, 0]);
+    };
+    let additions = median(|| {
+        for n in 0..1000u64 {
+            core::hint::black_box(n);
+        }
+    });
+    let mut samples = Samples::new()?;
+    let mut walk = || {
+        for word in samples.at.iter_mut().step_by(8) {
+            *word = core::hint::black_box(*word).wrapping_add(1);
+        }
+    };
+    walk();
+    let lines = median(&mut walk) / (SAMPLES / 8) as u64;
+    give(0, additions);
+    let version_call = median(|| {
+        core::hint::black_box(version());
+    });
+    let clock_call = median(|| {
+        core::hint::black_box(clock());
+    });
+    give(1, version_call);
+    give(2, clock_call);
+    give(3, lines);
+    give(4, 0);
+    give(6, 1);
     Ok(())
 }
 

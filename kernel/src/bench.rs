@@ -32,6 +32,8 @@ pub fn call(scheduler: &Scheduler, number: u64, args: [u64; WORDS]) -> (u64, [u6
         abi::bench::RECORD => arch::laptop::record(args),
         #[cfg(target_arch = "x86_64")]
         abi::bench::DONE => arch::laptop::done(),
+        #[cfg(target_arch = "x86_64")]
+        abi::bench::PROBE => arch::laptop::probed(args),
         _ => {}
     }
     (abi::call::CLOCK, args)
