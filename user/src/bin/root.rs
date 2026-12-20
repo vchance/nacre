@@ -16,7 +16,7 @@ use user::link::{large, stubborn};
 #[cfg(target_arch = "x86_64")]
 use user::ports_create;
 use user::rights::{ALL, CONTROL, EXECUTE, GRANT, READ, RECEIVE, SEND, SIGNAL, SPEND, WAIT};
-use user::spawn::{Give, Program, spawn_then};
+use user::spawn::{DEEP_STACK_PAGES, Give, Program, STACK_PAGES, spawn_then, spawn_with};
 use user::{
     context_bind, context_set, create_context, wait_until,
     BUDGET, Error, Fault, Message, allocate, call, clock, create_endpoint, create_notification,
@@ -67,6 +67,11 @@ fn start(
     start_then(boot, name, argument, capabilities, pages, &mut |_| {})
 }
 
+/// [`start`] for the file service on a partition, on a deeper stack.
+fn start_files(boot: &Boot, argument: u64, capabilities: &[Give]) -> Option<u64> {
+    start_on(boot, "files", argument, capabilities, FILES_PAGES, DEEP_STACK_PAGES, &mut |_| {})
+}
+
 /// `start`, calling `ready` with the child before it runs.
 fn start_then(
     boot: &Boot,
@@ -74,6 +79,18 @@ fn start_then(
     argument: u64,
     capabilities: &[Give],
     pages: usize,
+    ready: &mut dyn FnMut(u64),
+) -> Option<u64> {
+    start_on(boot, name, argument, capabilities, pages, STACK_PAGES, ready)
+}
+
+fn start_on(
+    boot: &Boot,
+    name: &str,
+    argument: u64,
+    capabilities: &[Give],
+    pages: usize,
+    stack_pages: u64,
     ready: &mut dyn FnMut(u64),
 ) -> Option<u64> {
     let budget = match split(BUDGET, pages) {
@@ -91,7 +108,7 @@ fn start_then(
         argument,
         capabilities: &gives[..capabilities.len() + 1],
     };
-    let started = spawn_then(&program, budget, ready);
+    let started = spawn_with(&program, budget, stack_pages, ready);
     // The child has its own capability to the budget, if it started.
     let _ = delete(budget);
     match started {
@@ -973,7 +990,7 @@ fn virtio(boot: &Boot) -> Result<(), &'static str> {
         give(files_ep, wiring::SERVICE, ALL, 0),
         give(data_cap, 2, SEND | GRANT, 0),
     ];
-    let files = start(boot, "files", wiring::ROLE_DISK_SERVICE as u64, &service, FILES_PAGES).ok_or("the file service did not start")?;
+    let files = start_files(boot, wiring::ROLE_DISK_SERVICE as u64, &service).ok_or("the file service did not start")?;
     let note = start(
         boot,
         "files",
@@ -987,7 +1004,14 @@ fn virtio(boot: &Boot) -> Result<(), &'static str> {
     domain_end(files).map_err(|_| "the file service did not end")?;
     wait_ended(files, "the file service did not end")?;
     // Both ranges, while the storage manager is still the driver's client.
-    let range = take_range(data_cap)?;
+    // A disk with no partition of the pool type has none to hand out.
+    let range = match take_range(data_cap) {
+        Ok(range) => Some(range),
+        Err(what) => {
+            println!("root: no range for the data partition ({what}); the file service is not started again");
+            None
+        }
+    };
     let ready = create_notification(BUDGET).map_err(|_| "could not make a notification")?;
     let go = create_notification(BUDGET).map_err(|_| "could not make a notification")?;
     let bound_cap = derive(client_ep, SEND | GRANT, 1).map_err(|_| "could not badge the EFI partition")?;
@@ -1010,26 +1034,33 @@ fn virtio(boot: &Boot) -> Result<(), &'static str> {
     signal(go).map_err(|_| "could not release the range client")?;
     wait_ended(bound, "the range client did not end")?;
     // The pool is already on the partition. This start calls the driver.
-    let direct = [
-        give(files_ep, wiring::SERVICE, ALL, 0),
-        give(driver_ep, 2, SEND | GRANT, 0),
-        give(range, 3, READ, 0),
-    ];
-    let files = start(boot, "files", wiring::ROLE_DISK_RANGE as u64, &direct, FILES_PAGES)
-        .ok_or("the file service did not start again")?;
-    let reread = start(
-        boot,
-        "files",
-        wiring::ROLE_REREAD as u64,
-        &[give(grants, wiring::SERVICE, SEND | GRANT, FILES_GRANT)],
-        PAGES,
-    )
-    .ok_or("the second reader did not start")?;
-    wait_ended(reread, "the second reader did not end")?;
-    domain_end(files).map_err(|_| "the file service did not end")?;
+    let mut again = None;
+    if let Some(range) = range {
+        let direct = [
+            give(files_ep, wiring::SERVICE, ALL, 0),
+            give(driver_ep, 2, SEND | GRANT, 0),
+            give(range, 3, READ, 0),
+        ];
+        let files = start_files(boot, wiring::ROLE_DISK_RANGE as u64, &direct)
+            .ok_or("the file service did not start again")?;
+        let reread = start(
+            boot,
+            "files",
+            wiring::ROLE_REREAD as u64,
+            &[give(grants, wiring::SERVICE, SEND | GRANT, FILES_GRANT)],
+            PAGES,
+        )
+        .ok_or("the second reader did not start")?;
+        wait_ended(reread, "the second reader did not end")?;
+        domain_end(files).map_err(|_| "the file service did not end")?;
+        again = Some([files, reread, range]);
+    }
     domain_end(block).map_err(|_| "virtio-blk did not end")?;
     wait_ended(block, "virtio-blk did not end")?;
-    for held in [esp, note, reread, files, store, block, bound, driver_ep, client_ep, files_ep, esp_cap, data_cap, grants, bound_cap, ready, go, range] {
+    for held in [esp, note, files, store, block, bound, driver_ep, client_ep, files_ep, esp_cap, data_cap, grants, bound_cap, ready, go]
+        .into_iter()
+        .chain(again.into_iter().flatten())
+    {
         delete(held).map_err(|_| "virtio-blk could not delete")?;
     }
     Ok(())

@@ -1,7 +1,7 @@
 //! Ranges from a table built the same way as `gpt/tests/read.rs`.
 
 use nacre_gpt::{crc32, ESP};
-use nacre_store::{admit, derive, partitions, place, Error, Range};
+use nacre_store::{admit, choose, derive, partitions, place, Error, Partition, Range, NACRE_POOL};
 
 #[test]
 fn a_table_hands_out_one_writable_range_and_skips_a_hidden_one() {
@@ -84,4 +84,29 @@ fn image(parts: &[(u64, u64, u64)]) -> Vec<u8> {
         disk[eat..eat + table.len()].copy_from_slice(&table);
     }
     disk
+}
+
+fn part(type_guid: [u8; 16], start: u64, write: bool) -> Partition {
+    Partition { range: Range { start, blocks: 8, write }, type_guid, name: String::new() }
+}
+
+#[test]
+fn partitions_are_chosen_by_type_and_not_by_position() {
+    let found = [part([9; 16], 34, true), part(NACRE_POOL, 50, true), part(ESP, 60, true)];
+    let chosen = choose(&found);
+    assert_eq!(chosen.pool.unwrap().start, 50);
+    assert_eq!(chosen.esp.unwrap().start, 60);
+    let found = [part(NACRE_POOL, 34, false), part(ESP, 50, false), part(ESP, 60, true)];
+    let chosen = choose(&found);
+    assert_eq!(chosen.pool.unwrap(), Range { start: 34, blocks: 8, write: false });
+    assert_eq!(chosen.esp.unwrap().start, 60);
+}
+
+#[test]
+fn a_disk_with_no_pool_type_hands_out_no_pool() {
+    // Two EFI partitions, and a type one bit from the pool's.
+    let mut near = NACRE_POOL;
+    near[15] ^= 1;
+    let found = [part(ESP, 34, true), part(ESP, 50, true), part(near, 60, true)];
+    assert_eq!(choose(&found).pool, None);
 }

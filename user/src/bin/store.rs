@@ -16,7 +16,7 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use nacre_blk::{answer, op};
-use nacre_store::{partitions, Range};
+use nacre_store::{choose, partitions, Range, INFO_NACRE};
 use user::{
     allocate, call, clock, create_reply, delete, guarded, map, println, receive, reply, Message,
     BUDGET, NEVER, NO_SLOT,
@@ -83,11 +83,15 @@ fn run() -> Result<(), &'static str> {
     }
 
     let found = partitions(&disk, logical_usize).map_err(|_| "the partition table was refused")?;
-    let ranges: Vec<Range> = found.into_iter().filter(|part| part.range.write).map(|part| part.range).collect();
-    if ranges.len() < 2 {
-        return Err("the disk has fewer than two writable partitions");
+    let chosen = choose(&found);
+    if chosen.esp.is_none() {
+        return Err("the disk has no writable EFI system partition");
     }
-    serve(&ranges, logical_usize)
+    if chosen.pool.is_none() {
+        println!("store: the disk has no partition of the Nacre pool type");
+    }
+    // Badge 1 is the EFI partition and badge 2 the pool.
+    serve(&[chosen.esp, chosen.pool], logical_usize)
 }
 
 /// One client's buffer, and the partition its badge names.
@@ -98,11 +102,11 @@ struct Session {
     slot: u64,
 }
 
-fn serve(ranges: &[Range], logical: usize) -> Result<(), &'static str> {
+fn serve(ranges: &[Option<Range>; 2], logical: usize) -> Result<(), &'static str> {
     guarded::arm().map_err(|_| "no recovery")?;
     let answer_slot = create_reply(BUDGET).map_err(|_| "could not make a reply")?;
     let mut sessions: [Option<Session>; 2] = [None, None];
-    println!("store: serving {} partitions", ranges.len());
+    println!("store: serving {} partitions", ranges.iter().flatten().count());
     user::signal(READY).map_err(|_| "could not signal partition readiness")?;
     let _ = delete(READY);
     loop {
@@ -112,18 +116,17 @@ fn serve(ranges: &[Range], logical: usize) -> Result<(), &'static str> {
         };
         let brought = incoming.message.slots[0];
         let index = incoming.badge.wrapping_sub(1) as usize;
-        let (label, words, grant) = if !incoming.message.called() || index >= ranges.len() || index >= sessions.len() {
-            drop_slot(brought);
-            (answer::INVALID, [0; 4], None)
-        } else {
+        let named = ranges.get(index).copied().flatten().filter(|_| incoming.message.called());
+        let (label, words, grant) = if let Some(named) = named {
             match incoming.message.label {
                 op::INFO => {
                     drop_slot(brought);
-                    let range = ranges[index];
-                    (answer::OK, [range.blocks, logical as u64, range.start, u64::from(range.write)], None)
+                    let pool = if index == 1 { INFO_NACRE } else { 0 };
+                    let flags = u64::from(named.write) | pool;
+                    (answer::OK, [named.blocks, logical as u64, named.start, flags], None)
                 }
                 op::OPEN => {
-                    let (label, words) = open_client(&mut sessions[index], ranges[index], brought, incoming.message.slots[1], incoming.message.words[0], index);
+                    let (label, words) = open_client(&mut sessions[index], named, brought, incoming.message.slots[1], incoming.message.words[0], index);
                     (label, words, None)
                 }
                 op::READ => {
@@ -147,13 +150,16 @@ fn serve(ranges: &[Range], logical: usize) -> Result<(), &'static str> {
                 }
                 op::HANDOFF => {
                     drop_slot(brought);
-                    handoff(ranges[index])
+                    handoff(named)
                 }
                 _ => {
                     drop_slot(brought);
                     (answer::UNSUPPORTED, [0; 4], None)
                 }
             }
+        } else {
+            drop_slot(brought);
+            (answer::INVALID, [0; 4], None)
         };
         let mut message = Message::new(label, words);
         if let Some(slot) = grant {

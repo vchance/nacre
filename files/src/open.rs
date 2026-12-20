@@ -1,0 +1,167 @@
+//! Opening the pool on a partition, and the one case in which the partition
+//! is formatted (`docs/design-files-on-disk.md` section 5).
+//!
+//! A pool is never formatted over anything but a blank partition or a format
+//! of ours that was cut before its first checkpoint, on a partition the
+//! storage manager handed out as the Nacre pool type.
+
+use alloc::vec;
+
+use nacre_fs::device::{BLOCK, BlockDevice, DeviceError};
+use nacre_fs::format::{Geometry, Label, SLOTS};
+use nacre_fs::{Error, FormatOptions, Fs, OpenOptions};
+
+/// Why a partition is not formatted.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Refusal {
+    /// It was not handed out as the Nacre pool type, or no format is allowed
+    /// on this way to it.
+    NotOurs,
+    /// The device takes no writes.
+    ReadOnly,
+    /// Too small to be a pool.
+    TooSmall,
+    /// A label block holds bytes that are not a Nacre label of this device.
+    Foreign,
+    /// A root ring is not empty: the pool was checkpointed, or the bytes are
+    /// something else's.
+    Checkpointed,
+    /// Neither label is there and the partition is not all zero.
+    NotBlank,
+    /// The device did not let itself be read.
+    Unread(DeviceError),
+    /// The pool is there and does not open.
+    Pool(Error),
+}
+
+impl core::fmt::Display for Refusal {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::NotOurs => f.write_str("it was not handed out to be formatted as a Nacre pool"),
+            Self::ReadOnly => f.write_str("it takes no writes, and holds no pool"),
+            Self::TooSmall => f.write_str("it is too small to be a pool"),
+            Self::Foreign => f.write_str("a label block holds something that is not a Nacre label of this partition"),
+            Self::Checkpointed => f.write_str("a root ring is not empty and no root reads"),
+            Self::NotBlank => f.write_str("it holds data and no Nacre label"),
+            Self::Unread(error) => write!(f, "it could not be read: {error:?}"),
+            Self::Pool(error) => write!(f, "the pool on it does not open: {error:?}"),
+        }
+    }
+}
+
+/// How the pool was come by.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Opened {
+    /// It was there.
+    Existing,
+    /// Only an older root reads: opened without writing anything.
+    OlderRoot,
+    /// There was none, and the partition was blank.
+    Formatted,
+}
+
+/// Blocks read at a time.
+const CHUNK: u64 = 64;
+
+/// Whether every block of `blocks` starting at `from` is zero.
+fn zero<D: BlockDevice>(device: &mut D, from: u64, blocks: u64) -> Result<bool, Refusal> {
+    let mut buffer = vec![0u8; CHUNK as usize * BLOCK];
+    let mut at = from;
+    let end = from + blocks;
+    while at < end {
+        let count = CHUNK.min(end - at);
+        let part = &mut buffer[..count as usize * BLOCK];
+        device.read(at, part).map_err(Refusal::Unread)?;
+        if part.iter().any(|&byte| byte != 0) {
+            return Ok(false);
+        }
+        at += count;
+    }
+    Ok(true)
+}
+
+/// Whether the partition on `device` may be formatted. It reads and never
+/// writes.
+///
+/// Both label blocks must each be zero or a Nacre label of exactly this many
+/// blocks, and every slot of both root rings must be zero: a pool that was
+/// ever checkpointed has a slot that is not. With no label at all there is
+/// nothing that says the partition is ours, so then all of it must be zero.
+pub fn may_format<D: BlockDevice>(nacre_type: bool, device: &mut D) -> Result<(), Refusal> {
+    if !nacre_type {
+        return Err(Refusal::NotOurs);
+    }
+    let info = device.info();
+    if info.read_only || (info.volatile_cache && !info.flush) {
+        return Err(Refusal::ReadOnly);
+    }
+    let Some(geometry) = Geometry::new(info.blocks) else {
+        return Err(Refusal::TooSmall);
+    };
+    let mut labelled = false;
+    let mut block = vec![0u8; BLOCK];
+    for at in geometry.labels() {
+        device.read(at, &mut block).map_err(Refusal::Unread)?;
+        if block.iter().all(|&byte| byte == 0) {
+            continue;
+        }
+        // A label and nothing after it in its block, as format writes it.
+        match Label::decode(&block) {
+            Ok(label) if label.blocks == info.blocks && block == label.encode() => labelled = true,
+            _ => return Err(Refusal::Foreign),
+        }
+    }
+    for ring in 0..2 {
+        if !zero(device, geometry.slot(ring, 0), SLOTS)? {
+            return Err(Refusal::Checkpointed);
+        }
+    }
+    if !labelled && !zero(device, 0, info.blocks)? {
+        return Err(Refusal::NotBlank);
+    }
+    Ok(())
+}
+
+/// What [`open_pool`] is to do, decided before any pool is held: a program's
+/// stack is small, and a pool is not.
+enum Plan {
+    Open,
+    OpenReadOnly,
+    Format(FormatOptions),
+}
+
+/// Probes through a borrow, so that the device is still here to inspect when
+/// there is no pool. An open for writing that was not told to roll back
+/// writes nothing.
+#[inline(never)]
+fn plan<D: BlockDevice>(device: &mut D, format: Option<FormatOptions>) -> Result<Plan, Refusal> {
+    match Fs::open(&mut *device, OpenOptions::default()).map(drop) {
+        Ok(()) => Ok(Plan::Open),
+        Err(Error::OlderRoot { .. }) => Ok(Plan::OpenReadOnly),
+        Err(Error::NotFormatted) => {
+            may_format(format.is_some(), device)?;
+            format.map(Plan::Format).ok_or(Refusal::NotOurs)
+        }
+        Err(error) => Err(Refusal::Pool(error)),
+    }
+}
+
+/// Opens the pool on `device`, or formats it when [`may_format`] allows it.
+/// `format` is `None` when this way to the partition never formats.
+///
+/// A pool whose newest root does not read is opened read-only at the newest
+/// one that does.
+pub fn open_pool<D: BlockDevice>(mut device: D, format: Option<FormatOptions>) -> Result<(Fs<D>, Opened), Refusal> {
+    let (made, how) = match plan(&mut device, format)? {
+        Plan::Open => (Fs::open(device, OpenOptions::default()), Opened::Existing),
+        Plan::OpenReadOnly => {
+            let read_only = OpenOptions { read_only: true, ..OpenOptions::default() };
+            (Fs::open(device, read_only), Opened::OlderRoot)
+        }
+        Plan::Format(options) => (Fs::format(device, options), Opened::Formatted),
+    };
+    match made {
+        Ok(fs) => Ok((fs, how)),
+        Err(error) => Err(Refusal::Pool(error)),
+    }
+}

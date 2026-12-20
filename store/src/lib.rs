@@ -17,6 +17,35 @@ const NO_BLOCK_IO: u64 = 1 << 1;
 /// The platform is asked not to write it.
 const READ_ONLY: u64 = 1 << 60;
 
+/// The partition type of a Nacre pool, `48b6bc8e-8ee2-4916-8b74-dcfd944aabca`,
+/// in on-disk GUID order (`docs/design-files-on-disk.md`). Only a partition of
+/// this type is ever handed out as data, and only such a one is formatted.
+pub const NACRE_POOL: [u8; 16] = [
+    0x8e, 0xbc, 0xb6, 0x48, 0xe2, 0x8e, 0x16, 0x49, 0x8b, 0x74, 0xdc, 0xfd, 0x94, 0x4a, 0xab, 0xca,
+];
+
+/// In the flags word of the storage manager's `INFO` answer (word 3, beside
+/// `nacre_blk::info_flag`): the range is a partition of the type
+/// [`NACRE_POOL`].
+pub const INFO_NACRE: u64 = 1 << 32;
+
+/// The two partitions the storage manager serves.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Chosen {
+    /// The first writable EFI system partition.
+    pub esp: Option<Range>,
+    /// The first partition of the type [`NACRE_POOL`], writable or not.
+    pub pool: Option<Range>,
+}
+
+/// Chooses by type, never by position in the table.
+pub fn choose(found: &[Partition]) -> Chosen {
+    Chosen {
+        esp: found.iter().find(|p| p.type_guid == nacre_gpt::ESP && p.range.write).map(|p| p.range),
+        pool: found.iter().find(|p| p.type_guid == NACRE_POOL).map(|p| p.range),
+    }
+}
+
 /// Why a range was not handed out or a transfer was not admitted.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {

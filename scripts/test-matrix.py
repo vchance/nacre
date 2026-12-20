@@ -134,7 +134,7 @@ def virtio_gpt():
             "<16s16sQQQ",
             table,
             entry,
-            ESP_TYPE.bytes_le,
+            (ESP_TYPE if name == "efi" else NACRE_TYPE).bytes_le,
             bytes([0x22 + index]) * 16,
             start,
             end,
@@ -237,6 +237,8 @@ def fat_dir(entries):
 
 
 ESP_TYPE = uuid.UUID("c12a7328-f81f-11d2-ba4b-00a0c93ec93b")
+# A Nacre pool (`nacre_store::NACRE_POOL`).
+NACRE_TYPE = uuid.UUID("48b6bc8e-8ee2-4916-8b74-dcfd944aabca")
 
 
 FIRMWARE = (
@@ -279,7 +281,10 @@ def check_tools(needed):
                  " (Debian/Ubuntu: apt-get install qemu-system-x86 qemu-system-arm qemu-system-data ovmf device-tree-compiler)")
 
 
-def build():
+def build(block_only=False):
+    if block_only:
+        build_block()
+        return
     # Release kernels differ in LTO, inlining and overflow checks, so a few
     # machines boot them too.
     for flags in ([], ["--release"]):
@@ -293,6 +298,11 @@ def build():
     for target in (ARM_TARGET, X86_TARGET):
         subprocess.run(["cargo", "build", "-q", "-p", "kernel", "--target", target,
                         "--features", "scale", "--target-dir", SCALE_TARGET], cwd=ROOT, check=True)
+    build_block()
+
+
+def build_block():
+    """The kernel that embeds `block`, for the machines with a disk."""
     subprocess.run(["cargo", "build", "-q", "-p", "kernel", "--target", X86_TARGET,
                     "--features", "block", "--target-dir", BLOCK_TARGET], cwd=ROOT, check=True)
 
@@ -1484,16 +1494,6 @@ def main():
     if args.ci:
         FAST_PATH_FLOOR = 2400
 
-    needed = ["qemu-system-x86_64", "qemu-system-aarch64", "dtc"]
-    if not args.no_build:
-        needed.append("cargo")
-    if not args.list:
-        check_tools(needed)
-
-    if not args.list and not args.no_build:
-        build()
-    if not args.list:
-        make_files()
     everything = machines()
     shells = [shell_machine(m) for m in everything if m["supported"] and m.get("variants", True)]
     everything += shells + keyboard_machines(shells) + scale_machines() + [block_machine()]
@@ -1504,6 +1504,18 @@ def main():
     chosen = [m for m in everything if (not args.only or args.only in m["name"])
               and m["cores"] >= args.min_cores
               and (args.max_cores is None or m["cores"] <= args.max_cores)]
+    # A run of only the machines with a disk needs one kernel and no Arm tool.
+    block_only = bool(chosen) and all(m.get("block") for m in chosen)
+    needed = ["qemu-system-x86_64"] if block_only else ["qemu-system-x86_64", "qemu-system-aarch64", "dtc"]
+    if not args.no_build:
+        needed.append("cargo")
+    if not args.list:
+        check_tools(needed)
+
+    if not args.list and not args.no_build:
+        build(block_only)
+    if not args.list:
+        make_files(block_only)
     if not args.ci:
         over = [m["name"] for m in chosen if m["cores"] > host_cores()]
         if over:
@@ -1516,7 +1528,11 @@ def main():
     return run_all(chosen, args)
 
 
-def make_files():
+def make_files(block_only=False):
+    if block_only:
+        make_stick(in_block_target(X86_KERNEL), block_file(STICK))
+        make_virtio_disk()
+        return
     make_stick()
     make_stick(X86_KERNEL_RELEASE, STICK_RELEASE)
     make_stick(stick=STICK_TRUSTED, options=TRUSTED_OPTIONS)

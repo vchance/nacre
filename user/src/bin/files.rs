@@ -18,6 +18,7 @@ extern crate alloc;
 
 use alloc::vec;
 
+use nacre_files::open::{self, Opened};
 use nacre_files::proto::{self, BUFFER, SESSIONS, kind, mark, op, status};
 use nacre_files::service::{Clock, Config, Service};
 use nacre_fs::device::{BLOCK, BlockDevice, DeviceError, DeviceInfo};
@@ -158,6 +159,9 @@ struct DiskDevice {
     fs_blocks: u64,
     /// Copied into each transfer. None while the storage manager checks the bounds.
     range: Option<u64>,
+    /// The storage manager said this partition has the Nacre pool type. Never
+    /// set on the way through the driver, which never formats.
+    nacre: bool,
 }
 
 impl DiskDevice {
@@ -165,7 +169,9 @@ impl DiskDevice {
         let info = disk_call(&Message::new(nacre_blk::op::INFO, [0; 4]), None)?;
         let logical = info.words[1];
         let blocks = info.words[0];
-        Self::opened(logical, blocks, None)
+        let mut device = Self::opened(logical, blocks, None)?;
+        device.nacre = info.words[3] & nacre_store::INFO_NACRE != 0;
+        Ok(device)
     }
 
     /// The storage manager has ended. The driver serves this partition's range.
@@ -201,7 +207,7 @@ impl DiskDevice {
         let open = Message::new(nacre_blk::op::OPEN, [1, 0, 0, 0]).with_capabilities(&[slot], false);
         // The buffer is the one capability. The range rides on the transfers.
         disk_call(&open, None)?;
-        Ok(Self { factor, fs_blocks, range })
+        Ok(Self { factor, fs_blocks, range, nacre: false })
     }
 
     fn exchange(&mut self, relative: u64, count: u64, write: bool) -> Result<(), DeviceError> {
@@ -387,7 +393,7 @@ fn serve() -> Error {
         Ok(device) => device,
         Err(error) => return error,
     };
-    match run_service(device, POOL_BLOCKS, "in memory") {
+    match run_service(device, POOL_BLOCKS, "in memory", None) {
         Ok(never) => match never {},
         Err(error) => error,
     }
@@ -396,10 +402,13 @@ fn serve() -> Error {
 fn serve_disk() -> Error {
     let device = match DiskDevice::open() {
         Ok(device) => device,
-        Err(error) => return error,
+        Err(error) => {
+            println!("files: refusing the data partition: there is none to open: {error:?}");
+            refuse_every_call()
+        }
     };
     let blocks = device.fs_blocks;
-    match run_service_again(device, blocks, "on the data partition", true) {
+    match run_service(device, blocks, "on the data partition", Some(device.nacre)) {
         Ok(never) => match never {},
         Err(error) => error,
     }
@@ -411,7 +420,8 @@ fn serve_disk_range() -> Error {
         Err(error) => return error,
     };
     let blocks = device.fs_blocks;
-    match run_service_again(device, blocks, "on the data partition through the driver", true) {
+    // The pool is there already, or the first start refused the partition.
+    match run_service(device, blocks, "on the data partition through the driver", Some(false)) {
         Ok(never) => match never {},
         Err(error) => error,
     }
@@ -423,21 +433,15 @@ fn ram_device() -> Result<RamDevice, Error> {
     Ok(RamDevice { base: POOL_AT, blocks: POOL_BLOCKS })
 }
 
+/// Serves a pool on `device`. `disk` is `None` for the pool in memory, which
+/// is made each time; on a partition it is whether the partition may be
+/// formatted when it is blank (`nacre_files::open`). A partition that is
+/// refused is served to nobody, and is not written.
 fn run_service<D: BlockDevice + Clone>(
     device: D,
     blocks: u64,
     place: &str,
-) -> Result<core::convert::Infallible, Error> {
-    run_service_again(device, blocks, place, false)
-}
-
-/// As [`run_service`], but when `reuse` is set, opens a pool that is already
-/// on the device and formats only when there is none.
-fn run_service_again<D: BlockDevice + Clone>(
-    device: D,
-    blocks: u64,
-    place: &str,
-    reuse: bool,
+    disk: Option<bool>,
 ) -> Result<core::convert::Infallible, Error> {
     // Before any thread but this one, and nothing else calls `recover`.
     guarded::arm()?;
@@ -467,29 +471,31 @@ fn run_service_again<D: BlockDevice + Clone>(
         stamp: now(boot).stamp,
         version: 1,
     };
-    let opened = reuse && match Fs::open(device.clone(), nacre_fs::OpenOptions::default()) {
-        Ok(_) => true,
-        Err(nacre_fs::Error::NotFormatted) => false,
-        Err(error) => {
-            println!("files: WRONG, could not open the pool: {error:?}");
-            return Err(Error::Invalid);
-        }
+    let (fs, how) = match disk {
+        None => match Fs::format(device, options) {
+            Ok(fs) => (fs, Opened::Formatted),
+            Err(error) => {
+                println!("files: WRONG, could not make the pool: {error:?}");
+                return Err(Error::Invalid);
+            }
+        },
+        Some(may_format) => match open::open_pool(device, may_format.then_some(options)) {
+            Ok(found) => found,
+            Err(why) => {
+                println!("files: refusing the data partition: {why}");
+                refuse_every_call()
+            }
+        },
     };
-    let fs = if opened {
-        Fs::open(device, nacre_fs::OpenOptions::default())
-    } else {
-        Fs::format(device, options)
-    };
-    let fs = match fs {
-        Ok(fs) => fs,
-        Err(error) => {
-            println!("files: WRONG, could not make the pool: {error:?}");
-            return Err(Error::Invalid);
-        }
-    };
+    if disk.is_some() && how == Opened::Formatted {
+        println!("files: formatted a blank partition; the format is EXPERIMENTAL and may change and lose data");
+    }
+    if how == Opened::OlderRoot {
+        println!("files: the newest root does not read; opened READ-ONLY at an older one");
+    }
     let mut service = Service::new(fs, Config::F3);
     let mut private = vec![0u8; BUFFER];
-    let verb = if opened { "opened" } else { "serving" };
+    let verb = if how == Opened::Formatted { "serving" } else { "opened" };
     println!("files: {verb} a pool of {} KiB {place}, {SESSIONS} sessions at most", blocks * 4);
     loop {
         // Before waiting, and so before a request that is already queued.
@@ -639,6 +645,22 @@ fn run_service_again<D: BlockDevice + Clone>(
     }
 }
 
+/// Answers `FAILED` to every call, so that a client of a partition that was
+/// refused is told and does not wait. Nothing is touched.
+fn refuse_every_call() -> ! {
+    let Ok(answer) = create_reply(BUDGET) else { user::thread_exit() };
+    loop {
+        let Ok(incoming) = receive(wiring::SERVICE, answer, 1, NEVER) else { user::thread_exit() };
+        let came = incoming.message.slots[0];
+        if came != user::NO_SLOT {
+            let _ = delete(u64::from(came));
+        }
+        if incoming.message.called() {
+            let _ = reply(answer, &Message::new(status::FAILED, [0; 4]));
+        }
+    }
+}
+
 /// Closes the sessions of clients that have ended.
 fn reap<D: BlockDevice + Clone>(service: &mut Service<D>, shared: &mut [Shared; SESSIONS]) {
     for (slot, place) in shared.iter_mut().enumerate() {
@@ -651,9 +673,21 @@ fn reap<D: BlockDevice + Clone>(service: &mut Service<D>, shared: &mut [Shared; 
 
 // ---- the data partition ----
 
+/// A session, or `None` when the service serves nobody because it refused the
+/// partition.
+fn served() -> Result<Option<Session>, &'static str> {
+    match Session::open(wiring::SERVICE) {
+        Ok(session) => Ok(Some(session)),
+        Err(Refused::Status(status::FAILED)) => {
+            println!("files: the service serves nothing from this disk");
+            Ok(None)
+        }
+        Err(_) => Err("could not open a session"),
+    }
+}
+
 fn note() -> Result<(), &'static str> {
-    use user::files::Session;
-    let mut session = Session::open(wiring::SERVICE).map_err(|_| "could not open a session")?;
+    let Some(mut session) = served()? else { return Ok(()) };
     let txn = session.begin().map_err(|_| "could not begin")?;
     let file = session.create(proto::ROOT_HANDLE, txn, "note", kind::FILE, 0, false).map_err(|_| "could not create")?;
     session.write(file, txn, 0, b"nacre", true).map_err(|_| "could not write")?;
@@ -663,8 +697,7 @@ fn note() -> Result<(), &'static str> {
 }
 
 fn reread() -> Result<(), &'static str> {
-    use user::files::Session;
-    let mut session = Session::open(wiring::SERVICE).map_err(|_| "could not open a session")?;
+    let Some(mut session) = served()? else { return Ok(()) };
     let file = session.lookup(proto::ROOT_HANDLE, 0, "note").map_err(|_| "note is not on the partition")?;
     let mut buf = [0u8; 8];
     let n = session.read(file, 0, 0, &mut buf).map_err(|_| "could not read")?;
