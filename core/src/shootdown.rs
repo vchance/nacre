@@ -190,7 +190,23 @@ impl<'a> Shootdown<'a> {
     /// handling a system call, which is in the kernel and needs no
     /// interrupting, whatever it last ran. Returns how many cores it
     /// interrupted.
-    pub fn shootdown(&self, p: usize, this_core: usize, mut interrupt: impl FnMut(usize)) -> usize {
+    pub fn shootdown(&self, p: usize, this_core: usize, interrupt: impl FnMut(usize)) -> usize {
+        self.shootdown_gathered(p, this_core, interrupt, || {})
+    }
+
+    /// `shootdown`, for an `interrupt` that may only gather the cores it is
+    /// given: `sent` is called once, after the last of them and before any is
+    /// waited for, and must by its return have sent every interrupt gathered
+    /// (`docs/design-shootdown-send.md`). The wait rests on memory, not on the
+    /// interrupts: one sent late only delays it, and one never sent would leave
+    /// the wait to the core's next trap.
+    pub fn shootdown_gathered(
+        &self,
+        p: usize,
+        this_core: usize,
+        mut interrupt: impl FnMut(usize),
+        sent: impl FnOnce(),
+    ) -> usize {
         let mut interrupted = 0;
         // Wherever it runs next, it forgets the old translations first.
         self.flush_set(p).fill();
@@ -206,6 +222,7 @@ impl<'a> Shootdown<'a> {
             interrupt(core);
             interrupted += 1;
         }
+        sent();
         // Each may leave and enter a program again before this looks, so wait
         // for either it being out, or it having entered after the flush was
         // asked for, which it then sees.
@@ -216,6 +233,45 @@ impl<'a> Shootdown<'a> {
             }
         }
         interrupted
+    }
+}
+
+/// Gathers the targets of one shootdown into writes of an interrupt
+/// controller's register: consecutive targets of one `group` share a write,
+/// their `bits` or-ed together (`docs/design-shootdown-send.md`). `write` gets
+/// each group and its bits once; `finish` writes what is left.
+pub struct Gather<W: FnMut(u64, u64)> {
+    pending: Option<(u64, u64)>,
+    write: W,
+}
+
+impl<W: FnMut(u64, u64)> Gather<W> {
+    pub fn new(write: W) -> Self {
+        Gather {
+            pending: None,
+            write,
+        }
+    }
+
+    /// One target, in `group`, named by `bits` within it.
+    pub fn add(&mut self, group: u64, bits: u64) {
+        match self.pending {
+            Some((pending, gathered)) if pending == group => {
+                self.pending = Some((group, gathered | bits));
+            }
+            Some((pending, gathered)) => {
+                (self.write)(pending, gathered);
+                self.pending = Some((group, bits));
+            }
+            None => self.pending = Some((group, bits)),
+        }
+    }
+
+    /// Writes the last group, if any.
+    pub fn finish(&mut self) {
+        if let Some((group, bits)) = self.pending.take() {
+            (self.write)(group, bits);
+        }
     }
 }
 

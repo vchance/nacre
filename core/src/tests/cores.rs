@@ -86,6 +86,72 @@ fn a_queue_holds_one_entry_a_thing() {
 }
 
 #[test]
+fn a_gathered_shootdown_names_every_target_before_it_sends_and_waits() {
+    use std::cell::RefCell;
+    let state = Shootdown::leaked(200, 2);
+    for core in [0, 3, 70, 199] {
+        state.enter(core, 1);
+    }
+    let named = RefCell::new(Vec::new());
+    let sends = RefCell::new(0);
+    // The targets leave only when `sent` runs: were the wait first, it would
+    // never end.
+    let interrupted = state.shootdown_gathered(
+        1,
+        0,
+        |core| {
+            assert_eq!(*sends.borrow(), 0, "a target named after the send");
+            named.borrow_mut().push(core);
+        },
+        || {
+            *sends.borrow_mut() += 1;
+            for &core in named.borrow().iter() {
+                state.leave(core);
+            }
+        },
+    );
+    assert_eq!(interrupted, 3);
+    assert_eq!(*named.borrow(), [3, 70, 199]);
+    assert_eq!(*sends.borrow(), 1);
+}
+
+/// What `Gather` writes for `targets`, (group, bits) each.
+fn gathered(targets: &[(u64, u64)]) -> Vec<(u64, u64)> {
+    let mut writes = Vec::new();
+    let mut gather = crate::shootdown::Gather::new(|group, bits| writes.push((group, bits)));
+    for &(group, bits) in targets {
+        gather.add(group, bits);
+    }
+    gather.finish();
+    gather.finish();
+    drop(gather);
+    writes
+}
+
+#[test]
+fn gathering_puts_each_target_in_exactly_one_write() {
+    assert_eq!(gathered(&[]), []);
+    // x2APIC: clusters 0 and 1, then 0 again (not consecutive: its own write).
+    let x2 = |id: u64| (id >> 4, 1 << (id & 15));
+    let ids = [0, 2, 4, 14, 16, 18, 6];
+    assert_eq!(
+        gathered(&ids.map(x2)),
+        [(0, 1 | 4 | 16 | 1 << 14), (1, 1 | 4), (0, 1 << 6)]
+    );
+    // Flat xAPIC for cores below 8, a physical send each for the rest.
+    let flat = |core: u64| if core < 8 { (0, 1 << core) } else { (1 << 63 | core, 0) };
+    assert_eq!(
+        gathered(&[1, 2, 7, 8, 9].map(flat)),
+        [(0, 0b1000_0110), (1 << 63 | 8, 0), (1 << 63 | 9, 0)]
+    );
+    // Every target's bit is in exactly one write of its group.
+    for writes in [gathered(&ids.map(x2)), gathered(&[1, 2, 7].map(flat))] {
+        let total: u32 = writes.iter().map(|w| w.1.count_ones()).sum();
+        assert!(total == 7 || total == 3);
+    }
+}
+
+#[test]
 fn a_shootdown_reaches_the_cores_of_every_word() {
     let state = Shootdown::leaked(200, 2);
     for core in [0, 70, 199] {

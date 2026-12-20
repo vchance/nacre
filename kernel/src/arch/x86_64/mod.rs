@@ -86,7 +86,8 @@ pub use services::{
 };
 pub use smp::start_cores;
 pub use timer::{
-    arm_timer, disarm_timer, idle, interrupt_core, now_ns, poll_interrupts,
+    arm_timer, disarm_timer, idle, interrupt_core, kick_fence, kick_group, kick_write, now_ns,
+    poll_interrupts,
     start as start_timer, ticks,
 };
 pub use user::{Context, clean_code, invalidate_code, run};
