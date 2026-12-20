@@ -1290,6 +1290,63 @@ def screen_script(monitor, process, log, timeout):
         return f"the console's colours are {sorted(inks)}, without the prompt's, an error's or the text's"
     if kernel_inks != {KERNEL_INK}:
         return f"the kernel's strip is drawn in {sorted(kernel_inks)}"
+    return scroll_back(monitor, log)
+
+
+def scroll_back(monitor, log):
+    """Shift+PageUp and PageDown over what has scrolled off the screen
+    SCREEN_SCRIPT leaves (docs/terminal.md); returns the problem, or None."""
+
+    def press(name, wanted, what):
+        """Presses `name` and waits for a screen that is `wanted`."""
+        if name:
+            monitor.key(name)
+        for _ in range(50):
+            screen = monitor.screen()
+            if wanted(screen[0]):
+                break
+            time.sleep(0.1)
+        with open(log, "a") as f:
+            f.write(f"--- after {name}: {what}\n{screen[0]}\n")
+        return screen if wanted(screen[0]) else None
+
+    # So that more than a page of history is above the screen.
+    for _ in range(4):
+        monitor.type("help\r")
+    monitor.type("list\r")
+    listed = press(None, lambda s: s.endswith("running:\n>"), "more lines")
+    if not listed:
+        return "no prompt below the lines that fill the history"
+    bottom = listed[0]
+    # The last line has the prompt, so these are all the screen's lines.
+    rows = len(bottom.split("\n"))
+    older = press("shift-pgup", lambda s: s != bottom, "a page back")
+    if not older:
+        return "Shift+PageUp left the screen as it was"
+    lines = older[0].split("\n")
+    lines += [""] * (rows - len(lines))
+    if lines[-1] != bottom.split("\n")[0]:
+        return "a page back does not end with the line the screen began with"
+    for _ in range(20):
+        older = monitor.screen()
+        if "nacre shell; type help" in older[0]:
+            break
+        monitor.key("shift-pgup")
+    else:
+        return "Shift+PageUp did not reach the shell's first line"
+    if PROMPT_INK not in older[2] or older[3] != {KERNEL_INK}:
+        return f"scrolled back, the colours are {sorted(older[2])} and the strip's {sorted(older[3])}"
+    for _ in range(20):
+        monitor.key("shift-pgdn")
+    if not press(None, lambda s: s == bottom, "back down"):
+        return "Shift+PageDown did not come back to the screen as it was"
+    if not press("shift-pgup", lambda s: s != bottom, "back again"):
+        return "Shift+PageUp left the screen as it was, the second time"
+    # A typed key shows the bottom again, with the key on it.
+    if not press("x", lambda s: s == bottom + " x", "a key typed"):
+        return "typing did not return to the bottom"
+    if not press("backspace", lambda s: s == bottom, "erased"):
+        return "the typed key was not erased"
     return None
 
 

@@ -2,7 +2,7 @@
 
 mod common;
 
-use console::terminal::Terminal;
+use console::terminal::{Scroll, Terminal};
 use proptest::prelude::*;
 
 type Small = Terminal<64>;
@@ -165,11 +165,165 @@ fn no_room_takes_output_and_draws_nothing() {
     terminal.flush(&mut |_, _, _, _, _, _| panic!("drew"));
 }
 
+/// A terminal of 4 by 3 with history for 5 lines, and what its screen shows,
+/// built from what `flush` draws: (byte, foreground, cursor) of each cell.
+struct Viewed {
+    terminal: Terminal<64, 20>,
+    screen: [[(u8, u8, bool); 4]; 3],
+}
+
+impl Viewed {
+    fn new() -> Viewed {
+        let mut terminal = Terminal::new();
+        terminal.resize(4, 3);
+        Viewed {
+            terminal,
+            screen: Default::default(),
+        }
+    }
+
+    fn feed(&mut self, output: &str) {
+        output.bytes().for_each(|b| self.terminal.feed(b));
+    }
+
+    /// The lines shown, and how many cells had to be drawn for them.
+    fn shows(&mut self) -> ([String; 3], usize) {
+        let mut drawn = 0;
+        let screen = &mut self.screen;
+        self.terminal.flush(&mut |c, r, b, fg, bg, cursor| {
+            screen[r][c] = (b, if cursor { bg } else { fg }, cursor);
+            drawn += 1;
+        });
+        let lines = self
+            .screen
+            .map(|line| line.iter().map(|&(b, ..)| char::from(b)).collect());
+        (lines, drawn)
+    }
+
+    fn lines(&mut self) -> [String; 3] {
+        self.shows().0
+    }
+
+    fn cursor(&mut self) -> Option<(usize, usize)> {
+        self.shows();
+        (0..12)
+            .map(|at| (at % 4, at / 4))
+            .find(|&(c, r)| self.screen[r][c].2)
+    }
+
+    fn up(&mut self) {
+        self.terminal.scroll(Scroll::Up);
+    }
+
+    fn down(&mut self) {
+        self.terminal.scroll(Scroll::Down);
+    }
+}
+
+#[test]
+fn a_page_at_a_time_through_what_scrolled_off_with_its_colours() {
+    let mut view = Viewed::new();
+    assert_eq!(view.terminal.capacity(), 5);
+    // With nothing above, nothing moves.
+    view.up();
+    assert_eq!(view.terminal.scrolled(), 0);
+    view.feed("\x1b[31m1\r\n\x1b[32m2\r\n\x1b[0m3\r\n4\r\n5\r\n6\r\n7");
+    assert_eq!(view.lines(), ["5   ", "6   ", "7   "]);
+    assert_eq!(view.cursor(), Some((1, 2)));
+    view.up();
+    assert_eq!(view.lines(), ["3   ", "4   ", "5   "]);
+    // The cursor is below the view.
+    assert_eq!(view.cursor(), None);
+    view.up();
+    assert_eq!(view.lines(), ["1   ", "2   ", "3   "]);
+    assert_eq!(
+        [
+            view.screen[0][0].1,
+            view.screen[1][0].1,
+            view.screen[2][0].1
+        ],
+        [1, 2, 7]
+    );
+    // No further than the oldest.
+    view.up();
+    assert_eq!(view.terminal.scrolled(), 4);
+    view.down();
+    assert_eq!(view.lines(), ["3   ", "4   ", "5   "]);
+    view.down();
+    view.down();
+    assert_eq!(view.lines(), ["5   ", "6   ", "7   "]);
+    assert_eq!(view.cursor(), Some((1, 2)));
+}
+
+#[test]
+fn output_does_not_move_a_view_that_is_back() {
+    let mut view = Viewed::new();
+    view.feed("1\r\n2\r\n3\r\n4\r\n5");
+    view.up();
+    assert_eq!(view.lines(), ["1   ", "2   ", "3   "]);
+    view.feed("\r\n6\r\n7");
+    assert_eq!(
+        view.shows(),
+        (["1   ".into(), "2   ".into(), "3   ".into()], 0)
+    );
+    // The history holds five: line 1 falls out of it, then line 2.
+    view.feed("\r\n8\r\n9");
+    assert_eq!(view.lines(), ["2   ", "3   ", "4   "]);
+    view.feed("\r\na");
+    assert_eq!(view.lines(), ["3   ", "4   ", "5   "]);
+    view.terminal.to_bottom();
+    assert_eq!(view.lines(), ["8   ", "9   ", "a   "]);
+}
+
+#[test]
+fn a_view_partly_on_the_screen_has_the_cursor_and_the_changes() {
+    let mut view = Viewed::new();
+    view.feed("1\r\n2\r\n3\r\n4");
+    view.up();
+    assert_eq!(view.terminal.scrolled(), 1);
+    assert_eq!(view.lines(), ["1   ", "2   ", "3   "]);
+    view.feed("\x1b[1;1Hx");
+    assert_eq!(view.lines(), ["1   ", "x   ", "3   "]);
+    assert_eq!(view.cursor(), Some((1, 1)));
+}
+
+#[test]
+fn only_changed_cells_are_drawn_when_scrolling_and_erasing_keeps_nothing() {
+    let mut view = Viewed::new();
+    view.feed("a\r\na\r\na\r\na");
+    view.shows();
+    view.up();
+    // Only the cursor left the screen.
+    assert_eq!(view.shows().1, 1);
+    view.terminal.to_bottom();
+    view.feed("\x1b[2J");
+    view.shows();
+    view.up();
+    assert_eq!(view.terminal.scrolled(), 1);
+}
+
+#[test]
+fn resizing_and_no_room_empty_the_history() {
+    let mut view = Viewed::new();
+    view.feed("1\r\n2\r\n3\r\n4");
+    view.up();
+    view.terminal.resize(4, 3);
+    assert_eq!(view.terminal.scrolled(), 0);
+    view.up();
+    assert_eq!(view.terminal.scrolled(), 0);
+    // Wider than the whole history: nothing is kept.
+    let mut narrow = Terminal::<64, 3>::new();
+    narrow.resize(4, 2);
+    b"1\n2\n3\n4".iter().for_each(|&b| narrow.feed(b));
+    narrow.scroll(Scroll::Up);
+    assert_eq!((narrow.capacity(), narrow.scrolled()), (0, 0));
+}
+
 proptest! {
     #[test]
     fn any_output(script in proptest::collection::vec(prop_oneof![
         any::<u8>(),
-        prop::sample::select(b"\x1b[;:?0123456789ABCDHJKfm\r\n\x08\t ab".to_vec()),
+        prop::sample::select(b"\x1b[;:?0123456789ABCDHJKfm\r\n\x08\t ab\x80\x81\x82".to_vec()),
     ], 0..600)) {
         common::invariants::terminal(&script);
     }

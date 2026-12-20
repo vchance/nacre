@@ -221,6 +221,19 @@ there is only the serial port.
 backspace (also back over a wrap), tab, and `ESC [` cursor moves, position and
 erase, and colours (below). The cursor is a cell with its two colours swapped.
 
+**Scrollback** (screen only; a serial terminal has its own, and the kernel's
+strip has none). A line that scrolls off the top of the console's part is kept
+with its colours. **Shift+PageUp** and **Shift+PageDown** on the PS/2 keyboard
+move the view a page (a line less than the screen); they are the console's own
+and no program reads them, in any mode. Any other key that gives input, typed
+at the keyboard or the serial line, first returns to the bottom. Output does
+not move a view that is back: it stays on its lines until they fall out of the
+history. The history is 240,000 cells of two bytes, **480 KiB** of the
+program's 1 MiB: 1000 lines at 240 columns, 1500 at 160 (1280 pixels wide),
+2000 at 120, the oldest going first. Erasing (`ESC [ J`, also with 2 and 3)
+adds nothing to it and does not empty it. Backspace does not reach back into
+it.
+
 **The font** is the `font` crate, which the kernel uses too: Spleen 8x16 2.3.0
 by Frederic Cambus, ASCII space to `~`, BSD-2-Clause (`font/LICENSE-spleen`),
 converted from `spleen-8x16.bdf` of <https://github.com/fcambus/spleen>, tag
@@ -247,8 +260,10 @@ ports 0x60 and 0x64 and IRQ 1. The program turns on translation to scan code
 set 1 and the keyboard's interrupt and leaves the mouse port off. US layout,
 Shift, Caps Lock (no lamp), Ctrl with letters and `[ \ ] ^ _`, so Ctrl-C and
 Ctrl-] work; arrows send the usual escape sequences, which line mode ignores.
-Alt and the function keys do nothing. A missing controller, or one that does not
-answer, is reported and waited for no longer than a bounded number of reads. A
+Shift with Page Up or Page Down (the keys of their own, sent with `E0`; the
+keypad's 9 and 3 stay digits) scrolls back (above). Alt and the function keys
+do nothing. A missing controller, or one that does not answer, is reported and
+waited for no longer than a bounded number of reads. A
 keyboard plugged in later is not looked for.
 
 **No serial port.** A PC without COM1 reads all ones there. The kernel and the

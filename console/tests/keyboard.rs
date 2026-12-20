@@ -3,6 +3,7 @@
 mod common;
 
 use console::keyboard::{Absent, Controller, Keyboard, read, set_up};
+use console::terminal::Scroll;
 use proptest::prelude::*;
 
 /// The bytes `codes` give a fresh keyboard.
@@ -111,6 +112,47 @@ fn prefixes_and_noise_are_dropped() {
     assert_eq!(typed(&[0xfa, 0xfe, 0x1e]), b"a");
     // Lost keys: what was held no longer is.
     assert_eq!(typed(&[0x2a, 0x00, 0x1e]), b"a");
+}
+
+/// The scrolls `codes` give a fresh keyboard.
+fn scrolls(codes: &[u8]) -> Vec<Scroll> {
+    let mut keyboard = Keyboard::new();
+    codes
+        .iter()
+        .filter_map(|&code| keyboard.code(code).scroll())
+        .collect()
+}
+
+#[test]
+fn shift_with_the_page_keys_scrolls() {
+    let up = [0xe0, 0x49, 0xe0, 0xc9];
+    let down = [0xe0, 0x51, 0xe0, 0xd1];
+    for shift in [0x2a, 0x36] {
+        // Bare, and as keyboards send them: with a shift of their own released
+        // before and pressed again after.
+        for fake in [false, true] {
+            let mut codes = vec![shift];
+            for key in [up, down] {
+                if fake {
+                    codes.extend([0xe0, shift | 0x80]);
+                }
+                codes.extend(key);
+                if fake {
+                    codes.extend([0xe0, shift]);
+                }
+            }
+            codes.push(shift | 0x80);
+            assert_eq!(scrolls(&codes), [Scroll::Up, Scroll::Down]);
+            assert_eq!(typed(&codes), b"");
+        }
+    }
+    // Without shift, or with the fake one of Num Lock alone, they are nothing.
+    assert_eq!(scrolls(&up), []);
+    assert_eq!(scrolls(&[0xe0, 0x2a, 0xe0, 0x49]), []);
+    assert_eq!(scrolls(&[0x2a, 0xaa, 0xe0, 0x49]), []);
+    // The keypad's 9 and 3 are digits.
+    assert_eq!(scrolls(&[0x2a, 0x49, 0x51]), []);
+    assert_eq!(typed(&[0x2a, 0x49, 0x51]), b"93");
 }
 
 /// A controller as QEMU's and most are: a configuration byte, an output
