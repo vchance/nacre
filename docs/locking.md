@@ -1177,3 +1177,33 @@ measurement is in `docs/limits.md` section 3 ("Measured at L1"): the host IPC
 bench 230.2 against 231.4 ns a round trip (medians of 5, alternating), and
 `scale` runs on a busy host too noisy to show any difference (every case,
 IPC included, moved the same way at one core).
+
+## 17. Open items
+
+### 17.1 An emptied leaf table is freed while other cores may still have the domain's root loaded (review 2026-12-19, item 3; recorded, not fixed)
+
+`AddressSpace` frees a leaf table that an unmap emptied (`space.rs`, the
+region unmap of `REGION_UNMAP` through `regions.rs` 664-670, and
+`free_empty_tables`) once its parent entry is cleared and the domain has been
+shot down: "no core can reach them now". The shootdown waits only for cores
+**in a program** of the domain (`Shootdown::shootdown`). A core that came into
+the kernel from that domain keeps its root loaded (`Core::loaded`) until it
+runs another domain or sleeps, and forgets the domain's translations only at
+its next `enter` (the flush bit). Only the core making the call drops the root
+it is freeing under (`H::deactivate_paging` when `current == Some(target)`).
+
+So while such a core is in the kernel, its walk caches may still hold the
+cleared parent entry, and a speculative walk of a user address through them
+can read the freed frame, which may already be someone else's table or data.
+What that costs: at least translations formed from another object's bytes,
+used only speculatively, and flushed before the core returns to the program
+(an exposure for `docs/speculation.md`). Whether a walk may also set an
+accessed bit in what it takes for an entry, a write to the reused frame, is
+**unverified** for both architectures and is the question to settle first.
+
+Ways out, none chosen: wait in the shootdown also for cores in the kernel
+with the domain loaded (`running_set` already says which; they would have to
+leave the root at a point where they hold nothing a shooter can hold, as in
+3.6); or defer freeing an emptied table until every core in the domain's
+running set has passed an `enter` or a switch of root (an epoch, as the
+kernel's own unmaps keep with `KernelUnmaps`).
