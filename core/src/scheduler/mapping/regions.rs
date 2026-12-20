@@ -147,7 +147,7 @@ impl<H: Host> Locked<'_, '_, H> {
             )));
         }
         self.s
-            .region_change(self.g, self.current, (id, target, start), number, args)
+            .region_change(self.g, None, self.current, (id, target, start), number, args)
     }
 
     /// Frees some empty page tables of domain `target` within [start, end),
@@ -588,9 +588,14 @@ impl<H: Host> Scheduler<H> {
     /// table and the world lock in one of its ways. `Ok(None)` if a
     /// `REGION_MAP` has linked some of the tables it needs and is to be made
     /// again.
+    ///
+    /// Lock order, after the world and the table: the target's memory lock,
+    /// held throughout, a shootdown included (it waits only for cores in
+    /// programs), then the budget's lock for the charge and the refunds.
     fn region_change(
         &self,
         g: &Global<H>,
+        meter: Option<Meter<'_>>,
         current: Option<usize>,
         (id, target, start): (ObjectId, usize, usize),
         number: u64,
@@ -614,7 +619,7 @@ impl<H: Host> Scheduler<H> {
                 // and what is not used is given back: another call may spend
                 // the budget meanwhile.
                 let need = region.lacking_tables(&memory.space, page as usize, count as usize);
-                let reserved = g.objects.charge_up_to(domain.budget, need);
+                let reserved = g.objects.charge_up_to(meter, domain.budget, need);
                 let before = memory.space.table_count();
                 memory.space.set_limit(before + reserved);
                 let result = state.binding.map_pages(
@@ -637,7 +642,7 @@ impl<H: Host> Scheduler<H> {
                     result
                 };
                 let used = memory.space.table_count() - before;
-                g.objects.refund(domain.budget, reserved - used);
+                g.objects.refund_with(meter, domain.budget, reserved - used);
                 memory.charged += used;
                 result.map_err(status_for)?;
                 Ok((!split).then_some(DONE))
@@ -666,8 +671,92 @@ impl<H: Host> Scheduler<H> {
                 .map_err(status_for);
             let freed = before - memory.space.table_count();
             memory.charged -= freed;
-            g.objects.refund(domain.budget, freed);
+            g.objects.refund_with(meter, domain.budget, freed);
             result
         }
+    }
+}
+
+impl<H: Host> Scheduler<H> {
+    /// `REGION_MAP` or `REGION_UNMAP` by thread `t`, with the world lock held
+    /// shared (`docs/design-fault-locking.md` F4), or exclusively if
+    /// `set_shared_calls` says so.
+    pub(in crate::scheduler) fn region_change_call(
+        &self,
+        t: usize,
+        number: u64,
+        args: [u64; WORDS],
+    ) -> Flow {
+        let id = self.id(t);
+        let d = self.domain_of(t);
+        let mut hold = self.hold(t, d, metrics::bucket(number));
+        let meter = hold.meter();
+        let (g, table) = hold.parts(d);
+        let step = self.region_step(g, table, meter, d, number, args);
+        // A `REGION_MAP` that goes on remembers the capability it named.
+        if matches!(step, Ok(None)) {
+            let named = table.get(args[0]).expect("just used").id;
+            self.working.fetch_or(1 << t, Relaxed);
+            self.thread(t).work = Some(Work::Region(RegionWork {
+                number,
+                id: named,
+                args,
+            }));
+        }
+        if self.settled(&mut hold, id) {
+            return Flow::Ended;
+        }
+        drop(hold);
+        match step {
+            Ok(Some(reply)) => self.complete(t, reply),
+            Ok(None) => Flow::Working(false),
+            Err(status) => self.complete(t, Err(status)),
+        }
+    }
+
+    /// The next hold of thread `t`'s `REGION_MAP`, shared.
+    pub(in crate::scheduler) fn continue_region_shared(&self, t: usize, work: RegionWork) -> Flow {
+        let id = self.id(t);
+        let d = self.domain_of(t);
+        let mut hold = self.hold(t, d, metrics::bucket(work.number));
+        // Stopped, or its domain ended, since its core looked: the core lets
+        // it go. Only an exclusive holder sets this.
+        if self.thread(t).dying {
+            return Flow::Working(false);
+        }
+        let meter = hold.meter();
+        let (g, table) = hold.parts(d);
+        // The slot may hold another region or domain by now.
+        let step = if table.get(work.args[0]).map(|c| c.id) == Ok(work.id) {
+            self.region_step(g, table, meter, d, work.number, work.args)
+        } else {
+            Err(status::GONE)
+        };
+        if !matches!(step, Ok(None)) {
+            self.thread(t).work = None;
+            self.working.fetch_and(!(1 << t), Relaxed);
+        }
+        if self.settled(&mut hold, id) {
+            return Flow::Ended;
+        }
+        drop(hold);
+        match step {
+            Ok(Some(reply)) => self.complete(t, reply),
+            Ok(None) => Flow::Working(false),
+            Err(status) => self.complete(t, Err(status)),
+        }
+    }
+
+    fn region_step(
+        &self,
+        g: &Global<H>,
+        table: &cap::Table,
+        meter: Option<Meter<'_>>,
+        d: usize,
+        number: u64,
+        args: [u64; WORDS],
+    ) -> Result<Option<Reply>, u64> {
+        let named = region_named(g, table, args[0])?;
+        self.region_change(g, meter, Some(d), named, number, args)
     }
 }

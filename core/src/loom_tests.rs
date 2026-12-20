@@ -4157,6 +4157,7 @@ struct Paged {
     child: u64,
     /// The manager's capability to the region, and the memory it is mapped from.
     region: u64,
+    budget: ObjectId,
 }
 
 const REGION_AT: u64 = crate::space::USER_BASE as u64 + (1 << 24);
@@ -4188,7 +4189,7 @@ impl Paged {
         let attach = [region, source, crate::scheduler::NO_SLOT, endpoint, 1, 0, 0, 0];
         let done = syscall(&s, m, 0, call::REGION_ATTACH, attach);
         assert!(matches!(done, Done::Ran([status::OK, ..])), "{done:?}");
-        Paged { s, m, srv, t, child, region }
+        Paged { s, m, srv, t, child, region, budget }
     }
 
     /// Thread `t` faults writing page `page` of the region, on core 1, and is
@@ -4306,5 +4307,80 @@ fn loom_a_pager_retry_racing_the_end_of_the_client() {
         assert!(queued(p.t).len() <= 1);
         free_endings(&p.s, 0);
         p.reply_is_reusable();
+    });
+}
+
+/// `REGION_MAP` into a client by its pager's manager and `ALLOCATE` by the
+/// pager, both holding the world shared and charging one budget: each page is
+/// charged once, to the frames taken.
+#[test]
+fn loom_a_region_map_racing_an_allocation_on_one_budget() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    check_big(|| {
+        let p = Paged::new(NEVER);
+        let left = |s: &Sched| {
+            s.global()
+                .objects
+                .get(p.budget)
+                .and_then(Object::account)
+                .unwrap()
+                .left
+        };
+        let dc = p.s.domain_of(p.t);
+        let charged = |s: &Sched| s.inspect(dc, |m| m.charged).unwrap();
+        let before = (left(&p.s), charged(&p.s));
+        let allocate = {
+            let (s, srv) = (p.s.clone(), p.srv);
+            let b = crate::scheduler::BUDGET_SLOT as u64;
+            spawn_big(move || syscall(&s, srv, 1, call::ALLOCATE, args([b, 1, 0, 0])))
+        };
+        let map = [p.region, 0, 0, 0, 1, abi::access::READ_ONLY, 0, 0];
+        let mapped = syscall(&p.s, p.m, 2, call::REGION_MAP, map);
+        assert!(matches!(mapped, Done::Ran([status::OK, ..])), "{mapped:?}");
+        let allocated = allocate.join().unwrap();
+        assert!(
+            matches!(allocated, Done::Ran([status::OK, ..])),
+            "{allocated:?}"
+        );
+        let tables = charged(&p.s) - before.1;
+        // The tables, the page, and the frame the pager's table grows by for
+        // the capability to it.
+        assert_eq!((tables, before.0 - left(&p.s)), (3, tables + 2));
+        p.s.check_waits();
+    });
+}
+
+/// Two `REGION_MAP`s into one domain, of neighbouring pages, both holding the
+/// world shared: the domain's memory lock takes them one at a time, and the
+/// tables they share are linked and charged once.
+#[test]
+fn loom_two_region_maps_into_one_domain() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    check_big(|| {
+        let p = Paged::new(NEVER);
+        let dm = p.s.domain_of(p.m);
+        let slot = p.s.give(dm, p.region, p.s.domain_of(p.srv), rights::ALL);
+        // The pager needs a source of its own: it maps the manager's.
+        let map = move |s: &Sched, who: usize, core: usize, region: u64, page: u64| {
+            let map = [region, page, 0, 0, 1, abi::access::READ_ONLY, 0, 0];
+            let done = syscall(s, who, core, call::REGION_MAP, map);
+            assert!(matches!(done, Done::Ran([status::OK, ..])), "{done:?}");
+        };
+        let dc = p.s.domain_of(p.t);
+        let charged = |s: &Sched| {
+            s.inspect(dc, |m| (m.charged, m.space.table_count()))
+                .unwrap()
+        };
+        let before = charged(&p.s);
+        let other = {
+            let (s, srv) = (p.s.clone(), p.srv);
+            spawn_big(move || map(&s, srv, 1, slot, 1))
+        };
+        map(&p.s, p.m, 2, p.region, 0);
+        other.join().unwrap();
+        let after = charged(&p.s);
+        assert_eq!(after.0 - before.0, after.1 - before.1);
+        assert_eq!(after.1 - before.1, 3, "three levels, once");
+        p.s.check_waits();
     });
 }

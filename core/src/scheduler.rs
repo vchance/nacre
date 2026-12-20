@@ -2069,6 +2069,7 @@ impl<H: Host> Scheduler<H> {
             call::RANGE_DERIVE => self.range_derive_call(i, args),
             call::RANGE_INFO => self.range_info_call(i, args),
             call::SPLIT => self.split_call(i, args[0], args[1], args[2]),
+            call::REGION_MAP | call::REGION_UNMAP => self.region_change_call(i, number, args),
             call::WRITE => {
                 let reply = self.write(i, args[0], args[1]);
                 self.complete(i, reply)
@@ -3930,7 +3931,7 @@ impl<H: Host> Locked<'_, '_, H> {
             Ok(match number {
             call::EXIT => break 'call Err(self.exit(t, d, domain::how::EXIT)),
             call::THREAD_CREATE => self.thread_create(d, a, b, c),
-            call::REGION_CREATE | call::REGION_ATTACH | call::REGION_MAP | call::REGION_UNMAP => {
+            call::REGION_CREATE | call::REGION_ATTACH => {
                 match self.region_call(t, d, number, args) {
                     Ok(reply) => reply,
                     Err(flow) => break 'call Err(flow),

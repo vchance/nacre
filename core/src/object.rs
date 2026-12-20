@@ -1356,8 +1356,8 @@ impl<A: Arch> Objects<A> {
 
     /// Charges as many of `most` pages as the budget has, and says how many:
     /// none if it is being destroyed. Under one hold of its lock.
-    pub fn charge_up_to(&self, budget: ObjectId, most: usize) -> usize {
-        let Some(_held) = self.lock_budget(budget, None) else {
+    pub fn charge_up_to(&self, meter: Option<Meter>, budget: ObjectId, most: usize) -> usize {
+        let Some(_held) = self.lock_budget(budget, meter) else {
             return 0;
         };
         let pages = most.min(self.left(budget));

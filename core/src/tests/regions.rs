@@ -632,3 +632,81 @@ proptest::proptest! {
         }
     }
 }
+
+#[derive(Clone, Copy, Debug)]
+enum Change {
+    Map(u64, u64, u64, u64),
+    Unmap(u64, u64),
+    DeleteSource(bool),
+    Reattach,
+}
+
+fn changes() -> impl proptest::strategy::Strategy<Value = Vec<Change>> {
+    use proptest::prelude::*;
+    // Pages at both ends of the region and of its leaf tables.
+    let page = prop_oneof![0..4u64, 510..514u64, 1020..1025u64];
+    let count = prop_oneof![0..4u64, 511..514u64, Just(1024u64)];
+    let change = prop_oneof![
+        6 => (page.clone(), 0..3u64, count.clone(), prop_oneof![Just(READ_ONLY), Just(READ_WRITE), Just(99u64)])
+            .prop_map(|(p, s, n, m)| Change::Map(p, s, n, m)),
+        4 => (page, count).prop_map(|(p, n)| Change::Unmap(p, n)),
+        1 => any::<bool>().prop_map(Change::DeleteSource),
+        2 => Just(Change::Reattach),
+    ];
+    prop::collection::vec(change, 1..16)
+}
+
+/// What the region calls in `changes` answered and left, with their shared form
+/// or their exclusive one.
+fn changed(changes: &[Change], shared: bool) -> (Vec<Outcome>, Vec<usize>, Vec<Option<Decoded>>) {
+    let mut c = Client::new();
+    c.rig.scheduler.set_shared_calls(shared);
+    c.a = c.rig.ok(c.p, call::ALLOCATE, [B, 512, 0, 0])[1];
+    c.attach();
+    let mut answers = Vec::new();
+    let mut counts = Vec::new();
+    let mut pages = Vec::new();
+    for change in changes {
+        let (number, args) = match *change {
+            Change::Map(page, source, count, mode) => (
+                call::REGION_MAP,
+                [c.region, page, source, 0, count, mode, 0, 0],
+            ),
+            Change::Unmap(page, count) => {
+                (call::REGION_UNMAP, [c.region, page, count, 0, 0, 0, 0, 0])
+            }
+            Change::DeleteSource(first) => (
+                call::DELETE,
+                [if first { c.a } else { c.b }, 0, 0, 0, 0, 0, 0, 0],
+            ),
+            Change::Reattach => (call::REGION_ATTACH, [c.region, c.a, c.b, EP, 1, 0, 0, 0]),
+        };
+        let mut outcome = c.rig.call8(c.p, number, args);
+        while outcome == Outcome::Blocked {
+            outcome = c.rig.step(c.p);
+        }
+        answers.push(outcome);
+        c.rig.check();
+        counts.extend([
+            c.tables(),
+            c.rig.left(c.budget),
+            c.rig.frames_used(),
+            c.rig.pool_used(),
+        ]);
+        pages.extend([0, 1, 511, 512, 513, 1023].map(|page| c.page(page)));
+    }
+    (answers, counts, pages)
+}
+
+proptest::proptest! {
+    #![proptest_config(proptest::prelude::ProptestConfig::with_cases(
+        if cfg!(miri) { 2 } else { 64 }
+    ))]
+
+    /// `REGION_MAP` and `REGION_UNMAP` with the world shared do what they do
+    /// with it exclusive.
+    #[test]
+    fn pager_shared_region_calls_do_what_exclusive_ones_do(changes in changes()) {
+        proptest::prop_assert_eq!(changed(&changes, true), changed(&changes, false));
+    }
+}
