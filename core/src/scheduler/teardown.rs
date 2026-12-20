@@ -27,7 +27,8 @@
 //! is memory or a device's; destroying an object looks at every table's every
 //! slot and every thread, and frees at most 513 frames (a memory object of
 //! more than 512 pages is left being freed, and later steps free it
-//! `UNMAP_PAGES` pages each). Finding
+//! `UNMAP_PAGES` pages each). An endpoint's fault handlers and pagers are on
+//! rings of its own, and a step closes `HANDLER_BATCH` of them. Finding
 //! the next object follows budgets down at most `abi::budget::MAX_DEPTH` levels,
 //! taking the first object in the first chunk, and skips only what a domain or
 //! thread still being ended holds, of which there are at most `MAX_DOMAINS`
