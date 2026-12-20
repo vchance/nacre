@@ -108,7 +108,10 @@ unsafe fn enable_system_calls(tables: *mut Tables) {
         wrmsr(EFER, u64::from(high) << 32 | u64::from(low) | 1);
         // SYSCALL loads CS from bits 32-47 (SS is the next slot); SYSRET
         // loads SS from bits 48-63 plus 8 and CS plus 16.
-        wrmsr(STAR, 0x10 << 48 | u64::from(CODE_SELECTOR) << 32);
+        // SYSRET takes SS from this plus 8 and CS from this plus 16. Intel
+        // sets both selectors' privilege to 3 itself; AMD leaves SS's as
+        // given, and IRETQ later refuses the SS an interrupt then saves.
+        wrmsr(STAR, 0x13 << 48 | u64::from(CODE_SELECTOR) << 32);
         wrmsr(LSTAR, syscall_entry as *const () as u64);
         wrmsr(FMASK, SYSCALL_MASK);
         wrmsr(KERNEL_GS_BASE, (&raw const (*tables).syscall) as u64);
