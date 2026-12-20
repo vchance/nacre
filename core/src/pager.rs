@@ -86,7 +86,7 @@ mod tests {
 use crate::arch::Arch;
 use crate::cap::{ObjectId, Rights, rights};
 use crate::mm::{Kind, PAGE};
-use crate::space::AddressSpace;
+use crate::space::{AddressSpace, USER_BASE, USER_END};
 
 /// Per-domain index. Keep the generational region object ID stable as
 /// entries move. The object owns its mapping record and ring links.
@@ -107,6 +107,9 @@ pub enum Refusal {
     NotPermitted,
     /// No changes made. Retry this many pages, then the remainder.
     SplitAt(usize),
+    /// The range takes more reads to check than one hold makes
+    /// (`AddressSpace::region_empty`).
+    Long,
     NoMemory,
     Gone,
 }
@@ -172,6 +175,9 @@ impl Regions {
             .checked_mul(PAGE)
             .and_then(|n| r.start.checked_add(n))
             .ok_or(Refusal::Invalid)?;
+        if r.pages == 0 || r.start % PAGE != 0 || r.start < USER_BASE || end > USER_END {
+            return Err(Refusal::Invalid);
+        }
         if !matches!(r.ceiling, Kind::Data | Kind::ReadOnly | Kind::Code) {
             return Err(Refusal::Invalid);
         }
@@ -181,7 +187,7 @@ impl Regions {
         let pos = self.before(r.start);
         if self.find(r.start).is_some()
             || self.entries[pos].is_some_and(|next| next.start < end)
-            || !space.region_empty(r.start, end).ok_or(Refusal::Invalid)?
+            || !space.region_empty(r.start, end).ok_or(Refusal::Long)?
         {
             return Err(Refusal::Occupied);
         }

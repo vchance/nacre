@@ -54,7 +54,7 @@
 use super::*;
 use crate::metrics::Reclaimed;
 use allocate::Reclaim;
-use mapping::{Freeing, MapWork, RegionMapWork};
+use mapping::{Freeing, MapWork, RegionWork};
 
 /// What a thread doing a `DESTROY` has left to do. It holds a reference to the
 /// budget, so that the number stays the budget's while the thread has it.
@@ -73,9 +73,9 @@ pub(super) enum Work {
     End(End),
     /// A `MAP` or `MAP_INTO` of more pages than one hold maps (`mapping`).
     Map(MapWork),
-    /// A `REGION_MAP` that lacked more page tables than one hold links, which
-    /// holds nothing: it is made again from its arguments (`mapping`).
-    RegionMap(RegionMapWork),
+    /// A `REGION_MAP` or `REGION_CREATE` that one hold could not finish,
+    /// which holds nothing: it is made again from its arguments (`mapping`).
+    Region(RegionWork),
     /// Freeing memory the thread's call dropped the last reference to,
     /// before the call is answered (`mapping`).
     Free(Freeing),
@@ -210,7 +210,7 @@ impl<H: Host> Locked<'_, '_, H> {
             Some(Work::Reclaim(_)) => return Flow::Working(false),
             Some(Work::End(end)) => return self.continue_end(t, end),
             Some(Work::Map(mapping)) => return self.continue_map(t, mapping),
-            Some(Work::RegionMap(mapping)) => return self.continue_region_map(t, mapping),
+            Some(Work::Region(work)) => return self.continue_region(t, work),
             Some(Work::Free(freeing)) => return self.continue_free(t, freeing),
             Some(Work::Reply(status)) => {
                 self.clear_work(t);

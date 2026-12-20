@@ -5,17 +5,18 @@ use crate::frames::FrameBox;
 use crate::pager::{Attachment, Source, binding::Binding};
 use crate::pager::{Refusal, Region};
 
-/// Where a thread's `REGION_MAP` is, between its two holds: the capability it
-/// named and its arguments. The second checks everything again.
+/// A thread's `REGION_MAP` or `REGION_CREATE` between holds: the capability
+/// it named and its arguments. The next hold checks everything again.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(in crate::scheduler) struct RegionMapWork {
+pub(in crate::scheduler) struct RegionWork {
+    number: u64,
     id: u64,
     args: [u64; WORDS],
 }
 
 fn status_for(error: Refusal) -> u64 {
     match error {
-        Refusal::Invalid | Refusal::SplitAt(_) => status::INVALID,
+        Refusal::Invalid | Refusal::SplitAt(_) | Refusal::Long => status::INVALID,
         Refusal::Occupied => status::OCCUPIED,
         Refusal::Full => status::FULL,
         Refusal::NotPermitted => status::NOT_PERMITTED,
@@ -58,7 +59,7 @@ impl<H: Host> Locked<'_, '_, H> {
     }
 
     /// A region call by thread `t` of domain `d`. `Err` is what is left of
-    /// the thread when a `REGION_MAP` takes a second hold.
+    /// the thread when a `REGION_MAP` or `REGION_CREATE` takes another hold.
     pub(in crate::scheduler) fn region_call(
         &mut self,
         t: usize,
@@ -71,23 +72,23 @@ impl<H: Host> Locked<'_, '_, H> {
             Ok(None) => {
                 let id = self.tables[d].get(args[0]).expect("just used").id;
                 self.s.working.fetch_or(1 << t, Relaxed);
-                self.s.thread(t).work = Some(Work::RegionMap(RegionMapWork { id, args }));
+                self.s.thread(t).work = Some(Work::Region(RegionWork { number, id, args }));
                 Err(Flow::Working(false))
             }
             Err(status) => Ok(Err(status)),
         }
     }
 
-    /// The second hold of thread `t`'s `REGION_MAP`.
-    pub(in crate::scheduler) fn continue_region_map(
+    /// The next hold of thread `t`'s region call.
+    pub(in crate::scheduler) fn continue_region(
         &mut self,
         t: usize,
-        work: RegionMapWork,
+        work: RegionWork,
     ) -> Flow {
         let d = self.s.domain_of(t);
-        // The slot may hold another region by now.
+        // The slot may hold another region or domain by now.
         let reply = if self.tables[d].get(work.args[0]).map(|c| c.id) == Ok(work.id) {
-            match self.region_call(t, d, call::REGION_MAP, work.args) {
+            match self.region_call(t, d, work.number, work.args) {
                 Ok(reply) => reply,
                 Err(flow) => return flow,
             }
@@ -98,8 +99,9 @@ impl<H: Host> Locked<'_, '_, H> {
         self.s.complete(t, reply)
     }
 
-    /// One hold of a region call. `Ok(None)` if a `REGION_MAP` has linked
-    /// some of the tables it needs and has to be made again.
+    /// One hold of a region call. `Ok(None)` if it has to be made again: a
+    /// `REGION_MAP` that has linked some of the tables it needs, or a
+    /// `REGION_CREATE` that has freed some empty ones from its range.
     fn region_hold(
         &mut self,
         d: usize,
@@ -110,15 +112,14 @@ impl<H: Host> Locked<'_, '_, H> {
         if number == call::REGION_CREATE {
             let target = self.domain_running(d, slot, rights::CONTROL)?;
             let dest = self.tables[d].check_free(mode).map_err(status_of)?;
-            let region = self
-                .make_region(
-                    target,
-                    page as usize,
-                    source as usize,
-                    access(offset)?,
-                    count,
-                )
-                .map_err(status_for)?;
+            let (start, pages) = (page as usize, source as usize);
+            let region = match self.make_region(target, start, pages, access(offset)?, count) {
+                // The range is checked: too long to read, for now.
+                Err(Refusal::Long) if self.free_empty_tables(target, start, start + pages * PAGE) => {
+                    return Ok(None);
+                }
+                made => made.map_err(status_for)?,
+            };
             let handle = self.g.objects.retain(region.object);
             let cap = self.new_capability(handle, rights::PAGE | rights::CONTROL);
             self.install_at(d, dest, cap, None)?;
@@ -218,6 +219,23 @@ impl<H: Host> Locked<'_, '_, H> {
         };
         *self.g.state(id) = Some(state);
         result
+    }
+
+    /// Frees some empty page tables of domain `target` within [start, end),
+    /// after a shootdown, and refunds them. False if there were none to free.
+    fn free_empty_tables(&mut self, target: usize, start: usize, end: usize) -> bool {
+        let current = self.current;
+        let domain = self.g.domains[target].as_mut().unwrap();
+        let freed = domain.space.free_empty_tables(start, end, || {
+            H::unmapped(target, current);
+            // Tables are about to be freed: not while this core has them.
+            if current == Some(target) {
+                H::deactivate_paging();
+            }
+        });
+        domain.charged -= freed;
+        self.g.objects.refund(domain.budget, freed);
+        freed != 0
     }
 
     fn attach_region(

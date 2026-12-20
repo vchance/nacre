@@ -105,10 +105,17 @@ whose alignment would make the read longer is `INVALID`, not stepped.
 A 64 GiB span meets the bound when it is aligned to entries above the
 leaves, which is what 12.4.5 asks the library to reserve. The hold
 stays inside the bound by that alignment, not by splitting the span.
-Each table is scanned in place, one read an entry. A leaf table left
-empty by an ordinary `UNMAP` stays and costs 512 reads, so a range over
-more than about three of them is still refused; `REGION_UNMAP` frees
-the ones it empties (below).
+Each table is scanned in place, one read an entry. A table left empty by
+an ordinary `UNMAP` stays and costs 512 reads. A hold that runs out of
+reads frees the tables below the root that it read from end to end and
+found empty (at most four), after a shootdown, refunds them to the
+domain, and the kernel makes the call again after the caller has been
+preemptible: the caller sees one call. Every hold starts the check from
+the beginning, so the last one sees the whole range at once. If a hold
+that runs out found no such table, the answer is `INVALID`. Tables freed
+before a later `OCCUPIED` or `NO_MEMORY` stay freed. A thread that keeps
+mapping and unmapping in the range keeps the call going; it stays
+preemptible.
 
 The test sees page-table entries and reservations only. The unmapped
 tail of a `MAP` still being made is not seen: the region is made over it,

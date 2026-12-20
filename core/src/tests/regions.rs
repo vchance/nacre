@@ -312,6 +312,42 @@ fn pager_a_used_range_can_be_reserved_again_and_gives_its_tables_back() {
     }
 }
 
+/// Leaves `count` empty leaf tables, 2 MiB apart from `address`, in the
+/// child, by ordinary mappings that are then removed.
+fn empty_tables(c: &mut Client, address: u64, count: u64) {
+    for n in 0..count {
+        let memory = c.rig.ok(c.p, call::ALLOCATE, [B, 1, 0, 0])[1];
+        let at = address + n * (512 * PAGE) as u64;
+        c.rig.ok(c.p, call::MAP_INTO, [c.child, memory, at, READ_WRITE]);
+        c.rig.ok(c.p, call::REVOKE, [memory, 0, 0, 0]);
+        c.delete(memory);
+    }
+}
+
+#[test]
+fn pager_empty_tables_from_ordinary_mappings_do_not_refuse_a_region() {
+    let address = USER_BASE as u64 + (1 << 30);
+    let mut c = Client::new();
+    empty_tables(&mut c, address, 12);
+    let before = c.tables();
+    let left = c.rig.left(c.budget);
+    let shots = c.rig.world.unmapped().len();
+    let args = [c.child, address, 12 * 512, READ_WRITE, NEVER, 0, 0, 0];
+    // It takes more than one hold, and frees tables between them.
+    c.rig.paused = true;
+    assert_eq!(c.rig.call8(c.p, call::REGION_CREATE, args), Outcome::Blocked);
+    let freed = before - c.tables();
+    assert!((1..=4).contains(&freed), "{freed}");
+    assert_eq!(c.rig.world.unmapped().len(), shots + 1);
+    c.rig.check();
+    c.rig.paused = false;
+    let made = c.rig.finish_work(c.p);
+    assert!(matches!(made, Outcome::Reply([status::OK, ..])), "{made:?}");
+    assert!(c.tables() < before - freed);
+    assert!(c.rig.left(c.budget) > left, "the tables are refunded");
+    c.rig.check();
+}
+
 #[test]
 fn pager_only_the_last_control_capability_takes_the_region() {
     let mut c = Client::new();
