@@ -236,8 +236,9 @@ Differences from the sections above.
   answers `FAILED` to every call, so that its clients are told and do not
   wait. With no partition of the pool type the root task skips the second
   start.
-- **The test disk** is 34 MiB (a 32 MiB pool). P4 was built before P3: 200
-  durable commits do not fit the 1 MiB pool's history.
+- **The test disk** is 34 MiB (a 32 MiB pool). P4 was built before P3: a
+  durable commit keeps about four blocks of history (measured on the host), so
+  200 of them would crowd the 126 data blocks of a 1 MiB pool.
 - **`x86-virtio-blk-persist`** boots five times: two counted boots, then a
   FAT volume and random bytes in the pool's partition, then a blank
   partition of another type; the last three must leave the partition byte for
