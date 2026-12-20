@@ -165,17 +165,20 @@ pub mod console {
         /// The serial port's first I/O port; 0 where it has registers.
         pub port: u16,
         pub keyboard: bool,
-        /// The screen's size in pixels and pixels per line, each under 65536;
-        /// a width of 0 is no screen.
+        /// The screen's size in pixels and pixels per line, each under 65536
+        /// and the last under 16384; a width of 0 is no screen.
         pub width: usize,
         pub height: usize,
         pub stride: usize,
+        /// How it keeps colours (`font::Layout::code`), under 4.
+        pub layout: u8,
     }
 
     impl Argument {
         pub fn pack(self) -> u64 {
             let port = usize::from(self.port) | if self.keyboard { KEYBOARD } else { 0 };
-            (port | self.width << 16 | self.height << 32 | self.stride << 48) as u64
+            let line = self.stride | usize::from(self.layout) << 14;
+            (port | self.width << 16 | self.height << 32 | line << 48) as u64
         }
 
         pub fn unpack(word: usize) -> Argument {
@@ -184,7 +187,8 @@ pub mod console {
                 keyboard: word & KEYBOARD != 0,
                 width: word >> 16 & 0xffff,
                 height: word >> 32 & 0xffff,
-                stride: word >> 48,
+                stride: word >> 48 & 0x3fff,
+                layout: (word >> 62) as u8,
             }
         }
     }

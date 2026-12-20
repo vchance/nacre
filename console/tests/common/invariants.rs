@@ -233,12 +233,13 @@ pub fn terminal(script: &[u8]) {
         let (column, row) = terminal.cursor();
         assert!(rows == 0 || (column < columns && row < rows));
         let mut drawn = 0;
-        terminal.flush(&mut |column, row, byte, _| {
+        terminal.flush(&mut |column, row, byte, fg, bg, _| {
             assert!(column < columns && row < rows);
             assert!((b' '..=b'~').contains(&byte));
+            assert!(fg < 16 && bg < 16);
             drawn += 1;
         });
         assert!(drawn <= columns * rows);
-        terminal.flush(&mut |_, _, _, _| panic!("nothing changed"));
+        terminal.flush(&mut |_, _, _, _, _, _| panic!("nothing changed"));
     }
 }

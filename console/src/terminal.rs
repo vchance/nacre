@@ -2,6 +2,8 @@
 //! screen (docs/terminal.md). ASCII only; output is untrusted and nothing here
 //! panics on any of it.
 //!
+//! A cell is a character and two colours, numbers of the 16 standard ones.
+//!
 //! Output changes `cells`; [`Terminal::flush`] draws the cells that differ
 //! from what was last drawn. So a screen is never read, and many scrolls
 //! between two flushes cost one redraw of what changed.
@@ -9,16 +11,86 @@
 //! Understood: `\r`, `\n` (down, keeping the column: the console sends
 //! `\r\n`), backspace (back a cell, and up over a wrap), tab (to the next
 //! eighth column), and `ESC [` with `A B C D` (move), `H f` (position), `J`
-//! (erase below, above or all) and `K` (erase in line). Other escape sequences
-//! and control bytes are ignored; a character outside ASCII is one `?`.
+//! (erase below, above or all), `K` (erase in line) and `m` (colours, below).
+//! Other escape sequences and control bytes are ignored; a character outside
+//! ASCII is one `?`. An escape byte starts a sequence anew wherever it comes.
+//!
+//! `m` takes: 0 reset; 1 bold, drawn as the bright colour, and 22 not; 7
+//! inverse and 27 not; 30 to 37 and 90 to 97 the foreground, 39 its default;
+//! 40 to 47 and 100 to 107 the background, 49 its default. 38 and 48 (other
+//! colours) are skipped with their operands, and anything else is ignored.
+//! Erasing and scrolling fill with the background in force.
 
 /// The most lines a terminal has.
 pub const ROWS: usize = 256;
 /// The most numbers of an escape sequence kept.
-const PARAMETERS: usize = 2;
+const PARAMETERS: usize = 16;
 const BLANK: u8 = b' ';
-/// Set in a drawn cell that had the cursor.
-const CURSOR: u8 = 0x80;
+/// The colours of a cell nothing has coloured: grey on black.
+const DEFAULT_FG: u8 = 7;
+const DEFAULT_BG: u8 = 0;
+
+/// The colours and attributes the next character is written with. All zero is
+/// the default, so that an empty terminal is all zero.
+#[derive(Clone, Copy)]
+struct Pen {
+    /// 0 for the default, else the colour's number plus one.
+    fg: u8,
+    bg: u8,
+    bold: bool,
+    inverse: bool,
+}
+
+const PLAIN: Pen = Pen {
+    fg: 0,
+    bg: 0,
+    bold: false,
+    inverse: false,
+};
+
+impl Pen {
+    /// Foreground in the low four bits, background in the high four.
+    fn colours(self) -> u8 {
+        let mut fg = self.fg.checked_sub(1).unwrap_or(DEFAULT_FG);
+        let mut bg = self.bg.checked_sub(1).unwrap_or(DEFAULT_BG);
+        if self.bold && fg < 8 {
+            fg += 8;
+        }
+        if self.inverse {
+            (fg, bg) = (bg, fg);
+        }
+        fg | bg << 4
+    }
+
+    /// What `m` with these numbers does.
+    fn select(&mut self, numbers: &[usize]) {
+        let mut numbers = numbers.iter().copied();
+        while let Some(n) = numbers.next() {
+            // Under 16 wherever it is used.
+            let colour = |from: usize, first: u8| (n - from) as u8 + first + 1;
+            match n {
+                0 => *self = PLAIN,
+                1 => self.bold = true,
+                22 => self.bold = false,
+                7 => self.inverse = true,
+                27 => self.inverse = false,
+                30..=37 => self.fg = colour(30, 0),
+                39 => self.fg = 0,
+                40..=47 => self.bg = colour(40, 0),
+                49 => self.bg = 0,
+                90..=97 => self.fg = colour(90, 8),
+                100..=107 => self.bg = colour(100, 8),
+                // 5;n or 2;r;g;b follow: not to be read as colours of ours.
+                38 | 48 => match numbers.next() {
+                    Some(5) => _ = numbers.next(),
+                    Some(2) => _ = numbers.nth(2),
+                    _ => return,
+                },
+                _ => {}
+            }
+        }
+    }
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum State {
@@ -29,8 +101,10 @@ enum State {
 
 pub struct Terminal<const CELLS: usize> {
     cells: [u8; CELLS],
-    /// What is on the screen: a byte and `CURSOR`, or 0 for not yet drawn.
-    drawn: [u8; CELLS],
+    colours: [u8; CELLS],
+    /// What is on the screen: a byte and its colours, or a byte of 0 for not
+    /// yet drawn.
+    drawn: [(u8, u8); CELLS],
     /// Whether a line is the rest of the one above, which was full.
     wrapped: [bool; ROWS],
     columns: usize,
@@ -42,6 +116,9 @@ pub struct Terminal<const CELLS: usize> {
     state: State,
     numbers: [usize; PARAMETERS],
     number: usize,
+    /// The sequence has bytes that make it none of ours to colour by.
+    private: bool,
+    pen: Pen,
 }
 
 impl<const CELLS: usize> Default for Terminal<CELLS> {
@@ -55,7 +132,8 @@ impl<const CELLS: usize> Terminal<CELLS> {
     pub const fn new() -> Self {
         Terminal {
             cells: [0; CELLS],
-            drawn: [0; CELLS],
+            colours: [0; CELLS],
+            drawn: [(0, 0); CELLS],
             wrapped: [false; ROWS],
             columns: 0,
             rows: 0,
@@ -65,6 +143,8 @@ impl<const CELLS: usize> Terminal<CELLS> {
             state: State::Text,
             numbers: [0; PARAMETERS],
             number: 0,
+            private: false,
+            pen: PLAIN,
         }
     }
 
@@ -79,8 +159,10 @@ impl<const CELLS: usize> Terminal<CELLS> {
         if self.rows == 0 {
             self.columns = 0;
         }
+        self.pen = PLAIN;
         self.cells.fill(BLANK);
-        self.drawn.fill(0);
+        self.colours.fill(PLAIN.colours());
+        self.drawn.fill((0, 0));
         self.wrapped.fill(false);
         (self.column, self.row, self.full) = (0, 0, false);
         self.state = State::Text;
@@ -103,8 +185,19 @@ impl<const CELLS: usize> Terminal<CELLS> {
         &self.cells[row * self.columns..(row + 1) * self.columns]
     }
 
+    /// The foreground and background of the cell at `column`, `row`, which
+    /// must be on the screen.
+    pub fn colours(&self, column: usize, row: usize) -> (u8, u8) {
+        let colours = self.colours[row * self.columns + column];
+        (colours & 15, colours >> 4)
+    }
+
     pub fn feed(&mut self, byte: u8) {
         if self.rows == 0 {
+            return;
+        }
+        if byte == 0x1b {
+            self.state = State::Escape;
             return;
         }
         match self.state {
@@ -113,6 +206,7 @@ impl<const CELLS: usize> Terminal<CELLS> {
                 self.state = if byte == b'[' {
                     self.numbers = [0; PARAMETERS];
                     self.number = 0;
+                    self.private = false;
                     State::Sequence
                 } else {
                     State::Text
@@ -126,7 +220,7 @@ impl<const CELLS: usize> Terminal<CELLS> {
                 }
                 b';' => self.number = (self.number + 1).min(PARAMETERS),
                 // Intermediate and private bytes.
-                0x20..=0x3f => {}
+                0x20..=0x3f => self.private = true,
                 0x40..=0x7e => {
                     self.state = State::Text;
                     self.sequence(byte);
@@ -138,7 +232,6 @@ impl<const CELLS: usize> Terminal<CELLS> {
 
     fn text(&mut self, byte: u8) {
         match byte {
-            0x1b => self.state = State::Escape,
             b'\r' => (self.column, self.full) = (0, false),
             b'\n' => {
                 self.full = false;
@@ -161,7 +254,9 @@ impl<const CELLS: usize> Terminal<CELLS> {
             (self.column, self.full) = (0, false);
             self.down(true);
         }
-        self.cells[self.row * self.columns + self.column] = byte;
+        let at = self.row * self.columns + self.column;
+        self.cells[at] = byte;
+        self.colours[at] = self.pen.colours();
         if self.column + 1 < self.columns {
             self.column += 1;
         } else {
@@ -188,14 +283,22 @@ impl<const CELLS: usize> Terminal<CELLS> {
         } else {
             let end = self.rows * self.columns;
             self.cells.copy_within(self.columns..end, 0);
-            self.cells[end - self.columns..end].fill(BLANK);
+            self.colours.copy_within(self.columns..end, 0);
+            self.erase(end - self.columns, end);
             self.wrapped.copy_within(1..self.rows, 0);
         }
         self.wrapped[self.row] = wrap;
     }
 
     fn sequence(&mut self, last: u8) {
-        let [first, second] = self.numbers;
+        let [first, second, ..] = self.numbers;
+        if last == b'm' {
+            if !self.private {
+                let count = (self.number + 1).min(PARAMETERS);
+                self.pen.select(&self.numbers[..count]);
+            }
+            return;
+        }
         let n = first.max(1);
         self.full = false;
         let at = self.row * self.columns + self.column;
@@ -228,19 +331,32 @@ impl<const CELLS: usize> Terminal<CELLS> {
 
     fn erase(&mut self, from: usize, to: usize) {
         self.cells[from..to].fill(BLANK);
+        // The background in force, without the rest of the pen.
+        let pen = Pen {
+            bg: self.pen.bg,
+            ..PLAIN
+        };
+        self.colours[from..to].fill(pen.colours());
     }
 
-    /// Calls `draw` with each cell that has changed: its column, line, byte
-    /// and whether the cursor is on it.
-    pub fn flush(&mut self, draw: &mut dyn FnMut(usize, usize, u8, bool)) {
+    /// Calls `draw` with each cell that has changed: its column, line, byte,
+    /// foreground, background and whether the cursor is on it. Under the
+    /// cursor the two colours are already swapped.
+    pub fn flush(&mut self, draw: &mut dyn FnMut(usize, usize, u8, u8, u8, bool)) {
         for row in 0..self.rows {
             for column in 0..self.columns {
                 let at = row * self.columns + column;
                 let cursor = (column, row) == (self.column, self.row);
-                let now = self.cells[at] | if cursor { CURSOR } else { 0 };
+                let mut colours = self.colours[at];
+                if cursor {
+                    colours = colours.rotate_left(4);
+                }
+                // The top bit of a byte of ours is free: the cursor.
+                let now = (self.cells[at] | u8::from(cursor) << 7, colours);
                 if self.drawn[at] != now {
                     self.drawn[at] = now;
-                    draw(column, row, now & !CURSOR, cursor);
+                    let (fg, bg) = (colours & 15, colours >> 4);
+                    draw(column, row, self.cells[at], fg, bg, cursor);
                 }
             }
         }

@@ -761,6 +761,7 @@ fn interactive(boot: &Boot) -> Result<(), &'static str> {
         argument.width = screen.width;
         argument.height = screen.height;
         argument.stride = screen.stride;
+        argument.layout = screen.layout;
     }
     if let Some([data, command, line]) = keyboard() {
         for (from, to, rights) in [

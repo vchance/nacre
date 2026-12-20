@@ -1156,7 +1156,7 @@ class Monitor:
         time.sleep(0.04)
 
     def screen(self):
-        """The console's lines and the kernel's, as text."""
+        """What `read_screen` makes of the screen now."""
         dump = self.path + ".ppm"
         self.command(f"screendump {dump}")
         with open(dump, "rb") as f:
@@ -1166,43 +1166,54 @@ class Monitor:
 
 
 def load_font():
-    """The kernel's glyphs, as cells of 6 by 9 dots, to their characters."""
+    """The kernel's glyphs, as cells of 8 by 16 dots, to their characters."""
     with open(os.path.join(ROOT, "font", "src", "lib.rs")) as f:
         table = f.read().split("pub const FONT", 1)[1].split("\n];", 1)[0]
     glyphs = {}
     for number, row in enumerate(re.findall(r"\[(0x.*?)\], //", table)):
-        columns = [int(c, 16) for c in row.split(",")]
-        cell = tuple(sum(1 << x for x, bits in enumerate(columns) if y < 8 and bits >> y & 1)
-                     for y in range(9))
+        # Bit 7 is the leftmost dot there; bit x is column x here.
+        cell = tuple(int(f"{int(b, 16):08b}"[::-1], 2) for b in row.split(","))
         glyphs.setdefault(cell, chr(32 + number))
+    assert len(glyphs) == 95
     return glyphs
 
 
 def read_screen(picture):
-    """(console, kernel strip) of a PPM picture (docs/terminal.md): the text of
-    each, read with the font. A cell with the cursor on it is inverted."""
+    """(console, kernel strip, console inks, kernel inks) of a PPM picture
+    (docs/terminal.md): the text of each, read with the font, and the colours
+    (red, green, blue) its characters are drawn in. A cell is two colours, and
+    either may be the character's: the cursor and `inverse` swap them."""
     header = re.match(rb"P6\s+(\d+)\s+(\d+)\s+255\s", picture)
     width, height = int(header.group(1)), int(header.group(2))
     pixels = picture[header.end():]
     glyphs = load_font()
-    scale = min(max(width // 640, 2), 4)
-    cell_width, cell_height = 6 * scale, 9 * scale
+    scale = min(max(width // 960, 1), 4)
+    cell_width, cell_height = 8 * scale, 16 * scale
     strip = 4 + 5 * cell_height
 
-    def line(top):
+    def line(top, inks):
         text = ""
         for column in range(width // cell_width):
-            cell = []
-            for y in range(9):
+            dots = []
+            for y in range(16):
                 at = ((top + y * scale + scale // 2) * width + column * cell_width + scale // 2) * 3
-                cell.append(sum(1 << x for x in range(6) if pixels[at + x * scale * 3] > 127))
-            inverted = tuple(dots ^ 0x3f for dots in cell)
-            text += glyphs.get(tuple(cell)) or glyphs.get(inverted) or "?"
+                dots.append([bytes(pixels[at + x * scale * 3:at + x * scale * 3 + 3]) for x in range(8)])
+            first = dots[0][0]
+            cell = tuple(sum(1 << x for x in range(8) if row[x] != first) for row in dots)
+            other = next((c for row in dots for c in row if c != first), None)
+            if cell in glyphs:
+                character, ink = glyphs[cell], other
+            else:
+                character, ink = glyphs.get(tuple(d ^ 0xff for d in cell), "?"), first
+            if character != " " and ink:
+                inks.add(tuple(ink))
+            text += character
         return text.rstrip()
 
-    console = [line(row * cell_height) for row in range((height - strip) // cell_height)]
-    kernel = [line(height - strip + 4 + row * cell_height) for row in range(5)]
-    return "\n".join(console).rstrip(), "\n".join(kernel).rstrip()
+    inks, kernel_inks = set(), set()
+    console = [line(row * cell_height, inks) for row in range((height - strip) // cell_height)]
+    kernel = [line(height - strip + 4 + row * cell_height, kernel_inks) for row in range(5)]
+    return "\n".join(console).rstrip(), "\n".join(kernel).rstrip(), inks, kernel_inks
 
 
 # Typed at a PC with no serial port, each with what the screen then shows.
@@ -1228,9 +1239,18 @@ SCREEN_SCRIPT = [
     ("help\r", []),
     ("help\r", []),
     ("help\r", []),
+    ("frobnicate\r", ["unknown command; try help"]),
     ("run demo\r", ["demo: type a line:"]),
     ("scrolled\r", ["demo: you typed: scrolled\n"]),
 ]
+
+# What must be drawn in these colours (the VGA ones, docs/terminal.md): the
+# prompt, an error, typed text, and the kernel's strip. Red and cyan differ
+# from themselves with red and blue swapped, so they show the pixel order.
+PROMPT_INK = (85, 255, 85)
+ERROR_INK = (255, 85, 85)
+TEXT_INK = (170, 170, 170)
+KERNEL_INK = (85, 255, 255)
 
 
 def screen_script(monitor, process, log, timeout):
@@ -1243,7 +1263,7 @@ def screen_script(monitor, process, log, timeout):
         for name in typed if isinstance(typed, list) else []:
             monitor.key(name)
         while True:
-            console, kernel = monitor.screen()
+            console, kernel, inks, kernel_inks = monitor.screen()
             with open(log, "a") as f:
                 f.write(f"--- after {typed!r}\n{console}\n--- kernel\n{kernel}\n")
             if all(want in console + "\n" for want in expected):
@@ -1256,7 +1276,7 @@ def screen_script(monitor, process, log, timeout):
     # The kernel's lines stay in its strip, and the console's above it. The
     # shell's prompt follows the program's end by a moment.
     for _ in range(50):
-        console, kernel = monitor.screen()
+        console, kernel, inks, kernel_inks = monitor.screen()
         if "[kernel] demo exited" in kernel and console.endswith("\n>"):
             break
         time.sleep(0.2)
@@ -1266,6 +1286,10 @@ def screen_script(monitor, process, log, timeout):
         return "the screen did not scroll"
     if "[kernel]" in console:
         return "the kernel wrote on the console's part of the screen"
+    if not {PROMPT_INK, ERROR_INK, TEXT_INK} <= inks:
+        return f"the console's colours are {sorted(inks)}, without the prompt's, an error's or the text's"
+    if kernel_inks != {KERNEL_INK}:
+        return f"the kernel's strip is drawn in {sorted(kernel_inks)}"
     return None
 
 
@@ -1871,7 +1895,7 @@ def run(machine, attempt, timeout):
                 monitor = Monitor(path, process)
                 if machine["serial"]:
                     problem = type_script(process, log, timeout, monitor.type)
-                    console, _ = monitor.screen()
+                    console, *_ = monitor.screen()
                     if not problem and not console.endswith("no room to start it\n>"):
                         problem = "the screen does not end as the serial port does"
                 else:

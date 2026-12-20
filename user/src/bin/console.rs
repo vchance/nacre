@@ -37,8 +37,9 @@ const OUTPUT: usize = 4096;
 const STACK: usize = 0x4000_2100_0000;
 const STACK_PAGES: usize = 4;
 /// The screen's cells: more than any screen up to 5120 by 2880 pixels has at
-/// the size the font is drawn there.
-const CELLS: usize = 32 * 1024;
+/// the size the font is drawn there (1919 by 1200, at one pixel a dot, has
+/// 17925). A screen with more loses lines at the bottom.
+const CELLS: usize = 20 * 1024;
 /// The bits the two interrupts set in the notification.
 const SERIAL_FIRED: u64 = 1;
 const KEYBOARD_FIRED: u64 = 2;
@@ -198,6 +199,7 @@ mod keyboard {
 struct Screen {
     stride: usize,
     scale: usize,
+    layout: font::Layout,
 }
 
 const FRAMEBUFFER: usize = 0x4000_3000_0000;
@@ -210,6 +212,7 @@ impl Screen {
             stride: to.stride,
             // As the kernel's strip below.
             scale: font::scale(to.width),
+            layout: font::Layout::from_code(u64::from(to.layout)),
         };
         for y in 0..to.height {
             for x in 0..to.width {
@@ -227,15 +230,16 @@ impl Screen {
         unsafe { ((FRAMEBUFFER + (y * self.stride + x) * 4) as *mut u32).write_volatile(colour) };
     }
 
-    /// Draws the cell at `column`, `row`, inverted under the cursor.
-    fn draw(&self, column: usize, row: usize, byte: u8, cursor: bool) {
+    /// Draws the cell at `column`, `row` in colours `fg` over `bg`.
+    fn draw(&self, column: usize, row: usize, byte: u8, fg: u8, bg: u8) {
         let scale = self.scale;
         let (left, top) = (column * font::WIDTH * scale, row * font::HEIGHT * scale);
+        let (front, back) = self.layout.pair(fg, bg);
         for y in 0..font::HEIGHT * scale {
             let dots = font::row(byte, y / scale);
             for x in 0..font::WIDTH * scale {
-                let lit = (dots & (1 << (x / scale)) != 0) != cursor;
-                self.pixel(left + x, top + y, if lit { 0x00ff_ffff } else { 0 });
+                let lit = dots & (1 << (x / scale)) != 0;
+                self.pixel(left + x, top + y, if lit { front } else { back });
             }
         }
     }
@@ -297,7 +301,7 @@ impl State {
     fn flush(&mut self) {
         if let Some(screen) = &self.screen {
             TERMINAL.with(self.lock, |t| {
-                t.flush(&mut |column, row, byte, cursor| screen.draw(column, row, byte, cursor));
+                t.flush(&mut |column, row, byte, fg, bg, _| screen.draw(column, row, byte, fg, bg));
             });
         }
         let Some(uart) = &mut self.uart else {
