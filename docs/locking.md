@@ -208,6 +208,21 @@ cannot deadlock. The wait is one interrupt a core. Two changes:
   flushes the same way **(unverified, from memory)**.
 - The masks of cores become sets sized at boot (section 9).
 
+The other side of that argument is a rule (review 2026-12-19, item 1): **a core
+marked as in a program waits for no lock a shooter may hold across its
+shootdown**: the world lock, in either way, or a domain's memory lock. From
+`Shootdown::enter` to `leave` the core is in the program as far as a shootdown
+is concerned, even while it is still in the kernel, and interrupts are masked
+there, so a shooter that waits for it and holds a lock it spins on never
+returns. The one place the run loop did this was the caller of a direct switch:
+the core enters the partner's domain, then parks the caller, and a caller found
+ending was ended there, which takes the world lock exclusively.
+`Scheduler::let_go_switched` now leaves the program around that end and enters
+again, flushing if a shootdown came meanwhile; the host test
+`a_core_that_ends_its_switched_caller_does_not_wait_for_a_shootdown_that_waits_for_it`
+deadlocks without it. Everything else between `enter` and `leave` takes a
+thread's or an account's lock at most, which no shooter holds while it waits.
+
 ### 3.7 What two cores allocating at once still share
 
 | Shared | When | Cost |

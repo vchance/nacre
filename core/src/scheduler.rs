@@ -273,6 +273,28 @@ impl<C> Run<C> {
     }
 }
 
+/// What a core found of a thread it held when it let it go (`park_held`,
+/// `let_go_held`).
+enum LetGo<T> {
+    /// Kept, as the plain call says.
+    Kept(T),
+    /// Not the thread in its slot any more: nothing was done.
+    Gone,
+    /// Ending: the core is to end it, which takes the world lock.
+    Ending(ThreadId),
+}
+
+/// What became of the caller of a direct switch (`Scheduler::let_go_switched`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Switched {
+    /// It was woken before it was parked: the core queues it on this core's
+    /// queue, at this priority.
+    pub queue: Option<(usize, u16, ThreadId)>,
+    /// The core left the program's shootdown record and entered it again
+    /// meanwhile, and must forget the domain's translations before it runs it.
+    pub stale: bool,
+}
+
 /// What a core does after handling a thread's system call or fault.
 pub enum After<C> {
     /// It may run on.
@@ -1649,20 +1671,39 @@ impl<H: Host> Scheduler<H> {
     /// is ending, and is ended. The core must have left the thread's page
     /// tables.
     pub fn let_go(&self, run: Run<H::Context>) -> bool {
-        let id = run.id();
-        {
-            let mut thread = self.thread(id.slot);
-            if !thread.is(id) {
-                return false;
-            }
-            if !thread.dying {
-                thread.context = Some(run.context);
-                thread.running = false;
-                return true;
+        match self.let_go_held(run) {
+            LetGo::Kept(()) => true,
+            LetGo::Gone => false,
+            LetGo::Ending(id) => {
+                self.retire(id.slot);
+                false
             }
         }
+    }
+
+    /// `let_go`, but a thread that is ending is not ended: it is the
+    /// caller's to end, with `retire_held`.
+    fn let_go_held(&self, run: Run<H::Context>) -> LetGo<()> {
+        let id = run.id();
+        let mut thread = self.thread(id.slot);
+        if !thread.is(id) {
+            return LetGo::Gone;
+        }
+        if thread.dying {
+            return LetGo::Ending(id);
+        }
+        thread.context = Some(run.context);
+        thread.running = false;
+        LetGo::Kept(())
+    }
+
+    /// Ends thread `id`, which this core held, and which was found ending
+    /// when it let it go. Takes the world lock exclusively.
+    fn retire_held(&self, id: ThreadId) {
+        // Only the core that holds an ending thread ends it, so the slot is
+        // still its.
+        debug_assert!(self.thread(id.slot).is(id));
         self.retire(id.slot);
-        false
     }
 
     /// The core that handled a call that blocked thread `id` has stopped
@@ -1676,30 +1717,41 @@ impl<H: Host> Scheduler<H> {
     /// a new thread, which this must not mark as parked, for the fast path
     /// would then hand its core to a thread that is running elsewhere.
     pub fn park(&self, id: ThreadId) -> Option<Run<H::Context>> {
+        match self.park_held(id) {
+            LetGo::Kept(run) => run,
+            LetGo::Gone => None,
+            LetGo::Ending(id) => {
+                // Stopped, or its domain ended, while this core held it, and
+                // the core has now left its page tables: the last place it
+                // could be seen running. Ending it may free the domain.
+                self.retire(id.slot);
+                None
+            }
+        }
+    }
+
+    /// `park`, but a thread that is ending is not ended: it is the caller's
+    /// to end, with `retire_held`.
+    fn park_held(&self, id: ThreadId) -> LetGo<Option<Run<H::Context>>> {
         let i = id.slot;
         let mut thread = self.thread(i);
         if !thread.is(id) {
-            return None;
+            return LetGo::Gone;
         }
         if thread.dying {
-            // Stopped, or its domain ended, while this core held it, and the
-            // core has now left its page tables: the last place it could be
-            // seen running. Ending it may free the domain.
-            drop(thread);
-            self.retire(i);
-            return None;
+            return LetGo::Ending(id);
         }
         if thread.woken {
             thread.woken = false;
             // This core goes on with it: it still holds it.
             let context = thread.context.take().expect("a woken thread has its context");
-            return Some(Run {
+            return LetGo::Kept(Some(Run {
                 thread: i,
                 generation: thread.generation,
                 domain: thread.domain,
                 root: thread.root,
                 context,
-            });
+            }));
         }
         thread.running = false;
         thread.parked = true;
@@ -1708,7 +1760,52 @@ impl<H: Host> Scheduler<H> {
             // for it.
             self.with_account(i, |account| account.block(H::now()));
         }
-        None
+        LetGo::Kept(None)
+    }
+
+    /// The caller `from` of a direct switch, on core `core`, once the
+    /// partner's tables are active there: parks it, or, if it was woken
+    /// meanwhile, lets it go to be queued where `queue` says. `entered` is the
+    /// shootdown record and domain the core entered for the partner
+    /// (`Shootdown::enter`), if it did.
+    pub fn let_go_switched(
+        &self,
+        from: ThreadId,
+        core: usize,
+        entered: Option<(&crate::shootdown::Shootdown<'_>, usize)>,
+    ) -> Switched {
+        let mut out = Switched { queue: None, stale: false };
+        let ending = match self.park_held(from) {
+            LetGo::Kept(None) | LetGo::Gone => return out,
+            LetGo::Ending(id) => id,
+            LetGo::Kept(Some(run)) => {
+                let id = run.id();
+                match self.let_go_held(run) {
+                    LetGo::Gone => return out,
+                    LetGo::Ending(id) => id,
+                    LetGo::Kept(()) => {
+                        if let Yielded::Queue { core, priority } = self.yielded(id, core) {
+                            out.queue = Some((core, priority, id));
+                        }
+                        return out;
+                    }
+                }
+            }
+        };
+        // Ending it takes the world lock exclusively, which a core marked as
+        // in a program must not wait for: a holder of the lock, in either
+        // way, may be shooting down the domain this core entered, and waits
+        // for this core to leave the program or to enter after it asked
+        // (`Shootdown::shootdown`). So the core leaves while it waits, and
+        // enters again, flushing if a shootdown came meanwhile.
+        if let Some((shootdown, _)) = entered {
+            shootdown.leave(core);
+        }
+        self.retire_held(ending);
+        if let Some((shootdown, domain)) = entered {
+            out.stale = shootdown.enter(core, domain);
+        }
+        out
     }
 
     /// The partner of a call that took the fast path is handed to the core

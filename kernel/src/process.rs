@@ -465,7 +465,8 @@ impl Cpu {
         let skip = crate::bench::enter_off() && self.loaded == Some(domain);
         #[cfg(not(feature = "bench"))]
         let skip = false;
-        let stale = !bare && !skip && per_core().shootdown.enter(core, domain);
+        let entered = !bare && !skip;
+        let stale = entered && per_core().shootdown.enter(core, domain);
         if stale {
             per_core().metrics.shootdown_received(core);
         }
@@ -486,8 +487,20 @@ impl Cpu {
         // The caller of a direct switch has now been left: its tables are no
         // longer active, so it may be run elsewhere once parked. If it was
         // woken meanwhile, this core still holds it: queue it here.
+        // If it is ending, ending it takes the world lock, which this core
+        // waits for out of the program it entered (`let_go_switched`): it
+        // forgets the domain's translations again if a shootdown came.
         if let Some(from) = self.switched_from.take() {
-            park_switched(scheduler, core, from);
+            let entered = entered.then_some((&per_core().shootdown, domain));
+            let switched = scheduler.let_go_switched(from, core, entered);
+            if let Some((core, priority, id)) = switched.queue {
+                push(core, priority, id);
+            }
+            if switched.stale {
+                per_core().metrics.shootdown_received(core);
+                arch::paging::activate(root, tag(domain), true);
+                arch::load_ports(core, domain);
+            }
         }
         // Interrupt at the earliest of: the end of the thread's budget or
         // period; the first deadline; the first replenishment; and the end of
@@ -674,19 +687,6 @@ impl Cpu {
                     per_core().queues.done();
                 }
             }
-        }
-    }
-}
-
-/// Parks the caller of a direct switch; if it was woken meanwhile, this core
-/// still holds it, and queues it here.
-fn park_switched(scheduler: &Scheduler, core: usize, from: ThreadId) {
-    if let Some(run) = scheduler.park(from) {
-        let id = run.id();
-        if scheduler.let_go(run)
-            && let Yielded::Queue { core, priority } = scheduler.yielded(id, core)
-        {
-            push(core, priority, id);
         }
     }
 }

@@ -9,7 +9,7 @@ use crate::cap::{ObjectId, rights};
 use crate::fake::FakeContext;
 use crate::ipc::ReplyState;
 use crate::scheduler::{
-    After, BUDGET_SLOT, Event, NONE, State, WORDS, call, info, status,
+    After, BUDGET_SLOT, Event, NO_SLOT, NONE, State, WORDS, call, info, status,
 };
 use crate::timer::NEVER;
 
@@ -495,4 +495,103 @@ fn random_calls_do_use_the_fast_path() {
     assert_eq!(with, without);
     // Only used here to keep the harness's OK in scope.
     let _ = OK;
+}
+
+/// Core 0 hands its client over to a server of domain P by a direct switch
+/// and enters P (`Shootdown::enter`) to run it; the client's domain is ended
+/// meanwhile, so the client is to be ended by core 0 when it lets it go. Core
+/// 1, in a call that holds the world lock, unmaps from P and shoots it down,
+/// waiting for core 0. Core 0 then lets its client go: ending it takes the
+/// world lock, which it must not wait for while the shootdown waits for it.
+/// Both finish.
+#[test]
+fn a_core_that_ends_its_switched_caller_does_not_wait_for_a_shootdown_that_waits_for_it() {
+    use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+    use std::time::{Duration, Instant};
+
+    use crate::shootdown::Shootdown;
+
+    const AT: u64 = crate::space::USER_BASE as u64 + 0x40_0000;
+    const ENTRY: u64 = crate::space::USER_BASE as u64 + 0x40;
+    const STACK: u64 = crate::space::USER_BASE as u64 + 0x10_0000;
+    let b = BUDGET_SLOT as u64;
+    let (mut rig, c, s, _) = service();
+    let p = rig.domain(s);
+    // The server maps a page through a derived capability, which revoking
+    // the original takes away; and a second thread of its domain, on core 1,
+    // will do that.
+    let memory = rig.ok(s, call::ALLOCATE, [b, 1, 0, 0])[1];
+    let derived = rig.ok(s, call::DERIVE, [memory, rights::ALL, 0, 0])[1];
+    rig.ok(s, call::MAP, [derived, AT, 0, 0]);
+    let made = rig.ok(s, call::THREAD_CREATE, [b, NO_SLOT, 0, 0])[1];
+    rig.ok(s, call::THREAD_START, [made, ENTRY, STACK, 0]);
+    let u = rig
+        .world
+        .take_runs()
+        .into_iter()
+        .map(|run| run.thread)
+        .find(|&t| t != s && t != c)
+        .expect("the new thread is queued");
+    assert!(rig.scheduler.admit(rig.scheduler.id(u), 1).is_some());
+    // The direct switch, on core 0.
+    assert_eq!(rig.call8(s, call::RECEIVE, receive(NEVER)), Outcome::Blocked);
+    let from = rig.scheduler.id(c);
+    let After::Switch(next) = call_only(&mut rig, c, call::CALL, message(7, NEVER)) else {
+        panic!("not handed over");
+    };
+    assert_eq!(next.thread, s);
+    let shootdown: &'static Shootdown<'static> = Box::leak(Box::new(Shootdown::leaked(2, 64)));
+    assert!(!shootdown.enter(0, p));
+    // The client's domain ends while core 0 still holds the client.
+    rig.scheduler.end(c, format_args!("test"));
+    assert!(rig.scheduler.alive(c), "held by core 0, so ended when let go");
+
+    let machine = rig.world.machine();
+    let rig: &'static mut Rig = Box::leak(Box::new(rig));
+    let scheduler: &'static crate::scheduler::Scheduler<crate::fake::Fake> = &rig.scheduler;
+    static SHOOTING: AtomicBool = AtomicBool::new(false);
+    let shooter = std::thread::spawn(move || {
+        let _on = machine.attach(1);
+        crate::fake::on_unmapped(move |domain| {
+            SHOOTING.store(true, SeqCst);
+            shootdown.shootdown(domain, 1, |_| {});
+        });
+        let mut args = [memory, 0, 0, 0, 0, 0, 0, 0];
+        place_destination(scheduler, u, call::REVOKE, &mut args);
+        let id = scheduler.id(u);
+        let mut after =
+            scheduler.finish(id, FakeContext::default(), Event::Syscall { number: call::REVOKE, args }, 1);
+        while let After::Work(context, _) = after {
+            after = scheduler.finish(id, context, Event::Work, 1);
+        }
+        assert!(matches!(after, After::Continue(_)));
+    });
+    let switcher = std::thread::spawn(move || {
+        let _on = machine.attach(0);
+        let start = Instant::now();
+        while !SHOOTING.load(SeqCst) {
+            assert!(start.elapsed() < Duration::from_secs(10), "no shootdown");
+            std::thread::yield_now();
+        }
+        let switched = scheduler.let_go_switched(from, 0, Some((shootdown, p)));
+        shootdown.leave(0);
+        switched
+    });
+    let start = Instant::now();
+    while !(shooter.is_finished() && switcher.is_finished()) {
+        assert!(
+            start.elapsed() < Duration::from_secs(10),
+            "deadlock: core 0 waits for the world lock, core 1 for core 0 to leave the program \
+             (shooting {}, core 1 done {}, core 0 done {})",
+            SHOOTING.load(SeqCst),
+            shooter.is_finished(),
+            switcher.is_finished(),
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    shooter.join().unwrap();
+    let switched = switcher.join().unwrap();
+    assert_eq!(switched.queue, None);
+    assert!(switched.stale, "entered again after the shootdown, so it flushes");
+    assert!(!rig.scheduler.alive(c) || rig.scheduler.id(c) != from);
 }
