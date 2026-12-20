@@ -1471,6 +1471,8 @@ def main():
     parser.add_argument("--jobs", type=int, default=4)
     parser.add_argument("--timeout", type=int, default=150)
     parser.add_argument("--only")
+    parser.add_argument("--min-cores", type=int, default=0, help="only machines with at least this many cores")
+    parser.add_argument("--max-cores", type=int, help="only machines with at most this many cores")
     parser.add_argument("--no-build", action="store_true")
     parser.add_argument("--ci", action="store_true",
                         help="a CI runner: machines the host cannot run faithfully under TCG "
@@ -1499,7 +1501,9 @@ def main():
     everything = [m for m in everything if sys.platform == "darwin" or "hvf" not in m["command"]]
     for m in everything:
         m["gating"] = not (args.ci and (m["cores"] > host_cores() or m["ram"] >= 6144))
-    chosen = [m for m in everything if not args.only or args.only in m["name"]]
+    chosen = [m for m in everything if (not args.only or args.only in m["name"])
+              and m["cores"] >= args.min_cores
+              and (args.max_cores is None or m["cores"] <= args.max_cores)]
     if not args.ci:
         over = [m["name"] for m in chosen if m["cores"] > host_cores()]
         if over:
