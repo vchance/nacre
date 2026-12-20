@@ -6,8 +6,9 @@ Usage: bench-kernel.py --build IMAGE            build a kernel to measure
        bench-kernel.py --runs N IMAGE [IMAGE..] boot each N times, in turn
        bench-kernel.py --report LOG [LOG..]     tabulate logs already taken
 
-The machine is the matrix's `arm-hvf-8` (scripts/test-matrix.py), release,
-one at a time. Several images are booted alternately, so that drift in the
+The machine is the matrix's Arm one under the hypervisor (scripts/test-matrix.py),
+release, with one core for each of the host's fast cores and never more, one at
+a time. Several images are booted alternately, so that drift in the
 host hits all alike. Nothing else should be running: the load average is
 printed beside each boot.
 """
@@ -33,8 +34,16 @@ def build(image):
                     os.path.join(target, matrix.ARM_TARGET, "release", "kernel"), image], check=True)
 
 
+def host_cores():
+    """The host's performance cores: a guest with more cores than the host can
+    run at full speed measures the host's scheduler, not the kernel."""
+    fast = subprocess.run(["sysctl", "-n", "hw.perflevel0.physicalcpu"],
+                          capture_output=True, text=True)
+    return int(fast.stdout) if fast.returncode == 0 else os.cpu_count()
+
+
 def boot(image, name, timeout):
-    machine = matrix.arm(name, 8, gic=3, cpu="host", accel="hvf", memory="512M", release=True)
+    machine = matrix.arm(name, host_cores(), gic=3, cpu="host", accel="hvf", memory="512M", release=True)
     machine["command"] = [os.path.abspath(image) if a == matrix.ARM_IMAGE_RELEASE else a
                           for a in machine["command"]]
     machine["scale"] = True
