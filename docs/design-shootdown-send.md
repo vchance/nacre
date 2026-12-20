@@ -203,6 +203,13 @@ after runner was slower in general (null calls 24% slower on one core), so the
 1-core rows are not comparable across these jobs. Hypervisor threshold
 (section 5: at most 1.5× the 2-core send): 1.54×, just missed under KVM.
 
+**hvf (Mac M4, GICv3):** one alternated set of 3 boots each was taken, but
+with other work loading the host (load average 9 to 14), so it is not a
+result: unmap-1 at 4 cores, p50 10.0 µs before and 7.4 µs after, send time
+down from 73 to 28 ms a run, with one-core rates themselves half of a quiet
+host's. To be repeated on a quiet host: `scripts/bench-kernel.py --build` of
+`d3aa268` and of the head, then `--runs 5` of both.
+
 **Laptop:** not run. What it must show is section 5's first item, with the
 `send ns` column and the `x2APIC mode` probe line of the new report: boot
 images of `d3aa268` (before, same instrumentation) and of this branch's head,
