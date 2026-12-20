@@ -170,3 +170,40 @@ until it has left. The window is shorter by the sends saved.
   three models unchanged.
 - Guest: the region and remap-code tests of `scripts/test-matrix.py`, which
   shoot down across cores and hang if a target is missed.
+
+## 7. Results (2026-12-20)
+
+Built as section 4 says; host tests, the loom models (113, the new
+`loom_a_gathered_shootdown_reaches_every_core_running_a_process` among them)
+and the QEMU matrix pass (66 of 67 machines up to 10 cores; the one failure,
+`x86-usb-q35-1`, one core, a same-core fast-path count, passes alone and fails
+the same way on master on a loaded host: no shootdown has a target on one core).
+
+The first build hung under KVM: the xAPIC flat destination was shifted into the
+top byte twice, so no core took the kick and the shooter waited for the targets'
+next trap. That is the failure section 4 names as the one to guard against (a
+target not interrupted: liveness, not a stale translation), and it was caught
+by the measuring stick hanging, not by a host test, because the register
+encoding is the kernel's, not `Gather`'s. Fixed in its own commit.
+
+**KVM** (GitHub runners, xAPIC mode as OVMF leaves it, `diag/shootdown`, one
+boot a job; before is this branch's first commit, after its fix). Same host
+model, AMD EPYC 9V74, ns each shootdown:
+
+| case | cores | before: wait / send / p50 | after: wait / send / p50 |
+|---|---|---|---|
+| unmap-1 | 2 | 31713 / 27033 / 32399 | 32162 / 27527 / 32913 |
+| unmap-1 | 4 | 114554 / 107572 / 114236 | 48624 / 42256 / 49494 |
+| delete-16 | 4 | 115904 / 108432 / 117524 | 49171 / 42531 / 53944 |
+
+With one target nothing changes; with three, the send falls from 3.9 to 1.5
+times one target's, and the unmap's p50 by 57%. Under KVM a logical send is
+still one exit a target delivered inside the host, so it is not one third. The
+after runner was slower in general (null calls 24% slower on one core), so the
+1-core rows are not comparable across these jobs. Hypervisor threshold
+(section 5: at most 1.5× the 2-core send): 1.54×, just missed under KVM.
+
+**Laptop:** not run. What it must show is section 5's first item, with the
+`send ns` column and the `x2APIC mode` probe line of the new report: boot
+images of `d3aa268` (before, same instrumentation) and of this branch's head,
+and compare unmap-1 and delete-16 at 2, 4 and 8 cores.
