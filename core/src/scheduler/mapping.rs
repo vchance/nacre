@@ -51,7 +51,8 @@ pub(super) const OWN: usize = 0;
 /// The ring of what was mapped from a capability into other domains.
 pub(super) const DERIVED: usize = 1;
 
-/// How many mappings one hold touches at most: each is a shootdown. One
+/// How many mappings one hold touches at most: it bounds the hold, which owes
+/// one shootdown a domain whatever their number. One
 /// under loom, so that the models interleave calls between them.
 pub const UNMAP_BATCH: usize = if cfg!(loom) { 1 } else { 16 };
 
@@ -514,8 +515,8 @@ impl<H: Host> Locked<'_, '_, H> {
             g.records.get_mut(id).mapped = (mapped - take) as u32;
             allowance.took(take);
             // Before the pages can be freed, or the addresses used again, no
-            // core may still reach them.
-            self.shootdown(d);
+            // core may still reach them: owed until `flush_shootdowns`.
+            g.unflushed[d] += take as u32;
         }
         if take < mapped {
             return false;
@@ -561,6 +562,8 @@ impl<H: Host> Locked<'_, '_, H> {
     /// generations. No lock of an IPC object is held by any caller: the
     /// notification's ranks above all that is.
     fn notify_unmapped(&mut self, notice: ObjectId, bits: u64) {
+        // Whoever is told may take the memory to be out of the domain's reach.
+        self.flush_shootdowns();
         let Some(&Object::Notification(slot)) = self.g.objects.get(notice) else {
             return;
         };

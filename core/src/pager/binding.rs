@@ -104,7 +104,7 @@ impl Binding {
         offset: usize,
         count: usize,
         access: Access,
-        shootdown: impl FnOnce(),
+        shootdown: impl FnOnce(usize),
     ) -> Result<(), Refusal> {
         self.map(index, page, offset, count, access, |source, start| {
             let object = objects.get(source.object).ok_or(Refusal::Gone)?;
@@ -174,7 +174,7 @@ impl Binding {
     pub fn unmap_step<A: crate::arch::Arch>(
         &mut self,
         space: &mut crate::space::AddressSpace<A>,
-        shootdown: impl FnOnce(),
+        shootdown: impl FnOnce(usize),
     ) -> Result<bool, Refusal> {
         self.unmap_within(space, 512, shootdown)
     }
@@ -183,7 +183,7 @@ impl Binding {
         &mut self,
         space: &mut crate::space::AddressSpace<A>,
         limit: usize,
-        shootdown: impl FnOnce(),
+        shootdown: impl FnOnce(usize),
     ) -> Result<bool, Refusal> {
         let (page, end) = self.cursor.ok_or(Refusal::Invalid)?;
         let address = |n: usize| {
@@ -340,10 +340,10 @@ mod tests {
             Err(Refusal::Occupied)
         );
         let mut shoots = 0;
-        assert!(!b.unmap_step(&mut space, || shoots += 1).unwrap());
+        assert!(!b.unmap_step(&mut space, |_| shoots += 1).unwrap());
         assert_eq!(b.finish_detach(), Err(Refusal::Occupied));
         assert!(b.lose_source(source(2).object));
-        assert!(b.unmap_step(&mut space, || shoots += 1).unwrap());
+        assert!(b.unmap_step(&mut space, |_| shoots += 1).unwrap());
         assert_eq!(shoots, 2);
         assert_eq!(b.finish_detach(), Ok(Some(endpoint(1))));
         assert_eq!(
@@ -352,7 +352,7 @@ mod tests {
         );
         assert_eq!(b.attach(changed, endpoint(2), 3), Ok(None));
         b.begin_unmap(0, 1).unwrap();
-        assert!(b.unmap_step(&mut space, || panic!("hole")).unwrap());
+        assert!(b.unmap_step(&mut space, |_| panic!("hole")).unwrap());
     }
     #[cfg(not(loom))]
     #[test]
@@ -387,7 +387,7 @@ mod tests {
                     0,
                     1,
                     Access::ReadOnly,
-                    || panic!("unexpected shootdown")
+                    |_| panic!("unexpected shootdown")
                 ),
                 Err(Refusal::NoMemory)
             );
@@ -405,7 +405,7 @@ mod tests {
                 1,
                 2,
                 Access::ReadOnly,
-                || panic!("unexpected shootdown")
+                |_| panic!("unexpected shootdown")
             ),
             Err(Refusal::SplitAt(1))
         );
@@ -419,7 +419,7 @@ mod tests {
                 offset,
                 1,
                 Access::Data,
-                || panic!("hole"),
+                |_| panic!("hole"),
             )
             .unwrap();
         }
@@ -428,7 +428,7 @@ mod tests {
         assert_eq!(pair, [41, 42]);
         let mut shoots = 0;
         // A downgrade spanning two tables needs just one shootdown.
-        b.map_pages(&mut space, &objects, 0, 511, 0, 2, Access::ReadOnly, || {
+        b.map_pages(&mut space, &objects, 0, 511, 0, 2, Access::ReadOnly, |_| {
             shoots += 1
         })
         .unwrap();
@@ -437,21 +437,21 @@ mod tests {
         assert_eq!(pair, [41, 41]);
         let old = space.entry(USER_BASE + 511 * PAGE);
         assert_eq!(
-            b.map_pages(&mut space, &objects, 0, 510, 0, 2, Access::Data, || panic!(
+            b.map_pages(&mut space, &objects, 0, 510, 0, 2, Access::Data, |_| panic!(
                 "refused"
             )),
             Err(Refusal::Invalid)
         );
         assert!(space.entry(USER_BASE + 510 * PAGE).is_none());
         assert_eq!(old, space.entry(USER_BASE + 511 * PAGE));
-        b.map_pages(&mut space, &objects, 0, 510, 1, 2, Access::ReadOnly, || {
+        b.map_pages(&mut space, &objects, 0, 510, 1, 2, Access::ReadOnly, |_| {
             shoots += 1
         })
         .unwrap();
         assert_eq!(shoots, 2);
         assert_eq!(b.present, 3);
         assert!(b.lose_source(held.id()));
-        assert!(b.unmap_step(&mut space, || {}).unwrap());
+        assert!(b.unmap_step(&mut space, |_| {}).unwrap());
         b.finish_detach().unwrap();
         objects.release(held);
         b.attach([Some(src), None], endpoint(2), 0).unwrap();
@@ -464,7 +464,7 @@ mod tests {
                 0,
                 1,
                 Access::ReadOnly,
-                || panic!("unexpected shootdown")
+                |_| panic!("unexpected shootdown")
             ),
             Err(Refusal::Gone)
         );

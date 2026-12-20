@@ -504,7 +504,8 @@ fn scale(boot: &Boot) -> Result<(), &'static str> {
         name: "scale",
         image: bytes,
         // As `scale`'s argument: the parent, with the image's length.
-        argument: (bytes.len() << 24) as u64,
+        // Its case field asks for the measurement cases.
+        argument: (bytes.len() << 24 | usize::from(!boot.image("bench").is_empty()) << 4) as u64,
         capabilities: &capabilities,
     };
     let mut ceiling = Ok(());

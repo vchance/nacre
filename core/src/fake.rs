@@ -102,6 +102,8 @@ struct HostLog {
     output: Vec<u8>,
     log: Vec<String>,
     unmapped: Vec<(usize, Option<usize>)>,
+    /// The sandbox frames free at each of those requests.
+    unmapped_free: Vec<usize>,
     started: Vec<usize>,
     deactivations: usize,
     /// What the scheduler asked to be woken for: (core, thread, epoch, time).
@@ -127,6 +129,7 @@ impl HostLog {
             output: Vec::new(),
             log: Vec::new(),
             unmapped: Vec::new(),
+            unmapped_free: Vec::new(),
             started: Vec::new(),
             deactivations: 0,
             deadlines: Vec::new(),
@@ -343,6 +346,11 @@ impl World {
     /// (domain, domain whose thread's system call was being handled).
     pub fn unmapped(&self) -> Vec<(usize, Option<usize>)> {
         HOST.with(|host| host.borrow().unmapped.clone())
+    }
+
+    /// The sandbox frames that were free at each request of `unmapped`.
+    pub fn free_at_unmaps(&self) -> Vec<usize> {
+        HOST.with(|host| host.borrow().unmapped_free.clone())
     }
 
     /// The domain indexes new domains started at.
@@ -695,8 +703,13 @@ impl Host for Fake {
         HOST.with(|host| host.borrow_mut().deactivations += 1);
     }
 
-    fn unmapped(domain: usize, current: Option<usize>) {
-        HOST.with(|host| host.borrow_mut().unmapped.push((domain, current)));
+    fn unmapped(domain: usize, current: Option<usize>, _pages: usize) {
+        let free = <Self as Arch>::frames().free_count();
+        HOST.with(|host| {
+            let mut host = host.borrow_mut();
+            host.unmapped.push((domain, current));
+            host.unmapped_free.push(free);
+        });
     }
 
     fn started(domain: usize) {

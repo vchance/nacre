@@ -146,6 +146,23 @@ fn nudge_core(core: usize) {
     }
 }
 
+/// Makes every other core running `domain` forget its translations, and counts
+/// it: `pages` is how many were unmapped, none for a change of I/O ports.
+fn shootdown(domain: usize, pages: usize) {
+    let core = arch::core_id();
+    per_core().metrics.shootdown_sent(core);
+    let from = arch::now_ns();
+    let interrupted = per_core().shootdown.shootdown(domain, core, kick_core);
+    let spent = arch::now_ns().saturating_sub(from);
+    per_core().metrics.shootdown_waited(core, interrupted, pages, spent);
+}
+
+/// The cores' counters, for the dumps of a kernel built to measure.
+#[cfg(feature = "bench")]
+pub fn core_metrics() -> &'static CoreMetrics<'static> {
+    &per_core().metrics
+}
+
 /// Queues thread `id` at `priority` on `core`, which alone runs it.
 fn push(core: usize, priority: u16, id: ThreadId) {
     per_core().queues.push_at(core, priority, id);
@@ -440,7 +457,15 @@ impl Cpu {
             arch::paging::deactivate();
             self.loaded = None;
         }
-        let stale = !bare && per_core().shootdown.enter(core, domain);
+        // Only in a kernel built to measure, and only while it asks: what an
+        // entry costs without its shootdown accounting. A return to the domain
+        // already loaded then records nothing, which is unsafe if anything is
+        // unmapped meanwhile.
+        #[cfg(feature = "bench")]
+        let skip = crate::bench::enter_off() && self.loaded == Some(domain);
+        #[cfg(not(feature = "bench"))]
+        let skip = false;
+        let stale = !bare && !skip && per_core().shootdown.enter(core, domain);
         if stale {
             per_core().metrics.shootdown_received(core);
         }
@@ -572,7 +597,11 @@ impl Cpu {
         let event = match trap {
             Some(Trap::Interrupt) => unreachable!("preemption is handled without the lock"),
             Some(Trap::Fault(fault)) => Event::Fault(fault),
-            Some(Trap::Syscall { number, args }) => Event::Syscall { number, args },
+            Some(Trap::Syscall { number, args }) => {
+                #[cfg(feature = "bench")]
+                let (number, args) = crate::bench::call(scheduler, number, args);
+                Event::Syscall { number, args }
+            }
             None => Event::Work,
         };
         Handled {
@@ -807,10 +836,8 @@ impl Host for Hw {
         arch::paging::deactivate();
     }
 
-    fn unmapped(domain: usize, _current: Option<usize>) {
-        let core = arch::core_id();
-        per_core().metrics.shootdown_sent(core);
-        per_core().shootdown.shootdown(domain, core, kick_core);
+    fn unmapped(domain: usize, _current: Option<usize>, pages: usize) {
+        shootdown(domain, pages);
     }
 
     fn started(domain: usize) {
@@ -874,9 +901,7 @@ impl Host for Hw {
         arch::set_ports(domain, ranges);
         // As for pages: every core running the domain leaves it, and loads its
         // ports again before it goes back (it sees the flush this asks for).
-        let core = arch::core_id();
-        per_core().metrics.shootdown_sent(core);
-        per_core().shootdown.shootdown(domain, core, kick_core);
+        shootdown(domain, 0);
     }
 
     fn deadline(core: usize, thread: ThreadId, epoch: u64, deadline: u64) {

@@ -434,7 +434,7 @@ fn the_last_capability_to_device_memory_with_many_mappings_goes_in_steps() {
         holds += 1;
         let gone = left - used(&w);
         assert!(gone <= UNMAP_BATCH, "a hold removed {gone} mappings");
-        assert_eq!(w.rig.world.unmapped().len() - shot, gone);
+        assert_eq!(w.rig.world.unmapped().len() - shot, usize::from(gone != 0));
         if outcome != Outcome::Blocked {
             assert_eq!(outcome, Outcome::Reply(OK));
             break;

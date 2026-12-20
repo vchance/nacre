@@ -157,7 +157,7 @@ impl<H: Host> Locked<'_, '_, H> {
         let mut state = self.g.state(id).take().ok_or(status::GONE)?;
         let current = self.current;
         let domain = self.g.domains[target].as_mut().unwrap();
-        let shoot = || H::unmapped(target, current);
+        let shoot = |pages| H::unmapped(target, current, pages);
         let result = if number == call::REGION_MAP {
             access(mode).and_then(|kind| {
                 let before = domain.space.table_count();
@@ -192,8 +192,8 @@ impl<H: Host> Locked<'_, '_, H> {
         } else {
             let range = (page as usize, source as usize);
             let before = domain.space.table_count();
-            let shoot = || {
-                H::unmapped(target, current);
+            let shoot = |pages| {
+                H::unmapped(target, current, pages);
                 // Tables are about to be freed: not while this core has them.
                 if current == Some(target) {
                     H::deactivate_paging();
@@ -370,8 +370,8 @@ impl<H: Host> Locked<'_, '_, H> {
             let before = space.table_count();
             let done = state
                 .binding
-                .unmap_within(space, allowance.left(), || {
-                    H::unmapped(d, current);
+                .unmap_within(space, allowance.left(), |pages| {
+                    H::unmapped(d, current, pages);
                     // As `REGION_UNMAP` does.
                     if current == Some(d) {
                         H::deactivate_paging();

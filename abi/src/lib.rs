@@ -569,6 +569,18 @@ pub mod call {
     pub const REGION_UNMAP: u64 = 64;
 }
 
+/// Not part of the ABI: the one call that only a kernel built to measure (its
+/// `bench` feature) answers. Its first argument says what is asked.
+pub mod bench {
+    pub const CALL: u64 = 0xbe4c_0000;
+    /// Print the lock and shootdown totals so far.
+    pub const MARK: u64 = 0;
+    /// (on): switch off the shootdown accounting on returns to a loaded domain.
+    pub const ENTER_OFF: u64 = 1;
+    /// (pages): time TLB invalidations of that many pages (AArch64).
+    pub const TLBI: u64 = 2;
+}
+
 /// PCI functions and DMA: `call::PCI_INFO` to `call::DMA_PHYSICAL`
 /// (`docs/iommu.md`).
 pub mod dma {

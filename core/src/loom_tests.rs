@@ -1181,7 +1181,7 @@ impl Host for LoomHost {
         fn output(_: &[u8]) {}
         fn log(_: core::fmt::Arguments) {}
         fn deactivate_paging() {}
-        fn unmapped(_: usize, _: Option<usize>) {}
+        fn unmapped(_: usize, _: Option<usize>, _: usize) {}
         fn started(_: usize) {}
         fn now() -> u64 {
             now()

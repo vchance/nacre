@@ -31,8 +31,12 @@ mod programs {
     pub const ROOT: &[u8] = program!("root");
     /// The one program of a kernel built to measure (docs/locking.md): the
     /// root task runs it alone.
-    #[cfg(feature = "scale")]
+    #[cfg(all(feature = "scale", not(feature = "bench")))]
     pub const IMAGES: [(&str, &[u8]); 1] = [("scale", program!("scale"))];
+    /// The second entry is no program: it tells the root task to have `scale`
+    /// measure.
+    #[cfg(feature = "bench")]
+    pub const IMAGES: [(&str, &[u8]); 2] = [("scale", program!("scale")), ("bench", b"1")];
     /// The virtio-blk driver and the storage manager (docs/storage.md). The
     /// test kernel's seventeen images stay as they are.
     #[cfg(all(feature = "block", not(any(feature = "shell", feature = "scale"))))]

@@ -461,6 +461,26 @@ fn a_child_keeps_its_memory_when_its_parent_exits() {
     assert_eq!(&out, b"stay");
 }
 
+/// However many mappings a hold removes from a domain, it makes one
+/// shootdown, and makes it before it frees what they mapped.
+#[test]
+fn a_hold_shoots_a_domain_down_once_and_before_it_frees() {
+    let mut t = parent();
+    let p = t.p;
+    let memory = t.allocate(1);
+    for n in 0..3 {
+        t.rig.ok(p, call::MAP, [memory, DATA + n * 4096, 0, 0]);
+    }
+    let shots = t.rig.world.unmapped().len();
+    let free = t.rig.world.free_count();
+    // The only capability: the mappings go, and then the memory.
+    t.rig.ok(p, call::DELETE, [memory, 0, 0, 0]);
+    assert_eq!(t.rig.world.unmapped().len(), shots + 1);
+    assert_eq!(t.rig.world.free_count(), free + 1);
+    assert_eq!(t.rig.world.free_at_unmaps().last(), Some(&free), "freed before the shootdown");
+    t.rig.check();
+}
+
 /// There is no unmap call: the loader copies through a derived capability and
 /// deletes it, which must unmap and free the address.
 #[test]

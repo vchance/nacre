@@ -167,8 +167,9 @@ pub trait Host: Arch + crate::dma::DmaHost {
     fn deactivate_paging();
     /// Pages were just unmapped from `domain`: makes sure no core can still
     /// reach them. `current` is the domain whose thread's system call is being
-    /// handled, on this core. See `Shootdown`.
-    fn unmapped(domain: usize, current: Option<usize>);
+    /// handled, on this core. `pages` is how many were unmapped, for counting.
+    /// See `Shootdown`.
+    fn unmapped(domain: usize, current: Option<usize>, pages: usize);
     /// A new domain starts at `domain`: forgets what the last one there left.
     fn started(domain: usize);
     /// The monotonic clock, in nanoseconds. It never goes back, and every core
@@ -770,6 +771,10 @@ pub struct Global<H: Host> {
     /// Per domain slot: how many domains have used it, counting the one there.
     /// A domain capability names the slot and this number.
     domain_generation: [u64; MAX_DOMAINS],
+    /// Per domain slot: pages unmapped by this hold whose translations other
+    /// cores may still use; the shootdown is owed (`flush_shootdowns`). All
+    /// zero between holds.
+    unflushed: [u32; MAX_DOMAINS],
     /// How many cores take work, for spreading new domains.
     cores: usize,
     /// The core the next thread started by `THREAD_START` goes to.
@@ -945,6 +950,7 @@ macro_rules! scheduler_body {
                 records: Records::new(),
                 heads: [[None; 2]; PLACES],
                 domain_generation: [0; MAX_DOMAINS],
+                unflushed: [0; MAX_DOMAINS],
                 cores: 1,
                 next_core: 0,
                 limits: crate::admit::Limits {
@@ -2481,6 +2487,9 @@ impl<H: Host> Scheduler<H> {
             // An answer to a fault: it ends a thread or a domain, so it takes
             // the global lock, and is not given to the thread, so nothing it
             // carries moves.
+            if self.thread(caller).pager.is_some() {
+                held.tag(metrics::LOCK_PAGER_REPLY);
+            }
             let mut locked = held.slow()?;
             self.threads.release_hold(caller);
             reply.clear();
@@ -2777,6 +2786,13 @@ impl<'a, H: Host> Held<'a, H> {
         }
     }
 
+    /// Counts the hold of the global lock, if there is one, as `kind`.
+    fn tag(&mut self, kind: usize) {
+        if let Held::Slow(lock) = self {
+            lock._timed.kind = kind;
+        }
+    }
+
     /// The global state, if the call holds it; else the call is to be made
     /// again with it, and must not have changed anything.
     fn slow(&mut self) -> Result<Locked<'_, 'a, H>, u64> {
@@ -2815,6 +2831,14 @@ impl<H: Host> Drop for Timed<'_, H> {
     fn drop(&mut self) {
         let held = H::now().saturating_sub(self.since);
         self.metrics.global_lock(self.core, self.kind, self.waited, held);
+    }
+}
+
+impl<H: Host> Drop for SlowLock<'_, H> {
+    /// What the hold unmapped is out of every core's reach before the lock
+    /// goes: the fields, the lock among them, are dropped after this.
+    fn drop(&mut self) {
+        self.view().flush_shootdowns();
     }
 }
 
@@ -2887,10 +2911,17 @@ impl<H: Host> Locked<'_, '_, H> {
         self.g.domains[d].as_mut().expect("no such domain")
     }
 
-    /// Makes sure no core can still reach pages just unmapped from domain
-    /// `d`; see `Shootdown`.
-    fn shootdown(&self, d: usize) {
-        H::unmapped(d, self.current);
+    /// Makes the shootdowns this hold owes, one a domain however many
+    /// mappings it removed from it (`docs/locking.md` 3.6). To be called before
+    /// anything that lets go of what was unmapped: a frame freed, a notice
+    /// that a mapping has gone, or the lock.
+    fn flush_shootdowns(&mut self) {
+        for d in 0..MAX_DOMAINS {
+            let pages = core::mem::take(&mut self.g.unflushed[d]);
+            if pages != 0 {
+                H::unmapped(d, self.current, pages as usize);
+            }
+        }
     }
 
     /// The capability in `slot`, if it names the right kind of object and has
@@ -4429,6 +4460,11 @@ impl<H: Host> Locked<'_, '_, H> {
     /// a waiter holds a capability to it, so the last one is deleted only
     /// after the waiter has left. Its slot, if it has one, is free again.
     fn release(&mut self, object: ObjectId) {
+        // The last reference frees the object, and what it frees may be memory
+        // just unmapped: no core may still reach it.
+        if self.g.objects.references(object) == 1 {
+            self.flush_shootdowns();
+        }
         let ipc = self.g.objects.get(object).map(Object::ipc);
         let bound = self.g.objects.get(object).and_then(Object::bound_thread);
         let admitted = self.admission_of(object);

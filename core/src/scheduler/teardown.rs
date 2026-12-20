@@ -156,7 +156,12 @@ impl<H: Host> Scheduler<H> {
             }
             return self.allocate_again(t, reclaim);
         }
-        let mut slow = self.lock_slow_for(Some(t), metrics::LOCK_WORK);
+        // The second hold of a `REGION_MAP` is counted with the first.
+        let kind = match work {
+            Some(Work::RegionMap(_)) => metrics::bucket(abi::call::REGION_MAP),
+            _ => metrics::LOCK_WORK,
+        };
+        let mut slow = self.lock_slow_for(Some(t), kind);
         let mut locked = slow.view();
         let flow = locked.advance(t);
         locked.settle();

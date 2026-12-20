@@ -124,7 +124,7 @@ fn deleting_a_capability_with_many_mappings_takes_bounded_steps() {
     let shot = rig.world.unmapped().len();
     assert_eq!(rig.call(p, call::DELETE, [through, 0, 0, 0]), Outcome::Blocked);
     assert_eq!(made(&rig, d).len(), n + 1 - UNMAP_BATCH, "one hold's worth is gone");
-    assert_eq!(rig.world.unmapped().len(), shot + UNMAP_BATCH);
+    assert_eq!(rig.world.unmapped().len(), shot + 1, "one shootdown a hold");
     rig.check();
     // It is being deleted: still in its slot, of no use to anyone.
     assert!(rig.object_in(p, through).is_some());
@@ -156,7 +156,7 @@ fn deleting_a_capability_with_many_mappings_takes_bounded_steps() {
             holds += 1;
             let gone = mapped - made(&rig, d).len();
             assert!(gone <= UNMAP_BATCH, "a hold removed {gone} mappings");
-            assert_eq!(rig.world.unmapped().len() - shot, gone, "a shootdown a mapping");
+            assert_eq!(rig.world.unmapped().len() - shot, usize::from(gone != 0), "one shootdown a hold");
             if outcome != Outcome::Blocked {
                 answered[k] = Some(outcome);
             }
@@ -330,7 +330,7 @@ fn a_domain_with_many_mappings_ends_in_bounded_steps() {
     // what is mapped through it, is being deleted until the steps get to it.
     let shot = rig.world.unmapped().len();
     assert_eq!(rig.call(c, call::EXIT, [0; 4]), Outcome::Ended);
-    assert_eq!(rig.world.unmapped().len() - shot, UNMAP_BATCH);
+    assert_eq!(rig.world.unmapped().len() - shot, 1);
     assert_eq!(made(&rig, e).len(), 2 * n - UNMAP_BATCH);
     assert!(rig.scheduler.capability_of(e, 3).is_some());
     rig.check();
@@ -341,7 +341,7 @@ fn a_domain_with_many_mappings_ends_in_bounded_steps() {
         let outcome = rig.step(u);
         steps += 1;
         let gone = mapped - made(&rig, e).len();
-        assert!(gone <= UNMAP_BATCH && rig.world.unmapped().len() - shot == gone);
+        assert!(gone <= UNMAP_BATCH && rig.world.unmapped().len() - shot == usize::from(gone != 0));
         if outcome == Outcome::Ended {
             break;
         }

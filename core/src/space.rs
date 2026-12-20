@@ -305,7 +305,7 @@ impl<A: Arch> AddressSpace<A> {
         count: usize,
         kind: Kind,
         frame: impl Fn(usize) -> usize,
-        shootdown: impl FnOnce(),
+        shootdown: impl FnOnce(usize),
     ) -> Result<usize, crate::pager::Refusal> {
         use crate::pager::Refusal;
         if !(1..=512).contains(&count) || start < USER_BASE || start % PAGE != 0
@@ -387,7 +387,7 @@ impl<A: Arch> AddressSpace<A> {
                 }
             }
             self.publish();
-            shootdown();
+            shootdown(replaced);
         }
         // All cleaned and one invalidation, before any entry can be run.
         if kind == Kind::Code {
@@ -485,7 +485,7 @@ impl<A: Arch> AddressSpace<A> {
         &mut self,
         start: usize,
         end: usize,
-        shootdown: impl FnOnce(),
+        shootdown: impl FnOnce(usize),
     ) -> Option<RegionUnmap> {
         self.region_unmap_within(start, end, 512, shootdown)
     }
@@ -495,7 +495,7 @@ impl<A: Arch> AddressSpace<A> {
         start: usize,
         end: usize,
         limit: usize,
-        shootdown: impl FnOnce(),
+        shootdown: impl FnOnce(usize),
     ) -> Option<RegionUnmap> {
         let limit = limit.min(512);
         if start < USER_BASE || start >= end || end > USER_END || (start | end) % PAGE != 0 {
@@ -568,7 +568,7 @@ impl<A: Arch> AddressSpace<A> {
         }
         if pages != 0 {
             self.publish();
-            shootdown();
+            shootdown(pages);
         }
         // No core can reach them now.
         for &(_, _, address) in &emptied[..empties] {
@@ -765,15 +765,15 @@ mod tests {
             (start, USER_END + PAGE),
             (0, end),
         ] {
-            assert_eq!(space.region_unmap_step(a, b, || {}), None);
+            assert_eq!(space.region_unmap_step(a, b, |_| {}), None);
         }
-        let first = space.region_unmap_step(start, end, || {}).unwrap();
+        let first = space.region_unmap_step(start, end, |_| {}).unwrap();
         assert_eq!(first.pages, 512);
         assert!(first.needs_shootdown());
         assert_eq!(first.next, end - PAGE);
         assert_eq!(space.lookup(first.next - PAGE), None);
         assert!(space.lookup(first.next).is_some());
-        let last = space.region_unmap_step(first.next, end, || {}).unwrap();
+        let last = space.region_unmap_step(first.next, end, |_| {}).unwrap();
         assert_eq!(
             last,
             RegionUnmap {
@@ -799,13 +799,13 @@ mod tests {
         space.map_shared(stop, PAGE, Kind::Data).unwrap();
         let tables = space.table_count();
         let end = stop + PAGE;
-        let first = space.region_unmap_step(USER_BASE, end, || {}).unwrap();
+        let first = space.region_unmap_step(USER_BASE, end, |_| {}).unwrap();
         assert_eq!(first.next, stop);
         assert!(!first.needs_shootdown());
         assert!(space.lookup(stop).is_some());
         assert!(
             space
-                .region_unmap_step(stop, end, || {})
+                .region_unmap_step(stop, end, |_| {})
                 .unwrap()
                 .needs_shootdown()
         );
@@ -830,7 +830,7 @@ mod tests {
         let mut shoots = 0;
         while next < end {
             next = space
-                .region_unmap_within(next, end, 5, || shoots += 1)
+                .region_unmap_within(next, end, 5, |_| shoots += 1)
                 .unwrap()
                 .next;
         }
@@ -838,7 +838,7 @@ mod tests {
         assert_eq!(shoots, 104);
         assert!(space.entry(USER_BASE + 600 * PAGE).is_some());
         let last = USER_BASE + 600 * PAGE;
-        let _ = space.region_unmap_step(last, last + PAGE, || {});
+        let _ = space.region_unmap_step(last, last + PAGE, |_| {});
         assert_eq!(space.table_count(), 3);
         assert_eq!(space.region_empty(USER_BASE, USER_BASE + 4096 * PAGE), Some(true));
     }
@@ -866,9 +866,9 @@ mod tests {
             next: end,
             pages: 0,
         };
-        assert_eq!(space.region_unmap_step(start, end, || {}), Some(empty));
+        assert_eq!(space.region_unmap_step(start, end, |_| {}), Some(empty));
         space.map_shared(end - PAGE, PAGE, Kind::Data).unwrap();
-        let step = space.region_unmap_step(start, end, || {}).unwrap();
+        let step = space.region_unmap_step(start, end, |_| {}).unwrap();
         assert_eq!(
             step,
             RegionUnmap {
@@ -876,6 +876,6 @@ mod tests {
                 pages: 1
             }
         );
-        assert_eq!(space.region_unmap_step(start, end, || {}), Some(empty));
+        assert_eq!(space.region_unmap_step(start, end, |_| {}), Some(empty));
     }
 }
