@@ -176,7 +176,7 @@ impl<H: Host> Locked<'_, '_, H> {
             thread.pager = Some(region.object);
             thread.pager_deadline = delivery.deadline.unwrap_or(NEVER);
         }
-        self.g.faulted |= 1 << t;
+        s.faulted.fetch_or(1 << t, Relaxed);
         self.link_waiter(t, region.object);
         self.deliver_pager(t, delivery.endpoint, delivery.words);
         Route::Pager
@@ -186,10 +186,8 @@ impl<H: Host> Locked<'_, '_, H> {
     /// its deadline.
     fn deliver_pager(&mut self, t: usize, endpoint: Capability, words: [u64; 4]) {
         let s = self.s;
-        if self.deliver(t, endpoint, words, abi::fault::kind::REGION) {
-            let deadline = s.thread(t).pager_deadline;
-            s.set_deadline(t, s.threads.epoch(t), deadline);
-        } else {
+        let deadline = s.thread(t).pager_deadline;
+        if !self.deliver(t, endpoint, words, abi::fault::kind::REGION, deadline) {
             self.g.pending[t] = Some(Pending::PagerFailed(pager::GONE));
         }
     }
@@ -315,7 +313,7 @@ impl<H: Host> Locked<'_, '_, H> {
             thread.timed = false;
         }
         if self.recovered(t, &report) {
-            self.g.faulted &= !(1 << t);
+            s.faulted.fetch_and(!(1 << t), Relaxed);
             let mut thread = s.thread(t);
             thread.fault = None;
             s.run_again(t, &mut thread);
@@ -339,10 +337,10 @@ impl<H: Host> Locked<'_, '_, H> {
         };
         let default = self.g.domains[d].as_ref().and_then(|d| d.handler);
         s.thread(t).fault = Some(report);
-        self.g.faulted |= 1 << t;
+        s.faulted.fetch_or(1 << t, Relaxed);
         let cause = s.thread(t).fault_cause;
         for handler in [own, default].into_iter().flatten() {
-            if self.deliver(t, handler, report.words(), cause) {
+            if self.deliver(t, handler, report.words(), cause, NEVER) {
                 if fault.is_some() {
                     s.metrics.fault_delivered(d);
                 }
@@ -350,7 +348,7 @@ impl<H: Host> Locked<'_, '_, H> {
             }
         }
         s.thread(t).fault = None;
-        self.g.faulted &= !(1 << t);
+        s.faulted.fetch_and(!(1 << t), Relaxed);
         s.metrics.fault_unhandled(d);
         match fault {
             // The line a program without a handler has always left.
@@ -366,7 +364,19 @@ impl<H: Host> Locked<'_, '_, H> {
     /// Sends thread `t`'s fault through `handler`, to a receiver that waits or
     /// onto the endpoint's queue. False if it counts as no handler: the
     /// endpoint is closed, or nothing could ever answer.
-    fn deliver(&mut self, t: usize, handler: Capability, words: [u64; 4], label: u64) -> bool {
+    ///
+    /// `deadline` (`NEVER` for none) is armed with the epoch of the wait this
+    /// starts, under the endpoint's lock and before a receiver is woken, so
+    /// that no answer can end the wait first and leave a timer behind
+    /// (`docs/design-fault-locking.md` section 3.2).
+    fn deliver(
+        &mut self,
+        t: usize,
+        handler: Capability,
+        words: [u64; 4],
+        label: u64,
+        deadline: u64,
+    ) -> bool {
         let s = self.s;
         {
             let endpoint = s.endpoint(handler.slot);
@@ -400,6 +410,9 @@ impl<H: Host> Locked<'_, '_, H> {
                 core::mem::take(&mut thread.flags)
             };
             reply.bind(t, Window::NONE);
+            let epoch = s.threads.begin_hold(t, armed.slot);
+            s.thread(t).state = State::Calling(armed.object);
+            s.set_deadline(t, epoch, deadline);
             let [w0, w1, w2, w3] = words;
             s.wake(
                 receiver,
@@ -414,8 +427,6 @@ impl<H: Host> Locked<'_, '_, H> {
                     w3,
                 ],
             );
-            s.threads.begin_hold(t, armed.slot);
-            s.thread(t).state = State::Calling(armed.object);
         } else {
             let parcel = Parcel {
                 info: info::FAULT | label,
@@ -425,8 +436,9 @@ impl<H: Host> Locked<'_, '_, H> {
                 call: true,
                 ..Parcel::EMPTY
             };
-            endpoint.queue_sender(&s.threads, t, parcel);
+            let epoch = endpoint.queue_sender(&s.threads, t, parcel);
             s.thread(t).state = State::Sending(handler.object);
+            s.set_deadline(t, epoch, deadline);
         }
         true
     }
@@ -437,7 +449,7 @@ impl<H: Host> Locked<'_, '_, H> {
         let mut good = 0;
         loop {
             let before = good;
-            for t in bits(self.g.faulted & !good) {
+            for t in bits(s.faulted.load(Relaxed) & !good) {
                 let Some(wait) = s.threads.wait(t) else {
                     continue;
                 };
@@ -479,7 +491,7 @@ impl<H: Host> Locked<'_, '_, H> {
                     continue;
                 }
                 threads += 1;
-                if self.g.faulted & !good & 1 << t == 0 {
+                if self.s.faulted.load(Relaxed) & !good & 1 << t == 0 {
                     return true;
                 }
             }
@@ -539,14 +551,14 @@ impl<H: Host> Locked<'_, '_, H> {
                 }
                 s.threads.wait(t).filter(|wait| wait.on == Queued::Senders)
             };
-            let doubtful = bits(self.g.faulted).any(|t| {
+            let doubtful = bits(s.faulted.load(Relaxed)).any(|t| {
                 queued(t).is_some_and(|wait| !self.answerable(wait.slot, Kind::Endpoint, 0))
             });
             if !doubtful {
                 return;
             }
             let good = self.hopeful();
-            let lost = bits(self.g.faulted & !good).find(|&t| queued(t).is_some());
+            let lost = bits(s.faulted.load(Relaxed) & !good).find(|&t| queued(t).is_some());
             let Some(t) = lost else {
                 return;
             };
@@ -598,7 +610,7 @@ impl<H: Host> Locked<'_, '_, H> {
                 pager::Outcome::Retry => {
                     thread.pager = None;
                     thread.fault = None;
-                    self.g.faulted &= !(1 << t);
+                    s.faulted.fetch_and(!(1 << t), Relaxed);
                     s.run_again(t, &mut thread);
                 }
                 pager::Outcome::Deliver(cause) | pager::Outcome::Recover(cause) => {
@@ -611,7 +623,7 @@ impl<H: Host> Locked<'_, '_, H> {
             Verdict::Resume(address) => {
                 let mut thread = s.thread(t);
                 thread.fault = None;
-                self.g.faulted &= !(1 << t);
+                s.faulted.fetch_and(!(1 << t), Relaxed);
                 s.metrics.fault_resumed(thread.domain);
                 if address != 0 {
                     let context = thread.context.as_mut().expect("a faulted thread has one");
@@ -686,7 +698,7 @@ impl<H: Host> Locked<'_, '_, H> {
         let s = self.s;
         self.g.tree.remove(place);
         self.g.unlink_handler(place, handler.slot);
-        for t in bits(self.g.faulted) {
+        for t in bits(s.faulted.load(Relaxed)) {
             let queued = s
                 .threads
                 .wait(t)

@@ -128,20 +128,22 @@ impl<H: Host> Locked<'_, '_, H> {
                 matches!(o, Object::Region { .. })
             })?
             .object;
-        let record = self
-            .g
-            .objects
-            .get(id)
-            .and_then(Object::mapped)
-            .ok_or(status::GONE)?;
-        let record = *self.g.records.get(record);
-        let target = usize::from(record.domain);
+        // `mapped` is there for as long as the region is.
+        let (target, start) = match self.g.objects.get(id) {
+            Some(&Object::Region {
+                mapped: Some(_),
+                domain,
+                start,
+                ..
+            }) => (usize::from(domain), start),
+            _ => return Err(status::GONE),
+        };
         if self.domain(target).ending {
             return Err(status::GONE);
         }
         let region = self
             .g
-            .pager_region(target, record.address)
+            .pager_region(target, start)
             .ok_or(status::GONE)?;
         if number == call::REGION_ATTACH {
             return Ok(Some(self.attach_region(
@@ -159,10 +161,14 @@ impl<H: Host> Locked<'_, '_, H> {
         let shoot = |pages| H::unmapped(target, current, pages);
         let result = if number == call::REGION_MAP {
             access(mode).and_then(|kind| {
+                // The tables the run lacks are paid for before any is taken,
+                // and what is not used is given back: another call may spend
+                // the budget meanwhile once this one is made in a shared
+                // section.
+                let need = region.lacking_tables(&domain.space, page as usize, count as usize);
+                let reserved = self.g.objects.charge_up_to(domain.budget, need);
                 let before = domain.space.table_count();
-                domain
-                    .space
-                    .set_limit(before + self.g.objects.left(domain.budget));
+                domain.space.set_limit(before + reserved);
                 let result = state.binding.map_pages(
                     &mut domain.space,
                     &self.g.objects,
@@ -183,7 +189,7 @@ impl<H: Host> Locked<'_, '_, H> {
                     result
                 };
                 let used = domain.space.table_count() - before;
-                assert!(self.g.objects.charge(domain.budget, used));
+                self.g.objects.refund(domain.budget, reserved - used);
                 domain.charged += used;
                 result.map_err(status_for)?;
                 Ok((!split).then_some(DONE))
@@ -460,6 +466,8 @@ impl<H: Host> Locked<'_, '_, H> {
             .create_charged(budget, 0, |_| {
                 Some(Object::Region {
                     mapped: None,
+                    domain: d as u8,
+                    start,
                     attachment: None,
                     waiters: None,
                 })

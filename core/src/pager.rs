@@ -296,6 +296,20 @@ impl Region {
         }
     }
 
+    /// How many page tables a run of `count` pages from page `page` of the
+    /// region lacks; none for a run that `map_start` refuses.
+    pub(crate) fn lacking_tables<A: Arch>(
+        &self,
+        space: &AddressSpace<A>,
+        page: usize,
+        count: usize,
+    ) -> usize {
+        if count == 0 || count > 512 || page.checked_add(count).is_none_or(|end| end > self.pages) {
+            return 0;
+        }
+        space.lacking_tables(self.start + page * PAGE, count)
+    }
+
     /// Validate both ranges before touching any page table. The caller
     /// checks the old entry permissions separately on replacement.
     pub fn map_start(

@@ -830,8 +830,6 @@ pub struct Global<H: Host> {
     /// Per handler place (from `TABLE_PLACES` on): the next and the previous
     /// on its ring.
     ring_links: [[u16; 2]; PLACES - TABLE_PLACES],
-    /// The threads waiting for a fault handler, a bit each.
-    faulted: u64,
     /// Per thread: what is to be done about its fault once the call that
     /// found it has let go of every object's lock (`Locked::settle`). Empty
     /// whenever the global lock is free.
@@ -1000,6 +998,11 @@ pub struct Scheduler<H: Host> {
     /// `ALLOCATE`, a bit each. Written
     /// under the global lock; a core reads its own thread's bit.
     working: AtomicU64,
+    /// The threads waiting for a fault handler, a bit each. A bit is set under
+    /// the world lock (and, in a shared section, the domain's memory lock, so
+    /// that two threads of one domain cannot both pass the last-thread test of
+    /// a shared fault); a pager's retry clears it on the IPC path.
+    faulted: AtomicU64,
     /// What is counted about threads, domains and calls: see `metrics`. The
     /// calls that took the global lock, and the `CALL`s and `REPLY_RECEIVE`s
     /// handed straight to a partner on the same core (section 4.11), are
@@ -1047,7 +1050,6 @@ macro_rules! scheduler_body {
                 pager_places: [None; PAGER_PLACES],
                 rings: [[NO_PLACE; 2]; ENDPOINTS],
                 ring_links: [[NO_PLACE; 2]; PLACES - TABLE_PLACES],
-                faulted: 0,
                 pending: [None; MAX_THREADS],
                 orphans: false,
                 table_step: TABLE_STEP,
@@ -1079,6 +1081,7 @@ macro_rules! scheduler_body {
             console: SpinLock::new(()),
             ending_all: AtomicBool::new(false),
             working: AtomicU64::new(0),
+            faulted: AtomicU64::new(0),
             metrics: Metrics::new(),
             entropy: crate::entropy::Entropy::new(),
             wall_clock: crate::wallclock::WallClock::new(),
@@ -1311,7 +1314,7 @@ impl<H: Host> Scheduler<H> {
         locked.g.pager_places.fill(None);
         locked.g.rings.fill([NO_PLACE; 2]);
         locked.g.ring_links.fill([NO_PLACE; 2]);
-        locked.g.faulted = 0;
+        self.faulted.store(0, Relaxed);
         locked.g.pending.fill(None);
         locked.g.orphans = false;
         // Frees the frames of what was being made.
@@ -2684,7 +2687,7 @@ impl<H: Host> Scheduler<H> {
                     thread.dying,
                 )
             };
-            assert_eq!(locked.g.faulted & 1 << i != 0, alive && fault, "thread {i}");
+            assert_eq!(self.faulted.load(Relaxed) & 1 << i != 0, alive && fault, "thread {i}");
             // One cancelled while its core was zeroing outlives its thread
             // only until that core takes the lock. A thread between two steps
             // owes one.
@@ -3800,7 +3803,7 @@ impl<H: Host> Locked<'_, '_, H> {
         // freeing stays being freed, for whoever comes next (`mapping`).
         self.forget_mapping(work);
         s.working.fetch_and(!(1 << t), Relaxed);
-        self.g.faulted &= !(1 << t);
+        self.s.faulted.fetch_and(!(1 << t), Relaxed);
         self.g.pending[t] = None;
         if let Some(handler) = handler {
             self.drop_handler(thread_handler_place(t), handler);

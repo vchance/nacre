@@ -431,21 +431,14 @@ impl<A: Arch> AddressSpace<A> {
         Ok(count - replaced)
     }
 
-    /// Link up to three of the tables a region run of `count` pages at `start`
-    /// still lacks, empty. For a run that lacks more than `map_region` may
-    /// link in one hold: what is left the next hold can. Nothing is linked if
-    /// the limit cannot pay for all of them.
-    pub(crate) fn link_region_tables(
-        &mut self,
-        start: usize,
-        count: usize,
-    ) -> Result<(), crate::pager::Refusal> {
-        use crate::pager::Refusal;
+    /// How many tables a run of 1 to 512 pages of program memory from `start`
+    /// still lacks: at most six.
+    pub(crate) fn lacking_tables(&self, start: usize, count: usize) -> usize {
+        debug_assert!((1..=512).contains(&count));
         let last = start + (count - 1) * PAGE;
         // The two ends: a run of at most one leaf span has no table between.
-        let ends = [start, last];
         let mut missing = 0;
-        for (n, address) in ends.into_iter().enumerate() {
+        for (n, address) in [start, last].into_iter().enumerate() {
             let mut current = Some(self.root);
             for depth in 0..3 {
                 current = current.and_then(|at| {
@@ -459,6 +452,21 @@ impl<A: Arch> AddressSpace<A> {
                 }
             }
         }
+        missing
+    }
+
+    /// Link up to three of the tables a region run of `count` pages at `start`
+    /// still lacks, empty. For a run that lacks more than `map_region` may
+    /// link in one hold: what is left the next hold can. Nothing is linked if
+    /// the limit cannot pay for all of them.
+    pub(crate) fn link_region_tables(
+        &mut self,
+        start: usize,
+        count: usize,
+    ) -> Result<(), crate::pager::Refusal> {
+        use crate::pager::Refusal;
+        let ends = [start, start + (count - 1) * PAGE];
+        let missing = self.lacking_tables(start, count);
         if missing > self.limit.saturating_sub(self.tables) {
             return Err(Refusal::NoMemory);
         }
