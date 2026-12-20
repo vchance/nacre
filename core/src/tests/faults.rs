@@ -917,6 +917,31 @@ fn pager_reattach_delivers_waiting_faults_again_with_their_deadline() {
     }
 }
 
+/// A fault waits on core 1; its pager is attached again by a call on core 0,
+/// which delivers the fault again with what is left of its deadline. The
+/// deadline goes on core 0's queue: only a core itself adds to its queue
+/// (`Timers::insert`), as it reads its earliest deadline only on its way back
+/// to a program or to sleep, and would miss one another core added.
+#[test]
+fn pager_reattach_arms_the_deadline_on_the_core_that_redelivers() {
+    let (mut s, thread, region, source, _) = pager_parts(100);
+    s.rig.core = 1;
+    assert_eq!(s.write_fault(thread.t, CLIENT_ADDRESS), Outcome::Blocked);
+    s.rig.core = 0;
+    let asked = s.rig.world.deadlines().len();
+    let endpoint = s.rig.ok(s.s, call::CREATE, [B, abi::kind::ENDPOINT, 0, 0])[1];
+    let args = [region, source, NO_SLOT, endpoint, 456, 0, 0, 0];
+    assert_eq!(s.rig.call8(s.s, call::REGION_ATTACH, args), Outcome::Reply(OK));
+    let deadlines = s.rig.world.deadlines();
+    let armed: Vec<_> = deadlines[asked..]
+        .iter()
+        .filter(|entry| entry.1.slot == thread.t)
+        .map(|entry| entry.0)
+        .collect();
+    assert_eq!(armed, [0], "armed once, on the core that made the call");
+    s.rig.check();
+}
+
 #[test]
 fn pager_every_fault_in_flight_moves_with_the_pager_and_fails_with_it() {
     let (mut s, first, region, source, child) = pager_parts(NEVER);

@@ -297,6 +297,8 @@ impl Rig {
         self.woken[p] = None;
         let id = self.scheduler.id(p);
         let faulted = matches!(event, Event::Fault(_));
+        // The core the call is made on is the one its code runs on.
+        self.world.set_core(self.core);
         let outcome = match self.scheduler.finish(id, context, event, self.core) {
             After::Continue(context) => {
                 // A fault that needs no handler is answered with nothing.
