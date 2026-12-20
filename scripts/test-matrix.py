@@ -1198,6 +1198,9 @@ def check(text, cores, arm=False, machine=None, window=None):
         "lazy: demand page holds 73",
         "root: lazy: ended it at its second fault",
         "[kernel] lazy killed by its fault handler",
+        # A frame one core ran, remapped as code by another, runs anew.
+        ("root: code: a frame remapped as code from another core ran the new code" if cores > 1
+         else "root: code: a frame remapped as code ran the new code"),
         "serial: woken by the transmit interrupt twice",
         "[kernel] serial killed",
         "clock: timed out after",

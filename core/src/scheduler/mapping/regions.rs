@@ -80,11 +80,7 @@ impl<H: Host> Locked<'_, '_, H> {
     }
 
     /// The next hold of thread `t`'s region call.
-    pub(in crate::scheduler) fn continue_region(
-        &mut self,
-        t: usize,
-        work: RegionWork,
-    ) -> Flow {
+    pub(in crate::scheduler) fn continue_region(&mut self, t: usize, work: RegionWork) -> Flow {
         let d = self.s.domain_of(t);
         // The slot may hold another region or domain by now.
         let reply = if self.tables[d].get(work.args[0]).map(|c| c.id) == Ok(work.id) {
@@ -115,7 +111,9 @@ impl<H: Host> Locked<'_, '_, H> {
             let (start, pages) = (page as usize, source as usize);
             let region = match self.make_region(target, start, pages, access(offset)?, count) {
                 // The range is checked: too long to read, for now.
-                Err(Refusal::Long) if self.free_empty_tables(target, start, start + pages * PAGE) => {
+                Err(Refusal::Long)
+                    if self.free_empty_tables(target, start, start + pages * PAGE) =>
+                {
                     return Ok(None);
                 }
                 made => made.map_err(status_for)?,
