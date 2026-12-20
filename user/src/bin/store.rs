@@ -13,7 +13,6 @@
 extern crate alloc;
 
 use alloc::vec;
-use alloc::vec::Vec;
 
 use nacre_blk::{answer, info_flag, op};
 use nacre_store::{choose, partitions_from, Range, INFO_NACRE};

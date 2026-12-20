@@ -1,8 +1,16 @@
 # Files on disk: a pool that survives a reboot
 
-Status: **proposal**, 2026-12-20. Design only; nothing here is built.
-Written against `f5cbb52` and later (`2e9b4af`). Every claim about code
-cites the file and line it was checked at.
+Status: **accepted** by the owner, 2026-12-20, with all three
+recommendations of section 10: the system formats, under the guarded rule
+of section 5; a Nacre pool partition type, chosen by type and not by
+position; the crash test in CI with three kills a run. **Built**, stages P1
+to P4; section 11 says where the code differs from this note.
+
+The note was written against `f5cbb52` and later (`2e9b4af`); sections 1 to
+9 describe the code **before** this work. Checked again at `8544cef`: the
+claims hold, except that `root.rs`, `kmain.rs` and `test-matrix.py` had
+moved by some lines (the root task's sequence is `virtio()`, not lines
+818-908).
 
 Goal (owner, "let's do 1"): a file written in one boot is read back in
 the next, under QEMU on x86-64, on a virtio-blk disk.
@@ -206,3 +214,52 @@ if 200 durable commits crowd the 1 MiB pool's history, do P4 before P3.
    *Recommend:* yes.
 3. **Crash test in CI.** Three kills per run (about a minute under KVM)
    or local only. *Recommend:* three in CI, seed printed.
+
+## 11. As built (2026-12-20)
+
+Differences from the sections above.
+
+- **The rule** (`nacre_files::open::may_format`) takes the device and reads
+  it, rather than the label and ring bytes. It is stricter than section 5 in
+  two ways: a label must be exactly what format writes, for a partition of
+  this size; and when **neither** label is there, the **whole** partition
+  must be zero, not only the rings, since nothing then says it is ours. A
+  first format therefore reads the partition once (32 MiB in the test; 256
+  MiB is 65,536 reads and was not measured). A format cut twice, once during
+  its first checkpoint and again between zeroing and writing the labels, is
+  refused and left to a person.
+- **What the rule cannot tell apart**: a format cut before its first
+  checkpoint, and a pool both of whose root rings have since been zeroed.
+  The second would be formatted, as section 5 accepts.
+- **The second start** (through the driver's range) never formats.
+- **A refused partition** is served to nobody: the service stays and
+  answers `FAILED` to every call, so that its clients are told and do not
+  wait. With no partition of the pool type the root task skips the second
+  start.
+- **The test disk** is 34 MiB (a 32 MiB pool). P4 was built before P3: 200
+  durable commits do not fit the 1 MiB pool's history.
+- **`x86-virtio-blk-persist`** boots five times: two counted boots, then a
+  FAT volume and random bytes in the pool's partition, then a blank
+  partition of another type; the last three must leave the partition byte for
+  byte.
+- **`x86-virtio-blk-crash`** continues one churn across the kills, so each
+  boot both checks the last kill and is the next one's target. `--kills N`,
+  `--seed N`. It also runs `nacre-fs check` on the pool as the kill left it.
+- **In CI** the three machines with a disk run on every push, under TCG, not
+  KVM: the machine has VT-d, and that under KVM was not tried.
+
+Found on the way, and changed:
+
+- The programs' heap did not merge free large blocks. A file service on a
+  pool with history took one more memory object at a time until its
+  capability slots were full, and stopped with `Full`
+  (`user/src/heap.rs` now merges them).
+- The file service on a partition overflowed its 16 KiB first stack; it has
+  64 KiB (`user::spawn::DEEP_STACK_PAGES`).
+- The root task spun while it waited for a program on the disk, on the one
+  core; it sleeps.
+
+Not proven: anything on real hardware; a device with no flush, or a
+read-only partition, in QEMU (the flag logic is host-tested); the older-root
+read-only open in QEMU (host-tested); pools above 32 MiB; power cuts that
+reorder or tear writes at this level (section 6.1).
