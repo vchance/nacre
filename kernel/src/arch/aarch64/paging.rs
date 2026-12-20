@@ -300,10 +300,27 @@ impl Ranges {
 
     /// Adds `start..end`, rounded inwards to whole pages.
     fn add(&mut self, start: usize, end: usize) {
-        let (start, end) = (start.next_multiple_of(PAGE), end & !(PAGE - 1));
-        if start < end {
-            self.push((start, end));
+        let Some(mut start) = start.checked_next_multiple_of(PAGE) else { return };
+        let mut end = end & !(PAGE - 1);
+        if start >= end {
+            return;
         }
+        // Firmware can describe one bank both in a rewritten memory
+        // node and in a separate node. Give each frame to the allocator
+        // exactly once, including when a new bank bridges two old ones.
+        let mut i = 0;
+        while i < self.len {
+            let (from, to) = self.list[i];
+            if to < start || end < from {
+                i += 1;
+            } else {
+                start = start.min(from);
+                end = end.max(to);
+                self.len -= 1;
+                self.list[i] = self.list[self.len];
+            }
+        }
+        self.push((start, end));
     }
 
     fn push(&mut self, range: (usize, usize)) {

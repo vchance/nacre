@@ -38,7 +38,7 @@ impl Arch for NoMemory {
     fn kernel_frames() -> &'static FrameAllocator {
         unreachable!()
     }
-    fn sync_code(_: usize, _: usize) {}
+    fn clean_code(_: usize, _: usize) {}
     fn table_entry(_: usize) -> u64 {
         0
     }
@@ -416,7 +416,7 @@ mod shared {
         fn kernel_frames() -> &'static FrameAllocator {
             machine()
         }
-        fn sync_code(_: usize, _: usize) {}
+        fn clean_code(_: usize, _: usize) {}
         fn table_entry(_: usize) -> u64 {
             0
         }

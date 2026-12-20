@@ -7,6 +7,23 @@ meaning of an argument, a result or a status bumps the major version; one that
 adds a call or a feature bit bumps the minor version. `call::VERSION` reports
 both. Call numbers are never reused.
 
+## 4.0 (2026-12-19) Demand-paged regions
+
+- Rebuild programs against ABI 4.0. `RECOVER` now writes the failure
+  cause or zero in the second argument register (x1 or rsi), previously
+  preserved. Failed region accesses carry a cause in the supervisor label.
+- Calls 61 through 64 add `REGION_CREATE`, `REGION_ATTACH`, `REGION_MAP`
+  and `REGION_UNMAP`. `PAGE` uses rights bit 11. The region fault label is
+  `0xffff_fffd`. The next two labels mean pager gone and timeout.
+- `feature::REGIONS` uses bit 15. `VERSION` reports 4.0 and features
+  `0xffff`. See `docs/pager.md` for the protocol.
+- A region outlives the deletion of one of several `CONTROL` capabilities.
+  A fault above the region's ceiling is an ordinary fault, not the pager's.
+  A fault the tables already allow is retried without a message. Changing
+  a region's endpoint or badge delivers waiting faults again. One
+  `REGION_MAP` maps across any table boundary. `REGION_UNMAP` frees and
+  refunds the leaf tables it empties.
+
 ## 3.9 (2026-12-19): a message interrupt
 
 A claimed PCI function can be given one interrupt that it raises by a

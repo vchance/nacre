@@ -50,6 +50,9 @@ const CLIENT_IOVA: u64 = 0x2000_0000;
 const PAGE: usize = 4096;
 /// How long one read may take. The note leaves the number to the driver.
 const PATIENCE_NS: u64 = 2_000_000_000;
+// A device may sample the old vector before publishing the used entry.
+// Bound the delay of a missing notification independently of device failure.
+const RECHECK_NS: u64 = 1_000_000;
 
 fn main(_argument: usize) {
     // The mark bits `decide` uses are `abi::dma::quality`.
@@ -671,36 +674,35 @@ fn wait_used(regs: &mut Mmio, at: usize, want: u16) -> bool {
         core::sync::atomic::fence(core::sync::atomic::Ordering::Acquire);
         return true;
     }
-    if note == 0 {
-        loop {
-            if read16_ram(at) == want {
-                core::sync::atomic::fence(core::sync::atomic::Ordering::Acquire);
-                return true;
-            }
+    // Recheck the index after the vector write has been read back. The
+    // device may have completed between the fast path and that write.
+    let armed = note != 0 && queue_vector(regs, 0) == 0;
+    let done = nacre_blk::wait_for_used(
+        || read16_ram(at) == want,
+        || {
             let now = clock();
-            if now >= deadline || now < start {
+            now >= deadline || now < start
+        },
+        || {
+            if !armed {
                 return false;
             }
-        }
+            let check = deadline.min(clock().saturating_add(RECHECK_NS));
+            let wake = wait_until(note - 1, 0, check);
+            if wake.is_ok() {
+                quiet();
+            }
+            matches!(wake, Ok(_) | Err(Error::TimedOut))
+        },
+    );
+    if armed {
+        let _ = queue_vector(regs, 0xffff);
+        quiet();
     }
-    // Ask for one message, wait for it, then stop them again.
-    if queue_vector(regs, 0) != 0 {
-        return false;
+    if done {
+        core::sync::atomic::fence(core::sync::atomic::Ordering::Acquire);
     }
-    let _ = wait_until(note - 1, 0, deadline);
-    let _ = queue_vector(regs, 0xffff);
-    quiet();
-    let grace = clock().saturating_add(1_000_000);
-    loop {
-        if read16_ram(at) == want {
-            core::sync::atomic::fence(core::sync::atomic::Ordering::Acquire);
-            return true;
-        }
-        let now = clock();
-        if now >= grace || now < start {
-            return false;
-        }
-    }
+    done
 }
 
 fn drop_slot(slot: u16) {

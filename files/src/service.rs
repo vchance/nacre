@@ -91,7 +91,10 @@ struct Open {
     born: u64,
 }
 
+mod demand;
+
 struct Session {
+    maps: demand::Maps,
     badge: u64,
     used: u64,
     handles: Vec<Option<Handle>>,
@@ -320,6 +323,7 @@ impl<D: BlockDevice + Clone> Service<D> {
         self.nonce += 1;
         let badge = SESSION_BADGE | self.nonce << 3 | slot as u64;
         self.sessions[slot] = Some(Session {
+            maps: demand::Maps::default(),
             badge,
             used: now,
             handles,
@@ -425,6 +429,7 @@ impl<D: BlockDevice + Clone> Service<D> {
         self.generation += 1;
         for session in self.sessions.iter_mut().flatten() {
             session.txns.clear();
+            session.maps.clear();
         }
         self.unproven = true;
         let only_reading = OpenOptions { read_only: true, ..OpenOptions::default() };
@@ -525,6 +530,10 @@ impl<D: BlockDevice + Clone> Service<D> {
         }
         let done = |first: u64, sequence: u64| Ok(([first, 0, sequence, generation], 0));
         match label & OP_MASK {
+            op::MAP..=op::UNMAP => {
+                let (result, output) = session.demand(fs, label, words, buffer)?;
+                Ok(([result[0], result[1], result[2], generation], output))
+            }
             op::INFO => Ok(([generation, fs.head(), fs.info().free_blocks, flags], 0)),
             op::LOOKUP => {
                 if input > PATH_MAX {
@@ -609,12 +618,31 @@ impl<D: BlockDevice + Clone> Service<D> {
                 let what = kind_word(stat.kind) | u64::from(stat.flags.0) << 8 | u64::from(stat.links) << 32;
                 Ok(([stat.size, what, stat.changed, stat.created], 0))
             }
-            op::READ => {
+            op::UNMAP_VERSION if label == op::UNMAP_VERSION && words == [0; 4] => {
+                Ok(([0; 4], 0))
+            }
+            op::READ | op::MAP_VERSION => {
                 let file = session.handle(a)?;
+                let mapping = label & OP_MASK == op::MAP_VERSION;
+                if mapping {
+                    if !file.rights().has(Rights::MAP) {
+                        return refuse(status::DENIED);
+                    }
+                    if label != op::MAP_VERSION || file.commit().is_none() || b != 0 || d == 0 || c.checked_add(d).is_none() {
+                        return refuse(status::INVALID);
+                    }
+                    if d > BUFFER as u64 {
+                        return refuse(status::TOO_LARGE);
+                    }
+                }
                 let mut view = session.txn(b)?;
                 alive(fs, view.as_deref_mut(), &file)?;
                 let length = usize::try_from(d).unwrap_or(BUFFER).min(BUFFER);
-                let bytes = fs.read(view, &file, c, length)?;
+                let bytes = if mapping {
+                    fs.map_version(&file, c, length)?
+                } else {
+                    fs.read(view, &file, c, length)?
+                };
                 buffer[..bytes.len()].copy_from_slice(&bytes);
                 Ok(([bytes.len() as u64, 0, 0, 0], bytes.len()))
             }

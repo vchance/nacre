@@ -454,8 +454,20 @@ fn lazy(boot: &Boot) -> Result<(), &'static str> {
     let memory = allocate(1).map_err(|_| "no memory")?;
     map_into(child, memory, PAGE_AT as u64, abi::access::READ_WRITE)
         .map_err(|_| "could not map the page")?;
+    // Reserve a distinct page while the child is stopped on PAGE_AT.
+    let source = allocate(1).map_err(|_| "no pager frame")?;
+    let region = user::pager::create(child, user::link::lazy::REGION_AT as u64, 1, abi::access::READ_WRITE, PATIENCE)
+        .map_err(|_| "could not reserve a region")?;
+    user::pager::attach(region, [Some(source), None], faults, WHO).map_err(|_| "could not attach pager")?;
     reply(answer, &resume(0)).map_err(|_| "could not resume it")?;
     println!("root: lazy: mapped the page it wrote to and resumed it");
+    let got = receive(faults, answer, 0, clock() + PATIENCE).map_err(|_| "no pager request")?;
+    let request = user::pager::Request::of(&got.message).ok_or("expected pager request")?;
+    if request.badge != WHO || request.page != 0 || request.access != abi::fault::access::WRITE {
+        return Err("wrong pager request");
+    }
+    user::pager::map(region, 0, 0, 0, 1, abi::access::READ_WRITE).map_err(|_| "pager map failed")?;
+    reply(answer, &user::pager::retry()).map_err(|_| "pager retry failed")?;
     if next()?.address != NOWHERE as u64 {
         return Err("the second fault was elsewhere");
     }
@@ -465,7 +477,7 @@ fn lazy(boot: &Boot) -> Result<(), &'static str> {
         return Err("lazy was not ended for its fault");
     }
     println!("root: lazy: ended it at its second fault");
-    for slot in [child, memory, faults, answer] {
+    for slot in [region, source, child, memory, faults, answer] {
         delete(slot).map_err(|_| "could not delete")?;
     }
     Ok(())
@@ -653,6 +665,11 @@ const FILES_GRANT: u64 = 0x1_0000 | 0x7ff;
 /// Starts `name` from the image `image` on a budget of its own, which is
 /// kept so that it can be destroyed: the child and the budget.
 fn start_kept(boot: &Boot, name: &str, image: &str, argument: u64, capabilities: &[Give], pages: usize) -> Result<(u64, u64), &'static str> {
+    start_kept_then(boot, name, image, argument, capabilities, pages, &mut |_| {})
+}
+
+fn start_kept_then(boot: &Boot, name: &str, image: &str, argument: u64, capabilities: &[Give], pages: usize,
+                   ready: &mut dyn FnMut(u64)) -> Result<(u64, u64), &'static str> {
     let budget = split(BUDGET, pages).map_err(|_| "no budget")?;
     let mut gives = [give(budget, abi::BUDGET_SLOT as u64, SPEND, 0); 4];
     gives[..capabilities.len()].copy_from_slice(capabilities);
@@ -662,7 +679,7 @@ fn start_kept(boot: &Boot, name: &str, image: &str, argument: u64, capabilities:
         argument,
         capabilities: &gives[..capabilities.len() + 1],
     };
-    let spawned = spawn_then(&program, budget, &mut |_| {}).map_err(|_| "could not start it")?;
+    let spawned = spawn_then(&program, budget, ready).map_err(|_| "could not start it")?;
     let _ = delete(spawned.thread);
     Ok((spawned.child, budget))
 }
@@ -740,7 +757,16 @@ fn files(boot: &Boot) -> Result<(), &'static str> {
     }
     println!("root: a client of the file service exited between requests");
 
-    let (test, test_budget) = start_kept(boot, "filetest", "files", wiring::ROLE_TEST as u64, &client[..1], PAGES)?;
+    let mut reservation = None;
+    let (test, test_budget) = start_kept_then(boot, "filetest", "files", wiring::ROLE_TEST as u64,
+        &client[..1], PAGES, &mut |child| {
+            reservation = Some(user::pager::create(child, wiring::REGION_AT as u64, 1,
+                abi::access::READ_ONLY, FILES_PATIENCE).and_then(|region| {
+                domain_give(child, region, wiring::REGION, user::rights::PAGE, 0)?;
+                Ok(region)
+            }));
+        })?;
+    let region = reservation.ok_or("test not prepared")?.map_err(|_| "no file region")?;
     let give_up = clock() + FILES_PATIENCE;
     loop {
         let info = domain_info(test).map_err(|_| "no information")?;
@@ -753,6 +779,7 @@ fn files(boot: &Boot) -> Result<(), &'static str> {
             return Err("the file service's test did not end");
         }
     }
+    delete(region).map_err(|_| "could not release file region")?;
     destroy(test_budget).map_err(|_| "could not destroy the test's budget")?;
     // Had the service stopped by itself it would have said so, and the
     // matrix looks for that line.
@@ -798,11 +825,18 @@ fn virtio(boot: &Boot) -> Result<(), &'static str> {
         give(driver_ep, 1, RECEIVE, 0),
     ];
     let block = start(boot, "block", 0, &driver, PAGES).ok_or("virtio-blk did not start")?;
+    // Reading the disk and validating GPT can outlast a client's first
+    // request deadline. Start those clocks only when store can receive.
+    let partitions = create_notification(BUDGET).map_err(|_| "no storage readiness notification")?;
     let manager = [
+        give(partitions, 2, SIGNAL, 0),
         give(driver_ep, 0, SEND | GRANT, 0),
         give(client_ep, 1, RECEIVE, 0),
     ];
     let store = start(boot, "store", 0, &manager, 2048).ok_or("storage manager did not start")?;
+    wait_until(partitions, 0, clock().saturating_add(VIRTIO_PATIENCE))
+        .map_err(|_| "storage manager did not finish partition discovery")?;
+    delete(partitions).map_err(|_| "could not release storage readiness notification")?;
     let esp_cap = derive(client_ep, SEND | GRANT, 1).map_err(|_| "could not badge the EFI partition")?;
     let data_cap = derive(client_ep, SEND | GRANT, 2).map_err(|_| "could not badge the data partition")?;
     let esp = start(boot, "esp", 0, &[give(esp_cap, 0, SEND | GRANT, 0)], PAGES).ok_or("the EFI updater did not start")?;

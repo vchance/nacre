@@ -505,8 +505,9 @@ pub mod call {
     /// its instruction pointer is in `start..end`, the kernel does not stop
     /// the thread, tell its fault handler or end the domain: the thread
     /// runs on at `resume`, with the address it could not reach in its
-    /// first argument register (x0 on AArch64, rdi on x86-64) and every
-    /// other register as the fault left it. It is how a service copies from
+    /// first argument register (x0 on AArch64, rdi on x86-64), the pager
+    /// failure cause or zero in the second (x1 or rsi), and every other
+    /// register as the fault left it. It is how a service copies from
     /// memory a client pays for, which goes when the client does: the copy
     /// routine is the range, and where it resumes returns an error.
     ///
@@ -517,7 +518,7 @@ pub mod call {
     /// to survive. A recovered fault says that a byte could not be reached,
     /// not that a mapping has gone. A recovered fault reaches no fault
     /// handler; the kernel counts them for the domain. (Faults of a region
-    /// with a pager, when regions exist, go to the pager first, and recover
+    /// with a pager go to the pager first, and recover
     /// only if the pager fails them: `docs/filesystem.md` 12.4.) A fault fetching an instruction, an
     /// illegal instruction or a breakpoint in the range is a fault as ever.
     ///
@@ -555,6 +556,17 @@ pub mod call {
     /// or the function has no message capability. Needs `rights::CONTROL`
     /// on the function.
     pub const MESSAGE: u64 = 60;
+
+    /// Pager M1 calls (docs/pager.md). Available with feature::REGIONS.
+    /// (domain, address, pages, ceiling, deadline, destination).
+    /// The deadline is a relative interval in ns, or NEVER.
+    pub const REGION_CREATE: u64 = 61;
+    /// (region, source0, source1, endpoint, badge). NO_SLOT omits a source.
+    pub const REGION_ATTACH: u64 = 62;
+    /// (region, page, source, object_page, count, access). Count is 1..=512.
+    pub const REGION_MAP: u64 = 63;
+    /// (region, page, count) -> (done). Repeat with the same range while done is zero.
+    pub const REGION_UNMAP: u64 = 64;
 }
 
 /// PCI functions and DMA: `call::PCI_INFO` to `call::DMA_PHYSICAL`
@@ -693,6 +705,7 @@ pub const fn destination_word(number: u64) -> Option<usize> {
         call::DERIVE | call::DOMAIN_CREATE | call::DEVICE_MEMORY | call::PORTS_CREATE => Some(3),
         call::DMA_CREATE | call::MESSAGE => Some(1),
         call::RANGE_CREATE | call::RANGE_DERIVE => Some(4),
+        call::REGION_CREATE => Some(5),
         _ => None,
     }
 }
@@ -720,8 +733,8 @@ pub mod sched {
 
 /// The ABI version this interface describes. The kernel reports it with
 /// `call::VERSION`.
-pub const VERSION_MAJOR: u64 = 3;
-pub const VERSION_MINOR: u64 = 9;
+pub const VERSION_MAJOR: u64 = 4;
+pub const VERSION_MINOR: u64 = 0;
 
 /// The most pages one memory object has (`call::ALLOCATE`): 509 GiB, what a
 /// tree of three levels of page lists holds. More than any machine's budget
@@ -794,6 +807,8 @@ pub mod feature {
     /// One message interrupt of a claimed PCI function: `MESSAGE` (call 60).
     /// The kernel writes the remapping entry and programs the message.
     pub const MESSAGE: u64 = 16384;
+    /// Demand-paged regions (M1), including fault causes on recovery.
+    pub const REGIONS: u64 = 32768;
     /// Every feature this kernel has.
     pub const ALL: u64 = THREADS
         | DOMAINS
@@ -809,7 +824,8 @@ pub mod feature {
         | RECOVERY
         | VIRTIO
         | RANGE
-        | MESSAGE;
+        | MESSAGE
+        | REGIONS;
 }
 
 /// What `CREATE` makes. Threads and domains are not here: they are made by
@@ -897,7 +913,7 @@ pub mod info {
 
 /// Fault messages (`docs/faults.md`). A thread that faults and has a handler
 /// stops; the handler's `RECEIVE` gives a message whose info is `info::FAULT |
-/// info::CALLED` (label zero), with the badge of the handler capability, and
+/// info::CALLED` (label zero or a pager failure cause), with the badge of the handler capability, and
 /// four words:
 ///
 /// | word | contents |
@@ -921,6 +937,41 @@ pub mod fault {
         /// x86-64, where it is after it.
         pub const BREAKPOINT: u64 = 2;
         pub const OTHER: u64 = 3;
+        /// Pager message label. Words are badge, page, access and zero.
+        pub const REGION: u64 = u32::MAX as u64 - 2;
+    }
+
+    /// Kernel causes of a failed region fault, carried in the supervisor label.
+    pub mod cause {
+        pub const PAGER_GONE: u64 = u32::MAX as u64 - 1;
+        pub const PAGER_TIMEOUT: u64 = u32::MAX as u64;
+    }
+
+    /// Only the kernel can set FAULT. A normal call carrying identical
+    /// words and label is never authority to service a fault.
+    pub fn region_request(info: u64, words: [u64; 4]) -> Option<[u64; 3]> {
+        use super::info::{CALLED, FAULT, LABEL};
+        let [badge, page, mode, spare] = words;
+        if info & (FAULT | CALLED | LABEL) != (FAULT | CALLED | kind::REGION)
+            || spare != 0
+            || !matches!(mode, access::READ | access::WRITE | access::EXECUTE)
+        {
+            return None;
+        }
+        Some([badge, page, mode])
+    }
+
+    #[test]
+    fn region_messages_require_a_kernel_fault_and_a_waiting_caller() {
+        use super::info::{CALLED, FAULT, REPLY_LOST};
+        let words = [u64::MAX, 123, access::READ, 0];
+        let info = FAULT | CALLED | kind::REGION;
+        assert_eq!(region_request(info | REPLY_LOST, words), Some([u64::MAX, 123, access::READ]));
+        for other in [info ^ FAULT, info ^ CALLED, FAULT | CALLED, FAULT | CALLED | cause::PAGER_GONE] {
+            assert_eq!(region_request(other, words), None);
+        }
+        assert_eq!(region_request(info, [0, 0, access::NONE, 0]), None);
+        assert_eq!(region_request(info, [0, 0, access::WRITE, 1]), None);
     }
 
     /// What a memory fault was doing.
@@ -944,6 +995,8 @@ pub mod fault {
         pub const END_THREAD: u32 = 2;
         /// Ends its domain.
         pub const END_DOMAIN: u32 = 3;
+        /// Pager reply only. Word zero is the cause. Other words are zero.
+        pub const FAIL: u32 = 4;
     }
 }
 
@@ -1001,7 +1054,9 @@ pub mod rights {
     /// gives it to the capability for the new budget, along with the source's
     /// rights; deriving a capability without it, as for a child, leaves it out.
     pub const DESTROY: u64 = 1024;
-    pub const ALL: u64 = 2047;
+    /// Attach sources and manage translations of a region.
+    pub const PAGE: u64 = 2048;
+    pub const ALL: u64 = 2047 | PAGE;
 }
 
 /// No capability, in the slot field of a call that takes one slot.

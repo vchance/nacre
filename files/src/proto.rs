@@ -102,6 +102,23 @@ pub mod op {
     /// (the root folder with `ADMIN`, share in percent) -> (dropped, left,
     /// 1 if the clock was not believed). One retention pass, now.
     pub const RETAIN: u32 = 24;
+    /// [historical handle, 0, byte offset, length]. The transport gives
+    /// one read-only memory capability and reports bytes and pages.
+    pub const MAP_VERSION: u32 = 25;
+    /// Revoke the session's eager mapping.
+    pub const UNMAP_VERSION: u32 = 26;
+    /// [handle, 0 for fixed version or 1 for private, offset, bytes] -> map.
+    pub const MAP: u32 = 27;
+    /// [map, 0, page byte offset, 0] -> one zero-padded page.
+    pub const MAP_PAGE: u32 = 28;
+    /// [map, 0, byte offset, length] and private bytes within one page.
+    pub const MAP_STORE: u32 = 29;
+    /// [map, 0, byte offset, length] -> changed bytes, 0, commit, generation.
+    pub const WRITE_BACK: u32 = 30;
+    /// [map, 0, 0, 0] -> resident pages, dirty pages, locked pages.
+    pub const MAP_STAT: u32 = 31;
+    /// [map, 0, 0, 0] discards the map and any private changes.
+    pub const UNMAP: u32 = 32;
 }
 
 /// What an answer says.
@@ -198,7 +215,7 @@ pub fn input_len(label: u32, words: [u64; 4]) -> Option<usize> {
     let bytes = match label & OP_MASK {
         op::LOOKUP | op::CREATE | op::REMOVE | op::LIST => c,
         op::RENAME => (d & 0xffff_ffff).checked_add(d >> 32)?,
-        op::WRITE | op::APPEND => d,
+        op::WRITE | op::APPEND | op::MAP_STORE => d,
         _ => 0,
     };
     usize::try_from(bytes).ok().filter(|&bytes| bytes <= BUFFER)

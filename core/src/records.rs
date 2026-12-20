@@ -82,12 +82,16 @@ pub struct Record {
     pub address: usize,
     pub pages: u32,
     /// How many pages, from the first, are mapped: 1 to `pages` for a record
-    /// on its rings between holds.
+    /// on its rings between holds. An unattached region reserves a range
+    /// with zero mapped pages.
     pub mapped: u32,
-    /// The memory object mapped, which the mapping holds a reference to.
+    /// The memory or region object the record holds a reference to.
     pub object: ObjectId,
     /// The slot of the domain it is mapped in.
-    pub domain: u16,
+    pub domain: u8,
+    /// A region's link on a source object's `OBJECT` ring: it maps no pages
+    /// of its own, and `notice` names the region.
+    pub source: bool,
     /// The thread whose `MAP` is still making it, as its slot and one, or 0:
     /// whoever else changes the record tells that thread first, which then
     /// does not name the record again.
@@ -104,6 +108,13 @@ pub struct Record {
     /// The next and the previous record of each ring; itself, when alone or
     /// on no such ring.
     links: [[RecordId; 2]; 3],
+}
+
+impl Record {
+    /// The region a source link belongs to; `None` for any other record.
+    pub(crate) fn source_region(&self) -> Option<ObjectId> {
+        self.source.then_some(self.notice)
+    }
 }
 
 const NEXT: usize = 0;
@@ -304,7 +315,8 @@ impl<A: Arch> Records<A> {
             pages: u32::try_from(pages).expect("a mapping of more pages than memory has"),
             mapped: 0,
             object,
-            domain: domain as u16,
+            domain: domain as u8,
+            source: false,
             maker: 0,
             bits: 0,
             notice: object,

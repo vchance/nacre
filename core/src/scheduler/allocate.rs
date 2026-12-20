@@ -428,6 +428,7 @@ impl<H: Host> Scheduler<H> {
             Err((status::OCCUPIED, self.discard(g, meter, budget, cost, Some(list))))
         } else {
             let memory = Object::Memory {
+                regions: None,
                 pages: list,
                 budget: Some(budget),
                 mapped: None,

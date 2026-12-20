@@ -29,6 +29,7 @@ mod priority;
 mod queue;
 mod records;
 mod recover;
+mod regions;
 mod reply;
 mod reserve;
 mod revoke;

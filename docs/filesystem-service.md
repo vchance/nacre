@@ -504,3 +504,72 @@ lose power.
    existing file. F3 only allows it at creation. That is a gap, not the
    rule. Until per-file versions exist the implementation may copy the
    file. That copy is not in this spike.
+
+## Eager version mapping extension
+
+After the original F3 scope decision, the service gained two optional
+operations. A client can use READ when an older server returns UNSUPPORTED.
+
+* MAP_VERSION (25) takes an OPEN_AT file handle, zero, a byte offset and
+  a length from 1 through 65536. Mapping requires MAP. Ordinary
+  reads require READ independently. The
+  service reads up to EOF into private storage, copies those bytes to fresh
+  zeroed pages and moves a read-only capability into the caller's one-slot
+  receive window. The first two answer words give the byte and page counts.
+  A range with no bytes returns INVALID. No bytes go through the writable
+  session buffer. The mapping is an independent copy of the historical data.
+* UNMAP_VERSION (26) takes four zeros. It revokes the session's snapshot
+  and all derived mappings. Closing or reaping the session does the same.
+  A client must release its local slot with delete even after revocation.
+  A second simultaneous snapshot returns FULL. A snapshot uses one extra
+  service slot until release and one during transfer. The service reserves
+  enough slots for remaining session tokens and OPEN replies.
+
+The client library's `Session::version_mapping` returns a guard borrowing
+the session. It copies data with recovery armed. Explicit release reports
+errors, and dropping the guard makes a best-effort release. Closing through
+the guard also closes the session. All three paths release the local slot.
+
+This bounded copy does not implement the shared chunk cache or on-demand
+faults. The file test checks the contents and padding, the one-map limit,
+explicit revocation and close with a mapping outstanding.
+
+## Demand mapping over the session buffer
+
+The engine also accepts the following requests. These exercise FM1 with
+copied pages. The caller requests a page explicitly and receives its bytes
+in the existing buffer. There is no hardware fault endpoint, region
+capability or writable alias of the service cache in this path.
+
+| Request | Words in | Result |
+|---|---|---|
+| MAP (27) | file, mode, file offset, length | Session-local map number. Mode 0 requires a fixed version and mode 1 a live handle for a private map. Both require MAP rights and a nonempty, page-aligned range |
+| MAP_PAGE (28) | map, 0, aligned offset, 0 | 4096 bytes, zero after EOF in the last page. A page wholly past EOF answers INVALID |
+| MAP_STORE (29) | map, 0, offset, length | Copies bytes from the buffer into one private page. The range must fit in the file at first touch |
+| WRITE_BACK (30) | map, 0, offset, length | Requires WRITE. Commits exactly the dirty bytes in that range together and answers byte count, 0, sequence, generation. DURABLE requests a checkpoint. No changes means sequence 0 |
+| MAP_STAT (31) | map, 0, 0, 0 | Resident, dirty and locked page counts. No locking yet |
+| UNMAP (32) | map, 0, 0, 0 | Drops the map and discards any private changes |
+
+After MAP all offsets are bytes relative to the map. There are at most
+HANDLES maps per session. Closing the session or recovering the pool drops
+all of them. The first touch reads and verifies a filesystem chunk. A
+private map retains that image even after a successful write-back. A
+version map checks for dropped or withheld content again on a cache hit.
+The session allows 512 KiB of chunk data and dirty tracking (a bit a
+byte) combined.
+When full it evicts the oldest fixed-version chunks first and answers
+FULL if private chunks prevent the allocation. At the default chunk size
+this holds four version chunks or three private chunks. A clean private
+chunk is not evicted: reloading it could change what the mapper sees. There is no cache
+sharing across maps yet. A failed write-back leaves changes available
+for retry unless the pool itself had to be recovered. WRITE_BACK never
+extends a truncated file.
+
+The user library exposes these requests through
+`Session::demand_mapping`. Its `serve_read` helper accepts a kernel fault
+message for a fixed-version map starting at region page zero. It checks
+the badge, read access and bounds, fills a caller-provided source frame,
+maps it read-only and returns a retry message for the pager to send.
+The caller owns the endpoint loop, source frame lifetime and region
+teardown. The service cannot invalidate copies in that external source.
+For private maps the client uses `page`, `store` and `write_back` directly.

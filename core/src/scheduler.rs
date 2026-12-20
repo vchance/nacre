@@ -133,10 +133,13 @@ pub trait Host: Arch + crate::dma::DmaHost {
     /// Makes a thread run from `address` when it next runs: an address of
     /// program memory.
     fn resume_at(context: &mut Self::Context, address: usize);
+    /// Whether a memory fault was for want of a translation or of permission,
+    /// so that an entry allowing the access lets a retry through.
+    fn mapping_fault(fault: &Self::Fault) -> bool;
     /// Makes a thread that took a fault run on at `address`, an address of
     /// program memory, with `unreached` in its first argument register and
-    /// every other register as the fault left it (`abi::call::RECOVER`).
-    fn recover_at(context: &mut Self::Context, address: usize, unreached: u64);
+    /// the cause in the second on hosts supporting regions (`abi::call::RECOVER`).
+    fn recover_at(context: &mut Self::Context, address: usize, unreached: u64, cause: u64);
     /// Called with no lock held, after an `ALLOCATE` step has taken and
     /// zeroed its frames and before it takes the lock to record them: where
     /// the tests and the fuzzer put what other cores may do meanwhile.
@@ -419,6 +422,8 @@ pub struct DomainState<H: Host> {
     /// what others mapped into it, and what its image and stack were loaded
     /// into), and the pages their records are in, which its budget pays for.
     pub records: Pool<H>,
+    /// One budgeted frame while any pager ranges are reserved.
+    pub(crate) regions: Option<crate::frames::FrameBox<H, crate::pager::Regions>>,
     /// It has been ended, but a thread of it still runs on some core, so its
     /// address space stays until the last of them has stopped (see
     /// `Locked::end`). Its capabilities are gone and no new thread is made.
@@ -492,7 +497,8 @@ struct Armed {
 /// there is one: every table's every slot, then each domain's default fault
 /// handler, then each thread's own.
 const TABLE_PLACES: usize = MAX_DOMAINS * cap::SLOTS;
-pub const PLACES: usize = TABLE_PLACES + MAX_DOMAINS + MAX_THREADS;
+const PAGER_BASE: usize = TABLE_PLACES + MAX_DOMAINS + MAX_THREADS;
+pub const PLACES: usize = PAGER_BASE + MAX_DOMAINS * 64;
 
 fn slot_place(d: usize, slot: usize) -> usize {
     d * cap::SLOTS + slot
@@ -564,6 +570,12 @@ struct Thread<C> {
     /// if the handler says so. Its wait is as a caller's (in an endpoint's
     /// queue of senders, or bound to a reply object).
     fault: Option<FaultReport>,
+    /// While the original register report is withheld from a pager.
+    pager: Option<ObjectId>,
+    /// The absolute time its pager wait ends, or `NEVER`: kept so that a
+    /// fault delivered again to a new pager keeps it.
+    pager_deadline: u64,
+    fault_cause: u64,
     /// The budget that paid for it, which it holds a reference to.
     budget: Option<ObjectId>,
     /// The `DESTROY` or `REVOKE` it is in the middle of.
@@ -599,6 +611,9 @@ impl<C> Thread<C> {
             awaited_by: 0,
             handler: None,
             fault: None,
+            pager: None,
+            pager_deadline: NEVER,
+            fault_cause: 0,
             budget: None,
             work: None,
             sched: None,
@@ -1760,6 +1775,19 @@ impl<H: Host> Scheduler<H> {
         if !self.thread(t.slot).is(t) {
             return;
         }
+        if self.thread(t.slot).pager.is_some() {
+            let mut slow = self.lock_slow(None);
+            let mut locked = slow.view();
+            let waiting = {
+                let thread = self.thread(t.slot);
+                thread.is(t) && thread.pager.is_some() && thread.timed
+            };
+            if waiting && self.cancel(t.slot, Some(epoch), Filter::Any, &How::Quiet) {
+                locked.g.pending[t.slot] = Some(Pending::PagerFailed(crate::pager::TIMEOUT));
+                locked.settle();
+            }
+            return;
+        }
         self.cancel(
             t.slot,
             Some(epoch),
@@ -2900,6 +2928,9 @@ impl<H: Host> Locked<'_, '_, H> {
         } else if place < TABLE_PLACES + MAX_DOMAINS {
             self.g.domains[place - TABLE_PLACES].as_ref()?.handler
         } else {
+            if place >= PAGER_BASE {
+                return self.g.pager_child(place).map(|(_, cap)| cap);
+            }
             self.s.thread(place - TABLE_PLACES - MAX_DOMAINS).handler
         }
     }
@@ -3069,6 +3100,7 @@ impl<H: Host> Locked<'_, '_, H> {
             let mut list = PageTree::<H>::allocate_with(pages, fan)?;
             list.fill_each(|index, bytes| fill(address + index * PAGE, bytes));
             Some(Object::Memory {
+                regions: None,
                 pages: list,
                 budget: Some(b),
                 mapped: None,
@@ -3130,6 +3162,7 @@ impl<H: Host> Locked<'_, '_, H> {
             charged,
             space,
             records: Pool::new(),
+            regions: None,
             ending: false,
             finish: None,
             owed: None,
@@ -3390,6 +3423,7 @@ impl<H: Host> Locked<'_, '_, H> {
         }
         let (look, most) = self.g.table_step;
         let domain = self.domain(d);
+        debug_assert!(domain.regions.is_none(), "region survived its domain ring");
         let (freed, done) = domain.space.free_step(look, most);
         domain.charged -= freed;
         let budget = domain.budget;
@@ -3604,6 +3638,12 @@ impl<H: Host> Locked<'_, '_, H> {
             Ok(match number {
             call::EXIT => break 'call Err(self.exit(t, d, domain::how::EXIT)),
             call::THREAD_CREATE => self.thread_create(d, a, b, c),
+            call::REGION_CREATE | call::REGION_ATTACH | call::REGION_MAP | call::REGION_UNMAP => {
+                match self.region_call(t, d, number, args) {
+                    Ok(reply) => reply,
+                    Err(flow) => break 'call Err(flow),
+                }
+            }
             call::DOMAIN_CREATE => self.domain_create(d, a, Name::from_words([b, c]), args[3]),
             call::DOMAIN_GIVE => self.domain_give(d, args),
             call::MAP_INTO => match self.map_into(t, d, a, b, c, args[3]) {
@@ -4136,8 +4176,9 @@ impl<H: Host> Locked<'_, '_, H> {
         let range = self.g.domains[thread.domain].as_ref().and_then(|domain| domain.recovery);
         match range {
             Some(range) if data && (range.start..range.end).contains(&report.ip) => {
+                let cause = thread.fault_cause;
                 let context = thread.context.as_mut().expect("its context is here");
-                H::recover_at(context, range.resume as usize, report.address);
+                H::recover_at(context, range.resume as usize, report.address, cause);
                 self.s.metrics.fault_recovered(thread.domain);
                 true
             }
@@ -4357,6 +4398,9 @@ impl<H: Host> Locked<'_, '_, H> {
                 self.s.ended(sender, &How::Wake(short([status::GONE, 0, 0, 0])));
             }
         }
+        drop(endpoint);
+        // Faults already accepted by a pager wait on reply objects now.
+        self.close_endpoint_pagers(capability.object);
     }
 
     /// The reply object goes: a server that waits to receive with it is told,

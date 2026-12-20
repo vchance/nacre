@@ -6,7 +6,7 @@
 //! * `free_memory(add)`: report the unused RAM, after `protect_memory()`.
 //! * `paging`: page table entry bits and switching tables, used by `mm` and `space`.
 //! * `Context` and `run(context)`: a program's registers, and running it until
-//!   it traps. `sync_code` makes freshly written instructions runnable.
+//!   it traps. `clean_code` and `invalidate_code` make freshly written instructions runnable.
 //! * `start_timer()`: set up the clock and the interrupt controller; nothing ticks.
 //! * `now_ns()`: the monotonic clock, in nanoseconds; the same on every core.
 //! * `arm_timer(at)`: this core's one-shot timer interrupts at the time `at` on

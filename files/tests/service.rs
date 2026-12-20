@@ -177,6 +177,18 @@ fn history_follows_the_file_and_a_folder_shows_what_it_held() {
     assert!(commits.windows(2).all(|pair| pair[0] > pair[1]));
     let (words, _) = rig.ok(s, op::OPEN_AT, [found, first, 0, 0], &[]);
     assert_eq!(rig.read(s, words[0], 0, 100).unwrap(), b"first words");
+    let historical = words[0];
+    let (_, snapshot) = rig.ok(s, op::MAP_VERSION, [historical, 0, 6, 64], &[]);
+    assert_eq!(snapshot, b"words");
+    for (request, error) in [
+        ([found, 0, 0, 1], status::INVALID),
+        ([historical, 0, 0, 0], status::INVALID),
+        ([historical, 1, 0, 1], status::INVALID),
+        ([historical, 0, u64::MAX, 1], status::INVALID),
+        ([historical, 0, 0, proto::BUFFER as u64 + 1], status::TOO_LARGE),
+    ] {
+        assert_eq!(rig.call(s, op::MAP_VERSION, request, &[]).0, error);
+    }
     // The past cannot be written.
     let (status, ..) = rig.call(s, op::WRITE, [words[0], 0, 0, 1], b"x");
     assert_eq!(status, status::DENIED);
@@ -192,6 +204,20 @@ fn history_follows_the_file_and_a_folder_shows_what_it_held() {
     assert_eq!(words[0], first);
     let (words, _) = rig.ok(s, op::AT_TIME, [ROOT_HANDLE, 5, 0, 0], &[]);
     assert_eq!(words[0], 0);
+
+    let mapper = rig.open(Rights::ALL.without(Rights::READ)).unwrap();
+    let file = rig.lookup(mapper, ROOT_HANDLE, "shared/final").unwrap();
+    let (old, _) = rig.ok(mapper, op::OPEN_AT, [file, first, 0, 0], &[]);
+    assert_eq!(rig.read(mapper, old[0], 0, 5), Err(status::DENIED));
+    let (_, bytes) = rig.ok(mapper, op::MAP_VERSION, [old[0], 0, 6, proto::BUFFER as u64], &[]);
+    assert_eq!(bytes, b"words");
+    assert!(rig.ok(mapper, op::MAP_VERSION, [old[0], 0, 11, 1], &[]).1.is_empty());
+
+    let read_only = rig.open(Rights::ALL.without(Rights::MAP)).unwrap();
+    let file = rig.lookup(read_only, ROOT_HANDLE, "shared/final").unwrap();
+    let (old, _) = rig.ok(read_only, op::OPEN_AT, [file, first, 0, 0], &[]);
+    assert_eq!(rig.read(read_only, old[0], 0, 5).unwrap(), b"first");
+    assert_eq!(rig.call(read_only, op::MAP_VERSION, [old[0], 0, 0, 5], &[]).0, status::DENIED);
 
     // The right to history can be withheld from a grant, and then none of
     // this answers.
@@ -266,6 +292,7 @@ fn marked_files() {
     assert!(rig.names(s, then[0]).contains(&(kind::FILE, "log".into())));
     let old = rig.lookup(s, then[0], "log").unwrap();
     assert_eq!(rig.read(s, old, 0, 8), Err(status::NO_HISTORY));
+    assert_eq!(rig.call(s, op::MAP_VERSION, [old, 0, 0, 8], &[]).0, status::NO_HISTORY);
     assert_eq!(rig.call(s, op::OPEN_AT, [log, first, 0, 0], &[]).0, status::NO_HISTORY);
     let (words, _) = rig.ok(s, op::VERSIONS, [log, 0, 0, 0], &[]);
     assert_eq!(words[0], 1);
@@ -632,4 +659,85 @@ fn checkpoints_by_the_clock() {
     assert!(!rig.service.fs().unwrap().unsaved());
     assert!(rig.service.fs().unwrap().info().sequence > durable);
     assert!(rig.service.next_deadline(rig.now) > rig.now);
+}
+
+#[test]
+fn demand_private_preserves_first_touch_and_writes_only_selected_bytes() {
+    let mut rig = rig();
+    let s = rig.open(Rights::ALL).unwrap();
+    let f = rig.create(s, ROOT_HANDLE, "private", kind::FILE);
+    rig.write(s, f, 0, b"abcdef");
+    let map = rig.ok(s, op::MAP, [f, 1, 0, 8192], &[]).0[0];
+    assert_eq!(rig.ok(s, op::MAP_STAT, [map, 0, 0, 0], &[]).0[0], 0);
+    let page = rig.ok(s, op::MAP_PAGE, [map, 0, 0, 0], &[]).1;
+    assert_eq!(page.len(), 4096);
+    assert_eq!(&page[..6], b"abcdef");
+    assert!(page[6..].iter().all(|&b| b == 0));
+    assert_eq!(rig.call(s, op::MAP_PAGE, [map, 0, 4096, 0], &[]).0, status::INVALID);
+    rig.write(s, f, 0, b"uvwxyz");
+    rig.ok(s, op::MAP_STORE, [map, 0, 1, 3], b"ABC");
+    assert_eq!(&rig.ok(s, op::MAP_PAGE, [map, 0, 0, 0], &[]).1[..6], b"aABCef");
+    assert_eq!(rig.read(s, f, 0, 6).unwrap(), b"uvwxyz");
+    let written = rig.ok(s, op::WRITE_BACK | DURABLE, [map, 0, 2, 1], &[]).0;
+    assert_eq!(written[0], 1);
+    assert_ne!(written[2], 0);
+    assert_eq!(rig.read(s, f, 0, 6).unwrap(), b"uvBxyz");
+    assert_eq!(rig.ok(s, op::MAP_STAT, [map, 0, 0, 0], &[]).0[1], 1);
+    assert_eq!(rig.ok(s, op::WRITE_BACK, [map, 0, 0, 8192], &[]).0[0], 2);
+    assert_eq!(rig.read(s, f, 0, 6).unwrap(), b"uABCyz");
+    assert_eq!(rig.ok(s, op::MAP_STAT, [map, 0, 0, 0], &[]).0[1], 0);
+    rig.ok(s, op::UNMAP, [map, 0, 0, 0], &[]);
+    assert_eq!(rig.call(s, op::MAP_PAGE, [map, 0, 0, 0], &[]).0, status::BAD_HANDLE);
+    rig.sound();
+}
+
+#[test]
+fn demand_versions_validate_authority_and_never_write() {
+    let mut rig = rig();
+    let s = rig.open(Rights::ALL).unwrap();
+    let f = rig.create(s, ROOT_HANDLE, "fixed", kind::FILE);
+    let first = rig.write(s, f, 0, b"old")[2];
+    rig.write(s, f, 0, b"new");
+    let old = rig.ok(s, op::OPEN_AT, [f, first, 0, 0], &[]).0[0];
+    let map = rig.ok(s, op::MAP, [old, 0, 0, 4096], &[]).0[0];
+    assert_eq!(&rig.ok(s, op::MAP_PAGE, [map, 0, 0, 0], &[]).1[..3], b"old");
+    assert_eq!(rig.call(s, op::MAP_STORE, [map, 0, 0, 1], b"x").0, status::DENIED);
+    let reader = rig.open(Rights::ALL.without(Rights::MAP)).unwrap();
+    let file = rig.lookup(reader, ROOT_HANDLE, "fixed").unwrap();
+    assert_eq!(rig.call(reader, op::MAP, [file, 1, 0, 4096], &[]).0, status::DENIED);
+    assert_eq!(rig.call(reader, op::MAP_PAGE, [map, 0, 0, 0], &[]).0, status::BAD_HANDLE);
+    let mapper = rig.open(Rights::ALL.without(Rights::WRITE)).unwrap();
+    let file = rig.lookup(mapper, ROOT_HANDLE, "fixed").unwrap();
+    let private = rig.ok(mapper, op::MAP, [file, 1, 0, 4096], &[]).0[0];
+    rig.ok(mapper, op::MAP_STORE, [private, 0, 0, 1], b"x");
+    assert_eq!(rig.call(mapper, op::WRITE_BACK, [private, 0, 0, 1], &[]).0, status::DENIED);
+    assert_eq!(rig.read(s, f, 0, 3).unwrap(), b"new");
+}
+
+#[test]
+fn demand_evicts_versions_but_keeps_private_changes_on_failure() {
+    let mut rig = rig();
+    let s = rig.open(Rights::ALL).unwrap();
+    let file = rig.create(s, ROOT_HANDLE, "data", kind::FILE);
+    let sequence = rig.write(s, file, 0, b"abc")[2];
+    let fixed = rig.ok(s, op::OPEN_AT, [file, sequence, 0, 0], &[]).0[0];
+    let private = rig.ok(s, op::MAP, [file, 1, 0, 4096], &[]).0[0];
+    rig.ok(s, op::MAP_STORE, [private, 0, 0, 1], b"x");
+    rig.ok(s, op::MAP_STORE, [private, 0, 2, 1], b"y");
+    let mut first = None;
+    for _ in 0..8 {
+        let map = rig.ok(s, op::MAP, [fixed, 0, 0, 4096], &[]).0[0];
+        first.get_or_insert(map);
+        assert_eq!(&rig.ok(s, op::MAP_PAGE, [map, 0, 0, 0], &[]).1[..3], b"abc");
+    }
+    let first = first.unwrap();
+    assert_eq!(rig.ok(s, op::MAP_STAT, [first, 0, 0, 0], &[]).0[0], 0);
+    assert_eq!(&rig.ok(s, op::MAP_PAGE, [first, 0, 0, 0], &[]).1[..3], b"abc");
+    rig.ok(s, op::TRUNCATE | DURABLE, [file, 0, 2, 0], &[]);
+    assert_eq!(rig.call(s, op::WRITE_BACK, [private, 0, 0, 3], &[]).0, status::INVALID);
+    assert_eq!(rig.read(s, file, 0, 3).unwrap(), b"ab");
+    assert_eq!(&rig.ok(s, op::MAP_PAGE, [private, 0, 0, 0], &[]).1[..3], b"xby");
+    assert_eq!(rig.ok(s, op::WRITE_BACK, [private, 0, 0, 1], &[]).0[0], 1);
+    assert_eq!(rig.read(s, file, 0, 3).unwrap(), b"xb");
+    rig.sound();
 }

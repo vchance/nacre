@@ -55,8 +55,12 @@ impl Arch for Hw {
         paging::publish_tables()
     }
 
-    fn sync_code(address: usize, length: usize) {
-        arch::sync_code(address, length)
+    fn clean_code(address: usize, length: usize) {
+        arch::clean_code(address, length)
+    }
+
+    fn invalidate_code() {
+        arch::invalidate_code()
     }
 
     fn table_entry(address: usize) -> u64 {

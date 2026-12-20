@@ -22,6 +22,10 @@ pub enum Fault {
     Memory {
         address: usize,
         access: Access,
+        /// Refused for want of a translation or of permission, so that an
+        /// entry that allows the access lets a retry through. Not so for
+        /// misalignment, a bad address or an abort from the bus.
+        translation: bool,
     },
     IllegalInstruction,
     Breakpoint,

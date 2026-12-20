@@ -69,16 +69,24 @@ pub fn init() {
 pub fn decode(frame: &Frame) -> Fault {
     let class = (frame.esr >> 26) & 0x3f;
     let address = frame.far as usize;
+    // The fault status code of an abort: translation (levels 0 to 3), access
+    // flag and permission faults.
+    let translation = matches!(frame.esr & 0x3f, 0x04..=0x07 | 0x09..=0x0b | 0x0d..=0x0f);
     match class {
         0x00 => Fault::IllegalInstruction,
         0x20 | 0x21 => Fault::Memory {
             address,
             access: Access::Execute,
+            translation,
         },
         0x24 | 0x25 => {
             let write = frame.esr & (1 << 6) != 0;
             let access = if write { Access::Write } else { Access::Read };
-            Fault::Memory { address, access }
+            Fault::Memory {
+                address,
+                access,
+                translation,
+            }
         }
         0x3c => Fault::Breakpoint,
         _ => Fault::Unknown { code: frame.esr },

@@ -481,7 +481,14 @@ pub fn decode(frame: &Frame) -> Fault {
             } else {
                 Access::Read
             };
-            Fault::Memory { address, access }
+            // Reserved bit, protection key and SGX violations are not
+            // cured by the entry's permissions.
+            let translation = frame.error & (1 << 3 | 1 << 5 | 1 << 15) == 0;
+            Fault::Memory {
+                address,
+                access,
+                translation,
+            }
         }
         vector => Fault::Unknown { code: vector },
     }

@@ -505,6 +505,20 @@ fn reuses(blocks: u64, steps: &[Step]) -> bool {
 }
 
 #[test]
+fn shrink_and_regrow_across_checkpoint() {
+    // A hole in the new version must not expose bytes from the old tail.
+    let steps = [
+        txn(vec![create("tail"), write("tail", 0, 7, 40_000)]),
+        Step::Checkpoint,
+        quiet(vec![Op::Truncate { path: "tail".into(), size: 4095 }]),
+        quiet(vec![write("tail", 32_769, 8, 17)]),
+        Step::Checkpoint,
+        txn(vec![write("tail", 4094, 9, 4)]),
+    ];
+    scenario("regrow", 512, &steps, &Depth::chosen(), &mut Stats::default());
+}
+
+#[test]
 fn everyday_changes() {
     let mut stats = Stats::default();
     scenario("everyday", 512, &everyday(), &Depth::chosen(), &mut stats);

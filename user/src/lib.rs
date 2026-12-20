@@ -15,6 +15,7 @@ pub mod guarded;
 pub mod heap;
 pub mod link;
 pub mod latency;
+pub mod pager;
 pub mod priority;
 pub mod recover;
 pub mod reserve;
@@ -292,6 +293,9 @@ pub fn fault_handler(target: u64, endpoint: u64, badge: u64) -> Result<(), Error
 /// What a fault message says: see `abi::fault`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Fault {
+    /// Zero for an ordinary fault. For a failed region access, the pager
+    /// cause or a kernel value from abi::fault::cause.
+    pub cause: u32,
     pub kind: u64,
     pub address: u64,
     pub ip: u64,
@@ -303,7 +307,11 @@ impl Fault {
     /// The fault `message` tells of; `None` if a program sent it.
     pub fn of(message: &Message) -> Option<Fault> {
         let [kind, address, ip, last] = message.words;
-        (message.flags & flags::FAULT != 0).then_some(Fault {
+        if message.flags & flags::FAULT == 0 || u64::from(message.label) == abi::fault::kind::REGION {
+            return None;
+        }
+        Some(Fault {
+            cause: message.label,
             kind,
             address,
             ip,
@@ -658,7 +666,7 @@ pub fn map_with_notice(memory: u64, address: usize, notification: u64, bits: u64
 /// Sets this program's recovery range, of which it has one: a thread that
 /// takes a fault reading or writing memory while it runs code in
 /// `start..end` goes on at `resume`, with the address it could not reach in
-/// its first argument register, in place of ending the program. All three
+/// its first argument register and the pager cause or zero in the second. All three
 /// zero removes the range. Programs use `guarded`, which owns the range.
 /// Crate-private so a second library cannot take that range
 /// (`docs/ipc.md`, decision 52).

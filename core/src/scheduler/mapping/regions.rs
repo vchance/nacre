@@ -1,0 +1,571 @@
+//! All changes run under the exclusive world lock. No table or source
+//! reference can disappear between validation and publication.
+use super::*;
+use crate::frames::FrameBox;
+use crate::pager::{Attachment, Source, binding::Binding};
+use crate::pager::{Refusal, Region};
+
+/// Where a thread's `REGION_MAP` is, between its two holds: the capability it
+/// named and its arguments. The second checks everything again.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::scheduler) struct RegionMapWork {
+    id: u64,
+    args: [u64; WORDS],
+}
+
+fn status_for(error: Refusal) -> u64 {
+    match error {
+        Refusal::Invalid | Refusal::SplitAt(_) => status::INVALID,
+        Refusal::Occupied => status::OCCUPIED,
+        Refusal::Full => status::FULL,
+        Refusal::NotPermitted => status::NOT_PERMITTED,
+        Refusal::NoMemory => status::NO_MEMORY,
+        Refusal::Gone => status::GONE,
+    }
+}
+
+fn access(word: u64) -> Result<Access, u64> {
+    match word {
+        abi::access::READ_ONLY => Ok(Access::ReadOnly),
+        abi::access::READ_WRITE => Ok(Access::Data),
+        abi::access::READ_EXECUTE => Ok(Access::Code),
+        _ => Err(status::INVALID),
+    }
+}
+
+impl<H: Host> Global<H> {
+    pub(in crate::scheduler) fn pager_child(&self, place: usize) -> Option<(ObjectId, Capability)> {
+        let n = place.checked_sub(PAGER_BASE)?;
+        let id = self.domains.get(n / 64)?.as_ref()?.regions.as_ref()?.places[n % 64]?;
+        Some((id, self.attachment(id)?.binding.endpoint()?))
+    }
+
+    fn state(&mut self, id: ObjectId) -> &mut Option<FrameBox<H, Attachment>> {
+        let Some(Object::Region { attachment, .. }) = self.objects.get_mut(id) else {
+            unreachable!()
+        };
+        attachment
+    }
+}
+
+impl<H: Host> Locked<'_, '_, H> {
+    pub(in crate::scheduler) fn close_pager(&mut self, place: usize) {
+        let (id, child) = self.g.pager_child(place).expect("live pager child");
+        self.g.state(id).as_mut().unwrap().binding.close(child.id);
+        self.cancel_pager_waits(id);
+        self.g.tree.remove(place);
+        self.release(child.object);
+    }
+
+    /// A region call by thread `t` of domain `d`. `Err` is what is left of
+    /// the thread when a `REGION_MAP` takes a second hold.
+    pub(in crate::scheduler) fn region_call(
+        &mut self,
+        t: usize,
+        d: usize,
+        number: u64,
+        args: [u64; WORDS],
+    ) -> Result<Reply, Flow> {
+        match self.region_hold(d, number, args) {
+            Ok(Some(reply)) => Ok(reply),
+            Ok(None) => {
+                let id = self.tables[d].get(args[0]).expect("just used").id;
+                self.s.working.fetch_or(1 << t, Relaxed);
+                self.s.thread(t).work = Some(Work::RegionMap(RegionMapWork { id, args }));
+                Err(Flow::Working(false))
+            }
+            Err(status) => Ok(Err(status)),
+        }
+    }
+
+    /// The second hold of thread `t`'s `REGION_MAP`.
+    pub(in crate::scheduler) fn continue_region_map(
+        &mut self,
+        t: usize,
+        work: RegionMapWork,
+    ) -> Flow {
+        let d = self.s.domain_of(t);
+        // The slot may hold another region by now.
+        let reply = if self.tables[d].get(work.args[0]).map(|c| c.id) == Ok(work.id) {
+            match self.region_call(t, d, call::REGION_MAP, work.args) {
+                Ok(reply) => reply,
+                Err(flow) => return flow,
+            }
+        } else {
+            Err(status::GONE)
+        };
+        self.clear_work(t);
+        self.s.complete(t, reply)
+    }
+
+    /// One hold of a region call. `Ok(None)` if a `REGION_MAP` has linked
+    /// some of the tables it needs and has to be made again.
+    fn region_hold(
+        &mut self,
+        d: usize,
+        number: u64,
+        args: [u64; WORDS],
+    ) -> Result<Option<Reply>, u64> {
+        let [slot, page, source, offset, count, mode, ..] = args;
+        if number == call::REGION_CREATE {
+            let target = self.domain_running(d, slot, rights::CONTROL)?;
+            let dest = self.tables[d].check_free(mode).map_err(status_of)?;
+            let region = self
+                .make_region(
+                    target,
+                    page as usize,
+                    source as usize,
+                    access(offset)?,
+                    count,
+                )
+                .map_err(status_for)?;
+            let handle = self.g.objects.retain(region.object);
+            let cap = self.new_capability(handle, rights::PAGE | rights::CONTROL);
+            self.install_at(d, dest, cap, None)?;
+            return Ok(Some(DONE));
+        }
+        let id = self
+            .capability(d, slot, rights::PAGE, |o| {
+                matches!(o, Object::Region { .. })
+            })?
+            .object;
+        let record = self
+            .g
+            .objects
+            .get(id)
+            .and_then(Object::mapped)
+            .ok_or(status::GONE)?;
+        let record = *self.g.records.get(record);
+        let target = usize::from(record.domain);
+        if self.domain(target).ending {
+            return Err(status::GONE);
+        }
+        let region = self
+            .g
+            .pager_region(target, record.address)
+            .ok_or(status::GONE)?;
+        if number == call::REGION_ATTACH {
+            return Ok(Some(self.attach_region(
+                d,
+                target,
+                region,
+                [page, source],
+                offset,
+                count,
+            )));
+        }
+        let mut state = self.g.state(id).take().ok_or(status::GONE)?;
+        let current = self.current;
+        let domain = self.g.domains[target].as_mut().unwrap();
+        let shoot = || H::unmapped(target, current);
+        let result = if number == call::REGION_MAP {
+            access(mode).and_then(|kind| {
+                let before = domain.space.table_count();
+                domain
+                    .space
+                    .set_limit(before + self.g.objects.left(domain.budget));
+                let result = state.binding.map_pages(
+                    &mut domain.space,
+                    &self.g.objects,
+                    source as usize,
+                    page as usize,
+                    offset as usize,
+                    count as usize,
+                    kind,
+                    shoot,
+                );
+                // More tables than one hold links: link some, and go again.
+                let split = matches!(result, Err(Refusal::SplitAt(_)));
+                let result = if split {
+                    domain
+                        .space
+                        .link_region_tables(region.start + page as usize * PAGE, count as usize)
+                } else {
+                    result
+                };
+                let used = domain.space.table_count() - before;
+                assert!(self.g.objects.charge(domain.budget, used));
+                domain.charged += used;
+                result.map_err(status_for)?;
+                Ok((!split).then_some(DONE))
+            })
+        } else {
+            let range = (page as usize, source as usize);
+            let before = domain.space.table_count();
+            let shoot = || {
+                H::unmapped(target, current);
+                // Tables are about to be freed: not while this core has them.
+                if current == Some(target) {
+                    H::deactivate_paging();
+                }
+            };
+            let begin = match state.unmap {
+                Some(old) if old == range && !state.binding.draining() => Ok(()),
+                Some(_) => Err(Refusal::Occupied),
+                None => state.binding.begin_unmap(range.0, range.1),
+            };
+            let result = begin
+                .and_then(|()| state.binding.unmap_step(&mut domain.space, shoot))
+                .map(|done| {
+                    state.unmap = (!done).then_some(range);
+                    Some(Ok(Some([status::OK, u64::from(done), 0, 0, 0, 0, 0, 0])))
+                })
+                .map_err(status_for);
+            let freed = before - domain.space.table_count();
+            domain.charged -= freed;
+            self.g.objects.refund(domain.budget, freed);
+            result
+        };
+        *self.g.state(id) = Some(state);
+        result
+    }
+
+    fn attach_region(
+        &mut self,
+        d: usize,
+        target: usize,
+        region: Region,
+        slots: [u64; 2],
+        endpoint: u64,
+        badge: u64,
+    ) -> Reply {
+        let id = region.object;
+        let parent = ipc_capability(&self.tables[d], endpoint, rights::SEND, Kind::Endpoint)?;
+        if self.g.closed[usize::from(parent.slot)].load(Relaxed) {
+            return Err(status::GONE);
+        }
+        let child = self.derived(d, endpoint, rights::SEND, 0)?;
+        let mut sources = [None; 2];
+        for (i, slot) in slots.into_iter().enumerate() {
+            if slot == NO_SLOT {
+                continue;
+            }
+            let cap = self.capability(d, slot, rights::READ, |o| {
+                matches!(o, Object::Memory { .. })
+            })?;
+            sources[i] = Some(Source {
+                object: cap.object,
+                rights: cap.rights,
+                pages: self.g.objects.get(cap.object).unwrap().page_count(),
+            });
+        }
+        let badged = self.g.attachment(id).map(|a| a.binding.badge());
+        let mut binding = self
+            .g
+            .attachment(id)
+            .map_or_else(|| Binding::new(region), |a| a.binding.clone());
+        let old = binding.attach(sources, child, badge).map_err(status_for)?;
+        let mut links = [None; 2];
+        // Reserve both links before disturbing the old attachment.
+        for (i, source) in sources.into_iter().enumerate() {
+            let Some(source) = source else { continue };
+            let bond = Bond::Derived(slot_place(d, slots[i] as usize));
+            let link = match self.map_record(target, source.object, region.start, bond, None) {
+                Ok(link) => link,
+                Err(error) => {
+                    for link in links.into_iter().flatten() {
+                        self.unlink_record(link);
+                    }
+                    return Err(error);
+                }
+            };
+            let g = &mut *self.g;
+            let Some(Object::Memory {
+                mapped, regions, ..
+            }) = g.objects.get_mut(source.object)
+            else {
+                unreachable!()
+            };
+            g.records.unlink(records::OBJECT, mapped, link);
+            g.records.link(records::OBJECT, regions, link);
+            let made = g.records.get_mut(link);
+            (made.pages, made.source, made.notice) = (0, true, id);
+            links[i] = Some(link);
+        }
+        let place = if let Some(state) = self.g.state(id).as_mut() {
+            let place = state.place;
+            let prior = state.links;
+            state.binding = binding;
+            state.links = links;
+            for link in prior.into_iter().flatten() {
+                self.unlink_record(link);
+            }
+            place
+        } else {
+            let budget = self.domain(target).budget;
+            let index = self
+                .domain(target)
+                .regions
+                .as_ref()
+                .unwrap()
+                .places
+                .iter()
+                .position(Option::is_none)
+                .unwrap();
+            let place = PAGER_BASE + target * 64 + index;
+            let state = if self.g.objects.charge(budget, 1) {
+                let frame = FrameBox::new(Attachment {
+                    binding,
+                    links,
+                    place,
+                    unmap: None,
+                });
+                if frame.is_none() {
+                    self.g.objects.refund(budget, 1);
+                }
+                frame
+            } else {
+                None
+            };
+            if state.is_none() {
+                for link in links.into_iter().flatten() {
+                    self.unlink_record(link);
+                }
+                return Err(status::NO_MEMORY);
+            }
+            *self.g.state(id) = state;
+            self.domain(target).regions.as_mut().unwrap().places[index] = Some(id);
+            self.domain(target).charged += 1;
+            place
+        };
+        self.g.objects.hold(child.object);
+        if let Some(old) = old {
+            self.g.tree.remove(place);
+            self.release(old.object);
+        }
+        self.g
+            .tree
+            .insert(place, Some(slot_place(d, endpoint as usize)));
+        // A new endpoint or badge: what waits on the old is delivered again.
+        // With neither changed, the pager that has a fault may still answer it.
+        if old.is_some_and(|old| old.object != child.object || badged != Some(badge)) {
+            self.redeliver_pager_waits(region, child, badge);
+        }
+        DONE
+    }
+
+    pub(super) fn detach_step(
+        &mut self,
+        d: usize,
+        id: ObjectId,
+        allowance: &mut Allowance,
+    ) -> bool {
+        let Some(mut state) = self.g.state(id).take() else {
+            return true;
+        };
+        if !state.binding.draining() {
+            self.cancel_pager_waits(id);
+            let source = state
+                .binding
+                .sources()
+                .into_iter()
+                .flatten()
+                .next()
+                .unwrap();
+            state.binding.lose_source(source.object);
+        }
+        if state.binding.pending() {
+            let current = self.current;
+            let space = &mut self.domain(d).space;
+            let before = space.table_count();
+            let done = state
+                .binding
+                .unmap_within(space, allowance.left(), || {
+                    H::unmapped(d, current);
+                    // As `REGION_UNMAP` does.
+                    if current == Some(d) {
+                        H::deactivate_paging();
+                    }
+                })
+                .expect("valid region");
+            let freed = before - self.domain(d).space.table_count();
+            self.domain(d).charged -= freed;
+            let budget = self.domain(d).budget;
+            self.g.objects.refund(budget, freed);
+            allowance.took(UNMAP_PAGES);
+            if !done {
+                *self.g.state(id) = Some(state);
+                return false;
+            }
+        } else {
+            allowance.took(0);
+        }
+        if let Some(child) = state.binding.finish_detach().unwrap() {
+            self.g.tree.remove(state.place);
+            self.release(child.object);
+        }
+        for link in state.links.into_iter().flatten() {
+            self.unlink_record(link);
+        }
+        self.domain(d).regions.as_mut().unwrap().places[(state.place - PAGER_BASE) % 64] = None;
+        drop(state);
+        self.domain(d).charged -= 1;
+        let budget = self.domain(d).budget;
+        self.g.objects.refund(budget, 1);
+        true
+    }
+}
+
+impl<H: Host> Locked<'_, '_, H> {
+    fn make_region(
+        &mut self,
+        d: usize,
+        start: usize,
+        pages: usize,
+        ceiling: Access,
+        deadline: u64,
+    ) -> Result<Region, Refusal> {
+        let budget = self
+            .g
+            .domains
+            .get(d)
+            .and_then(Option::as_ref)
+            .filter(|domain| !domain.ending)
+            .ok_or(Refusal::Gone)?
+            .budget;
+        u32::try_from(pages).map_err(|_| Refusal::Invalid)?;
+        let handle = self
+            .create_charged(budget, 0, |_| {
+                Some(Object::Region {
+                    mapped: None,
+                    attachment: None,
+                })
+            })
+            .map_err(|_| Refusal::NoMemory)?;
+        let object = handle.keep();
+        let region = Region {
+            start,
+            pages,
+            ceiling,
+            deadline,
+            object,
+        };
+        let result = self.g.reserve_region(d, region).and_then(|()| {
+            if self
+                .map_record(d, object, start, Bond::Nothing, None)
+                .is_err()
+            {
+                assert!(self.g.release_region(d, region));
+                return Err(Refusal::NoMemory);
+            }
+            Ok(region)
+        });
+        self.release(object);
+        result
+    }
+}
+
+#[cfg(any(test, feature = "fake"))]
+impl<H: Host> Scheduler<H> {
+    /// Internal creation before capability publication. The returned name
+    /// is weak. The domain ring holds the reference, even for an empty range.
+    pub fn create_region(
+        &self,
+        d: usize,
+        start: usize,
+        pages: usize,
+        ceiling: Access,
+        deadline: u64,
+    ) -> Result<Region, Refusal> {
+        let mut slow = self.lock_slow(None);
+        let mut locked = slow.view();
+        locked.make_region(d, start, pages, ceiling, deadline)
+    }
+
+    /// Remove an unattached region by its generational name.
+    pub fn remove_region(&self, object: ObjectId) -> bool {
+        let mut slow = self.lock_slow(None);
+        let mut locked = slow.view();
+        let Some(&Object::Region {
+            mapped: Some(record),
+            ..
+        }) = locked.g.objects.get(object)
+        else {
+            return false;
+        };
+        locked.unmap_within(record, &mut Allowance::new((1, 1)))
+    }
+}
+
+impl<H: Host> Global<H> {
+    /// Reserve the range for a caller-owned region object under the world lock.
+    /// The caller is responsible for the object's own charge and lifetime.
+    fn reserve_region(&mut self, d: usize, region: Region) -> Result<(), Refusal> {
+        let domain = self
+            .domains
+            .get_mut(d)
+            .and_then(Option::as_mut)
+            .filter(|d| !d.ending)
+            .ok_or(Refusal::Gone)?;
+        if let Some(index) = &mut domain.regions {
+            return index.insert(&domain.space, region);
+        }
+        let budget = domain.budget;
+        if !self.objects.charge(budget, 1) {
+            return Err(Refusal::NoMemory);
+        }
+        let Some(mut index) = crate::frames::FrameBox::<H, crate::pager::Regions>::blank() else {
+            self.objects.refund(budget, 1);
+            return Err(Refusal::NoMemory);
+        };
+        if let Err(error) = index.insert(&domain.space, region) {
+            drop(index);
+            self.objects.refund(budget, 1);
+            return Err(error);
+        }
+        domain.regions = Some(index);
+        domain.charged += 1;
+        Ok(())
+    }
+
+    /// Called after the last shootdown. A stale object cannot release a reused range.
+    pub(super) fn release_region(&mut self, d: usize, region: Region) -> bool {
+        let Some(domain) = self.domains.get_mut(d).and_then(Option::as_mut) else {
+            return false;
+        };
+        let Some(index) = &mut domain.regions else {
+            return false;
+        };
+        if index.find(region.start) != Some(region) {
+            return false;
+        }
+        index.remove(region.start);
+        if index.is_empty() {
+            domain.regions = None;
+            domain.charged -= 1;
+            self.objects.refund(domain.budget, 1);
+        }
+        true
+    }
+}
+
+impl<H: Host> Global<H> {
+    pub(in crate::scheduler) fn pager_region(&self, d: usize, address: usize) -> Option<Region> {
+        self.domains
+            .get(d)?
+            .as_ref()?
+            .regions
+            .as_ref()?
+            .find(address)
+    }
+
+    pub(super) fn attachment(&self, id: ObjectId) -> Option<&crate::pager::Attachment> {
+        match self.objects.get(id)? {
+            Object::Region { attachment, .. } => attachment.as_deref(),
+            _ => None,
+        }
+    }
+
+    pub(in crate::scheduler) fn pager_delivery(
+        &self,
+        d: usize,
+        address: usize,
+        mode: u64,
+        now: u64,
+    ) -> Option<crate::pager::binding::Delivery> {
+        let region = self.pager_region(d, address)?;
+        self.attachment(region.object)?
+            .binding
+            .delivery(address, mode, now)
+    }
+}

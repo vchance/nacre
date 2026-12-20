@@ -45,7 +45,7 @@ struct Page([u8; PAGE]);
 thread_local! {
     /// Where physical address 0 is, the sandbox allocator and the kernel pool's.
     static MACHINE: Cell<Option<MachineParts>> = const { Cell::new(None) };
-    /// The ranges `sync_code` was called for.
+    /// The ranges `clean_code` was called for.
     static SYNCED: RefCell<Vec<(usize, usize)>> = const { RefCell::new(Vec::new()) };
     /// What the scheduler asked the host to do, for tests to look at.
     static HOST: RefCell<HostLog> = const { RefCell::new(HostLog::new()) };
@@ -434,7 +434,7 @@ impl World {
         IN_WINDOW.with(|w| *w.borrow_mut() = Some(Box::new(f)));
     }
 
-    /// The ranges passed to `sync_code` so far, as (address, length).
+    /// The ranges passed to `clean_code` so far, as (address, length).
     pub fn synced(&self) -> Vec<(usize, usize)> {
         SYNCED.with(|synced| synced.borrow().clone())
     }
@@ -567,7 +567,7 @@ impl Arch for Fake {
         MACHINE.get().expect("no machine on this thread").2
     }
 
-    fn sync_code(address: usize, length: usize) {
+    fn clean_code(address: usize, length: usize) {
         SYNCED.with(|synced| synced.borrow_mut().push((address, length)));
     }
 
@@ -636,11 +636,16 @@ impl Host for Fake {
         }
     }
 
+    fn mapping_fault(fault: &&'static str) -> bool {
+        // "align" is a write the tables could allow and the machine refuses.
+        *fault != "align"
+    }
+
     fn resume_at(context: &mut FakeContext, address: usize) {
         context.entry = address;
     }
 
-    fn recover_at(context: &mut FakeContext, address: usize, unreached: u64) {
+    fn recover_at(context: &mut FakeContext, address: usize, unreached: u64, _cause: u64) {
         context.entry = address;
         context.argument = unreached as usize;
     }

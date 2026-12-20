@@ -85,6 +85,11 @@ impl Context {
         self.frame.registers[Frame::RDI] = value;
     }
 
+    /// Second argument to a recovery entry.
+    pub fn set_fault_cause(&mut self, cause: u64) {
+        self.frame.registers[Frame::RSI] = cause;
+    }
+
     pub fn instruction_pointer(&self) -> u64 {
         self.frame.rip
     }
@@ -161,4 +166,7 @@ pub fn trapped(frame: &Frame) -> ! {
 }
 
 /// x86 keeps its instruction cache coherent by itself.
-pub fn sync_code(_address: usize, _length: usize) {}
+pub fn clean_code(_address: usize, _length: usize) {}
+
+/// Nothing to do, for the same reason.
+pub fn invalidate_code() {}

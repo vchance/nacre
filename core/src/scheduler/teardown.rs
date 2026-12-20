@@ -54,7 +54,7 @@
 use super::*;
 use crate::metrics::Reclaimed;
 use allocate::Reclaim;
-use mapping::{Freeing, MapWork};
+use mapping::{Freeing, MapWork, RegionMapWork};
 
 /// What a thread doing a `DESTROY` has left to do. It holds a reference to the
 /// budget, so that the number stays the budget's while the thread has it.
@@ -73,6 +73,9 @@ pub(super) enum Work {
     End(End),
     /// A `MAP` or `MAP_INTO` of more pages than one hold maps (`mapping`).
     Map(MapWork),
+    /// A `REGION_MAP` that lacked more page tables than one hold links, which
+    /// holds nothing: it is made again from its arguments (`mapping`).
+    RegionMap(RegionMapWork),
     /// Freeing memory the thread's call dropped the last reference to,
     /// before the call is answered (`mapping`).
     Free(Freeing),
@@ -207,6 +210,7 @@ impl<H: Host> Locked<'_, '_, H> {
             Some(Work::Reclaim(_)) => return Flow::Working(false),
             Some(Work::End(end)) => return self.continue_end(t, end),
             Some(Work::Map(mapping)) => return self.continue_map(t, mapping),
+            Some(Work::RegionMap(mapping)) => return self.continue_region_map(t, mapping),
             Some(Work::Free(freeing)) => return self.continue_free(t, freeing),
             Some(Work::Reply(status)) => {
                 self.clear_work(t);
@@ -505,7 +509,10 @@ impl<H: Host> Locked<'_, '_, H> {
                     Some(Object::Memory { .. }) => Reclaimed::Memory,
                     _ => Reclaimed::Device,
                 };
-                let mapped = self.g.objects.get(id).and_then(Object::mapped);
+                let mapped = match self.g.objects.get(id) {
+                    Some(Object::Memory { regions: Some(record), .. }) => Some(*record),
+                    object => object.and_then(Object::mapped),
+                };
                 if let Some(record) = mapped {
                     let mut allowance = Allowance::new(self.g.unmap_step);
                     self.unmap_within(record, &mut allowance);
@@ -609,6 +616,13 @@ impl<H: Host> Locked<'_, '_, H> {
                 s.metrics.budget_destroyed();
                 None
             }
+            Object::Region { mapped, .. } => {
+                if let Some(record) = *mapped {
+                    self.unmap_within(record, &mut Allowance::new(self.g.unmap_step));
+                    return;
+                }
+                None
+            }
             Object::Range { .. } => None,
             Object::DeviceControl | Object::Service(_) => unreachable!("the kernel's own"),
         };
@@ -657,6 +671,7 @@ impl<H: Host> Locked<'_, '_, H> {
         let s = self.s;
         self.g.closed[usize::from(slot)].store(true, Relaxed);
         s.endpoint(slot).close();
+        self.close_endpoint_pagers(id);
         for t in 0..MAX_THREADS {
             let Some(wait) = s.threads.wait(t) else {
                 continue;
