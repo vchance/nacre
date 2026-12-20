@@ -916,3 +916,38 @@ fn pager_reattach_delivers_waiting_faults_again_with_their_deadline() {
         }
     }
 }
+
+#[test]
+fn pager_every_fault_in_flight_moves_with_the_pager_and_fails_with_it() {
+    let (mut s, first, region, source, child) = pager_parts(NEVER);
+    let mut threads = vec![first];
+    threads.extend((0..2).map(|_| s.thread(child)));
+    for thread in &threads {
+        assert_eq!(s.write_fault(thread.t, CLIENT_ADDRESS), Outcome::Blocked);
+    }
+    s.rig.check();
+    // One is bound to the reply object, two queue at the endpoint.
+    assert!(matches!(s.receive(), Outcome::Reply(_)));
+    let endpoint = s.rig.ok(s.s, call::CREATE, [B, abi::kind::ENDPOINT, 0, 0])[1];
+    let args = [region, source, NO_SLOT, endpoint, 456, 0, 0, 0];
+    assert_eq!(s.rig.call8(s.s, call::REGION_ATTACH, args), Outcome::Reply(OK));
+    s.rig.check();
+    let receive = [endpoint | REPLY << 16, 0, NONE, NEVER];
+    for _ in &threads {
+        assert!(matches!(s.rig.call(s.s, call::RECEIVE, receive), Outcome::Reply(_)));
+        assert_eq!(s.got().2, [456, 1, access::WRITE, 0]);
+        assert_eq!(s.answer(RESUME, 0), Outcome::Reply(OK));
+    }
+    for thread in &threads {
+        assert_eq!(s.resumed(thread.t), Some(CODE + 8));
+    }
+    for thread in &threads {
+        s.rig.ok(thread.t, call::RECOVER, [CODE, CODE + 32, CODE + 128, 0]);
+        assert_eq!(s.write_fault(thread.t, CLIENT_ADDRESS), Outcome::Blocked);
+    }
+    s.rig.ok(s.s, call::DELETE, [region, 0, 0, 0]);
+    for thread in &threads {
+        assert_eq!(s.resumed(thread.t), Some(CODE + 128));
+    }
+    s.rig.check();
+}

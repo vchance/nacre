@@ -9,7 +9,7 @@ use crate::pager::{Refusal, Region};
 /// it named and its arguments. The next hold checks everything again.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in crate::scheduler) struct RegionWork {
-    number: u64,
+    pub(in crate::scheduler) number: u64,
     id: u64,
     args: [u64; WORDS],
 }
@@ -36,8 +36,7 @@ fn access(word: u64) -> Result<Access, u64> {
 
 impl<H: Host> Global<H> {
     pub(in crate::scheduler) fn pager_child(&self, place: usize) -> Option<(ObjectId, Capability)> {
-        let n = place.checked_sub(PAGER_BASE)?;
-        let id = self.domains.get(n / 64)?.as_ref()?.regions.as_ref()?.places[n % 64]?;
+        let id = (*self.pager_places.get(place.checked_sub(PAGER_BASE)?)?)?;
         Some((id, self.attachment(id)?.binding.endpoint()?))
     }
 
@@ -55,6 +54,7 @@ impl<H: Host> Locked<'_, '_, H> {
         self.g.state(id).as_mut().unwrap().binding.close(child.id);
         self.cancel_pager_waits(id);
         self.g.tree.remove(place);
+        self.g.unlink_handler(place, child.slot);
         self.release(child.object);
     }
 
@@ -225,7 +225,8 @@ impl<H: Host> Locked<'_, '_, H> {
         let current = self.current;
         let domain = self.g.domains[target].as_mut().unwrap();
         let freed = domain.space.free_empty_tables(start, end, || {
-            H::unmapped(target, current);
+            // No pages: only tables that held none are going.
+            H::unmapped(target, current, 0);
             // Tables are about to be freed: not while this core has them.
             if current == Some(target) {
                 H::deactivate_paging();
@@ -308,56 +309,69 @@ impl<H: Host> Locked<'_, '_, H> {
             }
             place
         } else {
-            let budget = self.domain(target).budget;
-            let index = self
-                .domain(target)
-                .regions
-                .as_ref()
-                .unwrap()
-                .places
-                .iter()
-                .position(Option::is_none)
-                .unwrap();
-            let place = PAGER_BASE + target * 64 + index;
-            let state = if self.g.objects.charge(budget, 1) {
-                let frame = FrameBox::new(Attachment {
-                    binding,
-                    links,
-                    place,
-                    unmap: None,
-                });
-                if frame.is_none() {
-                    self.g.objects.refund(budget, 1);
+            match self.new_attachment(target, id, binding, links) {
+                Ok(place) => place,
+                Err(status) => {
+                    for link in links.into_iter().flatten() {
+                        self.unlink_record(link);
+                    }
+                    return Err(status);
                 }
-                frame
-            } else {
-                None
-            };
-            if state.is_none() {
-                for link in links.into_iter().flatten() {
-                    self.unlink_record(link);
-                }
-                return Err(status::NO_MEMORY);
             }
-            *self.g.state(id) = state;
-            self.domain(target).regions.as_mut().unwrap().places[index] = Some(id);
-            self.domain(target).charged += 1;
-            place
         };
         self.g.objects.hold(child.object);
         if let Some(old) = old {
+            self.g.unlink_handler(place, old.slot);
             self.g.tree.remove(place);
             self.release(old.object);
         }
         self.g
             .tree
             .insert(place, Some(slot_place(d, endpoint as usize)));
+        self.g.link_handler(place, child.slot);
         // A new endpoint or badge: what waits on the old is delivered again.
         // With neither changed, the pager that has a fault may still answer it.
         if old.is_some_and(|old| old.object != child.object || badged != Some(badge)) {
             self.redeliver_pager_waits(region, child, badge);
         }
         DONE
+    }
+
+    /// The attachment of region `id`, of domain `target`, which pays a frame
+    /// for it, at a free pager place. `FULL` if there is none.
+    fn new_attachment(
+        &mut self,
+        target: usize,
+        id: ObjectId,
+        binding: Binding,
+        links: [Option<crate::records::RecordId>; 2],
+    ) -> Result<usize, u64> {
+        let index = self
+            .g
+            .pager_places
+            .iter()
+            .position(Option::is_none)
+            .ok_or(status::FULL)?;
+        let place = PAGER_BASE + index;
+        let budget = self.domain(target).budget;
+        if !self.g.objects.charge(budget, 1) {
+            return Err(status::NO_MEMORY);
+        }
+        let Some(frame) = FrameBox::new(Attachment {
+            binding,
+            links,
+            place,
+            unmap: None,
+        }) else {
+            self.g.objects.refund(budget, 1);
+            return Err(status::NO_MEMORY);
+        };
+        *self.g.state(id) = Some(frame);
+        self.g.pager_places[index] = Some(id);
+        let domain = self.domain(target);
+        domain.regions.attached += 1;
+        domain.charged += 1;
+        Ok(place)
     }
 
     pub(super) fn detach_step(
@@ -408,13 +422,15 @@ impl<H: Host> Locked<'_, '_, H> {
         }
         if let Some(child) = state.binding.finish_detach().unwrap() {
             self.g.tree.remove(state.place);
+            self.g.unlink_handler(state.place, child.slot);
             self.release(child.object);
         }
         for link in state.links.into_iter().flatten() {
             self.unlink_record(link);
         }
-        self.domain(d).regions.as_mut().unwrap().places[(state.place - PAGER_BASE) % 64] = None;
+        self.g.pager_places[state.place - PAGER_BASE] = None;
         drop(state);
+        self.domain(d).regions.attached -= 1;
         self.domain(d).charged -= 1;
         let budget = self.domain(d).budget;
         self.g.objects.refund(budget, 1);
@@ -445,6 +461,7 @@ impl<H: Host> Locked<'_, '_, H> {
                 Some(Object::Region {
                     mapped: None,
                     attachment: None,
+                    waiters: None,
                 })
             })
             .map_err(|_| Refusal::NoMemory)?;
@@ -513,24 +530,16 @@ impl<H: Host> Global<H> {
             .and_then(Option::as_mut)
             .filter(|d| !d.ending)
             .ok_or(Refusal::Gone)?;
-        if let Some(index) = &mut domain.regions {
-            return index.insert(&domain.space, region);
-        }
+        let frames = domain.regions.check(&domain.space, &region)?;
         let budget = domain.budget;
-        if !self.objects.charge(budget, 1) {
+        if !self.objects.charge(budget, frames) {
             return Err(Refusal::NoMemory);
         }
-        let Some(mut index) = crate::frames::FrameBox::<H, crate::pager::Regions>::blank() else {
-            self.objects.refund(budget, 1);
-            return Err(Refusal::NoMemory);
-        };
-        if let Err(error) = index.insert(&domain.space, region) {
-            drop(index);
-            self.objects.refund(budget, 1);
+        if let Err(error) = domain.regions.insert(region) {
+            self.objects.refund(budget, frames);
             return Err(error);
         }
-        domain.regions = Some(index);
-        domain.charged += 1;
+        domain.charged += frames;
         Ok(())
     }
 
@@ -539,30 +548,19 @@ impl<H: Host> Global<H> {
         let Some(domain) = self.domains.get_mut(d).and_then(Option::as_mut) else {
             return false;
         };
-        let Some(index) = &mut domain.regions else {
-            return false;
-        };
-        if index.find(region.start) != Some(region) {
+        if domain.regions.find(region.start) != Some(region) {
             return false;
         }
-        index.remove(region.start);
-        if index.is_empty() {
-            domain.regions = None;
-            domain.charged -= 1;
-            self.objects.refund(domain.budget, 1);
-        }
+        let (_, freed) = domain.regions.remove(region.start).expect("found above");
+        domain.charged -= freed;
+        self.objects.refund(domain.budget, freed);
         true
     }
 }
 
 impl<H: Host> Global<H> {
     pub(in crate::scheduler) fn pager_region(&self, d: usize, address: usize) -> Option<Region> {
-        self.domains
-            .get(d)?
-            .as_ref()?
-            .regions
-            .as_ref()?
-            .find(address)
+        self.domains.get(d)?.as_ref()?.regions.find(address)
     }
 
     pub(super) fn attachment(&self, id: ObjectId) -> Option<&crate::pager::Attachment> {

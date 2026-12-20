@@ -165,6 +165,7 @@ impl<H: Host> Scheduler<H> {
         capability: Capability,
     ) -> Result<(), u64> {
         table.insert_at(slot, capability).map_err(status_of)?;
+        g.count_capability(&capability);
         g.tree.insert_root(slot_place(d, slot));
         Ok(())
     }

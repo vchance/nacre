@@ -56,6 +56,11 @@ pub(super) const DERIVED: usize = 1;
 /// under loom, so that the models interleave calls between them.
 pub const UNMAP_BATCH: usize = if cfg!(loom) { 1 } else { 16 };
 
+/// How many handlers and pagers one hold of an endpoint's end closes. As
+/// `UNMAP_BATCH`, which is what bounds it where they are closed by `DELETE`
+/// and `REVOKE`.
+pub const HANDLER_BATCH: usize = UNMAP_BATCH;
+
 /// How many pages one hold unmaps, and how many it frees, at most.
 pub const UNMAP_PAGES: usize = PAGE / 8;
 
@@ -255,9 +260,9 @@ impl<H: Host> Locked<'_, '_, H> {
         let mut end = end;
         // A reservation may have appeared since the previous batch: the batch
         // stops short of the first.
-        let reserved = domain.regions.as_ref().and_then(|r| {
-            r.first_in(record.address + at * PAGE, record.address + end * PAGE)
-        });
+        let reserved = domain
+            .regions
+            .first_in(record.address + at * PAGE, record.address + end * PAGE);
         if let Some(address) = reserved {
             end = (address - record.address) / PAGE;
             failed = Some(status::BAD_ADDRESS);
@@ -500,8 +505,10 @@ impl<H: Host> Locked<'_, '_, H> {
                 return false;
             }
             let g = &mut *self.g;
-            let region = g.domains[d].as_ref().and_then(|domain| domain.regions.as_ref())
-                .and_then(|index| index.find(record.address)).expect("linked region");
+            let region = g.domains[d]
+                .as_ref()
+                .and_then(|domain| domain.regions.find(record.address))
+                .expect("linked region");
             assert_eq!(region.object, record.object);
             assert!(g.release_region(d, region));
             allowance.took(0);
@@ -607,22 +614,37 @@ impl<H: Host> Locked<'_, '_, H> {
     }
 
     /// Whether a capability that can be used, other than the one in `slot` of
-    /// domain `d`, names `object`. A sweep of the tables.
+    /// domain `d`, names `object`. From the object's count, which includes
+    /// that one unless it is being deleted.
     pub(super) fn held_elsewhere(&self, d: usize, slot: usize, object: ObjectId) -> bool {
-        self.tables.iter().enumerate().any(|(e, table)| {
-            table
-                .iter()
-                .any(|(s, c)| c.object == object && (e, s) != (d, slot))
-        })
+        let own = self.counted(d, slot, object).is_some();
+        self.g.objects.held(object).0 > u32::from(own)
     }
 
     /// As `held_elsewhere`, counting only capabilities with `CONTROL`.
     fn controlled_elsewhere(&self, d: usize, slot: usize, object: ObjectId) -> bool {
-        self.tables.iter().enumerate().any(|(e, table)| {
-            table.iter().any(|(s, c)| {
-                c.object == object && c.rights & rights::CONTROL != 0 && (e, s) != (d, slot)
-            })
-        })
+        let own = self
+            .counted(d, slot, object)
+            .is_some_and(|c| c.rights & rights::CONTROL != 0);
+        self.g.objects.held(object).1 > u32::from(own)
+    }
+
+    /// The capability in `slot` of domain `d`, if the count of `object`
+    /// includes it.
+    fn counted(&self, d: usize, slot: usize, object: ObjectId) -> Option<Capability> {
+        self.tables[d]
+            .get(slot as u64)
+            .ok()
+            .filter(|c| c.object == object)
+    }
+
+    /// Marks the capability in `slot` of domain `d` as being deleted: from
+    /// now on it is of no use, and is not counted.
+    pub(super) fn set_deleting(&mut self, d: usize, slot: usize) {
+        if let Ok(capability) = self.tables[d].get(slot as u64) {
+            self.g.uncount_capability(&capability);
+        }
+        self.tables[d].set_deleting(slot);
     }
 
     /// A mapping that must go before the capability in `slot` of domain `d`
@@ -660,7 +682,7 @@ impl<H: Host> Locked<'_, '_, H> {
         if self.tables[d].peek(slot).is_none() {
             return true;
         }
-        self.tables[d].set_deleting(slot);
+        self.set_deleting(d, slot);
         while let Some(record) = self.blocking(d, slot) {
             if allowance.spent() {
                 return false;
@@ -672,6 +694,13 @@ impl<H: Host> Locked<'_, '_, H> {
                 return false;
             }
             self.dma_unblock(d, slot, allowance);
+        }
+        while let Some(endpoint) = self.pagers_block(d, slot) {
+            if allowance.spent() {
+                return false;
+            }
+            self.close_blocking_pager(d, slot, endpoint);
+            allowance.took(0);
         }
         self.delete_finish(d, slot);
         true
@@ -740,7 +769,11 @@ impl<H: Host> Locked<'_, '_, H> {
         let node = self.g.tree.node(place).expect("a capability has a node");
         debug_assert!(self.g.heads[usize::from(node)][OWN].is_none(), "still mapped through");
         self.hand_up(node, self.g.tree.parent(node));
+        let counted = !self.tables[d].is_deleting(slot);
         let capability = self.tables[d].remove(slot).expect("a capability to delete");
+        if counted {
+            self.g.uncount_capability(&capability);
+        }
         self.g.tree.remove(place);
         match capability.kind {
             Kind::Interrupt => self.unbind_through(capability.slot, capability.id),
@@ -925,7 +958,7 @@ impl<H: Host> Locked<'_, '_, H> {
             assert_eq!(ring.len(), domain.records.len(), "domain {d}'s ring and its pool");
             assert_eq!(
                 domain.charged,
-                domain.space.table_count() + domain.records.pages() + domain.regions.as_deref().map_or(0, crate::pager::Regions::frames),
+                domain.space.table_count() + domain.records.pages() + domain.regions.frames(),
                 "domain {d} is charged for its tables and records"
             );
             for id in ring {
@@ -940,7 +973,7 @@ impl<H: Host> Locked<'_, '_, H> {
                     continue;
                 }
                 if let Object::Region { mapped, .. } = object {
-                    let region = domain.regions.as_ref().unwrap().find(record.address).unwrap();
+                    let region = domain.regions.find(record.address).unwrap();
                     assert_eq!(region.object, record.object);
                     assert_eq!(region.pages, record.pages as usize);
                     assert_eq!(*mapped, Some(id));

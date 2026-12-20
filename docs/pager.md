@@ -22,9 +22,10 @@ and after explicit private write-back.
 This is the kernel design behind `docs/filesystem.md` section 12.4.4.
 That section is the requirement. A name or an argument here may change.
 A bound there may not be weakened: 512 pages, 2 048 entries read, at
-most three new page-table frames, at most 64 regions in one frame, no
-allocation on the fault path, and no hold longer than `docs/realtime.md`
-section 7.
+most three new page-table frames, at most three index frames read to find
+a region, no allocation on the fault path, and no hold longer than
+`docs/realtime.md` section 7. (Until 2026-12-19 the fourth was at most 64
+regions a domain, in one frame; the owner changed it.)
 
 The file-service protocol in `docs/filesystem-service.md` also supports
 eager snapshots, private edits and explicit write-back. The test pager
@@ -51,12 +52,24 @@ the region only if no other capability with `CONTROL` names it.
 ## 2. The record
 
 Each reservation uses a budgeted region object and one mapping record.
-The target domain pays for one sorted index frame for up to **64** regions.
-Creating a 65th answers `FULL`. The last removal returns the frame.
+The target domain pays for an index of its regions by address: a B+tree of
+frames, 100 regions a leaf and 250 children a frame above, at most three
+frames high (`core/src/pager/index.rs`). A domain has as many regions as
+its budget pays for. Three levels hold over a million and a half before
+`FULL` could be answered. Finding a region reads at most three frames and
+allocates nothing. `REGION_CREATE` allocates what the insertion needs, at
+most three frames, before it changes the tree, and answers `NO_MEMORY`
+with nothing changed. Removal joins neighbouring frames that fit in one,
+and returns those it empties.
 Attaching a pager currently costs one additional frame per attached
 region for binding state and one pooled record per source. This is more
 space than the original single-record estimate. Failed attachment
 returns any new records and leaves a previous attachment intact.
+An attached region also takes a place in the kernel's derivation tree, for
+the endpoint capability it holds. There are 1 024 such places for all
+domains together: `REGION_ATTACH` of an unattached region answers `FULL`
+when they are taken. This is the one fixed bound left here, until places
+move into what holds them (`docs/limits.md` L6).
 
 The record holds:
 
@@ -96,9 +109,9 @@ queued operations: `RECEIVE` stays a call.
 
 `REGION_CREATE (domain, address, pages, ceiling, deadline, destination)` → a region
 capability. Needs `CONTROL` on the domain. The domain's budget pays the
-record and, if this is the domain's first region, the frame of 64.
+record and the index frames the insertion needs, if any.
 `NO_MEMORY` if it cannot. `GONE` if the domain is ending. The overlap
-test reads the sorted frame (at most 64 records) and the page-table
+test reads the index (at most three frames, twice) and the page-table
 entries that cover the range. The range is aligned so that "empty" is
 read from those entries and the read is at most 2 048 of them. A range
 whose alignment would make the read longer is `INVALID`, not stepped.
@@ -368,7 +381,7 @@ lock.
 | Path | Order, outermost first | Bound of one hold |
 |---|---|---|
 | `REGION_CREATE`, `REGION_ATTACH`, `REGION_MAP`, `REGION_UNMAP`, `REGION_PROTECT` | The world lock, then every capability table in ascending order, as `MAP` and `MAP_INTO`. No endpoint lock | Section 3. A shootdown waits only for cores in that domain, as `core/src/shootdown.rs` does now, and the wait sits inside the world lock, as it does for `MAP` |
-| Raising the fault | The fault path's locks (`docs/faults.md` section 8): world lock, every table, then the region's endpoint, the reply, the thread's link, the thread. The region is found in the domain's frame before the endpoint lock. The timer entry is armed after the thread lock and before those locks are dropped, or the arm is noted and done once they are dropped: the timer lock stays inside its rank | Finding the region is at most 64 records. No allocation. The queue and the reply are the existing fault hold |
+| Raising the fault | The fault path's locks (`docs/faults.md` section 8): world lock, every table, then the region's endpoint, the reply, the thread's link, the thread. The region is found in the domain's index before the endpoint lock. The timer entry is armed after the thread lock and before those locks are dropped, or the arm is noted and done once they are dropped: the timer lock stays inside its rank | Finding the region reads at most three index frames. No allocation. The queue and the reply are the existing fault hold |
 | The deadline | Timer lock released first. Then the same object locks as a reply that unbinds a fault. Never the timer lock while holding them, and never them while a later take of the timer lock is still held | One thread |
 | Teardown | The locks of the path that caused it (`DELETE`, `REVOKE`, `DESTROY`, domain end). The region adds a ring walk those paths already do for mappings | Section 8 |
 
@@ -446,7 +459,7 @@ not design `BIND`.
    check reads at most 2 048 table entries, and refuses a span that
    would read more. A reader should check, on both architectures, that
    a 64 GiB range aligned above the leaves really is at most 2 048
-   entries, and that 64 regions is still enough for the three ceilings
+   entries, and that one region a ceiling is still enough for the three
    12.4.5 describes.
 2. Section 5's use of the reply label as the cause on the second
    fault, and of the second argument register on `RECOVER`. Both change

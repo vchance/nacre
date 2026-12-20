@@ -395,7 +395,7 @@ pub enum State {
     Stopping(ThreadId),
 }
 
-pub use mapping::{MAP_PAGES, UNMAP_BATCH, UNMAP_PAGES};
+pub use mapping::{HANDLER_BATCH, MAP_PAGES, UNMAP_BATCH, UNMAP_PAGES};
 #[cfg(any(test, feature = "fake"))]
 pub use mapping::{Mapping, Tie};
 use mapping::{Allowance, Bond, Deletion, Notice};
@@ -424,7 +424,7 @@ pub struct DomainState<H: Host> {
     /// into), and the pages their records are in, which its budget pays for.
     pub records: Pool<H>,
     /// One budgeted frame while any pager ranges are reserved.
-    pub(crate) regions: Option<crate::frames::FrameBox<H, crate::pager::Regions>>,
+    pub(crate) regions: crate::pager::Regions<H>,
     /// It has been ended, but a thread of it still runs on some core, so its
     /// address space stays until the last of them has stopped (see
     /// `Locked::end`). Its capabilities are gone and no new thread is made.
@@ -499,7 +499,12 @@ struct Armed {
 /// handler, then each thread's own.
 const TABLE_PLACES: usize = MAX_DOMAINS * cap::SLOTS;
 const PAGER_BASE: usize = TABLE_PLACES + MAX_DOMAINS + MAX_THREADS;
-pub const PLACES: usize = PAGER_BASE + MAX_DOMAINS * 64;
+/// How many regions can have a pager attached at once, whichever domains they
+/// are in: each takes a place in the derivation tree, which is one static
+/// table. Regions themselves are bounded by budgets only. Until places move
+/// into what holds them (`docs/limits.md` L6).
+pub const PAGER_PLACES: usize = MAX_DOMAINS * 64;
+pub const PLACES: usize = PAGER_BASE + PAGER_PLACES;
 
 fn slot_place(d: usize, slot: usize) -> usize {
     d * cap::SLOTS + slot
@@ -573,6 +578,11 @@ struct Thread<C> {
     fault: Option<FaultReport>,
     /// While the original register report is withheld from a pager.
     pager: Option<ObjectId>,
+    /// Whether it is on its region's list of waiters, and its neighbours
+    /// there. Changed under the exclusive world lock only.
+    pager_linked: bool,
+    pager_next: Option<u16>,
+    pager_prev: Option<u16>,
     /// The absolute time its pager wait ends, or `NEVER`: kept so that a
     /// fault delivered again to a new pager keeps it.
     pager_deadline: u64,
@@ -613,6 +623,9 @@ impl<C> Thread<C> {
             handler: None,
             fault: None,
             pager: None,
+            pager_linked: false,
+            pager_next: None,
+            pager_prev: None,
             pager_deadline: NEVER,
             fault_cause: 0,
             budget: None,
@@ -808,8 +821,15 @@ pub struct Global<H: Host> {
     port_masks: [u64; MAX_DOMAINS],
     /// DMA spaces and the PCI functions handed out (`scheduler::dma`).
     pub dma: crate::dma::Dma<H>,
-    /// The threads that have a fault handler of their own, a bit each.
-    handled: u64,
+    /// Which region has the pager place `PAGER_BASE + n`.
+    pager_places: [Option<ObjectId>; PAGER_PLACES],
+    /// Per endpoint slot: the first place of each of its two rings, of the
+    /// capabilities the kernel holds to it as a domain's or a thread's fault
+    /// handler (`HANDLERS`) and as a region's pager (`PAGERS`).
+    rings: [[u16; 2]; ENDPOINTS],
+    /// Per handler place (from `TABLE_PLACES` on): the next and the previous
+    /// on its ring.
+    ring_links: [[u16; 2]; PLACES - TABLE_PLACES],
     /// The threads waiting for a fault handler, a bit each.
     faulted: u64,
     /// Per thread: what is to be done about its fault once the call that
@@ -840,10 +860,70 @@ pub struct Global<H: Host> {
     queued: Option<Owed>,
 }
 
+/// No place: the end of a ring.
+const NO_PLACE: u16 = u16::MAX;
+const _: () = assert!(PLACES < NO_PLACE as usize);
+
+/// The two rings of an endpoint (`Global::rings`).
+pub(super) const HANDLERS: usize = 0;
+pub(super) const PAGERS: usize = 1;
+
+impl<H: Host> Global<H> {
+    fn ring_of(place: usize) -> usize {
+        if place >= PAGER_BASE { PAGERS } else { HANDLERS }
+    }
+
+    /// The first place on ring `which` of the endpoint in `slot`.
+    fn ring_head(&self, slot: Slot, which: usize) -> Option<usize> {
+        let head = self.rings[usize::from(slot)][which];
+        (head != NO_PLACE).then_some(usize::from(head))
+    }
+
+    /// The handler capability at `place` now names the endpoint in `slot`.
+    fn link_handler(&mut self, place: usize, slot: Slot) {
+        let head = &mut self.rings[usize::from(slot)][Self::ring_of(place)];
+        let next = core::mem::replace(head, place as u16);
+        self.ring_links[place - TABLE_PLACES] = [next, NO_PLACE];
+        if next != NO_PLACE {
+            self.ring_links[usize::from(next) - TABLE_PLACES][1] = place as u16;
+        }
+    }
+
+    /// The handler capability at `place`, to the endpoint in `slot`, is gone.
+    fn unlink_handler(&mut self, place: usize, slot: Slot) {
+        let [next, prev] = core::mem::replace(
+            &mut self.ring_links[place - TABLE_PLACES],
+            [NO_PLACE; 2],
+        );
+        if next != NO_PLACE {
+            self.ring_links[usize::from(next) - TABLE_PLACES][1] = prev;
+        }
+        if prev != NO_PLACE {
+            self.ring_links[usize::from(prev) - TABLE_PLACES][0] = next;
+        } else {
+            let head = &mut self.rings[usize::from(slot)][Self::ring_of(place)];
+            debug_assert_eq!(usize::from(*head), place, "on the ring it says");
+            *head = next;
+        }
+    }
+}
+
 /// The derivation tree: a node for each place a capability can be.
 type Derivations = Tree<PLACES, { PLACES.div_ceil(64) }>;
 
 impl<H: Host> Global<H> {
+    /// Counts `capability`, just put in a table, against its object.
+    fn count_capability(&self, capability: &Capability) {
+        self.objects
+            .count_capability(capability.object, capability.rights & rights::CONTROL != 0);
+    }
+
+    /// `capability`, counted by `count_capability`, can no longer be used.
+    fn uncount_capability(&self, capability: &Capability) {
+        self.objects
+            .uncount_capability(capability.object, capability.rights & rights::CONTROL != 0);
+    }
+
     /// Counts `capability`, about to be put in a table, if it lets its holder
     /// receive from an endpoint. See `Locked::note_received`.
     fn note_received(&self, capability: &Capability) {
@@ -964,7 +1044,9 @@ macro_rules! scheduler_body {
                 device_objects: [None; DEVICE_SLOTS],
                 port_masks: [0; MAX_DOMAINS],
                 dma: crate::dma::Dma::new(),
-                handled: 0,
+                pager_places: [None; PAGER_PLACES],
+                rings: [[NO_PLACE; 2]; ENDPOINTS],
+                ring_links: [[NO_PLACE; 2]; PLACES - TABLE_PLACES],
                 faulted: 0,
                 pending: [None; MAX_THREADS],
                 orphans: false,
@@ -1226,7 +1308,9 @@ impl<H: Host> Scheduler<H> {
         self.working.store(0, Relaxed);
         locked.g.port_masks.fill(0);
         locked.g.dma = crate::dma::Dma::new();
-        locked.g.handled = 0;
+        locked.g.pager_places.fill(None);
+        locked.g.rings.fill([NO_PLACE; 2]);
+        locked.g.ring_links.fill([NO_PLACE; 2]);
         locked.g.faulted = 0;
         locked.g.pending.fill(None);
         locked.g.orphans = false;
@@ -2571,6 +2655,10 @@ impl<H: Host> Scheduler<H> {
         let mut slow = self.lock_slow(None);
         let locked = slow.view();
         locked.check_tree();
+        locked.check_held();
+        locked.check_waiters();
+        #[cfg(any(test, feature = "fake"))]
+        locked.check_rings();
         #[cfg(any(test, feature = "fake"))]
         locked.check_mappings();
         #[cfg(any(test, feature = "fake"))]
@@ -2585,7 +2673,7 @@ impl<H: Host> Scheduler<H> {
             "a fault was left unsettled"
         );
         for i in 0..MAX_THREADS {
-            let (alive, thread_state, armed, flags, fault, dying, handler) = {
+            let (alive, thread_state, armed, flags, fault, dying) = {
                 let thread = self.thread(i);
                 (
                     thread.alive,
@@ -2594,10 +2682,8 @@ impl<H: Host> Scheduler<H> {
                     thread.flags,
                     thread.fault.is_some(),
                     thread.dying,
-                    thread.handler.is_some(),
                 )
             };
-            assert_eq!(locked.g.handled & 1 << i != 0, alive && handler, "thread {i}");
             assert_eq!(locked.g.faulted & 1 << i != 0, alive && fault, "thread {i}");
             // One cancelled while its core was zeroing outlives its thread
             // only until that core takes the lock. A thread between two steps
@@ -2907,6 +2993,95 @@ impl<H: Host> Locked<'_, '_, H> {
         }
     }
 
+    /// Panics unless every object's counts of capabilities are what a sweep
+    /// of the tables finds. For tests.
+    fn check_held(&self) {
+        let counted = |id: ObjectId| {
+            let swept = self.tables.iter().flat_map(|table| table.iter());
+            let (mut held, mut controls) = (0, 0);
+            for (_, c) in swept.filter(|(_, c)| c.object == id) {
+                held += 1;
+                controls += u32::from(c.rights & rights::CONTROL != 0);
+            }
+            assert_eq!(self.g.objects.held(id), (held, controls), "{id:?}");
+        };
+        // Every object something names, in a table or not.
+        for place in 0..PLACES {
+            let named = self.capability_at(place).filter(|c| c.object != cap::DEAD);
+            if let Some(capability) = named {
+                counted(capability.object);
+            }
+        }
+    }
+
+    /// Panics unless each region's list of waiters holds exactly the threads
+    /// a sweep of `pager` finds. For tests.
+    fn check_waiters(&self) {
+        let mut listed = 0u64;
+        for t in 0..MAX_THREADS {
+            let (alive, dying, pager, linked, prev) = {
+                let th = self.s.thread(t);
+                (th.alive, th.dying, th.pager, th.pager_linked, th.pager_prev)
+            };
+            if !linked {
+                assert!(!alive || dying || pager.is_none(), "thread {t} is not on a list");
+                continue;
+            }
+            assert!(alive && pager.is_some(), "thread {t}");
+            if prev.is_some() {
+                continue;
+            }
+            let region = pager.expect("checked");
+            let mut at = self.first_waiter(region);
+            assert_eq!(at, Some(t), "a list has one head");
+            let mut before = None;
+            while let Some(w) = at {
+                let th = self.s.thread(w);
+                assert_eq!((th.pager, th.pager_linked), (Some(region), true), "thread {w}");
+                assert_eq!(th.pager_prev.map(usize::from), before, "thread {w}");
+                assert_eq!(listed & 1 << w, 0, "thread {w} is listed twice");
+                listed |= 1 << w;
+                (before, at) = (at, th.pager_next.map(usize::from));
+            }
+        }
+        for t in 0..MAX_THREADS {
+            assert_eq!(listed & 1 << t != 0, self.s.thread(t).pager_linked, "thread {t}");
+        }
+    }
+
+    #[cfg(any(test, feature = "fake"))]
+    /// Panics unless each endpoint's rings hold exactly the handler places
+    /// that name it, as a sweep of them finds. For tests.
+    fn check_rings(&self) {
+        let mut listed = std::collections::HashSet::new();
+        for (slot, heads) in self.g.rings.iter().enumerate() {
+            for (which, &head) in heads.iter().enumerate() {
+                let (mut at, mut prev) = (head, NO_PLACE);
+                while at != NO_PLACE {
+                    let place = usize::from(at);
+                    assert!(listed.insert(place), "place {place} is on two rings");
+                    assert_eq!(Global::<H>::ring_of(place), which, "place {place}");
+                    let handler = self.capability_at(place).expect("a ring names a handler");
+                    assert_eq!(usize::from(handler.slot), slot, "place {place}");
+                    let [next, back] = self.g.ring_links[place - TABLE_PLACES];
+                    assert_eq!(back, prev, "place {place}");
+                    (prev, at) = (at, next);
+                }
+            }
+        }
+        for place in TABLE_PLACES..PLACES {
+            assert_eq!(
+                self.capability_at(place).is_some(),
+                listed.contains(&place),
+                "place {place}"
+            );
+            assert!(
+                listed.contains(&place) || self.g.ring_links[place - TABLE_PLACES] == [NO_PLACE; 2],
+                "place {place} keeps links"
+            );
+        }
+    }
+
     fn domain(&mut self, d: usize) -> &mut DomainState<H> {
         self.g.domains[d].as_mut().expect("no such domain")
     }
@@ -2948,6 +3123,7 @@ impl<H: Host> Locked<'_, '_, H> {
         parent: Option<usize>,
     ) -> Result<(), u64> {
         self.tables[d].insert_at(slot, capability).map_err(status_of)?;
+        self.g.count_capability(&capability);
         self.g.tree.insert(slot_place(d, slot), parent);
         Ok(())
     }
@@ -3193,7 +3369,7 @@ impl<H: Host> Locked<'_, '_, H> {
             charged,
             space,
             records: Pool::new(),
-            regions: None,
+            regions: crate::pager::Regions::new(),
             ending: false,
             finish: None,
             owed: None,
@@ -3332,12 +3508,16 @@ impl<H: Host> Locked<'_, '_, H> {
         // to hold: its pages are freed by those steps, not by this hold.
         for slot in 0..cap::SLOTS {
             if let Some(capability) = self.tables[d].peek(slot) {
-                self.tables[d].set_deleting(slot);
+                self.set_deleting(d, slot);
                 let large = matches!(
                     self.g.objects.get(capability.object),
                     Some(Object::Memory { pages, .. }) if pages.is_large()
                 );
-                if self.blocking(d, slot).is_none() && !large && !self.dma_blocks(d, slot) {
+                if self.blocking(d, slot).is_none()
+                    && !large
+                    && !self.dma_blocks(d, slot)
+                    && self.pagers_block(d, slot).is_none()
+                {
                     self.delete_finish(d, slot);
                 }
             }
@@ -3454,7 +3634,7 @@ impl<H: Host> Locked<'_, '_, H> {
         }
         let (look, most) = self.g.table_step;
         let domain = self.domain(d);
-        debug_assert!(domain.regions.is_none(), "region survived its domain ring");
+        debug_assert!(domain.regions.is_empty(), "region survived its domain ring");
         let (freed, done) = domain.space.free_step(look, most);
         domain.charged -= freed;
         let budget = domain.budget;
@@ -3607,6 +3787,7 @@ impl<H: Host> Locked<'_, '_, H> {
         H::dequeue(id);
         self.cancel_allocation(t);
         self.forget_context(t);
+        self.unlink_waiter(t);
         let (waiters, handler, paid, work) = {
             let mut thread = s.thread(t);
             let waiters = thread.awaited_by;
@@ -3619,7 +3800,6 @@ impl<H: Host> Locked<'_, '_, H> {
         // freeing stays being freed, for whoever comes next (`mapping`).
         self.forget_mapping(work);
         s.working.fetch_and(!(1 << t), Relaxed);
-        self.g.handled &= !(1 << t);
         self.g.faulted &= !(1 << t);
         self.g.pending[t] = None;
         if let Some(handler) = handler {
@@ -4123,6 +4303,10 @@ impl<H: Host> Locked<'_, '_, H> {
             self.tables[to]
                 .insert_at(slot, capability)
                 .expect("checked by can_take");
+            // A moved one stayed counted.
+            if !moving {
+                self.g.count_capability(&capability);
+            }
             if moving {
                 self.g.tree.relocate(here, slot_place(to, slot));
             } else {
@@ -4430,8 +4614,8 @@ impl<H: Host> Locked<'_, '_, H> {
             }
         }
         drop(endpoint);
-        // Faults already accepted by a pager wait on reply objects now.
-        self.close_endpoint_pagers(capability.object);
+        // Pager children were closed before this was let go (`pagers_block`).
+        debug_assert!(self.g.ring_head(capability.slot, PAGERS).is_none());
     }
 
     /// The reply object goes: a server that waits to receive with it is told,

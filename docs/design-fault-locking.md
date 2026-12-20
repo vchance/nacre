@@ -84,7 +84,7 @@ no path holds two domains' memory locks.
 
 | Path | Order, outermost first | Longest hold of the domain lock |
 |---|---|---|
-| Region fault, shared | world shared; faulting domain's table; its `DOMAIN`; endpoint; reply; link; thread; timer; run queue | 64 regions searched, one walk of the entry, one message queued or handed over |
+| Region fault, shared | world shared; faulting domain's table; its `DOMAIN`; endpoint; reply; link; thread; timer; run queue | the region index searched (at most three frames), one walk of the entry, one message queued or handed over |
 | `REGION_MAP`, `REGION_UNMAP` | world shared; caller's table; target's `DOMAIN`; `BUDGET` (charge or refund; nothing under it) | 512 pages, at most 3 tables (6 after R4), one shootdown, code cache maintenance once a batch (D1) |
 | Pager retry reply | as an IPC reply: replier's table; reply; link; thread; run queue. No world mark, no `DOMAIN` | constant |
 | Exclusive paths | world exclusive (all tables); `DOMAIN` as needed; then as today | as `docs/realtime.md` section 7 |

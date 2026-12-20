@@ -426,3 +426,220 @@ fn pager_a_run_the_budget_cannot_pay_for_leaves_nothing() {
     assert_eq!(c.tables(), before);
     c.rig.check();
 }
+
+#[test]
+fn pager_a_domain_has_as_many_regions_as_its_budget_pays_for() {
+    let mut c = Client::new();
+    let at = |n: usize| USER_BASE + (1 << 30) + n * 2 * PAGE;
+    let mut made = Vec::new();
+    for n in 0..400 {
+        let kind = crate::mm::Kind::Data;
+        let region = c.rig.scheduler.create_region(c.domain, at(n), 1, kind, NEVER);
+        made.push(region.unwrap().object);
+    }
+    c.rig.check();
+    // With nothing left, the insertion that needs a frame says so and changes
+    // nothing.
+    while c.rig.left(c.budget) > 8 {
+        let pages = (c.rig.left(c.budget) - 8).div_ceil(2).min(512) as u64;
+        c.rig.ok(c.p, call::ALLOCATE, [B, pages, 0, 0]);
+    }
+    let refused = (400..1000).find_map(|n| {
+        let kind = crate::mm::Kind::Data;
+        match c.rig.scheduler.create_region(c.domain, at(n), 1, kind, NEVER) {
+            Ok(region) => {
+                made.push(region.object);
+                None
+            }
+            Err(refusal) => Some(refusal),
+        }
+    });
+    assert_eq!(refused, Some(crate::pager::Refusal::NoMemory));
+    c.rig.check();
+    for region in made {
+        assert!(c.rig.scheduler.remove_region(region));
+    }
+    c.rig.check();
+}
+
+/// `n` more regions, each attached to the endpoint in `slot`.
+fn attached(c: &mut Client, slot: u64, n: u64) -> Vec<u64> {
+    (0..n)
+        .map(|k| {
+            let at = BASE + (1 << 30) + k * PAGE as u64;
+            let Outcome::Reply([status::OK, region, _]) = c.create(at, 1) else {
+                panic!("create {k}");
+            };
+            let args = [region, c.a, abi::NO_SLOT, slot, k, 0, 0, 0];
+            assert_eq!(
+                c.rig.call8(c.p, call::REGION_ATTACH, args),
+                Outcome::Reply(OK)
+            );
+            region
+        })
+        .collect()
+}
+
+#[test]
+fn pager_deleting_the_last_receive_closes_the_pagers_a_batch_a_hold() {
+    let mut c = Client::new();
+    let endpoint = c.rig.object_in(c.p, EP).unwrap();
+    let refs = c.rig.scheduler.global().objects.references(endpoint);
+    let pagers = crate::scheduler::HANDLER_BATCH as u64 + 4;
+    let regions = attached(&mut c, EP, pagers);
+    c.rig.paused = true;
+    assert_eq!(c.rig.call(c.p, call::DELETE, [EP, 0, 0, 0]), Outcome::Blocked);
+    c.rig.check();
+    assert_eq!(
+        c.rig.scheduler.global().objects.references(endpoint),
+        refs + 4,
+        "one hold closes a batch"
+    );
+    // Closed already: nothing is attached to it meanwhile.
+    c.rig.paused = false;
+    assert_eq!(c.rig.step(c.p), Outcome::Reply(OK));
+    c.rig.check();
+    for region in regions {
+        c.delete(region);
+    }
+}
+
+#[test]
+fn pager_destroying_an_endpoint_takes_a_step_for_each_batch_of_pagers() {
+    let mut c = Client::new();
+    let budget = c.rig.ok(c.p, call::SPLIT, [B, 8, 0, 0])[1];
+    let endpoint = c
+        .rig
+        .ok(c.p, call::CREATE, [budget, abi::kind::ENDPOINT, 0, 0])[1];
+    let object = c.rig.object_in(c.p, endpoint).unwrap();
+    let batch = crate::scheduler::HANDLER_BATCH as u64;
+    let regions = attached(&mut c, endpoint, batch + 4);
+    c.rig.paused = true;
+    assert_eq!(
+        c.rig.call(c.p, call::DESTROY, [budget, 0, 0, 0]),
+        Outcome::Blocked
+    );
+    c.rig.check();
+    assert!(c.rig.exists(object), "pagers are left for the next step");
+    for _ in 0..8 {
+        if c.rig.step(c.p) != Outcome::Blocked {
+            break;
+        }
+        c.rig.check();
+    }
+    c.rig.paused = false;
+    assert!(!c.rig.exists(object));
+    c.rig.check();
+    for region in regions {
+        c.delete(region);
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Step {
+    Attach(usize, usize),
+    Handle(Option<usize>),
+    DeleteReceive(usize),
+    Destroy(usize),
+    Recreate(usize),
+}
+
+fn steps() -> impl proptest::strategy::Strategy<Value = Vec<Step>> {
+    use proptest::prelude::*;
+    let step = prop_oneof![
+        (0..3usize, 0..2usize).prop_map(|(r, e)| Step::Attach(r, e)),
+        prop::option::of(0..2usize).prop_map(Step::Handle),
+        (0..2usize).prop_map(Step::DeleteReceive),
+        (0..2usize).prop_map(Step::Destroy),
+        (0..3usize).prop_map(Step::Recreate),
+    ];
+    prop::collection::vec(step, 1..24)
+}
+
+proptest::proptest! {
+    #![proptest_config(proptest::prelude::ProptestConfig::with_cases(
+        if cfg!(miri) { 2 } else { 48 }
+    ))]
+
+    /// Handlers set, pagers attached and reattached, endpoints closed both
+    /// ways and regions replaced, against a model of who names what; the
+    /// kernel's counts, lists and rings are checked after every step.
+    #[test]
+    fn pager_handlers_and_pagers_agree_with_a_model(steps in steps()) {
+        let mut c = Client::new();
+        // Per endpoint: its budget, its slot and its object, while it is there.
+        let fresh = |c: &mut Client| {
+            let budget = c.rig.ok(c.p, call::SPLIT, [B, 8, 0, 0])[1];
+            let slot = c.rig.ok(c.p, call::CREATE, [budget, abi::kind::ENDPOINT, 0, 0])[1];
+            let object = c.rig.object_in(c.p, slot).unwrap();
+            (budget, slot, object)
+        };
+        let mut endpoints = [fresh(&mut c), fresh(&mut c)];
+        let region = |c: &mut Client, r: usize| {
+            let at = BASE + (1 << 30) + r as u64 * PAGE as u64;
+            let Outcome::Reply([status::OK, region, _]) = c.create(at, 1) else {
+                panic!("create");
+            };
+            region
+        };
+        let mut regions = [region(&mut c, 0), region(&mut c, 1), region(&mut c, 2)];
+        let mut pagers = [None::<usize>; 3];
+        let mut handler = None::<usize>;
+        for step in steps {
+            let mut replace = None;
+            match step {
+                Step::Attach(r, e) => {
+                    let args = [regions[r], c.a, abi::NO_SLOT, endpoints[e].1, 5, 0, 0, 0];
+                    let done = c.rig.call8(c.p, call::REGION_ATTACH, args);
+                    proptest::prop_assert_eq!(done, Outcome::Reply(OK));
+                    pagers[r] = Some(e);
+                }
+                Step::Handle(e) => {
+                    let slot = e.map_or(abi::NO_SLOT, |e| endpoints[e].1);
+                    c.rig.ok(c.p, call::FAULT_HANDLER, [c.child, slot, 0, 0]);
+                    handler = e;
+                }
+                // The capability is the only one that receives: pagers go,
+                // the handler stays, naming a closed endpoint.
+                Step::DeleteReceive(e) => {
+                    c.delete(endpoints[e].1);
+                    let kept = usize::from(handler == Some(e));
+                    let left = c.rig.scheduler.global().objects.references(endpoints[e].2);
+                    proptest::prop_assert_eq!(left, kept);
+                    c.rig.ok(c.p, call::DESTROY, [endpoints[e].0, 0, 0, 0]);
+                    replace = Some(e);
+                }
+                Step::Destroy(e) => {
+                    c.rig.ok(c.p, call::DESTROY, [endpoints[e].0, 0, 0, 0]);
+                    proptest::prop_assert!(!c.rig.exists(endpoints[e].2));
+                    c.delete(endpoints[e].1);
+                    replace = Some(e);
+                }
+                Step::Recreate(r) => {
+                    c.delete(regions[r]);
+                    regions[r] = region(&mut c, r);
+                    pagers[r] = None;
+                }
+            }
+            if let Some(e) = replace {
+                c.delete(endpoints[e].0);
+                endpoints[e] = fresh(&mut c);
+                pagers.iter_mut().for_each(|p| *p = p.filter(|&p| p != e));
+                handler = handler.filter(|&h| h != e);
+            }
+            for (e, &(_, _, object)) in endpoints.iter().enumerate() {
+                let named = pagers.iter().filter(|&&p| p == Some(e)).count()
+                    + usize::from(handler == Some(e));
+                let references = c.rig.scheduler.global().objects.references(object);
+                proptest::prop_assert_eq!(references, 1 + named, "endpoint {}", e);
+            }
+            c.rig.check();
+        }
+        c.rig.ok(c.p, call::DOMAIN_END, [c.child, 0, 0, 0]);
+        c.rig.check();
+        for (_, _, object) in endpoints {
+            let references = c.rig.scheduler.global().objects.references(object);
+            proptest::prop_assert_eq!(references, 1);
+        }
+    }
+}

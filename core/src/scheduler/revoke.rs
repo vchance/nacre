@@ -146,6 +146,9 @@ impl<H: Host> Locked<'_, '_, H> {
                 self.dma_unblock(place / cap::SLOTS, place % cap::SLOTS, &mut allowance);
                 continue;
             }
+            // No pagers to close first (`pagers_block`): a capability below the
+            // root has `RECEIVE` only if the root has it, so none deleted here
+            // is the last that receives.
             if leaf == root {
                 return Some(Ok(Some(short([status::OK, revocation.deleted, 0, 0]))));
             }
@@ -175,7 +178,6 @@ impl<H: Host> Locked<'_, '_, H> {
             self.domain(place - TABLE_PLACES).handler.take()
         } else {
             let t = place - TABLE_PLACES - MAX_DOMAINS;
-            self.g.handled &= !(1 << t);
             self.s.thread(t).handler.take()
         };
         self.drop_handler(place, handler.expect("a node has a capability"));
