@@ -78,6 +78,8 @@ pub fn seq_cst_fence() {
 /// 1. `WORLD`: the world lock (`world`), a shared mark or exclusive, taken
 ///    by everything that is not a plain IPC call.
 /// 2. `TABLE`: a domain's capability table, by domain number.
+/// - `DOMAIN`: one domain's memory: its address space, regions and region
+///   attachments (`memory`); never two at once.
 /// - `INTERRUPT`: one interrupt line, by its slot, below the tables and above
 ///   the objects: taken alone by a delivery and by `INTERRUPT_ACK` (under a
 ///   table), and before the notification it signals.
@@ -105,6 +107,9 @@ pub mod rank {
     /// interrupt line's binding, below every IPC object, and above every
     /// line's index.
     pub const OVERRUN: u32 = TABLE | 0xc000;
+    /// A domain's memory (`memory`): after a table, before every IPC object.
+    /// It has no index, so no core holds two.
+    pub const DOMAIN: u32 = TABLE | 0xe000;
     pub const OBJECT: u32 = 3 << 16;
     /// Notifications' index is offset by this, so that an endpoint and a
     /// notification are never mistaken for each other.

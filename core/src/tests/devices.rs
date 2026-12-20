@@ -111,9 +111,9 @@ impl World {
     }
 
     fn entry(&self, p: usize, address: u64) -> Option<crate::fake::Decoded> {
-        let global = self.rig.scheduler.global();
-        let domain = global.domains[self.rig.domain(p)].as_ref().expect("alive");
-        domain.space.entry(address as usize).map(decode)
+        let d = self.rig.domain(p);
+        let entry = self.rig.scheduler.inspect(d, |m| m.space.entry(address as usize).map(decode));
+        entry.expect("alive")
     }
 }
 

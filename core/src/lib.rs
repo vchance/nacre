@@ -13,6 +13,7 @@ pub mod elf;
 pub mod entropy;
 pub mod frames;
 pub mod ipc;
+pub mod memory;
 pub mod metrics;
 pub mod mm;
 pub mod name;

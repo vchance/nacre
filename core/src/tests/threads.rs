@@ -378,7 +378,7 @@ fn exit_ends_every_thread_and_frees_the_space_when_the_last_core_lets_go() {
     assert_eq!(rig.call(blocked, call::WAIT, [0, 0, 0, NEVER]), Outcome::Blocked);
     let (_, unstarted) = create(&mut rig, p);
     rig.world.take_kicks();
-    let space = rig.scheduler.global().domains[d].as_ref().unwrap().space.table_count();
+    let space = rig.scheduler.inspect(d, |m| m.space.table_count()).unwrap();
     // `p` exits the program: its core is the caller's, the other two cores
     // hold threads of it.
     assert_eq!(rig.call(p, call::EXIT, [0; 4]), Outcome::Ended);
@@ -392,11 +392,15 @@ fn exit_ends_every_thread_and_frees_the_space_when_the_last_core_lets_go() {
     assert!(rig.alive(running) && rig.alive(also));
     // The domain's capabilities are gone, and its address space is not.
     assert!(rig.scheduler.capability_of(d, 0).is_none());
+    assert_eq!(
+        rig.scheduler.inspect(d, |m| m.space.table_count()),
+        Some(space),
+        "the space is still there"
+    );
     {
         let global = rig.scheduler.global();
         let domain = global.domains[d].as_ref().unwrap();
         assert!(domain.ending);
-        assert_eq!(domain.space.table_count(), space, "the space is still there");
     }
     // The first of those cores to stop its thread frees nothing.
     assert!(matches!(finish(&mut rig, running, call::CLOCK, [0; 8]), After::Stop));

@@ -479,9 +479,8 @@ impl Rig {
 
     /// Whether `p` can read memory at `address`.
     pub fn can_read(&self, p: usize, address: usize) -> bool {
-        let global = self.scheduler.global();
-        let domain = global.domains[self.domain(p)].as_ref().expect("alive");
-        domain.space.read(address, &mut [0u8; 1])
+        let read = self.scheduler.inspect(self.domain(p), |m| m.space.read(address, &mut [0u8; 1]));
+        read.expect("alive")
     }
 
     /// Frames in use: taken from the machine since the rig was made.
@@ -515,8 +514,12 @@ impl Rig {
         // Charged for an `ALLOCATE` in progress, not yet taken.
         let ahead = self.scheduler.charged_ahead();
         let global = self.scheduler.global();
-        for domain in global.domains.iter().flatten() {
-            assert_eq!(domain.charged, domain.space.table_count() + domain.records.pages() + domain.regions.frames());
+        for (d, domain) in global.domains.iter().enumerate() {
+            let Some(domain) = domain else { continue };
+            let guard = self.scheduler.memory(d);
+            let memory = guard.get(&domain.memory);
+            let owed = memory.space.table_count() + domain.records.pages() + memory.regions.frames();
+            assert_eq!(memory.charged, owed);
         }
         let mut paid = -(ahead as isize);
         let mut chunks = 0usize;

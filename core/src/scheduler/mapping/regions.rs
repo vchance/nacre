@@ -1,8 +1,11 @@
-//! All changes run under the exclusive world lock. No table or source
+//! Changes run under the world lock, exclusive or shared, with the caller's
+//! table and the memory lock of the domain the region is in. Only exclusive
+//! holders drop a region, its attachment or a source, so no table or source
 //! reference can disappear between validation and publication.
 use super::*;
 use crate::frames::FrameBox;
-use crate::pager::{Attachment, Source, binding::Binding};
+use crate::memory::MemoryLocks;
+use crate::pager::{Attachment, AttachmentState, Source, binding::Binding};
 use crate::pager::{Refusal, Region};
 
 /// A thread's `REGION_MAP` or `REGION_CREATE` between holds: the capability
@@ -35,9 +38,14 @@ fn access(word: u64) -> Result<Access, u64> {
 }
 
 impl<H: Host> Global<H> {
-    pub(in crate::scheduler) fn pager_child(&self, place: usize) -> Option<(ObjectId, Capability)> {
+    pub(in crate::scheduler) fn pager_child(
+        &self,
+        locks: &MemoryLocks<MAX_DOMAINS>,
+        place: usize,
+    ) -> Option<(ObjectId, Capability)> {
         let id = (*self.pager_places.get(place.checked_sub(PAGER_BASE)?)?)?;
-        Some((id, self.attachment(id)?.binding.endpoint()?))
+        let state = &self.attachment(id)?.state;
+        Some((id, locks.lock(state.domain()).get(state).binding.endpoint()?))
     }
 
     fn state(&mut self, id: ObjectId) -> &mut Option<FrameBox<H, Attachment>> {
@@ -50,8 +58,11 @@ impl<H: Host> Global<H> {
 
 impl<H: Host> Locked<'_, '_, H> {
     pub(in crate::scheduler) fn close_pager(&mut self, place: usize) {
-        let (id, child) = self.g.pager_child(place).expect("live pager child");
-        self.g.state(id).as_mut().unwrap().binding.close(child.id);
+        let s = self.s;
+        let pager = self.g.pager_child(&s.memory_locks, place);
+        let (id, child) = pager.expect("live pager child");
+        let state = &self.g.attachment(id).expect("it has a pager").state;
+        s.memory(state.domain()).get_mut(state).binding.close(child.id);
         self.cancel_pager_waits(id);
         self.g.tree.remove(place);
         self.g.unlink_handler(place, child.slot);
@@ -123,29 +134,9 @@ impl<H: Host> Locked<'_, '_, H> {
             self.install_at(d, dest, cap, None)?;
             return Ok(Some(DONE));
         }
-        let id = self
-            .capability(d, slot, rights::PAGE, |o| {
-                matches!(o, Object::Region { .. })
-            })?
-            .object;
-        // `mapped` is there for as long as the region is.
-        let (target, start) = match self.g.objects.get(id) {
-            Some(&Object::Region {
-                mapped: Some(_),
-                domain,
-                start,
-                ..
-            }) => (usize::from(domain), start),
-            _ => return Err(status::GONE),
-        };
-        if self.domain(target).ending {
-            return Err(status::GONE);
-        }
-        let region = self
-            .g
-            .pager_region(target, start)
-            .ok_or(status::GONE)?;
+        let (id, target, start) = region_named(self.g, &self.tables[d], slot)?;
         if number == call::REGION_ATTACH {
+            let region = self.s.region_at(self.g, target, start)?;
             return Ok(Some(self.attach_region(
                 d,
                 target,
@@ -155,82 +146,18 @@ impl<H: Host> Locked<'_, '_, H> {
                 count,
             )));
         }
-        let mut state = self.g.state(id).take().ok_or(status::GONE)?;
-        let current = self.current;
-        let domain = self.g.domains[target].as_mut().unwrap();
-        let shoot = |pages| H::unmapped(target, current, pages);
-        let result = if number == call::REGION_MAP {
-            access(mode).and_then(|kind| {
-                // The tables the run lacks are paid for before any is taken,
-                // and what is not used is given back: another call may spend
-                // the budget meanwhile once this one is made in a shared
-                // section.
-                let need = region.lacking_tables(&domain.space, page as usize, count as usize);
-                let reserved = self.g.objects.charge_up_to(domain.budget, need);
-                let before = domain.space.table_count();
-                domain.space.set_limit(before + reserved);
-                let result = state.binding.map_pages(
-                    &mut domain.space,
-                    &self.g.objects,
-                    source as usize,
-                    page as usize,
-                    offset as usize,
-                    count as usize,
-                    kind,
-                    shoot,
-                );
-                // More tables than one hold links: link some, and go again.
-                let split = matches!(result, Err(Refusal::SplitAt(_)));
-                let result = if split {
-                    domain
-                        .space
-                        .link_region_tables(region.start + page as usize * PAGE, count as usize)
-                } else {
-                    result
-                };
-                let used = domain.space.table_count() - before;
-                self.g.objects.refund(domain.budget, reserved - used);
-                domain.charged += used;
-                result.map_err(status_for)?;
-                Ok((!split).then_some(DONE))
-            })
-        } else {
-            let range = (page as usize, source as usize);
-            let before = domain.space.table_count();
-            let shoot = |pages| {
-                H::unmapped(target, current, pages);
-                // Tables are about to be freed: not while this core has them.
-                if current == Some(target) {
-                    H::deactivate_paging();
-                }
-            };
-            let begin = match state.unmap {
-                Some(old) if old == range && !state.binding.draining() => Ok(()),
-                Some(_) => Err(Refusal::Occupied),
-                None => state.binding.begin_unmap(range.0, range.1),
-            };
-            let result = begin
-                .and_then(|()| state.binding.unmap_step(&mut domain.space, shoot))
-                .map(|done| {
-                    state.unmap = (!done).then_some(range);
-                    Some(Ok(Some([status::OK, u64::from(done), 0, 0, 0, 0, 0, 0])))
-                })
-                .map_err(status_for);
-            let freed = before - domain.space.table_count();
-            domain.charged -= freed;
-            self.g.objects.refund(domain.budget, freed);
-            result
-        };
-        *self.g.state(id) = Some(state);
-        result
+        self.s
+            .region_change(self.g, self.current, (id, target, start), number, args)
     }
 
     /// Frees some empty page tables of domain `target` within [start, end),
     /// after a shootdown, and refunds them. False if there were none to free.
     fn free_empty_tables(&mut self, target: usize, start: usize, end: usize) -> bool {
         let current = self.current;
-        let domain = self.g.domains[target].as_mut().unwrap();
-        let freed = domain.space.free_empty_tables(start, end, || {
+        let domain = self.g.domains[target].as_ref().unwrap();
+        let mut guard = self.s.memory(target);
+        let memory = guard.get_mut(&domain.memory);
+        let freed = memory.space.free_empty_tables(start, end, || {
             // No pages: only tables that held none are going.
             H::unmapped(target, current, 0);
             // Tables are about to be freed: not while this core has them.
@@ -238,7 +165,7 @@ impl<H: Host> Locked<'_, '_, H> {
                 H::deactivate_paging();
             }
         });
-        domain.charged -= freed;
+        memory.charged -= freed;
         self.g.objects.refund(domain.budget, freed);
         freed != 0
     }
@@ -272,11 +199,15 @@ impl<H: Host> Locked<'_, '_, H> {
                 pages: self.g.objects.get(cap.object).unwrap().page_count(),
             });
         }
-        let badged = self.g.attachment(id).map(|a| a.binding.badge());
-        let mut binding = self
-            .g
-            .attachment(id)
-            .map_or_else(|| Binding::new(region), |a| a.binding.clone());
+        let s = self.s;
+        let (badged, mut binding) = match self.g.attachment(id) {
+            Some(attachment) => {
+                let guard = s.memory(target);
+                let binding = &guard.get(&attachment.state).binding;
+                (Some(binding.badge()), binding.clone())
+            }
+            None => (None, Binding::new(region)),
+        };
         let old = binding.attach(sources, child, badge).map_err(status_for)?;
         let mut links = [None; 2];
         // Reserve both links before disturbing the old attachment.
@@ -308,7 +239,7 @@ impl<H: Host> Locked<'_, '_, H> {
         let place = if let Some(state) = self.g.state(id).as_mut() {
             let place = state.place;
             let prior = state.links;
-            state.binding = binding;
+            s.memory(target).get_mut(&state.state).binding = binding;
             state.links = links;
             for link in prior.into_iter().flatten() {
                 self.unlink_record(link);
@@ -363,20 +294,29 @@ impl<H: Host> Locked<'_, '_, H> {
         if !self.g.objects.charge(budget, 1) {
             return Err(status::NO_MEMORY);
         }
+        let state = DomainCell::new(
+            target,
+            AttachmentState {
+                binding,
+                unmap: None,
+            },
+        );
         let Some(frame) = FrameBox::new(Attachment {
-            binding,
+            state,
             links,
             place,
-            unmap: None,
         }) else {
             self.g.objects.refund(budget, 1);
             return Err(status::NO_MEMORY);
         };
         *self.g.state(id) = Some(frame);
         self.g.pager_places[index] = Some(id);
-        let domain = self.domain(target);
-        domain.regions.attached += 1;
-        domain.charged += 1;
+        let s = self.s;
+        let domain = self.g.domains[target].as_ref().expect("no such domain");
+        let mut guard = s.memory(target);
+        let memory = guard.get_mut(&domain.memory);
+        memory.regions.attached += 1;
+        memory.charged += 1;
         Ok(place)
     }
 
@@ -386,38 +326,41 @@ impl<H: Host> Locked<'_, '_, H> {
         id: ObjectId,
         allowance: &mut Allowance,
     ) -> bool {
-        let Some(mut state) = self.g.state(id).take() else {
+        let Some(state) = self.g.state(id).take() else {
             return true;
         };
-        if !state.binding.draining() {
+        let s = self.s;
+        let draining = s.memory(d).get(&state.state).binding.draining();
+        if !draining {
             self.cancel_pager_waits(id);
-            let source = state
-                .binding
-                .sources()
-                .into_iter()
-                .flatten()
-                .next()
-                .unwrap();
-            state.binding.lose_source(source.object);
+            let mut guard = s.memory(d);
+            let binding = &mut guard.get_mut(&state.state).binding;
+            let source = binding.sources().into_iter().flatten().next().unwrap();
+            binding.lose_source(source.object);
         }
-        if state.binding.pending() {
+        let pending = s.memory(d).get(&state.state).binding.pending();
+        if pending {
             let current = self.current;
-            let space = &mut self.domain(d).space;
-            let before = space.table_count();
-            let done = state
-                .binding
-                .unmap_within(space, allowance.left(), |pages| {
-                    H::unmapped(d, current, pages);
-                    // As `REGION_UNMAP` does.
-                    if current == Some(d) {
-                        H::deactivate_paging();
-                    }
-                })
-                .expect("valid region");
-            let freed = before - self.domain(d).space.table_count();
-            self.domain(d).charged -= freed;
-            let budget = self.domain(d).budget;
-            self.g.objects.refund(budget, freed);
+            let domain = self.g.domains[d].as_ref().expect("no such domain");
+            let done = {
+                let mut guard = s.memory(d);
+                let (memory, attached) = guard.pair(&domain.memory, &state.state);
+                let before = memory.space.table_count();
+                let done = attached
+                    .binding
+                    .unmap_within(&mut memory.space, allowance.left(), |pages| {
+                        H::unmapped(d, current, pages);
+                        // As `REGION_UNMAP` does.
+                        if current == Some(d) {
+                            H::deactivate_paging();
+                        }
+                    })
+                    .expect("valid region");
+                let freed = before - memory.space.table_count();
+                memory.charged -= freed;
+                self.g.objects.refund(domain.budget, freed);
+                done
+            };
             allowance.took(UNMAP_PAGES);
             if !done {
                 *self.g.state(id) = Some(state);
@@ -426,7 +369,8 @@ impl<H: Host> Locked<'_, '_, H> {
         } else {
             allowance.took(0);
         }
-        if let Some(child) = state.binding.finish_detach().unwrap() {
+        let child = s.memory(d).get_mut(&state.state).binding.finish_detach();
+        if let Some(child) = child.unwrap() {
             self.g.tree.remove(state.place);
             self.g.unlink_handler(state.place, child.slot);
             self.release(child.object);
@@ -436,10 +380,12 @@ impl<H: Host> Locked<'_, '_, H> {
         }
         self.g.pager_places[state.place - PAGER_BASE] = None;
         drop(state);
-        self.domain(d).regions.attached -= 1;
-        self.domain(d).charged -= 1;
-        let budget = self.domain(d).budget;
-        self.g.objects.refund(budget, 1);
+        let domain = self.g.domains[d].as_ref().expect("no such domain");
+        let mut guard = s.memory(d);
+        let memory = guard.get_mut(&domain.memory);
+        memory.regions.attached -= 1;
+        memory.charged -= 1;
+        self.g.objects.refund(domain.budget, 1);
         true
     }
 }
@@ -481,12 +427,13 @@ impl<H: Host> Locked<'_, '_, H> {
             deadline,
             object,
         };
-        let result = self.g.reserve_region(d, region).and_then(|()| {
+        let locks = &self.s.memory_locks;
+        let result = self.g.reserve_region(locks, d, region).and_then(|()| {
             if self
                 .map_record(d, object, start, Bond::Nothing, None)
                 .is_err()
             {
-                assert!(self.g.release_region(d, region));
+                assert!(self.g.release_region(locks, d, region));
                 return Err(Refusal::NoMemory);
             }
             Ok(region)
@@ -531,46 +478,55 @@ impl<H: Host> Scheduler<H> {
 impl<H: Host> Global<H> {
     /// Reserve the range for a caller-owned region object under the world lock.
     /// The caller is responsible for the object's own charge and lifetime.
-    fn reserve_region(&mut self, d: usize, region: Region) -> Result<(), Refusal> {
+    fn reserve_region(
+        &mut self,
+        locks: &MemoryLocks<MAX_DOMAINS>,
+        d: usize,
+        region: Region,
+    ) -> Result<(), Refusal> {
         let domain = self
             .domains
-            .get_mut(d)
-            .and_then(Option::as_mut)
+            .get(d)
+            .and_then(Option::as_ref)
             .filter(|d| !d.ending)
             .ok_or(Refusal::Gone)?;
-        let frames = domain.regions.check(&domain.space, &region)?;
-        let budget = domain.budget;
-        if !self.objects.charge(budget, frames) {
+        let mut guard = locks.lock(d);
+        let memory = guard.get_mut(&domain.memory);
+        let frames = memory.regions.check(&memory.space, &region)?;
+        if !self.objects.charge(domain.budget, frames) {
             return Err(Refusal::NoMemory);
         }
-        if let Err(error) = domain.regions.insert(region) {
-            self.objects.refund(budget, frames);
+        if let Err(error) = memory.regions.insert(region) {
+            self.objects.refund(domain.budget, frames);
             return Err(error);
         }
-        domain.charged += frames;
+        memory.charged += frames;
         Ok(())
     }
 
     /// Called after the last shootdown. A stale object cannot release a reused range.
-    pub(super) fn release_region(&mut self, d: usize, region: Region) -> bool {
-        let Some(domain) = self.domains.get_mut(d).and_then(Option::as_mut) else {
+    pub(super) fn release_region(
+        &mut self,
+        locks: &MemoryLocks<MAX_DOMAINS>,
+        d: usize,
+        region: Region,
+    ) -> bool {
+        let Some(domain) = self.domains.get(d).and_then(Option::as_ref) else {
             return false;
         };
-        if domain.regions.find(region.start) != Some(region) {
+        let mut guard = locks.lock(d);
+        let memory = guard.get_mut(&domain.memory);
+        if memory.regions.find(region.start) != Some(region) {
             return false;
         }
-        let (_, freed) = domain.regions.remove(region.start).expect("found above");
-        domain.charged -= freed;
+        let (_, freed) = memory.regions.remove(region.start).expect("found above");
+        memory.charged -= freed;
         self.objects.refund(domain.budget, freed);
         true
     }
 }
 
 impl<H: Host> Global<H> {
-    pub(in crate::scheduler) fn pager_region(&self, d: usize, address: usize) -> Option<Region> {
-        self.domains.get(d)?.as_ref()?.regions.find(address)
-    }
-
     pub(super) fn attachment(&self, id: ObjectId) -> Option<&crate::pager::Attachment> {
         match self.objects.get(id)? {
             Object::Region { attachment, .. } => attachment.as_deref(),
@@ -578,16 +534,141 @@ impl<H: Host> Global<H> {
         }
     }
 
+    /// The fault to send for `address`, of `region`, which is in the domain
+    /// whose memory lock `guard` is: none if it has no pager to send it to.
     pub(in crate::scheduler) fn pager_delivery(
         &self,
-        d: usize,
+        guard: &MemoryGuard<'_>,
+        region: Region,
         address: usize,
         mode: u64,
         now: u64,
     ) -> Option<crate::pager::binding::Delivery> {
-        let region = self.pager_region(d, address)?;
-        self.attachment(region.object)?
-            .binding
-            .delivery(address, mode, now)
+        let state = &self.attachment(region.object)?.state;
+        guard.get(state).binding.delivery(address, mode, now)
+    }
+}
+
+/// The region the capability in `slot` of `table` names, with `PAGE`: its
+/// object, its domain and where it starts there.
+fn region_named<H: Host>(
+    g: &Global<H>,
+    table: &cap::Table,
+    slot: u64,
+) -> Result<(ObjectId, usize, usize), u64> {
+    let id = checked_capability(table, g, slot, rights::PAGE, |o| {
+        matches!(o, Object::Region { .. })
+    })?
+    .object;
+    // `mapped` is there for as long as the region is.
+    match g.objects.get(id) {
+        Some(&Object::Region {
+            mapped: Some(_),
+            domain,
+            start,
+            ..
+        }) => Ok((id, usize::from(domain), start)),
+        _ => Err(status::GONE),
+    }
+}
+
+impl<H: Host> Scheduler<H> {
+    /// The region at `start` of domain `target`: `GONE` if the domain is
+    /// ending or has none there.
+    fn region_at(&self, g: &Global<H>, target: usize, start: usize) -> Result<Region, u64> {
+        let domain = g.domains[target]
+            .as_ref()
+            .filter(|domain| !domain.ending)
+            .ok_or(status::GONE)?;
+        let guard = self.memory(target);
+        guard.get(&domain.memory).regions.find(start).ok_or(status::GONE)
+    }
+
+    /// One hold of a `REGION_MAP` or `REGION_UNMAP` of the region `id` at
+    /// `start` of domain `target`, by the domain `current`, which holds its
+    /// table and the world lock in one of its ways. `Ok(None)` if a
+    /// `REGION_MAP` has linked some of the tables it needs and is to be made
+    /// again.
+    fn region_change(
+        &self,
+        g: &Global<H>,
+        current: Option<usize>,
+        (id, target, start): (ObjectId, usize, usize),
+        number: u64,
+        args: [u64; WORDS],
+    ) -> Result<Option<Reply>, u64> {
+        let [_, page, source, offset, count, mode, ..] = args;
+        // Ends only under the world lock held exclusively.
+        let domain = g.domains[target]
+            .as_ref()
+            .filter(|domain| !domain.ending)
+            .ok_or(status::GONE)?;
+        let mut guard = self.memory(target);
+        let found = guard.get(&domain.memory).regions.find(start);
+        let region = found.ok_or(status::GONE)?;
+        let attachment = g.attachment(id).ok_or(status::GONE)?;
+        let (memory, state) = guard.pair(&domain.memory, &attachment.state);
+        let shoot = |pages| H::unmapped(target, current, pages);
+        if number == call::REGION_MAP {
+            access(mode).and_then(|kind| {
+                // The tables the run lacks are paid for before any is taken,
+                // and what is not used is given back: another call may spend
+                // the budget meanwhile.
+                let need = region.lacking_tables(&memory.space, page as usize, count as usize);
+                let reserved = g.objects.charge_up_to(domain.budget, need);
+                let before = memory.space.table_count();
+                memory.space.set_limit(before + reserved);
+                let result = state.binding.map_pages(
+                    &mut memory.space,
+                    &g.objects,
+                    source as usize,
+                    page as usize,
+                    offset as usize,
+                    count as usize,
+                    kind,
+                    shoot,
+                );
+                // More tables than one hold links: link some, and go again.
+                let split = matches!(result, Err(Refusal::SplitAt(_)));
+                let result = if split {
+                    memory
+                        .space
+                        .link_region_tables(region.start + page as usize * PAGE, count as usize)
+                } else {
+                    result
+                };
+                let used = memory.space.table_count() - before;
+                g.objects.refund(domain.budget, reserved - used);
+                memory.charged += used;
+                result.map_err(status_for)?;
+                Ok((!split).then_some(DONE))
+            })
+        } else {
+            let range = (page as usize, source as usize);
+            let before = memory.space.table_count();
+            let shoot = |pages| {
+                H::unmapped(target, current, pages);
+                // Tables are about to be freed: not while this core has them.
+                if current == Some(target) {
+                    H::deactivate_paging();
+                }
+            };
+            let begin = match state.unmap {
+                Some(old) if old == range && !state.binding.draining() => Ok(()),
+                Some(_) => Err(Refusal::Occupied),
+                None => state.binding.begin_unmap(range.0, range.1),
+            };
+            let result = begin
+                .and_then(|()| state.binding.unmap_step(&mut memory.space, shoot))
+                .map(|done| {
+                    state.unmap = (!done).then_some(range);
+                    Some(Ok(Some([status::OK, u64::from(done), 0, 0, 0, 0, 0, 0])))
+                })
+                .map_err(status_for);
+            let freed = before - memory.space.table_count();
+            memory.charged -= freed;
+            g.objects.refund(domain.budget, freed);
+            result
+        }
     }
 }

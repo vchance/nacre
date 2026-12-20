@@ -84,7 +84,7 @@ fn a_spawned_process_has_its_capabilities_and_a_budget() {
     assert_eq!(rig.object_in(p, 1), None);
     // Its page tables are paid for, and the memory objects its code page and
     // its four stack pages are in, each with its list, in one chunk.
-    let charged = rig.scheduler.global().domains[rig.domain(p)].as_ref().unwrap().charged;
+    let charged = rig.scheduler.inspect(rig.domain(p), |m| m.charged).unwrap();
     let memory = Object::<crate::fake::Fake>::memory_cost(1)
         + Object::<crate::fake::Fake>::memory_cost(STACK_AND_CODE - 1)
         + 1;
@@ -1254,9 +1254,8 @@ fn a_mapping_is_read_only_without_the_write_right() {
     let slot = give(&mut rig, a, b, rights::READ);
     assert_eq!(rig.call(b, call::MAP, args(slot, AT)), Outcome::Reply(OK));
     let entry = {
-        let global = rig.scheduler.global();
-        let domain = global.domains[rig.domain(b)].as_ref().unwrap();
-        domain.space.read(AT as usize, &mut [0u8; 1])
+        let read = rig.scheduler.inspect(rig.domain(b), |m| m.space.read(AT as usize, &mut [0u8; 1]));
+        read.unwrap()
     };
     assert!(entry);
     // Without read there is nothing to map.
@@ -1316,7 +1315,7 @@ fn many_mappings_and_a_failed_map_leaves_nothing() {
             "{k}"
         );
     }
-    let charged = |rig: &Rig| rig.scheduler.global().domains[rig.domain(p)].as_ref().unwrap().charged;
+    let charged = |rig: &Rig| rig.scheduler.inspect(rig.domain(p), |m| m.charged).unwrap();
     let before = (charged(&rig), rig.scheduler.mappings(rig.domain(p)).len());
     // One that fails for where it is leaves nothing: no record, no charge.
     assert_eq!(

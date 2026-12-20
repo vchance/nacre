@@ -2589,7 +2589,7 @@ fn loom_the_steps_of_a_delete_racing_a_destroy_of_the_memorys_budget() {
         for k in 0..2 {
             made(&s, m, call::MAP, [memory, at + k * 4096, 0, 0]);
         }
-        let tables = s.global().domains[d].as_ref().unwrap().charged;
+        let tables = s.inspect(d, |m| m.charged).unwrap();
         let deleter = {
             let s = s.clone();
             spawn_big(move || syscall(&s, t, 1, call::DELETE, args([memory, 0, 0, 0])))
@@ -2605,7 +2605,7 @@ fn loom_the_steps_of_a_delete_racing_a_destroy_of_the_memorys_budget() {
         // The budget has all of it back but the tables the mappings needed,
         // which stay the domain's, and the dead capability to the sub-budget
         // costs nothing.
-        let kept = s.global().domains[d].as_ref().unwrap().charged;
+        let kept = s.inspect(d, |m| m.charged).unwrap();
         assert!(kept <= tables);
         assert_eq!(s.global().objects.left(budget), left - (kept - 1));
     });
@@ -2866,7 +2866,7 @@ fn map_in_steps_against(into_child: bool, against: Against) {
         assert!(s.mappings(d).is_empty());
         assert_eq!(s.global().domains.iter().flatten().count(), 1);
         assert_eq!(s.freeing_frames(Some(budget)), 0);
-        let tables = s.global().domains[d].as_ref().unwrap().charged;
+        let tables = s.inspect(d, |m| m.charged).unwrap();
         let spent = left - s.global().objects.left(budget);
         assert!(spent <= tables + 1, "{spent} pages not back, {tables} of them tables");
     });
@@ -2946,7 +2946,7 @@ fn loom_the_steps_that_free_an_object_racing_a_map_into_of_it() {
         assert!(s.global().objects.get(object).is_none());
         assert_eq!(s.global().domains.iter().flatten().count(), 1);
         assert_eq!(s.freeing_frames(Some(budget)), 0);
-        let tables = s.global().domains[d].as_ref().unwrap().charged;
+        let tables = s.inspect(d, |m| m.charged).unwrap();
         let spent = left - s.global().objects.left(budget);
         assert!(spent <= tables + 1, "{spent} pages not back, {tables} of them tables");
     });

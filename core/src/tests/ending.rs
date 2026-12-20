@@ -28,8 +28,8 @@ fn wide(rig: &mut Rig, budget: ObjectId, capabilities: &[(ObjectId, u64)]) -> us
 }
 
 fn tables(rig: &Rig, d: usize) -> usize {
-    let global = rig.scheduler.global();
-    global.domains[d].as_ref().map_or(0, |domain| domain.space.table_count())
+    let tables = rig.scheduler.inspect(d, |m| m.space.table_count());
+    tables.unwrap_or(0)
 }
 
 fn ending(rig: &Rig, d: usize) -> bool {

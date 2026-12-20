@@ -75,6 +75,7 @@ use crate::frames::PageTree;
 use crate::ipc::{
     CAPS, Endpoint, Notification, Parcel, Queued, Reply as ReplyObject, ReplyState, Threads, Window,
 };
+use crate::memory::{DomainCell, MemoryGuard, MemoryLocks};
 use crate::metrics::{self, Cores, Metrics, Millis};
 use crate::mm::{Kind as Access, PAGE};
 use crate::name::Name;
@@ -415,16 +416,13 @@ pub struct DomainState<H: Host> {
     pub name: Name,
     /// Pays for its address space; holds a reference.
     pub budget: ObjectId,
-    /// How much of the budget it uses itself: its page tables and its pages
-    /// of mapping records.
-    pub charged: usize,
-    pub space: AddressSpace<H>,
+    /// Its address space, its regions, and what it is charged, under its
+    /// memory lock (`Scheduler::memory`).
+    pub memory: DomainCell<Memory<H>>,
     /// Its mappings (`records`, the `DOMAIN` ring: what its threads mapped,
     /// what others mapped into it, and what its image and stack were loaded
     /// into), and the pages their records are in, which its budget pays for.
     pub records: Pool<H>,
-    /// One budgeted frame while any pager ranges are reserved.
-    pub(crate) regions: crate::pager::Regions<H>,
     /// It has been ended, but a thread of it still runs on some core, so its
     /// address space stays until the last of them has stopped (see
     /// `Locked::end`). Its capabilities are gone and no new thread is made.
@@ -463,6 +461,16 @@ pub struct DomainState<H: Host> {
     pub share_bound: u32,
     pub share_given: u32,
     pub giver: Option<usize>,
+}
+
+/// What a domain's memory lock guards of it (`memory`), with the mutable part
+/// of its region attachments.
+pub struct Memory<H: Host> {
+    /// How much of the budget the domain uses itself: its page tables, its
+    /// pages of mapping records and the frames of its regions.
+    pub charged: usize,
+    pub space: AddressSpace<H>,
+    pub(crate) regions: crate::pager::Regions<H>,
 }
 
 /// How a step of freeing a domain left it (`Locked::free_domain_step`).
@@ -998,6 +1006,9 @@ pub struct Scheduler<H: Host> {
     /// `ALLOCATE`, a bit each. Written
     /// under the global lock; a core reads its own thread's bit.
     working: AtomicU64,
+    /// Per domain slot: what guards its address space, its regions and their
+    /// attachments.
+    memory_locks: MemoryLocks<MAX_DOMAINS>,
     /// The threads waiting for a fault handler, a bit each. A bit is set under
     /// the world lock (and, in a shared section, the domain's memory lock, so
     /// that two threads of one domain cannot both pass the last-thread test of
@@ -1082,6 +1093,7 @@ macro_rules! scheduler_body {
             ending_all: AtomicBool::new(false),
             working: AtomicU64::new(0),
             faulted: AtomicU64::new(0),
+            memory_locks: MemoryLocks::new(),
             metrics: Metrics::new(),
             entropy: crate::entropy::Entropy::new(),
             wall_clock: crate::wallclock::WallClock::new(),
@@ -1173,6 +1185,20 @@ impl<H: Host> Scheduler<H> {
             thread: t,
             domain: self.domain_of(t),
         }
+    }
+
+    /// Takes the memory lock of domain slot `d`.
+    pub fn memory(&self, d: usize) -> MemoryGuard<'_> {
+        self.memory_locks.lock(d)
+    }
+
+    /// `look` at the memory of domain slot `d`, under its locks. For tests.
+    #[cfg(any(test, feature = "fake"))]
+    pub fn inspect<R>(&self, d: usize, look: impl FnOnce(&Memory<H>) -> R) -> Option<R> {
+        let global = self.global();
+        let domain = global.domains[d].as_ref()?;
+        let guard = self.memory(d);
+        Some(look(guard.get(&domain.memory)))
     }
 
     fn endpoint(&self, slot: Slot) -> Guard<'_, Endpoint> {
@@ -2056,7 +2082,12 @@ impl<H: Host> Scheduler<H> {
             let mut slow = self.lock_slow_for(Some(i), metrics::bucket(call::WRITE));
             let mut locked = slow.view();
             let d = self.domain_of(i);
-            if !locked.domain(d).space.read(address, text) {
+            // A kernel copy of program memory holds the domain's memory lock
+            // (`docs/design-fault-locking.md` section 3.1), as this one does
+            // the world too.
+            let mut guard = self.memory(d);
+            let memory = &locked.domain(d).memory;
+            if !guard.get_mut(memory).space.read(address, text) {
                 return Err(status::BAD_ADDRESS);
             }
         }
@@ -3139,7 +3170,7 @@ impl<H: Host> Locked<'_, '_, H> {
             self.g.domains[place - TABLE_PLACES].as_ref()?.handler
         } else {
             if place >= PAGER_BASE {
-                return self.g.pager_child(place).map(|(_, cap)| cap);
+                return self.g.pager_child(&self.s.memory_locks, place).map(|(_, cap)| cap);
             }
             self.s.thread(place - TABLE_PLACES - MAX_DOMAINS).handler
         }
@@ -3256,7 +3287,7 @@ impl<H: Host> Locked<'_, '_, H> {
         let capability = self.new_capability(self.g.objects.retain(budget), rights::SPEND);
         self.install_at(domain, BUDGET_SLOT, capability, None)
             .expect("checked above");
-        let root = self.domain(domain).space.root();
+        let root = self.s.memory(domain).get(&self.domain(domain).memory).space.root();
         let core = domain % self.g.cores;
         // A program the kernel starts may be given any priority.
         self.domain(domain).ceiling = abi::sched::LEVELS as u16;
@@ -3369,10 +3400,15 @@ impl<H: Host> Locked<'_, '_, H> {
         self.g.domains[d] = Some(DomainState {
             name,
             budget,
-            charged,
-            space,
+            memory: DomainCell::new(
+                d,
+                Memory {
+                    charged,
+                    space,
+                    regions: crate::pager::Regions::new(),
+                },
+            ),
             records: Pool::new(),
-            regions: crate::pager::Regions::new(),
             ending: false,
             finish: None,
             owed: None,
@@ -3637,10 +3673,15 @@ impl<H: Host> Locked<'_, '_, H> {
         }
         let (look, most) = self.g.table_step;
         let domain = self.domain(d);
-        debug_assert!(domain.regions.is_empty(), "region survived its domain ring");
-        let (freed, done) = domain.space.free_step(look, most);
-        domain.charged -= freed;
         let budget = domain.budget;
+        let (freed, done) = {
+            let mut guard = s.memory(d);
+            let memory = guard.get_mut(&domain.memory);
+            debug_assert!(memory.regions.is_empty(), "region survived its domain ring");
+            let (freed, done) = memory.space.free_step(look, most);
+            memory.charged -= freed;
+            (freed, done)
+        };
         // The frames are back before the budget is told it has them.
         self.g.objects.refund(budget, freed);
         if !done {
@@ -3672,11 +3713,14 @@ impl<H: Host> Locked<'_, '_, H> {
             return Freed::Wait;
         }
         let domain = self.g.domains[d].take().expect("seen above");
-        debug_assert_eq!(domain.charged, 0, "page tables were lost or counted twice");
         self.return_share(d, &domain);
-        let (budget, charged, object) = (domain.budget, domain.charged, domain.object);
+        let (budget, object) = (domain.budget, domain.object);
         let finish = domain.finish;
-        drop(domain);
+        // Nothing reaches it any more: the space goes with it.
+        let memory = domain.memory.into_inner();
+        let charged = memory.charged;
+        debug_assert_eq!(charged, 0, "page tables were lost or counted twice");
+        drop(memory);
         self.g.objects.refund(budget, charged);
         if let Some(object) = object {
             self.release(object);
@@ -4113,7 +4157,7 @@ impl<H: Host> Locked<'_, '_, H> {
         let capability = self.new_capability(object, rights::CONTROL);
         // The destination is free (checked above), so this cannot fail.
         self.install_at(d, destination, capability, None)?;
-        let root = self.domain(e).space.root();
+        let root = s.memory(e).get(&self.domain(e).memory).space.root();
         let core = s.thread(thread).last_core;
         self.new_thread(thread, e, root, core, budget);
         s.thread(thread).state = State::Stopped;

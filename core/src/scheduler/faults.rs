@@ -155,7 +155,12 @@ impl<H: Host> Locked<'_, '_, H> {
         let s = self.s;
         let d = s.thread(t).domain;
         let address = report.address as usize;
-        let Some(region) = self.g.pager_region(d, address) else {
+        let Some(domain) = self.g.domains[d].as_ref() else {
+            return Route::Ordinary;
+        };
+        let guard = s.memory(d);
+        let memory = guard.get(&domain.memory);
+        let Some(region) = memory.regions.find(address) else {
             return Route::Ordinary;
         };
         // Above the ceiling no pager could ever satisfy it.
@@ -163,10 +168,14 @@ impl<H: Host> Locked<'_, '_, H> {
             return Route::Ordinary;
         }
         // Another thread's fault may have had the page mapped meanwhile.
-        if mapping && self.domain(d).space.allows(address, report.access) {
+        if mapping && memory.space.allows(address, report.access) {
             return Route::Retry;
         }
-        let Some(delivery) = self.g.pager_delivery(d, address, report.access, H::now()) else {
+        let delivery = self
+            .g
+            .pager_delivery(&guard, region, address, report.access, H::now());
+        drop(guard);
+        let Some(delivery) = delivery else {
             s.thread(t).fault_cause = pager::GONE;
             return Route::Ordinary;
         };

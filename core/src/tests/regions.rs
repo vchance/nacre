@@ -72,9 +72,13 @@ impl Client {
     }
 
     fn page(&self, page: usize) -> Option<Decoded> {
-        let global = self.rig.scheduler.global();
-        let space = &global.domains[self.domain].as_ref()?.space;
-        space.entry(BASE as usize + page * PAGE).map(decode)
+        let at = BASE as usize + page * PAGE;
+        self.rig.scheduler.inspect(self.domain, |m| m.space.entry(at).map(decode))?
+    }
+
+    fn mapped(&self, address: u64) -> bool {
+        let found = self.rig.scheduler.inspect(self.domain, |m| m.space.entry(address as usize).is_some());
+        found.expect("alive")
     }
 
     fn create(&mut self, address: u64, pages: u64) -> Outcome {
@@ -83,12 +87,8 @@ impl Client {
     }
 
     fn tables(&self) -> usize {
-        let global = self.rig.scheduler.global();
-        global.domains[self.domain]
-            .as_ref()
-            .unwrap()
-            .space
-            .table_count()
+        let tables = self.rig.scheduler.inspect(self.domain, |m| m.space.table_count());
+        tables.expect("alive")
     }
 
     fn delete(&mut self, slot: u64) {
@@ -386,22 +386,11 @@ fn pager_one_call_maps_across_more_tables_than_one_hold_links() {
     c.rig.paused = true;
     assert_eq!(c.rig.call8(c.p, call::REGION_MAP, args), Outcome::Blocked);
     assert_eq!(c.tables(), before + 3, "one hold links three");
-    assert!(
-        c.rig.scheduler.global().domains[c.domain]
-            .as_ref()
-            .unwrap()
-            .space
-            .entry(across as usize)
-            .is_none()
-    );
+    assert!(!c.mapped(across));
     c.rig.check();
     c.rig.paused = false;
     assert_eq!(c.rig.step(c.p), Outcome::Reply(OK));
-    let global = c.rig.scheduler.global();
-    let space = &global.domains[c.domain].as_ref().unwrap().space;
-    assert!(space.entry(across as usize).is_some());
-    assert!(space.entry(across as usize + PAGE).is_some());
-    drop(global);
+    assert!(c.mapped(across) && c.mapped(across + PAGE as u64));
     c.rig.check();
 }
 

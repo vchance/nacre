@@ -86,6 +86,7 @@ mod tests {
 
 use crate::arch::Arch;
 use crate::cap::{ObjectId, Rights, rights};
+use crate::memory::DomainCell;
 use crate::mm::{Kind, PAGE};
 use crate::space::{AddressSpace, USER_BASE, USER_END};
 
@@ -393,8 +394,14 @@ fn pager_both_bounds_and_both_permissions_apply() {
 }
 
 pub struct Attachment {
-    pub(crate) binding: binding::Binding,
+    /// The part that changes, under the memory lock of the region's domain.
+    pub(crate) state: DomainCell<AttachmentState>,
     pub(crate) links: [Option<crate::records::RecordId>; 2],
     pub(crate) place: usize,
+}
+
+pub struct AttachmentState {
+    pub(crate) binding: binding::Binding,
+    /// The range a `REGION_UNMAP` is part way through.
     pub(crate) unmap: Option<(usize, usize)>,
 }

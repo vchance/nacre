@@ -201,9 +201,14 @@ impl<H: Host> Locked<'_, '_, H> {
         bond: Bond,
         notice: Option<Notice>,
     ) -> Result<RecordId, u64> {
+        let s = self.s;
         let g = &mut *self.g;
         let pages = match g.objects.get(id).ok_or(status::NO_CAPABILITY)? {
-            Object::Region { .. } => g.pager_region(e, address).expect("reserved before linking").pages,
+            Object::Region { .. } => {
+                let domain = g.domains[e].as_ref().expect("no such domain");
+                let region = s.memory(e).get(&domain.memory).regions.find(address);
+                region.expect("reserved before linking").pages
+            }
             object => object.page_count(),
         };
         let domain = g.domains[e].as_mut().expect("no such domain");
@@ -217,7 +222,7 @@ impl<H: Host> Locked<'_, '_, H> {
             g.objects.refund(budget, usize::from(page));
             return Err(status::NO_MEMORY);
         };
-        domain.charged += usize::from(page);
+        s.memory(e).get_mut(&domain.memory).charged += usize::from(page);
         if let Some(notice) = notice {
             let made = g.records.get_mut(record);
             (made.notice, made.bits) = (notice.object, notice.bits);
@@ -245,22 +250,25 @@ impl<H: Host> Locked<'_, '_, H> {
     /// page is mapped. On an error (a table cannot be paid for, or an address
     /// is taken) what was mapped stays, counted: the caller unmaps it.
     fn map_pages(&mut self, id: RecordId, kind: Access, most: usize) -> Result<bool, u64> {
+        let s = self.s;
         let g = &mut *self.g;
         let record = *g.records.get(id);
         let object = g.objects.get(record.object).expect("a mapping keeps its object");
         let domain = g.domains[usize::from(record.domain)].as_mut().expect("a mapping's domain is there");
         let budget = domain.budget;
+        let mut guard = s.memory(usize::from(record.domain));
+        let memory = guard.get_mut(&domain.memory);
         // Each new page table is a page of the same budget.
         let left = g.objects.left(budget);
-        let before = domain.space.table_count();
-        domain.space.set_limit(before + left);
+        let before = memory.space.table_count();
+        memory.space.set_limit(before + left);
         let (pages, mut at) = (record.pages as usize, record.mapped as usize);
         let end = pages.min(at.saturating_add(most));
         let mut failed = None;
         let mut end = end;
         // A reservation may have appeared since the previous batch: the batch
         // stops short of the first.
-        let reserved = domain
+        let reserved = memory
             .regions
             .first_in(record.address + at * PAGE, record.address + end * PAGE);
         if let Some(address) = reserved {
@@ -278,7 +286,7 @@ impl<H: Host> Locked<'_, '_, H> {
         }
         while at < end {
             let frame = object.page_address(at);
-            if let Err(error) = domain.space.write_shared(record.address + at * PAGE, frame, kind) {
+            if let Err(error) = memory.space.write_shared(record.address + at * PAGE, frame, kind) {
                 failed = Some(match error {
                     MapError::NoMemory => status::NO_MEMORY,
                     MapError::Taken => status::BAD_ADDRESS,
@@ -287,9 +295,9 @@ impl<H: Host> Locked<'_, '_, H> {
             }
             at += 1;
         }
-        domain.space.publish();
-        let used = domain.space.table_count() - before;
-        domain.charged += used;
+        memory.space.publish();
+        let used = memory.space.table_count() - before;
+        memory.charged += used;
         assert!(g.objects.charge(budget, used), "budget overdrawn");
         g.records.get_mut(id).mapped = at as u32;
         match failed {
@@ -505,12 +513,11 @@ impl<H: Host> Locked<'_, '_, H> {
                 return false;
             }
             let g = &mut *self.g;
-            let region = g.domains[d]
-                .as_ref()
-                .and_then(|domain| domain.regions.find(record.address))
-                .expect("linked region");
+            let domain = g.domains[d].as_ref().expect("a mapping's domain is there");
+            let region = self.s.memory(d).get(&domain.memory).regions.find(record.address);
+            let region = region.expect("linked region");
             assert_eq!(region.object, record.object);
-            assert!(g.release_region(d, region));
+            assert!(g.release_region(&self.s.memory_locks, d, region));
             allowance.took(0);
         }
         let g = &mut *self.g;
@@ -518,7 +525,11 @@ impl<H: Host> Locked<'_, '_, H> {
         let take = mapped.min(allowance.left());
         if take != 0 {
             let domain = g.domains[d].as_mut().expect("a mapping's domain is there");
-            domain.space.unmap_range(record.address + (mapped - take) * PAGE, take);
+            self.s
+                .memory(d)
+                .get_mut(&domain.memory)
+                .space
+                .unmap_range(record.address + (mapped - take) * PAGE, take);
             g.records.get_mut(id).mapped = (mapped - take) as u32;
             allowance.took(take);
             // Before the pages can be freed, or the addresses used again, no
@@ -549,7 +560,7 @@ impl<H: Host> Locked<'_, '_, H> {
         let budget = domain.budget;
         if g.records.remove(&mut domain.records, id) {
             // The frame is back before the budget is told it has it.
-            domain.charged -= 1;
+            self.s.memory(d).get_mut(&domain.memory).charged -= 1;
             g.objects.refund(budget, 1);
         }
         // Whoever took the last page out, the mapper's own `DELETE`
@@ -954,11 +965,14 @@ impl<H: Host> Locked<'_, '_, H> {
         let mut by_object = std::collections::HashMap::<ObjectId, usize>::new();
         for (d, domain) in self.g.domains.iter().enumerate() {
             let Some(domain) = domain else { continue };
+            // Taken and let go around the walk, which locks threads.
+            let guard = self.s.memory(d);
+            let memory = guard.get(&domain.memory);
             let ring = self.ring(records::DOMAIN, domain.records.first);
             assert_eq!(ring.len(), domain.records.len(), "domain {d}'s ring and its pool");
             assert_eq!(
-                domain.charged,
-                domain.space.table_count() + domain.records.pages() + domain.regions.frames(),
+                memory.charged,
+                memory.space.table_count() + domain.records.pages() + memory.regions.frames(),
                 "domain {d} is charged for its tables and records"
             );
             for id in ring {
@@ -973,7 +987,7 @@ impl<H: Host> Locked<'_, '_, H> {
                     continue;
                 }
                 if let Object::Region { mapped, .. } = object {
-                    let region = domain.regions.find(record.address).unwrap();
+                    let region = memory.regions.find(record.address).unwrap();
                     assert_eq!(region.object, record.object);
                     assert_eq!(region.pages, record.pages as usize);
                     assert_eq!(*mapped, Some(id));
@@ -994,7 +1008,7 @@ impl<H: Host> Locked<'_, '_, H> {
                 }
                 for k in [0, record.mapped as usize - 1] {
                     assert!(
-                        domain.space.entry(record.address + k * PAGE).is_some(),
+                        memory.space.entry(record.address + k * PAGE).is_some(),
                         "a recorded mapping is not in the tables"
                     );
                 }
