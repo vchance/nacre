@@ -966,11 +966,16 @@ fn test() -> Result<(), Refused> {
     // A caller that gives up while it is served: the answer finds nobody,
     // and the service closes the session and goes on.
     let mut gone = false;
-    for _ in 0..20 {
+    for attempt in 0..20 {
         // The create makes a checkpoint, so the write that follows is held
-        // back for the gap between checkpoints: longer than its deadline.
+        // back for the gap between checkpoints. Its deadline has to pass
+        // after the service has taken the call and before it has answered.
+        // How soon it takes a call depends on the machine: under emulation
+        // that can be many milliseconds after its last answer, and a call
+        // whose deadline passes first is never served. So 2, 4, 8 and 16 ms
+        // in turn.
         let scratch = b.create(ROOT, 0, "scratch", kind::FILE, 0, true)?;
-        b.deadline = clock() + 2_000_000;
+        b.deadline = clock() + (2_000_000 << (attempt % 4));
         let hurried = b.write(scratch, 0, 0, b"x", true);
         b.deadline = NEVER;
         if hurried == Err(Refused::Call(Error::TimedOut)) {
