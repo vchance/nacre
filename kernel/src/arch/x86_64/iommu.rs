@@ -15,8 +15,11 @@
 //!    is handed out.
 //! 3. The `DMAR` table. For each unit that can be driven (`Caps::usable`,
 //!    registers below 4 GiB, **no device under it that firmware reserved
-//!    memory for**): a root table whose one context table (bus 0) is empty,
-//!    so that every device under the unit is blocked, then translation on.
+//!    memory for**): a root table whose context tables are empty, so that
+//!    every device under the unit is blocked, then translation on. Bus 0 has
+//!    one, and so does each bus behind a root port whose endpoint the rule
+//!    may hand out under that unit (`rule::context_buses`); the others have
+//!    no root entry.
 //!    A unit with a reserved-memory device under it is left exactly as
 //!    firmware set it: blocking such a device can take the screen or the
 //!    keyboard away (section 12).
@@ -40,7 +43,7 @@ use core::sync::atomic::{AtomicBool, AtomicU8};
 use iommu::config::Config;
 use iommu::dmar::{Cover, Dmar, UNITS};
 use iommu::rule::{self, Machine, Port, Tree, Verdict};
-use iommu::vtd::{self, Caps, Interrupt, Memory, Registers};
+use iommu::vtd::{self, CONTEXTS, Caps, Contexts, Interrupt, Memory, Registers};
 use nacre_core::arch::Arch;
 use nacre_core::dma::{Counts, DmaHost, Function, SPACES, quality};
 use nacre_core::sync::SpinLock;
@@ -194,9 +197,9 @@ struct Driven {
     registers: usize,
     unit: vtd::Unit,
     segment: u16,
-    /// The context table of bus 0, the only bus whose functions are handed
-    /// out.
-    context: u64,
+    /// The context tables: bus 0's, and those of the buses behind root
+    /// ports whose endpoints may be handed out under this unit.
+    contexts: Contexts,
     /// The interrupt table, or 0 if interrupts are not remapped here.
     table: u64,
 }
@@ -328,14 +331,19 @@ impl State {
             None => Machine::None,
         };
         match rule::verdict(&found.function, machine, &self.config, self) {
-            // Only bus 0 has a context table: a function on another bus
-            // would be refused whatever is attached, so it is not handed out.
-            Verdict::Confined { .. } if found.function.address.bus() != 0 => {
+            // A bus with no context table at the unit: its requests are
+            // refused whatever is attached, so it is not handed out.
+            Verdict::Confined { unit, .. }
+                if self.units[unit]
+                    .as_ref()
+                    .is_none_or(|driven| driven.contexts.of(found.function.address.bus()).is_none()) =>
+            {
                 Verdict::Refused(rule::Reason::NotDriven)
             }
             verdict => verdict,
         }
     }
+
     /// Before an endpoint behind the root port at `port` is handed out: ACS
     /// isolation and forwarding on in the port (`rule::isolate`). A port that
     /// does not take them is marked, and nothing behind it is handed out this
@@ -403,20 +411,22 @@ impl State {
                 match found {
                     Some(found) => {
                         found.faults += 1;
-                        if found.faults >= STORM && !found.quiet && found.function.address.bus() == 0 {
+                        if found.faults >= STORM && !found.quiet {
                             found.quiet = true;
                             if let Some(free) = storming.iter_mut().find(|s| s.is_none()) {
-                                *free = Some(fault.source as u8);
+                                *free = Some(fault.source);
                             }
                         }
                     }
                     None => *unattributed += 1,
                 }
             });
-            for function in storming.into_iter().flatten() {
-                // If the unit does not take it, the flood brake below still
-                // ends the interrupts.
-                let _ = driven.unit.quiet(&registers, &Frames, driven.context, function);
+            for source in storming.into_iter().flatten() {
+                // If the unit does not take it, or the bus has no context
+                // table, the flood brake below still ends the interrupts.
+                if let Some(context) = driven.contexts.of((source >> 8) as u8) {
+                    let _ = driven.unit.quiet(&registers, &Frames, context, source as u8);
+                }
             }
         }
         let total = *unattributed + functions.iter().flatten().map(|found| found.faults).sum::<u64>();
@@ -448,8 +458,9 @@ enum Left {
     Failed(vtd::Failure),
 }
 
-/// Takes unit `n` of `dmar` over, with every device under it blocked.
-fn start_unit(dmar: &Dmar, n: usize, reserved: bool, first: bool) -> Result<Driven, Left> {
+/// Takes unit `n` of `dmar` over, with every device under it blocked. Bus 0
+/// and the buses in `buses` get a context table.
+fn start_unit(dmar: &Dmar, n: usize, reserved: bool, first: bool, buses: &[u8]) -> Result<Driven, Left> {
     let described = dmar.units()[n];
     if described.base.checked_add(4096).is_none_or(|end| end > FOUR_GIB) {
         return Err(Left::Address);
@@ -470,17 +481,29 @@ fn start_unit(dmar: &Dmar, n: usize, reserved: bool, first: bool) -> Result<Driv
     }
     let mut unit = vtd::Unit::new(caps);
     let root = frame().ok_or(Left::Memory)?;
-    let context = frame().ok_or(Left::Memory)?;
+    let mut contexts = Contexts::new();
+    for &bus in [0].iter().chain(buses) {
+        if contexts.of(bus).is_some() {
+            continue;
+        }
+        if contexts.full() {
+            // That bus stays without a root entry, and its endpoint is
+            // refused (`State::verdict`).
+            let _ = writeln!(Console, "iommu: unit {n}: no room for a context table for bus {bus:#04x}");
+            continue;
+        }
+        let context = frame().ok_or(Left::Memory)?;
+        contexts.add(&Frames, root, bus, context);
+        Frames.flush(context);
+    }
     let queue = if caps.queued() {
         Some((frame().ok_or(Left::Memory)?, frame().ok_or(Left::Memory)?))
     } else {
         None
     };
-    // Bus 0 has a context table, with no entry present; no other bus has
-    // one. Either way a request is refused (9.1, 9.3).
-    Frames.write(root, 0, context | 1);
+    // The context tables have no entry present, and the other buses have no
+    // root entry. Either way a request is refused (9.1, 9.3).
     Frames.flush(root);
-    Frames.flush(context);
     if !caps.coherent() {
         FLUSH.store(true, Relaxed);
     }
@@ -498,7 +521,7 @@ fn start_unit(dmar: &Dmar, n: usize, reserved: bool, first: bool) -> Result<Driv
         registers,
         unit,
         segment: described.segment,
-        context,
+        contexts,
         table: 0,
     })
 }
@@ -591,9 +614,31 @@ pub fn init() {
         // The units with a device under them that firmware reserved memory
         // for are left alone.
         let reserved = dmar.reserving_units(&bridge);
+        // The buses behind root ports each unit needs a context table for.
+        let mut buses = [([0u8; CONTEXTS], 0usize); UNITS];
+        {
+            let state = STATE.lock();
+            for (n, (list, used)) in buses.iter_mut().enumerate().take(dmar.units().len()) {
+                rule::context_buses(dmar, &config, &*state, n, |bus| {
+                    if let Some(slot) = list.get_mut(*used) {
+                        *slot = bus;
+                    }
+                    // Counted past the room, so that `start_unit` says so.
+                    *used += 1;
+                });
+            }
+        }
         let mut first = true;
         for n in 0..dmar.units().len() {
-            match start_unit(dmar, n, reserved[n], first) {
+            let (list, used) = &buses[n];
+            if *used >= CONTEXTS {
+                let _ = writeln!(
+                    Console,
+                    "iommu: unit {n}: {used} buses behind root ports, context tables for {}",
+                    CONTEXTS - 1
+                );
+            }
+            match start_unit(dmar, n, reserved[n], first, &list[..(*used).min(CONTEXTS)]) {
                 Ok(driven) => {
                     first = false;
                     let caps = driven.unit.caps;
@@ -1222,17 +1267,21 @@ impl DmaHost for Hw {
         let Verdict::Confined { unit, .. } = state.verdict(&found) else {
             return false;
         };
-        if at.bus() != 0 || usize::from(domain) > SPACES {
+        if usize::from(domain) > SPACES {
             return false;
         }
         let levels = LEVELS.load(Relaxed);
         let Some(driven) = state.units[unit].as_mut() else {
             return false;
         };
+        // Its bus's context table; `verdict` refuses a function with none.
+        let Some(context) = driven.contexts.of(at.bus()) else {
+            return false;
+        };
         let function = at.requester_id() as u8;
         let attached = driven
             .unit
-            .attach(&Mmio(driven.registers), &Frames, driven.context, function, domain, tables as u64, levels)
+            .attach(&Mmio(driven.registers), &Frames, context, function, domain, tables as u64, levels)
             .is_ok();
         if attached {
             state.domains[usize::from(domain)] = Some(unit as u8);
@@ -1256,10 +1305,13 @@ impl DmaHost for Hw {
         let Some(driven) = state.units[usize::from(unit)].as_mut() else {
             return false;
         };
+        let Some(context) = driven.contexts.of(at.bus()) else {
+            return false;
+        };
         let function = at.requester_id() as u8;
         let detached = driven
             .unit
-            .detach(&Mmio(driven.registers), &Frames, driven.context, function, domain)
+            .detach(&Mmio(driven.registers), &Frames, context, function, domain)
             .is_ok();
         if detached {
             state.domains[usize::from(domain)] = None;
