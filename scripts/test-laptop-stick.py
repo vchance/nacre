@@ -5,10 +5,15 @@ machine restarts, the second boot writes it to the stick, and the file parses.
 
 Usage: test-laptop-stick.py IMAGE [--cores N] [--threads T] [--not-usb]
                             [--memory SIZE] [--screendump FILE]
+                            [--kvm] [--max-call-cycles N]
 
 --not-usb boots the image from a SATA disk, where it must write no file.
-The guest has N*T processors, never more than the host has. Under emulation
-the figures are not results and nothing here keeps them.
+The guest has N*T processors, never more than the host has. In a guest the
+figures are not results and nothing here keeps them.
+
+--kvm runs the guest on the host's x86 processor, which finds what emulation
+hides; --max-call-cycles then fails a run whose system call costs more than N
+cycles of the time stamp counter.
 """
 import argparse
 import importlib.util
@@ -117,6 +122,10 @@ def check_report(text, cores, threads):
     return problems
 
 
+class NotLoaded(Exception):
+    """The firmware did not load the image, so nothing of it ran."""
+
+
 class Machine:
     def __init__(self, work, image, args):
         self.log = os.path.join(work, "serial.log")
@@ -129,7 +138,7 @@ class Machine:
             ["-device", "qemu-xhci", "-device", "usb-storage,drive=stick,removable=on"]
         smp = f"{args.cores * args.threads},sockets=1,cores={args.cores},threads={args.threads}"
         self.process = subprocess.Popen(
-            ["qemu-system-x86_64", "-machine", "q35", "-smp", smp, "-m", args.memory, "-display", "none",
+            ["qemu-system-x86_64", "-machine", "q35", *(["-enable-kvm", "-cpu", "host"] if args.kvm else []), "-smp", smp, "-m", args.memory, "-display", "none",
              "-net", "none", "-serial", "file:" + self.log, "-monitor", f"unix:{monitor},server,nowait",
              "-drive", f"if=pflash,format=raw,readonly=on,file={matrix.firmware()}",
              "-drive", f"if=pflash,format=raw,file={variables}",
@@ -149,6 +158,8 @@ class Machine:
             text = self.text()
             if re.search(wanted, text):
                 return
+            if "BdsDxe: failed to load" in text:
+                raise NotLoaded
             if "kernel panic" in text or "fault:" in text or self.process.poll() is not None:
                 break
             time.sleep(0.5)
@@ -166,22 +177,8 @@ class Machine:
         self.process.wait(10)
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("image")
-    parser.add_argument("--cores", type=int, default=4)
-    parser.add_argument("--threads", type=int, default=2)
-    parser.add_argument("--not-usb", action="store_true")
-    # More than 4 GiB, so that the kernel is loaded above it, as on a laptop.
-    parser.add_argument("--memory", default="6G")
-    parser.add_argument("--screendump", help="keep a picture of the first page of the report")
-    parser.add_argument("--timeout", type=int, default=900)
-    args = parser.parse_args()
-    if args.cores * args.threads > os.cpu_count():
-        sys.exit("more guest processors than the host has")
-    work = tempfile.mkdtemp(prefix="nacre-stick-")
-    image = os.path.join(work, "stick.img")
-    shutil.copy(args.image, image)
+def boot(work, image, args):
+    """Boots the stick, saves the report, and boots it again."""
     machine = Machine(work, image, args)
     try:
         machine.wait("SAVED in firmware memory|NOT SAVED", args.timeout)
@@ -198,6 +195,44 @@ def main():
     finally:
         machine.stop()
         print(f"log: {machine.log}")
+    return machine.log
+
+
+def check_cost(text, ceiling):
+    found = re.search(r"^program: cycles of a VERSION call +(\d+) ", text, re.MULTILINE)
+    if not found:
+        return ["the report says nothing of what a system call costs"]
+    print(f"a system call: {found[1]} cycles, at most {ceiling} allowed")
+    return [] if int(found[1]) <= ceiling else [f"a system call costs {found[1]} cycles"]
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("image")
+    parser.add_argument("--cores", type=int, default=4)
+    parser.add_argument("--threads", type=int, default=2)
+    parser.add_argument("--not-usb", action="store_true")
+    # More than 4 GiB, so that the kernel is loaded above it, as on a laptop.
+    parser.add_argument("--memory", default="6G")
+    parser.add_argument("--screendump", help="keep a picture of the first page of the report")
+    parser.add_argument("--timeout", type=int, default=900)
+    parser.add_argument("--kvm", action="store_true")
+    parser.add_argument("--max-call-cycles", type=int)
+    args = parser.parse_args()
+    if args.cores * args.threads > os.cpu_count():
+        sys.exit("more guest processors than the host has")
+    work = tempfile.mkdtemp(prefix="nacre-stick-")
+    image = os.path.join(work, "stick.img")
+    # The firmware of some hosts now and then fails to load the image.
+    for attempt in range(3):
+        shutil.copy(args.image, image)
+        try:
+            log = boot(work, image, args)
+            break
+        except NotLoaded:
+            if attempt == 2:
+                raise RuntimeError("the firmware did not load the image, three times")
+            print("the firmware did not load the image: again")
     files = {n: c for n, c in files_in_root(image).items() if n.startswith("BENCH-")}
     if args.not_usb:
         problems = [f"files written: {list(files)}"] if files else []
@@ -206,9 +241,11 @@ def main():
         for name, content in files.items():
             print(f"on the stick: {name}, {len(content)} bytes")
             problems += check_report(content.decode("ascii"), args.cores, args.threads)
+            if args.max_call_cycles:
+                problems += check_cost(content.decode("ascii"), args.max_call_cycles)
         # The serial port's copy is the same, and the runner for Arm reads it.
         runner = load("runner", "bench-kernel.py")
-        if ("delete-16", 1) not in runner.parse(machine.log):
+        if ("delete-16", 1) not in runner.parse(log):
             problems.append("bench-kernel.py does not read the serial log")
     for problem in problems:
         print("WRONG:", problem)

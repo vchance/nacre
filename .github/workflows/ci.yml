@@ -288,3 +288,36 @@ jobs:
           name: matrix-logs-large
           path: target/matrix/*.log
           retention-days: 7
+
+  # What emulation hides: QEMU's TCG neither faults where a processor would nor
+  # charges what hardware does, so a boot on the runner's own x86 processor is
+  # made too. A GitHub runner by name: it has /dev/kvm.
+  kvm:
+    name: x86 under KVM (crashes and the cost of a system call)
+    needs: placement
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # laptop-stick.py reads the history.
+          fetch-depth: 0
+      - uses: Swatinem/rust-cache@v2
+        with:
+          cache-bin: false
+      - name: QEMU, OVMF and /dev/kvm
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -qy qemu-system-x86 ovmf
+          sudo chmod 666 /dev/kvm
+          lscpu | grep 'Model name'
+      - name: build the measuring stick
+        run: python3 scripts/laptop-stick.py HEAD
+      # About 1,500 cycles on the runners; 22,000 when every call also went
+      # to the interrupt controller.
+      - name: boot it
+        run: >
+          python3 scripts/test-laptop-stick.py
+          target/laptop/nacre-bench-$(git rev-parse --short HEAD).img
+          --cores 4 --threads 1 --kvm --max-call-cycles 6000 --timeout 900
+
