@@ -151,6 +151,10 @@ const DISK: u64 = 2;
 /// The data partition's range, when the driver is enforcing it.
 const RANGE: u64 = 3;
 const DISK_AT: usize = 0x4000_b000_0000;
+/// The pages of the buffer the disk is read and written through: as many
+/// filesystem blocks go in one request. One block a request made the check
+/// that a partition is blank, which reads all of it, take thousands of calls.
+const DISK_PAGES: u64 = 16;
 const DISK_WAIT: u64 = 15_000_000_000;
 
 #[derive(Clone, Copy)]
@@ -207,10 +211,10 @@ impl DiskDevice {
         }
         let factor = (BLOCK as u64) / logical;
         let fs_blocks = blocks / factor;
-        let buffer = allocate(1)?;
+        let buffer = allocate(DISK_PAGES as usize)?;
         let slot = u16::try_from(buffer).map_err(|_| Error::Invalid)?;
         map(buffer, DISK_AT)?;
-        let open = Message::new(nacre_blk::op::OPEN, [1, 0, 0, 0]).with_capabilities(&[slot], false);
+        let open = Message::new(nacre_blk::op::OPEN, [DISK_PAGES, 0, 0, 0]).with_capabilities(&[slot], false);
         // The buffer is the one capability. The range rides on the transfers.
         disk_call(&open, None)?;
         use nacre_blk::info_flag;
@@ -255,31 +259,29 @@ impl BlockDevice for DiskDevice {
     }
 
     fn read(&mut self, block: u64, buffer: &mut [u8]) -> Result<(), DeviceError> {
-        let whole = self.whole(block, buffer.len())?;
-        for index in 0..whole {
-            let relative = (block + index) * self.factor;
-            self.exchange(relative, self.factor, false)?;
+        self.whole(block, buffer.len())?;
+        for (n, part) in buffer.chunks_mut(DISK_PAGES as usize * BLOCK).enumerate() {
+            let at = block + n as u64 * DISK_PAGES;
+            self.exchange(at * self.factor, (part.len() / BLOCK) as u64 * self.factor, false)?;
             core::sync::atomic::fence(core::sync::atomic::Ordering::Acquire);
-            let from = index as usize * BLOCK;
-            // SAFETY: `DISK_AT` is the page just read. `buffer` is the caller's.
-            unsafe {
-                core::ptr::copy_nonoverlapping(DISK_AT as *const u8, buffer.as_mut_ptr().add(from), BLOCK);
-            }
+            // SAFETY: `DISK_AT` holds `DISK_PAGES` pages, and the part just
+            // read is no longer. `part` is the caller's.
+            unsafe { core::ptr::copy_nonoverlapping(DISK_AT as *const u8, part.as_mut_ptr(), part.len()) };
         }
         Ok(())
     }
 
     fn write(&mut self, block: u64, data: &[u8], _fua: bool) -> Result<(), DeviceError> {
-        let whole = self.whole(block, data.len())?;
-        for index in 0..whole {
-            let relative = (block + index) * self.factor;
-            let from = index as usize * BLOCK;
-            for (i, byte) in data[from..from + BLOCK].iter().enumerate() {
-                // SAFETY: `DISK_AT` is the one page mapped for this device.
+        self.whole(block, data.len())?;
+        for (n, part) in data.chunks(DISK_PAGES as usize * BLOCK).enumerate() {
+            let at = block + n as u64 * DISK_PAGES;
+            for (i, byte) in part.iter().enumerate() {
+                // SAFETY: `DISK_AT` is the `DISK_PAGES` pages mapped for this
+                // device, and `part` is no longer.
                 unsafe { ((DISK_AT + i) as *mut u8).write_volatile(*byte) };
             }
             core::sync::atomic::fence(core::sync::atomic::Ordering::Release);
-            self.exchange(relative, self.factor, true)?;
+            self.exchange(at * self.factor, (part.len() / BLOCK) as u64 * self.factor, true)?;
         }
         Ok(())
     }

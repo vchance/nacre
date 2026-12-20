@@ -957,6 +957,8 @@ fn wires() -> Result<Wires, Error> {
 
 /// How long the storage manager may take, including the driver's own waits.
 const VIRTIO_PATIENCE: u64 = 60_000_000_000;
+/// The longest `wait_ended` sleeps between two looks.
+const LONGEST_PAUSE: u64 = 100_000_000;
 
 /// Starts the driver, the storage manager, the EFI updater, and the file
 /// service on the data partition.
@@ -1082,6 +1084,10 @@ fn wait_ended(domain: u64, what: &'static str) -> Result<(), &'static str> {
     // Never signalled: waiting on it is a sleep, so that the program being
     // waited for has the core.
     let never = create_notification(BUDGET).map_err(|_| what)?;
+    // The pause doubles. A deadline that comes preempts whatever best-effort
+    // work runs, so on a slow enough machine a program woken every
+    // millisecond leaves the others no time to run.
+    let mut pause = 1_000_000;
     let ended = loop {
         let info = domain_info(domain).map_err(|_| what)?;
         if info.state == abi::domain::state::ENDED {
@@ -1090,7 +1096,8 @@ fn wait_ended(domain: u64, what: &'static str) -> Result<(), &'static str> {
         if clock() > give_up {
             break Err(what);
         }
-        let _ = wait_until(never, u64::MAX, clock().saturating_add(1_000_000));
+        let _ = wait_until(never, u64::MAX, clock().saturating_add(pause));
+        pause = (pause * 2).min(LONGEST_PAUSE);
     };
     let _ = delete(never);
     ended

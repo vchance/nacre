@@ -29,6 +29,8 @@ const CLIENTS: u64 = 1;
 const READY: u64 = 2;
 /// The buffer the device writes and reads. One page.
 const BUFFER_AT: usize = 0x4000_b000_0000;
+/// The most pages one client's buffer, and so one transfer, may be.
+const MAX_PAGES: u64 = 16;
 /// How long one call may take. The driver gives up after two seconds.
 const PATIENCE_NS: u64 = 15_000_000_000;
 const PAGE: usize = 4096;
@@ -62,10 +64,10 @@ fn run() -> Result<(), &'static str> {
     }
     let logical_usize = logical as usize;
     let flags = info.words[3] & FLAGS_PASSED;
-    let buffer = allocate(1).map_err(|_| "could not allocate the buffer")?;
+    let buffer = allocate(MAX_PAGES as usize).map_err(|_| "could not allocate the buffer")?;
     let slot = u16::try_from(buffer).map_err(|_| "could not allocate the buffer")?;
     map(buffer, BUFFER_AT).map_err(|_| "could not map the buffer")?;
-    let open = Message::new(op::OPEN, [1, 0, 0, 0]).with_capabilities(&[slot], false);
+    let open = Message::new(op::OPEN, [MAX_PAGES, 0, 0, 0]).with_capabilities(&[slot], false);
     call_ok(&open, "virtio-blk open failed")?;
 
     // Only what the table is in, a page at most at a time.
@@ -98,6 +100,8 @@ fn run() -> Result<(), &'static str> {
 /// One client's buffer, and the partition its badge names.
 struct Session {
     at: usize,
+    /// What the client said its buffer holds.
+    bytes: usize,
     range: Range,
     /// The buffer capability. A later open of this partition drops it.
     slot: u64,
@@ -200,7 +204,7 @@ fn open_client(
     index: usize,
 ) -> (u32, [u64; 4]) {
     let slot = u64::from(brought);
-    if brought == NO_SLOT || extra != NO_SLOT || pages != 1 {
+    if brought == NO_SLOT || extra != NO_SLOT || pages == 0 || pages > MAX_PAGES {
         drop_slot(brought);
         return (answer::INVALID, [0; 4]);
     }
@@ -212,7 +216,7 @@ fn open_client(
         let _ = delete(slot);
         return (answer::INVALID, [0; 4]);
     }
-    *session = Some(Session { at, range, slot });
+    *session = Some(Session { at, bytes: pages as usize * PAGE, range, slot });
     (answer::OK, [0; 4])
 }
 
@@ -228,7 +232,7 @@ fn transfer(session: &Option<Session>, logical: usize, relative: u64, count: u64
     let Some(bytes) = (count as usize).checked_mul(logical) else {
         return (answer::INVALID, [0; 4]);
     };
-    if bytes == 0 || bytes > PAGE {
+    if bytes == 0 || bytes > session.bytes {
         return (answer::INVALID, [0; 4]);
     }
     if write {
@@ -296,12 +300,12 @@ fn deadline() -> u64 {
 }
 
 fn read_byte(at: usize) -> u8 {
-    // SAFETY: `at` is inside the page mapped at `BUFFER_AT` for this read.
+    // SAFETY: `at` is inside the `MAX_PAGES` pages mapped at `BUFFER_AT`.
     unsafe { (at as *const u8).read_volatile() }
 }
 
 fn write_byte(at: usize, value: u8) {
-    // SAFETY: the same page as `read_byte`.
+    // SAFETY: the same pages as `read_byte`.
     unsafe { (at as *mut u8).write_volatile(value) }
 }
 
