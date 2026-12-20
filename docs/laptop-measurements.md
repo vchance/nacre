@@ -102,3 +102,37 @@ be recorded as one.
 The first goes the whole way under QEMU (8 processors as 4 cores of 2 threads):
 report saved, restart, file written, file checked. The second checks that
 nothing is written when the image did not come from USB.
+
+## The hardware report stick
+
+A second kind of stick measures nothing and only looks
+(`docs/design-nvme.md` section 7). On the Mac:
+
+    python3 scripts/laptop-stick.py --hardware-report <revision>
+
+and copy `target/laptop/hwreport-<rev>/EFI` to the top of a FAT32 stick. On the
+laptop, do the Windows checks of section 7 first, then boot the stick once
+(F12). It shows a summary and says `written: HWREPORT-<rev>.TXT`. Hold the
+power button and take the stick out. There is no second boot.
+
+The kernel does this at its entry point, with the firmware still running the
+machine: it does not leave boot services, take over the IOMMU, start a
+program or write a firmware variable. It reads the ACPI tables, configuration
+space and the IOMMU's capability registers. It writes no configuration or
+device register (so no BAR is sized), sends nothing to any storage device, and
+writes one file, on the USB device it was loaded from
+(`kernel/src/arch/x86_64/{hwreport,usbfile}.rs`). The firmware itself talks to
+the disks while it boots, as it does for any stick.
+
+If it says `NOT written`, the reason is given and the whole report is shown,
+page after page, to photograph. Not verified, for want of the machine: that
+this firmware maps configuration space and the IOMMU's registers for a UEFI
+program. If it does not, the screen stops at `reading ...`; nothing was
+written, so hold the power button.
+
+The report cannot give a drive's serial number, which takes a command to the
+drive. A later read-only boot of the `nvme` driver prints it.
+
+Tested under QEMU only:
+
+    python3 scripts/test-laptop-stick.py target/laptop/nacre-hwreport-<rev>.img --hardware-report

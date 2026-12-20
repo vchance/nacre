@@ -369,6 +369,16 @@ BitLocker volume. Every line count.
 
 ## 11. As built (N1, N2)
 
+**N1.** `scripts/laptop-stick.py --hardware-report`, kernel feature
+`hw-report`, the text in `iommu/src/report.rs`
+(`docs/laptop-measurements.md`, "The hardware report stick"). Unlike section 7
+it does not go through the kernel's own start and the firmware-variable path:
+it runs while boot services do and writes the file at once, so the machine is
+never taken over and the firmware's flash is not written. The verdicts are the
+kernel's rule applied to the units it would drive, not read from a running
+kernel. It does not report the drive's serial number, which would take a
+command to the drive.
+
 **N2.** `nacre-nvme` (crate `nvme/`), the program `user/src/bin/nvme.rs`, the
 session loop in `user/src/blockserve.rs`. Run by `scripts/test-matrix.py`
 (`x86-nvme-*`). Differences from the text above:
@@ -392,6 +402,9 @@ session loop in `user/src/blockserve.rs`. Run by `scripts/test-matrix.py`
   (`X-PciMmio64Mb=0`), and the crash line runs without that, polling.
 - `x86-nvme-rootport` waits for K1. No fuzz target yet: Identify parsing has a
   pseudo-random host test.
+
+What section 10 left unverified about QEMU: its `pcie-root-port` reports ACS
+(SV TB RR CR UF DT, all off), and its `DMAR` scopes the port as a bridge.
 
 What section 6 left unverified: QEMU 11.2's `nvme` does go through the
 emulated VT-d (its queues are at device addresses above the machine's RAM).

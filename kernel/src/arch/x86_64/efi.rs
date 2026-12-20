@@ -299,6 +299,7 @@ unsafe fn exit_boot_services(image: *mut c_void, services: *mut BootServices) {
 }
 
 #[unsafe(no_mangle)]
+#[cfg_attr(feature = "hw-report", allow(unreachable_code))]
 extern "efiapi" fn efi_main(image: *mut c_void, table: *mut SystemTable) -> Status {
     serial::init();
     // SAFETY: the firmware passes a valid image handle and system table.
@@ -307,6 +308,10 @@ extern "efiapi" fn efi_main(image: *mut c_void, table: *mut SystemTable) -> Stat
         ((*services).set_watchdog_timer)(0, 0, 0, core::ptr::null());
         find_rsdp(table);
         find_screen(services);
+        // The hardware report build does this and nothing else: the firmware
+        // keeps the machine (docs/design-nvme.md section 7).
+        #[cfg(feature = "hw-report")]
+        super::hwreport::run(image, services);
         // Random bytes and the time, which only boot services give
         // (docs/entropy-and-time.md).
         super::firmware::collect(services, (*table).runtime_services.cast());

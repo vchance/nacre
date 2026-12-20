@@ -52,7 +52,7 @@ use crate::raw_cell::RawCell;
 use super::{Console, DIRECT, acpi, ioapic, options, screen, timer};
 
 /// The functions kept: more are counted and not handed out.
-const FUNCTIONS: usize = 64;
+pub(super) const FUNCTIONS: usize = 64;
 /// The interrupt line the units' fault events arrive as: the last one that
 /// has a vector, which no I/O APIC of the machine may have a pin for.
 pub const FAULT_LINE: u32 = ioapic::LINES as u32 - 1;
@@ -457,7 +457,7 @@ fn start_unit(dmar: &Dmar, n: usize, reserved: bool, first: bool) -> Result<Driv
 static TABLE: RawCell<[u8; 8192]> = RawCell::new([0; 8192]);
 
 /// The bridges remembered while the `DMAR` table's paths are followed.
-const BRIDGES: usize = 32;
+pub(super) const BRIDGES: usize = 32;
 
 /// Core 0, once, with interrupts off and after `ioapic::init`.
 pub fn init() {
@@ -548,23 +548,7 @@ pub fn init() {
     if let Some(dmar) = &dmar {
         // The units with a device under them that firmware reserved memory
         // for are left alone.
-        let mut reserved = [false; UNITS];
-        for region in 0..dmar.regions().len() {
-            let segment = dmar.regions()[region].segment;
-            for scope in dmar.region_scopes(region) {
-                match scope.target(segment, &bridge).map(|at| dmar.cover(at, &bridge)) {
-                    Some(Cover::Unit(n)) => reserved[n] = true,
-                    Some(Cover::None) => {}
-                    // What it names cannot be told: no unit of its segment
-                    // is safe to take.
-                    Some(Cover::Conflict) | None => {
-                        for (n, unit) in dmar.units().iter().enumerate() {
-                            reserved[n] |= unit.segment == segment;
-                        }
-                    }
-                }
-            }
-        }
+        let reserved = dmar.reserving_units(&bridge);
         let mut first = true;
         for n in 0..dmar.units().len() {
             match start_unit(dmar, n, reserved[n], first) {
