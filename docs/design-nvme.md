@@ -1,0 +1,361 @@
+# An NVMe block service
+
+Status: **proposal**, 2026-12-20, written against `e8aa0fe`
+(`files-on-disk`). Nothing here is built. The owner asked: "do the nvme
+driver". Targets: QEMU's `nvme` device first, then the owner's laptop
+(Lenovo 21A9, i9-11950H, Tiger Lake-H), whose internal NVMe disk holds
+Windows under BitLocker and **must never be damaged**.
+
+Claims about the code cite `file:line` at `e8aa0fe`. Claims about hardware
+or specifications that were not checked against a document or a machine
+are marked **(unverified)**.
+
+## 1. Summary
+
+- The driver is small. The kernel work around it is most of the job. Today
+  the kernel **cannot hand out the laptop's NVMe function at all**, for two
+  independent reasons (section 2.2). On QEMU, an `nvme` device on the root
+  bus can be handed out today.
+- The driver is a new user program, `nvme`, behind the **same session
+  protocol** as `block` (`blk/src/call.rs`). `store`, `files` and the
+  kernel range objects do not change shape.
+- **Read-only by construction first.** The first driver for real hardware
+  has no code that encodes a write-class command. Writes come later, only
+  inside an LBA window the owner names when the stick is built, checked in
+  one function the queue code cannot bypass (section 5).
+- First step, before any code for the driver: a **read-only report** of the
+  laptop's PCI tree, `DMAR`, reserved regions and ACS (section 7). Most of
+  what decides the kernel work is unknown until then.
+
+## 2. What exists, and what it means for NVMe
+
+### 2.1 Built and reusable
+
+| Piece | Where | Use for NVMe |
+|---|---|---|
+| ECAM, enumeration through bridges | `pci/src/scan.rs:117-188` | Already walks root ports; a function behind one gets `parent: Some(port)` (`scan.rs:155`) |
+| 64-bit BARs, sizing at claim | `pci/src/bar.rs:63-89`, `124-190`; `kernel/src/arch/x86_64/iommu.rs:1015-1037`, `1099-1116` | NVMe BAR0 is 64-bit; read and sized as any other |
+| BAR as device memory | `kernel/src/arch/x86_64/devices.rs:53-55`, `iommu.rs:954` | BAR0 (registers, doorbells) whole, up to 64 MiB (`abi::device::MAX_PAGES`) |
+| DMA space, windows of ≤ 512 pages, ≤ 64 windows | `docs/iommu.md` 11.4, 12 | Queues, PRP lists and the client buffer each one window |
+| One message interrupt per claimed function | `iommu.rs:775-836`, `pci/src/cap.rs:146-158` | MSI-X vector 0, only with interrupt remapping; else poll. NVMe can put admin and I/O completions on vector 0 |
+| Session protocol | `blk/src/call.rs:18-140`, `block.rs:276-500` | `OPEN`/`INFO`/`READ`/`WRITE`/`FLUSH`/`DERIVE`/`RANGE`; kernel range objects (`abi` calls 57-59) |
+| GPT, partition choice by type | `store/src/lib.rs:42-47`, `docs/storage.md` | Unchanged; the pool is chosen by the Nacre type GUID |
+| Format guard | `docs/design-files-on-disk.md` 5, 11 | A partition with no Nacre label must be all zero to be formatted |
+| A way to get text off the laptop | `kernel/src/arch/x86_64/laptop/{report,store}.rs`, `docs/laptop-measurements.md` | Report → firmware variable → file on the USB stick, never the internal disk |
+
+### 2.2 What stops the laptop's NVMe today
+
+1. **Behind a bridge.** The hand-out rule refuses any function with a
+   parent (`iommu/src/rule.rs:76-78`, `Reason::BehindBridge`). On a PC an
+   NVMe drive sits behind a PCIe root port, on bus ≥ 1 **(typical;
+   unverified for the 21A9)**. Matching that, the IOMMU has a context
+   table for bus 0 only (`iommu.rs:428-430`).
+2. **Reserved regions.** A unit with any `RMRR` device under it is not
+   driven at all (`iommu.rs:551-565`, `401-407`; `docs/iommu.md` 12.2). On
+   Intel laptops the USB controller usually has an `RMRR` and sits under
+   the catch-all (`INCLUDE_PCI_ALL`) unit that also covers the NVMe
+   **(typical; unverified)**. Then every device under that unit waits
+   (`Reason::NotDriven`). `docs/iommu.md` 12.7 question 1 already
+   recommends the fix (stage 2).
+3. **VT-d off in firmware.** Then there is no `DMAR`, the function could be
+   handed out only as `TRUSTED`, and a block driver refuses `TRUSTED`
+   (`docs/virtio-blk.md` 2). This design keeps that refusal for the
+   owner's disk.
+4. **Intel VMD / RST.** When VMD is on, the NVMe controller is not on the
+   PCI bus at all: it sits in a domain the VMD device (Tiger Lake
+   `8086:9a0b` **(unverified)**) exposes through its own BAR. Nacre's scan
+   would see only a RAID-class function. DMA from behind VMD carries the
+   VMD's requester ID **(unverified)**, so the IOMMU cannot tell its disks
+   apart. Not supported by this design; see decision 3.
+
+Not obstacles (checked in code):
+
+- **Multi-function root ports.** The rule's "alone" applies to the
+  endpoint (`rule.rs:79`), not the port. NVMe controllers are
+  single-function **(typical)**.
+- **64-bit BAR above 4 GiB.** `write_msix` refuses a table above 4 GiB
+  (`iommu.rs:899-901`). An NVMe BAR0 is non-prefetchable, and a bridge's
+  non-prefetchable window is 32-bit, so behind a root port it lies below
+  4 GiB **(PCI rule; unverified on the machine)**.
+- **ECAM** is used only for segment 0 below 4 GiB (`iommu.rs:476`). A
+  Tiger Lake `MCFG` is normally there **(unverified)**.
+- **Kept functions.** The kernel keeps 64 functions and 32 bridges
+  (`iommu.rs:55`, `460`); extras are logged, not kept. A laptop may have
+  40 to 60 functions **(unverified)**: the report says.
+- **x2APIC.** Remapping in x2APIC mode needs `ECAP.EIM` (`iommu.rs:604-607`).
+  Tiger Lake units have it **(unverified)**.
+- **Draining.** A unit without `CAP.DRD` and `CAP.DWD` is refused
+  (`docs/iommu.md` 11.1, 11.3). Whether Tiger Lake's units report both is
+  **unverified**; if not, nothing on the laptop is ever confined.
+
+## 3. Kernel changes
+
+| # | Change | Where | Lines (code + tests) |
+|---|---|---|---|
+| K1 | **Endpoint behind a root port.** Hand out a header-0 endpoint whose parent is a root port on a root bus, which is alone on its secondary bus, and not a bridge. Its *group* is the port's whole device (every function of it) and everything below: at most one endpoint of a group is handed out a boot, and the ports are never handed out. If the port has an ACS capability, the kernel turns on Source Validation, Request and Completion Redirect and Upstream Forwarding in it before the claim; without ACS the group rule alone holds (decision 2). The kernel checks the port forwards memory and bus-master requests (command bits) and sets them if not. Deeper trees (switches) keep waiting | `iommu/src/rule.rs`, `pci` (ACS, extended cap 0x0d), `iommu.rs` | 150 + 250 |
+| K2 | **Context tables for the buses K1 allows**: one frame per such bus at boot, charged to nobody, as bus 0's | `iommu.rs:420-450`, `iommu/src/vtd.rs` attach/detach | 80 + 120 |
+| K3 | **`RMRR` stage 2** (`docs/iommu.md` 12.7 q1): drive a unit with reserved-memory devices; each such device gets its own domain with its regions identity-mapped, is never handed out, and is never blocked. A unit that holds the device the kernel draws on (the integrated graphics) is still left as firmware set it | `iommu.rs:549-600`, `vtd.rs` | 200 + 250 |
+| K4 | **The read-only report** (section 7) in the laptop build | `kernel/src/arch/x86_64/laptop/`, `scripts/laptop-stick.py` | 200 + 60 |
+
+K1 and K2 are enough for QEMU behind a `pcie-root-port`. The laptop needs
+K3 too unless the report shows no `RMRR` under the NVMe's unit. No ABI
+change: `PCI_INFO`'s ids already carry the class code
+(`iommu.rs:1044-1052`), which is how the driver finds `01 08 02` (NVM
+Express) before it claims. `abi` minor version goes up for K1, since
+`PCI_INFO` then answers "may be handed out" for functions it refused
+before.
+
+Not changed: one message vector, the once-a-boot rule, 2 MiB windows,
+`TRUSTED` refused by block drivers.
+
+## 4. The driver
+
+### 4.1 Pieces
+
+- **`nacre-nvme`**, a new `no_std`, `forbid(unsafe_code)` crate, host-tested
+  like `nacre-blk`: register layout (`CAP`, `VS`, `CC`, `CSTS`, `AQA`,
+  `ASQ`, `ACQ`, doorbells at `0x1000 + (2y + k)·4<<CAP.DSTRD`); the 64-byte
+  submission and 16-byte completion entries with the phase bit; Identify
+  Controller and Namespace parsing (serial, model, `MDTS`, `VWC`, `NSZE`,
+  `FLBAS`, `LBADS`, metadata size); PRP construction; **the command gate**
+  (section 5.2); the bring-up sequence generic over a register trait; a
+  fake controller for host tests. NVMe Base 2.0 and NVM Command Set 1.0
+  are read when it is written; bit positions are not copied here.
+- **`user/src/bin/nvme.rs`**, the program: scan, claim, bring up, serve.
+- **The session loop** now in `block.rs` (range roots, presented ranges,
+  `DERIVE`, `RANGE`, admit; `block.rs:276-500`) moves into `nacre-blk`
+  behind a small `Device` trait (`info`, `read`, `write`, `flush`), so both
+  drivers serve one protocol from one copy. `blk::sector_of` stays
+  virtio's; NVMe addresses logical blocks directly.
+
+### 4.2 Bring-up, in order
+
+1. Scan `PCI_INFO` for class `01 08 02`. Refuse without claiming: mark
+   `TRUSTED` or not handed out.
+2. `PCI_CLAIM`; `DEVICE_MEMORY` for BAR0; map it.
+3. **Disable the controller before any DMA is possible**: `CC.EN = 0`, wait
+   for `CSTS.RDY = 0` within `CAP.TO`. Firmware left it enabled, with
+   queues at physical addresses that could coincide with the IOVAs the
+   driver is about to map. Bus mastering is still off here (it goes on at
+   `DMA_ATTACH`, `docs/iommu.md` 12.2), so nothing stale reaches memory.
+4. Allocate one memory object for admin SQ/CQ, one I/O SQ/CQ pair and the
+   PRP-list pages; `DMA_CREATE`, `DMA_ATTACH`, `DMA_MAP` it.
+5. Program `AQA`, `ASQ`, `ACQ`, `CC` (page size 4 KiB, which `CAP.MPSMIN`
+   must allow, else refuse), `CC.EN = 1`, wait for `RDY` within `CAP.TO`.
+   `CSTS.CFS` at any point retires the device.
+6. Identify Controller, then the active namespace list; serve the **first
+   active namespace** only. Refuse a namespace whose LBA size is not 512 or
+   4096, or whose format has metadata (end-to-end protection would need
+   buffers the protocol does not carry).
+7. Set Features *Number of Queues* (ask for 1), Create I/O CQ (vector 0,
+   interrupts on), Create I/O SQ. Bind the message (`user::message`) if the
+   kernel gives one; otherwise poll, as `block` does.
+
+### 4.3 Requests
+
+| Protocol | NVMe |
+|---|---|
+| `READ` | Read, LBA = block, NLB = count − 1, PRPs into the client window |
+| `WRITE` | Write, only through the gate (5.2); `FUA` not advertised at first |
+| `FLUSH` | Flush (namespace) — completes at once when `VWC` is absent |
+| `INFO` | logical = 2^LBADS; capacity = `NSZE`; largest transfer = min(2^MDTS · 4 KiB, 2 MiB); `VOLATILE` = `VWC` present; `FLUSH` set; identity = serial (20 bytes, `blk::ID_BYTES`) |
+
+PRPs: the client buffer is one contiguous window, so a transfer of n pages
+is PRP1 = its first page and, past two pages, PRP2 = a list page of the
+rest. 2 MiB is 512 pages, so one list page always suffices.
+
+One request in flight (one `CALL` per request, as `block`). Deadline 5 s
+**(chosen, not measured)**; a timeout retires the device for the boot, as
+`block` does. NVMe could reset itself (`CC.EN` 1 → 0) without the kernel;
+that recovery is later work.
+
+Not done: multiple queues, `HMB` (a DRAM-less drive works slower without
+it **(typical)**), APST and power states, Dataset Management, Write
+Zeroes, namespaces beyond the first, shutdown notification (`CC.SHN`;
+without it the drive counts an "unsafe shutdown" each time Nacre is
+powered off, which is harmless **(typical)**).
+
+## 5. Safety for the owner's disk
+
+### 5.1 What could damage it
+
+Reading cannot. Damage needs a command that changes media or the drive's
+state: I/O Write, Write Zeroes, Write Uncorrectable, Dataset Management,
+Copy, zone send or append, reservations; admin Format NVM, Sanitize,
+Namespace Management or Attachment, Firmware Download or Commit, Security
+Send (it can lock a self-encrypting drive), Set Features with Save,
+Directive Send, Lockdown. Also any write the file service, `store` or `esp`
+might send through the driver. A wrong LBA translation (the virtio
+note's open question 4) is the same risk: a right command at the wrong
+place.
+
+### 5.2 The command gate: one function
+
+Every submission entry, admin and I/O, is written by one function in
+`nacre-nvme`, `submit(queue, entry)`, which first calls
+`gate::permit(queue_kind, &entry, &window) -> bool`. That is the only
+place that decides, and it is a pure, host-tested function. Admin and I/O
+entries are different types (admin opcode `01h` is Create I/O SQ, I/O
+opcode `01h` is Write), so a mix-up is a compile error, not a test.
+
+- **Admin allowlist**: Identify, Get Log Page, Get Features, Create/Delete
+  I/O SQ and CQ, Abort, Set Features only for *Number of Queues* with Save
+  clear. Nothing else, in any build.
+- **I/O, read-only build (default)**: Read and Flush. There is no
+  constructor for a write entry in this build (`cfg`), so the binary
+  contains no code that emits one.
+- **I/O, write build**: Write additionally, only if the namespace's serial
+  and NSID equal the compiled-in gate, and `[lba, lba+nlb]` lies inside its
+  window. The gate is three numbers and a string the owner copies from the
+  report: serial, first LBA, count. An empty gate is the read-only build.
+
+Defence in depth behind the gate, none of which the gate relies on:
+
+- The driver's kernel root range is created **read-only** whenever the
+  gate is empty (`block.rs:276` creates it from `writes_refused`), so no
+  writable range can be derived (`RANGE_DERIVE` refuses widening).
+- `store` hands out only the Nacre-pool partition as data
+  (`store/src/lib.rs:42-47`), and on an NVMe disk hands the ESP out
+  **read-only**: today `esp` installs `BOOTB.EFI` into the first writable
+  ESP (`user/src/bin/esp.rs:22-23`), which on the laptop would be
+  Windows'. The root task does not start `esp` on the NVMe path.
+- `files` formats only an all-zero partition of the pool type
+  (`docs/design-files-on-disk.md` 11).
+- Nacre never writes a partition table (`docs/storage.md`, "leaves out").
+
+### 5.3 A Nacre partition on the internal disk
+
+Requires shrinking the Windows (BitLocker) volume and creating a partition
+of type `48b6bc8e-8ee2-4916-8b74-dcfd944aabca`. Only Windows should do it:
+Disk Management "Shrink Volume" on C:, then `diskpart` `create partition
+primary size=<MiB>` and `set id=48b6bc8e-8ee2-4916-8b74-dcfd944aabca`.
+Risks:
+
+- Shrinking a BitLocker volume online is supported by Windows **(unverified
+  here)**; it moves Windows' own data. A backup and the recovery key first.
+- A Windows recovery partition after C: blocks shrinking into contiguous
+  space on some layouts; the new partition then sits between them, which
+  is fine **(typical)**.
+- The new partition is not zeroed: it holds whatever C: had there, so
+  `files` will refuse to format it (correct). Zeroing it needs either a
+  Windows tool writing a raw partition (easy to aim at the wrong one) or a
+  one-time zeroing by Nacre inside the gate window (decision 5).
+- Secure Boot off can make Windows ask for the recovery key at its next
+  boot (`docs/hardware.md`). That is already the case for every Nacre boot.
+- Firmware updates or Windows feature updates do not touch an unknown
+  partition type **(typical; unverified)**.
+
+### 5.4 Testing on another disk instead
+
+Nacre has no USB storage or Thunderbolt support, so "external" means a
+**second internal M.2 SSD** (if the 21A9 has a second slot,
+**unverified**) or another PC. A second SSD with only Nacre on it lets
+writes be tested on real hardware with the BitLocker disk read-only: the
+gate names the second drive's serial and the first can never match. This
+is the recommended route to any write on real hardware.
+
+## 6. Testing in QEMU
+
+QEMU's `nvme` is a PCIe endpoint that does its DMA through the emulated
+VT-d **(unverified for QEMU 11; true of the device model's `pci_dma_*`
+use)**. Lines for `scripts/test-matrix.py`, all on `q35` with
+`intel-iommu,intremap=on`, a kernel built with the `block` feature and
+`nvme` (6 images of 17):
+
+| Line | Device | Checks |
+|---|---|---|
+| `x86-nvme-q35` | `-device nvme,serial=…,drive=…` on the root bus | bring-up, read and write a pattern, `INFO` fields, message interrupt |
+| `x86-nvme-rootport` | the same behind `-device pcie-root-port` | K1 and K2: handed out `CONFINED`; a second endpoint in the same group refused |
+| `x86-nvme-readonly` | read-only build, a GPT laid out like Windows' (ESP, MSR, a "basic data" partition of random bytes, recovery, a Nacre pool) | every byte of the disk image identical after the boot (host hash); `esp` not run; the GPT read and listed |
+| `x86-nvme-persist`, `x86-nvme-crash` | write build, gate = the pool partition | the existing persist and kill tests; bytes outside the gate unchanged |
+
+Host tests: the gate's allowlist (every opcode 0 to 255, admin and I/O,
+both builds), window edges, the PRP builder at 1, 2, 3 and 512 pages, the
+bring-up sequence against a fake register file including `CFS` and a
+`CAP.TO` timeout, Identify parsing of hostile buffers (fuzz target).
+
+What QEMU cannot show: `RMRR` (its `DMAR` has none, `docs/iommu.md`
+12.5), real ACS behaviour, VMD, real timing, a drive with a volatile cache
+that loses writes.
+
+## 7. What is unknown about the laptop, and how to find out cheaply
+
+| Unknown | From Windows (no tools, nothing written) | From the read-only report |
+|---|---|---|
+| VT-d on in firmware | `msinfo32`: "Kernel DMA Protection" On, or "Virtualization Enabled in Firmware" | `DMAR` present, units, `CAP`/`ECAP` (DRD, DWD, IR, EIM, QI) |
+| VMD/RST hides the disk | Device Manager → Storage controllers: "Standard NVM Express Controller" (good) or "Intel RST VMD Controller" | a function `8086:9a0b`, class `0104`, and no `010802` |
+| Where the NVMe sits | Device Manager → the controller → Details → "Location paths", e.g. `PCIROOT(0)#PCI(0600)#PCI(0000)` = behind root port 00:06.0 | full tree, each function's verdict and `Reason` |
+| `RMRR` under the NVMe's unit | not visible | each `RMRR`, its devices and unit |
+| ACS on the root port | not visible | ACS capability and control of each bridge |
+| Partition layout, free space | `diskpart` → `list disk`, `select disk 0`, `list partition`; or Disk Management | GPT read by `store` (later stage) |
+| BitLocker state, encryption kind | `manage-bde -status` (admin) — "Encryption Method: XTS-AES" is software, "Hardware Encryption" is the drive's own | — |
+| A second M.2 slot | the 21A9's maintenance manual | — |
+
+The report is K4: the existing laptop stick (`docs/laptop-measurements.md`)
+with a mode that skips the measurements and instead writes the kernel's
+PCI and `DMAR` view (already computed at boot, `iommu.rs:463-725`), plus
+ACS and MSI-X capabilities read from configuration space. It reads
+configuration space only: **no BAR is sized, no register written, no
+function claimed**, and it carries no disk driver, as today
+(`laptop/mod.rs:6-10`). The file goes to the USB stick by the existing
+path. The Windows checks cost the owner five minutes and should come
+first.
+
+## 8. Stages
+
+Line counts are estimates, code + tests.
+
+| Stage | What | Lines | Proven by |
+|---|---|---|---|
+| N0 | Windows checks (section 7) | 0 | the owner's answers |
+| N1 | K4, the read-only report | 200 + 60 | a file from the laptop |
+| N2 | `nacre-nvme` crate with the gate; session loop moved into `nacre-blk`; `nvme` program, root bus only | 700 + 600 | host tests; `x86-nvme-q35` |
+| N3 | K1 + K2: behind a root port | 230 + 370 | `x86-nvme-rootport` |
+| N4 | K3: `RMRR` stage 2 (only if N1 shows an `RMRR` under the NVMe's unit) | 200 + 250 | host model; the laptop report shows the unit driven |
+| N5 | Read-only on the laptop: stick builds the `block` kernel with read-only `nvme` and `store`; prints identity, GPT and a hash of LBA 0–33 | 80 + 60 | `x86-nvme-readonly`; a file from the laptop |
+| N6 | Write build with the gate; `store`/root NVMe path (ESP read-only, no `esp`) | 120 + 150 | `x86-nvme-persist`, `x86-nvme-crash` |
+| N7 | Writes on real hardware, on a disk the owner chooses (decision 4) | 20 | two boots, the counter |
+
+N2 can start at once and does not depend on the laptop. N3 to N5 depend on
+what N0/N1 find; N4 may be unnecessary. If N0 finds VMD on, stop after N2
+and decide (decision 3).
+
+## 9. Decisions for the owner
+
+1. **Start with the report.** Run the Windows checks, then the read-only
+   report stick, before kernel work for the laptop. *Recommend:* yes; N2
+   proceeds in parallel on QEMU.
+2. **Root ports without ACS.** Hand out an endpoint behind such a port
+   with the whole port device and its subtrees as one group (one hand-out
+   a boot), or require ACS. *Recommend:* allow without ACS under the group
+   rule, as Linux's grouping does **(unverified reading of Linux)**; the
+   disk's own DMA is still confined by the IOMMU, and nothing else in the
+   group is ever handed out.
+3. **If VMD is on.** Supporting VMD is its own design and weakens
+   confinement (one requester ID for all its disks). Turning VMD off in
+   firmware can make Windows fail to boot unless its driver is switched
+   first **(typical)**. *Recommend:* if VMD is on, keep the laptop
+   read-only-out-of-reach: no NVMe on it for now, QEMU only.
+4. **Where writes on real hardware happen.** (a) Never on the laptop's
+   internal disk; (b) a second SSD in the laptop or another PC; (c) a
+   Windows-made Nacre partition on the internal disk. *Recommend:* (b);
+   the internal disk stays read-only, enforced by the gate. (c) only
+   after (b) has run, and after a full backup.
+5. **Zeroing a new partition** for the first format (only for 4c or a
+   reused SSD). Nacre zeroes the gate window once, under a separate
+   one-time build flag, or the owner does it with a Windows tool.
+   *Recommend:* Nacre, inside the gate, since the gate already bounds it
+   and a Windows raw write is easy to misaim.
+6. **Write gate as a build-time constant** (serial, first LBA, count),
+   not a file on the stick. *Recommend:* build-time: user programs cannot
+   read `NACRE.CFG` today, and a gate in the binary cannot be widened by
+   anything on the disk the driver reads.
+
+## 10. What is unverified
+
+Everything about the 21A9's hardware: where its NVMe sits, VMD, VT-d
+state, its units' capabilities, `RMRR`s, ACS, function count, whether it
+has a second M.2 slot. That QEMU's `nvme` model goes through the emulated
+IOMMU, and whether QEMU's `pcie-root-port` reports ACS and how its `DMAR`
+scopes a root port's subtree. Windows' handling of an online shrink of a
+BitLocker volume. Every line count.
