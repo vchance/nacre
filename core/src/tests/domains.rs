@@ -107,8 +107,7 @@ impl Parent {
 
     /// The leaf entry at `address` in the domain in slot `e`.
     fn page(&self, e: usize, address: u64) -> Option<Decoded> {
-        let global = self.rig.scheduler.global();
-        let mut table = global.domains[e].as_ref()?.space.root();
+        let mut table = self.rig.scheduler.inspect(e, |m| m.space.root())?;
         let mut entry = 0;
         for depth in 0..4 {
             // SAFETY: a page table of a live domain's space, in the fake
@@ -142,10 +141,8 @@ impl Parent {
     }
 
     fn read(&self, e: usize, address: u64, out: &mut [u8]) -> bool {
-        let global = self.rig.scheduler.global();
-        global.domains[e]
-            .as_ref()
-            .is_some_and(|state| state.space.read(address as usize, out))
+        let read = self.rig.scheduler.inspect(e, |m| m.space.read(address as usize, out));
+        read.unwrap_or(false)
     }
 }
 

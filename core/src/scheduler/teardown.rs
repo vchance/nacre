@@ -157,6 +157,11 @@ impl<H: Host> Scheduler<H> {
             }
             return self.allocate_again(t, reclaim);
         }
+        if let (Some(Work::Region(work)), false) = (work, dying) {
+            if work.number == call::REGION_MAP && self.shared_calls.load(Relaxed) {
+                return self.continue_region_shared(t, work);
+            }
+        }
         // A later hold of a region call is counted with its first.
         let kind = match work {
             Some(Work::Region(work)) => metrics::bucket(work.number),

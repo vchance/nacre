@@ -78,6 +78,8 @@ pub fn seq_cst_fence() {
 /// 1. `WORLD`: the world lock (`world`), a shared mark or exclusive, taken
 ///    by everything that is not a plain IPC call.
 /// 2. `TABLE`: a domain's capability table, by domain number.
+/// - `DOMAIN`: one domain's memory: its address space, regions and region
+///   attachments (`memory`); never two at once.
 /// - `INTERRUPT`: one interrupt line, by its slot, below the tables and above
 ///   the objects: taken alone by a delivery and by `INTERRUPT_ACK` (under a
 ///   table), and before the notification it signals.
@@ -87,6 +89,7 @@ pub fn seq_cst_fence() {
 /// - `OVERRUN`: what one scheduling context signals when its thread is out
 ///   of budget, by thread slot: ranked as an interrupt line, and taken
 ///   alone, before the notification.
+/// - `WAITERS`: the list of threads that wait for one region's pager.
 /// 6. `THREAD`: a thread's saved state and wake-up flags.
 /// - `ACCOUNT`: one scheduling context's CPU account, by thread slot: taken
 ///   alone or under the thread's lock, and nothing under it.
@@ -105,12 +108,18 @@ pub mod rank {
     /// interrupt line's binding, below every IPC object, and above every
     /// line's index.
     pub const OVERRUN: u32 = TABLE | 0xc000;
+    /// A domain's memory (`memory`): after a table, before every IPC object.
+    /// It has no index, so no core holds two.
+    pub const DOMAIN: u32 = TABLE | 0xe000;
     pub const OBJECT: u32 = 3 << 16;
     /// Notifications' index is offset by this, so that an endpoint and a
     /// notification are never mistaken for each other.
     pub const NOTIFICATION: u32 = 0x8000;
     pub const REPLY: u32 = 4 << 16;
     pub const LINK: u32 = 5 << 16;
+    /// One region's list of threads waiting for its pager (`waiters`): after a
+    /// link and before the records of the threads on the list. One at a time.
+    pub const WAITERS: u32 = LINK | 0x8000;
     pub const THREAD: u32 = 6 << 16;
     /// A scheduling context's account, by thread slot: above every thread's
     /// index, so that it is taken with the thread's lock held and never the

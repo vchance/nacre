@@ -178,10 +178,11 @@ pub enum Object<A: Arch> {
     /// The domain ring owns a reference until the reservation is removed.
     Region {
         mapped: Option<RecordId>,
+        /// The domain it is in and where it starts there: fixed when it is
+        /// made, so that a region call reads no record.
+        domain: u8,
+        start: usize,
         attachment: Option<crate::frames::FrameBox<A, crate::pager::Attachment>>,
-        /// The first of the threads whose faults are in flight on it, a list
-        /// through their records.
-        waiters: Option<u16>,
     },
     /// A meeting point: a sender waits for a receiver, or the other way round.
     Endpoint(Slot),
@@ -1351,6 +1352,16 @@ impl<A: Arch> Objects<A> {
             return false;
         };
         self.take(budget, pages)
+    }
+
+    /// Charges as many of `most` pages as the budget has, and says how many:
+    /// none if it is being destroyed. Under one hold of its lock.
+    pub fn charge_up_to(&self, meter: Option<Meter>, budget: ObjectId, most: usize) -> usize {
+        let Some(_held) = self.lock_budget(budget, meter) else {
+            return 0;
+        };
+        let pages = most.min(self.left(budget));
+        if pages != 0 && self.take(budget, pages) { pages } else { 0 }
     }
 
     /// Gives back what `charge` took.

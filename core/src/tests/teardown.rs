@@ -64,10 +64,7 @@ fn world() -> World {
     );
     let left = rig.left(budget);
     let used = rig.frames_used();
-    let charged = rig.scheduler.global().domains[rig.domain(p)]
-        .as_ref()
-        .expect("alive")
-        .charged;
+    let charged = rig.scheduler.inspect(rig.domain(p), |m| m.charged).expect("alive");
     let sub = rig.ok(p, call::SPLIT, [B, SUB, 0, 0])[1];
     let sub_object = rig.object_in(p, sub).expect("a budget");
     World {
@@ -149,10 +146,7 @@ impl World {
     fn all_back(&mut self) {
         assert!(!self.rig.exists(self.sub_object));
         // Page tables `p` needed for mappings of its own stay.
-        let charged = self.rig.scheduler.global().domains[self.rig.domain(self.p)]
-            .as_ref()
-            .expect("alive")
-            .charged;
+        let charged = self.rig.scheduler.inspect(self.rig.domain(self.p), |m| m.charged).expect("alive");
         assert_eq!(
             self.rig.left(self.budget) + charged,
             self.left + self.charged
@@ -196,9 +190,8 @@ impl World {
     }
 
     fn mapped(&self, d: usize, address: u64) -> bool {
-        self.rig.scheduler.global().domains[d]
-            .as_ref()
-            .is_some_and(|domain| domain.space.entry(address as usize).is_some())
+        let mapped = self.rig.scheduler.inspect(d, |m| m.space.entry(address as usize).is_some());
+        mapped.unwrap_or(false)
     }
 
     /// Lets the cores come back and steps the `DESTROY` until it is done.

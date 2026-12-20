@@ -243,6 +243,16 @@ fn report_lock(metrics: &Metrics) {
     if totals.acquisitions != 0 {
         line("budget locks", "", &totals);
     }
+    use nacre_core::metrics::RegionFallback::*;
+    for why in [Ending, Refused, LastThread, Closed, NoReceiver] {
+        let faults = metrics.region_fallbacks(why);
+        if faults != 0 {
+            let _ = writeln!(
+                arch::Console,
+                "region faults sent the exclusive way, {why:?}: {faults}"
+            );
+        }
+    }
 }
 
 /// Entered by every other core once the architecture code has set it up.

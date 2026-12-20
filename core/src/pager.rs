@@ -86,6 +86,7 @@ mod tests {
 
 use crate::arch::Arch;
 use crate::cap::{ObjectId, Rights, rights};
+use crate::memory::DomainCell;
 use crate::mm::{Kind, PAGE};
 use crate::space::{AddressSpace, USER_BASE, USER_END};
 
@@ -296,6 +297,20 @@ impl Region {
         }
     }
 
+    /// How many page tables a run of `count` pages from page `page` of the
+    /// region lacks; none for a run that `map_start` refuses.
+    pub(crate) fn lacking_tables<A: Arch>(
+        &self,
+        space: &AddressSpace<A>,
+        page: usize,
+        count: usize,
+    ) -> usize {
+        if count == 0 || count > 512 || page.checked_add(count).is_none_or(|end| end > self.pages) {
+            return 0;
+        }
+        space.lacking_tables(self.start + page * PAGE, count)
+    }
+
     /// Validate both ranges before touching any page table. The caller
     /// checks the old entry permissions separately on replacement.
     pub fn map_start(
@@ -379,8 +394,14 @@ fn pager_both_bounds_and_both_permissions_apply() {
 }
 
 pub struct Attachment {
-    pub(crate) binding: binding::Binding,
+    /// The part that changes, under the memory lock of the region's domain.
+    pub(crate) state: DomainCell<AttachmentState>,
     pub(crate) links: [Option<crate::records::RecordId>; 2],
     pub(crate) place: usize,
+}
+
+pub struct AttachmentState {
+    pub(crate) binding: binding::Binding,
+    /// The range a `REGION_UNMAP` is part way through.
     pub(crate) unmap: Option<(usize, usize)>,
 }

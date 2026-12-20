@@ -551,6 +551,12 @@ Outermost first. "One" means never two of the class at once.
 | 4 | Budget (built: rank 11, above every other, no index) | section 3.2 | one; nothing under it |
 | 5–11 | Endpoint or notification, reply, link, thread, timer, run queue, console | as now (docs/ipc.md 4.13) | as now |
 
+Of row 3, the memory half is built: each domain's address space, regions and
+charge have their own lock, rank `DOMAIN`, which `REGION_MAP`, `REGION_UNMAP`
+and most region faults take with the world shared
+(`docs/design-fault-locking.md`). The list of threads waiting for a region's
+pager has a lock of rank `WAITERS`, after a link and before a thread.
+
 Most held at once by a shared call: two tables, holders, domain, budget (5); on
 the IPC path with capabilities, two tables, then object, reply, link, thread,
 timer and run queue (about 9). The exclusive mode still holds a table for each
