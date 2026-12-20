@@ -42,11 +42,12 @@ pub mod wiring {
     pub const ROLE_VICTIM: usize = 2;
     /// Fills every session, then returns, so the domain ends between requests.
     pub const ROLE_BETWEEN: usize = 3;
-    /// Formats nothing: a client of the service that is on the data partition.
+    /// Formats nothing: a client of the service that is on the data partition,
+    /// which counts this boot in `/boots`.
     pub const ROLE_NOTE: usize = 4;
     /// The service, on the data partition instead of a pool in memory.
     pub const ROLE_DISK_SERVICE: usize = 5;
-    /// Reads `note` and does not write. The pool must already be there.
+    /// Reads `/boots` and does not write. The pool must already be there.
     pub const ROLE_REREAD: usize = 6;
     /// The service again, after the storage manager has ended: slot 2 is the
     /// driver and slot 3 is the data partition's range.

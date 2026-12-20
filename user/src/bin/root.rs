@@ -1079,15 +1079,21 @@ fn take_range(endpoint: u64) -> Result<u64, &'static str> {
 
 fn wait_ended(domain: u64, what: &'static str) -> Result<(), &'static str> {
     let give_up = clock().saturating_add(VIRTIO_PATIENCE);
-    loop {
+    // Never signalled: waiting on it is a sleep, so that the program being
+    // waited for has the core.
+    let never = create_notification(BUDGET).map_err(|_| what)?;
+    let ended = loop {
         let info = domain_info(domain).map_err(|_| what)?;
         if info.state == abi::domain::state::ENDED {
-            return Ok(());
+            break Ok(());
         }
         if clock() > give_up {
-            return Err(what);
+            break Err(what);
         }
-    }
+        let _ = wait_until(never, u64::MAX, clock().saturating_add(1_000_000));
+    };
+    let _ = delete(never);
+    ended
 }
 
 fn main(_: usize) {

@@ -37,6 +37,7 @@ import binascii
 import concurrent.futures
 import contextlib
 import os
+import random
 import re
 import shutil
 import socket
@@ -101,6 +102,8 @@ def in_scale_target(kernel):
 # stays at 17 images.
 BLOCK_TARGET = os.path.join(ROOT, "target", "block")
 DISK = os.path.join(OUT, "virtio-disk.img")
+# The host tool, which checks a pool a boot has written.
+NACRE_FS = os.path.join(ROOT, "target", "debug", "nacre-fs")
 
 
 def block_file(path):
@@ -113,6 +116,10 @@ def in_block_target(kernel):
     return os.path.join(BLOCK_TARGET, os.path.relpath(kernel, os.path.join(ROOT, "target")))
 
 
+# Where `virtio_gpt` puts the pool's partition, in sectors.
+POOL_FIRST, POOL_SECTORS = 162, 2048
+
+
 def make_virtio_disk():
     """A small GPT disk. QEMU keeps the test's writes in a snapshot."""
     os.makedirs(OUT, exist_ok=True)
@@ -120,21 +127,21 @@ def make_virtio_disk():
         disk.write(virtio_gpt())
 
 
-def virtio_gpt():
+def virtio_gpt(pool_type=None):
     """A 2 MiB GPT disk. The EFI partition is a small FAT32 volume. The data
     partition is 256 blocks of 4096 bytes, which is a pool's minimum."""
     block = 512
     sectors = 4096
     entries = 128
     table = bytearray(entries * 128)
-    parts = ((34, 161, "efi"), (162, 2209, "data"))
+    parts = ((34, 161, "efi"), (POOL_FIRST, POOL_FIRST + POOL_SECTORS - 1, "data"))
     for index, (start, end, name) in enumerate(parts):
         entry = index * 128
         struct.pack_into(
             "<16s16sQQQ",
             table,
             entry,
-            (ESP_TYPE if name == "efi" else NACRE_TYPE).bytes_le,
+            (ESP_TYPE if name == "efi" else pool_type or NACRE_TYPE).bytes_le,
             bytes([0x22 + index]) * 16,
             start,
             end,
@@ -239,6 +246,8 @@ def fat_dir(entries):
 ESP_TYPE = uuid.UUID("c12a7328-f81f-11d2-ba4b-00a0c93ec93b")
 # A Nacre pool (`nacre_store::NACRE_POOL`).
 NACRE_TYPE = uuid.UUID("48b6bc8e-8ee2-4916-8b74-dcfd944aabca")
+# What another system's data partition is.
+BASIC_DATA_TYPE = uuid.UUID("ebd0a0a2-b9e5-4433-87c0-68b6b72699c7")
 
 
 FIRMWARE = (
@@ -305,6 +314,7 @@ def build_block():
     """The kernel that embeds `block`, for the machines with a disk."""
     subprocess.run(["cargo", "build", "-q", "-p", "kernel", "--target", X86_TARGET,
                     "--features", "block", "--target-dir", BLOCK_TARGET], cwd=ROOT, check=True)
+    subprocess.run(["cargo", "build", "-q", "-p", "nacre-fs", "--bin", "nacre-fs"], cwd=ROOT, check=True)
 
 
 def in_shell_target(kernel):
@@ -614,29 +624,142 @@ def block_machine():
     return dict(machine, command=command, variants=False, block=True)
 
 
-def check_block(text):
-    problems = []
-    if PANIC.search(text):
-        problems.append(f"saw '{PANIC.search(text).group(0)}'")
-    for line in (
+def persist_machine():
+    """`block_machine` on a disk of its own that keeps what is written, booted
+    again and again (docs/design-files-on-disk.md section 6)."""
+    return dict(block_machine(), name="x86-virtio-blk-persist", persist=True,
+                note="one disk over several boots")
+
+
+def check_block(text, boot=1):
+    """One boot of the machine with a disk, the `boot`th of its pool."""
+    opened = "serving" if boot == 1 else "opened"
+    size = POOL_SECTORS // 2
+    problems = expect_lines(text, (
         "block: serving",
         "block: the queue interrupt is the device's message",
         "store: serving 2 partitions",
         "esp: the boot file is unchanged and the other copy is installed",
-        "files: serving a pool of 1024 KiB on the data partition",
-        "files: wrote nacre on the data partition",
+        f"files: {opened} a pool of {size} KiB on the data partition,",
+        f"files: boot {boot} of this pool",
         "files: a block past the data partition was refused",
-        "files: opened a pool of 1024 KiB on the data partition through the driver",
-        "files: read nacre back from the data partition",
+        f"files: opened a pool of {size} KiB on the data partition through the driver",
+        f"files: read boot {boot} back from the data partition",
         "bound: read the EFI boot sector after store was gone; a block past the partition was refused, and so was a range from elsewhere",
         "[kernel] root exited",
         "all programs done, kernel still running",
-    ):
-        if line not in text:
-            problems.append(f"missing '{line}'")
+    ))
+    if ("files: formatted a blank partition" in text) != (boot == 1):
+        problems.append("formatted a pool that was there" if boot > 1 else "did not format the blank partition")
+    return problems
+
+
+def check_refused(text, why):
+    """A boot of a disk whose data partition must be left as it is."""
+    problems = expect_lines(text, (
+        why,
+        "files: refusing the data partition",
+        "files: the service serves nothing from this disk",
+        "esp: the boot file is unchanged and the other copy is installed",
+        "[kernel] root exited",
+        "all programs done, kernel still running",
+    ))
+    if "files: formatted" in text or "files: boot " in text:
+        problems.append("the refused partition was used")
+    return problems
+
+
+def expect_lines(text, lines):
+    problems = []
+    if PANIC.search(text):
+        problems.append(f"saw '{PANIC.search(text).group(0)}'")
+    problems += [f"missing '{line}'" for line in lines if line not in text]
     if "WRONG" in text:
         problems.append("saw 'WRONG'")
     return problems
+
+
+def pool_partition(disk):
+    with open(disk, "rb") as f:
+        f.seek(POOL_FIRST * 512)
+        return f.read(POOL_SECTORS * 512)
+
+
+def write_pool_partition(disk, data):
+    assert len(data) <= POOL_SECTORS * 512
+    with open(disk, "r+b") as f:
+        f.seek(POOL_FIRST * 512)
+        f.write(data.ljust(POOL_SECTORS * 512, b"\0"))
+
+
+def host_check(disk, boot=None):
+    """`nacre-fs check` on the pool partition of `disk`, on the host: an oracle
+    that does not share the boot's way to the disk. With `boot`, the pool's
+    boot counter must be that."""
+    image = disk + ".pool"
+    with open(image, "wb") as f:
+        f.write(pool_partition(disk))
+    problems = []
+    checked = subprocess.run([NACRE_FS, "check", image], capture_output=True, text=True)
+    if checked.returncode != 0:
+        problems.append("nacre-fs check: " + (checked.stdout + checked.stderr).strip().replace("\n", "; "))
+    if boot is not None:
+        cat = subprocess.run([NACRE_FS, "cat", image, "boots"], capture_output=True)
+        if cat.returncode != 0 or cat.stdout != struct.pack("<Q", boot):
+            problems.append(f"nacre-fs reads a boot counter of {cat.stdout!r}, not {boot}")
+    os.remove(image)
+    return problems
+
+
+def on_disk(machine, disk):
+    """`machine`'s command with its virtio disk at `disk`, which keeps writes."""
+    command = [a.replace(f"snapshot=on,file={DISK}", f"file={disk}") for a in machine["command"]]
+    assert command != machine["command"]
+    return command
+
+
+def run_persist(machine, name, log, timeout):
+    """The boots of `persist_machine`, on one scratch disk. Answers the text of
+    every boot and what was wrong."""
+    disk = os.path.join(OUT, name + "-disk.img")
+    command = on_disk(machine, disk)
+    texts, problems = [], []
+
+    def boot(step):
+        text = boot_once(command, log, timeout)
+        texts.append(f"===== {step} =====\n{text}")
+        return text
+
+    def note(step, found):
+        problems.extend(f"{step}: {p}" for p in found)
+
+    with open(disk, "wb") as f:
+        f.write(virtio_gpt())
+    for n in (1, 2):
+        step = f"boot {n}"
+        text = boot(step)
+        note(step, check_block(text, n) + check_memory(text, machine["ram"]))
+        note(step, host_check(disk, n))
+    # What is not ours stays as it is, byte for byte.
+    foreign = (
+        ("a FAT volume", fat_esp(b"not ours")),
+        ("random bytes", random.Random(1).randbytes(POOL_SECTORS * 512)),
+    )
+    for step, data in foreign:
+        write_pool_partition(disk, data)
+        before = pool_partition(disk)
+        note(step, check_refused(boot(step), "a label block holds something that is not a Nacre label"))
+        if pool_partition(disk) != before:
+            note(step, ["the partition was written"])
+    # A blank partition of another type is not offered to anyone.
+    with open(disk, "wb") as f:
+        f.write(virtio_gpt(pool_type=BASIC_DATA_TYPE))
+    step = "a blank partition of another type"
+    note(step, check_refused(boot(step), "store: the disk has no partition of the Nacre pool type"))
+    if pool_partition(disk).count(0) != POOL_SECTORS * 512:
+        note(step, ["the partition was written"])
+    os.remove(disk)
+    return "".join(texts), problems
 
 
 def scale_machines():
@@ -1412,6 +1535,38 @@ def check(text, cores, arm=False, machine=None, window=None):
     return problems
 
 
+def wait_for_end(process, log, timeout):
+    """Until the boot says it is done, panics or stops, or the time is up."""
+    start = time.monotonic()
+    while time.monotonic() - start < timeout:
+        time.sleep(0.25)
+        text = log_text(log)
+        if "all programs done" in text or PANIC.search(text) or process.poll() is not None:
+            time.sleep(0.5)
+            break
+
+
+def log_text(log):
+    with open(log, "rb") as f:
+        return f.read().decode("utf-8", "replace").replace("\r", "").replace("\0", "")
+
+
+def boot_once(command, log, timeout):
+    """Boots `command`, waits for the end, kills it and answers what it said."""
+    start = time.monotonic()
+    with open(log, "wb") as out:
+        process = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.STDOUT)
+        try:
+            wait_for_end(process, log, timeout)
+        finally:
+            process.kill()
+            process.wait()
+    text = log_text(log)
+    if time.monotonic() - start >= timeout:
+        text += f"\n(timed out after {timeout} s)\n"
+    return text
+
+
 def run(machine, attempt, timeout):
     name = machine["name"] + (f"-{attempt}" if attempt else "")
     log = os.path.join(OUT, name + ".log")
@@ -1421,6 +1576,11 @@ def run(machine, attempt, timeout):
     shell = machine.get("shell", False)
     problem = None
     driven = machine.get("monitor", False)
+    if machine.get("persist"):
+        text, problems = run_persist(machine, name, log, timeout)
+        with open(log, "w") as f:
+            f.write(text)
+        return dict(name=name, machine=machine, problems=problems, seconds=time.monotonic() - start, log=log)
     with open(log, "wb") as out, tempfile.TemporaryDirectory() as sockets:
         stdin = subprocess.PIPE if shell and not driven else subprocess.DEVNULL
         command = machine["command"]
@@ -1443,18 +1603,12 @@ def run(machine, attempt, timeout):
                 problem = f"the monitor failed: {error}"
         elif shell:
             problem = type_script(process, log, timeout)
-        while not shell and time.monotonic() - start < timeout:
-            time.sleep(0.25)
-            with open(log, "rb") as f:
-                text = f.read().decode("utf-8", "replace")
-            if "all programs done" in text or PANIC.search(text) or process.poll() is not None:
-                time.sleep(0.5)
-                break
+        if not shell:
+            wait_for_end(process, log, timeout)
         process.kill()
         process.wait()
     seconds = time.monotonic() - start
-    with open(log, "rb") as f:
-        text = f.read().decode("utf-8", "replace").replace("\r", "").replace("\0", "")
+    text = log_text(log)
     if driven and not machine["serial"]:
         problems = [problem] if problem else []
         if PANIC.search(text):
@@ -1496,7 +1650,7 @@ def main():
 
     everything = machines()
     shells = [shell_machine(m) for m in everything if m["supported"] and m.get("variants", True)]
-    everything += shells + keyboard_machines(shells) + scale_machines() + [block_machine()]
+    everything += shells + keyboard_machines(shells) + scale_machines() + [block_machine(), persist_machine()]
     # Apple's hypervisor exists only on a Mac: those machines are macOS-only.
     everything = [m for m in everything if sys.platform == "darwin" or "hvf" not in m["command"]]
     for m in everything:

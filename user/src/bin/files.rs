@@ -673,6 +673,43 @@ fn reap<D: BlockDevice + Clone>(service: &mut Service<D>, shared: &mut [Shared; 
 
 // ---- the data partition ----
 
+/// Counts the boots of this pool in `/boots`, so that one boot can see what an
+/// earlier one wrote (`docs/design-files-on-disk.md` section 3).
+fn note() -> Result<(), &'static str> {
+    let Some(mut session) = served()? else { return Ok(()) };
+    let (file, boots) = match session.lookup(proto::ROOT_HANDLE, 0, "boots") {
+        Ok(file) => (Some(file), read_boots(&mut session, file)?),
+        Err(Refused::Status(status::NOT_FOUND)) => (None, 0),
+        Err(_) => return Err("could not look for the boot counter"),
+    };
+    let txn = session.begin().map_err(|_| "could not begin")?;
+    let file = match file {
+        Some(file) => file,
+        None => session.create(proto::ROOT_HANDLE, txn, "boots", kind::FILE, 0, false).map_err(|_| "could not create")?,
+    };
+    let now = boots + 1;
+    session.write(file, txn, 0, &now.to_le_bytes(), false).map_err(|_| "could not write")?;
+    session.commit(txn, true).map_err(|_| "could not commit")?;
+    println!("files: boot {now} of this pool");
+    Ok(())
+}
+
+fn reread() -> Result<(), &'static str> {
+    let Some(mut session) = served()? else { return Ok(()) };
+    let file = session.lookup(proto::ROOT_HANDLE, 0, "boots").map_err(|_| "the boot counter is not on the partition")?;
+    let boots = read_boots(&mut session, file)?;
+    println!("files: read boot {boots} back from the data partition");
+    Ok(())
+}
+
+fn read_boots(session: &mut Session, file: u64) -> Result<u64, &'static str> {
+    let mut bytes = [0u8; 8];
+    match session.read(file, 0, 0, &mut bytes) {
+        Ok(8) => Ok(u64::from_le_bytes(bytes)),
+        _ => Err("could not read the boot counter"),
+    }
+}
+
 /// A session, or `None` when the service serves nobody because it refused the
 /// partition.
 fn served() -> Result<Option<Session>, &'static str> {
@@ -684,28 +721,6 @@ fn served() -> Result<Option<Session>, &'static str> {
         }
         Err(_) => Err("could not open a session"),
     }
-}
-
-fn note() -> Result<(), &'static str> {
-    let Some(mut session) = served()? else { return Ok(()) };
-    let txn = session.begin().map_err(|_| "could not begin")?;
-    let file = session.create(proto::ROOT_HANDLE, txn, "note", kind::FILE, 0, false).map_err(|_| "could not create")?;
-    session.write(file, txn, 0, b"nacre", true).map_err(|_| "could not write")?;
-    session.commit(txn, true).map_err(|_| "could not commit")?;
-    println!("files: wrote nacre on the data partition");
-    Ok(())
-}
-
-fn reread() -> Result<(), &'static str> {
-    let Some(mut session) = served()? else { return Ok(()) };
-    let file = session.lookup(proto::ROOT_HANDLE, 0, "note").map_err(|_| "note is not on the partition")?;
-    let mut buf = [0u8; 8];
-    let n = session.read(file, 0, 0, &mut buf).map_err(|_| "could not read")?;
-    if &buf[..n] != b"nacre" {
-        return Err("read back different bytes");
-    }
-    println!("files: read nacre back from the data partition");
-    Ok(())
 }
 
 // ---- the test ----
