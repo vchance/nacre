@@ -36,8 +36,8 @@ overcommit, full formal verification.
 
 ## Status
 
-Built and tested (in QEMU on both architectures, and a first boot on a real
-x86 laptop): boot, capabilities and budgets, message passing with a same-core
+Built and tested (in QEMU on both architectures, on a real x86 laptop for the
+benchmarks, `docs/laptop-results.md`): boot, capabilities and budgets, message passing with a same-core
 fast path, threads and domains, user-space programs, fault handling, teardown
 and revocation, fixed priorities with bounded kernel paths, a screen and
 keyboard console and a shell, entropy and wall-clock services, and the first
