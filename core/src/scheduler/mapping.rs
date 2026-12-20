@@ -169,7 +169,7 @@ pub(super) struct Deletion {
 }
 
 mod regions;
-pub(super) use regions::RegionMapWork;
+pub(super) use regions::RegionWork;
 
 impl<H: Host> Locked<'_, '_, H> {
     /// The tag of ring `which` of the capability whose node is `node`.
