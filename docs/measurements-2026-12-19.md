@@ -48,3 +48,22 @@ that size at 4 cores are not significant.
 
 Not measured: anything on x86, a paging load with eviction (M5), more than 4
 cores, or bare metal.
+
+## Fault locking, after F1 to F5 (2026-12-19)
+
+Same method, 4 cores; before is `f31c69e`, after is `9b6ba75`. Medians of 5.
+
+| Case | Cores | Before | After |
+|---|---|---|---|
+| Page-in (ops/s) | 1 | 396 k | 424 k |
+| | 2 | 439 k | 518 k |
+| | 4 | 397 k | 861 k |
+| Page-in p99, fault to resume (µs) | 4 | 21.4 | 4.8 |
+| Exclusive hold time in the 4-core page-in run (ms) | 4 | 162 | 4 |
+
+Fault and region holds no longer take the world lock exclusively in these
+cases. Page-ins still scale well short of linear (0.61 of it on 2 cores, 0.51
+on 4), and what limits them now has not been measured. Unmap rates did not
+move, so the exclusive lock was not their limit. Null calls show no clear
+change: the 4-core own-domain median fell from 12.3 M to 11.1 M, inside a
+range of 10.0 M to 12.5 M after.
