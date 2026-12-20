@@ -100,8 +100,8 @@ const ACS: u16 = 0x0d;
 pub struct Port {
     /// Its PCI Express capability says it is a root port.
     pub root: bool,
-    /// A function answers on its secondary bus that the walk does not list
-    /// ([`hidden`]).
+    /// A function other than device 0 function 0 answers on its secondary
+    /// bus, listed by the walk or not ([`hidden`]).
     pub hidden: bool,
     /// The kernel set it to isolate and forward for an endpoint behind it
     /// ([`isolate`]), and it did not take the settings.
@@ -119,13 +119,14 @@ pub fn port(config: &impl ConfigRead, bridge: &Function) -> Port {
     }
 }
 
-/// Whether a function answers behind the root port `port` that the walk
-/// (`pci::enumerate`) does not look for: functions 1 to 7 of device 0 when
-/// function 0 does not say it has others, and, when the port forwards ARI
-/// (alternative routing-ID) requests, every other routing ID of its
-/// secondary bus, functions 8 to 255 of an ARI device. Without ARI
-/// forwarding, devices 1 to 31 are not asked: below a root port they may
-/// alias device 0. `true` for a bridge whose capability cannot be read.
+/// Whether a function other than device 0 function 0 answers behind the
+/// root port `port`, including those the walk (`pci::enumerate`) does not
+/// look for: functions 1 to 7 of device 0 whether or not function 0 says it
+/// has others, and, when the port forwards ARI (alternative routing-ID)
+/// requests, every other routing ID of its secondary bus, functions 8 to 255
+/// of an ARI device. Without ARI forwarding, devices 1 to 31 are not asked:
+/// below a root port they may alias device 0. A Device Control 2 that reads
+/// as all ones counts as forwarding.
 pub fn hidden(config: &impl ConfigRead, port: &Function) -> bool {
     let Header::Bridge { secondary, .. } = port.header else {
         return false;
@@ -161,11 +162,14 @@ pub fn isolate(config: &mut impl ConfigWrite, port: &Function) -> bool {
     if let Some(acs) = acs {
         let register = acs.offset + 4;
         let word = config.read(at, register);
+        if word == u32::MAX {
+            return false;
+        }
         let want = word as u16 & ACS_ISOLATE;
         // The low half, the capability register, is read-only and written as
         // it reads.
         config.write(at, register, word | u32::from(want) << 16);
-        took &= word != u32::MAX && (config.read(at, register) >> 16) as u16 & want == want;
+        took &= (config.read(at, register) >> 16) as u16 & want == want;
     }
     // The high half is the status register, whose bits are cleared by writing
     // ones: zeros leave it alone.
