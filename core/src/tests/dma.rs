@@ -33,7 +33,16 @@ struct World {
 }
 
 fn world() -> World {
-    let mut rig = Rig::new(4096);
+    on(Rig::new(4096))
+}
+
+/// As `world`, on a machine that holds memory of 513 pages and one of 512:
+/// under Miri `world`'s has 512 frames of memory.
+fn roomy() -> World {
+    on(Rig::large(4096))
+}
+
+fn on(mut rig: Rig) -> World {
     fake_dma::add_function(EDU, quality::CONFINED, 0xfea0_0000, 256);
     fake_dma::add_function(WEAK, quality::CONFINED | quality::WEAKER, 0, 0);
     fake_dma::add_function(TRUSTED, quality::TRUSTED, 0, 0);
@@ -287,7 +296,7 @@ fn a_device_reaches_its_windows_and_nothing_else() {
 
 #[test]
 fn what_a_window_may_be() {
-    let mut w = world();
+    let mut w = roomy();
     let (space, _) = w.attached();
     let memory = w.memory(2);
     let big = w.memory(513);

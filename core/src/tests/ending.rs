@@ -73,7 +73,7 @@ fn a_domain_with_many_tables_is_freed_in_steps_by_a_thread_of_its_own() {
         }
         assert_eq!(outcome, Outcome::Blocked);
         assert!(ending(&rig, d));
-        rig.check();
+        rig.check_step(steps);
         assert!(steps < 100_000, "the cursor moves on");
     }
     assert!(steps > before / 5, "{steps} steps for {before} tables");
@@ -119,7 +119,7 @@ fn a_destroy_takes_the_steps_of_a_domain_half_freed() {
     while tables(&rig, d) > 0 {
         assert_eq!(rig.step(boss), Outcome::Blocked);
         steps += 1;
-        rig.check();
+        rig.check_step(steps);
         assert!(steps < 100_000);
     }
     assert!(steps > 5, "{steps} steps");

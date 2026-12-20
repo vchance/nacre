@@ -160,7 +160,7 @@ fn deleting_a_capability_with_many_mappings_takes_bounded_steps() {
             if outcome != Outcome::Blocked {
                 answered[k] = Some(outcome);
             }
-            rig.check();
+            rig.check_step(holds);
         }
     }
     assert_eq!(answered, [Some(Outcome::Reply(OK)); 2], "both are told it is gone");
@@ -278,7 +278,7 @@ fn what_was_mapped_into_another_domain_is_handed_up_in_one_hold() {
         let outcome = rig.step(p);
         holds += 1;
         assert!(mapped - made(&rig, e).len() <= 16, "a hold of a REVOKE");
-        rig.check();
+        rig.check_step(holds);
         if outcome != Outcome::Blocked {
             assert_eq!(outcome, Outcome::Reply(OK));
             break;
@@ -345,7 +345,7 @@ fn a_domain_with_many_mappings_ends_in_bounded_steps() {
         if outcome == Outcome::Ended {
             break;
         }
-        rig.check();
+        rig.check_step(steps);
         assert!(steps < 10_000);
     }
     assert!(steps >= 2 * n / UNMAP_BATCH - 1, "{steps} steps");
@@ -422,7 +422,7 @@ fn destroying_a_budget_removes_every_mapping_of_its_memory_wherever_it_is() {
         let outcome = rig.step(p);
         steps += 1;
         assert!(mapped - made(&rig, d).len() - made(&rig, e).len() <= 1, "a mapping a step");
-        rig.check();
+        rig.check_step(steps);
         if outcome != Outcome::Blocked {
             assert_eq!(outcome, Outcome::Reply(OK));
             break;

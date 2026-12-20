@@ -23,7 +23,7 @@ const BITS: u64 = 0b100;
 /// A program on a budget of `pages`, with a notification in the slot given
 /// back.
 fn service(pages: usize) -> (Rig, usize, u64) {
-    let mut rig = Rig::new(8192);
+    let mut rig = Rig::large(8192);
     let budget = rig.budget(pages);
     let p = rig.spawn(&[], budget);
     let notification = rig.ok(p, call::CREATE, [B, 1, 0, 0])[1];
