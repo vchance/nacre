@@ -976,7 +976,10 @@ fn virtio(boot: &Boot) -> Result<(), &'static str> {
         give(CONTROL_SLOT as u64, 0, CONTROL, 0),
         give(driver_ep, 1, RECEIVE, 0),
     ];
-    let block = start(boot, name, 0, &driver, PAGES).ok_or("the disk driver did not start")?;
+    // The NVMe driver's bring-up is deeper than the usual first stack allows
+    // with any margin.
+    let block = start_on(boot, name, 0, &driver, PAGES, DEEP_STACK_PAGES, &mut |_| {})
+        .ok_or("the disk driver did not start")?;
     // Reading the disk and validating GPT can outlast a client's first
     // request deadline. Start those clocks only when store can receive.
     let partitions = create_notification(BUDGET).map_err(|_| "no storage readiness notification")?;

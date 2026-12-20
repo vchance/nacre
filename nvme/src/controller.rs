@@ -5,7 +5,7 @@ use core::sync::atomic::{fence, Ordering};
 
 use crate::cmd::{cns, AdminEntry, Completion, IoEntry};
 use crate::gate::{permit, Context, Drive, Gate, Submission};
-use crate::identify::{ControllerData, NamespaceData};
+use crate::identify::{ControllerData, NamespaceData, IDENTIFY_READ};
 use crate::prp::prps;
 
 /// The page size given to the controller.
@@ -206,9 +206,10 @@ impl<H: Hw> Controller<H> {
     /// queue pair.
     pub fn start(mut hw: H, cold: Cold, iova: u64, gate: Option<Gate>) -> Result<(Self, Namespace), Error> {
         let caps = cold.0;
-        let zero = [0u8; PAGE];
-        for page in 0..QUEUE_PAGES {
-            hw.store(page * PAGE, &zero);
+        // A little at a time: the program's stack is small.
+        let zero = [0u8; 256];
+        for at in (0..QUEUE_PAGES * PAGE).step_by(zero.len()) {
+            hw.store(at, &zero);
         }
         let entries = caps.entries.min(u32::from(DEPTH)) as u16;
         let size = u32::from(entries - 1);
@@ -268,7 +269,7 @@ impl<H: Hw> Controller<H> {
 
     fn identify<T>(&mut self, cns: u32, nsid: u32, at: u64, parse: impl FnOnce(&[u8]) -> T) -> Result<T, Error> {
         self.admin_command(AdminEntry::identify(cns, nsid, at))?;
-        let mut page = [0u8; PAGE];
+        let mut page = [0u8; IDENTIFY_READ];
         fence(Ordering::Acquire);
         self.hw.load(DATA, &mut page);
         Ok(parse(&page))

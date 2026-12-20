@@ -30,10 +30,14 @@ pub struct NamespaceData {
     pub metadata: u16,
 }
 
+/// Bytes of either structure that the parsers read, at least. A program's
+/// stack is small, so the driver copies no more than this.
+pub const IDENTIFY_READ: usize = 1024;
+
 impl ControllerData {
-    /// From the 4096 bytes. `None` if there are fewer.
+    /// From the first [`IDENTIFY_READ`] bytes. `None` if there are fewer.
     pub fn parse(bytes: &[u8]) -> Option<ControllerData> {
-        let bytes = bytes.get(..4096)?;
+        let bytes = bytes.get(..IDENTIFY_READ)?;
         Some(ControllerData {
             serial: bytes[4..24].try_into().ok()?,
             model: bytes[24..64].try_into().ok()?,
@@ -45,10 +49,10 @@ impl ControllerData {
 }
 
 impl NamespaceData {
-    /// From the 4096 bytes. `None` for a format this driver cannot read: no
+    /// From the first [`IDENTIFY_READ`] bytes. `None` for a format this driver cannot read: no
     /// blocks, a block that is not 512 or 4096, or a format past the table.
     pub fn parse(bytes: &[u8]) -> Option<NamespaceData> {
-        let bytes = bytes.get(..4096)?;
+        let bytes = bytes.get(..IDENTIFY_READ)?;
         let blocks = u64::from_le_bytes(bytes[..8].try_into().ok()?);
         let flbas = bytes[26];
         let index = usize::from(flbas & 0xf | (flbas >> 5 & 3) << 4);
