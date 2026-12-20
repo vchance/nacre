@@ -112,7 +112,7 @@ def check_report(text, cores, threads):
     if rounds != set(range(5)) or cases != expected or len(raw) != 5 * len(expected):
         problems.append(f"raw lines: {len(raw)}, rounds {sorted(rounds)}, "
                         f"missing {expected - cases}, extra {cases - expected}")
-    if any(len(r[3].split()) != 10 or r[3].split()[0] == "0" for r in raw):
+    if any(len(r[3].split()) != 11 or r[3].split()[0] == "0" for r in raw):
         problems.append("a raw line with a rate of zero or a field missing")
     for name, c in expected:
         if not re.search(rf"^{name} +{c} +\d+ +\d+\.\.\d+ ", text, re.MULTILINE):

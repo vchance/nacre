@@ -59,8 +59,8 @@ def parse(path):
             current, marks = (m[1], int(m[2])), []
         elif m := re.search(r"mark lock (\S+) (\S+) holds=(\d+) hold_ns=(\d+) wait_ns=(\d+)", line):
             mark[f"{m[1]} {m[2]}"] = (int(m[3]), int(m[4]))
-        elif m := re.search(r"mark shoot sent=(\d+) wait_ns=(\d+)", line):
-            mark["shoot"] = (int(m[1]), int(m[2]))
+        elif m := re.search(r"mark shoot sent=(\d+) wait_ns=(\d+)(?: send_ns=(\d+))?", line):
+            mark["shoot"] = (int(m[1]), int(m[2]), int(m[3] or 0))
         elif m := re.search(r"mark tlbi pages=(\d+) local_ns=(\d+) broadcast_ns=(\d+)", line):
             tlbi[int(m[1])] = (int(m[2]), int(m[3]))
         elif "mark end" in line:
@@ -70,10 +70,11 @@ def parse(path):
             row = {k: int(v) for k, v in (f.split("=") for f in m[3].split())}
             if len(marks) >= 2:
                 before, after = marks[0], marks[-1]
-                delta = {k: tuple(a - b for a, b in zip(v, before.get(k, (0, 0)))) for k, v in after.items()}
-                sent, waited = delta.pop("shoot", (0, 0))
+                delta = {k: tuple(a - b for a, b in zip(v, before.get(k, (0,) * len(v)))) for k, v in after.items()}
+                sent, waited, sending = delta.pop("shoot", (0, 0, 0))
                 row["shootdowns"] = sent
                 row["shoot_wait_ns"] = waited
+                row["shoot_send_ns"] = sending
                 exclusive = {k: v for k, v in delta.items() if k.startswith("exclusive ")}
                 total = sum(v[1] for v in exclusive.values())
                 row["excl_hold_ns"] = total

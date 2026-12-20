@@ -3,8 +3,8 @@
 //! runs, switches the entry accounting off, and times TLB invalidations.
 
 use core::fmt::Write;
-use core::sync::atomic::AtomicBool;
-use core::sync::atomic::Ordering::{Acquire, Release};
+use core::sync::atomic::Ordering::{Acquire, Relaxed, Release};
+use core::sync::atomic::{AtomicBool, AtomicU64};
 
 use nacre_core::metrics::{LOCK_KINDS, LockTotals, lock_kind_name};
 use nacre_core::scheduler::WORDS;
@@ -13,6 +13,20 @@ use crate::arch;
 use crate::process::{Scheduler, core_metrics};
 
 static ENTER_OFF: AtomicBool = AtomicBool::new(false);
+
+/// Of the shootdowns' time, what went in sending the interrupts: from the start
+/// to the last one sent, before any core is waited for. All cores together.
+static SEND_NS: AtomicU64 = AtomicU64::new(0);
+
+/// A shootdown spent `ns` sending its interrupts.
+pub fn sent(ns: u64) {
+    SEND_NS.fetch_add(ns, Relaxed);
+}
+
+/// What `sent` has added up to.
+pub fn send_ns() -> u64 {
+    SEND_NS.load(Relaxed)
+}
 
 pub fn enter_off() -> bool {
     ENTER_OFF.load(Acquire)
@@ -81,9 +95,10 @@ fn mark(scheduler: &Scheduler) {
     let shoot = core_metrics().shootdown_totals();
     let _ = writeln!(
         arch::Console,
-        "mark shoot sent={} wait_ns={} wait={} cores={} pages={}",
+        "mark shoot sent={} wait_ns={} send_ns={} wait={} cores={} pages={}",
         core_metrics().total().shootdowns_sent,
         shoot.wait_ns,
+        send_ns(),
         List(&shoot.wait),
         List(&shoot.cores),
         List(&shoot.pages)

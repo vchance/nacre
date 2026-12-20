@@ -152,7 +152,19 @@ fn shootdown(domain: usize, pages: usize) {
     let core = arch::core_id();
     per_core().metrics.shootdown_sent(core);
     let from = arch::now_ns();
-    let interrupted = per_core().shootdown.shootdown(domain, core, kick_core);
+    // A kernel built to measure also notes when the last interrupt went.
+    #[cfg(feature = "bench")]
+    let mut last = from;
+    let kick = |target| {
+        kick_core(target);
+        #[cfg(feature = "bench")]
+        {
+            last = arch::now_ns();
+        }
+    };
+    let interrupted = per_core().shootdown.shootdown(domain, core, kick);
+    #[cfg(feature = "bench")]
+    crate::bench::sent(last.saturating_sub(from));
     let spent = arch::now_ns().saturating_sub(from);
     per_core().metrics.shootdown_waited(core, interrupted, pages, spent);
 }

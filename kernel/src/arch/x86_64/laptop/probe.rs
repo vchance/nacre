@@ -14,7 +14,7 @@ use crate::raw_cell::RawCell;
 use super::report::Lines;
 use super::{msr, word};
 
-const NAMES: [&str; 19] = [
+const NAMES: [&str; 20] = [
     "CR0",
     "PAT low",
     "MTRR default",
@@ -34,6 +34,7 @@ const NAMES: [&str; 19] = [
     "calls timed in the kernel",
     "of them, cycles in the kernel each",
     "program: probe finished",
+    "x2APIC mode (1) or xAPIC (0)",
 ];
 pub const WORDS: usize = NAMES.len();
 /// Where the program's figures go, by `abi::bench::PROBE`'s index.
@@ -122,6 +123,7 @@ pub fn run(out: &mut [u32]) {
     out[10] = word(additions());
     // SAFETY: core 0 alone; `MEMORY` is this function's.
     out[11] = word(lines(image as *mut u64, LINES));
+    out[19] = u32::from(super::super::timer::x2apic());
     frames::ALLOCATOR.free(frame);
 }
 
