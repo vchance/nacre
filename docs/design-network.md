@@ -1,7 +1,10 @@
 # A network stack
 
-Status: **proposal**, 2026-12-21. Nothing here is built. The owner decides
-section 10. Written against `60b4775` (`master`, after #15). The owner asked:
+Status: **proposal**, 2026-12-21. Nothing here is built. Section 10:
+**decisions 1 and 2 accepted by the owner, 2026-12-21** (one `net` service
+first with a sans-I/O crate; our own `nacre-net`, smoltcp as a host-only test
+oracle). Decisions 3 to 7 are still the recommendations; stages N0 and N1 do
+not depend on them and have been started. Written against `60b4775` (`master`, after #15). The owner asked:
 "let's start the networking stack".
 
 Targets: QEMU first, a `virtio-net-pci` device behind the emulated VT-d on
