@@ -13,8 +13,8 @@ both. Call numbers are never reused.
 port, which they refused before (`docs/design-nvme.md`, K1): the port must be
 on a root bus, alone in its device, with one bus below it, and the endpoint
 the only function on that bus. Before the claim the kernel turns on the port's
-ACS isolation (Source Validation, Request and Completion Redirect, Upstream
-Forwarding, those it has) and its memory and bus-master forwarding; a port
+ACS isolation (its control set to exactly Source Validation, Translation
+Blocking, Request and Completion Redirect, Upstream Forwarding, those it has) and its memory and bus-master forwarding; a port
 that does not take them refuses the claim.
 
 - `dma::reason::SHARED_PORT` (9), `SHARED_GROUP` (10), `PORT_REFUSED` (11).

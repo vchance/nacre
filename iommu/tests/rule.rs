@@ -291,7 +291,7 @@ fn the_laptop_hands_out_its_drive_confined_by_unit_2() {
     let mut space = space;
     let port = tree.functions.iter().find(|f| f.address == at(0, 0x1d, 0)).copied().unwrap();
     assert!(rule::isolate(&mut space, &port));
-    assert_eq!(space.read(at(0, 0x1d, 0), 0x104) >> 16, u32::from(SV | RR | CR | UF));
+    assert_eq!(space.read(at(0, 0x1d, 0), 0x104) >> 16, u32::from(ACS_ALL));
     let mut refused = walk(&space, 0x49);
     refused.ports.get_mut(&at(0, 0x1d, 0)).unwrap().refused = true;
     assert_eq!(rule_of(&refused, &dmar, at(5, 0, 0)), Verdict::Refused(Reason::PortRefused));
@@ -369,6 +369,28 @@ fn a_root_port_with_or_without_acs_alone_in_its_device_hands_out_its_endpoint() 
         // The status register is not written.
         assert_eq!(space.read(port.address, 4) >> 16, 0x0010);
     }
+}
+
+/// ACS capability and control bits beyond those the kernel turns on.
+const EC: u16 = 1 << 5;
+const DT: u16 = 1 << 6;
+
+#[test]
+fn isolation_sets_the_acs_control_to_exactly_the_bits_wanted() {
+    // Firmware left P2P Egress Control and Direct Translated P2P on, and
+    // Translation Blocking off.
+    let mut space = one_port(ACS_ALL | EC | DT);
+    let at_port = at(0, 0x1d, 0);
+    space.set(at_port, 0x104, u32::from(SV | EC | DT) << 16 | u32::from(ACS_ALL | EC | DT));
+    let port = walk(&space, 255).functions[1];
+    assert!(rule::isolate(&mut space, &port));
+    assert_eq!(space.read(at_port, 0x104), u32::from(ACS_ALL) << 16 | u32::from(ACS_ALL | EC | DT));
+    assert_eq!(ACS_ISOLATE, ACS_ALL);
+    // A bit that does not clear: the port did not take the settings.
+    let mut stuck = one_port(ACS_ALL | EC);
+    stuck.set(at_port, 0x104, u32::from(EC) << 16 | u32::from(ACS_ALL | EC));
+    stuck.writable.insert((at_port, 0x104), u32::from(ACS_ALL) << 16);
+    assert!(!rule::isolate(&mut stuck, &port));
 }
 
 #[test]

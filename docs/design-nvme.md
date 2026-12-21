@@ -431,10 +431,11 @@ functions 1 to 7 of device 0, and with ARI forwarding on, every other routing
 ID); the kernel kept every function it found; and the `DMAR` table puts the
 port under the endpoint's unit. Its group is then the port and itself, so the
 once-a-boot rule (`SPENT`) is once a group. Before the claim
-(`DmaHost::pci_quality`) the kernel runs `rule::isolate` on the port: ACS
-Source Validation, Request and Completion Redirect and Upstream Forwarding,
-those the capability has, then memory and bus-master forwarding, each read
-back; a port that does not take them refuses the claim and is marked
+(`DmaHost::pci_quality`) the kernel runs `rule::isolate` on the port: the ACS
+control set to exactly Source Validation, Translation Blocking, Request and
+Completion Redirect and Upstream Forwarding, those the capability has, every
+other bit (P2P Egress Control and Direct Translated P2P among them) cleared,
+then memory and bus-master forwarding, each read back; a port that does not take them refuses the claim and is marked
 (`PORT_REFUSED`) for the boot. ABI 4.1: reasons `SHARED_PORT` (9),
 `SHARED_GROUP` (10), `PORT_REFUSED` (11). The boot log names each endpoint
 behind a bridge and its verdict.

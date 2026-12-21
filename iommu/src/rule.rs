@@ -90,9 +90,12 @@ pub enum Verdict {
 
 /// The ACS control bits the kernel turns on in a root port before an
 /// endpoint behind it is handed out (PCIe 6.0, 7.7.8): Source Validation,
-/// Request Redirect, Completion Redirect, Upstream Forwarding. Those the
-/// port's capability lacks are not asked for.
-pub const ACS_ISOLATE: u16 = 1 << 0 | 1 << 2 | 1 << 3 | 1 << 4;
+/// Translation Blocking, Request Redirect, Completion Redirect, Upstream
+/// Forwarding. Those the port's capability lacks are not asked for. Every
+/// other control bit is cleared, among them P2P Egress Control (bit 5) and
+/// Direct Translated P2P (bit 6), which firmware may have turned on and
+/// which would let requests past the redirects.
+pub const ACS_ISOLATE: u16 = 1 << 0 | 1 << 1 | 1 << 2 | 1 << 3 | 1 << 4;
 /// The extended capability ID of ACS.
 const ACS: u16 = 0x0d;
 
@@ -170,8 +173,9 @@ pub fn hidden(config: &impl ConfigRead, port: &Function) -> bool {
 }
 
 /// Sets the root port `port` up for an endpoint behind it, before that
-/// endpoint is handed out: ACS isolation on ([`ACS_ISOLATE`], the bits its
-/// capability has), if it has ACS; then memory and bus-master forwarding
+/// endpoint is handed out: its ACS control set to exactly the bits of
+/// [`ACS_ISOLATE`] its capability has, every other bit clear, if it has ACS;
+/// then memory and bus-master forwarding
 /// (command bits 1 and 2), without which a bridge passes neither the
 /// driver's register accesses down nor the device's DMA up. Each is read
 /// back: `false` if any did not take. Without ACS the group rule alone holds
@@ -188,9 +192,10 @@ pub fn isolate(config: &mut impl ConfigWrite, port: &Function) -> bool {
         }
         let want = word as u16 & ACS_ISOLATE;
         // The low half, the capability register, is read-only and written as
-        // it reads.
-        config.write(at, register, word | u32::from(want) << 16);
-        took &= (config.read(at, register) >> 16) as u16 & want == want;
+        // it reads. The control half is written whole: what firmware set
+        // beyond `want` goes.
+        config.write(at, register, word & 0xffff | u32::from(want) << 16);
+        took &= (config.read(at, register) >> 16) as u16 == want;
     }
     // The high half is the status register, whose bits are cleared by writing
     // ones: zeros leave it alone.
