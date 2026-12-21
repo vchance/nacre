@@ -25,7 +25,13 @@ pub fn parse(data: &[u8]) -> Result<Parsed<'_>, Error> {
         ethernet::ETHERTYPE_IPV4 => {
             let ip = ipv4::parse(eth.payload)?;
             match ip.repr.protocol {
-                ipv4::PROTO_ICMP => Payload::Icmp(ip.repr, icmp::parse(ip.payload)?),
+                // An ICMP message that is not an echo (an error, say) is
+                // another protocol's business here, once its checksum holds.
+                ipv4::PROTO_ICMP => match icmp::parse(ip.payload) {
+                    Ok(echo) => Payload::Icmp(ip.repr, echo),
+                    Err(Error::Unsupported) => Payload::Other(ip.repr, ip.payload),
+                    Err(error) => return Err(error),
+                },
                 ipv4::PROTO_UDP => Payload::Udp(ip.repr, udp::parse(ip.payload, ip.repr.src, ip.repr.dst)?),
                 _ => Payload::Other(ip.repr, ip.payload),
             }

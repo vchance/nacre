@@ -238,8 +238,9 @@ fn a_connected_socket_hears_only_its_peer_and_the_grant_bounds_what_it_hears() {
     s.add_grant(n, token, g).unwrap();
     let h2 = s.udp_open(n, g, 5001, None).unwrap();
     s.recv(n, h2, 2, 0, 100).unwrap();
+    let denied = s.stats().rx_denied;
     assert!(s.receive(0, &udp_frame(DNS, 53, US, 5001, b"outside the grant")).is_none());
-    assert_eq!(s.stats().rx_denied, 1);
+    assert_eq!(s.stats().rx_denied, denied + 1);
     assert!(s.receive(0, &udp_frame(GW, 7, US, 5001, b"inside")).is_some());
 }
 
@@ -441,22 +442,24 @@ fn ephemeral_ports_are_in_range_distinct_and_depend_on_the_key() {
         let mut s = stack_with(key);
         let (n, _, root) = session(&mut s);
         let mut v = Vec::new();
-        for _ in 0..HANDLES {
-            let h = s.udp_open(n, root, 0, None).unwrap();
-            s.send_to(0, n, h, Some((GW, 1)), b"x", 0).unwrap();
-            // The ARP request goes first; ignore it, then read the held port after resolve.
-            drain(&mut s, 0);
-            s.receive(1, &arp_frame(arp::Operation::Reply, (GW_MAC, GW), (ME, US), ME));
-            for f in drain(&mut s, 1) {
+        let mut collect = |frames: Vec<Vec<u8>>| {
+            for f in frames {
                 if let Payload::Udp(_, d) = parse(&f).payload {
                     v.push(d.src_port);
                 }
             }
+        };
+        for _ in 0..HANDLES {
+            let h = s.udp_open(n, root, 0, None).unwrap();
+            s.send_to(0, n, h, Some((GW, 1)), b"x", 0).unwrap();
+            collect(drain(&mut s, 0));
+            s.receive(1, &arp_frame(arp::Operation::Reply, (GW_MAC, GW), (ME, US), ME));
+            collect(drain(&mut s, 1));
         }
         v
     };
     let a = ports([1; 32]);
-    assert!(a.len() >= 1);
+    assert_eq!(a.len(), HANDLES);
     assert!(a.iter().all(|&p| p >= 49152), "{a:?}");
     let mut sorted = a.clone();
     sorted.sort();
