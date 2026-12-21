@@ -312,11 +312,11 @@ fn run() -> Result<(), &'static str> {
     // derived from that one.
     let whole = range_create(BUDGET, 0, info.blocks, 0).map_err(|_| "the disk's range could not be named")?;
     let origin = range_info(whole).map_err(|_| "the disk's range could not be read")?.origin;
-    let mut roots = Roots { read: Root { slot: whole, origin }, write: None };
+    let mut roots = Roots { read: Root { slot: whole, origin, start: 0, blocks: info.blocks }, write: None };
     if let Some(window) = window.filter(|_| writable) {
         let root = range_create(BUDGET, window.first, window.count, 1).map_err(|_| "the window's range could not be named")?;
         let origin = range_info(root).map_err(|_| "the window's range could not be read")?.origin;
-        roots.write = Some(Root { slot: root, origin });
+        roots.write = Some(Root { slot: root, origin, start: window.first, blocks: window.count });
     }
     println!("nvme: serving");
     let mut disk = Disk { controller, block: u64::from(drive.block_bytes) };

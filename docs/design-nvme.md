@@ -644,11 +644,12 @@ sends no Flush.
 root covers the window alone and is writable; `RANGE` derives a writable range
 from the second only (`user/src/blockserve.rs`, `Roots`). A request for a
 writable range outside the window is refused by the kernel, as widening is.
-A client that presents no range has the whole disk to read but no right to
-write: with a window root, its session's `range_write` is false, so an
-unranged Write or Flush is answered `READ_ONLY` (`serve`; `bound`'s test
-writes the pool's first block unranged and requires the refusal). The driver's
-own gate (`Controller::write`) judges every Write regardless.
+A client that presents no range has the whole disk to read, and the
+storage manager is one (it proxies the pool's writes). So the driver also
+checks every Write, ranged or not, against the window root's blocks
+(`nacre_blk::inside`, in `serve`): a write that leaves the window is answered
+`READ_ONLY` before any command is built. (Until the review's finding 2 this
+rested on the command gate alone.) The driver's own gate (`Controller::write`) judges every Write regardless.
 
 **S3, a clean end.** A write or zero run ends with Flush, `CC.SHN` = 01b, a
 wait for `CSTS.SHST` = 10b (`Controller::shutdown`; at most 10 s), and the
@@ -677,8 +678,9 @@ image to hold the build's line and the gate's own text
 `scripts/test-write-stick.py` tests all of it.
 
 **S5, the matrix.** `x86-nvme-laptop`: a sparse disk of 2000409264 blocks with
-the laptop's partition layout, the gate of its Nacre partition (a 20 GiB
-window), the file-service test and kills among durable commits, and a digest of
+the laptop's partition layout, the gate of a Nacre partition at the laptop's first block and cut to 1 GiB
+(the laptop's is 20 GiB; a 20 GiB pool took a guest over seven minutes a boot
+under TCG, which a CI job cannot hold), the file-service test and kills among durable commits, and a digest of
 every nonzero block outside the window compared after each boot.
 `x86-nvme-zero`: the zeroing stick on the same layout with a 32 MiB window of
 random old data. `x86-nvme-offbyone`: the gate off by a block (and by a pool

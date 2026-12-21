@@ -46,6 +46,9 @@ pub trait Device {
 pub struct Root {
     pub slot: u64,
     pub origin: u64,
+    /// The blocks it covers.
+    pub start: u64,
+    pub blocks: u64,
 }
 
 /// The ranges ranges are derived from. `read` is the whole device. Where
@@ -107,10 +110,10 @@ pub fn serve(
     let mut gone = false;
     let mut range_start = 0u64;
     let mut range_blocks = info.blocks;
-    // A client that presents no range has the whole disk. Where writes are
-    // allowed on a window only, it may not write at all: a write goes through
-    // a range derived from the window's root.
-    let mut range_write = !info.writes_refused && roots.write.is_none();
+    // A client that presents no range has the whole disk to read. Where writes
+    // are allowed on a window only, its writes are checked against the window
+    // below, whatever range it presents.
+    let mut range_write = !info.writes_refused;
     loop {
         let incoming = match receive(clients, answer_slot, 1, NEVER) {
             Ok(incoming) => incoming,
@@ -214,6 +217,15 @@ pub fn serve(
                     finish(answer_slot, answer::INVALID, [0; 4], None);
                     continue;
                 };
+                // Where writes are allowed on a window only, none leaves it,
+                // for a client that presents no range as for one that does.
+                if let Some(window) = roots.write
+                    && !nacre_blk::inside(window.start, window.blocks, absolute, u64::from(bytes / info.logical.max(1)))
+                {
+                    let (label, words) = reply_of(Status::ReadOnly);
+                    finish(answer_slot, label, words, None);
+                    continue;
+                }
                 transfer(&mut gone, &session, bytes, block, || device.write(absolute, bytes))
             }
             Ok(Action::Narrow { start, blocks, write }) => {

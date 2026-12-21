@@ -244,6 +244,15 @@ pub fn admit(limits: &Limits, label: u32, words: [u64; 4]) -> Result<Action, Sta
     }
 }
 
+/// Whether `count` blocks from `start` lie inside the `blocks` blocks from
+/// `first`: the window a write must stay in.
+pub fn inside(first: u64, blocks: u64, start: u64, count: u64) -> bool {
+    let (Some(end), Some(window_end)) = (start.checked_add(count), first.checked_add(blocks)) else {
+        return false;
+    };
+    count != 0 && start >= first && end <= window_end
+}
+
 fn transfer(limits: &Limits, block: u64, count: u64) -> Result<(u64, u32), Status> {
     if !limits.open {
         return Err(Status::Invalid);
@@ -323,5 +332,25 @@ fn mark_bits(mark: crate::Mark) -> u64 {
         crate::Mark::Confined => 1,
         crate::Mark::Weaker => 1 | 2,
         crate::Mark::Trusted => 4,
+    }
+}
+
+#[cfg(test)]
+mod window_tests {
+    use super::inside;
+
+    #[test]
+    fn a_write_stays_in_its_window() {
+        // A window of blocks 100..150.
+        assert!(inside(100, 50, 100, 50));
+        assert!(inside(100, 50, 149, 1));
+        assert!(!inside(100, 50, 99, 1));
+        assert!(!inside(100, 50, 99, 2));
+        assert!(!inside(100, 50, 149, 2));
+        assert!(!inside(100, 50, 150, 1));
+        assert!(!inside(100, 50, 0, 1));
+        assert!(!inside(100, 50, 100, 0));
+        assert!(!inside(100, 50, u64::MAX, 2));
+        assert!(!inside(100, 50, 100, u64::MAX));
     }
 }

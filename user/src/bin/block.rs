@@ -275,7 +275,7 @@ fn bring(index: usize, address: u32, mark: Mark) -> Result<(), &'static str> {
     let logical = info.logical;
     let mut device = Virtio { regs, notify: notify_regs, layout, size, posted, logical };
     let buffers = Buffers { space, at: CLIENT_AT, iova: CLIENT_IOVA };
-    serve(&mut device, CLIENTS, buffers, info, Roots { read: Root { slot: root, origin }, write: None })
+    serve(&mut device, CLIENTS, buffers, info, Roots { read: Root { slot: root, origin, start: 0, blocks: info.blocks }, write: None })
 }
 
 /// The one queue of the function, as the session loop drives it.

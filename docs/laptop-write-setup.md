@@ -90,8 +90,8 @@ drive. It then checks that what it built holds those numbers and nothing else's
   `nvme: WRITE GATE WITHDRAWN: <why>`. If you see that line, nothing was
   written; stop and send the screen.
 - Its kernel range of the disk is read-only; writes go through a second
-  range that covers the window alone. A client that presents no range cannot
-  write at all, and no client can ask the driver to shut down.
+  range that covers the window alone. The driver also checks every write, from any
+  client, against the window before it builds a command, and no client can ask the driver to shut down.
 - The partition holds old encrypted data from C:, so `files` refuses to
   format it (correct). Nacre zeroes the window once, with a separate stick
   (below), inside the gate (decision 5), and only if the window is exactly

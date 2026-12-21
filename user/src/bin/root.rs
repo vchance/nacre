@@ -1011,6 +1011,8 @@ fn virtio_steps(boot: &Boot, asked: &mut Option<u64>) -> Result<(), &'static str
         give(client_ep, 1, RECEIVE, 0),
     ];
     let store = start(boot, "store", u64::from(nvme), &manager, 2048).ok_or("storage manager did not start")?;
+    // The child holds its own; this slot is for the next capability.
+    delete(store_cap).map_err(|_| "could not release the storage manager's capability")?;
     wait_until(partitions, 0, clock().saturating_add(VIRTIO_PATIENCE))
         .map_err(|_| "storage manager did not finish partition discovery")?;
     delete(partitions).map_err(|_| "could not release storage readiness notification")?;
@@ -1070,6 +1072,7 @@ fn virtio_steps(boot: &Boot, asked: &mut Option<u64>) -> Result<(), &'static str
         PAGES,
     )
     .ok_or("the range client did not start")?;
+    delete(bound_driver).map_err(|_| "could not release the range client's capability")?;
     let give_up = clock().saturating_add(VIRTIO_PATIENCE);
     wait_until(ready, 0, give_up).map_err(|_| "the range client did not take its range")?;
     domain_end(store).map_err(|_| "storage manager did not end")?;
@@ -1086,6 +1089,7 @@ fn virtio_steps(boot: &Boot, asked: &mut Option<u64>) -> Result<(), &'static str
         ];
         let files = start_files(boot, wiring::ROLE_DISK_RANGE as u64, &direct)
             .ok_or("the file service did not start again")?;
+        delete(files_driver).map_err(|_| "could not release the file service's capability")?;
         let reread = start(
             boot,
             "files",
@@ -1096,7 +1100,7 @@ fn virtio_steps(boot: &Boot, asked: &mut Option<u64>) -> Result<(), &'static str
         .ok_or("the second reader did not start")?;
         wait_ended(reread, "the second reader did not end")?;
         domain_end(files).map_err(|_| "the file service did not end")?;
-        again = Some([files, reread, range, files_driver]);
+        again = Some([files, reread, range]);
     }
     // An NVMe driver that can write ends the way a drive wants to be ended:
     // flushed and shut down, so that power may be removed. It then ends by
@@ -1108,7 +1112,7 @@ fn virtio_steps(boot: &Boot, asked: &mut Option<u64>) -> Result<(), &'static str
         domain_end(block).map_err(|_| "virtio-blk did not end")?;
     }
     wait_ended(block, "virtio-blk did not end")?;
-    for held in [note, files, store, block, bound, driver_ep, store_cap, bound_driver, client_ep, files_ep, esp_cap, data_cap, grants, bound_cap, ready, go]
+    for held in [note, files, store, block, bound, driver_ep, client_ep, files_ep, esp_cap, data_cap, grants, bound_cap, ready, go]
         .into_iter()
         .chain(esp)
         .chain(again.into_iter().flatten())

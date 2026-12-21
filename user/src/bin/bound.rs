@@ -97,16 +97,15 @@ fn refused_writes(range: u64) -> Result<(), &'static str> {
     let mut refused = call(DRIVER, &through, 0, deadline()).map_err(|_| "write failed")?.label == answer::READ_ONLY;
     // The whole disk: the protective MBR, the GPT's header and entries, the
     // EFI partition, two blocks that straddle the start of the test disk's
-    // pool, the pool's first block (inside the window of the matrix's write build:
-    // a client that presents no range may not write there), and the backup header.
-    for (lba, count) in [(0, 1), (1, 1), (2, 8), (34, 8), (2047, 2), (2048, 1), (blocks - 1, 1)] {
+    // pool, and the backup header.
+    for (lba, count) in [(0, 1), (1, 1), (2, 8), (34, 8), (2047, 2), (blocks - 1, 1)] {
         let write = Message::new(op::WRITE, [lba, count, 0, 0]);
         refused &= call(DRIVER, &write, 0, deadline()).map_err(|_| "write failed")?.label == answer::READ_ONLY;
     }
     if !refused {
         return Err("a write outside what may be written was not refused");
     }
-    println!("bound: eight writes outside what may be written were refused");
+    println!("bound: seven writes outside what may be written were refused");
     Ok(())
 }
 
