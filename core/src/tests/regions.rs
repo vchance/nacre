@@ -23,17 +23,10 @@ struct Client {
 }
 
 impl Client {
+    /// On a machine of 4096 frames (2048 under Miri, where `Rig::new` would
+    /// leave a budget of 2048 pages more than the machine can give).
     fn new() -> Self {
-        Self::on(Rig::new(4096))
-    }
-
-    /// As `new`, on a machine that holds a run of 512 pages twice over: under
-    /// Miri `new`'s has 512 frames of memory.
-    fn roomy() -> Self {
-        Self::on(Rig::large(4096))
-    }
-
-    fn on(mut rig: Rig) -> Self {
+        let mut rig = Rig::large(4096);
         let endpoint = rig.endpoint();
         let budget = rig.budget(2048);
         let p = rig.spawn(&[(endpoint, rights::SEND | rights::RECEIVE)], budget);
@@ -175,7 +168,7 @@ fn pager_endpoint_revocation_drops_the_child_but_keeps_present_pages() {
 
 #[test]
 fn pager_unmap_needs_two_steps_for_two_full_leaf_tables() {
-    let mut c = Client::roomy();
+    let mut c = Client::new();
     c.a = c.rig.ok(c.p, call::ALLOCATE, [B, 512, 0, 0])[1];
     c.attach();
     for start in [0, 512] {
@@ -406,7 +399,7 @@ fn pager_one_call_maps_across_more_tables_than_one_hold_links() {
 #[test]
 fn pager_a_run_the_budget_cannot_pay_for_leaves_nothing() {
     let across = USER_BASE as u64 + (1 << 30) - PAGE as u64;
-    let mut c = Client::roomy();
+    let mut c = Client::new();
     let Outcome::Reply([status::OK, region, _]) = c.create(across, 2) else {
         panic!("create");
     };
