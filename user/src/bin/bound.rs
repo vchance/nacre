@@ -10,7 +10,7 @@
 
 use nacre_blk::{answer, op};
 use user::{
-    allocate, call, clock, map, println, range_create, signal, wait_until, BUDGET, Message, NO_SLOT,
+    allocate, call, clock, map, println, range_create, range_info, signal, wait_until, BUDGET, Message, NO_SLOT,
 };
 
 const STORE: u64 = 0;
@@ -53,7 +53,9 @@ fn run(probe: bool) -> Result<(), &'static str> {
     if boot != 0xeb {
         return Err("the EFI boot sector did not start with the jump");
     }
-    let past = call_at(range, 200)?;
+    // The first block past the partition, whatever its size (a laptop's EFI
+    // partition is far larger than a test disk's).
+    let past = call_at(range, range_info(range).map_err(|_| "could not look at the range")?.blocks)?;
     if past != answer::INVALID {
         return Err("a block past the partition was not refused");
     }

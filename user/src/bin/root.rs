@@ -1036,7 +1036,9 @@ fn virtio_steps(boot: &Boot, asked: &mut Option<u64>) -> Result<(), &'static str
     if let Some(esp) = esp {
         wait_ended(esp, "the EFI updater did not end")?;
     }
-    wait_ended(note, "the data partition client did not end")?;
+    // A pool the size of a laptop's partition takes the client longer than a
+    // test's, in an emulator most of all.
+    wait_ended_for(note, "the data partition client did not end", 10 * VIRTIO_PATIENCE)?;
     domain_end(files).map_err(|_| "the file service did not end")?;
     wait_ended(files, "the file service did not end")?;
     // Both ranges, while the storage manager is still the driver's client.
