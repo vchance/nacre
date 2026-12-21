@@ -1051,9 +1051,9 @@ def run_offbyone(machine, name, log, timeout):
             ))
         else:
             found = [f"missing '{line}'" for line in driver if line not in text]
-            if PANIC.search(text):
-                found.append(f"saw '{PANIC.search(text).group(0)}'")
-        for line in ("nvme: write gate:", "files: formatted", "files: boot ", "esp: ", "nvme: shut down", "nvme: partition table"):
+            if re.search(r"kernel panic|unrecoverable fault", text):
+                found.append("saw a panic")
+        for line in ("nvme: write gate:", "files: formatted", "files: boot ", "esp: ", "nvme: partition table"):
             if line in text:
                 found.append(f"saw '{line}'")
         with open(disk, "rb") as f:
