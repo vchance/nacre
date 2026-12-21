@@ -9,8 +9,9 @@
 #![no_main]
 
 use nacre_blk::{answer, op};
+use user::rights::SEND;
 use user::{
-    allocate, call, clock, map, println, range_create, signal, wait_until, BUDGET, Message, NO_SLOT,
+    allocate, call, clock, derive, map, println, range_create, range_info, signal, wait_until, BUDGET, Message, NO_SLOT,
 };
 
 const STORE: u64 = 0;
@@ -53,7 +54,9 @@ fn run(probe: bool) -> Result<(), &'static str> {
     if boot != 0xeb {
         return Err("the EFI boot sector did not start with the jump");
     }
-    let past = call_at(range, 200)?;
+    // The first block past the partition, whatever its size (a laptop's EFI
+    // partition is far larger than a test disk's).
+    let past = call_at(range, range_info(range).map_err(|_| "could not look at the range")?.blocks)?;
     if past != answer::INVALID {
         return Err("a block past the partition was not refused");
     }
@@ -88,6 +91,7 @@ fn refused_writes(range: u64) -> Result<(), &'static str> {
         println!("bound: not a test disk: no write is tried");
         return Ok(());
     }
+    no_shutdown()?;
     // The EFI partition's range does not take writes.
     let through = Message::new(op::WRITE, [0, 1, 0, 0]).with_capabilities(&[range as u16], false);
     let mut refused = call(DRIVER, &through, 0, deadline()).map_err(|_| "write failed")?.label == answer::READ_ONLY;
@@ -102,6 +106,21 @@ fn refused_writes(range: u64) -> Result<(), &'static str> {
         return Err("a write outside what may be written was not refused");
     }
     println!("bound: seven writes outside what may be written were refused");
+    Ok(())
+}
+
+/// A client of the driver cannot become the one that shuts it down: its
+/// capability is badged already, so deriving the shutdown badge fails, and a
+/// shutdown asked with the badge it has is refused.
+fn no_shutdown() -> Result<(), &'static str> {
+    if derive(DRIVER, SEND, nacre_blk::SHUTDOWN_BADGE).is_ok() {
+        return Err("a client derived the shutdown badge");
+    }
+    let asked = call(DRIVER, &Message::new(op::SHUTDOWN, [0; 4]), 0, deadline()).map_err(|_| "shutdown call failed")?;
+    if asked.label != answer::INVALID {
+        return Err("a client's shutdown was not refused");
+    }
+    println!("bound: a client could not derive the shutdown badge, and its shutdown was refused");
     Ok(())
 }
 

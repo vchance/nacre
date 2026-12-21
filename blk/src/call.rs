@@ -37,7 +37,20 @@ pub mod op {
     /// (). The storage manager moves the caller's partition range to the
     /// caller. The driver answers [`super::answer::UNSUPPORTED`].
     pub const HANDOFF: u32 = 9;
+    /// (). Only on the endpoint badged [`super::SHUTDOWN_BADGE`]: the driver
+    /// flushes, shuts its drive down cleanly and ends its session loop. A
+    /// driver that has nothing to shut down answers
+    /// [`super::answer::UNSUPPORTED`] and goes on.
+    pub const SHUTDOWN: u32 = 10;
 }
+
+/// The badge every client's capability to the driver carries. A badge is set
+/// once, so a holder of one cannot derive [`SHUTDOWN_BADGE`] from it.
+pub const CLIENT_BADGE: u64 = 1;
+
+/// The badge of the one capability to the driver that may send
+/// [`op::SHUTDOWN`]: the root task's.
+pub const SHUTDOWN_BADGE: u64 = 0x5348_5554;
 
 /// What an answer's label says. A medium error also names the block in word 0.
 pub mod answer {
@@ -231,6 +244,15 @@ pub fn admit(limits: &Limits, label: u32, words: [u64; 4]) -> Result<Action, Sta
     }
 }
 
+/// Whether `count` blocks from `start` lie inside the `blocks` blocks from
+/// `first`: the window a write must stay in.
+pub fn inside(first: u64, blocks: u64, start: u64, count: u64) -> bool {
+    let (Some(end), Some(window_end)) = (start.checked_add(count), first.checked_add(blocks)) else {
+        return false;
+    };
+    count != 0 && start >= first && end <= window_end
+}
+
 fn transfer(limits: &Limits, block: u64, count: u64) -> Result<(u64, u32), Status> {
     if !limits.open {
         return Err(Status::Invalid);
@@ -310,5 +332,25 @@ fn mark_bits(mark: crate::Mark) -> u64 {
         crate::Mark::Confined => 1,
         crate::Mark::Weaker => 1 | 2,
         crate::Mark::Trusted => 4,
+    }
+}
+
+#[cfg(test)]
+mod window_tests {
+    use super::inside;
+
+    #[test]
+    fn a_write_stays_in_its_window() {
+        // A window of blocks 100..150.
+        assert!(inside(100, 50, 100, 50));
+        assert!(inside(100, 50, 149, 1));
+        assert!(!inside(100, 50, 99, 1));
+        assert!(!inside(100, 50, 99, 2));
+        assert!(!inside(100, 50, 149, 2));
+        assert!(!inside(100, 50, 150, 1));
+        assert!(!inside(100, 50, 0, 1));
+        assert!(!inside(100, 50, 100, 0));
+        assert!(!inside(100, 50, u64::MAX, 2));
+        assert!(!inside(100, 50, 100, u64::MAX));
     }
 }

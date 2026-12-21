@@ -21,6 +21,10 @@ pub struct Fake {
     pub never_ready: bool,
     pub fatal_on_enable: bool,
     pub silent: bool,
+    /// The drive never reports a shutdown done.
+    pub shutdown_stuck: bool,
+    /// `CC` as last written, shutdown notification and all.
+    pub shutdowns: u32,
     pub status: u16,
     pub admin_opcodes: Vec<u8>,
     /// Opcode, LBA and block count of each I/O command.
@@ -28,6 +32,11 @@ pub struct Fake {
     /// The first entries of the PRP list at the last command that used it.
     pub list: [u64; 4],
     pub disabled_before_queues: bool,
+    /// What Identify says: serial, namespace, log2 of the block, size in blocks.
+    pub serial: [u8; 20],
+    pub nsid: u8,
+    pub lbads: u8,
+    pub blocks: u64,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -53,11 +62,17 @@ impl Fake {
             never_ready: false,
             fatal_on_enable: false,
             silent: false,
+            shutdown_stuck: false,
+            shutdowns: 0,
             status: 0,
             admin_opcodes: Vec::new(),
             io: Vec::new(),
             list: [0; 4],
             disabled_before_queues: false,
+            serial: *b"FAKE                ",
+            nsid: 1,
+            lbads: 9,
+            blocks: 4096,
         }
     }
 
@@ -106,16 +121,15 @@ impl Fake {
                 page.fill(0);
                 match cns {
                     0 => {
-                        page[..8].copy_from_slice(&4096u64.to_le_bytes());
-                        page[130] = 9;
+                        page[..8].copy_from_slice(&self.blocks.to_le_bytes());
+                        page[130] = self.lbads;
                     }
                     1 => {
-                        page[4..24].fill(b' ');
-                        page[4..8].copy_from_slice(b"FAKE");
+                        page[4..24].copy_from_slice(&self.serial);
                         page[77] = 3;
                         page[525] = 1;
                     }
-                    _ => page[0] = 1,
+                    _ => page[0] = self.nsid,
                 }
             }
             (0x05, _) => self.queues[1] = FakeQueue {
@@ -147,6 +161,12 @@ impl Hw for Fake {
             0x14 => {
                 let was = self.cc & 1;
                 self.cc = value;
+                if value >> 14 & 3 == 1 {
+                    self.shutdowns += 1;
+                    if !self.shutdown_stuck {
+                        self.csts = self.csts & !(3 << 2) | 2 << 2;
+                    }
+                }
                 if was == 0 && value & 1 == 1 {
                     if self.fatal_on_enable {
                         self.csts = 2;

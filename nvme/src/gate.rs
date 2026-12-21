@@ -6,12 +6,19 @@
 //!
 //! * admin: Identify, Create I/O CQ and SQ (queue 1), Set Features *Number of
 //!   Queues* without Save;
-//! * I/O: Read and Flush of the served namespace;
+//! * I/O: Read and Flush of the served namespace. Flush stays in the write
+//!   build too: the file service's commit protocol needs it, and the driver
+//!   ends a run with one;
 //! * in the write build only (feature `write`): Write, without FUA, if the
 //!   drive's serial, NSID and block size are those of the compiled-in gate and
 //!   every block written is inside its window.
 //!
-//! Everything else is refused, in every build. The design also lists Get Log
+//! Everything else is refused, in every build: no Write Zeroes, Write
+//! Uncorrectable, Dataset Management (trim), Verify, Copy or Compare; no
+//! Format NVM, Sanitize, Security Send or Receive, Firmware Download or
+//! Commit, Namespace Management or Attachment, Directive or Lockdown; no
+//! vendor opcode. (Shutting the drive down at the end of a run is a write of
+//! `CC.SHN`, a register, not a command; it is `Controller::shutdown`.) The design also lists Get Log
 //! Page, Get Features, Abort and Delete I/O queue; nothing sends them, so they
 //! are refused too.
 
@@ -177,6 +184,108 @@ pub const fn compiled() -> Option<Gate> {
     }
     #[cfg(not(feature = "write"))]
     None
+}
+
+/// What the gate this build holds says of itself, as text, in the binary
+/// where `scripts/laptop-stick.py` finds and compares it with the window the
+/// stick was meant for:
+/// `nacre-gate: serial=<S> nsid=<N> block=<B> first=<F> count=<C>;` or
+/// `nacre-gate: none;`.
+pub struct GateText {
+    bytes: [u8; 160],
+    length: usize,
+}
+
+impl GateText {
+    /// The text for `gate`.
+    pub const fn of(gate: Option<Gate>) -> GateText {
+        let mut text = GateText { bytes: [0; 160], length: 0 };
+        text.put(b"nacre-gate: ");
+        match gate {
+            None => text.put(b"none"),
+            Some(gate) => {
+                text.put(b"serial=");
+                let mut end = SERIAL_BYTES;
+                while end > 0 && gate.serial[end - 1] == b' ' {
+                    end -= 1;
+                }
+                let mut i = 0;
+                while i < end {
+                    text.put_byte(gate.serial[i]);
+                    i += 1;
+                }
+                text.put(b" nsid=");
+                text.number(gate.nsid as u64);
+                text.put(b" block=");
+                text.number(gate.block_bytes as u64);
+                text.put(b" first=");
+                text.number(gate.first);
+                text.put(b" count=");
+                text.number(gate.count);
+            }
+        }
+        text.put(b";");
+        text
+    }
+
+    const fn put_byte(&mut self, byte: u8) {
+        assert!(self.length < self.bytes.len(), "the gate's text is too long");
+        self.bytes[self.length] = byte;
+        self.length += 1;
+    }
+
+    const fn put(&mut self, bytes: &[u8]) {
+        let mut i = 0;
+        while i < bytes.len() {
+            self.put_byte(bytes[i]);
+            i += 1;
+        }
+    }
+
+    const fn number(&mut self, mut value: u64) {
+        let mut digits = [0u8; 20];
+        let mut n = 0;
+        loop {
+            digits[n] = b'0' + (value % 10) as u8;
+            n += 1;
+            value /= 10;
+            if value == 0 {
+                break;
+            }
+        }
+        while n > 0 {
+            n -= 1;
+            self.put_byte(digits[n]);
+        }
+    }
+
+    /// The text.
+    pub fn as_str(&self) -> &str {
+        core::str::from_utf8(&self.bytes[..self.length]).unwrap_or("the gate text is not text")
+    }
+}
+
+/// The text of [`compiled`], once, in the binary.
+pub static COMPILED_TEXT: GateText = GateText::of(compiled());
+
+/// The serial the driver must find, if the build names one with
+/// `NACRE_NVME_EXPECT_SERIAL`: a check of identity for the read-only build,
+/// which has no gate. Off (`None`) when the variable is absent or empty.
+pub const fn expected_serial() -> Option<[u8; SERIAL_BYTES]> {
+    match option_env!("NACRE_NVME_EXPECT_SERIAL") {
+        Some(text) if !text.is_empty() => {
+            let text = text.as_bytes();
+            assert!(text.len() <= SERIAL_BYTES, "NACRE_NVME_EXPECT_SERIAL is too long");
+            let mut serial = [b' '; SERIAL_BYTES];
+            let mut i = 0;
+            while i < text.len() {
+                serial[i] = text[i];
+                i += 1;
+            }
+            Some(serial)
+        }
+        _ => None,
+    }
 }
 
 /// Whether the binary was built to write at all.
@@ -501,6 +610,102 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// The property the gate exists for, over entries made of random words
+    /// (small values, single bits and full words mixed, so that every field is
+    /// reached), random drives and random gates: whatever is permitted is, on
+    /// the admin queue, one of four opcodes, and on an I/O queue Read, Flush
+    /// or, in the write build, a Write that the gate names the drive for and
+    /// whose every block is inside the window and the drive.
+    #[test]
+    fn whatever_is_permitted_is_a_read_a_flush_or_a_gated_write() {
+        let mut x = 0x1234_5678_9abc_def1u64;
+        let mut next = || {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x
+        };
+        let word = |n: &mut dyn FnMut() -> u64| -> u32 {
+            match n() % 6 {
+                0 => 0,
+                1 => 1,
+                2 => (n() % 16) as u32,
+                3 => 1 << (n() % 32),
+                4 => (n() % 3000) as u32,
+                _ => n() as u32,
+            }
+        };
+        let (mut writes, mut reads, mut flushes) = (0u32, 0u32, 0u32);
+        for _ in 0..3_000_000 {
+            let drive = Drive {
+                serial: if next() % 8 == 0 { *b"S2                  " } else { SERIAL },
+                nsid: [1, 1, 1, 2, 0, u32::MAX][(next() % 6) as usize],
+                block_bytes: if next() % 8 == 0 { 4096 } else { 512 },
+                blocks: [10_000, 1100, 1099, 5000][(next() % 4) as usize],
+            };
+            let gate = Gate {
+                first: [1000, 34, 0, u64::MAX - 5][(next() % 4) as usize],
+                count: [100, 1, 0, 50, u64::MAX][(next() % 5) as usize],
+                ..GATE
+            };
+            let context = Context { gate: if next() % 6 == 0 { None } else { Some(&gate) }, drive: Some(&drive) };
+            let mut e = IoEntry::new([0, 1, 2, (next() % 256) as u8][(next() % 4) as usize], [1, 1, 2, 0][(next() % 4) as usize]);
+            for i in 2..16 {
+                if next() % 3 == 0 {
+                    e.words[i] = word(&mut next);
+                }
+            }
+            e.words[10] = [1000, 1050, 999, 1099, 1100, 0, word(&mut next)][(next() % 7) as usize];
+            e.words[12] = [0, 7, 99, 100, 0x8000_0000, 0x4000_0000, word(&mut next)][(next() % 7) as usize];
+            if allows(&e, &context) {
+                let lba = u64::from(e.words[10]) | u64::from(e.words[11]) << 32;
+                let count = u64::from(e.words[12]) + 1;
+                match e.opcode() {
+                    io::FLUSH => flushes += 1,
+                    io::READ => {
+                        reads += 1;
+                        assert!(lba + count <= drive.blocks, "{e:?}");
+                    }
+                    0x01 => {
+                        writes += 1;
+                        assert!(cfg!(feature = "write"), "{e:?}");
+                        assert!(gate.matches(&drive) && gate.covers(lba, count), "{e:?} {gate:?} {drive:?}");
+                        assert!(lba + count <= drive.blocks && e.words[1] == drive.nsid, "{e:?}");
+                        assert!(e.words[12] >> 16 == 0 && zero(&e.words[13..16]), "{e:?}");
+                    }
+                    other => panic!("opcode {other:#x} permitted: {e:?}"),
+                }
+            }
+            // The admin queue, the same entry as an admin command.
+            let a = AdminEntry { words: e.words };
+            if permit(Submission::Admin(&a), &context) {
+                assert!(
+                    [admin::IDENTIFY, admin::SET_FEATURES, admin::CREATE_CQ, admin::CREATE_SQ].contains(&a.opcode()),
+                    "{a:?}"
+                );
+            }
+        }
+        assert!(reads > 100 && flushes > 100, "the generator reached too little: {reads} {flushes}");
+        assert!(!cfg!(feature = "write") || writes > 100, "the generator wrote too little: {writes}");
+    }
+
+    #[test]
+    fn the_gate_says_itself_in_a_line_the_stick_script_can_read() {
+        assert_eq!(
+            GateText::of(Some(GATE)).as_str(),
+            "nacre-gate: serial=S1 nsid=1 block=512 first=1000 count=100;"
+        );
+        assert_eq!(GateText::of(None).as_str(), "nacre-gate: none;");
+        let big = Gate { first: 1_955_739_648, count: 41_943_040, block_bytes: 4096, nsid: 4_000_000_000, ..GATE };
+        assert_eq!(
+            GateText::of(Some(big)).as_str(),
+            "nacre-gate: serial=S1 nsid=4000000000 block=4096 first=1955739648 count=41943040;"
+        );
+        let zero = Gate { first: 0, ..GATE };
+        assert!(GateText::of(Some(zero)).as_str().contains("first=0 count"));
+        assert_eq!(COMPILED_TEXT.as_str().starts_with("nacre-gate: "), true);
     }
 
     #[test]

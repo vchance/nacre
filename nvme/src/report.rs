@@ -18,22 +18,40 @@ pub const BLOCK_CAP: u64 = 34;
 /// The most entries listed.
 const MOST_ENTRIES: u32 = 256;
 
-/// Counts the blocks read against [`BLOCK_CAP`]. Every read asks it first.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+/// Counts the blocks read against a cap: [`BLOCK_CAP`], and with
+/// [`Budget::allowing`] what a [`Plan`] adds to it. Every read asks it first.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Budget {
     used: u64,
+    cap: u64,
+}
+
+impl Default for Budget {
+    fn default() -> Self {
+        Budget::new()
+    }
 }
 
 impl Budget {
-    /// Nothing read yet.
+    /// Nothing read yet, and no more than [`BLOCK_CAP`] to read.
     pub const fn new() -> Budget {
-        Budget { used: 0 }
+        Budget { used: 0, cap: BLOCK_CAP }
+    }
+
+    /// The cap raised by `extra` blocks: what the ranges of a [`Plan`] hold.
+    pub const fn allowing(self, extra: u64) -> Budget {
+        Budget { used: self.used, cap: self.cap.saturating_add(extra) }
+    }
+
+    /// The most that may be taken.
+    pub const fn cap(&self) -> u64 {
+        self.cap
     }
 
     /// Takes `blocks` more; `false`, taking nothing, if that is past the cap.
     pub fn take(&mut self, blocks: u64) -> bool {
         match self.used.checked_add(blocks) {
-            Some(total) if total <= BLOCK_CAP => {
+            Some(total) if total <= self.cap => {
                 self.used = total;
                 true
             }
@@ -54,6 +72,154 @@ pub fn chunk_blocks(lba: u64, block_bytes: u32, buffer_bytes: u64, max_transfer:
     let block = u64::from(block_bytes.max(1));
     let left = BLOCK_CAP.saturating_sub(lba);
     left.min(buffer_bytes / block).min(max_transfer / block)
+}
+
+/// How many blocks the next read of a range ending before `end` takes,
+/// starting at `at`: as many as fit the buffer and the controller's largest
+/// transfer. 0 at the end, or when nothing fits.
+pub fn chunk_range(at: u64, end: u64, block_bytes: u32, buffer_bytes: u64, max_transfer: u64) -> u64 {
+    let block = u64::from(block_bytes.max(1));
+    end.saturating_sub(at).min(buffer_bytes / block).min(max_transfer / block)
+}
+
+/// Blocks hashed on each side of a Nacre partition.
+pub const NEIGHBOUR: u64 = 64;
+/// Blocks of the backup GPT hashed: its entry array and its header.
+pub const BACKUP_BLOCKS: u64 = 33;
+/// The largest recovery partition read whole, in bytes.
+pub const RECOVERY_MOST: u64 = 8 << 30;
+/// The most ranges a plan holds.
+pub const MOST_RANGES: usize = 12;
+
+/// What a range of the drive is, for the report.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind {
+    /// The backup GPT: the last [`BACKUP_BLOCKS`] blocks.
+    Backup,
+    /// The blocks just before a Nacre-type partition.
+    Before,
+    /// The blocks just after it.
+    After,
+    /// A Windows recovery partition, whole.
+    Recovery,
+}
+
+impl Kind {
+    /// The words the report uses.
+    pub fn name(self) -> &'static str {
+        match self {
+            Kind::Backup => "backup GPT",
+            Kind::Before => "blocks before the Nacre partition",
+            Kind::After => "blocks after the Nacre partition",
+            Kind::Recovery => "recovery partition",
+        }
+    }
+}
+
+/// One range to hash after the first blocks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Range {
+    /// What it is.
+    pub kind: Kind,
+    /// The partition entry it belongs to, 1-based; 0 for none.
+    pub partition: u32,
+    /// First block.
+    pub first: u64,
+    /// How many blocks.
+    pub count: u64,
+    /// Whether it is read: a recovery partition over [`RECOVERY_MOST`] is
+    /// named and not read.
+    pub read: bool,
+}
+
+/// The ranges read after LBA 0 to 33, found in what those blocks say.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Plan {
+    /// The ranges, in the order they are read.
+    pub ranges: [Range; MOST_RANGES],
+    /// How many there are.
+    pub len: usize,
+}
+
+impl Plan {
+    /// The ranges.
+    pub fn ranges(&self) -> &[Range] {
+        &self.ranges[..self.len]
+    }
+
+    /// Blocks the plan reads.
+    pub fn blocks(&self) -> u64 {
+        self.ranges().iter().filter(|r| r.read).map(|r| r.count).sum()
+    }
+
+    fn push(&mut self, range: Range) {
+        if let Some(slot) = self.ranges.get_mut(self.len) {
+            *slot = range;
+            self.len += 1;
+        }
+    }
+}
+
+const NACRE_POOL: [u8; 16] = guid_of(0x48b6bc8e, 0x8ee2, 0x4916, [0x8b, 0x74, 0xdc, 0xfd, 0x94, 0x4a, 0xab, 0xca]);
+const WINDOWS_RECOVERY: [u8; 16] = guid_of(0xde94bba4, 0x06d1, 0x4d40, [0xa1, 0x6a, 0xbf, 0xd5, 0x01, 0x79, 0xd6, 0xac]);
+
+/// What to read besides LBA 0 to 33, from those blocks (`head`): the backup
+/// GPT (the last [`BACKUP_BLOCKS`] blocks), [`NEIGHBOUR`] blocks on each side of
+/// every Nacre-type partition and every Windows recovery partition whole. The
+/// partitions are taken from the primary table only if its header and entry
+/// array CRCs are right; otherwise only the backup GPT is planned. Reads
+/// only, and only what this names.
+pub fn plan(head: &[u8], block_bytes: u32, disk_blocks: u64) -> Plan {
+    let empty = Range { kind: Kind::Backup, partition: 0, first: 0, count: 0, read: false };
+    let mut plan = Plan { ranges: [empty; MOST_RANGES], len: 0 };
+    let backup = BACKUP_BLOCKS.min(disk_blocks);
+    plan.push(Range { kind: Kind::Backup, partition: 0, first: disk_blocks - backup, count: backup, read: true });
+    let block = block_bytes as usize;
+    let Some(header) = head.get(block..block + 92).filter(|h| &h[..8] == b"EFI PART") else {
+        return plan;
+    };
+    let size = le32(header, 12).unwrap_or(0) as usize;
+    let mut copy = [0u8; 512];
+    if !(92..=copy.len().min(block)).contains(&size) || head.get(block..block + size).is_none() {
+        return plan;
+    }
+    copy[..size].copy_from_slice(&head[block..block + size]);
+    copy[16..20].fill(0);
+    if crc32(&copy[..size]) != le32(header, 16).unwrap_or(0) {
+        return plan;
+    }
+    let (at, count, each) = (le64(header, 72), le32(header, 80), le32(header, 84));
+    let (Some(at), Some(count), Some(each)) = (at, count, each) else {
+        return plan;
+    };
+    let each = each as usize;
+    let area = (each >= 128 && each % 8 == 0 && each <= 4096)
+        .then(|| at.checked_mul(u64::from(block_bytes)).and_then(|s| usize::try_from(s).ok()))
+        .flatten()
+        .and_then(|start| head.get(start..start.checked_add(each.checked_mul(count as usize)?)?));
+    let Some(area) = area.filter(|a| crc32(a) == le32(header, 88).unwrap_or(0)) else {
+        return plan;
+    };
+    for (number, entry) in area.chunks_exact(each).enumerate().take(MOST_ENTRIES as usize) {
+        let (Some(first), Some(last)) = (le64(entry, 32), le64(entry, 40)) else {
+            continue;
+        };
+        if last < first || last >= disk_blocks {
+            continue;
+        }
+        let partition = number as u32 + 1;
+        if entry[..16] == NACRE_POOL {
+            let before = first.min(NEIGHBOUR);
+            plan.push(Range { kind: Kind::Before, partition, first: first - before, count: before, read: before != 0 });
+            let after = (disk_blocks - 1 - last).min(NEIGHBOUR);
+            plan.push(Range { kind: Kind::After, partition, first: last + 1, count: after, read: after != 0 });
+        } else if entry[..16] == WINDOWS_RECOVERY {
+            let blocks = last - first + 1;
+            let read = u128::from(blocks) * u128::from(block_bytes) <= u128::from(RECOVERY_MOST);
+            plan.push(Range { kind: Kind::Recovery, partition, first, count: blocks, read });
+        }
+    }
+    plan
 }
 
 /// SHA-256, one block at a time.
@@ -473,6 +639,117 @@ mod tests {
 
     fn put(disk: &mut [u8], at: usize, bytes: &[u8]) {
         disk[at..at + bytes.len()].copy_from_slice(bytes);
+    }
+
+    #[test]
+    fn a_plan_adds_to_the_cap_and_no_more() {
+        let mut budget = Budget::new().allowing(100);
+        assert_eq!(budget.cap(), BLOCK_CAP + 100);
+        assert!(budget.take(BLOCK_CAP + 100));
+        assert!(!budget.take(1));
+        assert_eq!(Budget::new().cap(), BLOCK_CAP);
+        for block in [512u32, 4096] {
+            let mut at = 1000;
+            let mut taken = 0;
+            loop {
+                let n = chunk_range(at, 1500, block, 16384, 65536);
+                if n == 0 {
+                    break;
+                }
+                assert!(n * u64::from(block) <= 16384);
+                at += n;
+                taken += n;
+            }
+            assert_eq!((at, taken), (1500, 500));
+            assert_eq!(chunk_range(1500, 1500, block, 16384, 65536), 0);
+            assert_eq!(chunk_range(2000, 1500, block, 16384, 65536), 0);
+        }
+    }
+
+    /// `disk()` with these entries (type, first, last).
+    fn disk_with(parts: &[([u8; 16], u64, u64)]) -> Vec<u8> {
+        let mut d = disk();
+        let mut entries = std::vec![0u8; 128 * 128];
+        for (n, (kind, first, last)) in parts.iter().enumerate() {
+            let e = &mut entries[n * 128..(n + 1) * 128];
+            e[..16].copy_from_slice(kind);
+            e[16..32].fill(n as u8 + 1);
+            e[32..40].copy_from_slice(&first.to_le_bytes());
+            e[40..48].copy_from_slice(&last.to_le_bytes());
+        }
+        d[1024..1024 + 16384].copy_from_slice(&entries);
+        d[512 + 88..512 + 92].copy_from_slice(&crc32(&entries).to_le_bytes());
+        d[512 + 16..512 + 20].fill(0);
+        let crc = crc32(&d[512..512 + 92]);
+        d[512 + 16..512 + 20].copy_from_slice(&crc.to_le_bytes());
+        d
+    }
+
+    #[test]
+    fn the_plan_names_the_backup_the_neighbours_and_the_recovery_partition() {
+        let d = disk_with(&[
+            ([7; 16], 2048, 9999),
+            (NACRE_POOL, 10_000, 19_999),
+            (WINDOWS_RECOVERY, 20_000, 24_999),
+        ]);
+        let p = plan(&d, 512, 100_000);
+        let found: Vec<_> = p.ranges().iter().map(|r| (r.kind, r.partition, r.first, r.count, r.read)).collect();
+        assert_eq!(
+            found,
+            [
+                (Kind::Backup, 0, 100_000 - 33, 33, true),
+                (Kind::Before, 2, 10_000 - 64, 64, true),
+                (Kind::After, 2, 20_000, 64, true),
+                (Kind::Recovery, 3, 20_000, 5000, true),
+            ]
+        );
+        assert_eq!(p.blocks(), 33 + 64 + 64 + 5000);
+        // Whole-disk bounds: a partition at the very start and end.
+        let d = disk_with(&[(NACRE_POOL, 0, 99_999)]);
+        let p = plan(&d, 512, 100_000);
+        assert_eq!(p.ranges().iter().filter(|r| r.read).count(), 1);
+        let d = disk_with(&[(NACRE_POOL, 10, 99_990)]);
+        let p = plan(&d, 512, 100_000);
+        assert_eq!((p.ranges()[1].first, p.ranges()[1].count), (0, 10));
+        assert_eq!((p.ranges()[2].first, p.ranges()[2].count), (99_991, 9));
+    }
+
+    #[test]
+    fn a_recovery_partition_over_the_limit_is_named_and_not_read() {
+        let blocks = RECOVERY_MOST / 512;
+        let d = disk_with(&[(WINDOWS_RECOVERY, 4096, 4096 + blocks)]);
+        let p = plan(&d, 512, 1 << 40);
+        let recovery = p.ranges().iter().find(|r| r.kind == Kind::Recovery).unwrap();
+        assert!(!recovery.read);
+        assert_eq!(p.blocks(), 33);
+        let d = disk_with(&[(WINDOWS_RECOVERY, 4096, 4095 + blocks)]);
+        assert!(plan(&d, 512, 1 << 40).ranges().iter().any(|r| r.kind == Kind::Recovery && r.read));
+    }
+
+    #[test]
+    fn a_table_that_does_not_check_plans_the_backup_alone() {
+        let mut d = disk_with(&[(NACRE_POOL, 10_000, 19_999)]);
+        d[1024 + 3] ^= 1;
+        assert_eq!(plan(&d, 512, 100_000).len, 1);
+        let mut d = disk_with(&[(NACRE_POOL, 10_000, 19_999)]);
+        d[512 + 40] ^= 1;
+        assert_eq!(plan(&d, 512, 100_000).len, 1);
+        assert_eq!(plan(&[], 512, 100_000).len, 1);
+        assert_eq!(plan(&[], 512, 10).ranges()[0].first, 0);
+        // An entry past the end of the disk is not followed.
+        let d = disk_with(&[(NACRE_POOL, 10_000, 200_000)]);
+        assert_eq!(plan(&d, 512, 100_000).len, 1);
+        // Hostile bytes.
+        let mut x = 9u64;
+        let mut d = disk_with(&[(NACRE_POOL, 10_000, 19_999), (WINDOWS_RECOVERY, 20_000, 24_999)]);
+        for _ in 0..3000 {
+            x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            let at = (x >> 33) as usize % 2048;
+            d[at] = (x >> 56) as u8;
+            let block = if x & 1 == 0 { 512 } else { 4096 };
+            let p = plan(&d, block, (x >> 20) % 200_000 + 40);
+            assert!(p.len <= MOST_RANGES);
+        }
     }
 
     /// A 512-byte-block disk of 100000 blocks with an ESP and a data partition.
