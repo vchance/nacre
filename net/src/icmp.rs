@@ -1,6 +1,5 @@
-//! ICMP echo request and reply (RFC 792). Other types are
-//! [`Error::Unsupported`] here; destination-unreachable arrives with the
-//! sockets (stage N3).
+//! ICMP echo request and reply (RFC 792), and the one error the stack sends,
+//! port unreachable. Other received types are [`Error::Unsupported`] here.
 
 use crate::bytes::{put, put_u16, put_u8, slice, u16_at, u8_at};
 use crate::checksum;
@@ -54,3 +53,25 @@ pub fn emit(buf: &mut [u8], echo: &Echo<'_>) -> Result<usize, Error> {
     put_u16(buf, 2, sum)?;
     Ok(end)
 }
+
+/// Destination unreachable (type 3) with `code`, quoting the start of the
+/// packet that caused it (RFC 792: its IP header and the first 8 bytes of
+/// its payload; more is cut). Written at the start of `buf`.
+pub fn emit_dest_unreachable(buf: &mut [u8], code: u8, packet: &[u8]) -> Result<usize, Error> {
+    let quote = packet.get(..packet.len().min(68)).ok_or(Error::BufferTooSmall)?;
+    let end = HEADER_LEN.checked_add(quote.len()).ok_or(Error::BufferTooSmall)?;
+    if buf.len() < end {
+        return Err(Error::BufferTooSmall);
+    }
+    put_u8(buf, 0, 3)?;
+    put_u8(buf, 1, code)?;
+    put_u16(buf, 2, 0)?;
+    put(buf, 4, &[0; 4])?;
+    put(buf, HEADER_LEN, quote)?;
+    let sum = checksum::checksum(slice(buf, 0, end)?);
+    put_u16(buf, 2, sum)?;
+    Ok(end)
+}
+
+/// The code of a port-unreachable error.
+pub const PORT_UNREACHABLE: u8 = 3;

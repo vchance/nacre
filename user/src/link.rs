@@ -249,3 +249,49 @@ pub mod vnet {
     /// Pages of each pool: 256 buffers of 2 048 bytes.
     pub const POOL_PAGES: usize = 128;
 }
+
+/// What `root`, `net` and its clients share (`docs/design-network.md` 6 and
+/// 7, stage N3).
+pub mod net {
+    /// `net`'s slots, as `root` fills them: the endpoint it serves (unbadged:
+    /// only the service can mint grants, 6.1), a send right to `vnet`'s
+    /// endpoint badged `VNET_BADGE`, and the entropy capability. The argument
+    /// is the static address in the low 32 bits and the gateway above (stage
+    /// N4's DHCP will replace it); the prefix is 24.
+    pub const SERVICE: u64 = 0;
+    pub const VNET: u64 = 1;
+    pub const ENTROPY: u64 = 2;
+    /// The badge `root` puts on `net`'s copy of `vnet`'s endpoint, and the
+    /// only one `vnet` accepts an `ATTACH` through.
+    pub const VNET_BADGE: u64 = 0x6e65_7401;
+    /// The root grant: index 0, generation 1 (`nacre_net::grant::Tree`).
+    pub const ROOT_BADGE: u64 = 1;
+    /// The badge on the one capability that may `STOP` the service, which
+    /// only `root` keeps. It names no grant: node 0 never has generation 2.
+    pub const STOP_BADGE: u64 = 2;
+
+    /// Where a client program (the test, `netcheck`) finds its grant.
+    pub const GRANT: u64 = 0;
+
+    /// Calls on a grant. The label is the operation; the answer's label is
+    /// a `nacre_net::proto::Status` code.
+    pub const INFO: u32 = 1;
+    pub const DERIVE: u32 = 2;
+    pub const REVOKE: u32 = 3;
+    pub const OPEN: u32 = 4;
+    pub const CLOSE: u32 = 5;
+    pub const ADD_GRANT: u32 = 6;
+    pub const USAGE: u32 = 7;
+    /// Stops the service (through the `STOP_BADGE` capability, which no grant
+    /// holder has, the root grant's included): sessions end, the
+    /// driver's memory is revoked so `vnet` resets the device, and `net` exits.
+    pub const STOP: u32 = 8;
+
+    /// A session's ring: 64 descriptors each way, three pages. The pool
+    /// follows it in the same memory object.
+    pub const SUBMIT: u32 = 64;
+    pub const COMPLETE: u32 = 64;
+    pub const RING_PAGES: usize = 3;
+    pub const MIN_POOL_PAGES: usize = 4;
+    pub const MAX_POOL_PAGES: usize = 512;
+}

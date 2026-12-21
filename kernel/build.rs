@@ -2,11 +2,11 @@ use std::env;
 use std::path::PathBuf;
 use std::process::Command;
 
-const PROGRAMS: [&str; 30] = [
+const PROGRAMS: [&str; 32] = [
     "root", "lodger", "producer", "consumer", "spinner", "intruder", "heap", "fuzzer", "clock",
     "echo", "client", "threads", "serial", "console", "shell", "demo", "hog", "crash", "lazy",
     "stubborn", "scale", "random", "large", "files", "block", "store", "esp", "bound", "nvme",
-    "vnet",
+    "vnet", "net", "netcheck",
 ];
 
 fn main() {

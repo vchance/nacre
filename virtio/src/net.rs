@@ -225,6 +225,13 @@ pub fn received(len: u32, header: &[u8; HEADER]) -> Result<Received, Violation> 
 /// The header the driver writes before every TX frame: all zero, no offload.
 pub const TX_HEADER: [u8; HEADER] = [0; HEADER];
 
+/// Checks the header a stack wrote before a TX frame (defence in depth: the
+/// stack writes [`TX_HEADER`] itself and checks it too, but the device reads
+/// what is in the buffer). Only the all-zero header is allowed.
+pub fn tx_header(header: &[u8; HEADER]) -> Result<(), Misuse> {
+    if *header == TX_HEADER { Ok(()) } else { Err(Misuse::Header) }
+}
+
 /// How the device broke the used-ring rules. Each one resets the device
 /// (4.7).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -257,6 +264,9 @@ pub enum Misuse {
     Held,
     /// An opcode the stack may not send.
     Opcode,
+    /// A TX buffer whose virtio header is not all zero: it asks for a
+    /// checksum offload or segmentation that was never negotiated.
+    Header,
 }
 
 /// A used entry the device gave back, checked.

@@ -183,3 +183,13 @@ bench = false
 name = "vnet"
 test = false
 bench = false
+
+[[bin]]
+name = "net"
+test = false
+bench = false
+
+[[bin]]
+name = "netcheck"
+test = false
+bench = false

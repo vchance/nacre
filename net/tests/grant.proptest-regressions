@@ -1,0 +1,8 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 545c8766b6915a4c9d16a4332509f4ebeb6fc2e9fd0e4aa1935692e0152ec305 # shrinks to words = [0, 0, 0, 0]
+cc de3e180a21e62073d47fff773f02b6c7332ade33536052ca7a0f87dcffbeff11 # shrinks to parent = Spec { roles: 0, remote: Prefix { addr: Ipv4Addr([0, 0, 0, 0]), len: 0 }, remote_ports: Range { lo: 0, hi: 0 }, local_ports: Range { lo: 0, hi: 0 }, sockets: 0, backlog: 0 }, child = Spec { roles: 0, remote: Prefix { addr: Ipv4Addr([0, 0, 0, 0]), len: 0 }, remote_ports: Range { lo: 0, hi: 0 }, local_ports: Range { lo: 0, hi: 0 }, sockets: 0, backlog: 0 }, role_bit = 0, remote = 0, rport = 0, lport = 0, eph = false

@@ -650,3 +650,16 @@ fn a_bar_over_128_mib_would_overlap_the_queue_windows() {
     assert!(!bar_fits(MAX_BAR + 4096));
     assert!(!bar_fits(0));
 }
+
+#[test]
+fn a_tx_header_that_asks_for_an_offload_is_refused() {
+    use nacre_virtio::net::{tx_header, HEADER};
+    assert_eq!(tx_header(&[0; HEADER]), Ok(()));
+    for at in 0..HEADER {
+        for bit in 0..8 {
+            let mut h = [0u8; HEADER];
+            h[at] = 1 << bit;
+            assert_eq!(tx_header(&h), Err(Misuse::Header), "byte {at} bit {bit}");
+        }
+    }
+}

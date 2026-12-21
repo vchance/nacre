@@ -16,6 +16,7 @@ pub mod guarded;
 pub mod heap;
 pub mod link;
 pub mod latency;
+pub mod net;
 pub mod pager;
 pub mod priority;
 pub mod recover;

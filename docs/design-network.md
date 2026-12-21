@@ -308,6 +308,9 @@ and the function stays claimed. So `vnet`:
   `ATTACH`. **A restarted stack gets the same NIC.** That is the reason for
   the separate driver.
 
+(In N3 this is only partly built: ending `net` stops `vnet`, and a `net`
+that crashes leaves no NIC owner until reboot. 11.1 says what N3 does.)
+
 Whether QEMU's virtio-net completes a reset at once with
 `iommu_platform=on`, and drops its cached ring addresses, is **(unverified)**.
 Stage N6 tests it.
@@ -548,8 +551,8 @@ exist (`ARCHITECTURE.md` 2, conflict rule 2: "not yet code").
 ### 6.1 Grants
 
 A **grant** is a node in a tree the stack keeps. A program holds it as a
-**badged copy of the stack's endpoint**: badge = grant index (32 bits) ‖
-generation (32 bits), never 0. Only the stack holds the unbadged endpoint,
+**badged copy of the stack's endpoint**: badge = grant index (top 5 bits,
+32 nodes) ‖ generation (low 59 bits), never 0. Only the stack holds the unbadged endpoint,
 so only the stack mints grants (`docs/ipc.md` 4.4 table: "setting a badge
 needs an unbadged source"). A grant states:
 
@@ -845,6 +848,102 @@ Lines are code + tests, estimates. Every stage adds a test and a CI line.
 
 Critical path: N0 → N2 → N3 → (N5 QEMU part) → N6, about 5 000 + 4 500
 lines. The total is about 8 400 code + 8 850 tests before N7.
+
+### 11.1 N3 as built
+
+What stage N3 delivered, and where it differs from sections 4 to 7. The
+differences are the smallest safe readings of the stage text.
+
+- **Code.** `nacre_net::{grant, proto, stack}` (the grant tree, the client
+  protocol's decoder, and the whole service as one sans-I/O `Stack`: sessions,
+  grants, UDP, ICMP echo, ARP holds, egress checks); `user::net` (client
+  library); `net` (the service program) and `netcheck` (its test client);
+  `vnet` now serves a stack (`ATTACH`, below). Kernel feature `net-service`
+  embeds `vnet`, `net`, `netcheck`. Matrix line `x86-net-service-q35`
+  (about 4 s); fuzz target `net_proto`.
+- **Address.** Static: `net`'s argument carries the IPv4 address and gateway
+  (prefix 24); root passes slirp's 10.0.2.15 and 10.0.2.2. DHCP and DNS are
+  N4, as the stage table says.
+- **One thread.** `net` is one data thread. The control endpoint is polled
+  with a zero-deadline `receive` once per pass, so a control call waits at
+  most one idle tick (2 ms). Two threads (5.6) come when something needs
+  them (N5's timers, N6's `poll`).
+- **Grants.** Badges are `index << 59 | generation` (5 index bits, 59
+  generation bits); the root grant is badge 1. A node whose generation
+  would pass 2^59-1 is retired and never made again, so a stale badge can
+  never name a later grant. Each grant's endpoints are made from a
+  capability of that grant alone, which `net` revokes in the kernel on
+  `REVOKE`: a copy a holder kept dies with the grant. Every node costs its
+  parent at least one unit of quota (a grant with no sockets is still a
+  node), and a grant may have as many sessions open as it has sockets, at
+  least one; a session ends when the grant it was opened under is revoked.
+  A session is opened is opened with `OPEN` through any grant endpoint (the caller
+  lends memory and a signal) and may hold several grants (`ADD_GRANT`); ring
+  requests name the grant they use. The session number is guessable, so
+  `CLOSE` and `ADD_GRANT` also take a 64-bit token (SipHash of a secret and
+  the session) returned by `OPEN`. `STOP` needs a capability with a badge of
+  its own (`STOP_BADGE`, 2), which only `root` keeps; no grant is that
+  badge, the root grant included.
+- **Secrets.** The stack's 32 bytes (ISN key, token and ephemeral-port
+  secret) come from `entropy::fill`, every start, never `fill_weak`. If the
+  generator is not seeded `net` prints why and does not start: there is no
+  weaker mode. The challenge-ACK limit is per socket in `nacre_net::tcp`;
+  the service has no TCP until N5, which decides whether to add a global
+  randomised limit (open question).
+- **TX header.** The stack writes the zero header itself and `net` checks it
+  again with `tx_header_valid` before a buffer goes to the ring; `vnet`
+  does not read it.
+- **`vnet` and the stack.** In service mode `vnet` waits for one `ATTACH`
+  (badge `0x6e657401`, ring and two pools and a signal for the stack), maps
+  the ring with an unmap notice, and runs until that notice. When the stack
+  revokes its memory (`net` does this on `STOP`) `vnet` resets the device and
+  ends. A ring access that faults first is read as the same event if the
+  notice follows within 200 ms. Re-`ATTACH` after a stack restart, `GONE`
+  generation by `vnet` and the restart handshake are N6.
+- **Loopback.** There is no separate `wire` driver: a frame the stack
+  addresses to its own MAC is handed back to `Stack::receive_local` by `net`
+  (it needs no TX buffer). `receive`, the wire's door, drops any frame whose
+  Ethernet source is our MAC or a group address or whose IP source is our
+  address, so the network cannot pose as a local client. No reply goes to a
+  group MAC and no ICMP error to a frame that arrived as link-layer
+  broadcast (RFC 1122 3.2.2). One session may hold 2 frames waiting for ARP,
+  1 ping and 4 queued frames of the shared tables. The lines
+  `x86-net-loop` and `arm-virt-net-loop` are not made; `netcheck` runs two
+  sessions over the stack's own address on the NIC machine instead.
+- **Limits.** 10 sessions, 8 grants and 8 sockets per session, 4 receives
+  posted per socket, 32 completions queued per client before the session ends,
+  16 echo replies and 16 port-unreachables per second.
+- **Not exercised in QEMU.** The refusal to start with an unseeded kernel
+  generator: QEMU's guest is always seeded by the time `net` runs, so only
+  the code path is read, not run. A test needs a kernel build that reports
+  the generator unseeded.
+- **Not built.** The `netintruder` program, `arm-virt-net-loop`, a session
+  cap tied to the 31-slot limit beyond a free-slot check, a vnet crash
+  detector other than `GONE`.
+
+#### Review of N3: answers to its open questions
+
+An independent review of the N3 service (hostile clients, hostile network,
+hostile vnet) found B1/B2 and S1 to S10, all fixed in the same change as
+this text (tests: `net/tests/review.rs`, `virtio/tests/net.rs`, the
+`net_proto` fuzz target, `netcheck`). Its four open questions, answered:
+
+1. **The 2 ms control wait** is fine for N3, but it is 500 wake-ups a
+   second when idle. Before real hardware or N5's timers, move control to a
+   thread of its own (or a `BIND` on the notification) so the data thread
+   sleeps until something happens.
+2. **The challenge-ACK limit** stays per socket. A global one may be added
+   only as a high, randomised backstop, never a low deterministic one that
+   an off-path sender could use to exhaust the limit for others.
+3. **Shared doorbell bits are fine** (one bit per session on `net`'s
+   notification), but unmap notices need a probe per session so one
+   session's notice is never read as another's; S1 (sessions end with their
+   grant) came first. The session doorbell signal capabilities are not
+   revoked in the kernel on a kill: that needs one more capability slot per
+   session, and `net` has 64 slots in all (the per-grant endpoints use up to
+   31). Left for when the slot budget is raised.
+4. **Keep both** `STOP` (with its own badge) and the end of the domain as
+   the guaranteed way to stop the service.
 
 ## 12. Open questions
 
