@@ -27,6 +27,7 @@ pub mod grant;
 pub mod icmp;
 pub mod ipv4;
 pub mod proto;
+pub mod stack;
 pub mod tcp;
 pub mod udp;
 
