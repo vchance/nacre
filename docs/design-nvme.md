@@ -517,3 +517,27 @@ ACS settings and forwards; that its unit 2 confines the drive's requests on
 bus 05 (and refuses a request outside the window); that the drive's MSI-X
 message arrives through unit 2's interrupt table; that 00:1d.0's ACS Source
 Validation stops a forged requester ID; the unit's real invalidation timing.
+
+## 13. Open items from the review of K1/K2
+
+An independent review of K1/K2 (2026-12-20) found no escape on the laptop's
+topology. Its findings 2, 3, 4, 6 and 7 are fixed (section 12: the checks at
+the claim and the attach, the hot-plug slot, `rule::siblings`, the ACS
+control written whole, the port set up after the claim's own checks). Two
+stay open:
+
+- **Finding 1: which drive the driver claims.** `user/src/bin/nvme.rs` claims
+  the first function of class 01:08:02 it is shown, with no check of which
+  drive it is. The write gate (decision 6) compares the serial only before a
+  write; reads, Identify and the queues are set up on whatever drive came
+  first. With a second SSD (decision 4b) the drive claimed depends on the
+  order of enumeration. Plan: the read-only stick prints each drive's serial
+  (it prints the claimed one's today); then the write build is pinned to a
+  serial, and the claim itself too: reading the serial takes the claim and
+  Identify (which spends the function for the boot), so the driver stops
+  before it serves anything, reads or writes, when the serial is not the
+  one the build names.
+- **Finding 5: a lone root port with no ACS capability** is allowed
+  (decision 2): the group rule alone holds, with nothing that stops a forged
+  requester ID at the port. It stays allowed unless the owner decides
+  otherwise; the laptop's drive port has ACS.
