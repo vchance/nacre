@@ -151,6 +151,11 @@ def in_nvme_target(kernel):
 # addresses (guest 10.0.2.15, gateway and host 10.0.2.2), a fixed MAC, and the
 # host port `vnet` sends its UDP datagram to (`HOST_PORT` in vnet.rs).
 NET_TARGET = os.path.join(ROOT, "target", "net")
+# The kernel that embeds `vnet`, the `net` service and its test client
+# (stage N3), built apart from the one above.
+NET_SERVICE_TARGET = os.path.join(ROOT, "target", "net-service")
+NET_SERVICE_PAYLOAD = b"nacre net N3"
+NET_SERVICE_PORT = 40816
 NET_MAC = "52:54:00:12:34:56"
 SLIRP_MAC = "52:55:0a:00:02:02"
 NET_PORT = 40815
@@ -160,14 +165,16 @@ NET_PAYLOAD = b"nacre vnet N2"
 PCAP = "@PCAP@"
 
 
-def net_file(path):
-    """The file a machine boots, as made for the kernel that embeds `vnet`."""
+def net_file(path, service=False):
+    """The file a machine boots, as made for the kernel that embeds `vnet`
+    (or, with `service`, `vnet`, `net` and `netcheck`)."""
     name, extension = os.path.splitext(os.path.basename(path))
-    return os.path.join(OUT, f"{name}-net{extension}")
+    return os.path.join(OUT, f"{name}-{'netsvc' if service else 'net'}{extension}")
 
 
-def in_net_target(kernel):
-    return os.path.join(NET_TARGET, os.path.relpath(kernel, os.path.join(ROOT, "target")))
+def in_net_target(kernel, service=False):
+    target = NET_SERVICE_TARGET if service else NET_TARGET
+    return os.path.join(target, os.path.relpath(kernel, os.path.join(ROOT, "target")))
 
 
 def make_virtio_disk():
@@ -367,12 +374,12 @@ def check_tools(needed):
                  " (Debian/Ubuntu: apt-get install qemu-system-x86 qemu-system-arm qemu-system-data ovmf device-tree-compiler)")
 
 
-def build(block_only=False, net_only=False):
+def build(block_only=False, net_only=False, services=(False, True)):
     if block_only or net_only:
         if block_only:
             build_block()
         if net_only:
-            build_net()
+            build_net(services)
         return
     # Release kernels differ in LTO, inlining and overflow checks, so a few
     # machines boot them too.
@@ -388,13 +395,16 @@ def build(block_only=False, net_only=False):
         subprocess.run(["cargo", "build", "-q", "-p", "kernel", "--target", target,
                         "--features", "scale", "--target-dir", SCALE_TARGET], cwd=ROOT, check=True)
     build_block()
-    build_net()
+    build_net((False, True))
 
 
-def build_net():
-    """The kernel that embeds `vnet` alone."""
-    subprocess.run(["cargo", "build", "-q", "-p", "kernel", "--target", X86_TARGET,
-                    "--features", "net", "--target-dir", NET_TARGET], cwd=ROOT, check=True)
+def build_net(services=(False, True)):
+    """The kernel that embeds `vnet` alone, and the one with the network
+    service and its test client."""
+    for service in services:
+        subprocess.run(["cargo", "build", "-q", "-p", "kernel", "--target", X86_TARGET,
+                        "--features", "net-service" if service else "net",
+                        "--target-dir", NET_SERVICE_TARGET if service else NET_TARGET], cwd=ROOT, check=True)
 
 
 def build_block():
@@ -718,19 +728,24 @@ def block_machine():
     return dict(machine, command=command, variants=False, block=True)
 
 
-def net_machine():
+def net_machine(service=False):
     """`q35` with VT-d and one modern virtio-net NIC on QEMU's user network,
     with a packet capture of everything it sends and receives
     (docs/design-network.md 8.3). `romfile=` keeps iPXE's option ROM off it.
-    The kernel embeds `vnet` alone."""
+    The kernel embeds `vnet` alone, or with `service` the driver, the `net`
+    service and its test client (stage N3)."""
     machine = x86(
-        "x86-virtio-net-q35",
+        "x86-net-service-q35" if service else "x86-virtio-net-q35",
         1,
+        # The service keys its stack from a seeded generator and refuses to
+        # start without one: a CPU with RDSEED seeds it.
+        cpu="max" if service else None,
+        entropy=("seed", "generator") if service else X86_ENTROPY,
         devices=(
             "intel-iommu,intremap=on",
             f"virtio-net-pci,netdev=n0,addr=0x12,disable-legacy=on,iommu_platform=on,romfile=,mac={NET_MAC}",
         ),
-        note="one virtio-net-pci NIC on slirp, confined",
+        note="one virtio-net-pci NIC on slirp, confined" + (", the net service" if service else ""),
     )
     command = []
     args = machine["command"]
@@ -743,12 +758,12 @@ def net_machine():
             skip = True
             continue
         if arg == f"if=none,id=stick,format=raw,snapshot=on,file={STICK}":
-            arg = f"if=none,id=stick,format=raw,snapshot=on,file={net_file(STICK)}"
+            arg = f"if=none,id=stick,format=raw,snapshot=on,file={net_file(STICK, service)}"
         if arg == "-device" and args[i + 1].startswith("virtio-net-pci"):
             command += ["-netdev", "user,id=n0",
                         "-object", f"filter-dump,id=d0,netdev=n0,file={PCAP}"]
         command.append(arg)
-    return dict(machine, command=command, variants=False, net=True)
+    return dict(machine, command=command, variants=False, net=True, service=service)
 
 
 def read_pcap(path):
@@ -819,7 +834,7 @@ def parse_frame(frame):
     return "other", dict(proto=proto, src=src, dst=dst)
 
 
-def check_pcap(frames):
+def check_pcap(frames, service=False):
     """From outside the guest (docs/design-network.md 8.3): what left the
     machine is well-formed, from our MAC and address, and only what `vnet`
     sends; the exchanges the log claims are there. Returns problems and
@@ -836,11 +851,16 @@ def check_pcap(frames):
         if outgoing:
             if kind == "arp" and info["sha"] == ours and info["spa"] == guest:
                 seen.add("arp request" if info["op"] == 1 and info["tpa"] == gateway else "arp reply out")
-            elif kind == "icmp" and info["src"] == guest:
+            elif kind == "icmp" and info["src"] == guest and (not service or info["dst"] == gateway):
                 seen.add("ping out")
             elif kind == "udp" and info["src"] == guest and info["dst"] == gateway \
-                    and (info["sport"], info["dport"]) == (NET_GUEST_PORT, NET_PORT) and info["data"] == NET_PAYLOAD:
+                    and (info["sport"], info["dport"]) == (NET_SERVICE_PORT if service else NET_GUEST_PORT, NET_PORT) \
+                    and info["data"] == (NET_SERVICE_PAYLOAD if service else NET_PAYLOAD):
                 seen.add("udp out")
+            elif service and kind in ("udp", "icmp") and info.get("dst") not in (gateway,):
+                # The grants allow one host: nothing else may leave, not
+                # even a datagram the service was asked for and refused.
+                problems.append(f"pcap frame {n}: the service sent {kind} to {info.get('dst')}, outside every grant")
             else:
                 problems.append(f"pcap frame {n}: our MAC sent something vnet does not send ({kind} {info}); "
                                 "the firmware may have used the NIC")
@@ -902,6 +922,9 @@ def run_net(machine, name, log, timeout):
         stop.set()
         server.join()
         listener.close()
+    service = machine.get("service", False)
+    if service:
+        return finish_service(machine, text, got, pcap)
     problems = expect_lines(text, (
         f"vnet: virtio-net CONFINED, MAC {NET_MAC}",
         "vnet: the RX interrupt is the device's message",
@@ -933,12 +956,48 @@ def run_net(machine, name, log, timeout):
     if frames is None:
         problems.append("no packet capture, or not Ethernet pcap")
     else:
-        found, notes = check_pcap(frames)
+        found, notes = check_pcap(frames, service)
         problems += found
     status = re.search(r"vnet: device status at the hand-over was (0x[0-9a-f]+)", text)
     if status:
         notes.append("OVMF left the NIC alone (status 0 at the hand-over)" if status.group(1) == "0x0"
                      else f"the firmware left the NIC at status {status.group(1)}; vnet reset it")
+    return text, problems, notes
+
+
+def finish_service(machine, text, got, pcap):
+    """The log, the listener and the capture of the machine that boots the
+    `net` service and its test client (stage N3)."""
+    problems = expect_lines(text, (
+        f"vnet: virtio-net CONFINED, MAC {NET_MAC}",
+        "vnet: the stack is attached",
+        f"net: attached to vnet, MAC {NET_MAC}",
+        "net: 10.0.2.15 link up, gateway 10.0.2.2; serving",
+        "netcheck: derived a grant for 10.0.2.2 port 40815",
+        "netcheck: 5 attempts to widen the grant were refused",
+        f'netcheck: the host answered the UDP datagram: "host saw: {NET_SERVICE_PAYLOAD.decode()}"',
+        "netcheck: 8 requests outside the grant were refused",
+        "netcheck: two sessions exchanged datagrams over 10.0.2.15",
+        "netcheck: after REVOKE the grant's sockets and the grant are gone",
+        "netcheck: the quota is back",
+        "netcheck: done",
+        "root: netcheck ended",
+        "root: net ended",
+        "vnet: the stack's memory is gone; device reset",
+        "root: vnet ended",
+    ))
+    if not any(data == NET_SERVICE_PAYLOAD and peer[0] == "127.0.0.1" for data, peer in got):
+        problems.append(f"the host's listener got no '{NET_SERVICE_PAYLOAD.decode()}' ({len(got)} datagrams)")
+    for bad in ("WRONG", "panic"):
+        if bad in text:
+            problems.append(f"saw '{bad}'")
+    frames = read_pcap(pcap) if os.path.exists(pcap) else None
+    notes = []
+    if frames is None:
+        problems.append("no packet capture, or not Ethernet pcap")
+    else:
+        found, notes = check_pcap(frames, True)
+        problems += found
     return text, problems, notes
 
 
@@ -2329,7 +2388,7 @@ def main():
 
     everything = machines()
     shells = [shell_machine(m) for m in everything if m["supported"] and m.get("variants", True)]
-    everything += shells + keyboard_machines(shells) + scale_machines() + [block_machine(), persist_machine(), crash_machine()] + nvme_machines() + [net_machine()]
+    everything += shells + keyboard_machines(shells) + scale_machines() + [block_machine(), persist_machine(), crash_machine()] + nvme_machines() + [net_machine(), net_machine(service=True)]
     # Apple's hypervisor exists only on a Mac: those machines are macOS-only.
     everything = [m for m in everything if sys.platform == "darwin" or "hvf" not in m["command"]]
     seed = random.randrange(1 << 32) if args.seed is None else args.seed
@@ -2353,10 +2412,12 @@ def main():
     if not args.list:
         check_tools(needed)
 
+    # Which of the two net kernels the chosen machines boot.
+    services = tuple(sorted({bool(m.get("service")) for m in chosen if m.get("net")})) or (False, True)
     if not args.list and not args.no_build:
-        build(block_only, net_only)
+        build(block_only, net_only, services)
     if not args.list:
-        make_files(block_only, net_only)
+        make_files(block_only, net_only, services)
     if not args.ci:
         over = [m["name"] for m in chosen if m["cores"] > host_cores()]
         if over:
@@ -2369,14 +2430,15 @@ def main():
     return run_all(chosen, args)
 
 
-def make_files(block_only=False, net_only=False):
+def make_files(block_only=False, net_only=False, net_services=(False, True)):
     if block_only or net_only:
         if block_only:
             make_stick(in_block_target(X86_KERNEL), block_file(STICK))
             make_stick(in_nvme_target(X86_KERNEL), nvme_file(STICK))
             make_virtio_disk()
         if net_only:
-            make_stick(in_net_target(X86_KERNEL), net_file(STICK))
+            for service in net_services:
+                make_stick(in_net_target(X86_KERNEL, service), net_file(STICK, service))
         return
     make_stick()
     make_stick(X86_KERNEL_RELEASE, STICK_RELEASE)
@@ -2387,6 +2449,7 @@ def make_files(block_only=False, net_only=False):
     make_stick(in_block_target(X86_KERNEL), block_file(STICK))
     make_stick(in_nvme_target(X86_KERNEL), nvme_file(STICK))
     make_stick(in_net_target(X86_KERNEL), net_file(STICK))
+    make_stick(in_net_target(X86_KERNEL, True), net_file(STICK, True))
     make_virtio_disk()
     make_arm_files()
 

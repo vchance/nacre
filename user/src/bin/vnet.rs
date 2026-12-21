@@ -22,7 +22,7 @@
 #![no_std]
 #![no_main]
 
-use core::sync::atomic::{fence, Ordering::{Acquire, Release, SeqCst}};
+use core::sync::atomic::{fence, Ordering::{Acquire, Relaxed, Release, SeqCst}};
 
 use nacre_net::{arp, ethernet, frame, icmp, ipv4, udp, Ipv4Addr, Mac};
 use nacre_virtio::net::{
@@ -35,15 +35,17 @@ use nacre_virtio::{
     queue_size, queue_vector, reset, status, virtqueue, Mark, Queue as Placed, Regs, Virtqueue,
     BAR_BYTES, DESC_WRITE,
 };
-use ring::{Bell, Client, Descriptor, Pools, Region, Server};
+use ring::{Bell, Client, Descriptor, Pools, Region, Server, Word};
 use user::link::vnet::{
-    BAD, BAR, COMPLETE, CONFIG, FUNCTION, GONE, LINK, NO_ISR, OK, PAGES_SHIFT, POOL_PAGES,
+    ATTACH, BAD, BAR, COMPLETE, CONFIG, FUNCTION, GONE, LINK, NO_ISR, OK, PAGES_SHIFT, POOL_PAGES,
     RING_PAGES, RX_DONE, RX_POST, SELF_TEST, SERVICE, SUBMIT, TX as OP_TX, TX_DONE,
 };
+use user::link::net::VNET_BADGE;
+use user::rights::SIGNAL;
 use user::{
-    allocate, clock, create_notification, create_reply, dma_attach, dma_create, dma_info, dma_map,
-    guarded, interrupt_ack, interrupt_bind, map, message, println, receive, reply, slots,
-    wait_until, Error, Message, BUDGET,
+    allocate, clock, create_notification, create_reply, derive, dma_attach, dma_create, dma_info, dma_map,
+    guarded, interrupt_ack, interrupt_bind, map, map_with_notice, message, println, receive, reply, signal, slots,
+    wait_until, Error, Message, BUDGET, NO_SLOT,
 };
 
 user::program!(main);
@@ -68,6 +70,16 @@ const HAND_OVER_NS: u64 = 10_000_000_000;
 const TEST_NS: u64 = 30_000_000_000;
 /// With one, it still wakes this often for its timers.
 const TICK_NS: u64 = 20_000_000;
+/// How long the stack may take to send `ATTACH` after the hand-over.
+const ATTACH_NS: u64 = 30_000_000_000;
+/// The driver's notification: bit 0 the device's message, bit 1 the stack's
+/// doorbell (the cap the stack is given), bit 2 the unmap notice of the
+/// stack's ring memory (4.6).
+const BIT_DOORBELL: u64 = 2;
+const BIT_UNMAP: u64 = 4;
+/// What the stack's own notification is signalled with when the driver has
+/// posted completions (the badge on the cap the stack passes).
+const WAKE_ALL: u64 = 7;
 /// The link state is read this often (4.2: 1 Hz).
 const LINK_NS: u64 = 1_000_000_000;
 /// `VIRTQ_AVAIL_F_NO_INTERRUPT`: TX completions are reclaimed on other wakes.
@@ -187,22 +199,34 @@ fn run(argument: u64) -> Result<(), &'static str> {
     dma_map(space, rxq, RXQ_IOVA, true).map_err(|_| "could not map the RX queue for the device")?;
     dma_map(space, txq, TXQ_IOVA, true).map_err(|_| "could not map the TX queue for the device")?;
 
-    // The pools and the ring. In stage N3 the stack allocates these and
-    // passes them with `ATTACH`; here the self-test does, the same shapes.
-    if argument & SELF_TEST == 0 {
-        fail(&mut regs);
-        return Err("no stack yet: only the self-test runs in this stage");
-    }
+    // The pools and the ring. With the self-test they are this program's own;
+    // otherwise the stack (`net`) allocates them and passes them with
+    // `ATTACH` (4.4), and the driver maps what it is given.
     guarded::arm().map_err(|_| "no recovery range")?;
-    let ring_memory = allocate(RING_PAGES).map_err(|_| "could not allocate the ring")?;
-    map(ring_memory, RING_AT).map_err(|_| "could not map the ring")?;
-    let rx_pool = allocate(POOL_PAGES).map_err(|_| "could not allocate the RX pool")?;
-    let tx_pool = allocate(POOL_PAGES).map_err(|_| "could not allocate the TX pool")?;
-    map(rx_pool, RX_POOL_AT).map_err(|_| "could not map the RX pool")?;
-    map(tx_pool, TX_POOL_AT).map_err(|_| "could not map the TX pool")?;
+    let note = create_notification(BUDGET).map_err(|_| "no notification")?;
+    let mut stack_bell = None;
+    let mut attach_answer = None;
+    let (ring_memory, rx_pool, tx_pool) = if argument & SELF_TEST != 0 {
+        let ring_memory = allocate(RING_PAGES).map_err(|_| "could not allocate the ring")?;
+        map(ring_memory, RING_AT).map_err(|_| "could not map the ring")?;
+        let rx_pool = allocate(POOL_PAGES).map_err(|_| "could not allocate the RX pool")?;
+        let tx_pool = allocate(POOL_PAGES).map_err(|_| "could not allocate the TX pool")?;
+        map(rx_pool, RX_POOL_AT).map_err(|_| "could not map the RX pool")?;
+        map(tx_pool, TX_POOL_AT).map_err(|_| "could not map the TX pool")?;
+        (ring_memory, rx_pool, tx_pool)
+    } else {
+        let (answer, caps, bell) = wait_attach(note).map_err(|what| {
+            fail(&mut regs);
+            what
+        })?;
+        stack_bell = Some(bell);
+        attach_answer = Some(answer);
+        caps
+    };
     dma_map(space, rx_pool, RX_POOL_IOVA, true).map_err(|_| "could not map the RX pool for the device")?;
     // The device only reads what is sent (3, the device row).
     dma_map(space, tx_pool, TX_POOL_IOVA, false).map_err(|_| "could not map the TX pool for the device")?;
+    let _ = ring_memory;
 
     let queues = [
         Placed { desc: RXQ_IOVA + rx_layout.desc, driver: RXQ_IOVA + rx_layout.driver, device: RXQ_IOVA + rx_layout.device, size: rx_size },
@@ -263,12 +287,15 @@ fn run(argument: u64) -> Result<(), &'static str> {
             Region::new(TX_POOL_AT as *mut u8, POOL_PAGES * PAGE).map_err(|_| "TX pool region")?,
         )
     };
-    ring::init(region, SUBMIT, COMPLETE).map_err(|_| "could not lay out the ring")?;
-    let server = Server::attach(region, NoBell, 0).map_err(|_| "could not serve the ring")?;
-    let client = Client::attach(region, NoBell, 0).map_err(|_| "could not join the ring")?;
-
-    let note = create_notification(BUDGET).map_err(|_| "no notification")?;
+    // The self-test lays the ring out itself; a stack's was laid out by the
+    // stack, and `Server::attach` checks its header like any peer's.
+    let selftest = argument & SELF_TEST != 0;
+    if selftest {
+        ring::init(region, SUBMIT, COMPLETE).map_err(|_| "could not lay out the ring")?;
+    }
+    let server = Server::attach(region, NoBell(stack_bell), 0).map_err(|_| "the stack's ring is not a ring")?;
     let mut driver = Driver {
+        ring_region: region,
         regs,
         bar,
         rxq: rxq_map,
@@ -307,11 +334,26 @@ fn run(argument: u64) -> Result<(), &'static str> {
     driver.arm();
     driver.backlog.link();
     driver.flush().map_err(|_| "the ring broke")?;
-    let mut test = Responder::new(client, Pools::new(Some(rx_region), Some(tx_region)), Mac(device.mac));
-    let outcome = self_test(&mut driver, &mut test);
+    let outcome = if selftest {
+        let client = Client::attach(region, NoBell(None), 0).map_err(|_| "could not join the ring")?;
+        let mut test = Responder::new(client, Pools::new(Some(rx_region), Some(tx_region)), Mac(device.mac));
+        let outcome = self_test(&mut driver, &mut test);
+        test.report();
+        outcome
+    } else {
+        let answer = attach_answer.take().ok_or("no ATTACH to answer")?;
+        let doorbell = derive(note, SIGNAL, BIT_DOORBELL).map_err(|_| "no doorbell")?;
+        let mut mac_and_link = Message::new(OK, [vn::mac_word(driver.mac), u64::from(driver.link_up), 0, 0]);
+        mac_and_link.slots[0] = doorbell as u16;
+        mac_and_link.flags |= user::flags::MOVE;
+        if reply(answer, &mac_and_link).is_err() {
+            println!("vnet: the stack did not take the doorbell");
+        }
+        println!("vnet: the stack is attached");
+        serve_stack(&mut driver)
+    };
     // Stop the device before its windows go with this program.
     let stopped = reset_within(&mut driver.regs);
-    test.report();
     let c = driver.counts;
     let faults = dma_info(FUNCTION).map_or(u64::MAX, |(_, faults, _)| faults);
     println!(
@@ -342,7 +384,9 @@ fn queue_memory(layout: Virtqueue, at: usize) -> Result<(u64, Mapped), &'static 
 
 /// The ring's two ends live in one thread here, so neither ever sleeps on
 /// the other: only the non-blocking calls are used.
-struct NoBell;
+/// With the stack in another program, its doorbell is a signal capability;
+/// with the self-test in this one there is nobody to wake.
+struct NoBell(Option<u64>);
 
 impl Bell for NoBell {
     type Error = ();
@@ -350,7 +394,10 @@ impl Bell for NoBell {
         Ok(())
     }
     fn signal(&mut self) -> Result<(), ()> {
-        Ok(())
+        match self.0 {
+            Some(bell) => signal(bell).map_err(drop),
+            None => Ok(()),
+        }
     }
 }
 
@@ -377,6 +424,8 @@ enum Stop {
 
 /// The serving end: device on one side, the stack's ring on the other.
 struct Driver {
+    /// The ring's memory, for the driver's wake flag.
+    ring_region: Region,
     regs: Mmio,
     /// The BAR, the RX queue's memory and the TX queue's memory.
     bar: Mapped,
@@ -1157,11 +1206,109 @@ fn self_test(driver: &mut Driver, test: &mut Responder) -> Result<(), &'static s
     }
 }
 
+/// Takes the stack's `ATTACH` (4.4): the call through the badge only `root`
+/// gave `net`, carrying the ring's memory, the two pools and a signal
+/// capability for the stack's notification. Maps them (the ring with an
+/// unmap notice: the stack ending ends the driver's service). The answer is
+/// held until the device is up, because it carries the MAC.
+fn wait_attach(note: u64) -> Result<(u64, (u64, u64, u64), u64), &'static str> {
+    let answer = create_reply(BUDGET).map_err(|_| "no reply object")?;
+    let got = receive(SERVICE, answer, 4, clock().saturating_add(ATTACH_NS)).map_err(|_| "no ATTACH from the stack")?;
+    let m = got.message;
+    let refuse = |what| {
+        let _ = reply(answer, &Message::new(BAD, [0; 4]));
+        Err(what)
+    };
+    let complete = m.slots.iter().all(|&s| s != NO_SLOT);
+    if got.badge != VNET_BADGE
+        || m.label != ATTACH
+        || !complete
+        || m.words[0] != 0
+        || m.words[1] != POOL_PAGES as u64
+        || m.words[2] != POOL_PAGES as u64
+        || m.words[3] != RING_PAGES as u64
+    {
+        return refuse("a bad ATTACH");
+    }
+    let [ring, rx, tx, bell] = m.slots.map(u64::from);
+    if map_with_notice(ring, RING_AT, note, BIT_UNMAP).is_err() {
+        return refuse("could not map the stack's ring");
+    }
+    if map(rx, RX_POOL_AT).is_err() || map(tx, TX_POOL_AT).is_err() {
+        return refuse("could not map the stack's pools");
+    }
+    Ok((answer, (ring, rx, tx), bell))
+}
+
+/// Serves the stack until it ends or the driver stops: ring in, device,
+/// ring out. When idle it says so in the ring's wake flag, looks once more,
+/// and only then sleeps on the notification (the doorbell protocol of
+/// `docs/ipc.md` 4.8). A stack that ends (its ring memory unmapped), or one
+/// that breaks the ring protocol, ends the driver after a device reset: its
+/// pools are going away, so no buffer may stay posted. Taking a new `ATTACH`
+/// is stage N6's.
+fn serve_stack(driver: &mut Driver) -> Result<(), &'static str> {
+    let mut woke = false;
+    let mut armed = false;
+    loop {
+        let now = clock();
+        let mut busy = match driver.serve() {
+            Ok(any) => any,
+            Err(stop) => return Err(stopped_with(stop)),
+        };
+        busy |= match driver.device(now) {
+            Ok(more) => more,
+            Err(stop) => return Err(stopped_with(stop)),
+        };
+        if driver.stall.stalled(now, driver.tx.outstanding() > 0, driver.tx_progress, driver.link_up) {
+            println!("vnet: TX stalled for 5 s; resetting");
+            if let Err(stop) = driver.recover(now) {
+                return Err(stopped_with(stop));
+            }
+        }
+        let action = driver.pace(woke, busy);
+        woke = false;
+        let deadline = if busy {
+            armed = false;
+            0
+        } else if !armed {
+            // Not asleep yet: say so, then take one more look before sleeping.
+            let _ = driver.ring_region.store_at(Word::ServerWake.offset(), 1, Relaxed);
+            fence(SeqCst);
+            armed = true;
+            continue;
+        } else {
+            let wait = match action {
+                Action::Masked(wait) => wait,
+                _ if driver.interrupt.is_some() => TICK_NS,
+                _ => POLL_NS,
+            };
+            armed = false;
+            clock().saturating_add(wait)
+        };
+        match wait_until(driver.note, WAKE_ALL, deadline) {
+            Ok(bits) => {
+                if bits & BIT_UNMAP != 0 {
+                    println!("vnet: the stack's memory is gone; device reset");
+                    return Ok(());
+                }
+                if bits & 1 != 0 {
+                    woke = true;
+                    driver.counts.interrupts += 1;
+                    driver.quiet();
+                }
+            }
+            Err(Error::TimedOut) => {}
+            Err(_) => return Err("could not wait"),
+        }
+    }
+}
+
 /// What a stop of the driver says, for the self-test's result.
 fn stopped_with(stop: Stop) -> &'static str {
     match stop {
         Stop::Stack(misuse) => {
-            println!("vnet: WRONG, the self-test broke the ring protocol ({misuse:?})");
+            println!("vnet: WRONG, the stack broke the ring protocol ({misuse:?})");
             "the stack broke the ring protocol"
         }
         Stop::Ring => "the ring broke",

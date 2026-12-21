@@ -24,7 +24,7 @@ use super::{acpi, screen, usbfile};
 use crate::arch::Console;
 use crate::raw_cell::RawCell;
 
-#[cfg(any(feature = "shell", feature = "scale", feature = "block", feature = "net"))]
+#[cfg(any(feature = "shell", feature = "scale", feature = "block", feature = "net", feature = "net-service"))]
 compile_error!("hw-report is a build of its own: it starts no program");
 
 const REV: &str = match option_env!("NACRE_REPORT_REV") {

@@ -1110,6 +1110,9 @@ const NET_PATIENCE: u64 = 60_000_000_000;
 /// `vnet` after its reset, so a device without `ACCESS_PLATFORM` still costs
 /// the function (open question 5).
 fn network(boot: &Boot) -> Result<(), &'static str> {
+    // With the service (`net`) in the kernel's images, `vnet` serves it; without,
+    // `vnet` runs its own self-test (stage N2).
+    let with_net = !boot.image("net").is_empty();
     use abi::dma::quality::{CONFINED, TRUSTED, WEAKER};
     use nacre_virtio::net::{is_net, Refuse};
     use user::link::vnet::{BAR, CONFIG, FUNCTION, NO_ISR, OK, PAGES_SHIFT, SELF_TEST, SERVICE};
@@ -1207,7 +1210,8 @@ fn network(boot: &Boot) -> Result<(), &'static str> {
         give(memory, BAR, READ | user::rights::WRITE, 0),
         give(service, SERVICE, RECEIVE, 0),
     ];
-    let started = start_on(boot, "vnet", SELF_TEST | pages << PAGES_SHIFT, &gives, PAGES, DEEP_STACK_PAGES, &mut |_| {});
+    let argument = if with_net { pages << PAGES_SHIFT } else { SELF_TEST | pages << PAGES_SHIFT };
+    let started = start_on(boot, "vnet", argument, &gives, PAGES, DEEP_STACK_PAGES, &mut |_| {});
     // The root task keeps neither the function nor its registers.
     let _ = delete(function_cap);
     let _ = delete(memory);
@@ -1216,11 +1220,64 @@ fn network(boot: &Boot) -> Result<(), &'static str> {
     if !matches!(answer, Ok(ref a) if a.label == OK) {
         println!("root: vnet refused the hand-over");
     }
+    if with_net {
+        net_service(boot, vnet, service)?;
+    }
     wait_ended_for(vnet, "vnet did not end", NET_PATIENCE)?;
     let _ = delete(vnet);
     let _ = delete(service);
     println!("root: vnet ended");
     Ok(())
+}
+
+/// The network service on the driver (`docs/design-network.md` 6.2, stage
+/// N3): `net` gets the only unbadged copy of its endpoint, a send right to
+/// `vnet`'s endpoint that carries the one badge `vnet` takes an `ATTACH`
+/// through, and the right to read the generator. This program keeps the root
+/// grant (badge 1, minted here once, before the unbadged copy goes) and
+/// gives it to the test client, `netcheck`, which derives what it needs.
+/// The address is slirp's documented one (8.3); stage N4's DHCP replaces it.
+/// When the test client ends, the service is ended, and the driver, which
+/// sees its ring memory go, resets the device and stops.
+fn net_service(boot: &Boot, vnet: u64, vnet_ep: u64) -> Result<(), &'static str> {
+    use user::link::net::{self as wire, ROOT_BADGE, VNET_BADGE};
+    const NET_STACK_PAGES: u64 = 64;
+    let _ = vnet;
+    let net_ep = create_endpoint(BUDGET).map_err(|_| "could not make the service's endpoint")?;
+    let root_grant = derive(net_ep, SEND | GRANT, ROOT_BADGE).map_err(|_| "could not mint the root grant")?;
+    let stop = derive(net_ep, SEND, ROOT_BADGE).map_err(|_| "could not mint the root grant for STOP")?;
+    let to_vnet = derive(vnet_ep, SEND | GRANT, VNET_BADGE).map_err(|_| "could not badge the driver's endpoint")?;
+    let gives = [
+        give(net_ep, wire::SERVICE, ALL, 0),
+        give(to_vnet, wire::VNET, SEND | GRANT, 0),
+        give(ENTROPY_SLOT as u64, wire::ENTROPY, READ, 0),
+    ];
+    let address = u64::from(u32::from_be_bytes([10, 0, 2, 15])) | u64::from(u32::from_be_bytes([10, 0, 2, 2])) << 32;
+    let net = start_on(boot, "net", address, &gives, PAGES, NET_STACK_PAGES, &mut |_| {}).ok_or("net did not start")?;
+    // Only the service holds the unbadged endpoint from here on.
+    let _ = delete(net_ep);
+    let _ = delete(to_vnet);
+    if boot.image("netcheck").is_empty() {
+        return Err("no test client in this kernel");
+    }
+    let check = start(boot, "netcheck", 0, &[give(root_grant, wire::GRANT, SEND | GRANT, 0)], PAGES)
+        .ok_or("netcheck did not start")?;
+    let _ = delete(root_grant);
+    let result = wait_ended_for(check, "netcheck did not end", NET_PATIENCE);
+    println!("root: netcheck ended");
+    // `STOP`: the service revokes the driver's memory, and the driver resets
+    // the device and ends.
+    let stopped = call(stop, &Message::new(wire::STOP, [0; 4]), 0, clock().saturating_add(NET_PATIENCE));
+    if !matches!(stopped, Ok(ref a) if a.label == 0) {
+        println!("root: net did not take STOP");
+        let _ = domain_end(net);
+    }
+    let _ = delete(stop);
+    let ended = wait_ended_for(net, "net did not end", NET_PATIENCE);
+    let _ = delete(check);
+    let _ = delete(net);
+    println!("root: net ended");
+    result.and(ended)
 }
 
 /// The read-only report of an NVMe drive (`docs/laptop-measurements.md`):
