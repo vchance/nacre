@@ -644,13 +644,22 @@ sends no Flush.
 root covers the window alone and is writable; `RANGE` derives a writable range
 from the second only (`user/src/blockserve.rs`, `Roots`). A request for a
 writable range outside the window is refused by the kernel, as widening is.
-The driver's own gate (`Controller::write`) judges every Write regardless.
+A client that presents no range has the whole disk to read but no right to
+write: with a window root, its session's `range_write` is false, so an
+unranged Write or Flush is answered `READ_ONLY` (`serve`; `bound`'s test
+writes the pool's first block unranged and requires the refusal). The driver's
+own gate (`Controller::write`) judges every Write regardless.
 
 **S3, a clean end.** A write or zero run ends with Flush, `CC.SHN` = 01b, a
 wait for `CSTS.SHST` = 10b (`Controller::shutdown`; at most 10 s), and the
 console line `safe to power off`. In the serving stick the root task sends the
 driver `SHUTDOWN` (`nacre_blk::op::SHUTDOWN`, accepted only on the capability
-badged `SHUTDOWN_BADGE`, which only the root task makes) after the second
+badged `SHUTDOWN_BADGE`, which only the root task makes: the kernel lets a
+holder add a badge once, so every client (store, bound, the restarted file
+service) holds the driver's endpoint already badged `CLIENT_BADGE` and cannot
+derive the shutdown badge from it; only the root task keeps the unbadged one.
+`bound`'s test requires both that the derive fails and that a `SHUTDOWN`
+sent with the client's badge is refused) after the second
 reader, and also when a step fails on the way. The read-only build answers
 `UNSUPPORTED` and is ended as before. A drive that does not report shutdown
 within 10 s is said not to have.

@@ -44,6 +44,10 @@ pub mod op {
     pub const SHUTDOWN: u32 = 10;
 }
 
+/// The badge every client's capability to the driver carries. A badge is set
+/// once, so a holder of one cannot derive [`SHUTDOWN_BADGE`] from it.
+pub const CLIENT_BADGE: u64 = 1;
+
 /// The badge of the one capability to the driver that may send
 /// [`op::SHUTDOWN`]: the root task's.
 pub const SHUTDOWN_BADGE: u64 = 0x5348_5554;

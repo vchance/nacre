@@ -107,7 +107,10 @@ pub fn serve(
     let mut gone = false;
     let mut range_start = 0u64;
     let mut range_blocks = info.blocks;
-    let mut range_write = !info.writes_refused;
+    // A client that presents no range has the whole disk. Where writes are
+    // allowed on a window only, it may not write at all: a write goes through
+    // a range derived from the window's root.
+    let mut range_write = !info.writes_refused && roots.write.is_none();
     loop {
         let incoming = match receive(clients, answer_slot, 1, NEVER) {
             Ok(incoming) => incoming,

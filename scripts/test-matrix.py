@@ -938,7 +938,8 @@ def nvme_lines(window, layout=SMALL):
         "nvme: the completion interrupt is the device's message",
         "nvme: serving",
         "store: the EFI partition is handed out read-only",
-        "bound: seven writes outside what may be written were refused",
+        "bound: a client could not derive the shutdown badge, and its shutdown was refused",
+        "bound: eight writes outside what may be written were refused",
         "[kernel] root exited",
         "all programs done, kernel still running",
     ) + ((f"nvme: write gate: serial {NVME_SERIAL}, namespace 1, {layout.count} blocks of 512 bytes "
@@ -1045,7 +1046,7 @@ def run_offbyone(machine, name, log, timeout):
                 "files: refusing the data partition: it takes no writes, and holds no pool",
                 "files: the service serves nothing from this disk",
                 "files: a block past the data partition was refused",
-                "bound: seven writes outside what may be written were refused",
+                "bound: eight writes outside what may be written were refused",
                 "[kernel] root exited",
                 "all programs done, kernel still running",
             ))
@@ -1154,7 +1155,8 @@ def read_only_boot_of_pool(disk, log, timeout):
     problems = [f"missing '{line}'" for line in (
         "nvme: READ-ONLY: this build has no write gate",
         "files: opened a pool of",
-        "bound: seven writes outside what may be written were refused",
+        "bound: a client could not derive the shutdown badge, and its shutdown was refused",
+        "bound: eight writes outside what may be written were refused",
         "all programs done, kernel still running",
     ) if line not in text]
     if PANIC.search(text):

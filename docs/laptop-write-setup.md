@@ -90,7 +90,8 @@ drive. It then checks that what it built holds those numbers and nothing else's
   `nvme: WRITE GATE WITHDRAWN: <why>`. If you see that line, nothing was
   written; stop and send the screen.
 - Its kernel range of the disk is read-only; writes go through a second
-  range that covers the window alone.
+  range that covers the window alone. A client that presents no range cannot
+  write at all, and no client can ask the driver to shut down.
 - The partition holds old encrypted data from C:, so `files` refuses to
   format it (correct). Nacre zeroes the window once, with a separate stick
   (below), inside the gate (decision 5), and only if the window is exactly
@@ -133,6 +134,12 @@ power off`. Power off only after that line. Boot the report stick once more
 and compare (below).
 
 ## 7. Did anything else change? The before and after comparison
+
+**Do not boot Windows between the before and the after report.** Windows may
+legitimately change C:'s tail and the recovery partitions on any boot, and the
+comparison could not tell that from a stray write. The before report must also
+come from a report stick built from this branch: an older one lacks the hash
+lines below, and `laptop-stick.py` refuses it.
 
 The report stick also hashes the parts of the drive that must not change: the
 backup partition table (the last 33 blocks), each Windows recovery partition

@@ -9,8 +9,9 @@
 #![no_main]
 
 use nacre_blk::{answer, op};
+use user::rights::SEND;
 use user::{
-    allocate, call, clock, map, println, range_create, range_info, signal, wait_until, BUDGET, Message, NO_SLOT,
+    allocate, call, clock, derive, map, println, range_create, range_info, signal, wait_until, BUDGET, Message, NO_SLOT,
 };
 
 const STORE: u64 = 0;
@@ -90,20 +91,37 @@ fn refused_writes(range: u64) -> Result<(), &'static str> {
         println!("bound: not a test disk: no write is tried");
         return Ok(());
     }
+    no_shutdown()?;
     // The EFI partition's range does not take writes.
     let through = Message::new(op::WRITE, [0, 1, 0, 0]).with_capabilities(&[range as u16], false);
     let mut refused = call(DRIVER, &through, 0, deadline()).map_err(|_| "write failed")?.label == answer::READ_ONLY;
     // The whole disk: the protective MBR, the GPT's header and entries, the
     // EFI partition, two blocks that straddle the start of the test disk's
-    // pool, and the backup header.
-    for (lba, count) in [(0, 1), (1, 1), (2, 8), (34, 8), (2047, 2), (blocks - 1, 1)] {
+    // pool, the pool's first block (inside the window of the matrix's write build:
+    // a client that presents no range may not write there), and the backup header.
+    for (lba, count) in [(0, 1), (1, 1), (2, 8), (34, 8), (2047, 2), (2048, 1), (blocks - 1, 1)] {
         let write = Message::new(op::WRITE, [lba, count, 0, 0]);
         refused &= call(DRIVER, &write, 0, deadline()).map_err(|_| "write failed")?.label == answer::READ_ONLY;
     }
     if !refused {
         return Err("a write outside what may be written was not refused");
     }
-    println!("bound: seven writes outside what may be written were refused");
+    println!("bound: eight writes outside what may be written were refused");
+    Ok(())
+}
+
+/// A client of the driver cannot become the one that shuts it down: its
+/// capability is badged already, so deriving the shutdown badge fails, and a
+/// shutdown asked with the badge it has is refused.
+fn no_shutdown() -> Result<(), &'static str> {
+    if derive(DRIVER, SEND, nacre_blk::SHUTDOWN_BADGE).is_ok() {
+        return Err("a client derived the shutdown badge");
+    }
+    let asked = call(DRIVER, &Message::new(op::SHUTDOWN, [0; 4]), 0, deadline()).map_err(|_| "shutdown call failed")?;
+    if asked.label != answer::INVALID {
+        return Err("a client's shutdown was not refused");
+    }
+    println!("bound: a client could not derive the shutdown badge, and its shutdown was refused");
     Ok(())
 }
 
