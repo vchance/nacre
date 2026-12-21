@@ -1172,6 +1172,10 @@ fn network(boot: &Boot) -> Result<(), &'static str> {
         };
         let bytes = (pages as u64).saturating_mul(4096);
         let inside = |offset: u64, length: u64| offset.checked_add(length).is_some_and(|end| end <= bytes);
+        // vnet maps its queue windows 128 MiB after the BAR.
+        if !nacre_virtio::net::bar_fits(usize::try_from(bytes).unwrap_or(usize::MAX)) {
+            return Err("virtio-net BAR is empty or larger than 128 MiB; refused");
+        }
         if base == 0
             || pages == 0
             || !inside(common.offset, common.length)
@@ -1191,7 +1195,13 @@ fn network(boot: &Boot) -> Result<(), &'static str> {
             return Err(what);
         }
     };
-    let service = create_endpoint(BUDGET).map_err(|_| "could not make vnet's endpoint")?;
+    let Ok(service) = create_endpoint(BUDGET) else {
+        // The function is spent and nobody will use it: neither it nor its
+        // registers stay with the root task.
+        let _ = delete(function_cap);
+        let _ = delete(memory);
+        return Err("could not make vnet's endpoint");
+    };
     let gives = [
         give(function_cap, FUNCTION, CONTROL, 0),
         give(memory, BAR, READ | user::rights::WRITE, 0),
