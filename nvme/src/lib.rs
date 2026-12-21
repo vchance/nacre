@@ -19,6 +19,7 @@ pub mod guard;
 mod identify;
 mod prp;
 pub mod report;
+pub mod zero;
 
 #[cfg(test)]
 mod fake;
