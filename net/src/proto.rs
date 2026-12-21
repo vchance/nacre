@@ -130,14 +130,82 @@ pub fn peer_word(ip: Ipv4Addr, port: u16) -> u64 {
 /// Reads [`peer_word`]. 0 is no peer. An unspecified or broadcast address or
 /// a port of 0 is [`Status::Invalid`].
 pub fn peer_from(word: u64) -> Result<Option<(Ipv4Addr, u16)>, Status> {
-    let _ = word;
-    todo!()
+    if word == 0 {
+        return Ok(None);
+    }
+    if word >> 48 != 1 {
+        return Err(Status::Invalid);
+    }
+    let port = (word >> 32) as u16;
+    let ip = Ipv4Addr((word as u32).to_be_bytes());
+    if port == 0 || ip == Ipv4Addr::UNSPECIFIED || ip == Ipv4Addr::BROADCAST {
+        return Err(Status::Invalid);
+    }
+    Ok(Some((ip, port)))
+}
+
+fn word16(word: u64) -> Result<u16, Status> {
+    u16::try_from(word).map_err(|_| Status::Invalid)
+}
+
+fn handle(word: u64) -> Result<u16, Status> {
+    word16(word).ok().filter(|&h| usize::from(h) < HANDLES).ok_or(Status::Invalid)
+}
+
+/// The buffer `offset..offset + length` must not wrap; whether it is inside
+/// the pool is the pool's check.
+fn span(offset: u64, length: u32) -> Result<(), Status> {
+    offset.checked_add(u64::from(length)).map(drop).ok_or(Status::Invalid)
 }
 
 /// Checks one request.
 pub fn decode(raw: &Raw) -> Result<Op, Status> {
-    let _ = raw;
-    todo!()
+    let [w0, w1, w2, w3] = raw.inline;
+    if raw.flags != 0 || raw.pool != 0 {
+        return Err(Status::Invalid);
+    }
+    let no_buffer = raw.length == 0 && raw.offset == 0;
+    match raw.opcode {
+        op::UDP => {
+            if !no_buffer || w3 != 0 {
+                return Err(Status::Invalid);
+            }
+            Ok(Op::Udp { grant: w0, local_port: word16(w1)?, peer: peer_from(w2)? })
+        }
+        op::SENDTO => {
+            if w2 != 0 || w3 != 0 || raw.length as usize > MAX_PAYLOAD {
+                return Err(Status::Invalid);
+            }
+            span(raw.offset, raw.length)?;
+            Ok(Op::SendTo { handle: handle(w0)?, to: peer_from(w1)?, offset: raw.offset, length: raw.length })
+        }
+        op::RECV => {
+            if w1 != 0 || w2 != 0 || w3 != 0 || !(1..=MAX_RECV).contains(&raw.length) {
+                return Err(Status::Invalid);
+            }
+            span(raw.offset, raw.length)?;
+            Ok(Op::Recv { handle: handle(w0)?, offset: raw.offset, length: raw.length })
+        }
+        op::CLOSE => {
+            if !no_buffer || w1 != 0 || w2 != 0 || w3 != 0 {
+                return Err(Status::Invalid);
+            }
+            Ok(Op::Close { handle: handle(w0)? })
+        }
+        op::PING => {
+            if w3 != 0 || raw.length as usize > MAX_PING {
+                return Err(Status::Invalid);
+            }
+            span(raw.offset, raw.length)?;
+            let dst = u32::try_from(w1).map_err(|_| Status::Invalid)?;
+            let dst = Ipv4Addr(dst.to_be_bytes());
+            if dst == Ipv4Addr::UNSPECIFIED || dst == Ipv4Addr::BROADCAST {
+                return Err(Status::Invalid);
+            }
+            Ok(Op::Ping { grant: w0, dst, seq: word16(w2)?, offset: raw.offset, length: raw.length })
+        }
+        _ => Err(Status::Invalid),
+    }
 }
 
 /// A completion: the request's opcode with [`DONE`], its `tag`, and
