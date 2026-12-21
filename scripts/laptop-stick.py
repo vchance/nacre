@@ -71,6 +71,7 @@ ZERO_MARK = b"driver build: zero ("
 GATE_VARIABLES = ("SERIAL", "NSID", "BLOCK", "FIRST", "COUNT")
 # The type of a Nacre pool partition, as the report prints it.
 NACRE_TYPE = "48b6bc8e-8ee2-4916-8b74-dcfd944aabca"
+RECOVERY_TYPE = "de94bba4-06d1-4d40-a16a-bfd50179d6ac"
 # The backup GPT: its 32 blocks of entries and its header, at the end of the
 # drive, on 512-byte blocks. A window may not reach them
 # (nacre_nvme::guard).
@@ -131,6 +132,16 @@ def parse_report(text):
     for other, _, a, b in parts:
         if other != number and a <= last and b >= first:
             raise Refused(f"partition {other} (LBA {a} to {b}) overlaps the Nacre partition")
+    # The before and after comparison (docs/laptop-write-setup.md section 7)
+    # needs these lines, which only a report stick built from this branch prints.
+    wanted = ["backup GPT", "blocks before the Nacre partition", "blocks after the Nacre partition"]
+    wanted += [f"recovery partition (partition {n})" for n, kind, _, _ in parts if kind == RECOVERY_TYPE]
+    missing = [w for w in wanted
+               if not any(re.match(rf"(sha256 of|not read, larger than \d+ GiB:) {re.escape(w)}", line) for line in lines)]
+    if missing:
+        raise Refused("the report lacks the hash lines of " + ", ".join(missing) + ": the report must come from a "
+                      "report stick built from this branch (the older ones do not hash the backup GPT, the "
+                      "recovery partition or the blocks around the window); build one and make a new report")
     return dict(serial=serial, nsid=nsid, block=block, first=first, count=count, blocks=blocks)
 
 
@@ -143,16 +154,16 @@ def gate_text(window):
 def write_features(zero):
     """The features of a stick that may write, or an exit: the serving build
     and the zeroing build are separate, and never one image."""
-    features = ["nvme-zero"] if zero else ["nvme-write"]
-    if "nvme-zero" in features and any(f in features for f in ("nvme-write", "block", "nvme-report")):
-        raise Refused("the zeroing stick is never combined with the write stick")
-    return features
+    return ["nvme-zero"] if zero else ["nvme-write"]
 
 
 def write_environment(environment, window):
     """The build environment with the window of the report and nothing else's
-    NACRE_NVME_ variables."""
-    clean = {k: v for k, v in environment.items() if not k.startswith("NACRE_NVME_")}
+    NACRE_NVME_ variables, and nothing of the caller's that changes what is
+    compiled: RUSTFLAGS, CARGO_ENCODED_RUSTFLAGS, CARGO_BUILD_* and CARGO_FEATURE_*."""
+    clean = {k: v for k, v in environment.items()
+             if not k.startswith(("NACRE_NVME_", "CARGO_BUILD_", "CARGO_FEATURE_"))
+             and k not in ("RUSTFLAGS", "CARGO_ENCODED_RUSTFLAGS")}
     return dict(clean, NACRE_NVME_SERIAL=window["serial"], NACRE_NVME_NSID=str(window["nsid"]),
                 NACRE_NVME_BLOCK=str(window["block"]), NACRE_NVME_FIRST=str(window["first"]),
                 NACRE_NVME_COUNT=str(window["count"]))

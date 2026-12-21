@@ -19,6 +19,7 @@ spec.loader.exec_module(stick)
 NACRE = "48b6bc8e-8ee2-4916-8b74-dcfd944aabca"
 BLOCKS = 2000409264
 # The laptop's partitions, as the report prints them.
+RECOVERY = "de94bba4-06d1-4d40-a16a-bfd50179d6ac"
 PARTITIONS = (
     ("c12a7328-f81f-11d2-ba4b-00a0c93ec93b", "EFI system partition", 2048, 534527),
     ("e3c9e316-0b5c-4db8-817d-f92df00215ae", "Microsoft reserved", 534528, 567295),
@@ -40,7 +41,18 @@ def report(partitions=PARTITIONS, serial="S6XYNX0T123456A", blocks=BLOCKS, block
     for n, (kind, name, first, last) in enumerate(partitions, 1):
         lines.append(f"gpt: partition {n} type {kind} ({name}), id 30303030-3030-3030-3030-303030303030, "
                      f"LBA {first} to {last}, attributes 0x0000000000000000, name \"{name}\"")
-    lines += ["controller reset: done: CC.EN cleared and CSTS.RDY dropped", "status: complete", "report: end", *extra]
+    # What the report stick prints after the first blocks.
+    hashes = [f"sha256 of backup GPT, LBA {blocks - 33} to {blocks - 1} (33 blocks, 16896 bytes): " + "0" * 64]
+    for n, (kind, name, first, last) in enumerate(partitions, 1):
+        if kind == NACRE:
+            hashes += [f"sha256 of blocks before the Nacre partition (partition {n}), LBA {first - 64} to {first - 1} "
+                       f"(64 blocks, 32768 bytes): " + "1" * 64,
+                       f"sha256 of blocks after the Nacre partition (partition {n}), LBA {last + 1} to {last + 64} "
+                       f"(64 blocks, 32768 bytes): " + "2" * 64]
+        if kind == RECOVERY:
+            hashes.append(f"sha256 of recovery partition (partition {n}), LBA {first} to {last} "
+                          f"({last - first + 1} blocks, {(last - first + 1) * 512} bytes): " + "3" * 64)
+    lines += [*hashes, "controller reset: done: CC.EN cleared and CSTS.RDY dropped", "status: complete", "report: end", *extra]
     return "\r\n".join(line for line in lines if not any(line.startswith(d) for d in drop))
 
 
@@ -104,6 +116,25 @@ class Parse(unittest.TestCase):
         self.refused(report(extra=("status: STOPPED: the drive failed a read",)), "status: complete")
 
 
+class OldReport(unittest.TestCase):
+    """The report sticks of master do not hash the backup GPT, the recovery
+    partition or the blocks around the window: no stick is made from them."""
+
+    def test_each_hash_line_is_required(self):
+        for line in ("sha256 of backup GPT", "sha256 of blocks before", "sha256 of blocks after", "sha256 of recovery"):
+            with self.assertRaises(stick.Refused) as caught:
+                stick.parse_report(report(drop=(line,)))
+            self.assertIn("built from this branch", str(caught.exception))
+            self.assertIn("lacks the hash lines", str(caught.exception))
+
+    def test_a_recovery_partition_too_large_to_read_is_said_so(self):
+        text = report().replace("sha256 of recovery partition", "not read, larger than 8 GiB: recovery partition")
+        stick.parse_report(text)
+
+    def test_no_recovery_partition_needs_no_line(self):
+        stick.parse_report(report(PARTITIONS[:4]))
+
+
 class Build(unittest.TestCase):
     window = dict(serial="S6XYNX0T123456A", nsid=1, block=512, first=1955739648, count=41943040, blocks=BLOCKS)
 
@@ -111,6 +142,12 @@ class Build(unittest.TestCase):
         mark = stick.ZERO_MARK + b"a Write command exists in this build; it zeroes the window once and serves nothing)" \
             if zero else stick.WRITE_MARK + b" (a Write command exists in this build)"
         return b"\0".join((b"junk", mark, stick.gate_text(self.window).encode(), b"more", *more))
+
+    def test_the_build_environment_has_nothing_that_changes_what_is_compiled(self):
+        dirty = {"RUSTFLAGS": "-C opt-level=0", "CARGO_ENCODED_RUSTFLAGS": "x", "CARGO_BUILD_RUSTFLAGS": "y",
+                 "CARGO_BUILD_TARGET": "z", "CARGO_FEATURE_FOO": "1", "CARGO_HOME": "/h", "PATH": "/bin"}
+        env = stick.write_environment(dirty, self.window)
+        self.assertEqual({k for k in env if not k.startswith("NACRE_NVME_")}, {"CARGO_HOME", "PATH"})
 
     def test_the_features_are_one_build_or_the_other(self):
         self.assertEqual(stick.write_features(False), ["nvme-write"])
