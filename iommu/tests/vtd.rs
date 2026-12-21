@@ -4,8 +4,8 @@ mod common;
 
 use common::{Event, Model, Options};
 use iommu::vtd::{
-    Caps, Failure, Fault, Interrupt, Memory, Refusal, Registers, Unit, entry, entry_address,
-    message_address, table_entry,
+    CONTEXTS, Caps, Contexts, Failure, Fault, Interrupt, Memory, Refusal, Registers, Unit, entry,
+    entry_address, message_address, table_entry,
 };
 use proptest::prelude::*;
 
@@ -286,6 +286,86 @@ fn a_detached_device_is_blocked_after_the_caches_are_emptied_in_order() {
         rig.attach(DEVICE, 2, empty).unwrap();
         assert_eq!(rig.model.device_read(DEVICE, 0x1000), Err(6));
     }
+}
+
+/// docs/design-nvme.md K2: a bus behind a root port has a context table of
+/// its own, given before the unit starts; a function on it is attached in
+/// that table, reaches its window and nothing else, and the same device and
+/// function number on another bus, with or without a table, reach nothing.
+#[test]
+fn a_function_behind_a_root_port_is_attached_in_its_buses_table() {
+    // 05:00.0, as the laptop's drive; 00:00.0 and 06:00.0 share its number.
+    const DRIVE: u16 = 0x0500;
+    const BUS_0: u16 = 0x0000;
+    const BUS_6: u16 = 0x0600;
+    for options in every_kind() {
+        let model = Model::new(options);
+        let caps = Caps::read(&model);
+        let levels = caps.levels().unwrap();
+        let mut unit = Unit::new(caps);
+        let root = model.frame();
+        let mut contexts = Contexts::new();
+        assert!(contexts.add(&model, root, 0, model.frame()));
+        assert!(contexts.add(&model, root, 5, model.frame()));
+        // Once a bus; never an unaligned or absent frame.
+        assert!(!contexts.add(&model, root, 5, model.frame()));
+        assert!(!contexts.add(&model, root, 7, 0));
+        assert!(!contexts.add(&model, root, 7, model.frame() | 8));
+        assert_eq!(contexts.of(6), None);
+        let queue = options.queued.then(|| (model.frame(), model.frame()));
+        unit.start(&model, &model, root, queue).unwrap();
+
+        // Started: everything blocked, on every bus.
+        for source in [DRIVE, BUS_0, BUS_6] {
+            assert_eq!(model.device_read(source, 0x1000), Err(2), "{source:#x}");
+        }
+
+        let tables = model.frame();
+        let data = model.frame();
+        let set = |address: u64, value| {
+            let mut table = tables;
+            for level in (1..u32::from(levels)).rev() {
+                let index = (address >> (12 + 9 * level)) as usize & 0x1ff;
+                let found = model.read(table, index);
+                table = if found == 0 {
+                    let new = model.frame();
+                    model.write(table, index, table_entry(new));
+                    new
+                } else {
+                    entry_address(found)
+                };
+            }
+            model.write(table, (address >> 12) as usize & 0x1ff, value);
+        };
+        set(0x1000, entry(data, true));
+        let context = contexts.of(5).unwrap();
+        unit.attach(&model, &model, context, DRIVE as u8, DOMAIN, tables, levels).unwrap();
+        assert_eq!(model.device_write(DRIVE, 0x1000, 5), Ok(()));
+        assert_eq!(model.read(data, 0), 5);
+        // Outside its window.
+        assert_eq!(model.device_read(DRIVE, 0x2000), Err(6));
+        assert_eq!(model.device_write(DRIVE, 0x20_0000, 1), Err(5));
+        // Its number on bus 0 (a table, no entry) and on bus 6 (no table).
+        assert_eq!(model.device_read(BUS_0, 0x1000), Err(2));
+        assert_eq!(model.device_read(BUS_6, 0x1000), Err(2));
+        // Detached: blocked again.
+        unit.detach(&model, &model, context, DRIVE as u8, DOMAIN).unwrap();
+        assert_eq!(model.device_read(DRIVE, 0x1000), Err(2));
+        assert_eq!(model.read(data, 0), 5);
+        assert!(!unit.failed());
+    }
+    // Room for `CONTEXTS` buses, then no more.
+    let model = Model::new(Options::default());
+    let root = model.frame();
+    let mut contexts = Contexts::new();
+    for bus in 0..CONTEXTS as u8 {
+        assert!(!contexts.full());
+        assert!(contexts.add(&model, root, bus, model.frame()));
+    }
+    assert!(contexts.full());
+    assert!(!contexts.add(&model, root, 200, model.frame()));
+    assert_eq!(model.read(root, 400), 0);
+    assert_eq!(contexts.each().count(), CONTEXTS);
 }
 
 #[test]

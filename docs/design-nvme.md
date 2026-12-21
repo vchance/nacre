@@ -4,8 +4,9 @@ Status: **accepted** by the owner on 2026-12-20, with the recommendations of
 section 9: check the hardware before kernel work for the laptop; allow root
 ports without ACS as one group, one hand-out a boot; real writes first on a
 second SSD with the internal disk read-only; Nacre zeroes a new partition once,
-inside the gate; the write gate is a build-time constant. Stages N1 and N2 are
-built (section 11); K1 to K3 are not, so nothing hands out the laptop's drive.
+inside the gate; the write gate is a build-time constant. Stages N1, N2 and N3
+(K1, K2) are built (section 11), and so is N5 (section 14); K3 is not, and nothing has run on the
+laptop with K1.
 
 Written 2026-12-20 against `e8aa0fe`
 (`files-on-disk`). The owner asked: "do the nvme
@@ -365,6 +366,14 @@ and decide (decision 3).
    not a file on the stick. *Recommend:* build-time: user programs cannot
    read `NACRE.CFG` today, and a gate in the binary cannot be widened by
    anything on the disk the driver reads.
+7. **Endpoints behind a hot-plug slot** (added with the review of K1/K2).
+   The boot option `hot-plug-ports=00:1d.0` lets the rule hand out an
+   endpoint found at boot behind a root port whose slot is Hot-Plug
+   Capable; without it such an endpoint is refused (`HOT_PLUG`). The kernel
+   reads the port and the endpoint again at the claim and the attach, so a
+   device swapped before then is refused, but a swap after the attach is not
+   watched for. *Recommend:* name no port unless the laptop's next report
+   shows the drive's port as hot-plug capable; then name only 00:1d.0.
 
 ## 10. What is unverified
 
@@ -408,7 +417,7 @@ session loop in `user/src/blockserve.rs`. Run by `scripts/test-matrix.py`
 - On QEMU's root bus OVMF puts the BAR above 4 GiB, where the kernel programs
   no message: the matrix asks OVMF for none above 4 GiB
   (`X-PciMmio64Mb=0`), and the crash line runs without that, polling.
-- `x86-nvme-rootport` waits for K1. No fuzz target yet: Identify parsing has a
+- `x86-nvme-rootport` came with K1 (section 12). No fuzz target yet: Identify parsing has a
   pseudo-random host test.
 
 What section 10 left unverified about QEMU: its `pcie-root-port` reports ACS
@@ -416,3 +425,152 @@ What section 10 left unverified about QEMU: its `pcie-root-port` reports ACS
 
 What section 6 left unverified: QEMU 11.2's `nvme` does go through the
 emulated VT-d (its queues are at device addresses above the machine's RAM).
+
+## 12. As built (N3: K1, K2)
+
+Written 2026-12-20 after the hardware report `HWREPORT-b17d50e.TXT`. It found
+the drive at 05:00.0 behind root port 00:1d.0 (ACS SV TB RR CR UF, all off),
+the port alone in its device and nothing else on bus 05, under unit 2
+(`INCLUDE_PCI_ALL`), which has no `RMRR` device and which the kernel would
+drive. So K3 is not needed for the drive; unit 0 (graphics, `RMRR`) stays as
+firmware set it.
+
+**K1, the rule** (`iommu/src/rule.rs`). An endpoint behind a bridge is handed
+out only if: the bridge is a PCI Express root port (its own capability says
+so) on a root bus, which the walk followed; its secondary bus is its only bus
+(subordinate = secondary); it is function 0 of a device with no other
+function, functions 1 to 7 of its device being asked whatever function 0's
+header says (`rule::siblings`), since the walk asks them only when it says
+so; the endpoint is function 0 and the only function found on that bus;
+no function answers there that the walk does not list (`rule::hidden`:
+functions 1 to 7 of device 0, and with ARI forwarding on, every other routing
+ID); the kernel kept every function it found; and the `DMAR` table puts the
+port under the endpoint's unit. Its group is then the port and itself, so the
+once-a-boot rule (`SPENT`) is once a group. At the claim, once
+its own checks have passed (destination free, function not held, a device
+slot free: `DmaHost::pci_prepare`, after `pci_quality`, which writes
+nothing), the kernel runs `rule::isolate` on the port: the ACS
+control set to exactly Source Validation, Translation Blocking, Request and
+Completion Redirect and Upstream Forwarding, those the capability has, every
+other bit (P2P Egress Control and Direct Translated P2P among them) cleared,
+then memory and bus-master forwarding, each read back; a port that does not take them refuses the claim and is marked
+(`PORT_REFUSED`) for the boot. ABI 4.1: reasons `SHARED_PORT` (9),
+`SHARED_GROUP` (10), `PORT_REFUSED` (11), `HOT_PLUG` (12).
+
+The rule judges what the boot walk read. So at every claim, before anything
+is written to the port, and again at `DMA_ATTACH`, the kernel reads the port
+and the endpoint again (`rule::unchanged`): the vendor, device, class and
+header type of each, the port's primary, secondary and subordinate bus, the
+probes of `rule::hidden` and `rule::siblings`, the slot, and the ACS
+capability and control (as boot left it, or as `isolate` set it); after
+`isolate`, that the port still forwards. If anything differs the port is
+marked `PORT_REFUSED` for the boot. Nothing is cached across claims: each
+claim checks and isolates again.
+
+A root port whose slot is Hot-Plug Capable (PCI Express capability: Slot
+Implemented, and Slot Capabilities bit 6, or those reading as all ones) is
+refused (`HOT_PLUG`) unless the boot option `hot-plug-ports=` names it
+(decision 7); the endpoint must be there at boot to be judged at all, and
+the checks above find it replaced. The boot log names each endpoint
+behind a bridge and its verdict.
+
+**K2** (`iommu/src/vtd.rs` `Contexts`, `kernel/src/arch/x86_64/iommu.rs`).
+At boot, before a unit starts, `rule::context_buses` names the buses whose
+endpoint the rule would hand out under it were every unit driven; each gets a
+zeroed context table (bus 0 always), at most `vtd::CONTEXTS` (8) a unit,
+charged to nobody. A bus without one has no root entry, and an endpoint on it
+is refused (`NOT_DRIVEN`). Attach, detach and the fault brake use the table of
+the function's bus.
+
+**N3**: `scripts/test-matrix.py` `x86-nvme-rootport` (the drive behind a
+`pcie-root-port` with the write build: the whole file-service test; beside it
+a two-function endpoint behind a port, refused `SHARED_GROUP`, and an
+endpoint behind a port that is one of two functions, refused `SHARED_PORT`)
+and `x86-usb-q35-4-iommu-rootport` (`edu` behind a root port: the DMA test of
+`docs/iommu.md` 12.5, a transfer inside its window, a write to a read-only
+window and transfers outside the window and after the unmap refused and
+counted). The block kernel runs no `edu` test, so the refused DMA is shown on
+the second machine, with the same context-table path.
+
+Differences from section 3:
+
+- **Stricter than decision 2 as written.** A root port that is one of several
+  functions of its device is refused (`SHARED_PORT`), with or without ACS,
+  instead of making the whole port device one group. On the laptop that keeps
+  the card reader (0a:00.0, behind 00:1c.7, whose sibling 00:1c.0 has no ACS)
+  out. A port without ACS, alone in its device, is allowed (decision 2).
+- A port with buses below its secondary (a switch, or buses firmware reserved
+  for hot plug, as 00:07.0's 20 to 49) is refused (`BEHIND_BRIDGE`). A port
+  with a hot-plug slot is refused (`HOT_PLUG`) even with one bus: 00:07.0
+  (Thunderbolt) is no longer refused only because of its range. The report
+  of b17d50e does not show the slot capabilities; reports from now on print
+  "port slot Hot-Plug Capable" for the drive's port. If 00:1d.0's slot says
+  so, the drive is refused until the owner names the port (decision 7).
+- The laptop's discrete GPU (01:00.0, behind 00:01.0) has the drive's shape
+  and is "may be handed out, confined by unit 2", as the rule is designed.
+  Nothing drives it.
+
+Host tests: `iommu/tests/rule.rs` (the laptop's tree from its report, and the
+negative cases: a switch, a port with other functions with and without ACS, a
+second endpoint in the group, a hidden function and ARI, an incomplete list,
+a PCI bridge, a port with reserved buses, a port the walk did not follow,
+`RMRR` on the endpoint, on the port and under the unit, an undriven unit, a
+`DMAR` that contradicts itself about the path, a port that does not take ACS
+or bus mastering), `iommu/tests/vtd.rs` (a function on bus 5 attached in its
+bus's table against the model unit; the same number on bus 0 and bus 6
+blocked).
+
+Not shown by any test here, only by the laptop: that its root port takes the
+ACS settings and forwards; that its unit 2 confines the drive's requests on
+bus 05 (and refuses a request outside the window); that the drive's MSI-X
+message arrives through unit 2's interrupt table; that 00:1d.0's ACS Source
+Validation stops a forged requester ID; the unit's real invalidation timing.
+
+## 13. Open items from the review of K1/K2
+
+An independent review of K1/K2 (2026-12-20) found no escape on the laptop's
+topology. Its findings 2, 3, 4, 6 and 7 are fixed (section 12: the checks at
+the claim and the attach, the hot-plug slot, `rule::siblings`, the ACS
+control written whole, the port set up after the claim's own checks). Two
+stay open:
+
+- **Finding 1: which drive the driver claims.** `user/src/bin/nvme.rs` claims
+  the first function of class 01:08:02 it is shown, with no check of which
+  drive it is. The write gate (decision 6) compares the serial only before a
+  write; reads, Identify and the queues are set up on whatever drive came
+  first. With a second SSD (decision 4b) the drive claimed depends on the
+  order of enumeration. Plan: the read-only stick prints each drive's serial
+  (it prints the claimed one's today); then the write build is pinned to a
+  serial, and the claim itself too: reading the serial takes the claim and
+  Identify (which spends the function for the boot), so the driver stops
+  before it serves anything, reads or writes, when the serial is not the
+  one the build names.
+- **Finding 5: a lone root port with no ACS capability** is allowed
+  (decision 2): the group rule alone holds, with nothing that stops a forged
+  requester ID at the port. It stays allowed unless the owner decides
+  otherwise; the laptop's drive port has ACS.
+
+## 14. As built (N5)
+
+The read-only report stick (`docs/laptop-measurements.md`, "The NVMe report
+stick"): `scripts/laptop-stick.py --nvme-report`, kernel feature `nvme-report`
+(`kernel/src/arch/x86_64/nvmereport.rs`), the `nvme` program with argument 2,
+the text and the hash in `nvme/src/report.rs`. Differences from the table in
+section 8:
+
+- It is not the `block` kernel with `store`: the image holds `nvme` and a
+  marker, and the root task starts the driver alone. `store`, `bound`, `files`
+  and `esp` each try writes (refused ones too) and read more than LBA 0 to 33.
+- The driver is not a server in this mode: it reads 34 blocks itself, hashes
+  them, prints `nvr:` lines, and disables the controller. The kernel keeps
+  those lines (and its own `pci`/`iommu` lines) as they pass the console, saves
+  them in the firmware's variables (`varstore.rs`, taken out of the measuring
+  stick's `store.rs`) and writes them at the next boot, as the measuring stick
+  does.
+- The write build is excluded three ways: the stick script's features and
+  environment, a `compile_error!`, and a check of the built image for the
+  driver's `driver build:` line (`check_read_only`).
+- Tests: host tests in `nvme/src/report.rs` and `gate.rs`; the three QEMU runs
+  of `scripts/test-laptop-stick.py --nvme-report`; the CI job `nvme-report`.
+  Unproven: a failure in the middle of a run (nothing injects one), a 4 KiB
+  drive under QEMU, and everything on the laptop.

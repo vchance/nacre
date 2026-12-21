@@ -2,16 +2,21 @@
 //! kernel, or from the device tree's `bootargs`.
 //!
 //! Words are separated by spaces, tabs or line ends; `#` begins a comment that
-//! runs to the end of its line. One word is understood:
+//! runs to the end of its line. Two words are understood:
 //!
 //! ```text
 //! trusted-dma=0000:00:03.0,01:00.0
+//! hot-plug-ports=00:1d.0
 //! ```
 //!
-//! a list of PCI functions as `segment:bus:device.function` in hexadecimal,
-//! the segment optional (0). A list with anything wrong in it names nothing:
-//! half a list of devices allowed to write all of memory is not a thing to
-//! guess at.
+//! each a list of PCI functions as `segment:bus:device.function` in
+//! hexadecimal, the segment optional (0). A list with anything wrong in it
+//! names nothing: half a list of devices allowed to write all of memory is
+//! not a thing to guess at.
+//!
+//! `hot-plug-ports` names root ports whose slot is Hot-Plug Capable behind
+//! which an endpoint found at boot may still be handed out (the owner's
+//! decision, `docs/design-nvme.md` section 12); without it, it is not.
 
 use pci::Address;
 
@@ -22,6 +27,7 @@ pub const TRUSTED: usize = 8;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Config {
     trusted: [Option<Address>; TRUSTED],
+    hot_plug: [Option<Address>; TRUSTED],
     /// Words that were not understood, or were wrong: reported at boot.
     pub ignored: usize,
 }
@@ -30,6 +36,7 @@ impl Config {
     /// What a machine with no options has.
     pub const NONE: Config = Config {
         trusted: [None; TRUSTED],
+        hot_plug: [None; TRUSTED],
         ignored: 0,
     };
 
@@ -42,10 +49,13 @@ impl Config {
                 if word.is_empty() {
                     continue;
                 }
-                match word.strip_prefix(b"trusted-dma=").map(list) {
-                    // Said twice: the later one stands.
-                    Some(Some(trusted)) => config.trusted = trusted,
-                    _ => config.ignored += 1,
+                // Said twice: the later one stands.
+                if let Some(Some(trusted)) = word.strip_prefix(b"trusted-dma=").map(list) {
+                    config.trusted = trusted;
+                } else if let Some(Some(ports)) = word.strip_prefix(b"hot-plug-ports=").map(list) {
+                    config.hot_plug = ports;
+                } else {
+                    config.ignored += 1;
                 }
             }
         }
@@ -60,6 +70,11 @@ impl Config {
     /// Whether `function` is named.
     pub fn trusts(&self, function: Address) -> bool {
         self.trusted().any(|named| named == function)
+    }
+
+    /// Whether the root port `port` is named in `hot-plug-ports`.
+    pub fn allows_hot_plug(&self, port: Address) -> bool {
+        self.hot_plug.iter().flatten().any(|&named| named == port)
     }
 }
 

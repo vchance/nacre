@@ -1085,6 +1085,19 @@ fn virtio(boot: &Boot) -> Result<(), &'static str> {
     Ok(())
 }
 
+/// The read-only report of an NVMe drive (`docs/laptop-measurements.md`):
+/// the driver alone, in its report mode. No storage manager, no file service,
+/// no client: nothing that could write.
+fn nvme_report(boot: &Boot) -> Result<(), &'static str> {
+    let unused = create_endpoint(BUDGET).map_err(|_| "could not make an endpoint")?;
+    let driver = [give(CONTROL_SLOT as u64, 0, CONTROL, 0), give(unused, 1, RECEIVE, 0)];
+    let report = start_on(boot, "nvme", 2, &driver, PAGES, DEEP_STACK_PAGES, &mut |_| {})
+        .ok_or("the NVMe driver did not start")?;
+    // A controller that does not answer is waited for twice by the driver, at
+    // most about two minutes each.
+    wait_ended_for(report, "the NVMe report did not end", 6 * VIRTIO_PATIENCE)
+}
+
 /// Whether there is an NVMe function (class 01 08 02) a driver may claim
 /// confined.
 fn nvme_there() -> bool {
@@ -1110,7 +1123,11 @@ fn take_range(endpoint: u64) -> Result<u64, &'static str> {
 }
 
 fn wait_ended(domain: u64, what: &'static str) -> Result<(), &'static str> {
-    let give_up = clock().saturating_add(VIRTIO_PATIENCE);
+    wait_ended_for(domain, what, VIRTIO_PATIENCE)
+}
+
+fn wait_ended_for(domain: u64, what: &'static str, patience: u64) -> Result<(), &'static str> {
+    let give_up = clock().saturating_add(patience);
     // Never signalled: waiting on it is a sleep, so that the program being
     // waited for has the core.
     let never = create_notification(BUDGET).map_err(|_| what)?;
@@ -1156,6 +1173,13 @@ fn main(_: usize) {
     if !boot.image("scale").is_empty() {
         if let Err(what) = scale(&boot) {
             println!("root: WRONG, scale: {what}");
+        }
+        return;
+    }
+    // The NVMe report stick carries the driver and this marker alone.
+    if !boot.image("report").is_empty() {
+        if let Err(what) = nvme_report(&boot) {
+            println!("nvr: status: STOPPED: {what}");
         }
         return;
     }

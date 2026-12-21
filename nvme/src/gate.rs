@@ -531,4 +531,41 @@ mod tests {
             assert!(!WRITE_BUILD);
         }
     }
+
+    /// The stick for the owner's laptop (`docs/laptop-measurements.md`) is the
+    /// read-only build. Whatever else is true of an entry, in that build only
+    /// Read and Flush are ever admitted: not Write, Write Uncorrectable, Write
+    /// Zeroes, Dataset Management (trim), Verify, Copy, Compare, Reservation
+    /// commands or any vendor opcode, in or out of a window that names the
+    /// drive, with or without a gate, in the namespace or past its end, at any
+    /// block count.
+    #[test]
+    #[cfg(not(feature = "write"))]
+    fn the_read_only_build_admits_only_read_and_flush() {
+        let none = Context { gate: None, drive: Some(&DRIVE) };
+        for context in [context(), none] {
+            for opcode in 0..=255u8 {
+                for lba in [0, 1, 33, 34, 1000, 1099, 9_999, 10_000, u64::MAX] {
+                    for count in [1u32, 2, 8, 1000, u32::MAX] {
+                        for nsid in [0, 1, 2, u32::MAX] {
+                            let mut e = io_entry(opcode, nsid, lba, count);
+                            for dwords in [&e.words[..], &IoEntry::new(opcode, nsid).words[..]] {
+                                let entry = IoEntry { words: dwords.try_into().unwrap() };
+                                let admitted = allows(&entry, &context);
+                                assert!(!admitted || opcode == io::READ || opcode == io::FLUSH, "{opcode:#x}");
+                            }
+                            // Fields a Write or a trim would use.
+                            e.words[13] = 1;
+                            assert!(!allows(&e, &context), "{opcode:#x}");
+                        }
+                    }
+                }
+            }
+        }
+        // And a context whose gate names this very drive does not help.
+        for opcode in [0x01u8, 0x04, 0x08, 0x09, 0x0c] {
+            assert!(!allows(&io_entry(opcode, 1, 1000, 8), &context()), "{opcode:#x}");
+        }
+        assert!(!WRITE_BUILD && compiled().is_none());
+    }
 }

@@ -197,21 +197,9 @@ impl<H: Host> Locked<'_, '_, H> {
         destination: u64,
         make: impl FnOnce(Slot) -> Object<H>,
     ) -> Reply {
-        if self.g.devices.iter().flatten().any(|c| c.overlaps(claim)) {
-            return Err(status::FULL);
-        }
-        let destination = self.tables[d].check_free(destination).map_err(status_of)?;
-        let slot = self
-            .g
-            .devices
-            .iter()
-            .position(Option::is_none)
-            .ok_or(status::NO_MEMORY)?;
+        let (destination, slot) = self.claimable(d, claim, destination)?;
         // It goes with the budget of the domain that makes it (`DESTROY`).
         let owner = self.domain(d).budget;
-        if self.g.objects.doomed(owner) {
-            return Err(status::GONE);
-        }
         let object = self
             .g
             .objects
@@ -233,6 +221,27 @@ impl<H: Host> Locked<'_, '_, H> {
         self.install_at(d, destination, capability, None)?;
         self.note_ports(d, capability.kind);
         DONE
+    }
+
+    /// The checks of [`Self::claim`] that come before anything is made: the
+    /// claim overlaps none held, the destination is free, a device slot is,
+    /// and the domain's budget is not going. The destination and the slot.
+    pub(super) fn claimable(&mut self, d: usize, claim: Claim, destination: u64) -> Result<(usize, usize), u64> {
+        if self.g.devices.iter().flatten().any(|c| c.overlaps(claim)) {
+            return Err(status::FULL);
+        }
+        let destination = self.tables[d].check_free(destination).map_err(status_of)?;
+        let slot = self
+            .g
+            .devices
+            .iter()
+            .position(Option::is_none)
+            .ok_or(status::NO_MEMORY)?;
+        let owner = self.domain(d).budget;
+        if self.g.objects.doomed(owner) {
+            return Err(status::GONE);
+        }
+        Ok((destination, slot))
     }
 
     /// `DEVICE_MEMORY`.

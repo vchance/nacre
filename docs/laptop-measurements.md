@@ -136,3 +136,102 @@ drive. A later read-only boot of the `nvme` driver prints it.
 Tested under QEMU only:
 
     python3 scripts/test-laptop-stick.py target/laptop/nacre-hwreport-<rev>.img --hardware-report
+
+## The NVMe report stick (read-only)
+
+The first Nacre code to touch the laptop's internal drive, which holds Windows
+under BitLocker (`docs/design-nvme.md` N5). It identifies the drive, reads 34
+blocks of it and writes one file on the stick. On the Mac, after the commit to
+build is the one reviewed:
+
+    python3 scripts/laptop-stick.py --nvme-report <revision>
+
+and copy `target/laptop/nvmereport-<rev>/EFI` to the top of a FAT32 stick. Boot
+it on the laptop (F12). Like the measuring stick it takes **two boots**: the
+first runs the driver and, when it ended, saves the report in the firmware's
+variables (a few KiB under a GUID of Nacre's own, as in "What it writes"
+above), shows it page by page, and restarts by itself. Boot the stick again:
+the firmware's file system writes `NVMEREPORT-<rev>.TXT`, the variables are
+deleted and the screen says `written: ...`. Hold the power button and take the
+stick out.
+
+**What it reads.** The kernel hands the one NVMe function the IOMMU rule allows
+(K1, K2: behind a root port, alone in its group) to the `nvme` program in its
+report mode, which is the only program in the image. The program sends
+Identify (controller, namespace list, namespace), creates one I/O queue pair
+and sends **Read** of LBA 0 to 33, in as many reads as its 64 KiB buffer takes.
+Reading is counted: at most 34 logical blocks in all (`nacre_nvme::report::
+BLOCK_CAP`, the cap), 17,408 bytes on a 512-byte drive, 139,264 on a 4 KiB one.
+It names the cap in the report. Nothing else on the drive is read: not the
+backup GPT, not a partition, not an entry that lies past LBA 33 (it says so).
+
+**What it will never do.**
+
+- Write to the drive in any way. The image holds the driver of the default
+  build, in which no Write opcode, or any other opcode but Read and Flush,
+  exists to be admitted (`gate::permit`, unchanged; the host test
+  `the_read_only_build_admits_only_read_and_flush` tries every opcode). The
+  report mode sends no Flush either. `scripts/laptop-stick.py --nvme-report`
+  refuses to build with `nvme-write` or with the gate's `NACRE_NVME_*`
+  variables, and refuses a kernel image that does not contain the read-only
+  driver's build line exactly once or contains the write build's. The kernel
+  gives `compile_error!` for `nvme-report` with `nvme-write`.
+- Run a storage manager, a file system or the other programs: the root task
+  starts the driver alone (`nvme_report` in `user/src/bin/root.rs`).
+- Write anywhere but one new file in the root of the volume it was loaded from,
+  and only if that device's path has a USB node (`usbfile`). **A kernel that
+  was not loaded from USB stops at its entry point**, before PCI is looked at,
+  and says `NOT RUN` on the screen again and again.
+- Write a report of a run in which the drive was not handed out or would not
+  be confined: that is shown on the screen (`NOT WRITTEN`), page after page,
+  and nothing is saved, so nothing is written.
+
+**If something goes wrong** (the controller does not become ready, a timeout,
+a command fails, the cap is reached early) the driver stops, says why in a
+`status: STOPPED` line, disables the controller again (`CC.EN` cleared, wait
+for `CSTS.RDY` to drop; the driver's other register writes are its bring-up
+and doorbells, and nothing it sends is a write to the drive's blocks), and
+what was gathered is written. After the first register access the report always says whether the
+reset finished (`controller reset: done` or `FAILED`).
+
+**Reading the file.** One section of the kernel's own lines about PCI
+functions and the IOMMU (the verdict: `behind a bridge: may be handed out`,
+`handed out, confined`), then the drive's:
+
+| line | what it is |
+|---|---|
+| `driver build: read-only` | the build; if this says `write`, stop |
+| `controller version`, `CAP` | `VS` and the capability register, decoded |
+| `model`, `serial number`, `firmware` | Identify Controller |
+| `controller:` and `namespace 1:` | namespace count, cache, largest transfer, size |
+| `mbr:` | the protective MBR (type `0xee`) |
+| `gpt:` | the header (both checksums are checked: `ok` or `WRONG`) and each partition: type GUID and its name, id, first and last LBA, attributes, name |
+| `sha256 of LBA 0 to 33` | the hash of the 34 blocks as read; it fixes what the disk held, and two runs on an unchanged disk give the same |
+| `blocks read: 34 of at most 34` | the cap, and what was used |
+| `controller reset:` | the driver's last act |
+| `status: complete` | or `STOPPED: <why>`, or `nothing written: <why>` |
+
+The serial number is the drive's own and the file is not anonymous.
+
+**Not verified, for want of the machine**: that this firmware's `SetVariable`
+and `ResetSystem` behave as under OVMF (the measuring stick's caveats above
+apply as they are); that the drive becomes ready and answers Identify when
+reached through the IOMMU unit 2 as K1/K2 set it up (QEMU's VT-d is not
+Intel's); that disabling the controller leaves it as Windows expects (it
+re-initializes it at boot; a power cut without a shutdown notification may
+add one to the drive's unsafe-shutdown count, which is not data); that a
+drive with 4 KiB blocks, metadata, or a GPT entry array past LBA 33 reports
+anything but what is printed here (tested on the host and under QEMU with 512
+bytes only); and BitLocker's reaction to a changed boot chain (the stick
+changes nothing on the disk, but Secure Boot off may make Windows ask for the
+recovery key).
+
+Tested under QEMU (OVMF, intel-iommu, a Windows-like GPT disk behind a
+`pcie-root-port`), each also run by CI:
+
+    python3 scripts/test-laptop-stick.py target/laptop/nacre-nvmereport-<rev>.img --nvme-report
+    ... --nvme-report --not-usb      # nothing written, drive not looked at
+    ... --nvme-report --no-iommu     # not handed out: shown, nothing saved or written
+
+The first checks the file's fields against the disk image (the hash included)
+and that the disk image is byte for byte what it was.

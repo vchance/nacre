@@ -69,9 +69,17 @@ pub trait DmaHost: Arch {
     }
     /// Whether the function at `address` may be handed out now, and its
     /// `quality` if so; else the status to answer (`INVALID` for no such
-    /// function, `NOT_PERMITTED` for one the rule refuses).
+    /// function, `NOT_PERMITTED` for one the rule refuses). It changes
+    /// nothing on the machine.
     fn pci_quality(_address: u32) -> Result<u64, u64> {
         Err(abi::status::INVALID)
+    }
+    /// Sets up what is in the path of the function at `address` before it
+    /// is handed out (a root port's isolation and forwarding), once the claim
+    /// is known to succeed but for this: `false` if it could not be, and the
+    /// function is not handed out. The default is a machine where nothing is.
+    fn pci_prepare(_address: u32) -> bool {
+        false
     }
     /// A program now holds the function: its memory BARs may be given out.
     /// A trusted one may master the bus from here on.

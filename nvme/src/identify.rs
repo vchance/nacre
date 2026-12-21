@@ -1,7 +1,7 @@
 //! The two Identify structures, as far as the driver reads them. The drive
 //! wrote them: nothing here is trusted further than it is checked.
 
-use crate::{MODEL_BYTES, SERIAL_BYTES};
+use crate::{FIRMWARE_BYTES, MODEL_BYTES, SERIAL_BYTES};
 
 /// Identify Controller.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -10,6 +10,8 @@ pub struct ControllerData {
     pub serial: [u8; SERIAL_BYTES],
     /// Model number, padded with spaces.
     pub model: [u8; MODEL_BYTES],
+    /// Firmware revision, padded with spaces.
+    pub firmware: [u8; FIRMWARE_BYTES],
     /// Maximum Data Transfer Size: a power of two of minimum pages, 0 for no
     /// limit.
     pub mdts: u8,
@@ -41,6 +43,7 @@ impl ControllerData {
         Some(ControllerData {
             serial: bytes[4..24].try_into().ok()?,
             model: bytes[24..64].try_into().ok()?,
+            firmware: bytes[64..72].try_into().ok()?,
             mdts: bytes[77],
             namespaces: u32::from_le_bytes(bytes[516..520].try_into().ok()?),
             volatile_cache: bytes[525] & 1 != 0,

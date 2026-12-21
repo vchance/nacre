@@ -279,6 +279,62 @@ pub struct Fault {
     pub read: bool,
 }
 
+/// The most buses a unit has context tables for: bus 0 and those behind root
+/// ports whose endpoint may be handed out (docs/design-nvme.md K2).
+pub const CONTEXTS: usize = 8;
+
+/// The context tables of a unit, by bus. A bus without one has no root
+/// entry, so every request from it is refused (9.1).
+#[derive(Clone, Copy, Debug)]
+pub struct Contexts {
+    tables: [(u8, u64); CONTEXTS],
+    count: usize,
+}
+
+impl Contexts {
+    pub const fn new() -> Contexts {
+        Contexts {
+            tables: [(0, 0); CONTEXTS],
+            count: 0,
+        }
+    }
+
+    /// Gives bus `bus` the context table `frame`, zeroed (every entry not
+    /// present), in the root table at `root`. Done before [`Unit::start`],
+    /// whose invalidations make the unit see it. `false`, with nothing
+    /// written, if the bus has one already or there is no room.
+    pub fn add(&mut self, m: &impl Memory, root: u64, bus: u8, frame: u64) -> bool {
+        if self.of(bus).is_some() || self.count == CONTEXTS || frame == 0 || frame % 4096 != 0 {
+            return false;
+        }
+        m.write(root, usize::from(bus) * 2, frame | 1);
+        self.tables[self.count] = (bus, frame);
+        self.count += 1;
+        true
+    }
+
+    /// No more buses can be given a table.
+    pub fn full(&self) -> bool {
+        self.count == CONTEXTS
+    }
+
+    /// The context table of bus `bus`, if it has one.
+    pub fn of(&self, bus: u8) -> Option<u64> {
+        self.tables[..self.count].iter().find(|&&(b, _)| b == bus).map(|&(_, frame)| frame)
+    }
+
+    /// Every bus with a table, and the table.
+    pub fn each(&self) -> impl Iterator<Item = (u8, u64)> + '_ {
+        self.tables[..self.count].iter().copied()
+    }
+}
+
+impl Default for Contexts {
+    fn default() -> Contexts {
+        Contexts::new()
+    }
+}
+
 /// The MSI address that names interrupt-table entry `index` (VT-d 5.1.6).
 /// The format bit is set and the subhandle is not, so the data register stays
 /// zero and the index is the handle in the address.

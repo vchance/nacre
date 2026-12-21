@@ -1,0 +1,317 @@
+//! The NVMe report stick, the kernel's part (`docs/design-nvme.md` N5,
+//! `docs/laptop-measurements.md`).
+//!
+//! The kernel runs the `nvme` driver in its report mode and nothing else. The
+//! driver prints lines that start with `nvr:`; the kernel keeps those, and the
+//! kernel's own lines about PCI functions and the IOMMU (its verdict on the
+//! drive), as they pass the console. When the programs have ended, the report
+//! is put in the firmware's variables (`varstore`) and the machine restarts;
+//! at the next boot, while the firmware still runs the machine, the firmware's
+//! own file system writes it as one file on the stick the kernel was loaded
+//! from (`usbfile`), and only if that is a USB device.
+//!
+//! **What it never does.** It writes nothing to any disk but that file. A
+//! kernel that was not loaded from USB stops at the entry point, before the
+//! drive is looked at. A report of a run that never touched the drive (it was
+//! not handed out) is shown on the screen and not saved. Whether it runs in
+//! the read-only driver build is `scripts/laptop-stick.py`'s to check, and the
+//! kernel refuses to be built with the write build.
+
+use core::ffi::c_void;
+use core::fmt::{self, Write};
+use core::sync::atomic::{AtomicBool, Ordering::{Acquire, Release}};
+
+use super::efi::BootServices;
+use super::{screen, timer, usbfile, varstore};
+use crate::arch::Console;
+use crate::raw_cell::RawCell;
+
+#[cfg(feature = "nvme-write")]
+compile_error!("the NVMe report stick is the read-only build: not with nvme-write");
+
+const REV: &str = match option_env!("NACRE_NVME_REPORT_REV") {
+    Some(rev) => rev,
+    None => "unknown",
+};
+
+const PREFIX: &[u8] = b"NacreNvme";
+const MAGIC: u32 = 0x5256_4e4e;
+/// The most of the drive's lines kept, the most of the kernel's, and a file.
+const DRIVE_MOST: usize = 8 * 1024;
+const VERDICT_MOST: usize = 3 * 1024;
+const FILE_MOST: usize = 12 * 1024;
+const CHUNKS: usize = FILE_MOST.div_ceil(varstore::CHUNK);
+const LINE_MOST: usize = 240;
+/// How long a page of the report stays on the screen.
+const PAGE_NS: u64 = 12_000_000_000;
+
+/// The lines kept as they pass the console.
+struct Kept {
+    line: [u8; LINE_MOST],
+    used: usize,
+    /// The rest of the current line is dropped.
+    long: bool,
+    drive: [u8; DRIVE_MOST],
+    drive_length: usize,
+    verdict: [u8; VERDICT_MOST],
+    verdict_length: usize,
+    cut: bool,
+}
+
+static KEPT: RawCell<Kept> = RawCell::new(Kept {
+    line: [0; LINE_MOST],
+    used: 0,
+    long: false,
+    drive: [0; DRIVE_MOST],
+    drive_length: 0,
+    verdict: [0; VERDICT_MOST],
+    verdict_length: 0,
+    cut: false,
+});
+static BUSY: AtomicBool = AtomicBool::new(false);
+
+fn contains(line: &[u8], word: &[u8]) -> bool {
+    line.windows(word.len()).any(|w| w == word)
+}
+
+fn keep(to: &mut [u8], length: &mut usize, line: &[u8], cut: &mut bool) {
+    let end = *length + line.len() + 1;
+    match to.get_mut(*length..end) {
+        Some(room) => {
+            room[..line.len()].copy_from_slice(line);
+            room[line.len()] = b'\n';
+            *length = end;
+        }
+        None => *cut = true,
+    }
+}
+
+/// Every byte the console writes, from any core. A byte that arrives while
+/// another core is in here is dropped, which can cost a line of the log and
+/// never blocks a core that is printing a fault.
+pub fn tee(byte: u8) {
+    if BUSY.swap(true, Acquire) {
+        return;
+    }
+    // SAFETY: `BUSY` is held.
+    let kept = unsafe { &mut *KEPT.get() };
+    match byte {
+        b'\r' => {}
+        b'\n' => {
+            let line = &kept.line[..kept.used];
+            if line.starts_with(b"nvr: ") {
+                keep(&mut kept.drive, &mut kept.drive_length, &line[5..], &mut kept.cut);
+            } else if contains(line, b"pci ") || contains(line, b"iommu") {
+                keep(&mut kept.verdict, &mut kept.verdict_length, line, &mut kept.cut);
+            }
+            kept.used = 0;
+            kept.long = false;
+        }
+        _ if kept.used < LINE_MOST => {
+            kept.line[kept.used] = byte;
+            kept.used += 1;
+        }
+        _ => kept.long = true,
+    }
+    BUSY.store(false, Release);
+}
+
+/// The file's text, with the line ends a Windows editor expects.
+struct Text<'a> {
+    bytes: &'a mut [u8],
+    length: usize,
+    cut: bool,
+}
+
+impl Write for Text<'_> {
+    fn write_str(&mut self, s: &str) -> fmt::Result {
+        for b in s.bytes() {
+            let pair = [b'\r', b];
+            let part = if b == b'\n' { &pair[..] } else { &pair[1..] };
+            match self.bytes.get_mut(self.length..self.length + part.len()) {
+                Some(to) if !self.cut => {
+                    to.copy_from_slice(part);
+                    self.length += part.len();
+                }
+                _ => self.cut = true,
+            }
+        }
+        Ok(())
+    }
+}
+
+fn text_of(bytes: &[u8]) -> &str {
+    core::str::from_utf8(bytes).unwrap_or("(not text)\n")
+}
+
+static FILE: RawCell<[u8; FILE_MOST]> = RawCell::new([0; FILE_MOST]);
+static BACK: RawCell<[u8; FILE_MOST]> = RawCell::new([0; FILE_MOST]);
+
+/// Shows `text` a screenful at a time, each page for `PAGE_NS` through `wait`,
+/// once. The last page stays up until `wait` returns for it too.
+fn show(text: &str, banner: fmt::Arguments<'_>, wait: &mut dyn FnMut(u64)) {
+    let (_, rows) = screen::cells();
+    let each = rows.saturating_sub(5).max(10);
+    let mut lines = text.lines().peekable();
+    while lines.peek().is_some() {
+        screen::clear();
+        for line in lines.by_ref().take(each) {
+            let _ = writeln!(Console, "{line}");
+        }
+        let _ = writeln!(Console, "\n{banner}");
+        wait(PAGE_NS);
+    }
+}
+
+/// Spins for `ns` of the kernel's clock.
+fn spin(ns: u64) {
+    let from = timer::now_ns();
+    while timer::now_ns().saturating_sub(from) < ns {
+        core::hint::spin_loop();
+    }
+}
+
+/// The report text from what was kept, and whether the drive was touched.
+fn compose(out: &mut Text<'_>) -> Result<bool, fmt::Error> {
+    // SAFETY: the programs have ended and the other cores have stopped; the
+    // console is this core's alone, and `tee` is only busy while it prints.
+    let kept = unsafe { &*KEPT.get() };
+    let drive = text_of(&kept.drive[..kept.drive_length]);
+    let verdict = text_of(&kept.verdict[..kept.verdict_length]);
+    let touched = drive.contains("controller reset:");
+    writeln!(out, "nacre NVMe read-only report, revision {REV}")?;
+    writeln!(
+        out,
+        "read-only: Identify, queue creation and Read of LBA 0 to 33 only; no Write, no Flush, no other command was sent to the drive."
+    )?;
+    writeln!(out, "the one thing written is this file, on the USB stick the kernel was loaded from.\n")?;
+    writeln!(out, "== the kernel's lines about PCI functions and the IOMMU ==")?;
+    out.write_str(verdict)?;
+    writeln!(out, "\n== the drive ==")?;
+    out.write_str(drive)?;
+    if kept.cut {
+        writeln!(out, "(CUT SHORT: some lines were more than the report holds)")?;
+    }
+    writeln!(out, "\nreport: end")?;
+    Ok(touched)
+}
+
+/// The last `status:` line of the drive's.
+fn status_of(text: &str) -> &str {
+    text.lines().rev().find(|l| l.contains("status:")).unwrap_or("no status line: the driver said nothing")
+}
+
+/// Once every program has ended and every other core has halted: saves the
+/// report for the next boot and restarts, or, if the drive was never touched,
+/// shows why and stops. In fact never returns.
+pub fn finish() {
+    // SAFETY: one core; no other reference is kept past the statement.
+    let file = unsafe { &mut *FILE.get() };
+    let mut out = Text { bytes: file, length: 0, cut: false };
+    let touched = compose(&mut out).unwrap_or(false);
+    let (length, cut) = (out.length, out.cut);
+    let file: &[u8] = &file[..length];
+    let text = text_of(file);
+    // The whole report once on the serial port, for a machine that has one.
+    let _ = writeln!(Console, "\n==== nvme report begins ====");
+    for line in text.lines() {
+        let _ = writeln!(Console, "{line}");
+    }
+    let _ = writeln!(Console, "==== nvme report ends ====");
+    if !touched {
+        // Nothing is saved and nothing is written.
+        let why = status_of(text);
+        loop {
+            show(
+                text,
+                format_args!("NOT WRITTEN: the drive was not touched, so there is nothing to write. {why}"),
+                &mut spin,
+            );
+        }
+    }
+    // SAFETY: one core; only here.
+    let back = unsafe { &mut *BACK.get() };
+    match varstore::save(PREFIX, MAGIC, file, CHUNKS, back) {
+        Ok(()) if !cut => {
+            let _ = writeln!(Console, "nvme report: SAVED in firmware memory; restarting after the pages");
+            show(
+                text,
+                format_args!("SAVED in firmware memory. The machine restarts by itself: boot this stick again, and it writes the file."),
+                &mut spin,
+            );
+            varstore::restart()
+        }
+        saved => {
+            let why = saved.err().unwrap_or("the report was cut short");
+            let _ = writeln!(Console, "nvme report: NOT SAVED ({why})");
+            loop {
+                show(text, format_args!("NOT SAVED: photograph every page; they repeat. Hold the power button to stop."), &mut spin);
+            }
+        }
+    }
+}
+
+/// From the entry point, before boot services end. A kernel that was not
+/// loaded from a USB device stops here, without a word to any disk. If the
+/// last boot left a report, writes it to the stick and stops. Otherwise
+/// returns, and the kernel goes on to run the driver.
+///
+/// # Safety
+/// `image`, `services` and `table` must be the firmware's, with boot services
+/// live.
+pub(in crate::arch::x86_64) unsafe fn at_boot<T>(image: *mut c_void, services: *mut BootServices, table: *mut T) {
+    // SAFETY: the caller's promise.
+    let usb = unsafe { usbfile::usb_device(image, services) };
+    if let Err(why) = usb {
+        screen::clear();
+        loop {
+            let _ = writeln!(
+                Console,
+                "nacre NVMe report: NOT RUN: {why}.\nThe drive was not looked at and nothing was written. Hold the power button, then boot the stick from USB."
+            );
+            // SAFETY: boot services are live.
+            unsafe { ((*services).stall)(20_000_000) };
+        }
+    }
+    varstore::use_runtime(table as usize);
+    // SAFETY: one core, and only here.
+    let file = unsafe { &mut *FILE.get() };
+    let Some(length) = varstore::load(PREFIX, MAGIC, file, 1) else {
+        return;
+    };
+    let text = text_of(&file[..length]);
+    screen::clear();
+    let _ = writeln!(Console, "nvme report of revision {REV} is waiting: writing it to this stick");
+    let mut path = [0u16; 40];
+    // SAFETY: the caller's promise.
+    let written = unsafe { usbfile::write_file(image, services, b"NVMEREPORT-", REV, &file[..length], &mut path) };
+    let mut wait = |ns: u64| {
+        // SAFETY: boot services are live.
+        unsafe { ((*services).stall)((ns / 1000) as usize) };
+    };
+    match written {
+        Ok(()) => {
+            varstore::forget(PREFIX, CHUNKS);
+            loop {
+                show(
+                    text,
+                    format_args!("written: {} ({length} bytes). Hold the power button, then take the stick out.", Name(&path)),
+                    &mut wait,
+                );
+            }
+        }
+        Err(why) => loop {
+            let _ = writeln!(Console, "NOT written: {why}.");
+            show(text, format_args!("NOT written: the stick could not take the file. Photograph every page; they repeat."), &mut wait);
+        },
+    }
+}
+
+/// The name the file was given, as the firmware has it.
+struct Name<'a>(&'a [u16; 40]);
+
+impl fmt::Display for Name<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0.iter().take_while(|&&u| u != 0).try_for_each(|&u| f.write_char(u as u8 as char))
+    }
+}

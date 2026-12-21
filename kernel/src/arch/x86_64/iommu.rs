@@ -15,8 +15,11 @@
 //!    is handed out.
 //! 3. The `DMAR` table. For each unit that can be driven (`Caps::usable`,
 //!    registers below 4 GiB, **no device under it that firmware reserved
-//!    memory for**): a root table whose one context table (bus 0) is empty,
-//!    so that every device under the unit is blocked, then translation on.
+//!    memory for**): a root table whose context tables are empty, so that
+//!    every device under the unit is blocked, then translation on. Bus 0 has
+//!    one, and so does each bus behind a root port whose endpoint the rule
+//!    may hand out under that unit (`rule::context_buses`); the others have
+//!    no root entry.
 //!    A unit with a reserved-memory device under it is left exactly as
 //!    firmware set it: blocking such a device can take the screen or the
 //!    keyboard away (section 12).
@@ -39,8 +42,8 @@ use core::sync::atomic::{AtomicBool, AtomicU8};
 
 use iommu::config::Config;
 use iommu::dmar::{Cover, Dmar, UNITS};
-use iommu::rule::{self, Machine, Verdict};
-use iommu::vtd::{self, Caps, Interrupt, Memory, Registers};
+use iommu::rule::{self, Machine, Port, Tree, Verdict};
+use iommu::vtd::{self, CONTEXTS, Caps, Contexts, Interrupt, Memory, Registers};
 use nacre_core::arch::Arch;
 use nacre_core::dma::{Counts, DmaHost, Function, SPACES, quality};
 use nacre_core::sync::SpinLock;
@@ -159,7 +162,8 @@ impl ConfigWrite for Space {
     fn write(&mut self, at: Address, offset: u16, value: u32) {
         if let Some(register) = self.register(at, offset) {
             // SAFETY: as in `read`. Only a function being handed out or
-            // taken back is written (`claimed`, `set_command`).
+            // taken back, and the root port above one being handed out, are
+            // written (`claimed`, `set_command`, `prepare_port`).
             unsafe { (register as *mut u32).write_volatile(value) };
         }
     }
@@ -169,8 +173,9 @@ impl ConfigWrite for Space {
 #[derive(Clone, Copy)]
 struct Found {
     function: pci::Function,
-    /// Its device has no other function.
-    alone: bool,
+    /// For a bridge: what the rule read of it at boot (`rule::port`), and
+    /// whether `prepare_port` set it up or it refused.
+    port: Port,
     /// Memory BARs: physical base and pages, measured when it is handed out.
     bars: [(u64, u64); 6],
     /// The same measurement, taken before the claim so a virtio region can
@@ -190,9 +195,9 @@ struct Driven {
     registers: usize,
     unit: vtd::Unit,
     segment: u16,
-    /// The context table of bus 0, the only bus whose functions are handed
-    /// out.
-    context: u64,
+    /// The context tables: bus 0's, and those of the buses behind root
+    /// ports whose endpoints may be handed out under this unit.
+    contexts: Contexts,
     /// The interrupt table, or 0 if interrupts are not remapped here.
     table: u64,
 }
@@ -286,6 +291,22 @@ fn bridge_of(functions: &[Option<Found>; FUNCTIONS], at: Address) -> Option<(u8,
     })
 }
 
+impl Tree for State {
+    fn functions(&self) -> impl Iterator<Item = pci::Function> + '_ {
+        self.functions.iter().flatten().map(|found| found.function)
+    }
+    fn complete(&self) -> bool {
+        self.more == 0
+    }
+    fn port(&self, at: Address) -> Port {
+        self.functions
+            .iter()
+            .flatten()
+            .find(|found| found.function.address == at)
+            .map_or(Port::default(), |found| found.port)
+    }
+}
+
 impl State {
     fn index(&self, address: u32) -> Option<usize> {
         self.functions
@@ -307,8 +328,59 @@ impl State {
             None if self.unreadable => Machine::Unreadable,
             None => Machine::None,
         };
-        let bridge = |at| bridge_of(&self.functions, at);
-        rule::verdict(&found.function, found.alone, machine, &self.config, &bridge)
+        match rule::verdict(&found.function, machine, &self.config, self) {
+            // A bus with no context table at the unit: its requests are
+            // refused whatever is attached, so it is not handed out.
+            Verdict::Confined { unit, .. }
+                if self.units[unit]
+                    .as_ref()
+                    .is_none_or(|driven| driven.contexts.of(found.function.address.bus()).is_none()) =>
+            {
+                Verdict::Refused(rule::Reason::NotDriven)
+            }
+            verdict => verdict,
+        }
+    }
+
+    /// Before `endpoint`, behind the root port at `port`, is handed out: the
+    /// port and the endpoint checked against what the boot walk read, then
+    /// ACS isolation and forwarding on in the port (`rule::isolate`), at
+    /// every claim. A port that changed or does not take the settings is
+    /// marked, and nothing behind it is handed out this boot.
+    fn prepare_port(&mut self, port: Address, endpoint: &pci::Function) -> bool {
+        self.check_port(port, |space, found, facts| rule::isolate(space, &found.function, endpoint, facts))
+    }
+
+    /// Before `endpoint`, behind the root port at `port`, is attached: the
+    /// port was set up (`prepare_port`), and it and the endpoint still read
+    /// as then (`rule::unchanged`). Else the port is marked as in
+    /// `prepare_port`.
+    fn port_unchanged(&mut self, port: Address, endpoint: &pci::Function) -> bool {
+        self.check_port(port, |space, found, facts| {
+            facts.isolated && rule::unchanged(space, &found.function, endpoint, facts)
+        })
+    }
+
+    /// Runs `check` on the port at `port` and what is known of it, unless it
+    /// is marked refused; marks it refused if `check` says `false`.
+    fn check_port(&mut self, port: Address, check: impl FnOnce(&mut Space, &Found, &mut Port) -> bool) -> bool {
+        let Some(index) = self.functions.iter().position(|f| f.is_some_and(|f| f.function.address == port)) else {
+            return false;
+        };
+        let found = self.functions[index].expect("found");
+        if found.port.refused {
+            return false;
+        }
+        let Some(mut space) = self.ecam else {
+            return false;
+        };
+        let mut facts = found.port;
+        let took = check(&mut space, &found, &mut facts);
+        facts.refused = !took;
+        if let Some(found) = self.functions[index].as_mut() {
+            found.port = facts;
+        }
+        took
     }
 
     /// The `quality` bits of a function, with why it is not handed out.
@@ -352,20 +424,22 @@ impl State {
                 match found {
                     Some(found) => {
                         found.faults += 1;
-                        if found.faults >= STORM && !found.quiet && found.function.address.bus() == 0 {
+                        if found.faults >= STORM && !found.quiet {
                             found.quiet = true;
                             if let Some(free) = storming.iter_mut().find(|s| s.is_none()) {
-                                *free = Some(fault.source as u8);
+                                *free = Some(fault.source);
                             }
                         }
                     }
                     None => *unattributed += 1,
                 }
             });
-            for function in storming.into_iter().flatten() {
-                // If the unit does not take it, the flood brake below still
-                // ends the interrupts.
-                let _ = driven.unit.quiet(&registers, &Frames, driven.context, function);
+            for source in storming.into_iter().flatten() {
+                // If the unit does not take it, or the bus has no context
+                // table, the flood brake below still ends the interrupts.
+                if let Some(context) = driven.contexts.of((source >> 8) as u8) {
+                    let _ = driven.unit.quiet(&registers, &Frames, context, source as u8);
+                }
             }
         }
         let total = *unattributed + functions.iter().flatten().map(|found| found.faults).sum::<u64>();
@@ -397,8 +471,9 @@ enum Left {
     Failed(vtd::Failure),
 }
 
-/// Takes unit `n` of `dmar` over, with every device under it blocked.
-fn start_unit(dmar: &Dmar, n: usize, reserved: bool, first: bool) -> Result<Driven, Left> {
+/// Takes unit `n` of `dmar` over, with every device under it blocked. Bus 0
+/// and the buses in `buses` get a context table.
+fn start_unit(dmar: &Dmar, n: usize, reserved: bool, first: bool, buses: &[u8]) -> Result<Driven, Left> {
     let described = dmar.units()[n];
     if described.base.checked_add(4096).is_none_or(|end| end > FOUR_GIB) {
         return Err(Left::Address);
@@ -419,17 +494,29 @@ fn start_unit(dmar: &Dmar, n: usize, reserved: bool, first: bool) -> Result<Driv
     }
     let mut unit = vtd::Unit::new(caps);
     let root = frame().ok_or(Left::Memory)?;
-    let context = frame().ok_or(Left::Memory)?;
+    let mut contexts = Contexts::new();
+    for &bus in [0].iter().chain(buses) {
+        if contexts.of(bus).is_some() {
+            continue;
+        }
+        if contexts.full() {
+            // That bus stays without a root entry, and its endpoint is
+            // refused (`State::verdict`).
+            let _ = writeln!(Console, "iommu: unit {n}: no room for a context table for bus {bus:#04x}");
+            continue;
+        }
+        let context = frame().ok_or(Left::Memory)?;
+        contexts.add(&Frames, root, bus, context);
+        Frames.flush(context);
+    }
     let queue = if caps.queued() {
         Some((frame().ok_or(Left::Memory)?, frame().ok_or(Left::Memory)?))
     } else {
         None
     };
-    // Bus 0 has a context table, with no entry present; no other bus has
-    // one. Either way a request is refused (9.1, 9.3).
-    Frames.write(root, 0, context | 1);
+    // The context tables have no entry present, and the other buses have no
+    // root entry. Either way a request is refused (9.1, 9.3).
     Frames.flush(root);
-    Frames.flush(context);
     if !caps.coherent() {
         FLUSH.store(true, Relaxed);
     }
@@ -447,7 +534,7 @@ fn start_unit(dmar: &Dmar, n: usize, reserved: bool, first: bool) -> Result<Driv
         registers,
         unit,
         segment: described.segment,
-        context,
+        contexts,
         table: 0,
     })
 }
@@ -485,9 +572,10 @@ pub fn init() {
         if let Some(space) = ecam {
             pci::enumerate(&space, &space.0, |function| {
                 if count < FUNCTIONS {
+                    let port = rule::port(&space, &function);
                     state.functions[count] = Some(Found {
                         function,
-                        alone: false,
+                        port,
                         bars: [(0, 0); 6],
                         probed: false,
                         probe: [(0, 0); 6],
@@ -503,17 +591,6 @@ pub fn init() {
             });
         }
         state.more = more;
-        for i in 0..count {
-            let at = state.functions[i].expect("counted").function.address;
-            let others = state.functions.iter().flatten().filter(|other| {
-                let other = other.function.address;
-                (other.segment(), other.bus(), other.device()) == (at.segment(), at.bus(), at.device())
-            });
-            let alone = at.function() == 0 && others.count() == 1;
-            if let Some(found) = state.functions[i].as_mut() {
-                found.alone = alone;
-            }
-        }
         let found = state.functions.iter().flatten().filter_map(|found| match found.function.header {
             Header::Bridge { secondary, subordinate } => {
                 Some((found.function.address, secondary, subordinate))
@@ -524,8 +601,17 @@ pub fn init() {
             *slot = Some(bridge);
         }
     }
-    // A bridge that is not remembered leads nowhere, which leaves what is
-    // behind it out: on the side of handing out less.
+    // Only `reserving_units` follows these. A bridge that is not remembered
+    // (past `BRIDGES`) leads nowhere, which is not on the side of handing
+    // out less: a reserved region whose path runs through it names no
+    // device, and every unit of the segment is left alone, but a unit whose
+    // scope names it as a bridge then covers nothing behind it, so a device
+    // there with reserved memory counts under the `INCLUDE_PCI_ALL` unit
+    // instead. That unit is left alone and the one that translates the
+    // device may be driven, which blocks the DMA firmware reserved the memory
+    // for. The hand-out rule does not use this list: it follows the bridges
+    // the state keeps (`rule::bridge`), and refuses what is behind a bridge
+    // when the state did not keep every function. The laptop has 5 bridges.
     let bridge = |at: Address| {
         bridges
             .iter()
@@ -549,9 +635,31 @@ pub fn init() {
         // The units with a device under them that firmware reserved memory
         // for are left alone.
         let reserved = dmar.reserving_units(&bridge);
+        // The buses behind root ports each unit needs a context table for.
+        let mut buses = [([0u8; CONTEXTS], 0usize); UNITS];
+        {
+            let state = STATE.lock();
+            for (n, (list, used)) in buses.iter_mut().enumerate().take(dmar.units().len()) {
+                rule::context_buses(dmar, &config, &*state, n, |bus| {
+                    if let Some(slot) = list.get_mut(*used) {
+                        *slot = bus;
+                    }
+                    // Counted past the room, so that `start_unit` says so.
+                    *used += 1;
+                });
+            }
+        }
         let mut first = true;
         for n in 0..dmar.units().len() {
-            match start_unit(dmar, n, reserved[n], first) {
+            let (list, used) = &buses[n];
+            if *used >= CONTEXTS {
+                let _ = writeln!(
+                    Console,
+                    "iommu: unit {n}: {used} buses behind root ports, context tables for {}",
+                    CONTEXTS - 1
+                );
+            }
+            match start_unit(dmar, n, reserved[n], first, &list[..(*used).min(CONTEXTS)]) {
                 Ok(driven) => {
                     first = false;
                     let caps = driven.unit.caps;
@@ -686,19 +794,36 @@ pub fn init() {
     state.remapping = remapping;
     state.apics = apics;
     // What the rule says of each function, for the log, without the lock.
-    let mut marks = [(0u32, 0u64); FUNCTIONS];
+    let mut marks = [(0u32, 0u64, false); FUNCTIONS];
     for (mark, found) in marks.iter_mut().zip(state.functions.iter().flatten()) {
-        *mark = (encode(found.function.address), state.mark(found));
+        let endpoint = matches!(found.function.header, Header::Endpoint { .. });
+        *mark = (encode(found.function.address), state.mark(found), endpoint && found.function.parent.is_some());
     }
     drop(state);
     let handed = |mark: u64| mark & (quality::CONFINED | quality::TRUSTED) != 0;
     let _ = writeln!(
         Console,
         "pci: {count} functions, {} may be handed out{}",
-        marks[..count].iter().filter(|(_, mark)| handed(*mark)).count(),
+        marks[..count].iter().filter(|(_, mark, _)| handed(*mark)).count(),
         if more != 0 { " (more were found than are kept)" } else { "" }
     );
-    for &(address, _) in marks[..count].iter().filter(|(_, mark)| mark & quality::TRUSTED != 0) {
+    // What becomes of each endpoint behind a bridge (docs/design-nvme.md K1).
+    for &(address, mark, _) in marks[..count].iter().filter(|(_, _, behind)| *behind) {
+        let _ = write!(
+            Console,
+            "pci {:04x}:{:02x}:{:02x}.{}: behind a bridge: ",
+            address >> 16,
+            address >> 8 & 0xff,
+            address >> 3 & 0x1f,
+            address & 7
+        );
+        let _ = if handed(mark) {
+            writeln!(Console, "may be handed out")
+        } else {
+            writeln!(Console, "not handed out (reason {})", mark >> quality::REASON_SHIFT)
+        };
+    }
+    for &(address, ..) in marks[..count].iter().filter(|(_, mark, _)| mark & quality::TRUSTED != 0) {
         let _ = writeln!(
             Console,
             "pci {:04x}:{:02x}:{:02x}.{}: TRUSTED by the boot option: no IOMMU confines it",
@@ -1072,12 +1197,26 @@ impl DmaHost for Hw {
     fn pci_quality(address: u32) -> Result<u64, u64> {
         let state = STATE.lock();
         let index = state.index(address).ok_or(abi::status::INVALID)?;
-        let found = state.functions[index].as_ref().expect("found");
-        let mark = state.mark(found);
+        let found = state.functions[index].expect("found");
+        let mark = state.mark(&found);
         if found.spent || mark & (quality::CONFINED | quality::TRUSTED) == 0 {
             return Err(abi::status::NOT_PERMITTED);
         }
         Ok(mark & (quality::CONFINED | quality::WEAKER | quality::TRUSTED))
+    }
+
+    fn pci_prepare(address: u32) -> bool {
+        let mut state = STATE.lock();
+        let Some(index) = state.index(address) else {
+            return false;
+        };
+        let found = state.functions[index].expect("found");
+        if found.spent || state.mark(&found) & (quality::CONFINED | quality::TRUSTED) == 0 {
+            return false;
+        }
+        // The rule let it out from behind a root port: the port isolates it
+        // and forwards for it before it is handed out, or it is not.
+        found.function.parent.is_none_or(|port| state.prepare_port(port, &found.function))
     }
 
     fn pci_claimed(address: u32) {
@@ -1156,17 +1295,28 @@ impl DmaHost for Hw {
         let Verdict::Confined { unit, .. } = state.verdict(&found) else {
             return false;
         };
-        if at.bus() != 0 || usize::from(domain) > SPACES {
+        if usize::from(domain) > SPACES {
+            return false;
+        }
+        // Behind a root port: the port and the function are still as the
+        // rule judged them, and the port as the claim set it up.
+        if let Some(port) = found.function.parent
+            && !state.port_unchanged(port, &found.function)
+        {
             return false;
         }
         let levels = LEVELS.load(Relaxed);
         let Some(driven) = state.units[unit].as_mut() else {
             return false;
         };
+        // Its bus's context table; `verdict` refuses a function with none.
+        let Some(context) = driven.contexts.of(at.bus()) else {
+            return false;
+        };
         let function = at.requester_id() as u8;
         let attached = driven
             .unit
-            .attach(&Mmio(driven.registers), &Frames, driven.context, function, domain, tables as u64, levels)
+            .attach(&Mmio(driven.registers), &Frames, context, function, domain, tables as u64, levels)
             .is_ok();
         if attached {
             state.domains[usize::from(domain)] = Some(unit as u8);
@@ -1190,10 +1340,13 @@ impl DmaHost for Hw {
         let Some(driven) = state.units[usize::from(unit)].as_mut() else {
             return false;
         };
+        let Some(context) = driven.contexts.of(at.bus()) else {
+            return false;
+        };
         let function = at.requester_id() as u8;
         let detached = driven
             .unit
-            .detach(&Mmio(driven.registers), &Frames, driven.context, function, domain)
+            .detach(&Mmio(driven.registers), &Frames, context, function, domain)
             .is_ok();
         if detached {
             state.domains[usize::from(domain)] = None;
