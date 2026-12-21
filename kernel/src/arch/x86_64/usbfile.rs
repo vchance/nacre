@@ -84,6 +84,26 @@ unsafe fn over_usb(services: *mut BootServices, device: *mut c_void) -> bool {
     }
 }
 
+/// The device this image was loaded from, if it is reached over USB.
+///
+/// # Safety
+/// `image` and `services` must be the firmware's, with boot services live.
+pub unsafe fn usb_device(image: *mut c_void, services: *mut BootServices) -> Result<*mut c_void, &'static str> {
+    // SAFETY: each call is made as the UEFI specification gives it, and each
+    // pointer is used only after its call succeeded and gave one.
+    unsafe {
+        let mut loaded: *mut c_void = core::ptr::null_mut();
+        if ((*services).handle_protocol)(image, &LOADED_IMAGE, &mut loaded) != 0 || loaded.is_null() {
+            return Err("the firmware does not say where this was loaded from");
+        }
+        let device = (*loaded.cast::<LoadedImage>()).device;
+        if device.is_null() || !over_usb(services, device) {
+            return Err("this was not loaded from a USB device, and nothing else is written");
+        }
+        Ok(device)
+    }
+}
+
 /// Writes `text` to a new file `<prefix><rev>.TXT` (or `-2`, `-3`, ...) in the
 /// root of the volume the image was loaded from, and reads it back. `path` is
 /// left holding the name.
@@ -98,17 +118,11 @@ pub unsafe fn write_file(
     text: &[u8],
     path: &mut [u16; 40],
 ) -> Result<(), &'static str> {
-    // SAFETY: each call is made as the UEFI specification gives it, and each
-    // pointer is used only after its call succeeded and gave one.
+    // SAFETY: the caller's promise, and each call below is made as the UEFI
+    // specification gives it, each pointer used only after its call succeeded
+    // and gave one.
     unsafe {
-        let mut loaded: *mut c_void = core::ptr::null_mut();
-        if ((*services).handle_protocol)(image, &LOADED_IMAGE, &mut loaded) != 0 || loaded.is_null() {
-            return Err("the firmware does not say where this was loaded from");
-        }
-        let device = (*loaded.cast::<LoadedImage>()).device;
-        if device.is_null() || !over_usb(services, device) {
-            return Err("this was not loaded from a USB device, and nothing else is written");
-        }
+        let device = usb_device(image, services)?;
         let mut system: *mut c_void = core::ptr::null_mut();
         if ((*services).handle_protocol)(device, &SIMPLE_FILE_SYSTEM, &mut system) != 0 || system.is_null() {
             return Err("no file system on the stick");

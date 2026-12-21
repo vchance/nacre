@@ -6,11 +6,19 @@ machine restarts, the second boot writes it to the stick, and the file parses.
 Usage: test-laptop-stick.py IMAGE [--cores N] [--threads T] [--not-usb]
                             [--memory SIZE] [--screendump FILE]
                             [--kvm] [--max-call-cycles N]
-                            [--hardware-report]
+                            [--hardware-report] [--nvme-report [--no-iommu]]
 
 --hardware-report takes the stick of `laptop-stick.py --hardware-report`
 instead: one boot, on a machine with an IOMMU and an NVMe drive behind a root
 port, whose report is on the stick and whose drive is not written.
+
+--nvme-report takes the stick of `laptop-stick.py --nvme-report`: the same machine, a
+Windows-like GPT on the drive, two boots of the stick (the first saves the report
+for the second, which writes the file), the file's fields checked against the
+disk image, and the disk image compared byte for byte afterwards. With --not-usb
+the stick is booted from a SATA disk: it must say so, write nothing and not look
+at the drive. With --no-iommu the drive cannot be confined, so it is not handed
+out: the report is shown and nothing is saved or written.
 
 --not-usb boots the image from a SATA disk, where it must write no file.
 The guest has N*T processors, never more than the host has. In a guest the
@@ -143,7 +151,7 @@ class Machine:
             ["-device", "qemu-xhci", "-device", "usb-storage,drive=stick,removable=on"]
         smp = f"{args.cores * args.threads},sockets=1,cores={args.cores},threads={args.threads}"
         machine = "q35"
-        if args.hardware_report:
+        if args.hardware_report or args.nvme_report:
             # KVM remaps interrupts only with the split irqchip.
             machine += ",kernel-irqchip=split" if args.kvm else ""
             self.drive = os.path.join(work, "nvme.img")
@@ -152,7 +160,8 @@ class Machine:
                 f.write(self.before)
             # The stick is booted, not whatever is on the drive.
             disk[-1] += ",bootindex=0"
-            disk += ["-device", "intel-iommu,intremap=on", "-device", "pcie-root-port,id=rp0,chassis=1",
+            disk += ([] if args.no_iommu else ["-device", "intel-iommu,intremap=on"]) + [
+                     "-device", "pcie-root-port,id=rp0,chassis=1",
                      "-drive", f"if=none,id=disk,format=raw,file={self.drive}",
                      "-device", "nvme,serial=NACRE-QEMU-0001,drive=disk,bus=rp0"]
         self.process = subprocess.Popen(
@@ -251,6 +260,81 @@ def hardware_report(work, image, args):
     return problems + [f"missing {line!r}" for line in wanted if line not in text]
 
 
+def nvme_report(work, image, args):
+    """The problems with what the NVMe report stick did, and wrote."""
+    import hashlib
+    machine = Machine(work, image, args)
+    try:
+        if args.not_usb:
+            machine.wait("nacre NVMe report: NOT RUN: this was not loaded from a USB device", args.timeout)
+            time.sleep(3)
+        elif args.no_iommu:
+            machine.wait("==== nvme report ends ====", args.timeout)
+            time.sleep(15)
+        else:
+            machine.wait("nvme report: SAVED in firmware memory", args.timeout)
+            machine.wait("Hold the power button", 300)
+        time.sleep(1)
+    finally:
+        machine.stop()
+        print(f"log: {machine.log}")
+    log = machine.text()
+    with open(machine.drive, "rb") as f:
+        problems = [] if f.read() == machine.before else ["THE NVMe DRIVE CHANGED"]
+    files = {n: c for n, c in files_in_root(image).items() if n.startswith("NVMEREPORT-")}
+    if args.not_usb or args.no_iommu:
+        problems += [f"files written: {list(files)}"] if files else []
+        if args.not_usb and ("hello from nacre" in log or "nvr:" in log):
+            problems.append("the kernel went on past the entry point")
+        if args.no_iommu:
+            problems += [f"missing {w!r} in the log" for w in
+                         ("nvr: status: nothing written", "NOT WRITTEN: the drive was not touched")
+                         if w not in log]
+            if "SAVED" in log or "controller reset" in log:
+                problems.append("a report of an untouched drive was saved, or the drive was reset")
+        return problems
+    if len(files) != 1:
+        return problems + [f"expected one report on the stick, found {list(files)}"]
+    (name, content), = files.items()
+    text = content.decode("ascii")
+    print(f"on the stick: {name}, {len(content)} bytes\n{text}")
+    before = machine.before
+    wanted = (
+        "nacre NVMe read-only report, revision",
+        "no Write, no Flush, no other command was sent to the drive",
+        "driver build: read-only (no Write command exists in this build)",
+        "pci 0000:01:00.0: behind a bridge: may be handed out",
+        "[kernel] pci 0000:01:00.0: handed out, confined",
+        "model: QEMU NVMe Ctrl",
+        "serial number: NACRE-QEMU-0001",
+        "firmware: ",
+        "controller version 1.4.0",
+        f"namespace 1: {len(before) // 512} blocks of 512 bytes",
+        "mbr: entry 1 type 0xee (GPT protective)",
+        "header CRC ok",
+        "entries CRC ok",
+        "(EFI system partition)",
+        "(Microsoft reserved)",
+        "(Windows basic data)",
+        "(Windows recovery)",
+        'name "EFI system partition"',
+        'name "Basic data"',
+        'name "nacre"',
+        'name "Recovery"',
+        "found: mbr true, gpt true, 5 partitions",
+        f"sha256 of LBA 0 to 33 (34 blocks, {34 * 512} bytes): {hashlib.sha256(before[:34 * 512]).hexdigest()}",
+        "blocks read: 34 of at most 34",
+        "controller reset: done",
+        "status: complete",
+        "report: end",
+    )
+    problems += [f"missing {line!r}" for line in wanted if line not in text]
+    for forbidden in ("controller reset: FAILED", "STOPPED", "WRONG"):
+        if forbidden in text:
+            problems.append(f"the report says {forbidden!r}")
+    return problems
+
+
 def check_cost(text, ceiling):
     found = re.search(r"^program: cycles of a VERSION call +(\d+) ", text, re.MULTILINE)
     if not found:
@@ -272,14 +356,16 @@ def main():
     parser.add_argument("--kvm", action="store_true")
     parser.add_argument("--max-call-cycles", type=int)
     parser.add_argument("--hardware-report", action="store_true")
+    parser.add_argument("--nvme-report", action="store_true")
+    parser.add_argument("--no-iommu", action="store_true")
     args = parser.parse_args()
     if args.cores * args.threads > os.cpu_count():
         sys.exit("more guest processors than the host has")
     work = tempfile.mkdtemp(prefix="nacre-stick-")
     image = os.path.join(work, "stick.img")
-    if args.hardware_report:
+    if args.hardware_report or args.nvme_report:
         shutil.copy(args.image, image)
-        problems = hardware_report(work, image, args)
+        problems = (nvme_report if args.nvme_report else hardware_report)(work, image, args)
         for problem in problems:
             print("WRONG:", problem)
         print("ok" if not problems else "failed")

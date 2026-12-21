@@ -17,6 +17,7 @@ mod controller;
 pub mod gate;
 mod identify;
 mod prp;
+pub mod report;
 
 #[cfg(test)]
 mod fake;
@@ -28,5 +29,7 @@ pub use prp::{prps, Prps};
 
 /// Bytes of a serial number in Identify Controller.
 pub const SERIAL_BYTES: usize = 20;
+/// Bytes of the firmware revision in Identify Controller.
+pub const FIRMWARE_BYTES: usize = 8;
 /// Bytes of a model number in Identify Controller.
 pub const MODEL_BYTES: usize = 40;

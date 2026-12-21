@@ -189,7 +189,7 @@ jobs:
             cargo clippy -p kernel --target "$target" -- -A clippy::all -D clippy::undocumented_unsafe_blocks
             cargo clippy -p kernel --features shell --target "$target" -- -A clippy::all -D clippy::undocumented_unsafe_blocks
           done
-          for feature in block nvme-write bench hw-report; do
+          for feature in block nvme-write bench hw-report nvme-report; do
             cargo clippy -p kernel --features "$feature" --target x86_64-unknown-uefi -- -A clippy::all -D clippy::undocumented_unsafe_blocks
           done
       - name: Programs, both targets
@@ -354,6 +354,33 @@ jobs:
           image=target/laptop/nacre-hwreport-$(git rev-parse --short HEAD).img
           python3 scripts/test-laptop-stick.py "$image" --hardware-report --cores 2 --threads 1 --memory 1G
           python3 scripts/test-laptop-stick.py "$image" --hardware-report --cores 2 --threads 1 --memory 1G --not-usb
+
+  # docs/design-nvme.md N5: the read-only NVMe report stick under OVMF, with a
+  # Windows-like disk behind a root port whose every byte must stay as it is.
+  nvme-report:
+    name: The NVMe report stick (read-only)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # laptop-stick.py reads the history.
+          fetch-depth: 0
+      - uses: Swatinem/rust-cache@v2
+        with:
+          cache-bin: false
+      - name: QEMU and OVMF
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -qy qemu-system-x86 ovmf
+      - name: build the report stick
+        run: python3 scripts/laptop-stick.py --nvme-report HEAD
+      - name: boot it: from USB, not from USB, and a drive that is not handed out
+        run: |
+          image=target/laptop/nacre-nvmereport-$(git rev-parse --short HEAD).img
+          python3 scripts/test-laptop-stick.py "$image" --nvme-report --cores 2 --threads 1 --memory 1G
+          python3 scripts/test-laptop-stick.py "$image" --nvme-report --cores 2 --threads 1 --memory 1G --not-usb
+          python3 scripts/test-laptop-stick.py "$image" --nvme-report --cores 2 --threads 1 --memory 1G --no-iommu
 
   # docs/design-files-on-disk.md section 6: a pool written in one boot is read
   # in the next, foreign partitions are left as they are, and QEMU is killed
