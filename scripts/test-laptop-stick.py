@@ -127,6 +127,20 @@ def check_report(text, cores, threads):
     return problems
 
 
+def direct_io_works(directory):
+    """Whether files in `directory` can be opened with O_DIRECT (not tmpfs)."""
+    try:
+        os.close(os.open(os.path.join(directory, "direct-probe"), os.O_CREAT | os.O_WRONLY | os.O_DIRECT))
+        return True
+    except (OSError, AttributeError):
+        return False
+    finally:
+        try:
+            os.unlink(os.path.join(directory, "direct-probe"))
+        except OSError:
+            pass
+
+
 class NotLoaded(Exception):
     """The firmware did not load the image, so nothing of it ran."""
 
@@ -141,6 +155,16 @@ class Machine:
         monitor = os.path.join(work, "monitor")
         disk = ["-device", "ide-hd,drive=stick"] if args.not_usb else \
             ["-device", "qemu-xhci", "-device", "usb-storage,drive=stick,removable=on"]
+        stick = f"if=none,id=stick,format=raw,file={image}"
+        if args.kvm and direct_io_works(work):
+            # The firmware polls the USB controller flat out, and under KVM on the
+            # hosted runners (nested virtualisation) the controller's answer then
+            # waits on a hop from QEMU's block thread pool back to its main
+            # thread: a read that ought to take microseconds takes a tenth of a
+            # second, and about half the boots never got the kernel off the
+            # stick ("BdsDxe: failed to load ... Not Found", or no message
+            # for minutes). Linux AIO has no such hop: 12 of 12 probe boots loaded, against 4 of 12.
+            stick += ",cache.direct=on,aio=native"
         smp = f"{args.cores * args.threads},sockets=1,cores={args.cores},threads={args.threads}"
         machine = "q35"
         if args.hardware_report:
@@ -155,12 +179,14 @@ class Machine:
             disk += ["-device", "intel-iommu,intremap=on", "-device", "pcie-root-port,id=rp0,chassis=1",
                      "-drive", f"if=none,id=disk,format=raw,file={self.drive}",
                      "-device", "nvme,serial=NACRE-QEMU-0001,drive=disk,bus=rp0"]
-        self.process = subprocess.Popen(
+        command = (
             ["qemu-system-x86_64", "-machine", machine, *(["-enable-kvm", "-cpu", "host"] if args.kvm else []), "-smp", smp, "-m", args.memory, "-display", "none",
              "-net", "none", "-serial", "file:" + self.log, "-monitor", f"unix:{monitor},server,nowait",
              "-drive", f"if=pflash,format=raw,readonly=on,file={matrix.firmware()}",
              "-drive", f"if=pflash,format=raw,file={variables}",
-             "-drive", f"if=none,id=stick,format=raw,file={image}", *disk])
+             "-drive", stick, *disk])
+        print("qemu:", " ".join(command), flush=True)
+        self.process = subprocess.Popen(command)
         self.monitor = monitor
 
     def text(self):
@@ -177,6 +203,7 @@ class Machine:
             if re.search(wanted, text):
                 return
             if "BdsDxe: failed to load" in text:
+                print("the firmware's last words:\n" + text[-1500:], flush=True)
                 raise NotLoaded
             if "kernel panic" in text or "fault:" in text or self.process.poll() is not None:
                 break

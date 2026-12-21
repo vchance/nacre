@@ -330,6 +330,14 @@ jobs:
           python3 scripts/test-laptop-stick.py
           target/laptop/nacre-bench-$(git rev-parse --short HEAD).img
           --cores 4 --threads 1 --kvm --max-call-cycles 6000 --timeout 900
+      - name: keep the serial log
+        if: failure()
+        run: mkdir -p out && cp /tmp/nacre-stick-*/serial.log out/ && lscpu > out/lscpu.txt
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: kvm-boot-log
+          path: out
 
   # docs/design-nvme.md section 7: the report stick under OVMF, with an NVMe
   # drive behind a root port that must not change.
