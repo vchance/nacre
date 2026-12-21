@@ -82,7 +82,9 @@ pub const TREE_VOLUME: u8 = 2;
 /// Node header's tree byte: a version-2 snapshot tree.
 pub const TREE_SNAPSHOT: u8 = 3;
 
-const LABEL_MAGIC: [u8; 8] = *b"NacreFS\0";
+/// The first eight bytes of a label block. The NVMe zeroing stick refuses a
+/// window that starts with them at either end (`docs/design-nvme.md` section 15).
+pub const LABEL_MAGIC: [u8; 8] = *b"NacreFS\0";
 const ROOT_MAGIC: [u8; 8] = *b"NacreRT\0";
 const NODE_MAGIC: [u8; 4] = *b"NCRN";
 /// Bytes of a label.

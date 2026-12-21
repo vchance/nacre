@@ -3,7 +3,7 @@
 //! `nvme`. The driver is a [`Device`]; ranges, the client's buffer and the
 //! admission of each call are here.
 
-use nacre_blk::{admit, answer, info_record, info_words, op, reply_of, Action, Info, Limits, Status};
+use nacre_blk::{admit, answer, info_record, info_words, op, reply_of, Action, Info, Limits, Status, SHUTDOWN_BADGE};
 
 use crate::{
     create_reply, delete, dma_map, dma_unmap, guarded, map, range_derive, range_info, receive,
@@ -32,6 +32,48 @@ pub trait Device {
     fn read(&mut self, block: u64, bytes: u32) -> Outcome;
     fn write(&mut self, block: u64, bytes: u32) -> Outcome;
     fn flush(&mut self) -> Outcome;
+    /// Flushes and shuts the device down so that power may be removed. A
+    /// device with nothing to shut down says [`Outcome::Unsupported`], and
+    /// the loop goes on.
+    fn shutdown(&mut self) -> Outcome {
+        Outcome::Unsupported
+    }
+}
+
+/// A kernel range of the device and its origin (what [`range_info`] says of a
+/// range derived from it).
+#[derive(Clone, Copy)]
+pub struct Root {
+    pub slot: u64,
+    pub origin: u64,
+    /// The blocks it covers.
+    pub start: u64,
+    pub blocks: u64,
+}
+
+/// The ranges ranges are derived from. `read` is the whole device. Where
+/// writes are allowed only on part of it, `write` is a root over that part
+/// alone, and every writable range is derived from it; the whole-device root
+/// is then read-only, and no range derived from it can take writes.
+#[derive(Clone, Copy)]
+pub struct Roots {
+    pub read: Root,
+    pub write: Option<Root>,
+}
+
+impl Roots {
+    /// The root a range derived with `write` is derived from.
+    fn parent(&self, write: bool) -> Root {
+        match self.write {
+            Some(window) if write => window,
+            _ => self.read,
+        }
+    }
+
+    /// Whether `origin` is one of the roots'.
+    fn owns(&self, origin: u64) -> bool {
+        self.read.origin == origin || self.write.is_some_and(|w| w.origin == origin)
+    }
 }
 
 /// Where the sessions' buffer goes: in this program and in the device's DMA
@@ -51,15 +93,14 @@ struct Session {
     slot: u64,
 }
 
-/// Serves `clients` until it is gone. `root` is the kernel range of the whole
-/// device, of origin `origin`.
+/// Serves `clients` until it is gone, or until the root task has asked for a
+/// shutdown the device took. `roots` are the kernel ranges of the device.
 pub fn serve(
     device: &mut impl Device,
     clients: u64,
     buffers: Buffers,
     info: Info,
-    root: u64,
-    origin: u64,
+    roots: Roots,
 ) -> Result<(), &'static str> {
     // A fault in the client's buffer is recovered. Without that, `INFO`
     // still answers in the four words and does not write the record.
@@ -69,6 +110,9 @@ pub fn serve(
     let mut gone = false;
     let mut range_start = 0u64;
     let mut range_blocks = info.blocks;
+    // A client that presents no range has the whole disk to read. Where writes
+    // are allowed on a window only, its writes are checked against the window
+    // below, whatever range it presents.
     let mut range_write = !info.writes_refused;
     loop {
         let incoming = match receive(clients, answer_slot, 1, NEVER) {
@@ -88,13 +132,31 @@ pub fn serve(
         }
         if asked == op::RANGE {
             drop_slot(brought);
-            let (label, words, grant) = grant_range(root, incoming.message.words);
+            let (label, words, grant) = grant_range(&roots, incoming.message.words);
             finish(answer_slot, label, words, grant);
+            continue;
+        }
+        if asked == op::SHUTDOWN {
+            drop_slot(brought);
+            if incoming.badge != SHUTDOWN_BADGE {
+                finish(answer_slot, answer::INVALID, [0; 4], None);
+                continue;
+            }
+            let outcome = device.shutdown();
+            let (label, words) = match outcome {
+                Outcome::Ok => reply_of(Status::Ok),
+                Outcome::Unsupported => reply_of(Status::Unsupported),
+                _ => (answer::TIMEOUT, [0; 4]),
+            };
+            finish(answer_slot, label, words, None);
+            if outcome == Outcome::Ok {
+                return Ok(());
+            }
             continue;
         }
         let dropped = matches!(asked, op::READ | op::WRITE | op::FLUSH);
         let shift = if dropped {
-            let found = presented(brought, origin);
+            let found = presented(brought, &roots);
             drop_slot(brought);
             match found {
                 Ok(shift) => shift,
@@ -155,6 +217,15 @@ pub fn serve(
                     finish(answer_slot, answer::INVALID, [0; 4], None);
                     continue;
                 };
+                // Where writes are allowed on a window only, none leaves it,
+                // for a client that presents no range as for one that does.
+                if let Some(window) = roots.write
+                    && !nacre_blk::inside(window.start, window.blocks, absolute, u64::from(bytes / info.logical.max(1)))
+                {
+                    let (label, words) = reply_of(Status::ReadOnly);
+                    finish(answer_slot, label, words, None);
+                    continue;
+                }
                 transfer(&mut gone, &session, bytes, block, || device.write(absolute, bytes))
             }
             Ok(Action::Narrow { start, blocks, write }) => {
@@ -178,12 +249,12 @@ struct Presented {
 }
 
 /// `Some` when the caller presented a range whose origin is `origin`.
-fn presented(slot: u16, origin: u64) -> Result<Option<Presented>, Status> {
+fn presented(slot: u16, roots: &Roots) -> Result<Option<Presented>, Status> {
     if slot == NO_SLOT {
         return Ok(None);
     }
     match range_info(u64::from(slot)) {
-        Ok(info) if info.origin == origin => Ok(Some(Presented {
+        Ok(info) if roots.owns(info.origin) => Ok(Some(Presented {
             start: info.start,
             blocks: info.blocks,
             write: info.write,
@@ -201,8 +272,11 @@ fn placed(shift: &Option<Presented>, block: u64) -> Option<u64> {
     }
 }
 
-fn grant_range(root: u64, words: [u64; 4]) -> (u32, [u64; 4], Option<u16>) {
-    match range_derive(root, words[0], words[1], words[2]) {
+fn grant_range(roots: &Roots, words: [u64; 4]) -> (u32, [u64; 4], Option<u16>) {
+    // A range that may be written comes from the root over what may be
+    // written, and from nothing wider.
+    let parent = roots.parent(words[2] != 0);
+    match range_derive(parent.slot, words[0], words[1], words[2]) {
         Ok(slot) => (answer::OK, [0; 4], Some(slot as u16)),
         Err(Error::NotPermitted) => (answer::READ_ONLY, [0; 4], None),
         Err(_) => (answer::INVALID, [0; 4], None),

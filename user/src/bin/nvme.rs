@@ -5,18 +5,27 @@
 //!
 //! The default build cannot write: `nacre-nvme` then has no Write command and
 //! the kernel range of the disk is made read-only. The `nvme-write` build
-//! writes only inside the window its gate names.
+//! writes only inside the window its gate names, and only after it has read the
+//! drive's partition tables and found the window to be the one Nacre partition
+//! (`nacre_nvme::guard`); otherwise it withdraws its gate and serves read-only.
+//! Its kernel range of the disk is read-only too: writable ranges come from a
+//! second root that covers the window alone. The `nvme-zero` build is another
+//! stick, which zeroes the window once and serves nothing.
 #![no_std]
 #![no_main]
 
 use nacre_blk::{Info, Mark, ID_BYTES};
+#[cfg(feature = "nvme-write")]
+use nacre_nvme::gate::Drive;
+use nacre_nvme::gate::Gate;
+use core::sync::atomic::{AtomicU64, Ordering};
 use nacre_nvme::report::{self, Budget, Capabilities, Sha256, Version};
-use nacre_nvme::{disable, gate, Controller, Error, Hw, PAGE, QUEUE_PAGES};
-use user::blockserve::{serve, Buffers, Device, Outcome};
+use nacre_nvme::{disable, gate, Controller, Error, Hw, Namespace, PAGE, QUEUE_PAGES};
+use user::blockserve::{serve, Buffers, Device, Outcome, Root, Roots};
 use user::{
     allocate, clock, create_notification, device_memory, dma_attach, dma_create, dma_map,
-    interrupt_ack, interrupt_bind, map, message, pci_claim, pci_info, println, range_create,
-    range_info, slots, wait_until, BUDGET,
+    dma_unmap, interrupt_ack, interrupt_bind, map, message, pci_claim, pci_info, println,
+    range_create, range_info, slots, wait_until, BUDGET,
 };
 
 user::program!(main);
@@ -40,6 +49,22 @@ const CLASS: u32 = 0x01_0802;
 /// The argument of the read-only report stick (`docs/laptop-measurements.md`):
 /// not a server, only the report.
 const REPORT: usize = 2;
+/// The argument of the zeroing stick (`docs/design-nvme.md` section 15): not a
+/// server either. Only the `nvme-zero` build acts on it.
+#[cfg(feature = "nvme-zero")]
+const ZERO: usize = 3;
+/// Memory the driver reads the partition table and labels into before it
+/// serves: in this program and in the device's DMA space, never the client's.
+const SCRATCH_AT: usize = 0x4000_c800_0000;
+const SCRATCH_IOVA: u64 = 0x3000_0000;
+const SCRATCH_PAGES: usize = 12;
+/// The zeroing stick's buffer of zeros.
+#[cfg(feature = "nvme-zero")]
+const ZEROS_AT: usize = 0x4000_d000_0000;
+#[cfg(feature = "nvme-zero")]
+const ZEROS_IOVA: u64 = 0x4000_0000;
+#[cfg(feature = "nvme-zero")]
+const ZEROS_PAGES: usize = 128;
 
 fn main(argument: usize) {
     // The mark bits copied below are `abi::dma::quality`.
@@ -50,6 +75,11 @@ fn main(argument: usize) {
         read_only_report();
         return;
     }
+    #[cfg(feature = "nvme-zero")]
+    if argument == ZERO {
+        zero_run();
+        return;
+    }
     match run() {
         Ok(()) => println!("nvme: stopped"),
         Err(what) => println!("nvme: {what}"),
@@ -57,7 +87,6 @@ fn main(argument: usize) {
 }
 
 /// The registers and the queue memory, mapped.
-#[derive(Clone, Copy)]
 struct Machine {
     registers: usize,
     /// How much of BAR0 is mapped.
@@ -148,7 +177,18 @@ fn find() -> Result<(usize, u32, u64), &'static str> {
     }
 }
 
-fn run() -> Result<(), &'static str> {
+/// A controller brought up, the drive named, nothing served yet.
+struct Up {
+    controller: Controller<Machine>,
+    namespace: Namespace,
+    space: u64,
+    mark: Mark,
+    window: Option<Gate>,
+}
+
+/// Find, claim, bring up. From here the drive is the one the build names, if
+/// it names one: any other stopped the driver before a queue was made.
+fn bring_up() -> Result<Up, &'static str> {
     let (index, address, quality) = find()?;
     if quality & abi::dma::quality::TRUSTED != 0 || quality & abi::dma::quality::CONFINED == 0 {
         return Err("the function was refused before it was claimed: it would not be confined");
@@ -157,7 +197,13 @@ fn run() -> Result<(), &'static str> {
     if claimed & abi::dma::quality::CONFINED == 0 || claimed & abi::dma::quality::TRUSTED != 0 {
         return Err("the mark changed at the claim");
     }
-    let mark = if claimed & abi::dma::quality::WEAKER != 0 { Mark::Weaker } else { Mark::Confined };
+    let weaker = claimed & abi::dma::quality::WEAKER != 0;
+    let mark = if weaker { Mark::Weaker } else { Mark::Confined };
+    if weaker {
+        println!("nvme: DMA mark WEAKER: confined by the IOMMU, but its interrupts are not remapped");
+    } else {
+        println!("nvme: DMA mark: confined, interrupts remapped");
+    }
 
     let (base, pages) = pci_info(CONTROL, index, 0)
         .map_err(|_| "no device control")?
@@ -191,9 +237,12 @@ fn run() -> Result<(), &'static str> {
     }
 
     let window = gate::compiled();
-    let (controller, namespace) = Controller::start(machine, cold, QUEUE_IOVA, window).map_err(describe)?;
-    let drive = namespace.drive;
-    let writable = window.is_some_and(|window| window.matches(&drive));
+    let (controller, namespace) = Controller::start_pinned(machine, cold, QUEUE_IOVA, window, gate::expected_serial()).map_err(describe)?;
+    Ok(Up { controller, namespace, space, mark, window })
+}
+
+fn identity_line(namespace: &Namespace) {
+    let drive = &namespace.drive;
     println!(
         "nvme: serial {}, model {}, namespace {}: {} blocks of {} bytes, largest transfer {} KiB, volatile cache {}",
         text(&drive.serial),
@@ -204,9 +253,31 @@ fn run() -> Result<(), &'static str> {
         namespace.max_transfer / 1024,
         if namespace.controller.volatile_cache { "yes" } else { "no" },
     );
+}
+
+fn run() -> Result<(), &'static str> {
+    let Up { mut controller, namespace, space, mark, window } = bring_up()?;
+    let drive = namespace.drive;
+    println!("nvme: {BUILD}");
+    println!("nvme: {}", gate::COMPILED_TEXT.as_str());
+    identity_line(&namespace);
+    // Before the driver lets itself write: the drive's own partition table
+    // must say the window is the one Nacre partition. If it does not, there is
+    // no write gate from here on.
+    #[cfg(feature = "nvme-write")]
+    if let Some(window) = window {
+        match table_check(&mut controller, space, &window, &drive) {
+            Ok(()) => println!("nvme: partition table: both GPTs agree, and the one Nacre partition is the window"),
+            Err(why) => {
+                controller.withdraw_gate();
+                println!("nvme: WRITE GATE WITHDRAWN: {why}");
+            }
+        }
+    }
+    let writable = controller.has_gate();
     match window {
         None => println!("nvme: READ-ONLY: this build has no write gate"),
-        Some(window) => {
+        Some(window) if writable => {
             println!(
                 "nvme: write gate: serial {}, namespace {}, {} blocks of {} bytes from LBA {}",
                 text(&window.serial),
@@ -215,10 +286,8 @@ fn run() -> Result<(), &'static str> {
                 window.block_bytes,
                 window.first,
             );
-            if !writable {
-                println!("nvme: the gate does not name this drive: READ-ONLY");
-            }
         }
+        Some(_) => println!("nvme: READ-ONLY: the write gate was withdrawn"),
     }
 
     let mut identity = [0u8; ID_BYTES];
@@ -237,15 +306,204 @@ fn run() -> Result<(), &'static str> {
         mark,
         identity,
     };
-    // Read-only as a capability too, where nothing may be written: no range
-    // derived from this one can take writes (`RANGE_DERIVE` does not widen).
-    let root = range_create(BUDGET, 0, info.blocks, u64::from(writable))
-        .map_err(|_| "the disk's range could not be named")?;
-    let origin = range_info(root).map_err(|_| "the disk's range could not be read")?.origin;
+    // The disk's range is read-only whatever the build: no range derived from
+    // it can take writes (`RANGE_DERIVE` does not widen). Where there is a
+    // window, a second root covers it alone, and every writable range is
+    // derived from that one.
+    let whole = range_create(BUDGET, 0, info.blocks, 0).map_err(|_| "the disk's range could not be named")?;
+    let origin = range_info(whole).map_err(|_| "the disk's range could not be read")?.origin;
+    let mut roots = Roots { read: Root { slot: whole, origin, start: 0, blocks: info.blocks }, write: None };
+    if let Some(window) = window.filter(|_| writable) {
+        let root = range_create(BUDGET, window.first, window.count, 1).map_err(|_| "the window's range could not be named")?;
+        let origin = range_info(root).map_err(|_| "the window's range could not be read")?.origin;
+        roots.write = Some(Root { slot: root, origin, start: window.first, blocks: window.count });
+    }
     println!("nvme: serving");
     let mut disk = Disk { controller, block: u64::from(drive.block_bytes) };
     let buffers = Buffers { space, at: CLIENT_AT, iova: CLIENT_IOVA };
-    serve(&mut disk, CLIENTS, buffers, info, root, origin)
+    serve(&mut disk, CLIENTS, buffers, info, roots)
+}
+
+/// The memory partition tables and labels are read into, mapped for the
+/// device. It is given to the device once, and taken back by [`scratch_end`].
+fn scratch_begin(space: u64) -> Result<(), &'static str> {
+    // Allocated and mapped into this program once; given to the device each time.
+    let mut memory = SCRATCH_MEMORY.load(Ordering::Relaxed);
+    if memory == 0 {
+        memory = allocate(SCRATCH_PAGES).map_err(|_| "no memory to read the partition table into")?;
+        map(memory, SCRATCH_AT).map_err(|_| "the table's memory could not be mapped")?;
+        SCRATCH_MEMORY.store(memory, Ordering::Relaxed);
+    }
+    dma_map(space, memory, SCRATCH_IOVA, true).map_err(|_| "the table's memory could not be mapped for the device")
+}
+
+/// The scratch memory's slot, 0 until it is made (slot 0 is the device control).
+static SCRATCH_MEMORY: AtomicU64 = AtomicU64::new(0);
+
+fn scratch_end(space: u64) {
+    let _ = dma_unmap(space, SCRATCH_IOVA);
+}
+
+/// `length` bytes of the scratch memory from `offset`, as the device left them.
+fn scratch(offset: usize, length: usize) -> &'static [u8] {
+    assert!(offset.checked_add(length).is_some_and(|end| end <= SCRATCH_PAGES * PAGE));
+    core::sync::atomic::fence(core::sync::atomic::Ordering::Acquire);
+    // SAFETY: `SCRATCH_PAGES` pages are mapped at `SCRATCH_AT` for as long as
+    // the program runs, and the range is inside them. The read that filled
+    // them has completed, and the device is sent nothing that writes them
+    // until the next read, after this slice is no longer used.
+    unsafe { core::slice::from_raw_parts((SCRATCH_AT + offset) as *const u8, length) }
+}
+
+/// Where the second table is read to, in the scratch memory: past the first.
+const SCRATCH_HALF: usize = SCRATCH_PAGES / 2 * PAGE;
+
+/// Reads both partition tables and judges the window by them
+/// (`nacre_nvme::guard`). Reads only.
+#[cfg(feature = "nvme-write")]
+fn table_check(controller: &mut Controller<Machine>, space: u64, window: &Gate, drive: &Drive) -> Result<(), &'static str> {
+    use nacre_nvme::guard;
+    let each = guard::blocks_read(drive.block_bytes).ok_or("the block size is not 512 or 4096")?;
+    let back = guard::backup_first(drive.blocks, drive.block_bytes).ok_or("the drive is too small to hold a backup GPT")?;
+    let bytes = (each * u64::from(drive.block_bytes)) as usize;
+    assert!(bytes <= SCRATCH_HALF);
+    scratch_begin(space)?;
+    let read = |controller: &mut Controller<Machine>, lba: u64, at: usize| {
+        controller.read(lba, bytes as u64, SCRATCH_IOVA + at as u64).map_err(|_| "a partition table could not be read")
+    };
+    let result = read(controller, 1, 0)
+        .and_then(|()| read(controller, back, SCRATCH_HALF))
+        .and_then(|()| guard::check(window, drive, scratch(0, bytes), scratch(SCRATCH_HALF, bytes)).map_err(guard::Refusal::why));
+    scratch_end(space);
+    result
+}
+
+/// The zeroing stick's whole run (`docs/design-nvme.md` section 15). Every
+/// line starts with `nvz:`. It serves nobody. It reads the partition tables
+/// and refuses unless the window is the one Nacre partition; refuses a window
+/// that holds a Pearl label; zeroes the window through the gate, flushes,
+/// reads it back; and ends with a clean shutdown of the drive.
+#[cfg(feature = "nvme-zero")]
+fn zero_run() {
+    println!("nvz: nacre NVMe zeroing stick");
+    println!("nvz: {BUILD}");
+    println!("nvz: {}", gate::COMPILED_TEXT.as_str());
+    let mut up = match bring_up() {
+        Ok(up) => up,
+        Err(why) => {
+            println!("nvz: nothing was written: {why}");
+            println!("nvz: end");
+            return;
+        }
+    };
+    match zero_steps(&mut up) {
+        Ok(()) => println!("nvz: complete"),
+        Err(why) => println!("nvz: STOPPED: {why}"),
+    }
+    match up.controller.shutdown() {
+        Ok(()) => println!("nvz: the drive reports shutdown complete: safe to power off"),
+        Err(why) => println!("nvz: the drive did not report a clean shutdown: {}", describe(why)),
+    }
+    println!("nvz: end");
+}
+
+#[cfg(feature = "nvme-zero")]
+fn zero_steps(up: &mut Up) -> Result<(), &'static str> {
+    use nacre_nvme::zero::{holds_label, zero_window, Buffer, Error as ZeroError};
+
+    let window = up.window.ok_or("this build names no window")?;
+    let drive = up.namespace.drive;
+    identity_line(&up.namespace);
+    println!(
+        "nvz: window: {} blocks of {} bytes from LBA {} ({} MiB)",
+        window.count,
+        window.block_bytes,
+        window.first,
+        (u128::from(window.count) * u128::from(window.block_bytes)) >> 20
+    );
+    table_check(&mut up.controller, up.space, &window, &drive)
+        .inspect_err(|why| println!("nvz: the partition table does not say this is the window: {why}"))?;
+    println!("nvz: partition table: both GPTs agree, and the one Nacre partition is the window");
+
+    // A formatted pool is not wiped: a label at either end of the window ends it.
+    let block = u64::from(drive.block_bytes);
+    let pool_bytes = window.count * block / 4096 * 4096;
+    if pool_bytes < 4096 {
+        return Err("the window is smaller than one pool block");
+    }
+    scratch_begin(up.space)?;
+    let mut labelled = false;
+    for (name, at) in [("first", 0), ("last", pool_bytes - 4096)] {
+        let lba = window.first + at / block;
+        up.controller
+            .read(lba, 4096, SCRATCH_IOVA)
+            .map_err(|_| "the window's label blocks could not be read")?;
+        if holds_label(scratch(0, 4096), &nacre_fs::format::LABEL_MAGIC) {
+            println!("nvz: the {name} block of the window holds a Pearl label");
+            labelled = true;
+        }
+    }
+    scratch_end(up.space);
+    if labelled {
+        return Err("the window holds a formatted pool; nothing was written");
+    }
+    println!("nvz: no Pearl label at either end of the window");
+
+    let memory = allocate(ZEROS_PAGES).map_err(|_| "no memory for the zeros")?;
+    map(memory, ZEROS_AT).map_err(|_| "the zeros could not be mapped")?;
+    dma_map(up.space, memory, ZEROS_IOVA, true).map_err(|_| "the zeros could not be mapped for the device")?;
+
+    struct Zeros;
+    impl Buffer for Zeros {
+        fn iova(&self) -> u64 {
+            ZEROS_IOVA
+        }
+        fn bytes(&self) -> u64 {
+            (ZEROS_PAGES * PAGE) as u64
+        }
+        fn zero(&mut self, bytes: u64) {
+            assert!(bytes <= self.bytes());
+            // SAFETY: `ZEROS_PAGES` pages are mapped at `ZEROS_AT` for as long
+            // as the program runs, and `bytes` is inside them.
+            unsafe { core::ptr::write_bytes(ZEROS_AT as *mut u8, 0, bytes as usize) };
+            core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
+        }
+        fn fill(&mut self, bytes: u64) {
+            assert!(bytes <= self.bytes());
+            // SAFETY: as in `zero`.
+            unsafe { core::ptr::write_bytes(ZEROS_AT as *mut u8, nacre_nvme::zero::PATTERN, bytes as usize) };
+            core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
+        }
+        fn is_zero(&mut self, bytes: u64) -> bool {
+            assert!(bytes <= self.bytes());
+            core::sync::atomic::fence(core::sync::atomic::Ordering::Acquire);
+            // SAFETY: as in `zero`; the read that filled them has completed.
+            let seen = unsafe { core::slice::from_raw_parts(ZEROS_AT as *const u8, bytes as usize) };
+            seen.iter().all(|&b| b == 0)
+        }
+    }
+
+    let mut last = 0;
+    let max = up.namespace.max_transfer;
+    zero_window(&mut up.controller, &window, &mut Zeros, max, &mut |phase, done, total| {
+        let tenth = done * 10 / total;
+        if tenth != last || done == total {
+            last = tenth;
+            println!("nvz: {phase} {done} of {total} blocks");
+        }
+        if done == total {
+            last = 0;
+        }
+    })
+    .map_err(|why| match why {
+        ZeroError::Drive(Error::Refused) => "the command gate refused a command of the driver's own",
+        ZeroError::Drive(_) => "the drive failed or did not answer a command",
+        ZeroError::NotZero(_) => "a block of the window did not read back as zero",
+        ZeroError::Chunk => "the transfer size is smaller than a block",
+        ZeroError::NoGate => "the build has no gate",
+    })?;
+    println!("nvz: flushed, and every block of the window read back as zero");
+    Ok(())
 }
 
 struct Disk {
@@ -287,6 +545,23 @@ impl Device for Disk {
     fn flush(&mut self) -> Outcome {
         outcome(self.controller.flush())
     }
+
+    fn shutdown(&mut self) -> Outcome {
+        // Only a build that can write has anything to make safe.
+        if !gate::WRITE_BUILD {
+            return Outcome::Unsupported;
+        }
+        match self.controller.shutdown() {
+            Ok(()) => {
+                println!("nvme: shut down: flushed, and the drive reports shutdown complete: safe to power off");
+                Outcome::Ok
+            }
+            Err(why) => {
+                println!("nvme: the drive did not report a clean shutdown: {}", describe(why));
+                Outcome::Dead
+            }
+        }
+    }
 }
 
 fn describe(why: Error) -> &'static str {
@@ -312,16 +587,19 @@ fn text(bytes: &[u8]) -> &str {
 }
 
 /// What this binary can do to the drive, said in the report and found in the
-/// binary by `scripts/laptop-stick.py`, which refuses a stick without the
-/// first or with the second.
-const BUILD: &str = if gate::WRITE_BUILD {
+/// binary by `scripts/laptop-stick.py`, which refuses a report stick without
+/// the first or with another, and a write stick without the second or with the
+/// third.
+const BUILD: &str = if cfg!(feature = "nvme-zero") {
+    "driver build: zero (a Write command exists in this build; it zeroes the window once and serves nothing)"
+} else if gate::WRITE_BUILD {
     "driver build: write (a Write command exists in this build)"
 } else {
     "driver build: read-only (no Write command exists in this build)"
 };
 
 /// The DMA buffer of the report: at most this much is read at once.
-const REPORT_PAGES: usize = 16;
+const REPORT_PAGES: usize = 64;
 
 /// The report stick's whole run (`docs/design-nvme.md` N5). Every line starts
 /// with `nvr:`, which the kernel keeps for the file. The drive is only
@@ -331,10 +609,11 @@ fn read_only_report() {
     println!("nvr: nacre NVMe read-only report");
     println!("nvr: {BUILD}");
     println!(
-        "nvr: reads: Identify, queue creation and Read of LBA 0 to {} (at most {} logical blocks in all), \
+        "nvr: reads: Identify, queue creation and Read of LBA 0 to {}, then only the ranges the partition table names \
+         (the backup GPT, {} blocks on each side of a Nacre partition, a recovery partition whole); \
          no Flush, no Write, no other LBA",
         report::BLOCK_CAP - 1,
-        report::BLOCK_CAP
+        report::NEIGHBOUR,
     );
     let mut touched = false;
     match report_steps(&mut touched) {
@@ -369,14 +648,13 @@ fn report_steps(touched: &mut bool) -> Result<(), &'static str> {
     let bar = device_memory(CONTROL, base, pages).map_err(|_| "BAR0 could not be taken")?;
     map(bar, BAR_AT).map_err(|_| "BAR0 could not be mapped")?;
     let never = create_notification(BUDGET).map_err(|_| "no notification")?;
-    let machine = Machine { registers: BAR_AT, length, interrupt: None, never };
-    let mut copy = machine;
+    let mut machine = Machine { registers: BAR_AT, length, interrupt: None, never };
     // From the first register access on, whatever happens ends with the
     // controller disabled.
     *touched = true;
-    let result = steps_on(machine, function);
+    let result = steps_on(&mut machine, function);
     let say = |text: &str| println!("nvr: controller reset: {text}");
-    match disable(&mut copy) {
+    match disable(&mut machine) {
         Ok(_) => say("done: CC.EN cleared and CSTS.RDY dropped"),
         Err(why) => {
             say("FAILED");
@@ -386,12 +664,12 @@ fn report_steps(touched: &mut bool) -> Result<(), &'static str> {
     result
 }
 
-fn steps_on(mut machine: Machine, function: u64) -> Result<(), &'static str> {
+fn steps_on(machine: &mut Machine, function: u64) -> Result<(), &'static str> {
     let version = machine.read32(0x08);
     let cap = u64::from(machine.read32(0x00)) | u64::from(machine.read32(0x04)) << 32;
     println!("nvr: controller version {} (VS {version:#010x})", Version(version));
     println!("nvr: {}", Capabilities(cap));
-    let cold = disable(&mut machine).map_err(describe)?;
+    let cold = disable(machine).map_err(describe)?;
     let memory = allocate(QUEUE_PAGES).map_err(|_| "no memory for the queues")?;
     map(memory, QUEUE_AT).map_err(|_| "the queues could not be mapped")?;
     let buffer = allocate(REPORT_PAGES).map_err(|_| "no memory for the blocks")?;
@@ -429,6 +707,7 @@ fn steps_on(mut machine: Machine, function: u64) -> Result<(), &'static str> {
     let block = u64::from(drive.block_bytes);
     let room = (REPORT_PAGES * PAGE) as u64;
     let (mut budget, mut hash, mut lba, mut described) = (Budget::new(), Sha256::new(), 0u64, false);
+    let mut plan = None;
     while lba < report::BLOCK_CAP.min(drive.blocks) {
         let count = report::chunk_blocks(lba, drive.block_bytes, room, room).min(drive.blocks - lba);
         if count == 0 || !budget.take(count) {
@@ -447,6 +726,7 @@ fn steps_on(mut machine: Machine, function: u64) -> Result<(), &'static str> {
             described = true;
             let found = report::describe(bytes, drive.block_bytes, drive.blocks, &mut |a| println!("nvr: {a}"));
             println!("nvr: found: mbr {}, gpt {}, {} partitions", found.mbr, found.gpt, found.partitions);
+            plan = Some(report::plan(bytes, drive.block_bytes, drive.blocks));
         }
         lba += count;
     }
@@ -457,7 +737,44 @@ fn steps_on(mut machine: Machine, function: u64) -> Result<(), &'static str> {
         lba * block,
         report::Hex(&hash.finish())
     );
-    println!("nvr: blocks read: {} of at most {}", budget.used(), report::BLOCK_CAP);
+    // What else is read, named by what those blocks said: the backup GPT, the
+    // blocks on both sides of a Nacre partition, a recovery partition whole.
+    // Reads only, each counted against the cap the plan raises.
+    let plan = plan.unwrap_or_else(|| report::plan(&[], drive.block_bytes, drive.blocks));
+    budget = budget.allowing(plan.blocks());
+    for range in plan.ranges() {
+        let end = range.first + range.count;
+        let (kind, whose) = (range.kind.name(), range.partition);
+        let place = |f: &mut dyn FnMut(core::fmt::Arguments)| {
+            if whose == 0 {
+                f(format_args!("{kind}, LBA {} to {} ({} blocks, {} bytes)", range.first, end.saturating_sub(1), range.count, range.count * block))
+            } else {
+                f(format_args!("{kind} (partition {whose}), LBA {} to {} ({} blocks, {} bytes)", range.first, end.saturating_sub(1), range.count, range.count * block))
+            }
+        };
+        if !range.read {
+            place(&mut |a| println!("nvr: not read, larger than {} GiB: {a}", report::RECOVERY_MOST >> 30));
+            continue;
+        }
+        let (mut at, mut hash) = (range.first, Sha256::new());
+        while at < end {
+            let count = report::chunk_range(at, end, drive.block_bytes, room, namespace.max_transfer);
+            if count == 0 || !budget.take(count) {
+                return Err("the read cap was reached before the blocks were");
+            }
+            controller
+                .read(at, count * block, CLIENT_IOVA)
+                .map_err(|why| match why {
+                    Error::Status(_) => "the drive failed a read",
+                    other => describe(other),
+                })?;
+            hash.update(in_buffer((count * block) as usize));
+            at += count;
+        }
+        let digest = hash.finish();
+        place(&mut |a| println!("nvr: sha256 of {a}: {}", report::Hex(&digest)));
+    }
+    println!("nvr: blocks read: {} of at most {}", budget.used(), budget.cap());
     Ok(())
 }
 

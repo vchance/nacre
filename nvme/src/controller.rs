@@ -7,6 +7,7 @@ use crate::cmd::{cns, AdminEntry, Completion, IoEntry};
 use crate::gate::{permit, Context, Drive, Gate, Submission};
 use crate::identify::{ControllerData, NamespaceData, IDENTIFY_READ};
 use crate::prp::prps;
+use crate::SERIAL_BYTES;
 
 /// The page size given to the controller.
 pub const PAGE: usize = 4096;
@@ -23,6 +24,11 @@ const DATA: usize = 5 * PAGE;
 const DEPTH: u16 = 16;
 /// How long one command may take.
 const PATIENCE_NS: u64 = 5_000_000_000;
+/// How long a Flush may take: a drive with a large volatile cache may need
+/// longer than any other command.
+pub const FLUSH_PATIENCE_NS: u64 = 30_000_000_000;
+/// How long the drive may take to finish a shutdown (`CSTS.SHST`).
+pub const SHUTDOWN_PATIENCE_NS: u64 = 10_000_000_000;
 /// The largest transfer of the block protocol.
 const MOST: u64 = 2 << 20;
 
@@ -37,6 +43,11 @@ mod reg {
 }
 
 const CC_EN: u32 = 1;
+/// `CC.SHN` = 01b: a normal shutdown.
+const CC_SHN_NORMAL: u32 = 1 << 14;
+/// `CSTS.SHST`, bits 3:2; 10b is shutdown processing complete.
+const SHST_MASK: u32 = 3 << 2;
+const SHST_COMPLETE: u32 = 2 << 2;
 /// 64-byte submission and 16-byte completion entries.
 const CC_SIZES: u32 = 6 << 16 | 4 << 20;
 const RDY: u32 = 1;
@@ -58,6 +69,29 @@ pub trait Hw {
     /// `deadline`. `turn` counts the calls of one wait: sleep longer as it
     /// grows.
     fn idle(&mut self, deadline: u64, turn: u32);
+}
+
+/// A borrowed machine is a machine, so that a program can keep its own to
+/// disable the controller again after the `Controller` is gone.
+impl<H: Hw> Hw for &mut H {
+    fn read32(&mut self, offset: usize) -> u32 {
+        (**self).read32(offset)
+    }
+    fn write32(&mut self, offset: usize, value: u32) {
+        (**self).write32(offset, value)
+    }
+    fn load(&mut self, at: usize, out: &mut [u8]) {
+        (**self).load(at, out)
+    }
+    fn store(&mut self, at: usize, bytes: &[u8]) {
+        (**self).store(at, bytes)
+    }
+    fn now(&mut self) -> u64 {
+        (**self).now()
+    }
+    fn idle(&mut self, deadline: u64, turn: u32) {
+        (**self).idle(deadline, turn)
+    }
 }
 
 /// Why something was not done.
@@ -204,7 +238,26 @@ impl<H: Hw> Controller<H> {
     /// Enables a disabled controller whose queue memory the device reaches at
     /// `iova`, identifies it and its first active namespace, and makes the I/O
     /// queue pair.
-    pub fn start(mut hw: H, cold: Cold, iova: u64, gate: Option<Gate>) -> Result<(Self, Namespace), Error> {
+    pub fn start(hw: H, cold: Cold, iova: u64, gate: Option<Gate>) -> Result<(Self, Namespace), Error> {
+        Self::start_pinned(hw, cold, iova, gate, None)
+    }
+
+    /// `start`, and the drive must also be the one `expect` names, if that is
+    /// given, whatever the build.
+    ///
+    /// Who the drive is gets known from Identify, which needs the controller
+    /// enabled and the admin queue; it is the first thing asked. When the
+    /// serial is not the pinned one (the gate's, in a build that has a gate,
+    /// or `expect`), the controller is switched off before another command and
+    /// before the I/O queue exists. The namespace, its block size and the
+    /// window are judged the same way before the queues are made.
+    pub fn start_pinned(
+        mut hw: H,
+        cold: Cold,
+        iova: u64,
+        gate: Option<Gate>,
+        expect: Option<[u8; SERIAL_BYTES]>,
+    ) -> Result<(Self, Namespace), Error> {
         let caps = cold.0;
         // A little at a time: the program's stack is small.
         let zero = [0u8; 256];
@@ -237,6 +290,10 @@ impl<H: Hw> Controller<H> {
         let data = iova + DATA as u64;
         let controller = this.identify(cns::CONTROLLER, 0, data, ControllerData::parse)?;
         let controller = controller.ok_or(Error::Unusable("Identify Controller is not readable"))?;
+        let pinned = gate.map(|gate| gate.serial).or(expect);
+        if pinned.is_some_and(|serial| serial != controller.serial) {
+            return Err(this.retire(Error::Unusable("its serial number is not the one this build names")));
+        }
         let nsid = this
             .identify(cns::ACTIVE, 0, data, |bytes| u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))?;
         if nsid == 0 || nsid == u32::MAX {
@@ -258,6 +315,14 @@ impl<H: Hw> Controller<H> {
             block_bytes: space.block_bytes,
             blocks: space.blocks,
         };
+        // A build with a gate serves only the drive it names, with the
+        // namespace and block size it names and a window that is on the drive.
+        // Nothing more is sent to anything else: no queue is made.
+        if let Some(gate) = gate
+            && !(gate.matches(&drive) && gate.first.checked_add(gate.count).is_some_and(|end| end <= drive.blocks))
+        {
+            return Err(this.retire(Error::Unusable("its namespace, block size or size is not what this build names")));
+        }
         this.drive = Some(drive);
 
         this.admin_command(AdminEntry::one_queue_pair())?;
@@ -277,12 +342,13 @@ impl<H: Hw> Controller<H> {
 
     fn admin_command(&mut self, entry: AdminEntry) -> Result<(), Error> {
         let permitted = permit(Submission::Admin(&entry), &self.context());
-        self.submit(true, permitted, |cid| entry.bytes(cid))
+        self.submit(true, permitted, PATIENCE_NS, |cid| entry.bytes(cid))
     }
 
     fn io_command(&mut self, entry: IoEntry) -> Result<(), Error> {
         let permitted = permit(Submission::Io(&entry), &self.context());
-        self.submit(false, permitted, |cid| entry.bytes(cid))
+        let patience = if entry.opcode() == crate::cmd::io::FLUSH { FLUSH_PATIENCE_NS } else { PATIENCE_NS };
+        self.submit(false, permitted, patience, |cid| entry.bytes(cid))
     }
 
     fn context(&self) -> Context<'_> {
@@ -295,7 +361,7 @@ impl<H: Hw> Controller<H> {
 
     /// The one place a submission queue is written. `permitted` is the gate's
     /// answer for the entry `bytes` makes.
-    fn submit(&mut self, admin: bool, permitted: bool, bytes: impl FnOnce(u16) -> [u8; 64]) -> Result<(), Error> {
+    fn submit(&mut self, admin: bool, permitted: bool, patience: u64, bytes: impl FnOnce(u16) -> [u8; 64]) -> Result<(), Error> {
         if self.gone {
             return Err(Error::Gone);
         }
@@ -313,7 +379,7 @@ impl<H: Hw> Controller<H> {
         self.hw.write32(self.doorbell(number, false), u32::from(tail));
 
         let at = cq + usize::from(head) * 16;
-        let deadline = self.hw.now().saturating_add(PATIENCE_NS);
+        let deadline = self.hw.now().saturating_add(patience);
         let mut turn = 0;
         let done = loop {
             let mut entry = [0u8; 16];
@@ -415,7 +481,47 @@ impl<H: Hw> Controller<H> {
         self.io_command(IoEntry::flush(drive.nsid))
     }
 
+    /// Gives up the write gate: no Write is admitted from here on, whatever
+    /// the build names. The driver does this when the drive's partition table
+    /// does not agree with the window ([`crate::guard`]).
+    pub fn withdraw_gate(&mut self) {
+        self.gate = None;
+    }
+
+    /// Whether this controller can still write at all: it holds a gate.
+    pub fn has_gate(&self) -> bool {
+        self.gate.is_some()
+    }
+
+    /// Ends the session the way a drive wants it ended: flushes, asks for a
+    /// normal shutdown (`CC.SHN` = 01b) and waits for it to be reported done
+    /// (`CSTS.SHST` = 10b). After this, power may be removed. No command is
+    /// sent afterwards.
+    pub fn shutdown(&mut self) -> Result<(), Error> {
+        self.flush()?;
+        let config = self.hw.read32(reg::CC);
+        self.hw.write32(reg::CC, (config & !(3 << 14)) | CC_SHN_NORMAL);
+        let deadline = self.hw.now().saturating_add(SHUTDOWN_PATIENCE_NS);
+        let mut turn = 0;
+        loop {
+            let status = self.hw.read32(reg::CSTS);
+            if status == u32::MAX {
+                return Err(self.retire(Error::Unusable("its registers read all ones")));
+            }
+            if status & SHST_MASK == SHST_COMPLETE {
+                self.gone = true;
+                return Ok(());
+            }
+            if self.hw.now() >= deadline {
+                return Err(self.retire(Error::Timeout));
+            }
+            self.hw.idle(deadline, turn);
+            turn += 1;
+        }
+    }
+
     /// The machine, for a test to look at.
+    #[cfg(test)]
     pub fn hw(&mut self) -> &mut H {
         &mut self.hw
     }
@@ -532,5 +638,129 @@ mod tests {
         c.hw().io.clear();
         assert_eq!(c.write(100, 512, BUFFER), Err(Error::Refused));
         assert!(c.hw().io.is_empty());
+    }
+
+    #[test]
+    fn a_withdrawn_gate_admits_no_write() {
+        let (mut c, _) = start(Fake::new(), Some(gate())).unwrap();
+        assert!(c.has_gate());
+        c.withdraw_gate();
+        assert!(!c.has_gate());
+        c.hw().io.clear();
+        #[cfg(feature = "write")]
+        assert_eq!(c.write(100, 512, BUFFER), Err(Error::Refused));
+        // Reads and Flush still go.
+        c.read(100, 512, BUFFER).unwrap();
+        c.flush().unwrap();
+        assert_eq!(c.hw().io, [(2, 100, 1), (0, 0, 1)]);
+    }
+
+    #[test]
+    fn a_flush_gets_thirty_seconds_and_a_read_five() {
+        let (mut c, _) = start(Fake::new(), None).unwrap();
+        c.hw().silent = true;
+        let from = c.hw().now();
+        assert_eq!(c.flush(), Err(Error::Timeout));
+        let waited = c.hw().now() - from;
+        assert!((FLUSH_PATIENCE_NS..FLUSH_PATIENCE_NS + 2_000_000_000).contains(&waited), "{waited}");
+        let (mut c, _) = start(Fake::new(), None).unwrap();
+        c.hw().silent = true;
+        let from = c.hw().now();
+        assert_eq!(c.read(0, 512, BUFFER), Err(Error::Timeout));
+        let waited = c.hw().now() - from;
+        assert!((PATIENCE_NS..PATIENCE_NS + 2_000_000_000).contains(&waited), "{waited}");
+    }
+
+    #[test]
+    fn a_shutdown_flushes_notifies_and_waits_for_the_drive() {
+        let (mut c, _) = start(Fake::new(), None).unwrap();
+        c.hw().io.clear();
+        c.shutdown().unwrap();
+        // The Flush, then CC.SHN = 01b, and nothing after.
+        assert_eq!(c.hw().io, [(0, 0, 1)]);
+        assert_eq!(c.hw().shutdowns, 1);
+        assert_eq!(c.hw().csts >> 2 & 3, 2);
+        assert_eq!(c.read(0, 512, BUFFER), Err(Error::Gone));
+        // A drive that never says so.
+        let (mut c, _) = start(Fake::new(), None).unwrap();
+        c.hw().shutdown_stuck = true;
+        assert_eq!(c.shutdown(), Err(Error::Timeout));
+        // A flush that fails: no shutdown is asked for, and it is reported.
+        let (mut c, _) = start(Fake::new(), None).unwrap();
+        c.hw().status = 0x281;
+        assert_eq!(c.shutdown(), Err(Error::Status(0x281)));
+        assert_eq!(c.hw().shutdowns, 0);
+    }
+
+    /// Nothing but Identify was sent, nothing at all to the I/O queue, and the
+    /// controller was switched off.
+    fn stopped_after_identify(fake: &Fake, most: usize) {
+        assert!(fake.admin_opcodes.len() <= most, "{:?}", fake.admin_opcodes);
+        assert!(fake.admin_opcodes.iter().all(|&op| op == 0x06), "{:?}", fake.admin_opcodes);
+        assert!(fake.io.is_empty());
+        assert_eq!(fake.cc & CC_EN, 0);
+    }
+
+    fn refused(fake: Fake, gate: Gate) -> Fake {
+        let mut fake = fake;
+        let cold = disable(&mut fake).unwrap();
+        // The controller is handed back through the hardware's own record: the
+        // test needs it after `start` has failed, so it goes in by reference.
+        struct Probe<'a>(&'a mut Fake);
+        impl Hw for Probe<'_> {
+            fn read32(&mut self, o: usize) -> u32 { self.0.read32(o) }
+            fn write32(&mut self, o: usize, v: u32) { self.0.write32(o, v) }
+            fn load(&mut self, a: usize, out: &mut [u8]) { self.0.load(a, out) }
+            fn store(&mut self, a: usize, b: &[u8]) { self.0.store(a, b) }
+            fn now(&mut self) -> u64 { self.0.now() }
+            fn idle(&mut self, d: u64, t: u32) { self.0.idle(d, t) }
+        }
+        let result = Controller::start(Probe(&mut fake), cold, IOVA, Some(gate));
+        assert!(matches!(result, Err(Error::Unusable(_))));
+        fake
+    }
+
+    #[test]
+    fn a_drive_with_another_serial_is_refused_before_anything_else() {
+        let mut other = Fake::new();
+        other.serial = *b"OTHER               ";
+        // After Identify Controller alone: the namespace is not even asked for.
+        stopped_after_identify(&refused(other, gate()), 1);
+    }
+
+    #[test]
+    fn a_drive_with_another_namespace_block_or_window_is_refused() {
+        let mut nsid = Fake::new();
+        nsid.nsid = 2;
+        stopped_after_identify(&refused(nsid, gate()), 3);
+        let mut block = Fake::new();
+        block.lbads = 12;
+        stopped_after_identify(&refused(block, gate()), 3);
+        // The window runs past the end of the drive.
+        let mut small = Fake::new();
+        small.blocks = 120;
+        stopped_after_identify(&refused(small, gate()), 3);
+    }
+
+    #[test]
+    fn the_drive_the_gate_names_is_served() {
+        let (mut c, space) = start(Fake::new(), Some(gate())).unwrap();
+        assert_eq!(space.drive.nsid, 1);
+        assert_eq!(c.hw().admin_opcodes.len(), 6);
+        #[cfg(feature = "write")]
+        c.write(100, 512, BUFFER).unwrap();
+    }
+
+    #[test]
+    fn an_expected_serial_is_checked_in_the_read_only_build_too() {
+        let mut wrong = Fake::new();
+        wrong.serial = *b"OTHER               ";
+        let mut fake = wrong;
+        let cold = disable(&mut fake).unwrap();
+        let result = Controller::start_pinned(fake, cold, IOVA, None, Some(gate().serial));
+        assert!(matches!(result, Err(Error::Unusable(_))));
+        let mut fake = Fake::new();
+        let cold = disable(&mut fake).unwrap();
+        assert!(Controller::start_pinned(fake, cold, IOVA, None, Some(gate().serial)).is_ok());
     }
 }

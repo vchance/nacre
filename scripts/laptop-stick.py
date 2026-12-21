@@ -5,6 +5,8 @@
 Usage: scripts/laptop-stick.py REVISION
        scripts/laptop-stick.py --hardware-report REVISION
        scripts/laptop-stick.py --nvme-report REVISION
+       scripts/laptop-stick.py --nvme-write NVMEREPORT-<rev>.TXT REVISION
+       scripts/laptop-stick.py --nvme-zero NVMEREPORT-<rev>.TXT REVISION
 
 With --hardware-report nothing is measured: the kernel is REVISION's `hw-report`
 build, which writes what the PC's PCI tree and DMAR table hold to the stick and
@@ -19,6 +21,19 @@ report file to the stick it was loaded from; never anything to the drive
 the build with no Write command at all: see `check_read_only`. It leaves
 target/laptop/nvmereport-<rev>/EFI and target/laptop/nacre-nvmereport-<rev>.img.
 
+With --nvme-write the kernel is REVISION's `nvme-write` build, whose driver may
+write to the drive inside one window and nowhere else; with --nvme-zero it is
+REVISION's `nvme-zero` build, the stick that zeroes that window once and serves
+nothing (docs/laptop-write-setup.md). The window is not typed in: it is read
+from a NVMEREPORT file that the read-only report stick wrote, which must show
+exactly one partition of the Nacre type, a good partition table, and a window
+that stays off the backup GPT; serial number, namespace, block size, first
+block and count come from it. The built image must hold the matching build line
+and the gate's own text (`nacre-gate: ...;`) exactly once, with the numbers of
+the report, or the stick is refused. The two builds are never combined. They
+leave target/laptop/nvmewrite-<rev>/EFI (or nvmezero-<rev>) and
+target/laptop/nacre-nvmewrite-<rev>.img (or nacre-nvmezero-<rev>.img).
+
 The kernel measured is REVISION's. The measuring itself (the `bench` feature on
 a PC) is added to it if it has not got it: the commits of the checked-out
 branch marked "Bench-Overlay: laptop" that REVISION lacks are applied to a
@@ -30,6 +45,7 @@ written. It leaves
 """
 import importlib.util
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -49,8 +65,129 @@ def git(*args, cwd=ROOT):
 # and not the first.
 READ_ONLY_MARK = b"driver build: read-only (no Write command exists in this build)"
 WRITE_MARK = b"driver build: write"
+# The zeroing stick's, which is a write build that serves nobody.
+ZERO_MARK = b"driver build: zero ("
 # The build-time window of the write build (docs/design-nvme.md section 5.2).
 GATE_VARIABLES = ("SERIAL", "NSID", "BLOCK", "FIRST", "COUNT")
+# The type of a Nacre pool partition, as the report prints it.
+NACRE_TYPE = "48b6bc8e-8ee2-4916-8b74-dcfd944aabca"
+RECOVERY_TYPE = "de94bba4-06d1-4d40-a16a-bfd50179d6ac"
+# The backup GPT: its 32 blocks of entries and its header, at the end of the
+# drive, on 512-byte blocks. A window may not reach them
+# (nacre_nvme::guard).
+BACKUP_BLOCKS = 33
+
+
+class Refused(Exception):
+    """The report or the build is not one a write stick may be made from."""
+
+
+def parse_report(text):
+    """The window a NVMEREPORT file names: serial, nsid, block, first, count.
+    Raises `Refused` unless the file is a complete report of the read-only
+    build, whose partition table checks, with exactly one partition of the
+    Nacre type, which nothing else overlaps and which stays off the backup
+    GPT."""
+    lines = [line.strip() for line in text.replace("\r", "").split("\n")]
+
+    def one(pattern, what):
+        found = [m for m in (re.fullmatch(pattern, line) for line in lines) if m]
+        if len(found) != 1:
+            raise Refused(f"the report has {len(found)} lines for {what}, not one")
+        return found[0]
+
+    def has(text):
+        return any(line.startswith(text) for line in lines)
+
+    if READ_ONLY_MARK.decode() not in lines or has("driver build: write") or has("driver build: zero"):
+        raise Refused("this is not the report of the read-only build")
+    if "status: complete" not in lines or has("status: STOPPED") or "report: end" not in lines:
+        raise Refused("the report does not say 'status: complete'")
+    if not any("header CRC ok" in line for line in lines) or "gpt: entries CRC ok" not in lines:
+        raise Refused("the report does not show a partition table whose CRCs are right")
+    if not has("controller reset: done"):
+        raise Refused("the report does not say the controller was reset")
+    serial = one(r"serial number: (\S.*?)", "the serial number").group(1)
+    if serial == "?" or not serial.isprintable():
+        raise Refused(f"the serial number is not readable: {serial!r}")
+    namespace = one(r"namespace (\d+): (\d+) blocks of (\d+) bytes, \d+ MiB", "the namespace")
+    nsid, blocks, block = (int(namespace.group(i)) for i in (1, 2, 3))
+    if block not in (512, 4096):
+        raise Refused(f"the block size is {block}, not 512 or 4096")
+    parts = []
+    for line in lines:
+        m = re.fullmatch(r"gpt: partition (\d+) type ([0-9a-f-]{36}) \(.*?\), id \S+, LBA (\d+) to (\d+), .*", line)
+        if m:
+            parts.append((int(m.group(1)), m.group(2), int(m.group(3)), int(m.group(4))))
+    ours = [p for p in parts if p[1] == NACRE_TYPE]
+    if len(ours) != 1:
+        raise Refused(f"the report shows {len(ours)} partitions of the Nacre type; a stick is made for exactly one")
+    number, _, first, last = ours[0]
+    if last < first:
+        raise Refused("the Nacre partition ends before it starts")
+    count = last - first + 1
+    back = blocks - (1 + -(-16384 // block))
+    if first < 34 or first + count > back:
+        raise Refused(f"the partition (LBA {first} to {last}) reaches the start of the disk or the backup GPT (LBA {back} on)")
+    for other, _, a, b in parts:
+        if other != number and a <= last and b >= first:
+            raise Refused(f"partition {other} (LBA {a} to {b}) overlaps the Nacre partition")
+    # The before and after comparison (docs/laptop-write-setup.md section 7)
+    # needs these lines, which only a report stick built from this branch prints.
+    wanted = ["backup GPT", "blocks before the Nacre partition", "blocks after the Nacre partition"]
+    wanted += [f"recovery partition (partition {n})" for n, kind, _, _ in parts if kind == RECOVERY_TYPE]
+    missing = [w for w in wanted
+               if not any(re.match(rf"(sha256 of|not read, larger than \d+ GiB:) {re.escape(w)}", line) for line in lines)]
+    if missing:
+        raise Refused("the report lacks the hash lines of " + ", ".join(missing) + ": the report must come from a "
+                      "report stick built from this branch (the older ones do not hash the backup GPT, the "
+                      "recovery partition or the blocks around the window); build one and make a new report")
+    return dict(serial=serial, nsid=nsid, block=block, first=first, count=count, blocks=blocks)
+
+
+def gate_text(window):
+    """The line the driver holds of its gate (`nacre_nvme::gate::GateText`)."""
+    return (f"nacre-gate: serial={window['serial']} nsid={window['nsid']} block={window['block']} "
+            f"first={window['first']} count={window['count']};")
+
+
+def write_features(zero):
+    """The features of a stick that may write, or an exit: the serving build
+    and the zeroing build are separate, and never one image."""
+    return ["nvme-zero"] if zero else ["nvme-write"]
+
+
+def write_environment(environment, window):
+    """The build environment with the window of the report and nothing else's
+    NACRE_NVME_ variables, and nothing of the caller's that changes what is
+    compiled: RUSTFLAGS, CARGO_ENCODED_RUSTFLAGS, CARGO_BUILD_* and CARGO_FEATURE_*."""
+    clean = {k: v for k, v in environment.items()
+             if not k.startswith(("NACRE_NVME_", "CARGO_BUILD_", "CARGO_FEATURE_"))
+             and k not in ("RUSTFLAGS", "CARGO_ENCODED_RUSTFLAGS")}
+    return dict(clean, NACRE_NVME_SERIAL=window["serial"], NACRE_NVME_NSID=str(window["nsid"]),
+                NACRE_NVME_BLOCK=str(window["block"]), NACRE_NVME_FIRST=str(window["first"]),
+                NACRE_NVME_COUNT=str(window["count"]))
+
+
+def check_write_image(image, window, zero):
+    """Raises `Refused` unless the kernel image holds exactly the driver the
+    stick is for: the write build's line (or the zeroing build's) once, the
+    other builds' never, and the gate's own text, with the report's numbers,
+    once."""
+    wanted, others = (ZERO_MARK, (READ_ONLY_MARK, WRITE_MARK)) if zero else (WRITE_MARK, (READ_ONLY_MARK, ZERO_MARK))
+    if image.count(wanted) != 1:
+        raise Refused(f"the driver build line {wanted.decode()!r} is not in the image exactly once")
+    for other in others:
+        # The write build's line is a prefix of nothing else's: the zeroing build says "zero (".
+        if other in image:
+            raise Refused(f"the image holds another build of the driver: {other.decode()!r}")
+    if not zero and b"nvz: nacre NVMe zeroing stick" in image:
+        raise Refused("the serving stick holds the zeroing stick's text")
+    text = gate_text(window).encode()
+    if image.count(text) != 1:
+        raise Refused(f"the gate text {text.decode()!r} is not in the image exactly once")
+    if image.count(b"nacre-gate: ") != 1:
+        raise Refused("the image holds another gate text")
 
 
 def read_only_features(features):
@@ -78,22 +215,37 @@ def check_read_only(kernel):
         image = f.read()
     if image.count(READ_ONLY_MARK) != 1:
         sys.exit(f"{kernel}: the read-only driver is not in it exactly once; not a stick for the owner's disk")
-    if WRITE_MARK in image:
-        sys.exit(f"{kernel}: it holds the write build of the NVMe driver; not a stick for the owner's disk")
+    if WRITE_MARK in image or ZERO_MARK in image:
+        sys.exit(f"{kernel}: it holds the write or zeroing build of the NVMe driver; not a stick for the owner's disk")
 
 
 def main():
     arguments = sys.argv[1:]
     nvme = arguments[:1] == ["--nvme-report"]
     report = arguments[:1] == ["--hardware-report"]
-    if report or nvme:
+    write = arguments[:1] in (["--nvme-write"], ["--nvme-zero"])
+    zero = arguments[:1] == ["--nvme-zero"]
+    window = None
+    if report or nvme or write:
+        del arguments[0]
+    if write:
+        if len(arguments) != 2 or arguments[1].startswith("-"):
+            sys.exit(__doc__)
+        try:
+            with open(arguments[0], "rb") as f:
+                window = parse_report(f.read().decode("ascii"))
+            features = write_features(zero)
+        except (Refused, UnicodeDecodeError, OSError) as why:
+            sys.exit(f"refusing to make a write stick from {arguments[0]}: {why}")
+        print("window: serial {serial}, namespace {nsid}, {block}-byte blocks, first block {first}, "
+              "{count} blocks ({mib} MiB)".format(**window, mib=window["count"] * window["block"] >> 20))
         del arguments[0]
     if len(arguments) != 1 or arguments[0].startswith("-"):
         sys.exit(__doc__)
     revision = git("rev-parse", "--verify", arguments[0] + "^{commit}")
     short = revision[:7]
     # The report is not added to a revision that lacks it.
-    overlay = [] if report or nvme else git("log", "--reverse", "--no-merges", "--format=%H", f"--grep={MARK}", "HEAD",
+    overlay = [] if report or nvme or write else git("log", "--reverse", "--no-merges", "--format=%H", f"--grep={MARK}", "HEAD",
                                     "^" + revision).split()
 
     source = os.path.join(OUT, "source-" + short)
@@ -105,32 +257,41 @@ def main():
         applied = subprocess.run(["git", "cherry-pick", "--no-commit", *overlay], cwd=source)
         if applied.returncode:
             sys.exit(f"the measuring code does not apply to {short}: resolve it in {source}")
-    what = "reporting with" if report or nvme else "measuring"
+    what = "reporting with" if report or nvme else "writing with" if write else "measuring"
     print(f"{what} {short}" + (f" with {len(overlay)} commit(s) of measuring code added" if overlay else ""))
 
-    build = os.path.join(OUT, "build-nvmereport" if nvme else "build-hwreport" if report else "build")
+    kind = "nvmezero" if zero else "nvmewrite" if write else "nvmereport" if nvme else "hwreport"
+    build = os.path.join(OUT, f"build-{kind}" if (nvme or write) else "build-hwreport" if report else "build")
     feature, variable = ("nvme-report", "NACRE_NVME_REPORT_REV") if nvme else \
         ("hw-report", "NACRE_REPORT_REV") if report else ("bench", "NACRE_BENCH_REV")
     environment = dict(os.environ, **{variable: short})
     if nvme:
         feature = ",".join(read_only_features([feature]))
         environment = read_only_environment(environment)
+    if write:
+        feature = ",".join(features)
+        environment = write_environment(os.environ, window)
     subprocess.run(["cargo", "build", "-q", "--release", "-p", "kernel", "--features", feature,
                     "--target", TARGET, "--target-dir", build],
                    cwd=source, check=True, env=environment)
     kernel = os.path.join(build, TARGET, "release", "kernel.efi")
     if nvme:
         check_read_only(kernel)
+    if write:
+        with open(kernel, "rb") as f:
+            try:
+                check_write_image(f.read(), window, zero)
+            except Refused as why:
+                sys.exit(f"{kernel}: {why}; not a stick for the owner's disk")
 
-    kind = "nvmereport" if nvme else "hwreport"
-    folder = f"{kind}-{short}" if report or nvme else short
+    folder = f"{kind}-{short}" if report or nvme or write else short
     boot = os.path.join(OUT, folder, "EFI", "BOOT")
     os.makedirs(boot, exist_ok=True)
     shutil.copy(kernel, os.path.join(boot, "BOOTX64.EFI"))
     spec = importlib.util.spec_from_file_location("matrix", os.path.join(ROOT, "scripts", "test-matrix.py"))
     matrix = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(matrix)
-    image = os.path.join(OUT, f"nacre-{kind if report or nvme else 'bench'}-{short}.img")
+    image = os.path.join(OUT, f"nacre-{kind if report or nvme or write else 'bench'}-{short}.img")
     matrix.make_stick(kernel, image)
     print(f"copy  {os.path.join(OUT, folder, 'EFI')}  to the top of a FAT32 stick\nimage {image}")
 

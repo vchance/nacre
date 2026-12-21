@@ -23,7 +23,7 @@ use nacre_blk::{
     CONFIG_WCE, ID_BYTES, MAX_TRANSFER, S_IOERR, S_OK, S_UNSUPP, T_FLUSH, T_GET_ID, T_IN, T_OUT,
     USED_IDX, WRITEBACK_AT, BeforeClaim,
 };
-use user::blockserve::{serve, Buffers, Device, Outcome};
+use user::blockserve::{serve, Buffers, Device, Outcome, Root, Roots};
 use user::{
     allocate, clock, create_notification, device_memory, dma_attach, dma_create, dma_map,
     interrupt_ack, interrupt_bind, map, message, pci_claim, pci_info, pci_virtio, println,
@@ -275,7 +275,7 @@ fn bring(index: usize, address: u32, mark: Mark) -> Result<(), &'static str> {
     let logical = info.logical;
     let mut device = Virtio { regs, notify: notify_regs, layout, size, posted, logical };
     let buffers = Buffers { space, at: CLIENT_AT, iova: CLIENT_IOVA };
-    serve(&mut device, CLIENTS, buffers, info, root, origin)
+    serve(&mut device, CLIENTS, buffers, info, Roots { read: Root { slot: root, origin, start: 0, blocks: info.blocks }, write: None })
 }
 
 /// The one queue of the function, as the session loop drives it.

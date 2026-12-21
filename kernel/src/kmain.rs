@@ -22,6 +22,9 @@ use crate::window;
 /// Programs from the `user` crate, built by `build.rs` for this architecture.
 /// The kernel starts only `ROOT`, which gets the others as memory objects, by
 /// name, and starts them.
+#[cfg(all(feature = "nvme-zero", any(feature = "nvme-write", feature = "block", feature = "nvme-report")))]
+compile_error!("the NVMe zeroing stick is a kernel of its own: not with nvme-write, block or nvme-report");
+
 mod programs {
     macro_rules! program {
         ($name:literal) => {
@@ -39,7 +42,7 @@ mod programs {
     pub const IMAGES: [(&str, &[u8]); 2] = [("scale", program!("scale")), ("bench", b"1")];
     /// The virtio-blk and NVMe drivers and the storage manager (docs/storage.md). The
     /// test kernel's seventeen images stay as they are.
-    #[cfg(all(feature = "block", not(any(feature = "shell", feature = "scale", feature = "nvme-report", feature = "net"))))]
+    #[cfg(all(feature = "block", not(any(feature = "shell", feature = "scale", feature = "nvme-report", feature = "nvme-zero", feature = "net"))))]
     pub const IMAGES: [(&str, &[u8]); 6] = [
         ("block", program!("block")),
         ("nvme", program!("nvme")),
@@ -52,12 +55,16 @@ mod programs {
     /// marker entry that tells the root task to run it and nothing else.
     #[cfg(all(feature = "nvme-report", not(any(feature = "shell", feature = "scale", feature = "net"))))]
     pub const IMAGES: [(&str, &[u8]); 2] = [("nvme", program!("nvme")), ("report", b"1")];
+    /// The NVMe zeroing stick: the driver, and a marker entry that tells the
+    /// root task to run it in its zero mode and nothing else.
+    #[cfg(all(feature = "nvme-zero", not(any(feature = "shell", feature = "scale", feature = "nvme-report", feature = "net"))))]
+    pub const IMAGES: [(&str, &[u8]); 2] = [("nvme", program!("nvme")), ("zero", b"1")];
     /// The virtio-net driver alone (docs/design-network.md stage N2): the
     /// root task claims the function and hands it over (decision 5).
     #[cfg(all(feature = "net", not(any(feature = "shell", feature = "scale"))))]
     pub const IMAGES: [(&str, &[u8]); 1] = [("vnet", program!("vnet"))];
     /// The tests' programs.
-    #[cfg(not(any(feature = "shell", feature = "scale", feature = "block", feature = "nvme-report", feature = "net")))]
+    #[cfg(not(any(feature = "shell", feature = "scale", feature = "block", feature = "nvme-report", feature = "nvme-zero", feature = "net")))]
     pub const IMAGES: [(&str, &[u8]); 17] = [
         ("producer", program!("producer")),
         ("consumer", program!("consumer")),

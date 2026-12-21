@@ -159,11 +159,18 @@ stick out.
 (K1, K2: behind a root port, alone in its group) to the `nvme` program in its
 report mode, which is the only program in the image. The program sends
 Identify (controller, namespace list, namespace), creates one I/O queue pair
-and sends **Read** of LBA 0 to 33, in as many reads as its 64 KiB buffer takes.
-Reading is counted: at most 34 logical blocks in all (`nacre_nvme::report::
-BLOCK_CAP`, the cap), 17,408 bytes on a 512-byte drive, 139,264 on a 4 KiB one.
-It names the cap in the report. Nothing else on the drive is read: not the
-backup GPT, not a partition, not an entry that lies past LBA 33 (it says so).
+and sends **Read** of LBA 0 to 33 (34 blocks, `nacre_nvme::report::BLOCK_CAP`),
+and then of the ranges that the partition table found there names, and only
+those (`report::plan`): the backup GPT (the last 33 blocks), 64 blocks just
+before and just after each partition of the Nacre type, and each Windows
+recovery partition whole (a larger one than 8 GiB is named and not read). It
+plans them only from a primary table whose CRCs are right; otherwise it reads
+the backup GPT alone. Reading is counted: every read asks the budget, which the
+plan raised by exactly what it names, and the report says `blocks read: N of at
+most N`. Each range has a `sha256 of ...` line, so that two reports of the
+drive, before and after anything that may write to it, can be compared line by
+line (`docs/laptop-write-setup.md`, section 7). Nothing else on the drive is
+read.
 
 **What it will never do.**
 

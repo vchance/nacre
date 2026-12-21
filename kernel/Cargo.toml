@@ -48,6 +48,13 @@ hw-report = []
 # the machine. Never with `nvme-write`.
 nvme-report = []
 
+# The zeroing stick (docs/design-nvme.md section 15): the `nvme` driver in its
+# zero mode and no other program. Built with the same NACRE_NVME_* window as
+# `nvme-write`; it zeroes that window once, checks it reads back as zero and
+# shuts the drive down cleanly. A kernel of its own, never with `nvme-write`,
+# `block` or `nvme-report`: it must not be the stick that serves.
+nvme-zero = []
+
 [[bin]]
 name = "kernel"
 path = "src/main.rs"
