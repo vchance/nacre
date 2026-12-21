@@ -195,7 +195,7 @@ jobs:
             cargo clippy -p kernel --target "$target" -- -A clippy::all -D clippy::undocumented_unsafe_blocks
             cargo clippy -p kernel --features shell --target "$target" -- -A clippy::all -D clippy::undocumented_unsafe_blocks
           done
-          for feature in block nvme-write bench hw-report nvme-report; do
+          for feature in block nvme-write nvme-zero bench hw-report nvme-report; do
             cargo clippy -p kernel --features "$feature" --target x86_64-unknown-uefi -- -A clippy::all -D clippy::undocumented_unsafe_blocks
           done
       - name: Programs, both targets
@@ -203,6 +203,7 @@ jobs:
           for target in aarch64-unknown-none x86_64-unknown-none; do
             cargo clippy -p user --bins --target "$target" -- -A clippy::all -D clippy::undocumented_unsafe_blocks
             cargo clippy -p user --bins --features nvme-write --target "$target" -- -A clippy::all -D clippy::undocumented_unsafe_blocks
+            cargo clippy -p user --bins --features nvme-zero --target "$target" -- -A clippy::all -D clippy::undocumented_unsafe_blocks
           done
 
   # Miri runs nightly, not here: see nightly.yml and scripts/miri.sh.
@@ -388,6 +389,8 @@ jobs:
         run: |
           sudo apt-get update -q
           sudo apt-get install -qy qemu-system-x86 ovmf
+      - name: what the write and zeroing sticks decide, without building one
+        run: python3 scripts/test-write-stick.py
       - name: build the report stick
         run: python3 scripts/laptop-stick.py --nvme-report HEAD
       - name: boot it from USB, not from USB, and with a drive that is not handed out
