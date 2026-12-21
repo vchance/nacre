@@ -80,12 +80,12 @@ pub enum BringUp<E> {
 /// Negotiates, programs `queues` (queue `i` gets `queues[i]`) and sets
 /// `DRIVER_OK`. `negotiate` gets the device's feature bits and returns the
 /// ones to write, or the driver's reason for refusing. On refusal the status
-/// is `FAILED`.
+/// is `FAILED`. On success, the feature bits that were written.
 pub fn bring_up<E>(
     bar: &mut impl Regs,
     negotiate: impl FnOnce(u64) -> Result<u64, E>,
     queues: &[Queue],
-) -> Result<(), BringUp<E>> {
+) -> Result<u64, BringUp<E>> {
     bar.write8(DEVICE_STATUS, 0);
     bar.write8(DEVICE_STATUS, ACKNOWLEDGE);
     bar.write8(DEVICE_STATUS, ACKNOWLEDGE | DRIVER);
@@ -125,7 +125,7 @@ pub fn bring_up<E>(
         }
     }
     bar.write8(DEVICE_STATUS, ACKNOWLEDGE | DRIVER | FEATURES_OK | DRIVER_OK);
-    Ok(())
+    Ok(wanted)
 }
 
 fn read_features(bar: &mut impl Regs) -> u64 {

@@ -5,8 +5,11 @@
 use std::cell::RefCell;
 
 use nacre_virtio::net::{
-    self, config, drain, feature, is_net, negotiate, received, Config, Misuse, Queue, Received,
-    Refuse, Resets, Stall, Used, UsedRing, Violation, ACCEPTED, BUFFER, HEADER, PER_WAKE,
+    self, bar_fits, bits, config, mac_word, Action, Backlog, Event, Wakes, MAX_BAR, STORM_WAKES,
+    POLL_BACKOFF_MAX_NS, POLL_NS,
+     drain, feature, is_net, negotiate, received, rx_batch, Config, Misuse, Queue,
+    Received, Refuse, Resets, RxSink, Stall, Used, UsedRing, Violation, ACCEPTED, BUFFER, HEADER,
+    PER_WAKE,
 };
 use nacre_virtio::{
     bring_up, reset, status, virtqueue, Bar, Mark, Queue as Placed, Reject, Regs, ACCESS_PLATFORM,
@@ -378,7 +381,10 @@ fn the_transport_resets_and_brings_the_device_up_again() {
     ];
     let mut bar = Bar::with_queues(GOOD | feature::CSUM, &[256, 256]);
     let take = |offered| negotiate(Mark::Confined, offered);
-    bring_up(&mut bar, take, &queues).unwrap();
+    let written = bring_up(&mut bar, take, &queues).unwrap();
+    // The caller learns the bits that were written, with no second read of
+    // what the device offers.
+    assert_eq!(written, GOOD);
     assert_eq!(status(&bar) & 4, 4);
     assert!(reset(&mut bar, || panic!("the fake resets at once")));
     assert_eq!(status(&bar), 0);
@@ -440,4 +446,207 @@ fn queue_sizes_are_checked() {
     assert!(Queue::new(3).is_none());
     assert!(Queue::new(512).is_none());
     assert_eq!(Queue::new(net::QUEUE).unwrap().size(), 256);
+}
+
+/// The stack's side of an RX wake: headers by id (default: a plain frame),
+/// whether the completion ring has room, and what was done.
+struct Sink {
+    headers: std::collections::HashMap<u16, Option<[u8; HEADER]>>,
+    room: bool,
+    delivered: Vec<(u16, usize)>,
+    runts: usize,
+    republished: Vec<u16>,
+}
+
+impl Sink {
+    fn new() -> Sink {
+        Sink { headers: Default::default(), room: true, delivered: vec![], runts: 0, republished: vec![] }
+    }
+}
+
+impl RxSink for Sink {
+    fn header(&mut self, id: u16) -> Option<[u8; HEADER]> {
+        self.headers.get(&id).copied().unwrap_or(Some([0; HEADER]))
+    }
+
+    fn frame(&mut self, used: Used, length: usize) -> bool {
+        if self.room {
+            self.delivered.push((used.id, length));
+        }
+        self.room
+    }
+
+    fn runt(&mut self) {
+        self.runts += 1;
+    }
+
+    fn republish(&mut self, id: u16, _at: u16, _idx: u16) {
+        self.republished.push(id);
+    }
+}
+
+fn ids(map: [u64; 4]) -> Vec<u16> {
+    bits(map).collect()
+}
+
+const FRAME: u32 = (HEADER + 60) as u32;
+
+#[test]
+fn a_violation_mid_batch_keeps_every_later_buffer_of_the_batch() {
+    let mut device = Device::new(16);
+    let mut queue = Queue::new(16).unwrap();
+    for id in 0..6 {
+        give(&mut queue, &device, id);
+    }
+    for id in 0..5u32 {
+        device.complete(id, FRAME);
+    }
+    // Entry 2 carries a segmentation type that was never negotiated.
+    let mut gso = [0u8; HEADER];
+    gso[1] = 1;
+    let mut sink = Sink::new();
+    sink.headers.insert(2, Some(gso));
+    let mut requeue = [0u64; 4];
+    assert_eq!(rx_batch(&mut queue, &device, &mut requeue, &mut sink).unwrap_err(), Violation::Gso);
+    // 0 and 1 went to the stack; 2, 3 and 4 were taken from the device and
+    // must not be lost; 5 was never completed and is still the device's.
+    assert_eq!(sink.delivered, vec![(0, 60), (1, 60)]);
+    assert_eq!(ids(requeue), vec![2, 3, 4]);
+    assert_eq!(ids(queue.reset_with(requeue)), vec![2, 3, 4, 5]);
+}
+
+#[test]
+fn a_violation_in_the_ring_after_good_entries_still_delivers_them() {
+    let mut device = Device::new(16);
+    let mut queue = Queue::new(16).unwrap();
+    for id in 0..3 {
+        give(&mut queue, &device, id);
+    }
+    device.complete(0, FRAME);
+    device.complete(1, FRAME);
+    device.complete(1, FRAME); // a double completion
+    let mut sink = Sink::new();
+    let mut requeue = [0u64; 4];
+    assert_eq!(rx_batch(&mut queue, &device, &mut requeue, &mut sink).unwrap_err(), Violation::NotOutstanding);
+    assert_eq!(sink.delivered, vec![(0, 60), (1, 60)]);
+    assert_eq!(requeue, [0; 4]);
+    assert_eq!(ids(queue.reset_with(requeue)), vec![2]);
+}
+
+#[test]
+fn a_frame_the_stack_has_no_room_for_goes_back_to_the_device() {
+    let mut device = Device::new(16);
+    let mut queue = Queue::new(16).unwrap();
+    give(&mut queue, &device, 0);
+    give(&mut queue, &device, 1);
+    device.complete(0, FRAME);
+    device.complete(1, (HEADER + 4) as u32); // a runt
+    let mut sink = Sink::new();
+    sink.room = false;
+    let mut requeue = [0u64; 4];
+    let rx = rx_batch(&mut queue, &device, &mut requeue, &mut sink).unwrap();
+    assert!(rx.republished && !rx.more);
+    assert!(sink.delivered.is_empty(), "nothing was delivered, so nothing counts as received");
+    assert_eq!((sink.runts, sink.republished.clone()), (1, vec![0, 1]));
+    assert_eq!(queue.outstanding(), 2, "both buffers are the device's again");
+}
+
+#[test]
+fn a_pool_that_is_gone_passes_nothing_on() {
+    let mut device = Device::new(16);
+    let mut queue = Queue::new(16).unwrap();
+    give(&mut queue, &device, 3);
+    device.complete(3, FRAME);
+    let mut sink = Sink::new();
+    sink.headers.insert(3, None);
+    let mut requeue = [0u64; 4];
+    rx_batch(&mut queue, &device, &mut requeue, &mut sink).unwrap();
+    assert!(sink.delivered.is_empty());
+    assert_eq!(sink.republished, vec![3]);
+}
+
+fn flush_with_room(backlog: &mut Backlog, room: usize) -> (bool, Vec<Event>) {
+    let mut posted = Vec::new();
+    let empty = backlog.flush(|event| {
+        if posted.len() == room {
+            return false;
+        }
+        posted.push(event);
+        true
+    });
+    (empty, posted)
+}
+
+#[test]
+fn a_full_completion_ring_loses_nothing_of_the_backlog() {
+    let mut backlog = Backlog::default();
+    for id in [5, 6, 7] {
+        backlog.tx_done(id);
+    }
+    // Asked for twice, said once: the state is what counts.
+    backlog.link();
+    backlog.link();
+    let (empty, first) = flush_with_room(&mut backlog, 2);
+    assert!(!empty);
+    assert_eq!(first, vec![Event::TxDone(5), Event::TxDone(6)]);
+    let (empty, rest) = flush_with_room(&mut backlog, 8);
+    assert!(empty);
+    assert_eq!(rest, vec![Event::TxDone(7), Event::Link]);
+    assert_eq!(flush_with_room(&mut backlog, 8), (true, vec![]));
+}
+
+#[test]
+fn gone_comes_last_and_survives_a_full_ring() {
+    let mut backlog = Backlog::default();
+    backlog.link();
+    backlog.gone();
+    assert_eq!(flush_with_room(&mut backlog, 0), (false, vec![]));
+    assert_eq!(flush_with_room(&mut backlog, 8), (true, vec![Event::Link, Event::Gone]));
+}
+
+#[test]
+fn wakes_that_get_nothing_done_fall_back_to_masked_polling_with_backoff() {
+    let mut wakes = Wakes::default();
+    // Wakes that did something are never a storm.
+    for _ in 0..10 * STORM_WAKES {
+        assert_eq!(wakes.observe(true, true), Action::Interrupts);
+    }
+    // Idle ticks without a wake are not a storm either.
+    for _ in 0..10 * STORM_WAKES {
+        assert_eq!(wakes.observe(false, false), Action::Interrupts);
+    }
+    for _ in 0..STORM_WAKES - 1 {
+        assert_eq!(wakes.observe(true, false), Action::Interrupts);
+    }
+    assert_eq!(wakes.observe(true, false), Action::Masked(POLL_NS));
+    assert!(wakes.polling());
+    // Masked: the wait backs off while nothing happens.
+    let mut last = POLL_NS;
+    for _ in 0..20 {
+        let Action::Masked(wait) = wakes.observe(false, false) else { panic!("still masked") };
+        assert!(wait >= last && wait <= POLL_BACKOFF_MAX_NS);
+        last = wait;
+    }
+    assert_eq!(last, POLL_BACKOFF_MAX_NS);
+    // Progress brings the interrupt back, once, and the count starts again.
+    assert_eq!(wakes.observe(false, true), Action::Unmask);
+    assert!(!wakes.polling());
+    assert_eq!(wakes.observe(true, false), Action::Interrupts);
+}
+
+#[test]
+fn the_link_message_carries_the_validated_mac() {
+    let word = mac_word(MAC);
+    assert_eq!(word, 0x5634_1200_5452);
+    assert_eq!(word.to_le_bytes()[..6], MAC);
+    assert_eq!(word >> 48, 0);
+}
+
+#[test]
+fn a_bar_over_128_mib_would_overlap_the_queue_windows() {
+    assert_eq!(MAX_BAR, 128 << 20);
+    assert!(bar_fits(MAX_BAR));
+    assert!(bar_fits(16 << 10));
+    assert!(!bar_fits(MAX_BAR + 4096));
+    assert!(!bar_fits(0));
 }

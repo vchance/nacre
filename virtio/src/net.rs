@@ -255,6 +255,8 @@ pub enum Misuse {
     Length,
     /// The device holds that buffer already.
     Held,
+    /// An opcode the stack may not send.
+    Opcode,
 }
 
 /// A used entry the device gave back, checked.
@@ -383,6 +385,27 @@ impl Queue {
         *self = Queue { size: self.size, held: [0; 4], count: 0, avail: 0, seen: 0 };
         held
     }
+
+    /// [`Queue::reset`], and the buffers in `extra` (taken back from the
+    /// device earlier and not yet given again) merged in: the buffers the
+    /// driver must give the device once it is up again.
+    pub fn reset_with(&mut self, extra: [u64; 4]) -> [u64; 4] {
+        let mut held = self.reset();
+        for (word, more) in held.iter_mut().zip(extra) {
+            *word |= more;
+        }
+        held
+    }
+}
+
+/// Sets bit `id` of a bitmap of buffers.
+pub fn mark(map: &mut [u64; 4], id: u16) {
+    map[usize::from(id / 64) % 4] |= 1 << (id % 64);
+}
+
+/// The ids whose bits are set, lowest first.
+pub fn bits(map: [u64; 4]) -> impl Iterator<Item = u16> {
+    (0..256u16).filter(move |&id| map[usize::from(id / 64)] & 1 << (id % 64) != 0)
 }
 
 /// The used ring as the program reads it: each call is one read of the
@@ -415,6 +438,233 @@ pub fn drain(
         each(queue.take(id, len, limit)?);
     }
     Ok((take, usize::from(new) > take))
+}
+
+/// What `vnet` does with each RX buffer the device hands back. The program
+/// owns the pool and the stack's ring; [`rx_batch`] owns the decisions.
+pub trait RxSink {
+    /// The first [`HEADER`] bytes of buffer `id`, copied out once. `None`
+    /// if the pool is gone from under the driver: the buffer is then not
+    /// passed on.
+    fn header(&mut self, id: u16) -> Option<[u8; HEADER]>;
+    /// Tells the stack about a frame of `length` bytes after the header.
+    /// `false` if the stack's completion ring has no room: the frame is
+    /// dropped (and not counted as received).
+    fn frame(&mut self, used: Used, length: usize) -> bool;
+    /// A frame shorter than an Ethernet header was dropped.
+    fn runt(&mut self);
+    /// Buffer `id` was given to the device again: write its descriptor and
+    /// publish it at available-ring position `at`, with `idx` after it.
+    fn republish(&mut self, id: u16, at: u16, idx: u16);
+}
+
+/// What one RX wake did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Rx {
+    /// More used entries were waiting past the bound.
+    pub more: bool,
+    /// At least one buffer went straight back to the device: it needs a
+    /// kick.
+    pub republished: bool,
+}
+
+/// Takes at most [`PER_WAKE`] used RX entries from `ring`, checks each
+/// against its header and hands it to `sink`. A frame the stack has no room
+/// for and a runt go straight back to the device. On a violation at entry
+/// `k` of the batch, every buffer of entries `k` to the end, which the
+/// queue has already taken from the device, is put in `requeue`: the reset
+/// that follows gives them back with [`Queue::reset_with`]. (The violating
+/// entry of the ring itself, if it was the ring's, is still the device's as
+/// far as the queue knows, and comes back from the reset on its own.)
+pub fn rx_batch(
+    queue: &mut Queue,
+    ring: &impl UsedRing,
+    requeue: &mut [u64; 4],
+    sink: &mut impl RxSink,
+) -> Result<Rx, Violation> {
+    let mut done = [Used { id: 0, len: 0 }; PER_WAKE];
+    let mut n = 0;
+    let drained = drain(queue, ring, PER_WAKE, |_| BUFFER as u32, |used| {
+        done[n] = used;
+        n += 1;
+    });
+    let mut republished = false;
+    for k in 0..n {
+        let used = done[k];
+        let checked = match sink.header(used.id) {
+            Some(header) => received(used.len, &header),
+            None => Ok(Received::Runt),
+        };
+        let back = match checked {
+            Ok(Received::Frame(length)) => !sink.frame(used, length),
+            Ok(Received::Runt) => {
+                sink.runt();
+                true
+            }
+            Err(violation) => {
+                for rest in &done[k..n] {
+                    mark(requeue, rest.id);
+                }
+                return Err(violation);
+            }
+        };
+        if back {
+            match queue.give(used.id) {
+                Ok((at, idx)) => {
+                    sink.republish(used.id, at, idx);
+                    republished = true;
+                }
+                Err(_) => mark(requeue, used.id),
+            }
+        }
+    }
+    let (_, more) = drained?;
+    Ok(Rx { more, republished })
+}
+
+/// A completion for the stack that the ring had no room for yet.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Event {
+    /// TX buffer `id` is the stack's again.
+    TxDone(u16),
+    /// The link state, the MAC or the reset count changed.
+    Link,
+    /// The device is retired.
+    Gone,
+}
+
+/// Completions owed to the stack, kept until the completion ring has room:
+/// a full ring delays them and never loses them or aborts a recovery. `Link`
+/// is a state, not a count: asking twice owes one.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Backlog {
+    tx: [u64; 4],
+    link: bool,
+    gone: bool,
+}
+
+impl Backlog {
+    /// Owes the stack TX buffer `id`.
+    pub fn tx_done(&mut self, id: u16) {
+        mark(&mut self.tx, id);
+    }
+
+    /// Owes the stack a `LINK`.
+    pub fn link(&mut self) {
+        self.link = true;
+    }
+
+    /// Owes the stack `GONE`.
+    pub fn gone(&mut self) {
+        self.gone = true;
+    }
+
+    /// Whether nothing is owed.
+    pub fn is_empty(&self) -> bool {
+        self.tx == [0; 4] && !self.link && !self.gone
+    }
+
+    /// Posts what is owed, TX buffers first, then `LINK`, then `GONE`,
+    /// until `post` says there is no room. Whatever was not posted stays
+    /// owed. Whether nothing is owed now.
+    pub fn flush(&mut self, mut post: impl FnMut(Event) -> bool) -> bool {
+        for id in bits(self.tx) {
+            if !post(Event::TxDone(id)) {
+                return false;
+            }
+            self.tx[usize::from(id / 64)] &= !(1 << (id % 64));
+        }
+        if self.link {
+            if !post(Event::Link) {
+                return false;
+            }
+            self.link = false;
+        }
+        if self.gone {
+            if !post(Event::Gone) {
+                return false;
+            }
+            self.gone = false;
+        }
+        true
+    }
+}
+
+/// The MAC as one word for `LINK`, first byte lowest. Always from the
+/// address `config` validated at bring-up, never read from the device again.
+pub fn mac_word(mac: [u8; 6]) -> u64 {
+    mac.iter().rev().fold(0, |word, &byte| word << 8 | u64::from(byte))
+}
+
+/// The most BAR bytes `vnet` maps: its queue windows start 128 MiB after the
+/// BAR's, so a larger BAR would map over them.
+pub const MAX_BAR: usize = 128 << 20;
+
+/// Whether a BAR of `bytes` can be mapped without touching the windows
+/// that follow it.
+pub fn bar_fits(bytes: usize) -> bool {
+    bytes > 0 && bytes <= MAX_BAR
+}
+
+/// Without a message the driver looks this often (4.6).
+pub const POLL_NS: u64 = 1_000_000;
+/// Masked polling backs off to this.
+pub const POLL_BACKOFF_MAX_NS: u64 = 64_000_000;
+/// Consecutive wakes that get nothing done before the interrupt is taken
+/// for a storm (4.6).
+pub const STORM_WAKES: u32 = 64;
+
+/// What the wait loop does next, from [`Wakes::observe`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Action {
+    /// Wait for the interrupt (or the next timer) as usual, acknowledging it.
+    Interrupts,
+    /// The interrupt stays masked (not acknowledged): wait this long, then
+    /// look.
+    Masked(u64),
+    /// Progress was made while masked: acknowledge the interrupt once and go
+    /// back to waiting for it.
+    Unmask,
+}
+
+/// Counts wakes that find no work. A device that raises interrupts without
+/// end then costs the driver one look a millisecond, backing off to 64 ms,
+/// not its core.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Wakes {
+    idle: u32,
+    masked: Option<u64>,
+}
+
+impl Wakes {
+    /// Whether the interrupt is being left masked.
+    pub fn polling(&self) -> bool {
+        self.masked.is_some()
+    }
+
+    /// After a pass of the loop: whether an interrupt woke it, and whether
+    /// it found anything to do.
+    pub fn observe(&mut self, woke: bool, progress: bool) -> Action {
+        if progress {
+            self.idle = 0;
+            return if self.masked.take().is_some() { Action::Unmask } else { Action::Interrupts };
+        }
+        if let Some(wait) = self.masked {
+            let wait = (wait * 2).min(POLL_BACKOFF_MAX_NS);
+            self.masked = Some(wait);
+            return Action::Masked(wait);
+        }
+        if !woke {
+            self.idle = 0;
+            return Action::Interrupts;
+        }
+        self.idle += 1;
+        if self.idle < STORM_WAKES {
+            return Action::Interrupts;
+        }
+        self.masked = Some(POLL_NS);
+        Action::Masked(POLL_NS)
+    }
 }
 
 /// Resets within a window, and when to stop resetting (4.7): at most
