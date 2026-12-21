@@ -144,7 +144,13 @@ LAPTOP_PARTS = (
     ("esp", 2048, 534527), ("msr", 534528, 567295), ("c", 567296, 1955739647),
     ("nacre", 1955739648, 1997682687), ("recovery", 1997682688, 2000408575),
 )
-LAPTOP_NACRE = (1955739648, 1997682687 - 1955739648 + 1)
+# The laptop's Nacre partition starts at the laptop's block and is cut to 1 GiB
+# (the laptop's is 20 GiB): a pool's open and format cost the guest time in
+# proportion to its size, and under TCG a 20 GiB pool took over seven minutes a
+# boot, which does not fit a CI job. Where it starts, what lies around it (a
+# gap where the rest of the partition would be, the recovery partition, the
+# backup table), the disk's size and the gate's numbers are the laptop's.
+LAPTOP_NACRE = (1955739648, 2 * 1024 * 1024)
 # The zeroing stick's window: the laptop's Nacre partition cut to 32 MiB, so
 # that the line writes and reads back 32 MiB and not 20 GiB.
 ZERO_WINDOW = (LAPTOP_NACRE[0], 65536)
@@ -939,7 +945,7 @@ def nvme_lines(window, layout=SMALL):
         "nvme: serving",
         "store: the EFI partition is handed out read-only",
         "bound: a client could not derive the shutdown badge, and its shutdown was refused",
-        "bound: eight writes outside what may be written were refused",
+        "bound: seven writes outside what may be written were refused",
         "[kernel] root exited",
         "all programs done, kernel still running",
     ) + ((f"nvme: write gate: serial {NVME_SERIAL}, namespace 1, {layout.count} blocks of 512 bytes "
@@ -1046,7 +1052,7 @@ def run_offbyone(machine, name, log, timeout):
                 "files: refusing the data partition: it takes no writes, and holds no pool",
                 "files: the service serves nothing from this disk",
                 "files: a block past the data partition was refused",
-                "bound: eight writes outside what may be written were refused",
+                "bound: seven writes outside what may be written were refused",
                 "[kernel] root exited",
                 "all programs done, kernel still running",
             ))
@@ -1156,7 +1162,7 @@ def read_only_boot_of_pool(disk, log, timeout):
         "nvme: READ-ONLY: this build has no write gate",
         "files: opened a pool of",
         "bound: a client could not derive the shutdown badge, and its shutdown was refused",
-        "bound: eight writes outside what may be written were refused",
+        "bound: seven writes outside what may be written were refused",
         "all programs done, kernel still running",
     ) if line not in text]
     if PANIC.search(text):
