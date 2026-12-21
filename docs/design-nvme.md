@@ -423,7 +423,9 @@ firmware set it.
 out only if: the bridge is a PCI Express root port (its own capability says
 so) on a root bus, which the walk followed; its secondary bus is its only bus
 (subordinate = secondary); it is function 0 of a device with no other
-function; the endpoint is function 0 and the only function found on that bus;
+function, functions 1 to 7 of its device being asked whatever function 0's
+header says (`rule::siblings`), since the walk asks them only when it says
+so; the endpoint is function 0 and the only function found on that bus;
 no function answers there that the walk does not list (`rule::hidden`:
 functions 1 to 7 of device 0, and with ARI forwarding on, every other routing
 ID); the kernel kept every function it found; and the `DMAR` table puts the

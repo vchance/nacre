@@ -8,7 +8,8 @@
 //! * an endpoint on a root bus, function 0 of a device with no other
 //!   function: its group is itself;
 //! * an endpoint behind a **root port** that is itself on a root bus, where
-//!   the port is function 0 of a device with no other function, the port's
+//!   the port is function 0 of a device with no other function (functions
+//!   1 to 7 are asked whatever function 0 says), the port's
 //!   secondary bus is its only bus (nothing deeper), and the endpoint is the
 //!   only function found on it. Its group is the port and the endpoint. The
 //!   port is never handed out (it is not an endpoint), so the group holds at
@@ -103,6 +104,9 @@ pub struct Port {
     /// A function other than device 0 function 0 answers on its secondary
     /// bus, listed by the walk or not ([`hidden`]).
     pub hidden: bool,
+    /// A function 1 to 7 of its own device answers, whether or not
+    /// function 0 says it has others ([`siblings`]).
+    pub siblings: bool,
     /// The kernel set it to isolate and forward for an endpoint behind it
     /// ([`isolate`]), and it did not take the settings.
     pub refused: bool,
@@ -115,8 +119,25 @@ pub fn port(config: &impl ConfigRead, bridge: &Function) -> Port {
         root: matches!(bridge.header, Header::Bridge { .. })
             && express.is_some_and(|e| e.port == PortType::RootPort),
         hidden: hidden(config, bridge),
+        siblings: siblings(config, bridge),
         refused: false,
     }
+}
+
+/// Whether a function 1 to 7 of the device of the bridge `bridge` answers.
+/// The walk looks for them only if function 0's header says it has others
+/// (`pci::enumerate`); a port that does not say so may still share its
+/// device with another port, and what is behind that one with what is behind
+/// it. Asked of bridges only: an endpoint's device is the walk's to list.
+pub fn siblings(config: &impl ConfigRead, bridge: &Function) -> bool {
+    if !matches!(bridge.header, Header::Bridge { .. }) {
+        return false;
+    }
+    let at = bridge.address;
+    (0..8).filter(|&f| f != at.function()).any(|f| {
+        Address::new(at.segment(), at.bus(), at.device(), f)
+            .is_some_and(|other| !matches!(config.read(other, 0) as u16, 0 | 0xffff))
+    })
 }
 
 /// Whether a function other than device 0 function 0 answers behind the
@@ -231,7 +252,7 @@ fn behind_root_port(function: &Function, parent: Address, tree: &impl Tree) -> R
     {
         return Err(Reason::BehindBridge);
     }
-    if !alone(tree, parent) {
+    if !alone(tree, parent) || facts.siblings {
         return Err(Reason::SharedPort);
     }
     let segment = function.address.segment();

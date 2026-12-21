@@ -320,6 +320,7 @@ fn the_laptops_report_says_so() {
         "  behind 00:1d.0 8086:43b0 Some(RootPort)",
         "  port ACS: capability SV TB RR CR UF; control none",
         "  other functions on its bus: 0; functions of the port's device: 1",
+        "  functions 1 to 7 of the port's device, asked whatever function 0 says: none answers",
         "  unit 2: the kernel would drive it",
         "  BAR0 at 0xb0000000, below 4 GiB",
         "  today: Confined { unit: 2, weaker: false }",
@@ -525,4 +526,29 @@ fn reserved_memory_or_an_undriven_unit_holds_it_back() {
     let named = Config::parse(b"trusted-dma=01:00.0");
     assert_eq!(verdict(endpoint, Machine::None, &named, &tree), Verdict::Trusted);
     assert_eq!(verdict(endpoint, Machine::Unreadable, &named, &tree), Verdict::Refused(Reason::NotDriven));
+}
+
+#[test]
+fn a_port_whose_device_hides_another_function_is_refused() {
+    // 00:1d.0 does not say it has other functions, but 00:1d.1, a second
+    // root port with an endpoint of its own, answers. The walk finds three
+    // functions and misses the second port and what is behind it.
+    let dmar = catch_all(None);
+    let mut s = one_port(ACS_ALL);
+    s.root_port(at(0, 0x1d, 1), 2, ACS_ALL, false);
+    s.endpoint(at(2, 0, 0), (0x1234, 0x11e8), 0x00_ff00, false);
+    let tree = walk(&s, 255);
+    assert_eq!(tree.functions.len(), 3);
+    assert!(tree.port(at(0, 0x1d, 0)).siblings);
+    assert_eq!(rule_of(&tree, &dmar, at(1, 0, 0)), Verdict::Refused(Reason::SharedPort));
+    assert!(buses(&tree, &dmar, 0).is_empty());
+    // Any of functions 1 to 7, whatever it is.
+    for function in 1..8 {
+        let mut s = one_port(ACS_ALL);
+        s.endpoint(at(0, 0x1d, function), (0x8086, 2), 0x08_8000, false);
+        let tree = walk(&s, 255);
+        assert_eq!(rule_of(&tree, &dmar, at(1, 0, 0)), Verdict::Refused(Reason::SharedPort), "00:1d.{function}");
+    }
+    // Alone, it is not.
+    assert!(!walk(&one_port(ACS_ALL), 255).port(at(0, 0x1d, 0)).siblings);
 }

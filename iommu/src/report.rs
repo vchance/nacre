@@ -449,6 +449,8 @@ fn summary<C: ConfigRead>(
                     })
                     .count();
                 writeln!(out, "  other functions on its bus: {siblings}; functions of the port's device: {port_functions}")?;
+                let answer = if rule::siblings(input.config, p) { "some answer" } else { "none answers" };
+                writeln!(out, "  functions 1 to 7 of the port's device, asked whatever function 0 says: {answer}")?;
             }
         }
         if let Ok(dmar) = input.dmar {
