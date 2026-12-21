@@ -77,6 +77,8 @@ const ATTACH_NS: u64 = 30_000_000_000;
 /// stack's ring memory (4.6).
 const BIT_DOORBELL: u64 = 2;
 const BIT_UNMAP: u64 = 4;
+/// How long a faulted ring access waits for the unmap notice that explains it.
+const UNMAP_GRACE_NS: u64 = 200_000_000;
 /// What the stack's own notification is signalled with when the driver has
 /// posted completions (the badge on the cap the stack passes).
 const WAKE_ALL: u64 = 7;
@@ -1254,11 +1256,11 @@ fn serve_stack(driver: &mut Driver) -> Result<(), &'static str> {
         let now = clock();
         let mut busy = match driver.serve() {
             Ok(any) => any,
-            Err(stop) => return Err(stopped_with(stop)),
+            Err(stop) => return gone_or_stopped(driver, stop),
         };
         busy |= match driver.device(now) {
             Ok(more) => more,
-            Err(stop) => return Err(stopped_with(stop)),
+            Err(stop) => return gone_or_stopped(driver, stop),
         };
         if driver.stall.stalled(now, driver.tx.outstanding() > 0, driver.tx_progress, driver.link_up) {
             println!("vnet: TX stalled for 5 s; resetting");
@@ -1302,6 +1304,17 @@ fn serve_stack(driver: &mut Driver) -> Result<(), &'static str> {
             Err(_) => return Err("could not wait"),
         }
     }
+}
+
+/// A ring access that faulted is the stack's memory going away if the unmap
+/// notice follows at once (the stack revoked it, or ended): that is the
+/// normal end, not a broken ring (4.7).
+fn gone_or_stopped(driver: &Driver, stop: Stop) -> Result<(), &'static str> {
+    if matches!(stop, Stop::Ring) && wait_until(driver.note, BIT_UNMAP, clock().saturating_add(UNMAP_GRACE_NS)).is_ok() {
+        println!("vnet: the stack's memory is gone; device reset");
+        return Ok(());
+    }
+    Err(stopped_with(stop))
 }
 
 /// What a stop of the driver says, for the self-test's result.

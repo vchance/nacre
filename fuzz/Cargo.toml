@@ -78,6 +78,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "net_proto"
+path = "fuzz_targets/net_proto.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "net_tcp"
 path = "fuzz_targets/net_tcp.rs"
 test = false

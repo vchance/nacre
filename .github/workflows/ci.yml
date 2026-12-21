@@ -195,7 +195,7 @@ jobs:
             cargo clippy -p kernel --target "$target" -- -A clippy::all -D clippy::undocumented_unsafe_blocks
             cargo clippy -p kernel --features shell --target "$target" -- -A clippy::all -D clippy::undocumented_unsafe_blocks
           done
-          for feature in block nvme-write net bench hw-report nvme-report; do
+          for feature in block nvme-write net net-service bench hw-report nvme-report; do
             cargo clippy -p kernel --features "$feature" --target x86_64-unknown-uefi -- -A clippy::all -D clippy::undocumented_unsafe_blocks
           done
       - name: Programs, both targets

@@ -846,6 +846,58 @@ Lines are code + tests, estimates. Every stage adds a test and a CI line.
 Critical path: N0 → N2 → N3 → (N5 QEMU part) → N6, about 5 000 + 4 500
 lines. The total is about 8 400 code + 8 850 tests before N7.
 
+### 11.1 N3 as built
+
+What stage N3 delivered, and where it differs from sections 4 to 7. The
+differences are the smallest safe readings of the stage text.
+
+- **Code.** `nacre_net::{grant, proto, stack}` (the grant tree, the client
+  protocol's decoder, and the whole service as one sans-I/O `Stack`: sessions,
+  grants, UDP, ICMP echo, ARP holds, egress checks); `user::net` (client
+  library); `net` (the service program) and `netcheck` (its test client);
+  `vnet` now serves a stack (`ATTACH`, below). Kernel feature `net-service`
+  embeds `vnet`, `net`, `netcheck`. Matrix line `x86-net-service-q35`
+  (about 4 s); fuzz target `net_proto`.
+- **Address.** Static: `net`'s argument carries the IPv4 address and gateway
+  (prefix 24); root passes slirp's 10.0.2.15 and 10.0.2.2. DHCP and DNS are
+  N4, as the stage table says.
+- **One thread.** `net` is one data thread. The control endpoint is polled
+  with a zero-deadline `receive` once per pass, so a control call waits at
+  most one idle tick (2 ms). Two threads (5.6) come when something needs
+  them (N5's timers, N6's `poll`).
+- **Grants.** Badges are `index << 32 | generation`; the root grant is badge
+  1. A session is opened with `OPEN` through any grant endpoint (the caller
+  lends memory and a signal) and may hold several grants (`ADD_GRANT`); ring
+  requests name the grant they use. The session number is guessable, so
+  `CLOSE` and `ADD_GRANT` also take a 64-bit token (SipHash of a secret and
+  the session) returned by `OPEN`. `STOP` (root grant only) ends the service.
+- **Secrets.** The stack's 32 bytes (ISN key, token and ephemeral-port
+  secret) come from `entropy::fill`, every start, never `fill_weak`. If the
+  generator is not seeded `net` prints why and does not start: there is no
+  weaker mode. The challenge-ACK limit is per socket in `nacre_net::tcp`;
+  the service has no TCP until N5, which decides whether to add a global
+  randomised limit (open question).
+- **TX header.** The stack writes the zero header itself and `net` checks it
+  again with `tx_header_valid` before a buffer goes to the ring; `vnet`
+  does not read it.
+- **`vnet` and the stack.** In service mode `vnet` waits for one `ATTACH`
+  (badge `0x6e657401`, ring and two pools and a signal for the stack), maps
+  the ring with an unmap notice, and runs until that notice. When the stack
+  revokes its memory (`net` does this on `STOP`) `vnet` resets the device and
+  ends. A ring access that faults first is read as the same event if the
+  notice follows within 200 ms. Re-`ATTACH` after a stack restart, `GONE`
+  generation by `vnet` and the restart handshake are N6.
+- **Loopback.** There is no separate `wire` driver: a frame the stack
+  addresses to its own MAC is handed back to `receive` by `net`. The lines
+  `x86-net-loop` and `arm-virt-net-loop` are not made; `netcheck` runs two
+  sessions over the stack's own address on the NIC machine instead.
+- **Limits.** 10 sessions, 8 grants and 8 sockets per session, 4 receives
+  posted per socket, 32 completions queued per client before the session ends,
+  16 echo replies and 16 port-unreachables per second.
+- **Not built.** The `netintruder` program, `arm-virt-net-loop`, a session
+  cap tied to the 31-slot limit beyond a free-slot check, a vnet crash
+  detector other than `GONE`.
+
 ## 12. Open questions
 
 1. **A grant by host name.** "This program may reach `example.org`" needs

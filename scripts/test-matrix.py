@@ -861,6 +861,9 @@ def check_pcap(frames, service=False):
                 # The grants allow one host: nothing else may leave, not
                 # even a datagram the service was asked for and refused.
                 problems.append(f"pcap frame {n}: the service sent {kind} to {info.get('dst')}, outside every grant")
+            elif not seen and kind == "other" and info.get("ethertype") == 0x86dd:
+                # OVMF's IPv6 neighbour discovery, before vnet owns the NIC.
+                notes.append("the firmware sent IPv6 before the hand-over")
             else:
                 problems.append(f"pcap frame {n}: our MAC sent something vnet does not send ({kind} {info}); "
                                 "the firmware may have used the NIC")
