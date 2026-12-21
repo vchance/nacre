@@ -21,7 +21,12 @@ use crate::{
 const WINDOW: usize = 0x4060_0000_0000;
 
 /// The pages of a child's first stack, as the kernel gives the root task.
-const STACK_PAGES: u64 = 4;
+pub const STACK_PAGES: u64 = 4;
+
+/// The pages of the first stack of the file service on a partition: it opens,
+/// inspects and formats a pool, which is deeper than 16 KiB
+/// (`docs/design-files-on-disk.md`).
+pub const DEEP_STACK_PAGES: u64 = 16;
 
 #[cfg(target_arch = "aarch64")]
 const MACHINE: u16 = loader::machine::AARCH64;
@@ -68,8 +73,18 @@ pub fn spawn_then(
     budget: u64,
     ready: &mut dyn FnMut(u64),
 ) -> Result<Spawned<u64, u64>, Failure> {
+    spawn_with(program, budget, STACK_PAGES, ready)
+}
+
+/// `spawn_then`, with a first stack of `stack_pages` pages.
+pub fn spawn_with(
+    program: &Program<'_>,
+    budget: u64,
+    stack_pages: u64,
+    ready: &mut dyn FnMut(u64),
+) -> Result<Spawned<u64, u64>, Failure> {
     let image = parse(program.image, MACHINE, &Limits::NACRE).map_err(Failure::Image)?;
-    let stack = Stack::at_default(&Limits::NACRE, STACK_PAGES);
+    let stack = Stack::at_default(&Limits::NACRE, stack_pages);
     let plan = Plan::new(&image, stack, &Limits::NACRE).map_err(Failure::Plan)?;
     let request = SpawnRequest {
         budget,

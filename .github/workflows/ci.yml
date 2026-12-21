@@ -321,3 +321,29 @@ jobs:
           target/laptop/nacre-bench-$(git rev-parse --short HEAD).img
           --cores 4 --threads 1 --kvm --max-call-cycles 6000 --timeout 900
 
+  # docs/design-files-on-disk.md section 6: a pool written in one boot is read
+  # in the next, foreign partitions are left as they are, and QEMU is killed
+  # three times among durable writes. Under TCG, on every push.
+  persist:
+    name: A pool on a disk (two boots, three kills)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: Swatinem/rust-cache@v2
+        with:
+          cache-bin: false
+      - name: QEMU and OVMF
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -qy qemu-system-x86 qemu-system-data ovmf
+          qemu-system-x86_64 --version | head -1
+      - name: boot, write, kill, boot again
+        run: python3 scripts/test-matrix.py --only x86-virtio-blk --kills 3 --timeout 600
+      - name: Logs
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: persist-logs
+          path: target/matrix/*.log
+          retention-days: 7
