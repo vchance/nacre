@@ -1235,17 +1235,18 @@ fn network(boot: &Boot) -> Result<(), &'static str> {
 /// `vnet`'s endpoint that carries the one badge `vnet` takes an `ATTACH`
 /// through, and the right to read the generator. This program keeps the root
 /// grant (badge 1, minted here once, before the unbadged copy goes) and
-/// gives it to the test client, `netcheck`, which derives what it needs.
+/// gives it to the test client, `netcheck`, which derives what it needs. It
+/// keeps `STOP`, a capability with a badge of its own that no grant has.
 /// The address is slirp's documented one (8.3); stage N4's DHCP replaces it.
 /// When the test client ends, the service is ended, and the driver, which
 /// sees its ring memory go, resets the device and stops.
 fn net_service(boot: &Boot, vnet: u64, vnet_ep: u64) -> Result<(), &'static str> {
-    use user::link::net::{self as wire, ROOT_BADGE, VNET_BADGE};
+    use user::link::net::{self as wire, ROOT_BADGE, STOP_BADGE, VNET_BADGE};
     const NET_STACK_PAGES: u64 = 64;
     let _ = vnet;
     let net_ep = create_endpoint(BUDGET).map_err(|_| "could not make the service's endpoint")?;
     let root_grant = derive(net_ep, SEND | GRANT, ROOT_BADGE).map_err(|_| "could not mint the root grant")?;
-    let stop = derive(net_ep, SEND, ROOT_BADGE).map_err(|_| "could not mint the root grant for STOP")?;
+    let stop = derive(net_ep, SEND, STOP_BADGE).map_err(|_| "could not mint the STOP capability")?;
     let to_vnet = derive(vnet_ep, SEND | GRANT, VNET_BADGE).map_err(|_| "could not badge the driver's endpoint")?;
     let gives = [
         give(net_ep, wire::SERVICE, ALL, 0),

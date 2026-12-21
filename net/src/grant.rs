@@ -40,6 +40,10 @@ pub mod role {
 
 /// Grants in the tree, the root included.
 pub const NODES: usize = 32;
+/// The badge of the one capability that may stop the service (S8). It names
+/// no grant: node 0 (the root) never has generation 2, and [`Tree::find`]
+/// refuses it outright.
+pub const STOP_BADGE: u64 = 2;
 /// Bits of a badge that say which node: `NODES` is `1 << INDEX_BITS`.
 pub const INDEX_BITS: u32 = 5;
 /// Bits of a badge that say which generation of the node.
@@ -283,7 +287,7 @@ impl Tree {
 
     /// The node a badge names, if it is live and current.
     pub fn find(&self, badge: u64) -> Result<usize, Error> {
-        if badge == 0 {
+        if badge == 0 || badge == STOP_BADGE {
             return Err(Error::Unknown);
         }
         let (index, generation) = split(badge);

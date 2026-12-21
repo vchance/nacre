@@ -19,7 +19,7 @@ use crate::link::net::{
 };
 use crate::rights::{READ, SIGNAL, WRITE};
 use crate::{
-    BUDGET, Message, NEVER, allocate, call, clock, create_notification, delete, derive, guarded, map, signal,
+    BUDGET, Message, NEVER, allocate, call, clock, create_notification, delete, derive, guarded, map, revoke, signal,
     wait_until,
 };
 
@@ -430,8 +430,11 @@ impl Session {
 
 impl Drop for Session {
     fn drop(&mut self) {
-        // The memory goes with the capability; the service sees the unmap
-        // notice and ends the session.
+        // Revoking the memory removes the service's copy of it, which maps
+        // it, and that is the service's unmap notice. (`delete` alone would
+        // leave the service's copy, and so its mapping, where it is: a
+        // delete removes only this program's capability, docs/domains.md.)
+        let _ = revoke(self.memory);
         let _ = delete(self.memory);
         let _ = delete(self.note);
         TAKEN.fetch_and(!(1 << self.place), Relaxed);

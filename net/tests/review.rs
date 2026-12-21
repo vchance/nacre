@@ -369,3 +369,12 @@ fn the_callers_copy_of_the_key_is_wiped() {
     let tb = b.open_session(b.root_badge()).unwrap().1;
     assert_ne!(ta, tb);
 }
+
+#[test]
+fn s8_the_stop_badge_is_no_grant() {
+    let mut s = stack();
+    assert_eq!(s.open_session(grant::STOP_BADGE), Err(Status::Denied));
+    assert_eq!(s.derive(grant::STOP_BADGE, Spec::everything(0).pack()), Err(Status::Denied));
+    assert_eq!(s.info(grant::STOP_BADGE).map(|_| ()), Err(Status::Denied));
+    assert_ne!(grant::STOP_BADGE, s.root_badge());
+}

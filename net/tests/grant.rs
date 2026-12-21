@@ -199,7 +199,8 @@ fn badges() {
     assert_eq!(t.find(0), Err(Error::Unknown), "a badge of 0 is no grant");
     assert_eq!(t.find(grant::badge(NODES as u32, 1)), Err(Error::Unknown));
     assert_eq!(t.find(grant::badge(u32::MAX, 1)), Err(Error::Unknown));
-    assert_eq!(t.find(grant::badge(0, 2)), Err(Error::Revoked));
+    assert_eq!(t.find(grant::badge(0, 2)), Err(Error::Unknown), "the STOP badge is no grant");
+    assert_eq!(t.find(grant::badge(0, 3)), Err(Error::Revoked));
     assert_eq!(t.find(grant::badge(5, 1)), Err(Error::Unknown), "never made");
 }
 

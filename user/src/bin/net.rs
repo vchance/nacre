@@ -31,12 +31,12 @@ use core::sync::atomic::{fence, Ordering::{Relaxed, SeqCst}};
 
 use nacre_net::grant;
 use nacre_net::proto::{self, op, Op, Raw, Status};
-use nacre_net::stack::{tx_header_valid, Config, Delivery, Event, Kind, Sent, Stack, HEADER, SESSIONS};
+use nacre_net::stack::{tx_header_valid, Config, Delivery, Event, Kind, Revoked, Sent, Stack, HEADER, SESSIONS};
 use nacre_net::{Ipv4Addr, Mac};
 use ring::{Bell, Client, Descriptor, Pools, Region, Server, Word};
 use user::link::net::{
     ADD_GRANT, CLOSE, DERIVE, ENTROPY, INFO, MAX_POOL_PAGES, MIN_POOL_PAGES, OPEN, REVOKE,
-    RING_PAGES as SESSION_RING_PAGES, ROOT_BADGE, SERVICE, STOP, USAGE, VNET,
+    RING_PAGES as SESSION_RING_PAGES, SERVICE, STOP, STOP_BADGE, USAGE, VNET,
 };
 use user::link::vnet::{ATTACH, COMPLETE, GONE, LINK, POOL_PAGES, RING_PAGES, RX_DONE, RX_POST, SUBMIT, TX, TX_DONE};
 use user::rights::{GRANT, READ, SEND, SIGNAL, WRITE};
@@ -46,6 +46,8 @@ use user::{
 };
 
 user::program!(main);
+
+const _: () = assert!(STOP_BADGE == grant::STOP_BADGE);
 
 const PAGE: usize = 4096;
 /// The driver's buffers (4.3).
@@ -206,6 +208,15 @@ struct Net {
     gone: bool,
     /// Frames the driver delivered that failed a check.
     bad_frames: u64,
+    /// Per grant node, the capability its endpoints were made from. Revoking
+    /// it in the kernel kills every copy a client still holds (B2: a
+    /// REVOKE of a grant is also the end of its endpoints).
+    mids: [Option<u64>; grant::NODES],
+    /// The grant just made, for the undo if its answer is never taken.
+    derived: Option<(u64, u32)>,
+    /// A frame the stack gave for the device when no TX buffer was free.
+    stash: [u8; BUFFER],
+    stash_len: usize,
 }
 
 fn run(argument: u64) -> Result<(), &'static str> {
@@ -275,9 +286,8 @@ fn run(argument: u64) -> Result<(), &'static str> {
     println!("net: attached to vnet, MAC {:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}", m[0], m[1], m[2], m[3], m[4], m[5]);
 
     let config = Config { mac, ip, prefix: 24, gateway };
-    let mut stack = Box::new(Stack::new(config, key));
-    // Nothing keeps the key but the stack.
-    key.fill(0);
+    // Nothing keeps the key but the stack: the copy here is wiped.
+    let mut stack = Box::new(Stack::new_wiping(config, &mut key));
     stack.link(answer.words[1] != 0);
     let client = Client::attach(ring_region, Wake(driver_bell), 0).map_err(|_| "could not join the driver ring")?;
     let mut net = Net {
@@ -295,6 +305,10 @@ fn run(argument: u64) -> Result<(), &'static str> {
         link_up: answer.words[1] != 0,
         gone: false,
         bad_frames: 0,
+        mids: [None; grant::NODES],
+        derived: None,
+        stash: [0; BUFFER],
+        stash_len: 0,
     };
     // The RX buffers go to the device before anything else.
     for id in 0..BUFFERS as u64 {
@@ -410,12 +424,41 @@ impl Net {
             let Ok(got) = receive(SERVICE, self.reply, 2, 0) else { break };
             any = true;
             let answer = self.handle_call(now, got.message, got.badge);
-            // A client that gave up leaves nothing to answer.
+            let made = self.derived.take();
+            // A client that gave up leaves nothing to answer: what the
+            // answer carried goes, and a grant it announced is revoked.
             if reply(self.reply, &answer).is_err() {
                 self.cleanup_undelivered(&answer);
+                if let Some((parent, index)) = made {
+                    let _ = self.revoke_grant(parent, index);
+                }
             }
         }
         any
+    }
+
+    /// Removes grant `child` below the grant `badge` names: the stack ends
+    /// its sockets and the sessions opened under it (their memory and
+    /// signals are released here), and the kernel revokes the endpoints
+    /// that were made for it.
+    fn revoke_grant(&mut self, badge: u64, child: u32) -> Result<(), Status> {
+        let Revoked { nodes, sessions } = self.stack.revoke(badge, child)?;
+        for n in 0..SESSIONS {
+            if sessions & (1 << n) != 0 {
+                self.kill(n, "the grant it was opened under was revoked");
+            }
+        }
+        for (index, mid) in self.mids.iter_mut().enumerate() {
+            if nodes & (1 << index) != 0 {
+                if let Some(mid) = mid.take() {
+                    let _ = revoke(mid);
+                    let _ = delete(mid);
+                }
+            }
+        }
+        // Posted buffers of the closed sockets come back as completions.
+        self.events();
+        Ok(())
     }
 
     /// An answer that carried a capability and was not taken: the capability
@@ -461,17 +504,28 @@ impl Net {
                     Ok(child) => child,
                     Err(s) => return status(s),
                 };
+                let index = grant::split(child).0;
                 // The badged copy that goes to the caller: it can send and
-                // pass capabilities (for `OPEN`), and carries the grant.
-                match derive(SERVICE, SEND | GRANT, child) {
+                // pass capabilities (for `OPEN`), and carries the grant. It
+                // is made from a capability of this grant alone, kept here,
+                // so that `REVOKE` can revoke it in the kernel and every
+                // copy a holder kept dies with the grant.
+                let made = derive(SERVICE, SEND | GRANT, child).and_then(|mid| {
+                    if let Some(slot) = self.mids.get_mut(index as usize) {
+                        *slot = Some(mid);
+                    }
+                    derive(mid, SEND | GRANT, 0)
+                });
+                match made {
                     Ok(slot) => {
-                        let mut answer = Message::new(0, [child, u64::from(grant::split(child).0), 0, 0]);
+                        self.derived = Some((badge, index));
+                        let mut answer = Message::new(0, [child, u64::from(index), 0, 0]);
                         answer.slots[0] = slot as u16;
                         answer.flags |= user::flags::MOVE;
                         answer
                     }
                     Err(_) => {
-                        let _ = self.stack.revoke(badge, grant::split(child).0);
+                        let _ = self.revoke_grant(badge, index);
                         status(Status::Quota)
                     }
                 }
@@ -479,20 +533,17 @@ impl Net {
             REVOKE => {
                 drop_caps();
                 let child = u32::try_from(m.words[0]).unwrap_or(u32::MAX);
-                match self.stack.revoke(badge, child) {
-                    Ok(()) => {
-                        // Sockets of the revoked grants are closed; their
-                        // posted buffers come back as completions.
-                        self.events();
-                        status(Status::Ok)
-                    }
+                match self.revoke_grant(badge, child) {
+                    Ok(()) => status(Status::Ok),
                     Err(s) => status(s),
                 }
             }
             OPEN => self.open(badge, &m),
             STOP => {
                 drop_caps();
-                if badge == ROOT_BADGE {
+                // Only the capability `root` keeps for it: no grant, the
+                // root grant included, is this badge.
+                if badge == STOP_BADGE {
                     self.stopping = true;
                     status(Status::Ok)
                 } else {
@@ -832,15 +883,18 @@ impl Net {
     fn pump_tx(&mut self, now: u64) -> bool {
         let mut any = false;
         for _ in 0..FRAMES_PER_PASS {
-            let free = self
-                .tx_free
-                .iter()
-                .enumerate()
-                .find_map(|(w, bits)| (*bits != 0).then(|| w * 64 + bits.trailing_zeros() as usize));
-            let Some(id) = free else { break };
-            let mut buf = [0u8; BUFFER];
-            let Some(n) = self.stack.transmit(now, &mut buf) else { break };
-            any = true;
+            // A frame that waited for a buffer goes first; otherwise the
+            // next one the stack has. A frame to ourselves needs no buffer,
+            // so one is looked for only once there is a frame for the device.
+            let (buf, n) = if self.stash_len > 0 {
+                (self.stash, self.stash_len)
+            } else {
+                let mut buf = [0u8; BUFFER];
+                let Some(n) = self.stack.transmit(now, &mut buf) else { break };
+                any = true;
+                (buf, n)
+            };
+            self.stash_len = 0;
             // The header is the stack's, and checked again here: the driver
             // does not read it, and a nonzero flags or gso_type would ask
             // the device for an offload that was never negotiated (4.4).
@@ -850,16 +904,23 @@ impl Net {
                 continue;
             }
             // A frame to ourselves (a client talking to another on this
-            // address) never reaches the device.
+            // address) never reaches the device, and comes back in by the
+            // loopback door, not the wire's.
             if frame.get(..6) == Some(&self.mac.0[..]) {
-                let mut copy = [0u8; MAX_FRAME];
-                if let Some(to) = copy.get_mut(..frame.len()) {
-                    to.copy_from_slice(frame);
-                    let delivery = self.stack.receive(now, copy.get(..frame.len()).unwrap_or(&[]));
-                    Self::deliver(&mut self.sessions, delivery);
-                }
+                let delivery = self.stack.receive_local(now, frame);
+                Self::deliver(&mut self.sessions, delivery);
                 continue;
             }
+            let free = self
+                .tx_free
+                .iter()
+                .enumerate()
+                .find_map(|(w, bits)| (*bits != 0).then(|| w * 64 + bits.trailing_zeros() as usize));
+            let Some(id) = free else {
+                self.stash = buf;
+                self.stash_len = n;
+                break;
+            };
             let offset = id as u64 * BUFFER as u64;
             if self.pools.write(1, offset, buf.get(..n).unwrap_or(&[])).is_err() {
                 self.bad_frames += 1;

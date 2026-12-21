@@ -51,6 +51,22 @@ fn refused(what: &str, got: Result<impl Sized, Error>, want: Status) -> Result<(
     }
 }
 
+/// A call through a capability the kernel has revoked fails there: the
+/// service is not even asked.
+fn dead(what: &str, got: Result<impl Sized, Error>) -> Result<(), &'static str> {
+    match got {
+        Err(Error::Call(_)) => Ok(()),
+        Err(other) => {
+            println!("netcheck: WRONG, {what}: {other:?}, wanted the kernel's refusal");
+            Err("a stale endpoint answered")
+        }
+        Ok(_) => {
+            println!("netcheck: WRONG, {what}: allowed");
+            Err("a stale endpoint was usable")
+        }
+    }
+}
+
 fn pause(ms: u64) {
     if let Ok(never) = create_notification(BUDGET) {
         let _ = wait_until(never, u64::MAX, clock().saturating_add(ms * 1_000_000));
@@ -140,6 +156,21 @@ fn run() -> Result<(), &'static str> {
     denied += 1;
     println!("netcheck: {denied} requests outside the grant were refused");
 
+    // A grant with no sockets can open one session and no more (it must not
+    // take the session table), and is a node that costs quota.
+    let none = root
+        .derive(&Spec { roles: role::PING, sockets: 0, backlog: 0, ..narrow })
+        .map_err(|_| "DERIVE of a grant with no sockets")?;
+    let only = none.grant.open(16).map_err(|_| "the one session of a grant with no sockets")?;
+    refused("a second session under a grant with no sockets", none.grant.open(16), Status::Quota)?;
+    let held = root.info().map_err(|_| "INFO for the lent quota")?;
+    if held.lent == 0 {
+        return Err("a grant with no sockets cost no quota");
+    }
+    println!("netcheck: a grant with no sockets has one session and costs quota");
+    only.close(&root).map_err(|_| "CLOSE the only session")?;
+    root.revoke(&none).map_err(|_| "REVOKE the grant with no sockets")?;
+
     // Two sessions talk over the stack's own address.
     let lo = Spec {
         roles: role::UDP | role::PING,
@@ -174,13 +205,23 @@ fn run() -> Result<(), &'static str> {
     b.close(&root).map_err(|_| "CLOSE b")?;
     root.revoke(&local).map_err(|_| "REVOKE the loopback grant")?;
 
-    // Revoking the grant closes what is under it.
+    // A session of the root's that has also been given the child grant: its
+    // socket under the child is closed by REVOKE, the session stays.
+    session.close_socket(other).map_err(|_| "CLOSE the second socket")?;
+    let mut holder = root.open(16).map_err(|_| "OPEN under the root")?;
+    holder.add_grant(&child.grant).map_err(|_| "ADD_GRANT")?;
+    let under = holder.udp(badge, OUR_PORT + 1, None).map_err(|_| "a socket under the child")?;
+
+    // Revoking the grant closes what is under it: its sockets, the sessions
+    // opened under it, and (in the kernel) every endpoint made for it.
     root.revoke(&child).map_err(|_| "REVOKE")?;
-    refused("a send on a revoked grant's socket", session.send_to(socket, None, PAYLOAD), Status::NoHandle)?;
-    refused("a ping on a revoked grant", session.ping(badge, HOST, 3, b""), Status::Revoked)?;
-    refused("INFO on a revoked grant", child.grant.info(), Status::Revoked)?;
-    refused("a derive from a revoked grant", child.grant.derive(&narrow), Status::Revoked)?;
-    println!("netcheck: after REVOKE the grant's sockets and the grant are gone");
+    refused("a send on a revoked grant's socket", holder.send_to(under, None, PAYLOAD), Status::NoHandle)?;
+    refused("a ping on a revoked grant", holder.ping(badge, HOST, 3, b""), Status::Revoked)?;
+    dead("INFO through a revoked grant's endpoint", child.grant.info())?;
+    dead("a derive through a revoked grant's endpoint", child.grant.derive(&narrow))?;
+    refused("CLOSE of a session opened under the revoked grant", session.close(&root), Status::Denied)?;
+    holder.close(&root).map_err(|_| "CLOSE the holder")?;
+    println!("netcheck: after REVOKE the grant's sockets, sessions, endpoints and the grant are gone");
     // Nothing the stack was asked for has left a socket behind.
     let after = root.info().map_err(|_| "INFO after")?;
     if after.open != 0 || after.lent != 0 {
@@ -188,7 +229,6 @@ fn run() -> Result<(), &'static str> {
         return Err("quota not returned");
     }
     println!("netcheck: the quota is back");
-    session.close(&root).map_err(|_| "CLOSE")?;
     pause(100);
     Ok(())
 }

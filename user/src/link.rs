@@ -266,6 +266,9 @@ pub mod net {
     pub const VNET_BADGE: u64 = 0x6e65_7401;
     /// The root grant: index 0, generation 1 (`nacre_net::grant::Tree`).
     pub const ROOT_BADGE: u64 = 1;
+    /// The badge on the one capability that may `STOP` the service, which
+    /// only `root` keeps. It names no grant: node 0 never has generation 2.
+    pub const STOP_BADGE: u64 = 2;
 
     /// Where a client program (the test, `netcheck`) finds its grant.
     pub const GRANT: u64 = 0;
@@ -279,7 +282,8 @@ pub mod net {
     pub const CLOSE: u32 = 5;
     pub const ADD_GRANT: u32 = 6;
     pub const USAGE: u32 = 7;
-    /// Stops the service (the root grant's holder only): sessions end, the
+    /// Stops the service (through the `STOP_BADGE` capability, which no grant
+    /// holder has, the root grant's included): sessions end, the
     /// driver's memory is revoked so `vnet` resets the device, and `net` exits.
     pub const STOP: u32 = 8;
 
