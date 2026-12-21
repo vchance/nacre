@@ -26,8 +26,16 @@ There is no wait, and no hostile read. The one-day wait (review of
 
 Miri runs nightly on the placement runner, GitHub-hosted since the repository
 became public (owner, 2026-12-15; this withdraws the rule of 2026-12-14 that
-kept Miri off hosted runners). It takes hours: a hosted job may run 6 hours at
-most, and the workflow's timeout is just under that.
+kept Miri off hosted runners). It takes hours of one core, and a hosted job may
+run 6 hours at most, so the nightly is 22 jobs: `ring` and nacre-core under
+Stacked Borrows (`scripts/miri.sh --local ring`, then `sb`), and the rest of
+nacre-core under Tree Borrows as 20 shards (`scripts/miri.sh --local tb I/N`;
+nextest gives each test to the shard its name hashes to, and each job runs as
+many tests at once as it has cores; `MIRI_JOBS` sets that number). On a build
+box, `scripts/miri.sh --local` with no part runs them all in turn.
+A test that is slow under Miri is shrunk under `cfg!(miri)` (a smaller machine,
+`Rig::large` where a test needs more than 512 frames; fewer mappings; a check
+of the whole scheduler, which costs seconds, every eighth step), never skipped.
 
 If the repository variable `RUNS_ON_SMALL__<your login>` is not set, the first
 job of each workflow, `placement`, fails the run with a message. Set it to a JSON

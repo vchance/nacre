@@ -45,28 +45,61 @@ jobs:
 
   # Miri, on the repository's placement runner (GitHub-hosted, free for a
   # public repository). Owner decision of 2026-12-15: Miri moves here from the
-  # self-hosted runner. A hosted job may run 6 hours at most; the last run on an
-  # 8-core build box took about 47 minutes, so the 4-core hosted runner should
-  # take a few hours, and `--local` times each part so the log shows it.
-  miri:
-    name: Miri
+  # self-hosted runner. One hosted job may run 6 hours at most, and Miri over
+  # the Tree Borrows part of nacre-core is about 30 hours of one core (the
+  # 20 December run was cancelled at 5 hours 45 minutes, not done), so that
+  # part is a matrix of shards, each a job on a runner of its own that runs
+  # as many tests at once as it has cores. `scripts/miri.sh` times each part
+  # and nextest each test, so the log shows where the time goes.
+  miri-sb:
+    name: Miri, ring and Stacked Borrows
     needs: placement
     runs-on: ${{ fromJSON(vars[format('RUNS_ON_SMALL__{0}', github.triggering_actor)] || '["unplaced"]') }}
-    timeout-minutes: 345
+    timeout-minutes: 120
     steps:
       - uses: actions/checkout@v4
       - uses: Swatinem/rust-cache@v2
         with:
           cache-bin: false
           workspaces: ". -> target"
+          key: miri-sb
       - name: Nightly toolchain with Miri, and cargo-nextest
         run: |
           rustup toolchain install nightly --profile minimal -c miri,rust-src
           mkdir -p "$HOME/.cargo/bin"
           curl -LsSf https://get.nexte.st/latest/linux | tar zxf - -C "$HOME/.cargo/bin"
           cargo nextest --version
-      - name: Miri
-        run: scripts/miri.sh --local
+      - name: Miri, ring
+        run: scripts/miri.sh --local ring
+      - name: Miri, nacre-core under Stacked Borrows
+        run: scripts/miri.sh --local sb
+
+  miri-tb:
+    name: Miri, Tree Borrows ${{ matrix.shard }}/20
+    needs: placement
+    runs-on: ${{ fromJSON(vars[format('RUNS_ON_SMALL__{0}', github.triggering_actor)] || '["unplaced"]') }}
+    timeout-minutes: 345
+    strategy:
+      fail-fast: false
+      matrix:
+        # 20 shards: the 20 in the name and in the step is this list's length.
+        shard: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: Swatinem/rust-cache@v2
+        with:
+          cache-bin: false
+          workspaces: ". -> target"
+          key: miri-tb
+          save-if: ${{ matrix.shard == 1 }}
+      - name: Nightly toolchain with Miri, and cargo-nextest
+        run: |
+          rustup toolchain install nightly --profile minimal -c miri,rust-src
+          mkdir -p "$HOME/.cargo/bin"
+          curl -LsSf https://get.nexte.st/latest/linux | tar zxf - -C "$HOME/.cargo/bin"
+          cargo nextest --version
+      - name: Miri, nacre-core under Tree Borrows, this shard
+        run: scripts/miri.sh --local tb ${{ matrix.shard }}/20
 
   # Each target for FUZZ_SECONDS (default 300), from the corpus of earlier
   # nights (cached), and a crash is uploaded as an artifact. Fuzzing needs
