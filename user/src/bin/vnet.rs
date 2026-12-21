@@ -26,13 +26,14 @@ use core::sync::atomic::{fence, Ordering::{Acquire, Release, SeqCst}};
 
 use nacre_net::{arp, ethernet, frame, icmp, ipv4, udp, Ipv4Addr, Mac};
 use nacre_virtio::net::{
-    self as vn, config, drain, negotiate, received, Misuse, Queue, Received, Resets, Stall, Used,
-    UsedRing, Violation, BUFFER, HEADER, MAX_FRAME, MIN_FRAME, PER_WAKE, RX, TX, TX_HEADER,
+    self as vn, bits, config, drain, negotiate, rx_batch, Action, Backlog, Event, Misuse, Queue,
+    Resets, RxSink, Stall, Used, UsedRing, Violation, Wakes, BUFFER, HEADER, MAX_FRAME, MIN_FRAME,
+    PER_WAKE, POLL_NS, RX, TX, TX_HEADER,
 };
 use nacre_virtio::{
     bring_up, config_vector, descriptor, fail, mark_of, max_queue, notify_at, notify_off,
-    offered_features, queue_size, queue_vector, reset, status, virtqueue, Mark, Queue as Placed,
-    Regs, Virtqueue, BAR_BYTES, DESC_WRITE,
+    queue_size, queue_vector, reset, status, virtqueue, Mark, Queue as Placed, Regs, Virtqueue,
+    BAR_BYTES, DESC_WRITE,
 };
 use ring::{Bell, Client, Descriptor, Pools, Region, Server};
 use user::link::vnet::{
@@ -52,6 +53,8 @@ const PAGE: usize = 4096;
 const BAR_AT: usize = 0x4000_5000_0000;
 const RXQ_AT: usize = 0x4000_5800_0000;
 const TXQ_AT: usize = 0x4000_5801_0000;
+// The BAR is mapped at `BAR_AT`; the queue windows start `MAX_BAR` after it.
+const _: () = assert!(RXQ_AT - BAR_AT == vn::MAX_BAR);
 const RING_AT: usize = 0x4000_6000_0000;
 const RX_POOL_AT: usize = 0x4000_6100_0000;
 const TX_POOL_AT: usize = 0x4000_6200_0000;
@@ -63,8 +66,6 @@ const TX_POOL_IOVA: u64 = 0x3000_0000;
 const HAND_OVER_NS: u64 = 10_000_000_000;
 /// The self-test's whole run.
 const TEST_NS: u64 = 30_000_000_000;
-/// Without a message the driver looks every millisecond (4.6).
-const POLL_NS: u64 = 1_000_000;
 /// With one, it still wakes this often for its timers.
 const TICK_NS: u64 = 20_000_000;
 /// The link state is read this often (4.2: 1 Hz).
@@ -140,9 +141,18 @@ fn hand_over(bar_bytes: usize) -> Result<Layout, &'static str> {
 fn run(argument: u64) -> Result<(), &'static str> {
     let pages = (argument >> PAGES_SHIFT) as usize;
     let bar_bytes = pages.checked_mul(PAGE).ok_or("the BAR is too large")?;
+    // The queue windows start 128 MiB after the BAR: a larger BAR would be
+    // mapped over them. Refused before anything is mapped.
+    if !vn::bar_fits(bar_bytes) {
+        return Err("the BAR is empty or larger than 128 MiB; refused");
+    }
     let layout = hand_over(bar_bytes)?;
     map(BAR, BAR_AT).map_err(|_| "could not map the BAR")?;
-    let mut regs = Mmio { base: BAR_AT + layout.common.offset };
+    // SAFETY: `BAR` is the device's BAR, `bar_bytes` long (checked by the root
+    // task against the function and by `bar_fits`), mapped at `BAR_AT` just
+    // above, uncached, and not unmapped while this program runs.
+    let bar = unsafe { Mapped::new(BAR_AT, bar_bytes) };
+    let mut regs = Mmio { window: bar.part(layout.common.offset, layout.common.length) };
     // The mark now, from the kernel, not from the root task.
     let (quality, _, _) = dma_info(FUNCTION).map_err(|_| "no function")?;
     let mark = match mark_of(quality) {
@@ -171,8 +181,8 @@ fn run(argument: u64) -> Result<(), &'static str> {
 
     // The two queues, one memory object each, read and write (4.3).
     let space = dma_create(BUDGET).map_err(|_| "could not make a DMA space")?;
-    let rxq = queue_memory(rx_layout, RXQ_AT)?;
-    let txq = queue_memory(tx_layout, TXQ_AT)?;
+    let (rxq, rxq_map) = queue_memory(rx_layout, RXQ_AT)?;
+    let (txq, txq_map) = queue_memory(tx_layout, TXQ_AT)?;
     dma_attach(space, FUNCTION).map_err(|_| "could not attach the DMA space")?;
     dma_map(space, rxq, RXQ_IOVA, true).map_err(|_| "could not map the RX queue for the device")?;
     dma_map(space, txq, TXQ_IOVA, true).map_err(|_| "could not map the TX queue for the device")?;
@@ -198,10 +208,18 @@ fn run(argument: u64) -> Result<(), &'static str> {
         Placed { desc: RXQ_IOVA + rx_layout.desc, driver: RXQ_IOVA + rx_layout.driver, device: RXQ_IOVA + rx_layout.device, size: rx_size },
         Placed { desc: TXQ_IOVA + tx_layout.desc, driver: TXQ_IOVA + tx_layout.driver, device: TXQ_IOVA + tx_layout.device, size: tx_size },
     ];
-    let offered = offered_features(&mut regs);
-    bring_up(&mut regs, |offered| negotiate(mark, offered), &queues)
-        .map_err(|_| "virtio-net was refused after the claim")?;
-    let features = negotiate(mark, offered).map_err(|_| "virtio-net was refused after the claim")?;
+    // The offer is seen once, by `bring_up`, and the bits it wrote come back:
+    // no second read of what the device offers.
+    let mut offered = 0;
+    let features = bring_up(
+        &mut regs,
+        |seen| {
+            offered = seen;
+            negotiate(mark, seen)
+        },
+        &queues,
+    )
+    .map_err(|_| "virtio-net was refused after the claim")?;
     let mut bytes = [0u8; 12];
     let need = vn::config_bytes(features);
     if layout.device.length < need {
@@ -209,7 +227,7 @@ fn run(argument: u64) -> Result<(), &'static str> {
         return Err("virtio-net device configuration is too short");
     }
     for (k, byte) in bytes[..need].iter_mut().enumerate() {
-        *byte = read8(BAR_AT + layout.device.offset + k);
+        *byte = bar.read8(layout.device.offset + k);
     }
     let Ok(device) = config(features, &bytes[..need]) else {
         fail(&mut regs);
@@ -217,7 +235,7 @@ fn run(argument: u64) -> Result<(), &'static str> {
     };
     let notify = |regs: &mut Mmio, queue| {
         notify_at(notify_off(regs, queue), layout.multiplier, layout.notify.length as u64)
-            .map(|at| BAR_AT + layout.notify.offset + at as usize)
+            .map(|at| layout.notify.offset + at as usize)
     };
     let (Some(notify_rx), Some(notify_tx)) = (notify(&mut regs, RX), notify(&mut regs, TX)) else {
         fail(&mut regs);
@@ -231,9 +249,13 @@ fn run(argument: u64) -> Result<(), &'static str> {
         match device.link_up { Some(true) => "up", Some(false) => "down", None => "unknown" },
     );
 
-    // SAFETY: `RING_AT` is the ring memory just mapped, `RING_PAGES` pages,
-    // shared with nobody else in this stage; the pools likewise. All access
-    // through these regions is guarded (armed above).
+    // SAFETY: each address is a memory object this program allocated and
+    // mapped above, with that many pages, and keeps mapped until it ends. The
+    // ring is shared only with the in-process client end of this stage; the RX
+    // pool is also written by the device through its DMA window and the TX
+    // pool is also read by it, which is why the ring crate copies each byte
+    // out once and treats everything in them as hostile. `guarded::arm` ran
+    // above, so a lost mapping is an error, not a fault.
     let (region, rx_region, tx_region) = unsafe {
         (
             Region::new(RING_AT as *mut u8, RING_PAGES * PAGE).map_err(|_| "ring region")?,
@@ -248,11 +270,15 @@ fn run(argument: u64) -> Result<(), &'static str> {
     let note = create_notification(BUDGET).map_err(|_| "no notification")?;
     let mut driver = Driver {
         regs,
+        bar,
+        rxq: rxq_map,
+        txq: txq_map,
         queues,
         notify_rx,
         notify_tx,
-        isr: layout.isr.map(|at| BAR_AT + at),
-        device_config: BAR_AT + layout.device.offset,
+        isr: layout.isr,
+        device_config: layout.device.offset,
+        mac: device.mac,
         features,
         mark,
         rx: rx_queue,
@@ -275,9 +301,12 @@ fn run(argument: u64) -> Result<(), &'static str> {
         gone: false,
         tx_progress: false,
         faults: 0,
+        backlog: Backlog::default(),
+        wakes: Wakes::default(),
     };
     driver.arm();
-    driver.link()?;
+    driver.backlog.link();
+    driver.flush().map_err(|_| "the ring broke")?;
     let mut test = Responder::new(client, Pools::new(Some(rx_region), Some(tx_region)), Mac(device.mac));
     let outcome = self_test(&mut driver, &mut test);
     // Stop the device before its windows go with this program.
@@ -299,12 +328,16 @@ fn reset_within(regs: &mut Mmio) -> bool {
 }
 
 /// One queue's memory: allocated, mapped here and zeroed.
-fn queue_memory(layout: Virtqueue, at: usize) -> Result<u64, &'static str> {
+fn queue_memory(layout: Virtqueue, at: usize) -> Result<(u64, Mapped), &'static str> {
     let pages = layout.bytes.div_ceil(PAGE);
     let memory = allocate(pages).map_err(|_| "could not allocate a queue")?;
     map(memory, at).map_err(|_| "could not map a queue")?;
-    zero(at, pages * PAGE);
-    Ok(memory)
+    // SAFETY: `memory` is `pages` pages, mapped writable at `at` just above and
+    // kept mapped until this program ends. The device reaches it only once
+    // `dma_map` gives it a window, after this zeroing.
+    let mapped = unsafe { Mapped::new(at, pages * PAGE) };
+    mapped.zero(0, pages * PAGE);
+    Ok((memory, mapped))
 }
 
 /// The ring's two ends live in one thread here, so neither ever sleeps on
@@ -324,6 +357,8 @@ impl Bell for NoBell {
 #[derive(Clone, Copy, Default)]
 struct Counts {
     received: u64,
+    /// Frames the stack's completion ring had no room for.
+    dropped: u64,
     sent: u64,
     runts: u64,
     interrupts: u64,
@@ -343,11 +378,18 @@ enum Stop {
 /// The serving end: device on one side, the stack's ring on the other.
 struct Driver {
     regs: Mmio,
+    /// The BAR, the RX queue's memory and the TX queue's memory.
+    bar: Mapped,
+    rxq: Mapped,
+    txq: Mapped,
     queues: [Placed; 2],
+    /// Offsets into the BAR.
     notify_rx: usize,
     notify_tx: usize,
     isr: Option<usize>,
     device_config: usize,
+    /// The MAC `config` validated at bring-up: what `LINK` always says.
+    mac: [u8; 6],
     features: u64,
     mark: Mark,
     rx: Queue,
@@ -377,22 +419,92 @@ struct Driver {
     tx_progress: bool,
     /// DMA faults the kernel had counted at the last look.
     faults: u64,
+    /// Completions the stack's ring had no room for yet.
+    backlog: Backlog,
+    /// Wakes that found no work: a storm of them masks the interrupt.
+    wakes: Wakes,
 }
 
 /// The used ring of one queue, read in place. Each call is one read.
-struct UsedAt(usize);
+struct UsedAt {
+    queue: Mapped,
+    /// Offset of the used ring in the queue's memory.
+    at: usize,
+}
 
 impl UsedRing for UsedAt {
     fn idx(&self) -> u16 {
-        let idx = read16(self.0 + 2);
+        let idx = self.queue.read16(self.at + 2);
         // The entries the index covers are read after it.
         fence(Acquire);
         idx
     }
 
     fn entry(&self, slot: u16) -> (u32, u32) {
-        let at = self.0 + 4 + 8 * usize::from(slot);
-        (read32(at), read32(at + 4))
+        let at = self.at + 4 + 8 * usize::from(slot);
+        (self.queue.read32(at), self.queue.read32(at + 4))
+    }
+}
+
+/// Stops a wake's sink from borrowing the whole driver: the RX queue is
+/// borrowed apart, the rest of what a frame needs is here.
+struct RxSide<'a> {
+    pools: &'a Pools,
+    server: &'a mut Server<NoBell>,
+    rx_tag: &'a [u64; 256],
+    counts: &'a mut Counts,
+    rxq: Mapped,
+    avail: usize,
+    /// The completion ring failed (not merely full).
+    broken: bool,
+}
+
+impl RxSink for RxSide<'_> {
+    fn header(&mut self, id: u16) -> Option<[u8; HEADER]> {
+        let mut header = [0u8; HEADER];
+        let probe = Descriptor { pool: 0, offset: u64::from(id) * BUFFER as u64, length: HEADER as u32, ..Descriptor::default() };
+        // The stack's pool gone from under the driver reads as a violation of
+        // nobody's: the buffer is not passed on.
+        self.pools.copy_out(&probe, &mut header).ok().map(|_| header)
+    }
+
+    fn frame(&mut self, used: Used, length: usize) -> bool {
+        let d = Descriptor {
+            opcode: RX_DONE,
+            tag: self.rx_tag[usize::from(used.id)],
+            pool: 0,
+            // The buffer's start (its 12-byte header first) and the frame's
+            // bytes after the header: the stack reads `offset + HEADER`.
+            length: length as u32,
+            offset: u64::from(used.id) * BUFFER as u64,
+            ..Descriptor::default()
+        };
+        match self.server.try_post(&d) {
+            Ok(true) => {
+                self.counts.received += 1;
+                true
+            }
+            // No room: the stack is not taking completions. The frame is
+            // dropped, and not counted as received.
+            Ok(false) => {
+                self.counts.dropped += 1;
+                false
+            }
+            Err(_) => {
+                self.broken = true;
+                false
+            }
+        }
+    }
+
+    fn runt(&mut self) {
+        self.counts.runts += 1;
+    }
+
+    fn republish(&mut self, id: u16, at: u16, idx: u16) {
+        let address = RX_POOL_IOVA + u64::from(id) * BUFFER as u64;
+        self.rxq.write_bytes(16 * usize::from(id), &descriptor(address, BUFFER as u32, DESC_WRITE, 0));
+        publish(self.rxq, self.avail, at, id, idx);
     }
 }
 
@@ -401,8 +513,10 @@ impl Driver {
     /// raise nothing. Without a message the driver polls.
     fn arm(&mut self) {
         config_vector(&mut self.regs, NO_VECTOR);
+        // 4.6: TX has no vector either; its completions are reclaimed on
+        // other wakes (`NO_INTERRUPT`).
         queue_vector(&mut self.regs, TX, NO_VECTOR);
-        write16(TXQ_AT + self.tx_layout.driver as usize, NO_INTERRUPT);
+        self.txq.write16(self.tx_layout.driver as usize, NO_INTERRUPT);
         if self.interrupt.is_none() {
             let Ok(interrupt) = message(FUNCTION) else {
                 println!("vnet: no message interrupt; polling every millisecond");
@@ -421,38 +535,72 @@ impl Driver {
         }
     }
 
-    /// Reads the ISR and unmasks the message (as `block` does).
+    /// Reads the ISR, and unmasks the message (as `block` does) unless a
+    /// storm of wakes has the driver polling it masked.
     fn quiet(&self) {
         if let Some(isr) = self.isr {
-            let _ = read8(isr);
+            let _ = self.bar.read8(isr);
         }
-        if let Some(interrupt) = self.interrupt {
+        if !self.wakes.polling()
+            && let Some(interrupt) = self.interrupt
+        {
             let _ = interrupt_ack(interrupt);
         }
     }
 
-    fn post(&mut self, d: Descriptor) -> Result<(), Stop> {
-        match self.server.try_post(&d) {
-            Ok(true) => Ok(()),
-            _ => Err(Stop::Ring),
+    /// After a pass of the loop (4.6): whether an interrupt woke it and
+    /// whether it did anything. Many wakes with nothing to do mask the
+    /// interrupt and poll with back-off; the first progress unmasks it.
+    fn pace(&mut self, woke: bool, progress: bool) -> Action {
+        let action = self.wakes.observe(woke, progress);
+        if action == Action::Unmask
+            && let Some(interrupt) = self.interrupt
+        {
+            let _ = interrupt_ack(interrupt);
         }
+        action
     }
 
-    /// Tells the stack the link state, the MAC and how many resets.
-    fn link(&mut self) -> Result<(), &'static str> {
-        let d = Descriptor {
-            opcode: LINK,
-            inline: [u64::from(self.link_up), mac_word(self.device_config), self.resets.total(), 0],
-            ..Descriptor::default()
-        };
-        self.post(d).map_err(|_| "the ring is full")
+    /// Posts what the stack is owed and the ring had no room for. A ring
+    /// that is merely full is not an error: the rest stays owed.
+    fn flush(&mut self) -> Result<(), Stop> {
+        if self.backlog.is_empty() {
+            return Ok(());
+        }
+        let mut broken = false;
+        let (server, tx_tag) = (&mut self.server, &self.tx_tag);
+        self.backlog.flush(|event| {
+            let d = match event {
+                Event::TxDone(id) => Descriptor {
+                    opcode: TX_DONE,
+                    tag: tx_tag[usize::from(id)],
+                    pool: 1,
+                    offset: u64::from(id) * BUFFER as u64,
+                    ..Descriptor::default()
+                },
+                Event::Link => Descriptor {
+                    opcode: LINK,
+                    inline: [u64::from(self.link_up), vn::mac_word(self.mac), self.resets.total(), 0],
+                    ..Descriptor::default()
+                },
+                Event::Gone => Descriptor { opcode: GONE, ..Descriptor::default() },
+            };
+            match server.try_post(&d) {
+                Ok(posted) => posted,
+                Err(_) => {
+                    broken = true;
+                    false
+                }
+            }
+        });
+        if broken { Err(Stop::Ring) } else { Ok(()) }
     }
 
     fn give_rx(&mut self, id: u16) -> Result<(), Misuse> {
         let (at, idx) = self.rx.give(id)?;
         let address = RX_POOL_IOVA + u64::from(id) * BUFFER as u64;
-        write_bytes(RXQ_AT + 16 * usize::from(id), &descriptor(address, BUFFER as u32, DESC_WRITE, 0));
-        publish(RXQ_AT + self.rx_layout.driver as usize, at, id, idx);
+        self.rxq.write_bytes(16 * usize::from(id), &descriptor(address, BUFFER as u32, DESC_WRITE, 0));
+        publish(self.rxq, self.rx_layout.driver as usize, at, id, idx);
         Ok(())
     }
 
@@ -460,8 +608,8 @@ impl Driver {
         let (at, idx) = self.tx.give(id)?;
         let address = TX_POOL_IOVA + u64::from(id) * BUFFER as u64;
         self.tx_len[usize::from(id)] = len;
-        write_bytes(TXQ_AT + 16 * usize::from(id), &descriptor(address, len, 0, 0));
-        publish(TXQ_AT + self.tx_layout.driver as usize, at, id, idx);
+        self.txq.write_bytes(16 * usize::from(id), &descriptor(address, len, 0, 0));
+        publish(self.txq, self.tx_layout.driver as usize, at, id, idx);
         Ok(())
     }
 
@@ -497,7 +645,7 @@ impl Driver {
                     tx = true;
                 }
                 // Nothing else is the stack's to send.
-                _ => return Err(Stop::Stack(Misuse::Length)),
+                _ => return Err(Stop::Stack(Misuse::Opcode)),
             }
         }
         self.kick(rx, tx);
@@ -508,17 +656,18 @@ impl Driver {
         // The available index is published before the device is told.
         fence(SeqCst);
         if rx {
-            write16(self.notify_rx, RX);
+            self.bar.write16(self.notify_rx, RX);
         }
         if tx {
-            write16(self.notify_tx, TX);
+            self.bar.write16(self.notify_tx, TX);
         }
     }
 
     /// Takes what the device finished, at most `PER_WAKE` a queue, checked
     /// (4.5). `Ok(true)` if there is more waiting. A violation resets.
     fn device(&mut self, now: u64) -> Result<bool, Stop> {
-        match self.completions() {
+        self.flush()?;
+        match self.completions()? {
             Ok(more) => {
                 self.check_link(now)?;
                 Ok(more)
@@ -531,80 +680,51 @@ impl Driver {
         }
     }
 
-    fn completions(&mut self) -> Result<bool, Violation> {
-        let mut done = [Used { id: 0, len: 0 }; PER_WAKE];
-        let mut n = 0;
-        let rx_used = UsedAt(RXQ_AT + self.rx_layout.device as usize);
-        let rx_result = drain(&mut self.rx, &rx_used, PER_WAKE, |_| BUFFER as u32, |used| {
-            done[n] = used;
-            n += 1;
-        });
-        let mut requeued = false;
-        for used in &done[..n] {
-            let offset = u64::from(used.id) * BUFFER as u64;
-            let mut header = [0u8; HEADER];
-            let probe = Descriptor { pool: 0, offset, length: HEADER as u32, ..Descriptor::default() };
-            // The stack's pool gone from under the driver reads as a
-            // violation of nobody's: the buffer is not passed on.
-            let checked = match self.pools.copy_out(&probe, &mut header) {
-                Ok(_) => received(used.len, &header),
-                Err(_) => Ok(Received::Runt),
-            };
-            match checked {
-                Ok(Received::Frame(length)) => {
-                    let d = Descriptor {
-                        opcode: RX_DONE,
-                        tag: self.rx_tag[usize::from(used.id)],
-                        pool: 0,
-                        length: length as u32,
-                        offset,
-                        ..Descriptor::default()
-                    };
-                    if self.server.try_post(&d) != Ok(true) {
-                        // No room: the stack is not taking completions. The
-                        // frame is dropped and the buffer goes straight back
-                        // to the device, which is whose it is by the protocol.
-                        let _ = self.give_rx(used.id);
-                        requeued = true;
-                    }
-                    self.counts.received += 1;
-                }
-                Ok(Received::Runt) => {
-                    self.counts.runts += 1;
-                    let _ = self.give_rx(used.id);
-                    requeued = true;
-                }
-                Err(violation) => {
-                    self.requeue[usize::from(used.id / 64)] |= 1 << (used.id % 64);
-                    return Err(violation);
-                }
+    fn completions(&mut self) -> Result<Result<bool, Violation>, Stop> {
+        let rx_used = UsedAt { queue: self.rxq, at: self.rx_layout.device as usize };
+        let mut side = RxSide {
+            pools: &self.pools,
+            server: &mut self.server,
+            rx_tag: &self.rx_tag,
+            counts: &mut self.counts,
+            rxq: self.rxq,
+            avail: self.rx_layout.driver as usize,
+            broken: false,
+        };
+        let rx = rx_batch(&mut self.rx, &rx_used, &mut self.requeue, &mut side);
+        let broken = side.broken;
+        let rx = match rx {
+            Ok(rx) => rx,
+            Err(violation) => {
+                return if broken { Err(Stop::Ring) } else { Ok(Err(violation)) };
             }
-        }
-        if requeued {
+        };
+        if rx.republished {
             self.kick(true, false);
         }
-        let (_, rx_more) = rx_result?;
+        if broken {
+            return Err(Stop::Ring);
+        }
 
+        let mut done = [Used { id: 0, len: 0 }; PER_WAKE];
         let mut n = 0;
-        let tx_used = UsedAt(TXQ_AT + self.tx_layout.device as usize);
+        let tx_used = UsedAt { queue: self.txq, at: self.tx_layout.device as usize };
         let tx_len = self.tx_len;
         let tx_result = drain(&mut self.tx, &tx_used, PER_WAKE, |id| tx_len[usize::from(id)], |used| {
             done[n] = used;
             n += 1;
         });
         for used in &done[..n] {
-            let d = Descriptor {
-                opcode: TX_DONE,
-                tag: self.tx_tag[usize::from(used.id)],
-                pool: 1,
-                offset: u64::from(used.id) * BUFFER as u64,
-                ..Descriptor::default()
-            };
-            let _ = self.server.try_post(&d);
+            self.backlog.tx_done(used.id);
         }
-        let (taken, tx_more) = tx_result?;
-        self.tx_progress = taken > 0;
-        Ok(rx_more || tx_more)
+        self.flush()?;
+        Ok(match tx_result {
+            Ok((taken, tx_more)) => {
+                self.tx_progress = taken > 0;
+                Ok(rx.more || tx_more)
+            }
+            Err(violation) => Err(violation),
+        })
     }
 
     /// The link state at 1 Hz, and the TX stall check.
@@ -626,19 +746,22 @@ impl Driver {
             }
         }
         if self.features & vn::feature::STATUS != 0 {
-            let up = read16(self.device_config + 6) & vn::LINK_UP != 0;
+            let up = self.bar.read16(self.device_config + 6) & vn::LINK_UP != 0;
             if up != self.link_up {
                 self.link_up = up;
                 println!("vnet: link {}", if up { "up" } else { "down" });
-                self.link().map_err(|_| Stop::Ring)?;
+                self.backlog.link();
+                self.flush()?;
             }
         }
         Ok(())
     }
 
     /// Resets the device and brings it up again on the same windows and
-    /// pools (4.7). RX buffers it held are given again; TX buffers it held
-    /// are completed to the stack as sent (they are lost, as on a wire).
+    /// pools (4.7). RX buffers it held are given again first, so the device
+    /// can receive at once; TX buffers it held are completed to the stack as
+    /// sent (they are lost, as on a wire), and `LINK` follows. Completions
+    /// the ring has no room for stay owed: a full ring never aborts this.
     fn recover(&mut self, now: u64) -> Result<(), Stop> {
         if !self.resets.allow(now) {
             self.retire();
@@ -648,60 +771,48 @@ impl Driver {
             self.retire();
             return Err(Stop::Retired("the reset did not finish"));
         }
-        zero(RXQ_AT, self.rx_layout.bytes);
-        zero(TXQ_AT, self.tx_layout.bytes);
-        let mut rx_held = self.rx.reset();
-        let tx_held = self.tx.reset();
-        for (word, extra) in rx_held.iter_mut().zip(self.requeue) {
-            *word |= extra;
-        }
+        self.rxq.zero(0, self.rx_layout.bytes);
+        self.txq.zero(0, self.tx_layout.bytes);
+        let rx_held = self.rx.reset_with(self.requeue);
         self.requeue = [0; 4];
+        let tx_held = self.tx.reset();
         let mark = self.mark;
-        if bring_up(&mut self.regs, |offered| negotiate(mark, offered), &self.queues).is_err() {
-            self.retire();
-            return Err(Stop::Retired("the device refused to come up again"));
+        // The same features as the first time, or the device is not the one
+        // that was admitted.
+        match bring_up(&mut self.regs, |offered| negotiate(mark, offered), &self.queues) {
+            Ok(written) if written == self.features => {}
+            _ => {
+                self.retire();
+                return Err(Stop::Retired("the device refused to come up again"));
+            }
         }
         self.arm();
-        for id in bits(tx_held) {
-            let d = Descriptor {
-                opcode: TX_DONE,
-                tag: self.tx_tag[usize::from(id)],
-                pool: 1,
-                offset: u64::from(id) * BUFFER as u64,
-                ..Descriptor::default()
-            };
-            self.post(d)?;
-        }
         for id in bits(rx_held) {
             self.give_rx(id).map_err(Stop::Stack)?;
         }
         self.kick(true, false);
-        self.link().map_err(|_| Stop::Ring)
+        for id in bits(tx_held) {
+            self.backlog.tx_done(id);
+        }
+        self.backlog.link();
+        self.flush()
     }
 
-    /// No more resets: `FAILED`, and `GONE` to the stack.
+    /// No more resets: `FAILED`, and `GONE` to the stack (when the ring has
+    /// room; until then it stays owed).
     fn retire(&mut self) {
         fail(&mut self.regs);
         self.gone = true;
-        let _ = self.post(Descriptor { opcode: GONE, ..Descriptor::default() });
+        self.backlog.gone();
+        let _ = self.flush();
     }
 }
 
-/// The ids whose bits are set.
-fn bits(map: [u64; 4]) -> impl Iterator<Item = u16> {
-    (0..256u16).filter(move |&id| map[usize::from(id / 64)] & 1 << (id % 64) != 0)
-}
-
 /// Writes `id` at available-ring position `at`, then `idx`, in that order.
-fn publish(avail: usize, at: u16, id: u16, idx: u16) {
-    write16(avail + 4 + 2 * usize::from(at), id);
+fn publish(queue: Mapped, avail: usize, at: u16, id: u16, idx: u16) {
+    queue.write16(avail + 4 + 2 * usize::from(at), id);
     fence(Release);
-    write16(avail + 2, idx);
-}
-
-/// The MAC from the device configuration, as one word for `LINK`.
-fn mac_word(config: usize) -> u64 {
-    (0..6).fold(0, |word, k| word | u64::from(read8(config + k)) << (8 * k))
+    queue.write16(avail + 2, idx);
 }
 
 /// The self-test's address, its gateway's, and the host's UDP port, which
@@ -984,6 +1095,8 @@ fn self_test(driver: &mut Driver, test: &mut Responder) -> Result<(), &'static s
     test.start()?;
     let give_up = clock().saturating_add(TEST_NS);
     let mut reset_once = false;
+    // The last wait ended on an interrupt.
+    let mut woke = false;
     loop {
         let now = clock();
         if now > give_up {
@@ -1002,39 +1115,39 @@ fn self_test(driver: &mut Driver, test: &mut Responder) -> Result<(), &'static s
         let mut busy = test.step(now)?;
         busy |= match driver.serve() {
             Ok(any) => any,
-            Err(Stop::Stack(misuse)) => {
-                println!("vnet: WRONG, the self-test broke the ring protocol ({misuse:?})");
-                return Err("the stack broke the ring protocol");
-            }
-            Err(Stop::Ring) => return Err("the ring broke"),
-            Err(Stop::Retired(why)) => return Err(why),
+            Err(stop) => return Err(stopped_with(stop)),
         };
         busy |= match driver.device(now) {
             Ok(more) => more,
-            Err(Stop::Retired(why)) => {
-                println!("vnet: device retired: {why}");
-                return Err("the device was retired");
-            }
-            Err(_) => return Err("the ring broke"),
+            Err(stop) => return Err(stopped_with(stop)),
         };
         if driver.stall.stalled(now, driver.tx.outstanding() > 0, driver.tx_progress, driver.link_up) {
             println!("vnet: TX stalled for 5 s; resetting");
-            if let Err(Stop::Retired(why)) = driver.recover(now) {
-                println!("vnet: device retired: {why}");
-                return Err("the device was retired");
+            if let Err(stop) = driver.recover(now) {
+                return Err(stopped_with(stop));
             }
         }
         busy |= test.take()?;
         if test.step == Step::Done && driver.tx.outstanding() == 0 {
             return Ok(());
         }
-        if busy {
-            continue;
-        }
-        let wait = if driver.interrupt.is_some() { TICK_NS } else { POLL_NS };
-        let deadline = clock().saturating_add(wait).min(test.next.max(now + POLL_NS));
+        let action = driver.pace(woke, busy);
+        woke = false;
+        // Busy, the driver still yields: a zero-deadline wait takes a wake
+        // that is already there and gives the core to others (4.5).
+        let deadline = if busy {
+            0
+        } else {
+            let wait = match action {
+                Action::Masked(wait) => wait,
+                _ if driver.interrupt.is_some() => TICK_NS,
+                _ => POLL_NS,
+            };
+            clock().saturating_add(wait).min(test.next.max(now + POLL_NS))
+        };
         match wait_until(driver.note, 1, deadline) {
             Ok(_) => {
+                woke = true;
                 driver.counts.interrupts += 1;
                 driver.quiet();
             }
@@ -1044,39 +1157,134 @@ fn self_test(driver: &mut Driver, test: &mut Responder) -> Result<(), &'static s
     }
 }
 
+/// What a stop of the driver says, for the self-test's result.
+fn stopped_with(stop: Stop) -> &'static str {
+    match stop {
+        Stop::Stack(misuse) => {
+            println!("vnet: WRONG, the self-test broke the ring protocol ({misuse:?})");
+            "the stack broke the ring protocol"
+        }
+        Stop::Ring => "the ring broke",
+        Stop::Retired(why) => {
+            println!("vnet: device retired: {why}");
+            "the device was retired"
+        }
+    }
+}
+
+/// A window of this program's address space that the device shares or
+/// answers from: the BAR, or a queue's memory. Every access is one volatile
+/// load or store, bounds and alignment checked against the window, so the
+/// `unsafe` is in this type alone and its one contract is the constructor's.
+/// Nothing read through it is trusted before `nacre_virtio::net` has checked
+/// it.
+#[derive(Clone, Copy)]
+struct Mapped {
+    base: usize,
+    len: usize,
+}
+
+impl Mapped {
+    /// # Safety
+    /// `base..base + len` must be mapped in this program, readable and
+    /// writable, and stay mapped for as long as any copy of the handle is
+    /// used (device registers, or memory the device may write at any time).
+    unsafe fn new(base: usize, len: usize) -> Mapped {
+        Mapped { base, len }
+    }
+
+    /// The part of the window at `offset`, `length` bytes. A part that does
+    /// not fit is a bug of this program (the layout was checked).
+    fn part(&self, offset: usize, length: usize) -> Mapped {
+        assert!(offset.checked_add(length).is_some_and(|end| end <= self.len));
+        Mapped { base: self.base + offset, len: length }
+    }
+
+    /// The address of `size` bytes at `offset`, aligned to `size`.
+    fn at(&self, offset: usize, size: usize) -> usize {
+        assert!(offset.checked_add(size).is_some_and(|end| end <= self.len), "access outside the window");
+        let at = self.base + offset;
+        assert!(at % size == 0, "unaligned access");
+        at
+    }
+
+    fn read32(&self, offset: usize) -> u32 {
+        // SAFETY: `at` is 4 bytes, aligned, inside the window `new` vouched for.
+        unsafe { (self.at(offset, 4) as *const u32).read_volatile() }
+    }
+
+    fn read16(&self, offset: usize) -> u16 {
+        // SAFETY: `at` is 2 bytes, aligned, inside the window `new` vouched for.
+        unsafe { (self.at(offset, 2) as *const u16).read_volatile() }
+    }
+
+    fn read8(&self, offset: usize) -> u8 {
+        // SAFETY: `at` is 1 byte inside the window `new` vouched for.
+        unsafe { (self.at(offset, 1) as *const u8).read_volatile() }
+    }
+
+    fn write32(&self, offset: usize, value: u32) {
+        // SAFETY: `at` is 4 bytes, aligned, inside the window `new` vouched for.
+        unsafe { (self.at(offset, 4) as *mut u32).write_volatile(value) }
+    }
+
+    fn write16(&self, offset: usize, value: u16) {
+        // SAFETY: `at` is 2 bytes, aligned, inside the window `new` vouched for.
+        unsafe { (self.at(offset, 2) as *mut u16).write_volatile(value) }
+    }
+
+    fn write8(&self, offset: usize, value: u8) {
+        // SAFETY: `at` is 1 byte inside the window `new` vouched for.
+        unsafe { (self.at(offset, 1) as *mut u8).write_volatile(value) }
+    }
+
+    /// Copies `bytes` to `offset` (a descriptor slot).
+    fn write_bytes(&self, offset: usize, bytes: &[u8]) {
+        assert!(offset.checked_add(bytes.len()).is_some_and(|end| end <= self.len), "access outside the window");
+        // SAFETY: the destination is inside the window `new` vouched for, the
+        // source is a slice of this program's own memory: they cannot overlap.
+        unsafe { core::ptr::copy_nonoverlapping(bytes.as_ptr(), (self.base + offset) as *mut u8, bytes.len()) }
+    }
+
+    /// Zeroes `bytes` at `offset`, while the device does not use the memory:
+    /// before the first bring-up, or after a reset.
+    fn zero(&self, offset: usize, bytes: usize) {
+        assert!(offset.checked_add(bytes).is_some_and(|end| end <= self.len), "access outside the window");
+        // SAFETY: inside the window `new` vouched for; the callers' contract
+        // is that the device is not using it.
+        unsafe { core::ptr::write_bytes((self.base + offset) as *mut u8, 0, bytes) }
+    }
+}
+
 /// The common configuration, mapped uncached. A 64-bit field is two 32-bit
 /// accesses, as virtio PCI requires of a 64-bit register.
 struct Mmio {
-    base: usize,
+    window: Mapped,
 }
 
 impl Regs for Mmio {
     fn read32(&self, offset: usize) -> u32 {
-        read32(self.base + offset)
+        self.window.read32(offset)
     }
 
     fn write32(&mut self, offset: usize, value: u32) {
-        // SAFETY: a 4-byte field of the common configuration, which the
-        // root task's hand-over put inside the BAR mapped at `BAR_AT`
-        // (checked in `hand_over`), 4-byte aligned.
-        unsafe { ((self.base + offset) as *mut u32).write_volatile(value) }
+        self.window.write32(offset, value)
     }
 
     fn read16(&self, offset: usize) -> u16 {
-        read16(self.base + offset)
+        self.window.read16(offset)
     }
 
     fn write16(&mut self, offset: usize, value: u16) {
-        write16(self.base + offset, value)
+        self.window.write16(offset, value)
     }
 
     fn read8(&self, offset: usize) -> u8 {
-        read8(self.base + offset)
+        self.window.read8(offset)
     }
 
     fn write8(&mut self, offset: usize, value: u8) {
-        // SAFETY: one byte of the common configuration, inside the mapped BAR.
-        unsafe { ((self.base + offset) as *mut u8).write_volatile(value) }
+        self.window.write8(offset, value)
     }
 
     fn read64(&self, offset: usize) -> u64 {
@@ -1089,43 +1297,4 @@ impl Regs for Mmio {
         self.write32(offset, value as u32);
         self.write32(offset + 4, (value >> 32) as u32);
     }
-}
-
-// The accesses below are to this program's own mappings: the BAR (uncached
-// device registers) and the two queue memories, which the device may write
-// at any time. Volatile, so each is one access the compiler keeps; nothing
-// read is trusted before `nacre_virtio::net` has checked it.
-
-fn read32(at: usize) -> u32 {
-    // SAFETY: a 4-byte aligned word of the BAR or of a queue, both mapped by
-    // `run` before any `Driver` exists.
-    unsafe { (at as *const u32).read_volatile() }
-}
-
-fn read16(at: usize) -> u16 {
-    // SAFETY: a 2-byte aligned field of the BAR or of a queue, mapped.
-    unsafe { (at as *const u16).read_volatile() }
-}
-
-fn read8(at: usize) -> u8 {
-    // SAFETY: one byte of the BAR, mapped.
-    unsafe { (at as *const u8).read_volatile() }
-}
-
-fn write16(at: usize, value: u16) {
-    // SAFETY: a 2-byte aligned field of a queue's available ring or a notify
-    // register in the BAR, both mapped writable by `run`.
-    unsafe { (at as *mut u16).write_volatile(value) }
-}
-
-fn write_bytes(at: usize, bytes: &[u8]) {
-    // SAFETY: a descriptor slot of a queue's table, mapped writable by
-    // `run`; `at` is `16 * id` into it with `id` below the queue size.
-    unsafe { core::ptr::copy_nonoverlapping(bytes.as_ptr(), at as *mut u8, bytes.len()) }
-}
-
-fn zero(at: usize, bytes: usize) {
-    // SAFETY: a queue's memory, mapped writable at `at`, while the device
-    // does not use it: before the first bring-up, or after a reset.
-    unsafe { core::ptr::write_bytes(at as *mut u8, 0, bytes) }
 }
