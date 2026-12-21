@@ -189,9 +189,9 @@ backup GPT, not a partition, not an entry that lies past LBA 33 (it says so).
 **If something goes wrong** (the controller does not become ready, a timeout,
 a command fails, the cap is reached early) the driver stops, says why in a
 `status: STOPPED` line, disables the controller again (`CC.EN` cleared, wait
-for `CSTS.RDY` to drop; this is the one write to the drive's registers, and
-it is also what firmware's own handover does), and what was gathered is
-written. After the first register access the report always says whether the
+for `CSTS.RDY` to drop; the driver's other register writes are its bring-up
+and doorbells, and nothing it sends is a write to the drive's blocks), and
+what was gathered is written. After the first register access the report always says whether the
 reset finished (`controller reset: done` or `FAILED`).
 
 **Reading the file.** One section of the kernel's own lines about PCI
