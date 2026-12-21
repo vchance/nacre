@@ -732,7 +732,8 @@ def nvme_machines():
         nvme_machine("x86-nvme-readonly", "NVMe, read-only build, a Windows-like disk, not a byte changed",
                      write=False, untouched="READ-ONLY: this build has no write gate"),
         nvme_machine("x86-nvme-other-drive", "NVMe, write build, a drive the gate does not name",
-                     serial="NACRE-QEMU-0002", untouched="the gate does not name this drive: READ-ONLY"),
+                     serial="NACRE-QEMU-0002",
+                     untouched="nvme: its serial number is not the one this build names", refused=True),
         nvme_machine("x86-nvme-persist", "one NVMe disk over several boots", persist=True),
         nvme_machine("x86-nvme-crash", "SIGKILL among durable commits, NVMe, polled", low=False,
                      crash=True),
@@ -801,6 +802,32 @@ def run_untouched(machine, name, log, timeout):
         f.write(before)
     text = boot_once(on_disk(machine, disk), log, timeout)
     serial = "NACRE-QEMU-0002" if "other-drive" in machine["name"] else NVME_SERIAL
+    if machine.get("refused"):
+        # A write build on a drive it does not name: the driver stops after
+        # Identify, serves nothing, makes no queue, and not a byte changes.
+        problems = expect_lines(text.replace("store: WRONG, virtio-blk info failed", "")
+                                .replace("root: WRONG, storage manager did not finish partition discovery", ""), (
+            "nvme: the completion interrupt is the device's message",
+            machine["untouched"],
+            "[kernel] nvme exited",
+            "all programs done, kernel still running",
+        ))
+        # With no disk the programs behind it say so, and nothing else is wrong.
+        problems += [f"missing '{line}'" for line in (
+            "store: WRONG, virtio-blk info failed",
+            "root: WRONG, storage manager did not finish partition discovery",
+        ) if line not in text]
+        for line in ("nvme: serving", "nvme: serial ", "nvme: write gate"):
+            if line in text:
+                problems.append(f"saw '{line}'")
+        problems += check_memory(text, machine["ram"])
+        with open(disk, "rb") as f:
+            changed = f.read() != before
+        if changed:
+            problems.append("THE DISK CHANGED")
+        else:
+            os.remove(disk)
+        return text, problems
     problems = expect_lines(text, nvme_lines(False) + (
         machine["untouched"],
         f"nvme: serial {serial}, model QEMU NVMe Ctrl, namespace 1: {len(before) // 512} blocks of 512 bytes",

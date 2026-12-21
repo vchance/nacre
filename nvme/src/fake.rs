@@ -28,6 +28,11 @@ pub struct Fake {
     /// The first entries of the PRP list at the last command that used it.
     pub list: [u64; 4],
     pub disabled_before_queues: bool,
+    /// What Identify says: serial, namespace, log2 of the block, size in blocks.
+    pub serial: [u8; 20],
+    pub nsid: u8,
+    pub lbads: u8,
+    pub blocks: u64,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -58,6 +63,10 @@ impl Fake {
             io: Vec::new(),
             list: [0; 4],
             disabled_before_queues: false,
+            serial: *b"FAKE                ",
+            nsid: 1,
+            lbads: 9,
+            blocks: 4096,
         }
     }
 
@@ -106,16 +115,15 @@ impl Fake {
                 page.fill(0);
                 match cns {
                     0 => {
-                        page[..8].copy_from_slice(&4096u64.to_le_bytes());
-                        page[130] = 9;
+                        page[..8].copy_from_slice(&self.blocks.to_le_bytes());
+                        page[130] = self.lbads;
                     }
                     1 => {
-                        page[4..24].fill(b' ');
-                        page[4..8].copy_from_slice(b"FAKE");
+                        page[4..24].copy_from_slice(&self.serial);
                         page[77] = 3;
                         page[525] = 1;
                     }
-                    _ => page[0] = 1,
+                    _ => page[0] = self.nsid,
                 }
             }
             (0x05, _) => self.queues[1] = FakeQueue {

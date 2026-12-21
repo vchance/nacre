@@ -179,6 +179,26 @@ pub const fn compiled() -> Option<Gate> {
     None
 }
 
+/// The serial the driver must find, if the build names one with
+/// `NACRE_NVME_EXPECT_SERIAL`: a check of identity for the read-only build,
+/// which has no gate. Off (`None`) when the variable is absent or empty.
+pub const fn expected_serial() -> Option<[u8; SERIAL_BYTES]> {
+    match option_env!("NACRE_NVME_EXPECT_SERIAL") {
+        Some(text) if !text.is_empty() => {
+            let text = text.as_bytes();
+            assert!(text.len() <= SERIAL_BYTES, "NACRE_NVME_EXPECT_SERIAL is too long");
+            let mut serial = [b' '; SERIAL_BYTES];
+            let mut i = 0;
+            while i < text.len() {
+                serial[i] = text[i];
+                i += 1;
+            }
+            Some(serial)
+        }
+        _ => None,
+    }
+}
+
 /// Whether the binary was built to write at all.
 pub const WRITE_BUILD: bool = cfg!(feature = "write");
 

@@ -529,22 +529,29 @@ Validation stops a forged requester ID; the unit's real invalidation timing.
 ## 13. Open items from the review of K1/K2
 
 An independent review of K1/K2 (2026-12-20) found no escape on the laptop's
-topology. Its findings 2, 3, 4, 6 and 7 are fixed (section 12: the checks at
+topology. Its findings 1, 2, 3, 4, 6 and 7 are fixed (section 12: the checks at
 the claim and the attach, the hot-plug slot, `rule::siblings`, the ACS
-control written whole, the port set up after the claim's own checks). Two
-stay open:
+control written whole, the port set up after the claim's own checks). One
+stays open:
 
-- **Finding 1: which drive the driver claims.** `user/src/bin/nvme.rs` claims
-  the first function of class 01:08:02 it is shown, with no check of which
-  drive it is. The write gate (decision 6) compares the serial only before a
-  write; reads, Identify and the queues are set up on whatever drive came
-  first. With a second SSD (decision 4b) the drive claimed depends on the
-  order of enumeration. Plan: the read-only stick prints each drive's serial
-  (it prints the claimed one's today); then the write build is pinned to a
-  serial, and the claim itself too: reading the serial takes the claim and
-  Identify (which spends the function for the boot), so the driver stops
-  before it serves anything, reads or writes, when the serial is not the
-  one the build names.
+- **Finding 1: which drive the driver claims. Fixed.** The driver still
+  claims the first function of class 01:08:02 it is shown (the root cannot
+  tell the drives apart before Identify, which needs the claim), but it now
+  stops before it serves anything. `Controller::start_pinned` reads Identify
+  Controller first; when the build has a gate and the serial is not the
+  gate's, or the build names `NACRE_NVME_EXPECT_SERIAL` (optional, off by
+  default, read-only builds too) and the serial is not that, the controller
+  is switched off with no further command: no Identify Namespace, no queue.
+  After Identify Namespace, a write build also needs the NSID and block size
+  to be the gate's and the window to lie inside the drive; otherwise it is
+  switched off before the queue count is set. The driver then exits
+  (`nvme: its serial number is not the one this build names`), and a
+  drive that is not the named one is no longer served read-only. Tests: the
+  `nacre-nvme` controller tests with a fake of another serial, NSID, block
+  size or too small a drive (only Identify, nothing on the I/O queue, the
+  controller disabled), and `x86-nvme-other-drive` in the matrix. The report
+  stick is unchanged. With a second SSD the function claimed is still the
+  first, so the claim of the other drive is spent for the boot.
 - **Finding 5: a lone root port with no ACS capability** is allowed
   (decision 2): the group rule alone holds, with nothing that stops a forged
   requester ID at the port. It stays allowed unless the owner decides

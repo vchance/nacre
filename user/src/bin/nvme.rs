@@ -191,7 +191,9 @@ fn run() -> Result<(), &'static str> {
     }
 
     let window = gate::compiled();
-    let (controller, namespace) = Controller::start(machine, cold, QUEUE_IOVA, window).map_err(describe)?;
+    let (controller, namespace) = Controller::start_pinned(machine, cold, QUEUE_IOVA, window, gate::expected_serial()).map_err(describe)?;
+    // From here the drive is the one the build names, if it names one: any
+    // other stopped the driver before a queue was made.
     let drive = namespace.drive;
     let writable = window.is_some_and(|window| window.matches(&drive));
     println!(
@@ -215,9 +217,6 @@ fn run() -> Result<(), &'static str> {
                 window.block_bytes,
                 window.first,
             );
-            if !writable {
-                println!("nvme: the gate does not name this drive: READ-ONLY");
-            }
         }
     }
 
