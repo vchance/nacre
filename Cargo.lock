@@ -705,8 +705,10 @@ dependencies = [
  "nacre-files",
  "nacre-fs",
  "nacre-gpt",
+ "nacre-net",
  "nacre-nvme",
  "nacre-store",
+ "nacre-virtio",
  "ring",
 ]
 

@@ -202,3 +202,50 @@ pub mod shell {
     /// Where a program the shell runs finds the console it was lent.
     pub const LENT_CONSOLE: u64 = 0;
 }
+
+/// What `root`, `vnet` and later `net` share (`docs/design-network.md` 4.1
+/// and 4.4).
+pub mod vnet {
+    /// `vnet`'s slots, as `root` fills them: the virtio-net function (with
+    /// `CONTROL` only: it can attach a DMA space and ask for a message, and
+    /// cannot claim anything), its one BAR, and the endpoint the root task's
+    /// hand-over call and, from stage N3, the stack's `ATTACH` arrive on.
+    pub const FUNCTION: u64 = 0;
+    pub const BAR: u64 = 1;
+    pub const SERVICE: u64 = 2;
+
+    /// The argument: bit 0 runs the stage N2 self-test (a static-IP
+    /// responder and sender inside `vnet`, on its own pools); the BAR's
+    /// size in pages is above `PAGES_SHIFT`.
+    pub const SELF_TEST: u64 = 1;
+    pub const PAGES_SHIFT: u32 = 8;
+
+    /// The hand-over call from the root task, unbadged, before anything
+    /// else: where the virtio structures are in the BAR. Each word is
+    /// `offset | length << 32`, of the common configuration, the notify
+    /// region and the device configuration; the fourth is the ISR's offset
+    /// (`NO_ISR` for none) and the notify multiplier above bit 32.
+    pub const CONFIG: u32 = 1;
+    pub const NO_ISR: u64 = 0xffff_ffff;
+    /// `vnet`'s answer: it has the regions and checked that they fit.
+    pub const OK: u32 = 0;
+    pub const BAD: u32 = 1;
+
+    /// Ring opcodes (4.4). `RX_POST` names pool 0, `TX` pool 1.
+    pub const ATTACH: u32 = 1;
+    pub const RX_POST: u32 = 2;
+    pub const TX: u32 = 3;
+    pub const RX_DONE: u32 = 4;
+    pub const TX_DONE: u32 = 5;
+    pub const LINK: u32 = 6;
+    /// The device is retired: no more frames, no more resets.
+    pub const GONE: u32 = 7;
+    /// Ring geometry: at least the RX and TX buffers together, so `vnet`
+    /// never waits to post a completion.
+    pub const SUBMIT: u32 = 512;
+    pub const COMPLETE: u32 = 512;
+    /// Pages of the ring memory: header and both rings, 65 984 bytes.
+    pub const RING_PAGES: usize = 17;
+    /// Pages of each pool: 256 buffers of 2 048 bytes.
+    pub const POOL_PAGES: usize = 128;
+}

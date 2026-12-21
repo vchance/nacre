@@ -4,7 +4,8 @@
 //! virtqueue layout.
 //!
 //! Device-specific parts stay with the driver: `nacre-blk` decides which
-//! block devices it accepts and lays out block requests. Nothing here makes
+//! block devices it accepts and lays out block requests. virtio-net's part
+//! is [`net`] (stage N2), which only `vnet` uses. Nothing here makes
 //! a system call or touches memory; a [`Regs`] implementation is the only
 //! thing that does, and the program supplies it.
 #![no_std]
@@ -12,6 +13,7 @@
 #![warn(missing_docs)]
 
 mod admit;
+pub mod net;
 mod queue;
 mod transport;
 
@@ -21,8 +23,8 @@ pub use queue::{
     DESC_WRITE, USED_IDX,
 };
 pub use transport::{
-    bring_up, fail, max_queue, notify_off, offered_features, queue_vector, Bar, BringUp, Queue,
-    Regs, BAR_BYTES, MAX_QUEUES,
+    bring_up, config_vector, fail, max_queue, notify_off, offered_features, queue_vector, reset,
+    status, Bar, BringUp, Queue, Regs, BAR_BYTES, MAX_QUEUES,
 };
 pub use transport::{ACKNOWLEDGE, DRIVER, DRIVER_OK, FAILED, FEATURES_OK};
 

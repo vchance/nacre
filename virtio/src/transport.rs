@@ -21,6 +21,7 @@ const DEVICE_FEATURE_SELECT: usize = 0x00;
 const DEVICE_FEATURE: usize = 0x04;
 const DRIVER_FEATURE_SELECT: usize = 0x08;
 const DRIVER_FEATURE: usize = 0x0c;
+const MSIX_CONFIG: usize = 0x10;
 const DEVICE_STATUS: usize = 0x14;
 const QUEUE_SELECT: usize = 0x16;
 const QUEUE_SIZE: usize = 0x18;
@@ -164,6 +165,35 @@ pub fn queue_vector(bar: &mut impl Regs, index: u16, vector: u16) -> u16 {
     bar.read16(QUEUE_MSIX_VECTOR)
 }
 
+/// Points configuration-change interrupts at MSI-X vector `vector` (`0xffff`
+/// is none). The value the device kept.
+pub fn config_vector(bar: &mut impl Regs, vector: u16) -> u16 {
+    bar.write16(MSIX_CONFIG, vector);
+    bar.read16(MSIX_CONFIG)
+}
+
+/// The device status byte.
+pub fn status(bar: &impl Regs) -> u8 {
+    bar.read8(DEVICE_STATUS)
+}
+
+/// Resets the device (virtio 1.2, section 2.4): writes 0 to the status and
+/// reads it until it is 0, asking `give_up` between reads. `false` if
+/// `give_up` said so first: the device did not finish its reset, and the
+/// driver must not use it again. A device that finished has dropped its
+/// queues, so it no longer reaches the addresses they held.
+pub fn reset(bar: &mut impl Regs, mut give_up: impl FnMut() -> bool) -> bool {
+    bar.write8(DEVICE_STATUS, 0);
+    loop {
+        if bar.read8(DEVICE_STATUS) == 0 {
+            return true;
+        }
+        if give_up() {
+            return false;
+        }
+    }
+}
+
 /// The driver gives up. The status becomes `FAILED` and nothing else is written.
 pub fn fail(bar: &mut impl Regs) {
     bar.write8(DEVICE_STATUS, FAILED);
@@ -224,6 +254,9 @@ pub struct Bar {
     driver_features: u64,
     queues: [FakeQueue; MAX_QUEUES],
     count: usize,
+    /// A write of 0 to the status leaves it as it was: a device that never
+    /// finishes its reset.
+    stuck: bool,
 }
 
 impl Bar {
@@ -244,7 +277,13 @@ impl Bar {
             driver_features: 0,
             queues: core::array::from_fn(|i| FakeQueue::new(if i < count { max[i] } else { 0 })),
             count,
+            stuck: false,
         }
+    }
+
+    /// From now on the device never finishes a reset.
+    pub fn never_reset(&mut self) {
+        self.stuck = true;
     }
 
     /// The device-status byte.
@@ -368,6 +407,9 @@ impl Regs for Bar {
             return;
         }
         if offset == DEVICE_STATUS && value == 0 {
+            if self.stuck {
+                return;
+            }
             self.driver_features = 0;
             for queue in &mut self.queues {
                 queue.reset();

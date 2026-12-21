@@ -113,7 +113,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        target: [console, dmar, elf, fs, loader, net_frame, pci, ring, syscall]
+        target: [console, dmar, elf, fs, loader, net_frame, pci, ring, syscall, vnet_used]
     env:
       FUZZ_SECONDS: ${{ github.event.inputs.fuzz_seconds || '300' }}
       # These three run on nacre-core's fake machine, which leaks each

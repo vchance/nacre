@@ -1085,6 +1085,134 @@ fn virtio(boot: &Boot) -> Result<(), &'static str> {
     Ok(())
 }
 
+/// How long `vnet`'s self-test may take, with its own waits.
+const NET_PATIENCE: u64 = 60_000_000_000;
+
+/// The virtio-net hand-over (`docs/design-network.md` 4.1, decision 5).
+///
+/// The root task, not the driver, finds and claims the function, so `vnet`
+/// never holds the device control: with `CONTROL_SLOT` a driver could claim
+/// any function and take any BAR or interrupt line, and a compromised
+/// network driver is the likeliest compromised driver (the network is the
+/// attacker, `docs/design-network.md` 3). `vnet` gets exactly three
+/// capabilities: the function (`CONTROL`, which attaches a DMA space and asks
+/// for its message, and nothing else), the one BAR that holds every virtio
+/// structure (read and write, to map it), and an endpoint to receive on. The
+/// root task keeps none of the first two.
+///
+/// Everything that can be refused without spending the function is checked
+/// before the claim, as `block` does: the ids (modern virtio-net only), the
+/// kernel's mark (`TRUSTED` refused), and that the common, notify and device
+/// structures exist and sit in one BAR. A device whose structures span
+/// several BARs is refused: QEMU puts them all in one, and one BAR keeps
+/// `vnet`'s table and this check small. After the claim the BAR's size is
+/// known, and every structure must lie inside it. The features are read by
+/// `vnet` after its reset, so a device without `ACCESS_PLATFORM` still costs
+/// the function (open question 5).
+fn network(boot: &Boot) -> Result<(), &'static str> {
+    use abi::dma::quality::{CONFINED, TRUSTED, WEAKER};
+    use nacre_virtio::net::{is_net, Refuse};
+    use user::link::vnet::{BAR, CONFIG, FUNCTION, NO_ISR, OK, PAGES_SHIFT, SELF_TEST, SERVICE};
+    let control = CONTROL_SLOT as u64;
+    let mut index = 0;
+    let function = loop {
+        let Some(function) = user::pci_info(control, index, 0).map_err(|_| "no device control")? else {
+            return Err("no virtio-net function");
+        };
+        match is_net(function.vendor, function.device) {
+            Ok(()) => break function,
+            Err(Refuse::Transitional) => return Err("virtio-net is transitional (0x1000); refused before the claim"),
+            Err(_) => index += 1,
+        }
+    };
+    let mark = function.quality & (CONFINED | WEAKER | TRUSTED);
+    if mark & TRUSTED != 0 || mark & CONFINED == 0 {
+        return Err("virtio-net is not confined; refused before the claim");
+    }
+    let region = |which| match user::pci_virtio(control, index, which) {
+        Ok(Some(region)) if region.length > 0 => Ok(Some(region)),
+        Ok(_) => Ok(None),
+        Err(_) => Err("no device control"),
+    };
+    let (Some(common), Some(notify), Some(device)) = (region(1)?, region(2)?, region(4)?) else {
+        return Err("virtio-net lacks a common, notify or device structure; refused before the claim");
+    };
+    let isr = region(3)?;
+    let bar = common.bar;
+    if notify.bar != bar || device.bar != bar || isr.as_ref().is_some_and(|isr| isr.bar != bar) {
+        return Err("virtio-net structures span several BARs; refused before the claim");
+    }
+    let word = |offset: u64, length: u64| -> Result<u64, &'static str> {
+        let (Ok(offset), Ok(length)) = (u32::try_from(offset), u32::try_from(length)) else {
+            return Err("virtio-net structure out of range; refused before the claim");
+        };
+        Ok(u64::from(offset) | u64::from(length) << 32)
+    };
+    let multiplier = u32::try_from(notify.multiplier).map_err(|_| "virtio-net notify multiplier out of range")?;
+    let isr_offset = match &isr {
+        Some(isr) => u32::try_from(isr.offset).map_err(|_| "virtio-net ISR out of range")?.into(),
+        None => NO_ISR,
+    };
+    let words = [
+        word(common.offset, common.length)?,
+        word(notify.offset, notify.length)?,
+        word(device.offset, device.length)?,
+        isr_offset | u64::from(multiplier) << 32,
+    ];
+
+    let (function_cap, claimed) = user::pci_claim(control, function.address).map_err(|_| "virtio-net could not be claimed")?;
+    // From here the function is spent if anything fails: say so and stop.
+    let handed = (|| {
+        if claimed & (CONFINED | WEAKER | TRUSTED) != mark {
+            return Err("virtio-net mark changed at the claim");
+        }
+        let (base, pages) = match user::pci_info(control, index, usize::from(bar)) {
+            Ok(Some(info)) => info.bar,
+            _ => return Err("virtio-net lost its function"),
+        };
+        let bytes = (pages as u64).saturating_mul(4096);
+        let inside = |offset: u64, length: u64| offset.checked_add(length).is_some_and(|end| end <= bytes);
+        if base == 0
+            || pages == 0
+            || !inside(common.offset, common.length)
+            || !inside(notify.offset, notify.length)
+            || !inside(device.offset, device.length)
+            || isr.as_ref().is_some_and(|isr| !inside(isr.offset, 1))
+        {
+            return Err("virtio-net structures do not fit their BAR");
+        }
+        let memory = device_memory(control, base, pages).map_err(|_| "virtio-net BAR could not be taken")?;
+        Ok((memory, pages as u64))
+    })();
+    let (memory, pages) = match handed {
+        Ok(handed) => handed,
+        Err(what) => {
+            let _ = delete(function_cap);
+            return Err(what);
+        }
+    };
+    let service = create_endpoint(BUDGET).map_err(|_| "could not make vnet's endpoint")?;
+    let gives = [
+        give(function_cap, FUNCTION, CONTROL, 0),
+        give(memory, BAR, READ | user::rights::WRITE, 0),
+        give(service, SERVICE, RECEIVE, 0),
+    ];
+    let started = start_on(boot, "vnet", SELF_TEST | pages << PAGES_SHIFT, &gives, PAGES, DEEP_STACK_PAGES, &mut |_| {});
+    // The root task keeps neither the function nor its registers.
+    let _ = delete(function_cap);
+    let _ = delete(memory);
+    let vnet = started.ok_or("vnet did not start")?;
+    let answer = call(service, &Message::new(CONFIG, words), 0, clock().saturating_add(NET_PATIENCE));
+    if !matches!(answer, Ok(ref a) if a.label == OK) {
+        println!("root: vnet refused the hand-over");
+    }
+    wait_ended_for(vnet, "vnet did not end", NET_PATIENCE)?;
+    let _ = delete(vnet);
+    let _ = delete(service);
+    println!("root: vnet ended");
+    Ok(())
+}
+
 /// The read-only report of an NVMe drive (`docs/laptop-measurements.md`):
 /// the driver alone, in its report mode. No storage manager, no file service,
 /// no client: nothing that could write.
@@ -1180,6 +1308,13 @@ fn main(_: usize) {
     if !boot.image("report").is_empty() {
         if let Err(what) = nvme_report(&boot) {
             println!("nvr: status: STOPPED: {what}");
+        }
+        return;
+    }
+    // A kernel built with the `net` feature carries `vnet` alone.
+    if !boot.image("vnet").is_empty() {
+        if let Err(what) = network(&boot) {
+            println!("root: WRONG, {what}");
         }
         return;
     }
