@@ -39,7 +39,7 @@ mod programs {
     pub const IMAGES: [(&str, &[u8]); 2] = [("scale", program!("scale")), ("bench", b"1")];
     /// The virtio-blk and NVMe drivers and the storage manager (docs/storage.md). The
     /// test kernel's seventeen images stay as they are.
-    #[cfg(all(feature = "block", not(any(feature = "shell", feature = "scale", feature = "nvme-report"))))]
+    #[cfg(all(feature = "block", not(any(feature = "shell", feature = "scale", feature = "nvme-report", feature = "net"))))]
     pub const IMAGES: [(&str, &[u8]); 6] = [
         ("block", program!("block")),
         ("nvme", program!("nvme")),
@@ -50,10 +50,14 @@ mod programs {
     ];
     /// The NVMe report stick: the driver, which reads and reports only, and a
     /// marker entry that tells the root task to run it and nothing else.
-    #[cfg(all(feature = "nvme-report", not(any(feature = "shell", feature = "scale"))))]
+    #[cfg(all(feature = "nvme-report", not(any(feature = "shell", feature = "scale", feature = "net"))))]
     pub const IMAGES: [(&str, &[u8]); 2] = [("nvme", program!("nvme")), ("report", b"1")];
+    /// The virtio-net driver alone (docs/design-network.md stage N2): the
+    /// root task claims the function and hands it over (decision 5).
+    #[cfg(all(feature = "net", not(any(feature = "shell", feature = "scale"))))]
+    pub const IMAGES: [(&str, &[u8]); 1] = [("vnet", program!("vnet"))];
     /// The tests' programs.
-    #[cfg(not(any(feature = "shell", feature = "scale", feature = "block", feature = "nvme-report")))]
+    #[cfg(not(any(feature = "shell", feature = "scale", feature = "block", feature = "nvme-report", feature = "net")))]
     pub const IMAGES: [(&str, &[u8]); 17] = [
         ("producer", program!("producer")),
         ("consumer", program!("consumer")),

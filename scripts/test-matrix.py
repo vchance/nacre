@@ -146,6 +146,30 @@ def in_nvme_target(kernel):
     return os.path.join(NVME_WRITE_TARGET, os.path.relpath(kernel, os.path.join(ROOT, "target")))
 
 
+# The kernel that embeds `vnet` alone (docs/design-network.md stage N2), and
+# what its machine is given: QEMU's user network (slirp) with its documented
+# addresses (guest 10.0.2.15, gateway and host 10.0.2.2), a fixed MAC, and the
+# host port `vnet` sends its UDP datagram to (`HOST_PORT` in vnet.rs).
+NET_TARGET = os.path.join(ROOT, "target", "net")
+NET_MAC = "52:54:00:12:34:56"
+SLIRP_MAC = "52:55:0a:00:02:02"
+NET_PORT = 40815
+NET_GUEST_PORT = 40816
+NET_PAYLOAD = b"nacre vnet N2"
+# Where the machine's packet capture goes; `run_net` puts the log's name in.
+PCAP = "@PCAP@"
+
+
+def net_file(path):
+    """The file a machine boots, as made for the kernel that embeds `vnet`."""
+    name, extension = os.path.splitext(os.path.basename(path))
+    return os.path.join(OUT, f"{name}-net{extension}")
+
+
+def in_net_target(kernel):
+    return os.path.join(NET_TARGET, os.path.relpath(kernel, os.path.join(ROOT, "target")))
+
+
 def make_virtio_disk():
     """A small GPT disk. QEMU keeps the test's writes in a snapshot."""
     os.makedirs(OUT, exist_ok=True)
@@ -343,9 +367,12 @@ def check_tools(needed):
                  " (Debian/Ubuntu: apt-get install qemu-system-x86 qemu-system-arm qemu-system-data ovmf device-tree-compiler)")
 
 
-def build(block_only=False):
-    if block_only:
-        build_block()
+def build(block_only=False, net_only=False):
+    if block_only or net_only:
+        if block_only:
+            build_block()
+        if net_only:
+            build_net()
         return
     # Release kernels differ in LTO, inlining and overflow checks, so a few
     # machines boot them too.
@@ -361,6 +388,13 @@ def build(block_only=False):
         subprocess.run(["cargo", "build", "-q", "-p", "kernel", "--target", target,
                         "--features", "scale", "--target-dir", SCALE_TARGET], cwd=ROOT, check=True)
     build_block()
+    build_net()
+
+
+def build_net():
+    """The kernel that embeds `vnet` alone."""
+    subprocess.run(["cargo", "build", "-q", "-p", "kernel", "--target", X86_TARGET,
+                    "--features", "net", "--target-dir", NET_TARGET], cwd=ROOT, check=True)
 
 
 def build_block():
@@ -682,6 +716,230 @@ def block_machine():
             command += ["-drive", f"if=none,id=disk,format=raw,snapshot=on,file={DISK}"]
         command.append(arg)
     return dict(machine, command=command, variants=False, block=True)
+
+
+def net_machine():
+    """`q35` with VT-d and one modern virtio-net NIC on QEMU's user network,
+    with a packet capture of everything it sends and receives
+    (docs/design-network.md 8.3). `romfile=` keeps iPXE's option ROM off it.
+    The kernel embeds `vnet` alone."""
+    machine = x86(
+        "x86-virtio-net-q35",
+        1,
+        devices=(
+            "intel-iommu,intremap=on",
+            f"virtio-net-pci,netdev=n0,addr=0x12,disable-legacy=on,iommu_platform=on,romfile=,mac={NET_MAC}",
+        ),
+        note="one virtio-net-pci NIC on slirp, confined",
+    )
+    command = []
+    args = machine["command"]
+    skip = False
+    for i, arg in enumerate(args):
+        if skip:
+            skip = False
+            continue
+        if arg == "-net" and args[i + 1] == "none":
+            skip = True
+            continue
+        if arg == f"if=none,id=stick,format=raw,snapshot=on,file={STICK}":
+            arg = f"if=none,id=stick,format=raw,snapshot=on,file={net_file(STICK)}"
+        if arg == "-device" and args[i + 1].startswith("virtio-net-pci"):
+            command += ["-netdev", "user,id=n0",
+                        "-object", f"filter-dump,id=d0,netdev=n0,file={PCAP}"]
+        command.append(arg)
+    return dict(machine, command=command, variants=False, net=True)
+
+
+def read_pcap(path):
+    """The frames of a classic pcap file of Ethernet (link type 1), in order.
+    QEMU's `filter-dump` writes these."""
+    with open(path, "rb") as f:
+        data = f.read()
+    if len(data) < 24:
+        return None
+    magic = struct.unpack_from("<I", data)[0]
+    order = "<" if magic in (0xa1b2c3d4, 0xa1b23c4d) else ">" if magic in (0xd4c3b2a1, 0x4d3cb2a1) else None
+    if order is None or struct.unpack_from(order + "I", data, 20)[0] != 1:
+        return None
+    frames, at = [], 24
+    while at + 16 <= len(data):
+        length = struct.unpack_from(order + "I", data, at + 8)[0]
+        frames.append(data[at + 16:at + 16 + length])
+        at += 16 + length
+    return frames
+
+
+def internet_checksum(data):
+    if len(data) % 2:
+        data += b"\0"
+    total = sum(struct.unpack(f"!{len(data) // 2}H", data))
+    while total >> 16:
+        total = (total & 0xffff) + (total >> 16)
+    return total
+
+
+def mac_bytes(text):
+    return bytes(int(part, 16) for part in text.split(":"))
+
+
+def parse_frame(frame):
+    """What the checks need of one frame, or a reason it is malformed:
+    (kind, details) with kind "arp", "icmp", "udp" or "other"."""
+    if len(frame) < 14:
+        return "bad", "shorter than an Ethernet header"
+    ethertype = struct.unpack_from("!H", frame, 12)[0]
+    payload = frame[14:]
+    if ethertype == 0x0806:
+        if len(payload) < 28 or payload[:8] not in (bytes.fromhex("0001080006040001"), bytes.fromhex("0001080006040002")):
+            return "bad", "malformed ARP"
+        return "arp", dict(op=payload[7], sha=payload[8:14], spa=payload[14:18], tpa=payload[24:28])
+    if ethertype != 0x0800:
+        return "other", dict(ethertype=ethertype)
+    if len(payload) < 20 or payload[0] >> 4 != 4:
+        return "bad", "malformed IPv4"
+    ihl = (payload[0] & 15) * 4
+    total = struct.unpack_from("!H", payload, 2)[0]
+    if ihl < 20 or total < ihl or total > len(payload) or internet_checksum(payload[:ihl]) != 0xffff:
+        return "bad", "IPv4 header length or checksum wrong"
+    proto, src, dst, body = payload[9], payload[12:16], payload[16:20], payload[ihl:total]
+    if proto == 1:
+        if len(body) < 8 or internet_checksum(body) != 0xffff:
+            return "bad", "ICMP checksum wrong"
+        return "icmp", dict(src=src, dst=dst, type=body[0])
+    if proto == 17:
+        if len(body) < 8 or struct.unpack_from("!H", body, 4)[0] != len(body):
+            return "bad", "UDP length wrong"
+        if struct.unpack_from("!H", body, 6)[0]:
+            pseudo = src + dst + struct.pack("!BBH", 0, 17, len(body))
+            if internet_checksum(pseudo + body) != 0xffff:
+                return "bad", "UDP checksum wrong"
+        sport, dport = struct.unpack_from("!HH", body)
+        return "udp", dict(src=src, dst=dst, sport=sport, dport=dport, data=body[8:])
+    return "other", dict(proto=proto, src=src, dst=dst)
+
+
+def check_pcap(frames):
+    """From outside the guest (docs/design-network.md 8.3): what left the
+    machine is well-formed, from our MAC and address, and only what `vnet`
+    sends; the exchanges the log claims are there. Returns problems and
+    notes."""
+    ours, slirp = mac_bytes(NET_MAC), mac_bytes(SLIRP_MAC)
+    guest, gateway = bytes([10, 0, 2, 15]), bytes([10, 0, 2, 2])
+    problems, notes, seen = [], [], set()
+    for n, frame in enumerate(frames):
+        kind, info = parse_frame(frame)
+        outgoing = frame[6:12] == ours
+        if kind == "bad":
+            problems.append(f"pcap frame {n} ({'out' if outgoing else 'in'}): {info}")
+            continue
+        if outgoing:
+            if kind == "arp" and info["sha"] == ours and info["spa"] == guest:
+                seen.add("arp request" if info["op"] == 1 and info["tpa"] == gateway else "arp reply out")
+            elif kind == "icmp" and info["src"] == guest:
+                seen.add("ping out")
+            elif kind == "udp" and info["src"] == guest and info["dst"] == gateway \
+                    and (info["sport"], info["dport"]) == (NET_GUEST_PORT, NET_PORT) and info["data"] == NET_PAYLOAD:
+                seen.add("udp out")
+            else:
+                problems.append(f"pcap frame {n}: our MAC sent something vnet does not send ({kind} {info}); "
+                                "the firmware may have used the NIC")
+        elif frame[6:12] == slirp:
+            if kind == "arp" and info["op"] == 2 and info["spa"] == gateway and frame[:6] == ours:
+                seen.add("arp reply in")
+            elif kind == "icmp" and info["type"] == 0 and info["src"] == gateway:
+                seen.add("ping answered")
+            elif kind == "udp" and info["src"] == gateway and info["sport"] == NET_PORT:
+                seen.add("udp in")
+    for want in ("arp request", "arp reply in", "udp out", "udp in"):
+        if want not in seen:
+            problems.append(f"pcap: no {want}")
+    notes.append("slirp answered ICMP echo to 10.0.2.2" if "ping answered" in seen
+                 else "slirp did not answer ICMP echo to 10.0.2.2")
+    return problems, notes
+
+
+def slirp_present():
+    """Whether this QEMU has the user network (libslirp)."""
+    out = subprocess.run(["qemu-system-x86_64", "-netdev", "help"], capture_output=True, text=True)
+    return re.search(r"^user$", out.stdout, re.MULTILINE) is not None
+
+
+def run_net(machine, name, log, timeout):
+    """Boots the NIC machine with a UDP listener on the host's loopback,
+    which answers each datagram, and checks the log, the listener and the
+    packet capture."""
+    if not slirp_present():
+        return "", ["this QEMU has no user network (-netdev user, libslirp)"], []
+    pcap = os.path.join(OUT, name + ".pcap")
+    if os.path.exists(pcap):
+        os.remove(pcap)
+    listener = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        listener.bind(("127.0.0.1", NET_PORT))
+    except OSError as error:
+        return "", [f"could not listen on 127.0.0.1:{NET_PORT}: {error}"], []
+    listener.settimeout(0.2)
+    got, stop = [], threading.Event()
+
+    def serve():
+        while not stop.is_set():
+            try:
+                data, peer = listener.recvfrom(2048)
+            except socket.timeout:
+                continue
+            except OSError:
+                return
+            got.append((data, peer))
+            listener.sendto(b"host saw: " + data, peer)
+
+    server = threading.Thread(target=serve, daemon=True)
+    server.start()
+    try:
+        command = [arg.replace(PCAP, pcap) for arg in machine["command"]]
+        text = boot_once(command, log, timeout)
+    finally:
+        stop.set()
+        server.join()
+        listener.close()
+    problems = expect_lines(text, (
+        f"vnet: virtio-net CONFINED, MAC {NET_MAC}",
+        "vnet: the RX interrupt is the device's message",
+        f"vnet: ARP: 10.0.2.2 is at {SLIRP_MAC}",
+        "vnet: self-test: one reset on purpose",
+        f"vnet: UDP datagram sent to 10.0.2.2:{NET_PORT}",
+        f'vnet: the host answered the UDP datagram: "host saw: {NET_PAYLOAD.decode()}"',
+        "vnet: device reset at the end",
+        "vnet: stopped",
+        "root: vnet ended",
+    ))
+    counts = re.search(r"vnet: (\d+) frames received, (\d+) sent, (\d+) runts, (\d+) resets, "
+                       r"(\d+) message interrupts, (\d+) DMA faults", text)
+    if not counts:
+        problems.append("no vnet counts")
+    else:
+        received, sent, _, resets, interrupts, faults = map(int, counts.groups())
+        if resets != 1 or faults:
+            problems.append(f"{resets} resets and {faults} DMA faults, expected the one on purpose and none")
+        if not received or not sent or not interrupts:
+            problems.append("no frames, or no message interrupt, counted")
+    for bad in ("WRONG", "panic"):
+        if bad in text:
+            problems.append(f"saw '{bad}'")
+    if not any(data == NET_PAYLOAD and peer[0] == "127.0.0.1" for data, peer in got):
+        problems.append(f"the host's listener got no '{NET_PAYLOAD.decode()}' ({len(got)} datagrams)")
+    frames = read_pcap(pcap) if os.path.exists(pcap) else None
+    notes = []
+    if frames is None:
+        problems.append("no packet capture, or not Ethernet pcap")
+    else:
+        found, notes = check_pcap(frames)
+        problems += found
+    status = re.search(r"vnet: device status at the hand-over was (0x[0-9a-f]+)", text)
+    if status:
+        notes.append("OVMF left the NIC alone (status 0 at the hand-over)" if status.group(1) == "0x0"
+                     else f"the firmware left the NIC at status {status.group(1)}; vnet reset it")
+    return text, problems, notes
 
 
 def persist_machine():
@@ -1982,6 +2240,17 @@ def run(machine, attempt, timeout):
     shell = machine.get("shell", False)
     problem = None
     driven = machine.get("monitor", False)
+    if machine.get("net"):
+        text, problems, notes = run_net(machine, name, log, timeout)
+        if text and machine["supported"]:
+            problems += check_memory(text, machine["ram"])
+        seconds = time.monotonic() - start
+        if seconds >= timeout:
+            problems.insert(0, f"timed out after {timeout} s")
+        result = dict(name=name, machine=machine, problems=problems, seconds=seconds, log=log)
+        if notes:
+            result["note"] = "; ".join(notes)
+        return result
     if machine.get("persist") or machine.get("crash") or machine.get("untouched"):
         many = run_persist if machine.get("persist") else run_crash if machine.get("crash") else run_untouched
         text, problems = many(machine, name, log, timeout)
@@ -2060,7 +2329,7 @@ def main():
 
     everything = machines()
     shells = [shell_machine(m) for m in everything if m["supported"] and m.get("variants", True)]
-    everything += shells + keyboard_machines(shells) + scale_machines() + [block_machine(), persist_machine(), crash_machine()] + nvme_machines()
+    everything += shells + keyboard_machines(shells) + scale_machines() + [block_machine(), persist_machine(), crash_machine()] + nvme_machines() + [net_machine()]
     # Apple's hypervisor exists only on a Mac: those machines are macOS-only.
     everything = [m for m in everything if sys.platform == "darwin" or "hvf" not in m["command"]]
     seed = random.randrange(1 << 32) if args.seed is None else args.seed
@@ -2074,16 +2343,20 @@ def main():
               and (args.max_cores is None or m["cores"] <= args.max_cores)]
     # A run of only the machines with a disk needs one kernel and no Arm tool.
     block_only = bool(chosen) and all(m.get("block") for m in chosen)
-    needed = ["qemu-system-x86_64"] if block_only else ["qemu-system-x86_64", "qemu-system-aarch64", "dtc"]
+    net_only = bool(chosen) and all(m.get("net") for m in chosen)
+    x86_only = bool(chosen) and all(m.get("block") or m.get("net") for m in chosen)
+    if x86_only and not (block_only or net_only):
+        block_only = net_only = True
+    needed = ["qemu-system-x86_64"] if x86_only else ["qemu-system-x86_64", "qemu-system-aarch64", "dtc"]
     if not args.no_build:
         needed.append("cargo")
     if not args.list:
         check_tools(needed)
 
     if not args.list and not args.no_build:
-        build(block_only)
+        build(block_only, net_only)
     if not args.list:
-        make_files(block_only)
+        make_files(block_only, net_only)
     if not args.ci:
         over = [m["name"] for m in chosen if m["cores"] > host_cores()]
         if over:
@@ -2096,11 +2369,14 @@ def main():
     return run_all(chosen, args)
 
 
-def make_files(block_only=False):
-    if block_only:
-        make_stick(in_block_target(X86_KERNEL), block_file(STICK))
-        make_stick(in_nvme_target(X86_KERNEL), nvme_file(STICK))
-        make_virtio_disk()
+def make_files(block_only=False, net_only=False):
+    if block_only or net_only:
+        if block_only:
+            make_stick(in_block_target(X86_KERNEL), block_file(STICK))
+            make_stick(in_nvme_target(X86_KERNEL), nvme_file(STICK))
+            make_virtio_disk()
+        if net_only:
+            make_stick(in_net_target(X86_KERNEL), net_file(STICK))
         return
     make_stick()
     make_stick(X86_KERNEL_RELEASE, STICK_RELEASE)
@@ -2110,6 +2386,7 @@ def make_files(block_only=False):
     make_stick(in_scale_target(X86_KERNEL), scale_file(STICK))
     make_stick(in_block_target(X86_KERNEL), block_file(STICK))
     make_stick(in_nvme_target(X86_KERNEL), nvme_file(STICK))
+    make_stick(in_net_target(X86_KERNEL), net_file(STICK))
     make_virtio_disk()
     make_arm_files()
 

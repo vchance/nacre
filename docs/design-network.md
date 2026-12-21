@@ -223,18 +223,24 @@ creates the ring). Opcodes:
 |---|---|---|
 | `ATTACH` | stack | inline: MAC wanted (0 = the device's), page counts of the two pools. With it, as a call (not on the ring), the two pool capabilities |
 | `RX_POST` | stack | pool 0 (RX), offset, length 2 048: the buffer is the device's until `RX_DONE` |
-| `TX` | stack | pool 1 (TX), offset, length 12 + frame. The stack wrote the header (all zero) |
-| `RX_DONE` | vnet | offset, frame length (header removed) |
+| `TX` | stack | pool 1 (TX), offset, length 12 + frame. The stack wrote the header (all zero). `vnet` does not read the header (N2's one client writes it itself): **N3 must validate it, or write it itself, so that a header the stack writes is the all-zero one `TX_HEADER`; a nonzero `gso_type` or `flags` would ask the device for an offload that was never negotiated** |
+| `RX_DONE` | vnet | `offset` is the buffer's start, where its 12-byte header is: the frame is at `offset + 12`. `length` is the frame's bytes after the header (14 to 1 514), not the used length. Dropped for want of ring room it is not sent, and the buffer goes straight back to the device |
 | `TX_DONE` | vnet | offset |
-| `LINK` | vnet | up or down, MAC, a reset count |
+| `LINK` | vnet | up or down, MAC, a reset count. The MAC is the one validated at bring-up, never read from the device again. A state, not an event: if the ring has no room, one is owed and sent when there is |
 
 The ring crate has one pool, number 0, today (`ring/src/pool.rs:5-7`: "a
 second pool changes only where this looks the region up"). The RX and TX
 pools need different device access, so they must be two memory objects.
 Stage N0 adds pool 1.
 
+Completions the ring has no room for (`TX_DONE` after a reset, `LINK`,
+`GONE`) are kept and sent as room appears; a full ring delays them and
+never aborts a recovery. Only an `RX_DONE` is dropped, and its buffer goes
+back to the device.
+
 `vnet` checks every descriptor from the stack: the pool exists, the offset
-is a multiple of 2 048 inside it, and the buffer is not already the device's.
+is a multiple of 2 048 inside it, the opcode is one the stack may send, and
+the buffer is not already the device's.
 It keeps a 256-bit bitmap per pool for that last check. A stack that breaks
 this rule is a protocol error: `vnet` resets the device and waits for a new
 `ATTACH`.
@@ -250,8 +256,16 @@ On every used-ring entry, copied out once:
   ignored (`DATA_VALID` would only mean something under `GUEST_CSUM`).
 - At most **64 used entries per queue per wake**. Then `vnet` re-enables
   notifications, checks the ring again and, if there is more, yields with a
-  zero-deadline wait. A device that completes without end cannot keep the
-  driver's core.
+  zero-deadline wait (a busy pass yields the same way: it takes a pending
+  wake and gives the core up). A device that completes without end cannot
+  keep the driver's core.
+- 64 consecutive wakes that find nothing to do are an interrupt storm: the
+  message stays masked (not acknowledged) and `vnet` polls, 1 ms at first,
+  doubling to 64 ms while nothing happens. The first pass that does work
+  acknowledges the message again.
+- When an RX batch breaks a rule at entry `k`, every buffer of entries `k`
+  to the end that was already taken from the device is kept and given again
+  after the reset: no RX buffer leaks.
 - A device that holds TX buffers for 5 s with the link up is reset (4.7).
 
 The kernel counts DMA faults per function and stops reporting a storm after
@@ -260,13 +274,18 @@ fault count is logged and, after 1 024, the device is retired.
 
 ### 4.6 Interrupts
 
-`MESSAGE(function)` with interrupt remapping. Both queue vectors are 0, and
-the config vector is `NO_VECTOR` (`0xffff`). Without a message (`WEAKER`,
+`MESSAGE(function)` with interrupt remapping. The RX queue's vector is 0;
+the TX queue's vector and the config vector are `NO_VECTOR` (`0xffff`). Without a message (`WEAKER`,
 `NOT_PERMITTED`) `vnet` polls: it waits on its notification with a 1 ms
 deadline. That is the `block.rs:377-419` pattern. TX completions are
 suppressed (`VIRTQ_AVAIL_F_NO_INTERRUPT` on the TX queue) and reclaimed
 when the driver wakes for RX or for a stack doorbell. RX interrupts stay on.
 `EVENT_IDX` is a later tuning.
+
+The BAR is mapped at a fixed address with the queue windows 128 MiB after
+it, so a BAR over 128 MiB is refused with a clear error, by the root task
+(the hand-over then stops; the function stays claimed and unused) and again
+by `vnet` before it maps anything.
 
 `vnet` waits on one notification with badged bits: 0 the device, 1 the
 stack's doorbell, 2 the stack's unmap notice (the stack ended).

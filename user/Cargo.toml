@@ -12,6 +12,8 @@ font = { path = "../font" }
 loader = { path = "../loader" }
 nacre-files = { path = "../files" }
 nacre-blk = { path = "../blk" }
+nacre-virtio = { path = "../virtio" }
+nacre-net = { path = "../net" }
 nacre-nvme = { path = "../nvme" }
 nacre-fat = { path = "../fat" }
 nacre-store = { path = "../store" }
@@ -171,5 +173,10 @@ bench = false
 
 [[bin]]
 name = "bound"
+test = false
+bench = false
+
+[[bin]]
+name = "vnet"
 test = false
 bench = false
