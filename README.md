@@ -45,7 +45,8 @@ stages of fine-grained locking.
 
 In progress or planned: removing the fixed limits (large memory objects), the
 batched call queue, CPU-time reservations, speculation-attack protections,
-the IOMMU and user-space drivers (disk, network), a file system, signed boot.
+the IOMMU and user-space drivers (disk, network), a file system, signed boot,
+a network stack (`docs/design-network.md`, a proposal).
 
 Known gaps you should not rely on: no speculation-attack mitigations beyond a
 Meltdown check, no address-space randomisation, no IOMMU yet (so no DMA

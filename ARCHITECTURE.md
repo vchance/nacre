@@ -182,7 +182,7 @@ Order: an entropy source and wall-clock time as capabilities first (built, docs/
 
 - A network driver domain owns the device and its queues. It forwards frames to and from per-program rings by address, and enforces egress rules.
 - A network capability states what a program may reach (addresses, ports, rate).
-- TCP/IP runs inside each program as a library. First implementation: `smoltcp`. Its throughput on fast links is unknown to me **(unverified)**.
+- TCP/IP: one `net` service first, on our own sans-I/O `nacre-net` crate (smoltcp only as a host-side test oracle); a library in each program behind an egress multiplexer is a later stage. Owner's decision, 2026-12-21; `docs/design-network.md`. (This replaces the earlier plan of smoltcp inside each program.)
 
 **Storage.** Proposal:
 

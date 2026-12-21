@@ -1,0 +1,824 @@
+# A network stack
+
+Status: **proposal**, 2026-12-21. Nothing here is built. Section 10:
+**decisions 1 and 2 accepted by the owner, 2026-12-21** (one `net` service
+first with a sans-I/O crate; our own `nacre-net`, smoltcp as a host-only test
+oracle). Decisions 3 to 7 are still the recommendations; stages N0 and N1 do
+not depend on them and have been started. Written against `60b4775` (`master`, after #15). The owner asked:
+"let's start the networking stack".
+
+Targets: QEMU first, a `virtio-net-pci` device behind the emulated VT-d on
+x86-64 `q35` with UEFI. AArch64 shares everything except the device, which it
+cannot be handed yet (section 2.2). Real network chips are a later stage,
+named here and not designed (section 9).
+
+Claims about the code cite `file:line` at `60b4775`. Claims about
+specifications, QEMU or other projects that were not checked against a
+document, a run or the source are marked **(unverified)**. Line counts are
+estimates.
+
+## 1. Summary
+
+- **Three programs, not one.** A small driver, `vnet`, owns the virtio-net
+  function and nothing else. A stack service, `net`, holds the protocol state
+  and the policy. Programs hold **grants**: capabilities that name what they
+  may reach. The function can be claimed once a boot
+  (`abi/src/lib.rs:462-463`), so the part that owns it should be small and
+  should outlive the stack. A stack that crashes is restarted. A driver
+  that crashes costs the network until the next boot.
+- **The stack is our own crate**, `nacre-net`: `no_std`,
+  `#![forbid(unsafe_code)]`, no system calls, no runtime dependency, driven
+  sans-I/O (`frames in, time in → frames out, events out`), so all of it runs
+  on the host. smoltcp is the **test oracle**, a dev-dependency the host
+  harness runs our TCP against. It is not a runtime dependency (decision 2).
+- **No ambient network.** A program with no grant cannot reach the stack. A
+  grant names a role (connect, listen, UDP, resolve), a remote prefix, port
+  ranges and a socket quota. A grant is a badged endpoint capability
+  (`docs/ipc.md` 4.2, `DERIVE` with a badge), and the stack keeps the tree
+  of grants. Narrowing a grant is one call. Revoking it closes every
+  socket made under it.
+- **Everything reuses what the block path built**: the virtio transport of
+  `nacre-blk`, moved into a `nacre-virtio` crate; DMA windows; the one message
+  vector with a polling fallback; the `ring` crate on guarded access between
+  the programs; a kernel feature that embeds its own image set, as `block`
+  does. **No kernel change** is needed for x86-64 QEMU. Two small library
+  changes are: a second buffer pool in `ring`, and the transport moved out
+  of `nacre-blk`.
+- **Offloads off.** No checksum offload, segmentation or mergeable buffers.
+  One RX queue and one TX queue, 256 entries each, with 2 KiB buffers.
+- **Tests without a network**: QEMU's user-mode network (slirp) for what the
+  guest sees, with a host-side echo server and DNS responder. A packet
+  capture (`filter-dump`) proves the egress rules from outside the guest. A
+  host harness with a seeded lossy link tests TCP deterministically. Fuzz
+  targets cover the frame parsers and the driver's used-ring checks.
+  Everything runs on GitHub-hosted runners.
+
+## 2. What exists, and what it means for networking
+
+### 2.1 Built and reusable
+
+| Piece | Where | Use here |
+|---|---|---|
+| Virtio vendor capabilities reported before the claim (`PCI_INFO` `which` 1 to 4) | `docs/virtio-blk.md` 1, `pci` `virtio` | Find the common, notify and device regions of a virtio-net function and refuse it without spending it |
+| Refuse-before-claim, feature negotiation, common-config bring-up | `blk/src/admit.rs:52` (`decide`), `blk/src/regs.rs:61` (`bring_up`), `:129` (`queue_vector`) | The same for virtio-net, generalised from one queue to two (stage N0) |
+| Split virtqueue layout, descriptors, notify address | `blk/src/virtio.rs:122-326` | Unchanged; moves to `nacre-virtio` |
+| DMA space, windows of ≤ 512 pages, ≤ 64 windows, read-only windows | `docs/iommu.md` 11.4; `abi::dma::WINDOW_PAGES`, `WINDOWS` (`abi/src/lib.rs:668-670`) | Four windows: RX pool (device writes), TX pool (device **reads only**), two queues |
+| One message interrupt per function, with remapping; else poll | `abi` `MESSAGE` (`abi/src/lib.rs:550-558`); `user/src/bin/block.rs:377-419` | Both queues on vector 0. Without a message, poll every 1 ms |
+| A function behind a root port | `iommu/src/rule.rs` (K1), `docs/design-nvme.md` 12 | Lets QEMU put the NIC behind a `pcie-root-port` later. Not needed for the first line |
+| The ring protocol: 64-byte descriptors, buffer pools, doorbell suppression, hostile-peer checks, loom model | `ring/src/lib.rs:1-9`, `ring/src/ring.rs`, `docs/ipc.md` 4.8 | Driver ↔ stack, and stack ↔ each client |
+| Guarded copies of memory someone else pays for | `user/src/guarded.rs:1-40` (decision 52) | The stack maps each client's session memory (client-paid) and reads it only through `guarded` |
+| Unmap notice on a mapping | `user` `map_with_notice` (`user/src/lib.rs:660`) | Tells the stack that a client ended. The file service needed a token for this (`docs/filesystem-service.md` 4). Here the client pays for the session memory, so the notice does the job |
+| Badges on endpoint and notification capabilities | `docs/ipc.md` 4.2, 4.7; `user::derive` (`user/src/lib.rs:741`) | A grant and an exported socket are badged copies of the stack's endpoint. Doorbells are badged signal capabilities |
+| A lock between a program's threads | `user/src/sync.rs` | Not used on the data path (section 5.6). Available if the design changes |
+| Entropy and the monotonic clock | `user/src/entropy.rs`, `user::clock` (`user/src/lib.rs:583`), `docs/entropy-and-time.md` | TCP initial sequence numbers, ephemeral ports, DHCP `xid`, DNS IDs. TCP timers |
+| A kernel that embeds its own program set | `kernel/Cargo.toml:28-34` (`block`), `scripts/test-matrix.py:107-145`, `:665-684` | A `net` feature, a `target/net` directory and its own matrix lines. `boot::MAX_IMAGES` (17) is not raised |
+| QEMU with no NIC today | `scripts/run-x86_64.sh:9`, `scripts/test-matrix.py:535` (`-net none`) | The net lines replace `-net none` with one `virtio-net-pci` |
+
+### 2.2 What constrains the design
+
+1. **31 free capability slots a domain** (`abi::SLOTS` = 32,
+   `abi/src/lib.rs:31`; `docs/limits.md` 1.2). A socket cannot cost a slot
+   in the client or in the stack. Inside a session a socket is a **handle**.
+   A socket becomes a capability only to be passed to another program
+   (section 6.4). The stack's own slots set its session count (section 7.3).
+2. **No `BIND`.** One thread cannot wait for calls and doorbells together
+   (`docs/ipc.md` 4.7 names `BIND`, and `abi` has no such call; the file
+   service's F-3). So the stack has two threads (section 5.6).
+3. **8 DMA spaces in the machine** (`abi::dma::SPACES`, `abi/src/lib.rs:666`)
+   and one hand-out of a function a boot. A NIC costs one space.
+4. **AArch64 has no PCI functions and no SMMU** (`docs/iommu.md` 12.4,
+   11.8). The DMA calls exist, but nothing is handed out. `virtio-mmio` is
+   not behind the SMMU (`docs/iommu.md` 6), so the AArch64 device must wait
+   for SMMUv3 (decision 6). The stack, the capability model and the
+   loopback driver of stage N3 run on both architectures.
+5. **The driver gets the whole device control today.** `root` lends
+   `CONTROL_SLOT` to `block` or `nvme` (`user/src/bin/root.rs:968-982`), and
+   that capability can claim any function. Section 4.1 proposes that the
+   root task claim the NIC and hand the driver only that function
+   (decision 5).
+6. **The laptop's wired NIC cannot be handed out.** The 21A9's Ethernet is
+   `00:1f.6`, Intel `8086:15f9`, class `02 00 00`. It is one function of
+   the PCH's multi-function device 00:1f, so the rule refuses it
+   (`Reason::MultiFunction`, `iommu/tests/rule.rs:243`, `:290`). Wi-Fi
+   (`00:14.3`, `8086:43f0`) is refused the same way. Section 9.
+
+### 2.3 What ARCHITECTURE.md already proposes, and where this differs
+
+`ARCHITECTURE.md` section 10 ("Networking. Proposal") has a driver domain
+that forwards frames to per-program rings by address, a network capability
+that states what a program may reach, and **TCP/IP inside each program as a
+library, first implementation smoltcp**. Section 5 argues for that ("Moving
+the TCP stack into the program removes both the IPC and the shared attack
+surface").
+
+This note asks for a **stack service first** and keeps the library mode
+open (decision 1). The crate is sans-I/O, so the same code later runs
+inside a program behind a multiplexer. It also asks for **our own crate**,
+with smoltcp as the test oracle instead of the first implementation
+(decision 2). Both questions are the owner's. The note is written so that
+either answer keeps the driver, the grants and the tests.
+
+## 3. Threat model
+
+From `ARCHITECTURE.md` section 3: the attacker controls any domain's code and
+**all network traffic**, and in the DMA column a **hostile or buggy
+device**. Here:
+
+| Attacker | Can | Must not | How |
+|---|---|---|---|
+| The network | Send any frame at any rate: malformed, fragmented, spoofed, SYN floods, ARP spoofing, TCP injection guesses | Crash or wedge the stack; take memory beyond stated limits; read one client's data into another's buffer; inject into a connection without guessing a 32-bit sequence number in the window | Copy-then-parse; fuzzed parsers; fixed per-object limits; RFC 6528 ISNs and RFC 5961 checks (5.4); fragments dropped (5.2) |
+| The device (or its driver) | Write any bytes into posted RX buffers and the used ring. Lie about lengths and ids. Never complete. Raise interrupts in a storm. Read every TX buffer | Reach memory outside the four windows; make the driver read outside its buffers; make the stack trust a frame | IOMMU windows; TX window read-only to the device; used-ring checks (4.5); per-wake work bound; the stack copies a frame before it parses it |
+| A client of the stack | Call with any arguments. Rewrite its ring and pool at any time. Never take completions. Hold a grant and try to widen it | Reach a host, port or role its grant does not name; see another client's traffic; make the stack spend memory it has not paid for, beyond its grant's quota; stall other clients | Grants checked on every socket operation and every outgoing segment; guarded copies; quotas; per-session work bound per wake |
+| The stack (compromised) | Everything the stack holds: every client's data in flight, every TX frame | Reach the device registers or DMA space; reach any client memory except session memory | Separate driver domain; the stack holds no device capability |
+
+Not promised, as in `ARCHITECTURE.md` 3: availability against a flood the
+link itself cannot carry; confidentiality of traffic from the device, the
+driver, the stack or the network (encryption is the program's job, as TLS);
+covert channels between colluding clients through shared queues.
+
+The shared stack is **joint attack surface for every client**. A bug in TCP
+state handling can affect all sessions. That is the cost decision 1 weighs.
+
+## 4. The driver, `vnet`
+
+### 4.1 Hand-over
+
+Today `root` lends the whole device control (2.2 item 5). Proposed
+(decision 5), with no kernel change:
+
+1. `root` scans `PCI_INFO` for vendor `0x1af4`, device `0x1041` (modern
+   virtio-net), and asks for `which` 1 to 4. It refuses without claiming a
+   function that is `TRUSTED`, that has no common, notify or device region,
+   or whose regions do not fit, using `nacre-virtio::decide`. Transitional
+   devices (`0x1000`) are refused: the matrix uses `disable-legacy=on`.
+2. `root` calls `PCI_CLAIM` and `DEVICE_MEMORY` for the BAR(s) the regions
+   name. It starts `vnet` with the function capability, the BAR memory, a
+   budget of 64 pages and the four region descriptions in one start
+   message.
+3. `vnet` maps the BAR and **resets the device first** (writes 0 to
+   `device_status` and waits until it reads 0, ≤ 100 ms). The UEFI network
+   driver may have left queues at physical addresses, and bus mastering is
+   off until `DMA_ATTACH` (`docs/iommu.md` 12.2). It then negotiates
+   features (4.2). If `VIRTIO_F_ACCESS_PLATFORM` is missing on a `CONFINED` or
+   `WEAKER` device, it sets `FAILED` and ends. That spends the function,
+   which is the price of reading the features after the claim
+   (`docs/virtio-blk.md` 3 has the same order).
+4. `DMA_CREATE`, then `DMA_ATTACH`. `vnet` waits for the stack's `ATTACH`
+   (4.4), maps its pools, fills the RX queue and sets `DRIVER_OK`.
+
+With `CONTROL_SLOT` still lent (decision 5 refused), `vnet` does steps 1 to 2
+itself, as `block` does.
+
+### 4.2 Features
+
+Read from virtio 1.2 section 5.1 when the code is written. Names are given
+here so a reader can check them. Bit positions are not copied.
+
+- **Required**: `VERSION_1`; `ACCESS_PLATFORM` unless `TRUSTED` (refused
+  anyway).
+- **Accepted if offered**: `MAC` (a MAC with the group bit set is refused,
+  and without `MAC` the driver makes a random locally administered one from
+  entropy); `STATUS` (link state, read by polling the config at 1 Hz, with
+  no config interrupt); `MTU`, only to check that it is ≥ 1500. The stack
+  uses 1500 whatever the device says.
+- **Never negotiated**: `CSUM`, `GUEST_CSUM`, every `GSO`/`TSO`/`UFO`/`ECN`
+  bit, `MRG_RXBUF`, `CTRL_VQ` and its sub-features, `MQ`, `RSS`,
+  `EVENT_IDX`, `RING_PACKED`, `NOTIFICATION_DATA`. Without `GUEST_CSUM`
+  every received frame comes with full checksums, and the stack checks them.
+  Without `MRG_RXBUF` one buffer holds one frame.
+
+### 4.3 Queues, buffers, windows
+
+| Thing | Number | Memory | Window, device access |
+|---|---|---|---|
+| RX virtqueue (queue 0) | 256 entries, or the device's maximum if smaller (power of two) | descriptor table 4 KiB, available 516 B, used 2 052 B: 3 pages | read and write |
+| TX virtqueue (queue 1) | 256 | 3 pages | read and write |
+| RX pool | 256 buffers × 2 048 B = 512 KiB, 128 pages | the **stack's** budget | **read and write** |
+| TX pool | 256 × 2 048 B = 512 KiB | the stack's budget | **read only** |
+
+That makes four windows of 64. The RX and TX pools are memory objects the
+stack allocates and passes to `vnet`, which `DMA_MAP`s them. Frames are not
+copied between `vnet` and the stack. Each window holds its memory object
+(`docs/iommu.md` 11.4), so a stack that ends cannot free a pool under the
+device. Its windows go first.
+
+A buffer is 12 bytes of `virtio_net_hdr` (always 12 with `VERSION_1`
+**(unverified against 5.1.6)**) followed by at most 1 514 bytes of frame:
+no VLAN tag, no jumbo frames. 2 048 leaves room and keeps buffers aligned.
+
+Splitting each virtqueue into a device-read-only part (descriptors,
+available ring) and a writable part (used ring) would cost two windows a
+queue and protect nothing the IOMMU does not already protect. The driver
+never reads back a descriptor or the available ring. So: one object per
+queue.
+
+### 4.4 The ring between `vnet` and `net`
+
+The `ring` crate, one ring pair, `vnet` the server. Geometry 512 submit,
+512 complete (≥ RX + TX buffers, so `vnet` never waits to post a
+completion; header and rings 65 984 B, 17 pages, paid by the stack, which
+creates the ring). Opcodes:
+
+| Opcode | Who | Meaning |
+|---|---|---|
+| `ATTACH` | stack | inline: MAC wanted (0 = the device's), page counts of the two pools. With it, as a call (not on the ring), the two pool capabilities |
+| `RX_POST` | stack | pool 0 (RX), offset, length 2 048: the buffer is the device's until `RX_DONE` |
+| `TX` | stack | pool 1 (TX), offset, length 12 + frame. The stack wrote the header (all zero) |
+| `RX_DONE` | vnet | offset, frame length (header removed) |
+| `TX_DONE` | vnet | offset |
+| `LINK` | vnet | up or down, MAC, a reset count |
+
+The ring crate has one pool, number 0, today (`ring/src/pool.rs:5-7`: "a
+second pool changes only where this looks the region up"). The RX and TX
+pools need different device access, so they must be two memory objects.
+Stage N0 adds pool 1.
+
+`vnet` checks every descriptor from the stack: the pool exists, the offset
+is a multiple of 2 048 inside it, and the buffer is not already the device's.
+It keeps a 256-bit bitmap per pool for that last check. A stack that breaks
+this rule is a protocol error: `vnet` resets the device and waits for a new
+`ATTACH`.
+
+### 4.5 What `vnet` checks of the device
+
+On every used-ring entry, copied out once:
+
+- `id` < queue size, and that descriptor is outstanding. Otherwise the
+  device is broken: reset it (4.7).
+- RX `len` ≥ 12 and ≤ 2 048. A frame shorter than 14 + 12 is dropped and
+  counted. The header's `gso_type` must be none, and its `flags` are
+  ignored (`DATA_VALID` would only mean something under `GUEST_CSUM`).
+- At most **64 used entries per queue per wake**. Then `vnet` re-enables
+  notifications, checks the ring again and, if there is more, yields with a
+  zero-deadline wait. A device that completes without end cannot keep the
+  driver's core.
+- A device that holds TX buffers for 5 s with the link up is reset (4.7).
+
+The kernel counts DMA faults per function and stops reporting a storm after
+1 024 (`docs/iommu.md` 11.6). `vnet` reads `DMA_INFO` once a second. A rising
+fault count is logged and, after 1 024, the device is retired.
+
+### 4.6 Interrupts
+
+`MESSAGE(function)` with interrupt remapping. Both queue vectors are 0, and
+the config vector is `NO_VECTOR` (`0xffff`). Without a message (`WEAKER`,
+`NOT_PERMITTED`) `vnet` polls: it waits on its notification with a 1 ms
+deadline. That is the `block.rs:377-419` pattern. TX completions are
+suppressed (`VIRTQ_AVAIL_F_NO_INTERRUPT` on the TX queue) and reclaimed
+when the driver wakes for RX or for a stack doorbell. RX interrupts stay on.
+`EVENT_IDX` is a later tuning.
+
+`vnet` waits on one notification with badged bits: 0 the device, 1 the
+stack's doorbell, 2 the stack's unmap notice (the stack ended).
+
+### 4.7 Reset instead of retire
+
+A block driver retires the device on the first timeout, because nothing
+resets a function (`docs/virtio-blk.md` 6). Virtio has its own reset: write 0
+to `device_status` and wait for 0. That is not a PCI function-level reset,
+and the function stays claimed. So `vnet`:
+
+- resets the device and brings it up again (same windows, same pools) on a
+  used-ring violation, a TX stall or a stack protocol error. It reports
+  `LINK` with a reset count, and the stack sees a link flap;
+- retires it (`GONE` to the stack, no further resets) after 3 resets in
+  60 s, or if the reset does not complete within 100 ms;
+- on the stack's unmap notice: resets the device (its pools are being
+  unmapped, so posted RX buffers are now outside any window, and a DMA to
+  them faults and is counted), unmaps the old windows and waits for a new
+  `ATTACH`. **A restarted stack gets the same NIC.** That is the reason for
+  the separate driver.
+
+Whether QEMU's virtio-net completes a reset at once with
+`iommu_platform=on`, and drops its cached ring addresses, is **(unverified)**.
+Stage N6 tests it.
+
+## 5. The stack
+
+### 5.1 Own crate or smoltcp
+
+| | Our crate, `nacre-net` | smoltcp, embedded |
+|---|---|---|
+| Licence | Apache-2.0, as the tree | 0BSD (`Cargo.toml` at `9061cfc`, 2026-12-19, version 0.14.0) |
+| Size | estimate 6 000 lines of code, 7 000 of tests (5.3) | 58 308 lines under `src/` at `9061cfc` (counted). `socket/tcp.rs` alone is 10 300, `wire/` 22 625, `iface/` 12 142. Includes IPv6, 6LoWPAN, 802.15.4 and RPL, which we would turn off with features |
+| `unsafe` | `forbid(unsafe_code)` | `#![deny(unsafe_code)]` at `src/lib.rs:2`. The `unsafe` is in `phy/sys` (host raw sockets and TAP, 610 lines, not built for us) and `src/rand.rs`, which says `allow(unsafe_code)` and holds none (counted at `9061cfc`) |
+| Runtime dependencies | none | `managed`, `byteorder`, `bitflags`, `cfg-if`, `heapless` (`Cargo.toml`). Every crate in our tree today has **no** third-party runtime dependency (each `*/Cargo.toml`). This would be the first. `ARCHITECTURE.md` 14: "Dependencies are few, vendored and audited" |
+| `no_std` | yes | yes, with `default-features = false` (`std` is a default feature) |
+| Determinism | by construction: time and a key are inputs | time is an input (`Instant`), randomness is a seeded PCG32 (`src/rand.rs`). Deterministic given the seed |
+| Initial sequence numbers | RFC 6528: keyed hash of the 4-tuple plus a clock | **the next PCG32 output** (`src/socket/tcp.rs:1161`), from one generator per interface seeded by `Config::random_seed` (`src/iface/interface/mod.rs:227`). DNS source ports come from the same generator (`src/socket/dns.rs:299`). A peer that sees a few ISNs can likely predict the next, which helps blind injection into other connections **(unverified that PCG32's state is recoverable from 32-bit outputs at this cost; likely, since the output function is public and the state 64 bits)**. We would patch it, and carry the patch |
+| Fuzzability | our targets from day one | has five `cargo-fuzz` targets (`fuzz/`: packet parser, iface, DHCP header, 802.15.4, 6LoWPAN) |
+| Memory | caller-provided, per-grant quotas | caller-provided buffers (`managed`), which fits budgets well |
+| Shape for many distrusting clients | grants checked inside the socket table; per-session work bounds | one `SocketSet` and one `Interface`. Policy (grants, quotas, per-client fairness) is a layer we write around it either way |
+| Review burden | all ours, all new; TCP is the risk | 58 k lines to read once (or the 20 k we build), then every upgrade |
+| Interoperability | unproven until tested | years of use on embedded devices **(unverified how much against real Internet stacks)** |
+| Throughput on fast links | unknown | unknown (`ARCHITECTURE.md` 10 says the same) |
+
+**Recommendation: our own crate**, with smoltcp as a dev-dependency of the
+host harness only, for differential tests (section 8.2). The reasons, in
+order:
+
+1. Goal 2, "a trusted base one person can understand". The stack sits
+   between mutually distrusting clients. 6 000 lines written for exactly
+   that is less to understand than 20 000 written for a single embedded
+   application plus a policy layer around it.
+2. The no-third-party-runtime-dependency state of the tree is a property
+   worth keeping, and smoltcp would bring five crates.
+3. The ISN finding: the first thing we would do with smoltcp is patch its
+   security-relevant randomness.
+4. Policy belongs inside socket lookup and segment output (grant checks,
+   quotas, per-session fairness). Around smoltcp that is a wrapper that
+   duplicates its socket table.
+
+Against it: our TCP will be immature, and TCP is where stacks fail. The
+mitigation is the test plan: our TCP against smoltcp and against itself,
+over a lossy, reordering, duplicating link for thousands of seeds, and
+against libslirp's TCP in QEMU. If the owner prefers time-to-network, the
+alternative is smoltcp with `default-features = false`, features
+`medium-ethernet proto-ipv4 proto-dhcpv4 proto-dns socket-tcp socket-udp
+socket-icmp socket-dhcpv4 socket-dns`, vendored, with an RFC 6528 patch.
+Stages N4 to N5 shrink to about 1 500 lines of glue, and everything else in
+this note stays.
+
+### 5.2 Scope of the first stack
+
+IPv4 only. In order: Ethernet II (no VLAN, no 802.3 length frames),
+ARP, IPv4 (no options sent, options received and skipped, **fragments
+dropped and counted**: no reassembly, and DNS asks for EDNS0 1 232 bytes so
+answers fit), ICMP (echo reply rate-limited, echo request from a client with
+the `ping` role, destination-unreachable received and passed to the socket,
+none sent except port-unreachable for UDP, rate-limited), UDP, DHCPv4
+client, DNS stub (A records, one configured server), TCP (5.4).
+
+Not in the first stack: IPv6, multicast and IGMP, IP forwarding, raw
+sockets, a DHCP server, mDNS, TLS.
+
+### 5.3 The crate
+
+`net/` (crate `nacre-net`), host-tested like `nacre-blk` and `nacre-nvme`:
+
+| Module | What | Lines (code + tests) |
+|---|---|---|
+| `wire` | parse and build: Ethernet, ARP, IPv4, ICMP, UDP, TCP header and options; the Internet checksum. Parsers take `&[u8]` and return a view or an error; nothing panics on any input | 1 200 + 900 |
+| `arp` | cache of 64 entries, 60 s life; one frame held per unresolved address; 3 requests 1 s apart; replies accepted only for addresses we asked about or that ask about us; no gratuitous update of a live entry | 300 + 300 |
+| `dhcp` | client: DISCOVER, OFFER, REQUEST, ACK, NAK; renew at T1, rebind at T2; `xid` random; retransmit 4, 8, 16, 32 s ± 1 s; keeps subnet, router, up to 3 DNS servers, lease time (minimum 60 s) | 500 + 500 |
+| `dns` | stub: A queries, random 16-bit ID and source port, accept only from the server's address and port 53, matching ID and question; name ≤ 253 bytes; compression pointers only backwards, at most 16 followed; cache 64 entries, TTL capped at 1 h; 2 s timeout, 3 tries | 500 + 500 |
+| `tcp` | section 5.4 | 2 500 + 3 500 |
+| `udp`, `icmp` | sockets, port-unreachable, echo | 300 + 300 |
+| `grant` | the grant tree and the checks (section 6) | 400 + 600 |
+| `stack` | the sans-I/O core: `Stack::poll(now) -> Next`, `receive(frame)`, `transmit() -> Option<frame>`, session operations in, events out; the timer wheel; quotas | 600 + 600 |
+| `siphash` | SipHash-2-4 for ISNs, ports and the ARP and DNS caches' hashing | 60 + 40 |
+| **Total** | | **≈ 6 400 + 7 200** |
+
+Rules: `#![no_std]`, `#![forbid(unsafe_code)]`, `alloc` only at creation
+(every table sized from the stated limits when the stack starts, no
+allocation per packet), no `static`, no panics reachable from input. The
+last rule is checked by the fuzz targets and a `clippy` deny list:
+`indexing_slicing`, `unwrap_used` and `expect_used` on this crate only. No
+`unsafe` means `scripts/unsafe-lines.py` and the `SAFETY`-comment lint have
+nothing to count here. They measure the kernel (`scripts/unsafe-lines.py`
+docstring), and `user` programs are checked by the `clippy` step
+(`.github/workflows/ci.yml` "Programs, both targets").
+
+Randomness and time are inputs. `Stack::new(key: [u8; 32], limits, mac)`,
+and `now` is passed to every call. The program gets the key from
+`entropy::fill` (not `fill_weak`) and refuses to start until the generator
+is seeded (`docs/entropy-and-time.md` 6).
+
+### 5.4 TCP
+
+Decision 3 sets the scope. Recommended first scope:
+
+- Active and passive open, data both ways, orderly close (FIN), RST. All of
+  RFC 9293's states, including simultaneous open and close.
+- Options: MSS (sent as 1 460, received and honoured, minimum 536); window
+  scale (shift 3, so up to 512 KiB of window). **No** timestamps, **no**
+  SACK in the first scope. Both are parsed and ignored.
+- RTO per RFC 6298 (initial 1 s, minimum 200 ms **(chosen; RFC says 1 s)**,
+  maximum 60 s, Karn's rule). Congestion control: NewReno (RFC 5681, 6582).
+  Initial window 10 segments (RFC 6928).
+- Delayed ACK: every second full segment or 40 ms. Nagle on, with a
+  per-socket `NODELAY` flag. Zero-window probes, persist timer.
+- Security: ISNs per RFC 6528 (SipHash of the 4-tuple and the key, plus a
+  4 µs clock); ephemeral ports per RFC 6056 algorithm 3, range 49 152 to
+  65 535; RFC 5961 (challenge ACK for in-window RST and SYN; ACK
+  acceptability), challenge ACKs limited to 100/s. URG is treated as
+  ordinary data (RFC 6093).
+- Listener backlog from the grant (default 16, at most 128). Half-open
+  connections count against the listener's backlog **and** its grant's
+  socket quota. When full, new SYNs are dropped. SYN cookies are a later
+  stage.
+- TIME-WAIT 60 s (2 × MSL of 30 s), counted against the session's sockets.
+  A new connection may reuse a TIME-WAIT 4-tuple whose ISN would be higher
+  (the usual rule). If the quota is exhausted by TIME-WAIT, the oldest is
+  dropped and counted.
+- Keep-alive: off. A client may ask for it later.
+
+### 5.5 Memory and back-pressure
+
+The rule of `docs/limits.md`: everything is in pages a budget paid for, and
+every limit is stated.
+
+| What | Paid by | Size | Limit, and who sets it |
+|---|---|---|---|
+| RX and TX pools, driver ring | stack | 1 MiB + 68 KiB | fixed at start (section 4.3) |
+| Socket table (TCB ≤ 512 B, UDP ≤ 128 B) | stack | 256 sockets: 128 KiB | the root grant's quota (`sockets = 256` at start); each grant's quota is carved from its parent's, as budgets are split |
+| ARP, DNS caches, DHCP | stack | < 16 KiB | fixed (5.3) |
+| Session memory: ring (64/64 descriptors, 3 pages) and the client's pool | **client** | pool 16 KiB to 2 MiB, default 256 KiB | the client chooses; the stack only maps it |
+| TCP send data | **client** | in the client's pool until ACKed | the client's pool |
+| TCP receive data, out-of-order data, UDP datagrams | **client** | placed directly into receive buffers the client posted | the client's posted buffers |
+
+The data path costs the stack no memory per byte:
+
+- **Send.** `SEND(handle, offset, length)` names bytes in the client's pool.
+  The stack copies (guarded) from there into a TX buffer each time it
+  transmits a segment, retransmissions included, and completes the `SEND`
+  only when all of it is acknowledged. A client that rewrites its buffer
+  before the completion corrupts only its own stream. The checksum is
+  computed on the copy.
+- **Receive.** `RECV(handle, offset, length)` posts a buffer. The TCP
+  receive window is the sum of posted buffer space, capped at 512 KiB.
+  In-order data is copied into the oldest posted buffer, which completes
+  when full or at a PSH or FIN. Out-of-order data within the window is
+  copied into its place in the posted buffers, tracked by an assembler of
+  at most 4 holes, and beyond 4 it is dropped. **No posted buffers: window
+  0.** That is TCP's own back-pressure, end to end, with no buffering in
+  the stack. UDP with no posted buffer drops the datagram and counts it.
+- **Frames.** An RX frame is copied out of the RX pool (≤ 1 514 B) into
+  stack memory before it is parsed (`docs/ipc.md` 4.8: a consumer that parses
+  and then acts must copy first). The RX buffer goes straight back to
+  `vnet`. With 256 RX buffers and the stack not keeping up, the device
+  drops. That is the back-pressure from the network: counted, nothing grows.
+- **Fairness.** On each wake the stack serves at most 64 frames from the
+  driver, then at most 16 descriptors from each session in turn. One
+  session cannot starve another, and a flood from the network cannot
+  starve the sessions completely.
+
+### 5.6 Threads
+
+There is no `BIND` (2.2 item 2). All protocol state belongs to one thread,
+which keeps the stack deterministic and the crate single-threaded:
+
+- **Data thread.** `WAIT` on one notification, with a deadline set by the
+  next timer. Bits: 0 the driver ring, 1 to 10 the sessions' doorbells, 11
+  to 20 the sessions' unmap notices, 62 the control mailbox, 63 the
+  driver's unmap notice.
+- **Control thread.** `RECEIVE` on the stack's endpoint. A call (grant and
+  socket control, section 6.3) is copied into a one-entry mailbox, bit 62 is
+  signalled, the thread waits on its own notification for the answer, and
+  `REPLY`s. It never touches stack state.
+
+With `BIND` (`docs/queue.md` 18), the control thread goes away.
+
+### 5.7 Speculation and trust groups
+
+`docs/speculation.md` 3: a server used by several groups is in a group of
+its own. `net` is in its own group, and `vnet` is in another (it serves one
+client, the stack, but holds a device). Each doorbell to `net` from a
+client on the same core is a group switch. The rings exist so that under
+load no doorbell is rung (`docs/ipc.md` 4.8). The shared stack holds every
+client's plaintext in transit, so a speculative leak from it exposes all
+clients. In library mode (decision 1) only the multiplexer would hold
+others' frames, and only headers would be parsed there. That is the
+isolation argument for library mode, and it waits for the barriers to
+exist (`ARCHITECTURE.md` 2, conflict rule 2: "not yet code").
+
+## 6. The interface to programs
+
+### 6.1 Grants
+
+A **grant** is a node in a tree the stack keeps. A program holds it as a
+**badged copy of the stack's endpoint**: badge = grant index (32 bits) ‖
+generation (32 bits), never 0. Only the stack holds the unbadged endpoint,
+so only the stack mints grants (`docs/ipc.md` 4.4 table: "setting a badge
+needs an unbadged source"). A grant states:
+
+| Field | Meaning | Narrowing |
+|---|---|---|
+| `roles` | subset of `connect`, `listen`, `udp`, `ping`, `resolve` | subset |
+| `remote` | IPv4 prefix (address, length) a socket may talk to; `0.0.0.0/0` is anywhere | longer prefix inside |
+| `remote_ports` | inclusive range | sub-range |
+| `local_ports` | range a socket may bind (listen, or a UDP local port); ephemeral ports are always allowed for `connect` | sub-range |
+| `sockets` | quota of sockets open at once under this node and its children (TIME-WAIT included) | ≤ the parent's unallocated quota, taken from it |
+| `backlog` | maximum listener backlog | ≤ |
+| `rate` | later stage: packets/s and bytes/s token bucket | ≤ |
+
+There are no privileged ports. A port belongs to whoever binds it first
+within a grant that names it. To give port 80 to one program alone, give
+no other program a grant whose `local_ports` covers 80.
+
+`resolve` lets a program ask the stub resolver. A name it resolves does not
+widen `remote`: connecting to the answer still needs the address in the
+grant. A grant by host name is open question 2.
+
+### 6.2 Where grants come from
+
+At start the stack gives the root task one grant: everything, with the
+whole socket quota. The root task, or any holder, derives narrower grants
+and passes them to the programs it starts, as it passes any capability. A
+program that holds no grant cannot reach the stack. It holds no endpoint of
+it, and nothing else in the system sends frames. **No ambient network.**
+
+Examples:
+
+- An HTTPS client of one host: `{connect, 93.184.215.14/32, ports 443–443,
+  sockets 4}`, plus `resolve` if it is to look the name up.
+- A server on port 8080 for anyone: `{listen, 0.0.0.0/0, local 8080–8080,
+  sockets 64, backlog 32}`.
+- One UDP flow: not a grant. The parent opens the UDP socket, connects it
+  to `(host, port)` and **exports** it (6.4). The child holds a socket that
+  can talk to that one peer and cannot open anything else.
+
+### 6.3 Calls
+
+On a grant (a `CALL` on the badged endpoint; label = operation; the
+stack finds the node by badge and refuses a stale generation with
+`REVOKED`):
+
+| Call | Words | Moves | Answer |
+|---|---|---|---|
+| `INFO` | — | — | the fields of 6.1, and the quota in use |
+| `DERIVE` | packed narrower fields | — | a new badged endpoint (a child node), moved to the caller |
+| `REVOKE` | child index | — | closes the child and everything under it: grants, sessions' sockets (RST for TCP), listeners. Its quota returns to the caller |
+| `OPEN` | pool pages, ring geometry | the session memory (client-paid), a signal capability for the client's doorbell | a signal capability for the stack's doorbell (badged with the session's bit) and a session number |
+| `CLOSE` | session | — | — |
+
+Inside a session, on the ring (descriptor opcode; `inline[0]` is the grant
+badge for opening operations, which the stack checks against the
+session's grants):
+
+`CONNECT(grant, addr, port) → handle`, `LISTEN(grant, port, backlog) →
+handle`, `ACCEPT(listener) → handle, peer`, `UDP(grant, local port or 0,
+connected peer or none) → handle`, `SEND`, `SENDTO`, `RECV`, `SHUTDOWN`,
+`CLOSE`, `RESOLVE(name in pool) → addresses`, `PING(addr, id)`. Every
+operation that makes a socket checks the grant. Every segment and datagram
+the stack sends is checked again against the socket's grant at output: one
+function, `grant::permits(&node, &flow)`, host-tested exhaustively on
+prefix and range edges, like the NVMe gate (`docs/design-nvme.md` 5.2). An
+accepted connection whose peer is outside the listener's `remote` gets an
+RST and is never seen by the client.
+
+A session may use several grants (a program may hold more than one), up to
+8 per session, registered by `ADD_GRANT` (a `CALL` with the badge).
+
+### 6.4 A socket as a capability
+
+`EXPORT(handle)` on the ring answers with a slot index the client then
+collects in a `CALL` (`TAKE`): a badged endpoint whose badge names the
+socket. Any program that holds it can `IMPORT` it into its own session. The
+socket then moves there, and the exporter's handle is closed. The
+generation in the badge makes a stale copy useless. Kernel `REVOKE` of a
+copy someone derived works as usual. The socket's grant node stays its
+parent, so revoking the grant still closes it.
+
+### 6.5 Isolation between clients
+
+- Sessions share no memory. Each session's memory is the client's, mapped
+  by the stack alone.
+- A handle is an index into the session's own table. A handle from one
+  session means nothing in another.
+- Demultiplexing is by 4-tuple to a socket, and through the socket to its
+  session's memory. A bug here leaks data across clients. So the demux
+  function is small, separate and property-tested ("a frame for flow F
+  writes only into F's session").
+- Quotas are per grant. Work per wake is bounded per session (5.5). A client
+  that never takes completions fills only its own ring. Its sockets'
+  windows close.
+- The stack's unmap notice for a session (the client ended or took its
+  memory back) closes the session within one wake: RST on its TCP
+  connections, its quota returned. Guarded copies that fault close the
+  session the same way (`user/src/guarded.rs`, rules 1 to 3).
+
+### 6.6 Library mode, later
+
+`ARCHITECTURE.md` 10's model (decision 1): the stack becomes a
+**multiplexer** that keeps ARP, DHCP, ICMP, the grant tree, port
+allocation and the egress check. A client in library mode runs
+`nacre-net`'s TCP and UDP in its own domain and gets a flow ring of raw
+frames for its sockets only. The multiplexer checks every outgoing frame
+against the grant (source address, ports, remote) with the same
+`grant::permits`. It parses headers only, not TCP state. That moves TCP
+bugs and TCP memory into each client and leaves a small shared part. It
+costs a frame-level ring per client and an egress parser. It is a stage
+after N6 if the owner wants it.
+
+## 7. Programs, slots, budgets
+
+### 7.1 `vnet`
+
+Slots: budget, function, BAR memory, message interrupt, notification, DMA
+space, 2 queue memories, the ring memory and two pools (stack-paid), the
+stack's doorbell signal: 12. Budget 64 pages plus the queues.
+
+### 7.2 `net`
+
+Slots: budget, endpoint (unbadged), clock, entropy, 2 notifications (data,
+control answer), reply object, driver ring memory, 2 pools, driver doorbell
+signal: 11. Each session: its memory and the client's doorbell signal: 2.
+**At most 10 sessions** until capability spaces (`docs/limits.md` 5) remove
+the 31-slot limit. Budget 1 024 pages (pools 256, ring 17, sockets 32, heap
+512, tables).
+
+### 7.3 Clients
+
+A client spends 3 slots: the session memory, its notification and the
+stack's doorbell signal. It also holds its grant(s), and exported sockets
+are slots while held. The `user::net` library wraps the ring:
+`Session::open(grant, pages)`, `connect`, `listen`, `send`, `recv`, and so
+on, blocking or polled.
+
+## 8. Testing without a real network
+
+### 8.1 What runs where
+
+| What | Where | When |
+|---|---|---|
+| `cargo test -p nacre-net -p nacre-virtio`, the TCP lossy-link suite with a fixed seed list | `ci.yml`, GitHub-hosted | every push |
+| `clippy` with the safety lint, and `nacre-net`'s deny list | `ci.yml` "Host crates" | every push |
+| Fuzz targets `net_frame`, `net_tcp`, `net_dhcp`, `net_dns`, `vnet_used`, 5 min each | `nightly.yml`, GitHub-hosted | nightly |
+| TCP lossy-link suite with 100 000 random seeds | `nightly.yml`, GitHub-hosted | nightly |
+| QEMU net lines (8.3) | `ci.yml` job `matrix`, manual, GitHub-hosted, and by hand on the Mac | before merging net changes |
+| Real hardware | the laptop, by hand | stage N8 only |
+
+No paid runners. QEMU's user network needs QEMU built with libslirp. Ubuntu's
+`qemu-system-x86` package is **(unverified)** to include it, and so is
+Homebrew's `qemu`. `scripts/test-matrix.py` checks for `-netdev user` and
+says so, as it does for firmware.
+
+### 8.2 Host harness
+
+- **A link.** `net/tests/link.rs`: two `Stack`s, a simulated clock, and a
+  link with a seeded PRNG for loss (0 to 20%), duplication (0 to 5%),
+  reordering (within 8 frames), delay (0 to 200 ms) and corruption (one
+  bit, 0 to 1%: the checksum must catch it). Nothing reads the real clock or
+  OS randomness, so a failing seed reproduces exactly.
+- **Properties** (proptest, already a dev-dependency of five crates):
+  every byte sent arrives in order, once, intact, or the connection fails
+  with an error both ends report; no panic; memory use stays inside the
+  stated limits; after close, both ends reach CLOSED or TIME-WAIT within
+  bounded simulated time; the receive window never exceeds posted
+  buffers; no frame leaves for a flow its grant does not permit (random
+  grants and random operations).
+- **Differential.** The same link, our TCP against **smoltcp's** (dev-dependency,
+  `default-features = false`, host only): both directions, with loss. A
+  difference in delivered bytes is a bug in one of them. This is where
+  smoltcp earns its place without becoming a runtime dependency.
+- **Wire round trips.** Build → parse → build is identity, for every header
+  kind. Checksums are checked against RFC 1071 examples.
+- **Hostile inputs.** For each parser, a table of known-bad frames:
+  truncated headers, IHL < 5, total length past the frame, TCP data offset
+  < 5, option lengths of 0 and 1, DNS pointer loops, a DHCP option overflow.
+- **Grant checks.** `permits` over every prefix length 0 to 32 and port
+  edges 0, 1, 65 534 and 65 535. `DERIVE` never widens. `REVOKE` closes the
+  subtree. Stale generations are refused.
+
+### 8.3 In QEMU (x86-64, `q35`, `intel-iommu,intremap=on`)
+
+The kernel is built with the feature `net`, embedding `root`, `vnet`, `net`,
+`netcheck` (the test client) and `netintruder`. Device:
+
+    -netdev user,id=n0,hostfwd=tcp:127.0.0.1:<P>-10.0.2.15:7
+    -device virtio-net-pci,netdev=n0,addr=0x12,disable-legacy=on,iommu_platform=on,romfile=
+    -object filter-dump,id=d0,netdev=n0,file=<log>.pcap
+
+`romfile=` keeps the iPXE option ROM away, so OVMF does not drive the NIC
+before Nacre does **(unverified that OVMF then leaves it alone)**.
+`filter-dump` records every frame the guest sends and receives. The script
+reads the pcap with a 60-line Python reader (no new dependency) and checks
+from **outside** the guest what left it.
+
+Slirp's addresses: guest 10.0.2.15, gateway and host 10.0.2.2, DNS 10.0.2.3
+**(QEMU's documented defaults)**. Connections to 10.0.2.2 reach the host's
+loopback. The script starts, on the host, a TCP echo server and a DNS
+responder on ports it chooses, and passes the ports to the guest in the
+test build.
+
+| Line | Checks |
+|---|---|
+| `x86-virtio-net-q35` | `vnet` brings the device up `CONFINED`; ARP for 10.0.2.2 answered; DHCP lease 10.0.2.15; ICMP echo to 10.0.2.2 answered **(unverified that slirp answers it)**; UDP to the host's DNS responder; TCP: connect to the host echo server, 1 MiB both ways, hash checked; listen on port 7, the script connects through `hostfwd` and echoes 1 MiB; pcap: every frame is well-formed, checksums right, source MAC and address ours |
+| `x86-virtio-net-intruder` | `netintruder` with a grant `{connect, 10.0.2.2/32, port P}`: connecting to port P+1, to 10.0.2.3, listening, UDP and resolving are each refused; a derived grant cannot widen; after its parent revokes, its live connection gets RST. **pcap: no frame towards anything but 10.0.2.2:P from its flows.** A program with no grant has no way to call |
+| `x86-virtio-net-restart` | `net` is ended mid-transfer and started again; `vnet` resets the device, and the new `net` gets a lease and completes a transfer. The old client's session is gone, and the client sees `GONE` |
+| `x86-virtio-net-poll` | `intremap=off`: `WEAKER`, no message, polling at 1 ms; the same transfer |
+| `x86-net-loop`, `arm-virt-net-loop` | No NIC. `vnet` is replaced by `wire`, a 150-line program that serves the driver ring and reflects frames to a second `net` instance. Two stacks on one machine exercise sessions, grants and TCP on **both architectures** |
+
+What QEMU cannot show: a real NIC's behaviour, loss and reordering
+(slirp's link is perfect; that is what 8.2 is for), real interrupt
+moderation, speed.
+
+## 9. Real hardware (later, not designed)
+
+The laptop's wired NIC is the Intel I219 at `00:1f.6` (`8086:15f9`, from
+the hardware report that `iommu/tests/rule.rs:243` reproduces). It is
+refused today as one function of a multi-function device. Handing it out
+needs a rule for root-complex integrated functions of the PCH: ACS or an
+Intel-specific quirk, as Linux has **(unverified which)**. That is a kernel
+decision of the same weight as K1 in `docs/design-nvme.md`, and it needs
+its own note, plus an e1000e-class driver note.
+
+The first real-hardware test is to be **receive-only** and written to the
+USB stick, as the NVMe report stick is (`docs/design-nvme.md` 14). It
+brings the NIC up with transmit disabled by construction (no TX descriptor
+constructor in that build, the NVMe gate's pattern), reads the MAC and the
+link state, counts broadcast frames for 30 s, and writes a report. Nothing
+is sent onto the owner's network until a later decision.
+
+## 10. Decisions for the owner
+
+1. **Stack service or library per program.** (a) One `net` service (this
+   note); (b) library in each program behind a multiplexer
+   (`ARCHITECTURE.md` 10); (c) (a) first, with the crate sans-I/O so (b) is a
+   later stage. *Recommend (c).* (a) is simpler to build and test (one TCP
+   timer loop, one ring per client, programs that do not carry a stack).
+   (b) is better for isolation, goal 1, and needs the egress multiplexer,
+   which is (a)'s grant check without TCP. If accepted, `ARCHITECTURE.md` 10's
+   "TCP/IP runs inside each program as a library" changes to "later".
+2. **Own stack or smoltcp.** *Recommend our own `nacre-net`*, smoltcp as a
+   host-only differential oracle (5.1). If smoltcp: vendored, features
+   trimmed, ISN patched, and accept the first third-party runtime
+   dependencies in the tree.
+3. **TCP scope.** (a) UDP, DHCP and DNS only at first; (b) client only;
+   (c) client and server, MSS and window scale, NewReno, no SACK or
+   timestamps (5.4); (d) (c) plus SACK, timestamps, CUBIC and SYN cookies.
+   *Recommend (c)*, with (d)'s parts as measured needs appear.
+4. **Capability model.** Grants as badged endpoints with the tree in the
+   stack (6.1 to 6.4). The alternative, kernel-checked network objects as
+   with block ranges (`RANGE_*`, `abi` 57 to 59), would put protocol
+   knowledge (addresses, ports) into the kernel. *Recommend the stack-side
+   tree.* Also: no privileged ports (6.1), and `resolve` does not widen
+   `remote`.
+5. **Hand-over.** The root task claims the NIC and gives `vnet` only the
+   function and its BAR (4.1), instead of lending `CONTROL_SLOT`. *Recommend
+   yes.* It is a root-task change only, and the same change would suit
+   `block` and `nvme` later.
+6. **AArch64.** (a) Wait for SMMUv3 and PCI on AArch64
+   (`docs/iommu.md` 8, step 6); (b) a trusted `virtio-mmio` path. *Recommend
+   (a).* Until then AArch64 runs the loopback line (8.3) and every host test.
+   (b) would add a second DMA path without confinement only for QEMU.
+7. **Offloads.** None at first (4.2). *Recommend:* keep none until a
+   measurement on hardware shows checksum work in the profile.
+
+## 11. Stages
+
+Lines are code + tests, estimates. Every stage adds a test and a CI line.
+
+| Stage | What | Lines | Test | CI addition | Depends on |
+|---|---|---|---|---|---|
+| N0 | `nacre-virtio` crate: transport, admission and split queue moved out of `nacre-blk` (now N queues); `ring` pool 1 | 300 + 250 | existing `nacre-blk` tests unchanged and `x86-virtio-blk-q35` green; new ring tests for pool 1 (bounds, wrong pool), loom model unchanged | `cargo test -p nacre-virtio`; add it to the `clippy` list | — |
+| N1 | `nacre-net` `wire`, `arp`, ICMP, UDP, checksums | 1 800 + 1 500 | round trips, hostile tables, proptest | `cargo test -p nacre-net`; fuzz target `net_frame` in `nightly.yml` | — |
+| N2 | `vnet` program and `nacre-virtio::net` (features, header, used-ring checks, reset); kernel feature `net`; root hand-over (decision 5) | 700 + 600 | host: fake device for used-ring violations and reset; QEMU `x86-virtio-net-q35` with a static 10.0.2.15: ARP for 10.0.2.2 answered, a UDP datagram to the host received by the script, pcap checked | `clippy` for `--features net`; fuzz `vnet_used`; matrix line (manual) | N0 |
+| N3 | `net` service: data and control threads, driver ring, sessions, grants (6.1 to 6.5), UDP and ICMP sockets, `user::net`; `wire` loopback driver | 1 800 + 1 600 | host grant tests; `x86-net-loop`, `arm-virt-net-loop`: UDP echo between two sessions, the intruder cases that need no NIC | matrix lines (manual); `netintruder` | N1, N2 (for the ring shapes) |
+| N4 | DHCP client, DNS stub | 1 000 + 1 000 | host: scripted servers, hostile answers; QEMU: lease from slirp, name from the script's responder | fuzz `net_dhcp`, `net_dns` | N3 |
+| N5 | TCP (decision 3) | 2 500 + 3 500 | host: lossy link, self and smoltcp differential, properties; QEMU: echo both ways, 1 MiB, `x86-virtio-net-intruder` | fuzz `net_tcp`; nightly 100 000 seeds | N1 (host part); N3 (QEMU part) |
+| N6 | Restart, polling, measurements: `x86-virtio-net-restart`, `-poll`; throughput and p99 latency against the host echo, reported (not gated) | 300 + 400 | the two lines; numbers in this note | matrix lines (manual) | N5 |
+| N7 | Library mode, rate limits, SYN cookies, IPv6, as decided | — | — | — | N6 |
+| N8 | Real hardware: rule for PCH functions (own note), I219 driver (own note), receive-only report stick | — | the report from the laptop | the report stick's CI job, as `nvme-report` | owner |
+
+**In parallel, by separate agents** (each in its own worktree):
+
+- N0 and N1 have nothing in common, so they start at once.
+- N5's host part (TCP in the crate, the lossy link, the smoltcp
+  differential) needs only N1's `wire`. It can run beside N2 to N4.
+- DHCP and DNS (N4's crate part) need only `wire`. They can run beside N2.
+- The test-matrix work (slirp lines, pcap reader, host echo and DNS
+  servers) can start after N0 against a stub guest.
+- The fuzz targets are written with each module, by whoever writes it.
+
+Critical path: N0 → N2 → N3 → (N5 QEMU part) → N6, about 5 000 + 4 500
+lines. The total is about 8 400 code + 8 850 tests before N7.
+
+## 12. Open questions
+
+1. **A grant by host name.** "This program may reach `example.org`" needs
+   the stack to bind resolved addresses to the grant (and to re-resolve).
+   Not designed. For now grants are by address.
+2. **Session count.** 10 sessions, from the slot arithmetic of 7.2, until
+   capability spaces. Is that enough for the first uses?
+3. **Rate limits in the grant** (6.1 `rate`): which unit, and whether they
+   belong in N3 or N7.
+4. **Who gets the DHCP-learned DNS server's answers.** Every client with
+   `resolve` shares one cache, so a client can learn by timing what others
+   have resolved. Cache per session (no sharing, more queries) or shared?
+   *Lean:* per session, since the queries are cheap.
+5. **The function spent on a missing `ACCESS_PLATFORM`.** The feature bits
+   can only be read after the claim (4.1 step 3). Should `PCI_INFO` report
+   virtio device features before the claim (a kernel change)?
+
+## 13. What is unproven
+
+- Everything about smoltcp is from its source at `9061cfc` (2026-12-19).
+  The ISN predictability is an argument from the code, not a demonstrated
+  attack.
+- That QEMU's `virtio-net-pci` with `iommu_platform=on` does all its DMA
+  through the emulated VT-d, and that a virtio reset clears its ring state.
+  The `block` path shows this for `virtio-blk-pci` only.
+- That slirp answers ICMP echo to 10.0.2.2, forwards UDP to the host's
+  loopback, and is present in the runners' QEMU and in Homebrew's.
+- That OVMF leaves the NIC alone with `romfile=`.
+- The virtio-net header length and feature names, until checked against
+  virtio 1.2 section 5.1.
+- Every line count and every budget size. The 200 ms minimum RTO and the
+  1 ms poll were chosen, not measured.
+- That one data thread can keep up with a gigabit link. Nothing is
+  measured, and `ARCHITECTURE.md` 15's TCP target ("within 20% of Linux") is
+  far off.
+- The laptop: whether the PCH's GbE can be confined at all, and with what
+  rule.
