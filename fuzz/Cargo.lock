@@ -175,9 +175,14 @@ dependencies = [
  "loader",
  "nacre-core",
  "nacre-fs",
+ "nacre-net",
  "pci",
  "ring",
 ]
+
+[[package]]
+name = "nacre-net"
+version = "0.1.0"
 
 [[package]]
 name = "nu-ansi-term"

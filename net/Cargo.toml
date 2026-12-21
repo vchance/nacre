@@ -1,0 +1,12 @@
+[package]
+name = "nacre-net"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+description = "The network stack's packet formats (docs/design-network.md, stage N1): Ethernet, ARP, IPv4, ICMP echo, UDP and the Internet checksum, as parse and emit functions over byte slices. No unsafe, no heap, no_std."
+
+[lib]
+bench = false
+
+[dev-dependencies]
+proptest = "1"

@@ -317,6 +317,13 @@ name = "nacre-gpt"
 version = "0.1.0"
 
 [[package]]
+name = "nacre-net"
+version = "0.1.0"
+dependencies = [
+ "proptest",
+]
+
+[[package]]
 name = "nacre-nvme"
 version = "0.1.0"
 
