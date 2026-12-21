@@ -1,0 +1,156 @@
+#!/usr/bin/env python3
+"""Tests of what `scripts/laptop-stick.py --nvme-write` and `--nvme-zero` decide
+without building anything: which report they will make a stick from, which
+features and environment, and which kernel image they accept
+(docs/laptop-write-setup.md).
+
+Usage: scripts/test-write-stick.py
+"""
+import importlib.util
+import os
+import sys
+import unittest
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+spec = importlib.util.spec_from_file_location("stick", os.path.join(ROOT, "scripts", "laptop-stick.py"))
+stick = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(stick)
+
+NACRE = "48b6bc8e-8ee2-4916-8b74-dcfd944aabca"
+BLOCKS = 2000409264
+# The laptop's partitions, as the report prints them.
+PARTITIONS = (
+    ("c12a7328-f81f-11d2-ba4b-00a0c93ec93b", "EFI system partition", 2048, 534527),
+    ("e3c9e316-0b5c-4db8-817d-f92df00215ae", "Microsoft reserved", 534528, 567295),
+    ("ebd0a0a2-b9e5-4433-87c0-68b6b72699c7", "Windows basic data", 567296, 1955739647),
+    (NACRE, "Nacre pool", 1955739648, 1997682687),
+    ("de94bba4-06d1-4d40-a16a-bfd50179d6ac", "Windows recovery", 1997682688, 2000408575),
+)
+
+
+def report(partitions=PARTITIONS, serial="S6XYNX0T123456A", blocks=BLOCKS, block=512, drop=(), extra=()):
+    lines = [
+        "nacre NVMe read-only report, revision abc1234",
+        "driver build: read-only (no Write command exists in this build)",
+        f"serial number: {serial}",
+        f"namespace 1: {blocks} blocks of {block} bytes, {blocks * block >> 20} MiB",
+        f"gpt: header at LBA 1, backup at LBA {blocks - 1}, revision 0x00010000, header size 92, header CRC ok",
+        "gpt: entries CRC ok",
+    ]
+    for n, (kind, name, first, last) in enumerate(partitions, 1):
+        lines.append(f"gpt: partition {n} type {kind} ({name}), id 30303030-3030-3030-3030-303030303030, "
+                     f"LBA {first} to {last}, attributes 0x0000000000000000, name \"{name}\"")
+    lines += ["controller reset: done: CC.EN cleared and CSTS.RDY dropped", "status: complete", "report: end", *extra]
+    return "\r\n".join(line for line in lines if not any(line.startswith(d) for d in drop))
+
+
+class Parse(unittest.TestCase):
+    def test_the_laptops_report(self):
+        window = stick.parse_report(report())
+        self.assertEqual(window, dict(serial="S6XYNX0T123456A", nsid=1, block=512, first=1955739648,
+                                      count=41943040, blocks=BLOCKS))
+        self.assertEqual(stick.gate_text(window),
+                         "nacre-gate: serial=S6XYNX0T123456A nsid=1 block=512 first=1955739648 count=41943040;")
+
+    def refused(self, text, why):
+        with self.assertRaises(stick.Refused) as caught:
+            stick.parse_report(text)
+        self.assertIn(why, str(caught.exception))
+
+    def test_no_nacre_partition(self):
+        self.refused(report(PARTITIONS[:3] + PARTITIONS[4:]), "0 partitions of the Nacre type")
+
+    def test_several_nacre_partitions(self):
+        two = PARTITIONS + ((NACRE, "Nacre pool", 2000408576, 2000408700),)
+        self.refused(report(two), "2 partitions of the Nacre type")
+
+    def test_a_window_that_reaches_the_backup_gpt(self):
+        end = BLOCKS - 33
+        for last, ok in ((end - 1, True), (end, False), (BLOCKS - 1, False)):
+            parts = PARTITIONS[:3] + ((NACRE, "Nacre pool", 1955739648, last),)
+            if ok:
+                stick.parse_report(report(parts))
+            else:
+                self.refused(report(parts), "backup GPT")
+
+    def test_a_window_over_the_start_of_the_disk(self):
+        parts = ((NACRE, "Nacre pool", 33, 4000),)
+        self.refused(report(parts), "start of the disk")
+
+    def test_another_partition_over_the_window(self):
+        parts = PARTITIONS[:3] + ((NACRE, "Nacre pool", 1955739648, 1997682687),
+                                  ("de94bba4-06d1-4d40-a16a-bfd50179d6ac", "Windows recovery", 1997000000, 2000408575))
+        self.refused(report(parts), "overlaps the Nacre partition")
+
+    def test_a_4096_byte_drive_has_a_shorter_table(self):
+        blocks = 250_000_000
+        parts = ((NACRE, "Nacre pool", 1000, blocks - 5 - 1),)
+        stick.parse_report(report(parts, blocks=blocks, block=4096))
+        parts = ((NACRE, "Nacre pool", 1000, blocks - 5),)
+        self.refused(report(parts, blocks=blocks, block=4096), "backup GPT")
+
+    def test_a_report_that_is_not_the_whole_read_only_report(self):
+        self.refused(report(drop=("driver build",)), "not the report of the read-only build")
+        self.refused(report().replace("read-only (no Write command exists in this build)",
+                                      "write (a Write command exists in this build)"), "read-only build")
+        self.refused(report(drop=("status:",)), "status: complete")
+        self.refused(report(drop=("gpt: entries CRC",)), "CRCs")
+        self.refused(report().replace("header CRC ok", "header CRC WRONG"), "CRCs")
+        self.refused(report(drop=("controller reset",)), "controller was reset")
+        self.refused(report(drop=("serial number",)), "serial number")
+        self.refused(report(serial="?"), "not readable")
+        self.refused(report(drop=("namespace",)), "the namespace")
+        self.refused(report(block=1024), "block size")
+        self.refused(report(extra=("status: STOPPED: the drive failed a read",)), "status: complete")
+
+
+class Build(unittest.TestCase):
+    window = dict(serial="S6XYNX0T123456A", nsid=1, block=512, first=1955739648, count=41943040, blocks=BLOCKS)
+
+    def image(self, zero=False, *more):
+        mark = stick.ZERO_MARK + b"a Write command exists in this build; it zeroes the window once and serves nothing)" \
+            if zero else stick.WRITE_MARK + b" (a Write command exists in this build)"
+        return b"\0".join((b"junk", mark, stick.gate_text(self.window).encode(), b"more", *more))
+
+    def test_the_features_are_one_build_or_the_other(self):
+        self.assertEqual(stick.write_features(False), ["nvme-write"])
+        self.assertEqual(stick.write_features(True), ["nvme-zero"])
+
+    def test_the_environment_is_the_reports_and_no_other(self):
+        env = stick.write_environment({"NACRE_NVME_FIRST": "1", "NACRE_NVME_EXPECT_SERIAL": "x", "PATH": "/bin"}, self.window)
+        self.assertEqual(env["NACRE_NVME_FIRST"], "1955739648")
+        self.assertEqual(env["NACRE_NVME_COUNT"], "41943040")
+        self.assertEqual(env["NACRE_NVME_SERIAL"], "S6XYNX0T123456A")
+        self.assertEqual((env["NACRE_NVME_NSID"], env["NACRE_NVME_BLOCK"]), ("1", "512"))
+        self.assertNotIn("NACRE_NVME_EXPECT_SERIAL", env)
+        self.assertEqual(env["PATH"], "/bin")
+
+    def refused(self, image, zero=False):
+        with self.assertRaises(stick.Refused):
+            stick.check_write_image(image, self.window, zero)
+
+    def test_the_right_images_pass(self):
+        stick.check_write_image(self.image(), self.window, False)
+        stick.check_write_image(self.image(True), self.window, True)
+
+    def test_the_two_builds_are_never_taken_for_each_other(self):
+        self.refused(self.image(True), False)
+        self.refused(self.image(False), True)
+        both = self.image(False, stick.ZERO_MARK)
+        self.refused(both, False)
+        self.refused(self.image(False, stick.READ_ONLY_MARK), False)
+        self.refused(self.image(False, b"nvz: nacre NVMe zeroing stick"), False)
+
+    def test_the_gate_must_be_the_reports_and_once(self):
+        other = dict(self.window, first=self.window["first"] + 1)
+        for text in (stick.gate_text(other).encode(), b"nacre-gate: none;"):
+            image = b"\0".join((stick.WRITE_MARK + b" (a Write command exists in this build)", text))
+            self.refused(image)
+        # Twice, or a second different one.
+        self.refused(self.image(False, stick.gate_text(self.window).encode()))
+        self.refused(self.image(False, stick.gate_text(dict(self.window, count=1)).encode()))
+        self.refused(b"nothing")
+
+
+if __name__ == "__main__":
+    unittest.main(argv=[sys.argv[0]] + sys.argv[1:])

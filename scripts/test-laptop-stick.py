@@ -368,6 +368,21 @@ def nvme_report(work, image, args):
     text = content.decode("ascii")
     print(f"on the stick: {name}, {len(content)} bytes\n{text}")
     before = machine.before
+    # The ranges read after LBA 0 to 33: the backup GPT, 64 blocks each side of
+    # the Nacre partition, the recovery partition whole (Windows-like disk:
+    # the Nacre partition is blocks 2048 up to the recovery partition, which is
+    # 2048 blocks and then 4096 blocks of room).
+    disk_blocks = len(before) // 512
+    recovery = disk_blocks - 4096
+    ranges = []
+    for what, first, count in (
+            ("backup GPT", disk_blocks - 33, 33),
+            ("blocks before the Nacre partition (partition 4)", 2048 - 64, 64),
+            ("blocks after the Nacre partition (partition 4)", recovery, 64),
+            ("recovery partition (partition 5)", recovery, 2048)):
+        digest = hashlib.sha256(before[first * 512:(first + count) * 512]).hexdigest()
+        ranges.append(f"sha256 of {what}, LBA {first} to {first + count - 1} ({count} blocks, {count * 512} bytes): {digest}")
+    total = 34 + 33 + 64 + 64 + 2048
     wanted = (
         "nacre NVMe read-only report, revision",
         "no Write, no Flush, no other command was sent to the drive",
@@ -392,7 +407,8 @@ def nvme_report(work, image, args):
         'name "Recovery"',
         "found: mbr true, gpt true, 5 partitions",
         f"sha256 of LBA 0 to 33 (34 blocks, {34 * 512} bytes): {hashlib.sha256(before[:34 * 512]).hexdigest()}",
-        "blocks read: 34 of at most 34",
+        *ranges,
+        f"blocks read: {total} of at most {total}",
         "controller reset: done",
         "status: complete",
         "report: end",

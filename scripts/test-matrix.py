@@ -37,6 +37,7 @@ import argparse
 import binascii
 import concurrent.futures
 import contextlib
+import hashlib
 import os
 import random
 import re
@@ -129,21 +130,59 @@ POOL_FIRST, POOL_SECTORS = 2048, 32 * 1024 * 1024 // 512
 
 # The `block` kernel whose `nvme` driver can write (docs/design-nvme.md section
 # 5.2), and the gate it is built with: the pool partition of the drive with
-# this serial number, and nothing else.
-NVME_WRITE_TARGET = os.path.join(ROOT, "target", "nvme-write")
+# this serial number, and nothing else. There are three such kernels: the
+# first on the small test disks; the second with the window of a laptop-sized
+# disk laid out like the owner's (a number of the owner's, here, because
+# this line mimics it); and the zeroing stick's, a kernel of its own.
 NVME_SERIAL = "NACRE-QEMU-0001"
 NVME_GATE = dict(NACRE_NVME_SERIAL=NVME_SERIAL, NACRE_NVME_NSID="1", NACRE_NVME_BLOCK="512",
                  NACRE_NVME_FIRST=str(POOL_FIRST), NACRE_NVME_COUNT=str(POOL_SECTORS))
+# A disk of the owner's laptop's size, with its partitions (docs/laptop-write-setup.md,
+# the report of the day). Sparse: only what is written takes room.
+LAPTOP_SECTORS = 2000409264
+LAPTOP_PARTS = (
+    ("esp", 2048, 534527), ("msr", 534528, 567295), ("c", 567296, 1955739647),
+    ("nacre", 1955739648, 1997682687), ("recovery", 1997682688, 2000408575),
+)
+LAPTOP_NACRE = (1955739648, 1997682687 - 1955739648 + 1)
+# The zeroing stick's window: the laptop's Nacre partition cut to 32 MiB, so
+# that the line writes and reads back 32 MiB and not 20 GiB.
+ZERO_WINDOW = (LAPTOP_NACRE[0], 65536)
+NVME_KERNELS = {
+    "write": ("nvme-write", NVME_GATE),
+    "laptop": ("nvme-write", dict(NVME_GATE, NACRE_NVME_FIRST=str(LAPTOP_NACRE[0]), NACRE_NVME_COUNT=str(LAPTOP_NACRE[1]))),
+    "zero": ("nvme-zero", dict(NVME_GATE, NACRE_NVME_FIRST=str(ZERO_WINDOW[0]), NACRE_NVME_COUNT=str(ZERO_WINDOW[1]))),
+}
 
 
-def nvme_file(path):
-    """The file a machine boots, as made for the NVMe write build."""
+def nvme_target(kind):
+    return os.path.join(ROOT, "target", "nvme-write" if kind == "write" else f"nvme-{kind}")
+
+
+def nvme_file(path, kind="write"):
+    """The file a machine boots, as made for the NVMe write build `kind`."""
     name, extension = os.path.splitext(os.path.basename(path))
-    return os.path.join(OUT, f"{name}-nvme-write{extension}")
+    return os.path.join(OUT, f"{name}-nvme-{kind}{extension}")
 
 
-def in_nvme_target(kernel):
-    return os.path.join(NVME_WRITE_TARGET, os.path.relpath(kernel, os.path.join(ROOT, "target")))
+def in_nvme_target(kernel, kind="write"):
+    return os.path.join(nvme_target(kind), os.path.relpath(kernel, os.path.join(ROOT, "target")))
+
+
+class Layout:
+    """Where the Nacre window of a test disk is, and what is outside it."""
+
+    def __init__(self, name, first, count, sectors, huge=False):
+        self.name, self.first, self.count, self.sectors, self.huge = name, first, count, sectors, huge
+
+    @property
+    def kib(self):
+        return self.count * 512 // 1024
+
+
+SMALL = Layout("small", POOL_FIRST, POOL_SECTORS, POOL_FIRST + POOL_SECTORS + 2048)
+LAPTOP = Layout("laptop", LAPTOP_NACRE[0], LAPTOP_NACRE[1], LAPTOP_SECTORS, huge=True)
+ZERO = Layout("zero", ZERO_WINDOW[0], ZERO_WINDOW[1], LAPTOP_SECTORS, huge=True)
 
 
 def make_virtio_disk():
@@ -167,25 +206,28 @@ def virtio_gpt(pool_type=None):
     return disk
 
 
-def windows_gpt():
+def windows_gpt(nacre=None, recovery_at=None):
     """A GPT disk laid out like a Windows one: an EFI system partition, the
     reserved partition, a "basic data" partition of random bytes (as an
-    encrypted volume reads), a recovery partition, and a blank Nacre pool."""
+    encrypted volume reads), a recovery partition, and a blank Nacre pool
+    (`nacre`: its first and last block, if not the gate's window; the recovery
+    partition then starts at `recovery_at`)."""
     block = 512
-    recovery = POOL_FIRST + POOL_SECTORS
+    recovery = recovery_at or POOL_FIRST + POOL_SECTORS
+    nacre = nacre or (POOL_FIRST, recovery - 1)
     sectors = recovery + 4096
     parts = (
         (ESP_TYPE, 34, 161, "EFI system partition", 1 << 63),
         (uuid.UUID("e3c9e316-0b5c-4db8-817d-f92df00215ae"), 162, 193, "Microsoft reserved", 1 << 63),
         (BASIC_DATA_TYPE, 194, POOL_FIRST - 1, "Basic data", 0),
-        (NACRE_TYPE, POOL_FIRST, recovery - 1, "nacre", 0),
+        (NACRE_TYPE, nacre[0], nacre[1], "nacre", 0),
         (uuid.UUID("de94bba4-06d1-4d40-a16a-bfd50179d6ac"), recovery, recovery + 2047, "Recovery",
          1 << 63 | 1),
     )
     disk = bytearray(block * sectors)
     rng = random.Random(2)
     for _, start, end, _, _ in parts[1:]:
-        if start != POOL_FIRST:
+        if (start, end) != nacre:
             disk[start * block:(end + 1) * block] = rng.randbytes((end + 1 - start) * block)
     disk[34 * block:162 * block] = fat_esp(b"windows-boot")
     write_gpt(disk, [(kind, bytes([0x30 + i]) * 16, start, end, attributes, name)
@@ -196,8 +238,15 @@ def windows_gpt():
 def write_gpt(disk, parts):
     """The protective MBR and both GPTs of `disk`, for `parts` of (type, id,
     first, last, attributes, name)."""
+    for at, data in gpt_blocks(len(disk) // 512, parts):
+        disk[at:at + len(data)] = data
+
+
+def gpt_blocks(sectors, parts):
+    """What `write_gpt` writes on a disk of `sectors` blocks, as (byte offset,
+    bytes): so that a disk too large to hold in memory can be written in
+    pieces."""
     block = 512
-    sectors = len(disk) // block
     entries = 128
     table = bytearray(entries * 128)
     for index, (kind, guid, start, end, attributes, name) in enumerate(parts):
@@ -205,8 +254,7 @@ def write_gpt(disk, parts):
         struct.pack_into("<16s16sQQQ", table, entry, kind.bytes_le, guid, start, end, attributes)
         encoded = name.encode("utf-16-le")
         table[entry + 56:entry + 56 + len(encoded)] = encoded
-    disk[446 + 4] = 0xEE
-    disk[510:512] = b"\x55\xaa"
+    out = [(446 + 4, b"\xEE"), (510, b"\x55\xaa")]
     array_crc = binascii.crc32(table) & 0xFFFFFFFF
     span = len(table) // block
     backup = sectors - 1 - span
@@ -232,8 +280,9 @@ def write_gpt(disk, parts):
             array_crc,
         )
         struct.pack_into("<I", header, 16, binascii.crc32(header) & 0xFFFFFFFF)
-        disk[mine * block:mine * block + 92] = header
-        disk[at * block:at * block + len(table)] = table
+        out.append((mine * block, bytes(header)))
+        out.append((at * block, bytes(table)))
+    return out
 
 
 def fat_esp(payload):
@@ -343,9 +392,9 @@ def check_tools(needed):
                  " (Debian/Ubuntu: apt-get install qemu-system-x86 qemu-system-arm qemu-system-data ovmf device-tree-compiler)")
 
 
-def build(block_only=False):
+def build(block_only=False, kernels=None):
     if block_only:
-        build_block()
+        build_block(kernels)
         return
     # Release kernels differ in LTO, inlining and overflow checks, so a few
     # machines boot them too.
@@ -363,12 +412,15 @@ def build(block_only=False):
     build_block()
 
 
-def build_block():
+def build_block(kernels=None):
     """The kernels that embed `block`, for the machines with a disk: `nvme`
-    read-only, and `nvme` with the matrix's write gate."""
-    subprocess.run(["cargo", "build", "-q", "-p", "kernel", "--target", X86_TARGET,
-                    "--features", "nvme-write", "--target-dir", NVME_WRITE_TARGET], cwd=ROOT, check=True,
-                   env=dict(os.environ, **NVME_GATE))
+    read-only, and `nvme` with the matrix's write gates (`kernels`: which of
+    `NVME_KERNELS`; all if not said)."""
+    for kind in (kernels if kernels is not None else NVME_KERNELS):
+        feature, gate = NVME_KERNELS[kind]
+        subprocess.run(["cargo", "build", "-q", "-p", "kernel", "--target", X86_TARGET,
+                        "--features", feature, "--target-dir", nvme_target(kind)], cwd=ROOT, check=True,
+                       env=dict(os.environ, **gate))
     subprocess.run(["cargo", "build", "-q", "-p", "kernel", "--target", X86_TARGET,
                     "--features", "block", "--target-dir", BLOCK_TARGET], cwd=ROOT, check=True)
     subprocess.run(["cargo", "build", "-q", "-p", "nacre-fs", "--bin", "nacre-fs"], cwd=ROOT, check=True)
@@ -698,7 +750,7 @@ def crash_machine():
                 note="SIGKILL among durable commits")
 
 
-def nvme_machine(name, note, write=True, serial=NVME_SERIAL, low=True, behind=(), **kind):
+def nvme_machine(name, note, write=True, serial=NVME_SERIAL, low=True, behind=(), kernel="write", **kind):
     """`q35` with VT-d and one NVMe drive on the root bus, or as `behind` puts
     it. The kernel is the read-only build, or the one with the matrix's write
     gate."""
@@ -709,7 +761,8 @@ def nvme_machine(name, note, write=True, serial=NVME_SERIAL, low=True, behind=()
         devices=("intel-iommu,intremap=on",) + (behind or (drive,)),
         note=note,
     )
-    stick = nvme_file(STICK) if write else block_file(STICK)
+    kernel = kernel if write else "readonly"
+    stick = nvme_file(STICK, kernel) if write else block_file(STICK)
     command = []
     args = machine["command"]
     for i, arg in enumerate(args):
@@ -723,7 +776,7 @@ def nvme_machine(name, note, write=True, serial=NVME_SERIAL, low=True, behind=()
     # it is below (docs/design-nvme.md section 2.2).
     if low:
         command += ["-fw_cfg", "name=opt/ovmf/X-PciMmio64Mb,string=0"]
-    return dict(machine, command=command, variants=False, block=True, nvme=True, **kind)
+    return dict(machine, command=command, variants=False, block=True, nvme=True, kernel=kernel, **kind)
 
 
 def nvme_machines():
@@ -742,6 +795,18 @@ def nvme_machines():
         # group the rule cannot prove theirs alone.
         nvme_machine("x86-nvme-rootport", "NVMe behind a root port, confined; shared groups refused",
                      low=False, behind=NVME_ROOTPORT, expect=NVME_ROOTPORT_LINES),
+        # The owner's laptop's disk, in size and layout, sparse, with the
+        # gate of its window: the files test, then kills among durable
+        # commits, with every byte outside the window checked after each boot.
+        nvme_machine("x86-nvme-laptop", "a disk laid out like the laptop's, its window the gate, kills",
+                     kernel="laptop", layout=LAPTOP, crash=True),
+        # The same disk, with a Nacre partition of 32 MiB full of old data and
+        # the zeroing stick: it zeroes the window and nothing else.
+        nvme_machine("x86-nvme-zero", "the zeroing stick on a laptop-like disk",
+                     kernel="zero", layout=ZERO, runner=run_zero),
+        # The gate and the partition table disagree by one block.
+        nvme_machine("x86-nvme-offbyone", "write build, a partition table one block off the gate: read-only",
+                     runner=run_offbyone),
     ]
 
 
@@ -773,14 +838,101 @@ NVME_ROOTPORT_LINES = (
 )
 
 
-def outside_gate(disk):
-    """Every byte of the disk image outside the gate's window."""
+def outside_gate(disk, layout=SMALL):
+    """Every byte of the disk image outside the gate's window: the bytes
+    themselves on the small disk, a digest of its nonzero blocks on a sparse
+    one."""
+    if layout.huge:
+        return content_digest(disk, (layout.first, layout.count))
     with open(disk, "rb") as f:
         data = f.read()
-    return data[:POOL_FIRST * 512], data[(POOL_FIRST + POOL_SECTORS) * 512:]
+    return data[:layout.first * 512], data[(layout.first + layout.count) * 512:]
 
 
-def nvme_lines(window):
+def content_digest(path, skip=None):
+    """A digest of the nonzero 512-byte blocks of a sparse file, each with its
+    block number, leaving out the `skip` (first, count) blocks: what the file
+    holds, and not how the file system keeps it. The holes are not read."""
+    digest = hashlib.sha256()
+    window = (skip[0] * 512, (skip[0] + skip[1]) * 512) if skip else (0, 0)
+    fd = os.open(path, os.O_RDONLY)
+    try:
+        if os.fstat(fd).st_blocks * 512 > 512 << 20:
+            raise RuntimeError(f"{path} is not a sparse file here: it takes {os.fstat(fd).st_blocks * 512} bytes")
+        at = 0
+        while True:
+            try:
+                start = os.lseek(fd, at, os.SEEK_DATA)
+            except OSError:
+                break
+            end = os.lseek(fd, start, os.SEEK_HOLE)
+            for a, b in ((start, min(end, window[0])), (max(start, window[1]), end)):
+                for piece in range(a - a % 512, b, 1 << 20):
+                    chunk = os.pread(fd, min(1 << 20, b - piece), piece)
+                    for i in range(0, len(chunk), 512):
+                        block = chunk[i:i + 512]
+                        if block.count(0) != len(block):
+                            digest.update(struct.pack("<Q", (piece + i) // 512) + block)
+            at = end
+    finally:
+        os.close(fd)
+    return digest.digest()
+
+
+def make_disk(path, layout=SMALL, window=None, fill=None, partition=None):
+    """The test disk of `layout` at `path`. The sparse ones are laid out like
+    the owner's laptop's: an EFI system partition, the reserved partition, C:,
+    the Nacre partition (`partition`: first and last block, or the layout's
+    window), the recovery partition, the backup table, with bytes in the gaps
+    and at the ends of each so that a stray write shows. `fill`: bytes the
+    window starts with (random old data, as Windows left it, when it is
+    `"old"`)."""
+    if not layout.huge:
+        with open(path, "wb") as f:
+            f.write(virtio_gpt())
+        return
+    rng = random.Random(7)
+    first, count = layout.first, layout.count
+    last = first + count - 1 if partition is None else partition[1]
+    first = first if partition is None else partition[0]
+    parts = [
+        (ESP_TYPE, 2048, 534527, "EFI system partition", 1 << 63),
+        (uuid.UUID("e3c9e316-0b5c-4db8-817d-f92df00215ae"), 534528, 567295, "Microsoft reserved", 1 << 63),
+        (BASIC_DATA_TYPE, 567296, 1955739647, "Basic data", 0),
+        (NACRE_TYPE, first, last, "nacre", 0),
+        (uuid.UUID("de94bba4-06d1-4d40-a16a-bfd50179d6ac"), 1997682688, 2000408575, "Windows RE", 1 << 63 | 1),
+    ]
+    with open(path, "wb") as f:
+        f.truncate(layout.sectors * 512)
+
+        def put(lba, data):
+            f.seek(lba * 512)
+            f.write(data)
+
+        for at, data in gpt_blocks(layout.sectors, [(k, bytes([0x30 + i]) * 16, a, b, attr, name)
+                                                     for i, (k, a, b, name, attr) in enumerate(parts)]):
+            f.seek(at)
+            f.write(data)
+        put(2048, fat_esp(b"windows-boot"))
+        # Bytes in the gaps and at both ends of what Windows owns.
+        for lba, blocks in ((100, 16), (2048 + 300, 8), (534528, 8), (567296, 2048), (567296 + 99_999, 4),
+                            (1955739647 - 2047, 2048), (1997682688, 2048), (1997682688 + 9_999, 4),
+                            (2000408576 - 2048, 2048), (2000408600, 8)):
+            put(lba, rng.randbytes(blocks * 512))
+        if fill == "old":
+            for lba in range(first, first + count, 2048):
+                put(lba, rng.randbytes(min(2048, first + count - lba) * 512))
+        elif fill:
+            put(first, fill)
+
+
+def window_bytes(path, layout):
+    with open(path, "rb") as f:
+        f.seek(layout.first * 512)
+        return f.read(layout.count * 512)
+
+
+def nvme_lines(window, layout=SMALL):
     """What the driver says of the matrix's drive."""
     return (
         "nvme: the completion interrupt is the device's message",
@@ -789,8 +941,15 @@ def nvme_lines(window):
         "bound: seven writes outside what may be written were refused",
         "[kernel] root exited",
         "all programs done, kernel still running",
-    ) + ((f"nvme: write gate: serial {NVME_SERIAL}, namespace 1, {POOL_SECTORS} blocks of 512 bytes "
-          f"from LBA {POOL_FIRST}",) if window else ())
+    ) + ((f"nvme: write gate: serial {NVME_SERIAL}, namespace 1, {layout.count} blocks of 512 bytes "
+          f"from LBA {layout.first}",
+          f"nvme: nacre-gate: serial={NVME_SERIAL} nsid=1 block=512 first={layout.first} count={layout.count};",
+          "nvme: partition table: both GPTs agree, and the one Nacre partition is the window",
+          "nvme: driver build: write (a Write command exists in this build)",
+          "nvme: DMA mark: confined, interrupts remapped",
+          # The last thing: flushed and shut down, so that power may go.
+          "nvme: shut down: flushed, and the drive reports shutdown complete: safe to power off",
+          ) if window else ())
 
 
 def run_untouched(machine, name, log, timeout):
@@ -854,6 +1013,137 @@ def run_untouched(machine, name, log, timeout):
     return text, problems
 
 
+def run_offbyone(machine, name, log, timeout):
+    """The write build on a disk whose Nacre partition is off the window the
+    gate names at its end: the driver withdraws its gate and serves read-only,
+    and not a byte of the disk changes. One block short or long is also a
+    partition the pool cannot use (not a whole number of its 4 KiB blocks), so
+    what the programs behind the driver make of that is not judged, only what
+    the driver does; one pool block (8) short is judged whole."""
+    disk = os.path.join(OUT, name + "-disk.img")
+    command = on_disk(machine, disk)
+    recovery = POOL_FIRST + POOL_SECTORS
+    texts, problems = [], []
+    driver = (
+        "nvme: WRITE GATE WITHDRAWN: the Nacre partition is not the window this build names",
+        "nvme: READ-ONLY: the write gate was withdrawn",
+        "nvme: serving",
+    )
+    for step, nacre, after, whole in (
+            ("a partition one block short", (POOL_FIRST, recovery - 2), recovery, False),
+            ("a partition one block long", (POOL_FIRST, recovery), recovery + 1, False),
+            ("a partition one pool block short", (POOL_FIRST, recovery - 9), recovery, True)):
+        before = bytes(windows_gpt(nacre, after))
+        with open(disk, "wb") as f:
+            f.write(before)
+        text = boot_once(command, log, timeout)
+        texts.append(f"===== {step} =====\n{text}")
+        if whole:
+            found = expect_lines(text, driver + (
+                "store: serving 2 partitions",
+                "store: the EFI partition is handed out read-only",
+                "files: refusing the data partition: it takes no writes, and holds no pool",
+                "files: the service serves nothing from this disk",
+                "files: a block past the data partition was refused",
+                "bound: seven writes outside what may be written were refused",
+                "[kernel] root exited",
+                "all programs done, kernel still running",
+            ))
+        else:
+            found = [f"missing '{line}'" for line in driver if line not in text]
+            if PANIC.search(text):
+                found.append(f"saw '{PANIC.search(text).group(0)}'")
+        for line in ("nvme: write gate:", "files: formatted", "files: boot ", "esp: ", "nvme: shut down", "nvme: partition table"):
+            if line in text:
+                found.append(f"saw '{line}'")
+        with open(disk, "rb") as f:
+            if f.read() != before:
+                found.append("THE DISK CHANGED")
+        problems.extend(f"{step}: {p}" for p in found)
+    os.remove(disk)
+    return "".join(texts), problems
+
+
+def run_zero(machine, name, log, timeout):
+    """The zeroing stick on the laptop-sized disk with a window of 32 MiB of
+    old data: it zeroes the window and nothing else, again if run again, and
+    does nothing when the window holds a Pearl label at either end or the
+    partition table is one block off the window."""
+    layout = machine["layout"]
+    disk = os.path.join(OUT, name + "-disk.img")
+    command = on_disk(machine, disk)
+    texts, problems = [], []
+    window = (layout.first, layout.first + layout.count - 1)
+    magic = b"NacreFS\0"
+
+    def boot(step, expect, fill="old", partition=None, label_at=None, zeroed=False):
+        make_disk(disk, layout, fill=fill, partition=partition)
+        if label_at is not None:
+            with open(disk, "r+b") as f:
+                f.seek((layout.first + label_at) * 512)
+                f.write(magic)
+        before = content_digest(disk)
+        outside = content_digest(disk, (layout.first, layout.count))
+        text = boot_once(command, log, timeout)
+        texts.append(f"===== {step} =====\n{text}")
+        found = expect_lines(text, expect)
+        # It serves nobody and starts no other program; and it is complete
+        # only where it zeroed.
+        for line in ("nvme: serving", "store: ", "files: ", "bound: ", "esp: ") + (
+                () if zeroed else ("nvz: complete", "nvz: zeroed")):
+            if line in text:
+                found.append(f"saw '{line}'")
+        if zeroed:
+            if window_bytes(disk, layout).count(0) != layout.count * 512:
+                found.append("THE WINDOW IS NOT ZERO")
+            if content_digest(disk, (layout.first, layout.count)) != outside:
+                found.append("THE DISK CHANGED outside the window")
+        elif content_digest(disk) != before:
+            found.append("THE DISK CHANGED")
+        problems.extend(f"{step}: {p}" for p in found + check_memory(text, machine["ram"]))
+        return text
+
+    zeroing = (
+        "nvz: driver build: zero (a Write command exists in this build; it zeroes the window once and serves nothing)",
+        f"nvz: nacre-gate: serial={NVME_SERIAL} nsid=1 block=512 first={layout.first} count={layout.count};",
+        f"nvz: window: {layout.count} blocks of 512 bytes from LBA {layout.first} (32 MiB)",
+        "nvz: partition table: both GPTs agree, and the one Nacre partition is the window",
+        "nvz: no Pearl label at either end of the window",
+        f"nvz: zeroed {layout.count} of {layout.count} blocks",
+        f"nvz: verified {layout.count} of {layout.count} blocks",
+        "nvz: flushed, and every block of the window read back as zero",
+        "nvz: complete",
+        "nvz: the drive reports shutdown complete: safe to power off",
+        "nvz: end",
+        "[kernel] root exited",
+        "all programs done, kernel still running",
+    )
+    boot("old data", zeroing, zeroed=True)
+    # Run again over what is now zero: the same, since nothing is kept.
+    again = content_digest(disk)
+    text = boot_once(command, log, timeout)
+    texts.append(f"===== the same stick again =====\n{text}")
+    found = expect_lines(text, zeroing)
+    if content_digest(disk) != again:
+        found.append("THE DISK CHANGED the second time")
+    problems.extend(f"again: {p}" for p in found)
+    refused = lambda why: (  # noqa: E731
+        why, "nvz: end", "[kernel] root exited", "all programs done, kernel still running",
+        "nvz: the drive reports shutdown complete: safe to power off")
+    boot("a label at the start of the window", refused("nvz: STOPPED: the window holds a formatted pool; nothing was written"),
+         label_at=0)
+    boot("a label at the end of the window", refused("nvz: STOPPED: the window holds a formatted pool; nothing was written"),
+         label_at=layout.count - 8)
+    boot("a partition table one block short",
+         refused("nvz: the partition table does not say this is the window: the Nacre partition is not the window this build names"),
+         partition=(window[0], window[1] - 1))
+    boot("a partition table one block late",
+         refused("nvz: the partition table does not say this is the window: the Nacre partition is not the window this build names"),
+         partition=(window[0] + 1, window[1]))
+    os.remove(disk)
+    return "".join(texts), problems
+
+
 def read_only_boot_of_pool(disk, log, timeout):
     """The read-only build on a disk that holds a pool: it is opened and not a
     byte of the disk changes. The test client's writes fail, as they must."""
@@ -875,11 +1165,11 @@ def read_only_boot_of_pool(disk, log, timeout):
     return text, problems
 
 
-def check_block(text, boot=1, nvme=False):
+def check_block(text, boot=1, nvme=False, layout=SMALL):
     """One boot of the machine with a disk, the `boot`th of its pool."""
     opened = "serving" if boot == 1 else "opened"
-    size = POOL_SECTORS // 2
-    driver = nvme_lines(True) if nvme else (
+    size = layout.kib
+    driver = nvme_lines(True, layout) if nvme else (
         "block: serving",
         "block: the queue interrupt is the device's message",
         "esp: the boot file is unchanged and the other copy is installed",
@@ -919,9 +1209,9 @@ def run_crash(machine, name, log, timeout):
     command = on_disk(machine, disk)
     rng = random.Random(machine["seed"])
     texts, problems = [], []
-    with open(disk, "wb") as f:
-        f.write(virtio_gpt())
-    outside = outside_gate(disk)
+    layout = machine.get("layout", SMALL)
+    make_disk(disk, layout)
+    outside = outside_gate(disk, layout)
     answered = 0
     for n in range(1, machine["kills"] + 2):
         last = n > machine["kills"]
@@ -933,7 +1223,7 @@ def run_crash(machine, name, log, timeout):
             text, found = boot_and_kill(command, log, timeout, rng)
         texts.append(f"===== {step}, seed {machine['seed']} =====\n{text}")
         wrong = expect_lines(text, [f"files: boot {n} of this pool"])
-        if machine.get("nvme") and outside_gate(disk) != outside:
+        if machine.get("nvme") and outside_gate(disk, layout) != outside:
             wrong.append("THE DISK CHANGED outside the gate")
         line = re.search(r"^files: churn found (\d+|none)$", text, re.MULTILINE)
         if not line:
@@ -949,7 +1239,8 @@ def run_crash(machine, name, log, timeout):
             wrong.append(found)
         if last:
             wrong += check_memory(text, machine["ram"]) + expect_lines(text, ["all programs done"])
-        wrong += host_check(disk, n)
+        # A 20 GiB pool is not copied out to be checked on the host.
+        wrong += [] if layout.huge else host_check(disk, n)
         problems.extend(f"{step}: {p}" for p in wrong)
         if wrong:
             break
@@ -2009,8 +2300,8 @@ def run(machine, attempt, timeout):
     shell = machine.get("shell", False)
     problem = None
     driven = machine.get("monitor", False)
-    if machine.get("persist") or machine.get("crash") or machine.get("untouched"):
-        many = run_persist if machine.get("persist") else run_crash if machine.get("crash") else run_untouched
+    if machine.get("persist") or machine.get("crash") or machine.get("untouched") or machine.get("runner"):
+        many = machine.get("runner") or (run_persist if machine.get("persist") else run_crash if machine.get("crash") else run_untouched)
         text, problems = many(machine, name, log, timeout)
         with open(log, "w") as f:
             f.write(text)
@@ -2052,7 +2343,7 @@ def run(machine, attempt, timeout):
     elif machine.get("scale"):
         problems = check_scale(text, machine["cores"])
     elif machine.get("block"):
-        problems = check_block(text, 1, machine.get("nvme", False))
+        problems = check_block(text, 1, machine.get("nvme", False), machine.get("layout", SMALL))
         problems += expect_lines(text, machine.get("expect", ()))
     else:
         problems = check(text, machine["cores"], "qemu-system-aarch64" in machine["command"],
@@ -2107,10 +2398,11 @@ def main():
     if not args.list:
         check_tools(needed)
 
+    kernels = sorted({m.get("kernel", "write") for m in chosen if m.get("nvme") and m.get("kernel") != "readonly"})
     if not args.list and not args.no_build:
-        build(block_only)
+        build(block_only, kernels if block_only else None)
     if not args.list:
-        make_files(block_only)
+        make_files(block_only, kernels if block_only else None)
     if not args.ci:
         over = [m["name"] for m in chosen if m["cores"] > host_cores()]
         if over:
@@ -2123,10 +2415,11 @@ def main():
     return run_all(chosen, args)
 
 
-def make_files(block_only=False):
+def make_files(block_only=False, kernels=None):
     if block_only:
         make_stick(in_block_target(X86_KERNEL), block_file(STICK))
-        make_stick(in_nvme_target(X86_KERNEL), nvme_file(STICK))
+        for kind in kernels if kernels is not None else NVME_KERNELS:
+            make_stick(in_nvme_target(X86_KERNEL, kind), nvme_file(STICK, kind))
         make_virtio_disk()
         return
     make_stick()
@@ -2136,7 +2429,8 @@ def make_files(block_only=False):
         make_stick(in_shell_target(kernel), shell_file(stick))
     make_stick(in_scale_target(X86_KERNEL), scale_file(STICK))
     make_stick(in_block_target(X86_KERNEL), block_file(STICK))
-    make_stick(in_nvme_target(X86_KERNEL), nvme_file(STICK))
+    for kind in NVME_KERNELS:
+        make_stick(in_nvme_target(X86_KERNEL, kind), nvme_file(STICK, kind))
     make_virtio_disk()
     make_arm_files()
 

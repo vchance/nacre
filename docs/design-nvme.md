@@ -216,6 +216,13 @@ opcode `01h` is Write), so a mix-up is a compile error, not a test.
   and NSID equal the compiled-in gate, and `[lba, lba+nlb]` lies inside its
   window. The gate is three numbers and a string the owner copies from the
   report: serial, first LBA, count. An empty gate is the read-only build.
+  Flush stays allowed in the write build (the file service's commit
+  protocol needs it, and a run ends with one). What the write build never
+  sends, because the gate has no rule for it: Write Zeroes, Write
+  Uncorrectable, Dataset Management, Verify, Copy, Compare, Format NVM,
+  Sanitize, Security Send or Receive, Firmware Download or Commit,
+  Namespace Management or Attachment, Directive, Lockdown, any vendor
+  opcode.
 
 Defence in depth behind the gate, none of which the gate relies on:
 
@@ -581,3 +588,105 @@ section 8:
   of `scripts/test-laptop-stick.py --nvme-report`; the CI job `nvme-report`.
   Unproven: a failure in the middle of a run (nothing injects one), a 4 KiB
   drive under QEMU, and everything on the laptop.
+
+## 15. The first-write path: review findings (B1, B2, S1 to S6)
+
+An independent review of the path to the laptop's first write (2026-12-21)
+found the following, all fixed. The window the stick is built with is a number
+the owner copies out of a report; these make the drive itself say it is right.
+
+**B1, the partition table guard** (`nvme/src/guard.rs`, `table_check` in
+`user/src/bin/nvme.rs`). In the `nvme-write` build, after Identify and before
+the driver lets itself write, it reads the primary GPT (LBA 1 and the entry
+array; 33 blocks of 512 bytes, 5 of 4096) and the backup (the entry array and
+the header in the last LBA), through the read path, and requires: both headers
+a GPT's (signature, revision, size, CRC, their own and their twin's LBA, the
+entries where the tables put them, 128 entries of 128 bytes), both entry
+arrays' CRCs right and the arrays and headers agreeing, every entry inside the
+usable blocks, **exactly one** entry of the Nacre type whose first and last
+block are the gate's `first` and `first + count - 1`, no other entry
+overlapping the window, and `first + count` no later than the backup array's
+first block (`blocks - 33` on 512-byte blocks, `blocks - 5` on 4096). When any
+check fails the controller's gate is withdrawn (`Controller::withdraw_gate`),
+the console says why (`nvme: WRITE GATE WITHDRAWN: ...`), and the driver serves
+read-only: the disk range is read-only, no Write is admitted. Tests: the
+`guard` unit tests (every damaged byte of both tables, off-by-one windows on
+both sides, several Nacre entries, overlap, 4096-byte blocks, hostile bytes);
+the matrix's `x86-nvme-offbyone`.
+
+**B2, the zeroing stick** (kernel feature `nvme-zero`, driver feature
+`nvme-zero`, `nvme/src/zero.rs`, `zero_run` in the driver, `nvme_zero` in the
+root task). A kernel of its own that runs the driver with argument 3 and
+nothing else: no store, files or bound. The driver passes B1 or stops; stops
+if either end of the window holds a Pearl label (`nacre_fs::format::LABEL_MAGIC`,
+the label `files::open` looks for), so a formatted pool is never wiped; writes
+zeros in commands of at most the controller's largest transfer through
+`Controller::write` (every command is the gate's to judge); sends Flush; reads
+the whole window back and checks every byte is zero; prints `nvz: complete`;
+and shuts the drive down (S3). Nothing is kept on the drive or the stick, so
+running it again over a zero window does the same. The two builds never share an
+image: `laptop-stick.py` refuses either's kernel if it holds the other's driver
+line (`driver build: write ...` against `driver build: zero (...)`), and the
+kernel does not compile with both features. Tests: the `zero` unit tests
+against the fake controller (chunking covers the window exactly, order of
+write, flush and read-back, a nonzero read-back, a window the gate does not
+name, no gate); the matrix's `x86-nvme-zero` (window zero afterwards, every
+byte outside it unchanged, again over zero, a label at either end, tables one
+block off).
+
+**S1, Flush.** Flush stays allowed in the write build; the documents that said
+"no Flush" for it now say what is true: the write build sends no Write Zeroes,
+Dataset Management, Format, Sanitize, Security, Firmware or Namespace
+Management command (`gate.rs`; section 5.2). The read-only report build still
+sends no Flush.
+
+**S2, ranges.** The driver's root range over the disk is read-only; a second
+root covers the window alone and is writable; `RANGE` derives a writable range
+from the second only (`user/src/blockserve.rs`, `Roots`). A request for a
+writable range outside the window is refused by the kernel, as widening is.
+The driver's own gate (`Controller::write`) judges every Write regardless.
+
+**S3, a clean end.** A write or zero run ends with Flush, `CC.SHN` = 01b, a
+wait for `CSTS.SHST` = 10b (`Controller::shutdown`; at most 10 s), and the
+console line `safe to power off`. In the serving stick the root task sends the
+driver `SHUTDOWN` (`nacre_blk::op::SHUTDOWN`, accepted only on the capability
+badged `SHUTDOWN_BADGE`, which only the root task makes) after the second
+reader, and also when a step fails on the way. The read-only build answers
+`UNSUPPORTED` and is ended as before. A drive that does not report shutdown
+within 10 s is said not to have.
+
+**S4, the stick script** (`scripts/laptop-stick.py --nvme-write REPORT.TXT REV`,
+`--nvme-zero REPORT.TXT REV`). The window is parsed out of the read-only
+report (`parse_report`), never typed: it refuses a report that is not the whole
+read-only report with good CRCs, one without exactly one Nacre-type partition,
+a window under LBA 34 or reaching the backup GPT, or any other partition
+overlapping it. It builds with the report's serial, namespace, block size, first
+block and count and no other `NACRE_NVME_*` variable, then requires the built
+image to hold the build's line and the gate's own text
+(`nacre-gate: serial=... nsid=... block=... first=... count=...;`,
+`nacre_nvme::gate::GateText`) exactly once and equal to the report's.
+`scripts/test-write-stick.py` tests all of it.
+
+**S5, the matrix.** `x86-nvme-laptop`: a sparse disk of 2000409264 blocks with
+the laptop's partition layout, the gate of its Nacre partition (a 20 GiB
+window), the file-service test and kills among durable commits, and a digest of
+every nonzero block outside the window compared after each boot.
+`x86-nvme-zero`: the zeroing stick on the same layout with a 32 MiB window of
+random old data. `x86-nvme-offbyone`: the gate off by a block (and by a pool
+block) from the table, which must come up read-only.
+
+**S6, the before and after report** (`docs/laptop-measurements.md`): the report
+stick also hashes the backup GPT, the whole recovery partition, and 64 blocks
+on each side of a Nacre partition.
+
+**Smaller items.** `Controller::hw` exists only for tests; `Machine` in the
+driver is no longer `Copy` (the report keeps its own and lends it); a Flush may
+take 30 s (other commands 5 s); `gate::permit` has a property test over random
+entries, drives and gates (permitted means Read, Flush, or a Write the gate
+names the drive for and whose every block is in the window and on the drive);
+the driver's log says whether the DMA mark is confined or WEAKER.
+
+**Not done.** The guard reads the tables once, at start: a table changed while
+the stick runs is not noticed (the gate's numbers are constants, so the window
+cannot move; the table can). Fuzzing `gate::permit` with `cargo fuzz` was not
+done because entries are `pub(crate)`; the property test above takes its place.
