@@ -262,11 +262,22 @@ unsafe fn find_screen(services: *mut BootServices) {
         let mode = &*(*protocol.cast::<GraphicsOutput>()).mode;
         let info = &*mode.info;
         if info.pixel_format < PIXEL_BLT_ONLY {
+            // Red first, blue first, or whatever the masks say.
+            let layout = match info.pixel_format {
+                0 => font::Layout::Rgb,
+                1 => font::Layout::Bgr,
+                _ => match info.pixel_masks {
+                    [0xff, 0xff00, 0x00ff_0000, _] => font::Layout::Rgb,
+                    [0x00ff_0000, 0xff00, 0xff, _] => font::Layout::Bgr,
+                    _ => font::Layout::Mono,
+                },
+            };
             screen::init(
                 mode.framebuffer as *mut u32,
                 info.width as usize,
                 info.height as usize,
                 info.pixels_per_line as usize,
+                layout,
             );
         }
     }
