@@ -1,0 +1,9 @@
+[package]
+name = "nacre-virtio"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+description = "virtio PCI transport, device admission and the split virtqueue layout (docs/design-network.md stage N0), shared by the block and network drivers. No unsafe, no system calls, no_std, so it runs under cargo test."
+
+[lib]
+bench = false

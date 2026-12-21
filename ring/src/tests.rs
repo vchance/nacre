@@ -359,6 +359,64 @@ fn pool_checks_every_name() {
     assert!(memory.canaries_intact());
 }
 
+fn named(pool: u32, offset: u64, length: u32) -> Descriptor {
+    Descriptor { pool, offset, length, ..Descriptor::default() }
+}
+
+#[test]
+fn pool_one_has_its_own_bounds_and_is_not_pool_zero() {
+    let mut rx = Memory::new(256);
+    let mut tx = Memory::new(64);
+    let pools = Pools::new(Some(rx.region()), Some(tx.region()));
+    pools.write(0, 0, b"receive").unwrap();
+    pools.write(1, 0, b"transmit").unwrap();
+    let mut out = [0; 16];
+    assert_eq!(pools.copy_out(&named(0, 0, 7), &mut out), Ok(7));
+    assert_eq!(&out[..7], b"receive");
+    assert_eq!(pools.copy_out(&named(1, 0, 8), &mut out), Ok(8));
+    assert_eq!(&out[..8], b"transmit");
+    // The last byte of each, and one past it. Pool 1 is the short one.
+    assert_eq!(pools.copy_out(&named(1, 63, 1), &mut out), Ok(1));
+    assert_eq!(pools.copy_out(&named(0, 63, 2), &mut out), Ok(2));
+    for bad in [named(1, 64, 1), named(1, 63, 2), named(1, 0, 65), named(1, u64::MAX, 2), named(1, 0, u32::MAX)] {
+        assert_eq!(pools.copy_out(&bad, &mut out), Err(ProtocolError::Buffer), "{bad:?}");
+        assert_eq!(pools.stream_untrusted(&bad, |_| {}), Err(ProtocolError::Buffer));
+    }
+    assert_eq!(pools.write(1, 60, b"toolong"), Err(ProtocolError::Buffer));
+    assert_eq!(pools.write(1, u64::MAX, b"x"), Err(ProtocolError::Buffer));
+    // Bytes written to one pool do not show in the other.
+    assert_eq!(pools.copy_out(&named(1, 16, 4), &mut out), Ok(4));
+    assert_eq!(&out[..4], &[0; 4]);
+    assert!(rx.canaries_intact() && tx.canaries_intact());
+}
+
+#[test]
+fn a_descriptor_for_a_pool_that_is_not_there_is_refused() {
+    let mut rx = Memory::new(128);
+    let only_zero = Pools::new(Some(rx.region()), None);
+    let mut out = [0; 4];
+    assert_eq!(only_zero.copy_out(&named(0, 0, 4), &mut out), Ok(4));
+    for number in [1, 2, 3, u32::MAX] {
+        assert_eq!(only_zero.copy_out(&named(number, 0, 1), &mut out), Err(ProtocolError::Buffer));
+        assert_eq!(only_zero.stream_untrusted(&named(number, 0, 1), |_| {}), Err(ProtocolError::Buffer));
+        assert_eq!(only_zero.write(number, 0, b"x"), Err(ProtocolError::Buffer));
+    }
+    let mut tx = Memory::new(128);
+    let only_one = Pools::new(None, Some(tx.region()));
+    assert_eq!(only_one.copy_out(&named(0, 0, 1), &mut out), Err(ProtocolError::Buffer));
+    assert_eq!(only_one.copy_out(&named(1, 0, 4), &mut out), Ok(4));
+}
+
+#[test]
+fn a_single_pool_answers_only_to_its_own_number() {
+    let mut memory = Memory::new(128);
+    let one = Pool::numbered(1, memory.region());
+    assert_eq!(one.number(), 1);
+    let mut out = [0; 4];
+    assert_eq!(one.copy_out(&named(1, 0, 4), &mut out), Ok(4));
+    assert_eq!(one.copy_out(&named(0, 0, 4), &mut out), Err(ProtocolError::Buffer));
+}
+
 #[test]
 fn streaming_hands_over_every_byte_once_in_chunks() {
     let mut memory = Memory::new(512);

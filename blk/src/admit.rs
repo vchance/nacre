@@ -4,18 +4,9 @@
 use crate::virtio::{
     is_block, ACCESS_PLATFORM, BLK_SIZE, CONFIG_WCE, FLUSH, LOGICAL_4K, LOGICAL_512, RO, VERSION_1,
 };
+use nacre_virtio::{check_common, mark_of, Reject};
 
-/// The kernel's mark, the part the driver acts on.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Mark {
-    /// DMA goes through an IOMMU the kernel drives.
-    Confined,
-    /// DMA is confined. Interrupt remapping is off.
-    Weaker,
-    /// No IOMMU. This driver refuses it (the storage manager is not in
-    /// this slice).
-    Trusted,
-}
+pub use nacre_virtio::Mark;
 
 /// Why the device is not driven. The function has not been claimed yet
 /// when the reason is knowable from `PCI_INFO` alone.
@@ -58,29 +49,6 @@ pub fn decide(vendor: u16, device: u16, quality: u64) -> BeforeClaim {
         Some(Mark::Trusted) => BeforeClaim::Refuse(Refuse::Trusted),
         Some(mark) => BeforeClaim::Proceed(mark),
     }
-}
-
-fn mark_of(quality: u64) -> Option<Mark> {
-    use abi_bits::*;
-    if quality & TRUSTED != 0 {
-        Some(Mark::Trusted)
-    } else if quality & CONFINED != 0 && quality & WEAKER != 0 {
-        Some(Mark::Weaker)
-    } else if quality & CONFINED != 0 {
-        Some(Mark::Confined)
-    } else {
-        None
-    }
-}
-
-/// The same values as `abi::dma::quality`, copied so this crate does not
-/// depend on `abi` (the numbers are the kernel's mark, and a test that
-/// drifts from them is a bug). They are checked against `abi` by the
-/// program, which has both.
-mod abi_bits {
-    pub const CONFINED: u64 = 1;
-    pub const WEAKER: u64 = 2;
-    pub const TRUSTED: u64 = 4;
 }
 
 /// What the device offered, once its configuration can be read.
@@ -129,15 +97,11 @@ impl Negotiated {
 /// The feature check of section 3, after the function has been claimed
 /// far enough to read its configuration.
 pub fn features_of(mark: Mark, offer: Offer) -> Result<Negotiated, Refuse> {
-    if mark == Mark::Trusted {
-        return Err(Refuse::Trusted);
-    }
-    if offer.features & VERSION_1 == 0 {
-        return Err(Refuse::Legacy);
-    }
-    if offer.features & ACCESS_PLATFORM == 0 {
-        return Err(Refuse::NoPlatform);
-    }
+    check_common(mark, offer.features).map_err(|reject| match reject {
+        Reject::Trusted => Refuse::Trusted,
+        Reject::Legacy => Refuse::Legacy,
+        Reject::NoPlatform => Refuse::NoPlatform,
+    })?;
     let logical = if offer.features & BLK_SIZE == 0 {
         LOGICAL_512
     } else {
