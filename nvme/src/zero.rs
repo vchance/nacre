@@ -20,9 +20,15 @@ pub trait Buffer {
     fn bytes(&self) -> u64;
     /// Makes its first `bytes` bytes zero.
     fn zero(&mut self, bytes: u64);
+    /// Makes its first `bytes` bytes [`PATTERN`], before a read, so that a
+    /// read that transfers nothing leaves bytes that are not zero.
+    fn fill(&mut self, bytes: u64);
     /// Whether its first `bytes` bytes, as the last read left them, are zero.
     fn is_zero(&mut self, bytes: u64) -> bool;
 }
+
+/// What the buffer holds before each read-back: not zero.
+pub const PATTERN: u8 = 0xa5;
 
 /// Why the window was not zeroed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -95,6 +101,7 @@ pub fn zero_window<H: Hw>(
         controller.flush()?;
         let mut done = 0;
         for (lba, blocks) in chunks(window.first, window.count, blocks_per) {
+            buffer.fill(blocks * block);
             controller.read(lba, blocks * block, buffer.iova())?;
             if !buffer.is_zero(blocks * block) {
                 return Err(Error::NotZero(lba));
@@ -134,11 +141,16 @@ mod tests {
         zeroed: u64,
         checked: u64,
         bytes: u64,
+        /// What the buffer holds.
+        memory: Vec<u8>,
+        /// Whether a read lands zeros in the buffer, as a drive's does. The
+        /// fake controller's reads transfer nothing.
+        reads_land: bool,
     }
 
     impl Pool {
         fn new(bytes: u64) -> Pool {
-            Pool { answers: Vec::new(), zeroed: 0, checked: 0, bytes }
+            Pool { answers: Vec::new(), zeroed: 0, checked: 0, bytes, memory: alloc::vec![PATTERN; bytes as usize], reads_land: true }
         }
     }
 
@@ -151,10 +163,18 @@ mod tests {
         }
         fn zero(&mut self, bytes: u64) {
             self.zeroed = bytes;
+            self.memory[..bytes as usize].fill(0);
+        }
+        fn fill(&mut self, bytes: u64) {
+            self.memory[..bytes as usize].fill(PATTERN);
         }
         fn is_zero(&mut self, bytes: u64) -> bool {
             self.checked += bytes;
-            if self.answers.is_empty() { true } else { self.answers.remove(0) }
+            if self.reads_land {
+                self.memory[..bytes as usize].fill(0);
+            }
+            let zero = self.memory[..bytes as usize].iter().all(|&b| b == 0);
+            if self.answers.is_empty() { zero } else { self.answers.remove(0) }
         }
     }
 
@@ -212,6 +232,20 @@ mod tests {
         assert_eq!(writes, [(100, 16), (116, 16), (132, 8)]);
         let mut tiny = Pool::new(100);
         assert_eq!(zero_window(&mut c, &window, &mut tiny, 8 * 4096, &mut |_, _, _| {}), Err(Error::Chunk));
+    }
+
+    #[test]
+    fn reads_that_transfer_nothing_do_not_verify() {
+        // The buffer was zeroed for the writes; a read that lands nothing
+        // must not pass for a window that is zero.
+        let window = gate(100, 150);
+        let mut c = drive(Fake::new(), window);
+        let mut pool = Pool::new(1 << 20);
+        pool.reads_land = false;
+        assert_eq!(
+            zero_window(&mut c, &window, &mut pool, 8 * 4096, &mut |_, _, _| {}),
+            Err(Error::NotZero(100))
+        );
     }
 
     #[test]

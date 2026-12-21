@@ -468,6 +468,12 @@ fn zero_steps(up: &mut Up) -> Result<(), &'static str> {
             unsafe { core::ptr::write_bytes(ZEROS_AT as *mut u8, 0, bytes as usize) };
             core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
         }
+        fn fill(&mut self, bytes: u64) {
+            assert!(bytes <= self.bytes());
+            // SAFETY: as in `zero`.
+            unsafe { core::ptr::write_bytes(ZEROS_AT as *mut u8, nacre_nvme::zero::PATTERN, bytes as usize) };
+            core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
+        }
         fn is_zero(&mut self, bytes: u64) -> bool {
             assert!(bytes <= self.bytes());
             core::sync::atomic::fence(core::sync::atomic::Ordering::Acquire);
