@@ -440,10 +440,19 @@ keep-alive exists, off unless configured; ephemeral port choice (RFC 6056),
 the per-grant quotas, the TIME-WAIT quota and the 128 backlog cap belong to
 the stack (N3), which owns the socket table; TIME-WAIT is reused for a SYN
 whose number is above the old connection's (RFC 6191, without timestamps).
-A segment's data is copied into the socket's receive ring, not into
+The listener's backlog evicts its oldest half-open slot for a new SYN and
+gives up half-open slots after 3 SYN-ACKs when more than half full (SYN cookies
+remain a gap); a data segment ahead of `accept` is reported
+(`Verdict::AcceptFirst`), not kept. ACKs to unacceptable segments are limited
+to 100/s per socket too. **A stack-wide challenge-ACK limit (N3) must be
+randomised or stay per socket**: a fixed global counter is the CVE-2016-5696
+side channel. **The N3 ISN key must be fresh from the entropy source at every
+boot.** A SYN above `rcv_nxt` in TIME-WAIT closes the socket (RFC 6191 without
+timestamps), so a spoofed one ends TIME-WAIT early; documented in the module
+header. A segment's data is copied into the socket's receive ring, not into
 client-posted buffers: N3 lends session memory as the ring. Not built: SACK,
 timestamps, SYN cookies, ECN, restart after idle, path MTU discovery. A
-completed handshake's own data segment is not kept (the peer retransmits it);
+completed handshake's data is handed back with `AcceptFirst` (see above);
 an out-of-order FIN is remembered as a sequence number.
 
 ### 5.5 Memory and back-pressure

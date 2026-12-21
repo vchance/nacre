@@ -303,8 +303,9 @@ fn listener_backlog_is_bounded_and_unsolicited_segments_leave_no_state() {
     let mut l = Listener::new(ep_b(), KEY, &mut slots, 20_000);
     assert_eq!(lfeed(&mut l, 0, &syn_from(1001)), Verdict::Handled);
     assert_eq!(lfeed(&mut l, 0, &syn_from(1002)), Verdict::Handled);
-    assert_eq!(lfeed(&mut l, 0, &syn_from(1003)), Verdict::Dropped);
-    assert_eq!((l.in_use(), l.syn_dropped()), (2, 1));
+    // A full backlog gives up its oldest half-open slot to a new SYN.
+    assert_eq!(lfeed(&mut l, 0, &syn_from(1003)), Verdict::Handled);
+    assert_eq!((l.in_use(), l.syn_dropped(), l.syn_evicted()), (2, 0, 1));
     // Strays: ACKs, FINs, data, RSTs for nobody.
     for port in 2000..2100 {
         let h = Header { src_port: port, ..lh(1, 1, ACK) };
@@ -322,7 +323,7 @@ fn listener_backlog_is_bounded_and_unsolicited_segments_leave_no_state() {
 
 #[test]
 fn listener_retransmits_synack_then_gives_up() {
-    let mut slots = [SynSlot::EMPTY; 1];
+    let mut slots = [SynSlot::EMPTY; 4];
     let mut l = Listener::new(ep_b(), KEY, &mut slots, 20_000);
     lfeed(&mut l, 0, &syn_from(A_PORT));
     let mut buf = [0u8; 100];

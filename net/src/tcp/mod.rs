@@ -37,7 +37,10 @@
 //! the same. A [`Verdict::TimeWaitReuse`] says a socket in TIME-WAIT closed
 //! for a new SYN (RFC 6191); offer the segment to the listener.
 //! A connection a [`Listener`] has completed is turned into a [`Socket`] with
-//! [`Socket::accept`].
+//! [`Socket::accept`]. A [`Verdict::AcceptFirst`] from `Listener::process`
+//! says the segment carries data for a completed connection not yet accepted:
+//! `Listener::accept_from` it, `Socket::accept`, and offer the same segment to
+//! the socket (nothing is buffered in the listener).
 //!
 //! # What is and is not here
 //!
@@ -52,6 +55,30 @@
 //! (RFC 1337). No SACK, no timestamps, no PAWS, no SYN cookies, no ECN, no
 //! restart of the window after idle, no path-MTU discovery. Options other
 //! than MSS and window scale are skipped.
+//!
+//! # Known limits and choices
+//!
+//! * **SYN floods.** The backlog evicts its oldest half-open slot for a new
+//!   SYN and gives up half-open slots faster when over half full, but without
+//!   SYN cookies a sustained flood still crowds real clients out.
+//! * **Rate limits are per socket.** Challenge ACKs and the ACKs that answer
+//!   unacceptable segments are each limited to 100 a second per socket. A
+//!   stack-wide challenge-ACK limit, if the stack adds one, must be randomised
+//!   or stay per socket: a shared, predictable counter is a side channel that
+//!   lets an off-path attacker infer sequence numbers (CVE-2016-5696 class).
+//!   The ISN key (`IsnKey`) must be fresh from the entropy source at every
+//!   boot, never persisted or fixed (RFC 6528).
+//! * **TIME-WAIT.** A SYN with a sequence number above `rcv_nxt` closes a
+//!   socket in TIME-WAIT at once and is offered to the listener (RFC 1122
+//!   4.2.2.13 and RFC 6191 without timestamps). A spoofed SYN with a high
+//!   number can therefore end TIME-WAIT early (the same off-path power as
+//!   guessing a segment in the window; the old connection's delayed segments
+//!   are then no longer protected). A blind FIN does not extend it.
+//! * Zero-window probes count against `max_retries` unless the peer answers
+//!   them (any acceptable ACK while its window is closed resets the count).
+//! * Each ring is capped at 1 GiB (the rest of a longer slice is unused).
+//! * Duplicate-ACK window inflation in fast recovery is capped at the data in
+//!   flight. Data after an out-of-order FIN is cut at the FIN.
 
 pub mod buffer;
 pub mod header;

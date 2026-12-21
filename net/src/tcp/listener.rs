@@ -5,13 +5,21 @@
 //! the caller lends it: that is the backlog and the only state an
 //! unsolicited segment can create. Its initial sequence number is derived
 //! from the key, so a retransmitted SYN gets the same SYN-ACK. A SYN that
-//! finds no free slot is dropped. A completed handshake waits in its slot for
-//! [`Listener::accept`]; if the caller does not take it within
-//! [`READY_LIFE_MS`] the slot is freed, and the peer's next segment is met
-//! with a reset.
+//! finds no free slot evicts the oldest half-open one (never a completed
+//! handshake: with none to evict it is dropped), and while the backlog is more
+//! than half full a half-open slot gets 3 SYN-ACKs, not 6. That bounds how
+//! long spoofed SYNs hold slots, but it is not a defence: a flood of more than
+//! about `slots / 7` SYNs a second still crowds real clients out. **SYN
+//! cookies are a gap** (the design defers them). A completed handshake waits
+//! in its slot for [`Listener::accept`] or [`Listener::accept_from`]; if the
+//! caller does not take it within [`READY_LIFE_MS`] the slot is freed, and the
+//! peer's next segment is met with a reset. A data segment (or the handshake's
+//! own ACK with data) that arrives before the caller has accepted is not
+//! kept: `process` returns [`Verdict::AcceptFirst`], and the caller accepts
+//! that connection and offers the same segment to the new socket.
 
 use super::Endpoint;
-use super::header::{self, ACK, Header, RST, SYN};
+use super::header::{self, ACK, FIN, Header, RST, SYN};
 use super::seq::Seq;
 use super::siphash::{IsnKey, isn};
 use super::socket::{DEFAULT_MSS, MAX_NOW, Verdict, shift_for};
@@ -21,6 +29,8 @@ use crate::Ipv4Addr;
 pub const READY_LIFE_MS: u64 = 60_000;
 /// SYN-ACKs sent after the first (at 1, 2, 4, 8 and 16 s).
 const SYNACK_RETRIES: u8 = 5;
+/// The same while the backlog is more than half full (1, 2 and 4 s).
+const SYNACK_RETRIES_BUSY: u8 = 2;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SlotState {
@@ -46,6 +56,8 @@ pub struct SynSlot {
     /// A retransmitted SYN asks for the SYN-ACK again now. It does not count
     /// against the timer's tries, so a peer cannot keep a slot alive by it.
     resend: bool,
+    /// When the SYN arrived: the oldest half-open slot is the one evicted.
+    born: u64,
 }
 
 impl SynSlot {
@@ -61,6 +73,7 @@ impl SynSlot {
         tries: 0,
         due: 0,
         resend: false,
+        born: 0,
     };
 }
 
@@ -73,6 +86,11 @@ pub struct Accepted {
     pub(super) mss: u16,
     pub(super) window_scale: Option<u8>,
     pub(super) window: u16,
+    /// The shift the listener announced in its SYN-ACK (0 if the peer sent
+    /// none): the socket must use it.
+    pub(super) rcv_shift: u8,
+    /// The window field of that SYN-ACK: the receive ring must hold it.
+    pub(super) rcv_window: u16,
 }
 
 pub struct Listener<'a> {
@@ -85,6 +103,7 @@ pub struct Listener<'a> {
     window: usize,
     shift: u8,
     syn_dropped: u32,
+    syn_evicted: u32,
 }
 
 impl<'a> Listener<'a> {
@@ -95,7 +114,7 @@ impl<'a> Listener<'a> {
         for s in slots.iter_mut() {
             *s = SynSlot::EMPTY;
         }
-        Listener { local, key, slots, mss: DEFAULT_MSS, window: rx_capacity, shift: shift_for(rx_capacity.min(1 << 30)), syn_dropped: 0 }
+        Listener { local, key, slots, mss: DEFAULT_MSS, window: rx_capacity, shift: shift_for(rx_capacity.min(1 << 30)), syn_dropped: 0, syn_evicted: 0 }
     }
 
     pub fn local(&self) -> Endpoint {
@@ -112,7 +131,8 @@ impl<'a> Listener<'a> {
         self.slots.iter().filter(|s| s.used).count()
     }
 
-    /// SYNs dropped for want of a slot.
+    /// SYNs dropped for want of a slot (the backlog held only completed
+    /// handshakes waiting for accept).
     pub fn syn_dropped(&self) -> u32 {
         self.syn_dropped
     }
@@ -149,14 +169,18 @@ impl<'a> Listener<'a> {
                 return Verdict::NoSuchConnection; // an unacceptable acknowledgement: reset it
             }
             let in_window = Seq(h.seq).within(slot.irs.plus(1), (window.min(1 << 30) as u32).max(1));
+            let carries = !seg.payload.is_empty() || h.has(FIN);
             if slot.state == SlotState::Syn && in_window {
                 slot.state = SlotState::Ready;
                 slot.window = h.window;
                 slot.due = now.saturating_add(READY_LIFE_MS);
-                return Verdict::Handled;
+                // The ACK that carries the request: the socket must see it.
+                return if carries { Verdict::AcceptFirst } else { Verdict::Handled };
             }
-            // Out of window, or data for a connection not yet accepted: the
-            // peer retransmits.
+            if slot.state == SlotState::Ready && in_window && carries {
+                return Verdict::AcceptFirst; // the caller has not accepted yet
+            }
+            // Out of window, or a bare ACK again: nothing to do.
             return Verdict::Dropped;
         }
         if h.has(SYN) && !h.has(ACK) {
@@ -170,10 +194,20 @@ impl<'a> Listener<'a> {
             let local = self.local;
             let key = self.key;
             let mss = h.mss.unwrap_or(536);
-            let Some(slot) = self.slots.iter_mut().find(|s| !s.used) else {
+            // A full backlog gives up its oldest half-open slot to the new SYN,
+            // so a flood of spoofed SYNs cannot keep real clients out; slots
+            // whose handshake is complete are never evicted.
+            let free = self.slots.iter().position(|s| !s.used).or_else(|| {
+                self.slots.iter().enumerate().filter(|(_, s)| s.state == SlotState::Syn).min_by_key(|(_, s)| s.born).map(|(i, _)| i)
+            });
+            let evicting = free.and_then(|i| self.slots.get(i)).is_some_and(|s| s.used);
+            let Some(slot) = free.and_then(|i| self.slots.get_mut(i)) else {
                 self.syn_dropped = self.syn_dropped.saturating_add(1);
                 return Verdict::Dropped;
             };
+            if evicting {
+                self.syn_evicted = self.syn_evicted.saturating_add(1);
+            }
             *slot = SynSlot {
                 used: true,
                 state: SlotState::Syn,
@@ -186,6 +220,7 @@ impl<'a> Listener<'a> {
                 tries: 0,
                 due: now,
                 resend: false,
+                born: now,
             };
             return Verdict::Handled;
         }
@@ -202,6 +237,9 @@ impl<'a> Listener<'a> {
     pub fn poll_transmit(&mut self, now: u64, buf: &mut [u8]) -> Option<(Endpoint, usize)> {
         let now = now.min(MAX_NOW);
         let (local, mss, window, shift) = (self.local, self.mss, self.window, self.shift);
+        // Over half full the backlog is likely under attack: a half-open slot
+        // is held for 3 SYN-ACKs (7 s), not 6 (63 s).
+        let limit = if self.slots.iter().filter(|s| s.used).count() * 2 > self.slots.len() { SYNACK_RETRIES_BUSY } else { SYNACK_RETRIES };
         for slot in self.slots.iter_mut() {
             if !slot.used {
                 continue;
@@ -210,7 +248,7 @@ impl<'a> Listener<'a> {
             if !(slot.resend && slot.state == SlotState::Syn) && !timed {
                 continue;
             }
-            if !(slot.resend && slot.state == SlotState::Syn) && (slot.state == SlotState::Ready || slot.tries > SYNACK_RETRIES) {
+            if !(slot.resend && slot.state == SlotState::Syn) && (slot.state == SlotState::Ready || slot.tries > limit) {
                 slot.used = false; // expired
                 continue;
             }
@@ -237,9 +275,26 @@ impl<'a> Listener<'a> {
         None
     }
 
+    /// Half-open slots given up for a newer SYN when the backlog was full.
+    pub fn syn_evicted(&self) -> u32 {
+        self.syn_evicted
+    }
+
+    /// Takes the completed connection from `remote`, if it is ready.
+    pub fn accept_from(&mut self, remote: Endpoint) -> Option<Accepted> {
+        let i = self.slots.iter().position(|s| s.used && s.state == SlotState::Ready && s.remote == remote)?;
+        self.take(i)
+    }
+
     /// Takes a completed connection, if there is one.
     pub fn accept(&mut self) -> Option<Accepted> {
-        let slot = self.slots.iter_mut().find(|s| s.used && s.state == SlotState::Ready)?;
+        let i = self.slots.iter().position(|s| s.used && s.state == SlotState::Ready)?;
+        self.take(i)
+    }
+
+    fn take(&mut self, i: usize) -> Option<Accepted> {
+        let (shift, window) = (self.shift, self.window);
+        let slot = self.slots.get_mut(i)?;
         slot.used = false;
         Some(Accepted {
             remote: slot.remote,
@@ -248,6 +303,8 @@ impl<'a> Listener<'a> {
             mss: slot.mss,
             window_scale: slot.window_scale,
             window: slot.window,
+            rcv_shift: if slot.window_scale.is_some() { shift } else { 0 },
+            rcv_window: window.min(0xffff) as u16,
         })
     }
 }

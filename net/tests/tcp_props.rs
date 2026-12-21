@@ -365,6 +365,7 @@ fn syn_flood_leaves_only_the_bounded_queue() {
         assert!(l.in_use() <= 8);
         while l.poll_transmit(u64::from(i), &mut buf).is_some() {}
     }
-    assert!(l.syn_dropped() > 4000);
+    // A full backlog of half-open slots gives up its oldest to each new SYN.
+    assert!(l.syn_dropped() + l.syn_evicted() > 4000);
     let _ = FIN;
 }

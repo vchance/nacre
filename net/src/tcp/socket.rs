@@ -58,6 +58,11 @@ pub enum Verdict {
     /// The socket was in TIME-WAIT and the segment is a new SYN, acceptable
     /// by RFC 6191; the socket is now closed. Offer the segment to a listener.
     TimeWaitReuse,
+    /// A listener's segment for a connection it has completed but the caller
+    /// has not yet accepted, and the segment carries data or a FIN: take the
+    /// connection with [`super::Listener::accept_from`] and
+    /// [`Socket::accept`], then offer this same segment to the socket.
+    AcceptFirst,
 }
 
 /// Keep-alive (RFC 9293 3.8.4): off by default.
@@ -199,15 +204,21 @@ pub struct Socket<'a> {
 
     challenge_window_start: u64,
     challenge_count: u16,
+    oow_window_start: u64,
+    oow_count: u16,
 
     error: Option<ConnectionError>,
 }
 
 impl<'a> Socket<'a> {
     /// A closed socket over `rx` and `tx`, which it owns for its life. The
-    /// receive window is at most `rx.len()` (and at most 1 GiB); at most
-    /// `tx.len()` bytes are held unacknowledged.
+    /// receive window is at most `rx.len()` and at most `tx.len()` bytes are
+    /// held unacknowledged; each ring is capped at 1 GiB (the rest of a longer
+    /// slice is not used).
     pub fn new(rx: &'a mut [u8], tx: &'a mut [u8], cfg: Config) -> Socket<'a> {
+        // Sequence arithmetic is modulo 2^32: neither ring may exceed 1 GiB.
+        let (rx, _) = rx.split_at_mut(rx.len().min(MAX_WINDOW));
+        let (tx, _) = tx.split_at_mut(tx.len().min(MAX_WINDOW));
         let none = Endpoint { addr: Ipv4Addr::UNSPECIFIED, port: 0 };
         let mut s = Socket {
             state: State::Closed,
@@ -261,6 +272,8 @@ impl<'a> Socket<'a> {
             keepalive_probe: false,
             challenge_window_start: 0,
             challenge_count: 0,
+            oow_window_start: 0,
+            oow_count: 0,
             error: None,
         };
         s.cfg.mss = s.cfg.mss.max(MIN_PEER_MSS);
@@ -356,13 +369,18 @@ impl<'a> Socket<'a> {
 
     /// Takes over a connection a listener completed. The socket must be
     /// closed, and its receive ring must hold at least the window the
-    /// listener announced.
+    /// listener announced (else `InvalidArgument`). The window scale is the
+    /// one the listener's SYN-ACK announced, whatever this socket's ring.
     pub fn accept(&mut self, now: u64, local: Endpoint, a: &Accepted) -> Result<(), Error> {
         let now = now.min(MAX_NOW);
         if self.state != State::Closed {
             return Err(Error::InvalidState);
         }
         if local.port == 0 || self.rx.capacity() == 0 || self.tx.capacity() == 0 {
+            return Err(Error::InvalidArgument);
+        }
+        // The SYN-ACK already told the peer this much window.
+        if self.rx.capacity().min(MAX_WINDOW) < usize::from(a.rcv_window) {
             return Err(Error::InvalidArgument);
         }
         self.reset_connection();
@@ -382,7 +400,7 @@ impl<'a> Socket<'a> {
             Some(s) => {
                 self.ws_ok = true;
                 self.snd_shift = s;
-                self.rcv_shift = self.want_shift;
+                self.rcv_shift = a.rcv_shift; // what the SYN-ACK announced, not our ring's own
             }
             None => {
                 self.snd_shift = 0;
@@ -578,6 +596,20 @@ impl<'a> Socket<'a> {
         }
     }
 
+    /// The ACK that answers an unacceptable segment (RFC 9293 3.10.7.4), at
+    /// most 100 a second per socket, apart from the challenge ACKs' budget, so
+    /// that spoofed segments cannot make us a source of traffic.
+    fn limited_ack(&mut self, now: u64) {
+        if now.saturating_sub(self.oow_window_start) >= 1000 {
+            self.oow_window_start = now;
+            self.oow_count = 0;
+        }
+        if self.oow_count < CHALLENGE_PER_SECOND {
+            self.oow_count += 1;
+            self.ack_now = true;
+        }
+    }
+
     fn enter_time_wait(&mut self, now: u64) {
         self.state = State::TimeWait;
         self.rexmit_at = None;
@@ -699,14 +731,6 @@ impl<'a> Socket<'a> {
             return Verdict::TimeWaitReuse;
         }
 
-        // All that can come in TIME-WAIT is the peer's FIN again: answer it and
-        // wait another round (RFC 9293 3.10.7.4).
-        if self.state == State::TimeWait && h.has(FIN) && !h.has(RST) && !h.has(SYN) {
-            self.ack_now = true;
-            self.timewait_at = Some(now.saturating_add(u64::from(self.cfg.time_wait_ms)));
-            return Verdict::Handled;
-        }
-
         // 1. Is the sequence number acceptable?
         let acceptable = if seg_len == 0 {
             if rcv_wnd == 0 { seq == self.rcv_nxt } else { seq.within(self.rcv_nxt, rcv_wnd) }
@@ -723,8 +747,24 @@ impl<'a> Socket<'a> {
         // The peer's SYN-ACK of a simultaneous open repeats the SYN we have.
         let syn_ack_of_open = self.state == State::SynReceived && h.has(SYN) && h.has(ACK) && seq == self.irs;
         if !acceptable && !syn_ack_of_open {
+            // The peer's FIN again in TIME-WAIT (our ACK of it was lost): it
+            // is the one segment that restarts the wait, and only with the
+            // exact numbers, so a spoofed FIN cannot keep the socket alive
+            // (RFC 9293 3.10.7.4).
+            if self.state == State::TimeWait
+                && h.has(FIN)
+                && !h.has(RST)
+                && !h.has(SYN)
+                && h.has(ACK)
+                && Seq(h.ack) == self.snd_max
+                && seq.plus_len(seg.payload.len()).plus(1) == self.rcv_nxt
+            {
+                self.timewait_at = Some(now.saturating_add(u64::from(self.cfg.time_wait_ms)));
+                self.limited_ack(now);
+                return Verdict::Handled;
+            }
             if !h.has(RST) {
-                self.ack_now = true;
+                self.limited_ack(now);
             }
             return Verdict::Dropped;
         }
@@ -828,6 +868,11 @@ impl<'a> Socket<'a> {
         let mss = u32::from(self.eff_mss());
         let new_wnd = u32::from(h.window) << self.snd_shift;
         let old_wnd = self.snd_wnd;
+        if old_wnd == 0 && new_wnd == 0 {
+            // The peer answers while its window is closed: it is alive, so
+            // the probes it has answered do not count towards giving up.
+            self.retries = 0;
+        }
 
         if ack.gt(self.snd_una) {
             let data_end = self.tx_head.plus_len(self.tx.len());
@@ -913,7 +958,11 @@ impl<'a> Socket<'a> {
         {
             self.dup_acks = self.dup_acks.saturating_add(1);
             if self.in_recovery {
-                self.cwnd = self.cwnd.saturating_add(mss);
+                // Inflation stands for segments that left the network: no
+                // more than what is in flight.
+                let flight = self.snd_max.minus(self.snd_una).max(0) as u32;
+                let cap = self.ssthresh.saturating_add(flight).max(self.cwnd);
+                self.cwnd = self.cwnd.saturating_add(mss).min(cap);
             } else if self.dup_acks >= 3 && self.snd_una.gt(self.recover) {
                 // Fast retransmit and fast recovery.
                 let flight = self.snd_max.minus(self.snd_una).max(0) as u32;
@@ -931,6 +980,19 @@ impl<'a> Socket<'a> {
     }
 
     fn on_data(&mut self, now: u64, seq: Seq, payload: &[u8], fin: bool) {
+        // Nothing after a FIN already seen (out of order) is data: cut it, so
+        // that `rcv_nxt` meets the FIN's number exactly.
+        let payload = match self.ooo_fin {
+            Some(f) => {
+                let room = f.minus(seq);
+                if room <= 0 {
+                    &[][..]
+                } else {
+                    payload.get(..(room as usize).min(payload.len())).unwrap_or(&[])
+                }
+            }
+            None => payload,
+        };
         let mut progressed = false;
         let mut out_of_order = false;
         if !payload.is_empty() {
@@ -1038,8 +1100,16 @@ impl<'a> Socket<'a> {
             // The probe went unanswered, or was answered with a zero window:
             // the peer is alive or this is the persist timer's business; do
             // not collapse the window, send the probe again, later.
+            // An unanswered probe counts against `max_retries` like any
+            // retransmission; `retries` is reset only when an ACK arrives
+            // (`on_ack`), so a silent peer cannot hold the connection open
+            // (RFC 9293 3.8.6.1 forbids closing only while it keeps ACKing).
+            self.retries = self.retries.saturating_add(1);
+            if self.retries > self.cfg.max_retries {
+                self.fail(ConnectionError::TimedOut);
+                return;
+            }
             self.backoff = self.backoff.saturating_add(1).min(16);
-            self.retries = 0;
             self.rexmit_now = true;
             self.arm_rexmit(now);
             return;

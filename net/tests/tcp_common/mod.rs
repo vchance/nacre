@@ -285,6 +285,14 @@ pub fn run(p: &Params) -> Result<Report, String> {
                 match l.process(now, A_ADDR, B_ADDR, &seg) {
                     Verdict::NoSuchConnection => reset(&mut rng, &mut ba, now, A_ADDR, B_ADDR, &seg, &mut buf),
                     Verdict::TimeWaitReuse => return Err("reuse on a listener".into()),
+                    Verdict::AcceptFirst => {
+                        if !b.is_active()
+                            && let Some(acc) = l.accept_from(ep_a()) {
+                                accept(&mut b, now, &acc)?;
+                                b_open = true;
+                                b.process(now, A_ADDR, B_ADDR, &seg);
+                            }
+                    }
                     _ => {}
                 }
             }

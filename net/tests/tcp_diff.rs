@@ -169,13 +169,19 @@ fn run_logged(c: &Case, log: &mut Vec<String>) -> Result<(usize, usize), String>
                 continue;
             }
             let dispatch_to_socket = ours.is_active() && ip.payload.len() >= 4 && u16::from_be_bytes([ip.payload[0], ip.payload[1]]) == their_port;
-            let v = if dispatch_to_socket {
+            let mut v = if dispatch_to_socket {
                 ours.process(now, ip.repr.src, ip.repr.dst, ip.payload)
             } else if c.ours_is_client {
                 Verdict::NoSuchConnection
             } else {
                 listener.process(now, ip.repr.src, ip.repr.dst, ip.payload)
             };
+            if v == Verdict::AcceptFirst
+                && let Some(acc) = listener.accept_from(tcp::Endpoint { addr: ip.repr.src, port: their_port }) {
+                    ours.accept(now, tcp::Endpoint { addr: our_addr, port: our_port }, &acc).map_err(|e| e.to_string())?;
+                    our_open = true;
+                    v = ours.process(now, ip.repr.src, ip.repr.dst, ip.payload);
+                }
             if v == Verdict::NoSuchConnection
                 && let Some(n) = tcp::reply_reset(ip.repr.src, ip.repr.dst, ip.payload, &mut buf) {
                     let p = wrap(ip.repr.dst, ip.repr.src, &mut ids, &buf[..n]);
