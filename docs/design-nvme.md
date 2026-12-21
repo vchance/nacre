@@ -5,7 +5,7 @@ section 9: check the hardware before kernel work for the laptop; allow root
 ports without ACS as one group, one hand-out a boot; real writes first on a
 second SSD with the internal disk read-only; Nacre zeroes a new partition once,
 inside the gate; the write gate is a build-time constant. Stages N1, N2 and N3
-(K1, K2) are built (section 11), and so is N5 (section 13); K3 is not, and nothing has run on the
+(K1, K2) are built (section 11), and so is N5 (section 14); K3 is not, and nothing has run on the
 laptop with K1.
 
 Written 2026-12-20 against `e8aa0fe`
