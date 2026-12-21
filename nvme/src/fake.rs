@@ -21,6 +21,10 @@ pub struct Fake {
     pub never_ready: bool,
     pub fatal_on_enable: bool,
     pub silent: bool,
+    /// The drive never reports a shutdown done.
+    pub shutdown_stuck: bool,
+    /// `CC` as last written, shutdown notification and all.
+    pub shutdowns: u32,
     pub status: u16,
     pub admin_opcodes: Vec<u8>,
     /// Opcode, LBA and block count of each I/O command.
@@ -58,6 +62,8 @@ impl Fake {
             never_ready: false,
             fatal_on_enable: false,
             silent: false,
+            shutdown_stuck: false,
+            shutdowns: 0,
             status: 0,
             admin_opcodes: Vec::new(),
             io: Vec::new(),
@@ -155,6 +161,12 @@ impl Hw for Fake {
             0x14 => {
                 let was = self.cc & 1;
                 self.cc = value;
+                if value >> 14 & 3 == 1 {
+                    self.shutdowns += 1;
+                    if !self.shutdown_stuck {
+                        self.csts = self.csts & !(3 << 2) | 2 << 2;
+                    }
+                }
                 if was == 0 && value & 1 == 1 {
                     if self.fatal_on_enable {
                         self.csts = 2;

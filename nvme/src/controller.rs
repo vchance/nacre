@@ -24,6 +24,11 @@ const DATA: usize = 5 * PAGE;
 const DEPTH: u16 = 16;
 /// How long one command may take.
 const PATIENCE_NS: u64 = 5_000_000_000;
+/// How long a Flush may take: a drive with a large volatile cache may need
+/// longer than any other command.
+pub const FLUSH_PATIENCE_NS: u64 = 30_000_000_000;
+/// How long the drive may take to finish a shutdown (`CSTS.SHST`).
+pub const SHUTDOWN_PATIENCE_NS: u64 = 10_000_000_000;
 /// The largest transfer of the block protocol.
 const MOST: u64 = 2 << 20;
 
@@ -38,6 +43,11 @@ mod reg {
 }
 
 const CC_EN: u32 = 1;
+/// `CC.SHN` = 01b: a normal shutdown.
+const CC_SHN_NORMAL: u32 = 1 << 14;
+/// `CSTS.SHST`, bits 3:2; 10b is shutdown processing complete.
+const SHST_MASK: u32 = 3 << 2;
+const SHST_COMPLETE: u32 = 2 << 2;
 /// 64-byte submission and 16-byte completion entries.
 const CC_SIZES: u32 = 6 << 16 | 4 << 20;
 const RDY: u32 = 1;
@@ -309,12 +319,13 @@ impl<H: Hw> Controller<H> {
 
     fn admin_command(&mut self, entry: AdminEntry) -> Result<(), Error> {
         let permitted = permit(Submission::Admin(&entry), &self.context());
-        self.submit(true, permitted, |cid| entry.bytes(cid))
+        self.submit(true, permitted, PATIENCE_NS, |cid| entry.bytes(cid))
     }
 
     fn io_command(&mut self, entry: IoEntry) -> Result<(), Error> {
         let permitted = permit(Submission::Io(&entry), &self.context());
-        self.submit(false, permitted, |cid| entry.bytes(cid))
+        let patience = if entry.opcode() == crate::cmd::io::FLUSH { FLUSH_PATIENCE_NS } else { PATIENCE_NS };
+        self.submit(false, permitted, patience, |cid| entry.bytes(cid))
     }
 
     fn context(&self) -> Context<'_> {
@@ -327,7 +338,7 @@ impl<H: Hw> Controller<H> {
 
     /// The one place a submission queue is written. `permitted` is the gate's
     /// answer for the entry `bytes` makes.
-    fn submit(&mut self, admin: bool, permitted: bool, bytes: impl FnOnce(u16) -> [u8; 64]) -> Result<(), Error> {
+    fn submit(&mut self, admin: bool, permitted: bool, patience: u64, bytes: impl FnOnce(u16) -> [u8; 64]) -> Result<(), Error> {
         if self.gone {
             return Err(Error::Gone);
         }
@@ -345,7 +356,7 @@ impl<H: Hw> Controller<H> {
         self.hw.write32(self.doorbell(number, false), u32::from(tail));
 
         let at = cq + usize::from(head) * 16;
-        let deadline = self.hw.now().saturating_add(PATIENCE_NS);
+        let deadline = self.hw.now().saturating_add(patience);
         let mut turn = 0;
         let done = loop {
             let mut entry = [0u8; 16];
@@ -447,7 +458,47 @@ impl<H: Hw> Controller<H> {
         self.io_command(IoEntry::flush(drive.nsid))
     }
 
+    /// Gives up the write gate: no Write is admitted from here on, whatever
+    /// the build names. The driver does this when the drive's partition table
+    /// does not agree with the window ([`crate::guard`]).
+    pub fn withdraw_gate(&mut self) {
+        self.gate = None;
+    }
+
+    /// Whether this controller can still write at all: it holds a gate.
+    pub fn has_gate(&self) -> bool {
+        self.gate.is_some()
+    }
+
+    /// Ends the session the way a drive wants it ended: flushes, asks for a
+    /// normal shutdown (`CC.SHN` = 01b) and waits for it to be reported done
+    /// (`CSTS.SHST` = 10b). After this, power may be removed. No command is
+    /// sent afterwards.
+    pub fn shutdown(&mut self) -> Result<(), Error> {
+        self.flush()?;
+        let config = self.hw.read32(reg::CC);
+        self.hw.write32(reg::CC, (config & !(3 << 14)) | CC_SHN_NORMAL);
+        let deadline = self.hw.now().saturating_add(SHUTDOWN_PATIENCE_NS);
+        let mut turn = 0;
+        loop {
+            let status = self.hw.read32(reg::CSTS);
+            if status == u32::MAX {
+                return Err(self.retire(Error::Unusable("its registers read all ones")));
+            }
+            if status & SHST_MASK == SHST_COMPLETE {
+                self.gone = true;
+                return Ok(());
+            }
+            if self.hw.now() >= deadline {
+                return Err(self.retire(Error::Timeout));
+            }
+            self.hw.idle(deadline, turn);
+            turn += 1;
+        }
+    }
+
     /// The machine, for a test to look at.
+    #[cfg(test)]
     pub fn hw(&mut self) -> &mut H {
         &mut self.hw
     }
@@ -564,6 +615,58 @@ mod tests {
         c.hw().io.clear();
         assert_eq!(c.write(100, 512, BUFFER), Err(Error::Refused));
         assert!(c.hw().io.is_empty());
+    }
+
+    #[test]
+    fn a_withdrawn_gate_admits_no_write() {
+        let (mut c, _) = start(Fake::new(), Some(gate())).unwrap();
+        assert!(c.has_gate());
+        c.withdraw_gate();
+        assert!(!c.has_gate());
+        c.hw().io.clear();
+        #[cfg(feature = "write")]
+        assert_eq!(c.write(100, 512, BUFFER), Err(Error::Refused));
+        // Reads and Flush still go.
+        c.read(100, 512, BUFFER).unwrap();
+        c.flush().unwrap();
+        assert_eq!(c.hw().io, [(2, 100, 1), (0, 0, 1)]);
+    }
+
+    #[test]
+    fn a_flush_gets_thirty_seconds_and_a_read_five() {
+        let (mut c, _) = start(Fake::new(), None).unwrap();
+        c.hw().silent = true;
+        let from = c.hw().now();
+        assert_eq!(c.flush(), Err(Error::Timeout));
+        let waited = c.hw().now() - from;
+        assert!((FLUSH_PATIENCE_NS..FLUSH_PATIENCE_NS + 2_000_000_000).contains(&waited), "{waited}");
+        let (mut c, _) = start(Fake::new(), None).unwrap();
+        c.hw().silent = true;
+        let from = c.hw().now();
+        assert_eq!(c.read(0, 512, BUFFER), Err(Error::Timeout));
+        let waited = c.hw().now() - from;
+        assert!((PATIENCE_NS..PATIENCE_NS + 2_000_000_000).contains(&waited), "{waited}");
+    }
+
+    #[test]
+    fn a_shutdown_flushes_notifies_and_waits_for_the_drive() {
+        let (mut c, _) = start(Fake::new(), None).unwrap();
+        c.hw().io.clear();
+        c.shutdown().unwrap();
+        // The Flush, then CC.SHN = 01b, and nothing after.
+        assert_eq!(c.hw().io, [(0, 0, 1)]);
+        assert_eq!(c.hw().shutdowns, 1);
+        assert_eq!(c.hw().csts >> 2 & 3, 2);
+        assert_eq!(c.read(0, 512, BUFFER), Err(Error::Gone));
+        // A drive that never says so.
+        let (mut c, _) = start(Fake::new(), None).unwrap();
+        c.hw().shutdown_stuck = true;
+        assert_eq!(c.shutdown(), Err(Error::Timeout));
+        // A flush that fails: no shutdown is asked for, and it is reported.
+        let (mut c, _) = start(Fake::new(), None).unwrap();
+        c.hw().status = 0x281;
+        assert_eq!(c.shutdown(), Err(Error::Status(0x281)));
+        assert_eq!(c.hw().shutdowns, 0);
     }
 
     /// Nothing but Identify was sent, nothing at all to the I/O queue, and the

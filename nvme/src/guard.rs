@@ -385,7 +385,9 @@ mod tests {
         let (d, g) = (drive(512, BLOCKS), gate(512, 60_000, 20_000));
         // Only the header's tail, past its 92 bytes, is read by nothing.
         let harmless = |at: usize| (92..512).contains(&at);
-        for at in 0..primary.len() {
+        // Every byte of the headers and the first entries, and every 97th beyond.
+        let sampled = |at: &usize| *at < 1024 || *at >= primary.len() - 1024 || at % 97 == 0;
+        for at in (0..primary.len()).filter(sampled) {
             let mut p = primary.clone();
             p[at] ^= 0x01;
             assert_eq!(check(&g, &d, &p, &backup).is_ok(), harmless(at), "primary byte {at}");

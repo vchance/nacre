@@ -523,6 +523,85 @@ mod tests {
         }
     }
 
+    /// The property the gate exists for, over entries made of random words
+    /// (small values, single bits and full words mixed, so that every field is
+    /// reached), random drives and random gates: whatever is permitted is, on
+    /// the admin queue, one of four opcodes, and on an I/O queue Read, Flush
+    /// or, in the write build, a Write that the gate names the drive for and
+    /// whose every block is inside the window and the drive.
+    #[test]
+    fn whatever_is_permitted_is_a_read_a_flush_or_a_gated_write() {
+        let mut x = 0x1234_5678_9abc_def1u64;
+        let mut next = || {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x
+        };
+        let word = |n: &mut dyn FnMut() -> u64| -> u32 {
+            match n() % 6 {
+                0 => 0,
+                1 => 1,
+                2 => (n() % 16) as u32,
+                3 => 1 << (n() % 32),
+                4 => (n() % 3000) as u32,
+                _ => n() as u32,
+            }
+        };
+        let (mut writes, mut reads, mut flushes) = (0u32, 0u32, 0u32);
+        for _ in 0..3_000_000 {
+            let drive = Drive {
+                serial: if next() % 8 == 0 { *b"S2                  " } else { SERIAL },
+                nsid: [1, 1, 1, 2, 0, u32::MAX][(next() % 6) as usize],
+                block_bytes: if next() % 8 == 0 { 4096 } else { 512 },
+                blocks: [10_000, 1100, 1099, 5000][(next() % 4) as usize],
+            };
+            let gate = Gate {
+                first: [1000, 34, 0, u64::MAX - 5][(next() % 4) as usize],
+                count: [100, 1, 0, 50, u64::MAX][(next() % 5) as usize],
+                ..GATE
+            };
+            let context = Context { gate: if next() % 6 == 0 { None } else { Some(&gate) }, drive: Some(&drive) };
+            let mut e = IoEntry::new([0, 1, 2, (next() % 256) as u8][(next() % 4) as usize], [1, 1, 2, 0][(next() % 4) as usize]);
+            for i in 2..16 {
+                if next() % 3 == 0 {
+                    e.words[i] = word(&mut next);
+                }
+            }
+            e.words[10] = [1000, 1050, 999, 1099, 1100, 0, word(&mut next)][(next() % 7) as usize];
+            e.words[12] = [0, 7, 99, 100, 0x8000_0000, 0x4000_0000, word(&mut next)][(next() % 7) as usize];
+            if allows(&e, &context) {
+                let lba = u64::from(e.words[10]) | u64::from(e.words[11]) << 32;
+                let count = u64::from(e.words[12]) + 1;
+                match e.opcode() {
+                    io::FLUSH => flushes += 1,
+                    io::READ => {
+                        reads += 1;
+                        assert!(lba + count <= drive.blocks, "{e:?}");
+                    }
+                    0x01 => {
+                        writes += 1;
+                        assert!(cfg!(feature = "write"), "{e:?}");
+                        assert!(gate.matches(&drive) && gate.covers(lba, count), "{e:?} {gate:?} {drive:?}");
+                        assert!(lba + count <= drive.blocks && e.words[1] == drive.nsid, "{e:?}");
+                        assert!(e.words[12] >> 16 == 0 && zero(&e.words[13..16]), "{e:?}");
+                    }
+                    other => panic!("opcode {other:#x} permitted: {e:?}"),
+                }
+            }
+            // The admin queue, the same entry as an admin command.
+            let a = AdminEntry { words: e.words };
+            if permit(Submission::Admin(&a), &context) {
+                assert!(
+                    [admin::IDENTIFY, admin::SET_FEATURES, admin::CREATE_CQ, admin::CREATE_SQ].contains(&a.opcode()),
+                    "{a:?}"
+                );
+            }
+        }
+        assert!(reads > 100 && flushes > 100, "the generator reached too little: {reads} {flushes}");
+        assert!(!cfg!(feature = "write") || writes > 100, "the generator wrote too little: {writes}");
+    }
+
     #[test]
     fn the_gate_from_strings() {
         let s = |t| Some(t);
