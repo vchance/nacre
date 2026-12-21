@@ -5,7 +5,7 @@ section 9: check the hardware before kernel work for the laptop; allow root
 ports without ACS as one group, one hand-out a boot; real writes first on a
 second SSD with the internal disk read-only; Nacre zeroes a new partition once,
 inside the gate; the write gate is a build-time constant. Stages N1, N2 and N3
-(K1, K2) are built (section 11); K3 and N5 are not, and nothing has run on the
+(K1, K2) are built (section 11), and so is N5 (section 13); K3 is not, and nothing has run on the
 laptop with K1.
 
 Written 2026-12-20 against `e8aa0fe`
@@ -483,3 +483,28 @@ ACS settings and forwards; that its unit 2 confines the drive's requests on
 bus 05 (and refuses a request outside the window); that the drive's MSI-X
 message arrives through unit 2's interrupt table; that 00:1d.0's ACS Source
 Validation stops a forged requester ID; the unit's real invalidation timing.
+
+## 13. As built (N5)
+
+The read-only report stick (`docs/laptop-measurements.md`, "The NVMe report
+stick"): `scripts/laptop-stick.py --nvme-report`, kernel feature `nvme-report`
+(`kernel/src/arch/x86_64/nvmereport.rs`), the `nvme` program with argument 2,
+the text and the hash in `nvme/src/report.rs`. Differences from the table in
+section 8:
+
+- It is not the `block` kernel with `store`: the image holds `nvme` and a
+  marker, and the root task starts the driver alone. `store`, `bound`, `files`
+  and `esp` each try writes (refused ones too) and read more than LBA 0 to 33.
+- The driver is not a server in this mode: it reads 34 blocks itself, hashes
+  them, prints `nvr:` lines, and disables the controller. The kernel keeps
+  those lines (and its own `pci`/`iommu` lines) as they pass the console, saves
+  them in the firmware's variables (`varstore.rs`, taken out of the measuring
+  stick's `store.rs`) and writes them at the next boot, as the measuring stick
+  does.
+- The write build is excluded three ways: the stick script's features and
+  environment, a `compile_error!`, and a check of the built image for the
+  driver's `driver build:` line (`check_read_only`).
+- Tests: host tests in `nvme/src/report.rs` and `gate.rs`; the three QEMU runs
+  of `scripts/test-laptop-stick.py --nvme-report`; the CI job `nvme-report`.
+  Unproven: a failure in the middle of a run (nothing injects one), a 4 KiB
+  drive under QEMU, and everything on the laptop.

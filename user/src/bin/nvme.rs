@@ -10,6 +10,7 @@
 #![no_main]
 
 use nacre_blk::{Info, Mark, ID_BYTES};
+use nacre_nvme::report::{self, Budget, Capabilities, Sha256, Version};
 use nacre_nvme::{disable, gate, Controller, Error, Hw, PAGE, QUEUE_PAGES};
 use user::blockserve::{serve, Buffers, Device, Outcome};
 use user::{
@@ -36,11 +37,19 @@ const CLIENT_IOVA: u64 = 0x2000_0000;
 /// Base class 01, subclass 08, interface 02: NVM Express.
 const CLASS: u32 = 0x01_0802;
 
-fn main(_argument: usize) {
+/// The argument of the read-only report stick (`docs/laptop-measurements.md`):
+/// not a server, only the report.
+const REPORT: usize = 2;
+
+fn main(argument: usize) {
     // The mark bits copied below are `abi::dma::quality`.
     const _: () = assert!(abi::dma::quality::CONFINED == 1);
     slots::reserve(CONTROL);
     slots::reserve(CLIENTS);
+    if argument == REPORT {
+        read_only_report();
+        return;
+    }
     match run() {
         Ok(()) => println!("nvme: stopped"),
         Err(what) => println!("nvme: {what}"),
@@ -48,6 +57,7 @@ fn main(_argument: usize) {
 }
 
 /// The registers and the queue memory, mapped.
+#[derive(Clone, Copy)]
 struct Machine {
     registers: usize,
     /// How much of BAR0 is mapped.
@@ -298,5 +308,194 @@ fn text(bytes: &[u8]) -> &str {
         text.trim()
     } else {
         "?"
+    }
+}
+
+/// What this binary can do to the drive, said in the report and found in the
+/// binary by `scripts/laptop-stick.py`, which refuses a stick without the
+/// first or with the second.
+const BUILD: &str = if gate::WRITE_BUILD {
+    "driver build: write (a Write command exists in this build)"
+} else {
+    "driver build: read-only (no Write command exists in this build)"
+};
+
+/// The DMA buffer of the report: at most this much is read at once.
+const REPORT_PAGES: usize = 16;
+
+/// The report stick's whole run (`docs/design-nvme.md` N5). Every line starts
+/// with `nvr:`, which the kernel keeps for the file. The drive is only
+/// identified and read: LBA 0 to 33, in the budget `report::BLOCK_CAP` names,
+/// and the controller is disabled again at the end, whatever happened.
+fn read_only_report() {
+    println!("nvr: nacre NVMe read-only report");
+    println!("nvr: {BUILD}");
+    println!(
+        "nvr: reads: Identify, queue creation and Read of LBA 0 to {} (at most {} logical blocks in all), \
+         no Flush, no Write, no other LBA",
+        report::BLOCK_CAP - 1,
+        report::BLOCK_CAP
+    );
+    let mut touched = false;
+    match report_steps(&mut touched) {
+        Ok(()) => println!("nvr: status: complete"),
+        Err(why) if !touched => println!("nvr: status: nothing written: {why}; the drive was not touched"),
+        Err(why) => println!("nvr: status: STOPPED: {why}"),
+    }
+    println!("nvr: end");
+}
+
+fn report_steps(touched: &mut bool) -> Result<(), &'static str> {
+    let (index, address, quality) = find().map_err(|_| "no NVMe function was handed to this program")?;
+    println!(
+        "nvr: function: pci {:04x}:{:02x}:{:02x}.{}, mark {quality:#x}",
+        address >> 16,
+        address >> 8 & 0xff,
+        address >> 3 & 0x1f,
+        address & 7
+    );
+    if quality & abi::dma::quality::TRUSTED != 0 || quality & abi::dma::quality::CONFINED == 0 {
+        return Err("the function would not be confined");
+    }
+    let (function, claimed) = pci_claim(CONTROL, address).map_err(|_| "the function could not be claimed")?;
+    if claimed & abi::dma::quality::CONFINED == 0 || claimed & abi::dma::quality::TRUSTED != 0 {
+        return Err("the mark changed at the claim");
+    }
+    let (base, pages) = pci_info(CONTROL, index, 0)
+        .map_err(|_| "no device control")?
+        .ok_or("the function is gone")?
+        .bar;
+    let length = pages.checked_mul(PAGE).filter(|&n| n != 0 && n <= BAR_MOST).ok_or("BAR0 was not measured or is too large")?;
+    let bar = device_memory(CONTROL, base, pages).map_err(|_| "BAR0 could not be taken")?;
+    map(bar, BAR_AT).map_err(|_| "BAR0 could not be mapped")?;
+    let never = create_notification(BUDGET).map_err(|_| "no notification")?;
+    let machine = Machine { registers: BAR_AT, length, interrupt: None, never };
+    let mut copy = machine;
+    // From the first register access on, whatever happens ends with the
+    // controller disabled.
+    *touched = true;
+    let result = steps_on(machine, function);
+    let say = |text: &str| println!("nvr: controller reset: {text}");
+    match disable(&mut copy) {
+        Ok(_) => say("done: CC.EN cleared and CSTS.RDY dropped"),
+        Err(why) => {
+            say("FAILED");
+            println!("nvr: the reset did not finish: {}", describe(why));
+        }
+    }
+    result
+}
+
+fn steps_on(mut machine: Machine, function: u64) -> Result<(), &'static str> {
+    let version = machine.read32(0x08);
+    let cap = u64::from(machine.read32(0x00)) | u64::from(machine.read32(0x04)) << 32;
+    println!("nvr: controller version {} (VS {version:#010x})", Version(version));
+    println!("nvr: {}", Capabilities(cap));
+    let cold = disable(&mut machine).map_err(describe)?;
+    let memory = allocate(QUEUE_PAGES).map_err(|_| "no memory for the queues")?;
+    map(memory, QUEUE_AT).map_err(|_| "the queues could not be mapped")?;
+    let buffer = allocate(REPORT_PAGES).map_err(|_| "no memory for the blocks")?;
+    map(buffer, CLIENT_AT).map_err(|_| "the buffer could not be mapped")?;
+    let space = dma_create(BUDGET).map_err(|_| "no DMA space")?;
+    dma_attach(space, function).map_err(|_| "the DMA space could not be attached")?;
+    dma_map(space, memory, QUEUE_IOVA, true).map_err(|_| "the queues could not be mapped for the device")?;
+    dma_map(space, buffer, CLIENT_IOVA, true).map_err(|_| "the buffer could not be mapped for the device")?;
+    // The gate is the read-only one whatever this binary was built as.
+    let (mut controller, namespace) = Controller::start(machine, cold, QUEUE_IOVA, None).map_err(describe)?;
+    let (data, drive) = (namespace.controller, namespace.drive);
+    let mut line = String16::new();
+    let _ = report::field(&data.model, &mut line);
+    println!("nvr: model: {}", line.as_str());
+    line.clear();
+    let _ = report::field(&drive.serial, &mut line);
+    println!("nvr: serial number: {}", line.as_str());
+    line.clear();
+    let _ = report::field(&data.firmware, &mut line);
+    println!("nvr: firmware: {}", line.as_str());
+    println!(
+        "nvr: controller: {} namespaces, volatile write cache {}, largest transfer {} KiB",
+        data.namespaces,
+        if data.volatile_cache { "yes" } else { "no" },
+        namespace.max_transfer / 1024
+    );
+    println!(
+        "nvr: namespace {}: {} blocks of {} bytes, {} MiB",
+        drive.nsid,
+        drive.blocks,
+        drive.block_bytes,
+        u128::from(drive.blocks) * u128::from(drive.block_bytes) >> 20
+    );
+
+    let block = u64::from(drive.block_bytes);
+    let room = (REPORT_PAGES * PAGE) as u64;
+    let (mut budget, mut hash, mut lba, mut described) = (Budget::new(), Sha256::new(), 0u64, false);
+    while lba < report::BLOCK_CAP.min(drive.blocks) {
+        let count = report::chunk_blocks(lba, drive.block_bytes, room, room).min(drive.blocks - lba);
+        if count == 0 || !budget.take(count) {
+            return Err("the read cap was reached before the blocks were");
+        }
+        controller
+            .read(lba, count * block, CLIENT_IOVA)
+            .map_err(|why| match why {
+                Error::Status(_) => "the drive failed a read",
+                other => describe(other),
+            })?;
+        let bytes = in_buffer((count * block) as usize);
+        hash.update(bytes);
+        if !described {
+            // The first read holds the MBR, the header and the entries.
+            described = true;
+            let found = report::describe(bytes, drive.block_bytes, drive.blocks, &mut |a| println!("nvr: {a}"));
+            println!("nvr: found: mbr {}, gpt {}, {} partitions", found.mbr, found.gpt, found.partitions);
+        }
+        lba += count;
+    }
+    println!(
+        "nvr: sha256 of LBA 0 to {} ({} blocks, {} bytes): {}",
+        lba.saturating_sub(1),
+        lba,
+        lba * block,
+        report::Hex(&hash.finish())
+    );
+    println!("nvr: blocks read: {} of at most {}", budget.used(), report::BLOCK_CAP);
+    Ok(())
+}
+
+/// What the device wrote at the start of the report buffer.
+fn in_buffer(length: usize) -> &'static [u8] {
+    assert!(length <= REPORT_PAGES * PAGE);
+    core::sync::atomic::fence(core::sync::atomic::Ordering::Acquire);
+    // SAFETY: `CLIENT_AT` holds `REPORT_PAGES` pages mapped for this program
+    // for as long as it runs, and the read that filled them has completed:
+    // the device writes nothing until another command is sent.
+    unsafe { core::slice::from_raw_parts(CLIENT_AT as *const u8, length) }
+}
+
+/// A line of Identify text, which is at most 40 bytes.
+struct String16 {
+    bytes: [u8; 48],
+    length: usize,
+}
+
+impl String16 {
+    fn new() -> Self {
+        String16 { bytes: [0; 48], length: 0 }
+    }
+
+    fn clear(&mut self) {
+        self.length = 0;
+    }
+
+    fn as_str(&self) -> &str {
+        core::str::from_utf8(&self.bytes[..self.length]).unwrap_or("?")
+    }
+}
+
+impl core::fmt::Write for String16 {
+    fn write_str(&mut self, s: &str) -> core::fmt::Result {
+        let end = self.length + s.len();
+        self.bytes.get_mut(self.length..end).ok_or(core::fmt::Error)?.copy_from_slice(s.as_bytes());
+        self.length = end;
+        Ok(())
     }
 }

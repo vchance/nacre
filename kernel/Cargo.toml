@@ -37,6 +37,13 @@ nvme-write = ["block"]
 # (docs/design-nvme.md section 7). It claims no device and boots no further.
 hw-report = []
 
+# The read-only report of an NVMe drive (docs/design-nvme.md N5,
+# docs/laptop-measurements.md): the `nvme` driver in its report mode and no
+# other program, the read-only build only. The report goes to the USB stick
+# the kernel was loaded from, at the next boot, while the firmware still runs
+# the machine. Never with `nvme-write`.
+nvme-report = []
+
 [[bin]]
 name = "kernel"
 path = "src/main.rs"
