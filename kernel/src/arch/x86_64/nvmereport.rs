@@ -26,8 +26,8 @@ use super::{screen, timer, usbfile, varstore};
 use crate::arch::Console;
 use crate::raw_cell::RawCell;
 
-#[cfg(feature = "nvme-write")]
-compile_error!("the NVMe report stick is the read-only build: not with nvme-write");
+#[cfg(any(feature = "nvme-write", feature = "nvme-zero"))]
+compile_error!("the NVMe report stick is the read-only build: not with nvme-write or nvme-zero");
 
 const REV: &str = match option_env!("NACRE_NVME_REPORT_REV") {
     Some(rev) => rev,
@@ -182,7 +182,7 @@ fn compose(out: &mut Text<'_>) -> Result<bool, fmt::Error> {
     writeln!(out, "nacre NVMe read-only report, revision {REV}")?;
     writeln!(
         out,
-        "read-only: Identify, queue creation and Read of LBA 0 to 33 only; no Write, no Flush, no other command was sent to the drive."
+        "read-only: Identify, queue creation and Read (LBA 0 to 33, the backup GPT, the blocks on each side of a Nacre partition, a recovery partition) only; no Write, no Flush, no other command was sent to the drive."
     )?;
     writeln!(out, "the one thing written is this file, on the USB stick the kernel was loaded from.\n")?;
     writeln!(out, "== the kernel's lines about PCI functions and the IOMMU ==")?;

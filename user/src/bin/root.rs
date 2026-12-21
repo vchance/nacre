@@ -964,6 +964,21 @@ const LONGEST_PAUSE: u64 = 100_000_000;
 /// Starts the driver, the storage manager, the EFI updater, and the file
 /// service on the data partition.
 fn virtio(boot: &Boot) -> Result<(), &'static str> {
+    // The NVMe driver's endpoint, until the drive has been shut down: when
+    // something fails on the way, the drive is still shut down before this
+    // returns, so that a failed run does not end with power cut at a drive
+    // with a volatile cache full.
+    let mut asked = None;
+    let result = virtio_steps(boot, &mut asked);
+    if let Some(endpoint) = asked
+        && result.is_err()
+    {
+        let _ = nvme_shutdown(endpoint);
+    }
+    result
+}
+
+fn virtio_steps(boot: &Boot, asked: &mut Option<u64>) -> Result<(), &'static str> {
     use user::files::wiring;
     // The NVMe driver instead, where there is a function it may have
     // (docs/design-nvme.md). The EFI partition of such a disk is another
@@ -981,6 +996,9 @@ fn virtio(boot: &Boot) -> Result<(), &'static str> {
     // with any margin.
     let block = start_on(boot, name, 0, &driver, PAGES, DEEP_STACK_PAGES, &mut |_| {})
         .ok_or("the disk driver did not start")?;
+    if nvme {
+        *asked = Some(driver_ep);
+    }
     // Reading the disk and validating GPT can outlast a client's first
     // request deadline. Start those clocks only when store can receive.
     let partitions = create_notification(BUDGET).map_err(|_| "no storage readiness notification")?;
@@ -1073,7 +1091,15 @@ fn virtio(boot: &Boot) -> Result<(), &'static str> {
         domain_end(files).map_err(|_| "the file service did not end")?;
         again = Some([files, reread, range]);
     }
-    domain_end(block).map_err(|_| "virtio-blk did not end")?;
+    // An NVMe driver that can write ends the way a drive wants to be ended:
+    // flushed and shut down, so that power may be removed. It then ends by
+    // itself; one with nothing to shut down is ended here, as the other
+    // driver is.
+    let shut = nvme && nvme_shutdown(driver_ep).is_ok();
+    *asked = None;
+    if !shut {
+        domain_end(block).map_err(|_| "virtio-blk did not end")?;
+    }
     wait_ended(block, "virtio-blk did not end")?;
     for held in [note, files, store, block, bound, driver_ep, client_ep, files_ep, esp_cap, data_cap, grants, bound_cap, ready, go]
         .into_iter()
@@ -1096,6 +1122,31 @@ fn nvme_report(boot: &Boot) -> Result<(), &'static str> {
     // A controller that does not answer is waited for twice by the driver, at
     // most about two minutes each.
     wait_ended_for(report, "the NVMe report did not end", 6 * VIRTIO_PATIENCE)
+}
+
+/// The NVMe zeroing stick (`docs/design-nvme.md` section 15): the driver
+/// alone, in its zero mode. No storage manager, no file service, no client.
+fn nvme_zero(boot: &Boot) -> Result<(), &'static str> {
+    let unused = create_endpoint(BUDGET).map_err(|_| "could not make an endpoint")?;
+    let driver = [give(CONTROL_SLOT as u64, 0, CONTROL, 0), give(unused, 1, RECEIVE, 0)];
+    let zero = start_on(boot, "nvme", 3, &driver, PAGES, DEEP_STACK_PAGES, &mut |_| {})
+        .ok_or("the NVMe driver did not start")?;
+    // Zeroing a window of tens of GiB, reading it back, and a drive's shutdown.
+    wait_ended_for(zero, "the NVMe zeroing did not end", 3600 * 1_000_000_000)
+}
+
+/// Asks the NVMe driver to flush and shut its drive down, and waits for the
+/// answer. A driver with nothing to shut down says so and goes on. `Ok` when
+/// the driver took the request and has ended its session loop.
+fn nvme_shutdown(driver_ep: u64) -> Result<(), &'static str> {
+    let sender = derive(driver_ep, SEND, nacre_blk::SHUTDOWN_BADGE).map_err(|_| "no capability to ask the driver to shut down")?;
+    let message = Message::new(nacre_blk::op::SHUTDOWN, [0; 4]);
+    let answer = call(sender, &message, 0, clock().saturating_add(VIRTIO_PATIENCE));
+    let _ = delete(sender);
+    match answer {
+        Ok(answer) if answer.label == nacre_blk::answer::OK => Ok(()),
+        _ => Err("the driver did not shut its drive down"),
+    }
 }
 
 /// Whether there is an NVMe function (class 01 08 02) a driver may claim
@@ -1173,6 +1224,13 @@ fn main(_: usize) {
     if !boot.image("scale").is_empty() {
         if let Err(what) = scale(&boot) {
             println!("root: WRONG, scale: {what}");
+        }
+        return;
+    }
+    // The NVMe zeroing stick carries the driver and this marker alone.
+    if !boot.image("zero").is_empty() {
+        if let Err(what) = nvme_zero(&boot) {
+            println!("nvz: STOPPED: {what}");
         }
         return;
     }

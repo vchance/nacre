@@ -37,7 +37,16 @@ pub mod op {
     /// (). The storage manager moves the caller's partition range to the
     /// caller. The driver answers [`super::answer::UNSUPPORTED`].
     pub const HANDOFF: u32 = 9;
+    /// (). Only on the endpoint badged [`super::SHUTDOWN_BADGE`]: the driver
+    /// flushes, shuts its drive down cleanly and ends its session loop. A
+    /// driver that has nothing to shut down answers
+    /// [`super::answer::UNSUPPORTED`] and goes on.
+    pub const SHUTDOWN: u32 = 10;
 }
+
+/// The badge of the one capability to the driver that may send
+/// [`op::SHUTDOWN`]: the root task's.
+pub const SHUTDOWN_BADGE: u64 = 0x5348_5554;
 
 /// What an answer's label says. A medium error also names the block in word 0.
 pub mod answer {

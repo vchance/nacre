@@ -53,10 +53,17 @@ fn build_programs(arch: &str, dir: &std::path::Path) {
     // A separate target directory, so the outer build's lock is not needed.
     // The NVMe write build (docs/design-nvme.md section 5.2).
     let write = env::var_os("CARGO_FEATURE_NVME_WRITE").is_some();
+    let zero = env::var_os("CARGO_FEATURE_NVME_ZERO").is_some();
     for name in ["SERIAL", "NSID", "BLOCK", "FIRST", "COUNT"] {
         println!("cargo:rerun-if-env-changed=NACRE_NVME_{name}");
     }
-    let features: &[&str] = if write { &["--features", "nvme-write"] } else { &[] };
+    // The zeroing stick's driver includes the write build's; the serving
+    // stick's has neither the zero mode nor its text.
+    let features: &[&str] = match (zero, write) {
+        (true, _) => &["--features", "nvme-zero"],
+        (false, true) => &["--features", "nvme-write"],
+        (false, false) => &[],
+    };
     let status = Command::new(env::var("CARGO").unwrap())
         .current_dir(root)
         .args(["build"])

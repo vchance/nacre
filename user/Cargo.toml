@@ -23,6 +23,9 @@ ring = { path = "../ring" }
 # The `nvme` driver can write, inside the window its build names
 # (docs/design-nvme.md section 5.2). The kernel's `nvme-write` turns it on.
 nvme-write = ["nacre-nvme/write"]
+# The zeroing stick's driver: the write build, and the program that zeroes the
+# window once (docs/design-nvme.md section 15). Never in the stick that serves.
+nvme-zero = ["nvme-write"]
 
 [lib]
 path = "src/lib.rs"
