@@ -174,7 +174,7 @@ numbers cores by affinity level 0), and it starts cores with PSCI through
                            and the shell's core; builds on the host
     fdt/                   the device tree parser the kernel and the root task
                            share
-    fs/                    the file system's core (docs/filesystem.md, stage
+    fs/                    Pearl, the file system's core (docs/filesystem.md, stage
                            F1): no I/O of its own, no `unsafe`, driven through
                            a block-device trait; builds on the host, where its
                            tests cut the power at every write; `nacre-fs` is
