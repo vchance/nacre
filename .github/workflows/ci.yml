@@ -81,6 +81,8 @@ jobs:
         run: cargo test -p nacre-nvme --features write
       - name: ring unit and property tests
         run: cargo ring-test
+      - name: virtio transport and queue tests
+        run: cargo test -p nacre-virtio
       - name: loader tests (builds the programs for both targets)
         run: cargo test -p loader
       - name: console unit and property tests
@@ -186,7 +188,7 @@ jobs:
       - name: Unsafe lines under 10% of kernel lines
         run: python3 scripts/unsafe-lines.py --max 10.0
       - name: Host crates
-        run: cargo clippy -p nacre-core -p ring -p abi -p loader -p console -p fdt -p font -p pci -p iommu -p nacre-fs -p nacre-files -p nacre-blk -p nacre-nvme -p nacre-gpt -p nacre-store -p nacre-fat -p nacre-net --all-targets -- -A clippy::all -D clippy::undocumented_unsafe_blocks
+        run: cargo clippy -p nacre-core -p ring -p abi -p loader -p console -p fdt -p font -p pci -p iommu -p nacre-fs -p nacre-files -p nacre-virtio -p nacre-blk -p nacre-nvme -p nacre-gpt -p nacre-store -p nacre-fat -p nacre-net --all-targets -- -A clippy::all -D clippy::undocumented_unsafe_blocks
       - name: Kernel, both targets
         run: |
           for target in aarch64-unknown-none-softfloat x86_64-unknown-uefi; do

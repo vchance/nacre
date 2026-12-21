@@ -189,6 +189,12 @@ numbers cores by affinity level 0), and it starts cores with PSCI through
                            system calls, so all of it runs on the host. The
                            program around it is user/src/bin/files.rs, which
                            has not run on a machine yet
+    virtio/                `nacre-virtio`: what every virtio PCI driver shares, the
+                           common-configuration sequence for any number of
+                           queues, the checks every device type must pass and the
+                           split virtqueue layout (docs/design-network.md, stage
+                           N0); no `unsafe`, so all of it runs on the host.
+                           `nacre-blk` builds on it
     loader/                the user-space program loader (docs/domains.md):
                            parses an image, plans the child, performs the plan
     fuzz/                  cargo-fuzz targets (both ELF loaders, hostile ring
