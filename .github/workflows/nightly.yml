@@ -1,7 +1,8 @@
 name: Nightly
 
-# Miri and the fuzz targets, once a night. Neither is a pull request check: Miri
-# takes hours and the fuzzers are time-boxed, not exhaustive.
+# Miri, the fuzz targets and the TCP seed sweeps, once a night. None is a pull
+# request check: Miri takes hours, the fuzzers are time-boxed, not exhaustive,
+# and the sweeps run the seeds a push cannot afford.
 #
 # Placement: both jobs run where the RUNS_ON_SMALL variable puts them,
 # GitHub-hosted since the repository became public (owner, 2026-12-15). The
@@ -101,6 +102,29 @@ jobs:
       - name: Miri, nacre-core under Tree Borrows, this shard
         run: scripts/miri.sh --local tb ${{ matrix.shard }}/20
 
+  # TCP over the seeded lossy link (docs/design-network.md 8.2, stage N5): our
+  # TCP against itself for 100 000 seeds, and against smoltcp (a host-only
+  # dev-dependency, the oracle) for 20 000. `cargo test -p nacre-net` runs a
+  # few hundred on every push; a failing seed prints its parameters, and
+  # `SEED=<n> cargo test -p nacre-net --test tcp_link one_seed -- --ignored`
+  # with NACRE_TCP_TRACE=1 replays it. Release mode: about two minutes.
+  tcp-sweep:
+    name: TCP seeded sweeps
+    needs: placement
+    runs-on: ${{ fromJSON(vars[format('RUNS_ON_SMALL__{0}', github.triggering_actor)] || '["unplaced"]') }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: Swatinem/rust-cache@v2
+        with:
+          cache-bin: false
+          workspaces: ". -> target"
+          key: tcp-sweep
+      - name: Our TCP against itself, 100 000 seeds
+        run: NACRE_TCP_SEEDS=100000 cargo test --release -p nacre-net --test tcp_link -- --ignored lossy_sweep_long
+      - name: Our TCP against smoltcp, 20 000 seeds, both roles
+        run: NACRE_TCP_DIFF_SEEDS=20000 cargo test --release -p nacre-net --test tcp_diff -- --ignored
+
   # Each target for FUZZ_SECONDS (default 300), from the corpus of earlier
   # nights (cached), and a crash is uploaded as an artifact. Fuzzing needs
   # nightly and cargo-fuzz: cargo-fuzz is installed into its own directory, not
@@ -113,7 +137,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        target: [console, dmar, elf, fs, loader, net_frame, pci, ring, syscall]
+        target: [console, dmar, elf, fs, loader, net_frame, net_tcp, pci, ring, syscall]
     env:
       FUZZ_SECONDS: ${{ github.event.inputs.fuzz_seconds || '300' }}
       # These three run on nacre-core's fake machine, which leaks each

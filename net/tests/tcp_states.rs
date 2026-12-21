@@ -416,10 +416,10 @@ fn in_order_data_is_acked_after_two_segments_or_the_delay() {
 #[test]
 fn out_of_order_data_is_held_acked_at_once_and_delivered_in_order() {
     let (mut rx, mut tx) = bufs();
-    let (mut s, mut peer, _) = open(&mut rx, &mut tx, Config::default());
+    let (mut s, peer, _) = open(&mut rx, &mut tx, Config::default());
     let base = peer.seq;
     // Segments 2 and 3 first.
-    let mut seg = |s: &mut Socket<'_>, k: u32| {
+    let seg = |s: &mut Socket<'_>, k: u32| {
         let h = hdr(base + k * 100, peer.ack, ACK, 8000);
         feed(s, 50, &h, &[k as u8; 100])
     };
@@ -593,17 +593,21 @@ fn fin_and_ack_of_our_fin_together_go_straight_to_time_wait() {
 }
 
 #[test]
-fn fin_waits_for_missing_data_before_it_counts() {
+fn fin_ahead_of_missing_data_waits_for_it() {
     let (mut rx, mut tx) = bufs();
     let (mut s, peer, _) = open(&mut rx, &mut tx, Config::default());
     // FIN after 10 bytes that have not arrived.
     let fin = hdr(peer.seq + 10, peer.ack, FIN | ACK, 8000);
     feed(&mut s, 5, &fin, &[]);
     assert_eq!(s.state(), State::Established);
+    // The FIN is remembered; the data that fills the hole brings it in.
     feed(&mut s, 6, &hdr(peer.seq, peer.ack, ACK, 8000), &[3u8; 10]);
-    assert_eq!(s.state(), State::Established, "the FIN was not kept; the peer retransmits it");
-    feed(&mut s, 7, &fin, &[]);
     assert_eq!(s.state(), State::CloseWait);
+    let out = drain(&mut s, 6);
+    assert_eq!(out.last().unwrap().0.ack, peer.seq + 11);
+    let mut got = [0u8; 20];
+    assert_eq!(s.recv_slice(&mut got), 10);
+    assert!(s.recv_eof());
 }
 
 #[test]
@@ -789,7 +793,7 @@ fn retransmission_timeout_backs_off_resets_cwnd_and_gives_up() {
     let first = drain(&mut s, 100);
     assert_eq!(first.len(), 3);
     let mut times = vec![];
-    let mut now = 100;
+    let mut now;
     while s.state() == State::Established {
         match s.poll_at() {
             Some(t) => now = t,
@@ -964,7 +968,7 @@ fn keepalive_probes_then_drops() {
     let (mut s, peer, iss) = open(&mut rx, &mut tx, cfg);
     assert_eq!(s.poll_at(), Some(1010));
     let mut probes = vec![];
-    let mut now = 10;
+    let mut now;
     while s.state() == State::Established {
         match s.poll_at() {
             Some(t) => now = t,

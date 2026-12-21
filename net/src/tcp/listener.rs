@@ -14,7 +14,7 @@ use super::Endpoint;
 use super::header::{self, ACK, Header, RST, SYN};
 use super::seq::Seq;
 use super::siphash::{IsnKey, isn};
-use super::socket::{DEFAULT_MSS, Verdict, shift_for};
+use super::socket::{DEFAULT_MSS, MAX_NOW, Verdict, shift_for};
 use crate::Ipv4Addr;
 
 /// How long a completed connection waits to be accepted.
@@ -123,6 +123,7 @@ impl<'a> Listener<'a> {
 
     /// Feeds a segment addressed to the listening port.
     pub fn process(&mut self, now: u64, src: Ipv4Addr, dst: Ipv4Addr, data: &[u8]) -> Verdict {
+        let now = now.min(MAX_NOW);
         let Ok(seg) = header::parse(data, src, dst) else { return Verdict::Dropped };
         let h = seg.header;
         if dst != self.local.addr || h.dst_port != self.local.port {
@@ -199,6 +200,7 @@ impl<'a> Listener<'a> {
     /// Writes the next SYN-ACK due into `buf`. Returns its length and the
     /// peer to send it to. Call until `None`.
     pub fn poll_transmit(&mut self, now: u64, buf: &mut [u8]) -> Option<(Endpoint, usize)> {
+        let now = now.min(MAX_NOW);
         let (local, mss, window, shift) = (self.local, self.mss, self.window, self.shift);
         for slot in self.slots.iter_mut() {
             if !slot.used {

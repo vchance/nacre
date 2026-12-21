@@ -413,6 +413,39 @@ Decision 3 sets the scope. Recommended first scope:
   dropped and counted.
 - Keep-alive: off. A client may ask for it later.
 
+**As built (stage N5, host part: `net/src/tcp/`).** The module is sans I/O;
+its header comment is the reference. The shape:
+
+- `Socket<'a>` is one connection over a receive slice and a send slice the
+  caller lends (the window is the free space of the receive ring; at most
+  4 out-of-order blocks are held). The caller feeds `process(now, src, dst,
+  tcp_bytes) -> Verdict` and drains `poll_transmit(now, buf) -> Option<len>`
+  until `None`; `poll_at()` says when to call again. `buf.len()` bounds the
+  segment, so it carries the MTU. Time is a `u64` millisecond tick (values
+  above 2^62 are clamped).
+- `Listener<'a>` is a port and a backlog slice (`SynSlot`s). A SYN takes a
+  slot, the SYN-ACK is retransmitted at 1, 2, 4, 8, 16 s, a completed
+  handshake waits 60 s for `accept()` and then `Socket::accept` takes it
+  over. It is the only state an unsolicited segment can create; a SYN with no
+  free slot is dropped and counted. `reply_reset` answers a segment for no
+  connection from the segment alone; the stack rate limits those.
+- ISNs are SipHash-2-4 of the four-tuple under a 128-bit `IsnKey` plus the
+  clock in 4 µs units (`tcp::isn`); the stack derives the key from its 32
+  bytes.
+
+Differences from the text above: window scale is the smallest shift that fits
+the receive ring (at most 14), not a fixed 3; challenge ACKs are limited to
+100/s **per socket**, not stack-wide (the stack may add a global limit);
+keep-alive exists, off unless configured; ephemeral port choice (RFC 6056),
+the per-grant quotas, the TIME-WAIT quota and the 128 backlog cap belong to
+the stack (N3), which owns the socket table; TIME-WAIT is reused for a SYN
+whose number is above the old connection's (RFC 6191, without timestamps).
+A segment's data is copied into the socket's receive ring, not into
+client-posted buffers: N3 lends session memory as the ring. Not built: SACK,
+timestamps, SYN cookies, ECN, restart after idle, path MTU discovery. A
+completed handshake's own data segment is not kept (the peer retransmits it);
+an out-of-order FIN is remembered as a sequence number.
+
 ### 5.5 Memory and back-pressure
 
 The rule of `docs/limits.md`: everything is in pages a budget paid for, and

@@ -289,13 +289,12 @@ pub fn run(p: &Params) -> Result<Report, String> {
                 }
             }
         }
-        if !b.is_active() {
-            if let Some(acc) = l.accept() {
+        if !b.is_active()
+            && let Some(acc) = l.accept() {
                 accept(&mut b, now, &acc)?;
                 b_open = true;
                 progress = true;
             }
-        }
 
         // The applications.
         progress |= app(&mut a, p.seed, 0, p.a_to_b, p.b_to_a, &mut a_sent, &mut a_got, &mut scratch, true, now)?;

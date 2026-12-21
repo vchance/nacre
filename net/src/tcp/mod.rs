@@ -12,7 +12,8 @@
 //! * calls [`Socket::poll_at`] for the next time something is due, and calls
 //!   `poll_transmit` (or `process`) again then.
 //!
-//! Time is a monotonic millisecond tick, `u64`, from any origin. The initial
+//! Time is a monotonic millisecond tick, `u64`, from any origin (a value
+//! above 2^62 is taken as 2^62). The initial
 //! sequence numbers are RFC 6528's: a SipHash-2-4 of the four-tuple under an
 //! [`IsnKey`] the caller supplies (from its entropy source; this crate has
 //! none) plus a clock that ticks every 4 microseconds.

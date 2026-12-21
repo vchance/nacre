@@ -112,6 +112,11 @@ pub(super) fn shift_for(capacity: usize) -> u8 {
     shift
 }
 
+/// Times above this are taken to be this, so that a timer set `rto` after
+/// `now` is always after `now` (saturating addition at `u64::MAX` would make
+/// it fire for ever).
+pub(super) const MAX_NOW: u64 = 1 << 62;
+
 /// The most window a socket will ever announce: its receive ring is capped
 /// here (1 GiB).
 const MAX_WINDOW: usize = 1 << 30;
@@ -158,6 +163,8 @@ pub struct Socket<'a> {
     /// The window sent in our SYN, unscaled.
     syn_window: u16,
     rx_unacked: usize,
+    /// Where the peer's FIN falls, when it arrived ahead of data still missing.
+    ooo_fin: Option<Seq>,
 
     // Congestion control (RFC 5681, 6582).
     cwnd: u32,
@@ -230,6 +237,7 @@ impl<'a> Socket<'a> {
             ws_ok: false,
             syn_window: 0,
             rx_unacked: 0,
+            ooo_fin: None,
             cwnd: 0,
             ssthresh: u32::MAX,
             ca_acc: 0,
@@ -326,6 +334,7 @@ impl<'a> Socket<'a> {
 
     /// Opens actively: sends a SYN from `local` to `remote`.
     pub fn connect(&mut self, now: u64, local: Endpoint, remote: Endpoint, key: &IsnKey) -> Result<(), Error> {
+        let now = now.min(MAX_NOW);
         if self.state != State::Closed {
             return Err(Error::InvalidState);
         }
@@ -349,6 +358,7 @@ impl<'a> Socket<'a> {
     /// closed, and its receive ring must hold at least the window the
     /// listener announced.
     pub fn accept(&mut self, now: u64, local: Endpoint, a: &Accepted) -> Result<(), Error> {
+        let now = now.min(MAX_NOW);
         if self.state != State::Closed {
             return Err(Error::InvalidState);
         }
@@ -504,6 +514,7 @@ impl<'a> Socket<'a> {
         self.rcv_shift = 0;
         self.ws_ok = false;
         self.rx_unacked = 0;
+        self.ooo_fin = None;
         self.snd_wnd = 0;
         self.max_snd_wnd = 0;
         self.rtt = Rtt::new();
@@ -590,6 +601,7 @@ impl<'a> Socket<'a> {
 
     /// Feeds a received TCP segment (the IPv4 payload) from `src` to `dst`.
     pub fn process(&mut self, now: u64, src: Ipv4Addr, dst: Ipv4Addr, data: &[u8]) -> Verdict {
+        let now = now.min(MAX_NOW);
         let Ok(seg) = header::parse(data, src, dst) else { return Verdict::Dropped };
         if self.state == State::Closed {
             return Verdict::NoSuchConnection;
@@ -788,7 +800,8 @@ impl<'a> Socket<'a> {
             seq = self.rcv_nxt;
         }
         let room = self.rcv_adv.minus(seq).max(0) as usize;
-        if payload.len() > room {
+        if payload.len() >= room {
+            // The FIN takes a sequence number too, and there is none to spare.
             payload = payload.get(..room).unwrap_or(&[]);
             fin = false;
         }
@@ -957,8 +970,16 @@ impl<'a> Socket<'a> {
                 self.delack_at = Some(now.saturating_add(u64::from(self.cfg.delayed_ack_ms)));
             }
         }
-        // The FIN counts only when everything before it has arrived.
-        if fin && seq.plus_len(payload.len()) == self.rcv_nxt {
+        // The FIN counts when everything before it has arrived. One that came
+        // ahead of missing data is remembered (a sequence number, no more).
+        if fin {
+            let at = seq.plus_len(payload.len());
+            if at.gt(self.rcv_nxt) {
+                self.ooo_fin = Some(at);
+            }
+        }
+        if self.ooo_fin == Some(self.rcv_nxt) || (fin && seq.plus_len(payload.len()) == self.rcv_nxt) {
+            self.ooo_fin = None;
             self.rcv_nxt = self.rcv_nxt.plus(1);
             self.ack_now = true;
             match self.state {
@@ -1051,6 +1072,7 @@ impl<'a> Socket<'a> {
     /// length bounds the segment) and returns its length, or `None` when
     /// nothing is due. Call it until it returns `None`.
     pub fn poll_transmit(&mut self, now: u64, buf: &mut [u8]) -> Option<usize> {
+        let now = now.min(MAX_NOW);
         self.run_timers(now);
         if let Some((seq, close)) = self.pending_rst.take() {
             let n = self.build_rst(buf, seq);

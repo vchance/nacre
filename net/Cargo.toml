@@ -10,3 +10,7 @@ bench = false
 
 [dev-dependencies]
 proptest = "1"
+
+# The differential test's oracle (docs/design-network.md 5.1, 8.2): host-only,
+# test-only, never linked into the stack. 0BSD.
+smoltcp = { version = "0.14", default-features = false, features = ["std", "medium-ip", "proto-ipv4", "socket-tcp"] }
