@@ -7,6 +7,8 @@ mod efi;
 mod exception;
 mod firmware;
 mod fpu;
+#[cfg(feature = "hw-report")]
+mod hwreport;
 mod ioapic;
 mod iommu;
 #[cfg(feature = "bench")]
@@ -21,6 +23,8 @@ mod serial;
 mod services;
 mod smp;
 mod timer;
+#[cfg(any(feature = "bench", feature = "hw-report"))]
+mod usbfile;
 mod user;
 
 use core::arch::asm;

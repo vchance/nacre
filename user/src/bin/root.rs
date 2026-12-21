@@ -964,6 +964,11 @@ const LONGEST_PAUSE: u64 = 100_000_000;
 /// service on the data partition.
 fn virtio(boot: &Boot) -> Result<(), &'static str> {
     use user::files::wiring;
+    // The NVMe driver instead, where there is a function it may have
+    // (docs/design-nvme.md). The EFI partition of such a disk is another
+    // system's: it is handed out read-only and nothing updates it.
+    let nvme = !boot.image("nvme").is_empty() && nvme_there();
+    let name = if nvme { "nvme" } else { "block" };
     let driver_ep = create_endpoint(BUDGET).map_err(|_| "virtio-blk could not make an endpoint")?;
     let client_ep = create_endpoint(BUDGET).map_err(|_| "could not make a client endpoint")?;
     let files_ep = create_endpoint(BUDGET).map_err(|_| "could not make a files endpoint")?;
@@ -971,7 +976,10 @@ fn virtio(boot: &Boot) -> Result<(), &'static str> {
         give(CONTROL_SLOT as u64, 0, CONTROL, 0),
         give(driver_ep, 1, RECEIVE, 0),
     ];
-    let block = start(boot, "block", 0, &driver, PAGES).ok_or("virtio-blk did not start")?;
+    // The NVMe driver's bring-up is deeper than the usual first stack allows
+    // with any margin.
+    let block = start_on(boot, name, 0, &driver, PAGES, DEEP_STACK_PAGES, &mut |_| {})
+        .ok_or("the disk driver did not start")?;
     // Reading the disk and validating GPT can outlast a client's first
     // request deadline. Start those clocks only when store can receive.
     let partitions = create_notification(BUDGET).map_err(|_| "no storage readiness notification")?;
@@ -980,13 +988,18 @@ fn virtio(boot: &Boot) -> Result<(), &'static str> {
         give(driver_ep, 0, SEND | GRANT, 0),
         give(client_ep, 1, RECEIVE, 0),
     ];
-    let store = start(boot, "store", 0, &manager, 2048).ok_or("storage manager did not start")?;
+    let store = start(boot, "store", u64::from(nvme), &manager, 2048).ok_or("storage manager did not start")?;
     wait_until(partitions, 0, clock().saturating_add(VIRTIO_PATIENCE))
         .map_err(|_| "storage manager did not finish partition discovery")?;
     delete(partitions).map_err(|_| "could not release storage readiness notification")?;
     let esp_cap = derive(client_ep, SEND | GRANT, 1).map_err(|_| "could not badge the EFI partition")?;
     let data_cap = derive(client_ep, SEND | GRANT, 2).map_err(|_| "could not badge the data partition")?;
-    let esp = start(boot, "esp", 0, &[give(esp_cap, 0, SEND | GRANT, 0)], PAGES).ok_or("the EFI updater did not start")?;
+    let esp = if nvme {
+        None
+    } else {
+        let esp = start(boot, "esp", 0, &[give(esp_cap, 0, SEND | GRANT, 0)], PAGES);
+        Some(esp.ok_or("the EFI updater did not start")?)
+    };
     let grants = derive(files_ep, SEND | GRANT, 0).map_err(|_| "no capability for grants")?;
     let service = [
         give(files_ep, wiring::SERVICE, ALL, 0),
@@ -1001,7 +1014,9 @@ fn virtio(boot: &Boot) -> Result<(), &'static str> {
         PAGES,
     )
     .ok_or("the data partition client did not start")?;
-    wait_ended(esp, "the EFI updater did not end")?;
+    if let Some(esp) = esp {
+        wait_ended(esp, "the EFI updater did not end")?;
+    }
     wait_ended(note, "the data partition client did not end")?;
     domain_end(files).map_err(|_| "the file service did not end")?;
     wait_ended(files, "the file service did not end")?;
@@ -1020,7 +1035,7 @@ fn virtio(boot: &Boot) -> Result<(), &'static str> {
     let bound = start(
         boot,
         "bound",
-        0,
+        u64::from(nvme),
         &[
             give(bound_cap, 0, SEND | GRANT, 0),
             give(driver_ep, 1, SEND | GRANT, 0),
@@ -1059,13 +1074,27 @@ fn virtio(boot: &Boot) -> Result<(), &'static str> {
     }
     domain_end(block).map_err(|_| "virtio-blk did not end")?;
     wait_ended(block, "virtio-blk did not end")?;
-    for held in [esp, note, files, store, block, bound, driver_ep, client_ep, files_ep, esp_cap, data_cap, grants, bound_cap, ready, go]
+    for held in [note, files, store, block, bound, driver_ep, client_ep, files_ep, esp_cap, data_cap, grants, bound_cap, ready, go]
         .into_iter()
+        .chain(esp)
         .chain(again.into_iter().flatten())
     {
         delete(held).map_err(|_| "virtio-blk could not delete")?;
     }
     Ok(())
+}
+
+/// Whether there is an NVMe function (class 01 08 02) a driver may claim
+/// confined.
+fn nvme_there() -> bool {
+    let mut index = 0;
+    while let Ok(Some(function)) = user::pci_info(CONTROL_SLOT as u64, index, 0) {
+        if function.class == 0x01_0802 && function.quality & abi::dma::quality::CONFINED != 0 {
+            return true;
+        }
+        index += 1;
+    }
+    false
 }
 
 /// `HANDOFF` on a badged storage-manager endpoint. The range capability.

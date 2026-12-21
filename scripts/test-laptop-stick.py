@@ -6,6 +6,11 @@ machine restarts, the second boot writes it to the stick, and the file parses.
 Usage: test-laptop-stick.py IMAGE [--cores N] [--threads T] [--not-usb]
                             [--memory SIZE] [--screendump FILE]
                             [--kvm] [--max-call-cycles N]
+                            [--hardware-report]
+
+--hardware-report takes the stick of `laptop-stick.py --hardware-report`
+instead: one boot, on a machine with an IOMMU and an NVMe drive behind a root
+port, whose report is on the stick and whose drive is not written.
 
 --not-usb boots the image from a SATA disk, where it must write no file.
 The guest has N*T processors, never more than the host has. In a guest the
@@ -137,8 +142,21 @@ class Machine:
         disk = ["-device", "ide-hd,drive=stick"] if args.not_usb else \
             ["-device", "qemu-xhci", "-device", "usb-storage,drive=stick,removable=on"]
         smp = f"{args.cores * args.threads},sockets=1,cores={args.cores},threads={args.threads}"
+        machine = "q35"
+        if args.hardware_report:
+            # KVM remaps interrupts only with the split irqchip.
+            machine += ",kernel-irqchip=split" if args.kvm else ""
+            self.drive = os.path.join(work, "nvme.img")
+            self.before = bytes(matrix.windows_gpt())
+            with open(self.drive, "wb") as f:
+                f.write(self.before)
+            # The stick is booted, not whatever is on the drive.
+            disk[-1] += ",bootindex=0"
+            disk += ["-device", "intel-iommu,intremap=on", "-device", "pcie-root-port,id=rp0,chassis=1",
+                     "-drive", f"if=none,id=disk,format=raw,file={self.drive}",
+                     "-device", "nvme,serial=NACRE-QEMU-0001,drive=disk,bus=rp0"]
         self.process = subprocess.Popen(
-            ["qemu-system-x86_64", "-machine", "q35", *(["-enable-kvm", "-cpu", "host"] if args.kvm else []), "-smp", smp, "-m", args.memory, "-display", "none",
+            ["qemu-system-x86_64", "-machine", machine, *(["-enable-kvm", "-cpu", "host"] if args.kvm else []), "-smp", smp, "-m", args.memory, "-display", "none",
              "-net", "none", "-serial", "file:" + self.log, "-monitor", f"unix:{monitor},server,nowait",
              "-drive", f"if=pflash,format=raw,readonly=on,file={matrix.firmware()}",
              "-drive", f"if=pflash,format=raw,file={variables}",
@@ -198,6 +216,41 @@ def boot(work, image, args):
     return machine.log
 
 
+def hardware_report(work, image, args):
+    """One boot of a report stick: the problems with what it left."""
+    machine = Machine(work, image, args)
+    try:
+        if args.not_usb:
+            machine.wait("NOT written: this was not loaded from a USB device", args.timeout)
+        else:
+            machine.wait("Hold the power button", args.timeout)
+        time.sleep(1)
+    finally:
+        machine.stop()
+        print(f"log: {machine.log}")
+    with open(machine.drive, "rb") as f:
+        problems = [] if f.read() == machine.before else ["THE NVMe DRIVE CHANGED"]
+    files = {n: c for n, c in files_in_root(image).items() if n.startswith("HWREPORT-")}
+    if args.not_usb:
+        return problems + ([f"files written: {list(files)}"] if files else [])
+    if len(files) != 1:
+        return problems + [f"expected one report on the stick, found {list(files)}"]
+    (name, content), = files.items()
+    text = content.decode("ascii")
+    print(f"on the stick: {name}, {len(content)} bytes\n{text}")
+    wanted = (
+        "== summary ==",
+        "VMD/RST: no such function seen",
+        "NVMe: 01:00.0 1b36:0010",
+        "Some(RootPort)",
+        "today: not handed out (BehindBridge)",
+        "the kernel would drive it",
+        "== DMAR ==",
+        "report: end",
+    )
+    return problems + [f"missing {line!r}" for line in wanted if line not in text]
+
+
 def check_cost(text, ceiling):
     found = re.search(r"^program: cycles of a VERSION call +(\d+) ", text, re.MULTILINE)
     if not found:
@@ -218,11 +271,19 @@ def main():
     parser.add_argument("--timeout", type=int, default=900)
     parser.add_argument("--kvm", action="store_true")
     parser.add_argument("--max-call-cycles", type=int)
+    parser.add_argument("--hardware-report", action="store_true")
     args = parser.parse_args()
     if args.cores * args.threads > os.cpu_count():
         sys.exit("more guest processors than the host has")
     work = tempfile.mkdtemp(prefix="nacre-stick-")
     image = os.path.join(work, "stick.img")
+    if args.hardware_report:
+        shutil.copy(args.image, image)
+        problems = hardware_report(work, image, args)
+        for problem in problems:
+            print("WRONG:", problem)
+        print("ok" if not problems else "failed")
+        return 1 if problems else 0
     # The firmware of some hosts now and then fails to load the image.
     for attempt in range(3):
         shutil.copy(args.image, image)

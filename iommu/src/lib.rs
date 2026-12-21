@@ -8,6 +8,8 @@
 //! * [`vtd`]: a remapping unit: its capabilities, tables, invalidation,
 //!   faults and interrupt remapping.
 //! * [`rule`]: whether a PCI function may be handed out, and with what mark.
+//! * [`report`]: all of the above as text, for a machine nothing is known of
+//!   (docs/design-nvme.md section 7). It only reads.
 //!
 //! Everything read from a table, a register or a file is untrusted in form:
 //! every walk is bounded and nothing panics on what it finds. In meaning it
@@ -20,5 +22,6 @@
 
 pub mod config;
 pub mod dmar;
+pub mod report;
 pub mod rule;
 pub mod vtd;
