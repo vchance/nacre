@@ -34,7 +34,9 @@ $NacreType = '{48b6bc8e-8ee2-4916-8b74-dcfd944aabca}'
 $GiB = [int64]1073741824
 $MiB = [int64]1048576
 
-function Stop-Here($why) { Write-Output "STOP: $why"; exit 1 }
+# Output is flushed before exit: over SSH the last lines can otherwise be lost.
+function Done($code) { [Console]::Out.Flush(); Start-Sleep -Milliseconds 500; exit $code }
+function Stop-Here($why) { Write-Output "STOP: $why"; Done 1 }
 function Say($text) { Write-Output $text }
 
 # --- 1. where it is running --------------------------------------------------
@@ -75,12 +77,12 @@ if ($Remove) {
     $before = $parts | Where-Object { $_.Offset -lt $n.Offset } | Select-Object -Last 1
     if ($before.PartitionNumber -ne $c.PartitionNumber) { Stop-Here 'the partition before the Nacre one is not C:, so C: cannot simply be extended over it' }
     Say "would delete partition $($n.PartitionNumber) (type Nacre, $([math]::Round($n.Size / $GiB, 2)) GiB) and extend C: over it"
-    if (-not ($ConfirmSerial -and $ConfirmSerial -eq $serial)) { Say 'DRY RUN (give -Remove -ConfirmSerial <serial> to do it). Nothing was changed.'; exit 0 }
+    if (-not ($ConfirmSerial -and $ConfirmSerial -eq $serial)) { Say 'DRY RUN (give -Remove -ConfirmSerial <serial> to do it). Nothing was changed.'; Done 0 }
     Remove-Partition -DiskNumber $disk.Number -PartitionNumber $n.PartitionNumber -Confirm:$false
     $max = (Get-PartitionSupportedSize -DriveLetter C).SizeMax
     Resize-Partition -DriveLetter C -Size $max
     Say 'removed; C: extended'
-    exit 0
+    Done 0
 }
 
 # --- 4. checks before making one ---------------------------------------------
@@ -97,7 +99,7 @@ Say ("C: is {0:N1} GiB; it would become {1:N1} GiB, freeing {2:N1} GiB; the new 
 $after = $parts | Where-Object { $_.Offset -gt $c.Offset } | Select-Object -First 1
 if ($after) { Say "next partition after C: is number $($after.PartitionNumber) ($($after.Type)); the new one would sit between them" }
 
-if (-not $Apply) { Say 'DRY RUN. Nothing was changed. To do it: -Apply -ConfirmSerial ''<the serial above>'''; exit 0 }
+if (-not $Apply) { Say 'DRY RUN. Nothing was changed. To do it: -Apply -ConfirmSerial ''<the serial above>'''; Done 0 }
 if ($ConfirmSerial -ne $serial) { Stop-Here "-ConfirmSerial must equal the serial printed above ('$serial')" }
 
 # --- 5. do it ----------------------------------------------------------------
@@ -130,5 +132,5 @@ Say "  type:          $($new.GptType)"
 Say "  first block:   $first"
 Say "  last block:    $last"
 Say "  block count:   $($last - $first + 1)"
-if ($bad.Count) { Say ('PROBLEM: ' + ($bad -join '; ') + '. Do not use this partition; look in Disk Management.'); exit 2 }
+if ($bad.Count) { Say ('PROBLEM: ' + ($bad -join '; ') + '. Do not use this partition; look in Disk Management.'); Done 2 }
 Say 'ok. Boot the NVMe report stick to see the same numbers from the drive.'
