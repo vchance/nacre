@@ -589,8 +589,17 @@ pub fn init() {
             *slot = Some(bridge);
         }
     }
-    // A bridge that is not remembered leads nowhere, which leaves what is
-    // behind it out: on the side of handing out less.
+    // Only `reserving_units` follows these. A bridge that is not remembered
+    // (past `BRIDGES`) leads nowhere, which is not on the side of handing
+    // out less: a reserved region whose path runs through it names no
+    // device, and every unit of the segment is left alone, but a unit whose
+    // scope names it as a bridge then covers nothing behind it, so a device
+    // there with reserved memory counts under the `INCLUDE_PCI_ALL` unit
+    // instead. That unit is left alone and the one that translates the
+    // device may be driven, which blocks the DMA firmware reserved the memory
+    // for. The hand-out rule does not use this list: it follows the bridges
+    // the state keeps (`rule::bridge`), and refuses what is behind a bridge
+    // when the state did not keep every function. The laptop has 5 bridges.
     let bridge = |at: Address| {
         bridges
             .iter()
