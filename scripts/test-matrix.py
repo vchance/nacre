@@ -851,7 +851,9 @@ def check_pcap(frames, service=False):
         if outgoing:
             if kind == "arp" and info["sha"] == ours and info["spa"] == guest:
                 seen.add("arp request" if info["op"] == 1 and info["tpa"] == gateway else "arp reply out")
-            elif kind == "icmp" and info["src"] == guest and (not service or info["dst"] == gateway):
+            elif kind == "icmp" and info["src"] == guest and (not service or info["dst"] == gateway) \
+                    and info["type"] == 8:
+                # An echo request (type 8): not any ICMP that happens to leave.
                 seen.add("ping out")
             elif kind == "udp" and info["src"] == guest and info["dst"] == gateway \
                     and (info["sport"], info["dport"]) == (NET_SERVICE_PORT if service else NET_GUEST_PORT, NET_PORT) \
@@ -874,7 +876,7 @@ def check_pcap(frames, service=False):
                 seen.add("ping answered")
             elif kind == "udp" and info["src"] == gateway and info["sport"] == NET_PORT:
                 seen.add("udp in")
-    for want in ("arp request", "arp reply in", "udp out", "udp in"):
+    for want in ("arp request", "arp reply in", "udp out", "udp in") + (("ping out",) if service else ()):
         if want not in seen:
             problems.append(f"pcap: no {want}")
     notes.append("slirp answered ICMP echo to 10.0.2.2" if "ping answered" in seen
@@ -981,7 +983,8 @@ def finish_service(machine, text, got, pcap):
         f'netcheck: the host answered the UDP datagram: "host saw: {NET_SERVICE_PAYLOAD.decode()}"',
         "netcheck: 8 requests outside the grant were refused",
         "netcheck: two sessions exchanged datagrams over 10.0.2.15",
-        "netcheck: after REVOKE the grant's sockets and the grant are gone",
+        "netcheck: a grant with no sockets has one session and costs quota",
+        "netcheck: after REVOKE the grant's sockets, sessions, endpoints and the grant are gone",
         "netcheck: the quota is back",
         "netcheck: done",
         "root: netcheck ended",
