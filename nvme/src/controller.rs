@@ -71,6 +71,29 @@ pub trait Hw {
     fn idle(&mut self, deadline: u64, turn: u32);
 }
 
+/// A borrowed machine is a machine, so that a program can keep its own to
+/// disable the controller again after the `Controller` is gone.
+impl<H: Hw> Hw for &mut H {
+    fn read32(&mut self, offset: usize) -> u32 {
+        (**self).read32(offset)
+    }
+    fn write32(&mut self, offset: usize, value: u32) {
+        (**self).write32(offset, value)
+    }
+    fn load(&mut self, at: usize, out: &mut [u8]) {
+        (**self).load(at, out)
+    }
+    fn store(&mut self, at: usize, bytes: &[u8]) {
+        (**self).store(at, bytes)
+    }
+    fn now(&mut self) -> u64 {
+        (**self).now()
+    }
+    fn idle(&mut self, deadline: u64, turn: u32) {
+        (**self).idle(deadline, turn)
+    }
+}
+
 /// Why something was not done.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {
