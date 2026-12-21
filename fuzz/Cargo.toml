@@ -77,6 +77,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "net_tcp"
+path = "fuzz_targets/net_tcp.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "pci"
 path = "fuzz_targets/pci.rs"
 test = false
