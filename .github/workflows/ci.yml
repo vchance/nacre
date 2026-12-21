@@ -375,7 +375,7 @@ jobs:
           sudo apt-get install -qy qemu-system-x86 ovmf
       - name: build the report stick
         run: python3 scripts/laptop-stick.py --nvme-report HEAD
-      - name: boot it: from USB, not from USB, and a drive that is not handed out
+      - name: boot it from USB, not from USB, and with a drive that is not handed out
         run: |
           image=target/laptop/nacre-nvmereport-$(git rev-parse --short HEAD).img
           python3 scripts/test-laptop-stick.py "$image" --nvme-report --cores 2 --threads 1 --memory 1G
