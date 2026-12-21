@@ -63,6 +63,20 @@ doc = false
 bench = false
 
 [[bin]]
+name = "net_dhcp"
+path = "fuzz_targets/net_dhcp.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "net_dns"
+path = "fuzz_targets/net_dns.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "pci"
 path = "fuzz_targets/pci.rs"
 test = false
