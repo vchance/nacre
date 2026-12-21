@@ -617,7 +617,10 @@ pub fn place_destination(
     args: &mut [u64; WORDS],
 ) -> Option<u64> {
     let domain = s.domain_of(p);
-    let free = |slot: u64| s.capability_of(domain, slot).is_none();
+    // One lock for all the slots: a lock a slot, under Miri, costs more than
+    // the call being placed.
+    let free_slots = s.free_slots(domain);
+    let free = |slot: u64| free_slots & 1 << slot != 0;
     if matches!(number, call::CALL | call::RECEIVE | call::REPLY_RECEIVE) {
         let accept = (args[0] >> abi::ACCEPT_SHIFT) & 0xffff;
         if accept <= abi::MAX_ACCEPT {

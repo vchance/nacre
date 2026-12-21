@@ -2080,6 +2080,15 @@ impl<H: Host> Scheduler<H> {
         self.table(d).peek(usize::try_from(slot).ok()?)
     }
 
+    /// Which slots of domain `d`'s capability table hold nothing, bit `i` for
+    /// slot `i`, read under one lock: for tests, which would otherwise ask
+    /// `capability_of` for each slot, a lock each.
+    #[cfg(any(test, feature = "fake"))]
+    pub fn free_slots(&self, d: usize) -> u64 {
+        let table = self.table(d);
+        (0..cap::SLOTS).filter(|&slot| table.peek(slot).is_none()).fold(0, |free, slot| free | 1 << slot)
+    }
+
     /// Every mapping of domain `d`, with what it goes with. For tests.
     #[cfg(any(test, feature = "fake"))]
     pub fn mappings(&self, d: usize) -> Vec<Mapping> {
