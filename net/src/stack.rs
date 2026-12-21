@@ -27,6 +27,12 @@ pub const HELD: usize = 8;
 /// Frames ready to send.
 pub const OUT: usize = 8;
 pub const PINGS: usize = 4;
+/// What one session may take of the shared tables, so that a client cannot
+/// leave the others none: frames held for ARP, outstanding pings, frames
+/// waiting to go out.
+pub const HELD_PER_SESSION: usize = 2;
+pub const PINGS_PER_SESSION: usize = 1;
+pub const OUT_PER_SESSION: usize = 4;
 /// Completions that can wait. Every one answers a request that is
 /// outstanding, and outstanding requests are bounded by `SESSIONS * HANDLES *
 /// POSTED + HELD + PINGS`, which is under this.
@@ -107,6 +113,8 @@ pub struct Stats {
     pub tx_frames: u64,
     pub tx_dropped: u64,
     pub arp_replies: u64,
+    pub rx_spoofed: u64,
+    pub tx_revoked: u64,
     pub echo_replies: u64,
     pub echo_limited: u64,
     pub unreachable_sent: u64,
@@ -125,17 +133,19 @@ const EPHEMERAL_SPAN: u64 = 16_384;
 
 /// (node, generation) of a grant, so a node reused later is not mistaken for
 /// the one a socket was made under.
-type Owner = (u8, u32);
+type Owner = (u8, u64);
 
 #[derive(Clone, Copy)]
 struct Frame {
     len: usize,
     bytes: [u8; FRAME],
     owner: Option<Owner>,
+    /// The session that asked for it, for the per-session share of `out`.
+    session: Option<u8>,
 }
 
 impl Frame {
-    const EMPTY: Frame = Frame { len: 0, bytes: [0; FRAME], owner: None };
+    const EMPTY: Frame = Frame { len: 0, bytes: [0; FRAME], owner: None, session: None };
 }
 
 #[derive(Clone, Copy)]
@@ -149,21 +159,34 @@ struct Posted {
 struct Udp {
     owner: Owner,
     port: u16,
+    /// The stack picked the port: the grant's `local_ports` do not apply
+    /// (5.4), on the way out or the way in.
+    ephemeral: bool,
     peer: Option<(Ipv4Addr, u16)>,
     posted: [Posted; POSTED],
     count: usize,
+}
+
+impl Udp {
+    /// What the grant is asked about this socket's own port.
+    fn local(&self) -> Local {
+        if self.ephemeral { Local::Ephemeral } else { Local::Port(self.port) }
+    }
 }
 
 #[derive(Clone, Copy)]
 struct Session {
     open: bool,
     token: u64,
+    /// The grant the session was opened under: it is charged to it, and ends
+    /// when it is revoked.
+    opener: Owner,
     grants: [Option<Owner>; GRANTS_PER_SESSION],
     sockets: [Option<Udp>; HANDLES],
 }
 
 impl Session {
-    const CLOSED: Session = Session { open: false, token: 0, grants: [None; GRANTS_PER_SESSION], sockets: [None; HANDLES] };
+    const CLOSED: Session = Session { open: false, token: 0, opener: (0, 0), grants: [None; GRANTS_PER_SESSION], sockets: [None; HANDLES] };
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -248,7 +271,6 @@ pub struct Stack {
     isn: [u8; 16],
     secret: [u8; 16],
     counter: u64,
-    ip_id: u16,
     arp: ArpCache,
     grants: Tree,
     sessions: [Session; SESSIONS],
@@ -265,6 +287,15 @@ pub struct Stack {
     stats: Stats,
 }
 
+/// What a `REVOKE` took away.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Revoked {
+    /// A bit per grant node removed.
+    pub nodes: u32,
+    /// A bit per session ended.
+    pub sessions: u16,
+}
+
 fn map_grant(error: grant::Error) -> Status {
     match error {
         grant::Error::Revoked => Status::Revoked,
@@ -275,9 +306,30 @@ fn map_grant(error: grant::Error) -> Status {
     }
 }
 
-fn unicast(ip: Ipv4Addr) -> bool {
+/// A host address that is not broadcast, loopback, multicast, "this
+/// network" (0/8) or reserved.
+fn host_address(ip: Ipv4Addr) -> bool {
     let [a, ..] = ip.0;
-    ip != Ipv4Addr::UNSPECIFIED && ip != Ipv4Addr::BROADCAST && a != 127 && a < 224
+    a != 0 && ip != Ipv4Addr::BROADCAST && a != 127 && a < 224
+}
+
+fn group_mac(mac: Mac) -> bool {
+    mac.0[0] & 1 != 0
+}
+
+/// Compares in time that does not depend on where the words differ.
+fn ct_eq(a: u64, b: u64) -> bool {
+    let x = a ^ b;
+    core::hint::black_box(x | x.wrapping_neg()) >> 63 == 0
+}
+
+/// Overwrites `bytes` with zeros in a way the compiler may not drop.
+pub fn wipe(bytes: &mut [u8]) {
+    for b in bytes.iter_mut() {
+        *b = 0;
+    }
+    core::hint::black_box(&*bytes);
+    core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
 }
 
 impl Stack {
@@ -292,7 +344,7 @@ impl Stack {
         let (a, b) = key.split_at(16);
         isn.copy_from_slice(a);
         secret.copy_from_slice(b);
-        let sockets = (SESSIONS * HANDLES) as u32;
+        let sockets = (SESSIONS * HANDLES + grant::NODES) as u32;
         Stack {
             cfg: config,
             link_up: false,
@@ -300,7 +352,6 @@ impl Stack {
             isn,
             secret,
             counter: 0,
-            ip_id: 0,
             arp: ArpCache::new(),
             grants: Tree::new(Spec::everything(sockets)),
             sessions: [Session::CLOSED; SESSIONS],
@@ -316,6 +367,31 @@ impl Stack {
             unreachable_window: Window { start: 0, count: 0 },
             stats: Stats::default(),
         }
+    }
+
+    /// As [`Stack::new`], and the caller's copy of the key is wiped.
+    pub fn new_wiping(config: Config, key: &mut [u8; 32]) -> Stack {
+        let stack = Stack::new(config, *key);
+        wipe(key);
+        stack
+    }
+
+    /// A destination or source that is a single host: not broadcast (the
+    /// limited one, or this subnet's), not the subnet's network address, not
+    /// 0/8, loopback, multicast or reserved.
+    fn unicast(&self, ip: Ipv4Addr) -> bool {
+        if !host_address(ip) {
+            return false;
+        }
+        let len = self.cfg.prefix;
+        if len < 31 && self.in_subnet(ip) {
+            let host = !(u32::MAX << (32 - u32::from(len.min(32)))) & u32::from_be_bytes(ip.0);
+            let all = !(u32::MAX << (32 - u32::from(len.min(32))));
+            if host == 0 || host == all {
+                return false;
+            }
+        }
+        true
     }
 
     /// The key TCP (stage N5) seeds its initial sequence numbers with.
@@ -434,8 +510,10 @@ impl Stack {
             token = 1;
         }
         let owner: Owner = (index as u8, self.grants.generation(index));
+        // A session is charged to the grant it is opened under.
+        self.grants.take_session(index).map_err(map_grant)?;
         if let Some(s) = self.sessions.get_mut(slot) {
-            *s = Session { open: true, token, ..Session::CLOSED };
+            *s = Session { open: true, token, opener: owner, ..Session::CLOSED };
             if let Some(first) = s.grants.first_mut() {
                 *first = Some(owner);
             }
@@ -445,7 +523,7 @@ impl Stack {
 
     fn check_token(&self, session: usize, token: u64) -> Result<(), Status> {
         match self.sessions.get(session) {
-            Some(s) if s.open && s.token == token => Ok(()),
+            Some(s) if s.open && ct_eq(s.token, token) => Ok(()),
             _ => Err(Status::Denied),
         }
     }
@@ -476,7 +554,14 @@ impl Stack {
     /// it is sent, and no answer is left queued for it.
     pub fn drop_session(&mut self, session: usize) {
         let Some(s) = self.sessions.get_mut(session) else { return };
-        let sockets = core::mem::replace(s, Session::CLOSED).sockets;
+        if !s.open {
+            return;
+        }
+        let ended = core::mem::replace(s, Session::CLOSED);
+        if self.grant_of(ended.opener) {
+            self.grants.give_session(usize::from(ended.opener.0));
+        }
+        let sockets = ended.sockets;
         for sock in sockets.iter().flatten() {
             if self.grant_of(sock.owner) {
                 self.grants.give_socket(usize::from(sock.owner.0));
@@ -509,10 +594,21 @@ impl Stack {
     /// `REVOKE`: removes grant `child`, a direct child of `badge`'s, and
     /// everything under it: their sockets close (posted buffers come back
     /// as `Revoked`), what they held for ARP is dropped, their pings end.
-    pub fn revoke(&mut self, badge: u64, child: u32) -> Result<(), Status> {
+    ///
+    /// Sessions opened under a revoked grant end too. The answer says which
+    /// grant nodes went (a bit each) and which sessions ended (a bit each),
+    /// for the caller to release what it holds for them.
+    pub fn revoke(&mut self, badge: u64, child: u32) -> Result<Revoked, Status> {
         let caller = self.grants.find(badge).map_err(map_grant)?;
         let mask = self.grants.revoke(caller, usize::try_from(child).map_err(|_| Status::Denied)?).map_err(map_grant)?;
         let revoked = |o: Owner| mask & 1u32.checked_shl(u32::from(o.0)).unwrap_or(0) != 0;
+        let mut ended = 0u16;
+        for n in 0..SESSIONS {
+            if self.sessions.get(n).is_some_and(|s| s.open && revoked(s.opener)) {
+                self.drop_session(n);
+                ended |= 1 << n;
+            }
+        }
         for n in 0..SESSIONS {
             if let Some(s) = self.sessions.get_mut(n) {
                 for g in s.grants.iter_mut() {
@@ -545,7 +641,7 @@ impl Stack {
                 self.end_ping(k, Status::Revoked, 0);
             }
         }
-        Ok(())
+        Ok(Revoked { nodes: mask, sessions: ended })
     }
 
     // ---- sockets ----
@@ -582,7 +678,7 @@ impl Stack {
         if !grant::permits(&spec, &flow) {
             return Err(Status::Denied);
         }
-        if peer.is_some_and(|(ip, _)| !unicast(ip)) {
+        if peer.is_some_and(|(ip, _)| !self.unicast(ip)) {
             return Err(Status::Invalid);
         }
         let handle = self
@@ -598,7 +694,7 @@ impl Stack {
             local_port
         };
         self.grants.take_socket(usize::from(owner.0)).map_err(map_grant)?;
-        let sock = Udp { owner, port, peer, posted: [Posted { tag: 0, offset: 0, capacity: 0 }; POSTED], count: 0 };
+        let sock = Udp { owner, port, ephemeral: local_port == 0, peer, posted: [Posted { tag: 0, offset: 0, capacity: 0 }; POSTED], count: 0 };
         if let Some(slot) = self.sessions.get_mut(session).and_then(|s| s.sockets.get_mut(handle)) {
             *slot = Some(sock);
         }
@@ -680,13 +776,14 @@ impl Stack {
 
     // ---- building frames ----
 
+    /// The IP identification: keyed and different every time, so it tells a
+    /// listener nothing of how much this host sends.
     fn next_id(&mut self) -> u16 {
-        self.ip_id = self.ip_id.wrapping_add(1);
-        self.ip_id
+        self.hash(b"id") as u16
     }
 
-    fn ip_frame(&mut self, dst_mac: Mac, dst: Ipv4Addr, protocol: u8, payload: &[u8], owner: Option<Owner>) -> Option<Frame> {
-        let mut frame = Frame { owner, ..Frame::EMPTY };
+    fn ip_frame(&mut self, dst_mac: Mac, dst: Ipv4Addr, protocol: u8, payload: &[u8], owner: Option<Owner>, session: Option<usize>) -> Option<Frame> {
+        let mut frame = Frame { owner, session: session.map(|s| s as u8), ..Frame::EMPTY };
         let repr = ipv4::Repr { tos: 0, id: self.next_id(), dont_fragment: true, ttl: 64, protocol, src: self.cfg.ip, dst };
         ethernet::emit_header(&mut frame.bytes, dst_mac, self.cfg.mac, ethernet::ETHERTYPE_IPV4).ok()?;
         let body = frame.bytes.get_mut(ethernet::HEADER_LEN..)?;
@@ -723,7 +820,7 @@ impl Stack {
 
     /// Where a frame for `dst` goes: our own MAC for our own address (the
     /// service loops it back), the cache's answer, or a held slot waits.
-    fn route(&mut self, now: u64, dst: Ipv4Addr) -> Result<Route, Status> {
+    fn route(&mut self, now: u64, session: usize, dst: Ipv4Addr) -> Result<Route, Status> {
         if dst == self.cfg.ip {
             return Ok(Route::Mac(self.cfg.mac));
         }
@@ -732,6 +829,9 @@ impl Stack {
             return Ok(Route::Mac(mac));
         }
         let slot = self.held.iter().position(|h| !h.used).ok_or(Status::Full)?;
+        if self.held.iter().filter(|h| h.used && h.session == session).count() >= HELD_PER_SESSION {
+            return Err(Status::Full);
+        }
         match self.arp.lookup(now, hop, Some(slot as u32)) {
             Lookup::Hit(mac) => Ok(Route::Mac(mac)),
             Lookup::Pending { .. } => Ok(Route::Pending),
@@ -743,15 +843,18 @@ impl Stack {
     /// Queues `frame` (an IP frame whose destination MAC is not known yet, if
     /// `route` says pending) after `route`.
     fn dispatch(&mut self, now: u64, dst: Ipv4Addr, protocol: u8, payload: &[u8], owner: Owner, session: usize, tag: u64, kind: HeldKind) -> Result<Sent, Status> {
-        let route = self.route(now, dst)?;
+        let route = self.route(now, session, dst)?;
         let mac = match route {
             Route::Mac(mac) => mac,
             Route::Pending => Mac::ZERO,
         };
-        let frame = self.ip_frame(mac, dst, protocol, payload, Some(owner)).ok_or(Status::Invalid)?;
+        let frame = self.ip_frame(mac, dst, protocol, payload, Some(owner), Some(session)).ok_or(Status::Invalid)?;
         match route {
             Route::Mac(_) => {
-                if self.out_len == OUT {
+                let mine = (0..self.out_len)
+                    .filter(|k| self.out.get((self.out_head + k) % OUT).is_some_and(|f| f.session == Some(session as u8)))
+                    .count();
+                if self.out_len == OUT || mine >= OUT_PER_SESSION {
                     return Err(Status::Full);
                 }
                 self.push_out(frame);
@@ -822,14 +925,14 @@ impl Stack {
             (None, Some(t)) => t,
             _ => return Err(Status::Invalid),
         };
-        if !unicast(dst) && dst != self.cfg.ip || port == 0 {
+        if !self.unicast(dst) && dst != self.cfg.ip || port == 0 {
             return Err(Status::Invalid);
         }
         if !self.grant_of(sock.owner) {
             return Err(Status::Revoked);
         }
         let spec = *self.grants.spec(usize::from(sock.owner.0)).ok_or(Status::Revoked)?;
-        let flow = Flow { role: role::UDP, remote: Some(dst), remote_port: Some(port), local: Some(Local::Port(sock.port)) };
+        let flow = Flow { role: role::UDP, remote: Some(dst), remote_port: Some(port), local: Some(sock.local()) };
         if !grant::permits(&spec, &flow) {
             return Err(Status::Denied);
         }
@@ -853,10 +956,13 @@ impl Stack {
         if !grant::permits(&spec, &flow) {
             return Err(Status::Denied);
         }
-        if !unicast(dst) && dst != self.cfg.ip {
+        if !self.unicast(dst) && dst != self.cfg.ip {
             return Err(Status::Invalid);
         }
         let slot = self.pings.iter().position(|p| !p.used).ok_or(Status::Full)?;
+        if self.pings.iter().filter(|p| p.used && p.session == session).count() >= PINGS_PER_SESSION {
+            return Err(Status::Full);
+        }
         let ident = self.hash(b"ping") as u16;
         let mut message = [0u8; icmp::HEADER_LEN + MAX_PING];
         let n = icmp::emit(&mut message, &icmp::Echo { kind: icmp::Kind::Request, ident, seq, data: payload }).map_err(|_| Status::Invalid)?;
@@ -913,6 +1019,7 @@ impl Stack {
             };
             // The egress check, again, for a frame that waited.
             if frame.owner.is_some_and(|o| !self.grant_of(o)) {
+                self.stats.tx_revoked += 1;
                 continue;
             }
             let (head, body) = buf.split_at_mut(HEADER);
@@ -960,7 +1067,24 @@ impl Stack {
     /// answer, if the frame was a datagram for a socket with a buffer
     /// posted, says where to copy it. Everything else the frame causes is
     /// queued for `transmit` and `event`.
+    ///
+    /// The network is not trusted to be anyone: a frame whose Ethernet
+    /// source is ours or a group address, or whose IP source is our own
+    /// address, is dropped (and counted in `rx_spoofed`). Only
+    /// [`Stack::receive_local`] takes a frame the stack itself made.
     pub fn receive<'f>(&mut self, now: u64, frame: &'f [u8]) -> Option<Delivery<'f>> {
+        self.receive_from(now, frame, true)
+    }
+
+    /// A frame this stack sent to its own address (a client talking to
+    /// another on the same host), which never reached the device. It must
+    /// be from us to us; anything else is dropped. This is the only way a
+    /// frame can carry our own address as its source.
+    pub fn receive_local<'f>(&mut self, now: u64, frame: &'f [u8]) -> Option<Delivery<'f>> {
+        self.receive_from(now, frame, false)
+    }
+
+    fn receive_from<'f>(&mut self, now: u64, frame: &'f [u8], wire: bool) -> Option<Delivery<'f>> {
         self.stats.rx_frames += 1;
         if self.gone {
             return None;
@@ -985,6 +1109,21 @@ impl Stack {
             return None;
         }
         let sender_mac = parsed.eth.src;
+        let ours = |ip: Ipv4Addr| ip == self.cfg.ip;
+        let source = match &parsed.payload {
+            Payload::Icmp(ip, _) | Payload::Udp(ip, _) | Payload::Other(ip, _) => Some(ip.src),
+            Payload::Arp(_) => None,
+        };
+        if wire {
+            if sender_mac == self.cfg.mac || group_mac(sender_mac) || source.is_some_and(ours) {
+                self.stats.rx_spoofed += 1;
+                return None;
+            }
+        } else if sender_mac != self.cfg.mac || parsed.eth.dst != self.cfg.mac || source.is_none_or(|s| !ours(s)) {
+            self.stats.rx_spoofed += 1;
+            return None;
+        }
+        let broadcast = parsed.eth.dst == Mac::BROADCAST;
         match parsed.payload {
             Payload::Arp(p) => {
                 self.on_arp(now, &p);
@@ -1006,11 +1145,11 @@ impl Stack {
                     self.stats.rx_not_for_us += 1;
                     return None;
                 }
-                if !unicast(ip.src) && ip.src != self.cfg.ip {
+                if !self.unicast(ip.src) && ip.src != self.cfg.ip {
                     self.stats.rx_malformed += 1;
                     return None;
                 }
-                self.on_udp(now, sender_mac, parsed.eth.payload, ip.src, &d)
+                self.on_udp(now, sender_mac, broadcast, parsed.eth.payload, ip.src, &d)
             }
             Payload::Other(..) => {
                 self.stats.rx_other += 1;
@@ -1037,7 +1176,7 @@ impl Stack {
     }
 
     fn on_echo_request(&mut self, now: u64, to_mac: Mac, from: Ipv4Addr, echo: &icmp::Echo<'_>) {
-        if !unicast(from) && from != self.cfg.ip {
+        if group_mac(to_mac) || !self.unicast(from) && from != self.cfg.ip {
             return;
         }
         if !self.echo_window.allow(now) {
@@ -1048,7 +1187,7 @@ impl Stack {
         let reply = icmp::Echo { kind: icmp::Kind::Reply, ..*echo };
         let Ok(n) = icmp::emit(&mut message, &reply) else { return };
         let Some(body) = message.get(..n) else { return };
-        if let Some(f) = self.ip_frame(to_mac, from, ipv4::PROTO_ICMP, body, None) {
+        if let Some(f) = self.ip_frame(to_mac, from, ipv4::PROTO_ICMP, body, None, None) {
             if self.push_out(f) {
                 self.stats.echo_replies += 1;
             }
@@ -1067,7 +1206,7 @@ impl Stack {
         }
     }
 
-    fn on_udp<'f>(&mut self, now: u64, sender_mac: Mac, ip_packet: &[u8], src: Ipv4Addr, d: &udp::Datagram<'f>) -> Option<Delivery<'f>> {
+    fn on_udp<'f>(&mut self, now: u64, sender_mac: Mac, broadcast: bool, ip_packet: &[u8], src: Ipv4Addr, d: &udp::Datagram<'f>) -> Option<Delivery<'f>> {
         let found = (0..SESSIONS).find_map(|n| {
             let s = self.sessions.get(n)?;
             let h = s.sockets.iter().position(|u| u.is_some_and(|u| u.port == d.dst_port))?;
@@ -1075,13 +1214,15 @@ impl Stack {
         });
         let Some((n, h)) = found else {
             self.stats.rx_no_socket += 1;
-            self.port_unreachable(now, sender_mac, ip_packet, src);
+            if !broadcast {
+                self.port_unreachable(now, sender_mac, ip_packet, src);
+            }
             return None;
         };
         let sock = self.sessions.get(n)?.sockets.get(h).copied().flatten()?;
         // What a socket hears is bounded by its grant, as what it says is.
         let spec = self.grants.is_live(usize::from(sock.owner.0), sock.owner.1).then(|| self.grants.spec(usize::from(sock.owner.0)).copied()).flatten();
-        let flow = Flow { role: role::UDP, remote: Some(src), remote_port: Some(d.src_port), local: Some(Local::Port(sock.port)) };
+        let flow = Flow { role: role::UDP, remote: Some(src), remote_port: Some(d.src_port), local: Some(sock.local()) };
         if spec.is_none_or(|spec| !grant::permits(&spec, &flow)) || sock.peer.is_some_and(|p| p != (src, d.src_port)) {
             self.stats.rx_denied += 1;
             return None;
@@ -1110,7 +1251,7 @@ impl Stack {
     }
 
     fn port_unreachable(&mut self, now: u64, to_mac: Mac, ip_packet: &[u8], to: Ipv4Addr) {
-        if !unicast(to) && to != self.cfg.ip {
+        if group_mac(to_mac) || !self.unicast(to) && to != self.cfg.ip {
             return;
         }
         if !self.unreachable_window.allow(now) {
@@ -1122,7 +1263,7 @@ impl Stack {
         let mut message = [0u8; 8 + 68];
         let Ok(n) = icmp::emit_dest_unreachable(&mut message, icmp::PORT_UNREACHABLE, quote) else { return };
         let Some(body) = message.get(..n) else { return };
-        if let Some(f) = self.ip_frame(to_mac, to, ipv4::PROTO_ICMP, body, None) {
+        if let Some(f) = self.ip_frame(to_mac, to, ipv4::PROTO_ICMP, body, None, None) {
             if self.push_out(f) {
                 self.stats.unreachable_sent += 1;
             }

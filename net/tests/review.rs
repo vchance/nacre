@@ -47,10 +47,10 @@ fn echo_from(dst_mac: Mac, src_mac: Mac, src: Ipv4Addr, dst: Ipv4Addr) -> Vec<u8
     eth_ip(dst_mac, src_mac, &repr(src, dst, ipv4::PROTO_ICMP), &m[..n])
 }
 
-fn arp_reply(from: (Mac, Ipv4Addr)) -> Vec<u8> {
+fn arp_request(from: (Mac, Ipv4Addr)) -> Vec<u8> {
     let mut b = vec![0u8; 14 + 28];
-    ethernet::emit_header(&mut b, ME, from.0, ethernet::ETHERTYPE_ARP).unwrap();
-    let p = arp::Packet { operation: arp::Operation::Reply, sender_mac: from.0, sender_ip: from.1, target_mac: ME, target_ip: US };
+    ethernet::emit_header(&mut b, Mac::BROADCAST, from.0, ethernet::ETHERTYPE_ARP).unwrap();
+    let p = arp::Packet { operation: arp::Operation::Request, sender_mac: from.0, sender_ip: from.1, target_mac: Mac::ZERO, target_ip: US };
     arp::emit(&mut b[14..], &p).unwrap();
     b
 }
@@ -80,7 +80,7 @@ fn session(s: &mut Stack) -> (usize, u64, u64) {
 }
 
 fn learn(s: &mut Stack, ip: Ipv4Addr, mac: Mac) {
-    s.receive(0, &arp_reply((mac, ip)));
+    s.receive(0, &arp_request((mac, ip)));
     drain(s, 0);
 }
 
@@ -217,6 +217,9 @@ fn s3_one_session_holds_at_most_a_few_frames_pings_and_queued_frames() {
     assert!(held <= 2, "{held} frames held for one session");
     assert_eq!(s.send_to(0, b, hb, Some((Ipv4Addr([10, 0, 2, 40]), 9)), b"x", 1), Ok(Sent::Pending));
     // Pings: one at a time per session.
+    let mut s = stack();
+    let (a, _, root) = session(&mut s);
+    let (b, _, _) = session(&mut s);
     assert_eq!(s.ping(0, a, root, DNS, 1, b"", 2), Ok(Sent::Pending));
     assert_eq!(s.ping(0, a, root, DNS, 2, b"", 3), Err(Status::Full));
     assert!(s.ping(0, b, root, DNS, 1, b"", 4).is_ok());
@@ -231,4 +234,138 @@ fn s3_one_session_holds_at_most_a_few_frames_pings_and_queued_frames() {
     assert!(sent < nacre_net::stack::OUT, "{sent} queued for one session");
     assert_eq!(s.send_to(1, b, hb, Some((GW, 9)), b"x", 1), Ok(Sent::Done));
     let _ = events(&mut s);
+}
+
+// ---- B2: a badge never names a grant made later ----
+
+#[test]
+fn b2_the_generation_has_59_bits_and_a_node_at_the_end_is_retired() {
+    use nacre_net::grant::{Error, Tree, GEN_BITS, MAX_GENERATION};
+    assert_eq!(GEN_BITS, 59);
+    assert_eq!(MAX_GENERATION, (1 << 59) - 1);
+    // The old layout wrapped at 2^32 revocations of one node: that is no
+    // longer within reach, and the badge's index bits stay out of the way.
+    let wide = grant::badge(31, MAX_GENERATION);
+    assert_eq!(grant::split(wide), (31, MAX_GENERATION));
+    assert_eq!(grant::badge(32, 1), 0, "an index no node has names nothing");
+    assert_eq!(grant::badge(1, 0), 0);
+    assert_eq!(grant::badge(1, MAX_GENERATION + 1), 0);
+
+    let mut t = Tree::new(Spec::everything(10));
+    let (a, first) = t.derive(0, Spec { sockets: 1, ..Spec::everything(0) }).unwrap();
+    t.age(a, MAX_GENERATION - 1);
+    t.revoke(0, a).unwrap();
+    assert!(!t.retired(a));
+    // The last generation is made once...
+    let (again, last) = t.derive(0, Spec { sockets: 1, ..Spec::everything(0) }).unwrap();
+    assert_eq!(again, a);
+    assert_eq!(grant::split(last), (a as u32, MAX_GENERATION));
+    // ...and then the node is retired: never made again, so no stale badge
+    // can name a new grant.
+    t.revoke(0, a).unwrap();
+    assert!(t.retired(a));
+    for _ in 0..40 {
+        match t.derive(0, Spec { sockets: 0, ..Spec::everything(0) }) {
+            Ok((i, b)) => assert!(i != a && b != first && b != last),
+            Err(e) => {
+                assert!(matches!(e, Error::Full | Error::Quota));
+                break;
+            }
+        }
+    }
+    assert_eq!(t.find(first), Err(Error::Revoked));
+    assert_eq!(t.find(last), Err(Error::Revoked));
+}
+
+#[test]
+fn b2_the_grant_tree_keeps_working_with_a_retired_node() {
+    use nacre_net::grant::{Tree, MAX_GENERATION};
+    let mut t = Tree::new(Spec::everything(100));
+    let (a, _) = t.derive(0, Spec { sockets: 1, ..Spec::everything(0) }).unwrap();
+    t.age(a, MAX_GENERATION);
+    t.revoke(0, a).unwrap();
+    assert!(t.retired(a));
+    // Every other node can still be made, one fewer than before.
+    let mut made = 0;
+    while t.derive(0, Spec { sockets: 1, ..Spec::everything(0) }).is_ok() {
+        made += 1;
+    }
+    assert_eq!(made, grant::NODES - 2);
+}
+
+// ---- B1 again: loopback is its own entry ----
+
+#[test]
+fn b1_only_a_frame_from_us_to_us_enters_by_the_loopback() {
+    let mut s = stack();
+    let (n, token, root) = session(&mut s);
+    let g = s.derive(root, only_us().pack()).unwrap();
+    s.add_grant(n, token, g).unwrap();
+    let h = s.udp_open(n, g, 7000, None).unwrap();
+    s.recv(n, h, 1, 0, 100).unwrap();
+    // Not from us: the wire's frames do not go in by this door.
+    assert!(s.receive_local(0, &udp_frame(GW, 1, US, 7000, b"x")).is_none());
+    assert!(s.receive_local(0, &udp_frame(US, 1, US, 7000, b"x")).is_none(), "from the gateway's MAC");
+    // From us to us.
+    assert!(s.receive_local(0, &udp_from(ME, ME, US, 1, US, 7000, b"x")).is_some());
+}
+
+// ---- nits ----
+
+#[test]
+fn a_subnets_network_and_broadcast_addresses_are_not_hosts() {
+    let mut s = stack();
+    let (n, _, root) = session(&mut s);
+    for bad in [[10, 0, 2, 0], [10, 0, 2, 255], [0, 1, 2, 3], [255, 255, 255, 255], [127, 0, 0, 1], [224, 0, 0, 1]] {
+        assert_eq!(s.udp_open(n, root, 0, Some((Ipv4Addr(bad), 9))), Err(Status::Invalid), "{bad:?}");
+    }
+    let h = s.udp_open(n, root, 0, None).unwrap();
+    assert_eq!(s.send_to(0, n, h, Some((Ipv4Addr([10, 0, 2, 255]), 9)), b"x", 1), Err(Status::Invalid));
+    assert_eq!(s.ping(0, n, root, Ipv4Addr([10, 0, 2, 0]), 1, b"", 1), Err(Status::Invalid));
+    assert!(s.udp_open(n, root, 0, Some((Ipv4Addr([10, 0, 2, 254]), 9))).is_ok());
+}
+
+#[test]
+fn a_frame_queued_for_a_grant_that_is_revoked_is_counted_when_dropped() {
+    let mut s = stack();
+    let root = s.root_badge();
+    let (n, token) = s.open_session(root).unwrap();
+    let g = s.derive(root, Spec { sockets: 2, ..Spec::everything(0) }.pack()).unwrap();
+    s.add_grant(n, token, g).unwrap();
+    learn(&mut s, GW, GW_MAC);
+    let h = s.udp_open(n, g, 4000, None).unwrap();
+    assert_eq!(s.send_to(1, n, h, Some((GW, 9)), b"x", 1), Ok(Sent::Done));
+    s.revoke(root, grant::split(g).0).unwrap();
+    assert!(drain(&mut s, 1).is_empty());
+    assert_eq!(s.stats().tx_revoked, 1);
+}
+
+#[test]
+fn the_ip_identification_is_not_a_counter() {
+    let mut s = stack();
+    let (n, _, root) = session(&mut s);
+    learn(&mut s, GW, GW_MAC);
+    let h = s.udp_open(n, root, 4000, None).unwrap();
+    let mut ids = Vec::new();
+    for k in 0..6 {
+        s.send_to(1, n, h, Some((GW, 9)), b"x", k).unwrap();
+        for f in drain(&mut s, 1) {
+            let Payload::Udp(ip, _) = frame::parse(&f).unwrap().payload else { panic!() };
+            ids.push(ip.id);
+        }
+    }
+    assert!(ids.windows(2).any(|w| w[1] != w[0].wrapping_add(1)), "{ids:?}");
+}
+
+#[test]
+fn the_callers_copy_of_the_key_is_wiped() {
+    let mut key = [0xa5u8; 32];
+    let s = Stack::new_wiping(Config { mac: ME, ip: US, prefix: 24, gateway: GW }, &mut key);
+    assert_eq!(key, [0u8; 32]);
+    // And the stack still has it: tokens differ from those of a zero key.
+    let mut a = s;
+    let mut b = Stack::new(Config { mac: ME, ip: US, prefix: 24, gateway: GW }, [0; 32]);
+    let ta = a.open_session(a.root_badge()).unwrap().1;
+    let tb = b.open_session(b.root_badge()).unwrap().1;
+    assert_ne!(ta, tb);
 }

@@ -384,7 +384,7 @@ fn revoking_a_grant_closes_its_sockets_and_stops_held_frames() {
     assert_eq!(s.ping(0, n, g, GW, 1, b"", 23).map(|_| ()), Err(Status::Full).or(Ok(())));
     drain(&mut s, 0); // the ARP request
     assert_eq!(s.grants().usage(0).map(|u| u.1), Some(4));
-    s.revoke(root, (g >> 32) as u32).unwrap();
+    s.revoke(root, nacre_net::grant::split(g).0).unwrap();
     assert_eq!(s.grants().usage(0).map(|u| u.1), Some(0), "quota back");
     let ev = events(&mut s);
     assert!(ev.contains(&Event { session: n, tag: 21, kind: Kind::Recv(Status::Revoked) }), "{ev:?}");
@@ -483,15 +483,15 @@ fn two_sessions_talk_over_the_stacks_own_address() {
     let out = drain(&mut s, 0);
     assert_eq!(out.len(), 1);
     assert_eq!(parse(&out[0]).eth.dst, ME, "addressed to ourselves: the service loops it back");
-    let d = s.receive(0, &out[0]).expect("delivered to b");
+    let d = s.receive_local(0, &out[0]).expect("delivered to b");
     assert_eq!((d.session, d.handle, d.tag, d.offset, d.from, d.payload), (b, hb, 5, 128, (US, 6000), &b"ping pong"[..]));
     // And a ping to ourselves answers.
     assert!(s.ping(1, a, root, US, 3, b"abc", 77).is_ok());
     for f in drain(&mut s, 1) {
-        s.receive(1, &f);
+        s.receive_local(1, &f);
     }
     for f in drain(&mut s, 1) {
-        s.receive(1, &f);
+        s.receive_local(1, &f);
     }
     assert_eq!(events(&mut s), vec![Event { session: a, tag: 77, kind: Kind::Ping { status: Status::Ok, rtt_ms: 0 } }]);
 }

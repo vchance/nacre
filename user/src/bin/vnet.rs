@@ -690,6 +690,12 @@ impl Driver {
                     let id = self.tx.check(pool, d.offset, d.length, lengths);
                     let id = id.and_then(|id| if d.pool == 1 { Ok(id) } else { Err(Misuse::Offset) });
                     let id = id.map_err(Stop::Stack)?;
+                    // The stack checks its own header; so does the driver,
+                    // since the device reads what is in the buffer.
+                    let mut header = [0u8; HEADER];
+                    let probe = Descriptor { pool: 1, offset: d.offset, length: HEADER as u32, ..Descriptor::default() };
+                    self.pools.copy_out(&probe, &mut header).map_err(|_| Stop::Ring)?;
+                    nacre_virtio::net::tx_header(&header).map_err(Stop::Stack)?;
                     self.tx_tag[usize::from(id)] = d.tag;
                     self.give_tx(id, d.length).map_err(Stop::Stack)?;
                     self.counts.sent += 1;

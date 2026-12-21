@@ -9,9 +9,19 @@
 //! parent's unallocated share. [`Tree::revoke`] removes a child and
 //! everything under it and gives its quota back.
 //!
-//! A holder presents a grant as a badge: index in the high 32 bits, the
-//! node's generation in the low 32 (never 0). A node that is revoked and
-//! reused has a higher generation, so a stale badge is [`Error::Revoked`].
+//! A holder presents a grant as a badge: the node's index in the top
+//! [`INDEX_BITS`] bits (32 nodes), its generation in the low [`GEN_BITS`]
+//! (never 0). A node that is revoked and reused has a higher generation, so
+//! a stale badge is [`Error::Revoked`]. The generation cannot wrap: a node
+//! whose generation would pass [`MAX_GENERATION`] is retired and never made
+//! again (a stale badge can then never name a new grant), and the service
+//! also revokes, in the kernel, the endpoints it handed out for a grant.
+//!
+//! Every node costs its parent at least one unit of quota (a grant with no
+//! sockets still takes a grant node), and a grant may have as many sessions
+//! open as it has sockets, and one at least (so a grant for pings only can
+//! be used at all). A client with a grant therefore cannot take the tree or
+//! the session table for others, only what its own quota covers.
 //!
 //! [`permits`] is the one function that decides whether a flow is allowed.
 //! The stack calls it when a socket is made and again whenever it sends.
@@ -30,6 +40,13 @@ pub mod role {
 
 /// Grants in the tree, the root included.
 pub const NODES: usize = 32;
+/// Bits of a badge that say which node: `NODES` is `1 << INDEX_BITS`.
+pub const INDEX_BITS: u32 = 5;
+/// Bits of a badge that say which generation of the node.
+pub const GEN_BITS: u32 = 64 - INDEX_BITS;
+/// The last generation a node has; a node revoked at it is retired.
+pub const MAX_GENERATION: u64 = (1 << GEN_BITS) - 1;
+const _: () = assert!(NODES == 1 << INDEX_BITS);
 /// Most sockets (and so quota) the root grant starts with.
 pub const MAX_BACKLOG: u16 = 128;
 
@@ -213,22 +230,32 @@ pub enum Error {
     NotChild,
 }
 
-/// A badge for node `index` at `generation`.
-pub fn badge(index: u32, generation: u32) -> u64 {
-    u64::from(index) << 32 | u64::from(generation)
+/// A badge for node `index` at `generation`. An index no node has, or a
+/// generation of 0 or past [`MAX_GENERATION`], makes 0, which names nothing.
+pub fn badge(index: u32, generation: u64) -> u64 {
+    if index as usize >= NODES || generation == 0 || generation > MAX_GENERATION {
+        return 0;
+    }
+    u64::from(index) << GEN_BITS | generation
 }
 
 /// The node and generation a badge names.
-pub fn split(badge: u64) -> (u32, u32) {
-    ((badge >> 32) as u32, badge as u32)
+pub fn split(badge: u64) -> (u32, u64) {
+    ((badge >> GEN_BITS) as u32, badge & MAX_GENERATION)
 }
 
 #[derive(Clone, Copy, Debug)]
 struct Node {
     live: bool,
-    generation: u32,
+    /// Never made again: its generation was used up.
+    retired: bool,
+    generation: u64,
     parent: u8,
     spec: Spec,
+    /// What it costs its parent's quota: its sockets, and at least 1.
+    charge: u32,
+    /// Sessions open under it.
+    sessions: u32,
     /// Sockets open directly under this node.
     open: u32,
     /// Quota handed to children.
@@ -244,7 +271,7 @@ pub struct Tree {
 impl Tree {
     /// A tree with one node, the root, at index 0, generation 1.
     pub fn new(root: Spec) -> Tree {
-        let empty = Node { live: false, generation: 0, parent: 0, spec: root, open: 0, lent: 0 };
+        let empty = Node { live: false, retired: false, generation: 0, parent: 0, spec: root, charge: 0, sessions: 0, open: 0, lent: 0 };
         let mut nodes = [empty; NODES];
         nodes[0] = Node { live: true, generation: 1, ..empty };
         Tree { nodes }
@@ -272,13 +299,27 @@ impl Tree {
         self.nodes.get(index).filter(|n| n.live).map(|n| &n.spec)
     }
 
-    pub fn generation(&self, index: usize) -> u32 {
+    pub fn generation(&self, index: usize) -> u64 {
         self.nodes.get(index).map_or(0, |n| n.generation)
     }
 
     /// Whether node `index` is live at `generation`.
-    pub fn is_live(&self, index: usize, generation: u32) -> bool {
+    pub fn is_live(&self, index: usize, generation: u64) -> bool {
         self.nodes.get(index).is_some_and(|n| n.live && n.generation == generation)
+    }
+
+    /// Sets a node's generation, to test what happens at the end of the
+    /// counter. Nothing in the service calls it.
+    #[doc(hidden)]
+    pub fn age(&mut self, index: usize, generation: u64) {
+        if let Some(n) = self.nodes.get_mut(index) {
+            n.generation = generation.clamp(1, MAX_GENERATION);
+        }
+    }
+
+    /// Whether the node is retired: its generations are used up.
+    pub fn retired(&self, index: usize) -> bool {
+        self.nodes.get(index).is_some_and(|n| n.retired)
     }
 
     /// Sockets open directly under the node, and quota lent to children.
@@ -294,16 +335,18 @@ impl Tree {
             return Err(Error::Widens);
         }
         let free = p.spec.sockets.saturating_sub(p.open).saturating_sub(p.lent);
-        let index = self.nodes.iter().position(|n| !n.live).ok_or(Error::Full)?;
-        if spec.sockets > free {
+        let index = self.nodes.iter().position(|n| !n.live && !n.retired).ok_or(Error::Full)?;
+        // A grant with no sockets is still a node: it costs one.
+        let charge = spec.sockets.max(1);
+        if charge > free {
             return Err(Error::Quota);
         }
         if let Some(p) = self.nodes.get_mut(parent) {
-            p.lent += spec.sockets;
+            p.lent += charge;
         }
         let node = self.nodes.get_mut(index).ok_or(Error::Full)?;
         let generation = node.generation.max(1);
-        *node = Node { live: true, generation, parent: parent as u8, spec, open: 0, lent: 0 };
+        *node = Node { live: true, retired: false, generation, parent: parent as u8, spec, charge, sessions: 0, open: 0, lent: 0 };
         Ok((index, badge(index as u32, generation)))
     }
 
@@ -314,7 +357,7 @@ impl Tree {
         if child == 0 || usize::from(c.parent) != caller || !self.nodes.get(caller).is_some_and(|n| n.live) {
             return Err(Error::NotChild);
         }
-        let quota = c.spec.sockets;
+        let quota = c.charge;
         let mut mask = 1u32 << child;
         // Parents have lower indices only by accident of reuse, so repeat
         // until no node's parent is newly in the set.
@@ -332,9 +375,14 @@ impl Tree {
         for (i, n) in self.nodes.iter_mut().enumerate() {
             if mask & (1 << i) != 0 {
                 n.live = false;
-                n.generation = n.generation.wrapping_add(1).max(1);
+                if n.generation >= MAX_GENERATION {
+                    n.retired = true;
+                } else {
+                    n.generation += 1;
+                }
                 n.open = 0;
                 n.lent = 0;
+                n.sessions = 0;
             }
         }
         if let Some(p) = self.nodes.get_mut(caller) {
@@ -351,6 +399,23 @@ impl Tree {
         }
         n.open += 1;
         Ok(())
+    }
+
+    /// One more session opened under `index`: at most as many as it has
+    /// sockets, and one at least.
+    pub fn take_session(&mut self, index: usize) -> Result<(), Error> {
+        let n = self.nodes.get_mut(index).filter(|n| n.live).ok_or(Error::Unknown)?;
+        if n.sessions >= n.spec.sockets.max(1) {
+            return Err(Error::Quota);
+        }
+        n.sessions += 1;
+        Ok(())
+    }
+
+    pub fn give_session(&mut self, index: usize) {
+        if let Some(n) = self.nodes.get_mut(index).filter(|n| n.live) {
+            n.sessions = n.sessions.saturating_sub(1);
+        }
     }
 
     pub fn give_socket(&mut self, index: usize) {
