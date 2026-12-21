@@ -48,9 +48,16 @@ at their results when you change the SMP code, and promote them to gating once
 they have been seen to pass steadily there.
 
 Two checks measure time: "a higher thread woken from another core was slow to
-run" (8 of 20 wake-ups within 2 ms) and "a higher thread was late" (40 of 50).
-A machine that fails only those is booted again alone, once, with nothing else
-running; a second failure fails it. A real regression fails both times; a
-loaded host does not.
+run" and "a higher thread was late" (40 of 50 within 100 ms). The first needs 8
+of 20 wake-ups within a limit the guest scales to the host: 2 ms, or 6 round
+trips between the same two cores through memory alone (timed before each
+wake-up, median) if that is longer, but never 7 ms or more. The log line gives
+the limit and the round trip. On GitHub's runners the median wake-up took 1 to
+3.5 round trips whether the host was fast (0.6 to 1 ms) or slow (3 to 3.5 ms;
+the old fixed 2 ms failed those), while one that waits for the spinner's 10 ms
+slice instead of the interrupt stays above 7 ms on any host, so it still
+fails. A machine that fails only these checks is booted again alone, once,
+with nothing else running; a second failure fails it. A real regression fails
+both times; a loaded host does not.
 
 Steps that use `Swatinem/rust-cache` keep `cache-bin: false`, so the action never touches a binary directory that is not the job's own.

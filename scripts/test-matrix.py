@@ -1832,9 +1832,12 @@ def check(text, cores, arm=False, machine=None, window=None):
     if not recovered or int(recovered.group(1)) < 3:
         problems.append("the threads program's recovered faults were not counted")
     # Across cores it is the interrupt that makes it prompt: without it most
-    # wake-ups would wait out the lower thread's 10 ms slice.
-    prompt = re.search(r"priority: (\d+) of 20 wake-ups ran within 2 ms", text)
-    if not prompt or int(prompt.group(1)) < 8:
+    # wake-ups would wait out the lower thread's 10 ms slice. "Prompt" is
+    # within 2 ms, or on a host too slow for that within 6 round trips between
+    # the two cores through memory, but never 7 ms or more (user/src/priority.rs):
+    # a wake-up that waits for the slice fails on any host.
+    prompt = re.search(r"priority: (\d+) of 20 wake-ups ran within (\d+) us", text)
+    if not prompt or int(prompt.group(1)) < 8 or not 2000 <= int(prompt.group(2)) <= 7000:
         problems.append(TIMING_PRIORITY)
     # A higher thread's timed wake-ups while a lower one on its core does the
     # longest kernel operations (docs/realtime.md). The threshold is far above
