@@ -28,6 +28,10 @@ bench = ["scale"]
 # Embed `block` alone and let the root task test one virtio-blk disk
 # (docs/virtio-blk.md). Not combined with `shell` or `scale`.
 block = []
+# Embed `vnet` alone and let the root task hand it one virtio-net function
+# (docs/design-network.md stage N2). Not combined with `shell`, `scale`,
+# `block` or `nvme-report`.
+net = []
 # The `block` kernel whose `nvme` driver can write (docs/design-nvme.md section
 # 5.2): only inside the window that NACRE_NVME_SERIAL, _NSID, _BLOCK, _FIRST
 # and _COUNT name at build time. Without this the driver cannot write.

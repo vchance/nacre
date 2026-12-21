@@ -16,7 +16,7 @@ pub fn bring_up(bar: &mut impl Regs, mark: Mark, offer: Offer, queue: Queue) -> 
     let negotiate = |offered| {
         features_of(mark, Offer { features: offered, ..offer }).map(|negotiated| negotiated.features)
     };
-    nacre_virtio::bring_up(bar, negotiate, &[queue]).map_err(|why| match why {
+    nacre_virtio::bring_up(bar, negotiate, &[queue]).map(|_| ()).map_err(|why| match why {
         BringUp::Refused(refuse) => refuse,
         BringUp::FeaturesNotAccepted => Refuse::Legacy,
         BringUp::Queue(_) => Refuse::BlockSize,
