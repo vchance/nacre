@@ -561,9 +561,11 @@ impl Driver {
                         ..Descriptor::default()
                     };
                     if self.server.try_post(&d) != Ok(true) {
-                        // No room: the stack is not taking completions.
-                        // The buffer goes back to the device.
-                        self.requeue[usize::from(used.id / 64)] |= 1 << (used.id % 64);
+                        // No room: the stack is not taking completions. The
+                        // frame is dropped and the buffer goes straight back
+                        // to the device, which is whose it is by the protocol.
+                        let _ = self.give_rx(used.id);
+                        requeued = true;
                     }
                     self.counts.received += 1;
                 }
