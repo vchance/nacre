@@ -333,6 +333,23 @@ fn the_boot_option_names_trusted_devices() {
     assert_eq!(config.trusted().count(), 8);
 }
 
+#[test]
+fn the_boot_option_names_hot_plug_ports() {
+    assert!(!Config::NONE.allows_hot_plug(at(0, 0x1d, 0)));
+    let config = Config::parse(b"trusted-dma=00:03.0 hot-plug-ports=00:1d.0,00:07.0\n");
+    assert!(config.allows_hot_plug(at(0, 0x1d, 0)) && config.allows_hot_plug(at(0, 7, 0)));
+    assert!(!config.allows_hot_plug(at(0, 0x1c, 0)) && !config.trusts(at(0, 0x1d, 0)));
+    assert!(config.trusts(at(0, 3, 0)));
+    assert_eq!(config.ignored, 0);
+    // A list with anything wrong in it names nothing; the names are not the
+    // trusted list's.
+    for wrong in ["hot-plug-ports=", "hot-plug-ports=00:1d.0,", "hot-plug-ports=00:1d", "hot-plug-port=00:1d.0"] {
+        let config = Config::parse(wrong.as_bytes());
+        assert!(!config.allows_hot_plug(at(0, 0x1d, 0)), "{wrong}");
+        assert_eq!(config.ignored, 1, "{wrong}");
+    }
+}
+
 proptest! {
     #[test]
     fn no_option_text_panics(text in prop::collection::vec(any::<u8>(), 0..200), prefixed in any::<bool>()) {

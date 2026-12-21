@@ -73,8 +73,12 @@ pub enum Reason {
     /// keeps.
     SharedGroup = 10,
     /// Its root port could not be set to isolate it and forward its
-    /// requests (ACS, command register).
+    /// requests (ACS, command register), or it or the endpoint no longer
+    /// read as they did at boot ([`unchanged`]).
     PortRefused = 11,
+    /// Its root port's slot can take a device out and another in (Hot-Plug
+    /// Capable), and the boot options do not name the port.
+    HotPlug = 12,
 }
 
 /// What the rule says of a function.
@@ -99,6 +103,15 @@ pub const ACS_ISOLATE: u16 = 1 << 0 | 1 << 1 | 1 << 2 | 1 << 3 | 1 << 4;
 /// The extended capability ID of ACS.
 const ACS: u16 = 0x0d;
 
+/// A bridge's ACS capability: where it is, and its capability and control
+/// registers as one word (control in the high half), as read at boot or as
+/// [`isolate`] left them.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Acs {
+    pub offset: u16,
+    pub word: u32,
+}
+
 /// What the kernel read of a bridge at boot, and what became of it.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Port {
@@ -110,21 +123,86 @@ pub struct Port {
     /// A function 1 to 7 of its own device answers, whether or not
     /// function 0 says it has others ([`siblings`]).
     pub siblings: bool,
+    /// Its PCI Express capability says it has a slot, and the slot is
+    /// Hot-Plug Capable (PCIe 6.0, 7.5.3.9), or the slot's capabilities read
+    /// as all ones.
+    pub hot_plug: bool,
+    /// Its ACS capability, if it has one.
+    pub acs: Option<Acs>,
+    /// [`isolate`] set it up, and it took the settings.
+    pub isolated: bool,
     /// The kernel set it to isolate and forward for an endpoint behind it
-    /// ([`isolate`]), and it did not take the settings.
+    /// ([`isolate`]), and it did not take the settings, or it changed.
     pub refused: bool,
 }
 
-/// Reads what the rule needs of the bridge `bridge`, at boot.
+/// Reads what the rule needs of the bridge `bridge`, at boot. Of anything
+/// else, nothing is read.
 pub fn port(config: &impl ConfigRead, bridge: &Function) -> Port {
+    if !matches!(bridge.header, Header::Bridge { .. }) {
+        return Port::default();
+    }
+    let at = bridge.address;
     let express = capabilities(config, bridge).find_map(|cap| express(config, bridge, cap));
+    // PCI Express Capabilities bit 8, Slot Implemented; Slot Capabilities
+    // bit 6, Hot-Plug Capable.
+    let hot_plug = express.is_some_and(|e| {
+        let offset = u16::from(e.offset);
+        config.read(at, offset) >> 16 & 1 << 8 != 0 && {
+            let slot = config.read(at, offset + 0x14);
+            slot == u32::MAX || slot & 1 << 6 != 0
+        }
+    });
+    let acs = extended_capabilities(config, bridge).find(|cap| cap.id == ACS).map(|cap| Acs {
+        offset: cap.offset,
+        word: config.read(at, cap.offset + 4),
+    });
     Port {
-        root: matches!(bridge.header, Header::Bridge { .. })
-            && express.is_some_and(|e| e.port == PortType::RootPort),
+        root: express.is_some_and(|e| e.port == PortType::RootPort),
         hidden: hidden(config, bridge),
         siblings: siblings(config, bridge),
+        hot_plug,
+        acs,
+        isolated: false,
         refused: false,
     }
+}
+
+/// Whether the root port `port` and the endpoint `endpoint` behind it still
+/// read as the boot walk found them and as `snapshot` (the port's [`Port`])
+/// says: the same vendor, device, class and header type of each, the port's
+/// primary, secondary and subordinate bus, and all [`port`] reads again: no
+/// function on its bus but the endpoint, none beside it in its device, the
+/// same slot, the same ACS capability and control (as boot left it, or as
+/// [`isolate`] set it). Once [`isolate`] has set it up, it still forwards.
+/// Anything else, a bus widened or a bridge or another function where the
+/// walk found none, and the snapshot the rule judged is not the machine.
+pub fn unchanged(config: &impl ConfigRead, port: &Function, endpoint: &Function, snapshot: &Port) -> bool {
+    let Header::Bridge { secondary, subordinate } = port.header else {
+        return false;
+    };
+    let same = |f: &Function, kind: u8| {
+        let at = f.address;
+        config.read(at, 0) == u32::from(f.device) << 16 | u32::from(f.vendor)
+            && config.read(at, 8) >> 8 == f.class
+            // The multi-function bit is not compared: functions 1 to 7 are
+            // asked anyway (`hidden`, `siblings`).
+            && (config.read(at, 0x0c) >> 16) as u8 & 0x7f == kind
+    };
+    let buses = u32::from(subordinate) << 16 | u32::from(secondary) << 8 | u32::from(port.address.bus());
+    let now = Port {
+        isolated: snapshot.isolated,
+        refused: snapshot.refused,
+        ..self::port(config, port)
+    };
+    matches!(endpoint.header, Header::Endpoint { .. })
+        && endpoint.parent == Some(port.address)
+        && endpoint.address.bus() == secondary
+        && same(endpoint, 0)
+        && same(port, 1)
+        && config.read(port.address, 0x18) & 0x00ff_ffff == buses
+        && now == *snapshot
+        && (!snapshot.isolated || config.read(port.address, 4) & 6 == 6)
 }
 
 /// Whether a function 1 to 7 of the device of the bridge `bridge` answers.
@@ -180,13 +258,21 @@ pub fn hidden(config: &impl ConfigRead, port: &Function) -> bool {
 /// driver's register accesses down nor the device's DMA up. Each is read
 /// back: `false` if any did not take. Without ACS the group rule alone holds
 /// (docs/design-nvme.md decision 2).
-pub fn isolate(config: &mut impl ConfigWrite, port: &Function) -> bool {
+///
+/// First, and before anything is written, the port and `endpoint` are
+/// checked against `snapshot`, the port's [`Port`] ([`unchanged`]): `false`
+/// if they differ. On success `snapshot` records the ACS control written and
+/// that the port is isolated.
+pub fn isolate(config: &mut impl ConfigWrite, port: &Function, endpoint: &Function, snapshot: &mut Port) -> bool {
+    if !unchanged(config, port, endpoint, snapshot) {
+        return false;
+    }
     let at = port.address;
     let mut took = true;
-    let acs = extended_capabilities(config, port).find(|cap| cap.id == ACS);
-    if let Some(acs) = acs {
+    if let Some(acs) = &mut snapshot.acs {
         let register = acs.offset + 4;
-        let word = config.read(at, register);
+        // As read just now by `unchanged`.
+        let word = acs.word;
         if word == u32::MAX {
             return false;
         }
@@ -194,8 +280,10 @@ pub fn isolate(config: &mut impl ConfigWrite, port: &Function) -> bool {
         // The low half, the capability register, is read-only and written as
         // it reads. The control half is written whole: what firmware set
         // beyond `want` goes.
-        config.write(at, register, word & 0xffff | u32::from(want) << 16);
-        took &= (config.read(at, register) >> 16) as u16 == want;
+        let wanted = word & 0xffff | u32::from(want) << 16;
+        config.write(at, register, wanted);
+        acs.word = config.read(at, register);
+        took &= acs.word == wanted;
     }
     // The high half is the status register, whose bits are cleared by writing
     // ones: zeros leave it alone.
@@ -204,7 +292,9 @@ pub fn isolate(config: &mut impl ConfigWrite, port: &Function) -> bool {
         return false;
     }
     config.write(at, 4, command & 0xffff | 6);
-    took && config.read(at, 4) & 6 == 6
+    took &= config.read(at, 4) & 6 == 6;
+    snapshot.isolated = took;
+    took
 }
 
 /// The functions the kernel found at boot, as the rule needs them.
@@ -241,7 +331,7 @@ pub fn bridge(tree: &impl Tree, at: Address) -> Option<(u8, u8)> {
 
 /// For an endpoint behind the bridge at `parent`: `Ok` if its group is
 /// proved to be that bridge, a root port, and itself.
-fn behind_root_port(function: &Function, parent: Address, tree: &impl Tree) -> Result<(), Reason> {
+fn behind_root_port(function: &Function, parent: Address, config: &Config, tree: &impl Tree) -> Result<(), Reason> {
     let port = find(tree, parent).ok_or(Reason::BehindBridge)?;
     let Header::Bridge { secondary, subordinate } = port.header else {
         return Err(Reason::BehindBridge);
@@ -269,6 +359,13 @@ fn behind_root_port(function: &Function, parent: Address, tree: &impl Tree) -> R
     if others || facts.hidden || !tree.complete() {
         return Err(Reason::SharedGroup);
     }
+    // A slot that takes a device out and another in: what the rule judged
+    // at boot may not be what is there at the claim. Only a port the owner
+    // names, with the endpoint there at boot (it is, or it would not be
+    // judged), and checked again at the claim and the attach (`unchanged`).
+    if facts.hot_plug && !config.allows_hot_plug(parent) {
+        return Err(Reason::HotPlug);
+    }
     if facts.refused {
         return Err(Reason::PortRefused);
     }
@@ -285,7 +382,7 @@ pub fn verdict(function: &Function, machine: Machine, config: &Config, tree: &im
         return Verdict::Refused(Reason::HostBridge);
     }
     if let Some(parent) = function.parent
-        && let Err(reason) = behind_root_port(function, parent, tree)
+        && let Err(reason) = behind_root_port(function, parent, config, tree)
     {
         return Verdict::Refused(reason);
     }

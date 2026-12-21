@@ -17,7 +17,9 @@ ACS isolation (its control set to exactly Source Validation, Translation
 Blocking, Request and Completion Redirect, Upstream Forwarding, those it has) and its memory and bus-master forwarding; a port
 that does not take them refuses the claim.
 
-- `dma::reason::SHARED_PORT` (9), `SHARED_GROUP` (10), `PORT_REFUSED` (11).
+- `dma::reason::SHARED_PORT` (9), `SHARED_GROUP` (10), `PORT_REFUSED` (11),
+  `HOT_PLUG` (12). `PORT_REFUSED` also when the port or the endpoint no
+  longer reads as at boot, checked at the claim and at `DMA_ATTACH`.
   `BEHIND_BRIDGE` (3) now means a bridge other than such a root port.
 - `VERSION` reports 4.1. No call changes.
 

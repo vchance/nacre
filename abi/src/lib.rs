@@ -653,6 +653,9 @@ pub mod dma {
         /// Its root port did not take the settings that isolate it (ACS) and
         /// forward its requests. Since 4.1.
         pub const PORT_REFUSED: u64 = 11;
+        /// Its root port's slot is Hot-Plug Capable, and the boot options
+        /// do not name the port. Since 4.1.
+        pub const HOT_PLUG: u64 = 12;
     }
     /// What a device may do with a window.
     pub mod access {

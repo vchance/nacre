@@ -451,6 +451,8 @@ fn summary<C: ConfigRead>(
                 writeln!(out, "  other functions on its bus: {siblings}; functions of the port's device: {port_functions}")?;
                 let answer = if rule::siblings(input.config, p) { "some answer" } else { "none answers" };
                 writeln!(out, "  functions 1 to 7 of the port's device, asked whatever function 0 says: {answer}")?;
+                let hot_plug = if rule::port(input.config, p).hot_plug { "yes: refused unless named in hot-plug-ports" } else { "no" };
+                writeln!(out, "  port slot Hot-Plug Capable: {hot_plug}")?;
             }
         }
         if let Ok(dmar) = input.dmar {

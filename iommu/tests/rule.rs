@@ -93,6 +93,14 @@ impl Space {
     fn root_port(&mut self, at: Address, bus: u8, acs: u16, multi: bool) {
         self.bridge(at, (0x8086, 0x43b0), (bus, bus), ROOT_PORT, acs, multi);
     }
+
+    /// Gives the bridge at `at`, which has a PCI Express capability, a slot,
+    /// Hot-Plug Capable if `hot_plug`.
+    fn slot(&mut self, at: Address, hot_plug: bool) {
+        let registers = self.registers.get_mut();
+        *registers.get_mut(&(at, 0x40)).unwrap() |= 1 << 24;
+        registers.insert((at, 0x54), if hot_plug { 1 << 6 } else { 0 });
+    }
 }
 
 /// The functions a walk of `space` finds, as the kernel keeps them.
@@ -214,6 +222,8 @@ fn laptop() -> Space {
     s.endpoint(at(0, 2, 0), intel(0x9a60), 0x03_0000, false);
     s.endpoint(at(0, 4, 0), intel(0x9a03), 0x11_8000, false);
     s.bridge(at(0, 7, 0), intel(0x9a2b), (0x20, 0x49), ROOT_PORT, ACS_ALL, false);
+    // Thunderbolt: a hot-plug slot (the report does not say; assumed).
+    s.slot(at(0, 7, 0), true);
     s.endpoint(at(0, 0x0d, 0), intel(0x9a17), 0x0c_0330, true);
     s.endpoint(at(0, 0x0d, 2), intel(0x9a1f), 0x0c_0340, false);
     s.endpoint(at(0, 0x14, 0), intel(0x43ed), 0x0c_0330, true);
@@ -290,16 +300,115 @@ fn the_laptop_hands_out_its_drive_confined_by_unit_2() {
     // out, and the port refusing it would hold the drive back.
     let mut space = space;
     let port = tree.functions.iter().find(|f| f.address == at(0, 0x1d, 0)).copied().unwrap();
-    assert!(rule::isolate(&mut space, &port));
+    let drive = tree.functions.iter().find(|f| f.address == at(5, 0, 0)).copied().unwrap();
+    let mut facts = tree.port(port.address);
+    assert!(rule::isolate(&mut space, &port, &drive, &mut facts));
+    assert!(rule::unchanged(&space, &port, &drive, &facts));
     assert_eq!(space.read(at(0, 0x1d, 0), 0x104) >> 16, u32::from(ACS_ALL));
     let mut refused = walk(&space, 0x49);
     refused.ports.get_mut(&at(0, 0x1d, 0)).unwrap().refused = true;
     assert_eq!(rule_of(&refused, &dmar, at(5, 0, 0)), Verdict::Refused(Reason::PortRefused));
+    // Someone turns the redirects off after the claim: the attach sees it.
+    space.set(at(0, 0x1d, 0), 0x104, u32::from(SV) << 16 | u32::from(ACS_ALL));
+    assert!(!rule::unchanged(&space, &port, &drive, &facts));
+    assert_eq!(rule_of(&refused, &dmar, at(5, 0, 0)), Verdict::Refused(Reason::PortRefused));
     // Unit 2 not driven: nothing behind it, and no context table is needed
     // where nothing is handed out.
     let machine = Machine::Units { dmar: &dmar, driven: &[false, true, false], remapping: true };
-    let drive = tree.functions.iter().find(|f| f.address == at(5, 0, 0)).unwrap();
-    assert_eq!(verdict(drive, machine, &Config::NONE, &tree), Verdict::Refused(Reason::NotDriven));
+    assert_eq!(verdict(&drive, machine, &Config::NONE, &tree), Verdict::Refused(Reason::NotDriven));
+}
+
+#[test]
+fn the_laptops_thunderbolt_port_is_refused_for_its_slot() {
+    // Firmware reserves buses 20 to 49 below 00:07.0, which alone refuses
+    // what is behind it. Were the range one bus with a device there, the
+    // hot-plug slot refuses it, unless the boot options name the port.
+    let mut space = laptop();
+    space.set(at(0, 7, 0), 0x18, 0x0020_2000);
+    space.endpoint(at(0x20, 0, 0), (0x8086, 0x1234), 0x0c_0330, false);
+    let tree = walk(&space, 0x49);
+    let dmar = laptop_dmar();
+    assert!(tree.port(at(0, 7, 0)).hot_plug && !tree.port(at(0, 0x1d, 0)).hot_plug);
+    assert_eq!(rule_of(&tree, &dmar, at(0x20, 0, 0)), Verdict::Refused(Reason::HotPlug));
+    assert_eq!(rule_of(&tree, &dmar, at(5, 0, 0)), Verdict::Confined { unit: 2, weaker: false });
+    let driven = driven(&dmar, &tree);
+    let machine = Machine::Units { dmar: &dmar, driven: &driven, remapping: true };
+    let device = tree.functions.iter().find(|f| f.address == at(0x20, 0, 0)).unwrap();
+    let named = Config::parse(b"hot-plug-ports=00:07.0");
+    assert_eq!(verdict(device, machine, &named, &tree), Verdict::Confined { unit: 1, weaker: false });
+    // A slot that is not Hot-Plug Capable is no reason; Slot Capabilities
+    // that read as all ones are.
+    space.slot(at(0, 7, 0), false);
+    let tree = walk(&space, 0x49);
+    assert_eq!(rule_of(&tree, &dmar, at(0x20, 0, 0)), Verdict::Confined { unit: 1, weaker: false });
+    space.set(at(0, 7, 0), 0x54, u32::MAX);
+    let tree = walk(&space, 0x49);
+    assert_eq!(rule_of(&tree, &dmar, at(0x20, 0, 0)), Verdict::Refused(Reason::HotPlug));
+}
+
+#[test]
+fn a_tree_changed_after_the_walk_is_neither_isolated_nor_attached() {
+    let dmar = catch_all(None);
+    let port_at = at(0, 0x1d, 0);
+    let changes: &[(&str, fn(&mut Space))] = &[
+        ("the subordinate bus widened to 9", |s| s.set(at(0, 0x1d, 0), 0x18, 0x0009_0100)),
+        ("the secondary bus moved", |s| s.set(at(0, 0x1d, 0), 0x18, 0x0002_0200)),
+        ("the primary bus moved", |s| s.set(at(0, 0x1d, 0), 0x18, 0x0001_0101)),
+        ("a bridge header at 01:00.0", |s| s.set(at(1, 0, 0), 0x0c, 1 << 16)),
+        ("a bridge at 01:00.0", |s| s.bridge(at(1, 0, 0), (0x10b5, 2), (2, 9), DOWNSTREAM, 0, false)),
+        ("01:00.1 added", |s| s.endpoint(at(1, 0, 1), (0x1234, 0x11e8), 0x00_ff00, false)),
+        ("the endpoint replaced", |s| s.endpoint(at(1, 0, 0), (0x1234, 0x11e8), 0x01_0802, false)),
+        ("the endpoint's class", |s| s.set(at(1, 0, 0), 0x08, 0x02_0000 << 8)),
+        ("the endpoint gone", |s| {
+            s.registers.get_mut().retain(|&(a, _), _| a != at(1, 0, 0));
+        }),
+        ("the port replaced", |s| s.set(at(0, 0x1d, 0), 0x00, 0x43b1_8086)),
+        ("ARI forwarding on and 01:04.2 there", |s| {
+            s.set(at(0, 0x1d, 0), 0x40 + 0x28, 1 << 5);
+            s.endpoint(at(1, 4, 2), (0x1234, 0x11e8), 0x00_ff00, false);
+        }),
+        ("00:1d.3 answers", |s| s.endpoint(at(0, 0x1d, 3), (0x8086, 2), 0x08_8000, false)),
+        ("the slot became hot-plug", |s| s.slot(at(0, 0x1d, 0), true)),
+        ("the ACS control turned on egress", |s| s.set(at(0, 0x1d, 0), 0x104, u32::from(SV | EC) << 16 | u32::from(ACS_ALL))),
+        ("the ACS capability gone", |s| s.set(at(0, 0x1d, 0), 0x100, 0)),
+    ];
+    for (what, change) in changes {
+        let mut space = one_port(ACS_ALL);
+        let tree = walk(&space, 255);
+        let (port, endpoint) = (tree.functions[1], tree.functions[2]);
+        let mut facts = tree.port(port_at);
+        change(&mut space);
+        // The rule judges the boot walk, which still says confined.
+        assert_eq!(rule_of(&tree, &dmar, at(1, 0, 0)), CONFINED, "{what}");
+        assert!(!rule::unchanged(&space, &port, &endpoint, &facts), "{what}");
+        // Nothing is written to a port that changed.
+        let before = (space.read(port_at, 0x104), space.read(port_at, 4));
+        assert!(!rule::isolate(&mut space, &port, &endpoint, &mut facts), "{what}");
+        assert_eq!((space.read(port_at, 0x104), space.read(port_at, 4)), before, "{what}");
+        assert!(!facts.isolated, "{what}");
+
+        // The same change after the isolation: the attach sees it.
+        let mut space = one_port(ACS_ALL);
+        let mut facts = tree.port(port_at);
+        assert!(rule::isolate(&mut space, &port, &endpoint, &mut facts), "{what}");
+        assert!(facts.isolated && rule::unchanged(&space, &port, &endpoint, &facts), "{what}");
+        // Isolating again (a second claim) checks against what was written.
+        assert!(rule::isolate(&mut space, &port, &endpoint, &mut facts), "{what}");
+        change(&mut space);
+        assert!(!rule::unchanged(&space, &port, &endpoint, &facts), "{what}");
+    }
+    // Forwarding turned off after the isolation.
+    let mut space = one_port(ACS_ALL);
+    let tree = walk(&space, 255);
+    let (port, endpoint) = (tree.functions[1], tree.functions[2]);
+    let mut facts = tree.port(port_at);
+    assert!(rule::unchanged(&space, &port, &endpoint, &facts));
+    assert!(rule::isolate(&mut space, &port, &endpoint, &mut facts));
+    space.set(port_at, 0x04, 0x0010_0003);
+    assert!(!rule::unchanged(&space, &port, &endpoint, &facts));
+    // The boot snapshot of another port is not this one's.
+    let other = Port { acs: None, ..facts };
+    assert!(!rule::unchanged(&space, &port, &endpoint, &other));
 }
 
 #[test]
@@ -321,6 +430,7 @@ fn the_laptops_report_says_so() {
         "  port ACS: capability SV TB RR CR UF; control none",
         "  other functions on its bus: 0; functions of the port's device: 1",
         "  functions 1 to 7 of the port's device, asked whatever function 0 says: none answers",
+        "  port slot Hot-Plug Capable: no",
         "  unit 2: the kernel would drive it",
         "  BAR0 at 0xb0000000, below 4 GiB",
         "  today: Confined { unit: 2, weaker: false }",
@@ -361,8 +471,8 @@ fn a_root_port_with_or_without_acs_alone_in_its_device_hands_out_its_endpoint() 
         assert_eq!(rule_of(&tree, &dmar, at(1, 0, 0)), CONFINED, "ACS {acs:#x}");
         assert_eq!(buses(&tree, &dmar, 0), [1]);
         // Isolation: the ACS bits the port has, and forwarding.
-        let port = tree.functions[1];
-        assert!(rule::isolate(&mut space, &port));
+        let (port, endpoint) = (tree.functions[1], tree.functions[2]);
+        assert!(rule::isolate(&mut space, &port, &endpoint, &mut tree.port(port.address)));
         let control = (space.read(port.address, 0x104) >> 16) as u16;
         assert_eq!(control, acs & ACS_ISOLATE, "ACS {acs:#x}");
         assert_eq!(space.read(port.address, 4) & 0xffff, 0x0007);
@@ -382,15 +492,17 @@ fn isolation_sets_the_acs_control_to_exactly_the_bits_wanted() {
     let mut space = one_port(ACS_ALL | EC | DT);
     let at_port = at(0, 0x1d, 0);
     space.set(at_port, 0x104, u32::from(SV | EC | DT) << 16 | u32::from(ACS_ALL | EC | DT));
-    let port = walk(&space, 255).functions[1];
-    assert!(rule::isolate(&mut space, &port));
+    let tree = walk(&space, 255);
+    let (port, endpoint) = (tree.functions[1], tree.functions[2]);
+    assert!(rule::isolate(&mut space, &port, &endpoint, &mut tree.port(port.address)));
     assert_eq!(space.read(at_port, 0x104), u32::from(ACS_ALL) << 16 | u32::from(ACS_ALL | EC | DT));
     assert_eq!(ACS_ISOLATE, ACS_ALL);
     // A bit that does not clear: the port did not take the settings.
     let mut stuck = one_port(ACS_ALL | EC);
     stuck.set(at_port, 0x104, u32::from(EC) << 16 | u32::from(ACS_ALL | EC));
     stuck.writable.insert((at_port, 0x104), u32::from(ACS_ALL) << 16);
-    assert!(!rule::isolate(&mut stuck, &port));
+    let tree = walk(&stuck, 255);
+    assert!(!rule::isolate(&mut stuck, &port, &endpoint, &mut tree.port(port.address)));
 }
 
 #[test]
@@ -398,15 +510,18 @@ fn a_port_that_does_not_take_the_settings_refuses_the_claim() {
     // ACS control is read-only.
     let mut deaf = one_port(ACS_ALL);
     deaf.writable.insert((at(0, 0x1d, 0), 0x104), 0);
-    let port = walk(&deaf, 255).functions[1];
-    assert!(!rule::isolate(&mut deaf, &port));
+    let tree = walk(&deaf, 255);
+    let (port, endpoint) = (tree.functions[1], tree.functions[2]);
+    let mut facts = tree.port(port.address);
+    assert!(!rule::isolate(&mut deaf, &port, &endpoint, &mut facts));
+    assert!(!facts.isolated);
     // Bus mastering does not stick.
     let mut stuck = one_port(ACS_ALL);
     stuck.writable.insert((at(0, 0x1d, 0), 0x04), 0x0000_0003);
-    assert!(!rule::isolate(&mut stuck, &port));
+    assert!(!rule::isolate(&mut stuck, &port, &endpoint, &mut tree.port(port.address)));
     // The port is gone.
     let mut gone = Space::default();
-    assert!(!rule::isolate(&mut gone, &port));
+    assert!(!rule::isolate(&mut gone, &port, &endpoint, &mut tree.port(port.address)));
 }
 
 #[test]

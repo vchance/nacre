@@ -358,6 +358,14 @@ and decide (decision 3).
    not a file on the stick. *Recommend:* build-time: user programs cannot
    read `NACRE.CFG` today, and a gate in the binary cannot be widened by
    anything on the disk the driver reads.
+7. **Endpoints behind a hot-plug slot** (added with the review of K1/K2).
+   The boot option `hot-plug-ports=00:1d.0` lets the rule hand out an
+   endpoint found at boot behind a root port whose slot is Hot-Plug
+   Capable; without it such an endpoint is refused (`HOT_PLUG`). The kernel
+   reads the port and the endpoint again at the claim and the attach, so a
+   device swapped before then is refused, but a swap after the attach is not
+   watched for. *Recommend:* name no port unless the laptop's next report
+   shows the drive's port as hot-plug capable; then name only 00:1d.0.
 
 ## 10. What is unverified
 
@@ -437,7 +445,23 @@ Completion Redirect and Upstream Forwarding, those the capability has, every
 other bit (P2P Egress Control and Direct Translated P2P among them) cleared,
 then memory and bus-master forwarding, each read back; a port that does not take them refuses the claim and is marked
 (`PORT_REFUSED`) for the boot. ABI 4.1: reasons `SHARED_PORT` (9),
-`SHARED_GROUP` (10), `PORT_REFUSED` (11). The boot log names each endpoint
+`SHARED_GROUP` (10), `PORT_REFUSED` (11), `HOT_PLUG` (12).
+
+The rule judges what the boot walk read. So at every claim, before anything
+is written to the port, and again at `DMA_ATTACH`, the kernel reads the port
+and the endpoint again (`rule::unchanged`): the vendor, device, class and
+header type of each, the port's primary, secondary and subordinate bus, the
+probes of `rule::hidden` and `rule::siblings`, the slot, and the ACS
+capability and control (as boot left it, or as `isolate` set it); after
+`isolate`, that the port still forwards. If anything differs the port is
+marked `PORT_REFUSED` for the boot. Nothing is cached across claims: each
+claim checks and isolates again.
+
+A root port whose slot is Hot-Plug Capable (PCI Express capability: Slot
+Implemented, and Slot Capabilities bit 6, or those reading as all ones) is
+refused (`HOT_PLUG`) unless the boot option `hot-plug-ports=` names it
+(decision 7); the endpoint must be there at boot to be judged at all, and
+the checks above find it replaced. The boot log names each endpoint
 behind a bridge and its verdict.
 
 **K2** (`iommu/src/vtd.rs` `Contexts`, `kernel/src/arch/x86_64/iommu.rs`).
@@ -466,7 +490,12 @@ Differences from section 3:
   the card reader (0a:00.0, behind 00:1c.7, whose sibling 00:1c.0 has no ACS)
   out. A port without ACS, alone in its device, is allowed (decision 2).
 - A port with buses below its secondary (a switch, or buses firmware reserved
-  for hot plug, as 00:07.0's 20 to 49) is refused (`BEHIND_BRIDGE`).
+  for hot plug, as 00:07.0's 20 to 49) is refused (`BEHIND_BRIDGE`). A port
+  with a hot-plug slot is refused (`HOT_PLUG`) even with one bus: 00:07.0
+  (Thunderbolt) is no longer refused only because of its range. The report
+  of b17d50e does not show the slot capabilities; reports from now on print
+  "port slot Hot-Plug Capable" for the drive's port. If 00:1d.0's slot says
+  so, the drive is refused until the owner names the port (decision 7).
 - The laptop's discrete GPU (01:00.0, behind 00:01.0) has the drive's shape
   and is "may be handed out, confined by unit 2", as the rule is designed.
   Nothing drives it.

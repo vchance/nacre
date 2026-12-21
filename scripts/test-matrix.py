@@ -76,8 +76,9 @@ STICK_TRUSTED = os.path.join(OUT, "stick-trusted.img")
 EDU = "edu,addr=0x10"
 EDU_ADDRESS = "0000:00:10.0"
 # The same device behind a PCI Express root port (docs/design-nvme.md K1, K2),
-# on the bus the firmware numbers first.
-EDU_BEHIND_PORT = ("pcie-root-port,id=rp,chassis=1,addr=0x1c.0", "edu,bus=rp")
+# on the bus the firmware numbers first. The port's slot is not hot-plug
+# capable: the rule refuses what is behind one that is.
+EDU_BEHIND_PORT = ("pcie-root-port,id=rp,chassis=1,addr=0x1c.0,hotplug=off", "edu,bus=rp")
 EDU_BEHIND_PORT_ADDRESS = "0000:01:00.0"
 TRUSTED_OPTIONS = f"# the test device, on a machine with no IOMMU\ntrusted-dma={EDU_ADDRESS}\n".encode()
 # The kernels built with the shell, in a target directory of their own, and
@@ -745,8 +746,10 @@ def nvme_machines():
 
 # Bus 1: two functions of one device behind a root port alone in its device.
 # Buses 2 and 3: a root port that is one of two functions of its device. Bus 4:
-# the drive, behind a root port alone in its device. Firmware numbers the
-# buses in the order of the ports' addresses.
+# the drive, behind a root port alone in its device whose slot is not
+# hot-plug capable. Bus 5: an endpoint behind a port of the drive's shape
+# whose slot is (QEMU's default). Firmware numbers the buses in the order of
+# the ports' addresses.
 NVME_ROOTPORT = (
     "pcie-root-port,id=rp1,chassis=1,addr=0x1b.0",
     "edu,bus=rp1,addr=0x0.0,multifunction=on",
@@ -754,14 +757,17 @@ NVME_ROOTPORT = (
     "pcie-root-port,id=rp2,chassis=2,addr=0x1c.0,multifunction=on",
     "pcie-root-port,id=rp3,chassis=3,addr=0x1c.1",
     "edu,bus=rp3",
-    "pcie-root-port,id=rp4,chassis=4,addr=0x1d.0",
+    "pcie-root-port,id=rp4,chassis=4,addr=0x1d.0,hotplug=off",
     f"nvme,serial={NVME_SERIAL},drive=disk,bus=rp4",
+    "pcie-root-port,id=rp5,chassis=5,addr=0x1e.0",
+    "edu,bus=rp5",
 )
 NVME_ROOTPORT_LINES = (
     "pci 0000:01:00.0: behind a bridge: not handed out (reason 10)",
     "pci 0000:01:00.1: behind a bridge: not handed out (reason 10)",
     "pci 0000:03:00.0: behind a bridge: not handed out (reason 9)",
     "pci 0000:04:00.0: behind a bridge: may be handed out",
+    "pci 0000:05:00.0: behind a bridge: not handed out (reason 12)",
     "[kernel] pci 0000:04:00.0: handed out, confined",
 )
 

@@ -173,11 +173,9 @@ impl ConfigWrite for Space {
 #[derive(Clone, Copy)]
 struct Found {
     function: pci::Function,
-    /// For a bridge: whether it is a root port, and whether it refused the
-    /// settings `prepare_port` wrote.
+    /// For a bridge: what the rule read of it at boot (`rule::port`), and
+    /// whether `prepare_port` set it up or it refused.
     port: Port,
-    /// `prepare_port` set it up, and it took the settings.
-    prepared: bool,
     /// Memory BARs: physical base and pages, measured when it is handed out.
     bars: [(u64, u64); 6],
     /// The same measurement, taken before the claim so a virtio region can
@@ -344,28 +342,43 @@ impl State {
         }
     }
 
-    /// Before an endpoint behind the root port at `port` is handed out: ACS
-    /// isolation and forwarding on in the port (`rule::isolate`). A port that
-    /// does not take them is marked, and nothing behind it is handed out this
-    /// boot.
-    fn prepare_port(&mut self, port: Address) -> bool {
+    /// Before `endpoint`, behind the root port at `port`, is handed out: the
+    /// port and the endpoint checked against what the boot walk read, then
+    /// ACS isolation and forwarding on in the port (`rule::isolate`), at
+    /// every claim. A port that changed or does not take the settings is
+    /// marked, and nothing behind it is handed out this boot.
+    fn prepare_port(&mut self, port: Address, endpoint: &pci::Function) -> bool {
+        self.check_port(port, |space, found, facts| rule::isolate(space, &found.function, endpoint, facts))
+    }
+
+    /// Before `endpoint`, behind the root port at `port`, is attached: the
+    /// port was set up (`prepare_port`), and it and the endpoint still read
+    /// as then (`rule::unchanged`). Else the port is marked as in
+    /// `prepare_port`.
+    fn port_unchanged(&mut self, port: Address, endpoint: &pci::Function) -> bool {
+        self.check_port(port, |space, found, facts| {
+            facts.isolated && rule::unchanged(space, &found.function, endpoint, facts)
+        })
+    }
+
+    /// Runs `check` on the port at `port` and what is known of it, unless it
+    /// is marked refused; marks it refused if `check` says `false`.
+    fn check_port(&mut self, port: Address, check: impl FnOnce(&mut Space, &Found, &mut Port) -> bool) -> bool {
         let Some(index) = self.functions.iter().position(|f| f.is_some_and(|f| f.function.address == port)) else {
             return false;
         };
         let found = self.functions[index].expect("found");
-        if found.prepared {
-            return true;
-        }
         if found.port.refused {
             return false;
         }
         let Some(mut space) = self.ecam else {
             return false;
         };
-        let took = rule::isolate(&mut space, &found.function);
+        let mut facts = found.port;
+        let took = check(&mut space, &found, &mut facts);
+        facts.refused = !took;
         if let Some(found) = self.functions[index].as_mut() {
-            found.prepared = took;
-            found.port.refused = !took;
+            found.port = facts;
         }
         took
     }
@@ -563,7 +576,6 @@ pub fn init() {
                     state.functions[count] = Some(Found {
                         function,
                         port,
-                        prepared: false,
                         bars: [(0, 0); 6],
                         probed: false,
                         probe: [(0, 0); 6],
@@ -1193,7 +1205,7 @@ impl DmaHost for Hw {
         // The rule let it out from behind a root port: the port isolates it
         // and forwards for it before it is handed out, or it is not.
         if let Some(port) = found.function.parent
-            && !state.prepare_port(port)
+            && !state.prepare_port(port, &found.function)
         {
             return Err(abi::status::NOT_PERMITTED);
         }
@@ -1277,6 +1289,13 @@ impl DmaHost for Hw {
             return false;
         };
         if usize::from(domain) > SPACES {
+            return false;
+        }
+        // Behind a root port: the port and the function are still as the
+        // rule judged them, and the port as the claim set it up.
+        if let Some(port) = found.function.parent
+            && !state.port_unchanged(port, &found.function)
+        {
             return false;
         }
         let levels = LEVELS.load(Relaxed);

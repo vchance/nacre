@@ -479,6 +479,10 @@ documentation that the path has no unit before naming a device (12e.2); the
 kernel can only check its own tables, and refuses a name its tables put
 under a unit.
 
+A second option, `hot-plug-ports=00:1d.0`, a list of the same form, names
+root ports with a hot-plug slot behind which an endpoint found at boot may
+still be handed out (`docs/design-nvme.md` section 12, decision 7).
+
 ### 11.6 Faults
 
 The unit records non-recoverable faults in `FRCD` registers and raises one
