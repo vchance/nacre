@@ -356,6 +356,7 @@ jobs:
           image=target/laptop/nacre-hwreport-$(git rev-parse --short HEAD).img
           python3 scripts/test-laptop-stick.py "$image" --hardware-report --cores 2 --threads 1 --memory 1G
           python3 scripts/test-laptop-stick.py "$image" --hardware-report --cores 2 --threads 1 --memory 1G --not-usb
+          python3 scripts/test-laptop-stick.py "$image" --hardware-report --cores 2 --threads 1 --memory 1G --hot-plug-port
 
   # docs/design-nvme.md N5: the read-only NVMe report stick under OVMF, with a
   # Windows-like disk behind a root port whose every byte must stay as it is.
@@ -383,6 +384,8 @@ jobs:
           python3 scripts/test-laptop-stick.py "$image" --nvme-report --cores 2 --threads 1 --memory 1G
           python3 scripts/test-laptop-stick.py "$image" --nvme-report --cores 2 --threads 1 --memory 1G --not-usb
           python3 scripts/test-laptop-stick.py "$image" --nvme-report --cores 2 --threads 1 --memory 1G --no-iommu
+          python3 scripts/test-laptop-stick.py "$image" --nvme-report --cores 2 --threads 1 --memory 1G --hot-plug-port
+          python3 scripts/test-laptop-stick.py "$image" --nvme-report --cores 2 --threads 1 --memory 1G --hot-plug-port --hot-plug-option
 
   # docs/design-files-on-disk.md section 6: a pool written in one boot is read
   # in the next, foreign partitions are left as they are, and QEMU is killed
