@@ -1,12 +1,22 @@
 //! Parsing and the built-ins.
 
-use console::shell::{Command, EndError, ParseError, RunError, Shell, System, parse};
+use console::shell::{
+    Command, ERROR, EndError, PLAIN, PROMPT, ParseError, RunError, Shell, System, parse,
+};
 use core::fmt::Write;
 
 #[derive(Default)]
 struct Fake {
     out: String,
     running: Vec<(u32, String)>,
+}
+
+impl Fake {
+    /// What was printed, without the colours.
+    fn text(&self) -> String {
+        let out = self.out.replace(PROMPT, "> ");
+        out.replace(ERROR, "").replace(PLAIN, "")
+    }
 }
 
 impl Write for Fake {
@@ -75,7 +85,7 @@ fn a_session() {
         shell.input(piece.as_bytes(), &mut system).unwrap();
     }
     assert_eq!(
-        system.out,
+        system.text(),
         "> started 1\n\
          > programs:\n  hello\n  count\nrunning:\n  1 hello\n\
          > ended 1\n\
@@ -93,10 +103,20 @@ fn a_line_too_long_is_refused_whole_and_interrupt_forgets_a_part() {
     let mut shell = Shell::new();
     shell.input(&[b' '; 300], &mut system).unwrap();
     shell.input(b"help\n", &mut system).unwrap();
-    assert_eq!(system.out, "line too long\n> ");
+    assert_eq!(system.text(), "line too long\n> ");
     system.out.clear();
     shell.input(b"run hel", &mut system).unwrap();
     shell.interrupted(&mut system).unwrap();
     shell.input(b"stats\n", &mut system).unwrap();
-    assert_eq!(system.out, "> bytes in 0\n> ");
+    assert_eq!(system.text(), "> bytes in 0\n> ");
+}
+
+#[test]
+fn errors_and_the_prompt_are_coloured_around_their_text() {
+    let mut system = Fake::default();
+    Shell::new().input(b"no\n", &mut system).unwrap();
+    assert_eq!(
+        system.out,
+        "\x1b[91munknown command; try help\x1b[0m\n\x1b[1;32m> \x1b[0m"
+    );
 }

@@ -1178,7 +1178,8 @@ pub mod boot {
     /// The header: the magic number, the address of kernel code, how many
     /// images, then the screen a console program may be given: its physical
     /// address, width, height and pixels per line, all 0 if there is none
-    /// (`docs/terminal.md`). The height is only the part the console owns.
+    /// (`docs/terminal.md`). The height is only the part the console owns. The
+    /// last word holds the pixel's colour layout above its low 32 bits.
     pub const HEADER_WORDS: usize = 7;
     /// Where the screen's four words start in the header.
     pub const SCREEN_WORD: usize = 3;

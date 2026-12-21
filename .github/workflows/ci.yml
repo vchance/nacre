@@ -85,6 +85,8 @@ jobs:
         run: cargo test -p loader
       - name: console unit and property tests
         run: cargo test -p console
+      - name: font and colour tests
+        run: cargo test -p font
       - name: device tree parser tests
         run: cargo test -p fdt
       - name: PCI enumeration tests

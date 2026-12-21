@@ -1,5 +1,6 @@
-//! Text on the framebuffer the firmware set up. White on black, so the pixel's
-//! colour order does not matter.
+//! Text on the framebuffer the firmware set up: grey on black while the
+//! kernel has it all, bright cyan in its strip, and white on red for a crash,
+//! written in the pixel layout the firmware gave.
 //!
 //! Until a program is given the screen, the kernel has all of it and wraps to
 //! the top instead of scrolling. After that (`hand_over`) it keeps a strip of
@@ -31,6 +32,9 @@ static COLUMN: AtomicUsize = AtomicUsize::new(0);
 /// The row of the screen the next byte goes to, while the kernel has it all.
 static ROW: AtomicUsize = AtomicUsize::new(0);
 static CONFINED: AtomicBool = AtomicBool::new(false);
+static CRASHED: AtomicBool = AtomicBool::new(false);
+/// `font::Layout::code`.
+static LAYOUT: AtomicU8 = AtomicU8::new(0);
 /// The last lines written, the newest last, whoever has the screen.
 static LINES: [[AtomicU8; COLUMNS]; STRIP_ROWS] =
     [const { [const { AtomicU8::new(0) }; COLUMNS] }; STRIP_ROWS];
@@ -38,7 +42,14 @@ static LINES: [[AtomicU8; COLUMNS]; STRIP_ROWS] =
 /// # Safety
 /// `base` must be a mapped framebuffer of `height` lines of `stride` 32-bit
 /// pixels, with `width <= stride`, that stays valid for ever.
-pub unsafe fn init(base: *mut u32, width: usize, height: usize, stride: usize) {
+pub unsafe fn init(
+    base: *mut u32,
+    width: usize,
+    height: usize,
+    stride: usize,
+    layout: font::Layout,
+) {
+    LAYOUT.store(layout.code() as u8, Relaxed);
     WIDTH.store(width, Relaxed);
     HEIGHT.store(height, Relaxed);
     STRIDE.store(stride, Relaxed);
@@ -62,7 +73,8 @@ pub fn extent() -> Option<(usize, usize)> {
 }
 
 /// The part of the screen a console program may have: its physical address,
-/// width, height and pixels per line, and the pages of it. Whole pages above
+/// width, height and pixels per line (with the colour layout in the upper
+/// half), and the pages of it. Whole pages above
 /// the kernel's strip, so none of the strip can be mapped with them.
 pub fn console_region() -> Option<([u64; 4], usize)> {
     let (base, _) = extent()?;
@@ -72,7 +84,7 @@ pub fn console_region() -> Option<([u64; 4], usize)> {
         STRIDE.load(Relaxed),
     );
     let line = stride * 4;
-    if base % PAGE != 0 || line == 0 || width > 0xffff || stride > 0xffff {
+    if base % PAGE != 0 || line == 0 || width > 0xffff || stride > 0x3fff {
         return None;
     }
     // Never RAM the kernel hands to programs, whatever the firmware says.
@@ -89,10 +101,8 @@ pub fn console_region() -> Option<([u64; 4], usize)> {
         return None;
     }
     let pages = (lines * line).div_ceil(PAGE);
-    Some((
-        [base as u64, width as u64, lines as u64, stride as u64],
-        pages,
-    ))
+    let line_word = stride as u64 | u64::from(LAYOUT.load(Relaxed)) << 32;
+    Some(([base as u64, width as u64, lines as u64, line_word], pages))
 }
 
 fn scale() -> usize {
@@ -131,16 +141,37 @@ fn fill(x: usize, y: usize, width: usize, height: usize, colour: u32) {
     }
 }
 
-/// Draws `byte` with its cell's top left corner at `x`, `y`, over black.
+fn layout() -> font::Layout {
+    font::Layout::from_code(u64::from(LAYOUT.load(Relaxed)))
+}
+
+/// The colours text is drawn in now: foreground and background.
+fn colours() -> (u8, u8) {
+    if CRASHED.load(Relaxed) {
+        (font::WHITE, font::RED)
+    } else if CONFINED.load(Relaxed) {
+        (font::BRIGHT_CYAN, font::BLACK)
+    } else {
+        (font::GREY, font::BLACK)
+    }
+}
+
+fn background() -> u32 {
+    layout().pixel(colours().1)
+}
+
+/// Draws `byte` with its cell's top left corner at `x`, `y`.
 fn draw(x: usize, y: usize, byte: u8) {
     let scale = scale();
+    let (fg, bg) = colours();
+    let (front, back) = layout().pair(fg, bg);
     for row in 0..font::HEIGHT {
         let dots = font::row(byte, row);
         for column in 0..font::WIDTH {
             let colour = if dots & (1 << column) != 0 {
-                0x00ff_ffff
+                front
             } else {
-                0
+                back
             };
             fill(x + column * scale, y + row * scale, scale, scale, colour);
         }
@@ -148,14 +179,13 @@ fn draw(x: usize, y: usize, byte: u8) {
 }
 
 pub fn clear() {
-    fill(0, 0, usize::MAX, usize::MAX, 0);
+    fill(0, 0, usize::MAX, usize::MAX, background());
     COLUMN.store(0, Relaxed);
     ROW.store(0, Relaxed);
 }
 
-/// Draws the strip again from the kept lines.
-fn redraw_strip() {
-    let top = strip_top() + RULE;
+/// Draws the kept lines, the first with its top at `top`.
+fn draw_kept(top: usize) {
     let columns = (WIDTH.load(Relaxed) / cell_width()).min(COLUMNS);
     for (row, line) in LINES.iter().enumerate() {
         for (column, byte) in line.iter().take(columns).enumerate() {
@@ -172,14 +202,23 @@ pub fn hand_over() {
         return;
     }
     fill(0, strip_top(), usize::MAX, usize::MAX, 0);
-    fill(0, strip_top() + 1, usize::MAX, 1, 0x0080_8080);
-    redraw_strip();
+    let rule = layout().pixel(font::DARK_GREY);
+    fill(0, strip_top() + 1, usize::MAX, 1, rule);
+    draw_kept(strip_top() + RULE);
 }
 
-/// For a crash: the whole screen is the kernel's again.
+/// For a crash: the whole screen is the kernel's again, and white on red. It
+/// starts over at the top with the last lines written, so that what the kernel
+/// says now is in one piece below them; the serial port has the rest.
 pub fn take_back() {
-    if CONFINED.swap(false, Relaxed) {
-        clear();
+    CRASHED.store(true, Relaxed);
+    CONFINED.store(false, Relaxed);
+    let partial = COLUMN.load(Relaxed) != 0;
+    clear();
+    draw_kept(0);
+    ROW.store(STRIP_ROWS - 1, Relaxed);
+    if partial {
+        new_line();
     }
 }
 
@@ -214,7 +253,13 @@ fn new_line() {
         row = 0;
     }
     ROW.store(row, Relaxed);
-    fill(0, row * cell_height(), usize::MAX, cell_height(), 0);
+    fill(
+        0,
+        row * cell_height(),
+        usize::MAX,
+        cell_height(),
+        background(),
+    );
 }
 
 /// The screen's size in characters.

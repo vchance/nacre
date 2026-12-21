@@ -8,7 +8,12 @@ use core::fmt::Write;
 pub const LINE: usize = crate::LINE;
 /// The longest program name.
 pub const NAME: usize = 32;
-pub const PROMPT: &str = "> ";
+/// Bright green, then the default colours again for what is typed.
+pub const PROMPT: &str = "\x1b[1;32m> \x1b[0m";
+/// Around a line that says something went wrong: bright red. The line's text
+/// stays in one piece between them.
+pub const ERROR: &str = "\x1b[91m";
+pub const PLAIN: &str = "\x1b[0m";
 
 const HELP: &str = "help        this text
 list        the programs, and those running
@@ -148,7 +153,7 @@ pub fn execute(
     system: &mut impl System,
 ) -> core::fmt::Result {
     match line {
-        Err(error) => writeln!(system, "{}", error.message()),
+        Err(error) => complain(system, format_args!("{}", error.message())),
         Ok(Command::Nothing) => Ok(()),
         Ok(Command::Help) => system.write_str(HELP),
         Ok(Command::List) => list(system),
@@ -157,17 +162,22 @@ pub fn execute(
                 system.announce(number)?;
                 system.foreground(number)
             }
-            Err(RunError::NoSuchProgram) => writeln!(system, "no such program"),
-            Err(RunError::NoRoom) => writeln!(system, "no room to start it"),
-            Err(RunError::Failed) => writeln!(system, "could not start it"),
+            Err(RunError::NoSuchProgram) => complain(system, format_args!("no such program")),
+            Err(RunError::NoRoom) => complain(system, format_args!("no room to start it")),
+            Err(RunError::Failed) => complain(system, format_args!("could not start it")),
         },
         Ok(Command::End(number)) => match system.end(number) {
             Ok(()) => writeln!(system, "ended {number}"),
-            Err(EndError::NoSuchProgram) => writeln!(system, "no program {number}"),
-            Err(EndError::Failed) => writeln!(system, "could not end it"),
+            Err(EndError::NoSuchProgram) => complain(system, format_args!("no program {number}")),
+            Err(EndError::Failed) => complain(system, format_args!("could not end it")),
         },
         Ok(Command::Stats) => system.stats(),
     }
+}
+
+/// Prints a line that says something went wrong.
+fn complain(system: &mut impl System, what: core::fmt::Arguments<'_>) -> core::fmt::Result {
+    writeln!(system, "{ERROR}{what}{PLAIN}")
 }
 
 fn list(system: &mut impl System) -> core::fmt::Result {

@@ -197,18 +197,21 @@ input, and the attention key works from either. Separate consoles remain the
 design; this is the simple form until there is a reason for two.
 
 **The screen is split.** The kernel keeps a strip of five lines at the bottom,
-under a grey rule, for its messages and programs' `WRITE` (`println`), which
+in bright cyan under a grey rule, for its messages and programs' `WRITE` (`println`), which
 scrolls; the console program has the rest. Until the console is given the
 screen, the kernel has all of it, as before; the handover is the moment the
 device capability is made, and the strip then starts with the last lines
 written. Earlier boot messages are gone once the console clears its part (the
 serial port keeps them). A kernel panic or fatal fault stops the other cores
-and takes the whole screen.
+and takes the whole screen: white on red, starting at the top with the last
+lines written and the report below them.
 
 **The capability.** The kernel reports in the boot information the address of
 the console's part, its width and height in pixels and the pixels per line. The
 root task asks for exactly those pages; the allowlist gives nothing else. The
-strip begins on a later page, so it cannot be mapped with them. The mapping is
+strip begins on a later page, so it cannot be mapped with them. It also
+reports the pixel layout: red first or blue first, as the firmware says, or
+masks of another kind, for which everything is black and white. The mapping is
 write-combining and the program never reads it: it keeps the text as a grid of
 cells and draws only the cells that changed. If the kernel cannot use the screen
 that way (no 32-bit framebuffer, an address not on a page boundary, too small)
@@ -216,17 +219,51 @@ there is only the serial port.
 
 **The terminal** (`console::terminal`, host-tested): ASCII; wrap, scroll,
 backspace (also back over a wrap), tab, and `ESC [` cursor moves, position and
-erase. The cursor is an inverted cell. The font is the `font` crate, which the
-kernel uses too: 6 by 9 dots, drawn 2 to 4 times as large by the screen's
-width.
+erase, and colours (below). The cursor is a cell with its two colours swapped.
+
+**Scrollback** (screen only; a serial terminal has its own, and the kernel's
+strip has none). A line that scrolls off the top of the console's part is kept
+with its colours. **Shift+PageUp** and **Shift+PageDown** on the PS/2 keyboard
+move the view a page (a line less than the screen); they are the console's own
+and no program reads them, in any mode. Any other key that gives input, typed
+at the keyboard or the serial line, first returns to the bottom. Output does
+not move a view that is back: it stays on its lines until they fall out of the
+history. The history is 240,000 cells of two bytes, **480 KiB** of the
+program's 1 MiB: 1000 lines at 240 columns, 1500 at 160 (1280 pixels wide),
+2000 at 120, the oldest going first. Erasing (`ESC [ J`, also with 2 and 3)
+adds nothing to it and does not empty it. Backspace does not reach back into
+it.
+
+**The font** is the `font` crate, which the kernel uses too: Spleen 8x16 2.3.0
+by Frederic Cambus, ASCII space to `~`, BSD-2-Clause (`font/LICENSE-spleen`),
+converted from `spleen-8x16.bdf` of <https://github.com/fcambus/spleen>, tag
+2.3.0. A dot is one pixel below 1920 pixels wide, two from 1920 and three or
+four from 2880 and 3840, so there are at least 80 columns from 640 pixels up
+(1280 wide: 160; 1920 wide: 120).
+
+**Colours.** `ESC [ … m`: 0 reset; 1 bold, drawn as the bright colour, 22 off;
+7 inverse, 27 off; 30 to 37 and 90 to 97 foreground, 39 default (grey); 40 to
+47 and 100 to 107 background, 49 default (black). The colours are the 16 VGA
+ones (`font::PALETTE`). 38 and 48 are skipped with their operands; other
+numbers, and sequences with private or intermediate bytes, are ignored.
+Erasing and scrolling fill with the background in force. The serial port gets
+the same bytes, so its terminal shows its own version of the colours.
+
+The shell's prompt is bright green and its errors and crash reports bright red.
+Each line's text stays in one piece between the codes. After taking the console
+back the shell sends `ESC [ 0 m`, so a program's colours do not outlive it. A
+program's `println` is the kernel's to draw, and the kernel does not read escape
+sequences: they show as `?` and text in the strip.
 
 **The keyboard** (`console::keyboard`, host-tested and fuzzed): the i8042 at
 ports 0x60 and 0x64 and IRQ 1. The program turns on translation to scan code
 set 1 and the keyboard's interrupt and leaves the mouse port off. US layout,
 Shift, Caps Lock (no lamp), Ctrl with letters and `[ \ ] ^ _`, so Ctrl-C and
 Ctrl-] work; arrows send the usual escape sequences, which line mode ignores.
-Alt and the function keys do nothing. A missing controller, or one that does not
-answer, is reported and waited for no longer than a bounded number of reads. A
+Shift with Page Up or Page Down (the keys of their own, sent with `E0`; the
+keypad's 9 and 3 stay digits) scrolls back (above). Alt and the function keys
+do nothing. A missing controller, or one that does not answer, is reported and
+waited for no longer than a bounded number of reads. A
 keyboard plugged in later is not looked for.
 
 **No serial port.** A PC without COM1 reads all ones there. The kernel and the

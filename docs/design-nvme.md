@@ -349,6 +349,14 @@ and decide (decision 3).
    Windows-made Nacre partition on the internal disk. *Recommend:* (b);
    the internal disk stays read-only, enforced by the gate. (c) only
    after (b) has run, and after a full backup.
+   **Owner's decision, 2026-12-21: (c).** There may be no spare SSD, so the
+   first writes on real hardware go to a Windows-made Nacre partition in space
+   freed by shrinking C:. Nacre never writes the partition table (no utility
+   of its own: it would have to write LBA 0 to 33 and the backup table, the
+   blocks no gate window may cover). The steps are `docs/laptop-write-setup.md`.
+   The order stands: the read-only report stick first, a full backup, then the
+   partition, then the report stick again to read its range, then a write
+   stick locked to that serial number and range.
 5. **Zeroing a new partition** for the first format (only for 4c or a
    reused SSD). Nacre zeroes the gate window once, under a separate
    one-time build flag, or the owner does it with a Windows tool.

@@ -15,13 +15,15 @@ const IMAGES: usize = 0x4070_0000_0000;
 const REGION: usize = 1 << 30;
 
 /// The part of the screen a console program may be given: the physical
-/// address of its memory, its size in pixels, and pixels per line.
+/// address of its memory, its size in pixels, pixels per line and how a pixel
+/// keeps its colour (`font::Layout::code`).
 #[derive(Clone, Copy)]
 pub struct Screen {
     pub base: usize,
     pub width: usize,
     pub height: usize,
     pub stride: usize,
+    pub layout: u8,
 }
 
 impl Screen {
@@ -57,7 +59,8 @@ impl Boot {
                 base: info[SCREEN_WORD] as usize,
                 width: info[SCREEN_WORD + 1] as usize,
                 height: info[SCREEN_WORD + 2] as usize,
-                stride: info[SCREEN_WORD + 3] as usize,
+                stride: (info[SCREEN_WORD + 3] & 0xffff_ffff) as usize,
+                layout: (info[SCREEN_WORD + 3] >> 32) as u8,
             }),
             images: [(&[], &[], 0); MAX_IMAGES],
             count: info[2] as usize,
