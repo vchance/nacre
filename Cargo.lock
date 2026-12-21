@@ -314,6 +314,10 @@ name = "nacre-gpt"
 version = "0.1.0"
 
 [[package]]
+name = "nacre-nvme"
+version = "0.1.0"
+
+[[package]]
 name = "nacre-store"
 version = "0.1.0"
 dependencies = [
@@ -686,6 +690,8 @@ dependencies = [
  "nacre-fat",
  "nacre-files",
  "nacre-fs",
+ "nacre-gpt",
+ "nacre-nvme",
  "nacre-store",
  "ring",
 ]

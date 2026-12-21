@@ -11,6 +11,15 @@
 //! first test have ended by then: the second measures the wake-up across
 //! cores, and spinners on cores it does not use, each a core of its own on a
 //! large machine, only load an emulator with what the test does not mean.
+//!
+//! How soon is "at once" depends on the host: under TCG on a slow or busy one
+//! every wake-up across cores takes milliseconds, the interrupt delivered
+//! promptly all the same. So before each wake-up the signaller times a round
+//! trip to the spinner beside the higher thread through memory alone, which
+//! the host slows the same way and no kernel path touches, and a wake-up is
+//! prompt within `TRIPS` of those (their median), but never less than
+//! `PROMPT_NS` nor more than `CEILING_NS`: one that waited for the slice is
+//! never counted.
 use core::sync::atomic::AtomicU64;
 use core::sync::atomic::Ordering::SeqCst;
 
@@ -23,8 +32,19 @@ use crate::{
 
 const SIGNALS: u64 = 50;
 const CROSS: u64 = 20;
-/// A wake-up that takes longer than this waited for more than the interrupt.
+/// A wake-up within this was prompt, on any host.
 const PROMPT_NS: u64 = 2_000_000;
+/// How many round trips between the two cores, through memory alone, a
+/// prompt wake-up may take. Under TCG on GitHub's runners the median wake-up
+/// took 1 to 3.5 of them, on fast hosts and on slow ones alike, and on a slow
+/// Ubicloud runner 18 of 20 took fewer than 6.
+const TRIPS: u64 = 6;
+/// A wake-up later than this was not prompt, on any host: 7 ms of the
+/// spinner's 10 ms slice (`TIME_SLICE_US` in `kernel/src/arch/mod.rs`). One
+/// that waits for the slice to end instead of the interrupt takes about the
+/// whole slice, and at most 2 of 20 came under 7 ms in the runs that broke
+/// the interrupt on purpose.
+const CEILING_NS: u64 = 7_000_000;
 /// No thread spins longer than this, whatever goes wrong.
 const PATIENCE_NS: u64 = 2_000_000_000;
 const SPINNERS: usize = 4;
@@ -51,6 +71,11 @@ static DONE: AtomicU64 = AtomicU64::new(0);
 static LATER: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 /// The capability slots to give back when done, a bit each.
 static HELD: AtomicU64 = AtomicU64::new(0);
+/// A round trip between the cores of the second test through memory alone:
+/// the signaller writes `PING`, the spinner beside the higher thread copies
+/// it to `PONG`.
+static PING: AtomicU64 = AtomicU64::new(0);
+static PONG: AtomicU64 = AtomicU64::new(0);
 
 /// Notes `slot` to be deleted at the end: the table has few, and the rest of
 /// the program needs them.
@@ -79,6 +104,9 @@ extern "C" fn spinner(kind: usize) -> ! {
     let give_up = clock() + PATIENCE_NS;
     while STOP[kind].load(SeqCst) == 0 && clock() < give_up {
         TURNS[kind].fetch_add(1, SeqCst);
+        if kind == 1 {
+            PONG.store(PING.load(SeqCst), SeqCst);
+        }
     }
     if kind == 0 {
         ENDED.fetch_add(1, SeqCst);
@@ -105,8 +133,23 @@ extern "C" fn lower(_: usize) -> ! {
     finish(0)
 }
 
-/// The signaller of the second test, on the first core.
-extern "C" fn signaller(_: usize) -> ! {
+/// How long a round trip to the spinner takes; none if it is on this core
+/// (`second` is 0), where it cannot run while this does.
+fn round_trip(k: u64, second: usize) -> u64 {
+    if second == 0 {
+        return 0;
+    }
+    let from = clock();
+    PING.store(k + 1, SeqCst);
+    while PONG.load(SeqCst) != k + 1 && clock() < from + PATIENCE_NS / 4 {
+        core::hint::spin_loop();
+    }
+    clock() - from
+}
+
+/// The signaller of the second test, on the first core; `second` is the core
+/// of the higher thread, the first too if there is only one.
+extern "C" fn signaller(second: usize) -> ! {
     // The spinner, on the other thread's core, started from here: started by
     // the main thread on that core it would keep the main thread off it.
     let stack = LATER[1].load(SeqCst) as usize;
@@ -118,8 +161,12 @@ extern "C" fn signaller(_: usize) -> ! {
     let give_up = clock() + PATIENCE_NS / 4;
     // On one core it cannot run while this does, and need not.
     while TURNS[1].load(SeqCst) == turns && clock() < give_up {}
-    let (mut prompt, mut worst) = (0, 0);
+    let mut trips = [0u64; CROSS as usize];
+    let mut wakes = [0u64; CROSS as usize];
+    let mut worst = 0;
     for k in 0..CROSS {
+        // Just before each wake-up, so that both see the host alike.
+        trips[k as usize] = round_trip(k, second);
         let from = clock();
         let _ = signal(GO[1].load(SeqCst));
         while SEEN[1].load(SeqCst) == k && clock() < from + PATIENCE_NS / 4 {
@@ -130,15 +177,33 @@ extern "C" fn signaller(_: usize) -> ! {
             println!("priority: WRONG, a woken higher thread never ran");
             break;
         }
-        prompt += u64::from(took < PROMPT_NS);
+        wakes[k as usize] = took;
         worst = worst.max(took);
     }
+    let trip = median(&mut trips);
+    let within = (TRIPS * trip).clamp(PROMPT_NS, CEILING_NS);
+    let prompt = wakes.iter().filter(|&&took| took < within).count();
     println!(
-        "priority: {prompt} of {CROSS} wake-ups ran within 2 ms, the slowest in {} us",
-        worst / 1000
+        "priority: {prompt} of {CROSS} wake-ups ran within {} us, the slowest in {} us; \
+         a round trip between the cores through memory took {} us (median)",
+        within / 1000,
+        worst / 1000,
+        trip / 1000
     );
     STOP[1].store(1, SeqCst);
     finish(1)
+}
+
+/// The median of `values`, which it sorts.
+fn median(values: &mut [u64]) -> u64 {
+    // By insertion: there are few.
+    for k in 1..values.len() {
+        let value = values[k];
+        let at = values[..k].partition_point(|&other| other <= value);
+        values.copy_within(at..k, at + 1);
+        values[at] = value;
+    }
+    values[values.len() / 2]
 }
 
 /// A new stopped thread and the top of its stack, number `n`.
@@ -218,7 +283,7 @@ fn test() -> Result<(), Error> {
     LATER[0].store(beside, SeqCst);
     LATER[1].store(stack as u64, SeqCst);
     let (from, stack) = bound(SPINNERS + 4, 2, 0)?;
-    start(from, signaller, stack, 0)?;
+    start(from, signaller, stack, second as usize)?;
     while seen & 2 == 0 {
         seen |= wait(done)?;
     }

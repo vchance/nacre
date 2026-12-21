@@ -6,6 +6,26 @@ machine restarts, the second boot writes it to the stick, and the file parses.
 Usage: test-laptop-stick.py IMAGE [--cores N] [--threads T] [--not-usb]
                             [--memory SIZE] [--screendump FILE]
                             [--kvm] [--max-call-cycles N]
+                            [--hardware-report] [--nvme-report [--no-iommu]]
+                            [--hot-plug-port [--hot-plug-option]]
+
+--hardware-report takes the stick of `laptop-stick.py --hardware-report`
+instead: one boot, on a machine with an IOMMU and an NVMe drive behind a root
+port, whose report is on the stick and whose drive is not written.
+
+--nvme-report takes the stick of `laptop-stick.py --nvme-report`: the same machine, a
+Windows-like GPT on the drive, two boots of the stick (the first saves the report
+for the second, which writes the file), the file's fields checked against the
+disk image, and the disk image compared byte for byte afterwards. With --not-usb
+the stick is booted from a SATA disk: it must say so, write nothing and not look
+at the drive. With --no-iommu the drive cannot be confined, so it is not handed
+out: the report is shown and nothing is saved or written.
+
+The drive's root port has a slot that is not hot-plug capable (a laptop's M.2
+slot is soldered), as QEMU's `hotplug=off`. With --hot-plug-port it keeps QEMU's
+default, a Hot-Plug Capable slot, which the rule refuses: the report says so and
+the drive is not handed out; with --nvme-report also --hot-plug-option, the
+stick's NACRE.CFG says `hot-plug-ports=00:03.0` and the drive is handed out.
 
 --not-usb boots the image from a SATA disk, where it must write no file.
 The guest has N*T processors, never more than the host has. In a guest the
@@ -90,6 +110,26 @@ def files_in_root(image):
     return found
 
 
+def with_options(image, options):
+    """The same stick with `options` as \\EFI\\BOOT\\NACRE.CFG, made again the
+    way scripts/test-matrix.py makes a stick, from the kernel on it."""
+    matrix = load("matrix", "test-matrix.py")
+    with open(image, "rb") as f:
+        disk = f.read()
+    volume = disk[2048 * 512:]
+    reserved, = struct.unpack_from("<H", volume, 14)
+    fat_sectors, = struct.unpack_from("<I", volume, 36)
+    data = (reserved + 2 * fat_sectors) * 512
+    # Clusters 2, 3, 4 are the root, EFI and BOOT directories; the kernel is
+    # BOOTX64.EFI, the first file of BOOT, from cluster 5 on.
+    entry = volume[data + 2 * 512:data + 3 * 512][2 * 32:3 * 32]
+    assert entry[:11] == b"BOOTX64 EFI", entry
+    size, = struct.unpack_from("<I", entry, 28)
+    kernel = volume[data + 3 * 512:data + 3 * 512 + size]
+    sectors = matrix.SECTORS - matrix.FIRST_LBA - 33 - 1
+    return matrix.gpt_disk(matrix.fat32_volume(kernel, sectors, options))
+
+
 def check_report(text, cores, threads):
     """What is wrong with a report's text."""
     problems = []
@@ -122,6 +162,20 @@ def check_report(text, cores, threads):
     return problems
 
 
+def direct_io_works(directory):
+    """Whether files in `directory` can be opened with O_DIRECT (not tmpfs)."""
+    try:
+        os.close(os.open(os.path.join(directory, "direct-probe"), os.O_CREAT | os.O_WRONLY | os.O_DIRECT))
+        return True
+    except (OSError, AttributeError):
+        return False
+    finally:
+        try:
+            os.unlink(os.path.join(directory, "direct-probe"))
+        except OSError:
+            pass
+
+
 class NotLoaded(Exception):
     """The firmware did not load the image, so nothing of it ran."""
 
@@ -136,13 +190,44 @@ class Machine:
         monitor = os.path.join(work, "monitor")
         disk = ["-device", "ide-hd,drive=stick"] if args.not_usb else \
             ["-device", "qemu-xhci", "-device", "usb-storage,drive=stick,removable=on"]
+        stick = f"if=none,id=stick,format=raw,file={image}"
+        if args.kvm and direct_io_works(work):
+            # The firmware polls the USB controller flat out, and under KVM on the
+            # hosted runners (nested virtualisation) the controller's answer then
+            # waits on a hop from QEMU's block thread pool back to its main
+            # thread: a read that ought to take microseconds takes a tenth of a
+            # second, and about half the boots never got the kernel off the
+            # stick ("BdsDxe: failed to load ... Not Found", or no message
+            # for minutes). Linux AIO has no such hop: 12 of 12 probe boots loaded, against 4 of 12.
+            stick += ",cache.direct=on,aio=native"
         smp = f"{args.cores * args.threads},sockets=1,cores={args.cores},threads={args.threads}"
-        self.process = subprocess.Popen(
-            ["qemu-system-x86_64", "-machine", "q35", *(["-enable-kvm", "-cpu", "host"] if args.kvm else []), "-smp", smp, "-m", args.memory, "-display", "none",
+        machine = "q35"
+        if args.hardware_report or args.nvme_report:
+            # KVM remaps interrupts only with the split irqchip.
+            machine += ",kernel-irqchip=split" if args.kvm else ""
+            self.drive = os.path.join(work, "nvme.img")
+            self.before = bytes(matrix.windows_gpt())
+            with open(self.drive, "wb") as f:
+                f.write(self.before)
+            # The stick is booted, not whatever is on the drive.
+            disk[-1] += ",bootindex=0"
+            # QEMU's root port advertises a Hot-Plug Capable slot unless told
+            # not to. A laptop's M.2 slot is soldered: the default model is a
+            # port with no hot-plug, which the rule hands a drive out behind.
+            # --hot-plug-port keeps QEMU's default, which the rule refuses.
+            root_port = "" if args.hot_plug_port else ",hotplug=off"
+            disk += ([] if args.no_iommu else ["-device", "intel-iommu,intremap=on"]) + [
+                     "-device", "pcie-root-port,id=rp0,chassis=1,addr=3" + root_port,
+                     "-drive", f"if=none,id=disk,format=raw,file={self.drive}",
+                     "-device", "nvme,serial=NACRE-QEMU-0001,drive=disk,bus=rp0"]
+        command = (
+            ["qemu-system-x86_64", "-machine", machine, *(["-enable-kvm", "-cpu", "host"] if args.kvm else []), "-smp", smp, "-m", args.memory, "-display", "none",
              "-net", "none", "-serial", "file:" + self.log, "-monitor", f"unix:{monitor},server,nowait",
              "-drive", f"if=pflash,format=raw,readonly=on,file={matrix.firmware()}",
              "-drive", f"if=pflash,format=raw,file={variables}",
-             "-drive", f"if=none,id=stick,format=raw,file={image}", *disk])
+             "-drive", stick, *disk])
+        print("qemu:", " ".join(command), flush=True)
+        self.process = subprocess.Popen(command)
         self.monitor = monitor
 
     def text(self):
@@ -159,6 +244,7 @@ class Machine:
             if re.search(wanted, text):
                 return
             if "BdsDxe: failed to load" in text:
+                print("the firmware's last words:\n" + text[-1500:], flush=True)
                 raise NotLoaded
             if "kernel panic" in text or "fault:" in text or self.process.poll() is not None:
                 break
@@ -198,6 +284,126 @@ def boot(work, image, args):
     return machine.log
 
 
+def hardware_report(work, image, args):
+    """One boot of a report stick: the problems with what it left."""
+    machine = Machine(work, image, args)
+    try:
+        if args.not_usb:
+            machine.wait("NOT written: this was not loaded from a USB device", args.timeout)
+        else:
+            machine.wait("Hold the power button", args.timeout)
+        time.sleep(1)
+    finally:
+        machine.stop()
+        print(f"log: {machine.log}")
+    with open(machine.drive, "rb") as f:
+        problems = [] if f.read() == machine.before else ["THE NVMe DRIVE CHANGED"]
+    files = {n: c for n, c in files_in_root(image).items() if n.startswith("HWREPORT-")}
+    if args.not_usb:
+        return problems + ([f"files written: {list(files)}"] if files else [])
+    if len(files) != 1:
+        return problems + [f"expected one report on the stick, found {list(files)}"]
+    (name, content), = files.items()
+    text = content.decode("ascii")
+    print(f"on the stick: {name}, {len(content)} bytes\n{text}")
+    # The report reads no NACRE.CFG: it says what the rule does with no options.
+    refused = args.hot_plug_port
+    wanted = (
+        "== summary ==",
+        "VMD/RST: no such function seen",
+        "NVMe: 01:00.0 1b36:0010",
+        "Some(RootPort)",
+        # A Hot-Plug Capable slot is refused unless NACRE.CFG names the port.
+        *(("port slot Hot-Plug Capable: yes", "today: not handed out (HotPlug)") if refused else
+          ("today: Confined { unit: 0, weaker: false }", "port slot Hot-Plug Capable: no")),
+        "the kernel would drive it",
+        "== DMAR ==",
+        "report: end",
+    )
+    return problems + [f"missing {line!r}" for line in wanted if line not in text]
+
+
+def nvme_report(work, image, args):
+    """The problems with what the NVMe report stick did, and wrote."""
+    import hashlib
+    # A drive behind a Hot-Plug Capable slot is refused, as with no IOMMU.
+    refused = args.hot_plug_port and not args.hot_plug_option
+    machine = Machine(work, image, args)
+    try:
+        if args.not_usb:
+            machine.wait("nacre NVMe report: NOT RUN: this was not loaded from a USB device", args.timeout)
+            time.sleep(3)
+        elif args.no_iommu or refused:
+            machine.wait("==== nvme report ends ====", args.timeout)
+            time.sleep(15)
+        else:
+            machine.wait("nvme report: SAVED in firmware memory", args.timeout)
+            machine.wait("Hold the power button", 300)
+        time.sleep(1)
+    finally:
+        machine.stop()
+        print(f"log: {machine.log}")
+    log = machine.text()
+    with open(machine.drive, "rb") as f:
+        problems = [] if f.read() == machine.before else ["THE NVMe DRIVE CHANGED"]
+    files = {n: c for n, c in files_in_root(image).items() if n.startswith("NVMEREPORT-")}
+    if args.not_usb or args.no_iommu or refused:
+        problems += [f"files written: {list(files)}"] if files else []
+        if args.not_usb and ("hello from nacre" in log or "nvr:" in log):
+            problems.append("the kernel went on past the entry point")
+        if refused:
+            problems += [f"missing {w!r} in the log" for w in
+                         ("pci 0000:01:00.0: behind a bridge: not handed out (reason 12)",)
+                         if w not in log]
+        if args.no_iommu or refused:
+            problems += [f"missing {w!r} in the log" for w in
+                         ("nvr: status: nothing written", "NOT WRITTEN: the drive was not touched")
+                         if w not in log]
+            if "SAVED" in log or "controller reset" in log:
+                problems.append("a report of an untouched drive was saved, or the drive was reset")
+        return problems
+    if len(files) != 1:
+        return problems + [f"expected one report on the stick, found {list(files)}"]
+    (name, content), = files.items()
+    text = content.decode("ascii")
+    print(f"on the stick: {name}, {len(content)} bytes\n{text}")
+    before = machine.before
+    wanted = (
+        "nacre NVMe read-only report, revision",
+        "no Write, no Flush, no other command was sent to the drive",
+        "driver build: read-only (no Write command exists in this build)",
+        "pci 0000:01:00.0: behind a bridge: may be handed out",
+        "[kernel] pci 0000:01:00.0: handed out, confined",
+        "model: QEMU NVMe Ctrl",
+        "serial number: NACRE-QEMU-0001",
+        "firmware: ",
+        "controller version 1.4.0",
+        f"namespace 1: {len(before) // 512} blocks of 512 bytes",
+        "mbr: entry 1 type 0xee (GPT protective)",
+        "header CRC ok",
+        "entries CRC ok",
+        "(EFI system partition)",
+        "(Microsoft reserved)",
+        "(Windows basic data)",
+        "(Windows recovery)",
+        'name "EFI system partition"',
+        'name "Basic data"',
+        'name "nacre"',
+        'name "Recovery"',
+        "found: mbr true, gpt true, 5 partitions",
+        f"sha256 of LBA 0 to 33 (34 blocks, {34 * 512} bytes): {hashlib.sha256(before[:34 * 512]).hexdigest()}",
+        "blocks read: 34 of at most 34",
+        "controller reset: done",
+        "status: complete",
+        "report: end",
+    )
+    problems += [f"missing {line!r}" for line in wanted if line not in text]
+    for forbidden in ("controller reset: FAILED", "STOPPED", "WRONG"):
+        if forbidden in text:
+            problems.append(f"the report says {forbidden!r}")
+    return problems
+
+
 def check_cost(text, ceiling):
     found = re.search(r"^program: cycles of a VERSION call +(\d+) ", text, re.MULTILINE)
     if not found:
@@ -218,11 +424,28 @@ def main():
     parser.add_argument("--timeout", type=int, default=900)
     parser.add_argument("--kvm", action="store_true")
     parser.add_argument("--max-call-cycles", type=int)
+    parser.add_argument("--hardware-report", action="store_true")
+    parser.add_argument("--nvme-report", action="store_true")
+    parser.add_argument("--no-iommu", action="store_true")
+    parser.add_argument("--hot-plug-port", action="store_true",
+                        help="the drive's root port has a Hot-Plug Capable slot (refused)")
+    parser.add_argument("--hot-plug-option", action="store_true",
+                        help="with --nvme-report --hot-plug-port, the stick's NACRE.CFG names the port")
     args = parser.parse_args()
     if args.cores * args.threads > os.cpu_count():
         sys.exit("more guest processors than the host has")
     work = tempfile.mkdtemp(prefix="nacre-stick-")
     image = os.path.join(work, "stick.img")
+    if args.hardware_report or args.nvme_report:
+        shutil.copy(args.image, image)
+        if args.hot_plug_option:
+            with open(image, "wb") as f:
+                f.write(with_options(args.image, b"hot-plug-ports=00:03.0\n"))
+        problems = (nvme_report if args.nvme_report else hardware_report)(work, image, args)
+        for problem in problems:
+            print("WRONG:", problem)
+        print("ok" if not problems else "failed")
+        return 1 if problems else 0
     # The firmware of some hosts now and then fails to load the image.
     for attempt in range(3):
         shutil.copy(args.image, image)

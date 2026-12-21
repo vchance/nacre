@@ -1,0 +1,611 @@
+//! What the read-only report stick says of a drive (`docs/design-nvme.md` N5,
+//! `docs/laptop-measurements.md`): a SHA-256 of the first blocks, the
+//! protective MBR, the GPT header and its entries, as lines of text, and the
+//! cap on how much is read. All of it is arithmetic on bytes the drive gave,
+//! so it runs under `cargo test`; nothing here sends a command.
+//!
+//! Nothing in the drive's bytes is trusted: every length is checked against
+//! what was read before it is used, and a field that does not fit is reported
+//! as it is, never followed.
+
+use core::fmt::{self, Write};
+
+/// Logical blocks the stick reads in all: LBA 0 to 33, which hold the
+/// protective MBR, the GPT header and, for the usual 128 entries of 128 bytes
+/// on 512-byte blocks, the whole entry array.
+pub const BLOCK_CAP: u64 = 34;
+
+/// The most entries listed.
+const MOST_ENTRIES: u32 = 256;
+
+/// Counts the blocks read against [`BLOCK_CAP`]. Every read asks it first.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Budget {
+    used: u64,
+}
+
+impl Budget {
+    /// Nothing read yet.
+    pub const fn new() -> Budget {
+        Budget { used: 0 }
+    }
+
+    /// Takes `blocks` more; `false`, taking nothing, if that is past the cap.
+    pub fn take(&mut self, blocks: u64) -> bool {
+        match self.used.checked_add(blocks) {
+            Some(total) if total <= BLOCK_CAP => {
+                self.used = total;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Blocks taken so far.
+    pub const fn used(&self) -> u64 {
+        self.used
+    }
+}
+
+/// How many blocks the next read takes, starting at `lba`: as many as fit the
+/// buffer and the controller's largest transfer, never past [`BLOCK_CAP`]. 0
+/// when the cap is reached, or nothing fits.
+pub fn chunk_blocks(lba: u64, block_bytes: u32, buffer_bytes: u64, max_transfer: u64) -> u64 {
+    let block = u64::from(block_bytes.max(1));
+    let left = BLOCK_CAP.saturating_sub(lba);
+    left.min(buffer_bytes / block).min(max_transfer / block)
+}
+
+/// SHA-256, one block at a time.
+pub struct Sha256 {
+    state: [u32; 8],
+    buffer: [u8; 64],
+    used: usize,
+    length: u64,
+}
+
+const K: [u32; 64] = [
+    0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+    0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+    0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+    0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+    0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+    0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+    0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+    0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+];
+
+impl Default for Sha256 {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Sha256 {
+    /// An empty hash.
+    pub const fn new() -> Sha256 {
+        Sha256 {
+            state: [
+                0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
+                0x5be0cd19,
+            ],
+            buffer: [0; 64],
+            used: 0,
+            length: 0,
+        }
+    }
+
+    fn compress(state: &mut [u32; 8], block: &[u8]) {
+        let mut w = [0u32; 64];
+        for (word, bytes) in w.iter_mut().zip(block.chunks_exact(4)) {
+            *word = u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16].wrapping_add(s0).wrapping_add(w[i - 7]).wrapping_add(s1);
+        }
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = *state;
+        for i in 0..64 {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let choose = (e & f) ^ (!e & g);
+            let t1 = h.wrapping_add(s1).wrapping_add(choose).wrapping_add(K[i]).wrapping_add(w[i]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let majority = (a & b) ^ (a & c) ^ (b & c);
+            let t2 = s0.wrapping_add(majority);
+            h = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(t1);
+            d = c;
+            c = b;
+            b = a;
+            a = t1.wrapping_add(t2);
+        }
+        for (s, v) in state.iter_mut().zip([a, b, c, d, e, f, g, h]) {
+            *s = s.wrapping_add(v);
+        }
+    }
+
+    /// Adds `bytes`.
+    pub fn update(&mut self, mut bytes: &[u8]) {
+        self.length = self.length.wrapping_add(bytes.len() as u64);
+        while !bytes.is_empty() {
+            let take = (64 - self.used).min(bytes.len());
+            self.buffer[self.used..self.used + take].copy_from_slice(&bytes[..take]);
+            self.used += take;
+            bytes = &bytes[take..];
+            if self.used == 64 {
+                Self::compress(&mut self.state, &self.buffer);
+                self.used = 0;
+            }
+        }
+    }
+
+    /// The hash of everything added.
+    pub fn finish(mut self) -> [u8; 32] {
+        let bits = self.length.wrapping_mul(8);
+        self.update(&[0x80]);
+        while self.used != 56 {
+            self.update(&[0]);
+        }
+        self.update(&bits.to_be_bytes());
+        let mut out = [0u8; 32];
+        for (to, word) in out.chunks_exact_mut(4).zip(self.state) {
+            to.copy_from_slice(&word.to_be_bytes());
+        }
+        out
+    }
+}
+
+/// `bytes` as lower-case hexadecimal.
+pub struct Hex<'a>(pub &'a [u8]);
+
+impl fmt::Display for Hex<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0.iter().try_for_each(|b| write!(f, "{b:02x}"))
+    }
+}
+
+/// CRC-32 as GPT uses it.
+pub fn crc32(bytes: &[u8]) -> u32 {
+    let mut crc = 0xffff_ffffu32;
+    for &byte in bytes {
+        crc ^= u32::from(byte);
+        for _ in 0..8 {
+            crc = (crc >> 1) ^ (0xedb8_8320 & (crc & 1).wrapping_neg());
+        }
+    }
+    !crc
+}
+
+fn le32(bytes: &[u8], at: usize) -> Option<u32> {
+    Some(u32::from_le_bytes(bytes.get(at..at + 4)?.try_into().ok()?))
+}
+
+fn le64(bytes: &[u8], at: usize) -> Option<u64> {
+    Some(u64::from_le_bytes(bytes.get(at..at + 8)?.try_into().ok()?))
+}
+
+/// A GUID as text, in the mixed-endian way GPT stores one.
+struct Guid<'a>(&'a [u8]);
+
+impl fmt::Display for Guid<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let b = self.0;
+        if b.len() < 16 {
+            return f.write_str("?");
+        }
+        write!(
+            f,
+            "{:08x}-{:04x}-{:04x}-{:02x}{:02x}-{}",
+            u32::from_le_bytes([b[0], b[1], b[2], b[3]]),
+            u16::from_le_bytes([b[4], b[5]]),
+            u16::from_le_bytes([b[6], b[7]]),
+            b[8],
+            b[9],
+            Hex(&b[10..16])
+        )
+    }
+}
+
+/// What a partition type GUID is known as.
+fn kind(guid: &[u8]) -> &'static str {
+    const KNOWN: [(&str, [u8; 16]); 9] = [
+        ("EFI system partition", guid_of(0xc12a7328, 0xf81f, 0x11d2, [0xba, 0x4b, 0x00, 0xa0, 0xc9, 0x3e, 0xc9, 0x3b])),
+        ("Microsoft reserved", guid_of(0xe3c9e316, 0x0b5c, 0x4db8, [0x81, 0x7d, 0xf9, 0x2d, 0xf0, 0x02, 0x15, 0xae])),
+        ("Windows basic data", guid_of(0xebd0a0a2, 0xb9e5, 0x4433, [0x87, 0xc0, 0x68, 0xb6, 0xb7, 0x26, 0x99, 0xc7])),
+        ("Windows recovery", guid_of(0xde94bba4, 0x06d1, 0x4d40, [0xa1, 0x6a, 0xbf, 0xd5, 0x01, 0x79, 0xd6, 0xac])),
+        ("Windows storage spaces", guid_of(0xe75caf8f, 0xf680, 0x4cee, [0xaf, 0xa3, 0xb0, 0x01, 0xe5, 0x6e, 0xfc, 0x2d])),
+        ("Windows LDM data", guid_of(0xaf9b60a0, 0x1431, 0x4f62, [0xbc, 0x68, 0x33, 0x11, 0x71, 0x4a, 0x69, 0xad])),
+        ("Linux filesystem", guid_of(0x0fc63daf, 0x8483, 0x4772, [0x8e, 0x79, 0x3d, 0x69, 0xd8, 0x47, 0x7d, 0xe4])),
+        ("Linux swap", guid_of(0x0657fd6d, 0xa4ab, 0x43c4, [0x84, 0xe5, 0x09, 0x33, 0xc8, 0x4b, 0x4f, 0x0f])),
+        ("Nacre pool", guid_of(0x48b6bc8e, 0x8ee2, 0x4916, [0x8b, 0x74, 0xdc, 0xfd, 0x94, 0x4a, 0xab, 0xca])),
+    ];
+    KNOWN.iter().find(|(_, g)| g == guid).map_or("unknown type", |(name, _)| name)
+}
+
+const fn guid_of(a: u32, b: u16, c: u16, d: [u8; 8]) -> [u8; 16] {
+    let (a, b, c) = (a.to_le_bytes(), b.to_le_bytes(), c.to_le_bytes());
+    [a[0], a[1], a[2], a[3], b[0], b[1], c[0], c[1], d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7]]
+}
+
+/// A UTF-16 name as ASCII, anything else as `?`, up to its first NUL.
+struct Name<'a>(&'a [u8]);
+
+impl fmt::Display for Name<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        for pair in self.0.chunks_exact(2) {
+            let unit = u16::from_le_bytes([pair[0], pair[1]]);
+            match unit {
+                0 => break,
+                0x20..0x7f => f.write_char(char::from(unit as u8))?,
+                _ => f.write_char('?')?,
+            }
+        }
+        Ok(())
+    }
+}
+
+/// A size in blocks as MiB, with one decimal.
+struct Size(u64, u32);
+
+impl fmt::Display for Size {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let bytes = u128::from(self.0) * u128::from(self.1);
+        let tenths = bytes * 10 / (1 << 20);
+        write!(f, "{}.{} MiB", tenths / 10, tenths % 10)
+    }
+}
+
+/// What reading the first blocks found.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Found {
+    /// The protective MBR's signature is there.
+    pub mbr: bool,
+    /// A GPT header that passed its own checks.
+    pub gpt: bool,
+    /// Partition entries in use.
+    pub partitions: u32,
+}
+
+/// Says what `head` holds, which is the drive's first bytes: the protective
+/// MBR in the first `block_bytes`, the GPT header in the next, the entries
+/// where it says if they were read. `line` takes each line of text.
+pub fn describe(head: &[u8], block_bytes: u32, disk_blocks: u64, line: &mut impl FnMut(fmt::Arguments)) -> Found {
+    let block = block_bytes as usize;
+    let mut found = Found::default();
+    match head.get(..512) {
+        Some(mbr) if mbr[510] == 0x55 && mbr[511] == 0xaa => {
+            found.mbr = true;
+            line(format_args!("mbr: boot signature 55 aa"));
+            for n in 0..4 {
+                let entry = &mbr[446 + 16 * n..462 + 16 * n];
+                let (kind, start, size) = (entry[4], le32(entry, 8).unwrap_or(0), le32(entry, 12).unwrap_or(0));
+                if kind != 0 {
+                    line(format_args!(
+                        "mbr: entry {} type {kind:#04x}{} start {start} blocks {size}",
+                        n + 1,
+                        if kind == 0xee { " (GPT protective)" } else { "" }
+                    ));
+                }
+            }
+        }
+        _ => line(format_args!("mbr: no boot signature in LBA 0")),
+    }
+    let Some(header) = head.get(block..block + 92) else {
+        line(format_args!("gpt: LBA 1 was not read"));
+        return found;
+    };
+    if &header[..8] != b"EFI PART" {
+        line(format_args!("gpt: no header in LBA 1 (signature {})", Hex(&header[..8])));
+        return found;
+    }
+    let size = le32(header, 12).unwrap_or(0) as usize;
+    let stored = le32(header, 16).unwrap_or(0);
+    let checked = size >= 92 && size <= block && head.get(block..block + size).is_some();
+    let header_ok = checked && {
+        let mut copy = [0u8; 512];
+        let n = size.min(copy.len());
+        copy[..n].copy_from_slice(&head[block..block + n]);
+        copy[16..20].fill(0);
+        n == size && crc32(&copy[..n]) == stored
+    };
+    let (entries_at, count, each) = (le64(header, 72), le32(header, 80), le32(header, 84));
+    let (first_usable, last_usable) = (le64(header, 40).unwrap_or(0), le64(header, 48).unwrap_or(0));
+    line(format_args!(
+        "gpt: header at LBA {}, backup at LBA {}, revision {:#010x}, header size {size}, header CRC {}",
+        le64(header, 24).unwrap_or(0),
+        le64(header, 32).unwrap_or(0),
+        le32(header, 8).unwrap_or(0),
+        if header_ok { "ok" } else { "WRONG or not checkable" }
+    ));
+    line(format_args!(
+        "gpt: usable LBA {first_usable} to {last_usable}, disk GUID {}, disk has {disk_blocks} blocks",
+        Guid(&header[56..72])
+    ));
+    let (Some(entries_at), Some(count), Some(each)) = (entries_at, count, each) else {
+        return found;
+    };
+    line(format_args!("gpt: {count} entries of {each} bytes at LBA {entries_at}"));
+    found.gpt = header_ok;
+    let (each, start) = (each as usize, entries_at.checked_mul(u64::from(block_bytes)));
+    let area = (each >= 128 && each % 8 == 0 && each <= 4096)
+        .then(|| start.and_then(|s| usize::try_from(s).ok()))
+        .flatten()
+        .and_then(|start| head.get(start..start.checked_add(each.checked_mul(count as usize)?)?));
+    let Some(area) = area else {
+        line(format_args!("gpt: the entries are not in the blocks read, so none are listed"));
+        return found;
+    };
+    let stored = le32(header, 88).unwrap_or(0);
+    line(format_args!("gpt: entries CRC {}", if crc32(area) == stored { "ok" } else { "WRONG" }));
+    for (number, entry) in area.chunks_exact(each).enumerate().take(MOST_ENTRIES as usize) {
+        if entry[..16].iter().all(|&b| b == 0) {
+            continue;
+        }
+        found.partitions += 1;
+        let (first, last) = (le64(entry, 32).unwrap_or(0), le64(entry, 40).unwrap_or(0));
+        let blocks = last.checked_sub(first).map(|n| n + 1);
+        line(format_args!(
+            "gpt: partition {} type {} ({}), id {}, LBA {first} to {last}, attributes {:#018x}, name \"{}\"",
+            number + 1,
+            Guid(&entry[..16]),
+            kind(&entry[..16]),
+            Guid(&entry[16..32]),
+            le64(entry, 48).unwrap_or(0),
+            Name(&entry[56..each.min(128)]),
+        ));
+        match blocks {
+            Some(blocks) => line(format_args!("gpt:   {} blocks, {}", blocks, Size(blocks, block_bytes))),
+            None => line(format_args!("gpt:   last LBA is before first LBA: size WRONG")),
+        }
+    }
+    found
+}
+
+/// Identify's padded ASCII field as text, or `?` where it is not printable.
+pub fn field(bytes: &[u8], out: &mut impl Write) -> fmt::Result {
+    let printable = bytes.iter().all(|b| (0x20..0x7f).contains(b));
+    if !printable {
+        return out.write_str("?");
+    }
+    out.write_str(core::str::from_utf8(bytes).unwrap_or("?").trim())
+}
+
+/// A value of `VS`: major, minor, tertiary.
+pub struct Version(pub u32);
+
+impl fmt::Display for Version {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}.{}.{}", self.0 >> 16, self.0 >> 8 & 0xff, self.0 & 0xff)
+    }
+}
+
+/// What `CAP` says, as the report gives it.
+pub struct Capabilities(pub u64);
+
+impl fmt::Display for Capabilities {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let cap = self.0;
+        write!(
+            f,
+            "CAP {cap:#018x}: queue entries at most {}, ready timeout {} ms, doorbell stride {}, NVM command set {}, \
+             memory page size {} to {} KiB",
+            (cap & 0xffff) + 1,
+            (cap >> 24 & 0xff) * 500,
+            4 << (cap >> 32 & 0xf),
+            if cap >> 37 & 1 != 0 { "yes" } else { "no" },
+            4u64 << (cap >> 48 & 0xf),
+            4u64 << (cap >> 52 & 0xf),
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    extern crate std;
+    use std::string::String;
+    use std::vec::Vec;
+
+    fn sha(bytes: &[u8]) -> String {
+        let mut hash = Sha256::new();
+        // In odd pieces, which must not matter.
+        for piece in bytes.chunks(37) {
+            hash.update(piece);
+        }
+        std::format!("{}", Hex(&hash.finish()))
+    }
+
+    #[test]
+    fn sha256_known_answers() {
+        assert_eq!(sha(b""), "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
+        assert_eq!(sha(b"abc"), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+        assert_eq!(
+            sha(b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"),
+            "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
+        );
+        let million = std::vec![b'a'; 1_000_000];
+        assert_eq!(sha(&million), "cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0");
+    }
+
+    #[test]
+    fn crc32_known_answer() {
+        assert_eq!(crc32(b"123456789"), 0xcbf4_3926);
+    }
+
+    #[test]
+    fn the_cap_holds() {
+        let mut budget = Budget::new();
+        assert!(budget.take(30));
+        assert!(!budget.take(5));
+        assert_eq!(budget.used(), 30);
+        assert!(budget.take(4));
+        assert!(!budget.take(1));
+        assert!(!budget.take(u64::MAX));
+        assert_eq!(budget.used(), BLOCK_CAP);
+    }
+
+    #[test]
+    fn chunks_never_pass_the_cap() {
+        for block in [512u32, 4096] {
+            for buffer in [4096u64, 16384, 65536, 1 << 20] {
+                for transfer in [4096u64, 65536, 1 << 20] {
+                    let mut budget = Budget::new();
+                    let mut lba = 0;
+                    while lba < BLOCK_CAP {
+                        let n = chunk_blocks(lba, block, buffer, transfer);
+                        if n == 0 {
+                            break;
+                        }
+                        assert!(n * u64::from(block) <= buffer.min(transfer));
+                        assert!(budget.take(n));
+                        lba += n;
+                    }
+                    assert!(budget.used() <= BLOCK_CAP);
+                    assert_eq!(chunk_blocks(BLOCK_CAP, block, buffer, transfer), 0);
+                    assert_eq!(chunk_blocks(0, block, 0, transfer), 0);
+                }
+            }
+        }
+    }
+
+    fn put(disk: &mut [u8], at: usize, bytes: &[u8]) {
+        disk[at..at + bytes.len()].copy_from_slice(bytes);
+    }
+
+    /// A 512-byte-block disk of 100000 blocks with an ESP and a data partition.
+    fn disk() -> Vec<u8> {
+        let mut disk = std::vec![0u8; 34 * 512];
+        disk[510] = 0x55;
+        disk[511] = 0xaa;
+        put(&mut disk, 446 + 4, &[0xee]);
+        put(&mut disk, 446 + 8, &1u32.to_le_bytes());
+        put(&mut disk, 446 + 12, &99_999u32.to_le_bytes());
+        let mut entries = std::vec![0u8; 128 * 128];
+        let esp = guid_of(0xc12a7328, 0xf81f, 0x11d2, [0xba, 0x4b, 0x00, 0xa0, 0xc9, 0x3e, 0xc9, 0x3b]);
+        for (n, (kind, first, last, name)) in
+            [(esp, 2048u64, 4095u64, "EFI system partition"), ([7; 16], 4096, 99_000, "Basic data")].iter().enumerate()
+        {
+            let e = &mut entries[n * 128..(n + 1) * 128];
+            e[..16].copy_from_slice(kind);
+            e[16..32].fill(n as u8 + 1);
+            e[32..40].copy_from_slice(&first.to_le_bytes());
+            e[40..48].copy_from_slice(&last.to_le_bytes());
+            for (i, c) in name.encode_utf16().enumerate() {
+                e[56 + 2 * i..58 + 2 * i].copy_from_slice(&c.to_le_bytes());
+            }
+        }
+        let mut header = [0u8; 92];
+        header[..8].copy_from_slice(b"EFI PART");
+        header[8..12].copy_from_slice(&0x0001_0000u32.to_le_bytes());
+        header[12..16].copy_from_slice(&92u32.to_le_bytes());
+        header[24..32].copy_from_slice(&1u64.to_le_bytes());
+        header[32..40].copy_from_slice(&99_999u64.to_le_bytes());
+        header[40..48].copy_from_slice(&34u64.to_le_bytes());
+        header[48..56].copy_from_slice(&99_966u64.to_le_bytes());
+        header[72..80].copy_from_slice(&2u64.to_le_bytes());
+        header[80..84].copy_from_slice(&128u32.to_le_bytes());
+        header[84..88].copy_from_slice(&128u32.to_le_bytes());
+        header[88..92].copy_from_slice(&crc32(&entries).to_le_bytes());
+        let crc = crc32(&header);
+        header[16..20].copy_from_slice(&crc.to_le_bytes());
+        put(&mut disk, 512, &header);
+        // Entries over LBA 2 to 33.
+        disk[1024..1024 + 16384].copy_from_slice(&entries);
+        disk
+    }
+
+    fn lines(disk: &[u8], block: u32) -> (Found, String) {
+        let mut text = String::new();
+        let found = describe(disk, block, 100_000, &mut |a| {
+            text.write_fmt(a).unwrap();
+            text.push('\n');
+        });
+        (found, text)
+    }
+
+    #[test]
+    fn a_windows_like_disk_is_described() {
+        let (found, text) = lines(&disk(), 512);
+        assert_eq!(found, Found { mbr: true, gpt: true, partitions: 2 });
+        assert!(text.contains("mbr: entry 1 type 0xee (GPT protective) start 1 blocks 99999"), "{text}");
+        assert!(text.contains("header CRC ok"), "{text}");
+        assert!(text.contains("entries CRC ok"), "{text}");
+        assert!(text.contains("partition 1 type c12a7328-f81f-11d2-ba4b-00a0c93ec93b (EFI system partition)"), "{text}");
+        assert!(text.contains("LBA 2048 to 4095"), "{text}");
+        assert!(text.contains("name \"EFI system partition\""), "{text}");
+        assert!(text.contains("(unknown type)"), "{text}");
+        assert!(text.contains("name \"Basic data\""), "{text}");
+        assert!(text.contains("1.0 MiB"), "{text}");
+    }
+
+    #[test]
+    fn damage_is_said_not_followed() {
+        let mut d = disk();
+        d[1024 + 5] ^= 1;
+        let (found, text) = lines(&d, 512);
+        assert!(text.contains("entries CRC WRONG"), "{text}");
+        assert_eq!(found.partitions, 2);
+        let mut d = disk();
+        d[512 + 20] ^= 1;
+        let (found, text) = lines(&d, 512);
+        assert!(!found.gpt && text.contains("header CRC WRONG"), "{text}");
+        // Entries somewhere else, or absurd: none listed, nothing read past
+        // the end.
+        for (at, value) in [(72usize, u64::MAX), (72, 5000), (80, u64::from(u32::MAX)), (84, 3)] {
+            let mut d = disk();
+            let bytes = if at == 72 { 8 } else { 4 };
+            d[512 + at..512 + at + bytes].copy_from_slice(&value.to_le_bytes()[..bytes]);
+            let (found, text) = lines(&d, 512);
+            assert_eq!(found.partitions, 0, "{at} {value}: {text}");
+        }
+        // Too short, or not a GPT at all.
+        assert!(!lines(&d[..512], 512).0.gpt);
+        assert!(!lines(&[], 512).0.mbr);
+        assert!(!lines(&std::vec![0u8; 4096], 512).0.gpt);
+    }
+
+    #[test]
+    fn hostile_bytes_do_not_panic() {
+        let mut x = 7u64;
+        let mut d = disk();
+        for round in 0..3000 {
+            for _ in 0..8 {
+                x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                let at = (x >> 33) as usize % 2048;
+                d[at] = (x >> 56) as u8;
+            }
+            let block = if round % 3 == 0 { 4096 } else { 512 };
+            let _ = lines(&d, block);
+            let _ = lines(&d[..(x >> 40) as usize % d.len()], block);
+        }
+    }
+
+    #[test]
+    fn a_4096_byte_disk_with_entries_in_lba_2() {
+        let mut big = std::vec![0u8; 8 * 4096];
+        let small = disk();
+        big[510..512].copy_from_slice(&[0x55, 0xaa]);
+        big[4096..4096 + 92].copy_from_slice(&small[512..512 + 92]);
+        big[8192..8192 + 16384].copy_from_slice(&small[1024..1024 + 16384]);
+        let (found, text) = lines(&big, 4096);
+        assert_eq!(found.partitions, 2, "{text}");
+        assert!(text.contains("entries CRC ok"), "{text}");
+    }
+
+    #[test]
+    fn the_text_of_controller_fields() {
+        let mut s = String::new();
+        field(b"QEMU NVMe Ctrl                          ", &mut s).unwrap();
+        assert_eq!(s, "QEMU NVMe Ctrl");
+        s.clear();
+        field(&[0x01, 0x41], &mut s).unwrap();
+        assert_eq!(s, "?");
+        assert_eq!(std::format!("{}", Version(0x0001_0400)), "1.4.0");
+        let text = std::format!("{}", Capabilities(0x0000_0020_0f00_03ff));
+        assert!(text.contains("queue entries at most 1024"), "{text}");
+        assert!(text.contains("NVM command set yes"), "{text}");
+    }
+}

@@ -15,7 +15,7 @@
 #![no_main]
 
 use console::protocol::{Message as Protocol, Reply, Request, Size};
-use console::terminal::Terminal;
+use console::terminal::{Scroll, Terminal};
 use console::uart::{Cause, Uart};
 use console::{Console, Handled, Ring, Signal};
 use user::link::console::{Argument, DEVICE, INTERRUPT, KEYBOARD_INTERRUPT, SCREEN, SERVICE};
@@ -37,8 +37,14 @@ const OUTPUT: usize = 4096;
 const STACK: usize = 0x4000_2100_0000;
 const STACK_PAGES: usize = 4;
 /// The screen's cells: more than any screen up to 5120 by 2880 pixels has at
-/// the size the font is drawn there.
-const CELLS: usize = 32 * 1024;
+/// the size the font is drawn there (1919 by 1200, at one pixel a dot, has
+/// 17925). A screen with more loses lines at the bottom.
+const CELLS: usize = 20 * 1024;
+/// Cells of scrollback: 1000 lines of 240 columns, and more of fewer. A cell is
+/// two bytes, so 480 KiB of the program's 1 MiB (`CONSOLE_PAGES` in root.rs).
+const HISTORY: usize = 240 * 1000;
+/// The screen's text and what has scrolled off it.
+type Text = Terminal<CELLS, HISTORY>;
 /// The bits the two interrupts set in the notification.
 const SERIAL_FIRED: u64 = 1;
 const KEYBOARD_FIRED: u64 = 2;
@@ -128,7 +134,7 @@ mod port {
 mod keyboard {
     use core::arch::asm;
 
-    use console::keyboard::{Absent, Controller, Keyboard, read, set_up};
+    use console::keyboard::{Absent, Controller, Keyboard, Keys, read, set_up};
 
     struct I8042;
 
@@ -167,12 +173,12 @@ mod keyboard {
             Ok(Ps2(Keyboard::new()))
         }
 
-        /// Gives `each` the bytes of what has been pressed, a bounded number
-        /// of codes at a time.
-        pub fn drain(&mut self, each: &mut dyn FnMut(u8)) {
+        /// Gives `each` what has been pressed, a bounded number of codes at a
+        /// time.
+        pub fn drain(&mut self, each: &mut dyn FnMut(Keys)) {
             for _ in 0..64 {
                 let Some(code) = read(&mut I8042) else { break };
-                self.0.code(code).as_bytes().iter().for_each(|&b| each(b));
+                each(self.0.code(code));
             }
         }
     }
@@ -181,6 +187,8 @@ mod keyboard {
 /// No PC keyboard here.
 #[cfg(target_arch = "aarch64")]
 mod keyboard {
+    use console::keyboard::Keys;
+
     #[derive(Debug)]
     pub struct Absent;
 
@@ -190,7 +198,7 @@ mod keyboard {
         pub fn open() -> Result<Ps2, Absent> {
             Err(Absent)
         }
-        pub fn drain(&mut self, _: &mut dyn FnMut(u8)) {}
+        pub fn drain(&mut self, _: &mut dyn FnMut(Keys)) {}
     }
 }
 
@@ -198,6 +206,7 @@ mod keyboard {
 struct Screen {
     stride: usize,
     scale: usize,
+    layout: font::Layout,
 }
 
 const FRAMEBUFFER: usize = 0x4000_3000_0000;
@@ -210,6 +219,7 @@ impl Screen {
             stride: to.stride,
             // As the kernel's strip below.
             scale: font::scale(to.width),
+            layout: font::Layout::from_code(u64::from(to.layout)),
         };
         for y in 0..to.height {
             for x in 0..to.width {
@@ -227,15 +237,16 @@ impl Screen {
         unsafe { ((FRAMEBUFFER + (y * self.stride + x) * 4) as *mut u32).write_volatile(colour) };
     }
 
-    /// Draws the cell at `column`, `row`, inverted under the cursor.
-    fn draw(&self, column: usize, row: usize, byte: u8, cursor: bool) {
+    /// Draws the cell at `column`, `row` in colours `fg` over `bg`.
+    fn draw(&self, column: usize, row: usize, byte: u8, fg: u8, bg: u8) {
         let scale = self.scale;
         let (left, top) = (column * font::WIDTH * scale, row * font::HEIGHT * scale);
+        let (front, back) = self.layout.pair(fg, bg);
         for y in 0..font::HEIGHT * scale {
             let dots = font::row(byte, y / scale);
             for x in 0..font::WIDTH * scale {
-                let lit = (dots & (1 << (x / scale)) != 0) != cursor;
-                self.pixel(left + x, top + y, if lit { 0x00ff_ffff } else { 0 });
+                let lit = dots & (1 << (x / scale)) != 0;
+                self.pixel(left + x, top + y, if lit { front } else { back });
             }
         }
     }
@@ -243,15 +254,10 @@ impl Screen {
 
 /// The screen's text. Only reached with `STATE` held, so its own lock is never
 /// waited for.
-static TERMINAL: Mutex<Terminal<CELLS>> = Mutex::new(Terminal::new());
+static TERMINAL: Mutex<Text> = Mutex::new(Terminal::new());
 
 /// Puts output where it goes: all of it or none.
-fn put(
-    output: &mut Ring<u8, OUTPUT>,
-    serial: bool,
-    terminal: &mut Terminal<CELLS>,
-    bytes: &[u8],
-) -> bool {
+fn put(output: &mut Ring<u8, OUTPUT>, serial: bool, terminal: &mut Text, bytes: &[u8]) -> bool {
     if serial && !output.push_all(bytes) {
         return false;
     }
@@ -297,7 +303,7 @@ impl State {
     fn flush(&mut self) {
         if let Some(screen) = &self.screen {
             TERMINAL.with(self.lock, |t| {
-                t.flush(&mut |column, row, byte, cursor| screen.draw(column, row, byte, cursor));
+                t.flush(&mut |column, row, byte, fg, bg, _| screen.draw(column, row, byte, fg, bg));
             });
         }
         let Some(uart) = &mut self.uart else {
@@ -321,7 +327,14 @@ impl State {
         }
     }
 
+    /// Shift with Page Up or Down: moves the screen's view, and is no input.
+    fn scroll(&mut self, way: Scroll) {
+        TERMINAL.with(self.lock, |t| t.scroll(way));
+    }
+
     fn typed(&mut self, byte: u8) {
+        // Whatever is typed, at either end, is typed at the bottom.
+        TERMINAL.with(self.lock, Terminal::to_bottom);
         // Heard by the lender whoever is reading and in any mode, so that a
         // program it lent to cannot keep the terminal.
         if byte == ATTENTION {
@@ -352,7 +365,10 @@ impl State {
         }
         self.drain();
         if let Some(mut keyboard) = self.keyboard.take() {
-            keyboard.drain(&mut |byte| self.typed(byte));
+            keyboard.drain(&mut |keys| match keys.scroll() {
+                Some(way) => self.scroll(way),
+                None => keys.as_bytes().iter().for_each(|&b| self.typed(b)),
+            });
             self.keyboard = Some(keyboard);
         }
         self.flush();

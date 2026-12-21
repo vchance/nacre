@@ -220,7 +220,7 @@ pub fn free_ram(mut f: impl FnMut(usize, usize)) {
 }
 
 /// Whether every range the firmware's runtime services use lies below `limit`.
-#[cfg(feature = "bench")]
+#[cfg(any(feature = "bench", feature = "nvme-report"))]
 pub fn runtime_below(limit: u64) -> bool {
     const RUNTIME: u64 = 1 << 63;
     map_entries()
@@ -262,11 +262,22 @@ unsafe fn find_screen(services: *mut BootServices) {
         let mode = &*(*protocol.cast::<GraphicsOutput>()).mode;
         let info = &*mode.info;
         if info.pixel_format < PIXEL_BLT_ONLY {
+            // Red first, blue first, or whatever the masks say.
+            let layout = match info.pixel_format {
+                0 => font::Layout::Rgb,
+                1 => font::Layout::Bgr,
+                _ => match info.pixel_masks {
+                    [0xff, 0xff00, 0x00ff_0000, _] => font::Layout::Rgb,
+                    [0x00ff_0000, 0xff00, 0xff, _] => font::Layout::Bgr,
+                    _ => font::Layout::Mono,
+                },
+            };
             screen::init(
                 mode.framebuffer as *mut u32,
                 info.width as usize,
                 info.height as usize,
                 info.pixels_per_line as usize,
+                layout,
             );
         }
     }
@@ -299,6 +310,7 @@ unsafe fn exit_boot_services(image: *mut c_void, services: *mut BootServices) {
 }
 
 #[unsafe(no_mangle)]
+#[cfg_attr(feature = "hw-report", allow(unreachable_code))]
 extern "efiapi" fn efi_main(image: *mut c_void, table: *mut SystemTable) -> Status {
     serial::init();
     // SAFETY: the firmware passes a valid image handle and system table.
@@ -307,6 +319,10 @@ extern "efiapi" fn efi_main(image: *mut c_void, table: *mut SystemTable) -> Stat
         ((*services).set_watchdog_timer)(0, 0, 0, core::ptr::null());
         find_rsdp(table);
         find_screen(services);
+        // The hardware report build does this and nothing else: the firmware
+        // keeps the machine (docs/design-nvme.md section 7).
+        #[cfg(feature = "hw-report")]
+        super::hwreport::run(image, services);
         // Random bytes and the time, which only boot services give
         // (docs/entropy-and-time.md).
         super::firmware::collect(services, (*table).runtime_services.cast());
@@ -315,6 +331,10 @@ extern "efiapi" fn efi_main(image: *mut c_void, table: *mut SystemTable) -> Stat
         // A report the last boot left for this one to put on the stick.
         #[cfg(feature = "bench")]
         super::laptop::at_boot(image, services, (*table).runtime_services);
+        // The same for the NVMe report; and it does not run at all from a
+        // disk that is not a USB stick.
+        #[cfg(feature = "nvme-report")]
+        super::nvmereport::at_boot(image, services, (*table).runtime_services);
         exit_boot_services(image, services);
     }
     // SAFETY: the firmware no longer runs the machine. Interrupts stay off, and

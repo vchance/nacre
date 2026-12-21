@@ -1,0 +1,309 @@
+//! The session loop of a block driver (`docs/virtio-blk.md` section 5,
+//! `docs/design-nvme.md` section 4.1): one protocol, one copy, for `block` and
+//! `nvme`. The driver is a [`Device`]; ranges, the client's buffer and the
+//! admission of each call are here.
+
+use nacre_blk::{admit, answer, info_record, info_words, op, reply_of, Action, Info, Limits, Status};
+
+use crate::{
+    create_reply, delete, dma_map, dma_unmap, guarded, map, range_derive, range_info, receive,
+    reply, Error, Message, BUDGET, NEVER, NO_SLOT,
+};
+
+/// What the device made of a request.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Outcome {
+    Ok,
+    /// The medium failed it.
+    Medium,
+    Unsupported,
+    /// The device, or the driver's own gate, does not take writes there.
+    ReadOnly,
+    Invalid,
+    /// It did not finish. The device is retired.
+    Dead,
+}
+
+/// One block device. Blocks are logical blocks of the whole device, and a
+/// transfer is between the device and the start of the client's buffer, which
+/// the device reaches at the address [`serve`] was told. The loop has
+/// admitted each request before it calls.
+pub trait Device {
+    fn read(&mut self, block: u64, bytes: u32) -> Outcome;
+    fn write(&mut self, block: u64, bytes: u32) -> Outcome;
+    fn flush(&mut self) -> Outcome;
+}
+
+/// Where the sessions' buffer goes: in this program and in the device's DMA
+/// space.
+#[derive(Clone, Copy)]
+pub struct Buffers {
+    pub space: u64,
+    pub at: usize,
+    pub iova: u64,
+}
+
+/// The one session's buffer.
+struct Session {
+    bytes: u64,
+    at: usize,
+    /// The buffer capability. A later open drops it.
+    slot: u64,
+}
+
+/// Serves `clients` until it is gone. `root` is the kernel range of the whole
+/// device, of origin `origin`.
+pub fn serve(
+    device: &mut impl Device,
+    clients: u64,
+    buffers: Buffers,
+    info: Info,
+    root: u64,
+    origin: u64,
+) -> Result<(), &'static str> {
+    // A fault in the client's buffer is recovered. Without that, `INFO`
+    // still answers in the four words and does not write the record.
+    let guarded_copy = guarded::arm().is_ok();
+    let answer_slot = create_reply(BUDGET).map_err(|_| "the driver could not make a reply")?;
+    let mut session: Option<Session> = None;
+    let mut gone = false;
+    let mut range_start = 0u64;
+    let mut range_blocks = info.blocks;
+    let mut range_write = !info.writes_refused;
+    loop {
+        let incoming = match receive(clients, answer_slot, 1, NEVER) {
+            Ok(incoming) => incoming,
+            Err(_) => return Err("the client endpoint is gone"),
+        };
+        let brought = incoming.message.slots[0];
+        if !incoming.message.called() {
+            drop_slot(brought);
+            continue;
+        }
+        let asked = incoming.message.label;
+        // A new client replaces the session, so the device can be used after
+        // the program that opened it is gone.
+        if asked == op::OPEN && session.is_some() {
+            close_session(buffers, &mut session);
+        }
+        if asked == op::RANGE {
+            drop_slot(brought);
+            let (label, words, grant) = grant_range(root, incoming.message.words);
+            finish(answer_slot, label, words, grant);
+            continue;
+        }
+        let dropped = matches!(asked, op::READ | op::WRITE | op::FLUSH);
+        let shift = if dropped {
+            let found = presented(brought, origin);
+            drop_slot(brought);
+            match found {
+                Ok(shift) => shift,
+                Err(status) => {
+                    let (label, words) = reply_of(status);
+                    finish(answer_slot, label, words, None);
+                    continue;
+                }
+            }
+        } else {
+            None
+        };
+        let mut limits = Limits {
+            logical: info.logical,
+            blocks: info.blocks,
+            window: session.as_ref().map(|s| s.bytes).unwrap_or(0),
+            writes_refused: info.writes_refused,
+            flush: info.flush,
+            open: session.is_some(),
+            gone,
+            range_start,
+            range_blocks,
+            range_write,
+        };
+        if let Some(view) = &shift {
+            // The call's block is relative to the presented range.
+            limits.range_start = 0;
+            limits.range_blocks = view.blocks;
+            limits.range_write = view.write;
+        }
+        let (label, words) = match admit(&limits, asked, incoming.message.words) {
+            Err(status) => {
+                if !dropped {
+                    drop_slot(brought);
+                }
+                reply_of(status)
+            }
+            Ok(Action::Open { bytes }) => open_session(
+                buffers,
+                &mut session,
+                brought,
+                incoming.message.slots[1],
+                bytes,
+            ),
+            Ok(Action::Info) => {
+                drop_slot(brought);
+                info_answer(&mut gone, &session, &info, guarded_copy)
+            }
+            Ok(Action::Read { block, bytes, .. }) => {
+                let Some(absolute) = placed(&shift, block) else {
+                    finish(answer_slot, answer::INVALID, [0; 4], None);
+                    continue;
+                };
+                transfer(&mut gone, &session, bytes, block, || device.read(absolute, bytes))
+            }
+            Ok(Action::Write { block, bytes, .. }) => {
+                let Some(absolute) = placed(&shift, block) else {
+                    finish(answer_slot, answer::INVALID, [0; 4], None);
+                    continue;
+                };
+                transfer(&mut gone, &session, bytes, block, || device.write(absolute, bytes))
+            }
+            Ok(Action::Narrow { start, blocks, write }) => {
+                drop_slot(brought);
+                range_start = start;
+                range_blocks = blocks;
+                range_write = write;
+                reply_of(Status::Ok)
+            }
+            Ok(Action::Flush) => transfer(&mut gone, &session, 0, 0, || device.flush()),
+        };
+        finish(answer_slot, label, words, None);
+    }
+}
+
+/// A range the caller presented. Block numbers in the call are relative to `start`.
+struct Presented {
+    start: u64,
+    blocks: u64,
+    write: bool,
+}
+
+/// `Some` when the caller presented a range whose origin is `origin`.
+fn presented(slot: u16, origin: u64) -> Result<Option<Presented>, Status> {
+    if slot == NO_SLOT {
+        return Ok(None);
+    }
+    match range_info(u64::from(slot)) {
+        Ok(info) if info.origin == origin => Ok(Some(Presented {
+            start: info.start,
+            blocks: info.blocks,
+            write: info.write,
+        })),
+        _ => Err(Status::Invalid),
+    }
+}
+
+/// The block on the whole device. A presented range makes the caller's block
+/// relative.
+fn placed(shift: &Option<Presented>, block: u64) -> Option<u64> {
+    match shift {
+        Some(view) => view.start.checked_add(block),
+        None => Some(block),
+    }
+}
+
+fn grant_range(root: u64, words: [u64; 4]) -> (u32, [u64; 4], Option<u16>) {
+    match range_derive(root, words[0], words[1], words[2]) {
+        Ok(slot) => (answer::OK, [0; 4], Some(slot as u16)),
+        Err(Error::NotPermitted) => (answer::READ_ONLY, [0; 4], None),
+        Err(_) => (answer::INVALID, [0; 4], None),
+    }
+}
+
+fn finish(answer_slot: u64, label: u32, words: [u64; 4], grant: Option<u16>) {
+    let mut message = Message::new(label, words);
+    if let Some(slot) = grant {
+        message = message.with_capabilities(&[slot], true);
+    }
+    if reply(answer_slot, &message).is_err() {
+        if let Some(slot) = grant {
+            let _ = delete(u64::from(slot));
+        }
+    }
+}
+
+fn close_session(buffers: Buffers, session: &mut Option<Session>) {
+    let Some(old) = session.take() else {
+        return;
+    };
+    let _ = dma_unmap(buffers.space, buffers.iova);
+    let _ = delete(old.slot);
+}
+
+fn open_session(
+    buffers: Buffers,
+    session: &mut Option<Session>,
+    brought: u16,
+    extra: u16,
+    bytes: u64,
+) -> (u32, [u64; 4]) {
+    let slot = u64::from(brought);
+    if brought == NO_SLOT || extra != NO_SLOT {
+        drop_slot(brought);
+        return reply_of(Status::Invalid);
+    }
+    if map(slot, buffers.at).is_err() || dma_map(buffers.space, slot, buffers.iova, true).is_err() {
+        let _ = delete(slot);
+        return reply_of(Status::Invalid);
+    }
+    *session = Some(Session { bytes, at: buffers.at, slot });
+    reply_of(Status::Ok)
+}
+
+fn info_answer(
+    gone: &mut bool,
+    session: &Option<Session>,
+    info: &Info,
+    guarded_copy: bool,
+) -> (u32, [u64; 4]) {
+    let Some(session) = session else {
+        return (answer::OK, info_words(info));
+    };
+    if !guarded_copy {
+        return (answer::OK, info_words(info));
+    }
+    let record = info_record(info);
+    // SAFETY: `session.at` is the client's buffer, mapped writable for this
+    // session, and the record is its first bytes. The client may write those
+    // bytes too. The copy is the guarded one, so a deleted buffer faults
+    // here instead of ending the program.
+    if unsafe { guarded::copy_out(&record, session.at as *mut u8) }.is_err() {
+        *gone = true;
+        return (answer::GONE, [0; 4]);
+    }
+    (answer::OK, info_words(info))
+}
+
+fn transfer(
+    gone: &mut bool,
+    session: &Option<Session>,
+    bytes: u32,
+    block: u64,
+    post: impl FnOnce() -> Outcome,
+) -> (u32, [u64; 4]) {
+    if *gone {
+        return reply_of(Status::Gone);
+    }
+    let Some(session) = session else {
+        return reply_of(Status::Invalid);
+    };
+    if u64::from(bytes) > session.bytes {
+        return reply_of(Status::Invalid);
+    }
+    match post() {
+        Outcome::Ok => reply_of(Status::Ok),
+        Outcome::Medium => reply_of(Status::Medium(block)),
+        Outcome::Unsupported => reply_of(Status::Unsupported),
+        Outcome::ReadOnly => reply_of(Status::ReadOnly),
+        Outcome::Invalid => reply_of(Status::Invalid),
+        Outcome::Dead => {
+            *gone = true;
+            (answer::TIMEOUT, [0; 4])
+        }
+    }
+}
+
+fn drop_slot(slot: u16) {
+    if slot != NO_SLOT {
+        let _ = delete(u64::from(slot));
+    }
+}

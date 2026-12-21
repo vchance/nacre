@@ -28,6 +28,8 @@ pub enum Event {
     Mapped(u16, u64, usize),
     /// Domain, device address, pages, and the frames free at the time.
     Unmapped(u16, u64, usize, usize),
+    /// What is in its path was set up for it (`pci_prepare`).
+    Prepared(u32),
     Claimed(u32),
     Released(u32),
 }
@@ -55,6 +57,9 @@ pub struct Iommu {
     pub synced: usize,
     /// `(address, which, bar, offset, length, multiplier)` a test installed.
     pub regions: Vec<(u32, u64, u64, u64, u64, u64)>,
+    /// Functions whose path cannot be set up (`pci_prepare`), as a root port
+    /// that does not take its settings.
+    pub unprepared: BTreeSet<u32>,
 }
 
 impl Iommu {
@@ -72,6 +77,7 @@ impl Iommu {
             needs_sync: false,
             synced: 0,
             regions: Vec::new(),
+            unprepared: BTreeSet::new(),
         }
     }
 }
@@ -194,6 +200,13 @@ impl DmaHost for Fake {
                 return Err(abi::status::NOT_PERMITTED);
             }
             Ok(function.state & (handed | quality::WEAKER))
+        })
+    }
+
+    fn pci_prepare(address: u32) -> bool {
+        with(|iommu| {
+            iommu.events.push(Event::Prepared(address));
+            !iommu.unprepared.contains(&address)
         })
     }
 

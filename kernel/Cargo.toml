@@ -28,6 +28,21 @@ bench = ["scale"]
 # Embed `block` alone and let the root task test one virtio-blk disk
 # (docs/virtio-blk.md). Not combined with `shell` or `scale`.
 block = []
+# The `block` kernel whose `nvme` driver can write (docs/design-nvme.md section
+# 5.2): only inside the window that NACRE_NVME_SERIAL, _NSID, _BLOCK, _FIRST
+# and _COUNT name at build time. Without this the driver cannot write.
+nvme-write = ["block"]
+# The kernel only writes a report of the machine's PCI tree and DMAR table to
+# the USB stick it was loaded from, while the firmware still runs the machine
+# (docs/design-nvme.md section 7). It claims no device and boots no further.
+hw-report = []
+
+# The read-only report of an NVMe drive (docs/design-nvme.md N5,
+# docs/laptop-measurements.md): the `nvme` driver in its report mode and no
+# other program, the read-only build only. The report goes to the USB stick
+# the kernel was loaded from, at the next boot, while the firmware still runs
+# the machine. Never with `nvme-write`.
+nvme-report = []
 
 [[bin]]
 name = "kernel"

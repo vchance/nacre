@@ -1,4 +1,4 @@
-//! The storage manager for the one virtio disk (`docs/storage.md`).
+//! The storage manager for the one disk (`docs/storage.md`).
 //!
 //! Slot 0 is the endpoint the block driver receives on. Slot 1 is the
 //! endpoint clients call. This program reads the partition table and keeps
@@ -6,6 +6,9 @@
 //! partition. A transfer outside that partition is refused here and is not
 //! sent to the driver. `HANDOFF` asks the driver for a kernel range of that
 //! partition and moves the capability to the client.
+//!
+//! Started with argument 1 (the NVMe path, `docs/design-nvme.md` section 5.2),
+//! the EFI partition is another system's: it is handed out read-only.
 
 #![no_std]
 #![no_main]
@@ -13,10 +16,9 @@
 extern crate alloc;
 
 use alloc::vec;
-use alloc::vec::Vec;
 
-use nacre_blk::{answer, op};
-use nacre_store::{partitions, Range};
+use nacre_blk::{answer, info_flag, op};
+use nacre_store::{choose, partitions_from, Range, INFO_NACRE};
 use user::{
     allocate, call, clock, create_reply, delete, guarded, map, println, receive, reply, Message,
     BUDGET, NEVER, NO_SLOT,
@@ -30,79 +32,103 @@ const CLIENTS: u64 = 1;
 const READY: u64 = 2;
 /// The buffer the device writes and reads. One page.
 const BUFFER_AT: usize = 0x4000_b000_0000;
+/// The most pages one client's buffer, and so one transfer, may be.
+const MAX_PAGES: u64 = 16;
 /// How long one call may take. The driver gives up after two seconds.
 const PATIENCE_NS: u64 = 15_000_000_000;
 const PAGE: usize = 4096;
-/// A disk larger than this is not what this program reads whole.
-const BLOCKS_MAX: u64 = 8192;
+/// What of the driver's `INFO` flags a partition's client is told.
+const FLAGS_PASSED: u64 = info_flag::VOLATILE
+    | info_flag::FLUSH
+    | info_flag::FUA
+    | info_flag::READ_ONLY
+    | info_flag::WRITES_REFUSED;
 
 user::program!(main);
 
-fn main(_argument: usize) {
+fn main(argument: usize) {
     user::slots::reserve(DRIVER);
     user::slots::reserve(CLIENTS);
     user::slots::reserve(READY);
-    if let Err(what) = run() {
+    if let Err(what) = run(argument == 1) {
         println!("store: WRONG, {what}");
     }
 }
 
-fn run() -> Result<(), &'static str> {
+fn run(foreign_esp: bool) -> Result<(), &'static str> {
     let info = call_ok(&Message::new(op::INFO, [0; 4]), "virtio-blk info failed")?;
     let logical = info.words[0] as u32;
     let blocks = info.words[1];
     if logical != 512 && logical != 4096 {
         return Err("virtio-blk logical block is not 512 or 4096");
     }
-    if blocks == 0 || blocks > BLOCKS_MAX {
-        return Err("the disk is not a size this program reads whole");
+    if blocks == 0 {
+        return Err("the disk has no blocks");
     }
     let logical_usize = logical as usize;
-    let bytes = (blocks as usize)
-        .checked_mul(logical_usize)
-        .ok_or("the disk is not a size this program reads whole")?;
-    let buffer = allocate(1).map_err(|_| "could not allocate the buffer")?;
+    let flags = info.words[3] & FLAGS_PASSED;
+    let buffer = allocate(MAX_PAGES as usize).map_err(|_| "could not allocate the buffer")?;
     let slot = u16::try_from(buffer).map_err(|_| "could not allocate the buffer")?;
     map(buffer, BUFFER_AT).map_err(|_| "could not map the buffer")?;
-    let open = Message::new(op::OPEN, [1, 0, 0, 0]).with_capabilities(&[slot], false);
+    let open = Message::new(op::OPEN, [MAX_PAGES, 0, 0, 0]).with_capabilities(&[slot], false);
     call_ok(&open, "virtio-blk open failed")?;
 
+    // Only what the table is in, a page at most at a time.
     let per = (PAGE / logical_usize) as u64;
-    let mut disk = vec![0u8; bytes];
-    let mut at = 0u64;
-    while at < blocks {
-        let count = (blocks - at).min(per);
-        call_ok(&Message::new(op::READ, [at, count, 0, 0]), "virtio-blk read failed")?;
-        core::sync::atomic::fence(core::sync::atomic::Ordering::Acquire);
-        let offset = at as usize * logical_usize;
-        let len = count as usize * logical_usize;
-        for i in 0..len {
-            disk[offset + i] = read_byte(BUFFER_AT + i);
+    let found = partitions_from(blocks, logical_usize, &mut |lba, into| {
+        for (n, page) in into.chunks_mut(PAGE).enumerate() {
+            let at = lba + n as u64 * per;
+            let count = (page.len() / logical_usize) as u64;
+            call_ok(&Message::new(op::READ, [at, count, 0, 0]), "virtio-blk read failed")
+                .map_err(|_| nacre_gpt::Error::Read)?;
+            core::sync::atomic::fence(core::sync::atomic::Ordering::Acquire);
+            for (i, byte) in page.iter_mut().enumerate() {
+                *byte = read_byte(BUFFER_AT + i);
+            }
         }
-        at += count;
+        Ok(())
+    })
+    .map_err(|_| "the partition table was refused")?;
+    for (n, part) in found.iter().enumerate() {
+        println!("store: partition {}: LBA {} to {}, {}", n + 1, part.range.start, part.range.start + part.range.blocks - 1, part.name);
     }
-
-    let found = partitions(&disk, logical_usize).map_err(|_| "the partition table was refused")?;
-    let ranges: Vec<Range> = found.into_iter().filter(|part| part.range.write).map(|part| part.range).collect();
-    if ranges.len() < 2 {
-        return Err("the disk has fewer than two writable partitions");
+    let mut chosen = choose(&found);
+    if chosen.esp.is_none() {
+        return Err("the disk has no writable EFI system partition");
     }
-    serve(&ranges, logical_usize)
+    if chosen.pool.is_none() {
+        println!("store: the disk has no partition of the Nacre pool type");
+    }
+    if foreign_esp && let Some(esp) = chosen.esp.as_mut() {
+        esp.write = false;
+        println!("store: the EFI partition is handed out read-only");
+    }
+    // A range of a disk that takes no writes does not either: the driver
+    // would refuse to derive a writable one.
+    if flags & (info_flag::READ_ONLY | info_flag::WRITES_REFUSED) != 0 {
+        for range in [chosen.esp.as_mut(), chosen.pool.as_mut()].into_iter().flatten() {
+            range.write = false;
+        }
+    }
+    // Badge 1 is the EFI partition and badge 2 the pool.
+    serve(&[chosen.esp, chosen.pool], logical_usize, flags)
 }
 
 /// One client's buffer, and the partition its badge names.
 struct Session {
     at: usize,
+    /// What the client said its buffer holds.
+    bytes: usize,
     range: Range,
     /// The buffer capability. A later open of this partition drops it.
     slot: u64,
 }
 
-fn serve(ranges: &[Range], logical: usize) -> Result<(), &'static str> {
+fn serve(ranges: &[Option<Range>; 2], logical: usize, device: u64) -> Result<(), &'static str> {
     guarded::arm().map_err(|_| "no recovery")?;
     let answer_slot = create_reply(BUDGET).map_err(|_| "could not make a reply")?;
     let mut sessions: [Option<Session>; 2] = [None, None];
-    println!("store: serving {} partitions", ranges.len());
+    println!("store: serving {} partitions", ranges.iter().flatten().count());
     user::signal(READY).map_err(|_| "could not signal partition readiness")?;
     let _ = delete(READY);
     loop {
@@ -112,18 +138,18 @@ fn serve(ranges: &[Range], logical: usize) -> Result<(), &'static str> {
         };
         let brought = incoming.message.slots[0];
         let index = incoming.badge.wrapping_sub(1) as usize;
-        let (label, words, grant) = if !incoming.message.called() || index >= ranges.len() || index >= sessions.len() {
-            drop_slot(brought);
-            (answer::INVALID, [0; 4], None)
-        } else {
+        let named = ranges.get(index).copied().flatten().filter(|_| incoming.message.called());
+        let (label, words, grant) = if let Some(named) = named {
             match incoming.message.label {
                 op::INFO => {
                     drop_slot(brought);
-                    let range = ranges[index];
-                    (answer::OK, [range.blocks, logical as u64, range.start, u64::from(range.write)], None)
+                    let pool = if index == 1 { INFO_NACRE } else { 0 };
+                    let read_only = if named.write { 0 } else { info_flag::READ_ONLY };
+                    let flags = device | read_only | pool;
+                    (answer::OK, [named.blocks, logical as u64, named.start, flags], None)
                 }
                 op::OPEN => {
-                    let (label, words) = open_client(&mut sessions[index], ranges[index], brought, incoming.message.slots[1], incoming.message.words[0], index);
+                    let (label, words) = open_client(&mut sessions[index], named, brought, incoming.message.slots[1], incoming.message.words[0], index);
                     (label, words, None)
                 }
                 op::READ => {
@@ -147,13 +173,16 @@ fn serve(ranges: &[Range], logical: usize) -> Result<(), &'static str> {
                 }
                 op::HANDOFF => {
                     drop_slot(brought);
-                    handoff(ranges[index])
+                    handoff(named)
                 }
                 _ => {
                     drop_slot(brought);
                     (answer::UNSUPPORTED, [0; 4], None)
                 }
             }
+        } else {
+            drop_slot(brought);
+            (answer::INVALID, [0; 4], None)
         };
         let mut message = Message::new(label, words);
         if let Some(slot) = grant {
@@ -192,7 +221,7 @@ fn open_client(
     index: usize,
 ) -> (u32, [u64; 4]) {
     let slot = u64::from(brought);
-    if brought == NO_SLOT || extra != NO_SLOT || pages != 1 {
+    if brought == NO_SLOT || extra != NO_SLOT || pages == 0 || pages > MAX_PAGES {
         drop_slot(brought);
         return (answer::INVALID, [0; 4]);
     }
@@ -204,7 +233,7 @@ fn open_client(
         let _ = delete(slot);
         return (answer::INVALID, [0; 4]);
     }
-    *session = Some(Session { at, range, slot });
+    *session = Some(Session { at, bytes: pages as usize * PAGE, range, slot });
     (answer::OK, [0; 4])
 }
 
@@ -220,7 +249,7 @@ fn transfer(session: &Option<Session>, logical: usize, relative: u64, count: u64
     let Some(bytes) = (count as usize).checked_mul(logical) else {
         return (answer::INVALID, [0; 4]);
     };
-    if bytes == 0 || bytes > PAGE {
+    if bytes == 0 || bytes > session.bytes {
         return (answer::INVALID, [0; 4]);
     }
     if write {
@@ -288,12 +317,12 @@ fn deadline() -> u64 {
 }
 
 fn read_byte(at: usize) -> u8 {
-    // SAFETY: `at` is inside the page mapped at `BUFFER_AT` for this read.
+    // SAFETY: `at` is inside the `MAX_PAGES` pages mapped at `BUFFER_AT`.
     unsafe { (at as *const u8).read_volatile() }
 }
 
 fn write_byte(at: usize, value: u8) {
-    // SAFETY: the same page as `read_byte`.
+    // SAFETY: the same pages as `read_byte`.
     unsafe { (at as *mut u8).write_volatile(value) }
 }
 

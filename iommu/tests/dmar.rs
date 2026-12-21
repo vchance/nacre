@@ -2,7 +2,7 @@
 
 use iommu::config::Config;
 use iommu::dmar::{Cover, Dmar, Error, PATH, REGIONS, SCOPES, ScopeKind, UNITS};
-use iommu::rule::{Machine, Reason, Verdict, verdict};
+use iommu::rule::{Machine, Port, Reason, Tree, Verdict, verdict};
 use pci::{Address, Below, Function, Header};
 use proptest::prelude::*;
 
@@ -333,6 +333,23 @@ fn the_boot_option_names_trusted_devices() {
     assert_eq!(config.trusted().count(), 8);
 }
 
+#[test]
+fn the_boot_option_names_hot_plug_ports() {
+    assert!(!Config::NONE.allows_hot_plug(at(0, 0x1d, 0)));
+    let config = Config::parse(b"trusted-dma=00:03.0 hot-plug-ports=00:1d.0,00:07.0\n");
+    assert!(config.allows_hot_plug(at(0, 0x1d, 0)) && config.allows_hot_plug(at(0, 7, 0)));
+    assert!(!config.allows_hot_plug(at(0, 0x1c, 0)) && !config.trusts(at(0, 0x1d, 0)));
+    assert!(config.trusts(at(0, 3, 0)));
+    assert_eq!(config.ignored, 0);
+    // A list with anything wrong in it names nothing; the names are not the
+    // trusted list's.
+    for wrong in ["hot-plug-ports=", "hot-plug-ports=00:1d.0,", "hot-plug-ports=00:1d", "hot-plug-port=00:1d.0"] {
+        let config = Config::parse(wrong.as_bytes());
+        assert!(!config.allows_hot_plug(at(0, 0x1d, 0)), "{wrong}");
+        assert_eq!(config.ignored, 1, "{wrong}");
+    }
+}
+
 proptest! {
     #[test]
     fn no_option_text_panics(text in prop::collection::vec(any::<u8>(), 0..200), prefixed in any::<bool>()) {
@@ -361,12 +378,29 @@ const ENDPOINT: Header = Header::Endpoint {
     subsystem: 0,
 };
 
+/// The function alone, or with a second function of its device.
+struct Alone(Function, bool);
+
+impl Tree for Alone {
+    fn functions(&self) -> impl Iterator<Item = Function> + '_ {
+        let mut other = self.0;
+        other.address = Address::new(0, other.address.bus(), other.address.device(), 7).unwrap();
+        std::iter::once(self.0).chain((!self.1).then_some(other))
+    }
+    fn complete(&self) -> bool {
+        true
+    }
+    fn port(&self, _: Address) -> Port {
+        Port::default()
+    }
+}
+
 #[test]
 fn the_rule_for_handing_out_a_function() {
     let edu = function(at(0, 3, 0), 0x00ff00, ENDPOINT, None);
     let named = Config::parse(b"trusted-dma=00:03.0");
     let unnamed = Config::NONE;
-    let rule = |f: &Function, alone, machine, config: &Config| verdict(f, alone, machine, config, &no_bridges);
+    let rule = |f: &Function, alone, machine, config: &Config| verdict(f, machine, config, &Alone(*f, alone));
 
     // No IOMMU: only what the boot option names, trusted.
     assert_eq!(rule(&edu, true, Machine::None, &unnamed), Verdict::Refused(Reason::NotTrusted));

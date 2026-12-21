@@ -44,7 +44,13 @@ pub enum Error {
     Range,
     /// A name is not UTF-16.
     Name,
+    /// A sector the table needs could not be read.
+    Read,
 }
+
+/// Reads whole logical blocks of a disk, starting at the one named: as many as
+/// the buffer holds. `Err` is [`Error::Read`].
+pub type Reader<'a> = dyn FnMut(u64, &mut [u8]) -> Result<(), Error> + 'a;
 
 /// One used partition. `end` is inclusive, in logical blocks.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -94,10 +100,30 @@ pub fn partitions(disk: &[u8], block: usize) -> Result<Vec<Partition>, Error> {
     if disk.len() < block.saturating_mul(2) || disk.len() % block != 0 {
         return Err(Error::Truncated);
     }
-    protective(disk)?;
     let blocks = (disk.len() / block) as u64;
-    let primary = header(disk, block, 1, blocks)?;
-    let backup = header(disk, block, primary.other, blocks)?;
+    partitions_from(blocks, block, &mut |lba, into| {
+        let at = usize::try_from(lba).ok().and_then(|lba| lba.checked_mul(block)).ok_or(Error::Read)?;
+        let end = at.checked_add(into.len()).ok_or(Error::Read)?;
+        into.copy_from_slice(disk.get(at..end).ok_or(Error::Read)?);
+        Ok(())
+    })
+}
+
+/// [`partitions`] of a disk of `blocks` logical blocks that is read as the
+/// table needs it: the first block, the two headers and their entry arrays,
+/// and nothing else.
+pub fn partitions_from(blocks: u64, block: usize, read: &mut Reader<'_>) -> Result<Vec<Partition>, Error> {
+    if block != 512 && block != 4096 {
+        return Err(Error::Block);
+    }
+    if blocks < 2 {
+        return Err(Error::Truncated);
+    }
+    let mut first = alloc::vec![0; block];
+    read(0, &mut first)?;
+    protective(&first)?;
+    let primary = header(read, block, 1, blocks)?;
+    let backup = header(read, block, primary.other, blocks)?;
     if backup.other != 1
         || backup.mine != primary.other
         || backup.first != primary.first
@@ -109,8 +135,8 @@ pub fn partitions(disk: &[u8], block: usize) -> Result<Vec<Partition>, Error> {
     {
         return Err(Error::Backup);
     }
-    let primary_array = array(disk, block, &primary)?;
-    let backup_array = array(disk, block, &backup)?;
+    let primary_array = array(read, block, blocks, &primary)?;
+    let backup_array = array(read, block, blocks, &backup)?;
     if primary_array != backup_array {
         return Err(Error::Backup);
     }
@@ -157,14 +183,13 @@ fn protective(disk: &[u8]) -> Result<(), Error> {
     }
 }
 
-fn header(disk: &[u8], block: usize, lba: u64, blocks: u64) -> Result<Header, Error> {
+fn header(read: &mut Reader<'_>, block: usize, lba: u64, blocks: u64) -> Result<Header, Error> {
     if lba == 0 || lba >= blocks {
         return Err(Error::Header);
     }
-    let sector = disk
-        .get(lba as usize * block..(lba as usize + 1) * block)
-        .ok_or(Error::Truncated)?;
-    if sector.len() < HEADER_BYTES || &sector[..8] != SIGNATURE {
+    let mut sector = alloc::vec![0; block];
+    read(lba, &mut sector)?;
+    if &sector[..8] != SIGNATURE {
         return Err(Error::Header);
     }
     let revision = u32::from_le_bytes(sector[8..12].try_into().unwrap());
@@ -206,19 +231,21 @@ fn header(disk: &[u8], block: usize, lba: u64, blocks: u64) -> Result<Header, Er
     })
 }
 
-fn array(disk: &[u8], block: usize, header: &Header) -> Result<Vec<u8>, Error> {
+fn array(read: &mut Reader<'_>, block: usize, blocks: u64, header: &Header) -> Result<Vec<u8>, Error> {
     let bytes = header.entries.checked_mul(header.entry_bytes).ok_or(Error::Entries)?;
     if bytes == 0 || bytes > ARRAY_MAX {
         return Err(Error::Entries);
     }
-    let start = header.entry_lba.checked_mul(block as u64).ok_or(Error::Entries)?;
-    let start = usize::try_from(start).map_err(|_| Error::Entries)?;
-    let end = start.checked_add(bytes).ok_or(Error::Entries)?;
-    let array = disk.get(start..end).ok_or(Error::Entries)?.to_vec();
+    let span = bytes.div_ceil(block) as u64;
+    if header.entry_lba.checked_add(span).is_none_or(|end| end > blocks) {
+        return Err(Error::Entries);
+    }
+    let mut array = alloc::vec![0; span as usize * block];
+    read(header.entry_lba, &mut array)?;
+    array.truncate(bytes);
     if crc32(&array) != header.entries_crc {
         return Err(Error::Crc);
     }
-    let span = bytes.div_ceil(block) as u64;
     let last_lba = header.entry_lba.checked_add(span - 1).ok_or(Error::Entries)?;
     let covers_header = header.entry_lba <= header.mine && header.mine <= last_lba;
     let in_usable = header.entry_lba <= header.last && last_lba >= header.first;

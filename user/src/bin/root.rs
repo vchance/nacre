@@ -16,7 +16,7 @@ use user::link::{large, stubborn};
 #[cfg(target_arch = "x86_64")]
 use user::ports_create;
 use user::rights::{ALL, CONTROL, EXECUTE, GRANT, READ, RECEIVE, SEND, SIGNAL, SPEND, WAIT};
-use user::spawn::{Give, Program, spawn_then};
+use user::spawn::{DEEP_STACK_PAGES, Give, Program, STACK_PAGES, spawn_then, spawn_with};
 use user::{
     context_bind, context_set, create_context, wait_until,
     BUDGET, Error, Fault, Message, allocate, call, clock, create_endpoint, create_notification,
@@ -67,6 +67,11 @@ fn start(
     start_then(boot, name, argument, capabilities, pages, &mut |_| {})
 }
 
+/// [`start`] for the file service on a partition, on a deeper stack.
+fn start_files(boot: &Boot, argument: u64, capabilities: &[Give]) -> Option<u64> {
+    start_on(boot, "files", argument, capabilities, FILES_PAGES, DEEP_STACK_PAGES, &mut |_| {})
+}
+
 /// `start`, calling `ready` with the child before it runs.
 fn start_then(
     boot: &Boot,
@@ -74,6 +79,18 @@ fn start_then(
     argument: u64,
     capabilities: &[Give],
     pages: usize,
+    ready: &mut dyn FnMut(u64),
+) -> Option<u64> {
+    start_on(boot, name, argument, capabilities, pages, STACK_PAGES, ready)
+}
+
+fn start_on(
+    boot: &Boot,
+    name: &str,
+    argument: u64,
+    capabilities: &[Give],
+    pages: usize,
+    stack_pages: u64,
     ready: &mut dyn FnMut(u64),
 ) -> Option<u64> {
     let budget = match split(BUDGET, pages) {
@@ -91,7 +108,7 @@ fn start_then(
         argument,
         capabilities: &gives[..capabilities.len() + 1],
     };
-    let started = spawn_then(&program, budget, ready);
+    let started = spawn_with(&program, budget, stack_pages, ready);
     // The child has its own capability to the budget, if it started.
     let _ = delete(budget);
     match started {
@@ -744,6 +761,7 @@ fn interactive(boot: &Boot) -> Result<(), &'static str> {
         argument.width = screen.width;
         argument.height = screen.height;
         argument.stride = screen.stride;
+        argument.layout = screen.layout;
     }
     if let Some([data, command, line]) = keyboard() {
         for (from, to, rights) in [
@@ -940,11 +958,18 @@ fn wires() -> Result<Wires, Error> {
 
 /// How long the storage manager may take, including the driver's own waits.
 const VIRTIO_PATIENCE: u64 = 60_000_000_000;
+/// The longest `wait_ended` sleeps between two looks.
+const LONGEST_PAUSE: u64 = 100_000_000;
 
 /// Starts the driver, the storage manager, the EFI updater, and the file
 /// service on the data partition.
 fn virtio(boot: &Boot) -> Result<(), &'static str> {
     use user::files::wiring;
+    // The NVMe driver instead, where there is a function it may have
+    // (docs/design-nvme.md). The EFI partition of such a disk is another
+    // system's: it is handed out read-only and nothing updates it.
+    let nvme = !boot.image("nvme").is_empty() && nvme_there();
+    let name = if nvme { "nvme" } else { "block" };
     let driver_ep = create_endpoint(BUDGET).map_err(|_| "virtio-blk could not make an endpoint")?;
     let client_ep = create_endpoint(BUDGET).map_err(|_| "could not make a client endpoint")?;
     let files_ep = create_endpoint(BUDGET).map_err(|_| "could not make a files endpoint")?;
@@ -952,7 +977,10 @@ fn virtio(boot: &Boot) -> Result<(), &'static str> {
         give(CONTROL_SLOT as u64, 0, CONTROL, 0),
         give(driver_ep, 1, RECEIVE, 0),
     ];
-    let block = start(boot, "block", 0, &driver, PAGES).ok_or("virtio-blk did not start")?;
+    // The NVMe driver's bring-up is deeper than the usual first stack allows
+    // with any margin.
+    let block = start_on(boot, name, 0, &driver, PAGES, DEEP_STACK_PAGES, &mut |_| {})
+        .ok_or("the disk driver did not start")?;
     // Reading the disk and validating GPT can outlast a client's first
     // request deadline. Start those clocks only when store can receive.
     let partitions = create_notification(BUDGET).map_err(|_| "no storage readiness notification")?;
@@ -961,19 +989,24 @@ fn virtio(boot: &Boot) -> Result<(), &'static str> {
         give(driver_ep, 0, SEND | GRANT, 0),
         give(client_ep, 1, RECEIVE, 0),
     ];
-    let store = start(boot, "store", 0, &manager, 2048).ok_or("storage manager did not start")?;
+    let store = start(boot, "store", u64::from(nvme), &manager, 2048).ok_or("storage manager did not start")?;
     wait_until(partitions, 0, clock().saturating_add(VIRTIO_PATIENCE))
         .map_err(|_| "storage manager did not finish partition discovery")?;
     delete(partitions).map_err(|_| "could not release storage readiness notification")?;
     let esp_cap = derive(client_ep, SEND | GRANT, 1).map_err(|_| "could not badge the EFI partition")?;
     let data_cap = derive(client_ep, SEND | GRANT, 2).map_err(|_| "could not badge the data partition")?;
-    let esp = start(boot, "esp", 0, &[give(esp_cap, 0, SEND | GRANT, 0)], PAGES).ok_or("the EFI updater did not start")?;
+    let esp = if nvme {
+        None
+    } else {
+        let esp = start(boot, "esp", 0, &[give(esp_cap, 0, SEND | GRANT, 0)], PAGES);
+        Some(esp.ok_or("the EFI updater did not start")?)
+    };
     let grants = derive(files_ep, SEND | GRANT, 0).map_err(|_| "no capability for grants")?;
     let service = [
         give(files_ep, wiring::SERVICE, ALL, 0),
         give(data_cap, 2, SEND | GRANT, 0),
     ];
-    let files = start(boot, "files", wiring::ROLE_DISK_SERVICE as u64, &service, FILES_PAGES).ok_or("the file service did not start")?;
+    let files = start_files(boot, wiring::ROLE_DISK_SERVICE as u64, &service).ok_or("the file service did not start")?;
     let note = start(
         boot,
         "files",
@@ -982,19 +1015,28 @@ fn virtio(boot: &Boot) -> Result<(), &'static str> {
         PAGES,
     )
     .ok_or("the data partition client did not start")?;
-    wait_ended(esp, "the EFI updater did not end")?;
+    if let Some(esp) = esp {
+        wait_ended(esp, "the EFI updater did not end")?;
+    }
     wait_ended(note, "the data partition client did not end")?;
     domain_end(files).map_err(|_| "the file service did not end")?;
     wait_ended(files, "the file service did not end")?;
     // Both ranges, while the storage manager is still the driver's client.
-    let range = take_range(data_cap)?;
+    // A disk with no partition of the pool type has none to hand out.
+    let range = match take_range(data_cap) {
+        Ok(range) => Some(range),
+        Err(what) => {
+            println!("root: no range for the data partition ({what}); the file service is not started again");
+            None
+        }
+    };
     let ready = create_notification(BUDGET).map_err(|_| "could not make a notification")?;
     let go = create_notification(BUDGET).map_err(|_| "could not make a notification")?;
     let bound_cap = derive(client_ep, SEND | GRANT, 1).map_err(|_| "could not badge the EFI partition")?;
     let bound = start(
         boot,
         "bound",
-        0,
+        u64::from(nvme),
         &[
             give(bound_cap, 0, SEND | GRANT, 0),
             give(driver_ep, 1, SEND | GRANT, 0),
@@ -1010,29 +1052,63 @@ fn virtio(boot: &Boot) -> Result<(), &'static str> {
     signal(go).map_err(|_| "could not release the range client")?;
     wait_ended(bound, "the range client did not end")?;
     // The pool is already on the partition. This start calls the driver.
-    let direct = [
-        give(files_ep, wiring::SERVICE, ALL, 0),
-        give(driver_ep, 2, SEND | GRANT, 0),
-        give(range, 3, READ, 0),
-    ];
-    let files = start(boot, "files", wiring::ROLE_DISK_RANGE as u64, &direct, FILES_PAGES)
-        .ok_or("the file service did not start again")?;
-    let reread = start(
-        boot,
-        "files",
-        wiring::ROLE_REREAD as u64,
-        &[give(grants, wiring::SERVICE, SEND | GRANT, FILES_GRANT)],
-        PAGES,
-    )
-    .ok_or("the second reader did not start")?;
-    wait_ended(reread, "the second reader did not end")?;
-    domain_end(files).map_err(|_| "the file service did not end")?;
+    let mut again = None;
+    if let Some(range) = range {
+        let direct = [
+            give(files_ep, wiring::SERVICE, ALL, 0),
+            give(driver_ep, 2, SEND | GRANT, 0),
+            give(range, 3, READ, 0),
+        ];
+        let files = start_files(boot, wiring::ROLE_DISK_RANGE as u64, &direct)
+            .ok_or("the file service did not start again")?;
+        let reread = start(
+            boot,
+            "files",
+            wiring::ROLE_REREAD as u64,
+            &[give(grants, wiring::SERVICE, SEND | GRANT, FILES_GRANT)],
+            PAGES,
+        )
+        .ok_or("the second reader did not start")?;
+        wait_ended(reread, "the second reader did not end")?;
+        domain_end(files).map_err(|_| "the file service did not end")?;
+        again = Some([files, reread, range]);
+    }
     domain_end(block).map_err(|_| "virtio-blk did not end")?;
     wait_ended(block, "virtio-blk did not end")?;
-    for held in [esp, note, reread, files, store, block, bound, driver_ep, client_ep, files_ep, esp_cap, data_cap, grants, bound_cap, ready, go, range] {
+    for held in [note, files, store, block, bound, driver_ep, client_ep, files_ep, esp_cap, data_cap, grants, bound_cap, ready, go]
+        .into_iter()
+        .chain(esp)
+        .chain(again.into_iter().flatten())
+    {
         delete(held).map_err(|_| "virtio-blk could not delete")?;
     }
     Ok(())
+}
+
+/// The read-only report of an NVMe drive (`docs/laptop-measurements.md`):
+/// the driver alone, in its report mode. No storage manager, no file service,
+/// no client: nothing that could write.
+fn nvme_report(boot: &Boot) -> Result<(), &'static str> {
+    let unused = create_endpoint(BUDGET).map_err(|_| "could not make an endpoint")?;
+    let driver = [give(CONTROL_SLOT as u64, 0, CONTROL, 0), give(unused, 1, RECEIVE, 0)];
+    let report = start_on(boot, "nvme", 2, &driver, PAGES, DEEP_STACK_PAGES, &mut |_| {})
+        .ok_or("the NVMe driver did not start")?;
+    // A controller that does not answer is waited for twice by the driver, at
+    // most about two minutes each.
+    wait_ended_for(report, "the NVMe report did not end", 6 * VIRTIO_PATIENCE)
+}
+
+/// Whether there is an NVMe function (class 01 08 02) a driver may claim
+/// confined.
+fn nvme_there() -> bool {
+    let mut index = 0;
+    while let Ok(Some(function)) = user::pci_info(CONTROL_SLOT as u64, index, 0) {
+        if function.class == 0x01_0802 && function.quality & abi::dma::quality::CONFINED != 0 {
+            return true;
+        }
+        index += 1;
+    }
+    false
 }
 
 /// `HANDOFF` on a badged storage-manager endpoint. The range capability.
@@ -1047,16 +1123,31 @@ fn take_range(endpoint: u64) -> Result<u64, &'static str> {
 }
 
 fn wait_ended(domain: u64, what: &'static str) -> Result<(), &'static str> {
-    let give_up = clock().saturating_add(VIRTIO_PATIENCE);
-    loop {
+    wait_ended_for(domain, what, VIRTIO_PATIENCE)
+}
+
+fn wait_ended_for(domain: u64, what: &'static str, patience: u64) -> Result<(), &'static str> {
+    let give_up = clock().saturating_add(patience);
+    // Never signalled: waiting on it is a sleep, so that the program being
+    // waited for has the core.
+    let never = create_notification(BUDGET).map_err(|_| what)?;
+    // The pause doubles. A deadline that comes preempts whatever best-effort
+    // work runs, so on a slow enough machine a program woken every
+    // millisecond leaves the others no time to run.
+    let mut pause = 1_000_000;
+    let ended = loop {
         let info = domain_info(domain).map_err(|_| what)?;
         if info.state == abi::domain::state::ENDED {
-            return Ok(());
+            break Ok(());
         }
         if clock() > give_up {
-            return Err(what);
+            break Err(what);
         }
-    }
+        let _ = wait_until(never, u64::MAX, clock().saturating_add(pause));
+        pause = (pause * 2).min(LONGEST_PAUSE);
+    };
+    let _ = delete(never);
+    ended
 }
 
 fn main(_: usize) {
@@ -1082,6 +1173,13 @@ fn main(_: usize) {
     if !boot.image("scale").is_empty() {
         if let Err(what) = scale(&boot) {
             println!("root: WRONG, scale: {what}");
+        }
+        return;
+    }
+    // The NVMe report stick carries the driver and this marker alone.
+    if !boot.image("report").is_empty() {
+        if let Err(what) = nvme_report(&boot) {
+            println!("nvr: status: STOPPED: {what}");
         }
         return;
     }

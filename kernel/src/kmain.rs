@@ -37,18 +37,23 @@ mod programs {
     /// measure.
     #[cfg(feature = "bench")]
     pub const IMAGES: [(&str, &[u8]); 2] = [("scale", program!("scale")), ("bench", b"1")];
-    /// The virtio-blk driver and the storage manager (docs/storage.md). The
+    /// The virtio-blk and NVMe drivers and the storage manager (docs/storage.md). The
     /// test kernel's seventeen images stay as they are.
-    #[cfg(all(feature = "block", not(any(feature = "shell", feature = "scale"))))]
-    pub const IMAGES: [(&str, &[u8]); 5] = [
+    #[cfg(all(feature = "block", not(any(feature = "shell", feature = "scale", feature = "nvme-report"))))]
+    pub const IMAGES: [(&str, &[u8]); 6] = [
         ("block", program!("block")),
+        ("nvme", program!("nvme")),
         ("store", program!("store")),
         ("esp", program!("esp")),
         ("files", program!("files")),
         ("bound", program!("bound")),
     ];
+    /// The NVMe report stick: the driver, which reads and reports only, and a
+    /// marker entry that tells the root task to run it and nothing else.
+    #[cfg(all(feature = "nvme-report", not(any(feature = "shell", feature = "scale"))))]
+    pub const IMAGES: [(&str, &[u8]); 2] = [("nvme", program!("nvme")), ("report", b"1")];
     /// The tests' programs.
-    #[cfg(not(any(feature = "shell", feature = "scale", feature = "block")))]
+    #[cfg(not(any(feature = "shell", feature = "scale", feature = "block", feature = "nvme-report")))]
     pub const IMAGES: [(&str, &[u8]); 17] = [
         ("producer", program!("producer")),
         ("consumer", program!("consumer")),
@@ -137,6 +142,9 @@ pub fn kmain() -> ! {
     // Saves the report and shows it, and restarts when asked to.
     #[cfg(all(feature = "bench", target_arch = "x86_64"))]
     arch::laptop::finish();
+    // The NVMe report: saved for the next boot, or shown and not written.
+    #[cfg(all(feature = "nvme-report", target_arch = "x86_64"))]
+    arch::nvmereport::finish();
     let metrics = SCHEDULER.metrics();
     if metrics.budgets_destroyed() != 0 {
         use nacre_core::metrics::Reclaimed::*;

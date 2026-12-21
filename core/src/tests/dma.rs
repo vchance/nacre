@@ -205,7 +205,14 @@ fn a_function_is_handed_out_as_the_rule_says_marked_and_once() {
     assert_eq!(mark, quality::TRUSTED);
     assert_eq!(
         fake_dma::take_events(),
-        [Event::Claimed(EDU), Event::Claimed(WEAK), Event::Claimed(TRUSTED)]
+        [
+            Event::Prepared(EDU),
+            Event::Claimed(EDU),
+            Event::Prepared(WEAK),
+            Event::Claimed(WEAK),
+            Event::Prepared(TRUSTED),
+            Event::Claimed(TRUSTED)
+        ]
     );
     // The marks reach the log.
     let log = w.rig.world.log().join("\n");
@@ -242,6 +249,43 @@ fn a_function_is_handed_out_as_the_rule_says_marked_and_once() {
 }
 
 #[test]
+fn a_claim_that_fails_its_own_checks_sets_nothing_up() {
+    let mut w = world();
+    // A destination that is taken, or out of the table.
+    for (destination, why) in [(CONTROL, status::OCCUPIED), (u64::MAX, status::INVALID)] {
+        assert_eq!(
+            w.rig.call_exact(w.p, call::PCI_CLAIM, [CONTROL, u64::from(EDU), destination, 0]),
+            failed(why)
+        );
+        assert_eq!(fake_dma::take_events(), [], "destination {destination:#x}");
+    }
+    // A function another capability holds.
+    let (device, _) = w.claim(EDU);
+    assert_eq!(fake_dma::take_events(), [Event::Prepared(EDU), Event::Claimed(EDU)]);
+    let slot = w.free_slot();
+    assert_eq!(
+        w.rig.call_exact(w.p, call::PCI_CLAIM, [CONTROL, u64::from(EDU), slot, 0]),
+        failed(status::FULL)
+    );
+    assert_eq!(fake_dma::take_events(), []);
+    w.ok(call::DELETE, [device, 0, 0, 0]);
+    fake_dma::take_events();
+    // A path that cannot be set up: refused, nothing claimed, and the
+    // function is not spent.
+    fake_dma::with(|iommu| iommu.unprepared.insert(WEAK));
+    let slot = w.free_slot();
+    assert_eq!(
+        w.rig.call_exact(w.p, call::PCI_CLAIM, [CONTROL, u64::from(WEAK), slot, 0]),
+        failed(status::NOT_PERMITTED)
+    );
+    assert_eq!(fake_dma::take_events(), [Event::Prepared(WEAK)]);
+    assert!(w.rig.scheduler.capability_of(w.rig.domain(w.p), slot).is_none());
+    fake_dma::with(|iommu| iommu.unprepared.remove(&WEAK));
+    assert_eq!(w.claim(WEAK).1, quality::CONFINED | quality::WEAKER);
+    w.rig.check();
+}
+
+#[test]
 fn a_device_reaches_its_windows_and_nothing_else() {
     let mut w = world();
     let space = w.space();
@@ -254,7 +298,7 @@ fn a_device_reaches_its_windows_and_nothing_else() {
     assert_eq!(w.ok(call::DMA_INFO, [device, 0, 0, 0]), [status::OK, quality::CONFINED | quality::CLAIMED, 0]);
     w.ok(call::DMA_ATTACH, [space, device, 0, 0]);
     let root = match fake_dma::take_events()[..] {
-        [Event::Claimed(EDU), Event::Attached(EDU, 1, root)] => root,
+        [Event::Prepared(EDU), Event::Claimed(EDU), Event::Attached(EDU, 1, root)] => root,
         ref other => panic!("{other:?}"),
     };
     assert!(root != 0);

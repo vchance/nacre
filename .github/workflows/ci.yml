@@ -75,12 +75,18 @@ jobs:
         run: cargo build -p nacre-fs --lib --no-default-features
       - name: nacre-files builds without std
         run: cargo build -p nacre-files --lib
+      # docs/design-nvme.md section 5.2: the command gate is tested in both
+      # builds; the line above has the read-only one.
+      - name: NVMe command gate, write build
+        run: cargo test -p nacre-nvme --features write
       - name: ring unit and property tests
         run: cargo ring-test
       - name: loader tests (builds the programs for both targets)
         run: cargo test -p loader
       - name: console unit and property tests
         run: cargo test -p console
+      - name: font and colour tests
+        run: cargo test -p font
       - name: device tree parser tests
         run: cargo test -p fdt
       - name: PCI enumeration tests
@@ -178,17 +184,21 @@ jobs:
       - name: Unsafe lines under 10% of kernel lines
         run: python3 scripts/unsafe-lines.py --max 10.0
       - name: Host crates
-        run: cargo clippy -p nacre-core -p ring -p abi -p loader -p console -p fdt -p font -p pci -p iommu -p nacre-fs -p nacre-files -p nacre-blk -p nacre-gpt -p nacre-store -p nacre-fat --all-targets -- -A clippy::all -D clippy::undocumented_unsafe_blocks
+        run: cargo clippy -p nacre-core -p ring -p abi -p loader -p console -p fdt -p font -p pci -p iommu -p nacre-fs -p nacre-files -p nacre-blk -p nacre-nvme -p nacre-gpt -p nacre-store -p nacre-fat --all-targets -- -A clippy::all -D clippy::undocumented_unsafe_blocks
       - name: Kernel, both targets
         run: |
           for target in aarch64-unknown-none-softfloat x86_64-unknown-uefi; do
             cargo clippy -p kernel --target "$target" -- -A clippy::all -D clippy::undocumented_unsafe_blocks
             cargo clippy -p kernel --features shell --target "$target" -- -A clippy::all -D clippy::undocumented_unsafe_blocks
           done
+          for feature in block nvme-write bench hw-report nvme-report; do
+            cargo clippy -p kernel --features "$feature" --target x86_64-unknown-uefi -- -A clippy::all -D clippy::undocumented_unsafe_blocks
+          done
       - name: Programs, both targets
         run: |
           for target in aarch64-unknown-none x86_64-unknown-none; do
             cargo clippy -p user --bins --target "$target" -- -A clippy::all -D clippy::undocumented_unsafe_blocks
+            cargo clippy -p user --bins --features nvme-write --target "$target" -- -A clippy::all -D clippy::undocumented_unsafe_blocks
           done
 
   # Miri runs nightly, not here: see nightly.yml and scripts/miri.sh.
@@ -320,4 +330,98 @@ jobs:
           python3 scripts/test-laptop-stick.py
           target/laptop/nacre-bench-$(git rev-parse --short HEAD).img
           --cores 4 --threads 1 --kvm --max-call-cycles 6000 --timeout 900
+      - name: keep the serial log
+        if: failure()
+        run: mkdir -p out && cp /tmp/nacre-stick-*/serial.log out/ && lscpu > out/lscpu.txt
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: kvm-boot-log
+          path: out
 
+  # docs/design-nvme.md section 7: the report stick under OVMF, with an NVMe
+  # drive behind a root port that must not change.
+  hardware-report:
+    name: The hardware report stick
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # laptop-stick.py reads the history.
+          fetch-depth: 0
+      - uses: Swatinem/rust-cache@v2
+        with:
+          cache-bin: false
+      - name: QEMU and OVMF
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -qy qemu-system-x86 ovmf
+      - name: build the report stick
+        run: python3 scripts/laptop-stick.py --hardware-report HEAD
+      - name: boot it, from USB and not
+        run: |
+          image=target/laptop/nacre-hwreport-$(git rev-parse --short HEAD).img
+          python3 scripts/test-laptop-stick.py "$image" --hardware-report --cores 2 --threads 1 --memory 1G
+          python3 scripts/test-laptop-stick.py "$image" --hardware-report --cores 2 --threads 1 --memory 1G --not-usb
+          python3 scripts/test-laptop-stick.py "$image" --hardware-report --cores 2 --threads 1 --memory 1G --hot-plug-port
+
+  # docs/design-nvme.md N5: the read-only NVMe report stick under OVMF, with a
+  # Windows-like disk behind a root port whose every byte must stay as it is.
+  nvme-report:
+    name: The NVMe report stick (read-only)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # laptop-stick.py reads the history.
+          fetch-depth: 0
+      - uses: Swatinem/rust-cache@v2
+        with:
+          cache-bin: false
+      - name: QEMU and OVMF
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -qy qemu-system-x86 ovmf
+      - name: build the report stick
+        run: python3 scripts/laptop-stick.py --nvme-report HEAD
+      - name: boot it from USB, not from USB, and with a drive that is not handed out
+        run: |
+          image=target/laptop/nacre-nvmereport-$(git rev-parse --short HEAD).img
+          python3 scripts/test-laptop-stick.py "$image" --nvme-report --cores 2 --threads 1 --memory 1G
+          python3 scripts/test-laptop-stick.py "$image" --nvme-report --cores 2 --threads 1 --memory 1G --not-usb
+          python3 scripts/test-laptop-stick.py "$image" --nvme-report --cores 2 --threads 1 --memory 1G --no-iommu
+          python3 scripts/test-laptop-stick.py "$image" --nvme-report --cores 2 --threads 1 --memory 1G --hot-plug-port
+          python3 scripts/test-laptop-stick.py "$image" --nvme-report --cores 2 --threads 1 --memory 1G --hot-plug-port --hot-plug-option
+
+  # docs/design-files-on-disk.md section 6: a pool written in one boot is read
+  # in the next, foreign partitions are left as they are, and QEMU is killed
+  # three times among durable writes. Under TCG, on every push.
+  persist:
+    name: A pool on a disk (two boots, three kills)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: Swatinem/rust-cache@v2
+        with:
+          cache-bin: false
+      - name: QEMU and OVMF
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -qy qemu-system-x86 qemu-system-data ovmf
+          qemu-system-x86_64 --version | head -1
+      - name: boot, write, kill, boot again
+        run: python3 scripts/test-matrix.py --only x86-virtio-blk --kills 3 --timeout 600
+      # docs/design-nvme.md section 6: the same on an NVMe drive, and a
+      # read-only driver on a Windows-like disk that must not change.
+      - name: NVMe
+        run: python3 scripts/test-matrix.py --only x86-nvme --kills 3 --timeout 600
+      - name: Logs
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: persist-logs
+          path: target/matrix/*.log
+          retention-days: 7
