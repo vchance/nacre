@@ -10,6 +10,15 @@ protocol is `docs/filesystem-service.md`, accepted 2026-12-17, **which
 replaces sections 11, 12.1 to 12.3 and the F3 row of section 24 here for
 that stage**. Where this note and that one differ, that one is what F3
 builds. Nothing else is built.
+
+**Name.** The owner named the file system **Pearl**, 2026-12-21: what a
+nacre-lined shell makes. "A Pearl volume" is one formatted pool; the
+partition that holds it is a "Nacre pool partition" (type GUID in
+`docs/design-files-on-disk.md`). The crates (`fs`, `files`, `store`), the
+on-disk magic strings (`NacreFS`, `NacreRT`, `NCRN`) and the partition type
+are unchanged: the name is for documents and people. Renaming the magic
+would be a format change; it can be made at the next format version if the
+owner wants it.
 The owner accepted this note on 2026-12-18 (section 27). The hostile-read
 requirement is withdrawn (12x, 2026-12-18).
 
