@@ -9,12 +9,6 @@ pub const LOGICAL_512: u32 = 512;
 /// A logical block this driver accepts.
 pub const LOGICAL_4K: u32 = 4096;
 
-/// `VIRTIO_F_VERSION_1`.
-pub const VERSION_1: u64 = 1 << 32;
-/// `VIRTIO_F_ACCESS_PLATFORM`. Negotiating it is what makes the device use
-/// the addresses `DMA_MAP` installed.
-pub const ACCESS_PLATFORM: u64 = 1 << 33;
-
 /// `VIRTIO_BLK_F_RO`.
 pub const RO: u64 = 1 << 5;
 /// `VIRTIO_BLK_F_BLK_SIZE`.
@@ -51,22 +45,10 @@ pub const HEADER_BYTES: usize = 16;
 
 /// Transitional virtio-blk (`0x1001`) or the non-transitional id
 /// (`0x1040 + 2`). Vendor `0x1af4`.
-pub const VENDOR: u16 = 0x1af4;
 /// Transitional block device.
 pub const DEV_TRANSITIONAL: u16 = 0x1001;
 /// Non-transitional block device, which `disable-legacy=on` selects.
 pub const DEV_MODERN: u16 = 0x1042;
-
-pub(crate) const ACKNOWLEDGE: u8 = 1;
-pub(crate) const DRIVER: u8 = 2;
-pub(crate) const DRIVER_OK: u8 = 4;
-pub(crate) const FEATURES_OK: u8 = 8;
-pub(crate) const FAILED: u8 = 128;
-
-/// The next descriptor is chained.
-pub const DESC_NEXT: u16 = 1;
-/// The device writes this buffer.
-pub const DESC_WRITE: u16 = 2;
 
 /// The most bytes one request may move. A DMA window is at most this.
 pub const MAX_TRANSFER: u64 = 2 << 20;
@@ -114,39 +96,16 @@ pub const WRITEBACK_AT: usize = 32;
 /// Entries this driver asks for when the device offers at least this many.
 pub const QUEUE_WANT: u16 = 8;
 
-/// One split virtqueue (virtio 1.2, section 2.7). The addresses are byte
-/// offsets from a 16-byte-aligned base. The used ring is padded to 4 bytes.
-/// The sizes are the specification's: available is `6 + 2 * size` (it
-/// includes the used-event field) and used is `6 + 8 * size`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Virtqueue {
-    /// Bytes the three parts occupy, including the pad before the used ring.
-    pub bytes: usize,
-    /// Descriptor table.
-    pub desc: u64,
-    /// Available ring (the driver area).
-    pub driver: u64,
-    /// Used ring (the device area).
-    pub device: u64,
-}
-
 /// The queue size to ask for: `min(max, 8)`, when that is a non-zero power
 /// of two. `None` when the device offers nothing this driver can program.
 pub fn queue_size(max: u16) -> Option<u16> {
-    let size = max.min(QUEUE_WANT);
-    if size == 0 || !size.is_power_of_two() {
-        None
-    } else {
-        Some(size)
-    }
+    nacre_virtio::queue_size(max, QUEUE_WANT)
 }
 
-/// `idx` of a split available ring, in bytes from the ring's start.
-pub const AVAIL_IDX: usize = 2;
-/// First entry of a split available ring.
-pub const AVAIL_RING: usize = 4;
-/// `idx` of a split used ring, in bytes from the ring's start.
-pub const USED_IDX: usize = 2;
+pub use nacre_virtio::{
+    descriptor, notify_at, virtqueue, Virtqueue, ACCESS_PLATFORM, AVAIL_IDX, AVAIL_RING, DESC_NEXT,
+    DESC_WRITE, USED_IDX, VENDOR, VERSION_1,
+};
 
 /// One read posted behind the rings of `rings`.
 ///
@@ -266,41 +225,6 @@ pub fn read_chain(rings: Virtqueue, iova: u64, logical: u32, sector: u64) -> Opt
     })
 }
 
-/// Byte offset of queue 0's notify register inside the notify region.
-///
-/// `notify_off` is `queue_notify_off`, not a byte offset. A multiplier of
-/// zero is a real multiplier: every queue shares the start of the region
-/// (virtio 1.2, section 4.1.4.4). The register is two bytes. `None` when
-/// that pair does not fit in `length`, or the address is not 2-byte aligned.
-pub fn notify_at(notify_off: u16, multiplier: u64, length: u64) -> Option<u64> {
-    let at = u64::from(notify_off).checked_mul(multiplier)?;
-    let end = at.checked_add(2)?;
-    if end > length || at % 2 != 0 {
-        None
-    } else {
-        Some(at)
-    }
-}
-
-/// Offsets of one split virtqueue. `None` when `size` is zero or not a
-/// power of two.
-pub fn virtqueue(size: u16) -> Option<Virtqueue> {
-    if size == 0 || !size.is_power_of_two() {
-        return None;
-    }
-    let n = usize::from(size);
-    let driver = 16 * n;
-    let avail = 6 + 2 * n;
-    let device = (driver + avail + 3) & !3;
-    let used = 6 + 8 * n;
-    Some(Virtqueue {
-        bytes: device + used,
-        desc: 0,
-        driver: driver as u64,
-        device: device as u64,
-    })
-}
-
 /// Logical block and writeback byte from the device configuration.
 ///
 /// `features` are what the device offered. A field it did not offer is not
@@ -320,16 +244,6 @@ pub fn device_config(features: u64, config: &[u8]) -> Option<(u32, u8)> {
         *config.get(WRITEBACK_AT)?
     };
     Some((logical, writeback))
-}
-
-/// One split-queue descriptor, 16 bytes, little-endian.
-pub fn descriptor(addr: u64, len: u32, flags: u16, next: u16) -> [u8; 16] {
-    let mut bytes = [0; 16];
-    bytes[..8].copy_from_slice(&addr.to_le_bytes());
-    bytes[8..12].copy_from_slice(&len.to_le_bytes());
-    bytes[12..14].copy_from_slice(&flags.to_le_bytes());
-    bytes[14..16].copy_from_slice(&next.to_le_bytes());
-    bytes
 }
 
 pub(crate) fn read_header(bytes: &[u8]) -> Option<(u32, u64)> {
