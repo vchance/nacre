@@ -438,8 +438,10 @@ no function answers there that the walk does not list (`rule::hidden`:
 functions 1 to 7 of device 0, and with ARI forwarding on, every other routing
 ID); the kernel kept every function it found; and the `DMAR` table puts the
 port under the endpoint's unit. Its group is then the port and itself, so the
-once-a-boot rule (`SPENT`) is once a group. Before the claim
-(`DmaHost::pci_quality`) the kernel runs `rule::isolate` on the port: the ACS
+once-a-boot rule (`SPENT`) is once a group. At the claim, once
+its own checks have passed (destination free, function not held, a device
+slot free: `DmaHost::pci_prepare`, after `pci_quality`, which writes
+nothing), the kernel runs `rule::isolate` on the port: the ACS
 control set to exactly Source Validation, Translation Blocking, Request and
 Completion Redirect and Upstream Forwarding, those the capability has, every
 other bit (P2P Egress Control and Direct Translated P2P among them) cleared,

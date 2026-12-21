@@ -1195,21 +1195,28 @@ impl DmaHost for Hw {
     }
 
     fn pci_quality(address: u32) -> Result<u64, u64> {
-        let mut state = STATE.lock();
+        let state = STATE.lock();
         let index = state.index(address).ok_or(abi::status::INVALID)?;
         let found = state.functions[index].expect("found");
         let mark = state.mark(&found);
         if found.spent || mark & (quality::CONFINED | quality::TRUSTED) == 0 {
             return Err(abi::status::NOT_PERMITTED);
         }
+        Ok(mark & (quality::CONFINED | quality::WEAKER | quality::TRUSTED))
+    }
+
+    fn pci_prepare(address: u32) -> bool {
+        let mut state = STATE.lock();
+        let Some(index) = state.index(address) else {
+            return false;
+        };
+        let found = state.functions[index].expect("found");
+        if found.spent || state.mark(&found) & (quality::CONFINED | quality::TRUSTED) == 0 {
+            return false;
+        }
         // The rule let it out from behind a root port: the port isolates it
         // and forwards for it before it is handed out, or it is not.
-        if let Some(port) = found.function.parent
-            && !state.prepare_port(port, &found.function)
-        {
-            return Err(abi::status::NOT_PERMITTED);
-        }
-        Ok(mark & (quality::CONFINED | quality::WEAKER | quality::TRUSTED))
+        found.function.parent.is_none_or(|port| state.prepare_port(port, &found.function))
     }
 
     fn pci_claimed(address: u32) {
