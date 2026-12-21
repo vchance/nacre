@@ -17,6 +17,12 @@ const GIB: u64 = 1 << 30;
 /// the program, the budget, and what the budget had left before the program.
 const MAPPINGS: u64 = 12;
 
+/// How much a step looks at and frees: eight entries and two tables, so that
+/// a small space takes many steps. Under Miri, where a step costs seconds, it
+/// looks at 64 entries: the walk still takes many steps (a table has 512), and
+/// the bound on what a step frees is the same.
+const STEP: (usize, usize) = if cfg!(miri) { (64, 2) } else { (8, 2) };
+
 fn wide(rig: &mut Rig, budget: ObjectId, capabilities: &[(ObjectId, u64)]) -> usize {
     let p = rig.spawn(capabilities, budget);
     let memory = rig.ok(p, call::ALLOCATE, [B, 1, 0, 0])[1];
@@ -45,7 +51,7 @@ fn a_domain_with_many_tables_is_freed_in_steps_by_a_thread_of_its_own() {
     let mut rig = Rig::new(4096);
     let budget = rig.budget(BUDGET);
     let used = rig.frames_used();
-    rig.scheduler.global().table_step = (8, 2);
+    rig.scheduler.global().table_step = STEP;
     let p = wide(&mut rig, budget, &[]);
     let d = rig.domain(p);
     let before = tables(&rig, d);
@@ -105,7 +111,7 @@ fn a_destroy_takes_the_steps_of_a_domain_half_freed() {
     let mut rig = Rig::new(4096);
     let (boss, top, slot, sub) = boss(&mut rig);
     let left = rig.left(top);
-    rig.scheduler.global().table_step = (8, 2);
+    rig.scheduler.global().table_step = STEP;
     let p = wide(&mut rig, sub, &[]);
     let d = rig.domain(p);
     assert_eq!(rig.call(p, call::EXIT, [0; 4]), Outcome::Ended);
@@ -143,7 +149,7 @@ fn a_destroy_of_ones_own_budget_is_finished_by_the_thread_that_frees_the_domain(
     let mut rig = Rig::new(4096);
     let (_, top, _, sub) = boss(&mut rig);
     let left = rig.left(top);
-    rig.scheduler.global().table_step = (8, 2);
+    rig.scheduler.global().table_step = STEP;
     let p = wide(&mut rig, sub, &[(sub, rights::DESTROY)]);
     let d = rig.domain(p);
     assert_eq!(rig.call(p, call::DESTROY, [0, 0, 0, 0]), Outcome::Ended);
@@ -161,7 +167,7 @@ fn a_destroy_of_ones_own_budget_is_finished_by_the_thread_that_frees_the_domain(
 fn the_end_of_the_run_frees_a_domain_half_freed_in_one_go() {
     let mut rig = Rig::new(4096);
     let budget = rig.budget(BUDGET);
-    rig.scheduler.global().table_step = (8, 2);
+    rig.scheduler.global().table_step = STEP;
     let p = wide(&mut rig, budget, &[]);
     assert_eq!(rig.call(p, call::EXIT, [0; 4]), Outcome::Ended);
     let u = rig.undertaker().expect("a thread to free it");
@@ -181,7 +187,7 @@ fn the_end_of_the_run_frees_a_domain_half_freed_in_one_go() {
 fn a_domain_with_no_thread_and_no_free_slot_is_freed_once_a_thread_ends() {
     let mut rig = Rig::new(4096);
     let budget = rig.budget(BUDGET * 4);
-    rig.scheduler.global().table_step = (8, 2);
+    rig.scheduler.global().table_step = STEP;
     let p = rig.spawn(&[], budget);
     let memory = rig.ok(p, call::ALLOCATE, [B, 1, 0, 0])[1];
     let child = rig.ok(p, call::DOMAIN_CREATE, [B, 0, 0, 0])[1];

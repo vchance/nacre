@@ -591,6 +591,13 @@ impl Rig {
 }
 pub const PAGE_SIZE: usize = PAGE;
 
+/// How many batches of mappings a test of the bound of a hold makes (a hold
+/// does at most `UNMAP_BATCH`): `k` natively; under Miri, where each is a
+/// call of seconds, at most two, which is a full hold and one more.
+pub fn batches(k: usize) -> usize {
+    if cfg!(miri) { k.min(2) } else { k }
+}
+
 /// What a test leaves to the kernel, now that the kernel chooses nothing:
 ///
 /// - If call `number` makes a capability in the caller's table, sets its
