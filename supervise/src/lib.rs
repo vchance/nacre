@@ -298,7 +298,7 @@ impl<const N: usize> Supervisor<N> {
     /// being restarted is rewirable is told to [`Action::Rewire`] and stops
     /// the cascade there: its own dependants keep running.
     fn cascade(&mut self, id: usize, now_ns: u64, plan: &mut Plan<N>) {
-        let mut set = self.dependants(id);
+        let set = self.dependants(id);
         // Services whose restart is planned, or already underway: `id` and
         // the cascaded ones, in index order of discovery.
         let mut restarting = 1u32 << id;
