@@ -402,6 +402,47 @@ fn a_link_that_comes_back_starts_dhcp_over() {
     assert!(out.iter().any(|f| dhcp_of(f).is_some_and(|(m, ..)| m.kind == MessageType::Discover)));
 }
 
+/// A driver replaced under the stack (`docs/restart-w1.md`): the service does
+/// not tell the stack the link went (that would start DHCP over), it only
+/// stops sending and starts again with a new ring. The lease and the ARP
+/// cache are what they were; frames lost in the gap are the network's.
+#[test]
+fn a_driver_replaced_under_the_stack_keeps_the_lease_and_the_arp_cache() {
+    let mut net = Net::new();
+    net.bind();
+    net.learn_neighbours();
+    let (n, _, root) = session(&mut net.s);
+    let h = net.s.udp_open(n, root, 5000, None).unwrap();
+    let before = net.s.lease_info(net.now).unwrap();
+    // The gap: time passes, nothing is sent or received, the same link value
+    // is reported again by the new driver's first answer.
+    net.now += 3_000;
+    net.s.link(true);
+    net.s.poll(net.now);
+    net.s.send_to(net.now, n, h, Some((GW, 53)), b"x", 1).unwrap();
+    let out = drain(&mut net.s, net.now);
+    assert_eq!(out.len(), 1, "one frame: the datagram, no ARP needed, no DISCOVER");
+    assert!(matches!(parse(&out[0]).payload, Payload::Udp(..)));
+    assert!(out.iter().all(|f| dhcp_of(f).is_none()));
+    assert!(net.s.bound());
+    assert_eq!(net.s.lease_info(net.now).unwrap().address, before.address);
+}
+
+/// What the service avoids: reporting the link down and up (as a new driver's
+/// first `LINK` would be read if the service took the link down for the gap)
+/// ends the lease and starts DHCP over (`a_link_that_comes_back_starts_dhcp_over`).
+#[test]
+fn a_link_reported_down_for_the_gap_would_cost_the_lease() {
+    let mut net = Net::new();
+    net.bind();
+    net.s.link(false);
+    net.now += 3_000;
+    net.s.link(true);
+    let out = drain(&mut net.s, net.now);
+    assert!(!net.s.bound());
+    assert!(out.iter().all(|f| dhcp_of(f).is_none_or(|(m, ..)| m.kind == MessageType::Discover)));
+}
+
 #[test]
 fn a_down_link_has_no_deadline_to_spin_on() {
     let mut net = Net::new();

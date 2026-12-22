@@ -313,3 +313,17 @@ fn the_start_argument_round_trips_for_dhcp_and_static() {
     let a = grant::pack_argument([10, 0, 2, 15], 2, grant::MAX_INSTANCE);
     assert_eq!(grant::unpack_argument(a), ([10, 0, 2, 15], [10, 0, 2, 2], grant::MAX_INSTANCE));
 }
+
+#[test]
+fn the_reattach_badge_names_no_grant() {
+    use nacre_net::grant::{Error, Tree, REATTACH_BADGE, STOP_BADGE};
+    use nacre_net::grant;
+    let tree = Tree::new(Spec::everything(0));
+    assert_ne!(REATTACH_BADGE, STOP_BADGE);
+    assert!(tree.find(REATTACH_BADGE).is_err(), "no grant answers to it");
+    assert_eq!(tree.find(STOP_BADGE), Err(Error::Unknown));
+    // A grant made and revoked many times never reaches it: only node 0 has
+    // an index of 0, and its generation stays 1.
+    assert_eq!(grant::split(REATTACH_BADGE), (0, 3));
+    assert_eq!(tree.generation(0), 1);
+}

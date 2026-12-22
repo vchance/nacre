@@ -286,6 +286,9 @@ pub mod net {
     /// The badge on the one capability that may `STOP` the service, which
     /// only `root` keeps. It names no grant: node 0 never has generation 2.
     pub const STOP_BADGE: u64 = 2;
+    /// The badge on the one capability that may send `REATTACH`, which only
+    /// `root` keeps (`docs/restart-w1.md`).
+    pub const REATTACH_BADGE: u64 = 3;
 
     /// Where a client program (the test, `netcheck`) finds its grant.
     pub const GRANT: u64 = 0;
@@ -306,6 +309,11 @@ pub mod net {
     /// holder has, the root grant's included): sessions end, the
     /// driver's memory is revoked so `vnet` resets the device, and `net` exits.
     pub const STOP: u32 = 8;
+    /// Tells the service its driver was replaced (through the
+    /// `REATTACH_BADGE` capability): it attaches to the new one, keeping its
+    /// sockets, sessions, grants, lease and ARP cache, and answers when that
+    /// is done (`docs/restart-w1.md`).
+    pub const REATTACH: u32 = 9;
 
     /// A session's ring: 64 descriptors each way, three pages. The pool
     /// follows it in the same memory object.

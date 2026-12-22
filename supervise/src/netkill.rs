@@ -33,6 +33,33 @@ pub fn parse_target(text: &[u8]) -> Result<Target, &'static str> {
     Ok(target)
 }
 
+/// Whether `net` is to survive an end of `vnet`: `net-rewire=on` (the
+/// default: the root task has `net` attach to the new driver, 
+/// `docs/restart-w1.md`) or `net-rewire=off` (the cascade of
+/// `docs/restart-n6.md`: `net` is ended and restarted with `vnet`). `Err`
+/// for any other value. Words are split as [`parse_target`] splits them.
+pub fn parse_rewire(text: &[u8]) -> Result<bool, &'static str> {
+    let mut rewire = true;
+    for line in text.split(|&b| b == b'\n' || b == b'\r') {
+        let line = line.split(|&b| b == b'#').next().unwrap_or(&[]);
+        for word in line.split(|&b| b == b' ' || b == b'\t' || b == 0) {
+            if let Some(v) = word.strip_prefix(b"net-rewire=") {
+                rewire = match v {
+                    b"on" => true,
+                    b"off" => false,
+                    _ => return Err("net-rewire is not on or off"),
+                };
+            }
+        }
+    }
+    Ok(rewire)
+}
+
+/// The client's argument bit that says the service is to survive the end of
+/// `vnet` (see [`parse_rewire`]): the client then keeps one TCP connection
+/// and its session across every end.
+pub const REWIRE_BIT: u64 = 1 << 17;
+
 /// The test client's argument value that selects the restart role.
 pub const ROLE: u64 = 3;
 
@@ -65,6 +92,23 @@ mod tests {
         assert_eq!(parse_target(b"net-kill=net # vnet"), Ok(Target::Net));
         assert!(parse_target(b"net-kill=files").is_err());
         assert!(parse_target(b"net-kill=").is_err());
+    }
+
+    #[test]
+    fn rewire_is_on_unless_the_text_says_off() {
+        assert_eq!(parse_rewire(b""), Ok(true));
+        assert_eq!(parse_rewire(b"kill-seed=3 net-kill=vnet"), Ok(true));
+        assert_eq!(parse_rewire(b"net-rewire=off net-kill=vnet\n"), Ok(false));
+        assert_eq!(parse_rewire(b"net-rewire=off # on"), Ok(false));
+        assert_eq!(parse_rewire(b"net-rewire=off net-rewire=on"), Ok(true));
+        assert!(parse_rewire(b"net-rewire=").is_err());
+        assert!(parse_rewire(b"net-rewire=yes").is_err());
+    }
+
+    #[test]
+    fn the_rewire_bit_does_not_disturb_the_client_argument() {
+        let a = client_argument(3, 7, Target::Vnet) | REWIRE_BIT;
+        assert_eq!(split_client_argument(a), Some((3, 7, Target::Vnet)));
     }
 
     #[test]

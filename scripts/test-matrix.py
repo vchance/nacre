@@ -891,7 +891,7 @@ def nvme_giveup_machine():
     return dict(machine, command=command)
 
 
-def net_machine(service=False, vnet=False):
+def net_machine(service=False, vnet=False, rewire=False):
     """`q35` with VT-d and one modern virtio-net NIC on QEMU's user network,
     with a packet capture of everything it sends and receives
     (docs/design-network.md 8.3). `romfile=` keeps iPXE's option ROM off it.
@@ -901,7 +901,7 @@ def net_machine(service=False, vnet=False):
     (stage N4). With "restart" the root task ends `net` (or, with `vnet`, the
     driver) while the client works, and the service restarts (stage N6,
     docs/restart-n6.md)."""
-    name = ("x86-vnet-restart" if vnet else "x86-net-restart") if service == "restart" else None
+    name = (("x86-vnet-rewire" if rewire else "x86-vnet-restart") if vnet else "x86-net-restart") if service == "restart" else None
     machine = x86(
         name or ("x86-net-dhcp-q35" if service == "dhcp" else "x86-net-tcp-q35" if service == "tcp"
                  else "x86-net-service-q35" if service else "x86-virtio-net-q35"),
@@ -916,6 +916,8 @@ def net_machine(service=False, vnet=False):
         ),
         note="one virtio-net-pci NIC on slirp, confined"
              + (", the net service ended and restarted under a client" if service == "restart" and not vnet
+                else ", the driver ended and restarted, the net service kept (lease, session and one TCP connection)"
+                if service == "restart" and rewire
                 else ", the driver ended and restarted under a client" if service == "restart"
                 else ", the net service on DHCP and DNS" if service == "dhcp"
                 else ", the net service with TCP to an echo server on the host" if service == "tcp"
@@ -938,7 +940,7 @@ def net_machine(service=False, vnet=False):
             command += ["-netdev", "user,id=n0",
                         "-object", f"filter-dump,id=d0,netdev=n0,file={PCAP}"]
         command.append(arg)
-    return dict(machine, command=command, variants=False, net=True, service=service, vnet=vnet)
+    return dict(machine, command=command, variants=False, net=True, service=service, vnet=vnet, rewire=rewire)
 
 
 def read_pcap(path):
@@ -1214,7 +1216,8 @@ def run_net(machine, name, log, timeout):
         if machine.get("service") == "restart":
             # The stick carries this run's seed, kills and target in its options file.
             options = f"kill-seed={machine['seed']} service-kills={machine['kills']} " \
-                      f"net-kill={'vnet' if machine['vnet'] else 'net'}\n"
+                      f"net-kill={'vnet' if machine['vnet'] else 'net'} " \
+                      f"net-rewire={'on' if machine.get('rewire') else 'off'}\n"
             make_stick(in_net_target(X86_KERNEL, "restart"), os.path.join(OUT, machine["name"] + "-stick.img"),
                        options=options.encode())
         text = boot_once(command, log, timeout)
@@ -1228,6 +1231,8 @@ def run_net(machine, name, log, timeout):
     service = machine.get("service", False)
     if service:
         machine["echoes"] = echoes
+        if service == "restart" and machine.get("rewire"):
+            return finish_rewire(machine, text, got, pcap)
         if service == "restart":
             return finish_restart(machine, text, got, pcap)
         return finish_service(machine, text, got, pcap)
@@ -1372,14 +1377,18 @@ def dhcp_type(data):
     return None
 
 
-def check_restart_pcap(frames, kills):
+def check_restart_pcap(frames, kills, rewire=False):
     """From outside the guest, over a run that ends `net` (or `vnet`) `kills`
     times (docs/restart-n6.md): what left the machine is well-formed and from
     our MAC and address, and only what the client and the service send:
     DHCP, ARP, one ICMP echo, one UDP datagram and one TCP echo to the host
     per round, nothing forged, nothing to any other host or port. Each
     new instance of the stack starts with a DHCP DISCOVER, and nothing but
-    DHCP leaves between it and the lease. Returns problems and notes."""
+    DHCP leaves between it and the lease. With `rewire` (docs/restart-w1.md)
+    there is one stack for the whole run: one DISCOVER, REQUEST and ACK, one
+    ICMP echo, a datagram after every end, exactly two TCP connections (the
+    round's echo and the one kept across every end), and no RST from us.
+    Returns problems and notes."""
     ours, slirp = mac_bytes(NET_MAC), mac_bytes(SLIRP_MAC)
     guest, gateway = bytes([10, 0, 2, 15]), bytes([10, 0, 2, 2])
     problems, notes = [], []
@@ -1440,13 +1449,19 @@ def check_restart_pcap(frames, kills):
             what = "ipv6"
         if what is None:
             problems.append(f"pcap frame {n}: our MAC sent something nothing here sends ({kind} {info})")
-    if discovers != kills + 1:
-        problems.append(f"pcap: {discovers} DHCP DISCOVERs, wanted one for each of {kills + 1} instances")
-    if requests != kills + 1:
-        problems.append(f"pcap: {requests} DHCP REQUESTs, wanted {kills + 1}")
-    if acks != kills + 1:
-        problems.append(f"pcap: {acks} DHCP ACKs, wanted {kills + 1}")
-    if rounds["icmp"] < kills + 1 or rounds["udp"] < kills + 1 or rounds["syn"] < kills + 1:
+    stacks = 1 if rewire else kills + 1
+    if discovers != stacks:
+        problems.append(f"pcap: {discovers} DHCP DISCOVERs, wanted one for each of {stacks} instances")
+    if requests != stacks:
+        problems.append(f"pcap: {requests} DHCP REQUESTs, wanted {stacks}")
+    if acks != stacks:
+        problems.append(f"pcap: {acks} DHCP ACKs, wanted {stacks}")
+    if rewire:
+        if rounds["icmp"] < 1 or rounds["udp"] < kills + 1 or rounds["syn"] != 2:
+            problems.append(f"pcap: {rounds}, wanted 2 TCP connections, a ping and {kills + 1} datagrams at least")
+        if rsts:
+            problems.append(f"pcap: {rsts} RSTs from the guest: a connection was reset")
+    elif rounds["icmp"] < kills + 1 or rounds["udp"] < kills + 1 or rounds["syn"] < kills + 1:
         problems.append(f"pcap: {rounds}, wanted at least {kills + 1} of each")
     notes.append(f"{discovers} DISCOVERs, {requests} REQUESTs, {acks} ACKs, {rounds['icmp']} pings, {rounds['udp']} datagrams, "
                  f"{rounds['syn']} TCP connections, {rsts} RSTs from the guest")
@@ -1536,6 +1551,98 @@ def finish_restart(machine, text, got, pcap):
         problems.append("no packet capture, or not Ethernet pcap")
     else:
         found, more = check_restart_pcap(frames, kills)
+        problems += found
+        notes += more
+    return text, problems, notes
+
+
+def finish_rewire(machine, text, got, pcap):
+    """The log, the host's listeners and the capture of a run that ended
+    `vnet` `kills` times under a client while `net` kept its session, its
+    lease and one TCP connection (docs/restart-w1.md)."""
+    kills = machine["kills"]
+    lines = [
+        f"vnet: virtio-net CONFINED, MAC {NET_MAC}",
+        f"netcheck: rewire test: {kills} ends of vnet, seed {machine['seed']}",
+        "netcheck: before the first end: ping, UDP and TCP echo work",
+        "netcheck: REATTACH through the root grant is refused",
+        f"netcheck: rewire churn done: {kills} ends of vnet, ",
+        "netcheck: done",
+        "root: netcheck ended",
+        "root: net ended",
+        "vnet: stopped",
+        "root: vnet ended",
+        f"root: the network services were restarted {kills} times",
+    ]
+    for k in range(1, kills + 1):
+        lines += [f"root: vnet restarted (instance {k}, ",
+                  f"root: net rewired (vnet instance {k})",
+                  f"netcheck: rewire {k}: the session and the TCP connection survived; "]
+    problems = expect_lines(text, lines)
+
+    def count(pattern):
+        return len(re.findall(pattern, text, re.MULTILINE))
+
+    def want(pattern, n, what):
+        if count(pattern) != n:
+            problems.append(f"{count(pattern)} of '{what}', wanted {n}")
+
+    want(r"^root: ended vnet, as the test asked$", kills, "root: ended vnet, as the test asked")
+    # One stack, one lease, one first attach; every end is one more attach, by
+    # the same `net`, and no `net` was restarted.
+    want(r"^net: attached to vnet, ", 1, "net: attached to vnet")
+    want(r"^net: attached to vnet again; ", kills, "net: attached to vnet again")
+    want(r"^net: lease 10\.0\.2\.15/24, router 10\.0\.2\.2, dns 10\.0\.2\.3, ", 1, "net: lease")
+    want(r"^netcheck: lease 10\.0\.2\.15/24 after ", 1, "netcheck: lease")
+    want(r"^vnet: the stack is attached$", kills + 1, "vnet: the stack is attached")
+    want(r"^vnet: device status at the hand-over was ", kills + 1, "vnet: device status at the hand-over")
+    for line in ("root: net restarted", "the grant answers GONE"):
+        if line in text:
+            problems.append(f"saw '{line}'")
+    if re.search(r"^net: session \d+ ended", text, re.MULTILINE):
+        problems.append("a session of net ended")
+    for bad in ("WRONG", "panic", "device retired", "given up", "did not reset", "did not take", "refused a call",
+                "did not attach", "another MAC", "polling every millisecond"):
+        if bad in text:
+            problems.append(f"saw '{bad}'")
+    want(r"^vnet: the RX interrupt is the device's message$", kills + 1, "vnet: the RX interrupt is the device's message")
+    left = re.findall(r"^vnet: device status at the hand-over was (0x[0-9a-f]+); reset$", text, re.MULTILINE)
+    if left and left[0] != "0x0":
+        problems.append(f"the first driver found the NIC at status {left[0]}")
+    for i, status in enumerate(left[1:], 1):
+        if int(status, 16) & 0x4:
+            problems.append(f"driver {i} found the NIC still running (status {status}) at the hand-over")
+    # The IOMMU: a lender (net) stayed alive while the driver's space went.
+    faults = [int(f) for f in re.findall(r"(\d+) DMA faults", text)]
+    if not faults:
+        problems.append("no 'DMA faults' count from the last driver")
+    if any(faults):
+        problems.append(f"DMA faults counted by the drivers: {faults}")
+    if re.search(r"(?i)iommu fault|dma fault(?!s)|unrecovered", text):
+        problems.append("the kernel logged an IOMMU fault")
+    notes = []
+    ignored = count(r"^net: REATTACH while the driver's bell answers; ignored$")
+    notes.append(f"{kills} ends of vnet, {count(r'^net: attached to vnet again; ')} re-attachments, {ignored} REATTACHes ignored")
+    slow = re.findall(r"the slowest took (\d+) ms", text)
+    if slow:
+        notes.append(f"slowest echo across an end {max(map(int, slow))} ms")
+    served = sum(1 for data, peer in got if data == NET_SERVICE_PAYLOAD and peer[0] == "127.0.0.1")
+    if served < kills + 1:
+        problems.append(f"the host's listener saw {served} datagrams, wanted at least {kills + 1}")
+    kept = re.search(r"^netcheck: rewire churn done: .*, (\d+) echoes of 2048 bytes on one connection", text, re.MULTILINE)
+    echoes = machine.get("echoes", [])
+    if not kept:
+        problems.append("no count of echoes on the kept connection")
+    else:
+        total = int(kept.group(1)) * 2048
+        if (total, True) not in echoes or (2048, True) not in echoes:
+            problems.append(f"the host's echo server saw {echoes}, wanted one whole connection of {total} bytes and one of 2048")
+        notes.append(f"{kept.group(1)} echoes on one TCP connection through {kills} ends")
+    frames = read_pcap(pcap) if os.path.exists(pcap) else None
+    if frames is None:
+        problems.append("no packet capture, or not Ethernet pcap")
+    else:
+        found, more = check_restart_pcap(frames, kills, rewire=True)
         problems += found
         notes += more
     return text, problems, notes
@@ -3510,7 +3617,7 @@ def main():
 
     everything = machines()
     shells = [shell_machine(m) for m in everything if m["supported"] and m.get("variants", True)]
-    everything += shells + keyboard_machines(shells) + scale_machines() + [block_machine(), persist_machine(), crash_machine(), restart_machine(), restart_machine(stale=True), driver_restart_machine(), nvme_restart_machine(), nvme_giveup_machine()] + nvme_machines() + bench_machines() + [net_machine(), net_machine(service=True), net_machine(service="dhcp"), net_machine(service="tcp"), net_machine(service="restart"), net_machine(service="restart", vnet=True)]
+    everything += shells + keyboard_machines(shells) + scale_machines() + [block_machine(), persist_machine(), crash_machine(), restart_machine(), restart_machine(stale=True), driver_restart_machine(), nvme_restart_machine(), nvme_giveup_machine()] + nvme_machines() + bench_machines() + [net_machine(), net_machine(service=True), net_machine(service="dhcp"), net_machine(service="tcp"), net_machine(service="restart"), net_machine(service="restart", vnet=True), net_machine(service="restart", vnet=True, rewire=True)]
     # Apple's hypervisor exists only on a Mac: those machines are macOS-only.
     everything = [m for m in everything if sys.platform == "darwin" or "hvf" not in m["command"]]
     seed = random.randrange(1 << 32) if args.seed is None else args.seed
