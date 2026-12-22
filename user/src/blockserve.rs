@@ -129,19 +129,40 @@ pub fn serve(
             continue;
         }
         let asked = incoming.message.label;
-        // A new client replaces the session, so the device can be used after
-        // the program that opened it is gone. For any badge: this is safe only
-        // because the supervisor ends and destroys the old instance of a
-        // client before it starts the next (`docs/design-restart.md` 6.1, and
-        // `docs/restart-r3.md`: an R5 precondition). It must not be widened:
-        // a second live client would take the first's session.
+        // The session's own client opens again (it replaced its own, say after
+        // a restart of itself that kept its badge). Another badge does not
+        // take a live session: it is answered `FULL` and the session stays.
+        // A dead client's session is ended by the supervisor, which sends
+        // `RELEASE` for its badge before it starts the successor
+        // (`docs/design-restart.md` 6.1, `docs/restart-r5.md`).
         if asked == op::OPEN && session.is_some() {
+            if !nacre_blk::open_allowed(session.as_ref().map(|s| s.badge), incoming.badge) {
+                drop_slot(brought);
+                drop_slot(incoming.message.slots[1]);
+                let (label, words) = reply_of(Status::Full);
+                finish(answer_slot, label, words, None);
+                continue;
+            }
             close_session(buffers, &mut session);
         }
         if asked == op::RANGE {
             drop_slot(brought);
             let (label, words, grant) = grant_range(&roots, incoming.message.words);
             finish(answer_slot, label, words, grant);
+            continue;
+        }
+        if asked == op::RELEASE {
+            drop_slot(brought);
+            if incoming.badge != SHUTDOWN_BADGE {
+                finish(answer_slot, answer::INVALID, [0; 4], None);
+                continue;
+            }
+            // Between two requests: the driver serves one at a time, so none
+            // of the dead client's is in flight when this runs.
+            if nacre_blk::release_ends(session.as_ref().map(|s| s.badge), incoming.message.words[0]) {
+                close_session(buffers, &mut session);
+            }
+            finish(answer_slot, answer::OK, [0; 4], None);
             continue;
         }
         if asked == op::SHUTDOWN {

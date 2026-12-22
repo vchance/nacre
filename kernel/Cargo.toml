@@ -67,6 +67,13 @@ hw-report = []
 # disk: never with `nvme-write` or any other stick.
 restart-test = ["block"]
 
+# `restart-test` with the NVMe write build (docs/restart-r5.md; matrix line
+# `x86-nvme-restart`): the test kernel that ends the NVMe driver among commits.
+# It is the one way `restart-test` and `nvme-write` meet, and its build refuses
+# a window that is not QEMU's test drive (`kernel/build.rs`): never a stick for
+# a real drive.
+nvme-restart-test = ["nvme-write", "restart-test"]
+
 # The read-only report of an NVMe drive (docs/design-nvme.md N5,
 # docs/laptop-measurements.md): the `nvme` driver in its report mode and no
 # other program, the read-only build only. The report goes to the USB stick

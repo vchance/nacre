@@ -25,7 +25,7 @@ use nacre_blk::{
 };
 use user::blockserve::{serve, Buffers, Device, Outcome, Root, Roots};
 use user::{
-    allocate, clock, create_notification, device_memory, dma_attach, dma_create, dma_map,
+    allocate, clock, create_notification, device_memory, dma_attach, dma_create, dma_info, dma_map,
     interrupt_ack, interrupt_bind, map, message, pci_claim, pci_info, pci_virtio, println,
     range_create, range_info, slots, wait_until, BUDGET, Error,
 };
@@ -36,6 +36,11 @@ user::program!(main);
 const CONTROL: u64 = 0;
 /// The endpoint a client calls. Root lends it.
 const CLIENTS: u64 = 1;
+/// The function, when the supervisor claimed it and keeps it across a restart
+/// of this driver (`nacre_blk::driver::FUNCTION_GIVEN`, `docs/restart-r5.md`).
+const FUNCTION: u64 = 2;
+/// Signalled once the driver serves, when the supervisor gave a signal.
+const SERVING: u64 = 3;
 /// One BAR is mapped here. The next BAR is 256 MiB on, so two do not meet.
 const BARS: usize = 0x4000_5000_0000;
 const BAR_STRIDE: usize = 256 << 20;
@@ -54,13 +59,25 @@ const PATIENCE_NS: u64 = nacre_blk::VIRTIO_PATIENCE_NS;
 // Bound the delay of a missing notification independently of device failure.
 const RECHECK_NS: u64 = 1_000_000;
 
-fn main(_argument: usize) {
+/// What the supervisor asked (`nacre_blk::driver`).
+static GIVEN: AtomicU64 = AtomicU64::new(0);
+
+fn main(argument: usize) {
     // The mark bits `decide` uses are `abi::dma::quality`.
     const _: () = assert!(abi::dma::quality::CONFINED == 1);
     const _: () = assert!(abi::dma::quality::WEAKER == 2);
     const _: () = assert!(abi::dma::quality::TRUSTED == 4);
     slots::reserve(CONTROL);
     slots::reserve(CLIENTS);
+    let asked = nacre_blk::driver::parse(argument as u64);
+    if asked.function_given {
+        slots::reserve(FUNCTION);
+        slots::reserve(SERVING);
+        GIVEN.store(1, Relaxed);
+    }
+    if asked.instance != 0 {
+        println!("block: instance {}", asked.instance);
+    }
     match scan() {
         Ok(()) => println!("block: stopped"),
         Err(what) => println!("block: {what}"),
@@ -95,7 +112,14 @@ fn bring(index: usize, address: u32, mark: Mark) -> Result<(), &'static str> {
         return Err("virtio-blk has no device configuration in a BAR");
     }
 
-    let (function, claimed) = pci_claim(CONTROL, address).map_err(|_| "virtio-blk could not be claimed")?;
+    // A function the supervisor claimed is not claimed again: this program's
+    // end must not spend it. Its mark is what `DMA_INFO` says of it.
+    let (function, claimed) = if GIVEN.load(Relaxed) != 0 {
+        let (mark, _, _) = dma_info(FUNCTION).map_err(|_| "virtio-blk was not given a function")?;
+        (FUNCTION, mark)
+    } else {
+        pci_claim(CONTROL, address).map_err(|_| "virtio-blk could not be claimed")?
+    };
     let common_at = map_bar(index, common.bar)?;
     let common_regs = add(common_at, common.offset).ok_or("virtio-blk common configuration is out of its BAR")?;
     let mut regs = Mmio { base: common_regs };
@@ -282,6 +306,9 @@ fn bring(index: usize, address: u32, mark: Mark) -> Result<(), &'static str> {
         .map_err(|_| "virtio-blk could not name its range")?;
     let origin = range_info(root).map_err(|_| "virtio-blk could not read its range")?.origin;
     println!("block: serving");
+    if GIVEN.load(Relaxed) != 0 {
+        let _ = user::signal(SERVING);
+    }
     let logical = info.logical;
     let mut device = Virtio { regs, notify: notify_regs, layout, size, posted, logical };
     let buffers = Buffers { space, at: CLIENT_AT, iova: CLIENT_IOVA };

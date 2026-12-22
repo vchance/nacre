@@ -1,0 +1,669 @@
+//! The root task's supervision of the storage pair, the driver (`block` or
+//! `nvme`) and the file service on top of it (`docs/design-restart.md` stages
+//! R3 and R5, `docs/restart-r5.md`). Everything of it is here, so that the
+//! network's supervision (N6) can sit beside it in `root.rs`.
+//!
+//! The root task holds, across a restart of the driver: the function (claimed
+//! by this program, so that the driver's end does not spend it), the driver's
+//! endpoint with `RECEIVE` (callers queue during the gap), the files endpoint,
+//! the partition's extent, and the write gate's latch. A driver's restart is
+//! the files service's cascade: `files` is ended first, the driver's budget is
+//! destroyed (DMA space, windows, BAR, message interrupt go with it), the
+//! function is checked to be detached, and the new instance gets a fresh budget,
+//! the function and a fresh range, and resets the device before it attaches a
+//! DMA space. A files instance does not survive a driver's restart.
+
+use abi::boot::CONTROL_SLOT;
+use nacre_blk::{answer, driver, info_flag, op};
+use nacre_supervise::{Action, FILES_MAX_INSTANCE, Latch, Spec, Supervisor, kills};
+use user::boot::Boot;
+use user::rights::{ALL, CONTROL, GRANT, READ, RECEIVE, SEND, SIGNAL};
+use user::spawn::{DEEP_STACK_PAGES, Give};
+use user::{
+    BUDGET, Message, call, clock, create_notification, delete, derive, destroy, domain_end, domain_info, println,
+    revoke, wait_until,
+};
+
+use super::{FILES_GRANT, FILES_PAGES, PAGES, VIRTIO_PATIENCE, give, sleep_until, start, start_on_kept};
+
+/// What wakes the supervisor: bits of one notification.
+mod ev {
+    /// The file service's domain ended (`DOMAIN_NOTIFY`, `docs/design-restart.md` 4).
+    pub const FILES_ENDED: u64 = 1;
+    /// A files instance says it serves.
+    pub const SERVING: u64 = 2;
+    /// The client ended.
+    pub const CLIENT_ENDED: u64 = 4;
+    /// The restart-test client asks for the service to be ended.
+    pub const KILL: u64 = 8;
+    /// The driver's domain ended.
+    pub const DRIVER_ENDED: u64 = 16;
+    /// A driver instance says it serves.
+    pub const DRIVER_READY: u64 = 32;
+}
+
+/// How long a new driver instance may take to say it serves: bring-up of an
+/// NVMe controller and its partition-table guard, on an emulator.
+const DRIVER_PATIENCE: u64 = 2 * VIRTIO_PATIENCE;
+
+/// The most instances of the driver in a boot (the policy gives up long before).
+const DRIVER_MAX_INSTANCE: u32 = 0xfffe;
+/// The number of the one start that only shuts the drive down.
+const SHUTDOWN_INSTANCE: u32 = 0xffff;
+
+/// The driver's function slot and ready slot (`block.rs`, `nvme.rs`).
+const DRIVER_FUNCTION: u64 = 2;
+const DRIVER_SERVING: u64 = 3;
+
+/// One running instance of the driver. Its budget is kept (with `DESTROY`):
+/// destroying it, after the domain has ended, takes the DMA space, the
+/// windows, the BAR mapping and the message interrupt.
+pub struct Driver {
+    pub domain: u64,
+    pub budget: u64,
+    pub instance: u32,
+}
+
+/// The driver's function, claimed by this program for the boot: the device
+/// object outlives any one instance, and no instance claims it again.
+/// `None` when there is none to claim; the driver then claims for itself and
+/// cannot be restarted (its end spends the function).
+pub fn claim_function(nvme: bool) -> Option<u64> {
+    use abi::dma::quality::{CONFINED, TRUSTED};
+    let mut index = 0;
+    while let Ok(Some(function)) = user::pci_info(CONTROL_SLOT as u64, index, 0) {
+        let chosen = if nvme {
+            function.class == 0x01_0802
+        } else {
+            match nacre_blk::decide(function.vendor, function.device, function.quality) {
+                nacre_blk::BeforeClaim::Refuse(nacre_blk::Refuse::NotBlock) => false,
+                nacre_blk::BeforeClaim::Refuse(_) => return None,
+                nacre_blk::BeforeClaim::Proceed(_) => true,
+            }
+        };
+        if chosen {
+            if function.quality & TRUSTED != 0 || function.quality & CONFINED == 0 {
+                return None;
+            }
+            return user::pci_claim(CONTROL_SLOT as u64, function.address).ok().map(|(slot, _)| slot);
+        }
+        index += 1;
+    }
+    None
+}
+
+/// Starts instance `instance` of the driver. `function` is given in its slot
+/// if there is one, `ready` is the notification it signals (badge
+/// `DRIVER_READY`) once it serves. `read_only` is the gate's latch.
+pub fn start_driver(
+    boot: &Boot,
+    nvme: bool,
+    driver_ep: u64,
+    function: Option<u64>,
+    ready: Option<u64>,
+    instance: u32,
+    read_only: bool,
+    mode: u64,
+) -> Option<Driver> {
+    let name = if nvme { "nvme" } else { "block" };
+    let mut gives = [give(CONTROL_SLOT as u64, 0, CONTROL, 0); 4];
+    let mut count = 1;
+    if mode != driver::SHUTDOWN_ONLY {
+        gives[count] = give(driver_ep, 1, RECEIVE, 0);
+        count += 1;
+    }
+    if let Some(function) = function {
+        gives[count] = give(function, DRIVER_FUNCTION, CONTROL, 0);
+        count += 1;
+        if let Some(ready) = ready {
+            gives[count] = give(ready, DRIVER_SERVING, SIGNAL, ev::DRIVER_READY);
+            count += 1;
+        }
+    }
+    let argument = driver::argument(mode, instance, read_only, function.is_some());
+    let (domain, budget) =
+        start_on_kept(boot, name, argument, &gives[..count], PAGES, DEEP_STACK_PAGES, &mut |_| {})?;
+    Some(Driver { domain, budget, instance })
+}
+
+/// Steps 3 to 5 of a driver's restart for an instance that has ended: its
+/// budget is destroyed (the DMA space is emptied window by window, the device
+/// detached with bus mastering off, then the tables freed: the kernel's order,
+/// `docs/iommu.md` 11.4), and the function is looked at. `false` when the
+/// space did not go (a broken space leaks and refuses): the function is not to
+/// be attached again this boot.
+fn reap_driver(dead: Driver, function: Option<u64>) -> bool {
+    let _ = destroy(dead.budget);
+    let mut clean = true;
+    if let Some(function) = function {
+        match user::dma_info(function) {
+            Ok((mark, faults, windows)) => {
+                let attached = mark & abi::dma::quality::ATTACHED != 0;
+                println!(
+                    "root: driver instance {} reaped: the function is {}, {windows} windows, {faults} IOMMU faults on it",
+                    dead.instance,
+                    if attached { "STILL ATTACHED" } else { "detached" }
+                );
+                clean = !attached && windows == 0;
+            }
+            Err(_) => {
+                println!("root: driver instance {} reaped: the function cannot be looked at", dead.instance);
+                clean = false;
+            }
+        }
+    }
+    for slot in [dead.budget, dead.domain] {
+        let _ = delete(slot);
+    }
+    clean
+}
+
+/// One running instance of the supervised file service. Everything the
+/// supervisor needs to end it for good: its budget (kept, with `DESTROY`) and
+/// the nodes its endpoint and driver capabilities hang from
+/// (`docs/design-restart.md` 6.2).
+pub struct FilesInstance {
+    domain: u64,
+    budget: u64,
+    node: u64,
+    /// The driver capability's node: revoking it takes the instance's copy
+    /// back, so a dead instance holds nothing of the driver.
+    driver_node: u64,
+    instance: u32,
+}
+
+/// Starts instance `instance` of the file service on the partition's range,
+/// through the driver. Its endpoint capability is derived from a node of its
+/// own, which derives from the endpoint the root task keeps with `RECEIVE`;
+/// the driver capability likewise, badged with `nacre_blk::client_badge`.
+fn start_files_instance(
+    boot: &Boot,
+    files_ep: u64,
+    driver_ep: u64,
+    range: u64,
+    events: u64,
+    instance: u32,
+) -> Option<FilesInstance> {
+    use user::files::wiring;
+    let node = derive(files_ep, ALL, 0).ok()?;
+    let Ok(driver_node) = derive(driver_ep, SEND | GRANT, nacre_blk::client_badge(instance)) else {
+        let _ = delete(node);
+        return None;
+    };
+    let gives = [
+        give(node, wiring::SERVICE, ALL, 0),
+        give(driver_node, 2, SEND | GRANT, 0),
+        give(range, 3, READ, 0),
+        give(events, wiring::SERVING, SIGNAL, ev::SERVING),
+    ];
+    let argument = wiring::argument(wiring::ROLE_DISK_RANGE, instance);
+    let Some((domain, budget)) =
+        start_on_kept(boot, "files", argument, &gives, FILES_PAGES, DEEP_STACK_PAGES, &mut |_| {})
+    else {
+        let _ = delete(node);
+        let _ = delete(driver_node);
+        return None;
+    };
+    let running = FilesInstance { domain, budget, node, driver_node, instance };
+    if user::domain_notify(domain, events, ev::FILES_ENDED).is_err() {
+        println!("root: could not ask to be told of the end of the file service");
+        end_and_reap(running, Some(driver_ep));
+        return None;
+    }
+    Some(running)
+}
+
+/// A call to the driver's endpoint badged as the supervisor, for `RELEASE`
+/// and `SHUTDOWN`: `true` when the driver answered `OK`.
+fn supervisor_call(driver_ep: u64, label: u32, words: [u64; 4]) -> bool {
+    let Ok(sender) = derive(driver_ep, SEND, nacre_blk::SHUTDOWN_BADGE) else {
+        return false;
+    };
+    let answer = call(sender, &Message::new(label, words), 0, clock().saturating_add(nacre_blk::DRIVER_CALL_WAIT_NS));
+    let _ = delete(sender);
+    matches!(answer, Ok(a) if a.label == answer::OK)
+}
+
+/// Ends the driver's session of the client `badge` if it holds one, so that
+/// the successor may open its own. The driver finishes any request of the dead
+/// client first: it serves one at a time.
+fn release_session(driver_ep: u64, badge: u64) -> bool {
+    supervisor_call(driver_ep, op::RELEASE, [badge, 0, 0, 0])
+}
+
+/// Steps 3 and 4 of a restart, for an instance that has ended. With the driver
+/// alive (`driver_ep`): its session is released first, which also means no
+/// request of the dead instance is in flight, then its budget is destroyed (its
+/// buffer goes from the driver's DMA space), then its nodes are revoked, which
+/// takes everything the instance derived with them (session and grant
+/// capabilities of clients). The file service owns no DMA space of its own.
+fn reap_files_instance(dead: FilesInstance, driver_ep: Option<u64>) {
+    if let Some(driver_ep) = driver_ep
+        && !release_session(driver_ep, nacre_blk::client_badge(dead.instance))
+    {
+        println!("root: the driver did not answer before the dead file service's budget was destroyed");
+    }
+    let _ = destroy(dead.budget);
+    let _ = revoke(dead.node);
+    let _ = revoke(dead.driver_node);
+    for slot in [dead.node, dead.driver_node, dead.budget, dead.domain] {
+        let _ = delete(slot);
+    }
+}
+
+/// Ends an instance that may be running, waits (bounded) for the end, and
+/// reaps it. For the paths that give up.
+fn end_and_reap(instance: FilesInstance, driver_ep: Option<u64>) {
+    let _ = domain_end(instance.domain);
+    let until = clock().saturating_add(10_000_000_000);
+    while domain_info(instance.domain).is_ok_and(|info| info.state != abi::domain::state::ENDED) && clock() < until {
+        sleep_until(clock().saturating_add(1_000_000));
+    }
+    reap_files_instance(instance, driver_ep);
+}
+
+fn ended(domain: u64) -> bool {
+    domain_info(domain).is_ok_and(|info| info.state == abi::domain::state::ENDED)
+}
+
+/// What the driver says of itself: the four words of `INFO`.
+fn driver_info(driver_ep: u64) -> Option<[u64; 4]> {
+    let answer = call(driver_ep, &Message::new(op::INFO, [0; 4]), 0, clock().saturating_add(nacre_blk::DRIVER_CALL_WAIT_NS)).ok()?;
+    (answer.label == answer::OK).then_some(answer.words)
+}
+
+/// A partition's extent as the first driver instance gave it, kept so that a
+/// new instance can be asked for the same blocks.
+#[derive(Clone, Copy)]
+struct Extent {
+    start: u64,
+    blocks: u64,
+    write: bool,
+}
+
+/// A range of `extent` from the driver's current instance. A write range that
+/// the instance refuses (its gate is withdrawn, or the table changed) is asked
+/// again read-only when `fall_back`; the file service then serves read-only.
+fn fresh_range(driver_ep: u64, extent: Extent, fall_back: bool) -> Result<u64, &'static str> {
+    let mut write = extent.write;
+    loop {
+        let message = Message::new(op::RANGE, [extent.start, extent.blocks, u64::from(write), 0]);
+        match call(driver_ep, &message, 1, clock().saturating_add(nacre_blk::DRIVER_CALL_WAIT_NS)) {
+            Ok(a) if a.label == answer::OK && a.slots[0] != user::NO_SLOT => return Ok(u64::from(a.slots[0])),
+            Ok(a) if a.label == answer::READ_ONLY && write && fall_back => {
+                println!("root: the new driver instance gives no writable range: the partition is served read-only");
+                write = false;
+            }
+            _ => return Err("the new driver instance gave no range"),
+        }
+    }
+}
+
+/// Everything the supervisor holds beyond the policy.
+struct State<'a> {
+    boot: &'a Boot,
+    nvme: bool,
+    files_ep: u64,
+    driver_ep: u64,
+    function: Option<u64>,
+    events: u64,
+    extent: Extent,
+    /// The range slot given to the current files instance.
+    range: u64,
+    latch: Latch,
+    driver: Option<Driver>,
+    files: Option<FilesInstance>,
+    client: Option<u64>,
+}
+
+/// How the supervised run ended.
+pub struct Outcome {
+    /// The driver instance that is running, if any (the caller shuts it down).
+    pub driver: Option<Driver>,
+    /// The partition's range from the last instance, for the caller to delete.
+    pub range: u64,
+}
+
+/// The file service on the data partition, through the driver, supervised while
+/// its client runs: the second reader, or with the `restart-test` kernel (the
+/// boot options file names `kill-seed`) a client that has the service, or the
+/// driver, ended among its commits. A death restarts what died as instance 2,
+/// 3, and so on, by `nacre_supervise`'s policy; a driver's death restarts the
+/// file service with it. Whatever happens, the file service and the client are
+/// ended and reaped before this returns; the driver is handed back running.
+pub fn run(
+    boot: &Boot,
+    nvme: bool,
+    files_ep: u64,
+    grants: u64,
+    driver_ep: u64,
+    function: Option<u64>,
+    first: Driver,
+    range: u64,
+) -> (Result<(), &'static str>, Outcome) {
+    let events = match create_notification(BUDGET) {
+        Ok(events) => events,
+        Err(_) => return (Err("could not make a notification"), Outcome { driver: Some(first), range }),
+    };
+    let mut st = State {
+        boot,
+        nvme,
+        files_ep,
+        driver_ep,
+        function,
+        events,
+        extent: Extent { start: 0, blocks: 0, write: false },
+        range,
+        latch: Latch::new(),
+        driver: Some(first),
+        files: None,
+        client: None,
+    };
+    let result = supervise(&mut st, grants);
+    if let Some(client) = st.client.take() {
+        let _ = domain_end(client);
+        let _ = delete(client);
+    }
+    let alive = st.driver.as_ref().map(|d| d.domain);
+    if let Some(running) = st.files.take() {
+        end_and_reap(running, alive.map(|_| driver_ep));
+    }
+    let _ = delete(st.events);
+    (result, Outcome { driver: st.driver.take(), range: st.range })
+}
+
+/// Waits for the instance of the driver in `st` to say it serves, or end.
+fn wait_serving(st: &State<'_>) -> bool {
+    let give_up = clock().saturating_add(DRIVER_PATIENCE);
+    let Some(driver) = st.driver.as_ref() else { return false };
+    loop {
+        let bits = match wait_until(st.events, ev::DRIVER_READY | ev::DRIVER_ENDED, give_up) {
+            Ok(bits) => bits,
+            Err(_) => return false,
+        };
+        if bits & ev::DRIVER_READY != 0 {
+            return true;
+        }
+        // A bit left by an instance that was reaped earlier proves nothing.
+        if ended(driver.domain) {
+            return false;
+        }
+    }
+}
+
+fn supervise(st: &mut State<'_>, grants: u64) -> Result<(), &'static str> {
+    use user::files::wiring;
+    let (boot, events, files_ep, driver_ep) = (st.boot, st.events, st.files_ep, st.driver_ep);
+    // The first start's range client (`bound`) and the storage manager held the
+    // driver's session under the badge every client held then. The file service
+    // is a client of its own badge: the old session is let go.
+    if !release_session(driver_ep, nacre_blk::CLIENT_BADGE) {
+        println!("root: the driver did not release the first start's session");
+    }
+    let info = user::range_info(st.range).map_err(|_| "could not look at the partition's range")?;
+    st.extent = Extent { start: info.start, blocks: info.blocks, write: info.write };
+    // Whether the first instance takes writes: a refusal is sticky for the boot.
+    if let Some(words) = driver_info(driver_ep) {
+        st.latch.observe(words[3] & info_flag::WRITES_REFUSED != 0);
+    }
+    let driver_domain = st.driver.as_ref().map(|d| d.domain).ok_or("no driver")?;
+    user::domain_notify(driver_domain, events, ev::DRIVER_ENDED).map_err(|_| "could not ask to be told of the driver's end")?;
+    // Both drivers' pair: `files` depends on the driver, which is service 0.
+    let specs = [
+        Spec { max_instance: DRIVER_MAX_INSTANCE, depends_on: 0 },
+        Spec { max_instance: FILES_MAX_INSTANCE, depends_on: 1 },
+    ];
+    let mut policy = Supervisor::<2>::new_firsts(specs, [0, 1]).ok_or("no supervisor")?;
+    st.files = Some(
+        start_files_instance(boot, files_ep, driver_ep, st.range, events, 1).ok_or("the file service did not start again")?,
+    );
+    let options = match kills::parse_options(boot.image("options")) {
+        Ok(options) => options,
+        Err(why) => {
+            println!("root: WRONG, the boot options for the restart test: {why}");
+            return Err("bad restart-test options");
+        }
+    };
+    let grant = give(grants, wiring::SERVICE, SEND | GRANT, FILES_GRANT);
+    let (argument, caps): (u64, &[Give]) = match options {
+        None => (wiring::ROLE_REREAD as u64, &[grant]),
+        Some(o) if o.stale => (wiring::client_argument(wiring::ROLE_STALE, 1, o.seed), &[grant, give(events, wiring::KILL, SIGNAL, ev::KILL)]),
+        Some(o) => (wiring::client_argument(wiring::ROLE_RESTART, if o.giveup { kills::MOST_KILLS + 1 } else { o.kills }, o.seed), &[grant, give(events, wiring::KILL, SIGNAL, ev::KILL)]),
+    };
+    let client = start(boot, "files", argument, caps, PAGES).ok_or("the second reader did not start")?;
+    st.client = Some(client);
+    user::domain_notify(client, events, ev::CLIENT_ENDED).map_err(|_| "could not ask to be told of the client's end")?;
+    let give_up = clock().saturating_add(10 * VIRTIO_PATIENCE);
+    let (mut restarts, mut driver_restarts, mut given_up, mut kill_number) = (0u32, 0u32, false, 0u32);
+    let seed = options.map_or(0, |o| o.seed);
+    let kill_driver = options.is_some_and(|o| o.driver);
+    // A files instance owed by a cascade, waiting for the driver to serve.
+    let mut owed: Option<u32> = None;
+    loop {
+        let bits = wait_until(events, 0, give_up).map_err(|_| "the second reader did not end")?;
+        if bits & ev::SERVING != 0 {
+            policy.ready(1, clock());
+        }
+        if bits & ev::KILL != 0 {
+            // Not at once: the client commits meanwhile, so that where the end
+            // lands among its requests differs from kill to kill.
+            kill_number += 1;
+            sleep_until(clock().saturating_add(kills::delay_us(seed, kill_number) * 1000));
+            if kill_driver {
+                if let Some(running) = &st.driver {
+                    let _ = domain_end(running.domain);
+                    println!("root: ended the storage driver, as the test asked");
+                }
+            } else if let Some(running) = &st.files {
+                let _ = domain_end(running.domain);
+                println!("root: ended the file service, as the test asked");
+            }
+        }
+        let driver_dead = st.driver.as_ref().is_some_and(|d| ended(d.domain));
+        let files_dead = st.files.as_ref().is_some_and(|f| ended(f.domain));
+        if driver_dead {
+            // The driver first, whether or not `files` has noticed: it is the
+            // cause, and `files` restarts with it (uncounted).
+            driver_died(st, &mut policy, &mut owed, &mut restarts, &mut driver_restarts, &mut given_up);
+        } else if files_dead {
+            files_died(st, &mut policy, &mut restarts, &mut given_up);
+        }
+        if bits & ev::CLIENT_ENDED != 0 {
+            break;
+        }
+    }
+    if restarts != 0 {
+        println!("root: the file service was restarted {restarts} times");
+    }
+    if driver_restarts != 0 {
+        println!("root: the storage driver was restarted {driver_restarts} times");
+    }
+    if given_up {
+        return Err("the file service was given up on");
+    }
+    Ok(())
+}
+
+/// The file service died of itself, the driver is fine.
+fn files_died(st: &mut State<'_>, policy: &mut Supervisor<2>, restarts: &mut u32, given_up: &mut bool) {
+    let Some(dead) = st.files.take() else { return };
+    let how = domain_info(dead.domain).map(|info| info.how).unwrap_or(0);
+    reap_files_instance(dead, Some(st.driver_ep));
+    let mut action = policy.died(1, clock())[1];
+    loop {
+        match action {
+            Action::Restart { instance, not_before_ns, .. } => {
+                sleep_until(not_before_ns);
+                st.files = start_files_instance(st.boot, st.files_ep, st.driver_ep, st.range, st.events, instance);
+                policy.started(1);
+                if st.files.is_some() {
+                    *restarts += 1;
+                    println!("root: files restarted (instance {instance}, after an end of kind {how})");
+                    break;
+                }
+                // It did not start: that is a death of that instance, to the policy.
+                action = policy.died(1, clock())[1];
+            }
+            Action::GiveUp(why) => {
+                println!("root: files given up after {restarts} restarts ({why:?})");
+                *given_up = true;
+                // The endpoint closes with its last `RECEIVE`: every client's call is `GONE`.
+                let _ = delete(st.files_ep);
+                break;
+            }
+            Action::None => break,
+        }
+    }
+}
+
+/// The driver died: the file service is ended with it, the driver's budget is
+/// destroyed and its function checked, and the policy says what comes next.
+fn driver_died(
+    st: &mut State<'_>,
+    policy: &mut Supervisor<2>,
+    owed: &mut Option<u32>,
+    restarts: &mut u32,
+    driver_restarts: &mut u32,
+    given_up: &mut bool,
+) {
+    let Some(dead) = st.driver.take() else { return };
+    let how = domain_info(dead.domain).map(|info| info.how).unwrap_or(0);
+    println!("root: the storage driver (instance {}) ended (kind {how})", dead.instance);
+    // A capability of the old file service to the driver, kept to see that it
+    // answers nothing once the driver is back (the stale-capability check).
+    let mut probe = st.files.as_ref().and_then(|f| derive(f.driver_node, SEND, 0).ok());
+    if let Some(running) = st.files.take() {
+        // No release: the driver it would be sent to is gone.
+        end_and_reap(running, None);
+    }
+    let function_clean = reap_driver(dead, st.function);
+    let mut plan = policy.died(0, clock());
+    loop {
+        match plan[0] {
+            Action::Restart { instance, not_before_ns, .. } if function_clean => {
+                if let Action::Restart { instance: owed_instance, .. } = plan[1] {
+                    *owed = Some(owed_instance);
+                }
+                sleep_until(not_before_ns);
+                st.driver = start_driver(st.boot, st.nvme, st.driver_ep, st.function, Some(st.events), instance, st.latch.is_set(), driver::SERVE);
+                policy.started(0);
+                let Some(running) = st.driver.as_ref() else {
+                    println!("root: the storage driver did not start (instance {instance})");
+                    plan = policy.died(0, clock());
+                    continue;
+                };
+                let _ = user::domain_notify(running.domain, st.events, ev::DRIVER_ENDED);
+                if !wait_serving(st) {
+                    println!("root: the storage driver (instance {instance}) did not serve");
+                    if let Some(running) = st.driver.take() {
+                        let _ = domain_end(running.domain);
+                        let until = clock().saturating_add(10_000_000_000);
+                        while !ended(running.domain) && clock() < until {
+                            sleep_until(clock().saturating_add(1_000_000));
+                        }
+                        let _ = reap_driver(running, st.function);
+                    }
+                    plan = policy.died(0, clock());
+                    continue;
+                }
+                *driver_restarts += 1;
+                policy.ready(0, clock());
+                println!("root: driver restarted (instance {instance})");
+                if let Some(words) = driver_info(st.driver_ep) {
+                    let before = st.latch.is_set();
+                    st.latch.observe(words[3] & info_flag::WRITES_REFUSED != 0);
+                    if st.latch.is_set() && !before {
+                        println!("root: the driver takes no writes now: read-only for the rest of the boot");
+                    }
+                }
+                // A range from the new instance: the old one went with the old budget.
+                let _ = delete(st.range);
+                match fresh_range(st.driver_ep, st.extent, st.latch.is_set()) {
+                    Ok(range) => st.range = range,
+                    Err(why) => {
+                        println!("root: {why}");
+                        // Nothing for the file service to run on: the pair is
+                        // given up, and its clients get `GONE`.
+                        *given_up = true;
+                        let _ = delete(st.files_ep);
+                        return;
+                    }
+                }
+                if let Some(probe) = probe.take() {
+                    stale_check(probe);
+                }
+                if let Some(instance) = owed.take() {
+                    st.files = start_files_instance(st.boot, st.files_ep, st.driver_ep, st.range, st.events, instance);
+                    policy.started(1);
+                    if st.files.is_some() {
+                        *restarts += 1;
+                        println!("root: files restarted (instance {instance}, after the storage driver's end)");
+                    } else {
+                        let again = policy.died(1, clock());
+                        if let Action::GiveUp(why) = again[1] {
+                            println!("root: files given up after {restarts} restarts ({why:?})");
+                            *given_up = true;
+                            let _ = delete(st.files_ep);
+                        }
+                    }
+                }
+                return;
+            }
+            Action::Restart { .. } => {
+                println!("root: the driver's DMA space did not go: the function is not attached again this boot");
+                give_up_driver(st, given_up, false);
+                return;
+            }
+            Action::GiveUp(why) => {
+                println!("root: the storage driver given up after {driver_restarts} restarts ({why:?})");
+                give_up_driver(st, given_up, function_clean);
+                return;
+            }
+            Action::None => return,
+        }
+    }
+}
+
+/// A capability of a dead instance answers nothing: not `OK`, not the new
+/// instance's answer.
+fn stale_check(probe: u64) {
+    let answer = call(probe, &Message::new(op::INFO, [0; 4]), 0, clock().saturating_add(5_000_000_000));
+    match answer {
+        Err(error) => println!("root: stale driver capability of the dead file service: refused ({error:?})"),
+        Ok(a) => println!("root: WRONG, a stale driver capability of the dead file service was answered ({})", a.label),
+    }
+    let _ = delete(probe);
+}
+
+/// The pair is given up. The file service's endpoint closes, so every client's
+/// call is `GONE`. An NVMe driver is started once more, with no clients, only
+/// to flush and shut the drive down (`docs/design-restart.md` decision 6), if
+/// its function is intact.
+fn give_up_driver(st: &mut State<'_>, given_up: &mut bool, shutdown_start: bool) {
+    *given_up = true;
+    let _ = delete(st.files_ep);
+    if !(st.nvme && shutdown_start) {
+        if st.nvme {
+            println!("root: the NVMe drive is NOT shut down: its function is not safe to start a driver on");
+        }
+        let _ = delete(st.driver_ep);
+        return;
+    }
+    println!("root: starting the NVMe driver once more, to flush and shut the drive down");
+    let Some(last) = start_driver(st.boot, true, st.driver_ep, st.function, None, SHUTDOWN_INSTANCE, true, driver::SHUTDOWN_ONLY) else {
+        println!("root: the NVMe driver for the shutdown did not start: the drive is NOT shut down");
+        let _ = delete(st.driver_ep);
+        return;
+    };
+    let until = clock().saturating_add(DRIVER_PATIENCE);
+    while !ended(last.domain) && clock() < until {
+        sleep_until(clock().saturating_add(10_000_000));
+    }
+    if !ended(last.domain) {
+        println!("root: the NVMe driver for the shutdown did not end in time: stopping it; the drive may NOT be shut down");
+        let _ = domain_end(last.domain);
+        sleep_until(clock().saturating_add(100_000_000));
+    }
+    let _ = reap_driver(last, st.function);
+    let _ = delete(st.driver_ep);
+}

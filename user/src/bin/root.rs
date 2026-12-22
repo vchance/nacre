@@ -45,6 +45,10 @@ const THREADS_SHARE: u64 = 200_000;
 
 user::program!(main);
 
+/// The supervision of the storage pair (the driver and the file service).
+#[path = "root/supervise_storage.rs"]
+mod supervise_storage;
+
 const fn give(from: u64, to: u64, rights: u64, badge: u64) -> Give {
     Give {
         from,
@@ -1014,18 +1018,18 @@ fn virtio_steps(boot: &Boot, asked: &mut Option<u64>) -> Result<(), &'static str
     // (docs/design-nvme.md). The EFI partition of such a disk is another
     // system's: it is handed out read-only and nothing updates it.
     let nvme = !boot.image("nvme").is_empty() && nvme_there();
-    let name = if nvme { "nvme" } else { "block" };
     let driver_ep = create_endpoint(BUDGET).map_err(|_| "virtio-blk could not make an endpoint")?;
     let client_ep = create_endpoint(BUDGET).map_err(|_| "could not make a client endpoint")?;
     let files_ep = create_endpoint(BUDGET).map_err(|_| "could not make a files endpoint")?;
-    let driver = [
-        give(CONTROL_SLOT as u64, 0, CONTROL, 0),
-        give(driver_ep, 1, RECEIVE, 0),
-    ];
+    // The function is claimed here and kept, so that the end of a driver
+    // instance does not spend it and the next can have it
+    // (`docs/restart-r5.md`).
+    let function = supervise_storage::claim_function(nvme);
     // The NVMe driver's bring-up is deeper than the usual first stack allows
     // with any margin.
-    let block = start_on(boot, name, 0, &driver, PAGES, DEEP_STACK_PAGES, &mut |_| {})
+    let first = supervise_storage::start_driver(boot, nvme, driver_ep, function, None, 0, false, nacre_blk::driver::SERVE)
         .ok_or("the disk driver did not start")?;
+    let mut driver = Some(first);
     if nvme {
         *asked = Some(driver_ep);
     }
@@ -1075,22 +1079,22 @@ fn virtio_steps(boot: &Boot, asked: &mut Option<u64>) -> Result<(), &'static str
         PAGES,
     )
     .ok_or("the data partition client did not start")?;
+    // This program has few slots, and a supervised driver and service keep
+    // several: what is done with is let go as soon as it is.
+    delete(esp_cap).map_err(|_| "virtio-blk could not delete")?;
     if let Some(esp) = esp {
         wait_ended(esp, "the EFI updater did not end")?;
+        delete(esp).map_err(|_| "virtio-blk could not delete")?;
     }
     // A pool the size of a laptop's partition takes the client longer than a
     // test's, in an emulator most of all.
     wait_ended_for(note, "the data partition client did not end", 10 * VIRTIO_PATIENCE)?;
     // The bench's client holds a buffer and a heap: given back now, for the
     // second start of the file service (the other client is small).
-    let note = if bench {
-        delete(note).map_err(|_| "could not release the bench client")?;
-        None
-    } else {
-        Some(note)
-    };
+    delete(note).map_err(|_| "could not release the data partition client")?;
     domain_end(files).map_err(|_| "the file service did not end")?;
     wait_ended(files, "the file service did not end")?;
+    delete(files).map_err(|_| "virtio-blk could not delete")?;
     // Both ranges, while the storage manager is still the driver's client.
     // A disk with no partition of the pool type has none to hand out.
     let range = match take_range(data_cap) {
@@ -1125,7 +1129,7 @@ fn virtio_steps(boot: &Boot, asked: &mut Option<u64>) -> Result<(), &'static str
     wait_ended(bound, "the range client did not end")?;
     // What the first start and its helpers left is not needed again. This
     // program has few slots, and a supervised service keeps several.
-    for held in [files, store, bound, bound_cap, ready, go, client_ep, esp_cap, data_cap].into_iter().chain(esp).chain(note) {
+    for held in [store, bound, bound_cap, ready, go, client_ep, data_cap] {
         delete(held).map_err(|_| "virtio-blk could not delete")?;
     }
     // The pool is already on the partition. This start calls the driver, and
@@ -1138,10 +1142,18 @@ fn virtio_steps(boot: &Boot, asked: &mut Option<u64>) -> Result<(), &'static str
             // The bench's reopen start is not supervised: it measures, and a
             // restart would measure something else (`docs/restart-r3.md`).
             unsupervised_files(boot, files_ep, grants, driver_ep, range, true)?;
+            again = Some(range);
         } else {
-            supervised_files(boot, files_ep, grants, driver_ep, range)?;
+            // The driver is supervised with the file service: a death of
+            // either is restarted, the driver's with `files` after it
+            // (`docs/restart-r5.md`). What is running comes back.
+            let first = driver.take().ok_or("no driver")?;
+            let (result, outcome) =
+                supervise_storage::run(boot, nvme, files_ep, grants, driver_ep, function, first, range);
+            driver = outcome.driver;
+            again = Some(outcome.range);
+            result?;
         }
-        again = Some(range);
     }
     // An NVMe driver that can write ends the way a drive wants to be ended:
     // flushed and shut down, so that power may be removed. It then ends by
@@ -1149,11 +1161,16 @@ fn virtio_steps(boot: &Boot, asked: &mut Option<u64>) -> Result<(), &'static str
     // driver is.
     let shut = nvme && nvme_shutdown(driver_ep).is_ok();
     *asked = None;
+    let driver = driver.ok_or("no driver at the end")?;
     if !shut {
-        domain_end(block).map_err(|_| "virtio-blk did not end")?;
+        domain_end(driver.domain).map_err(|_| "virtio-blk did not end")?;
     }
-    wait_ended(block, "virtio-blk did not end")?;
-    for held in [block, driver_ep, files_ep, grants].into_iter().chain(again)
+    wait_ended(driver.domain, "virtio-blk did not end")?;
+    // The driver's budget goes with it: its DMA space is emptied and the
+    // function it held is detached. The function itself is let go last, which
+    // spends it, as the driver's own end did when it claimed it.
+    let _ = destroy(driver.budget);
+    for held in [driver.domain, driver.budget, driver_ep, files_ep, grants].into_iter().chain(again).chain(function)
     {
         delete(held).map_err(|_| "virtio-blk could not delete")?;
     }
@@ -1190,238 +1207,12 @@ fn unsupervised_files(boot: &Boot, files_ep: u64, grants: u64, driver_ep: u64, r
     Ok(())
 }
 
-/// What wakes the supervisor of the file service: bits of one notification.
-mod ev {
-    /// The service's domain ended (`DOMAIN_NOTIFY`, `docs/design-restart.md` 4).
-    pub const FILES_ENDED: u64 = 1;
-    /// An instance says it serves.
-    pub const SERVING: u64 = 2;
-    /// The client ended.
-    pub const CLIENT_ENDED: u64 = 4;
-    /// The restart-test client asks for the service to be ended.
-    pub const KILL: u64 = 8;
-}
-
-/// One running instance of the supervised file service. Everything the
-/// supervisor needs to end it for good: its budget (kept, with `DESTROY`) and
-/// the nodes its endpoint and driver capabilities hang from
-/// (`docs/design-restart.md` 6.2).
-struct FilesInstance {
-    domain: u64,
-    budget: u64,
-    node: u64,
-    /// The driver capability's node: revoking it takes the instance's copy
-    /// back, so a dead instance holds nothing of the driver.
-    driver_node: u64,
-}
-
-/// Starts instance `instance` of the file service on the partition's range,
-/// through the driver. Its endpoint capability is derived from a node of its
-/// own, which derives from the endpoint the root task keeps with `RECEIVE`;
-/// the driver capability likewise, badged with `nacre_blk::client_badge`.
-fn start_files_instance(
-    boot: &Boot,
-    files_ep: u64,
-    driver_ep: u64,
-    range: u64,
-    events: u64,
-    instance: u32,
-) -> Option<FilesInstance> {
-    use user::files::wiring;
-    let node = derive(files_ep, ALL, 0).ok()?;
-    let Ok(driver_node) = derive(driver_ep, SEND | GRANT, nacre_blk::client_badge(instance)) else {
-        let _ = delete(node);
-        return None;
-    };
-    let gives = [
-        give(node, wiring::SERVICE, ALL, 0),
-        give(driver_node, 2, SEND | GRANT, 0),
-        give(range, 3, READ, 0),
-        give(events, wiring::SERVING, SIGNAL, ev::SERVING),
-    ];
-    let argument = wiring::argument(wiring::ROLE_DISK_RANGE, instance);
-    let Some((domain, budget)) =
-        start_on_kept(boot, "files", argument, &gives, FILES_PAGES, DEEP_STACK_PAGES, &mut |_| {})
-    else {
-        let _ = delete(node);
-        let _ = delete(driver_node);
-        return None;
-    };
-    let running = FilesInstance { domain, budget, node, driver_node };
-    if user::domain_notify(domain, events, ev::FILES_ENDED).is_err() {
-        println!("root: could not ask to be told of the end of the file service");
-        end_and_reap_with(running, driver_ep);
-        return None;
-    }
-    Some(running)
-}
-
-/// Steps 3 and 4 of a restart, for an instance that has ended: the driver
-/// has finished any request of it (one round trip: it serves one at a time),
-/// then its budget is destroyed (its buffer goes from the driver's DMA space),
-/// then its nodes are revoked, which takes everything the instance derived
-/// with them (session and grant capabilities of clients). The files service
-/// owns no DMA space, so there is none to check (step 5, which a driver's
-/// restart needs).
-fn reap_files_instance(dead: FilesInstance, driver_ep: u64) {
-    // A request of the dead instance may be in flight in the driver, into a
-    // buffer its budget pays for. Destroying the budget under it would fault
-    // the transfer; the round trip returns after the driver has finished it.
-    let info = Message::new(nacre_blk::op::INFO, [0; 4]);
-    if call(driver_ep, &info, 0, clock().saturating_add(nacre_blk::DRIVER_CALL_WAIT_NS)).is_err() {
-        println!("root: the driver did not answer before the dead file service's budget was destroyed");
-    }
-    let _ = destroy(dead.budget);
-    let _ = revoke(dead.node);
-    let _ = revoke(dead.driver_node);
-    for slot in [dead.node, dead.driver_node, dead.budget, dead.domain] {
-        let _ = delete(slot);
-    }
-}
-
 /// Waits until `deadline` on a notification nothing signals.
 fn sleep_until(deadline: u64) {
     if let Ok(never) = create_notification(BUDGET) {
         let _ = wait_until(never, u64::MAX, deadline);
         let _ = delete(never);
     }
-}
-
-/// What `supervised_files` holds, so that every way out can end and reap it.
-struct Supervised {
-    events: u64,
-    current: Option<FilesInstance>,
-    client: Option<u64>,
-}
-
-/// The file service on the data partition, through the driver, supervised
-/// while its client runs: the second reader, or with the `restart-test`
-/// kernel (the boot options file names `kill-seed`) a client that has the
-/// service ended among its commits. A death restarts it as instance 2, 3, and
-/// so on, by `nacre_supervise`'s policy. Whatever happens, the service and the
-/// client are ended and reaped before this returns.
-fn supervised_files(boot: &Boot, files_ep: u64, grants: u64, driver_ep: u64, range: u64) -> Result<(), &'static str> {
-    let events = create_notification(BUDGET).map_err(|_| "could not make a notification")?;
-    let mut held = Supervised { events, current: None, client: None };
-    let result = supervise_loop(boot, files_ep, grants, driver_ep, range, &mut held);
-    if let Some(client) = held.client.take() {
-        let _ = domain_end(client);
-        let _ = delete(client);
-    }
-    if let Some(running) = held.current.take() {
-        end_and_reap_with(running, driver_ep);
-    }
-    let _ = delete(held.events);
-    result
-}
-
-/// Ends an instance that may be running, waits (bounded) for the end, and
-/// reaps it. For the paths that give up.
-fn end_and_reap_with(instance: FilesInstance, driver_ep: u64) {
-    let _ = domain_end(instance.domain);
-    let until = clock().saturating_add(10_000_000_000);
-    while domain_info(instance.domain).is_ok_and(|info| info.state != abi::domain::state::ENDED) && clock() < until {
-        sleep_until(clock().saturating_add(1_000_000));
-    }
-    reap_files_instance(instance, driver_ep);
-}
-
-fn supervise_loop(
-    boot: &Boot,
-    files_ep: u64,
-    grants: u64,
-    driver_ep: u64,
-    range: u64,
-    held: &mut Supervised,
-) -> Result<(), &'static str> {
-    use nacre_supervise::{Action, FILES_MAX_INSTANCE, Spec, Supervisor, kills};
-    use user::files::wiring;
-    let events = held.events;
-    // Instance 1 is the one the first start's number 0 is followed by.
-    let spec = Spec { max_instance: FILES_MAX_INSTANCE, depends_on: 0 };
-    let mut policy = Supervisor::<1>::new_at([spec], 1).ok_or("no supervisor")?;
-    held.current = Some(
-        start_files_instance(boot, files_ep, driver_ep, range, events, 1).ok_or("the file service did not start again")?,
-    );
-    let options = match kills::parse_options(boot.image("options")) {
-        Ok(options) => options,
-        Err(why) => {
-            println!("root: WRONG, the boot options for the restart test: {why}");
-            return Err("bad restart-test options");
-        }
-    };
-    let grant = give(grants, wiring::SERVICE, SEND | GRANT, FILES_GRANT);
-    let (argument, caps): (u64, &[Give]) = match options {
-        None => (wiring::ROLE_REREAD as u64, &[grant]),
-        Some(o) if o.stale => (wiring::client_argument(wiring::ROLE_STALE, 1, o.seed), &[grant, give(events, wiring::KILL, SIGNAL, ev::KILL)]),
-        Some(o) => (wiring::client_argument(wiring::ROLE_RESTART, o.kills, o.seed), &[grant, give(events, wiring::KILL, SIGNAL, ev::KILL)]),
-    };
-    let client = start(boot, "files", argument, caps, PAGES).ok_or("the second reader did not start")?;
-    held.client = Some(client);
-    user::domain_notify(client, events, ev::CLIENT_ENDED).map_err(|_| "could not ask to be told of the client's end")?;
-    let give_up = clock().saturating_add(10 * VIRTIO_PATIENCE);
-    let (mut restarts, mut given_up, mut kill_number) = (0u32, false, 0u32);
-    let seed = options.map_or(0, |o| o.seed);
-    loop {
-        let bits = wait_until(events, 0, give_up).map_err(|_| "the second reader did not end")?;
-        if bits & ev::SERVING != 0 {
-            policy.ready(0, clock());
-        }
-        if bits & ev::KILL != 0 {
-            // Not at once: the client commits meanwhile, so that where the end
-            // lands among its requests differs from kill to kill.
-            kill_number += 1;
-            sleep_until(clock().saturating_add(kills::delay_us(seed, kill_number) * 1000));
-            if let Some(running) = &held.current {
-                let _ = domain_end(running.domain);
-                println!("root: ended the file service, as the test asked");
-            }
-        }
-        if bits & ev::FILES_ENDED != 0
-            && let Some(dead) = held.current.take()
-        {
-            let how = domain_info(dead.domain).map(|info| info.how).unwrap_or(0);
-            reap_files_instance(dead, driver_ep);
-            let mut action = policy.died(0, clock())[0];
-            loop {
-                match action {
-                    Action::Restart { instance, not_before_ns, .. } => {
-                        sleep_until(not_before_ns);
-                        held.current = start_files_instance(boot, files_ep, driver_ep, range, events, instance);
-                        policy.started(0);
-                        if held.current.is_some() {
-                            restarts += 1;
-                            println!("root: files restarted (instance {instance}, after an end of kind {how})");
-                            break;
-                        }
-                        // It did not start: that is a death of that instance, to the policy.
-                        action = policy.died(0, clock())[0];
-                    }
-                    Action::GiveUp(why) => {
-                        println!("root: files given up after {restarts} restarts ({why:?})");
-                        given_up = true;
-                        // The endpoint closes with its last `RECEIVE`: every client's call is `GONE`.
-                        let _ = delete(files_ep);
-                        break;
-                    }
-                    Action::None => break,
-                }
-            }
-        }
-        if bits & ev::CLIENT_ENDED != 0 {
-            break;
-        }
-    }
-    if let Some(running) = held.current.take() {
-        end_and_reap_with(running, driver_ep);
-    }
-    if restarts != 0 {
-        println!("root: the file service was restarted {restarts} times");
-    }
-    if given_up {
-        return Err("the file service was given up on");
-    }
-    Ok(())
 }
 
 /// How long `vnet`'s self-test may take, with its own waits.

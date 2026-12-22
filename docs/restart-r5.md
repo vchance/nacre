@@ -1,0 +1,131 @@
+# Restart stage R5: the storage drivers are supervised
+
+Status: **built** (2026-12-22). Stage R5 of `docs/design-restart.md`, on top of
+R3 (`docs/restart-r3.md`). This note says what was built, what the kernel code
+says of the note's unverified items, and where it differs.
+
+## What it does
+
+In the supervised second start (not the first, which may format) the root task
+supervises two services with `nacre_supervise` (`Supervisor::<2>`, new
+`new_firsts`): the driver (`block` or `nvme`, instance 0 is the first start) and
+`files` (depends on the driver). Code: `user/src/bin/root/supervise_storage.rs`
+(its own module, so that N6's network supervision in `root.rs` does not meet it).
+
+* **The root task claims the function** before the first driver starts
+  (`claim_function`), keeps it, and gives the driver a copy in slot 2
+  (`nacre_blk::driver::FUNCTION_GIVEN`). The driver does not `PCI_CLAIM`, so its
+  end does not spend the function. The driver keeps `CONTROL` for `PCI_INFO` and
+  `DEVICE_MEMORY` (the BAR is made by, and goes with, the driver's budget). Taking
+  `CONTROL` away is for the separate supervisor.
+* **A driver's death:** end `files` (the cascade; no `RELEASE`, the driver is
+  gone), `DESTROY` the driver's budget, look at the function with `DMA_INFO`
+  (not `ATTACHED`, no windows; else the pair is given up and the function never
+  attached again), policy, backoff, start the next instance with a fresh budget,
+  wait for its `serving` signal (slot 3), `INFO` (feeds the latch), ask it for a
+  fresh range of the same extent (`RANGE`; the old range died with the old
+  budget), start `files` at its next instance (uncounted). The driver endpoint is
+  kept with `RECEIVE`, so callers queue during the gap.
+* **Prints** (the matrix reads them): `root: ended the storage driver, as the
+  test asked`, `root: driver instance N reaped: the function is detached, 0
+  windows, F IOMMU faults on it`, `root: driver restarted (instance N)`, `root:
+  files restarted (instance K, after the storage driver's end)`, `root: stale
+  driver capability of the dead file service: refused (...)`.
+* **Sessions at the driver** (precondition from R3): `OPEN` of another badge while
+  a session is open is answered `FULL`; only the session's own badge replaces it.
+  New op `RELEASE` (11, words[0] = badge), accepted only on the supervisor's badge
+  (`SHUTDOWN_BADGE`): it ends the session if that badge opened it. Root sends it
+  after a files instance ended and before its budget is destroyed (replaces R3's
+  `INFO` round trip: same ordering, the driver is serial), and for `CLIENT_BADGE`
+  (the first start's storage manager and range client) before instance 1. This is
+  the note's "root revokes, driver treats it as dead", made explicit. Host tests in
+  `nacre-blk` (`open_allowed`, `release_ends`).
+* **Per-instance nodes:** files keeps R3's nodes. The driver's endpoint copy is
+  given directly (it derives nothing from it); the driver capabilities clients
+  hold are the files instance's `client_badge(instance)` node, revoked with the
+  instance. The stale-capability check: before the old files instance is ended,
+  root derives a probe from its driver node, and after the new driver serves, a
+  call through it must fail (`NoCapability`: seen).
+* **Driver argument** (`nacre_blk::driver`): mode (low byte: 0 serve, 2 report, 3
+  zero as before, 4 shutdown-only), `READ_ONLY` (bit 8), `FUNCTION_GIVEN` (bit 9),
+  instance (bits 16..).
+
+## NVMe safety, per instance
+
+* The GPT guard, the serial pin, the window and the gate run in every instance
+  (`bring_up`/`run` are unchanged); the matrix counts the guard line once per
+  instance (`kills + 1`) and the host compares every byte outside the gate.
+* **Sticky read-only:** root keeps a `Latch` (`nacre_supervise::Latch`): after each
+  instance's `INFO`, `WRITES_REFUSED` sets it and it never clears. Later instances
+  get `READ_ONLY`: they withdraw the gate after their own guard ("an argument
+  lowers authority, never raises it"), and root asks for a read-only range if a
+  writable one is refused. The latch also treats a read-only build as "refused",
+  which changes nothing. **Not exercised in the guest** (it needs a table that
+  changes between starts); host-tested latch, code read.
+* **The zero stick** is a kernel of its own and is never supervised.
+* **`files` never formats on a restart** (`ROLE_DISK_RANGE`), and from instance 2
+  sends `FLUSH` before it opens the pool (skipped on a read-only device); the
+  matrix requires the line `files: instance K flushed the device before it opened
+  the pool`. After a crash, anything not covered by a completed `FLUSH` is unknown.
+* **`SHUTDOWN`** keeps its badge rules; root sends it to the unbadged endpoint it
+  keeps, so it reaches whichever instance is current (matrix: exactly one `nvme:
+  shut down: flushed`, after the last `nvme: serving`).
+* **Give-up (decision 6), built:** the policy gives up (6th death in 10 minutes, or
+  a function that did not detach): `files`' endpoint closes (clients get `GONE`);
+  for NVMe with an intact function, the driver is started once with
+  `SHUTDOWN_ONLY` and no clients: it brings the controller up (serial pin, window
+  checks), flushes, shuts down and ends. Line `x86-nvme-restart-giveup`.
+
+## The note's unverified items (section 14), by reading the kernel
+
+1. *A held function can be re-attached and re-armed by another domain:* yes by the
+   code. `dma_attach` refuses only if `held.space` is set; the end of a space's
+   last capability runs `empty_step`, which unmaps windows, detaches (`held.space
+   = None`) and frees tables. `MESSAGE` needs only `claimed`, which stays true
+   while the object is held; the old `Interrupt` object frees with the budget and
+   calls `pci_message_drop`. Seen: three to five restarts per run, both drivers.
+2. *DESTROY order:* windows first (each `drop_window` unmaps and waits for the
+   IOTLB), then `dma_detach`, which clears bus mastering **first**, then clears the
+   context entry and waits for the invalidation, then tables. Safe by
+   `docs/iommu.md` 5: pages are not reused before the invalidation. An unconfirmed
+   unit leaves the space broken with `held.space` still set, which root sees as
+   `ATTACHED`.
+3. *Device state across the restart:* virtio: `reset_first` (already in `block`,
+   waits for status 0) runs before the attach; QEMU runs show 0 IOMMU faults and
+   intact pools after 3 kills per run. NVMe: `disable` (`CC.EN`=0, wait `RDY`=0)
+   runs before the attach and handles a controller left enabled. What a
+   *real* controller does with its volatile cache on `CC.EN`=0 is **not checked**
+   (QEMU only); the design stays "unknown", and files flushes first.
+4. *Lookup of a commit by id:* not touched.
+
+## Harness
+
+`kill-target=driver` (and `giveup`) in the boot options (`kills::parse_options`);
+`restart-test` kernel unchanged for virtio. NVMe: feature `nvme-restart-test` (=
+`nvme-write` + `restart-test`); `restart-test` with `nvme-write` otherwise is a
+`compile_error!`, and the kernel's `build.rs` refuses the feature unless the
+gate's serial starts with `NACRE-QEMU-`. Lines: `x86-virtio-blk-restart` (3
+seeds, then one run with the stale files-session client and a driver kill),
+`x86-nvme-restart`, `x86-nvme-restart-giveup`. All check the pool on the host
+(`nacre-fs check`, churn counter at least the last answered commit), reaped
+function detached, 0 windows, 0 IOMMU faults, one flush line and one refused stale
+capability per kill.
+
+## Divergences and deferred
+
+* **The first start is not supervised** (it may format; a driver death there is
+  the old behaviour). So the **store hop** is not killed: `store` has ended before
+  the supervised phase. A restart in the first start needs the cascade through
+  `store` and a decision about a cut format.
+* The driver's instance numbers are its own (boot instance 0); `new_firsts` was
+  added to R2's crate for that.
+* The driver still receives `CONTROL` (see above); the first instance gets no
+  ready signal (the first start waits on `store`).
+* The partition's extent is read from the range root holds (`RANGE_INFO`), not
+  re-parsed from the GPT: the new instance re-applies its own window checks to
+  the same blocks.
+* `files` sessions are not kept across a driver restart (rewire is R9).
+* `bench` second start stays unsupervised, as in R3.
+* Slots: the root task has 32; finished helper domains are now deleted at once.
+* Not run: the sticky read-only path in the guest; a real controller's cache;
+  the full matrix.

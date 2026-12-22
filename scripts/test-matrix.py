@@ -171,6 +171,10 @@ NVME_KERNELS = {
     # The storage bench (docs/storage-bench.md): the write build's gate with the
     # bench as the client; and the virtio-blk kernel with it.
     "bench": ("nvme-write,storage-bench", NVME_GATE),
+    # The write build that also reads the boot options (`restart-test`,
+    # docs/restart-r5.md): the root task ends the NVMe driver among commits.
+    # Its build refuses a gate that is not the test drive's.
+    "restart": ("nvme-restart-test", NVME_GATE),
     "vbench": ("storage-bench", {}),
 }
 
@@ -837,8 +841,45 @@ def restart_machine(stale=False):
     stick = os.path.join(OUT, name + "-stick.img")
     command = [a.replace(block_file(STICK), stick) for a in machine["command"]]
     assert command != machine["command"]
-    return dict(machine, name=name, command=command, restart=True, stale=stale, runner=run_restart,
+    return dict(machine, name=name, command=command, restart=True, stale=stale, driver=False, runner=run_restart,
                 note="the file service ended and restarted among durable commits")
+
+
+def driver_restart_machine():
+    """`block_machine` on a disk of its own, with the `restart-test` kernel: the
+    root task ends the virtio-blk driver while a client commits, and starts
+    it again, with the file service after it (docs/restart-r5.md). The stick
+    is made by the runner, with the seed and the kills in its options file."""
+    machine = restart_machine()
+    stick = os.path.join(OUT, "x86-virtio-blk-restart-stick.img")
+    command = [a.replace(os.path.join(OUT, "x86-files-restart-stick.img"), stick) for a in machine["command"]]
+    assert command != machine["command"]
+    return dict(machine, name="x86-virtio-blk-restart", command=command, driver=True,
+                note="the block driver ended and restarted, the file service with it, among durable commits")
+
+
+def nvme_restart_machine():
+    """The NVMe write build with the options image: the root task ends the
+    NVMe driver while a client commits (docs/restart-r5.md). Every instance
+    runs the partition-table guard again and the gate stays the same."""
+    stick = os.path.join(OUT, "x86-nvme-restart-stick.img")
+    machine = nvme_machine("x86-nvme-restart", "the NVMe driver ended and restarted among durable commits",
+                           kernel="restart", restart=True, stale=False, driver=True, runner=run_restart)
+    command = [a.replace(nvme_file(STICK, "restart"), stick) for a in machine["command"]]
+    assert command != machine["command"]
+    return dict(machine, command=command)
+
+
+def nvme_giveup_machine():
+    """As `nvme_restart_machine`, with one kill more than the policy allows:
+    the NVMe driver is given up on, and the last start is the one that only
+    flushes the drive and shuts it down (docs/restart-r5.md)."""
+    stick = os.path.join(OUT, "x86-nvme-restart-giveup-stick.img")
+    machine = nvme_machine("x86-nvme-restart-giveup", "the NVMe driver given up on, then one start to shut the drive down",
+                           kernel="restart", restart=True, stale=False, driver=True, runner=run_driver_giveup)
+    command = [a.replace(nvme_file(STICK, "restart"), stick) for a in machine["command"]]
+    assert command != machine["command"]
+    return dict(machine, command=command)
 
 
 def net_machine(service=False):
@@ -1908,6 +1949,13 @@ def run_restart(machine, name, log, timeout):
         mid += len(MID_REQUEST.findall(text))
         if found:
             break
+    if machine.get("driver") and not problems:
+        # A client that keeps its session capability of the file service
+        # across a restart of the driver, and calls through it.
+        seed = (machine["seed"] + RESTART_SWEEP) & 0xffff_ffff
+        text, found = run_restart_once(dict(machine, stale=True), name, log, timeout, seed)
+        texts.append(text)
+        problems += [f"stale, seed {seed}: {p}" for p in found]
     if not stale and not problems and mid == 0:
         problems.append("no kill of the sweep landed among a request: the harness does not reach them")
     return "".join(texts) + f"===== {mid} kills among a request =====\n", problems
@@ -1921,20 +1969,30 @@ def run_restart_once(machine, name, log, timeout, seed):
     stick = os.path.join(OUT, machine["name"] + "-stick.img")
     stale = machine["stale"]
     kills = 1 if stale else machine["kills"]
-    options = f"kill-seed={seed} service-kills={kills}" + (" restart-test=stale" if stale else "")
-    make_stick(in_restart_target(X86_KERNEL), stick, options=(options + "\n").encode())
+    driver = machine.get("driver", False)
+    nvme = machine.get("nvme", False)
+    options = (f"kill-seed={seed} service-kills={kills}" + (" restart-test=stale" if stale else "")
+               + (" kill-target=driver" if driver else ""))
+    kernel = in_nvme_target(X86_KERNEL, "restart") if nvme else in_restart_target(X86_KERNEL)
+    make_stick(kernel, stick, options=(options + "\n").encode())
     command = on_disk(machine, disk)
     make_disk(disk, SMALL)
+    outside = outside_gate(disk, SMALL) if nvme else None
     text = boot_once(command, log, timeout)
     os.remove(stick)
-    problems = check_block(text, 1, reread=False)
+    problems = check_block(text, 1, nvme=nvme, reread=False)
+    if nvme and outside_gate(disk, SMALL) != outside:
+        problems.append("THE DISK CHANGED outside the gate")
     # The pool is opened by the second start and by each instance after it.
     opened = len(re.findall(r"^files: opened a pool of \d+ KiB on the data partition through the driver, ", text, re.MULTILINE))
     if opened != kills + 1:
         problems.append(f"the service opened the pool {opened} times, wanted {kills + 1}")
-    ended = text.count("root: ended the file service, as the test asked")
+    what = "the storage driver" if driver else "the file service"
+    ended = text.count(f"root: ended {what}, as the test asked")
     if ended != kills:
-        problems.append(f"the root task ended the service {ended} times, wanted {kills}")
+        problems.append(f"the root task ended {what} {ended} times, wanted {kills}")
+    if driver:
+        problems += check_driver_restarts(text, kills, nvme, stale)
     problems += [f"missing 'root: files restarted (instance {k}'" for k in range(2, kills + 2)
                  if f"root: files restarted (instance {k}," not in text]
     if "root: the file service was restarted" not in text or f"restarted {kills} times" not in text:
@@ -1964,6 +2022,102 @@ def run_restart_once(machine, name, log, timeout, seed):
     if not problems:
         os.remove(disk)
     return f"===== {kills} service kills, seed {seed} =====\n" + text, problems
+
+
+def run_driver_giveup(machine, name, log, timeout):
+    """The NVMe driver ended once more than the policy restarts: it is given
+    up on, the file service's clients get `GONE`, and the driver is started
+    once more with no clients, to flush the drive and shut it down. Nothing
+    answered durable may be lost, and nothing outside the gate may change."""
+    disk = os.path.join(OUT, name + "-disk.img")
+    stick = os.path.join(OUT, machine["name"] + "-stick.img")
+    options = f"kill-seed={machine['seed']} kill-target=giveup\n"
+    make_stick(in_nvme_target(X86_KERNEL, "restart"), stick, options=options.encode())
+    command = on_disk(machine, disk)
+    make_disk(disk, SMALL)
+    outside = outside_gate(disk, SMALL)
+    text = boot_once(command, log, timeout)
+    os.remove(stick)
+    problems = []
+    if PANIC.search(text):
+        problems.append(f"saw '{PANIC.search(text).group(0)}'")
+    problems += [f"missing '{line}'" for line in (
+        "root: the storage driver given up after 5 restarts (Limit)",
+        "root: starting the NVMe driver once more, to flush and shut the drive down",
+        "nvme: shutdown-only start: flushed, and the drive reports shutdown complete: safe to power off",
+        "all programs done, kernel still running",
+    ) if line not in text]
+    served = len(re.findall(r"^nvme: serving$", text, re.MULTILINE))
+    if served != 6:
+        problems.append(f"the driver served {served} times, wanted 6")
+    # The guard runs in every serving instance; the start that only shuts down
+    # serves nobody and writes nothing, so it does not read the tables.
+    if text.count("nvme: partition table: both GPTs agree") != 6:
+        problems.append("the guard did not run once in each serving instance")
+    if "nvme: shut down: flushed" in text:
+        problems.append("a serving instance was shut down after the give-up")
+    if outside_gate(disk, SMALL) != outside:
+        problems.append("THE DISK CHANGED outside the gate")
+    problems += host_check(disk, 1)
+    top = durable(text)
+    image = disk + ".pool"
+    with open(image, "wb") as f:
+        f.write(pool_partition(disk))
+    cat = subprocess.run([NACRE_FS, "cat", image, "churn"], capture_output=True)
+    os.remove(image)
+    held = struct.unpack("<Q", cat.stdout[:8])[0] if cat.returncode == 0 and len(cat.stdout) >= 8 else None
+    if held is None or held < top:
+        problems.append(f"LOST: the pool's churn is {held} and the client was answered for {top}")
+    if not problems:
+        os.remove(disk)
+    return text, problems
+
+
+def check_driver_restarts(text, kills, nvme, stale):
+    """What a run that ends the storage driver `kills` times must show
+    (docs/restart-r5.md): each instance reaped with its function detached and
+    no IOMMU fault, the file service flushing first and restarting with the
+    driver, an old capability refused, and, for NVMe, the guard and the gate
+    again in every instance and the shutdown at the last."""
+    problems = []
+    driver = "nvme" if nvme else "block"
+    problems += [f"missing 'root: driver restarted (instance {k})'" for k in range(1, kills + 1)
+                 if f"root: driver restarted (instance {k})" not in text]
+    problems += [f"missing 'root: the storage driver (instance {k}) ended'" for k in range(kills)
+                 if f"root: the storage driver (instance {k}) ended" not in text]
+    if f"root: the storage driver was restarted {kills} times" not in text:
+        problems.append(f"missing 'the storage driver was restarted {kills} times'")
+    reaped = re.findall(r"^root: driver instance \d+ reaped: the function is (\w+), (\d+) windows, (\d+) IOMMU faults on it$",
+                        text, re.MULTILINE)
+    if len(reaped) != kills:
+        problems.append(f"{len(reaped)} driver instances reaped, wanted {kills}")
+    problems += [f"a reaped driver left its function {state} with {windows} windows" for state, windows, _ in reaped
+                 if state != "detached" or windows != "0"]
+    problems += [f"IOMMU faults on the function: {faults}" for _, _, faults in reaped if faults != "0"]
+    serving = len(re.findall(rf"^{driver}: serving$", text, re.MULTILINE))
+    if serving != kills + 1:
+        problems.append(f"the driver served {serving} times, wanted {kills + 1}")
+    problems += [f"missing 'files: instance {k} flushed the device before it opened the pool'"
+                 for k in range(2, kills + 2)
+                 if f"files: instance {k} flushed the device before it opened the pool" not in text]
+    problems += [f"missing 'root: files restarted (instance {k}, after the storage driver's end)'"
+                 for k in range(2, kills + 2)
+                 if f"root: files restarted (instance {k}, after the storage driver's end)" not in text]
+    refused = text.count("root: stale driver capability of the dead file service: refused")
+    if refused != kills:
+        problems.append(f"{refused} stale driver capabilities refused, wanted {kills}")
+    if nvme:
+        for line in ("nvme: partition table: both GPTs agree, and the one Nacre partition is the window",
+                     f"nvme: write gate: serial {NVME_SERIAL}"):
+            if text.count(line) != kills + 1:
+                problems.append(f"'{line}' {text.count(line)} times, wanted {kills + 1}")
+        shut = [m.start() for m in re.finditer(r"^nvme: shut down: flushed", text, re.MULTILINE)]
+        last = text.rfind("nvme: serving")
+        if len(shut) != 1 or shut[0] < last:
+            problems.append("the shutdown did not reach the last instance, once, after it served")
+        if "WRITE GATE WITHDRAWN" in text:
+            problems.append("a write gate was withdrawn")
+    return problems
 
 
 def boot_and_kill(command, log, timeout, rng):
@@ -3112,7 +3266,7 @@ def main():
 
     everything = machines()
     shells = [shell_machine(m) for m in everything if m["supported"] and m.get("variants", True)]
-    everything += shells + keyboard_machines(shells) + scale_machines() + [block_machine(), persist_machine(), crash_machine(), restart_machine(), restart_machine(stale=True)] + nvme_machines() + bench_machines() + [net_machine(), net_machine(service=True), net_machine(service="dhcp"), net_machine(service="tcp")]
+    everything += shells + keyboard_machines(shells) + scale_machines() + [block_machine(), persist_machine(), crash_machine(), restart_machine(), restart_machine(stale=True), driver_restart_machine(), nvme_restart_machine(), nvme_giveup_machine()] + nvme_machines() + bench_machines() + [net_machine(), net_machine(service=True), net_machine(service="dhcp"), net_machine(service="tcp")]
     # Apple's hypervisor exists only on a Mac: those machines are macOS-only.
     everything = [m for m in everything if sys.platform == "darwin" or "hvf" not in m["command"]]
     seed = random.randrange(1 << 32) if args.seed is None else args.seed

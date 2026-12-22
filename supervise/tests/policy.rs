@@ -350,13 +350,22 @@ fn options_text() {
     assert_eq!(parse_options(b"trusted-dma=00:10.0\n"), Ok(None));
     assert_eq!(
         parse_options(b"# a comment kill-seed=1\nkill-seed=42 service-kills=5\n"),
-        Ok(Some(Options { seed: 42, kills: 5, stale: false }))
+        Ok(Some(Options { seed: 42, kills: 5, stale: false, driver: false, giveup: false }))
     );
     assert_eq!(
         parse_options(b"trusted-dma=00:10.0 kill-seed=7\r\nrestart-test=stale"),
-        Ok(Some(Options { seed: 7, kills: 3, stale: true }))
+        Ok(Some(Options { seed: 7, kills: 3, stale: true, driver: false, giveup: false }))
     );
     // Not numbers, too many, or a seed past 32 bits: an error that says so, never a guess.
+    assert_eq!(
+        parse_options(b"kill-seed=9 kill-target=driver restart-test=stale"),
+        Ok(Some(Options { seed: 9, kills: 3, stale: true, driver: true, giveup: false }))
+    );
+    assert_eq!(
+        parse_options(b"kill-seed=9 kill-target=giveup"),
+        Ok(Some(Options { seed: 9, kills: 3, stale: false, driver: true, giveup: true }))
+    );
+    assert!(parse_options(b"kill-seed=9 kill-target=net").is_err());
     assert!(parse_options(b"kill-seed=x").is_err());
     assert!(parse_options(b"kill-seed=").is_err());
     assert!(parse_options(b"kill-seed=1 service-kills=6").is_err());
@@ -370,4 +379,48 @@ fn kill_delay_is_bounded_and_varies() {
     let all: Vec<u64> = (0..32).map(|n| kills::delay_us(9, n)).collect();
     assert!(all.iter().all(|&d| d < 12_000));
     assert!(all.iter().any(|&d| d != all[0]));
+}
+
+#[test]
+fn the_storage_pair_starts_at_its_own_instances_and_a_driver_death_cascades() {
+    use nacre_supervise::Latch;
+    // Service 0 is the driver (boot instance 0), service 1 `files` (instance 1
+    // is its second start), which depends on the driver.
+    let specs = [
+        Spec { max_instance: 1000, depends_on: 0 },
+        Spec { max_instance: FILES_MAX_INSTANCE, depends_on: 1 },
+    ];
+    assert!(Supervisor::<2>::new_firsts(specs, [0, FILES_MAX_INSTANCE + 1]).is_none());
+    let mut policy = Supervisor::<2>::new_firsts(specs, [0, 1]).unwrap();
+    assert_eq!(policy.state(0), Some(State::Running { instance: 0, ready_at_ns: None }));
+    assert_eq!(policy.state(1), Some(State::Running { instance: 1, ready_at_ns: None }));
+    let plan = policy.died(0, 5_000);
+    assert_eq!(plan[0], Action::Restart { instance: 1, not_before_ns: 5_000, counted: true });
+    assert_eq!(plan[1], Action::Restart { instance: 2, not_before_ns: 5_000, counted: false });
+    // `files` dying alone does not touch the driver.
+    policy.started(0);
+    policy.started(1);
+    let plan = policy.died(1, 9_000);
+    assert_eq!(plan[0], Action::None);
+    assert!(matches!(plan[1], Action::Restart { instance: 3, counted: true, .. }));
+    // A driver that is given up takes `files` with it.
+    let mut policy = Supervisor::<2>::new_firsts(specs, [0, 1]).unwrap();
+    let mut now = 1_000;
+    let mut last = [Action::None; 2];
+    for _ in 0..6 {
+        last = policy.died(0, now);
+        policy.started(0);
+        policy.started(1);
+        now += 1_000;
+    }
+    assert_eq!(last[0], Action::GiveUp(nacre_supervise::GiveUpReason::Limit));
+    assert_eq!(last[1], Action::GiveUp(nacre_supervise::GiveUpReason::Dependency));
+    // The write gate's latch only moves one way.
+    let mut latch = Latch::new();
+    assert!(!latch.is_set());
+    latch.observe(false);
+    assert!(!latch.is_set());
+    latch.observe(true);
+    latch.observe(false);
+    assert!(latch.is_set());
 }

@@ -457,10 +457,25 @@ fn serve_disk(instance: u32) -> Error {
 }
 
 fn serve_disk_range(instance: u32) -> Error {
-    let device = match DiskDevice::open_range() {
+    let mut device = match DiskDevice::open_range() {
         Ok(device) => device,
         Err(error) => return error,
     };
+    // After a restart, whatever the last instance or the driver left in the
+    // drive's cache is unknown, in either direction. The first thing this
+    // instance does is a flush, so that whatever did land is stable before the
+    // pool is opened on top of it (`docs/design-restart.md` 5.4). The first
+    // start of this role (instance 1) follows an orderly end and has nothing
+    // to flush; a drive that takes no writes has nothing in its cache.
+    if instance >= 2 && device.flush && !device.read_only {
+        match device.flush() {
+            Ok(()) => println!("files: instance {instance} flushed the device before it opened the pool"),
+            Err(error) => {
+                println!("files: instance {instance} could not flush the device before it opened the pool: {error:?}");
+                return Error::Invalid;
+            }
+        }
+    }
     let blocks = device.fs_blocks;
     // The pool is there already, or the first start refused the partition.
     match run_service(device, blocks, "on the data partition through the driver", Some(false), instance, true) {
