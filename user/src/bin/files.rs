@@ -1204,6 +1204,14 @@ fn bench() -> Result<(), &'static str> {
     // would make them: begin to answer, including the wait the service puts
     // before a checkpoint.
     let mut session = Session::open(wiring::SERVICE).map_err(|_| "could not open a session")?;
+    // The two files an earlier run left (create does not replace): the bench
+    // removes its own, and only its own, so that it can run again on the pool.
+    for name in ["bench-commit", BENCH_MARKER] {
+        if let Ok(old) = session.lookup(proto::ROOT_HANDLE, 0, name) {
+            let _ = session.release(old);
+            session.remove(proto::ROOT_HANDLE, 0, name, false).map_err(|_| "could not remove the file of an earlier run")?;
+        }
+    }
     let mut times = [0u64; COMMITS];
     let mut file = None;
     for (k, time) in times.iter_mut().enumerate() {

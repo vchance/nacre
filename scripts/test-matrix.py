@@ -1560,7 +1560,7 @@ def bench_machines():
 BENCH_SIZES = (4096, 16384, 65536)
 
 
-def check_bench(text):
+def check_bench(text, used=False):
     """The bench's report is whole and its figures are sane: present,
     non-zero and ordered. Nothing about speed. Answers the problems and a
     one-line summary of the figures."""
@@ -1589,7 +1589,11 @@ def check_bench(text):
     figures = []
     opened = re.search(r"^files: timing: open: formatted a blank partition in (\d+) us \(probe and may_format (\d+) us, format (\d+) us\)$",
                        text, re.MULTILINE)
-    if not opened:
+    if used:
+        # The second run, on the pool the first formatted and filled.
+        if opened:
+            problems.append("the used pool was formatted again")
+    elif not opened:
         problems.append("no 'files: timing: open: formatted' line (format time)")
     else:
         total, probe, fmt = map(int, opened.groups())
@@ -1653,26 +1657,36 @@ def check_bench_report(text):
 
 
 def run_bench(machine, name, log, timeout):
-    """One boot of the bench on a blank disk; report only. The kernel saves its
+    """Two boots of the bench on one disk, blank, then used; report only. The kernel saves its
     report file's text in the firmware's variables and restarts, which `-no-reboot`
     makes the end of the boot (the second boot, which writes the file to the
     stick, is `scripts/test-laptop-stick.py --nvme-bench`)."""
-    variables = os.path.join(OUT, name + "-vars.fd")
+    disk = os.path.join(OUT, name + "-disk.img")
     laptop_stick = importlib.util.spec_from_file_location("laptop_stick", os.path.join(ROOT, "scripts", "test-laptop-stick.py"))
     module = importlib.util.module_from_spec(laptop_stick)
     laptop_stick.loader.exec_module(module)
-    with open(variables, "wb") as f:
-        f.write(module.empty_variables())
-    command = []
-    for argument in machine["command"]:
-        command.append(argument)
-        if argument == f"if=pflash,format=raw,readonly=on,file={firmware()}":
-            command += ["-drive", f"if=pflash,format=raw,file={variables}"]
-    text = boot_once(command, log, timeout)
-    problems, figures = check_bench(text)
-    problems += check_memory(text, machine["ram"])
-    machine["bench_note"] = "EMULATION (QEMU, TCG): " + ", ".join(figures)
-    return text, problems
+    base = on_disk(machine, disk)
+    with open(disk, "wb") as f:
+        f.write(virtio_gpt())
+    texts, problems, figures = [], [], []
+    # Twice on the one disk: the second run finds the pool, and the files, the
+    # first left, as the owner's laptop does.
+    for n in (1, 2):
+        variables = os.path.join(OUT, f"{name}-vars{n}.fd")
+        with open(variables, "wb") as f:
+            f.write(module.empty_variables())
+        command = []
+        for argument in base:
+            command.append(argument)
+            if argument == f"if=pflash,format=raw,readonly=on,file={firmware()}":
+                command += ["-drive", f"if=pflash,format=raw,file={variables}"]
+        text = boot_once(command, log, timeout)
+        texts.append(f"===== bench run {n} =====\n{text}")
+        found, figures = check_bench(text, used=n == 2)
+        found += check_memory(text, machine["ram"])
+        problems += [f"run {n}: {p}" for p in found]
+    machine["bench_note"] = "EMULATION (QEMU, TCG), second run: " + ", ".join(figures)
+    return "\n".join(texts), problems
 
 
 def persist_machine():
