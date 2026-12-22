@@ -1,5 +1,5 @@
 [workspace]
-members = ["kernel", "user", "core", "ring", "abi", "loader", "console", "fdt", "font", "pci", "iommu", "fs", "files", "virtio", "blk", "nvme", "gpt", "store", "fat", "net"]
+members = ["kernel", "user", "core", "ring", "abi", "loader", "console", "fdt", "font", "pci", "iommu", "fs", "files", "virtio", "blk", "nvme", "gpt", "store", "fat", "net", "supervise"]
 default-members = ["kernel"]
 resolver = "3"
 

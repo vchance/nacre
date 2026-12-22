@@ -1,0 +1,314 @@
+use nacre_supervise::*;
+use proptest::prelude::*;
+
+fn specs(deps: [u32; 4], max: [u32; 4]) -> [Spec; 4] {
+    core::array::from_fn(|i| Spec { max_instance: max[i], depends_on: deps[i] })
+}
+
+fn chain() -> Supervisor<3> {
+    // 1 depends on 0, 2 depends on 1.
+    Supervisor::new([
+        Spec { max_instance: 100, depends_on: 0 },
+        Spec { max_instance: 100, depends_on: 1 },
+        Spec { max_instance: 100, depends_on: 2 },
+    ])
+    .unwrap()
+}
+
+#[test]
+fn backoff_values() {
+    assert_eq!(backoff_ns(0), 0);
+    assert_eq!(backoff_ns(1), 100 * MS);
+    assert_eq!(backoff_ns(2), 200 * MS);
+    assert_eq!(backoff_ns(8), 10_000 * MS);
+    assert_eq!(backoff_ns(u32::MAX), BACKOFF_MAX_NS);
+}
+
+#[test]
+fn first_restart_is_immediate_then_backs_off() {
+    let mut s = chain();
+    let p = s.died(2, 1000);
+    assert_eq!(p[2], Action::Restart { instance: 1, not_before_ns: 1000, counted: true });
+    s.started(2);
+    let p = s.died(2, 1001);
+    assert_eq!(p[2], Action::Restart { instance: 2, not_before_ns: 1001 + 100 * MS, counted: true });
+}
+
+#[test]
+fn sixth_death_in_window_gives_up() {
+    let mut s = chain();
+    for k in 0..5 {
+        let p = s.died(2, k);
+        assert!(matches!(p[2], Action::Restart { .. }));
+        s.started(2);
+    }
+    assert_eq!(s.died(2, 5)[2], Action::GiveUp(GiveUpReason::Limit));
+    assert_eq!(s.state(2), Some(State::GivenUp));
+    // Nothing after.
+    assert_eq!(s.died(2, 6), [Action::None; 3]);
+}
+
+#[test]
+fn window_slides() {
+    let mut s = chain();
+    for k in 0..5 {
+        s.died(2, k);
+        s.started(2);
+    }
+    // Exactly one window after the first restart it no longer counts.
+    let p = s.died(2, WINDOW_NS);
+    assert!(matches!(p[2], Action::Restart { .. }));
+}
+
+#[test]
+fn healthy_resets_backoff_not_window() {
+    let mut s = chain();
+    s.died(2, 0);
+    s.started(2);
+    s.died(2, 1);
+    s.started(2);
+    s.ready(2, 2);
+    let p = s.died(2, 2 + HEALTHY_NS);
+    assert!(matches!(p[2], Action::Restart { not_before_ns, .. } if not_before_ns == 2 + HEALTHY_NS));
+    s.started(2);
+    // Window still holds 3 restarts.
+    s.died(2, 3 + HEALTHY_NS);
+    s.started(2);
+    s.died(2, 4 + HEALTHY_NS);
+    s.started(2);
+    assert_eq!(s.died(2, 5 + HEALTHY_NS)[2], Action::GiveUp(GiveUpReason::Limit));
+}
+
+#[test]
+fn not_healthy_if_up_less_than_60s() {
+    let mut s = chain();
+    s.died(2, 0);
+    s.started(2);
+    s.ready(2, 1);
+    let p = s.died(2, 1 + HEALTHY_NS - 1);
+    assert!(matches!(p[2], Action::Restart { not_before_ns, .. } if not_before_ns > 1 + HEALTHY_NS - 1));
+}
+
+#[test]
+fn cascade_restarts_dependants_uncounted() {
+    let mut s = chain();
+    let p = s.died(0, 50);
+    assert_eq!(p[0], Action::Restart { instance: 1, not_before_ns: 50, counted: true });
+    assert_eq!(p[1], Action::Restart { instance: 1, not_before_ns: 50, counted: false });
+    assert_eq!(p[2], Action::Restart { instance: 1, not_before_ns: 50, counted: false });
+    for i in 0..3 {
+        s.started(i);
+    }
+    // A dependant cascaded many times never gives up from cascades alone,
+    // and its own backoff is untouched.
+    for k in 1..50u64 {
+        let p = s.died(0, 100 + k * WINDOW_NS);
+        assert!(matches!(p[2], Action::Restart { counted: false, .. }));
+        for i in 0..3 {
+            s.started(i);
+        }
+    }
+    let p = s.died(2, 10 * WINDOW_NS * 100);
+    assert!(matches!(p[2], Action::Restart { not_before_ns, counted: true, .. } if not_before_ns == 10 * WINDOW_NS * 100));
+}
+
+#[test]
+fn dependency_does_not_restart_dependee() {
+    let mut s = chain();
+    let p = s.died(2, 0);
+    assert_eq!(p[0], Action::None);
+    assert_eq!(p[1], Action::None);
+}
+
+#[test]
+fn backing_off_dependant_not_replanned() {
+    let mut s = chain();
+    s.died(1, 0); // 1 and 2 pending
+    let p = s.died(0, 1);
+    assert_eq!(p[1], Action::None);
+    assert_eq!(p[2], Action::None);
+}
+
+#[test]
+fn giving_up_cascades_to_dependants() {
+    let mut s = chain();
+    for k in 0..5 {
+        s.died(0, k);
+        for i in 0..3 {
+            s.started(i);
+        }
+    }
+    let p = s.died(0, 5);
+    assert_eq!(p[0], Action::GiveUp(GiveUpReason::Limit));
+    assert_eq!(p[1], Action::GiveUp(GiveUpReason::Dependency));
+    assert_eq!(p[2], Action::GiveUp(GiveUpReason::Dependency));
+}
+
+#[test]
+fn instance_width_exhausts() {
+    let mut s = Supervisor::new([Spec { max_instance: 2, depends_on: 0 }]).unwrap();
+    assert!(matches!(s.died(0, 0)[0], Action::Restart { instance: 1, .. }));
+    s.started(0);
+    assert!(matches!(s.died(0, WINDOW_NS * 2)[0], Action::Restart { instance: 2, .. }));
+    s.started(0);
+    assert_eq!(s.died(0, WINDOW_NS * 4)[0], Action::GiveUp(GiveUpReason::InstanceSpace));
+}
+
+#[test]
+fn widths_match_r1() {
+    assert_eq!(FILES_MAX_INSTANCE, 0xF_FFFF);
+    assert_eq!(NET_MAX_INSTANCE, 0x7_FFFF);
+}
+
+#[test]
+fn unknown_ids_are_ignored() {
+    let mut s = chain();
+    assert_eq!(s.died(9, 0), [Action::None; 3]);
+    s.started(9);
+    s.ready(9, 0);
+    assert_eq!(s.state(9), None);
+    assert!(Supervisor::<33>::new([Spec { max_instance: 1, depends_on: 0 }; 33]).is_none());
+}
+
+#[derive(Clone, Debug)]
+enum Ev {
+    Die(usize),
+    Start(usize),
+    Ready(usize),
+}
+
+fn ev() -> impl Strategy<Value = (u64, Ev)> {
+    let dt = prop_oneof![
+        Just(0u64),
+        0u64..(2 * MS),
+        0u64..(30_000 * MS),
+        0u64..(2 * WINDOW_NS),
+        Just(u64::MAX / 4)
+    ];
+    let e = prop_oneof![
+        (0usize..4).prop_map(Ev::Die),
+        (0usize..4).prop_map(Ev::Start),
+        (0usize..4).prop_map(Ev::Ready),
+    ];
+    (dt, e)
+}
+
+fn deps() -> impl Strategy<Value = [u32; 4]> {
+    proptest::array::uniform4(0u32..16)
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(512))]
+
+    #[test]
+    fn invariants(d in deps(), max in proptest::array::uniform4(1u32..8), evs in proptest::collection::vec(ev(), 0..200)) {
+        let sp = specs(d, max);
+        let mut s = Supervisor::new(sp).unwrap();
+        let mut now = 0u64;
+        // Reference: own restart times and levels per service.
+        let mut own: [Vec<u64>; 4] = Default::default();
+        let mut level = [0u32; 4];
+        let mut ready_at: [Option<u64>; 4] = [None; 4];
+        let mut last_inst = [0u32; 4];
+        let mut given = [false; 4];
+        for (dt, e) in evs {
+            now = now.saturating_add(dt);
+            match e {
+                Ev::Start(i) => { let was = s.state(i); s.started(i); if matches!(was, Some(State::BackingOff{..})) { ready_at[i] = None; } }
+                Ev::Ready(i) => {
+                    let was = s.state(i);
+                    s.ready(i, now);
+                    if matches!(was, Some(State::Running{ ready_at_ns: None, .. })) { ready_at[i] = Some(now); }
+                }
+                Ev::Die(i) => {
+                    let before = s.state(i).unwrap();
+                    let plan = s.died(i, now);
+                    if !matches!(before, State::Running{..}) {
+                        prop_assert!(plan.iter().all(|a| *a == Action::None));
+                        continue;
+                    }
+                    // Reference level.
+                    if let Some(r) = ready_at[i] { if now.saturating_sub(r) >= HEALTHY_NS { level[i] = 0; } }
+                    for (j, a) in plan.iter().enumerate() {
+                        match *a {
+                            Action::None => {}
+                            Action::Restart { instance, not_before_ns, counted } => {
+                                prop_assert!(!given[j]);
+                                // Monotonic, within width, never repeated.
+                                prop_assert!(instance > last_inst[j]);
+                                prop_assert!(instance <= sp[j].max_instance);
+                                last_inst[j] = instance;
+                                if counted {
+                                    prop_assert_eq!(j, i);
+                                    // Never faster than the backoff.
+                                    prop_assert!(not_before_ns >= now);
+                                    prop_assert_eq!(not_before_ns, now.saturating_add(backoff_ns(level[j])));
+                                    level[j] += 1;
+                                    own[j].push(now);
+                                    // Limit: any 6 consecutive counted restarts span a full window.
+                                    let n = own[j].len();
+                                    if n > MAX_RESTARTS {
+                                        prop_assert!(own[j][n - 1].saturating_sub(own[j][n - 1 - MAX_RESTARTS]) >= WINDOW_NS);
+                                    }
+                                } else {
+                                    // Dependency rule: only a transitive dependant of i, at once, no count.
+                                    prop_assert!(j != i);
+                                    prop_assert_eq!(not_before_ns, now);
+                                }
+                                ready_at[j] = None;
+                            }
+                            Action::GiveUp(_) => { given[j] = true; }
+                        }
+                    }
+                    // A cascade only touches dependants of i.
+                    let mut set = 1u32 << i;
+                    loop {
+                        let mut g = set;
+                        for (k, sk) in sp.iter().enumerate() { if sk.depends_on & set != 0 { g |= 1 << k; } }
+                        if g == set { break; }
+                        set = g;
+                    }
+                    for (j, a) in plan.iter().enumerate() {
+                        if *a != Action::None { prop_assert!(set & (1 << j) != 0); }
+                    }
+                }
+            }
+            // Given up is final.
+            for (j, g) in given.iter().enumerate() {
+                if *g { prop_assert_eq!(s.state(j), Some(State::GivenUp)); }
+            }
+        }
+    }
+
+    #[test]
+    fn deterministic(d in deps(), evs in proptest::collection::vec(ev(), 0..100)) {
+        let sp = specs(d, [FILES_MAX_INSTANCE, NET_MAX_INSTANCE, 3, 3]);
+        let run = || {
+            let mut s = Supervisor::new(sp).unwrap();
+            let mut now = 0u64;
+            let mut out = Vec::new();
+            for (dt, e) in &evs {
+                now = now.saturating_add(*dt);
+                match e {
+                    Ev::Die(i) => out.push(s.died(*i, now)),
+                    Ev::Start(i) => s.started(*i),
+                    Ev::Ready(i) => s.ready(*i, now),
+                }
+            }
+            out
+        };
+        prop_assert_eq!(run(), run());
+    }
+
+    /// No overflow or panic at the edges of time and ids.
+    #[test]
+    fn no_panics(t in proptest::collection::vec(prop_oneof![Just(0u64), Just(u64::MAX), any::<u64>()], 1..40), ids in proptest::collection::vec(0usize..8, 40)) {
+        let mut s = Supervisor::new(specs([2, 4, 0, 1], [u32::MAX, 5, 0, 7])).unwrap();
+        for (k, now) in t.iter().enumerate() {
+            let id = ids[k];
+            let _ = s.died(id, *now);
+            s.started(id);
+            s.ready(id, *now);
+        }
+    }
+}

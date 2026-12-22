@@ -1,0 +1,273 @@
+//! The restart policy of the supervisor (design-restart note, sections 6.2
+//! and 7). A pure state machine: no clock (time is a parameter, in
+//! nanoseconds), no system calls, no allocation, no panics.
+//!
+//! The caller reports three events per service: [`Supervisor::died`] (the
+//! domain ended; the caller has already destroyed its budget and revoked its
+//! instance node), [`Supervisor::started`] (the caller spawned what the last
+//! [`Action::Restart`] asked for) and [`Supervisor::ready`] (the readiness bit
+//! came up). `died` returns a [`Plan`], one [`Action`] per service.
+//!
+//! Rules:
+//! * Backoff of an own restart: 0 for the first, then 100 ms doubling to 10 s.
+//!   Ready and up for 60 s before the next death resets it.
+//! * Give up when a service dies of its own fault with 5 restarts already
+//!   made in the last 10 minutes (sliding). Giving up tells the caller to
+//!   close the endpoint ([`Action::GiveUp`]); dependants of a service that
+//!   gave up give up too.
+//! * A service that died restarts together with every transitive dependant
+//!   that is running. Those restarts start at once and do not count against
+//!   the dependant's own limit or backoff.
+//! * Instance numbers are monotonic per service, start at 0 for the boot
+//!   instance, and a restart that would exceed the service's width gives up.
+#![no_std]
+#![forbid(unsafe_code)]
+#![warn(missing_docs)]
+
+/// One millisecond, in nanoseconds.
+pub const MS: u64 = 1_000_000;
+/// First non-zero backoff.
+pub const BACKOFF_BASE_NS: u64 = 100 * MS;
+/// Backoff ceiling.
+pub const BACKOFF_MAX_NS: u64 = 10_000 * MS;
+/// Up this long after ready resets the backoff.
+pub const HEALTHY_NS: u64 = 60_000 * MS;
+/// Length of the sliding window of the restart limit.
+pub const WINDOW_NS: u64 = 600_000 * MS;
+/// Own restarts allowed within one window; the next death gives up.
+pub const MAX_RESTARTS: usize = 5;
+/// Most services one supervisor tracks.
+pub const MAX_SERVICES: usize = 32;
+
+/// Instance width of `files` (R1): the badge field.
+pub const FILES_MAX_INSTANCE: u32 = (1 << 20) - 1;
+/// Instance width of `net` (R1): bits 40..59 of the grant generation.
+pub const NET_MAX_INSTANCE: u32 = (1 << 19) - 1;
+
+/// The backoff before the restart that follows `level` earlier own restarts
+/// without a healthy period in between: 0, 100 ms, 200 ms, ... capped.
+pub const fn backoff_ns(level: u32) -> u64 {
+    if level == 0 {
+        return 0;
+    }
+    let shift = if level - 1 > 7 { 7 } else { level - 1 };
+    let d = BACKOFF_BASE_NS << shift;
+    if d > BACKOFF_MAX_NS { BACKOFF_MAX_NS } else { d }
+}
+
+/// What one service is, fixed at boot.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Spec {
+    /// Largest instance number its layout holds.
+    pub max_instance: u32,
+    /// Bit `i` set: this service depends on service `i`. Bits at or above
+    /// the service count, and the service's own bit, are ignored.
+    pub depends_on: u32,
+}
+
+/// Why a service was given up.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GiveUpReason {
+    /// Too many own restarts in the window.
+    Limit,
+    /// The next instance number does not fit its field.
+    InstanceSpace,
+    /// A service it depends on gave up.
+    Dependency,
+}
+
+/// What the caller does for one service.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Action {
+    /// Nothing: unaffected, already backing off, or already given up.
+    None,
+    /// Spawn a new instance numbered `instance` once time `not_before_ns` is
+    /// reached, then call [`Supervisor::started`]. `counted`: it is an own
+    /// restart (false for a cascade).
+    Restart {
+        /// The new instance number.
+        instance: u32,
+        /// Earliest time to spawn.
+        not_before_ns: u64,
+        /// Counted against the service's own limit.
+        counted: bool,
+    },
+    /// Give up for good: close the endpoint (delete its `RECEIVE` copy), never
+    /// start it again this boot.
+    GiveUp(GiveUpReason),
+}
+
+/// One action per service, indexed by service number.
+pub type Plan<const N: usize> = [Action; N];
+
+/// Where a service is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum State {
+    /// Running `instance`; `ready_at_ns` once it signalled ready.
+    Running {
+        /// Current instance.
+        instance: u32,
+        /// When it became ready, if it has.
+        ready_at_ns: Option<u64>,
+    },
+    /// Dead; `instance` is to be spawned at `not_before_ns`.
+    BackingOff {
+        /// Instance to spawn.
+        instance: u32,
+        /// Earliest spawn time.
+        not_before_ns: u64,
+    },
+    /// Given up.
+    GivenUp,
+}
+
+#[derive(Clone, Copy)]
+struct Slot {
+    spec: Spec,
+    state: State,
+    /// Own restarts since the last healthy period.
+    level: u32,
+    /// Times of the last own restarts (ring).
+    recent: [Option<u64>; MAX_RESTARTS],
+    next: usize,
+    /// Highest instance number handed out.
+    last_instance: u32,
+}
+
+/// The policy for `N` services (at most [`MAX_SERVICES`]).
+#[derive(Clone, Debug)]
+pub struct Supervisor<const N: usize> {
+    slots: [Slot; N],
+}
+
+impl core::fmt::Debug for Slot {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("Slot").field("state", &self.state).field("level", &self.level).finish()
+    }
+}
+
+impl<const N: usize> Supervisor<N> {
+    /// All services running instance 0 (not yet ready). `None` if `N` is
+    /// over [`MAX_SERVICES`].
+    pub fn new(specs: [Spec; N]) -> Option<Self> {
+        if N > MAX_SERVICES {
+            return None;
+        }
+        let slots = specs.map(|spec| Slot {
+            spec,
+            state: State::Running { instance: 0, ready_at_ns: None },
+            level: 0,
+            recent: [None; MAX_RESTARTS],
+            next: 0,
+            last_instance: 0,
+        });
+        Some(Self { slots })
+    }
+
+    /// The state of service `id`, `None` if out of range.
+    pub fn state(&self, id: usize) -> Option<State> {
+        self.slots.get(id).map(|s| s.state)
+    }
+
+    /// Transitive dependants of `id` (not `id`), as a bit mask.
+    fn dependants(&self, id: usize) -> u32 {
+        let mut set = 1u32 << id;
+        loop {
+            let mut grown = set;
+            for (i, s) in self.slots.iter().enumerate() {
+                if s.spec.depends_on & set != 0 {
+                    grown |= 1 << i;
+                }
+            }
+            if grown == set {
+                return set & !(1 << id);
+            }
+            set = grown;
+        }
+    }
+
+    /// Give `id` and its dependants up, recording the action of each that
+    /// was not already given up.
+    fn give_up(&mut self, id: usize, reason: GiveUpReason, plan: &mut Plan<N>) {
+        let mut set = self.dependants(id);
+        plan[id] = Action::GiveUp(reason);
+        self.slots[id].state = State::GivenUp;
+        for i in 0..N {
+            if set & 1 != 0 && i != id && self.slots[i].state != State::GivenUp {
+                self.slots[i].state = State::GivenUp;
+                plan[i] = Action::GiveUp(GiveUpReason::Dependency);
+            }
+            set >>= 1;
+        }
+    }
+
+    /// The running instance of `id` died of its own fault at `now_ns` (the
+    /// caller has destroyed its budget and revoked its instance node).
+    /// Ignored (all `None`) unless `id` is running.
+    pub fn died(&mut self, id: usize, now_ns: u64) -> Plan<N> {
+        let mut plan = [Action::None; N];
+        let Some(slot) = self.slots.get(id) else { return plan };
+        let State::Running { instance, ready_at_ns } = slot.state else { return plan };
+        let slot = &mut self.slots[id];
+        if let Some(r) = ready_at_ns {
+            if now_ns.saturating_sub(r) >= HEALTHY_NS {
+                slot.level = 0;
+            }
+        }
+        let in_window = slot.recent.iter().flatten().filter(|&&t| now_ns.saturating_sub(t) < WINDOW_NS).count();
+        if in_window >= MAX_RESTARTS {
+            self.give_up(id, GiveUpReason::Limit, &mut plan);
+            return plan;
+        }
+        let next = instance.max(slot.last_instance).saturating_add(1);
+        if next > slot.spec.max_instance || next == u32::MAX {
+            self.give_up(id, GiveUpReason::InstanceSpace, &mut plan);
+            return plan;
+        }
+        let not_before_ns = now_ns.saturating_add(backoff_ns(slot.level));
+        slot.level = slot.level.saturating_add(1);
+        slot.recent[slot.next] = Some(now_ns);
+        slot.next = (slot.next + 1) % MAX_RESTARTS;
+        slot.last_instance = next;
+        slot.state = State::BackingOff { instance: next, not_before_ns };
+        plan[id] = Action::Restart { instance: next, not_before_ns, counted: true };
+
+        let mut set = self.dependants(id);
+        for i in 0..N {
+            let low = set & 1 != 0;
+            set >>= 1;
+            if !low {
+                continue;
+            }
+            let s = &mut self.slots[i];
+            let State::Running { instance, .. } = s.state else { continue };
+            let next = instance.max(s.last_instance).saturating_add(1);
+            if next > s.spec.max_instance || next == u32::MAX {
+                self.give_up(i, GiveUpReason::InstanceSpace, &mut plan);
+                continue;
+            }
+            s.last_instance = next;
+            s.state = State::BackingOff { instance: next, not_before_ns: now_ns };
+            plan[i] = Action::Restart { instance: next, not_before_ns: now_ns, counted: false };
+        }
+        plan
+    }
+
+    /// The caller spawned the pending instance of `id`.
+    pub fn started(&mut self, id: usize) {
+        if let Some(s) = self.slots.get_mut(id) {
+            if let State::BackingOff { instance, .. } = s.state {
+                s.state = State::Running { instance, ready_at_ns: None };
+            }
+        }
+    }
+
+    /// The running instance of `id` signalled ready at `now_ns`.
+    pub fn ready(&mut self, id: usize, now_ns: u64) {
+        if let Some(s) = self.slots.get_mut(id) {
+            if let State::Running { instance, ready_at_ns: None } = s.state {
+                s.state = State::Running { instance, ready_at_ns: Some(now_ns) };
+            }
+        }
+    }
+}

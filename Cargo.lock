@@ -404,6 +404,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "nacre-supervise"
+version = "0.1.0"
+dependencies = [
+ "proptest",
+]
+
+[[package]]
 name = "nacre-virtio"
 version = "0.1.0"
 
