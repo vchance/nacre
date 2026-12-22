@@ -13,3 +13,6 @@ write = []
 
 [lib]
 bench = false
+
+[dependencies]
+nacre-blk = { path = "../blk" }

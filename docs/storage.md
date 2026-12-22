@@ -34,7 +34,7 @@ flags, and says which range has the pool type
 
 Root gives `store` a signal capability in slot 2. After the disk scan,
 GPT checks and reply setup, `store` signals once and drops it. Root waits
-up to 60 seconds for that signal before starting the EFI and data clients.
+up to 90 seconds (twice `DRIVER_CALL_WAIT_NS`, `docs/storage-waits.md`) for that signal before starting the EFI and data clients.
 Their request deadlines therefore exclude partition discovery.
 
 The program `store` is the driver's one client. The kernel built with

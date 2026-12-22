@@ -19,7 +19,9 @@ const DRIVER: u64 = 1;
 const READY: u64 = 2;
 const GO: u64 = 3;
 const AT: usize = 0x4000_b000_0000;
-const PATIENCE_NS: u64 = 20_000_000_000;
+/// Longer than any wait the driver makes in one call, a shutdown's flush and
+/// drive wait included.
+const PATIENCE_NS: u64 = nacre_blk::DRIVER_CALL_WAIT_NS;
 
 user::program!(main);
 

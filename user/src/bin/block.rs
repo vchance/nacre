@@ -49,7 +49,7 @@ const PAGE: usize = 4096;
 /// How long a reset may take before the device is not used.
 const RESET_PATIENCE_NS: u64 = 100_000_000;
 /// How long one read may take. The note leaves the number to the driver.
-const PATIENCE_NS: u64 = 2_000_000_000;
+const PATIENCE_NS: u64 = nacre_blk::VIRTIO_PATIENCE_NS;
 // A device may sample the old vector before publishing the used entry.
 // Bound the delay of a missing notification independently of device failure.
 const RECHECK_NS: u64 = 1_000_000;

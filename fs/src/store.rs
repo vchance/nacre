@@ -215,12 +215,48 @@ pub(crate) struct Store<D> {
     /// Clean nodes, named by address and checked against the hash.
     cache: BTreeMap<u64, (Hash, Arc<Node>)>,
     pub written: Written,
+    /// The last file chunk [`Store::read_chunk`] returned, so reading a file
+    /// in pieces smaller than its chunks reads each chunk from the device
+    /// once. Named by address, length and hash; dropped by every write, flush
+    /// and access to the device ([`Store::forget_run`]). `check` and every
+    /// other reader go to the device through [`Store::read_run`] instead.
+    last_run: Option<(u64, u32, Hash, Arc<[u8]>)>,
     /// False only under the fuzzer, to reach the code behind the hashes.
     pub verify: bool,
     /// Key limit used by the next [`Store::load`]. A caller sets it to the
     /// tree it is about to read. The default is [`KEY_MAX`].
     pub key_max: usize,
 }
+
+/// Chunk bytes: owned, or shared with the one-chunk cache so a hit copies nothing.
+pub(crate) enum Bytes {
+    Owned(Vec<u8>),
+    Shared(Arc<[u8]>),
+}
+
+impl core::ops::Deref for Bytes {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] {
+        match self {
+            Bytes::Owned(v) => v,
+            Bytes::Shared(a) => a,
+        }
+    }
+}
+
+impl Bytes {
+    /// The bytes as a `Vec`: free when owned, a copy when shared.
+    pub(crate) fn into_vec(self) -> Vec<u8> {
+        match self {
+            Bytes::Owned(v) => v,
+            Bytes::Shared(a) => a.to_vec(),
+        }
+    }
+}
+
+/// The largest run [`Store::read_chunk`] keeps. A chunk is up to 1 MiB
+/// (`CHUNK_SHIFT_MAX`), so the cache is off for chunks larger than this.
+const RUN_KEPT: usize = 256 << 10;
 
 impl<D: BlockDevice> Store<D> {
     pub fn new(dev: D, geo: Geometry) -> Self {
@@ -230,6 +266,7 @@ impl<D: BlockDevice> Store<D> {
             space: Space::new(geo.data_blocks()),
             cache: BTreeMap::new(),
             written: Written::default(),
+            last_run: None,
             verify: true,
             key_max: KEY_MAX,
         }
@@ -252,6 +289,34 @@ impl<D: BlockDevice> Store<D> {
             return Err(Error::Mismatch(pointer.address));
         }
         Ok(bytes)
+    }
+
+    /// Drops the remembered chunk. Called wherever the device may change or
+    /// be asked to make things durable, so a cached chunk never outlives them.
+    pub fn forget_run(&mut self) {
+        self.last_run = None;
+    }
+
+    /// [`Store::read_run`] for a file's data: the last chunk read is kept, and
+    /// a second read of it, whose pointer says the same address, length and
+    /// hash, is answered from memory. Only runs of at most [`RUN_KEPT`] bytes
+    /// are kept.
+    pub fn read_chunk(&mut self, pointer: &Pointer) -> Result<Bytes, Error> {
+        if let Some((address, length, hash, bytes)) = &self.last_run
+            && *address == pointer.address
+            && *length == pointer.length
+            && *hash == pointer.hash
+        {
+            return Ok(Bytes::Shared(bytes.clone()));
+        }
+        let bytes = self.read_run(pointer)?;
+        // Only bytes that were checked against the hash are kept.
+        if self.verify && bytes.len() <= RUN_KEPT {
+            let kept: Arc<[u8]> = Arc::from(bytes);
+            self.last_run = Some((pointer.address, pointer.length, pointer.hash, kept.clone()));
+            return Ok(Bytes::Shared(kept));
+        }
+        Ok(Bytes::Owned(bytes))
     }
 
     /// The node a pointer names, checked against what its parent says of it.
@@ -290,6 +355,7 @@ impl<D: BlockDevice> Store<D> {
             _ => return Err(Error::Corrupt("write outside the data area")),
         }
         self.cache.remove(&address);
+        self.last_run = None;
         let block = self.geo.device_block(address);
         if bytes.len() % BLOCK == 0 {
             self.dev.write(block, bytes, false).map_err(Error::Device)?;
