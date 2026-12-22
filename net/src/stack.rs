@@ -14,7 +14,11 @@
 //! it (design 12, question 4); a `RESOLVE` is checked against the grant's
 //! `resolve` role and its query is checked again when it leaves. DHCP and
 //! DNS answers are taken from the wire's door only, never from the
-//! loopback's. TCP (N5) will use [`IsnKey`] from [`Stack::isn_key`].
+//! loopback's.
+//!
+//! Stage N5 adds TCP (`stream`, design 11.3): the sockets of [`crate::tcp`]
+//! behind the same sessions, grants and badges, on memory the caller lends
+//! once ([`Stack::enable_tcp`]). ISNs come from [`IsnKey`] ([`Stack::isn_key`]).
 
 use crate::arp::{self, Operation};
 use crate::arp_cache::{self, ArpCache, Local as ArpLocal, Lookup, Output};

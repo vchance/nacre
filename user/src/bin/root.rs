@@ -1279,7 +1279,9 @@ fn network(boot: &Boot) -> Result<(), &'static str> {
 /// sees its ring memory go, resets the device and stops.
 fn net_service(boot: &Boot, vnet: u64, vnet_ep: u64) -> Result<(), &'static str> {
     use user::link::net::{self as wire, ROOT_BADGE, STOP_BADGE, VNET_BADGE};
-    const NET_STACK_PAGES: u64 = 64;
+    // The stack (about 93 KiB with TCP) is built by value, a few copies deep, before it
+    // moves to the heap: room for them.
+    const NET_STACK_PAGES: u64 = 192;
     let _ = vnet;
     let net_ep = create_endpoint(BUDGET).map_err(|_| "could not make the service's endpoint")?;
     let root_grant = derive(net_ep, SEND | GRANT, ROOT_BADGE).map_err(|_| "could not mint the root grant")?;

@@ -948,3 +948,55 @@ fn a_session_that_closes_connections_in_a_loop_evicts_its_own_time_wait_not_live
     w.until("data", |w| w.b.got.iter().any(|(d, _)| d.tag == 77));
     assert_eq!(w.b.take_data(77).unwrap().1, b"alive");
 }
+
+#[test]
+fn the_memory_comes_back_and_serves_another_stack() {
+    let mut w = World::new();
+    let _ = connected(&mut w);
+    let parts = w.a.s.take_tcp_memory().expect("memory");
+    assert!(!w.a.s.tcp_enabled());
+    assert_eq!(w.a.s.tcp_in_use(), (0, 0));
+    assert!(w.a.s.take_tcp_memory().is_none());
+    // The same memory in a fresh stack: a connection works there.
+    let mut again = World::new();
+    again.a.s = {
+        let mut s = Stack::new(Config { mac: MAC_A, ip: IP_A, prefix: 24, gateway: Ipv4Addr([10, 0, 2, 2]) }, [5; 32]);
+        s.link(true);
+        s.enable_tcp_with(parts).unwrap();
+        s
+    };
+    let p = connected(&mut again);
+    again.a.s.tcp_send(p.client.0, p.client.1, b"reused").unwrap();
+    recv(&mut again.b, p.server.0, p.server.1, 1);
+    again.until("data", |w| w.b.got.iter().any(|(d, _)| d.tag == 1));
+    assert_eq!(again.b.take_data(1).unwrap().1, b"reused");
+}
+
+#[test]
+fn an_accept_that_finds_no_room_is_refused_and_the_peer_reset() {
+    let mut w = World::new();
+    // B listens; A fills B's session limit with connections, then one more arrives.
+    let ss = w.b.session();
+    let broot = w.b.root();
+    let lh = w.b.s.tcp_listen(ss, broot, 8200, 16).unwrap();
+    let cs = w.a.session();
+    let aroot = w.a.root();
+    for k in 0..TCP_PER_SESSION as u64 {
+        w.b.s.tcp_accept(w.now, ss, lh, 10 + k).unwrap();
+        w.a.s.tcp_connect(w.now, cs, aroot, (IP_B, 8200), 20 + k).unwrap();
+    }
+    w.until("four accepted", |w| (0..TCP_PER_SESSION as u64).all(|k| w.b.event_for(10 + k).is_some()));
+    // The session on B now has four connections: the fifth cannot be taken.
+    let cs2 = w.a.session();
+    w.b.s.tcp_accept(w.now, ss, lh, 50).unwrap();
+    w.a.s.tcp_connect(w.now, cs2, aroot, (IP_B, 8200), 60).unwrap();
+    w.until("the fifth answered", |w| w.b.event_for(50).is_some());
+    assert!(matches!(w.b.event_for(50), Some(Kind::Accept { status: Status::Quota, .. })));
+    w.run(50);
+    assert_eq!(w.a.event_for(60).map(|k| matches!(k, Kind::Connect { status: Status::Ok, .. })), Some(true), "the handshake had completed");
+    // The peer is reset: reading says so.
+    let Some(Kind::Connect { handle, .. }) = w.a.event_for(60) else { panic!() };
+    recv(&mut w.a, cs2, handle, 61);
+    w.run(100);
+    assert_eq!(w.a.take_data(61).map(|(s, _)| s), Some(Status::Reset));
+}
