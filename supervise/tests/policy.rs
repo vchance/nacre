@@ -346,21 +346,28 @@ fn kill_schedule_is_deterministic_and_bounded() {
 #[test]
 fn options_text() {
     use kills::{parse_options, Options};
-    assert_eq!(parse_options(b""), None);
-    assert_eq!(parse_options(b"trusted-dma=00:10.0\n"), None);
+    assert_eq!(parse_options(b""), Ok(None));
+    assert_eq!(parse_options(b"trusted-dma=00:10.0\n"), Ok(None));
     assert_eq!(
         parse_options(b"# a comment kill-seed=1\nkill-seed=42 service-kills=5\n"),
-        Some(Options { seed: 42, kills: 5, stale: false })
+        Ok(Some(Options { seed: 42, kills: 5, stale: false }))
     );
     assert_eq!(
         parse_options(b"trusted-dma=00:10.0 kill-seed=7\r\nrestart-test=stale"),
-        Some(Options { seed: 7, kills: 3, stale: true })
+        Ok(Some(Options { seed: 7, kills: 3, stale: true }))
     );
-    // Not numbers, too many, or too large a seed: none, never a guess.
-    assert_eq!(parse_options(b"kill-seed=1 service-kills=5").map(|o| o.kills), Some(5));
-    assert_eq!(parse_options(b"kill-seed=x"), None);
-    assert_eq!(parse_options(b"kill-seed="), None);
-    assert_eq!(parse_options(b"kill-seed=1 service-kills=6"), None);
-    assert_eq!(parse_options(b"kill-seed=99999999999999999999"), None);
-    assert_eq!(parse_options(b"kill-seed=18446744073709551615").map(|o| o.seed), Some(u64::MAX));
+    // Not numbers, too many, or a seed past 32 bits: an error that says so, never a guess.
+    assert!(parse_options(b"kill-seed=x").is_err());
+    assert!(parse_options(b"kill-seed=").is_err());
+    assert!(parse_options(b"kill-seed=1 service-kills=6").is_err());
+    assert!(parse_options(b"kill-seed=99999999999999999999").is_err());
+    assert!(parse_options(b"kill-seed=4294967296").is_err());
+    assert_eq!(parse_options(b"kill-seed=4294967295").map(|o| o.map(|o| o.seed)), Ok(Some(u32::MAX as u64)));
+}
+
+#[test]
+fn kill_delay_is_bounded_and_varies() {
+    let all: Vec<u64> = (0..32).map(|n| kills::delay_us(9, n)).collect();
+    assert!(all.iter().all(|&d| d < 12_000));
+    assert!(all.iter().any(|&d| d != all[0]));
 }

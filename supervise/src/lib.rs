@@ -300,6 +300,13 @@ pub mod kills {
         1 + mix(seed, n as u64) % most
     }
 
+    /// How long the supervisor waits after the client's request for a kill
+    /// before it ends the service, in microseconds, 0 to 11000: the client keeps
+    /// committing meanwhile, so the end lands among its requests.
+    pub const fn delay_us(seed: u64, n: u32) -> u64 {
+        (mix(seed ^ 0xde1a, n as u64) % 12) * 1000
+    }
+
     /// How long after the signal the client's next request goes out, in
     /// microseconds, so that kills land before, among and after a request:
     /// 0 to 4999.
@@ -320,15 +327,18 @@ pub mod kills {
         pub stale: bool,
     }
 
-    /// The most kills one run asks for: one fewer than the restarts the policy
-    /// allows in a window ([`crate::MAX_RESTARTS`]), since each kill is an
-    /// own restart and the next death would be given up on.
+    /// The most kills one run asks for: the restarts the policy allows in a
+    /// window ([`crate::MAX_RESTARTS`]). Each kill is an own restart, so one
+    /// more death in the window would be given up on.
     pub const MOST_KILLS: u32 = crate::MAX_RESTARTS as u32;
 
     /// Reads the options text (words split by blanks, `#` starts a comment, as
-    /// the kernel reads its own). `None` without a `kill-seed`, or if a value
-    /// is not a number or is too large. A word it does not know is ignored.
-    pub fn parse_options(text: &[u8]) -> Option<Options> {
+    /// the kernel reads its own). `Ok(None)` without a `kill-seed`: no test is
+    /// asked for. `Err` says what is wrong with a value that is: not a
+    /// number, a seed that does not fit 32 bits (a client's argument carries
+    /// no more), or more kills than [`MOST_KILLS`]. A word it does not know
+    /// is ignored.
+    pub fn parse_options(text: &[u8]) -> Result<Option<Options>, &'static str> {
         let mut seed = None;
         let mut kills = 3;
         let mut stale = false;
@@ -336,15 +346,22 @@ pub mod kills {
             let line = line.split(|&b| b == b'#').next().unwrap_or(&[]);
             for word in line.split(|&b| b == b' ' || b == b'\t' || b == 0) {
                 if let Some(v) = word.strip_prefix(b"kill-seed=") {
-                    seed = Some(number(v)?);
+                    let n = number(v).ok_or("kill-seed is not a number")?;
+                    if n > u64::from(u32::MAX) {
+                        return Err("kill-seed does not fit 32 bits");
+                    }
+                    seed = Some(n);
                 } else if let Some(v) = word.strip_prefix(b"service-kills=") {
-                    kills = u32::try_from(number(v)?).ok().filter(|&k| k <= MOST_KILLS)?;
+                    kills = number(v)
+                        .and_then(|k| u32::try_from(k).ok())
+                        .filter(|&k| k <= MOST_KILLS)
+                        .ok_or("service-kills is not a number from 0 to 5")?;
                 } else if let Some(v) = word.strip_prefix(b"restart-test=") {
                     stale = v == b"stale";
                 }
             }
         }
-        Some(Options { seed: seed?, kills, stale })
+        Ok(seed.map(|seed| Options { seed, kills, stale }))
     }
 
     fn number(text: &[u8]) -> Option<u64> {

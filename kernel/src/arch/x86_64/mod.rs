@@ -39,15 +39,15 @@ pub const NAME: &str = "x86_64";
 pub const ELF_MACHINE: u16 = 62;
 
 /// The screen a console program may be given (`abi::boot`), if there is one.
+pub fn screen_for_programs() -> Option<[u64; 4]> {
+    screen::console_region().map(|(info, _)| info)
+}
+
 /// The text of the boot options file, empty if there is none: for the root
 /// task of the `restart-test` kernel, which reads its own keys from it.
 #[cfg(feature = "restart-test")]
 pub fn boot_options() -> &'static [u8] {
     options::bytes()
-}
-
-pub fn screen_for_programs() -> Option<[u64; 4]> {
-    screen::console_region().map(|(info, _)| info)
 }
 
 /// The kernel is about to report that it cannot go on: the other cores stop,

@@ -74,6 +74,30 @@ pub const fn session_allows(opened: Option<u64>, label: u32, badge: u64) -> bool
     }
 }
 
+/// What went wrong under a call, for what it retires.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Fault {
+    /// The client's buffer is not there any more (its budget was destroyed):
+    /// the client's trouble.
+    ClientBuffer,
+    /// The device did not answer in time, or reported itself dead.
+    Device,
+}
+
+impl Fault {
+    /// Whether the fault ends the caller's session.
+    pub const fn ends_session(self) -> bool {
+        matches!(self, Fault::ClientBuffer)
+    }
+}
+
+/// Whether the fault retires the whole device, for every later client. Only a
+/// device fault does: a dead client must not cost its successors the disk
+/// (`docs/restart-r3.md`).
+pub const fn retires_device(fault: Fault) -> bool {
+    matches!(fault, Fault::Device)
+}
+
 /// The badge of the one capability to the driver that may send
 /// [`op::SHUTDOWN`]: the root task's.
 pub const SHUTDOWN_BADGE: u64 = 0x5348_5554;
@@ -399,6 +423,14 @@ mod badge_tests {
             }
         }
         assert_ne!(client_badge(u32::MAX), SHUTDOWN_BADGE);
+    }
+
+    #[test]
+    fn a_client_fault_ends_its_session_and_not_the_device() {
+        assert!(Fault::ClientBuffer.ends_session());
+        assert!(!retires_device(Fault::ClientBuffer));
+        assert!(retires_device(Fault::Device));
+        assert!(!Fault::Device.ends_session());
     }
 
     #[test]

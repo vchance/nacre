@@ -50,7 +50,7 @@ a client after the first boot.
 
 * Kernel feature `restart-test` (= `block`, x86-64): the boot options file's
   text becomes a seventh image, `options`. The root task reads
-  `kill-seed=N`, `service-kills=N` (default 3, at most 5: each kill is an own restart, and the policy gives up on a sixth in ten minutes) and
+  `kill-seed=N`, `service-kills=N` (default 3, at most 5; the seed at most 32 bits, root says what is wrong with an option it cannot read: each kill is an own restart, and the policy gives up on a sixth in ten minutes) and
   `restart-test=stale` (`nacre_supervise::kills::parse_options`, host-tested).
 * With it, the second start's client is `ROLE_RESTART` (or `ROLE_STALE`)
   instead of the second reader. The client draws its own schedule from the
@@ -65,6 +65,41 @@ a client after the first boot.
   build the stick per run, with the options file. Both also check the pool
   on the host (`nacre-fs check`, and the churn counter is at least the last
   answered commit).
+
+## A dead instance's request in the driver
+
+The driver serves one request at a time, and a dead instance may have one in
+flight, into a buffer its budget pays for. Destroying the budget under it
+would fault the transfer and, as the driver was, retire the device for every
+later instance. Two defences, both built:
+
+* Root makes one round trip to the driver (`INFO`) after `ENDED` and before
+  `DESTROY`: the driver answers it only after it has finished the request.
+* A copy into a client's buffer that went ends that client's session, not the
+  device (`nacre_blk::Fault`, `retires_device`; host-tested). Only a device
+  fault retires the device.
+
+## R5 preconditions
+
+* The driver's `OPEN` replaces the session for **any** badge. That is safe
+  only because the supervisor has ended and destroyed the old instance of a
+  client before it starts the next. It must not be widened to two live
+  clients, and a supervisor of drivers (R5) must keep the order.
+* Each instance's driver capability hangs from a node of its own (badged
+  `client_badge(instance)`), revoked with the instance.
+
+## What the harness shows
+
+The client's round is a durable commit of `/churn` and a non-durable one of
+`/atomic`. Root delays the end by a seeded 0 to 11 ms while commits go on,
+and the client logs the step it lost the session in. After each restart it
+checks: every durable commit answered is there; `/atomic` holds a commit
+that a durable one covered, whole (its hash holds), and at most one more; a
+non-durable commit that was answered and not covered may be gone; `SYNC` of
+any commit of the old generation answers `LOST`. `x86-files-restart` boots
+three seeds in a row and fails unless at least one kill of the sweep landed
+among a request (lost in a write or commit, or a commit that landed and was
+not answered).
 
 ## Where it differs from the design note
 

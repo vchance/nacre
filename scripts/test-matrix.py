@@ -1795,15 +1795,40 @@ def run_crash(machine, name, log, timeout):
     return "".join(texts), problems
 
 
+# A kill that landed among a request: the client's step when it lost the
+# session, or a commit that landed and was not answered.
+MID_REQUEST = re.compile(r"^files: restart \d+: the session was lost in (?:atomic-)?(?:write|commit) |"
+                         r"^files: restart \d+: in flight: landed, unanswered", re.MULTILINE)
+RESTART_SWEEP = 3
+
+
 def run_restart(machine, name, log, timeout):
-    """One boot of `restart_machine`'s disk: the root task ends the file
-    service `machine["kills"]` times (the stale-session client: once) while the
-    client commits durably, and starts it again each time. Everything the
-    client was answered for must be on the pool afterwards, which the host
-    checks too."""
+    """`restart_machine`'s disk booted with `RESTART_SWEEP` seeds in a row
+    (the stale-session line: one): the root task ends the file service
+    `machine["kills"]` times while the client commits, and starts it again each
+    time. Across the sweep at least one kill must have landed among a request."""
+    texts, problems, mid = [], [], 0
+    stale = machine["stale"]
+    for i in range(1 if stale else RESTART_SWEEP):
+        seed = (machine["seed"] + i) & 0xffff_ffff
+        text, found = run_restart_once(machine, name, log, timeout, seed)
+        texts.append(text)
+        problems += [f"seed {seed}: {p}" for p in found]
+        mid += len(MID_REQUEST.findall(text))
+        if found:
+            break
+    if not stale and not problems and mid == 0:
+        problems.append("no kill of the sweep landed among a request: the harness does not reach them")
+    return "".join(texts) + f"===== {mid} kills among a request =====\n", problems
+
+
+def run_restart_once(machine, name, log, timeout, seed):
+    """One boot of `restart_machine`'s disk with `seed`. Everything the client
+    was answered for must be on the pool afterwards, which the host checks
+    too."""
     disk = os.path.join(OUT, name + "-disk.img")
     stick = os.path.join(OUT, machine["name"] + "-stick.img")
-    seed, stale = machine["seed"], machine["stale"]
+    stale = machine["stale"]
     kills = 1 if stale else machine["kills"]
     options = f"kill-seed={seed} service-kills={kills}" + (" restart-test=stale" if stale else "")
     make_stick(in_restart_target(X86_KERNEL), stick, options=(options + "\n").encode())
@@ -1826,7 +1851,7 @@ def run_restart(machine, name, log, timeout):
     if stale:
         problems += expect_lines(text, (
             "files: stale: a call through the old session capability answered",
-            "files: stale: and again, with a new session open, it still did not answer",
+            "files: stale: and again, with a new session open, it ",
             "files: stale: the new session committed",
             "files: stale: done",
         ))

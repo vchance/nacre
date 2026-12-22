@@ -130,7 +130,11 @@ pub fn serve(
         }
         let asked = incoming.message.label;
         // A new client replaces the session, so the device can be used after
-        // the program that opened it is gone.
+        // the program that opened it is gone. For any badge: this is safe only
+        // because the supervisor ends and destroys the old instance of a
+        // client before it starts the next (`docs/design-restart.md` 6.1, and
+        // `docs/restart-r3.md`: an R5 precondition). It must not be widened:
+        // a second live client would take the first's session.
         if asked == op::OPEN && session.is_some() {
             close_session(buffers, &mut session);
         }
@@ -219,7 +223,12 @@ pub fn serve(
                 // predecessor's session is still here) gets the four words:
                 // the old buffer may be gone, and a copy into it must not
                 // retire the device.
-                info_answer(&mut gone, session.as_ref().filter(|s| s.badge == incoming.badge), &info, guarded_copy)
+                let (answered, close) =
+                    info_answer(session.as_ref().filter(|s| s.badge == incoming.badge), &info, guarded_copy);
+                if close {
+                    close_session(buffers, &mut session);
+                }
+                answered
             }
             Ok(Action::Read { block, bytes, .. }) => {
                 let Some(absolute) = placed(&shift, block) else {
@@ -340,17 +349,15 @@ fn open_session(
     reply_of(Status::Ok)
 }
 
-fn info_answer(
-    gone: &mut bool,
-    session: Option<&Session>,
-    info: &Info,
-    guarded_copy: bool,
-) -> (u32, [u64; 4]) {
+/// The answer to `INFO`, and whether the caller's session is to be closed: a
+/// copy into a buffer that went (its client's budget was destroyed) ends that
+/// session only. It says nothing of the device (`nacre_blk::retires_device`).
+fn info_answer(session: Option<&Session>, info: &Info, guarded_copy: bool) -> ((u32, [u64; 4]), bool) {
     let Some(session) = session else {
-        return (answer::OK, info_words(info));
+        return ((answer::OK, info_words(info)), false);
     };
     if !guarded_copy {
-        return (answer::OK, info_words(info));
+        return ((answer::OK, info_words(info)), false);
     }
     let record = info_record(info);
     // SAFETY: `session.at` is the client's buffer, mapped writable for this
@@ -358,10 +365,9 @@ fn info_answer(
     // bytes too. The copy is the guarded one, so a deleted buffer faults
     // here instead of ending the program.
     if unsafe { guarded::copy_out(&record, session.at as *mut u8) }.is_err() {
-        *gone = true;
-        return (answer::GONE, [0; 4]);
+        return ((answer::GONE, [0; 4]), nacre_blk::Fault::ClientBuffer.ends_session());
     }
-    (answer::OK, info_words(info))
+    ((answer::OK, info_words(info)), false)
 }
 
 fn transfer(
