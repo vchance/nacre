@@ -139,6 +139,44 @@ pub struct Plan {
     pub ranges: [Range; MOST_RANGES],
     /// How many there are.
     pub len: usize,
+    /// The first Nacre-type partition, the Pearl window, if the table checks.
+    pub pool: Option<Pool>,
+    /// How many Nacre-type partitions the table holds.
+    pub pools: u32,
+}
+
+/// The Pearl window: a partition of the Nacre type.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Pool {
+    /// Its entry, 1-based.
+    pub partition: u32,
+    /// First block.
+    pub first: u64,
+    /// How many blocks.
+    pub count: u64,
+}
+
+/// Bytes of a Pearl block, the unit of its labels (`fs::format::BLOCK`).
+pub const POOL_BLOCK: u64 = 4096;
+/// Bytes read at each end of the window: the label's block and what follows
+/// (or precedes) it.
+pub const SAMPLE_BYTES: u64 = 64 << 10;
+
+impl Pool {
+    /// Bytes of each end that are read, or `None` when the window is smaller
+    /// than one Pearl block or the drive's blocks do not divide one.
+    pub fn sample(&self, block_bytes: u32) -> Option<u64> {
+        let bb = u64::from(block_bytes);
+        (bb != 0 && POOL_BLOCK % bb == 0).then_some(())?;
+        let bytes = u128::from(self.count) * u128::from(bb) / u128::from(POOL_BLOCK) * u128::from(POOL_BLOCK);
+        let bytes = u64::try_from(bytes).ok().filter(|&b| b >= POOL_BLOCK)?;
+        Some(bytes.min(SAMPLE_BYTES))
+    }
+
+    /// Drive blocks the probe of both ends reads, at most.
+    pub fn blocks(&self, block_bytes: u32) -> u64 {
+        self.sample(block_bytes).map_or(0, |s| 2 * s / u64::from(block_bytes))
+    }
 }
 
 impl Plan {
@@ -171,7 +209,7 @@ const WINDOWS_RECOVERY: [u8; 16] = guid_of(0xde94bba4, 0x06d1, 0x4d40, [0xa1, 0x
 /// only, and only what this names.
 pub fn plan(head: &[u8], block_bytes: u32, disk_blocks: u64) -> Plan {
     let empty = Range { kind: Kind::Backup, partition: 0, first: 0, count: 0, read: false };
-    let mut plan = Plan { ranges: [empty; MOST_RANGES], len: 0 };
+    let mut plan = Plan { ranges: [empty; MOST_RANGES], len: 0, pool: None, pools: 0 };
     let backup = BACKUP_BLOCKS.min(disk_blocks);
     plan.push(Range { kind: Kind::Backup, partition: 0, first: disk_blocks - backup, count: backup, read: true });
     let block = block_bytes as usize;
@@ -209,6 +247,10 @@ pub fn plan(head: &[u8], block_bytes: u32, disk_blocks: u64) -> Plan {
         }
         let partition = number as u32 + 1;
         if entry[..16] == NACRE_POOL {
+            plan.pools += 1;
+            if plan.pool.is_none() {
+                plan.pool = Some(Pool { partition, first, count: last - first + 1 });
+            }
             let before = first.min(NEIGHBOUR);
             plan.push(Range { kind: Kind::Before, partition, first: first - before, count: before, read: before != 0 });
             let after = (disk_blocks - 1 - last).min(NEIGHBOUR);
@@ -220,6 +262,174 @@ pub fn plan(head: &[u8], block_bytes: u32, disk_blocks: u64) -> Plan {
         }
     }
     plan
+}
+
+/// What one end of the window holds, as a Pearl label block.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LabelState {
+    /// Not read.
+    Absent,
+    /// A label with the right magic and hash.
+    Present,
+    /// A block of zeros.
+    Zero,
+    /// Anything else, which includes the magic with a hash that is wrong.
+    Other,
+}
+
+impl LabelState {
+    /// The word the report uses.
+    pub fn name(self) -> &'static str {
+        match self {
+            LabelState::Absent => "absent",
+            LabelState::Present => "present",
+            LabelState::Zero => "zero",
+            LabelState::Other => "other",
+        }
+    }
+}
+
+/// The state of a block of the window; `is_label` says whether it is a label
+/// whose hash holds (`fs::format::Label::decode`, which this crate does not
+/// link), `magic` is the label's first eight bytes.
+pub fn label_state(block: &[u8], magic: &[u8; 8], is_label: &dyn Fn(&[u8]) -> bool) -> LabelState {
+    if block.len() < POOL_BLOCK as usize {
+        LabelState::Absent
+    } else if block.iter().all(|&b| b == 0) {
+        LabelState::Zero
+    } else if crate::zero::holds_label(block, magic) && is_label(block) {
+        LabelState::Present
+    } else {
+        LabelState::Other
+    }
+}
+
+/// What reading both ends of the window found.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Probe {
+    /// The window's first Pearl block.
+    pub start: LabelState,
+    /// Its last Pearl block.
+    pub end: LabelState,
+    /// Bytes read at each end.
+    pub sample: u64,
+    /// The first `sample` bytes are all zero.
+    pub head_zero: bool,
+    /// The last `sample` bytes (of the whole Pearl blocks) are all zero.
+    pub tail_zero: bool,
+    /// Either end starts with the label's magic, whatever follows.
+    pub magic: bool,
+}
+
+/// The reads of the window's two ends: the first and the last [`SAMPLE_BYTES`]
+/// of it, in reads of at most `room` and `max_transfer` bytes, each counted in
+/// `budget`. `read(lba, blocks)` gives what the drive returned. Reads only.
+/// `Ok(None)` when the window has no sample.
+pub fn probe_window<'a>(
+    pool: &Pool,
+    block_bytes: u32,
+    room: u64,
+    max_transfer: u64,
+    budget: &mut Budget,
+    magic: &[u8; 8],
+    is_label: &dyn Fn(&[u8]) -> bool,
+    read: &mut impl FnMut(u64, u64) -> Result<&'a [u8], &'static str>,
+) -> Result<Option<Probe>, &'static str> {
+    let Some(sample) = pool.sample(block_bytes) else {
+        return Ok(None);
+    };
+    let bb = u64::from(block_bytes);
+    let total = sample / bb;
+    let per = room.min(max_transfer) / POOL_BLOCK * POOL_BLOCK / bb;
+    if per == 0 {
+        return Err("a read is smaller than one Pearl block");
+    }
+    let whole = (u128::from(pool.count) * u128::from(bb) / u128::from(POOL_BLOCK) * u128::from(POOL_BLOCK) / u128::from(bb)) as u64;
+    let mut probe = Probe {
+        start: LabelState::Absent,
+        end: LabelState::Absent,
+        sample,
+        head_zero: true,
+        tail_zero: true,
+        magic: false,
+    };
+    for tail in [false, true] {
+        let base = pool.first + if tail { whole - total } else { 0 };
+        let mut done = 0;
+        while done < total {
+            let n = per.min(total - done);
+            if !budget.take(n) {
+                return Err("the read cap was reached before the blocks were");
+            }
+            let bytes = read(base + done, n)?;
+            let length = (n * bb) as usize;
+            let Some(bytes) = bytes.get(..length) else {
+                return Err("the drive returned less than was asked");
+            };
+            let zero = bytes.iter().all(|&b| b == 0);
+            if tail {
+                probe.tail_zero &= zero;
+                if done + n == total {
+                    probe.end = label_state(&bytes[length - POOL_BLOCK as usize..], magic, is_label);
+                    probe.magic |= crate::zero::holds_label(&bytes[length - POOL_BLOCK as usize..], magic);
+                }
+            } else {
+                probe.head_zero &= zero;
+                if done == 0 {
+                    probe.start = label_state(&bytes[..POOL_BLOCK as usize], magic, is_label);
+                    probe.magic |= crate::zero::holds_label(bytes, magic);
+                }
+            }
+            done += n;
+        }
+    }
+    Ok(Some(probe))
+}
+
+/// The lines about the Pearl window, from the plan and what the probe found
+/// (`None` when it did not run).
+pub fn pearl_lines(plan: &Plan, block_bytes: u32, probe: Option<&Probe>, line: &mut impl FnMut(fmt::Arguments)) {
+    let Some(pool) = plan.pool else {
+        line(format_args!("pearl: no partition of the Nacre type in a partition table that checks: no window to look at"));
+        line(format_args!("pearl: window not checked"));
+        return;
+    };
+    if plan.pools > 1 {
+        line(format_args!("pearl: {} partitions of the Nacre type; looking at the first only", plan.pools));
+    }
+    line(format_args!(
+        "pearl: window is partition {}, LBA {} to {} ({} blocks, {})",
+        pool.partition,
+        pool.first,
+        pool.first + pool.count - 1,
+        pool.count,
+        Size(pool.count, block_bytes)
+    ));
+    let Some(probe) = probe else {
+        line(format_args!("pearl: window not read"));
+        line(format_args!("pearl: window not checked"));
+        return;
+    };
+    let blocks = probe.sample / u64::from(block_bytes);
+    line(format_args!("pearl: label at start: {}", probe.start.name()));
+    line(format_args!("pearl: label at end: {}", probe.end.name()));
+    let yes = |b: bool| if b { "yes" } else { "no" };
+    line(format_args!("pearl: window all-zero in first {blocks} blocks: {}", yes(probe.head_zero)));
+    line(format_args!("pearl: window all-zero in last {blocks} blocks: {}", yes(probe.tail_zero)));
+    line(format_args!("pearl: {}", verdict(probe)));
+}
+
+/// The one-line verdict, without its `pearl: `.
+pub fn verdict(probe: &Probe) -> &'static str {
+    use LabelState::{Absent, Present, Zero};
+    match (probe.start, probe.end) {
+        (Present, Present) => "formatted pool",
+        (Present, _) | (_, Present) => "formatted pool, but the label at one end is not valid",
+        (Absent, _) | (_, Absent) => "window not checked",
+        (Zero, Zero) if probe.head_zero && probe.tail_zero => "window is zero",
+        _ if probe.magic => "window holds unknown data (a label magic without a valid label)",
+        _ => "window holds unknown data",
+    }
 }
 
 /// SHA-256, one block at a time.
@@ -884,5 +1094,143 @@ mod tests {
         let text = std::format!("{}", Capabilities(0x0000_0020_0f00_03ff));
         assert!(text.contains("queue entries at most 1024"), "{text}");
         assert!(text.contains("NVM command set yes"), "{text}");
+    }
+
+    // --- the Pearl window ---
+
+    const MAGIC: [u8; 8] = *b"NacreFS\0";
+
+    /// Stands in for `Label::decode`, which this crate does not link: a label
+    /// is the magic and a 1 after it.
+    fn is_label(block: &[u8]) -> bool {
+        block.get(8) == Some(&1)
+    }
+
+    fn label() -> [u8; 4096] {
+        let mut b = [0u8; 4096];
+        b[..8].copy_from_slice(&MAGIC);
+        b[8] = 1;
+        b
+    }
+
+    /// A 2 MiB drive of 4096 blocks whose Nacre partition is LBA 100 to 3999,
+    /// with `fill` run over its bytes (offset of the partition's first byte
+    /// is `100 * 512` in the vector).
+    fn drive_with(fill: impl FnOnce(&mut [u8])) -> Vec<u8> {
+        let mut d = std::vec![0u8; 4096 * 512];
+        fill(&mut d[100 * 512..4000 * 512]);
+        d
+    }
+
+    /// Runs the probe through a fake controller, which is sent reads and
+    /// nothing else; the bytes come from `d`. Returns the lines, the verdict
+    /// and the reads sent.
+    fn pearl(d: &[u8]) -> (Vec<String>, Vec<(u8, u64, u32)>) {
+        use crate::controller::{disable, Controller};
+        let table = disk_with(&[(NACRE_POOL, 100, 3999)]);
+        let plan = plan(&table, 512, 4096);
+        let pool = plan.pool.unwrap();
+        assert_eq!(pool, Pool { partition: 1, first: 100, count: 3900 });
+        let mut fake = crate::fake::Fake::new();
+        let cold = disable(&mut fake).unwrap();
+        let (mut c, space) = Controller::start(fake, cold, 0x1000_0000, None).unwrap();
+        c.hw().io.clear();
+        let mut budget = Budget::new().allowing(plan.blocks() + pool.blocks(512));
+        let before = budget.cap();
+        let mut read = |lba: u64, n: u64| -> Result<&[u8], &'static str> {
+            c.read(lba, n * 512, 0x2000_0000).map_err(|_| "read failed")?;
+            Ok(&d[(lba * 512) as usize..((lba + n) * 512) as usize])
+        };
+        let probe = probe_window(&pool, 512, 1 << 18, space.max_transfer, &mut budget, &MAGIC, &is_label, &mut read).unwrap();
+        assert_eq!(budget.cap(), before);
+        assert_eq!(budget.used(), pool.blocks(512));
+        let mut out = Vec::new();
+        pearl_lines(&plan, 512, probe.as_ref(), &mut |a| out.push(std::format!("{a}")));
+        (out, c.hw().io.clone())
+    }
+
+    #[test]
+    fn a_formatted_pool_is_said_to_be() {
+        let d = drive_with(|w| {
+            w[..4096].copy_from_slice(&label());
+            let at = w.len() / 4096 * 4096 - 4096;
+            w[at..at + 4096].copy_from_slice(&label());
+            w[8192..8200].fill(0x5a);
+        });
+        let (lines, io) = pearl(&d);
+        assert!(lines.contains(&"pearl: label at start: present".into()), "{lines:?}");
+        assert!(lines.contains(&"pearl: label at end: present".into()));
+        assert!(lines.contains(&"pearl: window all-zero in first 128 blocks: no".into()));
+        assert_eq!(lines.last().unwrap(), "pearl: formatted pool");
+        // Reads and nothing else, only the two ends: 128 blocks each, in
+        // the transfer the fake allows (64 blocks).
+        assert!(io.iter().all(|&(op, _, _)| op == 2), "{io:?}");
+        assert_eq!(io.iter().map(|&(_, _, n)| u64::from(n)).sum::<u64>(), 256);
+        assert_eq!(io[0].1, 100);
+        assert_eq!(io.last().unwrap().1 + u64::from(io.last().unwrap().2), 100 + 3896);
+    }
+
+    #[test]
+    fn a_zero_window_is_said_to_be_zero() {
+        let (lines, _) = pearl(&drive_with(|_| {}));
+        for want in [
+            "pearl: window is partition 1, LBA 100 to 3999 (3900 blocks, 1.9 MiB)",
+            "pearl: label at start: zero",
+            "pearl: label at end: zero",
+            "pearl: window all-zero in first 128 blocks: yes",
+            "pearl: window all-zero in last 128 blocks: yes",
+            "pearl: window is zero",
+        ] {
+            assert!(lines.iter().any(|l| l == want), "{want}: {lines:?}");
+        }
+    }
+
+    #[test]
+    fn other_data_is_unknown() {
+        // Data in the middle of the window is not looked at: zero ends.
+        let (lines, _) = pearl(&drive_with(|w| w[1 << 20] = 7));
+        assert_eq!(lines.last().unwrap(), "pearl: window is zero");
+        // Data past the label block, in the sample.
+        let (lines, _) = pearl(&drive_with(|w| w[5000] = 7));
+        assert!(lines.contains(&"pearl: label at start: zero".into()));
+        assert!(lines.contains(&"pearl: window all-zero in first 128 blocks: no".into()));
+        assert_eq!(lines.last().unwrap(), "pearl: window holds unknown data");
+        // Data where the label would be.
+        let (lines, _) = pearl(&drive_with(|w| w[..4096].fill(0xe5)));
+        assert!(lines.contains(&"pearl: label at start: other".into()));
+        assert_eq!(lines.last().unwrap(), "pearl: window holds unknown data");
+        // The magic with a hash that is wrong is said, and is not a pool.
+        let (lines, _) = pearl(&drive_with(|w| w[..8].copy_from_slice(&MAGIC)));
+        assert!(lines.contains(&"pearl: label at start: other".into()));
+        assert!(lines.last().unwrap().contains("magic"));
+        // One good label: a pool that is damaged.
+        let (lines, _) = pearl(&drive_with(|w| w[..4096].copy_from_slice(&label())));
+        assert!(lines.contains(&"pearl: label at end: zero".into()));
+        assert!(lines.last().unwrap().starts_with("pearl: formatted pool, but"));
+    }
+
+    #[test]
+    fn no_window_and_odd_blocks() {
+        let mut out = Vec::new();
+        pearl_lines(&plan(&[], 512, 4096), 512, None, &mut |a| out.push(std::format!("{a}")));
+        assert_eq!(out.last().unwrap(), "pearl: window not checked");
+        // A window smaller than a Pearl block, or on blocks that do not divide one.
+        let tiny = Pool { partition: 1, first: 0, count: 7 };
+        assert_eq!(tiny.sample(512), None);
+        assert_eq!(Pool { count: 8, ..tiny }.sample(512), Some(4096));
+        assert_eq!(Pool { count: 100_000, ..tiny }.sample(512), Some(SAMPLE_BYTES));
+        assert_eq!(Pool { count: 100, ..tiny }.sample(520), None);
+        assert_eq!(Pool { count: 100, ..tiny }.sample(8192), None);
+        assert_eq!(Pool { count: 100_000, ..tiny }.blocks(4096), 32);
+        let mut budget = Budget::new();
+        let mut read = |_: u64, _: u64| -> Result<&[u8], &'static str> { Err("no") };
+        assert_eq!(probe_window(&tiny, 512, 1 << 18, 1 << 18, &mut budget, &MAGIC, &is_label, &mut read), Ok(None));
+        // The cap is held: a window's reads are not allowed for by the first 34.
+        let big = Pool { count: 100_000, ..tiny };
+        assert!(probe_window(&big, 512, 1 << 18, 1 << 18, &mut Budget::new(), &MAGIC, &is_label, &mut read).is_err());
+        // A drive that answers short is not believed.
+        let mut read = |_: u64, _: u64| -> Result<&[u8], &'static str> { Ok(&[0u8; 512]) };
+        let mut budget = Budget::new().allowing(256);
+        assert!(probe_window(&big, 512, 1 << 18, 1 << 18, &mut budget, &MAGIC, &is_label, &mut read).is_err());
     }
 }

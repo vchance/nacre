@@ -15,7 +15,8 @@ target/laptop/hwreport-<rev>/EFI and target/laptop/nacre-hwreport-<rev>.img.
 
 With --nvme-report nothing is measured either: the kernel is REVISION's
 `nvme-report` build, which hands the PC's NVMe drive to the READ-ONLY driver,
-reads LBA 0 to 33 of it (Identify data, the GPT, a SHA-256), and writes one
+reads LBA 0 to 33 of it (Identify data, the GPT, a SHA-256), and the first and last 64 KiB of the Nacre
+partition, which say whether it holds a formatted Pearl pool, and writes one
 report file to the stick it was loaded from; never anything to the drive
 (docs/laptop-measurements.md). The stick is refused unless the driver in it is
 the build with no Write command at all: see `check_read_only`. It leaves
@@ -142,7 +143,18 @@ def parse_report(text):
         raise Refused("the report lacks the hash lines of " + ", ".join(missing) + ": the report must come from a "
                       "report stick built from this branch (the older ones do not hash the backup GPT, the "
                       "recovery partition or the blocks around the window); build one and make a new report")
-    return dict(serial=serial, nsid=nsid, block=block, first=first, count=count, blocks=blocks)
+    # What a report stick built since the Pearl check says of the window; an
+    # older report has no such line and parses all the same. It is information,
+    # not a condition: the zeroing stick looks at the window itself.
+    verdicts = [line for line in lines if line in PEARL_VERDICTS or line.startswith("pearl: window holds unknown data")
+                or line.startswith("pearl: formatted pool")]
+    pearl = verdicts[-1][len("pearl: "):] if len(verdicts) == 1 else None
+    return dict(serial=serial, nsid=nsid, block=block, first=first, count=count, blocks=blocks, pearl=pearl)
+
+
+# The verdict lines of the report's Pearl check (nvme/src/report.rs `verdict`),
+# less the two that carry a detail.
+PEARL_VERDICTS = ("pearl: formatted pool", "pearl: window is zero", "pearl: window not checked")
 
 
 def gate_text(window):
@@ -239,6 +251,8 @@ def main():
             sys.exit(f"refusing to make a write stick from {arguments[0]}: {why}")
         print("window: serial {serial}, namespace {nsid}, {block}-byte blocks, first block {first}, "
               "{count} blocks ({mib} MiB)".format(**window, mib=window["count"] * window["block"] >> 20))
+        if window["pearl"]:
+            print("the report says of the Nacre partition: " + window["pearl"])
         del arguments[0]
     if len(arguments) != 1 or arguments[0].startswith("-"):
         sys.exit(__doc__)
