@@ -863,7 +863,7 @@ differences are the smallest safe readings of the stage text.
   (about 4 s); fuzz target `net_proto`.
 - **Address.** Static: `net`'s argument carries the IPv4 address and gateway
   (prefix 24); root passes slirp's 10.0.2.15 and 10.0.2.2. DHCP and DNS are
-  N4, as the stage table says.
+  N4 (11.2).
 - **One thread.** `net` is one data thread. The control endpoint is polled
   with a zero-deadline `receive` once per pass, so a control call waits at
   most one idle tick (2 ms). Two threads (5.6) come when something needs
@@ -945,6 +945,88 @@ this text (tests: `net/tests/review.rs`, `virtio/tests/net.rs`, the
 4. **Keep both** `STOP` (with its own badge) and the end of the domain as
    the guaranteed way to stop the service.
 
+### 11.2 N4 as built
+
+DHCP and DNS wired into the `net` service. The client and the resolver
+(`nacre_net::{dhcp, dns, arp_cache}`) were already merged and fuzzed; this
+stage is the glue, all of it in `nacre_net::stack` so that it is host-tested
+(`net/tests/service_dhcp.rs`, 23 tests) and `net` only drives it.
+
+- **Address.** `Stack::new_dhcp` starts with no address and runs the client
+  itself: DISCOVER, REQUEST, bound; renew at T1 by unicast (to the MAC the
+  ACK came from, or ARP's), rebind at T2 by broadcast, and on expiry or a NAK
+  the address is gone and DHCP starts over. `net` gets DHCP when its argument
+  is 0 (root passes 0 in the `net-dhcp` kernel, whose marker image `dhcp`
+  says so); a static address still works and has no DHCP and no resolver.
+  The stack draws the client's and the resolver's randomness from its own
+  keyed generator (`hash`), so nothing new is asked of `net`.
+- **No address.** Nothing but DHCP leaves, and DHCP answers are accepted
+  only from the wire's door (`receive`, never `receive_local`), to the
+  limited broadcast or to us, from port 67 and a host address, to port 68
+  (which no socket may bind while DHCP runs). ARP and ICMP are not answered
+  and sends, pings and names are refused with the new `NoLease` (13). A
+  link that goes down and comes back starts DHCP over (the network may be
+  another). While the link is down `next_deadline` does not report timers
+  that need a send, so the service does not spin.
+- **A new lease** with another address (or prefix or router) ends what was
+  made for the old one: frames held for ARP and pings end with `NoLease`, the
+  queue of frames is dropped, the ARP cache starts empty. A lease with
+  another resolver ends every name in flight as `Timeout` and empties every
+  cache; a renewal that changes nothing changes nothing.
+- **Names.** `RESOLVE` (6): the name is in the pool (1 to 253 bytes), the
+  grant (`inline[0]`) must be one the session holds and allow `resolve`; the
+  grant's `remote` does not apply (6.1). The answer carries the number of
+  addresses (`handle`), up to four (`a`, `b`, `proto::pack_addrs`) and the
+  TTL (`length`). New statuses: `NoName` (14, NXDOMAIN or no A record),
+  `DnsFailed` (15, SERVFAIL, truncated) and `Timeout` (9, three tries two
+  seconds apart). The query leaves from a random ephemeral port that no
+  socket may take while it is in flight, to the first resolver of the
+  lease, after the ARP cache knows the way to it (so ARP does not use up a
+  try), and is checked against the grant's liveness again when it leaves.
+  Revoking the grant, ending the session or the device going away ends it.
+- **Per-session accounting.** Open question 4 is decided as the lean: one
+  resolver (and cache of 8 names) per session, two queries in flight per
+  session, nothing shared, so one session cannot learn from timing what
+  another resolved. The cache dies with the session (a new session in the
+  same place starts empty). The session itself is charged to the grant it
+  was opened under as before, and ends with it. `Resolver` became generic
+  over its sizes (`Resolver<CACHE, PENDING>`, defaults unchanged) to keep
+  ten of them small, and gained `cancel`.
+- **`LEASE`** (7): the address, prefix, router, first two resolvers and
+  seconds of lease left (`u32::MAX` for a static address). The grant must be
+  one the session holds and must allow something (a grant of no roles gets
+  `Denied`). Remaining time is counted from when the stack applied the lease,
+  not from the exchange's start (a few milliseconds).
+- **Client library.** `Session::resolve(grant, name)`, `Session::lease(grant)`.
+- **Test.** `x86-net-dhcp-q35` (about 4 s): QEMU's user network gives
+  10.0.2.15/24, router 10.0.2.2, resolver 10.0.2.3, 86 400 s; `netcheck`
+  (argument 1) waits for the lease, checks it, the refusals above, resolves
+  `localhost` and `example.com` and then runs the N3 checks on the leased
+  address. The capture must show DISCOVER/REQUEST from 0.0.0.0 to the
+  broadcast, the replies, and a query from an ephemeral port to 10.0.2.3:53
+  with its answer. **What the resolver says is the host's:** slirp forwards
+  to the host's resolver, so the line requires that it *answered* (an
+  address, NXDOMAIN or SERVFAIL; a timeout fails) and only reports whether
+  names had addresses. An offline runner passes with "no name had an
+  address". A scripted responder for names is not possible: the resolver's
+  address and port are fixed by the lease.
+- **Fuzz.** No new parser, so no new target: `net_proto` grew `RESOLVE` and
+  `LEASE`, a DHCP start (first byte's low bit), canned DHCP and DNS replies
+  when a record asks for them, and the properties that every DNS query is
+  permitted by a live grant with `resolve` and DHCP sends only 68 to 67.
+- **Deferred.** (1) No address conflict detection: ARP's conflict report is
+  counted (`arp_conflicts`) but no probe is sent before use and no
+  DECLINE after (RFC 2131 3.1.5, RFC 5227). (2) A link that flaps loses the
+  address and asks again (no DNAv4 / INIT-REBOOT). (3) A renewal's unicast
+  goes to the server's MAC as last seen, or ARP's, else the broadcast MAC.
+  (4) Only the first DHCP resolver is used (no fallback to the second, no
+  per-server health). (5) No TCP fallback for truncated answers, no AAAA,
+  no search list, no `/etc/hosts` equivalent. (6) A name is not bound to a
+  grant (open question 1). (7) The lease is printed on the console and not
+  pushed to clients: they ask with `LEASE`. (8) Unsolicited ARP
+  announcement on bind. (9) The unseeded-generator path and a real
+  hostile DHCP server on the wire are only host-tested.
+
 ## 12. Open questions
 
 1. **A grant by host name.** "This program may reach `example.org`" needs
@@ -954,10 +1036,8 @@ this text (tests: `net/tests/review.rs`, `virtio/tests/net.rs`, the
    capability spaces. Is that enough for the first uses?
 3. **Rate limits in the grant** (6.1 `rate`): which unit, and whether they
    belong in N3 or N7.
-4. **Who gets the DHCP-learned DNS server's answers.** Every client with
-   `resolve` shares one cache, so a client can learn by timing what others
-   have resolved. Cache per session (no sharing, more queries) or shared?
-   *Lean:* per session, since the queries are cheap.
+4. **Who gets the DHCP-learned DNS server's answers.** *Decided in N4
+   (11.2):* a cache per session, no sharing.
 5. **The function spent on a missing `ACCESS_PLATFORM`.** The feature bits
    can only be read after the claim (4.1 step 3). Should `PCI_INFO` report
    virtio device features before the claim (a kernel change)?

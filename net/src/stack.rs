@@ -5,15 +5,24 @@
 //! frames the device delivered and the requests clients wrote; it gets back
 //! frames to send, datagrams to hand to clients and completions to post.
 //!
-//! Stage N3 has UDP and ICMP echo only. A static address is given at the
-//! start; the DHCP client (N4) will set it. TCP (N5) will use [`IsnKey`]
-//! from [`Stack::isn_key`].
+//! Stage N4 adds the address and the names. [`Stack::new`] takes a static
+//! address; [`Stack::new_dhcp`] starts with none and runs the DHCP client
+//! ([`crate::dhcp`]) itself: lease, renew, rebind, expiry. Nothing but DHCP
+//! is sent or accepted while there is no address, and a lost lease ends
+//! what waited on the old one. Names are resolved by one stub resolver per
+//! session ([`crate::dns`]), so a session's cache is its own and ends with
+//! it (design 12, question 4); a `RESOLVE` is checked against the grant's
+//! `resolve` role and its query is checked again when it leaves. DHCP and
+//! DNS answers are taken from the wire's door only, never from the
+//! loopback's. TCP (N5) will use [`IsnKey`] from [`Stack::isn_key`].
 
 use crate::arp::{self, Operation};
 use crate::arp_cache::{self, ArpCache, Local as ArpLocal, Lookup, Output};
+use crate::dhcp::{self, Lease};
+use crate::dns::{self, Answer, Failure, Poll as DnsPoll, Received as DnsReceived, Resolver, Started};
 use crate::frame::{self, Payload};
 use crate::grant::{self, role, Flow, Local, Spec, Tree};
-use crate::proto::{Status, HANDLES, MAX_PAYLOAD, MAX_PING};
+use crate::proto::{Status, HANDLES, MAX_NAME, MAX_PAYLOAD, MAX_PING};
 use crate::tcp::siphash::siphash24;
 use crate::tcp::IsnKey;
 use crate::{ethernet, icmp, ipv4, udp, Error, Ipv4Addr, Mac};
@@ -43,6 +52,10 @@ pub const HEADER: usize = 12;
 pub const TX_HEADER: [u8; HEADER] = [0; HEADER];
 /// How long a ping waits.
 pub const PING_TIMEOUT_MS: u64 = 3_000;
+/// Names one session may have in flight, and cached: each session has a
+/// resolver of its own, so these stay small.
+pub const RESOLVES_PER_SESSION: usize = 2;
+pub const CACHE_PER_SESSION: usize = 8;
 
 /// Whether `header` is the one header the stack writes: 12 bytes, all zero.
 /// A nonzero `flags` or `gso_type` would ask the device for an offload that
@@ -67,6 +80,8 @@ pub enum Kind {
     Ping { status: Status, rtt_ms: u32 },
     /// A posted receive buffer given back unused.
     Recv(Status),
+    /// A name resolved, or why not.
+    Resolve(Result<Answer, Status>),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -120,6 +135,15 @@ pub struct Stats {
     pub unreachable_sent: u64,
     pub unreachable_limited: u64,
     pub events_lost: u64,
+    /// DHCP messages refused by the client (wrong xid, server, state).
+    pub dhcp_dropped: u64,
+    /// Leases taken (first and renewed) and lost.
+    pub leases: u64,
+    pub leases_lost: u64,
+    /// DNS datagrams from the wire that no query of ours matched.
+    pub dns_ignored: u64,
+    /// Another host claimed our address in ARP.
+    pub arp_conflicts: u64,
 }
 
 /// The largest frame, without the virtio header.
@@ -174,6 +198,18 @@ impl Udp {
     }
 }
 
+/// A name being resolved for a session; its token in the session's
+/// resolver is its place in `resolves`.
+#[derive(Clone, Copy)]
+struct ResolveRec {
+    tag: u64,
+    owner: Owner,
+    /// The source port of the query: not to be given to a socket.
+    port: u16,
+}
+
+type SessionResolver = Resolver<CACHE_PER_SESSION, RESOLVES_PER_SESSION>;
+
 #[derive(Clone, Copy)]
 struct Session {
     open: bool,
@@ -183,10 +219,21 @@ struct Session {
     opener: Owner,
     grants: [Option<Owner>; GRANTS_PER_SESSION],
     sockets: [Option<Udp>; HANDLES],
+    /// The session's own resolver and cache; a new session starts empty.
+    resolver: SessionResolver,
+    resolves: [Option<ResolveRec>; RESOLVES_PER_SESSION],
 }
 
 impl Session {
-    const CLOSED: Session = Session { open: false, token: 0, opener: (0, 0), grants: [None; GRANTS_PER_SESSION], sockets: [None; HANDLES] };
+    const CLOSED: Session = Session {
+        open: false,
+        token: 0,
+        opener: (0, 0),
+        grants: [None; GRANTS_PER_SESSION],
+        sockets: [None; HANDLES],
+        resolver: SessionResolver::sized(Ipv4Addr::UNSPECIFIED),
+        resolves: [None; RESOLVES_PER_SESSION],
+    };
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -261,10 +308,56 @@ enum Route {
     Pending,
 }
 
+/// What the stack knows of its address, for a `LEASE` query.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LeaseInfo {
+    pub address: Ipv4Addr,
+    pub prefix: u8,
+    pub router: Option<Ipv4Addr>,
+    pub dns: [Ipv4Addr; dhcp::MAX_DNS],
+    pub dns_count: u8,
+    /// Seconds of lease left; `u32::MAX` for a static address.
+    pub remaining_secs: u32,
+    /// The address came from DHCP.
+    pub dhcp: bool,
+}
+
+/// The answer to [`Stack::resolve`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Resolved {
+    /// From the session's cache, now.
+    Done(Answer),
+    /// An [`Event`] of kind [`Kind::Resolve`] will say how it ended.
+    Pending,
+}
+
+fn dns_status(failure: Failure) -> Status {
+    match failure {
+        Failure::NxDomain | Failure::NoData => Status::NoName,
+        Failure::ServerFailure | Failure::Truncated => Status::DnsFailed,
+        Failure::Timeout => Status::Timeout,
+    }
+}
+
 pub struct Stack {
     cfg: Config,
     link_up: bool,
+    /// The link has been up at least once: a later up is a new link.
+    seen_up: bool,
+    /// The link came back: DHCP starts over at the next `transmit`.
+    relink: bool,
     gone: bool,
+    /// The DHCP client, if the address is not static, and the lease it holds
+    /// with the time it was taken.
+    dhcp: Option<dhcp::Client>,
+    lease: Option<(Lease, u64)>,
+    /// The MAC the last accepted DHCP message came from: where a renewal
+    /// goes if ARP has not learned the server.
+    server_mac: Option<Mac>,
+    /// The resolver's server (a lease's first DNS server), or none.
+    dns_server: Ipv4Addr,
+    /// The last time the stack was given, for `next_deadline`.
+    last_now: u64,
     /// The ISN key (5.4: fresh from the entropy source every boot) and the
     /// key for everything else that must not be guessed: session tokens,
     /// ephemeral ports, ping identifiers.
@@ -333,6 +426,25 @@ pub fn wipe(bytes: &mut [u8]) {
 }
 
 impl Stack {
+    /// A stack with no address that asks for one by DHCP from `now` on. The
+    /// rest as [`Stack::new`]. Until a lease arrives nothing but DHCP is sent
+    /// and every request that needs an address is refused as `NoLease`.
+    pub fn new_dhcp(mac: Mac, now: u64, key: [u8; 32]) -> Stack {
+        let config = Config { mac, ip: Ipv4Addr::UNSPECIFIED, prefix: 32, gateway: Ipv4Addr::UNSPECIFIED };
+        let mut stack = Stack::new(config, key);
+        let rand = stack.hash(b"dhcp");
+        stack.dhcp = Some(dhcp::Client::new(mac, now, rand));
+        stack.last_now = now;
+        stack
+    }
+
+    /// As [`Stack::new_dhcp`], and the caller's copy of the key is wiped.
+    pub fn new_dhcp_wiping(mac: Mac, now: u64, key: &mut [u8; 32]) -> Stack {
+        let stack = Stack::new_dhcp(mac, now, *key);
+        wipe(key);
+        stack
+    }
+
     /// A stack with a static address. `key` is 32 bytes from the kernel's
     /// seeded generator (`user::entropy::fill`, never `fill_weak`); the
     /// caller must refuse to start without them. The first half is the ISN
@@ -348,7 +460,14 @@ impl Stack {
         Stack {
             cfg: config,
             link_up: false,
+            seen_up: false,
+            relink: false,
             gone: false,
+            dhcp: None,
+            lease: None,
+            server_mac: None,
+            dns_server: Ipv4Addr::UNSPECIFIED,
+            last_now: 0,
             isn,
             secret,
             counter: 0,
@@ -404,7 +523,50 @@ impl Stack {
     }
 
     pub fn link(&mut self, up: bool) {
+        if up && !self.link_up && self.seen_up {
+            // A link that went away may come back to another network.
+            self.relink = true;
+        }
+        self.seen_up |= up;
         self.link_up = up;
+    }
+
+    /// Whether the stack has an address (a static one, or a lease).
+    pub fn bound(&self) -> bool {
+        self.cfg.ip != Ipv4Addr::UNSPECIFIED
+    }
+
+    /// The address, router and resolvers in use, if there is an address.
+    pub fn lease_info(&self, now: u64) -> Option<LeaseInfo> {
+        if !self.bound() {
+            return None;
+        }
+        // A lease past its end is no address, even if the link has been down
+        // and nothing has run the client's timers.
+        if self.lease.is_some_and(|(l, since)| now.saturating_sub(since) / 1000 >= u64::from(l.lease_secs)) {
+            return None;
+        }
+        let router = (self.cfg.gateway != Ipv4Addr::UNSPECIFIED).then_some(self.cfg.gateway);
+        Some(match self.lease {
+            Some((l, since)) => LeaseInfo {
+                address: self.cfg.ip,
+                prefix: self.cfg.prefix,
+                router,
+                dns: l.dns,
+                dns_count: l.dns_count,
+                remaining_secs: l.lease_secs.saturating_sub(u32::try_from(now.saturating_sub(since) / 1000).unwrap_or(u32::MAX)),
+                dhcp: true,
+            },
+            None => LeaseInfo {
+                address: self.cfg.ip,
+                prefix: self.cfg.prefix,
+                router,
+                dns: [Ipv4Addr::UNSPECIFIED; dhcp::MAX_DNS],
+                dns_count: 0,
+                remaining_secs: u32::MAX,
+                dhcp: false,
+            },
+        })
     }
 
     pub fn grants(&self) -> &Tree {
@@ -513,7 +675,7 @@ impl Stack {
         // A session is charged to the grant it is opened under.
         self.grants.take_session(index).map_err(map_grant)?;
         if let Some(s) = self.sessions.get_mut(slot) {
-            *s = Session { open: true, token, opener: owner, ..Session::CLOSED };
+            *s = Session { open: true, token, opener: owner, resolver: SessionResolver::sized(self.dns_server), ..Session::CLOSED };
             if let Some(first) = s.grants.first_mut() {
                 *first = Some(owner);
             }
@@ -641,13 +803,24 @@ impl Stack {
                 self.end_ping(k, Status::Revoked, 0);
             }
         }
+        for n in 0..SESSIONS {
+            for k in 0..RESOLVES_PER_SESSION {
+                let Some(rec) = self.sessions.get(n).and_then(|s| s.resolves.get(k)).copied().flatten() else { continue };
+                if revoked(rec.owner) {
+                    self.end_resolve(n, k, Err(Status::Revoked));
+                }
+            }
+        }
         Ok(Revoked { nodes: mask, sessions: ended })
     }
 
     // ---- sockets ----
 
     fn port_in_use(&self, port: u16) -> bool {
-        self.sessions.iter().flat_map(|s| s.sockets.iter().flatten()).any(|u| u.port == port)
+        // 68 is DHCP's while it runs; a query's source port is its alone.
+        (self.dhcp.is_some() && port == dhcp::CLIENT_PORT)
+            || self.sessions.iter().flat_map(|s| s.sockets.iter().flatten()).any(|u| u.port == port)
+            || self.sessions.iter().flat_map(|s| s.resolves.iter().flatten()).any(|r| r.port == port)
     }
 
     fn ephemeral(&mut self) -> Option<u16> {
@@ -771,6 +944,13 @@ impl Stack {
                 self.end_ping(k, Status::Gone, 0);
             }
         }
+        for n in 0..SESSIONS {
+            for k in 0..RESOLVES_PER_SESSION {
+                if self.sessions.get(n).and_then(|s| s.resolves.get(k)).is_some_and(Option::is_some) {
+                    self.end_resolve(n, k, Err(Status::Gone));
+                }
+            }
+        }
         self.out_len = 0;
     }
 
@@ -783,8 +963,13 @@ impl Stack {
     }
 
     fn ip_frame(&mut self, dst_mac: Mac, dst: Ipv4Addr, protocol: u8, payload: &[u8], owner: Option<Owner>, session: Option<usize>) -> Option<Frame> {
+        self.ip_frame_from(self.cfg.ip, dst_mac, dst, protocol, payload, owner, session)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn ip_frame_from(&mut self, src: Ipv4Addr, dst_mac: Mac, dst: Ipv4Addr, protocol: u8, payload: &[u8], owner: Option<Owner>, session: Option<usize>) -> Option<Frame> {
         let mut frame = Frame { owner, session: session.map(|s| s as u8), ..Frame::EMPTY };
-        let repr = ipv4::Repr { tos: 0, id: self.next_id(), dont_fragment: true, ttl: 64, protocol, src: self.cfg.ip, dst };
+        let repr = ipv4::Repr { tos: 0, id: self.next_id(), dont_fragment: true, ttl: 64, protocol, src, dst };
         ethernet::emit_header(&mut frame.bytes, dst_mac, self.cfg.mac, ethernet::ETHERTYPE_IPV4).ok()?;
         let body = frame.bytes.get_mut(ethernet::HEADER_LEN..)?;
         let n = ipv4::emit(body, &repr, payload).ok()?;
@@ -818,13 +1003,22 @@ impl Stack {
         grant::Prefix { addr: self.cfg.ip, len: self.cfg.prefix }.contains(ip)
     }
 
+    /// The next hop for `dst`: itself on the subnet, else the gateway (the
+    /// unspecified address if there is none).
+    fn hop(&self, dst: Ipv4Addr) -> Ipv4Addr {
+        if self.in_subnet(dst) { dst } else { self.cfg.gateway }
+    }
+
     /// Where a frame for `dst` goes: our own MAC for our own address (the
     /// service loops it back), the cache's answer, or a held slot waits.
     fn route(&mut self, now: u64, session: usize, dst: Ipv4Addr) -> Result<Route, Status> {
         if dst == self.cfg.ip {
             return Ok(Route::Mac(self.cfg.mac));
         }
-        let hop = if self.in_subnet(dst) { dst } else { self.cfg.gateway };
+        let hop = self.hop(dst);
+        if hop == Ipv4Addr::UNSPECIFIED {
+            return Err(Status::Unreachable);
+        }
         if let Some(mac) = self.arp.peek(now, hop) {
             return Ok(Route::Mac(mac));
         }
@@ -861,7 +1055,7 @@ impl Stack {
                 Ok(Sent::Done)
             }
             Route::Pending => {
-                let hop = if self.in_subnet(dst) { dst } else { self.cfg.gateway };
+                let hop = self.hop(dst);
                 let slot = self.held.iter().position(|h| !h.used).ok_or(Status::Full)?;
                 if let Some(h) = self.held.get_mut(slot) {
                     *h = Held { used: true, hop, session, tag, kind, mac: None, frame };
@@ -906,6 +1100,8 @@ impl Stack {
             Err(Status::Gone)
         } else if !self.link_up {
             Err(Status::Down)
+        } else if !self.bound() {
+            Err(Status::NoLease)
         } else {
             Ok(())
         }
@@ -982,6 +1178,240 @@ impl Stack {
         }
     }
 
+    /// `LEASE`: [`Stack::lease_info`] for a session that holds a grant that
+    /// allows something (a grant of no roles has no business with the
+    /// address).
+    pub fn lease_for(&self, now: u64, session: usize, grant: u64) -> Result<LeaseInfo, Status> {
+        let owner = self.held_grant(session, grant)?;
+        let spec = self.grants.spec(usize::from(owner.0)).ok_or(Status::Revoked)?;
+        if spec.roles == 0 {
+            return Err(Status::Denied);
+        }
+        self.lease_info(now).ok_or(Status::NoLease)
+    }
+
+    /// `RESOLVE`: the A records of `name` through the session's resolver.
+    /// The grant must allow `resolve`; the query leaves from an ephemeral
+    /// port the stack picks and is checked against the grant again when it
+    /// leaves. A session may have [`RESOLVES_PER_SESSION`] in flight.
+    pub fn resolve(&mut self, now: u64, session: usize, grant: u64, name: &[u8], tag: u64) -> Result<Resolved, Status> {
+        self.can_send()?;
+        self.last_now = now;
+        if name.is_empty() || name.len() > MAX_NAME {
+            return Err(Status::Invalid);
+        }
+        let owner = self.held_grant(session, grant)?;
+        let spec = *self.grants.spec(usize::from(owner.0)).ok_or(Status::Revoked)?;
+        let flow = Flow { role: role::RESOLVE, remote: None, remote_port: None, local: None };
+        if !grant::permits(&spec, &flow) {
+            return Err(Status::Denied);
+        }
+        if self.dns_server == Ipv4Addr::UNSPECIFIED || self.hop(self.dns_server) == Ipv4Addr::UNSPECIFIED {
+            return Err(Status::Unreachable);
+        }
+        let slot = self
+            .sessions
+            .get(session)
+            .and_then(|s| s.resolves.iter().position(Option::is_none))
+            .ok_or(Status::Full)?;
+        for _ in 0..4 {
+            let id = self.hash(b"dns id") as u16;
+            let port = self.ephemeral().ok_or(Status::Full)?;
+            let case_bits = self.hash(b"dns 0x20");
+            let s = self.sessions.get_mut(session).ok_or(Status::Denied)?;
+            match s.resolver.resolve(now, slot as u32, name, id, port, case_bits) {
+                Ok(Started::Done(Ok(answer))) => return Ok(Resolved::Done(answer)),
+                Ok(Started::Done(Err(failure))) => return Err(dns_status(failure)),
+                Ok(Started::Pending) => {
+                    if let Some(r) = s.resolves.get_mut(slot) {
+                        *r = Some(ResolveRec { tag, owner, port });
+                    }
+                    return Ok(Resolved::Pending);
+                }
+                Err(dns::StartError::Collision) => {}
+                Err(dns::StartError::Busy) => return Err(Status::Full),
+                Err(dns::StartError::BadName | dns::StartError::BadPort) => return Err(Status::Invalid),
+            }
+        }
+        Err(Status::Full)
+    }
+
+    /// Ends the resolve in `slot` of `session` with `result`: its query is
+    /// cancelled and the client is told.
+    fn end_resolve(&mut self, session: usize, slot: usize, result: Result<Answer, Status>) {
+        let Some(s) = self.sessions.get_mut(session) else { return };
+        let Some(rec) = s.resolves.get_mut(slot).and_then(Option::take) else { return };
+        s.resolver.cancel(slot as u32);
+        self.push_event(session, rec.tag, Kind::Resolve(result));
+    }
+
+    /// A new lease, or the same one longer: the interface takes its address,
+    /// prefix and router, and the resolver its server. A different address
+    /// ends everything that was made for the old one.
+    fn apply_lease(&mut self, now: u64, lease: Lease) {
+        let gateway = lease.router.unwrap_or(Ipv4Addr::UNSPECIFIED);
+        let config = Config { mac: self.cfg.mac, ip: lease.address, prefix: lease.prefix_len, gateway };
+        if config != self.cfg {
+            self.reconfigure(config);
+        }
+        let since = self.dhcp.as_ref().map_or(now, dhcp::Client::leased_at);
+        self.lease = Some((lease, since));
+        let server = lease.dns_servers().iter().copied().find(|&d| d != lease.address).unwrap_or(Ipv4Addr::UNSPECIFIED);
+        self.set_dns(server, Status::Timeout);
+        self.stats.leases += 1;
+    }
+
+    /// The lease is gone: no address, and what waited on it ends.
+    fn lost(&mut self) {
+        self.reconfigure(Config { mac: self.cfg.mac, ip: Ipv4Addr::UNSPECIFIED, prefix: 32, gateway: Ipv4Addr::UNSPECIFIED });
+        self.lease = None;
+        self.set_dns(Ipv4Addr::UNSPECIFIED, Status::NoLease);
+        self.stats.leases_lost += 1;
+    }
+
+    /// Frames and pings made for the old address end (`NoLease`), the ARP
+    /// cache (what it learned is of the old network) starts empty.
+    fn reconfigure(&mut self, config: Config) {
+        for k in 0..HELD {
+            self.finish_held(k, Status::NoLease);
+        }
+        for k in 0..PINGS {
+            self.end_ping(k, Status::NoLease, 0);
+        }
+        self.out_len = 0;
+        self.arp = ArpCache::new();
+        self.cfg = config;
+    }
+
+    /// A different resolver ends the queries to the old one (as timeouts,
+    /// now) and empties every cache.
+    fn set_dns(&mut self, server: Ipv4Addr, ended: Status) {
+        if server == self.dns_server {
+            return;
+        }
+        self.dns_server = server;
+        for n in 0..SESSIONS {
+            for k in 0..RESOLVES_PER_SESSION {
+                if self.sessions.get(n).and_then(|s| s.resolves.get(k)).is_some_and(Option::is_some) {
+                    self.end_resolve(n, k, Err(ended));
+                }
+            }
+            if let Some(s) = self.sessions.get_mut(n).filter(|s| s.open) {
+                s.resolver.set_server(server);
+            }
+        }
+    }
+
+    /// Ends every query in flight of session `n` with `status`.
+    fn fail_resolves(&mut self, n: usize, status: Status) {
+        for k in 0..RESOLVES_PER_SESSION {
+            if self.sessions.get(n).and_then(|s| s.resolves.get(k)).is_some_and(Option::is_some) {
+                self.end_resolve(n, k, Err(status));
+            }
+        }
+    }
+
+    fn restart_dhcp(&mut self, now: u64) {
+        if self.dhcp.is_none() {
+            return;
+        }
+        if self.bound() {
+            self.lost();
+        }
+        let rand = self.hash(b"dhcp");
+        self.dhcp = Some(dhcp::Client::new(self.cfg.mac, now, rand));
+        self.server_mac = None;
+    }
+
+    /// The DHCP client's next message as a frame; a lease it reports is
+    /// applied on the way. `None` when it has nothing to send.
+    fn poll_dhcp(&mut self, now: u64) -> Option<Frame> {
+        loop {
+            let rand = self.hash(b"dhcp");
+            let mut buf = [0u8; 576];
+            let output = self.dhcp.as_mut()?.poll(now, rand, &mut buf)?;
+            match output {
+                dhcp::Output::Transmit(tx) => {
+                    let payload = buf.get(..tx.len)?;
+                    let mut datagram = [0u8; udp::HEADER_LEN + 576];
+                    let d = udp::Datagram { src_port: dhcp::CLIENT_PORT, dst_port: dhcp::SERVER_PORT, payload };
+                    let n = udp::emit(&mut datagram, tx.src_ip, tx.dst_ip, &d).ok()?;
+                    let mac = if tx.dst_ip == Ipv4Addr::BROADCAST {
+                        Mac::BROADCAST
+                    } else {
+                        self.arp.peek(now, tx.dst_ip).or(self.server_mac).unwrap_or(Mac::BROADCAST)
+                    };
+                    return self.ip_frame_from(tx.src_ip, mac, tx.dst_ip, ipv4::PROTO_UDP, datagram.get(..n)?, None, None);
+                }
+                dhcp::Output::Bound(lease) | dhcp::Output::Renewed(lease) => self.apply_lease(now, lease),
+                dhcp::Output::Lost => self.lost(),
+            }
+        }
+    }
+
+    /// The next DNS query of any session as a frame, or the end of a query
+    /// as an event. A query waits until the ARP cache knows the way to the
+    /// server (so none of its three tries is spent on ARP).
+    fn poll_dns(&mut self, now: u64) -> Option<Frame> {
+        let server = self.dns_server;
+        let hop = self.hop(server);
+        for n in 0..SESSIONS {
+            loop {
+                let busy = self.sessions.get(n).is_some_and(|s| s.open && s.resolver.in_flight() > 0);
+                if !busy {
+                    break;
+                }
+                let mut mac = None;
+                if server != Ipv4Addr::UNSPECIFIED && self.bound() {
+                    if hop == Ipv4Addr::UNSPECIFIED {
+                        // No router for an off-subnet resolver: no way, and
+                        // nothing to ask ARP about.
+                        self.fail_resolves(n, Status::Unreachable);
+                        break;
+                    }
+                    mac = self.arp.peek(now, hop);
+                    if mac.is_none() {
+                        match self.arp.lookup(now, hop, None) {
+                            Lookup::Hit(m) => mac = Some(m),
+                            Lookup::Pending { .. } | Lookup::Full => break,
+                            // No way to the server: these queries fail now
+                            // (the session's cache is still good).
+                            Lookup::Unreachable => {
+                                self.fail_resolves(n, Status::Unreachable);
+                                break;
+                            }
+                        }
+                    }
+                }
+                let mut buf = [0u8; 512];
+                let Some(poll) = self.sessions.get_mut(n).and_then(|s| s.resolver.poll(now, &mut buf)) else { break };
+                match poll {
+                    DnsPoll::Done { token, result } => {
+                        self.end_resolve(n, token as usize, result.map_err(dns_status));
+                    }
+                    DnsPoll::Send { token, src_port, len } => {
+                        let rec = self.sessions.get(n).and_then(|s| s.resolves.get(token as usize)).copied().flatten();
+                        let (Some(rec), Some(mac)) = (rec, mac) else {
+                            self.end_resolve(n, token as usize, Err(Status::Unreachable));
+                            continue;
+                        };
+                        // The egress check, for a query that waited.
+                        if !self.grant_of(rec.owner) {
+                            self.stats.tx_revoked += 1;
+                            self.end_resolve(n, token as usize, Err(Status::Revoked));
+                            continue;
+                        }
+                        let mut datagram = [0u8; udp::HEADER_LEN + 512];
+                        let d = udp::Datagram { src_port, dst_port: dns::PORT, payload: buf.get(..len)? };
+                        let m = udp::emit(&mut datagram, self.cfg.ip, server, &d).ok()?;
+                        return self.ip_frame(mac, server, ipv4::PROTO_UDP, datagram.get(..m)?, Some(rec.owner), Some(n));
+                    }
+                }
+            }
+        }
+        None
+    }
+
     /// Writes the next frame to send into `buf`, the virtio-net header first
     /// (always [`TX_HEADER`]: the stack writes it, so it is never a header a
     /// client could shape), and returns the bytes written. `buf` must hold
@@ -990,8 +1420,13 @@ impl Stack {
         if self.gone || !self.link_up || buf.len() < HEADER + FRAME {
             return None;
         }
-        let local = ArpLocal { mac: self.cfg.mac, ip: self.cfg.ip };
+        self.last_now = now;
+        if self.relink {
+            self.relink = false;
+            self.restart_dhcp(now);
+        }
         loop {
+            let local = ArpLocal { mac: self.cfg.mac, ip: self.cfg.ip };
             let frame = if self.out_len > 0 {
                 let f = self.out.get(self.out_head).copied()?;
                 self.out_head = (self.out_head + 1) % OUT;
@@ -1003,6 +1438,12 @@ impl Stack {
                 f.bytes.get_mut(..6)?.copy_from_slice(&h.mac?.0);
                 self.finish_held_sent(k);
                 f
+            } else if let Some(f) = self.poll_dhcp(now) {
+                f
+            } else if let Some(f) = self.poll_dns(now) {
+                f
+            } else if !self.bound() {
+                return None;
             } else {
                 match self.arp.poll(now, local) {
                     Some(Output::Request(p)) => self.arp_frame(Mac::BROADCAST, &p)?,
@@ -1044,6 +1485,7 @@ impl Stack {
     // ---- time ----
 
     pub fn poll(&mut self, now: u64) {
+        self.last_now = now;
         for k in 0..PINGS {
             let Some(p) = self.pings.get(k).copied() else { continue };
             if p.used && now.saturating_sub(p.sent) >= PING_TIMEOUT_MS {
@@ -1055,10 +1497,27 @@ impl Stack {
     /// When `poll` or `transmit` next has something to do.
     pub fn next_deadline(&self) -> Option<u64> {
         let pings = self.pings.iter().filter(|p| p.used).map(|p| p.sent.saturating_add(PING_TIMEOUT_MS)).min();
-        match (self.arp.next_deadline(), pings) {
+        let mut next = match (self.arp.next_deadline(), pings) {
             (Some(a), Some(b)) => Some(a.min(b)),
             (a, b) => a.or(b),
+        };
+        // Nothing is sent without a link, so a timer that needs a send is not
+        // a reason to wake.
+        if self.link_up && !self.gone {
+            let mut take = |t: Option<u64>| next = match (next, t) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (a, b) => a.or(b),
+            };
+            take(self.dhcp.as_ref().and_then(dhcp::Client::next_deadline));
+            // A query waits for the way to its server; ARP's own timer
+            // covers that.
+            let hop = self.hop(self.dns_server);
+            let way = self.dns_server == Ipv4Addr::UNSPECIFIED || !self.bound() || self.arp.peek(self.last_now, hop).is_some();
+            if way {
+                take(self.sessions.iter().filter(|s| s.open).filter_map(|s| s.resolver.next_deadline()).min());
+            }
         }
+        next
     }
 
     // ---- receiving ----
@@ -1104,6 +1563,7 @@ impl Stack {
                 return None;
             }
         };
+        self.last_now = now;
         if parsed.eth.dst != self.cfg.mac && parsed.eth.dst != Mac::BROADCAST {
             self.stats.rx_not_for_us += 1;
             return None;
@@ -1130,7 +1590,7 @@ impl Stack {
                 None
             }
             Payload::Icmp(ip, echo) => {
-                if ip.dst != self.cfg.ip {
+                if !self.bound() || ip.dst != self.cfg.ip {
                     self.stats.rx_not_for_us += 1;
                     return None;
                 }
@@ -1141,12 +1601,30 @@ impl Stack {
                 None
             }
             Payload::Udp(ip, d) => {
-                if ip.dst != self.cfg.ip {
+                // DHCP's replies come before there is an address: to the
+                // limited broadcast or, once bound, to us. From the wire
+                // only, and from a host address.
+                if wire
+                    && self.dhcp.is_some()
+                    && d.dst_port == dhcp::CLIENT_PORT
+                    && (ip.dst == Ipv4Addr::BROADCAST || self.bound() && ip.dst == self.cfg.ip)
+                {
+                    if host_address(ip.src) {
+                        self.on_dhcp(now, sender_mac, d.src_port, d.payload);
+                    } else {
+                        self.stats.rx_malformed += 1;
+                    }
+                    return None;
+                }
+                if !self.bound() || ip.dst != self.cfg.ip {
                     self.stats.rx_not_for_us += 1;
                     return None;
                 }
                 if !self.unicast(ip.src) && ip.src != self.cfg.ip {
                     self.stats.rx_malformed += 1;
+                    return None;
+                }
+                if wire && d.src_port == dns::PORT && self.on_dns(now, ip.src, &d) {
                     return None;
                 }
                 self.on_udp(now, sender_mac, broadcast, parsed.eth.payload, ip.src, &d)
@@ -1158,9 +1636,44 @@ impl Stack {
         }
     }
 
+    fn on_dhcp(&mut self, now: u64, from_mac: Mac, src_port: u16, payload: &[u8]) {
+        let rand = self.hash(b"dhcp");
+        let Some(client) = self.dhcp.as_mut() else { return };
+        match client.receive(now, rand, src_port, payload) {
+            Ok(()) => self.server_mac = Some(from_mac),
+            Err(_) => self.stats.dhcp_dropped += 1,
+        }
+    }
+
+    /// A datagram from port 53: the answer to a query of some session, or
+    /// not (then false, and it is handled as any datagram).
+    fn on_dns(&mut self, now: u64, src: Ipv4Addr, d: &udp::Datagram<'_>) -> bool {
+        for n in 0..SESSIONS {
+            let Some(s) = self.sessions.get_mut(n).filter(|s| s.open && s.resolver.in_flight() > 0) else { continue };
+            if let DnsReceived::Done { token, result } = s.resolver.receive(now, src, d.src_port, d.dst_port, d.payload) {
+                self.end_resolve(n, token as usize, result.map_err(dns_status));
+                return true;
+            }
+        }
+        // Counted only if no socket could own the datagram: not a client's
+        // own traffic from port 53.
+        let socket = self.sessions.iter().flat_map(|s| s.sockets.iter().flatten()).any(|u| u.port == d.dst_port);
+        if !socket {
+            self.stats.dns_ignored += 1;
+        }
+        false
+    }
+
     fn on_arp(&mut self, now: u64, p: &arp::Packet) {
+        // With no address there is nothing to answer for or ask about.
+        if !self.bound() {
+            return;
+        }
         let local = ArpLocal { mac: self.cfg.mac, ip: self.cfg.ip };
         let reaction = self.arp.receive(now, local, p);
+        if reaction.conflict {
+            self.stats.arp_conflicts += 1;
+        }
         if let Some(reply) = reaction.reply {
             if let Some(f) = self.arp_frame(reply.target_mac, &reply) {
                 if self.push_out(f) {

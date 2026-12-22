@@ -65,9 +65,14 @@ mod programs {
     pub const IMAGES: [(&str, &[u8]); 1] = [("vnet", program!("vnet"))];
     /// The driver, the network service on it and the service's test client
     /// (docs/design-network.md stage N3).
-    #[cfg(all(feature = "net-service", not(any(feature = "shell", feature = "scale"))))]
+    #[cfg(all(feature = "net-service", not(feature = "net-dhcp"), not(any(feature = "shell", feature = "scale"))))]
     pub const IMAGES: [(&str, &[u8]); 3] =
         [("vnet", program!("vnet")), ("net", program!("net")), ("netcheck", program!("netcheck"))];
+    /// The same, and a marker entry that makes the service ask DHCP for its
+    /// address (docs/design-network.md stage N4).
+    #[cfg(all(feature = "net-dhcp", not(any(feature = "shell", feature = "scale"))))]
+    pub const IMAGES: [(&str, &[u8]); 4] =
+        [("vnet", program!("vnet")), ("net", program!("net")), ("netcheck", program!("netcheck")), ("dhcp", b"1")];
     /// The tests' programs.
     #[cfg(not(any(feature = "shell", feature = "scale", feature = "block", feature = "nvme-report", feature = "nvme-zero", feature = "net", feature = "net-service")))]
     pub const IMAGES: [(&str, &[u8]); 17] = [

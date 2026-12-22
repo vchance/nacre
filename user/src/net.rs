@@ -1,5 +1,5 @@
-//! The client side of the `net` service (`docs/design-network.md` 6.3, stage
-//! N3): a [`Grant`] is a badged endpoint; [`Grant::open`] makes a [`Session`]
+//! The client side of the `net` service (`docs/design-network.md` 6.3, stages
+//! N3 and N4): a [`Grant`] is a badged endpoint; [`Grant::open`] makes a [`Session`]
 //! whose ring and pool are this program's memory, mapped by the service.
 //!
 //! The calls here wait: a datagram is sent, a reply is waited for with a
@@ -130,6 +130,33 @@ impl ring::Bell for Bell {
     fn signal(&mut self) -> Result<(), crate::Error> {
         signal(self.signal)
     }
+}
+
+/// The answer to [`Session::resolve`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Resolution {
+    addrs: [Ipv4Addr; 4],
+    count: usize,
+    /// Seconds the answer may be kept.
+    pub ttl_secs: u32,
+}
+
+impl Resolution {
+    pub fn addresses(&self) -> &[Ipv4Addr] {
+        self.addrs.get(..self.count).unwrap_or(&[])
+    }
+}
+
+/// The address the service has, from [`Session::lease`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Lease {
+    pub address: Ipv4Addr,
+    pub prefix: u8,
+    pub router: Option<Ipv4Addr>,
+    /// The first two resolvers (the unspecified address: none).
+    pub dns: [Ipv4Addr; 2],
+    /// Seconds of lease left (`u32::MAX`: a static address).
+    pub remaining_secs: u32,
 }
 
 /// A received datagram.
@@ -420,6 +447,50 @@ impl Session {
         };
         let d = self.done(raw, 10_000)?;
         Ok(d.inline[2] as u32)
+    }
+
+    /// The addresses of `name` (at most 253 bytes of text) under `grant`,
+    /// which must allow `resolve`. The service asks the resolver its lease
+    /// names; the answer may come from the session's own cache. A name that
+    /// does not exist is `Refused(NoName)`, no answer in time
+    /// `Refused(Timeout)`.
+    pub fn resolve(&mut self, grant: u64, name: &str) -> Result<Resolution, Error> {
+        if name.is_empty() || name.len() > proto::MAX_NAME || name.len() > self.pool_bytes / 2 {
+            return Err(Error::TooLarge);
+        }
+        self.pools.write(0, 0, name.as_bytes()).map_err(|_| Error::Ring)?;
+        let tag = self.tag();
+        let raw = Raw {
+            opcode: op::RESOLVE,
+            tag,
+            length: name.len() as u32,
+            offset: 0,
+            inline: [grant, 0, 0, 0],
+            ..Raw::default()
+        };
+        // Three tries of two seconds, and the service's own pace.
+        let d = self.done(raw, 12_000)?;
+        let (addrs, count) = proto::unpack_addrs(d.inline[1] as usize, d.inline[2], d.inline[3]);
+        Ok(Resolution { addrs, count, ttl_secs: d.length })
+    }
+
+    /// The address, router and resolvers the service has; `Refused(NoLease)`
+    /// while DHCP has not finished. `grant` must be one this session holds
+    /// that allows something.
+    pub fn lease(&mut self, grant: u64) -> Result<Lease, Error> {
+        let tag = self.tag();
+        let raw = Raw { opcode: op::LEASE, tag, inline: [grant, 0, 0, 0], ..Raw::default() };
+        let d = self.done(raw, 5_000)?;
+        let ip = |w: u64| Ipv4Addr((w as u32).to_be_bytes());
+        let (a, b) = (d.inline[2], d.inline[3]);
+        let router = ip(a >> 32);
+        Ok(Lease {
+            address: ip(a),
+            prefix: d.inline[1] as u8,
+            router: (router != Ipv4Addr::UNSPECIFIED).then_some(router),
+            dns: [ip(b), ip(b >> 32)],
+            remaining_secs: d.length,
+        })
     }
 
     /// The pool region, for programs that fill buffers themselves.
