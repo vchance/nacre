@@ -153,7 +153,7 @@ impl<D: BlockDevice> Fs<D> {
         if pointer.kind != KIND_CHUNK {
             return Err(Error::Corrupt("chunk pointer"));
         }
-        self.st.read_run(&pointer).map(Some)
+        self.st.read_chunk(&pointer).map(Some)
     }
 
     pub(crate) fn chunk_offsets_v2(&mut self, src: &mut Src<'_>, object: u64, from: u64) -> Result<Vec<u64>, Error> {

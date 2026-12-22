@@ -155,7 +155,7 @@ const DISK_AT: usize = 0x4000_b000_0000;
 /// The pages of the buffer the disk is read and written through: as many
 /// filesystem blocks go in one request. One block a request made the check
 /// that a partition is blank, which reads all of it, take thousands of calls.
-const DISK_PAGES: u64 = 16;
+const DISK_PAGES: u64 = 128;
 /// Longer than the storage manager's own wait on the driver, which is longer
 /// than the driver's longest (`nacre_blk::STORE_CALL_WAIT_NS`).
 const DISK_WAIT: u64 = nacre_blk::STORE_CALL_WAIT_NS;
@@ -278,11 +278,10 @@ impl BlockDevice for DiskDevice {
         self.whole(block, data.len())?;
         for (n, part) in data.chunks(DISK_PAGES as usize * BLOCK).enumerate() {
             let at = block + n as u64 * DISK_PAGES;
-            for (i, byte) in part.iter().enumerate() {
-                // SAFETY: `DISK_AT` is the `DISK_PAGES` pages mapped for this
-                // device, and `part` is no longer.
-                unsafe { ((DISK_AT + i) as *mut u8).write_volatile(*byte) };
-            }
+            // SAFETY: `DISK_AT` is the `DISK_PAGES` pages mapped for this
+            // device, and `part` is no longer. `part` is the caller's, so the two
+            // do not overlap. The fence and the call that follow publish the copy.
+            unsafe { core::ptr::copy_nonoverlapping(part.as_ptr(), DISK_AT as *mut u8, part.len()) };
             core::sync::atomic::fence(core::sync::atomic::Ordering::Release);
             self.exchange(at * self.factor, (part.len() / BLOCK) as u64 * self.factor, true)?;
         }

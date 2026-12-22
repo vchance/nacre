@@ -15,7 +15,6 @@
 
 extern crate alloc;
 
-use alloc::vec;
 
 use nacre_blk::{answer, info_flag, op};
 use nacre_store::{choose, partitions_from, Range, INFO_NACRE};
@@ -30,10 +29,10 @@ const DRIVER: u64 = 0;
 const CLIENTS: u64 = 1;
 /// Root starts the partition clients after this signal.
 const READY: u64 = 2;
-/// The buffer the device writes and reads. One page.
+/// The buffer the device writes and reads, `MAX_PAGES` pages.
 const BUFFER_AT: usize = 0x4000_b000_0000;
 /// The most pages one client's buffer, and so one transfer, may be.
-const MAX_PAGES: u64 = 16;
+const MAX_PAGES: u64 = 128;
 /// How long one call to the driver may take: longer than any wait the driver makes.
 const PATIENCE_NS: u64 = nacre_blk::DRIVER_CALL_WAIT_NS;
 const PAGE: usize = 4096;
@@ -82,9 +81,9 @@ fn run(foreign_esp: bool) -> Result<(), &'static str> {
             call_ok(&Message::new(op::READ, [at, count, 0, 0]), "virtio-blk read failed")
                 .map_err(|_| nacre_gpt::Error::Read)?;
             core::sync::atomic::fence(core::sync::atomic::Ordering::Acquire);
-            for (i, byte) in page.iter_mut().enumerate() {
-                *byte = read_byte(BUFFER_AT + i);
-            }
+            // SAFETY: the driver just wrote `page.len()` bytes at `BUFFER_AT`, inside
+            // the `MAX_PAGES` pages mapped there, and `page` is this program's own.
+            unsafe { core::ptr::copy_nonoverlapping(BUFFER_AT as *const u8, page.as_mut_ptr(), page.len()) };
         }
         Ok(())
     })
@@ -253,14 +252,14 @@ fn transfer(session: &Option<Session>, logical: usize, relative: u64, count: u64
         return (answer::INVALID, [0; 4]);
     }
     if write {
-        let mut local = vec![0u8; bytes];
-        // SAFETY: `session.at` is this client's buffer, mapped for the session.
-        // The copy is the guarded one, so a deleted buffer faults here.
-        if unsafe { guarded::copy_in(session.at as *const u8, &mut local) }.is_err() {
+        // SAFETY: `session.at` is this client's buffer, mapped for the session,
+        // and `bytes` is at most its size. The copy is the guarded one, so a
+        // deleted buffer faults here. `BUFFER_AT` is this program's own buffer of
+        // `MAX_PAGES` pages and `bytes` is at most that (checked above), so the
+        // two do not overlap and the device buffer is the one place the payload
+        // is staged.
+        if unsafe { guarded::copy(BUFFER_AT as *mut u8, session.at as *const u8, bytes) }.is_err() {
             return (answer::GONE, [0; 4]);
-        }
-        for (i, byte) in local.iter().enumerate() {
-            write_byte(BUFFER_AT + i, *byte);
         }
         core::sync::atomic::fence(core::sync::atomic::Ordering::Release);
         if call_ok(&Message::new(op::WRITE, [absolute, count, 0, 0]), "virtio-blk write failed").is_err() {
@@ -271,12 +270,9 @@ fn transfer(session: &Option<Session>, logical: usize, relative: u64, count: u64
             return (answer::INVALID, [0; 4]);
         }
         core::sync::atomic::fence(core::sync::atomic::Ordering::Acquire);
-        let mut local = vec![0u8; bytes];
-        for i in 0..bytes {
-            local[i] = read_byte(BUFFER_AT + i);
-        }
-        // SAFETY: the same client buffer as the write path.
-        if unsafe { guarded::copy_out(&local, session.at as *mut u8) }.is_err() {
+        // SAFETY: the same client buffer as the write path, and the device's
+        // buffer holds the `bytes` just read.
+        if unsafe { guarded::copy(session.at as *mut u8, BUFFER_AT as *const u8, bytes) }.is_err() {
             return (answer::GONE, [0; 4]);
         }
     }
@@ -315,15 +311,3 @@ fn call_ok(message: &Message, what: &'static str) -> Result<Message, &'static st
 fn deadline() -> u64 {
     clock().saturating_add(PATIENCE_NS)
 }
-
-fn read_byte(at: usize) -> u8 {
-    // SAFETY: `at` is inside the `MAX_PAGES` pages mapped at `BUFFER_AT`.
-    unsafe { (at as *const u8).read_volatile() }
-}
-
-fn write_byte(at: usize, value: u8) {
-    // SAFETY: the same pages as `read_byte`.
-    unsafe { (at as *mut u8).write_volatile(value) }
-}
-
-

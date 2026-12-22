@@ -485,6 +485,7 @@ impl<D: BlockDevice> Fs<D> {
                                 st.dev.write(geo.slot(ring, newer.sequence % SLOTS), &zeros, false).map_err(Error::Device)?;
                             }
                         }
+                        st.forget_run();
                         st.dev.flush().map_err(Error::Device)?;
                     }
                     return Ok(Self {
@@ -628,6 +629,7 @@ impl<D: BlockDevice> Fs<D> {
 
     /// The device, to inject faults.
     pub fn device_mut(&mut self) -> &mut D {
+        self.st.forget_run();
         &mut self.st.dev
     }
 
@@ -778,7 +780,7 @@ impl<D: BlockDevice> Fs<D> {
         if pointer.kind != KIND_CHUNK {
             return Err(Error::Corrupt("chunk pointer"));
         }
-        st.read_run(&pointer).map(Some)
+        st.read_chunk(&pointer).map(Some)
     }
 
     /// The stored bytes of the chunk of `object` at `offset`.
@@ -1284,6 +1286,7 @@ impl<D: BlockDevice> Fs<D> {
         let (root, nodes) = self.pool.flush(&mut self.st, k)?;
         self.st.written.pool_node_bytes += nodes * NODE as u64;
 
+        self.st.forget_run();
         self.st.dev.flush().map_err(Error::Device)?;
         self.st.written.flushes += 1;
         if !self.epoch_counted {
@@ -1304,6 +1307,7 @@ impl<D: BlockDevice> Fs<D> {
             object_tree,
         }
         .encode();
+        self.st.forget_run();
         let fua = self.st.dev.info().fua;
         for ring in 0..2 {
             let slot = self.st.geo.slot(ring, k % SLOTS);
@@ -1311,6 +1315,7 @@ impl<D: BlockDevice> Fs<D> {
             self.st.written.root_bytes += BLOCK as u64;
         }
         if !fua {
+            self.st.forget_run();
             self.st.dev.flush().map_err(Error::Device)?;
             self.st.written.flushes += 1;
         }
