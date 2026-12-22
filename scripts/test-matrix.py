@@ -2167,6 +2167,16 @@ def run_restart(machine, name, log, timeout):
         driver_mid += driver_kills_mid_request(text)
         if found:
             break
+    # A kill lands in the middle of a request only now and then: more seeds, a
+    # few, until one does.
+    for extra in range(3):
+        if not machine.get("driver") or problems or driver_mid:
+            break
+        seed = (machine["seed"] + 100 + extra) & 0xffff_ffff
+        text, found = run_restart_once(machine, name, log, timeout, seed)
+        texts.append(text)
+        problems += [f"seed {seed}: {p}" for p in found]
+        driver_mid += driver_kills_mid_request(text)
     if machine.get("driver") and not problems and driver_mid == 0:
         problems.append("no end of the driver of the sweep landed in the middle of a write or flush")
     if machine.get("driver") and not problems:
