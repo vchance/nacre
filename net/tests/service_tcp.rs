@@ -915,3 +915,36 @@ fn the_stack_survives_arbitrary_segments() {
     }
     assert!(w.b.s.tcp_in_use().0 <= TCP_SOCKETS);
 }
+
+#[test]
+fn a_session_that_closes_connections_in_a_loop_evicts_its_own_time_wait_not_live_ones() {
+    let mut w = World::new();
+    let ss = w.b.session();
+    let broot = w.b.root();
+    let lh = w.b.s.tcp_listen(ss, broot, 8100, 16).unwrap();
+    let cs = w.a.session();
+    let aroot = w.a.root();
+    let mut live = None;
+    for k in 0..(2 * TCP_PER_SESSION) as u64 {
+        w.b.s.tcp_accept(w.now, ss, lh, 1000 + k).unwrap();
+        let h = w.a.s.tcp_connect(w.now, cs, aroot, (IP_B, 8100), 2000 + k).unwrap();
+        w.until("up", |w| w.a.event_for(2000 + k).is_some() && w.b.event_for(1000 + k).is_some());
+        let Some(Kind::Accept { handle: sh, .. }) = w.b.event_for(1000 + k) else { panic!() };
+        if k == 0 {
+            // One connection stays open through the loop.
+            live = Some((h, sh));
+            continue;
+        }
+        w.a.s.close(cs, h).unwrap();
+        w.run(20);
+        w.b.s.close(ss, sh).unwrap();
+        w.run(20);
+    }
+    assert!(w.a.s.stats().tcp_time_wait_evicted >= 1, "the loop needed room");
+    // The long-lived connection was never touched.
+    let (h, sh) = live.unwrap();
+    w.a.s.tcp_send(cs, h, b"alive").unwrap();
+    recv(&mut w.b, ss, sh, 77);
+    w.until("data", |w| w.b.got.iter().any(|(d, _)| d.tag == 77));
+    assert_eq!(w.b.take_data(77).unwrap().1, b"alive");
+}

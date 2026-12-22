@@ -289,6 +289,11 @@ impl<'a> Socket<'a> {
         s
     }
 
+    /// Ends the socket and gives back the slices it was lent (receive, send).
+    pub fn into_buffers(self) -> (&'a mut [u8], &'a mut [u8]) {
+        (self.rx.into_inner(), self.tx.into_inner())
+    }
+
     // ---- application side ----
 
     pub fn state(&self) -> State {

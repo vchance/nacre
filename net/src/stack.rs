@@ -28,7 +28,7 @@ use crate::tcp::IsnKey;
 use crate::{ethernet, icmp, ipv4, udp, Error, Ipv4Addr, Mac};
 
 mod stream;
-pub use stream::{TcpDelivery, DEFAULT_BACKLOG, LISTENERS, ORPHAN_MS, RST_PER_SEC, SYN_SLOTS, TCP_MEMORY, TCP_PER_SESSION, TCP_RX, TCP_SOCKETS, TCP_TX, TIME_WAIT_MAX};
+pub use stream::{TcpDelivery, TcpMemory, DEFAULT_BACKLOG, LISTENERS, ORPHAN_MS, RST_PER_SEC, SYN_SLOTS, TCP_MEMORY, TCP_PER_SESSION, TCP_RX, TCP_SOCKETS, TCP_TX, TIME_WAIT_MAX};
 
 pub const SESSIONS: usize = 10;
 pub const GRANTS_PER_SESSION: usize = 8;

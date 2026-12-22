@@ -208,34 +208,82 @@ fn error_status(error: Option<ConnectionError>) -> Option<Status> {
     })
 }
 
+/// The memory of the TCP sockets, cut into the pieces the stack uses: a
+/// receive and a send ring for each socket and a backlog slice for each
+/// listener. Made from two slices by [`TcpMemory::new`]; a stack that is done
+/// gives it back ([`Stack::take_tcp_memory`]) so a test harness can reuse it.
+pub struct TcpMemory {
+    socks: [Option<(&'static mut [u8], &'static mut [u8])>; TCP_SOCKETS],
+    syns: [Option<&'static mut [SynSlot]>; LISTENERS],
+}
+
+impl TcpMemory {
+    /// Cuts `memory` (at least [`TCP_MEMORY`] bytes; the rest is unused) and
+    /// `syns` (at least [`SYN_SLOTS`] slots) into place. `None` if too small.
+    pub fn new(memory: &'static mut [u8], syns: &'static mut [SynSlot]) -> Option<TcpMemory> {
+        if memory.len() < TCP_MEMORY || syns.len() < SYN_SLOTS {
+            return None;
+        }
+        let mut out = TcpMemory { socks: [const { None }; TCP_SOCKETS], syns: [const { None }; LISTENERS] };
+        let mut rest = memory;
+        for slot in out.socks.iter_mut() {
+            let (rx, r) = core::mem::take(&mut rest).split_at_mut(TCP_RX);
+            let (tx, r) = r.split_at_mut(TCP_TX);
+            rest = r;
+            *slot = Some((rx, tx));
+        }
+        let mut rest = syns;
+        for (slot, len) in out.syns.iter_mut().zip(SYN_CHUNKS) {
+            let (chunk, r) = core::mem::take(&mut rest).split_at_mut(len);
+            rest = r;
+            *slot = Some(chunk);
+        }
+        Some(out)
+    }
+}
+
 impl Stack {
     /// Lends the stack the memory of its TCP sockets: `memory` of at least
     /// [`TCP_MEMORY`] bytes (the rest is unused) and `syns` of at least
     /// [`SYN_SLOTS`] slots. Without this call every TCP request is refused as
     /// `Invalid` and TCP segments are ignored. Once only.
     pub fn enable_tcp(&mut self, memory: &'static mut [u8], syns: &'static mut [SynSlot]) -> Result<(), Status> {
-        if self.tcp.enabled || memory.len() < TCP_MEMORY || syns.len() < SYN_SLOTS {
+        let parts = TcpMemory::new(memory, syns).ok_or(Status::Invalid)?;
+        self.enable_tcp_with(parts)
+    }
+
+    /// As [`Stack::enable_tcp`], with the memory already cut.
+    pub fn enable_tcp_with(&mut self, parts: TcpMemory) -> Result<(), Status> {
+        if self.tcp.enabled {
             return Err(Status::Invalid);
         }
-        let mut rest = memory;
-        for i in 0..TCP_SOCKETS {
-            let (rx, r) = core::mem::take(&mut rest).split_at_mut(TCP_RX);
-            let (tx, r) = r.split_at_mut(TCP_TX);
-            rest = r;
-            if let Some(slot) = self.tcp.socks.get_mut(i) {
-                *slot = Some(Socket::new(rx, tx, t::Config::default()));
-            }
+        let TcpMemory { socks, syns } = parts;
+        for (slot, pair) in self.tcp.socks.iter_mut().zip(socks) {
+            *slot = pair.map(|(rx, tx)| Socket::new(rx, tx, t::Config::default()));
         }
-        let mut rest = syns;
-        for (i, len) in SYN_CHUNKS.iter().enumerate() {
-            let (chunk, r) = core::mem::take(&mut rest).split_at_mut(*len);
-            rest = r;
-            if let Some(slot) = self.tcp.chunks.get_mut(i) {
-                *slot = Some(chunk);
-            }
+        for (slot, chunk) in self.tcp.chunks.iter_mut().zip(syns) {
+            *slot = chunk;
         }
         self.tcp.enabled = true;
         Ok(())
+    }
+
+    /// Ends every TCP socket silently and gives the memory back, with TCP
+    /// disabled. For a harness that runs many stacks over one allocation.
+    pub fn take_tcp_memory(&mut self) -> Option<TcpMemory> {
+        if !self.tcp.enabled {
+            return None;
+        }
+        self.tcp_end_all(Status::Gone);
+        self.tcp.enabled = false;
+        let mut out = TcpMemory { socks: [const { None }; TCP_SOCKETS], syns: [const { None }; LISTENERS] };
+        for (slot, sock) in out.socks.iter_mut().zip(self.tcp.socks.iter_mut()) {
+            *slot = sock.take().map(Socket::into_buffers);
+        }
+        for (slot, chunk) in out.syns.iter_mut().zip(self.tcp.chunks.iter_mut()) {
+            *slot = chunk.take();
+        }
+        Some(out)
     }
 
     pub fn tcp_enabled(&self) -> bool {
@@ -384,6 +432,11 @@ impl Stack {
 
     /// The oldest TIME-WAIT socket (of `owner`'s grant if given) is dropped.
     fn tcp_evict_time_wait(&mut self, owner: Option<Owner>) -> bool {
+        self.tcp_evict(owner, None)
+    }
+
+    /// As [`Stack::tcp_evict_time_wait`], optionally only a session's.
+    fn tcp_evict(&mut self, owner: Option<Owner>, session: Option<usize>) -> bool {
         let oldest = (0..TCP_SOCKETS)
             .filter(|&i| {
                 let m = self.tcp.meta.get(i).copied().unwrap_or(Meta::NONE);
@@ -392,6 +445,7 @@ impl Stack {
                     && m.handle.is_none()
                     && m.tw_at.is_some()
                     && owner.is_none_or(|o| m.owner == o)
+                    && session.is_none_or(|n| usize::from(m.session) == n)
             })
             .min_by_key(|&i| self.tcp.meta.get(i).and_then(|m| m.tw_at).unwrap_or(u64::MAX));
         match oldest {
@@ -407,7 +461,9 @@ impl Stack {
     /// A pool socket and a unit of `owner`'s quota, evicting TIME-WAITs if
     /// that is all that stands in the way.
     fn tcp_alloc(&mut self, session: usize, owner: Owner) -> Result<usize, Status> {
-        if self.tcp_count(session) >= TCP_PER_SESSION {
+        // A session that closes connections in a loop pays with its own
+        // TIME-WAITs, oldest first, and never with a live connection.
+        if self.tcp_count(session) >= TCP_PER_SESSION && !self.tcp_evict(None, Some(session)) {
             return Err(Status::Quota);
         }
         let free = |s: &Stack| s.tcp.meta.iter().position(|m| !m.used);

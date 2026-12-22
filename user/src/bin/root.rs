@@ -1306,7 +1306,11 @@ fn net_service(boot: &Boot, vnet: u64, vnet_ep: u64) -> Result<(), &'static str>
     if boot.image("netcheck").is_empty() {
         return Err("no test client in this kernel");
     }
-    let check = start(boot, "netcheck", u64::from(dhcp), &[give(root_grant, wire::GRANT, SEND | GRANT, 0)], PAGES)
+    // The `net-tcp` kernel's marker makes the test client run the TCP checks
+    // (argument 2, on the static address).
+    let argument = if dhcp { 1 } else if !boot.image("tcp").is_empty() { 2 } else { 0 };
+    // The TCP checks keep 2 KiB buffers on the stack: a deeper one than the default.
+    let check = start_on(boot, "netcheck", argument, &[give(root_grant, wire::GRANT, SEND | GRANT, 0)], PAGES, NET_STACK_PAGES, &mut |_| {})
         .ok_or("netcheck did not start")?;
     let _ = delete(root_grant);
     let result = wait_ended_for(check, "netcheck did not end", NET_PATIENCE);
