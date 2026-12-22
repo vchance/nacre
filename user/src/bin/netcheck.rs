@@ -1,5 +1,11 @@
-//! The test client of the `net` service (`docs/design-network.md` 8.3, stage
-//! N3). It holds the root grant and nothing else, and checks, through the
+//! The test client of the `net` service (`docs/design-network.md` 8.3, stages
+//! N3 and N4). With the argument 1 the service got its address from DHCP:
+//! the client first waits for the lease, checks it is what QEMU's user
+//! network documents, resolves names through the resolver the lease named,
+//! and refuses what a grant without `resolve` may not do; then it runs the
+//! checks below on the leased address, as it does on a static one.
+//!
+//! It holds the root grant and nothing else, and checks, through the
 //! service, what the grants promise: a derived grant is narrower and can
 //! never be widened, a socket under it talks to one host and port, anything
 //! else is refused, revoking the grant closes its sockets, and two sessions
@@ -19,15 +25,18 @@ user::program!(main);
 
 const US: Ipv4Addr = Ipv4Addr([10, 0, 2, 15]);
 const HOST: Ipv4Addr = Ipv4Addr([10, 0, 2, 2]);
+/// QEMU's user network's resolver (and, with DHCP, what its lease names).
+const DNS: Ipv4Addr = Ipv4Addr([10, 0, 2, 3]);
 const OTHER: Ipv4Addr = Ipv4Addr([10, 0, 2, 3]);
 /// The host's UDP responder (`scripts/test-matrix.py`, `NET_PORT`).
 const HOST_PORT: u16 = 40815;
 const OUR_PORT: u16 = 40816;
 const PAYLOAD: &[u8] = b"nacre net N3";
 
-fn main(_: usize) {
+fn main(argument: usize) {
     slots::reserve(GRANT);
-    match run() {
+    let result = if argument == 1 { run_dhcp().and_then(|()| run()) } else { run() };
+    match result {
         Ok(()) => println!("netcheck: done"),
         Err(what) => println!("netcheck: WRONG, {what}"),
     }
@@ -72,6 +81,104 @@ fn pause(ms: u64) {
         let _ = wait_until(never, u64::MAX, clock().saturating_add(ms * 1_000_000));
         let _ = user::delete(never);
     }
+}
+
+/// The names asked of the resolver: one every resolver answers for itself,
+/// and one that needs the network.
+const NAMES: [&str; 2] = ["localhost", "example.com"];
+
+fn show(ip: Ipv4Addr) -> [u8; 4] {
+    ip.0
+}
+
+/// The service's address from DHCP, and names through its resolver.
+fn run_dhcp() -> Result<(), &'static str> {
+    let root = Grant::new(GRANT);
+    let info = root.info().map_err(|_| "INFO on the root grant")?;
+    let mut session = root.open(16).map_err(|_| "OPEN under the root")?;
+    // Wait for the lease: DISCOVER, OFFER, REQUEST, ACK.
+    let mut waited = 0;
+    let lease = loop {
+        match session.lease(info.badge) {
+            Ok(lease) => break lease,
+            Err(Error::Refused(Status::NoLease)) if waited < 300 => {
+                pause(100);
+                waited += 1;
+            }
+            Err(Error::Refused(Status::NoLease)) => return Err("no lease after 30 s"),
+            Err(_) => return Err("LEASE failed"),
+        }
+    };
+    let [a, b, c, d] = show(lease.address);
+    let [r0, r1, r2, r3] = show(lease.router.unwrap_or(Ipv4Addr::UNSPECIFIED));
+    let [n0, n1, n2, n3] = show(lease.dns[0]);
+    println!(
+        "netcheck: lease {a}.{b}.{c}.{d}/{} router {r0}.{r1}.{r2}.{r3} dns {n0}.{n1}.{n2}.{n3}, {} s left",
+        lease.prefix, lease.remaining_secs
+    );
+    if lease.address != US || lease.prefix != 24 || lease.router != Some(HOST) || lease.dns[0] != DNS {
+        return Err("the lease is not the one QEMU's user network documents");
+    }
+    if lease.remaining_secs == 0 || lease.remaining_secs == u32::MAX {
+        return Err("the lease has no sensible time left");
+    }
+    println!("netcheck: the lease is the documented one");
+
+    // What a grant may ask: no role, no answer about the address; no
+    // `resolve`, no name; a name that is no name.
+    let spec = |roles| Spec { roles, remote: Prefix { addr: HOST, len: 32 }, sockets: 1, backlog: 0, ..Spec::everything(0) };
+    let none = root.derive(&spec(0)).map_err(|_| "DERIVE of a grant with no roles")?;
+    let udp_only = root.derive(&spec(role::UDP)).map_err(|_| "DERIVE of a UDP grant")?;
+    let resolver = root.derive(&spec(role::RESOLVE)).map_err(|_| "DERIVE of a resolve grant")?;
+    for g in [&none, &udp_only, &resolver] {
+        session.add_grant(&g.grant).map_err(|_| "ADD_GRANT")?;
+    }
+    refused("an address query under a grant of no roles", session.lease(none.badge), Status::Denied)?;
+    session.lease(udp_only.badge).map_err(|_| "an address query under a UDP grant")?;
+    refused("a name under a grant without resolve", session.resolve(udp_only.badge, "example.com"), Status::Denied)?;
+    refused("a name under a grant the session does not hold", session.resolve(0x7777, "example.com"), Status::Revoked)?;
+    refused("a name with an empty label", session.resolve(resolver.badge, "a..b"), Status::Invalid)?;
+    refused("a name with a space", session.resolve(resolver.badge, "a b.test"), Status::Invalid)?;
+    match session.resolve(resolver.badge, "") {
+        Err(Error::TooLarge) => {}
+        _ => return Err("an empty name was not refused by the client"),
+    }
+    println!("netcheck: 6 requests outside the grant or not names were refused");
+
+    // Names. A narrow `remote` does not matter to `resolve`: the answer does
+    // not widen the grant (6.1). Timeout is the one answer that is wrong: the
+    // resolver must answer, whatever it says.
+    let mut with_address = 0;
+    for name in NAMES {
+        let first = clock();
+        match session.resolve(resolver.badge, name) {
+            Ok(r) => {
+                with_address += 1;
+                let [a, b, c, d] = show(*r.addresses().first().ok_or("an answer with no address")?);
+                println!("netcheck: {name} is {a}.{b}.{c}.{d} ({} addresses, ttl {} s)", r.addresses().len(), r.ttl_secs);
+                // The second asking is the session's cache's: no packet.
+                let again = session.resolve(resolver.badge, name).map_err(|_| "the cached answer")?;
+                if again.addresses() != r.addresses() {
+                    return Err("the cached answer differs");
+                }
+                let _ = first;
+            }
+            Err(Error::Refused(Status::NoName)) => println!("netcheck: {name} has no address (the resolver said so)"),
+            Err(Error::Refused(Status::DnsFailed)) => println!("netcheck: {name}: the resolver failed it (the resolver answered)"),
+            Err(Error::Refused(Status::Timeout)) => return Err("the resolver did not answer"),
+            Err(_) => return Err("RESOLVE failed"),
+        }
+    }
+    println!("netcheck: the resolver answered ({with_address} of {} names have an address)", NAMES.len());
+
+    // Revoking the grant under a session that holds it: a name in flight is
+    // not left waiting, and what remains is clean.
+    root.revoke(&none).map_err(|_| "REVOKE")?;
+    root.revoke(&udp_only).map_err(|_| "REVOKE")?;
+    root.revoke(&resolver).map_err(|_| "REVOKE")?;
+    refused("a name under a revoked grant", session.resolve(resolver.badge, "example.com"), Status::Revoked)?;
+    session.close(&root).map_err(|_| "CLOSE the DHCP session")?;
+    Ok(())
 }
 
 fn run() -> Result<(), &'static str> {

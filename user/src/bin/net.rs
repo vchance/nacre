@@ -1,4 +1,5 @@
-//! The network service (`docs/design-network.md` sections 5 to 7, stage N3).
+//! The network service (`docs/design-network.md` sections 5 to 7, stages N3
+//! and N4).
 //!
 //! It sits on `vnet` (frames over a `ring` ring with two pools, 4.4) and on
 //! the sans-I/O `nacre_net::stack::Stack`, which does every protocol
@@ -16,11 +17,17 @@
 //! * The TX header is written by the stack and checked again here before a
 //!   buffer is handed to the driver (4.4: the driver does not look at it).
 //!
+//! * The address is DHCP's when the argument is 0 (the stack runs the
+//!   client, lease, renewal and expiry included, and this program only gives
+//!   it the clock and the frames), else the static one the argument carries
+//!   (`user::link::net`). Names are resolved by the stack too, through the
+//!   resolver the lease names; this program copies the name out of the
+//!   client's pool and the answer back.
+//!
 //! Differences from the design, on purpose, for this stage: one thread, with
 //! the control endpoint polled each pass (`receive` with deadline 0; a
 //! `CALL` therefore waits for the next pass, at most `TICK_NS`), instead of
-//! a data thread and a control thread; a static address from the argument;
-//! UDP and ICMP echo only.
+//! a data thread and a control thread; UDP, ICMP echo and names, no TCP.
 #![no_std]
 #![no_main]
 
@@ -31,7 +38,7 @@ use core::sync::atomic::{fence, Ordering::{Relaxed, SeqCst}};
 
 use nacre_net::grant;
 use nacre_net::proto::{self, op, Op, Raw, Status};
-use nacre_net::stack::{tx_header_valid, Config, Delivery, Event, Kind, Revoked, Sent, Stack, HEADER, SESSIONS};
+use nacre_net::stack::{tx_header_valid, Config, Delivery, Event, Kind, Resolved, Revoked, Sent, Stack, HEADER, SESSIONS};
 use nacre_net::{Ipv4Addr, Mac};
 use ring::{Bell, Client, Descriptor, Pools, Region, Server, Word};
 use user::link::net::{
@@ -217,6 +224,8 @@ struct Net {
     /// A frame the stack gave for the device when no TX buffer was free.
     stash: [u8; BUFFER],
     stash_len: usize,
+    /// The stack's lease counters at the last look, to say when they change.
+    leases: (u64, u64),
 }
 
 fn run(argument: u64) -> Result<(), &'static str> {
@@ -285,9 +294,13 @@ fn run(argument: u64) -> Result<(), &'static str> {
     let m = mac_bytes;
     println!("net: attached to vnet, MAC {:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}", m[0], m[1], m[2], m[3], m[4], m[5]);
 
-    let config = Config { mac, ip, prefix: 24, gateway };
     // Nothing keeps the key but the stack: the copy here is wiped.
-    let mut stack = Box::new(Stack::new_wiping(config, &mut key));
+    let dhcp = argument == 0;
+    let mut stack = if dhcp {
+        Box::new(Stack::new_dhcp_wiping(mac, clock() / 1_000_000, &mut key))
+    } else {
+        Box::new(Stack::new_wiping(Config { mac, ip, prefix: 24, gateway }, &mut key))
+    };
     stack.link(answer.words[1] != 0);
     let client = Client::attach(ring_region, Wake(driver_bell), 0).map_err(|_| "could not join the driver ring")?;
     let mut net = Net {
@@ -309,17 +322,22 @@ fn run(argument: u64) -> Result<(), &'static str> {
         derived: None,
         stash: [0; BUFFER],
         stash_len: 0,
+        leases: (0, 0),
     };
     // The RX buffers go to the device before anything else.
     for id in 0..BUFFERS as u64 {
         net.post_rx(id)?;
     }
-    println!(
-        "net: {}.{}.{}.{} {}, gateway {}.{}.{}.{}; serving",
-        ip.0[0], ip.0[1], ip.0[2], ip.0[3],
-        if net.link_up { "link up" } else { "link down" },
-        gateway.0[0], gateway.0[1], gateway.0[2], gateway.0[3],
-    );
+    if dhcp {
+        println!("net: DHCP, {}; serving", if net.link_up { "link up" } else { "link down" });
+    } else {
+        println!(
+            "net: {}.{}.{}.{} {}, gateway {}.{}.{}.{}; serving",
+            ip.0[0], ip.0[1], ip.0[2], ip.0[3],
+            if net.link_up { "link up" } else { "link down" },
+            gateway.0[0], gateway.0[1], gateway.0[2], gateway.0[3],
+        );
+    }
     net.serve()
 }
 
@@ -352,6 +370,9 @@ impl Net {
             self.stack.poll(now);
             busy |= self.events();
             busy |= self.pump_tx(now);
+            // What the frames just sent or taken ended (a name, a lease).
+            busy |= self.events();
+            self.say_lease(now);
             if busy {
                 armed = false;
                 // Yields: a zero-deadline wait takes a wake that is already
@@ -842,6 +863,42 @@ impl Net {
                 };
                 session.complete(opcode, d.tag, s, handle, 0, 0, 0);
             }
+            Op::Resolve { grant, offset, length } => {
+                if !inside(offset, length) {
+                    return session.complete(opcode, d.tag, Status::Invalid, 0, 0, 0, 0);
+                }
+                let mut name = [0u8; proto::MAX_NAME];
+                let source = Descriptor { pool: 0, offset, length, ..Descriptor::default() };
+                match session.pools.copy_out(&source, &mut name) {
+                    Ok(len) => {
+                        let name = name.get(..len).unwrap_or(&[]);
+                        match self.stack.resolve(now, n, grant, name, d.tag) {
+                            Ok(Resolved::Done(answer)) => Self::complete_resolve(session, d.tag, &answer),
+                            Ok(Resolved::Pending) => {}
+                            Err(s) => session.complete(opcode, d.tag, s, 0, 0, 0, 0),
+                        }
+                    }
+                    Err(ring::ProtocolError::Lost) => session.dead = true,
+                    Err(_) => session.complete(opcode, d.tag, Status::Invalid, 0, 0, 0, 0),
+                }
+            }
+            Op::Lease { grant } => match self.stack.lease_for(now, n, grant) {
+                Ok(l) => {
+                    let word = |x: Ipv4Addr| u64::from(u32::from_be_bytes(x.0));
+                    let router = l.router.map_or(0, word);
+                    let dns = |k: usize| if k < usize::from(l.dns_count) { l.dns.get(k).map_or(0, |&x| word(x)) } else { 0 };
+                    session.complete(
+                        opcode,
+                        d.tag,
+                        Status::Ok,
+                        u16::from(l.prefix),
+                        l.remaining_secs,
+                        word(l.address) | router << 32,
+                        dns(0) | dns(1) << 32,
+                    );
+                }
+                Err(s) => session.complete(opcode, d.tag, s, 0, 0, 0, 0),
+            },
             Op::Ping { grant, dst, seq, offset, length } => {
                 if !inside(offset, length) {
                     return session.complete(opcode, d.tag, Status::Invalid, 0, 0, 0, 0);
@@ -862,6 +919,12 @@ impl Net {
         }
     }
 
+    fn complete_resolve(s: &mut Session, tag: u64, answer: &nacre_net::dns::Answer) {
+        let addresses = answer.addresses();
+        let (a, b) = proto::pack_addrs(addresses);
+        s.complete(op::RESOLVE, tag, Status::Ok, addresses.len() as u16, answer.ttl_secs, a, b);
+    }
+
     /// The stack's completions: sends that waited for ARP, pings, buffers
     /// given back.
     fn events(&mut self) -> bool {
@@ -873,9 +936,32 @@ impl Net {
                 Kind::Send(status) => s.complete(op::SENDTO, tag, status, 0, 0, 0, 0),
                 Kind::Ping { status, rtt_ms } => s.complete(op::PING, tag, status, 0, 0, u64::from(rtt_ms), 0),
                 Kind::Recv(status) => s.complete(op::RECV, tag, status, 0, 0, 0, 0),
+                Kind::Resolve(Ok(answer)) => Self::complete_resolve(s, tag, &answer),
+                Kind::Resolve(Err(status)) => s.complete(op::RESOLVE, tag, status, 0, 0, 0, 0),
             }
         }
         any
+    }
+
+    /// Says on the console when the stack's address changes hands.
+    fn say_lease(&mut self, now: u64) {
+        let seen = (self.stack.stats().leases, self.stack.stats().leases_lost);
+        if seen == self.leases {
+            return;
+        }
+        self.leases = seen;
+        match self.stack.lease_info(now) {
+            Some(l) => {
+                let [a, b, c, d] = l.address.0;
+                let router = l.router.map_or([0; 4], |r| r.0);
+                let dns = if l.dns_count > 0 { l.dns[0].0 } else { [0; 4] };
+                println!(
+                    "net: lease {a}.{b}.{c}.{d}/{}, router {}.{}.{}.{}, dns {}.{}.{}.{}, {} s",
+                    l.prefix, router[0], router[1], router[2], router[3], dns[0], dns[1], dns[2], dns[3], l.remaining_secs
+                );
+            }
+            _ => println!("net: the lease is gone; no address"),
+        }
     }
 
     // ---- frames out ----

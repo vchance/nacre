@@ -200,6 +200,11 @@ NET_TARGET = os.path.join(ROOT, "target", "net")
 # (stage N3), built apart from the one above.
 NET_SERVICE_TARGET = os.path.join(ROOT, "target", "net-service")
 NET_SERVICE_PAYLOAD = b"nacre net N3"
+# The same kernel with the service on DHCP and a resolver (stage N4). The
+# `service` of a machine is False (the driver alone), True (the service on a
+# static address) or "dhcp".
+NET_DHCP_TARGET = os.path.join(ROOT, "target", "net-dhcp")
+NET_KERNELS = (False, True, "dhcp")
 NET_SERVICE_PORT = 40816
 NET_MAC = "52:54:00:12:34:56"
 SLIRP_MAC = "52:55:0a:00:02:02"
@@ -212,13 +217,15 @@ PCAP = "@PCAP@"
 
 def net_file(path, service=False):
     """The file a machine boots, as made for the kernel that embeds `vnet`
-    (or, with `service`, `vnet`, `net` and `netcheck`)."""
+    (or, with `service`, `vnet`, `net` and `netcheck`; with "dhcp", the one
+    whose service asks DHCP for its address)."""
     name, extension = os.path.splitext(os.path.basename(path))
-    return os.path.join(OUT, f"{name}-{'netsvc' if service else 'net'}{extension}")
+    kind = "netdhcp" if service == "dhcp" else "netsvc" if service else "net"
+    return os.path.join(OUT, f"{name}-{kind}{extension}")
 
 
 def in_net_target(kernel, service=False):
-    target = NET_SERVICE_TARGET if service else NET_TARGET
+    target = NET_DHCP_TARGET if service == "dhcp" else NET_SERVICE_TARGET if service else NET_TARGET
     return os.path.join(target, os.path.relpath(kernel, os.path.join(ROOT, "target")))
 
 
@@ -429,7 +436,7 @@ def check_tools(needed):
                  " (Debian/Ubuntu: apt-get install qemu-system-x86 qemu-system-arm qemu-system-data ovmf device-tree-compiler)")
 
 
-def build(block_only=False, net_only=False, services=(False, True), kernels=None):
+def build(block_only=False, net_only=False, services=NET_KERNELS, kernels=None):
     if block_only or net_only:
         if block_only:
             build_block(kernels)
@@ -450,16 +457,18 @@ def build(block_only=False, net_only=False, services=(False, True), kernels=None
         subprocess.run(["cargo", "build", "-q", "-p", "kernel", "--target", target,
                         "--features", "scale", "--target-dir", SCALE_TARGET], cwd=ROOT, check=True)
     build_block()
-    build_net((False, True))
+    build_net(NET_KERNELS)
 
 
-def build_net(services=(False, True)):
-    """The kernel that embeds `vnet` alone, and the one with the network
-    service and its test client."""
+def build_net(services=NET_KERNELS):
+    """The kernel that embeds `vnet` alone, the one with the network
+    service and its test client, and the one whose service uses DHCP."""
     for service in services:
+        feature = "net-dhcp" if service == "dhcp" else "net-service" if service else "net"
         subprocess.run(["cargo", "build", "-q", "-p", "kernel", "--target", X86_TARGET,
-                        "--features", "net-service" if service else "net",
-                        "--target-dir", NET_SERVICE_TARGET if service else NET_TARGET], cwd=ROOT, check=True)
+                        "--features", feature,
+                        "--target-dir", NET_DHCP_TARGET if service == "dhcp"
+                        else NET_SERVICE_TARGET if service else NET_TARGET], cwd=ROOT, check=True)
 
 
 def build_block(kernels=None):
@@ -791,9 +800,11 @@ def net_machine(service=False):
     with a packet capture of everything it sends and receives
     (docs/design-network.md 8.3). `romfile=` keeps iPXE's option ROM off it.
     The kernel embeds `vnet` alone, or with `service` the driver, the `net`
-    service and its test client (stage N3)."""
+    service and its test client (stage N3); with "dhcp" the service takes its
+    address from QEMU's DHCP server and resolves names through its DNS
+    (stage N4)."""
     machine = x86(
-        "x86-net-service-q35" if service else "x86-virtio-net-q35",
+        "x86-net-dhcp-q35" if service == "dhcp" else "x86-net-service-q35" if service else "x86-virtio-net-q35",
         1,
         # The service keys its stack from a seeded generator and refuses to
         # start without one: a CPU with RDSEED seeds it.
@@ -803,7 +814,8 @@ def net_machine(service=False):
             "intel-iommu,intremap=on",
             f"virtio-net-pci,netdev=n0,addr=0x12,disable-legacy=on,iommu_platform=on,romfile=,mac={NET_MAC}",
         ),
-        note="one virtio-net-pci NIC on slirp, confined" + (", the net service" if service else ""),
+        note="one virtio-net-pci NIC on slirp, confined"
+             + (", the net service on DHCP and DNS" if service == "dhcp" else ", the net service" if service else ""),
     )
     command = []
     args = machine["command"]
@@ -898,7 +910,8 @@ def check_pcap(frames, service=False):
     sends; the exchanges the log claims are there. Returns problems and
     notes."""
     ours, slirp = mac_bytes(NET_MAC), mac_bytes(SLIRP_MAC)
-    guest, gateway = bytes([10, 0, 2, 15]), bytes([10, 0, 2, 2])
+    guest, gateway, resolver = bytes([10, 0, 2, 15]), bytes([10, 0, 2, 2]), bytes([10, 0, 2, 3])
+    dhcp = service == "dhcp"
     problems, notes, seen = [], [], set()
     for n, frame in enumerate(frames):
         kind, info = parse_frame(frame)
@@ -917,6 +930,14 @@ def check_pcap(frames, service=False):
                     and (info["sport"], info["dport"]) == (NET_SERVICE_PORT if service else NET_GUEST_PORT, NET_PORT) \
                     and info["data"] == (NET_SERVICE_PAYLOAD if service else NET_PAYLOAD):
                 seen.add("udp out")
+            elif dhcp and kind == "udp" and info["src"] == bytes(4) and info["dst"] == bytes([255] * 4) \
+                    and (info["sport"], info["dport"]) == (68, 67) and frame[:6] == b"\xff" * 6:
+                # DISCOVER or REQUEST: from no address, to everyone.
+                seen.add("dhcp out")
+            elif dhcp and kind == "udp" and info["src"] == guest and info["dst"] == resolver and info["dport"] == 53 \
+                    and info["sport"] >= 49152:
+                # A name's query: to the resolver the lease named, from an ephemeral port.
+                seen.add("dns out")
             elif service and kind in ("udp", "icmp") and info.get("dst") not in (gateway,):
                 # The grants allow one host: nothing else may leave, not
                 # even a datagram the service was asked for and refused.
@@ -934,7 +955,13 @@ def check_pcap(frames, service=False):
                 seen.add("ping answered")
             elif kind == "udp" and info["src"] == gateway and info["sport"] == NET_PORT:
                 seen.add("udp in")
-    for want in ("arp request", "arp reply in", "udp out", "udp in") + (("ping out",) if service else ()):
+            elif kind == "udp" and (info["sport"], info["dport"]) == (67, 68):
+                seen.add("dhcp in")
+            elif kind == "udp" and info["src"] == resolver and info["sport"] == 53:
+                seen.add("dns in")
+    wanted = ("arp request", "arp reply in", "udp out", "udp in") + (("ping out",) if service else ()) \
+        + (("dhcp out", "dhcp in", "dns out", "dns in") if dhcp else ())
+    for want in wanted:
         if want not in seen:
             problems.append(f"pcap: no {want}")
     notes.append("slirp answered ICMP echo to 10.0.2.2" if "ping answered" in seen
@@ -1030,12 +1057,23 @@ def run_net(machine, name, log, timeout):
 
 def finish_service(machine, text, got, pcap):
     """The log, the listener and the capture of the machine that boots the
-    `net` service and its test client (stage N3)."""
+    `net` service and its test client (stage N3), and with "dhcp" the service
+    that gets its address from DHCP and resolves names (stage N4)."""
+    dhcp = machine.get("service") == "dhcp"
     problems = expect_lines(text, (
         f"vnet: virtio-net CONFINED, MAC {NET_MAC}",
         "vnet: the stack is attached",
         f"net: attached to vnet, MAC {NET_MAC}",
+    ) + ((
+        "net: DHCP, link up; serving",
+        "net: lease 10.0.2.15/24, router 10.0.2.2, dns 10.0.2.3, ",
+        "netcheck: lease 10.0.2.15/24 router 10.0.2.2 dns 10.0.2.3, ",
+        "netcheck: the lease is the documented one",
+        "netcheck: 6 requests outside the grant or not names were refused",
+        "netcheck: the resolver answered (",
+    ) if dhcp else (
         "net: 10.0.2.15 link up, gateway 10.0.2.2; serving",
+    )) + (
         "netcheck: derived a grant for 10.0.2.2 port 40815",
         "netcheck: 5 attempts to widen the grant were refused",
         f'netcheck: the host answered the UDP datagram: "host saw: {NET_SERVICE_PAYLOAD.decode()}"',
@@ -1050,6 +1088,12 @@ def finish_service(machine, text, got, pcap):
         "vnet: the stack's memory is gone; device reset",
         "root: vnet ended",
     ))
+    if dhcp:
+        names = re.findall(r"netcheck: (\S+) is (\d+\.\d+\.\d+\.\d+) \(", text)
+        # The host's own resolver answered: what it says is only reported
+        # (an offline host says "no address"), that it answered is checked.
+        problems_note = [f"{name} resolved to {ip}" for name, ip in names] or ["no name had an address (offline host?)"]
+        machine["note_extra"] = "; ".join(problems_note)
     if not any(data == NET_SERVICE_PAYLOAD and peer[0] == "127.0.0.1" for data, peer in got):
         problems.append(f"the host's listener got no '{NET_SERVICE_PAYLOAD.decode()}' ({len(got)} datagrams)")
     for bad in ("WRONG", "panic"):
@@ -1060,8 +1104,10 @@ def finish_service(machine, text, got, pcap):
     if frames is None:
         problems.append("no packet capture, or not Ethernet pcap")
     else:
-        found, notes = check_pcap(frames, True)
+        found, notes = check_pcap(frames, "dhcp" if dhcp else True)
         problems += found
+        if dhcp:
+            notes.append(machine.get("note_extra", ""))
     return text, problems, notes
 
 
@@ -2720,7 +2766,7 @@ def main():
 
     everything = machines()
     shells = [shell_machine(m) for m in everything if m["supported"] and m.get("variants", True)]
-    everything += shells + keyboard_machines(shells) + scale_machines() + [block_machine(), persist_machine(), crash_machine()] + nvme_machines() + [net_machine(), net_machine(service=True)]
+    everything += shells + keyboard_machines(shells) + scale_machines() + [block_machine(), persist_machine(), crash_machine()] + nvme_machines() + [net_machine(), net_machine(service=True), net_machine(service="dhcp")]
     # Apple's hypervisor exists only on a Mac: those machines are macOS-only.
     everything = [m for m in everything if sys.platform == "darwin" or "hvf" not in m["command"]]
     seed = random.randrange(1 << 32) if args.seed is None else args.seed
@@ -2744,8 +2790,8 @@ def main():
     if not args.list:
         check_tools(needed)
 
-    # Which of the two net kernels the chosen machines boot.
-    services = tuple(sorted({bool(m.get("service")) for m in chosen if m.get("net")})) or (False, True)
+    # Which of the three net kernels the chosen machines boot.
+    services = tuple(k for k in NET_KERNELS if k in {m.get("service") for m in chosen if m.get("net")}) or NET_KERNELS
     kernels = sorted({m.get("kernel", "write") for m in chosen if m.get("nvme") and m.get("kernel") != "readonly"})
     if not args.list and not args.no_build:
         build(block_only, net_only, services, kernels if block_only else None)
@@ -2763,7 +2809,7 @@ def main():
     return run_all(chosen, args)
 
 
-def make_files(block_only=False, net_only=False, net_services=(False, True), kernels=None):
+def make_files(block_only=False, net_only=False, net_services=NET_KERNELS, kernels=None):
     if block_only or net_only:
         if block_only:
             make_stick(in_block_target(X86_KERNEL), block_file(STICK))
@@ -2783,8 +2829,8 @@ def make_files(block_only=False, net_only=False, net_services=(False, True), ker
     make_stick(in_block_target(X86_KERNEL), block_file(STICK))
     for kind in NVME_KERNELS:
         make_stick(in_nvme_target(X86_KERNEL, kind), nvme_file(STICK, kind))
-    make_stick(in_net_target(X86_KERNEL), net_file(STICK))
-    make_stick(in_net_target(X86_KERNEL, True), net_file(STICK, True))
+    for service in NET_KERNELS:
+        make_stick(in_net_target(X86_KERNEL, service), net_file(STICK, service))
     make_virtio_disk()
     make_arm_files()
 

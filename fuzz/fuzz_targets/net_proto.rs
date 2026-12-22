@@ -9,6 +9,11 @@
 //!   permitted by some live grant (`permits`, the one function that decides);
 //! * a frame from the wire that poses as us (our MAC or a group MAC as its
 //!   source, our address as its IP source) is dropped, never delivered;
+//! * every DNS query is permitted by a live grant that has `resolve`, and
+//!   the DHCP client sends only from port 68 to 67 (a first byte with the
+//!   low bit set starts the stack on DHCP, and the target answers its
+//!   DISCOVER and REQUEST and its DNS queries with well-formed replies when
+//!   a record's bit says so, so leases, resolves and expiries are reached);
 //! * a datagram is delivered only to a socket of the session that owns the
 //!   destination port, into a buffer that session posted, and no larger than
 //!   it (a frame for F writes only into F's session, design 6.5).
@@ -24,6 +29,8 @@
 use std::collections::HashSet;
 
 use libfuzzer_sys::fuzz_target;
+use nacre_net::dhcp;
+use nacre_net::dns;
 use nacre_net::frame::{self, Payload};
 use nacre_net::grant::{self, role, Flow, Prefix, Range, Spec};
 use nacre_net::proto::{self, Op, Raw};
@@ -34,6 +41,7 @@ const ME: Mac = Mac([2, 0, 0, 0, 0, 1]);
 const US: Ipv4Addr = Ipv4Addr([10, 0, 2, 15]);
 const GW: Ipv4Addr = Ipv4Addr([10, 0, 2, 2]);
 const GW_MAC: Mac = Mac([2, 0, 0, 0, 0, 2]);
+const DNS_SERVER: Ipv4Addr = Ipv4Addr([10, 0, 2, 3]);
 const IPS: [Ipv4Addr; 8] = [
     US,
     GW,
@@ -56,6 +64,13 @@ fn word(bytes: &[u8], at: usize) -> u64 {
 
 /// A port a socket of the script is likely to own.
 fn port(x: u64) -> u16 {
+    // DHCP's and DNS's ports now and then (bits no other choice uses).
+    match (x >> 40) & 7 {
+        0 => return 67,
+        1 => return 68,
+        2 => return 53,
+        _ => {}
+    }
     if x & 8 == 0 { 4000 + (x >> 4) as u16 % 6 } else { (x >> 4) as u16 }
 }
 
@@ -138,8 +153,58 @@ struct Known {
     spec: Spec,
 }
 
+/// What a DHCP server would answer to `m`: an OFFER to a DISCOVER, an ACK
+/// to a REQUEST (10.0.2.15/24, router and resolver as in the constants).
+fn dhcp_reply(m: &dhcp::Message) -> Option<Vec<u8>> {
+    let kind = match m.kind {
+        dhcp::MessageType::Discover => 2,
+        dhcp::MessageType::Request => 5,
+        _ => return None,
+    };
+    let mut b = vec![0u8; 236];
+    b[0] = 2;
+    b[1] = 1;
+    b[2] = 6;
+    b[4..8].copy_from_slice(&m.xid.to_be_bytes());
+    b[16..20].copy_from_slice(&US.0);
+    b[28..34].copy_from_slice(&m.chaddr.0);
+    b.extend_from_slice(&[99, 130, 83, 99, 53, 1, kind, 54, 4]);
+    b.extend_from_slice(&GW.0);
+    b.extend_from_slice(&[51, 4, 0, 0, 0x0e, 0x10, 1, 4, 255, 255, 255, 0, 3, 4]);
+    b.extend_from_slice(&GW.0);
+    b.extend_from_slice(&[6, 4]);
+    b.extend_from_slice(&DNS_SERVER.0);
+    b.push(255);
+    Some(b)
+}
+
+/// A resolver's answer to `query`: its question and one A record.
+fn dns_reply(query: &[u8]) -> Option<Vec<u8>> {
+    let (_, end) = dns::decode_name(query, 12).ok()?;
+    let mut v = query.get(..2)?.to_vec();
+    v.extend_from_slice(&[0x81, 0x80, 0, 1, 0, 1, 0, 0, 0, 0]);
+    v.extend_from_slice(query.get(12..end + 4)?);
+    v.extend_from_slice(&[0xc0, 12, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 93, 184, 216, 34]);
+    Some(v)
+}
+
+fn udp_from(src: (Ipv4Addr, u16), mac: Mac, dst: (Ipv4Addr, u16), payload: &[u8]) -> Vec<u8> {
+    let mut d = vec![0u8; 8 + payload.len()];
+    let Ok(n) = udp::emit(&mut d, src.0, dst.0, &udp::Datagram { src_port: src.1, dst_port: dst.1, payload }) else { return Vec::new() };
+    let repr = ipv4::Repr { tos: 0, id: 1, dont_fragment: true, ttl: 64, protocol: ipv4::PROTO_UDP, src: src.0, dst: dst.0 };
+    let mut f = vec![0u8; 14 + 20 + n];
+    let _ = ethernet::emit_header(&mut f, ME, mac, ethernet::ETHERTYPE_IPV4);
+    let _ = ipv4::emit(&mut f[14..], &repr, &d[..n]);
+    f
+}
+
 fuzz_target!(|data: &[u8]| {
-    let mut stack = Stack::new(Config { mac: ME, ip: US, prefix: 24, gateway: GW }, [9; 32]);
+    let on_dhcp = data.first().is_some_and(|b| b & 1 != 0);
+    let mut stack = if on_dhcp {
+        Stack::new_dhcp(ME, 0, [9; 32])
+    } else {
+        Stack::new(Config { mac: ME, ip: US, prefix: 24, gateway: GW }, [9; 32])
+    };
     stack.link(true);
     let root = stack.root_badge();
     let mut sessions: Vec<(usize, u64)> = Vec::new();
@@ -148,7 +213,7 @@ fuzz_target!(|data: &[u8]| {
     let mut owners: Vec<(u16, usize, u16)> = Vec::new();
     let mut posted: HashSet<(usize, u16, u64, u64)> = HashSet::new();
     let mut now = 0u64;
-    let mut at = 0usize;
+    let mut at = 1usize;
     while at < data.len() {
         let record = data.get(at..).unwrap_or(&[]);
         let blob = usize::from(record.get(33).copied().unwrap_or(0)) * 4;
@@ -236,6 +301,15 @@ fuzz_target!(|data: &[u8]| {
                         let payload = vec![1; (length as usize).min(proto::MAX_PING)];
                         let _ = stack.ping(now, n, grant, dst, seq, &payload, raw.tag);
                     }
+                    Ok(Op::Resolve { grant, length, .. }) => {
+                        let grant = if a & 0x1_0000_0000 != 0 { pick(grant) } else { grant };
+                        let name = body.get(..(length as usize).min(body.len())).unwrap_or(&[]);
+                        let _ = stack.resolve(now, n, grant, name, raw.tag);
+                    }
+                    Ok(Op::Lease { grant }) => {
+                        let grant = if a & 0x1_0000_0000 != 0 { pick(grant) } else { grant };
+                        let _ = stack.lease_for(now, n, grant);
+                    }
                     Err(_) => {
                         // A refused descriptor changes nothing.
                         assert_eq!(before, (stack.sockets_open(), stack.grants().usage(0)));
@@ -274,6 +348,9 @@ fuzz_target!(|data: &[u8]| {
             _ => stack.poll(now),
         }
         let mut buf = [0u8; 2048];
+        let mut replies: Vec<Vec<u8>> = Vec::new();
+        // A bit of the record says the network answers what it is asked.
+        let answers = a & 0x2_0000_0000 != 0;
         while let Some(n) = stack.transmit(now, &mut buf) {
             assert!(n >= HEADER + 14 && n <= HEADER + 1514);
             assert!(tx_header_valid(&buf[..HEADER]));
@@ -281,9 +358,25 @@ fuzz_target!(|data: &[u8]| {
             let Some(frame) = buf.get(HEADER..n) else { continue };
             let allowed = |flow: &Flow| grants.iter().any(|k| stack.info(k.badge).is_ok() && grant::permits(&k.spec, flow));
             match frame::parse(frame).map(|p| p.payload) {
+                Ok(Payload::Udp(ip, dg)) if (dg.src_port, dg.dst_port) == (68, 67) => {
+                    // DHCP: the client's own, never a socket's (68 is taken).
+                    assert!(on_dhcp, "a DHCP message from a stack with a static address");
+                    if answers {
+                        if let Some(reply) = dhcp::parse(dg.payload).ok().as_ref().and_then(dhcp_reply) {
+                            replies.push(udp_from((GW, 67), GW_MAC, (Ipv4Addr::BROADCAST, 68), &reply));
+                        }
+                    }
+                    let _ = ip;
+                }
                 Ok(Payload::Udp(ip, dg)) => {
                     let flow = Flow { role: role::UDP, remote: Some(ip.dst), remote_port: Some(dg.dst_port), local: None };
-                    assert!(allowed(&flow), "a datagram no grant permits");
+                    let resolve = Flow { role: role::RESOLVE, remote: None, remote_port: None, local: None };
+                    assert!(allowed(&flow) || dg.dst_port == 53 && allowed(&resolve), "a datagram no grant permits");
+                    if answers && dg.dst_port == 53 && ip.dst == DNS_SERVER {
+                        if let Some(reply) = dns_reply(dg.payload) {
+                            replies.push(udp_from((DNS_SERVER, 53), Mac([2, 0, 0, 0, 0, 3]), (US, dg.src_port), &reply));
+                        }
+                    }
                 }
                 Ok(Payload::Icmp(ip, e)) if e.kind == icmp::Kind::Request => {
                     let flow = Flow { role: role::PING, remote: Some(ip.dst), remote_port: None, local: None };
@@ -295,6 +388,9 @@ fuzz_target!(|data: &[u8]| {
             if let Ok(p) = frame::parse(frame) {
                 assert_eq!(p.eth.src, ME);
             }
+        }
+        for reply in replies {
+            let _ = stack.receive(now, &reply);
         }
         while stack.event().is_some() {}
     }

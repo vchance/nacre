@@ -256,8 +256,8 @@ pub mod net {
     /// `net`'s slots, as `root` fills them: the endpoint it serves (unbadged:
     /// only the service can mint grants, 6.1), a send right to `vnet`'s
     /// endpoint badged `VNET_BADGE`, and the entropy capability. The argument
-    /// is the static address in the low 32 bits and the gateway above (stage
-    /// N4's DHCP will replace it); the prefix is 24.
+    /// is 0 for an address from DHCP (stage N4), else the static address in
+    /// the low 32 bits and the gateway above; the prefix is 24.
     pub const SERVICE: u64 = 0;
     pub const VNET: u64 = 1;
     pub const ENTROPY: u64 = 2;

@@ -92,16 +92,16 @@ fn completions_carry_the_tag_and_status() {
     let c = proto::complete(op::RECV, 77, Status::Ok, 2, 40, 5, 6);
     assert_eq!((c.opcode, c.tag, c.length), (op::RECV | proto::DONE, 77, 40));
     assert_eq!(c.inline, [0, 2, 5, 6]);
-    for code in 0..=12 {
+    for code in 0..=15 {
         assert_eq!(Status::from_code(code).map(Status::code), Some(code));
     }
-    assert_eq!(Status::from_code(13), None);
+    assert_eq!(Status::from_code(16), None);
 }
 
 proptest! {
     // Whatever the bytes, decode answers, and what it accepts is in range.
     #[test]
-    fn decode_is_total(opcode in 0u32..8, flags in 0u32..2, tag: u64, pool in 0u32..2, length: u32, offset: u64, inline: [u64; 4]) {
+    fn decode_is_total(opcode in 0u32..10, flags in 0u32..2, tag: u64, pool in 0u32..2, length: u32, offset: u64, inline: [u64; 4]) {
         let raw = Raw { opcode, flags, tag, pool, length, offset, inline };
         match decode(&raw) {
             Ok(Op::SendTo { handle, length, offset, .. }) => {
@@ -115,6 +115,10 @@ proptest! {
             Ok(Op::Close { handle }) => prop_assert!(usize::from(handle) < HANDLES),
             Ok(Op::Udp { peer: Some((ip, port)), .. }) => prop_assert!(port != 0 && ip != Ipv4Addr([0; 4])),
             Ok(Op::Ping { length, dst, .. }) => prop_assert!(length as usize <= proto::MAX_PING && dst != Ipv4Addr([0; 4])),
+            Ok(Op::Resolve { length, offset, .. }) => {
+                prop_assert!((1..=proto::MAX_NAME as u32).contains(&length));
+                prop_assert!(offset.checked_add(u64::from(length)).is_some());
+            }
             Ok(_) | Err(Status::Invalid) => {}
             Err(other) => prop_assert!(false, "decode answered {other:?}"),
         }

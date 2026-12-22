@@ -1290,7 +1290,15 @@ fn net_service(boot: &Boot, vnet: u64, vnet_ep: u64) -> Result<(), &'static str>
         give(to_vnet, wire::VNET, SEND | GRANT, 0),
         give(ENTROPY_SLOT as u64, wire::ENTROPY, READ, 0),
     ];
-    let address = u64::from(u32::from_be_bytes([10, 0, 2, 15])) | u64::from(u32::from_be_bytes([10, 0, 2, 2])) << 32;
+    // The `net-dhcp` kernel carries a marker image: the service asks DHCP for
+    // its address (argument 0), and the test client waits for it. Otherwise
+    // the address is slirp's, given statically.
+    let dhcp = !boot.image("dhcp").is_empty();
+    let address = if dhcp {
+        0
+    } else {
+        u64::from(u32::from_be_bytes([10, 0, 2, 15])) | u64::from(u32::from_be_bytes([10, 0, 2, 2])) << 32
+    };
     let net = start_on(boot, "net", address, &gives, PAGES, NET_STACK_PAGES, &mut |_| {}).ok_or("net did not start")?;
     // Only the service holds the unbadged endpoint from here on.
     let _ = delete(net_ep);
@@ -1298,7 +1306,7 @@ fn net_service(boot: &Boot, vnet: u64, vnet_ep: u64) -> Result<(), &'static str>
     if boot.image("netcheck").is_empty() {
         return Err("no test client in this kernel");
     }
-    let check = start(boot, "netcheck", 0, &[give(root_grant, wire::GRANT, SEND | GRANT, 0)], PAGES)
+    let check = start(boot, "netcheck", u64::from(dhcp), &[give(root_grant, wire::GRANT, SEND | GRANT, 0)], PAGES)
         .ok_or("netcheck did not start")?;
     let _ = delete(root_grant);
     let result = wait_ended_for(check, "netcheck did not end", NET_PATIENCE);
