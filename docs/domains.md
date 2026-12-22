@@ -176,16 +176,21 @@ The exact arguments, results and statuses of each call are documented in
   ended domain returns `GONE`, except `DOMAIN_INFO`, which answers `ENDED` and
   how, even after the slot is used again: the object keeps that itself. The
   object, unlike the domain, lasts as long as capabilities to it.
-- **`DOMAIN_NOTIFY`.** Needs `CONTROL` on the domain, so only whoever may end
-  it, or was given that, hears of its end: a child has no way to watch
-  another. The registration is a field of the domain's own record (one a
+- **`DOMAIN_NOTIFY`.** Needs `CONTROL` on the domain, the right to end it: a
+  child with no such capability has no way to watch another (a `READ` holder
+  can still poll `DOMAIN_INFO`). The registration is a field of the domain's own record (one a
   domain, no memory of its own), and names the notification weakly, as an unmap
   notice does: it holds no reference, and a destroyed notification is simply
   not signalled. It is spent by the signal, which is made in the step that
   frees the domain (`free_domain_step`), under the global lock that also
   covers registering: a registration is seen by that step or made after it,
   when the call signals at once, so an end is told exactly once whenever the
-  call is made. It lapses when the domain that registered it begins to end.
+  call is made. It lapses when the domain that registered it begins to end (also when it
+  registered on itself). The registration is owned by that domain: another
+  `CONTROL` holder gets `NOT_PERMITTED` for a replace or clear until the owner
+  has ended. It survives `REVOKE` or `DELETE` of the `SIGNAL` capability it
+  was made with (it holds no reference, so is cheaper than a `MAP` notice, and
+  is not revoked with it); an unbadged `SIGNAL` capability allows any bits.
   Not told: an `ENDING` domain (a thread is still held by a core).
 - **Statuses.** No free domain slot is `NO_MEMORY`, as for threads and
   endpoints; as built, `FULL` was the caller's full table (or, for

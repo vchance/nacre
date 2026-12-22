@@ -843,7 +843,8 @@ fn a_registration_lapses_with_the_domain_that_made_it() {
     let p = t.p;
     let target = t.create();
     let watcher = t.create();
-    // The watcher gets the target (slot 0) and the notification (slot 1).
+    // The watcher gets a capability to the target (its slot 0) and to the
+    // notification (its slot 1), and registers on the target.
     assert_eq!(t.give_own(target, watcher, 0, rights::CONTROL), Outcome::Reply(OK));
     assert_eq!(t.give(watcher, 2, 1, rights::SIGNAL, 0), Outcome::Reply(OK));
     let (c, _) = t.run(watcher, 1);
@@ -857,5 +858,92 @@ fn a_registration_lapses_with_the_domain_that_made_it() {
     t.rig.ok(p, call::DOMAIN_NOTIFY, [again, 2, 1, 0]);
     t.rig.ok(p, call::DOMAIN_END, [again, 0, 0, 0]);
     assert_eq!(collected(&mut t), 1);
+    t.rig.check();
+}
+
+#[test]
+fn another_holder_cannot_replace_or_clear_a_registration_until_its_owner_ends() {
+    let mut t = parent();
+    let p = t.p;
+    let target = t.create();
+    let owner = t.create();
+    assert_eq!(t.give_own(target, owner, 0, rights::CONTROL), Outcome::Reply(OK));
+    assert_eq!(t.give(owner, 2, 1, rights::SIGNAL, 0), Outcome::Reply(OK));
+    let (c, _) = t.run(owner, 1);
+    t.rig.ok(c, call::DOMAIN_NOTIFY, [0, 1, 1, 0]);
+    // The parent also holds CONTROL of the target, and is refused.
+    for args in [[target, 2, 4, 0], [target, NONE, 0, 0]] {
+        assert_eq!(t.rig.call(p, call::DOMAIN_NOTIFY, args), failed(status::NOT_PERMITTED));
+    }
+    // The owner replaces and clears its own, and sets it again.
+    t.rig.ok(c, call::DOMAIN_NOTIFY, [0, 1, 2, 0]);
+    t.rig.ok(c, call::DOMAIN_NOTIFY, [0, NONE, 0, 0]);
+    t.rig.ok(c, call::DOMAIN_NOTIFY, [0, 1, 8, 0]);
+    assert_eq!(
+        t.rig.call(p, call::DOMAIN_NOTIFY, [target, 2, 4, 0]),
+        failed(status::NOT_PERMITTED)
+    );
+    // Its owner ends: the slot is free for the parent, whose bits come.
+    assert_eq!(t.rig.call(c, call::EXIT, [0; 4]), Outcome::Ended);
+    t.rig.ok(p, call::DOMAIN_NOTIFY, [target, 2, 4, 0]);
+    t.rig.ok(p, call::DOMAIN_END, [target, 0, 0, 0]);
+    assert_eq!(collected(&mut t), 4);
+    t.rig.check();
+}
+
+#[test]
+fn a_registration_made_while_the_domain_is_ending_is_told_when_it_has_ended() {
+    let mut t = parent();
+    let p = t.p;
+    let child = t.create();
+    let (c, _) = t.run(child, 1);
+    t.rig.ok(p, call::DOMAIN_END, [child, 0, 0, 0]);
+    assert_eq!(t.info(child).0, domain::state::ENDING);
+    t.rig.ok(p, call::DOMAIN_NOTIFY, [child, 2, 2, 0]);
+    assert_eq!(collected(&mut t), 0);
+    assert!(!t.rig.scheduler.interrupted(t.rig.scheduler.id(c)));
+    assert_eq!(collected(&mut t), 2);
+    assert_eq!(collected(&mut t), 0);
+    t.rig.check();
+}
+
+#[test]
+fn a_domain_freed_in_steps_is_told_at_the_last_step_and_a_budget_destroy_tells_too() {
+    let mut t = parent();
+    let p = t.p;
+    t.rig.scheduler.global().table_step = (8, 2);
+    // A child with many page tables: one page mapped a gigabyte apart.
+    let child = t.create();
+    let memory = t.allocate(1);
+    for k in 0..12u64 {
+        let at = USER_BASE as u64 + (k + 2) * (1 << 30);
+        assert_eq!(t.map_into(child, memory, at, RO), Outcome::Reply(OK));
+    }
+    t.rig.ok(p, call::DOMAIN_NOTIFY, [child, 2, 1, 0]);
+    t.rig.ok(p, call::DOMAIN_END, [child, 0, 0, 0]);
+    assert_eq!(t.info(child).0, domain::state::ENDING);
+    let u = t.rig.undertaker().expect("a thread to free it");
+    let mut steps = 0;
+    loop {
+        assert_eq!(collected(&mut t), 0, "not told before the last step");
+        steps += 1;
+        match t.rig.step(u) {
+            Outcome::Ended => break,
+            outcome => assert_eq!(outcome, Outcome::Blocked),
+        }
+    }
+    assert!(steps > 1, "{steps}");
+    assert_eq!(t.info(child).0, domain::state::ENDED);
+    assert_eq!(collected(&mut t), 1);
+    assert_eq!(collected(&mut t), 0);
+    // A domain whose budget is destroyed is told too.
+    t.rig.scheduler.global().table_step = crate::scheduler::TABLE_STEP;
+    let sub = t.rig.ok(p, call::SPLIT, [B, 100, 0, 0])[1];
+    let doomed = t.rig.ok(p, call::DOMAIN_CREATE, [sub, 0, 0, 0])[1];
+    let e = t.domain(doomed);
+    t.rig.ok(p, call::DOMAIN_NOTIFY, [doomed, 2, 16, 0]);
+    t.rig.ok(p, call::DESTROY, [sub, 0, 0, 0]);
+    assert!(t.rig.scheduler.global().domains[e].is_none());
+    assert_eq!(collected(&mut t), 16);
     t.rig.check();
 }

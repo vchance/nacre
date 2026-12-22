@@ -4330,6 +4330,11 @@ impl<H: Host> Locked<'_, '_, H> {
         match self.domain_still(e, generation) {
             Some(_) => {
                 if let Some(domain) = self.g.domains[e].as_mut() {
+                    // Another holder's registration is not ours to replace
+                    // or clear; it frees when its owner ends.
+                    if domain.watch.is_some_and(|w| w.owner != d) {
+                        return Err(status::NOT_PERMITTED);
+                    }
                     domain.watch = watch;
                 }
             }
@@ -4347,6 +4352,8 @@ impl<H: Host> Locked<'_, '_, H> {
     /// and serves its waiters, as `SIGNAL` does. No IPC lock is held by any
     /// caller (see `notify_unmapped`).
     fn signal_weak(&mut self, object: ObjectId, bits: u64) {
+        // Whoever is told may take the domain's memory to be out of reach.
+        self.flush_shootdowns();
         let Some(&Object::Notification(slot)) = self.g.objects.get(object) else {
             return;
         };

@@ -13,8 +13,9 @@ both. Call numbers are never reused.
   reaches `ENDED` (what `DOMAIN_INFO` answers), the kernel signals `bits` on
   the notification, once. Needs `CONTROL` on the domain and `SIGNAL` on the
   notification (a badge limits the bits). A domain that has ended already
-  signals at once. One registration a domain, replaced by the next call,
-  taken back with `abi::NONE`; it lapses without a signal when the domain
+  signals at once. One registration a domain, owned by its maker: only the
+  owner replaces it or takes it back (`abi::NONE`), another caller gets
+  `NOT_PERMITTED`; it survives `REVOKE` of the capability used, and lapses without a signal when the domain
   that made it ends, or the notification is destroyed
   (`docs/design-restart.md` 4, R4).
 - `user::domain_notify`. `VERSION` reports 4.2. Metrics layout 13 (one more

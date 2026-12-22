@@ -577,9 +577,15 @@ pub mod call {
     /// (`NOT_PERMITTED`). `INVALID` for no bits. A domain that has ended
     /// already (the capability still names it) signals at once, so an end is
     /// never missed whenever the call is made. Each domain holds one
-    /// registration: a later call, by any holder of the right, replaces it.
-    /// It lapses without a signal when the domain that made it ends, or the
-    /// notification is destroyed. `NO_CAPABILITY` if `domain` is not a
+    /// registration, owned by the domain that made it: that domain may
+    /// replace or clear it, and any other caller gets `NOT_PERMITTED` until
+    /// the owner has ended. It lapses without a signal when the owner begins
+    /// to end (a domain registering on itself loses it so) or the
+    /// notification is destroyed. An unbadged `SIGNAL` capability allows any
+    /// bits, as for `CONTEXT_NOTIFY` and the unmap notice of `MAP`. The
+    /// registration is the kernel's own: it survives `REVOKE` or `DELETE` of
+    /// the capability it was made with (unlike an unmap notice, it costs no
+    /// reference and no record), and ends only with the notification. `NO_CAPABILITY` if `domain` is not a
     /// domain capability or `notification` is not a notification capability.
     pub const DOMAIN_NOTIFY: u64 = 65;
 }

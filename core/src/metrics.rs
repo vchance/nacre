@@ -111,8 +111,8 @@ pub const REGION_FALLBACKS: usize = RegionFallback::NoReceiver as usize + 1;
 pub const FAKE_CORES: usize = if cfg!(loom) { 4 } else { 8 };
 
 /// How many system call numbers have a counter: the numbers below this have
-/// one each (the last used is `abi::call::DOMAIN_CEILING`, 38, and the rest
-/// are room for more), and any other number is counted in `UNKNOWN_CALL`. Adding
+/// one each (the last used is `abi::call::DOMAIN_NOTIFY`, 65, bucketed after the
+/// region calls, and the rest are room for more), and any other number is counted in `UNKNOWN_CALL`. Adding
 /// a call above the last bucket means raising this and `LAYOUT_VERSION`.
 pub const CALLS: usize = 46;
 /// The bucket of a number that is not a system call.

@@ -442,7 +442,7 @@ impl Driver {
                 args[1] = if seed & 3 == 0 {
                     abi::NONE
                 } else {
-                    self.held(p, Kind::Other, seed >> 16).unwrap_or(args[1])
+                    self.held(p, Kind::Notification, seed >> 16).unwrap_or(args[1])
                 };
                 args[2] %= 9;
             }
@@ -469,7 +469,7 @@ impl Driver {
                 args[1] = if seed & 3 == 0 {
                     abi::NONE
                 } else {
-                    self.held(p, Kind::Other, seed >> 16).unwrap_or(args[1])
+                    self.held(p, Kind::Notification, seed >> 16).unwrap_or(args[1])
                 };
                 args[2] %= 9;
             }
