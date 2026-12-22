@@ -570,6 +570,11 @@ impl Stack {
         if !self.bound() {
             return None;
         }
+        // A lease past its end is no address, even if the link has been down
+        // and nothing has run the client's timers.
+        if self.lease.is_some_and(|(l, since)| now.saturating_sub(since) / 1000 >= u64::from(l.lease_secs)) {
+            return None;
+        }
         let router = (self.cfg.gateway != Ipv4Addr::UNSPECIFIED).then_some(self.cfg.gateway);
         Some(match self.lease {
             Some((l, since)) => LeaseInfo {
@@ -1283,9 +1288,10 @@ impl Stack {
         if config != self.cfg {
             self.reconfigure(config);
         }
-        self.lease = Some((lease, now));
+        let since = self.dhcp.as_ref().map_or(now, dhcp::Client::leased_at);
+        self.lease = Some((lease, since));
         let server = lease.dns_servers().iter().copied().find(|&d| d != lease.address).unwrap_or(Ipv4Addr::UNSPECIFIED);
-        self.set_dns(server);
+        self.set_dns(server, Status::Timeout);
         self.stats.leases += 1;
     }
 
@@ -1293,7 +1299,7 @@ impl Stack {
     fn lost(&mut self) {
         self.reconfigure(Config { mac: self.cfg.mac, ip: Ipv4Addr::UNSPECIFIED, prefix: 32, gateway: Ipv4Addr::UNSPECIFIED });
         self.lease = None;
-        self.set_dns(Ipv4Addr::UNSPECIFIED);
+        self.set_dns(Ipv4Addr::UNSPECIFIED, Status::NoLease);
         self.stats.leases_lost += 1;
     }
 
@@ -1315,7 +1321,7 @@ impl Stack {
 
     /// A different resolver ends the queries to the old one (as timeouts,
     /// now) and empties every cache.
-    fn set_dns(&mut self, server: Ipv4Addr) {
+    fn set_dns(&mut self, server: Ipv4Addr, ended: Status) {
         if server == self.dns_server {
             return;
         }
@@ -1323,11 +1329,20 @@ impl Stack {
         for n in 0..SESSIONS {
             for k in 0..RESOLVES_PER_SESSION {
                 if self.sessions.get(n).and_then(|s| s.resolves.get(k)).is_some_and(Option::is_some) {
-                    self.end_resolve(n, k, Err(Status::Timeout));
+                    self.end_resolve(n, k, Err(ended));
                 }
             }
             if let Some(s) = self.sessions.get_mut(n).filter(|s| s.open) {
                 s.resolver.set_server(server);
+            }
+        }
+    }
+
+    /// Ends every query in flight of session `n` with `status`.
+    fn fail_resolves(&mut self, n: usize, status: Status) {
+        for k in 0..RESOLVES_PER_SESSION {
+            if self.sessions.get(n).and_then(|s| s.resolves.get(k)).is_some_and(Option::is_some) {
+                self.end_resolve(n, k, Err(status));
             }
         }
     }
@@ -1384,16 +1399,22 @@ impl Stack {
                 }
                 let mut mac = None;
                 if server != Ipv4Addr::UNSPECIFIED && self.bound() {
+                    if hop == Ipv4Addr::UNSPECIFIED {
+                        // No router for an off-subnet resolver: no way, and
+                        // nothing to ask ARP about.
+                        self.fail_resolves(n, Status::Unreachable);
+                        break;
+                    }
                     mac = self.arp.peek(now, hop);
                     if mac.is_none() {
                         match self.arp.lookup(now, hop, None) {
                             Lookup::Hit(m) => mac = Some(m),
                             Lookup::Pending { .. } | Lookup::Full => break,
-                            // No way to the server: the queries fail now.
+                            // No way to the server: these queries fail now
+                            // (the session's cache is still good).
                             Lookup::Unreachable => {
-                                if let Some(s) = self.sessions.get_mut(n) {
-                                    s.resolver.set_server(server);
-                                }
+                                self.fail_resolves(n, Status::Unreachable);
+                                break;
                             }
                         }
                     }
@@ -1684,7 +1705,12 @@ impl Stack {
                 return true;
             }
         }
-        self.stats.dns_ignored += 1;
+        // Counted only if no socket could own the datagram: not a client's
+        // own traffic from port 53.
+        let socket = self.sessions.iter().flat_map(|s| s.sockets.iter().flatten()).any(|u| u.port == d.dst_port);
+        if !socket {
+            self.stats.dns_ignored += 1;
+        }
         false
     }
 
