@@ -37,6 +37,8 @@ def build(image):
 def host_cores():
     """The host's performance cores: a guest with more cores than the host can
     run at full speed measures the host's scheduler, not the kernel."""
+    if os.environ.get("NACRE_BENCH_CORES"):  # more guest cores than fast host cores: noisier
+        return min(int(os.environ["NACRE_BENCH_CORES"]), os.cpu_count())
     fast = subprocess.run(["sysctl", "-n", "hw.perflevel0.physicalcpu"],
                           capture_output=True, text=True)
     return int(fast.stdout) if fast.returncode == 0 else os.cpu_count()

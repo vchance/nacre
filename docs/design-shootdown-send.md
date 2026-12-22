@@ -75,8 +75,25 @@ the world lock exclusively across its shootdown (about 31% of its own hold).
 - **M6** (AArch64 broadcast TLBI against IPIs): on hvf at 4 cores, 0.3 µs
   against 4.4 µs, and the TLBI does not trap: met **on a hypervisor only**. The
   owner's condition, the completion rule confirmed in the Arm ARM, is **not
-  met**: the manual could not be read from here (Arm's documentation pages
-  serve no text to a fetch). Not built.
+  met**: the manual's text could not be fetched from here (Arm's documentation
+  pages serve no text to a fetch), so the rule below is **from memory of Arm ARM
+  DDI 0487 (the "TLB maintenance requirements" and "Maintenance of TLB" text of
+  the VMSA chapter, section numbering differs between revisions) and is
+  unverified; quote it from the manual before relying on it**. As remembered:
+  - A TLB maintenance instruction is guaranteed complete only by a `DSB`
+    executed after it by the PE that issued it; with an Inner Shareable `TLBI`
+    (`...is`), `DSB ISH` completes it on every PE of the Inner Shareable
+    domain, after which no PE uses the old translation for a new access.
+  - The translation table writes must be observable before the `TLBI`
+    (`DSB ISHST`, or `DSB ISH`, between the stores and the `TLBI`), and an
+    `ISB` is needed on the issuing PE before it relies on the result.
+  - A `DSB` is also what waits: a `TLBI` alone says nothing about when other PEs
+    stop using the entry.
+  What this does not settle, and the manual must: whether the *other* PEs'
+  in-flight accesses that started before the `TLBI` are finished when the
+  issuer's `DSB ISH` completes (the rule gives "complete with respect to all
+  accesses by PEs in the domain", which is the property a shootdown needs, but
+  that wording is exactly what is unverified). Not built.
 
 ## 3. Candidates, against the numbers
 
@@ -86,7 +103,7 @@ the world lock exclusively across its shootdown (about 31% of its own hold).
 | Do not interrupt cores that cannot hold the translation | `running_set` already holds only cores running the domain; in the cases every target runs it | nothing to do |
 | Release the hold before waiting for acknowledgement | the caller still waits before it returns (frames and tables are freed after), so unmap latency is unchanged; only others contending for the lock would gain, which no case measures; needs an "unmap in flight" state (`design-shootdown.md` 3.4) | not built |
 | Per-domain ASID/PCID generations to skip flushes | changes what entry and the targets' flush cost, not the wait | not built |
-| AArch64 broadcast TLBI | M6 met on hvf only; Arm ARM rule not confirmed | not built |
+| AArch64 broadcast TLBI | M6 met on hvf only; Arm ARM rule recalled, not verified against the text | not built |
 | **One interrupt-controller write for each group of targets** | sending is linear in targets and is most of the wait where it is measured | **built** |
 
 ## 4. The change
