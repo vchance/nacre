@@ -1,0 +1,12 @@
+[package]
+name = "nacre-supervise"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+description = "Restart policy for supervised services (docs/design-restart.md 7). Pure, no unsafe, no system calls, no_std, no clock."
+
+[lib]
+bench = false
+
+[dev-dependencies]
+proptest = "1"
