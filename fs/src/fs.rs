@@ -11,7 +11,8 @@ use crate::format::{
     KNOWN_RO_COMPAT, Kind, Label, NAME_MAX, NODE, NODE_BLOCKS, ObjectRecord, Pointer, REUSE_DELAY, Retention, RootRecord, SLOTS,
     Stamp, TREE_POOL, TREE_SNAPSHOT, TREE_VOLUME, VERSION, VERSION_2, VolumeRecord, item, key, key_numbers, object_key, table,
 };
-use crate::store::{Store, Written};
+
+use crate::store::{Bytes, Store, Written};
 use crate::tree::Tree;
 
 /// The one volume of a version 1 pool.
@@ -772,7 +773,7 @@ impl<D: BlockDevice> Fs<D> {
         }
     }
 
-    fn stored_chunk(st: &mut Store<D>, tree: &Tree, k: &[u8]) -> Result<Option<Vec<u8>>, Error> {
+    fn stored_chunk(st: &mut Store<D>, tree: &Tree, k: &[u8]) -> Result<Option<Bytes>, Error> {
         let Some(value) = tree.get(st, k)? else {
             return Ok(None);
         };
@@ -785,6 +786,11 @@ impl<D: BlockDevice> Fs<D> {
 
     /// The stored bytes of the chunk of `object` at `offset`.
     pub(crate) fn chunk(&mut self, src: &mut Src<'_>, object: u64, offset: u64) -> Result<Option<Vec<u8>>, Error> {
+        Ok(self.chunk_bytes(src, object, offset)?.map(Bytes::into_vec))
+    }
+
+    /// [`Self::chunk`] without the copy when the bytes are the cache's.
+    pub(crate) fn chunk_bytes(&mut self, src: &mut Src<'_>, object: u64, offset: u64) -> Result<Option<Bytes>, Error> {
         if self.version == VERSION_2 {
             return self.chunk_v2(src, object, offset);
         }
@@ -796,14 +802,14 @@ impl<D: BlockDevice> Fs<D> {
         if let Src::Txn(txn) = src {
             txn.reads.insert(k.clone());
             match txn.over.get(&k) {
-                Some(Over::Data(bytes)) => return Ok(Some(bytes.clone())),
+                Some(Over::Data(bytes)) => return Ok(Some(Bytes::Owned(bytes.clone()))),
                 Some(Over::Gone) => return Ok(None),
                 Some(Over::Put(_)) => return Err(Error::Corrupt("an item read as a chunk")),
                 None => {}
             }
         }
         if let Some(bytes) = self.dirty.get(&(object, offset)) {
-            return Ok(Some(bytes.clone()));
+            return Ok(Some(Bytes::Owned(bytes.clone())));
         }
         Self::stored_chunk(&mut self.st, &self.tree, &k)
     }

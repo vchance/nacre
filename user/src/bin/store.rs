@@ -32,7 +32,7 @@ const READY: u64 = 2;
 /// The buffer the device writes and reads, `MAX_PAGES` pages.
 const BUFFER_AT: usize = 0x4000_b000_0000;
 /// The most pages one client's buffer, and so one transfer, may be.
-const MAX_PAGES: u64 = 128;
+const MAX_PAGES: u64 = nacre_blk::SESSION_PAGES;
 /// How long one call to the driver may take: longer than any wait the driver makes.
 const PATIENCE_NS: u64 = nacre_blk::DRIVER_CALL_WAIT_NS;
 const PAGE: usize = 4096;

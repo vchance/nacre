@@ -72,11 +72,16 @@ pub mod answer {
     pub const TIMEOUT: u32 = 7;
 }
 
+/// The pages of the session buffer `files` and `store` open: 512 KiB, one NVMe
+/// command on a drive whose MDTS is that large.
+pub const SESSION_PAGES: u64 = 128;
 /// The longest the NVMe driver waits for one command other than a Flush.
 pub const NVME_COMMAND_PATIENCE_NS: u64 = 5_000_000_000;
 /// The longest the NVMe driver waits for a Flush: a drive with a large
 /// volatile cache may need longer than any other command.
 pub const NVME_FLUSH_PATIENCE_NS: u64 = 30_000_000_000;
+/// The longest the drive may take to finish a shutdown (`CSTS.SHST`).
+pub const NVME_SHUTDOWN_PATIENCE_NS: u64 = 10_000_000_000;
 /// The most an NVMe driver spends on all the commands one read or write call
 /// splits into (MDTS may be small). Past it the call fails and the controller
 /// is retired, so the driver always answers within this and one command more.
@@ -389,6 +394,8 @@ mod wait_order_tests {
             assert!(DRIVER_CALL_WAIT_NS > driver);
         }
         assert!(STORE_CALL_WAIT_NS > DRIVER_CALL_WAIT_NS);
+        // A shutdown call flushes, then waits for the drive to say it is done.
+        assert!(DRIVER_CALL_WAIT_NS > NVME_FLUSH_PATIENCE_NS + NVME_SHUTDOWN_PATIENCE_NS);
         // esp calls store, as files does.
         assert!(ESP_CALL_WAIT_NS > DRIVER_CALL_WAIT_NS);
     }

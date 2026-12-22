@@ -23,6 +23,8 @@ pub struct Fake {
     pub silent: bool,
     /// Time each I/O command takes, on the fake's clock.
     pub command_ns: u64,
+    /// The drive answers no I/O command once this many have been sent.
+    pub silent_after: Option<usize>,
     /// The drive never reports a shutdown done.
     pub shutdown_stuck: bool,
     /// `CC` as last written, shutdown notification and all.
@@ -65,6 +67,7 @@ impl Fake {
             fatal_on_enable: false,
             silent: false,
             command_ns: 0,
+            silent_after: None,
             shutdown_stuck: false,
             shutdowns: 0,
             status: 0,
@@ -85,7 +88,7 @@ impl Fake {
 
     fn run(&mut self, number: usize, tail: u32) {
         let mut q = self.queues[number];
-        while q.head != tail && !self.silent {
+        while q.head != tail && !self.silent && !(number == 1 && self.silent_after.is_some_and(|n| self.io.len() >= n)) {
             let at = q.sq + q.head as usize * 64;
             let words: [u32; 16] = core::array::from_fn(|i| self.word(at + i * 4));
             q.head = (q.head + 1) % q.entries;

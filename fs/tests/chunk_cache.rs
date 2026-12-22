@@ -65,6 +65,21 @@ fn a_reopened_pool_does_not_use_the_old_chunk() {
     assert_eq!(fs.read(None, &h, 0, CHUNK).unwrap(), pattern(2, CHUNK));
 }
 
+/// A change made through the device (a fault injected after a cached read)
+/// is seen by the next read: the cache is dropped by `device_mut`.
+#[test]
+fn a_fault_injected_through_the_device_is_seen() {
+    let mut fs = fresh(4096);
+    let data = pattern(9, CHUNK);
+    let h = make(&mut fs, &data);
+    fs.checkpoint().unwrap();
+    assert_eq!(fs.read(None, &h, 0, 100).unwrap(), data[..100]);
+    assert_eq!(fs.read(None, &h, 100, 100).unwrap(), data[100..200]);
+    let at = fs.device().image().windows(64).position(|w| w == &data[..64]).expect("the chunk is on the device");
+    fs.device_mut().image_mut()[at + 5] ^= 0xff;
+    assert!(matches!(fs.read(None, &h, 0, 100), Err(Error::Mismatch(_))));
+}
+
 #[derive(Clone, Debug)]
 enum Act {
     Write { at: usize, len: usize, seed: u64, durable: bool },

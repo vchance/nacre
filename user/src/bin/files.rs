@@ -155,7 +155,7 @@ const DISK_AT: usize = 0x4000_b000_0000;
 /// The pages of the buffer the disk is read and written through: as many
 /// filesystem blocks go in one request. One block a request made the check
 /// that a partition is blank, which reads all of it, take thousands of calls.
-const DISK_PAGES: u64 = 128;
+const DISK_PAGES: u64 = nacre_blk::SESSION_PAGES;
 /// Longer than the storage manager's own wait on the driver, which is longer
 /// than the driver's longest (`nacre_blk::STORE_CALL_WAIT_NS`).
 const DISK_WAIT: u64 = nacre_blk::STORE_CALL_WAIT_NS;

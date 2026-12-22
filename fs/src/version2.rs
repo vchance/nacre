@@ -15,6 +15,7 @@ use alloc::vec::Vec;
 use super::{Fs, Over, Src, Txn, VOLUME, blocks_of};
 use crate::Error;
 use crate::device::BlockDevice;
+use crate::store::Bytes;
 use crate::format::{
     self, Items, KEY_MAX, KEY_MAX_V2, KIND_CHUNK, KIND_NODE, LEVEL_MAX, NODE, NODE_BLOCKS, NodeImage,
     ObjectRecord, Pointer, TREE_SNAPSHOT, TREE_VOLUME, VERSION_2, chunk_offset, forgotten_key, item, key, key_numbers,
@@ -126,12 +127,12 @@ impl<D: BlockDevice> Fs<D> {
         self.merge_over(src, low, high, stored)
     }
 
-    pub(crate) fn chunk_v2(&mut self, src: &mut Src<'_>, object: u64, offset: u64) -> Result<Option<Vec<u8>>, Error> {
+    pub(crate) fn chunk_v2(&mut self, src: &mut Src<'_>, object: u64, offset: u64) -> Result<Option<Bytes>, Error> {
         let logical = format::chunk_key(object, offset);
         if let Src::Txn(txn) = src {
             txn.reads.insert(logical.clone());
             match txn.over.get(&logical) {
-                Some(Over::Data(bytes)) => return Ok(Some(bytes.clone())),
+                Some(Over::Data(bytes)) => return Ok(Some(Bytes::Owned(bytes.clone()))),
                 Some(Over::Gone) => return Ok(None),
                 Some(Over::Put(_)) => return Err(Error::Corrupt("an item read as a chunk")),
                 None => {}
@@ -139,7 +140,7 @@ impl<D: BlockDevice> Fs<D> {
         }
         if !matches!(src, Src::At(_)) {
             if let Some(bytes) = self.dirty.get(&(object, offset)) {
-                return Ok(Some(bytes.clone()));
+                return Ok(Some(Bytes::Owned(bytes.clone())));
             }
         }
         let Some(place) = self.content_place(src, object)? else {

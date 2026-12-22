@@ -28,7 +28,7 @@ const PATIENCE_NS: u64 = nacre_blk::NVME_COMMAND_PATIENCE_NS;
 /// longer than any other command.
 pub const FLUSH_PATIENCE_NS: u64 = nacre_blk::NVME_FLUSH_PATIENCE_NS;
 /// How long the drive may take to finish a shutdown (`CSTS.SHST`).
-pub const SHUTDOWN_PATIENCE_NS: u64 = 10_000_000_000;
+pub const SHUTDOWN_PATIENCE_NS: u64 = nacre_blk::NVME_SHUTDOWN_PATIENCE_NS;
 /// The largest transfer of the block protocol.
 const MOST: u64 = 2 << 20;
 
@@ -553,6 +553,8 @@ mod tests {
         assert!(nacre_blk::DRIVER_CALL_WAIT_NS > FLUSH_PATIENCE_NS);
         assert!(nacre_blk::DRIVER_CALL_WAIT_NS > PATIENCE_NS);
         assert!(nacre_blk::DRIVER_CALL_WAIT_NS > SHUTDOWN_PATIENCE_NS);
+        // `shutdown` flushes, then waits for the drive: both in one call.
+        assert!(nacre_blk::DRIVER_CALL_WAIT_NS > FLUSH_PATIENCE_NS + SHUTDOWN_PATIENCE_NS);
         assert!(nacre_blk::STORE_CALL_WAIT_NS > nacre_blk::DRIVER_CALL_WAIT_NS);
     }
 
@@ -691,9 +693,21 @@ mod tests {
         assert_eq!(c.read(0, 512 << 10, BUFFER), Err(Error::Timeout));
         let waited = c.hw().now() - from;
         assert!(waited >= nacre_blk::NVME_TRANSFER_BUDGET_NS, "{waited}");
-        assert!(waited < nacre_blk::DRIVER_CALL_WAIT_NS, "{waited}");
+        // At most one command past the budget: the fake's clock moves when a command is sent.
+        assert!(waited <= nacre_blk::NVME_TRANSFER_BUDGET_NS + 4_000_000_000, "{waited}");
         // The controller is retired, as after any timeout.
         assert_eq!(c.read(0, 512, BUFFER), Err(Error::Gone));
+        // A drive that goes silent with two seconds of budget left is waited for
+        // those two seconds, not for a command's five.
+        let (mut c, _) = start(Fake::new(), None).unwrap();
+        c.hw().command_ns = 4_000_000_000;
+        c.hw().silent_after = Some(7);
+        let from = c.hw().now();
+        assert_eq!(c.read(0, 512 << 10, BUFFER), Err(Error::Timeout));
+        let waited = c.hw().now() - from;
+        assert!(waited >= nacre_blk::NVME_TRANSFER_BUDGET_NS, "{waited}");
+        // The idle step is at most about a second.
+        assert!(waited <= nacre_blk::NVME_TRANSFER_BUDGET_NS + 1_100_000_000, "{waited}");
         // The same call on a quick drive goes through, in 16 commands.
         let (mut c, _) = start(Fake::new(), None).unwrap();
         c.read(0, 512 << 10, BUFFER).unwrap();
