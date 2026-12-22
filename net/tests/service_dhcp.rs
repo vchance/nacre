@@ -269,7 +269,9 @@ fn the_lease_is_renewed_at_t1_by_unicast_and_rebound_at_t2_by_broadcast() {
     drain(&mut net.s, net.now);
     assert!(net.s.bound());
     assert_eq!(net.s.stats().leases, before + 1);
-    assert!(net.s.lease_info(net.now).unwrap().remaining_secs > LEASE_SECS - 5);
+    // The lease runs from the first REQUEST of the exchange (at T1).
+    let left = net.s.lease_info(net.now).unwrap().remaining_secs;
+    assert!(left > LEASE_SECS / 2 - 5 && left < LEASE_SECS, "{left}");
     assert_eq!(net.s.stats().leases_lost, 0);
 }
 
@@ -290,7 +292,7 @@ fn an_expired_lease_ends_what_waited_on_it_and_dhcp_starts_over() {
     let ended = events(&mut net.s);
     assert!(ended.contains(&Event { session: n, tag: 8, kind: Kind::Send(Status::NoLease) }), "{ended:?}");
     assert!(
-        ended.iter().any(|e| e.tag == 7 && matches!(e.kind, Kind::Resolve(Err(Status::Timeout)))),
+        ended.iter().any(|e| e.tag == 7 && matches!(e.kind, Kind::Resolve(Err(Status::NoLease)))),
         "the name ends: {ended:?}"
     );
     // It asks again, from nothing.
@@ -406,6 +408,18 @@ fn a_down_link_has_no_deadline_to_spin_on() {
     net.s.link(false);
     net.now = 1_000_000;
     assert_eq!(net.s.next_deadline(), None);
+}
+
+#[test]
+fn a_lease_past_its_end_is_no_address_even_with_the_link_down() {
+    let mut net = Net::new();
+    net.bind();
+    net.s.link(false);
+    net.now += u64::from(LEASE_SECS) * 1000;
+    // Nothing runs the client's timers while the link is down.
+    assert!(net.s.lease_info(net.now).is_none());
+    let (n, _, root) = session(&mut net.s);
+    assert_eq!(net.s.lease_for(net.now, n, root), Err(Status::NoLease));
 }
 
 // ---- DNS ----
@@ -539,6 +553,54 @@ fn an_unreachable_resolver_fails_the_name() {
     drain(&mut net.s, net.now);
     let e = events(&mut net.s);
     assert!(e.iter().any(|e| e.tag == 1 && resolved(e).is_err()), "{e:?}");
+}
+
+#[test]
+fn no_router_and_an_off_subnet_resolver_means_no_way_and_no_arp_for_nothing() {
+    let mut net = Net::new();
+    net.bind();
+    net.learn_neighbours();
+    net.now += u64::from(LEASE_SECS) * 500;
+    let out = drain(&mut net.s, net.now);
+    let (renew, ..) = out.iter().find_map(|f| dhcp_of(f)).unwrap();
+    let far = Reply { router: None, dns: vec![8, 8, 8, 8], ..Reply::new(ACK, renew.xid) };
+    net.send_dhcp(&far, US);
+    let out = drain(&mut net.s, net.now);
+    assert!(net.s.bound());
+    let (n, _, root) = session(&mut net.s);
+    assert_eq!(net.s.resolve(net.now, n, root, b"example.com", 1), Err(Status::Unreachable));
+    for _ in 0..4 {
+        net.now += 1000;
+        let more = drain(&mut net.s, net.now);
+        for f in out.iter().chain(&more) {
+            if let Payload::Arp(p) = parse(f).payload {
+                assert_ne!(p.target_ip, Ipv4Addr::UNSPECIFIED, "an ARP request for 0.0.0.0");
+            }
+        }
+    }
+}
+
+#[test]
+fn an_unreachable_resolver_fails_the_query_but_keeps_the_sessions_cache() {
+    let mut net = Net::new();
+    net.bind();
+    net.learn_neighbours();
+    let (n, _, root) = session(&mut net.s);
+    net.s.resolve(net.now, n, root, b"example.com", 1).unwrap();
+    let (port, query) = one_query(&mut net);
+    respond(&mut net, port, &answer(&query, 0, &[[1, 2, 3, 4]], 3000));
+    events(&mut net.s);
+    // The ARP entry for the resolver ages out and the resolver is silent.
+    net.now += 61_000;
+    assert_eq!(net.s.resolve(net.now, n, root, b"other.test", 2), Ok(Resolved::Pending));
+    for _ in 0..8 {
+        drain(&mut net.s, net.now);
+        net.now += 1000;
+    }
+    drain(&mut net.s, net.now);
+    let e = events(&mut net.s);
+    assert!(e.iter().any(|e| e.tag == 2 && resolved(e) == Err(Status::Unreachable)), "{e:?}");
+    assert!(matches!(net.s.resolve(net.now, n, root, b"example.com", 3), Ok(Resolved::Done(_))), "the cache survived");
 }
 
 #[test]

@@ -904,7 +904,7 @@ def parse_frame(frame):
     return "other", dict(proto=proto, src=src, dst=dst)
 
 
-def check_pcap(frames, service=False):
+def check_pcap(frames, service=False, answered=0, resolved=()):
     """From outside the guest (docs/design-network.md 8.3): what left the
     machine is well-formed, from our MAC and address, and only what `vnet`
     sends; the exchanges the log claims are there. Returns problems and
@@ -913,12 +913,19 @@ def check_pcap(frames, service=False):
     guest, gateway, resolver = bytes([10, 0, 2, 15]), bytes([10, 0, 2, 2]), bytes([10, 0, 2, 3])
     dhcp = service == "dhcp"
     problems, notes, seen = [], [], set()
+    dhcp_in, query_ids = 0, {}
     for n, frame in enumerate(frames):
         kind, info = parse_frame(frame)
         outgoing = frame[6:12] == ours
         if kind == "bad":
             problems.append(f"pcap frame {n} ({'out' if outgoing else 'in'}): {info}")
             continue
+        if outgoing and dhcp and dhcp_in < 2:
+            # Before the OFFER and the ACK are in, nothing but DHCP may leave
+            # (no ARP, no ping, no query); OVMF's IPv6 is from before the hand-over.
+            is_dhcp = kind == "udp" and (info["sport"], info["dport"]) == (68, 67)
+            if not is_dhcp and not (kind == "other" and info.get("ethertype") == 0x86dd):
+                problems.append(f"pcap frame {n}: {kind} left before the lease was acknowledged")
         if outgoing:
             if kind == "arp" and info["sha"] == ours and info["spa"] == guest:
                 seen.add("arp request" if info["op"] == 1 and info["tpa"] == gateway else "arp reply out")
@@ -938,6 +945,12 @@ def check_pcap(frames, service=False):
                     and info["sport"] >= 49152:
                 # A name's query: to the resolver the lease named, from an ephemeral port.
                 seen.add("dns out")
+                data = info["data"]
+                labels, at = [], 12
+                while at < len(data) and data[at] and at + 1 + data[at] <= len(data):
+                    labels.append(data[at + 1:at + 1 + data[at]].lower())
+                    at += 1 + data[at]
+                query_ids.setdefault(b".".join(labels).decode("latin-1"), set()).add(data[:2])
             elif service and kind in ("udp", "icmp") and info.get("dst") not in (gateway,):
                 # The grants allow one host: nothing else may leave, not
                 # even a datagram the service was asked for and refused.
@@ -957,10 +970,16 @@ def check_pcap(frames, service=False):
                 seen.add("udp in")
             elif kind == "udp" and (info["sport"], info["dport"]) == (67, 68):
                 seen.add("dhcp in")
+                dhcp_in += 1
             elif kind == "udp" and info["src"] == resolver and info["sport"] == 53:
                 seen.add("dns in")
     wanted = ("arp request", "arp reply in", "udp out", "udp in") + (("ping out",) if service else ()) \
-        + (("dhcp out", "dhcp in", "dns out", "dns in") if dhcp else ())
+        + (("dhcp out", "dhcp in", "dns out") + (("dns in",) if answered else ()) if dhcp else ())
+    for name in resolved:
+        # A name answered from the session's cache is not asked again: one
+        # id (retransmits keep it) however many times it was resolved.
+        if len(query_ids.get(name, ())) != 1:
+            problems.append(f"pcap: {len(query_ids.get(name, ()))} query ids for {name}, expected one")
     for want in wanted:
         if want not in seen:
             problems.append(f"pcap: no {want}")
@@ -1069,8 +1088,8 @@ def finish_service(machine, text, got, pcap):
         "net: lease 10.0.2.15/24, router 10.0.2.2, dns 10.0.2.3, ",
         "netcheck: lease 10.0.2.15/24 router 10.0.2.2 dns 10.0.2.3, ",
         "netcheck: the lease is the documented one",
-        "netcheck: 6 requests outside the grant or not names were refused",
-        "netcheck: the resolver answered (",
+        "netcheck: 5 requests outside the grant or not names were refused",
+        "netcheck: the resolver was asked (",
     ) if dhcp else (
         "net: 10.0.2.15 link up, gateway 10.0.2.2; serving",
     )) + (
@@ -1089,11 +1108,17 @@ def finish_service(machine, text, got, pcap):
         "root: vnet ended",
     ))
     if dhcp:
-        names = re.findall(r"netcheck: (\S+) is (\d+\.\d+\.\d+\.\d+) \(", text)
-        # The host's own resolver answered: what it says is only reported
-        # (an offline host says "no address"), that it answered is checked.
-        problems_note = [f"{name} resolved to {ip}" for name, ip in names] or ["no name had an address (offline host?)"]
-        machine["note_extra"] = "; ".join(problems_note)
+        # slirp forwards to the host's resolver, so what it says is the host's:
+        # only reported. That the service asked it is checked in the capture,
+        # and that an answer came back whenever netcheck says one did.
+        resolved = re.findall(r"netcheck: (\S+) is (\d+\.\d+\.\d+\.\d+) \(", text)
+        counts = re.search(r"netcheck: the resolver was asked \((\d+) of (\d+) names answered", text)
+        answered = int(counts.group(1)) if counts else 0
+        dns_report = [f"{name} resolved to {ip}" for name, ip in resolved] or [
+            "no name had an address" + ("" if answered else ": the host's resolver did not answer (offline?)")]
+        machine["dns_report"] = "; ".join(dns_report)
+        machine["dns_answered"] = answered
+        machine["dns_names"] = [name for name, _ in resolved]
     if not any(data == NET_SERVICE_PAYLOAD and peer[0] == "127.0.0.1" for data, peer in got):
         problems.append(f"the host's listener got no '{NET_SERVICE_PAYLOAD.decode()}' ({len(got)} datagrams)")
     for bad in ("WRONG", "panic"):
@@ -1104,10 +1129,11 @@ def finish_service(machine, text, got, pcap):
     if frames is None:
         problems.append("no packet capture, or not Ethernet pcap")
     else:
-        found, notes = check_pcap(frames, "dhcp" if dhcp else True)
+        found, notes = check_pcap(frames, "dhcp" if dhcp else True,
+                                  answered=machine.get("dns_answered", 0), resolved=machine.get("dns_names", []))
         problems += found
         if dhcp:
-            notes.append(machine.get("note_extra", ""))
+            notes.append(machine.get("dns_report", ""))
     return text, problems, notes
 
 
