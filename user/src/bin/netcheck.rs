@@ -21,9 +21,10 @@
 use nacre_net::grant::{role, Prefix, Range, Spec};
 use nacre_net::proto::Status;
 use nacre_net::Ipv4Addr;
-use user::link::net::GRANT;
-use user::net::{Error, Grant};
-use user::{clock, println, slots, wait_until, create_notification, BUDGET};
+use nacre_supervise::netkill::{self, Target};
+use user::link::net::{GRANT, KILL};
+use user::net::{Child, Error, Grant, Session};
+use user::{clock, println, signal, slots, wait_until, create_notification, BUDGET};
 
 user::program!(main);
 
@@ -41,6 +42,14 @@ const HOST_TCP_PORT: u16 = 40817;
 
 fn main(argument: usize) {
     slots::reserve(GRANT);
+    if let Some((kills, seed, target)) = netkill::split_client_argument(argument as u64) {
+        slots::reserve(KILL);
+        match run_restart(kills, seed, target) {
+            Ok(()) => println!("netcheck: done"),
+            Err(what) => println!("netcheck: WRONG, {what}"),
+        }
+        return;
+    }
     let result = match argument {
         1 => run_dhcp().and_then(|()| run()),
         2 => run().and_then(|()| run_tcp()),
@@ -530,5 +539,186 @@ fn run_tcp() -> Result<(), &'static str> {
         return Err("TCP quota not returned");
     }
     println!("netcheck: the TCP quota is back");
+    Ok(())
+}
+
+// ---- the restart role (`net-restart-test`, docs/restart-n6.md) ----
+
+/// A grant for the host (UDP, ping and TCP to its echo port), a session under
+/// it and a UDP socket: what one instance of the service made for this client.
+struct Round {
+    child: Child,
+    session: Session,
+    udp: u16,
+}
+
+/// The one grant a round uses: the host, ports 40815 to 40817, from our UDP
+/// port or an ephemeral one.
+fn host_spec() -> Spec {
+    Spec {
+        roles: role::UDP | role::PING | role::CONNECT,
+        remote: Prefix { addr: HOST, len: 32 },
+        remote_ports: Range { lo: HOST_PORT, hi: HOST_TCP_PORT },
+        local_ports: Range { lo: OUR_PORT, hi: OUR_PORT },
+        sockets: 4,
+        backlog: 0,
+    }
+}
+
+fn open_round(root: &Grant) -> Result<Round, &'static str> {
+    let child = root.derive(&host_spec()).map_err(|_| "DERIVE for the host")?;
+    let mut session = child.grant.open(32).map_err(|_| "OPEN under the host grant")?;
+    let udp = session.udp(child.badge, OUR_PORT, Some((HOST, HOST_PORT))).map_err(|_| "a UDP socket")?;
+    Ok(Round { child, session, udp })
+}
+
+/// One datagram to the host and its answer.
+fn udp_once(round: &mut Round) -> Result<(), Error> {
+    let mut answer = [0u8; 128];
+    for _ in 0..5 {
+        round.session.send_to(round.udp, None, PAYLOAD)?;
+        if let Some(d) = round.session.recv(round.udp, &mut answer, 1_000)? {
+            return if d.from == (HOST, HOST_PORT) { Ok(()) } else { Err(Error::Ring) };
+        }
+    }
+    Err(Error::TimedOut)
+}
+
+/// What a round has to show: an ICMP echo to the gateway, a UDP datagram
+/// answered by the host, and a TCP echo with the host, closed in order.
+fn full_exchange(round: &mut Round) -> Result<(), &'static str> {
+    let badge = round.child.badge;
+    match round.session.ping(badge, HOST, 1, b"nacre ping") {
+        Ok(_) | Err(Error::Refused(Status::Timeout)) | Err(Error::Refused(Status::Unreachable)) => {}
+        Err(_) => return Err("PING failed"),
+    }
+    udp_once(round).map_err(|_| "no UDP answer from the host")?;
+    let s = &mut round.session;
+    let (conn, _) = s.connect(badge, (HOST, HOST_TCP_PORT)).map_err(|_| "CONNECT to the host's echo server")?;
+    let data = pattern(2048, 7);
+    let mut back = [0u8; 2048];
+    s.send(conn, &data, 10_000).map_err(|_| "SEND to the host")?;
+    s.read_exact(conn, &mut back, 10_000).map_err(|_| "reading the echo")?;
+    if back != data {
+        return Err("the echo differs from what was sent");
+    }
+    s.shutdown(conn).map_err(|_| "SHUTDOWN")?;
+    let mut tail = [0u8; 16];
+    match s.read(conn, &mut tail, 10_000).map_err(|_| "reading the end of the stream")? {
+        Some(0) => {}
+        _ => return Err("no end of stream from the host"),
+    }
+    s.close_socket(conn).map_err(|_| "CLOSE the host socket")?;
+    Ok(())
+}
+
+/// The lease the service has (it asks again after every start), waiting for it.
+fn wait_lease(root: &Grant) -> Result<(), &'static str> {
+    let info = root.info().map_err(|_| "INFO on the root grant")?;
+    let mut session = root.open(16).map_err(|_| "OPEN under the root")?;
+    let mut waited = 0;
+    let lease = loop {
+        match session.lease(info.badge) {
+            Ok(lease) => break lease,
+            Err(Error::Refused(Status::NoLease)) if waited < 300 => {
+                pause(100);
+                waited += 1;
+            }
+            Err(Error::Refused(Status::NoLease)) => return Err("no lease after 30 s"),
+            Err(_) => return Err("LEASE failed"),
+        }
+    };
+    let [a, b, c, d] = show(lease.address);
+    println!("netcheck: lease {a}.{b}.{c}.{d}/{} after {} ms of waiting", lease.prefix, waited * 100);
+    if lease.address != US || lease.prefix != 24 || lease.router != Some(HOST) {
+        return Err("the lease is not the one QEMU's user network documents");
+    }
+    session.close(root).map_err(|_| "CLOSE the lease session")
+}
+
+/// The instance number a grant's badge carries in its generation
+/// (`docs/design-restart.md` 6.2: the generation is `instance << 40 | count`).
+fn instance_of(badge: u64) -> u64 {
+    (badge & ((1 << 59) - 1)) >> 40
+}
+
+/// Opens a session, shows the service works, asks for the service to be ended
+/// (`kills` times) while it keeps asking, sees the grant answer `GONE`, opens
+/// again through the root grant, gets the lease again and shows it works.
+fn run_restart(kills: u32, seed: u64, target: Target) -> Result<(), &'static str> {
+    let root = Grant::new(GRANT);
+    let name = match target {
+        Target::Net => "net",
+        Target::Vnet => "vnet",
+    };
+    println!("netcheck: restart test: {kills} ends of {name}, seed {seed}");
+    wait_lease(&root)?;
+    let mut round = open_round(&root)?;
+    full_exchange(&mut round)?;
+    println!("netcheck: before the first end: ping, UDP and TCP echo work");
+    let mut instance = instance_of(round.child.badge);
+    let mut landed = 0u32;
+    for k in 1..=kills {
+        signal(KILL).map_err(|_| "could not ask for the end")?;
+        // Keep asking until the grant is gone: where the end lands among the
+        // requests differs from seed to seed.
+        let began = clock();
+        let (mut done, mut failed) = (0u32, None);
+        loop {
+            match udp_once(&mut round) {
+                Ok(()) => done += 1,
+                Err(e) if failed.is_none() => failed = Some(e),
+                Err(_) => {}
+            }
+            match round.child.grant.probe(20) {
+                Err(Error::Restarted) => break,
+                Err(Error::TimedOut) | Ok(()) => {}
+                Err(_) => return Err("the grant failed in a way that is not an end"),
+            }
+            if clock().saturating_sub(began) > 20_000_000_000 {
+                return Err("the service was not ended");
+            }
+        }
+        match failed {
+            Some(_) => {
+                landed += 1;
+                println!("netcheck: restart {k}: the session was lost after {done} exchanges, one of them unanswered");
+            }
+            None => println!("netcheck: restart {k}: the session was lost after {done} exchanges, none unanswered"),
+        }
+        println!("netcheck: restart {k}: the grant answers GONE");
+        // A call through what the dead instance made never works, whatever the next one is.
+        dead("a derive through the old grant", round.child.grant.derive(&host_spec()))?;
+        drop(round);
+        // The root grant survives: the call waits for the next instance.
+        match root.probe(60_000) {
+            Ok(()) => {}
+            // The supervisor closed the endpoint: it gave the service up.
+            Err(Error::Restarted | Error::Call(user::Error::Gone)) => {
+                println!("netcheck: restart {k}: the root grant answers GONE too: the service was given up");
+                return Err("the service was given up on");
+            }
+            Err(e) => {
+                println!("netcheck: WRONG, the root grant answered {e:?} after the end");
+                return Err("the root grant did not answer after the end");
+            }
+        }
+        wait_lease(&root)?;
+        round = open_round(&root)?;
+        let now = instance_of(round.child.badge);
+        if now <= instance {
+            println!("netcheck: WRONG, the new grant's generation carries instance {now}, the old one's was {instance}");
+            return Err("a grant generation did not move to the new instance");
+        }
+        println!("netcheck: restart {k}: instance {now} (was {instance}); the lease is back");
+        instance = now;
+        full_exchange(&mut round)?;
+        println!("netcheck: restart {k}: ping, UDP and TCP echo work again");
+    }
+    // The old session's memory, the new one's pool and the quota are all in order.
+    let held = root.info().map_err(|_| "INFO for the lent quota")?;
+    println!("netcheck: restart churn done: {kills} restarts, {landed} among a request, {} lent", held.lent);
+    round.session.close(&round.child.grant).map_err(|_| "CLOSE the last session")?;
+    root.revoke(&round.child).map_err(|_| "REVOKE the last grant")?;
     Ok(())
 }

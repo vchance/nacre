@@ -67,6 +67,14 @@ hw-report = []
 # disk: never with `nvme-write` or any other stick.
 restart-test = ["block"]
 
+# The `net-dhcp` kernel with the same seventh image, `options`: the root task
+# reads `kill-seed=N`, `service-kills=N` and `net-kill=net|vnet`, and the test
+# client asks for the end of `net` or `vnet` among its requests, sees the
+# grant answer `GONE`, opens again, gets its lease again and shows that ping,
+# UDP and a TCP echo work (docs/restart-n6.md; matrix lines `x86-net-restart`
+# and `x86-vnet-restart`). x86-64 only, never in a kernel that is not a test.
+net-restart-test = ["net-dhcp"]
+
 # The read-only report of an NVMe drive (docs/design-nvme.md N5,
 # docs/laptop-measurements.md): the `nvme` driver in its report mode and no
 # other program, the read-only build only. The report goes to the USB stick

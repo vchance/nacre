@@ -24,6 +24,8 @@
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
+pub mod netkill;
+
 /// One millisecond, in nanoseconds.
 pub const MS: u64 = 1_000_000;
 /// First non-zero backoff.

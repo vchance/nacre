@@ -43,6 +43,13 @@ pub enum Error {
     Ring,
     /// An argument that cannot be sent (a payload too long).
     TooLarge,
+    /// The grant's capability answered `GONE`: the instance of the service
+    /// that made it has ended (a restart, `docs/restart-n6.md`), and with it
+    /// every session and socket that came from it; the outcome of any request
+    /// in flight is unknown and is never retried here. Open again through the
+    /// root grant, which survives a restart; if the service was given up,
+    /// that answers `Call(Gone)`.
+    Restarted,
 }
 
 fn status(code: u32) -> Result<(), Error> {
@@ -104,6 +111,20 @@ impl Grant {
         let a = call(self.endpoint, &Message::new(REVOKE, [u64::from(child.index), 0, 0, 0]), 0, NEVER)
             .map_err(Error::Call)?;
         status(a.label)
+    }
+
+    /// Whether the instance that made this grant is still the service: one
+    /// `INFO`, waiting up to `wait_ms`. `Err(Restarted)` if the kernel says the
+    /// capability is gone, `Err(TimedOut)` if nobody answered (the service is
+    /// busy, or has died and is not yet reaped).
+    pub fn probe(&self, wait_ms: u64) -> Result<(), Error> {
+        let deadline = clock().saturating_add(wait_ms.saturating_mul(1_000_000));
+        match call(self.endpoint, &Message::new(INFO, [0; 4]), 0, deadline) {
+            Ok(a) => status(a.label),
+            Err(crate::Error::TimedOut) => Err(Error::TimedOut),
+            Err(crate::Error::Gone | crate::Error::NoCapability) => Err(Error::Restarted),
+            Err(e) => Err(Error::Call(e)),
+        }
     }
 
     /// A session of `pool_pages` pages of pool (`MIN_POOL_PAGES` to

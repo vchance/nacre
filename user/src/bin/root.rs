@@ -45,6 +45,10 @@ const THREADS_SHARE: u64 = 200_000;
 
 user::program!(main);
 
+/// The supervision of `net` and `vnet` (stage N6, `docs/restart-n6.md`).
+#[path = "root/netsup.rs"]
+mod netsup;
+
 const fn give(from: u64, to: u64, rights: u64, badge: u64) -> Give {
     Give {
         from,
@@ -1544,12 +1548,19 @@ fn network(boot: &Boot) -> Result<(), &'static str> {
         let _ = delete(memory);
         return Err("could not make vnet's endpoint");
     };
+    if with_net {
+        // The supervisor keeps the function and its BAR for the life of the
+        // network: a driver that dies leaves the device claimed (not spent),
+        // and the next one finds it (`docs/restart-n6.md`).
+        let hardware = netsup::Hardware { function: function_cap, memory, pages, service, words };
+        return netsup::run(boot, hardware);
+    }
     let gives = [
         give(function_cap, FUNCTION, CONTROL, 0),
         give(memory, BAR, READ | user::rights::WRITE, 0),
         give(service, SERVICE, RECEIVE, 0),
     ];
-    let argument = if with_net { pages << PAGES_SHIFT } else { SELF_TEST | pages << PAGES_SHIFT };
+    let argument = SELF_TEST | pages << PAGES_SHIFT;
     let started = start_on(boot, "vnet", argument, &gives, PAGES, DEEP_STACK_PAGES, &mut |_| {});
     // The root task keeps neither the function nor its registers.
     let _ = delete(function_cap);
@@ -1559,81 +1570,11 @@ fn network(boot: &Boot) -> Result<(), &'static str> {
     if !matches!(answer, Ok(ref a) if a.label == OK) {
         println!("root: vnet refused the hand-over");
     }
-    if with_net {
-        net_service(boot, vnet, service)?;
-    }
     wait_ended_for(vnet, "vnet did not end", NET_PATIENCE)?;
     let _ = delete(vnet);
     let _ = delete(service);
     println!("root: vnet ended");
     Ok(())
-}
-
-/// The network service on the driver (`docs/design-network.md` 6.2, stage
-/// N3): `net` gets the only unbadged copy of its endpoint, a send right to
-/// `vnet`'s endpoint that carries the one badge `vnet` takes an `ATTACH`
-/// through, and the right to read the generator. This program keeps the root
-/// grant (badge 1, minted here once, before the unbadged copy goes) and
-/// gives it to the test client, `netcheck`, which derives what it needs. It
-/// keeps `STOP`, a capability with a badge of its own that no grant has.
-/// The address is slirp's documented one (8.3); stage N4's DHCP replaces it.
-/// When the test client ends, the service is ended, and the driver, which
-/// sees its ring memory go, resets the device and stops.
-fn net_service(boot: &Boot, vnet: u64, vnet_ep: u64) -> Result<(), &'static str> {
-    use user::link::net::{self as wire, ROOT_BADGE, STOP_BADGE, VNET_BADGE};
-    // The stack (about 93 KiB with TCP) is built by value, a few copies deep, before it
-    // moves to the heap: room for them.
-    const NET_STACK_PAGES: u64 = 192;
-    // Nothing restarts it yet: the supervisor will count instances from 0 (docs/design-restart.md 6.2).
-    const NET_INSTANCE: u32 = 0;
-    let _ = vnet;
-    let net_ep = create_endpoint(BUDGET).map_err(|_| "could not make the service's endpoint")?;
-    let root_grant = derive(net_ep, SEND | GRANT, ROOT_BADGE).map_err(|_| "could not mint the root grant")?;
-    let stop = derive(net_ep, SEND, STOP_BADGE).map_err(|_| "could not mint the STOP capability")?;
-    let to_vnet = derive(vnet_ep, SEND | GRANT, VNET_BADGE).map_err(|_| "could not badge the driver's endpoint")?;
-    let gives = [
-        give(net_ep, wire::SERVICE, ALL, 0),
-        give(to_vnet, wire::VNET, SEND | GRANT, 0),
-        give(ENTROPY_SLOT as u64, wire::ENTROPY, READ, 0),
-    ];
-    // The `net-dhcp` kernel carries a marker image: the service asks DHCP for
-    // its address (argument 0), and the test client waits for it. Otherwise
-    // the address is slirp's, given statically.
-    let dhcp = !boot.image("dhcp").is_empty();
-    let address = if dhcp {
-        wire::argument([0; 4], 0, NET_INSTANCE)
-    } else {
-        wire::argument([10, 0, 2, 15], 2, NET_INSTANCE)
-    };
-    let net = start_on(boot, "net", address, &gives, PAGES, NET_STACK_PAGES, &mut |_| {}).ok_or("net did not start")?;
-    // Only the service holds the unbadged endpoint from here on.
-    let _ = delete(net_ep);
-    let _ = delete(to_vnet);
-    if boot.image("netcheck").is_empty() {
-        return Err("no test client in this kernel");
-    }
-    // The `net-tcp` kernel's marker makes the test client run the TCP checks
-    // (argument 2, on the static address).
-    let argument = if dhcp { 1 } else if !boot.image("tcp").is_empty() { 2 } else { 0 };
-    // The TCP checks keep 2 KiB buffers on the stack: a deeper one than the default.
-    let check = start_on(boot, "netcheck", argument, &[give(root_grant, wire::GRANT, SEND | GRANT, 0)], PAGES, NET_STACK_PAGES, &mut |_| {})
-        .ok_or("netcheck did not start")?;
-    let _ = delete(root_grant);
-    let result = wait_ended_for(check, "netcheck did not end", NET_PATIENCE);
-    println!("root: netcheck ended");
-    // `STOP`: the service revokes the driver's memory, and the driver resets
-    // the device and ends.
-    let stopped = call(stop, &Message::new(wire::STOP, [0; 4]), 0, clock().saturating_add(NET_PATIENCE));
-    if !matches!(stopped, Ok(ref a) if a.label == 0) {
-        println!("root: net did not take STOP");
-        let _ = domain_end(net);
-    }
-    let _ = delete(stop);
-    let ended = wait_ended_for(net, "net did not end", NET_PATIENCE);
-    let _ = delete(check);
-    let _ = delete(net);
-    println!("root: net ended");
-    result.and(ended)
 }
 
 /// The read-only report of an NVMe drive (`docs/laptop-measurements.md`):

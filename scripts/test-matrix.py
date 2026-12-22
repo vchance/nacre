@@ -221,7 +221,11 @@ NET_SERVICE_PAYLOAD = b"nacre net N3"
 # through the gateway).
 NET_DHCP_TARGET = os.path.join(ROOT, "target", "net-dhcp")
 NET_TCP_TARGET = os.path.join(ROOT, "target", "net-tcp")
-NET_KERNELS = (False, True, "dhcp", "tcp")
+# And "restart": the DHCP kernel with the boot options as an image
+# (`net-restart-test`, docs/restart-n6.md): the root task ends `net` or `vnet`
+# while the client works. Its stick is made for each run, with the options.
+NET_RESTART_TARGET = os.path.join(ROOT, "target", "net-restart")
+NET_KERNELS = (False, True, "dhcp", "tcp", "restart")
 NET_TCP_PORT = 40817
 NET_TCP_BYTES = 24 * 2048 + 8 * 2048
 NET_SERVICE_PORT = 40816
@@ -239,13 +243,19 @@ def net_file(path, service=False):
     (or, with `service`, `vnet`, `net` and `netcheck`; with "dhcp", the one
     whose service asks DHCP for its address)."""
     name, extension = os.path.splitext(os.path.basename(path))
-    kind = "netdhcp" if service == "dhcp" else "nettcp" if service == "tcp" else "netsvc" if service else "net"
+    kind = "netdhcp" if service == "dhcp" else "nettcp" if service == "tcp" else "netrestart" if service == "restart" \
+        else "netsvc" if service else "net"
     return os.path.join(OUT, f"{name}-{kind}{extension}")
+
+
+def in_net_target_dir(service=False):
+    return NET_DHCP_TARGET if service == "dhcp" else NET_TCP_TARGET if service == "tcp" \
+        else NET_RESTART_TARGET if service == "restart" else NET_SERVICE_TARGET if service else NET_TARGET
 
 
 def in_net_target(kernel, service=False):
     target = NET_DHCP_TARGET if service == "dhcp" else NET_TCP_TARGET if service == "tcp" \
-        else NET_SERVICE_TARGET if service else NET_TARGET
+        else NET_RESTART_TARGET if service == "restart" else NET_SERVICE_TARGET if service else NET_TARGET
     return os.path.join(target, os.path.relpath(kernel, os.path.join(ROOT, "target")))
 
 
@@ -494,11 +504,10 @@ def build_net(services=NET_KERNELS):
     service and its test client, and the one whose service uses DHCP."""
     for service in services:
         feature = "net-dhcp" if service == "dhcp" else "net-tcp" if service == "tcp" \
-            else "net-service" if service else "net"
+            else "net-restart-test" if service == "restart" else "net-service" if service else "net"
         subprocess.run(["cargo", "build", "-q", "-p", "kernel", "--target", X86_TARGET,
                         "--features", feature,
-                        "--target-dir", NET_DHCP_TARGET if service == "dhcp" else NET_TCP_TARGET
-                        if service == "tcp" else NET_SERVICE_TARGET if service else NET_TARGET],
+                        "--target-dir", in_net_target_dir(service)],
                        cwd=ROOT, check=True)
 
 
@@ -841,17 +850,20 @@ def restart_machine(stale=False):
                 note="the file service ended and restarted among durable commits")
 
 
-def net_machine(service=False):
+def net_machine(service=False, vnet=False):
     """`q35` with VT-d and one modern virtio-net NIC on QEMU's user network,
     with a packet capture of everything it sends and receives
     (docs/design-network.md 8.3). `romfile=` keeps iPXE's option ROM off it.
     The kernel embeds `vnet` alone, or with `service` the driver, the `net`
     service and its test client (stage N3); with "dhcp" the service takes its
     address from QEMU's DHCP server and resolves names through its DNS
-    (stage N4)."""
+    (stage N4). With "restart" the root task ends `net` (or, with `vnet`, the
+    driver) while the client works, and the service restarts (stage N6,
+    docs/restart-n6.md)."""
+    name = ("x86-vnet-restart" if vnet else "x86-net-restart") if service == "restart" else None
     machine = x86(
-        "x86-net-dhcp-q35" if service == "dhcp" else "x86-net-tcp-q35" if service == "tcp"
-        else "x86-net-service-q35" if service else "x86-virtio-net-q35",
+        name or ("x86-net-dhcp-q35" if service == "dhcp" else "x86-net-tcp-q35" if service == "tcp"
+                 else "x86-net-service-q35" if service else "x86-virtio-net-q35"),
         1,
         # The service keys its stack from a seeded generator and refuses to
         # start without one: a CPU with RDSEED seeds it.
@@ -862,7 +874,9 @@ def net_machine(service=False):
             f"virtio-net-pci,netdev=n0,addr=0x12,disable-legacy=on,iommu_platform=on,romfile=,mac={NET_MAC}",
         ),
         note="one virtio-net-pci NIC on slirp, confined"
-             + (", the net service on DHCP and DNS" if service == "dhcp"
+             + (", the net service ended and restarted under a client" if service == "restart" and not vnet
+                else ", the driver ended and restarted under a client" if service == "restart"
+                else ", the net service on DHCP and DNS" if service == "dhcp"
                 else ", the net service with TCP to an echo server on the host" if service == "tcp"
                 else ", the net service" if service else ""),
     )
@@ -877,12 +891,13 @@ def net_machine(service=False):
             skip = True
             continue
         if arg == f"if=none,id=stick,format=raw,snapshot=on,file={STICK}":
-            arg = f"if=none,id=stick,format=raw,snapshot=on,file={net_file(STICK, service)}"
+            stick = os.path.join(OUT, name + "-stick.img") if service == "restart" else net_file(STICK, service)
+            arg = f"if=none,id=stick,format=raw,snapshot=on,file={stick}"
         if arg == "-device" and args[i + 1].startswith("virtio-net-pci"):
             command += ["-netdev", "user,id=n0",
                         "-object", f"filter-dump,id=d0,netdev=n0,file={PCAP}"]
         command.append(arg)
-    return dict(machine, command=command, variants=False, net=True, service=service)
+    return dict(machine, command=command, variants=False, net=True, service=service, vnet=vnet)
 
 
 def read_pcap(path):
@@ -1114,7 +1129,7 @@ def run_net(machine, name, log, timeout):
     # The TCP echo server (stage N5): reads until the guest closes its side,
     # sends everything back as it comes, and closes after the end of the stream.
     echoes, tcp_server, tcp_thread = [], None, None
-    if machine.get("service") == "tcp":
+    if machine.get("service") in ("tcp", "restart"):
         tcp_server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         tcp_server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         try:
@@ -1155,6 +1170,12 @@ def run_net(machine, name, log, timeout):
         tcp_thread.start()
     try:
         command = [arg.replace(PCAP, pcap) for arg in machine["command"]]
+        if machine.get("service") == "restart":
+            # The stick carries this run's seed, kills and target in its options file.
+            options = f"kill-seed={machine['seed']} service-kills={machine['kills']} " \
+                      f"net-kill={'vnet' if machine['vnet'] else 'net'}\n"
+            make_stick(in_net_target(X86_KERNEL, "restart"), os.path.join(OUT, machine["name"] + "-stick.img"),
+                       options=options.encode())
         text = boot_once(command, log, timeout)
     finally:
         stop.set()
@@ -1166,6 +1187,8 @@ def run_net(machine, name, log, timeout):
     service = machine.get("service", False)
     if service:
         machine["echoes"] = echoes
+        if service == "restart":
+            return finish_restart(machine, text, got, pcap)
         return finish_service(machine, text, got, pcap)
     problems = expect_lines(text, (
         f"vnet: virtio-net CONFINED, MAC {NET_MAC}",
@@ -1281,6 +1304,171 @@ def finish_service(machine, text, got, pcap):
         problems += found
         if dhcp:
             notes.append(machine.get("dns_report", ""))
+    return text, problems, notes
+
+
+def check_restart_pcap(frames, kills):
+    """From outside the guest, over a run that ends `net` (or `vnet`) `kills`
+    times (docs/restart-n6.md): what left the machine is well-formed and from
+    our MAC and address, and only what the client and the service send:
+    DHCP, ARP, one ICMP echo, one UDP datagram and one TCP echo to the host
+    per round, nothing forged, nothing to any other host or port. Each
+    new instance of the stack starts with a DHCP DISCOVER, and nothing but
+    DHCP leaves between it and the lease. Returns problems and notes."""
+    ours, slirp = mac_bytes(NET_MAC), mac_bytes(SLIRP_MAC)
+    guest, gateway = bytes([10, 0, 2, 15]), bytes([10, 0, 2, 2])
+    problems, notes = [], []
+    discovers = requests = acks = 0
+    in_exchange = False
+    rsts = 0
+    rounds = {"icmp": 0, "udp": 0, "syn": 0}
+    for n, frame in enumerate(frames):
+        kind, info = parse_frame(frame)
+        if kind == "bad":
+            problems.append(f"pcap frame {n}: {info}")
+            continue
+        if frame[6:12] == slirp:
+            if kind == "udp" and (info["sport"], info["dport"]) == (67, 68) and b"\x35\x01\x05" in info["data"]:
+                # The server's ACK: the lease exchange is over.
+                acks += 1
+                in_exchange = False
+            continue
+        if frame[6:12] != ours:
+            continue
+        what = None
+        if kind == "udp" and info["src"] == bytes(4) and info["dst"] == bytes([255] * 4) \
+                and (info["sport"], info["dport"]) == (68, 67) and frame[:6] == b"\xff" * 6:
+            data = info["data"]
+            # The message type is option 53 after the magic cookie.
+            at = data.find(b"\x63\x82\x53\x63", 236 - 4) + 4 if len(data) > 240 else -1
+            kind_of = None
+            while at > 3 and at + 2 < len(data) and data[at] != 255:
+                if data[at] == 0:
+                    at += 1
+                    continue
+                if data[at] == 53 and data[at + 1] == 1:
+                    kind_of = data[at + 2]
+                    break
+                at += 2 + data[at + 1]
+            if kind_of == 1:
+                discovers += 1
+                in_exchange = True
+            elif kind_of == 3:
+                requests += 1
+            what = "dhcp"
+        elif in_exchange:
+            # After a DISCOVER and before the lease is in: nothing but DHCP leaves.
+            if kind == "other" and info.get("ethertype") == 0x86dd:
+                what = "ipv6"
+            else:
+                problems.append(f"pcap frame {n}: {kind} left between a DISCOVER and the end of the lease exchange")
+                continue
+        elif kind == "arp" and info["sha"] == ours and info["spa"] == guest:
+            what = "arp"
+        elif kind == "icmp" and info["src"] == guest and info["dst"] == gateway and info["type"] == 8:
+            what = "icmp"
+            rounds["icmp"] += 1
+        elif kind == "udp" and info["src"] == guest and info["dst"] == gateway \
+                and (info["sport"], info["dport"]) == (NET_SERVICE_PORT, NET_PORT) \
+                and info["data"] == NET_SERVICE_PAYLOAD:
+            what = "udp"
+            rounds["udp"] += 1
+        elif kind == "tcp" and info["src"] == guest and info["dst"] == gateway \
+                and info["dport"] == NET_TCP_PORT and info["sport"] >= 49152:
+            what = "tcp"
+            if info["flags"] & 0x12 == 0x02:
+                rounds["syn"] += 1
+            if info["flags"] & 0x04:
+                rsts += 1
+        elif kind == "other" and info.get("ethertype") == 0x86dd and not discovers:
+            what = "ipv6"
+        if what is None:
+            problems.append(f"pcap frame {n}: our MAC sent something nothing here sends ({kind} {info})")
+    if discovers < kills + 1:
+        problems.append(f"pcap: {discovers} DHCP DISCOVERs, wanted one for each of {kills + 1} instances")
+    if acks < kills + 1:
+        problems.append(f"pcap: {acks} DHCP ACKs, wanted {kills + 1}")
+    if rounds["icmp"] < kills + 1 or rounds["udp"] < kills + 1 or rounds["syn"] < kills + 1:
+        problems.append(f"pcap: {rounds}, wanted at least {kills + 1} of each")
+    notes.append(f"{discovers} DISCOVERs, {acks} ACKs, {rounds['icmp']} pings, {rounds['udp']} datagrams, "
+                 f"{rounds['syn']} TCP connections, {rsts} RSTs from the guest")
+    return problems, notes
+
+
+def finish_restart(machine, text, got, pcap):
+    """The log, the host's listeners and the capture of a run that ended `net`
+    (or `vnet`) `kills` times under a client (docs/restart-n6.md)."""
+    kills, vnet = machine["kills"], machine["vnet"]
+    target = "vnet" if vnet else "net"
+    lines = [
+        f"vnet: virtio-net CONFINED, MAC {NET_MAC}",
+        f"netcheck: restart test: {kills} ends of {target}, seed {machine['seed']}",
+        "netcheck: before the first end: ping, UDP and TCP echo work",
+        f"netcheck: restart churn done: {kills} restarts, ",
+        "netcheck: done",
+        "root: netcheck ended",
+        "root: net ended",
+        "vnet: stopped",
+        "root: vnet ended",
+        f"root: the network services were restarted {kills} times",
+    ]
+    for k in range(1, kills + 1):
+        lines += [f"netcheck: restart {k}: the grant answers GONE",
+                  f"netcheck: restart {k}: ping, UDP and TCP echo work again"]
+    problems = expect_lines(text, lines)
+
+    def count(pattern):
+        return len(re.findall(pattern, text, re.MULTILINE))
+
+    def want(pattern, n, what):
+        if count(pattern) != n:
+            problems.append(f"{count(pattern)} of '{what}', wanted {n}")
+
+    want(f"^root: ended {target}, as the test asked$", kills, f"root: ended {target}, as the test asked")
+    want(rf"^netcheck: lease 10\.0\.2\.15/24 after ", kills + 1, "netcheck: lease")
+    want(r"^net: lease 10\.0\.2\.15/24, router 10\.0\.2\.2, dns 10\.0\.2\.3, ", kills + 1, "net: lease")
+    want(r"^vnet: the stack is attached$", kills + 1, "vnet: the stack is attached")
+    want(r"^net: attached to vnet, ", kills + 1, "net: attached to vnet")
+    # Every instance after the first has a number nobody else had.
+    for k in range(1, kills + 1):
+        if not re.search(rf"^root: net restarted \(instance {k}, ", text, re.MULTILINE):
+            problems.append(f"missing 'root: net restarted (instance {k},'")
+        if vnet and not re.search(rf"^root: vnet restarted \(instance {k}, ", text, re.MULTILINE):
+            problems.append(f"missing 'root: vnet restarted (instance {k},'")
+    if vnet:
+        # A new driver finds the device as the old one left it, and resets it
+        # before it attaches a DMA space of its own.
+        want(r"^vnet: device status at the hand-over was ", kills + 1, "vnet: device status at the hand-over")
+        left = re.findall(r"^vnet: device status at the hand-over was (0x[0-9a-f]+); reset$", text, re.MULTILINE)
+        if len(left) == kills + 1 and left[0] != "0x0":
+            problems.append(f"the first driver found the NIC at status {left[0]}")
+    else:
+        want(r"^vnet: device status at the hand-over was ", 1, "vnet: device status at the hand-over")
+        if count(r"^vnet: the stack's memory is gone; device reset$") < kills + 1:
+            problems.append("vnet did not see every stack's memory go")
+    for bad in ("WRONG", "panic", "device retired", "given up", "did not reset", "did not take"):
+        if bad in text:
+            problems.append(f"saw '{bad}'")
+    faults = [int(f) for f in re.findall(r"(\d+) DMA faults", text)]
+    notes = []
+    if any(faults):
+        notes.append(f"DMA faults counted by the drivers: {faults}")
+    landed = len(re.findall(r"one of them unanswered", text))
+    notes.append(f"{landed} of {kills} ends landed among a request")
+    served = sum(1 for data, peer in got if data == NET_SERVICE_PAYLOAD and peer[0] == "127.0.0.1")
+    if served < kills + 1:
+        problems.append(f"the host's listener saw {served} datagrams, wanted at least {kills + 1}")
+    echoes = machine.get("echoes", [])
+    whole = sum(1 for e in echoes if e == (2048, True))
+    if whole < kills + 1:
+        problems.append(f"the host's echo server saw {echoes}, wanted {kills + 1} whole echoes of 2048 bytes")
+    frames = read_pcap(pcap) if os.path.exists(pcap) else None
+    if frames is None:
+        problems.append("no packet capture, or not Ethernet pcap")
+    else:
+        found, more = check_restart_pcap(frames, kills)
+        problems += found
+        notes += more
     return text, problems, notes
 
 
@@ -3112,7 +3300,7 @@ def main():
 
     everything = machines()
     shells = [shell_machine(m) for m in everything if m["supported"] and m.get("variants", True)]
-    everything += shells + keyboard_machines(shells) + scale_machines() + [block_machine(), persist_machine(), crash_machine(), restart_machine(), restart_machine(stale=True)] + nvme_machines() + bench_machines() + [net_machine(), net_machine(service=True), net_machine(service="dhcp"), net_machine(service="tcp")]
+    everything += shells + keyboard_machines(shells) + scale_machines() + [block_machine(), persist_machine(), crash_machine(), restart_machine(), restart_machine(stale=True)] + nvme_machines() + bench_machines() + [net_machine(), net_machine(service=True), net_machine(service="dhcp"), net_machine(service="tcp"), net_machine(service="restart"), net_machine(service="restart", vnet=True)]
     # Apple's hypervisor exists only on a Mac: those machines are macOS-only.
     everything = [m for m in everything if sys.platform == "darwin" or "hvf" not in m["command"]]
     seed = random.randrange(1 << 32) if args.seed is None else args.seed
@@ -3122,6 +3310,8 @@ def main():
         if m.get("restart"):
             m.update(kills=args.service_kills, seed=seed,
                      note=f"{1 if m['stale'] else args.service_kills} service kills, --seed {seed}")
+        if m.get("service") == "restart":
+            m.update(kills=args.service_kills, seed=seed, note=f"{m['note']}; {args.service_kills} kills, --seed {seed}")
     for m in everything:
         m["gating"] = not (args.ci and (m["cores"] > host_cores() or m["ram"] >= 6144))
     chosen = [m for m in everything if (not args.only or args.only in m["name"])
