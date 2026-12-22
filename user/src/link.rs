@@ -227,6 +227,11 @@ pub mod vnet {
     /// (`NO_ISR` for none) and the notify multiplier above bit 32.
     pub const CONFIG: u32 = 1;
     pub const NO_ISR: u64 = 0xffff_ffff;
+    /// The root task's call (unbadged, as the hand-over is) that asks the
+    /// driver to stop when no stack is attached: it answers `OK`, leaves the
+    /// device reset and ends. A stack that has ended no longer ends the
+    /// driver (`docs/restart-n6.md`); it waits for the next `ATTACH`.
+    pub const SHUTDOWN: u32 = 9;
     /// `vnet`'s answer: it has the regions and checked that they fit.
     pub const OK: u32 = 0;
     pub const BAD: u32 = 1;
@@ -284,6 +289,9 @@ pub mod net {
 
     /// Where a client program (the test, `netcheck`) finds its grant.
     pub const GRANT: u64 = 0;
+    /// Where the restart test's client finds the signal that asks the root
+    /// task to end a service (`net-restart-test`, `docs/restart-n6.md`).
+    pub const KILL: u64 = 1;
 
     /// Calls on a grant. The label is the operation; the answer's label is
     /// a `nacre_net::proto::Status` code.

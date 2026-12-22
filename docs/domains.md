@@ -273,6 +273,9 @@ function, for the intruder test; the number of images; then for each, its name
 size (one memory object; `user::boot` keeps 1 GiB of addresses for each).
 Root has no console capability: `WRITE` needs none.
 Endpoints, notifications, reply objects and memory it makes from its budget.
+With the network service it also keeps the claimed virtio-net function
+(`CONTROL`) and its BAR for the life of the network, so that the driver can
+be restarted (`docs/restart-n6.md`, `docs/iommu.md` teardown).
 
 In a kernel built with the shell (`docs/terminal.md`) the images are others,
 with the device tree among them on AArch64, and root only starts the console

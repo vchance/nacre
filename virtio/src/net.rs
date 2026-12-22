@@ -718,6 +718,35 @@ impl Resets {
     }
 }
 
+/// Stacks the driver takes within a window (stage N6): at most `MAX_ATTACHES`
+/// in `ATTACH_WINDOW_NS`; one more is refused and the driver stops. It is a
+/// backstop under the supervisor's own limit (five restarts in ten minutes,
+/// `nacre_supervise`), so it is higher than that limit allows in a minute.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Attaches {
+    times: [u64; MAX_ATTACHES],
+    total: u64,
+}
+
+/// `ATTACH`es allowed in one window.
+pub const MAX_ATTACHES: usize = 8;
+/// The window: 60 s.
+pub const ATTACH_WINDOW_NS: u64 = 60_000_000_000;
+
+impl Attaches {
+    /// Whether an `ATTACH` at `now` is allowed. If it is, it is counted.
+    pub fn allow(&mut self, now: u64) -> bool {
+        let held = self.total.min(MAX_ATTACHES as u64) as usize;
+        let recent = self.times.iter().take(held).filter(|&&at| now.saturating_sub(at) < ATTACH_WINDOW_NS).count();
+        if recent >= MAX_ATTACHES {
+            return false;
+        }
+        self.times[(self.total % MAX_ATTACHES as u64) as usize] = now;
+        self.total += 1;
+        true
+    }
+}
+
 /// Watches the TX queue for a device that holds buffers and completes none
 /// (4.5).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

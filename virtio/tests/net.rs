@@ -8,7 +8,7 @@ use nacre_virtio::net::{
     self, bar_fits, bits, config, mac_word, Action, Backlog, Event, Wakes, MAX_BAR, STORM_WAKES,
     POLL_BACKOFF_MAX_NS, POLL_NS,
      drain, feature, is_net, negotiate, received, rx_batch, Config, Misuse, Queue,
-    Received, Refuse, Resets, RxSink, Stall, Used, UsedRing, Violation, ACCEPTED, BUFFER, HEADER,
+    Attaches, Received, Refuse, Resets, RxSink, Stall, Used, UsedRing, Violation, ACCEPTED, BUFFER, HEADER,
     PER_WAKE,
 };
 use nacre_virtio::{
@@ -420,6 +420,21 @@ fn three_resets_a_minute_then_the_device_is_retired() {
     // The first has left the window.
     assert!(resets.allow(71 * s));
     assert_eq!(resets.total(), 4);
+}
+
+#[test]
+fn eight_attaches_a_minute_then_the_ninth_is_refused() {
+    let mut attaches = Attaches::default();
+    let s = 1_000_000_000;
+    for n in 0..8 {
+        assert!(attaches.allow(n * s), "attach {n}");
+    }
+    assert!(!attaches.allow(10 * s), "a ninth within 60 s");
+    assert!(!attaches.allow(59 * s));
+    // The first two have left the window by 61 s: two more fit, not three.
+    assert!(attaches.allow(61 * s));
+    assert!(attaches.allow(61 * s));
+    assert!(!attaches.allow(61 * s));
 }
 
 #[test]
