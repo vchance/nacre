@@ -258,6 +258,8 @@ proptest! {
                                 ready_at[j] = None;
                             }
                             Action::GiveUp(_) => { given[j] = true; }
+                            // No edge is marked rewirable here.
+                            Action::Rewire { .. } => prop_assert!(false),
                         }
                     }
                     // A cascade only touches dependants of i.
@@ -457,4 +459,118 @@ fn a_missing_report_sets_the_latch_and_unreleased_badges_are_retried() {
     assert_eq!(pending.len(), Pending::MOST);
     pending.clear();
     assert!(pending.is_empty());
+}
+
+// ---- Rewire ----
+
+/// 0: driver. 1: depends on 0 (the rewired dependant). 2: depends on 1.
+fn rewired_chain() -> Supervisor<3> {
+    let mut s = chain();
+    s.set_rewirable(1, 0);
+    s
+}
+
+#[test]
+fn rewirable_dependant_is_rewired_not_restarted() {
+    let mut s = rewired_chain();
+    let p = s.died(0, 1000);
+    assert_eq!(p[0], Action::Restart { instance: 1, not_before_ns: 1000, counted: true });
+    assert_eq!(p[1], Action::Rewire { dependency: 0 });
+    // Its dependant keeps running too, untouched.
+    assert_eq!(p[2], Action::None);
+    assert_eq!(s.state(1), Some(State::Running { instance: 0, ready_at_ns: None }));
+    assert_eq!(s.state(2), Some(State::Running { instance: 0, ready_at_ns: None }));
+}
+
+#[test]
+fn default_edges_still_cascade() {
+    let mut s = chain();
+    let p = s.died(0, 1000);
+    assert_eq!(p[1], Action::Restart { instance: 1, not_before_ns: 1000, counted: false });
+    assert_eq!(p[2], Action::Restart { instance: 1, not_before_ns: 1000, counted: false });
+}
+
+#[test]
+fn rewire_is_only_for_declared_edges() {
+    let mut s = chain();
+    // 2 does not depend on 0, and nothing depends on itself.
+    s.set_rewirable(2, 0);
+    s.set_rewirable(1, 1);
+    s.set_rewirable(9, 0);
+    let p = s.died(0, 1000);
+    assert!(matches!(p[1], Action::Restart { counted: false, .. }));
+    assert!(matches!(p[2], Action::Restart { counted: false, .. }));
+}
+
+#[test]
+fn rewires_do_not_count_against_the_dependant() {
+    let mut s = rewired_chain();
+    for k in 0..4u64 {
+        let p = s.died(0, k * 10 * MS);
+        assert_eq!(p[1], Action::Rewire { dependency: 0 });
+        s.started(0);
+        s.ready(0, k * 10 * MS);
+    }
+    // The dependant's own death still has its whole allowance and no backoff.
+    let p = s.died(1, 500 * MS);
+    assert_eq!(p[1], Action::Restart { instance: 1, not_before_ns: 500 * MS, counted: true });
+}
+
+#[test]
+fn a_dependant_not_running_is_not_rewired() {
+    let mut s = rewired_chain();
+    s.died(1, 0);
+    // 1 (and 2 with it) is backing off: nothing to rewire.
+    let p = s.died(0, 1);
+    assert!(matches!(p[0], Action::Restart { .. }));
+    assert_eq!(p[1], Action::None);
+    assert_eq!(p[2], Action::None);
+}
+
+#[test]
+fn refused_rewire_falls_back_to_the_cascade() {
+    let mut s = rewired_chain();
+    s.died(0, 1000);
+    s.started(0);
+    let p = s.rewire_failed(1, 2000);
+    assert_eq!(p[0], Action::None);
+    assert_eq!(p[1], Action::Restart { instance: 1, not_before_ns: 2000, counted: false });
+    assert_eq!(p[2], Action::Restart { instance: 1, not_before_ns: 2000, counted: false });
+    // Once: a second call finds it backing off.
+    assert_eq!(s.rewire_failed(1, 2001), [Action::None; 3]);
+    // Not counted: the dependant's own next death starts without backoff.
+    s.started(1);
+    s.started(2);
+    assert_eq!(s.died(1, 3000)[1], Action::Restart { instance: 2, not_before_ns: 3000, counted: true });
+}
+
+#[test]
+fn drivers_give_up_ends_the_dependant() {
+    let mut s = rewired_chain();
+    for k in 0..5 {
+        s.died(0, k);
+        s.started(0);
+    }
+    let p = s.died(0, 5);
+    assert_eq!(p[0], Action::GiveUp(GiveUpReason::Limit));
+    assert_eq!(p[1], Action::GiveUp(GiveUpReason::Dependency));
+    assert_eq!(p[2], Action::GiveUp(GiveUpReason::Dependency));
+    assert_eq!(s.state(1), Some(State::GivenUp));
+    assert_eq!(s.rewire_failed(1, 6), [Action::None; 3]);
+}
+
+#[test]
+fn a_dependant_with_another_cascaded_dependency_restarts() {
+    // 2 depends on 0 (rewirable) and on 1, which depends on 0 (cascade): 1
+    // restarts, so 2 cannot only be rewired to 0.
+    let mut s = Supervisor::new([
+        Spec { max_instance: 100, depends_on: 0 },
+        Spec { max_instance: 100, depends_on: 1 },
+        Spec { max_instance: 100, depends_on: 0b11 },
+    ])
+    .unwrap();
+    s.set_rewirable(2, 0);
+    let p = s.died(0, 10);
+    assert!(matches!(p[1], Action::Restart { counted: false, .. }));
+    assert!(matches!(p[2], Action::Restart { counted: false, .. }));
 }
