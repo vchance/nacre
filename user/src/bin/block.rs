@@ -18,7 +18,7 @@ use core::sync::atomic::Ordering::Relaxed;
 
 use nacre_blk::{
     blocks_of, bring_up, decide, device_config, fail, features_of, max_queue, notify_at, notify_off,
-    offered_features, queue_parts, queue_size, queue_vector, request_chain, sector_of, virtqueue,
+    offered_features, queue_parts, queue_size, queue_vector, request_chain, reset_first, sector_of, virtqueue,
     Info, Mark, Offer, Queue, Refuse, Regs, AVAIL_IDX, AVAIL_RING, BAR_BYTES, BLK_SIZE, BLK_SIZE_AT,
     CONFIG_WCE, ID_BYTES, MAX_TRANSFER, S_IOERR, S_OK, S_UNSUPP, T_FLUSH, T_GET_ID, T_IN, T_OUT,
     USED_IDX, WRITEBACK_AT, BeforeClaim,
@@ -46,6 +46,8 @@ const QUEUE_IOVA: u64 = 0x1000_0000;
 const CLIENT_AT: usize = 0x4000_c000_0000;
 const CLIENT_IOVA: u64 = 0x2000_0000;
 const PAGE: usize = 4096;
+/// How long a reset may take before the device is not used.
+const RESET_PATIENCE_NS: u64 = 100_000_000;
 /// How long one read may take. The note leaves the number to the driver.
 const PATIENCE_NS: u64 = 2_000_000_000;
 // A device may sample the old vector before publishing the used entry.
@@ -100,6 +102,14 @@ fn bring(index: usize, address: u32, mark: Mark) -> Result<(), &'static str> {
     if !mark_matches(mark, claimed) {
         fail(&mut regs);
         return Err("virtio-blk mark changed at the claim");
+    }
+    // Before the DMA space is attached and before any ring address is
+    // written: a device left by a previous instance may still hold its ring
+    // addresses, and must not reach memory this instance maps (restart).
+    let give_up = clock().saturating_add(RESET_PATIENCE_NS);
+    if reset_first(&mut regs, || clock() > give_up).is_err() {
+        fail(&mut regs);
+        return Err("virtio-blk did not finish its reset; not used");
     }
     let device_at = if device.bar == common.bar {
         common_at
