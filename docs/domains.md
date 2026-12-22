@@ -49,6 +49,7 @@ domain slot, `NO_SLOT` for the caller's own.
 | `THREAD_START` | thread, entry, stack, argument | (unchanged) works for a thread of any domain the caller controls |
 | `DOMAIN_END` | domain | ends it as `EXIT` would; what its budget paid for stays until destroyed (`docs/teardown.md`) |
 | `DOMAIN_INFO` | domain | its state: running, ending, ended; its thread count; how it ended |
+| `DOMAIN_NOTIFY` | domain, notification, bits | (ABI 4.2, call 65) signals `bits` once when the domain has ended, instead of polling `DOMAIN_INFO` |
 
 `EXIT`, `MAP` and the rest are unchanged; `MAP` is `MAP_INTO` of the caller's
 own domain.
@@ -175,6 +176,17 @@ The exact arguments, results and statuses of each call are documented in
   ended domain returns `GONE`, except `DOMAIN_INFO`, which answers `ENDED` and
   how, even after the slot is used again: the object keeps that itself. The
   object, unlike the domain, lasts as long as capabilities to it.
+- **`DOMAIN_NOTIFY`.** Needs `CONTROL` on the domain, so only whoever may end
+  it, or was given that, hears of its end: a child has no way to watch
+  another. The registration is a field of the domain's own record (one a
+  domain, no memory of its own), and names the notification weakly, as an unmap
+  notice does: it holds no reference, and a destroyed notification is simply
+  not signalled. It is spent by the signal, which is made in the step that
+  frees the domain (`free_domain_step`), under the global lock that also
+  covers registering: a registration is seen by that step or made after it,
+  when the call signals at once, so an end is told exactly once whenever the
+  call is made. It lapses when the domain that registered it begins to end.
+  Not told: an `ENDING` domain (a thread is still held by a core).
 - **Statuses.** No free domain slot is `NO_MEMORY`, as for threads and
   endpoints; as built, `FULL` was the caller's full table (or, for
   `DOMAIN_GIVE`, a taken slot in the child). From ABI 2.0 the caller names the

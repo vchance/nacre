@@ -67,6 +67,12 @@ impl Parent {
             .call(self.p, call::MAP_INTO, [child, memory, address, access])
     }
 
+    /// Puts a capability to the domain in slot `target` of the parent in slot
+    /// 0 of `to`, with `keep` of its rights.
+    fn give_own(&mut self, target: u64, to: u64, there: u64, keep: u64) -> Outcome {
+        self.give(to, target, there, keep, 0)
+    }
+
     /// (state, threads, how) of the domain in slot `child`.
     fn info(&mut self, child: u64) -> (u64, u64, u64) {
         self.rig.ok(self.p, call::DOMAIN_INFO, [child, 0, 0, 0]);
@@ -737,4 +743,119 @@ fn a_domain_takes_the_name_it_is_given_if_it_is_plain() {
         let line = format!("{expected} ended by another");
         assert!(t.rig.world.log().iter().any(|l| *l == line), "{words:x?}");
     }
+}
+
+/// What notification slot 2 of the parent has collected: its bits, or none.
+fn collected(t: &mut Parent) -> u64 {
+    let now = t.rig.world.now();
+    match t.rig.call8(t.p, call::WAIT, [2, 0, 0, now, 0, 0, 0, 0]) {
+        Outcome::Reply([_, bits, _]) => bits,
+        other => {
+            assert_eq!(other, failed(status::TIMED_OUT));
+            0
+        }
+    }
+}
+
+#[test]
+fn a_domains_end_signals_once_and_only_when_it_has_ended() {
+    let mut t = parent();
+    let p = t.p;
+    let child = t.create();
+    let (c, _) = t.run(child, 1);
+    t.rig.ok(p, call::DOMAIN_NOTIFY, [child, 2, 0b101, 0]);
+    // Ending it waits for its core: not ended yet, so not told.
+    t.rig.ok(p, call::DOMAIN_END, [child, 0, 0, 0]);
+    assert_eq!(t.info(child).0, domain::state::ENDING);
+    assert_eq!(collected(&mut t), 0);
+    // Its core takes the kick, the domain is freed, and the end is told.
+    assert!(!t.rig.scheduler.interrupted(t.rig.scheduler.id(c)));
+    assert_eq!(t.info(child).0, domain::state::ENDED);
+    assert_eq!(collected(&mut t), 0b101);
+    // Spent: nothing a second time.
+    assert_eq!(collected(&mut t), 0);
+    t.rig.check();
+}
+
+#[test]
+fn an_end_is_told_to_one_who_asks_late_and_to_a_waiter() {
+    let mut t = parent();
+    let p = t.p;
+    // Registered after the end, also when the slot has been used again.
+    let old = t.create();
+    t.rig.ok(p, call::DOMAIN_END, [old, 0, 0, 0]);
+    let new = t.create();
+    t.rig.ok(p, call::DOMAIN_NOTIFY, [old, 2, 0b10, 0]);
+    assert_eq!(collected(&mut t), 0b10);
+    // The domain that took the slot is no part of it.
+    t.rig.ok(p, call::DOMAIN_END, [new, 0, 0, 0]);
+    assert_eq!(collected(&mut t), 0);
+    // A thread waiting on the notification wakes with the bits.
+    let watched = t.create();
+    t.rig.ok(p, call::DOMAIN_NOTIFY, [watched, 2, 1, 0]);
+    let waiter = t.create();
+    assert_eq!(t.give(waiter, 2, 0, rights::WAIT, 0), Outcome::Reply(OK));
+    let (w, _) = t.run(waiter, 1);
+    assert_eq!(t.rig.call(w, call::WAIT, [0, 0, 0, NEVER]), Outcome::Blocked);
+    t.rig.ok(p, call::DOMAIN_END, [watched, 0, 0, 0]);
+    assert!(t.rig.is_woken(w));
+    // A notification destroyed first is told nothing, and harms nothing.
+    let other = t.rig.ok(p, call::CREATE, [B, abi::kind::NOTIFICATION, 0, 0])[1];
+    let doomed = t.create();
+    t.rig.ok(p, call::DOMAIN_NOTIFY, [doomed, other, 1, 0]);
+    t.rig.ok(p, call::DELETE, [other, 0, 0, 0]);
+    t.rig.ok(p, call::DOMAIN_END, [doomed, 0, 0, 0]);
+    t.rig.check();
+}
+
+#[test]
+fn domain_notify_checks_its_rights_bits_and_kinds_and_can_be_taken_back() {
+    let mut t = parent();
+    let p = t.p;
+    let child = t.create();
+    let reader = t.rig.ok(p, call::DERIVE, [child, rights::READ, 0, 0])[1];
+    let badged = t.rig.ok(p, call::DERIVE, [2, rights::SIGNAL, 2, 0])[1];
+    let waiting = t.rig.ok(p, call::DERIVE, [2, rights::WAIT, 0, 0])[1];
+    for (args, status) in [
+        ([child, 2, 0, 0], status::INVALID),
+        ([reader, 2, 1, 0], status::NOT_PERMITTED),
+        ([child, badged, 1, 0], status::NOT_PERMITTED),
+        ([child, waiting, 1, 0], status::NOT_PERMITTED),
+        ([2, 2, 1, 0], status::NO_CAPABILITY),
+        ([child, child, 1, 0], status::NO_CAPABILITY),
+        ([child, 40, 1, 0], status::NO_CAPABILITY),
+    ] {
+        assert_eq!(t.rig.call(p, call::DOMAIN_NOTIFY, args), failed(status), "{args:?}");
+    }
+    t.rig.ok(p, call::DOMAIN_NOTIFY, [child, badged, 2, 0]);
+    // One registration a domain: the next replaces it; NONE takes it back.
+    t.rig.ok(p, call::DOMAIN_NOTIFY, [child, 2, 8, 0]);
+    t.rig.ok(p, call::DOMAIN_NOTIFY, [child, 2, 4, 0]);
+    t.rig.ok(p, call::DOMAIN_NOTIFY, [child, NONE, 0, 0]);
+    t.rig.ok(p, call::DOMAIN_END, [child, 0, 0, 0]);
+    assert_eq!(collected(&mut t), 0);
+    t.rig.check();
+}
+
+#[test]
+fn a_registration_lapses_with_the_domain_that_made_it() {
+    let mut t = parent();
+    let p = t.p;
+    let target = t.create();
+    let watcher = t.create();
+    // The watcher gets the target (slot 0) and the notification (slot 1).
+    assert_eq!(t.give_own(target, watcher, 0, rights::CONTROL), Outcome::Reply(OK));
+    assert_eq!(t.give(watcher, 2, 1, rights::SIGNAL, 0), Outcome::Reply(OK));
+    let (c, _) = t.run(watcher, 1);
+    t.rig.ok(c, call::DOMAIN_NOTIFY, [0, 1, 1, 0]);
+    assert_eq!(t.rig.call(c, call::EXIT, [0; 4]), Outcome::Ended);
+    t.rig.ok(p, call::DOMAIN_END, [target, 0, 0, 0]);
+    assert_eq!(t.info(target).0, domain::state::ENDED);
+    assert_eq!(collected(&mut t), 0);
+    // And a notification that is gone is no matter: the slot is reused.
+    let again = t.create();
+    t.rig.ok(p, call::DOMAIN_NOTIFY, [again, 2, 1, 0]);
+    t.rig.ok(p, call::DOMAIN_END, [again, 0, 0, 0]);
+    assert_eq!(collected(&mut t), 1);
+    t.rig.check();
 }

@@ -89,7 +89,8 @@ are `CoreCounters`, one a core, taken from the kernel pool at boot
 (`Metrics::install`). `CoreMetrics` (idle time, interrupts, kicks, shootdowns)
 is made there too, in `kernel/src/process.rs`.
 
-**Layout, version 12 (`LAYOUT_VERSION`).** Version 12 adds at the end of each
+**Layout, version 13 (`LAYOUT_VERSION`).** Version 13 adds a system-call
+bucket for `DOMAIN_NOTIFY` (46 buckets). Version 12 adds at the end of each
 core's `CoreCounters` five counts, `region_fallbacks`: region faults that took
 the exclusive path, by reason (`RegionFallback`; `docs/design-fault-locking.md`).
 Version 11 adds system-call

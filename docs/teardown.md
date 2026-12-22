@@ -114,7 +114,7 @@ past that). Nothing is charged to a dying budget, and nothing is added to what
 it pays for: making objects, `SPLIT`, `ALLOCATE`, mapping its memory or into
 its domains, giving capabilities to its domains, making and starting its
 threads, and setting fault handlers on them answer `GONE`. Looking
-(`DOMAIN_INFO`), `DOMAIN_END`, `THREAD_STOP` and `DELETE` still work.
+(`DOMAIN_INFO`), `DOMAIN_NOTIFY` (the end it tells is the freeing the steps below finish), `DOMAIN_END`, `THREAD_STOP` and `DELETE` still work.
 
 ### Who pays for what
 

@@ -151,7 +151,13 @@ fn lodger(boot: &Boot) -> Result<(), &'static str> {
     if running.state != abi::domain::state::RUNNING || running.threads != 1 {
         return Err("the lodger was not running");
     }
+    // Told of its end, once, instead of polling (`DOMAIN_NOTIFY`).
+    let ended = create_notification(BUDGET).map_err(|_| "no notification")?;
+    user::domain_notify(child, ended, 1).map_err(|_| "could not ask to be told")?;
     domain_end(child).map_err(|_| "could not end the lodger")?;
+    if wait_until(ended, 0, clock() + PATIENCE) != Ok(1) {
+        return Err("the lodger's end was not told");
+    }
     let give_up = clock() + PATIENCE;
     let how = loop {
         let info = domain_info(child).map_err(|_| "no information")?;
@@ -165,7 +171,15 @@ fn lodger(boot: &Boot) -> Result<(), &'static str> {
     if how != abi::domain::how::ENDED || domain_end(child) != Err(Error::Gone) {
         return Err("the lodger did not end as ended by another");
     }
-    for slot in [child, lent, loan, report, answer] {
+    // Not told twice; asking after the end is told at once.
+    if wait_until(ended, 0, clock() + 1_000_000) != Err(Error::TimedOut) {
+        return Err("the lodger's end was told twice");
+    }
+    user::domain_notify(child, ended, 2).map_err(|_| "could not ask after the end")?;
+    if wait_until(ended, 0, clock() + PATIENCE) != Ok(2) {
+        return Err("a late ask was not told");
+    }
+    for slot in [child, lent, loan, report, answer, ended] {
         delete(slot).map_err(|_| "could not delete")?;
     }
     Ok(())

@@ -7,6 +7,19 @@ meaning of an argument, a result or a status bumps the major version; one that
 adds a call or a feature bit bumps the minor version. `call::VERSION` reports
 both. Call numbers are never reused.
 
+## 4.2 (2026-12-21): a domain's end as an event
+
+- `DOMAIN_NOTIFY` (65) `(domain, notification, bits)`: when the domain
+  reaches `ENDED` (what `DOMAIN_INFO` answers), the kernel signals `bits` on
+  the notification, once. Needs `CONTROL` on the domain and `SIGNAL` on the
+  notification (a badge limits the bits). A domain that has ended already
+  signals at once. One registration a domain, replaced by the next call,
+  taken back with `abi::NONE`; it lapses without a signal when the domain
+  that made it ends, or the notification is destroyed
+  (`docs/design-restart.md` 4, R4).
+- `user::domain_notify`. `VERSION` reports 4.2. Metrics layout 13 (one more
+  system-call bucket).
+
 ## 4.1 (2026-12-20): an endpoint behind a root port
 
 `PCI_INFO` and `PCI_CLAIM` may now hand out an endpoint behind a PCIe root
