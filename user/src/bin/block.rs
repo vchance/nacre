@@ -17,19 +17,17 @@ use core::sync::atomic::AtomicU64;
 use core::sync::atomic::Ordering::Relaxed;
 
 use nacre_blk::{
-    admit, answer, blocks_of, bring_up, decide, device_config, fail, features_of, info_record,
-    info_words, max_queue, notify_at, notify_off, offered_features, queue_parts, queue_size,
-    queue_vector,
-    op, reply_of, request_chain, sector_of, virtqueue, Action, Info, Limits, Mark, Offer, Queue, Refuse, Regs,
-    Status, AVAIL_IDX, AVAIL_RING, BAR_BYTES, BLK_SIZE, BLK_SIZE_AT, CONFIG_WCE, ID_BYTES,
-    MAX_TRANSFER, S_IOERR, S_OK, S_UNSUPP, T_FLUSH, T_GET_ID, T_IN, T_OUT, USED_IDX, WRITEBACK_AT,
-    BeforeClaim,
+    blocks_of, bring_up, decide, device_config, fail, features_of, max_queue, notify_at, notify_off,
+    offered_features, queue_parts, queue_size, queue_vector, request_chain, sector_of, virtqueue,
+    Info, Mark, Offer, Queue, Refuse, Regs, AVAIL_IDX, AVAIL_RING, BAR_BYTES, BLK_SIZE, BLK_SIZE_AT,
+    CONFIG_WCE, ID_BYTES, MAX_TRANSFER, S_IOERR, S_OK, S_UNSUPP, T_FLUSH, T_GET_ID, T_IN, T_OUT,
+    USED_IDX, WRITEBACK_AT, BeforeClaim,
 };
+use user::blockserve::{serve, Buffers, Device, Outcome, Root, Roots};
 use user::{
-    allocate, clock, create_notification, create_reply, delete, device_memory, dma_attach, dma_create,
-    dma_map, dma_unmap, guarded, interrupt_ack, interrupt_bind, map, message, pci_claim, pci_info,
-    pci_virtio, println, range_create, range_derive, range_info, receive, reply, slots, wait_until,
-    BUDGET, Error, Message, NEVER, NO_SLOT,
+    allocate, clock, create_notification, device_memory, dma_attach, dma_create, dma_map,
+    interrupt_ack, interrupt_bind, map, message, pci_claim, pci_info, pci_virtio, println,
+    range_create, range_info, slots, wait_until, BUDGET, Error,
 };
 
 user::program!(main);
@@ -270,322 +268,53 @@ fn bring(index: usize, address: u32, mark: Mark) -> Result<(), &'static str> {
         mark: negotiated.mark,
         identity,
     };
-    // A fault in the client's buffer is recovered. Without that, `INFO`
-    // still answers in the four words and does not write the record.
-    let guarded_copy = guarded::arm().is_ok();
     let root = range_create(BUDGET, 0, info.blocks, u64::from(!info.writes_refused))
         .map_err(|_| "virtio-blk could not name its range")?;
     let origin = range_info(root).map_err(|_| "virtio-blk could not read its range")?.origin;
     println!("block: serving");
-    serve(regs, notify_regs, layout, size, space, info, posted, guarded_copy, root, origin)
+    let logical = info.logical;
+    let mut device = Virtio { regs, notify: notify_regs, layout, size, posted, logical };
+    let buffers = Buffers { space, at: CLIENT_AT, iova: CLIENT_IOVA };
+    serve(&mut device, CLIENTS, buffers, info, Roots { read: Root { slot: root, origin, start: 0, blocks: info.blocks }, write: None })
 }
 
-/// The one session's buffer.
-struct Session {
-    bytes: u64,
-    at: usize,
-    /// The buffer capability. A later open drops it.
-    slot: u64,
-}
-
-fn serve(
-    mut regs: Mmio,
+/// The one queue of the function, as the session loop drives it.
+struct Virtio {
+    regs: Mmio,
     notify: usize,
     layout: nacre_blk::Virtqueue,
     size: u16,
-    space: u64,
-    info: Info,
-    mut posted: u16,
-    guarded_copy: bool,
-    root: u64,
-    origin: u64,
-) -> Result<(), &'static str> {
-    let answer_slot = create_reply(BUDGET).map_err(|_| "virtio-blk could not make a reply")?;
-    let mut session: Option<Session> = None;
-    let mut gone = false;
-    let mut range_start = 0u64;
-    let mut range_blocks = info.blocks;
-    let mut range_write = !info.writes_refused;
-    loop {
-        let incoming = match receive(CLIENTS, answer_slot, 1, NEVER) {
-            Ok(incoming) => incoming,
-            Err(_) => return Err("virtio-blk client endpoint is gone"),
+    posted: u16,
+    logical: u32,
+}
+
+impl Virtio {
+    fn run(&mut self, kind: u32, block: u64, bytes: u32, device_writes: bool) -> Outcome {
+        let Some(sector) = sector_of(block, self.logical) else {
+            return Outcome::Invalid;
         };
-        let brought = incoming.message.slots[0];
-        if !incoming.message.called() {
-            drop_slot(brought);
-            continue;
-        }
-        let asked = incoming.message.label;
-        // A new client replaces the session, so the device can be used after
-        // the program that opened it is gone.
-        if asked == op::OPEN && session.is_some() {
-            close_session(space, &mut session);
-        }
-        if asked == op::RANGE {
-            drop_slot(brought);
-            let (label, words, grant) = grant_range(root, incoming.message.words);
-            finish(answer_slot, label, words, grant);
-            continue;
-        }
-        let dropped = matches!(asked, op::READ | op::WRITE | op::FLUSH);
-        let shift = if dropped {
-            let found = presented(brought, origin);
-            drop_slot(brought);
-            match found {
-                Ok(shift) => shift,
-                Err(status) => {
-                    let (label, words) = reply_of(status);
-                    finish(answer_slot, label, words, None);
-                    continue;
-                }
-            }
-        } else {
-            None
-        };
-        let mut limits = Limits {
-            logical: info.logical,
-            blocks: info.blocks,
-            window: session.as_ref().map(|s| s.bytes).unwrap_or(0),
-            writes_refused: info.writes_refused,
-            flush: info.flush,
-            open: session.is_some(),
-            gone,
-            range_start,
-            range_blocks,
-            range_write,
-        };
-        if let Some(view) = &shift {
-            // The call's block is relative to the presented range.
-            limits.range_start = 0;
-            limits.range_blocks = view.blocks;
-            limits.range_write = view.write;
-        }
-        let (label, words) = match admit(&limits, asked, incoming.message.words) {
-            Err(status) => {
-                if !dropped {
-                    drop_slot(brought);
-                }
-                reply_of(status)
-            }
-            Ok(Action::Open { bytes }) => open_session(
-                space,
-                &mut session,
-                brought,
-                incoming.message.slots[1],
-                bytes,
-            ),
-            Ok(Action::Info) => {
-                drop_slot(brought);
-                info_answer(&mut gone, &session, &info, guarded_copy)
-            }
-            Ok(Action::Read { block, sector, bytes }) => {
-                let Some((sector, block)) = placed(&shift, block, sector, info.logical) else {
-                    finish(answer_slot, answer::INVALID, [0; 4], None);
-                    continue;
-                };
-                transfer(
-                    &mut regs,
-                    notify,
-                    layout,
-                    size,
-                    &mut posted,
-                    &mut gone,
-                    &session,
-                    T_IN,
-                    sector,
-                    bytes,
-                    true,
-                    block,
-                )
-            }
-            Ok(Action::Write { block, sector, bytes }) => {
-                let Some((sector, block)) = placed(&shift, block, sector, info.logical) else {
-                    finish(answer_slot, answer::INVALID, [0; 4], None);
-                    continue;
-                };
-                transfer(
-                    &mut regs,
-                    notify,
-                    layout,
-                    size,
-                    &mut posted,
-                    &mut gone,
-                    &session,
-                    T_OUT,
-                    sector,
-                    bytes,
-                    false,
-                    block,
-                )
-            }
-            Ok(Action::Narrow { start, blocks, write }) => {
-                drop_slot(brought);
-                range_start = start;
-                range_blocks = blocks;
-                range_write = write;
-                reply_of(Status::Ok)
-            }
-            Ok(Action::Flush) => {
-                transfer(
-                    &mut regs,
-                    notify,
-                    layout,
-                    size,
-                    &mut posted,
-                    &mut gone,
-                    &session,
-                    T_FLUSH,
-                    0,
-                    0,
-                    false,
-                    0,
-                )
-            }
-        };
-        finish(answer_slot, label, words, None);
-    }
-}
-
-/// A range the caller presented. Block numbers in the call are relative to `start`.
-struct Presented {
-    start: u64,
-    blocks: u64,
-    write: bool,
-}
-
-/// `Some` when the caller presented a range whose origin is `origin`.
-fn presented(slot: u16, origin: u64) -> Result<Option<Presented>, Status> {
-    if slot == NO_SLOT {
-        return Ok(None);
-    }
-    match range_info(u64::from(slot)) {
-        Ok(info) if info.origin == origin => Ok(Some(Presented {
-            start: info.start,
-            blocks: info.blocks,
-            write: info.write,
-        })),
-        _ => Err(Status::Invalid),
-    }
-}
-
-/// The sector to post, and the block a medium error names. A presented range
-/// makes the caller's block relative.
-fn placed(shift: &Option<Presented>, block: u64, sector: u64, logical: u32) -> Option<(u64, u64)> {
-    match shift {
-        Some(view) => {
-            let absolute = view.start.checked_add(block)?;
-            Some((sector_of(absolute, logical)?, block))
-        }
-        None => Some((sector, block)),
-    }
-}
-
-fn grant_range(root: u64, words: [u64; 4]) -> (u32, [u64; 4], Option<u16>) {
-    match range_derive(root, words[0], words[1], words[2]) {
-        Ok(slot) => (answer::OK, [0; 4], Some(slot as u16)),
-        Err(Error::NotPermitted) => (answer::READ_ONLY, [0; 4], None),
-        Err(_) => (answer::INVALID, [0; 4], None),
-    }
-}
-
-fn finish(answer_slot: u64, label: u32, words: [u64; 4], grant: Option<u16>) {
-    let mut message = Message::new(label, words);
-    if let Some(slot) = grant {
-        message = message.with_capabilities(&[slot], true);
-    }
-    if reply(answer_slot, &message).is_err() {
-        if let Some(slot) = grant {
-            let _ = delete(u64::from(slot));
+        let data = if bytes == 0 { None } else { Some((CLIENT_IOVA, bytes)) };
+        match kick(&mut self.regs, self.notify, self.layout, self.size, &mut self.posted, kind, sector, data, device_writes) {
+            Ok(S_OK) => Outcome::Ok,
+            Ok(S_IOERR) => Outcome::Medium,
+            Ok(S_UNSUPP) => Outcome::Unsupported,
+            Ok(_) => Outcome::Invalid,
+            Err(()) => Outcome::Dead,
         }
     }
 }
 
-fn close_session(space: u64, session: &mut Option<Session>) {
-    let Some(old) = session.take() else {
-        return;
-    };
-    let _ = dma_unmap(space, CLIENT_IOVA);
-    let _ = delete(old.slot);
-}
+impl Device for Virtio {
+    fn read(&mut self, block: u64, bytes: u32) -> Outcome {
+        self.run(T_IN, block, bytes, true)
+    }
 
-fn open_session(
-    space: u64,
-    session: &mut Option<Session>,
-    brought: u16,
-    extra: u16,
-    bytes: u64,
-) -> (u32, [u64; 4]) {
-    let slot = u64::from(brought);
-    if brought == NO_SLOT || extra != NO_SLOT {
-        drop_slot(brought);
-        return reply_of(Status::Invalid);
+    fn write(&mut self, block: u64, bytes: u32) -> Outcome {
+        self.run(T_OUT, block, bytes, false)
     }
-    if map(slot, CLIENT_AT).is_err() || dma_map(space, slot, CLIENT_IOVA, true).is_err() {
-        let _ = delete(slot);
-        return reply_of(Status::Invalid);
-    }
-    *session = Some(Session { bytes, at: CLIENT_AT, slot });
-    reply_of(Status::Ok)
-}
 
-fn info_answer(
-    gone: &mut bool,
-    session: &Option<Session>,
-    info: &Info,
-    guarded_copy: bool,
-) -> (u32, [u64; 4]) {
-    let Some(session) = session else {
-        return (answer::OK, info_words(info));
-    };
-    if !guarded_copy {
-        return (answer::OK, info_words(info));
-    }
-    let record = info_record(info);
-    // SAFETY: `session.at` is the client's buffer, mapped writable for this
-    // session, and the record is its first bytes. The client may write those
-    // bytes too. The copy is the guarded one, so a deleted buffer faults
-    // here instead of ending the program.
-    if unsafe { guarded::copy_out(&record, session.at as *mut u8) }.is_err() {
-        *gone = true;
-        return (answer::GONE, [0; 4]);
-    }
-    (answer::OK, info_words(info))
-}
-
-fn transfer(
-    regs: &mut Mmio,
-    notify: usize,
-    layout: nacre_blk::Virtqueue,
-    size: u16,
-    posted: &mut u16,
-    gone: &mut bool,
-    session: &Option<Session>,
-    kind: u32,
-    sector: u64,
-    bytes: u32,
-    device_writes: bool,
-    block: u64,
-) -> (u32, [u64; 4]) {
-    if *gone {
-        return reply_of(Status::Gone);
-    }
-    let Some(session) = session else {
-        return reply_of(Status::Invalid);
-    };
-    if bytes as u64 > session.bytes {
-        return reply_of(Status::Invalid);
-    }
-    let data = if bytes == 0 { None } else { Some((CLIENT_IOVA, bytes)) };
-    match kick(regs, notify, layout, size, posted, kind, sector, data, device_writes) {
-        Ok(S_OK) => reply_of(Status::Ok),
-        Ok(S_IOERR) => reply_of(Status::Medium(block)),
-        Ok(S_UNSUPP) => reply_of(Status::Unsupported),
-        Ok(_) => reply_of(Status::Invalid),
-        Err(()) => {
-            *gone = true;
-            (answer::TIMEOUT, [0; 4])
-        }
+    fn flush(&mut self) -> Outcome {
+        self.run(T_FLUSH, 0, 0, false)
     }
 }
 
@@ -703,12 +432,6 @@ fn wait_used(regs: &mut Mmio, at: usize, want: u16) -> bool {
         core::sync::atomic::fence(core::sync::atomic::Ordering::Acquire);
     }
     done
-}
-
-fn drop_slot(slot: u16) {
-    if slot != NO_SLOT {
-        let _ = delete(u64::from(slot));
-    }
 }
 
 fn region(index: usize, which: u64) -> Result<user::VirtioRegion, &'static str> {

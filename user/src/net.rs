@@ -1,0 +1,442 @@
+//! The client side of the `net` service (`docs/design-network.md` 6.3, stage
+//! N3): a [`Grant`] is a badged endpoint; [`Grant::open`] makes a [`Session`]
+//! whose ring and pool are this program's memory, mapped by the service.
+//!
+//! The calls here wait: a datagram is sent, a reply is waited for with a
+//! deadline. The session's memory belongs to this program, so a service that
+//! ends takes nothing with it, but the ring's peer is hostile either way:
+//! the ring crate copies each value out once and checks it.
+
+use core::sync::atomic::{AtomicU32, Ordering::{Relaxed, SeqCst}, fence};
+
+use nacre_net::grant::Spec;
+use nacre_net::proto::{self, op, Raw, Status, HANDLES, MAX_PAYLOAD};
+use nacre_net::Ipv4Addr;
+use ring::{Client, Descriptor, Pool, Pools, Region, Word};
+
+use crate::link::net::{
+    self as wire, COMPLETE, DERIVE, INFO, MAX_POOL_PAGES, MIN_POOL_PAGES, OPEN, REVOKE, RING_PAGES, SUBMIT, USAGE,
+};
+use crate::rights::{READ, SIGNAL, WRITE};
+use crate::{
+    BUDGET, Message, NEVER, allocate, call, clock, create_notification, delete, derive, guarded, map, revoke, signal,
+    wait_until,
+};
+
+const PAGE: usize = 4096;
+/// Where sessions' memory is mapped in a client: four at 4 MiB each.
+const AT: usize = 0x4000_e000_0000;
+const SPAN: usize = 4 << 20;
+const PLACES: usize = 4;
+static TAKEN: AtomicU32 = AtomicU32::new(0);
+
+/// Why a call did not do what was asked.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Error {
+    /// The service refused: its answer's status.
+    Refused(Status),
+    /// The system call failed (`Gone` if the service has ended).
+    Call(crate::Error),
+    /// No answer by the deadline.
+    TimedOut,
+    /// The ring is broken or its memory is gone.
+    Ring,
+    /// An argument that cannot be sent (a payload too long).
+    TooLarge,
+}
+
+fn status(code: u32) -> Result<(), Error> {
+    match Status::from_code(code) {
+        Some(Status::Ok) => Ok(()),
+        Some(other) => Err(Error::Refused(other)),
+        None => Err(Error::Refused(Status::Invalid)),
+    }
+}
+
+/// What a grant says about itself, from `INFO` and `USAGE`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Info {
+    pub spec: Spec,
+    /// The badge ring requests name this grant by.
+    pub badge: u64,
+    pub open: u32,
+    pub lent: u32,
+}
+
+/// A grant: a badged endpoint of the service.
+#[derive(Clone, Copy, Debug)]
+pub struct Grant {
+    pub endpoint: u64,
+}
+
+/// A grant derived below another, and what `REVOKE` needs to remove it.
+pub struct Child {
+    pub grant: Grant,
+    pub index: u32,
+    pub badge: u64,
+}
+
+impl Grant {
+    pub fn new(endpoint: u64) -> Grant {
+        Grant { endpoint }
+    }
+
+    pub fn info(&self) -> Result<Info, Error> {
+        let a = call(self.endpoint, &Message::new(INFO, [0; 4]), 0, NEVER).map_err(Error::Call)?;
+        status(a.label)?;
+        let [w0, w1, w2, badge] = a.words;
+        let spec = Spec::unpack([w0, w1, w2, 0]).map_err(|_| Error::Refused(Status::Invalid))?;
+        let u = call(self.endpoint, &Message::new(USAGE, [0; 4]), 0, NEVER).map_err(Error::Call)?;
+        status(u.label)?;
+        Ok(Info { spec, badge, open: u.words[0] as u32, lent: u.words[1] as u32 })
+    }
+
+    /// A narrower grant below this one.
+    pub fn derive(&self, spec: &Spec) -> Result<Child, Error> {
+        let answer = call(self.endpoint, &Message::new(DERIVE, spec.pack()), 1, NEVER).map_err(Error::Call)?;
+        status(answer.label)?;
+        let endpoint = u64::from(answer.slots[0]);
+        Ok(Child { grant: Grant { endpoint }, index: answer.words[1] as u32, badge: answer.words[0] })
+    }
+
+    /// Removes a grant derived below this one, and everything under it.
+    pub fn revoke(&self, child: &Child) -> Result<(), Error> {
+        let a = call(self.endpoint, &Message::new(REVOKE, [u64::from(child.index), 0, 0, 0]), 0, NEVER)
+            .map_err(Error::Call)?;
+        status(a.label)
+    }
+
+    /// A session of `pool_pages` pages of pool (`MIN_POOL_PAGES` to
+    /// `MAX_POOL_PAGES`), under this grant.
+    pub fn open(&self, pool_pages: usize) -> Result<Session, Error> {
+        Session::open(self, pool_pages)
+    }
+}
+
+/// A session's doorbells: sleeping is on this program's notification,
+/// waking the service is a signal to its doorbell.
+pub struct Bell {
+    wait: u64,
+    signal: u64,
+}
+
+impl ring::Bell for Bell {
+    type Error = crate::Error;
+
+    fn wait(&mut self) -> Result<(), crate::Error> {
+        wait_until(self.wait, 0, NEVER).map(drop)
+    }
+
+    fn signal(&mut self) -> Result<(), crate::Error> {
+        signal(self.signal)
+    }
+}
+
+/// A received datagram.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Datagram {
+    pub from: (Ipv4Addr, u16),
+    pub length: usize,
+    /// It was longer than the buffer offered.
+    pub truncated: bool,
+}
+
+pub struct Session {
+    ring: Client<Bell>,
+    region: Region,
+    pools: Pools,
+    note: u64,
+    memory: u64,
+    place: usize,
+    number: u64,
+    token: u64,
+    next_tag: u64,
+    /// Completions that arrived while another was waited for.
+    stash: [Option<Descriptor>; 8],
+    /// A `RECV` is posted for this handle, with this tag.
+    posted: [Option<u64>; HANDLES],
+    pool_bytes: usize,
+}
+
+impl Session {
+    fn open(grant: &Grant, pool_pages: usize) -> Result<Session, Error> {
+        if !(MIN_POOL_PAGES..=MAX_POOL_PAGES).contains(&pool_pages) {
+            return Err(Error::TooLarge);
+        }
+        guarded::arm().map_err(Error::Call)?;
+        let place = (0..PLACES)
+            .find(|p| TAKEN.fetch_or(1 << p, Relaxed) & (1 << p) == 0)
+            .ok_or(Error::Refused(Status::Quota))?;
+        let result = Self::open_at(grant, pool_pages, place);
+        if result.is_err() {
+            TAKEN.fetch_and(!(1 << place), Relaxed);
+        }
+        result
+    }
+
+    fn open_at(grant: &Grant, pool_pages: usize, place: usize) -> Result<Session, Error> {
+        let pages = RING_PAGES + pool_pages;
+        let memory = allocate(pages).map_err(Error::Call)?;
+        let base = AT + place * SPAN;
+        if let Err(e) = map(memory, base) {
+            let _ = delete(memory);
+            return Err(Error::Call(e));
+        }
+        let undo = |error: Error| {
+            let _ = delete(memory);
+            error
+        };
+        // SAFETY: `memory` is `pages` pages, mapped writable at `base` just
+        // above and kept mapped until this session ends; the service maps it
+        // too and the ring crate treats everything in it as hostile.
+        let region = unsafe { Region::new(base as *mut u8, RING_PAGES * PAGE) }.map_err(|_| undo(Error::Ring))?;
+        // SAFETY: the pool is the rest of the same mapping.
+        let pool_region = unsafe { Region::new((base + RING_PAGES * PAGE) as *mut u8, pool_pages * PAGE) }
+            .map_err(|_| undo(Error::Ring))?;
+        ring::init(region, SUBMIT, COMPLETE).map_err(|_| undo(Error::Ring))?;
+        let note = create_notification(BUDGET).map_err(|e| undo(Error::Call(e)))?;
+        let to_us = derive(note, SIGNAL, 1).map_err(|e| undo(Error::Call(e)))?;
+        let lent = derive(memory, READ | WRITE, 0).map_err(|e| undo(Error::Call(e)))?;
+        let mut request = Message::new(OPEN, [pool_pages as u64, 0, 0, 0]);
+        request.slots[0] = lent as u16;
+        request.slots[1] = to_us as u16;
+        let answer = call(grant.endpoint, &request, 1, NEVER);
+        let _ = delete(lent);
+        let _ = delete(to_us);
+        let answer = answer.map_err(|e| undo(Error::Call(e)))?;
+        status(answer.label).map_err(undo)?;
+        let doorbell = u64::from(answer.slots[0]);
+        let ring = Client::attach(region, Bell { wait: note, signal: doorbell }, crate::link::poll())
+            .map_err(|_| undo(Error::Ring))?;
+        Ok(Session {
+            ring,
+            region,
+            pools: Pools::new(Some(pool_region), None),
+            note,
+            memory,
+            place,
+            number: answer.words[0],
+            token: answer.words[1],
+            next_tag: 1,
+            stash: [None; 8],
+            posted: [None; HANDLES],
+            pool_bytes: pool_pages * PAGE,
+        })
+    }
+
+    /// Lets this session use another grant (for ring requests naming it).
+    pub fn add_grant(&mut self, grant: &Grant) -> Result<(), Error> {
+        let a = call(grant.endpoint, &Message::new(wire::ADD_GRANT, [self.number, self.token, 0, 0]), 0, NEVER)
+            .map_err(Error::Call)?;
+        status(a.label)
+    }
+
+    /// Ends the session: the service closes its sockets.
+    pub fn close(self, grant: &Grant) -> Result<(), Error> {
+        let a = call(grant.endpoint, &Message::new(wire::CLOSE, [self.number, self.token, 0, 0]), 0, NEVER)
+            .map_err(Error::Call)?;
+        status(a.label)
+    }
+
+    fn tag(&mut self) -> u64 {
+        self.next_tag += 1;
+        self.next_tag
+    }
+
+    fn submit(&mut self, raw: Raw) -> Result<(), Error> {
+        let d = Descriptor {
+            opcode: raw.opcode,
+            flags: raw.flags,
+            tag: raw.tag,
+            pool: raw.pool,
+            length: raw.length,
+            offset: raw.offset,
+            inline: raw.inline,
+        };
+        loop {
+            match self.ring.try_submit(&d) {
+                Ok(true) => return Ok(()),
+                Ok(false) => {
+                    wait_until(self.note, 0, clock().saturating_add(1_000_000)).ok();
+                }
+                Err(_) => return Err(Error::Ring),
+            }
+        }
+    }
+
+    /// The completion for `tag`, waiting until `deadline`.
+    fn complete(&mut self, tag: u64, deadline: u64) -> Result<Descriptor, Error> {
+        loop {
+            if let Some(at) = self.stash.iter().position(|d| d.is_some_and(|d| d.tag == tag)) {
+                if let Some(d) = self.stash.get_mut(at).and_then(Option::take) {
+                    return Ok(d);
+                }
+            }
+            match self.ring.try_complete() {
+                Ok(Some(d)) if d.tag == tag => return Ok(d),
+                Ok(Some(d)) => {
+                    if let Some(slot) = self.stash.iter_mut().find(|s| s.is_none()) {
+                        *slot = Some(d);
+                    }
+                    continue;
+                }
+                Ok(None) => {}
+                Err(_) => return Err(Error::Ring),
+            }
+            // Say we are going to sleep, look once more, then sleep.
+            let _ = self.region.store_at(Word::ClientWake.offset(), 1, Relaxed);
+            fence(SeqCst);
+            match self.ring.try_complete() {
+                Ok(Some(d)) => {
+                    let _ = self.region.store_at(Word::ClientWake.offset(), 0, Relaxed);
+                    if d.tag == tag {
+                        return Ok(d);
+                    }
+                    if let Some(slot) = self.stash.iter_mut().find(|s| s.is_none()) {
+                        *slot = Some(d);
+                    }
+                    continue;
+                }
+                Ok(None) => {}
+                Err(_) => return Err(Error::Ring),
+            }
+            match wait_until(self.note, 0, deadline) {
+                Ok(_) => {}
+                Err(crate::Error::TimedOut) => return Err(Error::TimedOut),
+                Err(e) => return Err(Error::Call(e)),
+            }
+        }
+    }
+
+    fn done(&mut self, raw: Raw, patience_ms: u64) -> Result<Descriptor, Error> {
+        let tag = raw.tag;
+        self.submit(raw)?;
+        let d = self.complete(tag, clock().saturating_add(patience_ms * 1_000_000))?;
+        status(d.inline[0] as u32)?;
+        Ok(d)
+    }
+
+    /// A UDP socket under `grant` (a badge from `Grant::info` that this
+    /// session holds), bound to `local_port` (0: ephemeral), connected to
+    /// `peer` if given. Returns its handle.
+    pub fn udp(&mut self, grant: u64, local_port: u16, peer: Option<(Ipv4Addr, u16)>) -> Result<u16, Error> {
+        let tag = self.tag();
+        let peer_word = peer.map_or(0, |(ip, port)| proto::peer_word(ip, port));
+        let raw = Raw { opcode: op::UDP, tag, inline: [grant, u64::from(local_port), peer_word, 0], ..Raw::default() };
+        let d = self.done(raw, 5_000)?;
+        Ok(d.inline[1] as u16)
+    }
+
+    /// Sends one datagram. `to` is for an unconnected socket.
+    pub fn send_to(&mut self, handle: u16, to: Option<(Ipv4Addr, u16)>, data: &[u8]) -> Result<(), Error> {
+        if data.len() > MAX_PAYLOAD || data.len() > self.pool_bytes / 2 {
+            return Err(Error::TooLarge);
+        }
+        // The first half of the pool is for sending: one send at a time.
+        self.pools.write(0, 0, data).map_err(|_| Error::Ring)?;
+        let tag = self.tag();
+        let to_word = to.map_or(0, |(ip, port)| proto::peer_word(ip, port));
+        let raw = Raw {
+            opcode: op::SENDTO,
+            tag,
+            length: data.len() as u32,
+            offset: 0,
+            inline: [u64::from(handle), to_word, 0, 0],
+            ..Raw::default()
+        };
+        self.done(raw, 10_000).map(drop)
+    }
+
+    /// Offers the service a buffer for the next datagram on `handle`, if none
+    /// is offered yet. A datagram that arrives with no buffer posted is
+    /// dropped (design 6.5), so a caller that expects one posts first.
+    pub fn post_recv(&mut self, handle: u16) -> Result<u64, Error> {
+        let slot = usize::from(handle);
+        if let Some(tag) = self.posted.get(slot).copied().flatten() {
+            return Ok(tag);
+        }
+        let tag = self.tag();
+        let capacity = (self.pool_bytes / 2).min(proto::MAX_RECV as usize);
+        let raw = Raw {
+            opcode: op::RECV,
+            tag,
+            length: capacity as u32,
+            offset: (self.pool_bytes / 2) as u64,
+            inline: [u64::from(handle), 0, 0, 0],
+            ..Raw::default()
+        };
+        self.submit(raw)?;
+        if let Some(p) = self.posted.get_mut(slot) {
+            *p = Some(tag);
+        }
+        Ok(tag)
+    }
+
+    /// Waits up to `timeout_ms` for a datagram on `handle`, copying it into
+    /// `out`. `None` if none came; the buffer stays posted for the next call.
+    pub fn recv(&mut self, handle: u16, out: &mut [u8], timeout_ms: u64) -> Result<Option<Datagram>, Error> {
+        let slot = usize::from(handle);
+        let tag = self.post_recv(handle)?;
+        let d = match self.complete(tag, clock().saturating_add(timeout_ms * 1_000_000)) {
+            Ok(d) => d,
+            Err(Error::TimedOut) => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        if let Some(p) = self.posted.get_mut(slot) {
+            *p = None;
+        }
+        status(d.inline[0] as u32)?;
+        let length = (d.length as usize).min(out.len());
+        let source = Descriptor { pool: 0, offset: (self.pool_bytes / 2) as u64, length: length as u32, ..d };
+        self.pools.copy_out(&source, out).map_err(|_| Error::Ring)?;
+        let ip = Ipv4Addr((d.inline[2] as u32).to_be_bytes());
+        Ok(Some(Datagram { from: (ip, (d.inline[2] >> 32) as u16), length, truncated: d.inline[3] != 0 }))
+    }
+
+    pub fn close_socket(&mut self, handle: u16) -> Result<(), Error> {
+        let tag = self.tag();
+        let raw = Raw { opcode: op::CLOSE, tag, inline: [u64::from(handle), 0, 0, 0], ..Raw::default() };
+        if let Some(p) = self.posted.get_mut(usize::from(handle)) {
+            *p = None;
+        }
+        self.done(raw, 5_000).map(drop)
+    }
+
+    /// An echo request to `dst` under `grant`; the round trip in
+    /// milliseconds, or `Refused(Timeout)`.
+    pub fn ping(&mut self, grant: u64, dst: Ipv4Addr, seq: u16, data: &[u8]) -> Result<u32, Error> {
+        if data.len() > proto::MAX_PING || data.len() > self.pool_bytes / 2 {
+            return Err(Error::TooLarge);
+        }
+        self.pools.write(0, 0, data).map_err(|_| Error::Ring)?;
+        let tag = self.tag();
+        let raw = Raw {
+            opcode: op::PING,
+            tag,
+            length: data.len() as u32,
+            offset: 0,
+            inline: [grant, u64::from(u32::from_be_bytes(dst.0)), u64::from(seq), 0],
+            ..Raw::default()
+        };
+        let d = self.done(raw, 10_000)?;
+        Ok(d.inline[2] as u32)
+    }
+
+    /// The pool region, for programs that fill buffers themselves.
+    pub fn pool(&self) -> Result<&Pool, Error> {
+        self.pools.get(0).map_err(|_| Error::Ring)
+    }
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        // Revoking the memory removes the service's copy of it, which maps
+        // it, and that is the service's unmap notice. (`delete` alone would
+        // leave the service's copy, and so its mapping, where it is: a
+        // delete removes only this program's capability, docs/domains.md.)
+        let _ = revoke(self.memory);
+        let _ = delete(self.memory);
+        let _ = delete(self.note);
+        TAKEN.fetch_and(!(1 << self.place), Relaxed);
+    }
+}

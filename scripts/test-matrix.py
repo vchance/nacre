@@ -2,6 +2,7 @@
 """Boots the kernel in a matrix of simulated machines and checks what it prints.
 
 Usage: scripts/test-matrix.py [--repeat N] [--jobs N] [--only SUBSTRING] [--no-build]
+       [--kills N] [--seed N]
 
 x86 boots the way a PC boots a USB stick: UEFI firmware, a USB controller, and
 a GPT disk image whose EFI system partition holds EFI/BOOT/BOOTX64.EFI. Logs go
@@ -36,7 +37,9 @@ import argparse
 import binascii
 import concurrent.futures
 import contextlib
+import hashlib
 import os
+import random
 import re
 import shutil
 import socket
@@ -73,6 +76,11 @@ STICK_TRUSTED = os.path.join(OUT, "stick-trusted.img")
 # Where the machines that have QEMU's `edu` device put it, and the options.
 EDU = "edu,addr=0x10"
 EDU_ADDRESS = "0000:00:10.0"
+# The same device behind a PCI Express root port (docs/design-nvme.md K1, K2),
+# on the bus the firmware numbers first. The port's slot is not hot-plug
+# capable: the rule refuses what is behind one that is.
+EDU_BEHIND_PORT = ("pcie-root-port,id=rp,chassis=1,addr=0x1c.0,hotplug=off", "edu,bus=rp")
+EDU_BEHIND_PORT_ADDRESS = "0000:01:00.0"
 TRUSTED_OPTIONS = f"# the test device, on a machine with no IOMMU\ntrusted-dma={EDU_ADDRESS}\n".encode()
 # The kernels built with the shell, in a target directory of their own, and
 # what is made from them.
@@ -101,6 +109,10 @@ def in_scale_target(kernel):
 # stays at 17 images.
 BLOCK_TARGET = os.path.join(ROOT, "target", "block")
 DISK = os.path.join(OUT, "virtio-disk.img")
+# The durable commits the client makes each boot (`CHURN` in `files`).
+CHURN = 200
+# The host tool, which checks a pool a boot has written.
+NACRE_FS = os.path.join(ROOT, "target", "debug", "nacre-fs")
 
 
 def block_file(path):
@@ -113,6 +125,103 @@ def in_block_target(kernel):
     return os.path.join(BLOCK_TARGET, os.path.relpath(kernel, os.path.join(ROOT, "target")))
 
 
+# Where `virtio_gpt` puts the pool's partition, in sectors.
+POOL_FIRST, POOL_SECTORS = 2048, 32 * 1024 * 1024 // 512
+
+# The `block` kernel whose `nvme` driver can write (docs/design-nvme.md section
+# 5.2), and the gate it is built with: the pool partition of the drive with
+# this serial number, and nothing else. There are three such kernels: the
+# first on the small test disks; the second with the window of a laptop-sized
+# disk laid out like the owner's (a number of the owner's, here, because
+# this line mimics it); and the zeroing stick's, a kernel of its own.
+NVME_SERIAL = "NACRE-QEMU-0001"
+NVME_GATE = dict(NACRE_NVME_SERIAL=NVME_SERIAL, NACRE_NVME_NSID="1", NACRE_NVME_BLOCK="512",
+                 NACRE_NVME_FIRST=str(POOL_FIRST), NACRE_NVME_COUNT=str(POOL_SECTORS))
+# A disk of the owner's laptop's size, with its partitions (docs/laptop-write-setup.md,
+# the report of the day). Sparse: only what is written takes room.
+LAPTOP_SECTORS = 2000409264
+LAPTOP_PARTS = (
+    ("esp", 2048, 534527), ("msr", 534528, 567295), ("c", 567296, 1955739647),
+    ("nacre", 1955739648, 1997682687), ("recovery", 1997682688, 2000408575),
+)
+# The laptop's Nacre partition starts at the laptop's block and is cut to 1 GiB
+# (the laptop's is 20 GiB): a pool's open and format cost the guest time in
+# proportion to its size, and under TCG a 20 GiB pool took over seven minutes a
+# boot, which does not fit a CI job. Where it starts, what lies around it (a
+# gap where the rest of the partition would be, the recovery partition, the
+# backup table), the disk's size and the gate's numbers are the laptop's.
+LAPTOP_NACRE = (1955739648, 2 * 1024 * 1024)
+# The zeroing stick's window: the laptop's Nacre partition cut to 32 MiB, so
+# that the line writes and reads back 32 MiB and not 20 GiB.
+ZERO_WINDOW = (LAPTOP_NACRE[0], 65536)
+NVME_KERNELS = {
+    "write": ("nvme-write", NVME_GATE),
+    "laptop": ("nvme-write", dict(NVME_GATE, NACRE_NVME_FIRST=str(LAPTOP_NACRE[0]), NACRE_NVME_COUNT=str(LAPTOP_NACRE[1]))),
+    "zero": ("nvme-zero", dict(NVME_GATE, NACRE_NVME_FIRST=str(ZERO_WINDOW[0]), NACRE_NVME_COUNT=str(ZERO_WINDOW[1]))),
+}
+
+
+def nvme_target(kind):
+    return os.path.join(ROOT, "target", "nvme-write" if kind == "write" else f"nvme-{kind}")
+
+
+def nvme_file(path, kind="write"):
+    """The file a machine boots, as made for the NVMe write build `kind`."""
+    name, extension = os.path.splitext(os.path.basename(path))
+    return os.path.join(OUT, f"{name}-nvme-{kind}{extension}")
+
+
+def in_nvme_target(kernel, kind="write"):
+    return os.path.join(nvme_target(kind), os.path.relpath(kernel, os.path.join(ROOT, "target")))
+
+
+class Layout:
+    """Where the Nacre window of a test disk is, and what is outside it."""
+
+    def __init__(self, name, first, count, sectors, huge=False):
+        self.name, self.first, self.count, self.sectors, self.huge = name, first, count, sectors, huge
+
+    @property
+    def kib(self):
+        return self.count * 512 // 1024
+
+
+SMALL = Layout("small", POOL_FIRST, POOL_SECTORS, POOL_FIRST + POOL_SECTORS + 2048)
+LAPTOP = Layout("laptop", LAPTOP_NACRE[0], LAPTOP_NACRE[1], LAPTOP_SECTORS, huge=True)
+ZERO = Layout("zero", ZERO_WINDOW[0], ZERO_WINDOW[1], LAPTOP_SECTORS, huge=True)
+
+
+# The kernel that embeds `vnet` alone (docs/design-network.md stage N2), and
+# what its machine is given: QEMU's user network (slirp) with its documented
+# addresses (guest 10.0.2.15, gateway and host 10.0.2.2), a fixed MAC, and the
+# host port `vnet` sends its UDP datagram to (`HOST_PORT` in vnet.rs).
+NET_TARGET = os.path.join(ROOT, "target", "net")
+# The kernel that embeds `vnet`, the `net` service and its test client
+# (stage N3), built apart from the one above.
+NET_SERVICE_TARGET = os.path.join(ROOT, "target", "net-service")
+NET_SERVICE_PAYLOAD = b"nacre net N3"
+NET_SERVICE_PORT = 40816
+NET_MAC = "52:54:00:12:34:56"
+SLIRP_MAC = "52:55:0a:00:02:02"
+NET_PORT = 40815
+NET_GUEST_PORT = 40816
+NET_PAYLOAD = b"nacre vnet N2"
+# Where the machine's packet capture goes; `run_net` puts the log's name in.
+PCAP = "@PCAP@"
+
+
+def net_file(path, service=False):
+    """The file a machine boots, as made for the kernel that embeds `vnet`
+    (or, with `service`, `vnet`, `net` and `netcheck`)."""
+    name, extension = os.path.splitext(os.path.basename(path))
+    return os.path.join(OUT, f"{name}-{'netsvc' if service else 'net'}{extension}")
+
+
+def in_net_target(kernel, service=False):
+    target = NET_SERVICE_TARGET if service else NET_TARGET
+    return os.path.join(target, os.path.relpath(kernel, os.path.join(ROOT, "target")))
+
+
 def make_virtio_disk():
     """A small GPT disk. QEMU keeps the test's writes in a snapshot."""
     os.makedirs(OUT, exist_ok=True)
@@ -120,32 +229,69 @@ def make_virtio_disk():
         disk.write(virtio_gpt())
 
 
-def virtio_gpt():
-    """A 2 MiB GPT disk. The EFI partition is a small FAT32 volume. The data
-    partition is 256 blocks of 4096 bytes, which is a pool's minimum."""
+def virtio_gpt(pool_type=None):
+    """A GPT disk of 34 MiB. The EFI partition is a small FAT32 volume. The data
+    partition is 32 MiB."""
     block = 512
-    sectors = 4096
-    entries = 128
-    table = bytearray(entries * 128)
-    parts = ((34, 161, "efi"), (162, 2209, "data"))
-    for index, (start, end, name) in enumerate(parts):
-        entry = index * 128
-        struct.pack_into(
-            "<16s16sQQQ",
-            table,
-            entry,
-            ESP_TYPE.bytes_le,
-            bytes([0x22 + index]) * 16,
-            start,
-            end,
-            0,
-        )
-        encoded = name.encode("utf-16-le")
-        table[entry + 56:entry + 56 + len(encoded)] = encoded
+    sectors = POOL_FIRST + POOL_SECTORS + 2048
     disk = bytearray(block * sectors)
     disk[34 * block:34 * block + 128 * block] = fat_esp(b"boot-a")
-    disk[446 + 4] = 0xEE
-    disk[510:512] = b"\x55\xaa"
+    write_gpt(disk, (
+        (ESP_TYPE, bytes([0x22]) * 16, 34, 161, 0, "efi"),
+        (pool_type or NACRE_TYPE, bytes([0x23]) * 16, POOL_FIRST, POOL_FIRST + POOL_SECTORS - 1, 0, "data"),
+    ))
+    return disk
+
+
+def windows_gpt(nacre=None, recovery_at=None):
+    """A GPT disk laid out like a Windows one: an EFI system partition, the
+    reserved partition, a "basic data" partition of random bytes (as an
+    encrypted volume reads), a recovery partition, and a blank Nacre pool
+    (`nacre`: its first and last block, if not the gate's window; the recovery
+    partition then starts at `recovery_at`)."""
+    block = 512
+    recovery = recovery_at or POOL_FIRST + POOL_SECTORS
+    nacre = nacre or (POOL_FIRST, recovery - 1)
+    sectors = recovery + 4096
+    parts = (
+        (ESP_TYPE, 34, 161, "EFI system partition", 1 << 63),
+        (uuid.UUID("e3c9e316-0b5c-4db8-817d-f92df00215ae"), 162, 193, "Microsoft reserved", 1 << 63),
+        (BASIC_DATA_TYPE, 194, POOL_FIRST - 1, "Basic data", 0),
+        (NACRE_TYPE, nacre[0], nacre[1], "nacre", 0),
+        (uuid.UUID("de94bba4-06d1-4d40-a16a-bfd50179d6ac"), recovery, recovery + 2047, "Recovery",
+         1 << 63 | 1),
+    )
+    disk = bytearray(block * sectors)
+    rng = random.Random(2)
+    for _, start, end, _, _ in parts[1:]:
+        if (start, end) != nacre:
+            disk[start * block:(end + 1) * block] = rng.randbytes((end + 1 - start) * block)
+    disk[34 * block:162 * block] = fat_esp(b"windows-boot")
+    write_gpt(disk, [(kind, bytes([0x30 + i]) * 16, start, end, attributes, name)
+                     for i, (kind, start, end, name, attributes) in enumerate(parts)])
+    return disk
+
+
+def write_gpt(disk, parts):
+    """The protective MBR and both GPTs of `disk`, for `parts` of (type, id,
+    first, last, attributes, name)."""
+    for at, data in gpt_blocks(len(disk) // 512, parts):
+        disk[at:at + len(data)] = data
+
+
+def gpt_blocks(sectors, parts):
+    """What `write_gpt` writes on a disk of `sectors` blocks, as (byte offset,
+    bytes): so that a disk too large to hold in memory can be written in
+    pieces."""
+    block = 512
+    entries = 128
+    table = bytearray(entries * 128)
+    for index, (kind, guid, start, end, attributes, name) in enumerate(parts):
+        entry = index * 128
+        struct.pack_into("<16s16sQQQ", table, entry, kind.bytes_le, guid, start, end, attributes)
+        encoded = name.encode("utf-16-le")
+        table[entry + 56:entry + 56 + len(encoded)] = encoded
+    out = [(446 + 4, b"\xEE"), (510, b"\x55\xaa")]
     array_crc = binascii.crc32(table) & 0xFFFFFFFF
     span = len(table) // block
     backup = sectors - 1 - span
@@ -171,9 +317,9 @@ def virtio_gpt():
             array_crc,
         )
         struct.pack_into("<I", header, 16, binascii.crc32(header) & 0xFFFFFFFF)
-        disk[mine * block:mine * block + 92] = header
-        disk[at * block:at * block + len(table)] = table
-    return disk
+        out.append((mine * block, bytes(header)))
+        out.append((at * block, bytes(table)))
+    return out
 
 
 def fat_esp(payload):
@@ -237,6 +383,10 @@ def fat_dir(entries):
 
 
 ESP_TYPE = uuid.UUID("c12a7328-f81f-11d2-ba4b-00a0c93ec93b")
+# A Nacre pool (`nacre_store::NACRE_POOL`).
+NACRE_TYPE = uuid.UUID("48b6bc8e-8ee2-4916-8b74-dcfd944aabca")
+# What another system's data partition is.
+BASIC_DATA_TYPE = uuid.UUID("ebd0a0a2-b9e5-4433-87c0-68b6b72699c7")
 
 
 FIRMWARE = (
@@ -279,7 +429,13 @@ def check_tools(needed):
                  " (Debian/Ubuntu: apt-get install qemu-system-x86 qemu-system-arm qemu-system-data ovmf device-tree-compiler)")
 
 
-def build():
+def build(block_only=False, net_only=False, services=(False, True), kernels=None):
+    if block_only or net_only:
+        if block_only:
+            build_block(kernels)
+        if net_only:
+            build_net(services)
+        return
     # Release kernels differ in LTO, inlining and overflow checks, so a few
     # machines boot them too.
     for flags in ([], ["--release"]):
@@ -293,8 +449,31 @@ def build():
     for target in (ARM_TARGET, X86_TARGET):
         subprocess.run(["cargo", "build", "-q", "-p", "kernel", "--target", target,
                         "--features", "scale", "--target-dir", SCALE_TARGET], cwd=ROOT, check=True)
+    build_block()
+    build_net((False, True))
+
+
+def build_net(services=(False, True)):
+    """The kernel that embeds `vnet` alone, and the one with the network
+    service and its test client."""
+    for service in services:
+        subprocess.run(["cargo", "build", "-q", "-p", "kernel", "--target", X86_TARGET,
+                        "--features", "net-service" if service else "net",
+                        "--target-dir", NET_SERVICE_TARGET if service else NET_TARGET], cwd=ROOT, check=True)
+
+
+def build_block(kernels=None):
+    """The kernels that embed `block`, for the machines with a disk: `nvme`
+    read-only, and `nvme` with the matrix's write gates (`kernels`: which of
+    `NVME_KERNELS`; all if not said)."""
+    for kind in (kernels if kernels is not None else NVME_KERNELS):
+        feature, gate = NVME_KERNELS[kind]
+        subprocess.run(["cargo", "build", "-q", "-p", "kernel", "--target", X86_TARGET,
+                        "--features", feature, "--target-dir", nvme_target(kind)], cwd=ROOT, check=True,
+                       env=dict(os.environ, **gate))
     subprocess.run(["cargo", "build", "-q", "-p", "kernel", "--target", X86_TARGET,
                     "--features", "block", "--target-dir", BLOCK_TARGET], cwd=ROOT, check=True)
+    subprocess.run(["cargo", "build", "-q", "-p", "nacre-fs", "--bin", "nacre-fs"], cwd=ROOT, check=True)
 
 
 def in_shell_target(kernel):
@@ -540,6 +719,9 @@ def machines():
             dma="confined", note="VT-d that caches entries that are not present"),
         x86("x86-usb-q35-1-iommu", 1, devices=("intel-iommu,intremap=on", EDU), dma="confined",
             note="VT-d, one core"),
+        dict(x86("x86-usb-q35-4-iommu-rootport", 4, devices=("intel-iommu,intremap=on",) + EDU_BEHIND_PORT,
+                 dma="confined", note="VT-d: the test device behind a root port is confined"),
+             edu=EDU_BEHIND_PORT_ADDRESS),
         x86("x86-usb-q35-4-edu", 4, devices=(EDU,), dma="refused",
             note="no IOMMU and no boot option: the test device is not handed out"),
         x86("x86-usb-q35-4-edu-trusted", 4, devices=(EDU,), dma="trusted",
@@ -604,29 +786,948 @@ def block_machine():
     return dict(machine, command=command, variants=False, block=True)
 
 
-def check_block(text):
-    problems = []
+def net_machine(service=False):
+    """`q35` with VT-d and one modern virtio-net NIC on QEMU's user network,
+    with a packet capture of everything it sends and receives
+    (docs/design-network.md 8.3). `romfile=` keeps iPXE's option ROM off it.
+    The kernel embeds `vnet` alone, or with `service` the driver, the `net`
+    service and its test client (stage N3)."""
+    machine = x86(
+        "x86-net-service-q35" if service else "x86-virtio-net-q35",
+        1,
+        # The service keys its stack from a seeded generator and refuses to
+        # start without one: a CPU with RDSEED seeds it.
+        cpu="max" if service else None,
+        entropy=("seed", "generator") if service else X86_ENTROPY,
+        devices=(
+            "intel-iommu,intremap=on",
+            f"virtio-net-pci,netdev=n0,addr=0x12,disable-legacy=on,iommu_platform=on,romfile=,mac={NET_MAC}",
+        ),
+        note="one virtio-net-pci NIC on slirp, confined" + (", the net service" if service else ""),
+    )
+    command = []
+    args = machine["command"]
+    skip = False
+    for i, arg in enumerate(args):
+        if skip:
+            skip = False
+            continue
+        if arg == "-net" and args[i + 1] == "none":
+            skip = True
+            continue
+        if arg == f"if=none,id=stick,format=raw,snapshot=on,file={STICK}":
+            arg = f"if=none,id=stick,format=raw,snapshot=on,file={net_file(STICK, service)}"
+        if arg == "-device" and args[i + 1].startswith("virtio-net-pci"):
+            command += ["-netdev", "user,id=n0",
+                        "-object", f"filter-dump,id=d0,netdev=n0,file={PCAP}"]
+        command.append(arg)
+    return dict(machine, command=command, variants=False, net=True, service=service)
+
+
+def read_pcap(path):
+    """The frames of a classic pcap file of Ethernet (link type 1), in order.
+    QEMU's `filter-dump` writes these."""
+    with open(path, "rb") as f:
+        data = f.read()
+    if len(data) < 24:
+        return None
+    magic = struct.unpack_from("<I", data)[0]
+    order = "<" if magic in (0xa1b2c3d4, 0xa1b23c4d) else ">" if magic in (0xd4c3b2a1, 0x4d3cb2a1) else None
+    if order is None or struct.unpack_from(order + "I", data, 20)[0] != 1:
+        return None
+    frames, at = [], 24
+    while at + 16 <= len(data):
+        length = struct.unpack_from(order + "I", data, at + 8)[0]
+        frames.append(data[at + 16:at + 16 + length])
+        at += 16 + length
+    return frames
+
+
+def internet_checksum(data):
+    if len(data) % 2:
+        data += b"\0"
+    total = sum(struct.unpack(f"!{len(data) // 2}H", data))
+    while total >> 16:
+        total = (total & 0xffff) + (total >> 16)
+    return total
+
+
+def mac_bytes(text):
+    return bytes(int(part, 16) for part in text.split(":"))
+
+
+def parse_frame(frame):
+    """What the checks need of one frame, or a reason it is malformed:
+    (kind, details) with kind "arp", "icmp", "udp" or "other"."""
+    if len(frame) < 14:
+        return "bad", "shorter than an Ethernet header"
+    ethertype = struct.unpack_from("!H", frame, 12)[0]
+    payload = frame[14:]
+    if ethertype == 0x0806:
+        if len(payload) < 28 or payload[:8] not in (bytes.fromhex("0001080006040001"), bytes.fromhex("0001080006040002")):
+            return "bad", "malformed ARP"
+        return "arp", dict(op=payload[7], sha=payload[8:14], spa=payload[14:18], tpa=payload[24:28])
+    if ethertype != 0x0800:
+        return "other", dict(ethertype=ethertype)
+    if len(payload) < 20 or payload[0] >> 4 != 4:
+        return "bad", "malformed IPv4"
+    ihl = (payload[0] & 15) * 4
+    total = struct.unpack_from("!H", payload, 2)[0]
+    if ihl < 20 or total < ihl or total > len(payload) or internet_checksum(payload[:ihl]) != 0xffff:
+        return "bad", "IPv4 header length or checksum wrong"
+    proto, src, dst, body = payload[9], payload[12:16], payload[16:20], payload[ihl:total]
+    if proto == 1:
+        if len(body) < 8 or internet_checksum(body) != 0xffff:
+            return "bad", "ICMP checksum wrong"
+        return "icmp", dict(src=src, dst=dst, type=body[0])
+    if proto == 17:
+        if len(body) < 8 or struct.unpack_from("!H", body, 4)[0] != len(body):
+            return "bad", "UDP length wrong"
+        if struct.unpack_from("!H", body, 6)[0]:
+            pseudo = src + dst + struct.pack("!BBH", 0, 17, len(body))
+            if internet_checksum(pseudo + body) != 0xffff:
+                return "bad", "UDP checksum wrong"
+        sport, dport = struct.unpack_from("!HH", body)
+        return "udp", dict(src=src, dst=dst, sport=sport, dport=dport, data=body[8:])
+    return "other", dict(proto=proto, src=src, dst=dst)
+
+
+def check_pcap(frames, service=False):
+    """From outside the guest (docs/design-network.md 8.3): what left the
+    machine is well-formed, from our MAC and address, and only what `vnet`
+    sends; the exchanges the log claims are there. Returns problems and
+    notes."""
+    ours, slirp = mac_bytes(NET_MAC), mac_bytes(SLIRP_MAC)
+    guest, gateway = bytes([10, 0, 2, 15]), bytes([10, 0, 2, 2])
+    problems, notes, seen = [], [], set()
+    for n, frame in enumerate(frames):
+        kind, info = parse_frame(frame)
+        outgoing = frame[6:12] == ours
+        if kind == "bad":
+            problems.append(f"pcap frame {n} ({'out' if outgoing else 'in'}): {info}")
+            continue
+        if outgoing:
+            if kind == "arp" and info["sha"] == ours and info["spa"] == guest:
+                seen.add("arp request" if info["op"] == 1 and info["tpa"] == gateway else "arp reply out")
+            elif kind == "icmp" and info["src"] == guest and (not service or info["dst"] == gateway) \
+                    and info["type"] == 8:
+                # An echo request (type 8): not any ICMP that happens to leave.
+                seen.add("ping out")
+            elif kind == "udp" and info["src"] == guest and info["dst"] == gateway \
+                    and (info["sport"], info["dport"]) == (NET_SERVICE_PORT if service else NET_GUEST_PORT, NET_PORT) \
+                    and info["data"] == (NET_SERVICE_PAYLOAD if service else NET_PAYLOAD):
+                seen.add("udp out")
+            elif service and kind in ("udp", "icmp") and info.get("dst") not in (gateway,):
+                # The grants allow one host: nothing else may leave, not
+                # even a datagram the service was asked for and refused.
+                problems.append(f"pcap frame {n}: the service sent {kind} to {info.get('dst')}, outside every grant")
+            elif not seen and kind == "other" and info.get("ethertype") == 0x86dd:
+                # OVMF's IPv6 neighbour discovery, before vnet owns the NIC.
+                notes.append("the firmware sent IPv6 before the hand-over")
+            else:
+                problems.append(f"pcap frame {n}: our MAC sent something vnet does not send ({kind} {info}); "
+                                "the firmware may have used the NIC")
+        elif frame[6:12] == slirp:
+            if kind == "arp" and info["op"] == 2 and info["spa"] == gateway and frame[:6] == ours:
+                seen.add("arp reply in")
+            elif kind == "icmp" and info["type"] == 0 and info["src"] == gateway:
+                seen.add("ping answered")
+            elif kind == "udp" and info["src"] == gateway and info["sport"] == NET_PORT:
+                seen.add("udp in")
+    for want in ("arp request", "arp reply in", "udp out", "udp in") + (("ping out",) if service else ()):
+        if want not in seen:
+            problems.append(f"pcap: no {want}")
+    notes.append("slirp answered ICMP echo to 10.0.2.2" if "ping answered" in seen
+                 else "slirp did not answer ICMP echo to 10.0.2.2")
+    return problems, notes
+
+
+def slirp_present():
+    """Whether this QEMU has the user network (libslirp)."""
+    out = subprocess.run(["qemu-system-x86_64", "-netdev", "help"], capture_output=True, text=True)
+    return re.search(r"^user$", out.stdout, re.MULTILINE) is not None
+
+
+def run_net(machine, name, log, timeout):
+    """Boots the NIC machine with a UDP listener on the host's loopback,
+    which answers each datagram, and checks the log, the listener and the
+    packet capture."""
+    if not slirp_present():
+        return "", ["this QEMU has no user network (-netdev user, libslirp)"], []
+    pcap = os.path.join(OUT, name + ".pcap")
+    if os.path.exists(pcap):
+        os.remove(pcap)
+    listener = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        listener.bind(("127.0.0.1", NET_PORT))
+    except OSError as error:
+        return "", [f"could not listen on 127.0.0.1:{NET_PORT}: {error}"], []
+    listener.settimeout(0.2)
+    got, stop = [], threading.Event()
+
+    def serve():
+        while not stop.is_set():
+            try:
+                data, peer = listener.recvfrom(2048)
+            except socket.timeout:
+                continue
+            except OSError:
+                return
+            got.append((data, peer))
+            listener.sendto(b"host saw: " + data, peer)
+
+    server = threading.Thread(target=serve, daemon=True)
+    server.start()
+    try:
+        command = [arg.replace(PCAP, pcap) for arg in machine["command"]]
+        text = boot_once(command, log, timeout)
+    finally:
+        stop.set()
+        server.join()
+        listener.close()
+    service = machine.get("service", False)
+    if service:
+        return finish_service(machine, text, got, pcap)
+    problems = expect_lines(text, (
+        f"vnet: virtio-net CONFINED, MAC {NET_MAC}",
+        "vnet: the RX interrupt is the device's message",
+        f"vnet: ARP: 10.0.2.2 is at {SLIRP_MAC}",
+        "vnet: self-test: one reset on purpose",
+        f"vnet: UDP datagram sent to 10.0.2.2:{NET_PORT}",
+        f'vnet: the host answered the UDP datagram: "host saw: {NET_PAYLOAD.decode()}"',
+        "vnet: device reset at the end",
+        "vnet: stopped",
+        "root: vnet ended",
+    ))
+    counts = re.search(r"vnet: (\d+) frames received, (\d+) sent, (\d+) runts, (\d+) resets, "
+                       r"(\d+) message interrupts, (\d+) DMA faults", text)
+    if not counts:
+        problems.append("no vnet counts")
+    else:
+        received, sent, _, resets, interrupts, faults = map(int, counts.groups())
+        if resets != 1 or faults:
+            problems.append(f"{resets} resets and {faults} DMA faults, expected the one on purpose and none")
+        if not received or not sent or not interrupts:
+            problems.append("no frames, or no message interrupt, counted")
+    for bad in ("WRONG", "panic"):
+        if bad in text:
+            problems.append(f"saw '{bad}'")
+    if not any(data == NET_PAYLOAD and peer[0] == "127.0.0.1" for data, peer in got):
+        problems.append(f"the host's listener got no '{NET_PAYLOAD.decode()}' ({len(got)} datagrams)")
+    frames = read_pcap(pcap) if os.path.exists(pcap) else None
+    notes = []
+    if frames is None:
+        problems.append("no packet capture, or not Ethernet pcap")
+    else:
+        found, notes = check_pcap(frames, service)
+        problems += found
+    status = re.search(r"vnet: device status at the hand-over was (0x[0-9a-f]+)", text)
+    if status:
+        notes.append("OVMF left the NIC alone (status 0 at the hand-over)" if status.group(1) == "0x0"
+                     else f"the firmware left the NIC at status {status.group(1)}; vnet reset it")
+    return text, problems, notes
+
+
+def finish_service(machine, text, got, pcap):
+    """The log, the listener and the capture of the machine that boots the
+    `net` service and its test client (stage N3)."""
+    problems = expect_lines(text, (
+        f"vnet: virtio-net CONFINED, MAC {NET_MAC}",
+        "vnet: the stack is attached",
+        f"net: attached to vnet, MAC {NET_MAC}",
+        "net: 10.0.2.15 link up, gateway 10.0.2.2; serving",
+        "netcheck: derived a grant for 10.0.2.2 port 40815",
+        "netcheck: 5 attempts to widen the grant were refused",
+        f'netcheck: the host answered the UDP datagram: "host saw: {NET_SERVICE_PAYLOAD.decode()}"',
+        "netcheck: 8 requests outside the grant were refused",
+        "netcheck: two sessions exchanged datagrams over 10.0.2.15",
+        "netcheck: a grant with no sockets has one session and costs quota",
+        "netcheck: after REVOKE the grant's sockets, sessions, endpoints and the grant are gone",
+        "netcheck: the quota is back",
+        "netcheck: done",
+        "root: netcheck ended",
+        "root: net ended",
+        "vnet: the stack's memory is gone; device reset",
+        "root: vnet ended",
+    ))
+    if not any(data == NET_SERVICE_PAYLOAD and peer[0] == "127.0.0.1" for data, peer in got):
+        problems.append(f"the host's listener got no '{NET_SERVICE_PAYLOAD.decode()}' ({len(got)} datagrams)")
+    for bad in ("WRONG", "panic"):
+        if bad in text:
+            problems.append(f"saw '{bad}'")
+    frames = read_pcap(pcap) if os.path.exists(pcap) else None
+    notes = []
+    if frames is None:
+        problems.append("no packet capture, or not Ethernet pcap")
+    else:
+        found, notes = check_pcap(frames, True)
+        problems += found
+    return text, problems, notes
+
+
+def persist_machine():
+    """`block_machine` on a disk of its own that keeps what is written, booted
+    again and again (docs/design-files-on-disk.md section 6)."""
+    return dict(block_machine(), name="x86-virtio-blk-persist", persist=True,
+                note="one disk over several boots")
+
+
+def crash_machine():
+    """`block_machine` on a disk of its own, killed among durable writes and
+    booted again (docs/design-files-on-disk.md section 6.1)."""
+    return dict(block_machine(), name="x86-virtio-blk-crash", crash=True,
+                note="SIGKILL among durable commits")
+
+
+def nvme_machine(name, note, write=True, serial=NVME_SERIAL, low=True, behind=(), kernel="write", **kind):
+    """`q35` with VT-d and one NVMe drive on the root bus, or as `behind` puts
+    it. The kernel is the read-only build, or the one with the matrix's write
+    gate."""
+    drive = f"nvme,serial={serial},drive=disk,addr=0x11"
+    machine = x86(
+        name,
+        1,
+        devices=("intel-iommu,intremap=on",) + (behind or (drive,)),
+        note=note,
+    )
+    kernel = kernel if write else "readonly"
+    stick = nvme_file(STICK, kernel) if write else block_file(STICK)
+    command = []
+    args = machine["command"]
+    for i, arg in enumerate(args):
+        if arg == f"if=none,id=stick,format=raw,snapshot=on,file={STICK}":
+            arg = f"if=none,id=stick,format=raw,snapshot=on,file={stick}"
+        if arg == "-device" and args[i + 1].startswith("nvme,"):
+            command += ["-drive", f"if=none,id=disk,format=raw,snapshot=on,file={DISK}"]
+        command.append(arg)
+    # Without this OVMF puts the drive's 64-bit BAR above 4 GiB, where the
+    # kernel programs no message and the driver polls. Behind a PC's root port
+    # it is below (docs/design-nvme.md section 2.2).
+    if low:
+        command += ["-fw_cfg", "name=opt/ovmf/X-PciMmio64Mb,string=0"]
+    return dict(machine, command=command, variants=False, block=True, nvme=True, kernel=kernel, **kind)
+
+
+def nvme_machines():
+    return [
+        nvme_machine("x86-nvme-q35", "NVMe, write build, gate = the pool partition"),
+        nvme_machine("x86-nvme-readonly", "NVMe, read-only build, a Windows-like disk, not a byte changed",
+                     write=False, untouched="READ-ONLY: this build has no write gate"),
+        nvme_machine("x86-nvme-other-drive", "NVMe, write build, a drive the gate does not name",
+                     serial="NACRE-QEMU-0002",
+                     untouched="nvme: its serial number is not the one this build names", refused=True),
+        nvme_machine("x86-nvme-persist", "one NVMe disk over several boots", persist=True),
+        nvme_machine("x86-nvme-crash", "SIGKILL among durable commits, NVMe, polled", low=False,
+                     crash=True),
+        # docs/design-nvme.md K1, K2: the drive behind a root port, as on a
+        # PC, which OVMF gives a BAR below 4 GiB; beside it, endpoints whose
+        # group the rule cannot prove theirs alone.
+        nvme_machine("x86-nvme-rootport", "NVMe behind a root port, confined; shared groups refused",
+                     low=False, behind=NVME_ROOTPORT, expect=NVME_ROOTPORT_LINES),
+        # The owner's laptop's disk, in size and layout, sparse, with the
+        # gate of its window: the files test, then kills among durable
+        # commits, with every byte outside the window checked after each boot.
+        nvme_machine("x86-nvme-laptop", "a disk laid out like the laptop's, its window the gate, kills",
+                     kernel="laptop", layout=LAPTOP, crash=True),
+        # The same disk, with a Nacre partition of 32 MiB full of old data and
+        # the zeroing stick: it zeroes the window and nothing else.
+        nvme_machine("x86-nvme-zero", "the zeroing stick on a laptop-like disk",
+                     kernel="zero", layout=ZERO, runner=run_zero),
+        # The gate and the partition table disagree by one block.
+        nvme_machine("x86-nvme-offbyone", "write build, a partition table one block off the gate: read-only",
+                     runner=run_offbyone),
+    ]
+
+
+# Bus 1: two functions of one device behind a root port alone in its device.
+# Buses 2 and 3: a root port that is one of two functions of its device. Bus 4:
+# the drive, behind a root port alone in its device whose slot is not
+# hot-plug capable. Bus 5: an endpoint behind a port of the drive's shape
+# whose slot is (QEMU's default). Firmware numbers the buses in the order of
+# the ports' addresses.
+NVME_ROOTPORT = (
+    "pcie-root-port,id=rp1,chassis=1,addr=0x1b.0",
+    "edu,bus=rp1,addr=0x0.0,multifunction=on",
+    "edu,bus=rp1,addr=0x0.1",
+    "pcie-root-port,id=rp2,chassis=2,addr=0x1c.0,multifunction=on",
+    "pcie-root-port,id=rp3,chassis=3,addr=0x1c.1",
+    "edu,bus=rp3",
+    "pcie-root-port,id=rp4,chassis=4,addr=0x1d.0,hotplug=off",
+    f"nvme,serial={NVME_SERIAL},drive=disk,bus=rp4",
+    "pcie-root-port,id=rp5,chassis=5,addr=0x1e.0",
+    "edu,bus=rp5",
+)
+NVME_ROOTPORT_LINES = (
+    "pci 0000:01:00.0: behind a bridge: not handed out (reason 10)",
+    "pci 0000:01:00.1: behind a bridge: not handed out (reason 10)",
+    "pci 0000:03:00.0: behind a bridge: not handed out (reason 9)",
+    "pci 0000:04:00.0: behind a bridge: may be handed out",
+    "pci 0000:05:00.0: behind a bridge: not handed out (reason 12)",
+    "[kernel] pci 0000:04:00.0: handed out, confined",
+)
+
+
+def outside_gate(disk, layout=SMALL):
+    """Every byte of the disk image outside the gate's window: the bytes
+    themselves on the small disk, a digest of its nonzero blocks on a sparse
+    one."""
+    if layout.huge:
+        return content_digest(disk, (layout.first, layout.count))
+    with open(disk, "rb") as f:
+        data = f.read()
+    return data[:layout.first * 512], data[(layout.first + layout.count) * 512:]
+
+
+def content_digest(path, skip=None):
+    """A digest of the nonzero 512-byte blocks of a sparse file, each with its
+    block number, leaving out the `skip` (first, count) blocks: what the file
+    holds, and not how the file system keeps it. The holes are not read."""
+    digest = hashlib.sha256()
+    window = (skip[0] * 512, (skip[0] + skip[1]) * 512) if skip else (0, 0)
+    fd = os.open(path, os.O_RDONLY)
+    try:
+        if os.fstat(fd).st_blocks * 512 > 512 << 20:
+            raise RuntimeError(f"{path} is not a sparse file here: it takes {os.fstat(fd).st_blocks * 512} bytes")
+        at = 0
+        while True:
+            try:
+                start = os.lseek(fd, at, os.SEEK_DATA)
+            except OSError:
+                break
+            end = os.lseek(fd, start, os.SEEK_HOLE)
+            for a, b in ((start, min(end, window[0])), (max(start, window[1]), end)):
+                for piece in range(a - a % 512, b, 1 << 20):
+                    chunk = os.pread(fd, min(1 << 20, b - piece), piece)
+                    for i in range(0, len(chunk), 512):
+                        block = chunk[i:i + 512]
+                        if block.count(0) != len(block):
+                            digest.update(struct.pack("<Q", (piece + i) // 512) + block)
+            at = end
+    finally:
+        os.close(fd)
+    return digest.digest()
+
+
+def make_disk(path, layout=SMALL, window=None, fill=None, partition=None):
+    """The test disk of `layout` at `path`. The sparse ones are laid out like
+    the owner's laptop's: an EFI system partition, the reserved partition, C:,
+    the Nacre partition (`partition`: first and last block, or the layout's
+    window), the recovery partition, the backup table, with bytes in the gaps
+    and at the ends of each so that a stray write shows. `fill`: bytes the
+    window starts with (random old data, as Windows left it, when it is
+    `"old"`)."""
+    if not layout.huge:
+        with open(path, "wb") as f:
+            f.write(virtio_gpt())
+        return
+    rng = random.Random(7)
+    first, count = layout.first, layout.count
+    last = first + count - 1 if partition is None else partition[1]
+    first = first if partition is None else partition[0]
+    parts = [
+        (ESP_TYPE, 2048, 534527, "EFI system partition", 1 << 63),
+        (uuid.UUID("e3c9e316-0b5c-4db8-817d-f92df00215ae"), 534528, 567295, "Microsoft reserved", 1 << 63),
+        (BASIC_DATA_TYPE, 567296, 1955739647, "Basic data", 0),
+        (NACRE_TYPE, first, last, "nacre", 0),
+        (uuid.UUID("de94bba4-06d1-4d40-a16a-bfd50179d6ac"), 1997682688, 2000408575, "Windows RE", 1 << 63 | 1),
+    ]
+    with open(path, "wb") as f:
+        f.truncate(layout.sectors * 512)
+
+        def put(lba, data):
+            f.seek(lba * 512)
+            f.write(data)
+
+        for at, data in gpt_blocks(layout.sectors, [(k, bytes([0x30 + i]) * 16, a, b, attr, name)
+                                                     for i, (k, a, b, name, attr) in enumerate(parts)]):
+            f.seek(at)
+            f.write(data)
+        put(2048, fat_esp(b"windows-boot"))
+        # Bytes in the gaps and at both ends of what Windows owns.
+        for lba, blocks in ((100, 16), (2048 + 300, 8), (534528, 8), (567296, 2048), (567296 + 99_999, 4),
+                            (1955739647 - 2047, 2048), (1997682688, 2048), (1997682688 + 9_999, 4),
+                            (2000408576 - 2048, 2048), (2000408600, 8)):
+            put(lba, rng.randbytes(blocks * 512))
+        if fill == "old":
+            for lba in range(first, first + count, 2048):
+                put(lba, rng.randbytes(min(2048, first + count - lba) * 512))
+        elif fill:
+            put(first, fill)
+
+
+def window_bytes(path, layout):
+    with open(path, "rb") as f:
+        f.seek(layout.first * 512)
+        return f.read(layout.count * 512)
+
+
+def nvme_lines(window, layout=SMALL):
+    """What the driver says of the matrix's drive."""
+    return (
+        "nvme: the completion interrupt is the device's message",
+        "nvme: serving",
+        "store: the EFI partition is handed out read-only",
+        "bound: a client could not derive the shutdown badge, and its shutdown was refused",
+        "bound: seven writes outside what may be written were refused",
+        "[kernel] root exited",
+        "all programs done, kernel still running",
+    ) + ((f"nvme: write gate: serial {NVME_SERIAL}, namespace 1, {layout.count} blocks of 512 bytes "
+          f"from LBA {layout.first}",
+          f"nvme: nacre-gate: serial={NVME_SERIAL} nsid=1 block=512 first={layout.first} count={layout.count};",
+          "nvme: partition table: both GPTs agree, and the one Nacre partition is the window",
+          "nvme: driver build: write (a Write command exists in this build)",
+          "nvme: DMA mark: confined, interrupts remapped",
+          # The last thing: flushed and shut down, so that power may go.
+          "nvme: shut down: flushed, and the drive reports shutdown complete: safe to power off",
+          ) if window else ())
+
+
+def run_untouched(machine, name, log, timeout):
+    """Boots a driver that may write nothing on a Windows-like disk that would
+    keep any write, and compares every byte."""
+    disk = os.path.join(OUT, name + "-disk.img")
+    before = bytes(windows_gpt())
+    with open(disk, "wb") as f:
+        f.write(before)
+    text = boot_once(on_disk(machine, disk), log, timeout)
+    serial = "NACRE-QEMU-0002" if "other-drive" in machine["name"] else NVME_SERIAL
+    if machine.get("refused"):
+        # A write build on a drive it does not name: the driver stops after
+        # Identify, serves nothing, makes no queue, and not a byte changes.
+        problems = expect_lines(text.replace("store: WRONG, virtio-blk info failed", "")
+                                .replace("root: WRONG, storage manager did not finish partition discovery", ""), (
+            "nvme: the completion interrupt is the device's message",
+            machine["untouched"],
+            "[kernel] nvme exited",
+            "all programs done, kernel still running",
+        ))
+        # With no disk the programs behind it say so, and nothing else is wrong.
+        problems += [f"missing '{line}'" for line in (
+            "store: WRONG, virtio-blk info failed",
+            "root: WRONG, storage manager did not finish partition discovery",
+        ) if line not in text]
+        for line in ("nvme: serving", "nvme: serial ", "nvme: write gate"):
+            if line in text:
+                problems.append(f"saw '{line}'")
+        problems += check_memory(text, machine["ram"])
+        with open(disk, "rb") as f:
+            changed = f.read() != before
+        if changed:
+            problems.append("THE DISK CHANGED")
+        else:
+            os.remove(disk)
+        return text, problems
+    problems = expect_lines(text, nvme_lines(False) + (
+        machine["untouched"],
+        f"nvme: serial {serial}, model QEMU NVMe Ctrl, namespace 1: {len(before) // 512} blocks of 512 bytes",
+        "store: partition 1: LBA 34 to 161, EFI system partition",
+        "store: partition 2: LBA 162 to 193, Microsoft reserved",
+        f"store: partition 3: LBA 194 to {POOL_FIRST - 1}, Basic data",
+        f"store: partition 4: LBA {POOL_FIRST} to {POOL_FIRST + POOL_SECTORS - 1}, nacre",
+        "store: serving 2 partitions",
+        "files: refusing the data partition: it takes no writes, and holds no pool",
+        "files: the service serves nothing from this disk",
+        # The second start, on the driver's own range.
+        "files: a block past the data partition was refused",
+    ))
+    if "esp: " in text:
+        problems.append("the EFI updater ran")
+    problems += check_memory(text, machine["ram"])
+    with open(disk, "rb") as f:
+        after = f.read()
+    if after != before:
+        first = next((i for i, (a, b) in enumerate(zip(before, after)) if a != b), min(len(before), len(after)))
+        problems.append(f"THE DISK CHANGED, first at byte {first}")
+    else:
+        os.remove(disk)
+    return text, problems
+
+
+def run_offbyone(machine, name, log, timeout):
+    """The write build on a disk whose Nacre partition is off the window the
+    gate names at its end: the driver withdraws its gate and serves read-only,
+    and not a byte of the disk changes. One block short or long is also a
+    partition the pool cannot use (not a whole number of its 4 KiB blocks), so
+    what the programs behind the driver make of that is not judged, only what
+    the driver does; one pool block (8) short is judged whole."""
+    disk = os.path.join(OUT, name + "-disk.img")
+    command = on_disk(machine, disk)
+    recovery = POOL_FIRST + POOL_SECTORS
+    texts, problems = [], []
+    driver = (
+        "nvme: WRITE GATE WITHDRAWN: the Nacre partition is not the window this build names",
+        "nvme: READ-ONLY: the write gate was withdrawn",
+        "nvme: serving",
+    )
+    for step, nacre, after, whole in (
+            ("a partition one block short", (POOL_FIRST, recovery - 2), recovery, False),
+            ("a partition one block long", (POOL_FIRST, recovery), recovery + 1, False),
+            ("a partition one pool block short", (POOL_FIRST, recovery - 9), recovery, True)):
+        before = bytes(windows_gpt(nacre, after))
+        with open(disk, "wb") as f:
+            f.write(before)
+        text = boot_once(command, log, timeout)
+        texts.append(f"===== {step} =====\n{text}")
+        if whole:
+            found = expect_lines(text, driver + (
+                "store: serving 2 partitions",
+                "store: the EFI partition is handed out read-only",
+                "files: refusing the data partition: it takes no writes, and holds no pool",
+                "files: the service serves nothing from this disk",
+                "files: a block past the data partition was refused",
+                "bound: seven writes outside what may be written were refused",
+                "[kernel] root exited",
+                "all programs done, kernel still running",
+            ))
+        else:
+            found = [f"missing '{line}'" for line in driver if line not in text]
+            if re.search(r"kernel panic|unrecoverable fault", text):
+                found.append("saw a panic")
+        for line in ("nvme: write gate:", "files: formatted", "files: boot ", "esp: ", "nvme: partition table"):
+            if line in text:
+                found.append(f"saw '{line}'")
+        with open(disk, "rb") as f:
+            if f.read() != before:
+                found.append("THE DISK CHANGED")
+        problems.extend(f"{step}: {p}" for p in found)
+    os.remove(disk)
+    return "".join(texts), problems
+
+
+def run_zero(machine, name, log, timeout):
+    """The zeroing stick on the laptop-sized disk with a window of 32 MiB of
+    old data: it zeroes the window and nothing else, again if run again, and
+    does nothing when the window holds a Pearl label at either end or the
+    partition table is one block off the window."""
+    layout = machine["layout"]
+    disk = os.path.join(OUT, name + "-disk.img")
+    command = on_disk(machine, disk)
+    texts, problems = [], []
+    window = (layout.first, layout.first + layout.count - 1)
+    magic = b"NacreFS\0"
+
+    def boot(step, expect, fill="old", partition=None, label_at=None, zeroed=False):
+        make_disk(disk, layout, fill=fill, partition=partition)
+        if label_at is not None:
+            with open(disk, "r+b") as f:
+                f.seek((layout.first + label_at) * 512)
+                f.write(magic)
+        before = content_digest(disk)
+        outside = content_digest(disk, (layout.first, layout.count))
+        text = boot_once(command, log, timeout)
+        texts.append(f"===== {step} =====\n{text}")
+        found = expect_lines(text, expect)
+        # It serves nobody and starts no other program; and it is complete
+        # only where it zeroed.
+        for line in ("nvme: serving", "store: ", "files: ", "bound: ", "esp: ") + (
+                () if zeroed else ("nvz: complete", "nvz: zeroed")):
+            if line in text:
+                found.append(f"saw '{line}'")
+        if zeroed:
+            if window_bytes(disk, layout).count(0) != layout.count * 512:
+                found.append("THE WINDOW IS NOT ZERO")
+            if content_digest(disk, (layout.first, layout.count)) != outside:
+                found.append("THE DISK CHANGED outside the window")
+        elif content_digest(disk) != before:
+            found.append("THE DISK CHANGED")
+        problems.extend(f"{step}: {p}" for p in found + check_memory(text, machine["ram"]))
+        return text
+
+    zeroing = (
+        "nvz: driver build: zero (a Write command exists in this build; it zeroes the window once and serves nothing)",
+        f"nvz: nacre-gate: serial={NVME_SERIAL} nsid=1 block=512 first={layout.first} count={layout.count};",
+        f"nvz: window: {layout.count} blocks of 512 bytes from LBA {layout.first} (32 MiB)",
+        "nvz: partition table: both GPTs agree, and the one Nacre partition is the window",
+        "nvz: no Pearl label at either end of the window",
+        f"nvz: zeroed {layout.count} of {layout.count} blocks",
+        f"nvz: verified {layout.count} of {layout.count} blocks",
+        "nvz: flushed, and every block of the window read back as zero",
+        "nvz: complete",
+        "nvz: the drive reports shutdown complete: safe to power off",
+        "nvz: end",
+        "[kernel] root exited",
+        "all programs done, kernel still running",
+    )
+    boot("old data", zeroing, zeroed=True)
+    # Run again over what is now zero: the same, since nothing is kept.
+    again = content_digest(disk)
+    text = boot_once(command, log, timeout)
+    texts.append(f"===== the same stick again =====\n{text}")
+    found = expect_lines(text, zeroing)
+    if content_digest(disk) != again:
+        found.append("THE DISK CHANGED the second time")
+    problems.extend(f"again: {p}" for p in found)
+    refused = lambda why: (  # noqa: E731
+        why, "nvz: end", "[kernel] root exited", "all programs done, kernel still running",
+        "nvz: the drive reports shutdown complete: safe to power off")
+    boot("a label at the start of the window", refused("nvz: STOPPED: the window holds a formatted pool; nothing was written"),
+         label_at=0)
+    boot("a label at the end of the window", refused("nvz: STOPPED: the window holds a formatted pool; nothing was written"),
+         label_at=layout.count - 8)
+    boot("a partition table one block short",
+         refused("nvz: the partition table does not say this is the window: the Nacre partition is not the window this build names"),
+         partition=(window[0], window[1] - 1))
+    boot("a partition table one block late",
+         refused("nvz: the partition table does not say this is the window: the Nacre partition is not the window this build names"),
+         partition=(window[0] + 1, window[1]))
+    os.remove(disk)
+    return "".join(texts), problems
+
+
+def read_only_boot_of_pool(disk, log, timeout):
+    """The read-only build on a disk that holds a pool: it is opened and not a
+    byte of the disk changes. The test client's writes fail, as they must."""
+    machine = nvme_machine("x86-nvme-readonly", "", write=False)
+    with open(disk, "rb") as f:
+        before = f.read()
+    text = boot_once(on_disk(machine, disk), log, timeout)
+    problems = [f"missing '{line}'" for line in (
+        "nvme: READ-ONLY: this build has no write gate",
+        "files: opened a pool of",
+        "bound: a client could not derive the shutdown badge, and its shutdown was refused",
+        "bound: seven writes outside what may be written were refused",
+        "all programs done, kernel still running",
+    ) if line not in text]
     if PANIC.search(text):
         problems.append(f"saw '{PANIC.search(text).group(0)}'")
-    for line in (
+    with open(disk, "rb") as f:
+        if f.read() != before:
+            problems.append("THE DISK CHANGED")
+    return text, problems
+
+
+def check_block(text, boot=1, nvme=False, layout=SMALL):
+    """One boot of the machine with a disk, the `boot`th of its pool."""
+    opened = "serving" if boot == 1 else "opened"
+    size = layout.kib
+    driver = nvme_lines(True, layout) if nvme else (
         "block: serving",
         "block: the queue interrupt is the device's message",
-        "store: serving 2 partitions",
         "esp: the boot file is unchanged and the other copy is installed",
-        "files: serving a pool of 1024 KiB on the data partition",
-        "files: wrote nacre on the data partition",
+    )
+    problems = expect_lines(text, driver + (
+        "store: serving 2 partitions",
+        f"files: {opened} a pool of {size} KiB on the data partition,",
+        f"files: boot {boot} of this pool",
+        "files: churn found " + ("none" if boot == 1 else f"{(boot - 1) * CHURN}"),
+        f"files: durable {boot * CHURN}",
         "files: a block past the data partition was refused",
-        "files: opened a pool of 1024 KiB on the data partition through the driver",
-        "files: read nacre back from the data partition",
+        f"files: opened a pool of {size} KiB on the data partition through the driver",
+        f"files: read boot {boot} back from the data partition",
         "bound: read the EFI boot sector after store was gone; a block past the partition was refused, and so was a range from elsewhere",
         "[kernel] root exited",
         "all programs done, kernel still running",
-    ):
-        if line not in text:
-            problems.append(f"missing '{line}'")
+    ))
+    if nvme and "esp: " in text:
+        problems.append("the EFI updater ran")
+    if ("files: formatted a blank partition" in text) != (boot == 1):
+        problems.append("formatted a pool that was there" if boot > 1 else "did not format the blank partition")
+    return problems
+
+
+def durable(text):
+    """The highest commit the client was answered for, as far as the log has
+    whole lines; 0 for none."""
+    return max((int(k) for k in re.findall(r"^files: durable (\d+)\n", text, re.MULTILINE)), default=0)
+
+
+def run_crash(machine, name, log, timeout):
+    """Boots `crash_machine`'s disk, kills QEMU once the client has been
+    answered for a commit drawn from the seed, and boots it again: everything
+    answered for must be there, and the pool must check clean on the host, both
+    as the kill left it and after. `machine["kills"]` times."""
+    disk = os.path.join(OUT, name + "-disk.img")
+    command = on_disk(machine, disk)
+    rng = random.Random(machine["seed"])
+    texts, problems = [], []
+    layout = machine.get("layout", SMALL)
+    make_disk(disk, layout)
+    outside = outside_gate(disk, layout)
+    answered = 0
+    for n in range(1, machine["kills"] + 2):
+        last = n > machine["kills"]
+        step = f"boot {n}"
+        found = None
+        if last:
+            text = boot_once(command, log, timeout)
+        else:
+            text, found = boot_and_kill(command, log, timeout, rng)
+        texts.append(f"===== {step}, seed {machine['seed']} =====\n{text}")
+        wrong = expect_lines(text, [f"files: boot {n} of this pool"])
+        if machine.get("nvme") and outside_gate(disk, layout) != outside:
+            wrong.append("THE DISK CHANGED outside the gate")
+        line = re.search(r"^files: churn found (\d+|none)$", text, re.MULTILINE)
+        if not line:
+            wrong.append("missing 'files: churn found'")
+        else:
+            held = 0 if line.group(1) == "none" else int(line.group(1))
+            if held < answered:
+                wrong.append(f"LOST: the pool holds commit {held} and the client was answered for {answered}")
+            answered = max(durable(text), held)
+            if not last and answered >= held + CHURN:
+                wrong.append("the churn had ended: the kill was not among the writes")
+        if found:
+            wrong.append(found)
+        if last:
+            wrong += check_memory(text, machine["ram"]) + expect_lines(text, ["all programs done"])
+        # A 20 GiB pool is not copied out to be checked on the host.
+        wrong += [] if layout.huge else host_check(disk, n)
+        problems.extend(f"{step}: {p}" for p in wrong)
+        if wrong:
+            break
+    else:
+        os.remove(disk)
+    return "".join(texts), problems
+
+
+def boot_and_kill(command, log, timeout, rng):
+    """Boots `command`, waits for a number of durable commits drawn from `rng`,
+    waits a few milliseconds more and sends SIGKILL."""
+    wait = rng.randrange(1, CHURN * 3 // 4)
+    pause = rng.random() / 50
+    start = time.monotonic()
+    problem = None
+    with open(log, "wb") as out:
+        process = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.STDOUT)
+        try:
+            first = None
+            while True:
+                time.sleep(0.005)
+                text = log_text(log)
+                if first is None:
+                    line = re.search(r"^files: churn found (\d+|none)\n", text, re.MULTILINE)
+                    if line:
+                        first = 0 if line.group(1) == "none" else int(line.group(1))
+                if first is not None and durable(text) >= first + wait:
+                    time.sleep(pause)
+                    break
+                if time.monotonic() - start >= timeout or process.poll() is not None \
+                        or "all programs done" in text or PANIC.search(text):
+                    problem = "never reached the commit to be killed at"
+                    break
+        finally:
+            process.kill()
+            process.wait()
+    return log_text(log), problem
+
+
+def check_refused(text, why, nvme=False):
+    """A boot of a disk whose data partition must be left as it is."""
+    updated = "nvme: serving" if nvme else "esp: the boot file is unchanged and the other copy is installed"
+    problems = expect_lines(text, (
+        why,
+        "files: refusing the data partition",
+        "files: the service serves nothing from this disk",
+        updated,
+        "[kernel] root exited",
+        "all programs done, kernel still running",
+    ))
+    if "files: formatted" in text or "files: boot " in text:
+        problems.append("the refused partition was used")
+    return problems
+
+
+def expect_lines(text, lines):
+    problems = []
+    if PANIC.search(text):
+        problems.append(f"saw '{PANIC.search(text).group(0)}'")
+    problems += [f"missing '{line}'" for line in lines if line not in text]
     if "WRONG" in text:
         problems.append("saw 'WRONG'")
     return problems
+
+
+def pool_partition(disk):
+    with open(disk, "rb") as f:
+        f.seek(POOL_FIRST * 512)
+        return f.read(POOL_SECTORS * 512)
+
+
+def write_pool_partition(disk, data):
+    assert len(data) <= POOL_SECTORS * 512
+    with open(disk, "r+b") as f:
+        f.seek(POOL_FIRST * 512)
+        f.write(data.ljust(POOL_SECTORS * 512, b"\0"))
+
+
+def host_check(disk, boot=None):
+    """`nacre-fs check` on the pool partition of `disk`, on the host: an oracle
+    that does not share the boot's way to the disk. With `boot`, the pool's
+    boot counter must be that."""
+    image = disk + ".pool"
+    with open(image, "wb") as f:
+        f.write(pool_partition(disk))
+    problems = []
+    checked = subprocess.run([NACRE_FS, "check", image], capture_output=True, text=True)
+    if checked.returncode != 0:
+        problems.append("nacre-fs check: " + (checked.stdout + checked.stderr).strip().replace("\n", "; "))
+    if boot is not None:
+        cat = subprocess.run([NACRE_FS, "cat", image, "boots"], capture_output=True)
+        if cat.returncode != 0 or cat.stdout != struct.pack("<Q", boot):
+            problems.append(f"nacre-fs reads a boot counter of {cat.stdout!r}, not {boot}")
+    os.remove(image)
+    return problems
+
+
+def on_disk(machine, disk):
+    """`machine`'s command with its test disk at `disk`, which keeps writes."""
+    command = [a.replace(f"snapshot=on,file={DISK}", f"file={disk}") for a in machine["command"]]
+    assert command != machine["command"]
+    return command
+
+
+def run_persist(machine, name, log, timeout):
+    """The boots of `persist_machine`, on one scratch disk. Answers the text of
+    every boot and what was wrong."""
+    disk = os.path.join(OUT, name + "-disk.img")
+    command = on_disk(machine, disk)
+    texts, problems = [], []
+
+    nvme = machine.get("nvme", False)
+
+    def boot(step):
+        outside = outside_gate(disk) if nvme else None
+        text = boot_once(command, log, timeout)
+        texts.append(f"===== {step} =====\n{text}")
+        if nvme and outside_gate(disk) != outside:
+            note(step, ["THE DISK CHANGED outside the gate"])
+        return text
+
+    def note(step, found):
+        problems.extend(f"{step}: {p}" for p in found)
+
+    with open(disk, "wb") as f:
+        f.write(virtio_gpt())
+    for n in (1, 2):
+        step = f"boot {n}"
+        text = boot(step)
+        note(step, check_block(text, n, nvme) + check_memory(text, machine["ram"]))
+        note(step, host_check(disk, n))
+    if nvme:
+        step = "a read-only boot of the pool"
+        text, found = read_only_boot_of_pool(disk, log, timeout)
+        texts.append(f"===== {step} =====\n{text}")
+        note(step, found)
+    # What is not ours stays as it is, byte for byte.
+    foreign = (
+        ("a FAT volume", fat_esp(b"not ours")),
+        ("random bytes", random.Random(1).randbytes(POOL_SECTORS * 512)),
+    )
+    for step, data in foreign:
+        write_pool_partition(disk, data)
+        before = pool_partition(disk)
+        note(step, check_refused(boot(step), "a label block holds something that is not a Nacre label", nvme))
+        if pool_partition(disk) != before:
+            note(step, ["the partition was written"])
+    # A blank partition of another type is not offered to anyone.
+    with open(disk, "wb") as f:
+        f.write(virtio_gpt(pool_type=BASIC_DATA_TYPE))
+    step = "a blank partition of another type"
+    note(step, check_refused(boot(step), "store: the disk has no partition of the Nacre pool type", nvme))
+    if pool_partition(disk).count(0) != POOL_SECTORS * 512:
+        note(step, ["the partition was written"])
+    os.remove(disk)
+    return "".join(texts), problems
 
 
 def scale_machines():
@@ -747,7 +1848,7 @@ class Monitor:
         time.sleep(0.04)
 
     def screen(self):
-        """The console's lines and the kernel's, as text."""
+        """What `read_screen` makes of the screen now."""
         dump = self.path + ".ppm"
         self.command(f"screendump {dump}")
         with open(dump, "rb") as f:
@@ -757,43 +1858,54 @@ class Monitor:
 
 
 def load_font():
-    """The kernel's glyphs, as cells of 6 by 9 dots, to their characters."""
+    """The kernel's glyphs, as cells of 8 by 16 dots, to their characters."""
     with open(os.path.join(ROOT, "font", "src", "lib.rs")) as f:
         table = f.read().split("pub const FONT", 1)[1].split("\n];", 1)[0]
     glyphs = {}
     for number, row in enumerate(re.findall(r"\[(0x.*?)\], //", table)):
-        columns = [int(c, 16) for c in row.split(",")]
-        cell = tuple(sum(1 << x for x, bits in enumerate(columns) if y < 8 and bits >> y & 1)
-                     for y in range(9))
+        # Bit 7 is the leftmost dot there; bit x is column x here.
+        cell = tuple(int(f"{int(b, 16):08b}"[::-1], 2) for b in row.split(","))
         glyphs.setdefault(cell, chr(32 + number))
+    assert len(glyphs) == 95
     return glyphs
 
 
 def read_screen(picture):
-    """(console, kernel strip) of a PPM picture (docs/terminal.md): the text of
-    each, read with the font. A cell with the cursor on it is inverted."""
+    """(console, kernel strip, console inks, kernel inks) of a PPM picture
+    (docs/terminal.md): the text of each, read with the font, and the colours
+    (red, green, blue) its characters are drawn in. A cell is two colours, and
+    either may be the character's: the cursor and `inverse` swap them."""
     header = re.match(rb"P6\s+(\d+)\s+(\d+)\s+255\s", picture)
     width, height = int(header.group(1)), int(header.group(2))
     pixels = picture[header.end():]
     glyphs = load_font()
-    scale = min(max(width // 640, 2), 4)
-    cell_width, cell_height = 6 * scale, 9 * scale
+    scale = min(max(width // 960, 1), 4)
+    cell_width, cell_height = 8 * scale, 16 * scale
     strip = 4 + 5 * cell_height
 
-    def line(top):
+    def line(top, inks):
         text = ""
         for column in range(width // cell_width):
-            cell = []
-            for y in range(9):
+            dots = []
+            for y in range(16):
                 at = ((top + y * scale + scale // 2) * width + column * cell_width + scale // 2) * 3
-                cell.append(sum(1 << x for x in range(6) if pixels[at + x * scale * 3] > 127))
-            inverted = tuple(dots ^ 0x3f for dots in cell)
-            text += glyphs.get(tuple(cell)) or glyphs.get(inverted) or "?"
+                dots.append([bytes(pixels[at + x * scale * 3:at + x * scale * 3 + 3]) for x in range(8)])
+            first = dots[0][0]
+            cell = tuple(sum(1 << x for x in range(8) if row[x] != first) for row in dots)
+            other = next((c for row in dots for c in row if c != first), None)
+            if cell in glyphs:
+                character, ink = glyphs[cell], other
+            else:
+                character, ink = glyphs.get(tuple(d ^ 0xff for d in cell), "?"), first
+            if character != " " and ink:
+                inks.add(tuple(ink))
+            text += character
         return text.rstrip()
 
-    console = [line(row * cell_height) for row in range((height - strip) // cell_height)]
-    kernel = [line(height - strip + 4 + row * cell_height) for row in range(5)]
-    return "\n".join(console).rstrip(), "\n".join(kernel).rstrip()
+    inks, kernel_inks = set(), set()
+    console = [line(row * cell_height, inks) for row in range((height - strip) // cell_height)]
+    kernel = [line(height - strip + 4 + row * cell_height, kernel_inks) for row in range(5)]
+    return "\n".join(console).rstrip(), "\n".join(kernel).rstrip(), inks, kernel_inks
 
 
 # Typed at a PC with no serial port, each with what the screen then shows.
@@ -819,9 +1931,18 @@ SCREEN_SCRIPT = [
     ("help\r", []),
     ("help\r", []),
     ("help\r", []),
+    ("frobnicate\r", ["unknown command; try help"]),
     ("run demo\r", ["demo: type a line:"]),
     ("scrolled\r", ["demo: you typed: scrolled\n"]),
 ]
+
+# What must be drawn in these colours (the VGA ones, docs/terminal.md): the
+# prompt, an error, typed text, and the kernel's strip. Red and cyan differ
+# from themselves with red and blue swapped, so they show the pixel order.
+PROMPT_INK = (85, 255, 85)
+ERROR_INK = (255, 85, 85)
+TEXT_INK = (170, 170, 170)
+KERNEL_INK = (85, 255, 255)
 
 
 def screen_script(monitor, process, log, timeout):
@@ -834,7 +1955,7 @@ def screen_script(monitor, process, log, timeout):
         for name in typed if isinstance(typed, list) else []:
             monitor.key(name)
         while True:
-            console, kernel = monitor.screen()
+            console, kernel, inks, kernel_inks = monitor.screen()
             with open(log, "a") as f:
                 f.write(f"--- after {typed!r}\n{console}\n--- kernel\n{kernel}\n")
             if all(want in console + "\n" for want in expected):
@@ -847,7 +1968,7 @@ def screen_script(monitor, process, log, timeout):
     # The kernel's lines stay in its strip, and the console's above it. The
     # shell's prompt follows the program's end by a moment.
     for _ in range(50):
-        console, kernel = monitor.screen()
+        console, kernel, inks, kernel_inks = monitor.screen()
         if "[kernel] demo exited" in kernel and console.endswith("\n>"):
             break
         time.sleep(0.2)
@@ -857,6 +1978,67 @@ def screen_script(monitor, process, log, timeout):
         return "the screen did not scroll"
     if "[kernel]" in console:
         return "the kernel wrote on the console's part of the screen"
+    if not {PROMPT_INK, ERROR_INK, TEXT_INK} <= inks:
+        return f"the console's colours are {sorted(inks)}, without the prompt's, an error's or the text's"
+    if kernel_inks != {KERNEL_INK}:
+        return f"the kernel's strip is drawn in {sorted(kernel_inks)}"
+    return scroll_back(monitor, log)
+
+
+def scroll_back(monitor, log):
+    """Shift+PageUp and PageDown over what has scrolled off the screen
+    SCREEN_SCRIPT leaves (docs/terminal.md); returns the problem, or None."""
+
+    def press(name, wanted, what):
+        """Presses `name` and waits for a screen that is `wanted`."""
+        if name:
+            monitor.key(name)
+        for _ in range(50):
+            screen = monitor.screen()
+            if wanted(screen[0]):
+                break
+            time.sleep(0.1)
+        with open(log, "a") as f:
+            f.write(f"--- after {name}: {what}\n{screen[0]}\n")
+        return screen if wanted(screen[0]) else None
+
+    # So that more than a page of history is above the screen.
+    for _ in range(4):
+        monitor.type("help\r")
+    monitor.type("list\r")
+    listed = press(None, lambda s: s.endswith("running:\n>"), "more lines")
+    if not listed:
+        return "no prompt below the lines that fill the history"
+    bottom = listed[0]
+    # The last line has the prompt, so these are all the screen's lines.
+    rows = len(bottom.split("\n"))
+    older = press("shift-pgup", lambda s: s != bottom, "a page back")
+    if not older:
+        return "Shift+PageUp left the screen as it was"
+    lines = older[0].split("\n")
+    lines += [""] * (rows - len(lines))
+    if lines[-1] != bottom.split("\n")[0]:
+        return "a page back does not end with the line the screen began with"
+    for _ in range(20):
+        older = monitor.screen()
+        if "nacre shell; type help" in older[0]:
+            break
+        monitor.key("shift-pgup")
+    else:
+        return "Shift+PageUp did not reach the shell's first line"
+    if PROMPT_INK not in older[2] or older[3] != {KERNEL_INK}:
+        return f"scrolled back, the colours are {sorted(older[2])} and the strip's {sorted(older[3])}"
+    for _ in range(20):
+        monitor.key("shift-pgdn")
+    if not press(None, lambda s: s == bottom, "back down"):
+        return "Shift+PageDown did not come back to the screen as it was"
+    if not press("shift-pgup", lambda s: s != bottom, "back again"):
+        return "Shift+PageUp left the screen as it was, the second time"
+    # A typed key shows the bottom again, with the key on it.
+    if not press("x", lambda s: s == bottom + " x", "a key typed"):
+        return "typing did not return to the bottom"
+    if not press("backspace", lambda s: s == bottom, "erased"):
+        return "the typed key was not erased"
     return None
 
 
@@ -1099,23 +2281,26 @@ def check_large(text, cores, ram):
     return problems
 
 
-def check_dma(text, dma):
+def check_dma(text, dma, edu=EDU_ADDRESS):
     """What the kernel and the driver test program say of DMA
-    (docs/iommu.md): counts and order, nothing timed."""
+    (docs/iommu.md): counts and order, nothing timed. `edu` is where the
+    test device is."""
     confined = "dma: test device handed out confined"
-    refused = re.search(rf"dma: {EDU_ADDRESS}: (\d+) requests refused by the IOMMU", text)
+    refused = re.search(rf"dma: {edu}: (\d+) requests refused by the IOMMU", text)
     if dma in ("confined", "weaker"):
         on = dma == "confined"
         expected = [
             "iommu: unit 0 at 0xfed90000 driven",
             "iommu: 1 of 1 units driven; interrupt remapping " + ("on" if on else "OFF"),
-            f"[kernel] pci {EDU_ADDRESS}: handed out, confined" + ("" if on else ", WEAKER"),
+            f"[kernel] pci {edu}: handed out, confined" + ("" if on else ", WEAKER"),
             confined + ("\n" if on else ", WEAKER: interrupts are not remapped\n"),
             "dma: inside its window: 4096 bytes out and back, no fault",
             "dma: a read-only window was read through, and a write to it was refused",
             "dma: outside its window and after the unmap: refused and counted",
             "dma: functions handed out: " + ("1 confined, 0" if on else "0 confined, 1") + " confined but WEAKER, 0 TRUSTED",
         ]
+        if edu != EDU_ADDRESS:
+            expected.append(f"pci {edu}: behind a bridge: may be handed out")
     elif dma == "refused":
         expected = [
             "iommu: none (no DMAR table)",
@@ -1154,7 +2339,7 @@ def check(text, cores, arm=False, machine=None, window=None):
     """Returns a list of problems; empty means it passed."""
     problems = []
     if machine:
-        problems += check_dma(text, machine.get("dma"))
+        problems += check_dma(text, machine.get("dma"), machine.get("edu", EDU_ADDRESS))
         problems += check_services(text, machine, window)
         problems += check_large(text, cores, machine["ram"])
     if PANIC.search(text):
@@ -1196,7 +2381,7 @@ def check(text, cores, arm=False, machine=None, window=None):
         "fuzzer: survived",
         "allocating after: answered",
         "fuzzer: a call that does not exist is invalid",
-        "version: 4.0 features 0xffff",
+        "version: 4.1 features 0xffff",
         # A fault handler maps the missing page and resumes, then ends it.
         "root: lazy: mapped the page it wrote to and resumed it",
         "lazy: the page is here, and holds 42",
@@ -1342,9 +2527,12 @@ def check(text, cores, arm=False, machine=None, window=None):
     if not recovered or int(recovered.group(1)) < 3:
         problems.append("the threads program's recovered faults were not counted")
     # Across cores it is the interrupt that makes it prompt: without it most
-    # wake-ups would wait out the lower thread's 10 ms slice.
-    prompt = re.search(r"priority: (\d+) of 20 wake-ups ran within 2 ms", text)
-    if not prompt or int(prompt.group(1)) < 8:
+    # wake-ups would wait out the lower thread's 10 ms slice. "Prompt" is
+    # within 2 ms, or on a host too slow for that within 6 round trips between
+    # the two cores through memory, but never 7 ms or more (user/src/priority.rs):
+    # a wake-up that waits for the slice fails on any host.
+    prompt = re.search(r"priority: (\d+) of 20 wake-ups ran within (\d+) us", text)
+    if not prompt or int(prompt.group(1)) < 8 or not 2000 <= int(prompt.group(2)) <= 7000:
         problems.append(TIMING_PRIORITY)
     # A higher thread's timed wake-ups while a lower one on its core does the
     # longest kernel operations (docs/realtime.md). The threshold is far above
@@ -1402,6 +2590,38 @@ def check(text, cores, arm=False, machine=None, window=None):
     return problems
 
 
+def wait_for_end(process, log, timeout):
+    """Until the boot says it is done, panics or stops, or the time is up."""
+    start = time.monotonic()
+    while time.monotonic() - start < timeout:
+        time.sleep(0.25)
+        text = log_text(log)
+        if "all programs done" in text or PANIC.search(text) or process.poll() is not None:
+            time.sleep(0.5)
+            break
+
+
+def log_text(log):
+    with open(log, "rb") as f:
+        return f.read().decode("utf-8", "replace").replace("\r", "").replace("\0", "")
+
+
+def boot_once(command, log, timeout):
+    """Boots `command`, waits for the end, kills it and answers what it said."""
+    start = time.monotonic()
+    with open(log, "wb") as out:
+        process = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.STDOUT)
+        try:
+            wait_for_end(process, log, timeout)
+        finally:
+            process.kill()
+            process.wait()
+    text = log_text(log)
+    if time.monotonic() - start >= timeout:
+        text += f"\n(timed out after {timeout} s)\n"
+    return text
+
+
 def run(machine, attempt, timeout):
     name = machine["name"] + (f"-{attempt}" if attempt else "")
     log = os.path.join(OUT, name + ".log")
@@ -1411,6 +2631,23 @@ def run(machine, attempt, timeout):
     shell = machine.get("shell", False)
     problem = None
     driven = machine.get("monitor", False)
+    if machine.get("net"):
+        text, problems, notes = run_net(machine, name, log, timeout)
+        if text and machine["supported"]:
+            problems += check_memory(text, machine["ram"])
+        seconds = time.monotonic() - start
+        if seconds >= timeout:
+            problems.insert(0, f"timed out after {timeout} s")
+        result = dict(name=name, machine=machine, problems=problems, seconds=seconds, log=log)
+        if notes:
+            result["note"] = "; ".join(notes)
+        return result
+    if machine.get("persist") or machine.get("crash") or machine.get("untouched") or machine.get("runner"):
+        many = machine.get("runner") or (run_persist if machine.get("persist") else run_crash if machine.get("crash") else run_untouched)
+        text, problems = many(machine, name, log, timeout)
+        with open(log, "w") as f:
+            f.write(text)
+        return dict(name=name, machine=machine, problems=problems, seconds=time.monotonic() - start, log=log)
     with open(log, "wb") as out, tempfile.TemporaryDirectory() as sockets:
         stdin = subprocess.PIPE if shell and not driven else subprocess.DEVNULL
         command = machine["command"]
@@ -1424,7 +2661,7 @@ def run(machine, attempt, timeout):
                 monitor = Monitor(path, process)
                 if machine["serial"]:
                     problem = type_script(process, log, timeout, monitor.type)
-                    console, _ = monitor.screen()
+                    console, *_ = monitor.screen()
                     if not problem and not console.endswith("no room to start it\n>"):
                         problem = "the screen does not end as the serial port does"
                 else:
@@ -1433,18 +2670,12 @@ def run(machine, attempt, timeout):
                 problem = f"the monitor failed: {error}"
         elif shell:
             problem = type_script(process, log, timeout)
-        while not shell and time.monotonic() - start < timeout:
-            time.sleep(0.25)
-            with open(log, "rb") as f:
-                text = f.read().decode("utf-8", "replace")
-            if "all programs done" in text or PANIC.search(text) or process.poll() is not None:
-                time.sleep(0.5)
-                break
+        if not shell:
+            wait_for_end(process, log, timeout)
         process.kill()
         process.wait()
     seconds = time.monotonic() - start
-    with open(log, "rb") as f:
-        text = f.read().decode("utf-8", "replace").replace("\r", "").replace("\0", "")
+    text = log_text(log)
     if driven and not machine["serial"]:
         problems = [problem] if problem else []
         if PANIC.search(text):
@@ -1454,7 +2685,8 @@ def run(machine, attempt, timeout):
     elif machine.get("scale"):
         problems = check_scale(text, machine["cores"])
     elif machine.get("block"):
-        problems = check_block(text)
+        problems = check_block(text, 1, machine.get("nvme", False), machine.get("layout", SMALL))
+        problems += expect_lines(text, machine.get("expect", ()))
     else:
         problems = check(text, machine["cores"], "qemu-system-aarch64" in machine["command"],
                          machine, (began, time.time()))
@@ -1474,6 +2706,8 @@ def main():
     parser.add_argument("--min-cores", type=int, default=0, help="only machines with at least this many cores")
     parser.add_argument("--max-cores", type=int, help="only machines with at most this many cores")
     parser.add_argument("--no-build", action="store_true")
+    parser.add_argument("--kills", type=int, default=3, help="times x86-virtio-blk-crash kills QEMU")
+    parser.add_argument("--seed", type=int, help="what x86-virtio-blk-crash draws its kills from")
     parser.add_argument("--ci", action="store_true",
                         help="a CI runner: machines the host cannot run faithfully under TCG "
                              "(more emulated cores than the host has, or 6 GiB or more of RAM) run and are reported, "
@@ -1484,26 +2718,39 @@ def main():
     if args.ci:
         FAST_PATH_FLOOR = 2400
 
-    needed = ["qemu-system-x86_64", "qemu-system-aarch64", "dtc"]
-    if not args.no_build:
-        needed.append("cargo")
-    if not args.list:
-        check_tools(needed)
-
-    if not args.list and not args.no_build:
-        build()
-    if not args.list:
-        make_files()
     everything = machines()
     shells = [shell_machine(m) for m in everything if m["supported"] and m.get("variants", True)]
-    everything += shells + keyboard_machines(shells) + scale_machines() + [block_machine()]
+    everything += shells + keyboard_machines(shells) + scale_machines() + [block_machine(), persist_machine(), crash_machine()] + nvme_machines() + [net_machine(), net_machine(service=True)]
     # Apple's hypervisor exists only on a Mac: those machines are macOS-only.
     everything = [m for m in everything if sys.platform == "darwin" or "hvf" not in m["command"]]
+    seed = random.randrange(1 << 32) if args.seed is None else args.seed
+    for m in everything:
+        if m.get("crash"):
+            m.update(kills=args.kills, seed=seed, note=f"{args.kills} kills, --seed {seed}")
     for m in everything:
         m["gating"] = not (args.ci and (m["cores"] > host_cores() or m["ram"] >= 6144))
     chosen = [m for m in everything if (not args.only or args.only in m["name"])
               and m["cores"] >= args.min_cores
               and (args.max_cores is None or m["cores"] <= args.max_cores)]
+    # A run of only the machines with a disk needs one kernel and no Arm tool.
+    block_only = bool(chosen) and all(m.get("block") for m in chosen)
+    net_only = bool(chosen) and all(m.get("net") for m in chosen)
+    x86_only = bool(chosen) and all(m.get("block") or m.get("net") for m in chosen)
+    if x86_only and not (block_only or net_only):
+        block_only = net_only = True
+    needed = ["qemu-system-x86_64"] if x86_only else ["qemu-system-x86_64", "qemu-system-aarch64", "dtc"]
+    if not args.no_build:
+        needed.append("cargo")
+    if not args.list:
+        check_tools(needed)
+
+    # Which of the two net kernels the chosen machines boot.
+    services = tuple(sorted({bool(m.get("service")) for m in chosen if m.get("net")})) or (False, True)
+    kernels = sorted({m.get("kernel", "write") for m in chosen if m.get("nvme") and m.get("kernel") != "readonly"})
+    if not args.list and not args.no_build:
+        build(block_only, net_only, services, kernels if block_only else None)
+    if not args.list:
+        make_files(block_only, net_only, services, kernels if block_only else None)
     if not args.ci:
         over = [m["name"] for m in chosen if m["cores"] > host_cores()]
         if over:
@@ -1516,7 +2763,17 @@ def main():
     return run_all(chosen, args)
 
 
-def make_files():
+def make_files(block_only=False, net_only=False, net_services=(False, True), kernels=None):
+    if block_only or net_only:
+        if block_only:
+            make_stick(in_block_target(X86_KERNEL), block_file(STICK))
+            for kind in kernels if kernels is not None else NVME_KERNELS:
+                make_stick(in_nvme_target(X86_KERNEL, kind), nvme_file(STICK, kind))
+            make_virtio_disk()
+        if net_only:
+            for service in net_services:
+                make_stick(in_net_target(X86_KERNEL, service), net_file(STICK, service))
+        return
     make_stick()
     make_stick(X86_KERNEL_RELEASE, STICK_RELEASE)
     make_stick(stick=STICK_TRUSTED, options=TRUSTED_OPTIONS)
@@ -1524,6 +2781,10 @@ def make_files():
         make_stick(in_shell_target(kernel), shell_file(stick))
     make_stick(in_scale_target(X86_KERNEL), scale_file(STICK))
     make_stick(in_block_target(X86_KERNEL), block_file(STICK))
+    for kind in NVME_KERNELS:
+        make_stick(in_nvme_target(X86_KERNEL, kind), nvme_file(STICK, kind))
+    make_stick(in_net_target(X86_KERNEL), net_file(STICK))
+    make_stick(in_net_target(X86_KERNEL, True), net_file(STICK, True))
     make_virtio_disk()
     make_arm_files()
 

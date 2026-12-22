@@ -26,8 +26,16 @@ There is no wait, and no hostile read. The one-day wait (review of
 
 Miri runs nightly on the placement runner, GitHub-hosted since the repository
 became public (owner, 2026-12-15; this withdraws the rule of 2026-12-14 that
-kept Miri off hosted runners). It takes hours: a hosted job may run 6 hours at
-most, and the workflow's timeout is just under that.
+kept Miri off hosted runners). It takes hours of one core, and a hosted job may
+run 6 hours at most, so the nightly is 22 jobs: `ring` and nacre-core under
+Stacked Borrows (`scripts/miri.sh --local ring`, then `sb`), and the rest of
+nacre-core under Tree Borrows as 20 shards (`scripts/miri.sh --local tb I/N`;
+nextest gives each test to the shard its name hashes to, and each job runs as
+many tests at once as it has cores; `MIRI_JOBS` sets that number). On a build
+box, `scripts/miri.sh --local` with no part runs them all in turn.
+A test that is slow under Miri is shrunk under `cfg!(miri)` (a smaller machine,
+`Rig::large` where a test needs more than 512 frames; fewer mappings; a check
+of the whole scheduler, which costs seconds, every eighth step), never skipped.
 
 If the repository variable `RUNS_ON_SMALL__<your login>` is not set, the first
 job of each workflow, `placement`, fails the run with a message. Set it to a JSON
@@ -48,9 +56,16 @@ at their results when you change the SMP code, and promote them to gating once
 they have been seen to pass steadily there.
 
 Two checks measure time: "a higher thread woken from another core was slow to
-run" (8 of 20 wake-ups within 2 ms) and "a higher thread was late" (40 of 50).
-A machine that fails only those is booted again alone, once, with nothing else
-running; a second failure fails it. A real regression fails both times; a
-loaded host does not.
+run" and "a higher thread was late" (40 of 50 within 100 ms). The first needs 8
+of 20 wake-ups within a limit the guest scales to the host: 2 ms, or 6 round
+trips between the same two cores through memory alone (timed before each
+wake-up, median) if that is longer, but never 7 ms or more. The log line gives
+the limit and the round trip. On GitHub's runners the median wake-up took 1 to
+3.5 round trips whether the host was fast (0.6 to 1 ms) or slow (3 to 3.5 ms;
+the old fixed 2 ms failed those), while one that waits for the spinner's 10 ms
+slice instead of the interrupt stays above 7 ms on any host, so it still
+fails. A machine that fails only these checks is booted again alone, once,
+with nothing else running; a second failure fails it. A real regression fails
+both times; a loaded host does not.
 
 Steps that use `Swatinem/rust-cache` keep `cache-bin: false`, so the action never touches a binary directory that is not the job's own.

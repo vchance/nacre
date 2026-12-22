@@ -1,10 +1,39 @@
 //! A disk built the way `scripts/test-matrix.py` builds the boot stick.
 
-use nacre_gpt::{crc32, partitions, Error, Partition, ESP};
+use nacre_gpt::{crc32, partitions, partitions_from, Error, Partition, ESP};
 
 #[test]
 fn crc32_matches_the_known_vector() {
     assert_eq!(crc32(b"123456789"), 0xcbf4_3926);
+}
+
+#[test]
+fn only_the_table_is_read() {
+    // 4 GiB of logical blocks, of which nothing but the table exists.
+    let small = image(512, 68, 128, 34, 34);
+    let blocks = (small.len() / 512) as u64;
+    let mut read = Vec::new();
+    let found = partitions_from(blocks, 512, &mut |lba, into| {
+        read.extend(lba..lba + (into.len() / 512) as u64);
+        let at = lba as usize * 512;
+        into.copy_from_slice(&small[at..at + into.len()]);
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(found, partitions(&small, 512).unwrap());
+    let mut wanted: Vec<u64> = vec![0, 1, blocks - 1];
+    wanted.extend(2..34);
+    wanted.extend(blocks - 33..blocks - 1);
+    read.sort_unstable();
+    wanted.sort_unstable();
+    assert_eq!(read, wanted);
+}
+
+#[test]
+fn a_sector_that_does_not_read_is_reported() {
+    let disk = image(512, 68, 128, 34, 34);
+    let got = partitions_from((disk.len() / 512) as u64, 512, &mut |_, _| Err(Error::Read));
+    assert_eq!(got, Err(Error::Read));
 }
 
 #[test]

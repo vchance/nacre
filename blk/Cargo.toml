@@ -5,5 +5,8 @@ edition = "2024"
 license = "Apache-2.0"
 description = "virtio-blk request path (docs/virtio-blk.md). No unsafe, no system calls, no_std with alloc, so the decisions and the request layout run under cargo test."
 
+[dependencies]
+nacre-virtio = { path = "../virtio" }
+
 [lib]
 bench = false

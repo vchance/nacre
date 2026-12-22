@@ -32,7 +32,7 @@ fn cost(pages: usize) -> usize {
 /// A program on a budget of `pages` of its own, on a kernel with small trees
 /// and small steps.
 fn one(pages: usize) -> (Rig, usize, ObjectId) {
-    let mut rig = Rig::new(8192);
+    let mut rig = Rig::large(8192);
     let budget = rig.budget(pages);
     let p = rig.spawn(&[], budget);
     {
@@ -262,14 +262,14 @@ fn a_map_into_answers_gone_whatever_goes_half_way() {
         // By steps of its own, with the mapper's between them.
         let mut other = rig.call(q, number, args);
         let mut answer = Outcome::Blocked;
-        for _ in 0..1000 {
+        for round in 0..1000 {
             if answer == Outcome::Blocked {
                 answer = rig.step(p);
             }
             if other == Outcome::Blocked && rig.working[q].is_some() {
                 other = rig.step(q);
             }
-            rig.check();
+            rig.check_step(round);
             if answer != Outcome::Blocked && (other != Outcome::Blocked || rig.working[q].is_none()) {
                 break;
             }
@@ -505,7 +505,7 @@ fn a_half_removed_mapping_is_finished_by_whoever_comes_next() {
 #[test]
 fn a_started_program_and_a_boot_image_may_be_larger_than_one_frame_lists() {
     use crate::tests::elf::{EXECUTE, WRITE, image, load_segment};
-    let mut rig = Rig::new(8192);
+    let mut rig = Rig::large(8192);
     let budget = rig.budget(4000);
     // 700 pages of data after a page of code.
     let data = USER_BASE + 16 * crate::mm::PAGE;

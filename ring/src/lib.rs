@@ -28,7 +28,7 @@ pub use access::Guarded;
 pub use descriptor::Descriptor;
 pub use doorbell::{Bell, Stats, Words, publish, wait_until};
 pub use mem::Region;
-pub use pool::Pool;
+pub use pool::{Pool, Pools, POOLS};
 pub use ring::{Client, Geometry, Server, init};
 
 /// What the other side did wrong, or what the memory we were given cannot hold.

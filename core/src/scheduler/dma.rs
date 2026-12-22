@@ -114,11 +114,20 @@ impl<H: Host> Locked<'_, '_, H> {
     }
 
     /// `PCI_CLAIM`: a capability for the function at `address`, if the rule
-    /// lets it be handed out (`DmaHost::pci_quality`), and its mark.
+    /// lets it be handed out (`DmaHost::pci_quality`), and its mark. What is
+    /// in its path is set up (`DmaHost::pci_prepare`) only once the claim's
+    /// own checks have passed: a call that names a taken destination or a
+    /// held function touches nothing on the machine.
     pub(super) fn pci_claim(&mut self, d: usize, control: u64, address: u64, destination: u64) -> Reply {
         self.device_control(d, control)?;
         let address = u32::try_from(address).map_err(|_| status::INVALID)?;
         let mark = H::pci_quality(address)?;
+        self.claimable(d, Claim::Function(address), destination)?;
+        if !H::pci_prepare(address) {
+            return Err(status::NOT_PERMITTED);
+        }
+        // Only making the object can fail from here (`NO_MEMORY`); the port
+        // stays set up, which isolates more, not less.
         self.claim(d, Claim::Function(address), rights::CONTROL, destination, |slot| {
             Object::Function { address, slot }
         })?;

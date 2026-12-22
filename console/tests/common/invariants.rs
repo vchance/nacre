@@ -5,7 +5,7 @@ use abi::info;
 use console::keyboard::{Controller, Keyboard, read, set_up};
 use console::protocol::{DATA, Message, PROTOCOL, Reply, Request, Size};
 use console::shell::{Shell, System};
-use console::terminal::Terminal;
+use console::terminal::{Scroll, Terminal};
 use console::{Console, LineDiscipline, QUEUE, Read, Ring};
 
 /// A system that accepts everything and keeps nothing.
@@ -176,9 +176,11 @@ pub fn keyboard(script: &[u8]) {
         let keys = keyboard.code(code);
         assert!(keys.as_bytes().len() <= 4);
         assert!(keys.as_bytes().iter().all(u8::is_ascii));
+        // A scroll is no input.
+        assert!(keys.scroll().is_none() || keys.as_bytes().is_empty());
         // A release stands for nothing.
         if code & 0x80 != 0 {
-            assert!(keys.as_bytes().is_empty());
+            assert!(keys.as_bytes().is_empty() && keys.scroll().is_none());
         }
     }
     let mut controller = Scripted {
@@ -216,29 +218,38 @@ impl Controller for Scripted<'_> {
     fn write_data(&mut self, _: u8) {}
 }
 
-/// A terminal takes any output: the cursor stays on it, and a flush draws each
-/// changed cell once.
+/// A terminal takes any output and any scrolling: the cursor stays on it, the
+/// view within the history, and a flush draws each changed cell once.
 pub fn terminal(script: &[u8]) {
     let Some((&shape, output)) = script.split_first() else {
         return;
     };
-    let mut terminal = Terminal::<256>::new();
+    // Little history, so that it fills and wraps.
+    let mut terminal = Terminal::<256, 512>::new();
     terminal.resize(usize::from(shape % 32), usize::from(shape / 8));
     let (columns, rows) = terminal.size();
     assert!(columns * rows <= 256);
     for chunk in output.chunks(17) {
         for &byte in chunk {
-            terminal.feed(byte);
+            // Bytes output does not use stand for the view's moves.
+            match byte {
+                0x80 => terminal.scroll(Scroll::Up),
+                0x81 => terminal.scroll(Scroll::Down),
+                0x82 => terminal.to_bottom(),
+                _ => terminal.feed(byte),
+            }
+            assert!(terminal.scrolled() <= terminal.capacity());
         }
         let (column, row) = terminal.cursor();
         assert!(rows == 0 || (column < columns && row < rows));
         let mut drawn = 0;
-        terminal.flush(&mut |column, row, byte, _| {
+        terminal.flush(&mut |column, row, byte, fg, bg, _| {
             assert!(column < columns && row < rows);
             assert!((b' '..=b'~').contains(&byte));
+            assert!(fg < 16 && bg < 16);
             drawn += 1;
         });
         assert!(drawn <= columns * rows);
-        terminal.flush(&mut |_, _, _, _| panic!("nothing changed"));
+        terminal.flush(&mut |_, _, _, _, _, _| panic!("nothing changed"));
     }
 }

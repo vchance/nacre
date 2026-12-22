@@ -28,6 +28,37 @@ bench = ["scale"]
 # Embed `block` alone and let the root task test one virtio-blk disk
 # (docs/virtio-blk.md). Not combined with `shell` or `scale`.
 block = []
+# Embed `vnet` alone and let the root task hand it one virtio-net function
+# (docs/design-network.md stage N2). Not combined with `shell`, `scale`,
+# `block` or `nvme-report`.
+net = []
+# `net` with the network service and its test client beside the driver
+# (docs/design-network.md stage N3): `vnet` serves `net` instead of running
+# its own test. Not combined with `shell`, `scale`, `block`, `nvme-report`
+# or `net`.
+net-service = []
+# The `block` kernel whose `nvme` driver can write (docs/design-nvme.md section
+# 5.2): only inside the window that NACRE_NVME_SERIAL, _NSID, _BLOCK, _FIRST
+# and _COUNT name at build time. Without this the driver cannot write.
+nvme-write = ["block"]
+# The kernel only writes a report of the machine's PCI tree and DMAR table to
+# the USB stick it was loaded from, while the firmware still runs the machine
+# (docs/design-nvme.md section 7). It claims no device and boots no further.
+hw-report = []
+
+# The read-only report of an NVMe drive (docs/design-nvme.md N5,
+# docs/laptop-measurements.md): the `nvme` driver in its report mode and no
+# other program, the read-only build only. The report goes to the USB stick
+# the kernel was loaded from, at the next boot, while the firmware still runs
+# the machine. Never with `nvme-write`.
+nvme-report = []
+
+# The zeroing stick (docs/design-nvme.md section 15): the `nvme` driver in its
+# zero mode and no other program. Built with the same NACRE_NVME_* window as
+# `nvme-write`; it zeroes that window once, checks it reads back as zero and
+# shuts the drive down cleanly. A kernel of its own, never with `nvme-write`,
+# `block` or `nvme-report`: it must not be the stick that serves.
+nvme-zero = []
 
 [[bin]]
 name = "kernel"

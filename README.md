@@ -36,8 +36,8 @@ overcommit, full formal verification.
 
 ## Status
 
-Built and tested (in QEMU on both architectures, and a first boot on a real
-x86 laptop): boot, capabilities and budgets, message passing with a same-core
+Built and tested (in QEMU on both architectures, on a real x86 laptop for the
+benchmarks, `docs/laptop-results.md`): boot, capabilities and budgets, message passing with a same-core
 fast path, threads and domains, user-space programs, fault handling, teardown
 and revocation, fixed priorities with bounded kernel paths, a screen and
 keyboard console and a shell, entropy and wall-clock services, and the first
@@ -45,7 +45,8 @@ stages of fine-grained locking.
 
 In progress or planned: removing the fixed limits (large memory objects), the
 batched call queue, CPU-time reservations, speculation-attack protections,
-the IOMMU and user-space drivers (disk, network), a file system, signed boot.
+the IOMMU and user-space drivers (disk, network), a file system, signed boot,
+a network stack (`docs/design-network.md`, a proposal).
 
 Known gaps you should not rely on: no speculation-attack mitigations beyond a
 Meltdown check, no address-space randomisation, no IOMMU yet (so no DMA
@@ -174,7 +175,10 @@ numbers cores by affinity level 0), and it starts cores with PSCI through
                            and the shell's core; builds on the host
     fdt/                   the device tree parser the kernel and the root task
                            share
-    fs/                    the file system's core (docs/filesystem.md, stage
+    net/                   the network stack's packet formats (docs/design-network.md,
+                           stage N1): Ethernet, ARP, IPv4, ICMP echo, UDP and the
+                           Internet checksum; no `unsafe`; builds on the host
+    fs/                    Pearl, the file system's core (docs/filesystem.md, stage
                            F1): no I/O of its own, no `unsafe`, driven through
                            a block-device trait; builds on the host, where its
                            tests cut the power at every write; `nacre-fs` is
@@ -185,6 +189,12 @@ numbers cores by affinity level 0), and it starts cores with PSCI through
                            system calls, so all of it runs on the host. The
                            program around it is user/src/bin/files.rs, which
                            has not run on a machine yet
+    virtio/                `nacre-virtio`: what every virtio PCI driver shares, the
+                           common-configuration sequence for any number of
+                           queues, the checks every device type must pass and the
+                           split virtqueue layout (docs/design-network.md, stage
+                           N0); no `unsafe`, so all of it runs on the host.
+                           `nacre-blk` builds on it
     loader/                the user-space program loader (docs/domains.md):
                            parses an image, plans the child, performs the plan
     fuzz/                  cargo-fuzz targets (both ELF loaders, hostile ring

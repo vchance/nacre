@@ -1,7 +1,7 @@
 //! Device memory, interrupts and ports (`docs/devices.md`), on the fake
 //! machine's devices and interrupt controller.
 
-use super::harness::{OK, Outcome, Rig, failed};
+use super::harness::{OK, Outcome, Rig, batches, failed};
 use crate::cap::{ObjectId, rights};
 use crate::fake::{COM_PORTS, DEVICE_BASE, DEVICE_PAGES, decode};
 use crate::mm::PAGE;
@@ -408,7 +408,7 @@ fn the_last_capability_to_device_memory_with_many_mappings_goes_in_steps() {
     let mut w = world();
     let memory = w.memory(DEVICE, 1);
     let child = w.ok(call::DOMAIN_CREATE, [B, 0, 0, 0]);
-    let n = 3 * UNMAP_BATCH + 2;
+    let n = batches(3) * UNMAP_BATCH + 2;
     for k in 0..n as u64 {
         let at = AT + k * PAGE as u64;
         w.ok(call::MAP_INTO, [child, memory, at, abi::access::READ_WRITE]);

@@ -7,10 +7,14 @@ mod efi;
 mod exception;
 mod firmware;
 mod fpu;
+#[cfg(feature = "hw-report")]
+mod hwreport;
 mod ioapic;
 mod iommu;
 #[cfg(feature = "bench")]
 pub mod laptop;
+#[cfg(feature = "nvme-report")]
+pub mod nvmereport;
 mod local;
 mod options;
 pub mod paging;
@@ -21,7 +25,11 @@ mod serial;
 mod services;
 mod smp;
 mod timer;
+#[cfg(any(feature = "bench", feature = "hw-report", feature = "nvme-report"))]
+mod usbfile;
 mod user;
+#[cfg(any(feature = "bench", feature = "nvme-report"))]
+mod varstore;
 
 use core::arch::asm;
 use core::fmt;
@@ -55,6 +63,9 @@ impl fmt::Write for Console {
         for byte in s.bytes() {
             serial::put(byte);
             screen::put(byte);
+            // The NVMe report stick keeps what it will write to the file.
+            #[cfg(feature = "nvme-report")]
+            nvmereport::tee(byte);
         }
         Ok(())
     }

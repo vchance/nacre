@@ -364,6 +364,28 @@ impl Dmar {
         if found == Cover::None { rest } else { found }
     }
 
+    /// The units with a device under them that firmware reserved memory for,
+    /// which the kernel leaves alone. A region whose device cannot be told
+    /// reserves every unit of its segment.
+    pub fn reserving_units(&self, bridge: &impl Fn(Address) -> Option<(u8, u8)>) -> [bool; UNITS] {
+        let mut reserved = [false; UNITS];
+        for region in 0..self.regions().len() {
+            let segment = self.regions()[region].segment;
+            for scope in self.region_scopes(region) {
+                match scope.target(segment, bridge).map(|at| self.cover(at, bridge)) {
+                    Some(Cover::Unit(n)) => reserved[n] = true,
+                    Some(Cover::None) => {}
+                    Some(Cover::Conflict) | None => {
+                        for (n, unit) in self.units().iter().enumerate() {
+                            reserved[n] |= unit.segment == segment;
+                        }
+                    }
+                }
+            }
+        }
+        reserved
+    }
+
     /// Whether a reserved memory region names `function` or a bridge above
     /// it.
     pub fn reserved(&self, function: Address, bridge: &impl Fn(Address) -> Option<(u8, u8)>) -> bool {

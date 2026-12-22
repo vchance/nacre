@@ -71,17 +71,23 @@ extern "C" fn crashes(packed: usize) -> ! {
         let _ = match fault.kind {
             abi::fault::kind::MEMORY => writeln!(
                 console,
-                "shell: {number} {name} crashed: {} of {address:#x} at {ip:#x}",
+                "\x1b[91mshell: {number} {name} crashed: {} of {address:#x} at {ip:#x}\x1b[0m",
                 fault.doing()
             ),
             abi::fault::kind::ILLEGAL_INSTRUCTION => writeln!(
                 console,
-                "shell: {number} {name} crashed: illegal instruction at {ip:#x}"
+                "\x1b[91mshell: {number} {name} crashed: illegal instruction at {ip:#x}\x1b[0m"
             ),
             abi::fault::kind::BREAKPOINT => {
-                writeln!(console, "shell: {number} {name} crashed: breakpoint at {ip:#x}")
+                writeln!(
+                    console,
+                    "\x1b[91mshell: {number} {name} crashed: breakpoint at {ip:#x}\x1b[0m"
+                )
             }
-            _ => writeln!(console, "shell: {number} {name} crashed at {ip:#x}"),
+            _ => writeln!(
+                console,
+                "\x1b[91mshell: {number} {name} crashed at {ip:#x}\x1b[0m"
+            ),
         };
         if reply(answer, &end_faulted_program()).is_err() {
             println!("shell: WRONG, could not end {name}");
@@ -201,6 +207,8 @@ impl Jobs {
         if self.console.reset().is_err() || self.console.watch(self.interrupt, 1).is_err() {
             println!("shell: WRONG, could not reset the console");
         }
+        // The reset is of the modes; colours the program left are ours to end.
+        let _ = self.console.write_str(console::shell::PLAIN);
     }
 
     /// Starts `name`: returns the capabilities to its domain and its budget.

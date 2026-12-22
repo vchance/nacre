@@ -18,6 +18,8 @@ console = { path = "../console" }
 pci = { path = "../pci" }
 iommu = { path = "../iommu" }
 nacre-fs = { path = "../fs" }
+nacre-net = { path = "../net" }
+nacre-virtio = { path = "../virtio" }
 
 [[bin]]
 name = "console"
@@ -55,6 +57,41 @@ doc = false
 bench = false
 
 [[bin]]
+name = "net_frame"
+path = "fuzz_targets/net_frame.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "net_dhcp"
+path = "fuzz_targets/net_dhcp.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "net_dns"
+path = "fuzz_targets/net_dns.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "net_proto"
+path = "fuzz_targets/net_proto.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "net_tcp"
+path = "fuzz_targets/net_tcp.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "pci"
 path = "fuzz_targets/pci.rs"
 test = false
@@ -71,6 +108,13 @@ bench = false
 [[bin]]
 name = "syscall"
 path = "fuzz_targets/syscall.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "vnet_used"
+path = "fuzz_targets/vnet_used.rs"
 test = false
 doc = false
 bench = false

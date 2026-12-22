@@ -23,8 +23,10 @@ struct Client {
 }
 
 impl Client {
+    /// On a machine of 4096 frames (2048 under Miri, where `Rig::new` would
+    /// leave a budget of 2048 pages more than the machine can give).
     fn new() -> Self {
-        let mut rig = Rig::new(4096);
+        let mut rig = Rig::large(4096);
         let endpoint = rig.endpoint();
         let budget = rig.budget(2048);
         let p = rig.spawn(&[(endpoint, rights::SEND | rights::RECEIVE)], budget);
@@ -421,7 +423,12 @@ fn pager_a_domain_has_as_many_regions_as_its_budget_pays_for() {
     let mut c = Client::new();
     let at = |n: usize| USER_BASE + (1 << 30) + n * 2 * PAGE;
     let mut made = Vec::new();
-    for n in 0..400 {
+    // More than a leaf of the index holds (`pager::index::LEAF`, 100), so that
+    // the insertion that is refused splits one. A call costs the more the more
+    // regions there are, under Miri seconds a call at a hundred: so no more
+    // than that needs.
+    let first = if cfg!(miri) { 120 } else { 400 };
+    for n in 0..first {
         let kind = crate::mm::Kind::Data;
         let region = c.rig.scheduler.create_region(c.domain, at(n), 1, kind, NEVER);
         made.push(region.unwrap().object);
@@ -433,7 +440,7 @@ fn pager_a_domain_has_as_many_regions_as_its_budget_pays_for() {
         let pages = (c.rig.left(c.budget) - 8).div_ceil(2).min(512) as u64;
         c.rig.ok(c.p, call::ALLOCATE, [B, pages, 0, 0]);
     }
-    let refused = (400..1000).find_map(|n| {
+    let refused = (first..1000).find_map(|n| {
         let kind = crate::mm::Kind::Data;
         match c.rig.scheduler.create_region(c.domain, at(n), 1, kind, NEVER) {
             Ok(region) => {

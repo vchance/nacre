@@ -497,6 +497,12 @@ fn random_calls_do_use_the_fast_path() {
     let _ = OK;
 }
 
+/// How long the threads of a test may take to get past each other before it
+/// calls it a deadlock. A real one never ends; under Miri, which runs a thread
+/// at a time and a step in milliseconds, ten seconds is not enough for threads
+/// that are not stuck.
+const PATIENCE: std::time::Duration = std::time::Duration::from_secs(if cfg!(miri) { 1800 } else { 10 });
+
 /// Core 0 hands its client over to a server of domain P by a direct switch
 /// and enters P (`Shootdown::enter`) to run it; the client's domain is ended
 /// meanwhile, so the client is to be ended by core 0 when it lets it go. Core
@@ -570,7 +576,7 @@ fn a_core_that_ends_its_switched_caller_does_not_wait_for_a_shootdown_that_waits
         let _on = machine.attach(0);
         let start = Instant::now();
         while !SHOOTING.load(SeqCst) {
-            assert!(start.elapsed() < Duration::from_secs(10), "no shootdown");
+            assert!(start.elapsed() < PATIENCE, "no shootdown");
             std::thread::yield_now();
         }
         let switched = scheduler.let_go_switched(from, 0, Some((shootdown, p)));
@@ -580,7 +586,7 @@ fn a_core_that_ends_its_switched_caller_does_not_wait_for_a_shootdown_that_waits
     let start = Instant::now();
     while !(shooter.is_finished() && switcher.is_finished()) {
         assert!(
-            start.elapsed() < Duration::from_secs(10),
+            start.elapsed() < PATIENCE,
             "deadlock: core 0 waits for the world lock, core 1 for core 0 to leave the program \
              (shooting {}, core 1 done {}, core 0 done {})",
             SHOOTING.load(SeqCst),

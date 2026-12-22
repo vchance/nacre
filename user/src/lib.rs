@@ -8,6 +8,7 @@ extern crate alloc;
 use core::arch::asm;
 use core::fmt;
 
+pub mod blockserve;
 pub mod boot;
 pub mod entropy;
 pub mod files;
@@ -15,6 +16,7 @@ pub mod guarded;
 pub mod heap;
 pub mod link;
 pub mod latency;
+pub mod net;
 pub mod pager;
 pub mod priority;
 pub mod recover;

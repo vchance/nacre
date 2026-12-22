@@ -7,7 +7,8 @@ Status: **accepted**, 2026-12-18. `nacre-store` is the library and
 `docs/virtio-blk.md` gives the first client the whole device. This note
 is the program that will run the GPT reader and hand out one range per
 partition. The driver stays free of parsers. The library `nacre-store`
-is that decision with no system calls: it reads the bytes it is given.
+is that decision with no system calls: it reads the table through a
+function it is given, and nothing else of the disk.
 
 ## A range
 
@@ -22,9 +23,14 @@ leaves the range, a write on a read-only range, and a count of zero.
 `nacre-gpt` has already checked both headers. A partition whose
 attribute bit 1 is set is not a block device, and it is left out. Bit
 60 asks the platform not to write, so that range is handed out
-read-only. Every other partition is writable. The type and the name are
-carried through and not interpreted. The EFI system partition is a
-range like any other.
+read-only. Every other partition is writable. The program serves two,
+chosen by type and never by position (`nacre_store::choose`): the first
+writable EFI system partition (badge 1), and the first partition of the
+Nacre pool type, `48b6bc8e-8ee2-4916-8b74-dcfd944aabca` (badge 2). The
+name is not interpreted. With no partition of the pool type, badge 2 is
+given nothing. `INFO` carries the driver's cache, flush and read-only
+flags, and says which range has the pool type
+(`docs/design-files-on-disk.md`).
 
 Root gives `store` a signal capability in slot 2. After the disk scan,
 GPT checks and reply setup, `store` signals once and drops it. Root waits

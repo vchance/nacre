@@ -87,8 +87,18 @@ pub fn program() -> Vec<u8> {
 impl Rig {
     pub fn new(frames: usize) -> Rig {
         // Miri takes over a millisecond for each page of the machine, and no
-        // test that asks for this many comes near using them.
+        // test that asks for this many comes near using them. A test that does
+        // (it maps or allocates more than this many pages at once) uses `large`.
         let frames = if cfg!(miri) { frames.min(512) } else { frames };
+        Rig::with_pool(frames, frames)
+    }
+
+    /// As `new`, for a test that holds more than 512 pages at once (a mapping
+    /// of two leaf tables, a window of 513 pages, a program with 700 pages of
+    /// data): under Miri `new` would leave it out of memory, though it passes
+    /// natively, where the machine is as big as asked.
+    pub fn large(frames: usize) -> Rig {
+        let frames = if cfg!(miri) { frames.min(2048) } else { frames };
         Rig::with_pool(frames, frames)
     }
 
@@ -516,6 +526,16 @@ impl Rig {
     /// every domain's charge matches its address space; and the machine's
     /// frames in use are exactly what the live budgets say they paid for,
     /// plus the kernel's own chunks.
+    /// `check`, for the loop of a test that does a step and then checks: under
+    /// Miri, where one check costs seconds, the first three and every eighth
+    /// of them (the check is a read of everything, and the steps are what
+    /// Miri is there to run); natively, every one.
+    pub fn check_step(&self, step: usize) {
+        if !cfg!(miri) || step < 3 || step % 8 == 0 {
+            self.check();
+        }
+    }
+
     pub fn check(&self) {
         self.scheduler.check_waits();
         // Charged for an `ALLOCATE` in progress, not yet taken.
@@ -571,6 +591,13 @@ impl Rig {
 }
 pub const PAGE_SIZE: usize = PAGE;
 
+/// How many batches of mappings a test of the bound of a hold makes (a hold
+/// does at most `UNMAP_BATCH`): `k` natively; under Miri, where each is a
+/// call of seconds, at most two, which is a full hold and one more.
+pub fn batches(k: usize) -> usize {
+    if cfg!(miri) { k.min(2) } else { k }
+}
+
 /// What a test leaves to the kernel, now that the kernel chooses nothing:
 ///
 /// - If call `number` makes a capability in the caller's table, sets its
@@ -590,7 +617,10 @@ pub fn place_destination(
     args: &mut [u64; WORDS],
 ) -> Option<u64> {
     let domain = s.domain_of(p);
-    let free = |slot: u64| s.capability_of(domain, slot).is_none();
+    // One lock for all the slots: a lock a slot, under Miri, costs more than
+    // the call being placed.
+    let free_slots = s.free_slots(domain);
+    let free = |slot: u64| free_slots & 1 << slot != 0;
     if matches!(number, call::CALL | call::RECEIVE | call::REPLY_RECEIVE) {
         let accept = (args[0] >> abi::ACCEPT_SHIFT) & 0xffff;
         if accept <= abi::MAX_ACCEPT {

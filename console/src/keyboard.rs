@@ -2,12 +2,18 @@
 //! keyboard sends, to the bytes a serial terminal would send, US layout; and
 //! the controller's setting up. Both are fed by a device that is not trusted
 //! to make sense.
+//!
+//! Shift with Page Up or Page Down is not bytes but a [`Scroll`] of the
+//! screen's view.
 
-/// The bytes one scan code stands for.
+use crate::terminal::Scroll;
+
+/// What one scan code stands for: bytes, or a scroll, or nothing.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Keys {
     bytes: [u8; 4],
     len: u8,
+    scroll: Option<Scroll>,
 }
 
 impl Keys {
@@ -15,10 +21,22 @@ impl Keys {
         &self.bytes[..usize::from(self.len)]
     }
 
+    pub fn scroll(&self) -> Option<Scroll> {
+        self.scroll
+    }
+
     fn one(byte: u8) -> Keys {
         Keys {
             bytes: [byte, 0, 0, 0],
             len: 1,
+            scroll: None,
+        }
+    }
+
+    fn view(way: Scroll) -> Keys {
+        Keys {
+            scroll: Some(way),
+            ..Keys::default()
         }
     }
 
@@ -126,7 +144,10 @@ impl Keyboard {
 
     fn press(&mut self, extended: bool, key: u8) -> Keys {
         if extended {
+            let shift = self.shift[0] || self.shift[1];
             return match key {
+                0x49 if shift => Keys::view(Scroll::Up),
+                0x51 if shift => Keys::view(Scroll::Down),
                 // Keypad Enter and slash.
                 0x1c => Keys::one(b'\r'),
                 0x35 => Keys::one(b'/'),

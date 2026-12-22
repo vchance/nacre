@@ -165,17 +165,20 @@ pub mod console {
         /// The serial port's first I/O port; 0 where it has registers.
         pub port: u16,
         pub keyboard: bool,
-        /// The screen's size in pixels and pixels per line, each under 65536;
-        /// a width of 0 is no screen.
+        /// The screen's size in pixels and pixels per line, each under 65536
+        /// and the last under 16384; a width of 0 is no screen.
         pub width: usize,
         pub height: usize,
         pub stride: usize,
+        /// How it keeps colours (`font::Layout::code`), under 4.
+        pub layout: u8,
     }
 
     impl Argument {
         pub fn pack(self) -> u64 {
             let port = usize::from(self.port) | if self.keyboard { KEYBOARD } else { 0 };
-            (port | self.width << 16 | self.height << 32 | self.stride << 48) as u64
+            let line = self.stride | usize::from(self.layout) << 14;
+            (port | self.width << 16 | self.height << 32 | line << 48) as u64
         }
 
         pub fn unpack(word: usize) -> Argument {
@@ -184,7 +187,8 @@ pub mod console {
                 keyboard: word & KEYBOARD != 0,
                 width: word >> 16 & 0xffff,
                 height: word >> 32 & 0xffff,
-                stride: word >> 48,
+                stride: word >> 48 & 0x3fff,
+                layout: (word >> 62) as u8,
             }
         }
     }
@@ -197,4 +201,97 @@ pub mod shell {
     pub const CONSOLE: u64 = 1;
     /// Where a program the shell runs finds the console it was lent.
     pub const LENT_CONSOLE: u64 = 0;
+}
+
+/// What `root`, `vnet` and later `net` share (`docs/design-network.md` 4.1
+/// and 4.4).
+pub mod vnet {
+    /// `vnet`'s slots, as `root` fills them: the virtio-net function (with
+    /// `CONTROL` only: it can attach a DMA space and ask for a message, and
+    /// cannot claim anything), its one BAR, and the endpoint the root task's
+    /// hand-over call and, from stage N3, the stack's `ATTACH` arrive on.
+    pub const FUNCTION: u64 = 0;
+    pub const BAR: u64 = 1;
+    pub const SERVICE: u64 = 2;
+
+    /// The argument: bit 0 runs the stage N2 self-test (a static-IP
+    /// responder and sender inside `vnet`, on its own pools); the BAR's
+    /// size in pages is above `PAGES_SHIFT`.
+    pub const SELF_TEST: u64 = 1;
+    pub const PAGES_SHIFT: u32 = 8;
+
+    /// The hand-over call from the root task, unbadged, before anything
+    /// else: where the virtio structures are in the BAR. Each word is
+    /// `offset | length << 32`, of the common configuration, the notify
+    /// region and the device configuration; the fourth is the ISR's offset
+    /// (`NO_ISR` for none) and the notify multiplier above bit 32.
+    pub const CONFIG: u32 = 1;
+    pub const NO_ISR: u64 = 0xffff_ffff;
+    /// `vnet`'s answer: it has the regions and checked that they fit.
+    pub const OK: u32 = 0;
+    pub const BAD: u32 = 1;
+
+    /// Ring opcodes (4.4). `RX_POST` names pool 0, `TX` pool 1.
+    pub const ATTACH: u32 = 1;
+    pub const RX_POST: u32 = 2;
+    pub const TX: u32 = 3;
+    pub const RX_DONE: u32 = 4;
+    pub const TX_DONE: u32 = 5;
+    pub const LINK: u32 = 6;
+    /// The device is retired: no more frames, no more resets.
+    pub const GONE: u32 = 7;
+    /// Ring geometry: at least the RX and TX buffers together, so `vnet`
+    /// never waits to post a completion.
+    pub const SUBMIT: u32 = 512;
+    pub const COMPLETE: u32 = 512;
+    /// Pages of the ring memory: header and both rings, 65 984 bytes.
+    pub const RING_PAGES: usize = 17;
+    /// Pages of each pool: 256 buffers of 2 048 bytes.
+    pub const POOL_PAGES: usize = 128;
+}
+
+/// What `root`, `net` and its clients share (`docs/design-network.md` 6 and
+/// 7, stage N3).
+pub mod net {
+    /// `net`'s slots, as `root` fills them: the endpoint it serves (unbadged:
+    /// only the service can mint grants, 6.1), a send right to `vnet`'s
+    /// endpoint badged `VNET_BADGE`, and the entropy capability. The argument
+    /// is the static address in the low 32 bits and the gateway above (stage
+    /// N4's DHCP will replace it); the prefix is 24.
+    pub const SERVICE: u64 = 0;
+    pub const VNET: u64 = 1;
+    pub const ENTROPY: u64 = 2;
+    /// The badge `root` puts on `net`'s copy of `vnet`'s endpoint, and the
+    /// only one `vnet` accepts an `ATTACH` through.
+    pub const VNET_BADGE: u64 = 0x6e65_7401;
+    /// The root grant: index 0, generation 1 (`nacre_net::grant::Tree`).
+    pub const ROOT_BADGE: u64 = 1;
+    /// The badge on the one capability that may `STOP` the service, which
+    /// only `root` keeps. It names no grant: node 0 never has generation 2.
+    pub const STOP_BADGE: u64 = 2;
+
+    /// Where a client program (the test, `netcheck`) finds its grant.
+    pub const GRANT: u64 = 0;
+
+    /// Calls on a grant. The label is the operation; the answer's label is
+    /// a `nacre_net::proto::Status` code.
+    pub const INFO: u32 = 1;
+    pub const DERIVE: u32 = 2;
+    pub const REVOKE: u32 = 3;
+    pub const OPEN: u32 = 4;
+    pub const CLOSE: u32 = 5;
+    pub const ADD_GRANT: u32 = 6;
+    pub const USAGE: u32 = 7;
+    /// Stops the service (through the `STOP_BADGE` capability, which no grant
+    /// holder has, the root grant's included): sessions end, the
+    /// driver's memory is revoked so `vnet` resets the device, and `net` exits.
+    pub const STOP: u32 = 8;
+
+    /// A session's ring: 64 descriptors each way, three pages. The pool
+    /// follows it in the same memory object.
+    pub const SUBMIT: u32 = 64;
+    pub const COMPLETE: u32 = 64;
+    pub const RING_PAGES: usize = 3;
+    pub const MIN_POOL_PAGES: usize = 4;
+    pub const MAX_POOL_PAGES: usize = 512;
 }

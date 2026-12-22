@@ -14,5 +14,6 @@
 
 extern crate alloc;
 
+pub mod open;
 pub mod proto;
 pub mod service;

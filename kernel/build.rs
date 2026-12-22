@@ -2,10 +2,11 @@ use std::env;
 use std::path::PathBuf;
 use std::process::Command;
 
-const PROGRAMS: [&str; 28] = [
+const PROGRAMS: [&str; 32] = [
     "root", "lodger", "producer", "consumer", "spinner", "intruder", "heap", "fuzzer", "clock",
     "echo", "client", "threads", "serial", "console", "shell", "demo", "hog", "crash", "lazy",
-    "stubborn", "scale", "random", "large", "files", "block", "store", "esp", "bound",
+    "stubborn", "scale", "random", "large", "files", "block", "store", "esp", "bound", "nvme",
+    "vnet", "net", "netcheck",
 ];
 
 fn main() {
@@ -51,10 +52,24 @@ fn build_programs(arch: &str, dir: &std::path::Path) {
     let target_dir = out.join("user");
     let root = dir.parent().unwrap();
     // A separate target directory, so the outer build's lock is not needed.
+    // The NVMe write build (docs/design-nvme.md section 5.2).
+    let write = env::var_os("CARGO_FEATURE_NVME_WRITE").is_some();
+    let zero = env::var_os("CARGO_FEATURE_NVME_ZERO").is_some();
+    for name in ["SERIAL", "NSID", "BLOCK", "FIRST", "COUNT"] {
+        println!("cargo:rerun-if-env-changed=NACRE_NVME_{name}");
+    }
+    // The zeroing stick's driver includes the write build's; the serving
+    // stick's has neither the zero mode nor its text.
+    let features: &[&str] = match (zero, write) {
+        (true, _) => &["--features", "nvme-zero"],
+        (false, true) => &["--features", "nvme-write"],
+        (false, false) => &[],
+    };
     let status = Command::new(env::var("CARGO").unwrap())
         .current_dir(root)
+        .args(["build"])
+        .args(features)
         .args([
-            "build",
             "--release",
             "--package",
             "user",
@@ -75,7 +90,7 @@ fn build_programs(arch: &str, dir: &std::path::Path) {
     }
     println!("cargo:rerun-if-changed={}", root.join("user").display());
     // The programs use these libraries too.
-    for library in ["abi", "console", "fdt", "font", "loader", "ring", "fs", "files", "blk"] {
+    for library in ["abi", "console", "fdt", "font", "loader", "ring", "fs", "files", "blk", "nvme", "virtio", "net"] {
         println!("cargo:rerun-if-changed={}", root.join(library).display());
     }
 }

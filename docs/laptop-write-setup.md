@@ -1,0 +1,157 @@
+# Preparing the laptop's drive for the first writes
+
+Owner's decision of 2026-12-21 (`design-nvme.md` decision 4c): the first writes
+on real hardware go to a Nacre partition made in Windows, in space freed by
+shrinking C:. Nacre does not write the partition table, here or later.
+
+**Do these in order. Stop at any step that does not look as written.**
+
+## 0. Before anything
+
+1. The read-only report stick (`laptop-measurements.md`, "The NVMe report
+   stick") has run, and `NVMEREPORT-<rev>.TXT` shows the drive's serial
+   number, block size and partition table. Keep that file.
+2. A full backup of what matters on the laptop, to something that is not on
+   it.
+3. The BitLocker recovery key is saved somewhere other than the laptop
+   (`manage-bde -protectors -get C:` as administrator shows it; so does the
+   Microsoft account page). Suspending BitLocker is not needed.
+4. The laptop is on mains power and will not be used for anything else while
+   this runs.
+
+## 1. Shrink C:
+
+Disk Management (`diskmgmt.msc`), right-click C:, Shrink Volume, and shrink by
+the size you want for Nacre (20480 MB, 20 GiB, is plenty to start). Windows may
+offer less than you ask for when files sit at the end of the volume; take what
+it offers (at least 10 GiB), or stop. Nothing else is changed. The space now
+shows as **Unallocated**, after C: (a recovery partition may follow it; that is
+fine).
+
+## 2. Make the partition (administrator command prompt)
+
+    diskpart
+    list disk
+    select disk <N>
+
+Choose `<N>` as the disk that matches the report (the same size as the
+report's namespace, and the internal drive; it is normally Disk 0). Then:
+
+    list partition
+    detail disk
+
+`detail disk` must show the C: volume on it. If it does not, `exit` and stop.
+The unallocated space is not listed as a partition. Then:
+
+    create partition primary size=<the MB you freed>
+    set id=48b6bc8e-8ee2-4916-8b74-dcfd944aabca
+    gpt attributes=0x8000000000000000
+    list partition
+    detail partition
+    exit
+
+- `set id=` gives the partition Nacre's type, so Windows treats it as unknown
+  and offers nothing for it.
+- `gpt attributes=0x8000000000000000` is "no default drive letter".
+- `detail partition` must show the Nacre type and **no** volume or letter. If
+  Windows assigned a letter, run `remove` while the partition is selected. If
+  Windows asks to format a disk at any point, answer **Cancel**.
+
+Do not create a filesystem on it, and do not touch the other partitions.
+
+## 3. Read it back with the report stick
+
+Boot the NVMe report stick again. The report now lists the new partition
+(type `48b6bc8e-...`, first and last block). Keep this file as the **before**
+report (below): it holds hashes of the drive's other parts, which the later
+runs are compared with. The write and zeroing sticks are built only from it
+(`scripts/laptop-stick.py --nvme-zero NVMEREPORT-<rev>.TXT <revision>`, and
+`--nvme-write` likewise): the script takes the drive's serial number,
+namespace, block size and the partition's first block and size out of the file,
+and refuses if there is not exactly one partition of the Nacre type, if the
+partition table's checksums are not both right, if any other partition
+overlaps it, or if it reaches the backup partition table at the end of the
+drive. It then checks that what it built holds those numbers and nothing else's
+(`scripts/test-write-stick.py` tests this).
+
+## 4. What Nacre will and will not do with it
+
+- The write stick's driver is compiled for that serial number, block size,
+  first block and count, and refuses any command outside it in every build
+  (`design-nvme.md` section 5.2). The window cannot cover LBA 0 to 33.
+  What it sends: Identify, queue creation, Read, Flush and Write inside the
+  window. It never sends Write Zeroes, Dataset Management (trim), Format,
+  Sanitize, Security, Firmware or Namespace Management commands.
+- **It reads the drive's partition tables before it writes.** After Identify
+  it reads the primary and backup partition tables and checks that the
+  window it was built with is the one partition of Nacre's type, to the
+  block, with both tables' checksums right and nothing else overlapping it.
+  If anything differs, it serves the disk read-only and says on the screen
+  `nvme: WRITE GATE WITHDRAWN: <why>`. If you see that line, nothing was
+  written; stop and send the screen.
+- Its kernel range of the disk is read-only; writes go through a second
+  range that covers the window alone. The driver also checks every write, from any
+  client, against the window before it builds a command, and no client can ask the driver to shut down.
+- The partition holds old encrypted data from C:, so `files` refuses to
+  format it (correct). Nacre zeroes the window once, with a separate stick
+  (below), inside the gate (decision 5), and only if the window is exactly
+  the partition read in step 3.
+- Windows updates and firmware updates do not touch a partition of an
+  unknown type (typical; unverified here).
+- To undo: delete the partition in Disk Management (it shows as "Healthy,
+  Unknown Partition"), then Extend Volume on C:.
+
+## 5. Zero the partition, once
+
+    python3 scripts/laptop-stick.py --nvme-zero NVMEREPORT-<rev>.TXT <revision>
+
+Copy `target/laptop/nvmezero-<rev>/EFI` to a FAT32 stick and boot it. It starts
+no file service and serves nothing. On the screen, in order:
+
+- `nvz: nacre-gate: ...` and `nvz: window: ...` (check them against the report);
+- `nvz: partition table: both GPTs agree, and the one Nacre partition is the
+  window`; if it says `the partition table does not say this is the window`,
+  nothing was written;
+- `nvz: no Pearl label at either end of the window`; if the window holds a
+  formatted Nacre pool it stops (`the window holds a formatted pool; nothing
+  was written`), so it never wipes one;
+- `nvz: zeroed ...` and `nvz: verified ...` as it goes (20 GiB takes some
+  minutes), then `nvz: flushed, and every block of the window read back as
+  zero` and `nvz: complete`;
+- `nvz: the drive reports shutdown complete: safe to power off`.
+
+Only after that last line, hold the power button. It may be run again; over a
+zero window it does the same.
+
+## 6. The write stick
+
+    python3 scripts/laptop-stick.py --nvme-write NVMEREPORT-<rev>.TXT <revision>
+
+Boot it. It prints `nvme: partition table: both GPTs agree, ...` and `nvme:
+write gate: ...`, runs the file service's test on the window, and ends with
+`nvme: shut down: flushed, and the drive reports shutdown complete: safe to
+power off`. Power off only after that line. Boot the report stick once more
+and compare (below).
+
+## 7. Did anything else change? The before and after comparison
+
+**Do not boot Windows between the before and the after report.** Windows may
+legitimately change C:'s tail and the recovery partitions on any boot, and the
+comparison could not tell that from a stray write. The before report must also
+come from a report stick built from this branch: an older one lacks the hash
+lines below, and `laptop-stick.py` refuses it.
+
+The report stick also hashes the parts of the drive that must not change: the
+backup partition table (the last 33 blocks), each Windows recovery partition
+whole (up to 8 GiB), and 64 blocks just before and just after the Nacre
+partition, besides LBA 0 to 33. After step 3 keep that file as `before`; after
+the zeroing and again after the write stick, run the report stick and compare
+the `sha256 of ...` lines:
+
+    grep 'sha256 of' NVMEREPORT-before.TXT > before.txt
+    grep 'sha256 of' NVMEREPORT-after.TXT  > after.txt
+    diff before.txt after.txt && echo "nothing outside the window changed"
+
+Every line must be identical. A difference in any of them is a write outside
+the window: stop, keep both files, and do not boot Windows. (The partition
+table and `sha256 of LBA 0 to 33` line should be identical too.)

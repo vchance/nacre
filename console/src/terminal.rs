@@ -2,6 +2,8 @@
 //! screen (docs/terminal.md). ASCII only; output is untrusted and nothing here
 //! panics on any of it.
 //!
+//! A cell is a character and two colours, numbers of the 16 standard ones.
+//!
 //! Output changes `cells`; [`Terminal::flush`] draws the cells that differ
 //! from what was last drawn. So a screen is never read, and many scrolls
 //! between two flushes cost one redraw of what changed.
@@ -9,16 +11,101 @@
 //! Understood: `\r`, `\n` (down, keeping the column: the console sends
 //! `\r\n`), backspace (back a cell, and up over a wrap), tab (to the next
 //! eighth column), and `ESC [` with `A B C D` (move), `H f` (position), `J`
-//! (erase below, above or all) and `K` (erase in line). Other escape sequences
-//! and control bytes are ignored; a character outside ASCII is one `?`.
+//! (erase below, above or all), `K` (erase in line) and `m` (colours, below).
+//! Other escape sequences and control bytes are ignored; a character outside
+//! ASCII is one `?`. An escape byte starts a sequence anew wherever it comes.
+//!
+//! `m` takes: 0 reset; 1 bold, drawn as the bright colour, and 22 not; 7
+//! inverse and 27 not; 30 to 37 and 90 to 97 the foreground, 39 its default;
+//! 40 to 47 and 100 to 107 the background, 49 its default. 38 and 48 (other
+//! colours) are skipped with their operands, and anything else is ignored.
+//! Erasing and scrolling fill with the background in force.
+//!
+//! A line that scrolls off the top is kept, with its colours, in a history of
+//! `HISTORY` cells, so of `HISTORY / columns` lines, the oldest going first.
+//! [`Terminal::scroll`] moves the view a page into it and
+//! [`Terminal::to_bottom`] back. Output never moves a view that is scrolled
+//! back: it stays on its lines until they fall out of the history. Erasing
+//! adds nothing to the history.
 
 /// The most lines a terminal has.
 pub const ROWS: usize = 256;
 /// The most numbers of an escape sequence kept.
-const PARAMETERS: usize = 2;
+const PARAMETERS: usize = 16;
 const BLANK: u8 = b' ';
-/// Set in a drawn cell that had the cursor.
-const CURSOR: u8 = 0x80;
+/// The colours of a cell nothing has coloured: grey on black.
+const DEFAULT_FG: u8 = 7;
+const DEFAULT_BG: u8 = 0;
+
+/// The colours and attributes the next character is written with. All zero is
+/// the default, so that an empty terminal is all zero.
+#[derive(Clone, Copy)]
+struct Pen {
+    /// 0 for the default, else the colour's number plus one.
+    fg: u8,
+    bg: u8,
+    bold: bool,
+    inverse: bool,
+}
+
+const PLAIN: Pen = Pen {
+    fg: 0,
+    bg: 0,
+    bold: false,
+    inverse: false,
+};
+
+impl Pen {
+    /// Foreground in the low four bits, background in the high four.
+    fn colours(self) -> u8 {
+        let mut fg = self.fg.checked_sub(1).unwrap_or(DEFAULT_FG);
+        let mut bg = self.bg.checked_sub(1).unwrap_or(DEFAULT_BG);
+        if self.bold && fg < 8 {
+            fg += 8;
+        }
+        if self.inverse {
+            (fg, bg) = (bg, fg);
+        }
+        fg | bg << 4
+    }
+
+    /// What `m` with these numbers does.
+    fn select(&mut self, numbers: &[usize]) {
+        let mut numbers = numbers.iter().copied();
+        while let Some(n) = numbers.next() {
+            // Under 16 wherever it is used.
+            let colour = |from: usize, first: u8| (n - from) as u8 + first + 1;
+            match n {
+                0 => *self = PLAIN,
+                1 => self.bold = true,
+                22 => self.bold = false,
+                7 => self.inverse = true,
+                27 => self.inverse = false,
+                30..=37 => self.fg = colour(30, 0),
+                39 => self.fg = 0,
+                40..=47 => self.bg = colour(40, 0),
+                49 => self.bg = 0,
+                90..=97 => self.fg = colour(90, 8),
+                100..=107 => self.bg = colour(100, 8),
+                // 5;n or 2;r;g;b follow: not to be read as colours of ours.
+                38 | 48 => match numbers.next() {
+                    Some(5) => _ = numbers.next(),
+                    Some(2) => _ = numbers.nth(2),
+                    _ => return,
+                },
+                _ => {}
+            }
+        }
+    }
+}
+
+/// A move of the view by one page.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Scroll {
+    /// Towards older lines.
+    Up,
+    Down,
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum State {
@@ -27,10 +114,12 @@ enum State {
     Sequence,
 }
 
-pub struct Terminal<const CELLS: usize> {
+pub struct Terminal<const CELLS: usize, const HISTORY: usize = 0> {
     cells: [u8; CELLS],
-    /// What is on the screen: a byte and `CURSOR`, or 0 for not yet drawn.
-    drawn: [u8; CELLS],
+    colours: [u8; CELLS],
+    /// What is on the screen: a byte and its colours, or a byte of 0 for not
+    /// yet drawn.
+    drawn: [(u8, u8); CELLS],
     /// Whether a line is the rest of the one above, which was full.
     wrapped: [bool; ROWS],
     columns: usize,
@@ -42,20 +131,32 @@ pub struct Terminal<const CELLS: usize> {
     state: State,
     numbers: [usize; PARAMETERS],
     number: usize,
+    /// The sequence has bytes that make it none of ours to colour by.
+    private: bool,
+    pen: Pen,
+    /// The lines that have scrolled off, `columns` cells each: a ring of
+    /// which `oldest` is the first of `kept` lines.
+    history: [u8; HISTORY],
+    history_colours: [u8; HISTORY],
+    oldest: usize,
+    kept: usize,
+    /// Lines the view is above the bottom, at most `kept`.
+    back: usize,
 }
 
-impl<const CELLS: usize> Default for Terminal<CELLS> {
+impl<const CELLS: usize, const HISTORY: usize> Default for Terminal<CELLS, HISTORY> {
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl<const CELLS: usize> Terminal<CELLS> {
+impl<const CELLS: usize, const HISTORY: usize> Terminal<CELLS, HISTORY> {
     /// A terminal of no size, which takes output and draws nothing.
     pub const fn new() -> Self {
         Terminal {
             cells: [0; CELLS],
-            drawn: [0; CELLS],
+            colours: [0; CELLS],
+            drawn: [(0, 0); CELLS],
             wrapped: [false; ROWS],
             columns: 0,
             rows: 0,
@@ -65,11 +166,18 @@ impl<const CELLS: usize> Terminal<CELLS> {
             state: State::Text,
             numbers: [0; PARAMETERS],
             number: 0,
+            private: false,
+            pen: PLAIN,
+            history: [0; HISTORY],
+            history_colours: [0; HISTORY],
+            oldest: 0,
+            kept: 0,
+            back: 0,
         }
     }
 
     /// Makes it `columns` by `rows`, fewer rows if `CELLS` cannot hold them,
-    /// and empties it: the next `flush` draws every cell.
+    /// and empties it and its history: the next `flush` draws every cell.
     pub fn resize(&mut self, columns: usize, rows: usize) {
         self.columns = columns.min(CELLS);
         self.rows = match self.columns {
@@ -79,11 +187,65 @@ impl<const CELLS: usize> Terminal<CELLS> {
         if self.rows == 0 {
             self.columns = 0;
         }
+        self.pen = PLAIN;
         self.cells.fill(BLANK);
-        self.drawn.fill(0);
+        self.colours.fill(PLAIN.colours());
+        self.drawn.fill((0, 0));
         self.wrapped.fill(false);
         (self.column, self.row, self.full) = (0, 0, false);
         self.state = State::Text;
+        (self.oldest, self.kept, self.back) = (0, 0, 0);
+    }
+
+    /// The most lines of history at this width.
+    pub fn capacity(&self) -> usize {
+        HISTORY.checked_div(self.columns).unwrap_or(0)
+    }
+
+    /// How many lines the view is scrolled back.
+    pub fn scrolled(&self) -> usize {
+        self.back
+    }
+
+    /// Moves the view a page, which is a line less than the screen so that
+    /// one stays in sight, but no further than the history goes.
+    pub fn scroll(&mut self, way: Scroll) {
+        let page = self.rows.saturating_sub(1).max(1);
+        self.back = match way {
+            Scroll::Up => (self.back + page).min(self.kept),
+            Scroll::Down => self.back.saturating_sub(page),
+        };
+    }
+
+    /// Back to the screen itself.
+    pub fn to_bottom(&mut self) {
+        self.back = 0;
+    }
+
+    /// Where in the history line `n` of it, counted from the oldest, begins.
+    fn kept_line(&self, n: usize) -> usize {
+        (self.oldest + n) % self.capacity() * self.columns
+    }
+
+    /// Keeps the screen's top line, which is about to go.
+    fn keep(&mut self) {
+        let capacity = self.capacity();
+        if capacity == 0 {
+            return;
+        }
+        let at = self.kept_line(self.kept % capacity);
+        let width = self.columns;
+        self.history[at..at + width].copy_from_slice(&self.cells[..width]);
+        self.history_colours[at..at + width].copy_from_slice(&self.colours[..width]);
+        if self.kept < capacity {
+            self.kept += 1;
+        } else {
+            self.oldest = (self.oldest + 1) % capacity;
+        }
+        // A view that is back stays on its lines while the history has them.
+        if self.back > 0 {
+            self.back = (self.back + 1).min(self.kept);
+        }
     }
 
     pub fn size(&self) -> (usize, usize) {
@@ -103,8 +265,19 @@ impl<const CELLS: usize> Terminal<CELLS> {
         &self.cells[row * self.columns..(row + 1) * self.columns]
     }
 
+    /// The foreground and background of the cell at `column`, `row`, which
+    /// must be on the screen.
+    pub fn colours(&self, column: usize, row: usize) -> (u8, u8) {
+        let colours = self.colours[row * self.columns + column];
+        (colours & 15, colours >> 4)
+    }
+
     pub fn feed(&mut self, byte: u8) {
         if self.rows == 0 {
+            return;
+        }
+        if byte == 0x1b {
+            self.state = State::Escape;
             return;
         }
         match self.state {
@@ -113,6 +286,7 @@ impl<const CELLS: usize> Terminal<CELLS> {
                 self.state = if byte == b'[' {
                     self.numbers = [0; PARAMETERS];
                     self.number = 0;
+                    self.private = false;
                     State::Sequence
                 } else {
                     State::Text
@@ -126,7 +300,7 @@ impl<const CELLS: usize> Terminal<CELLS> {
                 }
                 b';' => self.number = (self.number + 1).min(PARAMETERS),
                 // Intermediate and private bytes.
-                0x20..=0x3f => {}
+                0x20..=0x3f => self.private = true,
                 0x40..=0x7e => {
                     self.state = State::Text;
                     self.sequence(byte);
@@ -138,7 +312,6 @@ impl<const CELLS: usize> Terminal<CELLS> {
 
     fn text(&mut self, byte: u8) {
         match byte {
-            0x1b => self.state = State::Escape,
             b'\r' => (self.column, self.full) = (0, false),
             b'\n' => {
                 self.full = false;
@@ -161,7 +334,9 @@ impl<const CELLS: usize> Terminal<CELLS> {
             (self.column, self.full) = (0, false);
             self.down(true);
         }
-        self.cells[self.row * self.columns + self.column] = byte;
+        let at = self.row * self.columns + self.column;
+        self.cells[at] = byte;
+        self.colours[at] = self.pen.colours();
         if self.column + 1 < self.columns {
             self.column += 1;
         } else {
@@ -186,16 +361,25 @@ impl<const CELLS: usize> Terminal<CELLS> {
         if self.row + 1 < self.rows {
             self.row += 1;
         } else {
+            self.keep();
             let end = self.rows * self.columns;
             self.cells.copy_within(self.columns..end, 0);
-            self.cells[end - self.columns..end].fill(BLANK);
+            self.colours.copy_within(self.columns..end, 0);
+            self.erase(end - self.columns, end);
             self.wrapped.copy_within(1..self.rows, 0);
         }
         self.wrapped[self.row] = wrap;
     }
 
     fn sequence(&mut self, last: u8) {
-        let [first, second] = self.numbers;
+        let [first, second, ..] = self.numbers;
+        if last == b'm' {
+            if !self.private {
+                let count = (self.number + 1).min(PARAMETERS);
+                self.pen.select(&self.numbers[..count]);
+            }
+            return;
+        }
         let n = first.max(1);
         self.full = false;
         let at = self.row * self.columns + self.column;
@@ -228,19 +412,40 @@ impl<const CELLS: usize> Terminal<CELLS> {
 
     fn erase(&mut self, from: usize, to: usize) {
         self.cells[from..to].fill(BLANK);
+        // The background in force, without the rest of the pen.
+        let pen = Pen {
+            bg: self.pen.bg,
+            ..PLAIN
+        };
+        self.colours[from..to].fill(pen.colours());
     }
 
-    /// Calls `draw` with each cell that has changed: its column, line, byte
-    /// and whether the cursor is on it.
-    pub fn flush(&mut self, draw: &mut dyn FnMut(usize, usize, u8, bool)) {
+    /// Calls `draw` with each cell of the view that has changed: its column,
+    /// line, byte, foreground, background and whether the cursor is on it.
+    /// Under the cursor the two colours are already swapped. Scrolled back,
+    /// the view's top lines are history and the screen's lines are lower by as
+    /// many, the cursor with them.
+    pub fn flush(&mut self, draw: &mut dyn FnMut(usize, usize, u8, u8, u8, bool)) {
         for row in 0..self.rows {
             for column in 0..self.columns {
                 let at = row * self.columns + column;
-                let cursor = (column, row) == (self.column, self.row);
-                let now = self.cells[at] | if cursor { CURSOR } else { 0 };
+                let cursor = (column, row) == (self.column, self.row + self.back);
+                let (byte, mut colours) = if row < self.back {
+                    let from = self.kept_line(self.kept - self.back + row) + column;
+                    (self.history[from], self.history_colours[from])
+                } else {
+                    let from = at - self.back * self.columns;
+                    (self.cells[from], self.colours[from])
+                };
+                if cursor {
+                    colours = colours.rotate_left(4);
+                }
+                // The top bit of a byte of ours is free: the cursor.
+                let now = (byte | u8::from(cursor) << 7, colours);
                 if self.drawn[at] != now {
                     self.drawn[at] = now;
-                    draw(column, row, now & !CURSOR, cursor);
+                    let (fg, bg) = (colours & 15, colours >> 4);
+                    draw(column, row, byte, fg, bg, cursor);
                 }
             }
         }

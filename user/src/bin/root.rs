@@ -16,7 +16,7 @@ use user::link::{large, stubborn};
 #[cfg(target_arch = "x86_64")]
 use user::ports_create;
 use user::rights::{ALL, CONTROL, EXECUTE, GRANT, READ, RECEIVE, SEND, SIGNAL, SPEND, WAIT};
-use user::spawn::{Give, Program, spawn_then};
+use user::spawn::{DEEP_STACK_PAGES, Give, Program, STACK_PAGES, spawn_then, spawn_with};
 use user::{
     context_bind, context_set, create_context, wait_until,
     BUDGET, Error, Fault, Message, allocate, call, clock, create_endpoint, create_notification,
@@ -67,6 +67,11 @@ fn start(
     start_then(boot, name, argument, capabilities, pages, &mut |_| {})
 }
 
+/// [`start`] for the file service on a partition, on a deeper stack.
+fn start_files(boot: &Boot, argument: u64, capabilities: &[Give]) -> Option<u64> {
+    start_on(boot, "files", argument, capabilities, FILES_PAGES, DEEP_STACK_PAGES, &mut |_| {})
+}
+
 /// `start`, calling `ready` with the child before it runs.
 fn start_then(
     boot: &Boot,
@@ -74,6 +79,18 @@ fn start_then(
     argument: u64,
     capabilities: &[Give],
     pages: usize,
+    ready: &mut dyn FnMut(u64),
+) -> Option<u64> {
+    start_on(boot, name, argument, capabilities, pages, STACK_PAGES, ready)
+}
+
+fn start_on(
+    boot: &Boot,
+    name: &str,
+    argument: u64,
+    capabilities: &[Give],
+    pages: usize,
+    stack_pages: u64,
     ready: &mut dyn FnMut(u64),
 ) -> Option<u64> {
     let budget = match split(BUDGET, pages) {
@@ -91,7 +108,7 @@ fn start_then(
         argument,
         capabilities: &gives[..capabilities.len() + 1],
     };
-    let started = spawn_then(&program, budget, ready);
+    let started = spawn_with(&program, budget, stack_pages, ready);
     // The child has its own capability to the budget, if it started.
     let _ = delete(budget);
     match started {
@@ -744,6 +761,7 @@ fn interactive(boot: &Boot) -> Result<(), &'static str> {
         argument.width = screen.width;
         argument.height = screen.height;
         argument.stride = screen.stride;
+        argument.layout = screen.layout;
     }
     if let Some([data, command, line]) = keyboard() {
         for (from, to, rights) in [
@@ -940,11 +958,33 @@ fn wires() -> Result<Wires, Error> {
 
 /// How long the storage manager may take, including the driver's own waits.
 const VIRTIO_PATIENCE: u64 = 60_000_000_000;
+/// The longest `wait_ended` sleeps between two looks.
+const LONGEST_PAUSE: u64 = 100_000_000;
 
 /// Starts the driver, the storage manager, the EFI updater, and the file
 /// service on the data partition.
 fn virtio(boot: &Boot) -> Result<(), &'static str> {
+    // The NVMe driver's endpoint, until the drive has been shut down: when
+    // something fails on the way, the drive is still shut down before this
+    // returns, so that a failed run does not end with power cut at a drive
+    // with a volatile cache full.
+    let mut asked = None;
+    let result = virtio_steps(boot, &mut asked);
+    if let Some(endpoint) = asked
+        && result.is_err()
+    {
+        let _ = nvme_shutdown(endpoint);
+    }
+    result
+}
+
+fn virtio_steps(boot: &Boot, asked: &mut Option<u64>) -> Result<(), &'static str> {
     use user::files::wiring;
+    // The NVMe driver instead, where there is a function it may have
+    // (docs/design-nvme.md). The EFI partition of such a disk is another
+    // system's: it is handed out read-only and nothing updates it.
+    let nvme = !boot.image("nvme").is_empty() && nvme_there();
+    let name = if nvme { "nvme" } else { "block" };
     let driver_ep = create_endpoint(BUDGET).map_err(|_| "virtio-blk could not make an endpoint")?;
     let client_ep = create_endpoint(BUDGET).map_err(|_| "could not make a client endpoint")?;
     let files_ep = create_endpoint(BUDGET).map_err(|_| "could not make a files endpoint")?;
@@ -952,28 +992,44 @@ fn virtio(boot: &Boot) -> Result<(), &'static str> {
         give(CONTROL_SLOT as u64, 0, CONTROL, 0),
         give(driver_ep, 1, RECEIVE, 0),
     ];
-    let block = start(boot, "block", 0, &driver, PAGES).ok_or("virtio-blk did not start")?;
+    // The NVMe driver's bring-up is deeper than the usual first stack allows
+    // with any margin.
+    let block = start_on(boot, name, 0, &driver, PAGES, DEEP_STACK_PAGES, &mut |_| {})
+        .ok_or("the disk driver did not start")?;
+    if nvme {
+        *asked = Some(driver_ep);
+    }
     // Reading the disk and validating GPT can outlast a client's first
     // request deadline. Start those clocks only when store can receive.
     let partitions = create_notification(BUDGET).map_err(|_| "no storage readiness notification")?;
+    // The clients hold the driver's endpoint badged already: a holder may add
+    // a badge once, so an unbadged one could derive the shutdown badge.
+    let store_cap = derive(driver_ep, SEND | GRANT, nacre_blk::CLIENT_BADGE).map_err(|_| "could not badge the driver for the storage manager")?;
     let manager = [
         give(partitions, 2, SIGNAL, 0),
-        give(driver_ep, 0, SEND | GRANT, 0),
+        give(store_cap, 0, SEND | GRANT, 0),
         give(client_ep, 1, RECEIVE, 0),
     ];
-    let store = start(boot, "store", 0, &manager, 2048).ok_or("storage manager did not start")?;
+    let store = start(boot, "store", u64::from(nvme), &manager, 2048).ok_or("storage manager did not start")?;
+    // The child holds its own; this slot is for the next capability.
+    delete(store_cap).map_err(|_| "could not release the storage manager's capability")?;
     wait_until(partitions, 0, clock().saturating_add(VIRTIO_PATIENCE))
         .map_err(|_| "storage manager did not finish partition discovery")?;
     delete(partitions).map_err(|_| "could not release storage readiness notification")?;
     let esp_cap = derive(client_ep, SEND | GRANT, 1).map_err(|_| "could not badge the EFI partition")?;
     let data_cap = derive(client_ep, SEND | GRANT, 2).map_err(|_| "could not badge the data partition")?;
-    let esp = start(boot, "esp", 0, &[give(esp_cap, 0, SEND | GRANT, 0)], PAGES).ok_or("the EFI updater did not start")?;
+    let esp = if nvme {
+        None
+    } else {
+        let esp = start(boot, "esp", 0, &[give(esp_cap, 0, SEND | GRANT, 0)], PAGES);
+        Some(esp.ok_or("the EFI updater did not start")?)
+    };
     let grants = derive(files_ep, SEND | GRANT, 0).map_err(|_| "no capability for grants")?;
     let service = [
         give(files_ep, wiring::SERVICE, ALL, 0),
         give(data_cap, 2, SEND | GRANT, 0),
     ];
-    let files = start(boot, "files", wiring::ROLE_DISK_SERVICE as u64, &service, FILES_PAGES).ok_or("the file service did not start")?;
+    let files = start_files(boot, wiring::ROLE_DISK_SERVICE as u64, &service).ok_or("the file service did not start")?;
     let note = start(
         boot,
         "files",
@@ -982,57 +1038,344 @@ fn virtio(boot: &Boot) -> Result<(), &'static str> {
         PAGES,
     )
     .ok_or("the data partition client did not start")?;
-    wait_ended(esp, "the EFI updater did not end")?;
-    wait_ended(note, "the data partition client did not end")?;
+    if let Some(esp) = esp {
+        wait_ended(esp, "the EFI updater did not end")?;
+    }
+    // A pool the size of a laptop's partition takes the client longer than a
+    // test's, in an emulator most of all.
+    wait_ended_for(note, "the data partition client did not end", 10 * VIRTIO_PATIENCE)?;
     domain_end(files).map_err(|_| "the file service did not end")?;
     wait_ended(files, "the file service did not end")?;
     // Both ranges, while the storage manager is still the driver's client.
-    let range = take_range(data_cap)?;
+    // A disk with no partition of the pool type has none to hand out.
+    let range = match take_range(data_cap) {
+        Ok(range) => Some(range),
+        Err(what) => {
+            println!("root: no range for the data partition ({what}); the file service is not started again");
+            None
+        }
+    };
     let ready = create_notification(BUDGET).map_err(|_| "could not make a notification")?;
     let go = create_notification(BUDGET).map_err(|_| "could not make a notification")?;
     let bound_cap = derive(client_ep, SEND | GRANT, 1).map_err(|_| "could not badge the EFI partition")?;
+    let bound_driver = derive(driver_ep, SEND | GRANT, nacre_blk::CLIENT_BADGE).map_err(|_| "could not badge the driver for the range client")?;
     let bound = start(
         boot,
         "bound",
-        0,
+        u64::from(nvme),
         &[
             give(bound_cap, 0, SEND | GRANT, 0),
-            give(driver_ep, 1, SEND | GRANT, 0),
+            give(bound_driver, 1, SEND | GRANT, 0),
             give(ready, 2, SIGNAL, 0),
             give(go, 3, WAIT, 0),
         ],
         PAGES,
     )
     .ok_or("the range client did not start")?;
+    delete(bound_driver).map_err(|_| "could not release the range client's capability")?;
     let give_up = clock().saturating_add(VIRTIO_PATIENCE);
     wait_until(ready, 0, give_up).map_err(|_| "the range client did not take its range")?;
     domain_end(store).map_err(|_| "storage manager did not end")?;
     signal(go).map_err(|_| "could not release the range client")?;
     wait_ended(bound, "the range client did not end")?;
     // The pool is already on the partition. This start calls the driver.
-    let direct = [
-        give(files_ep, wiring::SERVICE, ALL, 0),
-        give(driver_ep, 2, SEND | GRANT, 0),
-        give(range, 3, READ, 0),
-    ];
-    let files = start(boot, "files", wiring::ROLE_DISK_RANGE as u64, &direct, FILES_PAGES)
-        .ok_or("the file service did not start again")?;
-    let reread = start(
-        boot,
-        "files",
-        wiring::ROLE_REREAD as u64,
-        &[give(grants, wiring::SERVICE, SEND | GRANT, FILES_GRANT)],
-        PAGES,
-    )
-    .ok_or("the second reader did not start")?;
-    wait_ended(reread, "the second reader did not end")?;
-    domain_end(files).map_err(|_| "the file service did not end")?;
-    domain_end(block).map_err(|_| "virtio-blk did not end")?;
+    let mut again = None;
+    if let Some(range) = range {
+        let files_driver = derive(driver_ep, SEND | GRANT, nacre_blk::CLIENT_BADGE).map_err(|_| "could not badge the driver for the file service")?;
+        let direct = [
+            give(files_ep, wiring::SERVICE, ALL, 0),
+            give(files_driver, 2, SEND | GRANT, 0),
+            give(range, 3, READ, 0),
+        ];
+        let files = start_files(boot, wiring::ROLE_DISK_RANGE as u64, &direct)
+            .ok_or("the file service did not start again")?;
+        delete(files_driver).map_err(|_| "could not release the file service's capability")?;
+        let reread = start(
+            boot,
+            "files",
+            wiring::ROLE_REREAD as u64,
+            &[give(grants, wiring::SERVICE, SEND | GRANT, FILES_GRANT)],
+            PAGES,
+        )
+        .ok_or("the second reader did not start")?;
+        wait_ended(reread, "the second reader did not end")?;
+        domain_end(files).map_err(|_| "the file service did not end")?;
+        again = Some([files, reread, range]);
+    }
+    // An NVMe driver that can write ends the way a drive wants to be ended:
+    // flushed and shut down, so that power may be removed. It then ends by
+    // itself; one with nothing to shut down is ended here, as the other
+    // driver is.
+    let shut = nvme && nvme_shutdown(driver_ep).is_ok();
+    *asked = None;
+    if !shut {
+        domain_end(block).map_err(|_| "virtio-blk did not end")?;
+    }
     wait_ended(block, "virtio-blk did not end")?;
-    for held in [esp, note, reread, files, store, block, bound, driver_ep, client_ep, files_ep, esp_cap, data_cap, grants, bound_cap, ready, go, range] {
+    for held in [note, files, store, block, bound, driver_ep, client_ep, files_ep, esp_cap, data_cap, grants, bound_cap, ready, go]
+        .into_iter()
+        .chain(esp)
+        .chain(again.into_iter().flatten())
+    {
         delete(held).map_err(|_| "virtio-blk could not delete")?;
     }
     Ok(())
+}
+
+/// How long `vnet`'s self-test may take, with its own waits.
+const NET_PATIENCE: u64 = 60_000_000_000;
+
+/// The virtio-net hand-over (`docs/design-network.md` 4.1, decision 5).
+///
+/// The root task, not the driver, finds and claims the function, so `vnet`
+/// never holds the device control: with `CONTROL_SLOT` a driver could claim
+/// any function and take any BAR or interrupt line, and a compromised
+/// network driver is the likeliest compromised driver (the network is the
+/// attacker, `docs/design-network.md` 3). `vnet` gets exactly three
+/// capabilities: the function (`CONTROL`, which attaches a DMA space and asks
+/// for its message, and nothing else), the one BAR that holds every virtio
+/// structure (read and write, to map it), and an endpoint to receive on. The
+/// root task keeps none of the first two.
+///
+/// Everything that can be refused without spending the function is checked
+/// before the claim, as `block` does: the ids (modern virtio-net only), the
+/// kernel's mark (`TRUSTED` refused), and that the common, notify and device
+/// structures exist and sit in one BAR. A device whose structures span
+/// several BARs is refused: QEMU puts them all in one, and one BAR keeps
+/// `vnet`'s table and this check small. After the claim the BAR's size is
+/// known, and every structure must lie inside it. The features are read by
+/// `vnet` after its reset, so a device without `ACCESS_PLATFORM` still costs
+/// the function (open question 5).
+fn network(boot: &Boot) -> Result<(), &'static str> {
+    // With the service (`net`) in the kernel's images, `vnet` serves it; without,
+    // `vnet` runs its own self-test (stage N2).
+    let with_net = !boot.image("net").is_empty();
+    use abi::dma::quality::{CONFINED, TRUSTED, WEAKER};
+    use nacre_virtio::net::{is_net, Refuse};
+    use user::link::vnet::{BAR, CONFIG, FUNCTION, NO_ISR, OK, PAGES_SHIFT, SELF_TEST, SERVICE};
+    let control = CONTROL_SLOT as u64;
+    let mut index = 0;
+    let function = loop {
+        let Some(function) = user::pci_info(control, index, 0).map_err(|_| "no device control")? else {
+            return Err("no virtio-net function");
+        };
+        match is_net(function.vendor, function.device) {
+            Ok(()) => break function,
+            Err(Refuse::Transitional) => return Err("virtio-net is transitional (0x1000); refused before the claim"),
+            Err(_) => index += 1,
+        }
+    };
+    let mark = function.quality & (CONFINED | WEAKER | TRUSTED);
+    if mark & TRUSTED != 0 || mark & CONFINED == 0 {
+        return Err("virtio-net is not confined; refused before the claim");
+    }
+    let region = |which| match user::pci_virtio(control, index, which) {
+        Ok(Some(region)) if region.length > 0 => Ok(Some(region)),
+        Ok(_) => Ok(None),
+        Err(_) => Err("no device control"),
+    };
+    let (Some(common), Some(notify), Some(device)) = (region(1)?, region(2)?, region(4)?) else {
+        return Err("virtio-net lacks a common, notify or device structure; refused before the claim");
+    };
+    let isr = region(3)?;
+    let bar = common.bar;
+    if notify.bar != bar || device.bar != bar || isr.as_ref().is_some_and(|isr| isr.bar != bar) {
+        return Err("virtio-net structures span several BARs; refused before the claim");
+    }
+    let word = |offset: u64, length: u64| -> Result<u64, &'static str> {
+        let (Ok(offset), Ok(length)) = (u32::try_from(offset), u32::try_from(length)) else {
+            return Err("virtio-net structure out of range; refused before the claim");
+        };
+        Ok(u64::from(offset) | u64::from(length) << 32)
+    };
+    let multiplier = u32::try_from(notify.multiplier).map_err(|_| "virtio-net notify multiplier out of range")?;
+    let isr_offset = match &isr {
+        Some(isr) => u32::try_from(isr.offset).map_err(|_| "virtio-net ISR out of range")?.into(),
+        None => NO_ISR,
+    };
+    let words = [
+        word(common.offset, common.length)?,
+        word(notify.offset, notify.length)?,
+        word(device.offset, device.length)?,
+        isr_offset | u64::from(multiplier) << 32,
+    ];
+
+    let (function_cap, claimed) = user::pci_claim(control, function.address).map_err(|_| "virtio-net could not be claimed")?;
+    // From here the function is spent if anything fails: say so and stop.
+    let handed = (|| {
+        if claimed & (CONFINED | WEAKER | TRUSTED) != mark {
+            return Err("virtio-net mark changed at the claim");
+        }
+        let (base, pages) = match user::pci_info(control, index, usize::from(bar)) {
+            Ok(Some(info)) => info.bar,
+            _ => return Err("virtio-net lost its function"),
+        };
+        let bytes = (pages as u64).saturating_mul(4096);
+        let inside = |offset: u64, length: u64| offset.checked_add(length).is_some_and(|end| end <= bytes);
+        // vnet maps its queue windows 128 MiB after the BAR.
+        if !nacre_virtio::net::bar_fits(usize::try_from(bytes).unwrap_or(usize::MAX)) {
+            return Err("virtio-net BAR is empty or larger than 128 MiB; refused");
+        }
+        if base == 0
+            || pages == 0
+            || !inside(common.offset, common.length)
+            || !inside(notify.offset, notify.length)
+            || !inside(device.offset, device.length)
+            || isr.as_ref().is_some_and(|isr| !inside(isr.offset, 1))
+        {
+            return Err("virtio-net structures do not fit their BAR");
+        }
+        let memory = device_memory(control, base, pages).map_err(|_| "virtio-net BAR could not be taken")?;
+        Ok((memory, pages as u64))
+    })();
+    let (memory, pages) = match handed {
+        Ok(handed) => handed,
+        Err(what) => {
+            let _ = delete(function_cap);
+            return Err(what);
+        }
+    };
+    let Ok(service) = create_endpoint(BUDGET) else {
+        // The function is spent and nobody will use it: neither it nor its
+        // registers stay with the root task.
+        let _ = delete(function_cap);
+        let _ = delete(memory);
+        return Err("could not make vnet's endpoint");
+    };
+    let gives = [
+        give(function_cap, FUNCTION, CONTROL, 0),
+        give(memory, BAR, READ | user::rights::WRITE, 0),
+        give(service, SERVICE, RECEIVE, 0),
+    ];
+    let argument = if with_net { pages << PAGES_SHIFT } else { SELF_TEST | pages << PAGES_SHIFT };
+    let started = start_on(boot, "vnet", argument, &gives, PAGES, DEEP_STACK_PAGES, &mut |_| {});
+    // The root task keeps neither the function nor its registers.
+    let _ = delete(function_cap);
+    let _ = delete(memory);
+    let vnet = started.ok_or("vnet did not start")?;
+    let answer = call(service, &Message::new(CONFIG, words), 0, clock().saturating_add(NET_PATIENCE));
+    if !matches!(answer, Ok(ref a) if a.label == OK) {
+        println!("root: vnet refused the hand-over");
+    }
+    if with_net {
+        net_service(boot, vnet, service)?;
+    }
+    wait_ended_for(vnet, "vnet did not end", NET_PATIENCE)?;
+    let _ = delete(vnet);
+    let _ = delete(service);
+    println!("root: vnet ended");
+    Ok(())
+}
+
+/// The network service on the driver (`docs/design-network.md` 6.2, stage
+/// N3): `net` gets the only unbadged copy of its endpoint, a send right to
+/// `vnet`'s endpoint that carries the one badge `vnet` takes an `ATTACH`
+/// through, and the right to read the generator. This program keeps the root
+/// grant (badge 1, minted here once, before the unbadged copy goes) and
+/// gives it to the test client, `netcheck`, which derives what it needs. It
+/// keeps `STOP`, a capability with a badge of its own that no grant has.
+/// The address is slirp's documented one (8.3); stage N4's DHCP replaces it.
+/// When the test client ends, the service is ended, and the driver, which
+/// sees its ring memory go, resets the device and stops.
+fn net_service(boot: &Boot, vnet: u64, vnet_ep: u64) -> Result<(), &'static str> {
+    use user::link::net::{self as wire, ROOT_BADGE, STOP_BADGE, VNET_BADGE};
+    const NET_STACK_PAGES: u64 = 64;
+    let _ = vnet;
+    let net_ep = create_endpoint(BUDGET).map_err(|_| "could not make the service's endpoint")?;
+    let root_grant = derive(net_ep, SEND | GRANT, ROOT_BADGE).map_err(|_| "could not mint the root grant")?;
+    let stop = derive(net_ep, SEND, STOP_BADGE).map_err(|_| "could not mint the STOP capability")?;
+    let to_vnet = derive(vnet_ep, SEND | GRANT, VNET_BADGE).map_err(|_| "could not badge the driver's endpoint")?;
+    let gives = [
+        give(net_ep, wire::SERVICE, ALL, 0),
+        give(to_vnet, wire::VNET, SEND | GRANT, 0),
+        give(ENTROPY_SLOT as u64, wire::ENTROPY, READ, 0),
+    ];
+    let address = u64::from(u32::from_be_bytes([10, 0, 2, 15])) | u64::from(u32::from_be_bytes([10, 0, 2, 2])) << 32;
+    let net = start_on(boot, "net", address, &gives, PAGES, NET_STACK_PAGES, &mut |_| {}).ok_or("net did not start")?;
+    // Only the service holds the unbadged endpoint from here on.
+    let _ = delete(net_ep);
+    let _ = delete(to_vnet);
+    if boot.image("netcheck").is_empty() {
+        return Err("no test client in this kernel");
+    }
+    let check = start(boot, "netcheck", 0, &[give(root_grant, wire::GRANT, SEND | GRANT, 0)], PAGES)
+        .ok_or("netcheck did not start")?;
+    let _ = delete(root_grant);
+    let result = wait_ended_for(check, "netcheck did not end", NET_PATIENCE);
+    println!("root: netcheck ended");
+    // `STOP`: the service revokes the driver's memory, and the driver resets
+    // the device and ends.
+    let stopped = call(stop, &Message::new(wire::STOP, [0; 4]), 0, clock().saturating_add(NET_PATIENCE));
+    if !matches!(stopped, Ok(ref a) if a.label == 0) {
+        println!("root: net did not take STOP");
+        let _ = domain_end(net);
+    }
+    let _ = delete(stop);
+    let ended = wait_ended_for(net, "net did not end", NET_PATIENCE);
+    let _ = delete(check);
+    let _ = delete(net);
+    println!("root: net ended");
+    result.and(ended)
+}
+
+/// The read-only report of an NVMe drive (`docs/laptop-measurements.md`):
+/// the driver alone, in its report mode. No storage manager, no file service,
+/// no client: nothing that could write.
+fn nvme_report(boot: &Boot) -> Result<(), &'static str> {
+    let unused = create_endpoint(BUDGET).map_err(|_| "could not make an endpoint")?;
+    let driver = [give(CONTROL_SLOT as u64, 0, CONTROL, 0), give(unused, 1, RECEIVE, 0)];
+    let report = start_on(boot, "nvme", 2, &driver, PAGES, DEEP_STACK_PAGES, &mut |_| {})
+        .ok_or("the NVMe driver did not start")?;
+    // A controller that does not answer is waited for twice by the driver, at
+    // most about two minutes each.
+    wait_ended_for(report, "the NVMe report did not end", 6 * VIRTIO_PATIENCE)
+}
+
+/// The NVMe zeroing stick (`docs/design-nvme.md` section 15): the driver
+/// alone, in its zero mode. No storage manager, no file service, no client.
+fn nvme_zero(boot: &Boot) -> Result<(), &'static str> {
+    let unused = create_endpoint(BUDGET).map_err(|_| "could not make an endpoint")?;
+    let driver = [give(CONTROL_SLOT as u64, 0, CONTROL, 0), give(unused, 1, RECEIVE, 0)];
+    let zero = start_on(boot, "nvme", 3, &driver, PAGES, DEEP_STACK_PAGES, &mut |_| {})
+        .ok_or("the NVMe driver did not start")?;
+    // Zeroing a window of tens of GiB, reading it back, and a drive's shutdown.
+    let ended = wait_ended_for(zero, "the NVMe zeroing did not end", 3600 * 1_000_000_000);
+    if ended.is_err() {
+        // This driver serves no one, so it cannot be asked to shut down: it is
+        // stopped. Nothing it writes can leave the window (the gate), but
+        // until it is stopped it may still have been zeroing inside it.
+        println!("root: the NVMe zeroing did not end in an hour; stopping the driver. It may still have been zeroing inside the window, so the window may be partly zero: run the zeroing stick again");
+        let stopped = domain_end(zero).is_ok();
+        println!("root: the NVMe driver is {}", if stopped { "stopped" } else { "NOT stopped: do not trust the drive's state" });
+    }
+    ended
+}
+
+/// Asks the NVMe driver to flush and shut its drive down, and waits for the
+/// answer. A driver with nothing to shut down says so and goes on. `Ok` when
+/// the driver took the request and has ended its session loop.
+fn nvme_shutdown(driver_ep: u64) -> Result<(), &'static str> {
+    let sender = derive(driver_ep, SEND, nacre_blk::SHUTDOWN_BADGE).map_err(|_| "no capability to ask the driver to shut down")?;
+    let message = Message::new(nacre_blk::op::SHUTDOWN, [0; 4]);
+    let answer = call(sender, &message, 0, clock().saturating_add(VIRTIO_PATIENCE));
+    let _ = delete(sender);
+    match answer {
+        Ok(answer) if answer.label == nacre_blk::answer::OK => Ok(()),
+        _ => Err("the driver did not shut its drive down"),
+    }
+}
+
+/// Whether there is an NVMe function (class 01 08 02) a driver may claim
+/// confined.
+fn nvme_there() -> bool {
+    let mut index = 0;
+    while let Ok(Some(function)) = user::pci_info(CONTROL_SLOT as u64, index, 0) {
+        if function.class == 0x01_0802 && function.quality & abi::dma::quality::CONFINED != 0 {
+            return true;
+        }
+        index += 1;
+    }
+    false
 }
 
 /// `HANDOFF` on a badged storage-manager endpoint. The range capability.
@@ -1047,16 +1390,31 @@ fn take_range(endpoint: u64) -> Result<u64, &'static str> {
 }
 
 fn wait_ended(domain: u64, what: &'static str) -> Result<(), &'static str> {
-    let give_up = clock().saturating_add(VIRTIO_PATIENCE);
-    loop {
+    wait_ended_for(domain, what, VIRTIO_PATIENCE)
+}
+
+fn wait_ended_for(domain: u64, what: &'static str, patience: u64) -> Result<(), &'static str> {
+    let give_up = clock().saturating_add(patience);
+    // Never signalled: waiting on it is a sleep, so that the program being
+    // waited for has the core.
+    let never = create_notification(BUDGET).map_err(|_| what)?;
+    // The pause doubles. A deadline that comes preempts whatever best-effort
+    // work runs, so on a slow enough machine a program woken every
+    // millisecond leaves the others no time to run.
+    let mut pause = 1_000_000;
+    let ended = loop {
         let info = domain_info(domain).map_err(|_| what)?;
         if info.state == abi::domain::state::ENDED {
-            return Ok(());
+            break Ok(());
         }
         if clock() > give_up {
-            return Err(what);
+            break Err(what);
         }
-    }
+        let _ = wait_until(never, u64::MAX, clock().saturating_add(pause));
+        pause = (pause * 2).min(LONGEST_PAUSE);
+    };
+    let _ = delete(never);
+    ended
 }
 
 fn main(_: usize) {
@@ -1082,6 +1440,27 @@ fn main(_: usize) {
     if !boot.image("scale").is_empty() {
         if let Err(what) = scale(&boot) {
             println!("root: WRONG, scale: {what}");
+        }
+        return;
+    }
+    // The NVMe zeroing stick carries the driver and this marker alone.
+    if !boot.image("zero").is_empty() {
+        if let Err(what) = nvme_zero(&boot) {
+            println!("nvz: STOPPED: {what}");
+        }
+        return;
+    }
+    // The NVMe report stick carries the driver and this marker alone.
+    if !boot.image("report").is_empty() {
+        if let Err(what) = nvme_report(&boot) {
+            println!("nvr: status: STOPPED: {what}");
+        }
+        return;
+    }
+    // A kernel built with the `net` feature carries `vnet` alone.
+    if !boot.image("vnet").is_empty() {
+        if let Err(what) = network(&boot) {
+            println!("root: WRONG, {what}");
         }
         return;
     }

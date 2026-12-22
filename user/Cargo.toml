@@ -12,10 +12,22 @@ font = { path = "../font" }
 loader = { path = "../loader" }
 nacre-files = { path = "../files" }
 nacre-blk = { path = "../blk" }
+nacre-virtio = { path = "../virtio" }
+nacre-net = { path = "../net" }
+nacre-nvme = { path = "../nvme" }
 nacre-fat = { path = "../fat" }
 nacre-store = { path = "../store" }
+nacre-gpt = { path = "../gpt" }
 nacre-fs = { path = "../fs", default-features = false }
 ring = { path = "../ring" }
+
+[features]
+# The `nvme` driver can write, inside the window its build names
+# (docs/design-nvme.md section 5.2). The kernel's `nvme-write` turns it on.
+nvme-write = ["nacre-nvme/write"]
+# The zeroing stick's driver: the write build, and the program that zeroes the
+# window once (docs/design-nvme.md section 15). Never in the stick that serves.
+nvme-zero = ["nvme-write"]
 
 [lib]
 path = "src/lib.rs"
@@ -158,6 +170,26 @@ test = false
 bench = false
 
 [[bin]]
+name = "nvme"
+test = false
+bench = false
+
+[[bin]]
 name = "bound"
+test = false
+bench = false
+
+[[bin]]
+name = "vnet"
+test = false
+bench = false
+
+[[bin]]
+name = "net"
+test = false
+bench = false
+
+[[bin]]
+name = "netcheck"
 test = false
 bench = false
