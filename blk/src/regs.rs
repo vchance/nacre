@@ -8,6 +8,24 @@ use nacre_virtio::BringUp;
 
 pub use nacre_virtio::{fail, offered_features, Bar, Queue, Regs, BAR_BYTES};
 
+/// The device did not report status 0 within the driver's patience.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ResetStuck;
+
+/// Resets the device and waits until it reads status 0 (virtio 1.2, section
+/// 2.4.2). Call it before the DMA space is attached and before any queue
+/// address is written: until the reset finishes, a device that served a
+/// previous instance may still reach the addresses that instance gave it.
+/// `give_up` is asked between reads and bounds the wait. On `Err` the
+/// status is `FAILED` and the device must not be used.
+pub fn reset_first(bar: &mut impl Regs, give_up: impl FnMut() -> bool) -> Result<(), ResetStuck> {
+    if nacre_virtio::reset(bar, give_up) {
+        Ok(())
+    } else {
+        Err(ResetStuck)
+    }
+}
+
 /// Programs queue 0 at `queue` and sets `DRIVER_OK`. On refusal the status
 /// is `FAILED` and the queue is not enabled.
 pub fn bring_up(bar: &mut impl Regs, mark: Mark, offer: Offer, queue: Queue) -> Result<(), Refuse> {
