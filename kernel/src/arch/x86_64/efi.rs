@@ -220,7 +220,7 @@ pub fn free_ram(mut f: impl FnMut(usize, usize)) {
 }
 
 /// Whether every range the firmware's runtime services use lies below `limit`.
-#[cfg(any(feature = "bench", feature = "nvme-report"))]
+#[cfg(any(feature = "bench", feature = "nvme-report", feature = "storage-bench"))]
 pub fn runtime_below(limit: u64) -> bool {
     const RUNTIME: u64 = 1 << 63;
     map_entries()
@@ -335,6 +335,9 @@ extern "efiapi" fn efi_main(image: *mut c_void, table: *mut SystemTable) -> Stat
         // disk that is not a USB stick.
         #[cfg(feature = "nvme-report")]
         super::nvmereport::at_boot(image, services, (*table).runtime_services);
+        // The storage bench: a report the last run left is put on the stick.
+        #[cfg(feature = "storage-bench")]
+        super::benchreport::at_boot(image, services, (*table).runtime_services);
         exit_boot_services(image, services);
     }
     // SAFETY: the firmware no longer runs the machine. Interrupts stay off, and

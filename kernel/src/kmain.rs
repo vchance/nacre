@@ -192,6 +192,10 @@ pub fn kmain() -> ! {
     // Saves the report and shows it, and restarts when asked to.
     #[cfg(all(feature = "bench", target_arch = "x86_64"))]
     arch::laptop::finish();
+    // The storage bench's report: saved for the next boot, which writes it
+    // to the stick, and shown.
+    #[cfg(all(feature = "storage-bench", target_arch = "x86_64"))]
+    arch::benchreport::finish();
     // The NVMe report: saved for the next boot, or shown and not written.
     #[cfg(all(feature = "nvme-report", target_arch = "x86_64"))]
     arch::nvmereport::finish();

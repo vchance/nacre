@@ -39,7 +39,10 @@ target/laptop/nacre-nvmewrite-<rev>.img (or nacre-nvmezero-<rev>.img).
 With --nvme-bench the kernel is REVISION's `nvme-write` build with `storage-bench`
 (docs/storage-bench.md): the same gate and window as --nvme-write, and the client on
 the pool is the storage bench, which writes and reads files inside the window
-and prints its figures on the screen. It is a write stick: the owner builds and
+and prints its figures on the screen. It also has them written, once the run has ended
+(a restart in between, in which the drive is not started), to the stick it was loaded
+from as BENCH-NVME-<rev>.TXT: every `bench:` and `files: timing:` line, the pool-reopen
+verdict, the gate line and the revision. That file goes only to the stick's FAT volume. It is a write stick: the owner builds and
 runs it, in the window and with the checks of docs/laptop-write-setup.md. It leaves
 target/laptop/nvmebench-<rev>/EFI and target/laptop/nacre-nvmebench-<rev>.img.
 
@@ -189,7 +192,7 @@ def write_environment(environment, window):
                 NACRE_NVME_COUNT=str(window["count"]))
 
 
-def check_write_image(image, window, zero):
+def check_write_image(image, window, zero, bench=False):
     """Raises `Refused` unless the kernel image holds exactly the driver the
     stick is for: the write build's line (or the zeroing build's) once, the
     other builds' never, and the gate's own text, with the report's numbers,
@@ -201,6 +204,8 @@ def check_write_image(image, window, zero):
         # The write build's line is a prefix of nothing else's: the zeroing build says "zero (".
         if other in image:
             raise Refused(f"the image holds another build of the driver: {other.decode()!r}")
+    if bench and image.count(b"nacre storage bench report, revision") != 1:
+        raise Refused("the bench's report file text is not in the image exactly once")
     if not zero and b"nvz: nacre NVMe zeroing stick" in image:
         raise Refused("the serving stick holds the zeroing stick's text")
     text = gate_text(window).encode()
@@ -294,6 +299,9 @@ def main():
     if write:
         feature = ",".join(features)
         environment = write_environment(os.environ, window)
+        if bench:
+            # The name of the report file the bench writes to the stick (BENCH-NVME-<rev>.TXT).
+            environment["NACRE_STORAGE_BENCH_REV"] = short
     subprocess.run(["cargo", "build", "-q", "--release", "-p", "kernel", "--features", feature,
                     "--target", TARGET, "--target-dir", build],
                    cwd=source, check=True, env=environment)
@@ -303,7 +311,7 @@ def main():
     if write:
         with open(kernel, "rb") as f:
             try:
-                check_write_image(f.read(), window, zero)
+                check_write_image(f.read(), window, zero, bench)
             except Refused as why:
                 sys.exit(f"{kernel}: {why}; not a stick for the owner's disk")
 

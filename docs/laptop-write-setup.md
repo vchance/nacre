@@ -133,6 +133,21 @@ write gate: ...`, runs the file service's test on the window, and ends with
 power off`. Power off only after that line. Boot the report stick once more
 and compare (below).
 
+### The bench stick (S0)
+
+    python3 scripts/laptop-stick.py --nvme-bench NVMEREPORT-<rev>.TXT <revision>
+
+The same gate, window and checks as the write stick, with the storage bench
+as the client (`docs/storage-bench.md`). When the run has ended it prints
+`bench report: SAVED in firmware memory` and **restarts by itself**: let it.
+The second boot does not start the driver or touch the drive; it writes
+`BENCH-NVME-<rev>.TXT` to the USB stick (the FAT volume it was loaded from,
+and nowhere else) and shows the report on the screen, page after page, until
+you hold the power button. Take the stick out after the line `written:
+BENCH-NVME-...`. The drive's power-off line from the first boot (`nvme: shut
+down ...`) comes before the restart. If the run hangs, there is no file: the
+figures are on the screen only.
+
 ## 7. Did anything else change? The before and after comparison
 
 **Do not boot Windows between the before and the after report.** Windows may

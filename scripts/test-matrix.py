@@ -38,6 +38,7 @@ import binascii
 import concurrent.futures
 import contextlib
 import hashlib
+import importlib.util
 import os
 import random
 import re
@@ -164,18 +165,20 @@ LAPTOP_NACRE = (1955739648, 2 * 1024 * 1024)
 # The zeroing stick's window: the laptop's Nacre partition cut to 32 MiB, so
 # that the line writes and reads back 32 MiB and not 20 GiB.
 ZERO_WINDOW = (LAPTOP_NACRE[0], 65536)
+# The revision the bench kernels name in the report file they write.
+BENCH_REV = "matrix"
 NVME_KERNELS = {
     "write": ("nvme-write", NVME_GATE),
     "laptop": ("nvme-write", dict(NVME_GATE, NACRE_NVME_FIRST=str(LAPTOP_NACRE[0]), NACRE_NVME_COUNT=str(LAPTOP_NACRE[1]))),
     "zero": ("nvme-zero", dict(NVME_GATE, NACRE_NVME_FIRST=str(ZERO_WINDOW[0]), NACRE_NVME_COUNT=str(ZERO_WINDOW[1]))),
     # The storage bench (docs/storage-bench.md): the write build's gate with the
     # bench as the client; and the virtio-blk kernel with it.
-    "bench": ("nvme-write,storage-bench", NVME_GATE),
+    "bench": ("nvme-write,storage-bench", dict(NVME_GATE, NACRE_STORAGE_BENCH_REV=BENCH_REV)),
     # The write build that also reads the boot options (`restart-test`,
     # docs/restart-r5.md): the root task ends the NVMe driver among commits.
     # Its build refuses a gate that is not the test drive's.
     "restart": ("nvme-restart-test", NVME_GATE),
-    "vbench": ("storage-bench", {}),
+    "vbench": ("storage-bench", {"NACRE_STORAGE_BENCH_REV": BENCH_REV}),
 }
 
 
@@ -1567,8 +1570,17 @@ def check_bench(text):
         "bench: the pool opened again holds what the bench wrote",
         "bench: done",
         "[kernel] root exited",
-        "all programs done, kernel still running",
+        # The report file's text, as the kernel printed it (docs/storage-bench.md),
+        # and saved for the next boot in the firmware's variables.
+        "==== bench report begins ====",
+        f"nacre storage bench report, revision {BENCH_REV}",
+        "run: complete (the client reached 'bench: done')",
+        "pool opened again: holds what the bench wrote",
+        "report: end",
+        "==== bench report ends ====",
+        "bench report: SAVED in firmware memory",
     ))
+    problems += check_bench_report(text)
     for bad in ("WRONG", "panic"):
         if bad in text:
             problems.append(f"saw '{bad}'")
@@ -1619,9 +1631,42 @@ def check_bench(text):
     return problems, figures
 
 
+def check_bench_report(text):
+    """The report the bench kernel printed holds every `bench:` and
+    `files: timing:` line of the run, in order, and says nothing else of it."""
+    begin, end = text.find("==== bench report begins ===="), text.find("==== bench report ends ====")
+    if begin < 0 or end < begin:
+        return []
+    report = text[begin:end]
+    run = text[:begin]
+    problems = []
+    for prefix in ("bench: ", "files: timing: "):
+        lines = [l for l in run.splitlines() if l.startswith(prefix)]
+        if not lines:
+            problems.append(f"no '{prefix}' lines in the run")
+        problems += [f"the report lacks {l!r}" for l in lines if l + "\n" not in report]
+    if "nacre-gate: " in run and not [l for l in report.splitlines() if l.startswith("nvme: nacre-gate: ")]:
+        problems.append("the report lacks the gate line")
+    return problems
+
+
 def run_bench(machine, name, log, timeout):
-    """One boot of the bench on a blank disk; report only."""
-    text = boot_once(machine["command"], log, timeout)
+    """One boot of the bench on a blank disk; report only. The kernel saves its
+    report file's text in the firmware's variables and restarts, which `-no-reboot`
+    makes the end of the boot (the second boot, which writes the file to the
+    stick, is `scripts/test-laptop-stick.py --nvme-bench`)."""
+    variables = os.path.join(OUT, name + "-vars.fd")
+    laptop_stick = importlib.util.spec_from_file_location("laptop_stick", os.path.join(ROOT, "scripts", "test-laptop-stick.py"))
+    module = importlib.util.module_from_spec(laptop_stick)
+    laptop_stick.loader.exec_module(module)
+    with open(variables, "wb") as f:
+        f.write(module.empty_variables())
+    command = []
+    for argument in machine["command"]:
+        command.append(argument)
+        if argument == f"if=pflash,format=raw,readonly=on,file={firmware()}":
+            command += ["-drive", f"if=pflash,format=raw,file={variables}"]
+    text = boot_once(command, log, timeout)
     problems, figures = check_bench(text)
     problems += check_memory(text, machine["ram"])
     machine["bench_note"] = "EMULATION (QEMU, TCG): " + ", ".join(figures)

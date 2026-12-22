@@ -51,6 +51,8 @@ nvme-write = ["block"]
 # The `block` kernel whose client on the data partition is the storage bench
 # (docs/storage-bench.md): a marker image tells the root task. With `nvme-write`
 # it is the write stick's bench, which writes only inside that stick's window.
+# It also keeps the figures and, as the report stick does, has them written to
+# the USB stick it was loaded from (`benchreport`).
 # Not combined with `shell`, `scale`, `nvme-report`, `nvme-zero`, `net`.
 storage-bench = ["block"]
 # The kernel only writes a report of the machine's PCI tree and DMAR table to

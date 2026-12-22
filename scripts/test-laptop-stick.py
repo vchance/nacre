@@ -230,13 +230,19 @@ class Machine:
             stick += ",cache.direct=on,aio=native"
         smp = f"{args.cores * args.threads},sockets=1,cores={args.cores},threads={args.threads}"
         machine = "q35"
-        if args.hardware_report or args.nvme_report:
+        if args.hardware_report or args.nvme_report or args.nvme_bench:
             # KVM remaps interrupts only with the split irqchip.
             machine += ",kernel-irqchip=split" if args.kvm else ""
             self.drive = os.path.join(work, "nvme.img")
-            self.before = bytes(matrix.windows_gpt())
-            with open(self.drive, "wb") as f:
-                f.write(self.before)
+            if args.nvme_bench:
+                # The matrix's test drive: its Nacre partition is the gate's window.
+                matrix.make_disk(self.drive)
+                with open(self.drive, "rb") as f:
+                    self.before = f.read()
+            else:
+                self.before = bytes(matrix.windows_gpt())
+                with open(self.drive, "wb") as f:
+                    f.write(self.before)
             # The stick is booted, not whatever is on the drive.
             disk[-1] += ",bootindex=0"
             # QEMU's root port advertises a Hot-Plug Capable slot unless told
@@ -466,6 +472,55 @@ def nvme_report(work, image, args):
     return problems
 
 
+def nvme_bench(work, image, args):
+    """The problems with what the storage bench stick did and wrote: the image
+    is the matrix's bench kernel (the write build with `storage-bench`, the
+    matrix's gate, NACRE_STORAGE_BENCH_REV=matrix). It runs the bench, saves
+    its report, restarts; the second boot writes BENCH-NVME-matrix.TXT to the
+    stick without starting the driver. The drive is checked outside the window."""
+    matrix = load("matrix", "test-matrix.py")
+    machine = Machine(work, image, args)
+    try:
+        machine.wait("bench report: SAVED in firmware memory", args.timeout)
+        machine.wait("bench report: written: BENCH-NVME-matrix.TXT", 300)
+        time.sleep(1)
+    finally:
+        machine.stop()
+        print(f"log: {machine.log}")
+    log = machine.text()
+    problems = []
+    with open(machine.drive, "rb") as f:
+        after = f.read()
+    layout = matrix.SMALL
+    outside = lambda d: (d[:layout.first * 512], d[(layout.first + layout.count) * 512:])
+    if outside(after) != outside(machine.before):
+        problems.append("THE NVMe DRIVE CHANGED OUTSIDE THE GATE'S WINDOW")
+    # The second boot stops at the entry point, before the kernel proper runs,
+    # so before the driver is looked at.
+    if log.count("hello from nacre") != 1:
+        problems.append(f"the kernel ran {log.count('hello from nacre')} times; once is the bench's run")
+    files = {n: c for n, c in files_in_root(image).items() if n.startswith("BENCH-NVME-")}
+    if list(files) != ["BENCH-NVME-matrix.TXT"]:
+        return problems + [f"expected BENCH-NVME-matrix.TXT on the stick, found {list(files)}"]
+    text = files["BENCH-NVME-matrix.TXT"].decode("ascii")
+    print(f"on the stick: BENCH-NVME-matrix.TXT, {len(text)} bytes\n{text}")
+    if "\r\n" not in text or text.replace("\r\n", "").count("\n"):
+        problems.append("the file's line ends are not all CR LF")
+    begin = log.find("==== bench report begins ====")
+    run = log[:begin].replace("\r", "")
+    flat = text.replace("\r\n", "\n")
+    for prefix in ("bench: ", "files: timing: "):
+        lines = [l for l in run.splitlines() if l.startswith(prefix)]
+        if not lines:
+            problems.append(f"no {prefix!r} lines in the run")
+        problems += [f"the file lacks {l!r}" for l in lines if l + "\n" not in flat]
+    for want in ("nacre storage bench report, revision matrix", "nvme: nacre-gate: serial=NACRE-QEMU-0001 nsid=1 block=512 first=2048 count=65536;",
+                 "run: complete", "pool opened again: holds what the bench wrote", "report: end"):
+        if want not in flat:
+            problems.append(f"missing {want!r}")
+    return problems
+
+
 def check_cost(text, ceiling):
     found = re.search(r"^program: cycles of a VERSION call +(\d+) ", text, re.MULTILINE)
     if not found:
@@ -489,6 +544,8 @@ def main():
     parser.add_argument("--max-call-cycles", type=int)
     parser.add_argument("--hardware-report", action="store_true")
     parser.add_argument("--nvme-report", action="store_true")
+    parser.add_argument("--nvme-bench", action="store_true",
+                        help="the matrix's storage bench kernel: runs, saves, restarts, writes BENCH-NVME-matrix.TXT")
     parser.add_argument("--no-iommu", action="store_true")
     parser.add_argument("--hot-plug-port", action="store_true",
                         help="the drive's root port has a Hot-Plug Capable slot (refused)")
@@ -503,12 +560,12 @@ def main():
         sys.exit("more guest processors than the host has")
     work = tempfile.mkdtemp(prefix="nacre-stick-")
     image = os.path.join(work, "stick.img")
-    if args.hardware_report or args.nvme_report:
+    if args.hardware_report or args.nvme_report or args.nvme_bench:
         shutil.copy(args.image, image)
         if args.hot_plug_option:
             with open(image, "wb") as f:
                 f.write(with_options(args.image, b"hot-plug-ports=00:03.0\n"))
-        problems = (nvme_report if args.nvme_report else hardware_report)(work, image, args)
+        problems = (nvme_bench if args.nvme_bench else nvme_report if args.nvme_report else hardware_report)(work, image, args)
         for problem in problems:
             print("WRONG:", problem)
         print("ok" if not problems else "failed")
