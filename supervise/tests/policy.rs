@@ -618,6 +618,7 @@ fn net_dying_while_the_driver_backs_off_is_its_own_counted_death() {
     // `rewire_failed`; the restart is counted and backs off.
     let own = s.died(1, 1500);
     assert!(matches!(own[1], Action::Restart { instance: 1, counted: true, .. }), "{own:?}");
+}
 
 // ---- Rewire: cycles, several dependencies, outstanding rewires ----
 
