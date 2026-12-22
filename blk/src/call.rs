@@ -147,8 +147,8 @@ pub const SHUTDOWN_BADGE: u64 = 0x5348_5554;
 /// The badge of the capability the storage manager holds to ask for
 /// partitions' ranges ([`op::RANGE`]), and nothing else: not `SHUTDOWN`, not
 /// `RELEASE`, no session. Root derives it from the unbadged endpoint, as it
-/// does [`SHUTDOWN_BADGE`]. Distinct from every [`client_badge`] (those carry
-/// the instance above bit 31 and bit 0 set).
+/// does [`SHUTDOWN_BADGE`]. Distinct from every [`client_badge`] (their low
+/// 32 bits are 1, this one's are not).
 pub const RANGE_BADGE: u64 = 0x5247_4e47;
 
 /// What an answer's label says. A medium error also names the block in word 0.
@@ -552,8 +552,6 @@ mod badge_tests {
         // It is not the supervisor's, and no client's.
         assert_ne!(RANGE_BADGE, SHUTDOWN_BADGE);
         assert!((0..64).all(|i| client_badge(i) != RANGE_BADGE));
-        // So SHUTDOWN and RELEASE, which want exactly the supervisor's, refuse it.
-        assert_ne!(RANGE_BADGE, SHUTDOWN_BADGE);
         assert_eq!(answer::NOT_PERMITTED, 8);
     }
 

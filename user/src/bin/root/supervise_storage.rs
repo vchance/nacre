@@ -291,17 +291,12 @@ struct Extent {
 /// A range of `extent` from the driver's current instance. A write range that
 /// the instance refuses (its gate is withdrawn, or the table changed) is asked
 /// again read-only when `fall_back`; the file service then serves read-only.
-fn fresh_range(driver_ep: u64, extent: Extent, fall_back: bool) -> Result<u64, &'static str> {
+fn fresh_range(sender: Option<u64>, extent: Extent, fall_back: bool) -> Result<u64, &'static str> {
     let mut write = extent.write;
     // `RANGE` is answered to the range badge (and the supervisor's): root asks
-    // with the least privileged.
-    let sender = derive(driver_ep, SEND, nacre_blk::RANGE_BADGE).map_err(|_| "no capability to ask the driver for a range")?;
-    let outcome = fresh_range_with(sender, extent, &mut write, fall_back);
-    let _ = delete(sender);
-    outcome
-}
-
-fn fresh_range_with(driver_ep: u64, extent: Extent, write: &mut bool, fall_back: bool) -> Result<u64, &'static str> {
+    // with the least privileged, a capability it derived once at the start.
+    let driver_ep = sender.ok_or("no capability to ask the driver for a range")?;
+    let write = &mut write;
     loop {
         let message = Message::new(op::RANGE, [extent.start, extent.blocks, u64::from(*write), 0]);
         match call(driver_ep, &message, 1, clock().saturating_add(nacre_blk::DRIVER_CALL_WAIT_NS)) {
@@ -321,6 +316,9 @@ struct State<'a> {
     nvme: bool,
     files_ep: u64,
     driver_ep: u64,
+    /// The driver's endpoint badged `RANGE_BADGE`, derived once; `None` if it
+    /// could not be (a restart then gets no range, and the pair is given up).
+    range_sender: Option<u64>,
     function: Option<u64>,
     events: u64,
     extent: Extent,
@@ -372,6 +370,7 @@ pub fn run(
         nvme,
         files_ep,
         driver_ep,
+        range_sender: derive(driver_ep, SEND, nacre_blk::RANGE_BADGE).ok(),
         function,
         events,
         extent: Extent { start: 0, blocks: 0, write: false },
@@ -393,6 +392,9 @@ pub fn run(
         end_and_reap(running, alive.map(|_| driver_ep), &mut st.pending);
     }
     let _ = delete(st.events);
+    if let Some(sender) = st.range_sender.take() {
+        let _ = delete(sender);
+    }
     (result, Outcome { driver: st.driver.take(), range: st.range, closed: st.closed })
 }
 
@@ -669,7 +671,7 @@ fn driver_died(
                 }
                 // A range from the new instance: the old one went with the old budget.
                 let _ = delete(st.range);
-                match fresh_range(st.driver_ep, st.extent, st.latch.is_set()) {
+                match fresh_range(st.range_sender, st.extent, st.latch.is_set()) {
                     Ok(range) => st.range = range,
                     Err(why) => {
                         println!("root: {why}");

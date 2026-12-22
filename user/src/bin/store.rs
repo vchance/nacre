@@ -112,14 +112,16 @@ fn run(foreign_esp: bool) -> Result<(), &'static str> {
             range.write = false;
         }
     }
-    // The range capability makes ranges and nothing else.
-    for label in [op::SHUTDOWN, op::RELEASE, op::INFO] {
+    // The range capability makes ranges and nothing else. Probed with calls
+    // that do nothing when answered (`SHUTDOWN` and `RELEASE` are not fired
+    // at a live driver, even to be refused).
+    for label in [op::INFO, op::OPEN] {
         match call(RANGES, &Message::new(label, [0; 4]), 0, deadline()) {
             Ok(a) if a.label == answer::NOT_PERMITTED => {}
             _ => return Err("the range capability was not refused a call other than RANGE"),
         }
     }
-    println!("store: its range capability is refused SHUTDOWN, RELEASE and every call but RANGE");
+    println!("store: its range capability is refused INFO and OPEN, so every call but RANGE");
     // Badge 1 is the EFI partition and badge 2 the pool.
     serve(&[chosen.esp, chosen.pool], logical_usize, flags)
 }

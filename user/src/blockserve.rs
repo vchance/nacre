@@ -166,6 +166,7 @@ pub fn serve(
         }
         if asked == op::RANGE {
             drop_slot(brought);
+            drop_slot(incoming.message.slots[1]);
             if !nacre_blk::range_allowed(incoming.badge) {
                 finish(answer_slot, answer::NOT_PERMITTED, [0; 4], None);
                 continue;
@@ -176,6 +177,7 @@ pub fn serve(
         }
         if asked == op::RELEASE {
             drop_slot(brought);
+            drop_slot(incoming.message.slots[1]);
             if incoming.badge != SHUTDOWN_BADGE {
                 finish(answer_slot, answer::INVALID, [0; 4], None);
                 continue;
@@ -190,6 +192,7 @@ pub fn serve(
         }
         if asked == op::SHUTDOWN {
             drop_slot(brought);
+            drop_slot(incoming.message.slots[1]);
             if incoming.badge != SHUTDOWN_BADGE {
                 finish(answer_slot, answer::INVALID, [0; 4], None);
                 continue;
