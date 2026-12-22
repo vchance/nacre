@@ -17,7 +17,8 @@ use user::{allocate, call, clock, map, println, Message};
 
 const ENDPOINT: u64 = 0;
 const AT: usize = 0x4000_b000_0000;
-const PATIENCE_NS: u64 = 15_000_000_000;
+/// Longer than `store`'s own wait on the driver.
+const PATIENCE_NS: u64 = nacre_blk::ESP_CALL_WAIT_NS;
 const PAGE: usize = 4096;
 const BOOT: &[&str] = &["EFI", "BOOT", "BOOTX64.EFI"];
 const OTHER: &[&str] = &["EFI", "BOOT", "BOOTB.EFI"];

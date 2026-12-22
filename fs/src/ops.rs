@@ -754,7 +754,7 @@ impl<D: BlockDevice> Fs<D> {
         let chunk = record.chunk_size();
         let mut base = offset / chunk * chunk;
         while base < end {
-            if let Some(bytes) = self.chunk(&mut src, file.object, base)? {
+            if let Some(bytes) = self.chunk_bytes(&mut src, file.object, base)? {
                 // The part of the stored bytes that falls in [offset, end).
                 let from = offset.max(base);
                 let to = end.min(base + bytes.len() as u64);

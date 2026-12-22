@@ -25,8 +25,10 @@ use crate::window;
 #[cfg(all(feature = "nvme-zero", any(feature = "nvme-write", feature = "block", feature = "nvme-report")))]
 compile_error!("the NVMe zeroing stick is a kernel of its own: not with nvme-write, block or nvme-report");
 
-#[cfg(all(feature = "restart-test", any(not(target_arch = "x86_64"), feature = "shell", feature = "scale", feature = "nvme-write", feature = "nvme-report", feature = "nvme-zero", feature = "net", feature = "net-service")))]
-compile_error!("restart-test is the x86-64 block kernel with the options image: not with shell, scale, nvme-write, nvme-report, nvme-zero or net");
+#[cfg(all(feature = "restart-test", any(not(target_arch = "x86_64"), feature = "shell", feature = "scale", feature = "storage-bench", feature = "nvme-write", feature = "nvme-report", feature = "nvme-zero", feature = "net", feature = "net-service")))]
+compile_error!("restart-test is the x86-64 block kernel with the options image: not with shell, scale, storage-bench, nvme-write, nvme-report, nvme-zero or net");
+#[cfg(all(feature = "storage-bench", any(feature = "shell", feature = "scale", feature = "nvme-report", feature = "nvme-zero", feature = "net", feature = "net-service")))]
+compile_error!("the storage bench is a kernel of its own: only with block and nvme-write");
 
 mod programs {
     macro_rules! program {
@@ -45,7 +47,7 @@ mod programs {
     pub const IMAGES: [(&str, &[u8]); 2] = [("scale", program!("scale")), ("bench", b"1")];
     /// The virtio-blk and NVMe drivers and the storage manager (docs/storage.md). The
     /// test kernel's seventeen images stay as they are.
-    #[cfg(all(feature = "block", not(any(feature = "shell", feature = "scale", feature = "nvme-report", feature = "nvme-zero", feature = "net", feature = "net-service"))))]
+    #[cfg(all(feature = "block", not(feature = "storage-bench"), not(any(feature = "shell", feature = "scale", feature = "nvme-report", feature = "nvme-zero", feature = "net", feature = "net-service"))))]
     pub const IMAGES: [(&str, &[u8]); 6] = [
         ("block", program!("block")),
         ("nvme", program!("nvme")),
@@ -53,6 +55,18 @@ mod programs {
         ("esp", program!("esp")),
         ("files", program!("files")),
         ("bound", program!("bound")),
+    ];
+    /// The same, and a marker entry that makes the client on the data
+    /// partition the storage bench (docs/storage-bench.md).
+    #[cfg(all(feature = "storage-bench", not(any(feature = "shell", feature = "scale", feature = "nvme-report", feature = "nvme-zero", feature = "net", feature = "net-service"))))]
+    pub const IMAGES: [(&str, &[u8]); 7] = [
+        ("block", program!("block")),
+        ("nvme", program!("nvme")),
+        ("store", program!("store")),
+        ("esp", program!("esp")),
+        ("files", program!("files")),
+        ("bound", program!("bound")),
+        ("sbench", b"1"),
     ];
     /// The NVMe report stick: the driver, which reads and reports only, and a
     /// marker entry that tells the root task to run it and nothing else.

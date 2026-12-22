@@ -48,6 +48,11 @@ net-tcp = ["net-service"]
 # 5.2): only inside the window that NACRE_NVME_SERIAL, _NSID, _BLOCK, _FIRST
 # and _COUNT name at build time. Without this the driver cannot write.
 nvme-write = ["block"]
+# The `block` kernel whose client on the data partition is the storage bench
+# (docs/storage-bench.md): a marker image tells the root task. With `nvme-write`
+# it is the write stick's bench, which writes only inside that stick's window.
+# Not combined with `shell`, `scale`, `nvme-report`, `nvme-zero`, `net`.
+storage-bench = ["block"]
 # The kernel only writes a report of the machine's PCI tree and DMAR table to
 # the USB stick it was loaded from, while the firmware still runs the machine
 # (docs/design-nvme.md section 7). It claims no device and boots no further.

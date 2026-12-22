@@ -1043,7 +1043,11 @@ fn virtio_steps(boot: &Boot, asked: &mut Option<u64>) -> Result<(), &'static str
     let store = start(boot, "store", u64::from(nvme), &manager, 2048).ok_or("storage manager did not start")?;
     // The child holds its own; this slot is for the next capability.
     delete(store_cap).map_err(|_| "could not release the storage manager's capability")?;
-    wait_until(partitions, 0, clock().saturating_add(VIRTIO_PATIENCE))
+    // `store` makes a handful of driver calls (INFO, OPEN, the table's reads),
+    // each answered within `DRIVER_CALL_WAIT_NS` or failed; the first failure
+    // ends its discovery. So one call at its longest, then the time to give up
+    // and exit, bounds the wait; slow successes are not what this is for.
+    wait_until(partitions, 0, clock().saturating_add(2 * nacre_blk::DRIVER_CALL_WAIT_NS))
         .map_err(|_| "storage manager did not finish partition discovery")?;
     delete(partitions).map_err(|_| "could not release storage readiness notification")?;
     let esp_cap = derive(client_ep, SEND | GRANT, 1).map_err(|_| "could not badge the EFI partition")?;
@@ -1060,10 +1064,13 @@ fn virtio_steps(boot: &Boot, asked: &mut Option<u64>) -> Result<(), &'static str
         give(data_cap, 2, SEND | GRANT, 0),
     ];
     let files = start_files(boot, wiring::ROLE_DISK_SERVICE as u64, &service).ok_or("the file service did not start")?;
+    // The `storage-bench` kernel's marker: the client on the data partition
+    // is the bench, not the boot counter (`docs/storage-bench.md`).
+    let bench = !boot.image("sbench").is_empty();
     let note = start(
         boot,
         "files",
-        wiring::ROLE_NOTE as u64,
+        if bench { wiring::ROLE_BENCH } else { wiring::ROLE_NOTE } as u64,
         &[give(grants, wiring::SERVICE, SEND | GRANT, FILES_GRANT)],
         PAGES,
     )
@@ -1074,6 +1081,14 @@ fn virtio_steps(boot: &Boot, asked: &mut Option<u64>) -> Result<(), &'static str
     // A pool the size of a laptop's partition takes the client longer than a
     // test's, in an emulator most of all.
     wait_ended_for(note, "the data partition client did not end", 10 * VIRTIO_PATIENCE)?;
+    // The bench's client holds a buffer and a heap: given back now, for the
+    // second start of the file service (the other client is small).
+    let note = if bench {
+        delete(note).map_err(|_| "could not release the bench client")?;
+        None
+    } else {
+        Some(note)
+    };
     domain_end(files).map_err(|_| "the file service did not end")?;
     wait_ended(files, "the file service did not end")?;
     // Both ranges, while the storage manager is still the driver's client.
@@ -1110,7 +1125,7 @@ fn virtio_steps(boot: &Boot, asked: &mut Option<u64>) -> Result<(), &'static str
     wait_ended(bound, "the range client did not end")?;
     // What the first start and its helpers left is not needed again. This
     // program has few slots, and a supervised service keeps several.
-    for held in [note, files, store, bound, bound_cap, ready, go, client_ep, esp_cap, data_cap].into_iter().chain(esp) {
+    for held in [files, store, bound, bound_cap, ready, go, client_ep, esp_cap, data_cap].into_iter().chain(esp).chain(note) {
         delete(held).map_err(|_| "virtio-blk could not delete")?;
     }
     // The pool is already on the partition. This start calls the driver, and
@@ -1119,7 +1134,13 @@ fn virtio_steps(boot: &Boot, asked: &mut Option<u64>) -> Result<(), &'static str
     // (`docs/design-restart.md` 6.1, `docs/restart-r3.md`).
     let mut again = None;
     if let Some(range) = range {
-        supervised_files(boot, files_ep, grants, driver_ep, range)?;
+        if bench {
+            // The bench's reopen start is not supervised: it measures, and a
+            // restart would measure something else (`docs/restart-r3.md`).
+            unsupervised_files(boot, files_ep, grants, driver_ep, range, true)?;
+        } else {
+            supervised_files(boot, files_ep, grants, driver_ep, range)?;
+        }
         again = Some(range);
     }
     // An NVMe driver that can write ends the way a drive wants to be ended:
@@ -1135,6 +1156,36 @@ fn virtio_steps(boot: &Boot, asked: &mut Option<u64>) -> Result<(), &'static str
     for held in [block, driver_ep, files_ep, grants].into_iter().chain(again)
     {
         delete(held).map_err(|_| "virtio-blk could not delete")?;
+    }
+    Ok(())
+}
+
+/// The second start of the file service as it was before R3: no supervision,
+/// the client is the bench's reopening one (`bench`) or the second reader. Both
+/// the service and the client are given up (deleted) when the client has ended.
+fn unsupervised_files(boot: &Boot, files_ep: u64, grants: u64, driver_ep: u64, range: u64, bench: bool) -> Result<(), &'static str> {
+    use user::files::wiring;
+    let files_driver = derive(driver_ep, SEND | GRANT, nacre_blk::CLIENT_BADGE).map_err(|_| "could not badge the driver for the file service")?;
+    let direct = [
+        give(files_ep, wiring::SERVICE, ALL, 0),
+        give(files_driver, 2, SEND | GRANT, 0),
+        give(range, 3, READ, 0),
+    ];
+    let files = start_files(boot, wiring::argument(wiring::ROLE_DISK_RANGE, 1), &direct)
+        .ok_or("the file service did not start again")?;
+    delete(files_driver).map_err(|_| "could not release the file service's capability")?;
+    let reread = start(
+        boot,
+        "files",
+        if bench { wiring::ROLE_BENCH_REOPEN } else { wiring::ROLE_REREAD } as u64,
+        &[give(grants, wiring::SERVICE, SEND | GRANT, FILES_GRANT)],
+        PAGES,
+    )
+    .ok_or("the second reader did not start")?;
+    wait_ended(reread, "the second reader did not end")?;
+    domain_end(files).map_err(|_| "the file service did not end")?;
+    for slot in [files, reread] {
+        delete(slot).map_err(|_| "could not delete")?;
     }
     Ok(())
 }
@@ -1217,7 +1268,7 @@ fn reap_files_instance(dead: FilesInstance, driver_ep: u64) {
     // buffer its budget pays for. Destroying the budget under it would fault
     // the transfer; the round trip returns after the driver has finished it.
     let info = Message::new(nacre_blk::op::INFO, [0; 4]);
-    if call(driver_ep, &info, 0, clock().saturating_add(VIRTIO_PATIENCE)).is_err() {
+    if call(driver_ep, &info, 0, clock().saturating_add(nacre_blk::DRIVER_CALL_WAIT_NS)).is_err() {
         println!("root: the driver did not answer before the dead file service's budget was destroyed");
     }
     let _ = destroy(dead.budget);

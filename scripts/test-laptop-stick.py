@@ -410,7 +410,24 @@ def nvme_report(work, image, args):
             ("recovery partition (partition 5)", recovery, 2048)):
         digest = hashlib.sha256(before[first * 512:(first + count) * 512]).hexdigest()
         ranges.append(f"sha256 of {what}, LBA {first} to {first + count - 1} ({count} blocks, {count * 512} bytes): {digest}")
-    total = 34 + 33 + 64 + 64 + 2048
+    # The Pearl check: the first and last 64 KiB (128 blocks) of the window,
+    # which is blocks 2048 to the recovery partition. Whatever the window holds
+    # of the disk image, the report must say it.
+    window = before[2048 * 512:recovery * 512]
+    pool_bytes = len(window) // 4096 * 4096
+    head, tail = window[:65536], window[pool_bytes - 65536:pool_bytes]
+    state = lambda b: "zero" if not any(b) else "present" if b[:8] == b"NacreFS\0" else "other"
+    start, end = state(window[:4096]), state(window[pool_bytes - 4096:pool_bytes])
+    verdict = ("formatted pool" if start == end == "present" else
+               "window is zero" if not any(head) and not any(tail) else "window holds unknown data")
+    pearl = (
+        f"pearl: label at start: {start}",
+        f"pearl: label at end: {end}",
+        f"pearl: window all-zero in first 128 blocks: {'yes' if not any(head) else 'no'}",
+        f"pearl: window all-zero in last 128 blocks: {'yes' if not any(tail) else 'no'}",
+        f"pearl: {verdict}",
+    )
+    total = 34 + 33 + 64 + 64 + 2048 + 256
     wanted = (
         "nacre NVMe read-only report, revision",
         "no Write, no Flush, no other command was sent to the drive",
@@ -436,6 +453,7 @@ def nvme_report(work, image, args):
         "found: mbr true, gpt true, 5 partitions",
         f"sha256 of LBA 0 to 33 (34 blocks, {34 * 512} bytes): {hashlib.sha256(before[:34 * 512]).hexdigest()}",
         *ranges,
+        *pearl,
         f"blocks read: {total} of at most {total}",
         "controller reset: done",
         "status: complete",

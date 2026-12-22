@@ -101,6 +101,15 @@ three seeds in a row and fails unless at least one kill of the sweep landed
 among a request (lost in a write or commit, or a commit that landed and was
 not answered).
 
+## The storage bench
+
+The `storage-bench` kernel's second start (the bench's reopen client,
+`ROLE_BENCH_REOPEN`) is **not** supervised: it measures, and a restart would
+measure something else. `restart-test` and `storage-bench` exclude each
+other. The restart roles are `ROLE_RESTART` 10 and `ROLE_STALE` 11 (the bench
+has 8 and 9). The `INFO` round trip root makes before `DESTROY` waits
+`nacre_blk::DRIVER_CALL_WAIT_NS`, as every client of the driver does.
+
 ## Where it differs from the design note
 
 1. **Only the second start is supervised.** The first start (through `store`,

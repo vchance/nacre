@@ -52,13 +52,19 @@ pub mod wiring {
     /// The service again, after the storage manager has ended: slot 2 is the
     /// driver and slot 3 is the data partition's range.
     pub const ROLE_DISK_RANGE: usize = 7;
+    /// The storage bench's client (`docs/storage-bench.md`): writes and reads
+    /// files of several request sizes, times durable commits, and leaves a
+    /// marker.
+    pub const ROLE_BENCH: usize = 8;
+    /// Finds the bench's marker on the pool opened a second time.
+    pub const ROLE_BENCH_REOPEN: usize = 9;
     /// A client that makes durable commits among kills of the service and
     /// reopens its session each time (`restart-test`). Its argument carries,
     /// above the role: the kills (8 bits), then the seed (32 bits).
-    pub const ROLE_RESTART: usize = 8;
+    pub const ROLE_RESTART: usize = 10;
     /// A client that keeps a session capability across one restart and calls
     /// through it (`restart-test=stale`); argument as `ROLE_RESTART`'s.
-    pub const ROLE_STALE: usize = 9;
+    pub const ROLE_STALE: usize = 11;
     /// In the two clients above: a notification the root task waits on. A
     /// signal asks it to end the service, which it then restarts.
     pub const KILL: u64 = 2;
