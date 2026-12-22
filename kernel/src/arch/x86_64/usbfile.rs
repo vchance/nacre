@@ -37,7 +37,7 @@ struct File {
     revision: u64,
     open: unsafe extern "efiapi" fn(*mut File, *mut *mut File, *const u16, u64, u64) -> Status,
     close: unsafe extern "efiapi" fn(*mut File) -> Status,
-    delete: usize,
+    delete: unsafe extern "efiapi" fn(*mut File) -> Status,
     read: unsafe extern "efiapi" fn(*mut File, *mut usize, *mut u8) -> Status,
     write: unsafe extern "efiapi" fn(*mut File, *mut usize, *const u8) -> Status,
     get_position: usize,
@@ -49,6 +49,8 @@ struct File {
 
 const NOT_FOUND: Status = 1 << 63 | 14;
 const READ: u64 = 1;
+#[cfg(feature = "storage-bench")]
+const READ_WRITE: u64 = 3;
 const CREATE: u64 = 1 << 63 | 0b11;
 
 /// What a file written is read back into, and so the most one may hold.
@@ -178,5 +180,96 @@ pub unsafe fn write_file(
             };
         }
         Err("there are nine files of this revision already")
+    }
+}
+
+/// The root of the volume of the USB device the image was loaded from.
+///
+/// # Safety
+/// `image` and `services` must be the firmware's, with boot services live.
+#[cfg(feature = "storage-bench")]
+unsafe fn root(image: *mut c_void, services: *mut BootServices) -> Result<*mut File, &'static str> {
+    // SAFETY: the caller's promise, and each call is made as the UEFI
+    // specification gives it, each pointer used only after its call succeeded.
+    unsafe {
+        let device = usb_device(image, services)?;
+        let mut system: *mut c_void = core::ptr::null_mut();
+        if ((*services).handle_protocol)(device, &SIMPLE_FILE_SYSTEM, &mut system) != 0 || system.is_null() {
+            return Err("no file system on the stick");
+        }
+        let system = system.cast::<FileSystem>();
+        let mut root: *mut File = core::ptr::null_mut();
+        if ((*system).open_volume)(system, &mut root) != 0 || root.is_null() {
+            return Err("the stick's volume does not open");
+        }
+        Ok(root)
+    }
+}
+
+#[cfg(feature = "storage-bench")]
+fn wide(name: &[u8]) -> [u16; 40] {
+    let mut out = [0u16; 40];
+    for (to, from) in out.iter_mut().zip(name.iter().take(39)) {
+        *to = u16::from(*from);
+    }
+    out
+}
+
+/// What a marker file on the stick is asked to do.
+#[cfg(feature = "storage-bench")]
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Marker {
+    /// Say whether it is there.
+    Look,
+    /// Make it, empty, if it is not there; says whether it was.
+    Make,
+    /// Delete it if it is there; says whether it was.
+    Remove,
+}
+
+/// A marker file `name` (8.3 or long, ASCII) in the root of the stick the image
+/// was loaded from: whether it was there before. Touches no other file.
+///
+/// # Safety
+/// `image` and `services` must be the firmware's, with boot services live.
+#[cfg(feature = "storage-bench")]
+pub unsafe fn marker(image: *mut c_void, services: *mut BootServices, name: &[u8], what: Marker) -> Result<bool, &'static str> {
+    // SAFETY: the caller's promise, and as in `write_file`.
+    unsafe {
+        let root = root(image, services)?;
+        let path = wide(name);
+        let mut file: *mut File = core::ptr::null_mut();
+        let found = ((*root).open)(root, &mut file, path.as_ptr(), if what == Marker::Remove { READ_WRITE } else { READ }, 0);
+        let answer = if found == 0 {
+            if what == Marker::Remove {
+                // Deleting closes the handle.
+                if ((*file).delete)(file) != 0 {
+                    ((*root).close)(root);
+                    return Err("the marker file cannot be deleted");
+                }
+            } else {
+                ((*file).close)(file);
+            }
+            true
+        } else if found == NOT_FOUND {
+            if what == Marker::Make {
+                if ((*root).open)(root, &mut file, path.as_ptr(), CREATE, 0) != 0 {
+                    ((*root).close)(root);
+                    return Err("the marker file cannot be made: is the stick write-protected or full?");
+                }
+                let flushed = ((*file).flush)(file) == 0;
+                ((*file).close)(file);
+                if !flushed {
+                    ((*root).close)(root);
+                    return Err("the marker file cannot be flushed");
+                }
+            }
+            false
+        } else {
+            ((*root).close)(root);
+            return Err("the stick cannot be read");
+        };
+        ((*root).close)(root);
+        Ok(answer)
     }
 }

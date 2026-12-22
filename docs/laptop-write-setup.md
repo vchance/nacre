@@ -138,15 +138,28 @@ and compare (below).
     python3 scripts/laptop-stick.py --nvme-bench NVMEREPORT-<rev>.TXT <revision>
 
 The same gate, window and checks as the write stick, with the storage bench
-as the client (`docs/storage-bench.md`). When the run has ended it prints
-`bench report: SAVED in firmware memory` and **restarts by itself**: let it.
-The second boot does not start the driver or touch the drive; it writes
-`BENCH-NVME-<rev>.TXT` to the USB stick (the FAT volume it was loaded from,
-and nowhere else) and shows the report on the screen, page after page, until
-you hold the power button. Take the stick out after the line `written:
-BENCH-NVME-...`. The drive's power-off line from the first boot (`nvme: shut
-down ...`) comes before the restart. If the run hangs, there is no file: the
-figures are on the screen only.
+as the client (`docs/storage-bench.md`). Before the run it makes an empty file
+`BENCH-RUN.MRK` on the stick (a stick that cannot take it does not run the
+bench). When the run has ended it prints `bench report: SAVED in firmware
+memory; BootNext is this stick` and, after twelve seconds, restarts **once, into
+this stick again** (the firmware's `BootNext` is set to the boot option that
+started it, and is used once), never into Windows. The second boot does not start
+the driver or touch the drive: it writes `BENCH-NVME-<rev>.TXT` to the USB stick
+(the FAT volume it was loaded from, and nowhere else), removes the marker, and
+shows the report page after page until you hold the power button. Take the
+stick out after the line `written: BENCH-NVME-...`. The drive's power-off line
+(`nvme: shut down ...`) comes before the restart.
+
+If the screen says **`will not restart by itself`** (the firmware would not say
+which boot option started the stick), hold the power button and boot the stick
+from the firmware's boot menu again: that boot writes the file. Do not let it
+start Windows in between.
+
+A boot that finds the marker and no report (the firmware lost the variable, or
+the run never ended) says `NOT RUN`, removes the marker and stops: it does not run
+the bench by itself. Boot the stick again to run it. A report left by a stick of
+another revision is written under that revision's name and then this one's bench
+runs. If the run hangs there is no file: the figures are on the screen only.
 
 ## 7. Did anything else change? The before and after comparison
 

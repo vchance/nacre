@@ -192,7 +192,7 @@ def write_environment(environment, window):
                 NACRE_NVME_COUNT=str(window["count"]))
 
 
-def check_write_image(image, window, zero, bench=False):
+def check_write_image(image, window, zero, bench=False, revision=None):
     """Raises `Refused` unless the kernel image holds exactly the driver the
     stick is for: the write build's line (or the zeroing build's) once, the
     other builds' never, and the gate's own text, with the report's numbers,
@@ -204,8 +204,11 @@ def check_write_image(image, window, zero, bench=False):
         # The write build's line is a prefix of nothing else's: the zeroing build says "zero (".
         if other in image:
             raise Refused(f"the image holds another build of the driver: {other.decode()!r}")
-    if bench and image.count(b"nacre storage bench report, revision") != 1:
-        raise Refused("the bench's report file text is not in the image exactly once")
+    if bench:
+        # The report's first line, with the revision the stick is for, is one piece of the image.
+        tag = b"nacre storage bench report, revision " + (revision or "").encode()
+        if not revision or image.count(tag) != 1:
+            raise Refused(f"the bench's report header with revision {revision!r} is not in the image exactly once")
     if not zero and b"nvz: nacre NVMe zeroing stick" in image:
         raise Refused("the serving stick holds the zeroing stick's text")
     text = gate_text(window).encode()
@@ -311,7 +314,7 @@ def main():
     if write:
         with open(kernel, "rb") as f:
             try:
-                check_write_image(f.read(), window, zero, bench)
+                check_write_image(f.read(), window, zero, bench, short)
             except Refused as why:
                 sys.exit(f"{kernel}: {why}; not a stick for the owner's disk")
 

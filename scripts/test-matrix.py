@@ -1570,6 +1570,7 @@ def check_bench(text):
         "bench: the pool opened again holds what the bench wrote",
         "bench: done",
         "[kernel] root exited",
+        "all programs done, kernel still running",
         # The report file's text, as the kernel printed it (docs/storage-bench.md),
         # and saved for the next boot in the firmware's variables.
         "==== bench report begins ====",
@@ -1578,7 +1579,8 @@ def check_bench(text):
         "pool opened again: holds what the bench wrote",
         "report: end",
         "==== bench report ends ====",
-        "bench report: SAVED in firmware memory",
+        "bench report: SAVED in firmware memory; BootNext is this stick",
+        "bench report: boot: BootNext absent",
     ))
     problems += check_bench_report(text)
     for bad in ("WRONG", "panic"):

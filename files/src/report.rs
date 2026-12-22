@@ -13,6 +13,21 @@ pub const LINE_MOST: usize = 240;
 pub const FIGURES_MOST: usize = 6 * 1024;
 /// What the driver says of its gate and partition table check.
 pub const GATE_MOST: usize = 1024;
+/// Lines that say the run went wrong or how the drive was left.
+pub const NOTES_MOST: usize = 1024;
+/// How a report's first line begins; the revision follows.
+pub const HEADER: &str = "nacre storage bench report, revision ";
+/// The most characters of a revision a report is written under.
+pub const REVISION_MOST: usize = 24;
+
+/// The revision a stored report's first line names, if it is a report's first
+/// line and the revision is fit to be part of a file name (letters, digits, `.`,
+/// `_` and `-`).
+pub fn stored_revision(text: &str) -> Option<&str> {
+    let first = text.lines().next()?.strip_prefix(HEADER)?;
+    let fit = !first.is_empty() && first.len() <= REVISION_MOST && first.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b));
+    fit.then_some(first)
+}
 
 /// The pool-reopen line of the client: the verdict that the pool the bench wrote
 /// reads when opened a second time.
@@ -28,6 +43,10 @@ pub enum Class {
     /// The driver's line of its gate (`nacre-gate: ...;`), its partition table
     /// check, or the withdrawal of the gate.
     Gate,
+    /// A line that says the run went wrong (`WRONG`, a panic or fault, a
+    /// status line) or how the driver left the drive (`nvme: shut down`,
+    /// `nvme: READ-ONLY`).
+    Note,
 }
 
 /// The driver's line of its gate. The text is not written out whole: the stick
@@ -46,9 +65,21 @@ pub fn classify(line: &[u8]) -> Option<Class> {
         || line.starts_with(b"nvme: WRITE GATE WITHDRAWN")
     {
         Some(Class::Gate)
+    } else if is_note(line) {
+        Some(Class::Note)
     } else {
         None
     }
+}
+
+fn has(line: &[u8], word: &[u8]) -> bool {
+    line.windows(word.len()).any(|w| w == word)
+}
+
+fn is_note(line: &[u8]) -> bool {
+    line.starts_with(b"nvme: shut down")
+        || line.starts_with(b"nvme: READ-ONLY")
+        || [&b"WRONG"[..], b"panic", b"fault", b"status:", b"STOPPED", b"FAILED"].iter().any(|w| has(line, w))
 }
 
 /// The lines kept as they pass the console, byte by byte.
@@ -60,6 +91,8 @@ pub struct Kept {
     figures_length: usize,
     gate: [u8; GATE_MOST],
     gate_length: usize,
+    notes: [u8; NOTES_MOST],
+    notes_length: usize,
     /// A line was dropped for want of room.
     pub cut: bool,
 }
@@ -94,6 +127,8 @@ impl Kept {
             figures_length: 0,
             gate: [0; GATE_MOST],
             gate_length: 0,
+            notes: [0; NOTES_MOST],
+            notes_length: 0,
             cut: false,
         }
     }
@@ -107,6 +142,7 @@ impl Kept {
                 let kept = match classify(line) {
                     Some(Class::Figure) if !self.long => keep(&mut self.figures, &mut self.figures_length, line),
                     Some(Class::Gate) if !self.long => keep(&mut self.gate, &mut self.gate_length, line),
+                    Some(Class::Note) if !self.long => keep(&mut self.notes, &mut self.notes_length, line),
                     Some(_) => false,
                     None => true,
                 };
@@ -132,6 +168,11 @@ impl Kept {
         text_of(&self.gate[..self.gate_length])
     }
 
+    /// The kept lines that say the run went wrong or how the drive was left.
+    pub fn notes(&self) -> &str {
+        text_of(&self.notes[..self.notes_length])
+    }
+
     /// Whether the run reached its last line.
     pub fn done(&self) -> bool {
         self.figures().lines().any(|l| l == DONE)
@@ -142,13 +183,22 @@ impl Kept {
         self.figures().lines().any(|l| l == REOPEN)
     }
 
-    /// The text of the report file, with `\n` line ends.
-    pub fn compose(&self, revision: &str, out: &mut impl Write) -> fmt::Result {
-        writeln!(out, "nacre storage bench report, revision {revision}")?;
-        writeln!(
-            out,
-            "the one thing this report writes is this file, on the USB stick the kernel was loaded from; the bench wrote only inside the gate's window of the drive."
-        )?;
+    /// The text of the report file, with `\n` line ends. `header` is its first
+    /// line (`HEADER` and the revision), and `lost` the bytes of the console
+    /// that were dropped because another core was keeping a line.
+    pub fn compose(&self, header: &str, lost: usize, out: &mut impl Write) -> fmt::Result {
+        writeln!(out, "{header}")?;
+        if self.gate_length == 0 {
+            writeln!(
+                out,
+                "no gate line was seen: nothing here says the bench's writes stayed inside a window. The one file this report is written to is on the USB stick the kernel was loaded from."
+            )?;
+        } else {
+            writeln!(
+                out,
+                "the bench wrote to the drive only inside the gate's window below; this report is written to the USB stick the kernel was loaded from, and nowhere else."
+            )?;
+        }
         writeln!(out, "\n== the gate ==")?;
         if self.gate_length == 0 {
             writeln!(out, "(no gate line seen: the driver said nothing of it)")?;
@@ -161,10 +211,17 @@ impl Kept {
             "pool opened again: {}",
             if self.reopened() { "holds what the bench wrote" } else { "NOT CONFIRMED (no such line)" }
         )?;
+        if self.notes_length != 0 {
+            writeln!(out, "\n== lines that say something went wrong, or how the drive was left ==")?;
+            out.write_str(self.notes())?;
+        }
         writeln!(out, "\n== the figures (microseconds of the kernel's clock) ==")?;
         out.write_str(self.figures())?;
         if self.cut {
             writeln!(out, "(CUT SHORT: some lines were more than the report holds)")?;
+        }
+        if lost != 0 {
+            writeln!(out, "({lost} bytes lost: the console was busy on another core, so some lines may be missing)")?;
         }
         writeln!(out, "\nreport: end")
     }
@@ -202,7 +259,7 @@ bench: the pool opened again holds what the bench wrote\r\nbench: done\r\nroot e
         assert_eq!(kept.gate().lines().count(), 2);
         assert!(kept.done() && kept.reopened() && !kept.cut);
         let mut text = String::new();
-        kept.compose("abc1234", &mut text).unwrap();
+        kept.compose(&std::format!("{HEADER}abc1234"), 0, &mut text).unwrap();
         assert!(text.starts_with("nacre storage bench report, revision abc1234\n"));
         for want in [
             "nvme: nacre-gate: serial=S1 nsid=1 block=512 first=2048 count=65536;",
@@ -221,8 +278,29 @@ bench: the pool opened again holds what the bench wrote\r\nbench: done\r\nroot e
         let mut kept = Kept::new();
         feed(&mut kept, "bench: write 4096 B per request: 1 KiB in 1 us, 1 requests, 1 KiB/s\n");
         let mut text = String::new();
-        kept.compose("r", &mut text).unwrap();
-        assert!(text.contains("run: INCOMPLETE") && text.contains("NOT CONFIRMED") && text.contains("no gate line seen"));
+        kept.compose("h", 17, &mut text).unwrap();
+        assert!(text.contains("run: INCOMPLETE") && text.contains("NOT CONFIRMED") && text.contains("no gate line seen") && text.contains("nothing here says") && text.contains("17 bytes lost"));
+    }
+
+    #[test]
+    fn failure_lines_are_kept_and_a_gate_line_is_what_the_window_sentence_rests_on() {
+        let mut kept = Kept::new();
+        feed(&mut kept, "nvme: nacre-gate: serial=S1 nsid=1 block=512 first=2048 count=65536;\nWRONG: a hash\nkernel panic: x\nfault: y\nnvme: shut down: flushed\nnvme: READ-ONLY: the write gate was withdrawn\nnvr: status: complete\nhello\n");
+        assert_eq!(kept.notes().lines().count(), 6);
+        let mut text = String::new();
+        kept.compose("h", 0, &mut text).unwrap();
+        assert!(text.contains("only inside the gate's window") && text.contains("WRONG: a hash") && text.contains("nvme: shut down"));
+        assert!(!text.contains("bytes lost") && !text.contains("hello"));
+    }
+
+    #[test]
+    fn the_stored_revision_is_read_from_the_first_line() {
+        assert_eq!(stored_revision("nacre storage bench report, revision abc1234\r\nrest"), Some("abc1234"));
+        assert_eq!(stored_revision("nacre storage bench report, revision abc1234"), Some("abc1234"));
+        for bad in ["", "other\nx", "nacre storage bench report, revision \n", "nacre storage bench report, revision a/b\n",
+                    "nacre storage bench report, revision a b\n", "nacre storage bench report, revision aaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n"] {
+            assert_eq!(stored_revision(bad), None, "{bad:?}");
+        }
     }
 
     #[test]

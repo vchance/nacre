@@ -29,9 +29,12 @@ runs only behind that gate. Its figures are on the screen as it runs, and
 
 The kernel keeps every `bench:` and `files: timing:` line and the driver's
 lines about its gate as they pass the console (`files/src/report.rs`, tested
-under `cargo host-test`). When every program has ended it puts the text in the
-firmware's variables and restarts (`benchreport`, the mechanism of the NVMe
-report stick); at the next boot, before the driver is looked at, the firmware's
+under `cargo host-test`). When every program has ended, and the kernel's own leak and teardown checks
+have passed, it puts the text in the firmware's variables, sets `BootNext` to the
+boot option that started this stick (so the restart cannot start Windows; if that
+cannot be done it does not restart, and says to power off and boot the stick
+again) and restarts (`benchreport`, the mechanism of the NVMe report stick); at
+the next boot, before the driver is looked at, the firmware's
 own file system writes it as `BENCH-NVME-<rev>.TXT` (`-2`, `-3` if it exists) in
 the root of the USB stick's FAT volume, reads it back, and the screen shows it
 page after page. The file holds: the revision, the gate line (`nacre-gate:
@@ -45,6 +48,15 @@ order, with CR LF line ends. About 3 KiB.
   loaded from anywhere else runs the bench and writes no file. It has no part in
   the driver or its write gate, which are not touched, and the second boot does
   not start the driver at all.
+- **No endless bench.** Before the run starts, an empty `BENCH-RUN.MRK` is made on
+  the stick; the second boot removes it. A boot that finds it and no report
+  (variables lost, or a run that never ended) says NOT RUN, removes it and stops.
+  A report of another revision in the variables is written under its own
+  revision's name, and then this revision's bench runs.
+- **Also kept** in the file: the lines that say something went wrong (`WRONG`,
+  panic, fault, status, `nvme: shut down`, `nvme: READ-ONLY`), and the number of
+  console bytes dropped when two cores printed at once. "Wrote only inside the
+  gate's window" is said only when a gate line was seen.
 - **No partial files.** The firmware's variables can be written only while the
   kernel runs on one core, which it does only after every program has ended, so a
   run that hangs leaves no file: only the screen. The file is one write at the end.
@@ -58,8 +70,14 @@ order, with CR LF line ends. About 3 KiB.
 - Under QEMU the matrix line `x86-nvme-bench` (with a writable variable store)
   checks that the report the kernel saves holds every figure line and the gate
   line; `python3 scripts/test-laptop-stick.py <image> --nvme-bench` runs the
-  restart and checks the file read back from the stick image and that the drive
-  is unchanged outside the window (image: the matrix's `bench` kernel under
+  cases `normal` (restart through `BootNext`, the file, the marker, a third boot
+  that runs the bench again), `write-fails` (a write-protected stick: stops,
+  keeps the variable, a writable boot then writes it), `variables-lost` (no
+  second bench by itself), `stale` (with `--other-image`, a stick of another
+  revision) and `not-usb` (NOT SAVED, no restart), each reading the file back from
+  the stick image and checking that the drive is unchanged outside the window.
+  Not tested under QEMU: a variable store too small for the report (OVMF will not
+  start with a store of another size) (image: the matrix's `bench` kernel under
   `target/nvme-bench`, `NACRE_STORAGE_BENCH_REV=matrix`, made a stick by
   `make_stick`).
 
