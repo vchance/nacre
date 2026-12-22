@@ -60,9 +60,22 @@ class Parse(unittest.TestCase):
     def test_the_laptops_report(self):
         window = stick.parse_report(report())
         self.assertEqual(window, dict(serial="S6XYNX0T123456A", nsid=1, block=512, first=1955739648,
-                                      count=41943040, blocks=BLOCKS))
+                                      count=41943040, blocks=BLOCKS, pearl=None))
         self.assertEqual(stick.gate_text(window),
                          "nacre-gate: serial=S6XYNX0T123456A nsid=1 block=512 first=1955739648 count=41943040;")
+
+    def test_the_pearl_lines_are_read_when_there_and_not_needed(self):
+        # An older report has none and parses; the hash lines are still required.
+        self.assertIsNone(stick.parse_report(report())["pearl"])
+        for verdict in ("formatted pool", "window is zero", "window holds unknown data",
+                        "window holds unknown data (a label magic without a valid label)"):
+            text = report(extra=("pearl: label at start: zero", "pearl: label at end: zero", f"pearl: {verdict}"))
+            self.assertEqual(stick.parse_report(text)["pearl"], verdict)
+        self.refused(report(drop=("sha256 of backup GPT",),
+                            extra=("pearl: window is zero",)), "lacks the hash lines")
+        # Two verdicts are not believed.
+        text = report(extra=("pearl: window is zero", "pearl: formatted pool"))
+        self.assertIsNone(stick.parse_report(text)["pearl"])
 
     def refused(self, text, why):
         with self.assertRaises(stick.Refused) as caught:

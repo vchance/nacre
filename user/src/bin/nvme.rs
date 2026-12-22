@@ -610,10 +610,11 @@ fn read_only_report() {
     println!("nvr: {BUILD}");
     println!(
         "nvr: reads: Identify, queue creation and Read of LBA 0 to {}, then only the ranges the partition table names \
-         (the backup GPT, {} blocks on each side of a Nacre partition, a recovery partition whole); \
+         (the backup GPT, {} blocks on each side of a Nacre partition, the first and last {} KiB of it, a recovery partition whole); \
          no Flush, no Write, no other LBA",
         report::BLOCK_CAP - 1,
         report::NEIGHBOUR,
+        report::SAMPLE_BYTES >> 10,
     );
     let mut touched = false;
     match report_steps(&mut touched) {
@@ -741,7 +742,7 @@ fn steps_on(machine: &mut Machine, function: u64) -> Result<(), &'static str> {
     // blocks on both sides of a Nacre partition, a recovery partition whole.
     // Reads only, each counted against the cap the plan raises.
     let plan = plan.unwrap_or_else(|| report::plan(&[], drive.block_bytes, drive.blocks));
-    budget = budget.allowing(plan.blocks());
+    budget = budget.allowing(plan.blocks() + plan.pool.map_or(0, |p| p.blocks(drive.block_bytes)));
     for range in plan.ranges() {
         let end = range.first + range.count;
         let (kind, whose) = (range.kind.name(), range.partition);
@@ -774,6 +775,39 @@ fn steps_on(machine: &mut Machine, function: u64) -> Result<(), &'static str> {
         let digest = hash.finish();
         place(&mut |a| println!("nvr: sha256 of {a}: {}", report::Hex(&digest)));
     }
+    // Whether the Nacre partition holds a formatted Pearl pool: a label at
+    // each end of it, and the first and last 64 KiB. Reads only.
+    let probe = match plan.pool {
+        Some(pool) => {
+            let mut read = |at: u64, count: u64| -> Result<&'static [u8], &'static str> {
+                controller
+                    .read(at, count * block, CLIENT_IOVA)
+                    .map_err(|why| match why {
+                        Error::Status(_) => "the drive failed a read",
+                        other => describe(other),
+                    })?;
+                Ok(in_buffer((count * block) as usize))
+            };
+            let is_label = |block: &[u8]| {
+                matches!(
+                    nacre_fs::format::Label::decode(block),
+                    Ok(_) | Err(nacre_fs::Error::Version(_))
+                )
+            };
+            report::probe_window(
+                &pool,
+                drive.block_bytes,
+                room,
+                namespace.max_transfer,
+                &mut budget,
+                &nacre_fs::format::LABEL_MAGIC,
+                &is_label,
+                &mut read,
+            )?
+        }
+        None => None,
+    };
+    report::pearl_lines(&plan, drive.block_bytes, probe.as_ref(), &mut |a| println!("nvr: {a}"));
     println!("nvr: blocks read: {} of at most {}", budget.used(), budget.cap());
     Ok(())
 }
