@@ -52,6 +52,12 @@ pub mod wiring {
     /// The service again, after the storage manager has ended: slot 2 is the
     /// driver and slot 3 is the data partition's range.
     pub const ROLE_DISK_RANGE: usize = 7;
+    /// The storage bench's client (`docs/storage-bench.md`): writes and reads
+    /// files of several request sizes, times durable commits, and leaves a
+    /// marker.
+    pub const ROLE_BENCH: usize = 8;
+    /// Finds the bench's marker on the pool opened a second time.
+    pub const ROLE_BENCH_REOPEN: usize = 9;
     /// The argument carries the role in its low byte and, above it, the
     /// instance number of the service (`docs/design-restart.md` 6.2).
     pub const ROLE_BITS: u32 = 8;

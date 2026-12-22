@@ -16,6 +16,7 @@
 
 extern crate alloc;
 
+use alloc::format;
 use alloc::vec;
 
 use nacre_files::open::{self, Opened};
@@ -61,6 +62,14 @@ fn main(argument: usize) {
         wiring::ROLE_REREAD => match reread() {
             Ok(()) => {}
             Err(error) => println!("files: WRONG, the second start failed: {error:?}"),
+        },
+        wiring::ROLE_BENCH => match bench() {
+            Ok(()) => println!("bench: done"),
+            Err(error) => println!("bench: WRONG, {error}"),
+        },
+        wiring::ROLE_BENCH_REOPEN => match bench_reopen() {
+            Ok(()) => {}
+            Err(error) => println!("bench: WRONG, the reopened pool: {error}"),
         },
         wiring::ROLE_TEST => match test() {
             Ok(()) => println!("filetest: done"),
@@ -242,7 +251,15 @@ impl DiskDevice {
     }
 }
 
+/// A call to the disk, counted and timed (`user::storetime`).
 fn disk_call(message: &Message, range: Option<u64>) -> Result<Message, Error> {
+    let started = clock();
+    let answer = disk_call_untimed(message, range);
+    user::storetime::disk(message.label, message.words[1], started, clock());
+    answer
+}
+
+fn disk_call_untimed(message: &Message, range: Option<u64>) -> Result<Message, Error> {
     let message = match range {
         Some(range) => message.with_capabilities(&[range as u16], false),
         None => *message,
@@ -488,6 +505,7 @@ fn run_service<D: BlockDevice + Clone>(
         stamp: now(boot).stamp,
         version: 1,
     };
+    let opening = clock();
     let (fs, how) = match disk {
         None => match Fs::format(device, options) {
             Ok(fs) => (fs, Opened::Formatted),
@@ -504,6 +522,9 @@ fn run_service<D: BlockDevice + Clone>(
             }
         },
     };
+    if disk.is_some() {
+        user::storetime::opened(opening, clock(), how == Opened::Formatted);
+    }
     if disk.is_some() && how == Opened::Formatted {
         println!("files: formatted a blank partition; the format is EXPERIMENTAL and may change and lose data");
     }
@@ -623,7 +644,11 @@ fn run_service<D: BlockDevice + Clone>(
                 if wait != 0 {
                     let _ = wait_until(sleep, 0, clock() + wait);
                 }
+                let began = clock();
                 let done = service.request(slot, label, words, &mut private, &now(boot));
+                if disk.is_some() && (label & proto::DURABLE != 0 || label & proto::OP_MASK == op::SYNC) {
+                    user::storetime::durable(clock().saturating_sub(began));
+                }
                 if label == op::UNMAP_VERSION && done.status == status::OK {
                     place.unmap_version();
                 }
@@ -647,6 +672,9 @@ fn run_service<D: BlockDevice + Clone>(
         let closed = label & proto::OP_MASK == op::CLOSE;
         if closed {
             place.reclaim();
+            if disk.is_some() {
+                user::storetime::report();
+            }
         }
         let mut sent = reply(answer, &outcome);
         if sent.is_err() && outcome.slots[0] != user::NO_SLOT {
@@ -764,6 +792,134 @@ fn read_churn(session: &mut Session, file: u64) -> Result<u64, &'static str> {
         return Err("the churn file does not hold its own hash");
     }
     Ok(k)
+}
+
+// ---- the storage bench (docs/storage-bench.md) ----
+
+/// The file the bench leaves, so that the second start of the pool can say it
+/// is the same one.
+const BENCH_MARKER: &str = "bench-marker";
+/// The request that leaves bytes of a transaction in the service's memory
+/// until it commits: a transaction of this many bytes at most.
+const BENCH_TXN: u64 = 512 << 10;
+
+fn bench() -> Result<(), &'static str> {
+    use nacre_files::bench::{COMMITS, PHASE_BYTES, SIZES, kib_per_second, pattern, spread};
+    if served()?.is_none() {
+        return Ok(());
+    }
+    println!("bench: storage bench: {} KiB written and read back at each request size, {COMMITS} durable commits", PHASE_BYTES >> 10);
+    println!("bench: the figures are this machine's; under QEMU they are emulation, not a drive's");
+    let mut data = vec![0u8; BUFFER];
+    for size in SIZES {
+        let size = size.min(BUFFER);
+        let mut session = Session::open(wiring::SERVICE).map_err(|_| "could not open a session")?;
+        let name = format!("bench-{size}");
+        if let Ok(old) = session.lookup(proto::ROOT_HANDLE, 0, &name) {
+            let _ = session.release(old);
+            session.remove(proto::ROOT_HANDLE, 0, &name, false).map_err(|_| "could not remove the file of an earlier run")?;
+        }
+        let mut requests = 0u64;
+        let began = clock();
+        let mut file = None;
+        let mut offset = 0u64;
+        while offset < PHASE_BYTES {
+            let txn = session.begin().map_err(|_| "could not begin")?;
+            requests += 1;
+            let handle = match file {
+                Some(file) => file,
+                None => {
+                    requests += 1;
+                    session.create(proto::ROOT_HANDLE, txn, &name, kind::FILE, 0, false).map_err(|_| "could not create")?
+                }
+            };
+            let end = (offset + BENCH_TXN).min(PHASE_BYTES);
+            while offset < end {
+                let part = &mut data[..size];
+                for (i, byte) in part.iter_mut().enumerate() {
+                    *byte = pattern(size, offset + i as u64);
+                }
+                session.write(handle, txn, offset, part, false).map_err(|_| "could not write")?;
+                requests += 1;
+                offset += size as u64;
+            }
+            // The last commit is the durable one: the time includes the data
+            // reaching the disk.
+            session.commit(txn, offset >= PHASE_BYTES).map_err(|_| "could not commit")?;
+            requests += 1;
+            file = Some(handle);
+        }
+        let written = clock().saturating_sub(began);
+        let handle = file.ok_or("no file")?;
+        let mut requests_read = 0u64;
+        let began = clock();
+        let mut offset = 0u64;
+        while offset < PHASE_BYTES {
+            let part = &mut data[..size];
+            let got = session.read(handle, 0, offset, part).map_err(|_| "could not read")?;
+            requests_read += 1;
+            if got != size || part.iter().enumerate().any(|(i, &byte)| byte != pattern(size, offset + i as u64)) {
+                return Err("what was read back is not what was written");
+            }
+            offset += size as u64;
+        }
+        let read = clock().saturating_sub(began);
+        // Before the figures, so that the service's window line comes first.
+        session.remove(proto::ROOT_HANDLE, 0, &name, false).map_err(|_| "could not remove")?;
+        session.close().map_err(|_| "could not close the session")?;
+        println!(
+            "bench: write {size} B per request: {} KiB in {} us, {requests} requests, {} KiB/s",
+            PHASE_BYTES >> 10, written / 1000, kib_per_second(PHASE_BYTES, written)
+        );
+        println!(
+            "bench: read {size} B per request: {} KiB in {} us, {requests_read} requests, {} KiB/s",
+            PHASE_BYTES >> 10, read / 1000, kib_per_second(PHASE_BYTES, read)
+        );
+    }
+    // Durable commits one after another, each with a few bytes, as a database
+    // would make them: begin to answer, including the wait the service puts
+    // before a checkpoint.
+    let mut session = Session::open(wiring::SERVICE).map_err(|_| "could not open a session")?;
+    let mut times = [0u64; COMMITS];
+    let mut file = None;
+    for (k, time) in times.iter_mut().enumerate() {
+        let began = clock();
+        let txn = session.begin().map_err(|_| "could not begin")?;
+        let handle = match file {
+            Some(file) => file,
+            None => session.create(proto::ROOT_HANDLE, txn, "bench-commit", kind::FILE, 0, false).map_err(|_| "could not create")?,
+        };
+        session.write(handle, txn, 0, &churn_record(k as u64 + 1), false).map_err(|_| "could not write")?;
+        session.commit(txn, true).map_err(|_| "could not commit")?;
+        *time = clock().saturating_sub(began);
+        file = Some(handle);
+    }
+    session.create(proto::ROOT_HANDLE, 0, BENCH_MARKER, kind::FILE, 0, true).map_err(|_| "could not leave the marker")?;
+    session.close().map_err(|_| "could not close the session")?;
+    let s = spread(&mut times).ok_or("no commits")?;
+    println!(
+        "bench: durable commit latency over {} commits: median {} us, p90 {} us, max {} us (includes the service's {} ms gap)",
+        s.count, s.median / 1000, s.p90 / 1000, s.max / 1000, nacre_files::service::Config::F3.checkpoint_gap / 1_000_000
+    );
+    Ok(())
+}
+
+/// The pool, opened a second time, still has what the bench left.
+fn bench_reopen() -> Result<(), &'static str> {
+    let Some(mut session) = served()? else { return Ok(()) };
+    let file = session.lookup(proto::ROOT_HANDLE, 0, BENCH_MARKER).map_err(|_| "the marker is not there")?;
+    let churn = session.lookup(proto::ROOT_HANDLE, 0, "bench-commit").map_err(|_| "the commit file is not there")?;
+    let mut record = [0u8; 40];
+    if !matches!(session.read(churn, 0, 0, &mut record), Ok(40)) || record != churn_record(read_churn_k(&record)) {
+        return Err("the commit file does not hold its own hash");
+    }
+    let _ = session.release(file);
+    println!("bench: the pool opened again holds what the bench wrote");
+    Ok(())
+}
+
+fn read_churn_k(record: &[u8; 40]) -> u64 {
+    u64::from_le_bytes([record[0], record[1], record[2], record[3], record[4], record[5], record[6], record[7]])
 }
 
 fn reread() -> Result<(), &'static str> {

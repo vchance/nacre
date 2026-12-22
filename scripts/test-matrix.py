@@ -158,6 +158,10 @@ NVME_KERNELS = {
     "write": ("nvme-write", NVME_GATE),
     "laptop": ("nvme-write", dict(NVME_GATE, NACRE_NVME_FIRST=str(LAPTOP_NACRE[0]), NACRE_NVME_COUNT=str(LAPTOP_NACRE[1]))),
     "zero": ("nvme-zero", dict(NVME_GATE, NACRE_NVME_FIRST=str(ZERO_WINDOW[0]), NACRE_NVME_COUNT=str(ZERO_WINDOW[1]))),
+    # The storage bench (docs/storage-bench.md): the write build's gate with the
+    # bench as the client; and the virtio-blk kernel with it.
+    "bench": ("nvme-write,storage-bench", NVME_GATE),
+    "vbench": ("storage-bench", {}),
 }
 
 
@@ -1244,6 +1248,93 @@ def finish_service(machine, text, got, pcap):
         if dhcp:
             notes.append(machine.get("dns_report", ""))
     return text, problems, notes
+
+
+def bench_machines():
+    """The storage bench (docs/storage-bench.md) under QEMU, on a blank disk,
+    once: report-only lines. They check that the report is whole and its
+    figures are sane (non-zero, ordered), never how fast anything is: QEMU's
+    figures are emulation's."""
+    virtio = dict(block_machine(), name="x86-virtio-blk-bench", kernel="vbench", runner=run_bench,
+                  note="the storage bench on virtio-blk (report only; QEMU figures are emulation)")
+    virtio["command"] = [a.replace(block_file(STICK), nvme_file(STICK, "vbench")) for a in virtio["command"]]
+    nvme = dict(nvme_machine("x86-nvme-bench", "the storage bench on NVMe, write build (report only; QEMU figures are emulation)",
+                             kernel="bench"), runner=run_bench)
+    return [virtio, nvme]
+
+
+BENCH_SIZES = (4096, 16384, 65536)
+
+
+def check_bench(text):
+    """The bench's report is whole and its figures are sane: present,
+    non-zero and ordered. Nothing about speed. Answers the problems and a
+    one-line summary of the figures."""
+    problems = expect_lines(text, (
+        "store: serving 2 partitions",
+        "bench: storage bench: ",
+        "bench: the pool opened again holds what the bench wrote",
+        "bench: done",
+        "[kernel] root exited",
+        "all programs done, kernel still running",
+    ))
+    for bad in ("WRONG", "panic"):
+        if bad in text:
+            problems.append(f"saw '{bad}'")
+    figures = []
+    opened = re.search(r"^files: timing: open: formatted a blank partition in (\d+) us \(probe and may_format (\d+) us, format (\d+) us\)$",
+                       text, re.MULTILINE)
+    if not opened:
+        problems.append("no 'files: timing: open: formatted' line (format time)")
+    else:
+        total, probe, fmt = map(int, opened.groups())
+        if min(total, fmt) == 0 or total + 1 < max(probe, fmt):
+            problems.append(f"format time: total {total} us, probe {probe} us, format {fmt} us")
+        figures.append(f"format {fmt / 1000:.0f} ms")
+    reopened = re.search(r"^files: timing: open: opened an existing pool in (\d+) us \(no format\)$", text, re.MULTILINE)
+    if not reopened or int(reopened.group(1)) == 0:
+        problems.append("no non-zero 'files: timing: open: opened an existing pool' line (open time)")
+    else:
+        figures.append(f"open {int(reopened.group(1)) / 1000:.0f} ms")
+    for what in ("write", "read"):
+        for size in BENCH_SIZES:
+            line = re.search(rf"^bench: {what} {size} B per request: (\d+) KiB in (\d+) us, (\d+) requests, (\d+) KiB/s$",
+                             text, re.MULTILINE)
+            if not line:
+                problems.append(f"no 'bench: {what} {size} B per request' line")
+                continue
+            kib, us, requests, rate = map(int, line.groups())
+            if min(kib, us, requests, rate) == 0 or requests < kib * 1024 // size:
+                problems.append(f"{what} {size} B: {kib} KiB in {us} us, {requests} requests, {rate} KiB/s")
+            if size in (4096, 65536):
+                figures.append(f"{what} {size // 1024}K {rate / 1024:.1f} MiB/s")
+    commits = re.search(r"^bench: durable commit latency over (\d+) commits: median (\d+) us, p90 (\d+) us, max (\d+) us",
+                        text, re.MULTILINE)
+    if not commits:
+        problems.append("no 'bench: durable commit latency' line")
+    else:
+        count, median, p90, high = map(int, commits.groups())
+        if count == 0 or median == 0 or not median <= p90 <= high:
+            problems.append(f"commit latency over {count}: median {median} us, p90 {p90} us, max {high} us")
+        figures.append(f"commit median {median / 1000:.1f} ms")
+    windows = re.findall(r"^files: timing: window: reads (\d+) .*writes (\d+) .*flushes (\d+) ", text, re.MULTILINE)
+    if len(windows) < len(BENCH_SIZES) + 1:
+        problems.append(f"{len(windows)} 'files: timing: window' lines, wanted {len(BENCH_SIZES) + 1}")
+    elif not all(int(w) > 0 for w in (windows[0][1], windows[0][2])):
+        problems.append("the first window shows no writes or no flushes")
+    durable = re.findall(r"^files: timing: durable requests (\d+): median (\d+) us, p90 (\d+) us, max (\d+) us", text, re.MULTILINE)
+    if not durable or any(not int(m) <= int(p) <= int(x) for _, m, p, x in durable):
+        problems.append("the service's durable-request times are missing or not ordered")
+    return problems, figures
+
+
+def run_bench(machine, name, log, timeout):
+    """One boot of the bench on a blank disk; report only."""
+    text = boot_once(machine["command"], log, timeout)
+    problems, figures = check_bench(text)
+    problems += check_memory(text, machine["ram"])
+    machine["bench_note"] = "EMULATION (QEMU, TCG): " + ", ".join(figures)
+    return text, problems
 
 
 def persist_machine():
@@ -2828,7 +2919,10 @@ def run(machine, attempt, timeout):
         text, problems = many(machine, name, log, timeout)
         with open(log, "w") as f:
             f.write(text)
-        return dict(name=name, machine=machine, problems=problems, seconds=time.monotonic() - start, log=log)
+        result = dict(name=name, machine=machine, problems=problems, seconds=time.monotonic() - start, log=log)
+        if machine.get("bench_note"):
+            result["note"] = machine["bench_note"]
+        return result
     with open(log, "wb") as out, tempfile.TemporaryDirectory() as sockets:
         stdin = subprocess.PIPE if shell and not driven else subprocess.DEVNULL
         command = machine["command"]
@@ -2901,7 +2995,7 @@ def main():
 
     everything = machines()
     shells = [shell_machine(m) for m in everything if m["supported"] and m.get("variants", True)]
-    everything += shells + keyboard_machines(shells) + scale_machines() + [block_machine(), persist_machine(), crash_machine()] + nvme_machines() + [net_machine(), net_machine(service=True), net_machine(service="dhcp"), net_machine(service="tcp")]
+    everything += shells + keyboard_machines(shells) + scale_machines() + [block_machine(), persist_machine(), crash_machine()] + nvme_machines() + bench_machines() + [net_machine(), net_machine(service=True), net_machine(service="dhcp"), net_machine(service="tcp")]
     # Apple's hypervisor exists only on a Mac: those machines are macOS-only.
     everything = [m for m in everything if sys.platform == "darwin" or "hvf" not in m["command"]]
     seed = random.randrange(1 << 32) if args.seed is None else args.seed
@@ -2927,7 +3021,7 @@ def main():
 
     # Which of the three net kernels the chosen machines boot.
     services = tuple(k for k in NET_KERNELS if k in {m.get("service") for m in chosen if m.get("net")}) or NET_KERNELS
-    kernels = sorted({m.get("kernel", "write") for m in chosen if m.get("nvme") and m.get("kernel") != "readonly"})
+    kernels = sorted({m.get("kernel", "write") for m in chosen if (m.get("nvme") or m.get("kernel")) and m.get("kernel") != "readonly"})
     if not args.list and not args.no_build:
         build(block_only, net_only, services, kernels if block_only else None)
     if not args.list:

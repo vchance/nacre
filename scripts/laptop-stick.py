@@ -7,6 +7,7 @@ Usage: scripts/laptop-stick.py REVISION
        scripts/laptop-stick.py --nvme-report REVISION
        scripts/laptop-stick.py --nvme-write NVMEREPORT-<rev>.TXT REVISION
        scripts/laptop-stick.py --nvme-zero NVMEREPORT-<rev>.TXT REVISION
+       scripts/laptop-stick.py --nvme-bench NVMEREPORT-<rev>.TXT REVISION
 
 With --hardware-report nothing is measured: the kernel is REVISION's `hw-report`
 build, which writes what the PC's PCI tree and DMAR table hold to the stick and
@@ -34,6 +35,13 @@ and the gate's own text (`nacre-gate: ...;`) exactly once, with the numbers of
 the report, or the stick is refused. The two builds are never combined. They
 leave target/laptop/nvmewrite-<rev>/EFI (or nvmezero-<rev>) and
 target/laptop/nacre-nvmewrite-<rev>.img (or nacre-nvmezero-<rev>.img).
+
+With --nvme-bench the kernel is REVISION's `nvme-write` build with `storage-bench`
+(docs/storage-bench.md): the same gate and window as --nvme-write, and the client on
+the pool is the storage bench, which writes and reads files inside the window
+and prints its figures on the screen. It is a write stick: the owner builds and
+runs it, in the window and with the checks of docs/laptop-write-setup.md. It leaves
+target/laptop/nvmebench-<rev>/EFI and target/laptop/nacre-nvmebench-<rev>.img.
 
 The kernel measured is REVISION's. The measuring itself (the `bench` feature on
 a PC) is added to it if it has not got it: the commits of the checked-out
@@ -163,10 +171,10 @@ def gate_text(window):
             f"first={window['first']} count={window['count']};")
 
 
-def write_features(zero):
+def write_features(zero, bench=False):
     """The features of a stick that may write, or an exit: the serving build
     and the zeroing build are separate, and never one image."""
-    return ["nvme-zero"] if zero else ["nvme-write"]
+    return ["nvme-zero"] if zero else ["nvme-write", "storage-bench"] if bench else ["nvme-write"]
 
 
 def write_environment(environment, window):
@@ -235,8 +243,9 @@ def main():
     arguments = sys.argv[1:]
     nvme = arguments[:1] == ["--nvme-report"]
     report = arguments[:1] == ["--hardware-report"]
-    write = arguments[:1] in (["--nvme-write"], ["--nvme-zero"])
+    write = arguments[:1] in (["--nvme-write"], ["--nvme-zero"], ["--nvme-bench"])
     zero = arguments[:1] == ["--nvme-zero"]
+    bench = arguments[:1] == ["--nvme-bench"]
     window = None
     if report or nvme or write:
         del arguments[0]
@@ -246,7 +255,7 @@ def main():
         try:
             with open(arguments[0], "rb") as f:
                 window = parse_report(f.read().decode("ascii"))
-            features = write_features(zero)
+            features = write_features(zero, bench)
         except (Refused, UnicodeDecodeError, OSError) as why:
             sys.exit(f"refusing to make a write stick from {arguments[0]}: {why}")
         print("window: serial {serial}, namespace {nsid}, {block}-byte blocks, first block {first}, "
@@ -274,7 +283,7 @@ def main():
     what = "reporting with" if report or nvme else "writing with" if write else "measuring"
     print(f"{what} {short}" + (f" with {len(overlay)} commit(s) of measuring code added" if overlay else ""))
 
-    kind = "nvmezero" if zero else "nvmewrite" if write else "nvmereport" if nvme else "hwreport"
+    kind = "nvmezero" if zero else "nvmebench" if bench else "nvmewrite" if write else "nvmereport" if nvme else "hwreport"
     build = os.path.join(OUT, f"build-{kind}" if (nvme or write) else "build-hwreport" if report else "build")
     feature, variable = ("nvme-report", "NACRE_NVME_REPORT_REV") if nvme else \
         ("hw-report", "NACRE_REPORT_REV") if report else ("bench", "NACRE_BENCH_REV")
