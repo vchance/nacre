@@ -159,7 +159,7 @@ client already reads a timeout as "outcome unknown".
 |---|---|---|---|
 | `REWIRE` (files op 33) | root (supervisor badge) → `files` | `[read_only, 0, 0, 0]`, one capability: the range | `OK`, `INVALID` (range wrong), `FAILED` (pool did not open) |
 | `REATTACH` (net control op) | root (supervisor badge) → `net` | none | `OK` after the new `ATTACH` was answered; `INVALID` (MAC changed) |
-| `RANGE` (existing, block op 8) | root only, after W0 | as now | `INVALID` to any other badge |
+| `RANGE` (existing, block op 8) | root (`SHUTDOWN_BADGE`) and `store` (the range-only `RANGE_BADGE`, which may call nothing else), after W0 | as now | `NOT_PERMITTED` (8) to any other badge |
 | `ATTACH`, `OPEN`, `FLUSH` (existing) | dependant → new driver | as now | as now |
 
 No new kernel call. `RELEASE` is not needed on a rewire: the new driver
@@ -271,7 +271,7 @@ as it does now. About 40 lines.
    the block count itself (4.2). `net` gets nothing new.
 2. **W0 first.** Today `files` could call `RANGE` itself and get any
    extent the driver's roots allow, writable within the write window
-   (r5:`blockserve.rs:148-152`, `321-330`). Answer `INVALID` unless the
+   (r5:`blockserve.rs:148-152`, `321-330`). Answer `NOT_PERMITTED` unless the
    badge is the supervisor's. About 15 + 30 lines.
 3. **The NVMe rules are per driver instance, untouched by rewire.** The
    GPT guard, serial pin, window and gate run in every instance
