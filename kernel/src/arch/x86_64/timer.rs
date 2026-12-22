@@ -248,6 +248,7 @@ pub fn start_core(core: usize) {
         }
     }
     local::of(core).apic_id.store(apic_id(), Relaxed);
+    set_logical(core);
     write(0x0f0, 0x100 | SPURIOUS as u32);
     // Divide by 16; TSC-deadline or one-shot, and off until armed.
     write(0x3e0, 0x3);
@@ -361,6 +362,64 @@ fn send(destination: u32, command: u32) {
     }
 }
 
+/// Where logical sends reach `core`, which is the core this runs on
+/// (`Local::logical`). In x2APIC mode the LDR is the processor's own, fixed by
+/// its x2APIC ID; in xAPIC mode the kernel sets the flat model and a bit of
+/// its own for each of cores 0 to 7.
+fn set_logical(core: usize) {
+    let logical = if X2APIC.load(Relaxed) {
+        read(0x0d0)
+    } else if core < 8 {
+        write(0x0e0, u32::MAX);
+        write(0x0d0, 1 << (24 + core));
+        1 << (24 + core)
+    } else {
+        write(0x0d0, 0);
+        0
+    };
+    local::of(core).logical.store(logical, Relaxed);
+}
+
+/// A send to physical ID `id` alone, as a group of `kick_group`.
+const PHYSICAL: u64 = 1 << 63;
+
+/// Which write of a shootdown's interrupts reaches `core`, and its bits in it
+/// (`nacre_core::shootdown::Gather`): one write a cluster in x2APIC mode, one
+/// for cores 0 to 7 in xAPIC mode, one a core otherwise.
+pub fn kick_group(core: usize) -> (u64, u64) {
+    let logical = local::of(core).logical.load(Relaxed);
+    if logical == 0 {
+        (PHYSICAL | u64::from(apic_id_of(core)), 0)
+    } else if X2APIC.load(Relaxed) {
+        (u64::from(logical >> 16), u64::from(logical & 0xffff))
+    } else {
+        (0, u64::from(logical >> 24))
+    }
+}
+
+/// Sends the kick to a group `kick_group` gave. The caller has made the
+/// writes it is about (page tables, the flush bits) visible first.
+pub fn kick_write(group: u64, bits: u64) {
+    if group & PHYSICAL != 0 {
+        send(group as u32, KICK as u32);
+    } else if X2APIC.load(Relaxed) {
+        send((group as u32) << 16 | bits as u32, KICK as u32 | LOGICAL);
+    } else {
+        // The flat model's 8 bits, which `send` puts in the top byte.
+        send(bits as u32, KICK as u32 | LOGICAL);
+    }
+}
+
+/// Destination mode logical, in the ICR.
+const LOGICAL: u32 = 1 << 11;
+
+/// Before the first `kick_write` of a shootdown, as `interrupt_core` does
+/// before each of its own.
+pub fn kick_fence() {
+    // SAFETY: a barrier only.
+    unsafe { asm!("mfence", options(nostack)) };
+}
+
 /// Interrupts `core`, which takes it as soon as it runs a program.
 pub fn interrupt_core(core: usize) {
     // SAFETY: a barrier only, so page table writes come before the interrupt.
@@ -396,6 +455,8 @@ pub fn enable_x2apic() {
     if !X2APIC.load(Relaxed) && __cpuid(1).ecx & 1 << 21 != 0 {
         write_msr(0x1b, read_msr(0x1b) | 1 << 11 | 1 << 10);
         X2APIC.store(true, Relaxed);
+        // The flat ID set in xAPIC mode is gone: the LDR is now the processor's.
+        set_logical(super::core_id());
     }
 }
 

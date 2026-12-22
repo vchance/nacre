@@ -169,18 +169,20 @@ pub fn write(out: &mut Lines, block: &[u32]) {
 
     let _ = writeln!(
         out,
-        "\n{:<15} c {:>8} {:>8} {:>5} {:>9} {:>9} {:>4} {:>9} {:>5}",
-        "case", "shoots", "ns each", "wait%", "excl us", "paging us", "pg%", "shared us", "MHz"
+        "\n{:<15} c {:>8} {:>8} {:>7} {:>5} {:>9} {:>9} {:>4} {:>9} {:>5}",
+        "case", "shoots", "ns each", "send ns", "wait%", "excl us", "paging us", "pg%", "shared us", "MHz"
     );
     each(records, |id| {
         let (shoots, waited) = (median(records, id, 5), median(records, id, 6));
         let (excl, paging) = (median(records, id, 7), median(records, id, 8));
         let _ = writeln!(
             out,
-            "{:<15} {} {shoots:>8} {:>8} {:>5} {excl:>9} {paging:>9} {:>4} {:>9} {:>5}",
+            "{:<15} {} {shoots:>8} {:>8} {:>7} {:>5} {excl:>9} {paging:>9} {:>4} {:>9} {:>5}",
             name(id),
             id >> 8,
             (waited * 1000).checked_div(shoots).unwrap_or(0),
+            // Of that, sending the interrupts, before any core is waited for.
+            (median(records, id, 11) * 1000).checked_div(shoots).unwrap_or(0),
             // The wait for other cores, as a share of exclusive hold time (M3).
             (waited * 100).checked_div(excl).unwrap_or(0),
             (paging * 100).checked_div(excl).unwrap_or(0),
@@ -191,7 +193,7 @@ pub fn write(out: &mut Lines, block: &[u32]) {
     m4::write(out, &block[M4..PROBE]);
     probe::write(out, &block[PROBE..RECORDS]);
     if out.raw {
-        let _ = writeln!(out, "\nraw: round case cores rate p50 p99 worst shoots wait_us excl_us paging_us shared_us mhz");
+        let _ = writeln!(out, "\nraw: round case cores rate p50 p99 worst shoots wait_us excl_us paging_us shared_us mhz send_us");
         for record in records.chunks_exact(RECORD) {
             let id = record[0];
             let _ = write!(out, "raw: {} {} {}", id >> 16, name(id), id >> 8 & 0xff);

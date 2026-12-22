@@ -118,3 +118,10 @@ pub fn ticks(core: usize) -> u64 {
 pub fn interrupt_core(core: usize) {
     gic::send(core, KICK);
 }
+
+pub use gic::{kick_fence, kick_group};
+
+/// Kicks a group of cores `kick_group` gave.
+pub fn kick_write(group: u64, bits: u64) {
+    gic::kick_write(KICK, group, bits);
+}

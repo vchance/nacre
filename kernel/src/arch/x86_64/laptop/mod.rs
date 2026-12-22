@@ -51,7 +51,7 @@ pub const REVISION: usize = 22;
 pub const M4: usize = 26;
 pub const PROBE: usize = M4 + m4::WORDS;
 pub const RECORDS: usize = PROBE + probe::WORDS;
-pub const RECORD: usize = 11;
+pub const RECORD: usize = 12;
 pub const MOST_RECORDS: usize = 256;
 pub const SIZE: usize = RECORDS + MOST_RECORDS * RECORD;
 
@@ -66,8 +66,9 @@ pub const FULL: u32 = 4;
 static BLOCK: RawCell<[u32; SIZE]> = RawCell::new([0; SIZE]);
 
 /// Totals at the last two marks: shootdowns sent, their wait, then exclusive,
-/// paging and shared hold time, APERF and MPERF.
-const TOTALS: usize = 7;
+/// paging and shared hold time, APERF and MPERF, and the shootdowns' time
+/// spent sending their interrupts.
+const TOTALS: usize = 8;
 static MARKS: [[AtomicU64; TOTALS]; 2] = [const { [const { AtomicU64::new(0) }; TOTALS] }; 2];
 static THREADS_A_CORE: AtomicU32 = AtomicU32::new(1);
 
@@ -197,6 +198,7 @@ pub fn snapshot(metrics: &Metrics, cores: &CoreMetrics<'_>) {
         totals[5] = msr(0xe8);
         totals[6] = msr(0xe7);
     }
+    totals[7] = crate::bench::send_ns();
     for (n, total) in totals.into_iter().enumerate() {
         MARKS[0][n].store(MARKS[1][n].load(Relaxed), Relaxed);
         MARKS[1][n].store(total, Relaxed);
@@ -239,6 +241,7 @@ fn append(block: &mut [u32; SIZE], args: [u64; WORDS]) {
         word(delta(3) / 1000),
         word(delta(4) / 1000),
         word(mhz),
+        word(delta(7) / 1000),
     ]);
     block[RECORDS_MADE] = made as u32 + 1;
     block[LENGTH] = (at + RECORD) as u32;

@@ -411,6 +411,17 @@ fn shootdown_model(first_core_enters_twice: bool) {
 /// each; core 2 unmaps the page and shoots down. Once the shootdown returns,
 /// neither core may be in the program using the old translation.
 fn shootdown_two_cores_model() {
+    shootdown_two_cores(false);
+}
+
+/// The same, with the interrupts gathered and all sent only once every target
+/// has been named, as the kernel sends one write a group of cores
+/// (`docs/design-shootdown-send.md`).
+fn shootdown_two_cores_gathered_model() {
+    shootdown_two_cores(true);
+}
+
+fn shootdown_two_cores(gathered: bool) {
     let page = Arc::new(AtomicUsize::new(1));
     let finished = Arc::new(AtomicUsize::new(0));
     // Per core: whether it has been interrupted.
@@ -451,7 +462,23 @@ fn shootdown_two_cores_model() {
         .collect();
 
     page.store(0, Relaxed);
-    state.shootdown(0, 2, |core| kicked[core].store(1, Release));
+    if gathered {
+        let named = [AtomicUsize::new(0), AtomicUsize::new(0)];
+        state.shootdown_gathered(
+            0,
+            2,
+            |core| named[core].store(1, Relaxed),
+            || {
+                for core in 0..2 {
+                    if named[core].load(Relaxed) == 1 {
+                        kicked[core].store(1, Release);
+                    }
+                }
+            },
+        );
+    } else {
+        state.shootdown(0, 2, |core| kicked[core].store(1, Release));
+    }
     finished.store(1, Release);
     for core in cores {
         core.join().unwrap();
@@ -506,6 +533,14 @@ fn loom_a_shootdown_reaches_every_core_running_a_process() {
     model.preemption_bound = Some(1);
     model.max_branches = 400_000;
     model.check(shootdown_two_cores_model);
+}
+
+#[test]
+fn loom_a_gathered_shootdown_reaches_every_core_running_a_process() {
+    let mut model = loom::model::Builder::new();
+    model.preemption_bound = Some(1);
+    model.max_branches = 400_000;
+    model.check(shootdown_two_cores_gathered_model);
 }
 
 #[test]

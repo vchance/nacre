@@ -14,6 +14,10 @@ use super::user::Context;
 pub struct Local {
     /// The core's APIC ID, where interrupts to it are sent.
     pub apic_id: AtomicU32,
+    /// Its logical destination, as the ICR's destination field takes it: in
+    /// x2APIC mode its LDR, in xAPIC mode `1 << core` in the top byte for cores
+    /// 0 to 7 (flat model), and 0, which no logical send reaches, otherwise.
+    pub logical: AtomicU32,
     pub ticks: AtomicU64,
     /// The program it runs, and its stack to come back to (`user`).
     pub current: AtomicPtr<Context>,
@@ -28,6 +32,7 @@ impl Local {
     pub const fn new() -> Self {
         Local {
             apic_id: AtomicU32::new(u32::MAX),
+            logical: AtomicU32::new(0),
             ticks: AtomicU64::new(0),
             current: AtomicPtr::new(core::ptr::null_mut()),
             kernel_rsp: AtomicU64::new(0),

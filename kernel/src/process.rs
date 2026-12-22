@@ -41,7 +41,7 @@ use nacre_core::scheduler::{
     After, CoreTime, Event, FaultReport, Host, MAX_DOMAINS, MAX_THREADS, Run, ThreadId, WORDS,
     Yielded,
 };
-use nacre_core::shootdown::{ShootCore, Shootdown, set_words};
+use nacre_core::shootdown::{Gather, ShootCore, Shootdown, set_words};
 use nacre_core::timer::{CoreTimers, Entry, NEVER, Timers};
 use nacre_core::world::CoreBlock;
 
@@ -147,14 +147,44 @@ fn nudge_core(core: usize) {
 }
 
 /// Makes every other core running `domain` forget its translations, and counts
-/// it: `pages` is how many were unmapped, none for a change of I/O ports.
+/// it: `pages` is how many were unmapped, none for a change of I/O ports. The
+/// interrupts go one write a group of cores, all before any core is waited for
+/// (`docs/design-shootdown-send.md`).
 fn shootdown(domain: usize, pages: usize) {
     let core = arch::core_id();
-    per_core().metrics.shootdown_sent(core);
+    let metrics = &per_core().metrics;
+    metrics.shootdown_sent(core);
     let from = arch::now_ns();
-    let interrupted = per_core().shootdown.shootdown(domain, core, kick_core);
+    let mut first = true;
+    let mut gather = Gather::new(|group, bits| {
+        if first {
+            arch::kick_fence();
+            first = false;
+        }
+        arch::kick_write(group, bits);
+    });
+    let gather = core::cell::RefCell::new(&mut gather);
+    #[cfg(feature = "bench")]
+    let sent = core::cell::Cell::new(from);
+    let interrupted = per_core().shootdown.shootdown_gathered(
+        domain,
+        core,
+        |target| {
+            metrics.kick(core);
+            let (group, bits) = arch::kick_group(target);
+            gather.borrow_mut().add(group, bits);
+        },
+        || {
+            gather.borrow_mut().finish();
+            #[cfg(feature = "bench")]
+            sent.set(arch::now_ns());
+        },
+    );
+    // A kernel built to measure also notes how long the sending took.
+    #[cfg(feature = "bench")]
+    crate::bench::sent(sent.get().saturating_sub(from));
     let spent = arch::now_ns().saturating_sub(from);
-    per_core().metrics.shootdown_waited(core, interrupted, pages, spent);
+    metrics.shootdown_waited(core, interrupted, pages, spent);
 }
 
 /// The cores' counters, for the dumps of a kernel built to measure.

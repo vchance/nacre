@@ -315,6 +315,42 @@ pub fn end(value: u64) {
 }
 
 /// Sends software interrupt `id` to `core`.
+/// Which write of a shootdown's interrupts reaches `core`, and its bits in it
+/// (`nacre_core::shootdown::Gather`). GICv3: cores of one Aff3.Aff2.Aff1 share
+/// a write, by their Aff0 in the target list, as `send` names them. GICv2: one
+/// write, by CPU interface.
+pub fn kick_group(core: usize) -> (u64, u64) {
+    if v3() {
+        let target = local::of(core).affinity.load(Relaxed) as u64;
+        (target >> 8, 1 << (target & 0xf))
+    } else {
+        (0, local::of(core).interface.load(Relaxed) as u64)
+    }
+}
+
+/// Sends software interrupt `id` to a group `kick_group` gave. The caller has
+/// made the writes it is about visible first (`kick_fence`).
+pub fn kick_write(id: u32, group: u64, bits: u64) {
+    if v3() {
+        // `group` is the affinity of `local::affinity` without Aff0.
+        let value = (group >> 24 & 0xff) << 48
+            | (group >> 8 & 0xff) << 32
+            | (group & 0xff) << 16
+            | u64::from(id) << 24
+            | bits & 0xffff;
+        // SAFETY: writing the software interrupt register.
+        unsafe { asm!("msr S3_0_C12_C11_5, {}", "isb", in(reg) value, options(nostack)) };
+    } else {
+        write(DISTRIBUTOR.load(Relaxed) + 0xf00, (bits as u32 & 0xff) << 16 | id);
+    }
+}
+
+/// Before the first `kick_write` of a shootdown, as `send` does before each.
+pub fn kick_fence() {
+    // SAFETY: a barrier only, so earlier writes come before the interrupts.
+    unsafe { asm!("dsb ish", options(nostack)) };
+}
+
 pub fn send(core: usize, id: u32) {
     // SAFETY: a barrier only, so earlier writes come before the interrupt.
     unsafe { asm!("dsb ish", options(nostack)) };
