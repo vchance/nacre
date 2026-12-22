@@ -41,6 +41,9 @@ net-service = []
 # (docs/design-network.md stage N4; matrix line `x86-net-dhcp-q35`): a marker
 # image tells the root task to start `net` with no static address.
 net-dhcp = ["net-service"]
+# `net-service` with the TCP checks (docs/design-network.md stage N5; matrix
+# line `x86-net-tcp-q35`): a marker image `tcp` makes the test client run them.
+net-tcp = ["net-service"]
 # The `block` kernel whose `nvme` driver can write (docs/design-nvme.md section
 # 5.2): only inside the window that NACRE_NVME_SERIAL, _NSID, _BLOCK, _FIRST
 # and _COUNT name at build time. Without this the driver cannot write.

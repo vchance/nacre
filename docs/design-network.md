@@ -889,7 +889,7 @@ differences are the smallest safe readings of the stage text.
   generator is not seeded `net` prints why and does not start: there is no
   weaker mode. The challenge-ACK limit is per socket in `nacre_net::tcp`;
   the service has no TCP until N5, which decides whether to add a global
-  randomised limit (open question).
+  randomised limit (open question; decided in 11.3).
 - **TX header.** The stack writes the zero header itself and `net` checks it
   again with `tx_header_valid` before a buffer goes to the ring; `vnet`
   does not read it.
@@ -1026,6 +1026,173 @@ stage is the glue, all of it in `nacre_net::stack` so that it is host-tested
   pushed to clients: they ask with `LEASE`. (8) Unsolicited ARP
   announcement on bind. (9) The unseeded-generator path and a real
   hostile DHCP server on the wire are only host-tested.
+
+### 11.3 N5 as built
+
+TCP (`nacre_net::tcp`, merged in N5's host part) exposed through the `net`
+service. Where this text and sections 5.4 to 6.5 differ, this text is what is
+built. The stage's tests: `net/tests/service_tcp.rs` (27 tests: two stacks on a
+simulated wire with ARP, loopback inside one stack, hostile segments, limits,
+revoke, session end, `gone`), `net/tests/proto.rs`, the `net_proto` fuzz
+target and the matrix line `x86-net-tcp-q35` (about 4 s).
+
+- **Code.** `nacre_net::stack::stream` (the sockets behind sessions, grants
+  and badges; part of `Stack`, sans I/O); `proto` (opcodes, statuses);
+  `user::net` (`connect`, `listen`, `accept`, `send`, `read`, `read_exact`,
+  `shutdown`); `net` (the calls and the delivery of stream data); `netcheck`
+  (argument 2). Kernel feature `net-tcp` (the `net-service` kernel plus a
+  marker image `tcp`), matrix line `x86-net-tcp-q35`.
+- **Calls** (`CONNECT` 8, `LISTEN` 9, `ACCEPT` 10, `SEND` 11, `SHUTDOWN` 12;
+  `RECV` and `CLOSE` serve both kinds of socket; every `inline[0]` that names
+  a grant is a badge the session holds, as before):
+  - `CONNECT(grant, peer)` completes when the connection is up or has failed:
+    `Refused` (a RST answered the SYN), `Timeout`, `Unreachable` (ARP found no
+    way, now or after its retries), `Denied`, `Quota`, `Full` (the pool),
+    `Closed` (the client closed the handle meanwhile). The answer's `handle`
+    is the socket, `a` the local port.
+  - `LISTEN(grant, port, backlog)`: `port` must be in the grant's
+    `local_ports`, `backlog` (0: 16) at most the grant's. `InUse` for a port
+    another listener, or a connection that did not come from a listener, has.
+  - `ACCEPT(listener)`: up to 4 outstanding per listener; the answer carries
+    the new socket, the peer and the local port. A completed handshake the
+    session cannot take (limits, pool) is answered `Quota` or `Full` and the
+    peer gets a RST; it is not left to wait.
+  - `SEND(handle, offset, length)`: 1 to 2 048 bytes copied into the socket's
+    send ring; the completion's `length` is what was taken (possibly less),
+    `Full` with 0 when the ring has no room, `Reset`/`Refused`/`Timeout`/
+    `Closed` once the connection has ended. There is no "writable"
+    notification; `user::net::Session::send` retries every millisecond.
+  - `RECV(handle, offset, length)` on a TCP handle: completes with 1 to
+    `length` bytes when data is queued; `length` 0 with `Ok` is the peer's end
+    of stream (and every later `RECV` says it again); `Reset`, `Refused` or
+    `Timeout` when the connection failed (data queued before that comes
+    first). At most 4 posted per socket. `net` pulls the data once a pass
+    (`Stack::tcp_delivery`) and copies it into the client's pool with a
+    guarded write.
+  - `SHUTDOWN(handle, 1)`: our FIN after the data sent; the read side stays
+    open. Only the write side can be shut. `CLOSE` closes the handle at
+    once (below).
+- **Statuses.** `Reset` (16) and `Refused` (17) are new.
+- **Memory.** The stack owns all of it (one allocation `net` makes at start
+  and leaks, lent to the stack once with `enable_tcp`): 16 sockets of a
+  16 KiB receive and a 16 KiB send ring (512 KiB) and 4 listener backlogs of
+  32, 16, 8 and 8 slots. `net`'s TCP buffers are **not** in the client's pool
+  (5.5 had them there): `crate::tcp` takes plain slices and a client may unmap
+  its pool at any moment, so a client's pool is never lent as a ring; `SEND`
+  and `RECV` copy by guarded copies like the datagram calls. The window is at
+  most 16 KiB (shift 0), so a bulk transfer is bounded by 16 KiB per round
+  trip.
+- **Charges and limits.** A socket (a connection of any state, TIME-WAIT
+  included, or a listener) is one unit of the quota of the grant the request
+  named, as a UDP socket is (the session itself is charged to the grant it
+  was opened under, as before; the sockets are not). Also: at most 4
+  connections (orphans and TIME-WAITs included) and 2 listeners per session,
+  16 connections and 4 listeners in the stack, 8 handles per session shared
+  with UDP. A request that finds the pool or the quota full drops the oldest
+  TIME-WAIT of the same grant (or of anyone, for the pool) and counts it
+  (`tcp_time_wait_evicted`); a session at its own limit drops its own oldest
+  TIME-WAIT; never a live connection. TIME-WAIT sockets are capped at 8 in
+  all. Half-open connections live in the listener's backlog slice (not the
+  quota; the doc's "count against the grant's quota" is deferred).
+- **Ports.** An ephemeral port (49 152 to 65 535, random from the keyed
+  generator; RFC 6056's algorithm 3 is not used) is never one that any TCP
+  socket, in any state, or any listener has, and on a loopback connection
+  never the peer's own port. A port is therefore not reused while its old
+  connection drains. A listener's port is `InUse` while another listener, or a
+  connection not made by a listener, has it.
+- **Two doors.** TCP segments come in through `receive` (wire) or
+  `receive_local` (loopback) and the check that decides which frames each
+  accepts (`receive_from`: a wire frame whose Ethernet or IP source is ours is
+  dropped and counted `rx_spoofed`, before TCP sees it) is the one N3 built;
+  the `net_proto` fuzz target and `service_tcp.rs` assert it for TCP. A
+  segment for our address from a broadcast or group MAC is dropped.
+- **Teardown.** `CLOSE` frees the handle at once; the connection drains as an
+  orphan (FIN; a FIN-WAIT, CLOSING or LAST-ACK orphan is reset after 60 s,
+  `tcp_orphans_reset`). Closing a socket with unread data resets (RFC 1122
+  4.2.2.13). `REVOKE` of a grant, the end of a session and `CLOSE` of a session
+  reset (RST) the synchronised connections under them, drop the others
+  silently, close listeners, and return posted buffers and accepts as
+  `Revoked` (revoke) or drop them (session end); the quota returns at once.
+  `gone()` and a change of address end everything silently (a RST from a
+  vanished address is meaningless): completions `Gone` and `NoLease`.
+- **Egress.** Every segment is checked at output with `grant::permits` (a
+  `CONNECT` flow with an ephemeral local port, or a `LISTEN` flow with the
+  listener's port for an accepted connection) and the socket's grant must be
+  live. A SYN to a listener whose grant does not allow the peer is answered
+  with a RST and never occupies a backlog slot or reaches the client.
+- **Open items of 11.1 and 11.2, decided.**
+  - *Challenge ACKs:* per socket 100/s (in `crate::tcp`), plus a stack-wide
+    backstop that is high and random: each second the stack draws a limit
+    from 1 000 to 1 999 and, once that many challenge ACKs have been queued
+    in the second, shuts every socket's gate (`Socket::set_challenge_gate`)
+    until the next window. Nobody can predict the limit, and one socket
+    cannot spend it all (it is capped at 100 a second). Counted:
+    `tcp_challenge_gated`. Not tested to the limit (16 sockets at 100/s reach
+    at most 1 600, so only a part of the draws can trip it); the tests cover
+    the per-socket cap.
+  - *ISNs:* `Socket::connect` and the listener use `tcp::isn` with the
+    stack's 16-byte key from the seeded generator (`entropy::fill`, every
+    boot, no weaker mode), the four-tuple and the clock. `service_tcp.rs`
+    tests that the key and the connection change the number; the matrix
+    line only checks that the SYN's number is not small (a counter from
+    zero), and says nothing about quality.
+  - *TIME-WAIT and port reuse:* the limits above. A new SYN for a TIME-WAIT
+    four-tuple is RFC 6191's rule in `crate::tcp` (without timestamps), which
+    the stack leaves as it is.
+  - *RSTs for segments to no connection:* 100 a second (`tcp_rst_limited`),
+    none to a RST, a group MAC or a source that is not a host.
+- **Differences from 5.4 and 6.3, on purpose.** Backlog slices are fixed
+  sizes (the smallest of 8, 16 and 32 that holds the request), so a backlog
+  above 32 is `Denied` though the grant may allow 128. Window scale is 0.
+  `SEND` does not wait for the ACK before completing (it completes when the
+  bytes are in the send ring). No `EXPORT` or `IMPORT` of a socket (6.4).
+  TCP ephemeral ports are not `Local::Ephemeral`-checked against the
+  grant's `local_ports` (they are always allowed, as for UDP).
+- **Not exercised.** The challenge-ACK backstop at its limit. A real hostile
+  peer on the wire: the matrix line runs against slirp's TCP, so loss,
+  retransmission and RSTs never cross its wire; only the host harness has hostile segments. Loopback between two
+  sessions is in `x86-net-tcp-q35`, not the arm line (there is none).
+  The 16 KiB window means no throughput claim: nothing is measured (N6).
+- **Changes after the review of N5 (PR #25).** (1) A socket whose next hop
+  ARP is still resolving sends nothing and its timers wait (its deadline
+  is left out of `next_deadline`); a socket with no way at all
+  (`Unreachable`) runs its timers with what it sends dropped, so
+  retransmission and its retry budget end it, and the service does not
+  spin on an overdue deadline. (2) A SYN-ACK goes to the SYN's Ethernet
+  source (the last 8 SYN sources are remembered), never through ARP: a
+  spoofed SYN cannot start requests or evict cache entries. Listener
+  replies and socket output take turns first. (3) The reset limit for
+  segments to no connection is drawn at random for each second (100 to
+  199), so replies do not reveal whether a connection exists. (4) A socket
+  that owes a RST (close with unread data, orphan timeout) keeps it
+  through the end of its session. (5) Closing a listener resets the
+  handshakes nobody accepted. (6) `tcp_deliver_with` takes stream data out of
+  a socket only after `net` has copied it into the client's pool; a failed
+  copy completes the receive `Invalid` and the data stays for the next
+  `RECV`. (7) Delivery rotates its starting socket. (8) A new lease with the
+  same address (new gateway or prefix) keeps the connections.
+- **Deferred.** (0) When the event queue overflows an `Accept` or `Connect`
+  completion can be lost, and a client waits for it forever (the same as the
+  datagram completions before it; a per-session reserve or an overflow
+  flag is the fix). (1) A "writable" notification and a `SEND` that waits for
+  space or for the ACK instead of a client's retry. (2) Buffers sized per
+  request from the client's budget, and a window scale (bulk throughput).
+  (3) Half-open connections counted against the grant's quota, and a
+  per-session limit on them (a SYN flood is bounded by the listener's
+  slice only). (4) SYN cookies, SACK, timestamps (still `crate::tcp`'s
+  gaps). (5) `EXPORT`/`IMPORT` of sockets, `SHUTDOWN` of the read side,
+  `NODELAY`/keep-alive options on the ring, a per-socket MSS. (6) TCP
+  timers do not run while the link is down (no sends, so `poll` leaves them),
+  so a TIME-WAIT does not expire until the link returns. (7) The stack-wide
+  backstop's test at the limit, and a fuzz target that reaches accepted
+  connections more often (the coverage-guided run decides). (8) The stack's use of
+  `Verdict::AcceptFirst` (data that arrives ahead of `accept`) has no service
+  test of its own; `crate::tcp` tests the verdict. (9) RFC 6056 algorithm 3 for ephemeral ports (per-destination
+  offsets); random picks are used. (10) The `net` stack was ~93 KiB and is
+  built by value before it moves to the heap, so the program's stack grew
+  (root gives `net` 192 pages): building it in place would be better.
+  (11) Two threads (11.1 review, answer 1) are still not done; the
+  data thread polls every 2 ms when idle.
 
 ## 12. Open questions
 

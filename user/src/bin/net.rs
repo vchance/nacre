@@ -27,18 +27,26 @@
 //! Differences from the design, on purpose, for this stage: one thread, with
 //! the control endpoint polled each pass (`receive` with deadline 0; a
 //! `CALL` therefore waits for the next pass, at most `TICK_NS`), instead of
-//! a data thread and a control thread; UDP, ICMP echo and names, no TCP.
+//! a data thread and a control thread. Stage N5 adds TCP: the stack owns the
+//! sockets' buffers (one allocation, made at start), `SEND` and `RECV` copy
+//! between them and the client's pool by guarded copies, and the stream data
+//! for posted buffers is pulled from the stack once a pass
+//! (`tcp_deliveries`).
 #![no_std]
 #![no_main]
 
 extern crate alloc;
 
 use alloc::boxed::Box;
+use alloc::vec;
 use core::sync::atomic::{fence, Ordering::{Relaxed, SeqCst}};
 
 use nacre_net::grant;
 use nacre_net::proto::{self, op, Op, Raw, Status};
-use nacre_net::stack::{tx_header_valid, Config, Delivery, Event, Kind, Resolved, Revoked, Sent, Stack, HEADER, SESSIONS};
+use nacre_net::stack::{
+    tx_header_valid, Config, Delivery, Event, Kind, Resolved, Revoked, Sent, Stack, HEADER, SESSIONS, SYN_SLOTS, TCP_MEMORY,
+};
+use nacre_net::tcp::SynSlot;
 use nacre_net::{Ipv4Addr, Mac};
 use ring::{Bell, Client, Descriptor, Pools, Region, Server, Word};
 use user::link::net::{
@@ -305,6 +313,11 @@ fn run(argument: u64) -> Result<(), &'static str> {
     if !stack.set_instance(instance) {
         return Err("the instance number is too large for a grant generation");
     }
+    // The TCP sockets' memory: one allocation, kept for the life of the
+    // service (the stack lends it out and takes it back; nothing grows).
+    let tcp_memory: &'static mut [u8] = Box::leak(vec![0u8; TCP_MEMORY].into_boxed_slice());
+    let tcp_syns: &'static mut [SynSlot] = Box::leak(vec![SynSlot::EMPTY; SYN_SLOTS].into_boxed_slice());
+    stack.enable_tcp(tcp_memory, tcp_syns).map_err(|_| "could not give the stack its TCP memory")?;
     stack.link(answer.words[1] != 0);
     let client = Client::attach(ring_region, Wake(driver_bell), 0).map_err(|_| "could not join the driver ring")?;
     let mut net = Net {
@@ -376,6 +389,7 @@ impl Net {
             busy |= self.pump_tx(now);
             // What the frames just sent or taken ended (a name, a lease).
             busy |= self.events();
+            busy |= self.tcp_deliveries();
             self.say_lease(now);
             if busy {
                 armed = false;
@@ -886,6 +900,42 @@ impl Net {
                     Err(_) => session.complete(opcode, d.tag, Status::Invalid, 0, 0, 0, 0),
                 }
             }
+            Op::Connect { grant, peer } => {
+                if let Err(s) = self.stack.tcp_connect(now, n, grant, peer, d.tag) {
+                    session.complete(opcode, d.tag, s, 0, 0, 0, 0);
+                }
+            }
+            Op::Listen { grant, port, backlog } => match self.stack.tcp_listen(n, grant, port, backlog) {
+                Ok(h) => session.complete(opcode, d.tag, Status::Ok, h, 0, 0, 0),
+                Err(s) => session.complete(opcode, d.tag, s, 0, 0, 0, 0),
+            },
+            Op::Accept { handle } => {
+                if let Err(s) = self.stack.tcp_accept(now, n, handle, d.tag) {
+                    session.complete(opcode, d.tag, s, handle, 0, 0, 0);
+                }
+            }
+            Op::Send { handle, offset, length } => {
+                if !inside(offset, length) {
+                    return session.complete(opcode, d.tag, Status::Invalid, handle, 0, 0, 0);
+                }
+                let mut data = [0u8; proto::MAX_STREAM as usize];
+                let source = Descriptor { pool: 0, offset, length, ..Descriptor::default() };
+                match session.pools.copy_out(&source, &mut data) {
+                    Ok(len) => {
+                        let payload = data.get(..len).unwrap_or(&[]);
+                        match self.stack.tcp_send(n, handle, payload) {
+                            Ok(taken) => session.complete(opcode, d.tag, Status::Ok, handle, taken as u32, 0, 0),
+                            Err(s) => session.complete(opcode, d.tag, s, handle, 0, 0, 0),
+                        }
+                    }
+                    Err(ring::ProtocolError::Lost) => session.dead = true,
+                    Err(_) => session.complete(opcode, d.tag, Status::Invalid, handle, 0, 0, 0),
+                }
+            }
+            Op::Shutdown { handle } => {
+                let s = self.stack.tcp_shutdown(n, handle).err().unwrap_or(Status::Ok);
+                session.complete(opcode, d.tag, s, handle, 0, 0, 0);
+            }
             Op::Lease { grant } => match self.stack.lease_for(now, n, grant) {
                 Ok(l) => {
                     let word = |x: Ipv4Addr| u64::from(u32::from_be_bytes(x.0));
@@ -942,7 +992,50 @@ impl Net {
                 Kind::Recv(status) => s.complete(op::RECV, tag, status, 0, 0, 0, 0),
                 Kind::Resolve(Ok(answer)) => Self::complete_resolve(s, tag, &answer),
                 Kind::Resolve(Err(status)) => s.complete(op::RESOLVE, tag, status, 0, 0, 0, 0),
+                Kind::Connect { status, handle, local_port } => {
+                    s.complete(op::CONNECT, tag, status, handle, 0, u64::from(local_port), 0);
+                }
+                Kind::Accept { status, handle, peer: (ip, port), local_port } => {
+                    let from = u64::from(u32::from_be_bytes(ip.0)) | u64::from(port) << 32;
+                    s.complete(op::ACCEPT, tag, status, handle, 0, from, u64::from(local_port));
+                }
             }
+        }
+        any
+    }
+
+    /// Stream data for the buffers clients posted on their TCP sockets, and
+    /// the ends of streams: copied into the client's pool (a guarded copy),
+    /// the receive completed.
+    fn tcp_deliveries(&mut self) -> bool {
+        let mut any = false;
+        let mut out = [0u8; proto::MAX_STREAM as usize];
+        for _ in 0..FRAMES_PER_PASS {
+            // The bytes leave the socket only once they are in the client's
+            // pool: a failed write keeps them for the next `RECV`.
+            let sessions = &mut self.sessions;
+            let done = self.stack.tcp_deliver_with(&mut out, |d, data| {
+                let Some(session) = sessions.get_mut(d.session).and_then(Option::as_mut) else { return false };
+                let written = if data.is_empty() { Ok(()) } else { session.pools.write(0, d.offset, data) };
+                match written {
+                    Ok(()) => {
+                        session.complete(op::RECV, d.tag, d.status, d.handle, d.length as u32, 0, 0);
+                        true
+                    }
+                    Err(ring::ProtocolError::Lost) => {
+                        session.dead = true;
+                        false
+                    }
+                    Err(_) => {
+                        session.complete(op::RECV, d.tag, Status::Invalid, d.handle, 0, 0, 0);
+                        false
+                    }
+                }
+            });
+            if !done {
+                break;
+            }
+            any = true;
         }
         any
     }
