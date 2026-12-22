@@ -25,7 +25,7 @@ file, is ended, starts again through a kernel range and reads it back.
 |---|---|---|
 | Driver `block` | `user/src/bin/block.rs` | One session, `INFO`/`READ`/`WRITE`/`FLUSH` as calls; `FLUSH` is `T_FLUSH` (`block.rs:429`). Refuses writes on a volatile cache with no flush (`blk/src/admit.rs:125`); a `FLUSH` the device does not offer is `UNSUPPORTED` (`blk/src/call.rs:203`) |
 | Storage manager `store` | `user/src/bin/store.rs` | Reads the **whole disk into memory** (`store.rs:71`), parses GPT, keeps writable partitions in disk order (`store.rs:86`), needs at least two (`store.rs:87`). Badge *n* is the *n*th writable partition (`store.rs:114`); the type GUID is carried (`store/src/lib.rs:50`) and never looked at. Byte-wise copies through one page (`store.rs:234`) |
-| `files`, disk roles | `user/src/bin/files.rs` | `ROLE_DISK_SERVICE` talks to `store` (`files.rs:396`); `ROLE_DISK_RANGE` talks to the driver with a kernel range (`files.rs:172`, `408`). `DiskDevice` moves one 4 KiB block per call (`files.rs:243-270`) and claims `flush: true, volatile_cache: false` whatever the device said (`files.rs:231-240`) |
+| `files`, disk roles | `user/src/bin/files.rs` | `ROLE_DISK_SERVICE` talks to `store` (`files.rs:396`); `ROLE_DISK_RANGE` talks to the driver with a kernel range (`files.rs:172`, `408`). `DiskDevice` moves up to 64 KiB (16 blocks) per call before storage S1, up to 512 KiB (128 pages) after it (`files.rs`, `DISK_PAGES`; see `docs/design-storage-perf.md` and `docs/storage-waits.md`) and claims `flush: true, volatile_cache: false` whatever the device said (`files.rs:231-240`) |
 | Open or format | `files.rs:470-482` | `Fs::open`; on `NotFormatted` it **formats**. Any other error prints `WRONG` and stops |
 | Clients | `files.rs:654` (`note`), `665` (`reread`) | `note` creates `/note` = `nacre` durably; `reread` checks it. `note` fails if `/note` already exists |
 | Root's sequence | `user/src/bin/root.rs:818-908` | block → store → esp, files(store path) + note → end files → bound → end store → files(range path) + reread → end all |
@@ -174,7 +174,7 @@ engine's host power-cut harness (394,750 cut disks, `docs/filesystem.md`
 | Pool minimum | 256 blocks, 1 MiB | `fs/src/format.rs:51` | The test partition is exactly this; slice 4 makes it 32 MiB |
 | `files` budget / heap | 6144 pages / 12 MiB | `root.rs:658`, `files.rs:90` | Node cache 512 nodes (`fs/src/store.rs:209`); free runs held whole in memory (`fs/src/store.rs:19-28`) |
 | Transaction | 2 MiB, 4096 items | `docs/filesystem-service.md` 8 | Unchanged |
-| Transfer | one 4 KiB block per call, two hops on the store path | `files.rs:243-270`, `store.rs:234` | Slow, correct. Batching is deferred |
+| Transfer | up to 128 pages (512 KiB) per call since S1 (64 KiB before), two hops on the store path, one request in flight | `files.rs` `DISK_PAGES`, `store.rs` `MAX_PAGES` (both `nacre_blk::SESSION_PAGES`) | Correct; vectored calls and queue depth above 1 are staged in `docs/design-storage-perf.md` |
 
 The slice promises pools up to 256 MiB; larger is measured before it is
 promised (free-table and checker cost grow with the pool).
