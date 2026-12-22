@@ -491,6 +491,7 @@ fn restart_plan(
                 let spoiled = held.raced;
                 let alive = held.net.as_ref().is_some_and(|n| domain_info(n.domain).is_ok_and(|i| i.state != abi::domain::state::ENDED));
                 if alive && held.rewire == Rewire::On && rewire_net(held) {
+                    policy.rewired(id);
                     println!("root: net rewired (vnet instance {vnet_instance})");
                     break;
                 }

@@ -96,13 +96,16 @@ pub enum Action {
     },
     /// Do not restart this service: keep its process and rebuild its link to
     /// `dependency`, which died (or was restarted in a cascade) and is being
-    /// restarted. Only for an edge marked with [`Supervisor::set_rewirable`]
-    /// and for a running dependant. The caller issues the dependant's rewire
-    /// once `dependency`'s new instance serves (and its old budget is
-    /// destroyed); if that fails or times out it calls
-    /// [`Supervisor::rewire_failed`], which gives the cascade. Not counted
-    /// against the dependant's own limit or backoff, and the dependant's own
-    /// dependants are not touched.
+    /// restarted. Only for a running dependant whose one restarted dependency
+    /// is an edge marked with [`Supervisor::set_rewirable`] (with two
+    /// restarted dependencies it restarts instead). The caller issues the
+    /// rewire once `dependency`'s new instance serves (and its old budget is
+    /// destroyed), then reports [`Supervisor::rewired`]; if it fails or times
+    /// out it calls [`Supervisor::rewire_failed`], which gives the cascade.
+    /// If `dependency` (or another) restarts again before that, the dependant
+    /// is told to rewire again: the earlier rewire is superseded, and one
+    /// report settles both. Not counted against the dependant's own limit or
+    /// backoff, and the dependant's own dependants are not touched.
     Rewire {
         /// The service whose restart the dependant is to rewire to.
         dependency: usize,
@@ -150,6 +153,9 @@ struct Slot {
     /// Bit `i` set: on a restart of service `i` this one is rewired, not
     /// restarted ([`Supervisor::set_rewirable`]).
     rewirable: u32,
+    /// The running instance a [`Action::Rewire`] was issued for and that has
+    /// neither been reported done ([`Supervisor::rewired`]) nor failed.
+    rewire_pending: Option<u32>,
 }
 
 /// The policy for `N` services (at most [`MAX_SERVICES`]).
@@ -187,6 +193,7 @@ impl<const N: usize> Supervisor<N> {
             next: 0,
             last_instance: first,
             rewirable: 0,
+            rewire_pending: None,
         });
         Some(Self { slots })
     }
@@ -286,6 +293,7 @@ impl<const N: usize> Supervisor<N> {
         slot.recent[slot.next] = Some(now_ns);
         slot.next = (slot.next + 1) % MAX_RESTARTS;
         slot.last_instance = next;
+        slot.rewire_pending = None;
         slot.state = State::BackingOff { instance: next, not_before_ns };
         plan[id] = Action::Restart { instance: next, not_before_ns, counted: true };
 
@@ -293,16 +301,36 @@ impl<const N: usize> Supervisor<N> {
         plan
     }
 
+    /// Restarts `i` as a cascade does: uncounted, at once, its rewire (if one
+    /// was outstanding) void. Gives it up if its instance space is spent.
+    fn cascade_restart(&mut self, i: usize, now_ns: u64, plan: &mut Plan<N>) {
+        let s = &mut self.slots[i];
+        let State::Running { instance, .. } = s.state else { return };
+        s.rewire_pending = None;
+        let next = instance.max(s.last_instance).saturating_add(1);
+        if next > s.spec.max_instance || next == u32::MAX {
+            self.give_up(i, GiveUpReason::InstanceSpace, plan);
+            return;
+        }
+        s.last_instance = next;
+        s.state = State::BackingOff { instance: next, not_before_ns: now_ns };
+        plan[i] = Action::Restart { instance: next, not_before_ns: now_ns, counted: false };
+    }
+
     /// Restarts (uncounted) the running transitive dependants of `id`, which
-    /// is being restarted, except that a dependant whose edge to a service
-    /// being restarted is rewirable is told to [`Action::Rewire`] and stops
-    /// the cascade there: its own dependants keep running.
+    /// is being restarted, except that a dependant whose only restarted
+    /// dependency is a rewirable edge is told to [`Action::Rewire`] and stops
+    /// the cascade there: its own dependants keep running. A dependant that
+    /// is already awaiting a rewire is told again (the earlier one is
+    /// superseded). A dependant with two restarted dependencies, or in a
+    /// dependency cycle, restarts: every running transitive dependant gets
+    /// exactly one of `Restart`, `Rewire` or `GiveUp`, or is left running
+    /// because everything it depends on that restarts is rewired.
     fn cascade(&mut self, id: usize, now_ns: u64, plan: &mut Plan<N>) {
         let set = self.dependants(id);
-        // Services whose restart is planned, or already underway: `id` and
-        // the cascaded ones, in index order of discovery.
+        // `id` and the cascaded ones, whether or not they were running.
         let mut restarting = 1u32 << id;
-        // A dependant of a rewired one is reached only through another path.
+        // Rewired, or depending only on rewired ones: untouched.
         let mut kept = 0u32;
         loop {
             let mut progressed = false;
@@ -312,7 +340,7 @@ impl<const N: usize> Supervisor<N> {
                 }
                 let s = &self.slots[i];
                 let depends = s.spec.depends_on & !(1 << i);
-                // Only once every dependency being restarted is known.
+                // Only once every dependency in the set is decided.
                 if depends & set & !restarting & !kept != 0 {
                     continue;
                 }
@@ -325,50 +353,50 @@ impl<const N: usize> Supervisor<N> {
                 };
                 let hit = depends & restarting;
                 if hit == 0 {
-                    // Depends only on rewired ones: untouched.
                     kept |= 1 << i;
-                    continue;
-                }
-                if hit & !s.rewirable == 0 {
-                    // Every restarted dependency is a rewirable edge.
+                } else if hit.count_ones() == 1 && hit & !s.rewirable == 0 {
                     plan[i] = Action::Rewire { dependency: hit.trailing_zeros() as usize };
+                    self.slots[i].rewire_pending = Some(instance);
                     kept |= 1 << i;
-                    continue;
-                }
-                let next = instance.max(s.last_instance).saturating_add(1);
-                if next > s.spec.max_instance || next == u32::MAX {
-                    self.give_up(i, GiveUpReason::InstanceSpace, plan);
+                } else {
+                    self.cascade_restart(i, now_ns, plan);
                     restarting |= 1 << i;
-                    continue;
                 }
-                let s = &mut self.slots[i];
-                s.last_instance = next;
-                s.state = State::BackingOff { instance: next, not_before_ns: now_ns };
-                plan[i] = Action::Restart { instance: next, not_before_ns: now_ns, counted: false };
-                restarting |= 1 << i;
             }
             if !progressed {
                 break;
             }
         }
+        // A dependency cycle that `id` does not belong to waits for itself
+        // above: it restarts, as before rewiring existed.
+        for i in 0..N {
+            if set & !restarting & !kept & (1 << i) != 0 {
+                self.cascade_restart(i, now_ns, plan);
+            }
+        }
     }
 
     /// The rewire of `dependant` (an [`Action::Rewire`] of the last plan)
-    /// was refused, failed or ran out of time: restart it as the cascade
-    /// does, uncounted and at once, with its own running dependants. All
-    /// `None` unless `dependant` is running.
+    /// succeeded: nothing is outstanding any more.
+    pub fn rewired(&mut self, dependant: usize) {
+        if let Some(s) = self.slots.get_mut(dependant) {
+            s.rewire_pending = None;
+        }
+    }
+
+    /// The rewire of `dependant` was refused, failed or ran out of time:
+    /// restart it as the cascade does, uncounted and at once, with its own
+    /// running dependants. All `None` unless `dependant` is running the
+    /// instance an outstanding [`Action::Rewire`] was told of (so a late
+    /// timeout after it died, restarted, or was rewired, does nothing).
     pub fn rewire_failed(&mut self, dependant: usize, now_ns: u64) -> Plan<N> {
         let mut plan = [Action::None; N];
-        let Some(s) = self.slots.get_mut(dependant) else { return plan };
-        let State::Running { instance, .. } = s.state else { return plan };
-        let next = instance.max(s.last_instance).saturating_add(1);
-        if next > s.spec.max_instance || next == u32::MAX {
-            self.give_up(dependant, GiveUpReason::InstanceSpace, &mut plan);
-            return plan;
+        let Some(s) = self.slots.get(dependant) else { return plan };
+        match (s.state, s.rewire_pending) {
+            (State::Running { instance, .. }, Some(pending)) if instance == pending => {}
+            _ => return plan,
         }
-        s.last_instance = next;
-        s.state = State::BackingOff { instance: next, not_before_ns: now_ns };
-        plan[dependant] = Action::Restart { instance: next, not_before_ns: now_ns, counted: false };
+        self.cascade_restart(dependant, now_ns, &mut plan);
         self.cascade(dependant, now_ns, &mut plan);
         plan
     }

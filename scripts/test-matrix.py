@@ -1723,6 +1723,7 @@ def check_bench(text):
     one-line summary of the figures."""
     problems = expect_lines(text, (
         "store: serving 2 partitions",
+        "store: its range capability is refused INFO and OPEN, so every call but RANGE",
         "bench: storage bench: ",
         "bench: the pool opened again holds what the bench wrote",
         "bench: done",
@@ -1990,7 +1991,7 @@ def nvme_lines(window, layout=SMALL):
         "nvme: the completion interrupt is the device's message",
         "nvme: serving",
         "store: the EFI partition is handed out read-only",
-        "bound: a client could not derive the shutdown badge, and its shutdown was refused",
+        "bound: a client could not derive the shutdown badge, its shutdown was refused, and so was its range request",
         "bound: seven writes outside what may be written were refused",
         "[kernel] root exited",
         "all programs done, kernel still running",
@@ -2207,7 +2208,7 @@ def read_only_boot_of_pool(disk, log, timeout):
     problems = [f"missing '{line}'" for line in (
         "nvme: READ-ONLY: this build has no write gate",
         "files: opened a pool of",
-        "bound: a client could not derive the shutdown badge, and its shutdown was refused",
+        "bound: a client could not derive the shutdown badge, its shutdown was refused, and so was its range request",
         "bound: seven writes outside what may be written were refused",
         "all programs done, kernel still running",
     ) if line not in text]

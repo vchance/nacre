@@ -29,6 +29,8 @@ const DRIVER: u64 = 0;
 const CLIENTS: u64 = 1;
 /// Root starts the partition clients after this signal.
 const READY: u64 = 2;
+/// The driver endpoint badged `RANGE_BADGE`: `RANGE` and nothing else.
+const RANGES: u64 = 3;
 /// The buffer the device writes and reads, `MAX_PAGES` pages.
 const BUFFER_AT: usize = 0x4000_b000_0000;
 /// The most pages one client's buffer, and so one transfer, may be.
@@ -49,6 +51,7 @@ fn main(argument: usize) {
     user::slots::reserve(DRIVER);
     user::slots::reserve(CLIENTS);
     user::slots::reserve(READY);
+    user::slots::reserve(RANGES);
     if let Err(what) = run(argument == 1) {
         println!("store: WRONG, {what}");
     }
@@ -109,6 +112,16 @@ fn run(foreign_esp: bool) -> Result<(), &'static str> {
             range.write = false;
         }
     }
+    // The range capability makes ranges and nothing else. Probed with calls
+    // that do nothing when answered (`SHUTDOWN` and `RELEASE` are not fired
+    // at a live driver, even to be refused).
+    for label in [op::INFO, op::OPEN] {
+        match call(RANGES, &Message::new(label, [0; 4]), 0, deadline()) {
+            Ok(a) if a.label == answer::NOT_PERMITTED => {}
+            _ => return Err("the range capability was not refused a call other than RANGE"),
+        }
+    }
+    println!("store: its range capability is refused INFO and OPEN, so every call but RANGE");
     // Badge 1 is the EFI partition and badge 2 the pool.
     serve(&[chosen.esp, chosen.pool], logical_usize, flags)
 }
@@ -205,7 +218,7 @@ fn handoff(range: Range) -> (u32, [u64; 4], Option<u64>) {
 
 fn driver_range(start: u64, count: u64, write: u64) -> Result<u64, &'static str> {
     let message = Message::new(op::RANGE, [start, count, write, 0]);
-    match call(DRIVER, &message, 1, deadline()) {
+    match call(RANGES, &message, 1, deadline()) {
         Ok(answer) if answer.label == answer::OK && answer.slots[0] != NO_SLOT => Ok(u64::from(answer.slots[0])),
         _ => Err("virtio-blk range failed"),
     }
