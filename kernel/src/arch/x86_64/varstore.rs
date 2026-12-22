@@ -291,3 +291,118 @@ pub fn restart() -> ! {
     }
     halt()
 }
+
+/// The firmware's own variables: `BootCurrent`, `BootNext` and the `Boot####`
+/// options (`EFI_GLOBAL_VARIABLE`).
+#[cfg(feature = "storage-bench")]
+const GLOBAL: Guid = Guid(0x8be4_df61, 0x93ca, 0x11d2, [0xaa, 0x0d, 0x00, 0xe0, 0x98, 0x03, 0x2b, 0x8c]);
+#[cfg(feature = "storage-bench")]
+const BUFFER_TOO_SMALL: Status = 1 << 63 | 5;
+#[cfg(feature = "storage-bench")]
+const NOT_FOUND: Status = 1 << 63 | 14;
+
+/// `GetVariable` of a variable of the firmware's, by name: the status, and
+/// the bytes read into `into` if they fit.
+#[cfg(feature = "storage-bench")]
+fn global_get(variable: &str, into: &mut [u8]) -> (Status, usize) {
+    // SAFETY: as in `set`.
+    let scratch = unsafe { &mut *SCRATCH.get() };
+    scratch.name = [0; 16];
+    for (to, from) in scratch.name.iter_mut().zip(variable.bytes().take(15)) {
+        *to = u16::from(from);
+    }
+    scratch.vendor = GLOBAL;
+    scratch.size = CHUNK;
+    let status = runtime(|table| {
+        // SAFETY: as in `get`.
+        unsafe {
+            ((*table).get_variable)(
+                physical(&scratch.name) as *const u16,
+                physical(&scratch.vendor) as *const Guid,
+                physical(&scratch.attributes) as *mut u32,
+                physical(&scratch.size) as *mut usize,
+                physical(&scratch.chunk) as *mut u8,
+            )
+        }
+    });
+    scratch.vendor = VENDOR;
+    // SAFETY: the firmware wrote it through another address.
+    let size = unsafe { core::ptr::read_volatile(&scratch.size) };
+    if status == 0 && size <= into.len().min(CHUNK) {
+        into[..size].copy_from_slice(&scratch.chunk[..size]);
+    }
+    (status, size)
+}
+
+/// `SetVariable` of a variable of the firmware's: `data` empty deletes it.
+#[cfg(feature = "storage-bench")]
+fn global_set(variable: &str, data: &[u8]) -> Status {
+    // SAFETY: as in `set`.
+    let scratch = unsafe { &mut *SCRATCH.get() };
+    scratch.name = [0; 16];
+    for (to, from) in scratch.name.iter_mut().zip(variable.bytes().take(15)) {
+        *to = u16::from(from);
+    }
+    scratch.vendor = GLOBAL;
+    let length = data.len().min(CHUNK);
+    scratch.chunk[..length].copy_from_slice(&data[..length]);
+    let status = runtime(|table| {
+        // SAFETY: as in `set`.
+        unsafe {
+            ((*table).set_variable)(
+                physical(&scratch.name) as *const u16,
+                physical(&scratch.vendor) as *const Guid,
+                if length == 0 { 0 } else { ATTRIBUTES },
+                length,
+                physical(&scratch.chunk) as *const u8,
+            )
+        }
+    });
+    scratch.vendor = VENDOR;
+    status
+}
+
+/// Whether the firmware has a `BootNext`.
+#[cfg(feature = "storage-bench")]
+pub fn boot_next_present() -> bool {
+    global_get("BootNext", &mut [0; 2]).0 != NOT_FOUND
+}
+
+/// Removes `BootNext`.
+#[cfg(feature = "storage-bench")]
+pub fn clear_boot_next() {
+    global_set("BootNext", &[]);
+}
+
+/// Makes the next boot the one that is running now (`BootNext` set to
+/// `BootCurrent`), so that a restart starts this stick again and not whatever
+/// `BootOrder` names first. The firmware uses `BootNext` once. Fails, and sets
+/// nothing, unless `BootCurrent` is there, its `Boot####` option exists and
+/// `BootNext` reads back as it was set.
+#[cfg(feature = "storage-bench")]
+pub fn boot_next_is_current() -> Result<(), &'static str> {
+    let mut current = [0u8; 2];
+    let (status, size) = global_get("BootCurrent", &mut current);
+    if status != 0 || size != 2 {
+        return Err("the firmware does not say which boot option started this");
+    }
+    let number = u16::from_le_bytes(current);
+    let mut option = *b"Boot0000";
+    for (n, digit) in option[4..].iter_mut().enumerate() {
+        *digit = b"0123456789ABCDEF"[usize::from(number >> (12 - 4 * n) & 15)];
+    }
+    let option = core::str::from_utf8(&option).unwrap_or("Boot0000");
+    let (status, _) = global_get(option, &mut []);
+    if status != 0 && status != BUFFER_TOO_SMALL {
+        return Err("the boot option this was started from is not in the firmware's list");
+    }
+    if global_set("BootNext", &current) != 0 {
+        return Err("BootNext cannot be set");
+    }
+    let mut back = [0u8; 2];
+    if global_get("BootNext", &mut back) != (0, 2) || back != current {
+        clear_boot_next();
+        return Err("BootNext did not read back");
+    }
+    Ok(())
+}

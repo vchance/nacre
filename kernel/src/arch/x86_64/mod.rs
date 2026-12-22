@@ -15,6 +15,8 @@ mod iommu;
 pub mod laptop;
 #[cfg(feature = "nvme-report")]
 pub mod nvmereport;
+#[cfg(feature = "storage-bench")]
+pub mod benchreport;
 mod local;
 mod options;
 pub mod paging;
@@ -25,10 +27,10 @@ mod serial;
 mod services;
 mod smp;
 mod timer;
-#[cfg(any(feature = "bench", feature = "hw-report", feature = "nvme-report"))]
+#[cfg(any(feature = "bench", feature = "hw-report", feature = "nvme-report", feature = "storage-bench"))]
 mod usbfile;
 mod user;
-#[cfg(any(feature = "bench", feature = "nvme-report"))]
+#[cfg(any(feature = "bench", feature = "nvme-report", feature = "storage-bench"))]
 mod varstore;
 
 use core::arch::asm;
@@ -73,6 +75,9 @@ impl fmt::Write for Console {
             // The NVMe report stick keeps what it will write to the file.
             #[cfg(feature = "nvme-report")]
             nvmereport::tee(byte);
+            // The storage bench keeps its figures for the report file.
+            #[cfg(feature = "storage-bench")]
+            benchreport::tee(byte);
         }
         Ok(())
     }

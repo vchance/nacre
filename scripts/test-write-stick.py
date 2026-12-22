@@ -183,6 +183,17 @@ class Build(unittest.TestCase):
         stick.check_write_image(self.image(), self.window, False)
         stick.check_write_image(self.image(True), self.window, True)
 
+    def test_the_bench_stick_needs_its_revision_next_to_the_report_header(self):
+        header = b"nacre storage bench report, revision "
+        good = self.image() + b"\0" + header + b"abc1234" + b"\0" * 20
+        stick.check_write_image(good, self.window, False, True, "abc1234")
+        for image, revision in ((self.image(), "abc1234"),                      # no report text
+                                (good, "def5678"),                              # another revision
+                                (good + header + b"abc1234", "abc1234"),        # twice
+                                (good, None)):                                   # no revision given
+            with self.assertRaises(stick.Refused):
+                stick.check_write_image(image, self.window, False, True, revision)
+
     def test_the_two_builds_are_never_taken_for_each_other(self):
         self.refused(self.image(True), False)
         self.refused(self.image(False), True)

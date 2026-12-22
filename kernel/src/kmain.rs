@@ -258,10 +258,17 @@ pub fn kmain() -> ! {
         (pool_end - pool_start) / PAGE - frames::KERNEL.low_water().min(kernel_before),
         (pool_end - pool_start) / PAGE
     );
+    // The storage bench's report: saved for the next boot, which writes it to
+    // the stick; after the checks above, so that they still run.
+    #[cfg(all(feature = "storage-bench", target_arch = "x86_64"))]
+    arch::benchreport::finish();
     let _ = writeln!(
         arch::Console,
         "all programs done, kernel still running, {free} MiB free"
     );
+    // Restarts, or shows the report, if there is one saved.
+    #[cfg(all(feature = "storage-bench", target_arch = "x86_64"))]
+    arch::benchreport::after();
 
     #[cfg(feature = "memory-test")]
     test_memory();

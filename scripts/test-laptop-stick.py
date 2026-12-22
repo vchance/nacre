@@ -209,16 +209,21 @@ class NotLoaded(Exception):
 
 
 class Machine:
-    def __init__(self, work, image, args):
-        self.log = os.path.join(work, "serial.log")
+    def __init__(self, work, image, args, tag="", fresh_variables=True, drive_of=None, readonly=False):
+        """`tag` names this machine's log; `fresh_variables` False keeps the
+        firmware variables of the last machine of `work`; `drive_of` is an earlier
+        machine whose NVMe drive (and what it held first) this one has; `readonly`
+        attaches the stick write-protected."""
+        self.log = os.path.join(work, f"serial{tag}.log")
         variables = os.path.join(work, "vars.fd")
-        with open(variables, "wb") as f:
-            f.write(empty_variables())
+        if fresh_variables:
+            with open(variables, "wb") as f:
+                f.write(empty_variables())
         matrix = load("matrix", "test-matrix.py")
-        monitor = os.path.join(work, "monitor")
+        monitor = os.path.join(work, f"monitor{tag}")
         disk = ["-device", "ide-hd,drive=stick"] if args.not_usb else \
             ["-device", "qemu-xhci", "-device", "usb-storage,drive=stick,removable=on"]
-        stick = f"if=none,id=stick,format=raw,file={image}"
+        stick = f"if=none,id=stick,format=raw,file={image}" + (",readonly=on" if readonly else "")
         if args.kvm and direct_io_works(work):
             # The firmware polls the USB controller flat out, and under KVM on the
             # hosted runners (nested virtualisation) the controller's answer then
@@ -230,13 +235,21 @@ class Machine:
             stick += ",cache.direct=on,aio=native"
         smp = f"{args.cores * args.threads},sockets=1,cores={args.cores},threads={args.threads}"
         machine = "q35"
-        if args.hardware_report or args.nvme_report:
+        if args.hardware_report or args.nvme_report or args.nvme_bench:
             # KVM remaps interrupts only with the split irqchip.
             machine += ",kernel-irqchip=split" if args.kvm else ""
             self.drive = os.path.join(work, "nvme.img")
-            self.before = bytes(matrix.windows_gpt())
-            with open(self.drive, "wb") as f:
-                f.write(self.before)
+            if drive_of:
+                self.drive, self.before = drive_of.drive, drive_of.before
+            elif args.nvme_bench:
+                # The matrix's test drive: its Nacre partition is the gate's window.
+                matrix.make_disk(self.drive)
+                with open(self.drive, "rb") as f:
+                    self.before = f.read()
+            else:
+                self.before = bytes(matrix.windows_gpt())
+                with open(self.drive, "wb") as f:
+                    f.write(self.before)
             # The stick is booted, not whatever is on the drive.
             disk[-1] += ",bootindex=0"
             # QEMU's root port advertises a Hot-Plug Capable slot unless told
@@ -466,6 +479,206 @@ def nvme_report(work, image, args):
     return problems
 
 
+def bench_files(image):
+    return {n: c for n, c in files_in_root(image).items() if n.startswith("BENCH-")}
+
+
+def bench_text_problems(machine, name, text, log):
+    """What is wrong with the report file `text` against what the run printed."""
+    problems = []
+    if "\r\n" not in text or text.replace("\r\n", "").count("\n"):
+        problems.append("the file's line ends are not all CR LF")
+    run = log[:log.find("==== bench report begins ====")].replace("\r", "")
+    flat = text.replace("\r\n", "\n")
+    for prefix in ("bench: ", "files: timing: "):
+        lines = [l for l in run.splitlines() if l.startswith(prefix)]
+        if not lines:
+            problems.append(f"no {prefix!r} lines in the run")
+        problems += [f"{name} lacks {l!r}" for l in lines if l + "\n" not in flat]
+    for want in ("nacre storage bench report, revision matrix", "nvme: nacre-gate: serial=NACRE-QEMU-0001 nsid=1 block=512 first=2048 count=65536;",
+                 "only inside the gate's window", "run: complete", "pool opened again: holds what the bench wrote", "report: end"):
+        if want not in flat:
+            problems.append(f"{name} lacks {want!r}")
+    return problems
+
+
+def outside_window(machine, matrix):
+    with open(machine.drive, "rb") as f:
+        after = f.read()
+    layout = matrix.SMALL
+    outside = lambda d: (d[:layout.first * 512], d[(layout.first + layout.count) * 512:])
+    return [] if outside(after) == outside(machine.before) else ["THE NVMe DRIVE CHANGED OUTSIDE THE GATE'S WINDOW"]
+
+
+def until_saved(machine, args):
+    """Waits for the report to be saved and the restart to be set up, then stops the machine
+    before the restart, so that the next phase starts from what the firmware kept."""
+    machine.wait("bench report: SAVED in firmware memory; BootNext is this stick", args.timeout)
+    machine.stop()
+    print(f"log: {machine.log}")
+
+
+def case_normal(work, image, args, matrix):
+    """The run, the restart that boots this stick again (BootNext), the file, the marker gone, and a
+    third boot that runs the bench again with nothing left over."""
+    machine = Machine(work, image, args)
+    problems = []
+    try:
+        machine.wait("bench report: SAVED in firmware memory; BootNext is this stick", args.timeout)
+        machine.wait("bench report: written: BENCH-NVME-matrix.TXT", 300)
+        time.sleep(1)
+        second = machine.text()
+        after_second = sorted(bench_files(image))
+        # The third boot: a restart that is nobody's BootNext.
+        machine.command("system_reset")
+        machine.wait(r"(?s)bench report: written.*bench report: boot: BootNext absent.*bench report: SAVED in firmware memory; BootNext is this stick", 400)
+    finally:
+        machine.stop()
+        print(f"log: {machine.log}")
+    log = machine.text()
+    if second.count("hello from nacre") != 1:
+        problems.append(f"the kernel ran {second.count('hello from nacre')} times by the second boot; once is the bench's run")
+    if second.count("bench report: boot: BootNext absent") != 2 or "BootNext present" in log:
+        problems.append("BootNext was not consumed by the second boot (or is set at the third)")
+    if log.count("hello from nacre") != 2:
+        problems.append("the third boot did not run the bench again")
+    files = bench_files(image)
+    problems += outside_window(machine, matrix)
+    # The marker of the run is gone when the file is written, and made again by the third run.
+    if after_second != ["BENCH-NVME-matrix.TXT"]:
+        problems.append(f"after the second boot the stick holds {after_second}, not only the report")
+    if sorted(files) != ["BENCH-NVME-matrix.TXT", "BENCH-RUN.MRK"]:
+        return problems + [f"after the third boot the stick holds {sorted(files)}"]
+    text = files["BENCH-NVME-matrix.TXT"].decode("ascii")
+    print(f"on the stick: BENCH-NVME-matrix.TXT, {len(text)} bytes\n{text}")
+    return problems + bench_text_problems(machine, "the file", text, log)
+
+
+def case_write_fails(work, image, args, matrix):
+    """The second boot cannot write the stick (write-protected): it stops, says so, does not restart
+    and does not run the kernel; the report is still in the variables, and a writable boot writes it."""
+    until_saved(Machine(work, image, args), args)
+    problems = []
+    second = Machine(work, image, args, tag="-ro", fresh_variables=False, readonly=True)
+    try:
+        second.wait("bench report: NOT written", 120)
+        time.sleep(25)
+    finally:
+        second.stop()
+        print(f"log: {second.log}")
+    log = second.text()
+    if log.count("bench report: boot:") != 1 or "hello from nacre" in log:
+        problems.append("it restarted or ran the kernel after the write failed")
+    if [n for n in bench_files(image) if n.endswith(".TXT")]:
+        problems.append(f"files on the stick: {sorted(bench_files(image))}")
+    third = Machine(work, image, args, tag="-rw", fresh_variables=False)
+    try:
+        third.wait("bench report: written: BENCH-NVME-matrix.TXT", 120)
+    finally:
+        third.stop()
+        print(f"log: {third.log}")
+    if "BENCH-NVME-matrix.TXT" not in bench_files(image) or "BENCH-RUN.MRK" in bench_files(image):
+        problems.append("the report was not kept in the variables")
+    return problems + outside_window(third, matrix)
+
+
+def case_variables_lost(work, image, args, matrix):
+    """The variables are lost across the restart: the marker on the stick keeps the bench from running
+    again by itself, and says so; the boot after that runs it."""
+    until_saved(Machine(work, image, args), args)
+    problems = []
+    second = Machine(work, image, args, tag="-lost", fresh_variables=True)
+    try:
+        second.wait("bench report: NOT RUN: a run started on this stick and left no report", 120)
+        time.sleep(25)
+    finally:
+        second.stop()
+        print(f"log: {second.log}")
+    log = second.text()
+    if "hello from nacre" in log or "nvme:" in log:
+        problems.append("the bench ran again by itself")
+    if "BENCH-RUN.MRK" in files_in_root(image):
+        problems.append("the marker was not removed")
+    third = Machine(work, image, args, tag="-again", fresh_variables=False)
+    try:
+        third.wait("bench report: SAVED in firmware memory", args.timeout)
+    finally:
+        third.stop()
+        print(f"log: {third.log}")
+    return problems + outside_window(third, matrix)
+
+
+def case_stale(work, image, args, matrix):
+    """A report of another revision is in the variables: it is written under its own revision's name,
+    and then this revision's bench runs."""
+    if not args.other_image:
+        print("stale: skipped (no --other-image: a bench kernel of another revision)")
+        return []
+    other = os.path.join(work, "other.img")
+    shutil.copy(args.other_image, other)
+    until_saved(Machine(work, other, args), args)
+    problems = []
+    second = Machine(work, image, args, tag="-new", fresh_variables=False)
+    try:
+        second.wait("bench report: written: BENCH-NVME-matrix.TXT", args.timeout + 300)
+        time.sleep(1)
+    finally:
+        second.stop()
+        print(f"log: {second.log}")
+    log = second.text()
+    if "bench report: STALE" not in log:
+        problems.append("no STALE line")
+    names = sorted(bench_files(image))
+    if names != ["BENCH-NVME-matrix.TXT", "BENCH-NVME-other.TXT"]:
+        problems.append(f"on the stick: {names}")
+    return problems + outside_window(second, matrix)
+
+
+def case_not_usb(work, image, args, matrix):
+    """Loaded from a disk that is not USB: the bench runs, says NOT SAVED, and does not restart or write."""
+    saved = args.not_usb
+    args.not_usb = True
+    try:
+        machine = Machine(work, image, args)
+        try:
+            machine.wait("bench report: NOT SAVED \\(this was not loaded from a USB device", args.timeout)
+            machine.wait("all programs done", 60)
+            time.sleep(25)
+        finally:
+            machine.stop()
+            print(f"log: {machine.log}")
+    finally:
+        args.not_usb = saved
+    log = machine.text()
+    problems = []
+    if log.count("hello from nacre") != 1 or "SAVED in firmware memory" in log:
+        problems.append("it restarted or saved")
+    if bench_files(image):
+        problems.append("it wrote files")
+    return problems + outside_window(machine, matrix)
+
+
+CASES = {"normal": case_normal, "write-fails": case_write_fails, "variables-lost": case_variables_lost,
+         "stale": case_stale, "not-usb": case_not_usb}
+
+
+def nvme_bench(work, image, args):
+    """The problems with what the storage bench stick did and wrote: the image is the matrix's bench
+    kernel (the write build with `storage-bench`, the matrix's gate, NACRE_STORAGE_BENCH_REV=matrix) on
+    a stick. Each case starts from a fresh copy of it, a fresh drive and firmware variables."""
+    matrix = load("matrix", "test-matrix.py")
+    problems = []
+    for name in ([args.case] if args.case else CASES):
+        directory = os.path.join(work, name)
+        os.makedirs(directory)
+        stick = os.path.join(directory, "stick.img")
+        shutil.copy(image, stick)
+        print(f"== {name}", flush=True)
+        for problem in CASES[name](directory, stick, args, matrix):
+            problems.append(f"{name}: {problem}")
+    return problems
+
+
 def check_cost(text, ceiling):
     found = re.search(r"^program: cycles of a VERSION call +(\d+) ", text, re.MULTILINE)
     if not found:
@@ -489,6 +702,11 @@ def main():
     parser.add_argument("--max-call-cycles", type=int)
     parser.add_argument("--hardware-report", action="store_true")
     parser.add_argument("--nvme-report", action="store_true")
+    parser.add_argument("--nvme-bench", action="store_true",
+                        help="the matrix's storage bench kernel: runs, saves, restarts, writes BENCH-NVME-matrix.TXT")
+    parser.add_argument("--case", choices=["normal", "write-fails", "variables-lost", "stale", "not-usb"],
+                        help="with --nvme-bench, one case (default: all)")
+    parser.add_argument("--other-image", help="with --nvme-bench, a stick of a bench kernel of another revision (the stale case)")
     parser.add_argument("--no-iommu", action="store_true")
     parser.add_argument("--hot-plug-port", action="store_true",
                         help="the drive's root port has a Hot-Plug Capable slot (refused)")
@@ -503,12 +721,12 @@ def main():
         sys.exit("more guest processors than the host has")
     work = tempfile.mkdtemp(prefix="nacre-stick-")
     image = os.path.join(work, "stick.img")
-    if args.hardware_report or args.nvme_report:
+    if args.hardware_report or args.nvme_report or args.nvme_bench:
         shutil.copy(args.image, image)
         if args.hot_plug_option:
             with open(image, "wb") as f:
                 f.write(with_options(args.image, b"hot-plug-ports=00:03.0\n"))
-        problems = (nvme_report if args.nvme_report else hardware_report)(work, image, args)
+        problems = (nvme_bench if args.nvme_bench else nvme_report if args.nvme_report else hardware_report)(work, image, args)
         for problem in problems:
             print("WRONG:", problem)
         print("ok" if not problems else "failed")
