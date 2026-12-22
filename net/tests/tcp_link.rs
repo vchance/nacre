@@ -13,6 +13,25 @@ fn must(p: &Params) -> Report {
     }
 }
 
+/// A driver replaced under a running stack (`docs/restart-w1.md`): for a
+/// while nothing crosses the link and every frame in flight is lost, in both
+/// directions, with data going both ways. The connection must come through
+/// with every byte intact, no reset, and no error.
+#[test]
+fn a_link_gap_does_not_end_the_connection() {
+    for &(from, to) in &[(0u64, 300u64), (5, 1_000), (20, 3_000), (50, 8_000)] {
+        for &(ab, ba) in &[(200_000usize, 100_000usize), (30_000, 0), (0, 30_000), (3, 3)] {
+            let mut p = Params::clean(from + to, ab, ba);
+            p.blackout = Some((from, to));
+            let r = must(&p);
+            // The gap opens early (the transfers last longer than 5 ms), so it costs frames.
+            if from <= 5 && ab + ba > 10 {
+                assert!(r.ab.lost + r.ba.lost > 0, "the gap lost nothing: {from}..{to} ms, {ab}/{ba}");
+            }
+        }
+    }
+}
+
 #[test]
 fn clean_link_sizes() {
     for &size in &[0usize, 1, 2, 535, 536, 1459, 1460, 1461, 2920, 5000, 65_535, 65_536, 200_000, 1 << 20] {

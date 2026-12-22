@@ -33,6 +33,65 @@ pub fn parse_target(text: &[u8]) -> Result<Target, &'static str> {
     Ok(target)
 }
 
+/// What the root task does when `vnet` ends (`net-rewire=`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Rewire {
+    /// The cascade of `docs/restart-n6.md`: `net` is ended and restarted.
+    Off,
+    /// `net` attaches to the new driver (`docs/restart-w1.md`). The default.
+    On,
+    /// Test only: as `On`, but the rewire counts as refused without being
+    /// tried, so the fallback (the policy's `rewire_failed`, then the cascade)
+    /// runs after a rewire was planned.
+    Refuse,
+}
+
+/// The mode the options text names: `net-rewire=on` (the default), `off` or
+/// `refuse`. `Err` for any other value. Words are split as [`parse_target`]
+/// splits them.
+pub fn parse_rewire(text: &[u8]) -> Result<Rewire, &'static str> {
+    let mut rewire = Rewire::On;
+    for line in text.split(|&b| b == b'\n' || b == b'\r') {
+        let line = line.split(|&b| b == b'#').next().unwrap_or(&[]);
+        for word in line.split(|&b| b == b' ' || b == b'\t' || b == 0) {
+            if let Some(v) = word.strip_prefix(b"net-rewire=") {
+                rewire = match v {
+                    b"on" => Rewire::On,
+                    b"off" => Rewire::Off,
+                    b"refuse" => Rewire::Refuse,
+                    _ => return Err("net-rewire is not on, off or refuse"),
+                };
+            }
+        }
+    }
+    Ok(rewire)
+}
+
+/// `net-race=on`: the root task ends the driver once more right after its
+/// first restart (before `net` is told or started), so that the driver dies
+/// while `net` waits for it. Default off. `Err` for any other value.
+pub fn parse_race(text: &[u8]) -> Result<bool, &'static str> {
+    let mut race = false;
+    for line in text.split(|&b| b == b'\n' || b == b'\r') {
+        let line = line.split(|&b| b == b'#').next().unwrap_or(&[]);
+        for word in line.split(|&b| b == b' ' || b == b'\t' || b == 0) {
+            if let Some(v) = word.strip_prefix(b"net-race=") {
+                race = match v {
+                    b"on" => true,
+                    b"off" => false,
+                    _ => return Err("net-race is not on or off"),
+                };
+            }
+        }
+    }
+    Ok(race)
+}
+
+/// The client's argument bit that says the service is to survive the end of
+/// `vnet` (see [`parse_rewire`]): the client then keeps one TCP connection
+/// and its session across every end.
+pub const REWIRE_BIT: u64 = 1 << 17;
+
 /// The test client's argument value that selects the restart role.
 pub const ROLE: u64 = 3;
 
@@ -65,6 +124,32 @@ mod tests {
         assert_eq!(parse_target(b"net-kill=net # vnet"), Ok(Target::Net));
         assert!(parse_target(b"net-kill=files").is_err());
         assert!(parse_target(b"net-kill=").is_err());
+    }
+
+    #[test]
+    fn rewire_is_on_unless_the_text_says_otherwise() {
+        assert_eq!(parse_rewire(b""), Ok(Rewire::On));
+        assert_eq!(parse_rewire(b"kill-seed=3 net-kill=vnet"), Ok(Rewire::On));
+        assert_eq!(parse_rewire(b"net-rewire=off net-kill=vnet\n"), Ok(Rewire::Off));
+        assert_eq!(parse_rewire(b"net-rewire=off # on"), Ok(Rewire::Off));
+        assert_eq!(parse_rewire(b"net-rewire=refuse"), Ok(Rewire::Refuse));
+        assert_eq!(parse_rewire(b"net-rewire=off net-rewire=on"), Ok(Rewire::On));
+        assert!(parse_rewire(b"net-rewire=").is_err());
+        assert!(parse_rewire(b"net-rewire=yes").is_err());
+    }
+
+    #[test]
+    fn race_is_off_unless_asked() {
+        assert_eq!(parse_race(b""), Ok(false));
+        assert_eq!(parse_race(b"net-race=on net-kill=vnet"), Ok(true));
+        assert_eq!(parse_race(b"net-race=on net-race=off"), Ok(false));
+        assert!(parse_race(b"net-race=1").is_err());
+    }
+
+    #[test]
+    fn the_rewire_bit_does_not_disturb_the_client_argument() {
+        let a = client_argument(3, 7, Target::Vnet) | REWIRE_BIT;
+        assert_eq!(split_client_argument(a), Some((3, 7, Target::Vnet)));
     }
 
     #[test]

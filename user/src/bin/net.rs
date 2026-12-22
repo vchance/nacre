@@ -41,6 +41,7 @@ use alloc::boxed::Box;
 use alloc::vec;
 use core::sync::atomic::{fence, Ordering::{Relaxed, SeqCst}};
 
+use nacre_net::attach;
 use nacre_net::grant;
 use nacre_net::proto::{self, op, Op, Raw, Status};
 use nacre_net::stack::{
@@ -51,7 +52,7 @@ use nacre_net::{Ipv4Addr, Mac};
 use ring::{Bell, Client, Descriptor, Pools, Region, Server, Word};
 use user::link::net::{
     ADD_GRANT, CLOSE, DERIVE, ENTROPY, INFO, MAX_POOL_PAGES, MIN_POOL_PAGES, OPEN, REVOKE,
-    RING_PAGES as SESSION_RING_PAGES, SERVICE, STOP, STOP_BADGE, USAGE, VNET,
+    ATTACHED, REATTACH, REATTACH_BADGE, RING_PAGES as SESSION_RING_PAGES, SERVICE, STOP, STOP_BADGE, USAGE, VNET,
 };
 use user::link::net::split;
 use user::link::vnet::{ATTACH, COMPLETE, GONE, LINK, POOL_PAGES, RING_PAGES, RX_DONE, RX_POST, SUBMIT, TX, TX_DONE};
@@ -64,6 +65,7 @@ use user::{
 user::program!(main);
 
 const _: () = assert!(STOP_BADGE == grant::STOP_BADGE);
+const _: () = assert!(REATTACH_BADGE == grant::REATTACH_BADGE);
 
 const PAGE: usize = 4096;
 /// The driver's buffers (4.3).
@@ -79,8 +81,12 @@ const TX_POOL_AT: usize = 0x4000_6200_0000;
 /// cannot spill into the next session's place.
 const SESSION_AT: usize = 0x4001_0000_0000;
 const SESSION_SPAN: usize = 1 << 30;
-/// Waiting for `vnet`'s answer to `ATTACH`.
+/// Waiting for `vnet`'s answer to `ATTACH` at the start.
 const ATTACH_NS: u64 = 30_000_000_000;
+/// Waiting for it after a restart of the driver: the driver is configured and
+/// waiting (root said so), and this ends well before root's own wait (15 s) so
+/// that `net` answers `Gone` first.
+const REATTACH_NS: u64 = 8_000_000_000;
 /// The longest an idle service sleeps. A client's `CALL` is taken at the
 /// next pass, so this is also the most it waits for the service.
 const TICK_NS: u64 = 2_000_000;
@@ -214,6 +220,14 @@ struct Net {
     memories: [u64; 3],
     stopping: bool,
     ring: Client<Wake>,
+    /// The capability to the driver's bell, the one `ring` signals.
+    bell: u64,
+    /// The driver's bell failed: the driver ended. The ring is not used until
+    /// root says (`REATTACH`) that a new driver is configured and waiting
+    /// (`docs/restart-w1.md`); the stack and the clients go on meanwhile.
+    vnet_lost: bool,
+    /// Frames for the wire dropped while detached (not `bad_frames`).
+    dropped_detached: u64,
     ring_region: Region,
     pools: Pools,
     /// One bit per TX buffer: free for the stack to fill.
@@ -235,6 +249,49 @@ struct Net {
     stash_len: usize,
     /// The stack's lease counters at the last look, to say when they change.
     leases: (u64, u64),
+}
+
+/// What the driver's answer to `ATTACH` carries.
+struct Attached {
+    bell: u64,
+    mac: Mac,
+    up: bool,
+}
+
+/// `ATTACH` (4.4): the ring, the pools (the TX pool read-only: the device
+/// reads it, and the driver needs no more) and a signal for the driver's
+/// wake-ups, as capabilities derived for this call alone. The call waits on
+/// the endpoint the root task keeps, so it is also how a restarted driver
+/// is joined (`docs/restart-w1.md`). What was derived is deleted whatever
+/// the answer.
+fn attach_vnet(note: u64, memories: [u64; 3], wait_ns: u64) -> Result<Attached, &'static str> {
+    let [ring_memory, rx_pool, tx_pool] = memories;
+    let to_us = derive(note, SIGNAL, BIT_DRIVER).map_err(|_| "no signal for the driver")?;
+    let for_driver = [derive(ring_memory, READ | WRITE, 0), derive(rx_pool, READ | WRITE, 0), derive(tx_pool, READ, 0)];
+    let [Ok(ring_cap), Ok(rx_cap), Ok(tx_cap)] = for_driver else {
+        let _ = delete(to_us);
+        for cap in for_driver.into_iter().flatten() {
+            let _ = delete(cap);
+        }
+        return Err("could not derive the driver's memory");
+    };
+    let mut attach = Message::new(ATTACH, [0, POOL_PAGES as u64, POOL_PAGES as u64, RING_PAGES as u64]);
+    for (to, from) in attach.slots.iter_mut().zip([ring_cap, rx_cap, tx_cap, to_us]) {
+        *to = from as u16;
+    }
+    let answered = call(VNET, &attach, 1, clock().saturating_add(wait_ns));
+    for slot in [ring_cap, rx_cap, tx_cap, to_us] {
+        let _ = delete(slot);
+    }
+    let answer = answered.map_err(|e| {
+        println!("net: ATTACH failed: {e:?}");
+        "vnet did not take ATTACH"
+    })?;
+    if answer.label != 0 || answer.slots[0] == NO_SLOT {
+        return Err("vnet refused ATTACH");
+    }
+    let bytes: [u8; 6] = core::array::from_fn(|k| (answer.words[0] >> (8 * k)) as u8);
+    Ok(Attached { bell: u64::from(answer.slots[0]), mac: Mac(bytes), up: answer.words[1] != 0 })
 }
 
 fn run(argument: u64) -> Result<(), &'static str> {
@@ -278,29 +335,10 @@ fn run(argument: u64) -> Result<(), &'static str> {
     };
     ring::init(ring_region, SUBMIT, COMPLETE).map_err(|_| "could not lay out the driver ring")?;
 
-    // `ATTACH` (4.4): the ring, the pools (the TX pool read-only: the device
-    // reads it, and the driver needs no more) and a signal for the driver's
-    // wake-ups.
-    let to_us = derive(note, SIGNAL, BIT_DRIVER).map_err(|_| "no signal for the driver")?;
-    let for_driver = [derive(ring_memory, READ | WRITE, 0), derive(rx_pool, READ | WRITE, 0), derive(tx_pool, READ, 0)];
-    let [Ok(ring_cap), Ok(rx_cap), Ok(tx_cap)] = for_driver else {
-        return Err("could not derive the driver's memory");
-    };
-    let mut attach = Message::new(ATTACH, [0, POOL_PAGES as u64, POOL_PAGES as u64, RING_PAGES as u64]);
-    for (to, from) in attach.slots.iter_mut().zip([ring_cap, rx_cap, tx_cap, to_us]) {
-        *to = from as u16;
-    }
-    let answer = call(VNET, &attach, 1, clock().saturating_add(ATTACH_NS)).map_err(|_| "vnet did not take ATTACH")?;
-    for slot in [ring_cap, rx_cap, tx_cap, to_us] {
-        let _ = delete(slot);
-    }
-    if answer.label != 0 || answer.slots[0] == NO_SLOT {
-        return Err("vnet refused ATTACH");
-    }
-    let driver_bell = u64::from(answer.slots[0]);
-    let mac_bytes: [u8; 6] = core::array::from_fn(|k| (answer.words[0] >> (8 * k)) as u8);
-    let mac = Mac(mac_bytes);
-    let m = mac_bytes;
+    // `ATTACH` (4.4).
+    let attached = attach_vnet(note, [ring_memory, rx_pool, tx_pool], ATTACH_NS)?;
+    let (driver_bell, mac, up) = (attached.bell, attached.mac, attached.up);
+    let m = mac.0;
     println!("net: attached to vnet, MAC {:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}", m[0], m[1], m[2], m[3], m[4], m[5]);
 
     // Nothing keeps the key but the stack: the copy here is wiped.
@@ -318,7 +356,7 @@ fn run(argument: u64) -> Result<(), &'static str> {
     let tcp_memory: &'static mut [u8] = Box::leak(vec![0u8; TCP_MEMORY].into_boxed_slice());
     let tcp_syns: &'static mut [SynSlot] = Box::leak(vec![SynSlot::EMPTY; SYN_SLOTS].into_boxed_slice());
     stack.enable_tcp(tcp_memory, tcp_syns).map_err(|_| "could not give the stack its TCP memory")?;
-    stack.link(answer.words[1] != 0);
+    stack.link(up);
     let client = Client::attach(ring_region, Wake(driver_bell), 0).map_err(|_| "could not join the driver ring")?;
     let mut net = Net {
         stack,
@@ -332,7 +370,10 @@ fn run(argument: u64) -> Result<(), &'static str> {
         tx_free: [u64::MAX; BUFFERS / 64],
         sessions: [const { None }; SESSIONS],
         mac,
-        link_up: answer.words[1] != 0,
+        link_up: up,
+        bell: driver_bell,
+        vnet_lost: false,
+        dropped_detached: 0,
         gone: false,
         bad_frames: 0,
         mids: [None; grant::NODES],
@@ -370,6 +411,12 @@ impl Net {
         };
         match self.ring.try_submit(&d) {
             Ok(true) => Ok(()),
+            // The driver's bell is gone: the buffer is posted (the head was
+            // published) and the ring is left alone until `REATTACH`.
+            Err(ring::Error::Bell(())) => {
+                self.vnet_lost = true;
+                Ok(())
+            }
             _ => Err("could not post an RX buffer"),
         }
     }
@@ -453,6 +500,60 @@ impl Net {
         let _ = delete(session.client_signal);
         let _ = wait_until(self.note, unmap(n), 0);
         println!("net: session {n} ended: {why}");
+    }
+
+    /// Whether the driver's bell still reaches a notification. A signal on a
+    /// live bell only sets a bit the driver ignores.
+    fn bell_alive(&mut self) -> bool {
+        signal(self.bell).is_ok()
+    }
+
+    /// Joins the driver again after it was restarted (`docs/restart-w1.md`),
+    /// on root's word: a driver takes its hand-over before any `ATTACH`, so
+    /// this program never calls `ATTACH` on its own (an `ATTACH` taken for the
+    /// hand-over would end the new driver).
+    /// The stack, its sockets, sessions, grants, lease and ARP cache are not
+    /// touched, and the link is not taken down (that would start DHCP again):
+    /// what changes is the ring, which is laid out afresh, and the buffers,
+    /// all of which come back as this program's own. Nothing that was on the
+    /// old ring or in a buffer the device owned is read again. The call waits
+    /// for the new driver on the endpoint root keeps; it is waiting, so the
+    /// gap in service is one `cycle`'s start.
+    fn reattach(&mut self) -> Result<(), &'static str> {
+        // Detached stays true on every error: nothing below makes the old
+        // ring or the old bell live again, and root's answer is the cascade.
+        ring::init(self.ring_region, SUBMIT, COMPLETE).map_err(|_| "could not lay out the driver ring again")?;
+        let attached = attach_vnet(self.note, self.memories, REATTACH_NS)?;
+        if !attach::may_join(self.mac, attached.mac) {
+            let _ = delete(attached.bell);
+            return Err("the new driver has another MAC: not joining it");
+        }
+        let client = match Client::attach(self.ring_region, Wake(attached.bell), 0) {
+            Ok(client) => client,
+            Err(_) => {
+                let _ = delete(attached.bell);
+                return Err("could not join the driver ring again");
+            }
+        };
+        let _ = delete(self.bell);
+        self.bell = attached.bell;
+        self.ring = client;
+        // Every TX buffer is free again, and every RX buffer goes to the device.
+        self.tx_free = [u64::MAX; BUFFERS / 64];
+        self.vnet_lost = false;
+        for id in 0..BUFFERS as u64 {
+            self.post_rx(id)?;
+        }
+        if attached.up != self.link_up {
+            self.link_up = attached.up;
+            self.stack.link(attached.up);
+        }
+        println!(
+            "net: attached to vnet again; {} sessions kept, {} frames dropped while detached",
+            self.sessions.iter().flatten().count(),
+            core::mem::take(&mut self.dropped_detached)
+        );
+        Ok(())
     }
 
     // ---- control calls ----
@@ -578,6 +679,36 @@ impl Net {
                 }
             }
             OPEN => self.open(badge, &m),
+            REATTACH | ATTACHED => {
+                drop_caps();
+                let from_root = badge == REATTACH_BADGE;
+                if m.label == ATTACHED {
+                    return status(if !from_root {
+                        Status::Denied
+                    } else if self.vnet_lost || self.gone {
+                        Status::Gone
+                    } else {
+                        Status::Ok
+                    });
+                }
+                // The bell is only tried if there is a question left (a
+                // signal on a live bell sets a bit the driver ignores).
+                let bell_alive = from_root && !self.vnet_lost && !self.gone && self.bell_alive();
+                let plan = attach::plan(attach::Know { from_root, lost: self.vnet_lost, gone: self.gone, bell_alive });
+                if let Some(refused) = attach::status(plan) {
+                    if plan == attach::Plan::Busy {
+                        println!("net: REATTACH while the driver's bell answers; refused");
+                    }
+                    return status(refused);
+                }
+                match self.reattach() {
+                    Ok(()) => status(Status::Ok),
+                    Err(what) => {
+                        println!("net: {what}");
+                        status(Status::Gone)
+                    }
+                }
+            }
             STOP => {
                 drop_caps();
                 // Only the capability `root` keeps for it: no grant, the
@@ -704,11 +835,22 @@ impl Net {
     // ---- the driver's ring ----
 
     fn driver(&mut self, now: u64) -> Result<bool, &'static str> {
+        // Detached: the ring belongs to a driver that is gone. Nothing is
+        // read from it until `REATTACH` lays it out again.
+        if self.vnet_lost {
+            return Ok(false);
+        }
         let mut any = false;
         for _ in 0..FRAMES_PER_PASS {
             let d = match self.ring.try_complete() {
                 Ok(Some(d)) => d,
                 Ok(None) => break,
+                // The driver's bell fails once its notification is gone: the
+                // driver ended, and a new one is to be attached.
+                Err(ring::Error::Bell(())) => {
+                    self.vnet_lost = true;
+                    break;
+                }
                 Err(_) => return Err("the driver ring broke"),
             };
             any = true;
@@ -1094,6 +1236,11 @@ impl Net {
                 Self::deliver(&mut self.sessions, delivery);
                 continue;
             }
+            // Detached: the frame is lost, as on a link that went away.
+            if self.vnet_lost {
+                self.dropped_detached += 1;
+                continue;
+            }
             let free = self
                 .tx_free
                 .iter()
@@ -1115,6 +1262,15 @@ impl Net {
                     if let Some(word) = self.tx_free.get_mut(id / 64) {
                         *word &= !(1 << (id % 64));
                     }
+                }
+                // The frame is on the ring; the driver that would send it is
+                // gone, and TCP and the lease timers cover the loss.
+                Err(ring::Error::Bell(())) => {
+                    self.vnet_lost = true;
+                    if let Some(word) = self.tx_free.get_mut(id / 64) {
+                        *word &= !(1 << (id % 64));
+                    }
+                    break;
                 }
                 _ => self.bad_frames += 1,
             }

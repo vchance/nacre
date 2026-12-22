@@ -29,9 +29,9 @@
 
 use super::*;
 
-use nacre_supervise::netkill::{self, Target};
+use nacre_supervise::netkill::{self, Rewire, Target};
 use nacre_supervise::{Action, NET_MAX_INSTANCE, Spec, Supervisor, kills};
-use user::link::net::{self as wire, KILL, ROOT_BADGE, STOP_BADGE, VNET_BADGE};
+use user::link::net::{self as wire, ATTACHED, KILL, REATTACH_BADGE, ROOT_BADGE, STOP_BADGE, VNET_BADGE};
 use user::link::vnet::{BAR, CONFIG, FUNCTION, OK, PAGES_SHIFT, SERVICE};
 
 /// `net`'s first stack is built by value a few copies deep before it moves to
@@ -86,7 +86,29 @@ struct Held {
     /// The services were given up on: the endpoints and the device are
     /// already closed.
     closed: bool,
+    /// `net` survives an end of `vnet` (`docs/restart-w1.md`); with `false`
+    /// the cascade of N6 ends and restarts it.
+    rewire: Rewire,
+    /// Test: end the driver once more right after its next restart.
+    race: bool,
+    /// The race happened; after the rewire it spoiled, every rewire is refused
+    /// (the test client then expects the cascade).
+    raced: bool,
+    /// The capability that sends `REATTACH` to `net`: the endpoint, badged.
+    reattach: u64,
 }
+
+/// No capability yet.
+const NO_SLOT_U64: u64 = u64::MAX;
+
+/// How long root waits for `net` to attach to the new `vnet` (it waits on
+/// `vnet`'s first `cycle`, which exists already: `CONFIG` was answered).
+const REWIRE_PATIENCE: u64 = 15_000_000_000;
+
+/// How long root waits for a new `net` to say it attached (its own wait for
+/// the driver is 30 s; this is shorter, and a driver that ended meanwhile is
+/// noticed after it).
+const ATTACH_WAIT: u64 = 10_000_000_000;
 
 const VNET: usize = 0;
 const NET: usize = 1;
@@ -152,6 +174,12 @@ fn start_net(boot: &Boot, held: &Held, dhcp: bool, instance: u32) -> Option<Net>
 /// `vnet` has ended meanwhile: whatever is being started depends on it.
 fn wait_events(events: u64, deadline: u64, pending: &mut u64, vnet: Option<u64>) -> bool {
     loop {
+        // What came in is taken before anything is decided, also at the
+        // deadline: a death that arrived while root was busy must not be lost
+        // to a start that depends on it.
+        if let Ok(bits) = wait_until(events, 0, 0) {
+            *pending |= bits;
+        }
         if *pending & ev::VNET_ENDED != 0 && vnet.is_some_and(|d| domain_info(d).is_ok_and(|i| i.state == abi::domain::state::ENDED)) {
             return false;
         }
@@ -219,7 +247,7 @@ pub fn run(boot: &Boot, hw: Hardware) -> Result<(), &'static str> {
         (Ok(net_ep), Ok(to_vnet)) => (net_ep, to_vnet),
         _ => return Err("could not make the service's endpoint"),
     };
-    let mut held = Held { events, net_ep, to_vnet, vnet: None, net: None, client: None, closed: false };
+    let mut held = Held { events, net_ep, to_vnet, vnet: None, net: None, client: None, closed: false, rewire: Rewire::On, race: false, raced: false, reattach: NO_SLOT_U64 };
     let result = run_held(boot, &hw, &mut held);
     // Whatever happened, nothing of the services or the client stays running.
     if let Some(client) = held.client.take() {
@@ -233,6 +261,9 @@ pub fn run(boot: &Boot, hw: Hardware) -> Result<(), &'static str> {
         end_and_reap_vnet(vnet);
     }
     let kept: &[u64] = if held.closed { &[held.events, held.to_vnet] } else { &[held.events, held.net_ep, held.to_vnet, hw.service, hw.function, hw.memory] };
+    if held.reattach != NO_SLOT_U64 {
+        let _ = delete(held.reattach);
+    }
     for &slot in kept {
         let _ = delete(slot);
     }
@@ -257,21 +288,39 @@ fn run_held(boot: &Boot, hw: &Hardware, held: &mut Held) -> Result<(), &'static 
         println!("root: WRONG, the boot options for the restart test: {why}");
         "bad restart-test options"
     })?;
+    held.rewire = netkill::parse_rewire(boot.image("options")).map_err(|why| {
+        println!("root: WRONG, the boot options for the restart test: {why}");
+        "bad restart-test options"
+    })?;
+    held.reattach = derive(held.net_ep, SEND, REATTACH_BADGE).map_err(|_| "could not mint the REATTACH capability")?;
     let mut policy = Supervisor::<2>::new([
         Spec { max_instance: NET_MAX_INSTANCE, depends_on: 0 },
         Spec { max_instance: NET_MAX_INSTANCE, depends_on: 1 << VNET },
     ])
     .ok_or("no supervisor")?;
+    held.race = netkill::parse_race(boot.image("options")).map_err(|why| {
+        println!("root: WRONG, the boot options for the restart test: {why}");
+        "bad restart-test options"
+    })?;
+    if held.rewire != Rewire::Off {
+        policy.set_rewirable(NET, VNET);
+    }
 
     held.vnet = Some(start_vnet(boot, hw, events).ok_or("vnet did not start")?);
     held.net = Some(start_net(boot, held, dhcp, 0).ok_or("net did not start")?);
+    if !net_attached(held) {
+        return Err("net did not attach to vnet");
+    }
     policy.ready(VNET, clock());
     policy.ready(NET, clock());
 
     // The `net-tcp` kernel's marker makes the test client run the TCP checks
     // (argument 2, on the static address); the restart test is its own role.
     let (argument, kill_cap): (u64, &[Give]) = match options {
-        Some(o) => (netkill::client_argument(o.kills, o.seed, target), &[give(events, KILL, SIGNAL, ev::KILL)]),
+        Some(o) => {
+            let rewire = if held.rewire == Rewire::On && !held.race && target == Target::Vnet { netkill::REWIRE_BIT } else { 0 };
+            (netkill::client_argument(o.kills, o.seed, target) | rewire, &[give(events, KILL, SIGNAL, ev::KILL)])
+        }
         None if dhcp => (1, &[]),
         None if !boot.image("tcp").is_empty() => (2, &[]),
         None => (0, &[]),
@@ -331,10 +380,14 @@ fn run_held(boot: &Boot, hw: &Hardware, held: &mut Held) -> Result<(), &'static 
             && held.vnet.as_ref().is_some_and(|v| ended(v.domain))
             && let Some(dead) = held.vnet.take()
         {
-            // `net` restarts with `vnet`: it goes first, so that nothing
-            // of it is mapped to the device's memory when the driver's budget goes.
-            if let Some(net) = held.net.take() {
-                end_and_reap_net(net);
+            // Without rewire `net` restarts with `vnet`: it goes first, so that
+            // nothing of it is mapped to the device's memory when the driver's
+            // budget goes. With it, `net` keeps running and attaches to the new
+            // driver (`rewire_net`); the old driver's DMA space goes under it.
+            if held.rewire == Rewire::Off {
+                if let Some(net) = held.net.take() {
+                    end_and_reap_net(net);
+                }
             }
             let how = domain_info(dead.domain).map(|info| info.how).unwrap_or(0);
             reap_vnet(dead);
@@ -427,11 +480,41 @@ fn restart_plan(
     how: u64,
     pending: &mut u64,
 ) -> Plan {
+    let mut vnet_instance = 0;
     for id in [VNET, NET] {
         let mut action = plan[id];
         loop {
+            // `net` is running and its driver was just replaced: it is told to
+            // attach to the new one rather than restarted. If that fails the
+            // policy gives the cascade (`rewire_failed`), which runs below.
+            if let Action::Rewire { .. } = action {
+                let spoiled = held.raced;
+                let alive = held.net.as_ref().is_some_and(|n| domain_info(n.domain).is_ok_and(|i| i.state != abi::domain::state::ENDED));
+                if alive && held.rewire == Rewire::On && rewire_net(held) {
+                    policy.rewired(id);
+                    println!("root: net rewired (vnet instance {vnet_instance})");
+                    break;
+                }
+                if alive {
+                    println!("root: net did not attach to the new vnet; ending it, as the cascade does");
+                    if let Some(net) = held.net.take() {
+                        end_and_reap_net(net);
+                    }
+                    action = policy.rewire_failed(id, clock())[id];
+                } else {
+                    // `net` died of its own while root waited out the driver's
+                    // backoff: that is its death (counted), not a failed rewire.
+                    println!("root: net had ended on its own meanwhile; restarting it");
+                    if let Some(net) = held.net.take() {
+                        reap_net(net);
+                    }
+                    action = policy.died(id, clock())[id];
+                }
+                if spoiled {
+                    held.rewire = Rewire::Refuse;
+                }
+            }
             match action {
-                // No edge is marked rewirable yet (W1 does).
                 Action::None | Action::Rewire { .. } => break,
                 Action::GiveUp(why) => {
                     let name = if id == VNET { "vnet" } else { "net" };
@@ -448,13 +531,40 @@ fn restart_plan(
                     }
                     let ok = if id == VNET {
                         held.vnet = start_vnet(boot, hw, held.events);
+                        // Test only (`net-race`): the driver ends right after its
+                        // restart, before `net` is told or started.
+                        if held.race && held.vnet.is_some() {
+                            held.race = false;
+                            held.raced = true;
+                            if let Some(vnet) = &held.vnet {
+                                let _ = domain_end(vnet.domain);
+                                println!("root: ended vnet again right after its restart, as the test asked");
+                            }
+                        }
                         held.vnet.is_some()
                     } else {
                         held.net = start_net(boot, held, dhcp, instance);
-                        held.net.is_some()
+                        // Ready only once it has attached; if the driver ended
+                        // meanwhile, `net` goes and the main loop handles the
+                        // driver's death (restarting both).
+                        let attached = held.net.is_some() && net_attached(held);
+                        if held.net.is_some() && !attached {
+                            if let Some(net) = held.net.take() {
+                                end_and_reap_net(net);
+                            }
+                            let driver_ended = held.vnet.as_ref().is_some_and(|v| domain_info(v.domain).is_ok_and(|i| i.state == abi::domain::state::ENDED));
+                            if driver_ended {
+                                policy.started(id);
+                                return Plan::Interrupted;
+                            }
+                        }
+                        attached
                     };
                     policy.started(id);
                     if ok {
+                        if id == VNET {
+                            vnet_instance = instance;
+                        }
                         policy.ready(id, clock());
                         if counted {
                             *restarts += 1;
@@ -477,6 +587,23 @@ fn restart_plan(
         }
     }
     Plan::Done
+}
+
+/// Whether `net`, just started, has attached to the driver and serves: the
+/// call is taken only after its first `ATTACH` was answered. Without this a
+/// service that is still waiting for a driver would be counted ready, and a
+/// death of the driver meanwhile would find it neither attached nor ended.
+fn net_attached(held: &Held) -> bool {
+    let answer = call(held.reattach, &Message::new(ATTACHED, [0; 4]), 0, clock().saturating_add(ATTACH_WAIT));
+    matches!(answer, Ok(ref a) if a.label == 0)
+}
+
+/// Tells `net` its driver was replaced and waits for its answer, which comes
+/// after the new `ATTACH` was answered. `false`: refused, no answer in time,
+/// or `net` is gone (the caller ends it and restarts it).
+fn rewire_net(held: &Held) -> bool {
+    let answer = call(held.reattach, &Message::new(wire::REATTACH, [0; 4]), 0, clock().saturating_add(REWIRE_PATIENCE));
+    matches!(answer, Ok(ref a) if a.label == 0)
 }
 
 /// The services are given up on: every client's call is `GONE` (the

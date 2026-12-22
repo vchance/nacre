@@ -44,6 +44,12 @@ pub const NODES: usize = 32;
 /// no grant: node 0 (the root) never has generation 2, and [`Tree::find`]
 /// refuses it outright.
 pub const STOP_BADGE: u64 = 2;
+/// The badge of the one capability that may tell the service its driver was
+/// replaced (`REATTACH`, `docs/restart-w1.md`). As [`STOP_BADGE`]: node 0
+/// never has generation 3 (the root keeps generation 1 for good, and any
+/// other node's badge has a nonzero index), so no grant is this badge, and
+/// every grant call through it answers `Revoked`.
+pub const REATTACH_BADGE: u64 = 3;
 /// Bits of a badge that say which node: `NODES` is `1 << INDEX_BITS`.
 pub const INDEX_BITS: u32 = 5;
 /// Bits of a badge that say which generation of the node.

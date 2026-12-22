@@ -132,19 +132,36 @@ struct Layout {
 /// stack's copy of the endpoint will carry a badge (4.4).
 fn hand_over(bar_bytes: usize) -> Result<Layout, &'static str> {
     let answer = create_reply(BUDGET).map_err(|_| "no reply object")?;
-    let got = receive(SERVICE, answer, 0, clock().saturating_add(HAND_OVER_NS))
-        .map_err(|_| "no hand-over from the root task")?;
-    let w = got.message.words;
-    let layout = Layout {
-        common: Part::of(w[0]),
-        notify: Part::of(w[1]),
-        device: Part::of(w[2]),
-        isr: (w[3] & 0xffff_ffff != NO_ISR).then_some((w[3] & 0xffff_ffff) as usize),
-        multiplier: w[3] >> 32,
+    let deadline = clock().saturating_add(HAND_OVER_NS);
+    // A call that is not the root task's `CONFIG` (a stack that survived the
+    // end of the last driver and attached to this one before it was
+    // configured, `docs/restart-w1.md`) is refused and does not cost this
+    // driver its start: it keeps waiting for the hand-over. Its capabilities
+    // are deleted.
+    let (got, layout) = loop {
+        let got = receive(SERVICE, answer, 4, deadline).map_err(|_| "no hand-over from the root task")?;
+        if got.badge != 0 || got.message.label != CONFIG {
+            println!("vnet: refused a call before the hand-over");
+            let _ = reply(answer, &Message::new(BAD, [0; 4]));
+            for raw in got.message.slots.iter().filter(|&&raw| raw != NO_SLOT) {
+                let _ = delete(u64::from(*raw));
+            }
+            continue;
+        }
+        let w = got.message.words;
+        break (
+            got,
+            Layout {
+                common: Part::of(w[0]),
+                notify: Part::of(w[1]),
+                device: Part::of(w[2]),
+                isr: (w[3] & 0xffff_ffff != NO_ISR).then_some((w[3] & 0xffff_ffff) as usize),
+                multiplier: w[3] >> 32,
+            },
+        );
     };
-    let good = got.badge == 0
-        && got.message.label == CONFIG
-        && layout.common.fits(bar_bytes, 4, BAR_BYTES)
+    let _ = got;
+    let good = layout.common.fits(bar_bytes, 4, BAR_BYTES)
         && layout.notify.fits(bar_bytes, 2, 2)
         && layout.device.fits(bar_bytes, 4, vn::config_bytes(0))
         && layout.isr.is_none_or(|at| at < bar_bytes);

@@ -74,15 +74,22 @@ pub struct Link {
     order: u64,
     pub stats: LinkStats,
     pub max_in_flight: usize,
+    /// A gap `[from, to)` in ms in which the link carries nothing and what
+    /// was in flight is lost: a driver replaced under a running stack.
+    pub blackout: Option<(u64, u64)>,
 }
 
 impl Link {
     pub fn new(cfg: LinkCfg) -> Link {
-        Link { cfg, q: Vec::new(), order: 0, stats: LinkStats::default(), max_in_flight: 0 }
+        Link { cfg, q: Vec::new(), order: 0, stats: LinkStats::default(), max_in_flight: 0, blackout: None }
     }
 
     pub fn send(&mut self, rng: &mut Rng, now: u64, bytes: &[u8]) {
         self.stats.sent += 1;
+        if self.dark(now) {
+            self.stats.lost += 1;
+            return;
+        }
         let c = self.cfg;
         if rng.permille(c.loss) {
             self.stats.lost += 1;
@@ -117,7 +124,16 @@ impl Link {
         self.max_in_flight = self.max_in_flight.max(self.q.len());
     }
 
+    fn dark(&self, now: u64) -> bool {
+        self.blackout.is_some_and(|(from, to)| (from..to).contains(&now))
+    }
+
     pub fn pop_due(&mut self, now: u64) -> Option<Vec<u8>> {
+        if self.dark(now) {
+            self.stats.lost += self.q.len() as u64;
+            self.q.clear();
+            return None;
+        }
         let (i, _) = self.q.iter().enumerate().filter(|(_, e)| e.0 <= now).min_by_key(|(_, e)| (e.0, e.1))?;
         Some(self.q.remove(i).2)
     }
@@ -154,6 +170,8 @@ pub struct Params {
     /// B closes when it has received everything, not when it has sent it.
     pub b_lingers: bool,
     pub max_ms: u64,
+    /// See [`Link::blackout`].
+    pub blackout: Option<(u64, u64)>,
 }
 
 impl Params {
@@ -174,6 +192,7 @@ impl Params {
             mtu: 1500,
             b_lingers: false,
             max_ms: 6 * 3_600_000,
+            blackout: None,
         }
     }
 
@@ -219,6 +238,7 @@ impl Params {
             mtu: 1500,
             b_lingers: r.below(4) == 0,
             max_ms: 6 * 3_600_000,
+            blackout: None,
         }
     }
 }
@@ -245,6 +265,8 @@ pub fn run(p: &Params) -> Result<Report, String> {
     let mut rng = Rng(p.seed.wrapping_mul(0x2545_f491_4f6c_dd1d) ^ 1);
     let mut ab = Link::new(p.link);
     let mut ba = Link::new(p.link);
+    ab.blackout = p.blackout;
+    ba.blackout = p.blackout;
     let (mut rx_a, mut tx_a) = (vec![0u8; p.rx_a], vec![0u8; p.tx_a]);
     let (mut rx_b, mut tx_b) = (vec![0u8; p.rx_b], vec![0u8; p.tx_b]);
     let mut a = Socket::new(&mut rx_a, &mut tx_a, Config { mss: p.mss_a, nodelay: p.nodelay, ..Config::default() });

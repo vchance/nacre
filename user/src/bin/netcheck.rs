@@ -22,7 +22,7 @@ use nacre_net::grant::{role, Prefix, Range, Spec};
 use nacre_net::proto::Status;
 use nacre_net::Ipv4Addr;
 use nacre_supervise::netkill::{self, Target};
-use user::link::net::{GRANT, KILL};
+use user::link::net::{GRANT, KILL, REATTACH};
 use user::net::{Child, Error, Grant, Session};
 use user::{clock, println, signal, slots, wait_until, create_notification, BUDGET};
 
@@ -44,7 +44,8 @@ fn main(argument: usize) {
     slots::reserve(GRANT);
     if let Some((kills, seed, target)) = netkill::split_client_argument(argument as u64) {
         slots::reserve(KILL);
-        match run_restart(kills, seed, target) {
+        let result = if argument as u64 & netkill::REWIRE_BIT != 0 { run_rewire(kills, seed) } else { run_restart(kills, seed, target) };
+        match result {
             Ok(()) => println!("netcheck: done"),
             Err(what) => println!("netcheck: WRONG, {what}"),
         }
@@ -718,6 +719,107 @@ fn run_restart(kills: u32, seed: u64, target: Target) -> Result<(), &'static str
     // The old session's memory, the new one's pool and the quota are all in order.
     let held = root.info().map_err(|_| "INFO for the lent quota")?;
     println!("netcheck: restart churn done: {kills} restarts, {landed} among a request, {} lent", held.lent);
+    round.session.close(&round.child.grant).map_err(|_| "CLOSE the last session")?;
+    root.revoke(&round.child).map_err(|_| "REVOKE the last grant")?;
+    Ok(())
+}
+
+// ---- the rewire role (`net-rewire`, docs/restart-w1.md) ----
+
+/// What `net` has to keep across an end of `vnet`: the session, the grants,
+/// one TCP connection to the host's echo server (never closed until the
+/// end), and the lease. After each end the connection must still echo, byte
+/// for byte; the session must never be `Restarted`; the instance in the
+/// grants must not move; the lease must be the same address.
+fn run_rewire(kills: u32, seed: u64) -> Result<(), &'static str> {
+    let root = Grant::new(GRANT);
+    println!("netcheck: rewire test: {kills} ends of vnet, seed {seed}");
+    wait_lease(&root)?;
+    let mut round = open_round(&root)?;
+    full_exchange(&mut round)?;
+    println!("netcheck: before the first end: ping, UDP and TCP echo work");
+    let instance = instance_of(round.child.badge);
+    let badge = round.child.badge;
+    // `REATTACH` is root's alone: through a grant, the root grant included, it is refused,
+    // and nothing happens to the driver's ring.
+    match user::call(GRANT, &user::Message::new(REATTACH, [0; 4]), 0, clock().saturating_add(5_000_000_000)) {
+        Ok(a) if a.label == Status::Denied.code() => println!("netcheck: REATTACH through the root grant is refused"),
+        _ => return Err("REATTACH through a grant was not refused"),
+    }
+    // Nor does a grant derived below it (a client's own capability) get it, or
+    // the question root asks after a start.
+    let derived = root.derive(&host_spec()).map_err(|_| "DERIVE for the REATTACH check")?;
+    for label in [REATTACH, user::link::net::ATTACHED] {
+        match user::call(derived.grant.endpoint(), &user::Message::new(label, [0; 4]), 0, clock().saturating_add(5_000_000_000)) {
+            Ok(a) if a.label == Status::Denied.code() => {}
+            _ => return Err("a derived grant was not refused REATTACH or ATTACHED"),
+        }
+    }
+    root.revoke(&derived).map_err(|_| "REVOKE the derived grant")?;
+    println!("netcheck: REATTACH and ATTACHED through a derived grant are refused");
+    let (conn, _) = round.session.connect(badge, (HOST, HOST_TCP_PORT)).map_err(|_| "CONNECT of the kept connection")?;
+    let mut sent = 0u32;
+    let mut echo = |round: &mut Round, n: u32| -> Result<(), &'static str> {
+        let data = pattern(2048, n);
+        let mut back = [0u8; 2048];
+        round.session.send(conn, &data, 20_000).map_err(|_| "SEND on the kept connection")?;
+        round.session.read_exact(conn, &mut back, 20_000).map_err(|_| "reading the kept connection's echo")?;
+        if back != data {
+            return Err("the kept connection's echo differs from what was sent");
+        }
+        Ok(())
+    };
+    echo(&mut round, sent)?;
+    sent += 1;
+    let mut longest = 0u64;
+    for k in 1..=kills {
+        signal(KILL).map_err(|_| "could not ask for the end")?;
+        // Echo on the one connection through the end and the restart.
+        let began = clock();
+        let (mut done, mut slowest) = (0u32, 0u64);
+        while clock().saturating_sub(began) < 4_000_000_000 {
+            let at = clock();
+            echo(&mut round, sent)?;
+            sent += 1;
+            done += 1;
+            slowest = slowest.max(clock().saturating_sub(at) / 1_000_000);
+            pause(50);
+        }
+        longest = longest.max(slowest);
+        // Nothing of the session was lost: the grant answers, the instance
+        // is the one it was, and the lease is the same.
+        match round.child.grant.probe(2_000) {
+            Ok(()) => {}
+            Err(e) => {
+                println!("netcheck: WRONG, the grant answered {e:?} after the end");
+                return Err("the grant did not survive the end of vnet");
+            }
+        }
+        if instance_of(round.child.badge) != instance {
+            return Err("the instance of the grant moved");
+        }
+        // The lease, asked at once from a new session (the stack must not be
+        // asking DHCP again: there is an address, not "no lease").
+        let info = root.info().map_err(|_| "INFO on the root grant after the end")?;
+        let mut asker = root.open(16).map_err(|_| "OPEN under the root after the end")?;
+        let lease = asker.lease(info.badge).map_err(|_| "LEASE after the end")?;
+        if lease.address != US || lease.prefix != 24 || lease.router != Some(HOST) {
+            return Err("the lease changed");
+        }
+        asker.close(&root).map_err(|_| "CLOSE the lease session")?;
+        udp_once(&mut round).map_err(|_| "no UDP answer after the end")?;
+        println!("netcheck: rewire {k}: the session and the TCP connection survived; {done} echoes, the slowest took {slowest} ms");
+        println!("netcheck: rewire {k}: the grant answers, instance {instance}, the lease is the same, UDP works");
+    }
+    let s = &mut round.session;
+    s.shutdown(conn).map_err(|_| "SHUTDOWN of the kept connection")?;
+    let mut tail = [0u8; 16];
+    match s.read(conn, &mut tail, 10_000).map_err(|_| "reading the end of the kept stream")? {
+        Some(0) => {}
+        _ => return Err("no end of stream on the kept connection"),
+    }
+    s.close_socket(conn).map_err(|_| "CLOSE the kept connection")?;
+    println!("netcheck: rewire churn done: {kills} ends of vnet, {sent} echoes of 2048 bytes on one connection, longest {longest} ms");
     round.session.close(&round.child.grant).map_err(|_| "CLOSE the last session")?;
     root.revoke(&round.child).map_err(|_| "REVOKE the last grant")?;
     Ok(())

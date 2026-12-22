@@ -4,6 +4,9 @@ Status: **built** (2026-12-22). Stages N6 of `docs/design-network.md` and
 R6/R7 of `docs/design-restart.md` (not changed here), on R3's pattern
 (`docs/restart-r3.md`).
 
+> The `vnet` cascade below is the `net-rewire=off` behaviour; with rewire (the
+> default), `net` survives a `vnet` restart: `docs/restart-w1.md`.
+
 ## What it does
 
 `user/src/bin/root/netsup.rs` (separate from `root.rs`'s file supervision)
