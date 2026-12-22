@@ -326,6 +326,8 @@ jobs:
           sudo apt-get install -qy qemu-system-x86 ovmf
           sudo chmod 666 /dev/kvm
           lscpu | grep 'Model name'
+      - name: raw record layout agrees with the stick test
+        run: python3 scripts/test-laptop-stick.py --self-test
       - name: build the measuring stick
         run: python3 scripts/laptop-stick.py HEAD
       # About 1,500 cycles on the runners; 22,000 when every call also went

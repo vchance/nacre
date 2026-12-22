@@ -72,6 +72,34 @@ def empty_variables():
     return bytes(header + store).ljust(size, b"\xff")
 
 
+def source_record_words():
+    """What the kernel says a raw record is: RECORD words, the first the case, and the
+    header line it prints above the raw lines. They must agree, and with this script."""
+    laptop = os.path.join(ROOT, "kernel", "src", "arch", "x86_64", "laptop")
+    record = int(re.search(r"pub const RECORD: usize = (\d+);", open(os.path.join(laptop, "mod.rs")).read())[1])
+    header = re.search(r'"\\nraw: ([a-z0-9_ ]+)"', open(os.path.join(laptop, "report.rs")).read())[1].split()
+    return record, header
+
+
+def raw_fields():
+    """The values after `raw: round case cores` on each raw line."""
+    record, header = source_record_words()
+    assert header[:3] == ["round", "case", "cores"], header
+    assert len(header) - 3 == record - 1, f"header names {len(header) - 3} values, record has {record - 1}"
+    return record - 1
+
+
+def self_test():
+    """Without an image: the kernel's record, its header and the check cannot drift."""
+    fields = raw_fields()
+    line = "raw: 0 null-own 1 " + " ".join(["5"] * fields)
+    text = "\n" + line + "\n"
+    found = re.findall(r"^raw: (\d+) (\S+) (\d+) ([\d ]+)\r?$", text, re.MULTILINE)
+    assert found and len(found[0][3].split()) == fields, found
+    print(f"ok: a record is {fields + 1} words, {fields} values on a raw line")
+    return 0
+
+
 def files_in_root(image):
     """{name: contents} of the root directory of the image's FAT32 partition."""
     with open(image, "rb") as f:
@@ -152,7 +180,7 @@ def check_report(text, cores, threads):
     if rounds != set(range(5)) or cases != expected or len(raw) != 5 * len(expected):
         problems.append(f"raw lines: {len(raw)}, rounds {sorted(rounds)}, "
                         f"missing {expected - cases}, extra {cases - expected}")
-    if any(len(r[3].split()) != 11 or r[3].split()[0] == "0" for r in raw):
+    if any(len(r[3].split()) != raw_fields() or r[3].split()[0] == "0" for r in raw):
         problems.append("a raw line with a rate of zero or a field missing")
     for name, c in expected:
         if not re.search(rf"^{name} +{c} +\d+ +\d+\.\.\d+ ", text, re.MULTILINE):
@@ -430,7 +458,8 @@ def check_cost(text, ceiling):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("image")
+    parser.add_argument("image", nargs="?")
+    parser.add_argument("--self-test", action="store_true", help="check the record layout; no image")
     parser.add_argument("--cores", type=int, default=4)
     parser.add_argument("--threads", type=int, default=2)
     parser.add_argument("--not-usb", action="store_true")
@@ -448,6 +477,10 @@ def main():
     parser.add_argument("--hot-plug-option", action="store_true",
                         help="with --nvme-report --hot-plug-port, the stick's NACRE.CFG names the port")
     args = parser.parse_args()
+    if args.self_test:
+        return self_test()
+    if not args.image:
+        parser.error("an image is needed")
     if args.cores * args.threads > os.cpu_count():
         sys.exit("more guest processors than the host has")
     work = tempfile.mkdtemp(prefix="nacre-stick-")
