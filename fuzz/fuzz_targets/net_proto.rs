@@ -274,6 +274,8 @@ fuzz_target!(|data: &[u8]| {
     // Which session owns which explicit local port, and the buffers posted.
     let mut owners: Vec<(u16, usize, u16)> = Vec::new();
     let mut posted: HashSet<(usize, u16, u64, u64)> = HashSet::new();
+    // The size of each posted buffer, for the stream data that fills it.
+    let mut capacity: std::collections::HashMap<(usize, u16, u64, u64), u32> = std::collections::HashMap::new();
     let mut now = 0u64;
     let mut at = 1usize;
     while at < data.len() {
@@ -370,6 +372,7 @@ fuzz_target!(|data: &[u8]| {
                     Ok(Op::Recv { handle, offset, length }) => {
                         if stack.recv(n, handle, raw.tag, offset, length).is_ok() {
                             posted.insert((n, handle, raw.tag, offset));
+                            capacity.insert((n, handle, raw.tag, offset), length);
                         }
                     }
                     Ok(Op::Close { handle }) => {
@@ -494,7 +497,11 @@ fuzz_target!(|data: &[u8]| {
                     assert_eq!(ip.src, US, "a TCP segment from another address");
                     if let Ok(s) = header::parse(segment, ip.src, ip.dst) {
                         let h = s.header;
-                        if !h.has(header::RST) {
+                        if h.has(header::RST) {
+                            // A reset for a connection that is gone or never was (or one a
+                            // closing socket owes) has no grant to name; it carries no data.
+                            assert!(s.payload.is_empty(), "a reset with data");
+                        } else {
                             let connect = Flow { role: role::CONNECT, remote: Some(ip.dst), remote_port: Some(h.dst_port), local: Some(Local::Ephemeral) };
                             let listen = Flow { role: role::LISTEN, remote: Some(ip.dst), remote_port: Some(h.dst_port), local: Some(Local::Port(h.src_port)) };
                             assert!(allowed(&connect) || allowed(&listen), "a TCP segment no grant permits");
@@ -529,8 +536,9 @@ fuzz_target!(|data: &[u8]| {
         }
         let mut out = [0u8; 2048];
         while let Some(dv) = stack.tcp_delivery(&mut out) {
-            assert!(dv.length <= out.len());
-            assert!(posted.contains(&(dv.session, dv.handle, dv.tag, dv.offset)), "stream data for a buffer nobody posted");
+            let key = (dv.session, dv.handle, dv.tag, dv.offset);
+            assert!(posted.contains(&key), "stream data for a buffer nobody posted");
+            assert!(dv.length <= capacity.get(&key).copied().unwrap_or(0) as usize, "stream data larger than the buffer posted");
         }
         while stack.event().is_some() {}
     }

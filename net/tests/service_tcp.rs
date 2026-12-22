@@ -457,18 +457,29 @@ fn resets_for_no_connection_are_limited_and_not_sent_for_resets_or_group_macs() 
     let now = w.now;
     let who = Mac([2, 0, 0, 0, 0, 0xc]);
     let mut buf = [0u8; 2048];
-    let mut resets = 0;
-    for k in 0..300u16 {
-        let f = tcp_frame(MAC_A, who, (IP_C, 4000 + k), (IP_A, 9999), 1, 0, SYN, b"");
-        w.a.s.receive(now, &f);
-        while let Some(n) = w.a.s.transmit(now, &mut buf) {
-            if tcp_of(&buf[HEADER..n]).is_some_and(|(_, _, h, _)| h.has(RST)) {
-                resets += 1;
+    // The limit is drawn for each second (100 to 199), so the replies tell a
+    // prober nothing about connections that exist.
+    let mut seen = std::collections::BTreeSet::new();
+    let mut limited = 0;
+    for window in 0..12u64 {
+        let at = now + window * 1500;
+        let mut resets = 0;
+        for k in 0..300u16 {
+            let f = tcp_frame(MAC_A, who, (IP_C, 4000 + k), (IP_A, 9999), 1, 0, SYN, b"");
+            w.a.s.receive(at, &f);
+            while let Some(n) = w.a.s.transmit(at, &mut buf) {
+                if tcp_of(&buf[HEADER..n]).is_some_and(|(_, _, h, _)| h.has(RST)) {
+                    resets += 1;
+                }
             }
         }
+        assert!((100..200).contains(&resets), "a second's limit is 100 to 199, got {resets}");
+        limited += 300 - resets;
+        seen.insert(resets);
     }
-    assert_eq!(resets, 100, "100 a second, then silence");
-    assert_eq!(w.a.s.stats().tcp_rst_limited, 200);
+    assert!(seen.len() > 3, "the limit varies from second to second: {seen:?}");
+    assert_eq!(w.a.s.stats().tcp_rst_limited, limited);
+    let now = now + 12 * 1500;
     // The next second it answers again.
     let f = tcp_frame(MAC_A, who, (IP_C, 4000), (IP_A, 9999), 1, 0, SYN, b"");
     w.a.s.receive(now + 1500, &f);
@@ -999,4 +1010,158 @@ fn an_accept_that_finds_no_room_is_refused_and_the_peer_reset() {
     recv(&mut w.a, cs2, handle, 61);
     w.run(100);
     assert_eq!(w.a.take_data(61).map(|(s, _)| s), Some(Status::Reset));
+}
+
+// ---- review fixes (PR #25) ----
+
+/// B1: a peer that vanishes ends the connection by its own retry budget, and
+/// the stack never asks to be woken for a time that has passed.
+#[test]
+fn a_peer_that_vanishes_ends_the_connection_and_does_not_spin_the_service() {
+    let mut w = World::new();
+    let p = connected(&mut w);
+    w.a.s.tcp_send(p.client.0, p.client.1, b"x").unwrap();
+    recv(&mut w.a, p.client.0, p.client.1, 77);
+    w.run(20);
+    assert_eq!(w.a.take_data(77).map(|(_, d)| d.len()), None, "nothing to read yet");
+    // The longest run of passes in which the deadline was already past (a timer
+    // exactly at the instant is fine; one that stays past is a busy loop).
+    let (mut overdue, mut run) = (0u32, 0u32);
+    // B is gone: A runs alone, whatever it sends is lost; 30 simulated minutes in 5 ms steps.
+    for _ in 0..(30 * 60 * 200u64) {
+        w.now += 5;
+        let now = w.now;
+        w.a.s.poll(now);
+        let mut buf = [0u8; 2048];
+        while w.a.s.transmit(now, &mut buf).is_some() {}
+        if w.a.s.next_deadline().is_some_and(|d| d <= now) {
+            run += 1;
+            overdue = overdue.max(run);
+        } else {
+            run = 0;
+        }
+        while let Some(e) = w.a.s.event() {
+            w.a.events.push(e);
+        }
+        let mut out = [0u8; 2048];
+        while let Some(d) = w.a.s.tcp_delivery(&mut out) {
+            w.a.got.push((d, vec![]));
+        }
+    }
+    assert!(overdue <= 2, "the next deadline stayed past for {overdue} passes in a row");
+    let (status, _) = w.a.take_data(77).expect("the receive was completed");
+    assert_ne!(status, Status::Ok, "the connection ended with an error");
+    // The session still holds the handle (the client closes it); the socket's place returns then.
+    w.a.s.close(p.client.0, p.client.1).unwrap();
+    w.a.s.poll(w.now + 1);
+    assert_eq!(w.a.s.tcp_in_use(), (0, 0));
+}
+
+/// B2: SYNs from many spoofed on-subnet addresses neither start ARP nor
+/// disturb the cache; the SYN-ACKs go to the Ethernet source.
+#[test]
+fn spoofed_syns_do_not_touch_the_arp_cache() {
+    let mut w = World::new();
+    let p = connected(&mut w);
+    let evil = Mac([2, 0, 0, 0, 0, 0xee]);
+    let before = w.b.wire.len();
+    let mut syn_acks = 0;
+    for k in 0..200u32 {
+        let src = Ipv4Addr([10, 0, 2, 100 + (k % 150) as u8]);
+        let f = tcp_frame(MAC_B, evil, (src, 1000 + k as u16), (IP_B, 7000), k * 7919, 0, SYN, &[]);
+        w.b.s.receive(w.now, &f);
+        w.now += 1;
+        let now = w.now;
+        w.b.s.poll(now);
+        let mut buf = [0u8; 2048];
+        while let Some(n) = w.b.s.transmit(now, &mut buf) {
+            let f = &buf[HEADER..n];
+            w.b.wire.push(f.to_vec());
+            if tcp_of(f).is_some_and(|(_, _, h, _)| h.has(SYN) && h.has(ACK)) {
+                assert_eq!(f[..6], evil.0, "a SYN-ACK goes to the SYN's Ethernet source");
+                syn_acks += 1;
+            }
+        }
+    }
+    assert!(syn_acks > 0);
+    let arp_requests = w.b.wire[before..].iter().filter(|f| f[12..14] == [8, 6]).count();
+    assert_eq!(arp_requests, 0, "no ARP for a spoofed SYN");
+    // The established connection still has its entry: data goes straight out.
+    w.b.s.tcp_send(p.server.0, p.server.1, b"after the flood").unwrap();
+    recv(&mut w.a, p.client.0, p.client.1, 5);
+    let now = w.now + 1;
+    w.b.s.poll(now);
+    let mut buf = [0u8; 2048];
+    let (mut arp, mut tcp) = (0, 0);
+    while let Some(n) = w.b.s.transmit(now, &mut buf) {
+        let f = &buf[HEADER..n];
+        if f[12..14] == [8, 6] {
+            arp += 1;
+        }
+        if tcp_of(f).is_some_and(|(_, dst, _, d)| dst == IP_A && !d.is_empty()) {
+            tcp += 1;
+        }
+    }
+    assert_eq!((arp, tcp), (0, 1));
+}
+
+/// S2: closing with unread data and then losing the session still sends the RST.
+#[test]
+fn a_reset_owed_by_a_closed_socket_survives_the_end_of_its_session() {
+    let mut w = World::new();
+    let p = connected(&mut w);
+    w.a.s.tcp_send(p.client.0, p.client.1, b"unread").unwrap();
+    w.run(50);
+    recv(&mut w.a, p.client.0, p.client.1, 9);
+    let before = w.b.wire.len();
+    w.b.s.close(p.server.0, p.server.1).unwrap();
+    w.b.s.drop_session(p.server.0);
+    w.run(50);
+    assert!(w.b.wire[before..].iter().filter_map(|f| tcp_of(f)).any(|(_, _, h, _)| h.has(RST)), "the reset was sent");
+    assert_eq!(w.a.take_data(9).map(|(s, _)| s), Some(Status::Reset));
+    assert_eq!(w.b.s.tcp_in_use(), (0, 0));
+}
+
+/// S3: a handshake nobody accepted is reset when the listener closes.
+#[test]
+fn closing_a_listener_resets_handshakes_nobody_accepted() {
+    let mut w = World::new();
+    let ss = w.b.session();
+    let broot = w.b.root();
+    let lh = w.b.s.tcp_listen(ss, broot, 7300, 0).unwrap();
+    let cs = w.a.session();
+    let aroot = w.a.root();
+    let ch = w.a.s.tcp_connect(w.now, cs, aroot, (IP_B, 7300), 1).unwrap();
+    w.until("connected", |w| w.a.event_for(1).is_some());
+    assert!(matches!(w.a.event_for(1), Some(Kind::Connect { status: Status::Ok, .. })));
+    recv(&mut w.a, cs, ch, 2);
+    let before = w.b.wire.len();
+    w.b.s.close(ss, lh).unwrap();
+    w.run(50);
+    assert!(w.b.wire[before..].iter().filter_map(|f| tcp_of(f)).any(|(_, _, h, _)| h.has(RST)), "the peer was reset");
+    assert_eq!(w.a.take_data(2).map(|(s, _)| s), Some(Status::Reset));
+}
+
+/// S4: data stays in the socket when it could not be stored.
+#[test]
+fn stream_data_leaves_the_socket_only_when_the_copy_succeeded() {
+    let mut w = World::new();
+    let p = connected(&mut w);
+    w.a.s.tcp_send(p.client.0, p.client.1, b"keep me").unwrap();
+    w.run(50);
+    recv(&mut w.b, p.server.0, p.server.1, 1);
+    let mut out = [0u8; 2048];
+    let mut seen = None;
+    assert!(w.b.s.tcp_deliver_with(&mut out, |d, data| {
+        seen = Some((d.tag, data.to_vec()));
+        false
+    }));
+    assert_eq!(seen, Some((1, b"keep me".to_vec())));
+    // The failed copy used up the buffer, not the data.
+    recv(&mut w.b, p.server.0, p.server.1, 2);
+    assert!(w.b.s.tcp_deliver_with(&mut out, |d, data| {
+        assert_eq!((d.tag, data), (2, &b"keep me"[..]));
+        true
+    }));
+    assert!(!w.b.s.tcp_deliver_with(&mut out, |_, _| true), "nothing left");
 }

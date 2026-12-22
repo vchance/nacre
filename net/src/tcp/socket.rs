@@ -442,7 +442,20 @@ impl<'a> Socket<'a> {
     /// Moves received data into `out`. Returns the bytes moved. Reading
     /// frees window; an ACK that says so is sent when it is worth one.
     pub fn recv_slice(&mut self, out: &mut [u8]) -> usize {
-        let n = self.rx.dequeue(out);
+        let n = self.peek_slice(out);
+        self.consume(n);
+        n
+    }
+
+    /// Copies received data into `out` without taking it. Returns the bytes
+    /// copied. Pair with [`Socket::consume`] once they are safe elsewhere.
+    pub fn peek_slice(&self, out: &mut [u8]) -> usize {
+        self.rx.peek_at(0, out)
+    }
+
+    /// Takes `n` bytes of received data off the front (what `peek_slice` showed).
+    pub fn consume(&mut self, n: usize) {
+        self.rx.discard(n);
         if n > 0 && self.synchronized() {
             let edge = self.rcv_nxt.plus(self.announced_window());
             let growth = edge.minus(self.rcv_adv);
@@ -451,7 +464,6 @@ impl<'a> Socket<'a> {
                 self.ack_now = true;
             }
         }
-        n
     }
 
     /// Closes our side: a FIN follows the queued data. The peer may still

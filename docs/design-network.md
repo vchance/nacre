@@ -1132,9 +1132,10 @@ target and the matrix line `x86-net-tcp-q35` (about 4 s).
     the per-socket cap.
   - *ISNs:* `Socket::connect` and the listener use `tcp::isn` with the
     stack's 16-byte key from the seeded generator (`entropy::fill`, every
-    boot, no weaker mode), the four-tuple and the clock; the matrix line
-    checks that the SYN's number is not small, `service_tcp.rs` that the key
-    and the connection change it.
+    boot, no weaker mode), the four-tuple and the clock. `service_tcp.rs`
+    tests that the key and the connection change the number; the matrix
+    line only checks that the SYN's number is not small (a counter from
+    zero), and says nothing about quality.
   - *TIME-WAIT and port reuse:* the limits above. A new SYN for a TIME-WAIT
     four-tuple is RFC 6191's rule in `crate::tcp` (without timestamps), which
     the stack leaves as it is.
@@ -1148,11 +1149,32 @@ target and the matrix line `x86-net-tcp-q35` (about 4 s).
   TCP ephemeral ports are not `Local::Ephemeral`-checked against the
   grant's `local_ports` (they are always allowed, as for UDP).
 - **Not exercised.** The challenge-ACK backstop at its limit. A real hostile
-  peer on the wire (the matrix line has only the host's echo server, through
-  slirp); only the host harness has hostile segments. Loopback between two
+  peer on the wire: the matrix line runs against slirp's TCP, so loss,
+  retransmission and RSTs never cross its wire; only the host harness has hostile segments. Loopback between two
   sessions is in `x86-net-tcp-q35`, not the arm line (there is none).
   The 16 KiB window means no throughput claim: nothing is measured (N6).
-- **Deferred.** (1) A "writable" notification and a `SEND` that waits for
+- **Changes after the review of N5 (PR #25).** (1) A socket whose next hop
+  ARP is still resolving sends nothing and its timers wait (its deadline
+  is left out of `next_deadline`); a socket with no way at all
+  (`Unreachable`) runs its timers with what it sends dropped, so
+  retransmission and its retry budget end it, and the service does not
+  spin on an overdue deadline. (2) A SYN-ACK goes to the SYN's Ethernet
+  source (the last 8 SYN sources are remembered), never through ARP: a
+  spoofed SYN cannot start requests or evict cache entries. Listener
+  replies and socket output take turns first. (3) The reset limit for
+  segments to no connection is drawn at random for each second (100 to
+  199), so replies do not reveal whether a connection exists. (4) A socket
+  that owes a RST (close with unread data, orphan timeout) keeps it
+  through the end of its session. (5) Closing a listener resets the
+  handshakes nobody accepted. (6) `tcp_deliver_with` takes stream data out of
+  a socket only after `net` has copied it into the client's pool; a failed
+  copy completes the receive `Invalid` and the data stays for the next
+  `RECV`. (7) Delivery rotates its starting socket. (8) A new lease with the
+  same address (new gateway or prefix) keeps the connections.
+- **Deferred.** (0) When the event queue overflows an `Accept` or `Connect`
+  completion can be lost, and a client waits for it forever (the same as the
+  datagram completions before it; a per-session reserve or an overflow
+  flag is the fix). (1) A "writable" notification and a `SEND` that waits for
   space or for the ACK instead of a client's retry. (2) Buffers sized per
   request from the client's budget, and a window scale (bulk throughput).
   (3) Half-open connections counted against the grant's quota, and a

@@ -1014,7 +1014,7 @@ def check_pcap(frames, service=False, answered=0, resolved=()):
                 seen.add("tcp in")
             elif kind == "udp" and info["src"] == resolver and info["sport"] == 53:
                 seen.add("dns in")
-        wanted = ("arp request", "arp reply in", "udp out", "udp in") + (("ping out",) if service else ()) \
+    wanted = ("arp request", "arp reply in", "udp out", "udp in") + (("ping out",) if service else ()) \
         + (("dhcp out", "dhcp in", "dns out") + (("dns in",) if answered else ()) if dhcp else ()) \
         + (("tcp out", "tcp in", "tcp syn", "tcp synack", "tcp data out", "tcp data in", "tcp fin out") if tcp else ())
     for name in resolved:
@@ -1028,6 +1028,9 @@ def check_pcap(frames, service=False, answered=0, resolved=()):
     if tcp and len(set(syn_seqs)) < 1:
         problems.append("pcap: no TCP SYN")
     if tcp and syn_seqs and all(seq < 1 << 16 for seq in syn_seqs):
+        # A smoke check only: the stack's ISNs are not shown to be good here
+        # (service_tcp.rs tests the key and the four-tuple); this catches a
+        # counter that starts at zero.
         problems.append(f"pcap: the initial sequence numbers {syn_seqs} look unrandomised")
     notes.append("slirp answered ICMP echo to 10.0.2.2" if "ping answered" in seen
                  else "slirp did not answer ICMP echo to 10.0.2.2")

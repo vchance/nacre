@@ -1007,16 +1007,31 @@ impl Net {
         let mut any = false;
         let mut out = [0u8; proto::MAX_STREAM as usize];
         for _ in 0..FRAMES_PER_PASS {
-            let Some(d) = self.stack.tcp_delivery(&mut out) else { break };
-            any = true;
-            let Some(session) = self.sessions.get_mut(d.session).and_then(Option::as_mut) else { continue };
-            let data = out.get(..d.length).unwrap_or(&[]);
-            let written = if data.is_empty() { Ok(()) } else { session.pools.write(0, d.offset, data) };
-            match written {
-                Ok(()) => session.complete(op::RECV, d.tag, d.status, d.handle, d.length as u32, 0, 0),
-                Err(ring::ProtocolError::Lost) => session.dead = true,
-                Err(_) => session.complete(op::RECV, d.tag, Status::Invalid, d.handle, 0, 0, 0),
+            // The bytes leave the socket only once they are in the client's
+            // pool: a failed write keeps them for the next `RECV`.
+            let sessions = &mut self.sessions;
+            let done = self.stack.tcp_deliver_with(&mut out, |d, data| {
+                let Some(session) = sessions.get_mut(d.session).and_then(Option::as_mut) else { return false };
+                let written = if data.is_empty() { Ok(()) } else { session.pools.write(0, d.offset, data) };
+                match written {
+                    Ok(()) => {
+                        session.complete(op::RECV, d.tag, d.status, d.handle, d.length as u32, 0, 0);
+                        true
+                    }
+                    Err(ring::ProtocolError::Lost) => {
+                        session.dead = true;
+                        false
+                    }
+                    Err(_) => {
+                        session.complete(op::RECV, d.tag, Status::Invalid, d.handle, 0, 0, 0);
+                        false
+                    }
+                }
+            });
+            if !done {
+                break;
             }
+            any = true;
         }
         any
     }

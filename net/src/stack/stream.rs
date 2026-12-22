@@ -63,7 +63,10 @@ pub const LISTENERS_PER_SESSION: usize = 2;
 pub const TIME_WAIT_MAX: usize = TCP_SOCKETS / 2;
 /// How long a closed socket may keep draining (FIN-WAIT, CLOSING, LAST-ACK).
 pub const ORPHAN_MS: u64 = 60_000;
-/// RSTs for segments to no connection, a second.
+/// RSTs for segments to no connection: at least this many a second, and
+/// less than twice it, the limit drawn at random for each second so that a
+/// peer cannot learn from the replies whether a connection exists (the
+/// SADDNS side channel).
 pub const RST_PER_SEC: u32 = 100;
 /// The default backlog of a `LISTEN` that names none.
 pub const DEFAULT_BACKLOG: u16 = 16;
@@ -102,6 +105,8 @@ struct Meta {
     count: usize,
     orphan_at: Option<u64>,
     tw_at: Option<u64>,
+    /// Its next hop's address is being resolved: nothing to send, no timer to run.
+    arp_wait: bool,
 }
 
 impl Meta {
@@ -119,6 +124,7 @@ impl Meta {
         count: 0,
         orphan_at: None,
         tw_at: None,
+        arp_wait: false,
     };
 }
 
@@ -159,9 +165,20 @@ pub(super) struct Tcp {
     listeners: [Option<Lrec>; LISTENERS],
     rr: usize,
     rst: Budget,
+    rst_limit: u32,
     backstop: Budget,
     backstop_limit: u32,
+    /// Whose turn first: false sockets, true listeners.
+    listeners_first: bool,
+    /// Where `tcp_delivery` starts looking.
+    delivery_rr: usize,
+    /// The Ethernet source of the latest SYNs: a SYN-ACK goes back to it, so
+    /// a spoofed SYN cannot start ARP or push entries out of its cache.
+    syn_macs: [(Ipv4Addr, Mac); SYN_MACS],
+    syn_mac_next: usize,
 }
+
+const SYN_MACS: usize = 8;
 
 impl Tcp {
     pub(super) fn new() -> Tcp {
@@ -173,8 +190,13 @@ impl Tcp {
             listeners: [const { None }; LISTENERS],
             rr: 0,
             rst: Budget { start: 0, count: 0 },
+            rst_limit: RST_PER_SEC,
             backstop: Budget { start: 0, count: 0 },
             backstop_limit: BACKSTOP_BASE,
+            listeners_first: false,
+            delivery_rr: 0,
+            syn_macs: [(Ipv4Addr::UNSPECIFIED, Mac([0; 6])); SYN_MACS],
+            syn_mac_next: 0,
         }
     }
 }
@@ -194,6 +216,7 @@ pub struct TcpDelivery {
 }
 
 /// How a next hop looks.
+#[derive(PartialEq, Eq)]
 enum Way {
     Mac(Mac),
     Wait,
@@ -383,6 +406,14 @@ impl Stack {
         if !m.used {
             return;
         }
+        if m.reap && rst {
+            // Its reset is still to be sent: it leaves the session and the
+            // reset goes out (the socket is freed when it has).
+            if let Some(slot) = self.tcp.meta.get_mut(i) {
+                slot.session = NO_SESSION;
+            }
+            return;
+        }
         if let Some(h) = m.handle {
             let session = usize::from(m.session);
             for p in m.posted.iter().take(m.count) {
@@ -415,6 +446,13 @@ impl Stack {
     }
 
     fn tcp_end_listener(&mut self, l: usize, why: Status) {
+        // Handshakes done and not yet accepted: their peers think they are
+        // connected, so they are reset (unless the end is silent).
+        if !matches!(why, Status::Gone | Status::NoLease) {
+            while let Some(acc) = self.tcp.listeners.get_mut(l).and_then(Option::as_mut).and_then(|r| r.listener.accept()) {
+                self.tcp_reset_unaccepted(l, &acc);
+            }
+        }
         let Some(rec) = self.tcp.listeners.get_mut(l).and_then(Option::take) else { return };
         let (session, handle, owner, chunk) = (usize::from(rec.session), usize::from(rec.handle), rec.owner, rec.chunk);
         for tag in rec.accepts.iter().take(rec.count) {
@@ -722,41 +760,62 @@ impl Stack {
     /// `out.len()` and the buffer's size), or the end or failure of a
     /// connection. Call until `None`. Bounded by the sockets there are.
     pub fn tcp_delivery(&mut self, out: &mut [u8]) -> Option<TcpDelivery> {
+        let mut got = None;
+        self.tcp_deliver_with(out, |d, _| {
+            got = Some(*d);
+            true
+        });
+        got
+    }
+
+    /// As [`Stack::tcp_delivery`], but the data leaves the socket only if `take`
+    /// says it is safe elsewhere (`take` gets the delivery and its bytes, and
+    /// returns whether they were stored). The posted buffer is used up either
+    /// way, so the client hears of a failure; data not taken stays queued for
+    /// the next `RECV`. Returns whether there was a delivery.
+    pub fn tcp_deliver_with(&mut self, out: &mut [u8], take: impl FnOnce(&TcpDelivery, &[u8]) -> bool) -> bool {
         if !self.tcp.enabled {
-            return None;
+            return false;
         }
-        for i in 0..TCP_SOCKETS {
-            let m = self.tcp.meta.get(i).copied()?;
+        for k in 0..TCP_SOCKETS {
+            let i = (self.tcp.delivery_rr + k) % TCP_SOCKETS;
+            let Some(m) = self.tcp.meta.get(i).copied() else { continue };
             let (Some(handle), true) = (m.handle, m.used && m.count > 0 && m.connect_tag.is_none()) else { continue };
-            let posted = m.posted.first().copied()?;
-            let sock = self.tcp.socks.get_mut(i).and_then(Option::as_mut)?;
+            let Some(posted) = m.posted.first().copied() else { continue };
+            let Some(sock) = self.tcp.socks.get_mut(i).and_then(Option::as_mut) else { continue };
             let queued = sock.recv_queued() > 0;
             if !queued && sock.may_recv() {
                 continue;
             }
             let cap = usize::try_from(posted.capacity).unwrap_or(usize::MAX).min(out.len());
             let n = match out.get_mut(..cap) {
-                Some(buf) if queued => sock.recv_slice(buf),
+                Some(buf) if queued => sock.peek_slice(buf),
                 _ => 0,
             };
             let status = if n > 0 { Status::Ok } else { error_status(sock.error()).unwrap_or(Status::Ok) };
-            if let Some(m) = self.tcp.meta.get_mut(i) {
-                m.posted.rotate_left(1);
-                m.count -= 1;
-            }
-            if n > 0 {
-                self.stats.tcp_bytes_delivered += n as u64;
-            }
-            return Some(TcpDelivery {
+            let d = TcpDelivery {
                 session: usize::from(m.session),
                 handle: u16::from(handle),
                 tag: posted.tag,
                 offset: posted.offset,
                 length: n,
                 status,
-            });
+            };
+            let stored = take(&d, out.get(..n).unwrap_or(&[]));
+            if stored && n > 0 {
+                if let Some(sock) = self.tcp.socks.get_mut(i).and_then(Option::as_mut) {
+                    sock.consume(n);
+                }
+                self.stats.tcp_bytes_delivered += n as u64;
+            }
+            if let Some(m) = self.tcp.meta.get_mut(i) {
+                m.posted.rotate_left(1);
+                m.count -= 1;
+            }
+            self.tcp.delivery_rr = (i + 1) % TCP_SOCKETS;
+            return true;
         }
-        None
+        false
     }
 
     // ---- accepting ----
@@ -812,10 +871,7 @@ impl Stack {
         let mut out = [0u8; 64];
         let Ok(n) = t::header::emit(&mut out, local.addr, acc.remote.addr, &h, &[]) else { return };
         let Some(body) = out.get(..n) else { return };
-        let mac = match self.tcp_way(self.last_now, acc.remote.addr) {
-            Way::Mac(m) => m,
-            _ => return,
-        };
+        let Some(mac) = self.reply_mac(self.last_now, acc.remote.addr) else { return };
         if let Some(f) = self.ip_frame(mac, acc.remote.addr, ipv4::PROTO_TCP, body, None, None) {
             self.push_out(f);
         }
@@ -963,11 +1019,22 @@ impl Stack {
         }
     }
 
-    /// The next frame a TCP socket or listener has to send, or `None`.
+    /// The next frame a TCP socket or listener has to send, or `None`. Sockets
+    /// and listeners take turns at going first, so neither starves the other.
     pub(super) fn poll_tcp(&mut self, now: u64) -> Option<Frame> {
         if !self.tcp.enabled || !self.bound() {
             return None;
         }
+        let listeners_first = self.tcp.listeners_first;
+        self.tcp.listeners_first = !listeners_first;
+        if listeners_first {
+            self.poll_tcp_listeners(now).or_else(|| self.poll_tcp_sockets(now))
+        } else {
+            self.poll_tcp_sockets(now).or_else(|| self.poll_tcp_listeners(now))
+        }
+    }
+
+    fn poll_tcp_sockets(&mut self, now: u64) -> Option<Frame> {
         for k in 0..TCP_SOCKETS {
             let i = (self.tcp.rr + k) % TCP_SOCKETS;
             let Some(m) = self.tcp.meta.get(i).copied() else { continue };
@@ -994,8 +1061,14 @@ impl Stack {
                     continue;
                 }
             }
-            let mac = match self.tcp_way(now, remote.addr) {
+            let way = self.tcp_way(now, remote.addr);
+            if let Some(slot) = self.tcp.meta.get_mut(i) {
+                slot.arp_wait = way == Way::Wait;
+            }
+            let mac = match way {
                 Way::Mac(mac) => mac,
+                // ARP is at work: no segment, and no timer runs meanwhile
+                // (its answer, or its giving up, brings the next pass).
                 Way::Wait => continue,
                 Way::Unreachable => {
                     if m.reap {
@@ -1006,6 +1079,15 @@ impl Stack {
                         }
                         if let Some(sock) = self.tcp.socks.get_mut(i).and_then(Option::as_mut) {
                             sock.kill();
+                        }
+                        self.tcp_settle(i, now);
+                    } else {
+                        // No way to the peer: the timers still run, and what
+                        // the socket would send is lost, so retransmission
+                        // and its retry budget end the connection.
+                        let mut buf = [0u8; SEGMENT];
+                        if let Some(sock) = self.tcp.socks.get_mut(i).and_then(Option::as_mut) {
+                            let _ = sock.poll_transmit(now, &mut buf);
                         }
                         self.tcp_settle(i, now);
                     }
@@ -1027,6 +1109,10 @@ impl Stack {
                 return frame;
             }
         }
+        None
+    }
+
+    fn poll_tcp_listeners(&mut self, now: u64) -> Option<Frame> {
         for l in 0..LISTENERS {
             let Some(rec) = self.tcp.listeners.get(l).and_then(Option::as_ref) else { continue };
             let (owner, port) = (rec.owner, rec.port);
@@ -1040,9 +1126,11 @@ impl Stack {
                 self.stats.tx_revoked += 1;
                 continue;
             }
-            // A SYN-ACK to a host ARP has not found goes unsent; the
-            // listener repeats it, and ARP is asked meanwhile.
-            let Way::Mac(mac) = self.tcp_way(now, remote.addr) else { continue };
+            // A SYN-ACK goes back to the SYN's Ethernet source. Nothing is
+            // asked of ARP for it (spoofed SYNs from many addresses must not
+            // start requests or push good entries out of the cache); if the
+            // source is no longer remembered the listener's repeat covers it.
+            let Some(mac) = self.reply_mac(now, remote.addr) else { continue };
             let session = self.tcp.listeners.get(l).and_then(Option::as_ref).map(|r| usize::from(r.session));
             if let Some(f) = buf.get(..n).and_then(|body| self.ip_frame(mac, remote.addr, ipv4::PROTO_TCP, body, Some(owner), session)) {
                 self.stats.tcp_segments_out += 1;
@@ -1050,6 +1138,39 @@ impl Stack {
             }
         }
         None
+    }
+
+    /// Where a reply to `dst`, which spoke to us first, goes: our own MAC for
+    /// ourselves, the Ethernet source of its latest SYN, or what ARP knows.
+    /// Never starts ARP and never changes its cache.
+    fn reply_mac(&mut self, now: u64, dst: Ipv4Addr) -> Option<Mac> {
+        if dst == self.cfg.ip {
+            return Some(self.cfg.mac);
+        }
+        if let Some((_, mac)) = self.tcp.syn_macs.iter().find(|(a, _)| *a == dst) {
+            return Some(*mac);
+        }
+        let hop = self.hop(dst);
+        if hop == Ipv4Addr::UNSPECIFIED {
+            return None;
+        }
+        self.arp.peek(now, hop)
+    }
+
+    /// Remembers the Ethernet source of a SYN, for its answer.
+    fn note_syn_mac(&mut self, ip: Ipv4Addr, mac: Mac) {
+        if group_mac(mac) {
+            return;
+        }
+        if let Some(e) = self.tcp.syn_macs.iter_mut().find(|(a, _)| *a == ip) {
+            e.1 = mac;
+            return;
+        }
+        let at = self.tcp.syn_mac_next % SYN_MACS;
+        if let Some(e) = self.tcp.syn_macs.get_mut(at) {
+            *e = (ip, mac);
+        }
+        self.tcp.syn_mac_next = (at + 1) % SYN_MACS;
     }
 
     /// ARP gave up on `hop`: connections waiting to open through it fail.
@@ -1083,7 +1204,7 @@ impl Stack {
             if !m.used {
                 return None;
             }
-            let t = self.tcp.socks.get(i).and_then(Option::as_ref).and_then(Socket::poll_at);
+            let t = if m.arp_wait { None } else { self.tcp.socks.get(i).and_then(Option::as_ref).and_then(Socket::poll_at) };
             let orphan = if m.handle.is_none() && !m.reap { m.orphan_at.map(|t| t.saturating_add(ORPHAN_MS)) } else { None };
             [t, orphan].into_iter().flatten().min()
         });
@@ -1157,6 +1278,9 @@ impl Stack {
             self.stats.rx_denied += 1;
             return self.tcp_reset_reply(now, sender_mac, ip, segment);
         }
+        if header.has(t::header::SYN) && !header.has(t::header::ACK) {
+            self.note_syn_mac(ip.src, sender_mac);
+        }
         let verdict = self.tcp.listeners.get_mut(l).and_then(Option::as_mut).map(|r| r.listener.process(now, ip.src, ip.dst, segment));
         match verdict {
             Some(Verdict::Handled | Verdict::Dropped) | None => {}
@@ -1205,8 +1329,10 @@ impl Stack {
         if group_mac(to_mac) || (!self.unicast(ip.src) && ip.src != self.cfg.ip) {
             return;
         }
-        self.tcp.rst.roll(now);
-        if self.tcp.rst.count >= RST_PER_SEC {
+        if self.tcp.rst.roll(now) {
+            self.tcp.rst_limit = RST_PER_SEC + (self.hash(b"rst") % u64::from(RST_PER_SEC)) as u32;
+        }
+        if self.tcp.rst.count >= self.tcp.rst_limit {
             self.stats.tcp_rst_limited += 1;
             return;
         }

@@ -1314,8 +1314,11 @@ impl Stack {
         }
         self.out_len = 0;
         self.arp = ArpCache::new();
-        // A connection is bound to the address it was made for.
-        self.tcp_end_all(Status::NoLease);
+        // A connection is bound to the address it was made for (a new
+        // gateway or prefix leaves it be).
+        if config.ip != self.cfg.ip {
+            self.tcp_end_all(Status::NoLease);
+        }
         self.cfg = config;
     }
 
