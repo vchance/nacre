@@ -307,14 +307,20 @@ fn make_lease(m: &Message, server: Ipv4Addr) -> Option<Lease> {
     if addr & !mask == 0 || addr & !mask == !mask {
         return None; // network or broadcast address of its own subnet
     }
+    // A host of the subnet: not its network or broadcast address.
+    let host_in_subnet = |a: Ipv4Addr| {
+        let x = u32::from_be_bytes(a.0);
+        x & mask != addr & mask || (x & !mask != 0 && x & !mask != !mask)
+    };
     let router = match m.router {
-        Some(r) if routable_unicast(r) && u32::from_be_bytes(r.0) & mask == addr & mask && r != m.yiaddr => Some(r),
+        Some(r) if routable_unicast(r) && u32::from_be_bytes(r.0) & mask == addr & mask && r != m.yiaddr && host_in_subnet(r) => Some(r),
         _ => None,
     };
     let mut dns = [Ipv4Addr::UNSPECIFIED; MAX_DNS];
     let mut n = 0u8;
     for a in m.dns.iter().take(usize::from(m.dns_count)) {
         if routable_unicast(*a)
+            && host_in_subnet(*a)
             && !dns.get(..usize::from(n)).is_some_and(|d| d.contains(a))
             && let Some(slot) = dns.get_mut(usize::from(n))
         {
@@ -421,6 +427,12 @@ impl Client {
             exchange_start: now,
             pending_event: None,
         }
+    }
+
+    /// When the exchange the current lease runs from began (the client's
+    /// clock): its lease seconds count from here.
+    pub fn leased_at(&self) -> u64 {
+        self.leased_at
     }
 
     pub fn lease(&self) -> Option<&Lease> {

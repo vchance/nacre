@@ -93,6 +93,14 @@ pub struct Accepted {
     pub(super) rcv_window: u16,
 }
 
+impl Accepted {
+    /// The sequence number of a RST the peer will accept for this connection
+    /// (our next, after the SYN-ACK): for a caller that cannot take it.
+    pub fn reset_seq(&self) -> u32 {
+        self.iss.plus(1).0
+    }
+}
+
 pub struct Listener<'a> {
     local: Endpoint,
     key: IsnKey,
@@ -124,6 +132,16 @@ impl<'a> Listener<'a> {
     /// The MSS announced (default 1 460).
     pub fn set_mss(&mut self, mss: u16) {
         self.mss = mss.max(64);
+    }
+
+    /// Completed handshakes waiting for `accept`.
+    pub fn ready(&self) -> usize {
+        self.slots.iter().filter(|s| s.used && s.state == SlotState::Ready).count()
+    }
+
+    /// Ends the listener and gives back the backlog slice it was lent.
+    pub fn into_slots(self) -> &'a mut [SynSlot] {
+        self.slots
     }
 
     /// Slots in use (half-open and waiting for accept).

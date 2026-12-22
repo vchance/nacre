@@ -1,5 +1,5 @@
-//! The client side of the `net` service (`docs/design-network.md` 6.3, stage
-//! N3): a [`Grant`] is a badged endpoint; [`Grant::open`] makes a [`Session`]
+//! The client side of the `net` service (`docs/design-network.md` 6.3, stages
+//! N3 to N5): a [`Grant`] is a badged endpoint; [`Grant::open`] makes a [`Session`]
 //! whose ring and pool are this program's memory, mapped by the service.
 //!
 //! The calls here wait: a datagram is sent, a reply is waited for with a
@@ -132,6 +132,42 @@ impl ring::Bell for Bell {
     }
 }
 
+/// The answer to [`Session::resolve`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Resolution {
+    addrs: [Ipv4Addr; 4],
+    count: usize,
+    /// Seconds the answer may be kept.
+    pub ttl_secs: u32,
+}
+
+impl Resolution {
+    pub fn addresses(&self) -> &[Ipv4Addr] {
+        self.addrs.get(..self.count).unwrap_or(&[])
+    }
+}
+
+/// The address the service has, from [`Session::lease`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Lease {
+    pub address: Ipv4Addr,
+    pub prefix: u8,
+    pub router: Option<Ipv4Addr>,
+    /// The first two resolvers (the unspecified address: none).
+    pub dns: [Ipv4Addr; 2],
+    /// Seconds of lease left (`u32::MAX`: a static address).
+    pub remaining_secs: u32,
+}
+
+/// A connection a listening socket accepted.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Accepted {
+    /// The new socket's handle.
+    pub handle: u16,
+    pub peer: (Ipv4Addr, u16),
+    pub local_port: u16,
+}
+
 /// A received datagram.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Datagram {
@@ -155,6 +191,8 @@ pub struct Session {
     stash: [Option<Descriptor>; 8],
     /// A `RECV` is posted for this handle, with this tag.
     posted: [Option<u64>; HANDLES],
+    /// An `ACCEPT` is outstanding for this listener, with this tag.
+    accepting: [Option<u64>; HANDLES],
     pool_bytes: usize,
 }
 
@@ -220,6 +258,7 @@ impl Session {
             next_tag: 1,
             stash: [None; 8],
             posted: [None; HANDLES],
+            accepting: [None; HANDLES],
             pool_bytes: pool_pages * PAGE,
         })
     }
@@ -402,6 +441,143 @@ impl Session {
         self.done(raw, 5_000).map(drop)
     }
 
+    /// A TCP connection under `grant` to `peer`. Waits for the handshake (the
+    /// service retries the SYN for about a minute); `Refused(Refused)` when the
+    /// peer says no, `Refused(Timeout)` when nobody answers. Returns the
+    /// socket's handle and the local port.
+    pub fn connect(&mut self, grant: u64, peer: (Ipv4Addr, u16)) -> Result<(u16, u16), Error> {
+        let tag = self.tag();
+        let raw = Raw {
+            opcode: op::CONNECT,
+            tag,
+            inline: [grant, proto::peer_word(peer.0, peer.1), 0, 0],
+            ..Raw::default()
+        };
+        let d = self.done(raw, 90_000)?;
+        Ok((d.inline[1] as u16, d.inline[2] as u16))
+    }
+
+    /// A listening socket on `port` under `grant` (`backlog` 0: the default).
+    pub fn listen(&mut self, grant: u64, port: u16, backlog: u16) -> Result<u16, Error> {
+        let tag = self.tag();
+        let raw = Raw { opcode: op::LISTEN, tag, inline: [grant, u64::from(port), u64::from(backlog), 0], ..Raw::default() };
+        let d = self.done(raw, 5_000)?;
+        Ok(d.inline[1] as u16)
+    }
+
+    /// Waits up to `timeout_ms` for a connection on the listener `handle`.
+    /// `None` if none came (the request stays outstanding for the next call).
+    pub fn accept(&mut self, handle: u16, timeout_ms: u64) -> Result<Option<Accepted>, Error> {
+        let slot = usize::from(handle);
+        let tag = match self.accepting.get(slot).copied().flatten() {
+            Some(tag) => tag,
+            None => {
+                let tag = self.tag();
+                let raw = Raw { opcode: op::ACCEPT, tag, inline: [u64::from(handle), 0, 0, 0], ..Raw::default() };
+                self.submit(raw)?;
+                if let Some(a) = self.accepting.get_mut(slot) {
+                    *a = Some(tag);
+                }
+                tag
+            }
+        };
+        let d = match self.complete(tag, clock().saturating_add(timeout_ms * 1_000_000)) {
+            Ok(d) => d,
+            Err(Error::TimedOut) => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        if let Some(a) = self.accepting.get_mut(slot) {
+            *a = None;
+        }
+        status(d.inline[0] as u32)?;
+        let ip = Ipv4Addr((d.inline[2] as u32).to_be_bytes());
+        Ok(Some(Accepted { handle: d.inline[1] as u16, peer: (ip, (d.inline[2] >> 32) as u16), local_port: d.inline[3] as u16 }))
+    }
+
+    /// Sends all of `data` on the TCP socket `handle`, waiting while the
+    /// send buffer is full, for at most `timeout_ms` in all. The service takes
+    /// stream data in pieces of at most 2 048 bytes.
+    pub fn send(&mut self, handle: u16, data: &[u8], timeout_ms: u64) -> Result<(), Error> {
+        let deadline = clock().saturating_add(timeout_ms * 1_000_000);
+        let piece = (proto::MAX_STREAM as usize).min(self.pool_bytes / 2);
+        let mut sent = 0;
+        while sent < data.len() {
+            let chunk = data.get(sent..).unwrap_or(&[]);
+            let chunk = chunk.get(..chunk.len().min(piece)).unwrap_or(&[]);
+            self.pools.write(0, 0, chunk).map_err(|_| Error::Ring)?;
+            let tag = self.tag();
+            let raw = Raw {
+                opcode: op::SEND,
+                tag,
+                length: chunk.len() as u32,
+                offset: 0,
+                inline: [u64::from(handle), 0, 0, 0],
+                ..Raw::default()
+            };
+            self.submit(raw)?;
+            let d = self.complete(tag, deadline)?;
+            match status(d.inline[0] as u32) {
+                Ok(()) => sent += (d.length as usize).min(chunk.len()),
+                Err(Error::Refused(Status::Full)) => {
+                    if clock() >= deadline {
+                        return Err(Error::TimedOut);
+                    }
+                    // No room yet: the peer's window opens as it reads.
+                    wait_until(self.note, 0, clock().saturating_add(1_000_000)).ok();
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(())
+    }
+
+    /// Reads stream data from the TCP socket `handle` into `out`, waiting up
+    /// to `timeout_ms`. `Some(0)` is the end of the stream (the peer's FIN);
+    /// `None` is a timeout (the buffer stays posted). A reset is
+    /// `Refused(Reset)`.
+    pub fn read(&mut self, handle: u16, out: &mut [u8], timeout_ms: u64) -> Result<Option<usize>, Error> {
+        let slot = usize::from(handle);
+        let tag = self.post_recv(handle)?;
+        let d = match self.complete(tag, clock().saturating_add(timeout_ms * 1_000_000)) {
+            Ok(d) => d,
+            Err(Error::TimedOut) => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        if let Some(p) = self.posted.get_mut(slot) {
+            *p = None;
+        }
+        status(d.inline[0] as u32)?;
+        let length = (d.length as usize).min(out.len());
+        let source = Descriptor { pool: 0, offset: (self.pool_bytes / 2) as u64, length: length as u32, ..d };
+        self.pools.copy_out(&source, out).map_err(|_| Error::Ring)?;
+        Ok(Some(length))
+    }
+
+    /// Reads exactly `out.len()` bytes (or fails at the end of the stream with
+    /// `Refused(Closed)`), waiting at most `timeout_ms` in all.
+    pub fn read_exact(&mut self, handle: u16, out: &mut [u8], timeout_ms: u64) -> Result<(), Error> {
+        let deadline = clock().saturating_add(timeout_ms * 1_000_000);
+        let mut got = 0;
+        while got < out.len() {
+            let left = deadline.saturating_sub(clock()) / 1_000_000;
+            let Some(rest) = out.get_mut(got..) else { break };
+            match self.read(handle, rest, left)? {
+                None => return Err(Error::TimedOut),
+                Some(0) => return Err(Error::Refused(Status::Closed)),
+                Some(n) => got += n,
+            }
+        }
+        Ok(())
+    }
+
+    /// Closes our side of the connection (a FIN after the data sent); the
+    /// socket can still be read.
+    pub fn shutdown(&mut self, handle: u16) -> Result<(), Error> {
+        let tag = self.tag();
+        let raw = Raw { opcode: op::SHUTDOWN, tag, inline: [u64::from(handle), 1, 0, 0], ..Raw::default() };
+        self.done(raw, 5_000).map(drop)
+    }
+
     /// An echo request to `dst` under `grant`; the round trip in
     /// milliseconds, or `Refused(Timeout)`.
     pub fn ping(&mut self, grant: u64, dst: Ipv4Addr, seq: u16, data: &[u8]) -> Result<u32, Error> {
@@ -420,6 +596,50 @@ impl Session {
         };
         let d = self.done(raw, 10_000)?;
         Ok(d.inline[2] as u32)
+    }
+
+    /// The addresses of `name` (at most 253 bytes of text) under `grant`,
+    /// which must allow `resolve`. The service asks the resolver its lease
+    /// names; the answer may come from the session's own cache. A name that
+    /// does not exist is `Refused(NoName)`, no answer in time
+    /// `Refused(Timeout)`.
+    pub fn resolve(&mut self, grant: u64, name: &str) -> Result<Resolution, Error> {
+        if name.is_empty() || name.len() > proto::MAX_NAME || name.len() > self.pool_bytes / 2 {
+            return Err(Error::TooLarge);
+        }
+        self.pools.write(0, 0, name.as_bytes()).map_err(|_| Error::Ring)?;
+        let tag = self.tag();
+        let raw = Raw {
+            opcode: op::RESOLVE,
+            tag,
+            length: name.len() as u32,
+            offset: 0,
+            inline: [grant, 0, 0, 0],
+            ..Raw::default()
+        };
+        // Three tries of two seconds, and the service's own pace.
+        let d = self.done(raw, 12_000)?;
+        let (addrs, count) = proto::unpack_addrs(d.inline[1] as usize, d.inline[2], d.inline[3]);
+        Ok(Resolution { addrs, count, ttl_secs: d.length })
+    }
+
+    /// The address, router and resolvers the service has; `Refused(NoLease)`
+    /// while DHCP has not finished. `grant` must be one this session holds
+    /// that allows something.
+    pub fn lease(&mut self, grant: u64) -> Result<Lease, Error> {
+        let tag = self.tag();
+        let raw = Raw { opcode: op::LEASE, tag, inline: [grant, 0, 0, 0], ..Raw::default() };
+        let d = self.done(raw, 5_000)?;
+        let ip = |w: u64| Ipv4Addr((w as u32).to_be_bytes());
+        let (a, b) = (d.inline[2], d.inline[3]);
+        let router = ip(a >> 32);
+        Ok(Lease {
+            address: ip(a),
+            prefix: d.inline[1] as u8,
+            router: (router != Ipv4Addr::UNSPECIFIED).then_some(router),
+            dns: [ip(b), ip(b >> 32)],
+            remaining_secs: d.length,
+        })
     }
 
     /// The pool region, for programs that fill buffers themselves.

@@ -1,5 +1,15 @@
-//! The test client of the `net` service (`docs/design-network.md` 8.3, stage
-//! N3). It holds the root grant and nothing else, and checks, through the
+//! The test client of the `net` service (`docs/design-network.md` 8.3, stages
+//! N3 to N5). With the argument 2 (the `net-tcp` kernel) it also runs the TCP
+//! checks of [`run_tcp`] after the others: an echo with a TCP server on the
+//! host (through QEMU's gateway), two sessions over the stack's own address,
+//! the refusals the grants promise and the end of a socket's life with its
+//! grant. With the argument 1 the service got its address from DHCP:
+//! the client first waits for the lease, checks it is what QEMU's user
+//! network documents, resolves names through the resolver the lease named,
+//! and refuses what a grant without `resolve` may not do; then it runs the
+//! checks below on the leased address, as it does on a static one.
+//!
+//! It holds the root grant and nothing else, and checks, through the
 //! service, what the grants promise: a derived grant is narrower and can
 //! never be widened, a socket under it talks to one host and port, anything
 //! else is refused, revoking the grant closes its sockets, and two sessions
@@ -19,15 +29,24 @@ user::program!(main);
 
 const US: Ipv4Addr = Ipv4Addr([10, 0, 2, 15]);
 const HOST: Ipv4Addr = Ipv4Addr([10, 0, 2, 2]);
+/// QEMU's user network's resolver (and, with DHCP, what its lease names).
+const DNS: Ipv4Addr = Ipv4Addr([10, 0, 2, 3]);
 const OTHER: Ipv4Addr = Ipv4Addr([10, 0, 2, 3]);
 /// The host's UDP responder (`scripts/test-matrix.py`, `NET_PORT`).
 const HOST_PORT: u16 = 40815;
 const OUR_PORT: u16 = 40816;
 const PAYLOAD: &[u8] = b"nacre net N3";
+/// The host's TCP echo server (`scripts/test-matrix.py`, `NET_TCP_PORT`).
+const HOST_TCP_PORT: u16 = 40817;
 
-fn main(_: usize) {
+fn main(argument: usize) {
     slots::reserve(GRANT);
-    match run() {
+    let result = match argument {
+        1 => run_dhcp().and_then(|()| run()),
+        2 => run().and_then(|()| run_tcp()),
+        _ => run(),
+    };
+    match result {
         Ok(()) => println!("netcheck: done"),
         Err(what) => println!("netcheck: WRONG, {what}"),
     }
@@ -72,6 +91,113 @@ fn pause(ms: u64) {
         let _ = wait_until(never, u64::MAX, clock().saturating_add(ms * 1_000_000));
         let _ = user::delete(never);
     }
+}
+
+/// The names asked of the resolver: one every resolver answers for itself,
+/// and one that needs the network.
+const NAMES: [&str; 2] = ["localhost", "example.com"];
+
+fn show(ip: Ipv4Addr) -> [u8; 4] {
+    ip.0
+}
+
+/// The service's address from DHCP, and names through its resolver.
+fn run_dhcp() -> Result<(), &'static str> {
+    let root = Grant::new(GRANT);
+    let info = root.info().map_err(|_| "INFO on the root grant")?;
+    let mut session = root.open(16).map_err(|_| "OPEN under the root")?;
+    // Wait for the lease: DISCOVER, OFFER, REQUEST, ACK.
+    let mut waited = 0;
+    let lease = loop {
+        match session.lease(info.badge) {
+            Ok(lease) => break lease,
+            Err(Error::Refused(Status::NoLease)) if waited < 300 => {
+                pause(100);
+                waited += 1;
+            }
+            Err(Error::Refused(Status::NoLease)) => return Err("no lease after 30 s"),
+            Err(_) => return Err("LEASE failed"),
+        }
+    };
+    let [a, b, c, d] = show(lease.address);
+    let [r0, r1, r2, r3] = show(lease.router.unwrap_or(Ipv4Addr::UNSPECIFIED));
+    let [n0, n1, n2, n3] = show(lease.dns[0]);
+    println!(
+        "netcheck: lease {a}.{b}.{c}.{d}/{} router {r0}.{r1}.{r2}.{r3} dns {n0}.{n1}.{n2}.{n3}, {} s left",
+        lease.prefix, lease.remaining_secs
+    );
+    if lease.address != US || lease.prefix != 24 || lease.router != Some(HOST) || lease.dns[0] != DNS {
+        return Err("the lease is not the one QEMU's user network documents");
+    }
+    if lease.remaining_secs == 0 || lease.remaining_secs == u32::MAX {
+        return Err("the lease has no sensible time left");
+    }
+    println!("netcheck: the lease is the documented one");
+
+    // What a grant may ask: no role, no answer about the address; no
+    // `resolve`, no name; a name that is no name.
+    let spec = |roles| Spec { roles, remote: Prefix { addr: HOST, len: 32 }, sockets: 1, backlog: 0, ..Spec::everything(0) };
+    let none = root.derive(&spec(0)).map_err(|_| "DERIVE of a grant with no roles")?;
+    let udp_only = root.derive(&spec(role::UDP)).map_err(|_| "DERIVE of a UDP grant")?;
+    let resolver = root.derive(&spec(role::RESOLVE)).map_err(|_| "DERIVE of a resolve grant")?;
+    for g in [&none, &udp_only, &resolver] {
+        session.add_grant(&g.grant).map_err(|_| "ADD_GRANT")?;
+    }
+    refused("an address query under a grant of no roles", session.lease(none.badge), Status::Denied)?;
+    session.lease(udp_only.badge).map_err(|_| "an address query under a UDP grant")?;
+    refused("a name under a grant without resolve", session.resolve(udp_only.badge, "example.com"), Status::Denied)?;
+    refused("a name under a grant the session does not hold", session.resolve(0x7777, "example.com"), Status::Revoked)?;
+    refused("a name with an empty label", session.resolve(resolver.badge, "a..b"), Status::Invalid)?;
+    refused("a name with a space", session.resolve(resolver.badge, "a b.test"), Status::Invalid)?;
+    match session.resolve(resolver.badge, "") {
+        Err(Error::TooLarge) => {}
+        _ => return Err("an empty name was not refused by the client"),
+    }
+    println!("netcheck: 5 requests outside the grant or not names were refused");
+
+    // Names. A narrow `remote` does not matter to `resolve`: the answer does
+    // not widen the grant (6.1). Whatever the host's resolver says is fine;
+    // that it says nothing (an offline host) is reported, not failed.
+    let (mut with_address, mut answered) = (0, 0);
+    for name in NAMES {
+        match session.resolve(resolver.badge, name) {
+            Ok(r) => {
+                with_address += 1;
+                answered += 1;
+                let [a, b, c, d] = show(*r.addresses().first().ok_or("an answer with no address")?);
+                println!("netcheck: {name} is {a}.{b}.{c}.{d} ({} addresses, ttl {} s)", r.addresses().len(), r.ttl_secs);
+                // The second asking is the session's cache's: no new query
+                // (the capture checks that no second id left for the name).
+                let again = session.resolve(resolver.badge, name).map_err(|_| "the cached answer")?;
+                if again.addresses() != r.addresses() {
+                    return Err("the cached answer differs");
+                }
+            }
+            Err(Error::Refused(Status::NoName)) => {
+                answered += 1;
+                println!("netcheck: {name} has no address (the resolver said so)");
+            }
+            Err(Error::Refused(Status::DnsFailed)) => {
+                answered += 1;
+                println!("netcheck: {name}: the resolver failed it");
+            }
+            Err(Error::Refused(Status::Timeout)) => println!("netcheck: {name}: no answer (no resolver reachable from the host?)"),
+            Err(_) => return Err("RESOLVE failed"),
+        }
+    }
+    println!(
+        "netcheck: the resolver was asked ({answered} of {} names answered, {with_address} have an address)",
+        NAMES.len()
+    );
+
+    // Revoking the grants: a name under a revoked grant is refused, and the
+    // session itself stays until it is closed.
+    root.revoke(&none).map_err(|_| "REVOKE")?;
+    root.revoke(&udp_only).map_err(|_| "REVOKE")?;
+    root.revoke(&resolver).map_err(|_| "REVOKE")?;
+    refused("a name under a revoked grant", session.resolve(resolver.badge, "example.com"), Status::Revoked)?;
+    session.close(&root).map_err(|_| "CLOSE the DHCP session")?;
+    Ok(())
 }
 
 fn run() -> Result<(), &'static str> {
@@ -230,5 +356,179 @@ fn run() -> Result<(), &'static str> {
     }
     println!("netcheck: the quota is back");
     pause(100);
+    Ok(())
+}
+
+/// Bytes that differ with `seed` and position, so that a stream that is
+/// reordered, repeated or cut shows.
+fn pattern(n: usize, seed: u32) -> [u8; 2048] {
+    let mut b = [0u8; 2048];
+    for (k, x) in b.iter_mut().enumerate().take(n.min(2048)) {
+        *x = (k as u32).wrapping_mul(2_654_435_761).wrapping_add(seed).wrapping_shr(11) as u8;
+    }
+    b
+}
+
+/// TCP (stage N5): the host's echo server, two sessions over our own
+/// address, what the grants refuse, TIME-WAIT making room, and REVOKE.
+fn run_tcp() -> Result<(), &'static str> {
+    let root = Grant::new(GRANT);
+    let info = root.info().map_err(|_| "INFO on the root grant")?;
+    let mut refusals = 0;
+
+    // ---- the host's echo server, through the gateway ----
+    let to_host = Spec {
+        roles: role::CONNECT,
+        remote: Prefix { addr: HOST, len: 32 },
+        remote_ports: Range { lo: HOST_TCP_PORT, hi: HOST_TCP_PORT },
+        local_ports: Range { lo: 1, hi: 1 },
+        sockets: 2,
+        backlog: 0,
+    };
+    let host_grant = root.derive(&to_host).map_err(|_| "DERIVE for the host's TCP port")?;
+    let mut s = host_grant.grant.open(32).map_err(|_| "OPEN under the host grant")?;
+    refused("a connect to another port", s.connect(host_grant.badge, (HOST, HOST_TCP_PORT + 1)), Status::Denied)?;
+    refused("a connect to another host", s.connect(host_grant.badge, (OTHER, HOST_TCP_PORT)), Status::Denied)?;
+    refused("a listener without the role", s.listen(host_grant.badge, 9000, 0), Status::Denied)?;
+    refusals += 3;
+    let (conn, port) = s.connect(host_grant.badge, (HOST, HOST_TCP_PORT)).map_err(|_| "CONNECT to the host's echo server")?;
+    if port < 49_152 {
+        return Err("the local port is not ephemeral");
+    }
+    // Lock step, so that neither side's window is all there is: 2 KiB out,
+    // 2 KiB back, 24 times. Then a burst of 16 KiB out before reading it back.
+    let mut echoed = 0usize;
+    let mut back = [0u8; 2048];
+    for round in 0..24u32 {
+        let data = pattern(2048, round);
+        s.send(conn, &data, 10_000).map_err(|_| "SEND to the host")?;
+        s.read_exact(conn, &mut back, 10_000).map_err(|_| "reading the echo")?;
+        if back != data {
+            return Err("the echo differs from what was sent");
+        }
+        echoed += 2048;
+    }
+    for round in 0..8u32 {
+        s.send(conn, &pattern(2048, 1000 + round), 10_000).map_err(|_| "SEND a burst")?;
+    }
+    for round in 0..8u32 {
+        s.read_exact(conn, &mut back, 10_000).map_err(|_| "reading the burst back")?;
+        if back != pattern(2048, 1000 + round) {
+            return Err("the burst came back different");
+        }
+        echoed += 2048;
+    }
+    println!("netcheck: TCP echo with the host over 10.0.2.2:{HOST_TCP_PORT}: {echoed} bytes each way");
+    s.shutdown(conn).map_err(|_| "SHUTDOWN")?;
+    let mut tail = [0u8; 16];
+    match s.read(conn, &mut tail, 10_000).map_err(|_| "reading the end of the stream")? {
+        Some(0) => println!("netcheck: the host saw the end of our stream and closed its side"),
+        _ => return Err("no end of stream from the host"),
+    }
+    s.close_socket(conn).map_err(|_| "CLOSE the host socket")?;
+    s.close(&root).map_err(|_| "CLOSE the host session")?;
+    root.revoke(&host_grant).map_err(|_| "REVOKE the host grant")?;
+
+    // ---- two sessions over our own address ----
+    let lo = Spec {
+        roles: role::CONNECT | role::LISTEN,
+        remote: Prefix { addr: US, len: 32 },
+        remote_ports: Range::ALL,
+        local_ports: Range { lo: 7100, hi: 7100 },
+        sockets: 12,
+        backlog: 8,
+    };
+    let local = root.derive(&lo).map_err(|_| "DERIVE for the TCP loopback")?;
+    let mut a = local.grant.open(32).map_err(|_| "OPEN a")?;
+    let mut b = local.grant.open(32).map_err(|_| "OPEN b")?;
+    let listener = a.listen(local.badge, 7100, 0).map_err(|_| "LISTEN")?;
+    refused("a second listener on the port", b.listen(local.badge, 7100, 0), Status::InUse)?;
+    refused("a listener outside the grant's ports", b.listen(local.badge, 7101, 0), Status::Denied)?;
+    refused("a backlog above the grant's", b.listen(local.badge, 7100, 9), Status::Denied)?;
+    refused("a connect to the host", b.connect(local.badge, (HOST, 7100)), Status::Denied)?;
+    // Allowed by the grant, but nobody listens there: the stack's own RST.
+    refused("a connect that nobody listens for", b.connect(local.badge, (US, 7099)), Status::Refused)?;
+    refusals += 5;
+    let (cb, _) = b.connect(local.badge, (US, 7100)).map_err(|_| "CONNECT over the loopback")?;
+    let accepted = a.accept(listener, 5_000).map_err(|_| "ACCEPT")?.ok_or("nobody was accepted")?;
+    if accepted.peer.0 != US || accepted.local_port != 7100 {
+        return Err("the accepted peer or port is wrong");
+    }
+    let ha = accepted.handle;
+    let mut total = 0usize;
+    let mut buf = [0u8; 2048];
+    // 8 pieces of 2 KiB each way: both buffers (16 KiB each) hold them.
+    for round in 0..8u32 {
+        b.send(cb, &pattern(2048, round), 5_000).map_err(|_| "SEND b")?;
+    }
+    for round in 0..8u32 {
+        a.read_exact(ha, &mut buf, 5_000).map_err(|_| "read a")?;
+        if buf != pattern(2048, round) {
+            return Err("a read the wrong bytes");
+        }
+        total += 2048;
+    }
+    for round in 0..8u32 {
+        a.send(ha, &pattern(2048, 50 + round), 5_000).map_err(|_| "SEND a")?;
+    }
+    for round in 0..8u32 {
+        b.read_exact(cb, &mut buf, 5_000).map_err(|_| "read b")?;
+        if buf != pattern(2048, 50 + round) {
+            return Err("b read the wrong bytes");
+        }
+    }
+    b.shutdown(cb).map_err(|_| "SHUTDOWN b")?;
+    match a.read(ha, &mut tail, 5_000).map_err(|_| "reading the end")? {
+        Some(0) => {}
+        _ => return Err("a saw no end of stream"),
+    }
+    println!("netcheck: TCP between two sessions over 10.0.2.15: {total} bytes each way, then the end of the stream");
+    a.close_socket(ha).map_err(|_| "CLOSE a's socket")?;
+    b.close_socket(cb).map_err(|_| "CLOSE b's socket")?;
+
+    // ---- connections in a loop: TIME-WAIT makes room, nothing live is hurt ----
+    let mut rounds = 0;
+    for _ in 0..6 {
+        let (c, _) = b.connect(local.badge, (US, 7100)).map_err(|_| "CONNECT in a loop")?;
+        let got = a.accept(listener, 5_000).map_err(|_| "ACCEPT in a loop")?.ok_or("no accept in the loop")?;
+        b.send(c, b"x", 5_000).map_err(|_| "SEND in a loop")?;
+        a.read_exact(got.handle, &mut buf[..1], 5_000).map_err(|_| "read in a loop")?;
+        b.close_socket(c).map_err(|_| "CLOSE c")?;
+        a.close_socket(got.handle).map_err(|_| "CLOSE got")?;
+        rounds += 1;
+    }
+    println!("netcheck: {rounds} connections in a row from one session (TIME-WAIT made room)");
+
+    // ---- REVOKE ends the sockets of a grant and returns its quota ----
+    let mut holder = root.open(32).map_err(|_| "OPEN the holder")?;
+    holder.add_grant(&local.grant).map_err(|_| "ADD_GRANT")?;
+    let mut server = root.open(32).map_err(|_| "OPEN the server")?;
+    server.add_grant(&local.grant).map_err(|_| "ADD_GRANT server")?;
+    a.close_socket(listener).map_err(|_| "CLOSE the first listener")?;
+    let l2 = server.listen(local.badge, 7100, 0).map_err(|_| "LISTEN again")?;
+    let (hc, _) = holder.connect(local.badge, (US, 7100)).map_err(|_| "CONNECT for REVOKE")?;
+    let sc = server.accept(l2, 5_000).map_err(|_| "ACCEPT for REVOKE")?.ok_or("no accept for REVOKE")?;
+    holder.send(hc, b"before", 5_000).map_err(|_| "SEND before REVOKE")?;
+    server.read_exact(sc.handle, &mut buf[..6], 5_000).map_err(|_| "read before REVOKE")?;
+    a.close(&root).map_err(|_| "CLOSE a")?;
+    b.close(&root).map_err(|_| "CLOSE b")?;
+    root.revoke(&local).map_err(|_| "REVOKE the TCP grant")?;
+    refused("a send on a revoked grant's socket", holder.send(hc, b"x", 1_000), Status::NoHandle)?;
+    refused("a read on a revoked grant's socket", server.read(sc.handle, &mut buf, 1_000), Status::NoHandle)?;
+    refused("a connect under the revoked grant", holder.connect(local.badge, (US, 7100)), Status::Revoked)?;
+    refused("a listen under the revoked grant", server.listen(local.badge, 7100, 0), Status::Revoked)?;
+    refusals += 4;
+    holder.close(&root).map_err(|_| "CLOSE the holder")?;
+    server.close(&root).map_err(|_| "CLOSE the server")?;
+    println!("netcheck: {refusals} TCP requests outside the grants were refused");
+    println!("netcheck: after REVOKE the TCP sockets are gone");
+    pause(100);
+    let after = root.info().map_err(|_| "INFO after TCP")?;
+    let _ = info;
+    if after.open != 0 || after.lent != 0 {
+        println!("netcheck: WRONG, {} sockets open and {} lent after the TCP checks", after.open, after.lent);
+        return Err("TCP quota not returned");
+    }
+    println!("netcheck: the TCP quota is back");
     Ok(())
 }

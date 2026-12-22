@@ -21,6 +21,11 @@ impl<'a> Ring<'a> {
         self.buf.len()
     }
 
+    /// Gives back the storage the ring was built over.
+    pub fn into_inner(self) -> &'a mut [u8] {
+        self.buf
+    }
+
     /// Bytes held.
     pub fn len(&self) -> usize {
         self.len

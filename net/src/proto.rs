@@ -9,9 +9,10 @@
 //! inside the session's pool is the stack's and the pool's business, later
 //! and again.
 //!
-//! This stage (N3) has UDP sockets and ICMP echo. TCP, listening and name
-//! resolution are later stages and their opcodes are not defined: an unknown
-//! opcode is [`Status::Invalid`].
+//! This stage (N5) has UDP sockets, ICMP echo, name resolution, the address
+//! query and TCP (`CONNECT`, `LISTEN`, `ACCEPT`, `SEND`, `SHUTDOWN`; `RECV`
+//! and `CLOSE` serve both kinds of socket). An unknown opcode is
+//! [`Status::Invalid`].
 
 use crate::Ipv4Addr;
 
@@ -27,6 +28,21 @@ pub mod op {
     pub const CLOSE: u32 = 4;
     /// ICMP echo request to an address.
     pub const PING: u32 = 5;
+    /// Resolve a name (in the pool) to IPv4 addresses.
+    pub const RESOLVE: u32 = 6;
+    /// The address, router and resolver the stack has, and what is left of
+    /// the lease.
+    pub const LEASE: u32 = 7;
+    /// Open a TCP connection (completes when it is established or has failed).
+    pub const CONNECT: u32 = 8;
+    /// Listen on a TCP port.
+    pub const LISTEN: u32 = 9;
+    /// Wait for a connection on a listening socket.
+    pub const ACCEPT: u32 = 10;
+    /// Send stream data from the pool (as much as fits; the completion says how much).
+    pub const SEND: u32 = 11;
+    /// Close our side of a connection (FIN) and keep reading.
+    pub const SHUTDOWN: u32 = 12;
 }
 
 /// Completions, service to client: the request's opcode with this bit set.
@@ -40,6 +56,12 @@ pub const MAX_PAYLOAD: usize = 1472;
 pub const MAX_RECV: u32 = 2048;
 /// Most data in a ping: 1 500 less the IPv4 and ICMP headers.
 pub const MAX_PING: usize = 1472;
+/// Most stream data one `SEND` may carry or one `RECV` on a TCP socket gives.
+pub const MAX_STREAM: u32 = MAX_RECV;
+/// Largest listener backlog a request may name (the service's slots may be fewer).
+pub const MAX_LISTEN_BACKLOG: u16 = 128;
+/// Longest host name a `RESOLVE` may carry (RFC 1035: 253 in text form).
+pub const MAX_NAME: usize = 253;
 
 /// Why a request was refused. The value travels in the completion.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -72,6 +94,17 @@ pub enum Status {
     Full = 11,
     /// The link is down.
     Down = 12,
+    /// The stack has no address (DHCP has not finished, or the lease ended).
+    NoLease = 13,
+    /// The name does not exist, or has no IPv4 address.
+    NoName = 14,
+    /// The resolver failed: a server error, or an answer that did not fit.
+    DnsFailed = 15,
+    /// The connection was reset (by the peer, or aborted), or its time ran out
+    /// after it was up.
+    Reset = 16,
+    /// The peer refused the connection (a reset answered the SYN).
+    Refused = 17,
 }
 
 impl Status {
@@ -94,6 +127,11 @@ impl Status {
             10 => Status::Closed,
             11 => Status::Full,
             12 => Status::Down,
+            13 => Status::NoLease,
+            14 => Status::NoName,
+            15 => Status::DnsFailed,
+            16 => Status::Reset,
+            17 => Status::Refused,
             _ => return None,
         })
     }
@@ -119,6 +157,13 @@ pub enum Op {
     Recv { handle: u16, offset: u64, length: u32 },
     Close { handle: u16 },
     Ping { grant: u64, dst: Ipv4Addr, seq: u16, offset: u64, length: u32 },
+    Resolve { grant: u64, offset: u64, length: u32 },
+    Lease { grant: u64 },
+    Connect { grant: u64, peer: (Ipv4Addr, u16) },
+    Listen { grant: u64, port: u16, backlog: u16 },
+    Accept { handle: u16 },
+    Send { handle: u16, offset: u64, length: u32 },
+    Shutdown { handle: u16 },
 }
 
 /// An address and port as one word: bit 48 says there is one, then the
@@ -204,14 +249,93 @@ pub fn decode(raw: &Raw) -> Result<Op, Status> {
             }
             Ok(Op::Ping { grant: w0, dst, seq: word16(w2)?, offset: raw.offset, length: raw.length })
         }
+        op::RESOLVE => {
+            if w1 != 0 || w2 != 0 || w3 != 0 || !(1..=MAX_NAME).contains(&(raw.length as usize)) {
+                return Err(Status::Invalid);
+            }
+            span(raw.offset, raw.length)?;
+            Ok(Op::Resolve { grant: w0, offset: raw.offset, length: raw.length })
+        }
+        op::LEASE => {
+            if !no_buffer || w1 != 0 || w2 != 0 || w3 != 0 {
+                return Err(Status::Invalid);
+            }
+            Ok(Op::Lease { grant: w0 })
+        }
+        op::CONNECT => {
+            if !no_buffer || w2 != 0 || w3 != 0 {
+                return Err(Status::Invalid);
+            }
+            let peer = peer_from(w1)?.ok_or(Status::Invalid)?;
+            Ok(Op::Connect { grant: w0, peer })
+        }
+        op::LISTEN => {
+            if !no_buffer || w3 != 0 {
+                return Err(Status::Invalid);
+            }
+            let port = word16(w1)?;
+            let backlog = word16(w2)?;
+            if port == 0 || backlog > MAX_LISTEN_BACKLOG {
+                return Err(Status::Invalid);
+            }
+            Ok(Op::Listen { grant: w0, port, backlog })
+        }
+        op::ACCEPT => {
+            if !no_buffer || w1 != 0 || w2 != 0 || w3 != 0 {
+                return Err(Status::Invalid);
+            }
+            Ok(Op::Accept { handle: handle(w0)? })
+        }
+        op::SEND => {
+            if w1 != 0 || w2 != 0 || w3 != 0 || !(1..=MAX_STREAM).contains(&raw.length) {
+                return Err(Status::Invalid);
+            }
+            span(raw.offset, raw.length)?;
+            Ok(Op::Send { handle: handle(w0)?, offset: raw.offset, length: raw.length })
+        }
+        op::SHUTDOWN => {
+            // Only the write side can be shut (`1`).
+            if !no_buffer || w1 != 1 || w2 != 0 || w3 != 0 {
+                return Err(Status::Invalid);
+            }
+            Ok(Op::Shutdown { handle: handle(w0)? })
+        }
         _ => Err(Status::Invalid),
     }
 }
 
+/// The addresses of a `RESOLVE` answer, two to a word (the low half first),
+/// for the completion's `a` and `b`.
+pub fn pack_addrs(addrs: &[Ipv4Addr]) -> (u64, u64) {
+    let word = |k: usize| addrs.get(k).map_or(0, |a| u64::from(u32::from_be_bytes(a.0)));
+    (word(0) | word(1) << 32, word(2) | word(3) << 32)
+}
+
+/// Reads [`pack_addrs`]: the first `count` (at most 4) addresses.
+pub fn unpack_addrs(count: usize, a: u64, b: u64) -> ([Ipv4Addr; 4], usize) {
+    let words = [a as u32, (a >> 32) as u32, b as u32, (b >> 32) as u32];
+    let count = count.min(4);
+    (words.map(|w| Ipv4Addr(w.to_be_bytes())), count)
+}
+
+/// The completions of the TCP calls: `CONNECT` answers with `handle`
+/// the socket and `a` the local port; `LISTEN` with `handle`; `ACCEPT` with
+/// `handle` the new socket, `a` the peer (address in the low half, port in
+/// bits 32 to 47) and `b` the local port; `SEND` with `length` the bytes
+/// taken (`Full` and 0 when the buffer has no room); a `RECV` with `length`
+/// 0 and `Ok` is the peer's end of stream.
+///
 /// A completion: the request's opcode with [`DONE`], its `tag`, and
 /// `inline[0]` the status, `[1]` the handle, `[2]` and `[3]` two words that
 /// depend on the operation (a received datagram's sender address and port;
 /// a ping's round trip in milliseconds). `length` is the bytes received.
+///
+/// A `RESOLVE` answers with `handle` the number of addresses, `a` and `b`
+/// the addresses ([`pack_addrs`]) and `length` the seconds the answer may be
+/// kept. A `LEASE` answers with `handle` the prefix length, `length` the
+/// seconds of lease left (`u32::MAX`: a static address), `a` the address
+/// (low half) and the router (high half, 0: none), `b` the first two
+/// resolvers (0: none).
 pub fn complete(opcode: u32, tag: u64, status: Status, handle: u16, length: u32, a: u64, b: u64) -> Raw {
     Raw {
         opcode: opcode | DONE,

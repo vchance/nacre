@@ -351,15 +351,39 @@ struct Entry {
     expires: u64,
 }
 
-pub struct Resolver {
+/// A resolver with `C` cache entries and `P` queries in flight. The defaults
+/// are the stub's own; a service that keeps one per client uses
+/// [`Resolver::sized`] to keep each small.
+#[derive(Clone, Copy)]
+pub struct Resolver<const C: usize = CACHE_ENTRIES, const P: usize = MAX_PENDING> {
     server: Ipv4Addr,
-    pending: [Option<Pending>; MAX_PENDING],
-    cache: [Option<Entry>; CACHE_ENTRIES],
+    pending: [Option<Pending>; P],
+    cache: [Option<Entry>; C],
 }
 
 impl Resolver {
-    pub fn new(server: Ipv4Addr) -> Self {
+    pub const fn new(server: Ipv4Addr) -> Self {
         Resolver { server, pending: [None; MAX_PENDING], cache: [None; CACHE_ENTRIES] }
+    }
+}
+
+impl<const C: usize, const P: usize> Resolver<C, P> {
+    /// As [`Resolver::new`], with this many cache entries and queries.
+    pub const fn sized(server: Ipv4Addr) -> Self {
+        Resolver { server, pending: [None; P], cache: [None; C] }
+    }
+
+    /// Ends the query `token` without a result: it is not sent again and a
+    /// response to it is ignored. Whether there was one.
+    pub fn cancel(&mut self, token: u32) -> bool {
+        let mut found = false;
+        for slot in self.pending.iter_mut() {
+            if slot.as_ref().is_some_and(|p| p.token == token) {
+                *slot = None;
+                found = true;
+            }
+        }
+        found
     }
 
     pub fn server(&self) -> Ipv4Addr {
@@ -371,7 +395,7 @@ impl Resolver {
     /// emptied, since it came from the old server.
     pub fn set_server(&mut self, server: Ipv4Addr) {
         self.server = server;
-        self.cache = [None; CACHE_ENTRIES];
+        self.cache = [None; C];
         for p in self.pending.iter_mut().flatten() {
             p.sent = TRIES;
             p.next = 0;
@@ -379,7 +403,7 @@ impl Resolver {
     }
 
     pub fn clear_cache(&mut self) {
-        self.cache = [None; CACHE_ENTRIES];
+        self.cache = [None; C];
     }
 
     pub fn cached(&self) -> usize {

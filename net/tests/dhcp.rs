@@ -118,6 +118,29 @@ impl Rig {
 }
 
 #[test]
+fn a_router_or_resolver_that_is_the_subnets_network_or_broadcast_address_is_dropped() {
+    let mut rig = Rig::new();
+    let xid = rig.xid();
+    let bad = |r: Reply| r.with(3, &[10, 0, 2, 255]).with(6, &[10, 0, 2, 0, 10, 0, 2, 255, 10, 0, 2, 3, 8, 8, 8, 8]);
+    rig.give(&bad(Reply::new(OFFER, xid))).unwrap();
+    rig.run();
+    rig.give(&bad(Reply::new(ACK, xid))).unwrap();
+    let out = rig.run();
+    let Output::Bound(l) = out[0] else { panic!("{out:?}") };
+    assert_eq!(l.router, None);
+    assert_eq!(l.dns_servers(), &[Ipv4Addr([10, 0, 2, 3])], "the first three were read, two are not hosts");
+    let mut rig = Rig::new();
+    let xid = rig.xid();
+    let net = |r: Reply| r.with(3, &[10, 0, 2, 0]);
+    rig.give(&net(Reply::new(OFFER, xid))).unwrap();
+    rig.run();
+    rig.give(&net(Reply::new(ACK, xid))).unwrap();
+    let out = rig.run();
+    let Output::Bound(l) = out[0] else { panic!("{out:?}") };
+    assert_eq!(l.router, None);
+}
+
+#[test]
 fn discover_offer_request_ack() {
     let mut r = Rig::new();
     let out = r.tick_to_deadline();
