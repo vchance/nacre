@@ -488,15 +488,21 @@ impl Stack {
         }
     }
 
-    /// This stack as instance `instance` of the service
+    /// Makes this stack instance `instance` of the service
     /// (`docs/design-restart.md` 6.2): its grants' generations are its own.
-    /// Only before any grant is derived (it replaces the tree); `None` past
-    /// [`grant::MAX_INSTANCE`].
+    /// Only before any grant is derived (it replaces the tree), and in
+    /// place: the stack is too big to move again on the service's stack.
+    /// `false`, and nothing changes, past [`grant::MAX_INSTANCE`].
     #[must_use]
-    pub fn with_instance(mut self, instance: u32) -> Option<Stack> {
+    pub fn set_instance(&mut self, instance: u32) -> bool {
         let sockets = (SESSIONS * HANDLES + grant::NODES) as u32;
-        self.grants = Tree::with_instance(Spec::everything(sockets), instance)?;
-        Some(self)
+        match Tree::with_instance(Spec::everything(sockets), instance) {
+            Some(tree) => {
+                self.grants = tree;
+                true
+            }
+            None => false,
+        }
     }
 
     /// As [`Stack::new`], and the caller's copy of the key is wiped.

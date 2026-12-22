@@ -302,7 +302,9 @@ fn run(argument: u64) -> Result<(), &'static str> {
     } else {
         Box::new(Stack::new_wiping(Config { mac, ip, prefix: 24, gateway }, &mut key))
     };
-    let mut stack = Box::new((*stack).with_instance(instance).ok_or("the instance number is too large for a grant generation")?);
+    if !stack.set_instance(instance) {
+        return Err("the instance number is too large for a grant generation");
+    }
     stack.link(answer.words[1] != 0);
     let client = Client::attach(ring_region, Wake(driver_bell), 0).map_err(|_| "could not join the driver ring")?;
     let mut net = Net {

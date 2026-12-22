@@ -57,6 +57,18 @@ const _: () = assert!(NODES == 1 << INDEX_BITS);
 pub const INSTANCE_SHIFT: u32 = 40;
 /// The largest instance number: its generations still fit [`GEN_BITS`].
 pub const MAX_INSTANCE: u32 = (1 << (GEN_BITS - INSTANCE_SHIFT)) - 1;
+/// Where the instance number starts in the service's start argument.
+pub const ARGUMENT_INSTANCE_SHIFT: u32 = 40;
+/// The start argument of the service: `ip` (0.0.0.0 asks for DHCP), the
+/// gateway's last octet, and the instance, from the low bit up (32, 8, 24).
+pub const fn pack_argument(ip: [u8; 4], gateway_host: u8, instance: u32) -> u64 {
+    u32::from_be_bytes(ip) as u64 | (gateway_host as u64) << 32 | (instance as u64) << ARGUMENT_INSTANCE_SHIFT
+}
+/// The address, the gateway (on the address's /24) and the instance of an argument.
+pub const fn unpack_argument(argument: u64) -> ([u8; 4], [u8; 4], u32) {
+    let ip = (argument as u32).to_be_bytes();
+    (ip, [ip[0], ip[1], ip[2], (argument >> 32) as u8], (argument >> ARGUMENT_INSTANCE_SHIFT) as u32)
+}
 /// Most sockets (and so quota) the root grant starts with.
 pub const MAX_BACKLOG: u16 = 128;
 

@@ -264,17 +264,14 @@ pub mod net {
     pub const SERVICE: u64 = 0;
     pub const VNET: u64 = 1;
     pub const ENTROPY: u64 = 2;
-    /// Where the instance number starts in the argument.
-    pub const INSTANCE_SHIFT: u32 = 40;
     /// The argument for `net`: `ip` (0.0.0.0 for DHCP), the gateway's last
-    /// octet, and the instance.
+    /// octet, and the instance (`nacre_net::grant::pack_argument`).
     pub const fn argument(ip: [u8; 4], gateway_host: u8, instance: u32) -> u64 {
-        u32::from_be_bytes(ip) as u64 | (gateway_host as u64) << 32 | (instance as u64) << INSTANCE_SHIFT
+        nacre_net::grant::pack_argument(ip, gateway_host, instance)
     }
     /// The address, the gateway and the instance an argument carries.
     pub const fn split(argument: u64) -> ([u8; 4], [u8; 4], u32) {
-        let ip = (argument as u32).to_be_bytes();
-        (ip, [ip[0], ip[1], ip[2], (argument >> 32) as u8], (argument >> INSTANCE_SHIFT) as u32)
+        nacre_net::grant::unpack_argument(argument)
     }
     /// The badge `root` puts on `net`'s copy of `vnet`'s endpoint, and the
     /// only one `vnet` accepts an `ATTACH` through.

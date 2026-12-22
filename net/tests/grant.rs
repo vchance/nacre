@@ -302,3 +302,14 @@ fn a_node_retires_at_the_end_of_its_instance_not_into_the_next() {
     let next = Tree::with_instance(Spec::everything(10), 4).unwrap();
     assert!(a.limit() < next.limit());
 }
+
+#[test]
+fn the_start_argument_round_trips_for_dhcp_and_static() {
+    // DHCP (no address) with an instance that is not 0 is not the argument 0.
+    let a = grant::pack_argument([0; 4], 0, 5);
+    assert_ne!(a, 0);
+    assert_eq!(grant::unpack_argument(a), ([0; 4], [0; 4], 5));
+    assert_eq!(grant::unpack_argument(grant::pack_argument([0; 4], 0, 0)).0, [0; 4]);
+    let a = grant::pack_argument([10, 0, 2, 15], 2, grant::MAX_INSTANCE);
+    assert_eq!(grant::unpack_argument(a), ([10, 0, 2, 15], [10, 0, 2, 2], grant::MAX_INSTANCE));
+}
