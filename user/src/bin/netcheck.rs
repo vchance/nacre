@@ -746,6 +746,17 @@ fn run_rewire(kills: u32, seed: u64) -> Result<(), &'static str> {
         Ok(a) if a.label == Status::Denied.code() => println!("netcheck: REATTACH through the root grant is refused"),
         _ => return Err("REATTACH through a grant was not refused"),
     }
+    // Nor does a grant derived below it (a client's own capability) get it, or
+    // the question root asks after a start.
+    let derived = root.derive(&host_spec()).map_err(|_| "DERIVE for the REATTACH check")?;
+    for label in [REATTACH, user::link::net::ATTACHED] {
+        match user::call(derived.grant.endpoint(), &user::Message::new(label, [0; 4]), 0, clock().saturating_add(5_000_000_000)) {
+            Ok(a) if a.label == Status::Denied.code() => {}
+            _ => return Err("a derived grant was not refused REATTACH or ATTACHED"),
+        }
+    }
+    root.revoke(&derived).map_err(|_| "REVOKE the derived grant")?;
+    println!("netcheck: REATTACH and ATTACHED through a derived grant are refused");
     let (conn, _) = round.session.connect(badge, (HOST, HOST_TCP_PORT)).map_err(|_| "CONNECT of the kept connection")?;
     let mut sent = 0u32;
     let mut echo = |round: &mut Round, n: u32| -> Result<(), &'static str> {

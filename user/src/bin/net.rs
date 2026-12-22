@@ -41,6 +41,7 @@ use alloc::boxed::Box;
 use alloc::vec;
 use core::sync::atomic::{fence, Ordering::{Relaxed, SeqCst}};
 
+use nacre_net::attach;
 use nacre_net::grant;
 use nacre_net::proto::{self, op, Op, Raw, Status};
 use nacre_net::stack::{
@@ -51,7 +52,7 @@ use nacre_net::{Ipv4Addr, Mac};
 use ring::{Bell, Client, Descriptor, Pools, Region, Server, Word};
 use user::link::net::{
     ADD_GRANT, CLOSE, DERIVE, ENTROPY, INFO, MAX_POOL_PAGES, MIN_POOL_PAGES, OPEN, REVOKE,
-    REATTACH, REATTACH_BADGE, RING_PAGES as SESSION_RING_PAGES, SERVICE, STOP, STOP_BADGE, USAGE, VNET,
+    ATTACHED, REATTACH, REATTACH_BADGE, RING_PAGES as SESSION_RING_PAGES, SERVICE, STOP, STOP_BADGE, USAGE, VNET,
 };
 use user::link::net::split;
 use user::link::vnet::{ATTACH, COMPLETE, GONE, LINK, POOL_PAGES, RING_PAGES, RX_DONE, RX_POST, SUBMIT, TX, TX_DONE};
@@ -80,8 +81,12 @@ const TX_POOL_AT: usize = 0x4000_6200_0000;
 /// cannot spill into the next session's place.
 const SESSION_AT: usize = 0x4001_0000_0000;
 const SESSION_SPAN: usize = 1 << 30;
-/// Waiting for `vnet`'s answer to `ATTACH`.
+/// Waiting for `vnet`'s answer to `ATTACH` at the start.
 const ATTACH_NS: u64 = 30_000_000_000;
+/// Waiting for it after a restart of the driver: the driver is configured and
+/// waiting (root said so), and this ends well before root's own wait (15 s) so
+/// that `net` answers `Gone` first.
+const REATTACH_NS: u64 = 8_000_000_000;
 /// The longest an idle service sleeps. A client's `CALL` is taken at the
 /// next pass, so this is also the most it waits for the service.
 const TICK_NS: u64 = 2_000_000;
@@ -221,6 +226,8 @@ struct Net {
     /// root says (`REATTACH`) that a new driver is configured and waiting
     /// (`docs/restart-w1.md`); the stack and the clients go on meanwhile.
     vnet_lost: bool,
+    /// Frames for the wire dropped while detached (not `bad_frames`).
+    dropped_detached: u64,
     ring_region: Region,
     pools: Pools,
     /// One bit per TX buffer: free for the stack to fill.
@@ -257,7 +264,7 @@ struct Attached {
 /// the endpoint the root task keeps, so it is also how a restarted driver
 /// is joined (`docs/restart-w1.md`). What was derived is deleted whatever
 /// the answer.
-fn attach_vnet(note: u64, memories: [u64; 3]) -> Result<Attached, &'static str> {
+fn attach_vnet(note: u64, memories: [u64; 3], wait_ns: u64) -> Result<Attached, &'static str> {
     let [ring_memory, rx_pool, tx_pool] = memories;
     let to_us = derive(note, SIGNAL, BIT_DRIVER).map_err(|_| "no signal for the driver")?;
     let for_driver = [derive(ring_memory, READ | WRITE, 0), derive(rx_pool, READ | WRITE, 0), derive(tx_pool, READ, 0)];
@@ -272,7 +279,7 @@ fn attach_vnet(note: u64, memories: [u64; 3]) -> Result<Attached, &'static str> 
     for (to, from) in attach.slots.iter_mut().zip([ring_cap, rx_cap, tx_cap, to_us]) {
         *to = from as u16;
     }
-    let answered = call(VNET, &attach, 1, clock().saturating_add(ATTACH_NS));
+    let answered = call(VNET, &attach, 1, clock().saturating_add(wait_ns));
     for slot in [ring_cap, rx_cap, tx_cap, to_us] {
         let _ = delete(slot);
     }
@@ -329,7 +336,7 @@ fn run(argument: u64) -> Result<(), &'static str> {
     ring::init(ring_region, SUBMIT, COMPLETE).map_err(|_| "could not lay out the driver ring")?;
 
     // `ATTACH` (4.4).
-    let attached = attach_vnet(note, [ring_memory, rx_pool, tx_pool])?;
+    let attached = attach_vnet(note, [ring_memory, rx_pool, tx_pool], ATTACH_NS)?;
     let (driver_bell, mac, up) = (attached.bell, attached.mac, attached.up);
     let m = mac.0;
     println!("net: attached to vnet, MAC {:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}", m[0], m[1], m[2], m[3], m[4], m[5]);
@@ -366,6 +373,7 @@ fn run(argument: u64) -> Result<(), &'static str> {
         link_up: up,
         bell: driver_bell,
         vnet_lost: false,
+        dropped_detached: 0,
         gone: false,
         bad_frames: 0,
         mids: [None; grant::NODES],
@@ -512,18 +520,27 @@ impl Net {
     /// for the new driver on the endpoint root keeps; it is waiting, so the
     /// gap in service is one `cycle`'s start.
     fn reattach(&mut self) -> Result<(), &'static str> {
-        self.vnet_lost = false;
+        // Detached stays true on every error: nothing below makes the old
+        // ring or the old bell live again, and root's answer is the cascade.
         ring::init(self.ring_region, SUBMIT, COMPLETE).map_err(|_| "could not lay out the driver ring again")?;
-        let attached = attach_vnet(self.note, self.memories)?;
-        if attached.mac != self.mac {
+        let attached = attach_vnet(self.note, self.memories, REATTACH_NS)?;
+        if !attach::may_join(self.mac, attached.mac) {
             let _ = delete(attached.bell);
             return Err("the new driver has another MAC: not joining it");
         }
+        let client = match Client::attach(self.ring_region, Wake(attached.bell), 0) {
+            Ok(client) => client,
+            Err(_) => {
+                let _ = delete(attached.bell);
+                return Err("could not join the driver ring again");
+            }
+        };
         let _ = delete(self.bell);
         self.bell = attached.bell;
-        self.ring = Client::attach(self.ring_region, Wake(attached.bell), 0).map_err(|_| "could not join the driver ring again")?;
+        self.ring = client;
         // Every TX buffer is free again, and every RX buffer goes to the device.
         self.tx_free = [u64::MAX; BUFFERS / 64];
+        self.vnet_lost = false;
         for id in 0..BUFFERS as u64 {
             self.post_rx(id)?;
         }
@@ -531,7 +548,11 @@ impl Net {
             self.link_up = attached.up;
             self.stack.link(attached.up);
         }
-        println!("net: attached to vnet again; {} sessions kept", self.sessions.iter().flatten().count());
+        println!(
+            "net: attached to vnet again; {} sessions kept, {} frames dropped while detached",
+            self.sessions.iter().flatten().count(),
+            core::mem::take(&mut self.dropped_detached)
+        );
         Ok(())
     }
 
@@ -658,18 +679,27 @@ impl Net {
                 }
             }
             OPEN => self.open(badge, &m),
-            REATTACH => {
+            REATTACH | ATTACHED => {
                 drop_caps();
-                // Only the capability `root` keeps for it, as for `STOP`.
-                if badge != REATTACH_BADGE {
-                    return status(Status::Denied);
+                let from_root = badge == REATTACH_BADGE;
+                if m.label == ATTACHED {
+                    return status(if !from_root {
+                        Status::Denied
+                    } else if self.vnet_lost || self.gone {
+                        Status::Gone
+                    } else {
+                        Status::Ok
+                    });
                 }
-                // The call is answered after the new `ATTACH` was: root's
-                // wait is the end of the gap. A driver that still answers is
-                // left alone.
-                if !self.vnet_lost && self.bell_alive() {
-                    println!("net: REATTACH while the driver's bell answers; ignored");
-                    return status(Status::Ok);
+                // The bell is only tried if there is a question left (a
+                // signal on a live bell sets a bit the driver ignores).
+                let bell_alive = from_root && !self.vnet_lost && !self.gone && self.bell_alive();
+                let plan = attach::plan(attach::Know { from_root, lost: self.vnet_lost, gone: self.gone, bell_alive });
+                if let Some(refused) = attach::status(plan) {
+                    if plan == attach::Plan::Busy {
+                        println!("net: REATTACH while the driver's bell answers; refused");
+                    }
+                    return status(refused);
                 }
                 match self.reattach() {
                     Ok(()) => status(Status::Ok),
@@ -1208,6 +1238,7 @@ impl Net {
             }
             // Detached: the frame is lost, as on a link that went away.
             if self.vnet_lost {
+                self.dropped_detached += 1;
                 continue;
             }
             let free = self

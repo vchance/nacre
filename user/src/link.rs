@@ -314,6 +314,11 @@ pub mod net {
     /// sockets, sessions, grants, lease and ARP cache, and answers when that
     /// is done (`docs/restart-w1.md`).
     pub const REATTACH: u32 = 9;
+    /// Asks, through the `REATTACH_BADGE` capability, whether the service has
+    /// a driver attached and serves: `OK` if so, `Gone` if it is detached or
+    /// the device is retired. Root asks after it starts a service, before it
+    /// counts it ready.
+    pub const ATTACHED: u32 = 10;
 
     /// A session's ring: 64 descriptors each way, three pages. The pool
     /// follows it in the same memory object.

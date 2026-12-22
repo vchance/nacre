@@ -88,6 +88,12 @@ impl Grant {
         Grant { endpoint }
     }
 
+    /// The capability's slot, for a test that sends a call the library has no
+    /// method for.
+    pub fn endpoint(&self) -> u64 {
+        self.endpoint
+    }
+
     pub fn info(&self) -> Result<Info, Error> {
         let a = call(self.endpoint, &Message::new(INFO, [0; 4]), 0, NEVER).map_err(Error::Call)?;
         status(a.label)?;

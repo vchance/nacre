@@ -901,7 +901,7 @@ def net_machine(service=False, vnet=False, rewire=False):
     (stage N4). With "restart" the root task ends `net` (or, with `vnet`, the
     driver) while the client works, and the service restarts (stage N6,
     docs/restart-n6.md)."""
-    name = (("x86-vnet-rewire-fallback" if rewire == "refuse" else "x86-vnet-rewire" if rewire else "x86-vnet-restart") if vnet else "x86-net-restart") if service == "restart" else None
+    name = (("x86-vnet-rewire-race" if rewire == "race" else "x86-vnet-rewire-fallback" if rewire == "refuse" else "x86-vnet-rewire" if rewire else "x86-vnet-restart") if vnet else "x86-net-restart") if service == "restart" else None
     machine = x86(
         name or ("x86-net-dhcp-q35" if service == "dhcp" else "x86-net-tcp-q35" if service == "tcp"
                  else "x86-net-service-q35" if service else "x86-virtio-net-q35"),
@@ -916,6 +916,8 @@ def net_machine(service=False, vnet=False, rewire=False):
         ),
         note="one virtio-net-pci NIC on slirp, confined"
              + (", the net service ended and restarted under a client" if service == "restart" and not vnet
+                else ", the driver ended twice in a row, the second time before net was told: the cascade runs"
+                if service == "restart" and rewire == "race"
                 else ", the driver ended; the rewire of net is refused on purpose, so the cascade restarts it"
                 if service == "restart" and rewire == "refuse"
                 else ", the driver ended and restarted, the net service kept (lease, session and one TCP connection)"
@@ -1219,7 +1221,8 @@ def run_net(machine, name, log, timeout):
             # The stick carries this run's seed, kills and target in its options file.
             options = f"kill-seed={machine['seed']} service-kills={machine['kills']} " \
                       f"net-kill={'vnet' if machine['vnet'] else 'net'} " \
-                      f"net-rewire={'refuse' if machine.get('rewire') == 'refuse' else 'on' if machine.get('rewire') else 'off'}\n"
+                      f"net-rewire={'refuse' if machine.get('rewire') == 'refuse' else 'on' if machine.get('rewire') else 'off'}" \
+                      f"{' net-race=on' if machine.get('rewire') == 'race' else ''}\n"
             make_stick(in_net_target(X86_KERNEL, "restart"), os.path.join(OUT, machine["name"] + "-stick.img"),
                        options=options.encode())
         text = boot_once(command, log, timeout)
@@ -1233,6 +1236,8 @@ def run_net(machine, name, log, timeout):
     service = machine.get("service", False)
     if service:
         machine["echoes"] = echoes
+        if service == "restart" and machine.get("rewire") == "race":
+            return finish_race(machine, text, got, pcap)
         if service == "restart" and machine.get("rewire") is True:
             return finish_rewire(machine, text, got, pcap)
         if service == "restart":
@@ -1573,6 +1578,7 @@ def finish_rewire(machine, text, got, pcap):
         f"netcheck: rewire test: {kills} ends of vnet, seed {machine['seed']}",
         "netcheck: before the first end: ping, UDP and TCP echo work",
         "netcheck: REATTACH through the root grant is refused",
+        "netcheck: REATTACH and ATTACHED through a derived grant are refused",
         f"netcheck: rewire churn done: {kills} ends of vnet, ",
         "netcheck: done",
         "root: netcheck ended",
@@ -1598,7 +1604,7 @@ def finish_rewire(machine, text, got, pcap):
     # One stack, one lease, one first attach; every end is one more attach, by
     # the same `net`, and no `net` was restarted.
     want(r"^net: attached to vnet, ", 1, "net: attached to vnet")
-    want(r"^net: attached to vnet again; ", kills, "net: attached to vnet again")
+    want(r"^net: attached to vnet again; \d+ sessions kept, \d+ frames dropped while detached$", kills, "net: attached to vnet again")
     want(r"^net: lease 10\.0\.2\.15/24, router 10\.0\.2\.2, dns 10\.0\.2\.3, ", 1, "net: lease")
     want(r"^netcheck: lease 10\.0\.2\.15/24 after ", 1, "netcheck: lease")
     want(r"^vnet: the stack is attached$", kills + 1, "vnet: the stack is attached")
@@ -1628,8 +1634,10 @@ def finish_rewire(machine, text, got, pcap):
     if re.search(r"(?i)iommu fault|dma fault(?!s)|unrecovered", text):
         problems.append("the kernel logged an IOMMU fault")
     notes = []
-    ignored = count(r"^net: REATTACH while the driver's bell answers; ignored$")
-    notes.append(f"{kills} ends of vnet, {count(r'^net: attached to vnet again; ')} re-attachments, {ignored} REATTACHes ignored")
+    ignored = count(r"^net: REATTACH while the driver's bell answers; refused$")
+    if ignored:
+        problems.append(f"{ignored} REATTACHes were refused as Busy: the driver's bell still answered")
+    notes.append(f"{kills} ends of vnet, {count(r'^net: attached to vnet again; ')} re-attachments")
     slow = re.findall(r"the slowest took (\d+) ms", text)
     if slow:
         notes.append(f"slowest echo across an end {max(map(int, slow))} ms")
@@ -1652,6 +1660,44 @@ def finish_rewire(machine, text, got, pcap):
         found, more = check_restart_pcap(frames, kills, rewire=True)
         problems += found
         notes += more
+    return text, problems, notes
+
+
+def finish_race(machine, text, got, pcap):
+    """The driver ends, restarts, and ends again right after its restart
+    (`net-race=on`): `net`, which waits for it, gets a `Gone` from its own
+    wait, the cascade runs, and the services come back with the client's
+    session lost (as in the cascade). Checks that the root task never
+    counts a service ready that did not attach and never starts `net`
+    against a dead driver unnoticed: every service ends up running, the
+    client finishes, no fault (docs/restart-w1.md)."""
+    kills = machine["kills"]
+    problems = expect_lines(text, [
+        f"netcheck: restart test: {kills} ends of vnet, seed {machine['seed']}",
+        "root: ended vnet again right after its restart, as the test asked",
+        "net: vnet did not take ATTACH",
+        "root: net did not attach to the new vnet; ending it, as the cascade does",
+        f"netcheck: restart churn done: {kills} restarts, ",
+        "netcheck: done",
+        "root: netcheck ended",
+        "root: net ended",
+        "vnet: stopped",
+        "root: vnet ended",
+    ])
+    for bad in ("WRONG", "panic", "device retired", "did not reset", "given up", "net did not attach to vnet",
+                "could not start the network services"):
+        if bad in text:
+            problems.append(f"saw '{bad}'")
+    faults = [int(f) for f in re.findall(r"(\d+) DMA faults", text)]
+    if any(faults):
+        problems.append(f"DMA faults counted by the drivers: {faults}")
+    notes = [f"{len(re.findall(r'^root: vnet restarted', text, re.MULTILINE))} vnet restarts, "
+             f"{len(re.findall(r'^root: net restarted', text, re.MULTILINE))} net restarts"]
+    frames = read_pcap(pcap) if os.path.exists(pcap) else None
+    if frames is None:
+        problems.append("no packet capture, or not Ethernet pcap")
+    elif any(parse_frame(f)[0] == "bad" for f in frames):
+        problems.append("a malformed frame in the capture")
     return text, problems, notes
 
 
@@ -3624,7 +3670,7 @@ def main():
 
     everything = machines()
     shells = [shell_machine(m) for m in everything if m["supported"] and m.get("variants", True)]
-    everything += shells + keyboard_machines(shells) + scale_machines() + [block_machine(), persist_machine(), crash_machine(), restart_machine(), restart_machine(stale=True), driver_restart_machine(), nvme_restart_machine(), nvme_giveup_machine()] + nvme_machines() + bench_machines() + [net_machine(), net_machine(service=True), net_machine(service="dhcp"), net_machine(service="tcp"), net_machine(service="restart"), net_machine(service="restart", vnet=True), net_machine(service="restart", vnet=True, rewire=True), net_machine(service="restart", vnet=True, rewire="refuse")]
+    everything += shells + keyboard_machines(shells) + scale_machines() + [block_machine(), persist_machine(), crash_machine(), restart_machine(), restart_machine(stale=True), driver_restart_machine(), nvme_restart_machine(), nvme_giveup_machine()] + nvme_machines() + bench_machines() + [net_machine(), net_machine(service=True), net_machine(service="dhcp"), net_machine(service="tcp"), net_machine(service="restart"), net_machine(service="restart", vnet=True), net_machine(service="restart", vnet=True, rewire=True), net_machine(service="restart", vnet=True, rewire="refuse"), net_machine(service="restart", vnet=True, rewire="race")]
     # Apple's hypervisor exists only on a Mac: those machines are macOS-only.
     everything = [m for m in everything if sys.platform == "darwin" or "hvf" not in m["command"]]
     seed = random.randrange(1 << 32) if args.seed is None else args.seed

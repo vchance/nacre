@@ -67,6 +67,26 @@ pub fn parse_rewire(text: &[u8]) -> Result<Rewire, &'static str> {
     Ok(rewire)
 }
 
+/// `net-race=on`: the root task ends the driver once more right after its
+/// first restart (before `net` is told or started), so that the driver dies
+/// while `net` waits for it. Default off. `Err` for any other value.
+pub fn parse_race(text: &[u8]) -> Result<bool, &'static str> {
+    let mut race = false;
+    for line in text.split(|&b| b == b'\n' || b == b'\r') {
+        let line = line.split(|&b| b == b'#').next().unwrap_or(&[]);
+        for word in line.split(|&b| b == b' ' || b == b'\t' || b == 0) {
+            if let Some(v) = word.strip_prefix(b"net-race=") {
+                race = match v {
+                    b"on" => true,
+                    b"off" => false,
+                    _ => return Err("net-race is not on or off"),
+                };
+            }
+        }
+    }
+    Ok(race)
+}
+
 /// The client's argument bit that says the service is to survive the end of
 /// `vnet` (see [`parse_rewire`]): the client then keeps one TCP connection
 /// and its session across every end.
@@ -116,6 +136,14 @@ mod tests {
         assert_eq!(parse_rewire(b"net-rewire=off net-rewire=on"), Ok(Rewire::On));
         assert!(parse_rewire(b"net-rewire=").is_err());
         assert!(parse_rewire(b"net-rewire=yes").is_err());
+    }
+
+    #[test]
+    fn race_is_off_unless_asked() {
+        assert_eq!(parse_race(b""), Ok(false));
+        assert_eq!(parse_race(b"net-race=on net-kill=vnet"), Ok(true));
+        assert_eq!(parse_race(b"net-race=on net-race=off"), Ok(false));
+        assert!(parse_race(b"net-race=1").is_err());
     }
 
     #[test]

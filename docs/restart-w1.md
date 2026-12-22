@@ -57,7 +57,7 @@ refers to the old driver.
   `net-rewire=off`), `restart_plan` matches on `Action::Rewire`, and on a
   refusal, a timeout or an ended `net` it calls `rewire_failed`, which gives
   the uncounted cascade restart. A successful rewire changes nothing in the
-  policy: `net` stays at its instance (host test
+  policy (root does not call `started` or `ready` for `net` after one): `net` stays at its instance (host test
   `net_keeps_its_instance_across_rewires_and_the_fallback_is_the_next_number`).
 
 ## Test harness
@@ -128,3 +128,41 @@ link value is reported again, and the contrary case; `grant.rs`
    (30 s, N6 item 5), poison frames, real hardware (QEMU virtio-net only), a
    run of `x86-vnet-rewire` in CI's matrix list (local lines only, as for N6),
    the aarch64 kernels (no network there).
+
+## Review follow-ups (Opus review of 40d5fed)
+
+* **A queued `ATTACH` could end the next driver.** `vnet`'s hand-over took the
+  first call on its endpoint and ended on anything but `CONFIG`. It now
+  refuses any other call (`BAD`, its capabilities deleted, one log line
+  `vnet: refused a call before the hand-over`) and keeps waiting for `CONFIG` until
+  its deadline.
+* **A lost death.** `wait_events` now takes what is pending (without blocking)
+  before it decides, also at the deadline, so a `VNET_ENDED` that arrived while
+  root was busy is not lost to a start of `net` against a dead driver.
+* **Ready only when attached.** After every start of `net`, root asks (`ATTACHED`,
+  root's badge only; answered once `net` serves, `Gone` while detached or retired)
+  before it counts `net` ready or keeps it. A `net` that does not say so in 10 s is
+  ended; if the driver ended meanwhile the main loop handles that death and
+  restarts both. So a `net` root holds is always one that attached: a death of the
+  driver finds it either attached (rewired) or already gone. Matrix line
+  `x86-vnet-rewire-race` (`net-race=on`, test only): root ends the driver once more
+  right after its first restart; `net`'s own `ATTACH` wait (8 s) ends in `Gone`
+  before root's 15 s, the cascade runs, the driver's second death is handled, the
+  services come back.
+* **Decisions as a pure module** (`nacre_net::attach`, host-tested): only root's
+  badge may ask (`Denied` otherwise, also for a grant derived below the root grant,
+  which `netcheck` now checks); a retired device (`gone`) answers `Gone`, so the
+  cascade runs; a driver whose bell still answers while `net` is not detached
+  answers `Full` (Busy), which root treats as a failure (no "net rewired" line); the
+  MAC of the new driver must equal the stack's.
+* **State on failure.** `reattach` clears `vnet_lost` only after the new ring is
+  joined and the MAC matched; every earlier error leaves `net` detached (and root runs
+  the cascade). The ring is laid out only once the call is decided.
+* **`net` dying on its own while root waits out the driver's backoff** is its own
+  death: root calls `policy.died(NET)` (counted), not `rewire_failed`
+  (host test `net_dying_while_the_driver_backs_off_is_its_own_counted_death`).
+* Frames dropped while detached are counted apart from `bad_frames` and printed at
+  the re-attach.
+* Not changed: a failure inside `net`'s own `MAC` check or `Client::attach` is
+  a host-tested decision and a code path, not a QEMU line (one NIC);
+  `ATTACH` failing is run by the race line.
