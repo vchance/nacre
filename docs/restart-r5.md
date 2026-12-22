@@ -67,6 +67,10 @@ supervises two services with `nacre_supervise` (`Supervisor::<2>`, new
   sends `FLUSH` before it opens the pool (skipped on a read-only device); the
   matrix requires the line `files: instance K flushed the device before it opened
   the pool`. After a crash, anything not covered by a completed `FLUSH` is unknown.
+* **`RANGE` (W0)** is answered only to `SHUTDOWN_BADGE` (root, in `fresh_range`
+  too: it uses `RANGE_BADGE`) and `RANGE_BADGE`, which root gives `store` for
+  `RANGE` alone: every other call on it is `NOT_PERMITTED`. Any other badge asking
+  `RANGE` gets `NOT_PERMITTED`.
 * **`SHUTDOWN`** keeps its badge rules; root sends it to the unbadged endpoint it
   keeps, so it reaches whichever instance is current (matrix: exactly one `nvme:
   shut down: flushed`, after the last `nvme: serving`).

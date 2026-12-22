@@ -258,6 +258,8 @@ proptest! {
                                 ready_at[j] = None;
                             }
                             Action::GiveUp(_) => { given[j] = true; }
+                            // Covered by `rewire_invariants`.
+                            Action::Rewire { .. } => {}
                         }
                     }
                     // A cascade only touches dependants of i.
@@ -457,4 +459,355 @@ fn a_missing_report_sets_the_latch_and_unreleased_badges_are_retried() {
     assert_eq!(pending.len(), Pending::MOST);
     pending.clear();
     assert!(pending.is_empty());
+}
+
+// ---- Rewire ----
+
+/// 0: driver. 1: depends on 0 (the rewired dependant). 2: depends on 1.
+fn rewired_chain() -> Supervisor<3> {
+    let mut s = chain();
+    s.set_rewirable(1, 0);
+    s
+}
+
+#[test]
+fn rewirable_dependant_is_rewired_not_restarted() {
+    let mut s = rewired_chain();
+    let p = s.died(0, 1000);
+    assert_eq!(p[0], Action::Restart { instance: 1, not_before_ns: 1000, counted: true });
+    assert_eq!(p[1], Action::Rewire { dependency: 0 });
+    // Its dependant keeps running too, untouched.
+    assert_eq!(p[2], Action::None);
+    assert_eq!(s.state(1), Some(State::Running { instance: 0, ready_at_ns: None }));
+    assert_eq!(s.state(2), Some(State::Running { instance: 0, ready_at_ns: None }));
+}
+
+#[test]
+fn default_edges_still_cascade() {
+    let mut s = chain();
+    let p = s.died(0, 1000);
+    assert_eq!(p[1], Action::Restart { instance: 1, not_before_ns: 1000, counted: false });
+    assert_eq!(p[2], Action::Restart { instance: 1, not_before_ns: 1000, counted: false });
+}
+
+#[test]
+fn rewire_is_only_for_declared_edges() {
+    let mut s = chain();
+    // 2 does not depend on 0, and nothing depends on itself.
+    s.set_rewirable(2, 0);
+    s.set_rewirable(1, 1);
+    s.set_rewirable(9, 0);
+    let p = s.died(0, 1000);
+    assert!(matches!(p[1], Action::Restart { counted: false, .. }));
+    assert!(matches!(p[2], Action::Restart { counted: false, .. }));
+}
+
+#[test]
+fn rewires_do_not_count_against_the_dependant() {
+    let mut s = rewired_chain();
+    for k in 0..4u64 {
+        let p = s.died(0, k * 10 * MS);
+        assert_eq!(p[1], Action::Rewire { dependency: 0 });
+        s.started(0);
+        s.ready(0, k * 10 * MS);
+    }
+    // The dependant's own death still has its whole allowance and no backoff.
+    let p = s.died(1, 500 * MS);
+    assert_eq!(p[1], Action::Restart { instance: 1, not_before_ns: 500 * MS, counted: true });
+}
+
+#[test]
+fn a_dependant_not_running_is_not_rewired() {
+    let mut s = rewired_chain();
+    s.died(1, 0);
+    // 1 (and 2 with it) is backing off: nothing to rewire.
+    let p = s.died(0, 1);
+    assert!(matches!(p[0], Action::Restart { .. }));
+    assert_eq!(p[1], Action::None);
+    assert_eq!(p[2], Action::None);
+}
+
+#[test]
+fn refused_rewire_falls_back_to_the_cascade() {
+    let mut s = rewired_chain();
+    s.died(0, 1000);
+    s.started(0);
+    let p = s.rewire_failed(1, 2000);
+    assert_eq!(p[0], Action::None);
+    assert_eq!(p[1], Action::Restart { instance: 1, not_before_ns: 2000, counted: false });
+    assert_eq!(p[2], Action::Restart { instance: 1, not_before_ns: 2000, counted: false });
+    // Once: a second call finds it backing off.
+    assert_eq!(s.rewire_failed(1, 2001), [Action::None; 3]);
+    // Not counted: the dependant's own next death starts without backoff.
+    s.started(1);
+    s.started(2);
+    assert_eq!(s.died(1, 3000)[1], Action::Restart { instance: 2, not_before_ns: 3000, counted: true });
+}
+
+#[test]
+fn drivers_give_up_ends_the_dependant() {
+    let mut s = rewired_chain();
+    for k in 0..5 {
+        s.died(0, k);
+        s.started(0);
+    }
+    let p = s.died(0, 5);
+    assert_eq!(p[0], Action::GiveUp(GiveUpReason::Limit));
+    assert_eq!(p[1], Action::GiveUp(GiveUpReason::Dependency));
+    assert_eq!(p[2], Action::GiveUp(GiveUpReason::Dependency));
+    assert_eq!(s.state(1), Some(State::GivenUp));
+    assert_eq!(s.rewire_failed(1, 6), [Action::None; 3]);
+}
+
+#[test]
+fn a_dependant_with_another_cascaded_dependency_restarts() {
+    // 2 depends on 0 (rewirable) and on 1, which depends on 0 (cascade): 1
+    // restarts, so 2 cannot only be rewired to 0.
+    let mut s = Supervisor::new([
+        Spec { max_instance: 100, depends_on: 0 },
+        Spec { max_instance: 100, depends_on: 1 },
+        Spec { max_instance: 100, depends_on: 0b11 },
+    ])
+    .unwrap();
+    s.set_rewirable(2, 0);
+    let p = s.died(0, 10);
+    assert!(matches!(p[1], Action::Restart { counted: false, .. }));
+    assert!(matches!(p[2], Action::Restart { counted: false, .. }));
+}
+
+// ---- Rewire: cycles, several dependencies, outstanding rewires ----
+
+#[test]
+fn a_dependency_cycle_behind_the_dead_service_restarts_as_before() {
+    // 1 and 2 depend on each other; 1 also on 0. Master restarted both.
+    let mut s = Supervisor::new([
+        Spec { max_instance: 100, depends_on: 0 },
+        Spec { max_instance: 100, depends_on: 0b101 },
+        Spec { max_instance: 100, depends_on: 0b010 },
+    ])
+    .unwrap();
+    let p = s.died(0, 5);
+    assert!(matches!(p[0], Action::Restart { counted: true, .. }));
+    assert!(matches!(p[1], Action::Restart { counted: false, .. }));
+    assert!(matches!(p[2], Action::Restart { counted: false, .. }));
+    // A cycle that does not touch 0 at all is not in 0's set.
+    let mut s = Supervisor::new([
+        Spec { max_instance: 100, depends_on: 0 },
+        Spec { max_instance: 100, depends_on: 0b100 },
+        Spec { max_instance: 100, depends_on: 0b010 },
+    ])
+    .unwrap();
+    assert_eq!(s.died(0, 5)[1..], [Action::None; 2]);
+}
+
+#[test]
+fn two_restarted_dependencies_restart_the_dependant() {
+    // 1 depends on 0; 2 depends on 0 and 1, both edges rewirable.
+    let mut s = Supervisor::new([
+        Spec { max_instance: 100, depends_on: 0 },
+        Spec { max_instance: 100, depends_on: 0b001 },
+        Spec { max_instance: 100, depends_on: 0b011 },
+    ])
+    .unwrap();
+    s.set_rewirable(1, 0);
+    s.set_rewirable(2, 0);
+    s.set_rewirable(2, 1);
+    let p = s.died(0, 5);
+    assert_eq!(p[1], Action::Rewire { dependency: 0 });
+    // 1 is rewired, not restarted: 2 has one restarted dependency, 0.
+    assert_eq!(p[2], Action::Rewire { dependency: 0 });
+    // With 1's edge a normal one, 1 restarts, and 2 has two: it restarts.
+    let mut s = Supervisor::new([
+        Spec { max_instance: 100, depends_on: 0 },
+        Spec { max_instance: 100, depends_on: 0b001 },
+        Spec { max_instance: 100, depends_on: 0b011 },
+    ])
+    .unwrap();
+    s.set_rewirable(2, 0);
+    s.set_rewirable(2, 1);
+    let p = s.died(0, 5);
+    assert!(matches!(p[1], Action::Restart { counted: false, .. }));
+    assert!(matches!(p[2], Action::Restart { counted: false, .. }));
+}
+
+#[test]
+fn rewire_failed_needs_an_outstanding_rewire() {
+    let mut s = rewired_chain();
+    // Nothing outstanding yet.
+    assert_eq!(s.rewire_failed(1, 1), [Action::None; 3]);
+    s.died(0, 10);
+    s.started(0);
+    // Settled: a late timeout does nothing.
+    s.rewired(1);
+    assert_eq!(s.rewire_failed(1, 20), [Action::None; 3]);
+    assert_eq!(s.state(1), Some(State::Running { instance: 0, ready_at_ns: None }));
+    // Outstanding, then the dependant dies of its own and restarts: stale.
+    s.started(0);
+    let p = s.died(0, 30);
+    assert_eq!(p[1], Action::Rewire { dependency: 0 });
+    s.started(0);
+    let p = s.died(1, 40);
+    assert!(matches!(p[1], Action::Restart { counted: true, .. }));
+    assert_eq!(s.rewire_failed(1, 41), [Action::None; 3]);
+    s.started(1);
+    s.started(2);
+    assert_eq!(s.rewire_failed(1, 42), [Action::None; 3]);
+    // An unknown service is nothing.
+    assert_eq!(s.rewire_failed(9, 0), [Action::None; 3]);
+    s.rewired(9);
+}
+
+#[test]
+fn a_second_death_supersedes_an_outstanding_rewire() {
+    let mut s = rewired_chain();
+    assert_eq!(s.died(0, 10)[1], Action::Rewire { dependency: 0 });
+    s.started(0);
+    // The dependency dies again before the rewire finished: told again.
+    assert_eq!(s.died(0, 20)[1], Action::Rewire { dependency: 0 });
+    s.started(0);
+    // One report settles it; a second failure report is stale.
+    s.rewired(1);
+    assert_eq!(s.rewire_failed(1, 30), [Action::None; 3]);
+    // Or, instead, one failure restarts it once.
+    assert_eq!(s.died(0, 40)[1], Action::Rewire { dependency: 0 });
+    s.started(0);
+    let p = s.rewire_failed(1, 50);
+    assert!(matches!(p[1], Action::Restart { counted: false, .. }));
+    assert_eq!(s.rewire_failed(1, 51), [Action::None; 3]);
+}
+
+#[test]
+fn a_cascade_restart_voids_an_outstanding_rewire() {
+    // 1 is rewirable to 0 and plain to 2's... use 2 -> 1 plain, 1 -> 0 rewire.
+    let mut s = rewired_chain();
+    assert_eq!(s.died(0, 10)[1], Action::Rewire { dependency: 0 });
+    s.started(0);
+    // 1 is told to rewire; now 1 dies of its own: restarted, rewire void.
+    assert!(matches!(s.died(1, 11)[1], Action::Restart { counted: true, .. }));
+    s.started(1);
+    s.started(2);
+    assert_eq!(s.rewire_failed(1, 12), [Action::None; 3]);
+}
+
+/// A model of what the caller was told, to check the plans against.
+#[derive(Clone, Debug)]
+enum Rw {
+    Die(usize),
+    Start(usize),
+    Rewired(usize),
+    Failed(usize),
+}
+
+fn rw_ev() -> impl Strategy<Value = Rw> {
+    prop_oneof![
+        3 => (0usize..4).prop_map(Rw::Die),
+        3 => (0usize..4).prop_map(Rw::Start),
+        2 => (0usize..4).prop_map(Rw::Rewired),
+        2 => (0usize..4).prop_map(Rw::Failed),
+    ]
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(1024))]
+
+    #[test]
+    fn rewire_invariants(
+        d in deps(),
+        masks in proptest::array::uniform4(0u32..16),
+        evs in proptest::collection::vec(rw_ev(), 0..120),
+    ) {
+        let sp = specs(d, [30, 30, 30, 30]);
+        let mut s = Supervisor::new(sp).unwrap();
+        for (j, m) in masks.iter().enumerate() {
+            for k in 0..4 { if m & (1 << k) != 0 { s.set_rewirable(j, k); } }
+        }
+        // Dependency bits as the supervisor sees them (own bit ignored).
+        let dep = |j: usize| sp[j].depends_on & 0b1111 & !(1u32 << j);
+        let mut pending = [false; 4];
+        let mut now = 0u64;
+        for e in evs {
+            now += 1;
+            let before = [s.state(0).unwrap(), s.state(1).unwrap(), s.state(2).unwrap(), s.state(3).unwrap()];
+            let running = |j: usize| matches!(before[j], State::Running { .. });
+            let (plan, source) = match e {
+                Rw::Start(i) => { s.started(i); continue; }
+                Rw::Rewired(i) => { s.rewired(i); pending[i] = false; continue; }
+                Rw::Die(i) => {
+                    if !running(i) { prop_assert_eq!(s.died(i, now), [Action::None; 4]); continue; }
+                    (s.died(i, now), i)
+                }
+                Rw::Failed(i) => {
+                    let plan = s.rewire_failed(i, now);
+                    if !pending[i] {
+                        // Only after a Rewire that is still outstanding.
+                        prop_assert_eq!(plan, [Action::None; 4]);
+                        continue;
+                    }
+                    pending[i] = false;
+                    match plan[i] {
+                        Action::Restart { counted, not_before_ns, .. } => {
+                            prop_assert!(!counted);
+                            prop_assert_eq!(not_before_ns, now);
+                        }
+                        Action::GiveUp(GiveUpReason::InstanceSpace) => {}
+                        other => prop_assert!(false, "{other:?}"),
+                    }
+                    (plan, i)
+                }
+            };
+            // The service acted on is no longer awaiting a rewire.
+            pending[source] = false;
+            // Transitive dependants of the source.
+            let mut set = 1u32 << source;
+            loop {
+                let mut g = set;
+                for k in 0..4 { if dep(k) & set != 0 { g |= 1 << k; } }
+                if g == set { break; }
+                set = g;
+            }
+            let restarted = |k: usize| matches!(plan[k], Action::Restart { .. } | Action::GiveUp(_));
+            // Restarting, or not running and so as good as restarting for what
+            // depends on it.
+            let hit = |k: usize| k == source || restarted(k) || (set & (1 << k) != 0 && !matches!(before[k], State::Running { .. }));
+            for j in 0..4 {
+                if j == source { continue; }
+                match plan[j] {
+                    Action::None => {
+                        if set & (1 << j) != 0 && running(j) {
+                            // Left alone: nothing it depends on restarted.
+                            prop_assert!((0..4).all(|k| dep(j) & (1 << k) == 0 || !hit(k)));
+                            prop_assert_eq!(s.state(j), Some(before[j]));
+                        }
+                    }
+                    Action::Rewire { dependency } => {
+                        prop_assert!(running(j) && set & (1 << j) != 0);
+                        // One restarted dependency, a rewirable edge to it.
+                        prop_assert!(dep(j) & (1 << dependency) != 0);
+                        prop_assert!(masks[j] & (1 << dependency) != 0);
+                        prop_assert!(hit(dependency));
+                        prop_assert_eq!((0..4).filter(|&k| dep(j) & (1 << k) != 0 && hit(k)).count(), 1);
+                        // Its process is untouched, and it awaits the report.
+                        prop_assert_eq!(s.state(j), Some(before[j]));
+                        pending[j] = true;
+                    }
+                    Action::Restart { counted, .. } => {
+                        prop_assert!(!counted && running(j) && set & (1 << j) != 0);
+                        pending[j] = false;
+                    }
+                    Action::GiveUp(_) => { pending[j] = false; }
+                }
+            }
+            // A rewired dependant's dependants are untouched unless another
+            // dependency of theirs restarted (or they sit in a cycle with
+            // something that did, or behind one that was not running).
+            for m in 0..4 {
+                if m == source || !matches!(plan[m], Action::Restart { .. }) { continue; }
+                let has_restarted_dep = (0..4).any(|k| dep(m) & (1 << k) != 0 && restarted(k));
+                let behind_idle = (0..4).any(|k| dep(m) & (1 << k) != 0 && !matches!(before[k], State::Running { .. }) && set & (1 << k) != 0);
+                // In a cycle: some member of the set it depends on is also restarted/undecided.
+                let in_cycle = (0..4).any(|k| dep(m) & (1 << k) != 0 && set & (1 << k) != 0 && dep(k) & set != 0 && restarted(k));
+                prop_assert!(has_restarted_dep || behind_idle || in_cycle, "m={m} plan={plan:?}");
+            }
+        }
+    }
 }

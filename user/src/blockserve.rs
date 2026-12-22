@@ -141,6 +141,13 @@ pub fn serve(
             continue;
         }
         let asked = incoming.message.label;
+        // The storage manager's range badge makes `RANGE` and nothing else.
+        if !nacre_blk::badge_allows(incoming.badge, asked) {
+            drop_slot(brought);
+            drop_slot(incoming.message.slots[1]);
+            finish(answer_slot, answer::NOT_PERMITTED, [0; 4], None);
+            continue;
+        }
         // The session's own client opens again (it replaced its own, say after
         // a restart of itself that kept its badge). Another badge does not
         // take a live session: it is answered `FULL` and the session stays.
@@ -159,12 +166,18 @@ pub fn serve(
         }
         if asked == op::RANGE {
             drop_slot(brought);
+            drop_slot(incoming.message.slots[1]);
+            if !nacre_blk::range_allowed(incoming.badge) {
+                finish(answer_slot, answer::NOT_PERMITTED, [0; 4], None);
+                continue;
+            }
             let (label, words, grant) = grant_range(&roots, incoming.message.words);
             finish(answer_slot, label, words, grant);
             continue;
         }
         if asked == op::RELEASE {
             drop_slot(brought);
+            drop_slot(incoming.message.slots[1]);
             if incoming.badge != SHUTDOWN_BADGE {
                 finish(answer_slot, answer::INVALID, [0; 4], None);
                 continue;
@@ -179,6 +192,7 @@ pub fn serve(
         }
         if asked == op::SHUTDOWN {
             drop_slot(brought);
+            drop_slot(incoming.message.slots[1]);
             if incoming.badge != SHUTDOWN_BADGE {
                 finish(answer_slot, answer::INVALID, [0; 4], None);
                 continue;

@@ -5,3 +5,4 @@
 # It is recommended to check this file in to source control so that
 # everyone who runs the test benefits from these saved cases.
 cc fef7ed2c18ab0d6e07bc9825e419ea31b7337ea165d00c6b37a87073f74ad000 # shrinks to d = [8, 0, 0, 0], max = [2, 1, 1, 1], evs = [(0, Die(0)), (0, Start(0)), (0, Ready(0)), (59999986883, Start(0)), (0, Start(0)), (13117, Die(0))]
+cc 09e710a07d3c96a44bf1d25de1f365522b16315b487d40be7108c1c2cb278a64 # shrinks to d = [0, 8, 2, 0], masks = [0, 0, 10, 0], evs = [Die(1), Die(0), Die(3)]

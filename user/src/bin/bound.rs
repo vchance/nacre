@@ -122,7 +122,12 @@ fn no_shutdown() -> Result<(), &'static str> {
     if asked.label != answer::INVALID {
         return Err("a client's shutdown was not refused");
     }
-    println!("bound: a client could not derive the shutdown badge, and its shutdown was refused");
+    // Nor can it mint itself a range: that is the supervisor's call.
+    let range = call(DRIVER, &Message::new(op::RANGE, [0, 1, 0, 0]), 1, deadline()).map_err(|_| "range call failed")?;
+    if range.label != answer::NOT_PERMITTED || range.slots[0] != NO_SLOT {
+        return Err("a client's range request was not refused");
+    }
+    println!("bound: a client could not derive the shutdown badge, its shutdown was refused, and so was its range request");
     Ok(())
 }
 
