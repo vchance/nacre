@@ -23,6 +23,7 @@ pub mod recover;
 pub mod reserve;
 pub mod slots;
 pub mod spawn;
+pub mod storetime;
 pub mod sync;
 pub mod terminal;
 pub mod time;

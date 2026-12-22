@@ -1044,10 +1044,13 @@ fn virtio_steps(boot: &Boot, asked: &mut Option<u64>) -> Result<(), &'static str
         give(data_cap, 2, SEND | GRANT, 0),
     ];
     let files = start_files(boot, wiring::ROLE_DISK_SERVICE as u64, &service).ok_or("the file service did not start")?;
+    // The `storage-bench` kernel's marker: the client on the data partition
+    // is the bench, not the boot counter (`docs/storage-bench.md`).
+    let bench = !boot.image("sbench").is_empty();
     let note = start(
         boot,
         "files",
-        wiring::ROLE_NOTE as u64,
+        if bench { wiring::ROLE_BENCH } else { wiring::ROLE_NOTE } as u64,
         &[give(grants, wiring::SERVICE, SEND | GRANT, FILES_GRANT)],
         PAGES,
     )
@@ -1058,6 +1061,14 @@ fn virtio_steps(boot: &Boot, asked: &mut Option<u64>) -> Result<(), &'static str
     // A pool the size of a laptop's partition takes the client longer than a
     // test's, in an emulator most of all.
     wait_ended_for(note, "the data partition client did not end", 10 * VIRTIO_PATIENCE)?;
+    // The bench's client holds a buffer and a heap: given back now, for the
+    // second start of the file service (the other client is small).
+    let note = if bench {
+        delete(note).map_err(|_| "could not release the bench client")?;
+        None
+    } else {
+        Some(note)
+    };
     domain_end(files).map_err(|_| "the file service did not end")?;
     wait_ended(files, "the file service did not end")?;
     // Both ranges, while the storage manager is still the driver's client.
@@ -1107,7 +1118,7 @@ fn virtio_steps(boot: &Boot, asked: &mut Option<u64>) -> Result<(), &'static str
         let reread = start(
             boot,
             "files",
-            wiring::ROLE_REREAD as u64,
+            if bench { wiring::ROLE_BENCH_REOPEN } else { wiring::ROLE_REREAD } as u64,
             &[give(grants, wiring::SERVICE, SEND | GRANT, FILES_GRANT)],
             PAGES,
         )
@@ -1126,9 +1137,10 @@ fn virtio_steps(boot: &Boot, asked: &mut Option<u64>) -> Result<(), &'static str
         domain_end(block).map_err(|_| "virtio-blk did not end")?;
     }
     wait_ended(block, "virtio-blk did not end")?;
-    for held in [note, files, store, block, bound, driver_ep, client_ep, files_ep, esp_cap, data_cap, grants, bound_cap, ready, go]
+    for held in [files, store, block, bound, driver_ep, client_ep, files_ep, esp_cap, data_cap, grants, bound_cap, ready, go]
         .into_iter()
         .chain(esp)
+        .chain(note)
         .chain(again.into_iter().flatten())
     {
         delete(held).map_err(|_| "virtio-blk could not delete")?;
