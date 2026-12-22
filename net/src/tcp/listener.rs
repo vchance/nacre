@@ -126,6 +126,16 @@ impl<'a> Listener<'a> {
         self.mss = mss.max(64);
     }
 
+    /// Completed handshakes waiting for `accept`.
+    pub fn ready(&self) -> usize {
+        self.slots.iter().filter(|s| s.used && s.state == SlotState::Ready).count()
+    }
+
+    /// Ends the listener and gives back the backlog slice it was lent.
+    pub fn into_slots(self) -> &'a mut [SynSlot] {
+        self.slots
+    }
+
     /// Slots in use (half-open and waiting for accept).
     pub fn in_use(&self) -> usize {
         self.slots.iter().filter(|s| s.used).count()

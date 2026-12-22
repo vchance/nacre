@@ -204,6 +204,11 @@ pub struct Socket<'a> {
 
     challenge_window_start: u64,
     challenge_count: u16,
+    /// Challenge ACKs sent in all, and refused for the caller's gate.
+    challenges_sent: u32,
+    challenges_gated: u32,
+    /// The caller's gate on challenge ACKs (a stack-wide backstop).
+    challenge_gate: bool,
     oow_window_start: u64,
     oow_count: u16,
 
@@ -272,6 +277,9 @@ impl<'a> Socket<'a> {
             keepalive_probe: false,
             challenge_window_start: 0,
             challenge_count: 0,
+            challenges_sent: 0,
+            challenges_gated: 0,
+            challenge_gate: true,
             oow_window_start: 0,
             oow_count: 0,
             error: None,
@@ -458,6 +466,32 @@ impl<'a> Socket<'a> {
         }
     }
 
+    /// Challenge ACKs this socket has queued, in all (wraps). A caller that
+    /// keeps a stack-wide backstop reads it before and after `process`.
+    pub fn challenges_sent(&self) -> u32 {
+        self.challenges_sent
+    }
+
+    /// Challenge ACKs not queued because the gate was shut, in all (wraps).
+    pub fn challenges_gated(&self) -> u32 {
+        self.challenges_gated
+    }
+
+    /// Shuts or opens the caller's gate on challenge ACKs (default open).
+    /// While shut, a segment that would be answered with a challenge ACK is
+    /// dropped silently; the per-socket limit applies as before when open.
+    pub fn set_challenge_gate(&mut self, open: bool) {
+        self.challenge_gate = open;
+    }
+
+    /// Drops the connection at once and sends nothing: no reset, whatever the
+    /// state. For a caller whose own state is gone (its address, its grant).
+    pub fn kill(&mut self) {
+        self.pending_rst = None;
+        self.tx.clear();
+        self.close_now();
+    }
+
     /// Drops the connection: a reset is sent if the peer knows of it.
     pub fn abort(&mut self) {
         match self.state {
@@ -586,12 +620,17 @@ impl<'a> Socket<'a> {
     }
 
     fn challenge(&mut self, now: u64) {
+        if !self.challenge_gate {
+            self.challenges_gated = self.challenges_gated.wrapping_add(1);
+            return;
+        }
         if now.saturating_sub(self.challenge_window_start) >= 1000 {
             self.challenge_window_start = now;
             self.challenge_count = 0;
         }
         if self.challenge_count < CHALLENGE_PER_SECOND {
             self.challenge_count += 1;
+            self.challenges_sent = self.challenges_sent.wrapping_add(1);
             self.ack_now = true;
         }
     }
