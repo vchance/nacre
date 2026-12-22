@@ -1294,6 +1294,9 @@ def finish_service(machine, text, got, pcap):
     for bad in ("WRONG", "panic"):
         if bad in text:
             problems.append(f"saw '{bad}'")
+    # A crash in `net` or `vnet` is not to be absorbed by the supervisor here.
+    if re.search(r"^root: (net|vnet) (restarted|given up)|^root: could not start the network", text, re.MULTILINE):
+        problems.append("a network service was restarted or given up in a run that kills nothing")
     frames = read_pcap(pcap) if os.path.exists(pcap) else None
     notes = []
     if frames is None:
@@ -1305,6 +1308,27 @@ def finish_service(machine, text, got, pcap):
         if dhcp:
             notes.append(machine.get("dns_report", ""))
     return text, problems, notes
+
+
+def dhcp_type(data):
+    """The DHCP message type (option 53) of a BOOTP payload, or None: the
+    options start after the 236-byte header and the magic cookie."""
+    if len(data) < 241 or data[236:240] != b"\x63\x82\x53\x63":
+        return None
+    at = 240
+    while at < len(data):
+        code = data[at]
+        if code == 255:
+            return None
+        if code == 0:
+            at += 1
+            continue
+        if at + 1 >= len(data) or at + 2 + data[at + 1] > len(data):
+            return None
+        if code == 53 and data[at + 1] == 1:
+            return data[at + 2]
+        at += 2 + data[at + 1]
+    return None
 
 
 def check_restart_pcap(frames, kills):
@@ -1328,7 +1352,7 @@ def check_restart_pcap(frames, kills):
             problems.append(f"pcap frame {n}: {info}")
             continue
         if frame[6:12] == slirp:
-            if kind == "udp" and (info["sport"], info["dport"]) == (67, 68) and b"\x35\x01\x05" in info["data"]:
+            if kind == "udp" and (info["sport"], info["dport"]) == (67, 68) and dhcp_type(info["data"]) == 5:
                 # The server's ACK: the lease exchange is over.
                 acks += 1
                 in_exchange = False
@@ -1338,18 +1362,7 @@ def check_restart_pcap(frames, kills):
         what = None
         if kind == "udp" and info["src"] == bytes(4) and info["dst"] == bytes([255] * 4) \
                 and (info["sport"], info["dport"]) == (68, 67) and frame[:6] == b"\xff" * 6:
-            data = info["data"]
-            # The message type is option 53 after the magic cookie.
-            at = data.find(b"\x63\x82\x53\x63", 236 - 4) + 4 if len(data) > 240 else -1
-            kind_of = None
-            while at > 3 and at + 2 < len(data) and data[at] != 255:
-                if data[at] == 0:
-                    at += 1
-                    continue
-                if data[at] == 53 and data[at + 1] == 1:
-                    kind_of = data[at + 2]
-                    break
-                at += 2 + data[at + 1]
+            kind_of = dhcp_type(info["data"])
             if kind_of == 1:
                 discovers += 1
                 in_exchange = True
@@ -1363,7 +1376,9 @@ def check_restart_pcap(frames, kills):
             else:
                 problems.append(f"pcap frame {n}: {kind} left between a DISCOVER and the end of the lease exchange")
                 continue
-        elif kind == "arp" and info["sha"] == ours and info["spa"] == guest:
+        elif kind == "arp" and info["sha"] == ours and info["spa"] == guest and info["tpa"] == gateway \
+                and info["op"] in (1, 2):
+            # Who has the gateway; or an answer about ourselves, to it.
             what = "arp"
         elif kind == "icmp" and info["src"] == guest and info["dst"] == gateway and info["type"] == 8:
             what = "icmp"
@@ -1384,13 +1399,15 @@ def check_restart_pcap(frames, kills):
             what = "ipv6"
         if what is None:
             problems.append(f"pcap frame {n}: our MAC sent something nothing here sends ({kind} {info})")
-    if discovers < kills + 1:
+    if discovers != kills + 1:
         problems.append(f"pcap: {discovers} DHCP DISCOVERs, wanted one for each of {kills + 1} instances")
-    if acks < kills + 1:
+    if requests != kills + 1:
+        problems.append(f"pcap: {requests} DHCP REQUESTs, wanted {kills + 1}")
+    if acks != kills + 1:
         problems.append(f"pcap: {acks} DHCP ACKs, wanted {kills + 1}")
     if rounds["icmp"] < kills + 1 or rounds["udp"] < kills + 1 or rounds["syn"] < kills + 1:
         problems.append(f"pcap: {rounds}, wanted at least {kills + 1} of each")
-    notes.append(f"{discovers} DISCOVERs, {acks} ACKs, {rounds['icmp']} pings, {rounds['udp']} datagrams, "
+    notes.append(f"{discovers} DISCOVERs, {requests} REQUESTs, {acks} ACKs, {rounds['icmp']} pings, {rounds['udp']} datagrams, "
                  f"{rounds['syn']} TCP connections, {rsts} RSTs from the guest")
     return problems, notes
 
@@ -1446,13 +1463,24 @@ def finish_restart(machine, text, got, pcap):
         want(r"^vnet: device status at the hand-over was ", 1, "vnet: device status at the hand-over")
         if count(r"^vnet: the stack's memory is gone; device reset$") < kills + 1:
             problems.append("vnet did not see every stack's memory go")
-    for bad in ("WRONG", "panic", "device retired", "given up", "did not reset", "did not take"):
+    for bad in ("WRONG", "panic", "device retired", "given up", "did not reset", "did not take", "refused a call"):
         if bad in text:
             problems.append(f"saw '{bad}'")
+    # The message interrupt is made once and bound again each round: no round
+    # falls back to polling, and each driver instance says it once per round.
+    if "polling every millisecond" in text:
+        problems.append("a round fell back to polling: the message interrupt was not kept")
+    want(r"^vnet: the RX interrupt is the device's message$", kills + 1, "vnet: the RX interrupt is the device's message")
+    # Quiet NIC: a new driver finds the device with DRIVER_OK (0x4) cleared, as bus
+    # mastering went off when the old space went; and nothing faulted.
+    left = re.findall(r"^vnet: device status at the hand-over was (0x[0-9a-f]+); reset$", text, re.MULTILINE)
+    for i, status in enumerate(left[1:], 1):
+        if int(status, 16) & 0x4:
+            problems.append(f"driver {i} found the NIC still running (status {status}) at the hand-over")
     faults = [int(f) for f in re.findall(r"(\d+) DMA faults", text)]
     notes = []
     if any(faults):
-        notes.append(f"DMA faults counted by the drivers: {faults}")
+        problems.append(f"DMA faults counted by the drivers: {faults}")
     landed = len(re.findall(r"one of them unanswered", text))
     notes.append(f"{landed} of {kills} ends landed among a request")
     served = sum(1 for data, peer in got if data == NET_SERVICE_PAYLOAD and peer[0] == "127.0.0.1")

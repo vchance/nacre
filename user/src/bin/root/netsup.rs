@@ -83,6 +83,9 @@ struct Held {
     vnet: Option<Vnet>,
     net: Option<Net>,
     client: Option<u64>,
+    /// The services were given up on: the endpoints and the device are
+    /// already closed.
+    closed: bool,
 }
 
 const VNET: usize = 0;
@@ -144,6 +147,24 @@ fn start_net(boot: &Boot, held: &Held, dhcp: bool, instance: u32) -> Option<Net>
     Some(running)
 }
 
+/// Waits until `deadline` on the events, keeping every bit that comes in
+/// `pending` (the main loop handles them next). Returns early, `false`, if
+/// `vnet` has ended meanwhile: whatever is being started depends on it.
+fn wait_events(events: u64, deadline: u64, pending: &mut u64, vnet: Option<u64>) -> bool {
+    loop {
+        if *pending & ev::VNET_ENDED != 0 && vnet.is_some_and(|d| domain_info(d).is_ok_and(|i| i.state == abi::domain::state::ENDED)) {
+            return false;
+        }
+        if clock() >= deadline {
+            return true;
+        }
+        match wait_until(events, 0, deadline) {
+            Ok(bits) => *pending |= bits,
+            Err(_) => return true,
+        }
+    }
+}
+
 /// Ends a domain that may be running and waits (bounded) for the end.
 fn end_and_wait(domain: u64) {
     let _ = domain_end(domain);
@@ -198,7 +219,7 @@ pub fn run(boot: &Boot, hw: Hardware) -> Result<(), &'static str> {
         (Ok(net_ep), Ok(to_vnet)) => (net_ep, to_vnet),
         _ => return Err("could not make the service's endpoint"),
     };
-    let mut held = Held { events, net_ep, to_vnet, vnet: None, net: None, client: None };
+    let mut held = Held { events, net_ep, to_vnet, vnet: None, net: None, client: None, closed: false };
     let result = run_held(boot, &hw, &mut held);
     // Whatever happened, nothing of the services or the client stays running.
     if let Some(client) = held.client.take() {
@@ -211,7 +232,8 @@ pub fn run(boot: &Boot, hw: Hardware) -> Result<(), &'static str> {
     if let Some(vnet) = held.vnet.take() {
         end_and_reap_vnet(vnet);
     }
-    for slot in [held.events, held.net_ep, held.to_vnet, hw.service, hw.function, hw.memory] {
+    let kept: &[u64] = if held.closed { &[held.events, held.to_vnet] } else { &[held.events, held.net_ep, held.to_vnet, hw.service, hw.function, hw.memory] };
+    for &slot in kept {
         let _ = delete(slot);
     }
     result
@@ -267,19 +289,26 @@ fn run_held(boot: &Boot, hw: &Hardware, held: &mut Held) -> Result<(), &'static 
     let seed = options.map_or(0, |o| o.seed);
     let (mut restarts, mut kill_number, mut given_up) = (0u32, 0u32, false);
     let mut wait_failed = false;
+    // Events that came in while the root task waited for something else (a
+    // kill's delay, a backoff): handled before it waits again.
+    let mut pending = 0u64;
     loop {
-        let bits = match wait_until(events, 0, give_up) {
-            Ok(bits) => bits,
-            Err(_) => {
-                wait_failed = true;
-                break;
+        let bits = if pending != 0 {
+            core::mem::take(&mut pending)
+        } else {
+            match wait_until(events, 0, give_up) {
+                Ok(bits) => bits,
+                Err(_) => {
+                    wait_failed = true;
+                    break;
+                }
             }
         };
         if bits & ev::KILL != 0 {
             // Not at once: the client works meanwhile, so that where the end
             // lands among its requests differs from kill to kill.
             kill_number += 1;
-            sleep_until(clock().saturating_add(kills::delay_us(seed, kill_number) * 1000));
+            wait_events(events, clock().saturating_add(kills::delay_us(seed, kill_number) * 1000), &mut pending, None);
             match target {
                 Target::Net => {
                     if let Some(net) = &held.net {
@@ -310,9 +339,12 @@ fn run_held(boot: &Boot, hw: &Hardware, held: &mut Held) -> Result<(), &'static 
             let how = domain_info(dead.domain).map(|info| info.how).unwrap_or(0);
             reap_vnet(dead);
             let plan = policy.died(VNET, clock());
-            if !restart_plan(boot, hw, held, &mut policy, plan, dhcp, &mut restarts, how) {
-                given_up = true;
-                give_up_network(hw, held);
+            match restart_plan(boot, hw, held, &mut policy, plan, dhcp, &mut restarts, how, &mut pending) {
+                Plan::Done | Plan::Interrupted => {}
+                Plan::GivenUp => {
+                    given_up = true;
+                    give_up_network(hw, held);
+                }
             }
         } else if bits & ev::NET_ENDED != 0
             && held.net.as_ref().is_some_and(|n| ended(n.domain))
@@ -321,9 +353,12 @@ fn run_held(boot: &Boot, hw: &Hardware, held: &mut Held) -> Result<(), &'static 
             let how = domain_info(dead.domain).map(|info| info.how).unwrap_or(0);
             reap_net(dead);
             let plan = policy.died(NET, clock());
-            if !restart_plan(boot, hw, held, &mut policy, plan, dhcp, &mut restarts, how) {
-                given_up = true;
-                give_up_network(hw, held);
+            match restart_plan(boot, hw, held, &mut policy, plan, dhcp, &mut restarts, how, &mut pending) {
+                Plan::Done | Plan::Interrupted => {}
+                Plan::GivenUp => {
+                    given_up = true;
+                    give_up_network(hw, held);
+                }
             }
         }
         if bits & ev::CLIENT_ENDED != 0 {
@@ -368,8 +403,18 @@ fn run_held(boot: &Boot, hw: &Hardware, held: &mut Held) -> Result<(), &'static 
     Ok(())
 }
 
+/// How carrying out a plan ended.
+enum Plan {
+    Done,
+    /// `vnet` ended while `net` waited out its backoff: the main loop
+    /// handles that death (and restarts both).
+    Interrupted,
+    GivenUp,
+}
+
 /// Carries out a plan of the policy: each service it restarts, in order
-/// (`vnet` first), after its backoff. Returns `false` if it gave up.
+/// (`vnet` first), after its backoff. The backoff is waited out on the
+/// events, which are kept in `pending`: a death of `vnet` meanwhile ends it.
 #[allow(clippy::too_many_arguments)]
 fn restart_plan(
     boot: &Boot,
@@ -380,7 +425,8 @@ fn restart_plan(
     dhcp: bool,
     restarts: &mut u32,
     how: u64,
-) -> bool {
+    pending: &mut u64,
+) -> Plan {
     for id in [VNET, NET] {
         let mut action = plan[id];
         loop {
@@ -389,10 +435,16 @@ fn restart_plan(
                 Action::GiveUp(why) => {
                     let name = if id == VNET { "vnet" } else { "net" };
                     println!("root: {name} given up after {restarts} restarts ({why:?})");
-                    return false;
+                    return Plan::GivenUp;
                 }
                 Action::Restart { instance, not_before_ns, counted } => {
-                    sleep_until(not_before_ns);
+                    let vnet_running = if id == NET { held.vnet.as_ref().map(|v| v.domain) } else { None };
+                    if !wait_events(held.events, not_before_ns, pending, vnet_running) {
+                        // Not a start of `net` against a dead driver: the policy
+                        // sees it as started, so that the death of `vnet` restarts it.
+                        policy.started(id);
+                        return Plan::Interrupted;
+                    }
                     let ok = if id == VNET {
                         held.vnet = start_vnet(boot, hw, held.events);
                         held.vnet.is_some()
@@ -415,7 +467,7 @@ fn restart_plan(
                     let plan = policy.died(id, clock());
                     if plan.iter().any(|a| matches!(a, Action::GiveUp(_))) {
                         println!("root: could not start the network services again");
-                        return false;
+                        return Plan::GivenUp;
                     }
                     // A cascade the policy added is this loop's own next step.
                     action = plan[id];
@@ -423,7 +475,7 @@ fn restart_plan(
             }
         }
     }
-    true
+    Plan::Done
 }
 
 /// The services are given up on: every client's call is `GONE` (the
@@ -436,5 +488,11 @@ fn give_up_network(hw: &Hardware, held: &mut Held) {
     if let Some(vnet) = held.vnet.take() {
         end_and_reap_vnet(vnet);
     }
-    let _ = delete(hw.service);
+    // Nothing runs: close what is left. Deleting the last capability to the
+    // function turns bus mastering off and resets the device at the kernel
+    // (`docs/iommu.md` teardown table), so the NIC does not stay a bus master.
+    for slot in [hw.service, hw.function, hw.memory] {
+        let _ = delete(slot);
+    }
+    held.closed = true;
 }

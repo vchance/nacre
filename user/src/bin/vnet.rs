@@ -78,7 +78,7 @@ const ATTACH_NS: u64 = 30_000_000_000;
 const BIT_DOORBELL: u64 = 2;
 const BIT_UNMAP: u64 = 4;
 /// How long a faulted ring access waits for the unmap notice that explains it.
-const UNMAP_GRACE_NS: u64 = 200_000_000;
+const UNMAP_GRACE_NS: u64 = 1_000_000_000;
 /// What the stack's own notification is signalled with when the driver has
 /// posted completions (the badge on the cap the stack passes).
 const WAKE_ALL: u64 = 7;
@@ -217,6 +217,7 @@ fn run(argument: u64) -> Result<(), &'static str> {
         rx_layout,
         tx_layout,
         queues,
+        interrupt: core::cell::Cell::new(None),
     };
     // One round for the self-test; in service mode one for each `ATTACH`: a
     // stack that ends (its memory gone) leaves the device reset and the
@@ -254,6 +255,9 @@ struct Fixed {
     rx_layout: Virtqueue,
     tx_layout: Virtqueue,
     queues: [Placed; 2],
+    /// The message interrupt, made once (a machine has 63 message lines in
+    /// all) and bound to each round's notification.
+    interrupt: core::cell::Cell<Option<u64>>,
 }
 
 /// The capabilities one stack's `ATTACH` brought, to be deleted at the end
@@ -272,7 +276,7 @@ struct Lent {
 /// the device and from this program, and every capability the stack gave
 /// deleted.
 fn cycle(fixed: &Fixed, selftest: bool, attaches: &mut Attaches) -> Result<Next, &'static str> {
-    let Fixed { layout, bar, mark, space, rxq_map, txq_map, rx_size, tx_size, rx_layout, tx_layout, queues, common } = fixed;
+    let Fixed { layout, bar, mark, space, rxq_map, txq_map, rx_size, tx_size, rx_layout, tx_layout, queues, common, .. } = fixed;
     let (bar, mark, space, rxq_map, txq_map, rx_size, tx_size, rx_layout, tx_layout, queues) =
         (*bar, *mark, *space, *rxq_map, *txq_map, *rx_size, *tx_size, *rx_layout, *tx_layout, *queues);
     let mut regs = Mmio { window: *common };
@@ -409,7 +413,7 @@ fn cycle(fixed: &Fixed, selftest: bool, attaches: &mut Attaches) -> Result<Next,
         link_checked: 0,
         resets: Resets::default(),
         stall: Stall::default(),
-        interrupt: None,
+        interrupt: fixed.interrupt.get(),
         note,
         counts: Counts::default(),
         gone: false,
@@ -419,6 +423,9 @@ fn cycle(fixed: &Fixed, selftest: bool, attaches: &mut Attaches) -> Result<Next,
         wakes: Wakes::default(),
     };
     driver.arm();
+    if driver.interrupt.is_some() {
+        fixed.interrupt.set(driver.interrupt);
+    }
     driver.backlog.link();
     driver.flush().map_err(|_| "the ring broke")?;
     let outcome = if selftest {
@@ -461,7 +468,12 @@ fn cycle(fixed: &Fixed, selftest: bool, attaches: &mut Attaches) -> Result<Next,
     if !stopped {
         return Err("virtio-net did not finish its reset; retired");
     }
-    outcome.map(|()| Next::Again)
+    // A stack's doing (it broke the protocol, or its ring faulted and no end
+    // followed) is not the device's: wait for the next one.
+    match outcome {
+        Ok(()) | Err(STACK_BROKE | RING_BROKE) => Ok(Next::Again),
+        Err(other) => Err(other),
+    }
 }
 
 fn reset_within(regs: &mut Mmio) -> bool {
@@ -666,16 +678,24 @@ impl Driver {
         // other wakes (`NO_INTERRUPT`).
         queue_vector(&mut self.regs, TX, NO_VECTOR);
         self.txq.write16(self.tx_layout.driver as usize, NO_INTERRUPT);
-        if self.interrupt.is_none() {
-            let Ok(interrupt) = message(FUNCTION) else {
-                println!("vnet: no message interrupt; polling every millisecond");
-                return;
-            };
-            if interrupt_bind(interrupt, self.note, 1).is_err() {
-                return;
-            }
-            self.interrupt = Some(interrupt);
+        // Made once; every round (and every reset) binds it to the current
+        // notification, which also unmasks it.
+        let interrupt = match self.interrupt {
+            Some(interrupt) => interrupt,
+            None => match message(FUNCTION) {
+                Ok(interrupt) => interrupt,
+                Err(_) => {
+                    println!("vnet: no message interrupt; polling every millisecond");
+                    return;
+                }
+            },
+        };
+        if interrupt_bind(interrupt, self.note, 1).is_err() {
+            self.interrupt = None;
+            println!("vnet: could not bind the message interrupt; polling every millisecond");
+            return;
         }
+        self.interrupt = Some(interrupt);
         if queue_vector(&mut self.regs, RX, 0) != 0 {
             self.interrupt = None;
             println!("vnet: the device kept no vector; polling every millisecond");
@@ -1322,39 +1342,53 @@ fn self_test(driver: &mut Driver, test: &mut Responder) -> Result<(), &'static s
 #[allow(clippy::type_complexity)]
 fn wait_attach(note: u64, attaches: &mut Attaches) -> Result<Option<(u64, (u64, u64, u64), u64)>, &'static str> {
     let answer = create_reply(BUDGET).map_err(|_| "no reply object")?;
-    let got = receive(SERVICE, answer, 4, clock().saturating_add(ATTACH_NS)).map_err(|_| "no ATTACH from the stack")?;
-    let m = got.message;
-    if got.badge == 0 && m.label == SHUTDOWN {
-        let _ = reply(answer, &Message::new(OK, [0; 4]));
-        let _ = delete(answer);
-        return Ok(None);
+    // A call that is refused (not an ATTACH, a stack that attaches too often,
+    // memory that cannot be mapped) costs the device nothing: it is answered
+    // and the driver goes on waiting, so that a buggy or hostile stack cannot
+    // end the driver for the next one. Whatever it lent is deleted.
+    loop {
+        let got = receive(SERVICE, answer, 4, clock().saturating_add(ATTACH_NS)).map_err(|_| "no ATTACH from the stack")?;
+        let m = got.message;
+        if got.badge == 0 && m.label == SHUTDOWN {
+            let _ = reply(answer, &Message::new(OK, [0; 4]));
+            let _ = delete(answer);
+            return Ok(None);
+        }
+        let lent = m.slots.map(u64::from);
+        let refuse = |what: &str| {
+            println!("vnet: refused a call: {what}");
+            let _ = reply(answer, &Message::new(BAD, [0; 4]));
+            for slot in lent.into_iter().zip(m.slots).filter(|(_, raw)| *raw != NO_SLOT).map(|(slot, _)| slot) {
+                let _ = delete(slot);
+            }
+        };
+        let complete = m.slots.iter().all(|&s| s != NO_SLOT);
+        if got.badge != VNET_BADGE
+            || m.label != ATTACH
+            || !complete
+            || m.words[0] != 0
+            || m.words[1] != POOL_PAGES as u64
+            || m.words[2] != POOL_PAGES as u64
+            || m.words[3] != RING_PAGES as u64
+        {
+            refuse("a bad ATTACH");
+            continue;
+        }
+        if !attaches.allow(clock()) {
+            refuse("too many ATTACHes in a minute");
+            continue;
+        }
+        let [ring, rx, tx, bell] = lent;
+        // The unmap notice from each: any of the three going is the stack's end.
+        if map_with_notice(ring, RING_AT, note, BIT_UNMAP).is_err()
+            || map_with_notice(rx, RX_POOL_AT, note, BIT_UNMAP).is_err()
+            || map_with_notice(tx, TX_POOL_AT, note, BIT_UNMAP).is_err()
+        {
+            refuse("could not map the stack's memory");
+            continue;
+        }
+        return Ok(Some((answer, (ring, rx, tx), bell)));
     }
-    let refuse = |what| {
-        let _ = reply(answer, &Message::new(BAD, [0; 4]));
-        Err(what)
-    };
-    let complete = m.slots.iter().all(|&s| s != NO_SLOT);
-    if got.badge != VNET_BADGE
-        || m.label != ATTACH
-        || !complete
-        || m.words[0] != 0
-        || m.words[1] != POOL_PAGES as u64
-        || m.words[2] != POOL_PAGES as u64
-        || m.words[3] != RING_PAGES as u64
-    {
-        return refuse("a bad ATTACH");
-    }
-    if !attaches.allow(clock()) {
-        return refuse("too many ATTACHes in a minute; retired");
-    }
-    let [ring, rx, tx, bell] = m.slots.map(u64::from);
-    if map_with_notice(ring, RING_AT, note, BIT_UNMAP).is_err() {
-        return refuse("could not map the stack's ring");
-    }
-    if map(rx, RX_POOL_AT).is_err() || map(tx, TX_POOL_AT).is_err() {
-        return refuse("could not map the stack's pools");
-    }
-    Ok(Some((answer, (ring, rx, tx), bell)))
 }
 
 /// Serves the stack until it ends or the driver stops: ring in, device,
@@ -1432,14 +1466,19 @@ fn gone_or_stopped(driver: &Driver, stop: Stop) -> Result<(), &'static str> {
     Err(stopped_with(stop))
 }
 
+/// What a stop says when it is the stack's doing, not the device's: the round
+/// ends, the device is reset and the driver waits for the next `ATTACH`.
+const STACK_BROKE: &str = "the stack broke the ring protocol";
+const RING_BROKE: &str = "the ring broke";
+
 /// What a stop of the driver says, for the self-test's result.
 fn stopped_with(stop: Stop) -> &'static str {
     match stop {
         Stop::Stack(misuse) => {
             println!("vnet: WRONG, the stack broke the ring protocol ({misuse:?})");
-            "the stack broke the ring protocol"
+            STACK_BROKE
         }
-        Stop::Ring => "the ring broke",
+        Stop::Ring => RING_BROKE,
         Stop::Retired(why) => {
             println!("vnet: device retired: {why}");
             "the device was retired"

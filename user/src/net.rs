@@ -115,13 +115,17 @@ impl Grant {
 
     /// Whether the instance that made this grant is still the service: one
     /// `INFO`, waiting up to `wait_ms`. `Err(Restarted)` if the kernel says the
-    /// capability is gone, `Err(TimedOut)` if nobody answered (the service is
+    /// capability is gone (`Gone` or `NoCapability`, see below), `Err(TimedOut)` if nobody answered (the service is
     /// busy, or has died and is not yet reaped).
     pub fn probe(&self, wait_ms: u64) -> Result<(), Error> {
         let deadline = clock().saturating_add(wait_ms.saturating_mul(1_000_000));
         match call(self.endpoint, &Message::new(INFO, [0; 4]), 0, deadline) {
             Ok(a) => status(a.label),
             Err(crate::Error::TimedOut) => Err(Error::TimedOut),
+            // The kernel answers a revoked capability with `Gone` or, once its slot
+            // is emptied, `NoCapability` (`docs/restart-r3.md`): both are the end of
+            // the instance. A wrong slot looks the same, so a caller that needs to
+            // tell them apart probes once while the grant is known to be live.
             Err(crate::Error::Gone | crate::Error::NoCapability) => Err(Error::Restarted),
             Err(e) => Err(Error::Call(e)),
         }

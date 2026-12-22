@@ -455,6 +455,11 @@ The model of section 4, with these choices:
   **Spent**: stage 1 resets no device (a function-level reset needs a 100 ms
   wait that is not built), so by section 5's rule a device that was claimed
   is not handed out again until the next boot.
+
+> **Authority (N6).** With the `net` service the root task keeps the claimed
+> function (`CONTROL`) and its BAR for the life of the network, so that a
+> `vnet` that dies leaves the device claimed and blocked, not spent; the next
+> `vnet` resets it and attaches a new space. See `docs/restart-n6.md`.
 - **If the unit does not confirm** (11.7): the window's reference is never
   dropped and its pages stay charged; the space is **broken** (every later
   call on it answers `REFUSED`, its tables and windows are never freed) and

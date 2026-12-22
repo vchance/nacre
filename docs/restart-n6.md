@@ -70,6 +70,34 @@ TCP echo per round from our MAC and address, nothing else, one DISCOVER and
 ACK per instance, only DHCP between them. CI clippy list gets the feature;
 `kernel/build.rs` now reruns on changes in `supervise`.
 
+## Review follow-ups
+
+* The message interrupt is made once (`Fixed.interrupt`) and bound to each
+  round's notification; a round never makes another (63 message lines in
+  all). The matrix lines fail on any "polling every millisecond" and want one
+  "RX interrupt is the device's message" per round.
+* A refused call to `vnet` (bad `ATTACH`, too many, memory that will not map)
+  is answered, what it lent is deleted, and the driver keeps waiting. A stack
+  that breaks the ring protocol or whose ring faults without an end ends the
+  round (reset, `Next::Again`), not the driver; only the device's own faults
+  retire it. Nobody tells root the stack misbehaved: a stack that then never
+  re-`ATTACH`es is for the watchdog (R8).
+* The pools carry the unmap notice too, and the grace for a faulted access
+  to be explained by one is 1 s (a slow teardown unmaps 512 pages a hold).
+* Quiet NIC: the lines assert that every driver after the first finds the
+  device with `DRIVER_OK` (0x4) cleared (QEMU drops it when bus mastering
+  goes off with the old space) and that no DMA fault was counted.
+* Root waits out a backoff (and the test's kill delay) on the events, keeping
+  what arrives; a death of `vnet` during `net`'s backoff cancels the start,
+  and the main loop restarts both.
+* Giving up deletes the endpoints once and the function and BAR capabilities
+  with them: the last capability to the function goes, so bus mastering is off
+  and the NIC is not left a bus master.
+* `Grant::probe` cannot tell a wrong slot from a revoked grant: the kernel
+  answers a revoked capability with `Gone` and then `NoCapability`. `netcheck`
+  has shown the grant live before any end.
+* Non-restart matrix lines fail on `root: net|vnet restarted` or `given up`.
+
 ## Divergences and deferred
 
 1. **Quiet NIC between instances** is by construction (reset by `vnet` before
@@ -88,6 +116,12 @@ ACK per instance, only DHCP between them. CI clippy list gets the feature;
 7. Not done: watchdog (R8), poison-request attribution, TCP quiet time,
    `x86-net-restart` in CI's matrix list (local lines only), the stale-session
    second client of `-stale` for the network.
-8. "Among a request" in the note counts ends after which the client had an
+8. Supervision exists only in the kernels with the test client (`netcheck`
+   is the client the supervisor waits for, within a fixed `4 * NET_PATIENCE`).
+   A product `net` has no supervisor yet; R6's manifest comes with it.
+9. After a restart, a TCP peer's new connection can pick an ephemeral port and
+   ISN that a lingering connection of the old instance used (no quiet time:
+   open question 5 of the design note): a rare flake, not seen.
+10. "Among a request" in the note counts ends after which the client had an
    unanswered exchange; with a dead stack that is nearly always so, so it is
    a weak measure.
