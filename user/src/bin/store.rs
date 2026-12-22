@@ -34,8 +34,8 @@ const READY: u64 = 2;
 const BUFFER_AT: usize = 0x4000_b000_0000;
 /// The most pages one client's buffer, and so one transfer, may be.
 const MAX_PAGES: u64 = 16;
-/// How long one call may take. The driver gives up after two seconds.
-const PATIENCE_NS: u64 = 15_000_000_000;
+/// How long one call to the driver may take: longer than any wait the driver makes.
+const PATIENCE_NS: u64 = nacre_blk::DRIVER_CALL_WAIT_NS;
 const PAGE: usize = 4096;
 /// What of the driver's `INFO` flags a partition's client is told.
 const FLAGS_PASSED: u64 = info_flag::VOLATILE

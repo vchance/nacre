@@ -23,10 +23,10 @@ const DATA: usize = 5 * PAGE;
 /// Entries of each queue, at most.
 const DEPTH: u16 = 16;
 /// How long one command may take.
-const PATIENCE_NS: u64 = 5_000_000_000;
+const PATIENCE_NS: u64 = nacre_blk::NVME_COMMAND_PATIENCE_NS;
 /// How long a Flush may take: a drive with a large volatile cache may need
 /// longer than any other command.
-pub const FLUSH_PATIENCE_NS: u64 = 30_000_000_000;
+pub const FLUSH_PATIENCE_NS: u64 = nacre_blk::NVME_FLUSH_PATIENCE_NS;
 /// How long the drive may take to finish a shutdown (`CSTS.SHST`).
 pub const SHUTDOWN_PATIENCE_NS: u64 = 10_000_000_000;
 /// The largest transfer of the block protocol.
@@ -531,6 +531,17 @@ impl<H: Hw> Controller<H> {
 mod tests {
     use super::*;
     use crate::fake::Fake;
+
+    /// The clients' waits stay strictly longer than every wait this driver makes
+    /// (a Flush between the old 15 s and 30 s used to fail the pool while the
+    /// driver still waited).
+    #[test]
+    fn clients_outwait_the_driver() {
+        assert!(nacre_blk::DRIVER_CALL_WAIT_NS > FLUSH_PATIENCE_NS);
+        assert!(nacre_blk::DRIVER_CALL_WAIT_NS > PATIENCE_NS);
+        assert!(nacre_blk::DRIVER_CALL_WAIT_NS > SHUTDOWN_PATIENCE_NS);
+        assert!(nacre_blk::STORE_CALL_WAIT_NS > nacre_blk::DRIVER_CALL_WAIT_NS);
+    }
 
     const IOVA: u64 = 0x1000_0000;
     const BUFFER: u64 = 0x2000_0000;
