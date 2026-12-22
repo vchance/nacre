@@ -556,7 +556,8 @@ fn restart_files(
                 let _ = delete(st.files_ep);
                 return;
             }
-            Action::None => return,
+            // No edge is marked rewirable yet (W2 does).
+            Action::None | Action::Rewire { .. } => return,
         }
     }
 }
@@ -692,7 +693,7 @@ fn driver_died(
                 give_up_driver(st, given_up, function_clean);
                 return;
             }
-            Action::None => {
+            Action::None | Action::Rewire { .. } => {
                 drop_probe(&mut probe);
                 return;
             }

@@ -478,7 +478,8 @@ fn restart_plan(
                 }
             }
             match action {
-                Action::None => break,
+                // No edge is marked rewirable yet (W1 does).
+                Action::None | Action::Rewire { .. } => break,
                 Action::GiveUp(why) => {
                     let name = if id == VNET { "vnet" } else { "net" };
                     println!("root: {name} given up after {restarts} restarts ({why:?})");
