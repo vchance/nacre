@@ -1,0 +1,461 @@
+# Storage performance: a faster path without a weaker one
+
+Status: **proposal**, not accepted. Written against `98bffd4` (master after
+restart R4). Nothing here is built. File and line references are to that
+commit; `docs/design-restart.md` is on `origin/design-restart`.
+
+Scope: the path a block of a Pearl pool takes from the engine
+(`fs`, `files`) through `store` to a driver (`block` for virtio-blk,
+`nvme`) and the device. Goal: make bulk transfers and checkpoints cheaper
+without weakening any check the path has today (range, window, gate, GPT
+guard, flush rules, restart rules).
+
+## 0. Summary
+
+- **The premise is out of date.** The path does not move one 4 KiB block a
+  call any more: `files` moves up to 16 blocks (64 KiB) a call since
+  `41003b6` (`user/src/bin/files.rs:158`, `262-288`), and the engine issues
+  1-, 4-, 32- and 64-block requests (section 2.1). Section 7 of
+  `docs/design-files-on-disk.md` still says one block; it is stale.
+- **What is actually slow** is that every request is synchronous and
+  serial (queue depth 1 in both drivers), the store path copies the payload
+  three times, two of them a byte at a time through volatile accesses, and
+  each request costs one IPC hop per service plus an interrupt round trip.
+- **What the matrix measures is the 20 ms checkpoint gap**, not the path. A
+  durable commit takes a median 22 ms under QEMU on both drivers, of which
+  20 ms is the service's deliberate gap (`docs/filesystem-service.md:285-291`).
+  No line measures throughput. So the first stage is measurement.
+- **Recommendation**, in order: S0 measure; S1 bulk copies, a reused buffer
+  and a bigger session buffer (small, local, no protocol change); S2 every
+  data transfer on the kernel-range path, `store` off the data path; S3 a
+  vectored call (many extents, one call, still synchronous) with write-behind
+  in the engine; S4 queue depth above 1 in both drivers; S5 group commit, an
+  owner decision. A shared-memory ring is deferred until S3 and S4 are
+  measured (section 4.7).
+
+## 1. The path today, from the code
+
+| Step | Store path (first start, format, churn) | Range path (second start) |
+|---|---|---|
+| Engine | `Store::write_run` writes one run synchronously (`fs/src/store.rs:285-301`); `read_run` reads one (`fs/src/store.rs:240`) | same |
+| `files` | `DiskDevice` splits into ≤ 16-block calls; on write copies the payload into its buffer **a byte at a time, volatile** (`files.rs:277-283`); on read `copy_nonoverlapping` out (`files.rs:270`) | same, and presents its kernel range on every call (`files.rs:243-247`) |
+| Hop 1 | `CALL` to `store` (`files.rs:248`) | `CALL` to the driver, with a capability |
+| `store` | Checks the partition (`nacre_store::place`, `store.rs:244`); **allocates** a `Vec` per transfer (`store.rs:256`, `274`); `guarded::copy_in` (`rep movsb`, `user/src/guarded.rs:253`); then **a byte-wise volatile copy** into the driver's buffer (`store.rs:262-264`, read: `275-277`) | — |
+| Hop 2 | `CALL` to the driver (`store.rs:266`, `270`) | — |
+| Driver (`user/src/blockserve.rs`) | `admit` (`blk/src/call.rs:176`); window check for a write where writes are confined (`blockserve.rs:219-226`, `nacre_blk::inside`) | plus `range_info` on the presented range (`blockserve.rs:256`) and `delete` of the received copy (`drop_slot`, `blockserve.rs:157-160`) |
+| virtio-blk | One chain at a fixed place in a one-page queue (`block.rs:178`, `331-362`); notify; arm the vector (MMIO write and read back), `wait_until`, `interrupt_ack`, disarm (`block.rs:408-445`) | same |
+| NVMe | `Controller::write` checks the gate covers the whole request first (`nvme/src/controller.rs:466-476`); splits at MDTS (512 KiB on QEMU); each command goes through `gate::permit` and the one `submit`, which **waits for that command's completion** before returning (`controller.rs:364-415`); one PRP list page at a fixed place (`controller.rs:21`, `443-447`) | same |
+| Depth | `INFO` says the virtqueue size (`block.rs:272`); NVMe says 1 (`nvme.rs:300`). Both have one request in flight | same |
+
+The driver serves one session; a new `OPEN` replaces it
+(`blockserve.rs:126-131`). The session buffer is mapped for DMA once, at
+`OPEN` (`blockserve.rs:318`), never per request: `DMA_MAP` holds the world
+lock and waits for the IOMMU (`docs/filesystem.md:293-296`).
+
+## 2. What one request costs
+
+### 2.1 Measured: what the engine asks for (host)
+
+A counting wrapper around `MemDevice` (scratch program, not committed; host
+Apple M4, release build, 32 MiB pool, volatile cache with flush):
+
+| Operation | Reads (blocks) | Writes (blocks) | Flushes | Host CPU each |
+|---|---|---|---|---|
+| Format | 0 | 10 (142) | 5 | 221 µs |
+| Open | 5 (137) | 0 | 0 | 128 µs |
+| Durable commit, 40-byte overwrite (×200) | 0 | 5.9 (17.7) | 2 | 154 µs |
+| Atomic commit, same, one checkpoint per 200 | 0 | 0.03 | 0.01 | 2.1 µs |
+| Durable commit of a new 1 MiB file (×8) | 0 | 15 (278) | 2 | 2.3 ms |
+| Cold read of a 1 MiB file in 64 KiB reads | 16 (**512**) | 0 | 0 | 3.6 ms |
+| `check` of the pool | 211 (964) | 0 | 0 | 8.4 ms |
+
+Request sizes over the whole run, in blocks: writes `{1: 424, 4: 830, 32: 64,
+64: 2}`, reads `{1: 2, 4: 224, 32: 128, 64: 6}`. So a durable commit is about
+four 16 KiB node writes, two one-block root records and two flushes
+(`fs/src/fs.rs:1287`, `1306-1316`); file data goes as 128 KiB chunks. Two
+findings: a 64 KiB read of a file reads its whole 128 KiB chunk each time
+(`fs/src/fs.rs:785`, `fs/src/store.rs:240`), so sequential reads cost twice
+the device bytes; and `files` splits each 128 KiB chunk into two calls.
+
+### 2.2 Measured: QEMU (TCG, not KVM)
+
+Host Apple M4, 10 cores; guest x86-64 under TCG, 1 vCPU (the matrix's own
+machines, `scripts/test-matrix.py` `block_machine`, `nvme_machine`), serial
+lines time-stamped on the host. Matrix: `x86-virtio-blk-q35`, `-persist`,
+`-crash --kills 1`, `x86-nvme-q35` all pass at `98bffd4`.
+
+| Figure | virtio-blk | NVMe |
+|---|---|---|
+| Durable commit, interval between `files: durable k` lines, k = 2..200 | median 22 ms (run 2; run 1: 29 ms, with a stretch of 96 ms at k = 61-105 on a loaded host) | median 22 ms, range 18-27 ms |
+| Of which the 20 ms checkpoint gap | 20 ms | 20 ms |
+| Format phase (`store: serving`, or `esp` exiting, to `files: formatted`): `files` start, `may_format` reading the whole 32 MiB partition, the format | 0.75 s (run 2), 1.38 s (run 1) | 0.80 s |
+| CPU `files` was charged for its first start (format, counter, 200 durable commits) | 1.33 s; 1.96, 2.34 and 3.48 s in other runs | 0.86 s |
+| Second start, range path: open and read the counter | 115 ms wall, 10-19 ms CPU | 22 ms wall, 10 ms CPU |
+
+Reading these: under TCG the path's own cost per durable commit (about
+eight requests) is roughly the 2 ms above the gap, about 250 µs a request
+in emulation. The `files` CPU figure includes work done by `store` and the
+driver on its donated scheduling context (`docs/ipc.md` 4.6) **(inferred,
+not checked)**; it varies by 2.6× between runs, so TCG CPU figures say
+little. Why the virtio runs cost more CPU than the NVMe one is **not
+known**. Throughput (MiB/s) is not measured by any line.
+
+### 2.3 Not measured: the laptop
+
+No storage figure from the laptop exists. The laptop write run
+(`docs/laptop-write-setup.md` 6) printed no times; zeroing its 20 GiB window
+"takes some minutes" (`docs/laptop-write-setup.md:119`), and a 20 GiB pool
+took a TCG guest over seven minutes a boot (`docs/design-nvme.md:682`). What
+the laptop did measure that bears on this: a null system call is about
+1 µs (VERSION call 2630 cycles at 2.63 GHz,
+`docs/measurements/BENCH-646108a.TXT:122`; 1.04 M/s on one core,
+`docs/laptop-results.md:19`). No IPC round trip was measured on hardware;
+the host model's is 230 ns (`docs/locking.md:1177`), the target ≤ 500 ns
+(`docs/ipc.md:71`).
+
+### 2.4 Breakdown of one 64 KiB write, native (estimated)
+
+Estimates for the laptop (i9-11950H at 2.5 GHz) unless marked. "Byte loop"
+is a volatile byte store or load per byte, taken as about one cycle a byte
+**(estimate; the compiler cannot widen volatile accesses)**; `rep movsb` as
+about 20 bytes a cycle **(estimate)**.
+
+| Item | Store path | Range path | Status |
+|---|---|---|---|
+| `files` byte loop, 64 KiB | ~26 µs | ~26 µs | estimate |
+| `store` `Vec` allocation and `rep movsb` | ~2-4 µs | — | estimate |
+| `store` byte loop, 64 KiB | ~26 µs | — | estimate |
+| System calls: call, reply-and-receive ×2 hops, `wait_until`, `interrupt_ack`; range path adds `range_info`, `delete` and a capability transfer | ~7 × 1 µs + switches | ~6 × 1 µs + switches | 1 µs measured per null call; counts from the code; switch cost not measured |
+| MMIO: notify, vector arm (write, read back), disarm (virtio); doorbell, CQ doorbell (NVMe) | ~1-3 µs | same | estimate (an uncached read is the slow part) |
+| Interrupt delivery and wake | ~2-5 µs | same | estimate |
+| Device, NVMe, 64 KiB write into its cache | ~20-40 µs | same | estimate, consumer TLC drive **(unverified; not measured on the laptop's drive)** |
+| Device, NVMe, 64 KiB read | ~80-150 µs | same | estimate, as above |
+| Flush | 0.05 to several ms; ~0 with power-loss protection | same | estimate, drive-dependent **(unverified)** |
+| **Path CPU, total** | **~70 µs** | **~40 µs** | estimate |
+
+So on hardware the copies are of the same order as the device for writes,
+and a 64 KiB request is capped near 64 KiB / (path + device) ≈ 0.5-1 GiB/s
+at best; a QD-1 read of a 20 GiB blank partition at 64 KiB (327,680 calls)
+would take on the order of a minute **(estimate)**. A durable commit
+(≈ 6 writes + 2 flushes) costs well under a millisecond of path and device
+time against a 20 ms gap: **for durable latency the gap dominates by more
+than 10×**, and making the path faster will not show there.
+
+## 3. What must not get weaker
+
+1. **The block contract** (`docs/filesystem.md:356-371`): no ordering among
+   requests in flight; durability only by a completed `FLUSH` (covering
+   writes completed before it was submitted, `blk/src/call.rs:27`) or `FUA`;
+   overlapping writes in flight are undefined and the engine never issues
+   them; bounds enforced by the block service.
+2. **Bounds**: a client's range (`nacre_store::place` on the store path, the
+   kernel range on the range path, `blockserve.rs:252-264`); the write window
+   (`blockserve.rs:219-226`); the NVMe gate judging the whole request before
+   any part is sent (`controller.rs:472`) and every entry again in
+   `gate::permit` (`nvme/src/gate.rs:90`); the GPT guard at every start
+   (`nvme.rs:268-276`).
+3. **No FUA through the NVMe gate** (`gate.rs:12-14`); virtio 1.2 has none
+   (`blk/src/call.rs:61`).
+4. **DMA**: windows made at session set-up, never per request; at most
+   2 MiB a window and 64 a space (`docs/filesystem.md:287-293`); a window
+   goes with its memory capability and the IOMMU is waited for before the
+   memory is reused.
+5. **Hostile memory** (`docs/ipc.md` 4.8): anything a peer can write is
+   copied out once, then validated.
+6. **Timeouts**: NVMe Flush may take 30 s, other commands 5 s
+   (`controller.rs:26-29`); virtio 2 s (`block.rs:52`); a timeout retires the
+   device so nothing late reaches memory a later client is given
+   (`controller.rs:418-423`).
+7. **Restart** (`docs/design-restart.md` 5.2, 5.4, 6.2): a new driver resets
+   the device before `DMA_ATTACH`; after a driver restart everything not
+   covered by a completed `FLUSH` is unknown; `files`' first request to a new
+   instance is a `FLUSH`; sessions and badges carry the instance number;
+   non-durable acknowledgements become `LOST`.
+8. **The engine's commit order**: nodes complete, flush, root records,
+   flush (`fs/src/fs.rs:1287-1316`); the prefix rule of
+   `docs/filesystem.md` 10.2.
+
+## 4. Options
+
+### 4.1 Bulk copies, a reused buffer, a bigger buffer
+
+Replace the byte loops (`files.rs:277-283`, `store.rs:262-264`, `275-277`)
+with `copy_nonoverlapping` followed by the fence already there; the system
+call that follows is a compiler barrier, as on the read path
+(`files.rs:270`) **(to be checked against the `user::call` asm clobbers)**.
+Keep one buffer in `store` instead of a `Vec` per call. Raise
+`DISK_PAGES` and `store`'s `MAX_PAGES` from 16 to 128 (512 KiB, NVMe's MDTS
+under QEMU) or 512 (2 MiB, one whole window).
+
+*For:* tens of lines; no protocol change; halves the request count for
+chunks. *Against:* 2 MiB more of `files`' budget (6144 pages,
+`docs/design-files-on-disk.md:175`) and of `store`'s (2048). *Safety:*
+unchanged; the guarded copy stays where the source is a client's.
+
+### 4.2 Collapse the store hop
+
+The range path is built and tested: `store` hands out a kernel range
+(`HANDOFF`, `store.rs:174-176`), the driver enforces it, and a block past it
+is refused (`files.rs:197-205`). Using it for the first start too takes
+`store` off the data path: one hop and two copies fewer, the same bounds.
+
+What it needs: the `INFO_NACRE` fact `may_format` relies on
+(`files.rs:181-183`) reaches `files` from `store`'s `INFO` before the
+handoff; and the driver must hold **more than one session**, since `store`
+keeps one for the ESP client and `bound`, and today a second `OPEN`
+replaces the first (`blockserve.rs:126-131`). Sessions bound to the
+presented range's origin, each with its own buffer window, at most four.
+
+*Against:* the driver gains session state, and with it the fairness
+question (4.12). `store` keeps its own copy path for the ESP, which is
+small and rare.
+
+### 4.3 Vectored transfers in the blk protocol
+
+New `READV` and `WRITEV`: one call, a list of extents (buffer offset, block,
+count), at most one list page at the start of the session buffer. The
+driver **copies the list out**, then admits every extent (range, window,
+gate cover, extent inside the buffer, extents pairwise disjoint for a
+write) **before posting any**; a refusal refuses the whole call and nothing
+is sent. Then it posts them (at depth 1 in this stage, at depth > 1 after
+4.4) and answers once all complete: `OK`, or the first failing extent's
+index and status. Reads and writes are never mixed in one call, and `FLUSH`
+stays its own call, so a flush is never in flight beside the writes it must
+cover.
+
+In the engine, `BlockDevice` gains `write_many` and `read_many` with
+default bodies that loop (`fs/src/device.rs:57-67`), so `MemDevice`,
+`FaultDevice` and the host tool are unchanged. `Store::write_run` queues
+instead of writing; the queue drains in one call before each `flush()` and
+when the session buffer is full. This is sound because nothing between two
+flushes is ordered (rule 1) and copy-on-write never rewrites a block that a
+reachable root names; two queued writes to one block would need a block
+freed and reused within one checkpoint, which the waiting-blocks rule
+should exclude **(to be asserted, not assumed)**.
+
+*For:* one call, one interrupt arm and one range check for a whole
+checkpoint's writes; the enabler for depth > 1. *Against:* a second request
+shape in the driver and the fuzzer; the engine's writes are only known to
+have landed at the next drain, so an error surfaces later (4.9).
+
+### 4.4 Queue depth above 1
+
+NVMe: `submit` today posts one entry and waits for its completion, and
+refuses any completion whose command id is not the one just posted
+(`controller.rs:409`). Depth N needs a table of in-flight command ids, a
+completion loop that matches ids in any order and refuses unknown or
+duplicate ones (retire, as now), one PRP list page per in-flight command
+instead of the one at `LIST` (`controller.rs:21`), and `DEPTH` (16,
+`controller.rs:24`) as the bound. `gate::permit` still sees every entry; the
+gate's cover check still sees the whole request first. virtio-blk: N
+chains and N header and status slots instead of one chain at a fixed place
+in a one-page queue (`block.rs:178`, `346-348`), and the used ring read for
+several ids.
+
+*For:* the device works on several requests at once: on NVMe, 64 KiB reads
+at depth 16 approach the drive's bandwidth instead of its latency
+**(estimate)**; a checkpoint's node writes overlap. *Against:* the timeout
+logic becomes per command; a timeout of one still retires the whole
+controller (keep that). Under TCG the device emulation is serial, so the
+win may not show in the matrix at all **(expected)**.
+
+### 4.5 Ordering, Flush and FUA: what the Pearl commit needs
+
+The checkpoint needs: every node write complete → `FLUSH` → both root
+records written → `FLUSH` (or `FUA` on the root writes)
+(`fs/src/fs.rs:1287-1316`). With 4.3 and 4.4:
+
+- The node writes of one checkpoint may be one batch, in any order.
+- The two root-record writes (one per ring) may be one batch: each is
+  self-checking and recovery takes the newest valid one, so either order
+  or only one landing is a state the crash model already allows
+  **(to be checked against `docs/filesystem-format.md` root rings)**.
+- The first flush cannot go without FUA on every node write. The second
+  can be replaced by FUA on the two root writes, saving one flush a
+  checkpoint; that needs the gate to admit FUA on a Write (a change to
+  `gate.rs:12-14` and its property test) and is useless on virtio. Worth it
+  only if measured on the laptop's drive: some drives make FUA a full cache
+  flush **(unverified)**.
+- The driver never posts a `FLUSH` while writes are in flight, and posts
+  nothing after it until it completes. Keeping `FLUSH` out of batches makes
+  this structural.
+
+### 4.6 Readahead and write batching: in the engine, not in `store`
+
+`store` the program is a partition guard and should not cache: a cache
+there would hold data across a restart of `files` and make `store` a second
+place durability is reasoned about. Write batching belongs in the engine's
+`Store` (4.3). Readahead belongs there too: read a whole chunk once and keep
+it (fixes the 2× read of 2.1, a few lines), then read the next chunks of a
+file being read sequentially in the same `READV`. The pager's demand paging
+(`docs/pager.md`) is the first real sequential reader **(not measured)**.
+
+### 4.7 Shared-memory ring versus calls
+
+A ring pair as between `vnet` and `net` (`ring` crate, `docs/ipc.md` 4.8,
+`docs/design-network.md` 4.4) removes system calls under load and lets
+`files` compute while I/O is in flight. Its costs here: `files` is one
+thread and deliberately has no doorbells (`docs/filesystem-service.md:42`,
+F-3), so a ring needs a second thread or `BIND` in `files`; a second
+protocol state machine in every driver, with descriptor validation; and a
+re-`ATTACH` on driver restart, as N6 does for `vnet`. A vectored call gets
+most of the batching win with none of that. Choose the ring only if S3/S4
+measurements show system calls or the lack of overlap dominate.
+
+### 4.8 The window, gate and `inside()` at batch size
+
+Each check is O(1) an extent; a batch of 64 extents is 64 comparisons
+against several microseconds of call cost. The rules: check every extent
+before posting any (all or nothing); keep `Controller::write`'s whole-request
+cover check and the per-entry `permit`; present the kernel range once a
+call and look it up once (`range_info`) rather than per extent; sort the
+extents once to check disjointness. Fuzz the vectored admit like `admit`.
+
+### 4.9 Partial batches and errors
+
+A refused batch (bounds, window, gate, malformed list) posts nothing. A
+device error or medium error on one extent after posting: the driver still
+waits for every posted command (they own the buffer, 4.10), then answers
+with the first failing index. The engine treats any failed write in a batch
+as it treats a failed write today: the pool fails and is reopened in place
+once (`docs/filesystem-service.md:370`), and everything not covered by the
+last completed checkpoint is gone. A timeout retires the device as now;
+the call answers `TIMEOUT` and the state of every extent is unknown. Reads:
+the failing extent's index lets the engine report the right block; data of
+the others is valid.
+
+### 4.10 DMA buffer ownership and IOMMU lifetime
+
+The session buffer is the client's memory object, mapped for the device at
+`OPEN` and unmapped at close or a replacing `OPEN` (`blockserve.rs:298-321`).
+With a synchronous vectored call, ownership is simple: the client thread is
+blocked from the call to the answer, and the driver answers only after every
+posted command completed or the device was retired. Rules to keep:
+
+- No per-request `DMA_MAP`. More than 2 MiB in flight means several windows,
+  made at `OPEN` (one capability each), counted against the 64 a space.
+- A `close` or replacing `OPEN` while commands are in flight is impossible
+  with one thread serving; with several sessions (4.2) the driver must
+  drain or retire before unmapping a session's window.
+- On driver death the kernel tears the DMA space down and waits for the
+  IOMMU before the window goes (`docs/iommu.md` 11.4); the memory itself is
+  `files`' and stays, but it may hold partial reads: `files` must treat it as
+  garbage after `GONE`.
+
+### 4.11 The restart design
+
+- **In flight at a crash.** Depth N means up to N commands' effects unknown
+  instead of one; the rule "everything not covered by a completed `FLUSH` is
+  unknown" (`docs/design-restart.md` 5.4) already says this. Nothing new
+  for the engine.
+- **Reset before attach** matters more: a stale command of the old
+  instance could DMA once bus mastering is on again. `docs/design-restart.md`
+  5.2 found `block` attaching first; at `98bffd4` it resets
+  (`block.rs:110`) before `dma_attach` (`block.rs:182`), as `nvme` does.
+  Depth > 1 must keep that order and its test.
+- **Durable commit id.** A durable answer is given only after the second
+  flush completes, whatever the batching. With group commit (S5), every
+  commit waiting on an interrupted checkpoint answers not durable; the
+  generation and `LOST` rules hold unchanged.
+- **Re-`ATTACH` and instances.** Vectored calls keep the session a call
+  protocol: a restarted driver answers the old session's next call with
+  `NO_SESSION`, `files` re-`OPEN`s, `FLUSH`es, reopens in place. Sessions
+  bound to the instance (badge carries the instance number) as R1 did for
+  `files` and `net`. Only a ring (4.7) would need an N6-style re-`ATTACH`.
+- **The kill harness** (`x86-*-crash`) gains strength: with depth > 1, a
+  SIGKILL leaves QEMU with several requests issued to the host, some done,
+  some not, which is closer to the reordering the engine's host power-cut
+  harness models.
+
+### 4.12 Memory bounds and fairness
+
+Per session: its buffer windows (client's budget), one list page, at most
+`depth / sessions` commands in flight (driver state ≤ 16 entries and 16 PRP
+list pages, fixed at bring-up). Per call: at most 64 extents and the
+session's buffer. Across sessions: the driver takes calls in arrival order
+and runs one call to completion, so a 2 MiB batch delays the ESP client by
+one batch, bounded. Inside `files`, one thread serves every client; fairness
+among them is `files`' existing rule (the 20 ms gap, F-16), not the
+driver's.
+
+### 4.13 Group commit (the 20 ms gap)
+
+The gap exists to bound checkpoints (F-16, 50 a second). Durable commits
+from several sessions arriving within one gap could share the next
+checkpoint instead of each sleeping 20 ms in turn: same checkpoint rate,
+K× the durable commits. This is the only option that changes the measured
+22 ms figure, and it is a service policy, not a path change (decision 3).
+
+## 5. Recommendation and stages
+
+Line counts are estimates, code then tests.
+
+| Stage | Change | Lines | Tests | Win, and how it is measured |
+|---|---|---|---|---|
+| **S0** | Measure. `files` prints the time of its open, `may_format`, format and of each durable commit's checkpoint (cycles, from the clock it already reads). A `bench` role of `files`: write and read back N MiB sequentially through one session, report MiB/s and requests. Matrix lines `x86-virtio-blk-bench`, `x86-nvme-bench`, reported not gated. A host test with a counting device pinning the request counts of section 2.1. A laptop stick variant that runs `bench` on the window | 150 + 150 (Python 80) | the lines; the host test | Baselines for everything below, under TCG and, by one owner run, on the laptop |
+| **S1** | 4.1: bulk copies in `files` and `store`, one buffer in `store`, session buffer 128 pages; the engine keeps its last chunk (2× read) | 60 + 80 | existing block lines; a host test that a sequential read reads each chunk once | Path CPU a 64 KiB request: ~70 → ~25 µs (estimate); `may_format` time; `bench` MiB/s. TCG should show it, since byte loops are expensive there too **(expected)** |
+| **S2** | 4.2: data always on the kernel range; `INFO_NACRE` before the handoff; driver sessions per range, at most four | 200 + 150 | block and NVMe lines unchanged in output; host tests of session admission in `blk`; `bound` gains "two sessions at once, neither sees the other's range" | One hop and two copies fewer on first start; the store path's figures become the range path's |
+| **S3** | 4.3: `READV`/`WRITEV`, list copied out and admitted whole; `BlockDevice::write_many`/`read_many`; write-behind in `Store`; assert no two queued writes overlap | 250 + 300 | `blk` host fakes; fuzz target for the vectored admit (the list is hostile); `FaultDevice` power-cut harness with batches cut at every extent and in every order; crash lines | Calls a checkpoint: ~8 → 4 (two batches, two flushes); `bench` with S4 |
+| **S4** | 4.4: NVMe depth ≤ 16 with an id table and per-command PRP lists; virtio-blk N chains | 300 + 300 | `nvme/src/fake.rs` with out-of-order, duplicate and unknown completions, a timeout mid-batch; `gate::permit` property test unchanged; virtio fake in `blk/src/service.rs`; the kill lines | `bench` read MiB/s at 2 MiB batches on the laptop (expected several ×, **unverified**); checkpoint write phase ≈ one device latency instead of six. TCG may show nothing |
+| **S5** | 4.13: group commit in `files` | 120 + 150 | service host tests: K sessions, one checkpoint, every answer durable or none; crash line with two churning clients | Durable commits a second with K clients: 50 → up to 50·K, same checkpoint rate |
+| deferred | 4.7 ring; FUA on root records (4.5); readahead beyond one chunk (4.6) | — | — | Only after S3/S4 figures |
+
+**First: S0, then S1.** S0 because no line measures what this note is
+about and the only storage figure is the policy gap; S1 because it is local,
+small and removes the largest estimated CPU term. S2 before S3 so the
+vectored call is built once, on one path. S4 depends on S3 (a single-threaded
+client cannot keep more than one plain call in flight).
+
+Crash-kill interplay at each stage: S0-S2 change nothing in the crash
+model and the existing lines must pass with identical `churn found k ≥ K`.
+S3 and S4 change what is in flight at a kill; the crash lines run with
+`--kills 10` locally at each of them, and the host power-cut harness gains
+batch cuts before the stage merges.
+
+## 6. Decisions for the owner
+
+1. **Store hop.** Take `store` off the data path (S2), keeping it as the
+   table reader, the range granter and the ESP's server; the driver then
+   holds up to four sessions. *Recommend:* yes.
+2. **Vectored calls before rings.** Keep the block session a call protocol
+   with `READV`/`WRITEV`; build a ring only if measurements after S4 show
+   system calls dominate. *Recommend:* yes.
+3. **Group commit.** Let durable commits arriving within one 20 ms gap share
+   one checkpoint (S5). It changes service behaviour clients can observe in
+   timing only. *Recommend:* yes, after S1.
+4. **FUA through the NVMe gate.** Admit FUA on Write for root records only,
+   saving one flush a checkpoint. *Recommend:* not now; measure flush and
+   FUA cost on the laptop's drive in S0 first.
+5. **Session buffer size.** 128 pages (512 KiB) per session in S1, or one
+   whole 2 MiB window. *Recommend:* 128 pages; 2 MiB with S3.
+6. **A laptop run.** S0's bench stick on the laptop window, once, read and
+   write. *Recommend:* yes; it is the only way to see S3/S4's win.
+
+## 7. Open questions and unverified claims
+
+- Why the virtio-blk runs charge `files` 1.3-3.5 s of CPU and the NVMe run
+  0.86 s for the same work (2.2). Possibly the donated context, the
+  virtio wait loop, or host noise; S0's per-phase times should tell.
+- The stretch of 96 ms commits in one virtio run (k = 61-105), not seen in a
+  second run: host load, or something in the guest?
+- **Timeouts disagree**: `files` gives a disk call 15 s (`files.rs:159`),
+  `store` 15 s (`store.rs:38`), but NVMe Flush may take 30 s
+  (`controller.rs:29`). A Flush between 15 and 30 s fails the pool while the
+  driver still waits. A batch at depth 1 multiplies the worst case by the
+  extent count. The client deadline must be at least the driver's worst case
+  for a whole call, or the client should wait for the driver's `TIMEOUT`
+  answer. Found reading the code; its effect not tested.
+- Whether a block can be freed and reused within one checkpoint (4.3), which
+  would make two queued writes overlap.
+- Whether both root-record writes may be in flight together (4.5).
+- Whether `copy_nonoverlapping` before the call is ordered correctly for the
+  device without volatile stores (4.1): the system call must be a compiler
+  barrier for memory.
+- Device latencies, the FUA cost and whether a controller or virtio reset
+  drops the volatile cache: estimates or unknown (2.4,
+  `docs/design-restart.md` 5.4).
+- Whether TCG can show S3/S4 at all, and whether KVM with VT-d emulation
+  works for these lines (`docs/design-files-on-disk.md:249-250` says it was
+  not tried).
+- Native costs of a context switch and of an IPC round trip with a
+  capability on the laptop: not measured.
