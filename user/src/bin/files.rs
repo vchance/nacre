@@ -51,12 +51,21 @@ fn main(argument: usize) {
         wiring::ROLE_DISK_RANGE => {
             slots::reserve(DISK);
             slots::reserve(RANGE);
+            slots::reserve(wiring::SERVING);
             let error = serve_disk_range(instance);
             println!("files: WRONG, the service stopped: {error:?}");
         }
         wiring::ROLE_NOTE => match note() {
             Ok(()) => {}
             Err(error) => println!("files: WRONG, the data partition client failed: {error:?}"),
+        },
+        wiring::ROLE_RESTART => match restart_churn(argument) {
+            Ok(()) => {}
+            Err(error) => println!("files: WRONG, the restart client failed: {error}"),
+        },
+        wiring::ROLE_STALE => match stale_session(argument) {
+            Ok(()) => {}
+            Err(error) => println!("files: WRONG, the stale-session client failed: {error}"),
         },
         wiring::ROLE_REREAD => match reread() {
             Ok(()) => {}
@@ -408,7 +417,7 @@ fn serve(instance: u32) -> Error {
         Ok(device) => device,
         Err(error) => return error,
     };
-    match run_service(device, POOL_BLOCKS, "in memory", None, instance) {
+    match run_service(device, POOL_BLOCKS, "in memory", None, instance, false) {
         Ok(never) => match never {},
         Err(error) => error,
     }
@@ -423,7 +432,7 @@ fn serve_disk(instance: u32) -> Error {
         }
     };
     let blocks = device.fs_blocks;
-    match run_service(device, blocks, "on the data partition", Some(device.nacre), instance) {
+    match run_service(device, blocks, "on the data partition", Some(device.nacre), instance, false) {
         Ok(never) => match never {},
         Err(error) => error,
     }
@@ -436,7 +445,7 @@ fn serve_disk_range(instance: u32) -> Error {
     };
     let blocks = device.fs_blocks;
     // The pool is there already, or the first start refused the partition.
-    match run_service(device, blocks, "on the data partition through the driver", Some(false), instance) {
+    match run_service(device, blocks, "on the data partition through the driver", Some(false), instance, true) {
         Ok(never) => match never {},
         Err(error) => error,
     }
@@ -458,6 +467,7 @@ fn run_service<D: BlockDevice + Clone>(
     place: &str,
     disk: Option<bool>,
     instance: u32,
+    announce: bool,
 ) -> Result<core::convert::Infallible, Error> {
     // Before any thread but this one, and nothing else calls `recover`.
     guarded::arm()?;
@@ -516,6 +526,11 @@ fn run_service<D: BlockDevice + Clone>(
     let mut private = vec![0u8; BUFFER];
     let verb = if how == Opened::Formatted { "serving" } else { "opened" };
     println!("files: {verb} a pool of {} KiB {place}, {SESSIONS} sessions at most", blocks * 4);
+    if announce {
+        // The supervisor, if there is one, learns that this instance serves
+        // (`docs/design-restart.md` 7, "Healthy"). Nothing is there if not.
+        let _ = user::signal(wiring::SERVING);
+    }
     loop {
         // Before waiting, and so before a request that is already queued.
         // `request` ticks again with the clock it is given. A client that
@@ -763,6 +778,193 @@ fn read_churn(session: &mut Session, file: u64) -> Result<u64, &'static str> {
         return Err("the churn file does not hold its own hash");
     }
     Ok(k)
+}
+
+// ---- the restart tests (`restart-test`, docs/restart-r3.md) ----
+
+/// How long a client waits for the supervisor to bring the service back, or
+/// for the kill it asked for to take effect.
+const RESTART_WAIT: u64 = 60_000_000_000;
+
+/// The most commits between two kills.
+const KILL_GAP: u64 = 24;
+
+/// One durable commit of `/churn` holding `k`: `Ok` with where it landed, or
+/// the error that cost the session. Everything is one transaction.
+fn commit_churn(session: &mut Session, file: u64, k: u64) -> Result<user::files::Landed, Refused> {
+    let txn = session.begin()?;
+    session.write(file, txn, 0, &churn_record(k), false)?;
+    session.commit(txn, true)
+}
+
+/// Opens a session again after the service was lost, and answers what the
+/// pool holds in `/churn` and its handle there. `lost` is the dead session's
+/// generation.
+fn come_back(grant: u64, lost: u64) -> Result<(Session, u64, u64), &'static str> {
+    let mut session = Session::reopen(grant, lost).map_err(|_| "could not open a session after the restart")?;
+    if !session.restarted {
+        return Err("the new session has the old generation");
+    }
+    let file = session.lookup(proto::ROOT_HANDLE, 0, "churn").map_err(|_| "no churn file after the restart")?;
+    let found = read_churn(&mut session, file)?;
+    Ok((session, file, found))
+}
+
+/// Durable commits, one after another, among kills of the service itself
+/// (`restart-test`): the root task ends the service when this program signals,
+/// and starts another. Every commit it was answered for must be there after
+/// each restart, and a `SYNC` of a commit of the old instance must say `LOST`.
+fn restart_churn(argument: usize) -> Result<(), &'static str> {
+    use nacre_supervise::kills;
+    let kills_wanted = ((argument >> 8) & 0xff) as u32;
+    let seed = ((argument >> 16) & 0xffff_ffff) as u64;
+    let mut session = served()?.ok_or("no session")?;
+    let mut file = session.lookup(proto::ROOT_HANDLE, 0, "churn").map_err(|_| "no churn file")?;
+    let mut answered = read_churn(&mut session, file)?;
+    println!("files: restart churn found {answered}");
+    // About three commits to a kill's gap, and room to spare.
+    let last = answered + u64::from(kills_wanted) * (KILL_GAP + 8) + 40;
+    let mut landed = None;
+    let (mut asked, mut seen) = (0u32, 0u32);
+    let mut since = 0;
+    let mut k = answered + 1;
+    while k <= last {
+        match commit_churn(&mut session, file, k) {
+            Ok(done) => {
+                answered = k;
+                landed = Some(done);
+                println!("files: durable {k}");
+                k += 1;
+                since += 1;
+                // The next kill only when the last one was seen: a signal
+                // that the supervisor has not yet acted on cannot be told
+                // from one it has.
+                if asked == seen && asked < kills_wanted && since >= kills::gap(seed, asked, KILL_GAP) {
+                    user::signal(wiring::KILL).map_err(|_| "could not ask for a kill")?;
+                    asked += 1;
+                    since = 0;
+                    // Where in the next request the kill lands is not the same each time.
+                    let until = clock() + kills::skew_us(seed, asked) * 1000;
+                    while clock() < until {}
+                }
+            }
+            Err(error) if error.session_lost() => {
+                let generation = session.generation;
+                seen += 1;
+                println!("files: restart {seen}: the session was lost at commit {k} ({error:?}); outcome unknown");
+                let (again, handle, found) = come_back(wiring::SERVICE, generation)?;
+                println!("files: restart {seen}: reopened, generation {generation:#x} -> {:#x}", again.generation);
+                // Everything answered for is there; what was in flight is or is not.
+                if found < answered {
+                    println!("files: WRONG, LOST: the pool holds commit {found} and the client was answered for {answered}");
+                    return Err("an answered commit is gone");
+                }
+                if found > k {
+                    println!("files: WRONG, the pool holds commit {found}, more than was ever asked");
+                    return Err("a commit that was never asked for");
+                }
+                session = again;
+                file = handle;
+                if let Some(old) = landed {
+                    match session.sync_to(old) {
+                        Err(Refused::Status(status::LOST)) => println!("files: restart {seen}: SYNC of the old generation answered LOST"),
+                        other => {
+                            println!("files: WRONG, SYNC of the old generation answered {other:?}");
+                            return Err("a stale SYNC was not LOST");
+                        }
+                    }
+                }
+                println!("files: restart {seen}: churn found {found}, answered {answered}");
+                answered = found;
+                k = found + 1;
+                since = 0;
+            }
+            Err(_) => return Err("a commit failed"),
+        }
+        if k > last && seen < asked {
+            // The last kill is still to be seen: ask for something until it is.
+            let give_up = clock() + RESTART_WAIT;
+            while seen < asked {
+                if clock() > give_up {
+                    return Err("the kill asked for never took effect");
+                }
+                if let Err(error) = session.info() {
+                    if error.session_lost() {
+                        // Handled as above, by one more commit that fails.
+                        k = last;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    println!("files: restart churn done: {seen} restarts, durable up to {answered}");
+    if seen != kills_wanted {
+        return Err("not every kill was seen");
+    }
+    Ok(())
+}
+
+/// A session capability kept across a restart (`restart-test=stale`): it must
+/// answer `GONE` or be answered `NO_SESSION`, never what a session of the new
+/// instance would, and a session opened after the restart goes on.
+fn stale_session(argument: usize) -> Result<(), &'static str> {
+    let mut old = served()?.ok_or("no session")?;
+    let stale = old.endpoint();
+    let lost_generation = old.generation;
+    let file = old.lookup(proto::ROOT_HANDLE, 0, "churn").map_err(|_| "no churn file")?;
+    let found = read_churn(&mut old, file)?;
+    let landed = commit_churn(&mut old, file, found + 1).map_err(|_| "the first commit failed")?;
+    println!("files: stale: durable {} in generation {:#x}", found + 1, landed.generation);
+    user::signal(wiring::KILL).map_err(|_| "could not ask for a kill")?;
+    let _ = argument;
+    // Through the old capability, again and again, until the old instance is
+    // gone: first answers, then the end. What it must never do is answer as a
+    // session of another instance.
+    let give_up = clock() + RESTART_WAIT;
+    let info = Message::new(op::INFO, [0; 4]);
+    let how = loop {
+        match call(stale, &info, 0, clock() + 2_000_000_000) {
+            Ok(answer) if answer.label == status::OK && answer.words[0] >> 32 == lost_generation >> 32 => {}
+            Ok(answer) if answer.label == status::NO_SESSION => break "NO_SESSION",
+            Ok(answer) => {
+                println!("files: WRONG, the old session answered {:#x} {:?}", answer.label, answer.words);
+                return Err("a stale session got an answer");
+            }
+            Err(Error::Gone) => break "GONE",
+            Err(Error::NoCapability) => break "NO_CAPABILITY",
+            Err(Error::TimedOut) => {}
+            Err(_) => break "an error",
+        }
+        if clock() > give_up {
+            return Err("the old session was never lost");
+        }
+    };
+    println!("files: stale: a call through the old session capability answered {how}");
+    let (mut fresh, handle, now) = come_back(wiring::SERVICE, lost_generation)?;
+    if now < found + 1 {
+        println!("files: WRONG, LOST: the pool holds commit {now} and the client was answered for {}", found + 1);
+        return Err("an answered commit is gone");
+    }
+    // The old capability once more, with a session of the new instance live.
+    match call(stale, &info, 0, clock() + 5_000_000_000) {
+        Ok(answer) if answer.label == status::OK => {
+            println!("files: WRONG, the old session capability answered OK beside a new instance's session");
+            return Err("a stale session got an answer");
+        }
+        _ => println!("files: stale: and again, with a new session open, it still did not answer"),
+    }
+    // The new session is its own: its answers are its own.
+    let written = commit_churn(&mut fresh, handle, now + 1).map_err(|_| "the new session could not commit")?;
+    if written.generation == landed.generation {
+        return Err("the new instance has the old generation");
+    }
+    if read_churn(&mut fresh, handle)? != now + 1 {
+        return Err("the new session reads another's churn");
+    }
+    println!("files: stale: the new session committed {} in generation {:#x}, not {:#x}", now + 1, written.generation, landed.generation);
+    println!("files: stale: done");
+    Ok(())
 }
 
 fn reread() -> Result<(), &'static str> {

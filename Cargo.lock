@@ -824,6 +824,7 @@ dependencies = [
  "nacre-net",
  "nacre-nvme",
  "nacre-store",
+ "nacre-supervise",
  "nacre-virtio",
  "ring",
 ]

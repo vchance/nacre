@@ -25,6 +25,9 @@ use crate::window;
 #[cfg(all(feature = "nvme-zero", any(feature = "nvme-write", feature = "block", feature = "nvme-report")))]
 compile_error!("the NVMe zeroing stick is a kernel of its own: not with nvme-write, block or nvme-report");
 
+#[cfg(all(feature = "restart-test", any(not(target_arch = "x86_64"), feature = "shell", feature = "scale", feature = "nvme-report", feature = "nvme-zero", feature = "net", feature = "net-service")))]
+compile_error!("restart-test is the x86-64 block kernel with the options image: not with shell, scale, nvme-report, nvme-zero or net");
+
 mod programs {
     macro_rules! program {
         ($name:literal) => {
@@ -316,9 +319,9 @@ fn start_root(scheduler: &Scheduler) {
     use nacre_core::object::Service;
     // With the shell, the root task also gets the device tree, if the machine
     // has one, as if it were an image: it finds the serial port in it.
-    #[cfg(feature = "shell")]
+    #[cfg(any(feature = "shell", feature = "restart-test"))]
     const COUNT: usize = programs::IMAGES.len() + 1;
-    #[cfg(not(feature = "shell"))]
+    #[cfg(not(any(feature = "shell", feature = "restart-test")))]
     const COUNT: usize = programs::IMAGES.len();
     #[cfg(feature = "shell")]
     let images = {
@@ -327,7 +330,15 @@ fn start_root(scheduler: &Scheduler) {
         images[..COUNT - 1].copy_from_slice(&programs::IMAGES);
         images
     };
-    #[cfg(not(feature = "shell"))]
+    // The boot options file's text as one more image, last: the root task of
+    // this test kernel reads its `kill-seed` there. No file, no entry.
+    #[cfg(all(feature = "restart-test", not(feature = "shell")))]
+    let images = {
+        let mut images: [(&str, &[u8]); COUNT] = [("options", arch::boot_options()); COUNT];
+        images[..COUNT - 1].copy_from_slice(&programs::IMAGES);
+        images
+    };
+    #[cfg(not(any(feature = "shell", feature = "restart-test")))]
     let images = programs::IMAGES;
     // A machine without a tree has one entry fewer.
     let count = images.iter().filter(|(_, image)| !image.is_empty()).count();

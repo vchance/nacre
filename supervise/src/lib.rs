@@ -150,16 +150,24 @@ impl<const N: usize> Supervisor<N> {
     /// All services running instance 0 (not yet ready). `None` if `N` is
     /// over [`MAX_SERVICES`].
     pub fn new(specs: [Spec; N]) -> Option<Self> {
-        if N > MAX_SERVICES {
+        Self::new_at(specs, 0)
+    }
+
+    /// As [`Supervisor::new`], with every service running instance `first`:
+    /// for a supervisor that takes over services after an earlier start
+    /// already used the numbers below it (`None` if `first` does not fit a
+    /// service's width).
+    pub fn new_at(specs: [Spec; N], first: u32) -> Option<Self> {
+        if N > MAX_SERVICES || specs.iter().any(|s| first > s.max_instance || first == u32::MAX) {
             return None;
         }
         let slots = specs.map(|spec| Slot {
             spec,
-            state: State::Running { instance: 0, ready_at_ns: None },
+            state: State::Running { instance: first, ready_at_ns: None },
             level: 0,
             recent: [None; MAX_RESTARTS],
             next: 0,
-            last_instance: 0,
+            last_instance: first,
         });
         Some(Self { slots })
     }
@@ -269,5 +277,83 @@ impl<const N: usize> Supervisor<N> {
                 s.state = State::Running { instance, ready_at_ns: Some(now_ns) };
             }
         }
+    }
+}
+
+/// The kill schedule of the in-guest restart tests (`restart-test`, design
+/// note 10.2): a pure function of the seed, so that a client and the root task
+/// that kills for it agree without talking, and a failing run can be repeated.
+pub mod kills {
+    /// SplitMix64: one well-mixed word per `(seed, n)`.
+    pub const fn mix(seed: u64, n: u64) -> u64 {
+        let mut z = seed.wrapping_add(n.wrapping_add(1).wrapping_mul(0x9e37_79b9_7f4a_7c15));
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^ (z >> 31)
+    }
+
+    /// Commits to make after the `n`th restart (the first kill for `n` = 0)
+    /// before the next kill: between 1 and `most`, inclusive. `most` 0 reads
+    /// as 1.
+    pub const fn gap(seed: u64, n: u32, most: u64) -> u64 {
+        let most = if most == 0 { 1 } else { most };
+        1 + mix(seed, n as u64) % most
+    }
+
+    /// How long after the signal the client's next request goes out, in
+    /// microseconds, so that kills land before, among and after a request:
+    /// 0 to 4999.
+    pub const fn skew_us(seed: u64, n: u32) -> u64 {
+        mix(seed ^ 0x5eed, n as u64) % 5000
+    }
+
+    /// What the boot options file asks of the restart test.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct Options {
+        /// `kill-seed=N`: what the schedule is drawn from.
+        pub seed: u64,
+        /// `service-kills=N`: how many times the service is ended (default 3,
+        /// at most [`MOST_KILLS`]).
+        pub kills: u32,
+        /// `restart-test=stale`: the client that calls through a session
+        /// capability of a dead instance, instead of the churn.
+        pub stale: bool,
+    }
+
+    /// The most kills one run asks for: one fewer than the restarts the policy
+    /// allows in a window ([`crate::MAX_RESTARTS`]), since each kill is an
+    /// own restart and the next death would be given up on.
+    pub const MOST_KILLS: u32 = crate::MAX_RESTARTS as u32;
+
+    /// Reads the options text (words split by blanks, `#` starts a comment, as
+    /// the kernel reads its own). `None` without a `kill-seed`, or if a value
+    /// is not a number or is too large. A word it does not know is ignored.
+    pub fn parse_options(text: &[u8]) -> Option<Options> {
+        let mut seed = None;
+        let mut kills = 3;
+        let mut stale = false;
+        for line in text.split(|&b| b == b'\n' || b == b'\r') {
+            let line = line.split(|&b| b == b'#').next().unwrap_or(&[]);
+            for word in line.split(|&b| b == b' ' || b == b'\t' || b == 0) {
+                if let Some(v) = word.strip_prefix(b"kill-seed=") {
+                    seed = Some(number(v)?);
+                } else if let Some(v) = word.strip_prefix(b"service-kills=") {
+                    kills = u32::try_from(number(v)?).ok().filter(|&k| k <= MOST_KILLS)?;
+                } else if let Some(v) = word.strip_prefix(b"restart-test=") {
+                    stale = v == b"stale";
+                }
+            }
+        }
+        Some(Options { seed: seed?, kills, stale })
+    }
+
+    fn number(text: &[u8]) -> Option<u64> {
+        if text.is_empty() {
+            return None;
+        }
+        text.iter().try_fold(0u64, |n, &b| {
+            let d = b.checked_sub(b'0').filter(|d| *d < 10)?;
+            n.checked_mul(10)?.checked_add(u64::from(d))
+        })
     }
 }

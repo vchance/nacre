@@ -91,6 +91,10 @@ struct Session {
     at: usize,
     /// The buffer capability. A later open drops it.
     slot: u64,
+    /// The badge of the call that opened it: the only one that may use it
+    /// (`nacre_blk::session_allows`), so that an old instance of a client
+    /// cannot touch its successor's session (`docs/design-restart.md` 6.4).
+    badge: u64,
 }
 
 /// Serves `clients` until it is gone, or until the root task has asked for a
@@ -154,6 +158,12 @@ pub fn serve(
             }
             continue;
         }
+        if !nacre_blk::session_allows(session.as_ref().map(|s| s.badge), asked, incoming.badge) {
+            drop_slot(brought);
+            let (label, words) = reply_of(Status::Invalid);
+            finish(answer_slot, label, words, None);
+            continue;
+        }
         let dropped = matches!(asked, op::READ | op::WRITE | op::FLUSH);
         let shift = if dropped {
             let found = presented(brought, &roots);
@@ -200,10 +210,16 @@ pub fn serve(
                 brought,
                 incoming.message.slots[1],
                 bytes,
+                incoming.badge,
             ),
             Ok(Action::Info) => {
                 drop_slot(brought);
-                info_answer(&mut gone, &session, &info, guarded_copy)
+                // The record goes in the buffer of the caller's own session. A
+                // caller with none (a new instance of a client, whose
+                // predecessor's session is still here) gets the four words:
+                // the old buffer may be gone, and a copy into it must not
+                // retire the device.
+                info_answer(&mut gone, session.as_ref().filter(|s| s.badge == incoming.badge), &info, guarded_copy)
             }
             Ok(Action::Read { block, bytes, .. }) => {
                 let Some(absolute) = placed(&shift, block) else {
@@ -309,6 +325,7 @@ fn open_session(
     brought: u16,
     extra: u16,
     bytes: u64,
+    badge: u64,
 ) -> (u32, [u64; 4]) {
     let slot = u64::from(brought);
     if brought == NO_SLOT || extra != NO_SLOT {
@@ -319,13 +336,13 @@ fn open_session(
         let _ = delete(slot);
         return reply_of(Status::Invalid);
     }
-    *session = Some(Session { bytes, at: buffers.at, slot });
+    *session = Some(Session { bytes, at: buffers.at, slot, badge });
     reply_of(Status::Ok)
 }
 
 fn info_answer(
     gone: &mut bool,
-    session: &Option<Session>,
+    session: Option<&Session>,
     info: &Info,
     guarded_copy: bool,
 ) -> (u32, [u64; 4]) {
