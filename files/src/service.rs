@@ -15,6 +15,7 @@ use nacre_fs::{BlockDevice, Durability, Error, FileFlags, Fs, Handle, Kind, Open
 
 use crate::proto::{
     self, BUFFER, COMMIT_BYTES, DURABLE, HANDLES, ID_BYTES, OP_MASK, PATH_MAX, ROOT_HANDLE, SESSION_BADGE, SESSIONS,
+    GENERATION_SHIFT, INSTANCE_SHIFT, MAX_INSTANCE, NONCE_BITS, NONCE_SHIFT,
     TXN_BYTES, TXN_ITEMS, TXNS, VERSION_BYTES, flag, kind, mark, op, status,
 };
 
@@ -221,6 +222,8 @@ pub struct Service<D: BlockDevice + Clone> {
     /// sequence number an answer carries goes with it (F3 review, F-18).
     generation: u64,
     nonce: u64,
+    /// Which instance of the service this is, in every badge and generation.
+    instance: u64,
     last_checkpoint: u64,
     last_retention: u64,
     /// The pool was opened again after a failure and no checkpoint has
@@ -253,10 +256,24 @@ impl<D: BlockDevice + Clone> Service<D> {
             sessions: [const { None }; SESSIONS],
             generation: 1,
             nonce: 0,
+            instance: 0,
             last_checkpoint: 0,
             last_retention: 0,
             unproven: false,
         }
+    }
+
+    /// This service as instance `instance` (`docs/design-restart.md` 6.2): no
+    /// badge or generation it makes equals one of another instance's. `None`
+    /// past [`MAX_INSTANCE`]. Before any session is opened.
+    #[must_use]
+    pub fn with_instance(mut self, instance: u32) -> Option<Self> {
+        if instance > MAX_INSTANCE {
+            return None;
+        }
+        self.instance = u64::from(instance);
+        self.generation = self.instance << GENERATION_SHIFT | 1;
+        Some(self)
     }
 
     /// The pool, for tests and for the program's own reports.
@@ -320,8 +337,12 @@ impl<D: BlockDevice + Clone> Service<D> {
         let rights = Rights((grant & u64::from(Rights::ALL.0)) as u16);
         let mut handles = vec![None; HANDLES];
         handles[ROOT_HANDLE as usize - 1] = Some(fs.root().derive(rights));
+        // The nonce never wraps into the instance's bits: used up, no more sessions.
+        if self.nonce + 1 >= 1 << NONCE_BITS {
+            return Err(status::FULL);
+        }
         self.nonce += 1;
-        let badge = SESSION_BADGE | self.nonce << 3 | slot as u64;
+        let badge = SESSION_BADGE | self.instance << INSTANCE_SHIFT | self.nonce << NONCE_SHIFT | slot as u64;
         self.sessions[slot] = Some(Session {
             maps: demand::Maps::default(),
             badge,
@@ -426,6 +447,11 @@ impl<D: BlockDevice + Clone> Service<D> {
         let read_only = self.unproven;
         let device = fs.into_device();
         let spare = device.clone();
+        // The reopen count is the low half of the generation and must not carry
+        // into the instance: used up, the service answers `FAILED` from here on.
+        if self.generation & u64::from(u32::MAX) == u64::from(u32::MAX) {
+            return;
+        }
         self.generation += 1;
         for session in self.sessions.iter_mut().flatten() {
             session.txns.clear();

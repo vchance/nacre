@@ -256,11 +256,23 @@ pub mod net {
     /// `net`'s slots, as `root` fills them: the endpoint it serves (unbadged:
     /// only the service can mint grants, 6.1), a send right to `vnet`'s
     /// endpoint badged `VNET_BADGE`, and the entropy capability. The argument
-    /// is 0 for an address from DHCP (stage N4), else the static address in
-    /// the low 32 bits and the gateway above; the prefix is 24.
+    /// is, from the low bit up: the static address (32 bits; 0 for an address
+    /// from DHCP, stage N4), the gateway's last octet (8; the prefix is 24, so
+    /// the gateway is on the address's subnet) and the instance number (24;
+    /// `nacre_net::grant::MAX_INSTANCE` at most), which this program puts in
+    /// every grant generation (`docs/design-restart.md` 6.2).
     pub const SERVICE: u64 = 0;
     pub const VNET: u64 = 1;
     pub const ENTROPY: u64 = 2;
+    /// The argument for `net`: `ip` (0.0.0.0 for DHCP), the gateway's last
+    /// octet, and the instance (`nacre_net::grant::pack_argument`).
+    pub const fn argument(ip: [u8; 4], gateway_host: u8, instance: u32) -> u64 {
+        nacre_net::grant::pack_argument(ip, gateway_host, instance)
+    }
+    /// The address, the gateway and the instance an argument carries.
+    pub const fn split(argument: u64) -> ([u8; 4], [u8; 4], u32) {
+        nacre_net::grant::unpack_argument(argument)
+    }
     /// The badge `root` puts on `net`'s copy of `vnet`'s endpoint, and the
     /// only one `vnet` accepts an `ATTACH` through.
     pub const VNET_BADGE: u64 = 0x6e65_7401;

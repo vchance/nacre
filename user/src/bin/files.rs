@@ -37,20 +37,21 @@ fn main(argument: usize) {
     // slots to anything else.
     slots::reserve(wiring::SERVICE);
     slots::reserve(wiring::CLOCK);
-    match argument {
+    let instance = (argument >> wiring::ROLE_BITS) as u32;
+    match argument & ((1 << wiring::ROLE_BITS) - 1) {
         wiring::ROLE_SERVICE => {
-            let error = serve();
+            let error = serve(instance);
             println!("files: WRONG, the service stopped: {error:?}");
         }
         wiring::ROLE_DISK_SERVICE => {
             slots::reserve(DISK);
-            let error = serve_disk();
+            let error = serve_disk(instance);
             println!("files: WRONG, the service stopped: {error:?}");
         }
         wiring::ROLE_DISK_RANGE => {
             slots::reserve(DISK);
             slots::reserve(RANGE);
-            let error = serve_disk_range();
+            let error = serve_disk_range(instance);
             println!("files: WRONG, the service stopped: {error:?}");
         }
         wiring::ROLE_NOTE => match note() {
@@ -402,18 +403,18 @@ impl Shared {
     }
 }
 
-fn serve() -> Error {
+fn serve(instance: u32) -> Error {
     let device = match ram_device() {
         Ok(device) => device,
         Err(error) => return error,
     };
-    match run_service(device, POOL_BLOCKS, "in memory", None) {
+    match run_service(device, POOL_BLOCKS, "in memory", None, instance) {
         Ok(never) => match never {},
         Err(error) => error,
     }
 }
 
-fn serve_disk() -> Error {
+fn serve_disk(instance: u32) -> Error {
     let device = match DiskDevice::open() {
         Ok(device) => device,
         Err(error) => {
@@ -422,20 +423,20 @@ fn serve_disk() -> Error {
         }
     };
     let blocks = device.fs_blocks;
-    match run_service(device, blocks, "on the data partition", Some(device.nacre)) {
+    match run_service(device, blocks, "on the data partition", Some(device.nacre), instance) {
         Ok(never) => match never {},
         Err(error) => error,
     }
 }
 
-fn serve_disk_range() -> Error {
+fn serve_disk_range(instance: u32) -> Error {
     let device = match DiskDevice::open_range() {
         Ok(device) => device,
         Err(error) => return error,
     };
     let blocks = device.fs_blocks;
     // The pool is there already, or the first start refused the partition.
-    match run_service(device, blocks, "on the data partition through the driver", Some(false)) {
+    match run_service(device, blocks, "on the data partition through the driver", Some(false), instance) {
         Ok(never) => match never {},
         Err(error) => error,
     }
@@ -456,6 +457,7 @@ fn run_service<D: BlockDevice + Clone>(
     blocks: u64,
     place: &str,
     disk: Option<bool>,
+    instance: u32,
 ) -> Result<core::convert::Infallible, Error> {
     // Before any thread but this one, and nothing else calls `recover`.
     guarded::arm()?;
@@ -507,7 +509,10 @@ fn run_service<D: BlockDevice + Clone>(
     if how == Opened::OlderRoot {
         println!("files: the newest root does not read; opened READ-ONLY at an older one");
     }
-    let mut service = Service::new(fs, Config::F3);
+    let Some(mut service) = Service::new(fs, Config::F3).with_instance(instance) else {
+        println!("files: WRONG, instance {instance} is past the limit");
+        return Err(Error::Invalid);
+    };
     let mut private = vec![0u8; BUFFER];
     let verb = if how == Opened::Formatted { "serving" } else { "opened" };
     println!("files: {verb} a pool of {} KiB {place}, {SESSIONS} sessions at most", blocks * 4);

@@ -33,6 +33,22 @@ pub const OP_MASK: u32 = 0xff;
 /// Set in the badge of a session's endpoint capability, and never in a
 /// grant's.
 pub const SESSION_BADGE: u64 = 1 << 63;
+/// Bits of an instance number (`docs/design-restart.md` 6.2). A session badge
+/// is `SESSION_BADGE`, the instance, a 40-bit nonce and a 3-bit place; a
+/// generation is the instance above 32 bits of reopens.
+pub const INSTANCE_BITS: u32 = 20;
+/// The largest instance number: the supervisor starts no more than that many
+/// instances in a boot.
+pub const MAX_INSTANCE: u32 = (1 << INSTANCE_BITS) - 1;
+/// Where the nonce starts in a session badge, above the 3-bit place.
+pub const NONCE_SHIFT: u32 = 3;
+/// Bits of the nonce.
+pub const NONCE_BITS: u32 = 40;
+/// Where the instance starts in a session badge.
+pub const INSTANCE_SHIFT: u32 = NONCE_SHIFT + NONCE_BITS;
+/// Where the instance starts in a generation.
+pub const GENERATION_SHIFT: u32 = 32;
+const _: () = assert!(INSTANCE_SHIFT + INSTANCE_BITS == 63);
 /// Bytes of a commit's id that an answer carries.
 pub const ID_BYTES: usize = 16;
 /// Bytes of one entry of `VERSIONS` and of `COMMITS`.

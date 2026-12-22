@@ -253,3 +253,63 @@ proptest! {
         }
     }
 }
+
+/// Restart (`docs/design-restart.md` 6.2): instance *n* makes generations from
+/// its own range, so no badge of one instance is a match in another.
+#[test]
+fn instances_never_make_the_same_badge_and_refuse_each_others() {
+    use std::collections::HashSet;
+    let mut seen = HashSet::new();
+    let mut stale = Vec::new();
+    let mut trees: Vec<Tree> = [0u32, 1, 2, 1000, grant::MAX_INSTANCE]
+        .into_iter()
+        .map(|n| Tree::with_instance(Spec::everything(40), n).unwrap())
+        .collect();
+    for t in &mut trees {
+        // Several rounds of make and revoke reuse the same nodes.
+        for _ in 0..3 {
+            let (a, badge) = t.derive(0, narrow()).unwrap();
+            assert!(seen.insert(badge), "badge {badge:#x} made twice");
+            t.revoke(0, a).unwrap();
+            stale.push(badge);
+        }
+        let (_, live) = t.derive(0, narrow()).unwrap();
+        assert!(seen.insert(live));
+        stale.push(live);
+    }
+    // Every badge made by another instance (live or revoked) is refused:
+    // never `Ok`.
+    for (n, t) in trees.iter().enumerate() {
+        for (k, badge) in stale.iter().enumerate() {
+            if k / 4 != n {
+                assert!(matches!(t.find(*badge), Err(Error::Revoked | Error::Unknown)), "instance {n} took badge {k}");
+            }
+        }
+    }
+    // The root grant is the same in every instance: it outlives them.
+    assert!(trees.iter().all(|t| t.root_badge() == 1 && t.find(1) == Ok(0)));
+    assert!(Tree::with_instance(Spec::everything(1), grant::MAX_INSTANCE + 1).is_none());
+}
+
+#[test]
+fn a_node_retires_at_the_end_of_its_instance_not_into_the_next() {
+    let mut a = Tree::with_instance(Spec::everything(10), 3).unwrap();
+    let (n, _) = a.derive(0, narrow()).unwrap();
+    a.age(n, a.limit());
+    assert_eq!(a.limit(), (4u64 << grant::INSTANCE_SHIFT) - 1);
+    a.revoke(0, n).unwrap();
+    assert!(a.retired(n), "instance 3 does not run into instance 4's range");
+    let next = Tree::with_instance(Spec::everything(10), 4).unwrap();
+    assert!(a.limit() < next.limit());
+}
+
+#[test]
+fn the_start_argument_round_trips_for_dhcp_and_static() {
+    // DHCP (no address) with an instance that is not 0 is not the argument 0.
+    let a = grant::pack_argument([0; 4], 0, 5);
+    assert_ne!(a, 0);
+    assert_eq!(grant::unpack_argument(a), ([0; 4], [0; 4], 5));
+    assert_eq!(grant::unpack_argument(grant::pack_argument([0; 4], 0, 0)).0, [0; 4]);
+    let a = grant::pack_argument([10, 0, 2, 15], 2, grant::MAX_INSTANCE);
+    assert_eq!(grant::unpack_argument(a), ([10, 0, 2, 15], [10, 0, 2, 2], grant::MAX_INSTANCE));
+}

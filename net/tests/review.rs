@@ -240,7 +240,7 @@ fn s3_one_session_holds_at_most_a_few_frames_pings_and_queued_frames() {
 
 #[test]
 fn b2_the_generation_has_59_bits_and_a_node_at_the_end_is_retired() {
-    use nacre_net::grant::{Error, Tree, GEN_BITS, MAX_GENERATION};
+    use nacre_net::grant::{Error, Tree, GEN_BITS, MAX_GENERATION, MAX_INSTANCE};
     assert_eq!(GEN_BITS, 59);
     assert_eq!(MAX_GENERATION, (1 << 59) - 1);
     // The old layout wrapped at 2^32 revocations of one node: that is no
@@ -251,7 +251,8 @@ fn b2_the_generation_has_59_bits_and_a_node_at_the_end_is_retired() {
     assert_eq!(grant::badge(1, 0), 0);
     assert_eq!(grant::badge(1, MAX_GENERATION + 1), 0);
 
-    let mut t = Tree::new(Spec::everything(10));
+    // The last instance's share of generations ends at the 59th bit.
+    let mut t = Tree::with_instance(Spec::everything(10), MAX_INSTANCE).unwrap();
     let (a, first) = t.derive(0, Spec { sockets: 1, ..Spec::everything(0) }).unwrap();
     t.age(a, MAX_GENERATION - 1);
     t.revoke(0, a).unwrap();
@@ -279,8 +280,8 @@ fn b2_the_generation_has_59_bits_and_a_node_at_the_end_is_retired() {
 
 #[test]
 fn b2_the_grant_tree_keeps_working_with_a_retired_node() {
-    use nacre_net::grant::{Tree, MAX_GENERATION};
-    let mut t = Tree::new(Spec::everything(100));
+    use nacre_net::grant::{Tree, MAX_GENERATION, MAX_INSTANCE};
+    let mut t = Tree::with_instance(Spec::everything(100), MAX_INSTANCE).unwrap();
     let (a, _) = t.derive(0, Spec { sockets: 1, ..Spec::everything(0) }).unwrap();
     t.age(a, MAX_GENERATION);
     t.revoke(0, a).unwrap();
