@@ -315,9 +315,82 @@ impl Latch {
         self.0 |= writes_refused;
     }
 
+    /// An instance's report, which may be missing: `Some(refused)` is what
+    /// the driver said of itself, `None` is no answer (a failed or timed-out
+    /// `INFO`, or an instance that was killed between serving and being
+    /// asked). A missing report counts as a refusal: the latch fails closed,
+    /// so that later instances start read-only.
+    pub fn observe_report(&mut self, writes_refused: Option<bool>) {
+        self.observe(writes_refused.unwrap_or(true));
+    }
+
     /// Whether later instances are to be started read-only.
     pub const fn is_set(&self) -> bool {
         self.0
+    }
+}
+
+/// Client badges whose session at the driver could not be released, kept so
+/// that the release is tried again before the next start: a timed-out
+/// `RELEASE` must not leave every successor's `OPEN` answered `FULL`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Pending {
+    badges: [u64; Pending::MOST],
+    len: usize,
+}
+
+impl Pending {
+    /// Badges kept. A client is one instance at a time, so a handful is plenty;
+    /// when full the oldest is dropped (its session is replaced by the next
+    /// release of the same driver, or dies with the driver).
+    pub const MOST: usize = 8;
+
+    /// None kept.
+    pub const fn new() -> Self {
+        Pending { badges: [0; Pending::MOST], len: 0 }
+    }
+
+    /// Keeps `badge` (once).
+    pub fn push(&mut self, badge: u64) {
+        if self.badges[..self.len].contains(&badge) {
+            return;
+        }
+        if self.len == Self::MOST {
+            self.badges.copy_within(1.., 0);
+            self.len -= 1;
+        }
+        self.badges[self.len] = badge;
+        self.len += 1;
+    }
+
+    /// Tries `release` for each kept badge; those it answers `true` for are
+    /// let go. Returns how many are left.
+    pub fn retry(&mut self, mut release: impl FnMut(u64) -> bool) -> usize {
+        let mut kept = 0;
+        for i in 0..self.len {
+            let badge = self.badges[i];
+            if !release(badge) {
+                self.badges[kept] = badge;
+                kept += 1;
+            }
+        }
+        self.len = kept;
+        kept
+    }
+
+    /// Forgets all: the driver instance they were sessions of is gone.
+    pub fn clear(&mut self) {
+        self.len = 0;
+    }
+
+    /// How many are kept.
+    pub const fn len(&self) -> usize {
+        self.len
+    }
+
+    /// Whether none are kept.
+    pub const fn is_empty(&self) -> bool {
+        self.len == 0
     }
 }
 

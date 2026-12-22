@@ -75,6 +75,7 @@ fn main(argument: usize) {
         slots::reserve(SERVING);
         GIVEN.store(1, Relaxed);
     }
+    user::blockserve::set_trace(asked.trace);
     if asked.instance != 0 {
         println!("block: instance {}", asked.instance);
     }
@@ -93,7 +94,14 @@ fn scan() -> Result<(), &'static str> {
         match decide(function.vendor, function.device, function.quality) {
             BeforeClaim::Refuse(Refuse::NotBlock) => index += 1,
             BeforeClaim::Refuse(_) => return Err("virtio-blk was refused before it was claimed"),
-            BeforeClaim::Proceed(mark) => return bring(index, function.address, mark),
+            BeforeClaim::Proceed(mark) => {
+                // The function the supervisor claimed must be the one this
+                // scan chose: it is held by someone, with the mark it shows.
+                if GIVEN.load(Relaxed) != 0 && function.quality & abi::dma::quality::CLAIMED == 0 {
+                    return Err("the function given is not the one this driver chose");
+                }
+                return bring(index, function.address, mark);
+            }
         }
     }
 }

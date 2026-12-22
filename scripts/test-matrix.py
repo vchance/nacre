@@ -1940,6 +1940,7 @@ def run_restart(machine, name, log, timeout):
     `machine["kills"]` times while the client commits, and starts it again each
     time. Across the sweep at least one kill must have landed among a request."""
     texts, problems, mid = [], [], 0
+    driver_mid = 0
     stale = machine["stale"]
     for i in range(1 if stale else RESTART_SWEEP):
         seed = (machine["seed"] + i) & 0xffff_ffff
@@ -1947,8 +1948,11 @@ def run_restart(machine, name, log, timeout):
         texts.append(text)
         problems += [f"seed {seed}: {p}" for p in found]
         mid += len(MID_REQUEST.findall(text))
+        driver_mid += driver_kills_mid_request(text)
         if found:
             break
+    if machine.get("driver") and not problems and driver_mid == 0:
+        problems.append("no end of the driver of the sweep landed in the middle of a write or flush")
     if machine.get("driver") and not problems:
         # A client that keeps its session capability of the file service
         # across a restart of the driver, and calls through it.
@@ -1958,7 +1962,7 @@ def run_restart(machine, name, log, timeout):
         problems += [f"stale, seed {seed}: {p}" for p in found]
     if not stale and not problems and mid == 0:
         problems.append("no kill of the sweep landed among a request: the harness does not reach them")
-    return "".join(texts) + f"===== {mid} kills among a request =====\n", problems
+    return "".join(texts) + f"===== {mid} kills among a request, {driver_mid} of the driver mid write or flush =====\n", problems
 
 
 def run_restart_once(machine, name, log, timeout, seed):
@@ -2043,6 +2047,8 @@ def run_driver_giveup(machine, name, log, timeout):
         problems.append(f"saw '{PANIC.search(text).group(0)}'")
     problems += [f"missing '{line}'" for line in (
         "root: the storage driver given up after 5 restarts (Limit)",
+        # The client's calls were answered `GONE`, not left to wait.
+        "files: WRONG, the restart client failed: could not open a session after the restart",
         "root: starting the NVMe driver once more, to flush and shut the drive down",
         "nvme: shutdown-only start: flushed, and the drive reports shutdown complete: safe to power off",
         "all programs done, kernel still running",
@@ -2071,6 +2077,18 @@ def run_driver_giveup(machine, name, log, timeout):
     if not problems:
         os.remove(disk)
     return text, problems
+
+
+def driver_kills_mid_request(text):
+    """How many ends of the storage driver landed in the middle of a write or
+    flush: the last traced line before the end is a `drv: begin` with no
+    `drv: done` after it."""
+    mid = 0
+    for end in re.finditer(r"^root: the storage driver \(instance \d+\) ended", text, re.MULTILINE):
+        before = text[:end.start()]
+        if before.rfind("drv: begin") > before.rfind("drv: done"):
+            mid += 1
+    return mid
 
 
 def check_driver_restarts(text, kills, nvme, stale):

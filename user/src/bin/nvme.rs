@@ -90,6 +90,7 @@ fn main(argument: usize) {
         zero_run();
         return;
     }
+    user::blockserve::set_trace(asked.trace);
     if asked.instance != 0 {
         println!("nvme: instance {}", asked.instance);
     }
@@ -211,6 +212,12 @@ fn bring_up(given: bool) -> Result<Up, &'static str> {
     // end must not spend it. Its mark is what `DMA_INFO` says of it.
     let (function, claimed) = if given {
         let (mark, _, _) = dma_info(FUNCTION).map_err(|_| "the driver was not given a function")?;
+        // It must be the function this driver chose (`find`): held by someone,
+        // and with the mark that `find` saw.
+        let bits = abi::dma::quality::CONFINED | abi::dma::quality::WEAKER | abi::dma::quality::TRUSTED;
+        if quality & abi::dma::quality::CLAIMED == 0 || (quality ^ mark) & bits != 0 {
+            return Err("the function given is not the one this driver chose");
+        }
         (FUNCTION, mark)
     } else {
         pci_claim(CONTROL, address).map_err(|_| "the function could not be claimed")?
@@ -282,6 +289,13 @@ fn identity_line(namespace: &Namespace) {
 /// writes nothing (`docs/design-restart.md` decision 6).
 fn shutdown_only(asked: nacre_blk::driver::Parsed) -> Result<(), &'static str> {
     let mut up = bring_up(asked.function_given)?;
+    // An argument lowers authority in every mode (this one writes nothing, but
+    // the gate stays withdrawn for the boot all the same).
+    #[cfg(feature = "nvme-write")]
+    if asked.read_only && up.controller.has_gate() {
+        up.controller.withdraw_gate();
+        println!("nvme: WRITE GATE WITHDRAWN: an earlier instance withdrew it, and it stays withdrawn for this boot");
+    }
     identity_line(&up.namespace);
     match up.controller.shutdown() {
         Ok(()) => {

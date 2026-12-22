@@ -1152,6 +1152,10 @@ fn virtio_steps(boot: &Boot, asked: &mut Option<u64>) -> Result<(), &'static str
                 supervise_storage::run(boot, nvme, files_ep, grants, driver_ep, function, first, range);
             driver = outcome.driver;
             again = Some(outcome.range);
+            // A given-up pair closed the driver's endpoint: nothing to send a shutdown through.
+            if outcome.closed {
+                *asked = None;
+            }
             result?;
         }
     }

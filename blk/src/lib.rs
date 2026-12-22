@@ -110,6 +110,9 @@ pub mod driver {
     /// The supervisor claimed the function and gave it in the function slot:
     /// the driver does not claim it (and its death does not spend it).
     pub const FUNCTION_GIVEN: u64 = 1 << 9;
+    /// Print a line before and after each write and flush, so that a test can
+    /// see whether an end landed in the middle of one (`docs/restart-r5.md`).
+    pub const TRACE: u64 = 1 << 10;
     /// Where the instance number starts.
     pub const INSTANCE_SHIFT: u32 = 16;
 
@@ -122,15 +125,18 @@ pub mod driver {
         pub read_only: bool,
         /// The function is in the function slot.
         pub function_given: bool,
+        /// Trace writes and flushes.
+        pub trace: bool,
         /// This instance's number (0 for the first start).
         pub instance: u32,
     }
 
     /// The argument for `mode`, `instance` and the flags.
-    pub const fn argument(mode: u64, instance: u32, read_only: bool, function_given: bool) -> u64 {
+    pub const fn argument(mode: u64, instance: u32, read_only: bool, function_given: bool, trace: bool) -> u64 {
         (mode & ((1 << MODE_BITS) - 1))
             | if read_only { READ_ONLY } else { 0 }
             | if function_given { FUNCTION_GIVEN } else { 0 }
+            | if trace { TRACE } else { 0 }
             | (instance as u64) << INSTANCE_SHIFT
     }
 
@@ -140,6 +146,7 @@ pub mod driver {
             mode: argument & ((1 << MODE_BITS) - 1),
             read_only: argument & READ_ONLY != 0,
             function_given: argument & FUNCTION_GIVEN != 0,
+            trace: argument & TRACE != 0,
             instance: (argument >> INSTANCE_SHIFT) as u32,
         }
     }
@@ -150,12 +157,14 @@ pub mod driver {
 
         #[test]
         fn an_argument_round_trips_and_old_ones_still_read() {
-            for (mode, instance, ro, given) in [(0, 0, false, false), (4, 7, true, true), (2, u32::MAX, false, true)] {
-                let parsed = parse(argument(mode, instance, ro, given));
-                assert_eq!(parsed, Parsed { mode, read_only: ro, function_given: given, instance });
+            for (mode, instance, ro, given, trace) in
+                [(0, 0, false, false, false), (4, 7, true, true, true), (2, u32::MAX, false, true, false)]
+            {
+                let parsed = parse(argument(mode, instance, ro, given, trace));
+                assert_eq!(parsed, Parsed { mode, read_only: ro, function_given: given, trace, instance });
             }
             // The report and zero sticks pass 2 and 3 alone.
-            assert_eq!(parse(2), Parsed { mode: 2, read_only: false, function_given: false, instance: 0 });
+            assert_eq!(parse(2), Parsed { mode: 2, read_only: false, function_given: false, trace: false, instance: 0 });
             assert_eq!(parse(3).mode, 3);
             assert_eq!(parse(0).mode, SERVE);
         }

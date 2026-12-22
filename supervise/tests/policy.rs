@@ -424,3 +424,37 @@ fn the_storage_pair_starts_at_its_own_instances_and_a_driver_death_cascades() {
     latch.observe(false);
     assert!(latch.is_set());
 }
+
+#[test]
+fn a_missing_report_sets_the_latch_and_unreleased_badges_are_retried() {
+    use nacre_supervise::{Latch, Pending};
+    let mut latch = Latch::new();
+    latch.observe_report(Some(false));
+    assert!(!latch.is_set());
+    latch.observe_report(None);
+    assert!(latch.is_set());
+    latch.observe_report(Some(false));
+    assert!(latch.is_set());
+
+    // Several badges whose release timed out (a driver with queued calls from
+    // the dead clients): each is tried again before every start, and only the
+    // ones that now succeed are let go.
+    let mut pending = Pending::new();
+    for badge in [10, 11, 12, 11] {
+        pending.push(badge);
+    }
+    assert_eq!(pending.len(), 3);
+    assert_eq!(pending.retry(|b| b == 11), 2);
+    let mut seen = [0u64; 4];
+    let mut n = 0;
+    assert_eq!(pending.retry(|b| { seen[n] = b; n += 1; false }), 2);
+    assert_eq!(&seen[..n], &[10, 12]);
+    assert_eq!(pending.retry(|_| true), 0);
+    assert!(pending.is_empty());
+    for badge in 0..20 {
+        pending.push(badge);
+    }
+    assert_eq!(pending.len(), Pending::MOST);
+    pending.clear();
+    assert!(pending.is_empty());
+}

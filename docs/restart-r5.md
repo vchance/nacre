@@ -129,3 +129,39 @@ capability per kill.
 * Slots: the root task has 32; finished helper domains are now deleted at once.
 * Not run: the sticky read-only path in the guest; a real controller's cache;
   the full matrix.
+
+## After review
+
+* **Order of a driver's death:** `files` is stopped (`DOMAIN_END`), the driver's
+  budget is destroyed (windows gone, bus mastering off), and only then the files
+  budget, whose session buffer was mapped in the driver's space. A driver run
+  under the test kernels prints `drv: begin write|flush N` and `drv: done N`
+  around each write and flush (`nacre_blk::driver::TRACE`); the matrix requires at
+  least one end of the sweep to land with a `begin` and no `done`, with 0 IOMMU
+  faults still. (Seed 5: 1 of 9 kills.)
+* **`RELEASE` that fails** is kept (`nacre_supervise::Pending`, host-tested) and
+  tried again before every files start; the list is cleared when the driver dies.
+* **The latch fails closed:** an `INFO` that fails or times out, or an instance
+  killed between serving and `INFO`, counts as `WRITES_REFUSED`
+  (`Latch::observe_report`, host-tested), so later instances start read-only.
+* A files start that fails after a cascade, or after its own death, goes through
+  the same restart loop (backoff, give-up with the endpoint closed).
+* `files_died` first looks at the driver: if it has ended, the driver's path is
+  taken and nothing is sent to it.
+* `shutdown_only` honours `READ_ONLY`. A function that is not held, or whose mark
+  differs from what the driver's own scan saw, is refused loudly. Without a
+  function of the supervisor's own the pair is given up at once.
+* The stale-capability probe proves only that revoking the instance's node
+  revoked what hung from it (the probe is derived from that node).
+* A given-up pair tells `virtio_steps` that the driver endpoint is closed, so no
+  `SHUTDOWN` is derived from a deleted slot.
+
+### Known limit: how long `driver_died` blocks
+
+It runs inline in the supervision loop. Worst case: a backoff (up to 10 s), a
+driver that never serves (`DRIVER_PATIENCE`, 120 s) and ends only on
+`DOMAIN_END` (10 s), the calls to the new driver (`INFO`, `RANGE`: 45 s each),
+and a `RELEASE` (45 s). While it runs nothing else in the loop is served. Once
+net supervision (N6, `netsup.rs`) shares a loop with this, an event of the other
+service waits that long; the two need either separate waiters or this to become
+a state machine. Not done here.

@@ -10,6 +10,18 @@ use crate::{
     reply, Error, Message, BUDGET, NEVER, NO_SLOT,
 };
 
+/// Whether writes and flushes are traced (`nacre_blk::driver::TRACE`).
+static TRACE: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+/// The number of the next traced request.
+static TRACED: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+/// Turns the trace of writes and flushes on or off: a line `drv: begin ...`
+/// before the device is asked and `drv: done N` after, so that an end of the
+/// driver that lands in the middle of one shows as a `begin` with no `done`.
+pub fn set_trace(on: bool) {
+    TRACE.store(on, core::sync::atomic::Ordering::Relaxed);
+}
+
 /// What the device made of a request.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Outcome {
@@ -272,7 +284,7 @@ pub fn serve(
                     finish(answer_slot, label, words, None);
                     continue;
                 }
-                transfer(&mut gone, &session, bytes, block, || device.write(absolute, bytes))
+                transfer(&mut gone, &session, bytes, block, || traced("write", || device.write(absolute, bytes)))
             }
             Ok(Action::Narrow { start, blocks, write }) => {
                 drop_slot(brought);
@@ -281,7 +293,7 @@ pub fn serve(
                 range_write = write;
                 reply_of(Status::Ok)
             }
-            Ok(Action::Flush) => transfer(&mut gone, &session, 0, 0, || device.flush()),
+            Ok(Action::Flush) => transfer(&mut gone, &session, 0, 0, || traced("flush", || device.flush())),
         };
         finish(answer_slot, label, words, None);
     }
@@ -418,6 +430,18 @@ fn transfer(
             (answer::TIMEOUT, [0; 4])
         }
     }
+}
+
+fn traced(what: &str, post: impl FnOnce() -> Outcome) -> Outcome {
+    use core::sync::atomic::Ordering::Relaxed;
+    if !TRACE.load(Relaxed) {
+        return post();
+    }
+    let n = TRACED.fetch_add(1, Relaxed);
+    crate::println!("drv: begin {what} {n}");
+    let outcome = post();
+    crate::println!("drv: done {n}");
+    outcome
 }
 
 fn drop_slot(slot: u16) {
