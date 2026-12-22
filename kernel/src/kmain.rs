@@ -32,6 +32,8 @@ compile_error!("restart-test is the x86-64 block kernel with the options image: 
 // that is not the test drive's.
 #[cfg(all(feature = "restart-test", feature = "nvme-write", not(feature = "nvme-restart-test")))]
 compile_error!("restart-test is not for a kernel that writes an NVMe drive: only as nvme-restart-test, on the test drive");
+#[cfg(all(feature = "net-restart-test", any(not(target_arch = "x86_64"), feature = "shell", feature = "scale", feature = "block", feature = "restart-test", feature = "net-tcp")))]
+compile_error!("net-restart-test is the x86-64 net-dhcp kernel with the options image: not with shell, scale, block, restart-test or net-tcp");
 #[cfg(all(feature = "storage-bench", any(feature = "shell", feature = "scale", feature = "nvme-report", feature = "nvme-zero", feature = "net", feature = "net-service")))]
 compile_error!("the storage bench is a kernel of its own: only with block and nvme-write");
 
@@ -338,9 +340,9 @@ fn start_root(scheduler: &Scheduler) {
     use nacre_core::object::Service;
     // With the shell, the root task also gets the device tree, if the machine
     // has one, as if it were an image: it finds the serial port in it.
-    #[cfg(any(feature = "shell", feature = "restart-test"))]
+    #[cfg(any(feature = "shell", feature = "restart-test", feature = "net-restart-test"))]
     const COUNT: usize = programs::IMAGES.len() + 1;
-    #[cfg(not(any(feature = "shell", feature = "restart-test")))]
+    #[cfg(not(any(feature = "shell", feature = "restart-test", feature = "net-restart-test")))]
     const COUNT: usize = programs::IMAGES.len();
     #[cfg(feature = "shell")]
     let images = {
@@ -351,13 +353,13 @@ fn start_root(scheduler: &Scheduler) {
     };
     // The boot options file's text as one more image, last: the root task of
     // this test kernel reads its `kill-seed` there. No file, no entry.
-    #[cfg(all(feature = "restart-test", not(feature = "shell")))]
+    #[cfg(all(any(feature = "restart-test", feature = "net-restart-test"), not(feature = "shell")))]
     let images = {
         let mut images: [(&str, &[u8]); COUNT] = [("options", arch::boot_options()); COUNT];
         images[..COUNT - 1].copy_from_slice(&programs::IMAGES);
         images
     };
-    #[cfg(not(any(feature = "shell", feature = "restart-test")))]
+    #[cfg(not(any(feature = "shell", feature = "restart-test", feature = "net-restart-test")))]
     let images = programs::IMAGES;
     // A machine without a tree has one entry fewer.
     let count = images.iter().filter(|(_, image)| !image.is_empty()).count();

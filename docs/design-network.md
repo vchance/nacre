@@ -169,6 +169,9 @@ Today `root` lends the whole device control (2.2 item 5). Proposed
 With `CONTROL_SLOT` still lent (decision 5 refused), `vnet` does steps 1 to 2
 itself, as `block` does.
 
+From N6 the root task keeps the function and BAR capabilities (the driver is
+restartable), where this section had it keep none: `docs/restart-n6.md`.
+
 ### 4.2 Features
 
 Read from virtio 1.2 section 5.1 when the code is written. Names are given
