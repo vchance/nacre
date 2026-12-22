@@ -53,15 +53,16 @@ refers to the old driver.
   to the new vnet; ending it, as the cascade does` and the N6 cascade runs
   (end and reap `net`, start the next instance, uncounted). A kill of `net`
   itself is unchanged.
-* The policy is `nacre_supervise` unchanged. **W0's `Action::Rewire` was not on
-  `origin` (no `rewire-w0` branch) when this was written**, so root reads a
-  cascade `Restart { counted: false }` for `net` as "rewire if possible". When
-  W0 lands, the check in `restart_plan` should become a match on that action;
-  the fallback stays.
+* The policy is W0's: root calls `set_rewirable(NET, VNET)` (unless
+  `net-rewire=off`), `restart_plan` matches on `Action::Rewire`, and on a
+  refusal, a timeout or an ended `net` it calls `rewire_failed`, which gives
+  the uncounted cascade restart. A successful rewire changes nothing in the
+  policy: `net` stays at its instance (host test
+  `net_keeps_its_instance_across_rewires_and_the_fallback_is_the_next_number`).
 
 ## Test harness
 
-`net-rewire=on|off` in the options file; the test client (`netcheck`) gets
+`net-rewire=on|off|refuse` in the options file (`refuse` is the fallback test, below); the test client (`netcheck`) gets
 `REWIRE_BIT` in its argument (only with `net-kill=vnet` and rewire on) and
 runs `run_rewire`: lease, a round of ping/UDP/TCP, `REATTACH` through the root
 grant (must be refused), one TCP connection to the host's echo server that
@@ -100,7 +101,7 @@ link value is reported again, and the contrary case; `grant.rs`
 | `REATTACH` through a grant or the root grant | `Denied`, nothing changes | Yes (`netcheck`) |
 | `REATTACH` while the bell answers and not detached | `OK`, ignored, one log line | Host reasoning and code only; the line sees 0 of these |
 | A new driver with another MAC | `net` does not join it, answers `Gone`; root ends and restarts `net` | Code only (QEMU has one NIC) |
-| New driver cannot be attached (refused, no answer) | `net` exits with its error or root times out; cascade | Seen once in an early version (where `net` attached on its own); not a matrix line |
+| REATTACH refused, timed out, or `net` dead | `rewire_failed`, then the cascade (end `net`, start the next instance) | Matrix `x86-vnet-rewire-fallback` (`net-rewire=refuse`: root treats the rewire as refused without calling `net`, so root's and the policy's fallback run, not `net`'s own refusal) and policy host tests |
 | Frames on the old ring, buffers the device owned | Never read: the ring is laid out again, all buffers re-posted after the new answer | By construction; correct echoes and 0 faults |
 | Old pool windows in the old driver's DMA space | Removed by `DESTROY` while `net` runs | Yes: 0 DMA faults, the next transfers correct (design 7.2's "unverified" is shown on QEMU's VT-d; not on hardware) |
 
@@ -110,11 +111,7 @@ link value is reported again, and the contrary case; `grant.rs`
    received during the gap is lost; a TCP peer retransmits. Echoes across a
    kill took 0.25 to 2.3 s in the runs, which is the restart (backoff doubles to
    the fifth kill), not `net`.
-2. **Policy bookkeeping.** The cascade plan makes the policy give `net` a new
-   instance number on each rewire. `net`'s real instance (and its grants'
-   generations) does not change, so after k rewires the next real `net`
-   restart is numbered k+1 or more. Numbers still only grow. W0's action
-   should fix this.
+2. **Policy bookkeeping** is exact: a rewire does not move `net`'s instance.
 3. **Root blocks on `REATTACH` up to 15 s** and does not serve other events
    meanwhile; that nothing else root supervises must not wait that long is
    unverified (only `netcheck` in these kernels).

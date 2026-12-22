@@ -574,3 +574,33 @@ fn a_dependant_with_another_cascaded_dependency_restarts() {
     assert!(matches!(p[1], Action::Restart { counted: false, .. }));
     assert!(matches!(p[2], Action::Restart { counted: false, .. }));
 }
+
+/// The network pair as root supervises it (`docs/restart-w1.md`): `net`
+/// (1) depends on `vnet` (0) by a rewirable edge.
+fn net_pair() -> Supervisor<2> {
+    let mut s = Supervisor::<2>::new([
+        Spec { max_instance: NET_MAX_INSTANCE, depends_on: 0 },
+        Spec { max_instance: NET_MAX_INSTANCE, depends_on: 1 },
+    ])
+    .unwrap();
+    s.set_rewirable(1, 0);
+    s
+}
+
+#[test]
+fn net_keeps_its_instance_across_rewires_and_the_fallback_is_the_next_number() {
+    let mut s = net_pair();
+    s.ready(0, 0);
+    s.ready(1, 0);
+    for k in 1..=3u32 {
+        let plan = s.died(0, u64::from(k) * 1000);
+        assert!(matches!(plan[0], Action::Restart { instance, counted: true, .. } if instance == k));
+        assert_eq!(plan[1], Action::Rewire { dependency: 0 });
+        s.started(0);
+        assert_eq!(s.state(1), Some(State::Running { instance: 0, ready_at_ns: Some(0) }), "net's instance does not move");
+    }
+    // The rewire is refused: net restarts, uncounted, as instance 1 (not 4).
+    let plan = s.rewire_failed(1, 5000);
+    assert_eq!(plan[0], Action::None);
+    assert!(matches!(plan[1], Action::Restart { instance: 1, counted: false, .. }), "{plan:?}");
+}

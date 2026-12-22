@@ -33,21 +33,33 @@ pub fn parse_target(text: &[u8]) -> Result<Target, &'static str> {
     Ok(target)
 }
 
-/// Whether `net` is to survive an end of `vnet`: `net-rewire=on` (the
-/// default: the root task has `net` attach to the new driver, 
-/// `docs/restart-w1.md`) or `net-rewire=off` (the cascade of
-/// `docs/restart-n6.md`: `net` is ended and restarted with `vnet`). `Err`
-/// for any other value. Words are split as [`parse_target`] splits them.
-pub fn parse_rewire(text: &[u8]) -> Result<bool, &'static str> {
-    let mut rewire = true;
+/// What the root task does when `vnet` ends (`net-rewire=`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Rewire {
+    /// The cascade of `docs/restart-n6.md`: `net` is ended and restarted.
+    Off,
+    /// `net` attaches to the new driver (`docs/restart-w1.md`). The default.
+    On,
+    /// Test only: as `On`, but the rewire counts as refused without being
+    /// tried, so the fallback (the policy's `rewire_failed`, then the cascade)
+    /// runs after a rewire was planned.
+    Refuse,
+}
+
+/// The mode the options text names: `net-rewire=on` (the default), `off` or
+/// `refuse`. `Err` for any other value. Words are split as [`parse_target`]
+/// splits them.
+pub fn parse_rewire(text: &[u8]) -> Result<Rewire, &'static str> {
+    let mut rewire = Rewire::On;
     for line in text.split(|&b| b == b'\n' || b == b'\r') {
         let line = line.split(|&b| b == b'#').next().unwrap_or(&[]);
         for word in line.split(|&b| b == b' ' || b == b'\t' || b == 0) {
             if let Some(v) = word.strip_prefix(b"net-rewire=") {
                 rewire = match v {
-                    b"on" => true,
-                    b"off" => false,
-                    _ => return Err("net-rewire is not on or off"),
+                    b"on" => Rewire::On,
+                    b"off" => Rewire::Off,
+                    b"refuse" => Rewire::Refuse,
+                    _ => return Err("net-rewire is not on, off or refuse"),
                 };
             }
         }
@@ -95,12 +107,13 @@ mod tests {
     }
 
     #[test]
-    fn rewire_is_on_unless_the_text_says_off() {
-        assert_eq!(parse_rewire(b""), Ok(true));
-        assert_eq!(parse_rewire(b"kill-seed=3 net-kill=vnet"), Ok(true));
-        assert_eq!(parse_rewire(b"net-rewire=off net-kill=vnet\n"), Ok(false));
-        assert_eq!(parse_rewire(b"net-rewire=off # on"), Ok(false));
-        assert_eq!(parse_rewire(b"net-rewire=off net-rewire=on"), Ok(true));
+    fn rewire_is_on_unless_the_text_says_otherwise() {
+        assert_eq!(parse_rewire(b""), Ok(Rewire::On));
+        assert_eq!(parse_rewire(b"kill-seed=3 net-kill=vnet"), Ok(Rewire::On));
+        assert_eq!(parse_rewire(b"net-rewire=off net-kill=vnet\n"), Ok(Rewire::Off));
+        assert_eq!(parse_rewire(b"net-rewire=off # on"), Ok(Rewire::Off));
+        assert_eq!(parse_rewire(b"net-rewire=refuse"), Ok(Rewire::Refuse));
+        assert_eq!(parse_rewire(b"net-rewire=off net-rewire=on"), Ok(Rewire::On));
         assert!(parse_rewire(b"net-rewire=").is_err());
         assert!(parse_rewire(b"net-rewire=yes").is_err());
     }

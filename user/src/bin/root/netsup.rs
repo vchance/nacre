@@ -29,7 +29,7 @@
 
 use super::*;
 
-use nacre_supervise::netkill::{self, Target};
+use nacre_supervise::netkill::{self, Rewire, Target};
 use nacre_supervise::{Action, NET_MAX_INSTANCE, Spec, Supervisor, kills};
 use user::link::net::{self as wire, KILL, REATTACH_BADGE, ROOT_BADGE, STOP_BADGE, VNET_BADGE};
 use user::link::vnet::{BAR, CONFIG, FUNCTION, OK, PAGES_SHIFT, SERVICE};
@@ -88,7 +88,7 @@ struct Held {
     closed: bool,
     /// `net` survives an end of `vnet` (`docs/restart-w1.md`); with `false`
     /// the cascade of N6 ends and restarts it.
-    rewire: bool,
+    rewire: Rewire,
     /// The capability that sends `REATTACH` to `net`: the endpoint, badged.
     reattach: u64,
 }
@@ -231,7 +231,7 @@ pub fn run(boot: &Boot, hw: Hardware) -> Result<(), &'static str> {
         (Ok(net_ep), Ok(to_vnet)) => (net_ep, to_vnet),
         _ => return Err("could not make the service's endpoint"),
     };
-    let mut held = Held { events, net_ep, to_vnet, vnet: None, net: None, client: None, closed: false, rewire: true, reattach: NO_SLOT_U64 };
+    let mut held = Held { events, net_ep, to_vnet, vnet: None, net: None, client: None, closed: false, rewire: Rewire::On, reattach: NO_SLOT_U64 };
     let result = run_held(boot, &hw, &mut held);
     // Whatever happened, nothing of the services or the client stays running.
     if let Some(client) = held.client.take() {
@@ -282,6 +282,9 @@ fn run_held(boot: &Boot, hw: &Hardware, held: &mut Held) -> Result<(), &'static 
         Spec { max_instance: NET_MAX_INSTANCE, depends_on: 1 << VNET },
     ])
     .ok_or("no supervisor")?;
+    if held.rewire != Rewire::Off {
+        policy.set_rewirable(NET, VNET);
+    }
 
     held.vnet = Some(start_vnet(boot, hw, events).ok_or("vnet did not start")?);
     held.net = Some(start_net(boot, held, dhcp, 0).ok_or("net did not start")?);
@@ -292,7 +295,7 @@ fn run_held(boot: &Boot, hw: &Hardware, held: &mut Held) -> Result<(), &'static 
     // (argument 2, on the static address); the restart test is its own role.
     let (argument, kill_cap): (u64, &[Give]) = match options {
         Some(o) => {
-            let rewire = if held.rewire && target == Target::Vnet { netkill::REWIRE_BIT } else { 0 };
+            let rewire = if held.rewire == Rewire::On && target == Target::Vnet { netkill::REWIRE_BIT } else { 0 };
             (netkill::client_argument(o.kills, o.seed, target) | rewire, &[give(events, KILL, SIGNAL, ev::KILL)])
         }
         None if dhcp => (1, &[]),
@@ -358,7 +361,7 @@ fn run_held(boot: &Boot, hw: &Hardware, held: &mut Held) -> Result<(), &'static 
             // nothing of it is mapped to the device's memory when the driver's
             // budget goes. With it, `net` keeps running and attaches to the new
             // driver (`rewire_net`); the old driver's DMA space goes under it.
-            if !held.rewire {
+            if held.rewire == Rewire::Off {
                 if let Some(net) = held.net.take() {
                     end_and_reap_net(net);
                 }
@@ -459,16 +462,11 @@ fn restart_plan(
         let mut action = plan[id];
         loop {
             // `net` is running and its driver was just replaced: it is told to
-            // attach to the new one rather than restarted (the cascade is
-            // the fallback, below).
-            if id == NET
-                && matches!(action, Action::Restart { counted: false, .. })
-                && held.rewire
-                && held.net.as_ref().is_some_and(|n| domain_info(n.domain).is_ok_and(|i| i.state != abi::domain::state::ENDED))
-            {
-                if rewire_net(held) {
-                    policy.started(id);
-                    policy.ready(id, clock());
+            // attach to the new one rather than restarted. If that fails the
+            // policy gives the cascade (`rewire_failed`), which runs below.
+            if let Action::Rewire { .. } = action {
+                let alive = held.net.as_ref().is_some_and(|n| domain_info(n.domain).is_ok_and(|i| i.state != abi::domain::state::ENDED));
+                if alive && held.rewire == Rewire::On && rewire_net(held) {
                     println!("root: net rewired (vnet instance {vnet_instance})");
                     break;
                 }
@@ -476,9 +474,9 @@ fn restart_plan(
                 if let Some(net) = held.net.take() {
                     end_and_reap_net(net);
                 }
+                action = policy.rewire_failed(id, clock())[id];
             }
             match action {
-                // No edge is marked rewirable yet (W1 does).
                 Action::None | Action::Rewire { .. } => break,
                 Action::GiveUp(why) => {
                     let name = if id == VNET { "vnet" } else { "net" };

@@ -901,7 +901,7 @@ def net_machine(service=False, vnet=False, rewire=False):
     (stage N4). With "restart" the root task ends `net` (or, with `vnet`, the
     driver) while the client works, and the service restarts (stage N6,
     docs/restart-n6.md)."""
-    name = (("x86-vnet-rewire" if rewire else "x86-vnet-restart") if vnet else "x86-net-restart") if service == "restart" else None
+    name = (("x86-vnet-rewire-fallback" if rewire == "refuse" else "x86-vnet-rewire" if rewire else "x86-vnet-restart") if vnet else "x86-net-restart") if service == "restart" else None
     machine = x86(
         name or ("x86-net-dhcp-q35" if service == "dhcp" else "x86-net-tcp-q35" if service == "tcp"
                  else "x86-net-service-q35" if service else "x86-virtio-net-q35"),
@@ -916,6 +916,8 @@ def net_machine(service=False, vnet=False, rewire=False):
         ),
         note="one virtio-net-pci NIC on slirp, confined"
              + (", the net service ended and restarted under a client" if service == "restart" and not vnet
+                else ", the driver ended; the rewire of net is refused on purpose, so the cascade restarts it"
+                if service == "restart" and rewire == "refuse"
                 else ", the driver ended and restarted, the net service kept (lease, session and one TCP connection)"
                 if service == "restart" and rewire
                 else ", the driver ended and restarted under a client" if service == "restart"
@@ -1217,7 +1219,7 @@ def run_net(machine, name, log, timeout):
             # The stick carries this run's seed, kills and target in its options file.
             options = f"kill-seed={machine['seed']} service-kills={machine['kills']} " \
                       f"net-kill={'vnet' if machine['vnet'] else 'net'} " \
-                      f"net-rewire={'on' if machine.get('rewire') else 'off'}\n"
+                      f"net-rewire={'refuse' if machine.get('rewire') == 'refuse' else 'on' if machine.get('rewire') else 'off'}\n"
             make_stick(in_net_target(X86_KERNEL, "restart"), os.path.join(OUT, machine["name"] + "-stick.img"),
                        options=options.encode())
         text = boot_once(command, log, timeout)
@@ -1231,7 +1233,7 @@ def run_net(machine, name, log, timeout):
     service = machine.get("service", False)
     if service:
         machine["echoes"] = echoes
-        if service == "restart" and machine.get("rewire"):
+        if service == "restart" and machine.get("rewire") is True:
             return finish_rewire(machine, text, got, pcap)
         if service == "restart":
             return finish_restart(machine, text, got, pcap)
@@ -1498,6 +1500,11 @@ def finish_restart(machine, text, got, pcap):
             problems.append(f"{count(pattern)} of '{what}', wanted {n}")
 
     want(f"^root: ended {target}, as the test asked$", kills, f"root: ended {target}, as the test asked")
+    if machine.get("rewire") == "refuse":
+        # A rewire was planned and failed each time; the cascade ran after it.
+        want(r"^root: net did not attach to the new vnet; ending it, as the cascade does$", kills, "root: net did not attach")
+    else:
+        want(r"^root: net did not attach to the new vnet", 0, "root: net did not attach")
     want(rf"^netcheck: lease 10\.0\.2\.15/24 after ", kills + 1, "netcheck: lease")
     want(r"^net: lease 10\.0\.2\.15/24, router 10\.0\.2\.2, dns 10\.0\.2\.3, ", kills + 1, "net: lease")
     want(r"^vnet: the stack is attached$", kills + 1, "vnet: the stack is attached")
@@ -3617,7 +3624,7 @@ def main():
 
     everything = machines()
     shells = [shell_machine(m) for m in everything if m["supported"] and m.get("variants", True)]
-    everything += shells + keyboard_machines(shells) + scale_machines() + [block_machine(), persist_machine(), crash_machine(), restart_machine(), restart_machine(stale=True), driver_restart_machine(), nvme_restart_machine(), nvme_giveup_machine()] + nvme_machines() + bench_machines() + [net_machine(), net_machine(service=True), net_machine(service="dhcp"), net_machine(service="tcp"), net_machine(service="restart"), net_machine(service="restart", vnet=True), net_machine(service="restart", vnet=True, rewire=True)]
+    everything += shells + keyboard_machines(shells) + scale_machines() + [block_machine(), persist_machine(), crash_machine(), restart_machine(), restart_machine(stale=True), driver_restart_machine(), nvme_restart_machine(), nvme_giveup_machine()] + nvme_machines() + bench_machines() + [net_machine(), net_machine(service=True), net_machine(service="dhcp"), net_machine(service="tcp"), net_machine(service="restart"), net_machine(service="restart", vnet=True), net_machine(service="restart", vnet=True, rewire=True), net_machine(service="restart", vnet=True, rewire="refuse")]
     # Apple's hypervisor exists only on a Mac: those machines are macOS-only.
     everything = [m for m in everything if sys.platform == "darwin" or "hvf" not in m["command"]]
     seed = random.randrange(1 << 32) if args.seed is None else args.seed
