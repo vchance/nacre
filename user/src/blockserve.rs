@@ -141,6 +141,13 @@ pub fn serve(
             continue;
         }
         let asked = incoming.message.label;
+        // The storage manager's range badge makes `RANGE` and nothing else.
+        if !nacre_blk::badge_allows(incoming.badge, asked) {
+            drop_slot(brought);
+            drop_slot(incoming.message.slots[1]);
+            finish(answer_slot, answer::NOT_PERMITTED, [0; 4], None);
+            continue;
+        }
         // The session's own client opens again (it replaced its own, say after
         // a restart of itself that kept its badge). Another badge does not
         // take a live session: it is answered `FULL` and the session stays.

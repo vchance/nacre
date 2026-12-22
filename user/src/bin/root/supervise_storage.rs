@@ -293,8 +293,9 @@ struct Extent {
 /// again read-only when `fall_back`; the file service then serves read-only.
 fn fresh_range(driver_ep: u64, extent: Extent, fall_back: bool) -> Result<u64, &'static str> {
     let mut write = extent.write;
-    // `RANGE` is the supervisor's: the driver answers it to that badge alone.
-    let sender = derive(driver_ep, SEND, nacre_blk::SHUTDOWN_BADGE).map_err(|_| "no capability to ask the driver for a range")?;
+    // `RANGE` is answered to the range badge (and the supervisor's): root asks
+    // with the least privileged.
+    let sender = derive(driver_ep, SEND, nacre_blk::RANGE_BADGE).map_err(|_| "no capability to ask the driver for a range")?;
     let outcome = fresh_range_with(sender, extent, &mut write, fall_back);
     let _ = delete(sender);
     outcome

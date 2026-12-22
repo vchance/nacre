@@ -1563,6 +1563,7 @@ def check_bench(text):
     one-line summary of the figures."""
     problems = expect_lines(text, (
         "store: serving 2 partitions",
+        "store: its range capability is refused SHUTDOWN, RELEASE and every call but RANGE",
         "bench: storage bench: ",
         "bench: the pool opened again holds what the bench wrote",
         "bench: done",

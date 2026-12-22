@@ -1043,9 +1043,9 @@ fn virtio_steps(boot: &Boot, asked: &mut Option<u64>) -> Result<(), &'static str
     // The clients hold the driver's endpoint badged already: a holder may add
     // a badge once, so an unbadged one could derive the shutdown badge.
     let store_cap = derive(driver_ep, SEND | GRANT, nacre_blk::CLIENT_BADGE).map_err(|_| "could not badge the driver for the storage manager")?;
-    // `RANGE` is answered to the supervisor's badge alone: the storage manager
-    // hands out partitions' ranges, so it holds that badge for `RANGE` only.
-    let range_cap = derive(driver_ep, SEND, nacre_blk::SHUTDOWN_BADGE).map_err(|_| "could not badge the driver for the storage manager's ranges")?;
+    // The storage manager hands out partitions' ranges: it holds the badge
+    // that may ask for `RANGE` and nothing else (not `SHUTDOWN`, not `RELEASE`).
+    let range_cap = derive(driver_ep, SEND, nacre_blk::RANGE_BADGE).map_err(|_| "could not badge the driver for the storage manager's ranges")?;
     let manager = [
         give(partitions, 2, SIGNAL, 0),
         give(store_cap, 0, SEND | GRANT, 0),

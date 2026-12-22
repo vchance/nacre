@@ -207,7 +207,9 @@ not switch the first program onto the ring.
 An answer's label is `OK` 0, `INVALID` 1, `UNSUPPORTED` 2, `FULL` 3,
 `READ_ONLY` 4, `MEDIUM` 5 (word 0 is the logical block), `GONE` 6 or
 `TIMEOUT` 7 or `NOT_PERMITTED` 8 (`RANGE` on any badge but the
-supervisor's). `INFO`'s words are the logical and physical sizes, the
+supervisor's `SHUTDOWN_BADGE` and the storage manager's `RANGE_BADGE`; and any
+call but `RANGE` on `RANGE_BADGE`, which cannot `SHUTDOWN`, `RELEASE` or open a
+session). `INFO`'s words are the logical and physical sizes, the
 capacity in logical blocks, the largest transfer, then the queue depth
 in the low 16 bits and the flags above them. The record adds the
 identity. Discard, zones and a power-fail atomic size are zero in it.

@@ -82,11 +82,18 @@ pub const fn session_allows(opened: Option<u64>, label: u32, badge: u64) -> bool
 }
 
 /// Whether a call with `badge` may ask for [`op::RANGE`]: only the
-/// supervisor's ([`SHUTDOWN_BADGE`]). A range reaches any extent the driver's
-/// roots allow, so a client must not mint one for itself; the supervisor (and
-/// the storage manager it lends the badge, which hands out partitions) does.
+/// supervisor's ([`SHUTDOWN_BADGE`]) and [`RANGE_BADGE`], which root lends the
+/// storage manager. A range reaches any extent the driver's roots allow, so a
+/// client must not mint one for itself.
 pub const fn range_allowed(badge: u64) -> bool {
-    badge == SHUTDOWN_BADGE
+    badge == SHUTDOWN_BADGE || badge == RANGE_BADGE
+}
+
+/// Whether a call with `badge` may make the call `label` at all.
+/// [`RANGE_BADGE`] makes [`op::RANGE`] and nothing else: it cannot shut the
+/// driver down, release a session, or open one.
+pub const fn badge_allows(badge: u64, label: u32) -> bool {
+    badge != RANGE_BADGE || label == op::RANGE
 }
 
 /// Whether an `OPEN` with `badge` may take the place of the open session
@@ -136,6 +143,13 @@ pub const fn retires_device(fault: Fault) -> bool {
 /// The badge of the one capability to the driver that may send
 /// [`op::SHUTDOWN`]: the root task's.
 pub const SHUTDOWN_BADGE: u64 = 0x5348_5554;
+
+/// The badge of the capability the storage manager holds to ask for
+/// partitions' ranges ([`op::RANGE`]), and nothing else: not `SHUTDOWN`, not
+/// `RELEASE`, no session. Root derives it from the unbadged endpoint, as it
+/// does [`SHUTDOWN_BADGE`]. Distinct from every [`client_badge`] (those carry
+/// the instance above bit 31 and bit 0 set).
+pub const RANGE_BADGE: u64 = 0x5247_4e47;
 
 /// What an answer's label says. A medium error also names the block in word 0.
 pub mod answer {
@@ -521,6 +535,25 @@ mod badge_tests {
         assert!(!range_allowed(CLIENT_BADGE));
         assert!(!range_allowed(client_badge(1)));
         assert!(!range_allowed(client_badge(7)));
+        assert!(range_allowed(RANGE_BADGE));
+    }
+
+    #[test]
+    fn the_range_badge_ranges_and_does_nothing_else() {
+        assert!(badge_allows(RANGE_BADGE, op::RANGE));
+        for label in [op::INFO, op::OPEN, op::READ, op::WRITE, op::FLUSH, op::DERIVE, op::HANDOFF, op::SHUTDOWN, op::RELEASE] {
+            assert!(!badge_allows(RANGE_BADGE, label), "{label}");
+        }
+        // The other badges are not narrowed.
+        for label in [op::INFO, op::OPEN, op::SHUTDOWN, op::RELEASE, op::RANGE] {
+            assert!(badge_allows(SHUTDOWN_BADGE, label));
+            assert!(badge_allows(CLIENT_BADGE, label));
+        }
+        // It is not the supervisor's, and no client's.
+        assert_ne!(RANGE_BADGE, SHUTDOWN_BADGE);
+        assert!((0..64).all(|i| client_badge(i) != RANGE_BADGE));
+        // So SHUTDOWN and RELEASE, which want exactly the supervisor's, refuse it.
+        assert_ne!(RANGE_BADGE, SHUTDOWN_BADGE);
         assert_eq!(answer::NOT_PERMITTED, 8);
     }
 
