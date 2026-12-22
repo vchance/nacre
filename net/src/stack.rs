@@ -27,6 +27,9 @@ use crate::tcp::siphash::siphash24;
 use crate::tcp::IsnKey;
 use crate::{ethernet, icmp, ipv4, udp, Error, Ipv4Addr, Mac};
 
+mod stream;
+pub use stream::{TcpDelivery, DEFAULT_BACKLOG, LISTENERS, ORPHAN_MS, RST_PER_SEC, SYN_SLOTS, TCP_MEMORY, TCP_PER_SESSION, TCP_RX, TCP_SOCKETS, TCP_TX, TIME_WAIT_MAX};
+
 pub const SESSIONS: usize = 10;
 pub const GRANTS_PER_SESSION: usize = 8;
 /// Receive buffers one socket may have posted.
@@ -82,6 +85,10 @@ pub enum Kind {
     Recv(Status),
     /// A name resolved, or why not.
     Resolve(Result<Answer, Status>),
+    /// A `CONNECT` came up (`Ok`, with its socket) or failed.
+    Connect { status: Status, handle: u16, local_port: u16 },
+    /// An `ACCEPT` was answered: the new socket and its peer, or why not.
+    Accept { status: Status, handle: u16, peer: (Ipv4Addr, u16), local_port: u16 },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -144,6 +151,19 @@ pub struct Stats {
     pub dns_ignored: u64,
     /// Another host claimed our address in ARP.
     pub arp_conflicts: u64,
+    pub tcp_connects: u64,
+    pub tcp_accepted: u64,
+    pub tcp_segments_in: u64,
+    pub tcp_segments_out: u64,
+    pub tcp_bytes_delivered: u64,
+    /// RSTs sent for segments to no connection, and refused by the limit.
+    pub tcp_rst_sent: u64,
+    pub tcp_rst_limited: u64,
+    /// Challenge ACKs not queued because the stack-wide backstop was spent.
+    pub tcp_challenge_gated: u64,
+    /// TIME-WAIT sockets dropped for a new one, and orphans reset for age.
+    pub tcp_time_wait_evicted: u64,
+    pub tcp_orphans_reset: u64,
 }
 
 /// The largest frame, without the virtio header.
@@ -219,6 +239,8 @@ struct Session {
     opener: Owner,
     grants: [Option<Owner>; GRANTS_PER_SESSION],
     sockets: [Option<Udp>; HANDLES],
+    /// TCP sockets of the session, by handle (a handle is in one of the two).
+    tcp: [Option<stream::Ref>; HANDLES],
     /// The session's own resolver and cache; a new session starts empty.
     resolver: SessionResolver,
     resolves: [Option<ResolveRec>; RESOLVES_PER_SESSION],
@@ -231,6 +253,7 @@ impl Session {
         opener: (0, 0),
         grants: [None; GRANTS_PER_SESSION],
         sockets: [None; HANDLES],
+        tcp: [None; HANDLES],
         resolver: SessionResolver::sized(Ipv4Addr::UNSPECIFIED),
         resolves: [None; RESOLVES_PER_SESSION],
     };
@@ -377,6 +400,7 @@ pub struct Stack {
     ev_len: usize,
     echo_window: Window,
     unreachable_window: Window,
+    tcp: stream::Tcp,
     stats: Stats,
 }
 
@@ -484,6 +508,7 @@ impl Stack {
             ev_len: 0,
             echo_window: Window { start: 0, count: 0 },
             unreachable_window: Window { start: 0, count: 0 },
+            tcp: stream::Tcp::new(),
             stats: Stats::default(),
         }
     }
@@ -581,7 +606,7 @@ impl Stack {
     }
 
     pub fn sockets_open(&self) -> usize {
-        self.sessions.iter().map(|s| s.sockets.iter().flatten().count()).sum()
+        self.sessions.iter().map(|s| s.sockets.iter().flatten().count() + s.tcp.iter().flatten().count()).sum()
     }
 
     fn hash(&mut self, what: &[u8]) -> u64 {
@@ -724,6 +749,7 @@ impl Stack {
                 self.grants.give_socket(usize::from(sock.owner.0));
             }
         }
+        self.tcp_drop_session(session);
         for h in self.held.iter_mut().filter(|h| h.used && h.session == session) {
             h.used = false;
         }
@@ -786,6 +812,7 @@ impl Stack {
                 }
             }
         }
+        self.tcp_revoke(mask);
         for k in 0..HELD {
             let Some(h) = self.held.get(k).copied() else { continue };
             if h.used && h.frame.owner.is_some_and(revoked) {
@@ -849,11 +876,7 @@ impl Stack {
         if peer.is_some_and(|(ip, _)| !self.unicast(ip)) {
             return Err(Status::Invalid);
         }
-        let handle = self
-            .sessions
-            .get(session)
-            .and_then(|s| s.sockets.iter().position(Option::is_none))
-            .ok_or(Status::Quota)?;
+        let handle = self.free_handle(session)?;
         let port = if local_port == 0 {
             self.ephemeral().ok_or(Status::InUse)?
         } else if self.port_in_use(local_port) {
@@ -885,6 +908,9 @@ impl Stack {
         if self.gone {
             return Err(Status::Gone);
         }
+        if self.tcp_ref(session, handle).is_ok() {
+            return self.tcp_post_recv(session, handle, tag, offset, capacity);
+        }
         let sock = self.socket(session, handle)?;
         let slot = sock.posted.get_mut(sock.count).ok_or(Status::Full)?;
         *slot = Posted { tag, offset, capacity };
@@ -894,6 +920,9 @@ impl Stack {
 
     /// `CLOSE`: posted buffers come back as `Closed`, the quota returns.
     pub fn close(&mut self, session: usize, handle: u16) -> Result<(), Status> {
+        if let Some(done) = self.tcp_close(session, handle) {
+            return done;
+        }
         self.socket(session, handle)?;
         let sock = self
             .sessions
@@ -946,6 +975,7 @@ impl Stack {
                 }
             }
         }
+        self.tcp_end_all(Status::Gone);
         self.out_len = 0;
     }
 
@@ -1274,6 +1304,8 @@ impl Stack {
         }
         self.out_len = 0;
         self.arp = ArpCache::new();
+        // A connection is bound to the address it was made for.
+        self.tcp_end_all(Status::NoLease);
         self.cfg = config;
     }
 
@@ -1432,9 +1464,13 @@ impl Stack {
                                 self.finish_held(k, Status::Unreachable);
                             }
                         }
+                        self.tcp_arp_failed(ip, now);
                         continue;
                     }
-                    None => return None,
+                    None => match self.poll_tcp(now) {
+                        Some(f) => f,
+                        None => return None,
+                    },
                 }
             };
             // The egress check, again, for a frame that waited.
@@ -1465,6 +1501,7 @@ impl Stack {
 
     pub fn poll(&mut self, now: u64) {
         self.last_now = now;
+        self.tcp_poll(now);
         for k in 0..PINGS {
             let Some(p) = self.pings.get(k).copied() else { continue };
             if p.used && now.saturating_sub(p.sent) >= PING_TIMEOUT_MS {
@@ -1488,6 +1525,7 @@ impl Stack {
                 (a, b) => a.or(b),
             };
             take(self.dhcp.as_ref().and_then(dhcp::Client::next_deadline));
+            take(self.tcp_next_deadline());
             // A query waits for the way to its server; ARP's own timer
             // covers that.
             let hop = self.hop(self.dns_server);
@@ -1607,6 +1645,14 @@ impl Stack {
                     return None;
                 }
                 self.on_udp(now, sender_mac, broadcast, parsed.eth.payload, ip.src, &d)
+            }
+            Payload::Other(ip, segment) if ip.protocol == ipv4::PROTO_TCP => {
+                if !self.bound() || ip.dst != self.cfg.ip || broadcast {
+                    self.stats.rx_not_for_us += 1;
+                } else {
+                    self.on_tcp(now, sender_mac, &ip, segment);
+                }
+                None
             }
             Payload::Other(..) => {
                 self.stats.rx_other += 1;

@@ -93,6 +93,14 @@ pub struct Accepted {
     pub(super) rcv_window: u16,
 }
 
+impl Accepted {
+    /// The sequence number of a RST the peer will accept for this connection
+    /// (our next, after the SYN-ACK): for a caller that cannot take it.
+    pub fn reset_seq(&self) -> u32 {
+        self.iss.plus(1).0
+    }
+}
+
 pub struct Listener<'a> {
     local: Endpoint,
     key: IsnKey,
