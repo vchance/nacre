@@ -22,6 +22,27 @@ pub fn set_trace(on: bool) {
     TRACE.store(on, core::sync::atomic::Ordering::Relaxed);
 }
 
+/// The slot of a signal the supervisor gave a traced driver (0 when there is
+/// none): every `ARM_EVERY`th traced request signals it and then holds for
+/// `HOLD_NS`, so that a supervisor that ends the driver on the signal lands in
+/// the middle of a request every time, not by luck (`docs/restart-r5.md`).
+static INFLIGHT: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+const ARM_EVERY: u64 = 8;
+const HOLD_NS: u64 = 40_000_000;
+
+/// Gives the in-flight signal's slot (see `INFLIGHT`).
+pub fn set_inflight(slot: u64) {
+    INFLIGHT.store(slot, core::sync::atomic::Ordering::Relaxed);
+}
+
+/// Waits `HOLD_NS` on a notification nothing signals.
+fn hold() {
+    if let Ok(never) = crate::create_notification(BUDGET) {
+        let _ = crate::wait_until(never, u64::MAX, crate::clock().saturating_add(HOLD_NS));
+        let _ = delete(never);
+    }
+}
+
 /// What the device made of a request.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Outcome {
@@ -439,7 +460,21 @@ fn traced(what: &str, post: impl FnOnce() -> Outcome) -> Outcome {
     }
     let n = TRACED.fetch_add(1, Relaxed);
     crate::println!("drv: begin {what} {n}");
+    // An armed request tells the supervisor it is in flight and holds, before
+    // the device is asked (even rounds) or after it has answered (odd ones).
+    let signal = INFLIGHT.load(Relaxed);
+    let armed = signal != 0 && n % ARM_EVERY == 0;
+    let after = (n / ARM_EVERY) % 2 == 1;
+    if armed {
+        let _ = crate::signal(signal);
+        if !after {
+            hold();
+        }
+    }
     let outcome = post();
+    if armed && after {
+        hold();
+    }
     crate::println!("drv: done {n}");
     outcome
 }

@@ -40,7 +40,13 @@ mod ev {
     pub const DRIVER_ENDED: u64 = 16;
     /// A driver instance says it serves.
     pub const DRIVER_READY: u64 = 32;
+    /// A traced driver is in the middle of an armed request.
+    pub const DRIVER_INFLIGHT: u64 = 64;
 }
+
+/// How long the root waits for a traced driver to be in the middle of a request
+/// before it ends it anyway.
+const INFLIGHT_PATIENCE: u64 = 1_000_000_000;
 
 /// How long a new driver instance may take to say it serves: bring-up of an
 /// NVMe controller and its partition-table guard, on an emulator.
@@ -54,6 +60,8 @@ const SHUTDOWN_INSTANCE: u32 = 0xffff;
 /// The driver's function slot and ready slot (`block.rs`, `nvme.rs`).
 const DRIVER_FUNCTION: u64 = 2;
 const DRIVER_SERVING: u64 = 3;
+/// The slot of the signal that says a traced request is in flight.
+const DRIVER_INFLIGHT_SLOT: u64 = 4;
 
 /// One running instance of the driver. Its budget is kept (with `DESTROY`):
 /// destroying it, after the domain has ended, takes the DMA space, the
@@ -106,8 +114,10 @@ pub fn start_driver(
     mode: u64,
 ) -> Option<Driver> {
     let name = if nvme { "nvme" } else { "block" };
-    let mut gives = [give(CONTROL_SLOT as u64, 0, CONTROL, 0); 4];
+    let mut gives = [give(CONTROL_SLOT as u64, 0, CONTROL, 0); 5];
     let mut count = 1;
+    // With the boot options file (the test kernels) writes and flushes are traced.
+    let trace = !boot.image("options").is_empty();
     if mode != driver::SHUTDOWN_ONLY {
         gives[count] = give(driver_ep, 1, RECEIVE, 0);
         count += 1;
@@ -118,10 +128,12 @@ pub fn start_driver(
         if let Some(ready) = ready {
             gives[count] = give(ready, DRIVER_SERVING, SIGNAL, ev::DRIVER_READY);
             count += 1;
+            if trace {
+                gives[count] = give(ready, DRIVER_INFLIGHT_SLOT, SIGNAL, ev::DRIVER_INFLIGHT);
+                count += 1;
+            }
         }
     }
-    // With the boot options file (the test kernels) writes and flushes are traced.
-    let trace = !boot.image("options").is_empty();
     let argument = driver::argument(mode, instance, read_only, function.is_some(), trace);
     let (domain, budget) =
         start_on_kept(boot, name, argument, &gives[..count], PAGES, DEEP_STACK_PAGES, &mut |_| {})?;
@@ -461,13 +473,20 @@ fn supervise(st: &mut State<'_>, grants: u64) -> Result<(), &'static str> {
             // Not at once: the client commits meanwhile, so that where the end
             // lands among its requests differs from kill to kill.
             kill_number += 1;
-            sleep_until(clock().saturating_add(kills::delay_us(seed, kill_number) * 1000));
             if kill_driver {
+                // The driver is ended when it says a request is in flight (it
+                // holds the request for a while then), not after a delay that
+                // may or may not land in one. A bit left from before is not
+                // taken: the loop's wait cleared it. No request within
+                // `INFLIGHT_PATIENCE` (the client has nothing to ask): ended
+                // anyway, and the matrix sees that none was in flight.
+                let in_flight = wait_until(st.events, ev::DRIVER_INFLIGHT, clock().saturating_add(INFLIGHT_PATIENCE)).is_ok();
                 if let Some(running) = &st.driver {
                     let _ = domain_end(running.domain);
-                    println!("root: ended the storage driver, as the test asked");
+                    println!("root: ended the storage driver, as the test asked{}", if in_flight { "" } else { " (no request in flight)" });
                 }
             } else if let Some(running) = &st.files {
+                sleep_until(clock().saturating_add(kills::delay_us(seed, kill_number) * 1000));
                 let _ = domain_end(running.domain);
                 println!("root: ended the file service, as the test asked");
             }

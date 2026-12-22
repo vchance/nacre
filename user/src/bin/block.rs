@@ -41,6 +41,8 @@ const CLIENTS: u64 = 1;
 const FUNCTION: u64 = 2;
 /// Signalled once the driver serves, when the supervisor gave a signal.
 const SERVING: u64 = 3;
+/// The signal that says a traced request is in flight (`blockserve::set_inflight`).
+const INFLIGHT: u64 = 4;
 /// One BAR is mapped here. The next BAR is 256 MiB on, so two do not meet.
 const BARS: usize = 0x4000_5000_0000;
 const BAR_STRIDE: usize = 256 << 20;
@@ -73,6 +75,10 @@ fn main(argument: usize) {
     if asked.function_given {
         slots::reserve(FUNCTION);
         slots::reserve(SERVING);
+        if asked.trace {
+            slots::reserve(INFLIGHT);
+            user::blockserve::set_inflight(INFLIGHT);
+        }
         GIVEN.store(1, Relaxed);
     }
     user::blockserve::set_trace(asked.trace);
