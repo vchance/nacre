@@ -2,7 +2,7 @@
 """Boots the kernel in a matrix of simulated machines and checks what it prints.
 
 Usage: scripts/test-matrix.py [--repeat N] [--jobs N] [--only SUBSTRING] [--no-build]
-       [--kills N] [--seed N]
+       [--kills N] [--service-kills N] [--seed N]
 
 x86 boots the way a PC boots a USB stick: UEFI firmware, a USB controller, and
 a GPT disk image whose EFI system partition holds EFI/BOOT/BOOTX64.EFI. Logs go
@@ -123,6 +123,16 @@ def block_file(path):
 
 def in_block_target(kernel):
     return os.path.join(BLOCK_TARGET, os.path.relpath(kernel, os.path.join(ROOT, "target")))
+
+
+# The `block` kernel with the boot options as an image (`restart-test`,
+# docs/restart-r3.md): the root task reads the seed and the number of service
+# kills there. Its stick is made for each run, with the options file in it.
+RESTART_TARGET = os.path.join(ROOT, "target", "restart")
+
+
+def in_restart_target(kernel):
+    return os.path.join(RESTART_TARGET, os.path.relpath(kernel, os.path.join(ROOT, "target")))
 
 
 # Where `virtio_gpt` puts the pool's partition, in sectors.
@@ -446,10 +456,18 @@ def check_tools(needed):
                  " (Debian/Ubuntu: apt-get install qemu-system-x86 qemu-system-arm qemu-system-data ovmf device-tree-compiler)")
 
 
-def build(block_only=False, net_only=False, services=NET_KERNELS, kernels=None):
+def build_restart():
+    """The `block` kernel that reads its options (`restart-test`)."""
+    subprocess.run(["cargo", "build", "-q", "-p", "kernel", "--target", X86_TARGET,
+                    "--features", "restart-test", "--target-dir", RESTART_TARGET], cwd=ROOT, check=True)
+
+
+def build(block_only=False, net_only=False, services=NET_KERNELS, kernels=None, restart=True):
     if block_only or net_only:
         if block_only:
             build_block(kernels)
+            if restart:
+                build_restart()
         if net_only:
             build_net(services)
         return
@@ -467,6 +485,7 @@ def build(block_only=False, net_only=False, services=NET_KERNELS, kernels=None):
         subprocess.run(["cargo", "build", "-q", "-p", "kernel", "--target", target,
                         "--features", "scale", "--target-dir", SCALE_TARGET], cwd=ROOT, check=True)
     build_block()
+    build_restart()
     build_net(NET_KERNELS)
 
 
@@ -805,6 +824,21 @@ def block_machine():
             command += ["-drive", f"if=none,id=disk,format=raw,snapshot=on,file={DISK}"]
         command.append(arg)
     return dict(machine, command=command, variants=False, block=True)
+
+
+def restart_machine(stale=False):
+    """`block_machine` on a disk of its own, with the `restart-test` kernel: the
+    root task ends the file service while a client commits, and starts it
+    again (docs/restart-r3.md). `stale`: the client that calls through a
+    session capability of the dead instance. The stick is made by the runner,
+    with the seed and the kills in its options file."""
+    name = "x86-files-restart-stale" if stale else "x86-files-restart"
+    machine = block_machine()
+    stick = os.path.join(OUT, name + "-stick.img")
+    command = [a.replace(block_file(STICK), stick) for a in machine["command"]]
+    assert command != machine["command"]
+    return dict(machine, name=name, command=command, restart=True, stale=stale, runner=run_restart,
+                note="the file service ended and restarted among durable commits")
 
 
 def net_machine(service=False):
@@ -1768,7 +1802,7 @@ def read_only_boot_of_pool(disk, log, timeout):
     return text, problems
 
 
-def check_block(text, boot=1, nvme=False, layout=SMALL):
+def check_block(text, boot=1, nvme=False, layout=SMALL, reread=True):
     """One boot of the machine with a disk, the `boot`th of its pool."""
     opened = "serving" if boot == 1 else "opened"
     size = layout.kib
@@ -1785,7 +1819,7 @@ def check_block(text, boot=1, nvme=False, layout=SMALL):
         f"files: durable {boot * CHURN}",
         "files: a block past the data partition was refused",
         f"files: opened a pool of {size} KiB on the data partition through the driver",
-        f"files: read boot {boot} back from the data partition",
+        *([f"files: read boot {boot} back from the data partition"] if reread else []),
         "bound: read the EFI boot sector after store was gone; a block past the partition was refused, and so was a range from elsewhere",
         "[kernel] root exited",
         "all programs done, kernel still running",
@@ -1850,6 +1884,86 @@ def run_crash(machine, name, log, timeout):
     else:
         os.remove(disk)
     return "".join(texts), problems
+
+
+# A kill that landed among a request: the client's step when it lost the
+# session, or a commit that landed and was not answered.
+MID_REQUEST = re.compile(r"^files: restart \d+: the session was lost in (?:atomic-)?(?:write|commit) |"
+                         r"^files: restart \d+: in flight: landed, unanswered", re.MULTILINE)
+RESTART_SWEEP = 3
+
+
+def run_restart(machine, name, log, timeout):
+    """`restart_machine`'s disk booted with `RESTART_SWEEP` seeds in a row
+    (the stale-session line: one): the root task ends the file service
+    `machine["kills"]` times while the client commits, and starts it again each
+    time. Across the sweep at least one kill must have landed among a request."""
+    texts, problems, mid = [], [], 0
+    stale = machine["stale"]
+    for i in range(1 if stale else RESTART_SWEEP):
+        seed = (machine["seed"] + i) & 0xffff_ffff
+        text, found = run_restart_once(machine, name, log, timeout, seed)
+        texts.append(text)
+        problems += [f"seed {seed}: {p}" for p in found]
+        mid += len(MID_REQUEST.findall(text))
+        if found:
+            break
+    if not stale and not problems and mid == 0:
+        problems.append("no kill of the sweep landed among a request: the harness does not reach them")
+    return "".join(texts) + f"===== {mid} kills among a request =====\n", problems
+
+
+def run_restart_once(machine, name, log, timeout, seed):
+    """One boot of `restart_machine`'s disk with `seed`. Everything the client
+    was answered for must be on the pool afterwards, which the host checks
+    too."""
+    disk = os.path.join(OUT, name + "-disk.img")
+    stick = os.path.join(OUT, machine["name"] + "-stick.img")
+    stale = machine["stale"]
+    kills = 1 if stale else machine["kills"]
+    options = f"kill-seed={seed} service-kills={kills}" + (" restart-test=stale" if stale else "")
+    make_stick(in_restart_target(X86_KERNEL), stick, options=(options + "\n").encode())
+    command = on_disk(machine, disk)
+    make_disk(disk, SMALL)
+    text = boot_once(command, log, timeout)
+    os.remove(stick)
+    problems = check_block(text, 1, reread=False)
+    # The pool is opened by the second start and by each instance after it.
+    opened = len(re.findall(r"^files: opened a pool of \d+ KiB on the data partition through the driver, ", text, re.MULTILINE))
+    if opened != kills + 1:
+        problems.append(f"the service opened the pool {opened} times, wanted {kills + 1}")
+    ended = text.count("root: ended the file service, as the test asked")
+    if ended != kills:
+        problems.append(f"the root task ended the service {ended} times, wanted {kills}")
+    problems += [f"missing 'root: files restarted (instance {k}'" for k in range(2, kills + 2)
+                 if f"root: files restarted (instance {k}," not in text]
+    if "root: the file service was restarted" not in text or f"restarted {kills} times" not in text:
+        problems.append(f"missing 'the file service was restarted {kills} times'")
+    if stale:
+        problems += expect_lines(text, (
+            "files: stale: a call through the old session capability answered",
+            "files: stale: and again, with a new session open, it ",
+            "files: stale: the new session committed",
+            "files: stale: done",
+        ))
+    else:
+        problems += expect_lines(text, [f"files: restart churn done: {kills} restarts, durable up to"] + [
+            f"files: restart {i}: SYNC of the old generation answered LOST" for i in range(1, kills + 1)])
+    # What the client was answered for is on the pool, checked on the host.
+    top = durable(text)
+    problems += check_memory(text, machine["ram"]) + expect_lines(text, ["all programs done"])
+    problems += host_check(disk, 1)
+    image = disk + ".pool"
+    with open(image, "wb") as f:
+        f.write(pool_partition(disk))
+    cat = subprocess.run([NACRE_FS, "cat", image, "churn"], capture_output=True)
+    os.remove(image)
+    held = struct.unpack("<Q", cat.stdout[:8])[0] if cat.returncode == 0 and len(cat.stdout) >= 8 else None
+    if held is None or held < top:
+        problems.append(f"LOST: the pool's churn is {held} and the client was answered for {top}")
+    if not problems:
+        os.remove(disk)
+    return f"===== {kills} service kills, seed {seed} =====\n" + text, problems
 
 
 def boot_and_kill(command, log, timeout, rng):
@@ -2982,26 +3096,32 @@ def main():
     parser.add_argument("--max-cores", type=int, help="only machines with at most this many cores")
     parser.add_argument("--no-build", action="store_true")
     parser.add_argument("--kills", type=int, default=3, help="times x86-virtio-blk-crash kills QEMU")
-    parser.add_argument("--seed", type=int, help="what x86-virtio-blk-crash draws its kills from")
+    parser.add_argument("--service-kills", type=int, default=3, help="times x86-files-restart ends the file service")
+    parser.add_argument("--seed", type=int, help="what x86-virtio-blk-crash and x86-files-restart draw their kills from")
     parser.add_argument("--ci", action="store_true",
                         help="a CI runner: machines the host cannot run faithfully under TCG "
                              "(more emulated cores than the host has, or 6 GiB or more of RAM) run and are reported, "
                              "but do not fail the matrix")
     parser.add_argument("--list", action="store_true", help="print the machines that would run")
     args = parser.parse_args()
+    if not 1 <= args.service_kills <= 5:
+        parser.error("--service-kills: 1 to 5 (a sixth restart in ten minutes is given up on)")
     global FAST_PATH_FLOOR
     if args.ci:
         FAST_PATH_FLOOR = 2400
 
     everything = machines()
     shells = [shell_machine(m) for m in everything if m["supported"] and m.get("variants", True)]
-    everything += shells + keyboard_machines(shells) + scale_machines() + [block_machine(), persist_machine(), crash_machine()] + nvme_machines() + bench_machines() + [net_machine(), net_machine(service=True), net_machine(service="dhcp"), net_machine(service="tcp")]
+    everything += shells + keyboard_machines(shells) + scale_machines() + [block_machine(), persist_machine(), crash_machine(), restart_machine(), restart_machine(stale=True)] + nvme_machines() + bench_machines() + [net_machine(), net_machine(service=True), net_machine(service="dhcp"), net_machine(service="tcp")]
     # Apple's hypervisor exists only on a Mac: those machines are macOS-only.
     everything = [m for m in everything if sys.platform == "darwin" or "hvf" not in m["command"]]
     seed = random.randrange(1 << 32) if args.seed is None else args.seed
     for m in everything:
         if m.get("crash"):
             m.update(kills=args.kills, seed=seed, note=f"{args.kills} kills, --seed {seed}")
+        if m.get("restart"):
+            m.update(kills=args.service_kills, seed=seed,
+                     note=f"{1 if m['stale'] else args.service_kills} service kills, --seed {seed}")
     for m in everything:
         m["gating"] = not (args.ci and (m["cores"] > host_cores() or m["ram"] >= 6144))
     chosen = [m for m in everything if (not args.only or args.only in m["name"])
@@ -3023,7 +3143,8 @@ def main():
     services = tuple(k for k in NET_KERNELS if k in {m.get("service") for m in chosen if m.get("net")}) or NET_KERNELS
     kernels = sorted({m.get("kernel", "write") for m in chosen if (m.get("nvme") or m.get("kernel")) and m.get("kernel") != "readonly"})
     if not args.list and not args.no_build:
-        build(block_only, net_only, services, kernels if block_only else None)
+        build(block_only, net_only, services, kernels if block_only else None,
+              restart=any(m.get("restart") for m in chosen))
     if not args.list:
         make_files(block_only, net_only, services, kernels if block_only else None)
     if not args.ci:

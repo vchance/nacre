@@ -58,6 +58,23 @@ pub mod wiring {
     pub const ROLE_BENCH: usize = 8;
     /// Finds the bench's marker on the pool opened a second time.
     pub const ROLE_BENCH_REOPEN: usize = 9;
+    /// A client that makes durable commits among kills of the service and
+    /// reopens its session each time (`restart-test`). Its argument carries,
+    /// above the role: the kills (8 bits), then the seed (32 bits).
+    pub const ROLE_RESTART: usize = 10;
+    /// A client that keeps a session capability across one restart and calls
+    /// through it (`restart-test=stale`); argument as `ROLE_RESTART`'s.
+    pub const ROLE_STALE: usize = 11;
+    /// In the two clients above: a notification the root task waits on. A
+    /// signal asks it to end the service, which it then restarts.
+    pub const KILL: u64 = 2;
+    /// In the service on a partition, when the root task supervises it: a
+    /// notification it signals once it serves.
+    pub const SERVING: u64 = 4;
+    /// The argument of a restart client: role, kills and seed.
+    pub const fn client_argument(role: usize, kills: u32, seed: u64) -> u64 {
+        role as u64 | (kills as u64 & 0xff) << 8 | (seed & 0xffff_ffff) << 16
+    }
     /// The argument carries the role in its low byte and, above it, the
     /// instance number of the service (`docs/design-restart.md` 6.2).
     pub const ROLE_BITS: u32 = 8;
@@ -111,6 +128,27 @@ pub enum Error {
     Gone,
     /// More bytes than a request carries.
     TooLarge,
+    /// The instance of the service that held this session is gone: it ended
+    /// or was ended, and a supervisor may have started another
+    /// (`docs/design-restart.md` 6.3). What this request did is **unknown**:
+    /// it may have landed, wholly or not. The session is closed, nothing was
+    /// retried, and nothing will be: a program that must know reads what it
+    /// wrote (or asks `sync_to` for the commit it was told of) after
+    /// [`Session::reopen`].
+    Restarted,
+}
+
+impl Error {
+    /// Whether the session is lost to the end of the service's instance: the
+    /// request's outcome is unknown, and [`Session::reopen`] is the way on.
+    /// (`Gone` says the same for a buffer that went; `Status(NO_SESSION)` for
+    /// a request a new instance received on an old session.)
+    pub fn session_lost(&self) -> bool {
+        matches!(
+            self,
+            Error::Restarted | Error::Gone | Error::Status(status::NO_SESSION) | Error::Call(crate::Error::Gone | crate::Error::NoCapability)
+        )
+    }
 }
 
 /// What `stat` answers.
@@ -148,6 +186,11 @@ pub struct Session {
     pub generation: u64,
     /// The deadline of every call this session makes: `NEVER` unless set.
     pub deadline: u64,
+    /// Set by [`Session::reopen`] when the service's generation is not the
+    /// one the previous session had: the service was restarted (or its pool
+    /// reopened) in between, and every commit number from before names
+    /// nothing now.
+    pub restarted: bool,
 }
 
 fn take_place() -> Option<usize> {
@@ -308,7 +351,35 @@ impl Session {
             flags: answer.words[1],
             generation: answer.words[2],
             deadline: NEVER,
+            restarted: false,
         })
+    }
+
+    /// Opens a session again through `grant` after the service was lost
+    /// ([`Error::session_lost`]); `previous` is the lost session's
+    /// `generation`. The grant survives a restart, and a call through it
+    /// waits for the next instance, so this returns when one serves. `restarted` is
+    /// set on the new session when its generation differs. A service that was
+    /// given up on answers `Call(Gone)` for good. Never retries a request: only the
+    /// `OPEN`, which changes nothing, and that at most three times.
+    pub fn reopen(grant: u64, previous: u64) -> Result<Session, Error> {
+        let mut tries = 0;
+        loop {
+            match Self::open(grant) {
+                Ok(mut session) => {
+                    session.restarted = session.generation != previous;
+                    return Ok(session);
+                }
+                Err(Error::Call(crate::Error::Gone)) if tries < 2 => tries += 1,
+                Err(error) => return Err(error),
+            }
+        }
+    }
+
+    /// The capability of the session's requests, which a program may keep
+    /// to show that it answers `Gone` after the service restarted.
+    pub fn endpoint(&self) -> u64 {
+        self.endpoint
     }
 
     fn base(&self) -> usize {
@@ -351,7 +422,16 @@ impl Session {
         if let Err(lost) = unsafe { guarded::copy_out(input, self.base() as *mut u8) } {
             return Err(self.lost(lost));
         }
-        let answer = call(self.endpoint, &Message::new(label, words), 0, self.deadline).map_err(Error::Call)?;
+        let answer = match call(self.endpoint, &Message::new(label, words), 0, self.deadline) {
+            Ok(answer) => answer,
+            Err(crate::Error::Gone | crate::Error::NoCapability) => {
+                // The instance ended with this request in flight, or already
+                // had: the capability was revoked or its endpoint went.
+                self.drop_side();
+                return Err(Error::Restarted);
+            }
+            Err(error) => return Err(Error::Call(error)),
+        };
         if answer.label != status::OK {
             if answer.label == status::NO_SESSION {
                 self.drop_side();

@@ -312,3 +312,62 @@ proptest! {
         }
     }
 }
+
+#[test]
+fn takes_over_at_a_later_instance() {
+    let spec = Spec { max_instance: 100, depends_on: 0 };
+    let mut s = Supervisor::new_at([spec], 1).unwrap();
+    assert_eq!(s.state(0), Some(State::Running { instance: 1, ready_at_ns: None }));
+    // The first death restarts at once, as instance 2: never a number used.
+    let p = s.died(0, 5);
+    assert_eq!(p[0], Action::Restart { instance: 2, not_before_ns: 5, counted: true });
+    // A first instance past the width, or the reserved top number, is refused.
+    assert!(Supervisor::new_at([Spec { max_instance: 3, depends_on: 0 }], 4).is_none());
+    assert!(Supervisor::new_at([Spec { max_instance: u32::MAX, depends_on: 0 }], u32::MAX).is_none());
+}
+
+#[test]
+fn kill_schedule_is_deterministic_and_bounded() {
+    for seed in [0u64, 1, 0xdead_beef, u64::MAX] {
+        for n in 0..64 {
+            let g = kills::gap(seed, n, 40);
+            assert!((1..=40).contains(&g), "{seed} {n} {g}");
+            assert_eq!(g, kills::gap(seed, n, 40));
+            assert!(kills::skew_us(seed, n) < 5000);
+        }
+    }
+    assert_eq!(kills::gap(7, 0, 0), 1);
+    // Different seeds draw different schedules.
+    let a: Vec<u64> = (0..16).map(|n| kills::gap(1, n, 1000)).collect();
+    let b: Vec<u64> = (0..16).map(|n| kills::gap(2, n, 1000)).collect();
+    assert_ne!(a, b);
+}
+
+#[test]
+fn options_text() {
+    use kills::{parse_options, Options};
+    assert_eq!(parse_options(b""), Ok(None));
+    assert_eq!(parse_options(b"trusted-dma=00:10.0\n"), Ok(None));
+    assert_eq!(
+        parse_options(b"# a comment kill-seed=1\nkill-seed=42 service-kills=5\n"),
+        Ok(Some(Options { seed: 42, kills: 5, stale: false }))
+    );
+    assert_eq!(
+        parse_options(b"trusted-dma=00:10.0 kill-seed=7\r\nrestart-test=stale"),
+        Ok(Some(Options { seed: 7, kills: 3, stale: true }))
+    );
+    // Not numbers, too many, or a seed past 32 bits: an error that says so, never a guess.
+    assert!(parse_options(b"kill-seed=x").is_err());
+    assert!(parse_options(b"kill-seed=").is_err());
+    assert!(parse_options(b"kill-seed=1 service-kills=6").is_err());
+    assert!(parse_options(b"kill-seed=99999999999999999999").is_err());
+    assert!(parse_options(b"kill-seed=4294967296").is_err());
+    assert_eq!(parse_options(b"kill-seed=4294967295").map(|o| o.map(|o| o.seed)), Ok(Some(u32::MAX as u64)));
+}
+
+#[test]
+fn kill_delay_is_bounded_and_varies() {
+    let all: Vec<u64> = (0..32).map(|n| kills::delay_us(9, n)).collect();
+    assert!(all.iter().all(|&d| d < 12_000));
+    assert!(all.iter().any(|&d| d != all[0]));
+}

@@ -58,6 +58,15 @@ storage-bench = ["block"]
 # (docs/design-nvme.md section 7). It claims no device and boots no further.
 hw-report = []
 
+# The `block` kernel with a seventh image, `options`: the text of the boot
+# options file, which the root task reads for `kill-seed=N`,
+# `service-kills=N` and `restart-test=stale`, and with them supervises the
+# file service's second start under kills it draws itself
+# (docs/restart-r3.md; matrix lines `x86-files-restart`, `-restart-stale`).
+# x86-64 only, as the options file is. It is a test kernel on the virtio-blk
+# disk: never with `nvme-write` or any other stick.
+restart-test = ["block"]
+
 # The read-only report of an NVMe drive (docs/design-nvme.md N5,
 # docs/laptop-measurements.md): the `nvme` driver in its report mode and no
 # other program, the read-only build only. The report goes to the USB stick

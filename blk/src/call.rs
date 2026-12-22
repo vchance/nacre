@@ -48,6 +48,56 @@ pub mod op {
 /// once, so a holder of one cannot derive [`SHUTDOWN_BADGE`] from it.
 pub const CLIENT_BADGE: u64 = 1;
 
+/// The badge of the capability the supervisor gives the file service's
+/// `instance`th instance (`docs/design-restart.md` 6.4): [`CLIENT_BADGE`] for
+/// instance 0, and the instance number above bit 31 for the others, so that
+/// no two instances of a client share one and none equals [`SHUTDOWN_BADGE`].
+pub const fn client_badge(instance: u32) -> u64 {
+    CLIENT_BADGE | (instance as u64) << 32
+}
+
+/// Whether a call uses the session's buffer, and so only the client that
+/// opened the session may make it. `INFO`, `RANGE` and the rest name no
+/// buffer: a client reads the disk's size before it opens its session.
+pub const fn uses_session(label: u32) -> bool {
+    matches!(label, op::READ | op::WRITE | op::FLUSH | op::DISCARD | op::DERIVE)
+}
+
+/// Whether a call with `badge` may use the session that `opened` (the badge
+/// of the open call; `None` for no session) holds: only its opener's badge
+/// may, a later `OPEN` replaces it, and a call that needs no session is not
+/// bound.
+pub const fn session_allows(opened: Option<u64>, label: u32, badge: u64) -> bool {
+    match opened {
+        Some(owner) if uses_session(label) => owner == badge,
+        _ => true,
+    }
+}
+
+/// What went wrong under a call, for what it retires.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Fault {
+    /// The client's buffer is not there any more (its budget was destroyed):
+    /// the client's trouble.
+    ClientBuffer,
+    /// The device did not answer in time, or reported itself dead.
+    Device,
+}
+
+impl Fault {
+    /// Whether the fault ends the caller's session.
+    pub const fn ends_session(self) -> bool {
+        matches!(self, Fault::ClientBuffer)
+    }
+}
+
+/// Whether the fault retires the whole device, for every later client. Only a
+/// device fault does: a dead client must not cost its successors the disk
+/// (`docs/restart-r3.md`).
+pub const fn retires_device(fault: Fault) -> bool {
+    matches!(fault, Fault::Device)
+}
+
 /// The badge of the one capability to the driver that may send
 /// [`op::SHUTDOWN`]: the root task's.
 pub const SHUTDOWN_BADGE: u64 = 0x5348_5554;
@@ -381,6 +431,49 @@ mod window_tests {
         assert!(!inside(100, 50, 100, 0));
         assert!(!inside(100, 50, u64::MAX, 2));
         assert!(!inside(100, 50, 100, u64::MAX));
+    }
+}
+
+#[cfg(test)]
+mod badge_tests {
+    use super::*;
+
+    #[test]
+    fn instance_badges_differ_and_never_name_shutdown() {
+        assert_eq!(client_badge(0), CLIENT_BADGE);
+        let mut seen = [0u64; 64];
+        for (i, slot) in seen.iter_mut().enumerate() {
+            *slot = client_badge(i as u32);
+            assert_ne!(*slot, SHUTDOWN_BADGE);
+        }
+        for i in 0..seen.len() {
+            for j in 0..i {
+                assert_ne!(seen[i], seen[j]);
+            }
+        }
+        assert_ne!(client_badge(u32::MAX), SHUTDOWN_BADGE);
+    }
+
+    #[test]
+    fn a_client_fault_ends_its_session_and_not_the_device() {
+        assert!(Fault::ClientBuffer.ends_session());
+        assert!(!retires_device(Fault::ClientBuffer));
+        assert!(retires_device(Fault::Device));
+        assert!(!Fault::Device.ends_session());
+    }
+
+    #[test]
+    fn only_the_opener_uses_the_session() {
+        let old = client_badge(1);
+        let new = client_badge(2);
+        for label in [op::READ, op::WRITE, op::FLUSH, op::DISCARD, op::DERIVE] {
+            assert!(session_allows(Some(old), label, old));
+            assert!(!session_allows(Some(old), label, new));
+            assert!(session_allows(None, label, new));
+        }
+        for label in [op::INFO, op::OPEN, op::RANGE, op::HANDOFF, op::SHUTDOWN] {
+            assert!(session_allows(Some(old), label, new), "{label}");
+        }
     }
 }
 
