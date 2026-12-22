@@ -29,6 +29,8 @@ const DRIVER: u64 = 0;
 const CLIENTS: u64 = 1;
 /// Root starts the partition clients after this signal.
 const READY: u64 = 2;
+/// The driver endpoint badged as the supervisor, for `RANGE` alone.
+const RANGES: u64 = 3;
 /// The buffer the device writes and reads, `MAX_PAGES` pages.
 const BUFFER_AT: usize = 0x4000_b000_0000;
 /// The most pages one client's buffer, and so one transfer, may be.
@@ -49,6 +51,7 @@ fn main(argument: usize) {
     user::slots::reserve(DRIVER);
     user::slots::reserve(CLIENTS);
     user::slots::reserve(READY);
+    user::slots::reserve(RANGES);
     if let Err(what) = run(argument == 1) {
         println!("store: WRONG, {what}");
     }
@@ -205,7 +208,7 @@ fn handoff(range: Range) -> (u32, [u64; 4], Option<u64>) {
 
 fn driver_range(start: u64, count: u64, write: u64) -> Result<u64, &'static str> {
     let message = Message::new(op::RANGE, [start, count, write, 0]);
-    match call(DRIVER, &message, 1, deadline()) {
+    match call(RANGES, &message, 1, deadline()) {
         Ok(answer) if answer.label == answer::OK && answer.slots[0] != NO_SLOT => Ok(u64::from(answer.slots[0])),
         _ => Err("virtio-blk range failed"),
     }

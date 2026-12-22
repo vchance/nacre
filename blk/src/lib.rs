@@ -21,7 +21,7 @@ mod virtio;
 
 pub use admit::{decide, features_of, BeforeClaim, Mark, Negotiated, Offer, Refuse};
 pub use call::{
-    admit, inside, info_record, info_words, reply_of, Action, Limits, DRIVER_CALL_WAIT_NS, ESP_CALL_WAIT_NS, NVME_SHUTDOWN_PATIENCE_NS, SESSION_PAGES, NVME_TRANSFER_BUDGET_NS, NVME_COMMAND_PATIENCE_NS, NVME_FLUSH_PATIENCE_NS, STORE_CALL_WAIT_NS, VIRTIO_PATIENCE_NS, INFO_BYTES, answer, info_flag, op, client_badge, retires_device, Fault, session_allows, open_allowed, release_ends, uses_session, CLIENT_BADGE, SHUTDOWN_BADGE,
+    admit, inside, info_record, info_words, reply_of, Action, Limits, DRIVER_CALL_WAIT_NS, ESP_CALL_WAIT_NS, NVME_SHUTDOWN_PATIENCE_NS, SESSION_PAGES, NVME_TRANSFER_BUDGET_NS, NVME_COMMAND_PATIENCE_NS, NVME_FLUSH_PATIENCE_NS, STORE_CALL_WAIT_NS, VIRTIO_PATIENCE_NS, INFO_BYTES, answer, info_flag, op, client_badge, retires_device, Fault, session_allows, open_allowed, release_ends, range_allowed, uses_session, CLIENT_BADGE, SHUTDOWN_BADGE,
 };
 pub use regs::{
     bring_up, fail, max_queue, notify_off, offered_features, queue_vector, reset_first, Bar, Queue, Regs,

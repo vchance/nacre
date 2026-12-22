@@ -293,13 +293,21 @@ struct Extent {
 /// again read-only when `fall_back`; the file service then serves read-only.
 fn fresh_range(driver_ep: u64, extent: Extent, fall_back: bool) -> Result<u64, &'static str> {
     let mut write = extent.write;
+    // `RANGE` is the supervisor's: the driver answers it to that badge alone.
+    let sender = derive(driver_ep, SEND, nacre_blk::SHUTDOWN_BADGE).map_err(|_| "no capability to ask the driver for a range")?;
+    let outcome = fresh_range_with(sender, extent, &mut write, fall_back);
+    let _ = delete(sender);
+    outcome
+}
+
+fn fresh_range_with(driver_ep: u64, extent: Extent, write: &mut bool, fall_back: bool) -> Result<u64, &'static str> {
     loop {
-        let message = Message::new(op::RANGE, [extent.start, extent.blocks, u64::from(write), 0]);
+        let message = Message::new(op::RANGE, [extent.start, extent.blocks, u64::from(*write), 0]);
         match call(driver_ep, &message, 1, clock().saturating_add(nacre_blk::DRIVER_CALL_WAIT_NS)) {
             Ok(a) if a.label == answer::OK && a.slots[0] != user::NO_SLOT => return Ok(u64::from(a.slots[0])),
-            Ok(a) if a.label == answer::READ_ONLY && write && fall_back => {
+            Ok(a) if a.label == answer::READ_ONLY && *write && fall_back => {
                 println!("root: the new driver instance gives no writable range: the partition is served read-only");
-                write = false;
+                *write = false;
             }
             _ => return Err("the new driver instance gave no range"),
         }

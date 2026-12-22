@@ -1830,7 +1830,7 @@ def nvme_lines(window, layout=SMALL):
         "nvme: the completion interrupt is the device's message",
         "nvme: serving",
         "store: the EFI partition is handed out read-only",
-        "bound: a client could not derive the shutdown badge, and its shutdown was refused",
+        "bound: a client could not derive the shutdown badge, its shutdown was refused, and so was its range request",
         "bound: seven writes outside what may be written were refused",
         "[kernel] root exited",
         "all programs done, kernel still running",
@@ -2047,7 +2047,7 @@ def read_only_boot_of_pool(disk, log, timeout):
     problems = [f"missing '{line}'" for line in (
         "nvme: READ-ONLY: this build has no write gate",
         "files: opened a pool of",
-        "bound: a client could not derive the shutdown badge, and its shutdown was refused",
+        "bound: a client could not derive the shutdown badge, its shutdown was refused, and so was its range request",
         "bound: seven writes outside what may be written were refused",
         "all programs done, kernel still running",
     ) if line not in text]

@@ -159,6 +159,10 @@ pub fn serve(
         }
         if asked == op::RANGE {
             drop_slot(brought);
+            if !nacre_blk::range_allowed(incoming.badge) {
+                finish(answer_slot, answer::NOT_PERMITTED, [0; 4], None);
+                continue;
+            }
             let (label, words, grant) = grant_range(&roots, incoming.message.words);
             finish(answer_slot, label, words, grant);
             continue;

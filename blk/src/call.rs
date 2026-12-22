@@ -81,6 +81,14 @@ pub const fn session_allows(opened: Option<u64>, label: u32, badge: u64) -> bool
     }
 }
 
+/// Whether a call with `badge` may ask for [`op::RANGE`]: only the
+/// supervisor's ([`SHUTDOWN_BADGE`]). A range reaches any extent the driver's
+/// roots allow, so a client must not mint one for itself; the supervisor (and
+/// the storage manager it lends the badge, which hands out partitions) does.
+pub const fn range_allowed(badge: u64) -> bool {
+    badge == SHUTDOWN_BADGE
+}
+
 /// Whether an `OPEN` with `badge` may take the place of the open session
 /// (`opened`: the badge that opened it, `None` for no session): only the
 /// session's own badge may. Another badge is answered [`answer::FULL`] and
@@ -147,6 +155,9 @@ pub mod answer {
     pub const GONE: u32 = 6;
     /// The device did not finish before the deadline. It is then gone.
     pub const TIMEOUT: u32 = 7;
+    /// The badge of the call may not make it: `RANGE` from anyone but the
+    /// supervisor. Nothing was done.
+    pub const NOT_PERMITTED: u32 = 8;
 }
 
 /// The pages of the session buffer `files` and `store` open: 512 KiB, one NVMe
@@ -501,6 +512,16 @@ mod badge_tests {
         for label in [op::INFO, op::OPEN, op::RANGE, op::HANDOFF, op::SHUTDOWN, op::RELEASE] {
             assert!(session_allows(Some(old), label, new), "{label}");
         }
+    }
+
+    #[test]
+    fn only_the_supervisor_asks_for_a_range() {
+        assert!(range_allowed(SHUTDOWN_BADGE));
+        assert!(!range_allowed(0));
+        assert!(!range_allowed(CLIENT_BADGE));
+        assert!(!range_allowed(client_badge(1)));
+        assert!(!range_allowed(client_badge(7)));
+        assert_eq!(answer::NOT_PERMITTED, 8);
     }
 
     #[test]
