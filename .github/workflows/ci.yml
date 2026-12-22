@@ -198,6 +198,9 @@ jobs:
           for feature in block restart-test storage-bench nvme-write nvme-zero net net-service net-dhcp net-tcp net-restart-test bench hw-report nvme-report; do
             cargo clippy -p kernel --features "$feature" --target x86_64-unknown-uefi -- -A clippy::all -D clippy::undocumented_unsafe_blocks
           done
+          # The test kernel that ends its NVMe driver: its build wants QEMU's test drive's gate.
+          NACRE_NVME_SERIAL=NACRE-QEMU-0001 NACRE_NVME_NSID=1 NACRE_NVME_BLOCK=512 NACRE_NVME_FIRST=2048 NACRE_NVME_COUNT=65536 \
+            cargo clippy -p kernel --features nvme-restart-test --target x86_64-unknown-uefi -- -A clippy::all -D clippy::undocumented_unsafe_blocks
       - name: Programs, both targets
         run: |
           for target in aarch64-unknown-none x86_64-unknown-none; do

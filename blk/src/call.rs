@@ -42,6 +42,13 @@ pub mod op {
     /// driver that has nothing to shut down answers
     /// [`super::answer::UNSUPPORTED`] and goes on.
     pub const SHUTDOWN: u32 = 10;
+    /// (badge). Only on the endpoint badged [`super::SHUTDOWN_BADGE`] (the
+    /// supervisor's): the driver ends the open session if a call with that
+    /// badge opened it, and answers [`super::answer::OK`] either way. The
+    /// supervisor sends it after an instance of a client has ended and before
+    /// the next starts, so the driver never holds the session of a dead client
+    /// against its successor (`docs/restart-r5.md`).
+    pub const RELEASE: u32 = 11;
 }
 
 /// The badge every client's capability to the driver carries. A badge is set
@@ -71,6 +78,26 @@ pub const fn session_allows(opened: Option<u64>, label: u32, badge: u64) -> bool
     match opened {
         Some(owner) if uses_session(label) => owner == badge,
         _ => true,
+    }
+}
+
+/// Whether an `OPEN` with `badge` may take the place of the open session
+/// (`opened`: the badge that opened it, `None` for no session): only the
+/// session's own badge may. Another badge is answered [`answer::FULL`] and
+/// the session stays: a client cannot take a live client's session, and the
+/// supervisor releases a dead one's with [`op::RELEASE`].
+pub const fn open_allowed(opened: Option<u64>, badge: u64) -> bool {
+    match opened {
+        Some(owner) => owner == badge,
+        None => true,
+    }
+}
+
+/// Whether [`op::RELEASE`] of `badge` ends the session that `opened` holds.
+pub const fn release_ends(opened: Option<u64>, badge: u64) -> bool {
+    match opened {
+        Some(owner) => owner == badge,
+        None => false,
     }
 }
 
@@ -471,9 +498,25 @@ mod badge_tests {
             assert!(!session_allows(Some(old), label, new));
             assert!(session_allows(None, label, new));
         }
-        for label in [op::INFO, op::OPEN, op::RANGE, op::HANDOFF, op::SHUTDOWN] {
+        for label in [op::INFO, op::OPEN, op::RANGE, op::HANDOFF, op::SHUTDOWN, op::RELEASE] {
             assert!(session_allows(Some(old), label, new), "{label}");
         }
+    }
+
+    #[test]
+    fn only_the_owner_reopens_and_the_supervisor_releases() {
+        let (old, new) = (client_badge(1), client_badge(2));
+        assert!(open_allowed(None, new));
+        assert!(open_allowed(Some(old), old));
+        assert!(!open_allowed(Some(old), new));
+        // A release names the owner's badge, and nobody else's.
+        assert!(release_ends(Some(old), old));
+        assert!(!release_ends(Some(old), new));
+        assert!(!release_ends(None, old));
+        // After the release the successor opens.
+        let after = if release_ends(Some(old), old) { None } else { Some(old) };
+        assert!(open_allowed(after, new));
+        assert_eq!(op::RELEASE, 11);
     }
 }
 

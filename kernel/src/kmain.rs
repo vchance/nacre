@@ -25,8 +25,13 @@ use crate::window;
 #[cfg(all(feature = "nvme-zero", any(feature = "nvme-write", feature = "block", feature = "nvme-report")))]
 compile_error!("the NVMe zeroing stick is a kernel of its own: not with nvme-write, block or nvme-report");
 
-#[cfg(all(feature = "restart-test", any(not(target_arch = "x86_64"), feature = "shell", feature = "scale", feature = "storage-bench", feature = "nvme-write", feature = "nvme-report", feature = "nvme-zero", feature = "net", feature = "net-service")))]
-compile_error!("restart-test is the x86-64 block kernel with the options image: not with shell, scale, storage-bench, nvme-write, nvme-report, nvme-zero or net");
+#[cfg(all(feature = "restart-test", any(not(target_arch = "x86_64"), feature = "shell", feature = "scale", feature = "storage-bench", feature = "nvme-report", feature = "nvme-zero", feature = "net", feature = "net-service")))]
+compile_error!("restart-test is the x86-64 block kernel with the options image: not with shell, scale, storage-bench, nvme-report, nvme-zero or net");
+// A kernel that can write a real drive never carries the kills: `restart-test`
+// meets `nvme-write` only as `nvme-restart-test`, whose build refuses a window
+// that is not the test drive's.
+#[cfg(all(feature = "restart-test", feature = "nvme-write", not(feature = "nvme-restart-test")))]
+compile_error!("restart-test is not for a kernel that writes an NVMe drive: only as nvme-restart-test, on the test drive");
 #[cfg(all(feature = "net-restart-test", any(not(target_arch = "x86_64"), feature = "shell", feature = "scale", feature = "block", feature = "restart-test", feature = "net-tcp")))]
 compile_error!("net-restart-test is the x86-64 net-dhcp kernel with the options image: not with shell, scale, block, restart-test or net-tcp");
 #[cfg(all(feature = "storage-bench", any(feature = "shell", feature = "scale", feature = "nvme-report", feature = "nvme-zero", feature = "net", feature = "net-service")))]

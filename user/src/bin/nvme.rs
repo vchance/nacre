@@ -23,7 +23,7 @@ use nacre_nvme::report::{self, Budget, Capabilities, Sha256, Version};
 use nacre_nvme::{disable, gate, Controller, Error, Hw, Namespace, PAGE, QUEUE_PAGES};
 use user::blockserve::{serve, Buffers, Device, Outcome, Root, Roots};
 use user::{
-    allocate, clock, create_notification, device_memory, dma_attach, dma_create, dma_map,
+    allocate, clock, create_notification, device_memory, dma_attach, dma_create, dma_info, dma_map,
     dma_unmap, interrupt_ack, interrupt_bind, map, message, pci_claim, pci_info, println,
     range_create, range_info, slots, wait_until, BUDGET,
 };
@@ -34,6 +34,11 @@ user::program!(main);
 const CONTROL: u64 = 0;
 /// The endpoint a client calls. Root lends it.
 const CLIENTS: u64 = 1;
+/// The function, when the supervisor claimed it and keeps it across a restart
+/// of this driver (`nacre_blk::driver::FUNCTION_GIVEN`, `docs/restart-r5.md`).
+const FUNCTION: u64 = 2;
+/// Signalled once the driver serves, when the supervisor gave a signal.
+const SERVING: u64 = 3;
 /// BAR0, at most 64 MiB.
 const BAR_AT: usize = 0x4000_5000_0000;
 const BAR_MOST: usize = 64 << 20;
@@ -71,16 +76,26 @@ fn main(argument: usize) {
     const _: () = assert!(abi::dma::quality::CONFINED == 1);
     slots::reserve(CONTROL);
     slots::reserve(CLIENTS);
-    if argument == REPORT {
+    let asked = nacre_blk::driver::parse(argument as u64);
+    if asked.function_given {
+        slots::reserve(FUNCTION);
+        slots::reserve(SERVING);
+    }
+    if asked.mode == REPORT as u64 {
         read_only_report();
         return;
     }
     #[cfg(feature = "nvme-zero")]
-    if argument == ZERO {
+    if asked.mode == ZERO as u64 {
         zero_run();
         return;
     }
-    match run() {
+    user::blockserve::set_trace(asked.trace);
+    if asked.instance != 0 {
+        println!("nvme: instance {}", asked.instance);
+    }
+    let result = if asked.mode == nacre_blk::driver::SHUTDOWN_ONLY { shutdown_only(asked) } else { run(asked) };
+    match result {
         Ok(()) => println!("nvme: stopped"),
         Err(what) => println!("nvme: {what}"),
     }
@@ -188,12 +203,25 @@ struct Up {
 
 /// Find, claim, bring up. From here the drive is the one the build names, if
 /// it names one: any other stopped the driver before a queue was made.
-fn bring_up() -> Result<Up, &'static str> {
+fn bring_up(given: bool) -> Result<Up, &'static str> {
     let (index, address, quality) = find()?;
     if quality & abi::dma::quality::TRUSTED != 0 || quality & abi::dma::quality::CONFINED == 0 {
         return Err("the function was refused before it was claimed: it would not be confined");
     }
-    let (function, claimed) = pci_claim(CONTROL, address).map_err(|_| "the function could not be claimed")?;
+    // A function the supervisor claimed is not claimed again: this program's
+    // end must not spend it. Its mark is what `DMA_INFO` says of it.
+    let (function, claimed) = if given {
+        let (mark, _, _) = dma_info(FUNCTION).map_err(|_| "the driver was not given a function")?;
+        // It must be the function this driver chose (`find`): held by someone,
+        // and with the mark that `find` saw.
+        let bits = abi::dma::quality::CONFINED | abi::dma::quality::WEAKER | abi::dma::quality::TRUSTED;
+        if quality & abi::dma::quality::CLAIMED == 0 || (quality ^ mark) & bits != 0 {
+            return Err("the function given is not the one this driver chose");
+        }
+        (FUNCTION, mark)
+    } else {
+        pci_claim(CONTROL, address).map_err(|_| "the function could not be claimed")?
+    };
     if claimed & abi::dma::quality::CONFINED == 0 || claimed & abi::dma::quality::TRUSTED != 0 {
         return Err("the mark changed at the claim");
     }
@@ -255,8 +283,34 @@ fn identity_line(namespace: &Namespace) {
     );
 }
 
-fn run() -> Result<(), &'static str> {
-    let Up { mut controller, namespace, space, mark, window } = bring_up()?;
+/// The start after the supervisor gave up on the driver: bring the controller
+/// up (the serial pin and the window checks run as in any start), flush, shut
+/// the drive down so that power may be removed, and end. It serves nobody and
+/// writes nothing (`docs/design-restart.md` decision 6).
+fn shutdown_only(asked: nacre_blk::driver::Parsed) -> Result<(), &'static str> {
+    let mut up = bring_up(asked.function_given)?;
+    // An argument lowers authority in every mode (this one writes nothing, but
+    // the gate stays withdrawn for the boot all the same).
+    #[cfg(feature = "nvme-write")]
+    if asked.read_only && up.controller.has_gate() {
+        up.controller.withdraw_gate();
+        println!("nvme: WRITE GATE WITHDRAWN: an earlier instance withdrew it, and it stays withdrawn for this boot");
+    }
+    identity_line(&up.namespace);
+    match up.controller.shutdown() {
+        Ok(()) => {
+            println!("nvme: shutdown-only start: flushed, and the drive reports shutdown complete: safe to power off");
+            Ok(())
+        }
+        Err(why) => {
+            println!("nvme: shutdown-only start: the drive did not report a clean shutdown: {}", describe(why));
+            Err("the drive was not shut down")
+        }
+    }
+}
+
+fn run(asked: nacre_blk::driver::Parsed) -> Result<(), &'static str> {
+    let Up { mut controller, namespace, space, mark, window } = bring_up(asked.function_given)?;
     let drive = namespace.drive;
     println!("nvme: {BUILD}");
     println!("nvme: {}", gate::COMPILED_TEXT.as_str());
@@ -273,6 +327,14 @@ fn run() -> Result<(), &'static str> {
                 println!("nvme: WRITE GATE WITHDRAWN: {why}");
             }
         }
+    }
+    // Sticky for the boot: an instance that withdrew its gate leaves the
+    // supervisor told, and every later instance is started read-only even if
+    // the table now agrees. An argument lowers authority and never raises it.
+    #[cfg(feature = "nvme-write")]
+    if asked.read_only && controller.has_gate() {
+        controller.withdraw_gate();
+        println!("nvme: WRITE GATE WITHDRAWN: an earlier instance withdrew it, and it stays withdrawn for this boot");
     }
     let writable = controller.has_gate();
     match window {
@@ -319,6 +381,9 @@ fn run() -> Result<(), &'static str> {
         roots.write = Some(Root { slot: root, origin, start: window.first, blocks: window.count });
     }
     println!("nvme: serving");
+    if asked.function_given {
+        let _ = user::signal(SERVING);
+    }
     let mut disk = Disk { controller, block: u64::from(drive.block_bytes) };
     let buffers = Buffers { space, at: CLIENT_AT, iova: CLIENT_IOVA };
     serve(&mut disk, CLIENTS, buffers, info, roots)
@@ -388,7 +453,7 @@ fn zero_run() {
     println!("nvz: nacre NVMe zeroing stick");
     println!("nvz: {BUILD}");
     println!("nvz: {}", gate::COMPILED_TEXT.as_str());
-    let mut up = match bring_up() {
+    let mut up = match bring_up(false) {
         Ok(up) => up,
         Err(why) => {
             println!("nvz: nothing was written: {why}");

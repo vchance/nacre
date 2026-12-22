@@ -174,6 +174,22 @@ impl<const N: usize> Supervisor<N> {
         Some(Self { slots })
     }
 
+    /// As [`Supervisor::new_at`], with a first instance for each service:
+    /// the storage supervisor starts with the driver at its boot instance
+    /// and `files` at the one that follows its first start
+    /// (`docs/restart-r5.md`). `None` if one does not fit its service's width.
+    pub fn new_firsts(specs: [Spec; N], firsts: [u32; N]) -> Option<Self> {
+        if N > MAX_SERVICES || specs.iter().zip(firsts).any(|(s, first)| first > s.max_instance || first == u32::MAX) {
+            return None;
+        }
+        let mut slots = Self::new_at(specs, 0)?.slots;
+        for (slot, first) in slots.iter_mut().zip(firsts) {
+            slot.state = State::Running { instance: first, ready_at_ns: None };
+            slot.last_instance = first;
+        }
+        Some(Self { slots })
+    }
+
     /// The state of service `id`, `None` if out of range.
     pub fn state(&self, id: usize) -> Option<State> {
         self.slots.get(id).map(|s| s.state)
@@ -282,6 +298,104 @@ impl<const N: usize> Supervisor<N> {
     }
 }
 
+/// A one-way flag: once set it stays set. The supervisor of a drive keeps one
+/// for the write gate (`docs/design-restart.md` 5.3): when an instance of the
+/// driver reports that it takes no writes, every later instance of the boot is
+/// started read-only, whatever its own guard would say.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Latch(bool);
+
+impl Latch {
+    /// Not set.
+    pub const fn new() -> Self {
+        Latch(false)
+    }
+
+    /// An instance reported whether it refuses writes. A refusal sets the
+    /// latch; a report of "takes writes" never clears it.
+    pub fn observe(&mut self, writes_refused: bool) {
+        self.0 |= writes_refused;
+    }
+
+    /// An instance's report, which may be missing: `Some(refused)` is what
+    /// the driver said of itself, `None` is no answer (a failed or timed-out
+    /// `INFO`, or an instance that was killed between serving and being
+    /// asked). A missing report counts as a refusal: the latch fails closed,
+    /// so that later instances start read-only.
+    pub fn observe_report(&mut self, writes_refused: Option<bool>) {
+        self.observe(writes_refused.unwrap_or(true));
+    }
+
+    /// Whether later instances are to be started read-only.
+    pub const fn is_set(&self) -> bool {
+        self.0
+    }
+}
+
+/// Client badges whose session at the driver could not be released, kept so
+/// that the release is tried again before the next start: a timed-out
+/// `RELEASE` must not leave every successor's `OPEN` answered `FULL`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Pending {
+    badges: [u64; Pending::MOST],
+    len: usize,
+}
+
+impl Pending {
+    /// Badges kept. A client is one instance at a time, so a handful is plenty;
+    /// when full the oldest is dropped (its session is replaced by the next
+    /// release of the same driver, or dies with the driver).
+    pub const MOST: usize = 8;
+
+    /// None kept.
+    pub const fn new() -> Self {
+        Pending { badges: [0; Pending::MOST], len: 0 }
+    }
+
+    /// Keeps `badge` (once).
+    pub fn push(&mut self, badge: u64) {
+        if self.badges[..self.len].contains(&badge) {
+            return;
+        }
+        if self.len == Self::MOST {
+            self.badges.copy_within(1.., 0);
+            self.len -= 1;
+        }
+        self.badges[self.len] = badge;
+        self.len += 1;
+    }
+
+    /// Tries `release` for each kept badge; those it answers `true` for are
+    /// let go. Returns how many are left.
+    pub fn retry(&mut self, mut release: impl FnMut(u64) -> bool) -> usize {
+        let mut kept = 0;
+        for i in 0..self.len {
+            let badge = self.badges[i];
+            if !release(badge) {
+                self.badges[kept] = badge;
+                kept += 1;
+            }
+        }
+        self.len = kept;
+        kept
+    }
+
+    /// Forgets all: the driver instance they were sessions of is gone.
+    pub fn clear(&mut self) {
+        self.len = 0;
+    }
+
+    /// How many are kept.
+    pub const fn len(&self) -> usize {
+        self.len
+    }
+
+    /// Whether none are kept.
+    pub const fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+}
+
 /// The kill schedule of the in-guest restart tests (`restart-test`, design
 /// note 10.2): a pure function of the seed, so that a client and the root task
 /// that kills for it agree without talking, and a failing run can be repeated.
@@ -327,6 +441,13 @@ pub mod kills {
         /// `restart-test=stale`: the client that calls through a session
         /// capability of a dead instance, instead of the churn.
         pub stale: bool,
+        /// `kill-target=driver`: the block driver is ended (and `files`
+        /// restarts with it), instead of `files` alone.
+        pub driver: bool,
+        /// `kill-target=giveup`: as `driver`, with one kill more than the
+        /// policy allows ([`MOST_KILLS`] + 1), so that the driver is given up
+        /// and the last start is the NVMe driver's shutdown-only one.
+        pub giveup: bool,
     }
 
     /// The most kills one run asks for: the restarts the policy allows in a
@@ -344,6 +465,8 @@ pub mod kills {
         let mut seed = None;
         let mut kills = 3;
         let mut stale = false;
+        let mut driver = false;
+        let mut giveup = false;
         for line in text.split(|&b| b == b'\n' || b == b'\r') {
             let line = line.split(|&b| b == b'#').next().unwrap_or(&[]);
             for word in line.split(|&b| b == b' ' || b == b'\t' || b == 0) {
@@ -360,10 +483,17 @@ pub mod kills {
                         .ok_or("service-kills is not a number from 0 to 5")?;
                 } else if let Some(v) = word.strip_prefix(b"restart-test=") {
                     stale = v == b"stale";
+                } else if let Some(v) = word.strip_prefix(b"kill-target=") {
+                    giveup = v == b"giveup";
+                    driver = match v {
+                        b"driver" | b"giveup" => true,
+                        b"files" => false,
+                        _ => return Err("kill-target is not files, driver or giveup"),
+                    };
                 }
             }
         }
-        Ok(seed.map(|seed| Options { seed, kills, stale }))
+        Ok(seed.map(|seed| Options { seed, kills, stale, driver, giveup }))
     }
 
     fn number(text: &[u8]) -> Option<u64> {

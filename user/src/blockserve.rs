@@ -10,6 +10,18 @@ use crate::{
     reply, Error, Message, BUDGET, NEVER, NO_SLOT,
 };
 
+/// Whether writes and flushes are traced (`nacre_blk::driver::TRACE`).
+static TRACE: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+/// The number of the next traced request.
+static TRACED: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+/// Turns the trace of writes and flushes on or off: a line `drv: begin ...`
+/// before the device is asked and `drv: done N` after, so that an end of the
+/// driver that lands in the middle of one shows as a `begin` with no `done`.
+pub fn set_trace(on: bool) {
+    TRACE.store(on, core::sync::atomic::Ordering::Relaxed);
+}
+
 /// What the device made of a request.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Outcome {
@@ -129,19 +141,40 @@ pub fn serve(
             continue;
         }
         let asked = incoming.message.label;
-        // A new client replaces the session, so the device can be used after
-        // the program that opened it is gone. For any badge: this is safe only
-        // because the supervisor ends and destroys the old instance of a
-        // client before it starts the next (`docs/design-restart.md` 6.1, and
-        // `docs/restart-r3.md`: an R5 precondition). It must not be widened:
-        // a second live client would take the first's session.
+        // The session's own client opens again (it replaced its own, say after
+        // a restart of itself that kept its badge). Another badge does not
+        // take a live session: it is answered `FULL` and the session stays.
+        // A dead client's session is ended by the supervisor, which sends
+        // `RELEASE` for its badge before it starts the successor
+        // (`docs/design-restart.md` 6.1, `docs/restart-r5.md`).
         if asked == op::OPEN && session.is_some() {
+            if !nacre_blk::open_allowed(session.as_ref().map(|s| s.badge), incoming.badge) {
+                drop_slot(brought);
+                drop_slot(incoming.message.slots[1]);
+                let (label, words) = reply_of(Status::Full);
+                finish(answer_slot, label, words, None);
+                continue;
+            }
             close_session(buffers, &mut session);
         }
         if asked == op::RANGE {
             drop_slot(brought);
             let (label, words, grant) = grant_range(&roots, incoming.message.words);
             finish(answer_slot, label, words, grant);
+            continue;
+        }
+        if asked == op::RELEASE {
+            drop_slot(brought);
+            if incoming.badge != SHUTDOWN_BADGE {
+                finish(answer_slot, answer::INVALID, [0; 4], None);
+                continue;
+            }
+            // Between two requests: the driver serves one at a time, so none
+            // of the dead client's is in flight when this runs.
+            if nacre_blk::release_ends(session.as_ref().map(|s| s.badge), incoming.message.words[0]) {
+                close_session(buffers, &mut session);
+            }
+            finish(answer_slot, answer::OK, [0; 4], None);
             continue;
         }
         if asked == op::SHUTDOWN {
@@ -251,7 +284,7 @@ pub fn serve(
                     finish(answer_slot, label, words, None);
                     continue;
                 }
-                transfer(&mut gone, &session, bytes, block, || device.write(absolute, bytes))
+                transfer(&mut gone, &session, bytes, block, || traced("write", || device.write(absolute, bytes)))
             }
             Ok(Action::Narrow { start, blocks, write }) => {
                 drop_slot(brought);
@@ -260,7 +293,7 @@ pub fn serve(
                 range_write = write;
                 reply_of(Status::Ok)
             }
-            Ok(Action::Flush) => transfer(&mut gone, &session, 0, 0, || device.flush()),
+            Ok(Action::Flush) => transfer(&mut gone, &session, 0, 0, || traced("flush", || device.flush())),
         };
         finish(answer_slot, label, words, None);
     }
@@ -397,6 +430,18 @@ fn transfer(
             (answer::TIMEOUT, [0; 4])
         }
     }
+}
+
+fn traced(what: &str, post: impl FnOnce() -> Outcome) -> Outcome {
+    use core::sync::atomic::Ordering::Relaxed;
+    if !TRACE.load(Relaxed) {
+        return post();
+    }
+    let n = TRACED.fetch_add(1, Relaxed);
+    crate::println!("drv: begin {what} {n}");
+    let outcome = post();
+    crate::println!("drv: done {n}");
+    outcome
 }
 
 fn drop_slot(slot: u16) {

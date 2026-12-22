@@ -21,7 +21,7 @@ mod virtio;
 
 pub use admit::{decide, features_of, BeforeClaim, Mark, Negotiated, Offer, Refuse};
 pub use call::{
-    admit, inside, info_record, info_words, reply_of, Action, Limits, DRIVER_CALL_WAIT_NS, ESP_CALL_WAIT_NS, NVME_SHUTDOWN_PATIENCE_NS, SESSION_PAGES, NVME_TRANSFER_BUDGET_NS, NVME_COMMAND_PATIENCE_NS, NVME_FLUSH_PATIENCE_NS, STORE_CALL_WAIT_NS, VIRTIO_PATIENCE_NS, INFO_BYTES, answer, info_flag, op, client_badge, retires_device, Fault, session_allows, uses_session, CLIENT_BADGE, SHUTDOWN_BADGE,
+    admit, inside, info_record, info_words, reply_of, Action, Limits, DRIVER_CALL_WAIT_NS, ESP_CALL_WAIT_NS, NVME_SHUTDOWN_PATIENCE_NS, SESSION_PAGES, NVME_TRANSFER_BUDGET_NS, NVME_COMMAND_PATIENCE_NS, NVME_FLUSH_PATIENCE_NS, STORE_CALL_WAIT_NS, VIRTIO_PATIENCE_NS, INFO_BYTES, answer, info_flag, op, client_badge, retires_device, Fault, session_allows, open_allowed, release_ends, uses_session, CLIENT_BADGE, SHUTDOWN_BADGE,
 };
 pub use regs::{
     bring_up, fail, max_queue, notify_off, offered_features, queue_vector, reset_first, Bar, Queue, Regs,
@@ -87,5 +87,86 @@ mod completion_tests {
             false
         }));
         assert_eq!(waits, 1);
+    }
+}
+
+/// The argument of a storage driver (`block`, `nvme`): what the supervisor asks
+/// of an instance (`docs/restart-r5.md`). The low byte is the mode, as before
+/// (0 serves; `nvme` also has 2 and 3 for its sticks); the flags and the
+/// instance number are above it. An argument may lower authority, never raise
+/// it: [`driver::READ_ONLY`] withdraws the write gate, nothing gives one back.
+pub mod driver {
+    /// Serve clients.
+    pub const SERVE: u64 = 0;
+    /// `nvme` only: bring the controller up, flush, shut the drive down and
+    /// end, serving nobody (the start after a give-up, so that the drive does
+    /// not lose power with a full cache).
+    pub const SHUTDOWN_ONLY: u64 = 4;
+    /// Bits of the mode.
+    pub const MODE_BITS: u32 = 8;
+    /// Keep the write gate withdrawn: an earlier instance withdrew it
+    /// (sticky for the boot).
+    pub const READ_ONLY: u64 = 1 << 8;
+    /// The supervisor claimed the function and gave it in the function slot:
+    /// the driver does not claim it (and its death does not spend it).
+    pub const FUNCTION_GIVEN: u64 = 1 << 9;
+    /// Print a line before and after each write and flush, so that a test can
+    /// see whether an end landed in the middle of one (`docs/restart-r5.md`).
+    pub const TRACE: u64 = 1 << 10;
+    /// Where the instance number starts.
+    pub const INSTANCE_SHIFT: u32 = 16;
+
+    /// What an argument says.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct Parsed {
+        /// The mode.
+        pub mode: u64,
+        /// The write gate stays withdrawn.
+        pub read_only: bool,
+        /// The function is in the function slot.
+        pub function_given: bool,
+        /// Trace writes and flushes.
+        pub trace: bool,
+        /// This instance's number (0 for the first start).
+        pub instance: u32,
+    }
+
+    /// The argument for `mode`, `instance` and the flags.
+    pub const fn argument(mode: u64, instance: u32, read_only: bool, function_given: bool, trace: bool) -> u64 {
+        (mode & ((1 << MODE_BITS) - 1))
+            | if read_only { READ_ONLY } else { 0 }
+            | if function_given { FUNCTION_GIVEN } else { 0 }
+            | if trace { TRACE } else { 0 }
+            | (instance as u64) << INSTANCE_SHIFT
+    }
+
+    /// What `argument` says.
+    pub const fn parse(argument: u64) -> Parsed {
+        Parsed {
+            mode: argument & ((1 << MODE_BITS) - 1),
+            read_only: argument & READ_ONLY != 0,
+            function_given: argument & FUNCTION_GIVEN != 0,
+            trace: argument & TRACE != 0,
+            instance: (argument >> INSTANCE_SHIFT) as u32,
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn an_argument_round_trips_and_old_ones_still_read() {
+            for (mode, instance, ro, given, trace) in
+                [(0, 0, false, false, false), (4, 7, true, true, true), (2, u32::MAX, false, true, false)]
+            {
+                let parsed = parse(argument(mode, instance, ro, given, trace));
+                assert_eq!(parsed, Parsed { mode, read_only: ro, function_given: given, trace, instance });
+            }
+            // The report and zero sticks pass 2 and 3 alone.
+            assert_eq!(parse(2), Parsed { mode: 2, read_only: false, function_given: false, trace: false, instance: 0 });
+            assert_eq!(parse(3).mode, 3);
+            assert_eq!(parse(0).mode, SERVE);
+        }
     }
 }

@@ -58,6 +58,15 @@ fn build_programs(arch: &str, dir: &std::path::Path) {
     for name in ["SERIAL", "NSID", "BLOCK", "FIRST", "COUNT"] {
         println!("cargo:rerun-if-env-changed=NACRE_NVME_{name}");
     }
+    // The kernel that ends its own NVMe driver for a test is for QEMU's test
+    // drive alone (docs/restart-r5.md): its gate must name that serial.
+    if env::var_os("CARGO_FEATURE_NVME_RESTART_TEST").is_some() {
+        let serial = env::var("NACRE_NVME_SERIAL").unwrap_or_default();
+        assert!(
+            serial.starts_with("NACRE-QEMU-"),
+            "nvme-restart-test is for QEMU's test drive (serial NACRE-QEMU-...), not for {serial:?}"
+        );
+    }
     // The zeroing stick's driver includes the write build's; the serving
     // stick's has neither the zero mode nor its text.
     let features: &[&str] = match (zero, write) {
