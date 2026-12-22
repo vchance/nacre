@@ -83,7 +83,7 @@ use crate::sync::atomic::Ordering::{Acquire, Relaxed, Release};
 use crate::sync::atomic::{AtomicU64, fence};
 
 /// The version of the layout of the structures below.
-pub const LAYOUT_VERSION: u32 = 12;
+pub const LAYOUT_VERSION: u32 = 13;
 
 /// Why a region fault took the exclusive path instead of the shared one
 /// (`docs/design-fault-locking.md` section 3.2). Indexes
@@ -111,23 +111,24 @@ pub const REGION_FALLBACKS: usize = RegionFallback::NoReceiver as usize + 1;
 pub const FAKE_CORES: usize = if cfg!(loom) { 4 } else { 8 };
 
 /// How many system call numbers have a counter: the numbers below this have
-/// one each (the last used is `abi::call::DOMAIN_CEILING`, 38, and the rest
-/// are room for more), and any other number is counted in `UNKNOWN_CALL`. Adding
+/// one each (the last used is `abi::call::DOMAIN_NOTIFY`, 65, bucketed after the
+/// region calls, and the rest are room for more), and any other number is counted in `UNKNOWN_CALL`. Adding
 /// a call above the last bucket means raising this and `LAYOUT_VERSION`.
-pub const CALLS: usize = 45;
+pub const CALLS: usize = 46;
 /// The bucket of a number that is not a system call.
 pub const UNKNOWN_CALL: usize = CALLS - 1;
 const _: () = assert!((abi::call::DOMAIN_CEILING as usize) < UNKNOWN_CALL);
 
 /// The bucket system call `number` is counted in.
 pub fn bucket(number: u64) -> usize {
-    use abi::call::{DOMAIN_CEILING, RECOVER, REGION_CREATE, REGION_UNMAP};
+    use abi::call::{DOMAIN_CEILING, DOMAIN_NOTIFY, RECOVER, REGION_CREATE, REGION_UNMAP};
     match number {
         0..=DOMAIN_CEILING => number as usize,
         RECOVER => DOMAIN_CEILING as usize + 1,
         REGION_CREATE..=REGION_UNMAP => {
             DOMAIN_CEILING as usize + 2 + (number - REGION_CREATE) as usize
         }
+        DOMAIN_NOTIFY => DOMAIN_CEILING as usize + 2 + (REGION_UNMAP - REGION_CREATE) as usize + 1,
         _ => UNKNOWN_CALL,
     }
 }
@@ -169,7 +170,7 @@ pub fn lock_kind_name(kind: usize) -> &'static str {
         "thread_stop", "domain_create", "domain_give", "map_into", "domain_end", "domain_info",
         "device_memory", "interrupt_create", "ports_create", "interrupt_bind", "interrupt_ack",
         "fault_handler", "destroy", "context_set", "context_bind", "domain_ceiling", "recover",
-        "region_create", "region_attach", "region_map", "region_unmap", "unknown",
+        "region_create", "region_attach", "region_map", "region_unmap", "domain_notify", "unknown",
     ];
     match kind {
         LOCK_FAULT => "fault",

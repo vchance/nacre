@@ -567,6 +567,27 @@ pub mod call {
     pub const REGION_MAP: u64 = 63;
     /// (region, page, count) -> (done). Repeat with the same range while done is zero.
     pub const REGION_UNMAP: u64 = 64;
+    /// (domain, notification, bits): when the domain reaches `ENDED` (what
+    /// `DOMAIN_INFO` answers once its threads, capabilities, address space and
+    /// slot have all gone), the kernel signals `bits` on the notification, as
+    /// `SIGNAL` would, once; the registration is then spent. `super::NONE` as
+    /// the notification takes the registration back. Needs
+    /// `rights::CONTROL` on the domain capability and `rights::SIGNAL` on the
+    /// notification capability; a badge on the latter limits the bits
+    /// (`NOT_PERMITTED`). `INVALID` for no bits. A domain that has ended
+    /// already (the capability still names it) signals at once, so an end is
+    /// never missed whenever the call is made. Each domain holds one
+    /// registration, owned by the domain that made it: that domain may
+    /// replace or clear it, and any other caller gets `NOT_PERMITTED` until
+    /// the owner has ended. It lapses without a signal when the owner begins
+    /// to end (a domain registering on itself loses it so) or the
+    /// notification is destroyed. An unbadged `SIGNAL` capability allows any
+    /// bits, as for `CONTEXT_NOTIFY` and the unmap notice of `MAP`. The
+    /// registration is the kernel's own: it survives `REVOKE` or `DELETE` of
+    /// the capability it was made with (unlike an unmap notice, it costs no
+    /// reference and no record), and ends only with the notification. `NO_CAPABILITY` if `domain` is not a
+    /// domain capability or `notification` is not a notification capability.
+    pub const DOMAIN_NOTIFY: u64 = 65;
 }
 
 /// Not part of the ABI: the one call that only a kernel built to measure (its
@@ -778,7 +799,7 @@ pub mod sched {
 /// The ABI version this interface describes. The kernel reports it with
 /// `call::VERSION`.
 pub const VERSION_MAJOR: u64 = 4;
-pub const VERSION_MINOR: u64 = 1;
+pub const VERSION_MINOR: u64 = 2;
 
 /// The most pages one memory object has (`call::ALLOCATE`): 509 GiB, what a
 /// tree of three levels of page lists holds. More than any machine's budget

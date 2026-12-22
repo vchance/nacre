@@ -437,6 +437,15 @@ impl Driver {
                 args[3] = access[(seed >> 16) as usize % access.len()];
             }
             call::DOMAIN_END | call::DOMAIN_INFO => args[0] = child.unwrap_or(args[0]),
+            call::DOMAIN_NOTIFY => {
+                args[0] = child.unwrap_or(args[0]);
+                args[1] = if seed & 3 == 0 {
+                    abi::NONE
+                } else {
+                    self.held(p, Kind::Notification, seed >> 16).unwrap_or(args[1])
+                };
+                args[2] %= 9;
+            }
             // A context it made, if it did, and sensible values.
             call::CREATE if seed & 1 == 0 => {
                 args[0] = BUDGET_SLOT;
@@ -460,7 +469,7 @@ impl Driver {
                 args[1] = if seed & 3 == 0 {
                     abi::NONE
                 } else {
-                    self.held(p, Kind::Other, seed >> 16).unwrap_or(args[1])
+                    self.held(p, Kind::Notification, seed >> 16).unwrap_or(args[1])
                 };
                 args[2] %= 9;
             }
@@ -777,6 +786,8 @@ fuzz_target!(|data: &[u8]| {
             // `RECOVER` (56), likewise.
             229..=232 => call::RECOVER,
             233..=249 => 1000 + number as u64,
+            // `DOMAIN_NOTIFY` (65), likewise.
+            250..=253 => call::DOMAIN_NOTIFY,
             _ => u64::MAX,
         };
         // The calls on domains get nowhere with random slots: often name a

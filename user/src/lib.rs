@@ -241,6 +241,14 @@ pub struct DomainInfo {
     pub how: u64,
 }
 
+/// Has the kernel set `bits` of `notification` once, when `domain` has ended
+/// (`DOMAIN_INFO` says `ENDED`); at once if it has already. `abi::NONE` as the
+/// notification takes the registration back. Needs `CONTROL` on the domain and
+/// the right to signal those bits; a later call replaces the registration.
+pub fn domain_notify(domain: u64, notification: u64, bits: u64) -> Result<(), Error> {
+    syscall(call::DOMAIN_NOTIFY, [domain, notification, bits, 0]).map(drop)
+}
+
 pub fn domain_info(domain: u64) -> Result<DomainInfo, Error> {
     let [status, state, threads, how, ..] =
         syscall8(call::DOMAIN_INFO, [domain, 0, 0, 0, 0, 0, 0, 0]);

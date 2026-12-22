@@ -486,6 +486,20 @@ pub struct DomainState<H: Host> {
     pub share_bound: u32,
     pub share_given: u32,
     pub giver: Option<usize>,
+    /// What is signalled when it has ended (`DOMAIN_NOTIFY`): one at most.
+    pub watch: Option<Watch>,
+}
+
+/// A `DOMAIN_NOTIFY` registration, kept in the domain it is about. The
+/// notification is a weak name, as an unmap notice's is (`Record::notice`): no
+/// reference is held, so nothing stays alive for it, and an object that has
+/// gone names nothing. `owner` is the domain that registered it; its end
+/// takes the registration back.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Watch {
+    pub notification: ObjectId,
+    pub bits: u64,
+    pub owner: usize,
 }
 
 /// What a domain's memory lock guards of it (`memory`), with the mutable part
@@ -3562,6 +3576,7 @@ impl<H: Host> Locked<'_, '_, H> {
             finish: None,
             owed: None,
             swept: false,
+            watch: None,
             object,
             handler: None,
             recovery: None,
@@ -3651,6 +3666,12 @@ impl<H: Host> Locked<'_, '_, H> {
             // Already ending: its threads are marked and kicked.
             _ => return,
         };
+        // What it asked to be told of other domains' ends lapses with it.
+        for other in self.g.domains.iter_mut().flatten() {
+            if other.watch.is_some_and(|w| w.owner == d) {
+                other.watch = None;
+            }
+        }
         // Kept in the object, to be asked about when the domain has gone.
         if let Some(Object::Domain { how: ended, .. }) =
             object.and_then(|object| self.g.objects.get_mut(object))
@@ -3862,6 +3883,11 @@ impl<H: Host> Locked<'_, '_, H> {
             return Freed::Wait;
         }
         let domain = self.g.domains[d].take().expect("seen above");
+        // It has ended, as `DOMAIN_INFO` will now say: the one signal, taken
+        // out of the domain so that nothing can send it twice.
+        if let Some(watch) = domain.watch {
+            self.signal_weak(watch.notification, watch.bits);
+        }
         self.return_share(d, &domain);
         let (budget, object) = (domain.budget, domain.object);
         let finish = domain.finish;
@@ -4067,6 +4093,7 @@ impl<H: Host> Locked<'_, '_, H> {
                 Err(status) => Err(status),
             },
             call::DOMAIN_INFO => self.domain_info(d, a),
+            call::DOMAIN_NOTIFY => self.domain_notify(d, a, b, c),
             call::THREAD_START => self.thread_start(t, d, a, b, c, args[3]),
             call::THREAD_EXIT => break 'call Err(self.thread_exit(t, d)),
             call::THREAD_STOP => match self.thread_named(d, a) {
@@ -4272,6 +4299,70 @@ impl<H: Host> Locked<'_, '_, H> {
             None => (domain::state::ENDED, 0),
         };
         Ok(Some(short([status::OK, state, threads, how])))
+    }
+
+    /// `DOMAIN_NOTIFY`: what the end of the domain the capability in `slot`
+    /// names signals, once. Under the global lock, which also covers every
+    /// domain's freeing (`free_domain_step`), so a registration is either
+    /// seen by that step, which signals it, or made after it, when the
+    /// generation is gone and the signal is made here: never both, never
+    /// neither.
+    fn domain_notify(&mut self, d: usize, slot: u64, notification: u64, bits: u64) -> Reply {
+        let (e, generation, _) = self.domain_named(d, slot, rights::CONTROL)?;
+        let watch = if notification == NONE {
+            None
+        } else {
+            let signalled =
+                ipc_capability(&self.tables[d], notification, rights::SIGNAL, Kind::Notification)?;
+            if bits == 0 {
+                return Err(status::INVALID);
+            }
+            // A badge says which bits its holder may set.
+            if signalled.badge != 0 && bits & !signalled.badge != 0 {
+                return Err(status::NOT_PERMITTED);
+            }
+            Some(Watch {
+                notification: signalled.object,
+                bits,
+                owner: d,
+            })
+        };
+        match self.domain_still(e, generation) {
+            Some(_) => {
+                if let Some(domain) = self.g.domains[e].as_mut() {
+                    // Another holder's registration is not ours to replace
+                    // or clear; it frees when its owner ends.
+                    if domain.watch.is_some_and(|w| w.owner != d) {
+                        return Err(status::NOT_PERMITTED);
+                    }
+                    domain.watch = watch;
+                }
+            }
+            // Ended already: the end is told now.
+            None => {
+                if let Some(watch) = watch {
+                    self.signal_weak(watch.notification, watch.bits);
+                }
+            }
+        }
+        DONE
+    }
+
+    /// Sets `bits` of the notification `object` names, if it is still there,
+    /// and serves its waiters, as `SIGNAL` does. No IPC lock is held by any
+    /// caller (see `notify_unmapped`).
+    fn signal_weak(&mut self, object: ObjectId, bits: u64) {
+        // Whoever is told may take the domain's memory to be out of reach.
+        self.flush_shootdowns();
+        let Some(&Object::Notification(slot)) = self.g.objects.get(object) else {
+            return;
+        };
+        let s = self.s;
+        let mut notification = s.notification(slot);
+        notification.signal(bits);
+        while let Some((waiter, bits)) = notification.next_waiter(&s.threads) {
+            s.wake(waiter, short([status::OK, bits, 0, 0]));
+        }
     }
 
     /// `THREAD_CREATE`: a new thread of the domain the capability in `target`
