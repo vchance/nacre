@@ -17,7 +17,7 @@
 //! * The TX header is written by the stack and checked again here before a
 //!   buffer is handed to the driver (4.4: the driver does not look at it).
 //!
-//! * The address is DHCP's when the argument is 0 (the stack runs the
+//! * The address is DHCP's when the argument's address is 0 (the stack runs the
 //!   client, lease, renewal and expiry included, and this program only gives
 //!   it the clock and the frames), else the static one the argument carries
 //!   (`user::link::net`). Names are resolved by the stack too, through the
@@ -45,6 +45,7 @@ use user::link::net::{
     ADD_GRANT, CLOSE, DERIVE, ENTROPY, INFO, MAX_POOL_PAGES, MIN_POOL_PAGES, OPEN, REVOKE,
     RING_PAGES as SESSION_RING_PAGES, SERVICE, STOP, STOP_BADGE, USAGE, VNET,
 };
+use user::link::net::split;
 use user::link::vnet::{ATTACH, COMPLETE, GONE, LINK, POOL_PAGES, RING_PAGES, RX_DONE, RX_POST, SUBMIT, TX, TX_DONE};
 use user::rights::{GRANT, READ, SEND, SIGNAL, WRITE};
 use user::{
@@ -229,8 +230,8 @@ struct Net {
 }
 
 fn run(argument: u64) -> Result<(), &'static str> {
-    let ip = Ipv4Addr((argument as u32).to_be_bytes());
-    let gateway = Ipv4Addr(((argument >> 32) as u32).to_be_bytes());
+    let (ip, gateway, instance) = split(argument);
+    let (ip, gateway) = (Ipv4Addr(ip), Ipv4Addr(gateway));
     // The secrets of the stack: 32 bytes from a seeded generator, every
     // start. Without them there is no ISN key and no network.
     let mut key = [0u8; 32];
@@ -295,12 +296,13 @@ fn run(argument: u64) -> Result<(), &'static str> {
     println!("net: attached to vnet, MAC {:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}", m[0], m[1], m[2], m[3], m[4], m[5]);
 
     // Nothing keeps the key but the stack: the copy here is wiped.
-    let dhcp = argument == 0;
+    let dhcp = ip == Ipv4Addr::UNSPECIFIED;
     let mut stack = if dhcp {
         Box::new(Stack::new_dhcp_wiping(mac, clock() / 1_000_000, &mut key))
     } else {
         Box::new(Stack::new_wiping(Config { mac, ip, prefix: 24, gateway }, &mut key))
     };
+    let mut stack = Box::new((*stack).with_instance(instance).ok_or("the instance number is too large for a grant generation")?);
     stack.link(answer.words[1] != 0);
     let client = Client::attach(ring_region, Wake(driver_bell), 0).map_err(|_| "could not join the driver ring")?;
     let mut net = Net {

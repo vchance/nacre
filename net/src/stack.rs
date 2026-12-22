@@ -488,6 +488,17 @@ impl Stack {
         }
     }
 
+    /// This stack as instance `instance` of the service
+    /// (`docs/design-restart.md` 6.2): its grants' generations are its own.
+    /// Only before any grant is derived (it replaces the tree); `None` past
+    /// [`grant::MAX_INSTANCE`].
+    #[must_use]
+    pub fn with_instance(mut self, instance: u32) -> Option<Stack> {
+        let sockets = (SESSIONS * HANDLES + grant::NODES) as u32;
+        self.grants = Tree::with_instance(Spec::everything(sockets), instance)?;
+        Some(self)
+    }
+
     /// As [`Stack::new`], and the caller's copy of the key is wiped.
     pub fn new_wiping(config: Config, key: &mut [u8; 32]) -> Stack {
         let stack = Stack::new(config, *key);

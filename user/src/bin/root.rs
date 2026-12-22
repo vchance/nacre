@@ -1087,7 +1087,7 @@ fn virtio_steps(boot: &Boot, asked: &mut Option<u64>) -> Result<(), &'static str
             give(files_driver, 2, SEND | GRANT, 0),
             give(range, 3, READ, 0),
         ];
-        let files = start_files(boot, wiring::ROLE_DISK_RANGE as u64, &direct)
+        let files = start_files(boot, wiring::argument(wiring::ROLE_DISK_RANGE, 1), &direct)
             .ok_or("the file service did not start again")?;
         delete(files_driver).map_err(|_| "could not release the file service's capability")?;
         let reread = start(
@@ -1280,6 +1280,8 @@ fn network(boot: &Boot) -> Result<(), &'static str> {
 fn net_service(boot: &Boot, vnet: u64, vnet_ep: u64) -> Result<(), &'static str> {
     use user::link::net::{self as wire, ROOT_BADGE, STOP_BADGE, VNET_BADGE};
     const NET_STACK_PAGES: u64 = 64;
+    // Nothing restarts it yet: the supervisor will count instances from 0 (docs/design-restart.md 6.2).
+    const NET_INSTANCE: u32 = 0;
     let _ = vnet;
     let net_ep = create_endpoint(BUDGET).map_err(|_| "could not make the service's endpoint")?;
     let root_grant = derive(net_ep, SEND | GRANT, ROOT_BADGE).map_err(|_| "could not mint the root grant")?;
@@ -1295,9 +1297,9 @@ fn net_service(boot: &Boot, vnet: u64, vnet_ep: u64) -> Result<(), &'static str>
     // the address is slirp's, given statically.
     let dhcp = !boot.image("dhcp").is_empty();
     let address = if dhcp {
-        0
+        wire::argument([0; 4], 0, NET_INSTANCE)
     } else {
-        u64::from(u32::from_be_bytes([10, 0, 2, 15])) | u64::from(u32::from_be_bytes([10, 0, 2, 2])) << 32
+        wire::argument([10, 0, 2, 15], 2, NET_INSTANCE)
     };
     let net = start_on(boot, "net", address, &gives, PAGES, NET_STACK_PAGES, &mut |_| {}).ok_or("net did not start")?;
     // Only the service holds the unbadged endpoint from here on.

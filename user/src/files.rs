@@ -52,6 +52,13 @@ pub mod wiring {
     /// The service again, after the storage manager has ended: slot 2 is the
     /// driver and slot 3 is the data partition's range.
     pub const ROLE_DISK_RANGE: usize = 7;
+    /// The argument carries the role in its low byte and, above it, the
+    /// instance number of the service (`docs/design-restart.md` 6.2).
+    pub const ROLE_BITS: u32 = 8;
+    /// The argument for `role` as instance `instance`.
+    pub const fn argument(role: usize, instance: u32) -> u64 {
+        role as u64 | (instance as u64) << ROLE_BITS
+    }
 }
 
 /// Where sessions' buffers are mapped: one megabyte of addresses each.

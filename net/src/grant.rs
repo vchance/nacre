@@ -13,8 +13,8 @@
 //! [`INDEX_BITS`] bits (32 nodes), its generation in the low [`GEN_BITS`]
 //! (never 0). A node that is revoked and reused has a higher generation, so
 //! a stale badge is [`Error::Revoked`]. The generation cannot wrap: a node
-//! whose generation would pass [`MAX_GENERATION`] is retired and never made
-//! again (a stale badge can then never name a new grant), and the service
+//! whose generation would pass [`Tree::limit`] (the instance's share of
+//! [`MAX_GENERATION`]) is retired and never made again (a stale badge can then never name a new grant), and the service
 //! also revokes, in the kernel, the endpoints it handed out for a grant.
 //!
 //! Every node costs its parent at least one unit of quota (a grant with no
@@ -51,6 +51,12 @@ pub const GEN_BITS: u32 = 64 - INDEX_BITS;
 /// The last generation a node has; a node revoked at it is retired.
 pub const MAX_GENERATION: u64 = (1 << GEN_BITS) - 1;
 const _: () = assert!(NODES == 1 << INDEX_BITS);
+/// Bits of a generation that count within one instance of the service
+/// (`docs/design-restart.md` 6.2): instance *n* makes generations from
+/// `n << INSTANCE_SHIFT` up to the next instance's.
+pub const INSTANCE_SHIFT: u32 = 40;
+/// The largest instance number: its generations still fit [`GEN_BITS`].
+pub const MAX_INSTANCE: u32 = (1 << (GEN_BITS - INSTANCE_SHIFT)) - 1;
 /// Most sockets (and so quota) the root grant starts with.
 pub const MAX_BACKLOG: u16 = 128;
 
@@ -270,15 +276,36 @@ struct Node {
 #[derive(Clone, Debug)]
 pub struct Tree {
     nodes: [Node; NODES],
+    /// The first generation of a node made in this instance.
+    base: u64,
 }
 
 impl Tree {
     /// A tree with one node, the root, at index 0, generation 1.
     pub fn new(root: Spec) -> Tree {
+        Tree::with_instance(root, 0).unwrap_or_else(|| unreachable!("instance 0 is in range"))
+    }
+
+    /// As [`Tree::new`], for instance `instance` of the service: every node
+    /// made after the root has a generation of this instance's range, which
+    /// no other instance's range overlaps, so a badge of an earlier
+    /// instance is `Revoked` (or unknown), never a match. The root stays at
+    /// generation 1: the supervisor's root grant outlives an instance. `None`
+    /// past [`MAX_INSTANCE`].
+    pub fn with_instance(root: Spec, instance: u32) -> Option<Tree> {
+        if instance > MAX_INSTANCE {
+            return None;
+        }
         let empty = Node { live: false, retired: false, generation: 0, parent: 0, spec: root, charge: 0, sessions: 0, open: 0, lent: 0 };
         let mut nodes = [empty; NODES];
         nodes[0] = Node { live: true, generation: 1, ..empty };
-        Tree { nodes }
+        Some(Tree { nodes, base: u64::from(instance) << INSTANCE_SHIFT })
+    }
+
+    /// The last generation a node of this instance has; a node revoked at it
+    /// is retired. The next instance's range starts above it.
+    pub fn limit(&self) -> u64 {
+        self.base + ((1 << INSTANCE_SHIFT) - 1)
     }
 
     pub fn root_badge(&self) -> u64 {
@@ -316,8 +343,9 @@ impl Tree {
     /// counter. Nothing in the service calls it.
     #[doc(hidden)]
     pub fn age(&mut self, index: usize, generation: u64) {
+        let limit = self.limit();
         if let Some(n) = self.nodes.get_mut(index) {
-            n.generation = generation.clamp(1, MAX_GENERATION);
+            n.generation = generation.clamp(1, limit);
         }
     }
 
@@ -348,8 +376,9 @@ impl Tree {
         if let Some(p) = self.nodes.get_mut(parent) {
             p.lent += charge;
         }
+        let base = self.base;
         let node = self.nodes.get_mut(index).ok_or(Error::Full)?;
-        let generation = node.generation.max(1);
+        let generation = node.generation.max(base | 1);
         *node = Node { live: true, retired: false, generation, parent: parent as u8, spec, charge, sessions: 0, open: 0, lent: 0 };
         Ok((index, badge(index as u32, generation)))
     }
@@ -376,10 +405,11 @@ impl Tree {
                 break;
             }
         }
+        let limit = self.limit();
         for (i, n) in self.nodes.iter_mut().enumerate() {
             if mask & (1 << i) != 0 {
                 n.live = false;
-                if n.generation >= MAX_GENERATION {
+                if n.generation >= limit {
                     n.retired = true;
                 } else {
                     n.generation += 1;
