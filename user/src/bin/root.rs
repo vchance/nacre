@@ -1027,7 +1027,11 @@ fn virtio_steps(boot: &Boot, asked: &mut Option<u64>) -> Result<(), &'static str
     let store = start(boot, "store", u64::from(nvme), &manager, 2048).ok_or("storage manager did not start")?;
     // The child holds its own; this slot is for the next capability.
     delete(store_cap).map_err(|_| "could not release the storage manager's capability")?;
-    wait_until(partitions, 0, clock().saturating_add(VIRTIO_PATIENCE))
+    // `store` makes a handful of driver calls (INFO, OPEN, the table's reads),
+    // each answered within `DRIVER_CALL_WAIT_NS` or failed; the first failure
+    // ends its discovery. So one call at its longest, then the time to give up
+    // and exit, bounds the wait; slow successes are not what this is for.
+    wait_until(partitions, 0, clock().saturating_add(2 * nacre_blk::DRIVER_CALL_WAIT_NS))
         .map_err(|_| "storage manager did not finish partition discovery")?;
     delete(partitions).map_err(|_| "could not release storage readiness notification")?;
     let esp_cap = derive(client_ep, SEND | GRANT, 1).map_err(|_| "could not badge the EFI partition")?;
