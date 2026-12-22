@@ -1279,7 +1279,9 @@ fn network(boot: &Boot) -> Result<(), &'static str> {
 /// sees its ring memory go, resets the device and stops.
 fn net_service(boot: &Boot, vnet: u64, vnet_ep: u64) -> Result<(), &'static str> {
     use user::link::net::{self as wire, ROOT_BADGE, STOP_BADGE, VNET_BADGE};
-    const NET_STACK_PAGES: u64 = 64;
+    // The stack (about 93 KiB with TCP) is built by value, a few copies deep, before it
+    // moves to the heap: room for them.
+    const NET_STACK_PAGES: u64 = 192;
     let _ = vnet;
     let net_ep = create_endpoint(BUDGET).map_err(|_| "could not make the service's endpoint")?;
     let root_grant = derive(net_ep, SEND | GRANT, ROOT_BADGE).map_err(|_| "could not mint the root grant")?;
@@ -1306,7 +1308,11 @@ fn net_service(boot: &Boot, vnet: u64, vnet_ep: u64) -> Result<(), &'static str>
     if boot.image("netcheck").is_empty() {
         return Err("no test client in this kernel");
     }
-    let check = start(boot, "netcheck", u64::from(dhcp), &[give(root_grant, wire::GRANT, SEND | GRANT, 0)], PAGES)
+    // The `net-tcp` kernel's marker makes the test client run the TCP checks
+    // (argument 2, on the static address).
+    let argument = if dhcp { 1 } else if !boot.image("tcp").is_empty() { 2 } else { 0 };
+    // The TCP checks keep 2 KiB buffers on the stack: a deeper one than the default.
+    let check = start_on(boot, "netcheck", argument, &[give(root_grant, wire::GRANT, SEND | GRANT, 0)], PAGES, NET_STACK_PAGES, &mut |_| {})
         .ok_or("netcheck did not start")?;
     let _ = delete(root_grant);
     let result = wait_ended_for(check, "netcheck did not end", NET_PATIENCE);

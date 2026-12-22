@@ -827,14 +827,14 @@ fn the_new_requests_are_decoded_strictly() {
         Raw { flags: 1, ..raw(op::LEASE, 0, [7, 0, 0, 0]) },
         Raw { pool: 1, ..raw(op::RESOLVE, 5, [7, 0, 0, 0]) },
         Raw { offset: u64::MAX, ..raw(op::RESOLVE, 5, [7, 0, 0, 0]) },
-        raw(8, 0, [0; 4]),
+        raw(13, 0, [0; 4]),
     ] {
         assert_eq!(proto::decode(&bad), Err(Status::Invalid), "{bad:?}");
     }
-    for code in 0..=15 {
+    for code in 0..=17 {
         assert_eq!(Status::from_code(code).map(Status::code), Some(code));
     }
-    assert_eq!(Status::from_code(16), None);
+    assert_eq!(Status::from_code(18), None);
 }
 
 #[test]
