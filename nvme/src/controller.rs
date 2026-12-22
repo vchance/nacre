@@ -346,8 +346,14 @@ impl<H: Hw> Controller<H> {
     }
 
     fn io_command(&mut self, entry: IoEntry) -> Result<(), Error> {
+        self.io_command_within(entry, u64::MAX)
+    }
+
+    /// `io_command`, waiting no longer than `most` nanoseconds.
+    fn io_command_within(&mut self, entry: IoEntry, most: u64) -> Result<(), Error> {
         let permitted = permit(Submission::Io(&entry), &self.context());
         let patience = if entry.opcode() == crate::cmd::io::FLUSH { FLUSH_PATIENCE_NS } else { PATIENCE_NS };
+        let patience = patience.min(most);
         self.submit(false, permitted, patience, |cid| entry.bytes(cid))
     }
 
@@ -437,8 +443,15 @@ impl<H: Hw> Controller<H> {
         if bytes == 0 || bytes % block != 0 || bytes > MOST || lba.checked_add(bytes / block).is_none() {
             return Err(Error::Invalid);
         }
+        // All the commands of one call share a budget, so a drive with a small
+        // MDTS cannot hold the call past what its client waits.
+        let budget_ends = self.hw.now().saturating_add(nacre_blk::NVME_TRANSFER_BUDGET_NS);
         let mut done = 0;
         while done < bytes {
+            let left = budget_ends.saturating_sub(self.hw.now());
+            if left == 0 {
+                return Err(self.retire(Error::Timeout));
+            }
             let part = (bytes - done).min(self.max_transfer);
             let list = self.iova + LIST as u64;
             let pages = prps(buffer + done, part, list).ok_or(Error::Invalid)?;
@@ -448,7 +461,7 @@ impl<H: Hw> Controller<H> {
             }
             let count = (part / block) as u32;
             let command = entry(drive.nsid, lba + done / block, count, pages.first, pages.second);
-            self.io_command(command)?;
+            self.io_command_within(command, left)?;
             done += part;
         }
         Ok(())
@@ -664,6 +677,27 @@ mod tests {
         c.read(100, 512, BUFFER).unwrap();
         c.flush().unwrap();
         assert_eq!(c.hw().io, [(2, 100, 1), (0, 0, 1)]);
+    }
+
+    /// A drive with a small MDTS splits a 512 KiB call into many commands, each
+    /// slow but within its own five seconds. The call as a whole still ends,
+    /// as a timeout, before the clients' wait.
+    #[test]
+    fn a_split_call_is_held_to_one_budget() {
+        let (mut c, space) = start(Fake::new(), None).unwrap();
+        assert_eq!(space.max_transfer, 4096 << 3);
+        c.hw().command_ns = 4_000_000_000;
+        let from = c.hw().now();
+        assert_eq!(c.read(0, 512 << 10, BUFFER), Err(Error::Timeout));
+        let waited = c.hw().now() - from;
+        assert!(waited >= nacre_blk::NVME_TRANSFER_BUDGET_NS, "{waited}");
+        assert!(waited < nacre_blk::DRIVER_CALL_WAIT_NS, "{waited}");
+        // The controller is retired, as after any timeout.
+        assert_eq!(c.read(0, 512, BUFFER), Err(Error::Gone));
+        // The same call on a quick drive goes through, in 16 commands.
+        let (mut c, _) = start(Fake::new(), None).unwrap();
+        c.read(0, 512 << 10, BUFFER).unwrap();
+        assert_eq!(c.hw().io.len(), 16);
     }
 
     #[test]

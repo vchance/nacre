@@ -21,6 +21,8 @@ pub struct Fake {
     pub never_ready: bool,
     pub fatal_on_enable: bool,
     pub silent: bool,
+    /// Time each I/O command takes, on the fake's clock.
+    pub command_ns: u64,
     /// The drive never reports a shutdown done.
     pub shutdown_stuck: bool,
     /// `CC` as last written, shutdown notification and all.
@@ -62,6 +64,7 @@ impl Fake {
             never_ready: false,
             fatal_on_enable: false,
             silent: false,
+            command_ns: 0,
             shutdown_stuck: false,
             shutdowns: 0,
             status: 0,
@@ -92,6 +95,7 @@ impl Fake {
             } else {
                 let lba = u64::from(words[10]) | u64::from(words[11]) << 32;
                 let count = (words[12] & 0xffff) + 1;
+                self.clock += self.command_ns;
                 self.io.push((opcode, lba, count));
                 if words[8] as usize == IOVA as usize + 4 * PAGE {
                     self.list = core::array::from_fn(|i| {

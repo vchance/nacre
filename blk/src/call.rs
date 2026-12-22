@@ -77,19 +77,24 @@ pub const NVME_COMMAND_PATIENCE_NS: u64 = 5_000_000_000;
 /// The longest the NVMe driver waits for a Flush: a drive with a large
 /// volatile cache may need longer than any other command.
 pub const NVME_FLUSH_PATIENCE_NS: u64 = 30_000_000_000;
+/// The most an NVMe driver spends on all the commands one read or write call
+/// splits into (MDTS may be small). Past it the call fails and the controller
+/// is retired, so the driver always answers within this and one command more.
+pub const NVME_TRANSFER_BUDGET_NS: u64 = 30_000_000_000;
 /// The longest the virtio-blk driver waits for one request.
 pub const VIRTIO_PATIENCE_NS: u64 = 2_000_000_000;
 /// How long a client waits for the driver to answer one call. It must be
 /// strictly longer than every bounded wait the driver makes, so a driver
 /// that ends in a `TIMEOUT` answer is always heard, and a failed call ends
 /// as an error rather than as a client that gave up while the driver waits.
-/// (A data call that the driver splits into several commands is bounded by
-/// `NVME_COMMAND_PATIENCE_NS` each; the session buffer is at most 512 KiB, one
-/// command on a drive whose MDTS is at least that.)
+/// (A data call split into several NVMe commands is held to
+/// `NVME_TRANSFER_BUDGET_NS` in all.)
 pub const DRIVER_CALL_WAIT_NS: u64 = NVME_FLUSH_PATIENCE_NS + 15_000_000_000;
 /// How long a client of `store` waits: strictly longer than the call `store`
 /// itself makes to the driver.
 pub const STORE_CALL_WAIT_NS: u64 = DRIVER_CALL_WAIT_NS + 15_000_000_000;
+/// The same wait for the ESP installer, which also calls `store`.
+pub const ESP_CALL_WAIT_NS: u64 = STORE_CALL_WAIT_NS;
 
 /// Word 3 of an `INFO` answer, above the queue depth in the low 16 bits.
 pub mod info_flag {
@@ -380,9 +385,11 @@ mod wait_order_tests {
 
     #[test]
     fn a_client_outwaits_what_it_calls() {
-        for driver in [NVME_FLUSH_PATIENCE_NS, NVME_COMMAND_PATIENCE_NS, VIRTIO_PATIENCE_NS] {
+        for driver in [NVME_FLUSH_PATIENCE_NS, NVME_COMMAND_PATIENCE_NS, NVME_TRANSFER_BUDGET_NS, VIRTIO_PATIENCE_NS] {
             assert!(DRIVER_CALL_WAIT_NS > driver);
         }
         assert!(STORE_CALL_WAIT_NS > DRIVER_CALL_WAIT_NS);
+        // esp calls store, as files does.
+        assert!(ESP_CALL_WAIT_NS > DRIVER_CALL_WAIT_NS);
     }
 }
