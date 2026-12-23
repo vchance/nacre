@@ -1819,6 +1819,16 @@ def check_bench(text, used=False):
         if count == 0 or median == 0 or not median <= p90 <= high:
             problems.append(f"commit latency over {count}: median {median} us, p90 {p90} us, max {high} us")
         figures.append(f"commit median {median / 1000:.1f} ms")
+        # Vectored calls (docs/design-storage-perf.md S3): a checkpoint is two
+        # batched writes and two flushes, four calls to the driver, not a call
+        # a node. The window of the commits has no reads.
+        window = re.findall(r"^files: timing: window: reads 0 \(0 blocks, \d+ us\), writes (\d+) \(\d+ blocks, \d+ us\), flushes (\d+) ",
+                            text, re.MULTILINE)
+        if window:
+            calls = int(window[-1][0]) + int(window[-1][1])
+            if calls > 4 * count + 8:
+                problems.append(f"{count} durable commits made {calls} calls to the driver: more than four a checkpoint")
+            figures.append(f"{calls / count:.1f} calls a commit")
     windows = re.findall(r"^files: timing: window: reads (\d+) .*writes (\d+) .*flushes (\d+) ", text, re.MULTILINE)
     if len(windows) < len(BENCH_SIZES) + 1:
         problems.append(f"{len(windows)} 'files: timing: window' lines, wanted {len(BENCH_SIZES) + 1}")
@@ -2336,6 +2346,7 @@ def check_block(text, boot=1, nvme=False, layout=SMALL, reread=True):
         "bound: the ranges it holds are read-only: a write through the data partition's was refused",
         "bound: two sessions at once, neither saw the other's narrowed range",
         "bound: an open of a buffer smaller than it claimed was refused, and the driver served on",
+        "bound: vectored: a list of two reads was served; eight hostile lists, three bad counts and a vectored write through a read-only range were refused, nothing moved",
         "[kernel] root exited",
         "all programs done, kernel still running",
     ))

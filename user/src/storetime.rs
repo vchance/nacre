@@ -50,8 +50,8 @@ static FIRST_WRITE: AtomicU64 = AtomicU64::new(0);
 pub fn disk(label: u32, blocks: u64, started: u64, ended: u64) {
     let nanoseconds = ended.saturating_sub(started);
     match label {
-        nacre_blk::op::READ => READS.add(blocks, nanoseconds),
-        nacre_blk::op::WRITE => {
+        nacre_blk::op::READ | nacre_blk::op::READV => READS.add(blocks, nanoseconds),
+        nacre_blk::op::WRITE | nacre_blk::op::WRITEV => {
             let _ = FIRST_WRITE.compare_exchange(0, started.max(1), Relaxed, Relaxed);
             WRITES.add(blocks, nanoseconds);
         }

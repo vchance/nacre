@@ -593,7 +593,16 @@ fn vector(
     if *gone {
         return (reply_of(Status::Gone), false);
     }
+    let began = crate::clock();
     for (index, extent) in plan.list().iter().enumerate() {
+        // The extents' time is bounded (`nacre_blk::VECTOR_BUDGET_NS`): a batch
+        // that has spent it posts no more, with nothing in flight, so the
+        // client's own wait is always longer than the driver's.
+        if index > 0 && crate::clock().saturating_sub(began) > nacre_blk::VECTOR_BUDGET_NS {
+            let mut words = [0; 4];
+            words[1] = index as u64;
+            return ((answer::TIMEOUT, words), false);
+        }
         let at = iova + extent.offset;
         let outcome = if write {
             traced("write", || device.write(at, absolute[index], extent.bytes))

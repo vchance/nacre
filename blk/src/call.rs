@@ -308,6 +308,13 @@ pub const NVME_TRANSFER_BUDGET_NS: u64 = 30_000_000_000;
 /// [`DRIVER_CALL_WAIT_NS`]: a retire is answered before the client gives up,
 /// so the client never reuses its buffer while the controller may master it.
 pub const NVME_RETIRE_PATIENCE_NS: u64 = 3_000_000_000;
+/// The longest the driver spends on the extents of one vectored call before it
+/// starts the next: past it the call is answered [`answer::TIMEOUT`] with the
+/// index of the extent not started, and nothing is in flight (the device is
+/// not retired for it). A batch is then at most this plus one extent's own
+/// worst, which ends in a retire at the latest, so the sums of
+/// [`DRIVER_CALL_WAIT_NS`] hold for it too (`wait_order_tests`).
+pub const VECTOR_BUDGET_NS: u64 = 5_000_000_000;
 /// The longest the virtio-blk driver waits for one request.
 pub const VIRTIO_PATIENCE_NS: u64 = 2_000_000_000;
 /// The longest the virtio-blk driver waits for the reset that retires the
@@ -812,6 +819,10 @@ mod wait_order_tests {
         assert!(DRIVER_CALL_WAIT_NS > NVME_TRANSFER_BUDGET_NS + NVME_COMMAND_PATIENCE_NS + NVME_RETIRE_PATIENCE_NS);
         assert!(DRIVER_CALL_WAIT_NS > NVME_FLUSH_PATIENCE_NS + NVME_SHUTDOWN_PATIENCE_NS + NVME_RETIRE_PATIENCE_NS);
         assert!(DRIVER_CALL_WAIT_NS > VIRTIO_PATIENCE_NS + VIRTIO_RETIRE_PATIENCE_NS);
+        // A vectored call starts no extent after its budget, and the one it
+        // started may take its own worst, retire included.
+        assert!(DRIVER_CALL_WAIT_NS > VECTOR_BUDGET_NS + NVME_TRANSFER_BUDGET_NS + NVME_COMMAND_PATIENCE_NS + NVME_RETIRE_PATIENCE_NS);
+        assert!(DRIVER_CALL_WAIT_NS > VECTOR_BUDGET_NS + VIRTIO_PATIENCE_NS + VIRTIO_RETIRE_PATIENCE_NS);
         // Every caller of those waits more than the driver does: `files`
         // (`STORE_CALL_WAIT_NS`) and `esp` outwait the whole of it.
         assert!(STORE_CALL_WAIT_NS > NVME_FLUSH_PATIENCE_NS + NVME_SHUTDOWN_PATIENCE_NS + NVME_RETIRE_PATIENCE_NS);

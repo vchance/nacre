@@ -14,6 +14,9 @@ use nacre_fs::{BlockDevice, DeviceError, DeviceInfo, FormatOptions, Fs, MemDevic
 
 const BLOCK: usize = 4096;
 
+/// How many times a driver was lost in the middle of a batch (the sweep must reach it).
+static LOST_IN_BATCH: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
 /// The drive behind the drivers: what it holds, and what it has only in its
 /// volatile cache, which a power cut takes away. A driver's end does not touch
 /// either (the cache is the drive's, not the driver's); a flush moves the
@@ -66,6 +69,10 @@ struct Driver {
     /// The next call times out, and the one after finds the driver gone.
     timeout_then_lost: Rc<Cell<bool>>,
     gone_next: Rc<Cell<bool>>,
+    /// A batch is one request that the driver completes in any order: the
+    /// extents whose bit is set had landed in the drive's cache when the driver
+    /// went in the middle of it (`BlockDevice::write_many`).
+    subset: Option<u64>,
 }
 
 impl Driver {
@@ -80,6 +87,7 @@ impl Driver {
             fail_writes: Rc::default(),
             timeout_then_lost: Rc::default(),
             gone_next: Rc::default(),
+            subset: None,
         }
     }
 
@@ -149,6 +157,37 @@ impl BlockDevice for Driver {
         if apply {
             // Applied, and the answer lost.
             self.step()?;
+        }
+        Ok(())
+    }
+
+    fn write_many(&mut self, extents: &[(u64, &[u8])], fua: bool) -> Result<(), DeviceError> {
+        let Some(mask) = self.subset else {
+            for (block, data) in extents {
+                self.write(*block, data, fua)?;
+            }
+            return Ok(());
+        };
+        // One request: it is lost whole or completes whole, and a loss in the
+        // middle leaves the extents of the mask.
+        let going = !self.lost.get() && self.budget.get() == Some(0);
+        if going {
+            LOST_IN_BATCH.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let mut drive = self.disk.borrow_mut();
+            for (at, (block, data)) in extents.iter().enumerate() {
+                if mask >> (at % 64) & 1 == 1 {
+                    for (n, part) in data.chunks(BLOCK).enumerate() {
+                        drive.cache.insert(block + n as u64, part.to_vec());
+                    }
+                }
+            }
+        }
+        self.step()?;
+        let mut drive = self.disk.borrow_mut();
+        for (block, data) in extents {
+            for (n, part) in data.chunks(BLOCK).enumerate() {
+                drive.cache.insert(block + n as u64, part.to_vec());
+            }
         }
         Ok(())
     }
@@ -253,16 +292,19 @@ impl Rig {
     }
 }
 
-#[test]
-fn a_loss_under_a_durable_commit_is_answered_ok_only_if_it_landed_and_never_twice() {
+/// A durable commit with the driver lost at every device call it makes, then
+/// the pool put on a new driver and the commit resolved: `OK` only if it landed,
+/// and never twice. `apply`: the write the loss interrupted was applied and
+/// not answered; `subset`: a batch is lost whole and the extents of the mask
+/// landed. Returns how many commits were answered `OK` and `ABORTED`.
+fn commit_sweep(apply: bool, subset: Option<u64>) -> (usize, usize) {
     let mut landed = 0;
     let mut aborted = 0;
-    // Every call the commit makes is where the driver may go; also with the
-    // write that was applied and not answered.
-    for apply in [false, true] {
+    {
         for k in 0..60 {
             let mut rig = Rig::new();
             rig.driver.apply = apply;
+            rig.driver.subset = subset;
             let slot = rig.open();
             let old = rig.file(slot, "old", b"before");
             let txn = rig.ok(slot, op::BEGIN, [0; 4], &[]).0[0];
@@ -319,8 +361,38 @@ fn a_loss_under_a_durable_commit_is_answered_ok_only_if_it_landed_and_never_twic
             assert!(check.check().is_ok());
         }
     }
+    (landed, aborted)
+}
+
+#[test]
+fn a_loss_under_a_durable_commit_is_answered_ok_only_if_it_landed_and_never_twice() {
+    let (mut landed, mut aborted) = (0, 0);
+    // Every call the commit makes is where the driver may go; also with the
+    // write that was applied and not answered.
+    for apply in [false, true] {
+        let (l, a) = commit_sweep(apply, None);
+        landed += l;
+        aborted += a;
+    }
     assert!(landed > 0 && aborted > 0, "the sweep saw {landed} landed and {aborted} aborted: it must see both");
 }
+
+/// The batch is one request (`docs/design-storage-perf.md` section 9): a driver
+/// that goes in the middle of one leaves any subset of its extents in the
+/// drive's cache. The commit is `OK` only if the pool the new driver sees holds
+/// it, however the extents fell; an interrupted batch is never an `OK` for data
+/// it did not write.
+#[test]
+fn a_loss_in_the_middle_of_a_batch_leaves_any_subset_and_is_never_an_ok_for_what_did_not_land() {
+    let (mut landed, mut aborted) = (0, 0);
+    for mask in [0u64, 1, 2, 3, 5, 6, 0b1010, 0b0101, 0b1111, 0b10000, 0b11111, u64::MAX, u64::MAX - 1, 0xaaaa_aaaa, 0x5555_5555] {
+        let (l, a) = commit_sweep(false, Some(mask));
+        landed += l;
+        aborted += a;
+    }
+    assert!(landed > 0 && aborted > 0, "the sweep saw {landed} landed and {aborted} aborted: it must see both");
+}
+
 
 #[test]
 fn a_read_is_run_again_once_and_a_second_loss_answers_failed() {
