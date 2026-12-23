@@ -39,6 +39,8 @@ pub enum Event {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Step {
     Detached(u32),
+    /// Told to stop mastering the bus, with no IOMMU to do it.
+    Quiesced(u32),
     Runnable,
 }
 
@@ -242,6 +244,13 @@ impl DmaHost for Fake {
                 .find(|region| region.0 == address && region.1 == which)
                 .map(|region| (region.2, region.3, region.4, region.5))
         })
+    }
+
+    fn pci_quiesce(address: u32) {
+        with(|iommu| {
+            iommu.mastering.remove(&address);
+            iommu.order.push(Step::Quiesced(address));
+        });
     }
 
     fn pci_released(address: u32) {

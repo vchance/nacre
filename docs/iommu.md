@@ -129,7 +129,7 @@ from the cache first.
 | `DELETE` or `REVOKE` of the memory capability a mapping was made through | unmapped from the DMA space; returns after the wait |
 | memory object destroyed | unmapped from every space, as from every program |
 | `DELETE` or `REVOKE` of a device capability | bus mastering off, device reset, detached to blocked, interrupts removed |
-| driver's domain ends | first, in the same hold and before any capability goes (so before any waiting client is woken `GONE`), every space it is the last to hold, and every function it is the last to hold, is detached: bus mastering off, context cleared, invalidation waited for. Then its capabilities go, so the rows above; windows and tables follow in steps, with no device left to wait for (`docs/restart-r5.md`, "Ordering") |
+| driver's domain ends | first, in the same hold and before any capability goes (so before any waiting client is woken `GONE`), every space it is the last to hold, and every function it is the last to hold, is detached: bus mastering off, context cleared, invalidation waited for. Holders that are ending or doomed do not count, and a trusted function is told to stop mastering (no IOMMU, nothing drained). A space or function a live domain also holds stays attached, and windows made through the driver's own capability stay mapped until the freeing steps. Then its capabilities go, so the rows above; windows and tables follow in steps, with no device left to wait for (`docs/restart-r5.md`, "Ordering") |
 | `DESTROY` of a budget | devices first, then mappings, then the space |
 
 - Revocation keeps its rule: the device may use the memory until the walk

@@ -920,7 +920,7 @@ fn a_space_and_function_another_domain_holds_keep_their_device_until_it_lets_go_
     assert!(order.contains(&Step::Runnable));
     assert!(!order.iter().any(|s| matches!(s, Step::Detached(_))), "{order:?}");
     d.gone();
-        let mastering = || fake_dma::with(|iommu| iommu.mastering.contains(&EDU));
+    let mastering = || fake_dma::with(|iommu| iommu.mastering.contains(&EDU));
     assert!(mastering());
     d.w.rig.check();
     if let Some(u) = d.w.rig.undertaker() {
@@ -958,6 +958,79 @@ fn a_space_another_domain_holds_alone_is_blocked_with_the_driver_before_any_wake
     d.w.rig.ok(r, call::DELETE, [space, 0, 0, 0]);
     d.w.rig.check();
     assert_eq!(d.w.rig.scheduler.global().dma.counts.detached, 1);
+}
+
+/// A holder of the driver's space and function that a `DESTROY` has doomed
+/// too, in a domain of its own: on the driver's budget, or on one below it.
+/// The steps of the `DESTROY` end one domain at a time and let go of the lock
+/// between, so the driver's end must not wait on the holder's.
+#[test]
+fn a_co_doomed_holder_does_not_keep_the_device_open_past_the_clients_wake() {
+    use fake_dma::Step;
+    for nested in [false, true] {
+        for copies_first in [false, true] {
+            let mut d = driven(&[EDU]);
+            let paying = d.w.rig.object_in(d.w.p, d.sub).unwrap();
+            let budget = if nested {
+                let slot = d.w.rig.ok(d.q, call::SPLIT, [B, 100, 0, 0])[1];
+                d.w.rig.object_in(d.q, slot).unwrap()
+            } else {
+                paying
+            };
+            let c = d.w.rig.spawn(&[], budget);
+            let (from, to) = (d.w.rig.domain(d.q), d.w.rig.domain(c));
+            let (space, function) = if copies_first {
+                let f = d.w.rig.scheduler.give(from, d.functions[0], to, rights::CONTROL);
+                (d.w.rig.scheduler.give(from, d.spaces[0], to, rights::CONTROL), f)
+            } else {
+                let sp = d.w.rig.scheduler.give(from, d.spaces[0], to, rights::CONTROL);
+                (sp, d.w.rig.scheduler.give(from, d.functions[0], to, rights::CONTROL))
+            };
+            let _ = (space, function);
+            let order = d.end(End::Destroy);
+            let first_wake = order.iter().position(|&s| s == Step::Runnable).expect("a client woke");
+            let detached = order.iter().position(|&s| s == Step::Detached(EDU)).expect("detached");
+            assert!(detached < first_wake, "nested {nested}: {order:?}");
+            d.gone();
+            assert_eq!(d.w.rig.scheduler.global().dma.counts.detached, 1);
+            d.w.rig.check();
+            assert!(fake_dma::with(|iommu| iommu.faults.values().sum::<u64>()) == 0);
+        }
+    }
+}
+
+/// A trusted function has no IOMMU in front of it: all the kernel can do
+/// before the clients are woken is stop it mastering the bus.
+#[test]
+fn a_trusted_function_stops_mastering_before_the_clients_are_woken() {
+    use fake_dma::Step;
+    for how in [End::Exit, End::Fault, End::Destroy] {
+        let mut d = driven(&[]);
+        let slot = (8..B).rev().find(|&s| d.w.rig.scheduler.capability_of(d.w.rig.domain(d.q), s).is_none()).unwrap();
+        let claimed = d.w.rig.call_exact(d.q, call::PCI_CLAIM, [CONTROL, u64::from(TRUSTED), slot, 0]);
+        assert!(matches!(claimed, Outcome::Reply([status::OK, ..])), "{claimed:?}");
+        assert!(fake_dma::with(|iommu| iommu.mastering.contains(&TRUSTED)));
+        let order = d.end(how);
+        assert_eq!(order.first(), Some(&Step::Quiesced(TRUSTED)), "{how:?}: {order:?}");
+        assert!(order.contains(&Step::Runnable));
+        d.gone();
+        assert!(!fake_dma::with(|iommu| iommu.mastering.contains(&TRUSTED)));
+        d.w.rig.check();
+    }
+}
+
+#[test]
+fn a_trusted_function_another_domain_holds_is_left_mastering() {
+    use fake_dma::Step;
+    let mut d = driven(&[]);
+    let slot = (8..B).rev().find(|&s| d.w.rig.scheduler.capability_of(d.w.rig.domain(d.q), s).is_none()).unwrap();
+    d.w.rig.call_exact(d.q, call::PCI_CLAIM, [CONTROL, u64::from(TRUSTED), slot, 0]);
+    let other = d.w.rig.budget(100);
+    let r = d.w.rig.spawn(&[], other);
+    d.w.rig.scheduler.give(d.w.rig.domain(d.q), slot, d.w.rig.domain(r), rights::CONTROL);
+    let order = d.end(End::Exit);
+    assert!(!order.contains(&Step::Quiesced(TRUSTED)), "{order:?}");
+    assert!(fake_dma::with(|iommu| iommu.mastering.contains(&TRUSTED)));
 }
 
 #[test]

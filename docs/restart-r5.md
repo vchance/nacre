@@ -187,9 +187,23 @@ that only that domain could use is blocked and its in-flight DMA drained. Host
 test `a_clients_gone_is_never_before_the_drivers_device_is_blocked` (an ordering
 log in the fake IOMMU, `fake_dma::Step`) and two more.
 
-Not guaranteed, by design: a space or function another domain still holds a
-capability to keeps its device attached (that holder may use it); the driver's
-windows are still unmapped later, in steps (each with the usual wait, as the
+Holders that are themselves ending or doomed (a `DESTROY` of a budget ends one
+domain a step, letting go of the lock between) do not count as "still held": the
+driver's end blocks the device without waiting for theirs (`survives`; tests
+`a_co_doomed_holder_does_not_keep_the_device_open_past_the_clients_wake`, on the
+driver's budget and on one below it). A trusted function, which no IOMMU stands
+in front of, is told to stop mastering the bus (`DmaHost::pci_quiesce`, the
+command register) in the same place; nothing it has already asked for is drained,
+as nothing could be.
+
+Not guaranteed, by design: a space or function a *live* domain still holds a
+capability to keeps its device attached (that holder may use it), and the
+windows made through the dead driver's own space capability stay mapped, so a
+client told `GONE` may still see its buffer written by that device, until the
+steps that free the domain unmap them (not done in the end hold: there is no
+bound on how many windows there are, each a wait; the holder is the device's owner
+now); the driver's
+windows are otherwise unmapped later, in steps (each with the usual wait, as the
 device is attached), and the memory is reused only after. The device's interrupt
 line and MSI message are dropped when their objects go, after bus mastering is
 off (a blocked device raises none). AArch64: no `DmaHost` is implemented

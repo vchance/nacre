@@ -87,6 +87,9 @@ pub trait DmaHost: Arch {
     /// No program holds the function any more: it may not master the bus,
     /// and its BARs are given out no longer.
     fn pci_released(_address: u32) {}
+    /// The function may master the bus no longer, ahead of `pci_released`:
+    /// for a trusted function, which no IOMMU holds back.
+    fn pci_quiesce(_address: u32) {}
     /// The virtio structure `which` names on the function at `address`:
     /// 1 common, 2 notify, 3 ISR, 4 device. The words are its BAR number,
     /// its offset, its length, and the notify multiplier (zero otherwise).

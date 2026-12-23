@@ -442,18 +442,19 @@ impl<H: Host> Locked<'_, '_, H> {
 
     /// Domain `d` is ending, and its capabilities are about to go (and with
     /// them its endpoints and reply objects, which wake whoever waits for it
-    /// with `GONE`): every space it is the last to hold, and every
-    /// function it is the last to hold, is detached first, so that a client that sees `GONE` and reuses a buffer
-    /// the device could reach finds the device blocked. Bounded by the number
-    /// of spaces (`SPACES`), one IOMMU wait each, as the hold of `end_domain`
-    /// is. The windows and tables go later, in steps (`dma_unblock`), and
-    /// with no device attached `Space::unmap` has no invalidation to wait
-    /// for. A space another domain still holds a capability to keeps its
-    /// device: that holder may use it.
+    /// with `GONE`): every space and every function it is the last to hold
+    /// is blocked first, so that a client that sees `GONE` and reuses a
+    /// buffer the device could reach finds the device stopped. "Last" leaves
+    /// out holders that are ending or doomed (`survives`). A trusted function
+    /// has no IOMMU: it is told to stop mastering the bus (`pci_quiesce`),
+    /// with nothing drained. Bounded by `SPACES` detachments, one IOMMU wait
+    /// each, and a scan of the capability tables. The windows and tables go
+    /// later, in steps (`dma_unblock`), and with no device attached
+    /// `Space::unmap` has no invalidation to wait for. A space or function a
+    /// live domain still holds keeps its device: that holder may use it, and
+    /// the windows made through the driver's capability stay mapped until the
+    /// steps that free the domain.
     pub(super) fn detach_ending(&mut self, d: usize) {
-        // Everything the domain holds is of no use from here on: counted
-        // out first, so that two capabilities of its own to one space do not
-        // each look like "held elsewhere" to the other.
         let ours = |c: &crate::cap::Capability| matches!(c.kind, Kind::Dma | Kind::Function);
         for slot in 0..cap::SLOTS {
             if self.tables[d].peek(slot).is_some_and(|c| ours(&c)) {
@@ -462,21 +463,56 @@ impl<H: Host> Locked<'_, '_, H> {
         }
         for slot in 0..cap::SLOTS {
             let Some(capability) = self.tables[d].peek(slot) else { continue };
-            if self.held_elsewhere(d, slot, capability.object) {
+            if !ours(&capability) || self.survives(d, capability.object) {
                 continue;
             }
-            let space = match capability.kind {
-                Kind::Dma => Some(usize::from(capability.slot)),
+            match capability.kind {
+                Kind::Dma => {
+                    self.detach_space(usize::from(capability.slot));
+                }
                 // The last capability to a function frees it, which blocks
                 // it (`free_function`): in this hold, but not before a
                 // client may have been woken, if its slot came later.
-                Kind::Function => self.g.dma.held[usize::from(capability.slot)].and_then(|h| h.space),
-                _ => None,
-            };
-            if let Some(space) = space {
-                self.detach_space(space);
+                Kind::Function => {
+                    let held = self.g.dma.held[usize::from(capability.slot)];
+                    match held {
+                        Some(Held { space: Some(space), .. }) => {
+                            self.detach_space(space);
+                        }
+                        // No IOMMU stands in front of a trusted function:
+                        // all that can be done is to stop it asking. (Nothing
+                        // drains what it has already asked.)
+                        Some(held) if held.quality & quality::TRUSTED != 0 => H::pci_quiesce(held.address),
+                        _ => {}
+                    }
+                }
+                _ => {}
             }
         }
+    }
+
+    /// Whether a capability to `object` that can be used stays, once domain
+    /// `d`'s are gone: one in a domain that is not ending and whose budget is
+    /// not being destroyed. Capabilities of domains that are ending are not
+    /// counted already; those of domains a `DESTROY` has doomed but not yet
+    /// ended are, and are not what keeps `object` in use: that domain's end
+    /// is steps away, with the lock let go between them, and clients woken
+    /// by the end of `d` must not wait for it. At most `MAX_DOMAINS` times
+    /// `SLOTS` capabilities looked at.
+    fn survives(&self, d: usize, object: ObjectId) -> bool {
+        let mut doomed = 0;
+        for e in (0..super::MAX_DOMAINS).filter(|&e| e != d) {
+            let Some(domain) = self.g.domains[e].as_ref() else { continue };
+            if domain.ending || !self.g.objects.doomed(domain.budget) {
+                continue;
+            }
+            for slot in 0..cap::SLOTS {
+                if self.tables[e].get(slot as u64).is_ok_and(|c| c.object == object) {
+                    doomed += 1;
+                }
+            }
+        }
+        self.g.objects.held(object).0 > doomed
     }
 
     /// One step of emptying the space in `slot`: a window, or its device, or
@@ -539,6 +575,28 @@ impl<H: Host> Locked<'_, '_, H> {
             }
         }
         assert_eq!(windows, self.g.dma.windows);
+        // A device stays attached only to something a capability that can be
+        // used names, the space or the function, unless a step of a
+        // `DELETE`, `REVOKE` or `DESTROY` is in progress (its windows go
+        // first, then the device): the end of a domain blocks first
+        // (`detach_ending`), so nothing a domain's end leaves has a device
+        // attached and no holder.
+        if self.s.working.load(Relaxed) == 0 {
+            for (slot, space) in self.g.dma.spaces.iter().enumerate() {
+                let Some(address) = space.as_ref().and_then(|space| space.device) else { continue };
+                let function = self.g.dma.held.iter().position(|h| h.is_some_and(|h| h.address == address));
+                let held = (0..super::MAX_DOMAINS).any(|e| {
+                    self.g.domains[e].is_some()
+                        && (0..cap::SLOTS).any(|k| {
+                            self.tables[e].get(k as u64).is_ok_and(|c| {
+                                (c.kind == Kind::Dma && usize::from(c.slot) == slot)
+                                    || (c.kind == Kind::Function && Some(usize::from(c.slot)) == function)
+                            })
+                        })
+                });
+                assert!(held, "space {slot} has its device attached and no holder of it or of the device");
+            }
+        }
         // The rule of `crate::dma`, as the hardware sees it: whatever the
         // IOMMU has cached is a page of a window that is there now, of memory
         // that is therefore kept, with no more access than the window gives.
