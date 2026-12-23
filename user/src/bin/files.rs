@@ -948,10 +948,6 @@ fn run_service<D: Rewirable>(
     // for a checkpoint its group shares or for the driver's replacement
     // (`docs/design-storage-perf.md` 4.13). Made once.
     let mut answer = create_reply(BUDGET)?;
-    let mut spare_objects = Vec::with_capacity(REPLY_OBJECTS);
-    for _ in 1..REPLY_OBJECTS {
-        spare_objects.push(create_reply(BUDGET)?);
-    }
     // Never signalled: waiting on it with a deadline is how the service
     // waits for the checkpoint a group of commits shares.
     let sleep = create_notification(BUDGET)?;
@@ -960,6 +956,20 @@ fn run_service<D: Rewirable>(
         *slot = Shared { snapshot: None, memory: allocate(BUFFER / PAGE)?, at: BUFFERS_AT + n * BUFFER_SPAN, token: None };
         map(slot.memory, slot.at)?;
     }
+    // The table has `abi::SLOTS` slots (docs/ipc.md): what a full set of
+    // sessions needs is kept free (a token each, and the three of an `OPEN`
+    // and the next receive: `outcome`'s `spare`), and the reply objects of
+    // parked calls are made from the rest. With fewer than one, durable
+    // commits are not grouped (each is made durable inside its request).
+    let spare_reply_objects = slots::free().saturating_sub(SESSIONS + 3).min(REPLY_OBJECTS - 1);
+    let mut spare_objects = Vec::with_capacity(spare_reply_objects);
+    for _ in 0..spare_reply_objects {
+        spare_objects.push(create_reply(BUDGET)?);
+    }
+    if spare_reply_objects == 0 {
+        UNGROUPED.store(true, Ordering::Relaxed);
+    }
+    println!("files: {} calls can wait for a checkpoint at once", spare_reply_objects);
     // The heap in one object: this program has few slots, and they are the
     // sessions' (`docs/filesystem-service.md`, "Slots").
     if !user::heap::reserve(HEAP_BYTES) {
@@ -1074,7 +1084,10 @@ fn run_service<D: Rewirable>(
                 }
                 continue;
             }
-            Err(error) => return Err(error),
+            Err(error) => {
+                println!("files: WRONG, receive failed: {error:?}");
+                return Err(error);
+            }
         };
         if checkpoint_due {
             server.drained += 1;

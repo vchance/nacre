@@ -494,6 +494,12 @@ was gone, kept by `attach::Attachment` and run after the reopen). Rules:
   service does not group), under a plain request in the `-ungrouped` lines
   (W2's in-flight resolve). The restart and rewire lines use a second client
   of 20 commits (`CHURN_SECOND_SHORT`), the crash and block lines 100.
+- The capability table has 32 slots (`abi::SLOTS`), so the pool is what is left
+  after the sessions' buffers and a token for each of `SESSIONS` and the
+  three an `OPEN` needs: the program prints `files: N calls can wait for a
+  checkpoint at once` (4 in the test kernels). With none, commits are not
+  grouped. An earlier build made nine and a ninth session could not open
+  (`receive` failed `Full`, seen as the crash line's last boot).
 - A request the loss interrupted *while it was being applied* is the single
   `Interrupted` of W2 (its commit never began a checkpoint of its own when
   grouped: `ABORTED`).
