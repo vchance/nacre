@@ -1132,7 +1132,7 @@ fn virtio_steps(boot: &Boot, asked: &mut Option<u64>) -> Result<(), &'static str
     let bound = start(
         boot,
         "bound",
-        u64::from(nvme),
+        u64::from(nvme) | u64::from(range.is_some()) << 1,
         &[
             give(bound_cap, 0, SEND | GRANT, 0),
             give(bound_driver, 1, SEND | GRANT, 0),
@@ -1151,6 +1151,15 @@ fn virtio_steps(boot: &Boot, asked: &mut Option<u64>) -> Result<(), &'static str
     domain_end(store).map_err(|_| "storage manager did not end")?;
     signal(go).map_err(|_| "could not release the range client")?;
     wait_ended(bound, "the range client did not end")?;
+    // Its sessions, the file service's first and the storage manager's go with
+    // their programs: each would hold one of the driver's four places (and a
+    // dead client's buffer) for the driver's life. The supervisor retries what
+    // fails here.
+    for badge in nacre_blk::FIRST_START_BADGES {
+        if !(0..2).any(|_| supervise_storage::release_session(driver_ep, badge)) {
+            println!("root: the driver did not release a first-start session; it is tried again before the next start");
+        }
+    }
     // What the first start and its helpers left is not needed again. This
     // program has few slots, and a supervised service keeps several.
     for held in [store, bound, bound_cap, ready, go, client_ep, data_cap] {

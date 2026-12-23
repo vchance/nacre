@@ -2301,7 +2301,9 @@ def check_block(text, boot=1, nvme=False, layout=SMALL, reread=True):
         *([f"files: read boot {boot} back from the data partition"] if reread else []),
         "bound: read the EFI boot sector after store was gone; a block past the partition was refused, and so was a range from elsewhere",
         "bound: two sessions at once, neither saw the other's buffer",
+        "bound: the ranges it holds are read-only: a write through the data partition's was refused",
         "bound: two sessions at once, neither saw the other's narrowed range",
+        "bound: an open of a buffer smaller than it claimed was refused, and the driver served on",
         "[kernel] root exited",
         "all programs done, kernel still running",
     ))

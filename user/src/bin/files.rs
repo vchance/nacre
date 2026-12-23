@@ -219,7 +219,22 @@ impl DiskDevice {
             Ok(_) => return Err(Error::Invalid),
             Err(error) => return Err(error),
         };
-        let mut device = Self::open_on(u64::from(handed.slots[0]))?;
+        let range = u64::from(handed.slots[0]);
+        // The flag is about the partition INFO described: it must be the one the
+        // range covers before the flag lets this program format it.
+        let view = user::range_info(range);
+        if !view.is_ok_and(|v| nacre_store::describes(info.words[0], info.words[2], v.blocks, v.start)) {
+            println!("files: WRONG, the storage manager's description of the partition is not the range it handed over");
+            let _ = delete(range);
+            return Err(Error::Invalid);
+        }
+        let mut device = match Self::open_on(range) {
+            Ok(device) => device,
+            Err(error) => {
+                let _ = delete(range);
+                return Err(error);
+            }
+        };
         device.nacre = nacre;
         Ok(device)
     }
@@ -259,11 +274,22 @@ impl DiskDevice {
         let factor = (BLOCK as u64) / logical;
         let fs_blocks = blocks / factor;
         let buffer = allocate(DISK_PAGES as usize)?;
-        let slot = u16::try_from(buffer).map_err(|_| Error::Invalid)?;
-        map(buffer, DISK_AT)?;
+        let Ok(slot) = u16::try_from(buffer) else {
+            let _ = delete(buffer);
+            return Err(Error::Invalid);
+        };
+        if let Err(error) = map(buffer, DISK_AT) {
+            let _ = delete(buffer);
+            return Err(error);
+        }
         let open = Message::new(nacre_blk::op::OPEN, [DISK_PAGES, 0, 0, 0]).with_capabilities(&[slot], false);
         // The buffer is the one capability. The range rides on the transfers.
-        disk_call(&open, None)?;
+        // A refused open gives it back (the driver deletes what it was sent;
+        // this deletes what stays here, and a deleted slot is not an error).
+        if let Err(error) = disk_call(&open, None) {
+            let _ = delete(buffer);
+            return Err(error);
+        }
         use nacre_blk::info_flag;
         Ok(Self {
             factor,

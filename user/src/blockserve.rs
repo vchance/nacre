@@ -4,8 +4,8 @@
 //! admission of each call are here.
 
 use nacre_blk::{
-    admit, answer, info_record, info_words, op, open_place, reply_of, session_of, Action, Info, Limits, Status,
-    MAX_SESSIONS, SHUTDOWN_BADGE,
+    admit, answer, info_record, info_words, op, reply_of, supervisor_only, window_offset, Action, Info, Limits, Sessions,
+    Status, MAX_SESSIONS, STRIDE,
 };
 
 use crate::{
@@ -123,10 +123,6 @@ pub struct Buffers {
     pub iova: u64,
 }
 
-/// The distance between two sessions' windows: the most one may be (2 MiB,
-/// `nacre_blk::admit`'s `MAX_TRANSFER`), so a window never reaches the next.
-pub const STRIDE: usize = 2 << 20;
-
 /// One session: a client badge's buffer, and the range it has narrowed to.
 struct Session {
     bytes: u64,
@@ -146,15 +142,6 @@ struct Session {
     range_write: bool,
 }
 
-/// The badges that hold a session, place by place.
-fn owners(sessions: &[Option<Session>; MAX_SESSIONS]) -> [Option<u64>; MAX_SESSIONS] {
-    let mut owners = [None; MAX_SESSIONS];
-    for (owner, session) in owners.iter_mut().zip(sessions) {
-        *owner = session.as_ref().map(|s| s.badge);
-    }
-    owners
-}
-
 /// Serves `clients` until it is gone, or until the root task has asked for a
 /// shutdown the device took. `roots` are the kernel ranges of the device.
 /// Up to [`MAX_SESSIONS`] clients hold a session at once, each its own badge's.
@@ -170,6 +157,8 @@ pub fn serve(
     let guarded_copy = guarded::arm().is_ok();
     let answer_slot = create_reply(BUDGET).map_err(|_| "the driver could not make a reply")?;
     let mut sessions: [Option<Session>; MAX_SESSIONS] = [const { None }; MAX_SESSIONS];
+    // Who holds which place: the one authority, changed with `sessions`.
+    let mut table = Sessions::new();
     let mut gone = false;
     loop {
         let incoming = match receive(clients, answer_slot, 1, NEVER) {
@@ -196,7 +185,7 @@ pub fn serve(
         // which sends `RELEASE` for its badge before it starts the successor
         // (`docs/design-restart.md` 6.1, `docs/restart-r5.md`).
         if asked == op::OPEN {
-            match open_place(&owners(&sessions), incoming.badge) {
+            match table.place_for_open(incoming.badge) {
                 None => {
                     drop_slot(brought);
                     drop_slot(incoming.message.slots[1]);
@@ -204,7 +193,10 @@ pub fn serve(
                     finish(answer_slot, label, words, None);
                     continue;
                 }
-                Some(place) => close_session(buffers, &mut sessions[place]),
+                Some(place) => {
+                    close_session(buffers, &mut sessions[place]);
+                    table.clear(place);
+                }
             }
         }
         if asked == op::RANGE {
@@ -221,13 +213,13 @@ pub fn serve(
         if asked == op::RELEASE {
             drop_slot(brought);
             drop_slot(incoming.message.slots[1]);
-            if incoming.badge != SHUTDOWN_BADGE {
+            if !supervisor_only(incoming.badge) {
                 finish(answer_slot, answer::INVALID, [0; 4], None);
                 continue;
             }
             // Between two requests: the driver serves one at a time, so none
             // of the dead client's is in flight when this runs.
-            if let Some(place) = session_of(&owners(&sessions), incoming.message.words[0]) {
+            if let Some(place) = table.release(incoming.message.words[0]) {
                 close_session(buffers, &mut sessions[place]);
             }
             finish(answer_slot, answer::OK, [0; 4], None);
@@ -236,7 +228,7 @@ pub fn serve(
         if asked == op::SHUTDOWN {
             drop_slot(brought);
             drop_slot(incoming.message.slots[1]);
-            if incoming.badge != SHUTDOWN_BADGE {
+            if !supervisor_only(incoming.badge) {
                 finish(answer_slot, answer::INVALID, [0; 4], None);
                 continue;
             }
@@ -254,7 +246,7 @@ pub fn serve(
         }
         // The caller's own session: the one its badge opened. A call that
         // needs one and whose badge has none is `INVALID`, whatever others hold.
-        let mine = session_of(&owners(&sessions), incoming.badge);
+        let mine = table.place_of(incoming.badge);
         let dropped = matches!(asked, op::READ | op::WRITE | op::FLUSH);
         let shift = if dropped {
             let found = presented(brought, &roots);
@@ -305,18 +297,25 @@ pub fn serve(
             }
             Ok(Action::Open { bytes }) => {
                 // Its own place was closed above, so the badge has none.
-                match open_place(&owners(&sessions), incoming.badge) {
-                    Some(place) => open_session(
-                        buffers,
-                        &mut sessions[place],
-                        place,
-                        brought,
-                        incoming.message.slots[1],
-                        bytes,
-                        incoming.badge,
-                        info.blocks,
-                        !info.writes_refused,
-                    ),
+                match table.place_for_open(incoming.badge) {
+                    Some(place) => {
+                        let reply = open_session(
+                            buffers,
+                            &mut sessions[place],
+                            place,
+                            brought,
+                            incoming.message.slots[1],
+                            bytes,
+                            incoming.badge,
+                            info.blocks,
+                            !info.writes_refused,
+                            guarded_copy,
+                        );
+                        if reply.0 == answer::OK {
+                            table.assign(place, incoming.badge);
+                        }
+                        reply
+                    }
                     None => {
                         drop_slot(brought);
                         reply_of(Status::Full)
@@ -334,6 +333,7 @@ pub fn serve(
                 let (answered, close) = info_answer(own, &info, guarded_copy);
                 if close && let Some(n) = mine {
                     close_session(buffers, &mut sessions[n]);
+                    table.clear(n);
                 }
                 answered
             }
@@ -451,6 +451,7 @@ fn open_session(
     badge: u64,
     blocks: u64,
     write: bool,
+    guarded_copy: bool,
 ) -> (u32, [u64; 4]) {
     let slot = u64::from(brought);
     if brought == NO_SLOT || extra != NO_SLOT {
@@ -458,9 +459,23 @@ fn open_session(
         return reply_of(Status::Invalid);
     }
     // This session's own window, which no other session's reaches.
-    let at = buffers.at + place * STRIDE;
-    let iova = buffers.iova + (place * STRIDE) as u64;
-    if map(slot, at).is_err() || dma_map(buffers.space, slot, iova, true).is_err() {
+    let at = buffers.at + window_offset(place);
+    let iova = buffers.iova + window_offset(place) as u64;
+    if map(slot, at).is_err() {
+        let _ = delete(slot);
+        return reply_of(Status::Invalid);
+    }
+    // The object must hold the pages the client claims: a transfer past its end
+    // would be a DMA the window does not cover, and a device fault that retires
+    // the driver for every client. The mapping is the object's pages and nothing
+    // after them, so the last claimed byte is there or it faults, guarded.
+    let mut last = [0u8; 1];
+    // SAFETY: `at + bytes - 1` is in the stride of this place, which nothing
+    // else maps; it is the client's memory, read once with the guarded copy
+    // (a fault is the answer, not an end of this program). `bytes` is at least
+    // one page (`admit`).
+    let held = guarded_copy && unsafe { guarded::copy_in((at + bytes as usize - 1) as *const u8, &mut last) }.is_ok();
+    if !held || dma_map(buffers.space, slot, iova, true).is_err() {
         let _ = delete(slot);
         return reply_of(Status::Invalid);
     }

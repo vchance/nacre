@@ -38,22 +38,29 @@ fn main(argument: usize) {
     user::slots::reserve(GO);
     user::slots::reserve(SECOND);
     user::slots::reserve(DATA);
-    if let Err(what) = run(argument == 1) {
+    if let Err(what) = run(argument & 1 == 1, argument & 2 != 0) {
         println!("bound: WRONG, {what}");
     }
 }
 
-fn run(probe: bool) -> Result<(), &'static str> {
+/// `probe`: the NVMe build, whose writes are probed too. `expect_data`: the root
+/// task took a range of the data partition, so this run has one too.
+fn run(probe: bool, expect_data: bool) -> Result<(), &'static str> {
     let handed = call(STORE, &Message::new(op::HANDOFF, [0; 4]), 1, deadline()).map_err(|_| "handoff failed")?;
     if handed.label != answer::OK || handed.slots[0] == NO_SLOT {
         return Err("the storage manager gave no range");
     }
-    let range = u64::from(handed.slots[0]);
+    // Only reads are made through the ranges this program holds: a copy of each
+    // that cannot be written is all it keeps, whatever the storage manager gave.
+    let range = read_only(u64::from(handed.slots[0]))?;
     // The data partition's range too, if the disk has one.
     let data = match call(DATA, &Message::new(op::HANDOFF, [0; 4]), 1, deadline()) {
-        Ok(a) if a.label == answer::OK && a.slots[0] != NO_SLOT => Some(u64::from(a.slots[0])),
+        Ok(a) if a.label == answer::OK && a.slots[0] != NO_SLOT => Some(read_only(u64::from(a.slots[0]))?),
         _ => None,
     };
+    if expect_data && data.is_none() {
+        return Err("the storage manager gave no range of the data partition, and the root task has one");
+    }
     signal(READY).map_err(|_| "could not say the range is here")?;
     wait_until(GO, 0, deadline()).map_err(|_| "the storage manager was not ended")?;
 
@@ -88,6 +95,18 @@ fn run(probe: bool) -> Result<(), &'static str> {
         refused_writes(range)?;
     }
     Ok(())
+}
+
+/// A range over the same blocks as the one in `slot` that takes no writes; the
+/// one in `slot` is deleted.
+fn read_only(slot: u64) -> Result<u64, &'static str> {
+    let info = range_info(slot).map_err(|_| "could not look at a range")?;
+    let narrow = user::range_derive(slot, info.start, info.blocks, 0).map_err(|_| "could not derive a read-only range")?;
+    let _ = user::delete(slot);
+    match range_info(narrow) {
+        Ok(now) if !now.write && now.start == info.start && now.blocks == info.blocks => Ok(narrow),
+        _ => Err("the read-only range is not read-only"),
+    }
 }
 
 /// A call of the second session's badge, with the range presented if any.
@@ -152,6 +171,13 @@ fn two_sessions(range: u64, data: Option<u64>) -> Result<(), &'static str> {
             return Err("the second session's read did not land in its own buffer alone");
         }
         println!("bound: two sessions at once, neither saw the other's buffer");
+        // The data partition's range it holds takes no writes: a write through
+        // it is refused, and the pool's first block is as it was.
+        let write = Message::new(op::WRITE, [0, 1, 0, 0]).with_capabilities(&[data as u16], false);
+        if call(SECOND, &write, 0, deadline()).map_err(|_| "second write failed")?.label != answer::READ_ONLY {
+            return Err("a write through the data partition's read-only range was not refused");
+        }
+        println!("bound: the ranges it holds are read-only: a write through the data partition's was refused");
     }
     // Each narrows its own range: the first to the EFI partition's first block
     // (absolute), the second not at all. The first then reads only there, the
@@ -180,6 +206,17 @@ fn two_sessions(range: u64, data: Option<u64>) -> Result<(), &'static str> {
         return Err("a session's narrowed range reached the other's");
     }
     println!("bound: two sessions at once, neither saw the other's narrowed range");
+    // An open that claims more pages than its object has is refused, and the
+    // driver (which would otherwise send a device past the window) serves on.
+    let small = allocate(1).map_err(|_| "could not allocate a small buffer")?;
+    let short = Message::new(op::OPEN, [2, 0, 0, 0]).with_capabilities(&[small as u16], false);
+    if call(SECOND, &short, 0, deadline()).map_err(|_| "short open failed")?.label != answer::INVALID {
+        return Err("an open of a buffer smaller than it claimed was not refused");
+    }
+    if read(SECOND, 0)? != answer::INVALID || read(DRIVER, esp.start)? != answer::OK {
+        return Err("the driver did not go on after a short open");
+    }
+    println!("bound: an open of a buffer smaller than it claimed was refused, and the driver served on");
     Ok(())
 }
 

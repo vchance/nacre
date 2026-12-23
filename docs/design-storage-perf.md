@@ -488,12 +488,32 @@ What changed, against section 4.2:
   never per request), and its own `DERIVE` range (it was one for the whole
   driver). The `Device` trait takes the session's IOVA. The driver still serves
   one call at a time, so a close never meets a request in flight (4.10).
-- **Badges.** `CLIENT_BADGE` stays `store`'s and the range client's;
-  `FIRST_FILES_BADGE` is the first start of `files`; a supervised instance has
-  `client_badge(instance)`; `PROBE_BADGE` is the range client's second
-  session. The supervisor releases `CLIENT_BADGE` and `FIRST_FILES_BADGE` at
-  its start. The four places: `store`, `files`, and two spare for a successor
-  that opens before its predecessor's release and for `bound`'s second.
+- **Badges and places.** `CLIENT_BADGE` is `store`'s and the range client's
+  (one place: the same badge); `FIRST_FILES_BADGE` is the first start of
+  `files`; `PROBE_BADGE` is the range client's second session; a supervised
+  instance has `client_badge(instance)`. At the range client's time that is
+  three places taken, and a fourth for the next. All three first-start badges
+  (`FIRST_START_BADGES`) are released by the root task as soon as the range
+  client has ended (so a dead client's buffer does not hold a place or a DMA
+  window for the driver's life), by the bench path as by the supervised one;
+  the supervisor releases them again at its start and retries what failed
+  through `pending`. With a supervised instance starting while its predecessor
+  is not yet released, that is one place free at most; a fifth badge is `FULL`.
+- **An open is checked against its object.** The driver maps the buffer
+  and reads the last claimed byte (guarded) before it makes the DMA window; an
+  object with fewer pages than claimed is refused `INVALID`, so a bad client
+  cannot send the device past its window and retire it for everyone.
+- **The first start trusts `INFO` only if it is the range's.** `files` compares
+  `INFO`'s blocks and first block with the range it was handed
+  (`nacre_store::describes`) before it lets `INFO_NACRE` format anything, and
+  gives back the range and the buffer when it refuses.
+- **The range client holds read-only ranges.** `bound` derives a read-only range
+  of each partition and deletes what the storage manager gave; the matrix
+  requires that a write through the data partition's is refused. Not done: a
+  session's default (no range presented) stays writable where the device
+  allows, because `store`'s ESP path writes through its own session without a
+  range; only `files` presents a writable range, and the gate and the window
+  still bound every write.
 - **Not weakened.** The NVMe gate (serial, NSID, block size, window) and the
   GPT guard are in the driver before any session; the window check on every
   write and the whole-request cover check are unchanged and apply to every
