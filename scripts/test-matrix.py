@@ -2426,7 +2426,9 @@ MID_REQUEST = re.compile(r"^files: restart \d+: the session was lost in (?:atomi
 RESTART_SWEEP = 3
 # The file service was in the middle of a request when the driver went
 # (docs/restart-w2.md): it kept the request and answered it after the rewire.
-REWIRE_INTERRUPTED = re.compile(r"^files: the storage driver is gone under a request;", re.MULTILINE)
+# A durable commit waits for its group's checkpoint, so the end of the driver
+# lands under a request or under that checkpoint (docs/design-storage-perf.md 4.13).
+REWIRE_INTERRUPTED = re.compile(r"^files: the storage driver is gone under a (?:request|checkpoint);", re.MULTILINE)
 
 
 def run_restart(machine, name, log, timeout):

@@ -1901,6 +1901,8 @@ fn reader() -> Result<(), &'static str> {
     let churn = session.lookup(proto::ROOT_HANDLE, 0, "churn").map_err(|_| "no churn file")?;
     let sleep = create_notification(BUDGET).map_err(|_| "no notification")?;
     let (mut reads, mut changes, mut last) = (0u64, 0u32, 0u64);
+    // The pool was opened again since the churn last went forward.
+    let mut reopened_since = false;
     loop {
         let mut record = [0u8; 40];
         match session.read(churn, 0, 0, &mut record) {
@@ -1917,8 +1919,19 @@ fn reader() -> Result<(), &'static str> {
             return Err("a torn record");
         }
         if k < last {
-            println!("files: WRONG, the reader read {k} after {last}");
-            return Err("the churn went back");
+            // A durable commit is read before its checkpoint (group commit,
+            // `docs/design-storage-perf.md` 4.13): if the driver goes and the
+            // pool is opened again, it is gone, and so is no more than what
+            // waited for that checkpoint. Only that, and only across a reopen.
+            if session.info().is_ok() && session.reopened {
+                reopened_since = true;
+            }
+            if !reopened_since || last - k > SESSIONS as u64 {
+                println!("files: WRONG, the reader read {k} after {last}");
+                return Err("the churn went back");
+            }
+            println!("files: reader: {k} after {last}: a commit that was read before its checkpoint went with the reopen");
+            reopened_since = false;
         }
         last = k;
         reads += 1;
@@ -1927,6 +1940,7 @@ fn reader() -> Result<(), &'static str> {
             session.info().map_err(|_| "the reader's session was lost")?;
             if session.reopened {
                 session.reopened = false;
+                reopened_since = true;
                 changes += 1;
                 println!("files: reader: the pool was opened again under the session ({changes}), churn {last}, {reads} reads");
             }
