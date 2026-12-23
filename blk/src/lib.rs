@@ -21,7 +21,7 @@ mod virtio;
 
 pub use admit::{decide, features_of, BeforeClaim, Mark, Negotiated, Offer, Refuse};
 pub use call::{
-    admit, inside, info_record, info_words, reply_of, Action, Limits, DRIVER_CALL_WAIT_NS, ESP_CALL_WAIT_NS, NVME_SHUTDOWN_PATIENCE_NS, SESSION_PAGES, NVME_TRANSFER_BUDGET_NS, NVME_COMMAND_PATIENCE_NS, NVME_FLUSH_PATIENCE_NS, STORE_CALL_WAIT_NS, VIRTIO_PATIENCE_NS, INFO_BYTES, answer, info_flag, op, client_badge, instance_lost, Ended, retires_device, Fault, FIRST_FILES_BADGE, FIRST_START_BADGES, PROBE_BADGE, MAX_SESSIONS, STRIDE, window_offset, supervisor_only, Sessions, session_of, open_place, range_allowed, badge_allows, uses_session, CLIENT_BADGE, SHUTDOWN_BADGE, RANGE_BADGE,
+    admit, inside, info_record, info_words, reply_of, Action, Limits, DRIVER_CALL_WAIT_NS, ESP_CALL_WAIT_NS, NVME_SHUTDOWN_PATIENCE_NS, SESSION_PAGES, NVME_TRANSFER_BUDGET_NS, NVME_COMMAND_PATIENCE_NS, NVME_FLUSH_PATIENCE_NS, NVME_RETIRE_PATIENCE_NS, STORE_CALL_WAIT_NS, VIRTIO_PATIENCE_NS, VIRTIO_RETIRE_PATIENCE_NS, INFO_BYTES, answer, info_flag, op, client_badge, instance_lost, Ended, retires_device, Fault, FIRST_FILES_BADGE, FIRST_START_BADGES, PROBE_BADGE, MAX_SESSIONS, STRIDE, window_offset, supervisor_only, Sessions, session_of, open_place, range_allowed, badge_allows, uses_session, CLIENT_BADGE, SHUTDOWN_BADGE, RANGE_BADGE,
 };
 pub use regs::{
     bring_up, fail, max_queue, notify_off, offered_features, queue_vector, reset_first, Bar, Queue, Regs,
@@ -115,6 +115,27 @@ pub mod driver {
     pub const TRACE: u64 = 1 << 10;
     /// Where the instance number starts.
     pub const INSTANCE_SHIFT: u32 = 16;
+    /// Where the test's "end yourself as if the device would not stop" count
+    /// starts: 16 bits, above the instance number (32 bits from bit 16). Zero is not asked for. Only a driver
+    /// that was also asked to [`TRACE`] (the test kernels' options image)
+    /// reads it.
+    pub const STUCK_SHIFT: u32 = 48;
+
+    /// `argument` with the request number, counted from 1 over the driver's
+    /// writes and flushes, at which the driver ends itself as it does for a
+    /// device that will not stop (`docs/restart-r5.md`). The test kernels only.
+    pub const fn with_stuck(argument: u64, request: u16) -> u64 {
+        (argument & !(0xffff << STUCK_SHIFT)) | (request as u64) << STUCK_SHIFT
+    }
+
+    /// The request number `with_stuck` put in `argument`, only if the argument
+    /// also says [`TRACE`]; 0 (never) otherwise.
+    pub const fn stuck_at(argument: u64) -> u16 {
+        if argument & TRACE == 0 {
+            return 0;
+        }
+        (argument >> STUCK_SHIFT) as u16
+    }
 
     /// What an argument says.
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -167,6 +188,12 @@ pub mod driver {
             assert_eq!(parse(2), Parsed { mode: 2, read_only: false, function_given: false, trace: false, instance: 0 });
             assert_eq!(parse(3).mode, 3);
             assert_eq!(parse(0).mode, SERVE);
+            // The stuck request rides above the instance number and needs TRACE.
+            let a = with_stuck(argument(0, u32::MAX >> 16, false, true, true), 7);
+            assert_eq!(stuck_at(a), 7);
+            assert_eq!(parse(a).instance, u32::MAX >> 16);
+            assert_eq!(stuck_at(a & !TRACE), 0);
+            assert_eq!(stuck_at(with_stuck(a, 0)), 0);
         }
     }
 }

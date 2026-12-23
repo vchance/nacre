@@ -175,16 +175,30 @@ rest. 2 MiB is 512 pages, so one list page always suffices.
 **Retire waits for the controller to stop.** Every retire (timeout, `CSTS.CFS`,
 a completion that was not asked for, an unusable controller, a failed
 shutdown) clears `CC.EN` and then waits for `CSTS.RDY` = 0 within `CAP.TO`
-(at most 20 s) before the call is answered, because the session's DMA window
+(at most `NVME_RETIRE_PATIENCE_NS` = 3 s) before the call is answered, because the session's DMA window
 is still mapped and a command the controller still runs could write into
 memory the client then reuses. If `RDY` does not drop (or the registers read
 all ones) the error is `Stuck`, not the cause: the driver prints, **ends
-itself** (`exit`), and answers nothing. The kernel destroys its budget and
+itself** (it deletes its DMA space, then `exit`: `docs/restart-r5.md`, "A driver that ends itself"), and answers nothing. The kernel destroys its budget and
 turns bus mastering off (`docs/restart-r5.md` 2); root sees a driver end, so
 `files` is rewired or the cascade runs as for any other end. `block` does the
 same after a request that did not finish: a device reset, waiting for status
 0 (1 s), and the program ends if it does not read 0 (before, it wrote
-`FAILED` and answered `TIMEOUT` with the chain possibly live). Host tests: the
+`FAILED` and answered `TIMEOUT` with the chain possibly live). The wait is part of every
+worst case of the driver: a Flush 30 s + 3 s, a transfer budget 30 s + 3 s, a
+shutdown 30 s + 10 s + 3 s, each under `DRIVER_CALL_WAIT_NS` (45 s), so the
+client hears the answer before it gives up and reuses its buffer
+(`docs/storage-waits.md`; asserts in `nacre-blk` and `nacre-nvme`). The
+`Stuck` error is never turned into a reason: a partition-table read, a label
+read or a zeroing step that gets it ends the program as well (it is not
+"the table could not be read", which withdraws the gate and goes on to
+serve). Bring-up errors that
+do not retire (no active namespace, metadata, a block size the driver does
+not take, `RDY` never rising) leave `CC.EN` = 1 and the admin queue as it was:
+no command is outstanding (the last Identify completed) and no client exists
+yet, because the bring-up fails before the driver serves anyone; the program
+ends with the error and the kernel destroys its budget. There is no DMA risk
+there. Those that retire (the serial or window checks) wait as above. Host tests: the
 fake keeps `RDY` = 1 for N reads then drops, or never drops; no answer is
 produced before `RDY` = 0. Not shown: a controller that is slow to reset
 under QEMU (its NVMe resets at once, and there is no option to slow it), and

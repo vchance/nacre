@@ -150,7 +150,16 @@ pub fn start_driver(
             }
         }
     }
-    let argument = driver::argument(mode, instance, read_only, function.is_some(), trace);
+    let mut argument = driver::argument(mode, instance, read_only, function.is_some(), trace);
+    // The test kernels' option `driver-stuck=N`: the first instance ends itself
+    // at its Nth write or flush, as for a device that will not stop. The
+    // drivers read it only with the trace, which only the options image gives.
+    if trace && instance == 0 && mode == driver::SERVE {
+        match kills::parse_driver_stuck(boot.image("options")) {
+            Ok(at) => argument = driver::with_stuck(argument, at),
+            Err(why) => println!("root: WRONG, the boot options: {why}"),
+        }
+    }
     let (domain, budget) =
         start_on_kept(boot, name, argument, &gives[..count], PAGES, DEEP_STACK_PAGES, &mut |_| {})?;
     Some(Driver { domain, budget, instance })
@@ -530,12 +539,16 @@ fn supervise(st: &mut State<'_>, grants: u64) -> Result<(), &'static str> {
     let (mut restarts, mut driver_restarts, mut given_up, mut kill_number) = (0u32, 0u32, false, 0u32);
     let seed = options.map_or(0, |o| o.seed);
     let kill_driver = options.is_some_and(|o| o.driver);
+    // A run that has the driver end itself (`driver-stuck=N`) ends nothing
+    // else: the client's asks for a kill are not acted on, and the end it sees
+    // is the driver's own.
+    let stuck_run = kills::parse_driver_stuck(boot.image("options")).is_ok_and(|at| at != 0);
     loop {
         let bits = wait_until(events, 0, give_up).map_err(|_| "the second reader did not end")?;
         if bits & ev::SERVING != 0 {
             policy.ready(1, clock());
         }
-        if bits & ev::KILL != 0 {
+        if bits & ev::KILL != 0 && !stuck_run {
             // Not at once: the client commits meanwhile, so that where the end
             // lands among its requests differs from kill to kill.
             kill_number += 1;

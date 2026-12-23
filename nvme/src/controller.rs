@@ -30,8 +30,9 @@ pub const FLUSH_PATIENCE_NS: u64 = nacre_blk::NVME_FLUSH_PATIENCE_NS;
 /// How long the drive may take to finish a shutdown (`CSTS.SHST`).
 pub const SHUTDOWN_PATIENCE_NS: u64 = nacre_blk::NVME_SHUTDOWN_PATIENCE_NS;
 /// The most a retire waits for `CSTS.RDY` = 0, whatever `CAP.TO` says (it can
-/// say 127 s); the client waits longer than this for its answer.
-pub const RETIRE_PATIENCE_MAX_NS: u64 = 20_000_000_000;
+/// say 127 s). Added to the longest of the driver's other waits it stays under
+/// what a client waits for the driver (`nacre_blk::DRIVER_CALL_WAIT_NS`).
+pub const RETIRE_PATIENCE_MAX_NS: u64 = nacre_blk::NVME_RETIRE_PATIENCE_NS;
 /// The largest transfer of the block protocol.
 const MOST: u64 = 2 << 20;
 
@@ -119,6 +120,19 @@ pub enum Error {
     /// master memory. The caller must end the program, so that the kernel
     /// turns bus mastering off, before it answers anyone.
     Stuck,
+}
+
+impl Error {
+    /// `text` as the reason for a failure of a call the program makes itself
+    /// (a partition table read, a label read), or `None` if the error is
+    /// [`Error::Stuck`]: that is never a reason to go on, and the program
+    /// ends itself instead of carrying on without the thing it asked for.
+    pub fn reason(self, text: &'static str) -> Option<&'static str> {
+        match self {
+            Error::Stuck => None,
+            _ => Some(text),
+        }
+    }
 }
 
 /// What `CAP` says.
@@ -571,6 +585,11 @@ mod tests {
         assert!(nacre_blk::DRIVER_CALL_WAIT_NS > SHUTDOWN_PATIENCE_NS);
         // `shutdown` flushes, then waits for the drive: both in one call.
         assert!(nacre_blk::DRIVER_CALL_WAIT_NS > FLUSH_PATIENCE_NS + SHUTDOWN_PATIENCE_NS);
+        // And every one of them with a retire after it (which waits for RDY = 0).
+        let retire = RETIRE_PATIENCE_MAX_NS;
+        assert!(nacre_blk::DRIVER_CALL_WAIT_NS > FLUSH_PATIENCE_NS + retire);
+        assert!(nacre_blk::DRIVER_CALL_WAIT_NS > nacre_blk::NVME_TRANSFER_BUDGET_NS + PATIENCE_NS + retire);
+        assert!(nacre_blk::DRIVER_CALL_WAIT_NS > FLUSH_PATIENCE_NS + SHUTDOWN_PATIENCE_NS + retire);
         assert!(nacre_blk::STORE_CALL_WAIT_NS > nacre_blk::DRIVER_CALL_WAIT_NS);
     }
 
@@ -690,11 +709,27 @@ mod tests {
 
     #[test]
     fn shutdown_still_flushes_and_reports_done() {
+        // The normal path never clears EN, so the retire wait is not in it.
         let (mut c, _) = start(Fake::new(), None).unwrap();
-        c.hw().slow_disable = 9;
         c.shutdown().unwrap();
         assert_eq!(c.hw().shutdowns, 1);
+        assert_eq!(c.hw().io.last().map(|e| e.0), Some(0));
         assert_eq!(c.read(0, 512, BUFFER), Err(Error::Gone));
+        // A shutdown that the drive does not report is a timeout, answered
+        // after RDY has dropped.
+        let (mut c, _) = start(Fake::new(), None).unwrap();
+        c.hw().shutdown_stuck = true;
+        c.hw().slow_disable = 4;
+        assert_eq!(c.shutdown(), Err(Error::Timeout));
+        assert_eq!(c.hw().csts & RDY, 0);
+    }
+
+    #[test]
+    fn only_stuck_has_no_reason() {
+        assert_eq!(Error::Stuck.reason("x"), None);
+        for why in [Error::Timeout, Error::Fatal, Error::Gone, Error::Invalid, Error::Refused, Error::Status(2), Error::Unusable("u")] {
+            assert_eq!(why.reason("x"), Some("x"));
+        }
     }
 
     #[test]
