@@ -922,9 +922,11 @@ def stuck_machine(nvme):
     command = [a.replace(old, stick) for a in base["command"]]
     assert command != base["command"]
     note = "the " + ("NVMe" if nvme else "virtio-blk") + " driver ends itself as if its device did not stop; the file service is rewired"
-    # About 1620 traced writes and flushes come before the churn; the request
-    # asked for is well inside it (the run checks that it was).
-    return dict(base, name=name, command=command, note=note, stuck=1660 if nvme else 1680, kills=1)
+    # About 1800 traced writes and flushes come before the churn (the boot's
+    # own churn and its second client, grouped: it varies by some tens with
+    # the timing); the request asked for is well inside it (the run checks that
+    # it was).
+    return dict(base, name=name, command=command, note=note, stuck=2000 if nvme else 2020, kills=1)
 
 
 def nvme_giveup_machine():
