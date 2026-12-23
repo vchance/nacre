@@ -174,6 +174,35 @@ pub mod answer {
     pub const NOT_PERMITTED: u32 = 8;
 }
 
+/// How a client's call to the driver ended when it did not succeed, as far
+/// as telling a replaced driver from a failing device needs
+/// (`docs/restart-w2.md`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Ended {
+    /// The call itself failed: the driver's endpoint went, or the capability
+    /// the call carried (the range) or used was revoked. The driver instance
+    /// the call was made to is gone.
+    Gone,
+    /// The call's own deadline passed.
+    TimedOut,
+    /// The driver answered with this label.
+    Answered(u32),
+    /// Anything else (a refused message, a full table).
+    Other,
+}
+
+/// Whether a failed data call says that the **driver instance** the caller
+/// was served by has been replaced: the call died with it, or a new driver
+/// received it with no session and no range of its own to honour
+/// ([`answer::INVALID`]). A client may then wait for the supervisor to tell it
+/// where the new one is, instead of treating the pool as failed. A medium
+/// error, a read-only or retired device ([`answer::GONE`],
+/// [`answer::TIMEOUT`]) and a call that merely ran out of time are the
+/// device's own: never a reason to wait, and never to go on writing.
+pub const fn instance_lost(ended: Ended) -> bool {
+    matches!(ended, Ended::Gone | Ended::Answered(answer::INVALID))
+}
+
 /// The pages of the session buffer `files` and `store` open: 512 KiB, one NVMe
 /// command on a drive whose MDTS is that large.
 pub const SESSION_PAGES: u64 = 128;
@@ -569,6 +598,22 @@ mod badge_tests {
         let after = if release_ends(Some(old), old) { None } else { Some(old) };
         assert!(open_allowed(after, new));
         assert_eq!(op::RELEASE, 11);
+    }
+}
+
+#[cfg(test)]
+mod loss_tests {
+    use super::*;
+
+    #[test]
+    fn only_a_replaced_driver_is_a_lost_instance() {
+        assert!(instance_lost(Ended::Gone));
+        assert!(instance_lost(Ended::Answered(answer::INVALID)));
+        for label in [answer::OK, answer::UNSUPPORTED, answer::FULL, answer::READ_ONLY, answer::MEDIUM, answer::GONE, answer::TIMEOUT, answer::NOT_PERMITTED] {
+            assert!(!instance_lost(Ended::Answered(label)), "{label}");
+        }
+        assert!(!instance_lost(Ended::TimedOut));
+        assert!(!instance_lost(Ended::Other));
     }
 }
 

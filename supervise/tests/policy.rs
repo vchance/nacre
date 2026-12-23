@@ -856,3 +856,71 @@ proptest! {
         }
     }
 }
+
+// ---- Rewire of `files` on the storage driver (docs/restart-w2.md) ----
+
+fn storage_pair() -> Supervisor<2> {
+    let specs = [
+        Spec { max_instance: 1000, depends_on: 0 },
+        Spec { max_instance: FILES_MAX_INSTANCE, depends_on: 1 },
+    ];
+    let mut s = Supervisor::<2>::new_firsts(specs, [0, 1]).unwrap();
+    s.set_rewirable(1, 0);
+    s
+}
+
+#[test]
+fn files_keeps_its_instance_across_driver_rewires_and_the_fallback_is_the_next_number() {
+    let mut s = storage_pair();
+    s.ready(0, 0);
+    s.ready(1, 0);
+    for k in 1..=3u32 {
+        let plan = s.died(0, u64::from(k) * 1000);
+        assert!(matches!(plan[0], Action::Restart { instance, counted: true, .. } if instance == k));
+        assert_eq!(plan[1], Action::Rewire { dependency: 0 });
+        s.started(0);
+        s.rewired(1);
+        assert_eq!(s.state(1), Some(State::Running { instance: 1, ready_at_ns: Some(0) }), "files' instance does not move");
+    }
+    // The next rewire is refused: files restarts, uncounted, as instance 2.
+    assert_eq!(s.died(0, 4000)[1], Action::Rewire { dependency: 0 });
+    let plan = s.rewire_failed(1, 5000);
+    assert_eq!(plan[0], Action::None);
+    assert!(matches!(plan[1], Action::Restart { instance: 2, counted: false, .. }), "{plan:?}");
+}
+
+#[test]
+fn the_driver_given_up_ends_the_rewired_files_too() {
+    let mut s = storage_pair();
+    let mut now = 1_000;
+    let mut last = [Action::None; 2];
+    for _ in 0..6 {
+        last = s.died(0, now);
+        s.started(0);
+        now += 1_000;
+    }
+    assert_eq!(last[0], Action::GiveUp(nacre_supervise::GiveUpReason::Limit));
+    assert_eq!(last[1], Action::GiveUp(nacre_supervise::GiveUpReason::Dependency));
+}
+
+#[test]
+fn files_dying_alone_is_its_own_counted_death_not_a_rewire() {
+    let mut s = storage_pair();
+    s.ready(0, 0);
+    let plan = s.died(1, 1000);
+    assert_eq!(plan[0], Action::None);
+    assert!(matches!(plan[1], Action::Restart { instance: 2, counted: true, .. }), "{plan:?}");
+}
+
+#[test]
+fn files_rewire_option() {
+    use nacre_supervise::{kills::parse_files_rewire, netkill::Rewire};
+    assert_eq!(parse_files_rewire(b""), Ok(Rewire::On));
+    assert_eq!(parse_files_rewire(b"kill-seed=3 kill-target=driver"), Ok(Rewire::On));
+    assert_eq!(parse_files_rewire(b"files-rewire=off kill-target=driver\n"), Ok(Rewire::Off));
+    assert_eq!(parse_files_rewire(b"files-rewire=refuse # on"), Ok(Rewire::Refuse));
+    // Not the network's option.
+    assert_eq!(parse_files_rewire(b"net-rewire=off"), Ok(Rewire::On));
+    assert!(parse_files_rewire(b"files-rewire=").is_err());
+    assert!(parse_files_rewire(b"files-rewire=maybe").is_err());
+}

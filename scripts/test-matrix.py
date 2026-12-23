@@ -857,26 +857,39 @@ def restart_machine(stale=False):
                 note="the file service ended and restarted among durable commits")
 
 
-def driver_restart_machine():
+def driver_restart_machine(rewire=None):
     """`block_machine` on a disk of its own, with the `restart-test` kernel: the
     root task ends the virtio-blk driver while a client commits, and starts
     it again, with the file service after it (docs/restart-r5.md). The stick
-    is made by the runner, with the seed and the kills in its options file."""
+    is made by the runner, with the seed and the kills in its options file.
+    `rewire`: `"on"`, the file service is put on the new driver and keeps its
+    sessions (`x86-files-rewire`, docs/restart-w2.md); `"refuse"`, a rewire is
+    planned and refused, so the cascade runs (`x86-files-rewire-fallback`);
+    `None`, the cascade, with `files-rewire=off` (`x86-virtio-blk-restart`)."""
     machine = restart_machine()
-    stick = os.path.join(OUT, "x86-virtio-blk-restart-stick.img")
+    name = {None: "x86-virtio-blk-restart", "on": "x86-files-rewire", "refuse": "x86-files-rewire-fallback"}[rewire]
+    stick = os.path.join(OUT, name + "-stick.img")
     command = [a.replace(os.path.join(OUT, "x86-files-restart-stick.img"), stick) for a in machine["command"]]
     assert command != machine["command"]
-    return dict(machine, name="x86-virtio-blk-restart", command=command, driver=True,
-                note="the block driver ended and restarted, the file service with it, among durable commits")
+    note = {None: "the block driver ended and restarted, the file service with it, among durable commits",
+            "on": "the block driver ended and restarted, the file service kept with its sessions (rewire)",
+            "refuse": "the block driver ended; the rewire of the file service is refused on purpose, so the cascade restarts it"}[rewire]
+    return dict(machine, name=name, command=command, driver=True, rewire=rewire, note=note)
 
 
-def nvme_restart_machine():
+def nvme_restart_machine(rewire=None):
     """The NVMe write build with the options image: the root task ends the
     NVMe driver while a client commits (docs/restart-r5.md). Every instance
-    runs the partition-table guard again and the gate stays the same."""
-    stick = os.path.join(OUT, "x86-nvme-restart-stick.img")
-    machine = nvme_machine("x86-nvme-restart", "the NVMe driver ended and restarted among durable commits",
-                           kernel="restart", restart=True, stale=False, driver=True, runner=run_restart)
+    runs the partition-table guard again and the gate stays the same.
+    `rewire` as for `driver_restart_machine`: `x86-nvme-rewire`,
+    `x86-nvme-rewire-fallback` (docs/restart-w2.md, W3)."""
+    name = {None: "x86-nvme-restart", "on": "x86-nvme-rewire", "refuse": "x86-nvme-rewire-fallback"}[rewire]
+    stick = os.path.join(OUT, name + "-stick.img")
+    note = {None: "the NVMe driver ended and restarted among durable commits",
+            "on": "the NVMe driver ended and restarted, the file service kept with its sessions (rewire)",
+            "refuse": "the NVMe driver ended; the rewire of the file service is refused on purpose, so the cascade restarts it"}[rewire]
+    machine = nvme_machine(name, note, kernel="restart", restart=True, stale=False, driver=True, rewire=rewire,
+                           runner=run_restart)
     command = [a.replace(nvme_file(STICK, "restart"), stick) for a in machine["command"]]
     assert command != machine["command"]
     return dict(machine, command=command)
@@ -2370,6 +2383,9 @@ def run_crash(machine, name, log, timeout):
 MID_REQUEST = re.compile(r"^files: restart \d+: the session was lost in (?:atomic-)?(?:write|commit) |"
                          r"^files: restart \d+: in flight: landed, unanswered", re.MULTILINE)
 RESTART_SWEEP = 3
+# The file service was in the middle of a request when the driver went
+# (docs/restart-w2.md): it kept the request and answered it after the rewire.
+REWIRE_INTERRUPTED = re.compile(r"^files: the storage driver is gone under a request;", re.MULTILINE)
 
 
 def run_restart(machine, name, log, timeout):
@@ -2389,14 +2405,19 @@ def run_restart(machine, name, log, timeout):
         driver_mid += driver_kills_mid_request(text)
         if found:
             break
-    if machine.get("driver") and not problems:
+    if machine.get("driver") and not machine.get("rewire") and not problems:
         # A client that keeps its session capability of the file service
-        # across a restart of the driver, and calls through it.
+        # across a restart of the driver, and calls through it. (With a rewire
+        # the session is kept on purpose: the whole run is that test.)
         seed = (machine["seed"] + RESTART_SWEEP) & 0xffff_ffff
         text, found = run_restart_once(dict(machine, stale=True), name, log, timeout, seed)
         texts.append(text)
         problems += [f"stale, seed {seed}: {p}" for p in found]
-    if not stale and not problems and mid == 0:
+    if machine.get("rewire") == "on" and not problems:
+        interrupted = sum(len(REWIRE_INTERRUPTED.findall(t)) for t in texts)
+        if interrupted == 0:
+            problems.append("no end of the driver of the sweep interrupted a request of the file service: the harness does not reach them")
+    elif not stale and not problems and mid == 0:
         problems.append("no kill of the sweep landed among a request: the harness does not reach them")
     return "".join(texts) + f"===== {mid} kills among a request, {driver_mid} of the driver mid write or flush =====\n", problems
 
@@ -2411,8 +2432,10 @@ def run_restart_once(machine, name, log, timeout, seed):
     kills = 1 if stale else machine["kills"]
     driver = machine.get("driver", False)
     nvme = machine.get("nvme", False)
+    rewire = machine.get("rewire")
     options = (f"kill-seed={seed} service-kills={kills}" + (" restart-test=stale" if stale else "")
-               + (" kill-target=driver" if driver else ""))
+               + (" kill-target=driver" if driver else "")
+               + (f" files-rewire={rewire or 'off'}" if driver else ""))
     kernel = in_nvme_target(X86_KERNEL, "restart") if nvme else in_restart_target(X86_KERNEL)
     make_stick(kernel, stick, options=(options + "\n").encode())
     command = on_disk(machine, disk)
@@ -2425,24 +2448,32 @@ def run_restart_once(machine, name, log, timeout, seed):
         problems.append("THE DISK CHANGED outside the gate")
     # The pool is opened by the second start and by each instance after it.
     opened = len(re.findall(r"^files: opened a pool of \d+ KiB on the data partition through the driver, ", text, re.MULTILINE))
-    if opened != kills + 1:
-        problems.append(f"the service opened the pool {opened} times, wanted {kills + 1}")
+    # A rewired service opens the pool again in place and starts only once.
+    starts = 1 if rewire == "on" and not stale else kills + 1
+    if opened != starts:
+        problems.append(f"the service opened the pool {opened} times, wanted {starts}")
     what = "the storage driver" if driver else "the file service"
     ended = text.count(f"root: ended {what}, as the test asked")
     if ended != kills:
         problems.append(f"the root task ended {what} {ended} times, wanted {kills}")
     if driver:
-        problems += check_driver_restarts(text, kills, nvme, stale)
+        problems += check_driver_restarts(text, kills, nvme, stale, rewire)
         # The root task ends the driver when it says a request is in flight
         # (a held one), so these land in the middle of a write or flush by
         # construction; at least one must have, whatever the host's speed.
         if not stale and driver_kills_mid_request(text) < 1:
             problems.append("no end of the driver landed in the middle of a write or flush")
-    problems += [f"missing 'root: files restarted (instance {k}'" for k in range(2, kills + 2)
-                 if f"root: files restarted (instance {k}," not in text]
-    if "root: the file service was restarted" not in text or f"restarted {kills} times" not in text:
-        problems.append(f"missing 'the file service was restarted {kills} times'")
-    if stale:
+    if rewire == "on" and not stale:
+        problems += check_rewires(text, kills)
+    else:
+        problems += [f"missing 'root: files restarted (instance {k}'" for k in range(2, kills + 2)
+                     if f"root: files restarted (instance {k}," not in text]
+        if "root: the file service was restarted" not in text or f"restarted {kills} times" not in text:
+            problems.append(f"missing 'the file service was restarted {kills} times'")
+    if rewire == "on" and not stale:
+        problems += expect_lines(text, [f"files: rewire churn done: {kills} rewires, durable up to"] + [
+            f"files: rewire {i}: SYNC of the old generation answered LOST" for i in range(1, kills + 1)])
+    elif stale:
         problems += expect_lines(text, (
             "files: stale: a call through the old session capability answered",
             "files: stale: and again, with a new session open, it ",
@@ -2476,7 +2507,7 @@ def run_driver_giveup(machine, name, log, timeout):
     answered durable may be lost, and nothing outside the gate may change."""
     disk = os.path.join(OUT, name + "-disk.img")
     stick = os.path.join(OUT, machine["name"] + "-stick.img")
-    options = f"kill-seed={machine['seed']} kill-target=giveup\n"
+    options = f"kill-seed={machine['seed']} kill-target=giveup files-rewire=off\n"
     make_stick(in_nvme_target(X86_KERNEL, "restart"), stick, options=options.encode())
     command = on_disk(machine, disk)
     make_disk(disk, SMALL)
@@ -2532,12 +2563,50 @@ def driver_kills_mid_request(text):
     return mid
 
 
-def check_driver_restarts(text, kills, nvme, stale):
+def check_rewires(text, kills):
+    """What a run in which the file service is put on each new driver and keeps
+    its sessions must show (docs/restart-w2.md): the root task rewired it once
+    per driver, never restarted it; it re-opened the driver and flushed before
+    the pool was opened again, once per end; the client never lost its session;
+    and no request of a stale capability is answered."""
+    problems = []
+    problems += [f"missing 'root: files rewired (driver instance {k})'" for k in range(1, kills + 1)
+                 if f"root: files rewired (driver instance {k})" not in text]
+    for line in ("root: files restarted", "root: the file service did not take the new driver",
+                 "root: the file service was restarted", "files: instance 2 "):
+        if line in text:
+            problems.append(f"saw '{line}': the service was restarted, not kept")
+    problems += [f"missing 'files: reattached (driver instance {k}, generation'" for k in range(1, kills + 1)
+                 if f"files: reattached (driver instance {k}, generation" not in text]
+    flushed = text.count("files: flushed the device before the pool was opened again")
+    if flushed != kills:
+        problems.append(f"the service flushed before reopening {flushed} times, wanted {kills}")
+    # The session of the client was kept: it reports each kept rewire and none lost.
+    problems += [f"missing 'files: rewire {i}: kept, generation'" for i in range(1, kills + 1)
+                 if f"files: rewire {i}: kept, generation" not in text]
+    if "the session was lost" in text or "files: restart 1:" in text:
+        problems.append("the client lost its session across a rewire")
+    # Nothing is written to a driver that is gone, or before its answer: the
+    # service says nothing of a request it could not answer.
+    if "the storage driver did not come back in time" in text:
+        problems.append("the service gave up waiting for the new driver")
+    # A second client, on a session of its own, read all the while: its session
+    # and handle were kept too, and it saw the pool opened again.
+    seen = len(re.findall(r"^files: reader: the pool was opened again under the session \(\d+\)", text, re.MULTILINE))
+    if seen < max(1, kills - 1):
+        problems.append(f"the reader saw the pool opened again {seen} times, wanted at least {max(1, kills - 1)}")
+    return problems
+
+
+def check_driver_restarts(text, kills, nvme, stale, rewire=None):
     """What a run that ends the storage driver `kills` times must show
     (docs/restart-r5.md): each instance reaped with its function detached and
     no IOMMU fault, the file service flushing first and restarting with the
     driver, an old capability refused, and, for NVMe, the guard and the gate
-    again in every instance and the shutdown at the last."""
+    again in every instance and the shutdown at the last. With `rewire` "on"
+    (docs/restart-w2.md) the file service is not restarted: `check_rewires`
+    says what it shows instead; with "refuse" it is, after a refused rewire,
+    and no old capability is probed."""
     problems = []
     driver = "nvme" if nvme else "block"
     problems += [f"missing 'root: driver restarted (instance {k})'" for k in range(1, kills + 1)
@@ -2556,15 +2625,21 @@ def check_driver_restarts(text, kills, nvme, stale):
     serving = len(re.findall(rf"^{driver}: serving$", text, re.MULTILINE))
     if serving != kills + 1:
         problems.append(f"the driver served {serving} times, wanted {kills + 1}")
-    problems += [f"missing 'files: instance {k} flushed the device before it opened the pool'"
-                 for k in range(2, kills + 2)
-                 if f"files: instance {k} flushed the device before it opened the pool" not in text]
-    problems += [f"missing 'root: files restarted (instance {k}, after the storage driver's end)'"
-                 for k in range(2, kills + 2)
-                 if f"root: files restarted (instance {k}, after the storage driver's end)" not in text]
-    refused = text.count("root: stale driver capability of the dead file service: refused")
-    if refused != kills:
-        problems.append(f"{refused} stale driver capabilities refused, wanted {kills}")
+    if rewire != "on":
+        problems += [f"missing 'files: instance {k} flushed the device before it opened the pool'"
+                     for k in range(2, kills + 2)
+                     if f"files: instance {k} flushed the device before it opened the pool" not in text]
+        problems += [f"missing 'root: files restarted (instance {k}, after the storage driver's end)'"
+                     for k in range(2, kills + 2)
+                     if f"root: files restarted (instance {k}, after the storage driver's end)" not in text]
+    if rewire == "refuse":
+        refused = text.count("root: the file service did not take the new driver; ending it, as the cascade does")
+        if refused != kills:
+            problems.append(f"the rewire was refused {refused} times, wanted {kills}")
+    elif rewire != "on":
+        refused = text.count("root: stale driver capability of the dead file service: refused")
+        if refused != kills:
+            problems.append(f"{refused} stale driver capabilities refused, wanted {kills}")
     if nvme:
         for line in ("nvme: partition table: both GPTs agree, and the one Nacre partition is the window",
                      f"nvme: write gate: serial {NVME_SERIAL}"):
@@ -3725,7 +3800,7 @@ def main():
 
     everything = machines()
     shells = [shell_machine(m) for m in everything if m["supported"] and m.get("variants", True)]
-    everything += shells + keyboard_machines(shells) + scale_machines() + [block_machine(), persist_machine(), crash_machine(), restart_machine(), restart_machine(stale=True), driver_restart_machine(), nvme_restart_machine(), nvme_giveup_machine()] + nvme_machines() + bench_machines() + [net_machine(), net_machine(service=True), net_machine(service="dhcp"), net_machine(service="tcp"), net_machine(service="restart"), net_machine(service="restart", vnet=True), net_machine(service="restart", vnet=True, rewire=True), net_machine(service="restart", vnet=True, rewire="refuse"), net_machine(service="restart", vnet=True, rewire="race")]
+    everything += shells + keyboard_machines(shells) + scale_machines() + [block_machine(), persist_machine(), crash_machine(), restart_machine(), restart_machine(stale=True), driver_restart_machine(), driver_restart_machine("on"), driver_restart_machine("refuse"), nvme_restart_machine(), nvme_restart_machine("on"), nvme_restart_machine("refuse"), nvme_giveup_machine()] + nvme_machines() + bench_machines() + [net_machine(), net_machine(service=True), net_machine(service="dhcp"), net_machine(service="tcp"), net_machine(service="restart"), net_machine(service="restart", vnet=True), net_machine(service="restart", vnet=True, rewire=True), net_machine(service="restart", vnet=True, rewire="refuse"), net_machine(service="restart", vnet=True, rewire="race")]
     # Apple's hypervisor exists only on a Mac: those machines are macOS-only.
     everything = [m for m in everything if sys.platform == "darwin" or "hvf" not in m["command"]]
     seed = random.randrange(1 << 32) if args.seed is None else args.seed

@@ -128,7 +128,7 @@ capability per kill.
 * The partition's extent is read from the range root holds (`RANGE_INFO`), not
   re-parsed from the GPT: the new instance re-applies its own window checks to
   the same blocks.
-* `files` sessions are not kept across a driver restart (rewire is R9).
+* `files` sessions are not kept across a driver restart with `files-rewire=off`; by default they are (rewire, `docs/restart-w2.md`).
 * `bench` second start stays unsupervised, as in R3.
 * Slots: the root task has 32; finished helper domains are now deleted at once.
 * Not run: the sticky read-only path in the guest; a real controller's cache;

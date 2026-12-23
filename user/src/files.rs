@@ -65,12 +65,20 @@ pub mod wiring {
     /// A client that keeps a session capability across one restart and calls
     /// through it (`restart-test=stale`); argument as `ROLE_RESTART`'s.
     pub const ROLE_STALE: usize = 11;
+    /// A client that reads `/churn` again and again on one session while the
+    /// storage driver is ended and the service is put on a new one
+    /// (`docs/restart-w2.md`): it must never lose its session, and what it
+    /// reads is whole and never goes back.
+    pub const ROLE_READER: usize = 12;
     /// In the two clients above: a notification the root task waits on. A
     /// signal asks it to end the service, which it then restarts.
     pub const KILL: u64 = 2;
     /// In the service on a partition, when the root task supervises it: a
     /// notification it signals once it serves.
     pub const SERVING: u64 = 4;
+    /// In a restart client's argument: the storage driver is ended and the
+    /// file service is to keep its session across each end (`docs/restart-w2.md`).
+    pub const KEEP_SESSION: u64 = 1 << 48;
     /// The argument of a restart client: role, kills and seed.
     pub const fn client_argument(role: usize, kills: u32, seed: u64) -> u64 {
         role as u64 | (kills as u64 & 0xff) << 8 | (seed & 0xffff_ffff) << 16
@@ -191,6 +199,24 @@ pub struct Session {
     /// reopened) in between, and every commit number from before names
     /// nothing now.
     pub restarted: bool,
+    /// Set when an answer of this *kept* session carries a generation of the
+    /// same instance of the service that is not the one this session knew: the
+    /// service's pool was opened again under it (a failure, or its storage
+    /// driver was replaced, `docs/restart-w2.md`). The session, its handles and
+    /// its grants are intact; open transactions and maps are gone, and a commit
+    /// number of an earlier generation is `LOST` to `SYNC`. `generation` then
+    /// holds the new one. Cleared by the program that has looked.
+    pub reopened: bool,
+}
+
+/// The generation an answer to `label` carries, if it carries one: word 0 of
+/// `INFO`, word 3 of `BEGIN`, `COMMIT` and `SYNC`.
+const fn generation_of(label: u32, words: [u64; 4]) -> Option<u64> {
+    match label & proto::OP_MASK {
+        op::INFO => Some(words[0]),
+        op::BEGIN | op::COMMIT | op::SYNC => Some(words[3]),
+        _ => None,
+    }
 }
 
 fn take_place() -> Option<usize> {
@@ -352,6 +378,7 @@ impl Session {
             generation: answer.words[2],
             deadline: NEVER,
             restarted: false,
+            reopened: false,
         })
     }
 
@@ -437,6 +464,15 @@ impl Session {
                 self.drop_side();
             }
             return Err(Error::Status(answer.label));
+        }
+        // The same instance (the high half), another reopen count (the low).
+        if let Some(now) = generation_of(label, answer.words)
+            && now != self.generation
+            && now >> 32 == self.generation >> 32
+            && now > self.generation
+        {
+            self.generation = now;
+            self.reopened = true;
         }
         Ok(answer.words)
     }

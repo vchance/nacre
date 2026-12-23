@@ -618,6 +618,31 @@ pub mod kills {
         Ok(seed.map(|seed| Options { seed, kills, stale, driver, giveup }))
     }
 
+    /// What the root task does when the storage driver ends
+    /// (`files-rewire=`): `on` (the default) puts the file service on the new
+    /// driver and keeps its sessions (`docs/restart-w2.md`), `off` ends and
+    /// restarts it with the driver (`docs/restart-r5.md`), `refuse` plans a
+    /// rewire and counts it refused without trying, so that the fallback runs.
+    /// `Err` for any other value.
+    pub fn parse_files_rewire(text: &[u8]) -> Result<crate::netkill::Rewire, &'static str> {
+        use crate::netkill::Rewire;
+        let mut rewire = Rewire::On;
+        for line in text.split(|&b| b == b'\n' || b == b'\r') {
+            let line = line.split(|&b| b == b'#').next().unwrap_or(&[]);
+            for word in line.split(|&b| b == b' ' || b == b'\t' || b == 0) {
+                if let Some(v) = word.strip_prefix(b"files-rewire=") {
+                    rewire = match v {
+                        b"on" => Rewire::On,
+                        b"off" => Rewire::Off,
+                        b"refuse" => Rewire::Refuse,
+                        _ => return Err("files-rewire is not on, off or refuse"),
+                    };
+                }
+            }
+        }
+        Ok(rewire)
+    }
+
     fn number(text: &[u8]) -> Option<u64> {
         if text.is_empty() {
             return None;

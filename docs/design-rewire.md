@@ -1,6 +1,8 @@
 # Rewire: dependants that survive a restart of what they depend on (stage R9)
 
-Status: **proposed** (2026-12-22). Nothing in this note is built. It is stage
+Status: **proposed** (2026-12-22). W0 and W1 are built (`docs/restart-w1.md`);
+W2 and W3 are built (`docs/restart-w2.md`, which says where it differs); W4 is not.
+The rest of this note is as it was written. It is stage
 R9 of `docs/design-restart.md` (section 11), and replaces, for chosen edges,
 that note's rule "a dependant restarts with what it depends on, and every
 session of the old instance dies" (`design-restart.md` 6.4, decision 3).
