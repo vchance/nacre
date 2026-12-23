@@ -407,3 +407,16 @@ fn a_power_cut_in_grouped_checkpoints_leaves_all_or_none() {
     }
     assert!(seen.iter().all(|&x| x), "the cuts reached every level: {seen:?}");
 }
+
+/// A call that is not kept takes no reply object: any number of them leave
+/// the pool whole (a taken object that nothing is bound to is lost for good).
+#[test]
+fn calls_that_are_not_kept_take_no_reply_object() {
+    use nacre_files::service::group::{REPLY_OBJECTS, Replies};
+    let mut pool = Replies::new((1..REPLY_OBJECTS as u64).collect());
+    for _ in 0..3 * REPLY_OBJECTS {
+        assert_eq!(pool.take_if(false), None);
+    }
+    assert_eq!(pool.idle(), REPLY_OBJECTS - 1);
+    assert!(pool.take_if(true).is_some());
+}

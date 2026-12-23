@@ -586,7 +586,16 @@ impl<D: BlockDevice + Clone> Service<D> {
             self.lost_at = expected;
             return Err(RewireError::Exhausted);
         }
+        // A parked request of the opening the driver went under is of the one
+        // after the rewire (its pool is the same one, read again); one of an
+        // opening that was already gone (generation 0) stays so.
+        let before = self.generation;
         self.generation += 1;
+        for p in &mut self.parked {
+            if p.generation == before {
+                p.generation = self.generation;
+            }
+        }
         for session in self.sessions.iter_mut().flatten() {
             session.txns.clear();
             session.maps.clear();
@@ -756,7 +765,15 @@ impl<D: BlockDevice + Clone> Service<D> {
             // Nothing touches a pool whose driver is gone; the group waits.
             return Vec::new();
         }
-        let parked = core::mem::take(&mut self.parked);
+        let (parked, stale): (Vec<Parked>, Vec<Parked>) =
+            core::mem::take(&mut self.parked).into_iter().partition(|p| p.generation == self.generation);
+        // Members of an opening that is gone are answered now, before the
+        // checkpoint: it is not theirs (it may be the same number as their
+        // target, made for another request).
+        let mut answered: Vec<Flushed> = stale.into_iter().map(|p| self.refused(p, status::FAILED)).collect();
+        if parked.is_empty() {
+            return answered;
+        }
         let outcome = match self.fs.as_mut() {
             None => Err(status::FAILED),
             Some(fs) => {
@@ -769,7 +786,7 @@ impl<D: BlockDevice + Clone> Service<D> {
                         // landed is for the pool after the rewire to say, for
                         // every member of the group ([`Self::resolve_parked`]).
                         self.parked = parked;
-                        return Vec::new();
+                        return answered;
                     }
                     // The pool failed and was opened again: none of it is there.
                     Err(status::FAILED)
@@ -778,7 +795,8 @@ impl<D: BlockDevice + Clone> Service<D> {
                 }
             }
         };
-        parked.into_iter().map(|p| self.answer(p, outcome)).collect()
+        answered.extend(parked.into_iter().map(|p| self.answer(p, outcome)));
+        answered
     }
 
     /// After a rewire: every parked request, resolved by what the reopened
@@ -797,6 +815,7 @@ impl<D: BlockDevice + Clone> Service<D> {
             .map(|p| {
                 let resolution = match after {
                     None => Resolution::Failed,
+                    Some(_) if p.generation != self.generation => Resolution::Failed,
                     Some(after) => attach::resolve(
                         op::COMMIT | DURABLE,
                         0,
@@ -805,6 +824,9 @@ impl<D: BlockDevice + Clone> Service<D> {
                 };
                 match resolution {
                     Resolution::Landed => self.answer_landed(p, after.unwrap_or(0)),
+                    // `SYNC` says `LOST` of what was acknowledged and is not
+                    // durable (`op::SYNC`); the others were not made: `ABORTED`.
+                    Resolution::Aborted if p.owed == Owed::Sync => self.refused(p, status::LOST),
                     Resolution::Aborted => self.refused(p, status::ABORTED),
                     Resolution::Inconsistent => {
                         // Older than the request began on is an alarm; a pool

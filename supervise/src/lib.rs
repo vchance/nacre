@@ -657,6 +657,27 @@ pub mod kills {
         Ok(rewire)
     }
 
+    /// Whether the file service groups durable commits (`files-group=`):
+    /// `on` (the default) or `off`, each commit then made durable by its own
+    /// checkpoint inside its request, so that an end of the driver can land
+    /// under a plain request (`docs/restart-w2.md`).
+    pub fn parse_files_group(text: &[u8]) -> Result<bool, &'static str> {
+        let mut group = true;
+        for line in text.split(|&b| b == b'\n' || b == b'\r') {
+            let line = line.split(|&b| b == b'#').next().unwrap_or(&[]);
+            for word in line.split(|&b| b == b' ' || b == b'\t' || b == 0) {
+                if let Some(v) = word.strip_prefix(b"files-group=") {
+                    group = match v {
+                        b"on" => true,
+                        b"off" => false,
+                        _ => return Err("files-group is not on or off"),
+                    };
+                }
+            }
+        }
+        Ok(group)
+    }
+
     fn number(text: &[u8]) -> Option<u64> {
         if text.is_empty() {
             return None;

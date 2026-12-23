@@ -79,6 +79,16 @@ pub mod wiring {
     /// In a restart client's argument: the storage driver is ended and the
     /// file service is to keep its session across each end (`docs/restart-w2.md`).
     pub const KEEP_SESSION: u64 = 1 << 48;
+    /// The argument bit of a file service instance: it does not group durable
+    /// commits, each is made durable by its own checkpoint inside its request
+    /// (`files-group=off`). A line that wants the end of the driver to land
+    /// under a plain request, W2's in-flight path, needs it: grouped, every
+    /// such end lands under the group's checkpoint.
+    pub const UNGROUPED: u64 = 1 << 50;
+    /// The argument bit of `ROLE_NOTE` in a restart or rewire line (the stick
+    /// has options): the second client commits 20 times, not
+    /// the full run, so that the four boots of a line cost less.
+    pub const NOTE_SHORT: u64 = 1 << 40;
     /// The argument of a restart client: role, kills and seed.
     pub const fn client_argument(role: usize, kills: u32, seed: u64) -> u64 {
         role as u64 | (kills as u64 & 0xff) << 8 | (seed & 0xffff_ffff) << 16

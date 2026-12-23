@@ -478,6 +478,22 @@ was gone, kept by `attach::Attachment` and run after the reopen). Rules:
   before; otherwise `FAILED` (a head past the member's target is in doubt: not
   `OK`; one older than the request began on is also an alarm). `OK` carries
   the new generation. A create that is not `OK` gives its handle back.
+- A parked member also remembers the opening (generation) of the pool it was
+  applied in. A pool opened again under it (a failed checkpoint of another
+  request) does not hold its change, and a later checkpoint may reach the
+  same number as its target for other requests: such a member is answered
+  `FAILED` at the next `flush` (before its checkpoint) and, if it is still
+  parked at a rewire, by `resolve_parked`, which follows the rewire's own
+  generation bump only for members of the opening the driver went under.
+- A parked `SYNC` whose checkpoint did not land is `LOST` (what `SYNC` says of
+  an acknowledged and not durable commit), the other members `ABORTED`.
+- The reply object a call that is not kept would take is not taken
+  (`Replies::take_if`): none is lost to a loss met with nothing to keep.
+- The matrix ends the driver under the group's checkpoint in `x86-files-rewire`
+  and `x86-nvme-rewire` and, with `files-group=off` on the stick (the file
+  service does not group), under a plain request in the `-ungrouped` lines
+  (W2's in-flight resolve). The restart and rewire lines use a second client
+  of 20 commits (`CHURN_SECOND_SHORT`), the crash and block lines 100.
 - A request the loss interrupted *while it was being applied* is the single
   `Interrupted` of W2 (its commit never began a checkpoint of its own when
   grouped: `ABORTED`).

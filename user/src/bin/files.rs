@@ -38,12 +38,16 @@ use user::{
 
 user::program!(main);
 
+/// The service does not group durable commits (`wiring::UNGROUPED`).
+static UNGROUPED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
 fn main(argument: usize) {
     // What the root task put in the table, before the library hands the
     // slots to anything else.
     slots::reserve(wiring::SERVICE);
     slots::reserve(wiring::CLOCK);
     let instance = (argument >> wiring::ROLE_BITS) as u32;
+    UNGROUPED.store(argument as u64 & wiring::UNGROUPED != 0, Ordering::Relaxed);
     match argument & ((1 << wiring::ROLE_BITS) - 1) {
         wiring::ROLE_SERVICE => {
             let error = serve(instance);
@@ -62,7 +66,7 @@ fn main(argument: usize) {
             let error = serve_disk_range(instance);
             println!("files: WRONG, the service stopped: {error:?}");
         }
-        wiring::ROLE_NOTE => match note() {
+        wiring::ROLE_NOTE => match note(argument) {
             Ok(()) => {}
             Err(error) => println!("files: WRONG, the data partition client failed: {error:?}"),
         },
@@ -805,7 +809,11 @@ impl<D: BlockDevice + Clone> Server<D> {
                 let began = clock();
                 // A request that must be durable is applied and waits, bound
                 // to `answer`, for the checkpoint its group shares.
-                let submitted = self.service.request_grouped(slot, answer, label, words, &mut self.private, &now(self.boot));
+                let submitted = if UNGROUPED.load(Ordering::Relaxed) {
+                    Submitted::Done(self.service.request(slot, label, words, &mut self.private, &now(self.boot)))
+                } else {
+                    self.service.request_grouped(slot, answer, label, words, &mut self.private, &now(self.boot))
+                };
                 if self.service.detached() {
                     return Served::Lost;
                 }
@@ -1213,7 +1221,9 @@ fn run_service<D: Rewirable>(
                 println!("files: the storage driver is gone under a request; waiting for the supervisor to say where the new one is");
                 attachment.lost(clock());
                 let interrupted = server.service.take_interrupted().map(|i| (i, 0));
-                match (server.replies.take(), interrupted) {
+                // An object is taken only to keep a request that can be
+                // answered after the rewire: taken for none, it would be lost.
+                match (server.replies.take_if(interrupted.is_some()), interrupted) {
                     (Some(fresh), Some(_)) => {
                         attachment.park_interrupted(slot, Waiting { reply: answer, badge: incoming.badge, label, words, interrupted });
                         answer = fresh;
@@ -1437,7 +1447,7 @@ fn reap<D: BlockDevice + Clone>(service: &mut Service<D>, shared: &mut [Shared; 
 
 /// Counts the boots of this pool in `/boots`, so that one boot can see what an
 /// earlier one wrote (`docs/design-files-on-disk.md` section 3).
-fn note() -> Result<(), &'static str> {
+fn note(argument: usize) -> Result<(), &'static str> {
     let Some(mut session) = served()? else { return Ok(()) };
     let (file, boots) = match session.lookup(proto::ROOT_HANDLE, 0, "boots") {
         Ok(file) => (Some(file), read_boots(&mut session, file)?),
@@ -1456,8 +1466,11 @@ fn note() -> Result<(), &'static str> {
     // A second client, in a thread with a session of its own, commits at the
     // same time: the service groups their commits (`docs/design-storage-perf.md`
     // 4.13), and a kill may land among a group's checkpoint.
+    if argument as u64 & wiring::NOTE_SHORT != 0 {
+        SECOND_COUNT.store(CHURN_SECOND_SHORT, core::sync::atomic::Ordering::SeqCst);
+    }
     let second = start_second_churn();
-    let result = churn(&mut session, "");
+    let result = churn(&mut session, "", CHURN);
     if let Some(done) = second {
         let _ = wait_until(done, 0, clock().saturating_add(RESTART_WAIT));
     }
@@ -1473,7 +1486,7 @@ const SECOND_STACK_PAGES: usize = 16;
 extern "C" fn second_churn(_: usize) -> ! {
     match served() {
         Ok(Some(mut session)) => {
-            if let Err(error) = churn(&mut session, "2") {
+            if let Err(error) = churn(&mut session, "2", SECOND_COUNT.load(core::sync::atomic::Ordering::SeqCst)) {
                 println!("files: WRONG, the second churning client failed: {error}");
             }
         }
@@ -1515,8 +1528,13 @@ const CHURN: u64 = 200;
 /// one's commits are grouped with another's, and the lines that start
 /// the service many times pay for every commit.
 const CHURN_SECOND: u64 = 100;
+/// The second client's commits in a restart or rewire line: those lines make
+/// four boots, and the kills, not the count, are what they test.
+const CHURN_SECOND_SHORT: u64 = 20;
+/// How many commits the second client makes in this boot.
+static SECOND_COUNT: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(CHURN_SECOND);
 
-fn churn(session: &mut Session, tag: &str) -> Result<(), &'static str> {
+fn churn(session: &mut Session, tag: &str, count: u64) -> Result<(), &'static str> {
     let name = if tag.is_empty() { "churn" } else { "churn2" };
     let (mut file, found) = match session.lookup(proto::ROOT_HANDLE, 0, name) {
         Ok(file) => (Some(file), read_churn(session, file)?),
@@ -1527,7 +1545,6 @@ fn churn(session: &mut Session, tag: &str) -> Result<(), &'static str> {
         Some(_) => println!("files: churn{tag} found {found}"),
         None => println!("files: churn{tag} found none"),
     }
-    let count = if tag.is_empty() { CHURN } else { CHURN_SECOND };
     for k in found + 1..=found + count {
         let txn = session.begin().map_err(|_| "could not begin")?;
         let handle = match file {
@@ -1926,11 +1943,15 @@ fn reader() -> Result<(), &'static str> {
             if session.info().is_ok() && session.reopened {
                 reopened_since = true;
             }
-            if !reopened_since || last - k > SESSIONS as u64 {
+            // One writer, and at most one durable commit waits for its checkpoint.
+            if !reopened_since || last - k > 1 {
                 println!("files: WRONG, the reader read {k} after {last}");
                 return Err("the churn went back");
             }
             println!("files: reader: {k} after {last}: a commit that was read before its checkpoint went with the reopen");
+            reopened_since = false;
+        }
+        if k > last {
             reopened_since = false;
         }
         last = k;

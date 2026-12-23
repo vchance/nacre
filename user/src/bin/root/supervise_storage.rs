@@ -227,7 +227,8 @@ fn start_files_instance(
         give(range, 3, READ, 0),
         give(events, wiring::SERVING, SIGNAL, ev::SERVING),
     ];
-    let argument = wiring::argument(wiring::ROLE_DISK_RANGE, instance);
+    let ungrouped = !kills::parse_files_group(boot.image("options")).unwrap_or(true);
+    let argument = wiring::argument(wiring::ROLE_DISK_RANGE, instance) | if ungrouped { wiring::UNGROUPED } else { 0 };
     let Some((domain, budget)) =
         start_on_kept(boot, "files", argument, &gives, FILES_PAGES, DEEP_STACK_PAGES, &mut |_| {})
     else {

@@ -433,3 +433,120 @@ fn without_a_loss_the_group_is_answered_by_the_checkpoint() {
     }
     let _ = (ROOT_HANDLE, kind::FILE, Cell::new(0), proto::VERSION, Rights::ALL, BUFFER);
 }
+
+/// A commit parked, the pool opened again under it (another session's
+/// checkpoint failed), a new member parked whose target is the number the
+/// first one waited for, the checkpoint lands and the driver goes under it:
+/// the first is never `OK` (its change is not in the pool); the second is
+/// answered by the pool as usual.
+#[test]
+fn reopen_new_member_checkpoint_lands_loss() {
+    let mut saw_second_ok = 0;
+    for k in 0..60 {
+        let mut rig = Rig::new();
+        rig.driver.apply = true;
+        let a = rig.open();
+        let b = rig.open();
+        let c = rig.open();
+        let fa = rig.file(a, "fa", b"old");
+        let fb = rig.file(b, "fb", b"old");
+        let fc = rig.file(c, "fc", b"old");
+        rig.now += SECOND;
+        assert_eq!(rig.grouped(a, 1, op::WRITE | DURABLE, [fa, 0, 0, 1], b"A"), Submitted::Parked);
+        // Another session's durable commit, not grouped: its checkpoint fails
+        // and the pool is opened again.
+        rig.driver.fail_writes.set(1);
+        let generation = rig.service.generation();
+        let reply = rig.call(c, op::WRITE | DURABLE, [fc, 0, 0, 1], b"C");
+        assert_ne!(reply.0, status::OK);
+        if rig.service.generation() == generation || rig.service.detached() {
+            continue;
+        }
+        rig.driver.fail_writes.set(0);
+        assert_eq!(rig.grouped(b, 2, op::WRITE | DURABLE, [fb, 0, 0, 1], b"B"), Submitted::Parked);
+        rig.lose_after(k);
+        let clock = rig.clock();
+        let mut answers = rig.service.flush(&clock);
+        if rig.service.detached() {
+            rig.rewire().unwrap();
+            answers.extend(rig.service.resolve_parked());
+        }
+        assert_eq!(answers.len(), 2, "k {k}");
+        let first = answers.iter().find(|f| f.ticket == 1).unwrap();
+        assert_ne!(first.reply.status, status::OK, "k {k}: A is not in the pool and was answered OK");
+        let second = answers.iter().find(|f| f.ticket == 2).unwrap();
+        if second.reply.status == status::OK {
+            saw_second_ok += 1;
+            assert_eq!(after_power_cut(&rig.driver, "fb"), Some(b"Bld".to_vec()), "k {k}");
+        }
+        assert_eq!(after_power_cut(&rig.driver, "fa"), Some(b"old".to_vec()), "k {k}");
+        assert_eq!(rig.service.parked(), 0);
+    }
+    assert!(saw_second_ok > 0, "the sweep must meet a landed second member");
+}
+
+/// A parked `SYNC` whose checkpoint did not land is `LOST`, not `ABORTED`.
+#[test]
+fn a_parked_sync_that_did_not_land_is_lost() {
+    let mut saw = 0;
+    for k in 0..60 {
+        let mut rig = Rig::new();
+        let a = rig.open();
+        let f = rig.file(a, "f", b"old");
+        rig.now += SECOND;
+        assert_eq!(rig.grouped(a, 1, op::WRITE, [f, 0, 0, 1], b"A") != Submitted::Parked, true);
+        assert_eq!(rig.grouped(a, 1, op::SYNC, [0; 4], b""), Submitted::Parked);
+        rig.lose_after(k);
+        let clock = rig.clock();
+        let mut answers = rig.service.flush(&clock);
+        if !rig.service.detached() {
+            continue;
+        }
+        rig.rewire().unwrap();
+        answers.extend(rig.service.resolve_parked());
+        let s = answers[0].reply.status;
+        assert_ne!(s, status::ABORTED);
+        if s == status::LOST {
+            saw += 1;
+        }
+    }
+    assert!(saw > 0);
+}
+
+/// As above, but the loss is met by another session's own checkpoint (not
+/// the group's), which lands at the number the parked commit waited for:
+/// after the rewire the first member is not `OK` either (its opening is gone
+/// even though the pool's head is its target).
+#[test]
+fn a_member_of_a_reopened_pool_is_not_ok_by_another_requests_checkpoint() {
+    let mut met = 0;
+    for k in 0..60 {
+        let mut rig = Rig::new();
+        rig.driver.apply = true;
+        let a = rig.open();
+        let c = rig.open();
+        let fa = rig.file(a, "fa", b"old");
+        let fc = rig.file(c, "fc", b"old");
+        rig.now += SECOND;
+        assert_eq!(rig.grouped(a, 1, op::WRITE | DURABLE, [fa, 0, 0, 1], b"A"), Submitted::Parked);
+        rig.driver.fail_writes.set(1);
+        let generation = rig.service.generation();
+        let _ = rig.call(c, op::WRITE | DURABLE, [fc, 0, 0, 1], b"C");
+        if rig.service.generation() == generation || rig.service.detached() {
+            continue;
+        }
+        rig.driver.fail_writes.set(0);
+        rig.lose_after(k);
+        rig.now += SECOND;
+        let _ = rig.call(c, op::WRITE | DURABLE, [fc, 0, 0, 1], b"D");
+        if !rig.service.detached() {
+            continue;
+        }
+        rig.rewire().unwrap();
+        let answers = rig.service.resolve_parked();
+        assert_eq!(answers.len(), 1);
+        assert_ne!(answers[0].reply.status, status::OK, "k {k}");
+        met += 1;
+    }
+    assert!(met > 0);
+}

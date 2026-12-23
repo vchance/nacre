@@ -131,6 +131,12 @@ impl Replies {
         self.idle.pop()
     }
 
+    /// An object to keep a call with, if `needed`; nothing is taken (and so
+    /// nothing is left unbound and lost) when the call is not to be kept.
+    pub fn take_if(&mut self, needed: bool) -> Option<u64> {
+        if needed { self.take() } else { None }
+    }
+
     /// An object answered, or never bound, is idle again.
     pub fn give(&mut self, object: u64) {
         self.idle.push(object);
