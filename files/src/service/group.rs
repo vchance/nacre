@@ -82,6 +82,12 @@ pub(super) struct Parked {
     /// The handle a `CREATE` gave the session (1-based), or 0: freed if the
     /// checkpoint does not make the create durable.
     pub handle: u64,
+    /// The pool's last checkpoint when the request began.
+    pub before: u64,
+    /// The checkpoint that makes it durable: the one after the pool's last
+    /// when it was applied (after any space it made, so a later member of a
+    /// group may have a later target than an earlier one).
+    pub target: u64,
 }
 
 /// What [`super::Service::request_grouped`] did with a request.

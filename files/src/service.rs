@@ -13,6 +13,7 @@ use alloc::vec::Vec;
 
 use nacre_fs::{BlockDevice, Durability, Error, FileFlags, Fs, Handle, Kind, OpenOptions, Rights, Stamp, Txn, WallClock};
 
+use crate::attach::{self, Resolution};
 use crate::proto::{
     self, BUFFER, COMMIT_BYTES, DURABLE, HANDLES, ID_BYTES, OP_MASK, PATH_MAX, ROOT_HANDLE, SESSION_BADGE, SESSIONS,
     GENERATION_SHIFT, INSTANCE_SHIFT, MAX_INSTANCE, NONCE_BITS, NONCE_SHIFT,
@@ -239,6 +240,57 @@ pub struct Service<D: BlockDevice + Clone> {
     orphans: Vec<u64>,
     /// What the request being run owes a checkpoint.
     owed: Option<Owed>,
+    /// The device's driver is gone (`BlockDevice::lost`) and the pool failed
+    /// under it: nothing is done on the pool until [`Service::rewire`].
+    detached: bool,
+    /// The request the loss interrupted, until the program takes it.
+    interrupted: Option<Interrupted>,
+    /// Whether the pool was read-only when the driver went (the pool had
+    /// failed, or the reopen on the lost device left no pool to ask).
+    loss_read_only: bool,
+    /// The device the pool was last opened on was flushed before it was read
+    /// (`Service::rewire`).
+    reopened_flushed: bool,
+    /// A request was resolved against a pool older than it began on, or a
+    /// rewire opened another pool or an older state of this one.
+    alarm: bool,
+    /// The pool's identity and last checkpoint when the driver went: the pool
+    /// a rewire must find again, at that checkpoint or past it. Kept apart
+    /// from `fs`, which is dropped when a reopen on the lost device fails.
+    lost_at: Option<([u8; 16], u64)>,
+}
+
+/// A request that was running when the driver went (`docs/restart-w2.md`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Interrupted {
+    /// The session's place.
+    pub slot: usize,
+    /// The request's label.
+    pub label: u32,
+    /// Its four words.
+    pub words: [u64; 4],
+    /// The pool's last checkpoint when it began.
+    pub before: u64,
+    /// The checkpoint its own commit was making (`Fs::commit_target`).
+    pub target: Option<u64>,
+    /// Whether it began to run. A request the loss met before it began (the
+    /// pool was found lost by the periodic work, in front of it) is run, not
+    /// resolved, whatever it is.
+    pub ran: bool,
+}
+
+/// Why a pool could not be put on a new device.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RewireError {
+    /// The reopen count of this instance is used up.
+    Exhausted,
+    /// The pool did not open on the new device.
+    Open(Error),
+    /// The pool that opened is another pool, or an older state of this one
+    /// than the service held when the driver went (a driver bound to another
+    /// disk, or to a copy; a root that did not read and an older one was
+    /// opened). It is not served.
+    NotThePool,
 }
 
 /// The object a handle names is still there, in the view the request has.
@@ -273,6 +325,12 @@ impl<D: BlockDevice + Clone> Service<D> {
             parked: Vec::new(),
             orphans: Vec::new(),
             owed: None,
+            detached: false,
+            interrupted: None,
+            loss_read_only: false,
+            reopened_flushed: true,
+            alarm: false,
+            lost_at: None,
         }
     }
 
@@ -292,6 +350,11 @@ impl<D: BlockDevice + Clone> Service<D> {
     /// The pool, for tests and for the program's own reports.
     pub fn fs(&mut self) -> Option<&mut Fs<D>> {
         self.fs.as_mut()
+    }
+
+    /// The pool's last checkpoint, 0 if there is no pool.
+    pub fn pool_sequence(&self) -> u64 {
+        self.fs.as_ref().map_or(0, |fs| fs.info().sequence)
     }
 
     /// The generation answers carry now.
@@ -328,8 +391,11 @@ impl<D: BlockDevice + Clone> Service<D> {
     /// The caller must clear the buffer of `slot`, and take back every
     /// capability to it, before the new client gets one.
     pub fn open(&mut self, grant: u64, version: u64, now: u64) -> Result<Opened, u32> {
-        if grant == 0 || grant & SESSION_BADGE != 0 {
+        if grant == 0 || grant & SESSION_BADGE != 0 || grant == proto::REWIRE_BADGE {
             return Err(status::DENIED);
+        }
+        if self.detached {
+            return Err(status::FULL);
         }
         if version != proto::VERSION {
             return Err(status::VERSION);
@@ -433,6 +499,9 @@ impl<D: BlockDevice + Clone> Service<D> {
         for session in self.sessions.iter_mut().flatten() {
             session.txns.retain(|open| now.saturating_sub(open.born) < self.config.txn_age);
         }
+        if self.detached {
+            return;
+        }
         let Some(fs) = self.fs.as_mut() else { return };
         fs.set_time(clock.stamp);
         let before = fs.info().sequence;
@@ -457,9 +526,134 @@ impl<D: BlockDevice + Clone> Service<D> {
             self.unproven = false;
         }
         if info.failed {
+            // The driver is gone, not the pool: opening it again on the same
+            // device would only fail and lose what a new driver can read.
+            if fs.device().lost() {
+                self.detached = true;
+                self.loss_read_only = info.read_only;
+                self.lost_at = Some((info.pool, info.sequence));
+                return true;
+            }
             self.recover();
         }
         info.failed
+    }
+
+    /// Whether the driver was lost under the pool and nothing is done until
+    /// [`Service::rewire`].
+    pub fn detached(&self) -> bool {
+        self.detached
+    }
+
+    /// The request the loss interrupted, once: the program answers it after
+    /// the rewire ([`Service::resolve`]).
+    pub fn take_interrupted(&mut self) -> Option<Interrupted> {
+        self.interrupted.take()
+    }
+
+    /// The pool put on a new device: the driver was replaced
+    /// (`docs/restart-w2.md`). The pool is opened again in place, as after a
+    /// failure (F-20), and for the same reasons: the generation goes up, open
+    /// transactions and maps are gone, sessions and handles stay, and what was
+    /// acknowledged and not durable is lost, which `SYNC` then says. It is not
+    /// marked `unproven`: a driver's end is not the pool's fault, so two
+    /// quick ends of the driver do not make the pool read-only for good. The
+    /// pool is opened read-only if the device says it takes no writes. The
+    /// pool that was open is dropped, writing nothing.
+    ///
+    /// # Errors
+    /// The pool did not open, or the reopens of this instance are used up;
+    /// the service then has no pool and answers `FAILED`.
+    ///
+    /// `flushed`: the new device was flushed before this call, or has no
+    /// volatile cache. If not (a read-only device is not flushed), what the
+    /// pool reads may be in a volatile cache a power cut takes away, and a
+    /// durable commit is then never answered `OK` from it.
+    pub fn rewire(&mut self, device: D, flushed: bool) -> Result<(), RewireError> {
+        // A pool that was read-only (a failure it did not survive, a root
+        // that did not read, the supervisor's latch) stays read-only on a
+        // device that takes writes; one that was writable follows a device
+        // that takes none. `loss_read_only` is what it was when the driver
+        // went, if the pool itself is gone.
+        let was_read_only = self.fs.as_ref().map_or(self.loss_read_only, |fs| fs.info().read_only);
+        // The pool the new device must hold: this one, at the checkpoint it had
+        // when the driver went or later.
+        let expected = self.lost_at.take().or_else(|| self.fs.as_ref().map(|fs| (fs.info().pool, fs.info().sequence)));
+        self.fs = None;
+        self.detached = false;
+        self.interrupted = None;
+        if self.generation & u64::from(u32::MAX) == u64::from(u32::MAX) {
+            self.lost_at = expected;
+            return Err(RewireError::Exhausted);
+        }
+        self.generation += 1;
+        for session in self.sessions.iter_mut().flatten() {
+            session.txns.clear();
+            session.maps.clear();
+        }
+        let read_only = device.info().read_only || was_read_only;
+        self.reopened_flushed = flushed;
+        match Fs::open(device, OpenOptions { read_only, ..OpenOptions::default() }) {
+            Ok(fs) => {
+                let info = fs.info();
+                self.loss_read_only = info.read_only;
+                if expected.is_some_and(|(pool, sequence)| info.pool != pool || info.sequence < sequence) {
+                    // Nothing is served from it, and nothing is written to it
+                    // (the pool is dropped as it is).
+                    self.alarm = true;
+                    self.loss_read_only = true;
+                    self.lost_at = expected;
+                    return Err(RewireError::NotThePool);
+                }
+                self.fs = Some(fs);
+                Ok(())
+            }
+            Err(error) => {
+                self.loss_read_only = true;
+                self.lost_at = expected;
+                Err(RewireError::Open(error))
+            }
+        }
+    }
+
+    /// Whether a request was resolved against a pool older than the one it
+    /// began on; once.
+    pub fn take_alarm(&mut self) -> bool {
+        core::mem::take(&mut self.alarm)
+    }
+
+    /// The answer to a request the loss interrupted, once the pool is open
+    /// again (`attach::resolve`): a read is run once more (`attempts` 0), a
+    /// durable commit says whether it landed, and nothing else is ever
+    /// answered `OK` or run again. `buffer` holds the request's bytes, as
+    /// for [`Service::request`], and takes the answer's.
+    pub fn resolve(&mut self, interrupted: Interrupted, attempts: u8, buffer: &mut [u8], clock: &Clock) -> Reply {
+        let fail = |status| Reply { status, words: [0; 4], out: 0 };
+        let Some(fs) = self.fs.as_mut() else { return fail(status::FAILED) };
+        let after = fs.info().sequence;
+        if !interrupted.ran {
+            return self.request(interrupted.slot, interrupted.label, interrupted.words, buffer, clock);
+        }
+        let facts = attach::Facts { before: interrupted.before, after, target: interrupted.target, flushed: self.reopened_flushed };
+        match attach::resolve(interrupted.label, attempts, facts) {
+            Resolution::Rerun => self.request(interrupted.slot, interrupted.label, interrupted.words, buffer, clock),
+            Resolution::Aborted => fail(status::ABORTED),
+            Resolution::Failed => fail(status::FAILED),
+            Resolution::Inconsistent => {
+                self.alarm = true;
+                fail(status::FAILED)
+            }
+            Resolution::Landed => {
+                let Some(fs) = self.fs.as_mut() else { return fail(status::FAILED) };
+                match fs.commit_info(after) {
+                    Ok(info) if buffer.len() >= ID_BYTES => {
+                        buffer[..ID_BYTES].copy_from_slice(&info.id[..ID_BYTES]);
+                        Reply { status: status::OK, words: [0, 0, after, self.generation], out: ID_BYTES }
+                    }
+                    _ => fail(status::FAILED),
+                }
+            }
+        }
     }
 
     /// The pool failed (F3 review, F-20). It is opened again in place, once:
@@ -471,9 +665,13 @@ impl<D: BlockDevice + Clone> Service<D> {
     /// until the service is started again.
     fn recover(&mut self) {
         let Some(fs) = self.fs.take() else { return };
+        let was_read_only = fs.info().read_only;
+        let at = (fs.info().pool, fs.info().sequence);
         let read_only = self.unproven;
+        let (generation, unproven) = (self.generation, self.unproven);
         let device = fs.into_device();
         let spare = device.clone();
+        let probe = device.clone();
         // The reopen count is the low half of the generation and must not carry
         // into the instance: used up, the service answers `FAILED` from here on.
         if self.generation & u64::from(u32::MAX) == u64::from(u32::MAX) {
@@ -491,6 +689,18 @@ impl<D: BlockDevice + Clone> Service<D> {
         } else {
             Fs::open(device, OpenOptions::default()).or_else(|_| Fs::open(spare, only_reading)).ok()
         };
+        if probe.lost() {
+            // The first failure was a time-out, and the driver was found gone
+            // only by these reads (a new instance answering the old one's
+            // session `INVALID`). It is the driver's loss, not the pool's
+            // fault: the pool is as it was, waiting for the rewire.
+            self.fs = None;
+            self.generation = generation;
+            self.unproven = unproven;
+            self.detached = true;
+            self.loss_read_only = was_read_only;
+            self.lost_at = Some(at);
+        }
     }
 
     /// One request of the session in `slot`. `buffer` is the service's own
@@ -519,7 +729,8 @@ impl<D: BlockDevice + Clone> Service<D> {
     /// `None` if none waits. At or before `now` after an idle period.
     #[must_use]
     pub fn due(&self) -> Option<u64> {
-        (!self.parked.is_empty()).then(|| group::due(self.last_checkpoint, self.config.checkpoint_gap))
+        // Not while the driver is lost: the group waits for the rewire.
+        (!self.parked.is_empty() && !self.detached).then(|| group::due(self.last_checkpoint, self.config.checkpoint_gap))
     }
 
     /// How many requests wait for a checkpoint.
@@ -541,10 +752,11 @@ impl<D: BlockDevice + Clone> Service<D> {
     /// checkpoint gave. The program sends the answers, in order, after this
     /// returns, so after the checkpoint's last flush.
     pub fn flush(&mut self, clock: &Clock) -> Vec<Flushed> {
-        let parked = core::mem::take(&mut self.parked);
-        if parked.is_empty() {
+        if self.detached || self.parked.is_empty() {
+            // Nothing touches a pool whose driver is gone; the group waits.
             return Vec::new();
         }
+        let parked = core::mem::take(&mut self.parked);
         let outcome = match self.fs.as_mut() {
             None => Err(status::FAILED),
             Some(fs) => {
@@ -552,6 +764,13 @@ impl<D: BlockDevice + Clone> Service<D> {
                 let before = fs.info().sequence;
                 let result = fs.checkpoint();
                 if self.settle(before, clock.monotonic) {
+                    if self.detached {
+                        // The driver went under the checkpoint: whether it
+                        // landed is for the pool after the rewire to say, for
+                        // every member of the group ([`Self::resolve_parked`]).
+                        self.parked = parked;
+                        return Vec::new();
+                    }
                     // The pool failed and was opened again: none of it is there.
                     Err(status::FAILED)
                 } else {
@@ -562,49 +781,102 @@ impl<D: BlockDevice + Clone> Service<D> {
         parked.into_iter().map(|p| self.answer(p, outcome)).collect()
     }
 
+    /// After a rewire: every parked request, resolved by what the reopened
+    /// pool holds, by the rules of `attach::resolve` for a durable commit.
+    /// `OK` only if the pool's head is exactly the checkpoint the request was
+    /// waiting for (and the device was flushed): then it is in the pool, and
+    /// is answered as if the checkpoint had been made, with the new
+    /// generation. A pool one checkpoint short of it did not get the request:
+    /// `ABORTED`. Anything else, `FAILED`: when in doubt, never `OK`. A
+    /// request is never applied again.
+    pub fn resolve_parked(&mut self) -> Vec<Flushed> {
+        let parked = core::mem::take(&mut self.parked);
+        let after = self.fs.as_ref().map(|fs| fs.info().sequence);
+        parked
+            .into_iter()
+            .map(|p| {
+                let resolution = match after {
+                    None => Resolution::Failed,
+                    Some(after) => attach::resolve(
+                        op::COMMIT | DURABLE,
+                        0,
+                        attach::Facts { before: p.before, after, target: Some(p.target), flushed: self.reopened_flushed },
+                    ),
+                };
+                match resolution {
+                    Resolution::Landed => self.answer_landed(p, after.unwrap_or(0)),
+                    Resolution::Aborted => self.refused(p, status::ABORTED),
+                    Resolution::Inconsistent => {
+                        // Older than the request began on is an alarm; a pool
+                        // that is past the checkpoint it waited for (another
+                        // checkpoint came between) is only not known to hold
+                        // it by the strict rule: `FAILED`, in doubt.
+                        self.alarm |= after.is_some_and(|after| after < p.before);
+                        self.refused(p, status::FAILED)
+                    }
+                    Resolution::Rerun | Resolution::Failed => self.refused(p, status::FAILED),
+                }
+            })
+            .collect()
+    }
+
+    /// A parked request answered without the checkpoint it waited for.
+    fn refused(&mut self, parked: Parked, status: u32) -> Flushed {
+        self.release_handle(&parked);
+        Flushed { ticket: parked.ticket, slot: parked.slot, reply: Reply { status, words: [0; 4], out: 0 }, bytes: [0; ID_BYTES] }
+    }
+
+    /// A create that did not become durable: the handle it was given names
+    /// nothing (a pool opened again keeps handles).
+    fn release_handle(&mut self, parked: &Parked) {
+        if parked.handle == 0 {
+            return;
+        }
+        if let Some(session) = self.sessions.get_mut(parked.slot).and_then(Option::as_mut) {
+            if let Some(place) = session.handles.get_mut(parked.handle as usize - 1) {
+                *place = None;
+            }
+        }
+    }
+
     /// What a parked request is told, given the checkpoint's outcome.
     fn answer(&mut self, parked: Parked, outcome: Result<u64, u32>) -> Flushed {
+        match outcome {
+            _ if parked.generation != self.generation => self.refused(parked, status::FAILED),
+            _ if self.fs.is_none() => self.refused(parked, status::FAILED),
+            Err(status) => self.refused(parked, status),
+            Ok(sequence) => self.answer_landed(parked, sequence),
+        }
+    }
+
+    /// The answer of a request the pool now holds, durable at `sequence`.
+    fn answer_landed(&mut self, parked: Parked, sequence: u64) -> Flushed {
+        let generation = self.generation;
+        let Some(fs) = self.fs.as_mut() else { return self.refused(parked, status::FAILED) };
         let mut bytes = [0u8; ID_BYTES];
-        let fail = |status| Reply { status, words: [0; 4], out: 0 };
-        let reply = match (self.fs.as_mut(), outcome) {
-            _ if parked.generation != self.generation => fail(status::FAILED),
-            (None, _) => fail(status::FAILED),
-            (_, Err(status)) => fail(status),
-            (Some(fs), Ok(sequence)) => {
-                let mut words = parked.words;
-                match parked.owed {
-                    Owed::Change => {
-                        words[2] = sequence;
-                        Reply { status: status::OK, words, out: 0 }
+        let mut words = parked.words;
+        words[3] = generation;
+        let reply = match parked.owed {
+            Owed::Change => {
+                words[2] = sequence;
+                Reply { status: status::OK, words, out: 0 }
+            }
+            Owed::Sync => {
+                words[2] = fs.head();
+                Reply { status: status::OK, words, out: 0 }
+            }
+            Owed::Commit => {
+                let head = fs.head();
+                words[2] = head;
+                match fs.commit_info(head) {
+                    Ok(info) => {
+                        bytes.copy_from_slice(&info.id[..ID_BYTES]);
+                        Reply { status: status::OK, words, out: ID_BYTES }
                     }
-                    Owed::Sync => {
-                        words[2] = fs.head();
-                        Reply { status: status::OK, words, out: 0 }
-                    }
-                    Owed::Commit => {
-                        let head = fs.head();
-                        words[2] = head;
-                        match fs.commit_info(head) {
-                            Ok(info) => {
-                                bytes.copy_from_slice(&info.id[..ID_BYTES]);
-                                Reply { status: status::OK, words, out: ID_BYTES }
-                            }
-                            Err(error) => fail(status_of(error)),
-                        }
-                    }
+                    Err(error) => return self.refused(parked, status_of(error)),
                 }
             }
         };
-        if reply.status != status::OK && parked.handle != 0 {
-            // A create whose checkpoint failed: the handle it was given
-            // names nothing. (A pool opened again keeps handles, so it is
-            // freed here, not by the reopening.)
-            if let Some(session) = self.sessions.get_mut(parked.slot).and_then(Option::as_mut) {
-                if let Some(place) = session.handles.get_mut(parked.handle as usize - 1) {
-                    *place = None;
-                }
-            }
-        }
         Flushed { ticket: parked.ticket, slot: parked.slot, reply, bytes }
     }
 
@@ -624,14 +896,25 @@ impl<D: BlockDevice + Clone> Service<D> {
             self.close(slot);
             return fail(status::OK);
         }
+        if self.detached {
+            // The periodic work, just now, found the driver gone: this request
+            // has not begun, and is kept to run after the rewire.
+            if self.interrupted.is_none() {
+                self.interrupted = Some(Interrupted { slot, label, words, before: 0, target: None, ran: false });
+            }
+            return fail(status::FAILED);
+        }
         let Some(fs) = self.fs.as_mut() else {
             return fail(status::FAILED);
         };
         fs.set_time(clock.stamp);
+        fs.clear_commit_target();
         let before = fs.info().sequence;
         self.owed = None;
         let result = self.run(slot, label, words, input, buffer, clock, ticket.is_some());
         let owed = self.owed.take();
+        // Before the pool is looked at again: it may be dropped for a reopen.
+        let target = self.fs.as_ref().and_then(|fs| fs.commit_target());
         // A read does not go through `mutate`, so a device error there has
         // not failed the pool yet. It takes the same path as a failed write.
         if matches!(result, Err(Stop::Fs(Error::Device(_)))) {
@@ -640,6 +923,11 @@ impl<D: BlockDevice + Clone> Service<D> {
             }
         }
         if self.settle(before, clock.monotonic) {
+            if self.detached {
+                // The driver went under it: the program keeps the request and
+                // answers it after the rewire.
+                self.interrupted = Some(Interrupted { slot, label, words, before, target, ran: true });
+            }
             // Whatever the request was told, the pool has been opened
             // again and the request's change is not in it.
             return fail(status::FAILED);
@@ -654,13 +942,14 @@ impl<D: BlockDevice + Clone> Service<D> {
                 // Nothing to write: what was asked for is on the device
                 // already, and no checkpoint, and no gap, is needed.
                 if self.fs.as_ref().is_some_and(|fs| !fs.unsaved()) {
-                    let parked = Parked { ticket, slot, generation: self.generation, owed, words, handle };
+                    let parked = Parked { ticket, slot, generation: self.generation, owed, words, handle, before, target: 0 };
                     let sequence = self.fs.as_ref().map_or(0, |fs| fs.info().sequence);
                     let flushed = self.answer(parked, Ok(sequence));
                     buffer[..flushed.reply.out].copy_from_slice(&flushed.bytes[..flushed.reply.out]);
                     return Submitted::Done(flushed.reply);
                 }
-                self.parked.push(Parked { ticket, slot, generation: self.generation, owed, words, handle });
+                let target = self.fs.as_ref().map_or(0, |fs| fs.info().sequence) + 1;
+                self.parked.push(Parked { ticket, slot, generation: self.generation, owed, words, handle, before, target });
                 Submitted::Parked
             }
             Err(Stop::Status(status)) => fail(status),

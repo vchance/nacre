@@ -856,3 +856,150 @@ proptest! {
         }
     }
 }
+
+// ---- Rewire of `files` on the storage driver (docs/restart-w2.md) ----
+
+fn storage_pair() -> Supervisor<2> {
+    let specs = [
+        Spec { max_instance: 1000, depends_on: 0 },
+        Spec { max_instance: FILES_MAX_INSTANCE, depends_on: 1 },
+    ];
+    let mut s = Supervisor::<2>::new_firsts(specs, [0, 1]).unwrap();
+    s.set_rewirable(1, 0);
+    s
+}
+
+#[test]
+fn files_keeps_its_instance_across_driver_rewires_and_the_fallback_is_the_next_number() {
+    let mut s = storage_pair();
+    s.ready(0, 0);
+    s.ready(1, 0);
+    for k in 1..=3u32 {
+        let plan = s.died(0, u64::from(k) * 1000);
+        assert!(matches!(plan[0], Action::Restart { instance, counted: true, .. } if instance == k));
+        assert_eq!(plan[1], Action::Rewire { dependency: 0 });
+        s.started(0);
+        s.rewired(1);
+        assert_eq!(s.state(1), Some(State::Running { instance: 1, ready_at_ns: Some(0) }), "files' instance does not move");
+    }
+    // The next rewire is refused: files restarts, uncounted, as instance 2.
+    assert_eq!(s.died(0, 4000)[1], Action::Rewire { dependency: 0 });
+    let plan = s.rewire_failed(1, 5000);
+    assert_eq!(plan[0], Action::None);
+    assert!(matches!(plan[1], Action::Restart { instance: 2, counted: false, .. }), "{plan:?}");
+}
+
+#[test]
+fn the_driver_given_up_ends_the_rewired_files_too() {
+    let mut s = storage_pair();
+    let mut now = 1_000;
+    let mut last = [Action::None; 2];
+    for _ in 0..6 {
+        last = s.died(0, now);
+        s.started(0);
+        now += 1_000;
+    }
+    assert_eq!(last[0], Action::GiveUp(nacre_supervise::GiveUpReason::Limit));
+    assert_eq!(last[1], Action::GiveUp(nacre_supervise::GiveUpReason::Dependency));
+}
+
+#[test]
+fn files_dying_alone_is_its_own_counted_death_not_a_rewire() {
+    let mut s = storage_pair();
+    s.ready(0, 0);
+    let plan = s.died(1, 1000);
+    assert_eq!(plan[0], Action::None);
+    assert!(matches!(plan[1], Action::Restart { instance: 2, counted: true, .. }), "{plan:?}");
+}
+
+#[test]
+fn files_rewire_option() {
+    use nacre_supervise::{kills::parse_files_rewire, netkill::Rewire};
+    assert_eq!(parse_files_rewire(b""), Ok(Rewire::On));
+    assert_eq!(parse_files_rewire(b"kill-seed=3 kill-target=driver"), Ok(Rewire::On));
+    assert_eq!(parse_files_rewire(b"files-rewire=off kill-target=driver\n"), Ok(Rewire::Off));
+    assert_eq!(parse_files_rewire(b"files-rewire=refuse # on"), Ok(Rewire::Refuse));
+    // Not the network's option.
+    assert_eq!(parse_files_rewire(b"net-rewire=off"), Ok(Rewire::On));
+    assert!(parse_files_rewire(b"files-rewire=").is_err());
+    assert!(parse_files_rewire(b"files-rewire=maybe").is_err());
+}
+
+#[test]
+fn a_files_that_gives_up_waiting_for_a_slow_driver_is_a_failed_rewire_not_a_death() {
+    let mut s = storage_pair();
+    s.ready(0, 0);
+    s.ready(1, 0);
+    // The driver dies, and its restart fails twice before one serves: files
+    // waits detached the whole time.
+    assert_eq!(s.died(0, 1000)[1], Action::Rewire { dependency: 0 });
+    s.started(0);
+    let again = s.died(0, 2000);
+    assert!(matches!(again[0], Action::Restart { .. }), "{again:?}");
+    s.started(0);
+    // files ended waiting. The root task does not count it: the cascade's
+    // restart, uncounted, and a limit of restarts that is not used up by it.
+    let plan = s.rewire_failed(1, 3000);
+    assert!(matches!(plan[1], Action::Restart { instance: 2, counted: false, .. }), "{plan:?}");
+    s.started(1);
+    s.ready(1, 3000);
+    // Five more such waits, each a window apart for the driver, do not give
+    // files up: they are uncounted.
+    for k in 1..=5u64 {
+        let at = k * 1_000_000_000_000;
+        let _ = s.died(0, at);
+        s.started(0);
+        s.ready(0, at);
+        let plan = s.rewire_failed(1, at + 500);
+        assert!(matches!(plan[1], Action::Restart { counted: false, .. }), "{plan:?}");
+        s.started(1);
+        s.ready(1, at + 600);
+    }
+}
+
+#[test]
+fn a_driver_that_never_serves_is_bounded_by_the_callers_count_not_the_policys_window() {
+    use nacre_supervise::{MAX_FAILED_STARTS, starts_exhausted};
+    // Each start is found not to serve after most of a minute and a half; the
+    // policy sees one death per start, and the early ones leave its window.
+    let mut s = storage_pair();
+    s.ready(0, 0);
+    s.ready(1, 0);
+    let mut now = 1_000_000_000u64;
+    let mut plan = s.died(0, now);
+    let mut failed = 0u32;
+    let mut policy_alone = 0;
+    for _ in 0..40 {
+        let Action::Restart { not_before_ns, .. } = plan[0] else { break };
+        s.started(0);
+        // It did not serve.
+        now = not_before_ns.max(now) + 200_000_000_000;
+        failed += 1;
+        policy_alone += 1;
+        if starts_exhausted(failed) {
+            break;
+        }
+        plan = s.died(0, now);
+    }
+    // The caller's count stops it at the limit; the policy alone had not.
+    assert_eq!(failed, MAX_FAILED_STARTS);
+    assert!(matches!(plan[0], Action::Restart { .. }), "the policy would have gone on: {plan:?}");
+    assert_eq!(policy_alone, MAX_FAILED_STARTS);
+    // And, were it not told, the policy goes on past the limit: starts spread
+    // over more than its window are not counted together.
+    let mut s = storage_pair();
+    let mut now = 1_000_000_000u64;
+    let mut restarts = 0;
+    for _ in 0..30 {
+        let plan = s.died(0, now);
+        match plan[0] {
+            Action::Restart { .. } => {
+                restarts += 1;
+                s.started(0);
+            }
+            _ => break,
+        }
+        now += 400_000_000_000;
+    }
+    assert!(restarts as u32 > MAX_FAILED_STARTS, "the policy bounded {restarts} restarts spread over its window");
+}

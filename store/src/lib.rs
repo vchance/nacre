@@ -29,6 +29,14 @@ pub const NACRE_POOL: [u8; 16] = [
 /// [`NACRE_POOL`].
 pub const INFO_NACRE: u64 = 1 << 32;
 
+/// Whether what the storage manager's `INFO` said of a partition (its blocks,
+/// word 0, and its first block, word 2) is the partition the range it handed
+/// over covers. A client that trusts [`INFO_NACRE`] to format must have the
+/// partition the flag is about.
+pub fn describes(info_blocks: u64, info_start: u64, range_blocks: u64, range_start: u64) -> bool {
+    info_blocks != 0 && info_blocks == range_blocks && info_start == range_start
+}
+
 /// The two partitions the storage manager serves.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Chosen {
@@ -160,4 +168,18 @@ pub fn admit(range: Range, at: u64, count: u64, write: bool) -> Result<(), Error
         return Err(Error::Outside);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod describes_tests {
+    use super::describes;
+
+    #[test]
+    fn info_must_describe_the_range_it_came_with() {
+        assert!(describes(100, 2048, 100, 2048));
+        assert!(!describes(100, 2048, 99, 2048));
+        assert!(!describes(100, 2048, 100, 2049));
+        assert!(!describes(100, 0, 100, 2048));
+        assert!(!describes(0, 5, 0, 5));
+    }
 }

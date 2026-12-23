@@ -38,6 +38,20 @@ pub const HEALTHY_NS: u64 = 60_000 * MS;
 pub const WINDOW_NS: u64 = 600_000 * MS;
 /// Own restarts allowed within one window; the next death gives up.
 pub const MAX_RESTARTS: usize = 5;
+
+/// Starts of one driver, one after the other, that never serve (a start that
+/// fails, or one that does not serve in time) before the caller gives the
+/// pair up. The policy's own limit ([`MAX_RESTARTS`] in [`WINDOW_NS`]) does not
+/// bound this: it counts the deaths it is told of in a window, and a driver that
+/// is started again and again, each time found not to serve after most of a
+/// window, is told of once per start and sees the early ones leave the window.
+pub const MAX_FAILED_STARTS: u32 = 5;
+
+/// Whether `failed` starts in a row, none of which served, are the most there
+/// are to be.
+pub const fn starts_exhausted(failed: u32) -> bool {
+    failed >= MAX_FAILED_STARTS
+}
 /// Most services one supervisor tracks.
 pub const MAX_SERVICES: usize = 32;
 
@@ -616,6 +630,31 @@ pub mod kills {
             }
         }
         Ok(seed.map(|seed| Options { seed, kills, stale, driver, giveup }))
+    }
+
+    /// What the root task does when the storage driver ends
+    /// (`files-rewire=`): `on` (the default) puts the file service on the new
+    /// driver and keeps its sessions (`docs/restart-w2.md`), `off` ends and
+    /// restarts it with the driver (`docs/restart-r5.md`), `refuse` plans a
+    /// rewire and counts it refused without trying, so that the fallback runs.
+    /// `Err` for any other value.
+    pub fn parse_files_rewire(text: &[u8]) -> Result<crate::netkill::Rewire, &'static str> {
+        use crate::netkill::Rewire;
+        let mut rewire = Rewire::On;
+        for line in text.split(|&b| b == b'\n' || b == b'\r') {
+            let line = line.split(|&b| b == b'#').next().unwrap_or(&[]);
+            for word in line.split(|&b| b == b' ' || b == b'\t' || b == 0) {
+                if let Some(v) = word.strip_prefix(b"files-rewire=") {
+                    rewire = match v {
+                        b"on" => Rewire::On,
+                        b"off" => Rewire::Off,
+                        b"refuse" => Rewire::Refuse,
+                        _ => return Err("files-rewire is not on, off or refuse"),
+                    };
+                }
+            }
+        }
+        Ok(rewire)
     }
 
     fn number(text: &[u8]) -> Option<u64> {

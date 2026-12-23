@@ -15,6 +15,7 @@
 
 use abi::boot::CONTROL_SLOT;
 use nacre_blk::{answer, driver, info_flag, op};
+use nacre_supervise::netkill::Rewire;
 use nacre_supervise::{Action, FILES_MAX_INSTANCE, Latch, Pending, Spec, Supervisor, kills};
 use user::boot::Boot;
 use user::rights::{ALL, CONTROL, GRANT, READ, RECEIVE, SEND, SIGNAL};
@@ -51,6 +52,21 @@ const INFLIGHT_PATIENCE: u64 = 1_000_000_000;
 /// How long a new driver instance may take to say it serves: bring-up of an
 /// NVMe controller and its partition-table guard, on an emulator.
 const DRIVER_PATIENCE: u64 = 2 * VIRTIO_PATIENCE;
+// What the file service waits for the root task's rewire (`nacre_files::attach`)
+// is longer than the worst the root task takes over a driver's restart: every
+// attempt root makes in an incident (`MAX_FAILED_STARTS`: a backoff of up to
+// 10 s, `DRIVER_PATIENCE` to serve, 10 s to end one that did not, 20 s to reap
+// it), and the two calls that follow (`docs/storage-waits.md`).
+const _: () = {
+    use nacre_files::attach::{DETACH_PATIENCE_NS, ROOT_DRIVER_ATTEMPTS, ROOT_DRIVER_ATTEMPT_NS};
+    assert!(ROOT_DRIVER_ATTEMPTS == nacre_supervise::MAX_FAILED_STARTS as u64);
+    assert!(ROOT_DRIVER_ATTEMPT_NS >= nacre_supervise::BACKOFF_MAX_NS + DRIVER_PATIENCE + 10_000_000_000 + 20_000_000_000);
+    assert!(DETACH_PATIENCE_NS >= ROOT_DRIVER_ATTEMPTS * ROOT_DRIVER_ATTEMPT_NS + 2 * nacre_blk::DRIVER_CALL_WAIT_NS);
+};
+
+/// The policy's numbers for the two services (`Supervisor::<2>`).
+const DRIVER: usize = 0;
+const FILES: usize = 1;
 
 /// The most instances of the driver in a boot (the policy gives up long before).
 const DRIVER_MAX_INSTANCE: u32 = 0xfffe;
@@ -242,7 +258,7 @@ fn supervisor_call(driver_ep: u64, label: u32, words: [u64; 4]) -> bool {
 /// Ends the driver's session of the client `badge` if it holds one, so that
 /// the successor may open its own. The driver finishes any request of the dead
 /// client first: it serves one at a time.
-fn release_session(driver_ep: u64, badge: u64) -> bool {
+pub fn release_session(driver_ep: u64, badge: u64) -> bool {
     supervisor_call(driver_ep, op::RELEASE, [badge, 0, 0, 0])
 }
 
@@ -344,6 +360,13 @@ struct State<'a> {
     driver: Option<Driver>,
     files: Option<FilesInstance>,
     client: Option<u64>,
+    /// A second client that only reads, in a rewire test: its session is kept too.
+    reader: Option<u64>,
+    /// What a driver's end does to the file service (`files-rewire=`).
+    rewire: Rewire,
+    /// The files endpoint badged `REWIRE_BADGE`, which only this task holds,
+    /// derived once; `None` if it could not be (no rewire is tried then).
+    rewire_cap: Option<u64>,
 }
 
 /// How the supervised run ended.
@@ -393,9 +416,12 @@ pub fn run(
         driver: Some(first),
         files: None,
         client: None,
+        reader: None,
+        rewire: Rewire::On,
+        rewire_cap: derive(files_ep, SEND | GRANT, nacre_files::proto::REWIRE_BADGE).ok(),
     };
     let result = supervise(&mut st, grants);
-    if let Some(client) = st.client.take() {
+    for client in [st.client.take(), st.reader.take()].into_iter().flatten() {
         let _ = domain_end(client);
         let _ = delete(client);
     }
@@ -406,6 +432,9 @@ pub fn run(
     let _ = delete(st.events);
     if let Some(sender) = st.range_sender.take() {
         let _ = delete(sender);
+    }
+    if let Some(cap) = st.rewire_cap.take() {
+        let _ = delete(cap);
     }
     (result, Outcome { driver: st.driver.take(), range: st.range, closed: st.closed })
 }
@@ -433,11 +462,15 @@ fn supervise(st: &mut State<'_>, grants: u64) -> Result<(), &'static str> {
     use user::files::wiring;
     let (boot, events, files_ep, driver_ep) = (st.boot, st.events, st.files_ep, st.driver_ep);
     // The first start's range client (`bound`) and the storage manager held the
-    // driver's session under the badge every client held then. The file service
-    // is a client of its own badge: the old session is let go.
-    if !release_session(driver_ep, nacre_blk::CLIENT_BADGE) {
-        println!("root: the driver did not release the first start's session; it is tried again before each start");
-        st.pending.push(nacre_blk::CLIENT_BADGE);
+    // driver's session under the badge every client held then, the first start of
+    // the file service under its own and `bound` a second under another. Root
+    // released them when `bound` ended; whatever it could not is let go again
+    // here. The file service's instances are clients of their own badges.
+    for badge in nacre_blk::FIRST_START_BADGES {
+        if !release_session(driver_ep, badge) {
+            println!("root: the driver did not release the first start's session; it is tried again before each start");
+            st.pending.push(badge);
+        }
     }
     let info = user::range_info(st.range).map_err(|_| "could not look at the partition's range")?;
     st.extent = Extent { start: info.start, blocks: info.blocks, write: info.write };
@@ -452,6 +485,19 @@ fn supervise(st: &mut State<'_>, grants: u64) -> Result<(), &'static str> {
         Spec { max_instance: FILES_MAX_INSTANCE, depends_on: 1 },
     ];
     let mut policy = Supervisor::<2>::new_firsts(specs, [0, 1]).ok_or("no supervisor")?;
+    st.rewire = match kills::parse_files_rewire(boot.image("options")) {
+        Ok(rewire) => rewire,
+        Err(why) => {
+            println!("root: WRONG, the boot options for the restart test: {why}");
+            return Err("bad restart-test options");
+        }
+    };
+    // `files` is put on the new driver, not restarted with it, unless the test
+    // says otherwise (`docs/restart-w2.md`). Without the capability to ask,
+    // there is nothing to try.
+    if st.rewire != Rewire::Off && st.rewire_cap.is_some() {
+        policy.set_rewirable(FILES, DRIVER);
+    }
     st.files = Some(start_files(st, 1).ok_or("the file service did not start again")?);
     let options = match kills::parse_options(boot.image("options")) {
         Ok(options) => options,
@@ -464,17 +510,26 @@ fn supervise(st: &mut State<'_>, grants: u64) -> Result<(), &'static str> {
     let (argument, caps): (u64, &[Give]) = match options {
         None => (wiring::ROLE_REREAD as u64, &[grant]),
         Some(o) if o.stale => (wiring::client_argument(wiring::ROLE_STALE, 1, o.seed), &[grant, give(events, wiring::KILL, SIGNAL, ev::KILL)]),
-        Some(o) => (wiring::client_argument(wiring::ROLE_RESTART, if o.giveup { kills::MOST_KILLS + 1 } else { o.kills }, o.seed), &[grant, give(events, wiring::KILL, SIGNAL, ev::KILL)]),
+        Some(o) => {
+            // A client of a driver kill that the service survives keeps its session.
+            let keep = if o.driver && !o.giveup && st.rewire == Rewire::On && st.rewire_cap.is_some() { wiring::KEEP_SESSION } else { 0 };
+            (
+                wiring::client_argument(wiring::ROLE_RESTART, if o.giveup { kills::MOST_KILLS + 1 } else { o.kills }, o.seed) | keep,
+                &[grant, give(events, wiring::KILL, SIGNAL, ev::KILL)],
+            )
+        }
     };
     let client = start(boot, "files", argument, caps, PAGES).ok_or("the second reader did not start")?;
     st.client = Some(client);
     user::domain_notify(client, events, ev::CLIENT_ENDED).map_err(|_| "could not ask to be told of the client's end")?;
+    if argument & wiring::KEEP_SESSION != 0 {
+        // Another client, on a session of its own, that reads while the driver is ended.
+        st.reader = start(boot, "files", wiring::ROLE_READER as u64, &[grant], PAGES);
+    }
     let give_up = clock().saturating_add(10 * VIRTIO_PATIENCE);
     let (mut restarts, mut driver_restarts, mut given_up, mut kill_number) = (0u32, 0u32, false, 0u32);
     let seed = options.map_or(0, |o| o.seed);
     let kill_driver = options.is_some_and(|o| o.driver);
-    // A files instance owed by a cascade, waiting for the driver to serve.
-    let mut owed: Option<u32> = None;
     loop {
         let bits = wait_until(events, 0, give_up).map_err(|_| "the second reader did not end")?;
         if bits & ev::SERVING != 0 {
@@ -507,10 +562,10 @@ fn supervise(st: &mut State<'_>, grants: u64) -> Result<(), &'static str> {
         if driver_dead {
             // The driver first, whether or not `files` has noticed: it is the
             // cause, and `files` restarts with it (uncounted).
-            driver_died(st, &mut policy, &mut owed, &mut restarts, &mut driver_restarts, &mut given_up);
+            driver_died(st, &mut policy, &mut restarts, &mut driver_restarts, &mut given_up);
         } else if files_dead && !files_died(st, &mut policy, &mut restarts, &mut given_up) {
             // The driver has ended since: it is the cause, and the cascade is its.
-            driver_died(st, &mut policy, &mut owed, &mut restarts, &mut driver_restarts, &mut given_up);
+            driver_died(st, &mut policy, &mut restarts, &mut driver_restarts, &mut given_up);
         }
         if bits & ev::CLIENT_ENDED != 0 {
             break;
@@ -586,7 +641,7 @@ fn restart_files(
                 let _ = delete(st.files_ep);
                 return;
             }
-            // No edge is marked rewirable yet (W2 does).
+            // A rewire is issued by `driver_died`, not here.
             Action::None | Action::Rewire { .. } => return,
         }
     }
@@ -614,16 +669,38 @@ fn drop_probe(probe: &mut Option<u64>) {
     }
 }
 
-/// The driver died: the file service is ended with it, the driver's budget is
-/// destroyed and its function checked, and the policy says what comes next.
-/// The order matters: the driver's budget goes first (windows unmapped, bus
-/// mastering off, tables freed), and only then the file service's, whose session
-/// buffer is mapped in the driver's DMA space. It may block for a long time
-/// (`docs/restart-r5.md`).
+/// Tells the file service its driver was replaced and waits for its answer,
+/// which comes after it joined the new driver, flushed and opened the pool
+/// again. `true` only for `OK`. The service's own work gives up before this
+/// call does (`nacre_files::attach`), so a service that fails says so; a
+/// service that ended, or one that does not answer, is the caller's cascade.
+fn rewire_files(st: &State<'_>, driver_instance: u32) -> bool {
+    let Some(cap) = st.rewire_cap else { return false };
+    if st.files.as_ref().is_none_or(|f| ended(f.domain)) {
+        return false;
+    }
+    // The range the service keeps is a copy that may be read, nothing more.
+    let Ok(range) = derive(st.range, READ, 0) else { return false };
+    let words = [u64::from(st.latch.is_set()), u64::from(driver_instance), 0, 0];
+    let message = Message::new(nacre_files::proto::op::REWIRE, words).with_capabilities(&[range as u16], false);
+    let answer = call(cap, &message, 0, clock().saturating_add(nacre_files::attach::REWIRE_ANSWER_NS));
+    let _ = delete(range);
+    matches!(answer, Ok(a) if a.label == nacre_files::proto::status::OK)
+}
+
+/// The driver died. With the file service rewirable (`files-rewire`, the
+/// default) it is **not** ended: the driver's budget is destroyed (windows
+/// unmapped, bus mastering off, tables freed) while it runs and waits, the
+/// new driver is started, and the service is put on it (`rewire_files`); if
+/// that fails, or is not tried, the cascade is the fallback: the service is
+/// ended and restarted, uncounted. Otherwise, as in R5, the service is ended
+/// first and restarted with the driver. The driver's budget goes before the
+/// service's in every case (`docs/restart-r5.md`). It may block for a long
+/// time (`docs/restart-r5.md`), the rewire for at most
+/// `nacre_files::attach::REWIRE_ANSWER_NS` more.
 fn driver_died(
     st: &mut State<'_>,
     policy: &mut Supervisor<2>,
-    owed: &mut Option<u32>,
     restarts: &mut u32,
     driver_restarts: &mut u32,
     given_up: &mut bool,
@@ -633,40 +710,67 @@ fn driver_died(
     println!("root: the storage driver (instance {}) ended (kind {how})", dead.instance);
     // The sessions of the dead driver went with it.
     st.pending.clear();
+    let mut plan = policy.died(DRIVER, clock());
+    // The file service is to be put on the new driver: it is left running.
+    // One that has ended meanwhile is not rewired (it is its own death, below).
+    let mut rewiring = matches!(plan[FILES], Action::Rewire { .. }) && st.files.as_ref().is_some_and(|f| !ended(f.domain));
     // A capability of the old file service to the driver, kept to see that it
     // answers nothing once the driver is back. It proves that revoking the
-    // instance's node took what hung from it, no more.
-    let mut probe = st.files.as_ref().and_then(|f| derive(f.driver_node, SEND, 0).ok());
+    // instance's node took what hung from it, no more. Only when it is ended.
+    let mut probe = if rewiring { None } else { st.files.as_ref().and_then(|f| derive(f.driver_node, SEND, 0).ok()) };
     // The file service is stopped, not yet destroyed.
-    if let Some(running) = st.files.as_ref() {
+    if !rewiring && let Some(running) = st.files.as_ref() {
         let _ = domain_end(running.domain);
     }
     // Without a function of the supervisor's own (the driver claimed it) the
     // function is spent with the driver: nothing is attached to it again.
     let reaped = reap_driver(dead, st.function);
     let mut function_clean = reaped && st.function.is_some();
-    if let Some(running) = st.files.take() {
+    if !rewiring && let Some(running) = st.files.take() {
         // No release: the driver it would be sent to is gone.
         end_and_reap(running, None, &mut st.pending);
     }
-    let mut plan = policy.died(0, clock());
+    // What the file service is owed when the driver serves again: what the
+    // first plan said of it (a later plan, after a start that failed, finds
+    // it already decided).
+    let mut owed_plan = plan[FILES];
+    if matches!(plan[FILES], Action::Rewire { .. }) && !rewiring {
+        // The file service ended on its own at about the time its driver did:
+        // its own death, counted, not a rewire.
+        println!("root: the file service had ended on its own before the driver; restarting it");
+        if let Some(dead) = st.files.take() {
+            end_and_reap(dead, None, &mut st.pending);
+        }
+        owed_plan = policy.died(FILES, clock())[FILES];
+    }
+    // Starts of this incident that did not serve. The policy's window does not
+    // bound them (`nacre_supervise::MAX_FAILED_STARTS`): a driver that never
+    // serves would be started again for as long as it takes, and the file
+    // service, waiting for it, would outlast its patience.
+    let mut failed_starts = 0u32;
     loop {
-        match plan[0] {
+        if nacre_supervise::starts_exhausted(failed_starts) && matches!(plan[DRIVER], Action::Restart { .. }) {
+            println!("root: the storage driver did not serve in {failed_starts} starts in a row: given up");
+            drop_probe(&mut probe);
+            end_waiting_files(st);
+            give_up_driver(st, given_up, function_clean);
+            return;
+        }
+        match plan[DRIVER] {
             Action::Restart { instance, not_before_ns, .. } if function_clean => {
-                if let Action::Restart { instance: owed_instance, .. } = plan[1] {
-                    *owed = Some(owed_instance);
-                }
                 sleep_until(not_before_ns);
                 st.driver = start_driver(st.boot, st.nvme, st.driver_ep, st.function, Some(st.events), instance, st.latch.is_set(), driver::SERVE);
-                policy.started(0);
+                policy.started(DRIVER);
                 let Some(running) = st.driver.as_ref() else {
                     println!("root: the storage driver did not start (instance {instance})");
-                    plan = policy.died(0, clock());
+                    failed_starts += 1;
+                    plan = policy.died(DRIVER, clock());
                     continue;
                 };
                 let _ = user::domain_notify(running.domain, st.events, ev::DRIVER_ENDED);
                 if !wait_serving(st) {
                     println!("root: the storage driver (instance {instance}) did not serve");
+                    failed_starts += 1;
                     if let Some(running) = st.driver.take() {
                         let _ = domain_end(running.domain);
                         let until = clock().saturating_add(10_000_000_000);
@@ -676,11 +780,11 @@ fn driver_died(
                         // A function whose space did not go is not attached again.
                         function_clean &= reap_driver(running, st.function);
                     }
-                    plan = policy.died(0, clock());
+                    plan = policy.died(DRIVER, clock());
                     continue;
                 }
                 *driver_restarts += 1;
-                policy.ready(0, clock());
+                policy.ready(DRIVER, clock());
                 println!("root: driver restarted (instance {instance})");
                 let before = st.latch.is_set();
                 // No answer counts as a refusal: read-only for the rest of the boot.
@@ -705,8 +809,43 @@ fn driver_died(
                 if let Some(probe) = probe.take() {
                     stale_check(probe);
                 }
-                if let Some(instance) = owed.take() {
-                    let action = Action::Restart { instance, not_before_ns: clock(), counted: false };
+                // The file service, left running, is put on the new driver. A
+                // service that is not there (it ended while the driver was
+                // restarted) is its own death; a refusal, a failure and a
+                // timeout are the cascade, the next instance, uncounted.
+                if rewiring {
+                    rewiring = false;
+                    if !matches!(owed_plan, Action::Rewire { .. }) {
+                        // The plan changed under it: the cascade, then.
+                        end_waiting_files(st);
+                    } else if st.files.as_ref().is_none_or(|f| ended(f.domain)) {
+                        // It ended while it waited for this driver (it gave up
+                        // waiting, or it failed): the rewire did not happen, it
+                        // is not a death of its own. A service that gives up
+                        // waiting is a failed rewire; the cascade's restart, uncounted.
+                        println!("root: the file service ended while it waited for the new driver; restarting it, as the cascade does");
+                        if let Some(dead) = st.files.take() {
+                            reap_files_instance(dead, Some(st.driver_ep), &mut st.pending);
+                        }
+                        let action = policy.rewire_failed(FILES, clock())[FILES];
+                        restart_files(st, policy, action, Cause::Driver, restarts, given_up);
+                        return;
+                    }
+                    if st.rewire == Rewire::On && rewire_files(st, instance) {
+                        policy.rewired(FILES);
+                        println!("root: files rewired (driver instance {instance})");
+                        return;
+                    }
+                    println!("root: the file service did not take the new driver; ending it, as the cascade does");
+                    if let Some(running) = st.files.take() {
+                        end_and_reap(running, Some(st.driver_ep), &mut st.pending);
+                    }
+                    let action = policy.rewire_failed(FILES, clock())[FILES];
+                    restart_files(st, policy, action, Cause::Driver, restarts, given_up);
+                    return;
+                }
+                if let Action::Restart { instance, counted, .. } = owed_plan {
+                    let action = Action::Restart { instance, not_before_ns: clock(), counted };
                     restart_files(st, policy, action, Cause::Driver, restarts, given_up);
                 }
                 return;
@@ -714,12 +853,14 @@ fn driver_died(
             Action::Restart { .. } => {
                 println!("root: the driver's DMA space did not go, or there is no function of ours: the function is not attached again this boot");
                 drop_probe(&mut probe);
+                end_waiting_files(st);
                 give_up_driver(st, given_up, false);
                 return;
             }
             Action::GiveUp(why) => {
                 println!("root: the storage driver given up after {driver_restarts} restarts ({why:?})");
                 drop_probe(&mut probe);
+                end_waiting_files(st);
                 give_up_driver(st, given_up, function_clean);
                 return;
             }
@@ -728,6 +869,15 @@ fn driver_died(
                 return;
             }
         }
+    }
+}
+
+/// The file service that was left running for a rewire that will not come
+/// (the pair is given up): it is ended, with no driver to release anything
+/// at, before its clients' endpoint is closed.
+fn end_waiting_files(st: &mut State<'_>) {
+    if let Some(running) = st.files.take() {
+        end_and_reap(running, None, &mut st.pending);
     }
 }
 

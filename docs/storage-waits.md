@@ -74,3 +74,11 @@ bounded as above; a parked client must outwait both: its deadline is at
 least `STORE_CALL_WAIT_NS`, far above 20 ms plus one checkpoint, but a
 client that gives a `files` call a shorter deadline may time out before the
 group's checkpoint and then find its commit durable.
+
+## Rewire waits (`docs/restart-w2.md`)
+
+| Wait | Value | Why |
+|---|---|---|
+| `files` detached, for root's `REWIRE` (`attach::DETACH_PATIENCE_NS`) | 950 s | Above the root task's worst restart of a driver: `ROOT_DRIVER_ATTEMPTS` (= `MAX_FAILED_STARTS`, 5: root gives the pair up after five starts in a row that did not serve, which the policy's window would not) × `ROOT_DRIVER_ATTEMPT_NS` (160 s: 10 s backoff + 120 s `DRIVER_PATIENCE` + 10 s end + 20 s reap) + two driver calls of `DRIVER_CALL_WAIT_NS` (45 s each) + 60 s margin. Root asserts the pieces at build time. |
+| Root's wait for `REWIRE` (`REWIRE_ANSWER_NS`) | 120 s | Above `files`' own work |
+| `files`' work in `REWIRE` (`REWIRE_WORK_NS`) | 100 s | Every call it makes gives up at this moment, so that a failing `files` answers before root gives up on it |

@@ -3,7 +3,9 @@
 //! Slot 0 is the storage manager, badged for the EFI partition. Slot 1 is the
 //! block driver. Slot 2 is signalled once the range capability is here. Slot 3
 //! is waited on until the root task has ended the storage manager. The driver
-//! then has to enforce the range itself.
+//! then has to enforce the range itself. Slot 4 is the driver again, under
+//! another badge, for a second session at once; slot 5 is the storage manager
+//! badged for the data partition, for a second range.
 
 #![no_std]
 #![no_main]
@@ -18,7 +20,11 @@ const STORE: u64 = 0;
 const DRIVER: u64 = 1;
 const READY: u64 = 2;
 const GO: u64 = 3;
+const SECOND: u64 = 4;
+const DATA: u64 = 5;
 const AT: usize = 0x4000_b000_0000;
+/// The second session's buffer.
+const AT_SECOND: usize = AT + 0x20_0000;
 /// Longer than any wait the driver makes in one call, a shutdown's flush and
 /// drive wait included.
 const PATIENCE_NS: u64 = nacre_blk::DRIVER_CALL_WAIT_NS;
@@ -30,17 +36,31 @@ fn main(argument: usize) {
     user::slots::reserve(DRIVER);
     user::slots::reserve(READY);
     user::slots::reserve(GO);
-    if let Err(what) = run(argument == 1) {
+    user::slots::reserve(SECOND);
+    user::slots::reserve(DATA);
+    if let Err(what) = run(argument & 1 == 1, argument & 2 != 0) {
         println!("bound: WRONG, {what}");
     }
 }
 
-fn run(probe: bool) -> Result<(), &'static str> {
+/// `probe`: the NVMe build, whose writes are probed too. `expect_data`: the root
+/// task took a range of the data partition, so this run has one too.
+fn run(probe: bool, expect_data: bool) -> Result<(), &'static str> {
     let handed = call(STORE, &Message::new(op::HANDOFF, [0; 4]), 1, deadline()).map_err(|_| "handoff failed")?;
     if handed.label != answer::OK || handed.slots[0] == NO_SLOT {
         return Err("the storage manager gave no range");
     }
-    let range = u64::from(handed.slots[0]);
+    // Only reads are made through the ranges this program holds: a copy of each
+    // that cannot be written is all it keeps, whatever the storage manager gave.
+    let range = read_only(u64::from(handed.slots[0]))?;
+    // The data partition's range too, if the disk has one.
+    let data = match call(DATA, &Message::new(op::HANDOFF, [0; 4]), 1, deadline()) {
+        Ok(a) if a.label == answer::OK && a.slots[0] != NO_SLOT => Some(read_only(u64::from(a.slots[0]))?),
+        _ => None,
+    };
+    if expect_data && data.is_none() {
+        return Err("the storage manager gave no range of the data partition, and the root task has one");
+    }
     signal(READY).map_err(|_| "could not say the range is here")?;
     wait_until(GO, 0, deadline()).map_err(|_| "the storage manager was not ended")?;
 
@@ -70,9 +90,133 @@ fn run(probe: bool) -> Result<(), &'static str> {
     println!(
         "bound: read the EFI boot sector after store was gone; a block past the partition was refused, and so was a range from elsewhere"
     );
+    two_sessions(range, data)?;
     if probe {
         refused_writes(range)?;
     }
+    Ok(())
+}
+
+/// A range over the same blocks as the one in `slot` that takes no writes; the
+/// one in `slot` is deleted.
+fn read_only(slot: u64) -> Result<u64, &'static str> {
+    let info = range_info(slot).map_err(|_| "could not look at a range")?;
+    let narrow = user::range_derive(slot, info.start, info.blocks, 0).map_err(|_| "could not derive a read-only range")?;
+    let _ = user::delete(slot);
+    match range_info(narrow) {
+        Ok(now) if !now.write && now.start == info.start && now.blocks == info.blocks => Ok(narrow),
+        _ => Err("the read-only range is not read-only"),
+    }
+}
+
+/// A call of the second session's badge, with the range presented if any.
+fn call_second(range: Option<u64>, label: u32, words: [u64; 4]) -> Result<u32, &'static str> {
+    let mut message = Message::new(label, words);
+    if let Some(range) = range {
+        message = message.with_capabilities(&[range as u16], false);
+    }
+    call(SECOND, &message, 0, deadline()).map(|a| a.label).map_err(|_| "virtio-blk call failed")
+}
+
+/// The first bytes of the page mapped at `at`, as the device last left them.
+fn prefix(at: usize) -> [u8; 32] {
+    core::sync::atomic::fence(core::sync::atomic::Ordering::Acquire);
+    let mut bytes = [0u8; 32];
+    for (i, byte) in bytes.iter_mut().enumerate() {
+        // SAFETY: `at` is a page this program mapped for a session's buffer.
+        *byte = unsafe { ((at + i) as *const u8).read_volatile() };
+    }
+    bytes
+}
+
+/// Fills the first bytes of the page at `at` with `value`.
+fn mark(at: usize, value: u8) {
+    for i in 0..32 {
+        // SAFETY: `at` is a page this program mapped for a session's buffer, and
+        // no call of the driver is in flight.
+        unsafe { ((at + i) as *mut u8).write_volatile(value) };
+    }
+    core::sync::atomic::fence(core::sync::atomic::Ordering::Release);
+}
+
+/// Two sessions at once, under two badges: each has its own buffer and its own
+/// narrowed range, and the other's reads and `DERIVE` change neither
+/// (`docs/design-storage-perf.md` S2). The first session is the one `run`
+/// opened, on the page at `AT`; `range` is the EFI partition's, `data` the data
+/// partition's, when the disk has one.
+fn two_sessions(range: u64, data: Option<u64>) -> Result<(), &'static str> {
+    let buffer = allocate(1).map_err(|_| "could not allocate the second buffer")?;
+    map(buffer, AT_SECOND).map_err(|_| "could not map the second buffer")?;
+    let open = Message::new(op::OPEN, [1, 0, 0, 0]).with_capabilities(&[buffer as u16], false);
+    if call(SECOND, &open, 0, deadline()).map_err(|_| "second open failed")?.label != answer::OK {
+        return Err("a second session was not opened beside the first");
+    }
+    let esp = range_info(range).map_err(|_| "could not look at the range")?;
+    // The two buffers, each marked, then filled by its own session's read
+    // alone. (The two partitions' first blocks may well be alike, so the marks
+    // are what tell whose read reached which page.)
+    if let Some(data) = data {
+        mark(AT, 0xaa);
+        mark(AT_SECOND, 0x55);
+        call_at(range, 0)?;
+        let first = prefix(AT);
+        if first == [0xaa; 32] || prefix(AT_SECOND) != [0x55; 32] {
+            return Err("the first session's read did not land in its own buffer alone");
+        }
+        let message = Message::new(op::READ, [0, 1, 0, 0]).with_capabilities(&[data as u16], false);
+        if call(SECOND, &message, 0, deadline()).map_err(|_| "second read failed")?.label != answer::OK {
+            return Err("the second session could not read its range");
+        }
+        if prefix(AT_SECOND) == [0x55; 32] || prefix(AT) != first {
+            return Err("the second session's read did not land in its own buffer alone");
+        }
+        println!("bound: two sessions at once, neither saw the other's buffer");
+        // The data partition's range it holds takes no writes: a write through
+        // it is refused, and the pool's first block is as it was.
+        let write = Message::new(op::WRITE, [0, 1, 0, 0]).with_capabilities(&[data as u16], false);
+        if call(SECOND, &write, 0, deadline()).map_err(|_| "second write failed")?.label != answer::READ_ONLY {
+            return Err("a write through the data partition's read-only range was not refused");
+        }
+        println!("bound: the ranges it holds are read-only: a write through the data partition's was refused");
+    }
+    // Each narrows its own range: the first to the EFI partition's first block
+    // (absolute), the second not at all. The first then reads only there, the
+    // second still reads the whole disk.
+    let derive_first = Message::new(op::DERIVE, [esp.start, 1, 0, 0]);
+    if call(DRIVER, &derive_first, 0, deadline()).map_err(|_| "derive failed")?.label != answer::OK {
+        return Err("a session could not narrow its own range");
+    }
+    let read = |session: u64, block: u64| -> Result<u32, &'static str> {
+        call(session, &Message::new(op::READ, [block, 1, 0, 0]), 0, deadline()).map(|a| a.label).map_err(|_| "read failed")
+    };
+    if read(DRIVER, esp.start)? != answer::OK {
+        return Err("a session could not read what it narrowed to");
+    }
+    if read(DRIVER, 0)? != answer::INVALID {
+        return Err("a session read outside the range it narrowed to");
+    }
+    if read(SECOND, 0)? != answer::OK || read(SECOND, esp.start)? != answer::OK {
+        return Err("the other session's range was narrowed by the first's");
+    }
+    // The second narrows to block 0 alone; the first's range does not move.
+    if call_second(None, op::DERIVE, [0, 1, 0, 0])? != answer::OK {
+        return Err("the second session could not narrow its own range");
+    }
+    if read(SECOND, esp.start)? != answer::INVALID || read(DRIVER, esp.start)? != answer::OK {
+        return Err("a session's narrowed range reached the other's");
+    }
+    println!("bound: two sessions at once, neither saw the other's narrowed range");
+    // An open that claims more pages than its object has is refused, and the
+    // driver (which would otherwise send a device past the window) serves on.
+    let small = allocate(1).map_err(|_| "could not allocate a small buffer")?;
+    let short = Message::new(op::OPEN, [2, 0, 0, 0]).with_capabilities(&[small as u16], false);
+    if call(SECOND, &short, 0, deadline()).map_err(|_| "short open failed")?.label != answer::INVALID {
+        return Err("an open of a buffer smaller than it claimed was not refused");
+    }
+    if read(SECOND, 0)? != answer::INVALID || read(DRIVER, esp.start)? != answer::OK {
+        return Err("the driver did not go on after a short open");
+    }
+    println!("bound: an open of a buffer smaller than it claimed was refused, and the driver served on");
     Ok(())
 }
 

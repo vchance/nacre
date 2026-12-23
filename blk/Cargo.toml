@@ -10,3 +10,6 @@ nacre-virtio = { path = "../virtio" }
 
 [lib]
 bench = false
+
+[dev-dependencies]
+proptest = "1"

@@ -64,6 +64,13 @@ pub trait BlockDevice {
     fn write(&mut self, block: u64, data: &[u8], fua: bool) -> Result<(), DeviceError>;
     /// Makes every write that has returned durable.
     fn flush(&mut self) -> Result<(), DeviceError>;
+    /// The device's driver is gone and may be replaced (`docs/restart-w2.md`):
+    /// a failure of the pool that follows is not the pool's own, and the
+    /// service waits for a new device instead of opening the pool again on this
+    /// one. Never for a medium error or a device that retired itself.
+    fn lost(&self) -> bool {
+        false
+    }
 }
 
 impl<D: BlockDevice + ?Sized> BlockDevice for &mut D {
@@ -78,6 +85,9 @@ impl<D: BlockDevice + ?Sized> BlockDevice for &mut D {
     }
     fn flush(&mut self) -> Result<(), DeviceError> {
         (**self).flush()
+    }
+    fn lost(&self) -> bool {
+        (**self).lost()
     }
 }
 

@@ -21,7 +21,7 @@ mod virtio;
 
 pub use admit::{decide, features_of, BeforeClaim, Mark, Negotiated, Offer, Refuse};
 pub use call::{
-    admit, inside, info_record, info_words, reply_of, Action, Limits, DRIVER_CALL_WAIT_NS, ESP_CALL_WAIT_NS, NVME_SHUTDOWN_PATIENCE_NS, SESSION_PAGES, NVME_TRANSFER_BUDGET_NS, NVME_COMMAND_PATIENCE_NS, NVME_FLUSH_PATIENCE_NS, STORE_CALL_WAIT_NS, VIRTIO_PATIENCE_NS, INFO_BYTES, answer, info_flag, op, client_badge, retires_device, Fault, session_allows, open_allowed, release_ends, range_allowed, badge_allows, uses_session, CLIENT_BADGE, SHUTDOWN_BADGE, RANGE_BADGE,
+    admit, inside, info_record, info_words, reply_of, Action, Limits, DRIVER_CALL_WAIT_NS, ESP_CALL_WAIT_NS, NVME_SHUTDOWN_PATIENCE_NS, SESSION_PAGES, NVME_TRANSFER_BUDGET_NS, NVME_COMMAND_PATIENCE_NS, NVME_FLUSH_PATIENCE_NS, STORE_CALL_WAIT_NS, VIRTIO_PATIENCE_NS, INFO_BYTES, answer, info_flag, op, client_badge, instance_lost, Ended, retires_device, Fault, FIRST_FILES_BADGE, FIRST_START_BADGES, PROBE_BADGE, MAX_SESSIONS, STRIDE, window_offset, supervisor_only, Sessions, session_of, open_place, range_allowed, badge_allows, uses_session, CLIENT_BADGE, SHUTDOWN_BADGE, RANGE_BADGE,
 };
 pub use regs::{
     bring_up, fail, max_queue, notify_off, offered_features, queue_vector, reset_first, Bar, Queue, Regs,

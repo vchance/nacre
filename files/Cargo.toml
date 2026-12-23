@@ -13,3 +13,4 @@ nacre-fs = { path = "../fs", default-features = false }
 
 [dev-dependencies]
 nacre-fs = { path = "../fs" }
+proptest = "1"
