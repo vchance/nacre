@@ -169,3 +169,26 @@ and a `RELEASE` (45 s). While it runs nothing else in the loop is served. Once
 net supervision (N6, `netsup.rs`) shares a loop with this, an event of the other
 service waits that long; the two need either separate waiters or this to become
 a state machine. Not done here.
+
+## Kills aimed at a request in flight (flake fix)
+
+The matrix line `x86-virtio-blk-restart` required that at least one end of the
+driver in a sweep land between a `drv: begin` and its `drv: done`. The kill
+time was a delay drawn from the seed, so whether it hit a request depended on
+the speed of the host; on a slow CI runner it failed after the extra seeds too
+(605 s).
+
+Now the kill is aimed. A traced driver (boot options file present) is given a
+second signal, slot 4, bit `DRIVER_INFLIGHT`. Every 8th traced write or flush
+signals it, then holds for 40 ms: before it asks the device (even rounds) or
+after the device answered and before `drv: done` (odd rounds). On a kill
+request the root task (driver target only) waits for that bit and ends the
+driver at once, so the end lands in the held request. The bit left from before
+is not taken: the root's event wait has cleared it. If no request comes in 1 s
+(the last kill of a run, when the client has nothing more to ask) the driver is
+ended anyway and the root prints `(no request in flight)`. The matrix needs at
+least one end in flight per boot, which no longer depends on timing; usually 2
+of 3 kills are in flight, the last one is not. The extra-seed retries are gone,
+so the line costs its four boots and no more. The file-service kill target is
+unchanged (it keeps the seeded delay). `x86-nvme-restart` uses the same
+driver code and the same check.

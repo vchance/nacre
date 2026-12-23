@@ -39,6 +39,8 @@ const CLIENTS: u64 = 1;
 const FUNCTION: u64 = 2;
 /// Signalled once the driver serves, when the supervisor gave a signal.
 const SERVING: u64 = 3;
+/// The signal that says a traced request is in flight (`blockserve::set_inflight`).
+const INFLIGHT: u64 = 4;
 /// BAR0, at most 64 MiB.
 const BAR_AT: usize = 0x4000_5000_0000;
 const BAR_MOST: usize = 64 << 20;
@@ -80,6 +82,10 @@ fn main(argument: usize) {
     if asked.function_given {
         slots::reserve(FUNCTION);
         slots::reserve(SERVING);
+        if asked.trace {
+            slots::reserve(INFLIGHT);
+            user::blockserve::set_inflight(INFLIGHT);
+        }
     }
     if asked.mode == REPORT as u64 {
         read_only_report();

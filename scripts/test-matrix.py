@@ -2375,18 +2375,6 @@ def run_restart(machine, name, log, timeout):
         driver_mid += driver_kills_mid_request(text)
         if found:
             break
-    # A kill lands in the middle of a request only now and then: more seeds, a
-    # few, until one does.
-    for extra in range(3):
-        if not machine.get("driver") or problems or driver_mid:
-            break
-        seed = (machine["seed"] + 100 + extra) & 0xffff_ffff
-        text, found = run_restart_once(machine, name, log, timeout, seed)
-        texts.append(text)
-        problems += [f"seed {seed}: {p}" for p in found]
-        driver_mid += driver_kills_mid_request(text)
-    if machine.get("driver") and not problems and driver_mid == 0:
-        problems.append("no end of the driver of the sweep landed in the middle of a write or flush")
     if machine.get("driver") and not problems:
         # A client that keeps its session capability of the file service
         # across a restart of the driver, and calls through it.
@@ -2431,6 +2419,11 @@ def run_restart_once(machine, name, log, timeout, seed):
         problems.append(f"the root task ended {what} {ended} times, wanted {kills}")
     if driver:
         problems += check_driver_restarts(text, kills, nvme, stale)
+        # The root task ends the driver when it says a request is in flight
+        # (a held one), so these land in the middle of a write or flush by
+        # construction; at least one must have, whatever the host's speed.
+        if not stale and driver_kills_mid_request(text) < 1:
+            problems.append("no end of the driver landed in the middle of a write or flush")
     problems += [f"missing 'root: files restarted (instance {k}'" for k in range(2, kills + 2)
                  if f"root: files restarted (instance {k}," not in text]
     if "root: the file service was restarted" not in text or f"restarted {kills} times" not in text:
