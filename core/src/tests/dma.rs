@@ -1033,6 +1033,69 @@ fn a_trusted_function_another_domain_holds_is_left_mastering() {
     assert!(fake_dma::with(|iommu| iommu.mastering.contains(&TRUSTED)));
 }
 
+/// A holder in a budget marked dying whose `DESTROY` was dropped (nothing
+/// will end it) is a live holder: it keeps its device.
+#[test]
+fn a_holder_in_a_budget_whose_destroy_was_abandoned_keeps_its_device() {
+    use fake_dma::Step;
+    let mut d = driven(&[EDU]);
+    let slot = d.w.rig.ok(d.q, call::SPLIT, [B, 100, 0, 0])[1];
+    let nested = d.w.rig.object_in(d.q, slot).unwrap();
+    let x = d.w.rig.spawn(&[], nested);
+    let (from, to) = (d.w.rig.domain(d.q), d.w.rig.domain(x));
+    d.w.rig.scheduler.give(from, d.spaces[0], to, rights::CONTROL);
+    d.w.rig.scheduler.give(from, d.functions[0], to, rights::CONTROL);
+    // Marked, with no thread doing the `DESTROY`.
+    {
+        let global = d.w.rig.scheduler.global();
+        let Some(crate::object::Object::Budget { dying, .. }) = global.objects.get(nested) else { panic!() };
+        dying.store(true, std::sync::atomic::Ordering::Release);
+    }
+    let order = d.end(End::Exit);
+    assert!(order.contains(&Step::Runnable));
+    assert!(!order.iter().any(|s| matches!(s, Step::Detached(_))), "{order:?}");
+    assert!(fake_dma::with(|iommu| iommu.mastering.contains(&EDU)));
+    d.gone();
+    d.w.rig.check();
+}
+
+/// A holder a `DESTROY` has doomed and not yet ended cannot attach the device
+/// again once the driver's end has blocked it.
+#[test]
+fn a_doomed_holder_cannot_attach_the_device_again() {
+    use fake_dma::Step;
+    let mut d = driven(&[EDU]);
+    let paying = d.w.rig.object_in(d.w.p, d.sub).unwrap();
+    let x = d.w.rig.spawn(&[], paying);
+    let (from, to) = (d.w.rig.domain(d.q), d.w.rig.domain(x));
+    let space = d.w.rig.scheduler.give(from, d.spaces[0], to, rights::CONTROL);
+    let function = d.w.rig.scheduler.give(from, d.functions[0], to, rights::CONTROL);
+    fake_dma::with(|iommu| iommu.order.clear());
+    // The first step of the `DESTROY` ends the driver, the next ones X.
+    d.w.rig.paused = true;
+    let outcome = d.w.rig.call(d.w.p, call::DESTROY, [d.sub, 0, 0, 0]);
+    assert_eq!(outcome, Outcome::Blocked);
+    let order = fake_dma::with(|iommu| iommu.order.clone());
+    assert_eq!(order.first(), Some(&Step::Detached(EDU)), "{order:?}");
+    assert!(d.w.rig.alive(x), "X is doomed and still there");
+    d.gone();
+    assert_eq!(d.w.rig.call(x, call::DMA_ATTACH, [space, function, 0, 0]), failed(status::GONE));
+    assert_eq!(d.w.rig.call(x, call::DMA_MAP, [space, 0, 0x9000, WRITE]), failed(status::GONE));
+    assert!(!fake_dma::with(|iommu| iommu.mastering.contains(&EDU)));
+}
+
+/// Two `DELETE`s abandoned half way, of the last capability to a space and of
+/// the last to its function, leave both in their tables, being deleted, with
+/// the device attached: not what a domain's end leaves, and not an error.
+#[test]
+fn abandoned_deletes_of_a_space_and_its_function_are_not_a_violation() {
+    let mut d = driven(&[EDU]);
+    let q = d.w.rig.domain(d.q);
+    d.w.rig.scheduler.abandon_delete(q, d.spaces[0] as usize);
+    d.w.rig.scheduler.abandon_delete(q, d.functions[0] as usize);
+    d.w.rig.check();
+}
+
 #[test]
 fn a_space_held_twice_goes_with_its_last_capability() {
     let mut w = world();

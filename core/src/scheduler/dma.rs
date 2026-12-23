@@ -238,9 +238,20 @@ impl<H: Host> Locked<'_, '_, H> {
         self.release(budget);
     }
 
+    /// `GONE` if domain `d` is ending or its budget is being destroyed.
+    fn refuse_going(&self, d: usize) -> Result<(), u64> {
+        if self.g.domains[d].as_ref().is_some_and(|domain| domain.ending) {
+            return Err(status::GONE);
+        }
+        self.refuse_dying(d)
+    }
+
     /// `DMA_ATTACH`: the function may reach the space's windows, and nothing
     /// else, from now on.
     pub(super) fn dma_attach(&mut self, d: usize, space: u64, device: u64) -> Reply {
+        // A domain that is going must not give a device that was just
+        // blocked for its end a way to master the bus again.
+        self.refuse_going(d)?;
         let space = self.space_named(d, space)?;
         let (slot, held) = self.function_named(d, device)?;
         if held.quality & quality::CONFINED == 0 {
@@ -264,6 +275,7 @@ impl<H: Host> Locked<'_, '_, H> {
     /// device address `address`, which the device may read, and write if
     /// `access` says so and the capability allows it.
     pub(super) fn dma_map(&mut self, d: usize, space: u64, memory: u64, address: u64, access: u64) -> Reply {
+        self.refuse_going(d)?;
         let slot = self.space_named(d, space)?;
         let write = match access {
             dma::access::READ => false,
@@ -387,7 +399,11 @@ impl<H: Host> Locked<'_, '_, H> {
     }
 
     /// The space the capability in `slot` of domain `d` is the last usable
-    /// one to, if it is not yet as empty as it was made.
+    /// one to, if it is not yet as empty as it was made. "Usable" is as
+    /// `held_elsewhere` counts it, so a doomed holder counts here: this is
+    /// where a capability's own deletion empties its space, one that stays
+    /// until that holder's own end empties it. It differs on purpose from
+    /// `detach_ending`, which does not wait for holders about to go.
     fn last_to_space(&self, d: usize, slot: usize) -> Option<usize> {
         let capability = self.tables[d].peek(slot)?;
         if capability.kind != Kind::Dma {
@@ -456,14 +472,43 @@ impl<H: Host> Locked<'_, '_, H> {
     /// steps that free the domain.
     pub(super) fn detach_ending(&mut self, d: usize) {
         let ours = |c: &crate::cap::Capability| matches!(c.kind, Kind::Dma | Kind::Function);
+        // The objects the domain holds, each once, and how many capabilities
+        // to it domains that a running `DESTROY` has doomed hold.
+        let mut tally: [Option<(ObjectId, u32)>; cap::SLOTS] = [None; cap::SLOTS];
+        let mut count = 0;
         for slot in 0..cap::SLOTS {
-            if self.tables[d].peek(slot).is_some_and(|c| ours(&c)) {
+            if let Some(c) = self.tables[d].peek(slot).filter(|c| ours(c)) {
                 self.set_deleting(d, slot);
+                if !tally[..count].iter().flatten().any(|&(o, _)| o == c.object) {
+                    tally[count] = Some((c.object, 0));
+                    count += 1;
+                }
+            }
+        }
+        let doomed = self.doomed_domains();
+        for e in (0..super::MAX_DOMAINS).filter(|&e| e != d && doomed[e]) {
+            for slot in 0..cap::SLOTS {
+                let Ok(c) = self.tables[e].get(slot as u64) else { continue };
+                if !ours(&c) {
+                    continue;
+                }
+                if let Some((_, n)) = tally[..count].iter_mut().flatten().find(|(o, _)| *o == c.object) {
+                    *n += 1;
+                }
             }
         }
         for slot in 0..cap::SLOTS {
             let Some(capability) = self.tables[d].peek(slot) else { continue };
-            if !ours(&capability) || self.survives(d, capability.object) {
+            if !ours(&capability) {
+                continue;
+            }
+            let doomed_holders = tally[..count]
+                .iter()
+                .flatten()
+                .find(|(o, _)| *o == capability.object)
+                .map_or(0, |&(_, n)| n);
+            // Something else that can be used holds it, and is not about to go.
+            if self.g.objects.held(capability.object).0 > doomed_holders {
                 continue;
             }
             match capability.kind {
@@ -491,28 +536,32 @@ impl<H: Host> Locked<'_, '_, H> {
         }
     }
 
-    /// Whether a capability to `object` that can be used stays, once domain
-    /// `d`'s are gone: one in a domain that is not ending and whose budget is
-    /// not being destroyed. Capabilities of domains that are ending are not
-    /// counted already; those of domains a `DESTROY` has doomed but not yet
-    /// ended are, and are not what keeps `object` in use: that domain's end
-    /// is steps away, with the lock let go between them, and clients woken
-    /// by the end of `d` must not wait for it. At most `MAX_DOMAINS` times
-    /// `SLOTS` capabilities looked at.
-    fn survives(&self, d: usize, object: ObjectId) -> bool {
-        let mut doomed = 0;
-        for e in (0..super::MAX_DOMAINS).filter(|&e| e != d) {
-            let Some(domain) = self.g.domains[e].as_ref() else { continue };
-            if domain.ending || !self.g.objects.doomed(domain.budget) {
-                continue;
-            }
-            for slot in 0..cap::SLOTS {
-                if self.tables[e].get(slot as u64).is_ok_and(|c| c.object == object) {
-                    doomed += 1;
-                }
+    /// The domains, not yet ending, that a `DESTROY` in progress will end: a
+    /// thread that is alive has `Work::Destroy(root)` and the domain's budget
+    /// is `root` or below it. A budget marked dying whose `DESTROY` was
+    /// abandoned (its thread stopped or faulted) has no such thread, and what
+    /// is in it is not doomed: nothing will end it. At most `MAX_THREADS`
+    /// roots, then for each domain at most `MAX_DEPTH` ancestors looked up
+    /// among them.
+    fn doomed_domains(&self) -> [bool; super::MAX_DOMAINS] {
+        let mut roots: [Option<ObjectId>; super::MAX_THREADS] = [None; super::MAX_THREADS];
+        let mut n = 0;
+        for t in 0..super::MAX_THREADS {
+            let thread = self.s.thread(t);
+            if let (true, Some(Work::Destroy(root))) = (thread.alive, thread.work) {
+                roots[n] = Some(root);
+                n += 1;
             }
         }
-        self.g.objects.held(object).0 > doomed
+        let mut doomed = [false; super::MAX_DOMAINS];
+        if n == 0 {
+            return doomed;
+        }
+        for (e, mark) in doomed.iter_mut().enumerate() {
+            let Some(domain) = self.g.domains[e].as_ref().filter(|d| !d.ending) else { continue };
+            *mark = roots[..n].iter().flatten().any(|&root| self.g.objects.within(domain.budget, root));
+        }
+        doomed
     }
 
     /// One step of emptying the space in `slot`: a window, or its device, or
@@ -586,9 +635,15 @@ impl<H: Host> Locked<'_, '_, H> {
                 let Some(address) = space.as_ref().and_then(|space| space.device) else { continue };
                 let function = self.g.dma.held.iter().position(|h| h.is_some_and(|h| h.address == address));
                 let held = (0..super::MAX_DOMAINS).any(|e| {
+                    // A capability being deleted by a step that was
+                    // abandoned (its thread stopped) stays in its table, and
+                    // keeps the device: only a domain that is ending has
+                    // nothing left that counts.
+                    let ending = self.g.domains[e].as_ref().is_some_and(|domain| domain.ending);
                     self.g.domains[e].is_some()
                         && (0..cap::SLOTS).any(|k| {
-                            self.tables[e].get(k as u64).is_ok_and(|c| {
+                            let c = if ending { self.tables[e].get(k as u64).ok() } else { self.tables[e].peek(k) };
+                            c.is_some_and(|c| {
                                 (c.kind == Kind::Dma && usize::from(c.slot) == slot)
                                     || (c.kind == Kind::Function && Some(usize::from(c.slot)) == function)
                             })

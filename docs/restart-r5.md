@@ -187,14 +187,20 @@ that only that domain could use is blocked and its in-flight DMA drained. Host
 test `a_clients_gone_is_never_before_the_drivers_device_is_blocked` (an ordering
 log in the fake IOMMU, `fake_dma::Step`) and two more.
 
-Holders that are themselves ending or doomed (a `DESTROY` of a budget ends one
-domain a step, letting go of the lock between) do not count as "still held": the
+Holders that are themselves ending or doomed (a `DESTROY` of a budget that a
+thread is still doing ends one domain a step, letting go of the lock between;
+a budget marked dying whose `DESTROY` was dropped has no such thread, and what
+is in it is live) do not count as "still held": the
 driver's end blocks the device without waiting for theirs (`survives`; tests
 `a_co_doomed_holder_does_not_keep_the_device_open_past_the_clients_wake`, on the
 driver's budget and on one below it). A trusted function, which no IOMMU stands
 in front of, is told to stop mastering the bus (`DmaHost::pci_quiesce`, the
 command register) in the same place; nothing it has already asked for is drained,
 as nothing could be.
+
+A domain that is ending, or whose budget is dying, can neither `DMA_ATTACH` nor
+`DMA_MAP` (`GONE`), so a doomed holder cannot attach a blocked device again
+before its own end (test `a_doomed_holder_cannot_attach_the_device_again`).
 
 Not guaranteed, by design: a space or function a *live* domain still holds a
 capability to keeps its device attached (that holder may use it), and the
