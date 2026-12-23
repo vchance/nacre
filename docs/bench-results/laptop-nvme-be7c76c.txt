@@ -1,0 +1,38 @@
+nacre storage bench report, revision be7c76c
+the bench wrote to the drive only inside the gate's window below; this report is written to the USB stick the kernel was loaded from, and nowhere else.
+
+== the gate ==
+nvme: nacre-gate: serial=916FC030FDS3 nsid=1 block=512 first=1955739648 count=41943040;
+nvme: partition table: both GPTs agree, and the one Nacre partition is the window
+
+== the verdicts ==
+run: complete (the client reached 'bench: done')
+pool opened again: holds what the bench wrote
+
+== lines that say something went wrong, or how the drive was left ==
+nvme: shut down: flushed, and the drive reports shutdown complete: safe to power off
+
+== the figures (microseconds of the kernel's clock) ==
+files: timing: open: opened an existing pool in 17057 us (no format)
+bench: storage bench: 2048 KiB written and read back at each request size, 64 durable commits
+bench: the figures are this machine's; under QEMU they are emulation, not a drive's
+files: timing: window: reads 16 (4096 blocks, 6021 us), writes 30 (4448 blocks, 13557 us), flushes 4 (3818 us)
+files: timing: durable requests 1: median 11073 us, p90 11073 us, max 11073 us (the service's own time, not the wait before it)
+bench: write 4096 B per request: 2048 KiB in 38282 us, 521 requests, 53496 KiB/s
+bench: read 4096 B per request: 2048 KiB in 23324 us, 512 requests, 87804 KiB/s
+files: timing: window: reads 16 (4096 blocks, 6639 us), writes 23 (4272 blocks, 13190 us), flushes 2 (2379 us)
+files: timing: durable requests 1: median 23387 us, p90 23387 us, max 23387 us (the service's own time, not the wait before it)
+bench: write 16384 B per request: 2048 KiB in 29083 us, 137 requests, 70416 KiB/s
+bench: read 16384 B per request: 2048 KiB in 19239 us, 128 requests, 106450 KiB/s
+files: timing: window: reads 16 (4096 blocks, 3116 us), writes 23 (4272 blocks, 13213 us), flushes 2 (1296 us)
+files: timing: durable requests 1: median 22289 us, p90 22289 us, max 22289 us (the service's own time, not the wait before it)
+bench: write 65536 B per request: 2048 KiB in 26358 us, 41 requests, 77698 KiB/s
+bench: read 65536 B per request: 2048 KiB in 14365 us, 32 requests, 142567 KiB/s
+files: timing: window: reads 0 (0 blocks, 0 us), writes 458 (11536 blocks, 32998 us), flushes 130 (108920 us)
+files: timing: durable requests 65: median 2251 us, p90 3449 us, max 12101 us (the service's own time, not the wait before it)
+bench: durable commit latency over 64 commits: median 20009 us, p90 21054 us, max 22522 us (includes the service's 20 ms gap)
+bench: done
+files: timing: open: opened an existing pool in 18417 us (no format)
+bench: the pool opened again holds what the bench wrote
+
+report: end
