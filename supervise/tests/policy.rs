@@ -956,3 +956,50 @@ fn a_files_that_gives_up_waiting_for_a_slow_driver_is_a_failed_rewire_not_a_deat
         s.ready(1, at + 600);
     }
 }
+
+#[test]
+fn a_driver_that_never_serves_is_bounded_by_the_callers_count_not_the_policys_window() {
+    use nacre_supervise::{MAX_FAILED_STARTS, starts_exhausted};
+    // Each start is found not to serve after most of a minute and a half; the
+    // policy sees one death per start, and the early ones leave its window.
+    let mut s = storage_pair();
+    s.ready(0, 0);
+    s.ready(1, 0);
+    let mut now = 1_000_000_000u64;
+    let mut plan = s.died(0, now);
+    let mut failed = 0u32;
+    let mut policy_alone = 0;
+    for _ in 0..40 {
+        let Action::Restart { not_before_ns, .. } = plan[0] else { break };
+        s.started(0);
+        // It did not serve.
+        now = not_before_ns.max(now) + 200_000_000_000;
+        failed += 1;
+        policy_alone += 1;
+        if starts_exhausted(failed) {
+            break;
+        }
+        plan = s.died(0, now);
+    }
+    // The caller's count stops it at the limit; the policy alone had not.
+    assert_eq!(failed, MAX_FAILED_STARTS);
+    assert!(matches!(plan[0], Action::Restart { .. }), "the policy would have gone on: {plan:?}");
+    assert_eq!(policy_alone, MAX_FAILED_STARTS);
+    // And, were it not told, the policy goes on past the limit: starts spread
+    // over more than its window are not counted together.
+    let mut s = storage_pair();
+    let mut now = 1_000_000_000u64;
+    let mut restarts = 0;
+    for _ in 0..30 {
+        let plan = s.died(0, now);
+        match plan[0] {
+            Action::Restart { .. } => {
+                restarts += 1;
+                s.started(0);
+            }
+            _ => break,
+        }
+        now += 400_000_000_000;
+    }
+    assert!(restarts as u32 > MAX_FAILED_STARTS, "the policy bounded {restarts} restarts spread over its window");
+}

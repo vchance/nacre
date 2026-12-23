@@ -15,23 +15,26 @@ use alloc::collections::VecDeque;
 
 use crate::proto::{DURABLE, OP_MASK, SESSIONS, op};
 
-/// What the root task's restart of a driver may take, one attempt: a backoff
-/// of up to 10 s, a driver that takes up to 120 s to serve (`DRIVER_PATIENCE`),
-/// and up to 10 s to end one that did not. Kept equal to root's own constants
-/// by the assertions there (`docs/storage-waits.md`).
-pub const ROOT_DRIVER_ATTEMPT_NS: u64 = 140_000_000_000;
+/// What one attempt of the root task's restart of a driver may take: a backoff
+/// of up to 10 s, a driver that takes up to 120 s to serve
+/// (`DRIVER_PATIENCE`) or, if it does not, 10 s to end, and 20 s to reap the
+/// budget of the one that did not (`DESTROY`: windows, the invalidation).
+/// Kept in step with root's own constants by the assertions there
+/// (`docs/storage-waits.md`).
+pub const ROOT_DRIVER_ATTEMPT_NS: u64 = 160_000_000_000;
 
-/// How many attempts the supervisor's policy makes before it gives the driver
-/// up (`nacre_supervise::MAX_RESTARTS`, asserted in the root task).
+/// How many attempts the root task makes in one incident before it gives the
+/// pair up (`nacre_supervise::MAX_FAILED_STARTS`, asserted in the root task):
+/// the policy's window does not bound them, root's own count does.
 pub const ROOT_DRIVER_ATTEMPTS: u64 = 5;
 
 /// How long the service waits detached for the root task's `REWIRE` before it
 /// gives up and ends. Longer than the root task's **worst** restart of a
-/// driver, every attempt the policy allows, and then its `INFO` and `RANGE`
-/// calls (45 s each) and a margin: a service that gave up before the root task
-/// did would be restarted by the cascade though the rewire was still coming.
-/// (Should it end all the same while the root task is rewiring, the root task
-/// counts it as a failed rewire, not as a death of its own.)
+/// driver, every attempt it makes in one incident, and then its `INFO` and
+/// `RANGE` calls (45 s each) and a margin: a service that gave up before the
+/// root task did would be restarted by the cascade though the rewire was still
+/// coming. (Should it end all the same while the root task is rewiring, the
+/// root task counts it as a failed rewire, not as a death of its own.)
 pub const DETACH_PATIENCE_NS: u64 = ROOT_DRIVER_ATTEMPTS * ROOT_DRIVER_ATTEMPT_NS + 90_000_000_000 + 60_000_000_000;
 
 /// How long `REWIRE` itself may take in the service: the calls it makes (a new

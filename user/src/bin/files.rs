@@ -319,15 +319,23 @@ impl DiskDevice {
     /// that is there answers, and then it is not gone. A new instance answers
     /// `INVALID` to the old one's range and session; one that was ended
     /// answers nothing.
-    fn driver_gone(&self) -> bool {
+    fn driver_state(&self) -> Probe {
         if !self.rewirable {
-            return false;
+            return Probe::Answers;
         }
         match disk_raw(&Message::new(nacre_blk::op::READ, [0, self.factor, 0, 0]), self.range) {
-            Ok(_) => false,
+            Ok(_) => Probe::Answers,
             Err(ended) => {
                 let _ = self.failed(ended);
-                DRIVER_LOST.load(Ordering::Relaxed)
+                if DRIVER_LOST.load(Ordering::Relaxed) {
+                    Probe::Gone
+                } else if matches!(ended, nacre_blk::Ended::TimedOut) {
+                    Probe::Silent
+                } else {
+                    // Answered, with something that is not the instance's loss
+                    // (a medium error, a refusal): it is there.
+                    Probe::Answers
+                }
             }
         }
     }
@@ -380,6 +388,17 @@ impl DiskDevice {
         }
         Ok((new, settled))
     }
+}
+
+/// What asking the old driver found (`DiskDevice::driver_state`).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Probe {
+    /// An answer, whatever it said: the driver is there.
+    Answers,
+    /// Gone (no such instance, or a new one that does not know the session).
+    Gone,
+    /// No answer in time: a hung instance, which is not known to be gone.
+    Silent,
 }
 
 /// A call to the disk, counted and timed (`user::storetime`).
@@ -642,7 +661,7 @@ trait Rewirable: BlockDevice + Clone {
     /// the status to answer with.
     fn rewired(&self, range: u64, read_only: bool) -> Result<(Self, bool), u32>;
     /// Whether the driver under this device is gone (asks it).
-    fn driver_gone(&self) -> bool;
+    fn driver_state(&self) -> Probe;
     /// The slot of the range this device presents, if any.
     fn range_slot(&self) -> Option<u64>;
 }
@@ -651,8 +670,8 @@ impl Rewirable for RamDevice {
     fn rewired(&self, _: u64, _: bool) -> Result<(Self, bool), u32> {
         Err(status::UNSUPPORTED)
     }
-    fn driver_gone(&self) -> bool {
-        false
+    fn driver_state(&self) -> Probe {
+        Probe::Answers
     }
     fn range_slot(&self) -> Option<u64> {
         None
@@ -663,8 +682,8 @@ impl Rewirable for DiskDevice {
     fn rewired(&self, range: u64, read_only: bool) -> Result<(Self, bool), u32> {
         DiskDevice::rewired(self, range, read_only)
     }
-    fn driver_gone(&self) -> bool {
-        DiskDevice::driver_gone(self)
+    fn driver_state(&self) -> Probe {
+        DiskDevice::driver_state(self)
     }
     fn range_slot(&self) -> Option<u64> {
         self.range
@@ -706,9 +725,6 @@ impl<D: BlockDevice + Clone> Server<D> {
     /// One request of the session in `slot`, from the copy of its bytes to the
     /// answer. Nothing is answered if the driver went under it.
     fn serve(&mut self, answer: u64, slot: usize, label: u32, words: [u64; 4]) -> Served {
-        // Leave room for every remaining token, OPEN's two outgoing
-        // capabilities and the next receive window.
-        let spare = self.shared.iter().filter(|entry| entry.token.is_none()).count() + 3;
         let place = &mut self.shared[slot];
         let outcome = match proto::input_len(label, words) {
             None => Message::new(status::TOO_LARGE, [0; 4]),
@@ -730,31 +746,46 @@ impl<D: BlockDevice + Clone> Server<D> {
                 if self.service.detached() {
                     return Served::Lost;
                 }
-                if self.disk.is_some() && (label & proto::DURABLE != 0 || label & proto::OP_MASK == op::SYNC) {
-                    user::storetime::durable(clock().saturating_sub(began));
-                }
-                if label == op::UNMAP_VERSION && done.status == status::OK {
-                    place.unmap_version();
-                }
-                if label == op::MAP_VERSION && done.status == status::OK {
-                    if place.snapshot.is_some() || slots::free() <= spare {
-                        Message::new(status::FULL, [0; 4])
-                    } else if done.out == 0 {
-                        Message::new(status::INVALID, [0; 4])
-                    } else {
-                        place.snapshot(&self.private[..done.out]).unwrap_or_else(|_| Message::new(status::FULL, [0; 4]))
-                    }
-                } else {
-                    // SAFETY: as above, written this time.
-                    if let Err(lost) = unsafe { guarded::copy_out(&self.private[..done.out], place.at as *mut u8) } {
-                        panic!("the service lost its own memory at {:#x}", lost.address);
-                    }
-                    Message::new(done.status, done.words)
-                }
+                self.outcome(slot, label, done, began)
             }
         };
         self.send(answer, slot, label, outcome);
         Served::Replied
+    }
+
+    /// What follows a request the service has answered, whoever ran it: the
+    /// time of a durable one, the end of a version mapping, the snapshot a
+    /// `MAP_VERSION` hands the client, the bytes of the answer into the
+    /// session's buffer. A request run again after a rewire
+    /// (`Service::resolve`) is answered the same way, or a mapping would
+    /// never reach its client.
+    fn outcome(&mut self, slot: usize, label: u32, done: nacre_files::service::Reply, began: u64) -> Message {
+        // Leave room for every remaining token, OPEN's two outgoing
+        // capabilities and the next receive window.
+        let spare = self.shared.iter().filter(|entry| entry.token.is_none()).count() + 3;
+        let place = &mut self.shared[slot];
+        if self.disk.is_some() && (label & proto::DURABLE != 0 || label & proto::OP_MASK == op::SYNC) {
+            user::storetime::durable(clock().saturating_sub(began));
+        }
+        if label == op::UNMAP_VERSION && done.status == status::OK {
+            place.unmap_version();
+        }
+        if label == op::MAP_VERSION && done.status == status::OK {
+            if place.snapshot.is_some() || slots::free() <= spare {
+                Message::new(status::FULL, [0; 4])
+            } else if done.out == 0 {
+                Message::new(status::INVALID, [0; 4])
+            } else {
+                place.snapshot(&self.private[..done.out]).unwrap_or_else(|_| Message::new(status::FULL, [0; 4]))
+            }
+        } else {
+            // SAFETY: the session's buffer is the service's own memory,
+            // `BUFFER` bytes mapped at `place.at`; `private` is as long.
+            if let Err(lost) = unsafe { guarded::copy_out(&self.private[..done.out], place.at as *mut u8) } {
+                panic!("the service lost its own memory at {:#x}", lost.address);
+            }
+            Message::new(done.status, done.words)
+        }
     }
 
     /// Answers a session's request, and closes the session if its client has
@@ -1060,9 +1091,18 @@ fn rewire<D: Rewirable>(
     // A service that has not noticed the loss (nobody called, nothing was due)
     // is asked of its old driver; one that answers is not gone, and a rewire
     // would throw away what it has not yet made durable for nothing.
-    if !server.service.detached() && !current.driver_gone() {
-        refuse(status::INVALID, "the old driver still answers: nothing was lost, nothing is rewired");
-        return;
+    if !server.service.detached() {
+        match current.driver_state() {
+            Probe::Gone => {}
+            Probe::Answers => {
+                refuse(status::INVALID, "the old driver still answers: nothing was lost, nothing is rewired");
+                return;
+            }
+            Probe::Silent => {
+                refuse(status::INVALID, "the old driver did not answer in time: it is not known to be gone, nothing is rewired");
+                return;
+            }
+        }
     }
     let (new, flushed) = match current.rewired(range, read_only) {
         Ok(new) => new,
@@ -1084,6 +1124,9 @@ fn rewire<D: Rewirable>(
         Ok(()) => {}
         Err(error) => {
             println!("files: the pool did not open on the new driver: {error:?}");
+            if server.service.take_alarm() {
+                println!("files: WRONG, the new driver holds another pool, or an older state of this one: not served");
+            }
             let _ = reply(answer, &Message::new(status::FAILED, [0; 4]));
             return;
         }
@@ -1127,7 +1170,7 @@ fn drain<D: Rewirable>(server: &mut Server<D>, attachment: &mut Attachment<Waiti
                 }
             }
             Some((interrupted, reruns)) => {
-                let place = &mut server.shared[slot];
+                let place = &server.shared[slot];
                 // The request's bytes again, as for any request: copied out once.
                 let input = proto::input_len(waiting.label, waiting.words).unwrap_or(0);
                 // SAFETY: as in `Server::serve`.
@@ -1135,6 +1178,7 @@ fn drain<D: Rewirable>(server: &mut Server<D>, attachment: &mut Attachment<Waiti
                 if let Err(lost) = copied {
                     panic!("the service lost its own memory at {:#x}", lost.address);
                 }
+                let began = clock();
                 let done = server.service.resolve(interrupted, reruns, &mut server.private, &now(server.boot));
                 if server.service.take_alarm() {
                     println!("files: WRONG, the pool after the rewire is older than the request that was running began on (label {:#x}): answered FAILED", waiting.label);
@@ -1145,11 +1189,7 @@ fn drain<D: Rewirable>(server: &mut Server<D>, attachment: &mut Attachment<Waiti
                     attachment.lost(clock());
                     Message::new(status::FAILED, [0; 4])
                 } else {
-                    // SAFETY: as above, written this time.
-                    if let Err(lost) = unsafe { guarded::copy_out(&server.private[..done.out], place.at as *mut u8) } {
-                        panic!("the service lost its own memory at {:#x}", lost.address);
-                    }
-                    Message::new(done.status, done.words)
+                    server.outcome(slot, waiting.label, done, began)
                 };
                 println!(
                     "files: the request the driver's end interrupted (label {:#x}) is answered {}",

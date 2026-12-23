@@ -241,8 +241,13 @@ pub struct Service<D: BlockDevice + Clone> {
     /// The device the pool was last opened on was flushed before it was read
     /// (`Service::rewire`).
     reopened_flushed: bool,
-    /// A request was resolved against a pool older than it began on.
+    /// A request was resolved against a pool older than it began on, or a
+    /// rewire opened another pool or an older state of this one.
     alarm: bool,
+    /// The pool's identity and last checkpoint when the driver went: the pool
+    /// a rewire must find again, at that checkpoint or past it. Kept apart
+    /// from `fs`, which is dropped when a reopen on the lost device fails.
+    lost_at: Option<([u8; 16], u64)>,
 }
 
 /// A request that was running when the driver went (`docs/restart-w2.md`).
@@ -271,6 +276,11 @@ pub enum RewireError {
     Exhausted,
     /// The pool did not open on the new device.
     Open(Error),
+    /// The pool that opened is another pool, or an older state of this one
+    /// than the service held when the driver went (a driver bound to another
+    /// disk, or to a copy; a root that did not read and an older one was
+    /// opened). It is not served.
+    NotThePool,
 }
 
 /// The object a handle names is still there, in the view the request has.
@@ -307,6 +317,7 @@ impl<D: BlockDevice + Clone> Service<D> {
             loss_read_only: false,
             reopened_flushed: true,
             alarm: false,
+            lost_at: None,
         }
     }
 
@@ -493,6 +504,7 @@ impl<D: BlockDevice + Clone> Service<D> {
             if fs.device().lost() {
                 self.detached = true;
                 self.loss_read_only = info.read_only;
+                self.lost_at = Some((info.pool, info.sequence));
                 return true;
             }
             self.recover();
@@ -537,10 +549,14 @@ impl<D: BlockDevice + Clone> Service<D> {
         // that takes none. `loss_read_only` is what it was when the driver
         // went, if the pool itself is gone.
         let was_read_only = self.fs.as_ref().map_or(self.loss_read_only, |fs| fs.info().read_only);
+        // The pool the new device must hold: this one, at the checkpoint it had
+        // when the driver went or later.
+        let expected = self.lost_at.take().or_else(|| self.fs.as_ref().map(|fs| (fs.info().pool, fs.info().sequence)));
         self.fs = None;
         self.detached = false;
         self.interrupted = None;
         if self.generation & u64::from(u32::MAX) == u64::from(u32::MAX) {
+            self.lost_at = expected;
             return Err(RewireError::Exhausted);
         }
         self.generation += 1;
@@ -552,12 +568,22 @@ impl<D: BlockDevice + Clone> Service<D> {
         self.reopened_flushed = flushed;
         match Fs::open(device, OpenOptions { read_only, ..OpenOptions::default() }) {
             Ok(fs) => {
-                self.loss_read_only = fs.info().read_only;
+                let info = fs.info();
+                self.loss_read_only = info.read_only;
+                if expected.is_some_and(|(pool, sequence)| info.pool != pool || info.sequence < sequence) {
+                    // Nothing is served from it, and nothing is written to it
+                    // (the pool is dropped as it is).
+                    self.alarm = true;
+                    self.loss_read_only = true;
+                    self.lost_at = expected;
+                    return Err(RewireError::NotThePool);
+                }
                 self.fs = Some(fs);
                 Ok(())
             }
             Err(error) => {
                 self.loss_read_only = true;
+                self.lost_at = expected;
                 Err(RewireError::Open(error))
             }
         }
@@ -613,6 +639,7 @@ impl<D: BlockDevice + Clone> Service<D> {
     fn recover(&mut self) {
         let Some(fs) = self.fs.take() else { return };
         let was_read_only = fs.info().read_only;
+        let at = (fs.info().pool, fs.info().sequence);
         let read_only = self.unproven;
         let (generation, unproven) = (self.generation, self.unproven);
         let device = fs.into_device();
@@ -645,6 +672,7 @@ impl<D: BlockDevice + Clone> Service<D> {
             self.unproven = unproven;
             self.detached = true;
             self.loss_read_only = was_read_only;
+            self.lost_at = Some(at);
         }
     }
 

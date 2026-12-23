@@ -54,13 +54,13 @@ const INFLIGHT_PATIENCE: u64 = 1_000_000_000;
 const DRIVER_PATIENCE: u64 = 2 * VIRTIO_PATIENCE;
 // What the file service waits for the root task's rewire (`nacre_files::attach`)
 // is longer than the worst the root task takes over a driver's restart: every
-// attempt the policy allows (a backoff of up to 10 s, `DRIVER_PATIENCE` to
-// serve, 10 s to end one that did not), the policy's own limit, and the two
-// calls that follow (`docs/storage-waits.md`).
+// attempt root makes in an incident (`MAX_FAILED_STARTS`: a backoff of up to
+// 10 s, `DRIVER_PATIENCE` to serve, 10 s to end one that did not, 20 s to reap
+// it), and the two calls that follow (`docs/storage-waits.md`).
 const _: () = {
     use nacre_files::attach::{DETACH_PATIENCE_NS, ROOT_DRIVER_ATTEMPTS, ROOT_DRIVER_ATTEMPT_NS};
-    assert!(ROOT_DRIVER_ATTEMPTS == nacre_supervise::MAX_RESTARTS as u64);
-    assert!(ROOT_DRIVER_ATTEMPT_NS >= nacre_supervise::BACKOFF_MAX_NS + DRIVER_PATIENCE + 10_000_000_000);
+    assert!(ROOT_DRIVER_ATTEMPTS == nacre_supervise::MAX_FAILED_STARTS as u64);
+    assert!(ROOT_DRIVER_ATTEMPT_NS >= nacre_supervise::BACKOFF_MAX_NS + DRIVER_PATIENCE + 10_000_000_000 + 20_000_000_000);
     assert!(DETACH_PATIENCE_NS >= ROOT_DRIVER_ATTEMPTS * ROOT_DRIVER_ATTEMPT_NS + 2 * nacre_blk::DRIVER_CALL_WAIT_NS);
 };
 
@@ -739,7 +739,19 @@ fn driver_died(
         }
         owed_plan = policy.died(FILES, clock())[FILES];
     }
+    // Starts of this incident that did not serve. The policy's window does not
+    // bound them (`nacre_supervise::MAX_FAILED_STARTS`): a driver that never
+    // serves would be started again for as long as it takes, and the file
+    // service, waiting for it, would outlast its patience.
+    let mut failed_starts = 0u32;
     loop {
+        if nacre_supervise::starts_exhausted(failed_starts) && matches!(plan[DRIVER], Action::Restart { .. }) {
+            println!("root: the storage driver did not serve in {failed_starts} starts in a row: given up");
+            drop_probe(&mut probe);
+            end_waiting_files(st);
+            give_up_driver(st, given_up, function_clean);
+            return;
+        }
         match plan[DRIVER] {
             Action::Restart { instance, not_before_ns, .. } if function_clean => {
                 sleep_until(not_before_ns);
@@ -747,12 +759,14 @@ fn driver_died(
                 policy.started(DRIVER);
                 let Some(running) = st.driver.as_ref() else {
                     println!("root: the storage driver did not start (instance {instance})");
+                    failed_starts += 1;
                     plan = policy.died(DRIVER, clock());
                     continue;
                 };
                 let _ = user::domain_notify(running.domain, st.events, ev::DRIVER_ENDED);
                 if !wait_serving(st) {
                     println!("root: the storage driver (instance {instance}) did not serve");
+                    failed_starts += 1;
                     if let Some(running) = st.driver.take() {
                         let _ = domain_end(running.domain);
                         let until = clock().saturating_add(10_000_000_000);

@@ -63,12 +63,15 @@ receives after the loss: zero, including from `tick`.
 A `REWIRE` that arrives before `files` noticed (an idle service) is served
 if the old driver is really gone (below). A `files` that waits more than
 `DETACH_PATIENCE_NS` ends itself (`files: ... did not come back in time`). The patience is longer than
-the root task's **worst** restart of a driver: every attempt the policy allows
-(`MAX_RESTARTS` = 5; each a backoff of up to 10 s, 120 s to serve, 10 s to end
-one that did not: `ROOT_DRIVER_ATTEMPT_NS` = 140 s) and the two calls after it,
-850 s in all (`attach::DETACH_PATIENCE_NS`; root's `const` assertions tie it to
-`nacre_supervise::MAX_RESTARTS`, `BACKOFF_MAX_NS`, `DRIVER_PATIENCE` and
-`DRIVER_CALL_WAIT_NS`; `docs/storage-waits.md`). If it ends all the same while
+the root task's **worst** restart of a driver: every attempt root makes in one
+incident (`nacre_supervise::MAX_FAILED_STARTS` = 5: after five starts in a row
+that never served, root gives the pair up, `root: the storage driver did not
+serve in 5 starts in a row: given up`; the policy's own window does not bound
+them, since a driver that is started again and again sees the early deaths leave
+its 600 s window), each a backoff of up to 10 s, 120 s to serve, 10 s to end one
+that did not and 20 s to reap its budget (`ROOT_DRIVER_ATTEMPT_NS` = 160 s), and
+the two calls after it: 950 s in all (`attach::DETACH_PATIENCE_NS`; root's `const`
+assertions tie it to `DRIVER_CALL_WAIT_NS`; `docs/storage-waits.md`). If it ends all the same while
 root is rewiring, root takes it as a **failed rewire** (`policy.rewire_failed`,
 the cascade's restart, uncounted), not as a death of its own (reviewed: it was
 counted before, and five such waits would have given `files` up).
@@ -76,7 +79,9 @@ counted before, and five such waits would have given `files` up).
 A `REWIRE` that arrives while `files` is attached asks the old driver first (a
 read of block 0 on the old range and session): one that answers is not gone, and
 `files` refuses (`INVALID`; root falls back to the cascade) rather than throw
-away what it has not made durable; one that does not (gone, or a new instance
+away what it has not made durable; one that does not answer in time is not known
+to be gone either, and is refused the same way, with a line that says so (a hung
+instance, not "still answers"); one that does not (gone, or a new instance
 answering the old session `INVALID`) is the loss it had not noticed. A disk call
 that times out and then finds a new driver answering `INVALID` inside the reopen
 that follows a failed pool is the same loss: the pool is left as it was, waiting
@@ -162,6 +167,25 @@ reopen count sets it, and `generation` follows (design 6.3, about 20 lines).
 `restarted` is for a session that was lost and opened again; a kept session is
 `reopened`.
 
+**The pool must be the same pool.** A rewire records the pool's identity and last
+checkpoint when the driver went (`settle`, and the reopen in `recover` that finds
+the driver gone, which drops the pool and so keeps them apart). A reopened pool
+with another identity (a driver bound to another disk of the same size), or at a
+checkpoint **below** the recorded one (an older root opened because the newest did
+not read, or a copy), is refused: `RewireError::NotThePool`, `files: WRONG, the new
+driver holds another pool…`, nothing served, nothing written, the expectation kept
+for the next attempt; root falls back to the cascade. Read-only or not, no request
+need be in flight. Host tests `a_driver_on_another_disk_is_not_the_pool` and
+`a_pool_rolled_back_is_not_taken_back`.
+
+A request run after the rewire (one that never began, or a read run again) is
+answered through the same follow-up as any request (`Server::outcome`): the
+snapshot `MAP_VERSION` hands the client, `UNMAP_VERSION`'s end of the mapping, the
+answer's bytes into the session's buffer, the durable-commit time. Only the
+throttle (`Service::delay`) is not applied to it. Host test
+`a_version_mapping_is_answered_the_same_when_it_is_run_after_a_rewire` (the
+service's half: the bytes; the program's half is the shared `outcome`).
+
 A pool that was read-only stays read-only on a device that takes writes: the
 reopen is read-only if the device says so **or the pool was** (a pool opened
 read-only by F-20's second failure, an older root, the supervisor's latch), whatever
@@ -236,8 +260,14 @@ exercises:
   `READ_ONLY` (host test `a_new_driver_that_takes_no_writes_gives_a_read_only_pool`).
   Not exercised in the guest (it needs a table that changes between driver starts,
   as in R5): host test and code only.
-* **Old instance's queued commands.** The assumption is that nothing the old
-  instance queued can still reach the media after the new instance's `FLUSH`.
+* **Old instance's queued commands.** The assumption is that the new driver's
+  bring-up resets the controller before it serves (NVMe `CC.EN` = 0, wait `RDY` = 0;
+  virtio device reset, wait for status 0), so no write the old driver queued is
+  completed by the controller **after** the request is resolved: the pool is read
+  and the interrupted commit decided from a drive that the reset has quiesced, and
+  `files`' `FLUSH` follows the reset. If a drive finished such a write later, a
+  commit answered `ABORTED` could still land: the one case this note cannot
+  exclude, as R5's cascade cannot (`design-restart.md` 5.4).
   By the code it holds as far as the host can say: the old budget's `DESTROY`
   turns bus mastering off first (`docs/restart-r5.md` 2), so the controller can no
   longer read a queued command's data or write a completion; the new driver

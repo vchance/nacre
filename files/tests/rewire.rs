@@ -28,6 +28,19 @@ impl Drive {
         Rc::new(RefCell::new(Self { stable: MemDevice::new(blocks), cache: BTreeMap::new() }))
     }
 
+    /// A copy of the platter as it is, on a drive of its own: another disk
+    /// that holds this one's pool as it was.
+    fn copy(&mut self) -> Rc<RefCell<Self>> {
+        let blocks = self.stable.info().blocks;
+        let mut other = MemDevice::new(blocks);
+        let mut block = vec![0u8; BLOCK];
+        for at in 0..blocks {
+            self.stable.read(at, &mut block).unwrap();
+            other.write(at, &block, true).unwrap();
+        }
+        Rc::new(RefCell::new(Self { stable: other, cache: BTreeMap::new() }))
+    }
+
     /// The power goes: only what was flushed (or written through) is left.
     fn power_cut(&mut self) {
         self.cache.clear();
@@ -770,3 +783,89 @@ fn a_timeout_then_a_new_driver_that_answers_invalid_is_a_detach_not_a_recovery()
     rig.file(slot, "b", b"after");
 }
 
+
+#[test]
+fn a_driver_on_another_disk_is_not_the_pool() {
+    let mut rig = Rig::new();
+    let slot = rig.open();
+    let file = rig.file(slot, "a", b"data");
+    let generation = rig.service.generation();
+    rig.lose_after(0);
+    let _ = rig.call(slot, op::CREATE | DURABLE, [ROOT_HANDLE, 0, 1, kind::FILE], b"x");
+    assert!(rig.service.detached());
+    rig.service.take_interrupted();
+    // Same size, another pool: formatted with another identity.
+    let other = Driver::on(Drive::new(1024));
+    let options = FormatOptions { pool: *b"another pool 123", retention: Retention::DEFAULT, ..FormatOptions::default() };
+    drop(Fs::format(other.clone(), options).unwrap());
+    assert!(matches!(rig.service.rewire(other.replaced(), true), Err(RewireError::NotThePool)));
+    assert!(rig.service.take_alarm());
+    assert_eq!(rig.call(slot, op::INFO, [0; 4], &[]).0, status::FAILED, "another pool is served");
+    // The expectation is kept: a second attempt on the wrong disk fails too,
+    // and one on the right one works, the sessions and handles as they were.
+    let other = Driver::on(Drive::new(1024));
+    drop(Fs::format(other.clone(), FormatOptions { pool: *b"another pool 456", retention: Retention::DEFAULT, ..FormatOptions::default() }).unwrap());
+    assert!(matches!(rig.service.rewire(other, true), Err(RewireError::NotThePool)));
+    rig.rewire().unwrap();
+    assert_eq!(rig.read(slot, file, 4).unwrap(), b"data");
+    assert!(rig.service.generation() > generation);
+}
+
+#[test]
+fn a_pool_rolled_back_is_not_taken_back() {
+    let mut rig = Rig::new();
+    let slot = rig.open();
+    rig.file(slot, "a", b"1");
+    // A copy of the disk as it is now, then the pool goes on.
+    let old = rig.driver.disk.borrow_mut().copy();
+    rig.file(slot, "b", b"2");
+    rig.file(slot, "c", b"3");
+    rig.lose_after(0);
+    let _ = rig.call(slot, op::CREATE | DURABLE, [ROOT_HANDLE, 0, 1, kind::FILE], b"x");
+    assert!(rig.service.detached());
+    rig.service.take_interrupted();
+    // A driver that serves the older copy, writable or not, is refused.
+    for read_only in [false, true] {
+        let mut driver = Driver::on(old.clone());
+        driver.read_only = read_only;
+        assert!(matches!(rig.service.rewire(driver, true), Err(RewireError::NotThePool)), "read_only {read_only}");
+        assert!(rig.service.take_alarm());
+    }
+    // The same pool, as it was left, is taken.
+    rig.rewire().unwrap();
+    assert_eq!(rig.call(slot, op::LOOKUP, [ROOT_HANDLE, 0, 1, 0], b"c").0, status::OK);
+}
+
+#[test]
+fn a_version_mapping_is_answered_the_same_when_it_is_run_after_a_rewire() {
+    // MAP_VERSION's answer is its bytes: the program hands them to the client as
+    // a snapshot. A request run after the rewire (it never began, or it was a
+    // read run again) brings them in the buffer as a request run at once does.
+    let mut rig = Rig::new();
+    let slot = rig.open();
+    let txn = rig.ok(slot, op::BEGIN, [0; 4], &[]).0[0];
+    let file = rig.ok(slot, op::CREATE, [ROOT_HANDLE, txn, 1, kind::FILE], b"d").0[0];
+    rig.ok(slot, op::WRITE, [file, txn, 0, 11], b"first words");
+    let first = rig.ok(slot, op::COMMIT | DURABLE, [txn, 0, 0, 0], &[]).0[2];
+    let txn = rig.ok(slot, op::BEGIN, [0; 4], &[]).0[0];
+    rig.ok(slot, op::WRITE, [file, txn, 0, 11], b"second text");
+    rig.ok(slot, op::COMMIT | DURABLE, [txn, 0, 0, 0], &[]);
+    let historical = rig.ok(slot, op::OPEN_AT, [file, first, 0, 0], &[]).0[0];
+    let words = [historical, 0, 6, 64];
+    rig.rewire().unwrap();
+    for ran in [true, false] {
+        let interrupted = nacre_files::service::Interrupted { slot, label: op::MAP_VERSION, words, before: 0, target: None, ran };
+        let mut buffer = vec![0; BUFFER];
+        let clock = rig.clock();
+        let answer = rig.service.resolve(interrupted, 0, &mut buffer, &clock);
+        assert_eq!(answer.status, status::OK, "ran {ran}");
+        assert_eq!(&buffer[..answer.out], b"words", "ran {ran}");
+    }
+    // UNMAP_VERSION never run is run, and says OK; run and interrupted, FAILED
+    // (a change is not run again).
+    let unmap = |ran| nacre_files::service::Interrupted { slot, label: op::UNMAP_VERSION, words: [0; 4], before: 0, target: None, ran };
+    let mut buffer = vec![0; BUFFER];
+    let clock = rig.clock();
+    assert_eq!(rig.service.resolve(unmap(false), 0, &mut buffer, &clock).status, status::OK);
+    assert_eq!(rig.service.resolve(unmap(true), 0, &mut buffer, &clock).status, status::FAILED);
+}
