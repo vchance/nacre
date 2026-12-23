@@ -282,12 +282,16 @@ Rules, each of which the engine's tests hold it to:
   the device. `(0, 0)` means everything so far. A durable `COMMIT`
   also leaves the first 16 bytes of the commit's id in the buffer: the id
   names the commit for good, the number only within a generation.
-- **At most one checkpoint in 20 ms.** A request that makes one (anything
-  with `DURABLE`, and `SYNC`) is held back until 20 ms have passed since
-  the last (F-16, part 2: a client asking for durable changes makes at most
-  fifty commits a second, not thousands). The service sleeps for it, so
-  every other session waits too; that is the price of one thread, bounded
-  by the gap. Changes that are not durable are made so within 5 seconds,
+- **At most one checkpoint in 20 ms, shared by the commits that wait for
+  it** (S5, `docs/design-storage-perf.md` 4.13). A request that makes one
+  (anything with `DURABLE`, and `SYNC`) is applied and answered only after
+  a checkpoint, which is made no sooner than 20 ms after the last began
+  (F-16, part 2: a client asking for durable changes makes at most fifty
+  checkpoints a second, not thousands). Every durable request that arrives
+  before then waits for the same checkpoint and is answered with it: all
+  durable or all `FAILED`. After an idle period the checkpoint is not
+  held: a lone commit costs the service's own time. The service goes on
+  taking other sessions' requests while commits wait. Changes that are not durable are made so within 5 seconds,
   on the next request or when the service waits with nothing queued.
 
 ## 7. Status codes
@@ -337,7 +341,7 @@ The client library adds what the kernel says of the call itself
 | Bytes a transaction holds | 2 MiB | the same |
 | A path | 1024 bytes | `TOO_LARGE` |
 | A transaction's age | 30 s | aborted |
-| Checkpoints | one in 20 ms | the request waits |
+| Checkpoints | one in 20 ms | the request waits, with the others that arrive in the gap |
 
 The byte and item counts are `Txn::size` in the core (F-19, the part F3
 needs: a transaction's memory is bounded; removal of a large file is one

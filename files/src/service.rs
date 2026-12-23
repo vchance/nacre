@@ -43,8 +43,8 @@ pub struct Config {
 impl Config {
     /// The settings of stage F3, for a pool in memory.
     pub const F3: Self = Self {
-        checkpoint_gap: 20_000_000,
-        checkpoint_every: 5_000_000_000,
+        checkpoint_gap: group::CHECKPOINT_GAP_NS,
+        checkpoint_every: group::CHECKPOINT_EVERY_NS,
         txn_age: 30_000_000_000,
         idle: 60_000_000_000,
         retention_every: 60_000_000_000,
@@ -93,6 +93,9 @@ struct Open {
 }
 
 mod demand;
+pub mod group;
+
+use group::{Flushed, Owed, Parked, Submitted};
 
 struct Session {
     maps: demand::Maps,
@@ -229,6 +232,13 @@ pub struct Service<D: BlockDevice + Clone> {
     /// The pool was opened again after a failure and no checkpoint has
     /// succeeded since.
     unproven: bool,
+    /// Durable requests applied and not yet answered (group commit).
+    parked: Vec<Parked>,
+    /// Tickets of parked requests whose session closed: the program answers
+    /// them `NO_SESSION` and takes its reply objects back.
+    orphans: Vec<u64>,
+    /// What the request being run owes a checkpoint.
+    owed: Option<Owed>,
 }
 
 /// The object a handle names is still there, in the view the request has.
@@ -260,6 +270,9 @@ impl<D: BlockDevice + Clone> Service<D> {
             last_checkpoint: 0,
             last_retention: 0,
             unproven: false,
+            parked: Vec::new(),
+            orphans: Vec::new(),
+            owed: None,
         }
     }
 
@@ -371,6 +384,14 @@ impl<D: BlockDevice + Clone> Service<D> {
         if let Some(place) = self.sessions.get_mut(slot) {
             *place = None;
         }
+        let orphans = &mut self.orphans;
+        self.parked.retain(|p| {
+            let keep = p.slot != slot;
+            if !keep {
+                orphans.push(p.ticket);
+            }
+            keep
+        });
     }
 
     /// How long the program should wait before it hands this request over:
@@ -471,7 +492,108 @@ impl<D: BlockDevice + Clone> Service<D> {
     /// what the request brought, and the answer's bytes are written from
     /// its start. It must be `proto::BUFFER` bytes long.
     pub fn request(&mut self, slot: usize, label: u32, words: [u64; 4], buffer: &mut [u8], clock: &Clock) -> Reply {
+        match self.submit(slot, None, label, words, buffer, clock) {
+            Submitted::Done(reply) => reply,
+            // Only a request with a ticket is parked.
+            Submitted::Parked => Reply { status: status::FAILED, words: [0; 4], out: 0 },
+        }
+    }
+
+    /// As [`Self::request`], for a program that groups commits
+    /// (`docs/design-storage-perf.md` 4.13): a request that must be durable
+    /// (the `DURABLE` label bit, or `SYNC`) is applied, kept under `ticket`
+    /// and not answered until [`Self::flush`] has made the checkpoint. The
+    /// program makes it at [`Self::due`], and not before, so that commits
+    /// that arrive within one gap share it.
+    pub fn request_grouped(&mut self, slot: usize, ticket: u64, label: u32, words: [u64; 4], buffer: &mut [u8], clock: &Clock) -> Submitted {
+        self.submit(slot, Some(ticket), label, words, buffer, clock)
+    }
+
+    /// When the checkpoint the parked requests wait for may be made, or
+    /// `None` if none waits. At or before `now` after an idle period.
+    #[must_use]
+    pub fn due(&self) -> Option<u64> {
+        (!self.parked.is_empty()).then(|| group::due(self.last_checkpoint, self.config.checkpoint_gap))
+    }
+
+    /// How many requests wait for a checkpoint.
+    #[must_use]
+    pub fn parked(&self) -> usize {
+        self.parked.len()
+    }
+
+    /// The tickets of requests that waited for a checkpoint and whose
+    /// session was closed since: nothing will answer them but the program.
+    pub fn take_orphans(&mut self) -> Vec<u64> {
+        core::mem::take(&mut self.orphans)
+    }
+
+    /// Makes the one checkpoint every parked request waits for and answers
+    /// them all. Each answer is durable, or none is: if the checkpoint
+    /// fails, or the pool was opened again since a request was applied (what
+    /// it did is gone), the request is answered `FAILED`, or the error the
+    /// checkpoint gave. The program sends the answers, in order, after this
+    /// returns, so after the checkpoint's last flush.
+    pub fn flush(&mut self, clock: &Clock) -> Vec<Flushed> {
+        let parked = core::mem::take(&mut self.parked);
+        if parked.is_empty() {
+            return Vec::new();
+        }
+        let outcome = match self.fs.as_mut() {
+            None => Err(status::FAILED),
+            Some(fs) => {
+                fs.set_time(clock.stamp);
+                let before = fs.info().sequence;
+                let result = fs.checkpoint();
+                if self.settle(before, clock.monotonic) {
+                    // The pool failed and was opened again: none of it is there.
+                    Err(status::FAILED)
+                } else {
+                    result.map_err(status_of)
+                }
+            }
+        };
+        parked.into_iter().map(|p| self.answer(p, outcome)).collect()
+    }
+
+    /// What a parked request is told, given the checkpoint's outcome.
+    fn answer(&mut self, parked: Parked, outcome: Result<u64, u32>) -> Flushed {
+        let mut bytes = [0u8; ID_BYTES];
         let fail = |status| Reply { status, words: [0; 4], out: 0 };
+        let reply = match (self.fs.as_mut(), outcome) {
+            _ if parked.generation != self.generation => fail(status::FAILED),
+            (None, _) => fail(status::FAILED),
+            (_, Err(status)) => fail(status),
+            (Some(fs), Ok(sequence)) => {
+                let mut words = parked.words;
+                match parked.owed {
+                    Owed::Change => {
+                        words[2] = sequence;
+                        Reply { status: status::OK, words, out: 0 }
+                    }
+                    Owed::Sync => {
+                        words[2] = fs.head();
+                        Reply { status: status::OK, words, out: 0 }
+                    }
+                    Owed::Commit => {
+                        let head = fs.head();
+                        words[2] = head;
+                        match fs.commit_info(head) {
+                            Ok(info) => {
+                                bytes.copy_from_slice(&info.id[..ID_BYTES]);
+                                Reply { status: status::OK, words, out: ID_BYTES }
+                            }
+                            Err(error) => fail(status_of(error)),
+                        }
+                    }
+                }
+            }
+        };
+        Flushed { ticket: parked.ticket, slot: parked.slot, reply, bytes }
+    }
+
+    fn submit(&mut self, slot: usize, ticket: Option<u64>, label: u32, words: [u64; 4], buffer: &mut [u8], clock: &Clock) -> Submitted {
+        let fail = |status| Submitted::Done(Reply { status, words: [0; 4], out: 0 });
         if buffer.len() != BUFFER {
             return fail(status::INVALID);
         }
@@ -491,7 +613,9 @@ impl<D: BlockDevice + Clone> Service<D> {
         };
         fs.set_time(clock.stamp);
         let before = fs.info().sequence;
-        let result = self.run(slot, label, words, input, buffer, clock);
+        self.owed = None;
+        let result = self.run(slot, label, words, input, buffer, clock, ticket.is_some());
+        let owed = self.owed.take();
         // A read does not go through `mutate`, so a device error there has
         // not failed the pool yet. It takes the same path as a failed write.
         if matches!(result, Err(Stop::Fs(Error::Device(_)))) {
@@ -505,13 +629,29 @@ impl<D: BlockDevice + Clone> Service<D> {
             return fail(status::FAILED);
         }
         match result {
-            Ok((words, out)) => Reply { status: status::OK, words, out },
+            Ok((words, out)) => {
+                let reply = Reply { status: status::OK, words, out };
+                let (Some(owed), Some(ticket)) = (owed, ticket) else {
+                    return Submitted::Done(reply);
+                };
+                // Nothing to write: what was asked for is on the device
+                // already, and no checkpoint, and no gap, is needed.
+                if self.fs.as_ref().is_some_and(|fs| !fs.unsaved()) {
+                    let parked = Parked { ticket, slot, generation: self.generation, owed, words };
+                    let sequence = self.fs.as_ref().map_or(0, |fs| fs.info().sequence);
+                    let flushed = self.answer(parked, Ok(sequence));
+                    buffer[..flushed.reply.out].copy_from_slice(&flushed.bytes[..flushed.reply.out]);
+                    return Submitted::Done(flushed.reply);
+                }
+                self.parked.push(Parked { ticket, slot, generation: self.generation, owed, words });
+                Submitted::Parked
+            }
             Err(Stop::Status(status)) => fail(status),
             Err(Stop::Fs(error)) => fail(status_of(error)),
         }
     }
 
-    fn run(&mut self, slot: usize, label: u32, words: [u64; 4], input: usize, buffer: &mut [u8], clock: &Clock) -> Result<([u64; 4], usize), Stop> {
+    fn run(&mut self, slot: usize, label: u32, words: [u64; 4], input: usize, buffer: &mut [u8], clock: &Clock, grouping: bool) -> Result<([u64; 4], usize), Stop> {
         let generation = self.generation;
         let flags = self.flags();
         let (Some(fs), Some(session)) = (self.fs.as_mut(), self.sessions[slot].as_mut()) else {
@@ -519,7 +659,10 @@ impl<D: BlockDevice + Clone> Service<D> {
         };
         session.used = clock.monotonic;
         let [a, b, c, d] = words;
-        let durability = if label & DURABLE != 0 { Durability::Durable } else { Durability::Atomic };
+        // Grouped, a durable change is applied as an atomic one and owes
+        // the checkpoint ([`group`]).
+        let wants = label & DURABLE != 0;
+        let durability = if wants && !grouping { Durability::Durable } else { Durability::Atomic };
         // A change: in the transaction `b` names, or in one of its own that
         // is committed before the answer. Answers what the change gave and
         // the words that say where it landed.
@@ -532,6 +675,9 @@ impl<D: BlockDevice + Clone> Service<D> {
                         let out: Result<_, Stop> = $body;
                         let out = out?;
                         let sequence = fs.commit(own, durability)?;
+                        if wants && grouping {
+                            self.owed = Some(Owed::Change);
+                        }
                         (out, sequence)
                     }
                     Some($txn) => {
@@ -721,6 +867,11 @@ impl<D: BlockDevice + Clone> Service<D> {
                 }
                 let txn = session.take(a)?;
                 let sequence = fs.commit(txn, durability)?;
+                if wants && grouping {
+                    // Answered with the head and its id once the checkpoint is made.
+                    self.owed = Some(Owed::Commit);
+                    return Ok(([0, 0, sequence, generation], ID_BYTES));
+                }
                 if durability == Durability::Atomic {
                     return done(0, sequence);
                 }
@@ -829,6 +980,10 @@ impl<D: BlockDevice + Clone> Service<D> {
                         Err(Error::NotFound) => return refuse(status::LOST),
                         Err(error) => return Err(error.into()),
                     }
+                }
+                if grouping && fs.unsaved() {
+                    self.owed = Some(Owed::Sync);
+                    return Ok(([0, 0, 0, generation], 0));
                 }
                 fs.checkpoint()?;
                 Ok(([0, 0, fs.head(), generation], 0))

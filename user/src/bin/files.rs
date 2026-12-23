@@ -18,10 +18,12 @@ extern crate alloc;
 
 use alloc::format;
 use alloc::vec;
+use alloc::vec::Vec;
 
 use nacre_files::open::{self, Opened};
 use nacre_files::proto::{self, BUFFER, SESSIONS, kind, mark, op, status};
-use nacre_files::service::{Clock, Config, Service};
+use nacre_files::service::group::{DRAIN_MAX, REPLY_OBJECTS, Submitted};
+use nacre_files::service::{Clock, Config, Reply, Service};
 use nacre_fs::device::{BLOCK, BlockDevice, DeviceError, DeviceInfo};
 use nacre_fs::{FormatOptions, Fs, Retention, Stamp, WallClock};
 use user::files::{Error as Refused, Session, wiring};
@@ -504,9 +506,18 @@ fn run_service<D: BlockDevice + Clone>(
 ) -> Result<core::convert::Infallible, Error> {
     // Before any thread but this one, and nothing else calls `recover`.
     guarded::arm()?;
-    let answer = create_reply(BUDGET)?;
+    // The reply object the next call is received with, and the others: a
+    // call whose answer waits for a checkpoint keeps its own
+    // (`docs/design-storage-perf.md` 4.13).
+    let mut answer = create_reply(BUDGET)?;
+    let mut idle_replies = Vec::with_capacity(REPLY_OBJECTS);
+    for _ in 1..REPLY_OBJECTS {
+        idle_replies.push(create_reply(BUDGET)?);
+    }
+    // How many requests were taken since a checkpoint fell due.
+    let mut drained = 0;
     // Never signalled: waiting on it with a deadline is how the service
-    // holds a request back.
+    // waits for the checkpoint a group of commits shares.
     let sleep = create_notification(BUDGET)?;
     let mut shared = [Shared { snapshot: None, memory: 0, at: 0, token: None }; SESSIONS];
     for (n, slot) in shared.iter_mut().enumerate() {
@@ -576,12 +587,41 @@ fn run_service<D: BlockDevice + Clone>(
         // others are in the queue.
         service.tick(&now(boot));
         reap(&mut service, &mut shared);
+        for ticket in service.take_orphans() {
+            // A call whose session closed while it waited.
+            let _ = reply(ticket, &Message::new(status::NO_SESSION, [0; 4]));
+            idle_replies.push(ticket);
+        }
+        // Commits wait for one checkpoint, made at `due`: after the commits
+        // already queued are taken (at most `DRAIN_MAX`), or when it is due
+        // and nothing is queued.
+        let mut deadline = service.next_deadline(clock());
+        let mut checkpoint_due = false;
+        if let Some(due) = service.due() {
+            checkpoint_due = clock() >= due;
+            if checkpoint_due && drained >= DRAIN_MAX {
+                flush_group(&mut service, &mut shared, &mut idle_replies, disk.is_some(), boot);
+                drained = 0;
+                continue;
+            }
+            // 0: do not block.
+            deadline = if checkpoint_due { 0 } else { deadline.min(due) };
+        }
         // One capability may come with a call: the token, at `OPEN`.
-        let incoming = match receive(wiring::SERVICE, answer, 1, service.next_deadline(clock())) {
+        let incoming = match receive(wiring::SERVICE, answer, 1, deadline) {
             Ok(incoming) => incoming,
-            Err(Error::TimedOut) => continue,
+            Err(Error::TimedOut) => {
+                if service.due().is_some_and(|due| clock() >= due) {
+                    flush_group(&mut service, &mut shared, &mut idle_replies, disk.is_some(), boot);
+                    drained = 0;
+                }
+                continue;
+            }
             Err(error) => return Err(error),
         };
+        if checkpoint_due {
+            drained += 1;
+        }
         let (label, words) = (incoming.message.label, incoming.message.words);
         let came = Some(u64::from(incoming.message.slots[0])).filter(|&slot| slot != u64::from(user::NO_SLOT));
         let opening = incoming.badge & proto::SESSION_BADGE == 0 && label == op::OPEN;
@@ -659,6 +699,7 @@ fn run_service<D: BlockDevice + Clone>(
         // capabilities and the next receive window.
         let spare = shared.iter().filter(|entry| entry.token.is_none()).count() + 3;
         let place = &mut shared[slot];
+        let mut held = false;
         let outcome = match proto::input_len(label, words) {
             None => plain(status::TOO_LARGE, [0; 4]),
             Some(input) => {
@@ -670,15 +711,16 @@ fn run_service<D: BlockDevice + Clone>(
                 if let Err(lost) = copied {
                     panic!("the service lost its own memory at {:#x}", lost.address);
                 }
-                let wait = service.delay(label, clock());
-                if wait != 0 {
-                    let _ = wait_until(sleep, 0, clock() + wait);
-                }
-                let began = clock();
-                let done = service.request(slot, label, words, &mut private, &now(boot));
-                if disk.is_some() && (label & proto::DURABLE != 0 || label & proto::OP_MASK == op::SYNC) {
-                    user::storetime::durable(clock().saturating_sub(began));
-                }
+                // A request that must be durable is applied and waits, with
+                // this call bound to `answer`, for the checkpoint its group
+                // shares; any other is answered now.
+                let done = match service.request_grouped(slot, answer, label, words, &mut private, &now(boot)) {
+                    Submitted::Done(done) => done,
+                    Submitted::Parked => {
+                        held = true;
+                        Reply { status: status::OK, words: [0; 4], out: 0 }
+                    }
+                };
                 if label == op::UNMAP_VERSION && done.status == status::OK {
                     place.unmap_version();
                 }
@@ -699,6 +741,21 @@ fn run_service<D: BlockDevice + Clone>(
                 }
             }
         };
+        if held {
+            // Not answered: the call stays bound to `answer`. The next is
+            // received with another reply object; if every one is bound,
+            // the checkpoint is waited for.
+            if idle_replies.is_empty() {
+                if let Some(due) = service.due() {
+                    let _ = wait_until(sleep, 0, due);
+                }
+                flush_group(&mut service, &mut shared, &mut idle_replies, disk.is_some(), boot);
+                drained = 0;
+            }
+            let Some(next) = idle_replies.pop() else { return Err(Error::Invalid) };
+            answer = next;
+            continue;
+        }
         let closed = label & proto::OP_MASK == op::CLOSE;
         if closed {
             place.reclaim();
@@ -718,6 +775,40 @@ fn run_service<D: BlockDevice + Clone>(
             // The client went while it was being served: its session goes
             // with it, and what it had open is aborted.
             service.close(slot);
+            place.reclaim();
+        }
+    }
+}
+
+/// Makes the checkpoint the parked commits share and answers each of them,
+/// after it: the answers are sent only once the service has returned, which
+/// is after the checkpoint's last flush. The reply objects are taken back.
+fn flush_group<D: BlockDevice + Clone>(
+    service: &mut Service<D>,
+    shared: &mut [Shared; SESSIONS],
+    idle_replies: &mut Vec<u64>,
+    timed: bool,
+    boot: [u8; 16],
+) {
+    let began = clock();
+    let flushed = service.flush(&now(boot));
+    if timed {
+        user::storetime::durable(clock().saturating_sub(began));
+    }
+    for one in flushed {
+        let place = &mut shared[one.slot];
+        if one.reply.out != 0 {
+            // SAFETY: the buffer is the service's own memory, `BUFFER` bytes
+            // mapped at `place.at`; `out` is at most `ID_BYTES`.
+            if let Err(lost) = unsafe { guarded::copy_out(&one.bytes[..one.reply.out], place.at as *mut u8) } {
+                panic!("the service lost its own memory at {:#x}", lost.address);
+            }
+        }
+        let sent = reply(one.ticket, &Message::new(one.reply.status, one.reply.words));
+        idle_replies.push(one.ticket);
+        if sent == Err(Error::Gone) {
+            // The client went while it waited: its session goes with it.
+            service.close(one.slot);
             place.reclaim();
         }
     }
@@ -769,36 +860,87 @@ fn note() -> Result<(), &'static str> {
     session.write(file, txn, 0, &now.to_le_bytes(), false).map_err(|_| "could not write")?;
     session.commit(txn, true).map_err(|_| "could not commit")?;
     println!("files: boot {now} of this pool");
-    churn(&mut session)
+    // A second client, in a thread with a session of its own, commits at the
+    // same time: the service groups their commits (`docs/design-storage-perf.md`
+    // 4.13), and a kill may land among a group's checkpoint.
+    let second = start_second_churn();
+    let result = churn(&mut session, "");
+    if let Some(done) = second {
+        let _ = wait_until(done, 0, clock().saturating_add(RESTART_WAIT));
+    }
+    result
+}
+
+/// The notification the second churning client signals when it ends.
+static SECOND_DONE: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+/// Where its stack is mapped, and how many pages it has.
+const SECOND_STACK_AT: usize = 0x4000_a800_0000;
+const SECOND_STACK_PAGES: usize = 16;
+
+extern "C" fn second_churn(_: usize) -> ! {
+    match served() {
+        Ok(Some(mut session)) => {
+            if let Err(error) = churn(&mut session, "2") {
+                println!("files: WRONG, the second churning client failed: {error}");
+            }
+        }
+        Ok(None) => {}
+        Err(error) => println!("files: WRONG, the second churning client could not open a session: {error}"),
+    }
+    let _ = user::signal(SECOND_DONE.load(core::sync::atomic::Ordering::SeqCst));
+    user::thread_exit()
+}
+
+/// Starts the second churning client; its notification, if it started.
+fn start_second_churn() -> Option<u64> {
+    let started = (|| -> Result<u64, Error> {
+        let done = create_notification(BUDGET)?;
+        SECOND_DONE.store(done, core::sync::atomic::Ordering::SeqCst);
+        let stack = allocate(SECOND_STACK_PAGES)?;
+        map(stack, SECOND_STACK_AT)?;
+        let thread = user::thread_create(BUDGET)?;
+        user::thread_start(thread, second_churn, SECOND_STACK_AT + SECOND_STACK_PAGES * PAGE, 0)?;
+        delete(thread)?;
+        Ok(done)
+    })();
+    match started {
+        Ok(done) => Some(done),
+        Err(error) => {
+            println!("files: WRONG, the second churning client did not start: {error:?}");
+            None
+        }
+    }
 }
 
 /// Durable commits, one after another, for a machine to be killed among
 /// (`docs/design-files-on-disk.md` section 6.1). `/churn` holds a number and
 /// its hash; `files: durable k` is printed only once the commit that wrote `k`
-/// has been answered.
+/// has been answered. The second client's file is `/churn2` and its lines say
+/// `durable2` and `churn2`.
 const CHURN: u64 = 200;
 
-fn churn(session: &mut Session) -> Result<(), &'static str> {
-    let (mut file, found) = match session.lookup(proto::ROOT_HANDLE, 0, "churn") {
+fn churn(session: &mut Session, tag: &str) -> Result<(), &'static str> {
+    let name = if tag.is_empty() { "churn" } else { "churn2" };
+    let (mut file, found) = match session.lookup(proto::ROOT_HANDLE, 0, name) {
         Ok(file) => (Some(file), read_churn(session, file)?),
         Err(Refused::Status(status::NOT_FOUND)) => (None, 0),
         Err(_) => return Err("could not look for the churn file"),
     };
     match file {
-        Some(_) => println!("files: churn found {found}"),
-        None => println!("files: churn found none"),
+        Some(_) => println!("files: churn{tag} found {found}"),
+        None => println!("files: churn{tag} found none"),
     }
     for k in found + 1..=found + CHURN {
         let txn = session.begin().map_err(|_| "could not begin")?;
         let handle = match file {
             Some(file) => file,
             None => session
-                .create(proto::ROOT_HANDLE, txn, "churn", kind::FILE, 0, false)
+                .create(proto::ROOT_HANDLE, txn, name, kind::FILE, 0, false)
                 .map_err(|_| "could not create")?,
         };
         session.write(handle, txn, 0, &churn_record(k), false).map_err(|_| "could not write")?;
         session.commit(txn, true).map_err(|_| "could not commit")?;
-        println!("files: durable {k}");
+        println!("files: durable{tag} {k}");
         // The handle a create answers is good after its commit.
         file = Some(handle);
     }
@@ -1128,7 +1270,7 @@ const BENCH_MARKER: &str = "bench-marker";
 const BENCH_TXN: u64 = 512 << 10;
 
 fn bench() -> Result<(), &'static str> {
-    use nacre_files::bench::{COMMITS, PHASE_BYTES, SIZES, kib_per_second, pattern, spread};
+    use nacre_files::bench::{COMMITS, IDLE_COMMITS, PHASE_BYTES, SIZES, kib_per_second, pattern, spread};
     if served()?.is_none() {
         return Ok(());
     }
@@ -1226,12 +1368,31 @@ fn bench() -> Result<(), &'static str> {
         *time = clock().saturating_sub(began);
         file = Some(handle);
     }
+    // Lone durable commits, each after the service has been idle for two
+    // gaps: the first commit after an idle period is not held for the gap
+    // (`nacre_files::service::group`).
+    let idle = create_notification(BUDGET).map_err(|_| "could not make a notification")?;
+    let mut lone = [0u64; IDLE_COMMITS];
+    for (k, time) in lone.iter_mut().enumerate() {
+        let _ = wait_until(idle, 0, clock() + 2 * nacre_files::service::group::CHECKPOINT_GAP_NS);
+        let began = clock();
+        let txn = session.begin().map_err(|_| "could not begin")?;
+        let handle = file.ok_or("no file")?;
+        session.write(handle, txn, 0, &churn_record((COMMITS + k) as u64 + 1), false).map_err(|_| "could not write")?;
+        session.commit(txn, true).map_err(|_| "could not commit")?;
+        *time = clock().saturating_sub(began);
+    }
     session.create(proto::ROOT_HANDLE, 0, BENCH_MARKER, kind::FILE, 0, true).map_err(|_| "could not leave the marker")?;
     session.close().map_err(|_| "could not close the session")?;
+    let lone = spread(&mut lone).ok_or("no lone commits")?;
     let s = spread(&mut times).ok_or("no commits")?;
     println!(
-        "bench: durable commit latency over {} commits: median {} us, p90 {} us, max {} us (includes the service's {} ms gap)",
+        "bench: durable commit latency over {} commits: median {} us, p90 {} us, max {} us (back to back: includes the service's {} ms gap)",
         s.count, s.median / 1000, s.p90 / 1000, s.max / 1000, nacre_files::service::Config::F3.checkpoint_gap / 1_000_000
+    );
+    println!(
+        "bench: lone durable commit after idle over {} commits: median {} us, p90 {} us, max {} us",
+        lone.count, lone.median / 1000, lone.p90 / 1000, lone.max / 1000
     );
     Ok(())
 }

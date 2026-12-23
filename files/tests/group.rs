@@ -1,0 +1,296 @@
+//! Group commit (`docs/design-storage-perf.md` 4.13): durable commits that
+//! arrive within one gap share one checkpoint, and every answer is durable
+//! or none is.
+
+use nacre_fs::device::{Fate, crash_image};
+use nacre_fs::{BlockDevice, FaultDevice, FormatOptions, Fs, MemDevice, OpenOptions, Retention, Rights, Stamp, WallClock};
+use nacre_files::proto::{self, BUFFER, DURABLE, ID_BYTES, ROOT_HANDLE, kind, op, status};
+use nacre_files::service::group::{CHECKPOINT_GAP_NS, Flushed, Submitted};
+use nacre_files::service::{Clock, Config, Reply, Service};
+
+const SECOND: u64 = 1_000_000_000;
+const EPOCH: i64 = 1_800_000_000;
+const K: usize = 4;
+
+struct Rig<D: BlockDevice + Clone> {
+    service: Service<D>,
+    buffer: Vec<u8>,
+    now: u64,
+}
+
+fn clock(now: u64) -> Clock {
+    let wall = EPOCH + (now / SECOND) as i64;
+    Clock { monotonic: now, wall: WallClock::Confirmed(wall), stamp: Stamp { boot: [7; 16], monotonic: now, wall: Some(wall) } }
+}
+
+impl<D: BlockDevice + Clone> Rig<D> {
+    fn over(fs: Fs<D>) -> Self {
+        Self { service: Service::new(fs, Config::F3), buffer: vec![0; BUFFER], now: SECOND }
+    }
+
+    fn new(device: D) -> Self {
+        let options = FormatOptions { pool: *b"file service pl!", retention: Retention::DEFAULT, ..FormatOptions::default() };
+        Self::over(Fs::format(device, options).unwrap())
+    }
+
+    fn open(&mut self) -> usize {
+        self.service.open(0x1_0000 | u64::from(Rights::ALL.0), proto::VERSION, self.now).unwrap().slot
+    }
+
+    fn input(&mut self, input: &[u8]) {
+        self.buffer.fill(0xee);
+        self.buffer[..input.len()].copy_from_slice(input);
+    }
+
+    /// An ungrouped request: durable when it returns.
+    fn call(&mut self, slot: usize, label: u32, words: [u64; 4], input: &[u8]) -> (Reply, Vec<u8>) {
+        self.input(input);
+        let reply = self.service.request(slot, label, words, &mut self.buffer, &clock(self.now));
+        (reply, self.buffer[..reply.out].to_vec())
+    }
+
+    fn create(&mut self, slot: usize, name: &str) -> u64 {
+        let (reply, _) = self.call(slot, op::CREATE | DURABLE, [ROOT_HANDLE, 0, name.len() as u64, kind::FILE], name.as_bytes());
+        assert_eq!(reply.status, status::OK);
+        reply.words[0]
+    }
+
+    fn grouped(&mut self, slot: usize, ticket: u64, label: u32, words: [u64; 4], input: &[u8]) -> Submitted {
+        self.input(input);
+        self.service.request_grouped(slot, ticket, label, words, &mut self.buffer, &clock(self.now))
+    }
+
+    fn flush(&mut self) -> Vec<Flushed> {
+        self.service.flush(&clock(self.now))
+    }
+
+    fn read(&mut self, slot: usize, file: u64) -> Vec<u8> {
+        let (reply, bytes) = self.call(slot, op::READ, [file, 0, 0, 64], &[]);
+        assert_eq!(reply.status, status::OK);
+        bytes
+    }
+}
+
+fn pool_with_files() -> (Rig<FaultDevice>, Vec<usize>, Vec<u64>) {
+    let mut rig = Rig::new(FaultDevice::new(1024));
+    let slots: Vec<usize> = (0..K).map(|_| rig.open()).collect();
+    for i in 0..K {
+        rig.create(slots[0], &format!("f{i}"));
+    }
+    // Every session needs its own handle: look the files up.
+    let mut handles = Vec::new();
+    for (s, &slot) in slots.iter().enumerate() {
+        let name = format!("f{s}");
+        let (reply, _) = rig.call(slot, op::LOOKUP, [ROOT_HANDLE, 0, name.len() as u64, 0], name.as_bytes());
+        assert_eq!(reply.status, status::OK);
+        handles.push(reply.words[0]);
+    }
+    // The last checkpoint is old: the next is not held.
+    rig.now += SECOND;
+    (rig, slots, handles)
+}
+
+fn write_label() -> u32 {
+    op::WRITE | DURABLE
+}
+
+#[test]
+fn k_sessions_share_one_checkpoint_and_every_answer_is_durable() {
+    let (mut rig, slots, files) = pool_with_files();
+    // What one checkpoint costs the device, from an ordinary durable commit.
+    let before = rig.service.fs().unwrap().device_mut().counts.flushes;
+    rig.call(slots[0], write_label(), [files[0], 0, 0, 1], b"z");
+    let per_checkpoint = rig.service.fs().unwrap().device_mut().counts.flushes - before;
+    rig.now += SECOND;
+    let flushes = rig.service.fs().unwrap().device_mut().counts.flushes;
+    let sequence = rig.service.fs().unwrap().info().sequence;
+    for i in 0..K {
+        let data = format!("value{i}");
+        let submitted = rig.grouped(slots[i], 100 + i as u64, write_label(), [files[i], 0, 0, data.len() as u64], data.as_bytes());
+        assert_eq!(submitted, Submitted::Parked, "session {i} waits for the checkpoint");
+    }
+    // Nothing was made durable yet, and nothing is answered.
+    assert_eq!(rig.service.parked(), K);
+    assert_eq!(rig.service.fs().unwrap().info().sequence, sequence);
+    assert_eq!(rig.service.fs().unwrap().device_mut().counts.flushes, flushes);
+    let flushed = rig.flush();
+    assert_eq!(rig.service.parked(), 0);
+    // One checkpoint: one new commit, and the flushes of one.
+    assert_eq!(rig.service.fs().unwrap().info().sequence, sequence + 1);
+    assert_eq!(rig.service.fs().unwrap().device_mut().counts.flushes, flushes + per_checkpoint);
+    assert_eq!(flushed.len(), K);
+    for (i, f) in flushed.iter().enumerate() {
+        assert_eq!((f.ticket, f.slot, f.reply.status), (100 + i as u64, slots[i], status::OK));
+        assert_eq!(f.reply.words[2], sequence + 1);
+        assert!(!rig.service.fs().unwrap().unsaved());
+        assert_eq!(rig.read(slots[i], files[i]), format!("value{i}").as_bytes());
+    }
+}
+
+#[test]
+fn a_grouped_commit_answers_the_head_and_its_id() {
+    let (mut rig, slots, files) = pool_with_files();
+    let mut ids = Vec::new();
+    for i in 0..2 {
+        let (reply, _) = rig.call(slots[i], op::BEGIN, [0; 4], &[]);
+        let txn = reply.words[0];
+        rig.input(b"abc");
+        let (r, _) = rig.call(slots[i], op::WRITE, [files[i], txn, 0, 3], b"abc");
+        assert_eq!(r.status, status::OK);
+        let submitted = rig.grouped(slots[i], i as u64, op::COMMIT | DURABLE, [txn, 0, 0, 0], &[]);
+        assert_eq!(submitted, Submitted::Parked);
+    }
+    let flushed = rig.flush();
+    for f in &flushed {
+        assert_eq!((f.reply.status, f.reply.out), (status::OK, ID_BYTES));
+        ids.push((f.reply.words[2], f.bytes));
+    }
+    // One commit holds both.
+    assert_eq!(ids[0], ids[1]);
+    let head = rig.service.fs().unwrap().head();
+    assert_eq!(ids[0].0, head);
+    assert_eq!(&ids[0].1[..], &rig.service.fs().unwrap().commit_info(head).unwrap().id[..ID_BYTES]);
+}
+
+#[test]
+fn sync_waits_for_the_group_and_a_clean_pool_answers_at_once() {
+    let (mut rig, slots, files) = pool_with_files();
+    // Nothing unsaved: SYNC has nothing to wait for.
+    let Submitted::Done(reply) = rig.grouped(slots[0], 1, op::SYNC, [0; 4], &[]) else { panic!("held") };
+    assert_eq!(reply.status, status::OK);
+    assert_eq!(rig.service.parked(), 0);
+    // With a commit parked, SYNC joins it.
+    assert_eq!(rig.grouped(slots[1], 2, write_label(), [files[1], 0, 0, 1], b"x"), Submitted::Parked);
+    assert_eq!(rig.grouped(slots[2], 3, op::SYNC, [0; 4], &[]), Submitted::Parked);
+    let flushed = rig.flush();
+    assert_eq!(flushed.iter().map(|f| (f.ticket, f.reply.status)).collect::<Vec<_>>(), [(2, status::OK), (3, status::OK)]);
+    assert_eq!(flushed[1].reply.words[2], rig.service.fs().unwrap().head());
+}
+
+#[test]
+fn a_failed_checkpoint_fails_every_commit_of_the_group() {
+    let (mut rig, slots, files) = pool_with_files();
+    let generation = rig.service.generation();
+    for i in 0..K {
+        assert_eq!(rig.grouped(slots[i], i as u64, write_label(), [files[i], 0, 0, 3], b"new"), Submitted::Parked);
+    }
+    rig.service.fs().unwrap().device_mut().fail_writes_after = Some(0);
+    let flushed = rig.flush();
+    rig.service.fs().unwrap().device_mut().fail_writes_after = None;
+    assert_eq!(flushed.len(), K);
+    assert!(flushed.iter().all(|f| f.reply.status == status::FAILED && f.reply.out == 0), "{flushed:?}");
+    // The pool was opened again, and none of the commits is in it.
+    assert!(rig.service.generation() > generation);
+    for i in 0..K {
+        assert_eq!(rig.read(slots[i], files[i]), b"");
+    }
+    assert_eq!(rig.service.parked(), 0);
+}
+
+#[test]
+fn a_failed_flush_fails_every_commit_of_the_group() {
+    let (mut rig, slots, files) = pool_with_files();
+    for i in 0..K {
+        assert_eq!(rig.grouped(slots[i], i as u64, write_label(), [files[i], 0, 0, 3], b"new"), Submitted::Parked);
+    }
+    rig.service.fs().unwrap().device_mut().fail_flushes_after = Some(0);
+    let flushed = rig.flush();
+    rig.service.fs().unwrap().device_mut().fail_flushes_after = None;
+    assert!(flushed.iter().all(|f| f.reply.status == status::FAILED), "{flushed:?}");
+}
+
+#[test]
+fn a_pool_opened_again_while_commits_wait_answers_them_failed() {
+    let (mut rig, slots, files) = pool_with_files();
+    // Larger than inline, so a read goes to the device.
+    let big = vec![b'a'; 4096];
+    rig.call(slots[1], write_label(), [files[1], 0, 0, big.len() as u64], &big);
+    rig.now += SECOND;
+    assert_eq!(rig.grouped(slots[0], 7, write_label(), [files[0], 0, 0, 3], b"new"), Submitted::Parked);
+    // Another session's read meets a failed device: the pool is opened again
+    // and what was waiting for its checkpoint is gone.
+    let generation = rig.service.generation();
+    rig.service.fs().unwrap().device_mut().fail_reads = 1;
+    assert_eq!(rig.call(slots[1], op::READ, [files[1], 0, 0, 4], &[]).0.status, status::FAILED);
+    assert!(rig.service.generation() > generation);
+    let flushed = rig.flush();
+    assert_eq!(flushed.len(), 1);
+    assert_eq!(flushed[0].reply.status, status::FAILED);
+    assert_eq!(rig.read(slots[0], files[0]), b"");
+}
+
+#[test]
+fn the_gap_policy_a_lone_commit_after_idle_is_not_held() {
+    let (mut rig, slots, files) = pool_with_files();
+    assert_eq!(rig.service.due(), None);
+    assert_eq!(rig.grouped(slots[0], 1, write_label(), [files[0], 0, 0, 1], b"a"), Submitted::Parked);
+    // The last checkpoint is more than a gap old: due already.
+    let due = rig.service.due().unwrap();
+    assert!(due <= rig.now, "{due} {}", rig.now);
+    rig.flush();
+    // A commit within the gap of that checkpoint waits for the gap's end,
+    // measured from that checkpoint.
+    rig.now += 1_000_000;
+    assert_eq!(rig.grouped(slots[1], 2, write_label(), [files[1], 0, 0, 1], b"b"), Submitted::Parked);
+    assert_eq!(rig.service.due().unwrap(), rig.now - 1_000_000 + CHECKPOINT_GAP_NS);
+    assert_eq!(rig.grouped(slots[2], 3, write_label(), [files[2], 0, 0, 1], b"c"), Submitted::Parked);
+    // The same due time for both: they share one checkpoint.
+    assert_eq!(rig.service.due().unwrap(), rig.now - 1_000_000 + CHECKPOINT_GAP_NS);
+    let sequence = rig.service.fs().unwrap().info().sequence;
+    let flushed = rig.flush();
+    assert_eq!(flushed.len(), 2);
+    assert_eq!(rig.service.fs().unwrap().info().sequence, sequence + 1);
+}
+
+#[test]
+fn a_closed_session_leaves_its_ticket_to_be_taken_back() {
+    let (mut rig, slots, files) = pool_with_files();
+    assert_eq!(rig.grouped(slots[0], 11, write_label(), [files[0], 0, 0, 1], b"a"), Submitted::Parked);
+    assert_eq!(rig.grouped(slots[1], 12, write_label(), [files[1], 0, 0, 1], b"b"), Submitted::Parked);
+    rig.service.close(slots[0]);
+    assert_eq!(rig.service.take_orphans(), [11]);
+    let flushed = rig.flush();
+    assert_eq!(flushed.iter().map(|f| f.ticket).collect::<Vec<_>>(), [12]);
+}
+
+/// A power cut anywhere in the grouped checkpoint leaves every commit of the
+/// group or none of them, and the answers are only given after it.
+#[test]
+fn a_power_cut_in_a_grouped_checkpoint_leaves_all_or_none() {
+    let (mut rig, slots, files) = pool_with_files();
+    for i in 0..K {
+        let data = format!("value{i}");
+        assert_eq!(rig.grouped(slots[i], i as u64, write_label(), [files[i], 0, 0, data.len() as u64], data.as_bytes()), Submitted::Parked);
+    }
+    let from = rig.service.fs().unwrap().device_mut().log().len();
+    let flushed = rig.flush();
+    assert_eq!(flushed.len(), K);
+    let device = rig.service.fs().unwrap().device_mut().clone();
+    let log = device.log();
+    let mut whole = 0;
+    for upto in from..=log.len() {
+        for fate in [Fate::Lost, Fate::Kept] {
+            let image = crash_image(device.base(), log, upto, &mut |_| fate);
+            let opened = Fs::open(MemDevice::from_image(image), OpenOptions::default()).expect("a cut leaves a pool that opens");
+            let mut after = Rig::over(opened);
+            let slot = after.open();
+            let mut present = 0;
+            for i in 0..K {
+                let name = format!("f{i}");
+                let (reply, _) = after.call(slot, op::LOOKUP, [ROOT_HANDLE, 0, name.len() as u64, 0], name.as_bytes());
+                assert_eq!(reply.status, status::OK);
+                let value = after.read(slot, reply.words[0]);
+                if value == format!("value{i}").as_bytes() {
+                    present += 1;
+                } else {
+                    assert_eq!(value, b"");
+                }
+            }
+            assert!(present == 0 || present == K, "cut {upto} {fate:?}: {present} of {K} commits");
+            if upto == log.len() {
+                whole = present;
+            }
+        }
+    }
+    assert_eq!(whole, K);
+}

@@ -1787,6 +1787,15 @@ def check_bench(text, used=False):
         if count == 0 or median == 0 or not median <= p90 <= high:
             problems.append(f"commit latency over {count}: median {median} us, p90 {p90} us, max {high} us")
         figures.append(f"commit median {median / 1000:.1f} ms")
+    lone = re.search(r"^bench: lone durable commit after idle over (\d+) commits: median (\d+) us, p90 (\d+) us, max (\d+) us",
+                     text, re.MULTILINE)
+    if not lone:
+        problems.append("no 'bench: lone durable commit after idle' line")
+    else:
+        count, median, p90, high = map(int, lone.groups())
+        if count == 0 or not median <= p90 <= high:
+            problems.append(f"lone commit latency over {count}: median {median} us, p90 {p90} us, max {high} us")
+        figures.append(f"lone commit median {median / 1000:.1f} ms")
     windows = re.findall(r"^files: timing: window: reads (\d+) .*writes (\d+) .*flushes (\d+) ", text, re.MULTILINE)
     if len(windows) < len(BENCH_SIZES) + 1:
         problems.append(f"{len(windows)} 'files: timing: window' lines, wanted {len(BENCH_SIZES) + 1}")
@@ -2296,6 +2305,9 @@ def check_block(text, boot=1, nvme=False, layout=SMALL, reread=True):
         f"files: boot {boot} of this pool",
         "files: churn found " + ("none" if boot == 1 else f"{(boot - 1) * CHURN}"),
         f"files: durable {boot * CHURN}",
+        # The second client, committing at the same time (group commit).
+        "files: churn2 found " + ("none" if boot == 1 else f"{(boot - 1) * CHURN}"),
+        f"files: durable2 {boot * CHURN}",
         "files: a block past the data partition was refused",
         f"files: opened a pool of {size} KiB on the data partition through the driver",
         *([f"files: read boot {boot} back from the data partition"] if reread else []),
@@ -2310,10 +2322,10 @@ def check_block(text, boot=1, nvme=False, layout=SMALL, reread=True):
     return problems
 
 
-def durable(text):
-    """The highest commit the client was answered for, as far as the log has
-    whole lines; 0 for none."""
-    return max((int(k) for k in re.findall(r"^files: durable (\d+)\n", text, re.MULTILINE)), default=0)
+def durable(text, tag=""):
+    """The highest commit the client (the second one, with `tag` "2") was
+    answered for, as far as the log has whole lines; 0 for none."""
+    return max((int(k) for k in re.findall(rf"^files: durable{tag} (\d+)\n", text, re.MULTILINE)), default=0)
 
 
 def run_crash(machine, name, log, timeout):
@@ -2329,6 +2341,7 @@ def run_crash(machine, name, log, timeout):
     make_disk(disk, layout)
     outside = outside_gate(disk, layout)
     answered = 0
+    answered_second = 0
     for n in range(1, machine["kills"] + 2):
         last = n > machine["kills"]
         step = f"boot {n}"
@@ -2351,6 +2364,16 @@ def run_crash(machine, name, log, timeout):
             answered = max(durable(text), held)
             if not last and answered >= held + CHURN:
                 wrong.append("the churn had ended: the kill was not among the writes")
+        # The second client's commits are grouped with the first's: answered
+        # for means durable for it as well.
+        line = re.search(r"^files: churn2 found (\d+|none)$", text, re.MULTILINE)
+        if not line:
+            wrong.append("missing 'files: churn2 found'")
+        else:
+            held = 0 if line.group(1) == "none" else int(line.group(1))
+            if held < answered_second:
+                wrong.append(f"LOST: the pool holds commit {held} of the second client and it was answered for {answered_second}")
+            answered_second = max(durable(text, "2"), held)
         if found:
             wrong.append(found)
         if last:

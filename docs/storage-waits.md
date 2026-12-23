@@ -54,3 +54,23 @@ chunk reads each chunk from the device once. Limits:
 
 `files` (`DISK_PAGES`) and `store` (`MAX_PAGES`) both use `nacre_blk::SESSION_PAGES`
 (128 pages, 512 KiB); a build fails if they could disagree.
+
+## The checkpoint gap and group commit
+
+Constants in `files/src/service/group.rs` (`nacre_files::service::group`),
+the service's policy and not a driver wait:
+
+| Constant | Value | Meaning |
+|---|---|---|
+| `CHECKPOINT_GAP_NS` | 20 ms | At most one checkpoint this often (F-16); the first after an idle period is not held |
+| `CHECKPOINT_EVERY_NS` | 5 s | Changes not yet durable are made so after this long |
+| `DRAIN_MAX` | 8 (`SESSIONS`) | Requests already queued that are taken before a due checkpoint |
+| `REPLY_OBJECTS` | 9 (`SESSIONS` + 1) | Reply objects: one to receive with, one for each parked call |
+
+Durable commits that arrive within one gap share one checkpoint
+(`docs/design-storage-perf.md` 4.13). The wait a client sees is therefore up
+to the gap plus the checkpoint, and a driver call inside the checkpoint is
+bounded as above; a parked client must outwait both: its deadline is at
+least `STORE_CALL_WAIT_NS`, far above 20 ms plus one checkpoint, but a
+client that gives a `files` call a shorter deadline may time out before the
+group's checkpoint and then find its commit durable.
