@@ -567,6 +567,7 @@ fn zero_steps(up: &mut Up) -> Result<(), &'static str> {
         }
     })
     .map_err(|why| match why {
+        ZeroError::Drive(Error::Stuck) => end_stuck(),
         ZeroError::Drive(Error::Refused) => "the command gate refused a command of the driver's own",
         ZeroError::Drive(_) => "the drive failed or did not answer a command",
         ZeroError::NotZero(_) => "a block of the window did not read back as zero",
@@ -644,7 +645,18 @@ fn describe(why: Error) -> &'static str {
         Error::Status(_) => "the controller failed a command",
         Error::Invalid => "a request does not fit",
         Error::Gone => "it is retired",
+        Error::Stuck => end_stuck(),
     }
+}
+
+/// The controller was told to stop and did not report `CSTS.RDY` = 0: it may
+/// still master memory the session's window maps. Nothing is answered and
+/// nothing more is served. The program ends, so the kernel destroys its
+/// budget and turns bus mastering off; root's supervision sees a driver end
+/// (a rewire, or the cascade) as for any other.
+fn end_stuck() -> ! {
+    println!("nvme: the controller did not stop when told to; ending so that bus mastering is turned off");
+    user::exit()
 }
 
 /// A space-padded ASCII field of Identify.

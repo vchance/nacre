@@ -172,6 +172,24 @@ PRPs: the client buffer is one contiguous window, so a transfer of n pages
 is PRP1 = its first page and, past two pages, PRP2 = a list page of the
 rest. 2 MiB is 512 pages, so one list page always suffices.
 
+**Retire waits for the controller to stop.** Every retire (timeout, `CSTS.CFS`,
+a completion that was not asked for, an unusable controller, a failed
+shutdown) clears `CC.EN` and then waits for `CSTS.RDY` = 0 within `CAP.TO`
+(at most 20 s) before the call is answered, because the session's DMA window
+is still mapped and a command the controller still runs could write into
+memory the client then reuses. If `RDY` does not drop (or the registers read
+all ones) the error is `Stuck`, not the cause: the driver prints, **ends
+itself** (`exit`), and answers nothing. The kernel destroys its budget and
+turns bus mastering off (`docs/restart-r5.md` 2); root sees a driver end, so
+`files` is rewired or the cascade runs as for any other end. `block` does the
+same after a request that did not finish: a device reset, waiting for status
+0 (1 s), and the program ends if it does not read 0 (before, it wrote
+`FAILED` and answered `TIMEOUT` with the chain possibly live). Host tests: the
+fake keeps `RDY` = 1 for N reads then drops, or never drops; no answer is
+produced before `RDY` = 0. Not shown: a controller that is slow to reset
+under QEMU (its NVMe resets at once, and there is no option to slow it), and
+real hardware.
+
 One request in flight (one `CALL` per request, as `block`). Deadline 5 s
 **(chosen, not measured)**; a timeout retires the device for the boot, as
 `block` does. NVMe could reset itself (`CC.EN` 1 → 0) without the kernel;

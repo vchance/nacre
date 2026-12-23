@@ -27,6 +27,11 @@ pub struct Fake {
     pub silent_after: Option<usize>,
     /// The drive never reports a shutdown done.
     pub shutdown_stuck: bool,
+    /// After `CC.EN` is cleared, `CSTS.RDY` stays 1 for this many reads of `CSTS`.
+    pub slow_disable: u32,
+    /// `CSTS.RDY` never drops after `CC.EN` is cleared.
+    pub never_disables: bool,
+    pending_disable: Option<u32>,
     /// `CC` as last written, shutdown notification and all.
     pub shutdowns: u32,
     pub status: u16,
@@ -69,6 +74,9 @@ impl Fake {
             command_ns: 0,
             silent_after: None,
             shutdown_stuck: false,
+            slow_disable: 0,
+            never_disables: false,
+            pending_disable: None,
             shutdowns: 0,
             status: 0,
             admin_opcodes: Vec::new(),
@@ -158,7 +166,17 @@ impl Hw for Fake {
             0x00 => 63 | 2 << 24,
             0x04 => 1 << 5,
             0x14 => self.cc,
-            0x1c => self.csts,
+            0x1c => {
+                if let Some(left) = self.pending_disable {
+                    if left == 0 {
+                        self.pending_disable = None;
+                        self.csts &= !1;
+                    } else {
+                        self.pending_disable = Some(left - 1);
+                    }
+                }
+                self.csts
+            }
             _ => 0,
         }
     }
@@ -190,7 +208,13 @@ impl Hw for Fake {
                     };
                     self.queues[1] = FakeQueue::default();
                 } else if value & 1 == 0 {
-                    self.csts = 0;
+                    if self.never_disables && self.csts & 1 != 0 {
+                        // RDY stays.
+                    } else if self.slow_disable > 0 && self.csts & 1 != 0 {
+                        self.pending_disable = Some(self.slow_disable);
+                    } else {
+                        self.csts = 0;
+                    }
                 }
             }
             0x28 => {

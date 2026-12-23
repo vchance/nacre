@@ -55,6 +55,8 @@ const CLIENT_IOVA: u64 = 0x2000_0000;
 const PAGE: usize = 4096;
 /// How long a reset may take before the device is not used.
 const RESET_PATIENCE_NS: u64 = 100_000_000;
+/// How long the reset that retires a device with a request in doubt may take.
+const RETIRE_PATIENCE_NS: u64 = 1_000_000_000;
 /// How long one read may take. The note leaves the number to the driver.
 const PATIENCE_NS: u64 = nacre_blk::VIRTIO_PATIENCE_NS;
 // A device may sample the old vector before publishing the used entry.
@@ -369,6 +371,22 @@ impl Device for Virtio {
     }
 }
 
+/// Retires the device after a request that did not finish: resets it and
+/// waits until it reads status 0 (virtio 1.2, section 2.4.2), so that the
+/// chain it still holds cannot be worked on, and its data cannot be written,
+/// after the call is answered and the client's window reused. `FAILED` alone
+/// stops nothing. If the device does not reset, it may still master memory:
+/// the program ends, the kernel destroys its budget and turns bus mastering
+/// off, and nothing is answered.
+fn retire(regs: &mut Mmio) {
+    let give_up = clock().saturating_add(RETIRE_PATIENCE_NS);
+    if reset_first(regs, || clock() > give_up).is_err() {
+        println!("block: the device did not reset when retired; ending so that bus mastering is turned off");
+        user::exit();
+    }
+    fail(regs);
+}
+
 fn kick(
     regs: &mut Mmio,
     notify: usize,
@@ -396,7 +414,7 @@ fn kick(
     write16(notify, 0);
     let used = QUEUE_AT + layout.device as usize + USED_IDX;
     if !wait_used(regs, used, *posted) {
-        fail(regs);
+        retire(regs);
         return Err(());
     }
     Ok(read8(QUEUE_AT + chain.status_at))
