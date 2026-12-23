@@ -338,6 +338,7 @@ impl Service {
                 reply_of(self.write(block, words[1], buf, false).err().unwrap_or(Status::Ok))
             }
             Action::Flush => reply_of(self.flush().err().unwrap_or(Status::Ok)),
+            Action::Vector { write, count } => self.vector(write, count, buf),
             Action::Narrow { start, blocks, write } => {
                 self.range_start = start;
                 self.range_blocks = blocks;
@@ -345,6 +346,42 @@ impl Service {
                 reply_of(Status::Ok)
             }
         }
+    }
+
+    /// A vectored call: `buf` is the session's buffer, whose first page is the
+    /// list. The list is copied out and admitted whole before any extent is
+    /// performed, and the extents are then performed one after the other, as the
+    /// driver does at depth 1. A failing extent ends the call, and its index is
+    /// in word 1 of the answer.
+    fn vector(&mut self, write: bool, count: u64, buf: &mut [u8]) -> (u32, [u64; 4]) {
+        let Some(needed) = crate::vector::list_bytes(count) else {
+            return reply_of(Status::Invalid);
+        };
+        if buf.len() < needed {
+            return reply_of(Status::Invalid);
+        }
+        let list = buf[..needed].to_vec();
+        let plan = match crate::vector::plan(&self.limits(), write, count, &list) {
+            Ok(plan) => plan,
+            Err(status) => return reply_of(status),
+        };
+        if plan.list().iter().any(|e| (e.offset + u64::from(e.bytes)) as usize > buf.len()) {
+            return reply_of(Status::Invalid);
+        }
+        for (index, e) in plan.list().iter().enumerate() {
+            let part = &mut buf[e.offset as usize..(e.offset + u64::from(e.bytes)) as usize];
+            let done = if write {
+                self.write(e.block, e.count, part, false)
+            } else {
+                self.read(e.block, e.count, part)
+            };
+            if let Err(status) = done {
+                let (label, mut words) = reply_of(status);
+                words[1] = index as u64;
+                return (label, words);
+            }
+        }
+        reply_of(Status::Ok)
     }
 
     /// Opens the one session.

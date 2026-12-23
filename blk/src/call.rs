@@ -49,6 +49,16 @@ pub mod op {
     /// the next starts, so the driver never holds the session of a dead client
     /// against its successor (`docs/restart-r5.md`).
     pub const RELEASE: u32 = 11;
+    /// (count of extents). The first page of the buffer lists the extents
+    /// ([`crate::EXTENT_BYTES`] each), the device reads each into its place in
+    /// the buffer. All or nothing at admission; at depth 1 one extent after
+    /// the other. Never mixed with writes. A failure answers the first failing
+    /// extent's index in word 1 (`docs/design-storage-perf.md` section 9).
+    pub const READV: u32 = 12;
+    /// (count of extents, 0, 0 for no `FUA`). As [`READV`], the device
+    /// writes each extent from its place in the buffer. The extents' blocks
+    /// are pairwise disjoint. Durable only after a later [`FLUSH`], as a `WRITE`.
+    pub const WRITEV: u32 = 13;
 }
 
 /// The badge every client's capability to the driver carries. A badge is set
@@ -84,7 +94,7 @@ pub const FIRST_START_BADGES: [u64; 3] = [CLIENT_BADGE, FIRST_FILES_BADGE, PROBE
 /// opened the session may make it. `INFO`, `RANGE` and the rest name no
 /// buffer: a client reads the disk's size before it opens its session.
 pub const fn uses_session(label: u32) -> bool {
-    matches!(label, op::READ | op::WRITE | op::FLUSH | op::DISCARD | op::DERIVE)
+    matches!(label, op::READ | op::WRITE | op::FLUSH | op::DISCARD | op::DERIVE | op::READV | op::WRITEV)
 }
 
 /// The most sessions a driver holds at once: one per client badge, each with
@@ -390,6 +400,14 @@ pub enum Action {
     },
     /// A flush with no payload.
     Flush,
+    /// A vectored read or write of `count` extents, listed in the buffer. The
+    /// list has not been read: the driver copies it out and [`crate::plan`]s it.
+    Vector {
+        /// A write ([`op::WRITEV`]).
+        write: bool,
+        /// Extents the call says it carries.
+        count: u64,
+    },
     /// The session's range is now this.
     Narrow {
         /// First logical block.
@@ -453,6 +471,22 @@ pub fn admit(limits: &Limits, label: u32, words: [u64; 4]) -> Result<Action, Sta
             let (sector, bytes) = transfer(limits, words[0], words[1])?;
             Ok(Action::Write { block: words[0], sector, bytes })
         }
+        op::READV | op::WRITEV => {
+            let write = label == op::WRITEV;
+            if !limits.open || words[1] != 0 || words[3] != 0 || (!write && words[2] != 0) {
+                return Err(Status::Invalid);
+            }
+            if write && words[2] != 0 {
+                return Err(Status::Unsupported);
+            }
+            if write && (limits.writes_refused || !limits.range_write) {
+                return Err(Status::ReadOnly);
+            }
+            if crate::vector::list_bytes(words[0]).is_none() {
+                return Err(Status::Invalid);
+            }
+            Ok(Action::Vector { write, count: words[0] })
+        }
         op::FLUSH => {
             if !limits.open {
                 return Err(Status::Invalid);
@@ -500,7 +534,7 @@ pub fn inside(first: u64, blocks: u64, start: u64, count: u64) -> bool {
     count != 0 && start >= first && end <= window_end
 }
 
-fn transfer(limits: &Limits, block: u64, count: u64) -> Result<(u64, u32), Status> {
+pub(crate) fn transfer(limits: &Limits, block: u64, count: u64) -> Result<(u64, u32), Status> {
     if !limits.open {
         return Err(Status::Invalid);
     }

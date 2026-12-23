@@ -17,6 +17,7 @@ mod admit;
 mod call;
 mod regs;
 mod service;
+mod vector;
 mod virtio;
 
 pub use admit::{decide, features_of, BeforeClaim, Mark, Negotiated, Offer, Refuse};
@@ -28,6 +29,7 @@ pub use regs::{
     ResetStuck, BAR_BYTES,
 };
 pub use service::{Disk, Info, Service, Status};
+pub use vector::{entry, list_bytes, plan, Extent, Plan, EXTENT_BYTES, LIST_BYTES, MAX_EXTENTS};
 pub use virtio::{
     blocks_of, descriptor, device_config, header, notify_at, queue_parts, queue_size, read_chain,
     request_chain, sector_of, virtqueue, Chain, ReadChain, Virtqueue, ACCESS_PLATFORM, AVAIL_IDX,
