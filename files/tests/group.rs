@@ -420,3 +420,23 @@ fn calls_that_are_not_kept_take_no_reply_object() {
     assert_eq!(pool.idle(), REPLY_OBJECTS - 1);
     assert!(pool.take_if(true).is_some());
 }
+
+/// How many reply objects the program makes from the free capability slots,
+/// and when it refuses to start.
+#[test]
+fn the_pool_is_sized_by_the_free_slots_with_a_margin() {
+    use nacre_files::service::group::{OPEN_SLOTS, REPLY_OBJECTS, SLOT_MARGIN, slots_fit, spare_objects};
+    use nacre_files::proto::SESSIONS;
+    let need = SESSIONS + OPEN_SLOTS;
+    assert_eq!(spare_objects(0), 0);
+    assert_eq!(spare_objects(need + SLOT_MARGIN), 0, "nothing is left over: not grouped");
+    assert_eq!(spare_objects(need + SLOT_MARGIN + 1), 1);
+    assert_eq!(spare_objects(1000), REPLY_OBJECTS - 1);
+    // After the objects are made, what is left must still hold the sessions.
+    for free in 0..64 {
+        let made = spare_objects(free);
+        assert!(slots_fit(free - made.min(free)) || free < need, "free {free}: {made} made leave too few");
+    }
+    assert!(!slots_fit(need - 1));
+    assert!(slots_fit(need));
+}

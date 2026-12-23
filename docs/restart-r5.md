@@ -220,7 +220,11 @@ Test: the test kernels' options image takes `driver-stuck=N`
 (`nacre_supervise::kills::parse_driver_stuck`); root gives the first driver the
 request number in its argument (`nacre_blk::driver::with_stuck`) and the driver
 reads it only if it is also traced (the options image), so no stick build
-carries it. At its Nth write or flush the driver ends itself as above, root
+carries it. Root also gives the first driver a notification (slot 5) and
+signals it when the client's churn first asks for a kill (`root: the driver's
+end is armed`); the driver counts its writes and flushes from that signal, so
+that N (40 in the matrix) lands inside the churn whatever the boot's timing.
+At its Nth write or flush after it the driver ends itself as above, root
 acts on no kill of the client's, and the matrix lines `x86-nvme-stuck` and
 `x86-virtio-blk-stuck` require the line, root seeing the end, 0 IOMMU faults,
 the file service rewired (not restarted) and the pool intact.

@@ -52,6 +52,29 @@ pub const DRAIN_MAX: usize = SESSIONS;
 /// [`super::Service::flush`] answers it.
 pub const REPLY_OBJECTS: usize = SESSIONS + 1;
 
+/// What a full set of sessions needs of the capability table, besides the
+/// reply objects: a token for each, and the three an `OPEN` and the next
+/// receive hold at once (the window, the endpoint and the memory handed out).
+pub const OPEN_SLOTS: usize = 3;
+/// Slots kept beyond that: the heap may take one when it grows.
+pub const SLOT_MARGIN: usize = 2;
+
+/// How many reply objects (besides the one a call is received with) the
+/// program makes, given `free` slots (counted after everything else is
+/// made, the heap's among it): what is left after `SESSIONS` tokens,
+/// [`OPEN_SLOTS`] and [`SLOT_MARGIN`], at most [`REPLY_OBJECTS`] - 1. Zero
+/// means commits are not grouped.
+pub fn spare_objects(free: usize) -> usize {
+    free.saturating_sub(SESSIONS + OPEN_SLOTS + SLOT_MARGIN).min(REPLY_OBJECTS - 1)
+}
+
+/// Whether `free` slots (after the reply objects are made) leave what a full
+/// set of sessions needs: the program refuses to start otherwise, rather than
+/// stop at the eighth `OPEN`.
+pub fn slots_fit(free: usize) -> bool {
+    free >= SESSIONS + OPEN_SLOTS
+}
+
 /// When a checkpoint for commits parked now may be made: a gap after the
 /// last one began. Already past after an idle period.
 #[must_use]

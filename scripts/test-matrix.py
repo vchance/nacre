@@ -911,7 +911,8 @@ def nvme_restart_machine(rewire=None, grouped=True):
 def stuck_machine(nvme):
     """`x86-files-rewire` (or `x86-nvme-rewire`) with no kill from the root
     task: the first storage driver ends itself, at its Nth write or flush after
-    the churn has begun, as it does when its device does not stop
+    the root task has armed it (the churn's first ask for a kill), as it does
+    when its device does not stop
     (docs/restart-r5.md, "A driver that ends itself"). The option is
     `driver-stuck=N`, read only from the test kernels' options image. The file
     service is rewired onto the second instance and the pool must be whole."""
@@ -922,11 +923,10 @@ def stuck_machine(nvme):
     command = [a.replace(old, stick) for a in base["command"]]
     assert command != base["command"]
     note = "the " + ("NVMe" if nvme else "virtio-blk") + " driver ends itself as if its device did not stop; the file service is rewired"
-    # About 1800 traced writes and flushes come before the churn (the boot's
-    # own churn and its second client, grouped: it varies by some tens with
-    # the timing); the request asked for is well inside it (the run checks that
-    # it was).
-    return dict(base, name=name, command=command, note=note, stuck=2000 if nvme else 2020, kills=1)
+    # N counts from the root task's arming, when the client's churn asks for its
+    # first kill (the driver does not count the boot's writes before it), so
+    # a small N lands inside the churn whatever the boot's timing.
+    return dict(base, name=name, command=command, note=note, stuck=40, kills=1)
 
 
 def nvme_giveup_machine():
@@ -2539,6 +2539,8 @@ def run_restart_once(machine, name, log, timeout, seed):
                 else "block: the device did not stop when told to; ending so that bus mastering is turned off")
         if text.count(line) != 1:
             problems.append(f"the stuck line was printed {text.count(line)} times, wanted 1")
+        if text.count("root: the driver's end is armed") != 1:
+            problems.append("the root task did not arm the driver's end exactly once")
         if ended != 0:
             problems.append(f"the root task ended {what} {ended} times, wanted none: the driver ended itself")
         if "root: the storage driver (instance 0) ended" not in text:

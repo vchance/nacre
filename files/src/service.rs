@@ -584,6 +584,7 @@ impl<D: BlockDevice + Clone> Service<D> {
         self.interrupted = None;
         if self.generation & u64::from(u32::MAX) == u64::from(u32::MAX) {
             self.lost_at = expected;
+            self.detached = true;
             return Err(RewireError::Exhausted);
         }
         // A parked request of the opening the driver went under is of the one
@@ -612,6 +613,10 @@ impl<D: BlockDevice + Clone> Service<D> {
                     self.alarm = true;
                     self.loss_read_only = true;
                     self.lost_at = expected;
+                    // No pool is open: the service is still waiting for a
+                    // driver, so that a second `REWIRE` is not probed against
+                    // the one that just failed.
+                    self.detached = true;
                     return Err(RewireError::NotThePool);
                 }
                 self.fs = Some(fs);
@@ -620,6 +625,7 @@ impl<D: BlockDevice + Clone> Service<D> {
             Err(error) => {
                 self.loss_read_only = true;
                 self.lost_at = expected;
+                self.detached = true;
                 Err(RewireError::Open(error))
             }
         }
@@ -770,7 +776,7 @@ impl<D: BlockDevice + Clone> Service<D> {
         // Members of an opening that is gone are answered now, before the
         // checkpoint: it is not theirs (it may be the same number as their
         // target, made for another request).
-        let mut answered: Vec<Flushed> = stale.into_iter().map(|p| self.refused(p, status::FAILED)).collect();
+        let mut answered: Vec<Flushed> = stale.into_iter().map(|p| self.refused_stale(p)).collect();
         if parked.is_empty() {
             return answered;
         }
@@ -813,9 +819,11 @@ impl<D: BlockDevice + Clone> Service<D> {
         parked
             .into_iter()
             .map(|p| {
+                if p.generation != self.generation {
+                    return self.refused_stale(p);
+                }
                 let resolution = match after {
                     None => Resolution::Failed,
-                    Some(_) if p.generation != self.generation => Resolution::Failed,
                     Some(after) => attach::resolve(
                         op::COMMIT | DURABLE,
                         0,
@@ -842,6 +850,14 @@ impl<D: BlockDevice + Clone> Service<D> {
             .collect()
     }
 
+    /// A parked request of an opening of the pool that is gone: what it did is
+    /// not in the pool. `SYNC` says `LOST` of what was acknowledged and is not
+    /// durable; the others `FAILED`.
+    fn refused_stale(&mut self, parked: Parked) -> Flushed {
+        let status = if parked.owed == Owed::Sync { status::LOST } else { status::FAILED };
+        self.refused(parked, status)
+    }
+
     /// A parked request answered without the checkpoint it waited for.
     fn refused(&mut self, parked: Parked, status: u32) -> Flushed {
         self.release_handle(&parked);
@@ -864,7 +880,7 @@ impl<D: BlockDevice + Clone> Service<D> {
     /// What a parked request is told, given the checkpoint's outcome.
     fn answer(&mut self, parked: Parked, outcome: Result<u64, u32>) -> Flushed {
         match outcome {
-            _ if parked.generation != self.generation => self.refused(parked, status::FAILED),
+            _ if parked.generation != self.generation => self.refused_stale(parked),
             _ if self.fs.is_none() => self.refused(parked, status::FAILED),
             Err(status) => self.refused(parked, status),
             Ok(sequence) => self.answer_landed(parked, sequence),

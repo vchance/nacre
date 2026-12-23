@@ -18,7 +18,7 @@ use nacre_blk::{answer, driver, info_flag, op};
 use nacre_supervise::netkill::Rewire;
 use nacre_supervise::{Action, FILES_MAX_INSTANCE, Latch, Pending, Spec, Supervisor, kills};
 use user::boot::Boot;
-use user::rights::{ALL, CONTROL, GRANT, READ, RECEIVE, SEND, SIGNAL};
+use user::rights::{ALL, CONTROL, GRANT, READ, RECEIVE, SEND, SIGNAL, WAIT};
 use user::spawn::{DEEP_STACK_PAGES, Give};
 use user::{
     BUDGET, Message, call, clock, create_notification, delete, derive, destroy, domain_end, domain_info, println,
@@ -78,6 +78,12 @@ const DRIVER_FUNCTION: u64 = 2;
 const DRIVER_SERVING: u64 = 3;
 /// The slot of the signal that says a traced request is in flight.
 const DRIVER_INFLIGHT_SLOT: u64 = 4;
+/// The notification that arms a `driver-stuck=N` end: the driver counts its
+/// writes and flushes from the signal, which the supervisor gives when the
+/// client's churn asks for its first kill.
+const DRIVER_ARM_SLOT: u64 = 5;
+/// The supervisor's signalling capability for it (0: none).
+static DRIVER_ARM: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 
 /// One running instance of the driver. Its budget is kept (with `DESTROY`):
 /// destroying it, after the domain has ended, takes the DMA space, the
@@ -130,7 +136,7 @@ pub fn start_driver(
     mode: u64,
 ) -> Option<Driver> {
     let name = if nvme { "nvme" } else { "block" };
-    let mut gives = [give(CONTROL_SLOT as u64, 0, CONTROL, 0); 5];
+    let mut gives = [give(CONTROL_SLOT as u64, 0, CONTROL, 0); 6];
     let mut count = 1;
     // With the boot options file (the test kernels) writes and flushes are traced.
     let trace = !boot.image("options").is_empty();
@@ -158,6 +164,15 @@ pub fn start_driver(
         match kills::parse_driver_stuck(boot.image("options")) {
             Ok(at) => argument = driver::with_stuck(argument, at),
             Err(why) => println!("root: WRONG, the boot options: {why}"),
+        }
+    }
+    if trace && instance == 0 && mode == driver::SERVE && function.is_some() && driver::stuck_at(argument) != 0 {
+        if let Ok(arm) = create_notification(BUDGET) {
+            if let Ok(signal) = derive(arm, SIGNAL, 1) {
+                DRIVER_ARM.store(signal, core::sync::atomic::Ordering::Relaxed);
+                gives[count] = give(arm, DRIVER_ARM_SLOT, WAIT, 0);
+                count += 1;
+            }
         }
     }
     let (domain, budget) =
@@ -543,11 +558,20 @@ fn supervise(st: &mut State<'_>, grants: u64) -> Result<(), &'static str> {
     // A run that has the driver end itself (`driver-stuck=N`) ends nothing
     // else: the client's asks for a kill are not acted on, and the end it sees
     // is the driver's own.
+    let mut armed = false;
     let stuck_run = kills::parse_driver_stuck(boot.image("options")).is_ok_and(|at| at != 0);
     loop {
         let bits = wait_until(events, 0, give_up).map_err(|_| "the second reader did not end")?;
         if bits & ev::SERVING != 0 {
             policy.ready(1, clock());
+        }
+        if bits & ev::KILL != 0 && stuck_run && !armed {
+            // The churn has begun: the driver counts its writes from here.
+            armed = true;
+            let arm = DRIVER_ARM.load(core::sync::atomic::Ordering::Relaxed);
+            if arm != 0 && user::signal(arm).is_ok() {
+                println!("root: the driver's end is armed");
+            }
         }
         if bits & ev::KILL != 0 && !stuck_run {
             // Not at once: the client commits meanwhile, so that where the end

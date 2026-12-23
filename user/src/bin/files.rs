@@ -791,6 +791,25 @@ struct Server<D: BlockDevice + Clone> {
 }
 
 impl<D: BlockDevice + Clone> Server<D> {
+    /// A reply object to receive with while a call stays bound to the current
+    /// one, if `needed`: from the pool, or, with no pool (commits not grouped),
+    /// made for the call that waits for the driver (W2).
+    fn fresh(&mut self, needed: bool) -> Option<u64> {
+        if !needed {
+            return None;
+        }
+        self.replies.take().or_else(|| if UNGROUPED.load(Ordering::Relaxed) { create_reply(BUDGET).ok() } else { None })
+    }
+
+    /// A reply object answered: back to the pool, or, with no pool, deleted.
+    fn release(&mut self, object: u64) {
+        if UNGROUPED.load(Ordering::Relaxed) {
+            let _ = delete(object);
+        } else {
+            self.replies.give(object);
+        }
+    }
+
     /// One request of the session in `slot`, from the copy of its bytes to the
     /// answer. Nothing is answered if the driver went under it.
     fn serve(&mut self, answer: u64, slot: usize, label: u32, words: [u64; 4]) -> Served {
@@ -892,12 +911,12 @@ impl<D: BlockDevice + Clone> Server<D> {
                 }
             }
             let sent = reply(one.ticket, &Message::new(one.reply.status, one.reply.words));
-            self.replies.give(one.ticket);
             if sent == Err(Error::Gone) {
                 // The client went while it waited: its session goes with it.
                 self.service.close(one.slot);
-                place.reclaim();
+                self.shared[one.slot].reclaim();
             }
+            self.release(one.ticket);
         }
     }
 
@@ -961,7 +980,13 @@ fn run_service<D: Rewirable>(
     // and the next receive: `outcome`'s `spare`), and the reply objects of
     // parked calls are made from the rest. With fewer than one, durable
     // commits are not grouped (each is made durable inside its request).
-    let spare_reply_objects = slots::free().saturating_sub(SESSIONS + 3).min(REPLY_OBJECTS - 1);
+    // The heap in one object, before the count: it takes a slot, and this
+    // program has few, which are the sessions' (`docs/filesystem-service.md`,
+    // "Slots").
+    if !user::heap::reserve(HEAP_BYTES) {
+        println!("files: the budget does not pay for a heap of {} KiB in one piece", HEAP_BYTES / 1024);
+    }
+    let spare_reply_objects = if UNGROUPED.load(Ordering::Relaxed) { 0 } else { group::spare_objects(slots::free()) };
     let mut spare_objects = Vec::with_capacity(spare_reply_objects);
     for _ in 0..spare_reply_objects {
         spare_objects.push(create_reply(BUDGET)?);
@@ -969,12 +994,11 @@ fn run_service<D: Rewirable>(
     if spare_reply_objects == 0 {
         UNGROUPED.store(true, Ordering::Relaxed);
     }
-    println!("files: {} calls can wait for a checkpoint at once", spare_reply_objects);
-    // The heap in one object: this program has few slots, and they are the
-    // sessions' (`docs/filesystem-service.md`, "Slots").
-    if !user::heap::reserve(HEAP_BYTES) {
-        println!("files: the budget does not pay for a heap of {} KiB in one piece", HEAP_BYTES / 1024);
+    if !group::slots_fit(slots::free()) {
+        println!("files: WRONG, {} free capability slots do not leave room for {SESSIONS} sessions", slots::free());
+        return Err(Error::Full);
     }
+    println!("files: {} calls can wait for a checkpoint at once", spare_reply_objects);
     // Neither identifier is a secret: the times of this start will do.
     let started = now([0; 16]);
     let mut boot = [0u8; 16];
@@ -1053,7 +1077,7 @@ fn run_service<D: Rewirable>(
             // A call applied and waiting whose session closed: its outcome is
             // unknown to it.
             let _ = reply(ticket, &Message::new(status::NO_SESSION, [0; 4]));
-            server.replies.give(ticket);
+            server.release(ticket);
         }
         if server.service.parked() == 0 {
             // Nothing waits (a group may have emptied through orphans).
@@ -1076,7 +1100,11 @@ fn run_service<D: Rewirable>(
         };
         // One capability may come with a call: the token, at `OPEN`, or the
         // new range, at `REWIRE`.
-        let incoming = match receive(wiring::SERVICE, answer, 1, deadline) {
+        // With no free slot there is no window for a capability: the call is
+        // received without one and an `OPEN` is refused, rather than the
+        // service ending (`slots::free` is the library's own count).
+        let accept = u64::from(slots::free() > 0);
+        let incoming = match receive(wiring::SERVICE, answer, accept, deadline) {
             Ok(incoming) => incoming,
             Err(Error::TimedOut) => {
                 if !attachment.detached() && server.service.due().is_some_and(|due| clock() >= due) {
@@ -1091,6 +1119,11 @@ fn run_service<D: Rewirable>(
         };
         if checkpoint_due {
             server.drained += 1;
+        }
+        if accept == 0 && incoming.message.label == op::OPEN {
+            println!("files: no free capability slot: an OPEN is refused");
+            let _ = reply(answer, &Message::new(status::FULL, [0; 4]));
+            continue;
         }
         let (label, words) = (incoming.message.label, incoming.message.words);
         let came = Some(u64::from(incoming.message.slots[0])).filter(|&slot| slot != u64::from(user::NO_SLOT));
@@ -1195,7 +1228,7 @@ fn run_service<D: Rewirable>(
             Verdict::Park => {
                 // Keep the caller bound to this reply object and receive with
                 // another: the call waits, it is not lost (docs/restart-w2.md).
-                match server.replies.take() {
+                match server.fresh(true) {
                     Some(fresh) => {
                         attachment.park(slot, Waiting { reply: answer, badge: incoming.badge, label, words, interrupted: None });
                         answer = fresh;
@@ -1214,10 +1247,11 @@ fn run_service<D: Rewirable>(
         // A request that waits for a checkpoint needs a reply object to
         // receive the next call with: if every one is bound, the checkpoint
         // is waited for first (attached here: a detached service parks).
-        if server.replies.exhausted() {
+        // (Not grouped: nothing waits, and the pool is empty by design.)
+        if !UNGROUPED.load(Ordering::Relaxed) && server.replies.exhausted() {
             wait_gap_and_flush(&mut server, &mut attachment);
             if server.replies.exhausted() {
-                let _ = reply(answer, &plain(status::FULL, [0; 4]));
+                let _ = reply(answer, &Message::new(status::FULL, [0; 4]));
                 continue;
             }
         }
@@ -1236,7 +1270,7 @@ fn run_service<D: Rewirable>(
                 let interrupted = server.service.take_interrupted().map(|i| (i, 0));
                 // An object is taken only to keep a request that can be
                 // answered after the rewire: taken for none, it would be lost.
-                match (server.replies.take_if(interrupted.is_some()), interrupted) {
+                match (server.fresh(interrupted.is_some()), interrupted) {
                     (Some(fresh), Some(_)) => {
                         attachment.park_interrupted(slot, Waiting { reply: answer, badge: incoming.badge, label, words, interrupted });
                         answer = fresh;
@@ -1372,7 +1406,7 @@ fn drain<D: Rewirable>(server: &mut Server<D>, attachment: &mut Attachment<Waiti
         // The client may have gone and its place been given to another.
         let Some(slot) = server.service.session_of(waiting.badge) else {
             let _ = reply(waiting.reply, &Message::new(status::NO_SESSION, [0; 4]));
-            server.replies.give(waiting.reply);
+            server.release(waiting.reply);
             continue;
         };
         match waiting.interrupted.take() {
@@ -1388,13 +1422,13 @@ fn drain<D: Rewirable>(server: &mut Server<D>, attachment: &mut Attachment<Waiti
                             }
                             None => {
                                 let _ = reply(waiting.reply, &Message::new(status::FAILED, [0; 4]));
-                                server.replies.give(waiting.reply);
+                                server.release(waiting.reply);
                             }
                         }
                     }
                     // Applied, and bound to its reply object still, until the checkpoint.
                     Served::Held => {}
-                    Served::Replied => server.replies.give(waiting.reply),
+                    Served::Replied => server.release(waiting.reply),
                 }
             }
             Some((interrupted, reruns)) => {
@@ -1424,7 +1458,7 @@ fn drain<D: Rewirable>(server: &mut Server<D>, attachment: &mut Attachment<Waiti
                     waiting.label, outcome.label
                 );
                 server.send(waiting.reply, slot, waiting.label, outcome);
-                server.replies.give(waiting.reply);
+                server.release(waiting.reply);
             }
         }
     }

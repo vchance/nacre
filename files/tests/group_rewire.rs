@@ -550,3 +550,95 @@ fn a_member_of_a_reopened_pool_is_not_ok_by_another_requests_checkpoint() {
     }
     assert!(met > 0);
 }
+
+/// A pool opened again under a parked commit, then a flush with nothing lost:
+/// the commit is not answered `OK`, by the partition of `flush` or, failing
+/// that, by the check in `answer`. (Each guard alone catches it; the
+/// mutation check removes both.)
+#[test]
+fn reopen_then_flush_answers_the_old_member_not_ok() {
+    let mut rig = Rig::new();
+    let a = rig.open();
+    let c = rig.open();
+    let fa = rig.file(a, "fa", b"old");
+    let fc = rig.file(c, "fc", b"old");
+    rig.now += SECOND;
+    assert_eq!(rig.grouped(a, 1, op::WRITE | DURABLE, [fa, 0, 0, 1], b"A"), Submitted::Parked);
+    rig.driver.fail_writes.set(1);
+    let generation = rig.service.generation();
+    let _ = rig.call(c, op::WRITE | DURABLE, [fc, 0, 0, 1], b"C");
+    assert_ne!(rig.service.generation(), generation, "the pool was opened again");
+    rig.driver.fail_writes.set(0);
+    let clock = rig.clock();
+    let answers = rig.service.flush(&clock);
+    assert_eq!(answers.len(), 1);
+    assert_eq!(answers[0].reply.status, status::FAILED);
+    assert_eq!(rig.service.parked(), 0);
+}
+
+/// The same for a parked `SYNC`: what the reopen dropped was acknowledged and
+/// not durable, which `SYNC` says as `LOST`.
+#[test]
+fn a_stale_parked_sync_is_lost_not_failed() {
+    let mut rig = Rig::new();
+    let a = rig.open();
+    let c = rig.open();
+    let fa = rig.file(a, "fa", b"old");
+    let fc = rig.file(c, "fc", b"old");
+    rig.now += SECOND;
+    assert_ne!(rig.grouped(a, 1, op::WRITE, [fa, 0, 0, 1], b"A"), Submitted::Parked);
+    assert_eq!(rig.grouped(a, 1, op::SYNC, [0; 4], b""), Submitted::Parked);
+    rig.driver.fail_writes.set(1);
+    let generation = rig.service.generation();
+    let _ = rig.call(c, op::WRITE | DURABLE, [fc, 0, 0, 1], b"C");
+    assert_ne!(rig.service.generation(), generation);
+    rig.driver.fail_writes.set(0);
+    let clock = rig.clock();
+    let answers = rig.service.flush(&clock);
+    assert_eq!(answers.len(), 1);
+    assert_eq!(answers[0].reply.status, status::LOST);
+}
+
+/// A rewire that fails (a blank disk, not the pool) still moves the group on
+/// to the new generation and leaves the service waiting for a driver, so a
+/// second `REWIRE` is not probed against the one that failed; the later
+/// rewire resolves every member against the pool.
+#[test]
+fn a_failed_rewire_keeps_the_group_for_the_next() {
+    let mut met = 0;
+    for k in 0..60 {
+        let mut rig = Rig::new();
+        rig.driver.apply = true;
+        let (_slots, _files) = rig.group();
+        rig.lose_after(k);
+        let clock = rig.clock();
+        let early = rig.service.flush(&clock);
+        if !rig.service.detached() {
+            assert!(early.iter().all(|f| f.reply.status == status::OK));
+            continue;
+        }
+        let before = rig.service.generation();
+        // A disk that holds no pool.
+        let blank = Driver::on(Drive::new(rig.driver.disk.borrow().stable.info().blocks));
+        assert!(rig.service.rewire(blank, true).is_err());
+        assert_eq!(rig.service.generation(), before + 1);
+        assert!(rig.service.detached(), "after a failed rewire the service waits for a driver again");
+        assert_eq!(rig.service.parked(), K);
+        assert_eq!(rig.service.due(), None);
+        assert!(rig.service.flush(&clock).is_empty());
+        // The second, good one.
+        rig.rewire().unwrap();
+        assert_eq!(rig.service.generation(), before + 2);
+        let answers = rig.service.resolve_parked();
+        assert_eq!(answers.len(), K, "k {k}");
+        let statuses: Vec<u32> = answers.iter().map(|f| f.reply.status).collect();
+        assert!(statuses.iter().all(|&s| s == statuses[0]), "k {k}: {statuses:?}");
+        if statuses[0] == status::OK {
+            met += 1;
+            for i in 0..K {
+                assert_eq!(after_power_cut(&rig.driver, &format!("f{i}")), Some(format!("value{i}").into_bytes()), "k {k}");
+            }
+        }
+    }
+    assert!(met > 0, "a landed group must be met");
+}
