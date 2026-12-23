@@ -334,9 +334,9 @@ impl<D: BlockDevice + Clone> Service<D> {
         if version != proto::VERSION {
             return Err(status::VERSION);
         }
-        let Some(fs) = self.fs.as_ref() else {
+        if self.fs.is_none() {
             return Err(status::FAILED);
-        };
+        }
         let slot = match self.sessions.iter().position(Option::is_none) {
             Some(slot) => slot,
             None => {
@@ -346,6 +346,12 @@ impl<D: BlockDevice + Clone> Service<D> {
                     _ => return Err(status::FULL),
                 }
             }
+        };
+        // An evicted session is closed first, so that what waits for a
+        // checkpoint in its name becomes an orphan the program answers.
+        self.close(slot);
+        let Some(fs) = self.fs.as_ref() else {
+            return Err(status::FAILED);
         };
         let rights = Rights((grant & u64::from(Rights::ALL.0)) as u16);
         let mut handles = vec![None; HANDLES];
@@ -589,6 +595,16 @@ impl<D: BlockDevice + Clone> Service<D> {
                 }
             }
         };
+        if reply.status != status::OK && parked.handle != 0 {
+            // A create whose checkpoint failed: the handle it was given
+            // names nothing. (A pool opened again keeps handles, so it is
+            // freed here, not by the reopening.)
+            if let Some(session) = self.sessions.get_mut(parked.slot).and_then(Option::as_mut) {
+                if let Some(place) = session.handles.get_mut(parked.handle as usize - 1) {
+                    *place = None;
+                }
+            }
+        }
         Flushed { ticket: parked.ticket, slot: parked.slot, reply, bytes }
     }
 
@@ -631,19 +647,20 @@ impl<D: BlockDevice + Clone> Service<D> {
         match result {
             Ok((words, out)) => {
                 let reply = Reply { status: status::OK, words, out };
+                let handle = if label & OP_MASK == op::CREATE { words[0] } else { 0 };
                 let (Some(owed), Some(ticket)) = (owed, ticket) else {
                     return Submitted::Done(reply);
                 };
                 // Nothing to write: what was asked for is on the device
                 // already, and no checkpoint, and no gap, is needed.
                 if self.fs.as_ref().is_some_and(|fs| !fs.unsaved()) {
-                    let parked = Parked { ticket, slot, generation: self.generation, owed, words };
+                    let parked = Parked { ticket, slot, generation: self.generation, owed, words, handle };
                     let sequence = self.fs.as_ref().map_or(0, |fs| fs.info().sequence);
                     let flushed = self.answer(parked, Ok(sequence));
                     buffer[..flushed.reply.out].copy_from_slice(&flushed.bytes[..flushed.reply.out]);
                     return Submitted::Done(flushed.reply);
                 }
-                self.parked.push(Parked { ticket, slot, generation: self.generation, owed, words });
+                self.parked.push(Parked { ticket, slot, generation: self.generation, owed, words, handle });
                 Submitted::Parked
             }
             Err(Stop::Status(status)) => fail(status),

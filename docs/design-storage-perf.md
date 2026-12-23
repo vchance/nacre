@@ -423,7 +423,18 @@ checkpoint (nothing unsaved) is answered at once.
    (`docs/storage-bench-laptop.md`) is this, and is not changed by S5 except
    by lowering the gap. That is an owner decision (below): at 5 ms the
    bound would be 200 checkpoints a second and the ring of 64 root slots
-   would turn in 0.3 s.
+   would turn in 0.3 s. The gap is also what `REUSE_DELAY` (3, in
+   `fs/src/format.rs`) is worth in time: it counts **checkpoints**, not
+   time, so a freed block is protected from reuse for 3 gaps = 60 ms at
+   20 ms, and only 15 ms at 5 ms (the older-root protection window
+   shrinks with the gap).
+
+**What a parked commit is visible as.** A parked durable commit is applied
+before it is durable: other sessions read its data in the meantime (as they
+read any atomic commit), and a transaction of another session that
+conflicts with it answers `CONFLICT` even if the group's checkpoint then
+fails and the commit never lands. Both are as for non-durable commits; only
+the answer to the committer waits.
 
 **Every answer durable or none.** A parked request is answered `OK` only
 when the checkpoint returned `Ok` and the pool has not been opened again
@@ -438,6 +449,10 @@ number from a lost generation says `LOST`.
 from it; the client's call ends `Restarted` (R1-R5) and nothing retries
 it, as for any call in flight. A parked commit is not durable, so the
 client is told nothing false.
+
+`NO_SESSION` answered to a parked call (its session closed or was evicted
+while it waited) means the **outcome is unknown**: the commit was applied and
+may or may not reach a checkpoint. A client treats it like `Restarted`.
 
 **Reply objects.** One thread, `REPLY_OBJECTS` = `SESSIONS + 1` reply
 objects: one armed to receive, and each parked call keeps its own until it
@@ -514,7 +529,9 @@ batch cuts before the stage merges.
    committing back to back still gets one commit a gap (4.13, point 4). A
    smaller gap (say 5 ms) would cut that client's latency to ~7 ms and
    raise the bound to 200 checkpoints a second, which F-16 was written
-   against. *Not changed; owner to decide.*
+   against, and `REUSE_DELAY`'s 3 checkpoints would cover 15 ms, not
+   60 ms. (A reviewer puts the latency at ~5 ms, not 7: the gap is measured
+   from the start of the last checkpoint.) *Not changed; owner to decide.*
 4. **FUA through the NVMe gate.** Admit FUA on Write for root records only,
    saving one flush a checkpoint. *Recommend:* not now; measure flush and
    FUA cost on the laptop's drive in S0 first.

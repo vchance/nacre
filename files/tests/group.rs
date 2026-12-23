@@ -253,44 +253,157 @@ fn a_closed_session_leaves_its_ticket_to_be_taken_back() {
     assert_eq!(flushed.iter().map(|f| f.ticket).collect::<Vec<_>>(), [12]);
 }
 
-/// A power cut anywhere in the grouped checkpoint leaves every commit of the
-/// group or none of them, and the answers are only given after it.
 #[test]
-fn a_power_cut_in_a_grouped_checkpoint_leaves_all_or_none() {
-    let (mut rig, slots, files) = pool_with_files();
-    for i in 0..K {
-        let data = format!("value{i}");
-        assert_eq!(rig.grouped(slots[i], i as u64, write_label(), [files[i], 0, 0, data.len() as u64], data.as_bytes()), Submitted::Parked);
-    }
-    let from = rig.service.fs().unwrap().device_mut().log().len();
+fn a_create_whose_checkpoint_fails_gives_its_handle_back() {
+    let (mut rig, slots, _) = pool_with_files();
+    let name = "made";
+    assert_eq!(rig.grouped(slots[0], 1, op::CREATE | DURABLE, [ROOT_HANDLE, 0, name.len() as u64, kind::FILE], name.as_bytes()), Submitted::Parked);
+    rig.service.fs().unwrap().device_mut().fail_writes_after = Some(0);
     let flushed = rig.flush();
-    assert_eq!(flushed.len(), K);
+    rig.service.fs().unwrap().device_mut().fail_writes_after = None;
+    assert_eq!(flushed[0].reply.status, status::FAILED);
+    // The handle the failed create was given is free: the next one gets it.
+    let first = rig.call(slots[0], op::LOOKUP, [ROOT_HANDLE, 0, 2, 0], b"f0").0.words[0];
+    let (reply, _) = rig.call(slots[0], op::CREATE | DURABLE, [ROOT_HANDLE, 0, 5, kind::FILE], b"again");
+    assert_eq!(reply.status, status::OK);
+    assert_eq!(reply.words[0], first + 1);
+}
+
+#[test]
+fn an_evicted_session_leaves_its_parked_call_to_be_answered() {
+    let mut rig = Rig::new(MemDevice::new(1024));
+    let slots: Vec<usize> = (0..proto::SESSIONS).map(|_| rig.open()).collect();
+    let (reply, _) = rig.call(slots[0], op::CREATE | DURABLE, [ROOT_HANDLE, 0, 1, kind::FILE], b"f");
+    let file = reply.words[0];
+    // The others are used after slot 0, which is then the idlest.
+    for &slot in &slots[1..] {
+        rig.now += 1;
+        rig.call(slot, op::INFO, [0; 4], &[]);
+    }
+    rig.now += SECOND;
+    rig.now += 1;
+    assert_eq!(rig.grouped(slots[0], 77, write_label(), [file, 0, 0, 1], b"x"), Submitted::Parked);
+    for &slot in &slots[1..] {
+        rig.now += 1;
+        rig.call(slot, op::INFO, [0; 4], &[]);
+    }
+    rig.now += 100 * SECOND;
+    let opened = rig.service.open(0x1_0000 | u64::from(Rights::ALL.0), proto::VERSION, rig.now).unwrap();
+    assert_eq!(opened.slot, slots[0]);
+    assert_eq!(rig.service.take_orphans(), [77]);
+    assert_eq!(rig.service.parked(), 0);
+}
+
+#[test]
+fn a_conflict_between_two_sessions_of_one_group() {
+    let (mut rig, slots, files) = pool_with_files();
+    let mut shared = Vec::new();
+    for &slot in &slots {
+        shared.push(rig.call(slot, op::LOOKUP, [ROOT_HANDLE, 0, 2, 0], b"f0").0.words[0]);
+    }
+    let _ = files;
+    let (reply, _) = rig.call(slots[0], op::BEGIN, [0; 4], &[]);
+    let txn = reply.words[0];
+    assert_eq!(rig.call(slots[0], op::WRITE, [shared[0], txn, 0, 1], b"a").0.status, status::OK);
+    // The other session's commit of the same file is applied, parked.
+    assert_eq!(rig.grouped(slots[1], 1, write_label(), [shared[1], 0, 0, 1], b"b"), Submitted::Parked);
+    // Its data is seen before it is durable, and the first transaction conflicts with it.
+    assert_eq!(rig.read(slots[2], shared[2]), b"b");
+    let Submitted::Done(done) = rig.grouped(slots[0], 2, op::COMMIT | DURABLE, [txn, 0, 0, 0], &[]) else { panic!("parked") };
+    assert_eq!(done.status, status::CONFLICT);
+    assert_eq!(rig.service.parked(), 1);
+    let flushed = rig.flush();
+    assert_eq!((flushed[0].ticket, flushed[0].reply.status), (1, status::OK));
+}
+
+#[test]
+fn sync_of_a_pending_commit_under_grouping() {
+    let (mut rig, slots, files) = pool_with_files();
+    let generation = rig.service.generation();
+    assert_eq!(rig.grouped(slots[0], 1, write_label(), [files[0], 0, 0, 1], b"a"), Submitted::Parked);
+    let pending = rig.service.fs().unwrap().info().sequence + 1;
+    // The commit the checkpoint will write: SYNC waits with it.
+    assert_eq!(rig.grouped(slots[1], 2, op::SYNC, [generation, pending, 0, 0], &[]), Submitted::Parked);
+    // One that never was: LOST at once.
+    let Submitted::Done(lost) = rig.grouped(slots[2], 3, op::SYNC, [generation, pending + 5, 0, 0], &[]) else { panic!("parked") };
+    assert_eq!(lost.status, status::LOST);
+    let flushed = rig.flush();
+    assert_eq!(flushed.len(), 2);
+    assert!(flushed.iter().all(|f| f.reply.status == status::OK));
+    assert_eq!(flushed[1].reply.words[2], pending);
+}
+
+#[test]
+fn replies_steps_and_the_gap_are_pure() {
+    use nacre_files::service::group::{DRAIN_MAX, REPLY_OBJECTS, Replies, Step, remaining, step};
+    let mut pool = Replies::new((1..REPLY_OBJECTS as u64).collect());
+    assert!(!pool.exhausted());
+    let taken: Vec<u64> = std::iter::from_fn(|| pool.take()).collect();
+    assert_eq!(taken.len(), REPLY_OBJECTS - 1);
+    assert!(pool.exhausted() && pool.take().is_none());
+    pool.give(9);
+    assert_eq!(pool.idle(), 1);
+    // Nothing parked: receive until the service's own deadline.
+    assert_eq!(step(None, 100, 500, 0), Step::Receive { deadline: 500, due: false });
+    // Parked, the gap not over: receive until it is.
+    assert_eq!(step(Some(300), 100, 500, 0), Step::Receive { deadline: 300, due: false });
+    assert_eq!(step(Some(600), 100, 500, 0), Step::Receive { deadline: 500, due: false });
+    // Due: take what is queued (do not block), at most DRAIN_MAX, then flush.
+    assert_eq!(step(Some(100), 100, 500, 0), Step::Receive { deadline: 0, due: true });
+    assert_eq!(step(Some(100), 100, 500, DRAIN_MAX - 1), Step::Receive { deadline: 0, due: true });
+    assert_eq!(step(Some(100), 100, 500, DRAIN_MAX), Step::Flush);
+    assert_eq!(remaining(100, 300), 200);
+    assert_eq!(remaining(300, 300), 0);
+    assert_eq!(remaining(400, 300), 0);
+}
+
+/// A power cut anywhere in two grouped checkpoints, with every kind of fate
+/// for the writes no flush covered: each group is all or none, and the
+/// second is never there without the first.
+#[test]
+fn a_power_cut_in_grouped_checkpoints_leaves_all_or_none() {
+    use nacre_fs::device::Fate;
+    let (mut rig, slots, files) = pool_with_files();
+    let from = rig.service.fs().unwrap().device_mut().log().len();
+    for round in 1..=2 {
+        for i in 0..K {
+            let data = format!("v{round}-{i}");
+            assert_eq!(rig.grouped(slots[i], i as u64, write_label(), [files[i], 0, 0, data.len() as u64], data.as_bytes()), Submitted::Parked);
+        }
+        assert_eq!(rig.flush().len(), K);
+        rig.now += SECOND;
+    }
     let device = rig.service.fs().unwrap().device_mut().clone();
     let log = device.log();
-    let mut whole = 0;
+    let fates = [Fate::Lost, Fate::Kept, Fate::Prefix(1), Fate::Suffix(1), Fate::Mixed(1), Fate::Mixed(2), Fate::Mixed(3), Fate::Mixed(4)];
+    let mut seen = [false; 3];
     for upto in from..=log.len() {
-        for fate in [Fate::Lost, Fate::Kept] {
+        for fate in fates {
             let image = crash_image(device.base(), log, upto, &mut |_| fate);
-            let opened = Fs::open(MemDevice::from_image(image), OpenOptions::default()).expect("a cut leaves a pool that opens");
+            let Ok(opened) = Fs::open(MemDevice::from_image(image), OpenOptions::default()) else { panic!("cut {upto} {fate:?} does not open") };
             let mut after = Rig::over(opened);
             let slot = after.open();
-            let mut present = 0;
+            let mut levels = Vec::new();
             for i in 0..K {
                 let name = format!("f{i}");
                 let (reply, _) = after.call(slot, op::LOOKUP, [ROOT_HANDLE, 0, name.len() as u64, 0], name.as_bytes());
                 assert_eq!(reply.status, status::OK);
                 let value = after.read(slot, reply.words[0]);
-                if value == format!("value{i}").as_bytes() {
-                    present += 1;
+                levels.push(if value == format!("v2-{i}").as_bytes() {
+                    2
+                } else if value == format!("v1-{i}").as_bytes() {
+                    1
                 } else {
-                    assert_eq!(value, b"");
-                }
+                    assert_eq!(value, b"", "cut {upto} {fate:?}");
+                    0
+                });
             }
-            assert!(present == 0 || present == K, "cut {upto} {fate:?}: {present} of {K} commits");
-            if upto == log.len() {
-                whole = present;
+            assert!(levels.iter().all(|&l| l == levels[0]), "cut {upto} {fate:?}: {levels:?}");
+            seen[levels[0]] = true;
+            if upto == log.len() && matches!(fate, Fate::Kept | Fate::Lost) {
+                assert_eq!(levels[0], 2);
             }
         }
     }
-    assert_eq!(whole, K);
+    assert!(seen.iter().all(|&x| x), "the cuts reached every level: {seen:?}");
 }

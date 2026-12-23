@@ -22,7 +22,7 @@ use alloc::vec::Vec;
 
 use nacre_files::open::{self, Opened};
 use nacre_files::proto::{self, BUFFER, SESSIONS, kind, mark, op, status};
-use nacre_files::service::group::{DRAIN_MAX, REPLY_OBJECTS, Submitted};
+use nacre_files::service::group::{self, REPLY_OBJECTS, Replies, Submitted};
 use nacre_files::service::{Clock, Config, Reply, Service};
 use nacre_fs::device::{BLOCK, BlockDevice, DeviceError, DeviceInfo};
 use nacre_fs::{FormatOptions, Fs, Retention, Stamp, WallClock};
@@ -510,10 +510,11 @@ fn run_service<D: BlockDevice + Clone>(
     // call whose answer waits for a checkpoint keeps its own
     // (`docs/design-storage-perf.md` 4.13).
     let mut answer = create_reply(BUDGET)?;
-    let mut idle_replies = Vec::with_capacity(REPLY_OBJECTS);
+    let mut spare_objects = Vec::with_capacity(REPLY_OBJECTS);
     for _ in 1..REPLY_OBJECTS {
-        idle_replies.push(create_reply(BUDGET)?);
+        spare_objects.push(create_reply(BUDGET)?);
     }
+    let mut idle_replies = Replies::new(spare_objects);
     // How many requests were taken since a checkpoint fell due.
     let mut drained = 0;
     // Never signalled: waiting on it with a deadline is how the service
@@ -590,23 +591,23 @@ fn run_service<D: BlockDevice + Clone>(
         for ticket in service.take_orphans() {
             // A call whose session closed while it waited.
             let _ = reply(ticket, &Message::new(status::NO_SESSION, [0; 4]));
-            idle_replies.push(ticket);
+            idle_replies.give(ticket);
+        }
+        if service.parked() == 0 {
+            // Nothing waits (a group may have emptied through orphans).
+            drained = 0;
         }
         // Commits wait for one checkpoint, made at `due`: after the commits
         // already queued are taken (at most `DRAIN_MAX`), or when it is due
         // and nothing is queued.
-        let mut deadline = service.next_deadline(clock());
-        let mut checkpoint_due = false;
-        if let Some(due) = service.due() {
-            checkpoint_due = clock() >= due;
-            if checkpoint_due && drained >= DRAIN_MAX {
+        let (deadline, checkpoint_due) = match group::step(service.due(), clock(), service.next_deadline(clock()), drained) {
+            group::Step::Flush => {
                 flush_group(&mut service, &mut shared, &mut idle_replies, disk.is_some(), boot);
                 drained = 0;
                 continue;
             }
-            // 0: do not block.
-            deadline = if checkpoint_due { 0 } else { deadline.min(due) };
-        }
+            group::Step::Receive { deadline, due } => (deadline, due),
+        };
         // One capability may come with a call: the token, at `OPEN`.
         let incoming = match receive(wiring::SERVICE, answer, 1, deadline) {
             Ok(incoming) => incoming,
@@ -745,14 +746,20 @@ fn run_service<D: BlockDevice + Clone>(
             // Not answered: the call stays bound to `answer`. The next is
             // received with another reply object; if every one is bound,
             // the checkpoint is waited for.
-            if idle_replies.is_empty() {
-                if let Some(due) = service.due() {
-                    let _ = wait_until(sleep, 0, due);
+            if idle_replies.exhausted() {
+                // Until the gap has really passed: an early return of the
+                // wait must not make a checkpoint the rate bound forbids.
+                while let Some(due) = service.due() {
+                    let left = group::remaining(clock(), due);
+                    if left == 0 {
+                        break;
+                    }
+                    let _ = wait_until(sleep, 0, clock().saturating_add(left));
                 }
                 flush_group(&mut service, &mut shared, &mut idle_replies, disk.is_some(), boot);
                 drained = 0;
             }
-            let Some(next) = idle_replies.pop() else { return Err(Error::Invalid) };
+            let Some(next) = idle_replies.take() else { return Err(Error::Invalid) };
             answer = next;
             continue;
         }
@@ -786,7 +793,7 @@ fn run_service<D: BlockDevice + Clone>(
 fn flush_group<D: BlockDevice + Clone>(
     service: &mut Service<D>,
     shared: &mut [Shared; SESSIONS],
-    idle_replies: &mut Vec<u64>,
+    idle_replies: &mut Replies,
     timed: bool,
     boot: [u8; 16],
 ) {
@@ -805,7 +812,7 @@ fn flush_group<D: BlockDevice + Clone>(
             }
         }
         let sent = reply(one.ticket, &Message::new(one.reply.status, one.reply.words));
-        idle_replies.push(one.ticket);
+        idle_replies.give(one.ticket);
         if sent == Err(Error::Gone) {
             // The client went while it waited: its session goes with it.
             service.close(one.slot);

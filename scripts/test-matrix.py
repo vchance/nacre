@@ -2370,12 +2370,20 @@ def run_crash(machine, name, log, timeout):
         # for means durable for it as well.
         line = re.search(r"^files: churn2 found (\d+|none)$", text, re.MULTILINE)
         if not line:
-            wrong.append("missing 'files: churn2 found'")
+            # A kill can land before the second client's thread has looked at
+            # its file: nothing of it was answered then, which is all that is
+            # asked. The boot that is let run to the end must show it.
+            if last or durable(text, "2"):
+                wrong.append("missing 'files: churn2 found'")
         else:
             held = 0 if line.group(1) == "none" else int(line.group(1))
             if held < answered_second:
                 wrong.append(f"LOST: the pool holds commit {held} of the second client and it was answered for {answered_second}")
             answered_second = max(durable(text, "2"), held)
+            # The last boot ends when the second client has made all of its
+            # commits, answered: its churn finished, not cut off.
+            if last and durable(text, "2") < held + CHURN_SECOND:
+                wrong.append(f"the second client's churn did not finish: durable2 {durable(text, '2')}, found {held}")
         if found:
             wrong.append(found)
         if last:

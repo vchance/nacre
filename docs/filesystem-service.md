@@ -291,7 +291,12 @@ Rules, each of which the engine's tests hold it to:
   before then waits for the same checkpoint and is answered with it: all
   durable or all `FAILED`. After an idle period the checkpoint is not
   held: a lone commit costs the service's own time. The service goes on
-  taking other sessions' requests while commits wait. Changes that are not durable are made so within 5 seconds,
+  taking other sessions' requests while commits wait. A commit that waits
+  is already applied: other sessions read its data before it is durable,
+  and a transaction that conflicts with it answers `CONFLICT` even if the
+  group's checkpoint fails and the commit never lands. `NO_SESSION` for a
+  call that waited (its session was closed or evicted) means the outcome is
+  unknown. Changes that are not durable are made so within 5 seconds,
   on the next request or when the service waits with nothing queued.
 
 ## 7. Status codes

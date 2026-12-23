@@ -79,6 +79,9 @@ pub(super) struct Parked {
     pub generation: u64,
     pub owed: Owed,
     pub words: [u64; 4],
+    /// The handle a `CREATE` gave the session (1-based), or 0: freed if the
+    /// checkpoint does not make the create durable.
+    pub handle: u64,
 }
 
 /// What [`super::Service::request_grouped`] did with a request.
@@ -101,4 +104,81 @@ pub struct Flushed {
     pub reply: Reply,
     /// The bytes of the answer, when `reply.out` is not 0.
     pub bytes: [u8; ID_BYTES],
+}
+
+/// The reply objects the program is not using: it receives with one and
+/// parks calls on the rest. Pure bookkeeping, so that `cargo test` pins it.
+#[derive(Debug, Default)]
+pub struct Replies {
+    idle: alloc::vec::Vec<u64>,
+}
+
+impl Replies {
+    /// A pool of the objects `idle`.
+    pub fn new(idle: alloc::vec::Vec<u64>) -> Self {
+        Self { idle }
+    }
+
+    /// An object to receive the next call with; `None` when every one is
+    /// bound to a parked call (the program waits for the checkpoint).
+    pub fn take(&mut self) -> Option<u64> {
+        self.idle.pop()
+    }
+
+    /// An object answered, or never bound, is idle again.
+    pub fn give(&mut self, object: u64) {
+        self.idle.push(object);
+    }
+
+    /// Whether every object is bound.
+    #[must_use]
+    pub fn exhausted(&self) -> bool {
+        self.idle.is_empty()
+    }
+
+    /// How many are idle.
+    #[must_use]
+    pub fn idle(&self) -> usize {
+        self.idle.len()
+    }
+}
+
+/// What the program does next, given the parked commits.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Step {
+    /// Make the checkpoint and answer.
+    Flush,
+    /// Receive until `deadline` (0: only what is queued). `due` says the
+    /// checkpoint is due and the request that comes is one of the drained.
+    Receive {
+        /// Absolute time, or 0.
+        deadline: u64,
+        /// The checkpoint is due now.
+        due: bool,
+    },
+}
+
+/// The next step. `due` is [`super::Service::due`], `next` the service's own
+/// next deadline, `drained` the requests taken since the checkpoint fell due.
+#[must_use]
+pub fn step(due: Option<u64>, now: u64, next: u64, drained: usize) -> Step {
+    match due {
+        None => Step::Receive { deadline: next, due: false },
+        Some(due) if now >= due => {
+            if drained >= DRAIN_MAX {
+                Step::Flush
+            } else {
+                Step::Receive { deadline: 0, due: true }
+            }
+        }
+        Some(due) => Step::Receive { deadline: next.min(due), due: false },
+    }
+}
+
+/// How much of the gap is left at `now`: the program waits this long again
+/// until it is 0, so that an early return of its wait cannot make a
+/// checkpoint sooner than the gap allows.
+#[must_use]
+pub const fn remaining(now: u64, due: u64) -> u64 {
+    due.saturating_sub(now)
 }
