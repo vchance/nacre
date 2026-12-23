@@ -52,6 +52,17 @@ const INFLIGHT_PATIENCE: u64 = 1_000_000_000;
 /// How long a new driver instance may take to say it serves: bring-up of an
 /// NVMe controller and its partition-table guard, on an emulator.
 const DRIVER_PATIENCE: u64 = 2 * VIRTIO_PATIENCE;
+// What the file service waits for the root task's rewire (`nacre_files::attach`)
+// is longer than the worst the root task takes over a driver's restart: every
+// attempt the policy allows (a backoff of up to 10 s, `DRIVER_PATIENCE` to
+// serve, 10 s to end one that did not), the policy's own limit, and the two
+// calls that follow (`docs/storage-waits.md`).
+const _: () = {
+    use nacre_files::attach::{DETACH_PATIENCE_NS, ROOT_DRIVER_ATTEMPTS, ROOT_DRIVER_ATTEMPT_NS};
+    assert!(ROOT_DRIVER_ATTEMPTS == nacre_supervise::MAX_RESTARTS as u64);
+    assert!(ROOT_DRIVER_ATTEMPT_NS >= nacre_supervise::BACKOFF_MAX_NS + DRIVER_PATIENCE + 10_000_000_000);
+    assert!(DETACH_PATIENCE_NS >= ROOT_DRIVER_ATTEMPTS * ROOT_DRIVER_ATTEMPT_NS + 2 * nacre_blk::DRIVER_CALL_WAIT_NS);
+};
 
 /// The policy's numbers for the two services (`Supervisor::<2>`).
 const DRIVER: usize = 0;
@@ -790,12 +801,16 @@ fn driver_died(
                         // The plan changed under it: the cascade, then.
                         end_waiting_files(st);
                     } else if st.files.as_ref().is_none_or(|f| ended(f.domain)) {
-                        println!("root: the file service had ended on its own meanwhile; restarting it");
+                        // It ended while it waited for this driver (it gave up
+                        // waiting, or it failed): the rewire did not happen, it
+                        // is not a death of its own. A service that gives up
+                        // waiting is a failed rewire; the cascade's restart, uncounted.
+                        println!("root: the file service ended while it waited for the new driver; restarting it, as the cascade does");
                         if let Some(dead) = st.files.take() {
                             reap_files_instance(dead, Some(st.driver_ep), &mut st.pending);
                         }
-                        let action = policy.died(FILES, clock())[FILES];
-                        restart_files(st, policy, action, Cause::Own(0), restarts, given_up);
+                        let action = policy.rewire_failed(FILES, clock())[FILES];
+                        restart_files(st, policy, action, Cause::Driver, restarts, given_up);
                         return;
                     }
                     if st.rewire == Rewire::On && rewire_files(st, instance) {

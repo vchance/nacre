@@ -54,3 +54,11 @@ chunk reads each chunk from the device once. Limits:
 
 `files` (`DISK_PAGES`) and `store` (`MAX_PAGES`) both use `nacre_blk::SESSION_PAGES`
 (128 pages, 512 KiB); a build fails if they could disagree.
+
+## Rewire waits (`docs/restart-w2.md`)
+
+| Wait | Value | Why |
+|---|---|---|
+| `files` detached, for root's `REWIRE` (`attach::DETACH_PATIENCE_NS`) | 850 s | Above the root task's worst restart of a driver: `ROOT_DRIVER_ATTEMPTS` (= `MAX_RESTARTS`, 5) × `ROOT_DRIVER_ATTEMPT_NS` (140 s: 10 s backoff + 120 s `DRIVER_PATIENCE` + 10 s end) + two driver calls of `DRIVER_CALL_WAIT_NS` (45 s each) + 60 s margin. Root asserts the pieces at build time. |
+| Root's wait for `REWIRE` (`REWIRE_ANSWER_NS`) | 120 s | Above `files`' own work |
+| `files`' work in `REWIRE` (`REWIRE_WORK_NS`) | 100 s | Every call it makes gives up at this moment, so that a failing `files` answers before root gives up on it |

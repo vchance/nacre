@@ -61,10 +61,26 @@ would only fail and discard it. A host test counts the calls a lost device
 receives after the loss: zero, including from `tick`.
 
 A `REWIRE` that arrives before `files` noticed (an idle service) is served
-all the same: it detaches first. A `files` that waits more than
-`DETACH_PATIENCE_NS` (300 s, above root's own worst restart of a driver, 220 s)
-ends itself (`files: ... did not come back in time`), and root then restarts it
-as it would have (counted: its own death).
+if the old driver is really gone (below). A `files` that waits more than
+`DETACH_PATIENCE_NS` ends itself (`files: ... did not come back in time`). The patience is longer than
+the root task's **worst** restart of a driver: every attempt the policy allows
+(`MAX_RESTARTS` = 5; each a backoff of up to 10 s, 120 s to serve, 10 s to end
+one that did not: `ROOT_DRIVER_ATTEMPT_NS` = 140 s) and the two calls after it,
+850 s in all (`attach::DETACH_PATIENCE_NS`; root's `const` assertions tie it to
+`nacre_supervise::MAX_RESTARTS`, `BACKOFF_MAX_NS`, `DRIVER_PATIENCE` and
+`DRIVER_CALL_WAIT_NS`; `docs/storage-waits.md`). If it ends all the same while
+root is rewiring, root takes it as a **failed rewire** (`policy.rewire_failed`,
+the cascade's restart, uncounted), not as a death of its own (reviewed: it was
+counted before, and five such waits would have given `files` up).
+
+A `REWIRE` that arrives while `files` is attached asks the old driver first (a
+read of block 0 on the old range and session): one that answers is not gone, and
+`files` refuses (`INVALID`; root falls back to the cascade) rather than throw
+away what it has not made durable; one that does not (gone, or a new instance
+answering the old session `INVALID`) is the loss it had not noticed. A disk call
+that times out and then finds a new driver answering `INVALID` inside the reopen
+that follows a failed pool is the same loss: the pool is left as it was, waiting
+(not reopened, not marked `unproven`, the generation not moved), not half-recovered.
 
 ## Clients' calls: parked
 
@@ -92,15 +108,38 @@ it sees the pool. `Service::request` keeps the request the loss interrupted
 | Request | Answer |
 |---|---|
 | Read-only (`READ`, `LOOKUP`, `STAT`, `LIST`, `VERSIONS`, `OPEN_AT`, `AT_TIME`, `COMMITS`, `SYNC`, `INFO`, `MAP_VERSION`) | Run again **once** (bytes copied out of the session buffer again, as for any request); a second loss during that run answers `FAILED`, never a third run (a request that ends the driver is not run again and again) |
-| `COMMIT DURABLE` | `OK` with the commit's number and id (and the **new** generation) iff the reopened pool holds exactly one checkpoint more than when it began (a durable commit is one checkpoint: there or not); `ABORTED` if it holds none (the transaction went with the reopen, it did not land and never will); `FAILED` for anything else |
+| `COMMIT DURABLE` | By the checkpoint the commit **itself** was making (`Fs::commit_target`, set after any space was made): `OK` with the commit's number and id (and the **new** generation) iff the reopened pool's head is exactly that number **and** the pool was read from a device that was flushed; `ABORTED` if it is the number before (or the commit never got to its own checkpoint: the transaction went with the reopen); `FAILED` and an alarm line (`files: WRONG, the pool after the rewire is older…`) if the pool is older than the request began on, or is none of those numbers |
 | `COMMIT` (not durable) | `ABORTED` (nothing of it reaches the device by itself); never `OK` |
 | anything else | `FAILED`: it may have landed (it commits by itself) and its answer (a handle, an offset) cannot be made again. **Never run again.** |
 
 The design's check "the id is the one `files` made" is not done: the id is
-only known after the checkpoint, and a durable commit is exactly one new
-checkpoint after a `FLUSH`-first reopen, so the sequence is enough; two
-sequences cannot collide because only `files` writes and a reopen starts from
-what the disk holds. Exactly-once: the pool never runs a mutation twice; the
+only known after the checkpoint, so the sequence is compared. `before + 1` is
+**not** the commit's number when it first made a checkpoint to reclaim space
+(`Fs::commit`, `reclaim`): that checkpoint is `before + 1` and the commit's own
+is later, so a driver that ends during the second would have been answered `OK`
+for a transaction that is not in the pool (review of aaa657a, defect 1). The
+pool now records the number its commit's own checkpoint makes
+(`commit_target`, cleared at the start of each request); the program keeps it
+with the request. Host test `a_commit_that_made_space_first_is_not_landed_by_the_space_checkpoint`
+(a crowded pool, another session's unsaved atomic commit beside it, a loss at
+every device call, with and without the write applied): `OK` only when the
+transaction is in the pool **after a power cut**; the sweep sees OK, ABORTED,
+and a loss between the space checkpoint and the commit's own.
+
+**A read-only new device is not flushed** (the driver refuses `FLUSH` on a range
+with no write right). The reopened pool is then read from what the drive holds,
+cache included: a root record the old driver left in the cache is read, and a
+power cut takes it away. `Service::rewire(device, flushed)` knows; unflushed
+(and the drive has a volatile cache) a durable commit is never `Landed`: it is
+answered `FAILED`; `ABORTED` is still answered when the pool does not hold it.
+Host test `a_durable_commit_is_not_landed_from_a_cache_nothing_flushed`; the host
+rig has a volatile-cache model (`Drive`: writes sit in a cache a flush empties
+and a power cut loses; a driver's end does not touch it), and the loss sweeps
+power-cut after every `OK`.
+
+A pool **older** than the one the request began on (an answered checkpoint is
+not there, or an older root was opened) is not `ABORTED`: it is `FAILED`, with
+the alarm line above. Exactly-once: the pool never runs a mutation twice; the
 library never retries (`design-restart.md` decision 6); `ABORTED` and `LOST` mean
 what they meant. Host test: a loss at **every** device call of a durable commit
 (also with the write applied and not answered) answers `OK` only if the commit is
@@ -112,11 +151,24 @@ generation went up), even for a commit that landed (design 5.3, W4 not built).
 A commit the rewired service itself answered `OK` for carries the new
 generation and is good in it.
 
+A request the loss met **before it began** (the periodic work found the driver
+gone in front of it, in `request`'s own tick) is not answered `FAILED`: nothing of
+it ran, so it is kept (`Interrupted.ran == false`) and run after the rewire,
+whatever it is.
+
 The library (`user::files::Session`) gains `reopened`: an answer that carries a
 generation (`INFO`, `BEGIN`, `COMMIT`, `SYNC`) of the same instance and a higher
 reopen count sets it, and `generation` follows (design 6.3, about 20 lines).
 `restarted` is for a session that was lost and opened again; a kept session is
 `reopened`.
+
+A pool that was read-only stays read-only on a device that takes writes: the
+reopen is read-only if the device says so **or the pool was** (a pool opened
+read-only by F-20's second failure, an older root, the supervisor's latch), whatever
+the new range says (`Service::rewire`; the pool's own flag, kept across the loss).
+The range must also start where the first one did (`may_rewire`: `blocks` and
+`start`); its `origin` is **not** compared, since a driver instance makes its root
+range afresh and a root's origin is its own id, so it differs by construction.
 
 ## Root (`user/src/bin/root/supervise_storage.rs`)
 
@@ -135,7 +187,8 @@ reopen count sets it, and `generation` follows (design 6.3, about 20 lines).
   `files`' wait for root). `OK`: `policy.rewired(FILES)`, `root: files rewired
   (driver instance k)`. A refusal, a failure, a timeout or an ended `files`: `root:
   the file service did not take the new driver; ending it, as the cascade does`,
-  `files` is ended and reaped (the new driver releases nothing it never held),
+  `files` is ended and reaped (the new driver releases nothing it never held; a
+  `files` that ended by itself while it waited is the same: uncounted),
   `policy.rewire_failed(FILES)` gives the uncounted restart at the next number,
   and R5's restart path runs with the fresh range.
 * A `files` that ended on its own at about the time of its driver is its own
@@ -183,6 +236,18 @@ exercises:
   `READ_ONLY` (host test `a_new_driver_that_takes_no_writes_gives_a_read_only_pool`).
   Not exercised in the guest (it needs a table that changes between driver starts,
   as in R5): host test and code only.
+* **Old instance's queued commands.** The assumption is that nothing the old
+  instance queued can still reach the media after the new instance's `FLUSH`.
+  By the code it holds as far as the host can say: the old budget's `DESTROY`
+  turns bus mastering off first (`docs/restart-r5.md` 2), so the controller can no
+  longer read a queued command's data or write a completion; the new driver
+  resets the controller (`CC.EN` = 0 and `RDY` = 0 for NVMe, a virtio reset
+  waiting for status 0) **before** it serves, and root sends `REWIRE` only after it
+  serves, so `files`' `FLUSH` is after both. Seen on QEMU only: 0 IOMMU faults, every
+  `OK`-answered commit present. **Not verified**: whether a real drive finishes
+  writes it had already taken into its internal queue after `CC.EN` = 0 and
+  before the `FLUSH` (the `FLUSH` that follows orders after any it still
+  holds, which is what the design relies on, `design-restart.md` 5.4); no hardware run.
 * **No write before the new instance is ready.** `files` makes no device call
   while Detached; the new driver serves only after its guard (the `serving`
   signal), root asks `INFO` after that, and the first call `files` makes to the

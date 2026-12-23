@@ -205,6 +205,9 @@ struct DiskDevice {
     /// says the driver instance is gone makes the service wait for a new one
     /// instead of failing the pool.
     rewirable: bool,
+    /// The first block of the range in the partition, as the first range had
+    /// it: a new range must start where it did (`attach::may_rewire`).
+    start: u64,
 }
 
 /// The driver instance this program was served by has gone (set by a call
@@ -235,6 +238,7 @@ impl DiskDevice {
         let logical = info.words[0] & 0xffff_ffff;
         let mut device = Self::opened(logical, view.blocks, Some(RANGE), info.words[3])?;
         device.rewirable = true;
+        device.start = view.start;
         device.read_only |= !view.write;
         // The first block the range does not cover. The driver refuses it.
         match disk_call(&Message::new(nacre_blk::op::READ, [view.blocks, 1, 0, 0]), Some(RANGE)) {
@@ -272,6 +276,7 @@ impl DiskDevice {
             read_only: flags & (info_flag::READ_ONLY | info_flag::WRITES_REFUSED) != 0,
             buffer: slot,
             rewirable: false,
+            start: 0,
         })
     }
 
@@ -301,7 +306,7 @@ impl DiskDevice {
     /// `FLUSH`. A pool that was read-only does not become writable. `read_only`
     /// is the supervisor's latch. The old range and the flag stay as they were
     /// until this has succeeded; an `Err` is the status to answer with.
-    fn rewired(&self, range: u64, read_only: bool) -> Result<Self, u32> {
+    fn rewired(&self, range: u64, read_only: bool) -> Result<(Self, bool), u32> {
         if !self.rewirable {
             return Err(status::UNSUPPORTED);
         }
@@ -309,7 +314,27 @@ impl DiskDevice {
         self.join(range, view, read_only)
     }
 
-    fn join(&self, range: u64, view: user::RangeInfo, read_only: bool) -> Result<Self, u32> {
+    /// Whether the driver this device was made on is gone, asked of it: a read
+    /// of the first block with the old range and the old session. A driver
+    /// that is there answers, and then it is not gone. A new instance answers
+    /// `INVALID` to the old one's range and session; one that was ended
+    /// answers nothing.
+    fn driver_gone(&self) -> bool {
+        if !self.rewirable {
+            return false;
+        }
+        match disk_raw(&Message::new(nacre_blk::op::READ, [0, self.factor, 0, 0]), self.range) {
+            Ok(_) => false,
+            Err(ended) => {
+                let _ = self.failed(ended);
+                DRIVER_LOST.load(Ordering::Relaxed)
+            }
+        }
+    }
+
+    /// The new device, and whether it was flushed (or needs none): what the
+    /// pool will read from it is then on the platter.
+    fn join(&self, range: u64, view: user::RangeInfo, read_only: bool) -> Result<(Self, bool), u32> {
         use nacre_blk::info_flag;
         let info = disk_call(&Message::new(nacre_blk::op::INFO, [0; 4]), None).map_err(|_| status::FAILED)?;
         if info.words[0] & 0xffff_ffff != BLOCK as u64 / self.factor {
@@ -318,8 +343,8 @@ impl DiskDevice {
         let flags = info.words[3];
         let refused = flags & (info_flag::READ_ONLY | info_flag::WRITES_REFUSED) != 0;
         let now_read_only = read_only || !view.write || refused;
-        if !attach::may_rewire(self.fs_blocks * self.factor, view.blocks, self.read_only, now_read_only) {
-            println!("files: the new driver's range is refused (blocks {}, was read-only {}, now {now_read_only})", view.blocks, self.read_only);
+        if !attach::may_rewire(self.fs_blocks * self.factor, view.blocks, self.start, view.start, self.read_only, now_read_only) {
+            println!("files: the new driver's range is refused (blocks {}, start {} of {}, was read-only {}, now {now_read_only})", view.blocks, view.start, self.start, self.read_only);
             return Err(status::INVALID);
         }
         let new = Self {
@@ -344,11 +369,16 @@ impl DiskDevice {
         // either direction: stable first, as an instance that starts after a
         // crash does (`docs/design-restart.md` 5.4).
         let mut flushing = new;
+        let mut settled = !new.volatile_cache;
         if flushing.flush && !flushing.read_only {
             flushing.flush().map_err(|_| status::FAILED)?;
             println!("files: flushed the device before the pool was opened again");
+            settled = true;
         }
-        Ok(new)
+        if !settled {
+            println!("files: the new driver takes no flush: a durable commit it interrupted will not be answered OK");
+        }
+        Ok((new, settled))
     }
 }
 
@@ -610,14 +640,19 @@ fn ram_device() -> Result<RamDevice, Error> {
 trait Rewirable: BlockDevice + Clone {
     /// The device on the new range (`REWIRE`), joined and flushed; `Err` is
     /// the status to answer with.
-    fn rewired(&self, range: u64, read_only: bool) -> Result<Self, u32>;
+    fn rewired(&self, range: u64, read_only: bool) -> Result<(Self, bool), u32>;
+    /// Whether the driver under this device is gone (asks it).
+    fn driver_gone(&self) -> bool;
     /// The slot of the range this device presents, if any.
     fn range_slot(&self) -> Option<u64>;
 }
 
 impl Rewirable for RamDevice {
-    fn rewired(&self, _: u64, _: bool) -> Result<Self, u32> {
+    fn rewired(&self, _: u64, _: bool) -> Result<(Self, bool), u32> {
         Err(status::UNSUPPORTED)
+    }
+    fn driver_gone(&self) -> bool {
+        false
     }
     fn range_slot(&self) -> Option<u64> {
         None
@@ -625,8 +660,11 @@ impl Rewirable for RamDevice {
 }
 
 impl Rewirable for DiskDevice {
-    fn rewired(&self, range: u64, read_only: bool) -> Result<Self, u32> {
+    fn rewired(&self, range: u64, read_only: bool) -> Result<(Self, bool), u32> {
         DiskDevice::rewired(self, range, read_only)
+    }
+    fn driver_gone(&self) -> bool {
+        DiskDevice::driver_gone(self)
     }
     fn range_slot(&self) -> Option<u64> {
         self.range
@@ -1019,7 +1057,14 @@ fn rewire<D: Rewirable>(
         let _ = delete(range);
         let _ = reply(answer, &Message::new(status, [0; 4]));
     };
-    let new = match current.rewired(range, read_only) {
+    // A service that has not noticed the loss (nobody called, nothing was due)
+    // is asked of its old driver; one that answers is not gone, and a rewire
+    // would throw away what it has not yet made durable for nothing.
+    if !server.service.detached() && !current.driver_gone() {
+        refuse(status::INVALID, "the old driver still answers: nothing was lost, nothing is rewired");
+        return;
+    }
+    let (new, flushed) = match current.rewired(range, read_only) {
         Ok(new) => new,
         Err(status) => {
             refuse(status, "the range or the driver did not do as the pool needs");
@@ -1033,7 +1078,7 @@ fn rewire<D: Rewirable>(
     }
     DRIVER_LOST.store(false, Ordering::Relaxed);
     *current = new.clone();
-    let opened = server.service.rewire(new);
+    let opened = server.service.rewire(new, flushed);
     WORK_UNTIL.store(0, Ordering::Relaxed);
     match opened {
         Ok(()) => {}
@@ -1091,6 +1136,9 @@ fn drain<D: Rewirable>(server: &mut Server<D>, attachment: &mut Attachment<Waiti
                     panic!("the service lost its own memory at {:#x}", lost.address);
                 }
                 let done = server.service.resolve(interrupted, reruns, &mut server.private, &now(server.boot));
+                if server.service.take_alarm() {
+                    println!("files: WRONG, the pool after the rewire is older than the request that was running began on (label {:#x}): answered FAILED", waiting.label);
+                }
                 let outcome = if server.service.detached() {
                     // It met the loss again: not run a third time.
                     let _ = server.service.take_interrupted();

@@ -2581,6 +2581,18 @@ def check_rewires(text, kills):
     flushed = text.count("files: flushed the device before the pool was opened again")
     if flushed != kills:
         problems.append(f"the service flushed before reopening {flushed} times, wanted {kills}")
+    reattached = len(re.findall(r"^files: reattached \(driver instance \d+, generation", text, re.MULTILINE))
+    if reattached != kills:
+        problems.append(f"the service reattached {reattached} times, wanted {kills}")
+    # The flush comes before the pool is opened again, in every rewire: the
+    # line that says so precedes the line that says it reattached.
+    order = [m.group(0) for m in re.finditer(r"^files: (?:flushed the device before the pool was opened again|reattached)", text, re.MULTILINE)]
+    if order != ["files: flushed the device before the pool was opened again", "files: reattached"] * kills:
+        problems.append("the flush and the reattach are not alternating, flush first")
+    for line in ("the new driver takes no flush", "the old driver still answers", "the pool after the rewire is older",
+                 "the new driver's range is refused", "the pool did not open on the new driver"):
+        if line in text:
+            problems.append(f"saw '{line}'")
     # The session of the client was kept: it reports each kept rewire and none lost.
     problems += [f"missing 'files: rewire {i}: kept, generation'" for i in range(1, kills + 1)
                  if f"files: rewire {i}: kept, generation" not in text]
@@ -2595,6 +2607,10 @@ def check_rewires(text, kills):
     seen = len(re.findall(r"^files: reader: the pool was opened again under the session \(\d+\)", text, re.MULTILINE))
     if seen < max(1, kills - 1):
         problems.append(f"the reader saw the pool opened again {seen} times, wanted at least {max(1, kills - 1)}")
+    # Its reads went on: the count of reads at its last line is larger than at its first.
+    reads = [int(m.group(1)) for m in re.finditer(r"^files: reader: .*, (\d+) reads$", text, re.MULTILINE)]
+    if len(reads) >= 2 and reads != sorted(reads):
+        problems.append("the reader's read count went back: its session was not kept")
     return problems
 
 

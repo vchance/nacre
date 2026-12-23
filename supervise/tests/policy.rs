@@ -924,3 +924,35 @@ fn files_rewire_option() {
     assert!(parse_files_rewire(b"files-rewire=").is_err());
     assert!(parse_files_rewire(b"files-rewire=maybe").is_err());
 }
+
+#[test]
+fn a_files_that_gives_up_waiting_for_a_slow_driver_is_a_failed_rewire_not_a_death() {
+    let mut s = storage_pair();
+    s.ready(0, 0);
+    s.ready(1, 0);
+    // The driver dies, and its restart fails twice before one serves: files
+    // waits detached the whole time.
+    assert_eq!(s.died(0, 1000)[1], Action::Rewire { dependency: 0 });
+    s.started(0);
+    let again = s.died(0, 2000);
+    assert!(matches!(again[0], Action::Restart { .. }), "{again:?}");
+    s.started(0);
+    // files ended waiting. The root task does not count it: the cascade's
+    // restart, uncounted, and a limit of restarts that is not used up by it.
+    let plan = s.rewire_failed(1, 3000);
+    assert!(matches!(plan[1], Action::Restart { instance: 2, counted: false, .. }), "{plan:?}");
+    s.started(1);
+    s.ready(1, 3000);
+    // Five more such waits, each a window apart for the driver, do not give
+    // files up: they are uncounted.
+    for k in 1..=5u64 {
+        let at = k * 1_000_000_000_000;
+        let _ = s.died(0, at);
+        s.started(0);
+        s.ready(0, at);
+        let plan = s.rewire_failed(1, at + 500);
+        assert!(matches!(plan[1], Action::Restart { counted: false, .. }), "{plan:?}");
+        s.started(1);
+        s.ready(1, at + 600);
+    }
+}

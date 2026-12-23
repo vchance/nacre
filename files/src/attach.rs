@@ -15,12 +15,24 @@ use alloc::collections::VecDeque;
 
 use crate::proto::{DURABLE, OP_MASK, SESSIONS, op};
 
+/// What the root task's restart of a driver may take, one attempt: a backoff
+/// of up to 10 s, a driver that takes up to 120 s to serve (`DRIVER_PATIENCE`),
+/// and up to 10 s to end one that did not. Kept equal to root's own constants
+/// by the assertions there (`docs/storage-waits.md`).
+pub const ROOT_DRIVER_ATTEMPT_NS: u64 = 140_000_000_000;
+
+/// How many attempts the supervisor's policy makes before it gives the driver
+/// up (`nacre_supervise::MAX_RESTARTS`, asserted in the root task).
+pub const ROOT_DRIVER_ATTEMPTS: u64 = 5;
+
 /// How long the service waits detached for the root task's `REWIRE` before it
-/// gives up and ends (the root task then restarts it as it would have: the
-/// cascade). Longer than the root task's whole restart of a driver: a backoff
-/// of 10 s, a driver that takes up to `DRIVER_PATIENCE` (120 s) to serve, and
-/// its `INFO` and `RANGE` calls (45 s each).
-pub const DETACH_PATIENCE_NS: u64 = 300_000_000_000;
+/// gives up and ends. Longer than the root task's **worst** restart of a
+/// driver, every attempt the policy allows, and then its `INFO` and `RANGE`
+/// calls (45 s each) and a margin: a service that gave up before the root task
+/// did would be restarted by the cascade though the rewire was still coming.
+/// (Should it end all the same while the root task is rewiring, the root task
+/// counts it as a failed rewire, not as a death of its own.)
+pub const DETACH_PATIENCE_NS: u64 = ROOT_DRIVER_ATTEMPTS * ROOT_DRIVER_ATTEMPT_NS + 90_000_000_000 + 60_000_000_000;
 
 /// How long `REWIRE` itself may take in the service: the calls it makes (a new
 /// `OPEN`, a `FLUSH`, the reads that open the pool) each give up at this
@@ -68,7 +80,7 @@ pub const fn class(label: u32) -> Class {
 /// is open again.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Resolution {
-    /// Run it again (a read, the first time).
+    /// Run it again (a read, the first time; a request that never began).
     Rerun,
     /// It landed: `OK`, with the commit's number and, if durable, its id.
     Landed,
@@ -77,15 +89,36 @@ pub enum Resolution {
     Aborted,
     /// Unknown: `FAILED`.
     Failed,
+    /// The pool is not where the request left it (older than it began, or
+    /// not one of the numbers the request could have made): `FAILED`, and
+    /// the program says so loudly (an acknowledged checkpoint was lost, or
+    /// the pool was opened at an older root).
+    Inconsistent,
+}
+
+/// What is known when a request is resolved.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Facts {
+    /// The pool's last checkpoint when the request began.
+    pub before: u64,
+    /// What the reopened pool holds.
+    pub after: u64,
+    /// The checkpoint the request's own commit was making when the driver
+    /// went (`Fs::commit_target`): not `before + 1` if the commit first made
+    /// a checkpoint to make space. `None`: it never began its own.
+    pub target: Option<u64>,
+    /// The new device was flushed before the pool was read from it. A pool
+    /// read from a drive's volatile cache, that nothing flushed, may hold a
+    /// root that a power cut takes away: nothing is then `Landed`.
+    pub flushed: bool,
 }
 
 /// How a request that was running when the driver went is answered.
 /// `attempts` is how many times it has already been run and interrupted
 /// (a read that meets the loss again is not run a third time: a request
-/// that ends the driver is not run again and again). `before` is the pool's
-/// last checkpoint when the request began, `after` what the reopened pool
-/// holds.
-pub const fn resolve(label: u32, attempts: u8, before: u64, after: u64) -> Resolution {
+/// that ends the driver is not run again and again).
+pub const fn resolve(label: u32, attempts: u8, facts: Facts) -> Resolution {
+    let Facts { before, after, target, flushed } = facts;
     match class(label) {
         Class::Read => {
             if attempts == 0 {
@@ -95,14 +128,26 @@ pub const fn resolve(label: u32, attempts: u8, before: u64, after: u64) -> Resol
             }
         }
         Class::Commit => {
+            if after < before {
+                // Not a pool the request began on: a checkpoint that was
+                // answered is not there, or an older root was opened.
+                return Resolution::Inconsistent;
+            }
             if label & DURABLE != 0 {
-                // A durable commit is one checkpoint: it is there or it is not.
-                if after == before.saturating_add(1) {
-                    Resolution::Landed
-                } else if after <= before {
-                    Resolution::Aborted
-                } else {
-                    Resolution::Failed
+                // A durable commit is one checkpoint of its own, there or not.
+                match target {
+                    // Its own checkpoint never began; the transaction was
+                    // only in memory, whatever made space before it.
+                    None => Resolution::Aborted,
+                    Some(own) if after.saturating_add(1) == own => Resolution::Aborted,
+                    Some(own) if after == own => {
+                        if flushed {
+                            Resolution::Landed
+                        } else {
+                            Resolution::Failed
+                        }
+                    }
+                    Some(_) => Resolution::Inconsistent,
                 }
             } else if after == before {
                 // Nothing of a non-durable commit reaches the device by itself.
@@ -256,15 +301,16 @@ impl<T> Attachment<T> {
     }
 }
 
-/// Whether the new range and the flag the supervisor sent may replace the
-/// pool's device: the same partition (`blocks` of the old and the new), and a
-/// pool that was read-only (`was_read_only`) does not become writable again
-/// (a driver that took writes before and refuses them now is followed; the
-/// reverse is not: the supervisor's latch is sticky and the service honours it
-/// too). `now_read_only` is what the flag, the range and the driver's `INFO`
-/// say together.
-pub const fn may_rewire(old_blocks: u64, new_blocks: u64, was_read_only: bool, now_read_only: bool) -> bool {
-    old_blocks == new_blocks && new_blocks != 0 && (now_read_only || !was_read_only)
+/// Whether the new range may replace the pool's device: the same partition
+/// (`blocks` and `start` of the old and the new range), and a pool that was
+/// read-only (`was_read_only`) does not become writable again (a driver that
+/// took writes before and refuses them now is followed; the reverse is not:
+/// the supervisor's latch is sticky and the service honours it too).
+/// `now_read_only` is what the flag, the range and the driver's `INFO` say
+/// together. The range's `origin` is not compared: a driver instance makes its
+/// root range afresh, and the origin of a root is its own id.
+pub const fn may_rewire(old_blocks: u64, new_blocks: u64, old_start: u64, new_start: u64, was_read_only: bool, now_read_only: bool) -> bool {
+    old_blocks == new_blocks && old_start == new_start && new_blocks != 0 && (now_read_only || !was_read_only)
 }
 
 #[cfg(test)]
@@ -282,28 +328,62 @@ mod tests {
         }
     }
 
-    #[test]
-    fn a_read_is_run_once_more_and_then_failed() {
-        assert_eq!(resolve(op::READ, 0, 5, 5), Resolution::Rerun);
-        assert_eq!(resolve(op::READ, 1, 5, 5), Resolution::Failed);
+    const fn facts(before: u64, after: u64, target: Option<u64>) -> Facts {
+        Facts { before, after, target, flushed: true }
     }
 
     #[test]
-    fn a_durable_commit_is_what_the_pool_says() {
+    fn a_read_is_run_once_more_and_then_failed() {
+        assert_eq!(resolve(op::READ, 0, facts(5, 5, None)), Resolution::Rerun);
+        assert_eq!(resolve(op::READ, 1, facts(5, 5, None)), Resolution::Failed);
+    }
+
+    #[test]
+    fn a_durable_commit_is_what_the_pool_says_of_its_own_checkpoint() {
         let l = op::COMMIT | DURABLE;
-        assert_eq!(resolve(l, 0, 5, 6), Resolution::Landed);
-        assert_eq!(resolve(l, 0, 5, 5), Resolution::Aborted);
-        assert_eq!(resolve(l, 0, 5, 4), Resolution::Aborted);
-        assert_eq!(resolve(l, 0, 5, 7), Resolution::Failed);
+        // No space to make: its checkpoint is the next.
+        assert_eq!(resolve(l, 0, facts(5, 6, Some(6))), Resolution::Landed);
+        assert_eq!(resolve(l, 0, facts(5, 5, Some(6))), Resolution::Aborted);
+        assert_eq!(resolve(l, 0, facts(5, 7, Some(6))), Resolution::Inconsistent);
+        // It never got to its own.
+        assert_eq!(resolve(l, 0, facts(5, 5, None)), Resolution::Aborted);
+    }
+
+    #[test]
+    fn a_checkpoint_that_made_space_is_not_the_commit() {
+        let l = op::COMMIT | DURABLE;
+        // The commit made one checkpoint to reclaim (6) and was making its own (7).
+        assert_eq!(resolve(l, 0, facts(5, 6, Some(7))), Resolution::Aborted, "only the reclaim landed");
+        assert_eq!(resolve(l, 0, facts(5, 7, Some(7))), Resolution::Landed);
+        // The reclaim's checkpoint was the one in flight: its own never began.
+        assert_eq!(resolve(l, 0, facts(5, 6, None)), Resolution::Aborted);
+    }
+
+    #[test]
+    fn a_pool_older_than_the_request_is_inconsistent_not_aborted() {
+        for label in [op::COMMIT | DURABLE, op::COMMIT] {
+            for target in [None, Some(6), Some(7)] {
+                assert_eq!(resolve(label, 0, facts(5, 4, target)), Resolution::Inconsistent);
+            }
+        }
+    }
+
+    #[test]
+    fn a_pool_read_from_an_unflushed_cache_is_never_landed() {
+        let l = op::COMMIT | DURABLE;
+        let unflushed = Facts { before: 5, after: 6, target: Some(6), flushed: false };
+        assert_eq!(resolve(l, 0, unflushed), Resolution::Failed);
+        // What did not land did not, flushed or not.
+        assert_eq!(resolve(l, 0, Facts { after: 5, ..unflushed }), Resolution::Aborted);
     }
 
     #[test]
     fn a_commit_that_is_not_durable_never_says_ok() {
         for after in 0..10 {
-            assert_ne!(resolve(op::COMMIT, 0, 5, after), Resolution::Landed);
+            assert_ne!(resolve(op::COMMIT, 0, facts(5, after, None)), Resolution::Landed);
         }
-        assert_eq!(resolve(op::COMMIT, 0, 5, 5), Resolution::Aborted);
-        assert_eq!(resolve(op::COMMIT, 0, 5, 6), Resolution::Failed);
+        assert_eq!(resolve(op::COMMIT, 0, facts(5, 5, None)), Resolution::Aborted);
+        assert_eq!(resolve(op::COMMIT, 0, facts(5, 6, None)), Resolution::Failed);
     }
 
     #[test]
@@ -311,7 +391,7 @@ mod tests {
         for label in 0..64u32 {
             for durable in [0, DURABLE] {
                 for after in 0..10 {
-                    let r = resolve(label | durable, 0, 5, after);
+                    let r = resolve(label | durable, 0, facts(5, after, Some(6)));
                     if class(label) == Class::Other {
                         assert_eq!(r, Resolution::Failed);
                     }
@@ -408,12 +488,13 @@ mod tests {
 
     #[test]
     fn a_pool_is_not_made_writable_again() {
-        assert!(may_rewire(100, 100, false, false));
-        assert!(may_rewire(100, 100, false, true), "read-only after writable: followed");
-        assert!(may_rewire(100, 100, true, true));
-        assert!(!may_rewire(100, 100, true, false), "writable after read-only: refused");
-        assert!(!may_rewire(100, 101, false, false), "another extent");
-        assert!(!may_rewire(0, 0, false, false));
+        assert!(may_rewire(100, 100, 7, 7, false, false));
+        assert!(may_rewire(100, 100, 7, 7, false, true), "read-only after writable: followed");
+        assert!(may_rewire(100, 100, 7, 7, true, true));
+        assert!(!may_rewire(100, 100, 7, 7, true, false), "writable after read-only: refused");
+        assert!(!may_rewire(100, 101, 7, 7, false, false), "another extent");
+        assert!(!may_rewire(100, 100, 7, 8, false, false), "another start");
+        assert!(!may_rewire(0, 0, 0, 0, false, false));
     }
 
     #[test]
