@@ -247,6 +247,9 @@ pub struct Fs<D: BlockDevice> {
     /// The newest root's sequence number, when this is not it.
     rolled_back_from: Option<u64>,
     pub(crate) failed: bool,
+    /// The checkpoint a durable commit is making, once it is the commit's own
+    /// (after any space made for it): see [`Fs::commit_target`].
+    target: Option<u64>,
     stamp: Stamp,
     note: String,
     tick: u64,
@@ -360,6 +363,7 @@ impl<D: BlockDevice> Fs<D> {
             read_only: false,
             rolled_back_from: None,
             failed: false,
+            target: None,
             stamp: options.stamp,
             note: String::new(),
             tick: 0,
@@ -512,6 +516,7 @@ impl<D: BlockDevice> Fs<D> {
                         read_only,
                         rolled_back_from,
                         failed: false,
+                        target: None,
                         stamp: Stamp::default(),
                         note: String::new(),
                         tick: 0,
@@ -650,6 +655,20 @@ impl<D: BlockDevice> Fs<D> {
             failed: self.failed,
             experimental: self.label.flags & FLAG_EXPERIMENTAL != 0,
         }
+    }
+
+    /// The sequence number of the checkpoint the last durable [`Fs::commit`]
+    /// was making when it failed: the commit's own, after any checkpoint that
+    /// made space for it (which is an earlier number), or `None` if it never
+    /// got as far as its own. A caller that lost the device mid-commit asks
+    /// the reopened pool whether that number is its head.
+    pub const fn commit_target(&self) -> Option<u64> {
+        self.target
+    }
+
+    /// Forgets [`Fs::commit_target`], before a request.
+    pub fn clear_commit_target(&mut self) {
+        self.target = None;
     }
 
     /// Bytes written to the device since the pool was opened, by kind.
@@ -961,8 +980,10 @@ impl<D: BlockDevice> Fs<D> {
     /// Answers the sequence number of the commit it is in, or will be in.
     pub fn commit(&mut self, mut txn: Txn, durability: Durability) -> Result<u64, Error> {
         self.writable()?;
+        self.target = None;
         if txn.over.is_empty() {
             return if durability == Durability::Durable {
+                self.target = Some(self.next());
                 self.checkpoint()
             } else {
                 Ok(if self.vol_dirty { self.next() } else { self.vol.head })
@@ -1102,7 +1123,10 @@ impl<D: BlockDevice> Fs<D> {
             Ok(())
         })?;
         match durability {
-            Durability::Durable => self.checkpoint(),
+            Durability::Durable => {
+                self.target = Some(self.next());
+                self.checkpoint()
+            }
             Durability::Atomic => Ok(self.next()),
         }
     }

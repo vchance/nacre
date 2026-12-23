@@ -19,9 +19,12 @@ extern crate alloc;
 use alloc::format;
 use alloc::vec;
 
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+use nacre_files::attach::{self, Attachment, Caller, Verdict};
 use nacre_files::open::{self, Opened};
 use nacre_files::proto::{self, BUFFER, SESSIONS, kind, mark, op, status};
-use nacre_files::service::{Clock, Config, Service};
+use nacre_files::service::{Clock, Config, Interrupted, Service};
 use nacre_fs::device::{BLOCK, BlockDevice, DeviceError, DeviceInfo};
 use nacre_fs::{FormatOptions, Fs, Retention, Stamp, WallClock};
 use user::files::{Error as Refused, Session, wiring};
@@ -68,6 +71,10 @@ fn main(argument: usize) {
         wiring::ROLE_STALE => match stale_session(argument) {
             Ok(()) => {}
             Err(error) => println!("files: WRONG, the stale-session client failed: {error}"),
+        },
+        wiring::ROLE_READER => match reader() {
+            Ok(()) => {}
+            Err(error) => println!("files: WRONG, the reader failed: {error}"),
         },
         wiring::ROLE_REREAD => match reread() {
             Ok(()) => {}
@@ -199,7 +206,25 @@ struct DiskDevice {
     volatile_cache: bool,
     flush: bool,
     read_only: bool,
+    /// The slot of the session buffer, kept so that a new driver can be given
+    /// it again (`docs/restart-w2.md`).
+    buffer: u16,
+    /// A supervisor may replace the driver under this device: a call that
+    /// says the driver instance is gone makes the service wait for a new one
+    /// instead of failing the pool.
+    rewirable: bool,
+    /// The first block of the range in the partition, as the first range had
+    /// it: a new range must start where it did (`attach::may_rewire`).
+    start: u64,
 }
+
+/// The driver instance this program was served by has gone (set by a call
+/// that says so, `nacre_blk::instance_lost`, on a rewirable device; cleared
+/// when a new driver is joined). One thread, no races.
+static DRIVER_LOST: AtomicBool = AtomicBool::new(false);
+/// While a `REWIRE` is being served: the moment every call it makes gives up
+/// (0: none).
+static WORK_UNTIL: AtomicU64 = AtomicU64::new(0);
 
 impl DiskDevice {
     /// The first start: the storage manager says what the partition is
@@ -241,7 +266,10 @@ impl DiskDevice {
 
     /// The storage manager has ended. The driver serves this partition's range.
     fn open_range() -> Result<Self, Error> {
-        Self::open_on(RANGE)
+        let mut device = Self::open_on(RANGE)?;
+        // Only a supervised instance can be put on a new driver.
+        device.rewirable = true;
+        Ok(device)
     }
 
     /// The driver serves the partition's range, which is in slot `range`.
@@ -253,6 +281,7 @@ impl DiskDevice {
         let info = disk_call(&Message::new(nacre_blk::op::INFO, [0; 4]), None)?;
         let logical = info.words[0] & 0xffff_ffff;
         let mut device = Self::opened(logical, view.blocks, Some(range), info.words[3])?;
+        device.start = view.start;
         device.read_only |= !view.write;
         // The first block the range does not cover. The driver refuses it.
         match disk_call(&Message::new(nacre_blk::op::READ, [view.blocks, 1, 0, 0]), Some(range)) {
@@ -299,17 +328,131 @@ impl DiskDevice {
             volatile_cache: flags & info_flag::VOLATILE != 0,
             flush: flags & info_flag::FLUSH != 0,
             read_only: flags & (info_flag::READ_ONLY | info_flag::WRITES_REFUSED) != 0,
+            buffer: slot,
+            rewirable: false,
+            start: 0,
         })
+    }
+
+    /// How a failed data call is told to the pool, and, on a rewirable device,
+    /// whether it says the driver instance is gone.
+    fn failed(&self, ended: nacre_blk::Ended) -> DeviceError {
+        if self.rewirable && nacre_blk::instance_lost(ended) {
+            DRIVER_LOST.store(true, Ordering::Relaxed);
+        }
+        match ended {
+            nacre_blk::Ended::TimedOut | nacre_blk::Ended::Answered(nacre_blk::answer::TIMEOUT) => DeviceError::Timeout,
+            _ => DeviceError::Gone,
+        }
     }
 
     fn exchange(&mut self, relative: u64, count: u64, write: bool) -> Result<(), DeviceError> {
         let label = if write { nacre_blk::op::WRITE } else { nacre_blk::op::READ };
-        match disk_call(&Message::new(label, [relative, count, 0, 0]), self.range) {
-            Ok(_) => Ok(()),
-            Err(Error::TimedOut) => Err(DeviceError::Timeout),
-            Err(_) => Err(DeviceError::Gone),
+        let started = clock();
+        let answer = disk_raw(&Message::new(label, [relative, count, 0, 0]), self.range);
+        user::storetime::disk(label, count, started, clock());
+        answer.map(drop).map_err(|ended| self.failed(ended))
+    }
+
+    /// The device on the new driver's range, joined and flushed
+    /// (`docs/restart-w2.md`): the range must be the same partition, the new
+    /// driver gets the session buffer again, and nothing is written before a
+    /// `FLUSH`. A pool that was read-only does not become writable. `read_only`
+    /// is the supervisor's latch. The old range and the flag stay as they were
+    /// until this has succeeded; an `Err` is the status to answer with.
+    fn rewired(&self, range: u64, read_only: bool) -> Result<(Self, bool), u32> {
+        if !self.rewirable {
+            return Err(status::UNSUPPORTED);
+        }
+        let view = user::range_info(range).map_err(|_| status::INVALID)?;
+        self.join(range, view, read_only)
+    }
+
+    /// Whether the driver this device was made on is gone, asked of it: a read
+    /// of the first block with the old range and the old session. A driver
+    /// that is there answers, and then it is not gone. A new instance answers
+    /// `INVALID` to the old one's range and session; one that was ended
+    /// answers nothing.
+    fn driver_state(&self) -> Probe {
+        if !self.rewirable {
+            return Probe::Answers;
+        }
+        match disk_raw(&Message::new(nacre_blk::op::READ, [0, self.factor, 0, 0]), self.range) {
+            Ok(_) => Probe::Answers,
+            Err(ended) => {
+                let _ = self.failed(ended);
+                if DRIVER_LOST.load(Ordering::Relaxed) {
+                    Probe::Gone
+                } else if matches!(ended, nacre_blk::Ended::TimedOut) {
+                    Probe::Silent
+                } else {
+                    // Answered, with something that is not the instance's loss
+                    // (a medium error, a refusal): it is there.
+                    Probe::Answers
+                }
+            }
         }
     }
+
+    /// The new device, and whether it was flushed (or needs none): what the
+    /// pool will read from it is then on the platter.
+    fn join(&self, range: u64, view: user::RangeInfo, read_only: bool) -> Result<(Self, bool), u32> {
+        use nacre_blk::info_flag;
+        let info = disk_call(&Message::new(nacre_blk::op::INFO, [0; 4]), None).map_err(|_| status::FAILED)?;
+        if info.words[0] & 0xffff_ffff != BLOCK as u64 / self.factor {
+            return Err(status::INVALID);
+        }
+        let flags = info.words[3];
+        let refused = flags & (info_flag::READ_ONLY | info_flag::WRITES_REFUSED) != 0;
+        let now_read_only = read_only || !view.write || refused;
+        if !attach::may_rewire(self.fs_blocks * self.factor, view.blocks, self.start, view.start, self.read_only, now_read_only) {
+            println!("files: the new driver's range is refused (blocks {}, start {} of {}, was read-only {}, now {now_read_only})", view.blocks, view.start, self.start, self.read_only);
+            return Err(status::INVALID);
+        }
+        let new = Self {
+            range: Some(range),
+            volatile_cache: flags & info_flag::VOLATILE != 0,
+            flush: flags & info_flag::FLUSH != 0,
+            read_only: now_read_only,
+            ..*self
+        };
+        // The same buffer, offered to the new driver: it holds no session of ours.
+        let open = Message::new(nacre_blk::op::OPEN, [DISK_PAGES, 0, 0, 0]).with_capabilities(&[self.buffer], false);
+        disk_call(&open, None).map_err(|_| status::FAILED)?;
+        // The first block the range does not cover is refused, as at the start.
+        match disk_call(&Message::new(nacre_blk::op::READ, [view.blocks, 1, 0, 0]), Some(range)) {
+            Err(Error::Invalid) => {}
+            _ => {
+                println!("files: WRONG, a block past the data partition was served by the new driver");
+                return Err(status::INVALID);
+            }
+        }
+        // Whatever the last driver left in the drive's cache is unknown, in
+        // either direction: stable first, as an instance that starts after a
+        // crash does (`docs/design-restart.md` 5.4).
+        let mut flushing = new;
+        let mut settled = !new.volatile_cache;
+        if flushing.flush && !flushing.read_only {
+            flushing.flush().map_err(|_| status::FAILED)?;
+            println!("files: flushed the device before the pool was opened again");
+            settled = true;
+        }
+        if !settled {
+            println!("files: the new driver takes no flush: a durable commit it interrupted will not be answered OK");
+        }
+        Ok((new, settled))
+    }
+}
+
+/// What asking the old driver found (`DiskDevice::driver_state`).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Probe {
+    /// An answer, whatever it said: the driver is there.
+    Answers,
+    /// Gone (no such instance, or a new one that does not know the session).
+    Gone,
+    /// No answer in time: a hung instance, which is not known to be gone.
+    Silent,
 }
 
 /// A call to the disk, counted and timed (`user::storetime`).
@@ -321,16 +464,36 @@ fn disk_call(message: &Message, range: Option<u64>) -> Result<Message, Error> {
 }
 
 fn disk_call_untimed(message: &Message, range: Option<u64>) -> Result<Message, Error> {
+    use nacre_blk::{Ended, answer};
+    match disk_raw(message, range) {
+        Ok(answer) => Ok(answer),
+        Err(Ended::Answered(label)) if label == answer::TIMEOUT => Err(Error::TimedOut),
+        Err(Ended::Answered(_)) => Err(Error::Invalid),
+        Err(Ended::Gone) => Err(Error::Gone),
+        Err(Ended::TimedOut) => Err(Error::TimedOut),
+        Err(Ended::Other) => Err(Error::Invalid),
+    }
+}
+
+/// A call to the disk and how it ended. During a `REWIRE` it gives up at the
+/// moment the supervisor's own wait leaves room for the answer.
+fn disk_raw(message: &Message, range: Option<u64>) -> Result<Message, nacre_blk::Ended> {
+    use nacre_blk::{Ended, answer};
     let message = match range {
         Some(range) => message.with_capabilities(&[range as u16], false),
         None => *message,
     };
-    match call(DISK, &message, 0, clock().saturating_add(DISK_WAIT)) {
-        Ok(answer) if answer.label == nacre_blk::answer::OK => Ok(answer),
-        Ok(answer) if answer.label == nacre_blk::answer::INVALID => Err(Error::Invalid),
-        Ok(answer) if answer.label == nacre_blk::answer::TIMEOUT => Err(Error::TimedOut),
-        Ok(_) => Err(Error::Invalid),
-        Err(error) => Err(error),
+    let mut until = clock().saturating_add(DISK_WAIT);
+    match WORK_UNTIL.load(Ordering::Relaxed) {
+        0 => {}
+        work => until = until.min(work),
+    }
+    match call(DISK, &message, 0, until) {
+        Ok(a) if a.label == answer::OK => Ok(a),
+        Ok(a) => Err(Ended::Answered(a.label)),
+        Err(Error::Gone | Error::NoCapability) => Err(Ended::Gone),
+        Err(Error::TimedOut) => Err(Ended::TimedOut),
+        Err(_) => Err(Ended::Other),
     }
 }
 
@@ -371,11 +534,14 @@ impl BlockDevice for DiskDevice {
         if !self.flush {
             return Ok(());
         }
-        match disk_call(&Message::new(nacre_blk::op::FLUSH, [0; 4]), self.range) {
-            Ok(_) => Ok(()),
-            Err(Error::TimedOut) => Err(DeviceError::Timeout),
-            Err(_) => Err(DeviceError::Gone),
-        }
+        let started = clock();
+        let answer = disk_raw(&Message::new(nacre_blk::op::FLUSH, [0; 4]), self.range);
+        user::storetime::disk(nacre_blk::op::FLUSH, 0, started, clock());
+        answer.map(drop).map_err(|ended| self.failed(ended))
+    }
+
+    fn lost(&self) -> bool {
+        self.rewirable && DRIVER_LOST.load(Ordering::Relaxed)
     }
 }
 
@@ -542,11 +708,173 @@ fn ram_device() -> Result<RamDevice, Error> {
     Ok(RamDevice { base: POOL_AT, blocks: POOL_BLOCKS })
 }
 
+/// A device a supervisor may put a new driver under: the pool in memory and
+/// the storage manager's partition cannot, the supervised partition can.
+trait Rewirable: BlockDevice + Clone {
+    /// The device on the new range (`REWIRE`), joined and flushed; `Err` is
+    /// the status to answer with.
+    fn rewired(&self, range: u64, read_only: bool) -> Result<(Self, bool), u32>;
+    /// Whether the driver under this device is gone (asks it).
+    fn driver_state(&self) -> Probe;
+    /// The slot of the range this device presents, if any.
+    fn range_slot(&self) -> Option<u64>;
+}
+
+impl Rewirable for RamDevice {
+    fn rewired(&self, _: u64, _: bool) -> Result<(Self, bool), u32> {
+        Err(status::UNSUPPORTED)
+    }
+    fn driver_state(&self) -> Probe {
+        Probe::Answers
+    }
+    fn range_slot(&self) -> Option<u64> {
+        None
+    }
+}
+
+impl Rewirable for DiskDevice {
+    fn rewired(&self, range: u64, read_only: bool) -> Result<(Self, bool), u32> {
+        DiskDevice::rewired(self, range, read_only)
+    }
+    fn driver_state(&self) -> Probe {
+        DiskDevice::driver_state(self)
+    }
+    fn range_slot(&self) -> Option<u64> {
+        self.range
+    }
+}
+
+/// A call kept while the driver is gone: its reply object (the caller is
+/// bound to it, and waits) and the request.
+struct Waiting {
+    reply: u64,
+    badge: u64,
+    label: u32,
+    words: [u64; 4],
+    /// The request was run and the loss interrupted it: what the service kept
+    /// of it, and how many times it has been run again since.
+    interrupted: Option<(Interrupted, u8)>,
+}
+
+/// What serving one session's request came to.
+enum Served {
+    /// Answered (or the client was gone).
+    Replied,
+    /// The driver went under it: nothing was answered, and the service holds
+    /// the request ([`Service::take_interrupted`]).
+    Lost,
+}
+
+/// Everything the service's loop works on besides the pool.
+struct Server<D: BlockDevice + Clone> {
+    service: Service<D>,
+    shared: [Shared; SESSIONS],
+    private: alloc::vec::Vec<u8>,
+    sleep: u64,
+    boot: [u8; 16],
+    disk: Option<bool>,
+}
+
+impl<D: BlockDevice + Clone> Server<D> {
+    /// One request of the session in `slot`, from the copy of its bytes to the
+    /// answer. Nothing is answered if the driver went under it.
+    fn serve(&mut self, answer: u64, slot: usize, label: u32, words: [u64; 4]) -> Served {
+        let place = &mut self.shared[slot];
+        let outcome = match proto::input_len(label, words) {
+            None => Message::new(status::TOO_LARGE, [0; 4]),
+            Some(input) => {
+                // The request's bytes are copied out once, and only the copy
+                // is looked at: the client can change its buffer at any time.
+                // SAFETY: the buffer is the service's own memory, `BUFFER`
+                // bytes mapped at `place.at`; `private` is as long.
+                let copied = unsafe { guarded::copy_in(place.at as *const u8, &mut self.private[..input]) };
+                if let Err(lost) = copied {
+                    panic!("the service lost its own memory at {:#x}", lost.address);
+                }
+                let wait = self.service.delay(label, clock());
+                if wait != 0 {
+                    let _ = wait_until(self.sleep, 0, clock() + wait);
+                }
+                let began = clock();
+                let done = self.service.request(slot, label, words, &mut self.private, &now(self.boot));
+                if self.service.detached() {
+                    return Served::Lost;
+                }
+                self.outcome(slot, label, done, began)
+            }
+        };
+        self.send(answer, slot, label, outcome);
+        Served::Replied
+    }
+
+    /// What follows a request the service has answered, whoever ran it: the
+    /// time of a durable one, the end of a version mapping, the snapshot a
+    /// `MAP_VERSION` hands the client, the bytes of the answer into the
+    /// session's buffer. A request run again after a rewire
+    /// (`Service::resolve`) is answered the same way, or a mapping would
+    /// never reach its client.
+    fn outcome(&mut self, slot: usize, label: u32, done: nacre_files::service::Reply, began: u64) -> Message {
+        // Leave room for every remaining token, OPEN's two outgoing
+        // capabilities and the next receive window.
+        let spare = self.shared.iter().filter(|entry| entry.token.is_none()).count() + 3;
+        let place = &mut self.shared[slot];
+        if self.disk.is_some() && (label & proto::DURABLE != 0 || label & proto::OP_MASK == op::SYNC) {
+            user::storetime::durable(clock().saturating_sub(began));
+        }
+        if label == op::UNMAP_VERSION && done.status == status::OK {
+            place.unmap_version();
+        }
+        if label == op::MAP_VERSION && done.status == status::OK {
+            if place.snapshot.is_some() || slots::free() <= spare {
+                Message::new(status::FULL, [0; 4])
+            } else if done.out == 0 {
+                Message::new(status::INVALID, [0; 4])
+            } else {
+                place.snapshot(&self.private[..done.out]).unwrap_or_else(|_| Message::new(status::FULL, [0; 4]))
+            }
+        } else {
+            // SAFETY: the session's buffer is the service's own memory,
+            // `BUFFER` bytes mapped at `place.at`; `private` is as long.
+            if let Err(lost) = unsafe { guarded::copy_out(&self.private[..done.out], place.at as *mut u8) } {
+                panic!("the service lost its own memory at {:#x}", lost.address);
+            }
+            Message::new(done.status, done.words)
+        }
+    }
+
+    /// Answers a session's request, and closes the session if its client has
+    /// gone or asked to.
+    fn send(&mut self, answer: u64, slot: usize, label: u32, outcome: Message) {
+        let place = &mut self.shared[slot];
+        let closed = label & proto::OP_MASK == op::CLOSE;
+        if closed {
+            place.reclaim();
+            if self.disk.is_some() {
+                user::storetime::report();
+            }
+        }
+        let mut sent = reply(answer, &outcome);
+        if sent.is_err() && outcome.slots[0] != user::NO_SLOT {
+            let _ = delete(u64::from(outcome.slots[0]));
+            place.unmap_version();
+            if sent != Err(Error::Gone) {
+                sent = reply(answer, &Message::new(status::FULL, [0; 4]));
+            }
+        }
+        if sent == Err(Error::Gone) && !closed {
+            // The client went while it was being served: its session goes
+            // with it, and what it had open is aborted.
+            self.service.close(slot);
+            place.reclaim();
+        }
+    }
+}
+
 /// Serves a pool on `device`. `disk` is `None` for the pool in memory, which
 /// is made each time; on a partition it is whether the partition may be
 /// formatted when it is blank (`nacre_files::open`). A partition that is
 /// refused is served to nobody, and is not written.
-fn run_service<D: BlockDevice + Clone>(
+fn run_service<D: Rewirable>(
     device: D,
     blocks: u64,
     place: &str,
@@ -556,7 +884,7 @@ fn run_service<D: BlockDevice + Clone>(
 ) -> Result<core::convert::Infallible, Error> {
     // Before any thread but this one, and nothing else calls `recover`.
     guarded::arm()?;
-    let answer = create_reply(BUDGET)?;
+    let mut answer = create_reply(BUDGET)?;
     // Never signalled: waiting on it with a deadline is how the service
     // holds a request back.
     let sleep = create_notification(BUDGET)?;
@@ -584,14 +912,14 @@ fn run_service<D: BlockDevice + Clone>(
     };
     let opening = clock();
     let (fs, how) = match disk {
-        None => match Fs::format(device, options) {
+        None => match Fs::format(device.clone(), options) {
             Ok(fs) => (fs, Opened::Formatted),
             Err(error) => {
                 println!("files: WRONG, could not make the pool: {error:?}");
                 return Err(Error::Invalid);
             }
         },
-        Some(may_format) => match open::open_pool(device, may_format.then_some(options)) {
+        Some(may_format) => match open::open_pool(device.clone(), may_format.then_some(options)) {
             Ok(found) => found,
             Err(why) => {
                 println!("files: refusing the data partition: {why}");
@@ -608,11 +936,15 @@ fn run_service<D: BlockDevice + Clone>(
     if how == Opened::OlderRoot {
         println!("files: the newest root does not read; opened READ-ONLY at an older one");
     }
-    let Some(mut service) = Service::new(fs, Config::F3).with_instance(instance) else {
+    let Some(service) = Service::new(fs, Config::F3).with_instance(instance) else {
         println!("files: WRONG, instance {instance} is past the limit");
         return Err(Error::Invalid);
     };
-    let mut private = vec![0u8; BUFFER];
+    let mut server = Server { service, shared, private: vec![0u8; BUFFER], sleep, boot, disk };
+    // The device as the pool has it now: the old one is what a rewire is
+    // checked against.
+    let mut current = device;
+    let mut attachment: Attachment<Waiting> = Attachment::new();
     let verb = if how == Opened::Formatted { "serving" } else { "opened" };
     println!("files: {verb} a pool of {} KiB {place}, {SESSIONS} sessions at most", blocks * 4);
     if announce {
@@ -621,23 +953,39 @@ fn run_service<D: BlockDevice + Clone>(
         let _ = user::signal(wiring::SERVING);
     }
     loop {
-        // Before waiting, and so before a request that is already queued.
-        // `request` ticks again with the clock it is given. A client that
-        // keeps calling cannot postpone the age, the checkpoint or the
-        // retention pass, and a client that has ended is reaped while
-        // others are in the queue.
-        service.tick(&now(boot));
-        reap(&mut service, &mut shared);
-        // One capability may come with a call: the token, at `OPEN`.
-        let incoming = match receive(wiring::SERVICE, answer, 1, service.next_deadline(clock())) {
+        // While detached nothing touches the pool or the device: no tick, no
+        // checkpoint. A pool that failed on the periodic work finds itself
+        // detached here.
+        if !attachment.detached() {
+            // Before waiting, and so before a request that is already queued.
+            // `request` ticks again with the clock it is given. A client that
+            // keeps calling cannot postpone the age, the checkpoint or the
+            // retention pass, and a client that has ended is reaped while
+            // others are in the queue.
+            server.service.tick(&now(boot));
+            if server.service.detached() {
+                println!("files: the storage driver is gone; waiting for the supervisor to say where the new one is");
+                attachment.lost(clock());
+            }
+        } else if attachment.expired(clock()) {
+            println!("files: the storage driver did not come back in time: ending, so that the supervisor starts the service afresh");
+            return Err(Error::TimedOut);
+        }
+        reap(&mut server.service, &mut server.shared);
+        let deadline = attachment.deadline().unwrap_or_else(|| server.service.next_deadline(clock()));
+        // One capability may come with a call: the token, at `OPEN`, or the
+        // new range, at `REWIRE`.
+        let incoming = match receive(wiring::SERVICE, answer, 1, deadline) {
             Ok(incoming) => incoming,
             Err(Error::TimedOut) => continue,
             Err(error) => return Err(error),
         };
         let (label, words) = (incoming.message.label, incoming.message.words);
         let came = Some(u64::from(incoming.message.slots[0])).filter(|&slot| slot != u64::from(user::NO_SLOT));
-        let opening = incoming.badge & proto::SESSION_BADGE == 0 && label == op::OPEN;
-        if !incoming.message.called() || !opening {
+        let supervisor = incoming.badge == proto::REWIRE_BADGE;
+        let opening = incoming.badge & proto::SESSION_BADGE == 0 && label == op::OPEN && !supervisor;
+        let rewiring = supervisor && label == op::REWIRE;
+        if !incoming.message.called() || !(opening || rewiring) {
             // A capability nobody asked for.
             if let Some(slot) = came {
                 let _ = delete(slot);
@@ -648,10 +996,33 @@ fn run_service<D: BlockDevice + Clone>(
             continue;
         }
         let plain = |status: u32, words: [u64; 4]| Message::new(status, words);
+        if supervisor {
+            match attachment.call(Caller::Supervisor, rewiring) {
+                Verdict::Rewire => {
+                    let Some(range) = came else {
+                        let _ = reply(answer, &plain(status::INVALID, [0; 4]));
+                        continue;
+                    };
+                    rewire(&mut server, &mut current, &mut attachment, answer, range, words);
+                }
+                _ => {
+                    let _ = reply(answer, &plain(status::UNSUPPORTED, [0; 4]));
+                }
+            }
+            continue;
+        }
         // A grant's capability opens a session and does nothing else.
         if incoming.badge & proto::SESSION_BADGE == 0 {
             if label != op::OPEN {
                 let _ = reply(answer, &plain(status::NO_SESSION, [0; 4]));
+                continue;
+            }
+            if attachment.call(Caller::Grant, false) == Verdict::Full {
+                // Nothing is opened on a pool that is waiting for its driver.
+                if let Some(slot) = came {
+                    let _ = delete(slot);
+                }
+                let _ = reply(answer, &plain(status::FULL, [0; 4]));
                 continue;
             }
             // A session needs a token, and one that says its client is there.
@@ -664,10 +1035,10 @@ fn run_service<D: BlockDevice + Clone>(
             };
             // Before a newcomer is refused, the places of clients that have
             // ended are taken back.
-            if service.sessions() == SESSIONS {
-                reap(&mut service, &mut shared);
+            if server.service.sessions() == SESSIONS {
+                reap(&mut server.service, &mut server.shared);
             }
-            let opened = match service.open(incoming.badge, words[0], clock()) {
+            let opened = match server.service.open(incoming.badge, words[0], clock()) {
                 Ok(opened) => opened,
                 Err(status) => {
                     let _ = delete(token);
@@ -675,7 +1046,7 @@ fn run_service<D: BlockDevice + Clone>(
                     continue;
                 }
             };
-            let place = &mut shared[opened.slot];
+            let place = &mut server.shared[opened.slot];
             place.reclaim();
             place.token = Some(token);
             let given = derive(wiring::SERVICE, SEND, opened.badge)
@@ -695,82 +1066,192 @@ fn run_service<D: BlockDevice + Clone>(
             if let Err(error) = sent {
                 // The caller went, or did not take the capabilities (it then
                 // still waits: it is told), or this program ran out of slots.
-                service.close(opened.slot);
-                place.reclaim();
+                server.service.close(opened.slot);
+                server.shared[opened.slot].reclaim();
                 if error != Error::Gone {
                     let _ = reply(answer, &plain(status::FULL, [0; 4]));
                 }
             }
             continue;
         }
-        let Some(slot) = service.session_of(incoming.badge) else {
+        let Some(slot) = server.service.session_of(incoming.badge) else {
             let _ = reply(answer, &plain(status::NO_SESSION, [0; 4]));
             continue;
         };
-        // Leave room for every remaining token, OPEN's two outgoing
-        // capabilities and the next receive window.
-        let spare = shared.iter().filter(|entry| entry.token.is_none()).count() + 3;
-        let place = &mut shared[slot];
-        let outcome = match proto::input_len(label, words) {
-            None => plain(status::TOO_LARGE, [0; 4]),
-            Some(input) => {
-                // The request's bytes are copied out once, and only the copy
-                // is looked at: the client can change its buffer at any time.
-                // SAFETY: the buffer is the service's own memory, `BUFFER`
-                // bytes mapped at `place.at`; `private` is as long.
-                let copied = unsafe { guarded::copy_in(place.at as *const u8, &mut private[..input]) };
+        match attachment.call(Caller::Session(slot), false) {
+            Verdict::Serve => {}
+            Verdict::Park => {
+                // Keep the caller bound to this reply object and receive with
+                // another: the call waits, it is not lost (docs/restart-w2.md).
+                match create_reply(BUDGET) {
+                    Ok(fresh) => {
+                        attachment.park(slot, Waiting { reply: answer, badge: incoming.badge, label, words, interrupted: None });
+                        answer = fresh;
+                    }
+                    Err(_) => {
+                        let _ = reply(answer, &plain(status::FULL, [0; 4]));
+                    }
+                }
+                continue;
+            }
+            _ => {
+                let _ = reply(answer, &plain(status::FULL, [0; 4]));
+                continue;
+            }
+        }
+        if let Served::Lost = server.serve(answer, slot, label, words) {
+            // The driver went under this request. Its caller stays bound to
+            // this reply object; the request is answered after the rewire.
+            println!("files: the storage driver is gone under a request; waiting for the supervisor to say where the new one is");
+            attachment.lost(clock());
+            let interrupted = server.service.take_interrupted().map(|i| (i, 0));
+            match (create_reply(BUDGET), interrupted) {
+                (Ok(fresh), Some(_)) => {
+                    attachment.park_interrupted(slot, Waiting { reply: answer, badge: incoming.badge, label, words, interrupted });
+                    answer = fresh;
+                }
+                _ => {
+                    // Nothing to keep it with: it is told its outcome is unknown.
+                    let _ = reply(answer, &plain(status::FAILED, [0; 4]));
+                }
+            }
+        }
+    }
+}
+
+/// `REWIRE`: the driver was replaced; `range` is the new one's. Joins it,
+/// flushes, opens the pool again in place and answers the supervisor; then the
+/// request the loss interrupted and the calls that waited are answered, in
+/// order.
+fn rewire<D: Rewirable>(
+    server: &mut Server<D>,
+    current: &mut D,
+    attachment: &mut Attachment<Waiting>,
+    answer: u64,
+    range: u64,
+    words: [u64; 4],
+) {
+    let (read_only, driver) = (words[0] != 0, words[1]);
+    // Every call of the work below gives up in time for the supervisor to hear
+    // the answer (`attach::REWIRE_WORK_NS` against its `REWIRE_ANSWER_NS`),
+    // the reads that open the pool again among them.
+    WORK_UNTIL.store(clock().saturating_add(attach::REWIRE_WORK_NS), Ordering::Relaxed);
+    let refuse = |status: u32, why: &str| {
+        WORK_UNTIL.store(0, Ordering::Relaxed);
+        println!("files: the supervisor's new driver is not taken: {why}");
+        let _ = delete(range);
+        let _ = reply(answer, &Message::new(status, [0; 4]));
+    };
+    // A service that has not noticed the loss (nobody called, nothing was due)
+    // is asked of its old driver; one that answers is not gone, and a rewire
+    // would throw away what it has not yet made durable for nothing.
+    if !server.service.detached() {
+        match current.driver_state() {
+            Probe::Gone => {}
+            Probe::Answers => {
+                refuse(status::INVALID, "the old driver still answers: nothing was lost, nothing is rewired");
+                return;
+            }
+            Probe::Silent => {
+                refuse(status::INVALID, "the old driver did not answer in time: it is not known to be gone, nothing is rewired");
+                return;
+            }
+        }
+    }
+    let (new, flushed) = match current.rewired(range, read_only) {
+        Ok(new) => new,
+        Err(status) => {
+            refuse(status, "the range or the driver did not do as the pool needs");
+            return;
+        }
+    };
+    // The old range goes, the new one is the pool's. From here the device is
+    // the new driver's; the flag of the loss is cleared before the pool opens.
+    if let Some(old) = current.range_slot().filter(|&old| old != range) {
+        let _ = delete(old);
+    }
+    DRIVER_LOST.store(false, Ordering::Relaxed);
+    *current = new.clone();
+    let opened = server.service.rewire(new, flushed);
+    WORK_UNTIL.store(0, Ordering::Relaxed);
+    match opened {
+        Ok(()) => {}
+        Err(error) => {
+            println!("files: the pool did not open on the new driver: {error:?}");
+            if server.service.take_alarm() {
+                println!("files: WRONG, the new driver holds another pool, or an older state of this one: not served");
+            }
+            let _ = reply(answer, &Message::new(status::FAILED, [0; 4]));
+            return;
+        }
+    }
+    attachment.rewired();
+    println!("files: reattached (driver instance {driver}, generation {:#x})", server.service.generation());
+    let _ = reply(answer, &Message::new(status::OK, [0; 4]));
+    drain(server, attachment);
+}
+
+/// Answers what waited, in order, once the pool is open again: the interrupted
+/// request first (a read once more, a durable commit by what the pool holds,
+/// anything else `FAILED`), then the calls that came after the loss. If the
+/// driver goes again meanwhile the rest wait for the next rewire.
+fn drain<D: Rewirable>(server: &mut Server<D>, attachment: &mut Attachment<Waiting>) {
+    while let Some(parked) = attachment.next() {
+        let mut waiting = parked.what;
+        // The client may have gone and its place been given to another.
+        let Some(slot) = server.service.session_of(waiting.badge) else {
+            let _ = reply(waiting.reply, &Message::new(status::NO_SESSION, [0; 4]));
+            let _ = delete(waiting.reply);
+            continue;
+        };
+        match waiting.interrupted.take() {
+            None => {
+                if let Served::Lost = server.serve(waiting.reply, slot, waiting.label, waiting.words) {
+                    // Its own run met the loss: it is the interrupted one now.
+                    attachment.lost(clock());
+                    match server.service.take_interrupted() {
+                        Some(i) => {
+                            waiting.interrupted = Some((i, 0));
+                            attachment.put_back(nacre_files::attach::Parked { slot, what: waiting });
+                        }
+                        None => {
+                            let _ = reply(waiting.reply, &Message::new(status::FAILED, [0; 4]));
+                            let _ = delete(waiting.reply);
+                        }
+                    }
+                } else {
+                    let _ = delete(waiting.reply);
+                }
+            }
+            Some((interrupted, reruns)) => {
+                let place = &server.shared[slot];
+                // The request's bytes again, as for any request: copied out once.
+                let input = proto::input_len(waiting.label, waiting.words).unwrap_or(0);
+                // SAFETY: as in `Server::serve`.
+                let copied = unsafe { guarded::copy_in(place.at as *const u8, &mut server.private[..input]) };
                 if let Err(lost) = copied {
                     panic!("the service lost its own memory at {:#x}", lost.address);
                 }
-                let wait = service.delay(label, clock());
-                if wait != 0 {
-                    let _ = wait_until(sleep, 0, clock() + wait);
-                }
                 let began = clock();
-                let done = service.request(slot, label, words, &mut private, &now(boot));
-                if disk.is_some() && (label & proto::DURABLE != 0 || label & proto::OP_MASK == op::SYNC) {
-                    user::storetime::durable(clock().saturating_sub(began));
+                let done = server.service.resolve(interrupted, reruns, &mut server.private, &now(server.boot));
+                if server.service.take_alarm() {
+                    println!("files: WRONG, the pool after the rewire is older than the request that was running began on (label {:#x}): answered FAILED", waiting.label);
                 }
-                if label == op::UNMAP_VERSION && done.status == status::OK {
-                    place.unmap_version();
-                }
-                if label == op::MAP_VERSION && done.status == status::OK {
-                    if place.snapshot.is_some() || slots::free() <= spare {
-                        plain(status::FULL, [0; 4])
-                    } else if done.out == 0 {
-                        plain(status::INVALID, [0; 4])
-                    } else {
-                        place.snapshot(&private[..done.out]).unwrap_or_else(|_| plain(status::FULL, [0; 4]))
-                    }
+                let outcome = if server.service.detached() {
+                    // It met the loss again: not run a third time.
+                    let _ = server.service.take_interrupted();
+                    attachment.lost(clock());
+                    Message::new(status::FAILED, [0; 4])
                 } else {
-                    // SAFETY: as above, written this time.
-                    if let Err(lost) = unsafe { guarded::copy_out(&private[..done.out], place.at as *mut u8) } {
-                        panic!("the service lost its own memory at {:#x}", lost.address);
-                    }
-                    plain(done.status, done.words)
-                }
+                    server.outcome(slot, waiting.label, done, began)
+                };
+                println!(
+                    "files: the request the driver's end interrupted (label {:#x}) is answered {}",
+                    waiting.label, outcome.label
+                );
+                server.send(waiting.reply, slot, waiting.label, outcome);
+                let _ = delete(waiting.reply);
             }
-        };
-        let closed = label & proto::OP_MASK == op::CLOSE;
-        if closed {
-            place.reclaim();
-            if disk.is_some() {
-                user::storetime::report();
-            }
-        }
-        let mut sent = reply(answer, &outcome);
-        if sent.is_err() && outcome.slots[0] != user::NO_SLOT {
-            let _ = delete(u64::from(outcome.slots[0]));
-            place.unmap_version();
-            if sent != Err(Error::Gone) {
-                sent = reply(answer, &plain(status::FULL, [0; 4]));
-            }
-        }
-        if sent == Err(Error::Gone) && !closed {
-            // The client went while it was being served: its session goes
-            // with it, and what it had open is aborted.
-            service.close(slot);
-            place.reclaim();
         }
     }
 }
@@ -1022,6 +1503,86 @@ impl Churn {
     }
 }
 
+impl Churn {
+    /// The storage driver was replaced under this **kept** session
+    /// (`docs/restart-w2.md`): the session, its handles and the service stay;
+    /// the pool was opened again, so the generation is another, open
+    /// transactions are gone, and the request that was in flight is answered
+    /// once, or not at all (`error` is `None` for a client that was answered
+    /// `OK` and saw only the generation change). Every durable commit answered
+    /// is there; each record is whole; a commit of the old generation, durable
+    /// or not, is `LOST` to `SYNC`, never `OK`.
+    fn resume(&mut self, stage: &str, error: Option<Refused>) -> Result<(), &'static str> {
+        self.seen += 1;
+        let generation = self.session.generation;
+        let attempt = self.next;
+        match error {
+            Some(error) => println!("files: rewire {}: the session was kept through {stage} of round {attempt} ({error:?}); outcome unknown", self.seen),
+            None => println!("files: rewire {}: the session was kept; every request of round {attempt} so far was answered", self.seen),
+        }
+        // A fresh answer to learn the generation, if no answer has told it yet.
+        if !self.session.reopened {
+            self.session.info().map_err(|_| "the kept session did not answer")?;
+        }
+        if !self.session.reopened {
+            println!("files: WRONG, a request failed and the pool was not opened again");
+            return Err("a kept session failed without a rewire");
+        }
+        self.session.reopened = false;
+        let found = read_churn(&mut self.session, self.churn)?;
+        let value = read_churn(&mut self.session, self.atomic)?;
+        println!("files: rewire {}: kept, generation {generation:#x} -> {:#x}", self.seen, self.session.generation);
+        if found < self.answered {
+            println!("files: WRONG, LOST: the pool holds commit {found} and the client was answered for {}", self.answered);
+            return Err("an answered commit is gone");
+        }
+        if found > attempt {
+            println!("files: WRONG, the pool holds commit {found}, more than was ever asked");
+            return Err("a commit that was never asked for");
+        }
+        if value < self.covered {
+            println!("files: WRONG, LOST: a non-durable commit {value} that a durable one covered ({}) is gone", self.covered);
+            return Err("a covered commit is gone");
+        }
+        if value > self.m + 1 {
+            println!("files: WRONG, the atomic file holds {value}, more than was ever asked");
+            return Err("a commit that was never asked for");
+        }
+        let unanswered = found == attempt || value == self.m + 1;
+        println!(
+            "files: rewire {}: in flight: {}; churn found {found} (answered {}), atomic found {value} (covered {}, answered {})",
+            self.seen,
+            if unanswered { "landed, unanswered" } else { "absent" },
+            self.answered,
+            self.covered,
+            self.m
+        );
+        for place in self.kept.iter().copied().flatten().chain(self.landed) {
+            let now = self.session.generation;
+            match self.session.sync_to(place) {
+                // A commit the rewired service itself answered for (a durable
+                // commit the loss interrupted, found in the pool) names the new
+                // generation, and is good in it.
+                Ok(_) if place.generation == now => {}
+                Err(Refused::Status(status::LOST)) if place.generation != now => {}
+                other => {
+                    println!("files: WRONG, SYNC of a commit of generation {:#x} (now {now:#x}) answered {other:?}", place.generation);
+                    return Err("a SYNC across the rewire was wrong");
+                }
+            }
+        }
+        println!("files: rewire {}: SYNC of the old generation answered LOST", self.seen);
+        self.answered = found;
+        self.next = found + 1;
+        self.m = value;
+        self.covered = value;
+        self.landed = None;
+        self.kept = [None; KEPT];
+        self.kept_next = 0;
+        Ok(())
+    }
+}
+
 /// Commits among kills of the service itself (`restart-test`): the root task
 /// ends the service, after a pause it draws, when this program signals, and
 /// starts another. Each round is a durable commit and a non-durable one, so
@@ -1030,6 +1591,8 @@ fn restart_churn(argument: usize) -> Result<(), &'static str> {
     use nacre_supervise::kills;
     let kills_wanted = ((argument >> 8) & 0xff) as u32;
     let seed = ((argument >> 16) & 0xffff_ffff) as u64;
+    // The service is to keep this session across every end of the driver.
+    let keep = argument as u64 & wiring::KEEP_SESSION != 0;
     let mut session = served()?.ok_or("no session")?;
     let churn = session.lookup(proto::ROOT_HANDLE, 0, "churn").map_err(|_| "no churn file")?;
     let found = read_churn(&mut session, churn)?;
@@ -1080,6 +1643,11 @@ fn restart_churn(argument: usize) -> Result<(), &'static str> {
             state.session.info().map(drop)
         };
         match outcome {
+            Ok(()) if keep && state.session.reopened => {
+                // Answered, and the pool was opened again in between.
+                state.resume(stage, None)?;
+                since = 0;
+            }
             Ok(()) => {
                 since += 1;
                 // The next kill only when the last one was seen: a signal the
@@ -1090,6 +1658,14 @@ fn restart_churn(argument: usize) -> Result<(), &'static str> {
                     since = 0;
                 }
             }
+            Err(error) if keep && error.session_lost() => {
+                println!("files: WRONG, the session was lost in {stage} ({error:?}) and the service was to keep it");
+                return Err("a kept session was lost");
+            }
+            Err(error) if keep && matches!(error, Refused::Status(_)) => {
+                state.resume(stage, Some(error))?;
+                since = 0;
+            }
             Err(error) if error.session_lost() => {
                 state.recover(stage, error)?;
                 since = 0;
@@ -1097,11 +1673,59 @@ fn restart_churn(argument: usize) -> Result<(), &'static str> {
             Err(_) => return Err("a commit failed"),
         }
     }
-    println!("files: restart churn done: {} restarts, durable up to {}", state.seen, state.answered);
+    if keep {
+        println!("files: rewire churn done: {} rewires, durable up to {}", state.seen, state.answered);
+    } else {
+        println!("files: restart churn done: {} restarts, durable up to {}", state.seen, state.answered);
+    }
     if state.seen != kills_wanted {
         return Err("not every kill was seen");
     }
     Ok(())
+}
+
+/// A client that only reads, on one session, for as long as it is allowed to
+/// (`docs/restart-w2.md`): while the storage driver is ended and the service is
+/// put on a new one, its calls wait and are answered, its session and its
+/// handle stay good, and `/churn` is whole and never goes back. It is ended by
+/// the root task when the writer is done.
+fn reader() -> Result<(), &'static str> {
+    let mut session = served()?.ok_or("no session")?;
+    let churn = session.lookup(proto::ROOT_HANDLE, 0, "churn").map_err(|_| "no churn file")?;
+    let sleep = create_notification(BUDGET).map_err(|_| "no notification")?;
+    let (mut reads, mut changes, mut last) = (0u64, 0u32, 0u64);
+    loop {
+        let mut record = [0u8; 40];
+        match session.read(churn, 0, 0, &mut record) {
+            Ok(40) => {}
+            Ok(_) => return Err("a short read of the churn file"),
+            Err(error) => {
+                println!("files: WRONG, a read of the reader failed: {error:?}");
+                return Err("a read failed");
+            }
+        }
+        let k = u64::from_le_bytes(record[..8].try_into().map_err(|_| "short record")?);
+        if record != churn_record(k) {
+            println!("files: WRONG, the reader read a record that is not whole");
+            return Err("a torn record");
+        }
+        if k < last {
+            println!("files: WRONG, the reader read {k} after {last}");
+            return Err("the churn went back");
+        }
+        last = k;
+        reads += 1;
+        if reads % 8 == 0 {
+            // The generation, so that a pool opened again under this session shows.
+            session.info().map_err(|_| "the reader's session was lost")?;
+            if session.reopened {
+                session.reopened = false;
+                changes += 1;
+                println!("files: reader: the pool was opened again under the session ({changes}), churn {last}, {reads} reads");
+            }
+        }
+        let _ = wait_until(sleep, 0, clock() + 3_000_000);
+    }
 }
 
 /// A session capability kept across a restart (`restart-test=stale`): it must

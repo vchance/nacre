@@ -137,7 +137,22 @@ pub mod op {
     pub const MAP_STAT: u32 = 31;
     /// [map, 0, 0, 0] discards the map and any private changes.
     pub const UNMAP: u32 = 32;
+    /// [read-only flag, the new driver's instance, 0, 0] and one capability,
+    /// the new range: **only on [`super::REWIRE_BADGE`]**, the root task's.
+    /// The driver the pool was on was replaced: the service re-opens it on the
+    /// new range, flushes, opens the pool again in place (the generation goes
+    /// up, open transactions are gone, sessions and handles stay) and answers
+    /// `OK`; `INVALID` if the range is not the same partition or would take
+    /// back a read-only pool's refusal, `FAILED` if the pool did not open
+    /// (`docs/restart-w2.md`). Any other badge: `UNSUPPORTED`.
+    pub const REWIRE: u32 = 33;
 }
+
+/// The badge of the one capability that may send [`op::REWIRE`], which only
+/// the root task holds: no grant (a grant's low bits are rights) and no
+/// session (bit 63 is clear).
+pub const REWIRE_BADGE: u64 = 0x5257_4952_4500_0001;
+const _: () = assert!(REWIRE_BADGE & SESSION_BADGE == 0);
 
 /// What an answer says.
 pub mod status {
