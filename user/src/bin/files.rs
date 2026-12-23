@@ -2600,7 +2600,17 @@ fn test() -> Result<(), Refused> {
         if hurried == Err(Refused::Call(Error::TimedOut)) {
             // Unless the call was late before it was made, the service was
             // serving it, and its answer found nobody.
-            gone = matches!(b.info(), Err(Refused::Status(status::NO_SESSION) | Refused::Gone));
+            // A write kept for the checkpoint is answered after the gap, so
+            // the answer finds nobody a little later: look for a few gaps.
+            let nap = create_notification(BUDGET).map_err(Refused::Call)?;
+            for _ in 0..8 {
+                gone = matches!(b.info(), Err(Refused::Status(status::NO_SESSION) | Refused::Gone));
+                if gone {
+                    break;
+                }
+                let _ = wait_until(nap, 0, clock() + nacre_files::service::group::CHECKPOINT_GAP_NS / 2);
+            }
+            let _ = delete(nap);
             if gone {
                 break;
             }
