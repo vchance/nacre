@@ -439,6 +439,11 @@ fn supervise(st: &mut State<'_>, grants: u64) -> Result<(), &'static str> {
         println!("root: the driver did not release the first start's session; it is tried again before each start");
         st.pending.push(nacre_blk::CLIENT_BADGE);
     }
+    // And the first start of the file service's, which has gone too.
+    if !release_session(driver_ep, nacre_blk::FIRST_FILES_BADGE) {
+        println!("root: the driver did not release the file service's first session; it is tried again before each start");
+        st.pending.push(nacre_blk::FIRST_FILES_BADGE);
+    }
     let info = user::range_info(st.range).map_err(|_| "could not look at the partition's range")?;
     st.extent = Extent { start: info.start, blocks: info.blocks, write: info.write };
     // Whether the first instance takes writes: a refusal is sticky for the

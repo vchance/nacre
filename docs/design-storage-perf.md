@@ -1,8 +1,11 @@
 # Storage performance: a faster path without a weaker one
 
-Status: **proposal**, not accepted. Written against `98bffd4` (master after
-restart R4). Nothing here is built. File and line references are to that
-commit; `docs/design-restart.md` is on `origin/design-restart`.
+Status: **proposal**; the owner approved decision 1 (take `store` off the data
+path). **S0** (the bench, `docs/storage-bench.md`) and **S1** (bulk copies, the
+512 KiB session buffer) are built. **S2 is built** (section 8). S3 to S5 are
+not. Written against `98bffd4` (master after restart R4); file and line
+references in sections 1 to 7 are to that commit, and S0 to S2 have moved some
+of them. `docs/design-restart.md` is on `origin/design-restart`.
 
 Scope: the path a block of a Pearl pool takes from the engine
 (`fs`, `files`) through `store` to a driver (`block` for virtio-blk,
@@ -459,3 +462,64 @@ batch cuts before the stage merges.
   not tried).
 - Native costs of a context switch and of an IPC round trip with a
   capability on the laptop: not measured.
+
+## 8. S2 as built
+
+What changed, against section 4.2:
+
+- **Data always on the kernel range.** The first start of `files`
+  (`ROLE_DISK_SERVICE`) asks `store` for `INFO` (which says the partition has
+  the Nacre pool type, `INFO_NACRE`, so `may_format` is known before the
+  handoff), then `HANDOFF`, then opens a driver session and presents the range
+  on every transfer, as the second start already did (`DiskDevice::open_on`).
+  `store` is not called again. It stays the table reader, the range granter
+  (`HANDOFF`, and `RANGE` through its `RANGE_BADGE`) and the ESP's server; its
+  own data path (`transfer`, `open_client`) serves the ESP only. A `HANDOFF`
+  the driver refuses (a write range outside the gate's window, say) makes the
+  first start refuse the partition, as a partition with no pool does.
+- **Driver sessions, at most four** (`nacre_blk::MAX_SESSIONS`). A session is
+  one client badge's: `OPEN` by a badge that holds one replaces it, by another
+  badge takes a free place, and with none free is `FULL` and nobody's session
+  is touched (`open_place`). Only the opener's badge uses its session
+  (`session_of`); a call whose badge opened none is `INVALID`. `RELEASE`
+  (supervisor badge only) names a badge and ends that badge's session. Each
+  session has its own window (`STRIDE`, 2 MiB apart, in the driver's address
+  space and in the device's DMA space, mapped at `OPEN` and unmapped at close,
+  never per request), and its own `DERIVE` range (it was one for the whole
+  driver). The `Device` trait takes the session's IOVA. The driver still serves
+  one call at a time, so a close never meets a request in flight (4.10).
+- **Badges.** `CLIENT_BADGE` stays `store`'s and the range client's;
+  `FIRST_FILES_BADGE` is the first start of `files`; a supervised instance has
+  `client_badge(instance)`; `PROBE_BADGE` is the range client's second
+  session. The supervisor releases `CLIENT_BADGE` and `FIRST_FILES_BADGE` at
+  its start. The four places: `store`, `files`, and two spare for a successor
+  that opens before its predecessor's release and for `bound`'s second.
+- **Not weakened.** The NVMe gate (serial, NSID, block size, window) and the
+  GPT guard are in the driver before any session; the window check on every
+  write and the whole-request cover check are unchanged and apply to every
+  session; each session's DMA window is made at `OPEN` and the IOMMU confines
+  the device to the windows; the sticky read-only latch, `SHUTDOWN` (supervisor
+  badge), the restart cascade and `RELEASE` keep their rules; `RANGE_BADGE`
+  still makes `RANGE` and nothing else, and a client's `RANGE` is still
+  refused (`bound`). `bound` gains "two sessions at once, neither saw the
+  other's buffer" and "... narrowed range".
+
+Measured, QEMU TCG on a loaded host, one run each (emulation, not a drive's
+figures; noisy: the commit median is the 20 ms gap plus noise). The bench's
+first run is the first start of `files` and is the one that moved (it went
+through `store`; now through the driver on the range); its second run was on
+the range already.
+
+| First run | virtio-blk before | after | NVMe before | after |
+|---|---|---|---|---|
+| open, blank partition (probe and `may_format`) | 2.25 s (2.20 s) | 0.43 s (0.40 s) | 2.54 s (2.48 s) | 0.46 s (0.40 s) |
+| write 4 KiB per request | 2958 KiB/s | 3516 | 1785 | 2926 |
+| write 64 KiB per request | 6530 KiB/s | 8476 | 8820 | 11939 |
+| read 64 KiB per request | 9292 KiB/s | 10262 | 10646 | 14348 |
+| durable commit median | 22.5 ms | 22.3 ms | 21.9 ms | 22.4 ms |
+
+Second run (range path both times): virtio-blk write 64K 8.8 → 5.5 MiB/s, read
+64K 9.8 → 7.9; NVMe write 64K 7.5 → 10.7, read 64K 7.2 → 12.8: the swings in
+both directions are host noise; the second run's code path did not change
+except for the session table. The request counts are the same (521 / 137 / 41
+writes, 512 / 128 / 32 reads).

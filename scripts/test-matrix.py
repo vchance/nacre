@@ -2300,9 +2300,15 @@ def check_block(text, boot=1, nvme=False, layout=SMALL, reread=True):
         f"files: opened a pool of {size} KiB on the data partition through the driver",
         *([f"files: read boot {boot} back from the data partition"] if reread else []),
         "bound: read the EFI boot sector after store was gone; a block past the partition was refused, and so was a range from elsewhere",
+        "bound: two sessions at once, neither saw the other's buffer",
+        "bound: two sessions at once, neither saw the other's narrowed range",
         "[kernel] root exited",
         "all programs done, kernel still running",
     ))
+    # Both starts of the file service serve the partition's kernel range
+    # (docs/design-storage-perf.md S2): the first through the handoff.
+    if text.count("files: a block past the data partition was refused") < 2:
+        problems.append("the file service's first start did not serve the kernel range")
     if nvme and "esp: " in text:
         problems.append("the EFI updater ran")
     if ("files: formatted a blank partition" in text) != (boot == 1):
