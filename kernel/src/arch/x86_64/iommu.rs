@@ -1248,6 +1248,15 @@ impl DmaHost for Hw {
         STATE.lock().drop_line(line);
     }
 
+    fn pci_quiesce(address: u32) {
+        let mut state = STATE.lock();
+        let Some(index) = state.index(address) else {
+            return;
+        };
+        let at = state.functions[index].expect("found").function.address;
+        state.set_command(at, 0, 4);
+    }
+
     fn pci_released(address: u32) {
         let mut state = STATE.lock();
         state.drop_address(address);

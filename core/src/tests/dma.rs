@@ -650,8 +650,10 @@ fn a_domain_that_ends_takes_its_windows_and_its_space_in_bounded_steps() {
         global.table_step = (64, 2);
     }
     assert_eq!(w.rig.call(w.p, call::EXIT, [0; 4]), Outcome::Ended);
-    // The exit's own hold removed no window: they go in the steps after.
-    assert!(confirmations().is_empty());
+    // The exit's own hold removed no window, they go in the steps after; it
+    // blocked the device, before any client could be woken.
+    assert_eq!(confirmations().len(), 1);
+    assert_eq!(writes(EDU, 0x3000), None);
     let u = w.rig.undertaker().expect("a thread to free the domain");
     let mut steps = 0;
     loop {
@@ -729,6 +731,369 @@ fn a_function_goes_with_the_budget_of_the_program_that_claimed_it() {
     let (other, _) = w.claim(WEAK);
     w.ok(call::DMA_ATTACH, [space, other, 0, 0]);
     assert!(writes(WEAK, 0).is_some());
+}
+
+/// How a driver's domain ends in the tests of order.
+#[derive(Clone, Copy, Debug)]
+enum End {
+    Exit,
+    Fault,
+    /// Its budget is destroyed by the program that split it off.
+    Destroy,
+}
+
+/// A driver `q` that receives at an endpoint and has claimed `functions`,
+/// each attached to a space of its own with one window; two clients wait for
+/// it, one queued at the endpoint and one received (bound to the driver's
+/// reply object). `p` is a boss that split the driver's budget off.
+struct Driven {
+    w: World,
+    q: usize,
+    sub: u64,
+    spaces: Vec<u64>,
+    /// Where the driver holds each function.
+    functions: Vec<u64>,
+    clients: [usize; 2],
+    reached: Vec<(u32, u64)>,
+}
+
+fn driven(functions: &[u32]) -> Driven {
+    let mut w = world();
+    let sub = w.ok(call::SPLIT, [B, 400, 0, 0])[1];
+    let paying = w.rig.object_in(w.p, sub).unwrap();
+    let control = w.rig.control();
+    let endpoint = w.rig.endpoint();
+    let q = w.rig.spawn(&[(control, rights::CONTROL), (endpoint, rights::RECEIVE)], paying);
+    w.rig.ok(q, call::CREATE, [B, 2, 0, 0]);
+    let mut clients = [0; 2];
+    for client in &mut clients {
+        let budget = w.rig.budget(300);
+        *client = w.rig.spawn(&[(endpoint, rights::SEND)], budget);
+        w.rig.ok(*client, call::CREATE, [B, 2, 0, 0]);
+    }
+    assert_eq!(w.rig.call(clients[0], call::CALL, [0, 7, crate::scheduler::NONE, crate::timer::NEVER]), Outcome::Blocked);
+    // The driver takes the first call; the second client queues behind it.
+    let received = w.rig.call8(q, call::RECEIVE, [1 | 2 << 16, 0, crate::scheduler::NONE, crate::timer::NEVER, 0, 0, 0, 0]);
+    assert!(matches!(received, Outcome::Reply([status::OK, ..])), "{received:?}");
+    assert_eq!(w.rig.call(clients[1], call::CALL, [0, 8, crate::scheduler::NONE, crate::timer::NEVER]), Outcome::Blocked);
+    let mut spaces = Vec::new();
+    let mut slots = Vec::new();
+    let mut reached = Vec::new();
+    for (n, &address) in functions.iter().enumerate() {
+        let space = w.rig.ok(q, call::DMA_CREATE, [B, 0, 0, 0])[1];
+        let slot = (8..B).rev().find(|&s| w.rig.scheduler.capability_of(w.rig.domain(q), s).is_none()).unwrap();
+        let claimed = w.rig.call_exact(q, call::PCI_CLAIM, [CONTROL, u64::from(address), slot, 0]);
+        assert!(matches!(claimed, Outcome::Reply([status::OK, ..])), "{claimed:?}");
+        w.rig.ok(q, call::DMA_ATTACH, [space, slot, 0, 0]);
+        let memory = w.rig.ok(q, call::ALLOCATE, [B, 4, 0, 0])[1];
+        let at = (n as u64) << 30 | 0x3000;
+        w.rig.ok(q, call::DMA_MAP, [space, memory, at, WRITE]);
+        assert!(writes(address, at).is_some());
+        spaces.push(space);
+        slots.push(slot);
+        reached.push((address, at));
+    }
+    w.rig.check();
+    Driven { w, q, sub, spaces, functions: slots, clients, reached }
+}
+
+impl Driven {
+    /// Ends the driver, and returns what happened in the IOMMU and to the
+    /// scheduler, in order, until the call came back.
+    fn end(&mut self, how: End) -> Vec<fake_dma::Step> {
+        fake_dma::with(|iommu| iommu.order.clear());
+        match how {
+            End::Exit => assert_eq!(self.w.rig.call(self.q, call::EXIT, [0; 4]), Outcome::Ended),
+            End::Fault => assert_eq!(self.w.rig.fault(self.q), Outcome::Ended),
+            End::Destroy => {
+                let mut outcome = self.w.rig.call(self.w.p, call::DESTROY, [self.sub, 0, 0, 0]);
+                for _ in 0..10_000 {
+                    if outcome != Outcome::Blocked {
+                        break;
+                    }
+                    if self.w.rig.alive(self.q) {
+                        let id = self.w.rig.scheduler.id(self.q);
+                        self.w.rig.scheduler.interrupted(id);
+                    }
+                    outcome = self.w.rig.step(self.w.p);
+                }
+                assert_eq!(outcome, Outcome::Reply([status::OK, 0, 0]));
+            }
+        }
+        fake_dma::with(|iommu| iommu.order.clone())
+    }
+
+    /// Both clients were told `GONE`.
+    fn gone(&mut self) {
+        for client in self.clients {
+            assert_eq!(self.w.rig.woken(client), Some([status::GONE, 0, 0]), "client {client}");
+        }
+    }
+}
+
+/// The rule this closes (`docs/restart-r5.md`, "Ordering"): when a driver's
+/// domain ends, no client is made runnable (not by the endpoint closing, not
+/// by the reply object going) before the device is blocked, whichever way the
+/// domain ends.
+#[test]
+fn a_clients_gone_is_never_before_the_drivers_device_is_blocked() {
+    use fake_dma::Step;
+    for how in [End::Exit, End::Fault, End::Destroy] {
+        let mut d = driven(&[EDU]);
+        let order = d.end(how);
+        assert_eq!(order.first(), Some(&Step::Detached(EDU)), "{how:?}: {order:?}");
+        assert_eq!(order.iter().filter(|&&s| s == Step::Detached(EDU)).count(), 1, "{how:?}");
+        assert!(order.contains(&Step::Runnable), "{how:?}: the clients were woken: {order:?}");
+        d.gone();
+        // Already, before any step frees its windows, the device reaches nothing.
+        let (address, at) = d.reached[0];
+        assert_eq!(writes(address, at), None, "{how:?}");
+        assert!(!fake_dma::with(|iommu| iommu.mastering.contains(&EDU)));
+        assert_eq!(d.w.rig.scheduler.global().dma.counts.detached, 1, "{how:?}");
+        d.w.rig.check();
+        // The rest goes in steps, with no second detachment and no fault.
+        if let Some(u) = d.w.rig.undertaker() {
+            for _ in 0..10_000 {
+                if d.w.rig.step(u) != Outcome::Blocked {
+                    break;
+                }
+            }
+        }
+        for _ in 0..10_000 {
+            if d.w.rig.scheduler.global().dma.spaces.iter().all(Option::is_none) {
+                break;
+            }
+            if let Some(u) = d.w.rig.undertaker() {
+                d.w.rig.step(u);
+            } else {
+                break;
+            }
+        }
+        d.w.rig.check();
+        assert!(d.w.rig.scheduler.global().dma.spaces.iter().all(Option::is_none), "{how:?}");
+        assert_eq!(d.w.rig.scheduler.global().dma.counts.detached, 1, "{how:?}: not counted twice");
+        assert_eq!(fake_dma::with(|iommu| iommu.faults.values().sum::<u64>()), 0);
+        assert!(fake_dma::with(|iommu| iommu.spent.contains(&EDU)), "{how:?}: released");
+    }
+}
+
+#[test]
+fn every_space_of_an_ending_driver_is_blocked_before_any_client_is_woken() {
+    use fake_dma::Step;
+    for how in [End::Exit, End::Fault, End::Destroy] {
+        let mut d = driven(&[EDU, WEAK]);
+        // One of its spaces is held twice by the driver itself.
+        let copy = d.w.rig.ok(d.q, call::DERIVE, [d.spaces[1], rights::CONTROL, 0, 0])[1];
+        assert_ne!(copy, d.spaces[1]);
+        let order = d.end(how);
+        let first_runnable = order.iter().position(|&s| s == Step::Runnable).expect("a client woke");
+        for address in [EDU, WEAK] {
+            let at = order.iter().position(|&s| s == Step::Detached(address)).expect("detached");
+            assert!(at < first_runnable, "{how:?}: {order:?}");
+        }
+        assert_eq!(first_runnable, 2, "{how:?}: {order:?}");
+        d.gone();
+        for (address, at) in d.reached.clone() {
+            assert_eq!(writes(address, at), None, "{how:?}");
+        }
+        assert_eq!(d.w.rig.scheduler.global().dma.counts.detached, 2, "{how:?}");
+        d.w.rig.check();
+    }
+}
+
+/// The driver's end does not take what a live program still holds: if that
+/// program holds the space and the function both, the device stays attached
+/// and the clients' `GONE` is no business of the device; if it holds only
+/// the space, the function goes with the driver and is blocked first.
+#[test]
+fn a_space_and_function_another_domain_holds_keep_their_device_until_it_lets_go_of_the_space() {
+    use fake_dma::Step;
+    let mut d = driven(&[EDU]);
+    let other = d.w.rig.budget(100);
+    let r = d.w.rig.spawn(&[], other);
+    let from = d.w.rig.domain(d.q);
+    let to = d.w.rig.domain(r);
+    let space = d.w.rig.scheduler.give(from, d.spaces[0], to, rights::CONTROL);
+    let function = d.w.rig.scheduler.give(from, d.functions[0], to, rights::CONTROL);
+    let order = d.end(End::Exit);
+    // The clients are woken, and the device stays: the holder may use it.
+    assert!(order.contains(&Step::Runnable));
+    assert!(!order.iter().any(|s| matches!(s, Step::Detached(_))), "{order:?}");
+    d.gone();
+    let mastering = || fake_dma::with(|iommu| iommu.mastering.contains(&EDU));
+    assert!(mastering());
+    d.w.rig.check();
+    if let Some(u) = d.w.rig.undertaker() {
+        for _ in 0..1000 {
+            if d.w.rig.step(u) != Outcome::Blocked {
+                break;
+            }
+        }
+    }
+    assert!(mastering(), "the driver's end did not take the holder's space");
+    // The holder lets go of the space: the function, still held, stays attached.
+    d.w.rig.ok(r, call::DELETE, [space, 0, 0, 0]);
+    assert!(!mastering(), "the last capability to the space emptied it");
+    assert_eq!(d.w.rig.scheduler.global().dma.counts.detached, 1);
+    d.w.rig.ok(r, call::DELETE, [function, 0, 0, 0]);
+    assert_eq!(d.w.rig.scheduler.global().dma.counts.detached, 1, "not twice");
+    d.w.rig.check();
+}
+
+#[test]
+fn a_space_another_domain_holds_alone_is_blocked_with_the_driver_before_any_wake() {
+    use fake_dma::Step;
+    let mut d = driven(&[EDU]);
+    let other = d.w.rig.budget(100);
+    let r = d.w.rig.spawn(&[], other);
+    let (from, to) = (d.w.rig.domain(d.q), d.w.rig.domain(r));
+    let space = d.w.rig.scheduler.give(from, d.spaces[0], to, rights::CONTROL);
+    let order = d.end(End::Exit);
+    assert_eq!(order.first(), Some(&Step::Detached(EDU)), "{order:?}");
+    d.gone();
+    let (address, at) = d.reached[0];
+    assert_eq!(writes(address, at), None);
+    d.w.rig.check();
+    // The space is whole and its holder goes on to unmap and free it.
+    d.w.rig.ok(r, call::DELETE, [space, 0, 0, 0]);
+    d.w.rig.check();
+    assert_eq!(d.w.rig.scheduler.global().dma.counts.detached, 1);
+}
+
+/// A holder of the driver's space and function that a `DESTROY` has doomed
+/// too, in a domain of its own: on the driver's budget, or on one below it.
+/// The steps of the `DESTROY` end one domain at a time and let go of the lock
+/// between, so the driver's end must not wait on the holder's.
+#[test]
+fn a_co_doomed_holder_does_not_keep_the_device_open_past_the_clients_wake() {
+    use fake_dma::Step;
+    for nested in [false, true] {
+        for copies_first in [false, true] {
+            let mut d = driven(&[EDU]);
+            let paying = d.w.rig.object_in(d.w.p, d.sub).unwrap();
+            let budget = if nested {
+                let slot = d.w.rig.ok(d.q, call::SPLIT, [B, 100, 0, 0])[1];
+                d.w.rig.object_in(d.q, slot).unwrap()
+            } else {
+                paying
+            };
+            let c = d.w.rig.spawn(&[], budget);
+            let (from, to) = (d.w.rig.domain(d.q), d.w.rig.domain(c));
+            let (space, function) = if copies_first {
+                let f = d.w.rig.scheduler.give(from, d.functions[0], to, rights::CONTROL);
+                (d.w.rig.scheduler.give(from, d.spaces[0], to, rights::CONTROL), f)
+            } else {
+                let sp = d.w.rig.scheduler.give(from, d.spaces[0], to, rights::CONTROL);
+                (sp, d.w.rig.scheduler.give(from, d.functions[0], to, rights::CONTROL))
+            };
+            let _ = (space, function);
+            let order = d.end(End::Destroy);
+            let first_wake = order.iter().position(|&s| s == Step::Runnable).expect("a client woke");
+            let detached = order.iter().position(|&s| s == Step::Detached(EDU)).expect("detached");
+            assert!(detached < first_wake, "nested {nested}: {order:?}");
+            d.gone();
+            assert_eq!(d.w.rig.scheduler.global().dma.counts.detached, 1);
+            d.w.rig.check();
+            assert!(fake_dma::with(|iommu| iommu.faults.values().sum::<u64>()) == 0);
+        }
+    }
+}
+
+/// A trusted function has no IOMMU in front of it: all the kernel can do
+/// before the clients are woken is stop it mastering the bus.
+#[test]
+fn a_trusted_function_stops_mastering_before_the_clients_are_woken() {
+    use fake_dma::Step;
+    for how in [End::Exit, End::Fault, End::Destroy] {
+        let mut d = driven(&[]);
+        let slot = (8..B).rev().find(|&s| d.w.rig.scheduler.capability_of(d.w.rig.domain(d.q), s).is_none()).unwrap();
+        let claimed = d.w.rig.call_exact(d.q, call::PCI_CLAIM, [CONTROL, u64::from(TRUSTED), slot, 0]);
+        assert!(matches!(claimed, Outcome::Reply([status::OK, ..])), "{claimed:?}");
+        assert!(fake_dma::with(|iommu| iommu.mastering.contains(&TRUSTED)));
+        let order = d.end(how);
+        assert_eq!(order.first(), Some(&Step::Quiesced(TRUSTED)), "{how:?}: {order:?}");
+        assert!(order.contains(&Step::Runnable));
+        d.gone();
+        assert!(!fake_dma::with(|iommu| iommu.mastering.contains(&TRUSTED)));
+        d.w.rig.check();
+    }
+}
+
+#[test]
+fn a_trusted_function_another_domain_holds_is_left_mastering() {
+    use fake_dma::Step;
+    let mut d = driven(&[]);
+    let slot = (8..B).rev().find(|&s| d.w.rig.scheduler.capability_of(d.w.rig.domain(d.q), s).is_none()).unwrap();
+    d.w.rig.call_exact(d.q, call::PCI_CLAIM, [CONTROL, u64::from(TRUSTED), slot, 0]);
+    let other = d.w.rig.budget(100);
+    let r = d.w.rig.spawn(&[], other);
+    d.w.rig.scheduler.give(d.w.rig.domain(d.q), slot, d.w.rig.domain(r), rights::CONTROL);
+    let order = d.end(End::Exit);
+    assert!(!order.contains(&Step::Quiesced(TRUSTED)), "{order:?}");
+    assert!(fake_dma::with(|iommu| iommu.mastering.contains(&TRUSTED)));
+}
+
+/// A holder in a budget marked dying whose `DESTROY` was dropped (nothing
+/// will end it) is a live holder: it keeps its device.
+#[test]
+fn a_holder_in_a_budget_whose_destroy_was_abandoned_keeps_its_device() {
+    use fake_dma::Step;
+    let mut d = driven(&[EDU]);
+    let slot = d.w.rig.ok(d.q, call::SPLIT, [B, 100, 0, 0])[1];
+    let nested = d.w.rig.object_in(d.q, slot).unwrap();
+    let x = d.w.rig.spawn(&[], nested);
+    let (from, to) = (d.w.rig.domain(d.q), d.w.rig.domain(x));
+    d.w.rig.scheduler.give(from, d.spaces[0], to, rights::CONTROL);
+    d.w.rig.scheduler.give(from, d.functions[0], to, rights::CONTROL);
+    // Marked, with no thread doing the `DESTROY`.
+    {
+        let global = d.w.rig.scheduler.global();
+        let Some(crate::object::Object::Budget { dying, .. }) = global.objects.get(nested) else { panic!() };
+        dying.store(true, std::sync::atomic::Ordering::Release);
+    }
+    let order = d.end(End::Exit);
+    assert!(order.contains(&Step::Runnable));
+    assert!(!order.iter().any(|s| matches!(s, Step::Detached(_))), "{order:?}");
+    assert!(fake_dma::with(|iommu| iommu.mastering.contains(&EDU)));
+    d.gone();
+    d.w.rig.check();
+}
+
+/// A holder a `DESTROY` has doomed and not yet ended cannot attach the device
+/// again once the driver's end has blocked it.
+#[test]
+fn a_doomed_holder_cannot_attach_the_device_again() {
+    use fake_dma::Step;
+    let mut d = driven(&[EDU]);
+    let paying = d.w.rig.object_in(d.w.p, d.sub).unwrap();
+    let x = d.w.rig.spawn(&[], paying);
+    let (from, to) = (d.w.rig.domain(d.q), d.w.rig.domain(x));
+    let space = d.w.rig.scheduler.give(from, d.spaces[0], to, rights::CONTROL);
+    let function = d.w.rig.scheduler.give(from, d.functions[0], to, rights::CONTROL);
+    fake_dma::with(|iommu| iommu.order.clear());
+    // The first step of the `DESTROY` ends the driver, the next ones X.
+    d.w.rig.paused = true;
+    let outcome = d.w.rig.call(d.w.p, call::DESTROY, [d.sub, 0, 0, 0]);
+    assert_eq!(outcome, Outcome::Blocked);
+    let order = fake_dma::with(|iommu| iommu.order.clone());
+    assert_eq!(order.first(), Some(&Step::Detached(EDU)), "{order:?}");
+    assert!(d.w.rig.alive(x), "X is doomed and still there");
+    d.gone();
+    assert_eq!(d.w.rig.call(x, call::DMA_ATTACH, [space, function, 0, 0]), failed(status::GONE));
+    assert_eq!(d.w.rig.call(x, call::DMA_MAP, [space, 0, 0x9000, WRITE]), failed(status::GONE));
+    assert!(!fake_dma::with(|iommu| iommu.mastering.contains(&EDU)));
+}
+
+/// Two `DELETE`s abandoned half way, of the last capability to a space and of
+/// the last to its function, leave both in their tables, being deleted, with
+/// the device attached: not what a domain's end leaves, and not an error.
+#[test]
+fn abandoned_deletes_of_a_space_and_its_function_are_not_a_violation() {
+    let mut d = driven(&[EDU]);
+    let q = d.w.rig.domain(d.q);
+    d.w.rig.scheduler.abandon_delete(q, d.spaces[0] as usize);
+    d.w.rig.scheduler.abandon_delete(q, d.functions[0] as usize);
+    d.w.rig.check();
 }
 
 #[test]

@@ -690,6 +690,7 @@ impl Host for Fake {
             root: run.root,
             context: run.context.clone(),
         };
+        crate::fake_dma::with(|iommu| iommu.order.push(crate::fake_dma::Step::Runnable));
         HOST.with(|host| {
             let mut host = host.borrow_mut();
             host.enqueued.push((run.thread, core, priority));

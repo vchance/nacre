@@ -1521,6 +1521,16 @@ impl<H: Host> Scheduler<H> {
         there
     }
 
+    /// The capability in `slot` of domain `d` is being deleted, as a `DELETE`
+    /// whose thread was stopped half way leaves it: of no use, not counted,
+    /// and still in the table. For tests.
+    #[cfg(any(test, feature = "fake"))]
+    pub fn abandon_delete(&self, d: usize, slot: usize) {
+        let mut slow = self.lock_slow(None);
+        let mut locked = slow.view();
+        locked.set_deleting(d, slot);
+    }
+
     /// The current `ThreadId` of the thread in slot `t`. For the test rigs,
     /// which know a thread by its slot; a core names the thread it runs by the
     /// id in its `Run`, which is what keeps it exact.
@@ -3679,6 +3689,10 @@ impl<H: Host> Locked<'_, '_, H> {
             *ended = how;
         }
         s.metrics.domain_ended(how);
+        // Before anything that can wake a client of this domain: a device it
+        // alone can reach is blocked, so that a client told `GONE` may reuse
+        // what the domain's device could write to.
+        self.detach_ending(d);
         // The caller's thread, if it is of this domain: its core is in the
         // kernel on this very call.
         let caller = self
