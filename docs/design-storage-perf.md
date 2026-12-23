@@ -457,6 +457,36 @@ client is told nothing false.
 while it waited) means the **outcome is unknown**: the commit was applied and
 may or may not reach a checkpoint. A client treats it like `Restarted`.
 
+**With a driver that is replaced (W2/W3, `docs/restart-w2.md`).** One pool of
+`REPLY_OBJECTS` reply objects serves two kinds of parked call: **applied**
+(a grouped durable commit, applied in memory and waiting for the checkpoint:
+`Service::parked`) and **not started** (a call that came while the driver
+was gone, kept by `attach::Attachment` and run after the reopen). Rules:
+
+- An applied request is **never run again**; only the pool says what became
+  of it. A checkpoint that meets the driver's loss is not answered: the
+  whole group stays parked (`Service::flush` returns nothing and keeps it).
+- Nothing is flushed while detached (`Service::due` is `None`; the program
+  does not make the "every reply object is bound" wait either, it answers
+  `FULL`), so the group is held until the reattach.
+- After the rewire `Service::resolve_parked` answers **every** member by the
+  reopened pool's head with `attach::resolve`'s rules for a durable commit,
+  against the checkpoint **that member** waited for (`Parked::target`: the
+  one after the pool's last when it was applied, after any space it made, so
+  members of one group may differ): `OK` only if the head is exactly that
+  checkpoint and the new device was flushed; `ABORTED` if the head is the one
+  before; otherwise `FAILED` (a head past the member's target is in doubt: not
+  `OK`; one older than the request began on is also an alarm). `OK` carries
+  the new generation. A create that is not `OK` gives its handle back.
+- A request the loss interrupted *while it was being applied* is the single
+  `Interrupted` of W2 (its commit never began a checkpoint of its own when
+  grouped: `ABORTED`).
+- The answers of the resolved group go out before the calls that waited.
+- Host tests: `files/tests/group_rewire.rs` (the driver goes at every device
+  call of a K-session grouped checkpoint, applied or not, new device flushed
+  or not, with the drive's volatile cache and a power cut after every `OK`;
+  members with different targets).
+
 **Reply objects.** One thread, `REPLY_OBJECTS` = `SESSIONS + 1` reply
 objects: one armed to receive, and each parked call keeps its own until it
 is answered. A closed session's parked calls are answered `NO_SESSION`
