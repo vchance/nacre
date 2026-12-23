@@ -21,7 +21,7 @@ use super::devices::{Claim, DEVICE_SLOTS};
 use super::mapping::Allowance;
 use super::teardown::Work;
 use super::{DONE, Flow, Host, Locked, Reply, is_budget, short, status_of};
-use crate::cap::{Kind, ObjectId, rights};
+use crate::cap::{self, Kind, ObjectId, rights};
 use crate::dma::{self, Held, MapError, Space, Window, quality};
 use crate::object::{Object, Slot};
 use crate::sync::atomic::Ordering::Relaxed;
@@ -420,6 +420,65 @@ impl<H: Host> Locked<'_, '_, H> {
         }
     }
 
+    /// Blocks the device attached to the space in `slot`, if there is one:
+    /// bus mastering off, its table taken away, and what it had asked for
+    /// waited for (`Space::detach`). Bounded: one IOMMU wait. After it no
+    /// window of the space can be reached by the device, so the windows may
+    /// be unmapped and their memory reused without any more invalidation
+    /// (`Space::unmap` waits only while a device is attached). Returns whether
+    /// there was a device.
+    fn detach_space(&mut self, slot: usize) -> bool {
+        let space = self.g.dma.spaces[slot].as_mut().expect("a space");
+        let Some(address) = space.device else {
+            return false;
+        };
+        space.detach();
+        self.g.dma.counts.detached += 1;
+        if let Some(held) = self.g.dma.held.iter_mut().flatten().find(|h| h.address == address) {
+            held.space = None;
+        }
+        true
+    }
+
+    /// Domain `d` is ending, and its capabilities are about to go (and with
+    /// them its endpoints and reply objects, which wake whoever waits for it
+    /// with `GONE`): every space it is the last to hold, and every
+    /// function it is the last to hold, is detached first, so that a client that sees `GONE` and reuses a buffer
+    /// the device could reach finds the device blocked. Bounded by the number
+    /// of spaces (`SPACES`), one IOMMU wait each, as the hold of `end_domain`
+    /// is. The windows and tables go later, in steps (`dma_unblock`), and
+    /// with no device attached `Space::unmap` has no invalidation to wait
+    /// for. A space another domain still holds a capability to keeps its
+    /// device: that holder may use it.
+    pub(super) fn detach_ending(&mut self, d: usize) {
+        // Everything the domain holds is of no use from here on: counted
+        // out first, so that two capabilities of its own to one space do not
+        // each look like "held elsewhere" to the other.
+        let ours = |c: &crate::cap::Capability| matches!(c.kind, Kind::Dma | Kind::Function);
+        for slot in 0..cap::SLOTS {
+            if self.tables[d].peek(slot).is_some_and(|c| ours(&c)) {
+                self.set_deleting(d, slot);
+            }
+        }
+        for slot in 0..cap::SLOTS {
+            let Some(capability) = self.tables[d].peek(slot) else { continue };
+            if self.held_elsewhere(d, slot, capability.object) {
+                continue;
+            }
+            let space = match capability.kind {
+                Kind::Dma => Some(usize::from(capability.slot)),
+                // The last capability to a function frees it, which blocks
+                // it (`free_function`): in this hold, but not before a
+                // client may have been woken, if its slot came later.
+                Kind::Function => self.g.dma.held[usize::from(capability.slot)].and_then(|h| h.space),
+                _ => None,
+            };
+            if let Some(space) = space {
+                self.detach_space(space);
+            }
+        }
+    }
+
     /// One step of emptying the space in `slot`: a window, or its device, or
     /// some of its tables. Returns how many pages it unmapped or freed.
     fn empty_step(&mut self, slot: usize) -> usize {
@@ -427,15 +486,10 @@ impl<H: Host> Locked<'_, '_, H> {
         if let Some((place, _)) = first {
             return self.drop_window(slot, place);
         }
-        let space = self.g.dma.spaces[slot].as_mut().expect("a space");
-        if let Some(address) = space.device {
-            space.detach();
-            self.g.dma.counts.detached += 1;
-            if let Some(held) = self.g.dma.held.iter_mut().flatten().find(|h| h.address == address) {
-                held.space = None;
-            }
+        if self.detach_space(slot) {
             return 1;
         }
+        let space = self.g.dma.spaces[slot].as_mut().expect("a space");
         let (look, most) = self.g.table_step;
         let freed = space.trim(look, most);
         let budget = space.budget;

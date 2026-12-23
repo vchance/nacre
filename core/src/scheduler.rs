@@ -3679,6 +3679,10 @@ impl<H: Host> Locked<'_, '_, H> {
             *ended = how;
         }
         s.metrics.domain_ended(how);
+        // Before anything that can wake a client of this domain: a device it
+        // alone can reach is blocked, so that a client told `GONE` may reuse
+        // what the domain's device could write to.
+        self.detach_ending(d);
         // The caller's thread, if it is of this domain: its core is in the
         // kernel on this very call.
         let caller = self

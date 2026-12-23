@@ -34,6 +34,14 @@ pub enum Event {
     Released(u32),
 }
 
+/// What happened, in order, for tests of ordering: a function was blocked,
+/// or a thread was made runnable (by a wake-up, among other things).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Step {
+    Detached(u32),
+    Runnable,
+}
+
 /// The machine's functions and its IOMMU's state.
 pub struct Iommu {
     pub functions: Vec<Function>,
@@ -47,6 +55,8 @@ pub struct Iommu {
     pub cache: BTreeMap<(u16, u64), (usize, bool)>,
     pub faults: BTreeMap<u32, u64>,
     pub events: Vec<Event>,
+    /// Detachments and wake-ups in the order they happened.
+    pub order: Vec<Step>,
     /// Functions that may master the bus.
     pub mastering: BTreeSet<u32>,
     /// Functions that were held and released: not handed out again.
@@ -72,6 +82,7 @@ impl Iommu {
             cache: BTreeMap::new(),
             faults: BTreeMap::new(),
             events: Vec::new(),
+            order: Vec::new(),
             mastering: BTreeSet::new(),
             spent: BTreeSet::new(),
             needs_sync: false,
@@ -273,6 +284,7 @@ impl DmaHost for Fake {
             iommu.mastering.remove(&address);
             iommu.cache.retain(|&(d, _), _| d != domain);
             iommu.events.push(Event::Detached(address, domain, free));
+            iommu.order.push(Step::Detached(address));
             true
         })
     }

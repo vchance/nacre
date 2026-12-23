@@ -88,7 +88,8 @@ supervises two services with `nacre_supervise` (`Supervisor::<2>`, new
    = None`) and frees tables. `MESSAGE` needs only `claimed`, which stays true
    while the object is held; the old `Interrupt` object frees with the budget and
    calls `pci_message_drop`. Seen: three to five restarts per run, both drivers.
-2. *DESTROY order:* windows first (each `drop_window` unmaps and waits for the
+2. *DESTROY order* (of a space or function that outlives no domain; a domain that ends is
+   in "Ordering" below): windows first (each `drop_window` unmaps and waits for the
    IOTLB), then `dma_detach`, which clears bus mastering **first**, then clears the
    context entry and waits for the invalidation, then tables. Safe by
    `docs/iommu.md` 5: pages are not reused before the invalidation. An unconfirmed
@@ -159,6 +160,41 @@ capability per kill.
   revoked what hung from it (the probe is derived from that node).
 * A given-up pair tells `virtio_steps` that the driver endpoint is closed, so no
   `SHUTDOWN` is derived from a deleted slot.
+
+### Ordering: the device is blocked before any client sees `GONE`
+
+Found in review, now closed in the kernel. Before: `end_domain` deleted the
+driver's endpoint and reply capabilities in its hold, which woke blocked clients
+with `GONE`, while the DMA space and window capabilities stayed until
+`free_domain_step` and the device kept mastering the bus until `empty_step`
+reached it. A client could see `GONE` and reuse a session buffer the device
+could still write.
+
+Now `end_domain` calls `detach_ending(d)` first, before the threads are
+cancelled and before any capability is deleted. It marks the domain's space and
+function capabilities as deleting (so two of its own to one space do not look
+held elsewhere), then, for each space it holds the last capability to and each
+function it holds the last capability to, calls `detach_space` (the
+`empty_step` detach, factored out): `Space::detach` turns bus mastering off,
+clears the context entry and waits for the invalidation; `held.space` goes to
+`None` and `counts.detached` is counted once. Bounded by `dma::SPACES`, one IOMMU
+wait each, inside the hold.
+
+Guaranteed: for every way a domain ends (exit, fault, `DESTROY` of its budget,
+the same code), no thread is made runnable by the end of a DMA domain, by the
+endpoint closing or a reply object going, before each device attached to a space
+that only that domain could use is blocked and its in-flight DMA drained. Host
+test `a_clients_gone_is_never_before_the_drivers_device_is_blocked` (an ordering
+log in the fake IOMMU, `fake_dma::Step`) and two more.
+
+Not guaranteed, by design: a space or function another domain still holds a
+capability to keeps its device attached (that holder may use it); the driver's
+windows are still unmapped later, in steps (each with the usual wait, as the
+device is attached), and the memory is reused only after. The device's interrupt
+line and MSI message are dropped when their objects go, after bus mastering is
+off (a blocked device raises none). AArch64: no `DmaHost` is implemented
+(`dma_attach` refuses), so there is no DMA space to detach there; an SMMU path
+will need the same call first.
 
 ### Known limit: how long `driver_died` blocks
 
