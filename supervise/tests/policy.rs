@@ -1003,3 +1003,17 @@ fn a_driver_that_never_serves_is_bounded_by_the_callers_count_not_the_policys_wi
     }
     assert!(restarts as u32 > MAX_FAILED_STARTS, "the policy bounded {restarts} restarts spread over its window");
 }
+
+#[test]
+fn driver_stuck_names_the_request_the_first_driver_ends_itself_at() {
+    use nacre_supervise::kills::{parse_driver_stuck, parse_options};
+    assert_eq!(parse_driver_stuck(b""), Ok(0));
+    assert_eq!(parse_driver_stuck(b"kill-seed=1 driver-stuck=7\n"), Ok(7));
+    assert_eq!(parse_driver_stuck(b"# driver-stuck=9\nkill-seed=1"), Ok(0));
+    assert_eq!(parse_driver_stuck(b"driver-stuck=0"), Ok(0));
+    assert!(parse_driver_stuck(b"driver-stuck=65536").is_err());
+    assert!(parse_driver_stuck(b"driver-stuck=x").is_err());
+    assert!(parse_driver_stuck(b"driver-stuck=").is_err());
+    // The word does not disturb the options that exist.
+    assert!(parse_options(b"kill-seed=3 service-kills=1 kill-target=driver driver-stuck=4").unwrap().is_some());
+}

@@ -25,6 +25,27 @@ pub fn set_trace(on: bool) {
     TRACE.store(on, core::sync::atomic::Ordering::Relaxed);
 }
 
+/// The write or flush number (from 1) at which the driver ends itself as it
+/// does for a device that will not stop, and how many have been asked. Test
+/// kernels only: the argument carries it only with the trace
+/// (`nacre_blk::driver::stuck_at`).
+static STUCK_AT: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+static STUCK_SEEN: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+/// Asks for the end at write or flush number `request` (0: never).
+pub fn set_stuck_at(request: u16) {
+    STUCK_AT.store(u64::from(request), core::sync::atomic::Ordering::Relaxed);
+}
+
+/// Called before each write and flush is posted: `true` once, at the request
+/// number [`set_stuck_at`] named. The caller then ends the program the way it
+/// does when its device does not stop, before the request is posted.
+pub fn stuck_now() -> bool {
+    use core::sync::atomic::Ordering::Relaxed;
+    let at = STUCK_AT.load(Relaxed);
+    at != 0 && STUCK_SEEN.fetch_add(1, Relaxed) + 1 == at
+}
+
 /// The slot of a signal the supervisor gave a traced driver (0 when there is
 /// none): every `ARM_EVERY`th traced request signals it and then holds for
 /// `HOLD_NS`, so that a supervisor that ends the driver on the signal lands in

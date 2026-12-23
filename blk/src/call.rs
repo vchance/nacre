@@ -292,14 +292,26 @@ pub const NVME_SHUTDOWN_PATIENCE_NS: u64 = 10_000_000_000;
 /// splits into (MDTS may be small). Past it the call fails and the controller
 /// is retired, so the driver always answers within this and one command more.
 pub const NVME_TRANSFER_BUDGET_NS: u64 = 30_000_000_000;
+/// The longest a retire waits for the controller to report `CSTS.RDY` = 0
+/// after `CC.EN` is cleared (it is `CAP.TO` if that is less). Added to every
+/// other wait of the NVMe driver, it still leaves them under
+/// [`DRIVER_CALL_WAIT_NS`]: a retire is answered before the client gives up,
+/// so the client never reuses its buffer while the controller may master it.
+pub const NVME_RETIRE_PATIENCE_NS: u64 = 3_000_000_000;
 /// The longest the virtio-blk driver waits for one request.
 pub const VIRTIO_PATIENCE_NS: u64 = 2_000_000_000;
+/// The longest the virtio-blk driver waits for the reset that retires the
+/// device after a request that did not finish.
+pub const VIRTIO_RETIRE_PATIENCE_NS: u64 = 1_000_000_000;
 /// How long a client waits for the driver to answer one call. It must be
 /// strictly longer than every bounded wait the driver makes, so a driver
 /// that ends in a `TIMEOUT` answer is always heard, and a failed call ends
 /// as an error rather than as a client that gave up while the driver waits.
 /// (A data call split into several NVMe commands is held to
-/// `NVME_TRANSFER_BUDGET_NS` in all.)
+/// `NVME_TRANSFER_BUDGET_NS` in all.) Each of those ends, at worst, in a
+/// retire: a Flush or the budget plus `NVME_RETIRE_PATIENCE_NS`, a shutdown
+/// (Flush, `SHST`, retire) the three. The sums stay under this
+/// (`wait_order_tests`).
 pub const DRIVER_CALL_WAIT_NS: u64 = NVME_FLUSH_PATIENCE_NS + 15_000_000_000;
 /// How long a client of `store` waits: strictly longer than the call `store`
 /// itself makes to the driver.
@@ -760,7 +772,16 @@ mod wait_order_tests {
         assert!(STORE_CALL_WAIT_NS > DRIVER_CALL_WAIT_NS);
         // A shutdown call flushes, then waits for the drive to say it is done.
         assert!(DRIVER_CALL_WAIT_NS > NVME_FLUSH_PATIENCE_NS + NVME_SHUTDOWN_PATIENCE_NS);
-        // esp calls store, as files does.
+        // A call that ends in a retire is answered after it: the retire waits
+        // for the controller to stop, and the client still hears the answer.
+        assert!(DRIVER_CALL_WAIT_NS > NVME_FLUSH_PATIENCE_NS + NVME_RETIRE_PATIENCE_NS);
+        assert!(DRIVER_CALL_WAIT_NS > NVME_TRANSFER_BUDGET_NS + NVME_COMMAND_PATIENCE_NS + NVME_RETIRE_PATIENCE_NS);
+        assert!(DRIVER_CALL_WAIT_NS > NVME_FLUSH_PATIENCE_NS + NVME_SHUTDOWN_PATIENCE_NS + NVME_RETIRE_PATIENCE_NS);
+        assert!(DRIVER_CALL_WAIT_NS > VIRTIO_PATIENCE_NS + VIRTIO_RETIRE_PATIENCE_NS);
+        // Every caller of those waits more than the driver does: `files`
+        // (`STORE_CALL_WAIT_NS`) and `esp` outwait the whole of it.
+        assert!(STORE_CALL_WAIT_NS > NVME_FLUSH_PATIENCE_NS + NVME_SHUTDOWN_PATIENCE_NS + NVME_RETIRE_PATIENCE_NS);
+        assert!(ESP_CALL_WAIT_NS > NVME_FLUSH_PATIENCE_NS + NVME_SHUTDOWN_PATIENCE_NS + NVME_RETIRE_PATIENCE_NS);        // esp calls store, as files does.
         assert!(ESP_CALL_WAIT_NS > DRIVER_CALL_WAIT_NS);
     }
 }

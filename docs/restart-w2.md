@@ -268,6 +268,12 @@ exercises:
   `files`' `FLUSH` follows the reset. If a drive finished such a write later, a
   commit answered `ABORTED` could still land: the one case this note cannot
   exclude, as R5's cascade cannot (`design-restart.md` 5.4).
+  The same holds for the **old** driver's own retire (`nvme-retire-wait`): a
+  retire used to clear `CC.EN` and answer without waiting for `RDY` = 0; it now
+  waits, and a controller that does not stop ends the driver (budget destroyed,
+  bus mastering off) before anything is answered. The virtio driver resets and
+  waits for status 0 after a request that did not finish, and ends the same way.
+  Not shown on hardware or with a slow-resetting emulation.
   By the code it holds as far as the host can say: the old budget's `DESTROY`
   turns bus mastering off first (`docs/restart-r5.md` 2), so the controller can no
   longer read a queued command's data or write a completion; the new driver

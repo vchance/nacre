@@ -97,6 +97,7 @@ fn main(argument: usize) {
         return;
     }
     user::blockserve::set_trace(asked.trace);
+    user::blockserve::set_stuck_at(nacre_blk::driver::stuck_at(argument as u64));
     if asked.instance != 0 {
         println!("nvme: instance {}", asked.instance);
     }
@@ -260,6 +261,7 @@ fn bring_up(given: bool) -> Result<Up, &'static str> {
     map(memory, QUEUE_AT).map_err(|_| "the queues could not be mapped")?;
     let space = dma_create(BUDGET).map_err(|_| "no DMA space")?;
     dma_attach(space, function).map_err(|_| "the DMA space could not be attached")?;
+    SPACE.store(space + 1, Ordering::Relaxed);
     dma_map(space, memory, QUEUE_IOVA, true).map_err(|_| "the queues could not be mapped for the device")?;
 
     if let Ok(interrupt) = message(function)
@@ -440,7 +442,9 @@ fn table_check(controller: &mut Controller<Machine>, space: u64, window: &Gate, 
     assert!(bytes <= SCRATCH_HALF);
     scratch_begin(space)?;
     let read = |controller: &mut Controller<Machine>, lba: u64, at: usize| {
-        controller.read(lba, bytes as u64, SCRATCH_IOVA + at as u64).map_err(|_| "a partition table could not be read")
+        controller
+            .read(lba, bytes as u64, SCRATCH_IOVA + at as u64)
+            .map_err(|why| why.reason("a partition table could not be read").unwrap_or_else(|| end_stuck()))
     };
     let result = read(controller, 1, 0)
         .and_then(|()| read(controller, back, SCRATCH_HALF))
@@ -508,7 +512,7 @@ fn zero_steps(up: &mut Up) -> Result<(), &'static str> {
         let lba = window.first + at / block;
         up.controller
             .read(lba, 4096, SCRATCH_IOVA)
-            .map_err(|_| "the window's label blocks could not be read")?;
+            .map_err(|why| why.reason("the window's label blocks could not be read").unwrap_or_else(|| end_stuck()))?;
         if holds_label(scratch(0, 4096), &nacre_fs::format::LABEL_MAGIC) {
             println!("nvz: the {name} block of the window holds a Pearl label");
             labelled = true;
@@ -568,7 +572,7 @@ fn zero_steps(up: &mut Up) -> Result<(), &'static str> {
     })
     .map_err(|why| match why {
         ZeroError::Drive(Error::Refused) => "the command gate refused a command of the driver's own",
-        ZeroError::Drive(_) => "the drive failed or did not answer a command",
+        ZeroError::Drive(why) => why.reason("the drive failed or did not answer a command").unwrap_or_else(|| end_stuck()),
         ZeroError::NotZero(_) => "a block of the window did not read back as zero",
         ZeroError::Chunk => "the transfer size is smaller than a block",
         ZeroError::NoGate => "the build has no gate",
@@ -605,6 +609,9 @@ impl Device for Disk {
 
     #[cfg(feature = "nvme-write")]
     fn write(&mut self, iova: u64, block: u64, bytes: u32) -> Outcome {
+        if user::blockserve::stuck_now() {
+            end_stuck();
+        }
         outcome(self.controller.write(block, u64::from(bytes), iova))
     }
 
@@ -614,6 +621,9 @@ impl Device for Disk {
     }
 
     fn flush(&mut self) -> Outcome {
+        if user::blockserve::stuck_now() {
+            end_stuck();
+        }
         outcome(self.controller.flush())
     }
 
@@ -644,8 +654,31 @@ fn describe(why: Error) -> &'static str {
         Error::Status(_) => "the controller failed a command",
         Error::Invalid => "a request does not fit",
         Error::Gone => "it is retired",
+        Error::Stuck => end_stuck(),
     }
 }
+
+/// The controller was told to stop and did not report `CSTS.RDY` = 0: it may
+/// still master memory the session's window maps. Nothing is answered and
+/// nothing more is served. The program ends, so the kernel destroys its
+/// budget and turns bus mastering off; root's supervision sees a driver end
+/// (a rewire, or the cascade) as for any other.
+fn end_stuck() -> ! {
+    println!("nvme: the controller did not stop when told to; ending so that bus mastering is turned off");
+    // The device's DMA space goes first: its last capability's end unmaps the
+    // windows and detaches the function with bus mastering cleared
+    // (`docs/restart-r5.md`). `exit` ends the endpoint and reply capabilities
+    // at once, so a client that is waiting is told of the failure before the
+    // kernel gets to the space (it tears the budget down afterwards).
+    let space = SPACE.load(Ordering::Relaxed);
+    if space != 0 {
+        let _ = user::delete(space - 1);
+    }
+    user::exit()
+}
+
+/// The device's DMA space, plus one (zero: none yet).
+static SPACE: AtomicU64 = AtomicU64::new(0);
 
 /// A space-padded ASCII field of Identify.
 fn text(bytes: &[u8]) -> &str {
