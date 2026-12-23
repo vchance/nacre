@@ -8,7 +8,7 @@ use alloc::vec::Vec;
 
 use crate::Error;
 use crate::blake3;
-use crate::device::{BLOCK, BlockDevice};
+use crate::device::{BATCH_EXTENTS, BLOCK, BlockDevice};
 use crate::format::{Geometry, Hash, KEY_MAX, KIND_NODE, NODE, NodeImage, Pointer};
 use crate::tree::Node;
 
@@ -221,6 +221,15 @@ pub(crate) struct Store<D> {
     /// and access to the device ([`Store::forget_run`]). `check` and every
     /// other reader go to the device through [`Store::read_run`] instead.
     last_run: Option<(u64, u32, Hash, Arc<[u8]>)>,
+    /// Writes held back, to go to the device in one `write_many`: device
+    /// block and whole blocks of bytes, pairwise disjoint (asserted when a
+    /// write is queued). Nothing between two flushes is ordered (rule 1 of
+    /// `docs/design-storage-perf.md` section 3), so holding them back changes no
+    /// order the format relies on; the queue is empty before every flush, root
+    /// write and read of a queued block ([`Store::drain`]), and a failed
+    /// checkpoint's queue never reaches the device ([`Store::discard`]).
+    behind: Vec<(u64, Vec<u8>)>,
+    behind_bytes: usize,
     /// False only under the fuzzer, to reach the code behind the hashes.
     pub verify: bool,
     /// Key limit used by the next [`Store::load`]. A caller sets it to the
@@ -267,6 +276,8 @@ impl<D: BlockDevice> Store<D> {
             cache: BTreeMap::new(),
             written: Written::default(),
             last_run: None,
+            behind: Vec::new(),
+            behind_bytes: 0,
             verify: true,
             key_max: KEY_MAX,
         }
@@ -280,6 +291,7 @@ impl<D: BlockDevice> Store<D> {
             Some(end) if end <= self.geo.data_blocks() && blocks > 0 => {}
             _ => return Err(Error::Corrupt("pointer outside the data area")),
         }
+        self.drain_if_queued(self.geo.device_block(pointer.address), blocks)?;
         let mut bytes = vec![0; blocks as usize * BLOCK];
         self.dev
             .read(self.geo.device_block(pointer.address), &mut bytes)
@@ -356,15 +368,66 @@ impl<D: BlockDevice> Store<D> {
         }
         self.cache.remove(&address);
         self.last_run = None;
+        if blocks == 0 {
+            return Ok(blake3::hash(bytes));
+        }
         let block = self.geo.device_block(address);
-        if bytes.len() % BLOCK == 0 {
-            self.dev.write(block, bytes, false).map_err(Error::Device)?;
-        } else {
-            let mut padded = bytes.to_vec();
-            padded.resize(blocks as usize * BLOCK, 0);
-            self.dev.write(block, &padded, false).map_err(Error::Device)?;
+        let mut data = bytes.to_vec();
+        data.resize(blocks as usize * BLOCK, 0);
+        // No two queued writes name one block: a block freed and reused within
+        // one checkpoint would make the device's order matter. The waiting
+        // rule keeps that from happening; this is the check that it does.
+        if self.queued(block, blocks) {
+            return Err(Error::Corrupt("two queued writes overlap"));
+        }
+        if !self.behind.is_empty() && self.behind_bytes + data.len() > self.dev.batch_bytes() {
+            self.drain()?;
+        }
+        self.behind_bytes += data.len();
+        self.behind.push((block, data));
+        if self.behind.len() >= BATCH_EXTENTS || self.behind_bytes >= self.dev.batch_bytes() {
+            self.drain()?;
         }
         Ok(blake3::hash(bytes))
+    }
+
+    /// Whether a queued write names a block of `blocks` blocks from `block`.
+    fn queued(&self, block: u64, blocks: u64) -> bool {
+        self.behind.iter().any(|(at, data)| *at < block + blocks && block < *at + (data.len() / BLOCK) as u64)
+    }
+
+    fn drain_if_queued(&mut self, block: u64, blocks: u64) -> Result<(), Error> {
+        if self.queued(block, blocks) { self.drain() } else { Ok(()) }
+    }
+
+    /// Hands the queued writes to the device in one request. They are gone
+    /// from the queue whatever the answer: a failed batch is a failed write,
+    /// and the pool is failed with it.
+    pub fn drain(&mut self) -> Result<(), Error> {
+        if self.behind.is_empty() {
+            return Ok(());
+        }
+        let queued = core::mem::take(&mut self.behind);
+        self.behind_bytes = 0;
+        self.last_run = None;
+        let extents: Vec<(u64, &[u8])> = queued.iter().map(|(block, data)| (*block, &data[..])).collect();
+        self.dev.write_many(&extents, false).map_err(Error::Device)
+    }
+
+    /// Forgets the queued writes: a checkpoint that failed wrote nothing the
+    /// pool names, and what it queued must not reach the device later, among
+    /// the writes of one that did not fail.
+    pub fn discard(&mut self) {
+        self.behind.clear();
+        self.behind_bytes = 0;
+    }
+
+    /// Makes every write durable: the queue first, then the flush (rule 1:
+    /// everything written before a completed flush is durable).
+    pub fn sync(&mut self) -> Result<(), Error> {
+        self.drain()?;
+        self.forget_run();
+        self.dev.flush().map_err(Error::Device)
     }
 
     pub fn alloc(&mut self, blocks: u64) -> Result<u64, Error> {
@@ -373,5 +436,70 @@ impl<D: BlockDevice> Store<D> {
 
     pub fn alloc_node(&mut self) -> Result<u64, Error> {
         self.alloc((NODE / BLOCK) as u64)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::device::FaultDevice;
+
+    fn store() -> Store<FaultDevice> {
+        let geo = Geometry::new(1024).unwrap();
+        Store::new(FaultDevice::new(1024), geo)
+    }
+
+    #[test]
+    fn two_queued_writes_to_one_block_are_refused() {
+        let mut st = store();
+        st.write_run(10, &[1; 8192]).unwrap();
+        // The same, inside it, over its end, over its start.
+        for at in [10, 11, 9] {
+            let why = st.write_run(at, &[2; 8192]);
+            assert!(matches!(why, Err(Error::Corrupt("two queued writes overlap"))), "{at}: {why:?}");
+        }
+        // Next to it, either side.
+        st.write_run(12, &[3; 4096]).unwrap();
+        st.write_run(9, &[3; 4096]).unwrap();
+        assert_eq!(st.dev.batches, (0, 0), "nothing has gone out");
+        st.drain().unwrap();
+        assert_eq!(st.dev.batches, (1, 3));
+        // After a drain the block may be written again (the device was asked).
+        st.write_run(10, &[4; 4096]).unwrap();
+    }
+
+    #[test]
+    fn a_read_of_a_queued_block_goes_after_the_write() {
+        let mut st = store();
+        let hash = st.write_run(20, &[7; 4096]).unwrap();
+        let pointer = Pointer { address: 20, length: 4096, hash, birth: 1, kind: crate::format::KIND_CHUNK, level: 0 };
+        assert_eq!(st.read_run(&pointer).unwrap(), vec![7; 4096]);
+        assert_eq!(st.dev.batches.0, 1);
+    }
+
+    #[test]
+    fn a_flush_goes_after_every_queued_write_and_a_discarded_queue_never_goes() {
+        let mut st = store();
+        st.write_run(30, &[1; 4096]).unwrap();
+        st.sync().unwrap();
+        let log = st.dev.log().to_vec();
+        assert!(matches!(log[0], crate::device::Event::Write { .. }) && log[1] == crate::device::Event::Flush);
+        st.write_run(40, &[1; 4096]).unwrap();
+        st.discard();
+        st.sync().unwrap();
+        assert_eq!(st.dev.log().len(), 3, "only the flush");
+    }
+
+    #[test]
+    fn the_batch_limits_drain() {
+        let mut st = store();
+        for i in 0..BATCH_EXTENTS as u64 {
+            st.write_run(100 + 2 * i, &[1; 4096]).unwrap();
+        }
+        assert_eq!(st.dev.batches, (1, BATCH_EXTENTS as u64), "the 64th extent sends the batch");
+        let big = vec![1; st.dev.batch_bytes() / 2 + 4096];
+        st.write_run(500, &big).unwrap();
+        st.write_run(700, &big).unwrap();
+        assert_eq!(st.dev.batches.0, 2, "a write that would overfill sends what is queued first");
     }
 }

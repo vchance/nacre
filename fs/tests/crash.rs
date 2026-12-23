@@ -26,7 +26,7 @@ use std::collections::BTreeSet;
 
 use common::world::{End, Probe, Step, World, step};
 use common::{options, pattern, same, sound, stamp};
-use nacre_fs::device::{BLOCK, Event, Fate, SECTOR, crash_image, unflushed};
+use nacre_fs::device::{BLOCK, BatchOrder, Event, Fate, SECTOR, crash_image, unflushed};
 use nacre_fs::model::{Model, Op};
 use nacre_fs::*;
 use proptest::strategy::{Strategy, ValueTree};
@@ -259,7 +259,12 @@ fn afterwards(model: &Model) -> Vec<Step> {
 /// Runs `steps` on a logging device that holds `image`, whose state is
 /// `model`.
 fn continued(name: String, image: Vec<u8>, fua: bool, model: &Model, steps: &[Step]) -> Result<Run, String> {
-    let device = FaultDevice::from_image(image).with_fua(fua);
+    continued_in(name, image, fua, BatchOrder::InOrder, model, steps)
+}
+
+/// As `continued`, on a device whose batches complete in `order`.
+fn continued_in(name: String, image: Vec<u8>, fua: bool, order: BatchOrder, model: &Model, steps: &[Step]) -> Result<Run, String> {
+    let device = FaultDevice::from_image(image).with_fua(fua).with_batch_order(order);
     let base = device.base().to_vec();
     let fs = Fs::open(device, OpenOptions::default()).map_err(|e| format!("{name}: open: {e:?}"))?;
     let mut world = World::new(fs);
@@ -349,9 +354,13 @@ fn formatted(blocks: u64) -> Vec<u8> {
 }
 
 fn scenario(name: &str, blocks: u64, steps: &[Step], depth: &Depth, stats: &mut Stats) {
+    scenario_in(name, blocks, steps, depth, stats, BatchOrder::InOrder);
+}
+
+fn scenario_in(name: &str, blocks: u64, steps: &[Step], depth: &Depth, stats: &mut Stats, order: BatchOrder) {
     for fua in [true, false] {
-        let name = format!("{name} ({})", if fua { "FUA" } else { "no FUA" });
-        let run = continued(name, formatted(blocks), fua, &Model::new(), steps).unwrap_or_else(|e| panic!("{e}"));
+        let name = format!("{name} ({}, batches {order:?})", if fua { "FUA" } else { "no FUA" });
+        let run = continued_in(name, formatted(blocks), fua, order, &Model::new(), steps).unwrap_or_else(|e| panic!("{e}"));
         explore(&run, depth, fua, stats).unwrap_or_else(|e| panic!("{e}"));
         stats.scenarios += 1;
     }
@@ -539,6 +548,41 @@ fn marked_files() {
     let mut stats = Stats::default();
     scenario("marked", 512, &marked(), &Depth::chosen(), &mut stats);
     println!("{stats:?}");
+}
+
+/// The store hands a checkpoint's writes to the device in batches, and a
+/// device completes a batch's extents in any order (`BlockDevice::write_many`,
+/// `docs/design-storage-perf.md` section 9). The device is cut before every
+/// extent of every batch, the extents in the last first, rotated and shuffled
+/// orders as well as the given one; for each cut every subset (or sample) of
+/// the writes no flush covered has landed. Every disk must open, check, and
+/// hold exactly an acknowledged checkpoint or the one in the making: a batch
+/// that went out after the flush it had to precede, or a root that went before
+/// its nodes, would show here as a torn state or a lost acknowledged commit.
+fn batches_in(order: BatchOrder, many: bool) {
+    let mut stats = Stats::default();
+    scenario_in("batch everyday", 512, &everyday(), &Depth::chosen(), &mut stats, order);
+    scenario_in("batch history", 512, &history(), &Depth::chosen(), &mut stats, order);
+    if many {
+        scenario_in("batch many files", 1024, &many_files(), &Depth::chosen(), &mut stats, order);
+    }
+    println!("{stats:?}");
+    assert!(stats.widest > 2, "a checkpoint left more than the roots unflushed");
+}
+
+#[test]
+fn batches_cut_at_every_extent_last_first() {
+    batches_in(BatchOrder::Reversed, false);
+}
+
+#[test]
+fn batches_cut_at_every_extent_rotated() {
+    batches_in(BatchOrder::Rotated(3), false);
+}
+
+#[test]
+fn batches_cut_at_every_extent_shuffled() {
+    batches_in(BatchOrder::Shuffled(1), true);
 }
 
 #[test]

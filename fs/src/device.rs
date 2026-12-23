@@ -19,6 +19,13 @@ pub const BLOCK: usize = 4096;
 /// Bytes in a sector: the smallest unit a write can tear at.
 pub const SECTOR: usize = 512;
 
+/// The most extents one `write_many` or `read_many` carries (the block
+/// service's `nacre_blk::MAX_EXTENTS`; `files` asserts they agree).
+pub const BATCH_EXTENTS: usize = 64;
+/// The default for [`BlockDevice::batch_bytes`]: 512 KiB, the session buffer
+/// of the block service less its list page, rounded.
+pub const BATCH_BYTES: usize = 508 << 10;
+
 /// What a device says about itself (the `INFO` answer of the block service,
 /// as far as the core uses it).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -64,6 +71,32 @@ pub trait BlockDevice {
     fn write(&mut self, block: u64, data: &[u8], fua: bool) -> Result<(), DeviceError>;
     /// Makes every write that has returned durable.
     fn flush(&mut self) -> Result<(), DeviceError>;
+    /// Writes several extents of whole blocks, each `(first block, data)`, in
+    /// one request where the device can. The extents are pairwise disjoint (the
+    /// store asserts it before it asks). They may reach the device in any order
+    /// and, if the call fails, any subset of them has: the call is one write
+    /// request to the store's rules, a request whose effect is unknown until a
+    /// completed `flush`, and a failure is a failed write, never a partial
+    /// success. With `fua`, as for `write`.
+    fn write_many(&mut self, extents: &[(u64, &[u8])], fua: bool) -> Result<(), DeviceError> {
+        for (block, data) in extents {
+            self.write(*block, data, fua)?;
+        }
+        Ok(())
+    }
+    /// Reads several extents of whole blocks, each `(first block, buffer)`. On
+    /// failure, what the buffers hold is unspecified.
+    fn read_many(&mut self, extents: &mut [(u64, &mut [u8])]) -> Result<(), DeviceError> {
+        for (block, buffer) in extents.iter_mut() {
+            self.read(*block, buffer)?;
+        }
+        Ok(())
+    }
+    /// How many bytes of writes the store holds back before it hands them to
+    /// [`BlockDevice::write_many`]: what one request of the device holds.
+    fn batch_bytes(&self) -> usize {
+        BATCH_BYTES
+    }
     /// The device's driver is gone and may be replaced (`docs/restart-w2.md`):
     /// a failure of the pool that follows is not the pool's own, and the
     /// service waits for a new device instead of opening the pool again on this
@@ -85,6 +118,15 @@ impl<D: BlockDevice + ?Sized> BlockDevice for &mut D {
     }
     fn flush(&mut self) -> Result<(), DeviceError> {
         (**self).flush()
+    }
+    fn write_many(&mut self, extents: &[(u64, &[u8])], fua: bool) -> Result<(), DeviceError> {
+        (**self).write_many(extents, fua)
+    }
+    fn read_many(&mut self, extents: &mut [(u64, &mut [u8])]) -> Result<(), DeviceError> {
+        (**self).read_many(extents)
+    }
+    fn batch_bytes(&self) -> usize {
+        (**self).batch_bytes()
     }
     fn lost(&self) -> bool {
         (**self).lost()
@@ -260,6 +302,47 @@ pub struct FaultDevice {
     /// Reads to fail, one each, after which reads succeed again. Unlike
     /// `fail_reads_after`, the device recovers.
     pub fail_reads: u64,
+    /// In which order the extents of a `write_many` reach the log.
+    pub batch_order: BatchOrder,
+    /// `write_many` calls, and the extents they carried.
+    pub batches: (u64, u64),
+}
+
+/// The order a batch's extents complete in, which a device is free to choose
+/// (`BlockDevice::write_many`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BatchOrder {
+    /// As given.
+    InOrder,
+    /// Last first.
+    Reversed,
+    /// Starting at the extent this many places along, wrapping.
+    Rotated(usize),
+    /// By this seed.
+    Shuffled(u64),
+}
+
+impl BatchOrder {
+    /// The indices `0..n` in this order.
+    pub fn of(self, n: usize) -> Vec<usize> {
+        let mut order: Vec<usize> = (0..n).collect();
+        match self {
+            BatchOrder::InOrder => {}
+            BatchOrder::Reversed => order.reverse(),
+            BatchOrder::Rotated(by) => {
+                if n > 0 {
+                    order.rotate_left(by % n);
+                }
+            }
+            BatchOrder::Shuffled(seed) => {
+                let mut state = seed;
+                for i in (1..n).rev() {
+                    order.swap(i, (noise(&mut state) % (i as u64 + 1)) as usize);
+                }
+            }
+        }
+        order
+    }
 }
 
 impl FaultDevice {
@@ -283,7 +366,15 @@ impl FaultDevice {
             fail_flushes_after: None,
             fail_reads_after: None,
             fail_reads: 0,
+            batch_order: BatchOrder::InOrder,
+            batches: (0, 0),
         }
+    }
+
+    /// The same device, completing each batch's extents in `order`.
+    pub fn with_batch_order(mut self, order: BatchOrder) -> Self {
+        self.batch_order = order;
+        self
     }
 
     /// The same device, with or without `FUA`.
@@ -361,6 +452,18 @@ impl BlockDevice for FaultDevice {
             data: data.to_vec(),
             fua: fua && self.info.fua,
         });
+        Ok(())
+    }
+
+    fn write_many(&mut self, extents: &[(u64, &[u8])], fua: bool) -> Result<(), DeviceError> {
+        self.batches.0 += 1;
+        self.batches.1 += extents.len() as u64;
+        // Each extent is a write of its own to the log, in the order the device
+        // chose; a failure part of the way leaves the ones before it.
+        for at in self.batch_order.of(extents.len()) {
+            let (block, data) = extents[at];
+            self.write(block, data, fua)?;
+        }
         Ok(())
     }
 
