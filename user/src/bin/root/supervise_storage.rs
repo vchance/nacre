@@ -166,17 +166,24 @@ pub fn start_driver(
             Err(why) => println!("root: WRONG, the boot options: {why}"),
         }
     }
+    let mut arm = None;
     if trace && instance == 0 && mode == driver::SERVE && function.is_some() && driver::stuck_at(argument) != 0 {
-        if let Ok(arm) = create_notification(BUDGET) {
-            if let Ok(signal) = derive(arm, SIGNAL, 1) {
+        if let Ok(made) = create_notification(BUDGET) {
+            if let Ok(signal) = derive(made, SIGNAL, 1) {
                 DRIVER_ARM.store(signal, core::sync::atomic::Ordering::Relaxed);
-                gives[count] = give(arm, DRIVER_ARM_SLOT, WAIT, 0);
+                gives[count] = give(made, DRIVER_ARM_SLOT, WAIT, 0);
                 count += 1;
             }
+            arm = Some(made);
         }
     }
-    let (domain, budget) =
-        start_on_kept(boot, name, argument, &gives[..count], PAGES, DEEP_STACK_PAGES, &mut |_| {})?;
+    let started = start_on_kept(boot, name, argument, &gives[..count], PAGES, DEEP_STACK_PAGES, &mut |_| {});
+    // The root task keeps one slot for it (the signalling capability), not two:
+    // it has few.
+    if let Some(made) = arm {
+        let _ = delete(made);
+    }
+    let (domain, budget) = started?;
     Some(Driver { domain, budget, instance })
 }
 
@@ -571,6 +578,9 @@ fn supervise(st: &mut State<'_>, grants: u64) -> Result<(), &'static str> {
             let arm = DRIVER_ARM.load(core::sync::atomic::Ordering::Relaxed);
             if arm != 0 && user::signal(arm).is_ok() {
                 println!("root: the driver's end is armed");
+            }
+            if arm != 0 {
+                let _ = delete(arm);
             }
         }
         if bits & ev::KILL != 0 && !stuck_run {

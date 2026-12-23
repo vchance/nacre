@@ -59,14 +59,11 @@ pub const OPEN_SLOTS: usize = 3;
 /// Slots kept beyond that: the heap may take one when it grows.
 pub const SLOT_MARGIN: usize = 2;
 
-/// How many reply objects (besides the one a call is received with) the
-/// program makes, given `free` slots (counted after everything else is
-/// made, the heap's among it): what is left after `SESSIONS` tokens,
-/// [`OPEN_SLOTS`] and [`SLOT_MARGIN`], at most [`REPLY_OBJECTS`] - 1. Zero
-/// means commits are not grouped.
-pub fn spare_objects(free: usize) -> usize {
-    free.saturating_sub(SESSIONS + OPEN_SLOTS + SLOT_MARGIN).min(REPLY_OBJECTS - 1)
-}
+/// A new reply object is made only while more than this many slots are free.
+pub const MAKE_ABOVE: usize = OPEN_SLOTS + SLOT_MARGIN;
+/// Idle reply objects are given up, to make room for an `OPEN` or the next
+/// receive, while fewer than this many slots are free.
+pub const SHRINK_BELOW: usize = OPEN_SLOTS;
 
 /// Whether `free` slots (after the reply objects are made) leave what a full
 /// set of sessions needs: the program refuses to start otherwise, rather than
@@ -140,12 +137,46 @@ pub struct Flushed {
 #[derive(Debug, Default)]
 pub struct Replies {
     idle: alloc::vec::Vec<u64>,
+    /// How many exist, idle or bound to a call.
+    made: usize,
 }
 
 impl Replies {
     /// A pool of the objects `idle`.
     pub fn new(idle: alloc::vec::Vec<u64>) -> Self {
-        Self { idle }
+        Self { made: idle.len(), idle }
+    }
+
+    /// Whether another object may be made with `free` capability slots: not
+    /// past [`REPLY_OBJECTS`] - 1, and only while the slots keep what a full
+    /// set of sessions needs ([`MAKE_ABOVE`]).
+    #[must_use]
+    pub fn may_make(&self, free: usize) -> bool {
+        self.made < REPLY_OBJECTS - 1 && free > MAKE_ABOVE
+    }
+
+    /// Whether [`Self::take`] would give an object, one being made if need be.
+    #[must_use]
+    pub fn can_take(&self, free: usize) -> bool {
+        !self.idle.is_empty() || self.may_make(free)
+    }
+
+    /// A newly made object, idle.
+    pub fn add(&mut self, object: u64) {
+        self.made += 1;
+        self.idle.push(object);
+    }
+
+    /// An idle object to give up (its slot is needed): `None` if every one is bound.
+    pub fn give_up(&mut self) -> Option<u64> {
+        let object = self.idle.pop()?;
+        self.made -= 1;
+        Some(object)
+    }
+
+    /// An object that was bound is gone (deleted, not given back).
+    pub fn forget(&mut self) {
+        self.made = self.made.saturating_sub(1);
     }
 
     /// An object to receive the next call with; `None` when every one is

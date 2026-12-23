@@ -18,14 +18,13 @@ extern crate alloc;
 
 use alloc::format;
 use alloc::vec;
-use alloc::vec::Vec;
 
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use nacre_files::attach::{self, Attachment, Caller, Verdict};
 use nacre_files::open::{self, Opened};
 use nacre_files::proto::{self, BUFFER, SESSIONS, kind, mark, op, status};
-use nacre_files::service::group::{self, REPLY_OBJECTS, Replies, Submitted};
+use nacre_files::service::group::{self, Replies, Submitted};
 use nacre_files::service::{Clock, Config, Interrupted, Service};
 use nacre_fs::device::{BLOCK, BlockDevice, DeviceError, DeviceInfo};
 use nacre_fs::{FormatOptions, Fs, Retention, Stamp, WallClock};
@@ -798,13 +797,26 @@ impl<D: BlockDevice + Clone> Server<D> {
         if !needed {
             return None;
         }
-        self.replies.take().or_else(|| if UNGROUPED.load(Ordering::Relaxed) { create_reply(BUDGET).ok() } else { None })
+        if self.replies.exhausted() && self.replies.may_make(slots::free()) {
+            // Made when wanted, while the slots keep what a full set of
+            // sessions needs (`group::MAKE_ABOVE`).
+            if let Ok(made) = create_reply(BUDGET) {
+                self.replies.add(made);
+            }
+        }
+        self.replies.take()
     }
 
-    /// A reply object answered: back to the pool, or, with no pool, deleted.
+    /// Whether a call can be kept now: an object is idle or may be made.
+    fn can_keep(&self) -> bool {
+        self.replies.can_take(slots::free())
+    }
+
+    /// A reply object answered: idle again; with no grouping, deleted.
     fn release(&mut self, object: u64) {
         if UNGROUPED.load(Ordering::Relaxed) {
             let _ = delete(object);
+            self.replies.forget();
         } else {
             self.replies.give(object);
         }
@@ -986,19 +998,13 @@ fn run_service<D: Rewirable>(
     if !user::heap::reserve(HEAP_BYTES) {
         println!("files: the budget does not pay for a heap of {} KiB in one piece", HEAP_BYTES / 1024);
     }
-    let spare_reply_objects = if UNGROUPED.load(Ordering::Relaxed) { 0 } else { group::spare_objects(slots::free()) };
-    let mut spare_objects = Vec::with_capacity(spare_reply_objects);
-    for _ in 0..spare_reply_objects {
-        spare_objects.push(create_reply(BUDGET)?);
-    }
-    if spare_reply_objects == 0 {
-        UNGROUPED.store(true, Ordering::Relaxed);
-    }
+    // Room for a full set of sessions first: the reply objects of parked calls
+    // are made later, from what is left, and given up when it runs short.
     if !group::slots_fit(slots::free()) {
         println!("files: WRONG, {} free capability slots do not leave room for {SESSIONS} sessions", slots::free());
         return Err(Error::Full);
     }
-    println!("files: {} calls can wait for a checkpoint at once", spare_reply_objects);
+    println!("files: {} slots are free for sessions and the reply objects of calls kept", slots::free());
     // Neither identifier is a secret: the times of this start will do.
     let started = now([0; 16]);
     let mut boot = [0u8; 16];
@@ -1041,7 +1047,7 @@ fn run_service<D: Rewirable>(
         println!("files: WRONG, instance {instance} is past the limit");
         return Err(Error::Invalid);
     };
-    let mut server = Server { service, shared, private: vec![0u8; BUFFER], sleep, boot, disk, replies: Replies::new(spare_objects), drained: 0 };
+    let mut server = Server { service, shared, private: vec![0u8; BUFFER], sleep, boot, disk, replies: Replies::default(), drained: 0 };
     // The device as the pool has it now: the old one is what a rewire is
     // checked against.
     let mut current = device;
@@ -1103,6 +1109,7 @@ fn run_service<D: Rewirable>(
         // With no free slot there is no window for a capability: the call is
         // received without one and an `OPEN` is refused, rather than the
         // service ending (`slots::free` is the library's own count).
+        make_room(&mut server, &mut attachment);
         let accept = u64::from(slots::free() > 0);
         let incoming = match receive(wiring::SERVICE, answer, accept, deadline) {
             Ok(incoming) => incoming,
@@ -1248,9 +1255,9 @@ fn run_service<D: Rewirable>(
         // receive the next call with: if every one is bound, the checkpoint
         // is waited for first (attached here: a detached service parks).
         // (Not grouped: nothing waits, and the pool is empty by design.)
-        if !UNGROUPED.load(Ordering::Relaxed) && server.replies.exhausted() {
+        if !UNGROUPED.load(Ordering::Relaxed) && !server.can_keep() {
             wait_gap_and_flush(&mut server, &mut attachment);
-            if server.replies.exhausted() {
+            if !server.can_keep() {
                 let _ = reply(answer, &Message::new(status::FULL, [0; 4]));
                 continue;
             }
@@ -1259,7 +1266,7 @@ fn run_service<D: Rewirable>(
             Served::Replied => {}
             Served::Held => {
                 // Not answered: the call stays bound to `answer`.
-                let Some(next) = server.replies.take() else { return Err(Error::Invalid) };
+                let Some(next) = server.fresh(true) else { return Err(Error::Invalid) };
                 answer = next;
             }
             Served::Lost => {
@@ -1282,6 +1289,26 @@ fn run_service<D: Rewirable>(
                 }
             }
         }
+    }
+}
+
+/// Slots for the next receive and an `OPEN` (`group::SHRINK_BELOW`): idle
+/// reply objects are given up, and if that is not enough the group's
+/// checkpoint is made, which frees those of the calls it answers.
+fn make_room<D: Rewirable>(server: &mut Server<D>, attachment: &mut Attachment<Waiting>) {
+    for round in 0..2 {
+        while slots::free() < group::SHRINK_BELOW {
+            match server.replies.give_up() {
+                Some(object) => {
+                    let _ = delete(object);
+                }
+                None => break,
+            }
+        }
+        if slots::free() >= group::SHRINK_BELOW || round == 1 || attachment.detached() || server.service.parked() == 0 {
+            return;
+        }
+        flush_and_watch(server, attachment);
     }
 }
 

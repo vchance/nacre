@@ -78,7 +78,7 @@ the service's policy and not a driver wait:
 | `CHECKPOINT_GAP_NS` | 20 ms | At most one checkpoint this often (F-16); the first after an idle period is not held |
 | `CHECKPOINT_EVERY_NS` | 5 s | Changes not yet durable are made so after this long |
 | `DRAIN_MAX` | 8 (`SESSIONS`) | Requests already queued that are taken before a due checkpoint |
-| `REPLY_OBJECTS` | 9 (`SESSIONS` + 1), at most | Reply objects (the program makes as many as the 32-slot table leaves after `SESSIONS` + 3 slots kept free for tokens and an `OPEN`: 4 in the test kernels; none: commits are not grouped), one pool: one to receive with, one for each parked call of either kind (applied and waiting for a checkpoint, or kept while the driver is gone) |
+| `REPLY_OBJECTS` | 9 (`SESSIONS` + 1), at most | Reply objects, one pool: one to receive with, one for each call kept, of either kind (applied and waiting for a checkpoint, or kept while the driver is gone). Made when wanted, only while more than `MAKE_ABOVE` (5) of the 32 capability slots are free, and given up (or the group's checkpoint made) when fewer than `SHRINK_BELOW` (3) are, so that a full set of sessions can always open; the program refuses to start with fewer than `SESSIONS` + 3 free after its heap |
 
 Durable commits that arrive within one gap share one checkpoint
 (`docs/design-storage-perf.md` 4.13). The wait a client sees is therefore up

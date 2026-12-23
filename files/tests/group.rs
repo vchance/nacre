@@ -421,22 +421,34 @@ fn calls_that_are_not_kept_take_no_reply_object() {
     assert!(pool.take_if(true).is_some());
 }
 
-/// How many reply objects the program makes from the free capability slots,
-/// and when it refuses to start.
+/// Reply objects are made while slots are free beyond what a full set of
+/// sessions needs, and given up when the slots run short.
 #[test]
-fn the_pool_is_sized_by_the_free_slots_with_a_margin() {
-    use nacre_files::service::group::{OPEN_SLOTS, REPLY_OBJECTS, SLOT_MARGIN, slots_fit, spare_objects};
+fn the_pool_grows_and_shrinks_with_the_free_slots() {
+    use nacre_files::service::group::{MAKE_ABOVE, OPEN_SLOTS, REPLY_OBJECTS, Replies, SHRINK_BELOW, slots_fit};
     use nacre_files::proto::SESSIONS;
-    let need = SESSIONS + OPEN_SLOTS;
-    assert_eq!(spare_objects(0), 0);
-    assert_eq!(spare_objects(need + SLOT_MARGIN), 0, "nothing is left over: not grouped");
-    assert_eq!(spare_objects(need + SLOT_MARGIN + 1), 1);
-    assert_eq!(spare_objects(1000), REPLY_OBJECTS - 1);
-    // After the objects are made, what is left must still hold the sessions.
-    for free in 0..64 {
-        let made = spare_objects(free);
-        assert!(slots_fit(free - made.min(free)) || free < need, "free {free}: {made} made leave too few");
+    let mut pool = Replies::default();
+    assert!(!pool.can_take(MAKE_ABOVE), "nothing is made at the margin");
+    assert!(pool.can_take(MAKE_ABOVE + 1));
+    let mut n = 0;
+    while pool.may_make(MAKE_ABOVE + 1) {
+        n += 1;
+        pool.add(n);
     }
-    assert!(!slots_fit(need - 1));
-    assert!(slots_fit(need));
+    assert_eq!(n as usize, REPLY_OBJECTS - 1, "never past the most a full set of sessions can park");
+    // All bound: none idle, none may be made, and the pool is exhausted.
+    let mut bound = vec![];
+    while let Some(o) = pool.take() {
+        bound.push(o);
+    }
+    assert!(pool.exhausted() && !pool.can_take(1000));
+    // One answered: it is idle again, and can be given up for a slot.
+    pool.give(bound.pop().unwrap());
+    assert!(pool.can_take(0));
+    assert!(pool.give_up().is_some());
+    assert!(pool.give_up().is_none());
+    pool.forget();
+    assert!(pool.may_make(MAKE_ABOVE + 1), "a deleted object may be made again");
+    assert!(SHRINK_BELOW >= OPEN_SLOTS);
+    assert!(!slots_fit(SESSIONS + OPEN_SLOTS - 1) && slots_fit(SESSIONS + OPEN_SLOTS));
 }
