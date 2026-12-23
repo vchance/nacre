@@ -63,6 +63,23 @@ pub const fn client_badge(instance: u32) -> u64 {
     CLIENT_BADGE | (instance as u64) << 32
 }
 
+/// The badge of the file service's first start, which has the driver's data
+/// path from `store`'s handoff (`docs/design-storage-perf.md` S2): not
+/// [`CLIENT_BADGE`], which `store` and the range client hold, and not any
+/// [`client_badge`] of a supervised instance (those are small numbers).
+pub const FIRST_FILES_BADGE: u64 = client_badge(0x7fff_ffff);
+
+/// The badge of the range client's second session, which it holds beside its
+/// first to show that two sessions at once do not see each other's buffer or
+/// narrowed range. No other client has it.
+pub const PROBE_BADGE: u64 = client_badge(0x7fff_fffe);
+
+/// The badges of the first start's sessions (`store`'s and the range client's,
+/// the file service's first start, the range client's second), which the root
+/// task releases when the range client has ended: none of them lives longer,
+/// and each holds one of the driver's places until released.
+pub const FIRST_START_BADGES: [u64; 3] = [CLIENT_BADGE, FIRST_FILES_BADGE, PROBE_BADGE];
+
 /// Whether a call uses the session's buffer, and so only the client that
 /// opened the session may make it. `INFO`, `RANGE` and the rest name no
 /// buffer: a client reads the disk's size before it opens its session.
@@ -70,14 +87,92 @@ pub const fn uses_session(label: u32) -> bool {
     matches!(label, op::READ | op::WRITE | op::FLUSH | op::DISCARD | op::DERIVE)
 }
 
-/// Whether a call with `badge` may use the session that `opened` (the badge
-/// of the open call; `None` for no session) holds: only its opener's badge
-/// may, a later `OPEN` replaces it, and a call that needs no session is not
-/// bound.
-pub const fn session_allows(opened: Option<u64>, label: u32, badge: u64) -> bool {
-    match opened {
-        Some(owner) if uses_session(label) => owner == badge,
-        _ => true,
+/// The most sessions a driver holds at once: one per client badge, each with
+/// a buffer window of its own (`docs/design-storage-perf.md` 4.2). The file
+/// service, the storage manager and the range client are three; the fourth is
+/// a successor that opens before the root task has released its predecessor.
+pub const MAX_SESSIONS: usize = 4;
+
+/// The distance between two sessions' windows, in the driver's memory and in
+/// the device's DMA space: the most a buffer may be (2 MiB, `MAX_TRANSFER`), so
+/// a window never reaches the next.
+pub const STRIDE: usize = 2 << 20;
+
+/// Where session `place`'s window is, as an offset from the first one's.
+pub const fn window_offset(place: usize) -> usize {
+    place * STRIDE
+}
+
+/// Whether a call with `badge` may end another's session ([`op::RELEASE`]) or
+/// shut the driver down ([`op::SHUTDOWN`]): only the supervisor's.
+pub const fn supervisor_only(badge: u64) -> bool {
+    badge == SHUTDOWN_BADGE
+}
+
+/// Who holds which of the driver's places. A call with a badge uses the place
+/// its badge opened, and no other, so a client of one badge never reaches the
+/// buffer, the device address or the narrowed range of another's. The driver
+/// keeps its per-place resources beside this, indexed by place, and changes
+/// both together.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub struct Sessions {
+    owners: [Option<u64>; MAX_SESSIONS],
+}
+
+/// The session a call with `badge` uses: the one that badge opened, and no
+/// other. A call whose badge opened none has no session (it is answered
+/// `INVALID` for a call that needs one).
+pub fn session_of(owners: &[Option<u64>], badge: u64) -> Option<usize> {
+    owners.iter().position(|owner| *owner == Some(badge))
+}
+
+/// Where an `OPEN` with `badge` puts its session: the badge's own place if it
+/// holds one (it opens again, and replaces it), else the first free place;
+/// `None` when every place is another badge's: answered [`answer::FULL`], no
+/// session touched. A client cannot take a live client's session; the
+/// supervisor releases a dead one's with [`op::RELEASE`].
+pub fn open_place(owners: &[Option<u64>], badge: u64) -> Option<usize> {
+    session_of(owners, badge).or_else(|| owners.iter().position(Option::is_none))
+}
+
+impl Sessions {
+    pub const fn new() -> Self {
+        Self { owners: [None; MAX_SESSIONS] }
+    }
+
+    /// The session a call with `badge` uses.
+    pub fn place_of(&self, badge: u64) -> Option<usize> {
+        session_of(&self.owners, badge)
+    }
+
+    /// Where an `OPEN` with `badge` goes: its own place (replacing its session)
+    /// or the first free one; `None` is [`answer::FULL`], and nothing changes.
+    pub fn place_for_open(&self, badge: u64) -> Option<usize> {
+        open_place(&self.owners, badge)
+    }
+
+    /// `badge` holds `place` from now on. The place must be free.
+    pub fn assign(&mut self, place: usize, badge: u64) {
+        debug_assert!(self.owners[place].is_none());
+        self.owners[place] = Some(badge);
+    }
+
+    /// Ends the session at `place`.
+    pub fn clear(&mut self, place: usize) {
+        self.owners[place] = None;
+    }
+
+    /// [`op::RELEASE`] of `badge`: the place its session held, now free. Only
+    /// the supervisor's badge may ask (`supervisor_only`, checked by the caller).
+    pub fn release(&mut self, badge: u64) -> Option<usize> {
+        let place = self.place_of(badge)?;
+        self.owners[place] = None;
+        Some(place)
+    }
+
+    /// How many sessions are open.
+    pub fn count(&self) -> usize {
+        self.owners.iter().flatten().count()
     }
 }
 
@@ -94,26 +189,6 @@ pub const fn range_allowed(badge: u64) -> bool {
 /// driver down, release a session, or open one.
 pub const fn badge_allows(badge: u64, label: u32) -> bool {
     badge != RANGE_BADGE || label == op::RANGE
-}
-
-/// Whether an `OPEN` with `badge` may take the place of the open session
-/// (`opened`: the badge that opened it, `None` for no session): only the
-/// session's own badge may. Another badge is answered [`answer::FULL`] and
-/// the session stays: a client cannot take a live client's session, and the
-/// supervisor releases a dead one's with [`op::RELEASE`].
-pub const fn open_allowed(opened: Option<u64>, badge: u64) -> bool {
-    match opened {
-        Some(owner) => owner == badge,
-        None => true,
-    }
-}
-
-/// Whether [`op::RELEASE`] of `badge` ends the session that `opened` holds.
-pub const fn release_ends(opened: Option<u64>, badge: u64) -> bool {
-    match opened {
-        Some(owner) => owner == badge,
-        None => false,
-    }
 }
 
 /// What went wrong under a call, for what it retires.
@@ -533,6 +608,14 @@ mod badge_tests {
             }
         }
         assert_ne!(client_badge(u32::MAX), SHUTDOWN_BADGE);
+        assert_ne!(FIRST_FILES_BADGE, CLIENT_BADGE);
+        assert_ne!(FIRST_FILES_BADGE, SHUTDOWN_BADGE);
+        assert_ne!(FIRST_FILES_BADGE, RANGE_BADGE);
+        assert_ne!(PROBE_BADGE, FIRST_FILES_BADGE);
+        assert_ne!(PROBE_BADGE, CLIENT_BADGE);
+        assert_ne!(PROBE_BADGE, SHUTDOWN_BADGE);
+        assert_ne!(PROBE_BADGE, RANGE_BADGE);
+        assert!((0..1000).all(|i| client_badge(i) != FIRST_FILES_BADGE));
     }
 
     #[test]
@@ -545,16 +628,12 @@ mod badge_tests {
 
     #[test]
     fn only_the_opener_uses_the_session() {
-        let old = client_badge(1);
-        let new = client_badge(2);
-        for label in [op::READ, op::WRITE, op::FLUSH, op::DISCARD, op::DERIVE] {
-            assert!(session_allows(Some(old), label, old));
-            assert!(!session_allows(Some(old), label, new));
-            assert!(session_allows(None, label, new));
-        }
-        for label in [op::INFO, op::OPEN, op::RANGE, op::HANDOFF, op::SHUTDOWN, op::RELEASE] {
-            assert!(session_allows(Some(old), label, new), "{label}");
-        }
+        let (old, new) = (client_badge(1), client_badge(2));
+        let owners = [Some(old), None, None, None];
+        assert_eq!(session_of(&owners, old), Some(0));
+        // Another badge has no session of its own, whatever is open.
+        assert_eq!(session_of(&owners, new), None);
+        assert_eq!(session_of(&[None; MAX_SESSIONS], new), None);
     }
 
     #[test]
@@ -585,19 +664,71 @@ mod badge_tests {
     }
 
     #[test]
-    fn only_the_owner_reopens_and_the_supervisor_releases() {
+    fn a_badge_opens_again_in_its_own_place() {
+        let (a, b) = (client_badge(1), client_badge(2));
+        let owners = [None, Some(a), Some(b), None];
+        assert_eq!(open_place(&owners, a), Some(1));
+        assert_eq!(open_place(&owners, b), Some(2));
+        // A new badge takes the first free place, below the others' too.
+        assert_eq!(open_place(&owners, client_badge(3)), Some(0));
+    }
+
+    #[test]
+    fn at_most_four_sessions_and_a_fifth_badge_is_full() {
+        let mut owners = [None; MAX_SESSIONS];
+        for n in 0..MAX_SESSIONS {
+            let badge = client_badge(n as u32 + 1);
+            let place = open_place(&owners, badge).expect("a free place");
+            assert_eq!(place, n);
+            owners[place] = Some(badge);
+        }
+        // Every place is taken: a fifth badge gets none, and nobody's goes.
+        assert_eq!(open_place(&owners, client_badge(9)), None);
+        // The owners still open again.
+        for n in 0..MAX_SESSIONS {
+            assert_eq!(open_place(&owners, client_badge(n as u32 + 1)), Some(n));
+        }
+    }
+
+    #[test]
+    fn a_release_frees_the_place_for_a_successor() {
         let (old, new) = (client_badge(1), client_badge(2));
-        assert!(open_allowed(None, new));
-        assert!(open_allowed(Some(old), old));
-        assert!(!open_allowed(Some(old), new));
-        // A release names the owner's badge, and nobody else's.
-        assert!(release_ends(Some(old), old));
-        assert!(!release_ends(Some(old), new));
-        assert!(!release_ends(None, old));
-        // After the release the successor opens.
-        let after = if release_ends(Some(old), old) { None } else { Some(old) };
-        assert!(open_allowed(after, new));
+        let mut owners = [Some(client_badge(7)), Some(old), Some(client_badge(8)), Some(client_badge(9))];
+        // Full: the successor waits.
+        assert_eq!(open_place(&owners, new), None);
+        // The release names the dead owner's badge, and nobody else's.
+        assert_eq!(session_of(&owners, new), None);
+        let at = session_of(&owners, old).expect("the dead one's session");
+        owners[at] = None;
+        assert_eq!(open_place(&owners, new), Some(at));
+        // The others' sessions stand.
+        assert_eq!(session_of(&owners, client_badge(7)), Some(0));
         assert_eq!(op::RELEASE, 11);
+    }
+
+    #[test]
+    fn two_sessions_keep_their_own_ranges_apart() {
+        // Each session's call is admitted against its own limits: a block that
+        // one range covers is refused in the other's.
+        let base = Limits {
+            logical: 512,
+            blocks: 1 << 20,
+            window: 4096,
+            writes_refused: false,
+            flush: true,
+            open: true,
+            gone: false,
+            range_start: 0,
+            range_blocks: 100,
+            range_write: true,
+        };
+        let a = base;
+        let b = Limits { range_blocks: 50, range_write: false, ..base };
+        assert!(admit(&a, op::READ, [99, 1, 0, 0]).is_ok());
+        assert!(admit(&b, op::READ, [49, 1, 0, 0]).is_ok());
+        assert_eq!(admit(&b, op::READ, [50, 1, 0, 0]), Err(Status::Invalid));
+        assert_eq!(admit(&b, op::WRITE, [0, 1, 0, 0]), Err(Status::ReadOnly));
+        assert!(admit(&a, op::WRITE, [0, 1, 0, 0]).is_ok());
     }
 }
 
@@ -631,5 +762,160 @@ mod wait_order_tests {
         assert!(DRIVER_CALL_WAIT_NS > NVME_FLUSH_PATIENCE_NS + NVME_SHUTDOWN_PATIENCE_NS);
         // esp calls store, as files does.
         assert!(ESP_CALL_WAIT_NS > DRIVER_CALL_WAIT_NS);
+    }
+}
+
+#[cfg(test)]
+mod table_tests {
+    use super::*;
+    use proptest::prelude::*;
+
+    #[derive(Clone, Debug)]
+    enum Step {
+        Open(u8),
+        Release(u8),
+        /// A client's own `RELEASE`, which is refused.
+        ReleaseBy(u8, u8),
+        Read(u8),
+    }
+
+    fn badge(n: u8) -> u64 {
+        client_badge(u32::from(n) + 1)
+    }
+
+    fn step() -> impl Strategy<Value = Step> {
+        prop_oneof![
+            (0u8..7).prop_map(Step::Open),
+            (0u8..7).prop_map(Step::Release),
+            (0u8..7, 0u8..7).prop_map(|(a, b)| Step::ReleaseBy(a, b)),
+            (0u8..7).prop_map(Step::Read),
+        ]
+    }
+
+    proptest! {
+        /// Over any sequence of opens, releases and calls: at most four places;
+        /// a badge's calls go to its own place's window and range and nobody
+        /// else's; a fifth badge is full and nothing moves; a release names one
+        /// badge and ends that one; a client cannot release.
+        #[test]
+        fn no_badge_reaches_another_session(steps in proptest::collection::vec(step(), 0..200)) {
+            let mut table = Sessions::new();
+            // The model: the badge each place was given, and the window offset
+            // each live session was told.
+            let mut told: [Option<(u64, usize)>; MAX_SESSIONS] = [None; MAX_SESSIONS];
+            for step in steps {
+                match step {
+                    Step::Open(n) => {
+                        let before = table;
+                        match table.place_for_open(badge(n)) {
+                            None => {
+                                prop_assert_eq!(before.count(), MAX_SESSIONS);
+                                prop_assert!(before.place_of(badge(n)).is_none());
+                                prop_assert_eq!(table, before, "a refused open changed a session");
+                            }
+                            Some(place) => {
+                                // The old session of the same badge goes first.
+                                if table.place_of(badge(n)) == Some(place) {
+                                    table.clear(place);
+                                }
+                                prop_assert!(place < MAX_SESSIONS);
+                                table.assign(place, badge(n));
+                                // The others are untouched.
+                                for other in 0..MAX_SESSIONS {
+                                    if other != place {
+                                        prop_assert_eq!(table.owners[other], before.owners[other]);
+                                    }
+                                }
+                                told[place] = Some((badge(n), window_offset(place)));
+                            }
+                        }
+                    }
+                    Step::Release(n) => {
+                        let at = table.release(badge(n));
+                        if let Some(place) = at {
+                            told[place] = None;
+                        }
+                    }
+                    Step::ReleaseBy(who, n) => {
+                        // Not the supervisor's badge: refused, nothing ends.
+                        prop_assert!(!supervisor_only(badge(who)));
+                        let _ = n;
+                    }
+                    Step::Read(n) => {
+                        // The call lands in its own badge's window only.
+                        if let Some(place) = table.place_of(badge(n)) {
+                            let (owner, offset) = told[place].expect("a live place has a window");
+                            prop_assert_eq!(owner, badge(n));
+                            prop_assert_eq!(offset, window_offset(place));
+                            for (other, t) in told.iter().enumerate() {
+                                if let Some((o, off)) = t && other != place {
+                                    prop_assert_ne!(*o, badge(n));
+                                    prop_assert_ne!(*off, offset);
+                                    // Windows do not overlap.
+                                    prop_assert!(off.abs_diff(offset) >= STRIDE);
+                                }
+                            }
+                        }
+                    }
+                }
+                prop_assert!(table.count() <= MAX_SESSIONS);
+                // Every live place has exactly one badge, and no badge two.
+                for a in 0..MAX_SESSIONS {
+                    prop_assert_eq!(table.place_of(told[a].map_or(0, |t| t.0)).is_some(), told[a].is_some());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_reopen_lands_in_a_free_place_with_its_own_window() {
+        let mut table = Sessions::new();
+        for n in 0..3 {
+            let place = table.place_for_open(badge(n)).unwrap();
+            table.assign(place, badge(n));
+        }
+        // The first badge opens again: its own place, closed first.
+        let again = table.place_for_open(badge(0)).unwrap();
+        assert_eq!(again, 0);
+        table.clear(again);
+        // Release of the second frees place 1; a successor takes it, and its
+        // window is place 1's, not the dead one's neighbours'.
+        assert_eq!(table.release(badge(1)), Some(1));
+        table.assign(again, badge(0));
+        let successor = table.place_for_open(badge(9)).unwrap();
+        assert_eq!(successor, 1);
+        table.assign(successor, badge(9));
+        assert_eq!(window_offset(successor), STRIDE);
+        assert_ne!(window_offset(successor), window_offset(2));
+    }
+
+    #[test]
+    fn only_the_supervisor_shuts_down_or_releases_with_several_sessions_open() {
+        let mut table = Sessions::new();
+        for n in 0..MAX_SESSIONS as u8 {
+            let place = table.place_for_open(badge(n)).unwrap();
+            table.assign(place, badge(n));
+        }
+        // A client's RELEASE or SHUTDOWN is refused by the badge check, and the
+        // table is as it was.
+        let before = table;
+        for n in 0..MAX_SESSIONS as u8 {
+            assert!(!supervisor_only(badge(n)));
+        }
+        assert!(!supervisor_only(RANGE_BADGE));
+        assert!(!supervisor_only(FIRST_FILES_BADGE));
+        assert_eq!(table, before);
+        // The supervisor's release ends one badge's session; the rest stay,
+        // and releasing it again, or an unknown badge, changes nothing.
+        assert!(supervisor_only(SHUTDOWN_BADGE));
+        assert_eq!(table.release(badge(2)), Some(2));
+        assert_eq!(table.release(badge(2)), None);
+        assert_eq!(table.release(badge(77)), None);
+        assert_eq!(table.count(), MAX_SESSIONS - 1);
+        for n in [0u8, 1, 3] {
+            assert!(table.place_of(badge(n)).is_some());
+        }
+        // A shutdown ends the loop and no session's place is given to another.
+        assert_eq!(table.place_for_open(badge(9)), Some(2));
     }
 }

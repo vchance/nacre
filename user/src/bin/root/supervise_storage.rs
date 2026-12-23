@@ -258,7 +258,7 @@ fn supervisor_call(driver_ep: u64, label: u32, words: [u64; 4]) -> bool {
 /// Ends the driver's session of the client `badge` if it holds one, so that
 /// the successor may open its own. The driver finishes any request of the dead
 /// client first: it serves one at a time.
-fn release_session(driver_ep: u64, badge: u64) -> bool {
+pub fn release_session(driver_ep: u64, badge: u64) -> bool {
     supervisor_call(driver_ep, op::RELEASE, [badge, 0, 0, 0])
 }
 
@@ -462,11 +462,15 @@ fn supervise(st: &mut State<'_>, grants: u64) -> Result<(), &'static str> {
     use user::files::wiring;
     let (boot, events, files_ep, driver_ep) = (st.boot, st.events, st.files_ep, st.driver_ep);
     // The first start's range client (`bound`) and the storage manager held the
-    // driver's session under the badge every client held then. The file service
-    // is a client of its own badge: the old session is let go.
-    if !release_session(driver_ep, nacre_blk::CLIENT_BADGE) {
-        println!("root: the driver did not release the first start's session; it is tried again before each start");
-        st.pending.push(nacre_blk::CLIENT_BADGE);
+    // driver's session under the badge every client held then, the first start of
+    // the file service under its own and `bound` a second under another. Root
+    // released them when `bound` ended; whatever it could not is let go again
+    // here. The file service's instances are clients of their own badges.
+    for badge in nacre_blk::FIRST_START_BADGES {
+        if !release_session(driver_ep, badge) {
+            println!("root: the driver did not release the first start's session; it is tried again before each start");
+            st.pending.push(badge);
+        }
     }
     let info = user::range_info(st.range).map_err(|_| "could not look at the partition's range")?;
     st.extent = Extent { start: info.start, blocks: info.blocks, write: info.write };

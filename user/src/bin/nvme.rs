@@ -598,18 +598,18 @@ fn outcome(result: Result<(), Error>) -> Outcome {
 }
 
 impl Device for Disk {
-    fn read(&mut self, block: u64, bytes: u32) -> Outcome {
+    fn read(&mut self, iova: u64, block: u64, bytes: u32) -> Outcome {
         debug_assert!(u64::from(bytes) % self.block == 0);
-        outcome(self.controller.read(block, u64::from(bytes), CLIENT_IOVA))
+        outcome(self.controller.read(block, u64::from(bytes), iova))
     }
 
     #[cfg(feature = "nvme-write")]
-    fn write(&mut self, block: u64, bytes: u32) -> Outcome {
-        outcome(self.controller.write(block, u64::from(bytes), CLIENT_IOVA))
+    fn write(&mut self, iova: u64, block: u64, bytes: u32) -> Outcome {
+        outcome(self.controller.write(block, u64::from(bytes), iova))
     }
 
     #[cfg(not(feature = "nvme-write"))]
-    fn write(&mut self, _block: u64, _bytes: u32) -> Outcome {
+    fn write(&mut self, _iova: u64, _block: u64, _bytes: u32) -> Outcome {
         Outcome::ReadOnly
     }
 

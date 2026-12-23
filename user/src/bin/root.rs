@@ -1072,11 +1072,19 @@ fn virtio_steps(boot: &Boot, asked: &mut Option<u64>) -> Result<(), &'static str
         Some(esp.ok_or("the EFI updater did not start")?)
     };
     let grants = derive(files_ep, SEND | GRANT, 0).map_err(|_| "no capability for grants")?;
+    // The file service's data goes to the driver, over the partition's kernel
+    // range, in a session of its own badge; the storage manager is its source
+    // of the partition's facts and of that range, and is on no data path
+    // (`docs/design-storage-perf.md` S2).
+    let first_driver = derive(driver_ep, SEND | GRANT, nacre_blk::FIRST_FILES_BADGE)
+        .map_err(|_| "could not badge the driver for the file service's first start")?;
     let service = [
         give(files_ep, wiring::SERVICE, ALL, 0),
-        give(data_cap, 2, SEND | GRANT, 0),
+        give(first_driver, 2, SEND | GRANT, 0),
+        give(data_cap, 3, SEND, 0),
     ];
     let files = start_files(boot, wiring::ROLE_DISK_SERVICE as u64, &service).ok_or("the file service did not start")?;
+    delete(first_driver).map_err(|_| "could not release the file service's first capability")?;
     // The `storage-bench` kernel's marker: the client on the data partition
     // is the bench, not the boot counter (`docs/storage-bench.md`).
     let bench = !boot.image("sbench").is_empty();
@@ -1117,25 +1125,41 @@ fn virtio_steps(boot: &Boot, asked: &mut Option<u64>) -> Result<(), &'static str
     let go = create_notification(BUDGET).map_err(|_| "could not make a notification")?;
     let bound_cap = derive(client_ep, SEND | GRANT, 1).map_err(|_| "could not badge the EFI partition")?;
     let bound_driver = derive(driver_ep, SEND | GRANT, nacre_blk::CLIENT_BADGE).map_err(|_| "could not badge the driver for the range client")?;
+    // A second session for it, beside the first, and the data partition's
+    // storage endpoint for a second range (`bound` shows that two sessions at
+    // once do not see each other's buffer or range).
+    let bound_second = derive(driver_ep, SEND | GRANT, nacre_blk::PROBE_BADGE).map_err(|_| "could not badge the driver for the range client's second session")?;
     let bound = start(
         boot,
         "bound",
-        u64::from(nvme),
+        u64::from(nvme) | u64::from(range.is_some()) << 1,
         &[
             give(bound_cap, 0, SEND | GRANT, 0),
             give(bound_driver, 1, SEND | GRANT, 0),
             give(ready, 2, SIGNAL, 0),
             give(go, 3, WAIT, 0),
+            give(bound_second, 4, SEND | GRANT, 0),
+            give(data_cap, 5, SEND, 0),
         ],
         PAGES,
     )
     .ok_or("the range client did not start")?;
     delete(bound_driver).map_err(|_| "could not release the range client's capability")?;
+    delete(bound_second).map_err(|_| "could not release the range client's second capability")?;
     let give_up = clock().saturating_add(VIRTIO_PATIENCE);
     wait_until(ready, 0, give_up).map_err(|_| "the range client did not take its range")?;
     domain_end(store).map_err(|_| "storage manager did not end")?;
     signal(go).map_err(|_| "could not release the range client")?;
     wait_ended(bound, "the range client did not end")?;
+    // Its sessions, the file service's first and the storage manager's go with
+    // their programs: each would hold one of the driver's four places (and a
+    // dead client's buffer) for the driver's life. The supervisor retries what
+    // fails here.
+    for badge in nacre_blk::FIRST_START_BADGES {
+        if !(0..2).any(|_| supervise_storage::release_session(driver_ep, badge)) {
+            println!("root: the driver did not release a first-start session; it is tried again before the next start");
+        }
+    }
     // What the first start and its helpers left is not needed again. This
     // program has few slots, and a supervised service keeps several.
     for held in [store, bound, bound_cap, ready, go, client_ep, data_cap] {

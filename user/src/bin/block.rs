@@ -340,11 +340,11 @@ struct Virtio {
 }
 
 impl Virtio {
-    fn run(&mut self, kind: u32, block: u64, bytes: u32, device_writes: bool) -> Outcome {
+    fn run(&mut self, iova: u64, kind: u32, block: u64, bytes: u32, device_writes: bool) -> Outcome {
         let Some(sector) = sector_of(block, self.logical) else {
             return Outcome::Invalid;
         };
-        let data = if bytes == 0 { None } else { Some((CLIENT_IOVA, bytes)) };
+        let data = if bytes == 0 { None } else { Some((iova, bytes)) };
         match kick(&mut self.regs, self.notify, self.layout, self.size, &mut self.posted, kind, sector, data, device_writes) {
             Ok(S_OK) => Outcome::Ok,
             Ok(S_IOERR) => Outcome::Medium,
@@ -356,16 +356,16 @@ impl Virtio {
 }
 
 impl Device for Virtio {
-    fn read(&mut self, block: u64, bytes: u32) -> Outcome {
-        self.run(T_IN, block, bytes, true)
+    fn read(&mut self, iova: u64, block: u64, bytes: u32) -> Outcome {
+        self.run(iova, T_IN, block, bytes, true)
     }
 
-    fn write(&mut self, block: u64, bytes: u32) -> Outcome {
-        self.run(T_OUT, block, bytes, false)
+    fn write(&mut self, iova: u64, block: u64, bytes: u32) -> Outcome {
+        self.run(iova, T_OUT, block, bytes, false)
     }
 
     fn flush(&mut self) -> Outcome {
-        self.run(T_FLUSH, 0, 0, false)
+        self.run(0, T_FLUSH, 0, 0, false)
     }
 }
 
