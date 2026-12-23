@@ -280,3 +280,31 @@ carries it. At its Nth write or flush the driver ends itself as above, root
 acts on no kill of the client's, and the matrix lines `x86-nvme-stuck` and
 `x86-virtio-blk-stuck` require the line, root seeing the end, 0 IOMMU faults,
 the file service rewired (not restarted) and the pool intact.
+
+## Vectored calls (S3, `docs/design-storage-perf.md` section 9)
+
+A `WRITEV` is several writes inside one call, and the driver may be ended at
+any of them. What the rules above need of it:
+
+* **The traces and the stuck count are per extent.** `drv: begin write N` /
+  `drv: done N` surround each extent's write, and `driver-stuck=N` counts
+  extents (and flushes), as it counted single writes. A kill aimed at a request
+  in flight (every 8th traced request, held 40 ms) therefore lands inside a
+  batch: the extents before it are in the drive's cache, the one in flight and the
+  rest of the batch are unknown, and nothing has been answered. The engine's rule
+  is the one it already had: everything not covered by a completed `FLUSH` is
+  unknown (`docs/design-restart.md` 5.4), and the pool is reopened in place on
+  the new driver, flushed first, and a durable commit is answered by head versus
+  `commit_target` (`docs/restart-w2.md`). An interrupted batch is never answered
+  `OK` and is never sent again: the client's `write_many` returns the error, the
+  checkpoint fails, and the queue of that checkpoint is discarded.
+* **Reset before attach** is untouched: no batch is posted before the device is
+  reset and the DMA space attached; a new instance answers an old client's
+  `WRITEV` `INVALID` (no session), which the file service reads as the loss of the
+  instance (`nacre_blk::instance_lost`).
+* **A batch holds the buffer.** A batch is one call: the client's buffer is not
+  reused until the answer or the driver's end, as for a `WRITE`. The batch's own
+  budget (`VECTOR_BUDGET_NS`, `docs/storage-waits.md`) keeps the driver's time
+  under the client's wait.
+* **Sessions and `RELEASE`** are as before: the driver serves one call at a time,
+  so a `RELEASE` never meets a batch in flight.

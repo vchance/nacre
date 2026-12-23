@@ -16,7 +16,11 @@ hardware.
 instead of the boot counter. The matrix lines `x86-virtio-blk-bench` and
 `x86-nvme-bench` boot it once on a blank disk and print their figures as a note,
 labelled EMULATION. They fail on a missing or non-sane field (absent, zero,
-out of order) and **never on speed**.
+out of order) and **never on speed**. With S3 (vectored calls,
+`docs/design-storage-perf.md` section 9) they also fail if the durable-commit window
+shows more than four driver calls a checkpoint (two batched writes, two flushes), which is a
+count, not a speed; the line `files: timing: window: ... writes N` now counts one
+`WRITEV` as one write (its blocks are all of the batch's).
 
 On the owner's laptop it is a write stick, so it is built only for the owner's
 window and run by the owner: `scripts/laptop-stick.py --nvme-bench

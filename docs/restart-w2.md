@@ -131,6 +131,21 @@ every device call, with and without the write applied): `OK` only when the
 transaction is in the pool **after a power cut**; the sweep sees OK, ABORTED,
 and a loss between the space checkpoint and the commit's own.
 
+**A batch is one request** (S3, `docs/design-storage-perf.md` section 9). A
+checkpoint's node and chunk writes go to the driver as one `WRITEV` (or several),
+the roots as another, with a `FLUSH` between and after. A loss in the middle of
+one leaves any subset of its extents in the drive's cache (the driver posts them
+in order today and may post them together after S4; the engine cannot tell), and
+the call fails: `write_many` returns the error, the checkpoint fails, the pool is
+failed and, after the loss, opened again in place. The table above is unchanged:
+`COMMIT DURABLE` is `OK` only if the head is exactly the commit's target and the
+pool was read from a flushed device, so extents that did not land can never make
+an `OK`, and nothing is sent again (a lost call's batch is not retried; the
+queued writes of the failed checkpoint are discarded with it). Host test
+`a_loss_in_the_middle_of_a_batch_leaves_any_subset_and_is_never_an_ok_for_what_did_not_land`
+sweeps the loss over every device call of a durable commit with fifteen subsets
+of the lost batch landed.
+
 **A read-only new device is not flushed** (the driver refuses `FLUSH` on a range
 with no write right). The reopened pool is then read from what the drive holds,
 cache included: a root record the old driver left in the cache is read, and a
