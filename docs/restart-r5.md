@@ -192,3 +192,35 @@ of 3 kills are in flight, the last one is not. The extra-seed retries are gone,
 so the line costs its four boots and no more. The file-service kill target is
 unchanged (it keeps the seeded delay). `x86-nvme-restart` uses the same
 driver code and the same check.
+
+## A driver that ends itself
+
+A driver whose device does not stop when told to (NVMe: `CC.EN` = 0 and
+`CSTS.RDY` does not drop within `CAP.TO`, at most 3 s; virtio-blk: a reset
+that does not read status 0 within 1 s) may still master memory the session's
+DMA window maps. It does not answer: it **ends itself** (`nvme: the controller
+did not stop when told to; ending so that bus mastering is turned off`,
+`block: the device did not stop ...`), and root sees a driver end like any
+other (`root: the storage driver (instance N) ended`): the pair is rewired
+or restarted, the dead budget reaped with the function detached.
+
+Ordering. `exit` ends the program's domain; the kernel deletes its endpoint and
+reply capabilities at once (a waiting client's call fails then) but frees the
+DMA space and its windows in a later step (`end_domain`, `free_domain_step`),
+so a client could be told before bus mastering is off. The driver therefore
+**deletes its DMA space capability first** (`user::delete`): the last
+capability's end runs `empty_step`, which unmaps the windows and detaches the
+function with bus mastering cleared first (item 2 above), and only then
+`exit`. I did not change the kernel's order; if `delete` of the space
+is not synchronous in that way on hardware, the kernel would have to
+clear bus mastering before it deletes a dying domain's capabilities. Not
+shown: the delay between the two on real hardware.
+
+Test: the test kernels' options image takes `driver-stuck=N`
+(`nacre_supervise::kills::parse_driver_stuck`); root gives the first driver the
+request number in its argument (`nacre_blk::driver::with_stuck`) and the driver
+reads it only if it is also traced (the options image), so no stick build
+carries it. At its Nth write or flush the driver ends itself as above, root
+acts on no kill of the client's, and the matrix lines `x86-nvme-stuck` and
+`x86-virtio-blk-stuck` require the line, root seeing the end, 0 IOMMU faults,
+the file service rewired (not restarted) and the pool intact.

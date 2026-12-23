@@ -16,10 +16,23 @@ ends a call with `TIMEOUT` is always heard and a failed call ends as an error.
 | NVMe Flush | 30 s | `nvme` controller |
 | NVMe shutdown (`SHST`) | 10 s | `nvme` controller; `shutdown` is a Flush then this: 40 s |
 | NVMe transfer budget | 30 s for all commands one read/write splits into | `nvme` controller |
+| NVMe retire (`NVME_RETIRE_PATIENCE_NS`) | 3 s (or `CAP.TO` if less) | after `CC.EN` = 0, until `CSTS.RDY` = 0; added to every call that ends in a retire |
 | virtio-blk request | 2 s | `block` |
+| virtio-blk retire (`VIRTIO_RETIRE_PATIENCE_NS`) | 1 s | the reset after a request that did not finish, until status 0 |
 | `DRIVER_CALL_WAIT_NS` | 45 s | `store`, `bound` calling a driver |
 | `STORE_CALL_WAIT_NS` | 60 s | `files`, calling `store` or the driver |
 | `ESP_CALL_WAIT_NS` | 60 s | `esp`, calling `store` |
+
+Worst cases of a call that ends in a retire, each under `DRIVER_CALL_WAIT_NS`
+(45 s): Flush 30 + 3 = 33 s; the transfer budget 30 + 3 = 33 s (a command's
+5 s is cut to what is left of the budget); shutdown, a Flush then `SHST` then
+a retire, 30 + 10 + 3 = 43 s (the caller's wait, `DRIVER_CALL_WAIT_NS`, is 2 s
+more); virtio 2 + 1 = 3 s. If the controller does not stop within the retire
+wait the driver ends itself and answers nothing, so no client reuses a
+buffer the controller may still master (the clients' wait is never reached
+by a retire). `clients_outwait_the_driver` (`nacre-nvme`) and
+`a_client_outwaits_what_it_calls` (`nacre-blk`) pin these sums; `STORE_CALL_WAIT_NS`
+(60 s) and `ESP_CALL_WAIT_NS` are above the whole.
 
 Root waits twice `DRIVER_CALL_WAIT_NS` for `store`'s partition discovery: the
 first failed call ends discovery, so one call at its longest plus the time to

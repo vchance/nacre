@@ -678,6 +678,24 @@ pub mod kills {
         Ok(group)
     }
 
+    /// `driver-stuck=N` in the boot options: the first instance of the storage
+    /// driver ends itself, as for a device that will not stop, when it is
+    /// about to post its Nth write or flush (N from 1; 0 or no word: never).
+    /// Test kernels only (the options image exists only there). `Err` for a
+    /// value that is not a number up to 65535.
+    pub fn parse_driver_stuck(text: &[u8]) -> Result<u16, &'static str> {
+        let mut at = 0;
+        for line in text.split(|&b| b == b'\n' || b == b'\r') {
+            let line = line.split(|&b| b == b'#').next().unwrap_or(&[]);
+            for word in line.split(|&b| b == b' ' || b == b'\t' || b == 0) {
+                if let Some(v) = word.strip_prefix(b"driver-stuck=") {
+                    at = number(v).and_then(|n| u16::try_from(n).ok()).ok_or("driver-stuck is not a number up to 65535")?;
+                }
+            }
+        }
+        Ok(at)
+    }
+
     fn number(text: &[u8]) -> Option<u64> {
         if text.is_empty() {
             return None;

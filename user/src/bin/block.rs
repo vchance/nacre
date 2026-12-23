@@ -55,6 +55,8 @@ const CLIENT_IOVA: u64 = 0x2000_0000;
 const PAGE: usize = 4096;
 /// How long a reset may take before the device is not used.
 const RESET_PATIENCE_NS: u64 = 100_000_000;
+/// How long the reset that retires a device with a request in doubt may take.
+const RETIRE_PATIENCE_NS: u64 = nacre_blk::VIRTIO_RETIRE_PATIENCE_NS;
 /// How long one read may take. The note leaves the number to the driver.
 const PATIENCE_NS: u64 = nacre_blk::VIRTIO_PATIENCE_NS;
 // A device may sample the old vector before publishing the used entry.
@@ -82,6 +84,7 @@ fn main(argument: usize) {
         GIVEN.store(1, Relaxed);
     }
     user::blockserve::set_trace(asked.trace);
+    user::blockserve::set_stuck_at(nacre_blk::driver::stuck_at(argument as u64));
     if asked.instance != 0 {
         println!("block: instance {}", asked.instance);
     }
@@ -218,6 +221,7 @@ fn bring(index: usize, address: u32, mark: Mark) -> Result<(), &'static str> {
     zero(QUEUE_AT, PAGE);
     let space = dma_create(BUDGET).map_err(|_| "virtio-blk could not make a DMA space")?;
     dma_attach(space, function).map_err(|_| "virtio-blk could not attach its DMA space")?;
+    SPACE.store(space + 1, Relaxed);
     dma_map(space, memory, QUEUE_IOVA, true).map_err(|_| "virtio-blk could not map its queue for the device")?;
     let queue = Queue {
         desc: QUEUE_IOVA + layout.desc,
@@ -361,12 +365,50 @@ impl Device for Virtio {
     }
 
     fn write(&mut self, iova: u64, block: u64, bytes: u32) -> Outcome {
+        if user::blockserve::stuck_now() {
+            end_stuck();
+        }
         self.run(iova, T_OUT, block, bytes, false)
     }
 
     fn flush(&mut self) -> Outcome {
+        if user::blockserve::stuck_now() {
+            end_stuck();
+        }
         self.run(0, T_FLUSH, 0, 0, false)
     }
+}
+
+/// Retires the device after a request that did not finish: resets it and
+/// waits until it reads status 0 (virtio 1.2, section 2.4.2), so that the
+/// chain it still holds cannot be worked on, and its data cannot be written,
+/// after the call is answered and the client's window reused. `FAILED` alone
+/// stops nothing. If the device does not reset, it may still master memory:
+/// the program ends, the kernel destroys its budget and turns bus mastering
+/// off, and nothing is answered.
+fn retire(regs: &mut Mmio) {
+    let give_up = clock().saturating_add(RETIRE_PATIENCE_NS);
+    if reset_first(regs, || clock() > give_up).is_err() {
+        end_stuck();
+    }
+    fail(regs);
+}
+
+/// The device's DMA space, plus one (zero: none yet).
+static SPACE: AtomicU64 = AtomicU64::new(0);
+
+/// The device did not stop: the program ends, nothing is answered. The
+/// device's DMA space goes first, so bus mastering is off (the last
+/// capability's end detaches the function with it cleared) before `exit`
+/// ends the endpoint and reply capabilities, which is when a waiting client
+/// is told of the failure (`docs/restart-r5.md`).
+fn end_stuck() -> ! {
+    println!("block: the device did not stop when told to; ending so that bus mastering is turned off");
+    let space = SPACE.load(Relaxed);
+    if space != 0 {
+        let _ = user::delete(space - 1);
+    }
+    user::exit()
 }
 
 fn kick(
@@ -396,7 +438,7 @@ fn kick(
     write16(notify, 0);
     let used = QUEUE_AT + layout.device as usize + USED_IDX;
     if !wait_used(regs, used, *posted) {
-        fail(regs);
+        retire(regs);
         return Err(());
     }
     Ok(read8(QUEUE_AT + chain.status_at))

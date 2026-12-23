@@ -29,6 +29,10 @@ const PATIENCE_NS: u64 = nacre_blk::NVME_COMMAND_PATIENCE_NS;
 pub const FLUSH_PATIENCE_NS: u64 = nacre_blk::NVME_FLUSH_PATIENCE_NS;
 /// How long the drive may take to finish a shutdown (`CSTS.SHST`).
 pub const SHUTDOWN_PATIENCE_NS: u64 = nacre_blk::NVME_SHUTDOWN_PATIENCE_NS;
+/// The most a retire waits for `CSTS.RDY` = 0, whatever `CAP.TO` says (it can
+/// say 127 s). Added to the longest of the driver's other waits it stays under
+/// what a client waits for the driver (`nacre_blk::DRIVER_CALL_WAIT_NS`).
+pub const RETIRE_PATIENCE_MAX_NS: u64 = nacre_blk::NVME_RETIRE_PATIENCE_NS;
 /// The largest transfer of the block protocol.
 const MOST: u64 = 2 << 20;
 
@@ -111,6 +115,24 @@ pub enum Error {
     Invalid,
     /// Retired by an earlier error.
     Gone,
+    /// The controller was told to stop (`CC.EN` = 0) and did not report
+    /// `CSTS.RDY` = 0 in time, or its registers read all ones: it may still
+    /// master memory. The caller must end the program, so that the kernel
+    /// turns bus mastering off, before it answers anyone.
+    Stuck,
+}
+
+impl Error {
+    /// `text` as the reason for a failure of a call the program makes itself
+    /// (a partition table read, a label read), or `None` if the error is
+    /// [`Error::Stuck`]: that is never a reason to go on, and the program
+    /// ends itself instead of carrying on without the thing it asked for.
+    pub fn reason(self, text: &'static str) -> Option<&'static str> {
+        match self {
+            Error::Stuck => None,
+            _ => Some(text),
+        }
+    }
 }
 
 /// What `CAP` says.
@@ -422,11 +444,19 @@ impl<H: Hw> Controller<H> {
     }
 
     /// No further command is sent, and the controller is disabled, so that
-    /// one still in flight cannot reach memory a later client is given.
+    /// one still in flight cannot reach memory a later client is given. It
+    /// returns only once the controller reports `CSTS.RDY` = 0 (within
+    /// `CAP.TO`, at most [`RETIRE_PATIENCE_MAX_NS`]), and then it returns `why`.
+    /// If `RDY` does not drop it returns [`Error::Stuck`] instead: the
+    /// controller may still master memory, and the caller ends the program.
     fn retire(&mut self, why: Error) -> Error {
         self.gone = true;
         self.hw.write32(reg::CC, CC_SIZES);
-        why
+        let patience = self.caps.timeout_ns.min(RETIRE_PATIENCE_MAX_NS);
+        match wait_ready(&mut self.hw, false, patience, false) {
+            Ok(()) => why,
+            Err(_) => Error::Stuck,
+        }
     }
 
     /// Splits a request into commands of at most `MDTS`, with the buffer at
@@ -555,6 +585,11 @@ mod tests {
         assert!(nacre_blk::DRIVER_CALL_WAIT_NS > SHUTDOWN_PATIENCE_NS);
         // `shutdown` flushes, then waits for the drive: both in one call.
         assert!(nacre_blk::DRIVER_CALL_WAIT_NS > FLUSH_PATIENCE_NS + SHUTDOWN_PATIENCE_NS);
+        // And every one of them with a retire after it (which waits for RDY = 0).
+        let retire = RETIRE_PATIENCE_MAX_NS;
+        assert!(nacre_blk::DRIVER_CALL_WAIT_NS > FLUSH_PATIENCE_NS + retire);
+        assert!(nacre_blk::DRIVER_CALL_WAIT_NS > nacre_blk::NVME_TRANSFER_BUDGET_NS + PATIENCE_NS + retire);
+        assert!(nacre_blk::DRIVER_CALL_WAIT_NS > FLUSH_PATIENCE_NS + SHUTDOWN_PATIENCE_NS + retire);
         assert!(nacre_blk::STORE_CALL_WAIT_NS > nacre_blk::DRIVER_CALL_WAIT_NS);
     }
 
@@ -624,6 +659,77 @@ mod tests {
         assert_eq!(c.hw().cc & CC_EN, 0);
         assert_eq!(c.read(0, 512, BUFFER), Err(Error::Gone));
         assert_eq!(c.flush(), Err(Error::Gone));
+    }
+
+    #[test]
+    fn a_retire_waits_for_ready_to_drop_before_it_answers() {
+        for slow in [0, 1, 7, 9] {
+            let (mut c, _) = start(Fake::new(), None).unwrap();
+            c.hw().silent = true;
+            c.hw().slow_disable = slow;
+            let from = c.hw().now();
+            // The answer is the cause, never before RDY = 0.
+            assert_eq!(c.read(0, 512, BUFFER), Err(Error::Timeout));
+            assert_eq!(c.hw().csts & RDY, 0, "answered with RDY still 1 (slow {slow})");
+            assert_eq!(c.hw().cc & CC_EN, 0);
+            assert!(c.hw().now() - from < PATIENCE_NS + 2_000_000_000);
+            assert_eq!(c.read(0, 512, BUFFER), Err(Error::Gone));
+        }
+        // A fatal status and a protocol error wait the same way.
+        let (mut c, _) = start(Fake::new(), None).unwrap();
+        c.hw().silent = true;
+        c.hw().csts |= CFS;
+        c.hw().slow_disable = 5;
+        assert_eq!(c.read(0, 512, BUFFER), Err(Error::Fatal));
+        assert_eq!(c.hw().csts & RDY, 0);
+    }
+
+    #[test]
+    fn a_controller_that_does_not_stop_is_stuck_not_retired() {
+        let (mut c, _) = start(Fake::new(), None).unwrap();
+        c.hw().silent = true;
+        c.hw().never_disables = true;
+        let from = c.hw().now();
+        // Neither a timeout nor "retired": the driver must end itself.
+        assert_eq!(c.read(0, 512, BUFFER), Err(Error::Stuck));
+        // It waited for CAP.TO (the fake says 1 s) and not past it by much.
+        let waited = c.hw().now() - from;
+        assert!(waited >= PATIENCE_NS + 1_000_000_000 && waited <= PATIENCE_NS + 3_000_000_000, "{waited}");
+        assert_eq!(c.hw().csts & RDY, RDY);
+        // A flush and a shutdown that go wrong end the same way.
+        let (mut c, _) = start(Fake::new(), None).unwrap();
+        c.hw().silent = true;
+        c.hw().never_disables = true;
+        assert_eq!(c.flush(), Err(Error::Stuck));
+        let (mut c, _) = start(Fake::new(), None).unwrap();
+        c.hw().shutdown_stuck = true;
+        c.hw().never_disables = true;
+        assert_eq!(c.shutdown(), Err(Error::Stuck));
+    }
+
+    #[test]
+    fn shutdown_still_flushes_and_reports_done() {
+        // The normal path never clears EN, so the retire wait is not in it.
+        let (mut c, _) = start(Fake::new(), None).unwrap();
+        c.shutdown().unwrap();
+        assert_eq!(c.hw().shutdowns, 1);
+        assert_eq!(c.hw().io.last().map(|e| e.0), Some(0));
+        assert_eq!(c.read(0, 512, BUFFER), Err(Error::Gone));
+        // A shutdown that the drive does not report is a timeout, answered
+        // after RDY has dropped.
+        let (mut c, _) = start(Fake::new(), None).unwrap();
+        c.hw().shutdown_stuck = true;
+        c.hw().slow_disable = 4;
+        assert_eq!(c.shutdown(), Err(Error::Timeout));
+        assert_eq!(c.hw().csts & RDY, 0);
+    }
+
+    #[test]
+    fn only_stuck_has_no_reason() {
+        assert_eq!(Error::Stuck.reason("x"), None);
+        for why in [Error::Timeout, Error::Fatal, Error::Gone, Error::Invalid, Error::Refused, Error::Status(2), Error::Unusable("u")] {
+            assert_eq!(why.reason("x"), Some("x"));
+        }
     }
 
     #[test]

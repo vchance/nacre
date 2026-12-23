@@ -908,6 +908,25 @@ def nvme_restart_machine(rewire=None, grouped=True):
     return dict(machine, command=command)
 
 
+def stuck_machine(nvme):
+    """`x86-files-rewire` (or `x86-nvme-rewire`) with no kill from the root
+    task: the first storage driver ends itself, at its Nth write or flush after
+    the churn has begun, as it does when its device does not stop
+    (docs/restart-r5.md, "A driver that ends itself"). The option is
+    `driver-stuck=N`, read only from the test kernels' options image. The file
+    service is rewired onto the second instance and the pool must be whole."""
+    name = "x86-nvme-stuck" if nvme else "x86-virtio-blk-stuck"
+    base = nvme_restart_machine("on") if nvme else driver_restart_machine("on")
+    old = os.path.join(OUT, base["name"] + "-stick.img")
+    stick = os.path.join(OUT, name + "-stick.img")
+    command = [a.replace(old, stick) for a in base["command"]]
+    assert command != base["command"]
+    note = "the " + ("NVMe" if nvme else "virtio-blk") + " driver ends itself as if its device did not stop; the file service is rewired"
+    # About 1620 traced writes and flushes come before the churn; the request
+    # asked for is well inside it (the run checks that it was).
+    return dict(base, name=name, command=command, note=note, stuck=1660 if nvme else 1680, kills=1)
+
+
 def nvme_giveup_machine():
     """As `nvme_restart_machine`, with one kill more than the policy allows:
     the NVMe driver is given up on, and the last start is the one that only
@@ -2445,7 +2464,7 @@ def run_restart(machine, name, log, timeout):
     texts, problems, mid = [], [], 0
     driver_mid = 0
     stale = machine["stale"]
-    for i in range(1 if stale else RESTART_SWEEP):
+    for i in range(1 if stale or machine.get("stuck") else RESTART_SWEEP):
         seed = (machine["seed"] + i) & 0xffff_ffff
         text, found = run_restart_once(machine, name, log, timeout, seed)
         texts.append(text)
@@ -2484,14 +2503,16 @@ def run_restart_once(machine, name, log, timeout, seed):
     disk = os.path.join(OUT, name + "-disk.img")
     stick = os.path.join(OUT, machine["name"] + "-stick.img")
     stale = machine["stale"]
-    kills = 1 if stale else machine["kills"]
+    stuck = machine.get("stuck", 0)
+    kills = 1 if stale or stuck else machine["kills"]
     driver = machine.get("driver", False)
     nvme = machine.get("nvme", False)
     rewire = machine.get("rewire")
     options = (f"kill-seed={seed} service-kills={kills}" + (" restart-test=stale" if stale else "")
                + (" kill-target=driver" if driver else "")
                + (f" files-rewire={rewire or 'off'}" if driver else "")
-               + ("" if machine.get("grouped", True) else " files-group=off"))
+               + ("" if machine.get("grouped", True) else " files-group=off")
+               + (f" driver-stuck={stuck}" if stuck else ""))
     kernel = in_nvme_target(X86_KERNEL, "restart") if nvme else in_restart_target(X86_KERNEL)
     make_stick(kernel, stick, options=(options + "\n").encode())
     command = on_disk(machine, disk)
@@ -2510,14 +2531,27 @@ def run_restart_once(machine, name, log, timeout, seed):
         problems.append(f"the service opened the pool {opened} times, wanted {starts}")
     what = "the storage driver" if driver else "the file service"
     ended = text.count(f"root: ended {what}, as the test asked")
-    if ended != kills:
+    if stuck:
+        # The driver ended itself, once; the root task ended nothing.
+        line = ("nvme: the controller did not stop when told to; ending so that bus mastering is turned off" if nvme
+                else "block: the device did not stop when told to; ending so that bus mastering is turned off")
+        if text.count(line) != 1:
+            problems.append(f"the stuck line was printed {text.count(line)} times, wanted 1")
+        if ended != 0:
+            problems.append(f"the root task ended {what} {ended} times, wanted none: the driver ended itself")
+        if "root: the storage driver (instance 0) ended" not in text:
+            problems.append("the root task did not see the driver's end")
+        # The end comes after the churn began (the request asked for was inside it).
+        if text.find(line) < text.find("files: restart churn found") or "files: restart churn found" not in text:
+            problems.append("the driver ended itself before the churn began: the request number is too small")
+    elif ended != kills:
         problems.append(f"the root task ended {what} {ended} times, wanted {kills}")
     if driver:
         problems += check_driver_restarts(text, kills, nvme, stale, rewire)
         # The root task ends the driver when it says a request is in flight
         # (a held one), so these land in the middle of a write or flush by
         # construction; at least one must have, whatever the host's speed.
-        if not stale and driver_kills_mid_request(text) < 1:
+        if not stale and not stuck and driver_kills_mid_request(text) < 1:
             problems.append("no end of the driver landed in the middle of a write or flush")
     if rewire == "on" and not stale:
         problems += check_rewires(text, kills)
@@ -3872,7 +3906,7 @@ def main():
 
     everything = machines()
     shells = [shell_machine(m) for m in everything if m["supported"] and m.get("variants", True)]
-    everything += shells + keyboard_machines(shells) + scale_machines() + [block_machine(), persist_machine(), crash_machine(), restart_machine(), restart_machine(stale=True), driver_restart_machine(), driver_restart_machine("on"), driver_restart_machine("refuse"), driver_restart_machine("on", grouped=False), nvme_restart_machine(), nvme_restart_machine("on"), nvme_restart_machine("refuse"), nvme_restart_machine("on", grouped=False), nvme_giveup_machine()] + nvme_machines() + bench_machines() + [net_machine(), net_machine(service=True), net_machine(service="dhcp"), net_machine(service="tcp"), net_machine(service="restart"), net_machine(service="restart", vnet=True), net_machine(service="restart", vnet=True, rewire=True), net_machine(service="restart", vnet=True, rewire="refuse"), net_machine(service="restart", vnet=True, rewire="race")]
+    everything += shells + keyboard_machines(shells) + scale_machines() + [block_machine(), persist_machine(), crash_machine(), restart_machine(), restart_machine(stale=True), driver_restart_machine(), driver_restart_machine("on"), driver_restart_machine("refuse"), driver_restart_machine("on", grouped=False), nvme_restart_machine(), nvme_restart_machine("on"), nvme_restart_machine("refuse"), nvme_restart_machine("on", grouped=False), nvme_giveup_machine(), stuck_machine(False), stuck_machine(True)] + nvme_machines() + bench_machines() + [net_machine(), net_machine(service=True), net_machine(service="dhcp"), net_machine(service="tcp"), net_machine(service="restart"), net_machine(service="restart", vnet=True), net_machine(service="restart", vnet=True, rewire=True), net_machine(service="restart", vnet=True, rewire="refuse"), net_machine(service="restart", vnet=True, rewire="race")]
     # Apple's hypervisor exists only on a Mac: those machines are macOS-only.
     everything = [m for m in everything if sys.platform == "darwin" or "hvf" not in m["command"]]
     seed = random.randrange(1 << 32) if args.seed is None else args.seed
