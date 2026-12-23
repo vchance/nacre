@@ -451,8 +451,27 @@ not touched. Atomic requests are not delayed any more than before (they
 never were); a request with `DURABLE` inside an open transaction, which
 makes no checkpoint, is no longer held for the gap.
 
-**Measured** under QEMU (TCG, emulation) with the bench; see the S5 results
-below. Host tests: `cargo test -p nacre-files --test group`.
+**Measured** (QEMU, TCG: emulation, host shared with other work, so
+figures move several ms between runs; the laptop was not run).
+
+- *Back-to-back durable commits, one client* (`bench`, 64 commits): median
+  34.4 ms (virtio-blk) and 28.6 ms (NVMe) before; 21.7 and 21.5 ms after, on
+  a quieter host. The runs are not comparable to better than the host's
+  noise, and S5 is not expected to move this figure: under TCG the
+  checkpoint itself takes 16-25 ms (`files: timing: durable requests`),
+  which is longer than the gap, so the gap does not bind. On the laptop it
+  does bind (checkpoint ~2.3 ms), and S5 leaves a serial committer at one
+  commit a gap (point 4 above).
+- *Lone commit after idle* (new bench line, 16 commits each after two idle
+  gaps): median 15.9 ms (virtio-blk), 16.1 ms (NVMe), which is the
+  checkpoint's own time under TCG; the service no longer adds a gap to it
+  (it did not before either: `delay` was already 0 after an idle gap).
+- *Two clients committing together* (the boot client of `x86-virtio-blk-persist`
+  and `-crash` is now two: `/churn` 200 commits and `/churn2` 100, in
+  threads with a session each): the line makes 300 durable commits a
+  boot in 29.1 s against 200 in 29.5 s with one client before. The extra
+  100 commits ride on the first client's checkpoints. Host test: K = 4
+  sessions, one new commit and one checkpoint's flushes, against K.
 
 ## 5. Recommendation and stages
 
