@@ -112,6 +112,8 @@ BLOCK_TARGET = os.path.join(ROOT, "target", "block")
 DISK = os.path.join(OUT, "virtio-disk.img")
 # The durable commits the client makes each boot (`CHURN` in `files`).
 CHURN = 200
+# The second client of the boot (user/src/bin/files.rs CHURN_SECOND).
+CHURN_SECOND = 100
 # The host tool, which checks a pool a boot has written.
 NACRE_FS = os.path.join(ROOT, "target", "debug", "nacre-fs")
 
@@ -2306,8 +2308,8 @@ def check_block(text, boot=1, nvme=False, layout=SMALL, reread=True):
         "files: churn found " + ("none" if boot == 1 else f"{(boot - 1) * CHURN}"),
         f"files: durable {boot * CHURN}",
         # The second client, committing at the same time (group commit).
-        "files: churn2 found " + ("none" if boot == 1 else f"{(boot - 1) * CHURN}"),
-        f"files: durable2 {boot * CHURN}",
+        "files: churn2 found " + ("none" if boot == 1 else f"{(boot - 1) * CHURN_SECOND}"),
+        f"files: durable2 {boot * CHURN_SECOND}",
         "files: a block past the data partition was refused",
         f"files: opened a pool of {size} KiB on the data partition through the driver",
         *([f"files: read boot {boot} back from the data partition"] if reread else []),

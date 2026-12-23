@@ -918,6 +918,10 @@ fn start_second_churn() -> Option<u64> {
 /// has been answered. The second client's file is `/churn2` and its lines say
 /// `durable2` and `churn2`.
 const CHURN: u64 = 200;
+/// The second client makes half as many: it is there so that the first
+/// one's commits are grouped with another's, and the lines that start
+/// the service many times pay for every commit.
+const CHURN_SECOND: u64 = 100;
 
 fn churn(session: &mut Session, tag: &str) -> Result<(), &'static str> {
     let name = if tag.is_empty() { "churn" } else { "churn2" };
@@ -930,7 +934,8 @@ fn churn(session: &mut Session, tag: &str) -> Result<(), &'static str> {
         Some(_) => println!("files: churn{tag} found {found}"),
         None => println!("files: churn{tag} found none"),
     }
-    for k in found + 1..=found + CHURN {
+    let count = if tag.is_empty() { CHURN } else { CHURN_SECOND };
+    for k in found + 1..=found + count {
         let txn = session.begin().map_err(|_| "could not begin")?;
         let handle = match file {
             Some(file) => file,
