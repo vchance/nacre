@@ -110,10 +110,10 @@ pub fn plan(limits: &Limits, write: bool, count: u64, list: &[u8]) -> Result<Pla
         return Err(Status::ReadOnly);
     }
     let Some(needed) = list_bytes(count) else {
-        return Err(Status::Invalid);
+        return Err(Status::BadList);
     };
     if list.len() < needed {
-        return Err(Status::Invalid);
+        return Err(Status::BadList);
     }
     let mut plan = Plan { len: count as usize, extents: [Extent::default(); MAX_EXTENTS] };
     for i in 0..plan.len {
@@ -121,15 +121,15 @@ pub fn plan(limits: &Limits, write: bool, count: u64, list: &[u8]) -> Result<Pla
         let (offset, block, blocks) = (word(list, at), word(list, at + 8), word(list, at + 16));
         // The range, the window as a byte count, and the overflow of the
         // byte count are one rule with a plain `READ`.
-        let (_, bytes) = transfer(limits, block, blocks)?;
+        let (_, bytes) = transfer(limits, block, blocks).map_err(|why| if why == Status::Invalid { Status::BadList } else { why })?;
         if u64::from(bytes) > MAX_TRANSFER || offset % 4096 != 0 || offset < LIST_BYTES {
-            return Err(Status::Invalid);
+            return Err(Status::BadList);
         }
         let Some(end) = offset.checked_add(u64::from(bytes)) else {
-            return Err(Status::Invalid);
+            return Err(Status::BadList);
         };
         if end > limits.window {
-            return Err(Status::Invalid);
+            return Err(Status::BadList);
         }
         plan.extents[i] = Extent { offset, block, count: blocks, bytes };
     }
@@ -137,14 +137,150 @@ pub fn plan(limits: &Limits, write: bool, count: u64, list: &[u8]) -> Result<Pla
         for j in 0..i {
             let (a, b) = (&plan.extents[i], &plan.extents[j]);
             if meet(a.offset, u64::from(a.bytes), b.offset, u64::from(b.bytes)) {
-                return Err(Status::Invalid);
+                return Err(Status::BadList);
             }
             if write && meet(a.block, a.count, b.block, b.count) {
-                return Err(Status::Invalid);
+                return Err(Status::BadList);
             }
         }
     }
     Ok(plan)
+}
+
+
+/// What a client sends of one batch: extents gathered into the session buffer.
+/// Pure bookkeeping, no memory of the buffer: the client copies the data where
+/// [`Pack::add`] says, writes [`Pack::entries`] to the list page, and sends.
+#[derive(Clone, Debug)]
+pub struct Pack {
+    /// Bytes of data the buffer holds past the list page.
+    capacity: usize,
+    n: usize,
+    used: usize,
+    entries: [[u8; EXTENT_BYTES]; MAX_EXTENTS],
+    /// Where each part comes from: (extent index, offset in the extent,
+    /// offset in the buffer, bytes).
+    parts: [(usize, usize, usize, usize); MAX_EXTENTS],
+}
+
+impl Pack {
+    /// An empty pack for a buffer with `capacity` bytes of data (a multiple of 4096).
+    pub fn new(capacity: usize) -> Self {
+        Self { capacity, n: 0, used: 0, entries: [[0; EXTENT_BYTES]; MAX_EXTENTS], parts: [(0, 0, 0, 0); MAX_EXTENTS] }
+    }
+
+    /// No more fits: 64 extents, or the data area is taken.
+    pub fn full(&self) -> bool {
+        self.n == MAX_EXTENTS || self.used == self.capacity
+    }
+
+    /// How many extents are in the pack.
+    pub fn len(&self) -> usize {
+        self.n
+    }
+
+    /// Whether the pack is empty.
+    pub fn is_empty(&self) -> bool {
+        self.n == 0
+    }
+
+    /// Bytes of the data area left.
+    pub fn room(&self) -> usize {
+        self.capacity - self.used
+    }
+
+    /// Takes `bytes` (a whole number of pages) as extent `index`'s bytes from
+    /// `within`, for `blocks` logical blocks from `block`. Returns the offset in
+    /// the buffer of its data. The pack must not be [`full`](Pack::full).
+    pub fn add(&mut self, index: usize, within: usize, bytes: usize, block: u64, blocks: u64) -> usize {
+        assert!(!self.full() && bytes != 0 && bytes <= self.room() && bytes % 4096 == 0);
+        let offset = LIST_BYTES as usize + self.used;
+        self.entries[self.n] = entry(offset as u64, block, blocks);
+        self.parts[self.n] = (index, within, offset, bytes);
+        self.n += 1;
+        self.used += bytes;
+        offset
+    }
+
+    /// The list of the extents in the pack.
+    pub fn entries(&self) -> &[[u8; EXTENT_BYTES]] {
+        &self.entries[..self.n]
+    }
+
+    /// Where each part of the pack comes from (see the field).
+    pub fn parts(&self) -> &[(usize, usize, usize, usize)] {
+        &self.parts[..self.n]
+    }
+
+    /// Empties the pack.
+    pub fn clear(&mut self) {
+        self.n = 0;
+        self.used = 0;
+    }
+}
+
+/// Splits `extents` (device block in filesystem blocks, bytes: whole pages)
+/// into calls: each extent is cut to what the pack holds, and a full pack is
+/// handed to `send` (which sends it and, for a write, may reuse the buffer after).
+/// `unit` is logical blocks to a block of 4096 bytes. `place(index, within,
+/// offset, bytes)` is called for each part as it is added (a write copies
+/// its data there). The last, partly filled pack is sent too.
+pub fn gather<E>(
+    extents: &[(u64, usize)],
+    unit: u64,
+    capacity: usize,
+    mut place: impl FnMut(usize, usize, usize, usize),
+    mut send: impl FnMut(&mut Pack) -> Result<(), E>,
+) -> Result<(), E> {
+    let mut pack = Pack::new(capacity);
+    for (index, &(block, bytes)) in extents.iter().enumerate() {
+        let mut done = 0;
+        while done < bytes {
+            if pack.full() {
+                send(&mut pack)?;
+                pack.clear();
+            }
+            let take = (bytes - done).min(pack.room());
+            let at = block + (done / 4096) as u64;
+            let offset = pack.add(index, done, take, at * unit, (take / 4096) as u64 * unit);
+            place(index, done, offset, take);
+            done += take;
+        }
+    }
+    if !pack.is_empty() {
+        send(&mut pack)?;
+        pack.clear();
+    }
+    Ok(())
+}
+
+/// Sends `pack` as calls, resuming after a budget stop. `call` makes one
+/// call for the extents it is given (it writes them to the list page) and
+/// returns the answer's label and word 1. [`answer::AGAIN`] names the first
+/// extent not posted: the extents before it completed, so the rest is sent as
+/// a new call (they were never posted, and the extents are disjoint).
+/// After [`crate::VECTOR_RESUMES`] resumes, or an `AGAIN` that makes no
+/// progress (the driver always posts the first extent), the call is given up
+/// as `TIMEOUT`. `Err` is the label of the answer that failed.
+pub fn send(pack: &Pack, mut call: impl FnMut(&[[u8; EXTENT_BYTES]]) -> (u32, u64)) -> Result<(), u32> {
+    use crate::call::answer;
+    let mut rest = pack.entries();
+    let mut resumes = 0;
+    loop {
+        let (label, index) = call(rest);
+        match label {
+            answer::OK => return Ok(()),
+            answer::AGAIN => {
+                let index = usize::try_from(index).unwrap_or(usize::MAX);
+                resumes += 1;
+                if index == 0 || index >= rest.len() || resumes > crate::call::VECTOR_RESUMES {
+                    return Err(answer::TIMEOUT);
+                }
+                rest = &rest[index..];
+            }
+            other => return Err(other),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -188,11 +324,11 @@ mod tests {
     #[test]
     fn counts_the_list_cannot_carry() {
         let l = list(&[(4096, 100, 1)]);
-        assert_eq!(plan(&limits(), true, 0, &l), Err(Status::Invalid));
-        assert_eq!(plan(&limits(), true, MAX_EXTENTS as u64 + 1, &l), Err(Status::Invalid));
-        assert_eq!(plan(&limits(), true, u64::MAX, &l), Err(Status::Invalid));
+        assert_eq!(plan(&limits(), true, 0, &l), Err(Status::BadList));
+        assert_eq!(plan(&limits(), true, MAX_EXTENTS as u64 + 1, &l), Err(Status::BadList));
+        assert_eq!(plan(&limits(), true, u64::MAX, &l), Err(Status::BadList));
         // Claims two, and the copy holds one.
-        assert_eq!(plan(&limits(), true, 2, &l), Err(Status::Invalid));
+        assert_eq!(plan(&limits(), true, 2, &l), Err(Status::BadList));
         // The most is fine when the list is whole.
         let many: Vec<_> = (0..MAX_EXTENTS as u64).map(|i| (4096 + i * 4096, 100 + i, 1)).collect();
         assert_eq!(admit(true, &many).unwrap().len, MAX_EXTENTS);
@@ -212,8 +348,8 @@ mod tests {
             (u64::MAX & !4095, 100, 1),
         ] {
             // Behind an honest extent: the whole call is refused.
-            assert_eq!(admit(true, &[(8192, 150, 1), bad]), Err(Status::Invalid), "{bad:?}");
-            assert_eq!(admit(false, &[bad]), Err(Status::Invalid), "{bad:?}");
+            assert_eq!(admit(true, &[(8192, 150, 1), bad]), Err(Status::BadList), "{bad:?}");
+            assert_eq!(admit(false, &[bad]), Err(Status::BadList), "{bad:?}");
         }
     }
 
@@ -230,7 +366,7 @@ mod tests {
             ((512 << 10) - 4096, 100, 2),
             (4096, 100, 129),
         ] {
-            assert_eq!(admit(true, &[bad]), Err(Status::Invalid), "{bad:?}");
+            assert_eq!(admit(true, &[bad]), Err(Status::BadList), "{bad:?}");
         }
         // The last page of the window is fine.
         assert!(admit(true, &[((512 << 10) - 4096, 100, 1)]).is_ok());
@@ -239,12 +375,12 @@ mod tests {
     #[test]
     fn overlap_is_refused() {
         // Data over data.
-        assert_eq!(admit(true, &[(4096, 100, 2), (8192, 110, 1)]), Err(Status::Invalid));
-        assert_eq!(admit(false, &[(4096, 100, 2), (8192, 110, 1)]), Err(Status::Invalid));
+        assert_eq!(admit(true, &[(4096, 100, 2), (8192, 110, 1)]), Err(Status::BadList));
+        assert_eq!(admit(false, &[(4096, 100, 2), (8192, 110, 1)]), Err(Status::BadList));
         // The same extent twice.
-        assert_eq!(admit(true, &[(4096, 100, 1), (4096, 100, 1)]), Err(Status::Invalid));
+        assert_eq!(admit(true, &[(4096, 100, 1), (4096, 100, 1)]), Err(Status::BadList));
         // Blocks over blocks, for a write only.
-        assert_eq!(admit(true, &[(4096, 100, 4), (4096 + 16384, 103, 1)]), Err(Status::Invalid));
+        assert_eq!(admit(true, &[(4096, 100, 4), (4096 + 16384, 103, 1)]), Err(Status::BadList));
         assert!(admit(false, &[(4096, 100, 4), (4096 + 16384, 103, 1)]).is_ok());
         // Adjacent is not overlapping, in either order.
         assert!(admit(true, &[(4096 + 4096, 101, 1), (4096, 100, 1)]).is_ok());
@@ -278,6 +414,6 @@ mod tests {
         assert_eq!(p.list()[1].bytes, 8192);
         // Window as bytes, not blocks.
         let l = list(&[(4096, 100, (512 << 10) / 512)]);
-        assert_eq!(plan(&s, true, 1, &l), Err(Status::Invalid));
+        assert_eq!(plan(&s, true, 1, &l), Err(Status::BadList));
     }
 }

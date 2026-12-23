@@ -31,6 +31,10 @@ pub enum Status {
     /// The device is gone. A timeout retires it the same way: this driver
     /// cannot reset a function.
     Gone,
+    /// A vectored call's list was refused (`nacre_blk::plan`): nothing was
+    /// posted. Not [`Status::Invalid`], which also says "no session here" and so,
+    /// to a client, that the driver instance was replaced.
+    BadList,
 }
 
 /// What `INFO` answers.
@@ -266,6 +270,9 @@ pub struct Service {
     range_start: u64,
     range_blocks: u64,
     range_write: bool,
+    /// A vectored call posts this many extents and then answers `AGAIN`: the
+    /// driver's budget (`VECTOR_BUDGET_NS`) spent, as a test sets it.
+    budget_extents: Option<usize>,
 }
 
 impl Service {
@@ -286,6 +293,7 @@ impl Service {
             range_start: 0,
             range_blocks,
             range_write: true,
+            budget_extents: None,
         })
     }
 
@@ -369,6 +377,11 @@ impl Service {
             return reply_of(Status::Invalid);
         }
         for (index, e) in plan.list().iter().enumerate() {
+            if index > 0 && self.budget_extents.is_some_and(|n| index >= n.max(1)) {
+                let mut words = [0; 4];
+                words[1] = index as u64;
+                return (call::answer::AGAIN, words);
+            }
             let part = &mut buf[e.offset as usize..(e.offset + u64::from(e.bytes)) as usize];
             let done = if write {
                 self.write(e.block, e.count, part, false)
@@ -382,6 +395,12 @@ impl Service {
             }
         }
         reply_of(Status::Ok)
+    }
+
+    /// Makes every vectored call stop after `extents` extents (at least one is
+    /// always done) with `AGAIN` and the index of the first not posted.
+    pub fn stop_batches_after(&mut self, extents: Option<usize>) {
+        self.budget_extents = extents;
     }
 
     /// Opens the one session.

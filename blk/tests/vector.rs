@@ -85,7 +85,7 @@ fn a_refused_list_posts_nothing() {
         let mut svc = service(64);
         let mut buf = buffer(&[honest, bad]);
         let (label, _) = svc.call(op::WRITEV, [2, 0, 0, 0], &mut buf);
-        assert_eq!(label, answer::INVALID, "{bad:?}");
+        assert_eq!(label, answer::BAD_LIST, "{bad:?}");
         assert_eq!(stored(&mut svc, 20), 0, "the honest extent was not written ({bad:?})");
         assert_eq!(svc.call(op::FLUSH, [0; 4], &mut []).0, answer::OK);
         assert!(svc.durable().is_empty(), "{bad:?}");
@@ -94,15 +94,15 @@ fn a_refused_list_posts_nothing() {
     for count in [0, MAX_EXTENTS as u64 + 1, u64::MAX] {
         let mut svc = service(64);
         let mut buf = buffer(&[honest]);
-        assert_eq!(svc.call(op::WRITEV, [count, 0, 0, 0], &mut buf).0, answer::INVALID);
+        assert_eq!(svc.call(op::WRITEV, [count, 0, 0, 0], &mut buf).0, answer::BAD_LIST);
         assert_eq!(stored(&mut svc, 20), 0);
     }
     // FUA is not offered; a vectored call carries no other word.
     let mut svc = service(64);
     let mut buf = buffer(&[honest]);
     assert_eq!(svc.call(op::WRITEV, [1, 0, 1, 0], &mut buf).0, answer::UNSUPPORTED);
-    assert_eq!(svc.call(op::WRITEV, [1, 7, 0, 0], &mut buf).0, answer::INVALID);
-    assert_eq!(svc.call(op::READV, [1, 0, 0, 7], &mut buf).0, answer::INVALID);
+    assert_eq!(svc.call(op::WRITEV, [1, 7, 0, 0], &mut buf).0, answer::BAD_LIST);
+    assert_eq!(svc.call(op::READV, [1, 0, 0, 7], &mut buf).0, answer::BAD_LIST);
 }
 
 #[test]
@@ -123,7 +123,7 @@ fn a_read_only_range_and_a_retired_device_refuse_a_batch() {
     assert_eq!(svc.call(op::READV, [1, 0, 0, 0], &mut buf).0, answer::OK);
     // Outside the narrowed range.
     let mut buf = buffer(&[(4096, 40, 1)]);
-    assert_eq!(svc.call(op::READV, [1, 0, 0, 0], &mut buf).0, answer::INVALID);
+    assert_eq!(svc.call(op::READV, [1, 0, 0, 0], &mut buf).0, answer::BAD_LIST);
     svc.retire();
     let mut buf = buffer(&[(4096, 6, 1)]);
     assert_eq!(svc.call(op::READV, [1, 0, 0, 0], &mut buf).0, answer::GONE);
@@ -173,4 +173,78 @@ fn stored_or_none(svc: &mut Service, block: u64) -> Option<u8> {
     let mut one = vec![0u8; 4096];
     svc.read(block, 1, &mut one).ok()?;
     Some(one[0])
+}
+
+/// Writes `extents` (first block, bytes) through `gather` and `send` into a
+/// fake driver: the client's side of a batch, as `DiskDevice::write_many` does it.
+fn write_through(svc: &mut Service, extents: &[(u64, usize)]) -> Result<usize, u32> {
+    let capacity = WINDOW - 4096;
+    let buf = std::cell::RefCell::new(vec![0u8; WINDOW]);
+    let mut calls = 0;
+    nacre_blk::gather(
+        extents,
+        1,
+        capacity,
+        |index, _within, offset, bytes| buf.borrow_mut()[offset..offset + bytes].fill(index as u8 + 1),
+        |pack| {
+            nacre_blk::send(pack, |rest| {
+                calls += 1;
+                let mut buf = buf.borrow_mut();
+                for (i, entry) in rest.iter().enumerate() {
+                    buf[i * EXTENT_BYTES..(i + 1) * EXTENT_BYTES].copy_from_slice(entry);
+                }
+                let (label, words) = svc.call(op::WRITEV, [rest.len() as u64, 0, 0, 0], &mut buf);
+                (label, words[1])
+            })
+        },
+    )?;
+    Ok(calls)
+}
+
+#[test]
+fn gather_splits_what_the_buffer_and_the_list_cannot_hold() {
+    // One extent of 300 pages: three calls of at most 127 pages.
+    let mut svc = service(600);
+    assert_eq!(write_through(&mut svc, &[(10, 300 * 4096)]), Ok(3));
+    assert!((10..310).all(|b| stored(&mut svc, b) == 1));
+    assert_eq!(stored(&mut svc, 9), 0);
+    assert_eq!(stored(&mut svc, 310), 0);
+    // 150 one-page extents: the list holds 64.
+    let mut svc = service(600);
+    let extents: Vec<_> = (0..150u64).map(|i| (i * 2, 4096usize)).collect();
+    assert_eq!(write_through(&mut svc, &extents), Ok(3));
+    assert!((0..150u64).all(|i| stored(&mut svc, i * 2) == (i as u8 + 1)));
+}
+
+#[test]
+fn a_budget_stop_is_resumed_from_the_first_extent_not_posted() {
+    let mut svc = service(600);
+    svc.stop_batches_after(Some(3));
+    let extents: Vec<_> = (0..20u64).map(|i| (i * 2, 4096usize)).collect();
+    // 20 extents, 3 a call: seven calls, every extent exactly once.
+    assert_eq!(write_through(&mut svc, &extents), Ok(7));
+    assert!((0..20u64).all(|i| stored(&mut svc, i * 2) == (i as u8 + 1)));
+    // A driver that posts one extent a call is given up after the resumes.
+    let mut svc = service(600);
+    svc.stop_batches_after(Some(1));
+    let extents: Vec<_> = (0..40u64).map(|i| (i * 2, 4096usize)).collect();
+    assert_eq!(write_through(&mut svc, &extents), Err(answer::TIMEOUT));
+}
+
+#[test]
+fn only_a_missing_session_looks_like_a_replaced_driver() {
+    use nacre_blk::{instance_lost, Ended};
+    let mut svc = service(64);
+    let mut buf = buffer(&[(4096, 20, 0)]);
+    let (label, _) = svc.call(op::WRITEV, [1, 0, 0, 0], &mut buf);
+    assert_eq!(label, answer::BAD_LIST);
+    assert!(!instance_lost(Ended::Answered(label)));
+    assert!(!instance_lost(Ended::Answered(answer::AGAIN)));
+    // No session: the driver does not know the caller, as a new instance.
+    let features = VERSION_1 | ACCESS_PLATFORM | BLK_SIZE | FLUSH;
+    let offer = Offer { features, logical: LOGICAL_4K, writeback: 0 };
+    let mut bare = Service::start(Mark::Confined, offer, vec![0; 64 * 4096], [0; 20], 8).unwrap();
+    let (label, _) = bare.call(op::WRITEV, [1, 0, 0, 0], &mut buf);
+    assert_eq!(label, answer::INVALID);
+    assert!(instance_lost(Ended::Answered(label)));
 }

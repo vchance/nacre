@@ -228,6 +228,13 @@ pub(crate) struct Store<D> {
     /// order the format relies on; the queue is empty before every flush, root
     /// write and read of a queued block ([`Store::drain`]), and a failed
     /// checkpoint's queue never reaches the device ([`Store::discard`]).
+    ///
+    /// The queue may outlive a request: a checkpoint that fails after queueing
+    /// leaves entries, until `Fs::mutate` sees the error and discards them (and
+    /// the failed `Fs` is dropped by recovery, which opens a new `Store`), so a
+    /// stale write can never reach the device among a later checkpoint's. A
+    /// successful checkpoint ends with `sync`, so the queue is empty whenever the
+    /// pool is not in the middle of one.
     behind: Vec<(u64, Vec<u8>)>,
     behind_bytes: usize,
     /// False only under the fuzzer, to reach the code behind the hashes.
@@ -377,8 +384,10 @@ impl<D: BlockDevice> Store<D> {
         // No two queued writes name one block: a block freed and reused within
         // one checkpoint would make the device's order matter. The waiting
         // rule keeps that from happening; this is the check that it does.
+        // (A vectored driver may have a batch in flight while the next is
+        // queued; with depth above 1, the batches in flight are covered too.)
         if self.queued(block, blocks) {
-            return Err(Error::Corrupt("two queued writes overlap"));
+            return Err(Error::Internal("two queued writes overlap"));
         }
         if !self.behind.is_empty() && self.behind_bytes + data.len() > self.dev.batch_bytes() {
             self.drain()?;
@@ -412,6 +421,11 @@ impl<D: BlockDevice> Store<D> {
         self.last_run = None;
         let extents: Vec<(u64, &[u8])> = queued.iter().map(|(block, data)| (*block, &data[..])).collect();
         self.dev.write_many(&extents, false).map_err(Error::Device)
+    }
+
+    /// Whether no write is held back.
+    pub fn queue_is_empty(&self) -> bool {
+        self.behind.is_empty()
     }
 
     /// Forgets the queued writes: a checkpoint that failed wrote nothing the
@@ -456,7 +470,7 @@ mod tests {
         // The same, inside it, over its end, over its start.
         for at in [10, 11, 9] {
             let why = st.write_run(at, &[2; 8192]);
-            assert!(matches!(why, Err(Error::Corrupt("two queued writes overlap"))), "{at}: {why:?}");
+            assert!(matches!(why, Err(Error::Internal("two queued writes overlap"))), "{at}: {why:?}");
         }
         // Next to it, either side.
         st.write_run(12, &[3; 4096]).unwrap();

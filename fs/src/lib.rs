@@ -46,6 +46,9 @@ pub enum Error {
     Device(DeviceError),
     /// Something on the device is not what the format allows.
     Corrupt(&'static str),
+    /// The store broke a rule of its own (not something the device holds): a
+    /// bug, caught before it could reach the device. The pool is failed.
+    Internal(&'static str),
     /// The blocks at this virtual address do not have the hash their pointer
     /// holds.
     Mismatch(u64),

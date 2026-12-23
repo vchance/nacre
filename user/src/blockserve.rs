@@ -597,11 +597,12 @@ fn vector(
     for (index, extent) in plan.list().iter().enumerate() {
         // The extents' time is bounded (`nacre_blk::VECTOR_BUDGET_NS`): a batch
         // that has spent it posts no more, with nothing in flight, so the
-        // client's own wait is always longer than the driver's.
+        // client's own wait is always longer than the driver's. The answer is
+        // `AGAIN`, not `TIMEOUT`: the device is fine, the client sends the rest.
         if index > 0 && crate::clock().saturating_sub(began) > nacre_blk::VECTOR_BUDGET_NS {
             let mut words = [0; 4];
             words[1] = index as u64;
-            return ((answer::TIMEOUT, words), false);
+            return ((answer::AGAIN, words), false);
         }
         let at = iova + extent.offset;
         let outcome = if write {

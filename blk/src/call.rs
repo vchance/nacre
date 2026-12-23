@@ -51,8 +51,9 @@ pub mod op {
     pub const RELEASE: u32 = 11;
     /// (count of extents). The first page of the buffer lists the extents
     /// ([`crate::EXTENT_BYTES`] each), the device reads each into its place in
-    /// the buffer. All or nothing at admission; at depth 1 one extent after
-    /// the other. Never mixed with writes. A failure answers the first failing
+    /// the buffer. The list is admitted whole before any extent is posted (a
+    /// refusal posts nothing); then, at depth 1, one extent after the other, and
+    /// a device or gate refusal of extent `i` leaves `0..i` done. Never mixed with writes. A failure answers the first failing
     /// extent's index in word 1 (`docs/design-storage-perf.md` section 9).
     pub const READV: u32 = 12;
     /// (count of extents, 0, 0 for no `FUA`). As [`READV`], the device
@@ -257,6 +258,17 @@ pub mod answer {
     /// The badge of the call may not make it: `RANGE` from anyone but the
     /// supervisor. Nothing was done.
     pub const NOT_PERMITTED: u32 = 8;
+    /// A vectored call ran out of its budget (`VECTOR_BUDGET_NS`) between
+    /// extents. Word 1 is the index of the first extent **not posted**: those
+    /// before it completed, none after it was started, nothing is in flight and
+    /// the device is healthy. The client may send the rest as a new call. Unlike
+    /// [`TIMEOUT`], which retires the device.
+    pub const AGAIN: u32 = 9;
+    /// A vectored call's list or words were refused, with a session open:
+    /// nothing was posted. Not [`INVALID`], which a driver with no session of
+    /// the caller's also answers, and which `instance_lost` takes for a replaced
+    /// driver.
+    pub const BAD_LIST: u32 = 10;
 }
 
 /// How a client's call to the driver ended when it did not succeed, as far
@@ -315,6 +327,9 @@ pub const NVME_RETIRE_PATIENCE_NS: u64 = 3_000_000_000;
 /// worst, which ends in a retire at the latest, so the sums of
 /// [`DRIVER_CALL_WAIT_NS`] hold for it too (`wait_order_tests`).
 pub const VECTOR_BUDGET_NS: u64 = 5_000_000_000;
+/// How many times a client sends the rest of a vectored call after
+/// [`answer::AGAIN`] before it gives the call up as timed out.
+pub const VECTOR_RESUMES: usize = 16;
 /// The longest the virtio-blk driver waits for one request.
 pub const VIRTIO_PATIENCE_NS: u64 = 2_000_000_000;
 /// The longest the virtio-blk driver waits for the reset that retires the
@@ -440,6 +455,7 @@ pub fn reply_of(status: Status) -> (u32, [u64; 4]) {
             answer::MEDIUM
         }
         Status::Gone => answer::GONE,
+        Status::BadList => answer::BAD_LIST,
     };
     (label, words)
 }
@@ -480,8 +496,12 @@ pub fn admit(limits: &Limits, label: u32, words: [u64; 4]) -> Result<Action, Sta
         }
         op::READV | op::WRITEV => {
             let write = label == op::WRITEV;
-            if !limits.open || words[1] != 0 || words[3] != 0 || (!write && words[2] != 0) {
+            // No session of the caller's: `INVALID`, as for every data call.
+            if !limits.open {
                 return Err(Status::Invalid);
+            }
+            if words[1] != 0 || words[3] != 0 || (!write && words[2] != 0) {
+                return Err(Status::BadList);
             }
             if write && words[2] != 0 {
                 return Err(Status::Unsupported);
@@ -490,7 +510,7 @@ pub fn admit(limits: &Limits, label: u32, words: [u64; 4]) -> Result<Action, Sta
                 return Err(Status::ReadOnly);
             }
             if crate::vector::list_bytes(words[0]).is_none() {
-                return Err(Status::Invalid);
+                return Err(Status::BadList);
             }
             Ok(Action::Vector { write, count: words[0] })
         }

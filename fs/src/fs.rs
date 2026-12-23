@@ -1341,6 +1341,7 @@ impl<D: BlockDevice> Fs<D> {
         // The two root records are one batch: each is self-checking, and
         // recovery takes the newest that is valid, so either, or both, may
         // have landed. Nothing is queued: the flush above emptied it.
+        debug_assert!(self.st.queue_is_empty(), "writes queued behind the root records");
         let slots = [self.st.geo.slot(0, k % SLOTS), self.st.geo.slot(1, k % SLOTS)];
         self.st.dev.write_many(&[(slots[0], &record[..]), (slots[1], &record[..])], fua).map_err(Error::Device)?;
         self.st.written.root_bytes += 2 * BLOCK as u64;

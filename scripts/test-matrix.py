@@ -1824,7 +1824,9 @@ def check_bench(text, used=False):
         # a node. The window of the commits has no reads.
         window = re.findall(r"^files: timing: window: reads 0 \(0 blocks, \d+ us\), writes (\d+) \(\d+ blocks, \d+ us\), flushes (\d+) ",
                             text, re.MULTILINE)
-        if window:
+        if not window:
+            problems.append("no 'files: timing: window: reads 0 ...' line for the durable commits")
+        else:
             calls = int(window[-1][0]) + int(window[-1][1])
             if calls > 4 * count + 8:
                 problems.append(f"{count} durable commits made {calls} calls to the driver: more than four a checkpoint")

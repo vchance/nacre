@@ -287,7 +287,7 @@ fn vectored(range: u64) -> Result<(), &'static str> {
         vector_put(page as usize, &[0xaa; 8]);
         vector_put(2 * page as usize, &[0xaa; 8]);
         list(entries);
-        if ask(op::READV, entries.len() as u64, range)? != answer::INVALID {
+        if ask(op::READV, entries.len() as u64, range)? != answer::BAD_LIST {
             println!("bound: hostile list {n}");
             return Err("a hostile list was not refused");
         }
@@ -298,7 +298,7 @@ fn vectored(range: u64) -> Result<(), &'static str> {
     // Counts the list cannot carry.
     list(&[(page, 0, 1)]);
     for count in [0, nacre_blk::MAX_EXTENTS as u64 + 1, u64::MAX] {
-        if ask(op::READV, count, range)? != answer::INVALID {
+        if ask(op::READV, count, range)? != answer::BAD_LIST {
             return Err("a count the list cannot carry was not refused");
         }
     }

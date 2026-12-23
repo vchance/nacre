@@ -561,7 +561,10 @@ path (driver sessions, up to four, one per client badge).
   other data calls, and a call whose badge opened no session is `INVALID`
   (`uses_session`), so a new driver instance answers an old client's vectored
   call as it answers its `READ`: the instance is lost (`instance_lost`).
-- **Admission, whole, before anything is posted** (`nacre_blk::plan`, pure, no
+- **Admission, whole, before anything is posted** (the list; the device's own
+  gate may still refuse extent `i` after `0..i` were written, so the call is
+  not atomic: a failure leaves the extents before its index done and the rest
+  unknown to the client) (`nacre_blk::plan`, pure, no
   system call; `blockserve::vector` around it). The driver **copies the list
   out once** with the guarded copy (a buffer that went ends that session only,
   `GONE`), then, for every extent: not empty; `count * logical` does not
@@ -573,8 +576,10 @@ path (driver sessions, up to four, one per client badge).
   (`READ_ONLY`), and, where writes are allowed on a window only, every extent
   inside the window (`blockserve`, as `WRITE`'s) before the first is posted.
   Disjointness is checked pairwise (at most 64 extents: 2016 pairs) rather than
-  sorted. A refusal answers `INVALID`/`READ_ONLY` for the whole call and posts
-  nothing. The fuzz target `blk_vector` and the property test
+  sorted. A refusal answers `BAD_LIST` (10; or `READ_ONLY`) for the whole call and
+  posts nothing. It is **not** `INVALID`, which a driver with no session of the
+  caller's also answers and which `instance_lost` reads as a replaced driver: a
+  refused list must not make `files` detach and wait for a rewire. The fuzz target `blk_vector` and the property test
   `a_hostile_list_never_writes_outside_what_it_may` hold the invariants;
   `bound` runs honest and hostile lists in the kernel on both drivers.
 - **Execution.** Depth stays 1: the extents are posted one after the other, in
@@ -591,15 +596,21 @@ path (driver sessions, up to four, one per client badge).
   unspecified except the extents before the failing index.
   `FLUSH` stays its own call, so no flush is in flight beside writes it covers.
 - **A new wait** (`nacre_blk::VECTOR_BUDGET_NS`, 5 s, `docs/storage-waits.md`):
-  a batch starts no extent after it has spent 5 s, and answers `TIMEOUT` with
-  the index of the extent not started. Nothing is in flight then, so the device
-  is not retired. Without it 64 extents of one command patience each could
-  outlast the client's 45 s.
+  a batch starts no extent after it has spent 5 s, and answers `AGAIN` (9) with
+  the index of the first extent **not posted** in word 1. Nothing is in flight
+  and the device is healthy, so this is not `TIMEOUT` (which retires). The
+  client (`nacre_blk::send`, used by `DiskDevice`) sends the rest as a new
+  call, at most `VECTOR_RESUMES` (16) times; the driver always posts the first
+  extent of a call, so each resume progresses. Safe because the extents are
+  disjoint, those before the index completed and the rest were never posted.
+  A batch that still is not done after 16 resumes is a `Timeout`. Without the
+  resume, two 5 s stalls before the first successful checkpoint would have
+  failed the pool and left it read-only after recovery.
 - **The engine.** `BlockDevice::write_many`/`read_many` (default bodies loop;
   `MemDevice`, the host tool and the other fakes are unchanged) and
   `batch_bytes` (what one request holds). `Store::write_run` queues the write
   (whole blocks, **asserted pairwise disjoint**: a second queued write to a
-  block is `Error::Corrupt`, never reordered silently) and the queue goes to the
+  block is `Error::Internal`, never reordered silently) and the queue goes to the
   device as one `write_many` when it holds 64 extents or `batch_bytes`, before any
   flush (`Store::sync`, the only way the engine flushes), before a read of a
   queued block, and the two root records are a second `write_many` after the
@@ -629,6 +640,16 @@ path (driver sessions, up to four, one per client badge).
   and was read from a flushed device (`docs/restart-w2.md`), never for what did
   not land, and an interrupted batch is never run again (a client sees a failed
   write, as for a failed `WRITE`).
+- **For S4.** The overlap assert covers the queue only. With a batch in
+  flight while the next is queued (depth above 1), the batches in flight must be
+  covered too, and the engine must not queue a write to a block of a batch not
+  yet completed.
+- **For FUA on a vectored write (later).** FUA covers the whole call: the
+  driver answers only when every extent is on the medium. The crash harness must
+  then model the FUA extents of an in-flight batch as pending (any fate) until
+  the call returns, which `FaultDevice` does not do today (it logs each extent as
+  a completed write with `fua` set); that change is part of adding FUA, not done
+  here, and `DiskDevice::write_many` refuses `fua` until then.
 - **Not done.** Depth above 1 (S4); `FUA` on a vectored write; the ring;
   readahead into `READV`; no engine caller of `read_many`.
 
