@@ -299,6 +299,16 @@ fn run() -> Result<(), &'static str> {
         .map_err(|_| "DERIVE of a grant with no sockets")?;
     let only = none.grant.open(16).map_err(|_| "the one session of a grant with no sockets")?;
     refused("a second session under a grant with no sockets", none.grant.open(16), Status::Quota)?;
+    // Neither a session nor a refusal keeps a capability slot: more of each
+    // than this program has slots.
+    let free = user::slots::free();
+    for _ in 0..abi::SLOTS + 1 {
+        refused("a session of a grant whose one is open", none.grant.open(16), Status::Quota)?;
+        root.open(16).and_then(|s| s.close(&root)).map_err(|_| "OPEN and CLOSE again and again")?;
+    }
+    if user::slots::free() != free {
+        return Err("a session or a refusal kept a capability slot");
+    }
     let held = root.info().map_err(|_| "INFO for the lent quota")?;
     if held.lent == 0 {
         return Err("a grant with no sockets cost no quota");

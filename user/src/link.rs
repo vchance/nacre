@@ -203,6 +203,10 @@ pub mod shell {
     /// shell's argument is [`WITH_FILES`].
     pub const FILES: u64 = 2;
     pub const WITH_FILES: u64 = 1;
+    /// The network service's root grant, with [`WITH_NETWORK`]
+    /// (`docs/design-shell-net.md`).
+    pub const NETWORK: u64 = 3;
+    pub const WITH_NETWORK: u64 = 2;
     /// Where a program the shell runs finds the console it was lent.
     pub const LENT_CONSOLE: u64 = 0;
 }
@@ -293,6 +297,17 @@ pub mod net {
     /// The badge on the one capability that may send `REATTACH`, which only
     /// `root` keeps (`docs/restart-w1.md`).
     pub const REATTACH_BADGE: u64 = 3;
+
+    /// The program that supervises the network beside the shell
+    /// (`docs/design-shell-net.md`): the root task's own, with this in its
+    /// argument and the pages of the device's BAR above `PAGES_SHIFT`. Its slots
+    /// are ones the root task's boot information gives no image: the function
+    /// (`CONTROL`), its BAR, `vnet`'s endpoint and `net`'s.
+    pub const SUPERVISOR: u64 = 1;
+    pub const SUPERVISOR_FUNCTION: u64 = 1;
+    pub const SUPERVISOR_BAR: u64 = 3;
+    pub const SUPERVISOR_VNET: u64 = 4;
+    pub const SUPERVISOR_NET: u64 = 30;
 
     /// Where a client program (the test, `netcheck`) finds its grant.
     pub const GRANT: u64 = 0;

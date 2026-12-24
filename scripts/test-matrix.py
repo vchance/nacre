@@ -187,6 +187,8 @@ NVME_KERNELS = {
     # The shell with the virtio-blk disk under it (docs/design-shell-files.md):
     # no NVMe driver, and so no gate.
     "shellfiles": ("shell-files", {}),
+    # The same with a network (docs/design-shell-net.md).
+    "shellnet": ("shell-net", {}),
 }
 
 
@@ -3048,6 +3050,195 @@ def host_reads(disk, path, wanted):
     return [] if cat.returncode == 0 and cat.stdout == wanted else [f"{path} is {cat.stdout!r}, not {wanted!r}"]
 
 
+def shell_net_machine():
+    """`shell_files_machine` with a NIC on QEMU's user network as well."""
+    machine = shell_files_machine()
+    command = []
+    skip = False
+    for i, arg in enumerate(machine["command"]):
+        if skip:
+            skip = False
+            continue
+        if arg == "-net" and machine["command"][i + 1] == "none":
+            # The network service refuses to start without a seeded generator.
+            command += ["-cpu", "max", "-netdev", "user,id=n0", "-device",
+                        f"virtio-net-pci,netdev=n0,addr=0x12,disable-legacy=on,iommu_platform=on,romfile=,mac={NET_MAC}"]
+            skip = True
+            continue
+        command.append(arg.replace(nvme_file(STICK, "shellfiles"), nvme_file(STICK, "shellnet")))
+    return dict(machine, name="x86-virtio-blk-shell-net", command=command, kernel="shellnet", runner=run_shell_net,
+                note="types at the shell: files are fetched from a server on the host, some of them hostile")
+
+
+class Web:
+    """An HTTP server on the host's loopback that says what `answers` has for a
+    path, byte for byte, and closes; `asked` is every request."""
+
+    def __init__(self, answers):
+        self.answers, self.asked, self.stop = answers, [], threading.Event()
+        self.listener = socket.create_server(("127.0.0.1", 0))
+        self.listener.settimeout(0.2)
+        self.port = self.listener.getsockname()[1]
+        self.thread = threading.Thread(target=self.serve, daemon=True)
+        self.thread.start()
+
+    def serve(self):
+        while not self.stop.is_set():
+            try:
+                peer, _ = self.listener.accept()
+            except OSError:
+                continue
+            threading.Thread(target=self.answer, args=(peer,), daemon=True).start()
+
+    def answer(self, peer):
+        with peer:
+            peer.settimeout(60)
+            request = b""
+            try:
+                while not request.endswith(b"\r\n\r\n"):
+                    more = peer.recv(4096)
+                    if not more:
+                        return
+                    request += more
+                self.asked.append(request)
+                path = request.split()[1].decode()
+                pieces = self.answers.get(path, b"HTTP/1.0 404 Not Found\r\n\r\nno")
+                for piece in [pieces] if isinstance(pieces, bytes) else pieces():
+                    peer.sendall(piece)
+                peer.shutdown(socket.SHUT_WR)
+                while peer.recv(4096):
+                    pass
+            except OSError:
+                pass
+
+    def close(self):
+        self.stop.set()
+        self.thread.join()
+        self.listener.close()
+
+
+def run_shell_net(machine, name, log, timeout):
+    """One boot of `shell_net_machine`, ended by killing QEMU as soon as the
+    last file is there, and the host's look at the disk."""
+    if not slirp_present():
+        return "", ["this QEMU has no user network (-netdev user, libslirp)"]
+    disk = os.path.join(OUT, name + "-disk.img")
+    command = on_disk(machine, disk)
+    with open(disk, "wb") as f:
+        f.write(virtio_gpt())
+    random_bytes = random.Random(7).randbytes
+    # More than one transaction of the file service's, and of an odd length.
+    large, plain, last = random_bytes(1_300_001), random_bytes(70_000), random_bytes(5_000)
+    ok = b"HTTP/1.1 200 OK\r\n"
+
+    def sized(body):
+        return ok + b"Content-Length: %d\r\n\r\n" % len(body) + body
+
+    def endless(piece):
+        def pieces():
+            yield ok
+            while True:
+                yield piece
+        return pieces
+
+    def silent():
+        yield ok + b"Content-Length: 10\r\n\r\nfive?"
+        time.sleep(40)
+
+    web = Web({
+        "/large": sized(large), "/plain": ok + b"\r\n" + plain, "/last": sized(last), "/empty": sized(b""),
+        "/escape": sized(b"\x1b[2J\x1b]0;mine\x07 seen\n"),
+        "/short": ok + b"Content-Length: 9000\r\n\r\n" + bytes(4000),
+        "/chunked": ok + b"Transfer-Encoding: chunked\r\n\r\n1\r\nx\r\n0\r\n\r\n",
+        "/two": ok + b"Content-Length: 3\r\nContent-Length: 4\r\n\r\nabcd",
+        "/moved": b"HTTP/1.1 302 Found\r\nLocation: http://10.0.2.2/\r\n\r\n",
+        "/noise": random_bytes(3000).replace(b"\n", b"") + b"\n",
+        "/head": endless(b"X-More: of it\r\n" * 50), "/claims": ok + b"Content-Length: 99999999999\r\n\r\nx",
+        "/endless": lambda: (p for p in [ok + b"\r\n", *[bytes(1 << 16)] * 300]), "/silent": silent,
+    })
+    at = f"http://10.0.2.2:{web.port}"
+    refusals = [
+        ("/nothere", "the server answered with status 404"), ("/moved", "the server answered with status 302"),
+        ("/short", "the connection ended before all of it came"), ("/chunked", "the server sent it in a form that was not asked for"),
+        ("/two", "the server's answer makes no sense"), ("/noise", "the server's answer makes no sense"),
+        ("/head", "the server's answer does not come to the point"), ("/claims", "it is larger than 16 MiB"),
+        ("/endless", "it is larger than 16 MiB"),
+    ]
+    script = [
+        (["nacre shell; type help", "> "], "help\r"),
+        (["fetch <url> <file>", "> "], None),
+    ]
+    # The address comes from DHCP, a moment after the prompt.
+    script += [([], "ping 10.0.2.2\r"), (["4 of 4 answered", "> "], "network\r")]
+    script += [
+        (["address 10.0.2.15/24", "router 10.0.2.2", "name server 10.0.2.3", "> "], "lookup a..b\r"),
+        (["that is not a name or an address", "> "], "ping no such\r"),
+        (["too many arguments", "> "], f"fetch {at}/large large\r"),
+        (["fetched 1300001 bytes", "> "], f"fetch {at}/plain target\r"),
+        (["fetched 70000 bytes", "> "], f"fetch {at}/empty empty\r"),
+        (["fetched 0 bytes", "> "], f"fetch {at}/escape escape\r"),
+        (["fetched 19 bytes", "> "], "show escape\r"),
+        (["\\x1b[2J\\x1b]0;mine\\x07 seen", "> "], "fetch https://10.0.2.2/ target\r"),
+        (["https is not supported", "> "], "fetch http://10.0.2.2:1/ target\r"),
+        (["the server refused the connection", "> "], None),
+    ]
+    for path, said in refusals:
+        # Over a file that is there, which stays as it is.
+        script += [([], f"fetch {at}{path} target\r"), ([said, "> "], None)]
+    script += [
+        ([], f"fetch {at}/silent target\r"),
+        # Ctrl-C ends one that hangs.
+        (["\n"], None), ([], ("wait", lambda: any(b" /silent " in r for r in web.asked))), ([], "\x03"),
+        (["interrupted", "> "], "show large\r"),
+        # As many lines as this has take a minute to print.
+        (["\\x"], "\x03"), (["interrupted", "> "], "files\r"),
+        (["  empty  0 bytes", "  escape  19 bytes", "  large  1300001 bytes", "  target  70000 bytes", "> "], "run demo\r"),
+        (["demo: type a line: "], "x\r"),
+        (["demo: you typed: x", "> "], f"fetch {at}/last large\r"),
+        (["fetched 5000 bytes", "> "], f"fetch {at}/last .incoming-x\r"),
+        (["are for files on their way", "> "], None),
+    ]
+    text, problems = "", []
+    try:
+        with open(log, "wb") as out:
+            process = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=out, stderr=subprocess.STDOUT)
+            try:
+                problem = type_script(process, log, timeout, script=script)
+            finally:
+                process.kill()
+                process.wait()
+        text = log_text(log)
+    finally:
+        web.close()
+    problems += [problem] if problem else []
+    if PANIC.search(text):
+        problems.append(f"saw '{PANIC.search(text).group(0)}'")
+    problems += [f"saw '{wrong}'" for wrong in ("WRONG", "  .incoming-") if wrong in text]
+    problems += check_memory(text, machine["ram"]) + host_check(disk)
+    for path, wanted in (("target", plain), ("large", last), ("empty", b"")):
+        problems += [f"on the host: {p[:200]}" for p in host_reads(disk, path, wanted)]
+    if not all(r.startswith(b"GET /") and b" HTTP/1.0\r\nHost: 10.0.2.2:" in r for r in web.asked):
+        problems.append("a request is not what it should be")
+    # The same disk without a network card: files as before, and no wait.
+    bare = command[:command.index("-netdev")] + ["-net", "none"] + command[command.index("-netdev") + 4:]
+    with open(log + ".bare", "wb") as out:
+        process = subprocess.Popen(bare, stdin=subprocess.PIPE, stdout=out, stderr=subprocess.STDOUT)
+        try:
+            problem = type_script(process, log + ".bare", timeout, script=[
+                (["root: no network: ", "nacre shell; type help", "> "], "ping 10.0.2.2\r"),
+                (["there is no network", "> "], "show escape\r"),
+                (["mine\\x07 seen", "> "], None),
+            ])
+        finally:
+            process.kill()
+            process.wait()
+    more = log_text(log + ".bare")
+    os.remove(log + ".bare")
+    problems += [f"without a card: {p}" for p in ([problem] if problem else []) + check_memory(more, machine["ram"])]
+    os.remove(disk)
+    return text + "\n===== without a card =====\n" + more, problems
+
+
 def scale_machines():
     return [scale_machine(m) for m in (
         x86("x86-usb-q35-8", 8, memory="512M"),
@@ -3428,7 +3619,13 @@ def type_script(process, log, timeout, type_text=None, script=None):
                 if time.monotonic() - start > timeout:
                     return stuck(want)
                 time.sleep(0.05)
-        if typed is not None:
+        if isinstance(typed, tuple):
+            # Not typed: something on the host to wait for.
+            while not typed[1]():
+                if time.monotonic() - start > timeout:
+                    return "the host waited in vain"
+                time.sleep(0.05)
+        elif typed is not None:
             send(typed)
     return None
 
@@ -4050,7 +4247,7 @@ def main():
 
     everything = machines()
     shells = [shell_machine(m) for m in everything if m["supported"] and m.get("variants", True)]
-    everything += shells + keyboard_machines(shells) + scale_machines() + [block_machine(), persist_machine(), crash_machine(), shell_files_machine(), restart_machine(), restart_machine(stale=True), driver_restart_machine(), driver_restart_machine("on"), driver_restart_machine("refuse"), driver_restart_machine("on", grouped=False), nvme_restart_machine(), nvme_restart_machine("on"), nvme_restart_machine("refuse"), nvme_restart_machine("on", grouped=False), nvme_giveup_machine(), stuck_machine(False), stuck_machine(True)] + nvme_machines() + bench_machines() + [net_machine(), net_machine(service=True), net_machine(service="dhcp"), net_machine(service="tcp"), net_machine(service="restart"), net_machine(service="restart", vnet=True), net_machine(service="restart", vnet=True, rewire=True), net_machine(service="restart", vnet=True, rewire="refuse"), net_machine(service="restart", vnet=True, rewire="race")]
+    everything += shells + keyboard_machines(shells) + scale_machines() + [block_machine(), persist_machine(), crash_machine(), shell_files_machine(), shell_net_machine(), restart_machine(), restart_machine(stale=True), driver_restart_machine(), driver_restart_machine("on"), driver_restart_machine("refuse"), driver_restart_machine("on", grouped=False), nvme_restart_machine(), nvme_restart_machine("on"), nvme_restart_machine("refuse"), nvme_restart_machine("on", grouped=False), nvme_giveup_machine(), stuck_machine(False), stuck_machine(True)] + nvme_machines() + bench_machines() + [net_machine(), net_machine(service=True), net_machine(service="dhcp"), net_machine(service="tcp"), net_machine(service="restart"), net_machine(service="restart", vnet=True), net_machine(service="restart", vnet=True, rewire=True), net_machine(service="restart", vnet=True, rewire="refuse"), net_machine(service="restart", vnet=True, rewire="race")]
     # Apple's hypervisor exists only on a Mac: those machines are macOS-only.
     everything = [m for m in everything if sys.platform == "darwin" or "hvf" not in m["command"]]
     seed = random.randrange(1 << 32) if args.seed is None else args.seed

@@ -1,7 +1,7 @@
 //! Parsing and the built-ins.
 
 use console::shell::{
-    Command, ERROR, EndError, FileCommand, FileError, PLAIN, PROMPT, ParseError, RunError, Shell, System, parse, print_bytes,
+    Command, ERROR, EndError, Failure, FileCommand, NetCommand, PLAIN, PROMPT, ParseError, RunError, Shell, System, parse, print_bytes,
 };
 use core::fmt::Write;
 
@@ -191,11 +191,11 @@ impl System for WithFiles {
     fn has_files(&self) -> bool {
         true
     }
-    fn file(&mut self, command: FileCommand<'_>) -> Result<(), FileError> {
+    fn file(&mut self, command: FileCommand<'_>) -> Result<(), Failure> {
         match command {
-            FileCommand::Show("lost") => Err(FileError::Print),
+            FileCommand::Show("lost") => Err(Failure::Print),
             FileCommand::Show(path) => Ok(writeln!(self, "in {path}")?),
-            _ => Err(FileError::Said("not today")),
+            _ => Err(Failure::Said("not today")),
         }
     }
 }
@@ -213,4 +213,22 @@ fn file_commands_are_carried_out_where_there_are_files() {
     assert!(with.0.text().contains("remove <file>"));
     // Only a terminal that is gone ends the shell.
     assert!(Shell::new().input(b"show lost\n", &mut with).is_err());
+}
+
+#[test]
+fn network_commands() {
+    assert_eq!(parse(b"network"), Ok(Command::Net(NetCommand::Address)));
+    assert_eq!(parse(b"lookup a.b"), Ok(Command::Net(NetCommand::Lookup("a.b"))));
+    assert_eq!(parse(b"ping 10.0.2.2"), Ok(Command::Net(NetCommand::Ping("10.0.2.2"))));
+    assert_eq!(parse(b"fetch http://a/b /c/d"), Ok(Command::Net(NetCommand::Fetch("http://a/b", "c/d"))));
+    for (line, error) in [
+        ("network x", ParseError::Extra), ("lookup", ParseError::Missing), ("ping a b", ParseError::Extra),
+        ("fetch http://a/b", ParseError::Missing), ("fetch http://a/b /", ParseError::Missing), ("fetch a b c", ParseError::Extra),
+    ] {
+        assert_eq!(parse(line.as_bytes()), Err(error), "{line}");
+    }
+    let mut without = Fake::default();
+    Shell::new().input(b"network\nhelp\n", &mut without).unwrap();
+    assert!(without.text().starts_with("there is no network\n> "));
+    assert!(!without.text().contains("fetch"));
 }
