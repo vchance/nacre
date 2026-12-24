@@ -1570,8 +1570,18 @@ fn hand_over(boot: &Boot, hw: &netsup::Hardware, net_ep: u64) -> Result<(), &'st
     // The rest of what it needs to know: four words, through the endpoint
     // `vnet` will serve.
     let hello = Message::new(user::link::vnet::CONFIG, hw.words);
-    let answer = call(hw.service, &hello, 0, clock().saturating_add(NET_PATIENCE));
-    let taken = matches!(answer, Ok(ref a) if a.label == user::link::vnet::OK);
+    // This program could receive there too, so the end of the other does not end
+    // the call: it is looked for. One that took the message just as this stopped
+    // waiting cannot answer it, and ends.
+    let give_up = clock().saturating_add(NET_PATIENCE);
+    let taken = loop {
+        match call(hw.service, &hello, 0, clock().saturating_add(5_000_000_000)) {
+            Ok(answer) => break answer.label == user::link::vnet::OK,
+            Err(user::Error::TimedOut)
+                if clock() < give_up && domain_info(child).is_ok_and(|i| i.state != abi::domain::state::ENDED) => {}
+            Err(_) => break false,
+        }
+    };
     if !taken {
         let _ = domain_end(child);
     }

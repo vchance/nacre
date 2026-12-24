@@ -3195,7 +3195,8 @@ def run_shell_net(machine, name, log, timeout):
         (["  empty  0 bytes", "  escape  19 bytes", "  large  1300001 bytes", "  target  70000 bytes", "> "], "run demo\r"),
         (["demo: type a line: "], "x\r"),
         (["demo: you typed: x", "> "], f"fetch {at}/last large\r"),
-        (["fetched 5000 bytes"], None),
+        (["fetched 5000 bytes", "> "], f"fetch {at}/last .incoming-x\r"),
+        (["are for files on their way", "> "], None),
     ]
     text, problems = "", []
     try:
@@ -3212,7 +3213,7 @@ def run_shell_net(machine, name, log, timeout):
     problems += [problem] if problem else []
     if PANIC.search(text):
         problems.append(f"saw '{PANIC.search(text).group(0)}'")
-    problems += [f"saw '{wrong}'" for wrong in ("WRONG", "incoming-") if wrong in text]
+    problems += [f"saw '{wrong}'" for wrong in ("WRONG", "  .incoming-") if wrong in text]
     problems += check_memory(text, machine["ram"]) + host_check(disk)
     for path, wanted in (("target", plain), ("large", last), ("empty", b"")):
         problems += [f"on the host: {p[:200]}" for p in host_reads(disk, path, wanted)]

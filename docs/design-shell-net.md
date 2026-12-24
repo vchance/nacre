@@ -15,7 +15,8 @@ as well. The shell has four commands more:
 | `ping <host>` | four echo requests, a second apart |
 | `fetch <url> <file>` | gets a file over HTTP |
 
-`<host>` is a name or an address. Ctrl-C stops `ping` and `fetch`.
+`<host>` is a name or an address. Ctrl-C stops all of them within a moment, also
+while the service is being started.
 
 There is no TLS. What `fetch` saves is what somebody on the way chose to send:
 nothing here says who that was.
@@ -32,8 +33,8 @@ It supervises as `docs/restart-n6.md` has it, with no test client and no end.
 
 `root` keeps none of this but the root grant, which goes to the shell. When the
 supervisor gives the network up its endpoint closes, and the shell's next command
-says that the network is gone. If the supervisor itself ends, so does the network;
-nothing starts it again.
+says that the network is gone. If the supervisor itself ends, the driver and the
+service run on, since they hold what they need, but nothing starts them again.
 
 Without a network card the shell starts without a network and says so when asked.
 
@@ -55,7 +56,8 @@ Without a network card the shell starts without a network and says so when asked
   `.incoming-<name>` beside it, in transactions of 512 KiB (the service takes 2 MiB
   at most). The last one, which is durable, removes the old file and renames the
   new one. A fetch that fails removes what it wrote. A power cut can leave
-  `.incoming-<name>`; the next fetch to that name replaces it. With an answer that
+  `.incoming-<name>`; the next fetch to that name replaces it, and names that
+  begin so are refused as a target. With an answer that
   gives no length, a connection closed early looks like the end, as HTTP/1.0 has
   it.
 - **The server cannot drive the terminal**: nothing it sends is printed but the
@@ -72,6 +74,9 @@ Without a network card the shell starts without a network and says so when asked
   was sent. A second boot has no network card.
 - `netcheck` opens and closes more sessions than it has capability slots.
 
-Not tested: a restart of either service under a command, and a fetch that a power
-cut ends. The connection attempt itself cannot be stopped with Ctrl-C, only waited
-out (15 s).
+Not tested by a line of the matrix: a name that resolves (it would need a name
+server everywhere the tests run; tried by hand), a restart of either service under
+a command, the network being given up under the shell, a disk that fills
+up in the last step of a fetch (tried by hand, as it takes minutes), and a fetch that a power cut
+ends. A request to the file service cannot be stopped with Ctrl-C
+(`docs/design-shell-files.md`).

@@ -24,6 +24,9 @@ const FETCH_MOST: u64 = 16 << 20;
 const CONNECT_MS: u64 = 15_000;
 const SILENCE_MS: u64 = 20_000;
 const FETCH_NS: u64 = 600_000_000_000;
+/// How long the service may take to be there, and to open or close a session.
+const SERVICE_NS: u64 = 60_000_000_000;
+const SESSION_MS: u64 = 10_000;
 /// How long a read waits before it is seen whether Ctrl-C was pressed.
 const LOOK_MS: u64 = 100;
 const PINGS: u16 = 4;
@@ -45,7 +48,8 @@ fn said(error: Error) -> Failure {
             _ => "the network refused it",
         },
         Error::TimedOut => "no answer",
-        Error::Restarted => "the network was restarted; try again",
+        Error::Interrupted => "interrupted",
+        Error::Restarted => "the network is gone",
         Error::Call(user::Error::Gone) => "the network is gone",
         Error::TooLarge => "too long",
         _ => "the network failed",
@@ -75,7 +79,22 @@ impl core::fmt::Display for Dotted {
 /// Ctrl-C is pressed; `files` is the file service's grant, if there is one.
 pub fn run(command: NetCommand<'_>, grant: u64, files: Option<u64>, interrupt: u64, out: &mut impl Write) -> Result<(), Failure> {
     let grant = Grant::new(grant);
-    let mut session = grant.open(POOL_PAGES).map_err(said)?;
+    // The service may be starting, or being started again. Asking whether it is
+    // there changes nothing in it, so that can be given up on at any time.
+    let give_up = clock().saturating_add(SERVICE_NS);
+    loop {
+        match grant.probe(LOOK_MS) {
+            Ok(()) => break,
+            Err(Error::TimedOut) if clock() < give_up => {}
+            Err(Error::TimedOut) => return Err(Failure::Said("the network does not answer")),
+            Err(error) => return Err(said(error)),
+        }
+        if wait_until(interrupt, 0, 0).is_ok() {
+            return Err(Failure::Said("interrupted"));
+        }
+    }
+    let mut session = grant.open_within(POOL_PAGES, SESSION_MS).map_err(said)?;
+    session.stop_on(interrupt);
     let done = match command {
         NetCommand::Address => address(&mut session, out),
         NetCommand::Lookup(name) => lookup(&mut session, name, out),
@@ -86,7 +105,7 @@ pub fn run(command: NetCommand<'_>, grant: u64, files: Option<u64>, interrupt: u
         },
     };
     // Its sockets go with it.
-    let _ = session.close(&grant);
+    let _ = session.close_within(&grant, SESSION_MS);
     done
 }
 
@@ -134,7 +153,9 @@ fn ping(session: &mut Session, host: &str, interrupt: u64, out: &mut impl Write)
                 answers += 1;
                 writeln!(out, "{} answered in {ms} ms", Dotted(address))?;
             }
-            Err(Error::Refused(Status::Timeout)) => writeln!(out, "{} did not answer", Dotted(address))?,
+            // Nobody there on this network: said of the second at once, since the
+            // first asked.
+            Err(Error::Refused(status)) if status == Status::Timeout || status == Status::Unreachable && number > 1 => writeln!(out, "{} did not answer", Dotted(address))?,
             Err(error) => return Err(said(error)),
         }
     }
@@ -197,7 +218,7 @@ fn receive<'a>(
         }
         let now = clock();
         if now > give_up || now.saturating_sub(heard) > SILENCE_MS * 1_000_000 {
-            return Err(Failure::Said("the server takes too long"));
+            return Err(Failure::Said("nothing more came for too long"));
         }
         let got = match session.read(socket, &mut piece, LOOK_MS).map_err(said)? {
             None => continue,

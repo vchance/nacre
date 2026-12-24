@@ -206,6 +206,8 @@ impl Temporary {
 /// one, which is durable, removes the old file and gives this one its name.
 pub struct Incoming<'a> {
     session: Session,
+    grant: u64,
+    path: &'a str,
     dir: u64,
     name: &'a str,
     temporary: Temporary,
@@ -220,6 +222,9 @@ impl<'a> Incoming<'a> {
     pub fn start(path: &'a str, grant: u64) -> Result<Self, Failure> {
         let mut session = open(grant)?;
         let (parent, name) = split(path);
+        if name.starts_with(PREFIX) {
+            return Err(Failure::Said("names that begin with .incoming- are for files on their way"));
+        }
         let temporary = Temporary::of(name).ok_or(Failure::Said("too long a name"))?;
         let dir = folder(&mut session, 0, parent).map_err(said)?;
         // Said now, and not when all of it has come.
@@ -231,7 +236,7 @@ impl<'a> Incoming<'a> {
         let txn = session.begin().map_err(said)?;
         remove_if_there(&mut session, dir, txn, temporary.name()).map_err(said)?;
         let file = session.create(dir, txn, temporary.name(), kind::FILE, 0, false).map_err(said)?;
-        Ok(Incoming { session, dir, name, temporary, file, txn, written: 0, in_txn: 0 })
+        Ok(Incoming { session, grant, path, dir, name, temporary, file, txn, written: 0, in_txn: 0 })
     }
 
     pub fn write(&mut self, bytes: &[u8]) -> Result<(), Failure> {
@@ -247,20 +252,41 @@ impl<'a> Incoming<'a> {
     }
 
     /// All of it is there: it takes its place, on the disk when this returns.
+    /// If it cannot, nothing of it stays.
     pub fn finish(mut self) -> Result<(), Failure> {
+        match self.take_place() {
+            Ok(()) => {
+                let _ = self.session.close();
+                Ok(())
+            }
+            Err(failure) => {
+                self.abandon();
+                Err(failure)
+            }
+        }
+    }
+
+    fn take_place(&mut self) -> Result<(), Failure> {
         let (session, dir, txn) = (&mut self.session, self.dir, self.txn);
         remove_if_there(session, dir, txn, self.name).map_err(said)?;
         session.rename(dir, self.temporary.name(), dir, self.name, txn, false).map_err(said)?;
-        session.commit(txn, true).map_err(said_of_change)?;
-        let _ = self.session.close();
-        Ok(())
+        session.commit(txn, true).map(drop).map_err(said_of_change)
     }
 
     /// Not all of it came: nothing of it stays.
     pub fn abandon(mut self) {
         let _ = self.session.abort(self.txn);
-        let _ = remove_if_there(&mut self.session, self.dir, 0, self.temporary.name());
+        let removed = remove_if_there(&mut self.session, self.dir, 0, self.temporary.name());
         let _ = self.session.close();
+        // The service was restarted under it: what was committed is there still.
+        if removed.is_err_and(|error| error.session_lost())
+            && let Ok(mut session) = open(self.grant)
+        {
+            if let Ok(dir) = folder(&mut session, 0, split(self.path).0) {
+                let _ = remove_if_there(&mut session, dir, 0, self.temporary.name());
+            }
+            let _ = session.close();
+        }
     }
 }
 
