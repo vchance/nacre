@@ -419,7 +419,7 @@ The Raspberry Pi 4B (QEMU `raspi4b`, from a device tree in `scripts/`) is run to
 macOS and Linux (the stick image is written by the script itself, in Python; the
 Linux runs use TCG and need `qemu-system-x86`, `qemu-system-arm`, `dtc` and the
 edk2 firmware, `ovmf` on Debian); the `hvf` machines run only on a Mac. CI runs
-it on Linux with `--ci`. See CONTRIBUTING.md.
+it on Linux once a day with `--ci`. See CONTRIBUTING.md.
 
 Three machines of 8 cores also boot a kernel built with `--features scale`,
 which runs only `scale`: operations a second on 1, 2, 4 and 8 cores
