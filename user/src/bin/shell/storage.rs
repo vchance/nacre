@@ -71,7 +71,7 @@ fn folder(session: &mut Session, txn: u64, path: &str) -> Result<u64, Error> {
 }
 
 /// Carries out `command` through `grant`, printing to `out`. `interrupt` is
-/// signalled when Ctrl-C is pressed.
+/// signalled when Ctrl-C or the attention key is pressed.
 pub fn run(command: FileCommand<'_>, grant: u64, interrupt: u64, out: &mut impl Write) -> Result<(), FileError> {
     let mut session = Session::open(grant).map_err(|error| match error {
         // Nobody will ever receive: the root task gave up on it, or its disk.
@@ -79,8 +79,6 @@ pub fn run(command: FileCommand<'_>, grant: u64, interrupt: u64, out: &mut impl 
         Error::Status(status::FAILED) => FileError::Said("the disk's file system cannot be used"),
         error => said(error),
     })?;
-    // Typed before this command: not for it.
-    let _ = wait_until(interrupt, 0, 0);
     let mut stop = || wait_until(interrupt, 0, 0).is_ok();
     let done = match command {
         FileCommand::List(path) => list(&mut session, path, &mut stop, out),

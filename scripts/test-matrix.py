@@ -2951,7 +2951,7 @@ FILE_SCRIPTS = [
         (["argument missing", "> "], "run demo\r"),
         (["demo: type a line: "], "hello there\r"),
         (["demo: you typed: hello there", "> "], "write last before the power went\r"),
-        # Killed as soon as this is answered: it is on the disk by then.
+        # Killed as soon as this is answered: the writes have left the guest.
         (["wrote 22 bytes"], None),
     ],
     [
@@ -2979,7 +2979,7 @@ NO_FILES_SCRIPT = [
 
 def shell_files_machine():
     machine = dict(block_machine(), name="x86-virtio-blk-shell", kernel="shellfiles", runner=run_shell_files,
-                   note="types at the shell: files are written, and read after a power cut")
+                   note="types at the shell: files are written, and read after QEMU is killed")
     machine["command"] = [a.replace(block_file(STICK), nvme_file(STICK, "shellfiles")) for a in machine["command"]]
     return machine
 
@@ -2991,7 +2991,7 @@ def run_shell_files(machine, name, log, timeout):
     command = on_disk(machine, disk)
     texts, problems = [], []
 
-    def boot(step, script):
+    def boot(step, script, wrong=0):
         with open(log, "wb") as out:
             process = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=out, stderr=subprocess.STDOUT)
             try:
@@ -3004,8 +3004,8 @@ def run_shell_files(machine, name, log, timeout):
         found = [problem] if problem else []
         if PANIC.search(text):
             found.append(f"saw '{PANIC.search(text).group(0)}'")
-        if "WRONG" in text:
-            found.append("saw 'WRONG'")
+        if text.count("WRONG") != wrong:
+            found.append(f"saw 'WRONG' {text.count('WRONG')} times, expected {wrong}")
         problems.extend(f"{step}: {p}" for p in found + check_memory(text, machine["ram"]))
         return text
 
@@ -3020,6 +3020,19 @@ def run_shell_files(machine, name, log, timeout):
     boot("a partition that is not ours", NO_FILES_SCRIPT)
     if pool_partition(disk) != before:
         problems.append("a partition that is not ours was written")
+    # No table at all: the storage manager ends, and the shell does not wait
+    # for the deadline of one that hangs (90 s).
+    blank = bytes(os.path.getsize(disk))
+    with open(disk, "wb") as f:
+        f.write(blank)
+    began = time.monotonic()
+    # The storage manager says that there is none.
+    boot("a disk with no table", NO_FILES_SCRIPT, wrong=1)
+    if time.monotonic() - began > 60:
+        problems.append("a disk with no table held up the shell")
+    with open(disk, "rb") as f:
+        if f.read() != blank:
+            problems.append("a disk with no table was written")
     os.remove(disk)
     return "\n".join(texts), problems
 

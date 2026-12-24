@@ -859,7 +859,20 @@ fn start_shell(boot: &Boot, service: u64, files: Option<u64>) -> Result<u64, &'s
     let argument = if files.is_some() { user::link::shell::WITH_FILES } else { 0 };
     let shell = start(boot, "shell", argument, &capabilities[..count], SHELL_PAGES).ok_or("no shell")?;
     delete(service).map_err(|_| "could not delete")?;
+    // Room to supervise the disk: a service that is started anew takes four
+    // slots on the way.
+    forget_images(boot, &["shell", "demo", "crash"])?;
+    println!("root: {} slots are free beside the shell", user::slots::free());
     Ok(shell)
+}
+
+/// Deletes the capabilities to images that are not started again, which unmaps
+/// them.
+fn forget_images(boot: &Boot, names: &[&str]) -> Result<(), &'static str> {
+    for (_, slot) in boot.entries().filter(|(name, _)| names.contains(name)) {
+        delete(slot).map_err(|_| "could not delete an image")?;
+    }
+    Ok(())
 }
 
 /// The console and the shell; with a `shell-files` kernel the disk, the file
@@ -867,6 +880,7 @@ fn start_shell(boot: &Boot, service: u64, files: Option<u64>) -> Result<u64, &'s
 /// disk that cannot be used leaves a shell without files.
 fn interactive(boot: &Boot) -> Result<(), &'static str> {
     let terminal = Cell::new(Some(start_console(boot)?));
+    forget_images(boot, &["console"])?;
     if !boot.image("block").is_empty()
         && let Err(what) = virtio(boot, &terminal)
     {
@@ -1091,7 +1105,7 @@ fn virtio_steps(boot: &Boot, asked: &mut Option<u64>, terminal: &Cell<Option<u64
     // that may ask for `RANGE` and nothing else (not `SHUTDOWN`, not `RELEASE`).
     let range_cap = derive(driver_ep, SEND, nacre_blk::RANGE_BADGE).map_err(|_| "could not badge the driver for the storage manager's ranges")?;
     let manager = [
-        give(partitions, 2, SIGNAL, 0),
+        give(partitions, 2, SIGNAL, 1),
         give(store_cap, 0, SEND | GRANT, 0),
         give(client_ep, 1, RECEIVE, 0),
         give(range_cap, 3, SEND, 0),
@@ -1104,8 +1118,14 @@ fn virtio_steps(boot: &Boot, asked: &mut Option<u64>, terminal: &Cell<Option<u64
     // each answered within `DRIVER_CALL_WAIT_NS` or failed; the first failure
     // ends its discovery. So one call at its longest, then the time to give up
     // and exit, bounds the wait; slow successes are not what this is for.
-    wait_until(partitions, 0, clock().saturating_add(2 * nacre_blk::DRIVER_CALL_WAIT_NS))
+    // It says 1; that it ended instead, which it does when there is no table to
+    // serve, is 2.
+    user::domain_notify(store, partitions, 2).map_err(|_| "could not ask to be told of the storage manager's end")?;
+    let said = wait_until(partitions, 0, clock().saturating_add(2 * nacre_blk::DRIVER_CALL_WAIT_NS))
         .map_err(|_| "storage manager did not finish partition discovery")?;
+    if said & 1 == 0 {
+        return Err("the storage manager found nothing to serve");
+    }
     delete(partitions).map_err(|_| "could not release storage readiness notification")?;
     let esp_cap = derive(client_ep, SEND | GRANT, 1).map_err(|_| "could not badge the EFI partition")?;
     let data_cap = derive(client_ep, SEND | GRANT, 2).map_err(|_| "could not badge the data partition")?;
@@ -1133,6 +1153,7 @@ fn virtio_steps(boot: &Boot, asked: &mut Option<u64>, terminal: &Cell<Option<u64
     let files = start_files(boot, wiring::ROLE_DISK_SERVICE as u64, &service).ok_or("the file service did not start")?;
     delete(first_driver).map_err(|_| "could not release the file service's first capability")?;
     if shell {
+        forget_images(boot, &["store"])?;
         first_open(grants)?;
         delete(esp_cap).map_err(|_| "virtio-blk could not delete")?;
         domain_end(files).map_err(|_| "the file service did not end")?;

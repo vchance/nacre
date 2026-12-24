@@ -117,9 +117,6 @@ fn hear_crashes(boot: &Boot) -> Result<u64, Error> {
     Ok(faults)
 }
 
-/// The images that are not for `run`.
-const HIDDEN: [&str; 3] = ["console", "shell", "devicetree"];
-
 #[derive(Clone, Copy)]
 struct Job {
     number: u32,
@@ -198,6 +195,32 @@ impl Jobs {
             .flatten()
             .find(|j| j.number == number)
             .copied()
+    }
+
+    /// Whether `name` is for `run`: the root task gave this program its image.
+    fn runs(&self, name: &str) -> bool {
+        !self.boot.image(name).is_empty()
+    }
+
+    /// Does `work`, a command of the shell's own, with Ctrl-C signalling
+    /// `interrupt` as the attention key always does: the shell watches the
+    /// terminal as a program it runs would. What was pressed before is not for
+    /// it.
+    fn attended<T>(&mut self, work: impl FnOnce(&mut Self) -> T) -> T {
+        let watching = derive(CONSOLE, SEND | GRANT, LENT);
+        let _ = self.console.reset();
+        let _ = wait_until(self.interrupt, 0, 0);
+        if let Ok(endpoint) = watching {
+            if (Client { endpoint }).watch(self.interrupt, 1).is_err() {
+                println!("shell: Ctrl-C will not stop this; Ctrl-] will");
+            }
+            let _ = delete(endpoint);
+        }
+        let done = work(self);
+        // The watch goes, and so does a key pressed as the command ended.
+        let _ = self.console.reset();
+        let _ = wait_until(self.interrupt, 0, 0);
+        done
     }
 
     /// Takes back what was lent, if anything is, and returns the console to
@@ -294,7 +317,7 @@ impl System for Jobs {
         self.boot
             .entries()
             .map(|(name, _)| name)
-            .filter(|name| !HIDDEN.contains(name))
+            .filter(|name| self.runs(name))
             .nth(index)
     }
 
@@ -311,7 +334,7 @@ impl System for Jobs {
             .boot
             .entries()
             .map(|(n, _)| n)
-            .find(|&n| n == name && !HIDDEN.contains(&n))
+            .find(|&n| n == name && self.runs(n))
         else {
             return Err(RunError::NoSuchProgram);
         };
@@ -392,7 +415,7 @@ impl System for Jobs {
             return Err(FileError::Said("there is no file system"));
         }
         let interrupt = self.interrupt;
-        storage::run(command, FILES, interrupt, self)
+        self.attended(|shell| storage::run(command, FILES, interrupt, shell))
     }
 
     fn stats(&mut self) -> fmt::Result {
@@ -425,6 +448,19 @@ impl System for Jobs {
 
 fn setup(files: bool) -> Result<Jobs, Error> {
     let boot = Boot::read()?;
+    // What this program was given is where an answer's capabilities must not
+    // be told to go (`user::slots`).
+    for slot in [CONSOLE, abi::boot::INFO_SLOT as u64] {
+        user::slots::reserve(slot);
+    }
+    if files {
+        user::slots::reserve(FILES);
+    }
+    for (name, slot) in boot.entries() {
+        if !boot.image(name).is_empty() {
+            user::slots::reserve(slot);
+        }
+    }
     let interrupt = create_notification(BUDGET)?;
     let console = Client { endpoint: CONSOLE };
     console.watch(interrupt, 1).map_err(|_| Error::Refused)?;

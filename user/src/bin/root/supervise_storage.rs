@@ -697,7 +697,7 @@ fn restart_files(
                 println!("root: files given up after {restarts} restarts ({why:?})");
                 *given_up = true;
                 // The endpoint closes with its last `RECEIVE`: every client's call is `GONE`.
-                let _ = delete(st.files_ep);
+                close_files(st);
                 return;
             }
             // A rewire is issued by `driver_died`, not here.
@@ -861,7 +861,7 @@ fn driver_died(
                         // given up, and its clients get `GONE`.
                         drop_probe(&mut probe);
                         *given_up = true;
-                        let _ = delete(st.files_ep);
+                        close_files(st);
                         return;
                     }
                 }
@@ -951,13 +951,22 @@ fn stale_check(probe: u64) {
     let _ = delete(probe);
 }
 
+/// Closes the file service's endpoint, once: by the next time its slot may hold
+/// something else.
+fn close_files(st: &mut State<'_>) {
+    let endpoint = core::mem::replace(&mut st.files_ep, u64::from(user::NO_SLOT));
+    if endpoint != u64::from(user::NO_SLOT) {
+        let _ = delete(endpoint);
+    }
+}
+
 /// The pair is given up. The file service's endpoint closes, so every client's
 /// call is `GONE`. An NVMe driver is started once more, with no clients, only
 /// to flush and shut the drive down (`docs/design-restart.md` decision 6), if
 /// its function is intact.
 fn give_up_driver(st: &mut State<'_>, given_up: &mut bool, shutdown_start: bool) {
     *given_up = true;
-    let _ = delete(st.files_ep);
+    close_files(st);
     st.closed = true;
     if !(st.nvme && shutdown_start) {
         if st.nvme {
