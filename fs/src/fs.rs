@@ -184,10 +184,6 @@ impl Txn {
         let stays = self.over.values().filter(|over| !matches!(over, Over::Gone)).count();
         !self.grows && stays <= 1 && stays < self.over.len()
     }
-    /// The keys of everything it changes.
-    pub fn keys(&self) -> impl Iterator<Item = &Vec<u8>> {
-        self.over.keys()
-    }
     /// Whether the transaction changed anything.
     pub fn is_empty(&self) -> bool {
         self.over.is_empty()
@@ -1115,11 +1111,36 @@ impl<D: BlockDevice> Fs<D> {
         self.st.written.volume_node_bytes
     }
 
-    /// The most that a checkpoint writes of these nodes for changes of `keys`
-    /// keys, about: a path of each tree, and a leaf of each for every key.
-    pub fn tree_bytes_at_most(&self, keys: usize) -> u64 {
-        let (paths, trees) = self.objects.as_ref().map_or((self.tree.height(), 1), |o| (self.tree.height() + o.height(), 2));
-        (paths + trees * keys as u64) * NODE as u64
+    /// The bytes of a path from the root of each tree: what a checkpoint writes of
+    /// them for the smallest change.
+    pub fn path_bytes(&self) -> u64 {
+        (self.tree.height() + self.objects.as_ref().map_or(0, |o| o.height())) * NODE as u64
+    }
+
+    /// Everything `txn` changes, and for each the most bytes of tree nodes that a
+    /// checkpoint writes for it, about, beside [`Self::path_bytes`].
+    pub fn tree_bytes_at_most(&self, txn: &Txn) -> Vec<(Vec<u8>, u64)> {
+        // A chunk's item, in nodes that may be half empty. Format 2 copies it for
+        // the version before, and takes the old one away.
+        let (trees, chunk) = if self.objects.is_some() { (2, 512) } else { (1, 256) };
+        let most = |k: &Vec<u8>, over: &Over| {
+            let Ok((_, kind, _)) = format::object_key_parts(k) else { return 0 };
+            let leaves = trees * NODE as u64;
+            match over {
+                // Those taken away from a file are side by side, and the leaf of
+                // its record is counted beside them.
+                Over::Gone if kind == item::CHUNK => chunk,
+                // All the chunks of the file, for its version before.
+                Over::Put(record) if kind == item::RECORD && self.objects.is_some() => {
+                    let chunks = format::decode_object(self.version, record).map_or(u64::MAX, |r| {
+                        if r.inline() { 0 } else { r.size.div_ceil(r.chunk_size().max(1)) }
+                    });
+                    leaves + chunks.saturating_mul(chunk)
+                }
+                _ => leaves,
+            }
+        };
+        txn.over.iter().map(|(k, over)| (k.clone(), most(k, over))).collect()
     }
 
     /// [`Self::commit`], by one of the clients [`Self::log_has_room`] tells

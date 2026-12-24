@@ -18,17 +18,25 @@ change the badge of the capability it holds.
   because each may push a version out of history. Nothing is given back for a file
   removed.
 - A commit counts the blocks of its content. The nodes of the trees are counted
-  when a checkpoint has written them: all it wrote, but no more than a path of each
-  tree and a leaf of each for every item the grant changed. How many a change takes
-  depends on where in the trees it is, so it is not known before.
-- **Until then a client is held to the most that its waiting changes can cost.** If
-  that is more than its cap has left, the next commit answers `FULL` and can be
-  tried again after the checkpoint, which is then made at the end of the 20 ms gap
-  and not after 5 seconds. If the cap is used up the answer is `NO_SPACE`.
+  when a checkpoint has written them: all it wrote, but no more than the grant's own
+  changes can have needed. That most is a path of each tree and a leaf of each for
+  every item changed; in a pool of format 2 also the places of all chunks of a
+  changed file, which are copied for its version before. How many it really takes
+  depends on where in the trees a change is, so it is not known earlier.
+- **Until then a client is held to that most.** If what waits for the checkpoint may
+  need more than the cap has left, the next commit answers `FULL`, and the
+  checkpoint is made at the end of the 20 ms gap and not after 5 seconds. Then the
+  commit fits or answers `NO_SPACE`, unless the same grant changed something else
+  first. Requests of others that wait for a checkpoint are not delayed by this.
 - What is changed again before the next checkpoint is counted once.
-- One commit by itself is let through, so a client can pass its cap by the nodes of
-  one commit. Measured with a cap of 2 MiB: single changes of any kind ended at 1.0
-  to 1.2 times the cap, and transactions of 250 files spread over 20,000 at 1.5.
+- A commit with nothing waiting may pass what is left, or nobody could use the last
+  of a cap, but one that may need more than a whole cap answers `NO_SPACE`. The work
+  can be split. So about twice the cap is the most, and three times with removals.
+  Measured with a cap of 2 MiB: single changes ended at 1.0 to 1.2 times, removals at
+  2.1. With a small cap a large transaction may be refused that would have fitted: 1
+  MiB allows about 60 files changed in one.
+- In a pool of format 2 a client cannot change a file at all if the places of its
+  chunks, 512 bytes for each as if none were missing, are more than its cap.
 - **A client may pay for nodes that others would have made it share.** In a pool of
   1,500 files, one that writes a byte every 20 ms beside a client that asks for a
   checkpoint each time used up 2 MiB after 63 writes; alone, with a checkpoint every

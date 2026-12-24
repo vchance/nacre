@@ -3,6 +3,7 @@
 //! conflict log has no room.
 
 use nacre_files::proto::{self, BUFFER, DURABLE, ROOT_HANDLE, capped, kind, op, status};
+use nacre_files::service::group::Submitted;
 use nacre_files::service::{Clock, Config, Service};
 use nacre_fs::{FormatOptions, Fs, MemDevice, OWNER_KEYS, Stamp, WallClock};
 
@@ -19,7 +20,11 @@ struct Rig {
 
 impl Rig {
     fn new() -> Self {
-        let fs = Fs::format(MemDevice::new(32768), FormatOptions::default()).unwrap();
+        Self::of_format(FormatOptions::default().version)
+    }
+
+    fn of_format(version: u32) -> Self {
+        let fs = Fs::format(MemDevice::new(32768), FormatOptions { version, ..FormatOptions::default() }).unwrap();
         Self { service: Service::new(fs, Config::F3), buffer: vec![0; BUFFER], now: 1000 * MS }
     }
 
@@ -256,6 +261,82 @@ fn a_burst_is_told_to_wait() {
     assert_eq!(longer(&mut rig, done), status::OK);
 }
 
+/// One transaction may pass what is left, but not need more than a whole cap.
+#[test]
+fn one_commit_is_held_to_a_cap_too() {
+    let mut rig = Rig::new();
+    let (greedy, normal) = (rig.open(capped(GREEDY, 1)), rig.open(NORMAL));
+    for n in 0..400 {
+        let file = rig.create(normal, 0, &format!("file {n:04}"));
+        rig.ok(normal, op::RELEASE, [file, 0, 0, 0], &[]);
+    }
+    for (files, answer) in [(400, status::NO_SPACE), (50, status::OK)] {
+        let txn = rig.ok(greedy, op::BEGIN, [0; 4], &[]);
+        for n in 0..files {
+            let file = rig.ok(greedy, op::LOOKUP, [ROOT_HANDLE, txn, 9, 0], format!("file {n:04}").as_bytes());
+            rig.ok(greedy, op::TRUNCATE, [file, txn, 8192, 0], &[]);
+            rig.ok(greedy, op::RELEASE, [file, 0, 0, 0], &[]);
+        }
+        assert_eq!(rig.call(greedy, op::COMMIT, [txn, 0, 0, 0], &[]).0, answer, "{files} files");
+    }
+}
+
+/// In a pool of format 2 a new version of a file copies the places of all its
+/// chunks.
+#[test]
+fn the_versions_of_a_large_file_count() {
+    const CAP: u64 = 4 << 20;
+    let mut rig = Rig::of_format(2);
+    let (greedy, normal) = (rig.open(capped(GREEDY, 4)), rig.open(NORMAL));
+    let big = rig.ok(normal, op::CREATE, [ROOT_HANDLE, 0, 3, kind::FILE | 12 << 16], b"big");
+    for n in 0..256 {
+        assert_eq!(rig.write(normal, 0, big, n << 16, &[1; 65536]), status::OK);
+    }
+    let theirs = rig.ok(greedy, op::LOOKUP, [ROOT_HANDLE, 0, 3, 0], b"big");
+    let before = free(&mut rig, normal);
+    let writes = (0..1000u64).take_while(|n| patient(&mut rig, greedy, op::WRITE | DURABLE, [theirs, 0, n % 5 * 4096, 1], b"x").0 == status::OK);
+    assert!((2..100).contains(&writes.count()));
+    let lost = (before - free(&mut rig, normal)) * 4096;
+    assert!(lost < 2 * CAP, "{lost} bytes stored");
+}
+
+/// The program's loop: who waits for a checkpoint gets it at the next one that may
+/// be made, also when a client near its cap wants it early.
+#[test]
+fn a_client_near_its_cap_delays_nobody() {
+    let mut rig = Rig::new();
+    let (greedy, normal) = (rig.open(capped(GREEDY, 1)), rig.open(NORMAL));
+    let theirs = rig.create(normal, 0, "theirs");
+    let files: Vec<u64> = (0..25).map(|n| rig.create(greedy, 0, &format!("g{n}"))).collect();
+    free(&mut rig, normal);
+    let (mut asked, mut answered) = (None, 0);
+    for n in 0..30_000usize {
+        rig.now += MS / 10;
+        let clock = Clock { monotonic: rig.now, wall: WallClock::Unconfirmed, stamp: Stamp { boot: [7; 16], monotonic: rig.now, wall: None } };
+        rig.service.tick(&clock);
+        if rig.service.due().is_some_and(|due| due <= rig.now) {
+            let flushed = rig.service.flush(&clock);
+            assert!(flushed.iter().all(|f| f.reply.status == status::OK));
+            answered += flushed.len();
+            asked = None;
+        }
+        rig.buffer[0] = n as u8;
+        match asked {
+            None => {
+                let words = [theirs, 0, 0, 1];
+                let submitted = rig.service.request_grouped(normal, 7, op::WRITE | DURABLE, words, &mut rig.buffer, &clock);
+                assert!(matches!(submitted, Submitted::Parked));
+                asked = Some(rig.now);
+            }
+            Some(at) => {
+                assert!(rig.now - at <= Config::F3.checkpoint_gap + MS, "waited {} ms", (rig.now - at) / MS);
+                rig.service.request_grouped(greedy, 8, op::WRITE, [files[n % 25], 0, 0, 1], &mut rig.buffer, &clock);
+            }
+        }
+    }
+    assert!(answered > 100);
+}
+
 /// Another client's many changes do not pay for a client's few expensive ones.
 #[test]
 fn a_busy_neighbour_does_not_pay() {
@@ -398,7 +479,9 @@ fn a_large_file_can_be_removed() {
     let mut rig = Rig::new();
     let (one, other) = (rig.open(GREEDY), rig.open(NORMAL));
     let txn = rig.ok(other, op::BEGIN, [0; 4], &[]);
-    for (name, truncate) in [("a", false), ("b", true)] {
+    // One with a cap can do it too: what goes lies side by side.
+    let small = rig.open(capped(0x3_0000 | 0x7ff, 4));
+    for (name, truncate, who) in [("a", false, one), ("b", true, one), ("c", false, small)] {
         let file = rig.create(one, 0, name);
         for n in 0..OWNER_KEYS as u64 + 100 {
             assert_eq!(rig.write(one, 0, file, n * (128 << 10), b"x"), status::OK, "chunk {n}");
@@ -406,7 +489,7 @@ fn a_large_file_can_be_removed() {
         if truncate {
             rig.ok(one, op::TRUNCATE, [file, 0, 0, 0], &[]);
         }
-        rig.ok(one, op::REMOVE, [ROOT_HANDLE, 0, 1, 0], name.as_bytes());
+        rig.ok(who, op::REMOVE, [ROOT_HANDLE, 0, 1, 0], name.as_bytes());
     }
     rig.ok(other, op::COMMIT, [txn, 0, 0, 0], &[]);
 }

@@ -522,7 +522,9 @@ impl<D: BlockDevice + Clone> Service<D> {
         let Some(fs) = self.fs.as_mut() else { return };
         fs.set_time(clock.stamp);
         let before = fs.info().sequence;
-        if fs.unsaved() && now.saturating_sub(self.last_checkpoint) >= within {
+        // What parked requests wait for is made and answered by `flush`, no later:
+        // made here, they would wait for another gap.
+        if self.parked.is_empty() && fs.unsaved() && now.saturating_sub(self.last_checkpoint) >= within {
             let _ = fs.checkpoint();
         }
         if now.saturating_sub(self.last_retention) >= self.config.retention_every {
