@@ -41,6 +41,8 @@ const FUNCTION: u64 = 2;
 const SERVING: u64 = 3;
 /// The signal that says a traced request is in flight (`blockserve::set_inflight`).
 const INFLIGHT: u64 = 4;
+/// The notification that arms a `driver-stuck=N` end (given to the first instance only).
+const STUCK_ARM: u64 = 5;
 /// BAR0, at most 64 MiB.
 const BAR_AT: usize = 0x4000_5000_0000;
 const BAR_MOST: usize = 64 << 20;
@@ -98,6 +100,11 @@ fn main(argument: usize) {
     }
     user::blockserve::set_trace(asked.trace);
     user::blockserve::set_stuck_at(nacre_blk::driver::stuck_at(argument as u64));
+    if nacre_blk::driver::stuck_at(argument as u64) != 0 && asked.function_given {
+        // The supervisor gave a notification that arms the count (`driver-stuck=N`).
+        slots::reserve(STUCK_ARM);
+        user::blockserve::set_stuck_arm(STUCK_ARM);
+    }
     if asked.instance != 0 {
         println!("nvme: instance {}", asked.instance);
     }

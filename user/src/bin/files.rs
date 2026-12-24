@@ -24,6 +24,7 @@ use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use nacre_files::attach::{self, Attachment, Caller, Verdict};
 use nacre_files::open::{self, Opened};
 use nacre_files::proto::{self, BUFFER, SESSIONS, kind, mark, op, status};
+use nacre_files::service::group::{self, Replies, Submitted};
 use nacre_files::service::{Clock, Config, Interrupted, Service};
 use nacre_fs::device::{BLOCK, BlockDevice, DeviceError, DeviceInfo};
 use nacre_fs::{FormatOptions, Fs, Retention, Stamp, WallClock};
@@ -36,12 +37,16 @@ use user::{
 
 user::program!(main);
 
+/// The service does not group durable commits (`wiring::UNGROUPED`).
+static UNGROUPED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
 fn main(argument: usize) {
     // What the root task put in the table, before the library hands the
     // slots to anything else.
     slots::reserve(wiring::SERVICE);
     slots::reserve(wiring::CLOCK);
     let instance = (argument >> wiring::ROLE_BITS) as u32;
+    UNGROUPED.store(argument as u64 & wiring::UNGROUPED != 0, Ordering::Relaxed);
     match argument & ((1 << wiring::ROLE_BITS) - 1) {
         wiring::ROLE_SERVICE => {
             let error = serve(instance);
@@ -60,7 +65,7 @@ fn main(argument: usize) {
             let error = serve_disk_range(instance);
             println!("files: WRONG, the service stopped: {error:?}");
         }
-        wiring::ROLE_NOTE => match note() {
+        wiring::ROLE_NOTE => match note(argument) {
             Ok(()) => {}
             Err(error) => println!("files: WRONG, the data partition client failed: {error:?}"),
         },
@@ -763,6 +768,9 @@ enum Served {
     /// The driver went under it: nothing was answered, and the service holds
     /// the request ([`Service::take_interrupted`]).
     Lost,
+    /// Applied and not answered: it waits for the checkpoint its group
+    /// shares, bound to the reply object it came with (group commit).
+    Held,
 }
 
 /// Everything the service's loop works on besides the pool.
@@ -773,9 +781,47 @@ struct Server<D: BlockDevice + Clone> {
     sleep: u64,
     boot: [u8; 16],
     disk: Option<bool>,
+    /// The reply objects not bound to a call: one pool for both kinds of
+    /// parked call, those applied and waiting for a checkpoint (`Held`) and
+    /// those kept while the driver is gone (`Waiting`).
+    replies: Replies,
+    /// Requests taken since a checkpoint fell due (`group::DRAIN_MAX`).
+    drained: usize,
 }
 
 impl<D: BlockDevice + Clone> Server<D> {
+    /// A reply object to receive with while a call stays bound to the current
+    /// one, if `needed`: from the pool, or, with no pool (commits not grouped),
+    /// made for the call that waits for the driver (W2).
+    fn fresh(&mut self, needed: bool) -> Option<u64> {
+        if !needed {
+            return None;
+        }
+        if self.replies.exhausted() && self.replies.may_make(slots::free()) {
+            // Made when wanted, while the slots keep what a full set of
+            // sessions needs (`group::MAKE_ABOVE`).
+            if let Ok(made) = create_reply(BUDGET) {
+                self.replies.add(made);
+            }
+        }
+        self.replies.take()
+    }
+
+    /// Whether a call can be kept now: an object is idle or may be made.
+    fn can_keep(&self) -> bool {
+        self.replies.can_take(slots::free())
+    }
+
+    /// A reply object answered: idle again; with no grouping, deleted.
+    fn release(&mut self, object: u64) {
+        if UNGROUPED.load(Ordering::Relaxed) {
+            let _ = delete(object);
+            self.replies.forget();
+        } else {
+            self.replies.give(object);
+        }
+    }
+
     /// One request of the session in `slot`, from the copy of its bytes to the
     /// answer. Nothing is answered if the driver went under it.
     fn serve(&mut self, answer: u64, slot: usize, label: u32, words: [u64; 4]) -> Served {
@@ -791,16 +837,21 @@ impl<D: BlockDevice + Clone> Server<D> {
                 if let Err(lost) = copied {
                     panic!("the service lost its own memory at {:#x}", lost.address);
                 }
-                let wait = self.service.delay(label, clock());
-                if wait != 0 {
-                    let _ = wait_until(self.sleep, 0, clock() + wait);
-                }
                 let began = clock();
-                let done = self.service.request(slot, label, words, &mut self.private, &now(self.boot));
+                // A request that must be durable is applied and waits, bound
+                // to `answer`, for the checkpoint its group shares.
+                let submitted = if UNGROUPED.load(Ordering::Relaxed) {
+                    Submitted::Done(self.service.request(slot, label, words, &mut self.private, &now(self.boot)))
+                } else {
+                    self.service.request_grouped(slot, answer, label, words, &mut self.private, &now(self.boot))
+                };
                 if self.service.detached() {
                     return Served::Lost;
                 }
-                self.outcome(slot, label, done, began)
+                match submitted {
+                    Submitted::Done(done) => self.outcome(slot, label, done, began),
+                    Submitted::Parked => return Served::Held,
+                }
             }
         };
         self.send(answer, slot, label, outcome);
@@ -839,6 +890,45 @@ impl<D: BlockDevice + Clone> Server<D> {
                 panic!("the service lost its own memory at {:#x}", lost.address);
             }
             Message::new(done.status, done.words)
+        }
+    }
+
+    /// Makes the checkpoint the parked commits share and answers each of them,
+    /// after it: the answers are sent only once the service has returned,
+    /// which is after the checkpoint's last flush. If the driver went under
+    /// the checkpoint nothing is answered: the group waits, whole, for the
+    /// rewire ([`Server::answer_group`] after it). Never while detached.
+    fn flush_group(&mut self) {
+        if self.service.detached() {
+            return;
+        }
+        let began = clock();
+        let flushed = self.service.flush(&now(self.boot));
+        self.drained = 0;
+        if self.disk.is_some() && !flushed.is_empty() {
+            user::storetime::durable(clock().saturating_sub(began));
+        }
+        self.send_group(flushed);
+    }
+
+    /// Sends what a flush, or the resolution after a rewire, answered.
+    fn send_group(&mut self, flushed: alloc::vec::Vec<nacre_files::service::group::Flushed>) {
+        for one in flushed {
+            let place = &mut self.shared[one.slot];
+            if one.reply.out != 0 {
+                // SAFETY: the buffer is the service's own memory, `BUFFER` bytes
+                // mapped at `place.at`; `out` is at most `ID_BYTES`.
+                if let Err(lost) = unsafe { guarded::copy_out(&one.bytes[..one.reply.out], place.at as *mut u8) } {
+                    panic!("the service lost its own memory at {:#x}", lost.address);
+                }
+            }
+            let sent = reply(one.ticket, &Message::new(one.reply.status, one.reply.words));
+            if sent == Err(Error::Gone) {
+                // The client went while it waited: its session goes with it.
+                self.service.close(one.slot);
+                self.shared[one.slot].reclaim();
+            }
+            self.release(one.ticket);
         }
     }
 
@@ -884,20 +974,37 @@ fn run_service<D: Rewirable>(
 ) -> Result<core::convert::Infallible, Error> {
     // Before any thread but this one, and nothing else calls `recover`.
     guarded::arm()?;
+    // The reply object the next call is received with, and the others: a
+    // call kept (parked) keeps its own until it is answered, whether it waits
+    // for a checkpoint its group shares or for the driver's replacement
+    // (`docs/design-storage-perf.md` 4.13). Made once.
     let mut answer = create_reply(BUDGET)?;
     // Never signalled: waiting on it with a deadline is how the service
-    // holds a request back.
+    // waits for the checkpoint a group of commits shares.
     let sleep = create_notification(BUDGET)?;
     let mut shared = [Shared { snapshot: None, memory: 0, at: 0, token: None }; SESSIONS];
     for (n, slot) in shared.iter_mut().enumerate() {
         *slot = Shared { snapshot: None, memory: allocate(BUFFER / PAGE)?, at: BUFFERS_AT + n * BUFFER_SPAN, token: None };
         map(slot.memory, slot.at)?;
     }
-    // The heap in one object: this program has few slots, and they are the
-    // sessions' (`docs/filesystem-service.md`, "Slots").
+    // The table has `abi::SLOTS` slots (docs/ipc.md): what a full set of
+    // sessions needs is kept free (a token each, and the three of an `OPEN`
+    // and the next receive: `outcome`'s `spare`), and the reply objects of
+    // parked calls are made from the rest. With fewer than one, durable
+    // commits are not grouped (each is made durable inside its request).
+    // The heap in one object, before the count: it takes a slot, and this
+    // program has few, which are the sessions' (`docs/filesystem-service.md`,
+    // "Slots").
     if !user::heap::reserve(HEAP_BYTES) {
         println!("files: the budget does not pay for a heap of {} KiB in one piece", HEAP_BYTES / 1024);
     }
+    // Room for a full set of sessions first: the reply objects of parked calls
+    // are made later, from what is left, and given up when it runs short.
+    if !group::slots_fit(slots::free()) {
+        println!("files: WRONG, {} free capability slots do not leave room for {SESSIONS} sessions", slots::free());
+        return Err(Error::Full);
+    }
+    println!("files: {} slots are free for sessions and the reply objects of calls kept", slots::free());
     // Neither identifier is a secret: the times of this start will do.
     let started = now([0; 16]);
     let mut boot = [0u8; 16];
@@ -940,7 +1047,7 @@ fn run_service<D: Rewirable>(
         println!("files: WRONG, instance {instance} is past the limit");
         return Err(Error::Invalid);
     };
-    let mut server = Server { service, shared, private: vec![0u8; BUFFER], sleep, boot, disk };
+    let mut server = Server { service, shared, private: vec![0u8; BUFFER], sleep, boot, disk, replies: Replies::default(), drained: 0 };
     // The device as the pool has it now: the old one is what a rewire is
     // checked against.
     let mut current = device;
@@ -972,14 +1079,59 @@ fn run_service<D: Rewirable>(
             return Err(Error::TimedOut);
         }
         reap(&mut server.service, &mut server.shared);
-        let deadline = attachment.deadline().unwrap_or_else(|| server.service.next_deadline(clock()));
+        for ticket in server.service.take_orphans() {
+            // A call applied and waiting whose session closed: its outcome is
+            // unknown to it.
+            let _ = reply(ticket, &Message::new(status::NO_SESSION, [0; 4]));
+            server.release(ticket);
+        }
+        if server.service.parked() == 0 {
+            // Nothing waits (a group may have emptied through orphans).
+            server.drained = 0;
+        }
+        // Commits wait for one checkpoint, made at `due`: after the commits
+        // already queued are taken (at most `DRAIN_MAX`), or when it is due
+        // and nothing is queued. Never while detached: the group waits for
+        // the rewire (`Service::due` is `None` then).
+        let (deadline, checkpoint_due) = if let Some(deadline) = attachment.deadline() {
+            (deadline, false)
+        } else {
+            match group::step(server.service.due(), clock(), server.service.next_deadline(clock()), server.drained) {
+                group::Step::Flush => {
+                    flush_and_watch(&mut server, &mut attachment);
+                    continue;
+                }
+                group::Step::Receive { deadline, due } => (deadline, due),
+            }
+        };
         // One capability may come with a call: the token, at `OPEN`, or the
         // new range, at `REWIRE`.
-        let incoming = match receive(wiring::SERVICE, answer, 1, deadline) {
+        // With no free slot there is no window for a capability: the call is
+        // received without one and an `OPEN` is refused, rather than the
+        // service ending (`slots::free` is the library's own count).
+        make_room(&mut server, &mut attachment);
+        let accept = u64::from(slots::free() > 0);
+        let incoming = match receive(wiring::SERVICE, answer, accept, deadline) {
             Ok(incoming) => incoming,
-            Err(Error::TimedOut) => continue,
-            Err(error) => return Err(error),
+            Err(Error::TimedOut) => {
+                if !attachment.detached() && server.service.due().is_some_and(|due| clock() >= due) {
+                    flush_and_watch(&mut server, &mut attachment);
+                }
+                continue;
+            }
+            Err(error) => {
+                println!("files: WRONG, receive failed: {error:?}");
+                return Err(error);
+            }
         };
+        if checkpoint_due {
+            server.drained += 1;
+        }
+        if accept == 0 && incoming.message.label == op::OPEN {
+            println!("files: no free capability slot: an OPEN is refused");
+            let _ = reply(answer, &Message::new(status::FULL, [0; 4]));
+            continue;
+        }
         let (label, words) = (incoming.message.label, incoming.message.words);
         let came = Some(u64::from(incoming.message.slots[0])).filter(|&slot| slot != u64::from(user::NO_SLOT));
         let supervisor = incoming.badge == proto::REWIRE_BADGE;
@@ -1083,12 +1235,12 @@ fn run_service<D: Rewirable>(
             Verdict::Park => {
                 // Keep the caller bound to this reply object and receive with
                 // another: the call waits, it is not lost (docs/restart-w2.md).
-                match create_reply(BUDGET) {
-                    Ok(fresh) => {
+                match server.fresh(true) {
+                    Some(fresh) => {
                         attachment.park(slot, Waiting { reply: answer, badge: incoming.badge, label, words, interrupted: None });
                         answer = fresh;
                     }
-                    Err(_) => {
+                    None => {
                         let _ = reply(answer, &plain(status::FULL, [0; 4]));
                     }
                 }
@@ -1099,24 +1251,93 @@ fn run_service<D: Rewirable>(
                 continue;
             }
         }
-        if let Served::Lost = server.serve(answer, slot, label, words) {
-            // The driver went under this request. Its caller stays bound to
-            // this reply object; the request is answered after the rewire.
-            println!("files: the storage driver is gone under a request; waiting for the supervisor to say where the new one is");
-            attachment.lost(clock());
-            let interrupted = server.service.take_interrupted().map(|i| (i, 0));
-            match (create_reply(BUDGET), interrupted) {
-                (Ok(fresh), Some(_)) => {
-                    attachment.park_interrupted(slot, Waiting { reply: answer, badge: incoming.badge, label, words, interrupted });
-                    answer = fresh;
-                }
-                _ => {
-                    // Nothing to keep it with: it is told its outcome is unknown.
-                    let _ = reply(answer, &plain(status::FAILED, [0; 4]));
+        // A request that waits for a checkpoint needs a reply object to
+        // receive the next call with: if every one is bound, the checkpoint
+        // is waited for first (attached here: a detached service parks).
+        // (Not grouped: nothing waits, and the pool is empty by design.)
+        if !UNGROUPED.load(Ordering::Relaxed) && !server.can_keep() {
+            wait_gap_and_flush(&mut server, &mut attachment);
+            if !server.can_keep() {
+                let _ = reply(answer, &Message::new(status::FULL, [0; 4]));
+                continue;
+            }
+        }
+        match server.serve(answer, slot, label, words) {
+            Served::Replied => {}
+            Served::Held => {
+                // Not answered: the call stays bound to `answer`.
+                let Some(next) = server.fresh(true) else { return Err(Error::Invalid) };
+                answer = next;
+            }
+            Served::Lost => {
+                // The driver went under this request. Its caller stays bound to
+                // this reply object; the request is answered after the rewire.
+                println!("files: the storage driver is gone under a request; waiting for the supervisor to say where the new one is");
+                attachment.lost(clock());
+                let interrupted = server.service.take_interrupted().map(|i| (i, 0));
+                // An object is taken only to keep a request that can be
+                // answered after the rewire: taken for none, it would be lost.
+                match (server.fresh(interrupted.is_some()), interrupted) {
+                    (Some(fresh), Some(_)) => {
+                        attachment.park_interrupted(slot, Waiting { reply: answer, badge: incoming.badge, label, words, interrupted });
+                        answer = fresh;
+                    }
+                    _ => {
+                        // Nothing to keep it with: it is told its outcome is unknown.
+                        let _ = reply(answer, &plain(status::FAILED, [0; 4]));
+                    }
                 }
             }
         }
     }
+}
+
+/// Slots for the next receive and an `OPEN` (`group::SHRINK_BELOW`): idle
+/// reply objects are given up, and if that is not enough the group's
+/// checkpoint is made, which frees those of the calls it answers.
+fn make_room<D: Rewirable>(server: &mut Server<D>, attachment: &mut Attachment<Waiting>) {
+    for round in 0..2 {
+        while slots::free() < group::SHRINK_BELOW {
+            match server.replies.give_up() {
+                Some(object) => {
+                    let _ = delete(object);
+                }
+                None => break,
+            }
+        }
+        if slots::free() >= group::SHRINK_BELOW || round == 1 || attachment.detached() || server.service.parked() == 0 {
+            return;
+        }
+        flush_and_watch(server, attachment);
+    }
+}
+
+/// The checkpoint of the group, and a driver that went under it: the group
+/// waits, whole, for the rewire.
+fn flush_and_watch<D: Rewirable>(server: &mut Server<D>, attachment: &mut Attachment<Waiting>) {
+    server.flush_group();
+    if server.service.detached() {
+        println!("files: the storage driver is gone under a checkpoint; waiting for the supervisor to say where the new one is");
+        attachment.lost(clock());
+    }
+}
+
+/// Waits out the gap (until it has really passed: an early return of the
+/// wait must not make a checkpoint the rate bound forbids) and makes the
+/// checkpoint, to free reply objects. Not when detached: the group is held
+/// until the reattach.
+fn wait_gap_and_flush<D: Rewirable>(server: &mut Server<D>, attachment: &mut Attachment<Waiting>) {
+    if attachment.detached() {
+        return;
+    }
+    while let Some(due) = server.service.due() {
+        let left = group::remaining(clock(), due);
+        if left == 0 {
+            break;
+        }
+        let _ = wait_until(server.sleep, 0, clock().saturating_add(left));
+    }
+    flush_and_watch(server, attachment);
 }
 
 /// `REWIRE`: the driver was replaced; `range` is the new one's. Joins it,
@@ -1188,6 +1409,17 @@ fn rewire<D: Rewirable>(
     attachment.rewired();
     println!("files: reattached (driver instance {driver}, generation {:#x})", server.service.generation());
     let _ = reply(answer, &Message::new(status::OK, [0; 4]));
+    // The group that waited for a checkpoint when the driver went: every
+    // member is answered by what the pool holds now, once, and none is
+    // applied again. Before the calls that waited without being run.
+    let resolved = server.service.resolve_parked();
+    if server.service.take_alarm() {
+        println!("files: WRONG, the pool after the rewire is older than a commit that was waiting for a checkpoint began on: answered FAILED");
+    }
+    if !resolved.is_empty() {
+        println!("files: {} commits that waited for a checkpoint are answered by the pool after the rewire", resolved.len());
+    }
+    server.send_group(resolved);
     drain(server, attachment);
 }
 
@@ -1201,26 +1433,29 @@ fn drain<D: Rewirable>(server: &mut Server<D>, attachment: &mut Attachment<Waiti
         // The client may have gone and its place been given to another.
         let Some(slot) = server.service.session_of(waiting.badge) else {
             let _ = reply(waiting.reply, &Message::new(status::NO_SESSION, [0; 4]));
-            let _ = delete(waiting.reply);
+            server.release(waiting.reply);
             continue;
         };
         match waiting.interrupted.take() {
             None => {
-                if let Served::Lost = server.serve(waiting.reply, slot, waiting.label, waiting.words) {
-                    // Its own run met the loss: it is the interrupted one now.
-                    attachment.lost(clock());
-                    match server.service.take_interrupted() {
-                        Some(i) => {
-                            waiting.interrupted = Some((i, 0));
-                            attachment.put_back(nacre_files::attach::Parked { slot, what: waiting });
-                        }
-                        None => {
-                            let _ = reply(waiting.reply, &Message::new(status::FAILED, [0; 4]));
-                            let _ = delete(waiting.reply);
+                match server.serve(waiting.reply, slot, waiting.label, waiting.words) {
+                    Served::Lost => {
+                        // Its own run met the loss: it is the interrupted one now.
+                        attachment.lost(clock());
+                        match server.service.take_interrupted() {
+                            Some(i) => {
+                                waiting.interrupted = Some((i, 0));
+                                attachment.put_back(nacre_files::attach::Parked { slot, what: waiting });
+                            }
+                            None => {
+                                let _ = reply(waiting.reply, &Message::new(status::FAILED, [0; 4]));
+                                server.release(waiting.reply);
+                            }
                         }
                     }
-                } else {
-                    let _ = delete(waiting.reply);
+                    // Applied, and bound to its reply object still, until the checkpoint.
+                    Served::Held => {}
+                    Served::Replied => server.release(waiting.reply),
                 }
             }
             Some((interrupted, reruns)) => {
@@ -1250,7 +1485,7 @@ fn drain<D: Rewirable>(server: &mut Server<D>, attachment: &mut Attachment<Waiti
                     waiting.label, outcome.label
                 );
                 server.send(waiting.reply, slot, waiting.label, outcome);
-                let _ = delete(waiting.reply);
+                server.release(waiting.reply);
             }
         }
     }
@@ -1286,7 +1521,7 @@ fn reap<D: BlockDevice + Clone>(service: &mut Service<D>, shared: &mut [Shared; 
 
 /// Counts the boots of this pool in `/boots`, so that one boot can see what an
 /// earlier one wrote (`docs/design-files-on-disk.md` section 3).
-fn note() -> Result<(), &'static str> {
+fn note(argument: usize) -> Result<(), &'static str> {
     let Some(mut session) = served()? else { return Ok(()) };
     let (file, boots) = match session.lookup(proto::ROOT_HANDLE, 0, "boots") {
         Ok(file) => (Some(file), read_boots(&mut session, file)?),
@@ -1302,36 +1537,99 @@ fn note() -> Result<(), &'static str> {
     session.write(file, txn, 0, &now.to_le_bytes(), false).map_err(|_| "could not write")?;
     session.commit(txn, true).map_err(|_| "could not commit")?;
     println!("files: boot {now} of this pool");
-    churn(&mut session)
+    // A second client, in a thread with a session of its own, commits at the
+    // same time: the service groups their commits (`docs/design-storage-perf.md`
+    // 4.13), and a kill may land among a group's checkpoint.
+    if argument as u64 & wiring::NOTE_SHORT != 0 {
+        SECOND_COUNT.store(CHURN_SECOND_SHORT, core::sync::atomic::Ordering::SeqCst);
+    }
+    let second = start_second_churn();
+    let result = churn(&mut session, "", CHURN);
+    if let Some(done) = second {
+        let _ = wait_until(done, 0, clock().saturating_add(RESTART_WAIT));
+    }
+    result
+}
+
+/// The notification the second churning client signals when it ends.
+static SECOND_DONE: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+/// Where its stack is mapped, and how many pages it has.
+const SECOND_STACK_AT: usize = 0x4000_a800_0000;
+const SECOND_STACK_PAGES: usize = 16;
+
+extern "C" fn second_churn(_: usize) -> ! {
+    match served() {
+        Ok(Some(mut session)) => {
+            if let Err(error) = churn(&mut session, "2", SECOND_COUNT.load(core::sync::atomic::Ordering::SeqCst)) {
+                println!("files: WRONG, the second churning client failed: {error}");
+            }
+        }
+        Ok(None) => {}
+        Err(error) => println!("files: WRONG, the second churning client could not open a session: {error}"),
+    }
+    let _ = user::signal(SECOND_DONE.load(core::sync::atomic::Ordering::SeqCst));
+    user::thread_exit()
+}
+
+/// Starts the second churning client; its notification, if it started.
+fn start_second_churn() -> Option<u64> {
+    let started = (|| -> Result<u64, Error> {
+        let done = create_notification(BUDGET)?;
+        SECOND_DONE.store(done, core::sync::atomic::Ordering::SeqCst);
+        let stack = allocate(SECOND_STACK_PAGES)?;
+        map(stack, SECOND_STACK_AT)?;
+        let thread = user::thread_create(BUDGET)?;
+        user::thread_start(thread, second_churn, SECOND_STACK_AT + SECOND_STACK_PAGES * PAGE, 0)?;
+        delete(thread)?;
+        Ok(done)
+    })();
+    match started {
+        Ok(done) => Some(done),
+        Err(error) => {
+            println!("files: WRONG, the second churning client did not start: {error:?}");
+            None
+        }
+    }
 }
 
 /// Durable commits, one after another, for a machine to be killed among
 /// (`docs/design-files-on-disk.md` section 6.1). `/churn` holds a number and
 /// its hash; `files: durable k` is printed only once the commit that wrote `k`
-/// has been answered.
+/// has been answered. The second client's file is `/churn2` and its lines say
+/// `durable2` and `churn2`.
 const CHURN: u64 = 200;
+/// The second client makes half as many: it is there so that the first
+/// one's commits are grouped with another's, and the lines that start
+/// the service many times pay for every commit.
+const CHURN_SECOND: u64 = 100;
+/// The second client's commits in a restart or rewire line: those lines make
+/// four boots, and the kills, not the count, are what they test.
+const CHURN_SECOND_SHORT: u64 = 20;
+/// How many commits the second client makes in this boot.
+static SECOND_COUNT: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(CHURN_SECOND);
 
-fn churn(session: &mut Session) -> Result<(), &'static str> {
-    let (mut file, found) = match session.lookup(proto::ROOT_HANDLE, 0, "churn") {
+fn churn(session: &mut Session, tag: &str, count: u64) -> Result<(), &'static str> {
+    let name = if tag.is_empty() { "churn" } else { "churn2" };
+    let (mut file, found) = match session.lookup(proto::ROOT_HANDLE, 0, name) {
         Ok(file) => (Some(file), read_churn(session, file)?),
         Err(Refused::Status(status::NOT_FOUND)) => (None, 0),
         Err(_) => return Err("could not look for the churn file"),
     };
     match file {
-        Some(_) => println!("files: churn found {found}"),
-        None => println!("files: churn found none"),
+        Some(_) => println!("files: churn{tag} found {found}"),
+        None => println!("files: churn{tag} found none"),
     }
-    for k in found + 1..=found + CHURN {
+    for k in found + 1..=found + count {
         let txn = session.begin().map_err(|_| "could not begin")?;
         let handle = match file {
             Some(file) => file,
             None => session
-                .create(proto::ROOT_HANDLE, txn, "churn", kind::FILE, 0, false)
+                .create(proto::ROOT_HANDLE, txn, name, kind::FILE, 0, false)
                 .map_err(|_| "could not create")?,
         };
         session.write(handle, txn, 0, &churn_record(k), false).map_err(|_| "could not write")?;
         session.commit(txn, true).map_err(|_| "could not commit")?;
-        println!("files: durable {k}");
+        println!("files: durable{tag} {k}");
         // The handle a create answers is good after its commit.
         file = Some(handle);
     }
@@ -1694,6 +1992,8 @@ fn reader() -> Result<(), &'static str> {
     let churn = session.lookup(proto::ROOT_HANDLE, 0, "churn").map_err(|_| "no churn file")?;
     let sleep = create_notification(BUDGET).map_err(|_| "no notification")?;
     let (mut reads, mut changes, mut last) = (0u64, 0u32, 0u64);
+    // The pool was opened again since the churn last went forward.
+    let mut reopened_since = false;
     loop {
         let mut record = [0u8; 40];
         match session.read(churn, 0, 0, &mut record) {
@@ -1710,8 +2010,23 @@ fn reader() -> Result<(), &'static str> {
             return Err("a torn record");
         }
         if k < last {
-            println!("files: WRONG, the reader read {k} after {last}");
-            return Err("the churn went back");
+            // A durable commit is read before its checkpoint (group commit,
+            // `docs/design-storage-perf.md` 4.13): if the driver goes and the
+            // pool is opened again, it is gone, and so is no more than what
+            // waited for that checkpoint. Only that, and only across a reopen.
+            if session.info().is_ok() && session.reopened {
+                reopened_since = true;
+            }
+            // One writer, and at most one durable commit waits for its checkpoint.
+            if !reopened_since || last - k > 1 {
+                println!("files: WRONG, the reader read {k} after {last}");
+                return Err("the churn went back");
+            }
+            println!("files: reader: {k} after {last}: a commit that was read before its checkpoint went with the reopen");
+            reopened_since = false;
+        }
+        if k > last {
+            reopened_since = false;
         }
         last = k;
         reads += 1;
@@ -1720,6 +2035,7 @@ fn reader() -> Result<(), &'static str> {
             session.info().map_err(|_| "the reader's session was lost")?;
             if session.reopened {
                 session.reopened = false;
+                reopened_since = true;
                 changes += 1;
                 println!("files: reader: the pool was opened again under the session ({changes}), churn {last}, {reads} reads");
             }
@@ -1804,7 +2120,7 @@ const BENCH_MARKER: &str = "bench-marker";
 const BENCH_TXN: u64 = 512 << 10;
 
 fn bench() -> Result<(), &'static str> {
-    use nacre_files::bench::{COMMITS, PHASE_BYTES, SIZES, kib_per_second, pattern, spread};
+    use nacre_files::bench::{COMMITS, IDLE_COMMITS, PHASE_BYTES, SIZES, kib_per_second, pattern, spread};
     if served()?.is_none() {
         return Ok(());
     }
@@ -1902,12 +2218,31 @@ fn bench() -> Result<(), &'static str> {
         *time = clock().saturating_sub(began);
         file = Some(handle);
     }
+    // Lone durable commits, each after the service has been idle for two
+    // gaps: the first commit after an idle period is not held for the gap
+    // (`nacre_files::service::group`).
+    let idle = create_notification(BUDGET).map_err(|_| "could not make a notification")?;
+    let mut lone = [0u64; IDLE_COMMITS];
+    for (k, time) in lone.iter_mut().enumerate() {
+        let _ = wait_until(idle, 0, clock() + 2 * nacre_files::service::group::CHECKPOINT_GAP_NS);
+        let began = clock();
+        let txn = session.begin().map_err(|_| "could not begin")?;
+        let handle = file.ok_or("no file")?;
+        session.write(handle, txn, 0, &churn_record((COMMITS + k) as u64 + 1), false).map_err(|_| "could not write")?;
+        session.commit(txn, true).map_err(|_| "could not commit")?;
+        *time = clock().saturating_sub(began);
+    }
     session.create(proto::ROOT_HANDLE, 0, BENCH_MARKER, kind::FILE, 0, true).map_err(|_| "could not leave the marker")?;
     session.close().map_err(|_| "could not close the session")?;
+    let lone = spread(&mut lone).ok_or("no lone commits")?;
     let s = spread(&mut times).ok_or("no commits")?;
     println!(
-        "bench: durable commit latency over {} commits: median {} us, p90 {} us, max {} us (includes the service's {} ms gap)",
+        "bench: durable commit latency over {} commits: median {} us, p90 {} us, max {} us (back to back: includes the service's {} ms gap)",
         s.count, s.median / 1000, s.p90 / 1000, s.max / 1000, nacre_files::service::Config::F3.checkpoint_gap / 1_000_000
+    );
+    println!(
+        "bench: lone durable commit after idle over {} commits: median {} us, p90 {} us, max {} us",
+        lone.count, lone.median / 1000, lone.p90 / 1000, lone.max / 1000
     );
     Ok(())
 }
@@ -2265,7 +2600,17 @@ fn test() -> Result<(), Refused> {
         if hurried == Err(Refused::Call(Error::TimedOut)) {
             // Unless the call was late before it was made, the service was
             // serving it, and its answer found nobody.
-            gone = matches!(b.info(), Err(Refused::Status(status::NO_SESSION) | Refused::Gone));
+            // A write kept for the checkpoint is answered after the gap, so
+            // the answer finds nobody a little later: look for a few gaps.
+            let nap = create_notification(BUDGET).map_err(Refused::Call)?;
+            for _ in 0..8 {
+                gone = matches!(b.info(), Err(Refused::Status(status::NO_SESSION) | Refused::Gone));
+                if gone {
+                    break;
+                }
+                let _ = wait_until(nap, 0, clock() + nacre_files::service::group::CHECKPOINT_GAP_NS / 2);
+            }
+            let _ = delete(nap);
             if gone {
                 break;
             }

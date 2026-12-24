@@ -9,6 +9,8 @@ pub const SIZES: [usize; 3] = [4096, 16384, 65536];
 pub const PHASE_BYTES: u64 = 2 << 20;
 /// How many durable commits the latency run makes.
 pub const COMMITS: usize = 64;
+/// How many lone durable commits the bench makes after an idle period each.
+pub const IDLE_COMMITS: usize = 16;
 
 /// The median, the 90th percentile and the largest of some times.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

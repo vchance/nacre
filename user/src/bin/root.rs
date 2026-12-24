@@ -1091,7 +1091,14 @@ fn virtio_steps(boot: &Boot, asked: &mut Option<u64>) -> Result<(), &'static str
     let note = start(
         boot,
         "files",
-        if bench { wiring::ROLE_BENCH } else { wiring::ROLE_NOTE } as u64,
+        if bench {
+            wiring::ROLE_BENCH as u64
+        } else if boot.image("options").is_empty() {
+            wiring::ROLE_NOTE as u64
+        } else {
+            // A restart or rewire line: its stick has options.
+            wiring::ROLE_NOTE as u64 | wiring::NOTE_SHORT
+        },
         &[give(grants, wiring::SERVICE, SEND | GRANT, FILES_GRANT)],
         PAGES,
     )
