@@ -49,6 +49,17 @@ pub mod op {
     /// the next starts, so the driver never holds the session of a dead client
     /// against its successor (`docs/restart-r5.md`).
     pub const RELEASE: u32 = 11;
+    /// (count of extents). The first page of the buffer lists the extents
+    /// ([`crate::EXTENT_BYTES`] each), the device reads each into its place in
+    /// the buffer. The list is admitted whole before any extent is posted (a
+    /// refusal posts nothing); then, at depth 1, one extent after the other, and
+    /// a device or gate refusal of extent `i` leaves `0..i` done. Never mixed with writes. A failure answers the first failing
+    /// extent's index in word 1 (`docs/design-storage-perf.md` section 9).
+    pub const READV: u32 = 12;
+    /// (count of extents, 0, 0 for no `FUA`). As [`READV`], the device
+    /// writes each extent from its place in the buffer. The extents' blocks
+    /// are pairwise disjoint. Durable only after a later [`FLUSH`], as a `WRITE`.
+    pub const WRITEV: u32 = 13;
 }
 
 /// The badge every client's capability to the driver carries. A badge is set
@@ -84,7 +95,7 @@ pub const FIRST_START_BADGES: [u64; 3] = [CLIENT_BADGE, FIRST_FILES_BADGE, PROBE
 /// opened the session may make it. `INFO`, `RANGE` and the rest name no
 /// buffer: a client reads the disk's size before it opens its session.
 pub const fn uses_session(label: u32) -> bool {
-    matches!(label, op::READ | op::WRITE | op::FLUSH | op::DISCARD | op::DERIVE)
+    matches!(label, op::READ | op::WRITE | op::FLUSH | op::DISCARD | op::DERIVE | op::READV | op::WRITEV)
 }
 
 /// The most sessions a driver holds at once: one per client badge, each with
@@ -247,6 +258,17 @@ pub mod answer {
     /// The badge of the call may not make it: `RANGE` from anyone but the
     /// supervisor. Nothing was done.
     pub const NOT_PERMITTED: u32 = 8;
+    /// A vectored call ran out of its budget (`VECTOR_BUDGET_NS`) between
+    /// extents. Word 1 is the index of the first extent **not posted**: those
+    /// before it completed, none after it was started, nothing is in flight and
+    /// the device is healthy. The client may send the rest as a new call. Unlike
+    /// [`TIMEOUT`], which retires the device.
+    pub const AGAIN: u32 = 9;
+    /// A vectored call's list or words were refused, with a session open:
+    /// nothing was posted. Not [`INVALID`], which a driver with no session of
+    /// the caller's also answers, and which `instance_lost` takes for a replaced
+    /// driver.
+    pub const BAD_LIST: u32 = 10;
 }
 
 /// How a client's call to the driver ended when it did not succeed, as far
@@ -298,6 +320,16 @@ pub const NVME_TRANSFER_BUDGET_NS: u64 = 30_000_000_000;
 /// [`DRIVER_CALL_WAIT_NS`]: a retire is answered before the client gives up,
 /// so the client never reuses its buffer while the controller may master it.
 pub const NVME_RETIRE_PATIENCE_NS: u64 = 3_000_000_000;
+/// The longest the driver spends on the extents of one vectored call before it
+/// starts the next: past it the call is answered [`answer::TIMEOUT`] with the
+/// index of the extent not started, and nothing is in flight (the device is
+/// not retired for it). A batch is then at most this plus one extent's own
+/// worst, which ends in a retire at the latest, so the sums of
+/// [`DRIVER_CALL_WAIT_NS`] hold for it too (`wait_order_tests`).
+pub const VECTOR_BUDGET_NS: u64 = 5_000_000_000;
+/// How many times a client sends the rest of a vectored call after
+/// [`answer::AGAIN`] before it gives the call up as timed out.
+pub const VECTOR_RESUMES: usize = 16;
 /// The longest the virtio-blk driver waits for one request.
 pub const VIRTIO_PATIENCE_NS: u64 = 2_000_000_000;
 /// The longest the virtio-blk driver waits for the reset that retires the
@@ -390,6 +422,14 @@ pub enum Action {
     },
     /// A flush with no payload.
     Flush,
+    /// A vectored read or write of `count` extents, listed in the buffer. The
+    /// list has not been read: the driver copies it out and [`crate::plan`]s it.
+    Vector {
+        /// A write ([`op::WRITEV`]).
+        write: bool,
+        /// Extents the call says it carries.
+        count: u64,
+    },
     /// The session's range is now this.
     Narrow {
         /// First logical block.
@@ -415,6 +455,7 @@ pub fn reply_of(status: Status) -> (u32, [u64; 4]) {
             answer::MEDIUM
         }
         Status::Gone => answer::GONE,
+        Status::BadList => answer::BAD_LIST,
     };
     (label, words)
 }
@@ -452,6 +493,26 @@ pub fn admit(limits: &Limits, label: u32, words: [u64; 4]) -> Result<Action, Sta
             }
             let (sector, bytes) = transfer(limits, words[0], words[1])?;
             Ok(Action::Write { block: words[0], sector, bytes })
+        }
+        op::READV | op::WRITEV => {
+            let write = label == op::WRITEV;
+            // No session of the caller's: `INVALID`, as for every data call.
+            if !limits.open {
+                return Err(Status::Invalid);
+            }
+            if words[1] != 0 || words[3] != 0 || (!write && words[2] != 0) {
+                return Err(Status::BadList);
+            }
+            if write && words[2] != 0 {
+                return Err(Status::Unsupported);
+            }
+            if write && (limits.writes_refused || !limits.range_write) {
+                return Err(Status::ReadOnly);
+            }
+            if crate::vector::list_bytes(words[0]).is_none() {
+                return Err(Status::BadList);
+            }
+            Ok(Action::Vector { write, count: words[0] })
         }
         op::FLUSH => {
             if !limits.open {
@@ -500,7 +561,7 @@ pub fn inside(first: u64, blocks: u64, start: u64, count: u64) -> bool {
     count != 0 && start >= first && end <= window_end
 }
 
-fn transfer(limits: &Limits, block: u64, count: u64) -> Result<(u64, u32), Status> {
+pub(crate) fn transfer(limits: &Limits, block: u64, count: u64) -> Result<(u64, u32), Status> {
     if !limits.open {
         return Err(Status::Invalid);
     }
@@ -778,6 +839,10 @@ mod wait_order_tests {
         assert!(DRIVER_CALL_WAIT_NS > NVME_TRANSFER_BUDGET_NS + NVME_COMMAND_PATIENCE_NS + NVME_RETIRE_PATIENCE_NS);
         assert!(DRIVER_CALL_WAIT_NS > NVME_FLUSH_PATIENCE_NS + NVME_SHUTDOWN_PATIENCE_NS + NVME_RETIRE_PATIENCE_NS);
         assert!(DRIVER_CALL_WAIT_NS > VIRTIO_PATIENCE_NS + VIRTIO_RETIRE_PATIENCE_NS);
+        // A vectored call starts no extent after its budget, and the one it
+        // started may take its own worst, retire included.
+        assert!(DRIVER_CALL_WAIT_NS > VECTOR_BUDGET_NS + NVME_TRANSFER_BUDGET_NS + NVME_COMMAND_PATIENCE_NS + NVME_RETIRE_PATIENCE_NS);
+        assert!(DRIVER_CALL_WAIT_NS > VECTOR_BUDGET_NS + VIRTIO_PATIENCE_NS + VIRTIO_RETIRE_PATIENCE_NS);
         // Every caller of those waits more than the driver does: `files`
         // (`STORE_CALL_WAIT_NS`) and `esp` outwait the whole of it.
         assert!(STORE_CALL_WAIT_NS > NVME_FLUSH_PATIENCE_NS + NVME_SHUTDOWN_PATIENCE_NS + NVME_RETIRE_PATIENCE_NS);

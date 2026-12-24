@@ -290,7 +290,7 @@ pub fn serve(
         // The caller's own session: the one its badge opened. A call that
         // needs one and whose badge has none is `INVALID`, whatever others hold.
         let mine = table.place_of(incoming.badge);
-        let dropped = matches!(asked, op::READ | op::WRITE | op::FLUSH);
+        let dropped = matches!(asked, op::READ | op::WRITE | op::FLUSH | op::READV | op::WRITEV);
         let shift = if dropped {
             let found = presented(brought, &roots);
             drop_slot(brought);
@@ -416,6 +416,16 @@ pub fn serve(
                 }
             }
             Ok(Action::Flush) => transfer(&mut gone, 0, || traced("flush", || device.flush())),
+            Ok(Action::Vector { write, count }) => {
+                let own = mine.and_then(|n| sessions[n].as_ref());
+                let (answered, close) =
+                    vector(device, &mut gone, own, &limits, &roots, &shift, iova, write, count, guarded_copy);
+                if close && let Some(n) = mine {
+                    close_session(buffers, &mut sessions[n]);
+                    table.clear(n);
+                }
+                answered
+            }
         };
         finish(answer_slot, label, words, None);
     }
@@ -545,6 +555,98 @@ fn info_answer(session: Option<&Session>, info: &Info, guarded_copy: bool) -> ((
         return ((answer::GONE, [0; 4]), nacre_blk::Fault::ClientBuffer.ends_session());
     }
     ((answer::OK, info_words(info)), false)
+}
+
+/// A vectored call (`docs/design-storage-perf.md` section 9), already admitted
+/// as far as its words go. The list is copied out of the client's buffer once
+/// (the client may change it under us, or take the buffer away: then its
+/// session ends and nothing else does), admitted whole with the window check of
+/// every extent, and only then is the first extent posted. The extents are posted
+/// one after the other, none after a failure; the answer names the failing
+/// extent in word 1. Nothing here depends on that order: an extent is
+/// disjoint from every other in the buffer and, for a write, on the device.
+/// The second value is whether to close the caller's session.
+#[allow(clippy::too_many_arguments)]
+fn vector(
+    device: &mut impl Device,
+    gone: &mut bool,
+    session: Option<&Session>,
+    limits: &Limits,
+    roots: &Roots,
+    shift: &Option<Presented>,
+    iova: u64,
+    write: bool,
+    count: u64,
+    guarded_copy: bool,
+) -> ((u32, [u64; 4]), bool) {
+    let (Some(session), Some(wanted)) = (session, nacre_blk::list_bytes(count)) else {
+        return (reply_of(Status::Invalid), false);
+    };
+    if !guarded_copy {
+        return (reply_of(Status::Invalid), false);
+    }
+    let mut raw = [0u8; nacre_blk::MAX_EXTENTS * nacre_blk::EXTENT_BYTES];
+    // SAFETY: `session.at` is the client's buffer, mapped for this session, of
+    // at least a page (`OPEN`), and `wanted` is at most the list page. The copy
+    // is the guarded one: a buffer that went (its client's budget was destroyed)
+    // faults here and ends that session only, never this program.
+    if unsafe { guarded::copy_in(session.at as *const u8, &mut raw[..wanted]) }.is_err() {
+        return ((answer::GONE, [0; 4]), nacre_blk::Fault::ClientBuffer.ends_session());
+    }
+    let plan = match nacre_blk::plan(limits, write, count, &raw[..wanted]) {
+        Ok(plan) => plan,
+        Err(status) => return (reply_of(status), false),
+    };
+    // Every extent against the window and the device's own range before the
+    // first is posted: all or nothing.
+    let mut absolute = [0u64; nacre_blk::MAX_EXTENTS];
+    for (slot, extent) in absolute.iter_mut().zip(plan.list()) {
+        let Some(at) = placed(shift, extent.block) else {
+            return (reply_of(Status::Invalid), false);
+        };
+        if write
+            && let Some(window) = roots.write
+            && !nacre_blk::inside(window.start, window.blocks, at, extent.count)
+        {
+            return (reply_of(Status::ReadOnly), false);
+        }
+        *slot = at;
+    }
+    if *gone {
+        return (reply_of(Status::Gone), false);
+    }
+    let began = crate::clock();
+    for (index, extent) in plan.list().iter().enumerate() {
+        // The extents' time is bounded (`nacre_blk::VECTOR_BUDGET_NS`): a batch
+        // that has spent it posts no more, with nothing in flight, so the
+        // client's own wait is always longer than the driver's. The answer is
+        // `AGAIN`, not `TIMEOUT`: the device is fine, the client sends the rest.
+        if index > 0 && crate::clock().saturating_sub(began) > nacre_blk::VECTOR_BUDGET_NS {
+            let mut words = [0; 4];
+            words[1] = index as u64;
+            return ((answer::AGAIN, words), false);
+        }
+        let at = iova + extent.offset;
+        let outcome = if write {
+            traced("write", || device.write(at, absolute[index], extent.bytes))
+        } else {
+            device.read(at, absolute[index], extent.bytes)
+        };
+        let (label, mut words) = match outcome {
+            Outcome::Ok => continue,
+            Outcome::Medium => reply_of(Status::Medium(extent.block)),
+            Outcome::Unsupported => reply_of(Status::Unsupported),
+            Outcome::ReadOnly => reply_of(Status::ReadOnly),
+            Outcome::Invalid => reply_of(Status::Invalid),
+            Outcome::Dead => {
+                *gone = true;
+                (answer::TIMEOUT, [0; 4])
+            }
+        };
+        words[1] = index as u64;
+        return ((label, words), false);
+    }
+    (reply_of(Status::Ok), false)
 }
 
 /// Posts a request the loop admitted against the caller's own session, so

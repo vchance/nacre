@@ -484,6 +484,17 @@ fn disk_call_untimed(message: &Message, range: Option<u64>) -> Result<Message, E
 /// moment the supervisor's own wait leaves room for the answer.
 fn disk_raw(message: &Message, range: Option<u64>) -> Result<Message, nacre_blk::Ended> {
     use nacre_blk::{Ended, answer};
+    match disk_any(message, range) {
+        Ok(a) if a.label == answer::OK => Ok(a),
+        Ok(a) => Err(Ended::Answered(a.label)),
+        Err(ended) => Err(ended),
+    }
+}
+
+/// As [`disk_raw`], but every answer is `Ok`: the caller reads its label and
+/// words (a vectored call's `AGAIN` names the extent to resume at).
+fn disk_any(message: &Message, range: Option<u64>) -> Result<Message, nacre_blk::Ended> {
+    use nacre_blk::Ended;
     let message = match range {
         Some(range) => message.with_capabilities(&[range as u16], false),
         None => *message,
@@ -494,8 +505,7 @@ fn disk_raw(message: &Message, range: Option<u64>) -> Result<Message, nacre_blk:
         work => until = until.min(work),
     }
     match call(DISK, &message, 0, until) {
-        Ok(a) if a.label == answer::OK => Ok(a),
-        Ok(a) => Err(Ended::Answered(a.label)),
+        Ok(a) => Ok(a),
         Err(Error::Gone | Error::NoCapability) => Err(Ended::Gone),
         Err(Error::TimedOut) => Err(Ended::TimedOut),
         Err(_) => Err(Ended::Other),
@@ -534,6 +544,67 @@ impl BlockDevice for DiskDevice {
         Ok(())
     }
 
+    /// One `WRITEV` for as many extents as the session buffer holds (and 64 at
+    /// most): the list is the buffer's first page, the data follows it
+    /// (`nacre_blk::gather` makes the calls). A batch the buffer cannot hold goes
+    /// as several calls, each whole; the extents are disjoint, so their order is
+    /// the driver's to choose. `FUA` is refused: the device reports none
+    /// (`partition_info`), and a vectored write has no flag for it.
+    fn write_many(&mut self, extents: &[(u64, &[u8])], fua: bool) -> Result<(), DeviceError> {
+        if fua {
+            return Err(DeviceError::Range);
+        }
+        let mut sizes = [(0u64, 0usize); nacre_blk::MAX_EXTENTS];
+        for chunk in extents.chunks(nacre_blk::MAX_EXTENTS) {
+            for (size, &(block, data)) in sizes.iter_mut().zip(chunk) {
+                self.whole(block, data.len())?;
+                *size = (block, data.len());
+            }
+            nacre_blk::gather(
+                &sizes[..chunk.len()],
+                self.factor,
+                DISK_DATA,
+                |index, within, offset, bytes| buffer_put(offset, &chunk[index].1[within..within + bytes]),
+                |pack| self.send(nacre_blk::op::WRITEV, pack),
+            )?;
+        }
+        Ok(())
+    }
+
+    fn read_many(&mut self, extents: &mut [(u64, &mut [u8])]) -> Result<(), DeviceError> {
+        let mut sizes = [(0u64, 0usize); nacre_blk::MAX_EXTENTS];
+        let mut start = 0;
+        while start < extents.len() {
+            let end = (start + nacre_blk::MAX_EXTENTS).min(extents.len());
+            for (size, (block, buffer)) in sizes.iter_mut().zip(extents[start..end].iter()) {
+                self.whole(*block, buffer.len())?;
+                *size = (*block, buffer.len());
+            }
+            let chunk = &mut extents[start..end];
+            nacre_blk::gather(
+                &sizes[..chunk.len()],
+                self.factor,
+                DISK_DATA,
+                |_, _, _, _| {},
+                |pack| {
+                    self.send(nacre_blk::op::READV, pack)?;
+                    core::sync::atomic::fence(core::sync::atomic::Ordering::Acquire);
+                    for &(index, within, offset, bytes) in pack.parts() {
+                        buffer_get(offset, &mut chunk[index].1[within..within + bytes]);
+                    }
+                    Ok(())
+                },
+            )?;
+            start = end;
+        }
+        Ok(())
+    }
+
+    /// One list page and one data area: what a batch holds back before it is sent.
+    fn batch_bytes(&self) -> usize {
+        DISK_DATA
+    }
+
     fn flush(&mut self) -> Result<(), DeviceError> {
         // A device that takes none is not asked: the driver would refuse.
         if !self.flush {
@@ -550,7 +621,62 @@ impl BlockDevice for DiskDevice {
     }
 }
 
+/// Bytes of data a vectored call holds: the session buffer less its list page.
+const DISK_DATA: usize = DISK_PAGES as usize * BLOCK - nacre_blk::LIST_BYTES as usize;
+const _: () = assert!(nacre_fs::device::BATCH_EXTENTS == nacre_blk::MAX_EXTENTS);
+const _: () = assert!(nacre_blk::LIST_BYTES as usize % BLOCK == 0);
+const _: () = assert!(BLOCK == 4096);
+
+/// Copies `bytes` into the session buffer at `offset`.
+fn buffer_put(offset: usize, bytes: &[u8]) {
+    debug_assert!(offset + bytes.len() <= DISK_PAGES as usize * BLOCK);
+    // SAFETY: `DISK_AT` is the `DISK_PAGES` pages mapped for this device and
+    // the callers keep `offset + bytes.len()` inside them (`DISK_DATA` and the
+    // list page); `bytes` is the caller's, so the two do not overlap. The
+    // fence and the call that follow publish the copy.
+    unsafe { core::ptr::copy_nonoverlapping(bytes.as_ptr(), (DISK_AT + offset) as *mut u8, bytes.len()) };
+}
+
+/// Copies from the session buffer at `offset` into `into`.
+fn buffer_get(offset: usize, into: &mut [u8]) {
+    debug_assert!(offset + into.len() <= DISK_PAGES as usize * BLOCK);
+    // SAFETY: as `buffer_put`; the driver has answered, so it does not write it.
+    unsafe { core::ptr::copy_nonoverlapping((DISK_AT + offset) as *const u8, into.as_mut_ptr(), into.len()) };
+}
+
 impl DiskDevice {
+    /// Sends what `pack` holds as a vectored call, and again for the rest after a
+    /// budget stop (`nacre_blk::send`); the data of the pack is in the buffer
+    /// already. An answer other than `OK` fails the write as a failed `WRITE`.
+    fn send(&mut self, label: u32, pack: &nacre_blk::Pack) -> Result<(), DeviceError> {
+        let range = self.range;
+        let started = clock();
+        let mut ended = None;
+        let sent = nacre_blk::send(pack, |rest| {
+            for (i, entry) in rest.iter().enumerate() {
+                buffer_put(i * nacre_blk::EXTENT_BYTES, entry);
+            }
+            core::sync::atomic::fence(core::sync::atomic::Ordering::Release);
+            match disk_any(&Message::new(label, [rest.len() as u64, 0, 0, 0]), range) {
+                Ok(answer) => (answer.label, answer.words[1]),
+                // The call itself failed (the driver went, or the wait ended):
+                // kept as it was, for `failed`.
+                Err(why) => {
+                    ended = Some(why);
+                    (u32::MAX, 0)
+                }
+            }
+        });
+        let blocks = pack.parts().iter().map(|p| (p.3 / BLOCK) as u64 * self.factor).sum();
+        user::storetime::disk(label, blocks, started, clock());
+        match sent {
+            Ok(()) => Ok(()),
+            Err(_) if ended.is_some() => Err(self.failed(ended.unwrap())),
+            Err(nacre_blk::answer::TIMEOUT) => Err(self.failed(nacre_blk::Ended::TimedOut)),
+            Err(other) => Err(self.failed(nacre_blk::Ended::Answered(other))),
+        }
+    }
+
     fn whole(&self, block: u64, length: usize) -> Result<u64, DeviceError> {
         if length % BLOCK != 0 {
             return Err(DeviceError::Range);

@@ -2,8 +2,8 @@
 
 Status: **proposal**; the owner approved decision 1 (take `store` off the data
 path). **S0** (the bench, `docs/storage-bench.md`) and **S1** (bulk copies, the
-512 KiB session buffer) are built. **S2 is built** (section 8). S3 to S5 are
-not. Written against `98bffd4` (master after restart R4); file and line
+512 KiB session buffer) are built. **S2 is built** (section 8). **S3 is
+built** (section 9). S4 and S5 are not. Written against `98bffd4` (master after restart R4); file and line
 references in sections 1 to 7 are to that commit, and S0 to S2 have moved some
 of them. `docs/design-restart.md` is on `origin/design-restart`.
 
@@ -557,7 +557,7 @@ Line counts are estimates, code then tests.
 | **S0** | Measure. `files` prints the time of its open, `may_format`, format and of each durable commit's checkpoint (cycles, from the clock it already reads). A `bench` role of `files`: write and read back N MiB sequentially through one session, report MiB/s and requests. Matrix lines `x86-virtio-blk-bench`, `x86-nvme-bench`, reported not gated. A host test with a counting device pinning the request counts of section 2.1. A laptop stick variant that runs `bench` on the window | 150 + 150 (Python 80) | the lines; the host test | Baselines for everything below, under TCG and, by one owner run, on the laptop |
 | **S1** | 4.1: bulk copies in `files` and `store`, one buffer in `store`, session buffer 128 pages; the engine keeps its last chunk (2× read) | 60 + 80 | existing block lines; a host test that a sequential read reads each chunk once | Path CPU a 64 KiB request: ~70 → ~25 µs (estimate); `may_format` time; `bench` MiB/s. TCG should show it, since byte loops are expensive there too **(expected)** |
 | **S2** | 4.2: data always on the kernel range; `INFO_NACRE` before the handoff; driver sessions per range, at most four | 200 + 150 | block and NVMe lines unchanged in output; host tests of session admission in `blk`; `bound` gains "two sessions at once, neither sees the other's range" | One hop and two copies fewer on first start; the store path's figures become the range path's |
-| **S3** | 4.3: `READV`/`WRITEV`, list copied out and admitted whole; `BlockDevice::write_many`/`read_many`; write-behind in `Store`; assert no two queued writes overlap | 250 + 300 | `blk` host fakes; fuzz target for the vectored admit (the list is hostile); `FaultDevice` power-cut harness with batches cut at every extent and in every order; crash lines | Calls a checkpoint: ~8 → 4 (two batches, two flushes); `bench` with S4 |
+| **S3** (built, section 9) | 4.3: `READV`/`WRITEV`, list copied out and admitted whole; `BlockDevice::write_many`/`read_many`; write-behind in `Store`; assert no two queued writes overlap | 250 + 300 | `blk` host fakes; fuzz target for the vectored admit (the list is hostile); `FaultDevice` power-cut harness with batches cut at every extent and in every order; crash lines | Calls a checkpoint: ~8 → 4 (two batches, two flushes); `bench` with S4 |
 | **S4** | 4.4: NVMe depth ≤ 16 with an id table and per-command PRP lists; virtio-blk N chains | 300 + 300 | `nvme/src/fake.rs` with out-of-order, duplicate and unknown completions, a timeout mid-batch; `gate::permit` property test unchanged; virtio fake in `blk/src/service.rs`; the kill lines | `bench` read MiB/s at 2 MiB batches on the laptop (expected several ×, **unverified**); checkpoint write phase ≈ one device latency instead of six. TCG may show nothing |
 | **S5** (built) | 4.13: group commit in `files` | 120 + 150 | service host tests: K sessions, one checkpoint, every answer durable or none; crash line with two churning clients | Durable commits a second with K clients: 50 → up to 50·K, same checkpoint rate |
 | deferred | 4.7 ring; FUA on root records (4.5); readahead beyond one chunk (4.6) | — | — | Only after S3/S4 figures |
@@ -709,3 +709,126 @@ Second run (range path both times): virtio-blk write 64K 8.8 → 5.5 MiB/s, read
 both directions are host noise; the second run's code path did not change
 except for the session table. The request counts are the same (521 / 137 / 41
 writes, 512 / 128 / 32 reads).
+
+## 9. S3 as built
+
+What changed, against section 4.3. The protocol is built once, on the S2
+path (driver sessions, up to four, one per client badge).
+
+- **The calls.** `READV` (12) and `WRITEV` (13), words `[count, 0, 0, 0]`
+  (`WRITEV` word 2 non-zero asks for `FUA` and is `UNSUPPORTED`, as for `WRITE`;
+  any other word non-zero is `INVALID`). The first page of the session buffer
+  is the list: up to 64 entries (`nacre_blk::MAX_EXTENTS`) of 24 bytes (buffer
+  offset in bytes, first logical block, logical blocks; three little-endian
+  `u64`, `nacre_blk::entry`). The data of extent `i` is in the buffer at its
+  offset, which is a multiple of 4096 and not below the list page (4096), so the
+  client has 127 pages of a 128-page buffer. A client presents a range as for
+  `READ` (blocks relative to it); the range capability is consumed as for the
+  other data calls, and a call whose badge opened no session is `INVALID`
+  (`uses_session`), so a new driver instance answers an old client's vectored
+  call as it answers its `READ`: the instance is lost (`instance_lost`).
+- **Admission, whole, before anything is posted** (the list; the device's own
+  gate may still refuse extent `i` after `0..i` were written, so the call is
+  not atomic: a failure leaves the extents before its index done and the rest
+  unknown to the client) (`nacre_blk::plan`, pure, no
+  system call; `blockserve::vector` around it). The driver **copies the list
+  out once** with the guarded copy (a buffer that went ends that session only,
+  `GONE`), then, for every extent: not empty; `count * logical` does not
+  overflow and fits `MAX_TRANSFER`; the data is inside the window, page aligned
+  and past the list page; the blocks are inside the range (the session's
+  narrowed one, or the presented one). Pairwise: no two extents share a byte
+  of the buffer (reads and writes), and for a write no two share a block of the
+  device. A write also needs the session's range and the device to take writes
+  (`READ_ONLY`), and, where writes are allowed on a window only, every extent
+  inside the window (`blockserve`, as `WRITE`'s) before the first is posted.
+  Disjointness is checked pairwise (at most 64 extents: 2016 pairs) rather than
+  sorted. A refusal answers `BAD_LIST` (10; or `READ_ONLY`) for the whole call and
+  posts nothing. It is **not** `INVALID`, which a driver with no session of the
+  caller's also answers and which `instance_lost` reads as a replaced driver: a
+  refused list must not make `files` detach and wait for a rewire. The fuzz target `blk_vector` and the property test
+  `a_hostile_list_never_writes_outside_what_it_may` hold the invariants;
+  `bound` runs honest and hostile lists in the kernel on both drivers.
+- **Execution.** Depth stays 1: the extents are posted one after the other, in
+  the order given, none after a failure, each through the driver's own
+  `Device::write`/`read`, so the NVMe gate (serial, NSID, block size, window),
+  the `Controller::write` cover check, the GPT guard, zero mode, the sticky
+  read-only latch and `SHUTDOWN` apply per extent unchanged, and a trace line
+  (`drv: begin write N`) and the stuck counter of the restart tests count
+  extents. Nothing in the protocol depends on that order (disjoint extents):
+  S4 may post them all and answer when all complete. The answer is `OK`, or the
+  first failing extent's status with its index in word 1 (`MEDIUM` also names
+  its block in word 0); the other extents of a failed write are unknown (a
+  prefix has been written at depth 1), and the buffer of a failed read is
+  unspecified except the extents before the failing index.
+  `FLUSH` stays its own call, so no flush is in flight beside writes it covers.
+- **A new wait** (`nacre_blk::VECTOR_BUDGET_NS`, 5 s, `docs/storage-waits.md`):
+  a batch starts no extent after it has spent 5 s, and answers `AGAIN` (9) with
+  the index of the first extent **not posted** in word 1. Nothing is in flight
+  and the device is healthy, so this is not `TIMEOUT` (which retires). The
+  client (`nacre_blk::send`, used by `DiskDevice`) sends the rest as a new
+  call, at most `VECTOR_RESUMES` (16) times; the driver always posts the first
+  extent of a call, so each resume progresses. Safe because the extents are
+  disjoint, those before the index completed and the rest were never posted.
+  A batch that still is not done after 16 resumes is a `Timeout`. Without the
+  resume, two 5 s stalls before the first successful checkpoint would have
+  failed the pool and left it read-only after recovery.
+- **The engine.** `BlockDevice::write_many`/`read_many` (default bodies loop;
+  `MemDevice`, the host tool and the other fakes are unchanged) and
+  `batch_bytes` (what one request holds). `Store::write_run` queues the write
+  (whole blocks, **asserted pairwise disjoint**: a second queued write to a
+  block is `Error::Internal`, never reordered silently) and the queue goes to the
+  device as one `write_many` when it holds 64 extents or `batch_bytes`, before any
+  flush (`Store::sync`, the only way the engine flushes), before a read of a
+  queued block, and the two root records are a second `write_many` after the
+  first flush. A checkpoint is therefore **two batches and two flushes: four
+  calls** (three with `FUA`) for up to 127 pages and 64 extents; bigger
+  checkpoints send more batches before the first flush. A failed checkpoint
+  discards its queue (the pool is failed with it) so it cannot reach the device
+  among the writes of one that succeeds.
+  `DiskDevice` in `files` packs a batch into the session buffer, splits an
+  extent that does not fit and sends one `WRITEV` per buffer. `read_many` and
+  `READV` are built and tested the same way but the engine has no caller
+  (readahead past one chunk, 4.6, is deferred), so `READV` is exercised by
+  `bound` and the fuzzer only.
+- **Crash and restart.** Rule 1 is unchanged (everything before a completed
+  flush is durable, nothing between two flushes is ordered), so a batch is one
+  write request whose effect is unknown until a completed flush, and the
+  engine acknowledges nothing it holds back. `FaultDevice` completes a batch's
+  extents in a chosen order (`BatchOrder`) and `fs/tests/crash.rs` cuts the
+  power before every extent of every batch, extents last first, rotated and
+  shuffled, with any subset of the unflushed writes kept: every disk opens,
+  checks, and holds exactly an acknowledged checkpoint or the one in the
+  making. **Mutation-checked:** a flush before the queue is drained, and a
+  second flush skipped, both fail it (`OlderRoot`, `holds none of the allowed
+  states`). The rewire host test (`files/tests/rewire.rs`) loses the driver in
+  the middle of a batch with any subset of the extents in the drive's cache:
+  `COMMIT DURABLE` is answered `OK` only if the reopened pool holds the commit
+  and was read from a flushed device (`docs/restart-w2.md`), never for what did
+  not land, and an interrupted batch is never run again (a client sees a failed
+  write, as for a failed `WRITE`).
+- **For S4.** The overlap assert covers the queue only. With a batch in
+  flight while the next is queued (depth above 1), the batches in flight must be
+  covered too, and the engine must not queue a write to a block of a batch not
+  yet completed.
+- **For FUA on a vectored write (later).** FUA covers the whole call: the
+  driver answers only when every extent is on the medium. The crash harness must
+  then model the FUA extents of an in-flight batch as pending (any fate) until
+  the call returns, which `FaultDevice` does not do today (it logs each extent as
+  a completed write with `fua` set); that change is part of adding FUA, not done
+  here, and `DiskDevice::write_many` refuses `fua` until then.
+- **Not done.** Depth above 1 (S4); `FUA` on a vectored write; the ring;
+  readahead into `READV`; no engine caller of `read_many`.
+
+Measured, QEMU TCG on a loaded host (another build and matrix ran beside), the
+bench's second run, calls to the driver (counts are exact; speeds are noise, and
+this host was slower for the S3 run, which says nothing about S3):
+
+| Calls to the driver (virtio-blk, `bench`) | `c184ace` (S2) | S3 |
+|---|---|---|
+| 64 durable commits: writes + flushes | 442 + 130 = 572 (8.9 a commit) | 130 + 130 = 260 (4.06 a commit) |
+| 2 MiB written in 4 KiB / 16 KiB / 64 KiB requests (device writes, flushes) | 28 / 22 / 22 writes, 4 / 2 / 2 flushes | 8 / 7 / 7 writes, 4 / 2 / 2 flushes |
+| 2 MiB read in each size | 16 reads | 16 reads (no engine caller of `READV`) |
+
+The matrix line checks the first row (`check_bench`: at most four calls a
+checkpoint, a count). NVMe's counts are the same by construction (the same
+engine path) and `x86-nvme-bench` passes the same check; the laptop has not been run.

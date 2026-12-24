@@ -25,6 +25,8 @@ const DATA: u64 = 5;
 const AT: usize = 0x4000_b000_0000;
 /// The second session's buffer.
 const AT_SECOND: usize = AT + 0x20_0000;
+/// The second session's buffer for vectored calls: a list page and data.
+const AT_VECTOR: usize = AT + 0x40_0000;
 /// Longer than any wait the driver makes in one call, a shutdown's flush and
 /// drive wait included.
 const PATIENCE_NS: u64 = nacre_blk::DRIVER_CALL_WAIT_NS;
@@ -217,6 +219,102 @@ fn two_sessions(range: u64, data: Option<u64>) -> Result<(), &'static str> {
         return Err("the driver did not go on after a short open");
     }
     println!("bound: an open of a buffer smaller than it claimed was refused, and the driver served on");
+    vectored(range)
+}
+
+/// A byte of the page at `AT_VECTOR + offset`, as the device last left it.
+fn vector_byte(offset: usize) -> u8 {
+    core::sync::atomic::fence(core::sync::atomic::Ordering::Acquire);
+    // SAFETY: `AT_VECTOR` is the buffer mapped for the second session, 4 pages, and
+    // `offset` is inside it; no call of the driver is in flight.
+    unsafe { ((AT_VECTOR + offset) as *const u8).read_volatile() }
+}
+
+/// Puts `bytes` at `offset` of the vector buffer.
+fn vector_put(offset: usize, bytes: &[u8]) {
+    for (i, byte) in bytes.iter().enumerate() {
+        // SAFETY: as `vector_byte`, and the call that follows is made after this returns.
+        unsafe { ((AT_VECTOR + offset + i) as *mut u8).write_volatile(*byte) };
+    }
+    core::sync::atomic::fence(core::sync::atomic::Ordering::Release);
+}
+
+/// The vectored calls (`docs/design-storage-perf.md` section 9) on the EFI
+/// partition's read-only range: a list of two reads is served, every hostile
+/// list is refused with the buffer left as it was, and a vectored write
+/// through a range that takes none is refused.
+fn vectored(range: u64) -> Result<(), &'static str> {
+    let buffer = allocate(4).map_err(|_| "could not allocate the vector buffer")?;
+    map(buffer, AT_VECTOR).map_err(|_| "could not map the vector buffer")?;
+    let open = Message::new(op::OPEN, [4, 0, 0, 0]).with_capabilities(&[buffer as u16], false);
+    if call(SECOND, &open, 0, deadline()).map_err(|_| "vector open failed")?.label != answer::OK {
+        return Err("the second session did not take a four-page buffer");
+    }
+    let blocks = range_info(range).map_err(|_| "could not look at the range")?.blocks;
+    let page = nacre_blk::LIST_BYTES;
+    let ask = |label: u32, count: u64, range: u64| -> Result<u32, &'static str> {
+        let message = Message::new(label, [count, 0, 0, 0]).with_capabilities(&[range as u16], false);
+        call(SECOND, &message, 0, deadline()).map(|a| a.label).map_err(|_| "a vectored call failed")
+    };
+    let list = |entries: &[(u64, u64, u64)]| {
+        for (i, &(offset, block, count)) in entries.iter().enumerate() {
+            vector_put(i * nacre_blk::EXTENT_BYTES, &nacre_blk::entry(offset, block, count));
+        }
+    };
+    // Two extents: the boot sector into the second page, block 1 into the third.
+    vector_put(page as usize, &[0xaa; 8]);
+    vector_put(2 * page as usize, &[0xaa; 8]);
+    list(&[(page, 0, 1), (2 * page, 1, 1)]);
+    if ask(op::READV, 2, range)? != answer::OK {
+        return Err("a list of two reads was not served");
+    }
+    if vector_byte(page as usize) != 0xeb || vector_byte(2 * page as usize) == 0xaa {
+        return Err("a list of two reads did not fill both extents");
+    }
+    // Hostile lists. Each is refused whole; the second extent's page is still
+    // marked afterwards, so the honest first extent of each list was not done.
+    let hostile: [&[(u64, u64, u64)]; 8] = [
+        &[(page, 0, 1), (page, 1, 1)],               // data over data
+        &[(page, 0, 1), (2 * page, blocks, 1)],      // a block past the partition
+        &[(page, 0, 1), (2 * page, u64::MAX, 2)],    // overflow
+        &[(page, 0, 1), (2 * page, 1, 0)],           // empty
+        &[(page, 0, 1), (2 * page + 1, 1, 1)],       // unaligned
+        &[(page, 0, 1), (4 * page, 1, 1)],           // data past the buffer
+        &[(page, 0, 1), (0, 1, 1)],                  // data over the list
+        &[(page, 0, 1), (u64::MAX - 4095, 1, 1)],    // offset overflow
+    ];
+    for (n, entries) in hostile.iter().enumerate() {
+        vector_put(page as usize, &[0xaa; 8]);
+        vector_put(2 * page as usize, &[0xaa; 8]);
+        list(entries);
+        if ask(op::READV, entries.len() as u64, range)? != answer::BAD_LIST {
+            println!("bound: hostile list {n}");
+            return Err("a hostile list was not refused");
+        }
+        if vector_byte(page as usize) != 0xaa || vector_byte(2 * page as usize) != 0xaa {
+            return Err("a refused list moved data");
+        }
+    }
+    // Counts the list cannot carry.
+    list(&[(page, 0, 1)]);
+    for count in [0, nacre_blk::MAX_EXTENTS as u64 + 1, u64::MAX] {
+        if ask(op::READV, count, range)? != answer::BAD_LIST {
+            return Err("a count the list cannot carry was not refused");
+        }
+    }
+    // A write through the range that takes none, one extent or two.
+    list(&[(page, 0, 1), (2 * page, 1, 1)]);
+    if ask(op::WRITEV, 2, range)? != answer::READ_ONLY {
+        return Err("a vectored write through a read-only range was not refused");
+    }
+    // A write with no range presented is refused by the NVMe gate (the window
+    // is not the EFI partition), or served for a disk with none: it is not tried.
+    // The session serves on.
+    list(&[(page, 0, 1)]);
+    if ask(op::READV, 1, range)? != answer::OK {
+        return Err("the session did not serve on after the hostile lists");
+    }
+    println!("bound: vectored: a list of two reads was served; eight hostile lists, three bad counts and a vectored write through a read-only range were refused, nothing moved");
     Ok(())
 }
 

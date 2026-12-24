@@ -128,7 +128,7 @@ pub fn status_of(error: Error) -> u32 {
     match error {
         Error::Corrupt(_) | Error::Mismatch(_) => status::CORRUPT,
         Error::Device(_) => status::FAILED,
-        Error::NotFormatted | Error::Version(_) | Error::Feature(_) | Error::OlderRoot { .. } | Error::Failed => status::FAILED,
+        Error::NotFormatted | Error::Version(_) | Error::Feature(_) | Error::OlderRoot { .. } | Error::Failed | Error::Internal(_) => status::FAILED,
         Error::ReadOnly => status::READ_ONLY,
         Error::NoSpace => status::NO_SPACE,
         Error::NotFound => status::NOT_FOUND,

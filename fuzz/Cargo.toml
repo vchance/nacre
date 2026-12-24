@@ -20,6 +20,14 @@ iommu = { path = "../iommu" }
 nacre-fs = { path = "../fs" }
 nacre-net = { path = "../net" }
 nacre-virtio = { path = "../virtio" }
+nacre-blk = { path = "../blk" }
+
+[[bin]]
+name = "blk_vector"
+path = "fuzz_targets/blk_vector.rs"
+test = false
+doc = false
+bench = false
 
 [[bin]]
 name = "console"

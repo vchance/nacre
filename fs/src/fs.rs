@@ -490,8 +490,7 @@ impl<D: BlockDevice> Fs<D> {
                                 st.dev.write(geo.slot(ring, newer.sequence % SLOTS), &zeros, false).map_err(Error::Device)?;
                             }
                         }
-                        st.forget_run();
-                        st.dev.flush().map_err(Error::Device)?;
+                        st.sync()?;
                     }
                     return Ok(Self {
                         st,
@@ -719,6 +718,7 @@ impl<D: BlockDevice> Fs<D> {
         let result = change(self);
         if result.is_err() {
             self.failed = true;
+            self.st.discard();
         }
         result
     }
@@ -1316,8 +1316,7 @@ impl<D: BlockDevice> Fs<D> {
         let (root, nodes) = self.pool.flush(&mut self.st, k)?;
         self.st.written.pool_node_bytes += nodes * NODE as u64;
 
-        self.st.forget_run();
-        self.st.dev.flush().map_err(Error::Device)?;
+        self.st.sync()?;
         self.st.written.flushes += 1;
         if !self.epoch_counted {
             self.epoch += 1;
@@ -1339,14 +1338,15 @@ impl<D: BlockDevice> Fs<D> {
         .encode();
         self.st.forget_run();
         let fua = self.st.dev.info().fua;
-        for ring in 0..2 {
-            let slot = self.st.geo.slot(ring, k % SLOTS);
-            self.st.dev.write(slot, &record, fua).map_err(Error::Device)?;
-            self.st.written.root_bytes += BLOCK as u64;
-        }
+        // The two root records are one batch: each is self-checking, and
+        // recovery takes the newest that is valid, so either, or both, may
+        // have landed. Nothing is queued: the flush above emptied it.
+        debug_assert!(self.st.queue_is_empty(), "writes queued behind the root records");
+        let slots = [self.st.geo.slot(0, k % SLOTS), self.st.geo.slot(1, k % SLOTS)];
+        self.st.dev.write_many(&[(slots[0], &record[..]), (slots[1], &record[..])], fua).map_err(Error::Device)?;
+        self.st.written.root_bytes += 2 * BLOCK as u64;
         if !fua {
-            self.st.forget_run();
-            self.st.dev.flush().map_err(Error::Device)?;
+            self.st.sync()?;
             self.st.written.flushes += 1;
         }
         self.st.written.checkpoints += 1;

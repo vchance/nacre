@@ -13,3 +13,4 @@ bench = false
 
 [dev-dependencies]
 proptest = "1"
+nacre-fs = { path = "../fs" }

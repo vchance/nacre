@@ -31,6 +31,10 @@ pub enum Status {
     /// The device is gone. A timeout retires it the same way: this driver
     /// cannot reset a function.
     Gone,
+    /// A vectored call's list was refused (`nacre_blk::plan`): nothing was
+    /// posted. Not [`Status::Invalid`], which also says "no session here" and so,
+    /// to a client, that the driver instance was replaced.
+    BadList,
 }
 
 /// What `INFO` answers.
@@ -266,6 +270,9 @@ pub struct Service {
     range_start: u64,
     range_blocks: u64,
     range_write: bool,
+    /// A vectored call posts this many extents and then answers `AGAIN`: the
+    /// driver's budget (`VECTOR_BUDGET_NS`) spent, as a test sets it.
+    budget_extents: Option<usize>,
 }
 
 impl Service {
@@ -286,6 +293,7 @@ impl Service {
             range_start: 0,
             range_blocks,
             range_write: true,
+            budget_extents: None,
         })
     }
 
@@ -338,6 +346,7 @@ impl Service {
                 reply_of(self.write(block, words[1], buf, false).err().unwrap_or(Status::Ok))
             }
             Action::Flush => reply_of(self.flush().err().unwrap_or(Status::Ok)),
+            Action::Vector { write, count } => self.vector(write, count, buf),
             Action::Narrow { start, blocks, write } => {
                 self.range_start = start;
                 self.range_blocks = blocks;
@@ -345,6 +354,58 @@ impl Service {
                 reply_of(Status::Ok)
             }
         }
+    }
+
+    /// A vectored call: `buf` is the session's buffer, whose first page is the
+    /// list. The list is copied out and admitted whole before any extent is
+    /// performed, and the extents are then performed one after the other, as the
+    /// driver does at depth 1. A failing extent ends the call, and its index is
+    /// in word 1 of the answer.
+    fn vector(&mut self, write: bool, count: u64, buf: &mut [u8]) -> (u32, [u64; 4]) {
+        let Some(needed) = crate::vector::list_bytes(count) else {
+            return reply_of(Status::Invalid);
+        };
+        if buf.len() < needed {
+            return reply_of(Status::Invalid);
+        }
+        let list = buf[..needed].to_vec();
+        let plan = match crate::vector::plan(&self.limits(), write, count, &list) {
+            Ok(plan) => plan,
+            Err(status) => return reply_of(status),
+        };
+        if plan.list().iter().any(|e| (e.offset + u64::from(e.bytes)) as usize > buf.len()) {
+            return reply_of(Status::Invalid);
+        }
+        for (index, e) in plan.list().iter().enumerate() {
+            if index > 0 && self.budget_extents.is_some_and(|n| index >= n.max(1)) {
+                let mut words = [0; 4];
+                words[1] = index as u64;
+                return (call::answer::AGAIN, words);
+            }
+            let part = &mut buf[e.offset as usize..(e.offset + u64::from(e.bytes)) as usize];
+            let done = if write {
+                self.write(e.block, e.count, part, false)
+            } else {
+                self.read(e.block, e.count, part)
+            };
+            if let Err(status) = done {
+                let (label, mut words) = reply_of(status);
+                words[1] = index as u64;
+                return (label, words);
+            }
+        }
+        reply_of(Status::Ok)
+    }
+
+    /// Makes every vectored call stop after `extents` extents (at least one is
+    /// always done) with `AGAIN` and the index of the first not posted.
+    pub fn stop_batches_after(&mut self, extents: Option<usize>) {
+        self.budget_extents = extents;
+    }
+
+    /// What the device holds (blocks written so far, flushed or not).
+    pub fn image(&self) -> &[u8] {
+        &self.disk.data
     }
 
     /// Opens the one session.
