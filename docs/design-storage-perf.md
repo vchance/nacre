@@ -563,7 +563,7 @@ Line counts are estimates, code then tests.
 | **S3** (built, section 9) | 4.3: `READV`/`WRITEV`, list copied out and admitted whole; `BlockDevice::write_many`/`read_many`; write-behind in `Store`; assert no two queued writes overlap | 250 + 300 | `blk` host fakes; fuzz target for the vectored admit (the list is hostile); `FaultDevice` power-cut harness with batches cut at every extent and in every order; crash lines | Calls a checkpoint: ~8 → 4 (two batches, two flushes); `bench` with S4 |
 | **S4** | 4.4: NVMe depth ≤ 16 with an id table and per-command PRP lists; virtio-blk N chains | 300 + 300 | `nvme/src/fake.rs` with out-of-order, duplicate and unknown completions, a timeout mid-batch; `gate::permit` property test unchanged; virtio fake in `blk/src/service.rs`; the kill lines | `bench` read MiB/s at 2 MiB batches on the laptop (expected several ×, **unverified**); checkpoint write phase ≈ one device latency instead of six. TCG may show nothing |
 | **S5** (built) | 4.13: group commit in `files` | 120 + 150 | service host tests: K sessions, one checkpoint, every answer durable or none; crash line with two churning clients | Durable commits a second with K clients: 50 → up to 50·K, same checkpoint rate |
-| deferred | 4.7 ring; FUA on root records (4.5); readahead beyond one chunk (4.6) | — | — | Only after S3/S4 figures |
+| deferred | 4.7 ring; FUA on root records (4.5); readahead beyond one chunk (4.6; built as S4d, section 10) | — | — | Only after S3/S4 figures |
 
 **First: S0, then S1.** S0 because no line measures what this note is
 about and the only storage figure is the policy gap; S1 because it is local,
@@ -790,9 +790,8 @@ path (driver sessions, up to four, one per client badge).
   among the writes of one that succeeds.
   `DiskDevice` in `files` packs a batch into the session buffer, splits an
   extent that does not fit and sends one `WRITEV` per buffer. `read_many` and
-  `READV` are built and tested the same way but the engine has no caller
-  (readahead past one chunk, 4.6, is deferred), so `READV` is exercised by
-  `bound` and the fuzzer only.
+  `READV` are built and tested the same way; the engine's caller came with
+  readahead (section 10).
 - **Crash and restart.** Rule 1 is unchanged (everything before a completed
   flush is durable, nothing between two flushes is ordered), so a batch is one
   write request whose effect is unknown until a completed flush, and the
@@ -820,7 +819,7 @@ path (driver sessions, up to four, one per client badge).
   a completed write with `fua` set); that change is part of adding FUA, not done
   here, and `DiskDevice::write_many` refuses `fua` until then.
 - **Not done.** Depth above 1 (S4); `FUA` on a vectored write; the ring;
-  readahead into `READV`; no engine caller of `read_many`.
+  readahead into `READV` (built since, section 10).
 
 Measured, QEMU TCG on a loaded host (another build and matrix ran beside), the
 bench's second run, calls to the driver (counts are exact; speeds are noise, and
@@ -835,3 +834,62 @@ this host was slower for the S3 run, which says nothing about S3):
 The matrix line checks the first row (`check_bench`: at most four calls a
 checkpoint, a count). NVMe's counts are the same by construction (the same
 engine path) and `x86-nvme-bench` passes the same check; the laptop has not been run.
+
+## 10. S4d as built: readahead
+
+A file read in order has its next chunks read in the request that reads the
+current one (`fs/src/store.rs`, `Stream`, `Store::kept_chunk` and `read_chunk`;
+`fs/src/fs.rs`, `Fs::stored_chunk`), on both pool versions.
+
+- **When.** The store follows the two files read last (`STREAMS`). From the third
+  chunk in a row on, a request for a chunk that is not in memory asks for more:
+  as much again as the reader's request at first, twice that each time all of it
+  was used, up to 384 KiB in one request (`STREAM_BYTES`: three chunks of the
+  default 128 KiB, what one session buffer holds). A read that covers several
+  chunks asks for those together from the start. Of chunks above 128 KiB two do
+  not fit, so files made with them are read as before, but for a short last
+  chunk.
+- **Waste.** Chunks read ahead are lost when the reader goes elsewhere, when
+  another file or another version of the file takes their place, and at every
+  write and flush, which drop everything kept (the rule of S1). Each loss doubles
+  the number of chunks that must be read in order before the next try (2 to 64),
+  and each window that was all used halves it. So a reader that alternates with
+  durable writes reads at most a fifth more over 8 MiB, in no more requests
+  (`a_reader_beside_a_writer_wastes_little`), and less the longer it goes on.
+  Files of three or more read in turns have nothing read ahead unless a turn is
+  longer than two chunks. The engine's own callers may read more than 384 KiB at
+  once; such a read at random places can have a window read past its end (the
+  service's requests are at most 64 KiB).
+- **Memory.** At most 768 KiB of chunks kept, of the service's 12 MiB heap, and
+  one request's buffers (384 KiB) while it is under way. Before, it was one chunk
+  of at most 256 KiB.
+- **Nothing is checked less.** Each chunk is checked against its pointer's hash
+  before it is kept, and the pointer is looked up again when the chunk is asked
+  for, so a kept chunk is used only for the content the reader's view names.
+- **A chunk ahead that fails** (its read, its hash, its pointer) is dropped, the
+  chunk that was asked for is read alone, and nothing more is read ahead for this
+  reader until it goes elsewhere. The error is that of the read that asks for the
+  bad chunk.
+- **A timeout is the exception.** It is answered at once, so that a request never
+  waits twice, also when the chunk that timed out is one nobody asked for yet. The
+  service then opens the pool again, as after any device error of a read: open
+  transactions and changes not yet durable are lost. Before readahead that came
+  only when the bad chunk itself was read.
+- **Transactions.** A chunk read ahead is not in the transaction's list of what
+  it read, so it cannot make a commit conflict.
+- **What it does not do yet.** The NVMe driver still runs the extents of a
+  `READV` one after another (S4b), and virtio-blk has one request in flight
+  (S4c): today readahead saves calls, not device time in parallel.
+
+Measured with `x86-nvme-bench` (QEMU, TCG: emulation, so only the counts carry
+over), four runs of each build in turn, on a machine that ran other tests too:
+
+| | Before | With readahead |
+|---|---|---|
+| calls to read 2 MiB in order | 16 | 7 |
+| time in those calls | 24 to 33 ms | 14 to 27 ms |
+| 64 KiB reads | 19.7 to 23.4 MiB/s | 22.0 to 26.6 MiB/s |
+| 4 KiB reads | 4.2 to 4.7 MiB/s | 4.2 to 5.1 MiB/s |
+
+One run of the four before was disturbed (5.4 MiB/s) and is left out. The ranges
+of the speeds overlap: the calls saved are certain, the speed gained is not.

@@ -728,8 +728,13 @@ mod tests {
     }
 
     /// Frees what the tree no longer uses at once: these tests keep no
-    /// history.
+    /// history. A pool lets such blocks wait for later checkpoints, so none
+    /// can be written again while its first write is still queued; here the
+    /// queue goes out first instead.
     fn settle(tree: &mut Tree, st: &mut Store<MemDevice>, seen: &mut u64) {
+        if !tree.freed.is_empty() {
+            st.drain().unwrap();
+        }
         for pointer in tree.freed.drain(..) {
             st.space.release(pointer.address, pointer.blocks()).unwrap();
             *seen += 1;

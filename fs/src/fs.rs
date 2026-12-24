@@ -5,14 +5,14 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 use crate::Error;
-use crate::device::{BLOCK, BlockDevice};
+use crate::device::{BATCH_EXTENTS, BLOCK, BlockDevice, DeviceError};
 use crate::format::{
     self, CommitRecord, FEATURE_FILE_FLAGS, FLAG_EXPERIMENTAL, Geometry, Hash, KEY_MAX, KEY_MAX_V2, KIND_CHUNK, KNOWN_INCOMPAT,
     KNOWN_RO_COMPAT, Kind, Label, NAME_MAX, NODE, NODE_BLOCKS, ObjectRecord, Pointer, REUSE_DELAY, Retention, RootRecord, SLOTS,
     Stamp, TREE_POOL, TREE_SNAPSHOT, TREE_VOLUME, VERSION, VERSION_2, VolumeRecord, item, key, key_numbers, object_key, table,
 };
 
-use crate::store::{Bytes, Store, Written};
+use crate::store::{Bytes, Spot, Store, Written};
 use crate::tree::Tree;
 
 /// The one volume of a version 1 pool.
@@ -201,6 +201,27 @@ pub(crate) enum Src<'a> {
     Txn(&'a mut Txn),
     /// A kept commit's tree.
     At(Pointer),
+}
+
+/// The read a chunk is wanted for.
+#[derive(Clone, Copy)]
+pub(crate) struct Reading {
+    /// The file's chunk size.
+    pub chunk: u64,
+    /// Where the request ends in the file.
+    pub end: u64,
+    /// The file's size: nothing is read ahead from there on.
+    pub size: u64,
+}
+
+/// The tree a file's chunk pointers are in.
+pub(crate) enum ChunkPlace {
+    /// The head's (version 1).
+    Head,
+    /// A kept commit's (version 1).
+    At(Tree),
+    /// The object tree (version 2).
+    Objects(version2::Place),
 }
 
 struct Loaded {
@@ -792,31 +813,99 @@ impl<D: BlockDevice> Fs<D> {
         }
     }
 
-    fn stored_chunk(st: &mut Store<D>, tree: &Tree, k: &[u8]) -> Result<Option<Bytes>, Error> {
-        let Some(value) = tree.get(st, k)? else {
-            return Ok(None);
-        };
-        let pointer = Pointer::decode(&value)?;
+    /// The bytes of the chunk at `offset` that `pointer`, found at `place`,
+    /// names. If they are not in memory, chunks that follow it may be read in
+    /// the same request ([`Store::read_chunk`]): the ones this request goes on
+    /// to, and the next few when the file is being read in order.
+    pub(crate) fn stored_chunk(
+        &mut self,
+        src: &Src<'_>,
+        place: &ChunkPlace,
+        object: u64,
+        offset: u64,
+        pointer: Pointer,
+        reading: Reading,
+    ) -> Result<Bytes, Error> {
         if pointer.kind != KIND_CHUNK {
             return Err(Error::Corrupt("chunk pointer"));
         }
-        st.read_chunk(&pointer).map(Some)
+        let spot = Spot { object, offset, chunk: reading.chunk };
+        let need = reading.end.div_ceil(reading.chunk).saturating_mul(reading.chunk).saturating_sub(offset);
+        let mut room = match self.st.kept_chunk(spot, &pointer, need) {
+            Ok(bytes) => return Ok(bytes),
+            Err(ahead) => ahead.saturating_sub(pointer.blocks() as usize * BLOCK),
+        };
+        let mut next = Vec::new();
+        let mut at = offset;
+        while next.len() + 1 < BATCH_EXTENTS {
+            at = match at.checked_add(reading.chunk) {
+                // Not worth asking for one that would not fit.
+                Some(at) if at < reading.size && room >= (reading.chunk.min(reading.size - at)) as usize => at,
+                _ => break,
+            };
+            // Not noted as read by a transaction: nobody asked for it, and it
+            // must not make a commit conflict.
+            match self.next_pointer(src, place, object, at) {
+                Ok(Some(pointer)) if pointer.blocks() as usize * BLOCK <= room => {
+                    room -= pointer.blocks() as usize * BLOCK;
+                    next.push((at, pointer));
+                }
+                // The request took as long as one may: no second one after it.
+                // Something wrong there is for the read that asks for it.
+                Err(error) => {
+                    self.st.stop_ahead(object);
+                    if matches!(error, Error::Device(DeviceError::Timeout)) {
+                        return Err(error);
+                    }
+                    break;
+                }
+                // A hole, or a change not written yet.
+                _ => break,
+            }
+        }
+        self.st.read_chunk(spot, &pointer, &next)
+    }
+
+    /// Where the stored chunk of `object` at `offset` is, unless the view has
+    /// a newer one in memory.
+    fn next_pointer(&mut self, src: &Src<'_>, place: &ChunkPlace, object: u64, offset: u64) -> Result<Option<Pointer>, Error> {
+        let logical = format::chunk_key(object, offset);
+        if matches!(src, Src::Txn(txn) if txn.over.contains_key(&logical))
+            || (!matches!(src, Src::At(_)) && self.dirty.contains_key(&(object, offset)))
+        {
+            return Ok(None);
+        }
+        let value = match place {
+            ChunkPlace::Head => self.tree.get(&mut self.st, &logical)?,
+            ChunkPlace::At(tree) => tree.get(&mut self.st, &logical)?,
+            ChunkPlace::Objects(place) => self.stored_at(place, object, offset)?,
+        };
+        let pointer = value.map(|value| Pointer::decode(&value)).transpose()?;
+        Ok(pointer.filter(|p| p.kind == KIND_CHUNK))
     }
 
     /// The stored bytes of the chunk of `object` at `offset`.
-    pub(crate) fn chunk(&mut self, src: &mut Src<'_>, object: u64, offset: u64) -> Result<Option<Vec<u8>>, Error> {
-        Ok(self.chunk_bytes(src, object, offset)?.map(Bytes::into_vec))
+    pub(crate) fn chunk(&mut self, src: &mut Src<'_>, object: u64, offset: u64, chunk: u64) -> Result<Option<Vec<u8>>, Error> {
+        let only = Reading { chunk, end: offset.saturating_add(1), size: 0 };
+        Ok(self.chunk_bytes(src, object, offset, only)?.map(Bytes::into_vec))
     }
 
     /// [`Self::chunk`] without the copy when the bytes are the cache's.
-    pub(crate) fn chunk_bytes(&mut self, src: &mut Src<'_>, object: u64, offset: u64) -> Result<Option<Bytes>, Error> {
+    pub(crate) fn chunk_bytes(
+        &mut self,
+        src: &mut Src<'_>,
+        object: u64,
+        offset: u64,
+        reading: Reading,
+    ) -> Result<Option<Bytes>, Error> {
         if self.version == VERSION_2 {
-            return self.chunk_v2(src, object, offset);
+            return self.chunk_v2(src, object, offset, reading);
         }
         let k = format::chunk_key(object, offset);
         if let Src::At(root) = src {
             let tree = Tree::open(*root, TREE_VOLUME);
-            return Self::stored_chunk(&mut self.st, &tree, &k);
+            let Some(value) = tree.get(&mut self.st, &k)? else { return Ok(None) };
+            return self.stored_chunk(src, &ChunkPlace::At(tree), object, offset, Pointer::decode(&value)?, reading).map(Some);
         }
         if let Src::Txn(txn) = src {
             txn.reads.insert(k.clone());
@@ -830,7 +919,8 @@ impl<D: BlockDevice> Fs<D> {
         if let Some(bytes) = self.dirty.get(&(object, offset)) {
             return Ok(Some(Bytes::Owned(bytes.clone())));
         }
-        Self::stored_chunk(&mut self.st, &self.tree, &k)
+        let Some(value) = self.tree.get(&mut self.st, &k)? else { return Ok(None) };
+        self.stored_chunk(src, &ChunkPlace::Head, object, offset, Pointer::decode(&value)?, reading).map(Some)
     }
 
     /// The offsets, from `from` up, at which `object` has a chunk.
@@ -1433,5 +1523,72 @@ impl<D: BlockDevice> Fs<D> {
             }
             batch *= 4;
         }
+    }
+}
+
+#[cfg(test)]
+mod readahead_tests {
+    use super::*;
+    use crate::device::MemDevice;
+    use crate::store::{STREAM_BYTES, STREAMS};
+
+    const CHUNK: usize = 1 << 17;
+
+    fn pool(version: u32) -> Fs<MemDevice> {
+        Fs::format(MemDevice::new(4096), FormatOptions { version, ..FormatOptions::default() }).unwrap()
+    }
+
+    fn file(fs: &mut Fs<MemDevice>, name: &str, bytes: usize) -> crate::Handle {
+        let mut txn = fs.begin();
+        let root = fs.root();
+        let h = fs.create_file(&mut txn, &root, name).unwrap();
+        let content: Vec<u8> = (0..bytes).map(|n| (n / 7) as u8).collect();
+        fs.write(&mut txn, &h, 0, &content).unwrap();
+        fs.commit(txn, Durability::Durable).unwrap();
+        fs.checkpoint().unwrap();
+        h
+    }
+
+    /// A chunk read ahead for a transaction is not something it read, so a
+    /// change to it by another is no conflict on its account.
+    #[test]
+    fn a_chunk_read_ahead_is_not_noted_as_read() {
+        for version in [VERSION, VERSION_2] {
+            let mut fs = pool(version);
+            let h = file(&mut fs, "f", 6 * CHUNK);
+            let mut txn = fs.begin();
+            for c in 0..3 {
+                fs.read(Some(&mut txn), &h, (c * CHUNK) as u64, 100).unwrap();
+            }
+            assert_eq!(fs.st.kept(), 2 * CHUNK, "one read, one ahead");
+            let noted = |c: usize| txn.reads.contains(&format::chunk_key(h.object, (c * CHUNK) as u64));
+            assert_eq!([0, 1, 2, 3].map(noted), [true, true, true, false], "version {version}");
+        }
+    }
+
+    /// Files of every chunk size, many at once: never more than the bound.
+    #[test]
+    fn what_is_kept_is_bounded() {
+        let mut fs = pool(VERSION);
+        let mut files = Vec::new();
+        for shift in [12, 15, 17, 18, 19] {
+            let mut txn = fs.begin();
+            let root = fs.root();
+            let h = fs.create_file_with(&mut txn, &root, &alloc::format!("f{shift}"), shift).unwrap();
+            fs.write(&mut txn, &h, 0, &alloc::vec![shift; 10 * CHUNK]).unwrap();
+            fs.commit(txn, Durability::Durable).unwrap();
+            files.push(h);
+        }
+        fs.checkpoint().unwrap();
+        let mut most = 0;
+        for pair in 0..files.len() {
+            for at in (0..10 * CHUNK).step_by(4096) {
+                for h in [&files[pair], &files[(pair + 1) % files.len()]] {
+                    fs.read(None, h, at as u64, 4096).unwrap();
+                    most = most.max(fs.st.kept());
+                }
+            }
+        }
+        assert!(most > STREAM_BYTES && most <= STREAMS * STREAM_BYTES, "{most}");
     }
 }
