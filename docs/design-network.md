@@ -1200,7 +1200,10 @@ target and the matrix line `x86-net-tcp-q35` (about 4 s).
   the pool (all used to share one buffer, so one socket could be handed
   another's bytes); a pool with no room for another refuses it as `Full`. A
   socket made by an answer nobody can take (an `ACCEPT` on a listener since
-  closed, a request given up) is closed.
+  closed, a request given up) is closed. That names it by its handle, a bare
+  number: if the service ended the socket in between and gave the number out
+  again, the wrong one is closed. A generation in the handle would rule it out
+  (a change of the protocol, not made).
 - **Deferred.** (1) A "writable" notification and a `SEND` that waits for
   space or for the ACK instead of a client's retry. (2) Buffers sized per
   request from the client's budget, and a window scale (bulk throughput).

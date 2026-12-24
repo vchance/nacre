@@ -376,12 +376,26 @@ impl Session {
     }
 
     /// An answer nobody can ask for any more: a socket it made is closed, since
-    /// nothing else names it. The answer to that `CLOSE` comes here too.
+    /// nothing else names it. The answer to that `CLOSE` comes here too. A
+    /// handle is only a number: if the service ended that socket meanwhile (its
+    /// grant was revoked, the lease lost) and gave the number to a new one
+    /// before this is read, the new one is closed (`docs/design-network.md` 11.3).
     fn unclaimed(&mut self, d: &Descriptor) -> Result<(), Error> {
         let raw = Raw { opcode: d.opcode, inline: d.inline, ..Raw::default() };
         let Some(handle) = made(&raw) else { return Ok(()) };
         let tag = self.tag();
         self.submit(Raw { opcode: op::CLOSE, tag, inline: [u64::from(handle), 0, 0, 0], ..Raw::default() })
+    }
+
+    /// The handle of a socket just made. What was outstanding on an older socket
+    /// of the same number (the service ended it, or its `CLOSE` was answered
+    /// too late to be seen) is over: the service gives a number out again only
+    /// when it is done with the old socket and its buffers.
+    fn fresh(&mut self, handle: u16) -> Result<u16, Error> {
+        if let Some(d) = self.answers.closed(handle) {
+            self.unclaimed(&d)?;
+        }
+        Ok(handle)
     }
 
     /// Where in the pool a `RECV`'s piece starts: the second half is for
@@ -406,7 +420,7 @@ impl Session {
         let peer_word = peer.map_or(0, |(ip, port)| proto::peer_word(ip, port));
         let raw = Raw { opcode: op::UDP, tag, inline: [grant, u64::from(local_port), peer_word, 0], ..Raw::default() };
         let d = self.done(raw, 5_000)?;
-        Ok(d.inline[1] as u16)
+        self.fresh(d.inline[1] as u16)
     }
 
     /// Sends one datagram. `to` is for an unconnected socket.
@@ -462,9 +476,10 @@ impl Session {
             Err(Error::TimedOut) => return Ok(None),
             Err(e) => return Err(e),
         };
-        let piece = self.answers.piece(handle).ok_or(Error::Ring)?;
+        let piece = self.answers.piece(handle);
         self.answers.done(Wait::Recv, handle);
         status(d.inline[0] as u32)?;
+        let piece = piece.ok_or(Error::Ring)?;
         let length = (d.length as usize).min(out.len());
         let source = Descriptor { pool: 0, offset: self.piece_at(piece), length: length as u32, ..d };
         self.pools.copy_out(&source, out).map_err(|_| Error::Ring)?;
@@ -499,7 +514,7 @@ impl Session {
             ..Raw::default()
         };
         let d = self.done(raw, 90_000)?;
-        Ok((d.inline[1] as u16, d.inline[2] as u16))
+        Ok((self.fresh(d.inline[1] as u16)?, d.inline[2] as u16))
     }
 
     /// A listening socket on `port` under `grant` (`backlog` 0: the default).
@@ -507,7 +522,7 @@ impl Session {
         let tag = self.tag();
         let raw = Raw { opcode: op::LISTEN, tag, inline: [grant, u64::from(port), u64::from(backlog), 0], ..Raw::default() };
         let d = self.done(raw, 5_000)?;
-        Ok(d.inline[1] as u16)
+        self.fresh(d.inline[1] as u16)
     }
 
     /// Waits up to `timeout_ms` for a connection on the listener `handle`.
@@ -531,7 +546,7 @@ impl Session {
         self.answers.done(Wait::Accept, handle);
         status(d.inline[0] as u32)?;
         let ip = Ipv4Addr((d.inline[2] as u32).to_be_bytes());
-        Ok(Some(Accepted { handle: d.inline[1] as u16, peer: (ip, (d.inline[2] >> 32) as u16), local_port: d.inline[3] as u16 }))
+        Ok(Some(Accepted { handle: self.fresh(d.inline[1] as u16)?, peer: (ip, (d.inline[2] >> 32) as u16), local_port: d.inline[3] as u16 }))
     }
 
     /// Sends all of `data` on the TCP socket `handle`, waiting while the
@@ -582,9 +597,10 @@ impl Session {
             Err(Error::TimedOut) => return Ok(None),
             Err(e) => return Err(e),
         };
-        let piece = self.answers.piece(handle).ok_or(Error::Ring)?;
+        let piece = self.answers.piece(handle);
         self.answers.done(Wait::Recv, handle);
         status(d.inline[0] as u32)?;
+        let piece = piece.ok_or(Error::Ring)?;
         let length = (d.length as usize).min(out.len());
         let source = Descriptor { pool: 0, offset: self.piece_at(piece), length: length as u32, ..d };
         self.pools.copy_out(&source, out).map_err(|_| Error::Ring)?;
