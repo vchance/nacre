@@ -3982,6 +3982,7 @@ def check(text, cores, arm=False, machine=None, window=None):
             "filetest: a file removed under an open handle answered REMOVED, and its history still read",
             "filetest: the service outlived a client ended in a transaction, and nothing of that transaction landed",
             "filetest: a client that exited between requests was reaped, and nothing it left open landed",
+            "filegreedy: a cap of 1024 KiB held after",
             "filetest: a caller that gave up while it was served lost its session, and the service went on",
             "filetest: 8 sessions open, and one more was refused",
             "filetest: done",

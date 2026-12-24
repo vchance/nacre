@@ -189,7 +189,9 @@ pub mod status {
     pub const NOT_EMPTY: u32 = 8;
     /// Not a valid name or path.
     pub const BAD_NAME: u32 = 9;
-    /// Too large for a file or for the buffer.
+    /// Too large for a file or for the buffer. From a commit: it may need more
+    /// than a whole cap of its grant, however little was stored, and in parts it
+    /// could be made; the transaction is aborted.
     pub const TOO_LARGE: u32 = 10;
     /// The pool is full and nothing more may be dropped, or the session's grant
     /// has stored all it may.
@@ -199,9 +201,7 @@ pub mod status {
     /// A limit of the session: sessions, handles, transactions, or what a
     /// transaction may hold (which is then aborted). From a commit: this
     /// client changed more in a short time than the others' open transactions
-    /// allow, or what it changed since the last checkpoint may need all that is
-    /// left of its grant's cap (tried again after the next one, that fits or
-    /// answers `NO_SPACE`); the transaction stays open. From MAP_PAGE and
+    /// allow; the transaction stays open. From MAP_PAGE and
     /// MAP_STORE, only the demand cache, which private maps hold until UNMAP.
     pub const FULL: u32 = 13;
     /// The object the handle names was removed. History keeps what it was.
@@ -231,6 +231,11 @@ pub mod status {
     pub const BAD_HANDLE: u32 = 25;
     /// The client speaks a version the service does not.
     pub const VERSION: u32 = 26;
+    /// Nothing was done, and the same request may be made again after the next
+    /// checkpoint, which comes within a few tens of milliseconds: what this
+    /// client changed since the last one may need all that is left of its grant's
+    /// cap. A transaction stays open.
+    pub const LATER: u32 = 27;
 }
 
 /// Flags of `OPEN` and `INFO`.

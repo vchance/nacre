@@ -1120,13 +1120,31 @@ impl<D: BlockDevice> Fs<D> {
     /// Everything `txn` changes, and for each the most bytes of tree nodes that a
     /// checkpoint writes for it, about, beside [`Self::path_bytes`].
     pub fn tree_bytes_at_most(&self, txn: &Txn) -> Vec<(Vec<u8>, u64)> {
+        /// What a node keeps beside an item's key and value, at the most.
+        const ITEM: usize = 16;
         // A chunk's item, in nodes that may be half empty. Format 2 copies it for
         // the version before, and takes the old one away.
         let (trees, chunk) = if self.objects.is_some() { (2, 512) } else { (1, 256) };
+        let leaves = trees * NODE as u64;
+        // Objects it creates with one number after the other lie side by side: that
+        // is their bytes, in nodes that may be half empty, and a leaf where each such
+        // run begins. Numbers are given out before the commit, so what another
+        // transaction made in between ends a run. One removed again does not: it
+        // counts as a leaf itself, below.
+        let created = |object: &u64| txn.stamps.get(object) == Some(&true);
+        let follows = |object: u64| created(&object.wrapping_sub(1));
         let most = |k: &Vec<u8>, over: &Over| {
-            let Ok((_, kind, _)) = format::object_key_parts(k) else { return 0 };
-            let leaves = trees * NODE as u64;
+            let Ok((object, kind, _)) = format::object_key_parts(k) else { return 0 };
             match over {
+                Over::Put(v) if created(&object) => {
+                    let begins = if kind == item::RECORD && !follows(object) { leaves } else { 0 };
+                    begins + trees * 2 * (k.len() + v.len() + ITEM) as u64
+                }
+                Over::Data(_) if created(&object) => chunk,
+                // A name is in one tree only. Names may be long, and a client chooses
+                // where in a large folder they go: beside the leaf it can take the
+                // other half of a split, or a node above that no other shares.
+                Over::Put(_) | Over::Gone if kind == item::ENTRY => 2 * NODE as u64,
                 // Those taken away from a file are side by side, and the leaf of
                 // its record is counted beside them.
                 Over::Gone if kind == item::CHUNK => chunk,

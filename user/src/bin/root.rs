@@ -1061,10 +1061,29 @@ fn files(boot: &Boot) -> Result<(), &'static str> {
     }
     delete(region).map_err(|_| "could not release file region")?;
     destroy(test_budget).map_err(|_| "could not destroy the test's budget")?;
+    for slot in [test, test_budget] {
+        delete(slot).map_err(|_| "could not delete")?;
+    }
+
+    // The first program whose grant has a cap (`docs/design-storage-fairness.md`),
+    // with a number of its own, beside a grant without.
+    let capped = user::files::proto::capped(FILES_GRANT + 0x1_0000, wiring::GREEDY_MIB);
+    let both = [give(grants, wiring::SERVICE, SEND | GRANT, capped), give(grants, wiring::OTHER, SEND | GRANT, FILES_GRANT)];
+    let (greedy, greedy_budget) = start_kept(boot, "filegreedy", "files", wiring::ROLE_GREEDY as u64, &both, PAGES)?;
+    let give_up = clock() + FILES_PATIENCE;
+    while domain_info(greedy).map_err(|_| "no information")?.state != abi::domain::state::ENDED {
+        if clock() > give_up {
+            let _ = destroy(greedy_budget);
+            let _ = destroy(service_budget);
+            return Err("the client with a cap did not end");
+        }
+        sleep_until(clock() + 1_000_000);
+    }
+    destroy(greedy_budget).map_err(|_| "could not destroy the capped client's budget")?;
     // Had the service stopped by itself it would have said so, and the
     // matrix looks for that line.
     destroy(service_budget).map_err(|_| "could not destroy the file service's budget")?;
-    for slot in [service_budget, test, test_budget, grants] {
+    for slot in [service_budget, greedy, greedy_budget, grants] {
         delete(slot).map_err(|_| "could not delete")?;
     }
     println!("root: the file service ran its test and went with its budget");

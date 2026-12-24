@@ -313,7 +313,7 @@ Rules, each of which the engine's tests hold it to:
 | 7 | `IS_DIR` | |
 | 8 | `NOT_EMPTY` | |
 | 9 | `BAD_NAME` | Not a valid name or path, or not UTF-8 |
-| 10 | `TOO_LARGE` | For a file, or for the buffer |
+| 10 | `TOO_LARGE` | For a file, or for the buffer; a commit that may need more than a whole cap of its grant |
 | 11 | `NO_SPACE` | The pool is full and nothing more may be dropped |
 | 12 | `CONFLICT` | |
 | 13 | `FULL` | A limit: sessions, handles, transactions, a transaction's size |
@@ -330,6 +330,7 @@ Rules, each of which the engine's tests hold it to:
 | 24 | `LOST` | Acknowledged before a reopen |
 | 25 | `BAD_HANDLE` | |
 | 26 | `VERSION` | The client's protocol version is not the service's |
+| 27 | `LATER` | Nothing was done; the same request may be made again after the next checkpoint (`docs/design-storage-fairness.md`) |
 
 The client library adds what the kernel says of the call itself
 (`TimedOut`, `Gone`) and `Gone` for a buffer that is no longer there.

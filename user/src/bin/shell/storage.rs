@@ -28,7 +28,7 @@ fn said(error: Error) -> Failure {
         Error::Status(status::TOO_LARGE) => "too large",
         Error::Status(status::NO_SPACE) => "the disk is full",
         Error::Status(status::CONFLICT) => "another program changed it; try again",
-        Error::Status(status::FULL) => "the file system is busy; try again",
+        Error::Status(status::FULL | status::LATER) => "the file system is busy; try again",
         Error::Status(status::READ_ONLY) => "the file system takes no writes",
         Error::Status(status::CORRUPT) => "what is on the disk is damaged",
         Error::Status(status::REMOVED) => "it was removed meanwhile",
@@ -55,6 +55,7 @@ fn said_of_change(error: Error) -> Failure {
             | status::NO_SPACE
             | status::CONFLICT
             | status::FULL
+            | status::LATER
             | status::READ_ONLY,
         ) => said(error),
         _ => Failure::Said("the file system failed: the change may or may not be on the disk"),

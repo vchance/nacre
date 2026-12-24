@@ -20,22 +20,34 @@ change the badge of the capability it holds.
 - A commit counts the blocks of its content. The nodes of the trees are counted
   when a checkpoint has written them: all it wrote, but no more than the grant's own
   changes can have needed. That most is a path of each tree and a leaf of each for
-  every item changed; in a pool of format 2 also the places of all chunks of a
+  every item changed. A name is in one tree only, but counts as two leaves in either
+  format: far apart in a large folder of long names, each can split a leaf or need a
+  node above for itself. Objects
+  that a transaction makes with one number after the other lie side by side, so they
+  count twice their bytes and one leaf of each tree for each such run. Numbers are
+  given out before the commit, so what another transaction makes in between ends the
+  run: two transactions filled in turn hide nothing in each other. In a pool of format 2 also the places of all chunks of a
   changed file, which are copied for its version before. How many it really takes
   depends on where in the trees a change is, so it is not known earlier.
 - **Until then a client is held to that most.** If what waits for the checkpoint may
-  need more than the cap has left, the next commit answers `FULL`, and the
+  need more than the cap has left, the next commit answers `LATER`, and the
   checkpoint is made at the end of the 20 ms gap and not after 5 seconds. Then the
   commit fits or answers `NO_SPACE`, unless the same grant changed something else
   first. Requests of others that wait for a checkpoint are not delayed by this.
 - What is changed again before the next checkpoint is counted once.
 - A commit with nothing waiting may pass what is left, or nobody could use the last
-  of a cap, but one that may need more than a whole cap answers `NO_SPACE`. The work
+  of a cap, but one that may need more than a whole cap answers `TOO_LARGE`. The work
   can be split. So about twice the cap is the most, and three times with removals.
   Measured with a cap of 2 MiB: single changes ended at 1.0 to 1.2 times, removals at
   2.1. A large transaction may be refused that would have fitted: 1 MiB allows about
-  60 files changed in one, or 20 small files made, and 16 MiB about 330 made; in
-  format 2 half as many.
+  60 files changed in one (in format 2 half as many), or 30 small files made, and 16
+  MiB about 500 made; more in a folder made with them. The worst found, with names
+  spread over a folder of 30,000 long ones, was 2.05 times the cap, and 3.0 with
+  removals.
+- `user::files` asks again by itself on `LATER`, every 20 ms and for about a second.
+  This is not the retry that `docs/design-restart.md` forbids (decision 6): there
+  no answer came and the change may have been made, here the service answered that
+  it did nothing.
 - In a pool of format 2 a client cannot change a file at all if the places of its
   chunks, 512 bytes for each as if none were missing, are more than its cap.
 - **A client may pay for nodes that others would have made it share.** In a pool of
@@ -98,12 +110,8 @@ transaction might need makes that transaction conflict.
   20 MiB, as the log was before. One client alone now makes about 3 MiB of it.
 - Fair shares of the service's time, of the eight sessions, or of the pool
   between grants with no cap.
-- **Before the first grant with a cap is given out:** `user::files` should wait and
-  ask again on `FULL`, or a fast client stops with an error long before its cap is
-  used; and files that a transaction makes itself, which lie side by side, should
-  count less than a leaf for every item.
-- No grant in the system has a cap yet. The shell is the only client beside the
-  tests, and it is the user's own.
+- Only a test program has a grant with a cap yet (`filegreedy`). The shell is the
+  only client beside the tests, and it is the user's own.
 
 ## 4. Tests
 

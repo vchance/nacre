@@ -1258,7 +1258,7 @@ impl<D: BlockDevice + Clone> Service<D> {
                 };
                 if let Err(stop) = refused {
                     // Past its grant's cap it can never be committed.
-                    if matches!(stop, Stop::Status(status::NO_SPACE)) {
+                    if matches!(stop, Stop::Status(status::NO_SPACE | status::TOO_LARGE)) {
                         session.take(a)?;
                     }
                     return Err(stop);
