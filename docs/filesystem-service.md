@@ -402,10 +402,10 @@ list of blocks that failed a write) is for F4.
   and nothing here is in its way, but it is its own piece with its own
   tests and no client needs it yet. Until it exists a program's files are
   what its starter granted it. **F-7 is not fixed.**
-- **Keys, encryption, `PURGE`** (12k: F2). **Quotas and the grant's byte
-  cap** (F-13, F-16 part 3): with them missing, any client with `WRITE` can
-  fill the pool, and 12q then drops other clients' old versions. Accepted
-  for a demonstration with a few clients; not for real data.
+- **Keys, encryption, `PURGE`** (12k: F2). **Quotas.** A grant can have a cap on
+  the bytes stored through it since (`docs/design-storage-fairness.md`); through
+  one without, a client with `WRITE` can fill the pool, and 12q then drops other
+  clients' old versions.
 - `LINK`, attributes, pins as requests, `USAGE`, setting the retention
   policy: the core has them, the protocol does not yet. Small, and left out
   only to keep this stage small.
@@ -477,15 +477,15 @@ lose power.
 | F-10 a handle reaches its object's past | The rule, by 12s.1; `HISTORY` can be withheld |
 | F-11 `DIFF`, `WATCH` | Out of F3 (owner); the back-reference is not needed for 12s |
 | F-12 `ADMIN` acts on the volume | Fixed: rule 3 of section 5 |
-| F-13 rights are inherited whole; `EXECUTE`; byte cap | **Not fixed.** A created file's handle has the folder handle's rights; no byte cap |
+| F-13 rights are inherited whole; `EXECUTE`; byte cap | **Not fixed.** A created file's handle has the folder handle's rights. The byte cap is built: `docs/design-storage-fairness.md` |
 | F-14 removed with a handle open | Decided (12t) and built: `REMOVED` |
 | F-15 a handle fixed at a dropped commit | Fixed as (b): `DROPPED`, never `CORRUPT`. The review recommended (a), holding the commit |
-| F-16 a writer can destroy history | Part 1 answered by 12q (no protected window) and 12p.3 (never purge). Part 2 fixed: the 20 ms gap. Part 3 (byte cap) **not fixed** |
+| F-16 a writer can destroy history | Part 1 answered by 12q (no protected window) and 12p.3 (never purge). Part 2 fixed: the 20 ms gap. Part 3 (byte cap) built: `docs/design-storage-fairness.md` |
 | F-17 a wrong clock erases history | Answered by 12r, built in the core |
 | F-18 a sequence number does not name a commit | Fixed in the protocol: generations, `LOST` (wrong generation, or a commit that is neither in the pool nor the unsaved one), the id on a durable commit. The core's `commit` still answers a number |
 | F-19 a transaction's memory | Bounded: section 8. Range deletion as one entry is **not built** |
 | F-20 one error fails the pool | Rule built: section 10. Parts 2 and 3 **not built** |
-| F-21 what conflicts | Said: section 6. The conflict log's floor is still global: a client that commits 65,536 keys makes every older open transaction of the others conflict. **Not fixed**; the 30-second age bounds how long a transaction can be exposed, and every request enforces that age |
+| F-21 what conflicts | Said: section 6. The conflict log no longer lets one client break another's transaction in its first 10 seconds: `docs/design-storage-fairness.md` |
 | F-22 the core is called | Accepted for F3 and said (sections 1, 6); `READ` is capped at the buffer |
 | F-23 one volume | Said: section 11 |
 | F-24 to F-29 opening, the free table | **Not touched**: the core's opening rules, for the stage that has a disk |

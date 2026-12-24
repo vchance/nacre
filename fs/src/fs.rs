@@ -1,10 +1,11 @@
 //! The pool: making one, opening one, transactions, and the checkpoint.
 
-use alloc::collections::{BTreeMap, BTreeSet, VecDeque};
+use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::string::String;
 use alloc::vec::Vec;
 
 use crate::Error;
+use crate::conflict::{ConflictLog, OpenSince};
 use crate::device::{BATCH_EXTENTS, BLOCK, BlockDevice, DeviceError};
 use crate::format::{
     self, CommitRecord, FEATURE_FILE_FLAGS, FLAG_EXPERIMENTAL, Geometry, Hash, KEY_MAX, KEY_MAX_V2, KIND_CHUNK, KNOWN_INCOMPAT,
@@ -20,7 +21,6 @@ pub(crate) const VOLUME: u64 = 1;
 /// The root directory's object id.
 pub(crate) const ROOT: u64 = 1;
 /// Keys the conflict log remembers before it forgets the oldest commits.
-const LOG_KEYS: usize = 1 << 16;
 /// Bytes of written content held in memory before it is written ahead of the
 /// checkpoint.
 const DIRTY_BYTES: u64 = 64 << 20;
@@ -144,6 +144,18 @@ pub struct Txn {
 }
 
 impl Txn {
+    pub(crate) fn at(base: u64) -> Self {
+        Txn {
+            base,
+            over: BTreeMap::new(),
+            reads: BTreeSet::new(),
+            ranges: Vec::new(),
+            grows: false,
+            stamps: BTreeMap::new(),
+            flagged: false,
+            forget: BTreeSet::new(),
+        }
+    }
     pub(crate) fn put(&mut self, key: Vec<u8>, value: Vec<u8>) {
         self.grows = true;
         self.over.insert(key, Over::Put(value));
@@ -159,6 +171,18 @@ impl Txn {
     }
     pub(crate) fn gone(&mut self, key: Vec<u8>) {
         self.over.insert(key, Over::Gone);
+    }
+    /// When it began, on the pool's count of commits: comparable between
+    /// transactions of one open pool.
+    pub fn began(&self) -> u64 {
+        self.base
+    }
+    /// Whether it does little but take away: a file or a name removed, or a file
+    /// cut at the end of a chunk. The one item it may change beside that is the
+    /// record of what is left.
+    pub fn takes_away(&self) -> bool {
+        let stays = self.over.values().filter(|over| !matches!(over, Over::Gone)).count();
+        !self.grows && stays <= 1 && stays < self.over.len()
     }
     /// Whether the transaction changed anything.
     pub fn is_empty(&self) -> bool {
@@ -274,9 +298,7 @@ pub struct Fs<D: BlockDevice> {
     stamp: Stamp,
     note: String,
     tick: u64,
-    log: VecDeque<(u64, Vec<Vec<u8>>)>,
-    log_keys: usize,
-    log_floor: u64,
+    log: ConflictLog,
     /// Format version of the root in use.
     pub(crate) version: u32,
     /// The object tree, when [`version`](Self::version) is 2.
@@ -388,9 +410,7 @@ impl<D: BlockDevice> Fs<D> {
             stamp: options.stamp,
             note: String::new(),
             tick: 0,
-            log: VecDeque::new(),
-            log_keys: 0,
-            log_floor: 0,
+            log: ConflictLog::new(),
             version: options.version,
             objects,
         };
@@ -540,9 +560,7 @@ impl<D: BlockDevice> Fs<D> {
                         stamp: Stamp::default(),
                         note: String::new(),
                         tick: 0,
-                        log: VecDeque::new(),
-                        log_keys: 0,
-                        log_floor: 0,
+                        log: ConflictLog::new(),
                         version,
                         objects,
                     });
@@ -972,16 +990,7 @@ impl<D: BlockDevice> Fs<D> {
 
     /// Starts a transaction.
     pub fn begin(&mut self) -> Txn {
-        Txn {
-            base: self.tick,
-            over: BTreeMap::new(),
-            reads: BTreeSet::new(),
-            ranges: Vec::new(),
-            grows: false,
-            stamps: BTreeMap::new(),
-            flagged: false,
-            forget: BTreeSet::new(),
-        }
+        Txn::at(self.tick)
     }
 
     /// Drops a transaction. Nothing of it was in the volume.
@@ -989,17 +998,8 @@ impl<D: BlockDevice> Fs<D> {
         drop(txn);
     }
 
-    fn conflicts(&self, txn: &Txn) -> bool {
-        if txn.base < self.log_floor {
-            return true;
-        }
-        self.log.iter().filter(|(tick, _)| *tick > txn.base).any(|(_, keys)| {
-            keys.iter().any(|k| {
-                txn.reads.contains(k)
-                    || txn.over.contains_key(k)
-                    || txn.ranges.iter().any(|(low, high)| low <= k && k < high)
-            })
-        })
+    fn conflicts(&self, owner: u64, txn: &Txn) -> bool {
+        self.log.conflicts(owner, txn)
     }
 
     /// Blocks a transaction may need, at worst, to reach the next root.
@@ -1068,7 +1068,84 @@ impl<D: BlockDevice> Fs<D> {
     /// one read or wrote. With `Durable` a checkpoint follows.
     ///
     /// Answers the sequence number of the commit it is in, or will be in.
-    pub fn commit(&mut self, mut txn: Txn, durability: Durability) -> Result<u64, Error> {
+    pub fn commit(&mut self, txn: Txn, durability: Durability) -> Result<u64, Error> {
+        self.commit_as(0, txn, durability)
+    }
+
+    /// Whether what `txn` changes fits in the share of the conflict log that
+    /// `owner`, any number, has. What makes room is forgotten changes, and a
+    /// transaction that may have needed one conflicts; none that is among
+    /// `open.kept` ever does for that. If the answer is no, nothing was changed.
+    ///
+    /// A caller with several clients asks this right before [`Self::commit_as`]
+    /// (`docs/design-storage-fairness.md`).
+    pub fn log_has_room(&mut self, owner: u64, txn: &mut Txn, open: &OpenSince) -> bool {
+        self.log.room(owner, txn, open, self.tick)
+    }
+
+    /// The bytes of content and of items that `txn` gives the next checkpoint to
+    /// write. Content that replaces what waits for that checkpoint already counts
+    /// only as far as it is larger. The trees' nodes are not here:
+    /// [`Self::tree_bytes`].
+    pub fn stores(&self, txn: &Txn) -> (u64, u64) {
+        let (mut content, mut items) = (0, 0);
+        for (k, over) in &txn.over {
+            match over {
+                Over::Gone => {}
+                Over::Data(v) => {
+                    let waits = format::object_key_parts(k)
+                        .and_then(|(object, _, rest)| Ok((object, format::chunk_offset(rest)?)))
+                        .ok()
+                        .and_then(|at| self.dirty.get(&at));
+                    content += blocks_of(v.len()).saturating_sub(waits.map_or(0, |old| blocks_of(old.len()))) * BLOCK as u64;
+                }
+                Over::Put(v) => items += (k.len() + v.len()) as u64,
+            }
+        }
+        (content, items)
+    }
+
+    /// The bytes of tree nodes that checkpoints of this open pool have written,
+    /// without the pool's own tables, whose old nodes no version keeps.
+    pub fn tree_bytes(&self) -> u64 {
+        self.st.written.volume_node_bytes
+    }
+
+    /// The bytes of a path from the root of each tree: what a checkpoint writes of
+    /// them for the smallest change.
+    pub fn path_bytes(&self) -> u64 {
+        (self.tree.height() + self.objects.as_ref().map_or(0, |o| o.height())) * NODE as u64
+    }
+
+    /// Everything `txn` changes, and for each the most bytes of tree nodes that a
+    /// checkpoint writes for it, about, beside [`Self::path_bytes`].
+    pub fn tree_bytes_at_most(&self, txn: &Txn) -> Vec<(Vec<u8>, u64)> {
+        // A chunk's item, in nodes that may be half empty. Format 2 copies it for
+        // the version before, and takes the old one away.
+        let (trees, chunk) = if self.objects.is_some() { (2, 512) } else { (1, 256) };
+        let most = |k: &Vec<u8>, over: &Over| {
+            let Ok((_, kind, _)) = format::object_key_parts(k) else { return 0 };
+            let leaves = trees * NODE as u64;
+            match over {
+                // Those taken away from a file are side by side, and the leaf of
+                // its record is counted beside them.
+                Over::Gone if kind == item::CHUNK => chunk,
+                // All the chunks of the file, for its version before.
+                Over::Put(record) if kind == item::RECORD && self.objects.is_some() => {
+                    let chunks = format::decode_object(self.version, record).map_or(u64::MAX, |r| {
+                        if r.inline() { 0 } else { r.size.div_ceil(r.chunk_size().max(1)) }
+                    });
+                    leaves + chunks.saturating_mul(chunk)
+                }
+                _ => leaves,
+            }
+        };
+        txn.over.iter().map(|(k, over)| (k.clone(), most(k, over))).collect()
+    }
+
+    /// [`Self::commit`], by one of the clients [`Self::log_has_room`] tells
+    /// apart.
+    pub fn commit_as(&mut self, owner: u64, mut txn: Txn, durability: Durability) -> Result<u64, Error> {
         self.writable()?;
         self.target = None;
         if txn.over.is_empty() {
@@ -1079,7 +1156,7 @@ impl<D: BlockDevice> Fs<D> {
                 Ok(if self.vol_dirty { self.next() } else { self.vol.head })
             };
         }
-        if self.conflicts(&txn) {
+        if self.conflicts(owner, &txn) {
             return Err(Error::Conflict);
         }
         let extra = if txn.grows { self.reserve() } else { 0 };
@@ -1198,13 +1275,7 @@ impl<D: BlockDevice> Fs<D> {
             }
             fs.dispose()?;
             fs.tick += 1;
-            fs.log_keys += keys.len();
-            fs.log.push_back((fs.tick, keys));
-            while fs.log_keys > LOG_KEYS {
-                let Some((tick, keys)) = fs.log.pop_front() else { break };
-                fs.log_keys -= keys.len();
-                fs.log_floor = tick;
-            }
+            fs.log.add(fs.tick, owner, keys);
             fs.vol_dirty = true;
             if fs.dirty_bytes > DIRTY_BYTES {
                 fs.write_chunks()?;

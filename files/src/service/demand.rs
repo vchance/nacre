@@ -2,6 +2,7 @@
 //! clean version needs no shootdown. Private first touches stay until UNMAP:
 //! no reload is sure to give the same bytes, so a full cache answers FULL
 //! (docs/filesystem-service.md, "The private cache limit").
+use super::ledger::Ledger;
 use super::*;
 use core::ops::Range;
 
@@ -129,6 +130,7 @@ impl Maps {
     fn write_back<D: BlockDevice>(
         &mut self,
         fs: &mut Fs<D>,
+        ledger: &mut Ledger,
         map: Map,
         range: Range<u64>,
         durability: Durability,
@@ -175,7 +177,8 @@ impl Maps {
         if count == 0 {
             return Ok([0; 3]);
         }
-        let sequence = fs.commit(txn, durability)?;
+        ledger.admit(fs, &mut txn)?;
+        let sequence = ledger.commit(fs, txn, durability)?;
         for ch in self.chunks.iter_mut().filter(|ch| ch.map == map.id) {
             let part = ch.overlap(&range);
             ch.dirty.set(part, false);
@@ -188,6 +191,7 @@ impl Session {
     pub(super) fn demand<D: BlockDevice>(
         &mut self,
         fs: &mut Fs<D>,
+        ledger: &mut Ledger,
         label: u32,
         [id, mode, offset, len]: [u64; 4],
         buffer: &mut [u8],
@@ -276,7 +280,7 @@ impl Session {
             } else {
                 Durability::Atomic
             };
-            return Ok((maps.write_back(fs, map, at..at + len, how)?, 0));
+            return Ok((maps.write_back(fs, ledger, map, at..at + len, how)?, 0));
         }
         match op {
             op::MAP_PAGE if len == 0 && aligned(offset) => {}
