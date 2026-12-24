@@ -2153,7 +2153,7 @@ def run_untouched(machine, name, log, timeout):
         # A write build on a drive it does not name: the driver stops after
         # Identify, serves nothing, makes no queue, and not a byte changes.
         problems = expect_lines(text.replace("store: WRONG, virtio-blk info failed", "")
-                                .replace("root: WRONG, storage manager did not finish partition discovery", ""), (
+                                .replace("root: WRONG, the storage manager found nothing to serve", ""), (
             "nvme: the completion interrupt is the device's message",
             machine["untouched"],
             "[kernel] nvme exited",
@@ -2162,7 +2162,7 @@ def run_untouched(machine, name, log, timeout):
         # With no disk the programs behind it say so, and nothing else is wrong.
         problems += [f"missing '{line}'" for line in (
             "store: WRONG, virtio-blk info failed",
-            "root: WRONG, storage manager did not finish partition discovery",
+            "root: WRONG, the storage manager found nothing to serve",
         ) if line not in text]
         for line in ("nvme: serving", "nvme: serial ", "nvme: write gate"):
             if line in text:
