@@ -182,7 +182,7 @@ fn compose(out: &mut Text<'_>) -> Result<bool, fmt::Error> {
     writeln!(out, "nacre NVMe read-only report, revision {REV}")?;
     writeln!(
         out,
-        "read-only: Identify, queue creation and Read (LBA 0 to 33, the backup GPT, the blocks on each side of a Nacre partition and its first and last 64 KiB, a recovery partition) only; no Write, no Flush, no other command was sent to the drive."
+        "read-only: Identify, queue creation and Read (LBA 0 to 33, the backup GPT, the blocks on each side of a Nacre partition and its first and last 64 KiB, a recovery partition, and the first 128 MiB of the Nacre partition to time reads) only; no Write, no Flush, no other command was sent to the drive."
     )?;
     writeln!(out, "the one thing written is this file, on the USB stick the kernel was loaded from.\n")?;
     writeln!(out, "== the kernel's lines about PCI functions and the IOMMU ==")?;

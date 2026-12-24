@@ -637,7 +637,7 @@ impl<H: Hw> Controller<H> {
         let mut failed: Option<BatchError> = None;
         loop {
             // A wave: as many as there is room for, then one doorbell.
-            let (tail, mut staged) = (self.io.tail, [None; SLOTS]);
+            let (tail, start, mut staged) = (self.io.tail, next, [None; SLOTS]);
             let mut count = 0;
             while failed.is_none() && next < extents.len() && self.flight.len() < depth {
                 let now = self.hw.now();
@@ -653,12 +653,13 @@ impl<H: Hw> Controller<H> {
                 count += 1;
                 if let Err(why) = self.stage_part(&drive, &extent, done, part, cid, entry) {
                     // The doorbell was not rung, so the controller has seen
-                    // nothing of this wave: it is taken back whole.
+                    // nothing of this wave: it is taken back whole, and the
+                    // first extent not done is the one the wave began in.
                     self.io.tail = tail;
                     for cid in staged.iter().take(count).flatten() {
                         self.flight.free(*cid);
                     }
-                    failed = Some(at(next)(why));
+                    failed = Some(at(start)(why));
                     count = 0;
                     break;
                 }
@@ -921,6 +922,53 @@ mod tests {
     }
 
     #[test]
+    fn every_wave_has_one_doorbell() {
+        // In order and at once: each wave is done when the next is made.
+        let (mut c, _) = start(Fake::new(), None).unwrap();
+        c.read_many(&spread(40, 1), 8).unwrap();
+        assert_eq!(c.hw().tails, [8, 16, 24, 0, 8]);
+    }
+
+    #[test]
+    fn queues_of_any_size_wrap_without_overflow() {
+        for mqes in [1u32, 2, 3, 4, 7, 14, 15, 16, 17, 30, 31, 63, 65535] {
+            for seed in 1..15 {
+                for reorder in [false, true] {
+                    let mut fake = Fake::new();
+                    fake.mqes = mqes;
+                    let (mut c, _) = start(fake, None).unwrap();
+                    if reorder {
+                        c.hw().reorder = Some(Random::new(seed));
+                    }
+                    for _ in 0..6 {
+                        c.read_many(&spread(40, 9), DEPTH_MAX).unwrap();
+                        c.read(0, 512, BUFFER).unwrap();
+                        c.flush().unwrap();
+                    }
+                    if reorder {
+                        assert_eq!(c.hw().deepest, DEPTH_MAX.min(mqes as usize));
+                    }
+                    let entries = (mqes + 1).min(IO_ENTRIES);
+                    assert!(c.hw().tails.iter().all(|&tail| tail < entries));
+                    assert_eq!(c.hw().completed.len(), c.hw().io.len());
+                }
+            }
+        }
+    }
+
+    /// Commands that go on completing do not excuse the one that never does.
+    #[test]
+    fn an_overdue_command_ends_a_call_that_is_still_moving() {
+        let (mut c, _) = start(Fake::new(), None).unwrap();
+        c.hw().command_ns = 100_000_000;
+        c.hw().fault = Some((3, Fault::Drop));
+        let failed = c.read_many(&spread(400, 1), 8).unwrap_err();
+        assert_eq!(failed, BatchError { extent: 3, why: Error::Timeout });
+        // Five seconds of commands, not the thirty of the call's budget.
+        assert!(c.hw().io.len() < 70, "{} sent", c.hw().io.len());
+    }
+
+    #[test]
     fn a_completion_nobody_asked_for_retires_at_depth() {
         let (twice, other) = (Fault::Twice, Fault::Id(0x7773));
         for fault in [twice, other, Fault::Queue(0), Fault::Queue(2), Fault::Head(32)] {
@@ -1014,13 +1062,15 @@ mod tests {
         let mut c = deep(3);
         c.read(0, 512, BUFFER).unwrap();
         let tails = c.hw().tails.clone();
-        let refused = Err(BatchError { extent: 5, why: Error::Refused });
-        assert_eq!(c.transfer(&spread(20, 1), 16, odd), refused);
+        // Extents 0 to 4 were taken back with it, so none of them was done.
+        let refused = |extent| Err(BatchError { extent, why: Error::Refused });
+        assert_eq!(c.transfer(&spread(20, 1), 16, odd), refused(0));
         assert_eq!(c.hw().tails, tails);
         // In a later wave: what was sent before is waited for.
-        assert_eq!(c.transfer(&spread(20, 1), 4, odd), refused);
-        assert_eq!(c.hw().io.len(), 1 + 5);
-        assert_eq!(c.hw().completed.len(), 1 + 5);
+        c.hw().reorder = None;
+        assert_eq!(c.transfer(&spread(20, 1), 4, odd), refused(4));
+        assert_eq!(c.hw().io.len(), 1 + 4);
+        assert_eq!(c.hw().completed.len(), 1 + 4);
         c.read_many(&spread(20, 1), 16).unwrap();
         assert!(c.hw().io.iter().all(|io| io.0 == 2));
     }

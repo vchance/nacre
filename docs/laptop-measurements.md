@@ -172,7 +172,7 @@ drive, before and after anything that may write to it, can be compared line by
 line (`docs/laptop-write-setup.md`, section 7). Last, the **depth probe**
 (`docs/design-s4-queue-depth.md`, section 11) reads the first 128 MiB of the
 Nacre partition many times over, with 1 to 16 reads in flight, to time them:
-about 1.4 GiB of reads, counted in the same budget. Nothing else on the drive
+about 2 GiB of reads, counted in the same budget. Nothing else on the drive
 is read.
 
 **What it will never do.**
@@ -218,7 +218,7 @@ functions and the IOMMU (the verdict: `behind a bridge: may be handed out`,
 | `gpt:` | the header (both checksums are checked: `ok` or `WRONG`) and each partition: type GUID and its name, id, first and last LBA, attributes, name |
 | `sha256 of LBA 0 to 33` | the hash of the 34 blocks as read; it fixes what the disk held, and two runs on an unchanged disk give the same |
 | `blocks read: 34 of at most 34` | the cap, and what was used |
-| `depth probe:` | MiB/s and reads/s at 1, 2, 4, 8 and 16 reads in flight, for 64 KiB and 4 KiB reads, in order and scattered; and how many of a pass's reads were all zero (a drive may answer for blocks never written without reading its flash) |
+| `depth probe:` | MiB/s and reads/s at 1, 2, 4, 8, 16 and again 1 reads in flight (after a pass that is not timed), for 64 KiB and 4 KiB reads, in order and scattered; and how many of a pass's reads were all zero (a drive may answer for blocks never written without reading its flash) |
 | `controller reset:` | the driver's last act |
 | `status: complete` | or `STOPPED: <why>`, or `nothing written: <why>` |
 

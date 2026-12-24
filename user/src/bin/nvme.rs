@@ -685,6 +685,13 @@ fn describe(why: Error) -> &'static str {
 /// budget and turns bus mastering off; root's supervision sees a driver end
 /// (a rewire, or the cascade) as for any other.
 fn end_stuck() -> ! {
+    if REPORTING.load(Ordering::Relaxed) {
+        // The report ends here: it must say that the drive was touched, or the
+        // kernel does not save it.
+        println!("nvr: controller reset: FAILED: it did not stop when told to");
+        println!("nvr: status: STOPPED: the controller did not stop when told to");
+        println!("nvr: end");
+    }
     println!("nvme: the controller did not stop when told to; ending so that bus mastering is turned off");
     // The device's DMA space goes first: its last capability's end unmaps the
     // windows and detaches the function with bus mastering cleared
@@ -697,6 +704,9 @@ fn end_stuck() -> ! {
     }
     user::exit()
 }
+
+/// This run is the report stick's.
+static REPORTING: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
 /// The device's DMA space, plus one (zero: none yet).
 static SPACE: AtomicU64 = AtomicU64::new(0);
@@ -737,16 +747,20 @@ fn read_only_report() {
     println!("nvr: nacre NVMe read-only report");
     println!("nvr: {BUILD}");
     println!(
-        "nvr: reads: Identify, queue creation and Read of LBA 0 to {}, then only the ranges the partition table names \
-         (the backup GPT, {} blocks on each side of a Nacre partition, the first and last {} KiB of it, a recovery partition whole, \
-         and the first {} MiB of the Nacre partition again and again to time reads); \
-         no Flush, no Write, no other LBA",
+        "nvr: reads: Identify, queue creation and Read of LBA 0 to {}, then only the ranges the partition table names: \
+         the backup GPT, {} blocks on each side of a Nacre partition,",
         report::BLOCK_CAP - 1,
         report::NEIGHBOUR,
+    );
+    // The kernel keeps 240 bytes of a line.
+    println!(
+        "nvr: reads: the first and last {} KiB of it, a recovery partition whole, and the first {} MiB of the Nacre partition \
+         again and again to time reads; no Flush, no Write, no other LBA",
         report::SAMPLE_BYTES >> 10,
         report::PROBE_SHAPES[0].most >> 20,
     );
     let mut touched = false;
+    REPORTING.store(true, Ordering::Relaxed);
     match report_steps(&mut touched) {
         Ok(()) => println!("nvr: status: complete"),
         Err(why) if !touched => println!("nvr: status: nothing written: {why}; the drive was not touched"),
@@ -807,6 +821,7 @@ fn steps_on(machine: &mut Machine, function: u64) -> Result<(), &'static str> {
     map(buffer, CLIENT_AT).map_err(|_| "the buffer could not be mapped")?;
     let space = dma_create(BUDGET).map_err(|_| "no DMA space")?;
     dma_attach(space, function).map_err(|_| "the DMA space could not be attached")?;
+    SPACE.store(space + 1, Ordering::Relaxed);
     dma_map(space, memory, QUEUE_IOVA, true).map_err(|_| "the queues could not be mapped for the device")?;
     dma_map(space, buffer, CLIENT_IOVA, true).map_err(|_| "the buffer could not be mapped for the device")?;
     // The gate is the read-only one whatever this binary was built as.
@@ -939,7 +954,11 @@ fn steps_on(machine: &mut Machine, function: u64) -> Result<(), &'static str> {
     };
     report::pearl_lines(&plan, drive.block_bytes, probe.as_ref(), &mut |a| println!("nvr: {a}"));
     if let Some(pool) = &plan.pool {
-        depth_probe(&mut controller, pool, block, space, &mut budget)?;
+        // The rest of the report is worth as much without it.
+        if let Err(why) = depth_probe(&mut controller, pool, block, space, &mut budget) {
+            println!("nvr: depth probe: NOT DONE: {why}");
+        }
+        SPIN.store(false, Ordering::Relaxed);
     }
     println!("nvr: blocks read: {} of at most {}", budget.used(), budget.cap());
     Ok(())
@@ -966,15 +985,16 @@ fn depth_probe(
             .map_err(|_| "the probe's buffer could not be mapped for the device")?;
     }
     SPIN.store(true, Ordering::Relaxed);
-    println!("nvr: depth probe: MiB/s (reads/s) with 1, 2, 4, 8 and 16 reads in flight, spinning for completions");
+    println!("nvr: depth probe: MiB/s (reads/s) with 1, 2, 4, 8, 16 and again 1 reads in flight, after a pass not timed; spinning for completions");
     for shape in &report::PROBE_SHAPES {
         let reads = shape.reads(pool, block as u32);
         if reads == 0 {
             continue;
         }
-        let mut line = Rates { rates: [(0, 0); report::PROBE_DEPTHS.len()] };
+        let mut line = Rates { rates: [(0, 0); report::PROBE_PASSES] };
         let (mut first, mut empty) = (None, 0u64);
-        for (rate, &depth) in line.rates.iter_mut().zip(&report::PROBE_DEPTHS) {
+        let depths = [16].iter().chain(&report::PROBE_DEPTHS).chain(&[1]);
+        for (rate, &depth) in line.rates.iter_mut().zip(depths) {
             let (mut n, mut spent, mut sum) = (0, 0u64, 0u64);
             empty = 0;
             while n < reads {
@@ -1026,18 +1046,18 @@ fn depth_probe(
             if shape.scattered { "scattered" } else { "in order" },
         );
     }
-    SPIN.store(false, Ordering::Relaxed);
     Ok(())
 }
 
-/// MiB/s and reads/s at each depth.
+/// MiB/s and reads/s of each pass.
 struct Rates {
-    rates: [(u64, u64); report::PROBE_DEPTHS.len()],
+    /// The first is of the pass that is not timed, and is not shown.
+    rates: [(u64, u64); report::PROBE_PASSES],
 }
 
 impl core::fmt::Display for Rates {
     fn fmt(&self, f: &mut core::fmt::Formatter) -> core::fmt::Result {
-        for (i, (mib, reads)) in self.rates.iter().enumerate() {
+        for (i, (mib, reads)) in self.rates[1..].iter().enumerate() {
             write!(f, "{}{mib} ({reads})", if i == 0 { "" } else { ", " })?;
         }
         Ok(())

@@ -565,7 +565,9 @@ independent of each other.
   (decision 7 is not needed).
 - **The probe** reads the first 128 MiB of the window in 64 KiB reads and the
   first 16 MiB in 4 KiB reads (not 256 MiB), each in order and scattered, at
-  depth 1, 2, 4, 8 and 16, 64 reads to a call. It spins for completions: a
+  depth 1, 2, 4, 8, 16 and again 1, after a pass that is not timed, 64 reads
+  to a call. Judge depth 8 by the better of the two figures at depth 1: if they
+  differ much, the drive was still warming up. It spins for completions: a
   sleep would be measured as the drive's time, and would flatter depth. The
   queue drains at the end of each call, so depth 16 is a little understated.
   It says how many reads were all zero: a drive may answer for blocks never

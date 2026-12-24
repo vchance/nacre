@@ -243,6 +243,9 @@ have landed at the next drain, so an error surfaces later (4.9).
 
 ### 4.4 Queue depth above 1
 
+(Reads at depth on NVMe are built, `docs/design-s4-queue-depth.md` section 15;
+what follows describes the code before that.)
+
 NVMe: `submit` today posts one entry and waits for its completion, and
 refuses any completion whose command id is not the one just posted
 (`controller.rs:409`). Depth N needs a table of in-flight command ids, a

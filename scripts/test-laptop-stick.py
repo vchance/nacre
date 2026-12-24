@@ -440,18 +440,19 @@ def nvme_report(work, image, args):
         f"pearl: window all-zero in last 128 blocks: {'yes' if not any(tail) else 'no'}",
         f"pearl: {verdict}",
     )
-    # The depth probe: four shapes at five depths, each pass a power of two of reads.
+    # The depth probe: four shapes, seven passes each (report::PROBE_PASSES), a pass a power of two of reads.
     probe = 0
     for each, most in ((65536, 128 << 20), (65536, 128 << 20), (4096, 16 << 20), (4096, 16 << 20)):
         reads = min(len(window), most) // each
-        probe += 5 * (1 << reads.bit_length() - 1) * each // 512
+        probe += 7 * (1 << reads.bit_length() - 1) * each // 512
     for shape in ("64 KiB in order", "64 KiB scattered", "4 KiB in order", "4 KiB scattered"):
-        if not re.search(rf"depth probe: {shape}: (\d+ \(\d+\), ){{4}}\d+ \(\d+\); \d+ reads a pass, \d+ all zero, passes agree", text):
+        if not re.search(rf"depth probe: {shape}: (\d+ \(\d+\), ){{5}}\d+ \(\d+\); \d+ reads a pass, \d+ all zero, passes agree", text):
             problems.append(f"no depth probe line for {shape}")
     total = 34 + 33 + 64 + 64 + 2048 + 256 + probe
     wanted = (
         "nacre NVMe read-only report, revision",
         "no Write, no Flush, no other command was sent to the drive",
+        "no Flush, no Write, no other LBA",
         "driver build: read-only (no Write command exists in this build)",
         "pci 0000:01:00.0: behind a bridge: may be handed out",
         "[kernel] pci 0000:01:00.0: handed out, confined",

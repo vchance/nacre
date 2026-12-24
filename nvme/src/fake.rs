@@ -53,6 +53,9 @@ const IOVA: u64 = 0x1000_0000;
 pub struct Fake {
     pub cc: u32,
     pub csts: u32,
+    /// `CAP.MQES`: the largest queue, less one.
+    pub mqes: u32,
+    aqa: u32,
     memory: Vec<u8>,
     clock: u64,
     queues: [FakeQueue; 2],
@@ -120,6 +123,8 @@ impl Fake {
         Fake {
             cc: 0,
             csts: 0,
+            mqes: 63,
+            aqa: 0,
             memory: vec![0xaa; QUEUE_PAGES * PAGE],
             clock: 0,
             queues: [FakeQueue::default(); 2],
@@ -282,8 +287,8 @@ impl Fake {
 impl Hw for Fake {
     fn read32(&mut self, offset: usize) -> u32 {
         match offset {
-            // MQES 63, TO 2 (1 s), the NVM command set.
-            0x00 => 63 | 2 << 24,
+            // TO 2 (1 s), the NVM command set.
+            0x00 => self.mqes | 2 << 24,
             0x04 => 1 << 5,
             0x14 => self.cc,
             0x1c => {
@@ -318,7 +323,7 @@ impl Hw for Fake {
                     } else if !self.never_ready {
                         self.csts = 1;
                     }
-                    let entries = 16;
+                    let entries = (self.aqa & 0xfff) + 1;
                     self.queues[0] = FakeQueue {
                         sq: (self.asq - IOVA) as usize,
                         cq: (self.acq - IOVA) as usize,
@@ -338,6 +343,7 @@ impl Hw for Fake {
                     }
                 }
             }
+            0x24 => self.aqa = value,
             0x28 => {
                 self.disabled_before_queues = self.cc & 1 == 0 && self.csts & 1 == 0;
                 self.asq = u64::from(value);

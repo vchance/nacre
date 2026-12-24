@@ -181,6 +181,10 @@ impl Pool {
 
 /// Depths the probe reads at (`docs/design-s4-queue-depth.md` section 11).
 pub const PROBE_DEPTHS: [usize; 5] = [1, 2, 4, 8, 16];
+/// Passes over the blocks of a shape: one that is not timed, so that no depth
+/// is the first to touch them, one at each depth, and depth 1 again, which says
+/// how much of a difference was the drive warming up.
+pub const PROBE_PASSES: usize = PROBE_DEPTHS.len() + 2;
 /// Reads given to the driver at once by the probe, at most.
 pub const PROBE_BATCH: usize = 64;
 
@@ -231,7 +235,7 @@ impl Shape {
 /// Drive blocks the whole probe reads.
 pub fn probe_blocks(pool: &Pool, block_bytes: u32) -> u64 {
     let pass = |s: &Shape| s.reads(pool, block_bytes) * (s.bytes / u64::from(block_bytes));
-    PROBE_SHAPES.iter().map(pass).sum::<u64>() * PROBE_DEPTHS.len() as u64
+    PROBE_SHAPES.iter().map(pass).sum::<u64>() * PROBE_PASSES as u64
 }
 
 impl Plan {
@@ -854,7 +858,7 @@ mod tests {
                 if shape.scattered && reads > 64 {
                     assert!(steps < reads / 16, "{steps} of {reads} follow on");
                 }
-                total += reads * shape.bytes / u64::from(block) * 5;
+                total += reads * shape.bytes / u64::from(block) * 7;
             }
             assert_eq!(total, super::probe_blocks(&pool, block));
         }
